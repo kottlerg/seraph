@@ -776,10 +776,12 @@ pub(crate) fn resolve_seeds(
     caps
 }
 
-/// Resolve `def.namespace` into the child's namespace cap, then hand it
-/// (plus `def.cwd`) to [`crate::restart::configure_namespace_caps`], the
-/// cwd-walk + `CONFIGURE_NAMESPACE` delivery shared with the restart path.
-/// On any failure the partial child is destroyed and `false` is returned.
+/// Create the service's state directory when `def.state` asks for one
+/// ([`crate::restart::ensure_state_dir`]), resolve `def.namespace` into the
+/// child's namespace cap, then hand it (plus `def.cwd`) to
+/// [`crate::restart::configure_namespace_caps`], the cwd-walk +
+/// `CONFIGURE_NAMESPACE` delivery shared with the restart path. On any
+/// failure the partial child is destroyed and `false` is returned.
 fn configure_namespace(def: &Definition, created: &CreatedProcess, ctx: &RestartCtx) -> bool
 {
     let process_handle = created.process_handle;
@@ -801,6 +803,13 @@ fn configure_namespace(def: &Definition, created: &CreatedProcess, ctx: &Restart
         NamespaceShape::Universal => None,
         NamespaceShape::Subtree { path, rights } => Some((path, *rights)),
     };
+
+    // Before the walk, which a subtree on the directory needs to find.
+    if def.state && !crate::restart::ensure_state_dir(&def.name, FailureLine::Written)
+    {
+        destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
+        return false;
+    }
 
     let root_cap = std::os::seraph::root_dir_cap();
     if root_cap == 0

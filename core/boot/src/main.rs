@@ -729,6 +729,11 @@ unsafe fn boot_sequence(
     // and the value is dropped at the end of the statement.
     let secure_boot = secure_boot::read_state(&mut unsafe { FirmwareVariables::new(ctx.st) });
     secure_boot::log_state(secure_boot);
+    // Whether the running system can rewrite the variables the floor and the
+    // lock live in (docs/signing.md § Trust Store, The effective lock), logged
+    // before either is read.
+    // SAFETY: ctx.bs is valid; boot services have not exited.
+    unsafe { arch::current::log_lock_reach(ctx.bs) };
     // The trust store built into this bootloader (docs/signing.md § Trust
     // Store); one that does not parse halts the boot here.
     let builtin = parse_store(signing::embedded_store())?;

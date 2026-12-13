@@ -208,7 +208,7 @@ impl ServiceEntry
     clippy::struct_excessive_bools,
     reason = "each bool is one independent `yes | no` recipe key: `log_sink`, \
               `debug_authority`, `oom_stop`, `stop_authority`, `entropy_authority`, \
-              `pmu_authority` and `reserve`"
+              `pmu_authority`, `reserve`, `private_image` and `state`"
 )]
 pub struct RestartRecipe
 {
@@ -262,6 +262,10 @@ pub struct RestartRecipe
     /// every launch, so each instance observes the core set. See
     /// `restart::mint_core_death_recv`.
     pub shutdown_actuator: bool,
+    /// The `state = yes` service: svcmgr creates its state directory
+    /// (`svcmgr_defs::state_dir`) when absent before every restart's
+    /// namespace walk (`restart::ensure_state_dir`).
+    pub state: bool,
     /// Recipe `priority = ...` value; `0` = unspecified (procmgr default).
     /// Replayed on every restart so a respawned child lands at the same
     /// level it got on first launch.

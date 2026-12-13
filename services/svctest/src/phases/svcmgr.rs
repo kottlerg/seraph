@@ -77,7 +77,11 @@ const FIXTURE_PUBLISH_WAIT_MS: u64 = 10_000;
 /// death; the second read is queued on the provided endpoint until the
 /// restarted instance answers it with a new nonce. Were the death not routed,
 /// no instance would receive again and the call would block until the run's
-/// timeout.
+/// timeout. The fixture's recipe has `state = yes` (the image ships no
+/// directory for it), so svcmgr makes its state directory before the launch
+/// and the restart, and each serving instance writes its nonce there: the
+/// phase reads [`WORKER_INSTANCE`] after each nonce and requires the nonce
+/// that instance answered.
 ///
 /// The phase runs when the staged fixture set declares the fixture
 /// ([`super::fixtures`]) and is skipped otherwise; once staged, the name must
@@ -97,6 +101,7 @@ fn svcmgr_worker_fault_restart_phase(_caps: &Caps)
     let nonce = |what: &str| probe_nonce(fixture, phase, what);
 
     let before = nonce("first PROBE_INSTANCE");
+    assert_instance_recorded(WORKER_INSTANCE, before, phase);
     let msg = ipc::IpcMessage::new(probe::PROBE_FAULT_WORKER);
     // SAFETY: ipc_buf is the registered IPC buffer.
     let reply = unsafe { ipc::ipc_call(fixture, &msg, ipc_buf) }
@@ -112,13 +117,37 @@ fn svcmgr_worker_fault_restart_phase(_caps: &Caps)
         before, after,
         "svcmgr_worker_fault_restart: the same instance answered after its worker faulted"
     );
+    assert_instance_recorded(WORKER_INSTANCE, after, phase);
     let _ = syscall::cap_delete(fixture);
+}
+
+/// The worker-fault fixture's instance file, in the state directory its
+/// recipe's `state = yes` names (`services/fixtures/service-modes/src/crasher.rs`
+/// `INSTANCE_FILE`, there named in the fixture's own namespace).
+const WORKER_INSTANCE: &str = "/data/machine/state/crasher-worker/instance";
+
+/// The boot-fault fixture's instance file, as [`WORKER_INSTANCE`] is the
+/// worker-fault fixture's.
+const BOOT_FAULT_INSTANCE: &str = "/data/machine/state/crasher-boot/instance";
+
+/// Require the instance file `path` of a `state = yes` fixture to hold
+/// `nonce`, little-endian: the serving instance writes it before it answers,
+/// so it is there once that instance's nonce was read.
+fn assert_instance_recorded(path: &str, nonce: u64, phase: &str)
+{
+    let read = std::fs::read(path).unwrap_or_else(|e| panic!("{phase}: reading {path}: {e}"));
+    assert_eq!(
+        read,
+        nonce.to_le_bytes(),
+        "{phase}: {path} does not hold the nonce of the instance that answered"
+    );
 }
 
 /// The boot-fault fixture's token, which an instance that finds it removes
 /// before it dies (`services/fixtures/service-modes/src/crasher.rs` `BOOT_FAULT_TOKEN`, there
-/// named in the fixture's own namespace).
-const BOOT_FAULT_TOKEN: &str = "/data/crasher-boot/die-early";
+/// named in the fixture's own namespace), in the state directory its recipe's
+/// `state = yes` names.
+const BOOT_FAULT_TOKEN: &str = "/data/machine/state/crasher-boot/die-early";
 
 /// The name the boot-fault fixture provides.
 const BOOT_FAULT_NAME: &[u8] = b"crasher.boot";
@@ -129,8 +158,10 @@ const BOOT_FAULT_NAME: &[u8] = b"crasher.boot";
 /// `crasher` fixture's `boot-fault` role
 /// (`rootfs/system/config/svcmgr/tests/crasher-boot.svc`, `restart = on_failure`)
 /// removes the token [`BOOT_FAULT_TOKEN`] and faults before its request when
-/// it finds it, and otherwise serves `ipc::restart_probe_labels` on the name
-/// it provides. The data partition ships the token, so the first launch dies
+/// it finds it, and otherwise writes its nonce to [`BOOT_FAULT_INSTANCE`] and
+/// serves `ipc::restart_probe_labels` on the name it provides; the phase
+/// requires each nonce it reads in that file. The root partition ships the
+/// token in the fixture's state directory, so the first launch dies
 /// before its request: the phase reads an instance's nonce, which only an
 /// instance svcmgr started after routing that death can answer, and requires
 /// the token gone. It then writes the token, has a worker thread of the
@@ -164,6 +195,7 @@ fn svcmgr_boot_death_phase(_caps: &Caps)
     };
 
     let before = nonce("PROBE_INSTANCE after the first launch");
+    assert_instance_recorded(BOOT_FAULT_INSTANCE, before, phase);
     assert!(
         !recipe_staged(BOOT_FAULT_TOKEN, phase),
         "{phase}: the token is still there: no instance died before its bootstrap request"
@@ -185,6 +217,7 @@ fn svcmgr_boot_death_phase(_caps: &Caps)
         before, after,
         "{phase}: the same instance answered after its worker faulted"
     );
+    assert_instance_recorded(BOOT_FAULT_INSTANCE, after, phase);
     assert!(
         !recipe_staged(BOOT_FAULT_TOKEN, phase),
         "{phase}: the token is still there: the restart did not die before its request"

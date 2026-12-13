@@ -124,7 +124,8 @@ pub fn case(case: TestCase) -> Case
     use super::dma_confinement;
     use super::{
         blk_stall, cet, debug_port, enrolment, hotplug, kaslr, launch_stall, pstore, pstore_logd,
-        rollback, secureboot, shutdown, signing, storage_roles, terminal, tpm, vmgenid, wedge,
+        rollback, secureboot, shutdown, signing, storage_roles, terminal, tpm, varstore, vmgenid,
+        wedge,
     };
     match case
     {
@@ -154,6 +155,17 @@ pub fn case(case: TestCase) -> Case
             options: &[],
             weight: None,
             run: pstore::run,
+        },
+        // For each firmware, an attack boot that runs ktest's case on a seeded
+        // store, then, where the store is writable, a boot of the same store
+        // to the bootloader's floor line.
+        TestCase::Varstore => Case {
+            arches: &[(Arch::X86_64, 4), (Arch::Riscv64, 2)],
+            bundle: Harness::Ktest,
+            cell: Cell::Ci(Tester::Ktest),
+            options: &[],
+            weight: Some(90),
+            run: varstore::run,
         },
         // Three boots on one QEMU: a kernel fault and a warm reset, then the
         // fixture's orderly REBOOT.
@@ -784,9 +796,16 @@ mod tests
                 Shutdown
             ]
         );
+        assert_eq!(
+            cell_cases(Tester::Ktest, Arch::X86_64),
+            [Kaslr, Pstore, Varstore]
+        );
+        assert_eq!(
+            cell_cases(Tester::Ktest, Arch::Riscv64),
+            [Kaslr, Pstore, Varstore]
+        );
         for arch in [Arch::X86_64, Arch::Riscv64]
         {
-            assert_eq!(cell_cases(Tester::Ktest, arch), [Kaslr, Pstore]);
             assert_eq!(cell_cases(Tester::Svctest, arch), []);
         }
     }

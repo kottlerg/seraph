@@ -140,7 +140,7 @@ process creation to procmgr IPC.
 ### Root acquisition
 
 vfsd self-mounts the root partition at `/` on its own startup, then
-mounts the ESP at `/esp` and the data partition at `/data` (both
+mounts the ESP at `/esp` and the data partition at `/data/owners` (both
 best-effort), identifying the root partition by GPT type-GUID on the
 boot disk (`boot_protocol::role_guids::SERAPH_ROOT_<arch>`; see
 [Storage](../../../docs/storage.md)). Init issues no `MOUNT`; its only

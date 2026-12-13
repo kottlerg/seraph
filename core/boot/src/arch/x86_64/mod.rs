@@ -33,12 +33,84 @@ pub use paging::BootPageTable;
 use crate::error::BootError;
 use crate::firmware::FirmwareInfo;
 use crate::tables::{Acpi, TableMap};
-use crate::uefi::{EfiBootServices, EfiHandle, EfiSystemTable, allocate_pages_max_addr};
+use crate::uefi::{
+    EFI_SUCCESS, EfiBootServices, EfiGuid, EfiHandle, EfiSystemTable, allocate_pages_max_addr,
+};
 use boot_protocol::KernelMmio;
 use elf::EM_X86_64;
 
 /// ELF machine type expected for x86-64 kernel binaries.
 pub const EXPECTED_ELF_MACHINE: u16 = EM_X86_64;
+
+/// `EFI_MM_COMMUNICATION_PROTOCOL` (the PI specification's Management Mode
+/// Core Interface; the same GUID as `EFI_SMM_COMMUNICATION_PROTOCOL`), which a
+/// firmware installs when it runs its variable services in SMM.
+const EFI_MM_COMMUNICATION_PROTOCOL_GUID: EfiGuid = EfiGuid {
+    data1: 0xc68e_d8e2,
+    data2: 0x9dc6,
+    data3: 0x4cbd,
+    data4: [0x9d, 0x94, 0xdb, 0x65, 0xac, 0xc5, 0xc3, 0x32],
+};
+
+/// `EFI_MM_COMMUNICATION2_PROTOCOL`, its successor, which a firmware may
+/// install in its place.
+const EFI_MM_COMMUNICATION2_PROTOCOL_GUID: EfiGuid = EfiGuid {
+    data1: 0x378d_aedc,
+    data2: 0xf06b,
+    data3: 0x4446,
+    data4: [0x83, 0x14, 0x40, 0xab, 0x93, 0x3c, 0x87, 0xa3],
+};
+
+/// Log that the lock is not in force when the firmware installs neither MM
+/// communication protocol: such a firmware runs its variable services, and
+/// writes its variable store, at the operating system's own privilege, so the
+/// running system can rewrite the lock, the enrolled store and the floor for
+/// the boots after it, as it can on the OVMF build without SMM
+/// (docs/signing.md § Trust Store, The effective lock; docs/boot-media.md
+/// § Firmware Variable Store). A firmware that installs one writes the store
+/// from SMM; on OVMF's SMM build under QEMU no aperture covers the store and
+/// the device refuses a direct write, and elsewhere it is unverified, so the
+/// bootloader cannot tell and logs nothing. Called before
+/// the floor or the lock is read, so a boot that either refuses logs it too.
+///
+/// # Safety
+/// `bs` points to the firmware's boot services, before `ExitBootServices`.
+pub unsafe fn log_lock_reach(bs: *mut EfiBootServices)
+{
+    // SAFETY: caller contract.
+    let smm = unsafe { protocol_installed(bs, &EFI_MM_COMMUNICATION_PROTOCOL_GUID) }
+        // SAFETY: caller contract.
+        || unsafe { protocol_installed(bs, &EFI_MM_COMMUNICATION2_PROTOCOL_GUID) };
+    if !smm
+    {
+        crate::bprintln!(
+            "[--------] boot: lock: not in force: the running system can rewrite the firmware \
+             variable store"
+        );
+    }
+}
+
+/// Whether the firmware has a protocol of GUID `guid` installed.
+///
+/// # Safety
+/// `bs` points to the firmware's boot services, before `ExitBootServices`.
+unsafe fn protocol_installed(bs: *mut EfiBootServices, guid: &EfiGuid) -> bool
+{
+    let mut iface: *mut core::ffi::c_void = core::ptr::null_mut();
+    // SAFETY: `bs` points to valid boot services (caller contract), so the
+    // `locate_protocol` entry is readable.
+    let locate_protocol_fn = unsafe { (*bs).locate_protocol };
+    // SAFETY: bs is valid; locate_protocol fills iface on success, and the
+    // interface is not used.
+    let status = unsafe {
+        locate_protocol_fn(
+            core::ptr::from_ref(guid),
+            core::ptr::null_mut(),
+            core::ptr::addr_of_mut!(iface),
+        )
+    };
+    status == EFI_SUCCESS && !iface.is_null()
+}
 
 /// Reserve a 4 KiB page for the AP startup trampoline.
 ///

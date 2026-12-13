@@ -12,8 +12,14 @@
 //! teardown of the mount once its restart budget is spent
 //! (services/vfsd/docs/namespace-composition.md § Driver restart).
 //!
-//! The phases run in order and leave `/data` mounted again, with svctest's
-//! cwd set to it, as the phases before them found it.
+//! While the data partition is unmounted, `/data/owners` is vfsd's empty
+//! synthetic directory, never the root filesystem's: no path, in any case or
+//! spelling the root's FAT driver would match, reaches the copy of the
+//! partition's files the image puts on the root filesystem as a decoy
+//! (docs/storage.md § GPT Role-GUID Discovery).
+//!
+//! The phases run in order and leave `/data/owners` mounted again, with
+//! svctest's cwd set to it, as the phases before them found it.
 
 use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::os::seraph::{current_ipc_buf, startup_info};
@@ -56,8 +62,37 @@ pub fn phases() -> &'static [Phase]
 }
 
 /// The process name vfsd gives the fs driver it starts for a mount at
-/// `/data`: `fatfs:` and the mount path.
-const DATA_DRIVER_NAME: &[u8] = b"fatfs:/data";
+/// [`OWNERS`]: `fatfs:` and the mount path.
+const DATA_DRIVER_NAME: &[u8] = b"fatfs:/data/owners";
+
+/// Where the data partition mounts, owners' storage.
+pub(super) const OWNERS: &str = "/data/owners";
+
+/// A directory of the data partition, svctest's own, which is not found
+/// below [`OWNERS`] while the partition is unmounted.
+const DATA_DIR: &str = "/data/owners/svctest";
+
+/// A file of the data partition (16 KiB), the one the phases read, hold open,
+/// and map. A read of at most `READ_INLINE_THRESHOLD` bytes takes std's
+/// inline path, a read of a page its memory-cap path.
+const DATA_FILE: &str = "/data/owners/svctest/large.bin";
+
+/// [`DATA_FILE`] relative to svctest's cwd, [`OWNERS`].
+const DATA_FILE_RELATIVE: &str = "svctest/large.bin";
+
+/// Paths that differ from [`DATA_FILE`] only in case or by a trailing dot,
+/// which the root filesystem's FAT driver would resolve to the decoy copy of
+/// it the image carries on the root: vfsd relays none of them, mounted or
+/// not.
+const DECOY_SPELLINGS: [&str; 3] = [
+    "/data/OWNERS/svctest/large.bin",
+    "/DATA/owners/svctest/large.bin",
+    "/data/owners./svctest/large.bin",
+];
+
+/// The machine-state directory, on the root filesystem: it resolves whether
+/// or not the data partition is mounted.
+const MACHINE_DIR: &str = "/data/machine";
 
 /// How long [`driver_death_phase`] waits, at most, for vfsd to restart the
 /// driver it killed, or to tear down its mount: a restart creates the driver
@@ -78,9 +113,9 @@ pub(super) const SHADOWED_DIR: &str = "/system/config/svcmgr/tests";
 
 /// Whether a storage statement is staged on the root filesystem. Only
 /// `mkdisk --split-data` stages one, naming the data partition of the second
-/// disk for `/data`; vfsd then resolves the data role at any other path on
+/// disk for [`OWNERS`]; vfsd then resolves the data role at any other path on
 /// the boot disk, which carries no data partition, so the partition mounts
-/// at `/data` alone and a phase that mounts it elsewhere cannot run
+/// at [`OWNERS`] alone and a phase that mounts it elsewhere cannot run
 /// (docs/storage.md § GPT Role-GUID Discovery).
 pub(super) fn data_named_for_data_path() -> bool
 {
@@ -141,6 +176,18 @@ fn call(cap: u64, msg: &ipc::IpcMessage, what: &str) -> ipc::IpcMessage
 /// `SUCCESS`, and drop the namespace SEND the reply carries.
 pub(super) fn mount_data(caps: &Caps, path: &str)
 {
+    let label = mount_data_label(caps, path);
+    assert_eq!(
+        label,
+        ipc::vfsd_errors::SUCCESS,
+        "MOUNT of the data partition at {path} must succeed (got {label:#x})"
+    );
+}
+
+/// The reply label of a `MOUNT` of the data partition at `path` through
+/// `caps.vfsd_mount`, the namespace SEND a reply carries dropped.
+fn mount_data_label(caps: &Caps, path: &str) -> u64
+{
     let msg = ipc::IpcMessage::builder(ipc::vfsd_labels::MOUNT)
         .word(0, ROLE_DATA)
         .word(1, path.len() as u64)
@@ -154,23 +201,36 @@ pub(super) fn mount_data(caps: &Caps, path: &str)
     {
         let _ = syscall::cap_delete(cap);
     }
+    reply.label
+}
+
+/// Force-unmount [`OWNERS`], asserting `SUCCESS`.
+pub(super) fn force_unmount_data(caps: &Caps)
+{
+    let reply = unmount(caps.vfsd_mount, OWNERS, FORCED);
     assert_eq!(
         reply.label,
         ipc::vfsd_errors::SUCCESS,
-        "MOUNT of the data partition at {path} must succeed (got {:#x})",
+        "forced UNMOUNT of {OWNERS} must succeed (got {:#x})",
         reply.label
     );
 }
 
-/// Force-unmount `/data`, asserting `SUCCESS`.
-pub(super) fn force_unmount_data(caps: &Caps)
+/// Assert none of [`DECOY_SPELLINGS`] resolves, and [`MACHINE_DIR`] does;
+/// `when` names the state of the mount.
+fn assert_decoy_unreachable(when: &str)
 {
-    let reply = unmount(caps.vfsd_mount, "/data", FORCED);
-    assert_eq!(
-        reply.label,
-        ipc::vfsd_errors::SUCCESS,
-        "forced UNMOUNT of /data must succeed (got {:#x})",
-        reply.label
+    for path in DECOY_SPELLINGS
+    {
+        assert_eq!(
+            std::fs::metadata(path).map_err(|e| e.kind()).err(),
+            Some(std::io::ErrorKind::NotFound),
+            "{path} must not resolve {when}: it names the root filesystem's decoy"
+        );
+    }
+    assert!(
+        std::fs::metadata(MACHINE_DIR).is_ok_and(|m| m.is_dir()),
+        "{MACHINE_DIR} must resolve as a directory {when}"
     );
 }
 
@@ -203,15 +263,16 @@ fn unmount_refusals_phase(caps: &Caps)
         caps.vfsd_deny, 0,
         "vfsd_unmount_refusals: no vfsd.deny seed"
     );
-    let expected = std::fs::read("/data/test.txt").expect("read /data/test.txt");
+    let expected = std::fs::read(DATA_FILE).expect("read the data file");
+    assert_decoy_unreachable("with the data partition mounted");
 
-    let label = unmount(caps.vfsd_deny, "/data", UNFORCED).label;
+    let label = unmount(caps.vfsd_deny, OWNERS, UNFORCED).label;
     assert_eq!(
         label,
         ipc::vfsd_errors::UNAUTHORIZED,
         "UNMOUNT without MOUNT_AUTHORITY must reply UNAUTHORIZED (got {label:#x})"
     );
-    let label = unmount(caps.vfsd_deny, "/data", FORCED).label;
+    let label = unmount(caps.vfsd_deny, OWNERS, FORCED).label;
     assert_eq!(
         label,
         ipc::vfsd_errors::UNAUTHORIZED,
@@ -223,7 +284,7 @@ fn unmount_refusals_phase(caps: &Caps)
         ipc::vfsd_errors::UNAUTHORIZED,
         "UNMOUNT of / must reply UNAUTHORIZED (got {label:#x})"
     );
-    for path in ["/svctest-no-mount", "/system/config"]
+    for path in ["/svctest-no-mount", "/system/config", "/data", MACHINE_DIR]
     {
         let label = unmount(caps.vfsd_mount, path, FORCED).label;
         assert_eq!(
@@ -233,8 +294,8 @@ fn unmount_refusals_phase(caps: &Caps)
         );
     }
     let wrong = unmount_request(
-        b"/data",
-        5,
+        OWNERS.as_bytes(),
+        OWNERS.len() as u64,
         u64::from(ipc::VFSD_LABELS_VERSION).wrapping_add(1),
         FORCED,
     );
@@ -244,8 +305,13 @@ fn unmount_refusals_phase(caps: &Caps)
         ipc::vfsd_errors::LABEL_VERSION_MISMATCH,
         "UNMOUNT with another VFSD_LABELS_VERSION must be refused (got {label:#x})"
     );
-    // One data word of path bytes (8), against a stated length of 20.
-    let short = unmount_request(b"/data", 20, u64::from(ipc::VFSD_LABELS_VERSION), FORCED);
+    // Two data words of path bytes (16), against a stated length of 28.
+    let short = unmount_request(
+        OWNERS.as_bytes(),
+        28,
+        u64::from(ipc::VFSD_LABELS_VERSION),
+        FORCED,
+    );
     let label = call(caps.vfsd_mount, &short, "UNMOUNT (short path)").label;
     assert_eq!(
         label,
@@ -254,30 +320,30 @@ fn unmount_refusals_phase(caps: &Caps)
     );
 
     assert_eq!(
-        std::fs::read("/data/test.txt").expect("read /data/test.txt after the refusals"),
+        std::fs::read(DATA_FILE).expect("read the data file after the refusals"),
         expected,
-        "/data/test.txt changed across refused UNMOUNTs"
+        "{DATA_FILE} changed across refused UNMOUNTs"
     );
 }
 
-/// With files open on `/data`, an unforced `UNMOUNT` replies `BUSY` with the
-/// open count and keeps the mount; a forced one succeeds, and every cap the
-/// unmount killed then fails in std with `StaleNetworkFileHandle`: an open
-/// `File` on the inline and the memory-cap read paths, a `ReadDir` made
-/// before, and a relative path through the cwd svctest set to `/data`.
+/// With files open on [`OWNERS`], an unforced `UNMOUNT` replies `BUSY`
+/// with the open count and keeps the mount; a forced one succeeds, and every
+/// cap the unmount killed then fails in std with `StaleNetworkFileHandle`:
+/// an open `File` on the inline and the memory-cap read paths, a `ReadDir`
+/// made before, and a relative path through the cwd svctest set to
+/// [`OWNERS`].
 fn unmount_busy_then_forced_phase(caps: &Caps)
 {
-    let expected = std::fs::read("/data/test.txt").expect("read /data/test.txt");
-    let mut small = std::fs::File::open("/data/test.txt").expect("open /data/test.txt");
-    let mut large =
-        std::fs::File::open("/data/svctest/large.bin").expect("open /data/svctest/large.bin");
-    let mut listing = std::fs::read_dir("/data").expect("read_dir /data");
+    let expected = std::fs::read(DATA_FILE).expect("read the data file");
+    let mut small = std::fs::File::open(DATA_FILE).expect("open the data file");
+    let mut large = std::fs::File::open(DATA_FILE).expect("open the data file again");
+    let mut listing = std::fs::read_dir(OWNERS).expect("read_dir of the mount");
 
-    let reply = unmount(caps.vfsd_mount, "/data", UNFORCED);
+    let reply = unmount(caps.vfsd_mount, OWNERS, UNFORCED);
     assert_eq!(
         reply.label,
         ipc::vfsd_errors::BUSY,
-        "UNMOUNT of /data with files open must reply BUSY (got {:#x})",
+        "UNMOUNT of {OWNERS} with files open must reply BUSY (got {:#x})",
         reply.label
     );
     assert!(
@@ -288,31 +354,28 @@ fn unmount_busy_then_forced_phase(caps: &Caps)
     let mut text = Vec::new();
     small
         .read_to_end(&mut text)
-        .expect("read /data/test.txt through the open File after BUSY");
-    assert_eq!(
-        text, expected,
-        "/data/test.txt changed across a BUSY UNMOUNT"
-    );
+        .expect("read the data file through the open File after BUSY");
+    assert_eq!(text, expected, "{DATA_FILE} changed across a BUSY UNMOUNT");
     assert!(
-        std::fs::metadata("test.txt").is_ok_and(|m| m.is_file()),
-        "the relative path test.txt no longer resolves after BUSY"
+        std::fs::metadata(DATA_FILE_RELATIVE).is_ok_and(|m| m.is_file()),
+        "the relative path {DATA_FILE_RELATIVE} no longer resolves after BUSY"
     );
 
     force_unmount_data(caps);
-    small.seek(SeekFrom::Start(0)).expect("seek /data/test.txt");
+    small.seek(SeekFrom::Start(0)).expect("seek the data file");
     let mut inline = [0u8; 8];
     assert_stale(
         small.read(&mut inline),
-        "an inline read of the open /data/test.txt",
+        "an inline read of the open data file",
     );
     let mut page = vec![0u8; 4096];
-    assert_stale(large.read(&mut page), "a frame read of the open large.bin");
+    assert_stale(large.read(&mut page), "a frame read of the open data file");
     assert_stale(
         listing.next().expect("a ReadDir reports its failure"),
         "the next entry of a ReadDir made before",
     );
     assert_stale(
-        std::fs::metadata("test.txt"),
+        std::fs::metadata(DATA_FILE_RELATIVE),
         "metadata of a path relative to the cwd",
     );
     assert_stale(
@@ -328,53 +391,81 @@ fn unmount_busy_then_forced_phase(caps: &Caps)
     );
 }
 
-/// With `/data` unmounted its path falls through to the root filesystem,
-/// which has no `data` directory: the path is not found and `/` does not list
-/// it. The data partition mounted over [`SHADOWED_DIR`], a directory the
-/// root filesystem has, shadows it while mounted, the tree around it still
-/// resolving, and the directory's own entries come back through the
-/// fall-through once it is unmounted. With the data partition named for
-/// `/data` alone ([`data_named_for_data_path`]) the phase ends before that
-/// mount.
+/// With [`OWNERS`] unmounted it is vfsd's empty synthetic directory: it
+/// resolves as a directory that lists nothing, [`DATA_DIR`] below it is not
+/// found, though the root filesystem carries a decoy copy of it, and none of
+/// [`DECOY_SPELLINGS`] resolves either, while `/data` still lists `machine`
+/// from the root filesystem beside `owners`. A mount of the data partition,
+/// though it is free, is refused at `/data` and at and below [`MACHINE_DIR`]
+/// (`TABLE_FULL`), and [`MACHINE_DIR`] still resolves. Mounted over
+/// [`SHADOWED_DIR`], a directory the root filesystem has, the data partition
+/// shadows that directory while mounted, the tree around it still resolving,
+/// and the directory's own entries come back through the fall-through once it
+/// is unmounted. With the data partition named for [`OWNERS`] alone
+/// ([`data_named_for_data_path`]) the phase ends before those mounts.
 fn unmount_falls_through_phase(caps: &Caps)
 {
-    let root_names = || -> Vec<String> {
-        std::fs::read_dir("/")
-            .expect("read_dir /")
+    let names = |dir: &str| -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("read_dir {dir}: {e:?}"))
             .map(|e| {
-                e.expect("a / entry")
+                e.unwrap_or_else(|e| panic!("an entry of {dir}: {e:?}"))
                     .file_name()
                     .into_string()
                     .expect("UTF-8 name")
             })
             .collect()
     };
-    let missing = std::fs::metadata("/data").map(|m| m.is_dir());
-    assert_eq!(
-        missing.as_ref().map_err(std::io::Error::kind),
-        Err(std::io::ErrorKind::NotFound),
-        "unmounted /data must fall through to the root fs, which has no data directory"
-    );
     assert!(
-        !root_names().iter().any(|n| n == "data"),
-        "/ lists data while /data is unmounted"
+        std::fs::metadata(OWNERS).is_ok_and(|m| m.is_dir()),
+        "unmounted {OWNERS} must stay a directory"
+    );
+    assert_eq!(
+        names(OWNERS),
+        Vec::<String>::new(),
+        "unmounted {OWNERS} must list nothing"
+    );
+    assert_eq!(
+        std::fs::metadata(DATA_DIR).map_err(|e| e.kind()).err(),
+        Some(std::io::ErrorKind::NotFound),
+        "{DATA_DIR} must not resolve with the data partition unmounted"
+    );
+    assert_decoy_unreachable("with the data partition unmounted");
+    let data = names("/data");
+    assert!(
+        data.iter().any(|n| n == "owners") && data.iter().any(|n| n == "machine"),
+        "/data must list owners and machine while {OWNERS} is unmounted (lists {data:?})"
     );
 
     if data_named_for_data_path()
     {
         std::os::seraph::log!(
             "vfsd_unmount_falls_through: shadow case skipped: storage statement names the data \
-             partition for /data"
+             partition for /data/owners"
         );
         return;
     }
+    for path in ["/data", MACHINE_DIR, "/data/machine/log"]
+    {
+        let label = mount_data_label(caps, path);
+        assert_eq!(
+            label,
+            ipc::vfsd_errors::TABLE_FULL,
+            "MOUNT of the free data partition at {path} must reply TABLE_FULL (got {label:#x})"
+        );
+    }
+    assert!(
+        std::fs::metadata(MACHINE_DIR).is_ok_and(|m| m.is_dir()),
+        "{MACHINE_DIR} must resolve after the refused mounts"
+    );
     let svc = std::fs::read(SHADOWED_FILE).expect("read the shadowed file before the mount");
     mount_data(caps, SHADOWED_DIR);
-    let shadowed_test = format!("{SHADOWED_DIR}/test.txt");
-    let data_text = std::fs::read(&shadowed_test).expect("read test.txt of the data partition");
+    let shadowed_test = format!("{SHADOWED_DIR}/{DATA_FILE_RELATIVE}");
+    let data_text =
+        std::fs::read(&shadowed_test).expect("read the data file through the shadowing mount");
     assert!(
         !data_text.is_empty(),
-        "the data partition's test.txt is empty"
+        "the data partition's {DATA_FILE_RELATIVE} is empty"
     );
     assert_eq!(
         std::fs::metadata(SHADOWED_FILE).map_err(|e| e.kind()).err(),
@@ -386,7 +477,7 @@ fn unmount_falls_through_phase(caps: &Caps)
         "/system/config/svcmgr/services no longer resolves beside the mount"
     );
     assert!(
-        root_names().iter().any(|n| n == "system"),
+        names("/").iter().any(|n| n == "system"),
         "/ does not list system with a mount below it"
     );
 
@@ -410,39 +501,41 @@ fn unmount_falls_through_phase(caps: &Caps)
         "{shadowed_test} still resolves after the unmount"
     );
     std::os::seraph::log!(
-        "vfsd_unmount_falls_through: {SHADOWED_DIR} visible again with /data unmounted"
+        "vfsd_unmount_falls_through: {SHADOWED_DIR} visible again with {OWNERS} unmounted"
     );
 }
 
-/// The data partition mounts at `/data` again: its files read as before the
-/// unmount, `/` lists `data`, and svctest's cwd is set to it again.
+/// The data partition mounts at [`OWNERS`] again: its files read as before
+/// the unmount, none of [`DECOY_SPELLINGS`] resolves, and svctest's cwd is
+/// set to it again.
 fn unmount_remount_phase(caps: &Caps)
 {
-    mount_data(caps, "/data");
-    let text = std::fs::read("/data/test.txt").expect("read /data/test.txt after the remount");
-    assert!(
-        !text.is_empty(),
-        "/data/test.txt is empty after the remount"
-    );
-    std::env::set_current_dir("/data").expect("set_current_dir(/data) after the remount");
+    mount_data(caps, OWNERS);
+    let text = std::fs::read(DATA_FILE).expect("read the data file after the remount");
+    assert!(!text.is_empty(), "{DATA_FILE} is empty after the remount");
+    assert_decoy_unreachable("with the data partition mounted again");
+    set_cwd_to_owners();
     assert_eq!(
-        std::fs::read("test.txt").expect("read test.txt relative to the restored cwd"),
+        std::fs::read(DATA_FILE_RELATIVE).expect("read the data file relative to the restored cwd"),
         text,
-        "test.txt differs relative to the restored cwd"
-    );
-    assert!(
-        std::fs::metadata("/data/svctest/large.bin").is_ok_and(|m| m.is_file()),
-        "/data/svctest/large.bin missing after the remount"
+        "{DATA_FILE_RELATIVE} differs relative to the restored cwd"
     );
 }
 
-/// A child maps a cache page of `/data/test.txt` read-only and records its
-/// bytes; `/data` is force-unmounted under it, which revokes the page's caps
+/// Set svctest's cwd to [`OWNERS`], as its recipe starts it, after a remount.
+pub(super) fn set_cwd_to_owners()
+{
+    std::env::set_current_dir(OWNERS)
+        .unwrap_or_else(|e| panic!("set_current_dir({OWNERS}) after the remount: {e:?}"));
+}
+
+/// A child maps a cache page of [`DATA_FILE`] read-only and records its
+/// bytes; [`OWNERS`] is force-unmounted under it, which revokes the page's caps
 /// and ends the driver; the child then reads the page again. An established
 /// mapping outlives the revoke of the cap it was made through
 /// (docs/capability-model.md § Revocation), so the child must read the same
-/// stale bytes and exit 0; a fault would kill it. `/data` is mounted again
-/// afterwards.
+/// stale bytes and exit 0; a fault would kill it. [`OWNERS`] is mounted
+/// again afterwards.
 fn unmount_stale_mapping_phase(caps: &Caps)
 {
     let mut child = Command::new("/system/tests/svctest")
@@ -484,44 +577,44 @@ fn unmount_stale_mapping_phase(caps: &Caps)
          ({status})"
     );
 
-    mount_data(caps, "/data");
-    std::env::set_current_dir("/data").expect("set_current_dir(/data) after the remount");
+    mount_data(caps, OWNERS);
+    set_cwd_to_owners();
 }
 
 /// vfsd restarts the fs driver of a mount below `/` that dies, as long as
 /// the mount's restart budget allows, then tears the mount down and keeps its
 /// disk.
 ///
-/// `/data` is mounted again, which gives it a whole budget, and its driver is
-/// found by name (`LIST_PROCESSES`): the one process named `fatfs:/data`
-/// not listed before. `RESTART_BURST` times, with a file open on the mount,
+/// [`OWNERS`] is mounted again, which gives it a whole budget, and its
+/// driver is found by name (`LIST_PROCESSES`): the one process named
+/// `fatfs:/data/owners` not listed before. `RESTART_BURST` times, with a file open on the mount,
 /// svctest kills the driver through an attach (`logd_restart::kill`), the
 /// first time by a worker thread's exit and then its main thread's, with
 /// another code (`thread_exits::end_two`), after which vfsd's line about the
 /// death must carry the worker's code, the driver's one exit reason; and
-/// vfsd starts another: a new `fatfs:/data` is listed and
-/// `/data/test.txt` reads again by its path, while `/data` is never
-/// resolved through the root filesystem meanwhile (it is never not found),
-/// and the file open on the dead driver fails with
+/// vfsd starts another: a new `fatfs:/data/owners` is listed and
+/// [`DATA_FILE`] reads again by its path, while it is never not found
+/// meanwhile, and the file open on the dead driver fails with
 /// `StaleNetworkFileHandle`. The next death, within the budget's window,
 /// finds the budget spent: vfsd tears the mount down without the driver,
-/// `/data` falls through to the root filesystem and is not found, and a
-/// `MOUNT` at `/data`, which vfsd refuses until the teardown ends, then
-/// succeeds on the same disk, which vfsd still holds. svctest's cwd is set to
-/// `/data` again.
+/// [`OWNERS`] is its empty synthetic directory again, [`DATA_DIR`] is not
+/// found and none of [`DECOY_SPELLINGS`] resolves, and a `MOUNT` at
+/// [`OWNERS`], which vfsd refuses until the teardown ends, then succeeds on
+/// the same disk, which vfsd still holds. svctest's cwd is set to [`OWNERS`]
+/// again.
 fn driver_death_phase(caps: &Caps)
 {
     let authority = caps.debug_authority;
     assert_ne!(authority, 0, "vfsd_driver_death: no debug authority");
     force_unmount_data(caps);
     let mut seen = data_drivers(authority);
-    mount_data(caps, "/data");
+    mount_data(caps, OWNERS);
     let mut driver = new_data_driver(authority, &seen)
         .expect("vfsd_driver_death: LIST_PROCESSES lists no new fatfs after the MOUNT");
     let first_kill = Instant::now();
     for restart in 1..=restart_budget::RESTART_BURST
     {
-        let mut open = std::fs::File::open("/data/test.txt").expect("open /data/test.txt");
+        let mut open = std::fs::File::open(DATA_FILE).expect("open the data file");
         seen.push(driver);
         if restart == 1
         {
@@ -529,7 +622,11 @@ fn driver_death_phase(caps: &Caps)
         }
         else
         {
-            super::logd_restart::kill(authority, driver, "vfsd_driver_death: the /data fatfs");
+            super::logd_restart::kill(
+                authority,
+                driver,
+                "vfsd_driver_death: the /data/owners fatfs",
+            );
         }
         driver = await_restart(authority, &seen, restart);
         if restart == 1
@@ -544,10 +641,15 @@ fn driver_death_phase(caps: &Caps)
     }
     let restarted_in = first_kill.elapsed().as_millis();
 
-    let mut open = std::fs::File::open("/data/test.txt").expect("open /data/test.txt");
+    let mut open = std::fs::File::open(DATA_FILE).expect("open the data file");
     seen.push(driver);
-    super::logd_restart::kill(authority, driver, "vfsd_driver_death: the /data fatfs");
+    super::logd_restart::kill(
+        authority,
+        driver,
+        "vfsd_driver_death: the /data/owners fatfs",
+    );
     let fell_through = await_teardown(authority, &seen, first_kill);
+    assert_decoy_unreachable("once vfsd tore the mount down");
     remount_data_after_teardown(caps);
     let mut bytes = [0u8; 8];
     assert_stale(
@@ -555,12 +657,9 @@ fn driver_death_phase(caps: &Caps)
         "a read of a file open on the dead driver's mount",
     );
     drop(open);
-    let text = std::fs::read("/data/test.txt").expect("read /data/test.txt after the remount");
-    assert!(
-        !text.is_empty(),
-        "/data/test.txt is empty after the remount"
-    );
-    std::env::set_current_dir("/data").expect("set_current_dir(/data) after the remount");
+    let text = std::fs::read(DATA_FILE).expect("read the data file after the remount");
+    assert!(!text.is_empty(), "{DATA_FILE} is empty after the remount");
+    set_cwd_to_owners();
     std::os::seraph::log!(
         "vfsd_driver_death: restart budget spent, restarts={} restarted_in={restarted_in} ms \
          fell_through={fell_through} ms",
@@ -575,7 +674,7 @@ const WORKER_EXIT_CODE: u32 = 43;
 /// ended the driver.
 const MAIN_EXIT_CODE: u32 = 44;
 
-/// End the `/data` driver `driver` from a worker thread, with
+/// End the [`OWNERS`] driver `driver` from a worker thread, with
 /// `SYS_ASPACE_EXIT` of [`WORKER_EXIT_CODE`], and then have its main thread
 /// exit with [`MAIN_EXIT_CODE`] (`thread_exits::end_two`): the driver's end
 /// is the worker's, and the main thread's own end, which posts to its
@@ -587,7 +686,7 @@ fn end_from_a_worker(authority: u64, driver: u64)
         driver,
         MAIN_EXIT_CODE,
         WORKER_EXIT_CODE,
-        "vfsd_driver_death: the /data fatfs",
+        "vfsd_driver_death: the /data/owners fatfs",
     );
 }
 
@@ -616,7 +715,7 @@ fn require_worker_reason(query: u64)
     );
 }
 
-/// The badges of the processes `LIST_PROCESSES` lists as the `/data`
+/// The badges of the processes `LIST_PROCESSES` lists as the [`OWNERS`]
 /// mount's fs driver.
 fn data_drivers(authority: u64) -> Vec<u64>
 {
@@ -631,8 +730,8 @@ fn data_drivers(authority: u64) -> Vec<u64>
     listed.into_inner()
 }
 
-/// The badge of a process listed as the `/data` mount's fs driver that is
-/// not in `seen`.
+/// The badge of a process listed as the [`OWNERS`] mount's fs driver that
+/// is not in `seen`.
 fn new_data_driver(authority: u64, seen: &[u64]) -> Option<u64>
 {
     super::crash::find_listed(authority, |badge, name| {
@@ -641,23 +740,23 @@ fn new_data_driver(authority: u64, seen: &[u64]) -> Option<u64>
     .map(|(badge, _)| badge)
 }
 
-/// Wait for vfsd's `restart`-th restart of the `/data` driver, whose
+/// Wait for vfsd's `restart`-th restart of the [`OWNERS`] driver, whose
 /// earlier instances are `seen`, and return the new driver's badge: once a
-/// driver not in `seen` is listed and `/data/test.txt` reads by its path.
-/// Until then `/data` must not be not found, which would be its fall-through
-/// to the root filesystem.
+/// driver not in `seen` is listed and [`DATA_FILE`] reads by its path.
+/// Until then [`DATA_FILE`] must not be not found, which would be the mount's
+/// teardown.
 fn await_restart(authority: u64, seen: &[u64], restart: u32) -> u64
 {
     let start = Instant::now();
     loop
     {
-        match std::fs::read("/data/test.txt")
+        match std::fs::read(DATA_FILE)
         {
             Ok(text) =>
             {
                 assert!(
                     !text.is_empty(),
-                    "vfsd_driver_death: /data/test.txt is empty after restart {restart}"
+                    "vfsd_driver_death: {DATA_FILE} is empty after restart {restart}"
                 );
                 if let Some(driver) = new_data_driver(authority, seen)
                 {
@@ -667,22 +766,22 @@ fn await_restart(authority: u64, seen: &[u64], restart: u32) -> u64
             Err(e) => assert_ne!(
                 e.kind(),
                 std::io::ErrorKind::NotFound,
-                "vfsd_driver_death: /data fell through to the root fs during restart {restart}"
+                "vfsd_driver_death: {DATA_FILE} was not found during restart {restart}"
             ),
         }
         assert!(
             start.elapsed() < DEATH_TIMEOUT,
-            "vfsd_driver_death: restart {restart} of the /data driver did not end within \
+            "vfsd_driver_death: restart {restart} of the {OWNERS} driver did not end within \
              {DEATH_TIMEOUT:?}"
         );
         std::thread::sleep(DEATH_POLL);
     }
 }
 
-/// Wait for vfsd to tear `/data` down after a death that finds its restart
-/// budget spent, the budget's window having opened at `first_kill` or
-/// later: once `/data` is not found, its fall-through to the root
-/// filesystem. A new driver listed instead, beside the earlier ones `seen`,
+/// Wait for vfsd to tear [`OWNERS`] down after a death that finds its
+/// restart budget spent, the budget's window having opened at `first_kill`
+/// or later: once [`DATA_DIR`] is not found below an [`OWNERS`] that is
+/// still a directory, vfsd's empty synthetic one. A new driver listed instead, beside the earlier ones `seen`,
 /// is a restart past the budget while the window since `first_kill` has not
 /// passed, and a phase that missed its precondition once it has. Returns how
 /// long the teardown took, in milliseconds.
@@ -690,10 +789,13 @@ fn await_teardown(authority: u64, seen: &[u64], first_kill: Instant) -> u128
 {
     let start = Instant::now();
     let window = Duration::from_nanos(restart_budget::RESTART_WINDOW_NS);
-    while !matches!(
-        std::fs::metadata("/data").map_err(|e| e.kind()),
-        Err(std::io::ErrorKind::NotFound)
-    )
+    let torn_down = || {
+        matches!(
+            std::fs::metadata(DATA_DIR).map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::NotFound)
+        ) && std::fs::metadata(OWNERS).is_ok_and(|m| m.is_dir())
+    };
+    while !torn_down()
     {
         if new_data_driver(authority, seen).is_some()
         {
@@ -704,7 +806,7 @@ fn await_teardown(authority: u64, seen: &[u64], first_kill: Instant) -> u128
             let since = first_kill.elapsed();
             assert!(
                 since >= window,
-                "vfsd_driver_death: vfsd restarted the /data driver past its budget, {since:?} \
+                "vfsd_driver_death: vfsd restarted the {OWNERS} driver past its budget, {since:?} \
                  after the first kill, within the {window:?} window"
             );
             panic!(
@@ -714,23 +816,23 @@ fn await_teardown(authority: u64, seen: &[u64], first_kill: Instant) -> u128
         }
         assert!(
             start.elapsed() < DEATH_TIMEOUT,
-            "vfsd_driver_death: /data still resolves {DEATH_TIMEOUT:?} after its driver died \
-             with the budget spent"
+            "vfsd_driver_death: {DATA_DIR} still resolves {DEATH_TIMEOUT:?} after its driver \
+             died with the budget spent"
         );
         std::thread::sleep(DEATH_POLL);
     }
     start.elapsed().as_millis()
 }
 
-/// Mount the data partition at `/data` once vfsd has ended the teardown of
+/// Mount the data partition at [`OWNERS`] once vfsd has ended the teardown of
 /// the mount there: `TABLE_FULL` while the removal is under way, then
 /// `SUCCESS`, within [`DEATH_TIMEOUT`].
 fn remount_data_after_teardown(caps: &Caps)
 {
     let msg = ipc::IpcMessage::builder(ipc::vfsd_labels::MOUNT)
         .word(0, ROLE_DATA)
-        .word(1, 5)
-        .bytes(2, b"/data")
+        .word(1, OWNERS.len() as u64)
+        .bytes(2, OWNERS.as_bytes())
         .build();
     let ipc_buf = current_ipc_buf();
     let start = Instant::now();
@@ -750,13 +852,13 @@ fn remount_data_after_teardown(caps: &Caps)
         assert_eq!(
             reply.label,
             ipc::vfsd_errors::TABLE_FULL,
-            "vfsd_driver_death: MOUNT at /data after the death must succeed once the teardown \
+            "vfsd_driver_death: MOUNT at {OWNERS} after the death must succeed once the teardown \
              ends (got {:#x}; NO_MOUNT: the disk was taken as removed)",
             reply.label
         );
         assert!(
             start.elapsed() < DEATH_TIMEOUT,
-            "vfsd_driver_death: the teardown of /data did not end within {DEATH_TIMEOUT:?}"
+            "vfsd_driver_death: the teardown of {OWNERS} did not end within {DEATH_TIMEOUT:?}"
         );
         std::thread::sleep(DEATH_POLL);
     }
@@ -771,7 +873,7 @@ pub fn reentry_main(role: &str)
     }
 }
 
-/// The `stale-map-child`: open `/data/test.txt` (no release SEND), take its
+/// The `stale-map-child`: open [`DATA_FILE`] (no release SEND), take its
 /// first cache page with `FS_READ_MEMORY`, map it read-only, record its first
 /// [`MAPPED_BYTES`] bytes, and print `mapped`; then, once stdin gives a line,
 /// read the page again. Exit codes: 0 = the same bytes, 3 = other bytes, 2 =
@@ -792,13 +894,15 @@ fn stale_map_child_main() -> !
     std::process::exit(if after == before { 0 } else { 3 })
 }
 
-/// Map the first cache page of `/data/test.txt` read-only and return the
+/// Map the first cache page of [`DATA_FILE`] read-only and return the
 /// page's address with its first [`MAPPED_BYTES`] bytes.
 fn map_test_page(ipc_buf: *mut u64) -> Option<(u64, [u8; MAPPED_BYTES])>
 {
-    let root = std::os::seraph::root_dir_cap();
-    let (data, _, _) = ns_lookup(root, b"data", 0xFFFF, ipc_buf).ok()?;
-    let (node, _, _) = ns_lookup(data, b"test.txt", 0xFFFF, ipc_buf).ok()?;
+    let mut node = std::os::seraph::root_dir_cap();
+    for name in DATA_FILE.split('/').filter(|n| !n.is_empty())
+    {
+        node = ns_lookup(node, name.as_bytes(), 0xFFFF, ipc_buf).ok()?.0;
+    }
     let open = fs_open(node, 0, ipc_buf).ok()?;
     let (page, valid) = fs_read_memory(open, 0, 1, ipc_buf).ok()?;
     if page == 0 || valid < MAPPED_BYTES as u64

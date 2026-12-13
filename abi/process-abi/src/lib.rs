@@ -552,7 +552,7 @@ pub struct ProcessInfo
     /// current working directory. Anchors relative-path resolution.
     ///
     /// Independent of [`Self::system_root_cap`] — typically a derivative
-    /// of it (e.g. `NS_LOOKUP("/data")` against the root cap), but the
+    /// of it (e.g. `NS_LOOKUP("/data/owners")` against the root cap), but the
     /// kernel imposes no relationship. Delivered as
     /// [`Self::system_root_cap`] is, with the same rights. Zero means "no
     /// cwd attached";

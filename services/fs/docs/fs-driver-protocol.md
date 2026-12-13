@@ -621,7 +621,7 @@ contiguous bytes across the boundary.
 Source: [services/fixtures/fsbench/README.md](../../fixtures/fsbench/README.md), which owns the
 method. The full benchmark (`fsbench` with no iteration argument) loops 256 timed
 iterations of "seek to 0; read N bytes via the chosen path" against a 64 KiB fixture
-(`/data/svctest/bench.bin`); the per-path buffer sizes and cycle sources are in that
+(`/system/tests/data/bench.bin`); the per-path buffer sizes and cycle sources are in that
 README's [§ Method](../../fixtures/fsbench/README.md#method). Numbers below are the mean
 cycles of the timed iterations of one size and path; `fsbench` reports their percentiles
 ([§ Output](../../fixtures/fsbench/README.md#output)).

@@ -16,6 +16,8 @@ This document is authoritative for:
   filesystem's support means.
 - The constraints this model sets for the root filesystem type, encryption at rest, Secure Boot
   and update, which the work that owns each meets.
+- The firmware variable store: what can write the variables the bootloader keeps there, on each
+  platform the project has measured.
 
 The formats and the verification of signed objects are specified in [signing.md](signing.md),
 the bundle's wire format in [`abi/boot-protocol::bundle`](../abi/boot-protocol/src/bundle.rs),
@@ -194,6 +196,81 @@ system death ([storage.md](storage.md) § Failure and Revocation Invariants;
 [supervision.md](supervision.md) § Core Set and System Death); devmgr's restart of a driver
 (vfsd declines it for the root disk's driver) and vfsd's restart of a mount's driver
 (namespace composition § Driver restart) exclude both drivers.
+
+---
+
+## Firmware Variable Store
+
+The bootloader keeps the machine's security floor (`SecurityFloor`), the enrolled trust store
+with the variable's lock (`TrustStore`) and the persistent-store base (`SeraphPstore`) in UEFI
+variables under the Seraph vendor GUID, each `NON_VOLATILE | BOOTSERVICE_ACCESS`
+([signing.md](signing.md) § Trust Store, § Rollback Floor;
+[core/boot/docs/uefi-environment.md](../core/boot/docs/uefi-environment.md) § Variable Services).
+Those attributes keep a variable from the firmware's variable services once boot services have
+exited. Whether they keep it from the running system depends on where the firmware keeps its
+variable store and what guards that storage.
+
+**riscv64 (QEMU `virt`, the EDK2 the project runs): not isolated, measured.** The riscv64 EDK2
+keeps its variable store in `virt`'s second pflash unit, at physical `0x2200_0000`, and its
+flash driver writes that flash from S-mode, so no M-mode code stands between the flash and the
+supervisor. The firmware reports the flash as runtime MMIO in its memory map, so the bootloader
+hands it on in a device aperture and init receives it with the other device windows: a userspace
+holder of that aperture writes the store as well as the kernel does. ktest's
+`integration::varstore_isolation` case, from a user thread through that aperture, changes the
+`SecurityFloor` record's data and deletes the record with the flash commands EDK2 itself uses,
+and the `varstore` case finds the record changed and deleted in the launch's store file after the
+boot ([testing.md](testing.md) § Variable-store isolation). The firmware's runtime variable
+services are no path to the store from the running system as Seraph is built: nothing calls
+firmware after `ExitBootServices`, the boot protocol carries no runtime-services table, and no
+capability covers the firmware's runtime code. Were they called, the UEFI specification has them
+refuse a variable without `RUNTIME_ACCESS` after the exit, which is cited, not measured. On riscv64
+the floor, the enrolled store and the variable's lock are therefore no boundary against the running
+system, nor, by inference and not measurement, are Secure Boot's keys, which the firmware keeps in
+the same store, and the bootloader logs at every boot that the lock is not in force
+([signing.md](signing.md) § Trust Store, The effective lock).
+
+Unverified: riscv64 hardware firmware and other EDK2 builds. A firmware that keeps its variable
+store where S-mode cannot write it, behind M-mode code and its physical-memory protection, would
+make the lock a boundary there, and the two cases booted on it would show it. Leaving the store's
+flash out of every aperture the bootloader hands on, so only S-mode reaches it, is
+[#2351](https://github.com/kottlerg/seraph/issues/2351).
+
+**x86_64 (QEMU `q35`, the OVMF builds the project runs): not isolated without SMM, a direct write
+refused with SMM, measured.** QEMU maps OVMF's two pflash units contiguously below 4 GiB, the code
+image at the top and the variable store directly below it, at physical `0xFFC0_0000` for the 4 MiB
+builds. The same two cases boot both builds the launches use, each on a store seeded with
+`SecurityFloor` ([testing.md](testing.md) § Variable-store isolation):
+
+- OVMF built without SMM, which ordinary x86_64 launches boot, writes its store's flash from the
+  operating system's own privilege, as the riscv64 EDK2 does, and reports the flash as runtime MMIO,
+  so the bootloader hands it on in a device aperture and init receives it: today a userspace holder
+  of that aperture writes the store as well as the kernel does
+  ([#2351](https://github.com/kottlerg/seraph/issues/2351)). ktest's case, from a user thread
+  through that aperture, changes and deletes the `SecurityFloor` record with the flash's own
+  commands, one byte at a time as OVMF's flash driver writes, and the `varstore` case finds the
+  record changed and deleted in the store file.
+- OVMF built with SMM, which the `secureboot` case boots, launched with SMM as it requires: the
+  firmware does not report the flash as runtime MMIO, so no aperture the bootloader hands on covers
+  it and ktest's case finds no path to it. To measure the flash itself, a further launch adds an
+  ACPI `MCFG` that names a window at the flash, so the bootloader hands the flash on and a write
+  from the running system reaches the device as the kernel's would: the device drops the change and
+  the delete without a fault, the record reads back as it was, and the store file holds it
+  unchanged.
+
+The firmware's runtime variable services are no path on either build, as on riscv64: nothing calls
+firmware after `ExitBootServices`, and the specification's refusal of a variable without
+`RUNTIME_ACCESS` after the exit is cited, not measured. Under OVMF without SMM the floor, the
+enrolled store and the variable's lock are therefore no boundary against the running system, and
+the bootloader logs at every boot that the lock is not in force. Under OVMF with SMM the running
+system's direct write of the store is refused, which is what this measures; the firmware's SMM
+handler, which a kernel could call, is not measured.
+
+The x86_64 bootloader logs the line when the firmware installs neither MM communication protocol
+(`EFI_MM_COMMUNICATION_PROTOCOL`, `EFI_MM_COMMUNICATION2_PROTOCOL`): such a firmware runs its
+variable services, and writes its store, without SMM. A firmware that installs one runs them in
+SMM, which says nothing of whether its flash refuses the running system's writes, so the bootloader
+logs nothing there and claims nothing. Unverified: x86_64 hardware firmware and other OVMF builds,
+those with SMM included; the `varstore` case booted on one would show its result.
 
 ---
 

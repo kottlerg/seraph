@@ -29,7 +29,7 @@ source dest | source... directory
 
 The `cp-tester` crate at `programs/cp/tester` installs at `/system/tests/programs/cp`, per the
 [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It makes a fixture
-directory under `/data`, runs `/programs/cp` in it, and checks:
+directory under `/data/owners/usertest/cp-t`, runs `/programs/cp` in it, and checks:
 
 - a file copies to a new name, the source unchanged;
 - an existing target is overwritten, and not left with the tail of its old bytes;

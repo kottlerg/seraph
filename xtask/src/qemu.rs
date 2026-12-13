@@ -987,9 +987,9 @@ pub struct QemuLaunchSpec<'a>
     pub firmware_code_path: &'a Path,
     pub firmware_vars_path: &'a Path,
     /// `x86_64`: the firmware requires SMM, as OVMF's Secure Boot build does
-    /// ([`Firmware::smm`]): the machine runs with SMM, and only SMM code
-    /// writes the variable store, so the operating system cannot rewrite the
-    /// enrolled keys. Ignored on riscv64.
+    /// ([`Firmware::smm`]): the machine runs with SMM and the pflash devices
+    /// refuse a write made outside SMM, which the `varstore` case measures
+    /// (docs/boot-media.md § Firmware Variable Store). Ignored on riscv64.
     pub smm: bool,
     pub cpus: u32,
     /// Logical CPUs per core the guest's topology reports (QEMU

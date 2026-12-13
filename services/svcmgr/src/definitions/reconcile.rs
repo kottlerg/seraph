@@ -1020,7 +1020,7 @@ fn release_registration(pending: &PendingRegistration)
 /// Clone the launch surfaces the restart path replays from a parsed
 /// definition: argv/env/cwd/seed byte-for-byte, the log-sink,
 /// debug-authority, `oom_stop`, stop-authority, entropy-authority,
-/// PMU-authority, reserve and `private_image` flags, the `stop_source` class, and the scheduling
+/// PMU-authority, reserve, `private_image` and state flags, the `stop_source` class, and the scheduling
 /// fields. `shutdown_actuator` starts clear; the caller sets it for the
 /// recognised shutdown actuator, and the restart reads it for the pinned
 /// create and the core-death RECV. The name, binary, policy and namespace
@@ -1048,6 +1048,7 @@ fn recipe_from(def: &Definition) -> Option<RestartRecipe>
         private_image: def.private_image,
         stop_source: def.stop_source,
         shutdown_actuator: false,
+        state: def.state,
         priority: def.priority.unwrap_or(0),
         sched_max: def.sched_max.unwrap_or(0),
     })

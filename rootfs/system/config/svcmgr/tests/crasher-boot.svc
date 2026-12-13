@@ -6,16 +6,19 @@
 # `cargo xtask mkdisk --svctest ci`; a hand copy fails svctest's
 # svctest_fixtures phase (docs/testing.md § Gating).
 #
-# An instance that finds the token /data/crasher-boot/die-early (its
-# namespace's /die-early) removes it and faults before it asks svcmgr for its
-# bootstrap round; any other instance serves ipc::restart_probe_labels on
-# crasher.boot, as the worker-fault role does. The data partition ships the
-# token, so the first launch dies so, and svctest's svcmgr_boot_death phase
-# writes it again for a restart: svcmgr must route each such death under
-# `restart = on_failure`, so a later instance answers the phase.
+# An instance that finds the token /data/machine/state/crasher-boot/die-early
+# (its namespace's /die-early) removes it and faults before it asks svcmgr for
+# its bootstrap round; any other instance writes its nonce to its namespace's
+# /instance and serves ipc::restart_probe_labels on crasher.boot, as the
+# worker-fault role does. The root partition ships the token in the state
+# directory `state = yes` names, so the first launch dies so, and svctest's
+# svcmgr_boot_death phase writes it again for a restart: svcmgr must route
+# each such death under `restart = on_failure`, so a later instance answers
+# the phase, whose nonce svctest also reads from the directory.
 binary    = /system/tests/fixtures/service-modes
-argv      = service-modes crasher boot-fault
+argv      = service-modes crasher boot-fault state
 restart   = on_failure
 critical  = no
-namespace = subtree:/data/crasher-boot:LOOKUP+STAT+MUTATE_DIR
+namespace = subtree:/data/machine/state/crasher-boot:LOOKUP+STAT+READ+WRITE+MUTATE_DIR
+state     = yes
 provides  = crasher.boot

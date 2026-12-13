@@ -28,8 +28,8 @@ pub const EFI_SYSTEM_PARTITION: [u8; 16] = [
 ];
 
 /// The Seraph data partition type-GUID (arch-neutral). Used to auto-mount
-/// `/data` after `/esp` when present; otherwise `/data` resolves through
-/// the root-fs fall-through.
+/// `/data/owners` after `/esp` when present; otherwise `/data/owners` is an
+/// empty directory, never served from the root filesystem.
 pub const SERAPH_DATA: [u8; 16] = boot_protocol::role_guids::SERAPH_DATA;
 
 /// The Seraph swap partition type-GUID (arch-neutral). Never mounted: vfsd

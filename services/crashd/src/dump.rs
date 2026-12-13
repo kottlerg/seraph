@@ -54,7 +54,7 @@ pub const CORE_DIR_BYTES_MAX: u64 = 64 << 20;
 pub const CORE_THREADS_MAX: usize = 256;
 
 /// The core directory, the root of crashd's namespace (its recipe's
-/// `subtree:/crash`).
+/// `subtree:/data/machine/crash`).
 const CORE_DIR: &str = "/";
 
 /// Bytes copied per write: 16 pages, one `SYS_THREAD_READ_MEM` each.

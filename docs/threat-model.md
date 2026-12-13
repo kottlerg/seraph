@@ -386,11 +386,11 @@ use (§ Boot-Chain Signatures), so this boundary is about the parsers, not about
 - A named partition is bound to the PCI location the statement names for its disk, which the
   machine's topology sets and no disk proves. A disk placed at that location while the named disk is
   absent (not attached, removed, or not yet served) that carries the named unique GUID and type,
-  which are written on a disk and readable, takes that role (`/data` at its path, or swap, whose
-  pages it then stores and serves back); one placed there beside the named disk (two namespaces or
-  units behind one controller) denies it, skipped and logged, and the boot goes on. A statement
-  signed earlier at a security version the machine still admits verifies, and names what it named
-  ([#1416](https://github.com/kottlerg/seraph/issues/1416)).
+  which are written on a disk and readable, takes that role (`/data/owners` at its path, or swap,
+  whose pages it then stores and serves back); one placed there beside the named disk (two
+  namespaces or units behind one controller) denies it, skipped and logged, and the boot goes on. A
+  statement signed earlier at a security version the machine still admits verifies, and names what
+  it named ([#1416](https://github.com/kottlerg/seraph/issues/1416)).
 - Two disks at the boot controller's location that both carry the boot ESP (two namespaces or
   units behind one controller), or, with a controller that reports no PCI location, a copy of the
   boot disk anywhere, leave no boot disk, and the boot halts: a driver of such a controller
@@ -704,16 +704,18 @@ Discipline). A signing key may sign only what every link of its chain allows, a 
 three keys, a root, at most one intermediate and the signing key, each certificate's identifier
 prefix under its issuer's, and a revoked key id at any link refuses the record
 ([signing.md](signing.md) § Certificate Format, Chains). The machine's security floor is kept in
-firmware storage and raised, and the enrolled trust store changes only by a request signed in the
-enrolment role or confirmed at the console ([signing.md](signing.md) § Rollback Floor, § Trust
-Store). The boot runs under the stricter of the lock in the enrolled store and the built-in store's,
-read once the floor check has passed and before any trust request, and the variable's lock loosens
-only under the store's `lock_root` for one `machine_id` and `generation`; the enrolled store holds
-root pins, each key in a key file on the ESP used only when its SHA-512 equals the pin, so a deleted
-key file denies its root and blocks no signed revocation ([signing.md](signing.md) § Trust Store).
-The code is `shared/objsig` (the formats and the verifier), `shared/crypto` (the primitives),
-`core/boot/src/main.rs`, `core/boot/src/rollback.rs`, `core/boot/src/enrolment.rs`,
-`core/boot/src/secure_boot.rs` and `services/procmgr/src/image.rs`.
+firmware storage and raised, a bound on the running system only where the firmware confines that
+storage from it ([signing.md](signing.md) § Trust Store, The effective lock), and the enrolled
+trust store changes only by a request signed in the enrolment role or confirmed at the console
+([signing.md](signing.md) § Rollback Floor, § Trust Store). The boot runs under the stricter of the
+lock in the enrolled store and the built-in store's, read once the floor check has passed and before
+any trust request, and the variable's lock loosens only under the store's `lock_root` for one
+`machine_id` and `generation`; the enrolled store holds root pins, each key in a key file on the ESP
+used only when its SHA-512 equals the pin, so a deleted key file denies its root and blocks no
+signed revocation ([signing.md](signing.md) § Trust Store). The code is `shared/objsig` (the formats
+and the verifier), `shared/crypto` (the primitives), `core/boot/src/main.rs`,
+`core/boot/src/rollback.rs`, `core/boot/src/enrolment.rs`, `core/boot/src/secure_boot.rs` and
+`services/procmgr/src/image.rs`.
 
 Planned mitigations, each design intent in [signing.md](signing.md) until its Issue builds it:
 
@@ -773,8 +775,21 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
   ([#1420](https://github.com/kottlerg/seraph/issues/1420)), and no project root key signs releases
   yet ([#1073](https://github.com/kottlerg/seraph/issues/1073)).
 - An attacker at the firmware's shell who deletes the enrolled store drops its lock to the built-in
-  one; and on riscv64 the lock is not counted as in force until its variable-store isolation is
-  verified ([#2125](https://github.com/kottlerg/seraph/issues/2125)).
+  one.
+- On riscv64, and on x86_64 under OVMF built without SMM (the firmware ordinary x86_64 launches
+  boot), the machine's floor, the enrolled store and the variable's lock are no boundary against the
+  running system, nor, by inference and not measurement, are Secure Boot's keys, which share their
+  store: code that holds the supervisor level, or the variable store's flash aperture, which the
+  bootloader hands on and init receives with the other device windows, can lower or delete the
+  floor, enrol roots, delete revocations and loosen the lock for the boots after it, so a
+  compromised kernel suffices and so does a userspace holder of that aperture
+  ([#2351](https://github.com/kottlerg/seraph/issues/2351)). The bootloader logs that the lock is
+  not in force at every boot on riscv64, and on x86_64 when the firmware installs no MM
+  communication protocol ([signing.md](signing.md) § Trust Store, The effective lock;
+  [boot-media.md](boot-media.md) § Firmware Variable Store). On x86_64 under OVMF built with SMM
+  the store's flash refuses a direct write from the running system and no aperture covers it.
+  Measured on QEMU with the EDK2 and OVMF builds the project runs; hardware firmware and other
+  builds are unverified, an x86_64 firmware with SMM included.
 - Planned with the machine scope ([#2147](https://github.com/kottlerg/seraph/issues/2147)): an
   older signed provisioning statement or set restored while the system is off is accepted: a set's
   `sequence` holds within one boot, and a statement's, kept in machine state
@@ -891,7 +906,7 @@ owner registry that is malformed or hostile in its content, within its signature
 
 **Assets.** Each owner's directory under `/data/owners` and the spaces granted to it; the servers
 an owner's sessions run and their clients; sessiond's availability, on which every session depends;
-the console's availability whatever `/data` holds; and machine state on the root partition.
+the console's availability whatever `/data/owners` holds; and machine state on the root partition.
 
 **Assumptions.** The system-wide assumptions above. A provisioning statement verifies in the
 machine-configuration role under its signed index, and image profiles and image policy in the
@@ -924,8 +939,7 @@ configuration role ([signing.md](signing.md)).
   (`services/sessiond`; [#2156](https://github.com/kottlerg/seraph/issues/2156)).
 - Machine state lives apart from owners' storage, vfsd never serves a `/data/owners` path from the
   root filesystem, and on the loss of owners' storage sessiond hangs up every session that holds it
-  (`services/vfsd`, `services/sessiond`; [#2122](https://github.com/kottlerg/seraph/issues/2122),
-  [#2138](https://github.com/kottlerg/seraph/issues/2138)).
+  (`services/vfsd`, `services/sessiond`; [#2138](https://github.com/kottlerg/seraph/issues/2138)).
 
 **Fuzz targets and proof harnesses.** None yet. The owner registry's record decoder, the profile
 and image-policy grammar and the configuration reader's records land with their properties, seeds,

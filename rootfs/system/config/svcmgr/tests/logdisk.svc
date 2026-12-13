@@ -17,4 +17,4 @@ restart   = on_failure
 critical  = no
 seed      = logd.follow timed
 env       = LOGDISK_FILES=64 LOGDISK_FILE_BYTES=32768
-namespace = subtree:/log:LOOKUP+READDIR+STAT+WRITE+MUTATE_DIR
+namespace = subtree:/data/machine/log:LOOKUP+READDIR+STAT+WRITE+MUTATE_DIR

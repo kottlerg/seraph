@@ -32,7 +32,7 @@
 //!    of its node table for it (`services/fs/fat/src/backend.rs`
 //!    `NodeTable`, **Invariant: a path once walked is warm**). svctest
 //!    cannot write the root volume, so the binary is a copy of
-//!    `spawn-target` renamed into place on `/data`, whose driver runs the
+//!    `spawn-target` renamed into place on `/data/owners`, whose driver runs the
 //!    same code.
 //! 5. svctest's walks of the [`COLD_NAMES`] cold-name files on the root
 //!    volume, which nothing walks before the window and which come first in
@@ -50,8 +50,8 @@
 //!    long the walks took (`cold_walks_ms`), the time they delay the kill.
 //!
 //! Before the window the phase also requires the root mount's filesystem
-//! driver (`fatfs:/`) to be a reserve node and the `/data` mount's
-//! (`fatfs:/data`) not to be (`ATTACH_FLAG_RESERVE`): every process a
+//! driver (`fatfs:/`) to be a reserve node and the `/data/owners` mount's
+//! (`fatfs:/data/owners`) not to be (`ATTACH_FLAG_RESERVE`): every process a
 //! reserve service's restart reads its binary through is a reserve node
 //! (services/memmgr/docs/memory-pool.md § Distribution policy).
 //!
@@ -91,18 +91,18 @@ const WALK_FAILED: u64 = 0xFD;
 
 /// The path svctest copies `spawn-target` to before it renames the copy into
 /// place at [`RENAMED_PATH`].
-const STAGED_PATH: &str = "/data/svctest/reserve-staged";
+const STAGED_PATH: &str = "/data/owners/svctest/reserve-staged";
 
 /// The path of the binary renamed into place (check 4).
-const RENAMED_PATH: &str = "/data/svctest/reserve-target";
+const RENAMED_PATH: &str = "/data/owners/svctest/reserve-target";
 
 /// The components of [`RENAMED_PATH`], which the fixture walks one by one.
-const RENAMED_COMPONENTS: [&[u8]; 3] = [b"data", b"svctest", b"reserve-target"];
+const RENAMED_COMPONENTS: [&[u8]; 4] = [b"data", b"owners", b"svctest", b"reserve-target"];
 
-/// The process names of the root mount's filesystem driver and the `/data`
+/// The process names of the root mount's filesystem driver and the `/data/owners`
 /// mount's (`LIST_PROCESSES`).
 const ROOT_DRIVER: &[u8] = b"fatfs:/";
-const DATA_DRIVER: &[u8] = b"fatfs:/data";
+const DATA_DRIVER: &[u8] = b"fatfs:/data/owners";
 
 /// The label recorded for a cold walk that succeeded.
 const WALKED: u64 = 0;
@@ -202,7 +202,7 @@ fn walk<'a>(components: impl IntoIterator<Item = &'a [u8]>) -> Result<(u64, u64)
 }
 
 /// Require the root mount's filesystem driver to be a reserve node and the
-/// `/data` mount's not to be, by their attach flags (`ATTACH_FLAG_RESERVE`).
+/// `/data/owners` mount's not to be, by their attach flags (`ATTACH_FLAG_RESERVE`).
 fn check_driver_membership(authority: u64, phase: &str)
 {
     for (name, reserve) in [(ROOT_DRIVER, true), (DATA_DRIVER, false)]

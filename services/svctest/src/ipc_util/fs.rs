@@ -8,16 +8,55 @@
 
 use crate::ipc_util::ns::ns_lookup;
 
-/// Walk the per-test `/data/svctest` directory from the std-overlay
+/// Walk the per-test `/data/owners/svctest` directory from the std-overlay
 /// root-dir cap and return the dir cap.
 pub fn svctest_dir_cap(ipc_buf: *mut u64) -> u64
 {
-    let root = std::os::seraph::root_dir_cap();
-    let (data_cap, _kind, _) =
-        ns_lookup(root, b"data", 0xFFFF, ipc_buf).expect("ns_lookup /data failed");
-    let (cap, _kind, _) =
-        ns_lookup(data_cap, b"svctest", 0xFFFF, ipc_buf).expect("ns_lookup /data/svctest failed");
-    let _ = syscall::cap_delete(data_cap);
+    let owners = owners_cap(ipc_buf);
+    let (cap, _kind, _) = ns_lookup(owners, b"svctest", 0xFFFF, ipc_buf)
+        .expect("ns_lookup /data/owners/svctest failed");
+    let _ = syscall::cap_delete(owners);
+    cap
+}
+
+/// Walk `/data/owners`, the data partition's mount, from the std-overlay
+/// root-dir cap, one component a lookup, and return the mount's root cap.
+pub fn owners_cap(ipc_buf: *mut u64) -> u64
+{
+    walk_from_root(&[b"data", b"owners"], "/data/owners", ipc_buf)
+}
+
+/// Walk `/system/tests/data`, the directory of the files the file-system
+/// tests read, on the root partition, from the std-overlay root-dir cap, one
+/// component a lookup, and return its cap.
+pub fn tests_data_cap(ipc_buf: *mut u64) -> u64
+{
+    walk_from_root(
+        &[b"system", b"tests", b"data"],
+        "/system/tests/data",
+        ipc_buf,
+    )
+}
+
+/// Look up each of `components` in turn from the std-overlay root-dir cap
+/// with every right, deleting each cap but the last, which it returns;
+/// `path` names the walk in a failure.
+pub fn walk_from_root(components: &[&[u8]], path: &str, ipc_buf: *mut u64) -> u64
+{
+    let mut cap = std::os::seraph::root_dir_cap();
+    let mut owned = false;
+    for name in components
+    {
+        let next = ns_lookup(cap, name, 0xFFFF, ipc_buf);
+        if owned
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+        cap = next
+            .unwrap_or_else(|e| panic!("ns_lookup {path} failed at {name:?}: {e:#x}"))
+            .0;
+        owned = true;
+    }
     cap
 }
 

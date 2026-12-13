@@ -174,6 +174,7 @@ fn parse_priority_value(lineno: usize, value: &str, key: &'static str) -> Result
 /// stop rule refuses (`super::stop::stop_refusal`), `stop_source` on a
 /// recipe without `provides`, with an unbadged `provides` entry, or with
 /// `restart = never`, `stop_endpoint = yes` without `stop_source`,
+/// `state = yes` under a namespace that does not reach the state directory,
 /// `sched_max` below
 /// `priority`), a
 /// `binary` that is not a canonical install path of at most
@@ -223,6 +224,7 @@ pub fn parse(name: &str, contents: &str) -> Result<Definition, ParseError>
     let mut pmu_authority: Option<bool> = None;
     let mut reserve: Option<bool> = None;
     let mut private_image: Option<bool> = None;
+    let mut state: Option<bool> = None;
     let mut stop_source: Option<StopClass> = None;
     let mut stop_endpoint: Option<bool> = None;
     let mut shutdown_name: Option<String> = None;
@@ -521,6 +523,16 @@ pub fn parse(name: &str, contents: &str) -> Result<Definition, ParseError>
                     "private_image must be yes or no",
                 )?;
             }
+            "state" =>
+            {
+                set_yes_no(
+                    &mut state,
+                    lineno,
+                    value,
+                    "state",
+                    "state must be yes or no",
+                )?;
+            }
             "shutdown_actuator" =>
             {
                 if shutdown_name.is_some()
@@ -606,6 +618,12 @@ pub fn parse(name: &str, contents: &str) -> Result<Definition, ParseError>
         }
         _ =>
         {}
+    }
+
+    let state = state.unwrap_or(false);
+    if state
+    {
+        check_state(name, &namespace)?;
     }
 
     let log_sink = log_sink.unwrap_or(false);
@@ -745,9 +763,42 @@ pub fn parse(name: &str, contents: &str) -> Result<Definition, ParseError>
         private_image,
         stop_source,
         stop_endpoint,
+        state,
         priority,
         sched_max,
     })
+}
+
+/// Check a `state = yes` recipe of the service `name`: its namespace reaches
+/// its state directory (`super::state_dir`), so the service can reach what
+/// svcmgr creates for it: `universal`, or a subtree that is the directory or
+/// a directory above it, compared by whole components
+/// ([`cwd_within_subtree`]).
+fn check_state(name: &str, namespace: &NamespaceShape) -> Result<(), ParseError>
+{
+    match namespace
+    {
+        NamespaceShape::None => Err(ParseError::InvalidValue(
+            0,
+            "state needs a namespace that reaches its directory",
+        )),
+        NamespaceShape::Universal => Ok(()),
+        NamespaceShape::Subtree { path, .. } =>
+        {
+            let dir = super::state_dir(name).ok_or(ParseError::OutOfMemory)?;
+            if cwd_within_subtree(&dir, path)
+            {
+                Ok(())
+            }
+            else
+            {
+                Err(ParseError::InvalidValue(
+                    0,
+                    "state needs the namespace subtree to be its directory or above it",
+                ))
+            }
+        }
+    }
 }
 
 /// Check a `stop_source` recipe: a source is reached on its service endpoint,
@@ -1920,5 +1971,78 @@ sched_max = 12\n";
             parse("", recipe),
             Err(ParseError::InvalidValue(0, _))
         ));
+    }
+
+    /// Recipe of service `x` with the namespace `namespace` and `state = {state}`.
+    fn state_recipe(namespace: &str, state: &str) -> String
+    {
+        format!(
+            "binary = /system/services/x\nrestart = never\ncritical = no\n\
+             namespace = {namespace}\nstate = {state}\n"
+        )
+    }
+
+    // Defect caught: a `state = yes` recipe refused under a namespace that
+    // reaches its directory, or `state` not read.
+    #[test]
+    fn state_is_taken_under_a_namespace_reaching_its_directory()
+    {
+        for namespace in [
+            "universal",
+            "subtree:/data/machine/state/x:LOOKUP+WRITE+MUTATE_DIR",
+            "subtree:/data/machine/state/x/:LOOKUP",
+            "subtree:/data/machine/state:LOOKUP",
+            "subtree:/data:LOOKUP",
+        ]
+        {
+            let def = parse("x", &state_recipe(namespace, "yes")).expect(namespace);
+            assert!(def.state, "{namespace}");
+        }
+        let def = parse("x", &state_recipe("none", "no")).expect("state = no");
+        assert!(!def.state);
+        let def = parse("x", &subtree_recipe_with_cwd("/data")).expect("no state key");
+        assert!(!def.state);
+    }
+
+    // Defect caught: a `state = yes` recipe taken when its namespace cannot
+    // reach the directory svcmgr makes for it (none, another service's, a
+    // name sharing a prefix), or a bad or repeated `state` value.
+    #[test]
+    fn state_is_refused_under_a_namespace_not_reaching_its_directory()
+    {
+        for namespace in [
+            "none",
+            "subtree:/data/machine/state/y:LOOKUP",
+            "subtree:/data/machine/state/xx:LOOKUP",
+            "subtree:/data/machine/statex:LOOKUP",
+            "subtree:/data/machine/state/x/sub:LOOKUP",
+        ]
+        {
+            assert!(
+                matches!(
+                    parse("x", &state_recipe(namespace, "yes")),
+                    Err(ParseError::InvalidValue(0, why)) if why.starts_with("state needs")
+                ),
+                "{namespace}"
+            );
+        }
+        assert!(matches!(
+            parse("x", &state_recipe("universal", "maybe")),
+            Err(ParseError::InvalidValue(5, "state must be yes or no"))
+        ));
+        let twice = format!("{}state = yes\n", state_recipe("universal", "yes"));
+        assert!(matches!(
+            parse("x", &twice),
+            Err(ParseError::DuplicateKey(6, "state"))
+        ));
+    }
+
+    #[test]
+    fn the_state_directory_is_under_the_state_root()
+    {
+        assert_eq!(
+            crate::state_dir("crasher-boot").as_deref(),
+            Some("/data/machine/state/crasher-boot")
+        );
     }
 }

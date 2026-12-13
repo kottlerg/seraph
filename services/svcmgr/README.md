@@ -229,7 +229,7 @@ env       = SERAPH_TEST=1 SERAPH_MODE=boot
 restart   = never
 critical  = no
 namespace = universal
-cwd       = /data
+cwd       = /data/owners
 seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount vfsd.deny
 ```
 

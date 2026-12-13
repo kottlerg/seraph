@@ -103,6 +103,7 @@ pub mod thread_upcall;
 pub mod tlb_coherency;
 pub mod tlb_widen_retry;
 pub mod user_mode_controls;
+pub mod varstore_isolation;
 pub mod wait_concurrency;
 pub mod write_regs_blocked_syscall;
 
@@ -196,6 +197,10 @@ pub fn run_all(ctx: &TestContext)
         cap_delegation_chain::run(ctx)
     );
     crate::arch::run_integration(ctx);
+    run_integration_test!(
+        "integration::varstore_isolation",
+        varstore_isolation::run(ctx)
+    );
     run_integration_test!("integration::tlb_coherency", tlb_coherency::run(ctx));
     run_integration_test!("integration::retype_reclaim", retype_reclaim::run(ctx));
     run_integration_test!(

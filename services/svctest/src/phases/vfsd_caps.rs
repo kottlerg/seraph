@@ -19,7 +19,7 @@
 //! Receive right is left (docs/ipc-design.md § Endpoints), and queues it while
 //! vfsd keeps one.
 //!
-//! The stray-caps phase runs after the unmount phases and leaves `/data`
+//! The stray-caps phase runs after the unmount phases and leaves `/data/owners`
 //! mounted, with svctest's cwd set to it, as it found it.
 
 use std::os::seraph::{current_ipc_buf, startup_info};
@@ -189,8 +189,8 @@ fn send_with_stray_caps(dir: u64, case: &Case, ipc_buf: *mut u64)
 
 /// Mount the data partition over [`SHADOWED_DIR`], send each of [`CASES`]
 /// with stray caps on the synthetic `/system/config`, then mount the partition at
-/// `/data` again and set the cwd to it. With the data partition named for
-/// `/data` alone ([`data_named_for_data_path`]) nothing can make `/system/config`
+/// `/data/owners` again and set the cwd to it. With the data partition named for
+/// `/data/owners` alone ([`data_named_for_data_path`]) nothing can make `/system/config`
 /// synthetic, and the phase is skipped.
 fn stray_caps_phase(caps: &Caps)
 {
@@ -202,7 +202,7 @@ fn stray_caps_phase(caps: &Caps)
     {
         std::os::seraph::log!(
             "phase=vfsd_namespace_stray_caps skipped: storage statement names the data partition \
-             for /data"
+             for /data/owners"
         );
         return;
     }
@@ -239,9 +239,8 @@ fn stray_caps_phase(caps: &Caps)
         "vfsd_namespace_stray_caps: UNMOUNT of {SHADOWED_DIR} (got {:#x})",
         reply.label
     );
-    mount_data(caps, "/data");
-    std::env::set_current_dir("/data")
-        .expect("vfsd_namespace_stray_caps: set_current_dir(/data) after the remount");
+    mount_data(caps, super::unmount::OWNERS);
+    super::unmount::set_cwd_to_owners();
     std::os::seraph::log!(
         "vfsd_namespace_stray_caps: vfsd deleted the caps of {} requests on /system/config",
         CASES.len()

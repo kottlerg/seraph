@@ -23,7 +23,7 @@ use ipc::svcmgr_labels::NAME_MAX;
 use crate::class::{self, GrantsRefusal, parse_class, valid_class_name};
 use crate::parse::{ParseError, parse};
 use crate::provides::{self, Entry, PROVIDERS, Refusal};
-use crate::{Definition, RestartPolicy};
+use crate::{Definition, NamespaceShape, RestartPolicy};
 
 /// The services an input is read as the recipe of: providers whose recipes
 /// may name a kind with no right (stopsrc) and with one (sessiond, and
@@ -210,8 +210,9 @@ fn entry_badge(service: &str, badge: u64) -> bool
 /// within the name bound and their badges of the forms the grammar mints,
 /// `GRANT` only on a badged entry; a stop source's entries all badged and the
 /// source restarted; a shutdown actuator's entry one of its own list, of the
-/// client kind with a right and without `GRANT`; and every `seed` name within
-/// the name bound.
+/// client kind with a right and without `GRANT`; every `seed` name within the
+/// name bound; and a `state = yes` recipe's namespace reaching its state
+/// directory.
 pub(crate) fn recipe_holds(service: &str, text: &str)
 {
     let Ok(def) = parse(service, text)
@@ -254,6 +255,13 @@ fn definition_holds(service: &str, def: &Definition)
         !def.stop_endpoint || def.stop_source.is_some(),
         "a stop endpoint on a service that is no stop source"
     );
+    if def.state
+    {
+        assert!(
+            state_reached(service, &def.namespace),
+            "a state directory its namespace does not reach"
+        );
+    }
     if let Some(actuator) = &def.shutdown_actuator
     {
         let actuates = |badge: u64, grant: bool| {
@@ -271,6 +279,26 @@ fn definition_holds(service: &str, def: &Definition)
                 && actuates(p.badge, p.grant)),
             "a shutdown actuator outside its provides list"
         );
+    }
+}
+
+/// Whether `namespace` reaches the state directory of `service`,
+/// `/data/machine/state/<service>` (`services/svcmgr/docs/service-definitions.md`
+/// § `state`), read apart from the parser: the universal namespace does; a
+/// subtree does when its path, without trailing `/`, is the directory or
+/// a whole-component prefix of it; no namespace does not.
+fn state_reached(service: &str, namespace: &NamespaceShape) -> bool
+{
+    let dir = format!("/data/machine/state/{service}");
+    match namespace
+    {
+        NamespaceShape::None => false,
+        NamespaceShape::Universal => true,
+        NamespaceShape::Subtree { path, .. } =>
+        {
+            let path = path.trim_end_matches('/');
+            dir == path || dir.starts_with(&format!("{path}/"))
+        }
     }
 }
 

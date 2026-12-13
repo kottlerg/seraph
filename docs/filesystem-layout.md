@@ -37,7 +37,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| `/data/machine` on the root, `/data/owners` the data partition, never served from the root (§ The machine's tree) | #2122 |
 | The image store `/system/apps` and the image set (§ The machine's tree) | #2130 |
 | The machine store and the machine set (§ The machine's tree) | #2147 |
 | `/programs` removed (§ Today, § Session view) | #2151 |
@@ -63,19 +62,19 @@ the table names the Issue that builds each part, and the PR that builds it remov
 ## Today
 
 The root filesystem holds `/system`, with `kernel` (the kernel and the bootloader), `services`
-(with `drivers/` and `fs/`), `config` and `tests`, and `/programs`, as the image stages them
-([Build System](build-system.md) § Build Output: the Sysroot). vfsd mounts the ESP at
-`/esp` and the boot disk's `SERAPH_DATA` partition at `/data`, each best-effort, and serves the
-root filesystem's own `/data` when the partition is absent ([Storage](storage.md) § GPT Role-GUID
-Discovery). Logs and cores are written under `/log` and `/crash`. A session's leader receives
+(with `drivers/` and `fs/`), `config` and `tests`, `/programs`, and `/data/machine`, as the image
+stages them ([Build System](build-system.md) § Build Output: the Sysroot). vfsd mounts the ESP at
+`/esp` and the boot disk's `SERAPH_DATA` partition at `/data/owners`, each best-effort, and
+`/data/owners` is an empty directory, never the root filesystem's, when the partition is absent
+([Storage](storage.md) § GPT Role-GUID Discovery). Logs are written under `/data/machine/log`,
+cores under `/data/machine/crash`, and a service whose recipe sets `state = yes` keeps its state
+in `/data/machine/state/<service>/`. A session's leader receives
 sessiond's recipe namespace, the system root in the default image
 ([Session Supervision](session-supervision.md) § Today). No owner, view or app
 exists.
 
 | Today | Moves to | Issue |
 |---|---|---|
-| `/data` (the data partition) | `/data/owners` | #2122 |
-| `/log`, `/crash` | `/data/machine/log`, `/data/machine/crash` | #2122 |
 | `/programs` | the base programs as apps, found through `/commands` | #2151 |
 
 ---

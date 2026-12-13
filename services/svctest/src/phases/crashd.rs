@@ -13,7 +13,7 @@
 //!
 //! svctest's staging stages a crash service whose `CORE_DUMP` names crashme
 //! (rootfs/system/config/svcmgr/tests/crashd.svc), so each faulting mode also leaves one ELF core
-//! in `/crash`; the cores phase (`crashd_cores`) checks the ones the faults phase recorded
+//! in `/data/machine/crash`; the cores phase (`crashd_cores`) checks the ones the faults phase recorded
 //! (services/crashd/docs/core-format.md): an `ET_CORE` of this machine whose first
 //! `NT_PRSTATUS` carries the fault's signal, an instruction pointer in a written `PT_LOAD` (at
 //! the illegal instruction, for the modes that execute it) and a stack pointer in one, and, for
@@ -80,7 +80,7 @@ const EXIT_FAULT_BASE: u64 = 0x1000;
 const EXIT_KILLED: u64 = 0x2000;
 
 /// The directory the crash service writes cores to.
-const CORE_DIR: &str = "/crash";
+const CORE_DIR: &str = "/data/machine/crash";
 /// The suffix of a complete core's name, after its `<seq>-<name>` stem.
 const CORE_SUFFIX: &str = "-crashme.core";
 

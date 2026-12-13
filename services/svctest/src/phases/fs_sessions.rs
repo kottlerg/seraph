@@ -25,7 +25,7 @@
 //! session, and a session cap used as a node or an open cap; that a session
 //! starts on a mount's root cap as on any node cap of the driver; that std's
 //! session lookup on an empty slot fails `StaleNetworkFileHandle`; and that std
-//! opens a file across the `/data` mount in its session with the `/data`
+//! opens a file across the `/data/owners` mount in its session with the `/data/owners`
 //! driver, which the `/esp` driver does not take, nor the other way round. A
 //! `fs-create-at-max` child ([`create_at_max_main`]) fills its node to its max
 //! and creates a file with std: the refused session start fails the create,
@@ -70,7 +70,7 @@ pub fn reentry_main(role: &str)
 
 /// argv[1] of the child that creates a file at its node's max.
 const AT_MAX_ROLE: &str = "fs-create-at-max";
-/// The file the [`AT_MAX_ROLE`] child tries to create in `/data/svctest`.
+/// The file the [`AT_MAX_ROLE`] child tries to create in `/data/owners/svctest`.
 const AT_MAX_NAME: &str = "atmax.bin";
 /// The max of the [`AT_MAX_ROLE`] child's node, in pages: room for its image,
 /// heap and stacks, and for the grants its fill takes.
@@ -114,7 +114,7 @@ const OPEN_BOUND: usize = 4096;
 /// How long the phase waits for a charge to leave a node once its session
 /// ends. A test wait bound.
 const SETTLE_WAIT: Duration = Duration::from_secs(60);
-/// A file of the `/esp` driver, which is not the `/data` driver.
+/// A file of the `/esp` driver, which is not the `/data/owners` driver.
 pub(super) const ESP_PROBE: &str = "/esp/EFI/seraph/bootstrap.bundle";
 /// Opens the child makes in its session.
 const CLIENT_OPENS: usize = 3;
@@ -155,11 +155,11 @@ fn fs_sessions_phase(_: &Caps)
     let _ = syscall::cap_delete(svctest);
 }
 
-/// Write a one-page file at `/data/svctest/` [`NAME`] and return the
-/// `/data/svctest` directory cap and the file's node cap.
+/// Write a one-page file at `/data/owners/svctest/` [`NAME`] and return the
+/// `/data/owners/svctest` directory cap and the file's node cap.
 fn scratch_file(ipc_buf: *mut u64) -> (u64, u64)
 {
-    std::fs::write(format!("/data/svctest/{NAME}"), vec![0x5Au8; 4096])
+    std::fs::write(format!("/data/owners/svctest/{NAME}"), vec![0x5Au8; 4096])
         .expect("fs_sessions: write the scratch file");
     let svctest = svctest_dir_cap(ipc_buf);
     let (node, _kind, _size) =
@@ -225,14 +225,14 @@ fn open_reads(open: u64, ipc_buf: *mut u64) -> bool
     }
 }
 
-/// std's session with the driver of `node`, a node of `/data` reached across
+/// std's session with the driver of `node`, a node of `/data/owners` reached across
 /// its mount, opens `node`; its session with the `/esp` driver opens a node
 /// there; and each driver refuses the other's session as a cap on another
 /// endpoint (`INVALID_ARGUMENT`), so the walk's mount decides the session.
 fn one_session_per_driver(node: u64, ipc_buf: *mut u64)
 {
-    let file = std::fs::File::open(format!("/data/svctest/{NAME}"))
-        .expect("fs_sessions: std open across the /data mount");
+    let file = std::fs::File::open(format!("/data/owners/svctest/{NAME}"))
+        .expect("fs_sessions: std open across the /data/owners mount");
     drop(file);
     let esp = std::os::seraph::root_dir_cap();
     let mut esp_node = esp;
@@ -250,7 +250,7 @@ fn one_session_per_driver(node: u64, ipc_buf: *mut u64)
         std::os::seraph::fs::session_for(cap)
             .unwrap_or_else(|e| panic!("fs_sessions: std's session with {what}: {e}"))
     };
-    let data_session = session_for(node, "the /data driver");
+    let data_session = session_for(node, "the /data/owners driver");
     let esp_session = session_for(esp_node, "the /esp driver");
     // A node cap that names nothing, with std's sessions live, is a stale
     // handle, as on a call that reaches no session lookup.
@@ -264,7 +264,7 @@ fn one_session_per_driver(node: u64, ipc_buf: *mut u64)
         "std's session lookup on an empty slot, with sessions live"
     );
     for (target, session, what) in [
-        (node, data_session, "/data"),
+        (node, data_session, "/data/owners"),
         (esp_node, esp_session, "/esp"),
     ]
     {
@@ -276,12 +276,12 @@ fn one_session_per_driver(node: u64, ipc_buf: *mut u64)
     assert_eq!(
         fs_open_in(node, esp_session, 0, ipc_buf).err(),
         Some(fs_errors::INVALID_ARGUMENT),
-        "the /data driver took a session of the /esp driver"
+        "the /data/owners driver took a session of the /esp driver"
     );
     assert_eq!(
         fs_open_in(esp_node, data_session, 0, ipc_buf).err(),
         Some(fs_errors::INVALID_ARGUMENT),
-        "the /esp driver took a session of the /data driver"
+        "the /esp driver took a session of the /data/owners driver"
     );
     for cap in [data_session, esp_session, esp_node]
     {
@@ -409,23 +409,22 @@ fn refusals(top: u64, node: u64, ipc_buf: *mut u64)
     let _ = syscall::cap_delete(session);
 }
 
-/// `FS_SESSION` on the `/data` mount's root cap, whose badge names the root
+/// `FS_SESSION` on the `/data/owners` mount's root cap, whose badge names the root
 /// (`NodeId(0)`, which no node table entry holds), makes a session as on any
 /// node cap of the driver; its page leaves the phase's node as it ends.
 fn session_on_mount_root(top: u64, ipc_buf: *mut u64)
 {
-    let (root, _kind, _size) = ns_lookup(std::os::seraph::root_dir_cap(), b"data", 0xFFFF, ipc_buf)
-        .unwrap_or_else(|e| panic!("fs_sessions: lookup of the /data mount: {e:#x}"));
+    let root = crate::ipc_util::fs::owners_cap(ipc_buf);
     let before = node_usage(top, "NODE_QUERY_USAGE before the root cap's session").2;
     let node = sub_node(top, NO_MAX, "NODE_CREATE of the root cap session's node");
     let (session, liveness) = fs_session(root, charge_handle(node, "NODE_CHARGE_HANDLE"), ipc_buf)
         .unwrap_or_else(|e| {
-            panic!("fs_sessions: FS_SESSION on the /data mount's root cap: {e:#x}")
+            panic!("fs_sessions: FS_SESSION on the /data/owners mount's root cap: {e:#x}")
         });
-    end_session(&[], liveness, node, "the /data root cap's session");
+    end_session(&[], liveness, node, "the /data/owners root cap's session");
     assert!(
         settles_to(top, before, "NODE_QUERY_USAGE after the root cap's session"),
-        "the session on the /data mount's root cap kept its page charged"
+        "the session on the /data/owners mount's root cap kept its page charged"
     );
     for cap in [session, root]
     {
@@ -706,10 +705,10 @@ fn session_client_main() -> !
 // ── The fs-create-at-max child ───────────────────────────────────────────────
 
 /// A child whose node is at its max creates [`AT_MAX_NAME`] with std
-/// ([`create_at_max_main`]). It holds no session with the `/data` driver,
+/// ([`create_at_max_main`]). It holds no session with the `/data/owners` driver,
 /// so the create's session start is refused, and the create fails before the
 /// directory entry exists. Checks the child's verdict, and that `svctest`,
-/// the `/data/svctest` directory cap, holds no such entry.
+/// the `/data/owners/svctest` directory cap, holds no such entry.
 fn create_at_max(svctest: u64, ipc_buf: *mut u64)
 {
     let what = "the fs-create-at-max child";
@@ -742,8 +741,8 @@ fn create_at_max(svctest: u64, ipc_buf: *mut u64)
 /// Child role: open [`ESP_PROBE`] with std, which starts std's release
 /// handler and a session with the `/esp` driver, touch the stack, fill this
 /// process's node to its max ([`at_max_fill`]), check that one page more is
-/// refused with `LIMIT`, and create `/data/svctest/` [`AT_MAX_NAME`] with
-/// `create_new`: std holds no session with the `/data` driver, and the max
+/// refused with `LIMIT`, and create `/data/owners/svctest/` [`AT_MAX_NAME`] with
+/// `create_new`: std holds no session with the `/data/owners` driver, and the max
 /// refuses the one the create starts. Exit 0 when the create fails with
 /// `QuotaExceeded` or `OutOfMemory`; else exit with the step's code.
 fn create_at_max_main() -> !
@@ -751,7 +750,7 @@ fn create_at_max_main() -> !
     use std::io::ErrorKind;
     use std::process::exit;
 
-    let path = format!("/data/svctest/{AT_MAX_NAME}");
+    let path = format!("/data/owners/svctest/{AT_MAX_NAME}");
     match std::fs::File::open(ESP_PROBE)
     {
         Ok(file) => drop(file),

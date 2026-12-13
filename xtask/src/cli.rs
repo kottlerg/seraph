@@ -1518,6 +1518,10 @@ value_enum! {
         /// The persistent-store region keeps its bytes across a warm reset and its
         /// boot count rises, and the `nopstore` knob switches it off.
         Pstore,
+        /// Whether the running system can change and delete a firmware variable
+        /// written with the boot-chain lock's attributes, on each firmware the
+        /// case boots, read from the launch's variable store.
+        Varstore,
         /// Lines logd retained before a kernel fault are shown after the warm
         /// reset that follows it, and none after an orderly end.
         PstoreLogd,

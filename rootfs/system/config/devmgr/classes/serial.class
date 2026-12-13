@@ -1,7 +1,7 @@
 # serial: the console UART drivers.
 #
-# A QUERY_DEVICE reply through the class SEND carries
-# serial_labels::WRITE_AUTHORITY (bit 63) and READ_AUTHORITY (bit 62).
+# A QUERY_DEVICE reply through the class SEND carries the drivers' client
+# kind with serial_labels::WRITE_AUTHORITY and READ_AUTHORITY.
 # svcmgr publishes it seed-only as `devmgr.class.serial`; logd's slot 3 and
 # terminal's seed take it.
-verbs = 63 62
+grants = client+write+read

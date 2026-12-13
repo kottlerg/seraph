@@ -194,7 +194,8 @@ fn main() -> !
 }
 
 /// Serve one request, `msg`: `SHUTDOWN` or `REBOOT` through `actuator` for a
-/// caller whose badge carries `SHUTDOWN_AUTHORITY`. Returns only when the
+/// caller whose badge is a client badge carrying `SHUTDOWN_AUTHORITY`
+/// (`pwrmgr_labels::served_on`). Returns only when the
 /// request is refused or the platform keeps running, with its reply, the
 /// turn's last act, left in `reply`.
 fn serve(
@@ -204,7 +205,7 @@ fn serve(
     reply: &mut Reply,
 )
 {
-    let authorized = msg.badge & pwrmgr_labels::SHUTDOWN_AUTHORITY != 0;
+    let authorized = pwrmgr_labels::served_on(msg.label, msg.badge);
     match msg.label
     {
         pwrmgr_labels::SHUTDOWN | pwrmgr_labels::REBOOT if !authorized =>

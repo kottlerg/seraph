@@ -263,8 +263,8 @@ mod tests
     #[test]
     fn a_consumer_is_held_by_a_waiting_provider_of_its_seed()
     {
-        let provider = definition("netd", &["net:auth"], &[]);
-        let other = definition("logd2", &["log2:auth"], &[]);
+        let provider = definition("netd", &["net"], &[]);
+        let other = definition("logd2", &["log2"], &[]);
         let consumer = definition("shell", &[], &["net"]);
         let free = definition("hello", &[], &["log2"]);
         assert_eq!(
@@ -281,7 +281,7 @@ mod tests
     fn the_log_sink_is_held_by_a_waiting_provider_of_what_its_round_resolves()
     {
         let timed = definition("timed", &["timed"], &[]);
-        let other = definition("netd", &["net:auth"], &[]);
+        let other = definition("netd", &["net"], &[]);
         let mut logd = definition("logd", &[], &[]);
         logd.log_sink = true;
         assert_eq!(
@@ -296,8 +296,8 @@ mod tests
     #[test]
     fn a_held_launch_is_released_once_no_launch_before_it_holds_it()
     {
-        let provider = definition("netd", &["net:auth"], &[]);
-        let middle = definition("dhcpd", &["dhcp:auth"], &["net"]);
+        let provider = definition("netd", &["net"], &[]);
+        let middle = definition("dhcpd", &["dhcp"], &["net"]);
         let last = definition("shell", &[], &["dhcp"]);
         // The provider waits; the others are held, the last behind the held
         // middle one.

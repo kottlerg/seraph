@@ -128,7 +128,7 @@ fn check(msg: &IpcMessage, dump: Dump) -> Result<(Vec<u8>, u64), u64>
     {
         return Err(crashd_errors::UNKNOWN_OPCODE);
     }
-    if msg.badge & crashd_labels::LIVE_CORE_AUTHORITY == 0
+    if !crashd_labels::served_on(msg.label, msg.badge)
     {
         return Err(crashd_errors::UNAUTHORIZED);
     }

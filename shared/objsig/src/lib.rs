@@ -62,7 +62,7 @@ pub use attrs::Attributes;
 pub use cert::{Certificate, CertificateBody};
 pub use index::{INDEX_NAME, Index, IndexError, Names};
 pub use name::{NAME_MAX, name_is_canonical, name_is_component, name_is_install_path};
-pub use store::{Anchor, AnchorSpec, TrustStore};
+pub use store::{Anchor, AnchorSpec, BuiltinLock, Enrolment, TrustStore};
 pub use trailer::{Chain, Record, RecordSpec, Records, Signed, encode_trailer, split, trailer_len};
 pub use verify::{
     CERTIFICATE_CACHE_LEN, CertificateCache, Expectation, RecordFailure, Refusal, Verified, verify,
@@ -416,13 +416,17 @@ pub enum StoreError
     Length,
     /// The magic is not `SRPHTRST`.
     Magic,
-    /// The version is not 2.
+    /// The version is not 3.
     Version,
+    /// A byte of the built-in lock is out of its range: a flag other than 0
+    /// or 1, an enrolment other than 0, 1 or 2.
+    Lock,
     /// `anchor_count` is 0.
     NoAnchor,
     /// An anchor's usage has a bit no role and not `CERTIFY` has.
     AnchorUsage,
-    /// An anchor's flags have a bit other than `LOCAL`.
+    /// An anchor's flags have a bit other than `LOCAL` and `MACHINE_LOCAL`,
+    /// or both.
     AnchorFlags,
     /// An anchor's label is empty, is not UTF-8, or has a nonzero byte after
     /// its first NUL.
@@ -431,6 +435,8 @@ pub enum StoreError
     AnchorOrder,
     /// The revoked key ids are not sorted strictly ascending.
     RevokedOrder,
+    /// A second anchor carries `MACHINE_LOCAL`.
+    MachineLocal,
 }
 
 #[cfg(test)]
@@ -522,15 +528,44 @@ mod tests
             "no seed is a trust store with a revoked key id"
         );
         assert!(
-            taken(
-                &|bytes| EnrolledStore::parse(bytes).is_ok_and(|store| store.anchors().count() > 0)
-            ),
-            "no seed is an enrolled store with an anchor"
+            taken(&|bytes| TrustStore::parse(bytes)
+                .is_ok_and(|store| store.lock() != crate::store::BuiltinLock::NONE)),
+            "no seed is a trust store with a built-in lock"
+        );
+        for version in [1, crate::enrol::VERSION]
+        {
+            assert!(
+                taken(&|bytes| EnrolledStore::parse(bytes)
+                    .is_ok_and(|store| store.version() == version && !store.is_empty())),
+                "no seed is an enrolled store of version {version} with an anchor"
+            );
+        }
+        assert!(
+            taken(&|bytes| EnrolledStore::parse(bytes).is_ok_and(|store| {
+                store.lock().is_some_and(|lock| lock.lock_root.is_some())
+                    && store.entries().any(|entry| entry.machine_local)
+            })),
+            "no seed is an enrolled store with a lock_root and a MACHINE_LOCAL root"
         );
         assert!(
             taken(&|bytes| TrustRequest::parse(bytes)
                 .is_ok_and(|request| request.additions().count() > 0)),
             "no seed is a trust request adding an anchor"
+        );
+        assert!(
+            taken(&|bytes| TrustRequest::parse(bytes).is_ok_and(|request| {
+                request.lock().is_some()
+                    && !request.keys().is_empty()
+                    && request.additions().any(|anchor| anchor.machine_local)
+            })),
+            "no seed is a trust request with a lock, a carried key and a MACHINE_LOCAL anchor"
+        );
+        assert!(
+            taken(&|bytes| super::property::key_file_holds(
+                &bytes.first_chunk::<64>().copied().unwrap_or([0; 64]),
+                bytes.get(64..).unwrap_or_default()
+            )),
+            "no seed is a key file under its pin"
         );
         for names in [Names::Directory, Names::Bundle]
         {

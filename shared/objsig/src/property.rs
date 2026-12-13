@@ -20,17 +20,18 @@ use core::ptr;
 
 use crate::attrs::Attributes;
 use crate::cert::Certificate;
-use crate::enrol::{self, EnrolError, EnrolledStore, Lists, TrustRequest};
+use crate::enrol::{self, EnrolError, EnrolledStore, Layout, Lists, Lock, TrustRequest};
 use crate::index::{Digest, Index, IndexError, Names};
-use crate::store::{self, ANCHOR_LEN, TrustStore};
+use crate::store::{self, ANCHOR_LEN, BuiltinLock, Enrolment, TrustStore};
 use crate::trailer::{self, MAX_CERTIFICATES, Record, RecordParts};
 use crate::{KeyId, ParseError, StoreError, key_id};
 
 /// Check the contract of every parser of the crate on `input`: read as a
 /// signed object, as signed attributes, as a certificate (its first 5,409 or
 /// 5,474 bytes, as its tag names a version, or the whole input for any other
-/// tag), as a trust store, as an enrolled store, as a trust request, and as
-/// an index of a directory and of the bundle.
+/// tag), as a trust store, as an enrolled store, as a trust request, as a
+/// key file (the input past its first 64 bytes, under the pin those bytes
+/// give), and as an index of a directory and of the bundle.
 ///
 /// # Panics
 ///
@@ -47,6 +48,10 @@ pub fn objsig_holds(input: &[u8])
     trust_store_holds(input);
     enrolled_store_holds(input);
     trust_request_holds(input);
+    let _ = key_file_holds(
+        &bytes_at::<64>(input, 0),
+        input.get(64..).unwrap_or_default(),
+    );
     index_holds(input, Names::Directory);
     index_holds(input, Names::Bundle);
 }
@@ -801,21 +806,23 @@ pub(crate) fn anchor_parts_holds(raw: &[u8; ANCHOR_LEN]) -> (u32, u32, &[u8; 32]
 }
 
 /// [`store::anchor_checks`] judges an anchor's words and label field, of any
-/// length, as a reading of them does: a usage of no foreign bit, flags of no bit but
-/// `LOCAL`, then a label in its form; and decodes those it takes as that
-/// usage, flag and label, the label in its place.
+/// length, as a reading of them does: a usage of no foreign bit, flags of no
+/// bit but `LOCAL` and `MACHINE_LOCAL` and not both, then a label in its
+/// form; and decodes those it takes as that usage, those flags and label, the
+/// label in its place. Returns whether the anchor is `MACHINE_LOCAL`.
 #[expect(
     clippy::panic_in_result_fn,
     reason = "a check panics on a defect of the parser by design; its Result is the reading it hands the walk's step"
 )]
-pub(crate) fn anchor_checks_holds(usage: u32, flags: u32, field: &[u8]) -> Result<(), StoreError>
+pub(crate) fn anchor_checks_holds(usage: u32, flags: u32, field: &[u8])
+-> Result<bool, StoreError>
 {
     let label = label_reading(field);
     let expected = if usage_is_foreign(usage)
     {
         Err(StoreError::AnchorUsage)
     }
-    else if flags & !1 != 0
+    else if flags & !3 != 0 || flags == 3
     {
         Err(StoreError::AnchorFlags)
     }
@@ -825,18 +832,21 @@ pub(crate) fn anchor_checks_holds(usage: u32, flags: u32, field: &[u8]) -> Resul
     }
     else
     {
-        Ok(())
+        Ok(flags == 2)
     };
     let checked = store::anchor_checks(usage, flags, field);
     assert_eq!(
-        checked.map(|_| ()),
+        checked.map(|(_, _, machine_local, _)| machine_local),
         expected,
         "an anchor's fields judged against their reading"
     );
-    if let (Ok((read_usage, local, text)), Some(label)) = (checked, label)
+    if let (Ok((read_usage, local, machine_local, text)), Some(label)) = (checked, label)
     {
         assert!(
-            read_usage.to_bits() == usage && local == (flags == 1) && ptr::eq(text, label),
+            read_usage.to_bits() == usage
+                && local == (flags == 1)
+                && machine_local == (flags == 2)
+                && ptr::eq(text, label),
             "an anchor's fields decoded otherwise"
         );
     }
@@ -868,8 +878,10 @@ pub(crate) fn in_order_holds(previous: Option<KeyId>, id: KeyId) -> Result<KeyId
 }
 
 /// The step of the walk of a store's anchors, as the loops of
-/// [`TrustStore::parse`] and `Lists::parse` take it: the anchor's parts,
-/// their checks, then the order of `id` after `previous`; returns `id`. And
+/// [`TrustStore::parse`] and `enrol::parse_blob` take it: the anchor's
+/// parts, their checks, then the order of `id` after `previous`; returns
+/// `id` and whether the anchor is `MACHINE_LOCAL`, which the walk judges
+/// next ([`one_machine_local_holds`]). And
 /// the lookups' walk ([`store::decoded`]) decodes an anchor the checks take
 /// as those fields, the key and the label at their places, and skips one
 /// they refuse.
@@ -881,7 +893,7 @@ pub(crate) fn anchor_holds(
     previous: Option<KeyId>,
     raw: &[u8; ANCHOR_LEN],
     id: KeyId,
-) -> Result<KeyId, StoreError>
+) -> Result<(KeyId, bool), StoreError>
 {
     let (usage, flags, field) = anchor_parts_holds(raw);
     let checked = anchor_checks_holds(usage, flags, field);
@@ -898,7 +910,37 @@ pub(crate) fn anchor_holds(
             "an anchor decoded as other fields"
         );
     }
-    checked.and_then(|()| in_order_holds(previous, id))
+    let marked = checked?;
+    Ok((in_order_holds(previous, id)?, marked))
+}
+
+/// [`store::one_machine_local`] takes an anchor marked `MACHINE_LOCAL`
+/// exactly when none before it was; returns whether one now has been.
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "a check panics on a defect of the parser by design; its Result is the reading it hands the walk's next step"
+)]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "`seen` and `marked` are data: whether an earlier anchor of the walk carried \
+              MACHINE_LOCAL, and whether this one does"
+)]
+pub(crate) fn one_machine_local_holds(seen: bool, marked: bool) -> Result<bool, StoreError>
+{
+    let expected = if seen && marked
+    {
+        Err(StoreError::MachineLocal)
+    }
+    else
+    {
+        Ok(seen || marked)
+    };
+    assert_eq!(
+        store::one_machine_local(seen, marked),
+        expected,
+        "a second MACHINE_LOCAL judged otherwise"
+    );
+    expected
 }
 
 /// [`store::ascending`] holds exactly for key ids each below the next.
@@ -907,6 +949,30 @@ pub(crate) fn ascending_holds(ids: &[KeyId]) -> bool
     let expected = (1..ids.len()).all(|at| ids.get(at.saturating_sub(1)) < ids.get(at));
     assert_eq!(store::ascending(ids), expected, "an order judged otherwise");
     expected
+}
+
+/// The built-in lock three bytes give, read apart from the parser's: each
+/// flag 0 or 1, the enrolment 0 `console`, 1 `signed` or 2 `closed`.
+fn builtin_lock_reading([secure, enrolment, knobs]: [u8; 3]) -> Option<BuiltinLock>
+{
+    let flag = |byte: u8| match byte
+    {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    };
+    let enrolment = match enrolment
+    {
+        0 => Enrolment::Console,
+        1 => Enrolment::Signed,
+        2 => Enrolment::Closed,
+        _ => return None,
+    };
+    Some(BuiltinLock {
+        secure_boot_required: flag(secure)?,
+        enrolment,
+        debug_knobs_refused: flag(knobs)?,
+    })
 }
 
 /// A store's anchors and revoked key ids, cut out as read.
@@ -929,9 +995,10 @@ fn cut_reading(bytes: &[u8], header: usize, counts_at: usize) -> Option<Cut<'_>>
 }
 
 /// [`store::store_layout`] reads a trust store's header as its reading does:
-/// at least 18 bytes, the magic `SRPHTRST`, version 2, an anchor, and as long
-/// as its counts give; the floor, the anchors and the revoked key ids at
-/// their places. Returns the layout.
+/// at least 21 bytes, the magic `SRPHTRST`, version 3, the lock's three
+/// bytes in their ranges, an anchor, and as long as its counts give; the
+/// floor, the lock, the anchors and the revoked key ids at their places.
+/// Returns the layout.
 #[expect(
     clippy::panic_in_result_fn,
     reason = "a check panics on a defect of the parser by design; its Result is the reading it hands the walk's next step"
@@ -939,7 +1006,8 @@ fn cut_reading(bytes: &[u8], header: usize, counts_at: usize) -> Option<Cut<'_>>
 pub(crate) fn store_layout_holds(bytes: &[u8]) -> Result<TrustStore<'_>, StoreError>
 {
     let layout = store::store_layout(bytes);
-    let expected = if bytes.len() < 18
+    let lock = builtin_lock_reading(bytes_at::<3>(bytes, 18));
+    let expected = if bytes.len() < 21
     {
         Err(StoreError::Length)
     }
@@ -947,9 +1015,13 @@ pub(crate) fn store_layout_holds(bytes: &[u8]) -> Result<TrustStore<'_>, StoreEr
     {
         Err(StoreError::Magic)
     }
-    else if u16_at(bytes, 8) != 2
+    else if u16_at(bytes, 8) != 3
     {
         Err(StoreError::Version)
+    }
+    else if lock.is_none()
+    {
+        Err(StoreError::Lock)
     }
     else if u16_at(bytes, 10) == 0
     {
@@ -957,7 +1029,7 @@ pub(crate) fn store_layout_holds(bytes: &[u8]) -> Result<TrustStore<'_>, StoreEr
     }
     else
     {
-        cut_reading(bytes, 18, 10).ok_or(StoreError::Length)
+        cut_reading(bytes, 21, 10).ok_or(StoreError::Length)
     };
     match (&layout, expected)
     {
@@ -965,6 +1037,7 @@ pub(crate) fn store_layout_holds(bytes: &[u8]) -> Result<TrustStore<'_>, StoreEr
         {
             assert!(
                 store.security_floor() == u32_at(bytes, 14)
+                    && Some(store.lock()) == lock
                     && ptr::eq(store.raw_anchors().as_flattened(), anchors)
                     && ptr::eq(store.revoked().as_flattened(), revoked),
                 "a store laid out as other lists"
@@ -983,14 +1056,17 @@ pub(crate) fn store_layout_holds(bytes: &[u8]) -> Result<TrustStore<'_>, StoreEr
 }
 
 /// The walk of a trust store by the checks above: its layout, each anchor
-/// in turn, then the revoked key ids' order.
+/// in turn and a second `MACHINE_LOCAL`, then the revoked key ids' order.
 fn store_walk(bytes: &[u8]) -> Result<TrustStore<'_>, StoreError>
 {
     let store = store_layout_holds(bytes)?;
     let mut previous = None;
+    let mut seen = false;
     for raw in store.raw_anchors()
     {
-        previous = Some(anchor_holds(previous, raw, anchor_key_id(raw))?);
+        let (id, marked) = anchor_holds(previous, raw, anchor_key_id(raw))?;
+        previous = Some(id);
+        seen = one_machine_local_holds(seen, marked)?;
     }
     if !ascending_holds(store.revoked())
     {
@@ -1030,40 +1106,153 @@ pub(crate) fn trust_store_holds(bytes: &[u8])
     }
 }
 
-/// [`enrol::lists_layout`] reads the header of a blob begun by `magic` as
-/// its reading does: at least 14 bytes, the magic, version 1, and as long as
-/// its counts give; the anchors and the revoked key ids at their places.
-/// Returns the layout.
+/// The lock 91 bytes give, read apart from the parser's: the built-in lock's
+/// three bytes, `lock_root` at 3 (64 zero bytes for none), `machine_id` at
+/// 67, `generation` at 83.
+fn lock_reading(bytes: &[u8]) -> Option<Lock>
+{
+    let level = builtin_lock_reading(bytes_at::<3>(bytes, 0))?;
+    let root = bytes_at::<64>(bytes, 3);
+    Some(Lock {
+        level,
+        lock_root: root.iter().any(|&byte| byte != 0).then_some(root),
+        machine_id: bytes_at::<16>(bytes, 67),
+        generation: u64_at(bytes, 83),
+    })
+}
+
+/// [`Lock::decode`] reads a lock as its reading does. Returns the lock.
+pub(crate) fn lock_holds(bytes: &[u8; enrol::LOCK_LEN]) -> Option<Lock>
+{
+    let expected = lock_reading(bytes);
+    assert_eq!(Lock::decode(bytes), expected, "a lock read otherwise");
+    expected
+}
+
+/// A blob's header as read: its header length, its lock, and its item
+/// lengths after it, the anchors', the revoked key ids' and the keys'.
+type Header = (usize, Option<Lock>, [usize; 3]);
+
+/// The header of a blob begun by `magic`, read at its offsets: version 1 of
+/// either format (14 bytes), version 2 of the enrolled store (105 bytes, the
+/// lock at 14, pinned anchors of 104 bytes) or of a request (108 bytes, the
+/// key count at 14, `lock_present` at 16 and the lock field at 17, all zero
+/// when it is 0).
+fn header_reading(bytes: &[u8], magic: [u8; 8]) -> Result<Header, EnrolError>
+{
+    if bytes.len() < 10
+    {
+        return Err(EnrolError::Length);
+    }
+    if bytes_at::<8>(bytes, 0) != magic
+    {
+        return Err(EnrolError::Magic);
+    }
+    let store = magic == *b"SRPHENRL";
+    let header = match (u16_at(bytes, 8), store)
+    {
+        (1, _) => 14,
+        (2, true) => 105,
+        (2, false) => 108,
+        _ => return Err(EnrolError::Version),
+    };
+    if bytes.len() < header
+    {
+        return Err(EnrolError::Length);
+    }
+    let anchors = usize::from(u16_at(bytes, 10));
+    let revoked = usize::from(u16_at(bytes, 12));
+    match header
+    {
+        14 => Ok((
+            14,
+            None,
+            [anchors.saturating_mul(2024), revoked.saturating_mul(16), 0],
+        )),
+        105 =>
+        {
+            let lock = lock_holds(&bytes_at::<91>(bytes, 14)).ok_or(EnrolError::Lock)?;
+            Ok((
+                105,
+                Some(lock),
+                [anchors.saturating_mul(104), revoked.saturating_mul(16), 0],
+            ))
+        }
+        _ =>
+        {
+            let field = range(bytes, 17, 91);
+            let lock = match bytes_at::<1>(bytes, 16)
+            {
+                [0] if field.iter().all(|&byte| byte == 0) => None,
+                [1] => Some(lock_holds(&bytes_at::<91>(bytes, 17)).ok_or(EnrolError::Lock)?),
+                _ => return Err(EnrolError::Lock),
+            };
+            let keys = usize::from(u16_at(bytes, 14));
+            Ok((
+                108,
+                lock,
+                [
+                    anchors.saturating_mul(2024),
+                    revoked.saturating_mul(16),
+                    keys.saturating_mul(1984),
+                ],
+            ))
+        }
+    }
+}
+
+/// [`enrol::layout`] reads the header of a blob begun by `magic` as its
+/// reading does ([`header_reading`]), and as long as its counts give: the
+/// lock, the anchors or pinned anchors, the revoked key ids and the keys at
+/// their places. Returns the layout.
 #[expect(
     clippy::panic_in_result_fn,
     reason = "a check panics on a defect of the parser by design; its Result is the reading it hands the walk's next step"
 )]
-pub(crate) fn lists_layout_holds(bytes: &[u8], magic: [u8; 8]) -> Result<Lists<'_>, EnrolError>
+pub(crate) fn layout_holds(bytes: &[u8], magic: [u8; 8]) -> Result<Layout<'_>, EnrolError>
 {
-    let layout = enrol::lists_layout(bytes, magic);
-    let expected = if bytes.len() < 14
-    {
-        Err(EnrolError::Length)
-    }
-    else if bytes_at::<8>(bytes, 0) != magic
-    {
-        Err(EnrolError::Magic)
-    }
-    else if u16_at(bytes, 8) != 1
-    {
-        Err(EnrolError::Version)
-    }
-    else
-    {
-        cut_reading(bytes, 14, 10).ok_or(EnrolError::Length)
-    };
+    let layout = enrol::layout(bytes, magic);
+    let expected = header_reading(bytes, magic).and_then(|(header, lock, [a, r, k])| {
+        let total = header.saturating_add(a).saturating_add(r).saturating_add(k);
+        if bytes.len() == total
+        {
+            Ok((
+                lock,
+                header == 105,
+                range(bytes, header, a),
+                range(bytes, header.saturating_add(a), r),
+                range(bytes, header.saturating_add(a).saturating_add(r), k),
+            ))
+        }
+        else
+        {
+            Err(EnrolError::Length)
+        }
+    });
     match (&layout, expected)
     {
-        (Ok(lists), Ok((anchors, revoked))) =>
+        (Ok(read), Ok((lock, pinned, anchors, revoked, keys))) =>
         {
+            let (taken, empty) = if pinned
+            {
+                (
+                    read.lists.pinned.as_flattened(),
+                    read.lists.anchors.is_empty(),
+                )
+            }
+            else
+            {
+                (
+                    read.lists.anchors.as_flattened(),
+                    read.lists.pinned.is_empty(),
+                )
+            };
             assert!(
-                ptr::eq(lists.anchors.as_flattened(), anchors)
-                    && ptr::eq(lists.revoked.as_flattened(), revoked),
+                read.lock == lock
+                    && empty
+                    && same_place(taken, anchors)
+                    && same_place(read.lists.revoked.as_flattened(), revoked)
+                    && same_place(read.lists.keys.as_flattened(), keys),
                 "a blob laid out as other lists"
             );
         }
@@ -1079,6 +1268,61 @@ pub(crate) fn lists_layout_holds(bytes: &[u8], magic: [u8; 8]) -> Result<Lists<'
     layout
 }
 
+/// [`enrol::pinned_parts`] cuts a pinned anchor into its fields where they
+/// lie: the pin at 0, the usage and flags words at 64 and 68, the label field
+/// at 72. Returns the words and the label field.
+pub(crate) fn pinned_parts_holds(raw: &[u8; enrol::PINNED_LEN]) -> (u32, u32, &[u8; 32])
+{
+    let parts = enrol::pinned_parts(raw);
+    assert!(
+        parts.is_some_and(|(pin, usage, flags, label)| {
+            ptr::eq(pin.as_slice(), range(raw, 0, 64))
+                && usage == u32_at(raw, 64)
+                && flags == u32_at(raw, 68)
+                && ptr::eq(label.as_slice(), range(raw, 72, 32))
+        }),
+        "a pinned anchor cut elsewhere"
+    );
+    parts.map_or((0, 0, &[0; 32]), |(_, usage, flags, label)| {
+        (usage, flags, label)
+    })
+}
+
+/// The step of the walk of a pinned anchor, as [`anchor_holds`] is an
+/// anchor's: its parts, their checks, then the order of its key id, the
+/// first 16 bytes of its pin, after `previous`; and the lookups' walk
+/// ([`enrol::decoded_pinned`]) decodes one the checks take as those fields.
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "a check panics on a defect of the parser by design; its Result is the reading it hands the walk's next step"
+)]
+pub(crate) fn pinned_holds(
+    previous: Option<KeyId>,
+    raw: &[u8; enrol::PINNED_LEN],
+) -> Result<(KeyId, bool), StoreError>
+{
+    let (usage, flags, field) = pinned_parts_holds(raw);
+    let checked = anchor_checks_holds(usage, flags, field);
+    let decoded = enrol::decoded_pinned(core::slice::from_ref(raw)).next();
+    assert_eq!(
+        decoded.is_some(),
+        checked.is_ok(),
+        "a pinned anchor decoded against its checks"
+    );
+    if let (Some(entry), Some(label)) = (decoded, label_reading(field))
+    {
+        assert!(
+            entry.pin == bytes_at::<64>(raw, 0)
+                && entry.key_id == bytes_at::<16>(raw, 0)
+                && entry.key.is_none()
+                && ptr::eq(entry.label, label),
+            "a pinned anchor decoded as other fields"
+        );
+    }
+    let marked = checked?;
+    Ok((in_order_holds(previous, bytes_at::<16>(raw, 0))?, marked))
+}
+
 /// [`Lists::is_revoked`] holds exactly for a key id among the revoked ones,
 /// sorted strictly ascending as a parsed blob holds them.
 pub(crate) fn revoked_holds(lists: &Lists<'_>, id: &KeyId) -> bool
@@ -1092,13 +1336,22 @@ pub(crate) fn revoked_holds(lists: &Lists<'_>, id: &KeyId) -> bool
     expected
 }
 
-/// [`enrol::within_bound`] holds exactly for at most 3 anchors and 120
-/// revoked key ids.
-pub(crate) fn bound_holds(lists: &Lists<'_>) -> bool
+/// [`enrol::within_bound`] holds exactly for an enrolled store (`magic`
+/// `SRPHENRL`) of
+/// version 1 of at most 3 anchors and 120 revoked key ids, any request of
+/// version 1, and a blob of any other version of at most 16 anchors, 396
+/// revoked key ids and 17 keys.
+pub(crate) fn bound_holds(version: u16, magic: [u8; 8], lists: &Lists<'_>) -> bool
 {
-    let expected = lists.anchors.len() <= 3 && lists.revoked.len() <= 120;
+    let anchors = lists.anchors.len().saturating_add(lists.pinned.len());
+    let expected = match (version, magic == *b"SRPHENRL")
+    {
+        (1, true) => anchors <= 3 && lists.revoked.len() <= 120,
+        (1, false) => true,
+        _ => anchors <= 16 && lists.revoked.len() <= 396 && lists.keys.len() <= 17,
+    };
     assert_eq!(
-        enrol::within_bound(lists),
+        enrol::within_bound(version, magic, lists),
         expected,
         "a bound judged otherwise"
     );
@@ -1116,11 +1369,13 @@ pub(crate) fn anchor_error_holds(error: StoreError) -> EnrolError
         StoreError::Length
         | StoreError::Magic
         | StoreError::Version
+        | StoreError::Lock
         | StoreError::NoAnchor
         | StoreError::AnchorUsage
         | StoreError::AnchorFlags
         | StoreError::Label
-        | StoreError::RevokedOrder => EnrolError::Anchor(error),
+        | StoreError::RevokedOrder
+        | StoreError::MachineLocal => EnrolError::Anchor(error),
     };
     assert_eq!(
         enrol::anchor_error(error),
@@ -1130,17 +1385,42 @@ pub(crate) fn anchor_error_holds(error: StoreError) -> EnrolError
     expected
 }
 
-/// The walk of a blob of either format by the checks above: its layout, each
-/// anchor in turn, the revoked key ids' order, then each anchor against the
-/// revoked key ids.
-fn lists_walk(bytes: &[u8], magic: [u8; 8]) -> Result<Lists<'_>, EnrolError>
+/// [`enrol::keys_ascending`] holds exactly for keys each of a key id below
+/// the next's.
+fn keys_ascending_holds(keys: &[crate::PublicKey]) -> bool
 {
-    let lists = lists_layout_holds(bytes, magic)?;
+    let expected = (1..keys.len())
+        .all(|at| keys.get(at.saturating_sub(1)).map(key_id) < keys.get(at).map(key_id));
+    assert_eq!(
+        enrol::keys_ascending(keys),
+        expected,
+        "keys' order judged otherwise"
+    );
+    expected
+}
+
+/// The walk of a blob of either format by the checks above: its layout, each
+/// anchor and pinned anchor in turn with a second `MACHINE_LOCAL`, the
+/// revoked key ids' order, each anchor against the revoked key ids, the
+/// keys' order, then the bound.
+fn blob_walk(bytes: &[u8], magic: [u8; 8]) -> Result<Layout<'_>, EnrolError>
+{
+    let layout = layout_holds(bytes, magic)?;
+    let lists = layout.lists;
     let mut previous = None;
+    let mut seen = false;
     for raw in lists.anchors
     {
-        let step = anchor_holds(previous, raw, anchor_key_id(raw));
-        previous = Some(step.map_err(anchor_error_holds)?);
+        let (id, marked) =
+            anchor_holds(previous, raw, anchor_key_id(raw)).map_err(anchor_error_holds)?;
+        previous = Some(id);
+        seen = one_machine_local_holds(seen, marked).map_err(anchor_error_holds)?;
+    }
+    for raw in lists.pinned
+    {
+        let (id, marked) = pinned_holds(previous, raw).map_err(anchor_error_holds)?;
+        previous = Some(id);
+        seen = one_machine_local_holds(seen, marked).map_err(anchor_error_holds)?;
     }
     if !ascending_holds(lists.revoked)
     {
@@ -1150,60 +1430,74 @@ fn lists_walk(bytes: &[u8], magic: [u8; 8]) -> Result<Lists<'_>, EnrolError>
         .anchors
         .iter()
         .any(|raw| revoked_holds(&lists, &anchor_key_id(raw)))
+        || lists
+            .pinned
+            .iter()
+            .any(|raw| revoked_holds(&lists, &bytes_at::<16>(raw, 0)))
     {
         return Err(EnrolError::RevokedAnchor);
     }
-    Ok(lists)
-}
-
-/// A store or request taken holds the walk's revoked key ids, each found,
-/// and its anchors, each of its key id.
-fn lists_taken_hold<'a>(
-    revoked: &[KeyId],
-    anchors: impl Iterator<Item = store::Anchor<'a>>,
-    walked: &Lists<'_>,
-)
-{
-    assert!(
-        ptr::eq(revoked, walked.revoked),
-        "other revoked key ids taken"
-    );
-    let mut count = 0usize;
-    for (anchor, raw) in anchors.zip(walked.anchors)
+    if !keys_ascending_holds(lists.keys)
     {
-        assert!(
-            ptr::eq(anchor.key.as_slice(), range(raw, 0, 1984))
-                && anchor.key_id == anchor_key_id(raw),
-            "an anchor taken as another"
-        );
-        count = count.saturating_add(1);
+        return Err(EnrolError::KeyOrder);
     }
-    assert_eq!(
-        count,
-        walked.anchors.len(),
-        "anchors taken as another number"
-    );
+    if !bound_holds(layout.version, magic, &lists)
+    {
+        return Err(EnrolError::Bound);
+    }
+    Ok(layout)
 }
 
-/// [`EnrolledStore::parse`] takes exactly the blobs whose walk passes within
-/// the bound, and refuses the others with the walk's refusal, then `Bound`.
+/// [`EnrolledStore::parse`] takes exactly the blobs whose walk passes, and
+/// refuses the others with the walk's refusal; a store it takes holds the
+/// walk's version, lock and revoked key ids, each found, and its anchors in
+/// order: each of a version-1 store with its key in place and the pin its
+/// SHA-512, each pinned one with its pin in place and no key.
 pub(crate) fn enrolled_store_holds(bytes: &[u8])
 {
-    let walked = lists_walk(bytes, *b"SRPHENRL").and_then(|lists| {
-        if bound_holds(&lists)
-        {
-            Ok(lists)
-        }
-        else
-        {
-            Err(EnrolError::Bound)
-        }
-    });
-    match (EnrolledStore::parse(bytes), walked)
+    match (EnrolledStore::parse(bytes), blob_walk(bytes, *b"SRPHENRL"))
     {
         (Ok(store), Ok(walked)) =>
         {
-            lists_taken_hold(store.revoked(), store.anchors(), &walked);
+            assert!(
+                store.version() == walked.version
+                    && store.lock() == walked.lock
+                    && ptr::eq(store.revoked(), walked.lists.revoked),
+                "a store taken as another"
+            );
+            let mut count = 0usize;
+            let mut anchors = walked.lists.anchors.iter();
+            let mut pinned = walked.lists.pinned.iter();
+            for entry in store.entries()
+            {
+                let as_read = if let Some(raw) = anchors.next()
+                {
+                    entry
+                        .key
+                        .is_some_and(|key| ptr::eq(key.as_slice(), range(raw, 0, 1984)))
+                        && entry.key_id == anchor_key_id(raw)
+                        && entry.pin == crypto::sha512(range(raw, 0, 1984))
+                }
+                else
+                {
+                    pinned.next().is_some_and(|raw| {
+                        entry.key.is_none()
+                            && entry.pin == bytes_at::<64>(raw, 0)
+                            && entry.key_id == bytes_at::<16>(raw, 0)
+                    })
+                };
+                assert!(as_read, "an anchor taken as another");
+                count = count.saturating_add(1);
+            }
+            assert_eq!(
+                count,
+                walked
+                    .lists
+                    .anchors
+                    .len()
+                    .saturating_add(walked.lists.pinned.len()),
+                "anchors taken as another number"
+            );
             for id in store.revoked()
             {
                 assert!(store.is_revoked(id), "a revoked key id not found");
@@ -1220,15 +1514,61 @@ pub(crate) fn enrolled_store_holds(bytes: &[u8])
     }
 }
 
-/// [`TrustRequest::parse`] takes exactly the blobs whose walk passes, with
-/// no bound, and refuses the others with the walk's refusal.
+/// [`enrol::key_file_key`] takes exactly the key files of 1,984 bytes whose
+/// SHA-512 is `pin`, as the key in their place, and refuses every other;
+/// [`enrol::key_file_matches`] judges the same. Returns whether the file is
+/// taken.
+pub(crate) fn key_file_holds(pin: &enrol::Pin, bytes: &[u8]) -> bool
+{
+    let expected = bytes.len() == 1984 && crypto::sha512(bytes) == *pin;
+    let taken = enrol::key_file_key(pin, bytes);
+    assert!(
+        match taken
+        {
+            Some(key) => expected && ptr::eq(key.as_slice(), bytes),
+            None => !expected,
+        },
+        "a key file judged against its pin otherwise"
+    );
+    assert_eq!(
+        enrol::key_file_matches(pin, bytes),
+        expected,
+        "a key file matched otherwise"
+    );
+    expected
+}
+
+/// [`TrustRequest::parse`] takes exactly the blobs whose walk passes, and
+/// refuses the others with the walk's refusal; a request it takes holds the
+/// walk's version, lock, anchors, key ids and keys, each in place.
 pub(crate) fn trust_request_holds(bytes: &[u8])
 {
-    match (TrustRequest::parse(bytes), lists_walk(bytes, *b"SRPHTREQ"))
+    match (TrustRequest::parse(bytes), blob_walk(bytes, *b"SRPHTREQ"))
     {
         (Ok(request), Ok(walked)) =>
         {
-            lists_taken_hold(request.revocations(), request.additions(), &walked);
+            assert!(
+                request.version() == walked.version
+                    && request.lock() == walked.lock
+                    && ptr::eq(request.revocations(), walked.lists.revoked)
+                    && ptr::eq(request.keys(), walked.lists.keys),
+                "a request taken as another"
+            );
+            let mut count = 0usize;
+            for (anchor, raw) in request.additions().zip(walked.lists.anchors)
+            {
+                assert!(
+                    ptr::eq(anchor.key.as_slice(), range(raw, 0, 1984))
+                        && anchor.key_id == anchor_key_id(raw),
+                    "an anchor taken as another"
+                );
+                count = count.saturating_add(1);
+            }
+            assert_eq!(
+                count,
+                walked.lists.anchors.len(),
+                "anchors taken as another number"
+            );
         }
         (read, walked) =>
         {

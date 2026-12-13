@@ -18,6 +18,13 @@
 //! surfaces are planned but unimplemented (see the driver `README.md`); they
 //! are not on the wire.
 
+// Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
+// defines functions, imports the prelude the crate root imports.
+#[cfg(feature = "rustc-dep-of-std")]
+use core::prelude::rust_2024::*;
+
+use crate::badge::{Badge, Kind, Rights};
+
 /// Write bytes to the transport (the UART, or the debug port).
 ///
 /// Wire format mirrors [`stream_labels::STREAM_BYTES`]: the payload byte
@@ -91,15 +98,72 @@ pub const SERIAL_READ_BYTES: u64 = 2;
 /// signal).
 pub const SERIAL_REGISTER_RX_NOTIFY: u64 = 3;
 
-/// Authority bit in the serial-service-endpoint badge's high u64 bit.
-/// Set on caps devmgr mints in response to [`devmgr_labels::QUERY_DEVICE`]
-/// on the `serial` and `debug-port` classes; gates [`SERIAL_WRITE_BYTES`].
-/// A verb ("may write"), not an identity.
-pub const WRITE_AUTHORITY: u64 = 1u64 << 63;
+/// Right of a client badge on a serial driver's service endpoint, right 0 of
+/// kind 0 (docs/capability-model.md § Kind and rights pattern). devmgr mints
+/// it on the SEND a [`devmgr_labels::QUERY_DEVICE`] on the `serial` and
+/// `debug-port` classes returns, as the class file grants; it gates
+/// [`SERIAL_WRITE_BYTES`].
+pub const WRITE_AUTHORITY: Rights = Rights::bit::<0>();
 
-/// Authority bit gating [`SERIAL_READ_BYTES`] and
-/// [`SERIAL_REGISTER_RX_NOTIFY`]. Set alongside [`WRITE_AUTHORITY`] on caps
-/// devmgr mints for [`devmgr_labels::QUERY_DEVICE`] on the `serial` and
-/// `debug-port` classes. A verb ("may
-/// read"), not an identity.
-pub const READ_AUTHORITY: u64 = 1u64 << 62;
+/// Right 1 of a client badge on a serial driver's service endpoint, gating
+/// [`SERIAL_READ_BYTES`] and [`SERIAL_REGISTER_RX_NOTIFY`]. The `serial`
+/// and `debug-port` class files grant it beside [`WRITE_AUTHORITY`].
+pub const READ_AUTHORITY: Rights = Rights::bit::<1>();
+
+/// Every right a client badge on a serial driver's endpoint may carry:
+/// [`WRITE_AUTHORITY`] and [`READ_AUTHORITY`].
+pub const CLIENT_RIGHTS: Rights = WRITE_AUTHORITY.union(READ_AUTHORITY);
+
+/// Whether a serial driver serves the label whose ID (bits 0-15) is `label`
+/// on `badge`: [`SERIAL_WRITE_BYTES`] on a client badge carrying
+/// [`WRITE_AUTHORITY`], [`SERIAL_READ_BYTES`] and
+/// [`SERIAL_REGISTER_RX_NOTIFY`] on one carrying [`READ_AUTHORITY`]; no
+/// other label.
+#[must_use]
+pub const fn served_on(label: u64, badge: u64) -> bool
+{
+    let badge = Badge::from_raw(badge);
+    match label
+    {
+        SERIAL_WRITE_BYTES => badge.grants(Kind::CLIENT, WRITE_AUTHORITY),
+        SERIAL_READ_BYTES | SERIAL_REGISTER_RX_NOTIFY => badge.grants(Kind::CLIENT, READ_AUTHORITY),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    // Defect caught: a gate that serves the write label on the read right or
+    // a read label on the write right, serves a label on another kind or on
+    // the un-badged 0, or refuses one its right admits.
+    #[test]
+    fn the_gate_serves_each_label_on_its_kind_and_right()
+    {
+        let write = Badge::new(Kind::CLIENT, WRITE_AUTHORITY, 1).unwrap().raw();
+        let read = Badge::new(Kind::CLIENT, READ_AUTHORITY, 1).unwrap().raw();
+        let both = Badge::new(Kind::CLIENT, CLIENT_RIGHTS, 1).unwrap().raw();
+        let other_kind = Badge::new(Kind::new::<1>(), Rights::first::<12>(), 1)
+            .unwrap()
+            .raw();
+        for label in 0..=0x40
+        {
+            let reads = label == SERIAL_READ_BYTES || label == SERIAL_REGISTER_RX_NOTIFY;
+            assert_eq!(
+                served_on(label, write),
+                label == SERIAL_WRITE_BYTES,
+                "label {label}"
+            );
+            assert_eq!(served_on(label, read), reads, "label {label}");
+            assert_eq!(
+                served_on(label, both),
+                reads || label == SERIAL_WRITE_BYTES,
+                "label {label}"
+            );
+            assert!(!served_on(label, other_kind), "label {label}");
+            assert!(!served_on(label, 0), "label {label}");
+        }
+    }
+}

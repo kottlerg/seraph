@@ -3,8 +3,8 @@
 
 // shared/objsig/src/store.rs
 
-//! The trust store: the roots a system trusts, the key ids it refuses, and
-//! the lowest security version it runs
+//! The trust store: the roots a system trusts, the key ids it refuses, the
+//! lowest security version it runs, and the lock a build sets
 //! ([docs/signing.md](../../../docs/signing.md) § Trust Store).
 //!
 //! [`TrustStore::parse`] checks the whole blob once and keeps borrowed
@@ -17,11 +17,15 @@ use crate::{EncodeError, KEY_ID_LEN, KeyId, PublicKey, StoreError, Usage, key_id
 /// The magic the store begins with.
 pub const MAGIC: [u8; 8] = *b"SRPHTRST";
 
-/// The store format's version.
-pub const VERSION: u16 = 2;
+/// The store format's version: 3, which holds the built-in lock.
+pub const VERSION: u16 = 3;
 
-/// The length of the store's header.
-pub const HEADER_LEN: usize = 18;
+/// The length of the store's header: magic, version, the two counts, the
+/// floor and the built-in lock.
+pub const HEADER_LEN: usize = 21;
+
+/// The offset of the built-in lock in the header.
+pub const LOCK_AT: usize = 18;
 
 /// The length of an anchor's label field.
 pub const LABEL_LEN: usize = 32;
@@ -31,6 +35,172 @@ pub const ANCHOR_LEN: usize = PUBLIC_KEY_LEN + 4 + 4 + LABEL_LEN;
 
 /// The anchor flag that marks a root generated on the build machine.
 pub const FLAG_LOCAL: u32 = 1;
+
+/// The anchor flag that marks the root of the machine's local signer
+/// (docs/signing.md § Trust Store, `MACHINE_LOCAL`): never beside
+/// [`FLAG_LOCAL`], and on at most one anchor of a store.
+pub const FLAG_MACHINE_LOCAL: u32 = 2;
+
+/// Who may add a root to the enrolled store, in the order of strictness
+/// (docs/signing.md § Trust Store, Requests under the lock).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Enrolment
+{
+    /// A signature in the enrolment role, or the console's confirmation.
+    Console,
+    /// A signature in the enrolment role alone.
+    Signed,
+    /// No request adds a root.
+    Closed,
+}
+
+impl Enrolment
+{
+    /// The value a lock's byte names: 0, 1 or 2.
+    #[must_use]
+    pub const fn from_byte(byte: u8) -> Option<Self>
+    {
+        match byte
+        {
+            0 => Some(Self::Console),
+            1 => Some(Self::Signed),
+            2 => Some(Self::Closed),
+            _ => None,
+        }
+    }
+
+    /// The lock's byte for this value.
+    #[must_use]
+    pub const fn to_byte(self) -> u8
+    {
+        match self
+        {
+            Self::Console => 0,
+            Self::Signed => 1,
+            Self::Closed => 2,
+        }
+    }
+
+    /// The value's name, as the bootloader logs it.
+    #[must_use]
+    pub const fn name(self) -> &'static str
+    {
+        match self
+        {
+            Self::Console => "console",
+            Self::Signed => "signed",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+/// The three fields of the lock a build sets, one byte each in the store's
+/// header (docs/signing.md § Trust Store, The built-in lock); the enrolled
+/// store's lock holds them first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuiltinLock
+{
+    /// Refuse a boot whose Secure Boot state is not `on`.
+    pub secure_boot_required: bool,
+    /// Who may add a root.
+    pub enrolment: Enrolment,
+    /// Ignore the bootloader's presence-only knobs.
+    pub debug_knobs_refused: bool,
+}
+
+impl BuiltinLock
+{
+    /// The least lock: nothing required, enrolment at the console.
+    pub const NONE: Self = Self {
+        secure_boot_required: false,
+        enrolment: Enrolment::Console,
+        debug_knobs_refused: false,
+    };
+
+    /// The length of the encoding.
+    pub const LEN: usize = 3;
+
+    /// The lock three bytes give: each flag 0 or 1, the enrolment 0 to 2.
+    #[must_use]
+    pub const fn decode(bytes: [u8; 3]) -> Option<Self>
+    {
+        let [secure_boot, enrolment, knobs] = bytes;
+        let (Some(secure_boot_required), Some(enrolment), Some(debug_knobs_refused)) = (
+            flag(secure_boot),
+            Enrolment::from_byte(enrolment),
+            flag(knobs),
+        )
+        else
+        {
+            return None;
+        };
+        Some(Self {
+            secure_boot_required,
+            enrolment,
+            debug_knobs_refused,
+        })
+    }
+
+    /// The three bytes of the lock.
+    #[must_use]
+    pub const fn encode(self) -> [u8; 3]
+    {
+        [
+            byte_of(self.secure_boot_required),
+            self.enrolment.to_byte(),
+            byte_of(self.debug_knobs_refused),
+        ]
+    }
+
+    /// The stricter of two locks, field by field: a flag set when either
+    /// sets it, the later enrolment (docs/signing.md § Trust Store, The
+    /// effective lock).
+    #[must_use]
+    pub fn stricter(self, other: Self) -> Self
+    {
+        Self {
+            secure_boot_required: self.secure_boot_required || other.secure_boot_required,
+            enrolment: self.enrolment.max(other.enrolment),
+            debug_knobs_refused: self.debug_knobs_refused || other.debug_knobs_refused,
+        }
+    }
+
+    /// Whether `self` is `other` with at least one field made stricter and
+    /// none made less strict.
+    #[must_use]
+    pub fn tightens(self, other: Self) -> bool
+    {
+        self != other && self.stricter(other) == self
+    }
+
+    /// Whether `self` makes at least one field of `other` less strict.
+    #[must_use]
+    pub fn loosens(self, other: Self) -> bool
+    {
+        self.stricter(other) != self
+    }
+}
+
+/// The byte of a flag: 1 when set, else 0.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "`flag` is data: a field of the lock, which the function encodes as its byte"
+)]
+const fn byte_of(flag: bool) -> u8
+{
+    if flag { 1 } else { 0 }
+}
+
+/// A flag byte: 0 or 1.
+const fn flag(byte: u8) -> Option<bool>
+{
+    match byte
+    {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
 
 /// A trusted root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +217,8 @@ pub struct Anchor<'a>
     pub usage: Usage,
     /// Whether the root was generated on the build machine (`LOCAL`).
     pub local: bool,
+    /// Whether the root is the machine's local root (`MACHINE_LOCAL`).
+    pub machine_local: bool,
     /// The root's name.
     pub label: &'a str,
 }
@@ -61,8 +233,25 @@ pub struct AnchorSpec<'a>
     pub usage: Usage,
     /// Whether the root was generated on the build machine.
     pub local: bool,
+    /// Whether the root is the machine's local root; never beside
+    /// [`Self::local`].
+    pub machine_local: bool,
     /// The root's name: 1 to [`LABEL_LEN`] bytes of UTF-8, no NUL.
     pub label: &'a str,
+}
+
+impl<'a> From<Anchor<'a>> for AnchorSpec<'a>
+{
+    fn from(anchor: Anchor<'a>) -> Self
+    {
+        Self {
+            key: anchor.key,
+            usage: anchor.usage,
+            local: anchor.local,
+            machine_local: anchor.machine_local,
+            label: anchor.label,
+        }
+    }
 }
 
 /// A parsed trust store, borrowing the blob it was parsed from.
@@ -72,6 +261,7 @@ pub struct TrustStore<'a>
     anchors: &'a [[u8; ANCHOR_LEN]],
     revoked: &'a [KeyId],
     security_floor: u32,
+    lock: BuiltinLock,
 }
 
 impl<'a> TrustStore<'a>
@@ -81,17 +271,19 @@ impl<'a> TrustStore<'a>
     /// # Errors
     ///
     /// The [`StoreError`] of the first rule `bytes` breaks, in the order
-    /// the header, the length, each anchor, the anchors' order, the revoked
-    /// key ids' order.
+    /// the header, the length, then for each anchor its fields, its order and
+    /// a second `MACHINE_LOCAL`, then the revoked key ids' order.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, StoreError>
     {
         let store = store_layout(bytes)?;
         let mut previous: Option<KeyId> = None;
+        let mut machine_local = false;
         for raw in store.anchors
         {
             let (_, usage, flags, label) = anchor_parts(raw).ok_or(StoreError::Length)?;
-            anchor_checks(usage, flags, label)?;
+            let (_, _, marked, _) = anchor_checks(usage, flags, label)?;
             previous = Some(in_order(previous, raw_key_id(raw))?);
+            machine_local = one_machine_local(machine_local, marked)?;
         }
         if !ascending(store.revoked)
         {
@@ -146,6 +338,14 @@ impl<'a> TrustStore<'a>
         self.security_floor
     }
 
+    /// The lock the store carries: a build's built-in lock, or, in the store
+    /// the bootloader hands procmgr, the effective lock of the boot.
+    #[must_use]
+    pub const fn lock(&self) -> BuiltinLock
+    {
+        self.lock
+    }
+
     /// The length of a store of `anchors` anchors and `revoked` revoked key
     /// ids.
     ///
@@ -170,12 +370,14 @@ impl<'a> TrustStore<'a>
     /// # Errors
     ///
     /// `Store` when there is no anchor, a label breaks the rule of
-    /// [`AnchorSpec::label`], or the anchors or the revoked key ids are not
-    /// sorted strictly ascending by key id; the errors of
-    /// [`Self::encoded_len`]; `BufferTooSmall` when `out` is shorter than
-    /// the encoding.
+    /// [`AnchorSpec::label`], an anchor is both `LOCAL` and
+    /// `MACHINE_LOCAL`, two are `MACHINE_LOCAL`, or the anchors or the
+    /// revoked key ids are not sorted strictly ascending by key id; the
+    /// errors of [`Self::encoded_len`]; `BufferTooSmall` when `out` is
+    /// shorter than the encoding.
     pub fn encode(
         security_floor: u32,
+        lock: BuiltinLock,
         anchors: &[AnchorSpec<'_>],
         revoked: &[KeyId],
         out: &mut [u8],
@@ -185,7 +387,7 @@ impl<'a> TrustStore<'a>
         let anchor_count = u16::try_from(anchors.len()).map_err(|_| EncodeError::TooLong)?;
         let revoked_count = u16::try_from(revoked.len()).map_err(|_| EncodeError::TooLong)?;
         if anchor_count == 0
-            || anchors.iter().any(|anchor| !label_is_valid(anchor.label))
+            || !anchors_are_valid(anchors)
             || anchors
                 .windows(2)
                 .any(|pair| matches!(pair, [a, b] if key_id(a.key) >= key_id(b.key)))
@@ -201,6 +403,7 @@ impl<'a> TrustStore<'a>
         writer.put(&anchor_count.to_le_bytes())?;
         writer.put(&revoked_count.to_le_bytes())?;
         writer.put(&security_floor.to_le_bytes())?;
+        writer.put(&lock.encode())?;
         for anchor in anchors
         {
             put_anchor(&mut writer, anchor)?;
@@ -220,8 +423,8 @@ impl<'a> TrustStore<'a>
 ///
 /// # Errors
 ///
-/// `Length`, `Magic`, `Version` or `NoAnchor`, as [`TrustStore::parse`]
-/// orders them.
+/// `Length`, `Magic`, `Version`, `Lock` or `NoAnchor`, as
+/// [`TrustStore::parse`] orders them.
 pub(crate) fn store_layout(bytes: &[u8]) -> Result<TrustStore<'_>, StoreError>
 {
     let mut reader = Reader::new(bytes);
@@ -230,6 +433,7 @@ pub(crate) fn store_layout(bytes: &[u8]) -> Result<TrustStore<'_>, StoreError>
     let anchor_count = reader.u16().ok_or(StoreError::Length)?;
     let revoked_count = reader.u16().ok_or(StoreError::Length)?;
     let security_floor = reader.u32().ok_or(StoreError::Length)?;
+    let lock = reader.array::<3>().ok_or(StoreError::Length)?;
     if magic != MAGIC
     {
         return Err(StoreError::Magic);
@@ -238,6 +442,7 @@ pub(crate) fn store_layout(bytes: &[u8]) -> Result<TrustStore<'_>, StoreError>
     {
         return Err(StoreError::Version);
     }
+    let lock = BuiltinLock::decode(lock).ok_or(StoreError::Lock)?;
     if anchor_count == 0
     {
         return Err(StoreError::NoAnchor);
@@ -257,7 +462,39 @@ pub(crate) fn store_layout(bytes: &[u8]) -> Result<TrustStore<'_>, StoreError>
         anchors,
         revoked,
         security_floor,
+        lock,
     })
+}
+
+/// Whether an anchor marked `MACHINE_LOCAL` (`marked`) may follow anchors of
+/// which one already was (`seen`); returns whether one now has been.
+///
+/// # Errors
+///
+/// `MachineLocal` for a second one.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "`seen` and `marked` are data: whether an earlier anchor of the walk carried \
+              MACHINE_LOCAL, and whether this one does"
+)]
+pub(crate) fn one_machine_local(seen: bool, marked: bool) -> Result<bool, StoreError>
+{
+    if seen && marked
+    {
+        return Err(StoreError::MachineLocal);
+    }
+    Ok(seen || marked)
+}
+
+/// Whether `anchors` may be encoded: each label 1 to [`LABEL_LEN`] bytes with
+/// no NUL, no anchor both `LOCAL` and `MACHINE_LOCAL`, and at most one
+/// `MACHINE_LOCAL`.
+pub(crate) fn anchors_are_valid(anchors: &[AnchorSpec<'_>]) -> bool
+{
+    anchors
+        .iter()
+        .all(|anchor| label_is_valid(anchor.label) && !(anchor.local && anchor.machine_local))
+        && anchors.iter().filter(|anchor| anchor.machine_local).count() <= 1
 }
 
 /// `id`, when it follows `previous`, the key id of the anchor before it, in
@@ -293,10 +530,36 @@ pub(crate) fn put_anchor(
     anchor: &AnchorSpec<'_>,
 ) -> Result<(), EncodeError>
 {
-    let flags = if anchor.local { FLAG_LOCAL } else { 0 };
-    let label: [u8; LABEL_LEN] = concat(&[anchor.label.as_bytes()]);
     writer.put(anchor.key)?;
-    writer.put(&anchor.usage.to_bits().to_le_bytes())?;
+    put_fields(
+        writer,
+        anchor.usage,
+        (anchor.local, anchor.machine_local),
+        anchor.label,
+    )
+}
+
+/// Write the fields an anchor's encoding holds after its key, and a pinned
+/// anchor's after its pin: its usage word, its flags word and its label
+/// field.
+pub(crate) fn put_fields(
+    writer: &mut Writer<'_>,
+    usage: Usage,
+    (local, machine_local): (bool, bool),
+    label: &str,
+) -> Result<(), EncodeError>
+{
+    let mut flags = 0;
+    if local
+    {
+        flags |= FLAG_LOCAL;
+    }
+    if machine_local
+    {
+        flags |= FLAG_MACHINE_LOCAL;
+    }
+    let label: [u8; LABEL_LEN] = concat(&[label.as_bytes()]);
+    writer.put(&usage.to_bits().to_le_bytes())?;
     writer.put(&flags.to_le_bytes())?;
     writer.put(&label)
 }
@@ -322,12 +585,13 @@ pub(crate) fn decoded(raw: &[[u8; ANCHOR_LEN]]) -> impl Iterator<Item = Anchor<'
 {
     raw.iter().filter_map(|raw| {
         let (key, usage, flags, label) = anchor_parts(raw)?;
-        let (usage, local, label) = anchor_checks(usage, flags, label).ok()?;
+        let (usage, local, machine_local, label) = anchor_checks(usage, flags, label).ok()?;
         Some(Anchor {
             key,
             key_id: key_id(key),
             usage,
             local,
+            machine_local,
             label,
         })
     })
@@ -349,22 +613,27 @@ pub(crate) fn anchor_parts(raw: &[u8; ANCHOR_LEN]) -> Option<AnchorParts<'_>>
     Some((key, usage, flags, label))
 }
 
+/// The checked fields of an anchor: its usage, its `LOCAL` and
+/// `MACHINE_LOCAL` flags, and its label.
+pub(crate) type AnchorFields<'a> = (Usage, bool, bool, &'a str);
+
 /// Check an anchor's usage and flags words and its label field
 /// ([`LABEL_LEN`] bytes in an anchor; the check holds for a field of any
-/// length); returns its usage, `LOCAL` flag and label: the text before the
-/// field's NUL padding, of at least one byte, in UTF-8.
+/// length); returns its usage, `LOCAL` and `MACHINE_LOCAL` flags and label:
+/// the text before the field's NUL padding, of at least one byte, in UTF-8.
 ///
 /// # Errors
 ///
-/// `AnchorUsage`, `AnchorFlags`, then `Label`.
+/// `AnchorUsage`, `AnchorFlags` (a bit other than the two flags', or
+/// both), then `Label`.
 pub(crate) fn anchor_checks(
     usage: u32,
     flags: u32,
     label: &[u8],
-) -> Result<(Usage, bool, &str), StoreError>
+) -> Result<AnchorFields<'_>, StoreError>
 {
     let usage = Usage::from_bits(usage).ok_or(StoreError::AnchorUsage)?;
-    if flags & !FLAG_LOCAL != 0
+    if flags & !(FLAG_LOCAL | FLAG_MACHINE_LOCAL) != 0 || flags == FLAG_LOCAL | FLAG_MACHINE_LOCAL
     {
         return Err(StoreError::AnchorFlags);
     }
@@ -378,7 +647,12 @@ pub(crate) fn anchor_checks(
         return Err(StoreError::Label);
     }
     let label = core::str::from_utf8(text).map_err(|_| StoreError::Label)?;
-    Ok((usage, flags & FLAG_LOCAL != 0, label))
+    Ok((
+        usage,
+        flags & FLAG_LOCAL != 0,
+        flags & FLAG_MACHINE_LOCAL != 0,
+        label,
+    ))
 }
 
 #[cfg(test)]
@@ -420,6 +694,7 @@ mod tests
                 key: a,
                 usage: ROOT,
                 local: true,
+                machine_local: false,
                 label: "local root",
             },
             AnchorSpec {
@@ -429,12 +704,14 @@ mod tests
                     certify: false,
                 },
                 local: false,
+                machine_local: false,
                 label: "deployer programs ünï",
             },
             AnchorSpec {
                 key: c,
                 usage: ROOT,
                 local: false,
+                machine_local: false,
                 label: "abcdefghijklmnopqrstuvwxyz012345",
             },
         ]
@@ -447,12 +724,18 @@ mod tests
         ids
     }
 
+    const LOCKED: BuiltinLock = BuiltinLock {
+        secure_boot_required: true,
+        enrolment: Enrolment::Signed,
+        debug_knobs_refused: false,
+    };
+
     fn encode(floor: u32, anchors: &[AnchorSpec<'_>], revoked: &[KeyId]) -> Vec<u8>
     {
         let len = TrustStore::encoded_len(anchors.len(), revoked.len()).unwrap();
         let mut out = vec![0u8; len];
         assert_eq!(
-            TrustStore::encode(floor, anchors, revoked, &mut out),
+            TrustStore::encode(floor, LOCKED, anchors, revoked, &mut out),
             Ok(len)
         );
         out
@@ -464,19 +747,79 @@ mod tests
         assert_eq!(ANCHOR_LEN, 2024);
         let specs = specs();
         let bytes = encode(0x0a0b_0c0d, &specs[..1], &revoked());
-        assert_eq!(bytes.len(), 18 + 2024 + 2 * 16);
+        assert_eq!(bytes.len(), 21 + 2024 + 2 * 16);
         assert_eq!(&bytes[0..8], b"SRPHTRST");
-        assert_eq!(&bytes[8..10], &2u16.to_le_bytes());
+        assert_eq!(&bytes[8..10], &3u16.to_le_bytes());
         assert_eq!(&bytes[10..12], &1u16.to_le_bytes());
         assert_eq!(&bytes[12..14], &2u16.to_le_bytes());
         assert_eq!(&bytes[14..18], &0x0a0b_0c0du32.to_le_bytes());
-        assert_eq!(&bytes[18..2002], &specs[0].key[..]);
-        assert_eq!(&bytes[2002..2006], &(0x3feu32 | (1 << 31)).to_le_bytes());
-        assert_eq!(&bytes[2006..2010], &1u32.to_le_bytes());
-        assert_eq!(&bytes[2010..2020], b"local root");
-        assert_eq!(&bytes[2020..2042], &[0u8; 22]);
-        assert_eq!(&bytes[2042..2058], &revoked()[0]);
-        assert_eq!(&bytes[2058..2074], &revoked()[1]);
+        assert_eq!(&bytes[18..21], &[1, 1, 0]);
+        assert_eq!(&bytes[21..2005], &specs[0].key[..]);
+        assert_eq!(&bytes[2005..2009], &(0x3feu32 | (1 << 31)).to_le_bytes());
+        assert_eq!(&bytes[2009..2013], &1u32.to_le_bytes());
+        assert_eq!(&bytes[2013..2023], b"local root");
+        assert_eq!(&bytes[2023..2045], &[0u8; 22]);
+        assert_eq!(&bytes[2045..2061], &revoked()[0]);
+        assert_eq!(&bytes[2061..2077], &revoked()[1]);
+        let machine = AnchorSpec {
+            local: false,
+            machine_local: true,
+            ..specs[0]
+        };
+        let bytes = encode(0, &[machine], &[]);
+        assert_eq!(&bytes[2009..2013], &2u32.to_le_bytes());
+        let store = TrustStore::parse(&bytes).unwrap();
+        let anchor = store.anchors().next().unwrap();
+        assert!(anchor.machine_local && !anchor.local);
+        assert_eq!(AnchorSpec::from(anchor), machine);
+    }
+
+    // Defect caught: an effective lock looser than either store's, or a
+    // lock change classed as a tightening although it loosens a field.
+    #[test]
+    fn the_stricter_lock_takes_each_field_from_the_stricter_store()
+    {
+        let closed = BuiltinLock {
+            enrolment: Enrolment::Closed,
+            ..BuiltinLock::NONE
+        };
+        let knobs = BuiltinLock {
+            debug_knobs_refused: true,
+            ..BuiltinLock::NONE
+        };
+        assert_eq!(
+            closed.stricter(knobs),
+            BuiltinLock {
+                enrolment: Enrolment::Closed,
+                debug_knobs_refused: true,
+                ..BuiltinLock::NONE
+            }
+        );
+        assert_eq!(LOCKED.stricter(BuiltinLock::NONE), LOCKED);
+        assert!(LOCKED.tightens(BuiltinLock::NONE));
+        assert!(!LOCKED.loosens(BuiltinLock::NONE));
+        assert!(BuiltinLock::NONE.loosens(LOCKED));
+        assert!(!LOCKED.tightens(LOCKED) && !LOCKED.loosens(LOCKED));
+        // Closed with the knobs on, against signed with Secure Boot required:
+        // one field tighter, two looser, so a loosening.
+        let mixed = BuiltinLock {
+            enrolment: Enrolment::Closed,
+            ..BuiltinLock::NONE
+        };
+        assert!(mixed.loosens(LOCKED) && !mixed.tightens(LOCKED));
+        for byte in 0..=u8::MAX
+        {
+            let lock = BuiltinLock::decode([byte, byte, byte]);
+            assert_eq!(lock.is_some(), byte <= 1);
+            if let Some(lock) = lock
+            {
+                assert_eq!(lock.encode(), [byte, byte, byte]);
+            }
+        }
+        assert_eq!(
+            BuiltinLock::decode([0, 2, 0]).map(|l| l.enrolment),
+            Some(Enrolment::Closed)
+        );
     }
 
     #[test]
@@ -486,6 +829,7 @@ mod tests
         let bytes = encode(5, &specs, &revoked());
         let store = TrustStore::parse(&bytes).unwrap();
         assert_eq!(store.security_floor(), 5);
+        assert_eq!(store.lock(), LOCKED);
         assert_eq!(store.revoked(), revoked().as_slice());
         let anchors: Vec<_> = store.anchors().collect();
         assert_eq!(anchors.len(), specs.len());
@@ -495,6 +839,7 @@ mod tests
             assert_eq!(anchor.key_id, key_id(spec.key));
             assert_eq!(anchor.usage, spec.usage);
             assert_eq!(anchor.local, spec.local);
+            assert_eq!(anchor.machine_local, spec.machine_local);
             assert_eq!(anchor.label, spec.label);
             assert_eq!(store.anchor(&anchor.key_id), Some(*anchor));
         }
@@ -521,12 +866,12 @@ mod tests
             edit(&mut bytes);
             assert_eq!(TrustStore::parse(&bytes), Err(error));
         };
-        let anchor = |index: usize, offset: usize| 18 + ANCHOR_LEN * index + offset;
+        let anchor = |index: usize, offset: usize| 21 + ANCHOR_LEN * index + offset;
         let usage = PUBLIC_KEY_LEN;
         let flags = usage + 4;
         let label = flags + 4;
-        refuse(&|b| b.truncate(17), StoreError::Length);
-        refuse(&|b| b.truncate(18), StoreError::Length);
+        refuse(&|b| b.truncate(20), StoreError::Length);
+        refuse(&|b| b.truncate(21), StoreError::Length);
         refuse(
             &|b| {
                 b.pop();
@@ -537,9 +882,14 @@ mod tests
         refuse(&|b| b[12] = 3, StoreError::Length);
         refuse(&|b| b[10] = 4, StoreError::Length);
         refuse(&|b| b[0] = b's', StoreError::Magic);
-        // Version 1, the retired Ed25519 format, and a version not defined.
+        // Version 1, the retired Ed25519 format, version 2, which held no
+        // lock, and a version not defined.
         refuse(&|b| b[8] = 1, StoreError::Version);
-        refuse(&|b| b[8] = 3, StoreError::Version);
+        refuse(&|b| b[8] = 2, StoreError::Version);
+        refuse(&|b| b[8] = 4, StoreError::Version);
+        refuse(&|b| b[18] = 2, StoreError::Lock);
+        refuse(&|b| b[19] = 3, StoreError::Lock);
+        refuse(&|b| b[20] = 0xff, StoreError::Lock);
         refuse(&|b| b[10] = 0, StoreError::NoAnchor);
         refuse(&|b| b[anchor(1, usage)] |= 1, StoreError::AnchorUsage);
         // Bit 10, which no role has yet.
@@ -548,7 +898,25 @@ mod tests
             &|b| b[anchor(1, usage + 3)] |= 0x40,
             StoreError::AnchorUsage,
         );
-        refuse(&|b| b[anchor(1, flags)] |= 2, StoreError::AnchorFlags);
+        refuse(&|b| b[anchor(1, flags)] |= 4, StoreError::AnchorFlags);
+        // LOCAL and MACHINE_LOCAL on one anchor.
+        refuse(&|b| b[anchor(0, flags)] |= 2, StoreError::AnchorFlags);
+        // Two anchors MACHINE_LOCAL; one alone is taken.
+        refuse(
+            &|b| {
+                b[anchor(1, flags)] = 2;
+                b[anchor(2, flags)] = 2;
+            },
+            StoreError::MachineLocal,
+        );
+        let mut one = good.clone();
+        one[anchor(2, flags)] = 2;
+        assert!(
+            TrustStore::parse(&one)
+                .unwrap()
+                .anchors()
+                .any(|a| a.machine_local)
+        );
         refuse(
             &|b| b[anchor(1, flags + 3)] |= 0x80,
             StoreError::AnchorFlags,
@@ -593,9 +961,9 @@ mod tests
     {
         let specs = specs();
         let refuse = |anchors: &[AnchorSpec<'_>], revoked: &[KeyId], error| {
-            let mut out = vec![0u8; 18 + ANCHOR_LEN * 4 + 16 * 4];
+            let mut out = vec![0u8; 21 + ANCHOR_LEN * 4 + 16 * 4];
             assert_eq!(
-                TrustStore::encode(0, anchors, revoked, &mut out),
+                TrustStore::encode(0, BuiltinLock::NONE, anchors, revoked, &mut out),
                 Err(error)
             );
         };
@@ -604,15 +972,43 @@ mod tests
         {
             refuse(&[AnchorSpec { label, ..specs[0] }], &[], EncodeError::Store);
         }
+        refuse(
+            &[AnchorSpec {
+                machine_local: true,
+                ..specs[0]
+            }],
+            &[],
+            EncodeError::Store,
+        );
+        refuse(
+            &[
+                AnchorSpec {
+                    machine_local: true,
+                    ..specs[1]
+                },
+                AnchorSpec {
+                    machine_local: true,
+                    ..specs[2]
+                },
+            ],
+            &[],
+            EncodeError::Store,
+        );
         refuse(&[specs[1], specs[0]], &[], EncodeError::Store);
         refuse(&[specs[0], specs[0]], &[], EncodeError::Store);
         let mut descending = revoked();
         descending.reverse();
         refuse(&specs, &descending, EncodeError::Store);
         refuse(&specs, &[[1; 16], [1; 16]], EncodeError::Store);
-        let mut out = vec![0u8; 18 + ANCHOR_LEN * 3];
+        let mut out = vec![0u8; 21 + ANCHOR_LEN * 3];
         assert_eq!(
-            TrustStore::encode(0, &specs, &[], &mut out[..18 + ANCHOR_LEN * 3 - 1]),
+            TrustStore::encode(
+                0,
+                BuiltinLock::NONE,
+                &specs,
+                &[],
+                &mut out[..21 + ANCHOR_LEN * 3 - 1]
+            ),
             Err(EncodeError::BufferTooSmall)
         );
         assert_eq!(
@@ -625,7 +1021,7 @@ mod tests
         );
         assert_eq!(
             TrustStore::encoded_len(65_535, 65_535),
-            Ok(18 + 2024 * 65_535 + 16 * 65_535)
+            Ok(21 + 2024 * 65_535 + 16 * 65_535)
         );
     }
 }
@@ -636,9 +1032,11 @@ mod tests
 ///
 /// How they compose into the property's check of [`TrustStore::parse`]
 /// (`property::trust_store_holds`). The walk of the anchors is a loop whose
-/// step is three functions in turn, its state the key id of the anchor
-/// before: [`anchor_parts`] cuts an anchor into its fields, [`anchor_checks`]
-/// checks them, and [`in_order`] takes its key id after the one before. It
+/// step is four functions in turn, its state the key id of the anchor
+/// before and whether one was `MACHINE_LOCAL`: [`anchor_parts`] cuts an
+/// anchor into its fields, [`anchor_checks`] checks them, [`in_order`] takes
+/// its key id after the one before, and [`one_machine_local`] refuses a
+/// second `MACHINE_LOCAL`. It
 /// is proven by induction: the layout proof shows that the walk starts on
 /// the anchors and the revoked key ids the header gives, cut where they lie;
 /// the cut, checks and order proofs run each part of the step on any input,
@@ -658,16 +1056,17 @@ mod proofs
     use super::ANCHOR_LEN;
     use crate::{KeyId, property};
 
-    /// Every store of at most 2,059 bytes holds the layout's contract: 2,059
-    /// bytes hold the header (18 bytes), an anchor (2,024), a revoked key id
-    /// (16) and one byte more, so each refusal of the header, a length short
-    /// of and past what the counts give, and a store laid out are reached.
-    /// No loop: the lists are cut by length.
+    /// Every store of at most 2,062 bytes holds the layout's contract: 2,062
+    /// bytes hold the header (21 bytes), an anchor (2,024), a revoked key id
+    /// (16) and one byte more, so each refusal of the header, the lock's
+    /// bytes among them, a length short of and past what the counts give,
+    /// and a store laid out are reached. No loop: the lists are cut by
+    /// length.
     #[kani::proof]
     #[kani::unwind(9)]
     fn every_store_lays_out_as_its_header_says()
     {
-        let bytes: [u8; 2059] = kani::any();
+        let bytes: [u8; 2062] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= bytes.len());
         let _ = property::store_layout_holds(&bytes[..len]);
@@ -708,6 +1107,14 @@ mod proofs
     {
         let previous: Option<KeyId> = kani::any();
         let _ = property::in_order_holds(previous, kani::any());
+    }
+
+    /// Every anchor marked `MACHINE_LOCAL` or not, after anchors of which one
+    /// was or none, is judged as the reading does. No loop.
+    #[kani::proof]
+    fn every_second_machine_local_is_refused()
+    {
+        let _ = property::one_machine_local_holds(kani::any(), kani::any());
     }
 
     /// Every list of up to 3 key ids is judged ascending as the reading

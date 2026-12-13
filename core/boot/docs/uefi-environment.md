@@ -60,20 +60,26 @@ The EFI System Partition is accessed as follows:
 4. root->Open("\EFI\seraph\bootstrap.bundle") → bundle file handle (step 2)
 5. root->Open("\EFI\seraph\kernel") → kernel file handle (step 3)
 6. root->Open("\EFI\seraph\trust-request") → optional; read whole when present (step 3)
+6a. root->Open("\EFI\seraph\keys\<pin>") → each pinned root's key file, and lock_root's,
+    read whole (step 3)
 7. root->Open("\EFI\seraph\nokaslr") → presence probe only; the handle is closed at once (step 5d)
 8. root->Open("\EFI\seraph\mapredo") → presence probe only; the handle is closed at once (step 6)
 ```
 
-All files are opened as read-only. Sizes are determined via `EFI_FILE_INFO` before
-reading. Files are read into physical memory allocated by `AllocatePages`; see
-[elf-loading.md](elf-loading.md) for how segment placement works.
+Every file but a key file the bootloader writes is opened read-only. A key file is written through
+`EspFiles::write` (`core/boot/src/uefi.rs`): it opens `\EFI\seraph\keys` with create mode and the
+directory attribute, so the directory is made when absent, deletes a file already at the path, then
+creates the file, writes the key's 1,984 bytes and flushes it; a write of fewer bytes is
+`EFI_VOLUME_FULL`. Sizes are determined via `EFI_FILE_INFO` before reading. Files are read into
+physical memory allocated by `AllocatePages`; see [elf-loading.md](elf-loading.md) for how segment
+placement works.
 
-The bootloader carries five ESP path constants — `\EFI\seraph\kernel`,
-`\EFI\seraph\bootstrap.bundle`, the presence-only KASLR override knob
-`\EFI\seraph\nokaslr`, the presence-only steps 6 and 7 redo test knob
-`\EFI\seraph\mapredo`, and the optional trust request `\EFI\seraph\trust-request`
-([docs/signing.md](../../../docs/signing.md) § Trust Store) — all hardcoded in
-[`core/boot/src/main.rs`](../src/main.rs) (see [elf-loading.md](elf-loading.md) § File Paths).
+The bootloader's ESP paths are `\EFI\seraph\kernel`, `\EFI\seraph\bootstrap.bundle`, the
+presence-only knobs `\EFI\seraph\nokaslr`, `\EFI\seraph\nopstore` and `\EFI\seraph\mapredo`,
+the optional trust request `\EFI\seraph\trust-request`, and the key files under
+`\EFI\seraph\keys\` ([docs/signing.md](../../../docs/signing.md) § Trust Store), all hardcoded in
+[`core/boot/src/main.rs`](../src/main.rs) and [`core/boot/src/enrolment.rs`](../src/enrolment.rs)
+(see [elf-loading.md](elf-loading.md) § File Paths).
 There is no on-disk boot configuration file; the bundle is the single composed artifact
 that carries init plus every userspace module the system needs (see
 [elf-loading.md](elf-loading.md) for how its entries are loaded). The
@@ -261,11 +267,12 @@ bootloader reads them and never writes them. A `SecureBoot` of another shape, a 
 among them, reads as `unknown`, never as `on`; with `SecureBoot` at 0, a `SetupMode` of another
 shape, or none, reads as `off` with that as its reason (`core/boot/src/secure_boot.rs`). Every
 variable call is made before `ExitBootServices`, and none after it: the state is read right after
-step 1 of [boot-flow.md](boot-flow.md), the floor once the trust store parses, the persistent-store
-base (`SeraphPstore`) right after the floor, and written there when the region moves, the enrolled
-store once the kernel and the bundle are read (step 3), the enrolled store written when a trust
-request is applied, before any object is verified for loading, and the floor written once every
-object has verified (step 4), ahead of the memory-map reads of steps 6 and 7. The enrolled store is
+step 1 of [boot-flow.md](boot-flow.md), the floor once the trust store parses, the enrolled store
+right after the floor check, the persistent-store base (`SeraphPstore`) after it, and written there
+when the region moves, the enrolled store written when a trust request is applied, before any
+object is verified for loading (step 3), the floor raised with it when that write is the store's
+first at version 2, and the floor written, or the store migrated to version 2, once every object
+has verified (step 4), ahead of the memory-map reads of steps 6 and 7. The enrolled store is
 the variable `TrustStore`; before writing it the bootloader queries the firmware's largest variable,
 where `QueryVariableInfo` answers, and refuses the request when the store would not fit. A variable
 service the firmware lacks or fails is a warning, a logged state, a refused request or a boot with
@@ -352,15 +359,16 @@ Every fatal error returned through `Result` is a `BootError` (`Result<T, BootErr
 status-code propagation, ESP file-not-found, ELF validation failure, W^X violation, allocation
 failure, `ExitBootServices` failure after the bounded retry loop, bundle parse/validation failure
 (`InvalidBundle`), an embedded trust store that does not parse (`TrustStore`), a malformed enrolled
-trust store (`EnrolledMalformed`, naming the recovery), the verifier's
-refusal of the kernel or a bundle entry (`SignatureRefused`, naming the object;
-[docs/signing.md](../../../docs/signing.md) § Verifier Discipline), on RISC-V no supported paging
-mode passing the satp probe (`PagingModeUnsupported`), a firmware memory map that violates the UEFI
-contract (`InvalidMemoryMap`), a memory map that outgrows its entry array on every run of steps 6
-and 7 (`MemoryMapKeptGrowing`, [memory-map.md](memory-map.md) § Sizing the Entry Array), in step 6 a
-range to map that runs past the end of the address space (`MapAddressRange`), and, in step 9, a
-`reclaim_ranges` overflow (`ReclaimRangesOverflow`, unreachable while the compile-time entry count
-holds); the source is the authority on the variant list and payloads.
+trust store (`EnrolledMalformed`, naming the recovery), a lock that requires Secure Boot on a boot
+whose state is not `on` (`SecureBootRequired`), the verifier's refusal of the kernel or a bundle
+entry (`SignatureRefused`, naming the object; [docs/signing.md](../../../docs/signing.md) § Verifier
+Discipline), on RISC-V no supported paging mode passing the satp probe (`PagingModeUnsupported`), a
+firmware memory map that violates the UEFI contract (`InvalidMemoryMap`), a memory map that outgrows
+its entry array on every run of steps 6 and 7 (`MemoryMapKeptGrowing`,
+[memory-map.md](memory-map.md) § Sizing the Entry Array), in step 6 a range to map that runs past
+the end of the address space (`MapAddressRange`), and, in step 9, a `reclaim_ranges` overflow
+(`ReclaimRangesOverflow`, unreachable while the compile-time entry count holds); the source is the
+authority on the variant list and payloads.
 
 The top-level `efi_main` propagates every `BootError` to a single fatal handler
 (`error::fatal_error`) that reports the error and halts; it needs no boot service, so

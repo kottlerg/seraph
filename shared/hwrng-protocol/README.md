@@ -1,7 +1,7 @@
 # hwrng-protocol
 
 The wire protocol of the `hwrng` device class: the one label a hardware random-number generator
-driver serves, its verb bit, its error codes, and the codec of its reply. A driver of the class and
+driver serves, its right, its error codes, and the codec of its reply. A driver of the class and
 every consumer of the class compile against this crate. `no_std`; host unit tests cover the codec,
 and its decoders, which read words from across an IPC boundary, have the property in
 `src/property.rs` that the fuzz target `hwrng-protocol`, the replay of its checked-in inputs
@@ -13,8 +13,8 @@ under `fuzz/hwrng-protocol/`, and the proof harnesses in `src/lib.rs` drive
 ## Authority
 
 This crate is authoritative for the **wire format** of the `hwrng` class: the label, the request
-and reply layouts, the reply bound, the error codes, and the verb bit. The class model (class
-files, verb masks, `QUERY_DEVICE` through a class SEND) is specified in
+and reply layouts, the reply bound, the error codes, and the right. The class model (class
+files, grants, `QUERY_DEVICE` through a class SEND) is specified in
 [docs/driver-binding.md](../../docs/driver-binding.md) § Device Classes; the class file is
 `rootfs/system/config/devmgr/classes/hwrng.class`.
 
@@ -25,7 +25,7 @@ files, verb masks, `QUERY_DEVICE` through a class SEND) is specified in
 svcmgr publishes the class SEND seed-only as `devmgr.class.hwrng`. A consumer seeded with it asks
 devmgr for a driver of the class with `devmgr_labels::QUERY_DEVICE` (or waits for one with
 `WATCH_CLASS`), and devmgr answers with a SEND on that driver's service endpoint, badged with the
-class file's verb bits: `READ_AUTHORITY` (bit 63).
+class file's rights: `READ_AUTHORITY` (right 0 of the client kind).
 
 ---
 

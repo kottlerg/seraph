@@ -7,9 +7,10 @@
 //! merged with or replaced by a deployer's store (docs/signing.md § Trust
 //! Store and § Signing).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use objsig::{AnchorSpec, KeyId, RoleSet, TrustStore, Usage};
+use objsig::{AnchorSpec, BuiltinLock, KeyId, RoleSet, TrustStore, Usage};
 
 use crate::error::{Result, bail, err};
 
@@ -39,9 +40,40 @@ impl StoreMode
     }
 }
 
+/// `bytes`, a trust store file, at the trust store's current version: a
+/// file of version 2, which a build before the built-in lock wrote and an
+/// identity or a deployer may still hold, read as version 3 with the least
+/// lock (docs/signing.md § Trust Store). Any other bytes are left as they
+/// are, for the parse to judge.
+#[must_use]
+pub fn upgrade(bytes: &[u8]) -> Cow<'_, [u8]>
+{
+    /// The length of a version-2 header, which the lock's three bytes follow
+    /// in version 3.
+    const V2_HEADER_LEN: usize = 18;
+    match bytes.split_at_checked(V2_HEADER_LEN)
+    {
+        Some((header, rest))
+            if header.starts_with(&objsig::store::MAGIC) && header.get(8..10) == Some(&[2, 0]) =>
+        {
+            let mut upgraded = Vec::with_capacity(bytes.len().saturating_add(BuiltinLock::LEN));
+            upgraded.extend_from_slice(header);
+            if let Some(version) = upgraded.get_mut(8..10)
+            {
+                version.copy_from_slice(&objsig::store::VERSION.to_le_bytes());
+            }
+            upgraded.extend_from_slice(&BuiltinLock::NONE.encode());
+            upgraded.extend_from_slice(rest);
+            Cow::Owned(upgraded)
+        }
+        _ => Cow::Borrowed(bytes),
+    }
+}
+
 /// The store of `identity` (an encoded store), combined with `deployer`'s
 /// as its mode says. The floor is at least `floor`, the tree's security
-/// version.
+/// version, and the lock is the stricter of the stores' (each field from
+/// whichever store sets it stricter).
 ///
 /// # Errors
 ///
@@ -52,8 +84,10 @@ pub fn build(identity: &[u8], deployer: Option<(&[u8], StoreMode)>, floor: u32) 
     let parse = |bytes, whose| {
         TrustStore::parse(bytes).map_err(|e| err!("the {whose} trust store does not parse ({e:?})"))
     };
-    let own = parse(identity, "signing identity's")?;
-    let stores = match deployer
+    let identity = upgrade(identity);
+    let deployer = deployer.map(|(bytes, mode)| (upgrade(bytes), mode));
+    let own = parse(&identity, "signing identity's")?;
+    let stores = match &deployer
     {
         None => vec![own],
         Some((bytes, StoreMode::Merge)) => vec![own, parse(bytes, "deployer's")?],
@@ -62,16 +96,13 @@ pub fn build(identity: &[u8], deployer: Option<(&[u8], StoreMode)>, floor: u32) 
     let mut anchors: BTreeMap<KeyId, AnchorSpec<'_>> = BTreeMap::new();
     let mut revoked: Vec<KeyId> = Vec::new();
     let mut security_floor = floor;
+    let mut lock = BuiltinLock::NONE;
     for store in &stores
     {
+        lock = lock.stricter(store.lock());
         for anchor in store.anchors()
         {
-            let spec = AnchorSpec {
-                key: anchor.key,
-                usage: anchor.usage,
-                local: anchor.local,
-                label: anchor.label,
-            };
+            let spec = AnchorSpec::from(anchor);
             match anchors.get(&anchor.key_id)
             {
                 Some(held) if *held != spec =>
@@ -94,7 +125,7 @@ pub fn build(identity: &[u8], deployer: Option<(&[u8], StoreMode)>, floor: u32) 
     revoked.dedup();
     // A BTreeMap iterates by key id, the order the store requires.
     let anchors: Vec<AnchorSpec<'_>> = anchors.into_values().collect();
-    encode(security_floor, &anchors, &revoked)
+    encode(security_floor, lock, &anchors, &revoked)
 }
 
 /// `store` with `id` among its revoked key ids, its anchors and floor
@@ -108,20 +139,12 @@ pub fn with_revoked(store: &[u8], id: KeyId) -> Result<Vec<u8>>
     let parsed =
         TrustStore::parse(store).map_err(|e| err!("the trust store does not parse ({e:?})"))?;
     // The parsed anchors come in key-id order, the order encode requires.
-    let anchors: Vec<AnchorSpec<'_>> = parsed
-        .anchors()
-        .map(|anchor| AnchorSpec {
-            key: anchor.key,
-            usage: anchor.usage,
-            local: anchor.local,
-            label: anchor.label,
-        })
-        .collect();
+    let anchors: Vec<AnchorSpec<'_>> = parsed.anchors().map(AnchorSpec::from).collect();
     let mut revoked = parsed.revoked().to_vec();
     revoked.push(id);
     revoked.sort_unstable();
     revoked.dedup();
-    encode(parsed.security_floor(), &anchors, &revoked)
+    encode(parsed.security_floor(), parsed.lock(), &anchors, &revoked)
 }
 
 /// `store` with the anchors of each store of `scoped` added, each anchor
@@ -140,17 +163,7 @@ pub fn with_scoped_anchors(store: &[u8], scoped: &[(&[u8], RoleSet)]) -> Result<
     let base = parse(store)?;
     let mut anchors: BTreeMap<KeyId, AnchorSpec<'_>> = base
         .anchors()
-        .map(|anchor| {
-            (
-                anchor.key_id,
-                AnchorSpec {
-                    key: anchor.key,
-                    usage: anchor.usage,
-                    local: anchor.local,
-                    label: anchor.label,
-                },
-            )
-        })
+        .map(|anchor| (anchor.key_id, AnchorSpec::from(anchor)))
         .collect();
     let others = scoped
         .iter()
@@ -161,13 +174,11 @@ pub fn with_scoped_anchors(store: &[u8], scoped: &[(&[u8], RoleSet)]) -> Result<
         for anchor in other.anchors()
         {
             let spec = AnchorSpec {
-                key: anchor.key,
                 usage: Usage {
                     roles: anchor.usage.roles.intersection(*roles),
                     certify: anchor.usage.certify,
                 },
-                local: anchor.local,
-                label: anchor.label,
+                ..AnchorSpec::from(anchor)
             };
             if anchors.insert(anchor.key_id, spec).is_some()
             {
@@ -179,7 +190,7 @@ pub fn with_scoped_anchors(store: &[u8], scoped: &[(&[u8], RoleSet)]) -> Result<
         }
     }
     let anchors: Vec<AnchorSpec<'_>> = anchors.into_values().collect();
-    encode(base.security_floor(), &anchors, base.revoked())
+    encode(base.security_floor(), base.lock(), &anchors, base.revoked())
 }
 
 /// `store` with its floor set to `security_floor`, its anchors and revoked
@@ -193,37 +204,70 @@ pub fn with_floor(store: &[u8], security_floor: u32) -> Result<Vec<u8>>
     let parsed =
         TrustStore::parse(store).map_err(|e| err!("the trust store does not parse ({e:?})"))?;
     // The parsed anchors come in key-id order, the order encode requires.
-    let anchors: Vec<AnchorSpec<'_>> = parsed
-        .anchors()
-        .map(|anchor| AnchorSpec {
-            key: anchor.key,
-            usage: anchor.usage,
-            local: anchor.local,
-            label: anchor.label,
-        })
-        .collect();
-    encode(security_floor, &anchors, parsed.revoked())
+    let anchors: Vec<AnchorSpec<'_>> = parsed.anchors().map(AnchorSpec::from).collect();
+    encode(security_floor, parsed.lock(), &anchors, parsed.revoked())
 }
 
-/// Encode a store of `anchors`, which are sorted by key id, and `revoked`.
+/// The `machine_id` the hex digits `hex` name, as the bootloader logs it
+/// and a lock's request names it.
+///
+/// # Errors
+/// When `hex` is not [`objsig::enrol::MACHINE_ID_LEN`] bytes of hex digits.
+pub fn machine_id(hex: &str) -> Result<objsig::enrol::MachineId>
+{
+    const LEN: usize = objsig::enrol::MACHINE_ID_LEN;
+    let refused = || err!("{hex:?} is not {} hex digits", 2 * LEN);
+    if hex.len() != 2 * LEN
+    {
+        return Err(refused());
+    }
+    let mut id = [0u8; LEN];
+    for (byte, pair) in id.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0)
+    {
+        let pair = std::str::from_utf8(pair).map_err(|_| refused())?;
+        *byte = u8::from_str_radix(pair, 16).map_err(|_| refused())?;
+    }
+    Ok(id)
+}
+
+/// `store` with its built-in lock set to `lock`, its anchors, revoked key
+/// ids and floor unchanged.
+///
+/// # Errors
+///
+/// When `store` does not parse.
+pub fn with_lock(store: &[u8], lock: BuiltinLock) -> Result<Vec<u8>>
+{
+    let parsed =
+        TrustStore::parse(store).map_err(|e| err!("the trust store does not parse ({e:?})"))?;
+    let anchors: Vec<AnchorSpec<'_>> = parsed.anchors().map(AnchorSpec::from).collect();
+    encode(parsed.security_floor(), lock, &anchors, parsed.revoked())
+}
+
+/// Encode a store of `anchors`, which are sorted by key id, and `revoked`,
+/// under `lock`.
 ///
 /// # Errors
 ///
 /// When `TrustStore::encode` refuses them.
-pub fn encode(security_floor: u32, anchors: &[AnchorSpec<'_>], revoked: &[KeyId])
--> Result<Vec<u8>>
+pub fn encode(
+    security_floor: u32,
+    lock: BuiltinLock,
+    anchors: &[AnchorSpec<'_>],
+    revoked: &[KeyId],
+) -> Result<Vec<u8>>
 {
     let refused = |e| err!("encoding the trust store ({e:?})");
     let mut out =
         vec![0u8; TrustStore::encoded_len(anchors.len(), revoked.len()).map_err(refused)?];
-    TrustStore::encode(security_floor, anchors, revoked, &mut out).map_err(refused)?;
+    TrustStore::encode(security_floor, lock, anchors, revoked, &mut out).map_err(refused)?;
     Ok(out)
 }
 
-/// A key id in lower-case hex.
-pub fn hex(id: &KeyId) -> String
+/// `bytes` (a key id, a pin) in lower-case hex.
+pub fn hex(bytes: &[u8]) -> String
 {
-    id.iter().fold(String::new(), |mut text, byte| {
+    bytes.iter().fold(String::new(), |mut text, byte| {
         use std::fmt::Write as _;
         let _ = write!(text, "{byte:02x}");
         text
@@ -253,6 +297,7 @@ mod tests
                 certify: true,
             },
             local: false,
+            machine_local: false,
             label,
         }
     }
@@ -262,7 +307,7 @@ mod tests
     {
         anchors.sort_by_key(|spec| key_id(spec.key));
         revoked.sort_unstable();
-        encode(floor, &anchors, &revoked).unwrap()
+        encode(floor, BuiltinLock::NONE, &anchors, &revoked).unwrap()
     }
 
     /// The key ids of the anchors of the encoded `store`, its revoked ids
@@ -371,6 +416,62 @@ mod tests
             RoleSet::ALL
         );
         with_scoped_anchors(&base, &[(&base, config)]).unwrap_err();
+    }
+
+    // Defect caught: a store file of version 2, which an identity generated
+    // before the built-in lock holds, refused; or one upgraded with another
+    // lock than the least, or other anchors.
+    #[test]
+    fn a_version_2_store_file_reads_as_version_3_with_the_least_lock()
+    {
+        let current = store_of(4, vec![anchor(key(1), "own")], vec![[9; 16]]);
+        let mut old = current.clone();
+        old[8..10].copy_from_slice(&2u16.to_le_bytes());
+        old.drain(18..21);
+        assert_eq!(upgrade(&old).as_ref(), current.as_slice());
+        assert!(matches!(upgrade(&current), Cow::Borrowed(_)));
+        assert!(matches!(upgrade(b"short"), Cow::Borrowed(_)));
+        let built = build(&old, None, 1).unwrap();
+        assert_eq!(contents(&built), contents(&current));
+    }
+
+    // Defect caught: a merge that drops a field of either store's lock, so a
+    // deployer's Secure Boot requirement or closed enrolment is lost.
+    #[test]
+    fn merging_takes_the_stricter_lock()
+    {
+        let own = with_lock(
+            &store_of(1, vec![anchor(key(1), "own")], Vec::new()),
+            BuiltinLock {
+                secure_boot_required: true,
+                ..BuiltinLock::NONE
+            },
+        )
+        .unwrap();
+        let deployer = with_lock(
+            &store_of(1, vec![anchor(key(2), "deployer")], Vec::new()),
+            BuiltinLock {
+                enrolment: objsig::Enrolment::Closed,
+                ..BuiltinLock::NONE
+            },
+        )
+        .unwrap();
+        let merged = build(&own, Some((&deployer, StoreMode::Merge)), 1).unwrap();
+        assert_eq!(
+            TrustStore::parse(&merged).unwrap().lock(),
+            BuiltinLock {
+                secure_boot_required: true,
+                enrolment: objsig::Enrolment::Closed,
+                debug_knobs_refused: false,
+            }
+        );
+        let replaced = build(&own, Some((&deployer, StoreMode::Replace)), 1).unwrap();
+        assert!(
+            !TrustStore::parse(&replaced)
+                .unwrap()
+                .lock()
+                .secure_boot_required
+        );
     }
 
     // Defect caught: a deployer's file that is not a store ignored, so the

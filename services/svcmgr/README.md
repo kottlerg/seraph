@@ -184,8 +184,8 @@ svcmgr/
 - **Graceful shutdown** — when a `critical = yes` service is permanently
   down (restart not attempted, budget exhausted, or restart failed), derive a
   SEND from the shutdown actuator's own service endpoint, stamped with the
-  badge of the `:auth` name its recipe declares
-  ([`shutdown_actuator`](docs/service-definitions.md#shutdown_actuator)), and
+  badge of the provides entry its recipe's
+  [`shutdown_actuator`](docs/service-definitions.md#shutdown_actuator) names, and
   issue `pwrmgr_labels::SHUTDOWN` with `SHUTDOWN_AFTER_FAILURE` through it, so the
   actuator keeps logd's persistent store for the next boot
   ([docs/restart-protocol.md](docs/restart-protocol.md) § Decision tree).
@@ -270,7 +270,7 @@ column). The handover endowment and
 | `devmgr.shutdown` | svcmgr (minted from the endowed devmgr-registry source) | `REGISTRY_QUERY_AUTHORITY \| SHUTDOWN_DEVICE_AUTHORITY`-badged SEND on devmgr's registry endpoint (seeded by pwrmgr only) | no |
 | `devmgr.bind` | svcmgr (minted from the endowed devmgr-registry source) | `REGISTRY_QUERY_AUTHORITY \| BIND_AUTHORITY`-badged `SEND\|GRANT` on devmgr's registry endpoint, gating `BIND_DRIVERS`, which moves a directory cap (seeded by svctest only) | no |
 | `devmgr.acpi` | svcmgr (minted from the endowed devmgr-registry source) | `REGISTRY_QUERY_AUTHORITY \| ACPI_AUTHORITY`-badged SEND on devmgr's registry endpoint, gating the labels acpid calls (seeded by acpid only) | no |
-| `devmgr.class.<stem>` | svcmgr (a `MINT_CLASS_SEND` reply, one per class file) | class SEND on devmgr's registry endpoint: the badge names the class's slot and the class file's verbs ([Device class files](docs/service-definitions.md#device-class-files)) | no |
+| `devmgr.class.<stem>` | svcmgr (a `MINT_CLASS_SEND` reply, one per class file) | class SEND on devmgr's registry endpoint: the badge names the class's slot and the class file's rights ([Device class files](docs/service-definitions.md#device-class-files)) | no |
 | `vfsd.mount` | svcmgr (endowed `MOUNT_AUTHORITY` SEND) | `MOUNT_AUTHORITY`-badged SEND on vfsd's service endpoint (seeded by svctest and the hotplug-check disk mode) | no |
 | `vfsd.deny` | svcmgr (endowed `DENY_BADGE` SEND) | no-authority (`DENY_BADGE`) SEND on vfsd's service endpoint, the negative-test twin (seeded by svctest only) | no |
 | `vfsd.swap` | svcmgr (endowed `SWAP_AUTHORITY` SEND) | `SWAP_AUTHORITY`-badged SEND on vfsd's service endpoint, the `GET_SWAP_PARTITION` surface (seeded by swapd's recipe; by svctest's too, to drive only the stale-version refusal of `GET_SWAP_PARTITION`) | no |
@@ -326,7 +326,7 @@ that crashes less often restarts every time. See
 | Document | Content |
 |---|---|
 | [docs/architecture.md](../../docs/architecture.md) | System design, init/procmgr/svcmgr roles |
-| [docs/capability-model.md](../../docs/capability-model.md) | Capability types, verb-bit authority, revocation |
+| [docs/capability-model.md](../../docs/capability-model.md) | Capability types, kind and rights pattern, revocation |
 | [docs/process-lifecycle.md](../../docs/process-lifecycle.md) | Userspace boot order, init's Handover stage, process-death flow |
 | [docs/supervision.md](../../docs/supervision.md) | Supervision hierarchy, core set, restart shapes, late-launch rule |
 | [docs/coding-standards.md](../../docs/coding-standards.md) | Formatting, naming, safety rules |

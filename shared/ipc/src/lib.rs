@@ -198,12 +198,12 @@ pub mod stop_labels;
 
 /// Wire-protocol version of [`sessiond_labels`]; bumped as the block comment
 /// above the label modules describes, which also lists its runtime check, if any.
-pub const SESSIOND_LABELS_VERSION: u32 = 1;
+pub const SESSIOND_LABELS_VERSION: u32 = 2;
 pub mod sessiond_labels;
 
 /// Wire-protocol version of [`crashd_labels`]; bumped as the block comment
 /// above the label modules describes, which also lists its runtime check, if any.
-pub const CRASHD_LABELS_VERSION: u32 = 1;
+pub const CRASHD_LABELS_VERSION: u32 = 2;
 pub mod crashd_labels;
 
 pub mod crashd_errors;
@@ -212,7 +212,7 @@ pub mod published_names;
 
 /// Wire-protocol version of [`rtc_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const RTC_LABELS_VERSION: u32 = 1;
+pub const RTC_LABELS_VERSION: u32 = 2;
 pub mod rtc_labels;
 
 pub mod rtc_errors;
@@ -226,14 +226,14 @@ pub mod timed_errors;
 
 /// Wire-protocol version of [`pwrmgr_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const PWRMGR_LABELS_VERSION: u32 = 4;
+pub const PWRMGR_LABELS_VERSION: u32 = 5;
 pub mod pwrmgr_labels;
 
 pub mod pwrmgr_errors;
 
 /// Wire-protocol version of [`acpid_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const ACPID_LABELS_VERSION: u32 = 5;
+pub const ACPID_LABELS_VERSION: u32 = 6;
 pub mod acpid_labels;
 
 pub mod acpid_errors;
@@ -257,7 +257,7 @@ pub mod fs_labels;
 
 /// Wire-protocol version of [`devmgr_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const DEVMGR_LABELS_VERSION: u32 = 31;
+pub const DEVMGR_LABELS_VERSION: u32 = 32;
 pub mod devmgr_labels;
 
 pub mod test_fault_labels;
@@ -301,26 +301,26 @@ pub mod iommu_errors;
 
 /// Wire-protocol version of [`blk_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const BLK_LABELS_VERSION: u32 = 5;
+pub const BLK_LABELS_VERSION: u32 = 6;
 pub mod blk_labels;
 
 /// Wire-protocol version of [`serial_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const SERIAL_LABELS_VERSION: u32 = 4;
+pub const SERIAL_LABELS_VERSION: u32 = 5;
 pub mod serial_labels;
 
 pub mod serial_errors;
 
 /// Wire-protocol version of [`fb_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const FB_LABELS_VERSION: u32 = 2;
+pub const FB_LABELS_VERSION: u32 = 3;
 pub mod fb_labels;
 
 pub mod fb_errors;
 
 /// Wire-protocol version of [`input_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const INPUT_LABELS_VERSION: u32 = 1;
+pub const INPUT_LABELS_VERSION: u32 = 2;
 pub mod input_labels;
 
 pub mod input_errors;
@@ -334,25 +334,7 @@ pub mod stream_labels;
 
 pub mod badge;
 
-/// Badge bits that endpoints gating a label on a verb-bit use for it: each
-/// `u64` `*_AUTHORITY` constant in this crate is one of these bits.
-/// A minter whose badges carry other information onto such an endpoint keeps
-/// them clear — procmgr's random per-process badge, 48 bits of identity
-/// (`badge`) stamped on the child's svcmgr-registry SEND — so only a server's
-/// trusted minters set a verb bit (docs/capability-model.md § Verb-bit
-/// authority pattern). procmgr's, memmgr's, svcmgr's, logd's and vfsd's
-/// endpoints and every stop source's stop check read their badges in the kind
-/// and rights layout instead (`badge`). Endpoints with no verb gate
-/// (bootstrap endpoints, namespace node caps) do not reserve them.
-pub const VERB_BIT_MASK: u64 =
-    (1u64 << 63) | (1u64 << 62) | (1u64 << 61) | (1u64 << 60) | (1u64 << 59) | (1u64 << 58);
-const _: () = core::assert!(
-    devmgr_labels::SHUTDOWN_DEVICE_AUTHORITY & VERB_BIT_MASK != 0
-        && devmgr_labels::BIND_AUTHORITY & VERB_BIT_MASK != 0
-        && devmgr_labels::CLASS_AUTHORITY & VERB_BIT_MASK != 0
-        && devmgr_labels::ACPI_AUTHORITY & VERB_BIT_MASK != 0
-        && acpid_labels::POWER_AUTHORITY & VERB_BIT_MASK != 0
-);
+pub mod swapd_labels;
 
 pub mod log_badges;
 

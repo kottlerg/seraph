@@ -15,7 +15,7 @@ virtio/input/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    ├── lib.rs                 # READ_AUTHORITY verb-bit gate (host-tested)
+    ├── lib.rs                 # READ_AUTHORITY right gate (host-tested)
     ├── main.rs                # Driver entry, PCI bring-up, IPC service loop
     ├── input.rs              # Event virtqueue receive-buffer ring + event struct
     └── decode.rs             # Keycode → keysym tables + modifier-state FSM

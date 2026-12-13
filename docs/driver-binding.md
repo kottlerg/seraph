@@ -453,22 +453,23 @@ driver:
 - **Class file.** `/system/config/devmgr/classes/<name>.class`, in the `.svc` grammar
   ([service-definitions.md](../services/svcmgr/docs/service-definitions.md#grammar)), gives
   the class's name (an optional `class = <name>` key; the file's stem when absent) and the
-  client verb mask devmgr stamps on the SEND it hands out.
+  client kind and rights devmgr stamps on the SEND it hands out (`grants = client[+<right>]...`).
 - **Publication.** For each class file, svcmgr sends devmgr `MINT_CLASS_SEND`, a label gated on
   `CLASS_AUTHORITY` that only svcmgr and init hold, and receives a class SEND: a SEND on
-  devmgr's registry endpoint whose badge carries the class's slot and its verb mask. The
-  request carries the verbs and the class name (at most `MAX_CLASS_NAME_BYTES` = 32 bytes).
+  devmgr's registry endpoint whose badge is of devmgr's class kind and carries the class's
+  rights over its slot. The request carries the rights and the class name (at most
+  `MAX_CLASS_NAME_BYTES` = 32 bytes).
   svcmgr publishes the class SEND seed-only as `devmgr.class.<stem>` (the file's stem, so a
   second file publishes a differently attenuated SEND on one class) before it sends
   `SET_DRIVERS_DIR`. A service reaches a class only when its `.svc` `seed` line names that
   publication.
 - **Bootstrap.** The one class a bootstrap service needs before svcmgr runs is block, for
   vfsd's root mount. init requests it over the same label, with the block protocol's mount
-  verb, as part of the fixed bootstrap structure (§ Principle), and reads no class file for
+  right, as part of the fixed bootstrap structure (§ Principle), and reads no class file for
   it. Every other consumer, logd included, is launched by svcmgr and reaches its classes
   through svcmgr's publications.
 - **Badge.** One generic badge layout (`devmgr_labels::class_badge`), defined once beside the
-  registry protocol, carries the slot and the mask. No class has an authority bit of its own;
+  registry protocol, carries the slot and the rights. No class has an authority bit of its own;
   `BIND_AUTHORITY` gates only `BIND_DRIVERS`.
 
 Every driver of a class is served under its class file's policy, so no declaration can widen
@@ -476,18 +477,18 @@ access to its class, and a deployment that installs no class file for a class se
 one.
 
 One registry label, `QUERY_DEVICE`, serves every class. It carries an instance ordinal in
-`data[1]` (absent is 0) and takes the class and the verb mask from the caller's class SEND,
-never from the message; a registry SEND without a class slot gets `UNAUTHORIZED`. devmgr
-answers with the SEND on the served driver at that ordinal, stamped with the badge's verb mask,
+`data[1]` (absent is 0) and takes the class and its rights from the caller's class SEND,
+never from the message; a registry SEND not of the class kind gets `UNAUTHORIZED`. devmgr answers
+with the SEND on the served driver at that ordinal, a client badge carrying the badge's rights,
 `WITHDRAWN` at a withdrawn driver's ordinal, and `NO_DEVICE` past the last served driver of the
 class, which a class whose drivers the drivers-directory pass binds is at every ordinal before
-`SET_DRIVERS_DIR` arrives. A query received while that pass or its settle runs, whose answer
-would name no driver, waits until both are done and is answered from the settled drivers. A class's
-ordinals are assigned in the order its drivers are first served: within one pass in record
-order, and a later pass appends after every ordinal an earlier pass assigned. An ordinal never
-moves once its pass settles, and a withdrawn driver's ordinal stays as a tombstone. A
-class configured with no served driver, and a served class no class file configured, are
-logged after the drivers-directory settle. devmgr's class table holds at most 64 classes.
+`SET_DRIVERS_DIR` arrives. A query received while that pass or its settle runs, whose answer would
+name no driver, waits until both are done and is answered from the settled drivers. A class's
+ordinals are assigned in the order its drivers are first served: within one pass in record order,
+and a later pass appends after every ordinal an earlier pass assigned. An ordinal never moves once
+its pass settles, and a withdrawn driver's ordinal stays as a tombstone. A class configured with no
+served driver, and a served class no class file configured, are logged after the drivers-directory
+settle. devmgr's class table holds at most 64 classes.
 
 A consumer learns that a class changed through a second label on its class SEND,
 `WATCH_CLASS`, refused `UNAUTHORIZED` like `QUERY_DEVICE` to a SEND without a class slot.
@@ -511,7 +512,7 @@ at the ordinals `QUERY_DEVICE` answers them at. An ordinal is not stable across 
 location names the device. vfsd keeps each disk's location
 ([services/vfsd/README.md](../services/vfsd/README.md)).
 
-The class's protocol (its labels, message layouts, and verb bit positions) is the contract
+The class's protocol (its labels, message layouts, and right positions) is the contract
 between its drivers and its consumers, and is the one artefact both compile against. It is
 per class, never per driver, and neither devmgr nor svcmgr reads it. The existing protocols
 live in `shared/ipc`; a new class's protocol SHOULD be a crate of its own, so adding a class

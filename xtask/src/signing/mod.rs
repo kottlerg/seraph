@@ -29,7 +29,7 @@
 pub mod chain;
 mod identity;
 pub mod request;
-mod store;
+pub mod store;
 
 use std::ffi::OsString;
 use std::fs;
@@ -49,8 +49,10 @@ pub use store::StoreMode;
 /// The security version every record of a build of this tree carries, and the
 /// lowest floor of the trust store it builds (docs/signing.md § Signing).
 /// Raised by a security fix that MUST make the images of older trees
-/// unbootable.
-pub const SECURITY_VERSION: u32 = 1;
+/// unbootable, and by a release whose bootloader writes firmware state no
+/// older bootloader reads (the enrolled store's version 2, docs/signing.md
+/// § Trust Store, Migration).
+pub const SECURITY_VERSION: u32 = 2;
 
 /// The directory of the signing identity; by default
 /// `seraph/signing/ed25519-ml-dsa-65-roles-1-9` in the user's data directory
@@ -383,6 +385,16 @@ impl Signer
     pub fn store_with_floor(&self, security_floor: u32) -> Result<Vec<u8>>
     {
         store::with_floor(&self.store, security_floor)
+    }
+
+    /// The build's trust store with its built-in lock set to `lock`, its
+    /// anchors, revoked key ids and floor unchanged.
+    ///
+    /// # Errors
+    /// When the store does not parse or the result does not encode.
+    pub fn store_with_lock(&self, lock: objsig::BuiltinLock) -> Result<Vec<u8>>
+    {
+        store::with_lock(&self.store, lock)
     }
 
     /// `object` signed with the role set `roles` under `name`: its body, the
@@ -2385,9 +2397,11 @@ mod tests
                     certify,
                 },
                 local: true,
+                machine_local: false,
                 label: "test root",
             };
-            let store = store::encode(SECURITY_VERSION, &[anchor], &[]).unwrap();
+            let store =
+                store::encode(SECURITY_VERSION, objsig::BuiltinLock::NONE, &[anchor], &[]).unwrap();
             fs::write(dir.join(identity::SEED_FILE), seed).unwrap();
             fs::write(dir.join(identity::PUB_FILE), public).unwrap();
             fs::write(dir.join(identity::STORE_FILE), store).unwrap();

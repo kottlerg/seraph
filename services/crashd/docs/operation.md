@@ -11,7 +11,8 @@ request, bounds that handling, and what it cannot report.
 1. crashd declares itself undebuggable to procmgr (`DECLARE_NO_DEBUG`), so no debug-authority
    holder stops it and its own threads are not bound to the endpoint it receives on.
 2. Its bootstrap round delivers three caps: the `RECV` on its live-core endpoint, which its
-   recipe's `provides = crashd.core:grant` has svcmgr create ([Live Core](#live-core)); the
+   recipe's `provides = crashd.core:client+live-core:grant` has svcmgr create
+   ([Live Core](#live-core)); the
    `logd.flush` seed of its recipe's `seed = logd.flush`, a `LOG_FLUSH_AUTHORITY`-badged `SEND`
    on logd's master log endpoint that carries logd's flush barrier and no other authority
    ([logd IPC interface](../../logd/docs/ipc-interface.md#flush-barrier) § Flush barrier), which

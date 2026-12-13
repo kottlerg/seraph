@@ -12,27 +12,28 @@
 //!
 //! The parsers read files of the root filesystem's configuration role: a
 //! `.svc` recipe ([`parse`]), with each `provides` entry ([`provides::entry`])
-//! and its badge, and a device class file ([`parse_class`]), with its `verbs`
-//! value (`class::parse_verbs`). Each check states the contract from the
+//! and its badge, and a device class file ([`parse_class`]), with its `grants`
+//! value (`class::parse_grants`). Each check states the contract from the
 //! module's documentation and `services/svcmgr/docs/service-definitions.md`,
 //! by its own reading of the bytes, never through the code it checks.
 
 use ipc::badge::{IDENTITY_BITS, Rights};
 use ipc::svcmgr_labels::NAME_MAX;
 
-use crate::class::{self, parse_class, valid_class_name};
+use crate::class::{self, GrantsRefusal, parse_class, valid_class_name};
 use crate::parse::{ParseError, parse};
-use crate::provides::{self, AUTH_BADGE, DENY_BADGE, Entry, PROVIDERS, Refusal};
+use crate::provides::{self, Entry, PROVIDERS, Refusal};
 use crate::{Definition, NamespaceShape, RestartPolicy};
 
-/// The services an input is read as the recipe of: each provider whose
-/// recipe may name kinds, and one whose may not.
-const SERVICES: [&str; 3] = ["stopsrc", "sessiond", "x"];
+/// The services an input is read as the recipe of: providers whose recipes
+/// may name a kind with no right (stopsrc) and with one (sessiond, and
+/// pwrmgr, a shutdown actuator's), and one whose may name none.
+const SERVICES: [&str; 4] = ["stopsrc", "sessiond", "x", "pwrmgr"];
 
 /// Check the parsers' contract on `input`: its first byte picks the service
 /// whose recipe the rest is read as ([`SERVICES`]), and the rest is read as a
 /// recipe, as a class file, each of its whitespace-separated tokens as a
-/// `provides` entry, and each of its lines as a `verbs` value.
+/// `provides` entry, and each of its lines as a `grants` value.
 ///
 /// # Panics
 ///
@@ -59,7 +60,7 @@ pub fn svcmgr_defs_holds(input: &[u8])
     };
     for line in text.split('\n')
     {
-        verbs_holds(line);
+        grants_holds("serial", line.as_bytes());
     }
     recipe_holds(service, text);
     class_file_holds("serial", text);
@@ -87,9 +88,6 @@ fn entry_reading(service: &str, token: &[u8]) -> Result<Entry, Refusal>
     let (badge, grant) = match suffix
     {
         None => (0, false),
-        Some(b"auth") => (AUTH_BADGE, false),
-        Some(b"grant") => (AUTH_BADGE, true),
-        Some(b"deny") => (DENY_BADGE, false),
         Some(suffix) =>
         {
             let mut parts = suffix.splitn(2, |&b| b == b':');
@@ -184,11 +182,10 @@ fn rights_of(badge: u64) -> Option<Rights>
 }
 
 /// Whether `badge` is a badge a `provides` entry of `service` can mint: none,
-/// `:auth`'s, `:deny`'s, or one of the provider's kinds with rights of that
-/// kind over identity 1.
+/// or one of the provider's kinds with rights of that kind over identity 1.
 fn entry_badge(service: &str, badge: u64) -> bool
 {
-    if badge == 0 || badge == AUTH_BADGE || badge == DENY_BADGE
+    if badge == 0
     {
         return true;
     }
@@ -212,9 +209,10 @@ fn entry_badge(service: &str, badge: u64) -> bool
 /// [`parse`] takes a recipe only as its rules allow: its `provides` names
 /// within the name bound and their badges of the forms the grammar mints,
 /// `GRANT` only on a badged entry; a stop source's entries all badged and the
-/// source restarted; a shutdown actuator's entry an `:auth` entry of its own
-/// list, without `GRANT`; every `seed` name within the name bound; and a
-/// `state = yes` recipe's namespace reaching its state directory.
+/// source restarted; a shutdown actuator's entry one of its own list, of the
+/// client kind with a right and without `GRANT`; every `seed` name within the
+/// name bound; and a `state = yes` recipe's namespace reaching its state
+/// directory.
 pub(crate) fn recipe_holds(service: &str, text: &str)
 {
     let Ok(def) = parse(service, text)
@@ -262,14 +260,19 @@ fn definition_holds(service: &str, def: &Definition)
     }
     if let Some(actuator) = &def.shutdown_actuator
     {
+        let actuates = |badge: u64, grant: bool| {
+            !grant
+                && badge >> 60 == u64::from(ipc::badge::Kind::CLIENT.code())
+                && rights_of(badge).is_some_and(|r| r.raw() != 0)
+        };
         assert!(
-            actuator.badge == AUTH_BADGE && !actuator.grant,
-            "a shutdown actuator not named by an :auth entry"
+            actuates(actuator.badge, actuator.grant),
+            "a shutdown actuator not named by an entry granting a right"
         );
         assert!(
-            def.provides
-                .iter()
-                .any(|p| p.name == actuator.name && p.badge == AUTH_BADGE && !p.grant),
+            def.provides.iter().any(|p| p.name == actuator.name
+                && p.badge == actuator.badge
+                && actuates(p.badge, p.grant)),
             "a shutdown actuator outside its provides list"
         );
     }
@@ -295,84 +298,171 @@ fn state_reached(service: &str, namespace: &NamespaceShape) -> bool
     }
 }
 
-/// The verb mask `value` names, read apart from `class::parse_verbs`: bit
-/// positions of `ipc::VERB_BIT_MASK` (58 to 63), separated by whitespace, at
-/// least one, none repeated.
-fn verbs_reading(value: &str) -> Option<u64>
+/// The rights the `grants` value `value` of a class file of class `class`
+/// names, by the grammar of `services/svcmgr/docs/service-definitions.md`
+/// § Device class files, read apart from `class::parse_grants`: `client`,
+/// then rights of the class's row of `class::CLASSES` by name after a `+`,
+/// none repeated, with no whitespace.
+fn grants_reading(class: &str, value: &[u8]) -> Result<Rights, GrantsRefusal>
 {
-    let mut mask = 0u64;
-    for token in value.split_whitespace()
+    for &byte in value
     {
-        mask = verb_reading(mask, token)?;
+        grants_byte_reading(byte)?;
     }
-    (mask != 0).then_some(mask)
+    let mut pieces = value.split(|&b| b == b'+');
+    grants_kind_reading(pieces.next().unwrap_or_default())?;
+    let mut held = 0u16;
+    for piece in pieces
+    {
+        held = grants_step_reading(class, held, piece)?;
+    }
+    Rights::from_raw(held).ok_or(GrantsRefusal::Form)
 }
 
-/// `mask` with the bit `token` names added, read apart from
-/// `class::add_verb`: `None` when `token` is no bit position of
-/// `ipc::VERB_BIT_MASK` (58 to 63) or names a bit `mask` already holds.
-fn verb_reading(mask: u64, token: &str) -> Option<u64>
+/// What the byte `byte` of a `grants` value reads as, read apart from
+/// `class::grants_byte`: the refusal of an ASCII whitespace byte: a space, a
+/// tab, a line feed, a form feed or a carriage return.
+fn grants_byte_reading(byte: u8) -> Result<(), GrantsRefusal>
 {
-    let bit: u32 = token.parse().ok()?;
-    if !(58..=63).contains(&bit) || mask & (1 << bit) != 0
+    match byte
     {
-        return None;
-    }
-    Some(mask | (1 << bit))
-}
-
-/// `class::parse_verbs` takes `value` exactly when [`verbs_reading`] does, as
-/// the same mask, a subset of `ipc::VERB_BIT_MASK`; and each of its steps
-/// holds as [`verb_step_holds`] and [`verbs_end_holds`] state, the two checks
-/// the proofs of `class` make.
-pub(crate) fn verbs_holds(value: &str)
-{
-    let got = class::parse_verbs(1, value).ok();
-    assert_eq!(got, verbs_reading(value), "a verbs value misread");
-    if let Some(mask) = got
-    {
-        assert_eq!(mask & !ipc::VERB_BIT_MASK, 0, "a verb outside the mask");
-    }
-    let mut mask = 0u64;
-    for token in value.split_whitespace()
-    {
-        verb_step_holds(mask, token);
-        let Ok(next) = class::add_verb(mask, token)
-        else
-        {
-            return;
-        };
-        mask = next;
-    }
-    verbs_end_holds(mask);
-}
-
-/// `class::add_verb` takes `mask`, a subset of `ipc::VERB_BIT_MASK`, and
-/// `token` to the mask [`verb_reading`] gives, again a subset of the mask,
-/// and refuses `token` exactly when the reading does.
-pub(crate) fn verb_step_holds(mask: u64, token: &str)
-{
-    let got = class::add_verb(mask, token).ok();
-    assert_eq!(got, verb_reading(mask, token), "a verbs token misread");
-    if let Some(next) = got
-    {
-        assert_eq!(next & !ipc::VERB_BIT_MASK, 0, "a verb outside the mask");
+        b' ' | b'\t' | b'\n' | 0x0c | b'\r' => Err(GrantsRefusal::Form),
+        _ => Ok(()),
     }
 }
 
-/// `class::verbs_mask` takes the mask the steps built exactly when it names
-/// a bit, as that mask.
-pub(crate) fn verbs_end_holds(mask: u64)
+/// What the first piece `piece` of a `grants` value reads as, read apart from
+/// `class::grants_kind`: `client`, or the refusal of an empty piece, a number
+/// or another name, in that order.
+fn grants_kind_reading(piece: &[u8]) -> Result<(), GrantsRefusal>
+{
+    if piece.is_empty()
+    {
+        return Err(GrantsRefusal::Form);
+    }
+    if number(piece)
+    {
+        return Err(GrantsRefusal::RawBit);
+    }
+    if piece != b"client"
+    {
+        return Err(GrantsRefusal::Kind);
+    }
+    Ok(())
+}
+
+/// The rights, as bits, that a later piece `piece` of a `grants` value of a
+/// class file of class `class` adds to the rights `held` before it, read
+/// apart from `class::grants_step`: a right of the class's row of
+/// `class::CLASSES` by name, or the refusal of an empty piece, a number, a
+/// name the row does not hold or a right already held, in that order.
+fn grants_step_reading(class: &str, held: u16, piece: &[u8]) -> Result<u16, GrantsRefusal>
+{
+    if piece.is_empty()
+    {
+        return Err(GrantsRefusal::Form);
+    }
+    if number(piece)
+    {
+        return Err(GrantsRefusal::RawBit);
+    }
+    let row = class::CLASSES.iter().find(|c| c.class == class);
+    let Some(right) = row.and_then(|c| c.rights.iter().find(|r| r.name.as_bytes() == piece))
+    else
+    {
+        return Err(GrantsRefusal::UnknownRight);
+    };
+    if held & right.right.raw() != 0
+    {
+        return Err(GrantsRefusal::RepeatedRight);
+    }
+    Ok(held | right.right.raw())
+}
+
+/// `class::grants_byte` reads the byte `byte` of a `grants` value as
+/// [`grants_byte_reading`] does.
+pub(crate) fn grants_byte_holds(byte: u8)
 {
     assert_eq!(
-        class::verbs_mask(mask).ok(),
-        (mask != 0).then_some(mask),
-        "a verbs mask misread"
+        class::grants_byte(byte),
+        grants_byte_reading(byte),
+        "a grants byte misread"
     );
 }
 
+/// `class::grants_kind` reads the first piece `piece` of a `grants` value as
+/// [`grants_kind_reading`] does.
+pub(crate) fn grants_kind_holds(piece: &[u8])
+{
+    assert_eq!(
+        class::grants_kind(piece),
+        grants_kind_reading(piece),
+        "a grants kind misread"
+    );
+}
+
+/// `class::grants_step` adds the right a later piece `piece` of a `grants`
+/// value of a class file of class `class` names to the rights `held` as
+/// [`grants_step_reading`] does: the same rights or the same refusal; and
+/// the rights it gives are within those devmgr mints a class with
+/// (`ipc::devmgr_labels::CLASS_RIGHTS`) when `held` is.
+pub(crate) fn grants_step_holds(class: &str, held: Rights, piece: &[u8])
+{
+    let got = class::grants_step(class::class_rights(class), held, piece);
+    assert_eq!(
+        got.map(Rights::raw),
+        grants_step_reading(class, held.raw(), piece),
+        "a grants right misread"
+    );
+    if let Ok(rights) = got
+        && ipc::devmgr_labels::CLASS_RIGHTS.contains(held)
+    {
+        assert!(
+            ipc::devmgr_labels::CLASS_RIGHTS.contains(rights),
+            "a grant outside the class rights"
+        );
+    }
+}
+
+/// `class::parse_grants` reads the `grants` value `value` of a class file
+/// of class `class` as [`grants_reading`] does: the same rights or the same
+/// refusal; and the rights it takes are within those devmgr mints a class with
+/// (`ipc::devmgr_labels::CLASS_RIGHTS`). Each byte of the value is read as
+/// [`grants_byte_holds`] states, and each piece it is split into at `+` as
+/// [`grants_kind_holds`] and [`grants_step_holds`] state, the checks the Kani
+/// proofs make of every byte and every short piece.
+pub(crate) fn grants_holds(class: &str, value: &[u8])
+{
+    let got = class::parse_grants(class::class_rights(class), value);
+    assert_eq!(got, grants_reading(class, value), "a grants value misread");
+    if let Ok(rights) = got
+    {
+        assert!(
+            ipc::devmgr_labels::CLASS_RIGHTS.contains(rights),
+            "a grant outside the class rights"
+        );
+    }
+    for &byte in value
+    {
+        grants_byte_holds(byte);
+    }
+    let mut pieces = value.split(|&b| b == b'+');
+    let kind = pieces.next().unwrap_or_default();
+    grants_kind_holds(kind);
+    let mut held = Rights::NONE;
+    for piece in pieces
+    {
+        grants_step_holds(class, held, piece);
+        match class::grants_step(class::class_rights(class), held, piece)
+        {
+            Ok(more) => held = more,
+            Err(_) => break,
+        }
+    }
+}
+
 /// [`parse_class`] takes a class file only with a valid class name and a
-/// `verbs` mask of at least one verb bit, its stem the one given.
+/// `grants` value its class's rights admit, its stem the one given.
 pub(crate) fn class_file_holds(stem: &str, text: &str)
 {
     let parsed = parse_class(stem, text);
@@ -384,9 +474,17 @@ pub(crate) fn class_file_holds(stem: &str, text: &str)
     {
         assert_eq!(def.stem, stem, "a class file of another stem");
         assert!(valid_class_name(&def.name), "an invalid class name taken");
+        let row = class::CLASSES
+            .iter()
+            .find(|c| c.class == def.name)
+            .map_or(Rights::NONE, |c| {
+                c.rights
+                    .iter()
+                    .fold(Rights::NONE, |all, r| all.union(r.right))
+            });
         assert!(
-            def.verbs != 0 && def.verbs & !ipc::VERB_BIT_MASK == 0,
-            "a verbs mask out of the mask taken"
+            row.contains(def.rights),
+            "a grant outside its class's rights taken"
         );
     }
 }

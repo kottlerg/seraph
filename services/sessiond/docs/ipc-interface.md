@@ -11,19 +11,21 @@ with every stop source.
 ## Endpoint
 
 sessiond serves one endpoint, the one its recipe provides. svcmgr publishes a SEND on it as
-`sessiond.operator`, badged `OPERATOR_AUTHORITY` (bit 63, the recipe's `:grant` entry) with
-`SEND|GRANT`, and seeds it only to the recipes that name it. The `GRANT` lets an interface move its
-end queue, relay and stdio caps to sessiond, and so lets it send any cap: sessiond checks the type
-and rights of each cap a request carries (`cap_info`) before it keeps or forwards one, replies
-`INVALID_ARGUMENT` to a cap that fails, and deletes every cap it does not keep. A stop-authority
-holder receives a SEND on it of the stop kind (`stop_labels::STOP_BADGE`) from svcmgr's
-`LIST_STOP_SOURCES` ([svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md) § Label 7). The
-endpoint persists across sessiond's restarts, so a SEND that is held reaches the next instance.
+`sessiond.operator`, badged `OPERATOR_AUTHORITY` (right 0 of the client kind, the recipe's `:grant`
+entry) with `SEND|GRANT`, and seeds it only to the recipes that name it. sessiond's test recipe
+also provides the public `sessiond.deny`, a client-kind SEND carrying no right. The `GRANT` lets an
+interface move its end queue, relay and stdio caps to sessiond, and so lets it send any cap:
+sessiond checks the type and rights of each cap a request carries (`cap_info`) before it keeps or
+forwards one, replies `INVALID_ARGUMENT` to a cap that fails, and deletes every cap it does not
+keep. A stop-authority holder receives a SEND on it of the stop kind (`stop_labels::STOP_BADGE`)
+from svcmgr's `LIST_STOP_SOURCES` ([svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md) §
+Label 7). The endpoint persists across sessiond's restarts, so a SEND that is held reaches the next
+instance.
 
 | Badge carries | Labels served | Any other label |
 |---|---|---|
 | The stop kind (`stop_labels::is_stop_badge`) | `STOP_CANDIDATE` (5), `LIST_CANDIDATES` (6) | `UNAUTHORIZED` for an operator label, `UNKNOWN_OPCODE` otherwise |
-| `OPERATOR_AUTHORITY` (bit 63) | `REGISTER_INTERFACE` (1), `OPEN_SESSION` (2), `SESSION_STDIO` (3), `START_SESSION` (4) | `UNAUTHORIZED` for a stop label, `UNKNOWN_OPCODE` otherwise |
+| `OPERATOR_AUTHORITY` (right 0 of the client kind) | `REGISTER_INTERFACE` (1), `OPEN_SESSION` (2), `SESSION_STDIO` (3), `START_SESSION` (4) | `UNAUTHORIZED` for a stop label, `UNKNOWN_OPCODE` otherwise |
 | neither | none | `UNAUTHORIZED` |
 
 Every cap a request carries that sessiond does not keep or move is deleted, whatever the reply.

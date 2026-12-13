@@ -50,7 +50,8 @@ After step 1 the bootloader reads the firmware's UEFI Secure Boot state, its `Se
 `SetupMode` variables, and logs it in one line: `on`, `off` with the reason (the firmware does
 not implement it, setup mode, keys enrolled with verification off, or a `SetupMode` that is
 missing or not of the shape the firmware gives it), or `unknown` when `SecureBoot` is not of
-that shape ([docs/signing.md](../../../docs/signing.md) § Secure Boot). No state stops the boot.
+that shape ([docs/signing.md](../../../docs/signing.md) § Secure Boot). No state stops the boot
+unless the lock requires Secure Boot (below).
 
 It then parses the trust store its build embedded
 ([docs/signing.md](../../../docs/signing.md) § Trust Store), the built-in half of the store
@@ -63,9 +64,20 @@ A machine's floor above the store's is fatal (`BootError::FloorAboveStore`), and
 malformed variable (`BootError::FloorMalformed`), before any object is loaded; a read the
 firmware fails is one warning, and the boot runs on the store's floor.
 
+Once the floor check has passed, the bootloader reads the enrolled store from its UEFI variable,
+into a static buffer, and settles the effective lock: the stricter of the built-in store's lock
+and the variable's, logged with the store that set each field, and the variable's `lock_root`,
+`machine_id` and `generation` when it has a lock ([docs/signing.md](../../../docs/signing.md)
+§ Trust Store, The effective lock). A malformed variable is fatal (`BootError::EnrolledMalformed`,
+whose message names the recovery); a read the firmware fails is one warning, and the boot runs on
+the built-in store and applies no request. A lock that requires Secure Boot is fatal when the
+state is not `on` (`BootError::SecureBootRequired`). Under a lock that refuses the debug knobs,
+each presence-only knob the bootloader finds (`nopstore`, `nokaslr`, `mapredo`) is logged and not
+applied.
+
 Next, before any other allocation of the boot but the bootloader's stack and the buffer of the
 entry memory-map snapshot, the bootloader reserves the persistent-store region (§ Persistent
-store below), unless the `\EFI\seraph\nopstore` knob is present.
+store below), unless the `\EFI\seraph\nopstore` knob is present and the lock applies it.
 
 Detail: [uefi-environment.md](uefi-environment.md)
 
@@ -93,24 +105,36 @@ Detail: [uefi-environment.md](uefi-environment.md)
 ### Step 3: Load Kernel ELF
 
 The kernel is read whole from the hardcoded path `\EFI\seraph\kernel` into one
-allocation. Before it or the bundle is verified, the bootloader settles the trust store the boot
+allocation. Step 5's scan of the configuration table and step 5c's entropy draw then run, ahead of
+the trust store: the enrolled store's version 2 is written only with the `machine_id` the draw
+gives. Before the kernel or the bundle is verified, the bootloader settles the trust store the boot
 runs on ([docs/signing.md](../../../docs/signing.md) § Trust Store):
 
-- It reads the enrolled store from its UEFI variable and merges it with the built-in store. A
-  malformed variable is fatal (`BootError::EnrolledMalformed`, whose message names the
-  recovery); a read the firmware fails is one warning, and the boot runs on the built-in store
-  and applies no request.
-- When the ESP holds a trust request, `\EFI\seraph\trust-request` of at most 128 KiB, it decides
-  it against the kernel and the bundle as read: it skips one that changes nothing, refuses one
-  past the enrolled store's bound or under whose resulting store the kernel or a bundle entry
-  would not verify, applies one the current store verifies in the enrolment role or that the
-  console confirms within 60 seconds ([uefi-environment.md](uefi-environment.md) § Console
-  Input), and writes the new enrolled store. A refused request is logged and the boot runs on the
-  current store; no outcome of a request is fatal.
+- It reads the key file of each root the enrolled store pins, and of its `lock_root`,
+  `\EFI\seraph\keys\<pin>`, and holds a root only when its file's SHA-512 equals the pin; a root
+  whose key file is missing or differs is unusable for the boot, with a warning. It merges the
+  enrolled store with the built-in store under the effective lock.
+- When the ESP holds a trust request, `\EFI\seraph\trust-request` of at most `REQUEST_MAX_LEN`
+  (190,172 bytes), it decides it against the kernel and the bundle as read: it skips one that
+  changes nothing, refuses one past the enrolled store's bound, holding a change neither a
+  signature nor the console may authorize under the lock, or under whose resulting store the
+  kernel or a bundle entry would not verify, applies one the current store verifies in the
+  enrolment role, a loosening of the lock signed under its `lock_root`, one that only restores
+  key files, or one the console confirms within 60 seconds
+  ([uefi-environment.md](uefi-environment.md) § Console Input), and writes the key files it adds
+  or restores, then the new enrolled store, the raised floor between them when the store is first
+  written at version 2. A refused request is logged and the boot runs on the current store; no
+  outcome of a request is fatal.
 - It logs each anchor of the resulting store with its label (escaped to printable ASCII,
   [docs/signing.md](../../../docs/signing.md) § Trust Store), key id and source (built in or
   enrolled), an anchor marked `LOCAL` as locally generated and one whose key id is revoked as
   revoked, then the store's counts and security floor.
+
+Once the kernel and every bundle entry have verified (step 4), a store of version 1 that no request
+rewrote is migrated when the boot drew entropy: the bootloader writes each enrolled root's key file,
+then the raised floor, then the variable at version 2; a failure leaves version 1, with a warning,
+and the next boot migrates it again ([docs/signing.md](../../../docs/signing.md) § Trust Store,
+Migration).
 
 The verifier holds each certificate whose signature verifies for the rest of the boot, so the
 certificate every object of one signing key carries is verified once
@@ -203,7 +227,8 @@ Step 6 identity-maps the whole bundle allocation, of which the bundle's module b
 slices, and the `trust-store` module's own pages.
 
 With the kernel and every bundle entry verified, the bootloader writes the store's floor to the
-machine's floor variable when it is the higher one, the boot's last variable call
+machine's floor variable when it is the higher one and no first write at version 2 raised it, the
+boot's last variable call
 ([uefi-environment.md](uefi-environment.md) § Variable Services); a write the firmware refuses is
 one warning, and the boot continues on the store's floor.
 
@@ -275,25 +300,23 @@ reported in `BootInfo.ap_trampoline_page`. The below-1 MiB allocation is describ
 
 ### Step 5c: Boot Entropy Seed
 
-The bootloader draws **conditioned early-boot entropy** from UEFI
-`EFI_RNG_PROTOCOL` (`GetRNG`, default algorithm) while boot services are live: a
-32-byte pool seed recorded in `BootInfo.boot_entropy_seed` / `boot_entropy_len`,
-and an independent 16-byte KASLR draw (two 64-bit words, kept separate so neither
-reveals the other) for the image slide and direct-map base. It narrows the kernel's
+Steps 5 and 5c run ahead of step 3's trust-store decisions, which take the draw's `machine_id`
+(`objsig::enrol::machine_id`, a domain-separated SHA-512 of the seed). The bootloader draws
+**conditioned early-boot entropy** from UEFI `EFI_RNG_PROTOCOL` (`GetRNG`, default algorithm) while
+boot services are live: a 32-byte pool seed recorded in `BootInfo.boot_entropy_seed` /
+`boot_entropy_len`, and an independent 16-byte KASLR draw (two 64-bit words, kept separate so
+neither reveals the other) for the image slide and direct-map base. It narrows the kernel's
 boot-time entropy hole before any early consumer draws randomness. The protocol is backed by RDRAND
-on x86-64 OVMF and by the firmware's `VirtioRngDxe` driver binding the
-`virtio-rng-pci` device on both arches (the mechanism that gives riscv64 a boot
-seed at all, since its EDK2 exposes no RNG on its own and hands the bootloader ACPI
-rather than a DTB). A DTB `/chosen/rng-seed` reader is a secondary fallback for
-firmware that delivers a DTB: a draw of at least 24 bytes is split, the first 16
-bytes to the KASLR words and the rest to the pool seed, and a shorter draw feeds the
-pool alone; the property is scrubbed from the blob in place ([dtb.md](dtb.md)). A
-firmware pool draw that succeeds while the separate KASLR draw fails keeps the
-32-byte pool seed and leaves the KASLR entropy absent. When neither source yields
-a seed the length is zero, the KASLR entropy is absent, the kernel seeds the pool
-from its remaining sources (hardware RNG where present, jitter), and the layout
-is deterministic.
-See [core/kernel/docs/entropy.md](../../kernel/docs/entropy.md).
+on x86-64 OVMF and by the firmware's `VirtioRngDxe` driver binding the `virtio-rng-pci` device on
+both arches (the mechanism that gives riscv64 a boot seed at all, since its EDK2 exposes no RNG on
+its own and hands the bootloader ACPI rather than a DTB). A DTB `/chosen/rng-seed` reader is a
+secondary fallback for firmware that delivers a DTB: a draw of at least 24 bytes is split, the first
+16 bytes to the KASLR words and the rest to the pool seed, and a shorter draw feeds the pool alone;
+the property is scrubbed from the blob in place ([dtb.md](dtb.md)). A firmware pool draw that
+succeeds while the separate KASLR draw fails keeps the 32-byte pool seed and leaves the KASLR
+entropy absent. When neither source yields a seed the length is zero, the KASLR entropy is absent,
+the kernel seeds the pool from its remaining sources (hardware RNG where present, jitter), and the
+layout is deterministic. See [core/kernel/docs/entropy.md](../../kernel/docs/entropy.md).
 
 Detail: [firmware-parsing.md](firmware-parsing.md)
 
@@ -389,7 +412,7 @@ Pointer and resource-address fields hold physical addresses; `init_image` carrie
 unbiased link virtual addresses, and the only kernel virtual addresses are the
 KASLR-biased `kernel_virtual_base` and `direct_map_base`, which the kernel scrubs from
 this donated page after consuming them. The `version` field is set to
-`BOOT_PROTOCOL_VERSION` (currently `29`). Fields are populated as follows:
+`BOOT_PROTOCOL_VERSION` (currently `30`). Fields are populated as follows:
 
 | Field | Source |
 |---|---|

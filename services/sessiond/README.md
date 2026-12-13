@@ -24,7 +24,7 @@ svcmgr starts sessiond from `rootfs/system/config/svcmgr/services/sessiond.svc`:
 | `critical` | `no` | Without sessiond the system runs with no operator session |
 | `namespace` | `universal` | sessiond resolves the leader's binary and hands each leader a copy of its root |
 | `seed` | `vfsd.sessions logd.sessions` | The session-minter capabilities of vfsd and logd, seed-only names svcmgr publishes without `GRANT`; sessiond holds them unused until their servers serve labels on them (design intent; not yet implemented) |
-| `provides` | `sessiond.operator:grant` | The operator authority, a `SEND\|GRANT` seeded only to the interfaces whose recipes name it |
+| `provides` | `sessiond.operator:client+operator:grant` | The operator authority, a `SEND\|GRANT` seeded only to the interfaces whose recipes name it |
 | `stop_source` | `program` | svcmgr lists sessiond to oomd as the source of the program class, and creates it contained |
 | `reserve` | `yes` | sessiond lists and stops while the pool outside the system reserve is spent |
 

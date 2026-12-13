@@ -18,6 +18,9 @@ namespace-protocol = { path = "../../../shared/namespace-protocol" }
 objsig = { path = "../../../shared/objsig" }
 # `process_abi::ARGV_ENV_MAX_BYTES` bounds a recipe's argv and env together.
 process-abi = { path = "../../../abi/process-abi" }
+# `hwrng_protocol::READ_AUTHORITY` is the right the `hwrng` class file names
+# (`class::CLASSES`).
+hwrng-protocol = { path = "../../../shared/hwrng-protocol" }
 # The line grammar (`key = value`, `#` comments) both parsers read through,
 # shared with devmgr's platform description table parser.
 svc-grammar = { path = "../../../shared/svc-grammar" }

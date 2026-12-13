@@ -1,7 +1,7 @@
 # hwrng: hardware random-number generator drivers (virtio-rng, tpm).
 #
-# A QUERY_DEVICE reply through the class SEND carries
-# hwrng_protocol::READ_AUTHORITY (bit 63), which gates READ. svcmgr
+# A QUERY_DEVICE reply through the class SEND carries the drivers' client
+# kind with hwrng_protocol::READ_AUTHORITY, which gates READ. svcmgr
 # publishes it seed-only as `devmgr.class.hwrng`, which entropyd's and
 # svctest's recipes seed.
-verbs = 63
+grants = client+read

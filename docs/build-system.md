@@ -1026,22 +1026,22 @@ the checkout on its first build; `burnin` and `build-image` discard them with th
 
 `build-test.yml`'s `build` job carries its tree to the cells that boot it through the composite
 action `.github/actions/tree/action.yml`. In `ship` mode, after the build, it packs into zstd tar
-archives, which keep the modification times and modes an artifact's zip would lose, the sysroot,
-the symbols store, `target/xtask/signing/`, the `xtask` binary and the job's signing identity, and
+archives, which keep the modification times and modes an artifact's zip would lose, the sysroot, the
+symbols store, `target/xtask/signing/`, the `xtask` binary and the job's signing identity, and
 uploads them as the artifact `tree-<arch>-<profile>`; and the bootloader's build state
 (`target/<boot triple>/` and the host's `target/<profile>/build/`, the state a lane of the cell
 copies, [xtask/README.md § Cells](../xtask/README.md#cells)) as `tree-<arch>-<profile>-boot`. A
 release job owing the `bench` cell then ships the bench-only image as `tree-<arch>-bench`, and the
 x86_64 debug job owing the ktest cell the focused idle-wait ktest image as `tree-x86_64-idlewait`
-([testing.md § Idle wait (ktest cell)](testing.md#idle-wait-ktest-cell)). Each
-artifact is kept three days, so a cell re-run after its build job still finds its tree. In `fetch`
-mode, each cell downloads its tree, the usertest cell also the bootloader's build state, unpacks
-them, puts the `xtask` binary on the `PATH` and points `SERAPH_SIGNING_DIR` at the identity;
-with the bootloader's build state, it dates the toolchain's library sources as the build job did.
-The usertest cell's `signing` and `rollback` cases, which compile bootloaders under trust stores
-they generate, then recompile only the bootloader: Cargo judges the shipped units by content, so
-the checkout's own times make none stale. That cell alone installs the toolchain (with `rust-src`
-and `llvm-tools`), and the `bench` cell installs it with no component for the compiler version
+([testing.md § Idle wait (ktest cell)](testing.md#idle-wait-ktest-cell)). Each artifact is kept
+three days, so a cell re-run after its build job still finds its tree. In `fetch` mode, each cell
+downloads its tree, the usertest cell also the bootloader's build state, unpacks them, puts the
+`xtask` binary on the `PATH` and points `SERAPH_SIGNING_DIR` at the identity; with the bootloader's
+build state, it dates the toolchain's library sources as the build job did. The usertest cell's
+`signing`, `rollback` and `secureboot` cases, which compile bootloaders under trust stores they
+generate, then recompile only the bootloader: Cargo judges the shipped units by content, so the
+checkout's own times make none stale. That cell alone installs the toolchain (with `rust-src` and
+`llvm-tools`), and the `bench` cell installs it with no component for the compiler version
 `bench-check` records; no other cell has one.
 
 The `build-image` job of `release.yml` boots nothing (its one `cargo xtask`

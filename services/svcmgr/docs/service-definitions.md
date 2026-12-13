@@ -68,9 +68,9 @@ seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount v
 | `namespace` | yes | One of `none`, `universal`, `subtree:<path>:<rights>`. |
 | `cwd` | no | Path interpreted relative to svcmgr's universal root; must lie inside the namespace (see [`cwd`](#cwd)). Forbidden when `namespace = none`. |
 | `seed` | no | Space-separated discovery-registry names, resolved positionally (cap[i] = i-th name; cap[i+1] for a `provides` service). Any number of names; slots past one bootstrap round's `MSG_CAP_SLOTS_MAX` (4) caps ride in further rounds; see [`seed`](#seed). |
-| `provides` | no | Space-separated entries, each a name alone, `name:auth`, `name:grant`, `name:deny` or `name:<kind>[+<right>]...[:grant]`. svcmgr creates this service's endpoint, serves its RECV as bootstrap `cap[0]`, and publishes one badged SEND per entry into the discovery registry. See [`provides`](#provides). |
+| `provides` | no | Space-separated entries, each a name alone or `name:<kind>[+<right>]...[:grant]`. svcmgr creates this service's endpoint, serves its RECV as bootstrap `cap[0]`, and publishes one badged SEND per entry into the discovery registry. See [`provides`](#provides). |
 | `log_sink` | no | `yes` or `no` (default `no`). Marks the service as the system log sink (real-logd); svcmgr mints its bootstrap round from the reserved log-sink sources init endows. Mutually exclusive with `seed` and `provides`. See [`log_sink`](#log_sink). |
-| `shutdown_actuator` | no | One name of this recipe's `provides` list, carrying `:auth` (not `:grant`). Declares the service the system's shutdown actuator: svcmgr calls the shutdown request through that name when a `critical = yes` service is permanently down, and serves it a receive-only derivation of the core-death queue in the bootstrap slot after its `seed` caps and its authority slots. Needs `restart` other than `never`. See [`shutdown_actuator`](#shutdown_actuator). |
+| `shutdown_actuator` | no | One name of this recipe's `provides` list, of the client kind carrying a right (not `:grant`). Declares the service the system's shutdown actuator: svcmgr calls the shutdown request through that name when a `critical = yes` service is permanently down, and serves it a receive-only derivation of the core-death queue in the bootstrap slot after its `seed` caps and its authority slots. Needs `restart` other than `never`. See [`shutdown_actuator`](#shutdown_actuator). |
 | `debug_authority` | no | `yes` or `no` (default `no`). Endows the service with procmgr's debug authority, a `DEBUG_AUTHORITY` `SEND\|GRANT` on procmgr, in the bootstrap slot after its `seed` caps. Mutually exclusive with `log_sink`. See [`debug_authority`](#debug_authority). |
 | `stop_authority` | no | `yes` or `no` (default `no`). Endows the service with svcmgr's stop authority, a stop-kind SEND (`stop_labels::STOP_BADGE`) on svcmgr's service endpoint, in the bootstrap slot after its `seed` caps and its debug-authority slot. Mutually exclusive with `log_sink`. See [`stop_authority`](#stop_authority). |
 | `entropy_authority` | no | `yes` or `no` (default `no`). Endows the service with the kernel's entropy-contribution authority, an `EntropyControl` capability carrying `Contribute`, in the bootstrap slot after its `seed` caps and its debug- and stop-authority slots. One service holds it: the first recipe in launch order that sets it. Mutually exclusive with `log_sink`. A core role. See [`entropy_authority`](#entropy_authority). |
@@ -270,24 +270,26 @@ through `QUERY_ENDPOINT`, which refuses a seed-only name and never yields `GRANT
 | Name | Publisher | Cap shape | Query |
 |---|---|---|---|
 | `rootfs.root` | svcmgr (endowed `rootfs.root` SEND) | badged SEND on vfsd's namespace endpoint at its synthetic root, with full namespace rights: the namespace root, which crosses mounts (derived from init's system-root cap) | no |
-| `pwrmgr.shutdown` | svcmgr (`pwrmgr.svc` provider) | `SHUTDOWN_AUTHORITY`-badged SEND on pwrmgr's service endpoint | no |
-| `pwrmgr.deny` | svcmgr (the test `pwrmgr.svc` provider, svctest images and test images only) | no-authority SEND on pwrmgr's service endpoint (negative-test twin) | yes |
-| `acpid.power` | svcmgr (`acpid.svc` provider) | `POWER_AUTHORITY`-badged SEND on acpid's service endpoint, gating `SLEEP`, `RESET` and `WAIT_EVENT` (seeded by pwrmgr only) | no |
-| `acpid.deny` | svcmgr (the test `acpid.svc` provider, svctest images and test images only) | no-authority SEND on acpid's service endpoint (negative-test twin) | yes |
+| `pwrmgr.shutdown` | svcmgr (`pwrmgr.svc` provider) | client-kind SEND on pwrmgr's service endpoint carrying `SHUTDOWN_AUTHORITY` | no |
+| `pwrmgr.deny` | svcmgr (the test `pwrmgr.svc` provider, svctest images and test images only) | client-kind SEND carrying no right on pwrmgr's service endpoint (negative-test twin) | yes |
+| `acpid.power` | svcmgr (`acpid.svc` provider) | client-kind SEND on acpid's service endpoint carrying `POWER_AUTHORITY`, gating `SLEEP`, `RESET` and `WAIT_EVENT` (seeded by pwrmgr only) | no |
+| `acpid.deny` | svcmgr (the test `acpid.svc` provider, svctest images and test images only) | client-kind SEND carrying no right on acpid's service endpoint (negative-test twin) | yes |
+| `sessiond.deny` | svcmgr (the test `sessiond.svc` provider, svctest and ubench images only) | client-kind SEND carrying no right on sessiond's service endpoint (negative-test twin) | yes |
 | `timed` | svcmgr (`timed.svc` provider) | un-badged SEND on timed's service endpoint (wall-clock) | yes |
 | `svcmgr` | svcmgr (its own service endpoint) | `PUBLISHED_SEND_BADGE`-badged SEND on svcmgr's own service endpoint (client kind, no rights, identity 1: it serves `QUERY_ENDPOINT` only) | yes |
 | `svcmgr.grant` | svcmgr (its own service ep) | `PUBLISHED_SEND_BADGE`-badged `SEND\|GRANT` on svcmgr's own service endpoint (client kind, no rights), svctest's test twin for requests that carry caps, which svcmgr deletes; its seeds keep `GRANT` (seeded by svctest only) | no |
-| `devmgr.registry` | svcmgr (minted from the endowed devmgr-registry source) | `REGISTRY_QUERY_AUTHORITY`-badged SEND on devmgr's registry endpoint | no |
-| `devmgr.shutdown` | svcmgr (minted from the endowed devmgr-registry source) | `REGISTRY_QUERY_AUTHORITY \| SHUTDOWN_DEVICE_AUTHORITY`-badged SEND on devmgr's registry endpoint (seeded by pwrmgr only) | no |
-| `devmgr.bind` | svcmgr (minted from the endowed devmgr-registry source) | `REGISTRY_QUERY_AUTHORITY \| BIND_AUTHORITY`-badged `SEND\|GRANT` on devmgr's registry endpoint, gating `BIND_DRIVERS`, which moves a directory cap (seeded by svctest only) | no |
-| `devmgr.acpi` | svcmgr (minted from the endowed devmgr-registry source) | `REGISTRY_QUERY_AUTHORITY \| ACPI_AUTHORITY`-badged SEND on devmgr's registry endpoint, gating the labels acpid calls (seeded by acpid only) | no |
-| `devmgr.class.<stem>` | svcmgr (a `MINT_CLASS_SEND` reply, one per class file; `<stem>` is the class file's name without `.class`) | class SEND on devmgr's registry endpoint: the badge names the class's slot and the class file's verbs ([Device class files](service-definitions.md#device-class-files)) | no |
+| `devmgr.registry` | svcmgr (minted from the endowed devmgr-registry source) | client-kind SEND on devmgr's registry endpoint carrying `REGISTRY_QUERY_AUTHORITY` over identity 0 (`devmgr_labels::authority_badge`) | no |
+| `devmgr.shutdown` | svcmgr (minted from the endowed devmgr-registry source) | client-kind SEND on devmgr's registry endpoint carrying `REGISTRY_QUERY_AUTHORITY` and `SHUTDOWN_DEVICE_AUTHORITY` (seeded by pwrmgr only) | no |
+| `devmgr.bind` | svcmgr (minted from the endowed devmgr-registry source) | client-kind `SEND\|GRANT` on devmgr's registry endpoint carrying `REGISTRY_QUERY_AUTHORITY` and `BIND_AUTHORITY`, gating `BIND_DRIVERS`, which moves a directory cap (seeded by svctest only) | no |
+| `devmgr.acpi` | svcmgr (minted from the endowed devmgr-registry source) | client-kind SEND on devmgr's registry endpoint carrying `REGISTRY_QUERY_AUTHORITY` and `ACPI_AUTHORITY`, gating the labels acpid calls (seeded by acpid only) | no |
+| `devmgr.class.<stem>` | svcmgr (a `MINT_CLASS_SEND` reply, one per class file; `<stem>` is the class file's name without `.class`) | class SEND on devmgr's registry endpoint: a badge of its class kind carrying the class file's rights over the class's slot ([Device class files](service-definitions.md#device-class-files)) | no |
 | `vfsd.mount` | svcmgr (endowed `MOUNT_AUTHORITY` SEND) | client-kind SEND on vfsd's service endpoint carrying the mount right (`vfsd_labels::authority_badge`) over identity 0 (seeded by svctest and the hotplug-check disk mode) | no |
 | `vfsd.deny` | svcmgr (endowed `DENY_BADGE` SEND) | no-rights (`DENY_BADGE`: client kind, identity 1) SEND on vfsd's service endpoint, the negative-test twin (seeded by svctest only) | no |
 | `vfsd.swap` | svcmgr (endowed `SWAP_AUTHORITY` SEND) | client-kind SEND on vfsd's service endpoint carrying the swap right over identity 0, the `GET_SWAP_PARTITION` surface (seeded by swapd's recipe; by svctest's too, to drive only the stale-version refusal of `GET_SWAP_PARTITION`) | no |
 | `memmgr.swap` | svcmgr (endowed `SWAP_AUTHORITY` `SEND\|GRANT`) | `SWAP_AUTHORITY`-badged `SEND\|GRANT` on memmgr's endpoint, the swap labels of memmgr's disk tier; its seeds keep `GRANT` (seeded by swapd's recipe; by svctest's too, as a second swap client that registers nothing) | no |
-| `sessiond.operator` | svcmgr (`sessiond.svc` provider) | `:grant`-badged `SEND\|GRANT` on sessiond's service endpoint, the operator authority, which carries no stop bit (seeded by terminal and svctest) | no |
-| `crashd.core` | svcmgr (`crashd.svc` provider) | `:grant`-badged (`LIVE_CORE_AUTHORITY`) `SEND\|GRANT` on crashd's live-core endpoint, the authority to ask for a live core, whose request moves the account the capture is charged to (seeded by svctest only) | no |
+| `sessiond.operator` | svcmgr (`sessiond.svc` provider) | client-kind `SEND\|GRANT` on sessiond's service endpoint carrying `OPERATOR_AUTHORITY`, the operator authority, which is not of the stop kind (seeded by terminal and svctest) | no |
+| `swapd.restore` | svcmgr (`swapd.svc` provider) | client-kind SEND on swapd's endpoint carrying `REDIRECT_AUTHORITY` over identity 1, which swapd's gate refuses: it admits the right over identity 0 alone (`swapd_labels::REDIRECT_BADGE`, which swapd mints for memmgr) (seeded by no recipe) | no |
+| `crashd.core` | svcmgr (`crashd.svc` provider) | client-kind `SEND\|GRANT` carrying `LIVE_CORE_AUTHORITY` on crashd's live-core endpoint, the authority to ask for a live core, whose request moves the account the capture is charged to (seeded by svctest only) | no |
 | `logd.query` | svcmgr (minted from the reserved master-log source) | client-kind `SEND\|GRANT` carrying the query right (`log_labels::authority_badge`) over identity 0 on the master log endpoint: logd's `QUERY_SLOTS`, `QUERY_HISTORY` and `LOG_SUBSCRIBE` from the `SUBSCRIBERS_MAX` pool ([logd IPC interface](../../logd/docs/ipc-interface.md) § Queries, § Subscriptions); its seeds keep `GRANT`, since `LOG_SUBSCRIBE` moves a signal to logd (seeded by svctest, and by usertest for the log tester, which passes it to `/programs/log`) | no |
 | `logd.follow` | svcmgr (minted from the reserved master-log source) | client-kind `SEND\|GRANT` carrying the follow right over identity 0 on the master log endpoint, for external sinks: the same reads and `LOG_SUBSCRIBE` from the `SINK_SUBSCRIBERS_MAX` pool ([logd IPC interface](../../logd/docs/ipc-interface.md) § Queries, § Subscriptions); its seeds keep `GRANT` (seeded by logdisk's recipe and svctest's) | no |
 | `logd.control` | svcmgr (minted from the reserved master-log source) | client-kind SEND carrying the control right over identity 0 on the master log endpoint: logd's `SINK_LIST` and `SINK_SET` ([logd IPC interface](../../logd/docs/ipc-interface.md) § Sink control; seeded by svctest, and by usertest for the log tester, which passes it to `/programs/log`) | no |
@@ -308,43 +310,42 @@ is resolvable before any service launched in the scan queries it. The endpoint p
 restarts (svcmgr holds the source), so a cached client cap survives a
 crash-restart and no re-publish is needed.
 
-Each space-separated entry is a name, alone or with one suffix after a `:`. The suffix selects the
-badge svcmgr stamps on that name's SEND (the badge rides through to a consumer unchanged). A
-provider whose endpoint reads its badges in the kind and rights layout ([Capability
-Model](../../../docs/capability-model.md#kind-and-rights-pattern)) names a kind and rights; a
-provider that still gates on a verb bit uses the legacy suffixes.
+Each space-separated entry is a name, alone or with a suffix after a `:`. The suffix selects the
+badge svcmgr stamps on that name's SEND (the badge rides through to a consumer unchanged): a kind
+and rights of the provider's endpoint, which reads its badges in the kind and rights layout
+([Capability Model](../../../docs/capability-model.md#kind-and-rights-pattern)).
 
 | Suffix | Badge | Use |
 |---|---|---|
 | *(none)* | `0` (unbadged) | Plain SEND, for an endpoint whose server gates no label on a badge: a consumer can badge an unbadged SEND itself. e.g. `timed`. |
-| `<kind>[+<right>]...[:grant]` | the kind and rights over identity `1` (`PROVIDED_IDENTITY`) | A kind and rights, each by the name the provider's row of svc-defs `PROVIDERS` gives it. `:grant` publishes the SEND with `GRANT`, so each recipe seeding the name receives `SEND\|GRANT`. e.g. `stopsrc.ctl:client`. |
-| `:auth` (legacy) | `1 << 63` | For a provider still gating on verb bits: the first verb bit, the one the server's primary `*_AUTHORITY` gate tests. e.g. `pwrmgr.shutdown:auth`. |
-| `:grant` (legacy) | `1 << 63` | As `:auth`, and svcmgr publishes the SEND with `GRANT`. e.g. `sessiond.operator:grant`. |
-| `:deny` (legacy) | `1` | Present so the cap resolves, but the authority gate fails: a negative-test twin, e.g. `pwrmgr.deny:deny`. It is the badge `<name>:client` mints. |
+| `<kind>[+<right>]...[:grant]` | the kind and rights over identity `1` (`PROVIDED_IDENTITY`) | A kind and rights, each by the name the provider's row of svc-defs `PROVIDERS` gives it. `:grant` publishes the SEND with `GRANT`, so each recipe seeding the name receives `SEND\|GRANT`. e.g. `pwrmgr.shutdown:client+shutdown`, `sessiond.operator:client+operator:grant`. |
 
-`PROVIDERS` has a row for sessiond and for stopsrc, each defining the client kind, `client`, with no
-named right. `<name>:client` mints badge `1`: the client kind, no rights, identity `1`. The parser
+`PROVIDERS` has a row for acpid (`client`, right `power`), crashd (`client`, right `live-core`),
+pwrmgr (`client`, right `shutdown`), sessiond (`client`, right `operator`), stopsrc (`client`, no
+named right) and swapd (`client`, right `redirect`). `<name>:client` mints badge `1`: the client
+kind, no rights, identity `1`, which no gated label is served on. The parser
 refuses an entry that names a number (a raw bit position), the stop kind (`stop`, which svcmgr alone
 mints), a kind or right the provider does not define (a provider with no row defines none), a right
 repeated, or an empty piece.
 
 A provided name is published seed-only ([ipc-interface.md § Label
 4](ipc-interface.md#label-4-query_endpoint)) when its badge has any kind or rights bit (bits 48 to
-63, the legacy `:auth` and `:grant` verb bit among them) or the entry carries `:grant`; otherwise it
+63) or the entry carries `:grant`; otherwise it
 is public, and `QUERY_ENDPOINT` resolves it.
 
 ```
-provides = pwrmgr.shutdown:auth pwrmgr.deny:deny
+provides = pwrmgr.shutdown:client+shutdown pwrmgr.deny:client
 ```
 
 A negative-test twin is named `<provider>.deny` and exists only for a refusal test to resolve, so a
 recipe that provides a name of that form is a test feature: the image packer makes an image staging
 one a test image, unless it stages a services-layer harness, which makes it a services-layer image,
 and the image check refuses one in the default image ([Testing](../../../docs/testing.md)
-§ Harnesses). A `:deny` entry under another name is no twin. pwrmgr's and acpid's default recipes
+§ Harnesses). A `:client` entry under another name is no twin. pwrmgr's and acpid's default recipes
 provide no twin; their test recipes under `/system/config/svcmgr/tests/`, which the svctest and
 usertest stagings stage over them ([Testing](../../../docs/testing.md) § Gating), add
-`pwrmgr.deny:deny` and `acpid.deny:deny`.
+`pwrmgr.deny:client` and `acpid.deny:client`. sessiond's test recipe, which the svctest and ubench
+stagings stage, adds `sessiond.deny:client`.
 
 A `:grant` name is for a server whose clients hand it capabilities: sessiond's interfaces hand it
 each session's end queue, death relay and stdio rings. A seeder of the name can send the provider
@@ -417,22 +418,23 @@ log_sink  = yes
 
 `shutdown_actuator = <name>` declares the service the system's shutdown actuator, the one service
 that powers the platform off. `<name>` is one entry of the recipe's own [`provides`](#provides)
-list and carries `:auth`. When a `critical = yes` service is permanently down, svcmgr derives a
-SEND stamped with that entry's badge, the authority bit the actuator's gate tests, from the
-actuator's own service endpoint, and calls
+list, of the client kind carrying a right (`provides::actuates`) and without `:grant`. When a
+`critical = yes` service is permanently down, svcmgr derives a SEND stamped with that entry's
+badge, which carries the right the actuator's gate tests, from the actuator's own service
+endpoint, and calls
 [`pwrmgr_labels::SHUTDOWN`](../../../shared/ipc/src/pwrmgr_labels.rs), the request label the
 actuator serves, through it. It does not resolve `<name>` from the discovery registry, which keeps a
 name's first publisher: the registry's entry for `<name>` may be another service's endpoint, or,
-when the recipe also lists `<name>:deny` first, the no-authority SEND. svcmgr knows the actuator
-only by this key; its code names no service.
+when the recipe also lists `<name>:client` first, the SEND that carries no right. svcmgr knows the
+actuator only by this key; its code names no service.
 
-The actuator is restarted: the parser rejects the key on a `restart = never` recipe, a name that
-is not one of the recipe's `provides` entries, an entry without `:auth` (a `:grant` entry among
-them), a value of more than one name, and a repeated key. Only the first recipe that declares the
-key, in reconciliation's launch order, is the actuator; svcmgr logs each later one (`second
-shutdown_actuator ignored: <service>`) and launches it as an ordinary service. An actuator whose
-entry holds no service endpoint (one init spawned, which svcmgr only binds) is not recorded, and
-svcmgr logs `shutdown actuator <service> has no supervised endpoint` at error.
+The actuator is restarted: the parser rejects the key on a `restart = never` recipe, a name that is
+not one of the recipe's `provides` entries, an entry not of the client kind or carrying no right, a
+`:grant` entry, a value of more than one name, and a repeated key. Only the first recipe that
+declares the key, in reconciliation's launch order, is the actuator; svcmgr logs each later one
+(`second shutdown_actuator ignored: <service>`) and launches it as an ordinary service. An actuator
+whose entry holds no service endpoint (one init spawned, which svcmgr only binds) is not recorded,
+and svcmgr logs `shutdown actuator <service> has no supervised endpoint` at error.
 
 svcmgr calls the actuator only while it runs: its entry is active and the kernel reports its
 thread not exited. The actuator's service endpoint outlives it, so a call to a dead actuator would
@@ -460,7 +462,7 @@ binary            = /system/services/pwrmgr
 restart           = on_failure
 critical          = no
 namespace         = none
-provides          = pwrmgr.shutdown:auth
+provides          = pwrmgr.shutdown:client+shutdown
 seed              = devmgr.shutdown acpid.power
 shutdown_actuator = pwrmgr.shutdown
 ```
@@ -585,7 +587,7 @@ The key is a core role, so the [`oom_stop`](#oom_stop) rule never stops a source
 `LIST_CANDIDATES` never lists one. The parser rejects it on a recipe without `provides`, since a
 source is reached on its service endpoint; on one with a bare `provides` entry, since a bare entry
 publishes an unbadged SEND, from which any holder could derive a SEND badged with the stop kind, so
-every entry carries a suffix (a kind, `:auth`, `:grant` or `:deny`); and with `restart = never`,
+every entry names a kind; and with `restart = never`,
 since a source that ends is then gone for the rest of the boot, and svcmgr lists only a running
 source.
 
@@ -720,41 +722,45 @@ role, before it sends `SET_DRIVERS_DIR`; it parses only the verified bodies. A n
 missing or refused is reported and passed over, a file of the directory the index does not name is
 reported and not read, and an index that is missing or refused leaves no class configured. The files
 are signed as the recipes are, the index under `/system/config/devmgr/classes/index`. For each file
-it sends devmgr `devmgr_labels::MINT_CLASS_SEND`, on a `CLASS_AUTHORITY`-badged derivation of its
-endowed badge-0 devmgr-registry source, and publishes the class SEND devmgr replies with seed-only
-as `devmgr.class.<stem>`, `<stem>` being the file name without `.class`
-(`ipc::published_names::DEVMGR_CLASS_PREFIX`). A service reaches a class only when its `seed` line
-names that publication. A file that cannot be parsed, or whose class devmgr refuses, is logged and
-skipped. Each report of a file or an index svcmgr does not read, a file it cannot parse, or a class
-it does not configure or publish is a line at warn naming the file's install path, and a pass that
-configures no class names the directory, as the recipes' reports do (§ Reconciliation); a boot that
-logs one fails `cargo xtask run --runs` the same way. The files are read through vfsd and the
-classes minted by devmgr, and either found dead ends the pass ([restart-protocol.md § Death
+it sends devmgr `devmgr_labels::MINT_CLASS_SEND`, on a derivation of its endowed badge-0
+devmgr-registry source whose client badge carries `CLASS_AUTHORITY`, and publishes the class SEND
+devmgr replies with seed-only as `devmgr.class.<stem>`, `<stem>` being the file name without
+`.class` (`ipc::published_names::DEVMGR_CLASS_PREFIX`). A service reaches a class only when its
+`seed` line names that publication. A file that cannot be parsed, or whose class devmgr refuses, is
+logged and skipped. Each report of a file or an index svcmgr does not read, a file it cannot parse,
+or a class it does not configure or publish is a line at warn naming the file's install path, and a
+pass that configures no class names the directory, as the recipes' reports do (§ Reconciliation); a
+boot that logs one fails `cargo xtask run --runs` the same way. The files are read through vfsd and
+the classes minted by devmgr, and either found dead ends the pass ([restart-protocol.md § Death
 detection](restart-protocol.md#death-detection)).
 
 The grammar is the `.svc` grammar: line-oriented `key = value`, `#` comments, an unknown or
 repeated key an error. The class name is the `class` key, or the file stem (the file name without
 `.class`) when the key is absent: 1 to `ipc::devmgr_labels::MAX_CLASS_NAME_BYTES` (32) bytes of
-`[a-z0-9_-]`. A second file may name an existing class with its own `verbs`, and publishes a
+`[a-z0-9_-]`. A second file may name an existing class with its own `grants`, and publishes a
 differently attenuated SEND on that class under its own stem: `serial-deny.class`
-(`class = serial`, `verbs = 58`) publishes `devmgr.class.serial-deny`. The keys:
+(`class = serial`, `grants = client`) publishes `devmgr.class.serial-deny`, through which a
+`QUERY_DEVICE` reply carries no right. The keys:
 
 | Key | Required | Value |
 |---|---|---|
 | `class` | no | The class name (default the file stem) |
-| `verbs` | yes | Space-separated bit positions, each in `ipc::VERB_BIT_MASK` (58 to 63), none repeated: the verb bits a `QUERY_DEVICE` reply through the class SEND carries |
+| `grants` | yes | `client`, then `+<right>` for each right, none repeated: the client kind of the class's driver endpoint and the rights a `QUERY_DEVICE` reply through the class SEND carries (`devmgr_labels::driver_badge`), each right by the name the class's row of svc-defs `class::CLASSES` gives it |
 
-The shipped classes:
+The parser refuses another kind, a right the class's row does not name (a class with no row names
+none, so only `client` is read for it), a raw bit position, a right repeated, and an empty piece.
+devmgr mints the class SEND with a badge of its class kind carrying those rights over the class's
+slot (`devmgr_labels::class_badge`). The shipped classes:
 
-| Class | `verbs` |
+| Class | `grants` |
 |---|---|
-| `block` | 63 (`blk_labels::MOUNT_AUTHORITY`) |
-| `serial` | 63 62 (serial `WRITE`, `READ`) |
-| `framebuffer` | 63 (framebuffer `WRITE`) |
-| `rtc` | 63 (rtc `READ`) |
-| `input` | 63 (input `READ`) |
-| `hwrng` | 63 (hwrng `READ`) |
-| `debug-port` | 63 62 (serial `WRITE`, `READ`) |
+| `block` | `client+mount` (`blk_labels::MOUNT_AUTHORITY`) |
+| `serial` | `client+write+read` (serial `WRITE`, `READ`) |
+| `framebuffer` | `client+write` (framebuffer `WRITE`) |
+| `rtc` | `client+read` (rtc `READ`) |
+| `input` | `client+read` (input `READ`) |
+| `hwrng` | `client+read` (hwrng `READ`) |
+| `debug-port` | `client+write+read` (serial `WRITE`, `READ`) |
 
 init requests the `block` class SEND itself, for vfsd's root mount.
 

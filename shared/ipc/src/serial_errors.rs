@@ -18,7 +18,7 @@ pub const LABEL_VERSION_MISMATCH: u64 = 3;
 /// notification cap was supplied, or the cap is not a notification the
 /// driver may signal.
 pub const REGISTER_FAILED: u64 = 4;
-/// Caller's badge lacks the verb bit gating the requested label
+/// Caller's badge lacks the right gating the requested label
 /// ([`super::serial_labels::WRITE_AUTHORITY`] for writes,
 /// [`super::serial_labels::READ_AUTHORITY`] for reads and RX-notify).
 pub const UNAUTHORIZED: u64 = 5;

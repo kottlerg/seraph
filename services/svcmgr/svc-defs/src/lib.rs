@@ -483,8 +483,8 @@ pub struct Definition
     /// Exclusive of `log_sink`.
     pub debug_authority: bool,
     /// `shutdown_actuator = <name>` marks the service as the system's shutdown
-    /// actuator; this holds the `:auth` [`Definition::provides`] entry `<name>`
-    /// names. When a `critical = yes` service is permanently down, svcmgr
+    /// actuator; this holds the [`Definition::provides`] entry `<name>` names,
+    /// of the client kind carrying a right (`provides::actuates`). When a `critical = yes` service is permanently down, svcmgr
     /// derives a SEND stamped with that entry's badge from the actuator's own
     /// service endpoint and calls the shutdown request through it. The parser
     /// requires a restarted service (`restart` other than `never`). `None`
@@ -571,13 +571,12 @@ pub struct Definition
 pub struct ProvidedName
 {
     pub name: String,
-    /// The entry's kind and rights over identity 1 for an entry naming a kind,
-    /// `1 << 63` for an `:auth` or `:grant` entry (carries the
-    /// verb-authority bit), `1` for a `:deny` entry (the client kind with no
-    /// rights, gate-failing), `0` for a bare entry (unbadged — published via
-    /// `cap_derive`, not `cap_derive_badge`).
+    /// The entry's kind and rights over identity 1
+    /// (`provides::PROVIDED_IDENTITY`) for an entry naming a kind, `0` for a
+    /// bare entry (unbadged — published via `cap_derive`, not
+    /// `cap_derive_badge`).
     pub badge: u64,
-    /// `true` for a `:grant` entry, or one naming a kind with `:grant`:
+    /// `true` for an entry naming a kind with `:grant`:
     /// svcmgr publishes its SEND with `GRANT`, so a recipe seeding the name
     /// can move caps to the provider. Such a name is seed-only, so
     /// `QUERY_ENDPOINT` never yields `GRANT`.
@@ -627,13 +626,16 @@ mod tests
     {
         let mut contents = String::from(
             "binary = /system/services/x\nrestart = on_failure\ncritical = no\nnamespace = none\n\
-             provides = p:auth\n",
+             provides = p:client+shutdown\n",
         );
         if actuator
         {
             contents.push_str("shutdown_actuator = p\n");
         }
-        parse::parse(name, &contents).expect("valid recipe")
+        // Read as pwrmgr's, whose row names the right; renamed after.
+        let mut def = parse::parse("pwrmgr", &contents).expect("valid recipe");
+        def.name = String::from(name);
+        def
     }
 
     #[test]
@@ -778,10 +780,14 @@ mod tests
             ordered("cons", "", "a.x zz.x"),
             ordered(
                 "pwrmgr",
-                "pwrmgr.shutdown:auth",
+                "pwrmgr.shutdown:client+shutdown",
                 "devmgr.shutdown acpid.power",
             ),
-            ordered("acpid", "acpid.power:auth acpid.deny:deny", "devmgr.acpi"),
+            ordered(
+                "acpid",
+                "acpid.power:client+power acpid.deny:client",
+                "devmgr.acpi",
+            ),
             ordered("a", "a.x", "zz.x"),
             ordered("m", "m.x", ""),
             ordered("zz", "zz.x", ""),

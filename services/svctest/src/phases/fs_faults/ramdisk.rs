@@ -64,13 +64,13 @@ const SECTORS_PER_PAGE: usize = 4096 / SECTOR;
 /// Largest request fatfs issues, a run fill: `RUN_PAGES` pages of sectors.
 const MAX_SECTORS_PER_REQUEST: usize = RUN_PAGES * SECTORS_PER_PAGE;
 
-/// Badge of the phase's stop SEND on the block endpoint.
+/// Badge of the phase's stop SEND on the block endpoint: a client badge with
+/// no right over a reserved identity (docs/capability-model.md § Kind and
+/// rights pattern).
 pub const STOP_BADGE: u64 = 0x5_70B;
-/// Badge of the phase's SEND that takes the device away.
+/// Badge of the phase's SEND that takes the device away, a client badge with
+/// no right over a reserved identity as [`STOP_BADGE`] is.
 pub const GONE_BADGE: u64 = 0x60E;
-/// Badge bit of a region cap the device mints, as virtio-blk's region badges
-/// carry it, with the region's slot below it.
-const REGION_BADGE: u64 = 1 << 62;
 /// Regions the device holds at once: virtio-blk's bound for one partition.
 const MAX_REGIONS: usize = 4;
 
@@ -383,8 +383,9 @@ struct Region
     liveness: u64,
 }
 
-/// The regions registered with the device, by slot, the slot being the low
-/// bits of the region's badge. The fake keeps no sole-reference binding: a
+/// The regions registered with the device, by slot, the slot being the
+/// identity of the region's badge, of the `blk_labels::REGION` kind as
+/// virtio-blk's region badges are. The fake keeps no sole-reference binding: a
 /// region stands until it is unregistered or the server stops.
 #[derive(Default)]
 struct Regions
@@ -397,11 +398,7 @@ impl Regions
     /// The region a request's badge names.
     fn get(&self, badge: u64) -> Option<&Region>
     {
-        if badge & REGION_BADGE == 0
-        {
-            return None;
-        }
-        let slot = usize::try_from(badge & !REGION_BADGE).ok()?;
+        let slot = usize::try_from(blk_labels::region_identity(badge)?).ok()?;
         self.slots.get(slot)?.as_ref()
     }
 
@@ -426,7 +423,10 @@ impl Regions
         {
             return (blk_errors::REGION_LIMIT, None);
         };
-        let badge = REGION_BADGE | slot as u64;
+        let badge = u64::try_from(slot)
+            .ok()
+            .and_then(blk_labels::region_badge)
+            .expect("fs_faults block server: a slot is a region identity");
         let root = syscall::cap_derive_badge(ep, syscall::RIGHTS_EP_SEND, badge)
             .expect("fs_faults block server: region root derivation failed");
         let region_cap = syscall::cap_derive(root, syscall::RIGHTS_EP_SEND)
@@ -459,7 +459,9 @@ impl Regions
         {
             return blk_errors::OUT_OF_BOUNDS;
         }
-        let slot = usize::try_from(badge & !REGION_BADGE).expect("region slot checked by get");
+        let slot = blk_labels::region_identity(badge)
+            .and_then(|id| usize::try_from(id).ok())
+            .expect("region slot checked by get");
         if let Some(region) = self.slots.get_mut(slot).and_then(Option::take)
         {
             Self::release(&region);

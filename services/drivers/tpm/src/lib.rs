@@ -12,7 +12,8 @@
 //! whose every wait is bounded ([`regs::Wait`]), the two commands the
 //! driver sends ([`command`]), the `TPM2_GetRandom` loop that fills a read
 //! within the TPM's per-call limit ([`Session::get_random`]), and the
-//! service endpoint's verb-bit gate ([`authorized`]). The design is in
+//! service endpoint's gate on the client kind and its rights
+//! ([`authorized`]). The design is in
 //! `services/drivers/docs/tpm.md`.
 
 pub mod command;
@@ -22,7 +23,7 @@ pub mod regs;
 #[cfg(test)]
 mod sim;
 
-use hwrng_protocol::{MAX_READ_BYTES, READ, READ_AUTHORITY};
+use hwrng_protocol::{MAX_READ_BYTES, READ};
 
 use crate::command::{COMMAND_LEN, HEADER_LEN, Response, parse_response, random_bytes, rc};
 use crate::regs::{Fault, Wait};
@@ -210,13 +211,13 @@ impl<T: Transport> Session<T>
 }
 
 /// Whether a request with label `label` from a caller badged `badge` may be
-/// served: `false` when `label` is [`READ`] and `badge` lacks
-/// [`READ_AUTHORITY`]. Unknown labels carry no gate and are answered
+/// served: `false` when `label` is [`READ`] and `badge` is no client badge
+/// carrying [`hwrng_protocol::READ_AUTHORITY`]. Unknown labels carry no gate and are answered
 /// `UNKNOWN_OPCODE`.
 #[must_use]
 pub const fn authorized(label: u64, badge: u64) -> bool
 {
-    label != READ || badge & READ_AUTHORITY != 0
+    label != READ || hwrng_protocol::served_on(label, badge)
 }
 
 #[cfg(test)]
@@ -334,12 +335,24 @@ mod tests
         assert_eq!(interface(0x0000_0002), None);
     }
 
+    // Defect caught: a read served on a badge without the read right or on
+    // another kind, or an unknown label gated.
     #[test]
     fn read_is_refused_without_read_authority()
     {
+        use hwrng_protocol::READ_AUTHORITY;
+        use ipc::badge::{Badge, Kind, Rights};
+        let holder = Badge::new(Kind::CLIENT, READ_AUTHORITY, 0).unwrap().raw();
+        let other_right = Badge::new(Kind::CLIENT, Rights::bit::<1>(), 0)
+            .unwrap()
+            .raw();
+        let other_kind = Badge::new(Kind::new::<1>(), READ_AUTHORITY, 0)
+            .unwrap()
+            .raw();
         assert!(!authorized(READ, 0));
-        assert!(!authorized(READ, 1u64 << 62));
-        assert!(authorized(READ, READ_AUTHORITY));
+        assert!(!authorized(READ, other_right));
+        assert!(!authorized(READ, other_kind));
+        assert!(authorized(READ, holder));
         assert!(authorized(0xFFFF, 0));
     }
 }

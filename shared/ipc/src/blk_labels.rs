@@ -5,26 +5,95 @@
 
 //! IPC labels for block device drivers.
 
-/// Authority bit in the block-service-endpoint badge's high u64
-/// bit. Set on caps minted for consumers that may invoke
-/// [`REGISTER_PARTITION`] and may register regions over the whole disk
-/// ([`BLK_REGISTER_REGION`]) to read and write any of its blocks. The bit
-/// is a verb — "may invoke these labels" — not an identity: multiple
-/// consumers may hold it, and the bit alone does not encode "is vfsd."
+// Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
+// defines functions, imports the prelude the crate root imports.
+#[cfg(feature = "rustc-dep-of-std")]
+use core::prelude::rust_2024::*;
+
+use crate::badge::{Badge, Kind, Rights};
+
+/// Right of a client badge on a block driver's service endpoint, right 0 of
+/// kind 0 (docs/capability-model.md § Kind and rights pattern): the whole
+/// disk. devmgr mints it on the SEND a `QUERY_DEVICE` on the `block` class
+/// returns, as the class file grants (`devmgr_labels::driver_badge`). Its holder may
+/// invoke [`REGISTER_PARTITION`] and may register regions over the whole
+/// disk ([`BLK_REGISTER_REGION`]) to read and write any of its blocks.
+/// Several consumers may hold it; it does not encode "is vfsd."
 ///
-/// Disjoint from the badges the driver mints itself: partition-identity
-/// badges, from a monotonic counter in the low 62 bits, and region badges
-/// ([`BLK_REGISTER_REGION`]), which set bit 62. The driver keys each table
-/// by the full badge value, so no two of them collide.
-pub const MOUNT_AUTHORITY: u64 = 1u64 << 63;
+/// The driver mints the endpoint's other badges itself: a partition badge,
+/// a client badge with no right whose identity is a partition grant's
+/// ([`partition_badge`]), and a region badge, of the [`REGION`] kind
+/// ([`region_badge`]). The driver keys each table by the full badge value,
+/// so no two of them collide.
+pub const MOUNT_AUTHORITY: Rights = Rights::bit::<0>();
+
+/// Every right a client badge on a block driver's endpoint may carry:
+/// [`MOUNT_AUTHORITY`].
+pub const CLIENT_RIGHTS: Rights = MOUNT_AUTHORITY;
+
+/// The region kind of a block driver's endpoint: the badge of a region cap
+/// ([`BLK_REGISTER_REGION`]), whose identity names the registration. It
+/// carries no right.
+pub const REGION: Kind = Kind::new::<1>();
+
+/// Whether `badge` is a whole-disk badge: a client badge carrying
+/// [`MOUNT_AUTHORITY`].
+#[must_use]
+pub const fn is_whole_disk(badge: u64) -> bool
+{
+    Badge::from_raw(badge).grants(Kind::CLIENT, MOUNT_AUTHORITY)
+}
+
+/// The partition badge of grant `identity`: a client badge with no right
+/// over it; `None` for identity 0, which the un-badged source's badge
+/// carries, for [`crate::devmgr_labels::DRIVER_CLIENT_IDENTITY`], which
+/// devmgr's badges on the endpoint carry, or for one past the identity field.
+#[must_use]
+pub fn partition_badge(identity: u64) -> Option<u64>
+{
+    if identity <= crate::devmgr_labels::DRIVER_CLIENT_IDENTITY
+    {
+        return None;
+    }
+    Badge::new(Kind::CLIENT, Rights::NONE, identity).map(Badge::raw)
+}
+
+/// Whether `badge` is one [`partition_badge`] produces: a client badge with
+/// no right and an identity above
+/// [`crate::devmgr_labels::DRIVER_CLIENT_IDENTITY`].
+#[must_use]
+pub fn is_partition(badge: u64) -> bool
+{
+    let b = Badge::from_raw(badge);
+    b.kind() == Kind::CLIENT
+        && b.rights().raw() == 0
+        && b.identity() > crate::devmgr_labels::DRIVER_CLIENT_IDENTITY
+}
+
+/// The region badge of registration `identity`: a badge of the [`REGION`]
+/// kind over it; `None` for an identity past the identity field.
+#[must_use]
+pub fn region_badge(identity: u64) -> Option<u64>
+{
+    Badge::new(REGION, Rights::NONE, identity).map(Badge::raw)
+}
+
+/// The registration identity a region badge names; `None` for a badge of
+/// another kind or carrying a right.
+#[must_use]
+pub fn region_identity(badge: u64) -> Option<u64>
+{
+    let b = Badge::from_raw(badge);
+    (b.kind() == REGION && b.rights().raw() == 0).then_some(b.identity())
+}
 
 /// Register a partition range, receiving back a badged SEND cap
 /// scoped to that partition. Each registration is a new grant under a
 /// badge no earlier registration had, until [`BLK_RETIRE_PARTITION`].
 ///
-/// Caller's badge must have [`MOUNT_AUTHORITY`] set. The driver derives
-/// the partition cap itself because [`MOUNT_AUTHORITY`] caps are
-/// badged and the kernel rejects re-badging of a badged source.
+/// Caller's badge must carry [`MOUNT_AUTHORITY`] ([`is_whole_disk`]). The
+/// driver derives the partition cap itself because [`MOUNT_AUTHORITY`] caps
+/// are badged and the kernel rejects re-badging of a badged source.
 /// Specified, with its replies, in
 /// `services/drivers/virtio/blk/README.md` § Label 2:
 /// `REGISTER_PARTITION`.
@@ -92,3 +161,40 @@ pub const REGION_DEVICE_READS: u64 = 1;
 /// [`BLK_REGISTER_REGION`] access: the device reads and writes the region,
 /// which serves both transfer labels.
 pub const REGION_DEVICE_READS_WRITES: u64 = 3;
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    // Defect caught: a whole-disk, partition or region badge that reads as
+    // another of them, or the un-badged 0 or devmgr's badge of a class
+    // granting no right read as any of them.
+    #[test]
+    fn the_three_badges_are_disjoint()
+    {
+        let whole = crate::devmgr_labels::driver_badge(MOUNT_AUTHORITY);
+        let refused = crate::devmgr_labels::driver_badge(Rights::NONE);
+        let partition = partition_badge(7).unwrap();
+        let region = region_badge(7).unwrap();
+        assert!(is_whole_disk(whole) && !is_partition(whole));
+        assert_eq!(region_identity(whole), None);
+        assert!(!is_whole_disk(partition) && is_partition(partition));
+        assert_eq!(region_identity(partition), None);
+        assert!(!is_whole_disk(region) && !is_partition(region));
+        assert_eq!(region_identity(region), Some(7));
+        assert!(!is_whole_disk(0) && !is_partition(0));
+        assert_eq!(region_identity(0), None);
+        assert!(!is_whole_disk(refused) && !is_partition(refused));
+        assert_eq!(partition_badge(0), None);
+        assert_eq!(
+            partition_badge(crate::devmgr_labels::DRIVER_CLIENT_IDENTITY),
+            None
+        );
+        assert_eq!(partition_badge(crate::badge::IDENTITY_MASK + 1), None);
+        assert_eq!(region_badge(crate::badge::IDENTITY_MASK + 1), None);
+        let region_with_right = Badge::new(REGION, MOUNT_AUTHORITY, 7).unwrap().raw();
+        assert_eq!(region_identity(region_with_right), None);
+        assert!(!is_whole_disk(region_with_right));
+    }
+}

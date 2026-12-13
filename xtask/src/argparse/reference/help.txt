@@ -477,7 +477,7 @@ Options:
       --cause <CAUSE>            The `shutdown` case's causes, one boot each (default: every cause the architecture has). Repeatable, or comma-separated [possible values: reboot, power-button, memmgr, memmgr-loop, memmgr-deadlock, procmgr, procmgr-reaper, svcmgr, devmgr, vfsd, logd]
       --port <PORT>              The `debug-port` case's host TCP port for the debug port; without it, a port free on `127.0.0.1` when each boot starts
       --gdb <GDB>                The host GDB the `debug-port` case runs, which must debug the architecture (default: `gdb`)
-      --release                  Build the bootloader the `signing` case revokes under, or the `rollback` case raises the floor with, in release mode, as the sysroot's was built (default: debug)
+      --release                  Build the bootloader the `signing` case revokes under, the `rollback` case raises the floor with, or the `secureboot` case requires Secure Boot under, in release mode, as the sysroot's was built (default: debug)
       --lanes <N>                Run a cell's cases in up to N lanes side by side, each on a private copy of the checkout (1 to 3; default: 1, the cases one after another in the checkout itself)
       --riscv-mmu <RISCV_MMU>    The `kaslr` case's riscv64 paging-mode ceiling (default: sv48; ignored on `x86_64`) [possible values: sv39, sv48, sv57]
       --x86-paging <X86_PAGING>  The `kaslr` case's guest x86-64 paging depth (default: 4; ignored on riscv64) [possible values: 4, 5]
@@ -568,7 +568,7 @@ Options:
           The host GDB the `debug-port` case runs, which must debug the architecture (default: `gdb`)
 
       --release
-          Build the bootloader the `signing` case revokes under, or the `rollback` case raises the floor with, in release mode, as the sysroot's was built (default: debug)
+          Build the bootloader the `signing` case revokes under, the `rollback` case raises the floor with, or the `secureboot` case requires Secure Boot under, in release mode, as the sysroot's was built (default: debug)
 
       --lanes <N>
           Run a cell's cases in up to N lanes side by side, each on a private copy of the checkout (1 to 3; default: 1, the cases one after another in the checkout itself)
@@ -1058,13 +1058,20 @@ Write a trust request: roots to enrol and key ids to revoke in the trust store t
 Usage: xtask trust-request [OPTIONS]
 
 Options:
-      --arch <ARCH>   Target architecture the request is signed for: the sysroot's, which a signed request staged in the sysroot is checked against [default: x86_64] [possible values: x86_64, riscv64]
-      --add <FILE>    Enrol every anchor of the trust store FILE (the format of docs/signing.md § Trust Store), with its roles and label. Repeatable
-      --revoke <HEX>  Revoke the key id HEX, 32 hex digits as the bootloader logs it. Repeatable
-      --sign          Sign the request with the build's signing identity in the enrolment role, which a bootloader trusting its root applies with no one present. Without it the request is unsigned, and is applied only once confirmed at the console
-      --out <FILE>    Write the request to FILE instead of staging it in the sysroot's ESP
-      --clear         Remove the request staged in the sysroot's ESP; takes no other option
-  -h, --help          Print help (see more with '--help')
+      --arch <ARCH>           Target architecture the request is signed for: the sysroot's, which a signed request staged in the sysroot is checked against [default: x86_64] [possible values: x86_64, riscv64]
+      --add <FILE>            Enrol every anchor of the trust store FILE (the format of docs/signing.md § Trust Store), with its roles and label. Repeatable
+      --revoke <HEX>          Revoke the key id HEX, 32 hex digits as the bootloader logs it. Repeatable
+      --sign                  Sign the request with the build's signing identity in the enrolment role, which a bootloader trusting its root applies with no one present. Without it the request is unsigned, and is applied only once confirmed at the console
+      --key <FILE>            Carry the key of every anchor of the trust store FILE, for its key file under `\EFI\seraph\keys\`: a request carrying only keys restores the key files of roots the store already pins, and needs no authorization. Repeatable
+      --secure-boot-required  Ask for a lock in which a boot whose Secure Boot state is not on is refused. Any lock option writes the request's lock field: each field it does not name is the least
+      --enrolment <RULE>      Ask for a lock with this enrolment rule [possible values: console, signed, closed]
+      --debug-knobs-refused   Ask for a lock under which the bootloader ignores its presence-only knobs
+      --lock-root <FILE>      Ask for a lock whose `lock_root` is the one anchor of the trust store FILE, whose key the request carries
+      --machine-id <HEX>      The `machine_id` a loosening names, 32 hex digits as the bootloader logs it
+      --generation <N>        The `generation` a loosening names: the variable's, as the bootloader logs it
+      --out <FILE>            Write the request to FILE instead of staging it in the sysroot's ESP
+      --clear                 Remove the request staged in the sysroot's ESP; takes no other option
+  -h, --help                  Print help (see more with '--help')
 === xtask trust-request --help
 Write a trust request: roots to enrol and key ids to revoke in the trust store the bootloader keeps in firmware storage, signed by the build's signing identity in the enrolment role or unsigned, for the console to confirm. Staged in the sysroot's ESP for the next pack, or written to a file to copy onto a machine's ESP as `\EFI\seraph\trust-request` (see xtask/README.md)
 
@@ -1088,6 +1095,32 @@ Options:
 
       --sign
           Sign the request with the build's signing identity in the enrolment role, which a bootloader trusting its root applies with no one present. Without it the request is unsigned, and is applied only once confirmed at the console
+
+      --key <FILE>
+          Carry the key of every anchor of the trust store FILE, for its key file under `\EFI\seraph\keys\`: a request carrying only keys restores the key files of roots the store already pins, and needs no authorization. Repeatable
+
+      --secure-boot-required
+          Ask for a lock in which a boot whose Secure Boot state is not on is refused. Any lock option writes the request's lock field: each field it does not name is the least
+
+      --enrolment <RULE>
+          Ask for a lock with this enrolment rule
+
+          Possible values:
+          - console: A signature in the enrolment role, or the console's confirmation
+          - signed:  A signature in the enrolment role alone
+          - closed:  No request adds a root
+
+      --debug-knobs-refused
+          Ask for a lock under which the bootloader ignores its presence-only knobs
+
+      --lock-root <FILE>
+          Ask for a lock whose `lock_root` is the one anchor of the trust store FILE, whose key the request carries
+
+      --machine-id <HEX>
+          The `machine_id` a loosening names, 32 hex digits as the bootloader logs it
+
+      --generation <N>
+          The `generation` a loosening names: the variable's, as the bootloader logs it
 
       --out <FILE>
           Write the request to FILE instead of staging it in the sysroot's ESP

@@ -59,7 +59,9 @@ A compliant bootloader MUST, before jumping to the kernel entry point:
   [docs/memory-model.md](../../docs/memory-model.md) § W^X Enforcement).
 - Expose, as the last entry of `BootInfo.modules`, the trust store named `TRUST_STORE_MODULE`
   (`trust-store`), which procmgr requires before it creates any process
-  ([docs/signing.md](../../docs/signing.md) § Trust Store).
+  ([docs/signing.md](../../docs/signing.md) § Trust Store). It is the effective store of the boot,
+  at version 3: the built-in anchors, the enrolled roots whose key files matched their pins, with
+  the `MACHINE_LOCAL` flag where an anchor carries it, and the revoked key ids of both stores.
 - Obtain the final UEFI memory map after all allocations are complete.
 - Call `ExitBootServices` successfully before jumping to the kernel.
 - Populate every field of `BootInfo` per the per-field semantics in

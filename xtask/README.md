@@ -236,8 +236,9 @@ ESP and composes the bundle by copying the installed files the harness's list in
 `system/config/bundle/` names (`src/bundle.rs`). The composition signs nothing and reads no key; it
 verifies the kernel and each bundle entry as the bootloader will before it writes them, and once it
 has written the ESP, reads it back and refuses it unless every object on it equals its installed
-file and it holds no other file than a presence-only knob or a staged trust request ([§
-`cargo xtask trust-request`](#cargo-xtask-trust-request);
+file and it holds no other file than a presence-only knob, a staged trust request ([§ `cargo xtask
+trust-request`](#cargo-xtask-trust-request)) or a key file under `\EFI\seraph\keys\` (named by the
+128 lowercase hex digits of a pin, of 1,984 bytes, whose SHA-512 equals its name;
 [docs/boot-media.md](../docs/boot-media.md) § The ESP; [§ The image check](#the-image-check) makes
 the same check of the image the pack writes). Every signed object is verified under the build's
 trust store, with each of its roles, its name and the architecture its loaders expect, before it is
@@ -725,14 +726,14 @@ equals `/system/kernel/boot.efi`, the kernel `/system/kernel/kernel`, and each e
 the installed file its bundle list names, the lists read from the root partition's
 `/system/config/bundle/` and the harness chosen by the bundle's entries; the bundle holds every
 entry its list names, and its index, and no other; and the ESP holds no other file than an empty
-presence-only knob in `\EFI\seraph\` or a trust request at `\EFI\seraph\trust-request`. The
-architecture is the root partition's type. For the kernel layer's image, whose root partition holds
-nothing, the installed files and the lists are the sysroot's, and the ktest bundle's list must name
-only files of the kernel layer. It fails naming every object that differs, is missing, or copies a
-file that is not installed. A pack that writes substitutes in place of installed files, as the
-`signing` case's refusal images do, skips the ESP check, since its ESP is by design no copy of the
-installed files. The check adds about half a second to a pack at 512-byte blocks, and under a second
-at 4096.
+presence-only knob in `\EFI\seraph\`, a trust request at `\EFI\seraph\trust-request` or a key file
+under `\EFI\seraph\keys\`, which the bootloader writes. The architecture is the root partition's
+type. For the kernel layer's image, whose root partition holds nothing, the installed files and the
+lists are the sysroot's, and the ktest bundle's list must name only files of the kernel layer. It
+fails naming every object that differs, is missing, or copies a file that is not installed. A pack
+that writes substitutes in place of installed files, as the `signing` case's refusal images do,
+skips the ESP check, since its ESP is by design no copy of the installed files. The check adds about
+half a second to a pack at 512-byte blocks, and under a second at 4096.
 
 ```
 cargo xtask mkdisk [--arch x86_64|riscv64] [--repack-only] [--harness init|ktest] \
@@ -928,8 +929,8 @@ options it takes:
 | `signing` | x86_64 (11), riscv64 (11) | init | usertest | `--release` |
 | `dma-confinement` | x86_64 (2), riscv64 (2) | init | usertest | none |
 | `rollback` | x86_64 (3), riscv64 (3) | init | usertest | `--release` |
-| `enrolment` | x86_64 (6), riscv64 (6) | init | usertest | none |
-| `secureboot` | x86_64 (4), riscv64 (4) | init | usertest | none |
+| `enrolment` | x86_64 (22), riscv64 (22) | init | usertest | none |
+| `secureboot` | x86_64 (5), riscv64 (5) | init | usertest | `--release` |
 | `hotplug` | x86_64 (4), riscv64 (3) | init | host run | none |
 | `storage-roles` | x86_64 (4), riscv64 (4) | init | usertest | none |
 | `blk-stall` | x86_64 (1), riscv64 (1) | init | usertest | none |
@@ -962,11 +963,11 @@ QEMU writes them, not as a marker that did not appear.
 #### Cells
 
 `cargo xtask test --cell T` runs every case the registry assigns to CI tester T's cells (the Cell
-column above), on the architecture and in the registry's order, each whatever another's outcome,
-and fails naming the cases that failed; for a tester with no case, `svctest` today, it says so and
-succeeds. A cell takes no case option but `--release`, which it passes on to `signing` and
-`rollback`. The cell table of [docs/testing.md](../docs/testing.md#coverage-tiers) § Coverage tiers
-lists every cell with the cases it runs.
+column above), on the architecture and in the registry's order, each whatever another's outcome, and
+fails naming the cases that failed; for a tester with no case, `svctest` today, it says so and
+succeeds. A cell takes no case option but `--release`, which it passes on to `signing`, `rollback`
+and `secureboot`. The cell table of [docs/testing.md](../docs/testing.md#coverage-tiers) § Coverage
+tiers lists every cell with the cases it runs.
 
 `--lanes N` (1 to 3; default 1) runs the cell's cases in up to N lanes side by side. The cell
 assigns its cases to the lanes heaviest first, each to the lane with the least weight so far, by the
@@ -981,11 +982,11 @@ tree (`git ls-files`, untracked files not ignored included) and the state the ca
 
 | State | Cases that write it |
 |---|---|
-| `sysroot/` | every case, whose boots repack the images from it; `signing`, `rollback`, `enrolment` and `secureboot` also stage substitutes, requests or knobs on its ESP |
+| `sysroot/` | every case, whose boots repack the images from it; `signing`, `rollback`, `enrolment` and `secureboot` also stage substitutes, requests, key files or knobs on its ESP |
 | `disk.img`, `disk-data.img` | every case, through its packs |
 | `symbols/` | none; a case's crash reports are symbolized against it |
 | `target/xtask/signing/` | every case, whose packs sign under the trust store (with `SERAPH_SIGNING_DIR` set, CI's signing keys are outside the checkout and shared read-only) |
-| `target/x86_64-unknown-uefi/`, `target/riscv64imac-seraph-uefi/`, and the host's `target/debug/build/` and `target/release/build/` | `signing` and `rollback`, which build their bootloaders there, with their build scripts |
+| `target/x86_64-unknown-uefi/`, `target/riscv64imac-seraph-uefi/`, and the host's `target/debug/build/` and `target/release/build/` | `signing`, `rollback` and `secureboot`, which build their bootloaders there, with their build scripts |
 | `target/xtask/test/`, `target/xtask/run/` | every case, its logs |
 
 A lane's case boots are admitted against the checkout's own host lock, as small boots
@@ -1518,38 +1519,66 @@ cargo xtask test rollback [--arch x86_64|riscv64] [--release] [--cpus N] [--mem 
 
 #### The `enrolment` case
 
-Check that the bootloader enrols roots in the trust store it keeps in firmware storage, and revokes
-the build's, through trust requests on the ESP, with no rebuild of the bootloader, on either arch
-([docs/signing.md](../docs/signing.md) § Trust Store). The case packs the disk images once with the
-default-init bundle, so the sysroot is signed; generates two local identities `E` and `F`, as the
-`signing` case generates its untrusted one, whose roots no built-in anchor trusts; writes the
-`revoked` boot's objects into `target/xtask/test/enrolment/<arch>/`; and boots the current sysroot
-six times on one variable store, one fresh copy of the firmware's template kept across the six boots
-and removed after the last, so each boot reads the enrolled store the one before it left. `R` is the
-build's identity. Before each boot the case stages its trust request in the sysroot's ESP ([§ `cargo
-xtask trust-request`](#cargo-xtask-trust-request)), and the boot's pack carries it:
+Check that the bootloader enrols, rotates and revokes roots in the trust store it keeps in firmware
+storage through trust requests on the ESP, with no rebuild of the bootloader; that it keeps the
+roots' pins and the boot chain's lock in the variable and their keys in key files; and that the
+lock decides who may change the store, on either arch ([docs/signing.md](../docs/signing.md)
+§ Trust Store). The case packs the disk images once with the default-init bundle, so the sysroot is
+signed; generates four local identities `G`, `E`, `F` and `H`, as the `signing` case generates
+its untrusted one, whose roots no built-in anchor trusts; writes the `revoked` boot's objects into
+`target/xtask/test/enrolment/<arch>/`; and boots the current sysroot twenty-two times on one
+variable store, one fresh copy of the firmware's template, given an enrolled store of version 1
+holding `G`'s root (`virt-fw-vars`), kept across the twenty-two boots and removed after the last,
+so each boot reads the enrolled store the one before it left. `R` is the build's identity; `F` is
+enrolled as the machine's local root (`MACHINE_LOCAL`). Before each boot the case stages its trust
+request in the sysroot's ESP ([§ `cargo xtask trust-request`](#cargo-xtask-trust-request)), with
+the key file of each enrolled root the boot should find under `EFI/seraph/keys/`, and the boot's
+pack carries them. Staging and the image check refuse a request that does not parse and a key file
+whose SHA-512 is not its name, so `both-flags`'s request and `closed-add`'s key file holding
+another key are written in the boot's image alone, in place of a request that parses and the
+root's own key file in the sysroot. A key file not named below is staged as it should be:
 
-| Boot | Trust request | Objects in place of the sysroot's | Console | Owed lines |
+| Boot | Trust request | Beside it | Console | Owed lines |
 |---|---|---|---|---|
-| `signed` | adds `E`'s root, signed by `R` for enrolment | none | nothing typed | `boot: trust request: applied, signed for enrolment by key id <R's root>: 1 anchors added, 0 removed, 0 key ids revoked`, `E`'s root as enrolled, the store's one enrolled anchor, the bundle verified |
-| `unanswered` | adds `F`'s root, unsigned | none | nothing typed | the request shown, the question, `boot: trust request: refused: no confirmation came within 60 seconds; this boot runs on the current trust store`, the bundle verified |
-| `confirmed` | the same | none | `yes` and Enter once the question appears | `boot: trust request: applied, confirmed at the console: 1 anchors added, 0 removed, 0 key ids revoked`, both roots as enrolled, the bundle verified |
-| `commit-refused` | revokes `R`'s roots, unsigned | none | `yes` and Enter, never asked | `boot: trust request: refused: the boot set does not verify under the trust store it would give: signature verification refused: kernel: Failed(Revoked); ...`, the bundle verified |
-| `revoked` | revokes `R`'s roots, signed by `E` for enrolment | the kernel and every bundle entry signed again by `E` | nothing typed | the request applied by `E`'s root with `R`'s roots revoked, `R`'s roots as built in and revoked, the bundle verified |
-| `holds` | the same | none | nothing typed | `boot: trust request: changes nothing (already applied); skipped`, `R`'s roots revoked, `SERAPH BOOT FATAL: signature verification refused: kernel: Failed(Revoked)` |
+| `migrated` | none | no key file | nothing typed | `boot: enrolled trust store: version 1, 1 anchors, 0 revoked key ids`, `boot: enrolled trust store: migrated to version 2, 1 key files written, machine_id <id>` |
+| `restored` | carries `G`'s key alone, unsigned | `G`'s key file missing | nothing typed | `G`'s key file line, `... is missing; the root is unusable this boot`, and `boot: trust request: applied, restoring key files alone: 0 anchors added, 0 removed, 0 key ids revoked, lock unchanged, 1 key files restored` |
+| `signed` | adds `E`'s root, signed by `R` for enrolment | none | nothing typed | `boot: trust request: applied, signed for enrolment by key id <R's root>: 1 anchors added, 0 removed, 0 key ids revoked` |
+| `unanswered` | adds `F`'s root as `MACHINE_LOCAL`, unsigned | none | nothing typed | the request shown, the question, `boot: trust request: refused: no confirmation came within 60 seconds; this boot runs on the current trust store` |
+| `confirmed` | the same | none | `yes` and Enter once the question appears | `boot: trust request: applied, confirmed at the console: 1 anchors added, 0 removed, 0 key ids revoked`, `F`'s root as the machine's local root |
+| `commit-refused` | revokes `R`'s roots, unsigned | none | `yes` and Enter, never asked | `boot: trust request: refused: the boot set does not verify under the trust store it would give: signature verification refused: kernel: Failed(Revoked); ...` |
+| `machine-local` | adds `H`'s root as `MACHINE_LOCAL`, signed by `R` | none | nothing typed | `boot: trust request: refused: the trust store would hold a second anchor marked as the machine's local root; ...` |
+| `both-flags` | adds `H`'s root marked `LOCAL` and `MACHINE_LOCAL`, unsigned | none | nothing typed | `boot: trust request: refused: it does not parse (...` |
+| `not-alone` | sets `enrolment = signed` and adds `H`'s root, unsigned | none | `yes` and Enter, never asked | `boot: trust request: refused: nothing it carries, nor the console, authorizes each of its changes under the lock (NotAlone); ...` |
+| `tightened` | sets `enrolment = signed` and `debug_knobs_refused`, unsigned | none | `yes` and Enter once the question appears | `boot: trust request: applied, confirmed at the console: 0 anchors added, 0 removed, 0 key ids revoked, lock tightened` |
+| `knobs-refused` | adds `H`'s root, unsigned | the `nokaslr` knob | nothing typed | the lock's line, `boot: knob \EFI\seraph\nokaslr present; not applied: the lock sets debug_knobs_refused`, the refusal `(Signature)`, and the kernel's non-zero slide |
+| `lock-root` | names `E`'s root as `lock_root`, signed by `R` | none | nothing typed | the request applied by `R`'s root |
+| `closed` | sets `enrolment = closed`, signed by `R` | none | nothing typed | the lock's `lock_root` line, `boot: lock: lock_root key id <E's root>, machine_id <id>, generation 0`, and the request applied by `R`'s root |
+| `closed-add` | adds `H`'s root, signed by `R` | `G`'s key file holding another key | nothing typed | `G`'s key file line, `... does not match its pin; the root is unusable this boot`, and the refusal `(Closed)` |
+| `loosen-unrooted` | loosens the lock to the least, naming this machine's `machine_id` and `generation`, signed by `R` | none | nothing typed | the refusal `(LockRoot)` |
+| `loosen-elsewhere` | the loosening naming another `machine_id`, signed by `E` | none | nothing typed | `boot: trust request: refused: its lock field cannot apply (Stale); ...` |
+| `loosened` | the loosening naming this machine, signed by `E` | none | nothing typed | `boot: trust request: applied, signed under lock_root key id <E's root>: 0 anchors added, 0 removed, 0 key ids revoked, lock loosened` |
+| `replayed` | the loosening again | none | nothing typed | the least lock, `generation 1`, and `boot: trust request: changes nothing (already applied); skipped` |
+| `retightened` | the `lock-root` request again | none | nothing typed | the least lock, `generation 1`, and the request applied by `R`'s root |
+| `replayed-stale` | the loosening again | none | nothing typed | the lock of `enrolment = signed`, `generation 1`, and the refusal `(Stale)` |
+| `revoked` | revokes `R`'s roots, signed by `E` for enrolment | `F`'s key file deleted; the kernel and every bundle entry signed again by `E` | nothing typed | `F`'s key file line, the request applied by `E`'s root with `R`'s roots revoked, `R`'s roots as built in and revoked |
+| `holds` | the same | `F`'s key file deleted | nothing typed | `boot: trust request: changes nothing (already applied); skipped`, `R`'s roots revoked, `SERAPH BOOT FATAL: signature verification refused: kernel: Failed(Revoked)` |
 
-Every boot also owes each built-in root's line with its source, and the store's line with its
-anchor, enrolled and revoked counts and floor. A boot is judged as the `signing` case judges one,
-with a deadline of three minutes, and the `unanswered` boot waits out the bootloader's 60 seconds
-within it; a boot after a failed one is not made, since it would read a store its predecessor did
-not leave. The case types at the console through QEMU's serial input, writing the answer once the
-question's line appears. Every boot's serial log is saved as
-`target/xtask/test/enrolment/<arch>/<boot>.log`. The staged request the case found, or its
-absence, is restored, and the images are packed again from the sysroot in the layout they had,
-with the recorded harness's bundle, whatever the outcome. A request past the enrolled store's
-bound, one whose write the firmware refuses, and a malformed enrolled store are not reached by any
-QEMU firmware on demand; the bootloader's host tests cover them (`core/boot/src/enrolment.rs`).
-The case compiles nothing, and requires a populated sysroot:
+Every boot also owes each anchor's line with its source, the store's line with its anchor, enrolled
+and revoked counts and floor, and every boot but `holds` the bundle's verification; a refusal
+whose reason is named in parentheses is the line `boot: trust request: refused: nothing it
+carries, nor the console, authorizes each of its changes under the lock (<reason>); this boot runs
+on the current trust store`. A boot is judged as the `signing` case judges one, with a deadline of
+three minutes, and the `unanswered` boot waits out the bootloader's 60 seconds within it; a boot
+after a failed one is not made, since it would read a store its predecessor did not leave. The
+case types at the console through QEMU's serial input, writing the answer once the question's line
+appears. Every boot's serial log is saved as `target/xtask/test/enrolment/<arch>/<boot>.log`. The
+staged request the case found, or its absence, the key files and the `nokaslr` knob are restored,
+and the images are packed again from the sysroot in the layout they had, with the recorded
+harness's bundle, whatever the outcome. A request past the enrolled store's bound, one whose write
+the firmware refuses, a key file the firmware fails to write, a boot with no entropy, and a
+malformed enrolled store are not reached by any QEMU firmware on demand; the bootloader's host
+tests cover them (`core/boot/src/enrolment.rs`). The case compiles nothing, and requires a
+populated sysroot and virt-firmware's `virt-fw-vars` on the host:
 
 ```sh
 cargo xtask build [--arch x86_64|riscv64]
@@ -1560,13 +1589,15 @@ cargo xtask test enrolment [--arch x86_64|riscv64] [--cpus N] [--mem MIB]
 
 Check UEFI Secure Boot of the bootloader on either arch ([docs/signing.md](../docs/signing.md)
 § Secure Boot): the firmware boots the bootloader signed with an enrolled key and refuses it
-tampered or unsigned, and the bootloader logs the state. The case generates a development platform
+tampered or unsigned, the bootloader logs the state, and a bootloader whose lock requires Secure
+Boot refuses a boot without it. The case generates a development platform
 key, key exchange key and db key (`openssl`, RSA-2048 with SHA-256) into
 `target/xtask/test/secureboot/<arch>/keys/`; strips any signature from the installed bootloader
 and signs it with the db key (`sbsign`, checked with `sbverify`); flips a byte of the signed
 image's code section, a byte the signature covers, and checks that `sbverify` then refuses it;
-and boots the current sysroot four times, each on a variable store of its own, the image in place
-of both ESP copies of the installed bootloader:
+builds a bootloader whose built-in lock requires Secure Boot (`secure_boot_required`), under the
+build's trust store with that lock set; and boots the current sysroot five times, each on a
+variable store of its own, an image in place of both ESP copies of the installed bootloader:
 
 | Boot | Firmware and store | Bootloader | Owed line |
 |---|---|---|---|
@@ -1574,6 +1605,7 @@ of both ESP copies of the installed bootloader:
 | `tampered` | as `enrolled` | signed, a code byte flipped | the firmware's `Access Denied -- rejected probably by Secure Boot` |
 | `unsigned` | as `enrolled` | no signature | the firmware's refusal, as `tampered` |
 | `default` | the default firmware, its template's store | the installed one | the bootloader's `boot: Secure Boot: off` |
+| `required` | as `default` | the one whose lock requires Secure Boot | `boot: Secure Boot: off`, `boot: lock: secure_boot_required 1 (built in), enrolment console (unset), debug_knobs_refused 0 (unset)` and `SERAPH BOOT FATAL: the trust store's lock requires Secure Boot, and it is not on` |
 
 The Secure Boot firmware is a pair of its own (`SERAPH_OVMF_SECURE_CODE` with
 `SERAPH_OVMF_SECURE_VARS`, `SERAPH_RISCV_SECURE_CODE` with `SERAPH_RISCV_SECURE_VARS`, else the
@@ -1590,13 +1622,18 @@ as `target/xtask/test/secureboot/<arch>/<boot>.log`, beside the keys and images.
 packed again from the sysroot in the layout they had, with the recorded harness's bundle, whatever
 the outcome.
 
-The case builds nothing. It needs sbsigntools (`sbsign`, `sbverify`), `openssl` and
-virt-firmware's `virt-fw-vars` on the host, and a populated sysroot:
+The case compiles the `required` boot's bootloader, as the `signing` case compiles its own, and is
+admitted the same way. It needs sbsigntools (`sbsign`, `sbverify`), `openssl` and virt-firmware's
+`virt-fw-vars` on the host, and a populated sysroot of the profile `--release` names:
 
 ```sh
 cargo xtask build [--arch x86_64|riscv64] [--release]
-cargo xtask test secureboot [--arch x86_64|riscv64] [--cpus N] [--mem MIB]
+cargo xtask test secureboot [--arch x86_64|riscv64] [--release] [--cpus N] [--mem MIB]
 ```
+
+| Option | Default | Description |
+|---|---|---|
+| `--release` | `false` | Build the `required` boot's bootloader in release mode, as the sysroot's was built; a cell passes it on |
 
 #### The `hotplug` case
 
@@ -1787,26 +1824,36 @@ Write a trust request, which the bootloader applies to the trust store it keeps 
 ([docs/signing.md](../docs/signing.md) § Trust Store): enrol roots and revoke key ids with no
 rebuild of the bootloader. The request adds every anchor of each trust store file `--add` names,
 with its roles, flags and label (an identity's `trust.store`, [§ Signing](#signing)), and revokes
-each key id `--revoke` names, as the bootloader logs it. With `--sign`, the build's signing
-identity signs it in the enrolment role under `trust-request`, and a bootloader whose store trusts
-that identity's root applies it with no one present; without it, the request is unsigned, and the
-bootloader shows it and applies it only when `yes` and Enter are typed at the console within 60
-seconds.
+each key id `--revoke` names, as the bootloader logs it. A request of version 2 carries the key of
+each root it adds, for the key file the bootloader writes under `\EFI\seraph\keys\`, and `--key`
+carries the keys of roots the store already pins, so a request of keys alone restores deleted key
+files and needs no authorization. A lock option (`--secure-boot-required`, `--enrolment`,
+`--debug-knobs-refused`, `--lock-root`) writes the request's lock field, each field it does not name
+at the least; a lock no stricter than the variable's is a loosening, which names the variable's
+`machine_id` and `generation` as the bootloader logs them (`--machine-id`, `--generation`) and is
+applied only signed by the variable's `lock_root`. With `--sign`, the build's signing identity signs
+it in the enrolment role under `trust-request`, and a bootloader whose store trusts that identity's
+root applies it with no one present; without it, the request is unsigned, and the bootloader shows
+it and applies it only when `yes` and Enter are typed at the console within 60 seconds.
 
 The request is staged in the sysroot's ESP as `EFI/seraph/trust-request`, so every later pack's
 image carries it (`mkdisk` keeps it, as it does not a knob) until `--clear` removes it, or, with
-`--out`, written to a file to copy onto a machine's ESP as `\EFI\seraph\trust-request`. On a
-machine whose variable store persists, a request left on the ESP once applied changes nothing on
-later boots, which skip it. Every launch of `cargo xtask run`, `--runs` included, boots a fresh
-copy of the firmware's variable template
+`--out`, written to a file to copy onto a machine's ESP as `\EFI\seraph\trust-request`. On a machine
+whose variable store persists, a request left on the ESP once applied changes nothing on later
+boots, which skip it. Every launch of `cargo xtask run`, `--runs` included, boots a fresh copy of
+the firmware's variable template
 ([docs/build-system.md](../docs/build-system.md#qemu-and-firmware)), so each of its boots decides a
 staged request again, and an unsigned one waits at the console prompt for 60 seconds on every boot.
-The cases set a staged request aside while they run ([Cases](#cases)). The command refuses a
-request that adds and revokes nothing, a store file that does not parse, a key id that is not 32
-hex digits, and a signed request to stage for an architecture other than the sysroot's.
+The cases set a staged request aside while they run ([Cases](#cases)). The command refuses a request
+that adds no anchor, revokes no key id, asks for no lock and carries no key, a store file that does
+not parse, a `--lock-root` store that does not hold exactly one anchor, a key id or `machine_id`
+that is not 32 hex digits, and a signed request to stage for an architecture other than the
+sysroot's.
 
 ```sh
-cargo xtask trust-request [--arch x86_64|riscv64] [--add FILE]... [--revoke HEX]... [--sign]
+cargo xtask trust-request [--arch x86_64|riscv64] [--add FILE]... [--revoke HEX]...
+    [--key FILE]... [--secure-boot-required] [--enrolment console|signed|closed]
+    [--debug-knobs-refused] [--lock-root FILE] [--machine-id HEX] [--generation N] [--sign]
     [--out FILE]
 cargo xtask trust-request --clear
 ```
@@ -1816,6 +1863,13 @@ cargo xtask trust-request --clear
 | `--arch` | `x86_64` | The architecture a signed request is signed for, the sysroot's, which a signed request staged in the sysroot must match (as `mkdisk` checks its own); an unsigned request names none |
 | `--add FILE` | none | Enrol every anchor of the trust store `FILE`; repeatable |
 | `--revoke HEX` | none | Revoke the key id `HEX`; repeatable |
+| `--key FILE` | none | Carry the key of every anchor of the trust store `FILE`, for its key file; repeatable |
+| `--secure-boot-required` | `false` | Ask for a lock that refuses a boot whose Secure Boot state is not on |
+| `--enrolment RULE` | none | Ask for a lock with the enrolment rule `console`, `signed` or `closed` |
+| `--debug-knobs-refused` | `false` | Ask for a lock under which the bootloader ignores its presence-only knobs |
+| `--lock-root FILE` | none | Ask for a lock whose `lock_root` is the one anchor of the trust store `FILE`, whose key the request carries |
+| `--machine-id HEX` | none | The `machine_id` a loosening names |
+| `--generation N` | none | The `generation` a loosening names |
 | `--sign` | `false` | Sign the request with the build's signing identity in the enrolment role |
 | `--out FILE` | none | Write the request to `FILE` instead of staging it |
 | `--clear` | `false` | Remove the staged request; takes no other option |

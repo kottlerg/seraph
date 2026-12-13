@@ -15,7 +15,7 @@
 
 use namespace_protocol::rights as ns_rights;
 
-use super::provides::{self, AUTH_BADGE};
+use super::provides;
 use super::stop::{StopClass, StopFacts, StopRefusal, core_role, stop_refusal};
 use super::{Definition, NamespaceShape, ProvidedName, RestartPolicy, blob_len};
 
@@ -168,7 +168,8 @@ fn parse_priority_value(lineno: usize, value: &str, key: &'static str) -> Result
 /// `namespace = subtree:` path or under one whose rights lack `LOOKUP`,
 /// `log_sink` with `seed`/`provides`, `debug_authority`, `stop_authority`,
 /// `entropy_authority` or `pmu_authority`,
-/// a `shutdown_actuator` that names no `:auth` `provides` entry of the recipe
+/// a `shutdown_actuator` that names no `provides` entry of the recipe of the
+/// client kind carrying a right without `:grant` (`provides::actuates`)
 /// or sits on a `restart = never` service, `oom_stop = yes` on a recipe the
 /// stop rule refuses (`super::stop::stop_refusal`), `stop_source` on a
 /// recipe without `provides`, with an unbadged `provides` entry, or with
@@ -777,9 +778,8 @@ fn check_state(name: &str, namespace: &NamespaceShape) -> Result<(), ParseError>
 }
 
 /// Check a `stop_source` recipe: a source is reached on its service endpoint,
-/// so it provides a name; every name it provides is badged (`:auth`, `:deny`
-/// or a kind), since a holder of an unbadged SEND could badge it with the stop
-/// kind (`ipc::stop_labels::STOP_BADGE`) and stop the source's candidates; and
+/// so it provides a name; every name it provides is badged (names a kind),
+/// since a holder of an unbadged SEND could badge it with the stop kind (`ipc::stop_labels::STOP_BADGE`) and stop the source's candidates; and
 /// it is restarted (`restart` other than `never`), since a source that ends
 /// is otherwise gone for the rest of the boot.
 fn check_stop_source(restart: RestartPolicy, provides: &[ProvidedName]) -> Result<(), ParseError>
@@ -792,7 +792,7 @@ fn check_stop_source(restart: RestartPolicy, provides: &[ProvidedName]) -> Resul
     {
         return Err(ParseError::InvalidValue(
             0,
-            "stop_source needs every provides entry badged (:auth, :deny or a kind)",
+            "stop_source needs every provides entry to name a kind",
         ));
     }
     if matches!(restart, RestartPolicy::Never)
@@ -853,11 +853,12 @@ const fn oom_stop_refusal(refusal: StopRefusal) -> &'static str
 
 /// Check a `shutdown_actuator = <name>` declaration against the rest of its
 /// recipe and return a copy of the `provides` entry it names: `name` is one
-/// of the recipe's own `provides` entries and carries `:auth`, since svcmgr
-/// stamps that entry's badge on the SEND it calls the shutdown request
-/// through and the actuator's gate tests the authority bit (a `:grant`
-/// entry is refused: the shutdown request moves no cap, so the actuator's
-/// name gives its seeders no `GRANT`); and the service
+/// of the recipe's own `provides` entries, of the client kind carrying a
+/// right and without `:grant` (`provides::actuates`), since svcmgr stamps
+/// that entry's badge on the SEND it calls the shutdown request through and
+/// the actuator's gate tests the right (a `:grant` entry is refused: the
+/// shutdown request moves no cap, so the actuator's name gives its seeders no
+/// `GRANT`); and the service
 /// is restarted (`restart` other than `never`), since the shutdown request
 /// needs a running actuator, whose liveness svcmgr reads from its entry, and
 /// derives the SEND from the endpoint that entry holds, before it calls.
@@ -869,12 +870,12 @@ fn check_shutdown_actuator(
 {
     let Some(entry) = provides
         .iter()
-        .find(|p| p.name == name && p.badge == AUTH_BADGE && !p.grant)
+        .find(|p| p.name == name && !p.grant && provides::actuates(p.badge))
     else
     {
         return Err(ParseError::InvalidValue(
             0,
-            "shutdown_actuator must name one of the recipe's :auth provides entries",
+            "shutdown_actuator must name one of the recipe's provides entries granting a right",
         ));
     };
     if matches!(restart, RestartPolicy::Never)
@@ -1015,6 +1016,8 @@ impl core::fmt::Display for ParseError
 #[cfg(test)]
 mod tests
 {
+    use ipc::badge::{Badge, Kind, Rights};
+
     use super::*;
     use crate::build_blob;
 
@@ -1153,7 +1156,7 @@ sched_max = 12\n";
         let contents = format!(
             "binary = /system/services/x\nrestart = on_failure\ncritical = no\nnamespace = none\n{extra}"
         );
-        parse("x", &contents)
+        parse("stopsrc", &contents)
     }
 
     #[test]
@@ -1221,7 +1224,7 @@ sched_max = 12\n";
             "entropy_authority = yes\n",
             "pmu_authority = yes\n",
             "reserve = yes\n",
-            "provides = p:auth\nshutdown_actuator = p\n",
+            "provides = p:client+shutdown\nshutdown_actuator = p\n",
         ]
         {
             let contents = format!(
@@ -1236,7 +1239,10 @@ sched_max = 12\n";
                 }
             );
             assert!(
-                matches!(parse("x", &contents), Err(ParseError::InvalidValue(0, _))),
+                matches!(
+                    parse("pwrmgr", &contents),
+                    Err(ParseError::InvalidValue(0, _))
+                ),
                 "{extra:?}"
             );
         }
@@ -1259,7 +1265,7 @@ sched_max = 12\n";
     #[test]
     fn a_stop_source_names_the_program_class_once()
     {
-        let def = supervised_with("provides = s.ctl:deny\nstop_source = program\n")
+        let def = supervised_with("provides = s.ctl:client\nstop_source = program\n")
             .expect("a program source");
         assert_eq!(def.stop_source, Some(StopClass::Program));
         assert_eq!(parse_with("").expect("default").stop_source, None);
@@ -1267,7 +1273,7 @@ sched_max = 12\n";
         {
             assert!(
                 matches!(
-                    supervised_with(&format!("provides = s.ctl:deny\nstop_source = {bad}\n")),
+                    supervised_with(&format!("provides = s.ctl:client\nstop_source = {bad}\n")),
                     Err(ParseError::InvalidValue(_, _))
                 ),
                 "{bad:?}"
@@ -1275,31 +1281,44 @@ sched_max = 12\n";
         }
         assert!(matches!(
             supervised_with(
-                "provides = s.ctl:deny\nstop_source = program\nstop_source = program\n"
+                "provides = s.ctl:client\nstop_source = program\nstop_source = program\n"
             ),
             Err(ParseError::DuplicateKey(_, "stop_source"))
         ));
     }
 
-    // Defect guarded: a `:grant` entry published without the verb bit
+    // Defect guarded: a `:grant` entry published without its right
     // (reachable through QUERY_ENDPOINT with GRANT), or GRANT leaking onto
-    // the `:auth` and `:deny` entries beside it.
+    // the entries beside it.
     #[test]
-    fn a_grant_entry_carries_the_auth_badge_and_alone_takes_grant()
+    fn a_grant_entry_carries_its_rights_and_alone_takes_grant()
     {
-        let def = parse_with("provides = s.op:grant s.ctl:auth s.pub:deny s.raw\n")
-            .expect("every suffix");
+        let mut contents = String::from(BASE);
+        contents.push_str(
+            "provides = s.op:client+operator:grant s.ctl:client+operator s.pub:client s.raw\n",
+        );
+        let def = parse("sessiond", &contents).expect("every form");
         let got: Vec<(&str, u64, bool)> = def
             .provides
             .iter()
             .map(|p| (p.name.as_str(), p.badge, p.grant))
             .collect();
+        let operator = Badge::new(
+            Kind::CLIENT,
+            ipc::sessiond_labels::OPERATOR_AUTHORITY,
+            provides::PROVIDED_IDENTITY,
+        )
+        .unwrap()
+        .raw();
+        let client = Badge::new(Kind::CLIENT, Rights::NONE, provides::PROVIDED_IDENTITY)
+            .unwrap()
+            .raw();
         assert_eq!(
             got,
             [
-                ("s.op", AUTH_BADGE, true),
-                ("s.ctl", AUTH_BADGE, false),
-                ("s.pub", provides::DENY_BADGE, false),
+                ("s.op", operator, true),
+                ("s.ctl", operator, false),
+                ("s.pub", client, false),
                 ("s.raw", 0, false),
             ]
         );
@@ -1322,7 +1341,12 @@ sched_max = 12\n";
             )
         };
         let def = parse("stopsrc", &recipe("stopsrc.ctl:client")).expect("stopsrc's client kind");
-        assert_eq!(def.provides[0].badge, provides::DENY_BADGE);
+        assert_eq!(
+            def.provides[0].badge,
+            Badge::new(Kind::CLIENT, Rights::NONE, provides::PROVIDED_IDENTITY)
+                .unwrap()
+                .raw()
+        );
         for (provides, why) in [
             ("stopsrc.ctl:handle", provides::Refusal::UnknownKind),
             (
@@ -1357,8 +1381,9 @@ sched_max = 12\n";
             Err(ParseError::InvalidValue(0, _))
         ));
         // An unbadged entry, alone or beside badged ones: its holders could
-        // badge it with the stop bit.
-        for provides in ["s.ctl", "s.ctl:deny s.raw", "s.raw s.ctl:auth"]
+        // badge it with the stop kind. A public twin of a badged name is a
+        // `:client` entry, which is badged.
+        for provides in ["s.ctl", "s.ctl:client s.raw", "s.raw s.ctl:client"]
         {
             assert!(
                 matches!(
@@ -1369,20 +1394,22 @@ sched_max = 12\n";
             );
         }
         assert_eq!(
-            supervised_with("provides = s.ctl:auth s.pub:deny\nstop_source = program\n")
+            supervised_with("provides = s.ctl:client s.pub:client\nstop_source = program\n")
                 .expect("every entry badged")
                 .stop_source,
             Some(StopClass::Program)
         );
         assert_eq!(
-            supervised_with("provides = s.op:grant\nstop_source = program\n")
+            supervised_with("provides = s.op:client:grant\nstop_source = program\n")
                 .expect("a :grant entry is badged")
                 .stop_source,
             Some(StopClass::Program)
         );
         // restart = never: BASE is never restarted.
+        let mut never = String::from(BASE);
+        never.push_str("provides = s.ctl:client\nstop_source = program\n");
         assert!(matches!(
-            parse_with("provides = s.ctl:deny\nstop_source = program\n"),
+            parse("stopsrc", &never),
             Err(ParseError::InvalidValue(0, _))
         ));
     }
@@ -1391,7 +1418,7 @@ sched_max = 12\n";
     fn a_stop_source_holds_a_core_role_so_oom_stop_is_refused()
     {
         assert!(matches!(
-            supervised_with("provides = s.ctl:deny\nstop_source = program\noom_stop = yes\n"),
+            supervised_with("provides = s.ctl:client\nstop_source = program\noom_stop = yes\n"),
             Err(ParseError::InvalidValue(0, _))
         ));
     }
@@ -1522,47 +1549,66 @@ sched_max = 12\n";
         )
     }
 
-    // Defect guarded: an actuator carrying the badge of a `:deny` entry that
-    // shares its name, which svcmgr would stamp on the SEND it calls through.
-    #[test]
-    fn a_shutdown_actuator_takes_the_auth_badge_of_a_name_also_denied()
+    /// The badge of a pwrmgr entry `<name>:client+shutdown`.
+    fn shutdown_badge() -> u64
     {
-        let def = parse("x", &actuator_recipe("x.off:deny x.off:auth", "x.off"))
-            .expect("actuator recipe");
+        Badge::new(
+            Kind::CLIENT,
+            ipc::pwrmgr_labels::SHUTDOWN_AUTHORITY,
+            provides::PROVIDED_IDENTITY,
+        )
+        .unwrap()
+        .raw()
+    }
+
+    // Defect guarded: an actuator carrying the badge of a right-less entry
+    // that shares its name, which svcmgr would stamp on the SEND it calls
+    // through.
+    #[test]
+    fn a_shutdown_actuator_takes_the_right_of_a_name_also_denied()
+    {
+        let def = parse(
+            "pwrmgr",
+            &actuator_recipe("x.off:client x.off:client+shutdown", "x.off"),
+        )
+        .expect("actuator recipe");
         assert_eq!(
             def.shutdown_actuator.expect("declared actuator").badge,
-            AUTH_BADGE
+            shutdown_badge()
         );
     }
 
     #[test]
-    fn a_shutdown_actuator_names_its_own_auth_provided_name()
+    fn a_shutdown_actuator_names_its_own_provided_name_granting_a_right()
     {
-        let def = parse("x", &actuator_recipe("x.off:auth x.deny:deny", "x.off"))
-            .expect("actuator recipe");
+        let def = parse(
+            "pwrmgr",
+            &actuator_recipe("x.off:client+shutdown x.deny:client", "x.off"),
+        )
+        .expect("actuator recipe");
         let actuator = def.shutdown_actuator.expect("declared actuator");
         assert_eq!(
             (actuator.name.as_str(), actuator.badge),
-            ("x.off", AUTH_BADGE)
+            ("x.off", shutdown_badge())
         );
         assert!(parse_with("").expect("no key").shutdown_actuator.is_none());
     }
 
     // Defect guarded: an actuator name svcmgr cannot call with authority
-    // (another service's name, or a provided name without the verb bit),
-    // which would surface only when a critical service dies.
+    // (another service's name, or a provided name without a right), which
+    // would surface only when a critical service dies.
     #[test]
     fn a_shutdown_actuator_name_without_authority_from_the_recipe_is_rejected()
     {
         for (provides, name) in [
-            ("x.off:auth", "y.off"),
-            ("x.off:deny x.on:auth", "x.off"),
+            ("x.off:client+shutdown", "y.off"),
+            ("x.off:client x.on:client+shutdown", "x.off"),
             ("x.off", "x.off"),
-            ("x.off:grant", "x.off"),
+            ("x.off:client+shutdown:grant", "x.off"),
         ]
         {
             assert!(matches!(
-                parse("x", &actuator_recipe(provides, name)),
+                parse("pwrmgr", &actuator_recipe(provides, name)),
                 Err(ParseError::InvalidValue(0, why)) if why.starts_with("shutdown_actuator must name")
             ));
         }
@@ -1573,9 +1619,10 @@ sched_max = 12\n";
     #[test]
     fn a_shutdown_actuator_must_be_supervised()
     {
-        let recipe = actuator_recipe("x.off:auth", "x.off").replace("on_failure", "never");
+        let recipe =
+            actuator_recipe("x.off:client+shutdown", "x.off").replace("on_failure", "never");
         assert!(matches!(
-            parse("x", &recipe),
+            parse("pwrmgr", &recipe),
             Err(ParseError::InvalidValue(0, why)) if why.starts_with("shutdown_actuator needs")
         ));
     }
@@ -1585,14 +1632,17 @@ sched_max = 12\n";
     {
         let twice = format!(
             "{}shutdown_actuator = x.off\n",
-            actuator_recipe("x.off:auth", "x.off")
+            actuator_recipe("x.off:client+shutdown", "x.off")
         );
         assert!(matches!(
-            parse("x", &twice),
+            parse("pwrmgr", &twice),
             Err(ParseError::DuplicateKey(_, "shutdown_actuator"))
         ));
         assert!(matches!(
-            parse("x", &actuator_recipe("x.off:auth x.on:auth", "x.off x.on")),
+            parse(
+                "pwrmgr",
+                &actuator_recipe("x.off:client+shutdown x.on:client+shutdown", "x.off x.on")
+            ),
             Err(ParseError::InvalidValue(6, _))
         ));
     }

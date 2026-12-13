@@ -8,7 +8,7 @@
 /// Request handled (never observed for SHUTDOWN / REBOOT, whose
 /// success path does not return).
 pub const SUCCESS: u64 = 0;
-/// Caller's badge lacks the verb bit required by the handler
+/// Caller's badge lacks the right required by the handler
 /// ([`pwrmgr_labels::SHUTDOWN_AUTHORITY`] for SHUTDOWN / REBOOT).
 pub const UNAUTHORIZED: u64 = 1;
 /// An authorised SHUTDOWN / REBOOT could not be carried out: pwrmgr has

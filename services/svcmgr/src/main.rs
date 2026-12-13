@@ -372,12 +372,14 @@ fn publish_well_known(registry: &mut registry::Registry, caps: &service::SvcmgrC
     // devmgr.registry / devmgr.shutdown / devmgr.bind / devmgr.acpi — badged SENDs minted
     // from the endowed badge-0 `SEND|GRANT` source. The badge bits ride
     // through `registry_lookup_derived`'s plain `cap_derive` to consumers.
-    // Each carries verb-bit authority, so each is seed-only: `QUERY_ENDPOINT`
-    // refuses it, and only the recipes that seed the name hold its bits.
+    // Each is a client badge carrying registry rights
+    // (`ipc::devmgr_labels::authority_badge`), so each is seed-only:
+    // `QUERY_ENDPOINT` refuses it, and only the recipes that seed the name
+    // hold its rights.
     // `devmgr.bind` keeps `GRANT` for its seeds (`SeedOnlyGrant`), since
     // `BIND_DRIVERS` moves a directory cap to devmgr.
     let query = ipc::devmgr_labels::REGISTRY_QUERY_AUTHORITY;
-    for (name, badge, visibility) in [
+    for (name, rights, visibility) in [
         (
             ipc::published_names::DEVMGR_REGISTRY,
             query,
@@ -385,17 +387,17 @@ fn publish_well_known(registry: &mut registry::Registry, caps: &service::SvcmgrC
         ),
         (
             ipc::published_names::DEVMGR_SHUTDOWN,
-            query | ipc::devmgr_labels::SHUTDOWN_DEVICE_AUTHORITY,
+            query.union(ipc::devmgr_labels::SHUTDOWN_DEVICE_AUTHORITY),
             Visibility::SeedOnly,
         ),
         (
             ipc::published_names::DEVMGR_BIND,
-            query | ipc::devmgr_labels::BIND_AUTHORITY,
+            query.union(ipc::devmgr_labels::BIND_AUTHORITY),
             Visibility::SeedOnlyGrant,
         ),
         (
             ipc::published_names::DEVMGR_ACPI,
-            query | ipc::devmgr_labels::ACPI_AUTHORITY,
+            query.union(ipc::devmgr_labels::ACPI_AUTHORITY),
             Visibility::SeedOnly,
         ),
     ]
@@ -405,7 +407,7 @@ fn publish_well_known(registry: &mut registry::Registry, caps: &service::SvcmgrC
             caps.devmgr_registry,
             "devmgr-registry",
             name,
-            badge,
+            ipc::devmgr_labels::authority_badge(rights),
             visibility,
         );
     }
@@ -675,7 +677,7 @@ impl drivers_dir::Calls for DriversDirCalls<'_>
         let Ok(bind_ep) = syscall::cap_derive_badge(
             self.devmgr_registry,
             syscall::RIGHTS_EP_SEND_GRANT,
-            ipc::devmgr_labels::DRIVERS_DIR_AUTHORITY,
+            ipc::devmgr_labels::authority_badge(ipc::devmgr_labels::DRIVERS_DIR_AUTHORITY),
         )
         else
         {
@@ -1957,11 +1959,11 @@ pub(crate) fn substrate_alive(state: &SvcmgrState) -> bool
 }
 
 /// Ask the shutdown actuator to power the system off: derive a SEND stamped
-/// with the badge of the `:auth` provided name its recipe declares
+/// with the badge of the provides entry its recipe's `shutdown_actuator` names
 /// (`shutdown_actuator = <name>`) from the actuator's own service endpoint,
 /// and call `pwrmgr_labels::SHUTDOWN`, the actuator's request label, with
-/// `SHUTDOWN_AFTER_FAILURE`, through it. The registry is not consulted: its entry for the name may be another
-/// publisher's. Called from [`route_death`] when a `system_critical` service
+/// `SHUTDOWN_AFTER_FAILURE`, through it. The registry is not consulted: its entry for the name may
+/// be another publisher's. Called from [`route_death`] when a `system_critical` service
 /// dies unrecoverably.
 ///
 /// An actuator whose entry is active but whose current instance the kernel

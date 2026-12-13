@@ -14,7 +14,7 @@ virtio/rng/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    ├── lib.rs                 # READ_AUTHORITY verb-bit gate, read length arithmetic (host-tested)
+    ├── lib.rs                 # READ_AUTHORITY right gate, read length arithmetic (host-tested)
     └── main.rs                # Driver entry, PCI bring-up, requestq, IPC service loop
 ```
 
@@ -33,7 +33,7 @@ bootstrap-essential, so it loads lazily through devmgr's `SET_DRIVERS_DIR` subtr
 [docs/device-management.md](../../../../docs/device-management.md)). The driver reports
 `DRIVER_READY` on its devmgr query endpoint once its device is set up, immediately before its
 service loop, and devmgr serves its endpoint only after that report. Devmgr owns the service
-endpoint and mints clients a SEND badged with the `hwrng` class file's verb bits
+endpoint and mints clients a SEND badged with the `hwrng` class file's rights
 (`rootfs/system/config/devmgr/classes/hwrng.class`: `hwrng_protocol::READ_AUTHORITY`) via
 `devmgr_labels::QUERY_DEVICE` on the `devmgr.class.hwrng` class SEND (see [devmgr
 Responsibilities](../../../devmgr/docs/responsibilities.md#responsibilities)).
@@ -42,7 +42,7 @@ Responsibilities](../../../devmgr/docs/responsibilities.md#responsibilities)).
 
 ## Messages
 
-Synchronous call/reply (`SYS_IPC_CALL`). The label, its reply codec, the verb bit and the error
+Synchronous call/reply (`SYS_IPC_CALL`). The label, its reply codec, the right and the error
 codes live in [`shared/hwrng-protocol`](../../../../shared/hwrng-protocol/README.md), which
 specifies the wire shape. No label takes a cap: the driver deletes every cap a request carries
 before it replies.
@@ -96,7 +96,7 @@ device that refuses either leaves the driver with no interrupt. The read's wait 
 
 | Document | Content |
 |---|---|
-| [shared/hwrng-protocol/README.md](../../../../shared/hwrng-protocol/README.md) | The `hwrng` class protocol: `READ`, its reply, the verb bit |
+| [shared/hwrng-protocol/README.md](../../../../shared/hwrng-protocol/README.md) | The `hwrng` class protocol: `READ`, its reply, the right |
 | [services/drivers/docs/driver-model.md](../../docs/driver-model.md) | Driver lifecycle and capability delegation |
 | [services/drivers/docs/virtio-architecture.md](../../docs/virtio-architecture.md) | VirtIO transport abstraction, the VirtIO drivers and their classes |
 | [docs/driver-binding.md](../../../../docs/driver-binding.md) | Driver declarations and device classes |

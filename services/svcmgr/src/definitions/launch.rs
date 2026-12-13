@@ -312,8 +312,9 @@ pub(crate) fn mint_logd_boot_caps(
 /// resolve them. Each name's SEND is stamped with its
 /// [`ProvidedName::badge`] (`cap_derive_badge` when non-zero, plain
 /// `cap_derive` for a bare entry); the badge rides through to a
-/// consumer unchanged. A name whose badge carries a verb bit is published
-/// seed-only, so `QUERY_ENDPOINT` refuses it; a `:grant` name
+/// consumer unchanged. A name whose badge carries a kind or a right
+/// (`svcmgr_defs::provides::badge_is_authority`) is published seed-only, so
+/// `QUERY_ENDPOINT` refuses it; a name whose entry ends `:grant`
 /// ([`ProvidedName::grant`]) is published `SEND|GRANT` and
 /// [`Visibility::SeedOnlyGrant`], so its seeds can move caps to the provider. The endpoint persists on
 /// the `ServiceEntry`, so the SENDs stay valid across restarts. No-op for
@@ -356,7 +357,7 @@ fn publish_provided(
             );
             continue;
         };
-        // An entry whose badge has a kind or a right (`:auth`, a kind entry
+        // An entry whose badge has a kind or a right (a kind entry
         // with rights), or which carries `GRANT`, is authority; only the
         // recipes seeding it may hold it.
         let visibility = if p.grant

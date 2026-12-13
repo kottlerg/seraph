@@ -16,6 +16,13 @@
 //! planned but unimplemented (see the driver `README.md`); they are not
 //! on the wire.
 
+// Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
+// defines functions, imports the prelude the crate root imports.
+#[cfg(feature = "rustc-dep-of-std")]
+use core::prelude::rust_2024::*;
+
+use crate::badge::{Badge, Kind, Rights};
+
 /// Write bytes to the framebuffer (text rendered through the
 /// embedded 9×20 bitmap font).
 ///
@@ -56,10 +63,61 @@ pub const FB_WRITE_BYTES: u64 = 1;
 /// - Bits 16-31: payload byte length (`6`).
 pub const FB_SET_ATTRS: u64 = 2;
 
-/// Authority bit in the framebuffer-service-endpoint badge's high
-/// u64 bit. Set on caps devmgr mints in response to
-/// [`devmgr_labels::QUERY_DEVICE`] on the `framebuffer` class. It gates
-/// [`FB_WRITE_BYTES`] and [`FB_SET_ATTRS`]: the driver answers either
-/// label with [`super::fb_errors::UNAUTHORIZED`] when the caller's
-/// badge lacks it. A verb ("may write"), not an identity.
-pub const WRITE_AUTHORITY: u64 = 1u64 << 63;
+/// Right of a client badge on a framebuffer driver's service endpoint, right
+/// 0 of kind 0 (docs/capability-model.md § Kind and rights pattern). devmgr
+/// mints it on the SEND a [`devmgr_labels::QUERY_DEVICE`] on the
+/// `framebuffer` class returns, as the class file grants. It gates
+/// [`FB_WRITE_BYTES`] and [`FB_SET_ATTRS`]: the driver answers either label
+/// with [`super::fb_errors::UNAUTHORIZED`] when the caller's badge lacks it.
+pub const WRITE_AUTHORITY: Rights = Rights::bit::<0>();
+
+/// Every right a client badge on a framebuffer driver's endpoint may carry:
+/// [`WRITE_AUTHORITY`].
+pub const CLIENT_RIGHTS: Rights = WRITE_AUTHORITY;
+
+/// Whether a framebuffer driver serves the label whose ID (bits 0-15) is
+/// `label` on `badge`: [`FB_WRITE_BYTES`] and [`FB_SET_ATTRS`] on a client
+/// badge carrying [`WRITE_AUTHORITY`]; no other label.
+#[must_use]
+pub const fn served_on(label: u64, badge: u64) -> bool
+{
+    let badge = Badge::from_raw(badge);
+    match label
+    {
+        FB_WRITE_BYTES | FB_SET_ATTRS => badge.grants(Kind::CLIENT, WRITE_AUTHORITY),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    // Defect caught: a gate that serves a label on a badge without its right,
+    // on another kind or on the un-badged 0, or refuses one its right admits,
+    // or serves a label the endpoint does not define.
+    #[test]
+    fn the_gate_serves_each_label_on_its_kind_and_right()
+    {
+        let holder = Badge::new(Kind::CLIENT, WRITE_AUTHORITY, 1).unwrap().raw();
+        let other_kind = Badge::new(Kind::new::<1>(), Rights::first::<12>(), 1)
+            .unwrap()
+            .raw();
+        let without = Badge::new(
+            Kind::CLIENT,
+            Rights::from_raw(Rights::first::<12>().raw() & !WRITE_AUTHORITY.raw()).unwrap(),
+            1,
+        )
+        .unwrap()
+        .raw();
+        for label in 0..=0x40
+        {
+            let gated = label == FB_WRITE_BYTES || label == FB_SET_ATTRS;
+            assert_eq!(served_on(label, holder), gated, "label {label}");
+            assert!(!served_on(label, other_kind), "label {label}");
+            assert!(!served_on(label, without), "label {label}");
+            assert!(!served_on(label, 0), "label {label}");
+        }
+    }
+}

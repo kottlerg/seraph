@@ -556,13 +556,17 @@ pub struct EfiFileProtocol
         attributes: u64,
     ) -> EfiStatus,
     pub close: unsafe extern "efiapi" fn(this: *mut Self) -> EfiStatus,
-    pub delete: usize,
+    pub delete: unsafe extern "efiapi" fn(this: *mut Self) -> EfiStatus,
     pub read: unsafe extern "efiapi" fn(
         this: *mut Self,
         buffer_size: *mut usize,
         buffer: *mut core::ffi::c_void,
     ) -> EfiStatus,
-    pub write: usize,
+    pub write: unsafe extern "efiapi" fn(
+        this: *mut Self,
+        buffer_size: *mut usize,
+        buffer: *const core::ffi::c_void,
+    ) -> EfiStatus,
     pub get_position: usize,
     pub set_position: unsafe extern "efiapi" fn(this: *mut Self, position: u64) -> EfiStatus,
     pub get_info: unsafe extern "efiapi" fn(
@@ -572,7 +576,7 @@ pub struct EfiFileProtocol
         buffer: *mut core::ffi::c_void,
     ) -> EfiStatus,
     pub set_info: usize,
-    pub flush: usize,
+    pub flush: unsafe extern "efiapi" fn(this: *mut Self) -> EfiStatus,
 }
 
 /// `EFI_FILE_INFO` — metadata returned by `EFI_FILE_PROTOCOL->GetInfo`.
@@ -655,6 +659,16 @@ const LOCATE_BY_PROTOCOL: u32 = 2;
 
 /// Read-only file open mode.
 const EFI_FILE_MODE_READ: u64 = 0x0000_0000_0000_0001;
+
+/// Write open mode, given with [`EFI_FILE_MODE_READ`].
+const EFI_FILE_MODE_WRITE: u64 = 0x0000_0000_0000_0002;
+
+/// Create open mode, given with read and write: the file is created when
+/// absent.
+const EFI_FILE_MODE_CREATE: u64 = 0x8000_0000_0000_0000;
+
+/// The attribute of a directory, for an open that creates one.
+const EFI_FILE_DIRECTORY: u64 = 0x0000_0000_0000_0010;
 
 // ── Safe wrappers ─────────────────────────────────────────────────────────────
 
@@ -896,11 +910,16 @@ pub unsafe fn open_file(
     Ok(file)
 }
 
-/// Byte length of [`FileInfoBuf`]: an `EfiFileInfo` plus room for a short
-/// UTF-16 file name. Provably sufficient: [`file_size`] queries only the
-/// bootloader's own fixed ESP files (`kernel`, `bootstrap.bundle`), far below
-/// 128 UTF-16 units, and a longer name fails the call rather than truncating.
-const FILE_INFO_BUF_LEN: usize = core::mem::size_of::<EfiFileInfo>() + 256;
+/// The longest name, in UTF-16 units with its NUL, of a file [`file_size`]
+/// sizes: a key file's, the 128 hex digits of a pin
+/// (`crate::enrolment::key_path`). The bootloader's other files (`kernel`,
+/// `bootstrap.bundle`, `trust-request`) have shorter names.
+const LONGEST_FILE_NAME_UNITS: usize = 2 * objsig::enrol::PIN_LEN + 1;
+
+/// Byte length of [`FileInfoBuf`]: an `EfiFileInfo` and the longest name
+/// [`file_size`] is asked about ([`LONGEST_FILE_NAME_UNITS`]). A longer
+/// name fails the call rather than truncating.
+const FILE_INFO_BUF_LEN: usize = core::mem::size_of::<EfiFileInfo>() + 2 * LONGEST_FILE_NAME_UNITS;
 
 /// Receive buffer for `GetInfo(EFI_FILE_INFO_ID)`, aligned so its filled
 /// `EfiFileInfo` prefix can be read in place through an aligned pointer.
@@ -940,7 +959,7 @@ pub unsafe fn file_size(file: *mut EfiFileProtocol) -> Result<u64, BootError>
         return Err(BootError::UefiError(status));
     }
 
-    // Stack-allocate a buffer large enough for EfiFileInfo plus a short name.
+    // Stack-allocate a buffer large enough for EfiFileInfo and the longest name.
     let mut buf = FileInfoBuf([0u8; FILE_INFO_BUF_LEN]);
     let mut buf_size = FILE_INFO_BUF_LEN;
     // SAFETY: `file` is a valid file protocol (caller contract), so the `get_info` entry is
@@ -2111,6 +2130,269 @@ impl VariableServices for FirmwareVariables
     }
 }
 
+/// What reading a small file whole found ([`EspFiles::read`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileRead
+{
+    /// The file filled the buffer, exactly.
+    Read,
+    /// No such file.
+    Missing,
+    /// The file holds this many bytes, not the buffer's length.
+    Length(u64),
+    /// A firmware call failed with this status.
+    Failed(EfiStatus),
+}
+
+/// Files on the ESP as the bootloader writes them, before
+/// `ExitBootServices` alone: the firmware's ([`FirmwareFiles`]), or a host
+/// test's.
+pub trait EspFiles
+{
+    /// Read the file `path` (NUL-terminated UTF-16, from the ESP's root)
+    /// whole into `buffer`, which it must fill exactly.
+    fn read(&mut self, path: &[u16], buffer: &mut [u8]) -> FileRead;
+
+    /// Write `data` as the whole of the file `path` in the directory `dir`
+    /// (both NUL-terminated UTF-16, from the ESP's root), creating `dir`
+    /// when it is absent and replacing a file `path` names.
+    ///
+    /// # Errors
+    /// The status of the call that failed.
+    fn write(&mut self, dir: &[u16], path: &[u16], data: &[u8]) -> Result<(), EfiStatus>;
+}
+
+/// The ESP's files, reached through its root directory before
+/// `ExitBootServices`.
+pub struct FirmwareFiles
+{
+    root: *mut EfiFileProtocol,
+}
+
+impl FirmwareFiles
+{
+    /// The files under the ESP root directory `root`.
+    ///
+    /// # Safety
+    /// `root` must be a valid `EFI_FILE_PROTOCOL` handle of the ESP's root
+    /// directory, and boot services must not exit while the value lives.
+    pub const unsafe fn new(root: *mut EfiFileProtocol) -> Self
+    {
+        Self { root }
+    }
+}
+
+impl EspFiles for FirmwareFiles
+{
+    fn read(&mut self, path: &[u16], buffer: &mut [u8]) -> FileRead
+    {
+        // SAFETY: self.root is valid and boot services have not exited (the
+        // contract of FirmwareFiles::new).
+        unsafe { read_whole(self.root, path, buffer) }
+    }
+
+    fn write(&mut self, dir: &[u16], path: &[u16], data: &[u8]) -> Result<(), EfiStatus>
+    {
+        // SAFETY: as for read.
+        unsafe { write_whole(self.root, dir, path, data) }
+    }
+}
+
+/// Open `path` (NUL-terminated UTF-16) under `root` with `mode` and, for
+/// an open that creates, `attributes`.
+///
+/// # Errors
+/// `EFI_INVALID_PARAMETER` for a path with no NUL; the status of a failed
+/// `Open`.
+///
+/// # Safety
+/// `root` must be a valid `EFI_FILE_PROTOCOL` directory handle, before
+/// `ExitBootServices`.
+unsafe fn open_with(
+    root: *mut EfiFileProtocol,
+    path: &[u16],
+    mode: u64,
+    attributes: u64,
+) -> Result<*mut EfiFileProtocol, EfiStatus>
+{
+    if path.last() != Some(&0)
+    {
+        return Err(EFI_INVALID_PARAMETER);
+    }
+    let mut file: *mut EfiFileProtocol = core::ptr::null_mut();
+    // SAFETY: `root` is a valid file protocol (caller contract), so the
+    // `open` entry is readable.
+    let open_fn = unsafe { (*root).open };
+    // SAFETY: root is valid; path is NUL-terminated UTF-16, checked above.
+    let status = unsafe {
+        open_fn(
+            root,
+            core::ptr::addr_of_mut!(file),
+            path.as_ptr(),
+            mode,
+            attributes,
+        )
+    };
+    if status != EFI_SUCCESS || file.is_null()
+    {
+        return Err(
+            if status == EFI_SUCCESS
+            {
+                EFI_NOT_FOUND
+            }
+            else
+            {
+                status
+            },
+        );
+    }
+    Ok(file)
+}
+
+/// Close the open `file`.
+///
+/// # Safety
+/// `file` must be an open handle, not used again.
+unsafe fn close(file: *mut EfiFileProtocol)
+{
+    // SAFETY: `file` is open (caller contract), so the `close` entry is
+    // readable.
+    let close_fn = unsafe { (*file).close };
+    // SAFETY: file is open, closed once.
+    unsafe {
+        close_fn(file);
+    }
+}
+
+/// [`EspFiles::read`] through the firmware.
+///
+/// # Safety
+/// As [`open_with`].
+unsafe fn read_whole(root: *mut EfiFileProtocol, path: &[u16], buffer: &mut [u8]) -> FileRead
+{
+    // SAFETY: caller contract.
+    let file = match unsafe { open_with(root, path, EFI_FILE_MODE_READ, 0) }
+    {
+        Ok(file) => file,
+        Err(EFI_NOT_FOUND) => return FileRead::Missing,
+        Err(status) => return FileRead::Failed(status),
+    };
+    // SAFETY: file is the open handle above.
+    let read = match unsafe { file_size(file) }
+    {
+        Err(BootError::UefiError(status)) => FileRead::Failed(status),
+        Err(_) => FileRead::Failed(EFI_INVALID_PARAMETER),
+        Ok(size) if u64::try_from(buffer.len()) != Ok(size) => FileRead::Length(size),
+        Ok(_) =>
+        {
+            let mut size = buffer.len();
+            // SAFETY: `file` is open, so the `read` entry is readable.
+            let read_fn = unsafe { (*file).read };
+            // SAFETY: file is open at position 0; buffer is writable for
+            // `size` bytes.
+            let status = unsafe {
+                read_fn(
+                    file,
+                    core::ptr::addr_of_mut!(size),
+                    buffer.as_mut_ptr().cast::<core::ffi::c_void>(),
+                )
+            };
+            if status != EFI_SUCCESS
+            {
+                FileRead::Failed(status)
+            }
+            else if size == buffer.len()
+            {
+                FileRead::Read
+            }
+            else
+            {
+                FileRead::Length(u64::try_from(size).unwrap_or(u64::MAX))
+            }
+        }
+    };
+    // SAFETY: file is the open handle above, not used again.
+    unsafe { close(file) };
+    read
+}
+
+/// `EFI_VOLUME_FULL`: the status of a write that wrote fewer bytes than
+/// asked.
+const EFI_VOLUME_FULL: EfiStatus = 0x8000_0000_0000_000B;
+
+/// [`EspFiles::write`] through the firmware: create `dir` when absent,
+/// delete the file `path` names, then create it, write `data` and flush.
+///
+/// # Safety
+/// As [`open_with`].
+unsafe fn write_whole(
+    root: *mut EfiFileProtocol,
+    dir: &[u16],
+    path: &[u16],
+    data: &[u8],
+) -> Result<(), EfiStatus>
+{
+    let create = EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE;
+    // SAFETY: caller contract.
+    let directory = unsafe { open_with(root, dir, create, EFI_FILE_DIRECTORY)? };
+    // SAFETY: directory is the open handle above, not used again.
+    unsafe { close(directory) };
+    // A file already there is deleted first, so the new one holds `data`
+    // alone whatever the old one held.
+    // SAFETY: caller contract.
+    if let Ok(old) = unsafe { open_with(root, path, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0) }
+    {
+        // SAFETY: `old` is open, so the `delete` entry is readable.
+        let delete_fn = unsafe { (*old).delete };
+        // SAFETY: old is open; Delete closes it whatever it returns, and
+        // returns EFI_WARN_DELETE_FAILURE when it left the file.
+        let status = unsafe { delete_fn(old) };
+        if status != EFI_SUCCESS
+        {
+            return Err(status);
+        }
+    }
+    // SAFETY: caller contract.
+    let file = unsafe { open_with(root, path, create, 0)? };
+    let mut size = data.len();
+    // SAFETY: `file` is open, so its `write` entry is readable.
+    let write_fn = unsafe { (*file).write };
+    // SAFETY: as above, for its `flush` entry.
+    let flush_fn = unsafe { (*file).flush };
+    // SAFETY: file is open at position 0; data is readable for `size`
+    // bytes.
+    let status = unsafe {
+        write_fn(
+            file,
+            core::ptr::addr_of_mut!(size),
+            data.as_ptr().cast::<core::ffi::c_void>(),
+        )
+    };
+    let status = if status == EFI_SUCCESS && size != data.len()
+    {
+        EFI_VOLUME_FULL
+    }
+    else if status == EFI_SUCCESS
+    {
+        // SAFETY: file is open.
+        unsafe { flush_fn(file) }
+    }
+    else
+    {
+        status
+    };
+    // SAFETY: file is the open handle above, not used again.
+    unsafe { close(file) };
+    if status == EFI_SUCCESS
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(status)
+    }
+}
+
 /// `EVT_TIMER`: an event a timer signals.
 const EVT_TIMER: u32 = 0x8000_0000;
 
@@ -2718,5 +3000,22 @@ mod tests
             (EFI_SUCCESS, u16::from(b'\r')),
         ];
         assert_eq!(read_fake(usize::MAX, &reads), LineRead::Line { len: 3 });
+    }
+
+    // Defect caught: an info buffer sized for short names, so sizing a key
+    // file, whose name is a pin's 128 hex digits, fails with
+    // `EFI_BUFFER_TOO_SMALL` and every pinned root is unusable on firmware.
+    #[test]
+    fn the_file_info_buffer_holds_a_key_files_name()
+    {
+        let path = crate::enrolment::key_path(&[0xab; objsig::enrol::PIN_LEN]);
+        let name = path
+            .rsplit(|&unit| unit == u16::from(b'\\'))
+            .next()
+            .unwrap();
+        assert_eq!(name.len(), 2 * objsig::enrol::PIN_LEN + 1);
+        assert!(
+            core::mem::size_of::<super::EfiFileInfo>() + 2 * name.len() <= super::FILE_INFO_BUF_LEN
+        );
     }
 }

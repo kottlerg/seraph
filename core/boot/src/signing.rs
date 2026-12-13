@@ -214,10 +214,11 @@ pub(crate) mod testing
                 certify: false,
             },
             local: true,
+            machine_local: false,
             label: "test root",
         };
         let mut out = vec![0u8; TrustStore::encoded_len(1, 0).unwrap()];
-        TrustStore::encode(1, &[spec], &[], &mut out).unwrap();
+        TrustStore::encode(1, objsig::BuiltinLock::NONE, &[spec], &[], &mut out).unwrap();
         out
     }
 

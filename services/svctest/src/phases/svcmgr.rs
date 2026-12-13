@@ -1107,6 +1107,7 @@ const PUBLIC_NAMES: &[&[u8]] = &[
     ipc::published_names::SVCMGR,
     ipc::published_names::PWRMGR_DENY,
     ipc::published_names::ACPID_DENY,
+    ipc::published_names::SESSIOND_DENY,
 ];
 
 /// `QUERY_ENDPOINT` through the per-process SEND refuses every seed-only

@@ -22,7 +22,7 @@ binary          = /system/services/crashd
 priority        = 20
 restart         = on_failure
 critical        = no
-provides        = crashd.core:grant
+provides        = crashd.core:client+live-core:grant
 seed            = logd.flush
 env             = CORE_DUMP=crashme CRASHD_OOM_STALL_MS=5000
 namespace       = subtree:/data/machine/crash:LOOKUP+READDIR+STAT+WRITE+MUTATE_DIR

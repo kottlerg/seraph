@@ -228,12 +228,13 @@ service executes as built, since procmgr verified it.
   `shared/ipc/fuzz/ipc/seeds/`: logd's decode of a `STREAM_RECORD` payload and of its query
   requests, a client's decode of logd's query replies, the snapshot object's header, entries, thread
   records and checkpoint section, svcmgr's name and stop-source codecs, memmgr's capture descriptors
-  and destination, a request's name block (`name_block`) and procmgr's create and `READ_VERIFIED`
-  names, logd's sink control and flush requests and a client's decode of their replies, memmgr's
-  grant reply and label classes, a stream label, vfsd's boot device record, a stop source's
-  candidates, procmgr's process and child list entries, a PCI function word, a `MINT_CLASS_SEND`
-  request's class name, an input event word, the reason a `QUERY_PROCESS` answer gives, the request
-  gate's decision on sessiond's table (`shared/ipc/src/gate.rs`), and the
+  and destination, a request's name block (`name_block`), procmgr's create name and its
+  `READ_VERIFIED` request and reply (`procmgr_labels::ReadVerifiedRequest::decode`,
+  `ReadVerifiedReply::decode`), logd's sink control and flush requests and a client's decode of
+  their replies, memmgr's grant reply and label classes, a stream label, vfsd's boot device record,
+  a stop source's candidates, procmgr's process and child list entries, a PCI function word, a
+  `MINT_CLASS_SEND` request's class name, an input event word, the reason a `QUERY_PROCESS` answer
+  gives, the request gate's decision on sessiond's table (`shared/ipc/src/gate.rs`), and the
   decoders inside the syscall wrappers: a creator's bootstrap round, its positional slots and a
   child's request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class
   and DMA calls (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and

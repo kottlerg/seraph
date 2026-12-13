@@ -27,25 +27,18 @@ pub(crate) const OPEN_DEPTH: u64 = 3;
 // A move of [`OPEN_PATH`] to another depth changes what the measurement
 // named `depth=3` measures, which its baseline would not show.
 const _: () = assert!(
-    components(OPEN_PATH) == OPEN_DEPTH,
+    components(OPEN_PATH.as_bytes()) == OPEN_DEPTH,
     "OPEN_PATH must have OPEN_DEPTH components"
 );
 
 /// The number of components of the absolute path `path`: its `/` separators.
-const fn components(path: &str) -> u64
+const fn components(path: &[u8]) -> u64
 {
-    let bytes = path.as_bytes();
-    let mut count = 0;
-    let mut i = 0;
-    while i < bytes.len()
+    match path
     {
-        if bytes[i] == b'/'
-        {
-            count += 1;
-        }
-        i += 1;
+        [] => 0,
+        [first, rest @ ..] => components(rest).saturating_add(if *first == b'/' { 1 } else { 0 }),
     }
-    count
 }
 
 /// Time `run.read_iters` opens of [`OPEN_PATH`], after [`WARMUP_ITERS`] untimed

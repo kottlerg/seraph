@@ -693,16 +693,18 @@ Discipline). A signing key may sign only what every link of its chain allows, a 
 three keys, a root, at most one intermediate and the signing key, each certificate's identifier
 prefix under its issuer's, and a revoked key id at any link refuses the record
 ([signing.md](signing.md) § Certificate Format, Chains). The machine's security floor is kept in
-firmware storage and raised, and the enrolled trust store changes only by a request signed in the
-enrolment role or confirmed at the console ([signing.md](signing.md) § Rollback Floor, § Trust
-Store). The boot runs under the stricter of the lock in the enrolled store and the built-in store's,
-read once the floor check has passed and before any trust request, and the variable's lock loosens
-only under the store's `lock_root` for one `machine_id` and `generation`; the enrolled store holds
-root pins, each key in a key file on the ESP used only when its SHA-512 equals the pin, so a deleted
-key file denies its root and blocks no signed revocation ([signing.md](signing.md) § Trust Store).
-The code is `shared/objsig` (the formats and the verifier), `shared/crypto` (the primitives),
-`core/boot/src/main.rs`, `core/boot/src/rollback.rs`, `core/boot/src/enrolment.rs`,
-`core/boot/src/secure_boot.rs` and `services/procmgr/src/image.rs`.
+firmware storage and raised, a bound on the running system only where the firmware confines that
+storage from it ([signing.md](signing.md) § Trust Store, The effective lock), and the enrolled
+trust store changes only by a request signed in the enrolment role or confirmed at the console
+([signing.md](signing.md) § Rollback Floor, § Trust Store). The boot runs under the stricter of the
+lock in the enrolled store and the built-in store's, read once the floor check has passed and before
+any trust request, and the variable's lock loosens only under the store's `lock_root` for one
+`machine_id` and `generation`; the enrolled store holds root pins, each key in a key file on the ESP
+used only when its SHA-512 equals the pin, so a deleted key file denies its root and blocks no
+signed revocation ([signing.md](signing.md) § Trust Store). The code is `shared/objsig` (the formats
+and the verifier), `shared/crypto` (the primitives), `core/boot/src/main.rs`,
+`core/boot/src/rollback.rs`, `core/boot/src/enrolment.rs`, `core/boot/src/secure_boot.rs` and
+`services/procmgr/src/image.rs`.
 
 Planned mitigations, each design intent in [signing.md](signing.md) until its Issue builds it:
 
@@ -763,16 +765,20 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
   yet ([#1073](https://github.com/kottlerg/seraph/issues/1073)).
 - An attacker at the firmware's shell who deletes the enrolled store drops its lock to the built-in
   one.
-- On riscv64 the machine's floor, the enrolled store and the variable's lock are no boundary against
-  the running system, nor, by inference and not measurement, are Secure Boot's keys, which share
-  their store: code that holds S-mode, or the variable store's flash aperture, which the bootloader
-  hands on and init receives with the other device windows, can lower or delete the floor, enrol
-  roots, delete revocations and loosen the lock for the boots after it, so a compromised kernel
-  suffices and so does a userspace holder of that aperture
-  ([#2351](https://github.com/kottlerg/seraph/issues/2351)). The bootloader logs at every boot that
-  the lock is not in force ([signing.md](signing.md) § Trust Store, The effective lock;
-  [boot-media.md](boot-media.md) § Firmware Variable Store). Measured on QEMU `virt` with the EDK2
-  the project runs; riscv64 hardware firmware and other EDK2 builds are unverified.
+- On riscv64, and on x86_64 under OVMF built without SMM (the firmware ordinary x86_64 launches
+  boot), the machine's floor, the enrolled store and the variable's lock are no boundary against the
+  running system, nor, by inference and not measurement, are Secure Boot's keys, which share their
+  store: code that holds the supervisor level, or the variable store's flash aperture, which the
+  bootloader hands on and init receives with the other device windows, can lower or delete the
+  floor, enrol roots, delete revocations and loosen the lock for the boots after it, so a
+  compromised kernel suffices and so does a userspace holder of that aperture
+  ([#2351](https://github.com/kottlerg/seraph/issues/2351)). The bootloader logs that the lock is
+  not in force at every boot on riscv64, and on x86_64 when the firmware installs no MM
+  communication protocol ([signing.md](signing.md) § Trust Store, The effective lock;
+  [boot-media.md](boot-media.md) § Firmware Variable Store). On x86_64 under OVMF built with SMM
+  the store's flash refuses a direct write from the running system and no aperture covers it.
+  Measured on QEMU with the EDK2 and OVMF builds the project runs; hardware firmware and other
+  builds are unverified, an x86_64 firmware with SMM included.
 - Planned with the machine scope ([#2147](https://github.com/kottlerg/seraph/issues/2147)): an
   older signed provisioning statement or set restored while the system is off is accepted: a set's
   `sequence` holds within one boot, and a statement's, kept in machine state

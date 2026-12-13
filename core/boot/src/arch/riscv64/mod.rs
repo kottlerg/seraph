@@ -68,13 +68,18 @@ pub const EXPECTED_ELF_MACHINE: u16 = EM_RISCV;
 /// store in flash the running system can write, so the running system can
 /// rewrite the lock, the enrolled store and the floor for the boots after it
 /// (docs/signing.md § Trust Store, The effective lock; docs/boot-media.md
-/// § Firmware Variable Store). Every boot logs it before it reads the floor or
-/// the lock, so a boot that either refuses logs it too.
-pub fn log_lock_reach()
+/// § Firmware Variable Store). Every boot logs it, whatever the firmware: no
+/// firmware interface tells the bootloader where the store lies. Called before
+/// the floor or the lock is read, so a boot that either refuses logs it too.
+///
+/// # Safety
+/// `_bs` points to the firmware's boot services, before `ExitBootServices`:
+/// the contract of the x86-64 hook, which queries them; this one does not.
+pub unsafe fn log_lock_reach(_bs: *mut EfiBootServices)
 {
     crate::bprintln!(
-        "[--------] boot: lock: not in force on riscv64: the running system can rewrite the \
-         firmware variable store"
+        "[--------] boot: lock: not in force: the running system can rewrite the firmware \
+         variable store"
     );
 }
 

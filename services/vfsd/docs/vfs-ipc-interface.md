@@ -140,9 +140,12 @@ the partition cap; see
 § Mount record) in `VfsdRootBackend`, and replies with a badged SEND on
 the new filesystem's namespace endpoint addressing its root. A mount
 on `/` once root is already mounted, on a path that is already a mount
-point, or on a path with a component the namespace protocol cannot name, is
-rejected (`TABLE_FULL`) before any partition is registered or driver
-spawned. Before the role lookup vfsd queries devmgr for the block devices
+point, at `/data` or at or below `/data/machine`, which stay on the root
+filesystem
+([`namespace-composition.md`](namespace-composition.md#kept-nodes)
+§ Kept nodes), or on a path with a component the namespace protocol cannot
+name, is rejected (`TABLE_FULL`) before any partition is registered or
+driver spawned. Before the role lookup vfsd queries devmgr for the block devices
 it served since vfsd's last query (from the first instance ordinal not yet
 queried) and holds them, so a partition the statement names resolves on
 the disk it binds it to whenever devmgr serves that disk, under the rules
@@ -203,7 +206,8 @@ if duplicate-priority partitions are detected, or if the disk was
 removed during the mount, `SPAWN_FAILED`, `IO_ERROR`, `TABLE_FULL` if
 the synthetic-root install fails: root already mounted, the path
 already a mount point (one restarting or whose removal is under way included), the
-role's partition already mounted at another path (likewise), a path
+path `/data` or at or below `/data/machine`, the role's partition already mounted at
+another path (likewise), a path
 component the namespace protocol's name rule rejects, the tree already
 holding `MAX_MOUNTS` (1023) mounts
 ([`namespace-composition.md`](namespace-composition.md#synthetic-root-state)),

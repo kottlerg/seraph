@@ -37,6 +37,7 @@ vfsd's heap. Each node carries:
 | `slot` | The node's mount, with its state (§ Mount record): none, mounted, restarting, or being removed |
 | `live` | Count of mounted and restarting mounts in the node's subtree, the node's own included, and one for each sealed node there; a node other than the root is *visible* exactly when it is non-zero |
 | `sealed` / `seals` | Whether the node is sealed, and the count of sealed nodes in its subtree, the node included (§ Sealed nodes) |
+| `kept` / `keeps` | Whether the node is kept on the root filesystem, and the count of kept nodes in its subtree, the node included (§ Kept nodes) |
 | `fallthrough_cap` | Badged SEND on the root mount's namespace endpoint addressing the directory at this node's path in the root filesystem; zero if no such fall-through is available |
 
 The synthetic root is `NodeId::ROOT` (pool index 0) and always
@@ -100,6 +101,21 @@ check this at boot. The root filesystem of the svctest image carries a
 decoy copy of the data partition's tree under `/data/owners`, and those
 phases check that no spelling of its path resolves while the data
 partition is unmounted or mounted again.
+
+### Kept nodes
+
+vfsd keeps `/data/machine` (`VfsdRootBackend::keep`) when it builds the
+tree, beside the seal, so machine state stays on the root filesystem
+([`docs/storage.md`](../../../docs/storage.md#gpt-role-guid-discovery)).
+No mount is installed on a kept node, below it, or on a node above it other
+than the root: `can_install` and `install` refuse the path, so a mount at
+`/data` or at or below `/data/machine` is refused (`TABLE_FULL`) before
+any partition is registered or driver spawned, whether a line of the
+storage statement or a runtime `MOUNT` asks for it. A kept node holds no
+mount and counts nothing in `live`: it is not visible on its own account,
+and its name falls through to the root filesystem's directory. The crate's
+host tests show the refusal, and svctest's unmount phases ask for each such
+mount at boot while the data partition is free to mount.
 
 ### Mount record
 
@@ -347,8 +363,9 @@ addressed node at the rights it asks for within its badge's
 
 2. **Fall-through.** If the path's first component matches no local
    child, `VfsdRootBackend::relay_refused` does not refuse it (§ Sealed
-   nodes), and the parent has a `fallthrough_cap`, vfsd's dispatcher (`try_forward_lookup_fallthrough`
-   in `services/vfsd/src/main.rs`) relays the request to the
+   nodes), and the parent has a `fallthrough_cap`, vfsd's dispatcher
+   (`try_forward_lookup_fallthrough` in `services/vfsd/src/main.rs`)
+   relays the request to the
    fall-through cap and replies with the upstream response, or with
    `IoError` when the call has not returned within `FALLTHROUGH_TIMEOUT_MS`
    (10 s). The request is relayed as an `NS_FORWARD` carrying the same

@@ -176,6 +176,18 @@ fn call(cap: u64, msg: &ipc::IpcMessage, what: &str) -> ipc::IpcMessage
 /// `SUCCESS`, and drop the namespace SEND the reply carries.
 pub(super) fn mount_data(caps: &Caps, path: &str)
 {
+    let label = mount_data_label(caps, path);
+    assert_eq!(
+        label,
+        ipc::vfsd_errors::SUCCESS,
+        "MOUNT of the data partition at {path} must succeed (got {label:#x})"
+    );
+}
+
+/// The reply label of a `MOUNT` of the data partition at `path` through
+/// `caps.vfsd_mount`, the namespace SEND a reply carries dropped.
+fn mount_data_label(caps: &Caps, path: &str) -> u64
+{
     let msg = ipc::IpcMessage::builder(ipc::vfsd_labels::MOUNT)
         .word(0, ROLE_DATA)
         .word(1, path.len() as u64)
@@ -189,12 +201,7 @@ pub(super) fn mount_data(caps: &Caps, path: &str)
     {
         let _ = syscall::cap_delete(cap);
     }
-    assert_eq!(
-        reply.label,
-        ipc::vfsd_errors::SUCCESS,
-        "MOUNT of the data partition at {path} must succeed (got {:#x})",
-        reply.label
-    );
+    reply.label
 }
 
 /// Force-unmount [`OWNERS`], asserting `SUCCESS`.
@@ -388,12 +395,14 @@ fn unmount_busy_then_forced_phase(caps: &Caps)
 /// resolves as a directory that lists nothing, [`DATA_DIR`] below it is not
 /// found, though the root filesystem carries a decoy copy of it, and none of
 /// [`DECOY_SPELLINGS`] resolves either, while `/data` still lists `machine`
-/// from the root filesystem beside `owners`. The data partition
-/// mounted over [`SHADOWED_DIR`], a directory the root filesystem has,
-/// shadows it while mounted, the tree around it still resolving, and the
-/// directory's own entries come back through the fall-through once it is
-/// unmounted. With the data partition named for [`OWNERS`] alone
-/// ([`data_named_for_data_path`]) the phase ends before that mount.
+/// from the root filesystem beside `owners`. A mount of the data partition,
+/// though it is free, is refused at `/data` and at and below [`MACHINE_DIR`]
+/// (`TABLE_FULL`), and [`MACHINE_DIR`] still resolves. Mounted over
+/// [`SHADOWED_DIR`], a directory the root filesystem has, the data partition
+/// shadows that directory while mounted, the tree around it still resolving,
+/// and the directory's own entries come back through the fall-through once it
+/// is unmounted. With the data partition named for [`OWNERS`] alone
+/// ([`data_named_for_data_path`]) the phase ends before those mounts.
 fn unmount_falls_through_phase(caps: &Caps)
 {
     let names = |dir: &str| -> Vec<String> {
@@ -436,6 +445,19 @@ fn unmount_falls_through_phase(caps: &Caps)
         );
         return;
     }
+    for path in ["/data", MACHINE_DIR, "/data/machine/log"]
+    {
+        let label = mount_data_label(caps, path);
+        assert_eq!(
+            label,
+            ipc::vfsd_errors::TABLE_FULL,
+            "MOUNT of the free data partition at {path} must reply TABLE_FULL (got {label:#x})"
+        );
+    }
+    assert!(
+        std::fs::metadata(MACHINE_DIR).is_ok_and(|m| m.is_dir()),
+        "{MACHINE_DIR} must resolve after the refused mounts"
+    );
     let svc = std::fs::read(SHADOWED_FILE).expect("read the shadowed file before the mount");
     mount_data(caps, SHADOWED_DIR);
     let shadowed_test = format!("{SHADOWED_DIR}/{DATA_FILE_RELATIVE}");

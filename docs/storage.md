@@ -154,7 +154,8 @@ label, or a filesystem UUID. The model is:
   boot, through procmgr's verified read, after the root self-mount and
   before the `/esp` and data auto-mounts. Each line names a role's
   partition by the disk it must be on and its unique partition GUID:
-  `data <mount path> <disk> <GUID>`, any number at distinct paths, and
+  `data <mount path> <disk> <GUID>`, any number at distinct paths other
+  than `/data` and `/data/machine` or a path below it, and
   `swap <disk> <GUID>`, at most one. The disk is `boot`, the boot disk
   wherever it is found, or `pci:SSSS:BB:DD.F`, the PCI location devmgr
   reports for a disk, which vfsd logs for each disk it holds after
@@ -196,6 +197,12 @@ label, or a filesystem UUID. The model is:
   spaces, an 8.3 alias). Owners' files are therefore on the data partition
   or nowhere, whatever the root partition holds at that path. The root
   partition holds `/data/machine`, the machine's state.
+- **Machine state never leaves the root partition.** vfsd refuses a mount
+  at `/data` and at or below `/data/machine`, whether a statement line or
+  a runtime `MOUNT` asks for it: a statement line there is logged and not
+  taken, never fatally, and the request is answered `TABLE_FULL`. No
+  mount hides `/data/machine` or moves what is below it to another
+  filesystem.
 - **The swap partition is never mounted.** It carries no filesystem: vfsd
   resolves it, by the statement's `swap` line or else on the boot disk by
   the arch-neutral `SERAPH_SWAP` type GUID, on each

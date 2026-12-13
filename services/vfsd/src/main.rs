@@ -441,7 +441,7 @@ fn main() -> !
         boot_module_cap: Mutex::new(boot_module_cap),
         namespace_ep,
         system_root_cap,
-        root_backend: Mutex::new(owners_sealed_tree()),
+        root_backend: Mutex::new(storage_layout_tree()),
         swap: Mutex::new(swap::SwapPartition::new()),
         boot_disk,
         statement: OnceLock::new(),
@@ -1558,7 +1558,8 @@ fn self_mount(rt: &VfsdRuntime, ipc_buf: *mut u64) -> bool
 /// the statement names at its path, and, unless the statement names one for
 /// [`OWNERS_PATH`], the boot disk's data partition there. Each auto-mount is
 /// best-effort ([`auto_mount_role`]); a skipped mount at [`OWNERS_PATH`]
-/// leaves its sealed node empty ([`owners_sealed_tree`]).
+/// leaves its sealed node empty, and a statement line at `/data` or at or
+/// below [`MACHINE_PATH`] is refused ([`storage_layout_tree`]).
 fn after_root_mount(rt: &VfsdRuntime, ipc_buf: *mut u64)
 {
     if rt.statement.get().is_none()
@@ -1591,18 +1592,30 @@ fn after_root_mount(rt: &VfsdRuntime, ipc_buf: *mut u64)
 /// `SERAPH_DATA` partition unless the storage statement names one for it.
 const OWNERS_PATH: &[u8] = b"/data/owners";
 
-/// vfsd's synthetic root with [`OWNERS_PATH`] sealed
-/// (`root_backend::VfsdRootBackend::seal`), before any mount: owners'
-/// storage is never served from the root filesystem, whether its mount was
-/// skipped at boot, is being removed or restarted, or was torn down
-/// (docs/storage.md § GPT Role-GUID Discovery). A tree that cannot hold the
-/// seal ends vfsd, which serves no root without it.
-fn owners_sealed_tree() -> VfsdRootBackend
+/// Where machine state lives on the root filesystem
+/// (docs/filesystem-layout.md § The machine's tree).
+const MACHINE_PATH: &[u8] = b"/data/machine";
+
+/// vfsd's synthetic root, before any mount, with [`OWNERS_PATH`] sealed
+/// (`root_backend::VfsdRootBackend::seal`) and [`MACHINE_PATH`] kept
+/// (`root_backend::VfsdRootBackend::keep`) (docs/storage.md § GPT Role-GUID
+/// Discovery). Owners' storage is never served from the root filesystem,
+/// whether its mount was skipped at boot, is being removed or restarted, or
+/// was torn down; and machine state is never moved off it, since no mount is
+/// installed at `/data` or at or below `/data/machine`, whether the storage
+/// statement or a runtime `MOUNT` asks for it. A tree that cannot hold the
+/// seal or the keep ends vfsd, which serves no root without them.
+fn storage_layout_tree() -> VfsdRootBackend
 {
     let mut tree = VfsdRootBackend::new();
     if !tree.seal(OWNERS_PATH)
     {
         std::os::seraph::log!(emergency: "FATAL: /data/owners not sealed");
+        ipc::setup_failure::exit();
+    }
+    if !tree.keep(MACHINE_PATH)
+    {
+        std::os::seraph::log!(emergency: "FATAL: /data/machine not kept");
         ipc::setup_failure::exit();
     }
     tree

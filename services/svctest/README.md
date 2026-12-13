@@ -1002,19 +1002,21 @@ phases hold `/data/owners/svctest/large.bin` open twice across an unforced and a
 unmounted, `/data/owners` is vfsd's empty synthetic directory: `/data/owners/svctest` is not
 found, though the root volume of the services image carries a decoy copy of it, no spelling of the
 file's path that the root volume's FAT driver would match (another case, a trailing dot) resolves,
-and `/data` lists `machine` beside `owners`. The phases then mount the data partition over
-`/system/config/svcmgr/tests`, the root filesystem's directory of svctest's own recipe, read
-`svctest/large.bin` there, and after unmounting it read `/system/config/svcmgr/tests/svctest.svc`
-through the fall-through again. The `vfsd_driver_death` phase holds `/data/owners/svctest/large.bin`
-open and kills the data mount's fs driver (found by its name `fatfs:/data/owners`) through a debug
-attach `RESTART_BURST` times; the first time a worker thread ends the driver with exit code 43 and
-its main thread then exits with 44 (`phases/thread_exits.rs`), and vfsd's line about the death must
-carry the reason of code 43, the process's, which procmgr's relay gives. Each time vfsd restarts the
-driver, a new `fatfs:/data/owners` is listed, the file reads again by its path and is never not
-found, and the open file is stale. One more kill finds the restart budget spent: vfsd tears the
-mount down, `/data/owners` is its empty synthetic directory again, with `/data/owners/svctest` not
-found and no decoy spelling resolving, and a fresh `MOUNT` at `/data/owners` succeeds on the same
-disk. They mount `/data/owners` again and set svctest's cwd to it before they end. The
+and `/data` lists `machine` beside `owners`. A `MOUNT` of the free data partition at `/data`,
+`/data/machine` and `/data/machine/log` is refused `TABLE_FULL`. The phases then mount the data
+partition over `/system/config/svcmgr/tests`, the root filesystem's directory of svctest's own
+recipe, read `svctest/large.bin` there, and after unmounting it read
+`/system/config/svcmgr/tests/svctest.svc` through the fall-through again. The `vfsd_driver_death`
+phase holds `/data/owners/svctest/large.bin` open and kills the data mount's fs driver (found by its
+name `fatfs:/data/owners`) through a debug attach `RESTART_BURST` times; the first time a worker
+thread ends the driver with exit code 43 and its main thread then exits with 44
+(`phases/thread_exits.rs`), and vfsd's line about the death must carry the reason of code 43, the
+process's, which procmgr's relay gives. Each time vfsd restarts the driver, a new
+`fatfs:/data/owners` is listed, the file reads again by its path and is never not found, and the
+open file is stale. One more kill finds the restart budget spent: vfsd tears the mount down,
+`/data/owners` is its empty synthetic directory again, with `/data/owners/svctest` not found and no
+decoy spelling resolving, and a fresh `MOUNT` at `/data/owners` succeeds on the same disk. They
+mount `/data/owners` again and set svctest's cwd to it before they end. The
 `vfsd_namespace_stray_caps` phase after them mounts the data partition over
 `/system/config/svcmgr/tests` in place of `/data/owners`, sends requests carrying caps through
 vfsd's synthetic `/system/config`, and mounts `/data/owners` again and sets the cwd to it before
@@ -1023,11 +1025,11 @@ which makes more fall-through lookups on the system root than vfsd's `CSpace` ha
 reply failing its transfer, and then requires vfsd to answer svctest's own fall-through lookup with
 a node cap. When a storage statement is staged (`mkdisk --split-data`, which names the data
 partition on the disk at the second disk's slot for `/data/owners`), the data role at any other
-path resolves on the boot disk, which carries none: the unmount phases mount nothing over
-`/system/config/svcmgr/tests`, the `vfsd_namespace_stray_caps` phase is skipped, and the
-mounted-partition phase expects `NO_MOUNT` where it otherwise expects `TABLE_FULL`. The sysroot
-placement of all of these is listed in
-[docs/testing.md § Sysroot layout](../../docs/testing.md#sysroot-layout).
+path resolves on the boot disk, which carries none: the unmount phases make neither the refused
+mounts nor the mount over `/system/config/svcmgr/tests`, the `vfsd_namespace_stray_caps` phase is
+skipped, and the mounted-partition phase expects `NO_MOUNT` where it otherwise expects `TABLE_FULL`.
+The sysroot placement of all of these is listed in [docs/testing.md § Sysroot
+layout](../../docs/testing.md#sysroot-layout).
 
 ---
 

@@ -44,6 +44,11 @@
 //! ([`VfsdRootBackend::relay_refused`]). A skipped mount, a mount being
 //! removed or restarted, and a torn-down mount leave it in that one state.
 //!
+//! A *kept* node ([`VfsdRootBackend::keep`]; vfsd keeps `/data/machine`)
+//! stays on the root filesystem: no mount is installed on it, below it, or on
+//! a node above it other than the root, and it is never visible on its own
+//! account, so its name always falls through.
+//!
 //! Every mount, the root mount included, keeps its [`Mount`] record on
 //! the node it is mounted on, with its state. A mount below `/` is
 //! removed in two steps: [`VfsdRootBackend::begin_unmount`] stops every
@@ -223,6 +228,13 @@ struct TreeNode
     /// with a non-zero count is a sealed node or one above it, which no relay
     /// may name ([`VfsdRootBackend::relay_refused`]).
     seals: u32,
+    /// Whether the node is kept on the root filesystem
+    /// ([`VfsdRootBackend::keep`]).
+    kept: bool,
+    /// Kept nodes in this node's subtree, the node itself included: no mount
+    /// is installed on a node with a non-zero count other than the root
+    /// ([`VfsdRootBackend::can_install`]).
+    keeps: u32,
     /// Badged SEND on the root mount's namespace endpoint addressing
     /// the directory at the path corresponding to this node, used to
     /// forward unmatched `NS_LOOKUP` requests so root-fs entries
@@ -327,6 +339,8 @@ impl VfsdRootBackend
                 live: 0,
                 sealed: false,
                 seals: 0,
+                kept: false,
+                keeps: 0,
                 fallthrough_cap: 0,
             },
             nodes: Vec::new(),
@@ -358,7 +372,8 @@ impl VfsdRootBackend
     ///
     /// Returns `None`, leaving the tree unchanged, on a component that
     /// fails [`validate_name`], an attempt to mount on a node that holds
-    /// a mount (one restarting or being removed included), a re-install of the root
+    /// a mount (one restarting or being removed included), a path that is kept, below
+    /// a kept node or above one (see [`Self::keep`]), a re-install of the root
     /// mount (see [`Self::can_install`]), a tree that already holds
     /// [`MAX_MOUNTS`] mounts, or a failure to allocate the new nodes.
     pub fn install(&mut self, path: &[u8], mount: Mount) -> Option<InstallResult>
@@ -435,6 +450,8 @@ impl VfsdRootBackend
                     live: 0,
                     sealed: false,
                     seals: 0,
+                    kept: false,
+                    keeps: 0,
                     fallthrough_cap: 0,
                 });
                 self.node_mut(current)?.first_child = new_idx;
@@ -498,6 +515,103 @@ impl VfsdRootBackend
     /// [`Self::seal`], `None` on a refusal.
     fn try_seal(&mut self, path: &[u8]) -> Option<()>
     {
+        let idx = self.make_path(path)?;
+        if self.node(idx)?.sealed
+        {
+            return Some(());
+        }
+        self.node_mut(idx)?.sealed = true;
+        self.adjust_live(idx, u32::saturating_add);
+        let mut cur = idx;
+        while let Some(node) = self.node_mut(cur)
+        {
+            node.seals = node.seals.saturating_add(1);
+            cur = node.parent;
+        }
+        Some(())
+    }
+
+    /// Keep the node `path` names on the root filesystem, creating it and the
+    /// nodes above it as vacant nodes when they do not exist: from now on no
+    /// mount is installed on it, below it, or on a node above it other than
+    /// the root ([`Self::can_install`]), so no mount hides the root
+    /// filesystem's directory at `path` or moves what is below it to another
+    /// filesystem. A kept node holds no mount and counts nothing in `live`, so
+    /// it is not visible on its own account and its name falls through to the
+    /// root filesystem. A keep is never undone.
+    ///
+    /// Returns `true` when the node is kept, already or now; `false`, leaving
+    /// the tree unchanged, for the root, a component that fails
+    /// [`validate_name`], a path with a mount on it, below it, or on a node
+    /// above it other than the root (one restarting or being removed
+    /// included), or a pool that cannot hold the new nodes.
+    pub fn keep(&mut self, path: &[u8]) -> bool
+    {
+        self.try_keep(path).is_some()
+    }
+
+    /// [`Self::keep`], `None` on a refusal.
+    fn try_keep(&mut self, path: &[u8]) -> Option<()>
+    {
+        // A mount on the path or below it refuses the keep before the walk
+        // creates anything.
+        let mut existing = Some(0u32);
+        for component in path_components(path)
+        {
+            existing = existing.and_then(|idx| self.find_child(idx, component));
+            if let Some(idx) = existing
+                && !matches!(self.node(idx)?.slot, Slot::Empty)
+            {
+                return None;
+            }
+        }
+        if let Some(idx) = existing
+            && idx != 0
+            && self.holds_mount_below(idx)
+        {
+            return None;
+        }
+        let idx = self.make_path(path)?;
+        if self.node(idx)?.kept
+        {
+            return Some(());
+        }
+        self.node_mut(idx)?.kept = true;
+        let mut cur = idx;
+        while let Some(node) = self.node_mut(cur)
+        {
+            node.keeps = node.keeps.saturating_add(1);
+            cur = node.parent;
+        }
+        Some(())
+    }
+
+    /// Whether a node strictly below the node at `idx` holds a mount, one
+    /// restarting or being removed included.
+    fn holds_mount_below(&self, idx: u32) -> bool
+    {
+        (1..=self.nodes.len())
+            .filter_map(|i| u32::try_from(i).ok())
+            .filter(|&i| i != idx && self.node(i).is_some_and(|n| !matches!(n.slot, Slot::Empty)))
+            .any(|mut cur| {
+                while let Some(node) = self.node(cur)
+                {
+                    if node.parent == idx
+                    {
+                        return true;
+                    }
+                    cur = node.parent;
+                }
+                false
+            })
+    }
+
+    /// The node `path` names, created with the nodes above it as vacant nodes
+    /// when they do not exist; `None`, leaving the tree unchanged, for the
+    /// root, a component that fails [`validate_name`], or a pool that cannot
+    /// hold the new nodes.
+    fn make_path(&mut self, path: &[u8]) -> Option<u32>
+    {
         // Validate the whole path, and allocate every node and name the
         // walk creates, before mutating anything.
         let mut existing = Some(0u32);
@@ -518,9 +632,8 @@ impl VfsdRootBackend
             return None;
         }
         if let Some(idx) = existing
-            && self.node(idx)?.sealed
         {
-            return Some(());
+            return Some(idx);
         }
         let total = self.nodes.len().checked_add(new_nodes.saturating_add(1))?;
         if total > NONE as usize
@@ -561,21 +674,15 @@ impl VfsdRootBackend
                     live: 0,
                     sealed: false,
                     seals: 0,
+                    kept: false,
+                    keeps: 0,
                     fallthrough_cap: 0,
                 });
                 self.node_mut(current)?.first_child = new_idx;
                 new_idx
             };
         }
-        self.node_mut(current)?.sealed = true;
-        self.adjust_live(current, u32::saturating_add);
-        let mut cur = current;
-        while let Some(node) = self.node_mut(cur)
-        {
-            node.seals = node.seals.saturating_add(1);
-            cur = node.parent;
-        }
-        Some(())
+        Some(current)
     }
 
     /// Whether a path the dispatcher would relay from the node at `idx` to
@@ -824,7 +931,8 @@ impl VfsdRootBackend
     /// tree: the tree holds fewer than [`MAX_MOUNTS`] mounts, the root is
     /// not yet mounted (for `/`), every component passes
     /// [`validate_name`], the final node holds no mount (one restarting or
-    /// being removed included), and the pool can index every node the install would
+    /// being removed included), the path is not kept ([`Self::keep`]), below a
+    /// kept node or above one, and the pool can index every node the install would
     /// create. The MOUNT path checks this before it registers a
     /// partition or spawns a driver, so a mount `install` would reject
     /// acquires nothing; only an allocation failure in `install` itself
@@ -860,17 +968,25 @@ impl VfsdRootBackend
         {
             validate_name(component).ok()?;
             existing = existing.and_then(|idx| self.find_child(idx, component));
-            if existing.is_none()
+            match existing
             {
+                // The path is kept or lies below a kept node.
+                Some(idx) if self.node(idx)?.kept => return None,
+                Some(_) =>
+                {}
                 // `new_nodes` counts components, so it is below `usize::MAX`.
-                new_nodes = new_nodes.saturating_add(1);
+                None => new_nodes = new_nodes.saturating_add(1),
             }
         }
         if let Some(last) = existing
-            && !matches!(self.node(last)?.slot, Slot::Empty)
         {
-            // Path is already a mount point, restarting or being removed.
-            return None;
+            let node = self.node(last)?;
+            // The path is already a mount point, restarting or being removed,
+            // or lies above a kept node.
+            if !matches!(node.slot, Slot::Empty) || node.keeps != 0
+            {
+                return None;
+            }
         }
         // Every index, the root's included, stays below `NONE`.
         let total = self.nodes.len().checked_add(new_nodes.saturating_add(1))?;
@@ -2202,5 +2318,74 @@ mod tests
         assert!(!fat_may_name(b"~1", b"owners"));
         assert!(!fat_may_name(b"own~", b"owners"));
         assert!(!fat_may_name(b"ox~1", b"owners"));
+    }
+
+    /// The path vfsd keeps in these tests, as it keeps `/data/machine`.
+    const KEPT: &[u8] = b"/data/machine";
+
+    // Defect caught: a mount installed at a kept path, below it, or above it
+    // (the root aside), hiding the root filesystem's directory there; a kept
+    // node made visible, shadowing that directory; or a keep that refuses
+    // the mounts beside it.
+    #[test]
+    fn a_kept_path_refuses_a_mount_on_below_and_above_it()
+    {
+        let mut b = VfsdRootBackend::new();
+        let (sealed, data) = sealed_tree(&mut b);
+        assert!(b.keep(KEPT));
+        for path in [
+            &b"/data"[..],
+            b"/data/",
+            KEPT,
+            b"/data/machine/",
+            b"/data/machine/log",
+            b"/data/machine/state/x",
+        ]
+        {
+            assert!(!b.can_install(path), "{path:?}");
+            assert!(b.install(path, mount(CAP + 1)).is_none(), "{path:?}");
+        }
+        assert!(!b.has_local_child(data, b"machine"));
+        assert!(!b.relay_refused(data, b"machine"));
+        assert_eq!(b.local_child_count(data), 1);
+        for path in [
+            &b"/data/machinex"[..],
+            b"/data/x",
+            b"/datax",
+            b"/esp",
+            SEALED,
+        ]
+        {
+            assert!(b.can_install(path), "{path:?}");
+        }
+        assert!(b.install(SEALED, mount(CAP + 2)).is_some());
+        assert_eq!(b.find(SEALED), Some(sealed));
+        assert!(b.keep(KEPT), "a repeated keep holds");
+    }
+
+    // Defect caught: a keep taken over a mount it would leave installed on
+    // the kept path, below it, or above it, or a refused keep that changed
+    // the tree.
+    #[test]
+    fn a_keep_is_refused_where_a_mount_is_installed()
+    {
+        let mut b = VfsdRootBackend::new();
+        assert!(b.install(b"/", mount(CAP)).is_some());
+        assert!(b.install(b"/a/b", mount(CAP + 1)).is_some());
+        let nodes = b.nodes.len();
+        for path in [&b"/a"[..], b"/a/b", b"/a/b/c", b"/", b"/x/."]
+        {
+            assert!(!b.keep(path), "{path:?}");
+        }
+        assert_eq!(b.nodes.len(), nodes);
+        let idx = b.find(b"/a/b").expect("mount");
+        assert_eq!(b.begin_unmount(idx), Ok(mount(CAP + 1)));
+        assert!(!b.keep(b"/a"), "a mount being removed refuses the keep");
+        assert_eq!(b.remove_mount(idx), Some(mount(CAP + 1)));
+        assert!(b.keep(b"/a"));
+        assert!(!b.can_install(b"/a/b"));
+        assert!(b.keep(b"/x/y"));
+        assert!(!b.can_install(b"/x"));
+        assert!(!b.has_local_child(0, b"x"));
     }
 }

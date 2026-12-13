@@ -176,11 +176,6 @@ pub const FILE_ROWS: &[(&str, Class, &str)] = &[
          stages its own",
     ),
     (
-        "rootfs/system/config/svcmgr/services/terminal.svc",
-        Class::Layer(Layer::Programs),
-        "the terminal's recipe",
-    ),
-    (
         "rootfs/system/config/svcmgr/tests/usertest.svc",
         Class::Layer(Layer::Programs),
         "usertest's recipe",

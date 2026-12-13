@@ -272,7 +272,7 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
     `/system/config/devmgr/classes/`, minted by devmgr on `MINT_CLASS_SEND` and
     published seed-only ([svcmgr service definitions § Device class
     files](../../svcmgr/docs/service-definitions.md#device-class-files)):
-    `programs/terminal` seeds `devmgr.class.input`, `devmgr.class.framebuffer`, and
+    `services/terminal` seeds `devmgr.class.input`, `devmgr.class.framebuffer`, and
     `devmgr.class.serial`; timed seeds `devmgr.class.rtc`; the `debug-echo` fixture, which
     only the `debug-port` case stages, and the GDB stub, which only the
     `--debug-target` option of `cargo xtask run`, and

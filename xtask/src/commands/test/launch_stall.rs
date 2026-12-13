@@ -64,7 +64,7 @@ use crate::util::{require_tool, step};
 const TARGET: &str = "entropyd";
 
 /// Marker the guest `terminal` prints once it holds every driver cap. Kept in
-/// sync with `programs/terminal`.
+/// sync with `services/terminal`.
 const READY_MARKER: &str = "terminal: READY for injection";
 
 /// svcmgr's line once its scan of the recipes is done. Kept in sync with

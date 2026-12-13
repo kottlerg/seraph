@@ -75,7 +75,7 @@ entry, a validly signed driver added to the bundle under a name its index does n
 entry validly signed over a body other than its index line's, a revoked signing key, a bundle
 without its boot-time policy, and a policy signed by a key not trusted for the configuration role in
 the bootloader; a tampered service, one signed without a role its creator's policy admits and one
-signed by an untrusted key in procmgr, beside a kernel and a program whose untrusted record both
+signed by an untrusted key in procmgr, beside a kernel and a service whose untrusted record both
 verifiers skip; a drivers-directory driver whose declaration note is tampered with and one unsigned,
 each refused at devmgr's verified read of its declaration, and a drivers index that omits a present
 driver and names a missing one beside a driver validly signed over a body other than its index

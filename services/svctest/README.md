@@ -438,9 +438,9 @@ stays bound to the driver's transmitter. It requires each call's normal reply an
 svctest's `CSpace`. A driver that keeps a cap it should delete exhausts its `CSpace` within one case
 and exits on its failing receive. For the input driver, devmgr's withdrawal then fails the call in
 flight, and the phase fails. For the serial driver, logd's writes stall on it, and the boot ends as
-a `HANG`. The svctest image stages no program, so no terminal reads the UART or the input driver
-beside these cases. The same phase floods the virtio-rng driver, through a granted SEND from
-`caps[16]`, with two cases: an unknown label (`UNKNOWN_OPCODE`) and `READ` with no data word
+a `HANG`. The svctest staging drops the terminal's recipe, so no terminal reads the UART or the
+input driver beside these cases. The same phase floods the virtio-rng driver, through a granted SEND
+from `caps[16]`, with two cases: an unknown label (`UNKNOWN_OPCODE`) and `READ` with no data word
 (`SUCCESS`, zero bytes). It floods the RTC driver, through a granted SEND from `caps[19]`, with an
 unknown label (`UNKNOWN_OPCODE`) and `RTC_GET_EPOCH_TIME` (`SUCCESS`), and the framebuffer driver,
 through a SEND from `caps[13]`, with an `FB_WRITE_BYTES` the driver refuses for its badge

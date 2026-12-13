@@ -450,7 +450,7 @@ jobs:
         # recipe, and svctest fails a boot whose image stages other fixtures
         # than the record declares (docs/testing.md § Gating). The svctest
         # staging also composes a services-layer image: it drops the
-        # programs layer's recipes (the terminal's among them), stages
+        # programs layer's recipes and the terminal's, stages
         # sessiond's and crashd's svctest recipes, and the pack leaves the
         # programs layer (/programs/, /system/tests/programs/, usertest) out of the
         # image, so svctest's boot runs no program. `cargo xtask mkdisk`

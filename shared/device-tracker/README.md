@@ -45,7 +45,7 @@ shared/device-tracker/
 | Document | Content |
 |---|---|
 | [services/devmgr/docs/responsibilities.md](../../services/devmgr/docs/responsibilities.md) | Driver restart, and what a client does on it (§ Driver Restart, Clients) |
-| [programs/terminal/README.md](../../programs/terminal/README.md) | The terminal's classes |
+| [services/terminal/README.md](../../services/terminal/README.md) | The terminal's classes |
 | [services/gdbstub/README.md](../../services/gdbstub/README.md) | The stub's debug port |
 | [services/fixtures/debug-echo/README.md](../../services/fixtures/debug-echo/README.md) | The fixture's debug port and its restart |
 

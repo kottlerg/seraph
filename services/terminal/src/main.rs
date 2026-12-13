@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// programs/terminal/src/main.rs
+// services/terminal/src/main.rs
 
 //! Terminal abstraction, v0.0.1 (#111).
 //!

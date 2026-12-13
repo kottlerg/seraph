@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// programs/terminal/src/input.rs
+// services/terminal/src/input.rs
 
 //! Input sources, one producer thread each, all feeding the consumer's channel
 //! as raw [`Msg::Input`] byte runs. Each calls the current driver of its

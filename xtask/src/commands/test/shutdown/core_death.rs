@@ -87,7 +87,7 @@ use crate::socket_dir::SocketDir;
 use crate::util::{require_tool, step};
 
 /// The terminal's line once the default boot is up. Kept in sync with
-/// `programs/terminal`.
+/// `services/terminal`.
 const READY_MARKER: &str = "terminal: READY for injection";
 
 /// What the host types at the shell: a program whose spawn runs procmgr's

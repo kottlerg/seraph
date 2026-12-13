@@ -6,7 +6,7 @@
 //! `console_write`: the cost of console text output on the framebuffer, a
 //! run of text sent to the framebuffer driver as `FB_WRITE_BYTES` calls of at
 //! most 512 bytes each, as the terminal sends its child's output
-//! (`programs/terminal/src/output.rs`).
+//! (`services/terminal/src/output.rs`).
 //!
 //! The text is lines of 63 letters and a newline, so a sample of 4096 bytes
 //! draws 64 lines and scrolls the screen with each once it is full. Before

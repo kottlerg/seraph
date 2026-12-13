@@ -40,7 +40,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | `/data/machine` on the root, `/data/owners` the data partition, never served from the root (§ The machine's tree) | #2122 |
 | The image store `/system/apps` and the image set (§ The machine's tree) | #2130 |
 | The machine store and the machine set (§ The machine's tree) | #2147 |
-| The terminal at `/system/services/terminal` (§ The machine's tree) | #2150 |
 | `/programs` removed (§ Today, § Session view) | #2151 |
 | Owner identifiers and the owner registry (§ Owners) | #2136 |
 | An owner's directory created on its first session; the loss of owners' storage (§ Owners) | #2138 |

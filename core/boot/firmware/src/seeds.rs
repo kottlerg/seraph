@@ -246,8 +246,8 @@ pub fn madt_structure_seed(kind: u8, entry: &[u8], seeds: &mut Seeds<'_>)
 /// low RAM above 2 GiB, the q35 64-bit window all RAM above 4 GiB, and the
 /// `virt` 64-bit window RAM once a guest has more than about 14 GiB; on real
 /// hardware either can span firmware-reserved memory. `derive_mmio_apertures`
-/// clips heuristic seeds to the memory map's holes and MMIO descriptors, so
-/// no aperture covers RAM or firmware-reserved memory.
+/// clips heuristic seeds to the memory map's holes, so no aperture covers
+/// RAM, firmware-reserved memory or firmware runtime MMIO.
 #[must_use]
 pub fn pci_windows(ecam_base: u64, max_phys_addr_bits: u32) -> ((u64, u64), (u64, u64))
 {

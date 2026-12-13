@@ -160,7 +160,7 @@ pub fn case(case: TestCase) -> Case
         // store, then, where the store is writable, a boot of the same store
         // to the bootloader's floor line.
         TestCase::Varstore => Case {
-            arches: &[(Arch::X86_64, 4), (Arch::Riscv64, 2)],
+            arches: &[(Arch::X86_64, 5), (Arch::Riscv64, 1)],
             bundle: Harness::Ktest,
             cell: Cell::Ci(Tester::Ktest),
             options: &[],

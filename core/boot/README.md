@@ -193,10 +193,10 @@ The CPU state established at the kernel entry point is specified in
   topology (`BootInfo.numa`), the
   arch-specific MMIO bases and riscv64 hart facts the kernel itself needs
   (`BootInfo.kernel_mmio`), a short list of coarse MMIO apertures
-  (`BootInfo.mmio_apertures`) derived from the UEFI memory map's MMIO ranges unioned with
-  firmware-table seeds (interrupt-controller, UART, ECAM, PCI BAR, and `virtio,mmio`
-  windows) and the GOP framebuffer, the DTB `/chosen/rng-seed` entropy fallback, and the
-  VMGENID GUID address. No per-device descriptors, no
+  (`BootInfo.mmio_apertures`) derived from firmware-table seeds (interrupt-controller, UART,
+  ECAM, PCI BAR, and `virtio,mmio` windows) and the GOP framebuffer, clipped by the UEFI memory
+  map, whose MMIO ranges, kept for the firmware's runtime services, are no source, the DTB
+  `/chosen/rng-seed` entropy fallback, and the VMGENID GUID address. No per-device descriptors, no
   IRQ descriptors, no PCI enumeration. Namespace evaluation and
   device-level assignment are userspace's responsibility. Extraction scope is in
   [core/boot/docs/firmware-parsing.md](docs/firmware-parsing.md).

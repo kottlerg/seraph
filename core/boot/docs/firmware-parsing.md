@@ -18,8 +18,8 @@ six parts of `BootInfo`:
    page, and the DTB seeder adds any `ns16550a` node's first `reg` entry (see
    [docs/capability-model.md](../../../docs/capability-model.md#initial-capability-distribution)).
 3. `mmio_apertures` — firmware parsing contributes coarse `{phys_base, size}`
-   MMIO seed regions, which are merged with the UEFI memory map's MMIO
-   classifications into the final aperture list this field carries (see
+   MMIO seed regions, which are clipped by the UEFI memory map and merged
+   into the final aperture list this field carries (see
    [`mmio_apertures` construction](#mmio_apertures-construction)). The kernel mints
    one `Mmio` capability per aperture entry its Phase 6 validates (see
    [initialization.md](../../kernel/docs/initialization.md#phase-7-capability-system)).
@@ -161,13 +161,19 @@ The aperture list delivered in `BootInfo.mmio_apertures` is assembled
 after `ExitBootServices` by
 [`core/boot/src/memory_map.rs::derive_mmio_apertures`](../src/memory_map.rs):
 
-1. Collect `EfiMemoryMappedIO` and `EfiMemoryMappedIOPortSpace`
-   descriptors from the raw UEFI memory map.
-2. Union with the seeds produced by
+1. Take no aperture from the raw UEFI memory map itself: its
+   `EfiMemoryMappedIO` and `EfiMemoryMappedIOPortSpace` descriptors are the
+   ranges the firmware asks the operating system to map for its runtime
+   services, which after `ExitBootServices` the UEFI specification leaves to
+   the firmware tables to describe as devices, and the firmware's variable
+   store's flash is one of them on the EDK2 and OVMF builds the project runs
+   ([§ Firmware exclusion](#firmware-exclusion)). The map clips the seeds of
+   step 2 instead.
+2. Collect the seeds produced by
    [`core/boot/src/tables.rs::aperture_seeds`](../src/tables.rs) for every
    firmware source that is present (`boot_firmware::seeds::acpi_table_seeds` over
    each ACPI table, the arch defaults, then `boot_firmware::dtb::Tree::seeds`), and
-   with the GOP framebuffer, which
+   the GOP framebuffer, which
    UEFI typically reports as `EfiReservedMemoryType` and only the bootloader can
    carry past `ExitBootServices`. The seeds go to a buffer step 6 sized from a
    count pass of the same walk over the same tables, ahead of step 6,
@@ -182,8 +188,8 @@ after `ExitBootServices` by
    `phys_base`, joining adjacent and overlapping entries, so the list is minimal
    and non-overlapping at every step and no scratch buffer bounds the input.
 4. Cap at the array's capacity, `memory_map::aperture_capacity` of the step 6
-   entry array's capacity: every aperture starts at a descriptor's base, a seed's
-   base, or the end of a descriptor clipped out of a seed, and no map read from the
+   entry array's capacity: every aperture starts at a seed's base or at the end
+   of a descriptor clipped out of a seed, and no map read from the
    step 7 buffer holds more descriptors than the entry array
    ([memory-map.md](memory-map.md) § Sizing the Entry Array), so with the seeds step 6
    counted the apertures always fit. When more pieces than
@@ -192,16 +198,18 @@ after `ExitBootServices` by
    exactly the lowest apertures the array holds of the full merge; when the full
    merge holds more, the highest are dropped with a diagnostic.
 
-The UEFI memory map on every currently-targeted host is the primary
-source; firmware-table seeds cover the regions the UEFI map often
-classifies as `Reserved` rather than `MemoryMappedIO` (LAPIC / IOAPIC /
-APLIC / IMSIC / ECAM / BAR windows).
+The firmware tables, the arch defaults and the framebuffer are the only
+sources; the UEFI memory map decides only what each seed loses. A window the
+map reports as `Reserved` or as MMIO (LAPIC / IOAPIC / APLIC / IMSIC / ECAM /
+BAR windows, on real firmware often runtime MMIO) becomes an aperture where a
+seed names it.
 
 ### Firmware exclusion
 
 Apertures are coarse but **not indiscriminate**. No aperture covers RAM or
-firmware-exclusive state. Step 1 collects only MMIO descriptors, and step 2
-clips each seed by its class:
+firmware-exclusive state, and none covers firmware runtime MMIO that no naming
+source names. Step 1 takes nothing from the map, and step 2 clips each seed by
+its class:
 
 - **Named seeds** are LAPIC, IOAPIC, APLIC, IMSIC, ECAM, VT-d remapping units (DMAR), the
   TPM's register window (TPM2), UART, RTC, `virtio,mmio` and other DTB nodes, and the
@@ -215,6 +223,11 @@ clips each seed by its class:
   - `EfiReservedMemoryType` is not subtracted: firmware reports the GOP framebuffer and
     some interrupt-controller and ECAM windows as Reserved, and a named seed covers such a
     range only where the device it names lives.
+  - `EfiMemoryMappedIO` and `EfiMemoryMappedIOPortSpace` are not subtracted either: real
+    firmware reports ECAM and interrupt-controller windows as runtime MMIO, and a named seed
+    names the device there. A named seed that overlaps such a descriptor is kept and logged
+    (`boot: MMIO apertures: named window ... overlaps firmware runtime MMIO ...; kept`), so a
+    boot shows a named window over a range the firmware also keeps for its runtime services.
   - The riscv64 defaults are the QEMU virt ECAM, UART, and RTC windows. The bootloader does
     not identify the platform, so it appends them on every riscv64 boot whose ACPI
     validates. They hold only on QEMU virt, the one riscv64 platform it is built for. On any
@@ -222,14 +235,26 @@ clips each seed by its class:
     an aperture.
 - **Heuristic windows** are the MCFG-derived 32-bit and 64-bit PCI BAR windows and the
   riscv64 default PCI windows (`default_pci_windows`), placed by a QEMU layout
-  heuristic rather than named by firmware. Every range the memory map describes,
-  except MMIO, is subtracted, `EfiReservedMemoryType` included, so only the map's
-  holes and MMIO descriptors remain. Firmware-reserved DRAM inside such a window
-  (SMM memory, graphics stolen memory) therefore never becomes an aperture.
+  heuristic rather than named by firmware. Every range the memory map describes is
+  subtracted, `EfiReservedMemoryType` and MMIO included, so only the map's holes
+  remain. Firmware-reserved DRAM inside such a window (SMM memory, graphics stolen
+  memory) and firmware runtime MMIO (OVMF's flash just below the 64-bit window) therefore
+  never become apertures.
+- **MMIO descriptors** are no source. The UEFI specification gives
+  `EfiMemoryMappedIO` and `EfiMemoryMappedIOPortSpace` one use, the ranges the
+  firmware's runtime services need mapped, and leaves the description of the
+  system's devices after `ExitBootServices` to the firmware tables. The firmware's
+  variable store's flash is such a range: the riscv64 EDK2 reports `virt`'s second
+  pflash unit, and OVMF built without SMM its whole flash, as runtime MMIO
+  ([docs/boot-media.md](../../../docs/boot-media.md) § Firmware Variable Store). So the
+  bootloader hands on no aperture over the store on the firmware the project runs, by
+  the maintainer's decision whatever the descriptor's attributes say, and fails closed
+  on a firmware that reports a device window only as an MMIO descriptor: that window
+  reaches no driver until a firmware table or the device tree names it.
 
 Userspace therefore never receives an `Mmio` capability over RAM, over
-runtime-services or ACPI NVS memory, or over Reserved memory that no named seed
-covers (see
+runtime-services or ACPI NVS memory, or over Reserved memory or runtime MMIO
+that no named seed covers (see
 [abi/boot-protocol](../../../abi/boot-protocol/README.md#contract-for-a-compliant-bootloader)).
 The kernel re-checks the RAM half at Phase 6, rejecting any aperture that intersects a
 RAM-class memory-map region

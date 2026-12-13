@@ -287,20 +287,24 @@ fn descriptor_range(d: &EfiMemoryDescriptor) -> (u64, u64)
 /// `descriptors` descriptors and `seeds` seeds of both classes, which sizes
 /// the aperture array at step 6.
 ///
-/// Every derived aperture is a maximal run of the merged pieces, so it starts
-/// where some piece starts: an MMIO descriptor's base, a seed's base, or the
-/// end of a descriptor clipped out of a seed. That is at most `descriptors`
-/// descriptor bases, `seeds` seed bases, and `descriptors` descriptor ends.
+/// Every derived aperture is a maximal run of the merged pieces, and every
+/// piece is a seed clipped by the map, so an aperture starts where some piece
+/// starts: a seed's base, or the end of a descriptor clipped out of a seed.
+/// That is at most `seeds` seed bases and `descriptors` descriptor ends.
 #[must_use]
 pub const fn aperture_capacity(descriptors: usize, seeds: usize) -> usize
 {
-    descriptors.saturating_mul(2).saturating_add(seeds)
+    descriptors.saturating_add(seeds)
 }
 
-/// Derive the coarse MMIO aperture array from the raw UEFI memory map and
-/// the caller-supplied seeds, following `core/boot/docs/firmware-parsing.md`
-/// § `mmio_apertures` construction. Two seed classes are clipped
-/// differently before the merge:
+/// Derive the coarse MMIO aperture array from the caller-supplied seeds,
+/// clipped by the raw UEFI memory map, following
+/// `core/boot/docs/firmware-parsing.md` § `mmio_apertures` construction.
+/// The map's MMIO descriptors are no source of their own: the firmware states
+/// in them the ranges its runtime services need mapped, its variable store's
+/// flash among them, and a device window comes only from a source that names
+/// it (§ Firmware exclusion there). Two seed classes are clipped differently
+/// before the merge:
 ///
 /// - `seed` holds windows the firmware or the framebuffer names (interrupt
 ///   controllers, UARTs, ECAM, DTB nodes, the GOP framebuffer), or that the
@@ -308,11 +312,13 @@ pub const fn aperture_capacity(descriptors: usize, seeds: usize) -> usize
 ///   (`crate::arch::current::default_mmio_apertures`): every
 ///   RAM-class and firmware-exclusive range of the map
 ///   ([`excluded_from_apertures`]) is subtracted, and `EfiReservedMemoryType`
-///   is kept, since firmware reports such windows as Reserved.
+///   and MMIO are kept, since firmware reports such windows as Reserved or as
+///   runtime MMIO. A seed that overlaps an MMIO descriptor is logged
+///   ([`mmio_overlap`]).
 /// - `heuristic` holds layout-heuristic PCI windows no firmware table names:
-///   every range the map describes, except MMIO, is subtracted, so only the
-///   map's holes and MMIO descriptors remain and firmware-reserved DRAM
-///   inside such a window is left out.
+///   every range the map describes is subtracted, so only the map's holes
+///   remain, and neither firmware-reserved DRAM nor firmware runtime MMIO
+///   inside such a window is handed on.
 ///
 /// No aperture therefore covers RAM. Each piece is merged into `out` as it
 /// arrives ([`insert_merged`]), so `out` holds the sorted, merged apertures at
@@ -342,6 +348,19 @@ pub unsafe fn derive_mmio_apertures(
     // SAFETY: the caller's contract is `RawDescriptors::new`'s.
     let descriptors = unsafe { RawDescriptors::new(uefi_map) };
 
+    for s in seed.iter().filter(|s| s.size != 0)
+    {
+        if let Some((start, end)) = mmio_overlap(&descriptors, *s)
+        {
+            bprintln!(
+                "[--------] boot: MMIO apertures: named window {:#x}+{:#x} overlaps firmware \
+                 runtime MMIO [{start:#x}, {end:#x}); kept",
+                s.phys_base,
+                s.size
+            );
+        }
+    }
+
     let mut n: usize = 0;
     let mut full = false;
     for_each_piece(&descriptors, seed, heuristic, &mut |ap| {
@@ -367,11 +386,23 @@ pub unsafe fn derive_mmio_apertures(
     n
 }
 
-/// Emit every aperture piece `derive_mmio_apertures` merges: the map's MMIO
-/// descriptors, then each named seed clipped to the gaps the map's RAM-class
-/// and firmware-exclusive ranges leave, then each heuristic window clipped to
-/// the map's holes and MMIO descriptors. Empty pieces are emitted too; the
-/// mergers skip them.
+/// The first MMIO descriptor of `descriptors` that `seed` overlaps, as its
+/// half-open range: a named window the firmware also reports as runtime MMIO,
+/// which [`derive_mmio_apertures`] keeps and logs.
+fn mmio_overlap(descriptors: &RawDescriptors<'_>, seed: MmioAperture) -> Option<(u64, u64)>
+{
+    let end = seed.phys_base.saturating_add(seed.size);
+    descriptors
+        .clone()
+        .filter(|d| is_mmio(d.memory_type))
+        .map(|d| descriptor_range(&d))
+        .find(|&(start, stop)| start < end && stop > seed.phys_base)
+}
+
+/// Emit every aperture piece `derive_mmio_apertures` merges: each named seed
+/// clipped to the gaps the map's RAM-class and firmware-exclusive ranges
+/// leave, then each heuristic window clipped to the map's holes. Empty pieces
+/// are emitted too; the mergers skip them.
 fn for_each_piece(
     descriptors: &RawDescriptors<'_>,
     seed: &[MmioAperture],
@@ -379,17 +410,6 @@ fn for_each_piece(
     emit: &mut dyn FnMut(MmioAperture),
 )
 {
-    for desc in descriptors.clone()
-    {
-        if is_mmio(desc.memory_type)
-        {
-            emit(MmioAperture {
-                phys_base: desc.physical_start,
-                size: desc.number_of_pages.saturating_mul(4096),
-            });
-        }
-    }
-
     let excluded = descriptors
         .clone()
         .filter(|d| excluded_from_apertures(d.memory_type))
@@ -402,10 +422,7 @@ fn for_each_piece(
         }
     }
 
-    let described = descriptors
-        .clone()
-        .filter(|d| !is_mmio(d.memory_type))
-        .map(|d| descriptor_range(&d));
+    let described = descriptors.clone().map(|d| descriptor_range(&d));
     for s in heuristic
     {
         if s.size != 0
@@ -597,8 +614,8 @@ mod tests
     use core::mem::size_of;
 
     use super::{
-        aperture_capacity, derive_mmio_apertures, insertion_sort_memory_map, subtract_excluded,
-        translate_memory_map, translate_memory_type,
+        RawDescriptors, aperture_capacity, derive_mmio_apertures, insertion_sort_memory_map,
+        mmio_overlap, subtract_excluded, translate_memory_map, translate_memory_type,
     };
     use crate::uefi::{
         EFI_ACPI_MEMORY_NVS, EFI_ACPI_RECLAIM_MEMORY, EFI_BOOT_SERVICES_CODE,
@@ -1056,6 +1073,10 @@ mod tests
 
     // ── derive_mmio_apertures ─────────────────────────────────────────────────
 
+    /// `EFI_MEMORY_RUNTIME | EFI_MEMORY_UC`, the attributes every MMIO
+    /// descriptor measured on the project's firmware carries.
+    const RUNTIME_UC: u64 = (1 << 63) | 1;
+
     fn mmio_desc(physical_start: u64, number_of_pages: u64) -> EfiMemoryDescriptor
     {
         EfiMemoryDescriptor {
@@ -1063,8 +1084,14 @@ mod tests
             physical_start,
             virtual_start: 0,
             number_of_pages,
-            attribute: 0,
+            attribute: RUNTIME_UC,
         }
+    }
+
+    /// One-page named seeds at `bases`.
+    fn pages(bases: impl Iterator<Item = u64>) -> Vec<MmioAperture>
+    {
+        bases.map(|base| ap(base, 0x1000)).collect()
     }
 
     /// Run `derive_mmio_apertures` over `descs` and `seed`; return the output.
@@ -1105,12 +1132,12 @@ mod tests
     #[test]
     fn overlapping_and_adjacent_apertures_merge()
     {
-        let descs = [mmio_desc(0x1000_0000, 1), mmio_desc(0x1000_1000, 1)];
-        let seed = [MmioAperture {
-            phys_base: 0x1000_0800,
-            size: 0x1000,
-        }];
-        let out = run_derive(&descs, &seed);
+        let seed = [
+            ap(0x1000_0000, 0x1000),
+            ap(0x1000_1000, 0x1000),
+            ap(0x1000_0800, 0x1000),
+        ];
+        let out = run_derive(&[], &seed);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].phys_base, 0x1000_0000);
         assert_eq!(out[0].size, 0x2000);
@@ -1122,11 +1149,12 @@ mod tests
     fn many_abutting_pieces_merge_into_one_aperture_without_a_drop()
     {
         // Far more pieces than MAX_APERTURES, out of order, all abutting.
-        let descs: Vec<_> = (0..(MAX_APERTURES as u64 * 8))
-            .rev()
-            .map(|i| mmio_desc(0x4000_0000 + i * 0x1000, 1))
-            .collect();
-        let out = run_derive(&descs, &[]);
+        let seed = pages(
+            (0..(MAX_APERTURES as u64 * 8))
+                .rev()
+                .map(|i| 0x4000_0000 + i * 0x1000),
+        );
+        let out = run_derive(&[], &seed);
         assert_eq!(
             pairs(&out),
             vec![(0x4000_0000, MAX_APERTURES as u64 * 8 * 0x1000)]
@@ -1138,17 +1166,9 @@ mod tests
     #[test]
     fn a_piece_bridging_several_apertures_merges_them_all()
     {
-        let descs = [
-            mmio_desc(0x1000_0000, 1),
-            mmio_desc(0x1000_2000, 1),
-            mmio_desc(0x1000_4000, 1),
-            mmio_desc(0x2000_0000, 1),
-        ];
-        let seed = [MmioAperture {
-            phys_base: 0x1000_0800,
-            size: 0x4000,
-        }];
-        let out = run_derive(&descs, &seed);
+        let mut seed = pages([0x1000_0000, 0x1000_2000, 0x1000_4000, 0x2000_0000].into_iter());
+        seed.push(ap(0x1000_0800, 0x4000));
+        let out = run_derive(&[], &seed);
         assert_eq!(
             pairs(&out),
             vec![(0x1000_0000, 0x5000), (0x2000_0000, 0x1000)]
@@ -1160,10 +1180,8 @@ mod tests
     #[test]
     fn surplus_arriving_highest_last_is_the_one_dropped()
     {
-        let descs: Vec<_> = (0..=MAX_APERTURES as u64)
-            .map(|i| mmio_desc(0x1000_0000 + i * 0x10_0000, 1))
-            .collect();
-        let out = run_derive(&descs, &[]);
+        let seed = pages((0..=MAX_APERTURES as u64).map(|i| 0x1000_0000 + i * 0x10_0000));
+        let out = run_derive(&[], &seed);
         assert_eq!(out.len(), MAX_APERTURES);
         assert_eq!(out[0].phys_base, 0x1000_0000);
         assert_eq!(
@@ -1179,17 +1197,12 @@ mod tests
     {
         // MAX_APERTURES disjoint pieces 2 MiB apart, plus one between the
         // first two: the list overflows while pieces arrive.
-        let mut descs: Vec<_> = (0..MAX_APERTURES as u64)
-            .map(|i| mmio_desc(0x1000_0000 + i * 0x20_0000, 1))
-            .collect();
-        descs.push(mmio_desc(0x1010_0000, 1));
+        let mut seed = pages((0..MAX_APERTURES as u64).map(|i| 0x1000_0000 + i * 0x20_0000));
+        seed.push(ap(0x1010_0000, 0x1000));
         // A seed over the first eleven pieces and the extra one merges twelve
         // pieces into one aperture.
-        let seed = [MmioAperture {
-            phys_base: 0x1000_0000,
-            size: 10 * 0x20_0000 + 0x1000,
-        }];
-        let out = run_derive(&descs, &seed);
+        seed.push(ap(0x1000_0000, 10 * 0x20_0000 + 0x1000));
+        let out = run_derive(&[], &seed);
         assert_eq!(out.len(), MAX_APERTURES - 10);
         assert_eq!(out[0].phys_base, 0x1000_0000);
         assert_eq!(out[0].size, 10 * 0x20_0000 + 0x1000);
@@ -1207,14 +1220,12 @@ mod tests
     {
         // Overflow the list so the sweep runs: MAX_APERTURES disjoint pieces
         // 2 MiB apart, plus one more above them.
-        let mut descs: Vec<_> = (0..=MAX_APERTURES as u64)
-            .map(|i| mmio_desc(0x1000_0000 + i * 0x20_0000, 1))
-            .collect();
+        let mut seed = pages((0..=MAX_APERTURES as u64).map(|i| 0x1000_0000 + i * 0x20_0000));
         // At the first piece's base: a longer piece listed before the
         // one-page one, and a piece at a higher base reaching past it.
-        descs.insert(0, mmio_desc(0x1000_0000, 4));
-        descs.push(mmio_desc(0x1000_2000, 4));
-        let out = run_derive(&descs, &[]);
+        seed.insert(0, ap(0x1000_0000, 0x4000));
+        seed.push(ap(0x1000_2000, 0x4000));
+        let out = run_derive(&[], &seed);
         assert_eq!(out.len(), MAX_APERTURES);
         assert_eq!(pairs(&out[..1]), vec![(0x1000_0000, 0x6000)]);
     }
@@ -1225,10 +1236,11 @@ mod tests
     #[test]
     fn the_aperture_capacity_holds_the_worst_case_derivation()
     {
-        // Disjoint MMIO descriptors, each one aperture, and full seed buffers of
-        // disjoint three-page windows, each cut in two by a one-page RAM
-        // descriptor in its middle, so half the seed-derived apertures start at
-        // the end of a clipped descriptor.
+        // Disjoint MMIO descriptors, which derive no aperture, and full seed
+        // buffers of disjoint three-page windows, each cut in two by a one-page
+        // descriptor in its middle (RAM in a named seed, MMIO in a heuristic
+        // window), so half the apertures start at the end of a clipped
+        // descriptor and the derivation fills the capacity exactly.
         let mut descs = Vec::new();
         for i in 0..40u64
         {
@@ -1243,7 +1255,7 @@ mod tests
             descs.push(desc(EFI_CONVENTIONAL_MEMORY, named + 0x1000, 1));
             let window = 0x3_0000_0000 + i * 0x10_0000;
             heuristic.push(ap(window, 0x3000));
-            descs.push(desc(EFI_CONVENTIONAL_MEMORY, window + 0x1000, 1));
+            descs.push(mmio_desc(window + 0x1000, 1));
         }
         let capacity = aperture_capacity(descs.len(), 2 * SEEDS_PER_CLASS);
         let uefi_map = MemoryMapResult {
@@ -1256,7 +1268,8 @@ mod tests
         let mut out = vec![ap(0, 0); capacity];
         // SAFETY: `descs` is a live, aligned descriptor array covering `map_size`.
         let n = unsafe { derive_mmio_apertures(&uefi_map, &seeds, &heuristic, &mut out) };
-        assert_eq!(n, 40 + 4 * SEEDS_PER_CLASS);
+        assert_eq!(n, 4 * SEEDS_PER_CLASS);
+        assert_eq!(capacity, 40 + 4 * SEEDS_PER_CLASS);
         assert!(n <= capacity);
         let derived = pairs(&out[..n]);
         assert!(derived.contains(&(0x2_0000_0000, 0x1000)));
@@ -1277,10 +1290,8 @@ mod tests
     #[test]
     fn exactly_max_apertures_disjoint_are_all_kept()
     {
-        let descs: Vec<_> = (0..MAX_APERTURES as u64)
-            .map(|i| mmio_desc(0x1000_0000 + i * 0x10_0000, 1))
-            .collect();
-        let out = run_derive(&descs, &[]);
+        let seed = pages((0..MAX_APERTURES as u64).map(|i| 0x1000_0000 + i * 0x10_0000));
+        let out = run_derive(&[], &seed);
         assert_eq!(out.len(), MAX_APERTURES);
     }
 
@@ -1288,11 +1299,12 @@ mod tests
     fn surplus_over_max_apertures_keeps_the_lowest_bases()
     {
         // Listed highest first, so the cap must apply after the sort.
-        let descs: Vec<_> = (0..=MAX_APERTURES as u64)
-            .rev()
-            .map(|i| mmio_desc(0x1000_0000 + i * 0x10_0000, 1))
-            .collect();
-        let out = run_derive(&descs, &[]);
+        let seed = pages(
+            (0..=MAX_APERTURES as u64)
+                .rev()
+                .map(|i| 0x1000_0000 + i * 0x10_0000),
+        );
+        let out = run_derive(&[], &seed);
         assert_eq!(out.len(), MAX_APERTURES);
         assert_eq!(out[0].phys_base, 0x1000_0000);
         assert_eq!(
@@ -1347,7 +1359,8 @@ mod tests
     fn reserved_and_mmio_ranges_do_not_clip_a_seed()
     {
         // The GOP framebuffer and interrupt-controller windows are often
-        // Reserved; an MMIO descriptor merges with the seed instead.
+        // Reserved, and ECAM and interrupt-controller windows runtime MMIO; a
+        // named seed keeps both.
         let descs = [
             desc(0 /* EfiReservedMemoryType */, 0x8000_0000, 0x10),
             desc(EFI_MEMORY_MAPPED_IO, 0x8001_0000, 0x10),
@@ -1420,7 +1433,7 @@ mod tests
     }
 
     #[test]
-    fn reserved_memory_clips_a_heuristic_window_but_not_a_named_seed()
+    fn reserved_and_mmio_ranges_clip_a_heuristic_window_but_not_a_named_seed()
     {
         // Firmware-reserved DRAM (TSEG-like) inside the q35 32-bit window, and
         // an MMIO descriptor beside it.
@@ -1432,7 +1445,7 @@ mod tests
         let stride = size_of::<EfiMemoryDescriptor>();
 
         let heuristic = run_derive_with(&descs, stride, &[], &[window]);
-        assert_eq!(pairs(&heuristic), vec![(0x9001_0000, 0xF_0000)]);
+        assert_eq!(pairs(&heuristic), vec![(0x9002_0000, 0xE_0000)]);
 
         let named = run_derive_with(&descs, stride, &[window], &[]);
         assert_eq!(pairs(&named), vec![(0x9000_0000, 0x10_0000)]);
@@ -1445,5 +1458,181 @@ mod tests
         let descs = [desc(EFI_CONVENTIONAL_MEMORY, 0x2000_0000, 1)];
         let out = run_derive_with(&descs, 0, &[ap(0x2000_0000, 0x2000)], &[]);
         assert_eq!(pairs(&out), vec![(0x2000_0000, 0x2000)]);
+    }
+
+    // ── The firmware variable store's flash ───────────────────────────────────
+
+    /// Whether any of `out` intersects `[base, base + size)`.
+    fn intersects(out: &[MmioAperture], base: u64, size: u64) -> bool
+    {
+        out.iter()
+            .any(|a| a.phys_base < base + size && base < a.phys_base + a.size)
+    }
+
+    // Defect caught: an aperture derived from a runtime-MMIO descriptor that no
+    // source names, which hands the firmware's variable store's flash to
+    // userspace.
+    #[test]
+    fn an_mmio_descriptor_alone_derives_no_aperture()
+    {
+        let descs = [
+            mmio_desc(0x2200_0000, 0x2000),
+            desc(EFI_MEMORY_MAPPED_IO_PORT_SPACE, 0x3000_0000, 0x10),
+        ];
+        assert!(run_derive(&descs, &[]).is_empty());
+    }
+
+    /// The riscv64 EDK2's (`RISCV_VIRT_CODE.fd`) memory map as measured under
+    /// QEMU `virt`, its RAM aside: the reserved DRAM of `OpenSBI`, the runtime
+    /// services' memory, and the variable store's pflash unit as runtime MMIO.
+    fn riscv64_edk2_map() -> Vec<EfiMemoryDescriptor>
+    {
+        vec![
+            desc(0 /* EfiReservedMemoryType */, 0x8000_0000, 0x60),
+            desc(EFI_RUNTIME_SERVICES_DATA, 0x9FE3_D000, 0x96),
+            desc(EFI_RUNTIME_SERVICES_CODE, 0x9FED_3000, 0x12C),
+            mmio_desc(0x2200_0000, 0x2000),
+        ]
+    }
+
+    // Defect caught: the riscv64 EDK2's variable store handed on in an
+    // aperture, or a device window lost with it.
+    #[test]
+    fn the_riscv64_edk2_store_is_in_no_aperture_and_every_device_window_is()
+    {
+        // The seeds the bootloader derived on that boot: the IMSIC pages, the
+        // APLIC, the ECAM (twice), the UART and the RTC; and the default PCI
+        // windows (twice).
+        let mut seed = pages((0..4).map(|i| 0x2800_0000 + i * 0x1000));
+        seed.extend([
+            ap(0x0D00_0000, 0x8000),
+            ap(0x3000_0000, 0x1000_0000),
+            ap(0x1000_0000, 0x1000),
+            ap(0x10_1000, 0x1000),
+            ap(0x3000_0000, 0x1000_0000),
+        ]);
+        let window = [
+            ap(0x4000_0000, 0x4000_0000),
+            ap(0x4_0000_0000, 0x4_0000_0000),
+        ];
+        let heuristic = [window, window].concat();
+        let descs = riscv64_edk2_map();
+        let stride = size_of::<EfiMemoryDescriptor>();
+        let out = run_derive_with(&descs, stride, &seed, &heuristic);
+        assert!(!intersects(&out, 0x2200_0000, 0x200_0000));
+        assert_eq!(
+            pairs(&out),
+            vec![
+                (0x10_1000, 0x1000),
+                (0x0D00_0000, 0x8000),
+                (0x1000_0000, 0x1000),
+                (0x2800_0000, 0x4000),
+                (0x3000_0000, 0x5000_0000),
+                (0x4_0000_0000, 0x4_0000_0000),
+            ]
+        );
+    }
+
+    /// OVMF's memory maps as measured under QEMU `q35`, their RAM aside, each
+    /// with the MMIO descriptor its build reports over the store, if any:
+    /// runtime services' memory, the ECAM and the page below the I/O APIC's as
+    /// Reserved, and, on the build without SMM (`OVMF_CODE_4M.fd`), its whole
+    /// flash (code and variable store) as runtime MMIO; the build with SMM
+    /// (`OVMF_CODE.secboot.4m.fd`) reports no MMIO.
+    /// A measured memory map, and the range of the MMIO descriptor it reports
+    /// over the variable store, if any.
+    type MeasuredMap = (Vec<EfiMemoryDescriptor>, Option<(u64, u64)>);
+
+    fn ovmf_maps() -> [MeasuredMap; 2]
+    {
+        let common = || {
+            vec![
+                desc(EFI_RUNTIME_SERVICES_DATA, 0x1FBC_2000, 0x100),
+                desc(EFI_RUNTIME_SERVICES_CODE, 0x1FCC_2000, 0x100),
+                desc(0 /* EfiReservedMemoryType */, 0xE000_0000, 0x1_0000),
+                desc(0 /* EfiReservedMemoryType */, 0xFEFF_C000, 4),
+            ]
+        };
+        let mut without_smm = common();
+        without_smm.push(mmio_desc(0xFFC0_0000, 0x400));
+        [
+            (without_smm, Some((0xFFC0_0000, 0x1_0000_0000))),
+            (common(), None),
+        ]
+    }
+
+    /// The seeds the bootloader derived on OVMF: the I/O APIC, the Local
+    /// APIC, the ECAM and the TPM window's default; and the MCFG heuristic's
+    /// 32-bit and 64-bit PCI windows.
+    fn ovmf_seeds() -> (Vec<MmioAperture>, Vec<MmioAperture>)
+    {
+        (
+            vec![
+                ap(0xFEC0_0000, 0x1000),
+                ap(0xFEE0_0000, 0x1000),
+                ap(0xE000_0000, 0x1000_0000),
+                ap(0xFED9_0000, 0x1000),
+            ],
+            vec![ap(0x8000_0000, 0x6000_0000), ap(1 << 32, 0x3FFF_0000_0000)],
+        )
+    }
+
+    // Defect caught: OVMF's variable store handed on in an aperture on either
+    // build (without SMM through its runtime-MMIO descriptor, which a
+    // heuristic window merged with), or a device window lost with it.
+    #[test]
+    fn the_ovmf_store_is_in_no_aperture_on_either_build()
+    {
+        let (seed, heuristic) = ovmf_seeds();
+        let stride = size_of::<EfiMemoryDescriptor>();
+        for (descs, flash) in ovmf_maps()
+        {
+            let out = run_derive_with(&descs, stride, &seed, &heuristic);
+            assert!(!intersects(&out, 0xFFC0_0000, 0x40_0000), "{flash:?}");
+            assert_eq!(
+                pairs(&out),
+                vec![
+                    (0x8000_0000, 0x7000_0000),
+                    (0xFEC0_0000, 0x1000),
+                    (0xFED9_0000, 0x1000),
+                    (0xFEE0_0000, 0x1000),
+                    (1 << 32, 0x3FFF_0000_0000),
+                ],
+                "{flash:?}"
+            );
+        }
+    }
+
+    // Defect caught: a named window over runtime MMIO cut, which takes away
+    // the ECAM and interrupt-controller windows that real firmware reports as
+    // runtime MMIO, and the test-only ECAM window at the store's flash with
+    // them; or such a window kept unlogged.
+    #[test]
+    fn a_named_window_over_the_store_is_kept_and_its_overlap_found()
+    {
+        let (mut seed, heuristic) = ovmf_seeds();
+        let named = ap(0xFFC0_0000, 0x10_0000);
+        seed.push(named);
+        let stride = size_of::<EfiMemoryDescriptor>();
+        for (descs, flash) in ovmf_maps()
+        {
+            let out = run_derive_with(&descs, stride, &seed, &heuristic);
+            assert!(pairs(&out).contains(&(0xFFC0_0000, 0x10_0000)), "{flash:?}");
+            let uefi_map = MemoryMapResult {
+                buffer_phys: descs.as_ptr() as u64,
+                buffer_size: std::mem::size_of_val(descs.as_slice()),
+                map_size: std::mem::size_of_val(descs.as_slice()),
+                map_key: 0,
+                descriptor_size: stride,
+            };
+            // SAFETY: `descs` is a live, aligned descriptor array covering
+            // `map_size`.
+            let map = unsafe { RawDescriptors::new(&uefi_map) };
+            assert_eq!(mmio_overlap(&map, named), flash);
+            for s in &seed[..4]
+            {
+                assert_eq!(mmio_overlap(&map, *s), None, "{flash:?}");
+            }
+        }
     }
 }

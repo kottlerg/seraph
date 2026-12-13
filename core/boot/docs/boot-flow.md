@@ -283,7 +283,8 @@ A third extraction, run in step 9, produces **seed entries** for `mmio_apertures
 transports from the firmware tables, the arch's platform-default MMIO apertures the ACPI seeder
 appends ([acpi.md](acpi.md) § Tables Consumed), and the GOP framebuffer. Each seed is clipped to
 the memory map (named seeds lose the RAM-class and firmware-exclusive ranges, heuristic PCI
-windows every non-MMIO range) and merged there with the UEFI memory map's `MemoryMappedIO` regions
+windows every range the map describes) and merged there; the UEFI memory map's `MemoryMappedIO`
+regions, which the firmware keeps for its runtime services, are no source of their own
 (firmware-parsing.md § [`mmio_apertures`
 construction](firmware-parsing.md#mmio_apertures-construction)).
 
@@ -433,7 +434,7 @@ this donated page after consuming them. The `version` field is set to
 | `acpi_rsdp` | Physical address of ACPI RSDP from step 5; zero if GUID absent |
 | `device_tree` | Physical address of DTB from step 5; zero if GUID absent |
 | `kernel_mmio` | Arch-specific MMIO bases and riscv64 hart facts, extracted from the firmware tables discovered in step 5 and written here in step 9 (see [firmware-parsing.md](firmware-parsing.md)). MMIO bases the extractor cannot populate stay zero and the kernel falls back to its compiled-in defaults, except the riscv64 `aplics` and `imsic` fields, empty or zero when neither source reports them, which the kernel requires: a zero `imsic` halts it at [Phase 4](../../kernel/docs/initialization.md#phase-4-typed-memory-cap-surface), and an empty `aplics` at Phase 5; a zero riscv64 `timebase_freq` or missing Sstc, Svpbmt, Svinval, Svnapot or Ssaia `hart_caps` bit is fatal at kernel [Phase 5](../../kernel/docs/initialization.md#phase-5-architecture-hardware-initialisation); a missing Zawrs bit only makes the kernel idle in WFI. |
-| `mmio_apertures` | Coarse `{phys_base, size}` array assembled in step 9 (UEFI MMIO regions merged with the firmware-table and framebuffer seeds, each seed clipped to the memory map as firmware-parsing.md § Firmware exclusion defines), in pages allocated in step 6 and sized from the entry array's capacity and the seeders' seed counts (`memory_map::aperture_capacity`). Empty if no MMIO regions were reported. |
+| `mmio_apertures` | Coarse `{phys_base, size}` array assembled in step 9 (the firmware-table, arch-default and framebuffer seeds merged, each clipped to the memory map as firmware-parsing.md § Firmware exclusion defines; the map's MMIO regions are no source), in pages allocated in step 6 and sized from the entry array's capacity and the seeders' seed counts (`memory_map::aperture_capacity`). Empty if no source names a window. |
 | `cpu_count` | Count of distinct hardware IDs among the enabled or online-capable Local APIC / Local x2APIC entries from MADT (x86-64) or the enabled RINTC entries (RISC-V), the BSP counted once whether or not the MADT lists it, capped at `MAX_CPUS`; or the DTB hart count (RISC-V); always ≥ 1 |
 | `bsp_id` | APIC ID of the BSP (x86-64) or boot hart ID from `EFI_RISCV_BOOT_PROTOCOL` (RISC-V) |
 | `cpu_ids` | Physical address of the per-CPU hardware identifiers, `cpu_count` `u32`s in pages of their own allocated in step 5; `cpu_ids[0] == bsp_id` |

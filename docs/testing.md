@@ -743,24 +743,31 @@ the `kaslr` case.
 Whether the running system can change and delete a firmware variable written with the boot-chain
 lock's attributes decides whether the lock is in force on a firmware ([boot-media.md](boot-media.md)
 § Firmware Variable Store). ktest's case `integration::varstore_isolation` (Tier 2, in every ktest
-boot on both architectures) maps the variable store's flash, at each base the architecture's
-`varstore` module names, through the boot `Mmio` aperture that covers it, finds the one valid
+boot on both architectures) looks for a boot `Mmio` aperture over the variable store's flash, at
+each base the architecture's `varstore` module names, and where one covers a base maps the flash
+through it, finds the one valid
 `SecurityFloor` record, and from child threads changes its data and deletes it as the firmware's
 flash driver does (one 32-bit command on riscv64's two 16-bit devices, byte by byte on x86_64's
 8-bit one), then, when both reached the flash, writes it anew in the erased space after the last
 record. It logs each attempt as reached, unchanged, other or faulted with its cause, and ends with
 one verdict line: `writable` when the three reached the flash, `refused` when the change and the
 delete each left it unchanged or faulted and the record reads back intact, `unreachable` when no
-aperture covers a base. It fails on any other result: no firmware volume at any covered base, no
-healthy store or no valid record behind one, mixed outcomes, or a restore that did not reach the
-flash. The verdict is judged by `cargo xtask test varstore` (on the ktest bundle), which boots each
-firmware of its run table, each on a fresh store seeded with `SecurityFloor` at the build's floor,
+aperture reaches into the window at any base. It fails on any other result: an aperture that
+reaches into a window without covering it, no firmware volume at any covered base, no healthy store
+or no valid record behind one, mixed outcomes, or a restore that did not reach the flash. The
+bootloader hands on no aperture over the store
+([core/boot/docs/firmware-parsing.md](../core/boot/docs/firmware-parsing.md) § Firmware
+exclusion), so on a launch with no test-only window the case asserts that exclusion. The verdict is
+judged by `cargo xtask test varstore` (on the ktest bundle), which boots each firmware of its run
+table, each on a fresh store seeded with `SecurityFloor` at the build's floor,
 to the case's verdict, requires the verdict measured on that firmware and the bootloader's line that
 the lock is not in force where that firmware logs it, and compares the store file with its state
-before the boot. The runs are riscv64's EDK2 (`writable`), and on x86_64 OVMF without SMM
-(`writable`), OVMF with SMM (`unreachable`), and OVMF with SMM with an ACPI `MCFG` that names a
-window at the store's flash, so the bootloader hands the flash on and the case's write reaches the
-device as the kernel's would (`refused`). After `writable` the seeded record must be changed and
+before the boot. The runs are riscv64's EDK2 (`unreachable`), and on x86_64 OVMF without SMM
+(`unreachable`), OVMF with SMM (`unreachable`), and each OVMF build again with an ACPI `MCFG`
+that names a window at the store's flash, so the bootloader hands the flash on as a named window and
+the case's write reaches the device as the kernel's would: without SMM (`writable`), with SMM
+(`refused`). riscv64 has no such run: QEMU refuses `-acpitable` there, and the EDK2 publishes no
+device tree to name a window in. After `writable` the seeded record must be changed and
 deleted, and the one valid `SecurityFloor` the record the case restored, holding the same floor, and
 a second boot of the same store must read that floor; after `refused` or `unreachable` the seeded
 record must be the one valid `SecurityFloor`, unchanged. A firmware whose result changes changes its
@@ -2015,7 +2022,7 @@ the `vmgenid` case's save/restore boot pair, the `storage-roles` case's five boo
 case's boot, the `launch-stall` case's boot, and the `shutdown` case's boots, nine on x86_64 (the
 reboot, the power button and the seven core deaths) and eight on riscv64.
 The `ktest` cell's cases are the `kaslr` case's three boots, the `pstore` case's three and the
-`varstore` case's, four on x86_64 and two on riscv64; the
+`varstore` case's, five on x86_64 and one on riscv64; the
 `svctest` cell has none. The terminal and wedge boots have *no* shutdown-invoking harness: the
 `terminal` and `wedge` cases compute the verdict host-side and kill QEMU themselves. The reboot
 boot's fixture invokes `REBOOT`, the host reads the reset over QMP, and QEMU exits on its own. Each

@@ -34,8 +34,8 @@
 //! entries `pwrmgr.shutdown`, `acpid.power`, `swapd.restore`,
 //! `sessiond.operator` and `crashd.core`) resolve only through a recipe's
 //! `seed = ...` line, and `QUERY_ENDPOINT` answers them `UNKNOWN_NAME`. A
-//! client-kind entry with no rights, such as `stopsrc.ctl:client` in test
-//! images, is public. A name resolves to a SEND
+//! client-kind entry with no rights, such as `stopsrc.ctl:client` in an svctest
+//! image, is public. A name resolves to a SEND
 //! without `GRANT`, apart from [`published_names::DEVMGR_BIND`](crate::published_names::DEVMGR_BIND), which its
 //! seeds receive with `GRANT`, since `devmgr_labels::BIND_DRIVERS` moves a cap
 //! to devmgr, [`published_names::MEMMGR_SWAP`](crate::published_names::MEMMGR_SWAP), whose seeds move caps to memmgr,

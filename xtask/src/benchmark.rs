@@ -1136,14 +1136,18 @@ pub enum Rewrite
 /// A file changes when `rewrite` is `Rewrite::All`, when one of its gated measurements (in
 /// host mode, any of them) moved (`Verdict::moved`), with `Rewrite::MovedOrUnbanded` when
 /// one of its measurements has no band (`Verdict::NoBand`), or when its benchmark measures
-/// lines its file lacks or lacks lines its file holds. Each written file
+/// lines its file lacks or lacks lines its file holds, or when `named` names
+/// its benchmark (`bench-baseline --bench`, a benchmark a change moved on
+/// purpose, inside its band or past it). Each written file
 /// holds every measurement of its benchmark that the runs made, at its
 /// lowest value, as the statistic the runs measured it by. A file whose benchmark no run measured is removed, unless the
 /// runs measured nothing of its suite: that suite's boot did not run (a bench
 /// cell that skipped its ktest boots), and its files are left as they are.
 ///
 /// # Errors
-/// A run set with a measurement some run missed, or with a `FAIL` line: a
+/// A name in `named` that no run measured, so that a mistyped name refuses
+/// the rewrite instead of rewriting nothing. A run set with a measurement
+/// some run missed, or with a `FAIL` line: a
 /// baseline is regenerated from complete runs only. A gated measurement whose
 /// measured loops idled, or whose lines did not say ([`idled`]): its count
 /// holds host time, which a baseline does not record.
@@ -1153,6 +1157,7 @@ pub fn regenerate(
     stored: &BTreeMap<Key, Stored>,
     bands: &BTreeMap<Key, u64>,
     rewrite: Rewrite,
+    named: &[String],
 ) -> Result<BTreeMap<String, Option<String>>>
 {
     ensure!(
@@ -1179,12 +1184,21 @@ pub fn regenerate(
             row.key
         );
     }
+    if let Some(name) = named.iter().find(|name| {
+        !rows
+            .iter()
+            .any(|r| r.key.bench == **name && r.measured.is_some())
+    })
+    {
+        bail!("{name} is named by --bench, but no log measures it");
+    }
     let benches: BTreeSet<&str> = rows.iter().map(|r| r.key.bench.as_str()).collect();
     let mut out = BTreeMap::new();
     for bench in benches
     {
         let of_bench = rows.iter().filter(|r| r.key.bench == bench);
         let changed = rewrite == Rewrite::All
+            || named.iter().any(|name| name == bench)
             || of_bench.clone().any(|r| {
                 matches!(r.verdict, Verdict::New | Verdict::Missing)
                     || (r.verdict.moved() && (r.gated || mode == BenchMode::Host))
@@ -1643,6 +1657,7 @@ mod tests
             &base,
             &BTreeMap::new(),
             Rewrite::All,
+            &[],
         )
         .unwrap_err();
     }
@@ -1885,6 +1900,7 @@ mod tests
             &BTreeMap::new(),
             &BTreeMap::new(),
             Rewrite::All,
+            &[],
         );
         assert!(
             refused
@@ -1902,6 +1918,7 @@ mod tests
             &BTreeMap::new(),
             &BTreeMap::new(),
             Rewrite::All,
+            &[],
         )
         .unwrap();
         assert!(files["fsbench.write"].is_some());
@@ -2022,6 +2039,7 @@ mod tests
             &base,
             &BTreeMap::new(),
             Rewrite::Moved,
+            &[],
         )
         .unwrap();
         let names: Vec<&str> = files.keys().map(String::as_str).collect();
@@ -2040,6 +2058,7 @@ mod tests
             &base,
             &BTreeMap::new(),
             Rewrite::All,
+            &[],
         )
         .unwrap();
         let held = all["ktest.held"].as_deref().unwrap();
@@ -2047,6 +2066,111 @@ mod tests
             held.contains("cpus=1 unit=insns p50=1001")
                 && held.contains("cpus=4 unit=insns p50=5000")
         );
+    }
+
+    // Defect caught: a benchmark a change moved on purpose inside its band
+    // left at its old baseline, since only a move past the band rewrites a
+    // file; or naming it rewriting other in-band files too.
+    #[test]
+    fn a_named_benchmark_is_rewritten_inside_its_band_and_no_other_is()
+    {
+        let base = stored(&[
+            (key("meant", "", 1), 1000),
+            (key("meant", "", 4), 1000),
+            (key("held", "", 1), 1000),
+        ]);
+        let runs = [
+            log(1, "on", &[line("meant", 1, 1004), line("held", 1, 1004)]),
+            log(4, "on", &[line("meant", 4, 1200)]),
+        ];
+        let set = gather(BenchMode::Icount, &runs).unwrap();
+        let unnamed = regenerate(
+            BenchMode::Icount,
+            &set,
+            &base,
+            &BTreeMap::new(),
+            Rewrite::Moved,
+            &[],
+        )
+        .unwrap();
+        assert!(unnamed.is_empty(), "{unnamed:?}");
+        let named = regenerate(
+            BenchMode::Icount,
+            &set,
+            &base,
+            &BTreeMap::new(),
+            Rewrite::Moved,
+            &["ktest.meant".to_string()],
+        )
+        .unwrap();
+        assert_eq!(named.keys().collect::<Vec<_>>(), ["ktest.meant"]);
+        let meant = named["ktest.meant"].as_deref().unwrap();
+        assert!(
+            meant.contains("cpus=1 unit=insns p50=1004")
+                && meant.contains("cpus=4 unit=insns p50=1200"),
+            "{meant}"
+        );
+
+        // Host mode, whose bands are BANDS' lines: the same.
+        let runs = host_runs(&[("meant", &[101; 5]), ("held", &[101; 5])]);
+        let set = gather(BenchMode::Host, &runs).unwrap();
+        let base = stored(&[(key("meant", "", 4), 100), (key("held", "", 4), 100)]);
+        let bands: BTreeMap<Key, u64> = [(key("meant", "", 4), 500), (key("held", "", 4), 500)]
+            .into_iter()
+            .collect();
+        let named = regenerate(
+            BenchMode::Host,
+            &set,
+            &base,
+            &bands,
+            Rewrite::Moved,
+            &["ktest.meant".to_string()],
+        )
+        .unwrap();
+        assert_eq!(named.keys().collect::<Vec<_>>(), ["ktest.meant"]);
+    }
+
+    // Defect caught: a mistyped --bench name, or one of a benchmark the logs
+    // no longer measure, rewriting nothing and reporting success.
+    #[test]
+    fn a_named_benchmark_no_log_measures_refuses_the_rewrite()
+    {
+        let base = stored(&[(key("a", "", 1), 100), (key("gone", "", 1), 100)]);
+        let set = gather(BenchMode::Icount, &[log(1, "on", &[line("a", 1, 100)])]).unwrap();
+        for name in ["ktest.typo", "ktest.gone"]
+        {
+            let refused = regenerate(
+                BenchMode::Icount,
+                &set,
+                &base,
+                &BTreeMap::new(),
+                Rewrite::Moved,
+                &[name.to_string()],
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(refused.contains(name), "{refused}");
+        }
+    }
+
+    // Defect caught: a --bench name of a suite whose boot did not run (a bench
+    // cell that skipped its ktest boots) accepted, rewriting nothing.
+    #[test]
+    fn a_named_benchmark_of_a_suite_the_logs_do_not_measure_refuses_the_rewrite()
+    {
+        let set = gather(BenchMode::Icount, &[log(1, "on", &[line("a", 1, 100)])]).unwrap();
+        let base = stored(&[(key("a", "", 1), 100), (ubench_key(), 50)]);
+        let refused = regenerate(
+            BenchMode::Icount,
+            &set,
+            &base,
+            &BTreeMap::new(),
+            Rewrite::Moved,
+            &["ubench.ipc_rt".to_string()],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(refused.contains("ubench.ipc_rt"), "{refused}");
     }
 
     #[test]
@@ -2145,6 +2269,7 @@ mod tests
             &stored,
             &BTreeMap::new(),
             Rewrite::All,
+            &[],
         )
         .unwrap();
         assert_eq!(files.keys().collect::<Vec<_>>(), ["ktest.a", "ktest.gone"]);
@@ -2183,6 +2308,7 @@ mod tests
             &base,
             &BTreeMap::new(),
             Rewrite::Moved,
+            &[],
         )
         .unwrap();
         assert!(moved.is_empty(), "{moved:?}");
@@ -2192,6 +2318,7 @@ mod tests
             &base,
             &BTreeMap::new(),
             Rewrite::MovedOrUnbanded,
+            &[],
         )
         .unwrap();
         assert!(
@@ -2410,6 +2537,7 @@ mod tests
             &base,
             &BTreeMap::new(),
             Rewrite::Moved,
+            &[],
         )
         .unwrap();
         let text = files["ktest.grant"].clone().unwrap();

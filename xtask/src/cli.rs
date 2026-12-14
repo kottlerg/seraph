@@ -122,7 +122,8 @@ subcommands! {
 
         /// Compare the benchmark result lines of saved run logs (from `run --runs N --save-logs`)
         /// with the checked-in baselines of their mode and architecture: each measurement's lowest
-        /// p50 over the runs against its stored p50 and band. Icount mode fails on a gating
+        /// value over the runs (its p50, or in icount mode an amortized row's mean) against its
+        /// stored value and band. Icount mode fails on a gating
         /// measurement (one CPU, a benchmark not in `ICOUNT_IO_BOUND`) past its band in either
         /// direction, with no baseline, or whose measured loop idled or whose lines lack
         /// `idle_halts=`; on any measurement with a baseline that no run measured, four-CPU ones
@@ -133,8 +134,8 @@ subcommands! {
         /// Rewrite the benchmark baselines from the bench cell's artifacts of
         /// a CI run (icount mode), or from saved logs of this host (host
         /// mode): each baseline file whose measurements moved past their
-        /// bands, appeared or went, or every file with `--all`. See
-        /// xtask/README.md.
+        /// bands, appeared or went, each benchmark's file `--bench` names, or
+        /// every file with `--all`. See xtask/README.md.
         BenchBaseline(BenchBaselineArgs),
 
         /// Account for every instruction of each gated benchmark's measured
@@ -1810,6 +1811,13 @@ args! {
         /// each measurement with none, or with `--all` for each the logs made.
         #[arg(long, requires = "host")]
         pub bands: bool,
+
+        /// Rewrite this benchmark's baseline file (`<suite>.<name>`) from the
+        /// logs whatever its measurements' verdicts: a benchmark the change
+        /// moved on purpose, inside its band or past it. Repeatable; a name
+        /// no log measures refuses the rewrite before any file is written.
+        #[arg(long, value_name = "SUITE.NAME")]
+        pub bench: Vec<String>,
 
         /// The baselines root, which holds `<mode>/<arch>/`.
         #[arg(long, value_name = "DIR", default_value = "xtask/baselines/bench")]

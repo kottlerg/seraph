@@ -897,10 +897,13 @@ servers of a session's endpoints execute as built.
   changed at a time. CI's `fuzz` job runs it on a pull request whose change can affect it and the
   campaign for 30 minutes.
 - The `proofs` module of `shared/app-manifest/src/property.rs` proves the decoder's step by
-  induction ([testing.md](testing.md) § Bounded verification): the step from any state its
-  invariant admits on any key of up to 15 bytes and value of up to 4, an ask list on any input of
-  up to 16 bytes and every other field's value on any of up to 12. The loop over svc-grammar's
-  lines, the scan of the text's bytes and the accessors are left to `app-manifest`.
+  induction ([testing.md](testing.md) § Bounded verification): the reading of any key of up to 15
+  bytes, an `entry` step from any state its invariant admits on any value of up to 3 bytes, each
+  other field's step from any such state on each kind of value, each field's token form on any
+  token of up to 6 to 10 bytes, the ask reader (`app_manifest::ask`) on its prefixes, its long
+  words and the `:grant` suffix, one step of a list's walk from any point of it, and the first
+  token the walk reads. The loops over svc-grammar's lines and over a list's tokens, the scan of the
+  text's bytes and the accessors are left to `app-manifest`.
 - Each other decoder the planned mitigations add (the profile and image-policy grammar, and the
   new requests of procmgr, sessiond, vfsd, logd and the view service) lands with its property,
   seeds, fuzz target and proof harnesses in the Issue that builds it.

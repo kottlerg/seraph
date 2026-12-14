@@ -118,11 +118,12 @@ entry's interpreter.
 ## Fuzzing and proofs
 
 The property `property::manifest_holds` checks the decoder against the property's own reading of
-the grammar, the accessors of a taken manifest, and the agreement check against seals encoded from
-it, one compared field changed at a time. The fuzz target `app-manifest` (`xtask/fuzz/targets`)
-drives it, a unit test replays `fuzz/app-manifest/` on every `cargo xtask test`, and the
-`proofs` module proves the decoder's step from any state and each field's value form on short
-inputs ([docs/testing.md](../../docs/testing.md) § Fuzzing, § Bounded verification).
+the grammar, the ask reader, the accessors of a taken manifest, and the agreement check against
+seals encoded from it, one compared field changed at a time. The fuzz target `app-manifest`
+(`xtask/fuzz/targets`) drives it, a unit test replays `fuzz/app-manifest/` on every
+`cargo xtask test`, and the `proofs` module proves, on short inputs, the decoder's step from any
+state, each token form, the ask reader, and one step of a list's walk
+([docs/testing.md](../../docs/testing.md) § Fuzzing, § Bounded verification).
 
 ---
 

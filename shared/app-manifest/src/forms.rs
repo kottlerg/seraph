@@ -172,6 +172,16 @@ pub struct TokenIter<'a>
     rest: &'a [u8],
 }
 
+#[cfg(kani)]
+impl<'a> TokenIter<'a>
+{
+    /// The bytes the walk has not read yet.
+    pub(crate) const fn rest(&self) -> &'a [u8]
+    {
+        self.rest
+    }
+}
+
 impl<'a> Iterator for TokenIter<'a>
 {
     type Item = &'a [u8];
@@ -359,6 +369,29 @@ pub(crate) fn in_form(field: Field, token: &[u8]) -> Result<(), Refusal>
     if formed { Ok(()) } else { Err(Refusal::Form) }
 }
 
+/// One step of the walk of a list of `field`: `token`, after `previous` and
+/// `count` tokens in all. The count with `token`, or its refusal: its
+/// screen, then its form, then its order, then the bound on the groups.
+pub(crate) fn walk_step(
+    field: Field,
+    previous: Option<&[u8]>,
+    count: usize,
+    token: &[u8],
+) -> Result<usize, Refusal>
+{
+    in_form(field, token)?;
+    if previous.is_some_and(|before| ident::key_cmp(before, token) != Ordering::Less)
+    {
+        return Err(Refusal::Order);
+    }
+    let count = count.saturating_add(1);
+    if field == Field::Groups && count > GROUPS_MAX
+    {
+        return Err(Refusal::TooMany);
+    }
+    Ok(count)
+}
+
 /// Check `value` as the value of `field`: one token in its form, or a list
 /// of one or more tokens, each in its form, strictly ascending, and at most
 /// [`GROUPS_MAX`] groups.
@@ -377,16 +410,7 @@ pub fn check(field: Field, value: &[u8]) -> Result<(), Refusal>
     let mut count = 0usize;
     for token in Tokens::new(value)
     {
-        in_form(field, token)?;
-        if previous.is_some_and(|before| ident::key_cmp(before, token) != Ordering::Less)
-        {
-            return Err(Refusal::Order);
-        }
-        count = count.saturating_add(1);
-        if field == Field::Groups && count > GROUPS_MAX
-        {
-            return Err(Refusal::TooMany);
-        }
+        count = walk_step(field, previous, count, token)?;
         previous = Some(token);
     }
     if previous.is_none()

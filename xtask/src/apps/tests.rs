@@ -42,7 +42,7 @@ fn app(mut files: Vec<FileSpec>) -> AppSpec
     files.push(file(
         "manifest",
         Role::Data,
-        b"entry = app\nexec = bin/app\n",
+        b"entry = app\nexec = bin/app\npresents = none\ncallers = any\n",
     ));
     AppSpec {
         identifier: "org.example.app".to_owned(),
@@ -104,6 +104,60 @@ fn the_packer_refuses_an_app_no_reader_admits()
         });
     }
     assert!(refused(&interpreted).contains("no app of the set is org.example.interp"));
+}
+
+// Defect caught: the packer signing an app whose manifest the view service
+// refuses: one that does not decode, or one that disagrees with the seal in an
+// entry's field, in the entries it states, or in the groups.
+#[test]
+fn the_packer_refuses_a_manifest_that_disagrees_with_the_seal()
+{
+    let stated = "entry = app\nexec = bin/app\npresents = none\ncallers = any\n";
+    let cases = [
+        (
+            "entry = app\nexec = bin/app\n".to_owned(),
+            "does not decode",
+        ),
+        (
+            stated.replace("presents = none", "presents = terminal"),
+            "entry app's `presents` differs",
+        ),
+        (
+            stated.replace("bin/app", "bin/other"),
+            "entry app's `exec` differs",
+        ),
+        (
+            stated.replace("callers = any\n", ""),
+            "entry app's `callers` differs",
+        ),
+        (
+            format!("{stated}hidden = yes\n"),
+            "entry app's `hidden` differs",
+        ),
+        (
+            format!("{stated}interpreter = yes\n"),
+            "entry app's `interpreter` differs",
+        ),
+        (
+            format!("{stated}entry = other\nexec = bin/app\npresents = none\n"),
+            "the manifest states entry other",
+        ),
+        (
+            format!("groups = org.example.group\n{stated}"),
+            "the groups differ",
+        ),
+        (String::new(), "the seal names entry app"),
+    ];
+    for (text, expected) in cases
+    {
+        let mut spec = app(vec![file("bin/app", Role::Program, b"program")]);
+        for manifest in spec.files.iter_mut().filter(|file| file.path == "manifest")
+        {
+            manifest.bytes = text.clone().into_bytes();
+        }
+        let error = refused(&spec);
+        assert!(error.contains(expected), "{text:?}: {error}");
+    }
 }
 
 /// The files of the app directory `packed` would write, by path from it.

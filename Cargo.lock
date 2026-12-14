@@ -1569,6 +1569,7 @@ dependencies = [
 name = "xtask"
 version = "0.1.6"
 dependencies = [
+ "app-manifest",
  "bench",
  "boot-policy",
  "boot-protocol",

@@ -313,17 +313,17 @@ they fit and in sub-listings otherwise. It refuses an app no reader would admit:
 other than program or data, a path whose first component is a name the app's directory holds beside
 its files (`seal`, `seal.<n>`; `objsig::app::store`), two files of one path, no `manifest` file, an
 entry whose executable is no program-role file, an interpreted entry whose interpreter the set does
-not hold as an entry marked `interpreter`, and every form the seal's encoder refuses. Design intent:
-it also refuses a manifest that disagrees with the seal, once the manifest decoder lands (#2129);
-until then it checks only that the manifest is present (`src/apps/manifest.rs`). It signs the seal
-with the app role alone under the identifier, and writes the app's directory, named by the seal hash
-in hex, with the files, the signed seal and its sub-listings. A set (`encode_set`) holds a row per
-app, the identifier, the pin of the root its seal's chain ends in, the seal hash, and the command
-names of its unhidden `terminal` and `none` entries, refuses two rows of one identifier, and carries
-the `sequence` `APP_SET_SEQUENCE`, 1 ([docs/signing.md](../docs/signing.md) § Seals and Sets says
-who raises it). The pack signs each set with the configuration role under its install path, and
-writes its sub-listings beside it as `<set>.0` onwards. The pack rewrites each store whole, so it
-holds exactly the directories of its set's rows.
+not hold as an entry marked `interpreter`, a manifest that does not decode or disagrees with the
+seal (`src/apps/manifest.rs`, through `shared/app-manifest`), and every form the seal's encoder
+refuses. It signs the seal with the app role alone under the identifier, and writes the app's
+directory, named by the seal hash in hex, with the files, the signed seal and its sub-listings. A
+set (`encode_set`) holds a row per app, the identifier, the pin of the root its seal's chain ends
+in, the seal hash, and the command names of its unhidden `terminal` and `none` entries, refuses two
+rows of one identifier, and carries the `sequence` `APP_SET_SEQUENCE`, 1
+([docs/signing.md](../docs/signing.md) § Seals and Sets says who raises it). The pack signs each set
+with the configuration role under its install path, and writes its sub-listings beside it as
+`<set>.0` onwards. The pack rewrites each store whole, so it holds exactly the directories of its
+set's rows.
 
 The image set, `/system/config/apps.set`, and the image store, `/system/apps/`, hold no app, since
 no program of the image is one yet. The test sets (`src/apps/test_sets.rs`) are written when the

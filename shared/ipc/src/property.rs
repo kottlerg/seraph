@@ -426,6 +426,16 @@ pub(crate) fn any_message<const N: usize>() -> IpcMessage
     message(kani::any(), &caps[..count], &data[..len])
 }
 
+/// Any name of 1 to `N` bytes of any value, for the proofs of the app
+/// blocks' encoders: `N` past a word reaches a block of two words.
+#[cfg(kani)]
+pub(crate) fn any_name<const N: usize>(bytes: &[u8; N]) -> &[u8]
+{
+    let len: usize = kani::any();
+    kani::assume(len >= 1 && len <= N);
+    &bytes[..len]
+}
+
 /// Data word `i` of `msg`, or 0 past its count (`IpcMessage::word`'s
 /// contract).
 fn word_of(msg: &IpcMessage, i: usize) -> u64
@@ -3546,6 +3556,17 @@ fn entry_blocks(msg: &IpcMessage, at: usize) -> Option<(&[u8], &[u8])>
 /// request of the same label, is read back the same.
 pub(crate) fn create_from_app_request_holds(req: &IpcMessage)
 {
+    if let Some((at, read)) = create_from_app_request_decoded(req)
+    {
+        app_target_round_trip_holds(req.label, at, read);
+    }
+}
+
+/// The decode half of [`create_from_app_request_holds`]: [`AppTarget::decode`]
+/// reads `req`'s app block as that function states. Returns the word the
+/// block starts at and what was read, for the round trip.
+pub(crate) fn create_from_app_request_decoded(req: &IpcMessage) -> Option<(usize, AppTarget<'_>)>
+{
     let mut at = 0usize;
     if req.label & CREATE_ARGV_ENV != 0
     {
@@ -3599,15 +3620,12 @@ pub(crate) fn create_from_app_request_holds(req: &IpcMessage)
             );
         }
     }
-    if let Some(read) = decoded
-    {
-        app_target_round_trip_holds(req.label, at, read);
-    }
+    decoded.map(|read| (at, read))
 }
 
 /// [`AppTarget::encode`] of `read`, placed at word `at` of a request
 /// labelled `label`, is read back by [`AppTarget::decode`] as `read`.
-fn app_target_round_trip_holds(label: u64, at: usize, read: AppTarget<'_>)
+pub(crate) fn app_target_round_trip_holds(label: u64, at: usize, read: AppTarget<'_>)
 {
     let mut block = [0u64; APP_TARGET_MAX_WORDS];
     let count = read.encode(&mut block);
@@ -3656,6 +3674,17 @@ fn app_target_round_trip_holds(label: u64, at: usize, read: AppTarget<'_>)
 /// [`IdentityAnswer::encode`], is read back the same.
 pub(crate) fn identity_answer_holds(reply: &IpcMessage)
 {
+    if let Some(read) = identity_answer_decoded(reply)
+    {
+        identity_round_trip_holds(reply.label, read);
+    }
+}
+
+/// The decode half of [`identity_answer_holds`]: [`IdentityAnswer::decode`]
+/// reads `reply` as that function states. Returns what was read, for the
+/// round trip.
+pub(crate) fn identity_answer_decoded(reply: &IpcMessage) -> Option<IdentityAnswer<'_>>
+{
     let decoded = IdentityAnswer::decode(reply);
     let flags = reply.word(0);
     let expected = if reply.word_count() == 0 || flags & !IDENTITY_FLAGS != 0
@@ -3693,15 +3722,12 @@ pub(crate) fn identity_answer_holds(reply: &IpcMessage)
             "a QUERY_IDENTITY record's words were misread"
         );
     }
-    if let Some(read) = decoded
-    {
-        identity_round_trip_holds(reply.label, read);
-    }
+    decoded
 }
 
 /// [`IdentityAnswer::encode`] of `read` in a reply labelled `label` is read
 /// back by [`IdentityAnswer::decode`] as `read`.
-fn identity_round_trip_holds(label: u64, read: IdentityAnswer<'_>)
+pub(crate) fn identity_round_trip_holds(label: u64, read: IdentityAnswer<'_>)
 {
     let mut words = [0u64; IDENTITY_REPLY_MAX_WORDS];
     let sent = read

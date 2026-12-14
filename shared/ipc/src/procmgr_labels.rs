@@ -2067,9 +2067,18 @@ mod proofs
     //! entries, and its app requests and replies (`crate::property`) on every
     //! input up to the bounds below.
 
-    use super::LIST_CHILDREN_WORDS_PER_ENTRY;
+    use super::{
+        AppTarget, CREATE_APP_OWN_PROGRAM, CREATE_ARGV_ENV, CREATE_FROM_APP, CREATE_MEMORY_MAX,
+        IDENTITY_FLAGS, IDENTITY_RECORDED, IdentityAnswer, IdentityRecord,
+        LIST_CHILDREN_WORDS_PER_ENTRY, create_app_word,
+    };
     use crate::property;
     use crate::svcmgr_labels::NAME_WORDS;
+
+    /// A `CREATE_FROM_APP` label of the own-program form that flags the
+    /// argv/env header and the memory max, so its block starts at word 5.
+    const OWN_PROGRAM_PAST_FIELDS: u64 =
+        CREATE_FROM_APP | CREATE_APP_OWN_PROGRAM | CREATE_ARGV_ENV | CREATE_MEMORY_MAX;
 
     /// The longest list reply the harness reads: the count, one child entry and
     /// a word of a second.
@@ -2180,33 +2189,127 @@ mod proofs
     {
         property::read_app_file_request_holds(&property::any_message::<18>());
     }
-    /// Every request of up to 20 data words has its `CREATE_FROM_APP` app
-    /// block decoded exactly and read back as it was built: 20 words reach,
-    /// for a label with neither the argv/env header nor the memory max, the
-    /// pin, the hash and one-word identifier and entry names, and every
-    /// refusal of either block, and a program path of up to 144 bytes; a
-    /// label that flags either field moves the block by its words. The
-    /// decoder reads the pin and the hash by their places alone, and the
-    /// blocks as `name_block` does, whose own proof covers longer blocks. The
-    /// longest loop is the harness's fill of the 20 words, so an unwind bound
-    /// of 21 covers it.
+    /// Every request of up to 20 data words labelled `CREATE_FROM_APP` alone
+    /// has its entry form's app block decoded exactly at word 0: 20 words
+    /// reach the pin, the hash and one-word identifier and entry names, and
+    /// every refusal of either block. The decoder reads the pin and the hash
+    /// by their places alone, and the blocks as `name_block` does, whose own
+    /// proof covers longer blocks. The label is fixed so the block's word is
+    /// a constant, as each label's is; [`every_app_program_path_is_decoded_after_its_fields`]
+    /// proves the block found past the fields a label flags. The round trip
+    /// of what it reads is [`every_app_entry_is_read_back_as_it_was_built`]'s.
+    /// The longest loop is the harness's fill of the 20 words, so an unwind
+    /// bound of 21 covers it.
     #[kani::proof]
     #[kani::unwind(21)]
-    fn every_create_from_app_request_is_decoded_in_place()
+    fn every_create_from_app_entry_is_decoded_in_place()
     {
-        property::create_from_app_request_holds(&property::any_message::<20>());
+        let mut msg = property::any_message::<20>();
+        msg.label = CREATE_FROM_APP;
+        let _ = property::create_from_app_request_decoded(&msg);
     }
 
-    /// Every reply of up to 20 data words is decoded as a `QUERY_IDENTITY`
-    /// answer exactly and read back as it was built: 20 words reach the flags,
-    /// the pin, the hash and one-word names, every refusal of the flags and
-    /// of either name block. Bounds as for
-    /// [`every_create_from_app_request_is_decoded_in_place`].
+    /// Every request of up to 13 data words labelled `CREATE_FROM_APP` with
+    /// `CREATE_APP_OWN_PROGRAM`, the argv/env header and the memory max has
+    /// its program path decoded exactly at word 5, past the fields' 5 words:
+    /// 13 words reach a path of up to 56 bytes and every refusal of its
+    /// block. The round trip of what it reads is
+    /// [`every_app_program_path_is_read_back_as_it_was_built`]'s. The longest
+    /// loop is the harness's fill of the 13 words, so an unwind bound of 14
+    /// covers it.
     #[kani::proof]
-    #[kani::unwind(21)]
+    #[kani::unwind(14)]
+    fn every_app_program_path_is_decoded_after_its_fields()
+    {
+        let mut msg = property::any_message::<13>();
+        msg.label = OWN_PROGRAM_PAST_FIELDS;
+        let _ = property::create_from_app_request_decoded(&msg);
+    }
+
+    /// Every entry-form app block of names of up to 9 bytes, one past a word
+    /// so either name takes one word or two, encoded and placed at word 0 of
+    /// a request labelled `CREATE_FROM_APP`, is read back as it was built.
+    /// The encoder writes each name as `with_name_block` does, a word per 8
+    /// bytes, so a longer name repeats the two-word case. The longest loop is
+    /// the comparison of a name's up to 9 bytes, so an unwind bound of 10
+    /// covers it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_app_entry_is_read_back_as_it_was_built()
+    {
+        let first: [u8; 9] = kani::any();
+        let second: [u8; 9] = kani::any();
+        let read = AppTarget::Entry {
+            pin: kani::any(),
+            seal_hash: kani::any(),
+            identifier: property::any_name(&first),
+            entry: property::any_name(&second),
+        };
+        property::app_target_round_trip_holds(CREATE_FROM_APP, 0, read);
+    }
+
+    /// Every program path of up to 9 bytes, encoded and placed at word 5 of a
+    /// request labelled as for [`every_app_program_path_is_decoded_after_its_fields`],
+    /// is read back as it was built. Bounds as for
+    /// [`every_app_entry_is_read_back_as_it_was_built`].
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_app_program_path_is_read_back_as_it_was_built()
+    {
+        let path: [u8; 9] = kani::any();
+        let read = AppTarget::OwnProgram {
+            path: property::any_name(&path),
+        };
+        property::app_target_round_trip_holds(
+            OWN_PROGRAM_PAST_FIELDS,
+            create_app_word(OWN_PROGRAM_PAST_FIELDS),
+            read,
+        );
+    }
+
+    /// Every reply of up to 21 data words is decoded as a `QUERY_IDENTITY`
+    /// answer exactly: 21 words reach the flags, the pin, the hash and
+    /// one-word names, every refusal of the flags and of either name block.
+    /// The decoder reads no label, which the harness fixes. The round trip of
+    /// what it reads is [`every_identity_answer_is_read_back_as_it_was_built`]'s. The longest
+    /// loop is the harness's fill of the 21 words, so an unwind bound of 22
+    /// covers it.
+    #[kani::proof]
+    #[kani::unwind(22)]
     fn every_identity_answer_is_decoded_exactly()
     {
-        property::identity_answer_holds(&property::any_message::<20>());
+        let mut reply = property::any_message::<21>();
+        reply.label = 0;
+        let _ = property::identity_answer_decoded(&reply);
+    }
+
+    /// Every `QUERY_IDENTITY` answer, unrecorded or a record of any flags
+    /// `IDENTITY_RECORDED` is among and names of up to 9 bytes, encoded in a
+    /// reply of any label, is read back as it was built. Bounds as for
+    /// [`every_app_target_is_read_back_as_it_was_built`].
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_identity_answer_is_read_back_as_it_was_built()
+    {
+        let first: [u8; 9] = kani::any();
+        let second: [u8; 9] = kani::any();
+        let flags: u64 = kani::any();
+        kani::assume(flags & IDENTITY_RECORDED != 0 && flags & !IDENTITY_FLAGS == 0);
+        let read = if kani::any()
+        {
+            IdentityAnswer::Unrecorded
+        }
+        else
+        {
+            IdentityAnswer::Recorded(IdentityRecord {
+                flags,
+                pin: kani::any(),
+                seal_hash: kani::any(),
+                identifier: property::any_name(&first),
+                entry: property::any_name(&second),
+            })
+        };
+        property::identity_round_trip_holds(kani::any(), read);
     }
 }
 

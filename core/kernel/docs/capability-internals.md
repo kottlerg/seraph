@@ -778,7 +778,7 @@ Per-type vocabularies (bit positions within each type's own space):
 
 ```text
 Memory        MAP=0  WRITE=1  EXECUTE=2  RETYPE=3
-AddressSpace  MAP=0  READ=1   CONTROL=2
+AddressSpace  MAP=0  READ=1   CONTROL=2  HOLD=3
 Endpoint      SEND=0 RECEIVE=1 GRANT=2 IDENTIFY=3
 Notification  NOTIFY=0 WAIT=1
 EventQueue    POST=0 RECV=1

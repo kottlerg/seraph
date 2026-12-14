@@ -442,14 +442,16 @@ pub fn sys_cap_create_notification(tf: UserFrame) -> Result<u64, SyscallError>
 ///   [`LeafPiece::map_page`](crate::mm::address_space::LeafPiece::map_page)
 ///   for intermediate PT levels.
 ///
-/// Inserts a cap with `MAP | CONTROL` rights into the caller's `CSpace`,
-/// plus `READ` when the source Memory cap carries `MemRights::PHYS`: `READ`
-/// gates `SYS_ASPACE_QUERY`, which returns physical addresses, so only a
-/// holder of the physical-address right mints it. `CONTROL` lets the creator
-/// register terminal-end death observers on the address space via
-/// `SYS_ASPACE_BIND_NOTIFICATION`; derived copies handed to other components
-/// (e.g. memmgr) drop it via the `cap_derive` rights mask. Returns the new
-/// cap handle.
+/// Inserts a cap with `MAP | CONTROL | HOLD` rights into the caller's
+/// `CSpace`, plus `READ` when the source Memory cap carries `MemRights::PHYS`:
+/// `READ` gates `SYS_ASPACE_QUERY`, which returns physical addresses, so only
+/// a holder of the physical-address right mints it. `CONTROL` lets the
+/// creator register terminal-end death observers on the address space via
+/// `SYS_ASPACE_BIND_NOTIFICATION`, and `HOLD` lets it hold and release the
+/// space's threads (`SYS_ASPACE_HOLD`, `SYS_ASPACE_RELEASE`); derived copies
+/// handed to other components drop them via the copy or derive rights mask
+/// (the process's own copy keeps `CONTROL` and never `HOLD`). Returns the
+/// new cap handle.
 ///
 /// Augment-mode: seeds the carved pages onto the target AS's PT growth pool
 /// and credits `pt_growth_budget_bytes` with the pages seeded (record-page
@@ -684,11 +686,11 @@ pub fn sys_cap_create_aspace(tf: UserFrame) -> Result<u64, SyscallError>
 
     let created_rights = if source_has_phys
     {
-        AsRights::MAP | AsRights::READ | AsRights::CONTROL
+        AsRights::MAP | AsRights::READ | AsRights::CONTROL | AsRights::HOLD
     }
     else
     {
-        AsRights::MAP | AsRights::CONTROL
+        AsRights::MAP | AsRights::CONTROL | AsRights::HOLD
     };
     // SAFETY: cspace is the running thread's bound CSpace, validated non-null
     // above.

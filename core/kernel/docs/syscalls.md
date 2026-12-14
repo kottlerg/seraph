@@ -1026,8 +1026,8 @@ kernel's higher-half mapping is shared into a newly created address space automa
 | 1 | `augment_cap` | `0` for create-mode; otherwise an AddressSpace cap (Map rights) whose PT growth pool receives the carved pages |
 | 2 | `init_pages` | Pages to carve (create-mode requires `>= 2`: wrapper + root PT, remainder seed the PT growth pool) |
 
-**Return:** `rax`/`a0`: create-mode — new address space capability (Map + Control rights,
-plus Read when `memory_cap` carries the Memory `Phys` right); augment-mode — `0`.
+**Return:** `rax`/`a0`: create-mode — new address space capability (Map + Control + Hold
+rights, plus Read when `memory_cap` carries the Memory `Phys` right); augment-mode — `0`.
 `SyscallError` on failure.
 
 Read gates only `SYS_ASPACE_QUERY`, which returns physical addresses, so it is minted only
@@ -1044,8 +1044,9 @@ the pool, so a one-page donation can leave the budget unchanged. Read the budget
 `SYS_CAP_INFO` rather than assuming `init_pages` were added.
 
 `Control` lets the creator register terminal-end death observers via
-`SYS_ASPACE_BIND_NOTIFICATION`; copies handed to other components drop it via the
-`SYS_CAP_DERIVE` rights mask (see
+`SYS_ASPACE_BIND_NOTIFICATION`, and `Hold` lets it hold and release the space's threads
+(`SYS_ASPACE_HOLD`, `SYS_ASPACE_RELEASE`). Copies handed to other components drop `Hold`,
+and `Control` where they only map, through the copy or derive rights mask (see
 [capability-model.md](../../../docs/capability-model.md) § Address Space).
 
 **Capability requirements:** `memory_cap` (Retype); in augment-mode, `augment_cap` (Map).
@@ -4044,7 +4045,7 @@ instruction, so its memory and its threads' registers can be read as of one poin
 
 | # | Name | Description |
 |---|---|---|
-| 0 | `aspace_cap` | AddressSpace capability (Control rights) to hold |
+| 0 | `aspace_cap` | AddressSpace capability (Hold rights) to hold |
 
 **Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
 
@@ -4098,7 +4099,9 @@ stopper: `SYS_THREAD_START` of it returns `InvalidArgument`, and `SYS_THREAD_STO
 stopped before the hold, or during it, stays stopped at the release. A thread that exits or is
 killed during the hold stays `Exited`. Deleting the space's last capability during the hold tears
 it down as any other space, killing its threads (§ `SYS_CAP_DELETE`). A hold has no timeout: the
-space stays held until a holder of a Control capability to it releases it.
+space stays held until a holder of a Hold capability to it releases it. Only the space's creator
+and the copies it keeps carry Hold ([capability-model.md](../../../docs/capability-model.md)
+§ Address Space), so no copy a process holds of its own space, or passes on, holds or releases it.
 
 **Cost.** The walk holds the thread registry's lock, with interrupts disabled on the calling CPU,
 for one batch of threads at a time (`REGISTRY_BATCH_COST`, 64: a thread passed costs 1, one acted
@@ -4107,9 +4110,9 @@ the scheduler lock of the one CPU the thread resides on, as `SYS_THREAD_STOP` do
 the wait is one more walk, which takes that lock for each thread of the space: O(threads) per walk,
 whatever the CPU count.
 
-**Capability requirement:** `aspace_cap` must have Control rights.
+**Capability requirement:** `aspace_cap` must have Hold rights.
 
-**Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Control), `InvalidArgument` (the
+**Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Hold), `InvalidArgument` (the
 caller's own address space, whose hold would wait for its caller), `InvalidState` (the space is
 held, or a hold or a release of it is in progress), `Interrupted` (the caller was stopped, killed,
 or marked by a hold of its own space while it waited; the hold was undone, as a release undoes it,
@@ -4130,7 +4133,7 @@ usual.
 
 | # | Name | Description |
 |---|---|---|
-| 0 | `aspace_cap` | AddressSpace capability (Control rights) to release |
+| 0 | `aspace_cap` | AddressSpace capability (Hold rights) to release |
 
 **Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
 
@@ -4140,9 +4143,9 @@ tail of a switch or a wake already under way, which no other thread's progress g
 costs what the hold's does, with the scheduler lock of the CPU a thread resides on taken once for
 each thread started.
 
-**Capability requirement:** `aspace_cap` must have Control rights.
+**Capability requirement:** `aspace_cap` must have Hold rights.
 
-**Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Control), `InvalidState` (the
+**Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Hold), `InvalidState` (the
 space is not held: no hold was made, a release ended it, or a hold of it has not yet returned).
 
 ---

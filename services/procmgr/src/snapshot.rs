@@ -131,7 +131,7 @@ pub struct Context
 /// kernel refuses, never a slot another cap took.
 pub struct Target
 {
-    /// The target's `AddressSpace`, with the Control right the hold takes.
+    /// The target's `AddressSpace`, with the Hold right the hold takes.
     pub aspace: CapGuard,
     /// The target's main thread, through which its space is listed and read,
     /// and whose state is recorded at index 0.

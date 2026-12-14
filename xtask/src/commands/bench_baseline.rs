@@ -32,13 +32,15 @@ pub fn run(ctx: &BuildContext, args: &BenchBaselineArgs) -> Result<()>
     match (args.from_run, args.host)
     {
         (Some(id), false) => from_run(ctx, args, id),
-        (None, true) => rewrite(ctx, args, BenchMode::Host, &args.logs, None),
+        (None, true) => apply(&plan(ctx, args, BenchMode::Host, &args.logs, None)?),
         _ => bail!("give --from-run ID, or --host LOG..."),
     }
 }
 
 /// Download each architecture's bench artifact of CI run `id` and rewrite
-/// that architecture's icount baselines from its logs.
+/// that architecture's icount baselines from its logs. Both architectures
+/// are planned before either is written, so a refusal of one (a `--bench`
+/// name its logs do not measure, among others) writes nothing.
 fn from_run(ctx: &BuildContext, args: &BenchBaselineArgs, id: u64) -> Result<()>
 {
     let root = ctx
@@ -46,6 +48,7 @@ fn from_run(ctx: &BuildContext, args: &BenchBaselineArgs, id: u64) -> Result<()>
         .join("xtask")
         .join("bench-baseline")
         .join(id.to_string());
+    let mut plans = Vec::new();
     for arch in CELL_ARCHES
     {
         let dir = root.join(arch);
@@ -74,9 +77,9 @@ fn from_run(ctx: &BuildContext, args: &BenchBaselineArgs, id: u64) -> Result<()>
             bail!("artifact {name} of run {id} holds no run log");
         }
         let env = dir.join(ENV_FILE);
-        rewrite(ctx, args, BenchMode::Icount, &logs, Some(&env))?;
+        plans.push(plan(ctx, args, BenchMode::Icount, &logs, Some(&env))?);
     }
-    Ok(())
+    plans.iter().try_for_each(apply)
 }
 
 /// The `.log` files in `dir` and in each directory directly in it, sorted:
@@ -129,16 +132,29 @@ fn stored_bands(
     read_bands(dir, mode)
 }
 
-/// Rewrite the baselines of one mode and architecture from `logs`; the ENV
-/// file from `env` (the cell's), or from this host when `None`, when
-/// `--all` is given or the file does not exist yet.
-fn rewrite(
+/// The files one rewrite writes, worked out before any is written.
+struct Plan
+{
+    /// The baselines directory of the mode and architecture.
+    dir: PathBuf,
+    /// Each benchmark file's new content; `None` for a file to remove.
+    files: std::collections::BTreeMap<String, Option<String>>,
+    /// The ENV file's content, when it is to be written.
+    env: Option<String>,
+    /// The BANDS file's content, when `--bands` calibrated it.
+    bands: Option<String>,
+}
+
+/// Plan the rewrite of the baselines of one mode and architecture from
+/// `logs`; the ENV file from `env` (the cell's), or from this host when
+/// `None`, when `--all` is given or the file does not exist yet.
+fn plan(
     ctx: &BuildContext,
     args: &BenchBaselineArgs,
     mode: BenchMode,
     logs: &[PathBuf],
     env: Option<&Path>,
-) -> Result<()>
+) -> Result<Plan>
 {
     let runs = read_runs(logs)?;
     let set = gather(mode, &runs)?;
@@ -158,7 +174,6 @@ fn rewrite(
         Rewrite::Moved
     };
     let files = regenerate(mode, &set, &stored, &bands, which, &args.bench)?;
-    // Calibrated before any file is written, so a refusal writes nothing.
     let calibrated = if args.bands
     {
         Some(calibrate_bands(&runs, &bands, which)?)
@@ -167,7 +182,32 @@ fn rewrite(
     {
         None
     };
-    for (bench, content) in &files
+    let env = if args.all || !dir.join(ENV_FILE).exists()
+    {
+        Some(match env
+        {
+            Some(env) => std::fs::read_to_string(env)
+                .with_context(|| format!("reading {} (the cell's environment)", env.display()))?,
+            None => write_env(&host_env(ctx, mode, &set, &runs)?),
+        })
+    }
+    else
+    {
+        None
+    };
+    Ok(Plan {
+        dir,
+        files,
+        env,
+        bands: calibrated,
+    })
+}
+
+/// Write the files of `plan`.
+fn apply(plan: &Plan) -> Result<()>
+{
+    let dir = &plan.dir;
+    for (bench, content) in &plan.files
     {
         let path = dir.join(bench);
         if let Some(content) = content
@@ -181,27 +221,18 @@ fn rewrite(
             println!("removed {}", path.display());
         }
     }
-    if files.is_empty()
+    if plan.files.is_empty()
     {
         println!("{}: every baseline holds", dir.display());
     }
-    let env_path = dir.join(ENV_FILE);
-    if args.all || !env_path.exists()
+    for (name, content) in [(ENV_FILE, &plan.env), (BANDS_FILE, &plan.bands)]
     {
-        let content = match env
+        if let Some(content) = content
         {
-            Some(env) => std::fs::read_to_string(env)
-                .with_context(|| format!("reading {} (the cell's environment)", env.display()))?,
-            None => write_env(&host_env(ctx, mode, &set, &runs)?),
-        };
-        write_file(&env_path, &content)?;
-        println!("wrote {}", env_path.display());
-    }
-    if let Some(content) = calibrated
-    {
-        let path = dir.join(BANDS_FILE);
-        write_file(&path, &content)?;
-        println!("wrote {}", path.display());
+            let path = dir.join(name);
+            write_file(&path, content)?;
+            println!("wrote {}", path.display());
+        }
     }
     Ok(())
 }

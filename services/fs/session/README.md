@@ -44,9 +44,11 @@ driver's own words, which the crate stores and hands back.
 A driver implements `Driver`, and gives the crate these as data:
 
 - `Driver::release_backing(backing)`: drop the driver's hold on what backs a held page. The
-  crate calls it once per held page, after it revokes the client's cap on the page and deletes the
-  page's ancestor, with the sessions locked; it takes no memory and cannot fail. The fat driver
-  drops its cache slot's reference (`PageCache::release_slot`).
+  crate calls it once per held page it releases, after it revokes the client's cap on the page and
+  deletes the page's ancestor, with the sessions locked; it takes no memory and cannot fail. The
+  fat driver drops its cache slot's reference (`PageCache::release_slot`). A page the driver takes
+  off with `Sessions::take_held` is not given to it: the driver then revokes and deletes the
+  page's ancestor and drops its backing itself (the fat driver's eviction worker).
 - `Driver::fund_headroom()`: make free the `CSpace` slots one request takes; `false` is
   answered `TOO_MANY_OPEN` before the request takes anything.
 - A held page's `backing` word, given with the page to `Sessions::track`: what the page is to
@@ -86,8 +88,9 @@ copy of its liveness cap outside the driver, by `FS_UNMOUNT`, or by the driver's
 - **Pages.** A session's first page holds its session record and is held for the session's life;
   a later page leaves the session, handed back to the driver for release, when its last record
   does. A page memmgr refused or the window could not map leaves no record.
-- **Held pages.** An open holds at most the limit the driver passes. Each held page is given to
-  its release once: revoke its ancestor, delete it, `release_backing`. A page is queued for
+- **Held pages.** An open holds at most the limit the driver passes. Each held page is released
+  once: by the crate (revoke its ancestor, delete it, `release_backing`), or, for a page taken off
+  with `take_held`, by the driver, which does the same with its own backing. A page is queued for
   eviction at most once.
 - **Session end.** It releases every open of the session and every page they hold, revokes the
   copies of its liveness cap, deletes its charge-only handle, and gives back every page; it

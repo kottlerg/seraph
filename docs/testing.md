@@ -2736,7 +2736,7 @@ git diff --stat "$B" <head> -- services/devmgr/ shared/firmware-tables/ \
     core/kernel/src/arch/x86_64/msi.rs core/kernel/src/arch/x86_64/remap.rs services/vfsd/ \
     shared/storage-statement/ xtask/src/disk.rs xtask/src/gpt.rs xtask/src/fat.rs \
     xtask/src/commands/mkdisk.rs \
-    services/drivers/virtio/blk/ services/fs/fat/ \
+    services/drivers/virtio/blk/ services/fs/fat/ services/fs/session/ \
     services/drivers/virtio/input/ services/drivers/virtio/rng/ shared/hwrng-protocol/ \
     services/drivers/test-dma/ services/drivers/framebuffer/ \
     services/drivers/virtio/console/ services/fixtures/debug-echo/ \

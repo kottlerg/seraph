@@ -47,8 +47,11 @@ pub trait Driver
 {
     /// Drop the driver's hold on the page `backing` names, the word the
     /// driver gave with the page when it was held ([`pool::HeldPage::backing`]).
-    /// Called once per held page, after the client's cap on it is revoked and
-    /// its ancestor deleted; it takes no memory and cannot fail.
+    /// Called once per held page the crate releases, after the client's cap
+    /// on it is revoked and its ancestor deleted; it takes no memory and
+    /// cannot fail. A page taken off with [`sessions::Sessions::take_held`]
+    /// is not given to it: that caller revokes and deletes the ancestor and
+    /// drops the backing itself.
     fn release_backing(&self, backing: u64);
 
     /// Make free the `CSpace` slots one session request takes (a page cap,

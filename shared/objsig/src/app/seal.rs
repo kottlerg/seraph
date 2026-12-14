@@ -797,6 +797,28 @@ mod tests
         assert_eq!(exec(b"data"), Err(AppError::ExecRole));
     }
 
+    // Defect caught: a line in a role other than program or data taken, so a
+    // seal could list a file a reader would load in a role its signer never
+    // granted an app.
+    #[test]
+    fn a_line_in_another_role_is_refused()
+    {
+        let lines = [line(b"bin/tool", LineRole::Program, 100)];
+        let bytes = encoded(&spec(&[], ContentsSpec::Inline(&lines)));
+        let role_at = bytes
+            .windows(9)
+            .position(|window| window == b"\x08bin/tool")
+            .unwrap()
+            + 9;
+        assert_eq!(bytes[role_at], 6);
+        for role in (0..=u8::MAX).filter(|role| !matches!(role, 6 | 7))
+        {
+            let mut other = bytes.clone();
+            other[role_at] = role;
+            assert_eq!(Seal::parse(&other), Err(AppError::LineRole), "role {role}");
+        }
+    }
+
     // Defect caught: an identifier of one component taken in a place a seal
     // reads one, so an app could take a fixed name of one component.
     #[test]

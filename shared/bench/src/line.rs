@@ -39,6 +39,14 @@ pub const TAG: &str = "bench";
 /// line reports a halt, or none of this extra, fails `bench-check`.
 pub const IDLE_HALTS: &str = "idle_halts";
 
+/// The extra of an amortized row (README.md § Amortized rows): the mean of
+/// its samples, rounded down ([`crate::mean`]). A row reports it when its
+/// operation's cost is amortized over consecutive operations, so that its
+/// samples fall into clusters whose shares are fixed and whose boundary can
+/// lie at the median; `bench-check` then gates the row on this value, not on
+/// its `p50`.
+pub const MEAN: &str = "mean";
+
 /// The extra of a threshold row (README.md § Threshold rows): its samples
 /// are the last `n` windows of its loop whose count exceeds this value, the
 /// loop's other windows untimed.

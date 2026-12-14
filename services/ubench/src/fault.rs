@@ -19,7 +19,9 @@ use std::os::seraph::{
     register_demand_paged, reserve_pages, startup_info, unregister_demand_paged,
 };
 
-use bench::{Counters, HALTED, MOVED, Value, WINDOW_OPS_KEY, WindowEnd, WindowShape, WindowTally};
+use bench::{
+    Counters, HALTED, MEAN, MOVED, Value, WINDOW_OPS_KEY, WindowEnd, WindowShape, WindowTally,
+};
 use syscall_abi::{MAP_WRITABLE, PAGE_SIZE};
 
 use crate::harness::{
@@ -467,6 +469,13 @@ impl GrantCounts
 /// window that refilled a cache, grew the metadata or did not draw its chunk
 /// from the run cache fails the row ([`GrantCounts::check_window`]).
 ///
+/// Each grant links its region id, the next of the process's ascending
+/// sequence, into the record's grant tree in memmgr, whose rebalancing
+/// follows the tree's count: consecutive grants alternate between the cost
+/// with none and the cost with one or more levels of it. The line is an
+/// amortized row (shared/bench/README.md § Amortized rows) and reports the
+/// samples' mean as `mean=`, the value the gate compares.
+///
 /// The granted chunks stay mapped until ubench exits, when memmgr reclaims
 /// them with the process.
 fn fill_by_grant(counters: &Counters, cpus: u32) -> Outcome
@@ -505,12 +514,13 @@ fn fill_by_grant(counters: &Counters, cpus: u32) -> Outcome
         }
     }
     let idle_halts = idle.close();
+    let mean = bench::mean(&samples).ok_or_else(|| "path=grant: no sample".to_string())?;
     report(
         "fault_fill",
         &[("path", Value::Word("grant")), PAGES],
         cpus,
         &mut samples,
-        &[],
+        &[(MEAN, mean)],
         idle_halts,
     )
 }

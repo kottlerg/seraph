@@ -2426,23 +2426,26 @@ cargo xtask bench-check --mode icount|host [--baselines DIR] [--write-env FILE]
 
 A measurement is a result line's `<suite>.<name>` and variant parameters
 ([shared/bench/README.md § Result line](../shared/bench/README.md#result-line)) at one CPU count.
-Its value over the logs is the lowest of their p50s, so one slow run never moves it. Each is
-compared with its baseline's p50 and given a verdict: `ok` within its band, `REGRESSED` or
-`IMPROVED` past it, `NEW` with no baseline, `MISSING` with a baseline no log measured,
-`PARTIAL` when some of the logs at its CPU count that report its suite lack it (a log of another
-boot, which reports other suites, is not expected to carry it), `UNIT` when its unit is not its
-baseline's, `NO-BAND` in host mode when `BANDS` has no line for it. Each is also given the halts
-of its measuring CPU over its measured loops, its lines' `idle_halts=` summed over the logs, or
-none when a line lacks the extra
-([shared/bench/README.md § Idle halts](../shared/bench/README.md#idle-halts)). The report is a
-table of every measurement, its verdict, whether it gates, its baseline, its lowest p50, the
-change, its band and its halts (`idle`, `-` for none), then one `FAIL:` line per gating
-measurement whose verdict is not `ok` and per icount measurement that does not gate and is
-`MISSING`, with its remedy, one per gating measurement whose loops
-idled, naming the halts and the runs that saw them (each by its place among the logs given), or
-whose lines lack the count, then in host mode a `WARNING:` line per measurement whose highest p50
-over the logs is more than twice its lowest, naming both values and the log of each, then a
-`WARNING:` line per key of the stored `ENV` whose value differs here.
+A line's value is its p50, or in icount mode its `mean=` when it reports one: an amortized row's,
+whose p50 can sit between two clusters of its samples ([shared/bench/README.md § Amortized
+rows](../shared/bench/README.md#amortized-rows)). Host mode takes every line's p50. A measurement's
+value over the logs is the lowest of its lines' values, so one slow run never moves it, and a
+measurement that reports `mean=` in some logs only fails the command. Each is compared with its
+baseline's value and given a verdict: `ok` within its band, `REGRESSED` or `IMPROVED` past it, `NEW`
+with no baseline, `MISSING` with a baseline no log measured, `PARTIAL` when some of the logs at its
+CPU count that report its suite lack it (a log of another boot, which reports other suites, is not
+expected to carry it), `UNIT` when its unit is not its baseline's, `STAT` when its statistic (`p50`
+or `mean`) is not its baseline's, `NO-BAND` in host mode when `BANDS` has no line for it. Each is
+also given the halts of its measuring CPU over its measured loops, its lines' `idle_halts=` summed
+over the logs, or none when a line lacks the extra ([shared/bench/README.md § Idle
+halts](../shared/bench/README.md#idle-halts)). The report is a table of every measurement, its
+verdict, whether it gates, its statistic, its baseline, its lowest value, the change, its band and
+its halts (`idle`, `-` for none), then one `FAIL:` line per gating measurement whose verdict is not
+`ok` and per icount measurement that does not gate and is `MISSING`, with its remedy, one per gating
+measurement whose loops idled, naming the halts and the runs that saw them (each by its place among
+the logs given), or whose lines lack the count, then in host mode a `WARNING:` line per measurement
+whose highest p50 over the logs is more than twice its lowest, naming both values and the log of
+each, then a `WARNING:` line per key of the stored `ENV` whose value differs here.
 
 - **icount.** The band is the larger of 1% of the baseline (rounded up) and 8 instructions. A
   one-CPU measurement gates; a measurement at more CPUs is reported only, since the interleaving
@@ -2471,12 +2474,12 @@ over the logs is more than twice its lowest, naming both values and the log of e
 
 **Baseline format.** `xtask/baselines/bench/<mode>/<arch>/<suite>.<name>`, one file per
 benchmark: `#` comment lines, then one line per measurement,
-`[<key>=<word> ...] cpus=<k> unit=<cycles|insns> p50=<v>`, the variant parameters first in their
-line's order. Beside them, `ENV` records the environment the counts were measured in as
-`key<TAB>value` lines: `rustc` (`rustc -V`) and `qemu` (the first line of
-`qemu-system-<arch> --version`), and in host mode `host-cpu`, `host-kernel` and `accel` as
-`ktest-timing`'s baseline records them, and `clocksource`, the one the logs' trailers record. A
-baseline is never edited by hand: `cargo xtask bench-baseline` writes it.
+`[<key>=<word> ...] cpus=<k> unit=<cycles|insns> p50|mean=<v>`, the variant parameters first in
+their line's order, the last column the statistic the logs measured it by. Beside them, `ENV`
+records the environment the counts were measured in as `key<TAB>value` lines: `rustc` (`rustc -V`)
+and `qemu` (the first line of `qemu-system-<arch> --version`), and in host mode `host-cpu`,
+`host-kernel` and `accel` as `ktest-timing`'s baseline records them, and `clocksource`, the one the
+logs' trailers record. A baseline is never edited by hand: `cargo xtask bench-baseline` writes it.
 
 ---
 
@@ -2505,12 +2508,12 @@ refuses the rewrite, since a baseline records no host time. Without `--all`, a b
 is rewritten when one of its measurements has no baseline or is no longer measured, or one of its
 gating measurements (in host mode, any of them) is past its band, and is removed when none of its
 measurements remains; each rewritten file holds every measurement of its benchmark at its lowest
-p50. The files of a suite the logs measure nothing of are left as they are, with or without
-`--all`: that suite's boot did not run, as in a `bench` cell whose change owed no ktest boot.
-The `ENV` file is written when `--all` is given or it does not exist: the cell's own, from its
-artifact, with `--from-run`; this host's with `--host`. The command prints each file it wrote or
-removed. An artifact's logs are those at its top level and those one directory down, where the
-`bench` cell saves its ubench boots'.
+value, as the statistic the logs measured it by. The files of a suite the logs measure nothing
+of are left as they are, with or without `--all`: that suite's boot did not run, as in a `bench`
+cell whose change owed no ktest boot. The `ENV` file is written when `--all` is given or it does not
+exist: the cell's own, from its artifact, with `--from-run`; this host's with `--host`. The command
+prints each file it wrote or removed. An artifact's logs are those at its top level and those one
+directory down, where the `bench` cell saves its ubench boots'.
 
 With `--bands` the command calibrates the host mode's `BANDS` from the same logs, before it
 writes any file, so a refusal writes nothing. A measurement's band is three times its spread
@@ -2629,12 +2632,13 @@ accounts the record offline:
    and the run's other windows are untimed. Any other rule of keeping windows divides no way.
 3. **Checks.** Each window of a gated line (`bench-check`'s gating rows of the icount mode)
    must retire exactly its sample: its instructions, less the attempts the counter did not
-   count. Its p50 must lie within the gate's band of the reference count. The account takes the
-   first window that ran the p50.
+   count. Its value, its p50 or an amortized row's mean as `bench-check` compares it, must lie
+   within the gate's band of the reference count. The account takes the first window that ran the
+   p50.
 
 Each check is a failure of the command, listed with every other: a window that retired other
 than its sample (the traced path is not the measured one); a line none of whose windows ran its
-p50; a p50 outside the reference's band; a gated measurement of the reference logs left
+p50; a value outside the reference's band; a gated measurement of the reference logs left
 untraced; a benchmark's `FAIL` line. The reference is a count of the image without debuginfo
 because limited debuginfo changes the crates' hashes, and with them the order the linker lays
 functions out in: the instructions are a plain build's, which the counts within the band

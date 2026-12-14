@@ -1677,8 +1677,8 @@ args! {
 
         /// Saved logs of icount boots of the same tree, profile and image
         /// built without `--limited-debug` (`run --icount --save-logs`), whose
-        /// lowest p50s are the reference counts each traced p50 must lie within
-        /// the gate's band of.
+        /// lowest values, as `bench-check` compares them, are the reference
+        /// counts each traced value must lie within the gate's band of.
         #[arg(long, value_name = "LOG", required = true)]
         pub reference: Vec<PathBuf>,
 

@@ -1139,6 +1139,7 @@ name = "sessiond-owners"
 version = "0.1.6"
 dependencies = [
  "crypto",
+ "objsig",
 ]
 
 [[package]]

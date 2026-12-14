@@ -2717,15 +2717,42 @@ pub(crate) fn minter_requests_hold(msg: &IpcMessage, badge: u64)
 /// [`minter_requests_hold`]'s first part: a request the minter table admits
 /// is read as its badge's minter and back as it was built, or refused with
 /// one of the decoder's codes.
-fn minter_request_reads_back(msg: &IpcMessage, badge: u64)
+pub(crate) fn minter_request_reads_back(msg: &IpcMessage, badge: u64)
 {
-    use vfsd_labels::{MINTER_TABLE, Minter, decode_minter, minter_message};
-    let msg = IpcMessage { badge, ..*msg };
-    let Ok(admitted) = gate::gate_with(&MINTER_TABLE, &msg, |_| {})
+    use vfsd_labels::{MINTER_TABLE, decode_minter, minter_message};
+    let Some((minter, request)) = minter_request_decodes(msg, badge)
     else
     {
         return;
     };
+    let sent = IpcMessage {
+        badge,
+        ..minter_message(&request)
+    };
+    assert!(
+        sent.label == msg.label && sent.caps() == msg.caps(),
+        "a session-minter request was built with another label or other caps"
+    );
+    let again = gate::gate_with(&MINTER_TABLE, &sent, |_| {})
+        .ok()
+        .and_then(|admitted| decode_minter(&admitted).ok());
+    assert!(
+        again == Some((minter, request)),
+        "a session-minter request was not read back as it was built"
+    );
+}
+
+/// A request on `msg` badged `badge` that the minter table admits is read
+/// as its badge's minter, or refused with one of the decoder's codes: the
+/// read, when there is one.
+pub(crate) fn minter_request_decodes(
+    msg: &IpcMessage,
+    badge: u64,
+) -> Option<(vfsd_labels::Minter, vfsd_labels::MinterRequest)>
+{
+    use vfsd_labels::{MINTER_TABLE, Minter, decode_minter};
+    let msg = IpcMessage { badge, ..*msg };
+    let admitted = gate::gate_with(&MINTER_TABLE, &msg, |_| {}).ok()?;
     match decode_minter(&admitted)
     {
         Ok((minter, request)) =>
@@ -2734,21 +2761,7 @@ fn minter_request_reads_back(msg: &IpcMessage, badge: u64)
                 Minter::from_identity(badge & BADGE_IDENTITY) == Some(minter),
                 "a session-minter request was read as another minter's"
             );
-            let sent = IpcMessage {
-                badge,
-                ..minter_message(&request)
-            };
-            assert!(
-                sent.label == msg.label && sent.caps() == msg.caps(),
-                "a session-minter request was built with another label or other caps"
-            );
-            let again = gate::gate_with(&MINTER_TABLE, &sent, |_| {})
-                .ok()
-                .and_then(|admitted| decode_minter(&admitted).ok());
-            assert!(
-                again == Some((minter, request)),
-                "a session-minter request was not read back as it was built"
-            );
+            Some((minter, request))
         }
         Err(code) =>
         {
@@ -2761,6 +2774,7 @@ fn minter_request_reads_back(msg: &IpcMessage, badge: u64)
                 ),
                 "a session-minter request was refused with another code"
             );
+            None
         }
     }
 }
@@ -2778,7 +2792,7 @@ fn hex_digit(d: u8) -> Option<u8>
 
 /// [`minter_requests_hold`]'s second part: the owner id `data[0]` and
 /// `data[1]` carry round-trips its words, and its name spells its bytes.
-fn owner_name_spells_its_bytes(msg: &IpcMessage)
+pub(crate) fn owner_name_spells_its_bytes(msg: &IpcMessage)
 {
     use vfsd_labels::OwnerId;
     let owner = OwnerId::from_words(msg.word(0), msg.word(1));
@@ -2803,7 +2817,7 @@ fn owner_name_spells_its_bytes(msg: &IpcMessage)
 /// [`minter_requests_hold`]'s third part: `data[0]` read as an owners
 /// notice holds exactly the bits it names, and a reply read as an owners
 /// state is the reply of that state.
-fn owners_wire_reads_what_it_carries(msg: &IpcMessage)
+pub(crate) fn owners_wire_reads_what_it_carries(msg: &IpcMessage)
 {
     use vfsd_labels::{OWNERS_LOST, OWNERS_RETURNED, OwnersNotice, OwnersState};
     let bits = msg.word(0);

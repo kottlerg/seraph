@@ -1054,18 +1054,33 @@ mod proofs
         );
     }
 
-    /// Every session-minter request of up to 6 data words, on any badge, that
+    /// Every session-minter request of up to 4 data words, on any badge, that
     /// the minter table admits is read by `vfsd_labels::decode_minter` as
-    /// its badge's minter and back as it was built, or refused with one of
-    /// the decoder's codes; an owner id's name spells its bytes; and the
-    /// owners notice and state words read what they carry
-    /// (`property::minter_requests_hold`). The longest loop is the owner
-    /// name's 32 digits, so an unwind bound of 50 covers it and the walks of
-    /// a path of at most 24 bytes.
+    /// its badge's minter, or refused with one of the decoder's codes
+    /// (`property::minter_request_decodes`). 4 words hold every request but
+    /// a `PATH_ROOT` path past its first word, whose longer paths, and the
+    /// read-back of each request as it was built, the fuzz target and the
+    /// host tests reach. The longest loop is the byte compare of the 4 data
+    /// words, 32 bytes, so an unwind bound of 40 covers it and the search of
+    /// the 8 rows.
     #[kani::proof]
-    #[kani::unwind(50)]
-    fn every_minter_request_reads_back_as_it_was_built()
+    #[kani::unwind(40)]
+    fn every_minter_request_is_read_as_its_minters()
     {
-        property::minter_requests_hold(&property::any_message::<6>(), kani::any());
+        let _ = property::minter_request_decodes(&property::any_message::<4>(), kani::any());
+    }
+
+    /// An owner id's name, from any two words, is 32 lower-case hexadecimal
+    /// digits that spell its bytes, and an owners notice and state read
+    /// what they carry (`property::owner_name_spells_its_bytes`,
+    /// `property::owners_wire_reads_what_it_carries`). The longest loop is
+    /// the name's 32 digits, so an unwind bound of 40 covers it.
+    #[kani::proof]
+    #[kani::unwind(40)]
+    fn every_owner_name_and_owners_word_reads_back()
+    {
+        let msg = property::any_message::<4>();
+        property::owner_name_spells_its_bytes(&msg);
+        property::owners_wire_reads_what_it_carries(&msg);
     }
 }

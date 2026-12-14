@@ -1942,7 +1942,7 @@ pub fn phase3_svcmgr_handover(
     };
 
     // Serve svcmgr its handover endowment: the CAPS rounds carry svcmgr's own
-    // endpoints plus the source caps (rootfs root, devmgr registry, the three
+    // endpoints plus the source caps (rootfs root, devmgr registry, the five
     // vfsd SENDs, the EntropyControl source, memmgr's swap authority), then one round per
     // init-bootstrapped substrate service carries that service's (name,
     // thread_cap, observer) for death-supervision binding, and the terminal

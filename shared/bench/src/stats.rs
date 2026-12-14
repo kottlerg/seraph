@@ -77,6 +77,20 @@ pub fn summarize(samples: &mut [u64]) -> Option<Summary>
     })
 }
 
+/// The mean of `samples`, rounded down; `None` for no sample. The sum is
+/// taken in `u128`, so no count or value overflows it. The order of the
+/// samples does not matter, so it can be taken before or after
+/// [`summarize`] sorts them.
+#[must_use]
+pub fn mean(samples: &[u64]) -> Option<u64>
+{
+    let n = u128::try_from(samples.len()).ok().filter(|&n| n > 0)?;
+    let sum = samples
+        .iter()
+        .fold(0u128, |sum, &s| sum.saturating_add(u128::from(s)));
+    u64::try_from(sum.checked_div(n)?).ok()
+}
+
 /// A benchmark's samples, recorded into a buffer the caller owns.
 ///
 /// The buffer's length is the capacity: a benchmark sizes its iteration count
@@ -155,7 +169,7 @@ impl<'a> Samples<'a>
 #[cfg(test)]
 mod tests
 {
-    use super::{Samples, Summary, nearest_rank_index, summarize};
+    use super::{Samples, Summary, mean, nearest_rank_index, summarize};
 
     #[test]
     fn nearest_rank_matches_the_definition()
@@ -220,6 +234,41 @@ mod tests
     fn summarize_of_nothing_is_none()
     {
         assert_eq!(summarize(&mut []), None);
+    }
+
+    #[test]
+    fn mean_rounds_down_and_ignores_order()
+    {
+        assert_eq!(mean(&[]), None);
+        assert_eq!(mean(&[7]), Some(7));
+        assert_eq!(mean(&[1, 2]), Some(1));
+        assert_eq!(mean(&[30, 10, 20]), Some(20));
+        assert_eq!(mean(&[10, 20, 30]), Some(20));
+        // The sum of these overflows u64, not their u128 sum.
+        assert_eq!(
+            mean(&[u64::MAX, u64::MAX, u64::MAX - 3]),
+            Some(u64::MAX - 1)
+        );
+    }
+
+    /// Samples split half and half between two costs, as an amortized row's
+    /// are (README.md § Amortized rows): the nearest-rank p50 is the dearest
+    /// cheap sample, and one cheap sample made dear moves it to the cheapest
+    /// dear one, while the mean moves by the change over the count.
+    #[test]
+    fn a_two_cluster_median_moves_with_one_sample_and_the_mean_does_not()
+    {
+        let mut samples: Vec<u64> = (0..64)
+            .map(|i| if i % 2 == 0 { 1000 } else { 1100 })
+            .collect();
+        let before = (summarize(&mut samples).map(|s| s.p50), mean(&samples));
+        if let Some(cheap) = samples.iter_mut().find(|s| **s == 1000)
+        {
+            *cheap = 1064;
+        }
+        let after = (summarize(&mut samples).map(|s| s.p50), mean(&samples));
+        assert_eq!(before, (Some(1000), Some(1050)));
+        assert_eq!(after, (Some(1064), Some(1051)));
     }
 
     #[test]

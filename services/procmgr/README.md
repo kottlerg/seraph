@@ -36,8 +36,11 @@ procmgr/
 │                                 thread registry and crash badges,
 │                                 the process tree (parent links,
 │                                 destroy marks, re-parenting), the
-│                                 image-sharing layout and cache, and
-│                                 a snapshot's listing and layout
+│                                 image-sharing layout and cache, a
+│                                 snapshot's listing and layout, an app
+│                                 request's checks, the seal cache and
+│                                 the client waits, and the app
+│                                 identity a child records
 ├── src/
 │   ├── main.rs                 # main() (std runtime), request workers, reaper
 │   ├── crash.rs                # Crash endpoint, its decliner, the handover
@@ -46,6 +49,10 @@ procmgr/
 │   │                           #   read's file, its verification, the read-only hand-over;
 │   │                           #   an image object's frames and its seal
 │   ├── image_cache.rs          # The shared image objects, the image store, attachment
+│   ├── app_read.rs             # READ_APP_FILE: an app's seal and a file it lists, read
+│   │                           #   from the directory the sender passes, the seal cache
+│   ├── app_create.rs           # CREATE_FROM_APP and QUERY_IDENTITY: an entry's
+│   │                           #   executable read through its seal, the interpreter
 │   ├── snapshot.rs             # SNAPSHOT: the held capture, the image it names, the
 │   │                           #   account's grants, the seal
 │   ├── trust_store.rs          # The trust store the bootloader hands forward
@@ -82,6 +89,14 @@ procmgr/
   with the pin of the root that verified it, so it parses only a verified body
   no other process can write. See [docs/ipc-interface.md](docs/ipc-interface.md)
   § Label 31: `READ_VERIFIED`.
+- **Apps** — read a file an app's seal lists for a process whose policy holds
+  the app role (`READ_APP_FILE`), and create a process from an app's entry
+  (`CREATE_FROM_APP`): verify the seal in the app role under the root pin,
+  identifier and seal hash the creator passes, check the entry's executable,
+  or its interpreter's, against its line, and record the app's identity on
+  the child, which `QUERY_IDENTITY` answers. See
+  [docs/ipc-interface.md](docs/ipc-interface.md) § Label 38, § Label 39 and
+  § Label 40, and [docs/application-model.md](../../docs/application-model.md).
 - **ELF loading** — parse the verified ELF image,
   request memory caps from memmgr, map LOAD segments with correct
   permissions. A demand-paged child attaches the segments that are not
@@ -301,10 +316,10 @@ handoff protocol is in [docs/ipc-interface.md](docs/ipc-interface.md) § `REGIST
   [`docs/namespace-model.md`](../../docs/namespace-model.md).
 - **Walk paths of its own.** procmgr holds no namespace cap and walks
   no path from a root. `CREATE_FROM_FILE` and `READ_VERIFIED` require
-  the caller to pre-walk and supply a resolved file cap; the one walk
-  procmgr makes is `READ_APP_FILE`'s, down from the app directory cap
-  its sender passes, to the seal and the file the request names, each
-  call bounded by the request's deadline.
+  the caller to pre-walk and supply a resolved file cap; the walks
+  procmgr makes are `READ_APP_FILE`'s and `CREATE_FROM_APP`'s, down
+  from the app directory caps their sender passes, to the seals and the
+  files the request names, each call bounded by the request's deadline.
 - **Supervise services.** Crash detection and restart policy are
   svcmgr's role.
 
@@ -425,12 +440,13 @@ worker; the others go on serving, and the reaper goes on reaping. A file server 
 choose, so each call on a caller-supplied file cap is bounded at `FILE_CAP_CALL_TIMEOUT_MS` (10 s),
 past which the create, or the verified read (`READ_VERIFIED`), fails with `IO_ERROR`
 ([docs/ipc-interface.md](docs/ipc-interface.md) § Label 13: `CREATE_FROM_FILE`). An app read
-(`READ_APP_FILE`) waits on the directory server its sender chose in the same way, each call bounded
-by what remains of the request's 30 s deadline (`APP_REQUEST_DEADLINE_MS`) as well. A sender has
-one app read in flight at most, and an app read is refused while three requests wait on servers
-their senders chose, file creates and verified reads counted among them, so app reads never take
-the last worker (`process_table::client_waits`; [docs/ipc-interface.md](docs/ipc-interface.md)
-§ Label 38: `READ_APP_FILE`). A `SNAPSHOT`
+(`READ_APP_FILE`) and a create from an app (`CREATE_FROM_APP`) wait on the directory servers their
+sender chose in the same way, each call bounded by what remains of the request's 30 s deadline
+(`APP_REQUEST_DEADLINE_MS`) as well. A sender has one app request in flight at most, and an app
+request is refused while three requests wait on servers their senders chose, file creates and
+verified reads counted among them, so app requests never take the last worker
+(`process_table::client_waits`; [docs/ipc-interface.md](docs/ipc-interface.md) § Label 38:
+`READ_APP_FILE`, § Label 39: `CREATE_FROM_APP`). A `SNAPSHOT`
 or a `CHECKPOINT` holds one worker, and the target's address space, for its capture; each call on
 the account the sender presents is bounded at `ACCOUNT_CALL_TIMEOUT_MS` (10 s) in the same way, and
 under the hold the worker calls only memmgr and writes no log line, so no held target can stall it
@@ -537,8 +553,8 @@ page for its body arena procmgr funds the slot-page pool from memmgr for `CSPACE
 is retried on the next request, and the worker that finds a run of failures unreported logs it
 once. While the headroom is short of the mark and its top-up was refused, procmgr refuses with
 `OUT_OF_MEMORY` the requests whose capabilities it keeps in a number that grows with requests:
-`CREATE_PROCESS` and `CREATE_FROM_FILE`, each child's caps, before they are served
-(`process_table::headroom_refusal`), and `REGISTER_THREAD`, a cap for each thread, at its
+`CREATE_PROCESS`, `CREATE_FROM_FILE` and `CREATE_FROM_APP`, each child's caps, before they are
+served (`process_table::headroom_refusal`), and `REGISTER_THREAD`, a cap for each thread, at its
 reservation, after the label's own checks, so a debugger's binding on the refused thread is taken
 back as for any refusal there (`ThreadRegistry::reserve_within`). Every other request keeps no
 capability, or at most one per process or for the boot, so the slots left and the IPC receive

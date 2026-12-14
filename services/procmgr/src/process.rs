@@ -2476,6 +2476,7 @@ fn finalize_creation(
         ended_with: None,
         image_key,
         quiesce: process_table::quiesce::Quiesce::for_child(paged, sched.budget.phys),
+        app: None,
     });
     if let Err(e) = inserted
     {

@@ -13,6 +13,7 @@
 
 use std::process::ExitCode;
 
+mod app;
 mod capexhaust;
 mod deadline;
 mod demandpaged;
@@ -37,6 +38,7 @@ fn main() -> ExitCode
     let mode = std::env::args().nth(1);
     match mode.as_deref()
     {
+        Some("app") => app::main(),
         Some("capexhaust") => capexhaust::main(),
         Some("deadline") =>
         {

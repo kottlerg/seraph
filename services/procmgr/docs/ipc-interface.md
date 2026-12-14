@@ -41,13 +41,16 @@ handle only, and refused on any other cap with `UNAUTHORIZED` (§ Label 25, § P
 (§ Label 3). A badge of a kind procmgr's main endpoint does not define is served no label. Each of
 these refusals is `UNAUTHORIZED`, made before the label is served, and deletes the caps the request
 carried ([docs/capability-model.md](../../../docs/capability-model.md) § Kind and rights pattern).
-`READ_APP_FILE`, which names its sender too, is refused on a badge of any kind but the process's
-own by procmgr's request gate instead, with `ipc::gate::REQUEST_REFUSED` (§ Label 38).
+`READ_APP_FILE`, which names its sender too, and `CREATE_FROM_APP` are refused on a badge of any
+kind but the process's own by procmgr's request gate instead, with `ipc::gate::REQUEST_REFUSED`
+(§ Label 38, § Label 39); `QUERY_IDENTITY` is served on the process's own badge and on a process
+handle alone (§ Label 40).
 Labels 14–18 are specified in § `REGISTER_DEATH_EQ`, § `REGISTER_INIT_TEARDOWN`, §
 `INIT_TEARDOWN_DONE`, § `QUERY_INIT_REAP`, and § `QUERY_LIVE_PROCESSES` below, labels 19–24 and 26
 in § Crash Endpoint and Debug Authority, label 25 in § Label 25: `BIND_DEATH_OBSERVER`, labels 27–29
 in § Process Tree, label 30 in § Label 30: `MAKE_RESIDENT`, label 31 in § Label 31: `READ_VERIFIED`,
-label 38 in § Label 38: `READ_APP_FILE`, label 32 in § Label 32: `MAKE_PRIVATE`, label 33 in §
+label 38 in § Label 38: `READ_APP_FILE`, label 39 in § Label 39: `CREATE_FROM_APP`, label 40 in §
+Label 40: `QUERY_IDENTITY`, label 32 in § Label 32: `MAKE_PRIVATE`, label 33 in §
 Label 33: `SNAPSHOT`, label 34 in § Label 34: `QUIESCE`, label 35 in § Label 35: `CHECKPOINT`, and
 label 36 in § Label 36: `QUERY_RESIDENCY`.
 Labels 4–7 and 10 are unassigned; procmgr replies `UNKNOWN_OPCODE` (`0xFFFF`) to them and to any
@@ -364,10 +367,11 @@ which the kernel forwards to the faulting thread's exception handler
 § Kernel-origin fault message).
 
 procmgr's own state for a child is charged to procmgr's node, not to the child's: its process-table
-entry (448 bytes), 6 to 13 capability slots in procmgr's `CSpace` (72 bytes each) and two
-observer nodes (40 bytes each), about 0.9 to 1.8 KiB with the growth of their containers, and
+entry (520 bytes), 6 to 13 capability slots in procmgr's `CSpace` (72 bytes each), two observer
+nodes (40 bytes each) and, for a child created from an app, its identity record (at most 894
+bytes), about 1.0 to 2.7 KiB with the growth of their containers, and
 96 bytes for each thread it registers (Label 22). Every page of the child itself, at least 55, is
-charged to the child's node, so that state is at most 0.85% of what the child's node already pays,
+charged to the child's node, so that state is at most 1.25% of what the child's node already pays,
 and it goes with the child
 ([services/memmgr/docs/memory-pool.md](../../memmgr/docs/memory-pool.md) § Distribution policy,
 Server-side charges).
@@ -1765,6 +1769,175 @@ sub-listing that differs from its reference, `FILE_MISMATCH`; a wrong seal hash 
 a wrong pin, a line of another role or a key outside its prefix `SIGNATURE_REFUSED`), the other
 fixtures' read back; and reads the manifest of every app whose seal verifies, more seals than the
 cache holds, twice over.
+
+### Label 39: `CREATE_FROM_APP`
+
+Create a suspended process from an entry of an app
+([docs/application-model.md](../../../docs/application-model.md) § Identity, § Launching), named as
+a set's row names the app, by the pin of the root its seal chains to, its identifier and its seal
+hash, together with the entry's name, and passed as the app's directory in its store. procmgr reads
+the seal and the entry's executable from that directory, verified, on the child's account, loads the
+executable as `CREATE_FROM_FILE` loads a verified body, and records the app's identity on the child
+(§ Label 40). A process created from an app may instead name a program of its own app by its seal
+path (**Own program**).
+
+**Request:**
+
+| Field | Value |
+|---|---|
+| label bits `[0..16]` | 39 |
+| label bits `[16..38]` | As for `CREATE_PROCESS`, save that `procmgr_labels::CREATE_APP_REFUSED`'s flags, `CREATE_PINNED`, `CREATE_DMA_HOLD`, `CREATE_PHYS_ACCESS`, `CREATE_RESERVE` and `CREATE_RESTORE`, are refused: an app is demand-paged, holds no device memory, sits outside the system reserve and is not restored. `CREATE_PRIVATE_IMAGE` keeps the child's text out of the image its entry's other instances share |
+| label bit 38 | `CREATE_APP_INTERPRETER`: the entry is interpreted, and cap[1] is its interpreter's app directory |
+| label bit 39 | `CREATE_APP_OWN_PROGRAM`: the app block names a program of the creator's own app (**Own program**) |
+| label bits `[40..64]` | Reserved, zero (`CREATE_APP_RESERVED_MASK`) |
+| data[0..4] | When `CREATE_ARGV_ENV` is set: the `ArgvEnvHeader`, as for `CREATE_PROCESS` |
+| data[0], or data[4] with `CREATE_ARGV_ENV` | When `CREATE_MEMORY_MAX` is set: the child's memory max in pages, as for `CREATE_PROCESS` |
+| the words after them (`procmgr_labels::create_app_word`) | The app block (`procmgr_labels::AppTarget`). For an entry: the pin of the root the seal must chain to (`objsig::enrol::pin`) and the seal hash, the SHA-512 of the seal's body, each in eight little-endian `u64` words as `READ_APP_FILE` lays them (§ Label 38); then a name block holding the app's identifier, 1 to `CREATE_APP_IDENTIFIER_MAX` (255) bytes; then one holding the entry's name, 1 to `CREATE_APP_ENTRY_MAX` (64) bytes. With `CREATE_APP_OWN_PROGRAM`: one name block holding the program's seal path, 1 to `CREATE_APP_PATH_MAX` (255) bytes |
+| cap[0] | The app's directory in its store, which procmgr walks with lookup and read rights alone |
+| cap[1] | With `CREATE_APP_INTERPRETER`: the interpreter's app directory, walked as cap[0] is |
+| the caps after them | As the caps after cap[0] of `CREATE_FROM_FILE` (§ Label 13): the optional creator endpoint, then the charge node's handle, the argv/env Memory cap and the death-relay cap when their flags are set |
+
+`procmgr_labels::with_app_target` appends the app block to a request, and
+`procmgr_labels::AppTarget::decode` reads it: 2 to 63 data words (`CREATE_FROM_APP_MIN_WORDS`,
+`CREATE_FROM_APP_MAX_WORDS`) and 1 to 4 caps. The request carries no length word: the seal's line
+gives the executable's length. The limits are the seal format's
+([docs/signing.md](../../../docs/signing.md) § Seals and Sets; `objsig::app::ident`).
+
+procmgr serves it as follows:
+
+1. **Gate.** procmgr's request gate (`procmgr_labels::APP_TABLE`) admits the label on a client
+   badge (kind 0), with any rights, 2 to 63 data words and 1 to 4 caps, before any other check; it
+   refuses every other request, a request on a process handle and a label with any of bits 48 to 63
+   set among them, with `ipc::gate::REQUEST_REFUSED` and deletes its caps.
+2. **Checks.** A refused or reserved label bit, or caps that do not match the flags, is refused
+   with `INVALID_ARGUMENT`. `AppTarget::decode` reads the app block; a block that does not
+   decode, an identifier, entry name or path not in the seal format's form
+   (`objsig::app::ident`), or `CREATE_APP_INTERPRETER` with `CREATE_APP_OWN_PROGRAM`, is
+   refused with `INVALID_ARGUMENT`. The creator, the scheduling fields, the memory max and the
+   argv and env are checked as for `CREATE_PROCESS` (§ Label 1). A creator whose signature policy
+   does not hold the app role is refused with `UNAUTHORIZED`, and so is a request for its own
+   program from a creator with no recorded identity.
+3. **One request per sender, and the deadline.** The create counts as its sender's one app request
+   in flight, refused with `LIMIT` as `READ_APP_FILE` is (§ Label 38, step 3), and every call it
+   makes on a directory, and on each cap its walks return, is bounded by the request's deadline as
+   that label's are (step 4).
+4. **The child.** procmgr registers the child with memmgr and builds it as for `CREATE_PROCESS`;
+   every read below is made into frames on the child's account, as `CREATE_FROM_FILE` reads its
+   object.
+5. **The seal.** procmgr takes the seal's verified root from its seal cache under (seal hash, pin)
+   when the cached root's identifier is the request's; a cached root of another identifier is
+   refused with `SIGNATURE_REFUSED`. On a miss it reads the directory's `seal` once, as
+   `READ_APP_FILE` does (§ Label 38, step 5): a body whose SHA-512 is not the seal hash is refused
+   with `SEAL_MISMATCH`, and an object that does not verify in the app role under the pin and the
+   request's identifier alone with `SIGNATURE_REFUSED`; the verified root goes into the cache.
+6. **The entry.** The seal's entry of the request's name, else `NOT_IN_SEAL`. A hidden entry is
+   refused with `UNAUTHORIZED` unless the creator's recorded identity is the app's: the same root
+   pin and identifier, within the gap the **Reply** below states. A request whose
+   `CREATE_APP_INTERPRETER` flag disagrees with whether the
+   entry is interpreted is refused with `INTERPRETER_REFUSED`.
+7. **The interpreter.** For an interpreted entry, procmgr reads the seal in the interpreter's
+   directory (cap[1]) and takes its hash, and verifies it under the root pin and identifier the
+   entry's interpreter triple names, the cache serving it as in step 5. The seal must verify under
+   them and hold an entry of the triple's name marked `interpreter` and itself uninterpreted:
+   otherwise `INTERPRETER_REFUSED`. The child runs that entry's executable, read from the
+   interpreter's directory.
+8. **The executable.** procmgr finds the executable's line as `READ_APP_FILE` finds a line
+   (§ Label 38, step 6). A line in a role other than program is refused with `NOT_IN_SEAL`, and a
+   line of zero bytes or longer than `READ_VERIFIED_IMAGE_MAX` (16 MiB) with `INVALID_ARGUMENT`.
+   It reads the file once and checks it against the line as `READ_APP_FILE` does (step 7); a file
+   that differs is refused with `FILE_MISMATCH`. The directory caps are deleted once the read
+   ends, on every path.
+9. **Load.** The executable carries no signature of its own: its line in the verified seal stands
+   for one. procmgr checks the release it declares (`RELEASE_NOT_SERVED`, § Image Verification),
+   gives the child its creator's policy narrowed to the app role
+   (`process_table::sign_policy::app_child_roles`), and loads it as `CREATE_FROM_FILE` does, its
+   read-only segments shared with the other instances of the same executable, which the line's
+   SHA-512 and length name, unless `CREATE_PRIVATE_IMAGE` is set. It records the identity on the
+   child's entry before it replies (§ Label 40), so no request reads the child before it is
+   recorded.
+
+**Own program.** With `CREATE_APP_OWN_PROGRAM`, procmgr takes the root pin, identifier and seal hash
+from the creator's recorded identity, finds the seal as in step 5, and reads the program at the
+path's line as in step 8, cap[0] being the creator's app directory. The child's identity is the
+creator's app and entry, flagged `IDENTITY_OWN_PROGRAM`, with no interpreter: the program is the
+app's own code, run under its identity. The gap the **Reply** below states holds for it too.
+
+procmgr deletes every cap a refused request carried; of an admitted one, the directories once the
+executable is read, and the rest as for `CREATE_FROM_FILE` (§ Label 13).
+
+**Reply (success):** as for `CREATE_FROM_FILE` (data[0] the max the child's budget node took,
+cap[0] the process handle, cap[1] the child's `Thread` cap). This reply is interim: the launcher
+handle of [#2132](https://github.com/kottlerg/seraph/issues/2132) replaces both caps
+([docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Creation from an App). Until it
+does, the creator can rewrite the child's code and registers through these caps before or after
+`START_PROCESS`, so the identity procmgr records (§ Label 40), the hidden-entry rule (step 6) and
+**Own program** hold only against a creator that leaves its child's code as procmgr loaded it
+([docs/threat-model.md](../../../docs/threat-model.md) § Sessions and Apps, Gaps).
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 2 | `OUT_OF_MEMORY` | As for `CREATE_FROM_FILE`, or procmgr's heap could not hold the child's identity or a copy of a seal's root |
+| 7 | `INVALID_ARGUMENT` | Step 2's checks, `CREATE_FROM_FILE`'s that apply, or an executable's line of zero bytes or longer than `READ_VERIFIED_IMAGE_MAX` |
+| 10 | `IO_ERROR` | As for `READ_APP_FILE` (§ Label 38) |
+| 13 | `UNAUTHORIZED` | The creator's signature policy does not hold the app role; a hidden entry from a creator whose identity is not the app's; an own program from a creator with no recorded identity |
+| 18 | `SIGNATURE_REFUSED` | The app's seal does not verify in the app role under the pin and the request's identifier, a cached root names another identifier, or the object is empty or past `SEAL_OBJECT_MAX` |
+| 21 | `LIMIT` | As for `READ_APP_FILE`, or as for `CREATE_PROCESS` |
+| 24 | `RELEASE_NOT_SERVED` | As for `CREATE_PROCESS` (§ Image Verification) |
+| 25 | `SEAL_MISMATCH` | The seal's body's SHA-512 is not the seal hash |
+| 26 | `FILE_MISMATCH` | As for `READ_APP_FILE`, for a seal, a sub-listing or the executable |
+| 27 | `NOT_IN_SEAL` | The seal holds no entry of the name, or the executable's line is absent or not of the program role |
+| 28 | `INTERPRETER_REFUSED` | The interpreter flag disagrees with the entry, or the interpreter's seal does not verify under the entry's triple or holds no entry of its name marked `interpreter` and uninterpreted |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request (step 1) |
+
+`CREATE_FROM_FILE`'s other codes (`INVALID_ELF`, `MAP_FAILED`, `INSUFFICIENT_RIGHTS`,
+`ARGV_ENV_STILL_MAPPED`) apply as they do there.
+
+svctest's `procmgr_app_create` phase creates apps of the test set from their entries, reads each
+child's identity on its handle and has the child read it on its own cap, an interpreted entry's with
+its interpreter's; is refused an interpreted entry sent without its interpreter and an interpreter
+sent for an entry that names none; has a child start a program of its own app, and is refused one
+from svctest, which has no identity, and a path its seal does not list or lists as data; has a
+hidden entry started by a process of its app, and refused from svctest and from a process of
+another app; and creates each refusal fixture, answered as its defect says, and every app whose seal
+verifies, more seals than the cache holds, twice over. Its `procmgr_image_sharing` phase parks an
+app's child created with `CREATE_PRIVATE_IMAGE` and one created without, and writes a page of each
+one's text: the shared one's write is refused, since its text is the image object's, and the private
+one's is made ([services/svctest/README.md](../../svctest/README.md)).
+
+### Label 40: `QUERY_IDENTITY`
+
+Read the identity procmgr recorded on a process created from an app (§ Label 39): the sender's own,
+sent on its own procmgr cap, or its child's, sent on the child's process handle.
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::QUERY_IDENTITY` (40) |
+| caller's cap | The sender's own procmgr cap, or a process handle |
+| `data[0]` | The record: `IDENTITY_OF_APP` (0) the app's, `IDENTITY_OF_INTERPRETER` (1) the interpreter's of an interpreted entry |
+
+procmgr's request gate admits it on a client badge (kind 0) or a process handle, with exactly one
+data word and no cap, and refuses any other with `ipc::gate::REQUEST_REFUSED`.
+
+**Reply (success):** `procmgr_labels::IdentityAnswer` in the data words. A process with no such
+record (one not created from an app, the un-badged creator among them, or the interpreter of an
+entry that is not interpreted) answers one word, zero. A record answers the flags word, then the
+pin, the seal hash and the identifier's and the entry's name blocks, laid out as `CREATE_FROM_APP`'s
+app block is, at most `IDENTITY_REPLY_MAX_WORDS` (59) words. The flags are `IDENTITY_RECORDED` (bit
+0), set on every record; `IDENTITY_INTERPRETED` (bit 1), the entry is interpreted, so selector 1
+answers a record; and `IDENTITY_OWN_PROGRAM` (bit 2), the process runs a program of its creator's
+app under the creator's identity. The interpreter's record names the interpreter's root pin, the
+hash of the seal procmgr verified, its identifier and its entry, and its flags are
+`IDENTITY_RECORDED` alone.
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 4 | `INVALID_BADGE` | No live process carries the badge |
+| 7 | `INVALID_ARGUMENT` | An unknown selector |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
 
 ### Label 32: `MAKE_PRIVATE`
 

@@ -25,9 +25,11 @@
 //! ([`unpack_candidate`]); procmgr reads memmgr's capture descriptors
 //! ([`Descriptor::decode`]) and a create or `READ_VERIFIED` request's name
 //! ([`create_name`], [`read_verified_name`], through [`name_block`]) and a
-//! `READ_VERIFIED` request's words ([`ReadVerifiedRequest::decode`]) and a
-//! `READ_APP_FILE` request's ([`ReadAppFileRequest::decode`]), and
+//! `READ_VERIFIED` request's words ([`ReadVerifiedRequest::decode`]), a
+//! `READ_APP_FILE` request's ([`ReadAppFileRequest::decode`]) and a
+//! `CREATE_FROM_APP` request's app block ([`AppTarget::decode`]), and
 //! a `READ_VERIFIED` reader procmgr's reply ([`ReadVerifiedReply::decode`]),
+//! a launcher procmgr's `QUERY_IDENTITY` answer ([`IdentityAnswer::decode`]),
 //! argv/env header ([`ArgvEnvHeader::from_words`]), and its clients its list
 //! entries ([`unpack_list_entry`], [`unpack_child_entry`]); memmgr reads a
 //! request's destination ([`dest_spans`]) and classes its labels
@@ -115,12 +117,14 @@ use crate::procmgr_debug_client::{
     resident_reply,
 };
 use crate::procmgr_labels::{
-    ARGV_ENV_HEADER_WORDS, ArgvEnvHeader, CREATE_ARGV_ENV, CREATE_MEMORY_MAX, CREATE_NAME_MAX,
-    LIST_CHILDREN_WORDS_PER_ENTRY, LIST_PROCESSES_PAGE, LIST_PROCESSES_WORDS_PER_ENTRY,
-    READ_APP_FILE_MAX_WORDS, READ_APP_FILE_PATH_MAX, READ_APP_FILE_PATH_WORD,
-    READ_VERIFIED_REPLY_WORDS, ReadAppFileRequest, ReadVerifiedReply, ReadVerifiedRequest,
-    create_name, pack_child_entry, pack_list_entry, read_verified_name, unpack_child_entry,
-    unpack_list_entry,
+    APP_TARGET_MAX_WORDS, ARGV_ENV_HEADER_WORDS, AppTarget, ArgvEnvHeader, CREATE_APP_ENTRY_MAX,
+    CREATE_APP_IDENTIFIER_MAX, CREATE_APP_OWN_PROGRAM, CREATE_APP_PATH_MAX, CREATE_ARGV_ENV,
+    CREATE_MEMORY_MAX, CREATE_NAME_MAX, IDENTITY_FLAGS, IDENTITY_RECORDED,
+    IDENTITY_REPLY_MAX_WORDS, IdentityAnswer, LIST_CHILDREN_WORDS_PER_ENTRY, LIST_PROCESSES_PAGE,
+    LIST_PROCESSES_WORDS_PER_ENTRY, READ_APP_FILE_MAX_WORDS, READ_APP_FILE_PATH_MAX,
+    READ_APP_FILE_PATH_WORD, READ_VERIFIED_REPLY_WORDS, ReadAppFileRequest, ReadVerifiedReply,
+    ReadVerifiedRequest, create_name, pack_child_entry, pack_list_entry, read_verified_name,
+    unpack_child_entry, unpack_list_entry,
 };
 use crate::procmgr_process_state::{EXITED, process_reason};
 use crate::procmgr_snapshot::{
@@ -420,6 +424,16 @@ pub(crate) fn any_message<const N: usize>() -> IpcMessage
     let count: usize = kani::any();
     kani::assume(count <= MSG_CAP_SLOTS_MAX);
     message(kani::any(), &caps[..count], &data[..len])
+}
+
+/// Any name of 1 to `N` bytes of any value, for the proofs of the app
+/// blocks' encoders: `N` past a word reaches a block of two words.
+#[cfg(kani)]
+pub(crate) fn any_name<const N: usize>(bytes: &[u8; N]) -> &[u8]
+{
+    let len: usize = kani::any();
+    kani::assume(len >= 1 && len <= N);
+    &bytes[..len]
 }
 
 /// Data word `i` of `msg`, or 0 past its count (`IpcMessage::word`'s
@@ -3531,6 +3545,7 @@ fn verified_requests_hold(msg: &IpcMessage)
 {
     read_verified_request_holds(msg);
     read_app_file_request_holds(msg);
+    app_requests_hold(msg);
 }
 
 /// [`ReadAppFileRequest::decode`] takes a request exactly when its name
@@ -3587,6 +3602,263 @@ pub(crate) fn read_app_file_request_holds(req: &IpcMessage)
             && same(&again.seal_hash, &read.seal_hash)
             && again.path == read.path),
         "a READ_APP_FILE request was not read back as it was built"
+    );
+}
+
+/// The checks of procmgr's app requests and replies: `CREATE_FROM_APP`'s app
+/// block and `QUERY_IDENTITY`'s answer.
+fn app_requests_hold(msg: &IpcMessage)
+{
+    create_from_app_request_holds(msg);
+    identity_answer_holds(msg);
+}
+
+/// Whether the 64 bytes `held` are the [`APP_DIGEST_WORDS`] words of `msg`
+/// from word `first`, each word's bytes in little-endian order. A field is
+/// walked as its 8 words of 8 bytes each, so no loop runs past a harness's
+/// unwind bound.
+fn digest_is(held: &[u8; 64], msg: &IpcMessage, first: usize) -> bool
+{
+    (0..64 / WORD).all(|w| {
+        (0..WORD).all(|b| {
+            held.get(w.saturating_mul(WORD).saturating_add(b)).copied()
+                == Some(byte(word_of(msg, first.saturating_add(w)), b))
+        })
+    })
+}
+
+/// Whether two 64-byte fields are equal, compared a word's 8 bytes at a time
+/// so no comparison runs past a harness's unwind bound.
+fn same_digest(a: &[u8; 64], b: &[u8; 64]) -> bool
+{
+    a.as_chunks::<8>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<8>().0)
+        .all(|(a, b)| a == b)
+}
+
+/// The identifier's and the entry's name blocks of `msg` from word `at`, as
+/// `CREATE_FROM_APP` and `QUERY_IDENTITY` lay them out: the identifier's
+/// block (`name_block`, at most 255 bytes) at `at`, and the entry's (at most
+/// 64 bytes) at the word after the identifier's last word.
+fn entry_blocks(msg: &IpcMessage, at: usize) -> Option<(&[u8], &[u8])>
+{
+    let identifier = name_block(msg, at, CREATE_APP_IDENTIFIER_MAX)?;
+    let words = identifier.len().div_ceil(WORD);
+    let entry = name_block(
+        msg,
+        at.saturating_add(1).saturating_add(words),
+        CREATE_APP_ENTRY_MAX,
+    )?;
+    Some((identifier, entry))
+}
+
+/// [`AppTarget::decode`] reads a `CREATE_FROM_APP` request's app block at the
+/// word after the argv/env header and the memory max its label flags (4
+/// words and 1): with `CREATE_APP_OWN_PROGRAM` exactly the name block there
+/// (at most 255 bytes) as the path; otherwise exactly when the identifier's
+/// and the entry's name blocks follow the 16 words of the pin and the hash,
+/// which it reads as their words' bytes in little-endian order. What it
+/// reads, encoded by [`AppTarget::encode`] and placed at the same word of a
+/// request of the same label, is read back the same.
+pub(crate) fn create_from_app_request_holds(req: &IpcMessage)
+{
+    if let Some((at, read)) = create_from_app_request_decoded(req)
+    {
+        app_target_round_trip_holds(req.label, at, read);
+    }
+}
+
+/// The decode half of [`create_from_app_request_holds`]: [`AppTarget::decode`]
+/// reads `req`'s app block as that function states. Returns the word the
+/// block starts at and what was read, for the round trip.
+pub(crate) fn create_from_app_request_decoded(req: &IpcMessage) -> Option<(usize, AppTarget<'_>)>
+{
+    let mut at = 0usize;
+    if req.label & CREATE_ARGV_ENV != 0
+    {
+        at = at.saturating_add(ARGV_ENV_HEADER_WORDS);
+    }
+    if req.label & CREATE_MEMORY_MAX != 0
+    {
+        at = at.saturating_add(1);
+    }
+    let decoded = AppTarget::decode(req);
+    if req.label & CREATE_APP_OWN_PROGRAM != 0
+    {
+        let path = name_block(req, at, CREATE_APP_PATH_MAX);
+        assert!(
+            match (decoded, path)
+            {
+                (Some(AppTarget::OwnProgram { path: read }), Some(path)) =>
+                {
+                    core::ptr::eq(read, path)
+                }
+                (None, None) => true,
+                _ => false,
+            },
+            "a CREATE_FROM_APP program path was misread"
+        );
+    }
+    else
+    {
+        let names = entry_blocks(req, at.saturating_add(16));
+        assert_eq!(
+            decoded.is_some(),
+            names.is_some(),
+            "a CREATE_FROM_APP request was judged otherwise"
+        );
+        if let (
+            Some(AppTarget::Entry {
+                pin,
+                seal_hash,
+                identifier,
+                entry,
+            }),
+            Some((id, name)),
+        ) = (decoded, names)
+        {
+            assert!(
+                digest_is(&pin, req, at)
+                    && digest_is(&seal_hash, req, at.saturating_add(8))
+                    && core::ptr::eq(identifier, id)
+                    && core::ptr::eq(entry, name),
+                "a CREATE_FROM_APP request's words were misread"
+            );
+        }
+    }
+    decoded.map(|read| (at, read))
+}
+
+/// [`AppTarget::encode`] of `read`, placed at word `at` of a request
+/// labelled `label`, is read back by [`AppTarget::decode`] as `read`.
+pub(crate) fn app_target_round_trip_holds(label: u64, at: usize, read: AppTarget<'_>)
+{
+    let mut block = [0u64; APP_TARGET_MAX_WORDS];
+    let count = read.encode(&mut block);
+    let sent = count
+        .and_then(|count| block.get(..count))
+        .map(|block| IpcMessage::builder(label).words(at, block).build());
+    let again = sent.as_ref().and_then(AppTarget::decode);
+    let same = match (again, read)
+    {
+        (Some(AppTarget::OwnProgram { path: a }), AppTarget::OwnProgram { path: b }) => a == b,
+        (
+            Some(AppTarget::Entry {
+                pin: a_pin,
+                seal_hash: a_hash,
+                identifier: a_id,
+                entry: a_entry,
+            }),
+            AppTarget::Entry {
+                pin: b_pin,
+                seal_hash: b_hash,
+                identifier: b_id,
+                entry: b_entry,
+            },
+        ) =>
+        {
+            same_digest(&a_pin, &b_pin)
+                && same_digest(&a_hash, &b_hash)
+                && a_id == b_id
+                && a_entry == b_entry
+        }
+        _ => false,
+    };
+    assert!(
+        same,
+        "a CREATE_FROM_APP request was not read back as it was built"
+    );
+}
+
+/// [`IdentityAnswer::decode`] reads a `QUERY_IDENTITY` reply's flags word 0:
+/// none when the reply delivers no word or the flags hold a bit outside the
+/// three; `Unrecorded` when they are zero; none when they are not zero but
+/// lack `IDENTITY_RECORDED`; and otherwise a record exactly when the
+/// identifier's and the entry's name blocks follow the pin at words 1 to 8
+/// and the hash at words 9 to 16, read as their words' bytes in
+/// little-endian order. What it reads, encoded by
+/// [`IdentityAnswer::encode`], is read back the same.
+pub(crate) fn identity_answer_holds(reply: &IpcMessage)
+{
+    if let Some(read) = identity_answer_decoded(reply)
+    {
+        identity_round_trip_holds(reply.label, read);
+    }
+}
+
+/// The decode half of [`identity_answer_holds`]: [`IdentityAnswer::decode`]
+/// reads `reply` as that function states. Returns what was read, for the
+/// round trip.
+pub(crate) fn identity_answer_decoded(reply: &IpcMessage) -> Option<IdentityAnswer<'_>>
+{
+    let decoded = IdentityAnswer::decode(reply);
+    let flags = reply.word(0);
+    let expected = if reply.word_count() == 0 || flags & !IDENTITY_FLAGS != 0
+    {
+        None
+    }
+    else if flags == 0
+    {
+        Some(true)
+    }
+    else if flags & IDENTITY_RECORDED == 0
+    {
+        None
+    }
+    else
+    {
+        entry_blocks(reply, 17).map(|_| false)
+    };
+    let judged = matches!(
+        (decoded, expected),
+        (None, None)
+            | (Some(IdentityAnswer::Unrecorded), Some(true))
+            | (Some(IdentityAnswer::Recorded(_)), Some(false))
+    );
+    assert!(judged, "a QUERY_IDENTITY reply was judged otherwise");
+    if let Some(IdentityAnswer::Recorded(record)) = decoded
+    {
+        let names = entry_blocks(reply, 17);
+        assert!(
+            record.flags == flags
+                && digest_is(&record.pin, reply, 1)
+                && digest_is(&record.seal_hash, reply, 9)
+                && names.is_some_and(|(id, name)| core::ptr::eq(record.identifier, id)
+                    && core::ptr::eq(record.entry, name)),
+            "a QUERY_IDENTITY record's words were misread"
+        );
+    }
+    decoded
+}
+
+/// [`IdentityAnswer::encode`] of `read` in a reply labelled `label` is read
+/// back by [`IdentityAnswer::decode`] as `read`.
+pub(crate) fn identity_round_trip_holds(label: u64, read: IdentityAnswer<'_>)
+{
+    let mut words = [0u64; IDENTITY_REPLY_MAX_WORDS];
+    let sent = read
+        .encode(&mut words)
+        .and_then(|count| words.get(..count))
+        .map(|words| IpcMessage::builder(label).words(0, words).build());
+    let again = sent.as_ref().and_then(IdentityAnswer::decode);
+    let same = match (again, read)
+    {
+        (Some(IdentityAnswer::Unrecorded), IdentityAnswer::Unrecorded) => true,
+        (Some(IdentityAnswer::Recorded(a)), IdentityAnswer::Recorded(b)) =>
+        {
+            a.flags == b.flags
+                && same_digest(&a.pin, &b.pin)
+                && same_digest(&a.seal_hash, &b.seal_hash)
+                && a.identifier == b.identifier
+                && a.entry == b.entry
+        }
+        _ => false,
+    };
+    assert!(
+        same,
+        "a QUERY_IDENTITY reply was not read back as it was built"
     );
 }
 

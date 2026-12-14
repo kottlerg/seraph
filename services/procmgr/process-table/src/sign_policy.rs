@@ -159,6 +159,16 @@ pub const fn child_roles(creator: RoleSet, roles: RoleSet) -> RoleSet
     }
 }
 
+/// The set of a child created from an app (`CREATE_FROM_APP`), by a creator
+/// whose set is `creator`: `creator` narrowed to the app role, so an app's
+/// process creates from apps and reads their files, as its launcher does,
+/// and loads no image. Never wider than `creator`.
+#[must_use]
+pub const fn app_child_roles(creator: RoleSet) -> RoleSet
+{
+    creator.intersection(RoleSet::of(&[Role::App]))
+}
+
 #[cfg(test)]
 mod tests
 {
@@ -488,5 +498,19 @@ mod tests
                 assert!(child.is_subset(creator), "{creator:?} {roles:?}");
             }
         }
+    }
+
+    // Defect guarded: an app's process loading images, or taking a role its
+    // launcher does not hold.
+    #[test]
+    fn an_app_child_takes_the_app_role_alone()
+    {
+        let app = RoleSet::of(&[Role::App]);
+        assert_eq!(app_child_roles(LOADABLE), app);
+        assert_eq!(image_roles(app_child_roles(LOADABLE)), RoleSet::of(&[]));
+        assert_eq!(
+            app_child_roles(RoleSet::of(&[Role::Program])),
+            RoleSet::of(&[])
+        );
     }
 }

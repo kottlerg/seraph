@@ -185,6 +185,7 @@ fn image_sharing_phase(caps: &Caps)
     {
         child.finish();
     }
+    super::app_create::private_app_text();
 }
 
 /// The default child `first`'s text it has not run: a page of it that is

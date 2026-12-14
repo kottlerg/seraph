@@ -1,0 +1,399 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/procmgr/process-table/src/app_create.rs
+
+//! The pure parts of procmgr's creation from an app
+//! (services/procmgr/docs/ipc-interface.md § Label 39: `CREATE_FROM_APP`,
+//! § Label 40: `QUERY_IDENTITY`): the label's refused and reserved flags, the
+//! split of its caps, the rule a hidden entry and a program of the creator's
+//! own app are held to, and the identity procmgr records on the child and
+//! answers `QUERY_IDENTITY` from.
+
+use alloc::vec::Vec;
+use ipc::procmgr_labels::{
+    self, IDENTITY_INTERPRETED, IDENTITY_OF_APP, IDENTITY_OF_INTERPRETER, IDENTITY_OWN_PROGRAM,
+    IDENTITY_RECORDED, IdentityAnswer, IdentityRecord,
+};
+use objsig::app::{Digest, ident};
+use objsig::enrol::Pin;
+
+use crate::request_caps::{CreateCaps, CreateTailCaps, split_create_caps};
+
+// The wire bounds on an identifier, an entry name and a program path are the
+// seal format's: a longer bound would admit names no seal holds, a shorter
+// one refuse names a seal holds.
+const _: () = assert!(
+    procmgr_labels::CREATE_APP_IDENTIFIER_MAX == ident::IDENTIFIER_MAX
+        && procmgr_labels::CREATE_APP_ENTRY_MAX == ident::ENTRY_NAME_MAX
+        && procmgr_labels::CREATE_APP_PATH_MAX == ident::PATH_MAX
+);
+
+/// Whether a `CREATE_FROM_APP` label is refused before anything is read: it
+/// sets a reserved bit (`procmgr_labels::CREATE_APP_RESERVED_MASK`), or a
+/// create flag an app may not take (`procmgr_labels::CREATE_APP_REFUSED`).
+#[must_use]
+pub const fn label_refused(label: u64) -> bool
+{
+    label & (procmgr_labels::CREATE_APP_RESERVED_MASK | procmgr_labels::CREATE_APP_REFUSED) != 0
+}
+
+/// The caps of a `CREATE_FROM_APP` request labelled `label`: the app's
+/// directory as the create's source cap, the interpreter's directory, nonzero
+/// when `procmgr_labels::CREATE_APP_INTERPRETER` is set and zero otherwise,
+/// and the rest split as a `CREATE_FROM_FILE` request's after its source cap
+/// ([`split_create_caps`]).
+///
+/// `None` when the split refuses the caps, the directory is zero, or the
+/// label flags an interpreter whose cap is zero or missing; the caller then
+/// releases every transferred cap and refuses the request.
+#[must_use]
+pub fn split_app_caps(caps: &[u64], label: u64) -> Option<(u64, CreateCaps<'_>)>
+{
+    let tail = CreateTailCaps::of_create(label);
+    if label & procmgr_labels::CREATE_APP_INTERPRETER == 0
+    {
+        return split_create_caps(caps, tail).map(|split| (0, split));
+    }
+    let (&directory, rest) = caps.split_first()?;
+    if directory == 0
+    {
+        return None;
+    }
+    // The interpreter's directory stands where the split takes its source
+    // cap, so the caps after it are placed as a create's after its source.
+    let mut split = split_create_caps(rest, tail)?;
+    let interpreter = split.source;
+    split.source = directory;
+    Some((interpreter, split))
+}
+
+/// What procmgr records of one app: the pin of the root its seal chains to,
+/// the seal hash it verified, the app's identifier and the entry's name. They
+/// are kept in one allocation on procmgr's heap, so a process's table entry
+/// grows by a few words for each record.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AppRecord
+{
+    /// The pin, the seal hash, the identifier and the entry's name, in that
+    /// order.
+    bytes: Vec<u8>,
+    /// The identifier's length; the entry's name is the bytes after it.
+    identifier_len: usize,
+}
+
+/// The length of a pin and of a seal hash.
+const DIGEST: usize = 64;
+
+impl AppRecord
+{
+    /// The record of `identifier`'s entry `entry`, its seal verified under
+    /// `pin` with the hash `seal_hash`; `None` when procmgr's heap cannot
+    /// hold it.
+    #[must_use]
+    pub fn new(pin: &Pin, seal_hash: &Digest, identifier: &[u8], entry: &[u8]) -> Option<Self>
+    {
+        let len = (2 * DIGEST)
+            .checked_add(identifier.len())?
+            .checked_add(entry.len())?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).ok()?;
+        for part in [&pin[..], &seal_hash[..], identifier, entry]
+        {
+            bytes.extend_from_slice(part);
+        }
+        Some(Self {
+            bytes,
+            identifier_len: identifier.len(),
+        })
+    }
+
+    /// The pin of the root the seal chains to.
+    #[must_use]
+    pub fn pin(&self) -> Pin
+    {
+        self.bytes
+            .first_chunk::<DIGEST>()
+            .copied()
+            .unwrap_or([0; DIGEST])
+    }
+
+    /// The seal hash: the SHA-512 of the verified seal's body.
+    #[must_use]
+    pub fn seal_hash(&self) -> Digest
+    {
+        self.bytes
+            .get(DIGEST..)
+            .and_then(<[u8]>::first_chunk::<DIGEST>)
+            .copied()
+            .unwrap_or([0; DIGEST])
+    }
+
+    /// The app's identifier, the seal's own.
+    #[must_use]
+    pub fn identifier(&self) -> &[u8]
+    {
+        let end = (2 * DIGEST).saturating_add(self.identifier_len);
+        self.bytes.get(2 * DIGEST..end).unwrap_or_default()
+    }
+
+    /// The entry's name.
+    #[must_use]
+    pub fn entry(&self) -> &[u8]
+    {
+        let start = (2 * DIGEST).saturating_add(self.identifier_len);
+        self.bytes.get(start..).unwrap_or_default()
+    }
+
+    /// A copy of the record; `None` when procmgr's heap cannot hold it.
+    #[must_use]
+    pub fn copied(&self) -> Option<Self>
+    {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(self.bytes.len()).ok()?;
+        bytes.extend_from_slice(&self.bytes);
+        Some(Self {
+            bytes,
+            identifier_len: self.identifier_len,
+        })
+    }
+
+    /// Whether the record is the app (`pin`, `identifier`) names: its
+    /// identity, whatever release its seal hash names.
+    #[must_use]
+    pub fn is_app(&self, pin: &Pin, identifier: &[u8]) -> bool
+    {
+        self.bytes.get(..DIGEST) == Some(&pin[..]) && self.identifier() == identifier
+    }
+
+    /// The record as a `QUERY_IDENTITY` answer with `flags`, which hold
+    /// `IDENTITY_RECORDED`.
+    fn answer(&self, flags: u64) -> IdentityAnswer<'_>
+    {
+        IdentityAnswer::Recorded(IdentityRecord {
+            flags,
+            pin: self.pin(),
+            seal_hash: self.seal_hash(),
+            identifier: self.identifier(),
+            entry: self.entry(),
+        })
+    }
+}
+
+/// The identity procmgr records on a process created from an app
+/// (docs/application-model.md § Identity): the app and its entry, the
+/// interpreter that runs an interpreted entry, and whether the process runs a
+/// program of its creator's app, whose record it then carries.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AppIdentity
+{
+    /// The app the process was created from, and its entry.
+    pub app: AppRecord,
+    /// The interpreter of an interpreted entry: its app and its entry.
+    pub interpreter: Option<AppRecord>,
+    /// The process runs a program of its creator's app
+    /// (`procmgr_labels::CREATE_APP_OWN_PROGRAM`).
+    pub own_program: bool,
+}
+
+impl AppIdentity
+{
+    /// The identity of a process created from `app`, run by `interpreter`
+    /// when its entry is interpreted.
+    #[must_use]
+    pub const fn new(app: AppRecord, interpreter: Option<AppRecord>) -> Self
+    {
+        Self {
+            app,
+            interpreter,
+            own_program: false,
+        }
+    }
+
+    /// The identity of a process that runs a program of the app whose
+    /// process carries `creator`: the creator's app and entry, marked as a
+    /// program of its app, with no interpreter, since the program is the
+    /// app's own code. `None` when procmgr's heap cannot hold the copy.
+    #[must_use]
+    pub fn own_program_of(creator: &Self) -> Option<Self>
+    {
+        Some(Self {
+            app: creator.app.copied()?,
+            interpreter: None,
+            own_program: true,
+        })
+    }
+}
+
+/// The `QUERY_IDENTITY` answer for `selector` of a process whose recorded
+/// identity is `identity`: `IdentityAnswer::Unrecorded` when the process has
+/// no such record. `None` for a selector that is neither
+/// `IDENTITY_OF_APP` nor `IDENTITY_OF_INTERPRETER`, which procmgr refuses
+/// `INVALID_ARGUMENT`.
+#[must_use]
+pub fn answer(identity: Option<&AppIdentity>, selector: u64) -> Option<IdentityAnswer<'_>>
+{
+    let interpreting = || identity.and_then(|identity| identity.interpreter.as_ref());
+    match selector
+    {
+        IDENTITY_OF_APP => Some(identity.map_or(IdentityAnswer::Unrecorded, |identity| {
+            let mut flags = IDENTITY_RECORDED;
+            if identity.interpreter.is_some()
+            {
+                flags |= IDENTITY_INTERPRETED;
+            }
+            if identity.own_program
+            {
+                flags |= IDENTITY_OWN_PROGRAM;
+            }
+            identity.app.answer(flags)
+        })),
+        IDENTITY_OF_INTERPRETER =>
+        {
+            Some(interpreting().map_or(IdentityAnswer::Unrecorded, |record| {
+                record.answer(IDENTITY_RECORDED)
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a creator whose recorded identity is `creator` may create from the
+/// hidden entry of the app (`pin`, `identifier`): only a process of the app's
+/// own identity, its recorded root pin and identifier the app's
+/// (docs/application-model.md § Manifest entries). An interpreted creator's
+/// identity is its script's app's.
+#[must_use]
+pub fn hidden_admitted(creator: Option<&AppIdentity>, pin: &Pin, identifier: &[u8]) -> bool
+{
+    creator.is_some_and(|creator| creator.app.is_app(pin, identifier))
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+    use ipc::procmgr_labels::{
+        CREATE_APP_INTERPRETER, CREATE_APP_OWN_PROGRAM, CREATE_ARGV_ENV, CREATE_DEATH_RELAY,
+        CREATE_FROM_APP, CREATE_MEMORY_MAX, CREATE_PINNED, CREATE_PRIVATE_IMAGE, CREATE_RESTORE,
+    };
+
+    fn record(identifier: &[u8], entry: &[u8]) -> AppRecord
+    {
+        AppRecord::new(&[1; 64], &[2; 64], identifier, entry).unwrap()
+    }
+
+    // Defect caught: a create flag an app may not take, or a reserved bit,
+    // passed to a create that would pin the child, hand it device memory or
+    // restore it; or one of the app's own flags refused.
+    #[test]
+    fn only_an_apps_flags_pass_the_label_check()
+    {
+        let fine = CREATE_FROM_APP
+            | CREATE_APP_INTERPRETER
+            | CREATE_APP_OWN_PROGRAM
+            | CREATE_PRIVATE_IMAGE
+            | CREATE_ARGV_ENV
+            | CREATE_MEMORY_MAX;
+        assert!(!label_refused(fine));
+        for refused in [CREATE_PINNED, CREATE_RESTORE, 1 << 40, 1 << 63]
+        {
+            assert!(label_refused(fine | refused), "{refused:#x}");
+        }
+    }
+
+    // Defect caught: the interpreter's directory taken as the creator
+    // endpoint, or a tail cap taken from the wrong place once the
+    // interpreter's directory shifts the caps after it.
+    #[test]
+    fn an_interpreter_directory_shifts_the_caps_after_it()
+    {
+        let label = CREATE_FROM_APP | CREATE_APP_INTERPRETER | CREATE_ARGV_ENV | CREATE_DEATH_RELAY;
+        let caps = [10, 11, 12, 13];
+        let (interpreter, split) = split_app_caps(&caps, label).unwrap();
+        assert_eq!(
+            (
+                interpreter,
+                split.source,
+                split.creator,
+                split.argv_env,
+                split.relay
+            ),
+            (11, 10, 0, 12, 13)
+        );
+        let (interpreter, split) = split_app_caps(&[10, 12], CREATE_FROM_APP).unwrap();
+        assert_eq!((interpreter, split.source, split.creator), (0, 10, 12));
+        assert!(split_app_caps(&[10], CREATE_FROM_APP | CREATE_APP_INTERPRETER).is_none());
+        assert!(split_app_caps(&[0, 11], CREATE_FROM_APP | CREATE_APP_INTERPRETER).is_none());
+        assert!(split_app_caps(&[10, 0], CREATE_FROM_APP | CREATE_APP_INTERPRETER).is_none());
+    }
+
+    // Defect caught: a hidden entry started by a creator of another app, or
+    // of the same identifier under another root, or by one with no recorded
+    // identity at all.
+    #[test]
+    fn a_hidden_entry_is_admitted_for_the_apps_own_identity_alone()
+    {
+        let own = AppIdentity::new(record(b"test.seraph.hidden", b"shown"), None);
+        assert!(hidden_admitted(Some(&own), &[1; 64], b"test.seraph.hidden"));
+        assert!(!hidden_admitted(
+            Some(&own),
+            &[9; 64],
+            b"test.seraph.hidden"
+        ));
+        assert!(!hidden_admitted(Some(&own), &[1; 64], b"test.seraph.other"));
+        assert!(!hidden_admitted(None, &[1; 64], b"test.seraph.hidden"));
+    }
+
+    // Defect caught: an interpreted process answered as uninterpreted, a
+    // program of the creator's app answered as an entry launch, or an unknown
+    // selector answered at all.
+    #[test]
+    fn the_identity_answers_its_records_and_flags()
+    {
+        let script = AppIdentity::new(
+            record(b"test.seraph.script", b"run"),
+            Some(record(b"test.seraph.interp", b"interp")),
+        );
+        let Some(IdentityAnswer::Recorded(app)) = answer(Some(&script), IDENTITY_OF_APP)
+        else
+        {
+            panic!("no record of the app");
+        };
+        assert_eq!(app.flags, IDENTITY_RECORDED | IDENTITY_INTERPRETED);
+        assert_eq!(
+            (app.identifier, app.entry),
+            (&b"test.seraph.script"[..], &b"run"[..])
+        );
+        let Some(IdentityAnswer::Recorded(interp)) = answer(Some(&script), IDENTITY_OF_INTERPRETER)
+        else
+        {
+            panic!("no record of the interpreter");
+        };
+        assert_eq!(
+            (interp.flags, interp.entry),
+            (IDENTITY_RECORDED, &b"interp"[..])
+        );
+        let child = AppIdentity::own_program_of(&script).unwrap();
+        let Some(IdentityAnswer::Recorded(own)) = answer(Some(&child), IDENTITY_OF_APP)
+        else
+        {
+            panic!("no record of the program's app");
+        };
+        assert_eq!(own.flags, IDENTITY_RECORDED | IDENTITY_OWN_PROGRAM);
+        assert_eq!(
+            (own.identifier, own.entry),
+            (&b"test.seraph.script"[..], &b"run"[..])
+        );
+        assert_eq!(
+            answer(None, IDENTITY_OF_APP),
+            Some(IdentityAnswer::Unrecorded)
+        );
+        let plain = AppIdentity::new(record(b"test.seraph.identity", b"report"), None);
+        assert_eq!(
+            answer(Some(&plain), IDENTITY_OF_INTERPRETER),
+            Some(IdentityAnswer::Unrecorded)
+        );
+        assert_eq!(answer(Some(&plain), 2), None);
+    }
+}

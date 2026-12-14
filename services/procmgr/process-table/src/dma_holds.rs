@@ -253,6 +253,7 @@ mod tests
                 len: 0,
             },
             quiesce: crate::quiesce::Quiesce::Idle,
+            app: None,
         }
     }
 

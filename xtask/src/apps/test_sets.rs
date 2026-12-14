@@ -17,8 +17,8 @@
 //! store entry the catalogue does not name.
 //!
 //! Every program file of a test app is a copy of the body of the installed
-//! `spawn-target` fixture, a program that runs and exits, until the phases
-//! that launch the apps give them programs of their own.
+//! `program-modes` fixture, which a test app's argument runs in its `app`
+//! mode: it reports its identity and creates from the apps it names.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -41,7 +41,7 @@ use crate::util::step;
 
 /// The installed program every test app's program files copy, relative to
 /// the sysroot.
-pub const PROGRAM_SOURCE: &str = "system/tests/fixtures/programs/spawn-target";
+pub const PROGRAM_SOURCE: &str = "system/tests/fixtures/programs/program-modes";
 
 /// The version every test app's seal carries.
 const VERSION: &str = "1";
@@ -371,7 +371,7 @@ impl Signing<'_>
 
 /// Write every test set into the sysroot at `sysroot`, signed by `signer`
 /// for `arch`; returns how many sets were written. With no installed
-/// `spawn-target` (a build of some components alone) the test sets are
+/// `program-modes` (a build of some components alone) the test sets are
 /// removed and none is written.
 ///
 /// # Errors

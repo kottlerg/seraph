@@ -68,7 +68,9 @@ use syscall_abi::{
 //     VFSD_LABELS_VERSION   — vfsd_labels::GET_SYSTEM_ROOT_CAP (init ↔ vfsd),
 //                             vfsd_labels::GET_SWAP_PARTITION
 //                             (swap service ↔ vfsd), and every
-//                             vfsd_labels::UNMOUNT request
+//                             vfsd_labels::UNMOUNT request; its
+//                             session-minter labels are gated
+//                             (vfsd_labels::MINTER_TABLE) and carry none
 //     BLK_LABELS_VERSION    — blk_labels::REGISTER_PARTITION   (vfsd ↔ virtio-blk),
 //                             blk_labels::BLK_GET_GEOMETRY
 //                             (vfsd, fatfs ↔ virtio-blk), and every
@@ -187,7 +189,7 @@ pub mod procmgr_process_state;
 
 /// Wire-protocol version of [`svcmgr_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const SVCMGR_LABELS_VERSION: u32 = 20;
+pub const SVCMGR_LABELS_VERSION: u32 = 21;
 pub mod svcmgr_labels;
 
 /// Wire-protocol version of [`stop_labels`]; bumped as the block comment above
@@ -236,7 +238,7 @@ pub mod acpid_errors;
 
 /// Wire-protocol version of [`vfsd_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const VFSD_LABELS_VERSION: u32 = 6;
+pub const VFSD_LABELS_VERSION: u32 = 7;
 pub mod vfsd_labels;
 
 pub mod vfsd_bootstrap;

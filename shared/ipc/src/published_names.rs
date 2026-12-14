@@ -27,7 +27,8 @@
 //! [`published_names::LOGD_CONTROL`](crate::published_names::LOGD_CONTROL),
 //! [`published_names::LOGD_FLUSH`](crate::published_names::LOGD_FLUSH),
 //! the session minters
-//! [`published_names::VFSD_SESSIONS`](crate::published_names::VFSD_SESSIONS) and
+//! [`published_names::VFSD_SESSIONS`](crate::published_names::VFSD_SESSIONS),
+//! [`published_names::VFSD_SESSIONS_TEST`](crate::published_names::VFSD_SESSIONS_TEST) and
 //! [`published_names::LOGD_SESSIONS`](crate::published_names::LOGD_SESSIONS), and
 //! each provider name whose badge has a bit from 48 to 63 set (a kind or a
 //! right) or whose entry carries `:grant` (today the entries carrying a right,
@@ -39,6 +40,9 @@
 //! without `GRANT`, apart from [`published_names::DEVMGR_BIND`](crate::published_names::DEVMGR_BIND), which its
 //! seeds receive with `GRANT`, since `devmgr_labels::BIND_DRIVERS` moves a cap
 //! to devmgr, [`published_names::MEMMGR_SWAP`](crate::published_names::MEMMGR_SWAP), whose seeds move caps to memmgr,
+//! [`published_names::VFSD_SESSIONS`](crate::published_names::VFSD_SESSIONS) and
+//! [`published_names::VFSD_SESSIONS_TEST`](crate::published_names::VFSD_SESSIONS_TEST), whose
+//! seeds move caps to vfsd (`OPEN_SESSION`, `WATCH_OWNERS`),
 //! [`published_names::LOGD_QUERY`](crate::published_names::LOGD_QUERY) and
 //! [`published_names::LOGD_FOLLOW`](crate::published_names::LOGD_FOLLOW), whose seeds move
 //! a subscription's signal to logd,
@@ -226,11 +230,21 @@ pub const CRASHD_CORE: &[u8] = b"crashd.core";
 /// SEND on vfsd's service endpoint badged
 /// `vfsd_labels::SESSION_MINTER_BADGE`, of vfsd's session-minter kind: the
 /// capability from which per-session namespace endpoints are to be minted
-/// (docs/capability-model.md § Kind and rights pattern). vfsd serves no label
-/// on it. init mints it and endows svcmgr with it. Seed-only, without
-/// `GRANT`; seeded by sessiond's recipes, and by svctest, whose
-/// `vfsd_session_minter` phase checks that vfsd refuses it every label.
+/// (docs/capability-model.md § Kind and rights pattern). vfsd serves the
+/// session-minter labels on it (`vfsd_labels::MINTER_TABLE`). init mints it and
+/// endows svcmgr with it. Seed-only, its seeds keeping `GRANT`, since
+/// `OPEN_SESSION` and `WATCH_OWNERS` move caps to vfsd; seeded by sessiond's
+/// recipes only (svctest seeds `VFSD_SESSIONS_TEST` in its place).
 pub const VFSD_SESSIONS: &[u8] = b"vfsd.sessions";
+
+/// SEND on vfsd's service endpoint badged `vfsd_labels::SESSION_MINTER_TEST_BADGE`:
+/// a second session minter, identity 1, whose sessions vfsd keeps apart from
+/// sessiond's, so a test can open, end and reset its own without touching
+/// sessiond's. init mints it and endows svcmgr with it. Seed-only, its seeds
+/// keeping `GRANT`, since `OPEN_SESSION` and `WATCH_OWNERS` move caps to vfsd,
+/// and seeded only by a test recipe (svctest's), which a recipe seeding
+/// it is judged to be (xtask/src/layers.rs).
+pub const VFSD_SESSIONS_TEST: &[u8] = b"vfsd.sessions.test";
 
 /// SEND on the master log endpoint badged
 /// `log_labels::SESSION_MINTER_BADGE`, of logd's session-minter kind: the

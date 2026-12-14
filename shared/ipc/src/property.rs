@@ -2669,7 +2669,7 @@ pub(crate) fn client_gates_hold(opcode: u64, raw: u64, more: u16)
 
 /// The request gate's checks on `msg`, badged `badge`: each table of
 /// sessiond's, its service endpoint's, its stop endpoint's and its bootstrap
-/// endpoint's, decides it as
+/// endpoint's, and vfsd's session-minter table, decides it as
 /// [`request_gate_holds`] says, a badge holding `shape`'s bytes 6 and 7 as
 /// rights too admitted as one without them, and `shape`'s bytes 2 to 5 read as
 /// two rights sets intersect as [`rights_intersect_holds`] says.
@@ -2679,10 +2679,161 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
     request_gate_holds(&sessiond_labels::SERVICE_TABLE, msg, badge, more);
     request_gate_holds(&sessiond_labels::STOP_TABLE, msg, badge, more);
     request_gate_holds(&sessiond_labels::BOOTSTRAP_TABLE, msg, badge, more);
+    request_gate_holds(&vfsd_labels::MINTER_TABLE, msg, badge, more);
+    minter_requests_hold(msg, badge);
+    // Four session-minter requests carry no data word, so no input whose
+    // `data[0]` is a minter's badge reaches their decode: each request is
+    // also checked on both minters' badges.
+    for minter in [
+        vfsd_labels::SESSION_MINTER_BADGE,
+        vfsd_labels::SESSION_MINTER_TEST_BADGE,
+    ]
+    {
+        minter_requests_hold(msg, minter);
+    }
     rights_intersect_holds(
         u16::from_le_bytes([byte(shape, 2), byte(shape, 3)]),
         u16::from_le_bytes([byte(shape, 4), byte(shape, 5)]),
     );
+}
+
+/// vfsd's session-minter requests and replies
+/// (`services/vfsd/docs/vfs-ipc-interface.md` § Session minter), on `msg`
+/// badged `badge`: a request [`vfsd_labels::MINTER_TABLE`] admits is read by
+/// [`vfsd_labels::decode_minter`] as the badge's minter, or refused with one
+/// of its three codes; what it reads, sent again as
+/// [`vfsd_labels::minter_message`] builds it, is read back the same; an
+/// owner id's name is 32 lower-case hexadecimal digits that spell its bytes;
+/// `data[0]` read as an owners notice holds exactly the bits it names; and a
+/// reply [`vfsd_labels::OwnersState::from_reply`] reads is the reply of the
+/// state it reads.
+pub(crate) fn minter_requests_hold(msg: &IpcMessage, badge: u64)
+{
+    minter_request_reads_back(msg, badge);
+    owner_name_spells_its_bytes(msg);
+    owners_wire_reads_what_it_carries(msg);
+}
+
+/// [`minter_requests_hold`]'s first part: a request the minter table admits
+/// is read as its badge's minter and back as it was built, or refused with
+/// one of the decoder's codes.
+fn minter_request_reads_back(msg: &IpcMessage, badge: u64)
+{
+    use vfsd_labels::{MINTER_TABLE, Minter, decode_minter, minter_message};
+    let msg = IpcMessage { badge, ..*msg };
+    let Ok(admitted) = gate::gate_with(&MINTER_TABLE, &msg, |_| {})
+    else
+    {
+        return;
+    };
+    match decode_minter(&admitted)
+    {
+        Ok((minter, request)) =>
+        {
+            assert!(
+                Minter::from_identity(badge & BADGE_IDENTITY) == Some(minter),
+                "a session-minter request was read as another minter's"
+            );
+            let sent = IpcMessage {
+                badge,
+                ..minter_message(&request)
+            };
+            assert!(
+                sent.label == msg.label && sent.caps() == msg.caps(),
+                "a session-minter request was built with another label or other caps"
+            );
+            let again = gate::gate_with(&MINTER_TABLE, &sent, |_| {})
+                .ok()
+                .and_then(|admitted| decode_minter(&admitted).ok());
+            assert!(
+                again == Some((minter, request)),
+                "a session-minter request was not read back as it was built"
+            );
+        }
+        Err(code) =>
+        {
+            assert!(
+                matches!(
+                    code,
+                    crate::vfsd_errors::UNAUTHORIZED
+                        | crate::vfsd_errors::INVALID_ARGUMENT
+                        | crate::vfsd_errors::NO_SESSION
+                ),
+                "a session-minter request was refused with another code"
+            );
+        }
+    }
+}
+
+/// The value of the lower-case hexadecimal digit `d`.
+fn hex_digit(d: u8) -> Option<u8>
+{
+    match d
+    {
+        b'0'..=b'9' => d.checked_sub(b'0'),
+        b'a'..=b'f' => d.checked_sub(b'a').and_then(|v| v.checked_add(10)),
+        _ => None,
+    }
+}
+
+/// [`minter_requests_hold`]'s second part: the owner id `data[0]` and
+/// `data[1]` carry round-trips its words, and its name spells its bytes.
+fn owner_name_spells_its_bytes(msg: &IpcMessage)
+{
+    use vfsd_labels::OwnerId;
+    let owner = OwnerId::from_words(msg.word(0), msg.word(1));
+    let [low, high] = owner.words();
+    assert!(
+        OwnerId::from_words(low, high) == owner,
+        "an owner id did not round-trip its words"
+    );
+    let hex = owner.hex();
+    for ([high, low], byte) in hex.as_chunks::<2>().0.iter().zip(owner.0)
+    {
+        let spelled = hex_digit(*high)
+            .zip(hex_digit(*low))
+            .map(|(h, l)| (h << 4) | l);
+        assert!(
+            spelled == Some(byte),
+            "an owner id's name did not spell its bytes"
+        );
+    }
+}
+
+/// [`minter_requests_hold`]'s third part: `data[0]` read as an owners
+/// notice holds exactly the bits it names, and a reply read as an owners
+/// state is the reply of that state.
+fn owners_wire_reads_what_it_carries(msg: &IpcMessage)
+{
+    use vfsd_labels::{OWNERS_LOST, OWNERS_RETURNED, OwnersNotice, OwnersState};
+    let bits = msg.word(0);
+    match OwnersNotice::from_bits(bits)
+    {
+        Some(notice) =>
+        {
+            let lost = if notice.lost { OWNERS_LOST } else { 0 };
+            let returned = if notice.returned { OWNERS_RETURNED } else { 0 };
+            assert!(
+                lost | returned == bits,
+                "an owners notice did not read its bits"
+            );
+        }
+        None =>
+        {
+            assert!(
+                bits == 0 || bits & !(OWNERS_LOST | OWNERS_RETURNED) != 0,
+                "an owners notice was refused"
+            );
+        }
+    }
+    if let Some(state) = OwnersState::from_reply(msg)
+    {
+        let reply = state.reply();
+        assert!(
+            OwnersState::from_reply(&reply) == Some(state) && reply.words() == msg.words(),
+            "an owners state reply was not the reply of the state it read"
+        );
+    }
 }
 
 /// The request gate ([`crate::gate`], docs/ipc-design.md § Admission) decides
@@ -4224,6 +4375,7 @@ mod tests
     use crate::stop_labels::unpack_candidate;
     use crate::svcmgr_labels::NAME_MAX;
     use crate::vfsd_bootstrap::BootDevice;
+    use crate::vfsd_labels::{MINTER_TABLE, MinterRequest, decode_minter};
 
     /// The checked-in inputs of the fuzz target `ipc` of the `kinds` given
     /// (`seeds`, `regressions`).
@@ -4351,6 +4503,18 @@ mod tests
         assert!(reaches(&|_, d| BootDevice::from_words(d)
             .is_some_and(|b| b.esp.is_some() && b.location.is_some())));
         assert!(reaches(&|_, d| unpack_candidate(d, 0).is_some()));
+        // A session-minter request on the minter's badge, as
+        // `request_gates_hold` checks it.
+        assert!(reaches(&|m, _| {
+            let badged = IpcMessage {
+                badge: crate::vfsd_labels::SESSION_MINTER_BADGE,
+                ..*m
+            };
+            crate::gate::gate_with(&MINTER_TABLE, &badged, |_| {})
+                .ok()
+                .and_then(|admitted| decode_minter(&admitted).ok())
+                .is_some_and(|(_, request)| matches!(request, MinterRequest::Open { .. }))
+        }));
         assert!(reaches(
             &|_, d| unpack_list_entry(d, 0, &mut [0; NAME_MAX]).is_some()
         ));

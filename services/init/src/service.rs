@@ -1477,8 +1477,9 @@ pub struct SvcmgrEndowment
     /// endpoint's only Receive right). init mints the endowed client SENDs
     /// carrying `MOUNT_AUTHORITY` (published as `vfsd.mount`), no right
     /// (`DENY_BADGE`, published as `vfsd.deny`), and `SWAP_AUTHORITY`
-    /// (published as `vfsd.swap`), and the session minter
-    /// (`SESSION_MINTER_BADGE`, published as `vfsd.sessions`) from it.
+    /// (published as `vfsd.swap`), and the session minters
+    /// (`SESSION_MINTER_BADGE`, published as `vfsd.sessions`, and
+    /// `SESSION_MINTER_TEST_BADGE`, published as `vfsd.sessions.test`) from it.
     pub vfsd_service_ep: u64,
     /// memmgr's un-badged service endpoint. init mints the endowed
     /// `SWAP_AUTHORITY` `SEND|GRANT` (published as `memmgr.swap`) from it.
@@ -1555,29 +1556,33 @@ const MEMMGR_SWAP_BADGE: u64 = ipc::badge::Badge::with_identity_bits(
 .raw();
 
 /// The SENDs on vfsd's service endpoint init endows svcmgr with, in the order
-/// mount, deny, swap, sessions: client badges carrying `MOUNT_AUTHORITY` alone
+/// mount, deny, swap, sessions, sessions-test: client badges carrying `MOUNT_AUTHORITY` alone
 /// (no `SEED_AUTHORITY`, which would hand over the system root), no right
 /// (`DENY_BADGE`) and `SWAP_AUTHORITY` alone, and one of vfsd's
-/// session-minter kind, on which vfsd serves no label. Each is badged, so
+/// session-minter kind (identity 0 and identity 1), derived with `GRANT` since
+/// `OPEN_SESSION` and `WATCH_OWNERS` move caps to vfsd; the other three carry
+/// `SEND` alone. Each is badged, so
 /// svcmgr and the recipes seeding them cannot re-badge one into another
 /// authority. A slot is 0 when vfsd's endpoint is absent or its derive fails.
-fn vfsd_sends(vfsd_service_ep: u64) -> [u64; 4]
+fn vfsd_sends(vfsd_service_ep: u64) -> [u64; 5]
 {
     use ipc::vfsd_labels::{
-        DENY_BADGE, MOUNT_AUTHORITY, SESSION_MINTER_BADGE, SWAP_AUTHORITY, authority_badge,
+        DENY_BADGE, MOUNT_AUTHORITY, SESSION_MINTER_BADGE, SESSION_MINTER_TEST_BADGE,
+        SWAP_AUTHORITY, authority_badge,
     };
     [
-        authority_badge(MOUNT_AUTHORITY),
-        DENY_BADGE,
-        authority_badge(SWAP_AUTHORITY),
-        SESSION_MINTER_BADGE,
+        (authority_badge(MOUNT_AUTHORITY), syscall::RIGHTS_EP_SEND),
+        (DENY_BADGE, syscall::RIGHTS_EP_SEND),
+        (authority_badge(SWAP_AUTHORITY), syscall::RIGHTS_EP_SEND),
+        (SESSION_MINTER_BADGE, syscall::RIGHTS_EP_SEND_GRANT),
+        (SESSION_MINTER_TEST_BADGE, syscall::RIGHTS_EP_SEND_GRANT),
     ]
-    .map(|badge| {
+    .map(|(badge, rights)| {
         if vfsd_service_ep == 0
         {
             return 0;
         }
-        syscall::cap_derive_badge(vfsd_service_ep, syscall::RIGHTS_EP_SEND, badge).unwrap_or(0)
+        syscall::cap_derive_badge(vfsd_service_ep, rights, badge).unwrap_or(0)
     })
 }
 
@@ -1593,11 +1598,12 @@ fn vfsd_sends(vfsd_service_ep: u64) -> [u64; 4]
 /// endpoint (svcmgr mints the `devmgr.registry` / `devmgr.shutdown` /
 /// `devmgr.bind` publish caps, the
 /// `devmgr.class.*` class SENDs, and the `DRIVERS_DIR_AUTHORITY`
-/// `SET_DRIVERS_DIR` cap from it), plus four SENDs on vfsd's service
+/// `SET_DRIVERS_DIR` cap from it), plus five SENDs on vfsd's service
 /// endpoint svcmgr publishes seed-only: client badges carrying
 /// `MOUNT_AUTHORITY` (`vfsd.mount`), no right (`DENY_BADGE`, `vfsd.deny`)
-/// and `SWAP_AUTHORITY` (`vfsd.swap`), and the session minter
-/// (`SESSION_MINTER_BADGE`, `vfsd.sessions`), and an `EntropyControl` copy
+/// and `SWAP_AUTHORITY` (`vfsd.swap`), and the session minters, which carry `GRANT`
+/// (`SESSION_MINTER_BADGE`, `vfsd.sessions`; `SESSION_MINTER_TEST_BADGE`,
+/// `vfsd.sessions.test`), and an `EntropyControl` copy
 /// carrying `Contribute`, which svcmgr keeps as a source and never
 /// publishes, and a `SEND|GRANT` on memmgr's endpoint badged
 /// [`MEMMGR_SWAP_BADGE`], which svcmgr publishes seed-only as `memmgr.swap`, and a
@@ -1675,7 +1681,13 @@ fn endow_svcmgr(
     let devmgr_registry_src =
         derive_or_absent(endow.devmgr_registry_ep, syscall::RIGHTS_EP_SEND_GRANT);
 
-    let [vfsd_mount, vfsd_deny, vfsd_swap, vfsd_sessions] = vfsd_sends(endow.vfsd_service_ep);
+    let [
+        vfsd_mount,
+        vfsd_deny,
+        vfsd_swap,
+        vfsd_sessions,
+        vfsd_sessions_test,
+    ] = vfsd_sends(endow.vfsd_service_ep);
     // memmgr's swap authority (`MEMMGR_SWAP_BADGE`), with GRANT, since each
     // swap label but SWAP_DONE moves a cap to memmgr.
     let memmgr_swap = if endow.memmgr_service_ep == 0
@@ -1699,7 +1711,7 @@ fn endow_svcmgr(
 
     // The CAPS rounds: the positional slot list [service, bootstrap, rootfs,
     // devmgr_reg, vfsd_mount, vfsd_deny, vfsd_swap, entropy, memmgr_swap, pmu,
-    // vfsd_sessions], split over as many rounds as it needs, each carrying
+    // vfsd_sessions, vfsd_sessions_test], split over as many rounds as it needs, each carrying
     // the present caps of its window, named by its presence word, and the count of CAPS rounds after it. The
     // LOGD_SOURCES round is always terminal, so no earlier round is.
     let caps_rounds = svcmgr_endowment::encode_caps(&svcmgr_endowment::CapsRound {
@@ -1714,6 +1726,7 @@ fn endow_svcmgr(
         memmgr_swap,
         pmu_source,
         vfsd_sessions,
+        vfsd_sessions_test,
     });
     for caps_round in &caps_rounds
     {

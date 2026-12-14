@@ -1420,6 +1420,7 @@ dependencies = [
  "vfsd-gpt",
  "vfsd-grant",
  "vfsd-root-backend",
+ "vfsd-session",
  "vfsd-swap",
 ]
 
@@ -1441,6 +1442,13 @@ version = "0.1.6"
 dependencies = [
  "namespace-protocol",
  "restart-budget",
+]
+
+[[package]]
+name = "vfsd-session"
+version = "0.1.6"
+dependencies = [
+ "ipc",
 ]
 
 [[package]]

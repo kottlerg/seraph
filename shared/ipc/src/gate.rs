@@ -986,11 +986,12 @@ mod tests
 
 /// Proofs of the gate's contract (`crate::property`, docs/testing.md
 /// § Bounded verification) over sessiond's tables, the pilot's: its service
-/// endpoint's, its stop endpoint's and its bootstrap endpoint's.
+/// endpoint's, its stop endpoint's and its bootstrap endpoint's; and over
+/// vfsd's session-minter table.
 #[cfg(kani)]
 mod proofs
 {
-    use crate::{property, sessiond_labels};
+    use crate::{property, sessiond_labels, vfsd_labels};
 
     /// Every label, badge, capability set and request of up to 6 data words is
     /// decided by the service table's first check that fails, its badge
@@ -1037,5 +1038,34 @@ mod proofs
             kani::any(),
             kani::any(),
         );
+    }
+
+    /// As [`every_service_request_is_decided_by_the_first_failing_check`],
+    /// over vfsd's session-minter table's 8 rows.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_minter_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &vfsd_labels::MINTER_TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// Every session-minter request of up to 6 data words, on any badge, that
+    /// the minter table admits is read by `vfsd_labels::decode_minter` as
+    /// its badge's minter and back as it was built, or refused with one of
+    /// the decoder's codes; an owner id's name spells its bytes; and the
+    /// owners notice and state words read what they carry
+    /// (`property::minter_requests_hold`). The longest loop is the owner
+    /// name's 32 digits, so an unwind bound of 50 covers it and the walks of
+    /// a path of at most 24 bytes.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_minter_request_reads_back_as_it_was_built()
+    {
+        property::minter_requests_hold(&property::any_message::<6>(), kani::any());
     }
 }

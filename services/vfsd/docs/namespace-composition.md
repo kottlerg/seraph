@@ -479,12 +479,60 @@ its siblings — is not supported by this scheme.
 
 ---
 
+## Session endpoints
+
+A session minter opens a session's endpoint with vfsd and asks for the session's roots on it
+([vfs-ipc-interface.md](vfs-ipc-interface.md) § Session minter). vfsd mints every capability it
+issues on a session's endpoint from the SEND the minter handed it, so the minter's revoke of that
+SEND's parent ends each of them, and serves every request on the endpoint itself:
+
+- **A synthetic node** is served as on the system root (§ NS_LOOKUP composition), through
+  `root_backend::SessionTree`, with every node cap minted on the session's endpoint, except that a
+  sealed node (§ Sealed nodes) is an empty directory whose mount no walk crosses, whatever the state
+  of the mount: owners' storage is reached only through an owner directory's own root
+  (`OWNER_ROOT`). A name that falls through is relayed to the root filesystem as on the system
+  root.
+- **An anchor** is a root inside a filesystem: a mount point, a directory below one, or one below a
+  name that falls through. vfsd walks to the directory through the drivers from its system root when
+  the root is asked for, keeps the driver's cap on it at the anchor's rights in the session's record
+  page, and relays each request on the anchor to that cap, within `FALLTHROUGH_TIMEOUT_MS`: a walk
+  as an `NS_FORWARD` at the rights the caller's badge and request allow, `NS_STAT` and
+  `NS_READDIR` as they came; any other label with its caps only on a badge that carries exactly
+  the anchor's rights. A held cap that has died (its driver restarted, or its mount was removed)
+  is walked to again once from the system root; a request whose walk finds no directory is answered
+  `NotFound`, and one not answered within the bound `IoError`.
+
+A path that ends on a synthetic node with no mount on it is a root on that node; one that reaches a
+mount, or a name the tree does not hold, is an anchor (`VfsdRootBackend::session_root`).
+`/data/owners` and below, and a name the fall-through relay refuses (§ Sealed nodes), are refused
+to `PATH_ROOT`.
+
+Each open session's receive side is a member of one of vfsd's session wait sets, 64 sessions to a
+set, and the set's receive thread serves its sessions' requests in turn; a set and its thread are
+made at the first session of their group and kept. A relay holds the thread up to
+`FALLTHROUGH_TIMEOUT_MS`, so a session's request queued behind relays of its set's other sessions
+waits up to that bound for each. The session state's lock (`Sessions::state`) is held across no
+IPC and never together with `root_backend`'s.
+
+vfsd tells each owners watch when the mount at `/data/owners` is removed, by an `UNMOUNT`, its
+driver's death with its restart budget spent, a restart that fails or its disk's loss (§ Unmount,
+§ Driver death and device loss, § Driver restart), and when a mount is installed there again
+(`OWNERS_LOST`, `OWNERS_RETURNED`).
+
+Implementation status: the caps a relay, a mount crossing below an anchor or a fall-through returns
+are minted by the filesystem driver on its own endpoint and outlive the session until per-session
+fs-driver endpoints ([#2139](https://github.com/kottlerg/seraph/issues/2139)).
+
+---
+
 ## Two endpoints, one process
 
 vfsd holds two un-badged endpoints:
 
-- **Service endpoint** — `MOUNT`, `UNMOUNT`, `GET_SYSTEM_ROOT_CAP` and
-  `GET_SWAP_PARTITION`. Multi-threaded recv (`SERVICE_THREAD_COUNT`
+- **Service endpoint** — `MOUNT`, `UNMOUNT`, `GET_SYSTEM_ROOT_CAP`,
+  `GET_SWAP_PARTITION`, and the session minters' labels (§ Session endpoints), whose walks and
+  owner-directory creation call only filesystem drivers, within their bounds, and memmgr.
+  Multi-threaded recv (`SERVICE_THREAD_COUNT`
   handlers) so that independent requests proceed while one handler
   waits on a fatfs spawn. The count is a concurrency knob, not a
   correctness bound: no service-endpoint request waits on another's
@@ -574,7 +622,8 @@ in the record: the dead grant is cut off and the new record keeps the new
 grant (§ Driver restart); the root mount, and a node's walked
 `fallthrough_cap`, last until vfsd exits, which the root mount's loss makes
 it do. Per-process `system_root_cap` distribution (different processes
-seeing different roots) is not implemented.
+seeing different roots) is not implemented; a session's roots are minted on
+the session's own endpoint (§ Session endpoints).
 
 ---
 

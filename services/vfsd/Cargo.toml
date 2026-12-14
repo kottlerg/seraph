@@ -28,6 +28,9 @@ recv-pool = { path = "../../shared/recv-pool" }
 # Pure host-tested synthetic-root tree (`VfsdRootBackend`); the `root_backend`
 # key keeps the in-crate path the module name it replaced.
 root_backend = { path = "root-backend", package = "vfsd-root-backend" }
+# Pure host-tested records of the session minters' sessions (`Table`,
+# `Anchors`, `Watches`, `Owners`); the `session` key names what it holds.
+session = { path = "session", package = "vfsd-session" }
 # The storage statement's format (`/system/config/vfsd/storage.conf`), shared with
 # xtask, which stages one.
 storage-statement = { path = "../../shared/storage-statement" }

@@ -2652,7 +2652,7 @@ cargo xtask path-account write
 |---|---|---|
 | `--arch` | `x86_64` | The sysroot's architecture |
 | `--release` | off | The sysroot was built with `--release` |
-| `--reference` | | Saved logs of icount boots of the same tree, profile and image built without `--limited-debug`, whose lowest one-CPU p50s are the reference counts |
+| `--reference` | | Saved logs of icount boots of the same tree, profile and image built without `--limited-debug` (`run --icount --save-logs`), whose lowest values, as `bench-check` compares them, are the reference counts each traced value must lie within the gate's band of |
 | `--timeout` | `3600` | Seconds the whole boot may take |
 | `--reuse` | off | Account the boot log and the record the configuration's last trace left, without booting, against the same images |
 

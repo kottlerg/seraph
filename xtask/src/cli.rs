@@ -122,7 +122,8 @@ subcommands! {
 
         /// Compare the benchmark result lines of saved run logs (from `run --runs N --save-logs`)
         /// with the checked-in baselines of their mode and architecture: each measurement's lowest
-        /// p50 over the runs against its stored p50 and band. Icount mode fails on a gating
+        /// value over the runs (its p50, or in icount mode an amortized row's mean) against its
+        /// stored value and band. Icount mode fails on a gating
         /// measurement (one CPU, a benchmark not in `ICOUNT_IO_BOUND`) past its band in either
         /// direction, with no baseline, or whose measured loop idled or whose lines lack
         /// `idle_halts=`; on any measurement with a baseline that no run measured, four-CPU ones

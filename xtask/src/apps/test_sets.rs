@@ -1,0 +1,949 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// xtask/src/apps/test_sets.rs
+
+//! The test sets (`svctest_fixtures::apps`): each a set under
+//! `/system/tests/apps/` beside its store, holding the test apps svctest's
+//! procmgr phases and usertest launch, and, in the fixtures set, the refusal
+//! fixtures.
+//!
+//! A refusal fixture is an app no packer would write: the packer refuses each
+//! of their defects, so the refusal writer ([`write_refusals`]) builds them
+//! past it. It writes only into a test set's store and set, whose install rows
+//! give them the test role ([`test_install`]), so only an image that holds
+//! the test features (a services-layer image or a test image) carries one, and
+//! the image check refuses a test-role file in any other image and a broken
+//! store entry the catalogue does not name.
+//!
+//! Every program file of a test app is a copy of the body of the installed
+//! `spawn-target` fixture, a program that runs and exits, until the phases
+//! that launch the apps give them programs of their own.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use objsig::app::{Callers, Presents, Seal};
+use objsig::enrol::Pin;
+use objsig::{Role, RoleSet};
+use svctest_fixtures::apps::{self as catalogue, AppDefect, AppFixture, TestSet};
+
+use super::{
+    APP_SET_SEQUENCE, AppSpec, EntrySpec, FileSpec, Interpreters, Layout, Packed, Row, Triple,
+    encode_set, pack, sign_seal, write_set, write_store,
+};
+use crate::arch::Arch;
+use crate::error::{Context, Result, bail, ensure, err};
+use crate::layers;
+use crate::signing::{self, FixtureKey, Signer};
+use crate::util::step;
+
+/// The installed program every test app's program files copy, relative to
+/// the sysroot.
+pub const PROGRAM_SOURCE: &str = "system/tests/fixtures/programs/spawn-target";
+
+/// The version every test app's seal carries.
+const VERSION: &str = "1";
+
+/// Where a test set lies: its set and its store, by install path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place
+{
+    /// The set's install path.
+    pub set: &'static str,
+    /// The install path of its store.
+    pub store: &'static str,
+}
+
+impl Place
+{
+    /// The place of the services layer's test set `set`.
+    #[must_use]
+    pub const fn of(set: TestSet) -> Self
+    {
+        Self {
+            set: set.set_path(),
+            store: set.store_path(),
+        }
+    }
+}
+
+/// The programs layer's test set: the `library` app and the apps usertest
+/// launches, which only an image holding usertest holds. It lies in a
+/// directory of its own, which the programs layer's install row places.
+pub const PROGRAMS: Place = Place {
+    set: "/system/tests/apps/programs/usertest.set",
+    store: "/system/tests/apps/programs/usertest",
+};
+
+/// Every test set, the services layer's and the programs layer's.
+pub const PLACES: [Place; 3] = [
+    Place::of(TestSet::Fixtures),
+    Place::of(TestSet::Composition),
+    PROGRAMS,
+];
+
+/// The `library` app of [`PROGRAMS`].
+pub const LIBRARY_APP: &str = "test.seraph.library";
+
+/// The test-sets directory, relative to the sysroot.
+fn tests_dir() -> &'static str
+{
+    catalogue::TEST_APPS_DIR.trim_start_matches('/')
+}
+
+/// Whether the sysroot-relative `path` lies in a test set's store.
+pub fn in_test_store(path: &Path) -> bool
+{
+    PLACES
+        .iter()
+        .any(|place| path.starts_with(place.store.trim_start_matches('/')))
+}
+
+/// What a test app's entry asks for and declares in its manifest beside the
+/// fields its seal states.
+#[derive(Clone, Copy, Debug, Default)]
+struct Requests
+{
+    /// The `asks` value, a list, if any.
+    asks: Option<&'static str>,
+    /// The `compat` value, if any.
+    compat: Option<&'static str>,
+    /// Whether it declares `storage`.
+    storage: bool,
+    /// Whether it declares `settings`.
+    settings: bool,
+}
+
+/// An entry of a test app with its manifest requests.
+#[derive(Clone, Debug)]
+struct TestEntry
+{
+    entry: EntrySpec,
+    requests: Requests,
+}
+
+/// An entry of `exec` presenting `presents`, launched by `any` caller.
+fn entry(name: &str, exec: &str, presents: Presents) -> TestEntry
+{
+    TestEntry {
+        entry: EntrySpec {
+            name: name.to_owned(),
+            exec: exec.to_owned(),
+            presents,
+            callers: Callers::Any,
+            hidden: false,
+            interpreter: false,
+            interpreted: None,
+        },
+        requests: Requests::default(),
+    }
+}
+
+/// The manifest of an app of `groups` and `entries`, in the manifest
+/// decoder's grammar (docs/application-model.md § The manifest): the app's
+/// keys, then one block per entry, ascending by name, each stating what the
+/// seal states of it and what it requests.
+fn manifest(groups: &[String], entries: &[TestEntry]) -> Vec<u8>
+{
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    if !groups.is_empty()
+    {
+        let mut sorted: Vec<&str> = groups.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        let _ = writeln!(text, "groups = {}", sorted.join(" "));
+    }
+    let mut sorted: Vec<&TestEntry> = entries.iter().collect();
+    sorted.sort_by(|a, b| {
+        objsig::app::ident::key_cmp(a.entry.name.as_bytes(), b.entry.name.as_bytes())
+    });
+    for TestEntry { entry, requests } in sorted
+    {
+        let _ = writeln!(text, "entry = {}", entry.name);
+        let _ = writeln!(text, "exec = {}", entry.exec);
+        let presents = match entry.presents
+        {
+            Presents::Terminal => "terminal",
+            Presents::Display => "display",
+            Presents::None => "none",
+        };
+        let _ = writeln!(text, "presents = {presents}");
+        if entry.callers == Callers::Any
+        {
+            let _ = writeln!(text, "callers = any");
+        }
+        for (key, set) in [
+            ("hidden", entry.hidden),
+            ("interpreter", entry.interpreter),
+            ("storage", requests.storage),
+            ("settings", requests.settings),
+        ]
+        {
+            if set
+            {
+                let _ = writeln!(text, "{key} = yes");
+            }
+        }
+        for (key, value) in [("asks", requests.asks), ("compat", requests.compat)]
+        {
+            if let Some(value) = value
+            {
+                let _ = writeln!(text, "{key} = {value}");
+            }
+        }
+    }
+    text.into_bytes()
+}
+
+/// A test app: `identifier` with `entries`, `groups` and `files`, and the
+/// manifest that states them.
+fn test_app(
+    identifier: &str,
+    groups: &[&str],
+    entries: &[TestEntry],
+    mut files: Vec<FileSpec>,
+) -> AppSpec
+{
+    let groups: Vec<String> = groups.iter().map(|group| (*group).to_owned()).collect();
+    files.push(FileSpec {
+        path: objsig::app::store::MANIFEST.to_owned(),
+        role: Role::Data,
+        bytes: manifest(&groups, entries),
+    });
+    AppSpec {
+        identifier: identifier.to_owned(),
+        version: VERSION.to_owned(),
+        library: false,
+        groups,
+        entries: entries.iter().map(|entry| entry.entry.clone()).collect(),
+        files,
+    }
+}
+
+/// A program-role file at `path` holding `bytes`.
+fn program(path: &str, bytes: &[u8]) -> FileSpec
+{
+    FileSpec {
+        path: path.to_owned(),
+        role: Role::Program,
+        bytes: bytes.to_vec(),
+    }
+}
+
+/// A data file at `path` holding `bytes`.
+fn data(path: &str, bytes: Vec<u8>) -> FileSpec
+{
+    FileSpec {
+        path: path.to_owned(),
+        role: Role::Data,
+        bytes,
+    }
+}
+
+/// An app of one entry, `name`, presenting `none`, whose executable
+/// `bin/<name>` is `program_bytes`.
+fn one_entry_app(identifier: &str, name: &str, program_bytes: &[u8]) -> AppSpec
+{
+    let exec = format!("bin/{name}");
+    test_app(
+        identifier,
+        &[],
+        &[entry(name, &exec, Presents::None)],
+        vec![program(&exec, program_bytes)],
+    )
+}
+
+/// The apps of a set being packed, by identifier, under the pin of their
+/// rows: what an interpreted entry's triple is checked against.
+struct SetApps
+{
+    pin: Pin,
+    apps: BTreeMap<String, Vec<u8>>,
+}
+
+impl SetApps
+{
+    /// Record `packed`, whose seal's root is `root`.
+    fn add(&mut self, packed: &Packed, root: &[u8])
+    {
+        self.apps.insert(packed.identifier.clone(), root.to_vec());
+    }
+}
+
+impl Interpreters for SetApps
+{
+    fn admit(&self, triple: &Triple) -> Result<()>
+    {
+        ensure!(
+            triple.pin == self.pin,
+            "{} under another root than the set's apps",
+            triple.identifier
+        );
+        let root = self
+            .apps
+            .get(&triple.identifier)
+            .with_context(|| format!("no app of the set is {}", triple.identifier))?;
+        let seal = Seal::parse(root).map_err(|e| err!("{}: {e:?}", triple.identifier))?;
+        let marked = seal
+            .entry(triple.entry.as_bytes())
+            .is_some_and(|entry| entry.interpreter);
+        ensure!(
+            marked,
+            "{}'s seal does not mark entry {} interpreter",
+            triple.identifier,
+            triple.entry
+        );
+        Ok(())
+    }
+}
+
+/// The interpreters of the refusal writer: any triple, since two of its
+/// fixtures name an interpreter the packer refuses.
+struct AnyInterpreter;
+
+impl Interpreters for AnyInterpreter
+{
+    fn admit(&self, _: &Triple) -> Result<()>
+    {
+        Ok(())
+    }
+}
+
+/// A packed set: its apps, its rows, and the apps its store holds besides
+/// its rows' (a row may name the directory of another's seal).
+struct PackedSet
+{
+    store: Vec<Packed>,
+    rows: Vec<Row>,
+}
+
+impl PackedSet
+{
+    fn new() -> Self
+    {
+        Self {
+            store: Vec::new(),
+            rows: Vec::new(),
+        }
+    }
+
+    /// Add `packed` to the store and its row under `pin`.
+    fn push(&mut self, packed: Packed, pin: Pin)
+    {
+        self.rows.push(Row::of(&packed, pin));
+        self.store.push(packed);
+    }
+}
+
+/// The signing of a test set: the build's signer and its root's pin.
+struct Signing<'a>
+{
+    signer: &'a Signer,
+    pin: Pin,
+    arch: Arch,
+}
+
+impl Signing<'_>
+{
+    /// `spec` packed through the packer with the interpreters
+    /// `interpreters`, signed by the build's key; and its seal's root.
+    fn pack_in(&self, spec: &AppSpec, interpreters: &dyn Interpreters)
+    -> Result<(Packed, Vec<u8>)>
+    {
+        let packed = pack(spec, Layout::Fit, interpreters, &|body| {
+            sign_seal(self.signer, body, &spec.identifier)
+        })?;
+        let root = signing::body_of(&packed.seal)?.to_vec();
+        Ok((packed, root))
+    }
+
+    /// `spec` packed as `layout` says, any interpreter admitted, signed by
+    /// the build's key: a refusal fixture before it is broken.
+    fn pack(&self, spec: &AppSpec, layout: Layout) -> Result<Packed>
+    {
+        pack(spec, layout, &AnyInterpreter, &|body| {
+            sign_seal(self.signer, body, &spec.identifier)
+        })
+    }
+}
+
+/// Write every test set into the sysroot at `sysroot`, signed by `signer`
+/// for `arch`; returns how many sets were written. With no installed
+/// `spawn-target` (a build of some components alone) the test sets are
+/// removed and none is written.
+///
+/// # Errors
+///
+/// On an I/O failure; the errors of the packer and of the refusal writer.
+pub fn pack_test_sets(signer: &Signer, sysroot: &Path, arch: Arch) -> Result<usize>
+{
+    let dir = sysroot.join(tests_dir());
+    let source = sysroot.join(PROGRAM_SOURCE);
+    if !source.is_file()
+    {
+        if dir.exists()
+        {
+            fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
+        }
+        return Ok(0);
+    }
+    let bytes = fs::read(&source).with_context(|| format!("reading {}", source.display()))?;
+    let body = signing::body_of(&bytes)?.to_vec();
+    let signing = Signing {
+        signer,
+        pin: signer.root_pin()?,
+        arch,
+    };
+    let fixtures = fixtures_set(&signing, &body)?;
+    let composition = composition_set(&signing, &body, &fixtures)?;
+    let programs = programs_set(&signing, &body)?;
+    for (place, packed) in PLACES.into_iter().zip([fixtures, composition, programs])
+    {
+        write_test_set(signer, sysroot, place, &packed)?;
+    }
+    Ok(PLACES.len())
+}
+
+/// The install path of `path`, relative to the sysroot, checked to carry the
+/// test role, so the refusal writer writes nothing an image without the test
+/// features holds.
+///
+/// # Errors
+///
+/// When no install row places `path`, or its row's role is not the test
+/// role.
+fn test_install(path: &str) -> Result<&str>
+{
+    let relative = path.trim_start_matches('/');
+    let row =
+        layers::install_row(relative).with_context(|| format!("no install row places {path}"))?;
+    ensure!(
+        row.role == layers::Role::Test,
+        "{path} is not a test feature, and a test set is written only where the test role lies"
+    );
+    Ok(relative)
+}
+
+/// Write `packed` as the test set at `place`: its store and its signed set.
+///
+/// # Errors
+///
+/// Those of [`test_install`], [`write_store`], [`encode_set`] and
+/// [`write_set`].
+fn write_test_set(signer: &Signer, sysroot: &Path, place: Place, packed: &PackedSet) -> Result<()>
+{
+    let store = test_install(place.store)?;
+    let install = test_install(place.set)?;
+    write_store(&sysroot.join(store), &packed.store)?;
+    let encoded = encode_set(&packed.rows, APP_SET_SEQUENCE)?;
+    write_set(signer, sysroot, install, &encoded)?;
+    Ok(())
+}
+
+/// The fixtures set: the apps svctest's procmgr phases launch, then the
+/// refusal fixtures.
+///
+/// # Errors
+///
+/// Those of the packer and of [`write_refusals`].
+fn fixtures_set(signing: &Signing<'_>, body: &[u8]) -> Result<PackedSet>
+{
+    let mut set = PackedSet::new();
+    let mut apps = SetApps {
+        pin: signing.pin,
+        apps: BTreeMap::new(),
+    };
+    let mut interp_run = entry(catalogue::INTERPRETER_ENTRY, "bin/interp", Presents::None);
+    interp_run.entry.interpreter = true;
+    let mut script = entry(catalogue::SCRIPT_ENTRY, "bin/script", Presents::None);
+    script.entry.interpreted = Some(Triple {
+        pin: signing.pin,
+        identifier: catalogue::INTERPRETER_APP.to_owned(),
+        entry: catalogue::INTERPRETER_ENTRY.to_owned(),
+    });
+    let mut hidden = entry(catalogue::HIDDEN_ENTRY, "bin/hidden", Presents::None);
+    hidden.entry.hidden = true;
+    let second_exec = format!("bin/{}", catalogue::SECOND_ENTRY);
+    // The interpreter precedes the app whose entry names it.
+    let specs = [
+        one_entry_app(catalogue::IDENTITY_APP, catalogue::IDENTITY_ENTRY, body),
+        test_app(
+            catalogue::INTERPRETER_APP,
+            &[],
+            &[
+                interp_run,
+                entry(catalogue::PLAIN_ENTRY, "bin/interp", Presents::None),
+            ],
+            vec![program("bin/interp", body)],
+        ),
+        test_app(
+            catalogue::SCRIPT_APP,
+            &[],
+            &[script],
+            vec![program("bin/script", SCRIPT)],
+        ),
+        test_app(
+            catalogue::HIDDEN_APP,
+            &[],
+            &[
+                hidden,
+                entry(catalogue::SHOWN_ENTRY, "bin/hidden", Presents::None),
+            ],
+            vec![program("bin/hidden", body)],
+        ),
+        test_app(
+            catalogue::SECOND_APP,
+            &[],
+            &[entry(catalogue::SECOND_ENTRY, &second_exec, Presents::None)],
+            vec![
+                program(&second_exec, body),
+                program(catalogue::SECOND_PROGRAM, body),
+            ],
+        ),
+    ];
+    for spec in &specs
+    {
+        let (packed, root) = signing.pack_in(spec, &apps)?;
+        apps.add(&packed, &root);
+        set.push(packed, signing.pin);
+    }
+    write_refusals(signing, body, &mut set)?;
+    Ok(set)
+}
+
+/// The text of the interpreted app's script, a program-role file its
+/// interpreter's executable runs.
+const SCRIPT: &[u8] = b"#!test.seraph.interp run\nexit 0\n";
+
+/// The composition set: an app exporting the command name the identity app
+/// exports in the fixtures set, and a row naming the identity app's
+/// identifier and seal under another root pin, with that seal's directory
+/// in this set's store.
+///
+/// # Errors
+///
+/// Those of the packer.
+fn composition_set(signing: &Signing<'_>, body: &[u8], fixtures: &PackedSet) -> Result<PackedSet>
+{
+    let mut set = PackedSet::new();
+    let twin = one_entry_app(catalogue::COMMAND_TWIN_APP, catalogue::IDENTITY_ENTRY, body);
+    let (packed, _) = signing.pack_in(&twin, &super::NoInterpreters)?;
+    set.push(packed, signing.pin);
+    let identity = fixtures
+        .store
+        .iter()
+        .find(|packed| packed.identifier == catalogue::IDENTITY_APP)
+        .context("the fixtures set holds the identity app")?
+        .clone();
+    set.push(identity, other_pin());
+    Ok(set)
+}
+
+/// A root pin no store holds: the pin of a set row naming an app under
+/// another root.
+fn other_pin() -> Pin
+{
+    crypto::sha512(b"seraph test sets: a root pin no store holds")
+}
+
+/// The length of the library app's large data file: three whole blocks and a
+/// part, so its hash tree has four leaves and a node.
+const LARGE_LEN: usize = 3 * objsig::app::tree::BLOCK_LEN + 100;
+
+/// `len` bytes of a fixed pattern, so every block of a file differs.
+fn pattern(len: usize, seed: u8) -> Vec<u8>
+{
+    (0..len)
+        .map(|index| {
+            let byte = u8::try_from(index.checked_rem(251).unwrap_or(0)).unwrap_or(0);
+            byte.wrapping_mul(7).wrapping_add(seed)
+        })
+        .collect()
+}
+
+/// The asks and declarations of the programs set's test apps: each app's
+/// identifier, its entry's name, and what the entry requests.
+const REQUESTERS: [(&str, &str, Requests); 7] = [
+    ("test.seraph.asks.none", "none", Requests::NONE),
+    (
+        "test.seraph.asks.files",
+        "files",
+        Requests {
+            asks: Some("files"),
+            ..Requests::NONE
+        },
+    ),
+    (
+        "test.seraph.asks.namespace-read",
+        "namespace-read",
+        Requests {
+            asks: Some("namespace:read"),
+            ..Requests::NONE
+        },
+    ),
+    (
+        "test.seraph.asks.temp",
+        "temp",
+        Requests {
+            asks: Some("temp"),
+            ..Requests::NONE
+        },
+    ),
+    (
+        "test.seraph.asks.temp-tmp",
+        "temp-tmp",
+        Requests {
+            asks: Some("temp"),
+            compat: Some("tmp"),
+            ..Requests::NONE
+        },
+    ),
+    (
+        "test.seraph.asks.tmp-only",
+        "tmp-only",
+        Requests {
+            compat: Some("tmp"),
+            ..Requests::NONE
+        },
+    ),
+    (
+        "test.seraph.declares.storage",
+        "storage",
+        Requests {
+            storage: true,
+            settings: true,
+            ..Requests::NONE
+        },
+    ),
+];
+
+impl Requests
+{
+    /// No ask and no declaration.
+    const NONE: Self = Self {
+        asks: None,
+        compat: None,
+        storage: false,
+        settings: false,
+    };
+}
+
+/// The programs set: the `library` app, with a data file of one block and
+/// one over it, and the apps usertest launches, each asking for or declaring
+/// one part of a launch view.
+///
+/// # Errors
+///
+/// Those of the packer.
+fn programs_set(signing: &Signing<'_>, body: &[u8]) -> Result<PackedSet>
+{
+    let mut set = PackedSet::new();
+    let mut library = test_app(
+        LIBRARY_APP,
+        &[],
+        &[],
+        vec![
+            data("share/small", pattern(100, 1)),
+            data("share/large", pattern(LARGE_LEN, 2)),
+        ],
+    );
+    library.library = true;
+    let (packed, _) = signing.pack_in(&library, &super::NoInterpreters)?;
+    set.push(packed, signing.pin);
+    for (identifier, name, requests) in REQUESTERS
+    {
+        let exec = format!("bin/{name}");
+        let mut requester = entry(name, &exec, Presents::Terminal);
+        requester.entry.callers = Callers::Leader;
+        requester.requests = requests;
+        let spec = test_app(identifier, &[], &[requester], vec![program(&exec, body)]);
+        let (packed, _) = signing.pack_in(&spec, &super::NoInterpreters)?;
+        set.push(packed, signing.pin);
+    }
+    Ok(set)
+}
+
+/// The test-only path: write each refusal fixture of the catalogue whose
+/// signing the build can make into `set`, the fixtures set, broken as its
+/// defect says.
+///
+/// # Errors
+///
+/// When a fixture cannot be built: a seal that does not encode or sign, or a
+/// program with no byte whose change keeps its release note.
+fn write_refusals(signing: &Signing<'_>, body: &[u8], set: &mut PackedSet) -> Result<()>
+{
+    if signing.signer.has_fixture_keys()
+    {
+        let spec = one_entry_app(catalogue::PREFIXED_APP, catalogue::PREFIXED_ENTRY, body);
+        let packed = prefixed(signing, &spec, FixtureKey::Inside)?;
+        set.push(packed, signing.pin);
+    }
+    else
+    {
+        step(&format!(
+            "Test sets: the signing identity holds no prefix fixture keys (an identity xtask did \
+             not generate), so the fixtures set lacks {} and the prefix fixtures, and svctest \
+             skips their phases",
+            catalogue::PREFIXED_APP
+        ));
+    }
+    for fixture in catalogue::APP_FIXTURES
+    {
+        if fixture.defect.needs_fixture_chain() && !signing.signer.has_fixture_keys()
+        {
+            continue;
+        }
+        let (packed, pin) = refusal(signing, body, fixture)
+            .with_context(|| format!("the refusal fixture {}", fixture.identifier))?;
+        set.rows.push(Row {
+            identifier: fixture.identifier.to_owned(),
+            ..Row::of(&packed, pin)
+        });
+        set.store.push(packed);
+    }
+    Ok(())
+}
+
+/// The path of a refusal fixture's executable.
+fn fixture_exec(fixture: AppFixture) -> String
+{
+    format!("bin/{}", fixture.entry)
+}
+
+/// The path of the data line the line-role fixture's seal carries in another
+/// role.
+const ROLE_LINE: &str = "data/role";
+
+/// The role number the line-role fixture's line carries: neither program (6)
+/// nor data (7).
+const OTHER_ROLE: u8 = 5;
+
+/// The packed app of `fixture` and the pin of its row, broken as its defect
+/// says.
+///
+/// # Errors
+///
+/// Those of the packer and of signing.
+fn refusal(signing: &Signing<'_>, body: &[u8], fixture: AppFixture) -> Result<(Packed, Pin)>
+{
+    let exec = fixture_exec(fixture);
+    let mut spec = one_entry_app(fixture.identifier, fixture.entry, body);
+    let interpreted = |identifier: &str, entry: &str| {
+        let mut spec = spec.clone();
+        if let Some(first) = spec.entries.first_mut()
+        {
+            first.interpreted = Some(Triple {
+                pin: signing.pin,
+                identifier: identifier.to_owned(),
+                entry: entry.to_owned(),
+            });
+        }
+        spec
+    };
+    let packed = match fixture.defect
+    {
+        AppDefect::BelowFloor => pack(&spec, Layout::Fit, &AnyInterpreter, &|root| {
+            signing.signer.sign_below_floor(
+                root,
+                RoleSet::of(&[Role::App]),
+                fixture.identifier,
+                signing::SECURITY_VERSION.saturating_sub(1),
+            )
+        })?,
+        AppDefect::ChangedFile
+        | AppDefect::MissingFile
+        | AppDefect::FileLength
+        | AppDefect::ListingHash
+        | AppDefect::WrongSealHash => broken(signing, &spec, fixture.defect, &exec)?,
+        AppDefect::LineRole =>
+        {
+            spec.files
+                .push(data(ROLE_LINE, b"a line of another role\n".to_vec()));
+            line_role_fixture(signing, &spec)?
+        }
+        AppDefect::WrongPin => return Ok((signing.pack(&spec, Layout::Fit)?, other_pin())),
+        AppDefect::WrongIdentifier =>
+        {
+            catalogue::WRONG_IDENTIFIER_SEAL.clone_into(&mut spec.identifier);
+            signing.pack(&spec, Layout::Fit)?
+        }
+        AppDefect::InterpreterUnnamed => signing.pack(
+            &interpreted(catalogue::UNNAMED_INTERPRETER, catalogue::INTERPRETER_ENTRY),
+            Layout::Fit,
+        )?,
+        AppDefect::InterpreterUnmarked => signing.pack(
+            &interpreted(catalogue::INTERPRETER_APP, catalogue::PLAIN_ENTRY),
+            Layout::Fit,
+        )?,
+        AppDefect::IdentifierOutsidePrefix => prefixed(signing, &spec, FixtureKey::Inside)?,
+        AppDefect::GroupOutsidePrefix =>
+        {
+            spec = test_app(
+                fixture.identifier,
+                &[catalogue::OUTSIDE_GROUP],
+                &[entry(fixture.entry, &exec, Presents::None)],
+                vec![program(&exec, body)],
+            );
+            prefixed(signing, &spec, FixtureKey::Inside)?
+        }
+        AppDefect::PrefixNotUnder => prefixed(signing, &spec, FixtureKey::Elsewhere)?,
+    };
+    Ok((packed, signing.pin))
+}
+
+/// `spec` packed and signed by the build's key, then broken past its seal as
+/// `defect` says, `exec` being its executable: a file changed, missing or one
+/// byte longer, a sub-listing changed, or the seal hash its row names
+/// changed.
+///
+/// # Errors
+///
+/// Those of the packer; when `defect` is not one of those.
+fn broken(signing: &Signing<'_>, spec: &AppSpec, defect: AppDefect, exec: &str) -> Result<Packed>
+{
+    let layout = if defect == AppDefect::ListingHash
+    {
+        Layout::Listings
+    }
+    else
+    {
+        Layout::Fit
+    };
+    let mut packed = signing.pack(spec, layout)?;
+    match defect
+    {
+        AppDefect::ChangedFile =>
+        {
+            let file = file_mut(&mut packed, exec)?;
+            *file = changed_keeping_release(file, signing.arch)?;
+        }
+        AppDefect::MissingFile => packed.files.retain(|(path, _)| path != exec),
+        AppDefect::FileLength => file_mut(&mut packed, exec)?.push(0),
+        AppDefect::ListingHash =>
+        {
+            let listing = packed
+                .listings
+                .first_mut()
+                .context("a seal in sub-listings has one")?;
+            let last = listing.last_mut().context("a sub-listing is not empty")?;
+            *last ^= 1;
+        }
+        AppDefect::WrongSealHash =>
+        {
+            let mut named = b"seraph test sets: a seal hash no seal has: ".to_vec();
+            named.extend_from_slice(&packed.hash);
+            packed.hash = crypto::sha512(&named);
+        }
+        AppDefect::BelowFloor
+        | AppDefect::LineRole
+        | AppDefect::WrongPin
+        | AppDefect::WrongIdentifier
+        | AppDefect::InterpreterUnnamed
+        | AppDefect::InterpreterUnmarked
+        | AppDefect::IdentifierOutsidePrefix
+        | AppDefect::GroupOutsidePrefix
+        | AppDefect::PrefixNotUnder => bail!("{defect:?} does not break the files"),
+    }
+    Ok(packed)
+}
+
+/// `spec` packed, its seal signed by the prefix fixture key `key` in the
+/// app role under its identifier, unverified.
+///
+/// # Errors
+///
+/// Those of the packer; when the identity holds no fixture keys.
+fn prefixed(signing: &Signing<'_>, spec: &AppSpec, key: FixtureKey) -> Result<Packed>
+{
+    pack(spec, Layout::Fit, &AnyInterpreter, &|root| {
+        signing
+            .signer
+            .sign_with_fixture(key, root, &spec.identifier)?
+            .context("the signing identity holds no prefix fixture keys")
+    })
+}
+
+/// The bytes of the file `path` of `packed`.
+///
+/// # Errors
+///
+/// When `packed` holds no such file.
+fn file_mut<'a>(packed: &'a mut Packed, path: &str) -> Result<&'a mut Vec<u8>>
+{
+    packed
+        .files
+        .iter_mut()
+        .find(|(name, _)| name == path)
+        .map(|(_, bytes)| bytes)
+        .with_context(|| format!("no file {path}"))
+}
+
+/// `program` with one byte changed, at the first offset from its middle
+/// whose change leaves its release note judged as before, so the fixture is
+/// refused for its changed file alone.
+///
+/// # Errors
+///
+/// When no byte past the middle can change so.
+fn changed_keeping_release(program: &[u8], arch: Arch) -> Result<Vec<u8>>
+{
+    let judged = crate::release_note::judge(program, arch);
+    let mut changed = program.to_vec();
+    for offset in program.len().div_ceil(2)..program.len()
+    {
+        let Some(byte) = changed.get_mut(offset)
+        else
+        {
+            break;
+        };
+        *byte ^= 0x80;
+        if crate::release_note::judge(&changed, arch) == judged
+        {
+            return Ok(changed);
+        }
+        if let Some(byte) = changed.get_mut(offset)
+        {
+            *byte ^= 0x80;
+        }
+    }
+    bail!("no byte of the program's second half changes without changing its release note")
+}
+
+/// The line-role fixture: `spec` sealed, the role byte of its line
+/// [`ROLE_LINE`] changed in the root to [`OTHER_ROLE`], and the root signed
+/// by the build's key unverified, since the verifier's caller would refuse
+/// it.
+///
+/// # Errors
+///
+/// When the root holds no such line or does not sign.
+fn line_role_fixture(signing: &Signing<'_>, spec: &AppSpec) -> Result<Packed>
+{
+    let mut packed = pack(
+        spec,
+        Layout::Fit,
+        &AnyInterpreter,
+        &|body| Ok(body.to_vec()),
+    )?;
+    let mut root = std::mem::take(&mut packed.seal);
+    let mut needle = vec![u8::try_from(ROLE_LINE.len()).context("a short path")?];
+    needle.extend_from_slice(ROLE_LINE.as_bytes());
+    needle.push(objsig::app::LineRole::Data.to_u8());
+    let at = root
+        .windows(needle.len())
+        .position(|window| window == needle.as_slice())
+        .context("the root holds the line")?;
+    let role = root
+        .get_mut(at.saturating_add(needle.len().saturating_sub(1)))
+        .context("the line's role byte")?;
+    *role = OTHER_ROLE;
+    packed.seal =
+        signing
+            .signer
+            .sign_unverified(&root, RoleSet::of(&[Role::App]), &spec.identifier)?;
+    packed.hash = crypto::sha512(&root);
+    Ok(packed)
+}

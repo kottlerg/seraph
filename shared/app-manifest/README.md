@@ -115,7 +115,7 @@ entry's interpreter.
 | Consumer | Use |
 |---|---|
 | The view service (#2144) | Decodes the manifest procmgr returns under the seal it verified, checks it against that seal, and reads the launched entry's asks, declarations, views and compatibility names |
-| xtask's packer (#2130) | Decodes an app's manifest, encodes the seal from it, and checks the two agree before it signs |
+| xtask's packer (#2130) | Decodes an app's manifest and checks that it agrees with the seal the packer encodes, before it signs |
 
 ---
 

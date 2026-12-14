@@ -8,10 +8,11 @@
 //!
 //! Every object is signed once, in the sysroot, under its install path and the
 //! roles it may be loaded in ([`sign_sysroot`]): the kernel, every ELF image
-//! under `system/services/`, `programs/` and `system/tests/`, the data files, the
-//! configuration files with the index of each of their directories, every
-//! other file a bundle list names, and, last, the index of the bundle a pack
-//! composes. [`crate::disk::create_disk_image`] signs the sysroot as
+//! under `system/services/`, `programs/` and `system/tests/` outside an app
+//! store, the data files, the configuration files with the index of each of
+//! their directories, every other file a bundle list names, the seals and sets
+//! of the apps the pack packs (`crate::apps`), and, last, the index of the
+//! bundle a pack composes. [`crate::disk::create_disk_image`] signs the sysroot as
 //! it packs ([`sign_for_harness`]), before [`crate::esp`] composes the ESP,
 //! which copies installed files and signs nothing. A signed object is its body and a trailer of one record
 //! ([`Signer::sign`]), which [`objsig::verify`] accepts under the build's
@@ -44,8 +45,10 @@ use crate::context::Context as BuildContext;
 use crate::error::{Context, Result, bail, ensure, err};
 
 #[cfg(test)]
+pub use identity::FIXTURE_DIR;
+#[cfg(test)]
 use identity::{ChainSpec, generate_chain};
-pub use identity::{Identity, os_random};
+pub use identity::{FixtureKey, Identity, os_random};
 pub use store::StoreMode;
 
 /// The security version every record of a build of this tree carries, and the
@@ -57,8 +60,8 @@ pub use store::StoreMode;
 pub const SECURITY_VERSION: u32 = 2;
 
 /// The directory of the signing identity; by default
-/// `seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13` in the user's data directory
-/// ([`default_dir`]).
+/// `seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures` in the user's data
+/// directory ([`default_dir`]).
 pub const ENV_SIGNING_DIR: &str = "SERAPH_SIGNING_DIR";
 
 /// An external signer program, which holds the signing key in place of the
@@ -75,9 +78,10 @@ pub const ENV_TRUST_STORE_MODE: &str = "SERAPH_TRUST_STORE_MODE";
 
 /// The last component of the default identity directory: the signature
 /// algorithm of the identity it holds, the depth of its key's chain (a root,
-/// an intermediate and the signing key), and the roles its key is certified
-/// for (1 to 13, [`Role::ALL`]).
-const IDENTITY_DIR: &str = "ed25519-ml-dsa-65-chain-3-roles-1-13";
+/// an intermediate and the signing key), the roles its key is certified for
+/// (1 to 13, [`Role::ALL`]), and that it holds the prefix fixture keys
+/// ([`FixtureKey`]).
+const IDENTITY_DIR: &str = "ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures";
 
 /// The first four bytes of an ELF image.
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
@@ -191,6 +195,16 @@ impl Config
             deployer_store,
         })
     }
+}
+
+/// Whether the signing identity the environment configures
+/// ([`Config::from_env`]) holds the prefix fixture keys ([`FixtureKey`]):
+/// always one xtask generated, perhaps not one a deployer provides. The pack
+/// writes the prefix refusal fixtures exactly when it does, and the image
+/// check requires them then.
+pub fn identity_has_fixture_keys() -> bool
+{
+    Config::from_env().is_ok_and(|config| config.dir.join(identity::FIXTURE_DIR).is_dir())
 }
 
 /// The default directory of the signing identity, from the variables `var`
@@ -569,27 +583,77 @@ impl Signer
         fs::write(path, &signed).with_context(|| format!("writing {}", path.display()))?;
         Ok(true)
     }
+
+    /// [`Self::sign`] with nothing verified: `object` signed by the build's
+    /// key in `roles` under `name` whether or not its loader would admit it.
+    /// Only the refusal writer of the test sets signs so
+    /// (`crate::apps::test_sets`), for a seal whose body its reader refuses.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`sign_unverified`].
+    pub fn sign_unverified(&self, object: &[u8], roles: RoleSet, name: &str) -> Result<Vec<u8>>
+    {
+        sign_unverified(&self.identity, object, roles, name, self.arch)
+    }
+
+    /// Whether the identity holds the prefix fixture keys
+    /// ([`FixtureKey`]): always when xtask generated it.
+    pub fn has_fixture_keys(&self) -> bool
+    {
+        self.identity.fixture(FixtureKey::Inside).is_some()
+    }
+
+    /// `object` signed by the prefix fixture key `key` in the app role under
+    /// `name`, with nothing verified, since a verifier is to refuse most
+    /// records it makes; `None` when the identity holds no fixture keys.
+    /// Only the refusal writer of the test sets signs so
+    /// (`crate::apps::test_sets`).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`sign_unverified`].
+    pub fn sign_with_fixture(
+        &self,
+        key: FixtureKey,
+        object: &[u8],
+        name: &str,
+    ) -> Result<Option<Vec<u8>>>
+    {
+        let Some(fixture) = self.identity.fixture(key)
+        else
+        {
+            return Ok(None);
+        };
+        sign_body(
+            body_of(object)?,
+            Claims {
+                roles: RoleSet::of(&[Role::App]),
+                name,
+                arch: self.arch,
+                security_version: SECURITY_VERSION,
+            },
+            objsig::key_id(fixture.public_key()),
+            fixture.certificates(),
+            &|signed| fixture.sign(signed),
+        )
+        .map(Some)
+    }
 }
 
 /// `object`'s body signed by `identity` in `roles` under `name` for `arch`,
 /// at [`SECURITY_VERSION`]: the body and a trailer of one record of the
 /// identity's signing key carrying its chain. Nothing is verified, so a
 /// test can write a record a verifier refuses, as one of an app signer's
-/// identity ([`ChainSpec::app`]) whose prefixes do not nest; a build signs
-/// with [`Signer::sign`], which verifies.
+/// identity ([`ChainSpec::app`]) whose prefixes do not nest, or the
+/// refusal writer of the test sets a seal whose body its reader refuses
+/// ([`Signer::sign_unverified`]); a build signs every other object with
+/// [`Signer::sign`], which verifies.
 ///
 /// # Errors
 ///
 /// When `object` ends in a malformed trailer; when the attributes or the
 /// trailer do not encode, or the signature cannot be made.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "an app signer's identity signs no object of any image yet: only the host tests \
-                  write one"
-    )
-)]
 pub fn sign_unverified(
     identity: &Identity,
     object: &[u8],
@@ -953,6 +1017,12 @@ pub fn sign_sysroot(
     {
         for relative in tree_files(&ctx.sysroot, Path::new(tree), Files::Elf)?
         {
+            // A store's program files are files of an app, which its seal
+            // lists; they carry no signature of their own.
+            if crate::apps::in_store(&relative)
+            {
+                continue;
+            }
             let install = install_name(&relative)?;
             let (name, roles) = image_signature(&install, &relative, &slots, &boot_modules);
             count(signer.sign_file(&ctx.sysroot.join(&relative), roles, &name)?);
@@ -1015,6 +1085,7 @@ pub fn sign_sysroot(
         };
         count(signer.sign_file(&path, RoleSet::of(&[role]), name)?);
     }
+    crate::apps::pack_sysroot(signer, &ctx.sysroot, arch)?;
     count(write_bundle_index(ctx, signer, arch, harness)?);
     Ok((total, changed))
 }
@@ -2156,11 +2227,13 @@ mod tests
                 roles: RoleSet::ALL,
                 intermediate_prefix: b"org.example",
                 signer_prefix: b"org.example",
+                fixtures: false,
             },
             ChainSpec {
                 roles: set(&[Role::App, Role::Service]),
                 intermediate_prefix: b"",
                 signer_prefix: b"org.example",
+                fixtures: false,
             },
             ChainSpec::app(b"org..example", b"org..example"),
         ];
@@ -2847,7 +2920,9 @@ mod tests
         let home = config_of(&[("HOME", "/home/u"), ("SERAPH_TRUST_STORE", "/s")]).unwrap();
         assert_eq!(
             home.dir,
-            Path::new("/home/u/.local/share/seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13")
+            Path::new(
+                "/home/u/.local/share/seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures"
+            )
         );
         assert_eq!(
             home.deployer_store,
@@ -2856,7 +2931,7 @@ mod tests
         let xdg = config_of(&[("HOME", "/home/u"), ("XDG_DATA_HOME", "/x")]).unwrap();
         assert_eq!(
             xdg.dir,
-            Path::new("/x/seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13")
+            Path::new("/x/seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures")
         );
         let named = config_of(&[("HOME", "/home/u"), ("SERAPH_SIGNING_DIR", "/k")]).unwrap();
         assert_eq!(named.dir, Path::new("/k"));

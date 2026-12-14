@@ -26,6 +26,7 @@ Commands:
   symbolize       Resolve runtime addresses in a loaded ELF image (a binary, or the sysroot's kernel) to function, file, and line from its DWARF, or to the nearest function symbol when no DWARF covers an address; a stripped image's symbols are the symbols store's file of its build id. Each output line names the source it used. With `--log`, print every crash-report block of a serial log with its addresses resolved against the sysroot's binaries. See xtask/README.md
   mkdisk          Mirror `rootfs/` into the sysroot, re-synthesise test fixtures, choose the harness, the bootloader knobs and the log-level configuration the image boots, and regenerate `disk.img` without invoking cargo. The mirror is authoritative over `system/config/`+`data/` (deletions in `rootfs/` are pruned); use `--repack-only` to pack a hand-staged sysroot without it (the repository's data files, the log-level configuration among them, are installed either way; pack another configuration with `--log-levels`). Every pack re-signs the sysroot's signed objects in place, then checks the images it wrote with `fsck.fat -n` (dosfstools) and reads them back: the partitions against the kind of image the staging asks for, the ESP against the installed files. Requires an arch-tagged sysroot from a prior `cargo xtask build`
   trust-request   Write a trust request: roots to enrol and key ids to revoke in the trust store the bootloader keeps in firmware storage, signed by the build's signing identity in the enrolment role or unsigned, for the console to confirm. Staged in the sysroot's ESP for the next pack, or written to a file to copy onto a machine's ESP as `\EFI\seraph\trust-request` (see xtask/README.md)
+  hash-tree       Print a file's length, SHA-512 and hash tree's root, the values of the line an app's seal carries for it (docs/signing.md § Seals and Sets): a check of a packed app's file, and the tool an app's packer computes a line with (see xtask/README.md)
   capture-acpi    Capture the ACPI tables of one QEMU configuration into the `shared/aml` fixtures: boot the firmware alone on a blank disk, save the guest's memory over QMP once the firmware has installed its tables, find the RSDP, walk the XSDT, and write the DSDT and every SSDT with a note of the capture (see xtask/README.md)
   lint-docs       Check the mechanical documentation and source-header rules: Markdown column limit, file-header layout, `## Summarized By` shape, forward links, order, and labels, and document reachability from the root README. Runs in CI's host-tests job; see xtask/README.md for the rule list and levels
   commit-check    Check the commits of a range against the commit-message rules of docs/conventions.md: subject form and width, Issue references and planning labels in the subject, closing keywords, attribution, and signatures. Runs in CI's host-tests job on a pull request; see xtask/README.md for the rule list and levels
@@ -64,6 +65,7 @@ Commands:
   symbolize       Resolve runtime addresses in a loaded ELF image (a binary, or the sysroot's kernel) to function, file, and line from its DWARF, or to the nearest function symbol when no DWARF covers an address; a stripped image's symbols are the symbols store's file of its build id. Each output line names the source it used. With `--log`, print every crash-report block of a serial log with its addresses resolved against the sysroot's binaries. See xtask/README.md
   mkdisk          Mirror `rootfs/` into the sysroot, re-synthesise test fixtures, choose the harness, the bootloader knobs and the log-level configuration the image boots, and regenerate `disk.img` without invoking cargo. The mirror is authoritative over `system/config/`+`data/` (deletions in `rootfs/` are pruned); use `--repack-only` to pack a hand-staged sysroot without it (the repository's data files, the log-level configuration among them, are installed either way; pack another configuration with `--log-levels`). Every pack re-signs the sysroot's signed objects in place, then checks the images it wrote with `fsck.fat -n` (dosfstools) and reads them back: the partitions against the kind of image the staging asks for, the ESP against the installed files. Requires an arch-tagged sysroot from a prior `cargo xtask build`
   trust-request   Write a trust request: roots to enrol and key ids to revoke in the trust store the bootloader keeps in firmware storage, signed by the build's signing identity in the enrolment role or unsigned, for the console to confirm. Staged in the sysroot's ESP for the next pack, or written to a file to copy onto a machine's ESP as `\EFI\seraph\trust-request` (see xtask/README.md)
+  hash-tree       Print a file's length, SHA-512 and hash tree's root, the values of the line an app's seal carries for it (docs/signing.md § Seals and Sets): a check of a packed app's file, and the tool an app's packer computes a line with (see xtask/README.md)
   capture-acpi    Capture the ACPI tables of one QEMU configuration into the `shared/aml` fixtures: boot the firmware alone on a blank disk, save the guest's memory over QMP once the firmware has installed its tables, find the RSDP, walk the XSDT, and write the DSDT and every SSDT with a note of the capture (see xtask/README.md)
   lint-docs       Check the mechanical documentation and source-header rules: Markdown column limit, file-header layout, `## Summarized By` shape, forward links, order, and labels, and document reachability from the root README. Runs in CI's host-tests job; see xtask/README.md for the rule list and levels
   commit-check    Check the commits of a range against the commit-message rules of docs/conventions.md: subject form and width, Issue references and planning labels in the subject, closing keywords, attribution, and signatures. Runs in CI's host-tests job on a pull request; see xtask/README.md for the rule list and levels
@@ -1131,6 +1133,26 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+=== xtask hash-tree -h
+Print a file's length, SHA-512 and hash tree's root, the values of the line an app's seal carries for it (docs/signing.md § Seals and Sets): a check of a packed app's file, and the tool an app's packer computes a line with (see xtask/README.md)
+
+Usage: xtask hash-tree <FILE>
+
+Arguments:
+  <FILE>  The file
+
+Options:
+  -h, --help  Print help
+=== xtask hash-tree --help
+Print a file's length, SHA-512 and hash tree's root, the values of the line an app's seal carries for it (docs/signing.md § Seals and Sets): a check of a packed app's file, and the tool an app's packer computes a line with (see xtask/README.md)
+
+Usage: xtask hash-tree <FILE>
+
+Arguments:
+  <FILE>  The file
+
+Options:
+  -h, --help  Print help
 === xtask capture-acpi -h
 Capture the ACPI tables of one QEMU configuration into the `shared/aml` fixtures: boot the firmware alone on a blank disk, save the guest's memory over QMP once the firmware has installed its tables, find the RSDP, walk the XSDT, and write the DSDT and every SSDT with a note of the capture (see xtask/README.md)
 
@@ -2001,6 +2023,7 @@ Commands:
   symbolize       Resolve runtime addresses in a loaded ELF image (a binary, or the sysroot's kernel) to function, file, and line from its DWARF, or to the nearest function symbol when no DWARF covers an address; a stripped image's symbols are the symbols store's file of its build id. Each output line names the source it used. With `--log`, print every crash-report block of a serial log with its addresses resolved against the sysroot's binaries. See xtask/README.md
   mkdisk          Mirror `rootfs/` into the sysroot, re-synthesise test fixtures, choose the harness, the bootloader knobs and the log-level configuration the image boots, and regenerate `disk.img` without invoking cargo. The mirror is authoritative over `system/config/`+`data/` (deletions in `rootfs/` are pruned); use `--repack-only` to pack a hand-staged sysroot without it (the repository's data files, the log-level configuration among them, are installed either way; pack another configuration with `--log-levels`). Every pack re-signs the sysroot's signed objects in place, then checks the images it wrote with `fsck.fat -n` (dosfstools) and reads them back: the partitions against the kind of image the staging asks for, the ESP against the installed files. Requires an arch-tagged sysroot from a prior `cargo xtask build`
   trust-request   Write a trust request: roots to enrol and key ids to revoke in the trust store the bootloader keeps in firmware storage, signed by the build's signing identity in the enrolment role or unsigned, for the console to confirm. Staged in the sysroot's ESP for the next pack, or written to a file to copy onto a machine's ESP as `\EFI\seraph\trust-request` (see xtask/README.md)
+  hash-tree       Print a file's length, SHA-512 and hash tree's root, the values of the line an app's seal carries for it (docs/signing.md § Seals and Sets): a check of a packed app's file, and the tool an app's packer computes a line with (see xtask/README.md)
   capture-acpi    Capture the ACPI tables of one QEMU configuration into the `shared/aml` fixtures: boot the firmware alone on a blank disk, save the guest's memory over QMP once the firmware has installed its tables, find the RSDP, walk the XSDT, and write the DSDT and every SSDT with a note of the capture (see xtask/README.md)
   lint-docs       Check the mechanical documentation and source-header rules: Markdown column limit, file-header layout, `## Summarized By` shape, forward links, order, and labels, and document reachability from the root README. Runs in CI's host-tests job; see xtask/README.md for the rule list and levels
   commit-check    Check the commits of a range against the commit-message rules of docs/conventions.md: subject form and width, Issue references and planning labels in the subject, closing keywords, attribution, and signatures. Runs in CI's host-tests job on a pull request; see xtask/README.md for the rule list and levels

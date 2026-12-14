@@ -37,7 +37,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| The image store `/system/apps` and the image set (§ The machine's tree) | #2130 |
 | The machine store and the machine set (§ The machine's tree) | #2147 |
 | `/programs` removed (§ Today, § Session view) | #2151 |
 | Owners given to sessions: image profiles' owners derived, the owner registry read and written by sessiond (§ Owners) | #2136 |
@@ -62,7 +61,8 @@ the table names the Issue that builds each part, and the PR that builds it remov
 ## Today
 
 The root filesystem holds `/system`, with `kernel` (the kernel and the bootloader), `services`
-(with `drivers/` and `fs/`), `config` and `tests`, `/programs`, and `/data/machine`, as the image
+(with `drivers/` and `fs/`), `apps` (the image store, empty), `config` (with the image set,
+`apps.set`, of no app) and `tests`, `/programs`, and `/data/machine`, as the image
 stages them ([Build System](build-system.md) § Build Output: the Sysroot). vfsd mounts the ESP at
 `/esp` and the boot disk's `SERAPH_DATA` partition at `/data/owners`, each best-effort, and
 `/data/owners` is an empty directory, never the root filesystem's, when the partition is absent
@@ -70,8 +70,8 @@ stages them ([Build System](build-system.md) § Build Output: the Sysroot). vfsd
 cores under `/data/machine/crash`, and a service whose recipe sets `state = yes` keeps its state
 in `/data/machine/state/<service>/`. A session's leader receives
 sessiond's recipe namespace, the system root in the default image
-([Session Supervision](session-supervision.md) § Today). No owner, view or app
-exists.
+([Session Supervision](session-supervision.md) § Today). No owner or view exists, and no app
+outside the test sets of a services-layer or test image ([Testing](testing.md) § Sysroot layout).
 
 | Today | Moves to | Issue |
 |---|---|---|

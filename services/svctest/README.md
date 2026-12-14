@@ -32,7 +32,9 @@ services/svctest/
 │                              #   judgement under a load, the calls the late-tick record's
 │                              #   host holds account for left out; host-tested
 ├── fixtures/                  # `svctest-fixtures` crate: the fixtures, the named sets
-│                              #   `mkdisk --svctest` stages, and the SVCTEST_FIXTURES record
+│                              #   `mkdisk --svctest` stages, and the SVCTEST_FIXTURES record;
+│                              #   the test sets' catalogue, their fixture apps and refusal
+│                              #   fixtures (apps.rs; xtask/README.md § Apps and sets)
 ├── README.md
 └── src/
     ├── main.rs                # Child-mode check, no-debug, bootstrap, phases, markers, shutdown

@@ -178,6 +178,12 @@ subcommands! {
         /// `\EFI\seraph\trust-request` (see xtask/README.md).
         TrustRequest(TrustRequestArgs),
 
+        /// Print a file's length, SHA-512 and hash tree's root, the values of
+        /// the line an app's seal carries for it (docs/signing.md § Seals and
+        /// Sets): a check of a packed app's file, and the tool an app's packer
+        /// computes a line with (see xtask/README.md).
+        HashTree(HashTreeArgs),
+
         /// Capture the ACPI tables of one QEMU configuration into the `shared/aml`
         /// fixtures: boot the firmware alone on a blank disk, save the guest's
         /// memory over QMP once the firmware has installed its tables, find the
@@ -292,6 +298,7 @@ impl CliCommand
             | Self::Symbolize(_)
             | Self::Mkdisk(_)
             | Self::TrustRequest(_)
+            | Self::HashTree(_)
             | Self::CaptureAcpi(_)
             | Self::LintDocs(_)
             | Self::CommitCheck(_)
@@ -1030,6 +1037,16 @@ args! {
         /// are removed.
         #[arg(long)]
         pub split_data: bool,
+    }
+}
+
+// ── HashTree ──────────────────────────────────────────────────────────────────
+
+args! {
+    pub struct HashTreeArgs
+    {
+        /// The file.
+        pub file: PathBuf,
     }
 }
 

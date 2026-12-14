@@ -58,6 +58,9 @@ vfsd-gpt = { path = "../services/vfsd/gpt" }
 # verifier each signed object is checked against before it is written.
 crypto = { path = "../shared/crypto" }
 objsig = { path = "../shared/objsig", features = ["sign"] }
+# The manifest decoder and its agreement check with the seal: the packer
+# refuses an app whose manifest the view service would refuse.
+app-manifest = { path = "../shared/app-manifest" }
 # The benchmark result line's parser (`bench::parse_line`): `bench-check` and
 # `bench-baseline` read the lines with the crate every benchmark writes them
 # with. Without its counters, which exist only on Seraph's architectures.

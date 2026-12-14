@@ -95,15 +95,15 @@ tests: it logs result lines, and passes when every benchmark ran
 
 ### Harnesses in sessions
 
-Implementation status: design intent; not yet implemented. This subsection states how the harnesses
-test a system whose programs are apps ([Application Model](application-model.md)), each part under
-the Issue that builds it. The PR that builds a part removes its row and its marks, here and in
-§ Reporting marker, § Per-program tester protocol, § Sysroot layout, § One shutdown-invoking harness
-per boot and § Cross-harness conventions, and states as fact what its part makes so.
+Implementation status: design intent; not yet implemented, apart from the test apps and test sets,
+which the pack writes. This subsection states how the harnesses test a system whose programs are
+apps ([Application Model](application-model.md)), each part under the Issue that builds it. The PR
+that builds a part removes its row and its marks, here and in § Reporting marker, § Per-program
+tester protocol, § Sysroot layout, § One shutdown-invoking harness per boot and § Cross-harness
+conventions, and states as fact what its part makes so.
 
 | Part | Issue |
 |---|---|
-| Test apps, test sets and the refusal fixtures | [#2130](https://github.com/kottlerg/seraph/issues/2130) |
 | svctest's procmgr phases on fixture apps | [#2131](https://github.com/kottlerg/seraph/issues/2131) |
 | The services layer's sessions from staged profiles, and sessiond's profile refusals | [#2135](https://github.com/kottlerg/seraph/issues/2135) |
 | usertest leading the test-profile session, the test-image exception, the interim views, the testers' fixtures off `/data` | [#2141](https://github.com/kottlerg/seraph/issues/2141) |
@@ -118,19 +118,28 @@ A harness reaches an app the way the system runs one: created from a set through
 path the system no longer uses to start a program is never a harness's path to it. The layers, their
 images and the layer rules above are unchanged.
 
-- **Test apps and test sets** (#2130). A test app is packed by the pack and signed in the app role,
-  in a test set the pack signs. Each layer with test apps has test sets of its own, as the layer
-  rules above require: the services layer's hold its fixture apps (the apps svctest's phases launch,
-  the refusal fixtures, the composition fixtures, and from #2151 the `leader` fixture, `stdiotest`
-  and the `crashme` job), and the programs layer's hold the test apps usertest launches (#2144) and,
-  from #2151, usertest and the testers. The test sets and their stores install under
-  `/system/tests/`; they are test features, so only an image that holds test features (a
-  services-layer image or a test image) holds them, each only in images of its layer and above, and
-  the image set, `/system/config/apps.set`, names no test app. A refusal fixture, a seal or a set
-  entry broken as the refusal it shows needs, is written into a test set and its store by a
-  test-only path past the packer's own refusals. The image check knows each refusal fixture by name
-  and checks that it is broken as listed, so no other broken entry passes it
-  ([xtask/README.md](../xtask/README.md#the-image-check) § The image check).
+- **Test apps and test sets.** A test app is packed by the pack and signed in the app role, in a
+  test set the pack signs in the configuration role under its install path
+  ([xtask/README.md](../xtask/README.md#apps-and-sets) § Apps and sets). Each layer with test apps
+  has test sets of its own, as the layer rules above require: the services layer's,
+  `/system/tests/apps/fixtures.set` and `/system/tests/apps/composition.set`, hold its fixture apps
+  (the apps svctest's phases launch, the refusal fixtures and the composition fixtures, and from
+  #2151 the `leader` fixture, `stdiotest` and the `crashme` job), and the programs layer's,
+  `/system/tests/apps/programs/usertest.set`, the test apps usertest launches (#2144), the app
+  marked `library`, and from #2151 usertest and the testers. The test sets and their stores are
+  test features, so only an image that holds test features (a services-layer image or a test image)
+  holds them, each only in images of its layer and above, and the image set,
+  `/system/config/apps.set`, names no test app. A refusal fixture, a seal or a set entry broken as
+  the refusal it shows needs, is written into the fixtures set and its store by a test-only path
+  past the packer's own refusals. Its catalogue, `svctest_fixtures::apps::APP_FIXTURES`, names each
+  by identifier with the refusal it shows; the image check finds each in the set and checks that
+  the ones it can judge are broken as listed, so no other broken entry passes it
+  ([xtask/README.md](../xtask/README.md#the-image-check) § The image check). The prefix refusal
+  fixtures are signed with the fixture keys a generated identity holds
+  ([signing.md](signing.md) § Signing, Keys): a pack under an identity without them says so and
+  writes the fixtures set without them, and the image check then does not require them. Design
+  intent: svctest's procmgr phases launch the fixture apps and report the prefix phases they skip
+  for the keys' absence by name (#2131).
 - **Refusals shown by a boot.** Every refusal the app and session model adds at a verifier is shown
   by a boot of an image that holds test features, as § Signature refusals holds for signatures:
   procmgr's at `CREATE_FROM_APP`, by svctest's procmgr phases on the refusal fixtures (#2131);
@@ -351,13 +360,23 @@ sysroot/
 │   │   │                     # cmos-rtc | goldfish-rtc, iommu-vtd |
 │   │   │                     # iommu-riscv, and the test-only test-dma)
 │   │   └── fs/               # filesystem drivers (fatfs)
-│   ├── config/               # system configuration (from rootfs/system/config/)
+│   ├── apps/                 # the image store, apps by seal hash
+│   ├── config/               # system configuration (from rootfs/system/config/),
+│   │                         # and the image set apps.set
 │   └── tests/                # test harnesses, per-program testers, and
 │       │                     # test fixtures
 │       ├── ktest             # kernel-surface harness (bootloader-loaded)
 │       ├── svctest           # services-surface harness
 │       ├── usertest          # programs-surface orchestrator
 │       ├── ubench            # userspace benchmark suite
+│       ├── apps/             # the test sets and their stores
+│       │   ├── fixtures.set  # svctest's fixture apps, the refusal fixtures
+│       │   ├── fixtures/
+│       │   ├── composition.set # the composition fixtures
+│       │   ├── composition/
+│       │   └── programs/
+│       │       ├── usertest.set  # the test apps usertest launches
+│       │       └── usertest/
 │       ├── drivers/          # test-only drivers bound only on demand
 │       │   └── test-fault    # fault-injection driver, bound by BIND_DRIVERS
 │       ├── fixtures/         # fixtures started as services
@@ -430,8 +449,11 @@ the services-layer and harness images also carries a decoy copy of the data part
 ([xtask/README.md](../xtask/README.md#cargo-xtask-mkdisk)), and
 `/data/machine/state/crasher-boot/die-early`, the token of the `crasher` boot-fault fixture.
 
-Design intent; not yet implemented (§ Harnesses in sessions): the test sets and their stores install
-under `/system/tests/` (#2130, which names their paths). The services layer's profiles and image
+Under `/system/tests/apps/` are the test sets and their stores, each store a directory beside its
+set named as the set without `.set`: the services layer's `fixtures.set` and `composition.set`,
+and under `/system/tests/apps/programs/` the programs layer's `usertest.set`
+(§ Harnesses in sessions). Design intent; not yet implemented (§ Harnesses in sessions): the
+services layer's profiles and image
 policy, the test profile, and sessiond's usertest-image recipe are test features, each present where
 sessiond or svcmgr reads it only in the image its harness stages (#2135, #2141). `test.txt`, the
 fixture svctest and the `shell` tester share, is `/system/tests/data/test.txt`. No

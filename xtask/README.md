@@ -29,6 +29,10 @@ xtask/
 │   ├── diag.rs                 # Diagnostics of the pull-request, record, and Issue checks
 │   ├── arch.rs                 # Supported architectures and per-arch constants
 │   ├── accel.rs                # Per-host QEMU acceleration-backend selection
+│   ├── apps/                   # The packer, the stores and sets every pack writes (mod.rs),
+│   │                           #   the test sets and refusal fixtures (test_sets.rs), the image
+│   │                           #   check of the stores and sets (check.rs), the manifest's
+│   │                           #   agreement with the seal (manifest.rs)
 │   ├── benchmark.rs            # Benchmark runs, baselines, bands and their comparison
 │   │                           #   (bench-check, bench-baseline)
 │   ├── bundle.rs               # Bootloader bundle composition from the installed bundle lists
@@ -74,7 +78,7 @@ xtask/
 │   ├── commands/               # Subcommand modules (build, capture_acpi, run (the
 │   │   │                       #   interactive boot; run/classified.rs, --runs),
 │   │   │                       #   ktest_timing, bench_check, bench_baseline, path_account,
-│   │   │                       #   symbolize,
+│   │   │                       #   symbolize, hash_tree,
 │   │   │                       #   mkdisk, clean, crypto_vectors, fuzz, kani, cells,
 │   │   │                       #   compare_images, lint_docs, pr_check, review,
 │   │   │                       #   release_scope, threat_scope, issue, orch, hook, host,
@@ -209,8 +213,9 @@ when the image has no such section. No other build has the check.
 Every object a build packs is signed once, in the sysroot, as [docs/signing.md](../docs/signing.md)
 § Signing specifies: each packing of a disk image (`build`, `mkdisk` and every command that repacks)
 signs in place the kernel installed at `system/kernel/kernel` (`kernel`, the kernel role), every ELF
-image under `system/services/`, `programs/` and `system/tests/` (under its install path with the
-role of its location, and the boot-module role when a bundle list names it as an entry;
+image under `system/services/`, `programs/` and `system/tests/` outside an app store (under its
+install path with the role of its location, and the boot-module role when a bundle list names it
+as an entry;
 `/system/services/init` as `init` with the init role, and `/system/tests/ktest` too when the pack
 composes the ktest harness's bundle), every regular file under a data tree (`DATA_TREES` in
 `src/signing/mod.rs`: `system/config/devmgr/platform/` and `data/owners/svctest/signed/`, where the
@@ -267,14 +272,19 @@ one, whose canonical path lies inside it, `target/` included. When the directory
 empty and no external signer is named, the first build generates a local identity in it: a root
 that certifies an intermediate, an intermediate that certifies a signing key, both discarded once
 they have certified, and a store that lists the root as `LOCAL`. Each certificate is of version 3,
-for every role, with no prefix ([docs/signing.md](../docs/signing.md) § Signing).
-The directory holds:
+for every role, with no prefix ([docs/signing.md](../docs/signing.md) § Signing). In the same
+generation the root certifies the fixture intermediate, for the app role alone under the prefix
+`test.seraph.prefixed`, also discarded, which certifies the two fixture keys, each for the app role
+alone, the inside key under `test.seraph.prefixed` and the elsewhere key under
+`test.seraph.elsewhere`, which the test sets' prefix refusal fixtures are signed with (§ Apps and
+sets). The directory holds:
 
 | File | Content |
 |---|---|
 | `signer.seed` | The signing key's 64-byte secret, its Ed25519 seed and its ML-DSA-65 seed ([docs/signing.md](../docs/signing.md) § Composite Signature; mode `0600`, the directory `0700`); absent when an external signer holds the key |
 | `signer.cert` | The certificates of the signing key's chain in chain order, back to back: one or two, each of version 2 (5,409 bytes) or 3 (5,474 bytes), the intermediate's first when the chain has one; a generated identity's holds two of version 3. Or, for a key that is itself a root, `signer.pub`, its 1,984-byte composite public key; such a root signs only as an anchor of the build's trust store without `CERTIFY`, and an identity without a certificate whose key is an anchor holding `CERTIFY` is refused, since a root that certifies signs no record ([docs/signing.md](../docs/signing.md) § Certificate Format, Chains) |
 | `trust.store` | The trust store of the anchors the identity contributes |
+| `prefix-fixtures/` | `inside.seed` and `elsewhere.seed`, the fixture keys' secrets (mode `0600`), and `inside.cert` and `elsewhere.cert`, each the two version-3 certificates of its chain, the fixture intermediate's first. A generated identity always holds them; one `SERAPH_SIGNING_DIR` names may lack the directory, and then the pack writes no prefix refusal fixture and the image check requires none |
 
 The build writes the trust store it signs under to `target/xtask/signing/trust-store`, before
 it builds the bootloader, and rewrites the file only when the store changes. It is the store the
@@ -282,12 +292,65 @@ bootloader embeds.
 
 | Variable | Default | Description |
 |---|---|---|
-| `SERAPH_SIGNING_DIR` | `seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13` in `XDG_DATA_HOME`, else in `$HOME/.local/share`, else in `LOCALAPPDATA` | The signing identity's directory; one that holds an identity of the earlier Ed25519 format is refused, and so is a signing key the build's trust store does not trust for every role, the error naming the roles it lacks, and an identity without a certificate whose key is an anchor of that store holding `CERTIFY`. CI sets it to `$RUNNER_TEMP/seraph-signing`, so each job that builds signs with keys it generates, which `build-test.yml`'s build job ships to the cells of its run ([docs/build-system.md](../docs/build-system.md#continuous-integration) § Continuous Integration) |
+| `SERAPH_SIGNING_DIR` | `seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures` in `XDG_DATA_HOME`, else in `$HOME/.local/share`, else in `LOCALAPPDATA` | The signing identity's directory; one that holds an identity of the earlier Ed25519 format is refused, and so is a signing key the build's trust store does not trust for every role, the error naming the roles it lacks, and an identity without a certificate whose key is an anchor of that store holding `CERTIFY`. CI sets it to `$RUNNER_TEMP/seraph-signing`, so each job that builds signs with keys it generates, which `build-test.yml`'s build job ships to the cells of its run ([docs/build-system.md](../docs/build-system.md#continuous-integration) § Continuous Integration) |
 | `SERAPH_SIGNER` | (none) | An external signer program, which signs in place of `signer.seed`: it reads the encoded signed attributes on its standard input and writes the 3,373-byte composite signature to its standard output. The identity directory MUST already hold the certificate (or public key) and store |
 | `SERAPH_TRUST_STORE` | (none) | A deployer's trust store file, combined with the identity's |
 | `SERAPH_SECURE_BOOT_KEY` | (none) | The PEM private key of the db key `build` Authenticode-signs the installed bootloader, `/system/kernel/boot.efi`, with (`sbsign`, then `sbverify` against the certificate), so a firmware that enrols its certificate in db boots it under UEFI Secure Boot ([docs/signing.md](../docs/signing.md) § Secure Boot). Set together with `SERAPH_SECURE_BOOT_CERT`; with neither set the bootloader is not signed, and one alone is refused |
 | `SERAPH_SECURE_BOOT_CERT` | (none) | The PEM X.509 certificate of `SERAPH_SECURE_BOOT_KEY`, the one a machine enrols in its db |
 | `SERAPH_TRUST_STORE_MODE` | `merge` | `merge`: the union of both stores' anchors and revoked key ids, under the higher floor; two anchors of one key that differ are refused. `replace`: the deployer's store alone. Set without `SERAPH_TRUST_STORE`, it is refused |
+
+#### Apps and sets
+
+Every pack writes the image store and the image set, and in a services-layer image or a test image
+the test sets, after it has signed the ELF images and before the bundle's index (`src/apps/`;
+[docs/application-model.md](../docs/application-model.md) § Stores and sets,
+[docs/signing.md](../docs/signing.md) § Seals and Sets).
+
+The packer (`src/apps/mod.rs`) takes an app's identifier, version, groups, entries and files with
+their roles and contents, and writes its seal: one line per file, with its length, its SHA-512 and,
+for a data file over 4,096 bytes, its hash tree's root, the lines inline in the seal's root while
+they fit and in sub-listings otherwise. It refuses an app no reader would admit: a file in a role
+other than program or data, a path whose first component is a name the app's directory holds beside
+its files (`seal`, `seal.<n>`; `objsig::app::store`), two files of one path, no `manifest` file, an
+entry whose executable is no program-role file, an interpreted entry whose interpreter the set does
+not hold as an entry marked `interpreter`, a manifest that does not decode or disagrees with the
+seal (`src/apps/manifest.rs`, through `shared/app-manifest`), and every form the seal's encoder
+refuses. It signs the seal with the app role alone under the identifier, and writes the app's
+directory, named by the seal hash in hex, with the files, the signed seal and its sub-listings. A
+set (`encode_set`) holds a row per app, the identifier, the pin of the root its seal's chain ends
+in, the seal hash, and the command names of its unhidden `terminal` and `none` entries, refuses two
+rows of one identifier, and carries the `sequence` `APP_SET_SEQUENCE`, 1
+([docs/signing.md](../docs/signing.md) § Seals and Sets says who raises it). The pack signs each set
+with the configuration role under its install path, and writes its sub-listings beside it as
+`<set>.0` onwards. The pack rewrites each store whole, so it holds exactly the directories of its
+set's rows.
+
+The image set, `/system/config/apps.set`, and the image store, `/system/apps/`, hold no app, since
+no program of the image is one yet. The test sets (`src/apps/test_sets.rs`) are written when the
+sysroot installs `/system/tests/fixtures/programs/spawn-target`, whose body is each test app's
+program, and only at install paths whose install row carries the test role (`src/layers.rs`), so
+no image without the test features holds them ([docs/testing.md](../docs/testing.md) § Harnesses in
+sessions, § Sysroot layout):
+
+| Set | Store | Layer | Apps |
+|---|---|---|---|
+| `/system/tests/apps/fixtures.set` | `/system/tests/apps/fixtures/` | services | The fixture apps svctest's procmgr phases launch: an app that reports its identity, an interpreter app and an app whose entry it interprets, an app with a hidden entry, an app with a second program-role file; then the refusal fixtures, below |
+| `/system/tests/apps/composition.set` | `/system/tests/apps/composition/` | services | An app exporting a command name the fixtures set's identity app exports, and a row naming that app's identifier and seal under another root pin |
+| `/system/tests/apps/programs/usertest.set` | `/system/tests/apps/programs/usertest/` | programs | The app marked `library`, with a data file of one block and one over it, and one app for each ask and declaration usertest's launches exercise |
+
+The svctest fixtures crate holds the catalogue the boot and the image check share
+(`svctest_fixtures::apps`): the sets' paths, the fixture apps' identifiers and entries, and
+`APP_FIXTURES`, each refusal fixture's identifier with the defect it shows. The pack writes each
+refusal fixture into the fixtures set and its store by a test-only path past the packer's own
+refusals: a seal signed below the floor (which loads); a seal with a changed file, a missing file,
+a file whose length differs from its line, a sub-listing whose hash differs from its reference, and
+a line in a role other than program or data; set rows with the wrong root pin, identifier or seal
+hash; an interpreted entry whose interpreter the set does not name, and one naming an entry not
+marked `interpreter`; and the prefix fixtures, a seal whose identifier, and one one of whose groups,
+lies outside its chain's prefix, and a seal whose key's certificate carries a prefix that does not
+lie under its intermediate's. The prefix fixtures, and their control, `test.seraph.prefixed.ok`, a
+seal inside the prefix, are signed with the fixture keys of the signing identity (§ Signing); a pack
+under an identity without them prints that it writes the fixtures set without them.
 
 ---
 
@@ -733,6 +796,21 @@ image's release, apart from the release fixtures `svctest_fixtures::RELEASE_FIXT
 which must be refused exactly as listed. The build derives those from the installed `spawn-target`,
 changing the fields of its release-note records and no other byte. It fails naming every binary
 judged otherwise, with its judgement.
+
+It then reads the stores and sets on the root partition (`src/apps/check.rs`): the image set and the
+image store in every image that holds the services layer (the ktest image holds none of it), and
+each test set the image's kind holds, when the image installs `spawn-target` or holds the set; a
+test set in an image whose kind does not hold it fails the check. Each set must parse, its
+sub-listings open under its references, and each row's directory, named by its seal hash, agree with
+its seal: the seal parses, its body's SHA-512 is the row's seal hash and its identifier the row's,
+every sub-listing opens, every file a line names is present with the line's length, SHA-512 and hash
+tree root, and the directory holds no file its seal does not name. A store may hold no directory no
+row names. In the fixtures set, a refusal fixture of `svctest_fixtures::apps::APP_FIXTURES` must
+show exactly the faults its defect gives (the changed, missing, length, sub-listing, line-role,
+seal-hash and identifier fixtures one each, the others, which a later reader refuses on the set or
+the chain, none), and every fixture must have its row: the prefix fixtures and their control only
+when the signing identity holds the fixture keys, as a generated one always does (§ Apps and sets).
+It fails naming every set, row and file judged otherwise.
 
 It then makes the check every pack makes of the ESP it composes (`src/esp.rs`), of the image this
 time ([docs/boot-media.md](../docs/boot-media.md) § The ESP): the bootloader at both of its paths
@@ -1932,6 +2010,22 @@ cargo xtask trust-request --clear
 | `--sign` | `false` | Sign the request with the build's signing identity in the enrolment role |
 | `--out FILE` | none | Write the request to `FILE` instead of staging it |
 | `--clear` | `false` | Remove the staged request; takes no other option |
+
+### `cargo xtask hash-tree`
+
+Prints the values the line of an app's seal carries for a file, as the packer computes them
+([docs/signing.md](../docs/signing.md) § Seals and Sets): its length, its SHA-512 and its hash
+tree's root, each on a line of its own after its name, the length in decimal and the two digests in
+hex. A seal's line carries the root only for a data file over one block, 4,096 bytes; for a shorter
+file the command prints the root with a note that a line carries none. It refuses an empty file,
+which has no tree. The tree is not written to a file: a reader computes it from the file and the
+root the line holds.
+
+```
+cargo xtask hash-tree <file>
+```
+
+---
 
 ### `cargo xtask crypto-vectors`
 

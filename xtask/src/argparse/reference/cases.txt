@@ -27285,3 +27285,28 @@ error: the following required arguments were not provided:
 
 ["build","--grant","W1","--wait-host","30"]
 ok build wait_host=["30"] grant=["W1"]
+
+["hash-tree","f"]
+ok-all hash-tree file=["f"]
+
+["hash-tree"]
+MissingRequiredArgument
+error: the following required arguments were not provided:
+  <FILE>
+
+["hash-tree","-h"]
+help xtask hash-tree -h
+
+["hash-tree","--help"]
+help xtask hash-tree -h
+
+["hash-tree","a","b"]
+UnknownArgument
+error: unexpected argument 'b' found
+
+["hash-tree","--bogus","f"]
+UnknownArgument
+error: unexpected argument '--bogus' found
+
+["help","hash-tree"]
+help xtask hash-tree -h

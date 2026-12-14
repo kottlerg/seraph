@@ -281,17 +281,17 @@ mod tests
 
     /// The parser's rule for the role field: every set of roles is accepted
     /// but an empty one, one with bit 0 or a bit no role has, and one holding
-    /// kernel, init or enrolment beside another role.
+    /// kernel, init, enrolment or app beside another role.
     #[test]
     fn accepts_exactly_the_signable_role_sets()
     {
         let accepted = (0..=0x7fffu32)
             .filter(|bits| RoleSet::from_signed(*bits).is_some())
             .count();
-        // The 1,023 nonempty sets of the ten roles from boot module to
-        // configuration and from app to boot-configuration, and kernel, init
-        // and enrolment alone.
-        assert_eq!(accepted, 1023 + 3);
+        // The 511 nonempty sets of the nine roles from boot module to
+        // configuration and from machine-configuration to
+        // boot-configuration, and kernel, init, enrolment and app alone.
+        assert_eq!(accepted, 511 + 4);
         for bit in 14..32
         {
             let service = RoleSet::of(&[Role::Service]).bits();

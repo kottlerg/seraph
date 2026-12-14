@@ -36,6 +36,9 @@ pub struct Verified<'a, 's>
     pub attrs: Attributes<'a>,
     /// The anchor the record chained to.
     pub anchor: Anchor<'s>,
+    /// The certificates of the record that passed, whose prefixes an app's
+    /// seal is checked under ([`crate::app::admit`]).
+    pub chain: Chain<'a>,
 }
 
 /// Why the verifier refused an object.
@@ -166,6 +169,7 @@ pub fn verify_cached<'a, 's>(
                     body,
                     attrs: record.attrs,
                     anchor,
+                    chain: record.certificates,
                 });
             }
             Err(Miss::Failed(failure)) =>
@@ -1231,7 +1235,7 @@ mod tests
             assert_eq!(run(&floor_4, &[spec], &expect), Ok(()), "{roles:?}");
         }
         for roles in [
-            &[Role::Service, Role::App][..],
+            &[Role::Service, Role::MachineConfiguration][..],
             &[Role::Configuration, Role::BootConfiguration],
             &[Role::Data, Role::OwnerTrust],
         ]

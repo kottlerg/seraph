@@ -39,6 +39,7 @@
 
 #![no_std]
 
+pub mod app;
 pub mod attrs;
 pub mod cert;
 pub mod composite;
@@ -294,7 +295,7 @@ impl RoleSet
 
     /// The set a signed `roles` field encodes; `None` unless it obeys
     /// docs/signing.md § Signed Attributes: no bit outside the roles', at
-    /// least one role, and kernel, init or enrolment only alone.
+    /// least one role, and kernel, init, enrolment or app only alone.
     #[must_use]
     pub const fn from_signed(bits: u32) -> Option<Self>
     {
@@ -303,12 +304,13 @@ impl RoleSet
     }
 
     /// Whether the set may be a record's `roles`: no bit outside the
-    /// roles', not empty, and a set holding kernel, init or enrolment holds
-    /// no other role.
+    /// roles', not empty, and a set holding kernel, init, enrolment or app
+    /// holds no other role, since its name is a slot name or an identifier,
+    /// which names no other role's object.
     #[must_use]
     pub const fn is_signable(self) -> bool
     {
-        let slot = Self::of(&[Role::Kernel, Role::Init, Role::Enrolment]).0;
+        let slot = Self::of(&[Role::Kernel, Role::Init, Role::Enrolment, Role::App]).0;
         self.0 & !Self::ALL.0 == 0
             && self.0 != 0
             && (self.0 & slot == 0 || self.0.is_power_of_two())
@@ -449,6 +451,9 @@ pub enum EncodeError
     /// An index would not parse under the names it was encoded for (`index::Index::parse_as`), a
     /// directory's or the bundle's.
     Index,
+    /// A seal, a set or one of their sub-listings would not parse
+    /// ([`app`]).
+    App,
 }
 
 /// Why a signed object, a record, its attributes or its certificate do not

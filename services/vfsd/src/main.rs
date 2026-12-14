@@ -33,9 +33,11 @@ mod worker;
 mod worker_pool;
 
 use std::os::seraph::startup_info;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use ipc::serve::{Reply, next_request};
+use ipc::vfsd_labels::SessionId;
 use ipc::{IpcMessage, blk_labels, ns_labels};
 use namespace_protocol::{GateError, NsError, gate, relay_rights_word};
 use root_backend::{Mount, VfsdRootBackend};
@@ -825,7 +827,7 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
         // filesystem, captured at install time. This preserves the
         // namespace-model invariant that root-fs entries remain
         // reachable unless explicitly shadowed by a registered mount.
-        if try_forward_lookup_fallthrough(rt, &recv, ipc_buf, &mut reply)
+        if try_forward_lookup_fallthrough(rt, None, &recv, ipc_buf, &mut reply)
         {
             continue;
         }
@@ -882,8 +884,16 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
 /// slot of vfsd's `CSpace` taken per lookup. A call that has not returned
 /// within [`FALLTHROUGH_TIMEOUT_MS`] is answered `NsError::IoError`; any other
 /// failed call goes to normal dispatch, which answers `NotFound`.
+///
+/// A request on a session's endpoint (`session`) is relayed on the session's
+/// own endpoint to the root driver, through a cap carrying the fall-through
+/// cap's badge (`sessions::fallthrough_cap`), so the cap the driver answers
+/// with dies at the session's end; when that endpoint is not there, the
+/// request is answered `NsError::OutOfResources` at a bound and
+/// `NsError::IoError` otherwise.
 fn try_forward_lookup_fallthrough(
     rt: &'static VfsdRuntime,
+    session: Option<SessionId>,
     recv: &IpcMessage,
     ipc_buf: *mut u64,
     reply: &mut Reply,
@@ -961,7 +971,27 @@ fn try_forward_lookup_fallthrough(
         .bytes(1, path)
         .build();
 
-    let Some(answer) = fallthrough_call(fallthrough, &forward, ipc_buf)
+    // A session's lookup goes on its own endpoint to the root driver, so the
+    // cap the driver answers with is the session's.
+    let target = match session
+    {
+        None => fallthrough,
+        Some(id) => match sessions::fallthrough_cap(rt, id, fallthrough, ipc_buf)
+        {
+            Ok(cap) => cap,
+            Err(error) =>
+            {
+                reply.set(IpcMessage::new(error.as_label()));
+                return true;
+            }
+        },
+    };
+    let answer = fallthrough_call(target, &forward, ipc_buf);
+    if target != fallthrough
+    {
+        let _ = syscall::cap_delete(target);
+    }
+    let Some(answer) = answer
     else
     {
         return false;
@@ -2000,7 +2030,7 @@ fn do_unmount(rt: &VfsdRuntime, ipc_buf: *mut u64, path: &[u8], force: Force) ->
         }
     }
 
-    teardown_mount(&mount, ipc_buf);
+    teardown_mount(rt, &mount, ipc_buf);
     finish_unmount(rt, idx, ipc_buf);
     std::os::seraph::log!("UNMOUNT: done");
     IpcMessage::new(ipc::vfsd_errors::SUCCESS)
@@ -2020,7 +2050,7 @@ fn force_unmount(rt: &VfsdRuntime, idx: u32, mount: &Mount, ipc_buf: *mut u64)
     {
         std::os::seraph::log!(warn: "forced unmount: the driver did not unmount");
     }
-    teardown_mount(mount, ipc_buf);
+    teardown_mount(rt, mount, ipc_buf);
     finish_unmount(rt, idx, ipc_buf);
     std::os::seraph::log!("forced unmount: done");
 }
@@ -2105,13 +2135,15 @@ fn driver_unmount(endpoint: u64, force: Force, ipc_buf: *mut u64) -> DriverUnmou
 /// partition grant ([`release_partition`]), so it reaches the disk no more,
 /// its block regions included; revoke its service
 /// endpoint ([`driver::teardown_driver`]), which invalidates every cap a
-/// client holds on the mount; wait, bounded, for its death to post; then
+/// client holds on the mount, and then end every session's endpoint to it
+/// ([`sessions::instance_gone`]); wait, bounded, for its death to post; then
 /// destroy its process ([`destroy_driver`]), which a driver that did not
 /// exit needs and one that did takes as a no-op.
-fn teardown_mount(mount: &Mount, ipc_buf: *mut u64)
+fn teardown_mount(rt: &VfsdRuntime, mount: &Mount, ipc_buf: *mut u64)
 {
     release_partition(mount.partition, ipc_buf);
     driver::teardown_driver(mount.endpoint);
+    sessions::instance_gone(rt, mount.instance);
     match syscall::event_recv_timeout(mount.death_queue, DRIVER_DEATH_TIMEOUT_MS)
     {
         Ok(reason) => std::os::seraph::log!(debug: "unmount: driver exited: reason={reason:#x}"),
@@ -2126,13 +2158,14 @@ fn teardown_mount(mount: &Mount, ipc_buf: *mut u64)
 }
 
 /// Tear down the driver of a mount whose removal began after its death:
-/// cut off its partition grant and revoke its service endpoint, as
-/// [`teardown_mount`] does, and destroy what is left of its process; its
-/// death has posted, so nothing is waited for.
-fn teardown_dead_mount(mount: &Mount, ipc_buf: *mut u64)
+/// cut off its partition grant, revoke its service endpoint and end every
+/// session's endpoint to it, as [`teardown_mount`] does, and destroy what
+/// is left of its process; its death has posted, so nothing is waited for.
+fn teardown_dead_mount(rt: &VfsdRuntime, mount: &Mount, ipc_buf: *mut u64)
 {
     release_partition(mount.partition, ipc_buf);
     driver::teardown_driver(mount.endpoint);
+    sessions::instance_gone(rt, mount.instance);
     destroy_driver(mount, ipc_buf);
 }
 
@@ -2511,6 +2544,7 @@ fn do_mount_internal(
             disk: location.disk,
             first_lba: partition_lba,
             length_lba: partition_len,
+            instance: next_instance(),
         };
         // A concurrent MOUNT of the partition may have installed since the
         // check before the spawn: one driver serves a partition.
@@ -2714,6 +2748,14 @@ fn populate_fallthrough_caps(rt: &VfsdRuntime, ipc_buf: *mut u64, intermediates:
             );
         }
     }
+}
+
+/// The instance number of the next driver vfsd starts
+/// ([`Mount::instance`]): never zero, never reused.
+pub(crate) fn next_instance() -> u64
+{
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Walk `root_mount_cap` to `path` (a `/`-prefixed slash-separated

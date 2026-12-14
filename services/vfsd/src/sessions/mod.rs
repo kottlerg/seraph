@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// services/vfsd/src/sessions.rs
+// services/vfsd/src/sessions/mod.rs
 
 //! The session minter's sessions (`services/vfsd/docs/vfs-ipc-interface.md`
 //! § Session minter; `services/vfsd/docs/namespace-composition.md` § Session
@@ -46,7 +46,8 @@ use namespace_protocol::{
     NamespaceBackend, NamespaceRights, NodeId, NsError, forward_rights_word, gate,
     relay_rights_word,
 };
-use root_backend::{SessionRoot, SessionTree, VfsdRootBackend};
+use root_backend::{SessionRoot, SessionTree, VfsdRootBackend, WalkStart};
+use session::drivers::Drivers;
 use session::{
     Anchor, Anchors, MAX_SESSIONS, MAX_SETS, Owners, PAGE_BYTES, SESSIONS_PER_SET, Serving, Table,
     Watches, anchor_index, anchor_node, set_of,
@@ -54,6 +55,11 @@ use session::{
 use syscall_abi::{MAP_WRITABLE, PAGE_SIZE, SyscallError};
 
 use crate::{FALLTHROUGH_TIMEOUT_MS, OWNERS_PATH, VfsdRuntime};
+
+mod drivers;
+
+pub(crate) use drivers::instance_gone;
+use drivers::{Driver, Endpoint, Run, Unreached};
 
 /// One open session: the caps its minter handed vfsd, and the record page
 /// charged to its node.
@@ -82,6 +88,8 @@ struct State
     /// The session each receive thread serves, and what one closed meanwhile
     /// held.
     serving: Serving<(Open, [u64; MAX_ANCHORS])>,
+    /// Each open session's endpoints to the drivers it reaches, and its run.
+    drivers: Drivers<Endpoint, Run>,
 }
 
 /// vfsd's session state ([`VfsdRuntime::sessions`]).
@@ -90,6 +98,10 @@ pub struct Sessions
     state: Mutex<State>,
     /// Each session wait set's cap, zero until its first session opens.
     sets: Mutex<[u64; MAX_SETS]>,
+    /// Held while a session's endpoint to a driver is made
+    /// (`drivers::reach`), so one is made at a time; taken inside neither
+    /// `state` nor `VfsdRuntime::root_backend`.
+    making: Mutex<()>,
     /// First VA of the window that maps the record pages: slot `s`'s page
     /// lies at `window + s * PAGE_SIZE`. Reserved for the process's life.
     window: u64,
@@ -107,6 +119,7 @@ impl Sessions
     {
         let table = Table::new()?;
         let serving = Serving::new()?;
+        let drivers = Drivers::new()?;
         let window = reserve_pages(MAX_SESSIONS as u64).ok()?.va_start();
         Some(Self {
             state: Mutex::new(State {
@@ -114,8 +127,10 @@ impl Sessions
                 watches: Watches::default(),
                 owners: Owners::default(),
                 serving,
+                drivers,
             }),
             sets: Mutex::new([0; MAX_SETS]),
+            making: Mutex::new(()),
             window,
             aspace,
             owners_node,
@@ -361,7 +376,12 @@ fn open(
     {
         Some(Ok(id)) =>
         {
+            // A row no end freed is ended here, so the session finds none
+            // of it; an end always frees its row, so none is.
+            let mut left = Vec::new();
+            let run = state.drivers.start(id, |endpoint| left.push(endpoint));
             drop(state);
+            drivers::end(&left, run, &mut Vec::new(), ipc_buf);
             Ok(IpcMessage::builder(vfsd_errors::SUCCESS)
                 .word(0, id.word())
                 .build())
@@ -413,6 +433,14 @@ fn session_set(rt: &'static VfsdRuntime, set: usize) -> Option<u64>
     Some(cap)
 }
 
+/// What a closed session held on the drivers' side: its endpoints to them
+/// and its run, to end now ([`drivers::end`]).
+struct Ended
+{
+    endpoints: Vec<Endpoint>,
+    run: Option<Run>,
+}
+
 /// What [`close`] leaves its caller.
 enum Closed
 {
@@ -424,32 +452,36 @@ enum Closed
 }
 
 /// Take session `id` of `minter` out of the table under the held `state`:
-/// its record and its anchors' held caps, its page unmapped. `None` when
-/// `id` names no open session of `minter`.
+/// its record and its anchors' held caps, its page unmapped, and its
+/// endpoints to drivers and its run. `None` when `id` names no open session
+/// of `minter`.
 fn take(
     sessions: &Sessions,
     state: &mut State,
     minter: Minter,
     id: SessionId,
-) -> Option<(Open, [u64; MAX_ANCHORS])>
+) -> Option<(Open, [u64; MAX_ANCHORS], Ended)>
 {
     state.table.get(minter, id)?;
     let caps = sessions.anchors(state, id.slot).clear();
     let record = state.table.close(minter, id)?;
     sessions.unmap_page(id.slot);
-    Some((record, caps))
+    let mut endpoints = Vec::new();
+    let run = state.drivers.end(id, |endpoint| endpoints.push(endpoint));
+    Some((record, caps, Ended { endpoints, run }))
 }
 
 /// End session `id` of `minter`, a member of its wait set, as every session
-/// the table finds is: out of the table, its receive side out of the set. `None` when `id` names no open
-/// session of `minter`.
+/// the table finds is: out of the table, its receive side out of the set.
+/// Returns what it held on the drivers' side, to end now, beside the record.
+/// `None` when `id` names no open session of `minter`.
 ///
 /// The receive side leaves the set under the lock, before the set's receive
 /// thread can be handed the record, and so before any delete of it: the set
 /// holds a reference on the endpoint, which a member keeps alive, so a
 /// receive side deleted while a member would keep the endpoint and its
 /// queued callers, and its place in the set, until the set drops it.
-fn close(rt: &VfsdRuntime, minter: Minter, id: SessionId) -> Option<Closed>
+fn close(rt: &VfsdRuntime, minter: Minter, id: SessionId) -> Option<(Closed, Ended)>
 {
     let sessions = &rt.sessions;
     let set = sessions
@@ -460,18 +492,19 @@ fn close(rt: &VfsdRuntime, minter: Minter, id: SessionId) -> Option<Closed>
         .copied()
         .unwrap_or(0);
     let mut state = sessions.lock();
-    let (record, caps) = take(sessions, &mut state, minter, id)?;
+    let (record, caps, ended) = take(sessions, &mut state, minter, id)?;
     if set == 0 || syscall::wait_set_remove(set, record.receive).is_err()
     {
         std::os::seraph::log!(warn: "session: a receive side was not in its wait set");
     }
     let held = state.serving.close(id, (record, caps));
     drop(state);
-    Some(match held
+    let closed = match held
     {
         Some((record, caps)) => Closed::Now(record, caps),
         None => Closed::Served,
-    })
+    };
+    Some((closed, ended))
 }
 
 /// Drop what a closed session held: its caps and anchors' held caps deleted,
@@ -494,17 +527,22 @@ fn end(
     ipc_buf: *mut u64,
 ) -> Result<IpcMessage, u64>
 {
-    if let Closed::Now(record, caps) = close(rt, minter, id).ok_or(vfsd_errors::NO_SESSION)?
+    let (closed, ended) = close(rt, minter, id).ok_or(vfsd_errors::NO_SESSION)?;
+    drivers::end(&ended.endpoints, ended.run, &mut Vec::new(), ipc_buf);
+    if let Closed::Now(record, caps) = closed
     {
         drop_session(&record, caps, ipc_buf);
     }
     Ok(IpcMessage::new(vfsd_errors::SUCCESS))
 }
 
-/// [`vfsd_labels::RESET_SESSIONS`].
+/// [`vfsd_labels::RESET_SESSIONS`]. A driver a call of the reset failed
+/// to is called no more in it, so the reset's calls take at most one bound
+/// per driver instance.
 fn reset(rt: &VfsdRuntime, minter: Minter, ipc_buf: *mut u64) -> IpcMessage
 {
     let mut ended = 0u64;
+    let mut failed = Vec::new();
     loop
     {
         let next = rt.sessions.lock().table.first_of(minter);
@@ -513,8 +551,9 @@ fn reset(rt: &VfsdRuntime, minter: Minter, ipc_buf: *mut u64) -> IpcMessage
         {
             break;
         };
-        if let Some(closed) = close(rt, minter, id)
+        if let Some((closed, held)) = close(rt, minter, id)
         {
+            drivers::end(&held.endpoints, held.run, &mut failed, ipc_buf);
             if let Closed::Now(record, caps) = closed
             {
                 drop_session(&record, caps, ipc_buf);
@@ -616,7 +655,11 @@ fn path_root(
         SessionRoot::Sealed => Err(vfsd_errors::UNAUTHORIZED),
         SessionRoot::Local(node) => mint_root(rt, minter, id, u64::from(node), rights),
         SessionRoot::Anchor => anchored_root(rt, minter, id, rights, path, ipc_buf, |rt, buf| {
-            anchor_cap(rt, path.as_bytes(), rights, buf).ok_or(vfsd_errors::NOT_FOUND)
+            anchor_cap(rt, id, path.as_bytes(), rights, buf).map_err(|why| match why
+            {
+                Some(Unreached::Limit) => vfsd_errors::TABLE_FULL,
+                Some(Unreached::Failed) | None => vfsd_errors::NOT_FOUND,
+            })
         }),
     }
 }
@@ -678,21 +721,144 @@ fn anchored_root(
     mint_root(rt, minter, id, anchor_node(index), rights)
 }
 
-/// A driver cap on the directory at `path` of vfsd's tree at exactly
-/// `rights`: walked with vfsd's own system-root cap, one component at a
-/// time, then narrowed by an `NS_FORWARD` with no path. `None` when the
-/// walk or the narrowing fails.
+/// A driver cap of session `id` on the directory at `path` of vfsd's tree
+/// at exactly `rights`: entered ([`enter`]), then narrowed by an
+/// `NS_FORWARD` with no path.
+///
+/// # Errors
+///
+/// `Some` when the session's endpoint to the driver is not there, `None`
+/// when the walk or the narrowing fails.
 fn anchor_cap(
     rt: &VfsdRuntime,
+    id: SessionId,
     path: &[u8],
     rights: NamespaceRights,
     ipc_buf: *mut u64,
-) -> Option<u64>
+) -> Result<u64, Option<Unreached>>
 {
-    let full = crate::walk_root_mount_path(rt.system_root_cap, path, ipc_buf)?;
+    let full = enter(rt, id, path, ipc_buf)?;
     let narrowed = narrow(full, rights, ipc_buf);
     let _ = syscall::cap_delete(full);
-    narrowed
+    narrowed.ok_or(None)
+}
+
+/// A full-rights driver cap of session `id` on the directory at `path` of
+/// vfsd's tree: the filesystem entered where the tree says
+/// (`VfsdRootBackend::walk_start`), at a mount's root or at the root
+/// filesystem's directory a node falls through to, minted on the session's
+/// endpoint to that driver, then the rest of the path walked one component
+/// at a time on the caps the driver mints, each bounded. Every cap of the
+/// walk is the driver's mint on that endpoint, so the session's end ends it.
+///
+/// # Errors
+///
+/// `Some` when the session's endpoint to the driver is not there, `None`
+/// when the tree has no filesystem at `path` or the walk fails.
+fn enter(
+    rt: &VfsdRuntime,
+    id: SessionId,
+    path: &[u8],
+    ipc_buf: *mut u64,
+) -> Result<u64, Option<Unreached>>
+{
+    let (start, consumed, fallthrough) = {
+        let backend = rt
+            .root_backend
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (start, consumed) = backend.walk_start(path).ok_or(None)?;
+        let (node, fallthrough) = match start
+        {
+            WalkStart::Mount(idx) => (idx, None),
+            WalkStart::Fallthrough(idx) => (0, Some(backend.fallthrough_of(idx))),
+        };
+        let mount = backend.mounted(node).ok_or(None)?;
+        drop(backend);
+        ((mount, consumed), consumed, fallthrough)
+    };
+    let (mount, _) = start;
+    // Read after the lock is let go: a cap a teardown deleted meanwhile names
+    // nothing, and its use fails.
+    let badge = match fallthrough
+    {
+        None => namespace_protocol::pack(NodeId::ROOT, NamespaceRights::ALL),
+        Some(cap) => syscall::endpoint_badge(mount.endpoint, cap).map_err(|_| None)?,
+    };
+    let driver = Driver::of(&mount).ok_or(None)?;
+    let start = driver_cap(rt, id, driver, badge, ipc_buf).map_err(Some)?;
+    let mut rest = Vec::new();
+    for component in path
+        .split(|&b| b == b'/')
+        .filter(|c| !c.is_empty())
+        .skip(consumed)
+    {
+        rest.push(b'/');
+        rest.extend_from_slice(component);
+    }
+    if rest.is_empty()
+    {
+        return Ok(start);
+    }
+    let end = crate::walk_root_mount_path(start, &rest, ipc_buf);
+    let _ = syscall::cap_delete(start);
+    end.ok_or(None)
+}
+
+/// A SEND of session `id` on its endpoint to `driver`, carrying `badge`;
+/// the endpoint made first when the session holds none.
+fn driver_cap(
+    rt: &VfsdRuntime,
+    id: SessionId,
+    driver: Driver,
+    badge: u64,
+    ipc_buf: *mut u64,
+) -> Result<u64, Unreached>
+{
+    let instance = driver.instance();
+    drivers::reach(rt, id, driver, ipc_buf)?;
+    drivers::mint(rt, id, instance, badge).ok_or(Unreached::Failed)
+}
+
+/// A SEND of session `id` on its endpoint to the root filesystem's driver
+/// carrying the badge of `fallthrough`, a fall-through cap of vfsd's tree:
+/// what a lookup relayed to the root filesystem for the session goes on, so
+/// the cap the driver answers with is the session's.
+///
+/// # Errors
+///
+/// The `NsError` to answer: `OutOfResources` at a bound, `IoError`
+/// otherwise.
+pub(crate) fn fallthrough_cap(
+    rt: &VfsdRuntime,
+    id: SessionId,
+    fallthrough: u64,
+    ipc_buf: *mut u64,
+) -> Result<u64, NsError>
+{
+    let root = rt
+        .root_backend
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .mounted(0)
+        .ok_or(NsError::IoError)?;
+    // Read after the lock is let go: a cap a teardown deleted meanwhile names
+    // nothing, and its use fails.
+    let badge =
+        syscall::endpoint_badge(root.endpoint, fallthrough).map_err(|_| NsError::IoError)?;
+    let driver = Driver::of(&root).ok_or(NsError::IoError)?;
+    driver_cap(rt, id, driver, badge, ipc_buf).map_err(ns_error)
+}
+
+/// The `NsError` a walk answers when the session's endpoint to a driver is
+/// not there.
+const fn ns_error(unreached: Unreached) -> NsError
+{
+    match unreached
+    {
+        Unreached::Limit => NsError::OutOfResources,
+        Unreached::Failed => NsError::IoError,
+    }
 }
 
 /// The cap of the node `cap` addresses, at `rights` within its own.
@@ -743,22 +909,28 @@ fn owner_root(
     tail.copy_from_slice(&hex);
     let path = RootPath::new(&bytes).ok_or(vfsd_errors::INVALID_ARGUMENT)?;
     anchored_root(rt, minter, id, rights, &path, ipc_buf, |rt, buf| {
-        owner_directory(rt, &hex, rights, buf)
+        owner_directory(rt, id, &hex, rights, buf)
     })
 }
 
 /// The owner directory named `hex` below `/data/owners`, made with
 /// `files/` and `settings/` when absent and given either it lacks, as a
-/// driver cap at `rights`.
+/// driver cap of session `id` at `rights`, walked on the session's
+/// endpoint to the owners' driver ([`enter`]).
 fn owner_directory(
     rt: &VfsdRuntime,
+    id: SessionId,
     hex: &[u8],
     rights: NamespaceRights,
     ipc_buf: *mut u64,
 ) -> Result<u64, u64>
 {
-    let owners = crate::walk_root_mount_path(rt.system_root_cap, OWNERS_PATH, ipc_buf)
-        .ok_or(vfsd_errors::NO_MOUNT)?;
+    let owners = enter(rt, id, OWNERS_PATH, ipc_buf).map_err(|why| match why
+    {
+        Some(Unreached::Limit) => vfsd_errors::TABLE_FULL,
+        Some(Unreached::Failed) => vfsd_errors::IO_ERROR,
+        None => vfsd_errors::NO_MOUNT,
+    })?;
     let dir = directory_in(owners, hex, ipc_buf);
     let _ = syscall::cap_delete(owners);
     let dir = dir?;
@@ -873,20 +1045,28 @@ fn unwatch(rt: &VfsdRuntime, minter: Minter, id: u64) -> Result<IpcMessage, u64>
 // ── Record pages ───────────────────────────────────────────────────────────
 
 /// One page from memmgr charged to the node of `handle`, a session's
-/// charge-only handle: its Memory cap and region id. `OUT_OF_MEMORY` when
-/// memmgr gives none or vfsd's `CSpace` has no slot for the handle's copy,
-/// `IO_ERROR` when the call fails or the reply carries no usable page.
+/// charge-only handle ([`request_pages`]).
+fn request_page(handle: u64, ipc_buf: *mut u64) -> Result<(u64, u64), u64>
+{
+    request_pages(handle, 1, ipc_buf)
+}
+
+/// A run of `pages` contiguous pages from memmgr charged to the node of
+/// `handle`, a session's charge-only handle: its Memory cap, which carries
+/// `RETYPE`, and region id. `OUT_OF_MEMORY` when memmgr gives none or
+/// vfsd's `CSpace` has no slot for the handle's copy, `IO_ERROR` when the
+/// call fails or the reply carries no usable run.
 ///
 /// The same request as a filesystem driver's session page
 /// (`services/fs/session/src/charged.rs`, `request_page`).
-fn request_page(handle: u64, ipc_buf: *mut u64) -> Result<(u64, u64), u64>
+fn request_pages(handle: u64, pages: u64, ipc_buf: *mut u64) -> Result<(u64, u64), u64>
 {
     let info = startup_info();
     let copy = syscall::cap_copy(handle, info.self_cspace, syscall::RIGHTS_EP_SEND)
         .map_err(|_| vfsd_errors::OUT_OF_MEMORY)?;
     let flags = memmgr_labels::REQUIRE_CONTIGUOUS | memmgr_labels::REQUEST_CHARGE_NODE;
     let msg = IpcMessage::builder(memmgr_labels::REQUEST_MEMORY_CAPS)
-        .word(0, 1 | (u64::from(flags) << 32))
+        .word(0, pages | (u64::from(flags) << 32))
         .cap(copy)
         .build();
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
@@ -913,7 +1093,7 @@ fn request_page(handle: u64, ipc_buf: *mut u64) -> Result<(u64, u64), u64>
     let cap = reply.caps().first().copied();
     let region = match ipc::memmgr_grant_layout(&reply)
     {
-        Some((&[1], &[id])) => id,
+        Some((&[got], &[id])) if got == pages => id,
         _ => 0,
     };
     match (cap, region)
@@ -1050,16 +1230,65 @@ fn serve_session(
     // No request on a synthetic node takes a cap (as on vfsd's namespace
     // endpoint, `crate::namespace_loop`).
     delete_caps(recv.caps());
-    if crate::try_forward_lookup_fallthrough(rt, recv, ipc_buf, reply)
+    if crate::try_forward_lookup_fallthrough(rt, Some(id), recv, ipc_buf, reply)
         || crate::try_forward_readdir_fallthrough(rt, recv, ipc_buf, reply)
     {
         return;
     }
-    let mut backend = rt
-        .root_backend
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    namespace_protocol::dispatch_request(&mut SessionTree(&mut backend), recv, mint, reply);
+    serve_tree(rt, id, mint, recv, ipc_buf, reply);
+}
+
+/// Serve a request on a synthetic node of session `id`'s endpoint from the
+/// tree as a session endpoint serves it ([`SessionTree`]). A lookup that
+/// crosses a mount mints on the session's endpoint to the mount's driver,
+/// read under `Sessions::state`, taken inside `root_backend`; when the
+/// session holds none, it is made and the request served once more.
+fn serve_tree(
+    rt: &'static VfsdRuntime,
+    id: SessionId,
+    mint: u64,
+    recv: &IpcMessage,
+    ipc_buf: *mut u64,
+    reply: &mut Reply,
+)
+{
+    for pass in 0..2
+    {
+        let wanted = {
+            let mut backend = rt
+                .root_backend
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let state = rt.sessions.lock();
+            let endpoint_to = |instance| state.drivers.live(id, instance).map(Endpoint::parent);
+            let mut tree = SessionTree::new(&mut backend, &endpoint_to);
+            namespace_protocol::dispatch_request(&mut tree, recv, mint, reply);
+            let wanted = tree.wanted();
+            drop(state);
+            let mount = wanted.and_then(|idx| backend.mounted(idx));
+            drop(backend);
+            mount
+        };
+        // No crossing without an endpoint: the reply stands. A driver whose
+        // SEND cannot be derived (torn down meanwhile) leaves it too.
+        let Some(driver) = wanted.and_then(|mount| Driver::of(&mount))
+        else
+        {
+            return;
+        };
+        // The second pass crossed a mount whose driver changed meanwhile: its
+        // `IoError` stands.
+        if pass == 1
+        {
+            driver.drop_unreached();
+            return;
+        }
+        if let Err(unreached) = drivers::reach(rt, id, driver, ipc_buf)
+        {
+            reply.set(IpcMessage::new(ns_error(unreached).as_label()));
+            return;
+        }
+    }
 }
 
 /// The backend of a node vfsd serves no entry of: an anchor's own
@@ -1330,7 +1559,7 @@ fn relay(
             break;
         }
         let rights = NamespaceRights::from_raw(anchor.rights);
-        let Some(fresh) = anchor_cap(rt, anchor.path.as_bytes(), rights, ipc_buf)
+        let Ok(fresh) = anchor_cap(rt, id, anchor.path.as_bytes(), rights, ipc_buf)
         else
         {
             return Err(Unanswered::Unsent);

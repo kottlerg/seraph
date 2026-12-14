@@ -54,6 +54,8 @@ pub fn now_ns() -> u64
 /// the block regions registered through it, and delete the partition cap);
 /// revoke and delete its service endpoint, which invalidates every cap
 /// derived from it, the caps clients hold through the mount among them;
+/// end every session's endpoint to it (`sessions::instance_gone`), so a
+/// session's next walk there makes a fresh one with the new driver;
 /// destroy what is left of its process; then start [`respawn`] on a thread
 /// of its own. A retire that fails for a reason other than the block
 /// driver's death, and a thread that cannot be started, abandon the restart
@@ -63,6 +65,7 @@ pub fn restart_mount(rt: &'static VfsdRuntime, idx: u32, dead: &Mount, ipc_buf: 
 {
     let cut = grant::release(&mut crate::PartitionIo(ipc_buf), dead.partition);
     driver::teardown_driver(dead.endpoint);
+    crate::sessions::instance_gone(rt, dead.instance);
     crate::destroy_driver(dead, ipc_buf);
     if cut.is_err()
     {
@@ -207,6 +210,7 @@ fn land(
         process: fatfs.process,
         death_queue: fatfs.death_queue,
         partition,
+        instance: crate::next_instance(),
         ..*dead
     };
     let landed = {

@@ -50,7 +50,7 @@ The struct MUST be `#[repr(C)]` with stable layout. The process MUST check
 The authoritative field list, with per-field doc comments and exact order, is
 [`src/lib.rs`](src/lib.rs) (`struct ProcessInfo`). This README summarises the
 field groups rather than mirroring every field, so the two cannot drift. As of
-`PROCESS_ABI_VERSION` 26 the groups are (every `*_cap` field a `u64` capability
+`PROCESS_ABI_VERSION` 27 the groups are (every `*_cap` field a `u64` capability
 handle):
 
 - **Process identity** — `version`, `self_thread_cap`, `self_aspace_cap`,
@@ -60,7 +60,10 @@ handle):
   `std::os::seraph::thread::BuilderExt::spawn_at_priority` places one
   elsewhere in the band).
 - **IPC / bootstrap** — `ipc_buffer_vaddr` (creator-chosen per-process),
-  `creator_endpoint_cap`.
+  `creator_endpoint_cap`, and `creator_rounds` (v27), the protocol the creator serves on it:
+  `CREATOR_ROUNDS_OWN`, the program's own rounds, or `CREATOR_ROUNDS_NAMED`, named rounds the
+  runtime takes before `main` ([runtime/ruststd/README.md](../../runtime/ruststd/README.md)
+  § Bootstrap caps).
 - **Universal service endpoints** — `procmgr_endpoint_cap`, `memmgr_endpoint_cap`,
   `service_registry_cap` (the single system-wide service-discovery handle).
 - **Stdio rings** — `stdin_memory_cap`, `stdout_memory_cap`, `stderr_memory_cap`

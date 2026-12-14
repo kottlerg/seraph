@@ -40,7 +40,7 @@ shared/ipc/
 ├── fuzz/ipc/seeds/          # Checked-in inputs of the fuzz target ipc
 └── src/
     ├── lib.rs                  # IpcMessage, call/recv/reply wrappers, version constants, modules
-    ├── bootstrap.rs            # Creator-to-child bootstrap rounds; multi-round slot codec
+    ├── bootstrap.rs            # Creator-to-child bootstrap rounds; slot and named-round codecs
     ├── log_control.rs          # Wire format of logd's SINK_LIST and SINK_SET labels
     ├── log_query.rs            # Wire format of logd's QUERY_SLOTS and QUERY_HISTORY labels
     ├── log_record.rs           # Log record codec: RecordWriter, Record, key alphabet
@@ -132,9 +132,9 @@ rows that contradict one another or claim a shared label. The gate returns a `ga
 request, the only form in which a handler reads it, or a `gate::Refused` one whose capabilities it
 has deleted and whose `reply` the loop sends: `REQUEST_REFUSED` with the reason, or
 `FAULT_REPLY_KILL` for a fault message. A protocol whose labels a stop source serves takes its rows
-from `stop_labels::rows`. sessiond serves this way, a table for each of its two endpoints
-(`sessiond_labels::SERVICE_TABLE` and `sessiond_labels::STOP_TABLE`); the other servers move to the
-gate in [#1911](https://github.com/kottlerg/seraph/issues/1911) to
+from `stop_labels::rows`. sessiond serves this way, a table for each of its three endpoints
+(`sessiond_labels::SERVICE_TABLE`, `STOP_TABLE` and `BOOTSTRAP_TABLE`); the other servers move to
+the gate in [#1911](https://github.com/kottlerg/seraph/issues/1911) to
 [#1918](https://github.com/kottlerg/seraph/issues/1918).
 
 ---

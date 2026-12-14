@@ -806,6 +806,14 @@ pub extern "C" fn _start(info_ptr: u64) -> ! {
         let _ = register_main_stack_growth(info.stack_top_vaddr, info.stack_pages);
     }
 
+    // Take the creator's named rounds, so what it serves by name is found from
+    // `main`'s first line (`bootstrap_cap`). A creator of the program's own
+    // rounds (`CREATOR_ROUNDS_OWN`, any value but the named one) is left to
+    // the program.
+    if info.creator_rounds == process_abi::CREATOR_ROUNDS_NAMED && info.creator_endpoint_cap != 0 {
+        take_named_rounds(info.creator_endpoint_cap);
+    }
+
     unsafe extern "C" {
         fn main(argc: isize, argv: *const *const u8) -> i32;
     }
@@ -875,6 +883,9 @@ fn restore_entry(info: &process_abi::ProcessInfo, startup: StartupInfo) -> ! {
     // The path named the captured process's cwd cap, as at a fresh start.
     *CURRENT_DIR_PATH.lock().unwrap_or_else(crate::sync::PoisonError::into_inner) = None;
     crate::sys::random::reseed_hashmap_keys();
+    // The captured process's named caps are slots of its CSpace, and a
+    // restore takes no named rounds.
+    BOOTSTRAP_NAMES.lock().unwrap_or_else(crate::sync::PoisonError::into_inner).clear();
     // Take anew what a fresh `_start` takes after the heap bootstrap; the
     // heap itself is kept.
     if info.memmgr_endpoint_cap != 0 {
@@ -884,6 +895,57 @@ fn restore_entry(info: &process_abi::ProcessInfo, startup: StartupInfo) -> ! {
     // SAFETY: `restore_sp` is the resume record `quiesce` saved on this
     // stack, which the restore brought back with the frames above it.
     unsafe { checkpoint::__seraph_checkpoint_resume(info.restore_sp, checkpoint::RESUMED) }
+}
+
+// ── Bootstrap caps found by name ────────────────────────────────────────────
+
+/// The most capabilities the runtime keeps from its creator's named rounds;
+/// an entry past it, or under a name already kept, is deleted on arrival.
+const BOOTSTRAP_NAMES_MAX: usize = 32;
+
+/// The capabilities the creator's named rounds gave this process, each under
+/// its name (`ipc::bootstrap`, named rounds), taken by `_start` before
+/// `main` when `ProcessInfo.creator_rounds` is `CREATOR_ROUNDS_NAMED`.
+/// They are slots of this process's `CSpace`, so `restore_entry` clears it.
+// restore: rebound
+static BOOTSTRAP_NAMES: Mutex<::ipc::bootstrap::NameTable<BOOTSTRAP_NAMES_MAX>> =
+    Mutex::new(::ipc::bootstrap::NameTable::new());
+
+/// Drain the named rounds the creator serves on `creator` into
+/// [`BOOTSTRAP_NAMES`]. A failed drain keeps none of the round's caps, and
+/// is logged; `main` runs without them.
+fn take_named_rounds(creator: u64) {
+    let ipc_buf = current_ipc_buf();
+    if ipc_buf.is_null() {
+        return;
+    }
+    let mut names = BOOTSTRAP_NAMES.lock().unwrap_or_else(|p| p.into_inner());
+    // SAFETY: `_start` registered `ipc_buf` as this thread's IPC buffer and
+    // installed it as `current_ipc_buf`; no other thread runs yet.
+    let taken = unsafe { ::ipc::bootstrap::request_named(creator, ipc_buf, &mut names) };
+    drop(names);
+    if let Err(code) = taken {
+        // SAFETY: as above.
+        unsafe {
+            ::log::emit(
+                ipc_buf,
+                ::ipc::stream_labels::LEVEL_WARN,
+                format_args!("std::os::seraph: the creator's named rounds failed (code {code:#x})"),
+            )
+        };
+    }
+}
+
+/// The capability the creator gave this process under `name` in its named
+/// rounds, which `_start` takes before `main`
+/// (runtime/ruststd/README.md § Bootstrap caps). The capability stays the
+/// runtime's entry: a caller that deletes it, or moves it away, leaves the
+/// name naming an empty slot. `None` when no round named it, the process's
+/// creator serves no named rounds, or the rounds failed.
+#[must_use]
+#[stable(feature = "seraph_ext", since = "1.0.0")]
+pub fn bootstrap_cap(name: &str) -> Option<u64> {
+    BOOTSTRAP_NAMES.lock().unwrap_or_else(|p| p.into_inner()).get(name.as_bytes())
 }
 
 // Force the linker to keep `_start` in the final binary even when the std

@@ -9,5 +9,10 @@ name = "leader"
 path = "src/main.rs"
 test = false
 
+[dependencies]
+# `caps` reads the type of each capability it finds by name.
+syscall = { path = "../../../shared/syscall" }
+syscall-abi = { path = "../../../abi/syscall" }
+
 [lints]
 workspace = true

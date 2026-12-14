@@ -48,8 +48,9 @@
 //! and that a round trip runs the encoder of the same format.
 //!
 //! The syscall wrappers take their verdicts from pure decoders this property
-//! checks too: a child its creator's bootstrap round ([`round_holds`]) and
-//! the positional slots of a round or window ([`spread_holds`]), a creator a
+//! checks too: a child its creator's bootstrap round ([`round_holds`]), its
+//! named round ([`named_round_holds`]) and the positional slots of a round
+//! or window ([`spread_holds`]), a creator a
 //! child's request ([`request_refusal_holds`]), a driver devmgr's replies to
 //! its ready, class and DMA calls ([`devmgr_replies_hold`],
 //! [`dma_replies_hold`]), and a debugger procmgr's `MAKE_RESIDENT` and
@@ -72,7 +73,8 @@ use syscall_abi::{
 use crate::badge::{Badge, Kind, Rights};
 
 use crate::bootstrap::{
-    self, BootstrapRound, SlotAccumulator, request_refusal, round_of, spread_slots, unpack_slots,
+    self, BootstrapRound, NameTable, NamedWindow, SlotAccumulator, request_refusal, round_of,
+    spread_slots, unpack_named, unpack_slots,
 };
 use crate::devmgr_client::{
     ClassCallError, ClassWatch, ReadyError, class_call_cap, class_call_location, class_name_of,
@@ -297,7 +299,7 @@ fn messages_hold(words: &[u64], shape: u64)
     // The decoders of the syscall wrappers: a creator's bootstrap round and
     // a child's request, a round's positional slots, devmgr's call replies,
     // and procmgr's MAKE_RESIDENT and MAKE_PRIVATE replies.
-    round_holds(&msg);
+    bootstrap_rounds_hold(&msg, at(META_WORDS), shape, caps);
     request_refusal_holds(&msg, u64::from(byte(shape, 3)));
     spread_holds(caps, at(META_WORDS));
     devmgr_replies_hold(&msg);
@@ -2666,7 +2668,8 @@ pub(crate) fn client_gates_hold(opcode: u64, raw: u64, more: u16)
 }
 
 /// The request gate's checks on `msg`, badged `badge`: each table of
-/// sessiond's, its service endpoint's and its stop endpoint's, decides it as
+/// sessiond's, its service endpoint's, its stop endpoint's and its bootstrap
+/// endpoint's, decides it as
 /// [`request_gate_holds`] says, a badge holding `shape`'s bytes 6 and 7 as
 /// rights too admitted as one without them, and `shape`'s bytes 2 to 5 read as
 /// two rights sets intersect as [`rights_intersect_holds`] says.
@@ -2675,6 +2678,7 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
     let more = u16::from_le_bytes([byte(shape, 6), byte(shape, 7)]);
     request_gate_holds(&sessiond_labels::SERVICE_TABLE, msg, badge, more);
     request_gate_holds(&sessiond_labels::STOP_TABLE, msg, badge, more);
+    request_gate_holds(&sessiond_labels::BOOTSTRAP_TABLE, msg, badge, more);
     rights_intersect_holds(
         u16::from_le_bytes([byte(shape, 2), byte(shape, 3)]),
         u16::from_le_bytes([byte(shape, 4), byte(shape, 5)]),
@@ -3642,6 +3646,287 @@ pub(crate) fn request_refusal_holds(request: &IpcMessage, expected_badge: u64)
     );
 }
 
+/// [`unpack_named`] reads a named round as [`bootstrap::pack_named`] states
+/// its format: byte `i` of `data[0]` the length of name `i`, from 1 to
+/// [`bootstrap::NAME_MAX`] for each delivered cap and `0` past them, then
+/// the names' bytes, each visible ASCII, 8 to a word little-endian, the rest
+/// of the last word zero, in exactly `1 + ceil(total / 8)` words; any other
+/// round is `INVALID`. A round it reads names each delivered cap in order,
+/// packs back to the same caps and words ([`named_pack_holds`]), and fills a
+/// table as [`named_table_holds`] states.
+pub(crate) fn named_round_holds(reply: &IpcMessage)
+{
+    if let Ok(round) = round_of(reply)
+    {
+        named_of_round_holds(&round);
+    }
+}
+
+/// The read of [`named_round_holds`] alone: [`unpack_named`] reads every
+/// round as that format states, without the pack back and the table, which
+/// [`named_pack_round_trip_holds`] proves for small names.
+#[cfg(kani)]
+pub(crate) fn named_read_holds(reply: &IpcMessage)
+{
+    if let Ok(round) = round_of(reply)
+    {
+        let _ = named_read_of_round(&round);
+    }
+}
+
+/// A creator's rounds: [`round_holds`] and [`named_round_holds`] on `msg`,
+/// and [`named_pack_round_trip_holds`] on its `caps`, each named by a slot
+/// of 2 bytes of `word` cut to the length from 0 to 2 that `shape`'s top
+/// byte gives it, or by the whole word for a length of 3, so an empty name,
+/// which the pack refuses, is reached too.
+fn bootstrap_rounds_hold(msg: &IpcMessage, word: u64, shape: u64, caps: &[u64])
+{
+    round_holds(msg);
+    named_round_holds(msg);
+    let bytes = word.to_le_bytes();
+    let mut names: [&[u8]; MSG_CAP_SLOTS_MAX] = [&[]; MSG_CAP_SLOTS_MAX];
+    let mut lengths = byte(shape, 7);
+    for (name, slot) in names.iter_mut().zip(bytes.chunks(2))
+    {
+        *name = slot.get(..usize::from(lengths & 3)).unwrap_or(&bytes);
+        lengths >>= 2;
+    }
+    named_pack_round_trip_holds(names.get(..caps.len()).unwrap_or_default(), caps);
+}
+
+/// [`bootstrap::pack_named`] packs `names` and `caps` exactly when they
+/// pair one to one, hold at most `MSG_CAP_SLOTS_MAX` entries, every cap is
+/// non-zero and every name [`bootstrap::valid_name`]; the round a child
+/// receives for a packed round reads back to the same entries in order, as
+/// [`named_round_holds`] states the read.
+pub(crate) fn named_pack_round_trip_holds(names: &[&[u8]], caps: &[u64])
+{
+    let valid = names.len() == caps.len()
+        && caps.len() <= MSG_CAP_SLOTS_MAX
+        && caps.iter().all(|&cap| cap != 0)
+        && names.iter().all(|name| bootstrap::valid_name(name));
+    let packed = bootstrap::pack_named(names, caps);
+    assert!(
+        packed.is_some() == valid,
+        "a named round was packed or refused wrongly"
+    );
+    let Some(packed) = packed
+    else
+    {
+        return;
+    };
+    let mut round = BootstrapRound {
+        caps: [0; MSG_CAP_SLOTS_MAX],
+        cap_count: packed.caps().len(),
+        data: [0; MSG_DATA_WORDS_MAX],
+        data_words: packed.data().len(),
+        done: true,
+    };
+    for (dst, &cap) in round.caps.iter_mut().zip(packed.caps())
+    {
+        *dst = cap;
+    }
+    for (dst, &word) in round.data.iter_mut().zip(packed.data())
+    {
+        *dst = word;
+    }
+    let window = named_read_of_round(&round);
+    assert!(
+        window.is_some_and(|window| {
+            window.len() == names.len()
+                && names
+                    .iter()
+                    .zip(caps)
+                    .enumerate()
+                    .all(|(i, (&name, &cap))| window.entry(i) == Some((name, cap)))
+        }),
+        "a packed named round does not read back to its entries"
+    );
+}
+
+/// [`named_table_holds`] on the window of `names[i]` naming `caps[i]`.
+#[cfg(kani)]
+pub(crate) fn named_table_of_holds(names: &[&[u8]], caps: &[u64])
+{
+    if let Some(window) = NamedWindow::of(names, caps)
+    {
+        named_table_holds(&window, names, caps);
+    }
+}
+
+/// [`named_round_holds`] on a received `round`.
+fn named_of_round_holds(round: &BootstrapRound)
+{
+    let Some(window) = named_read_of_round(round)
+    else
+    {
+        return;
+    };
+    let caps = round.caps.get(..round.cap_count).unwrap_or_default();
+    let words = round.data.get(..round.data_words).unwrap_or_default();
+    let mut names: [&[u8]; MSG_CAP_SLOTS_MAX] = [&[]; MSG_CAP_SLOTS_MAX];
+    for (slot, (name, _)) in names.iter_mut().zip(window.entries())
+    {
+        *slot = name;
+    }
+    let names = names.get(..window.len()).unwrap_or_default();
+    named_pack_holds(names, caps, words);
+    named_table_holds(&window, names, caps);
+}
+
+/// The read of [`named_round_holds`] on a received `round`: the window
+/// [`unpack_named`] reads, checked against the format, or `None` for a
+/// round it refuses as malformed.
+fn named_read_of_round(round: &BootstrapRound) -> Option<NamedWindow>
+{
+    let caps = round.caps.get(..round.cap_count).unwrap_or_default();
+    let words = round.data.get(..round.data_words).unwrap_or_default();
+    let got = unpack_named(round);
+    let Some(lengths) = named_lengths(caps, words)
+    else
+    {
+        assert!(
+            matches!(got, Err(bootstrap_errors::INVALID)),
+            "a malformed named round was read"
+        );
+        return None;
+    };
+    assert!(got.is_ok(), "a well-formed named round was refused");
+    let window = got.ok()?;
+    assert_eq!(
+        window.len(),
+        caps.len(),
+        "a named round's count was misread"
+    );
+    // Each slot: a delivered cap is named, by a name of its length, and no
+    // entry lies past the delivered caps.
+    for (i, &len) in lengths.iter().enumerate()
+    {
+        let read = match (window.entry(i), caps.get(i))
+        {
+            (Some((name, cap)), Some(&want)) => cap == want && name.len() == len,
+            (None, None) => true,
+            _ => false,
+        };
+        assert!(read, "a named round's entry was misread");
+    }
+    // One pass over the names' bytes: byte `j` is byte `k` of name `entry`.
+    let total = lengths
+        .iter()
+        .fold(0usize, |sum, &len| sum.saturating_add(len));
+    let (mut entry, mut k) = (0usize, 0usize);
+    for j in 0..total
+    {
+        let name = window.entry(entry).map_or(&[][..], |(name, _)| name);
+        assert!(
+            name.get(k) == Some(&named_byte(words, j)),
+            "a named round's name was misread"
+        );
+        k = k.saturating_add(1);
+        if k >= name.len()
+        {
+            entry = entry.saturating_add(1);
+            k = 0;
+        }
+    }
+    Some(window)
+}
+
+/// [`bootstrap::pack_named`] packs the entries of a named round back to the
+/// round's own caps and words.
+fn named_pack_holds(names: &[&[u8]], caps: &[u64], words: &[u64])
+{
+    assert!(
+        bootstrap::pack_named(names, caps)
+            .is_some_and(|p| same_words(p.caps(), caps) && same_words(p.data(), words)),
+        "a named round does not pack back to itself"
+    );
+}
+
+/// A table of two entries takes a named round's entries in order, the first
+/// cap of each name until it is full, and hands every other cap back.
+fn named_table_holds(window: &NamedWindow, names: &[&[u8]], caps: &[u64])
+{
+    let mut table = NameTable::<2>::new();
+    let mut handed_back = 0usize;
+    table.push(window, |_| handed_back = handed_back.saturating_add(1));
+    let mut kept = 0usize;
+    for (i, &name) in names.iter().enumerate()
+    {
+        let first = names.iter().position(|&other| other == name) == Some(i);
+        if first && kept < 2
+        {
+            kept = kept.saturating_add(1);
+            assert!(
+                table.get(name) == caps.get(i).copied(),
+                "a named table lost a name's first cap"
+            );
+        }
+    }
+    assert!(
+        table.len() == kept && handed_back == caps.len().saturating_sub(kept),
+        "a named table kept or handed back the wrong caps"
+    );
+}
+
+/// The name lengths of a named round with `caps` delivered and `words`
+/// valid, by the format [`named_round_holds`] states, or `None` for a
+/// round that breaks it.
+fn named_lengths(caps: &[u64], words: &[u64]) -> Option<[usize; MSG_CAP_SLOTS_MAX]>
+{
+    let first = *words.first()?;
+    let mut lengths = [0usize; MSG_CAP_SLOTS_MAX];
+    let mut total = 0usize;
+    for i in 0..8usize
+    {
+        let len = usize::from(byte(first, i));
+        if (i < caps.len()) != (len != 0) || len > bootstrap::NAME_MAX
+        {
+            return None;
+        }
+        if let Some(slot) = lengths.get_mut(i)
+        {
+            *slot = len;
+        }
+        total = total.saturating_add(len);
+    }
+    let name_words = words.len().saturating_sub(1);
+    if name_words != total.div_ceil(8)
+    {
+        return None;
+    }
+    for j in 0..name_words.saturating_mul(8)
+    {
+        let b = named_byte(words, j);
+        let fits = if j < total
+        {
+            (0x21..=0x7E).contains(&b)
+        }
+        else
+        {
+            b == 0
+        };
+        if !fits
+        {
+            return None;
+        }
+    }
+    Some(lengths)
+}
+
+/// Byte `j` of the names a named round's `words` carry after its length
+/// word, little-endian, or `0` past them.
+fn named_byte(words: &[u64], j: usize) -> u8
+{
+    byte(
+        words
+            .get(1usize.saturating_add(j / 8))
+            .copied()
+            .unwrap_or(0),
+        j % 8,
+    )
+}
+
 // ── devmgr_client, devmgr_dma_client: the replies of devmgr's calls ────────
 
 /// The replies of devmgr's driver-facing calls: each reads its label
@@ -3918,7 +4203,7 @@ mod tests
         MAX_INPUT, MAX_WORDS, META_WORDS, WORD, byte, ipc_holds, message, padded, word_of,
     };
     use crate::IpcMessage;
-    use crate::bootstrap::{self, request_refusal, round_of, unpack_slots};
+    use crate::bootstrap::{self, request_refusal, round_of, unpack_named, unpack_slots};
     use crate::devmgr_client::{class_call_cap, class_call_location, class_name_of};
     use crate::devmgr_dma_client::faults_reply;
     use crate::devmgr_labels::MINT_CLASS_SEND;
@@ -4052,6 +4337,9 @@ mod tests
             && unpack_slots(&r).is_ok())));
         assert!(reaches(
             &|m, _| m.label == bootstrap::REQUEST && request_refusal(m, 0).is_none()
+        ));
+        assert!(reaches(
+            &|m, _| round_of(m).is_ok_and(|r| unpack_named(&r).is_ok_and(|w| w.len() == 2))
         ));
         assert!(reaches(&|m, _| class_call_cap(m).is_ok()
             && class_call_location(m).is_ok()

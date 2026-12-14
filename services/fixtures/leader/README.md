@@ -23,7 +23,7 @@ leader/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    └── main.rs            # Reader thread, command loop, job runner, output pumps
+    └── main.rs            # Reader thread, command loop, job runner, output pumps, `caps`
 ```
 
 ---
@@ -35,6 +35,7 @@ The leader prints the prompt `$ ` before each command and reads one line from st
 | Command | Effect |
 |---|---|
 | `echo <args>` | Prints the arguments, separated by single spaces, and a newline to stdout |
+| `caps <names>` | Prints `<name>=<kind>` for each name, the kind of the capability its named rounds gave under it (`notification`, `event-queue`, `other`, or `missing`), then `creator=held` or `creator=gone`, whether its creator endpoint's slot still names a capability |
 | `exit` | Ends the leader with status `0` |
 | a word containing `/` | Starts the image at that path as a job, with the rest of the line as its arguments; its stdout and stderr are copied to the leader's, and each later line is forwarded to its stdin until it ends, after which the leader prompts again. A failed start prints `leader: <path>: <error>` to stderr |
 | anything else | Prints `leader: command not found: <cmd>` to stderr |
@@ -56,7 +57,12 @@ sessions through sessiond's operator interface and drives their leader. It asser
   and the session is listed as a stop candidate, and so is the job, named by that path and with at
   least 16 pages;
 - after the job is stopped, the leader prompts `$ `, echoes again, and exits with status `0` on
-  `exit`, which ends the session.
+  `exit`, which ends the session;
+- `caps` finds the Notification and the `EventQueue` the services layer's sessiond serves every
+  leader by name, and reports `creator=gone`: sessiond revoked its creator endpoint when its rounds
+  ended;
+- a leader of the silent interface (`SILENT_NONCE`), which takes no named rounds, still echoes, and
+  sessiond ends it once `LEADER_ROUND_DEADLINE_MS` has passed.
 
 The `oom_policy` phase (`oom.rs`) opens a session whose leader runs a job that oomd stops, and
 asserts that the leader does not exit cleanly while oomd stops programs. The `namespace` phase

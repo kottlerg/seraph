@@ -10,7 +10,9 @@
 //!
 //! It reads `\n`-terminated lines from stdin and prints the prompt
 //! [`PROMPT`] before each command. `echo <args...>` prints its arguments
-//! separated by single spaces, `exit` ends it with status 0, and a command
+//! separated by single spaces, `caps <names...>` prints what the named
+//! rounds sessiond served it gave under each name, and whether it still holds
+//! its creator endpoint, `exit` ends it with status 0, and a command
 //! holding a `/` starts the image at that path as a job, with the rest of
 //! the line as its arguments: the job's stdout and stderr are copied to the
 //! leader's, and each later line is forwarded to the job's stdin until the
@@ -22,6 +24,7 @@
 //! so a job that never reads its stdin does not leave the leader blocked in
 //! a read when the job ends.
 
+use std::fmt::Write as _;
 use std::io::{BufRead, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -103,6 +106,11 @@ fn serve(rx: &Receiver<Event>, tx: &Sender<Event>)
                 let _ = writeln!(out, "{}", args.join(" "));
                 let _ = out.flush();
             }
+            "caps" =>
+            {
+                let _ = writeln!(out, "{}", caps_line(&args));
+                let _ = out.flush();
+            }
             path if path.contains('/') =>
             {
                 if run_job(path, &args, rx, tx)
@@ -113,6 +121,35 @@ fn serve(rx: &Receiver<Event>, tx: &Sender<Event>)
             other => eprint_line(&format!("leader: command not found: {other}")),
         }
     }
+}
+
+/// `<name>=<kind>` for each of `names`, the kind of the capability the
+/// named rounds gave under it (`notification`, `event-queue`, `other`, or
+/// `missing`), then `creator=held` or `creator=gone`: whether the slot of
+/// the creator endpoint still names a capability.
+fn caps_line(names: &[&str]) -> String
+{
+    let tag = |cap: u64| {
+        syscall::cap_info(cap, syscall_abi::CAP_INFO_TAG_RIGHTS)
+            .ok()
+            .and_then(|packed| u8::try_from(packed >> 32).ok())
+    };
+    let mut line = String::new();
+    for name in names
+    {
+        let kind = match std::os::seraph::bootstrap_cap(name).and_then(tag)
+        {
+            None => "missing",
+            Some(syscall_abi::CAP_TAG_NOTIFICATION) => "notification",
+            Some(syscall_abi::CAP_TAG_EVENT_QUEUE) => "event-queue",
+            Some(_) => "other",
+        };
+        let _ = write!(line, "{name}={kind} ");
+    }
+    let creator = std::os::seraph::startup_info().creator_endpoint;
+    let held = creator != 0 && tag(creator).is_some();
+    line.push_str(if held { "creator=held" } else { "creator=gone" });
+    line
 }
 
 /// Write `msg` and a newline to stderr; a failed write is dropped.

@@ -27,7 +27,7 @@ pub mod slots;
 pub mod tables;
 
 pub use slots::{Slots, Storage};
-pub use tables::{Interface, Limits, Refused, Session, Tables};
+pub use tables::{Interface, Limits, Refused, Round, Session, Tables};
 
 /// The bit every session key carries. procmgr draws process badges within
 /// the identity field (`ipc::badge::IDENTITY_MASK`), so no job key, a process
@@ -59,6 +59,21 @@ impl Key
             Self::Session(key)
         }
     }
+}
+
+/// The bits of a session's bootstrap identity: the identity field of a badge
+/// (`ipc::badge::IDENTITY_MASK`, 48 bits).
+pub const BOOTSTRAP_IDENTITY_MASK: u64 = (1u64 << 48) - 1;
+
+/// The identity of the badge on a session's per-session SEND on sessiond's
+/// bootstrap endpoint: the key's low 48 bits, its slot and the low 16 bits
+/// of its generation, so [`Tables::session_of_identity`] finds the session
+/// from its slot, and a SEND of the slot's earlier session names it only
+/// when the two generations agree in those bits.
+#[must_use]
+pub const fn bootstrap_identity(key: u64) -> u64
+{
+    key & BOOTSTRAP_IDENTITY_MASK
 }
 
 /// The slot of a key: the low 32 bits.

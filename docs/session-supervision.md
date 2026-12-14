@@ -45,7 +45,6 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 
 | Part | Issue |
 |---|---|
-| A leader's bootstrap rounds, its capabilities found by name and served from the wait set under a deadline (§ sessiond) | #2134 |
 | Profiles and image policy: sessions started as profiles name them, interface binding, the budget split, the image-policy rank, the restart charge of a stop, the leader observed through procmgr's observation, the terminate code and the grace of the shutdown step (§ Profiles, § sessiond, § Attribution, § Session end) | #2135 |
 | Owners of image profiles and the owner registry (§ Profiles) | #2136 |
 | Server-session endpoints (§ Per-session endpoints) | #2137 |

@@ -170,7 +170,8 @@ service executes as built, since procmgr verified it.
   (`resolve_lba` in `services/drivers/virtio/blk/src/main.rs`).
 - sessiond checks every request against its endpoint's constant table before any handler runs,
   through the request gate of `shared/ipc` (`ipc::gate`; `sessiond_labels::SERVICE_TABLE` on its
-  service endpoint, `STOP_TABLE` on its stop endpoint): a request whose label, badge kind, rights,
+  service endpoint, `STOP_TABLE` on its stop endpoint, `BOOTSTRAP_TABLE` on the bootstrap endpoint
+  its leaders take their named rounds on): a request whose label, badge kind, rights,
   word count or capability count no row admits is refused with one reply, and its capabilities
   deleted, so a label of one endpoint sent on the other is refused as one it does not serve
   ([ipc-design.md](ipc-design.md) § Request Contract).
@@ -244,11 +245,11 @@ service executes as built, since procmgr verified it.
   grant reply and label classes, a stream label, vfsd's boot device record, a stop source's
   candidates, procmgr's process and child list entries, a PCI function word, a `MINT_CLASS_SEND`
   request's class name, an input event word, the reason a `QUERY_PROCESS` answer gives, the request
-  gate's decision on sessiond's two tables (`shared/ipc/src/gate.rs`), and the
-  decoders inside the syscall wrappers: a creator's bootstrap round, its positional slots and a
-  child's request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class
-  and DMA calls (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and
-  procmgr's `MAKE_RESIDENT` and `MAKE_PRIVATE` replies
+  gate's decision on sessiond's three tables (`shared/ipc/src/gate.rs`), and the
+  decoders inside the syscall wrappers: a creator's bootstrap round, its positional slots, its named
+  entries and a child's request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's
+  ready, class and DMA calls (`shared/ipc/src/devmgr_client.rs`,
+  `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's `MAKE_RESIDENT` and `MAKE_PRIVATE` replies
   (`shared/ipc/src/procmgr_debug_client.rs`); CI's gating `fuzz` job runs it as it runs
   `hwrng-protocol`.
 - The `proofs` modules of `shared/ipc` prove the same decoders: a record and a history reply by

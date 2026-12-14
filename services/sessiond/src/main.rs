@@ -26,16 +26,25 @@
 //! (`stop_labels::rank_session`). It refuses to open a session while memory
 //! is critical, so a stop of a session is not undone before the level falls.
 //!
+//! Each session's leader takes its named capabilities in bootstrap rounds on
+//! a third endpoint, sessiond's own, through a per-session SEND whose badge
+//! names the session (`rounds`); a started leader whose rounds have not ended
+//! by `sessiond_labels::LEADER_ROUND_DEADLINE_MS` is ended with its session.
+//!
 //! Every request passes the request gate (`ipc::gate`) on its endpoint's
-//! table, `sessiond_labels::SERVICE_TABLE` or `STOP_TABLE`, before a handler
-//! sees it.
+//! table, `sessiond_labels::SERVICE_TABLE`, `STOP_TABLE` or
+//! `BOOTSTRAP_TABLE`, before a handler sees it.
 //!
 //! # Threads and locks
 //!
 //! [`SERVICE_THREADS`] service threads wait on one wait set over the service
-//! endpoint, the death queues every leader's end posts to, and each
-//! interface's end queue; the main thread is the stop thread, the stop
-//! endpoint's one receiver. Each thread calls on its own IPC buffer
+//! endpoint, the bootstrap endpoint, the death queues every leader's end
+//! posts to, and each interface's end queue, each wait bounded by the
+//! earliest armed round deadline, after which the thread ends the sessions
+//! whose deadline passed; the main thread is the stop thread, the stop
+//! endpoint's one receiver. A thread that arms a deadline waits next with it
+//! in view, so a deadline is acted on by its time, or once that thread's
+//! request in hand is done. Each thread calls on its own IPC buffer
 //! ([`calls::call`]) and sends each reply before it waits again.
 //!
 //! - [`Sessiond::tables`] holds the sessions and the interfaces. No thread
@@ -58,11 +67,12 @@
 //!   before memory runs short.
 
 mod calls;
+mod rounds;
 mod service;
 mod stop;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use death_set::DeathSet;
 use ipc::gate::gate;
@@ -103,9 +113,11 @@ const DEATH_OBSERVERS: u32 = 32;
 const WAKE_ENDPOINT: u64 = 0;
 /// Wait-set badge of every death queue.
 const WAKE_DEATH: u64 = 1;
+/// Wait-set badge of the bootstrap endpoint.
+const WAKE_BOOTSTRAP: u64 = 2;
 /// Wait-set badge of the end queue of the interface in slot 0; slot `n`
 /// takes `WAKE_INTERFACE + n`.
-const WAKE_INTERFACE: u64 = 2;
+const WAKE_INTERFACE: u64 = 3;
 
 /// Bytes of stack the stop thread touches at start, below its loop's frame,
 /// so its list and stop paths fault no new stack page while memory is
@@ -127,6 +139,15 @@ struct Sessiond
     service: u64,
     /// The stop endpoint's RECV, which the stop thread alone receives on.
     stop: u64,
+    /// The bootstrap endpoint, which sessiond creates: the service threads
+    /// receive the leaders' rounds on it, and each session's entry holds a
+    /// badged SEND on it.
+    bootstrap: u64,
+    /// The capabilities every leader's named rounds give it.
+    named: rounds::Named,
+    /// The origin of sessiond's millisecond clock, on which the round
+    /// deadlines are kept.
+    epoch: Instant,
     /// The path of every leader's binary, and the name procmgr verifies it
     /// was signed under.
     leader: String,
@@ -135,9 +156,11 @@ struct Sessiond
     /// The death queues and the wait set, with the service endpoint and the
     /// interfaces' end queues as its members.
     deaths: Mutex<DeathSet>,
-    /// Whether a registration under `sessiond_labels::HOLD_NONCE` is held:
-    /// `argv[2]` is `sessiond_labels::HOLD_ARG`, which only the
-    /// services layer's recipe gives.
+    /// Whether the services layer's test hooks are on: `argv[2]` is
+    /// `sessiond_labels::HOLD_ARG`, which only that layer's recipe gives. A
+    /// registration under `sessiond_labels::HOLD_NONCE` is then held, the
+    /// leaders of `sessiond_labels::SILENT_NONCE`'s sessions take no named
+    /// rounds, and every leader's rounds carry the two held capabilities.
     hold: bool,
 }
 
@@ -194,7 +217,15 @@ fn main() -> !
     // so a wait for the tables' lock while memory is critical allocates
     // nothing. Nothing unparks this thread yet, so the park waits its 1 ms.
     std::thread::park_timeout(Duration::from_millis(1));
-    let Some(mut sessiond) = Sessiond::start(service, stop, leader)
+    let named = if hold
+    {
+        rounds::Named::held()
+    }
+    else
+    {
+        Some(rounds::Named::none())
+    };
+    let Some(mut sessiond) = named.and_then(|named| Sessiond::start(service, stop, leader, named))
     else
     {
         syscall::thread_exit();
@@ -223,11 +254,20 @@ fn main() -> !
 
 impl Sessiond
 {
-    /// Make the death set, with the service endpoint in its wait set, and the
-    /// tables; `None`, logged, when either cannot be made.
-    fn start(service: u64, stop: u64, leader: String) -> Option<Self>
+    /// Make the bootstrap endpoint, the death set, with the service and
+    /// bootstrap endpoints in its wait set, and the tables, the leaders'
+    /// rounds serving `named`; `None`, logged, when one of them cannot be
+    /// made.
+    fn start(service: u64, stop: u64, leader: String, named: rounds::Named) -> Option<Self>
     {
-        let members = u32::try_from(INTERFACE_MAX).ok()?;
+        let Some(bootstrap) = std::os::seraph::create_endpoint()
+        else
+        {
+            std::os::seraph::log!(error: "bootstrap endpoint not made");
+            return None;
+        };
+        // The interfaces' end queues and the bootstrap endpoint.
+        let members = u32::try_from(INTERFACE_MAX.saturating_add(1)).ok()?;
         let Some(deaths) = DeathSet::new(
             service,
             WAKE_ENDPOINT,
@@ -241,6 +281,11 @@ impl Sessiond
             std::os::seraph::log!(error: "death queue or wait set not made");
             return None;
         };
+        if deaths.add_member(bootstrap, WAKE_BOOTSTRAP).is_err()
+        {
+            std::os::seraph::log!(error: "bootstrap endpoint not added to the wait set");
+            return None;
+        }
         // The keys' generations start at a draw of this instance's own, so a
         // stop source's key an earlier instance handed out names none of
         // this one's candidates but by chance (`Slots::seeded`).
@@ -267,6 +312,9 @@ impl Sessiond
         Some(Self {
             service,
             stop,
+            bootstrap,
+            named,
+            epoch: Instant::now(),
             leader,
             tables: Mutex::new(tables),
             deaths: Mutex::new(deaths),
@@ -291,10 +339,11 @@ impl Sessiond
         self.deaths.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A service thread: serve the service endpoint, end the sessions whose
-    /// leaders ended, and end the sessions of interfaces that ended. The
-    /// endpoint is shared with the other service threads, so the slot sends
-    /// each reply alone ([`Reply::pooled`]), before the next wait.
+    /// A service thread: serve the service and bootstrap endpoints, end the
+    /// sessions whose leaders ended, the sessions of interfaces that ended,
+    /// and those whose leaders' rounds outlived their deadline. The endpoints
+    /// are shared with the other service threads, so the slot sends each reply
+    /// alone ([`Reply::pooled`]), before the next wait.
     fn serve(&self) -> !
     {
         let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -306,7 +355,9 @@ impl Sessiond
             // The set changes when the death queues outgrow it, and the old
             // one is deleted, which ends the waits on it.
             let wait_set = self.deaths().ws_cap();
-            match syscall::wait_set_wait(wait_set)
+            let woke = syscall::wait_set_wait_timeout(wait_set, self.wait_bound_ms());
+            self.end_expired();
+            match woke
             {
                 Ok(WAKE_ENDPOINT) =>
                 {
@@ -319,6 +370,15 @@ impl Sessiond
                         reply.set(self.dispatch(&msg));
                     }
                 }
+                Ok(WAKE_BOOTSTRAP) =>
+                {
+                    // SAFETY: ipc_buf is this thread's registered IPC buffer
+                    // page.
+                    if let Ok(msg) = unsafe { ipc::ipc_try_recv(self.bootstrap, ipc_buf) }
+                    {
+                        reply.set_or_delete_caps(self.dispatch_bootstrap(&msg));
+                    }
+                }
                 Ok(WAKE_DEATH) => self.drain_deaths(),
                 Ok(badge) =>
                 {
@@ -326,7 +386,9 @@ impl Sessiond
                         usize::try_from(badge.saturating_sub(WAKE_INTERFACE)).unwrap_or(usize::MAX);
                     self.interface_woke(slot);
                 }
-                Err(e) if e == SyscallError::Interrupted as i64 =>
+                Err(e)
+                    if e == SyscallError::Interrupted as i64
+                        || e == SyscallError::WouldBlock as i64 =>
                 {}
                 Err(_) if self.deaths().ws_cap() != wait_set =>
                 {}
@@ -451,10 +513,16 @@ impl Sessiond
     }
 }
 
-/// Delete what an ended session's entry holds: the leader's handle and
-/// main-thread cap, and its node, released.
+/// Delete what an ended session's entry holds: the per-session SEND on the
+/// bootstrap endpoint, revoked first so the leader's copy goes with it, the
+/// leader's handle and main-thread cap, and its node, released.
 fn finish(session: &Session)
 {
+    if session.bootstrap != 0
+    {
+        let _ = syscall::cap_revoke_all(session.bootstrap);
+        let _ = syscall::cap_delete(session.bootstrap);
+    }
     for cap in [session.handle, session.thread]
     {
         if cap != 0

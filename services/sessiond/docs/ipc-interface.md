@@ -10,8 +10,7 @@ reply codes and their documentation are `shared/ipc/src/sessiond_labels.rs`; the
 
 ## Endpoints
 
-sessiond serves two endpoints, each with a gate table of its own, and receives each on threads of
-its own:
+sessiond serves three endpoints, each with a gate table of its own:
 
 - **The service endpoint**, the one its recipe provides, served by sessiond's service threads.
   svcmgr publishes three SENDs on it, each of the client kind, and seeds each only to the recipes
@@ -27,6 +26,18 @@ its own:
   ([svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md) § Label 7). The stop thread takes no
   lock but that of sessiond's tables, which no thread holds across a call, so a request on the
   service endpoint, however slow, does not hold up a stop.
+- **The bootstrap endpoint**, which sessiond creates at start and the service threads receive on
+  through the same wait set as the service endpoint. Its only SENDs are the per-session ones
+  sessiond derives, of the client kind with no right and the session's bootstrap identity
+  (`sessiond_table::bootstrap_identity`), and the copy of each that procmgr installs as the
+  session's leader's creator endpoint (`CONFIGURE_CREATOR`, protocol `CREATOR_ROUNDS_NAMED`).
+  On it the leader takes its named rounds (`ipc::bootstrap`, named rounds): each request is
+  answered at once with the next window of up to `MSG_CAP_SLOTS_MAX` of sessiond's named entries,
+  each cap a derived copy, and the last is marked `DONE`. sessiond then revokes and deletes the
+  session's SEND, which removes the leader's copy. A request whose badge names no session with
+  rounds left is answered `bootstrap_errors::NO_CHILD`. A started leader whose rounds have not
+  ended by `LEADER_ROUND_DEADLINE_MS` is ended with its session. The endpoint does not persist
+  across a restart, which ends every session.
 
 On the service endpoint, the `GRANT` lets an
 interface move its end queue, relay and stdio caps to sessiond, and so lets it send any cap:
@@ -36,7 +47,8 @@ keep. Both endpoints persist across sessiond's restarts, so a SEND that is held 
 instance.
 
 sessiond checks every request against its endpoint's gate table, `sessiond_labels::SERVICE_TABLE`
-on the service endpoint and `STOP_TABLE` on the stop endpoint, before any handler runs, through the
+on the service endpoint, `STOP_TABLE` on the stop endpoint and `BOOTSTRAP_TABLE` on the bootstrap
+endpoint, before any handler runs, through the
 request gate of `shared/ipc` ([IPC Design](../../../docs/ipc-design.md) § Request Contract). Each
 row admits one label on one badge kind with the data words and caps below; the gate refuses any
 other request with `REQUEST_REFUSED` and its reason in `data[0]`, deletes its caps, and changes
@@ -54,6 +66,7 @@ codes of each label below answer the refusals sessiond makes on a request's cont
 | Service | `RESUME_SESSIONS` (8) | Client kind with `SHUTDOWN_AUTHORITY` | 0 | 0 |
 | Stop | `STOP_CANDIDATE` (5) | The stop kind (`stop_labels::STOP_AUTHORITY`) | 1 | 0 |
 | Stop | `LIST_CANDIDATES` (6) | The stop kind | 1 | 0 |
+| Bootstrap | `ipc::bootstrap::REQUEST` (1) | Client kind, no right | 0 | 0 |
 
 `SESSION_STDIO` admits fewer than its three caps because the kernel delivers a request whose cap
 transfer failed after the sender was committed with none ([IPC Design](../../../docs/ipc-design.md)

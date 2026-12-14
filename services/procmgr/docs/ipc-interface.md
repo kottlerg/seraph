@@ -23,11 +23,11 @@ Label numbers, error codes, and query states are defined in
 [`procmgr_labels`](../../../shared/ipc/src/procmgr_labels.rs),
 [`procmgr_errors`](../../../shared/ipc/src/procmgr_errors.rs), and
 [`procmgr_process_state`](../../../shared/ipc/src/procmgr_process_state.rs). `START_PROCESS`,
-`DESTROY_PROCESS`, `QUERY_PROCESS`, `CONFIGURE_PIPE`, `CONFIGURE_NAMESPACE`, `BIND_DEATH_OBSERVER`,
-`LIST_CHILDREN`, `DESTROY_CHILD` and `CHECKPOINT` are sent on a **process handle** (the badged
-endpoint a create call returns), and `RELEASE_HOLD` on a **release token** (the third cap a
-`CREATE_DMA_HOLD` create returns); procmgr identifies the target process by the badge `ipc_recv`
-delivers. A process handle is badged with a badge of kind
+`DESTROY_PROCESS`, `QUERY_PROCESS`, `CONFIGURE_PIPE`, `CONFIGURE_NAMESPACE`, `CONFIGURE_CREATOR`,
+`BIND_DEATH_OBSERVER`, `LIST_CHILDREN`, `DESTROY_CHILD` and `CHECKPOINT` are sent on a **process
+handle** (the badged endpoint a create call returns), and `RELEASE_HOLD` on a **release token** (the
+third cap a `CREATE_DMA_HOLD` create returns); procmgr identifies the target process by the badge
+`ipc_recv` delivers. A process handle is badged with a badge of kind
 `procmgr_labels::PROCESS_HANDLE` (kind 1, no rights) whose identity is the child's process badge,
 which tells it from the child's own procmgr cap (`ProcessInfo.procmgr_endpoint_cap`), badged with
 the process badge alone (kind 0). procmgr serves a label on a handle under that identity, so a
@@ -96,7 +96,7 @@ creates the child only from an object that verifies under that name
 Create a new process from a signed object in a Memory cap, a boot module's. The process is
 created in a **suspended** state — the thread is not started. Between create and
 `START_PROCESS` the caller configures the child through the returned process
-handle (`CONFIGURE_PIPE`, `CONFIGURE_NAMESPACE`).
+handle (`CONFIGURE_PIPE`, `CONFIGURE_NAMESPACE`, `CONFIGURE_CREATOR`).
 
 **Request:**
 
@@ -110,7 +110,7 @@ handle (`CONFIGURE_PIPE`, `CONFIGURE_NAMESPACE`).
 | data[1], or data[5] with `CREATE_ARGV_ENV` | When `CREATE_MEMORY_MAX` is set: the child's memory max in pages (**Memory max and reserve** below) |
 | the words after them | The name block: the name the object is signed under (§ Image Verification) |
 | cap[0] | Memory capability holding the signed object |
-| cap[1] | Optional creator endpoint, copied into the child's `ProcessInfo.creator_endpoint_cap` |
+| cap[1] | Optional creator endpoint, copied into the child's `ProcessInfo.creator_endpoint_cap`, its `creator_rounds` `CREATOR_ROUNDS_OWN`; the other way to give a child one is `CONFIGURE_CREATOR` (Label 37), and a child takes one of the two |
 | the cap before the argv/env cap or the checkpoint's object handle, or before the relay without either, or last without any | When `CREATE_CHARGE_NODE` is set: the node handle the child is charged to (**Memory max and reserve** below) |
 | next-to-last cap, or last without a relay | When `CREATE_ARGV_ENV` is set: Memory cap holding the argv and env blobs; when `CREATE_RESTORE` is set: the checkpoint's object handle (**Restore** below) |
 | last cap | When `CREATE_DEATH_RELAY` is set: POST-only `EventQueue` cap (**Death relay** below) |
@@ -624,6 +624,31 @@ any cap past cap[1].
 
 **Error codes:** 4 `INVALID_BADGE`, 5 `ALREADY_STARTED`, 7 `INVALID_ARGUMENT`
 (no cap in cap[0]).
+
+### Label 37: `CONFIGURE_CREATOR`
+
+Install a creator endpoint on a created, not yet started child whose create carried none. Sent
+on the process handle. A child takes its creator endpoint one of two ways, which exclude each
+other: the create's cap[1], or this request, which a creator sends when its create has no room
+for that cap (sessiond's leader create carries four tail caps).
+
+**Request:**
+
+| Field | Value |
+|---|---|
+| label | 37 |
+| data[0] | The rounds protocol the creator serves on the endpoint: 0 `CREATOR_ROUNDS_OWN` (the child's code takes its rounds) or 1 `CREATOR_ROUNDS_NAMED` (the runtime takes named rounds before `main`; [abi/process-abi](../../../abi/process-abi/README.md)) |
+| cap[0] | An endpoint capability with the `SEND` right |
+
+procmgr copies the cap into the child's CSpace with the rights it carries, through an
+intermediate of its own, so the child's copy descends from the cap the creator sent and a revoke of
+that cap's ancestors reaches it. It writes the slot to `ProcessInfo.creator_endpoint_cap` and
+the protocol to `creator_rounds`. It deletes every cap the request carried, on success and on
+every failure. Every check precedes the copy, so a refused call installs nothing.
+
+**Error codes:** 2 `OUT_OF_MEMORY` (mapping or `cap_copy` failed), 4 `INVALID_BADGE`, 5
+`ALREADY_STARTED`, 7 `INVALID_ARGUMENT` (no cap, a cap that is not an endpoint SEND, an unknown
+protocol, or a child that already holds a creator endpoint, from its create or an earlier call).
 
 ### Label 13: `CREATE_FROM_FILE`
 

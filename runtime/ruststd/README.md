@@ -701,6 +701,24 @@ set, a live child that never asks holds the spawner as `Child::wait` would, so a
 caps before it writes enough to fill a piped stdio stream. A `Command` given no caps, the
 default, sends no cap[1], and the child's `creator_endpoint` is `0`.
 
+### Named rounds
+
+A creator may serve named rounds instead (`ipc::bootstrap`, named rounds): capabilities the child
+finds by name rather than by position, as sessiond serves each session's leader. procmgr writes
+`ProcessInfo.creator_rounds` `CREATOR_ROUNDS_NAMED` when the creator installs its endpoint with
+`CONFIGURE_CREATOR` naming that protocol
+([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 37); a create's
+cap[1] serves `CREATOR_ROUNDS_OWN`, the program's own rounds, which std leaves to the program.
+`_start` drains the named rounds before `main`, with `ipc::bootstrap::request_named`, into a table
+of `BOOTSTRAP_NAMES_MAX` entries in std's data, so they are found from `main`'s first line with
+`std::os::seraph::bootstrap_cap(name)`. An entry past the table's room, or under a name it holds
+already, is deleted on arrival. A failed round deletes every cap the rounds gave, and is logged;
+`main` runs without them. The capabilities stay the table's: a caller that deletes or moves one
+leaves its name naming an empty slot. The restore entry clears the table, since its slots are the
+captured process's and a restore takes no rounds.
+
+### Serving from a spawn
+
 The serve is a receive on the calling thread, which releases any reply that thread still owes
 ([docs/ipc-design.md](../../docs/ipc-design.md) § The Call/Reply Model), so a server thread replies
 to its caller before it spawns a child with bootstrap caps; a spawn without them only calls. A

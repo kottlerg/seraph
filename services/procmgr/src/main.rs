@@ -838,6 +838,13 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
             handle_configure_namespace(&req, &mut ctx.tables.lock().table, reply);
         }
 
+        procmgr_labels::CONFIGURE_CREATOR =>
+        {
+            // Maps the child's ProcessInfo page and copies the cap into its
+            // CSpace under the table lock, as CONFIGURE_PIPE does.
+            handle_configure_creator(&req, ctx.self_aspace, &mut ctx.tables.lock().table, reply);
+        }
+
         procmgr_labels::REGISTER_DEATH_EQ =>
         {
             handle_register_death_eq(&req, reply);
@@ -2039,6 +2046,39 @@ fn handle_configure_namespace(
         Ok(()) => procmgr_errors::SUCCESS,
         Err(code) => code,
     };
+    reply.set_status(code);
+}
+
+/// Handle `CONFIGURE_CREATOR`: install the creator endpoint in `caps[0]` on a
+/// suspended child, serving the rounds protocol in `data[0]`
+/// (`process_table::creator`). Every cap the request carried is deleted,
+/// on success and on every failure.
+fn handle_configure_creator(
+    req: &IpcMessage,
+    self_aspace: u64,
+    table: &mut process::ProcessTable,
+    reply: &mut Reply,
+)
+{
+    let caps = req.caps();
+    let endpoint = caps.first().copied().unwrap_or(0);
+    let send = endpoint != 0
+        && syscall::cap_info(endpoint, syscall::CAP_INFO_TAG_RIGHTS).is_ok_and(|packed| {
+            packed >> 32 == u64::from(syscall_abi::CAP_TAG_ENDPOINT)
+                && packed & syscall::RIGHTS_EP_SEND != 0
+        });
+    let checked = process_table::creator::check_request(process_table::creator::CreatorRequest {
+        cap: endpoint,
+        send,
+        protocol: req.word(0),
+    });
+    let code = match checked
+        .and_then(|rounds| table.configure_creator(req.badge, self_aspace, endpoint, rounds))
+    {
+        Ok(()) => procmgr_errors::SUCCESS,
+        Err(code) => code,
+    };
+    release_caps(caps);
     reply.set_status(code);
 }
 

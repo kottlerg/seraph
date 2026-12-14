@@ -34,11 +34,15 @@ svcmgr starts sessiond from `rootfs/system/config/svcmgr/services/sessiond.svc`:
 sessiond has no default leader: it logs `no leader in argv` and exits when `argv[1]` is absent. The
 test recipe `rootfs/system/config/svcmgr/tests/sessiond.svc`, which `mkdisk --svctest` and `mkdisk
 --ubench` stage over this one, names the fixture `/system/tests/fixtures/programs/leader` and gives
-`argv[2]` `hold`, under which sessiond holds a `REGISTER_INTERFACE` under
+`argv[2]` `hold`, the test hooks: sessiond holds a `REGISTER_INTERFACE` under
 `sessiond_labels::HOLD_NONCE` until the end queue it carries is posted, so svctest can show the stop
-endpoint answering while a request is held. The fixture prints the prompt `$ `, answers `echo` and
-`exit`, starts a command with a `/` as a job whose stdout and stderr it copies and to which later
-lines go until it ends, and prints `leader: command not found: <cmd>` to stderr for any other.
+endpoint answering while a request is held; every leader's named rounds carry a Notification and an
+`EventQueue` of sessiond's, under `HOLD_NOTIFICATION_NAME` and `HOLD_QUEUE_NAME`; and the leaders
+of an interface registered under `SILENT_NONCE` are given their creator endpoint for rounds of their
+own, which they never ask for, so svctest can show the deadline ending them. The fixture prints the
+prompt `$ `, answers `echo`, `caps` (what it found under each name) and `exit`, starts a command
+with a `/` as a job whose stdout and stderr it copies and to which later lines go until it ends,
+and prints `leader: command not found: <cmd>` to stderr for any other.
 
 For each session sessiond makes a budget node under its own with memmgr's `CREATE_SUB_NODE`,
 outside the system reserve, and creates the leader through procmgr from the file `argv[1]` names:
@@ -47,6 +51,19 @@ interface's queue as its death relay. The interface then hands over the leader's
 sessiond installs with procmgr's `CONFIGURE_PIPE`, and asks sessiond to start the session:
 sessiond hands the leader a copy of its own namespace root with no working directory, and starts
 it. The wire exchange is [docs/ipc-interface.md](docs/ipc-interface.md)'s.
+
+The leader takes its named capabilities in bootstrap rounds (`ipc::bootstrap`, named rounds) on a
+third endpoint, the bootstrap endpoint, which sessiond creates at start. For each session sessiond
+derives a SEND on it badged with the session's bootstrap identity
+(`sessiond_table::bootstrap_identity`) and keeps it in the session's entry; procmgr installs a copy
+as the leader's creator endpoint (`CONFIGURE_CREATOR`, protocol `CREATOR_ROUNDS_NAMED`), since the
+leader's create carries four caps already, and std's `_start` drains the rounds before `main`
+(runtime/ruststd/README.md § Bootstrap caps). The service threads answer each request at once, with
+the next window of up to `MSG_CAP_SLOTS_MAX` entries, each cap a copy derived from sessiond's
+original, so no thread waits on a leader. The last round takes the SEND out of the entry, and
+sessiond revokes and deletes it, which removes the leader's copy. A started leader whose rounds have
+not ended by `LEADER_ROUND_DEADLINE_MS` is ended with its session: each service thread bounds its
+wait by the earliest armed deadline and ends the sessions whose deadline passed.
 
 A session ends when its leader ends, when its interface ends, when a stop-authority holder stops it,
 or when pwrmgr ends every session before a power-off or reset (`END_SESSIONS`, through its
@@ -70,10 +87,10 @@ on its leader's handle. It opens no session while memmgr's pressure level reads 
 session opened then would be a fresh candidate oomd stops before any service, so an interface that
 reopened its stopped session would undo the stop.
 
-Three service threads wait on one wait set over the service endpoint, the death queues and each
-interface's end queue, and each sends its reply before it waits again. The main thread is the stop
-thread, the stop endpoint's one receiver. The session table grows on demand, by storage made
-outside its lock, with at most `SESSIONS_PER_INTERFACE` sessions an interface and
+Three service threads wait on one wait set over the service endpoint, the bootstrap endpoint, the
+death queues and each interface's end queue, and each sends its reply before it waits again. The
+main thread is the stop thread, the stop endpoint's one receiver. The session table grows on demand,
+by storage made outside its lock, with at most `SESSIONS_PER_INTERFACE` sessions an interface and
 `CONSOLE_RESERVE` slots kept for the local console; the interface table holds `INTERFACE_MAX`
 (docs/limits.md). No thread holds the tables' lock across a call, and the stop thread takes no
 other lock and calls only procmgr and memmgr, so a request on the service endpoint, however slow,
@@ -94,14 +111,15 @@ sessiond/
 ├── src/
 │   ├── main.rs            # Startup, the threads and their locks, the dispatch of each endpoint
 │   ├── calls.rs           # The calls to procmgr and memmgr, on the calling thread's IPC buffer
+│   ├── rounds.rs          # The leaders' named rounds and their deadline
 │   ├── service.rs         # The interface and session paths, the shutdown step, the deaths
 │   └── stop.rs            # The list and stop paths of the stop thread
 └── table/                 # Slot tables, candidate keys, the paging of the list (host-tested)
     ├── Cargo.toml
     └── src/
-        ├── lib.rs         # Candidate keys, the paging of the list, session names
+        ├── lib.rs         # Candidate keys, bootstrap identities, the list's paging, session names
         ├── slots/         # The growing slot table, with pins and retired entries
-        └── tables.rs      # The session and interface tables, the quota and the console reserve
+        └── tables.rs      # The session and interface tables, the quota, the reserve, the rounds
 ```
 
 ---
@@ -127,17 +145,22 @@ memmgr's endpoint, procmgr's, the log endpoint and the namespace root come in th
 
 `table/`'s host tests cover the slot tables, their generations and growth, the pins that hold a
 retired entry until its last user is done (from many threads at once), the quota and the console
-reserve, the keys of sessions and jobs, the paging of the candidate list, and the session names.
+reserve, the keys of sessions and jobs, the paging of the candidate list, the session names, and
+the leaders' rounds: the windows a session's rounds take, the end that takes its SEND, and the
+deadlines armed, found and expired.
 svctest's `sessiond_operator` phase drives sessiond as an interface, through its
 `sessiond.operator` seed, and as a stop-authority holder: each endpoint's gate refusals, an open
 under an unregistered nonce, the stop endpoint answering while a registration is held, 20
 sessions at once, a session that runs the
 [`leader`](../fixtures/leader/README.md) fixture as its leader, lists its job and has it stopped,
-then exits, and a session stopped whole. Its `oom_policy` phase opens a session whose leader runs a
-job larger than the `stopsrc` fixture's, and checks that oomd stops that job first, then
-`stopsrc`'s, then the session, then `memhog` ([services/svctest/README.md](../svctest/README.md)).
-`cargo xtask test terminal` drives the terminal's session end to end, and the `shutdown` case's
-reboot and power-button boots show the shutdown step ([xtask/README.md](../../xtask/README.md)).
+then exits, a session stopped whole, a leader that finds sessiond's two test capabilities by name
+and holds no creator endpoint once its rounds end, and a leader that never asks for its rounds,
+which another session runs beside and the deadline ends. Its `oom_policy` phase opens a session
+whose leader runs a job larger than the `stopsrc` fixture's, and checks that oomd stops that job
+first, then `stopsrc`'s, then the session, then `memhog`
+([services/svctest/README.md](../svctest/README.md)). `cargo xtask test terminal` drives the
+terminal's session end to end, and the `shutdown` case's reboot and power-button boots show the
+shutdown step ([xtask/README.md](../../xtask/README.md)).
 
 ---
 

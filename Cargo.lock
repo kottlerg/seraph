@@ -642,6 +642,10 @@ dependencies = [
 [[package]]
 name = "leader"
 version = "0.1.6"
+dependencies = [
+ "syscall",
+ "syscall-abi",
+]
 
 [[package]]
 name = "log"
@@ -910,6 +914,7 @@ dependencies = [
  "death-set",
  "ipc",
  "objsig",
+ "process-abi",
  "syscall-abi",
 ]
 
@@ -1089,6 +1094,7 @@ version = "0.1.6"
 dependencies = [
  "death-set",
  "ipc",
+ "process-abi",
  "sessiond-table",
  "syscall",
  "syscall-abi",

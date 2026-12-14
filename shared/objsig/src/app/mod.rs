@@ -31,10 +31,14 @@ pub mod tree;
 use crate::EncodeError;
 use core::marker::PhantomData;
 
+use crate::enrol::{self, Pin};
 use crate::prefix;
+use crate::store::Anchor;
 use crate::store::TrustStore;
 use crate::trailer::Chain;
-use crate::verify::{CertificateCache, Expectation, Refusal, Stop, Verified, verify_with};
+use crate::verify::{
+    CertificateCache, Expectation, RecordFailure, Refusal, Skip, Stop, Verified, verify_with,
+};
 use crate::wire::{Reader, Writer};
 use crate::{Arch, Role, RoleSet};
 
@@ -369,24 +373,26 @@ pub enum SealRefusal
 }
 
 /// Verify `object`, an app's seal, as the seal of `identifier` built for
-/// `arch` (docs/signing.md § Seals and Sets, § Verification): a record in
-/// the app role under `identifier` whose chain's prefixes hold the
-/// identifier passes the verifier's checks, its signature last; then the
-/// root is parsed, once for the object, and must name `identifier`; and the
-/// record passes when its chain's prefixes hold each of the seal's groups.
-/// A record that fails either prefix check is passed over, so another
-/// party's record on the same seal never blocks it, and bytes no anchored key
-/// signed never reach the seal's parser.
+/// `arch` under the root `root` pins (docs/signing.md § Seals and Sets,
+/// § Verification): a record in the app role under `identifier` whose
+/// chain's prefixes hold the identifier passes the verifier's checks, its
+/// signature last; its anchor is the root `root` pins; the root is parsed,
+/// once for the object, and names `identifier`; and the record's chain's
+/// prefixes hold each of the seal's groups. A record that fails a check is
+/// passed over, so another party's record on the same seal, under another
+/// root or another prefix, never blocks it, and bytes no anchored key signed
+/// never reach the seal's parser.
 ///
 /// # Errors
 ///
-/// [`SealRefusal::Verify`] with the verifier's refusal (`NamePrefix` when
-/// the first record that chained to an anchor failed a prefix check), or
-/// [`SealRefusal::Seal`] with the error of a signed root that does not
-/// parse or names another identifier (`Name`).
+/// [`SealRefusal::Verify`] with the verifier's refusal (`Root` or
+/// `NamePrefix` when the first record that chained to an anchor failed that
+/// check), or [`SealRefusal::Seal`] with the error of a signed root that does
+/// not parse or names another identifier (`Name`).
 pub fn verify_seal<'a, 's>(
     object: &'a [u8],
     store: &TrustStore<'s>,
+    root: &Pin,
     identifier: &[u8],
     arch: Arch,
     cache: &mut CertificateCache,
@@ -398,27 +404,37 @@ pub fn verify_seal<'a, 's>(
         arch,
     };
     let mut parsed: Option<Seal<'a>> = None;
-    let admit = |body: &'a [u8], chain: &Chain<'a>| {
+    let admit = |body: &'a [u8], anchor: &Anchor<'s>, chain: &Chain<'a>| {
+        if enrol::pin(anchor.key) != *root
+        {
+            return Err(Skip::Record(RecordFailure::Root));
+        }
         let seal = if let Some(seal) = parsed
         {
             seal
         }
         else
         {
-            let seal = Seal::parse(body)?;
+            let seal = Seal::parse(body).map_err(Skip::Object)?;
             if seal.identifier != identifier
             {
-                return Err(AppError::Name);
+                return Err(Skip::Object(AppError::Name));
             }
             parsed = Some(seal);
             seal
         };
         let prefixes = || chain.iter().map(|link| link.body.prefix);
-        Ok(seal
+        if seal
             .groups()
             .iter()
             .all(|group| lies_under_all(group, prefixes()))
-            .then_some(seal))
+        {
+            Ok(seal)
+        }
+        else
+        {
+            Err(Skip::Record(RecordFailure::NamePrefix))
+        }
     };
     match verify_with(object, store, &expect, cache, admit)
     {

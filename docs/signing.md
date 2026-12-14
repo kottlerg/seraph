@@ -447,11 +447,12 @@ under the app's identifier as its name. Its body is the seal root. An entry's ex
 program-role line. A file the seal names is checked against its line by every reader (§
 Principles); a file it does not name is not the app's. The seal hash, which a set names, is the
 SHA-512 of the seal's body, so another party's record on the same seal leaves it unchanged. A seal
-passes on a record whose chain's prefixes, each under the longest non-empty one (§ Certificate
-Format, Prefix), hold the identifier and every group; a record whose chain's prefixes exclude either
-is passed over as any failing record is, so another party's record never blocks the seal
-(§ Verification, step 4). `objsig::app::verify_seal` verifies a seal so, under the identifier the
-caller expects; design intent: procmgr calls it at create (#2131).
+passes on a record whose chain ends in the root the caller expects and whose prefixes, each under
+the longest non-empty one (§ Certificate Format, Prefix), hold the identifier and every group; a
+record under another root, or whose chain's prefixes exclude either, is passed over as any failing
+record is, so another party's record never blocks the seal (§ Verification, step 4).
+`objsig::app::verify_seal` verifies a seal so, under the root pin and the identifier the caller
+expects; design intent: procmgr calls it at create (#2131).
 
 **A set** maps each identifier to one (root pin, seal hash) with the app's listing: the command
 names of its unhidden `terminal` and `none` entries, and whether it has an unhidden `display` entry.
@@ -952,8 +953,8 @@ bootloader to verify.
 The verifier takes the object's bytes, the trust store, and what the caller expects: the set of
 roles it accepts, the name it is loading, and the architecture it runs. Design intent (#2147): for
 an app's seal, procmgr passes the boot store together with the creator's process-tree anchor set (§
-Scopes). It returns the body, with the attributes, the anchor and the certificate chain of the
-record that passed, or one refusal.
+Scopes). It returns the body, with the attributes and the anchor of the record that passed, or one
+refusal.
 
 1. **Footer.** The object is at least 16 bytes long; its footer's magic and version match;
    `record_count` is 1 to `MAX_RECORDS`; `records_len` is at most the object's length less 16.
@@ -987,11 +988,12 @@ record that passed, or one refusal.
      (§ Rollback Floor), and inside the range of every certificate of the chain;
    - `signature` verifies under the signing key as a composite signature, both halves
      (§ Composite Signature);
-   - for an app's seal, checked last: each group of the seal root lies under the prefix of every
-     certificate of the chain. The root is parsed for its identifier and groups only once a record
-     has passed every check above, at most once for the object, so bytes no anchored key signed
-     never reach the seal's parser; a signed root that does not parse, or that names another
-     identifier than the caller's, refuses the object (§ Seals and Sets).
+   - for an app's seal, checked last: the anchor is the root the caller pins, and each group of the
+     seal root lies under the prefix of every certificate of the chain. The root is parsed for its
+     identifier and groups only once a record has passed every check above, at most once for the
+     object, so bytes no anchored key signed never reach the seal's parser; a signed root that does
+     not parse, or that names another identifier than the caller's, refuses the object (§ Seals and
+     Sets).
 5. **Refusal.** When no record passes, the object is refused. The refusal says whether any record
    named an anchor (by `signer_key_id` without a certificate, by the first certificate's
    `issuer_key_id` with one) and, when one did, the check the first such record failed, so a log
@@ -1103,9 +1105,10 @@ whatever name it gives.
 **Apps.** Design intent, not yet implemented (#2131). A process of a session is created from an
 app's entry through `CREATE_FROM_APP`, which carries the app's directory, the entry, and the root
 pin, identifier and seal hash the session's set holds for it. procmgr verifies the seal in the app
-role against the boot store together with the creator's process-tree anchor set (§ Scopes), and
-creates the process only when the chain ends in that root pin, the seal's identifier and hash are
-the ones given, and the identifier and groups lie under the chain's prefixes (§ Seals and Sets); it
+role against the boot store together with the creator's process-tree anchor set (§ Scopes), on a
+record whose chain ends in that root pin and whose prefixes hold the identifier and groups, passing
+over every other record (`objsig::app::verify_seal`; § Seals and Sets), and creates the process
+only when the seal's identifier and hash are the ones given; it
 checks the entry's executable against its seal line before it parses it. A session's creator holds
 the app role in its signature policy, and `CREATE_UNSEALED` where § Code with no signer allows it.
 What procmgr records of the process, its identity and entry, is

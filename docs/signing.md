@@ -74,7 +74,7 @@ record verifies, is design intent, not yet implemented (`CREATE_UNSEALED`, § Co
 no creator can hold it, so procmgr creates no process from an image that does not verify. `cargo
 xtask test signing` boots each refusal on both architectures: a tampered kernel, a tampered bundle
 entry, a validly signed driver added to the bundle under a name its index does not hold, a bundle
-entry validly signed over a body other than its index line's, a revoked signing key, a bundle
+entry validly signed over a body other than its index line's, a revoked intermediate, a bundle
 without its boot-time policy, a policy signed by a key not trusted for the configuration role, a
 policy signed in machine-configuration, and a boot module signed under a certificate with a prefix
 and roles other than app in the bootloader; a policy signed in boot-configuration below the floor,
@@ -107,7 +107,6 @@ builds each part. The PR that builds a part removes its row and its marks.
 
 | Part | Issue |
 |---|---|
-| Three-key chains in xtask's signing (§ Roots) | #2127 |
 | The seal, the set and the identifier name form (§ Signed Attributes, § Seals and Sets) | #2128 |
 | Creation from an app in the app role (§ Signature Policy in procmgr, § Which Stage Verifies What) | #2131 |
 | The view service's block checks of an app's tree (§ Principles, § Which Stage Verifies What) | #2143 |
@@ -515,10 +514,9 @@ Security versions and revocation take the place of expiry: `min_security_version
 object of a later one.
 
 **Version 3.** The bootloader, procmgr and `shared/objsig` read version 3 beside version 2. A build
-signs with version 2 alone until #2127 moves it to version 3, which the floor raise of § Trust
-Store, Migration, allows: no bootloader unable to read version 3 boots a machine that has booted the
-release that raised it. Until then only the `signing` test case writes it ([testing.md](testing.md)
-§ Gating, Signature refusals). A version-3 certificate is a fixed 5,474-byte record:
+writes version 3 (§ Signing), which the floor raise of § Trust Store, Migration, allows: no
+bootloader unable to read version 3 boots a machine that has booted the release that raised it. A
+version-3 certificate is a fixed 5,474-byte record:
 
 | Offset | Size | Field |
 |---|---|---|
@@ -1359,16 +1357,22 @@ and a file needs no second signature.
 Implemented in xtask; the options are in
 [xtask/README.md](../xtask/README.md#signing) § Signing.
 
-**Keys.** Every builder generates a local root and a signing key on its first build, in a per-user
-directory outside the work tree (`seraph/signing/ed25519-ml-dsa-65-roles-1-13` in the user's data
-directory, or the directory `SERAPH_SIGNING_DIR` names); the root certifies the signing key for
-every role, and the store lists the root with `LOCAL`, trusted for every role. The root's secret key
-certifies the signing key once and is never written: the directory holds the signing key's secret,
-its two seeds (§ Composite Signature), readable by its owner alone, its certificate, and the store
-of the anchors it contributes. The default directory's last component names the signature algorithm
-and the roles, 1 to 13, the key is certified for, so an identity of the earlier Ed25519 format, or
-one certified before the configuration, the enrolment or the machine roles existed, in the
-directory it used, is never loaded;
+**Keys.** Every builder generates a local root, an intermediate and a signing key on its first
+build, in a per-user directory outside the work tree
+(`seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13` in the user's data directory, or the
+directory `SERAPH_SIGNING_DIR` names): the root certifies the intermediate, with `CERTIFY`, and the
+intermediate the signing key, each certificate of version 3, for every role, with no prefix, since
+a certificate whose usage holds a role but app carries none (§ Certificate Format, Prefix); the
+store lists the root with `LOCAL`, trusted for every role. Every object a build signs therefore
+carries a three-key chain (§ Certificate Format, Chains). The root's and the intermediate's secret
+keys each certify once and are never written: the directory holds the signing key's secret, its
+two seeds (§ Composite Signature), readable by its owner alone, the two certificates of its chain,
+and the store of the anchors it contributes. An identity in the directory `SERAPH_SIGNING_DIR`
+names may hold a chain of one certificate or two, each of version 2 or 3. The default directory's
+last component names the signature algorithm, the depth of the key's chain and the roles, 1 to 13,
+the key is certified for, so an identity of the earlier Ed25519 format, one whose key the root
+certified directly, or one certified before the configuration, the enrolment or the machine roles
+existed, in the directory it used, is never loaded;
 xtask refuses a directory `SERAPH_SIGNING_DIR` names that holds one of another format, saying that
 its format is the reason, a signing key the build's trust store does not trust for every role,
 naming the roles it lacks, and an identity without a certificate whose key is an anchor of that
@@ -1558,9 +1562,10 @@ A release image therefore carries no provenance a user can check beyond the rele
 The project root and release signing are [#1073](https://github.com/kottlerg/seraph/issues/1073).
 When the root is created, its key is held offline by the maintainer and certifies one release
 signing key per minor-version line, held only as a secret of a protected CI environment whose every
-run the maintainer approves. Design intent (#1073, #2127): the root certifies through at most one
-intermediate (§ Certificate Format, Chains), so it stays offline behind it, and a third party's app
-keys are certified through an intermediate whose prefix keeps them to that party's identifiers. A
+run the maintainer approves. A local root already certifies through an intermediate (§ Signing).
+Design intent (#1073): the project root certifies through at most one intermediate (§ Certificate
+Format, Chains), so it stays offline behind it, and a third party's app keys are certified through
+an intermediate whose prefix keeps them to that party's identifiers. A
 system that trusts the project root may trust other roots beside it, or none but its own: an object
 signed by both carries both records, and each system accepts the one it trusts. On-box key enrolment
 for self-hosted builds is [#1072](https://github.com/kottlerg/seraph/issues/1072).

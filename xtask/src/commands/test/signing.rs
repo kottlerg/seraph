@@ -26,7 +26,9 @@
 //!   `/system/config/boot/policy.conf`, and with its index signed again without it;
 //!   the bootloader refuses the bundle.
 //! - `revoked`: a bootloader built under the build's trust store with the
-//!   signing key revoked; it refuses the kernel (`Failed(Revoked)`).
+//!   intermediate of the signing key's chain revoked (the signing key, for
+//!   an identity whose chain has none); it refuses the kernel
+//!   (`Failed(Revoked)`), whose record is otherwise valid.
 //! - `rootfs`: `/system/services/timed` with a body byte flipped, `/system/services/pwrmgr`
 //!   signed with the data role alone, and `/system/services/crashd` signed by a key
 //!   no anchor trusts; procmgr refuses each (`Failed(BodyHash)`,
@@ -791,16 +793,22 @@ pub(super) fn bundle_with_policy(
     Ok(path)
 }
 
-/// The `revoked` case: a bootloader built under the build's store with
-/// `signer`'s key revoked, in place of both ESP copies of the installed one.
+/// The `revoked` case: a bootloader built under the build's store with the
+/// intermediate of `signer`'s chain revoked, or its signing key when the
+/// chain has no intermediate (an identity a deployer provides), in place of
+/// both ESP copies of the installed one. The kernel's record is otherwise
+/// valid, so the refusal shows that the image verifies through that key.
 fn revoked_case(ctx: &Context, args: &CaseArgs, dir: &Path, signer: &Signer) -> Result<Case>
 {
-    let revoking = stage(
-        dir,
-        "trust-store.revoking",
-        &signer.store_revoking_own_key()?,
-    )?;
-    step("signature test: building a bootloader under a store revoking the signing key");
+    let (id, which) = match signer.intermediate_id()
+    {
+        Some(id) => (id, "the signing key's intermediate"),
+        None => (signer.key_id(), "the signing key"),
+    };
+    let revoking = stage(dir, "trust-store.revoking", &signer.store_revoking(id)?)?;
+    step(&format!(
+        "signature test: building a bootloader under a store revoking {which}"
+    ));
     Ok(Case {
         name: "revoked",
         substitutes: bootloader_under(ctx, args, &revoking, &dir.join("boot.efi.revoking"))?,

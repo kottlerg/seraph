@@ -43,6 +43,8 @@ use crate::bundle::Harness;
 use crate::context::Context as BuildContext;
 use crate::error::{Context, Result, bail, ensure, err};
 
+#[cfg(test)]
+use identity::{ChainSpec, generate_chain};
 pub use identity::{Identity, os_random};
 pub use store::StoreMode;
 
@@ -55,7 +57,7 @@ pub use store::StoreMode;
 pub const SECURITY_VERSION: u32 = 2;
 
 /// The directory of the signing identity; by default
-/// `seraph/signing/ed25519-ml-dsa-65-roles-1-13` in the user's data directory
+/// `seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13` in the user's data directory
 /// ([`default_dir`]).
 pub const ENV_SIGNING_DIR: &str = "SERAPH_SIGNING_DIR";
 
@@ -72,9 +74,10 @@ pub const ENV_TRUST_STORE: &str = "SERAPH_TRUST_STORE";
 pub const ENV_TRUST_STORE_MODE: &str = "SERAPH_TRUST_STORE_MODE";
 
 /// The last component of the default identity directory: the signature
-/// algorithm of the identity it holds, and the roles its key is certified for
-/// (1 to 13, [`Role::ALL`]).
-const IDENTITY_DIR: &str = "ed25519-ml-dsa-65-roles-1-13";
+/// algorithm of the identity it holds, the depth of its key's chain (a root,
+/// an intermediate and the signing key), and the roles its key is certified
+/// for (1 to 13, [`Role::ALL`]).
+const IDENTITY_DIR: &str = "ed25519-ml-dsa-65-chain-3-roles-1-13";
 
 /// The first four bytes of an ELF image.
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
@@ -193,10 +196,11 @@ impl Config
 /// The default directory of the signing identity, from the variables `var`
 /// returns: `seraph/signing/` and [`IDENTITY_DIR`] in `XDG_DATA_HOME`, in
 /// `.local/share` of `HOME`, or in `LOCALAPPDATA`, the first of them set to
-/// an absolute path. The last component names the signature algorithm and the
-/// roles a generated key is certified for, so an identity of an earlier
-/// algorithm, or one certified before a role existed, in its own directory, is
-/// never loaded as this one's (docs/signing.md § Signing).
+/// an absolute path. The last component names the signature algorithm, the
+/// depth of a generated key's chain and the roles it is certified for, so an
+/// identity of an earlier algorithm, one certified with no intermediate, or one
+/// certified before a role existed, in its own directory, is never loaded as
+/// this one's (docs/signing.md § Signing).
 fn default_dir(var: &dyn Fn(&str) -> Option<OsString>) -> Result<PathBuf>
 {
     let absolute = |name: &str| {
@@ -284,7 +288,7 @@ impl Signer
                 .map(|(bytes, mode)| (bytes.as_slice(), *mode)),
             SECURITY_VERSION,
         )?;
-        if identity.certificate().is_none() && anchor_certifies(&store, identity.public_key())?
+        if identity.certificates().is_empty() && anchor_certifies(&store, identity.public_key())?
         {
             bail!(
                 "the signing identity in {} has no certificate, and its key is an anchor of the \
@@ -295,7 +299,7 @@ impl Signer
                 config.dir.display()
             );
         }
-        let missing = missing_roles(&store, identity.public_key(), identity.certificate())?;
+        let missing = missing_roles(&store, identity.public_key(), identity.certificates())?;
         if !missing.is_empty()
         {
             bail!(
@@ -326,17 +330,24 @@ impl Signer
         objsig::key_id(self.identity.public_key())
     }
 
-    /// The build's trust store with the signing key's id among its revoked
-    /// key ids: a store that refuses every record this signer makes
-    /// (`RecordFailure::Revoked`), as a deployer's store revoking the key
-    /// would.
+    /// The key id of the intermediate of the signing key's chain; `None`
+    /// when the chain has none.
+    pub fn intermediate_id(&self) -> Option<KeyId>
+    {
+        self.identity.intermediate()
+    }
+
+    /// The build's trust store with `id` among its revoked key ids: with the
+    /// signing key's id or its intermediate's, a store that refuses every
+    /// record this signer makes (`RecordFailure::Revoked`), as a deployer's
+    /// store revoking the key would.
     ///
     /// # Errors
     ///
     /// When the build's store does not parse.
-    pub fn store_revoking_own_key(&self) -> Result<Vec<u8>>
+    pub fn store_revoking(&self, id: KeyId) -> Result<Vec<u8>>
     {
-        store::with_revoked(&self.store, self.key_id())
+        store::with_revoked(&self.store, id)
     }
 
     /// The build's trust store with the anchors of the identity of each signer
@@ -509,9 +520,7 @@ impl Signer
                 security_version,
             },
             self.key_id(),
-            self.identity
-                .certificate()
-                .map_or(&[][..], |certificate| &certificate[..]),
+            self.identity.certificates(),
             &|signed| self.identity.sign(signed),
         )?;
         self.check(store, &out, roles, name)?;
@@ -560,6 +569,47 @@ impl Signer
         fs::write(path, &signed).with_context(|| format!("writing {}", path.display()))?;
         Ok(true)
     }
+}
+
+/// `object`'s body signed by `identity` in `roles` under `name` for `arch`,
+/// at [`SECURITY_VERSION`]: the body and a trailer of one record of the
+/// identity's signing key carrying its chain. Nothing is verified, so a
+/// test can write a record a verifier refuses, as one of an app signer's
+/// identity ([`ChainSpec::app`]) whose prefixes do not nest; a build signs
+/// with [`Signer::sign`], which verifies.
+///
+/// # Errors
+///
+/// When `object` ends in a malformed trailer; when the attributes or the
+/// trailer do not encode, or the signature cannot be made.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "an app signer's identity signs no object of any image yet: only the host tests \
+                  write one"
+    )
+)]
+pub fn sign_unverified(
+    identity: &Identity,
+    object: &[u8],
+    roles: RoleSet,
+    name: &str,
+    arch: objsig::Arch,
+) -> Result<Vec<u8>>
+{
+    sign_body(
+        body_of(object)?,
+        Claims {
+            roles,
+            name,
+            arch,
+            security_version: SECURITY_VERSION,
+        },
+        objsig::key_id(identity.public_key()),
+        identity.certificates(),
+        &|signed| identity.sign(signed),
+    )
 }
 
 /// What a record's signed attributes say of the object beside its body.
@@ -621,44 +671,47 @@ fn sign_body(
 }
 
 /// The roles of [`Role::ALL`] the store `store` does not trust the key `key`
-/// to sign in, the key certified by `certificate` when it has one: those the
-/// usage of the anchor (the issuer's, or the key's own when it is a root) or
-/// of the certificate leaves out, as `objsig::verify` refuses them
-/// (`Failed(KeyUsage)`). None when the store holds no anchor for the key or
-/// its issuer, or the issuer's anchor may not certify: the signing check of
-/// every object reports that store as not trusting the key at all.
+/// to sign in, the key certified by the chain `certificates` when it has
+/// one: those the usage of the anchor (the first certificate's issuer, or the
+/// key's own when it is a root) or of a certificate of the chain leaves out,
+/// as `objsig::verify` refuses them (`Failed(KeyUsage)`). None when the store
+/// holds no anchor for the key or its chain's first issuer, or that anchor
+/// may not certify: the signing check of every object reports that store as
+/// not trusting the key at all.
 ///
 /// # Errors
 ///
-/// When the store or the certificate does not parse.
-fn missing_roles(
-    store: &[u8],
-    key: &objsig::PublicKey,
-    certificate: Option<&[u8; objsig::cert::LEN_V2]>,
-) -> Result<Vec<Role>>
+/// When the store or a certificate does not parse.
+fn missing_roles(store: &[u8], key: &objsig::PublicKey, certificates: &[u8]) -> Result<Vec<Role>>
 {
     let store = TrustStore::parse(store)
         .map_err(|e| err!("the build's trust store does not parse ({e:?})"))?;
-    let roles = match certificate
+    let roles = if certificates.is_empty()
     {
-        Some(bytes) =>
-        {
-            let cert = objsig::Certificate::parse(bytes)
-                .map_err(|e| err!("the signing key's certificate does not parse ({e:?})"))?;
-            match store.anchor(&cert.body.issuer_key_id)
-            {
-                Some(anchor) if anchor.usage.certify =>
-                {
-                    anchor.usage.roles.intersection(cert.body.usage.roles)
-                }
-                _ => return Ok(Vec::new()),
-            }
-        }
-        None => match store.anchor(&objsig::key_id(key))
+        match store.anchor(&objsig::key_id(key))
         {
             Some(anchor) => anchor.usage.roles,
             None => return Ok(Vec::new()),
-        },
+        }
+    }
+    else
+    {
+        let links = identity::chain_links(certificates)
+            .context("the signing key's certificates do not parse")?;
+        let issuer = links
+            .first()
+            .map(|link| link.body.issuer_key_id)
+            .context("a chain of no certificate")?;
+        match store.anchor(&issuer)
+        {
+            Some(anchor) if anchor.usage.certify =>
+            {
+                links.iter().fold(anchor.usage.roles, |roles, link| {
+                    roles.intersection(link.body.usage.roles)
+                })
+            }
+            _ => return Ok(Vec::new()),
+        }
     };
     Ok(Role::ALL
         .into_iter()
@@ -1656,7 +1709,7 @@ mod tests
         assert!(anchors.next().is_none());
         let pin = signer.root_pin().unwrap();
         assert_eq!(pin, objsig::enrol::pin(anchor.key));
-        assert!(signer.identity.certificate().is_some());
+        assert_ne!(signer.identity.certificates(), &[][..]);
         assert_ne!(pin, objsig::enrol::pin(signer.identity.public_key()));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1915,32 +1968,206 @@ mod tests
         let _ = fs::remove_dir_all(&root);
     }
 
-    // Defect caught: a revoking store that does not revoke the signing key, or
-    // that drops an anchor or lowers the floor, so the signing case's
-    // revoked-signer boot would refuse nothing or refuse for another reason.
+    // Defect caught: a revoking store that does not revoke the key it is
+    // given, or that drops an anchor or lowers the floor, so the signing
+    // case's revoked boot would refuse nothing or refuse for another reason.
     #[test]
-    fn the_store_revoking_the_signing_key_refuses_its_records_and_keeps_the_rest()
+    fn the_store_revoking_a_key_of_the_chain_refuses_its_records_and_keeps_the_rest()
     {
         let root = scratch("revoking");
         let signer = signer(&root.join("keys"), Arch::Riscv64);
         let object = signer
             .sign(b"\x7fELF image", set(&[Role::Kernel]), "kernel")
             .unwrap();
-        let revoking = signer.store_revoking_own_key().unwrap();
-        let store = TrustStore::parse(&revoking).unwrap();
         let built = TrustStore::parse(signer.store()).unwrap();
-        assert_eq!(store.revoked(), [signer.key_id()]);
-        assert!(store.anchors().eq(built.anchors()));
-        assert_eq!(store.security_floor(), built.security_floor());
         let expect = Expectation {
             roles: set(&[Role::Kernel]),
             name: b"kernel",
             arch: SigArch::Riscv64,
         };
+        let intermediate = signer.intermediate_id().unwrap();
+        for id in [signer.key_id(), intermediate]
+        {
+            let revoking = signer.store_revoking(id).unwrap();
+            let store = TrustStore::parse(&revoking).unwrap();
+            assert_eq!(store.revoked(), [id]);
+            assert!(store.anchors().eq(built.anchors()));
+            assert_eq!(store.security_floor(), built.security_floor());
+            assert_eq!(
+                objsig::verify(&object, &store, &expect).map(|_| ()),
+                Err(objsig::Refusal::Failed(objsig::RecordFailure::Revoked))
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Defect caught: a build identity that signs with a key the root
+    // certifies directly, or through an intermediate the verifier does not
+    // need, so the images would not show the root kept offline behind it; a
+    // certificate of version 2, or one that holds a prefix.
+    #[test]
+    fn a_build_signs_through_a_root_an_intermediate_and_a_signing_key()
+    {
+        let root = scratch("three-key");
+        let signer = signer(&root.join("keys"), Arch::Riscv64);
+        let kernel = set(&[Role::Kernel]);
+        let object = signer.sign(b"\x7fELF image", kernel, "kernel").unwrap();
+        let store = TrustStore::parse(signer.store()).unwrap();
+        let anchor = store.anchors().next().unwrap();
+        let links = identity::chain_links(signer.identity.certificates()).unwrap();
+        let [first, second] = links.as_slice()
+        else
+        {
+            panic!("{} certificates, not two", links.len());
+        };
+        let intermediate = signer.intermediate_id().unwrap();
+        assert_eq!(first.body.issuer_key_id, anchor.key_id);
+        assert_eq!(objsig::key_id(first.body.subject_key), intermediate);
+        assert!(first.body.usage.certify && !second.body.usage.certify);
+        assert_eq!(second.body.issuer_key_id, intermediate);
+        assert_eq!(second.body.subject_key, signer.identity.public_key());
+        for link in [first, second]
+        {
+            assert_eq!(link.body.version, objsig::cert::Version::V3);
+            assert_eq!(link.body.usage.roles, RoleSet::ALL);
+            assert_eq!(link.body.prefix, &[][..]);
+        }
+        let records: Vec<_> = objsig::split(&object).unwrap().records().collect();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].certificates.iter().count(), 2);
+
+        let expect = Expectation {
+            roles: kernel,
+            name: b"kernel",
+            arch: SigArch::Riscv64,
+        };
+        let verdict = |store: &[u8], object: &[u8]| {
+            objsig::verify(object, &TrustStore::parse(store).unwrap(), &expect).map(|_| ())
+        };
+        assert_eq!(verdict(signer.store(), &object), Ok(()));
+        // The intermediate's certificate dropped: the signing key's issuer is
+        // no anchor of the store.
+        let missing = sign_body(
+            b"\x7fELF image",
+            Claims {
+                roles: kernel,
+                name: "kernel",
+                arch: SigArch::Riscv64,
+                security_version: SECURITY_VERSION,
+            },
+            signer.key_id(),
+            second.as_bytes(),
+            &|signed| signer.identity.sign(signed),
+        )
+        .unwrap();
         assert_eq!(
-            objsig::verify(&object, &store, &expect).map(|_| ()),
-            Err(objsig::Refusal::Failed(objsig::RecordFailure::Revoked))
+            verdict(signer.store(), &missing),
+            Err(objsig::Refusal::Untrusted)
         );
+        // Another identity's intermediate in its place, under a store that
+        // trusts that identity's root too: the signing key's certificate
+        // names another issuer.
+        let other = Signer::new(
+            &config(&root.join("other")),
+            &work_tree(),
+            Arch::Riscv64,
+            &mut counter(60),
+        )
+        .unwrap();
+        let other_links = identity::chain_links(other.identity.certificates()).unwrap();
+        let wrong =
+            chain::replace_certificate(&object, first.as_bytes(), other_links[0].as_bytes())
+                .unwrap();
+        let both = signer.store_adding(other.identity.store(), &[]).unwrap();
+        assert_eq!(
+            verdict(&both, &wrong),
+            Err(objsig::Refusal::Failed(
+                objsig::RecordFailure::IssuerMismatch
+            ))
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The verdict on `object`, signed in the app role, under `store`.
+    fn app_verdict(store: &[u8], object: &[u8]) -> Result<(), objsig::Refusal>
+    {
+        let expect = Expectation {
+            roles: set(&[Role::App]),
+            name: b"/apps/tool",
+            arch: SigArch::Riscv64,
+        };
+        objsig::verify(object, &TrustStore::parse(store).unwrap(), &expect).map(|_| ())
+    }
+
+    // Defect caught: an app signer's identity whose prefixed chain the
+    // verifier refuses although the signing key's prefix lies under its
+    // intermediate's, or accepts although it does not.
+    #[test]
+    fn an_app_identity_verifies_only_when_its_prefixes_nest()
+    {
+        let root = scratch("app-chain");
+        for (signer_prefix, verdict) in [
+            (&b"org.example"[..], Ok(())),
+            (b"org.example.tool", Ok(())),
+            (
+                b"org.examples",
+                Err(objsig::Refusal::Failed(
+                    objsig::RecordFailure::PrefixNotUnder,
+                )),
+            ),
+            (
+                b"",
+                Err(objsig::Refusal::Failed(
+                    objsig::RecordFailure::PrefixNotUnder,
+                )),
+            ),
+        ]
+        {
+            let dir = root.join(String::from_utf8_lossy(signer_prefix).into_owned() + "-keys");
+            let spec = ChainSpec::app(b"org.example", signer_prefix);
+            generate_chain(&dir, &spec, &mut counter(1)).unwrap();
+            let identity =
+                Identity::load(&dir, None, &work_tree(), &mut |_| panic!("no draw")).unwrap();
+            assert!(identity.intermediate().is_some());
+            let object = sign_unverified(
+                &identity,
+                b"an app body",
+                set(&[Role::App]),
+                "/apps/tool",
+                SigArch::Riscv64,
+            )
+            .unwrap();
+            assert_eq!(app_verdict(identity.store(), &object), verdict);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Defect caught: the writer issuing a prefixed certificate of a role but
+    // app, which every verifier refuses (`Failed(Prefix)`), or a prefix not of
+    // the identifier's form, so a fixture meant to verify would not.
+    #[test]
+    fn the_writer_refuses_a_prefix_beside_a_role_but_app()
+    {
+        let root = scratch("app-refused");
+        let refused = [
+            ChainSpec {
+                roles: RoleSet::ALL,
+                intermediate_prefix: b"org.example",
+                signer_prefix: b"org.example",
+            },
+            ChainSpec {
+                roles: set(&[Role::App, Role::Service]),
+                intermediate_prefix: b"",
+                signer_prefix: b"org.example",
+            },
+            ChainSpec::app(b"org..example", b"org..example"),
+        ];
+        for (i, spec) in refused.iter().enumerate()
+        {
+            let dir = root.join(format!("refused-{i}"));
+            generate_chain(&dir, spec, &mut counter(1)).unwrap_err();
+            assert!(!dir.exists());
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2563,7 +2790,7 @@ mod tests
         let dir = scratch("missing-roles");
         let full = signer(&dir.join("full"), arch);
         let key = full.identity.public_key();
-        let cert = full.identity.certificate();
+        let cert = full.identity.certificates();
         assert_eq!(missing_roles(full.store(), key, cert).unwrap(), Vec::new());
         // Seeds other than `signer`'s, so another root and key.
         let other = Signer::new(
@@ -2618,7 +2845,7 @@ mod tests
         let home = config_of(&[("HOME", "/home/u"), ("SERAPH_TRUST_STORE", "/s")]).unwrap();
         assert_eq!(
             home.dir,
-            Path::new("/home/u/.local/share/seraph/signing/ed25519-ml-dsa-65-roles-1-13")
+            Path::new("/home/u/.local/share/seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13")
         );
         assert_eq!(
             home.deployer_store,
@@ -2627,7 +2854,7 @@ mod tests
         let xdg = config_of(&[("HOME", "/home/u"), ("XDG_DATA_HOME", "/x")]).unwrap();
         assert_eq!(
             xdg.dir,
-            Path::new("/x/seraph/signing/ed25519-ml-dsa-65-roles-1-13")
+            Path::new("/x/seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13")
         );
         let named = config_of(&[("HOME", "/home/u"), ("SERAPH_SIGNING_DIR", "/k")]).unwrap();
         assert_eq!(named.dir, Path::new("/k"));

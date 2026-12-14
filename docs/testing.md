@@ -1425,8 +1425,9 @@ sysroot itself is never changed:
 5. `policy-missing`: the bundle without its boot-time policy entry,
    `/system/config/boot/policy.conf`. The bundle's index is signed again without that line. The
    bootloader refuses the bundle, naming the entry it lacks.
-6. `revoked`: a bootloader built under the build's trust store with the signing key revoked. It
-   refuses the kernel, `Failed(Revoked)`.
+6. `revoked`: a bootloader built under the build's trust store with the intermediate of the
+   signing key's chain revoked, or the signing key when an identity a deployer provides has no
+   intermediate. It refuses the kernel, `Failed(Revoked)`.
 7. `rootfs`: `/system/services/timed` with a body byte flipped, `/system/services/pwrmgr` signed
    with the data role alone, and `/system/services/crashd` signed by a key no anchor holds. procmgr
    refuses each (`Failed(BodyHash)`, `Failed(Role)`, `Untrusted`) and svcmgr reports each refused

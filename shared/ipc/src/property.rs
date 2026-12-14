@@ -297,6 +297,7 @@ fn messages_hold(words: &[u64], shape: u64)
     // and procmgr's MAKE_RESIDENT and MAKE_PRIVATE replies.
     round_holds(&msg);
     named_round_holds(&msg);
+    named_names_hold(at(META_WORDS), shape, caps);
     request_refusal_holds(&msg, u64::from(byte(shape, 3)));
     spread_holds(caps, at(META_WORDS));
     devmgr_replies_hold(&msg);
@@ -3589,8 +3590,119 @@ pub(crate) fn named_round_holds(reply: &IpcMessage)
     }
 }
 
+/// The read of [`named_round_holds`] alone: [`unpack_named`] reads every
+/// round as that format states, without the pack back and the table, which
+/// [`named_pack_round_trip_holds`] proves for small names.
+#[cfg(kani)]
+pub(crate) fn named_read_holds(reply: &IpcMessage)
+{
+    if let Ok(round) = round_of(reply)
+    {
+        let _ = named_read_of_round(&round);
+    }
+}
+
+/// [`named_pack_round_trip_holds`] on the `caps` of a message, each named
+/// by a slot of 2 bytes of `word` cut to the length from 0 to 2 that
+/// `shape`'s top byte gives it, or by the whole word for a length of 3, so
+/// an empty name, which the pack refuses, is reached too.
+fn named_names_hold(word: u64, shape: u64, caps: &[u64])
+{
+    let bytes = word.to_le_bytes();
+    let mut names: [&[u8]; MSG_CAP_SLOTS_MAX] = [&[]; MSG_CAP_SLOTS_MAX];
+    let mut lengths = byte(shape, 7);
+    for (name, slot) in names.iter_mut().zip(bytes.chunks(2))
+    {
+        *name = slot.get(..usize::from(lengths & 3)).unwrap_or(&bytes);
+        lengths >>= 2;
+    }
+    named_pack_round_trip_holds(names.get(..caps.len()).unwrap_or_default(), caps);
+}
+
+/// [`bootstrap::pack_named`] packs `names` and `caps` exactly when they
+/// pair one to one, hold at most `MSG_CAP_SLOTS_MAX` entries, every cap is
+/// non-zero and every name [`bootstrap::valid_name`]; the round a child
+/// receives for a packed round reads back to the same entries in order, as
+/// [`named_round_holds`] states the read.
+pub(crate) fn named_pack_round_trip_holds(names: &[&[u8]], caps: &[u64])
+{
+    let valid = names.len() == caps.len()
+        && caps.len() <= MSG_CAP_SLOTS_MAX
+        && caps.iter().all(|&cap| cap != 0)
+        && names.iter().all(|name| bootstrap::valid_name(name));
+    let packed = bootstrap::pack_named(names, caps);
+    assert!(
+        packed.is_some() == valid,
+        "a named round was packed or refused wrongly"
+    );
+    let Some(packed) = packed
+    else
+    {
+        return;
+    };
+    let mut round = BootstrapRound {
+        caps: [0; MSG_CAP_SLOTS_MAX],
+        cap_count: packed.caps().len(),
+        data: [0; MSG_DATA_WORDS_MAX],
+        data_words: packed.data().len(),
+        done: true,
+    };
+    for (dst, &cap) in round.caps.iter_mut().zip(packed.caps())
+    {
+        *dst = cap;
+    }
+    for (dst, &word) in round.data.iter_mut().zip(packed.data())
+    {
+        *dst = word;
+    }
+    let window = named_read_of_round(&round);
+    assert!(
+        window.is_some_and(|window| {
+            window.len() == names.len()
+                && names
+                    .iter()
+                    .zip(caps)
+                    .enumerate()
+                    .all(|(i, (&name, &cap))| window.entry(i) == Some((name, cap)))
+        }),
+        "a packed named round does not read back to its entries"
+    );
+}
+
+/// [`named_table_holds`] on the window of `names[i]` naming `caps[i]`.
+#[cfg(kani)]
+pub(crate) fn named_table_of_holds(names: &[&[u8]], caps: &[u64])
+{
+    if let Some(window) = NamedWindow::of(names, caps)
+    {
+        named_table_holds(&window, names, caps);
+    }
+}
+
 /// [`named_round_holds`] on a received `round`.
 fn named_of_round_holds(round: &BootstrapRound)
+{
+    let Some(window) = named_read_of_round(round)
+    else
+    {
+        return;
+    };
+    let caps = round.caps.get(..round.cap_count).unwrap_or_default();
+    let words = round.data.get(..round.data_words).unwrap_or_default();
+    let mut names: [&[u8]; MSG_CAP_SLOTS_MAX] = [&[]; MSG_CAP_SLOTS_MAX];
+    for (slot, (name, _)) in names.iter_mut().zip(window.entries())
+    {
+        *slot = name;
+    }
+    let names = names.get(..window.len()).unwrap_or_default();
+    named_pack_holds(names, caps, words);
+    named_table_holds(&window, names, caps);
+}
+
+/// The read of [`named_round_holds`] on a received `round`: the window
+/// [`unpack_named`] reads, checked against the format, or `None` for a
+/// round it refuses as malformed.
+fn named_read_of_round(round: &BootstrapRound) -> Option<NamedWindow>
 {
     let caps = round.caps.get(..round.cap_count).unwrap_or_default();
     let words = round.data.get(..round.data_words).unwrap_or_default();
@@ -3602,42 +3714,47 @@ fn named_of_round_holds(round: &BootstrapRound)
             matches!(got, Err(bootstrap_errors::INVALID)),
             "a malformed named round was read"
         );
-        return;
+        return None;
     };
     assert!(got.is_ok(), "a well-formed named round was refused");
-    let Ok(window) = got
-    else
-    {
-        return;
-    };
+    let window = got.ok()?;
     assert_eq!(
         window.len(),
         caps.len(),
         "a named round's count was misread"
     );
-    let mut names: [&[u8]; MSG_CAP_SLOTS_MAX] = [&[]; MSG_CAP_SLOTS_MAX];
-    let mut at = 0usize;
-    for (i, (name, cap)) in window.entries().enumerate()
+    // Each slot: a delivered cap is named, by a name of its length, and no
+    // entry lies past the delivered caps.
+    for (i, &len) in lengths.iter().enumerate()
     {
-        let len = lengths.get(i).copied().unwrap_or(0);
-        assert!(
-            caps.get(i) == Some(&cap)
-                && name.len() == len
-                && name
-                    .iter()
-                    .enumerate()
-                    .all(|(k, &b)| b == named_byte(words, at.saturating_add(k))),
-            "a named round's entry was misread"
-        );
-        at = at.saturating_add(len);
-        if let Some(slot) = names.get_mut(i)
+        let read = match (window.entry(i), caps.get(i))
         {
-            *slot = name;
+            (Some((name, cap)), Some(&want)) => cap == want && name.len() == len,
+            (None, None) => true,
+            _ => false,
+        };
+        assert!(read, "a named round's entry was misread");
+    }
+    // One pass over the names' bytes: byte `j` is byte `k` of name `entry`.
+    let total = lengths
+        .iter()
+        .fold(0usize, |sum, &len| sum.saturating_add(len));
+    let (mut entry, mut k) = (0usize, 0usize);
+    for j in 0..total
+    {
+        let name = window.entry(entry).map_or(&[][..], |(name, _)| name);
+        assert!(
+            name.get(k) == Some(&named_byte(words, j)),
+            "a named round's name was misread"
+        );
+        k = k.saturating_add(1);
+        if k >= name.len()
+        {
+            entry = entry.saturating_add(1);
+            k = 0;
         }
     }
-    let names = names.get(..caps.len()).unwrap_or_default();
-    named_pack_holds(names, caps, words);
-    named_table_holds(&window, names, caps);
+    Some(window)
 }
 
 /// [`bootstrap::pack_named`] packs the entries of a named round back to the

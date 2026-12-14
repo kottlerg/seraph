@@ -963,6 +963,53 @@ impl NamedWindow
         self.count == 0
     }
 
+    /// The window of `names[i]` naming `caps[i]`, as [`unpack_named`] reads
+    /// a round packed from them, for the proofs of a [`NameTable`]; `None`
+    /// when they differ in length, hold more than `MSG_CAP_SLOTS_MAX`
+    /// entries, or a name is longer than [`NAME_MAX`].
+    #[cfg(kani)]
+    pub(crate) fn of(names: &[&[u8]], caps: &[u64]) -> Option<Self>
+    {
+        if names.len() != caps.len() || caps.len() > MSG_CAP_SLOTS_MAX
+        {
+            return None;
+        }
+        let mut window = Self {
+            caps: [0; MSG_CAP_SLOTS_MAX],
+            names: [[0; NAME_MAX]; MSG_CAP_SLOTS_MAX],
+            lengths: [0; MSG_CAP_SLOTS_MAX],
+            count: caps.len(),
+        };
+        for (i, ((slot_name, slot_len), slot_cap)) in window
+            .names
+            .iter_mut()
+            .zip(window.lengths.iter_mut())
+            .zip(window.caps.iter_mut())
+            .enumerate()
+        {
+            if let (Some(&name), Some(&cap)) = (names.get(i), caps.get(i))
+            {
+                slot_name.get_mut(..name.len())?.copy_from_slice(name);
+                *slot_len = u8::try_from(name.len()).ok()?;
+                *slot_cap = cap;
+            }
+        }
+        Some(window)
+    }
+
+    /// Entry `i` of the round: its name and the cap it names, or `None` past
+    /// the round's caps.
+    #[must_use]
+    pub fn entry(&self, i: usize) -> Option<(&[u8], u64)>
+    {
+        if i >= self.count
+        {
+            return None;
+        }
+        let len = usize::from(*self.lengths.get(i)?);
+        Some((self.names.get(i)?.get(..len)?, *self.caps.get(i)?))
+    }
+
     /// The round's entries in cap order: each name and the cap it names.
     pub fn entries(&self) -> impl Iterator<Item = (&[u8], u64)>
     {
@@ -1028,18 +1075,36 @@ pub fn unpack_named(round: &BootstrapRound) -> Result<NamedWindow, u64>
         lengths: [0; MSG_CAP_SLOTS_MAX],
         count: caps.len(),
     };
-    let mut at = 0usize;
-    for (i, &cap) in caps.iter().enumerate()
+    for (i, (slot_cap, slot_len)) in window
+        .caps
+        .iter_mut()
+        .zip(window.lengths.iter_mut())
+        .enumerate()
     {
-        let len = *lengths.get(i).ok_or(invalid)?;
-        let name = window.names.get_mut(i).ok_or(invalid)?;
-        for (k, dst) in name.iter_mut().take(usize::from(len)).enumerate()
+        if let Some(&cap) = caps.get(i)
         {
-            *dst = name_byte(name_words, at.saturating_add(k));
+            *slot_cap = cap;
+            *slot_len = *lengths.get(i).ok_or(invalid)?;
         }
-        *window.lengths.get_mut(i).ok_or(invalid)? = len;
-        *window.caps.get_mut(i).ok_or(invalid)? = cap;
-        at = at.saturating_add(usize::from(len));
+    }
+    // One pass over the names' bytes: byte `j` is byte `k` of name `entry`.
+    // Every delivered name holds at least one byte, so `entry` stays below
+    // the round's count while `j` is below `total`.
+    let (mut entry, mut k) = (0usize, 0usize);
+    for j in 0..total
+    {
+        let len = usize::from(*window.lengths.get(entry).ok_or(invalid)?);
+        *window
+            .names
+            .get_mut(entry)
+            .and_then(|name| name.get_mut(k))
+            .ok_or(invalid)? = name_byte(name_words, j);
+        k = k.saturating_add(1);
+        if k >= len
+        {
+            entry = entry.saturating_add(1);
+            k = 0;
+        }
     }
     Ok(window)
 }
@@ -1262,12 +1327,57 @@ mod proofs
 
     /// Every named round of up to 2 data words, a length word and 8 bytes
     /// of names, is read exactly. The longest loops are the 8 length bytes
-    /// and the 8 name bytes, which an unwind bound of 10 covers.
+    /// and the 8 name bytes, which an unwind bound of 10 covers. The pack
+    /// and the table of `named_round_holds` are proved by the two harnesses
+    /// below: the three in one problem exhaust the solver's memory.
     #[kani::proof]
     #[kani::unwind(10)]
     fn every_named_round_is_read_exactly()
     {
-        property::named_round_holds(&property::any_message::<2>());
+        property::named_read_holds(&property::any_message::<2>());
+    }
+
+    /// Every round of `MSG_CAP_SLOTS_MAX` caps, each named by one byte, is
+    /// packed exactly (a cap of `0` and a byte that is not visible ASCII
+    /// refused) and reads back to its entries; longer names and other
+    /// counts are read by `every_named_round_is_read_exactly`, and every
+    /// round of the replay and the fuzz target is also packed back. The
+    /// longest loops are the 8 length bytes, which an unwind bound of 10
+    /// covers.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_named_round_packs_and_reads_back()
+    {
+        let bytes: [u8; syscall_abi::MSG_CAP_SLOTS_MAX] = kani::any();
+        let caps: [u64; syscall_abi::MSG_CAP_SLOTS_MAX] = kani::any();
+        let mut names: [&[u8]; syscall_abi::MSG_CAP_SLOTS_MAX] =
+            [&[]; syscall_abi::MSG_CAP_SLOTS_MAX];
+        for (name, byte) in names.iter_mut().zip(bytes.chunks(1))
+        {
+            *name = byte;
+        }
+        property::named_pack_round_trip_holds(&names, &caps);
+    }
+
+    /// A table of 2 entries takes the window of `MSG_CAP_SLOTS_MAX` caps,
+    /// each named by one byte, as stated: 4 entries reach a full table, a
+    /// repeated name, and a cap handed back. The window is built from its
+    /// entries, without the codec the harnesses above prove, so the longest
+    /// loops are the 4 entries and the 2 held names, which an unwind bound
+    /// of 6 covers.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_named_table_keeps_each_first_cap()
+    {
+        let bytes: [u8; syscall_abi::MSG_CAP_SLOTS_MAX] = kani::any();
+        let caps: [u64; syscall_abi::MSG_CAP_SLOTS_MAX] = kani::any();
+        let mut names: [&[u8]; syscall_abi::MSG_CAP_SLOTS_MAX] =
+            [&[]; syscall_abi::MSG_CAP_SLOTS_MAX];
+        for (name, byte) in names.iter_mut().zip(bytes.chunks(1))
+        {
+            *name = byte;
+        }
+        property::named_table_of_holds(&names, &caps);
     }
 
     /// Every request is judged exactly.

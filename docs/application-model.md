@@ -42,7 +42,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| The seal and the set: the identifier, the entry table, file lines, sub-listings, hash trees, the set's `sequence` (§ Apps, § Stores and sets) | #2128 |
 | The packer, the image store and the image set (§ Stores and sets) | #2130 |
 | The manifest decoder (§ The manifest) | #2129 |
 | Creation from an app and the recorded identity (§ Identity, § Launching) | #2131 |
@@ -77,7 +76,9 @@ program role; the shell creates each external command from its file, by path, th
 `Command`, and procmgr verifies the file under the install path its creator names, in the roles
 its creator's policy admits ([Signing and Chain of Trust](signing.md) § Signature Policy in
 procmgr). A child receives the namespace its creator delivers
-([Namespace Model](namespace-model.md) § Sandboxing). No manifest, entry, store, set or grant
+([Namespace Model](namespace-model.md) § Sandboxing). `shared/objsig` parses and encodes the seal
+and the set and computes a file's hash tree ([Signing and Chain of Trust](signing.md) § Seals and
+Sets), but no tool writes them and no service reads them: no manifest, entry, store, set or grant
 exists.
 
 ---
@@ -117,7 +118,7 @@ identifier, its version, its `library` mark, its groups, its entry table, and on
 file's relative path, its role (program or data), its length and SHA-512, and, for a data file over
 one page, the root of a hash tree over its 4 KiB blocks. An app whose lines exceed one verified read
 lists sub-listings by SHA-512. A file the seal does not name is not the app's. The formats are
-[Signing and Chain of Trust](signing.md)'s § Seals and Sets (design intent there; #2128).
+[Signing and Chain of Trust](signing.md)'s § Seals and Sets.
 
 **The identifier** is a name of at least two dot-separated components of lower-case ASCII, which
 lies under every identifier prefix of the chain that signed the seal; its name form is

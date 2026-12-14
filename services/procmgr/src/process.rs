@@ -3007,11 +3007,12 @@ fn bind_pager(
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let delegated = unsafe { ipc::ipc_call(self_memmgr_ep, &msg, ipc_buf) }
         .is_ok_and(|r| r.label == memmgr_errors::SUCCESS);
+    // Drop the copy whatever the outcome: one the IPC moved has a stale
+    // handle, whose delete is harmless, and one a failed call or a refused
+    // transfer left here is freed (docs/ipc-design.md § Message Format).
+    let _ = syscall::cap_delete(as_copy);
     if !delegated
     {
-        // Call failed or memmgr declined: drop the copy if the IPC did not
-        // transfer it (deleting an already-moved slot is harmless).
-        let _ = syscall::cap_delete(as_copy);
         return false;
     }
     // Bind only after the AS is delegated, so memmgr can service the first

@@ -95,8 +95,8 @@ line, and a second `shutdown_grace_max` is too.
 
 The shutdown step waits for a profile's sessions for `policy::shutdown_grace_ms`: the profile's
 `hangup_grace`, clamped to `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS`, which bounds
-the wait pwrmgr allows sessiond ([docs/session-supervision.md](../../../docs/session-supervision.md#session-end)
-§ Session end).
+the wait pwrmgr allows sessiond
+([Session Supervision](../../../docs/session-supervision.md#session-end) § Session end).
 
 `policy::check_profile` refuses a profile that starts at boot and that an `interface.<id>`
 line lists: a boot session has no interface to hand its leader's streams to, and an interface's
@@ -116,4 +116,5 @@ open of it would start a second session that no restart limit counts.
 
 ## Summarized By
 
-[services/sessiond/README.md](../README.md), [Session Supervision](../../../docs/session-supervision.md)
+[Session Supervision](../../../docs/session-supervision.md),
+[services/sessiond/README.md](../README.md)

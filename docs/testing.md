@@ -142,9 +142,9 @@ images and the layer rules above are unchanged.
   the test profile, are decoded by sessiond's image-profile and image-policy decoders,
   `services/sessiond/config`, which meet the parser rule (§ Fuzzing) with the `sessiond-config`
   fuzz target. The test profile's shutdown
-  field (§ Test-image exception below) is a field of the image-profile grammar, covered by that
-  decoder's property, seeds, replay test, fuzz target and proof harnesses. The model adds no parser
-  of its own.
+  field (§ Test-image exception below) joins the image-profile grammar with #2141, covered then by
+  that decoder's property, seeds, replay test, fuzz target and proof harnesses; until then the
+  decoder refuses it as an unknown key. The model adds no parser of its own.
 - **The services layer.** svctest and ubench stay services svcmgr launches from their recipes, never
   in a session. svctest's procmgr phases launch the services layer's fixture apps from its test sets
   through `CREATE_FROM_APP` (#2131), the checks of procmgr's that need no view service. The svctest

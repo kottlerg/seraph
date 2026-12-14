@@ -916,10 +916,10 @@ mod proofs
     fn profile_step_holds_on_memory()
     {
         step_from_any_state("memory_max", "none");
-        step_from_any_state("memory_max", "10K");
+        step_from_any_state("memory_max", "10M");
         step_from_any_state("memory_max", "x");
         step_from_any_state("services_share", "none");
-        step_from_any_state("services_share", "10K");
+        step_from_any_state("services_share", "10M");
         step_from_any_state("services_share", "x");
     }
 
@@ -933,7 +933,7 @@ mod proofs
         step_from_any_state("restart_limit", "101");
         step_from_any_state("restart_limit", "x");
         step_from_any_state("restart_backoff", "10ms");
-        step_from_any_state("restart_backoff", "0");
+        step_from_any_state("restart_backoff", "0ms");
         step_from_any_state("restart_backoff", "x");
     }
 

@@ -286,11 +286,15 @@ pub unsafe fn request_page(handle: u64, ipc_buf: *mut u64) -> Result<Grant, u64>
         .build();
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer, as the
     // caller guarantees.
-    let Ok(reply) = (unsafe { ipc::ipc_call(info.memmgr_endpoint, &msg, ipc_buf) })
+    let reply = unsafe { ipc::ipc_call(info.memmgr_endpoint, &msg, ipc_buf) };
+    // A failed call moves no cap, and an answered one moved the copy unless
+    // the kernel refused the transfer, which leaves the copy the driver's
+    // (docs/ipc-design.md § Message Format). A moved copy's handle names
+    // nothing, its slot's generation moved on, so its delete fails.
+    let _ = syscall::cap_delete(copy);
+    let Ok(reply) = reply
     else
     {
-        // A call that fails moves no cap: the copy is still the driver's.
-        let _ = syscall::cap_delete(copy);
         return Err(fs_errors::IO_ERROR);
     };
     match reply.label

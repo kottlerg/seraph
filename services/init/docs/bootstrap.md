@@ -184,7 +184,7 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
 - Spawn svcmgr from `/system/services/svcmgr` with the `Universal` namespace
   policy (`create_svcmgr_from_file`), then serve it the handover
   endowment over the bootstrap-round protocol (`endow_svcmgr`):
-  - **`CAPS` rounds** (three for these eleven slots, each with a rounds-left count) — svcmgr's
+  - **`CAPS` rounds** (three for these twelve slots, each with a rounds-left count) — svcmgr's
     service + bootstrap endpoints (full rights), plus the publish-role source caps: a `SEND` on
     vfsd's synthetic root derived from the system-root cap (svcmgr publishes it as `rootfs.root`)
     and a badge-0 `SEND|GRANT` source on `devmgr_registry_ep` (svcmgr mints the `devmgr.registry`,

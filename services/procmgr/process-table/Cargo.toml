@@ -17,6 +17,12 @@ process-abi = { path = "../../../abi/process-abi" }
 # `Role` and `RoleSet`: the signature policy on each creator's record
 # (`sign_policy`).
 objsig = { path = "../../../shared/objsig" }
+# `sha512`: a seal's body and an app's file are checked against the hashes
+# a seal states (`app_read`).
+crypto = { path = "../../../shared/crypto" }
+# `NsError` and `StepError`: the codes an app read's refused or malformed
+# lookup replies are answered with (`app_read`).
+namespace-protocol = { path = "../../../shared/namespace-protocol" }
 # `aspace_end_reason`: the death resync decodes the kernel's
 # `CAP_INFO_ASPACE_END` answer.
 syscall-abi = { path = "../../../abi/syscall" }

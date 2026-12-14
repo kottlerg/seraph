@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+[package]
+name = "sessiond-config"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# no_std, no allocation: the decoders of sessiond's image inputs, the image
+# profiles, image policy and image grants. Host-tested.
+[lib]
+doctest = false
+
+[dependencies]
+# The reader of one ask in the manifest's vocabulary (`app_manifest::ask`),
+# through which image grants read each ask granted.
+app-manifest = { path = "../../../shared/app-manifest" }
+# `procmgr_labels::READ_VERIFIED_MAX` bounds a file, which sessiond reads in
+# one verified read; `procmgr_labels::CREATE_NAME_MAX` bounds a program
+# leader's path; `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` clamps the
+# shutdown grace.
+ipc = { path = "../../../shared/ipc" }
+# The name forms: an app's identifier and entry name (`objsig::app::ident`),
+# which a profile name and an interface id share, and an install path.
+objsig = { path = "../../../shared/objsig" }
+# The line grammar (`key = value`, `#` comments) every format reads through.
+svc-grammar = { path = "../../../shared/svc-grammar" }
+
+[lints]
+workspace = true

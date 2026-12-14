@@ -384,6 +384,10 @@ fn register(authority: u64, ipc_buf: *mut u64) -> Option<u64>
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let reply = unsafe { ipc::ipc_call(authority, &msg, ipc_buf) };
+    // The copy is gone whatever the outcome: one the call moved has a stale
+    // handle, whose delete fails, and one a failed call or a refused
+    // transfer left here is freed (docs/ipc-design.md § Message Format).
+    let _ = syscall::cap_delete(thread);
     match reply
     {
         Ok(r)
@@ -402,7 +406,6 @@ fn register(authority: u64, ipc_buf: *mut u64) -> Option<u64>
         }
         Err(e) =>
         {
-            let _ = syscall::cap_delete(thread);
             std::os::seraph::log!(error: "REGISTER_CRASH_SERVICE failed, err={e}");
             None
         }

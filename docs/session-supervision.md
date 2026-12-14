@@ -137,8 +137,11 @@ A profile is a signed statement of what a session runs: its leader, its sets and
 its restart limit and backoff, its grace before a hung-up or terminated session ends
 (`hangup_grace`), the endpoints it serves and uses, whether it starts at boot, the sessions it
 `requires`, whether its owner's storage persists (`persist`), and whether its processes may run
-unsealed code or opt out of debug and core. The grammar is `shared/svc-grammar`'s, and each field's
-meaning is sessiond's ([services/sessiond/README.md](../services/sessiond/README.md)).
+unsealed code or opt out of debug and core. The formats of image profiles and image policy, their
+keys, values, defaults and refusals, are
+[services/sessiond/docs/configuration.md](../services/sessiond/docs/configuration.md)'s, which is
+the authority for them, on `shared/svc-grammar`'s line grammar; each field's meaning is sessiond's
+([services/sessiond/README.md](../services/sessiond/README.md)).
 
 - **Sources.** Image profiles live under `/system/config/profiles/`, signed with the image in the
   configuration role under the directory's signed index. Machine profiles come from a provisioning
@@ -149,11 +152,13 @@ meaning is sessiond's ([services/sessiond/README.md](../services/sessiond/README
   gives each profile its rank `r` (§ Stop Sources), clamps the shutdown grace
   (`shutdown_grace_max`), and sets the ceiling of what a provisioning statement may configure, or
   refuses every statement (`refuse`).
-- **Validation at load.** sessiond refuses a profile that has a view service and no finite
-  `memory_max` with `services_share` below it, one that starts at boot with an interface image
-  policy does not bind, one that restarts with no limit or no backoff, a machine profile named as an
-  image profile, and one carrying a field sessiond lacks the authority to honour. A refused profile
-  is logged and starts no session; no other profile is affected.
+- **Validation at load.** sessiond refuses a profile that starts at boot and that image policy binds
+  to an interface, one with a restart limit without a backoff or a backoff without a limit, one
+  whose `services_share` is not below a finite `memory_max`, a machine profile named as an image
+  profile, and one carrying a field sessiond lacks the authority to honour. A refused profile is
+  logged and starts no session; no other profile is affected. From the view service on (#2141),
+  every session has one, and sessiond applies the rule of a view service to every profile: it
+  refuses one with no finite `memory_max` with `services_share` below it.
 - **Owners.** Every session has an owner, which holds every persistent byte the session writes
   ([Filesystem Layout](filesystem-layout.md) § Owners). An image profile's owner is derived from the
   profile, so the console needs no stored state; a machine profile's is recorded in sessiond's owner

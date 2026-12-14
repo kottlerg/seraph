@@ -45,9 +45,10 @@ pub const RECORD_SIZE: usize = 256;
 /// and [`Registry::attach`] makes no owner past it.
 pub const RECORDS_MAX: usize = 1024;
 
-/// The longest [`Label`] in bytes, the entry-name bound of
-/// docs/signing.md § Seals and Sets.
-pub const LABEL_MAX: usize = 64;
+/// The longest [`Label`] in bytes: the entry-name bound,
+/// `objsig::app::ident::ENTRY_NAME_MAX` (docs/signing.md § Seals and Sets),
+/// since a label is an entry name.
+pub const LABEL_MAX: usize = objsig::app::ident::ENTRY_NAME_MAX;
 
 /// The length of a root pin, the SHA-512 of the root's composite public key
 /// (docs/signing.md § Trust Store).
@@ -173,7 +174,8 @@ fn hex_digit(nibble: u8) -> u8
 /// and the name an image profile's owner is derived from: 1 to
 /// [`LABEL_MAX`] bytes of `a` to `z`, `0` to `9`, `.`, `_`, `+` and `-`, the
 /// first a letter or a digit. It is the entry-name form of docs/signing.md
-/// § Seals and Sets, so a label has one spelling and is one path component.
+/// § Seals and Sets, judged by `objsig::app::ident::is_entry_name`, so a
+/// label has one spelling and is one path component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Label
 {
@@ -213,23 +215,17 @@ impl Label
     }
 }
 
-/// Whether `byte` may stand in a label.
+/// Whether `byte` may stand in a label: the bytes of the entry-name form,
+/// judged one at a time where the record decoder walks a label's whole room.
 fn label_byte(byte: u8) -> bool
 {
     byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'+' | b'-')
 }
 
-/// Whether `name` is in the label form ([`Label`]).
+/// Whether `name` is in the label form ([`Label`]): an entry name.
 fn label_form(name: &[u8]) -> bool
 {
-    match name.first()
-    {
-        Some(first) if first.is_ascii_lowercase() || first.is_ascii_digit() =>
-        {
-            name.len() <= LABEL_MAX && name.iter().all(|&byte| label_byte(byte))
-        }
-        _ => false,
-    }
+    objsig::app::ident::is_entry_name(name)
 }
 
 /// What a recorded owner holds storage for.
@@ -605,6 +601,22 @@ mod tests
         ]
         {
             assert!(Label::new(refused).is_none(), "{refused:?} taken");
+        }
+    }
+
+    // Defect caught: the record decoder's byte check drifting from the
+    // entry-name form `Label::new` judges by, so a decoder takes a stored
+    // label no label could be made from, or refuses one it wrote.
+    #[test]
+    fn a_label_byte_is_a_byte_of_the_entry_name_form()
+    {
+        for byte in 0..=u8::MAX
+        {
+            assert_eq!(
+                crate::label_byte(byte),
+                objsig::app::ident::is_entry_name(&[b'a', byte]),
+                "{byte:#04x} judged apart from the entry-name form"
+            );
         }
     }
 

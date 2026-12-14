@@ -122,6 +122,9 @@ fn register_donation_end(notify: u64)
             .build(),
         "REGISTER_DONATION_END with zero bits",
     );
+    // The same refusal answers a request whose cap transfer was refused: the
+    // copy is gone whatever the outcome (docs/ipc-design.md § Message Format).
+    let _ = syscall::cap_delete(spare);
     assert_eq!(
         reply.label,
         memmgr_errors::INVALID_ARGUMENT,
@@ -194,8 +197,11 @@ fn request_charged(handle: u64, pages: u32) -> Result<(u64, u64), u64>
             &msg,
             std::os::seraph::current_ipc_buf(),
         )
-    }
-    .map_err(|_| memmgr_errors::QUOTA)?;
+    };
+    // A copy a failed call or a refused transfer left here is freed; a moved
+    // one's handle is stale (docs/ipc-design.md § Message Format).
+    let _ = syscall::cap_delete(copy);
+    let reply = reply.map_err(|_| memmgr_errors::QUOTA)?;
     if reply.label != memmgr_errors::SUCCESS
     {
         return Err(reply.label);

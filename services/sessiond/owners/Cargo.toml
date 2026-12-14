@@ -18,6 +18,8 @@ doctest = false
 [dependencies]
 # SHA-512, over which an image profile's owner is derived.
 crypto = { path = "../../../shared/crypto" }
+# The entry-name form and its bound, which a label takes (`objsig::app::ident`).
+objsig = { path = "../../../shared/objsig" }
 
 [lints]
 workspace = true

@@ -64,11 +64,16 @@ pub(super) fn session_refused_while_driver_memory_refused()
         memmgr_errors::SUCCESS,
         what,
     );
+    let handle = charge_handle(client, what);
     let request = IpcMessage::builder(fs_labels::FS_SESSION)
-        .cap(charge_handle(client, what))
+        .cap(handle)
         .build();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-    let refused = unsafe { ipc::ipc_call(root, &request, ipc_buf) }.unwrap_or_else(|e| {
+    let refused = unsafe { ipc::ipc_call(root, &request, ipc_buf) };
+    // A handle a refused transfer left here is freed; a moved one's handle
+    // is stale (docs/ipc-design.md § Message Format).
+    let _ = syscall::cap_delete(handle);
+    let refused = refused.unwrap_or_else(|e| {
         let death = syscall::event_recv_entry(fs.deaths, 1000)
             .map(|entry| syscall::DeathEvent::from_entry(entry).exit_reason);
         panic!("{what}: ipc_call failed ({e}); the driver's death: {death:?}")

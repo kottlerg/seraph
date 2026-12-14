@@ -1,0 +1,989 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/sessiond/config/src/profile.rs
+
+//! The decoder of an image profile, `/system/config/profiles/<name>.profile`:
+//! what a session of the profile runs, its memory, its restarts and its
+//! grace (docs/session-supervision.md § Profiles). The profile's name is its
+//! file's stem, of the name form ([`crate::value::is_name`]).
+//!
+//! [`decode`] walks the file's lines with [`step`], one line at a time
+//! over a [`Fields`] record, then judges the rules that span keys with
+//! [`finish`]. The keys, their values and defaults, and the refusals, are
+//! formats document's § Image profiles
+//! (services/sessiond/docs/configuration.md).
+
+use svc_grammar::{Entry, MissingEquals};
+
+use crate::value::{self, ListFault, tokens};
+use crate::{Error, ErrorKind, at};
+
+/// The most restarts a profile's `restart_limit` gives it in one boot.
+///
+/// Each restart of a server session is a new session sessiond builds (its
+/// budget nodes, its leader's create); a server that needs more within one
+/// boot is failing, and its spent limit holds it down until the next boot,
+/// as a spent svcmgr restart budget holds a service.
+pub const RESTART_LIMIT_MAX: u32 = 100;
+
+/// The key that would carry an owner, which no profile carries: an image
+/// profile's owner is derived from the profile (docs/session-supervision.md
+/// § Profiles, Owners).
+pub const OWNER_KEY: &str = "owner";
+
+/// The profile's keys, in the order of [`Fields::lines`].
+pub const KEYS: [&str; 10] = [
+    "leader",
+    "preset",
+    "start",
+    "requires",
+    "memory_max",
+    "services_share",
+    "restart_limit",
+    "restart_backoff",
+    "hangup_grace",
+    "private_image",
+];
+
+/// The index of each key in [`KEYS`].
+mod key
+{
+    pub const LEADER: usize = 0;
+    pub const PRESET: usize = 1;
+    pub const START: usize = 2;
+    pub const REQUIRES: usize = 3;
+    pub const MEMORY_MAX: usize = 4;
+    pub const SERVICES_SHARE: usize = 5;
+    pub const RESTART_LIMIT: usize = 6;
+    pub const RESTART_BACKOFF: usize = 7;
+    pub const HANGUP_GRACE: usize = 8;
+    pub const PRIVATE_IMAGE: usize = 9;
+}
+
+/// What a session of the profile runs as its leader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leader<'a>
+{
+    /// `program <path>`: the program at the absolute install path, created
+    /// as a program by path (until the base programs are apps, #2151).
+    Program(&'a str),
+    /// `app <identifier> <entry>`: the entry of the app the session's set
+    /// names under the identifier, created through `CREATE_FROM_APP`.
+    App
+    {
+        /// The app's identifier (`objsig::app::ident::is_identifier`).
+        identifier: &'a str,
+        /// The entry's name (`objsig::app::ident::is_entry_name`).
+        entry: &'a str,
+    },
+}
+
+/// The profile's preset (docs/session-supervision.md § Sessions).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Preset
+{
+    /// `interactive`, the default: a person meets the session at an
+    /// interface, or, started at boot, at none.
+    #[default]
+    Interactive,
+    /// `server`: no person and no interface; sessiond starts the session at
+    /// boot and restarts it within its limit.
+    Server,
+}
+
+/// When a session of the profile starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Start
+{
+    /// `open`, the default: when an interface image policy binds the
+    /// profile to opens it.
+    #[default]
+    Open,
+    /// `boot`: sessiond starts it at boot, after the sessions it requires.
+    Boot,
+}
+
+/// A restarting profile's limit and backoff: a profile restarts when it
+/// states both, `restart_limit` and `restart_backoff`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Restart
+{
+    /// Restarts in one boot, 1 to [`RESTART_LIMIT_MAX`].
+    pub limit: u32,
+    /// The wait before each restart, in milliseconds, 1 to
+    /// [`crate::value::TIME_MAX_MS`].
+    pub backoff_ms: u64,
+}
+
+/// A decoded image profile. Every field borrows the profile's text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Profile<'a>
+{
+    /// The profile's name, its file's stem.
+    pub name: &'a str,
+    /// `leader`.
+    pub leader: Leader<'a>,
+    /// `preset`.
+    pub preset: Preset,
+    /// `start`.
+    pub start: Start,
+    /// `requires`, the validated list; empty when the key is absent.
+    pub(crate) requires: &'a str,
+    /// `memory_max` in bytes, the session node's max; `None` for `none`,
+    /// the default: no max.
+    pub memory_max: Option<u64>,
+    /// `services_share` in bytes, the services node's max; `None` for
+    /// `none`, the default.
+    pub services_share: Option<u64>,
+    /// `restart_limit` and `restart_backoff`; `None` when the profile sets
+    /// neither and does not restart.
+    pub restart: Option<Restart>,
+    /// `hangup_grace` in milliseconds, default 0.
+    pub hangup_grace_ms: u64,
+    /// `private_image`, default no.
+    pub private_image: bool,
+}
+
+impl<'a> Profile<'a>
+{
+    /// The profiles `requires` names, ascending; none when the key is
+    /// absent.
+    pub fn requires(&self) -> impl Iterator<Item = &'a str>
+    {
+        tokens(self.requires)
+    }
+}
+
+/// The keys a profile's lines set so far: [`step`]'s state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fields<'a>
+{
+    /// The line that set each key of [`KEYS`], 0 while none has.
+    pub lines: [usize; KEYS.len()],
+    /// `leader`.
+    pub leader: Option<Leader<'a>>,
+    /// `preset`.
+    pub preset: Preset,
+    /// `start`.
+    pub start: Start,
+    /// `requires`, the validated list, or empty.
+    pub requires: &'a str,
+    /// `memory_max`, `None` for `none`.
+    pub memory_max: Option<u64>,
+    /// `services_share`, `None` for `none`.
+    pub services_share: Option<u64>,
+    /// `restart_limit`.
+    pub restart_limit: Option<u32>,
+    /// `restart_backoff`, in milliseconds.
+    pub restart_backoff_ms: Option<u64>,
+    /// `hangup_grace`, in milliseconds.
+    pub hangup_grace_ms: u64,
+    /// `private_image`.
+    pub private_image: bool,
+}
+
+/// Decode the profile `name` (its file's stem) from its file's `bytes`.
+///
+/// # Errors
+/// The first [`Error`]: the name's, then the file's alphabet and length
+/// ([`crate::text`]), then each line's in order ([`step`]), then the
+/// rules that span keys ([`finish`]).
+pub fn decode<'a>(name: &'a [u8], bytes: &'a [u8]) -> Result<Profile<'a>, Error>
+{
+    let name = profile_name(name)?;
+    let text = crate::text(bytes)?;
+    let mut fields = Fields::default();
+    for entry in svc_grammar::entries(text)
+    {
+        let entry = entry.map_err(|MissingEquals(line)| Error {
+            line,
+            kind: ErrorKind::NoSeparator,
+        })?;
+        step(&mut fields, name, entry)?;
+    }
+    finish(name, &fields)
+}
+
+/// `name` as text when it is of the name form.
+pub(crate) fn profile_name(name: &[u8]) -> Result<&str, Error>
+{
+    let refused = Error {
+        line: 0,
+        kind: ErrorKind::Name,
+    };
+    if !value::is_name(name)
+    {
+        return Err(refused);
+    }
+    core::str::from_utf8(name).map_err(|_| refused)
+}
+
+/// The leader `value` names, read from its words by [`leader_of`].
+#[must_use]
+pub fn leader(value: &str) -> Option<Leader<'_>>
+{
+    let mut words = tokens(value);
+    leader_of([words.next(), words.next(), words.next(), words.next()])
+}
+
+/// The leader the first four words of a value, `words`, name: `program
+/// <path>`, the path an absolute install path (`objsig::name_is_install_path`)
+/// of at most `procmgr_labels::CREATE_NAME_MAX` bytes, or `app <identifier>
+/// <entry>`, with no word after.
+#[must_use]
+pub fn leader_of(words: [Option<&str>; 4]) -> Option<Leader<'_>>
+{
+    match words
+    {
+        [Some("program"), Some(path), None, None] =>
+        {
+            let fits = path.len() <= ipc::procmgr_labels::CREATE_NAME_MAX;
+            (fits && objsig::name_is_install_path(path.as_bytes())).then_some(Leader::Program(path))
+        }
+        [Some("app"), Some(identifier), Some(entry), None] =>
+        {
+            (objsig::app::ident::is_identifier(identifier.as_bytes())
+                && objsig::app::ident::is_entry_name(entry.as_bytes()))
+            .then_some(Leader::App { identifier, entry })
+        }
+        _ => None,
+    }
+}
+
+/// Take one line of the profile `name` into `fields`.
+///
+/// # Errors
+/// [`ErrorKind::OwnerField`] for `owner`, [`ErrorKind::UnknownKey`],
+/// [`ErrorKind::Repeated`], [`ErrorKind::Value`] for a value outside its
+/// key's form, [`ErrorKind::Order`] for a `requires` list out of order and
+/// [`ErrorKind::SelfRequires`] for one naming `name`, each at the line.
+pub fn step<'a>(fields: &mut Fields<'a>, name: &str, entry: Entry<'a>) -> Result<(), Error>
+{
+    let refuse = at(entry.line);
+    if entry.key == OWNER_KEY
+    {
+        return Err(refuse(ErrorKind::OwnerField));
+    }
+    let Some(index) = KEYS.iter().position(|&key| key == entry.key)
+    else
+    {
+        return Err(refuse(ErrorKind::UnknownKey));
+    };
+    let Some(seen) = fields.lines.get_mut(index)
+    else
+    {
+        return Err(refuse(ErrorKind::UnknownKey));
+    };
+    if *seen != 0
+    {
+        return Err(refuse(ErrorKind::Repeated));
+    }
+    *seen = entry.line;
+    take(fields, index, name, entry.value).map_err(refuse)
+}
+
+/// Read `value` as the key at `index` of [`KEYS`] into `fields`.
+fn take<'a>(
+    fields: &mut Fields<'a>,
+    index: usize,
+    name: &str,
+    value: &'a str,
+) -> Result<(), ErrorKind>
+{
+    let key = KEYS.get(index).copied().unwrap_or_default();
+    let bad = ErrorKind::Value(key);
+    let bytes = value.as_bytes();
+    match index
+    {
+        key::LEADER => fields.leader = Some(leader(value).ok_or(bad)?),
+        key::PRESET =>
+        {
+            fields.preset = match value
+            {
+                "interactive" => Preset::Interactive,
+                "server" => Preset::Server,
+                _ => return Err(bad),
+            };
+        }
+        key::START =>
+        {
+            fields.start = match value
+            {
+                "open" => Start::Open,
+                "boot" => Start::Boot,
+                _ => return Err(bad),
+            };
+        }
+        key::REQUIRES =>
+        {
+            value::names(value).map_err(|fault| match fault
+            {
+                ListFault::Form => bad,
+                ListFault::Order => ErrorKind::Order,
+            })?;
+            if tokens(value).any(|required| required == name)
+            {
+                return Err(ErrorKind::SelfRequires);
+            }
+            fields.requires = value;
+        }
+        key::MEMORY_MAX => fields.memory_max = memory(bytes, bad)?,
+        key::SERVICES_SHARE => fields.services_share = memory(bytes, bad)?,
+        key::RESTART_LIMIT =>
+        {
+            let limit = value::decimal(bytes)
+                .and_then(|limit| u32::try_from(limit).ok())
+                .filter(|limit| (1..=RESTART_LIMIT_MAX).contains(limit))
+                .ok_or(bad)?;
+            fields.restart_limit = Some(limit);
+        }
+        key::RESTART_BACKOFF =>
+        {
+            let backoff = value::time_ms(bytes).filter(|&ms| ms > 0).ok_or(bad)?;
+            fields.restart_backoff_ms = Some(backoff);
+        }
+        key::HANGUP_GRACE => fields.hangup_grace_ms = value::time_ms(bytes).ok_or(bad)?,
+        key::PRIVATE_IMAGE => fields.private_image = value::yes_no(bytes).ok_or(bad)?,
+        _ => return Err(ErrorKind::UnknownKey),
+    }
+    Ok(())
+}
+
+/// A memory value: `none` (`None`) or a size in bytes; `bad` for any other.
+fn memory(value: &[u8], bad: ErrorKind) -> Result<Option<u64>, ErrorKind>
+{
+    if value == b"none"
+    {
+        return Ok(None);
+    }
+    value::size(value).map(Some).ok_or(bad)
+}
+
+/// The profile `name` the lines that set `fields` state, once the rules that
+/// span keys hold.
+///
+/// # Errors
+/// In this order: [`ErrorKind::MissingLeader`] at line 0;
+/// [`ErrorKind::RestartUnbounded`] at the line of the one restart field set;
+/// [`ErrorKind::ServerNotAtBoot`] at the later of the `preset` and
+/// `start` lines; [`ErrorKind::RestartNotServer`] at the earlier restart
+/// field's line;
+/// [`ErrorKind::ShareNotBelowMax`] at the later of the two memory lines.
+pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Error>
+{
+    let line = |index: usize| fields.lines.get(index).copied().unwrap_or(0);
+    let Some(leader) = fields.leader
+    else
+    {
+        return Err(at(0)(ErrorKind::MissingLeader));
+    };
+    let restart = restart(fields).map_err(|(index, kind)| at(line(index))(kind))?;
+    if fields.preset == Preset::Server && fields.start != Start::Boot
+    {
+        let later = line(key::PRESET).max(line(key::START));
+        return Err(at(later)(ErrorKind::ServerNotAtBoot));
+    }
+    if restart.is_some() && fields.preset != Preset::Server
+    {
+        let earlier = line(key::RESTART_LIMIT).min(line(key::RESTART_BACKOFF));
+        return Err(at(earlier)(ErrorKind::RestartNotServer));
+    }
+    if let (Some(max), Some(share)) = (fields.memory_max, fields.services_share)
+        && share >= max
+    {
+        let later = line(key::MEMORY_MAX).max(line(key::SERVICES_SHARE));
+        return Err(at(later)(ErrorKind::ShareNotBelowMax));
+    }
+    Ok(Profile {
+        name,
+        leader,
+        preset: fields.preset,
+        start: fields.start,
+        requires: fields.requires,
+        memory_max: fields.memory_max,
+        services_share: fields.services_share,
+        restart,
+        hangup_grace_ms: fields.hangup_grace_ms,
+        private_image: fields.private_image,
+    })
+}
+
+/// The restart `fields` set: `Some` when they state both
+/// `restart_limit` and `restart_backoff`, `None` when they state neither.
+///
+/// # Errors
+/// The index of the one restart key set, with [`ErrorKind::RestartUnbounded`]:
+/// a limit with no backoff, or a backoff with no limit.
+fn restart(fields: &Fields<'_>) -> Result<Option<Restart>, (usize, ErrorKind)>
+{
+    match (fields.restart_limit, fields.restart_backoff_ms)
+    {
+        (Some(limit), Some(backoff_ms)) => Ok(Some(Restart { limit, backoff_ms })),
+        (None, None) => Ok(None),
+        (Some(_), None) => Err((key::RESTART_LIMIT, ErrorKind::RestartUnbounded)),
+        (None, Some(_)) => Err((key::RESTART_BACKOFF, ErrorKind::RestartUnbounded)),
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    const CONSOLE: &str = "leader = program /bin/shell\n";
+
+    fn decode_str<'a>(name: &'a str, text: &'a str) -> Result<Profile<'a>, Error>
+    {
+        decode(name.as_bytes(), text.as_bytes())
+    }
+
+    fn refusal(text: &str) -> (usize, ErrorKind)
+    {
+        let error = decode_str("p", text).unwrap_err();
+        (error.line, error.kind)
+    }
+
+    // Defect caught: an unset key read as anything but its default, or a
+    // comment or blank line taken for a field.
+    #[test]
+    fn a_profile_that_sets_only_its_leader_takes_every_default()
+    {
+        let text = format!("# the console\n\n{CONSOLE}");
+        let profile = decode_str("console", &text).unwrap();
+        assert_eq!(
+            profile,
+            Profile {
+                name: "console",
+                leader: Leader::Program("/bin/shell"),
+                preset: Preset::Interactive,
+                start: Start::Open,
+                requires: "",
+                memory_max: None,
+                services_share: None,
+                restart: None,
+                hangup_grace_ms: 0,
+                private_image: false,
+            }
+        );
+        assert_eq!(profile.requires().count(), 0);
+    }
+
+    // Defect caught: a field read from another key's line, a unit or a list
+    // misread, so a session runs under another budget, order or grace.
+    #[test]
+    fn every_field_is_read_from_its_own_line()
+    {
+        let text = "leader = app org.seraph.leader main\n\
+                    preset = server\n\
+                    start = boot\n\
+                    requires = base logs\n\
+                    memory_max = 2G\n\
+                    services_share = 64M\n\
+                    restart_limit = 3\n\
+                    restart_backoff = 500ms\n\
+                    hangup_grace = 2s\n\
+                    private_image = yes\n";
+        let profile = decode_str("server", text).unwrap();
+        assert_eq!(
+            profile.leader,
+            Leader::App {
+                identifier: "org.seraph.leader",
+                entry: "main"
+            }
+        );
+        assert_eq!(profile.preset, Preset::Server);
+        assert_eq!(profile.start, Start::Boot);
+        assert_eq!(profile.requires().collect::<Vec<_>>(), ["base", "logs"]);
+        assert_eq!(profile.memory_max, Some(2 << 30));
+        assert_eq!(profile.services_share, Some(64 << 20));
+        assert_eq!(
+            profile.restart,
+            Some(Restart {
+                limit: 3,
+                backoff_ms: 500
+            })
+        );
+        assert_eq!(profile.hangup_grace_ms, 2000);
+        assert!(profile.private_image);
+    }
+
+    // Defect caught: a leader of neither form, or one with a relative or
+    // non-canonical path, an identifier of one component or a trailing word,
+    // taken, so sessiond creates what the signer did not name.
+    #[test]
+    fn a_leader_is_a_program_path_or_an_app_entry()
+    {
+        assert_eq!(leader("program   /a/b"), Some(Leader::Program("/a/b")));
+        let longest = format!("program /{}", "a".repeat(255));
+        assert!(leader(&longest).is_some());
+        let too_long = format!("program /{}", "a".repeat(256));
+        for bad in [
+            "",
+            "program",
+            "program a/b",
+            "program /a//b",
+            "program /a/../b",
+            "program /a/",
+            "program /a /b",
+            too_long.as_str(),
+            "app shell main",
+            "app org.seraph.shell",
+            "app org.seraph.shell Main",
+            "app org.seraph.shell main extra",
+            "service /a",
+        ]
+        {
+            assert_eq!(leader(bad), None, "{bad:?}");
+        }
+    }
+
+    // Defect caught: a profile applied in part when a line is at fault, or
+    // the fault reported at another line, so the log names the wrong line.
+    #[test]
+    fn a_line_at_fault_refuses_the_profile_with_its_line()
+    {
+        let cases: [(&str, usize, ErrorKind); 12] = [
+            ("leader = program /a\nmode = x\n", 2, ErrorKind::UnknownKey),
+            (
+                "leader = program /a\nLeader = program /b\n",
+                2,
+                ErrorKind::UnknownKey,
+            ),
+            (
+                "leader = program /a\nleader = program /b\n",
+                2,
+                ErrorKind::Repeated,
+            ),
+            (
+                "leader = program /a\nno separator\n",
+                2,
+                ErrorKind::NoSeparator,
+            ),
+            ("leader = program a\n", 1, ErrorKind::Value("leader")),
+            (
+                "# c\nleader = program /a\npreset = desktop\n",
+                3,
+                ErrorKind::Value("preset"),
+            ),
+            (
+                "leader = program /a\nstart = later\n",
+                2,
+                ErrorKind::Value("start"),
+            ),
+            (
+                "leader = program /a\nmemory_max = 0M\n",
+                2,
+                ErrorKind::Value("memory_max"),
+            ),
+            (
+                "leader = program /a\nservices_share = 1K\n",
+                2,
+                ErrorKind::Value("services_share"),
+            ),
+            (
+                "leader = program /a\nhangup_grace = 2\n",
+                2,
+                ErrorKind::Value("hangup_grace"),
+            ),
+            (
+                "leader = program /a\nprivate_image = on\n",
+                2,
+                ErrorKind::Value("private_image"),
+            ),
+            (
+                "leader = program /a\nrequires = \n",
+                2,
+                ErrorKind::Value("requires"),
+            ),
+        ];
+        for (text, line, kind) in cases
+        {
+            assert_eq!(refusal(text), (line, kind), "{text:?}");
+        }
+        assert_eq!(
+            Error {
+                line: 2,
+                kind: ErrorKind::Value("preset")
+            }
+            .to_string(),
+            "line 2: a value preset does not take"
+        );
+    }
+
+    // Defect caught: an owner taken from a profile, so a signer of a profile
+    // chooses whose storage its sessions write.
+    #[test]
+    fn owner_is_never_a_profile_field()
+    {
+        assert_eq!(
+            refusal("leader = program /a\nowner = 0123\n"),
+            (2, ErrorKind::OwnerField)
+        );
+    }
+
+    // Defect caught: a profile that requires itself, a repeat, or names out
+    // of order taken, so the start order waits forever or names one session
+    // twice.
+    #[test]
+    fn requires_is_ascending_and_never_names_the_profile()
+    {
+        assert_eq!(
+            refusal("leader = program /a\nrequires = b p\n"),
+            (2, ErrorKind::SelfRequires)
+        );
+        assert_eq!(
+            refusal("leader = program /a\nrequires = c b\n"),
+            (2, ErrorKind::Order)
+        );
+        assert_eq!(
+            refusal("leader = program /a\nrequires = b b\n"),
+            (2, ErrorKind::Order)
+        );
+        assert_eq!(
+            refusal("leader = program /a\nrequires = b B\n"),
+            (2, ErrorKind::Value("requires"))
+        );
+    }
+
+    // Defect caught: a profile with no leader taken, or one whose name is
+    // not of the name form, which the owner registry and the log key on.
+    #[test]
+    fn a_profile_needs_a_leader_and_a_name_of_the_name_form()
+    {
+        assert_eq!(
+            refusal("preset = interactive\n"),
+            (0, ErrorKind::MissingLeader)
+        );
+        assert_eq!(refusal(""), (0, ErrorKind::MissingLeader));
+        let longest = "a".repeat(objsig::app::ident::ENTRY_NAME_MAX);
+        decode_str(&longest, CONSOLE).unwrap();
+        let too_long = "a".repeat(objsig::app::ident::ENTRY_NAME_MAX + 1);
+        for bad in ["", "Console", "-a", "a b", "a/b", too_long.as_str()]
+        {
+            assert_eq!(
+                decode_str(bad, CONSOLE).unwrap_err(),
+                Error {
+                    line: 0,
+                    kind: ErrorKind::Name
+                },
+                "{bad:?}"
+            );
+        }
+    }
+
+    // Defect caught: a restart limit with no backoff, which would restart a
+    // failing server at once, or a backoff with no limit, which would
+    // restart it for ever; or an out-of-range limit.
+    #[test]
+    fn a_profile_restarts_only_with_both_its_limit_and_its_backoff()
+    {
+        let server = "leader = program /a\npreset = server\nstart = boot\n";
+        let with = |rest: &str| format!("{server}{rest}");
+        assert_eq!(
+            refusal(&with("restart_limit = 1\n")),
+            (4, ErrorKind::RestartUnbounded)
+        );
+        assert_eq!(
+            refusal(&with("private_image = no\nrestart_backoff = 1s\n")),
+            (5, ErrorKind::RestartUnbounded)
+        );
+        assert_eq!(decode_str("s", server).unwrap().restart, None);
+        let max = RESTART_LIMIT_MAX;
+        let both = with(&format!("restart_backoff = 1ms\nrestart_limit = {max}\n"));
+        let taken = decode_str("s", &both).unwrap();
+        assert_eq!(
+            taken.restart,
+            Some(Restart {
+                limit: max,
+                backoff_ms: 1
+            })
+        );
+        for bad in [
+            "restart_limit = 0",
+            &format!("restart_limit = {}", max + 1),
+            "restart_backoff = 0s",
+        ]
+        {
+            assert!(
+                matches!(
+                    refusal(&with(&format!("{bad}\n"))),
+                    (4, ErrorKind::Value(_))
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    // Defect caught: a server that waits for an interface no image binds it
+    // to, or an interactive profile sessiond restarts with no interface to
+    // hand it streams.
+    #[test]
+    fn a_server_starts_at_boot_and_only_a_server_restarts()
+    {
+        assert_eq!(
+            refusal("leader = program /a\npreset = server\n"),
+            (2, ErrorKind::ServerNotAtBoot)
+        );
+        assert_eq!(
+            refusal("leader = program /a\nstart = open\npreset = server\n"),
+            (3, ErrorKind::ServerNotAtBoot)
+        );
+        assert_eq!(
+            refusal("leader = program /a\nstart = boot\nrestart_backoff = 1s\nrestart_limit = 1\n"),
+            (3, ErrorKind::RestartNotServer)
+        );
+        // An interactive profile sessiond starts at boot, as the test profile.
+        decode_str("test", "leader = program /a\nstart = boot\n").unwrap();
+    }
+
+    // Defect caught: a services share at or above a finite session max,
+    // which leaves the jobs node no pages.
+    #[test]
+    fn services_share_lies_below_a_finite_memory_max()
+    {
+        assert_eq!(
+            refusal("leader = program /a\nmemory_max = 64M\nservices_share = 64M\n"),
+            (3, ErrorKind::ShareNotBelowMax)
+        );
+        assert_eq!(
+            refusal("leader = program /a\nservices_share = 1G\nmemory_max = 512M\n"),
+            (3, ErrorKind::ShareNotBelowMax)
+        );
+        let split = decode_str(
+            "p",
+            "leader = program /a\nmemory_max = 64M\nservices_share = 63M\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (split.memory_max, split.services_share),
+            (Some(64 << 20), Some(63 << 20))
+        );
+        let open = decode_str(
+            "p",
+            "leader = program /a\nmemory_max = none\nservices_share = 1G\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (open.memory_max, open.services_share),
+            (None, Some(1 << 30))
+        );
+    }
+
+    // Defect caught: a byte outside the alphabet, or a file past one
+    // verified read, decoded.
+    #[test]
+    fn a_file_is_printable_ascii_within_one_verified_read()
+    {
+        assert_eq!(
+            refusal("leader = program /a\n# caf\u{e9}\n"),
+            (2, ErrorKind::NotAscii)
+        );
+        assert_eq!(refusal("leader = program /a\0\n"), (1, ErrorKind::NotAscii));
+        let comment = "#".repeat(usize::try_from(crate::FILE_MAX).unwrap() - CONSOLE.len());
+        decode_str("p", &format!("{CONSOLE}{comment}")).unwrap();
+        assert_eq!(
+            refusal(&format!("{CONSOLE}{comment}#")),
+            (0, ErrorKind::TooLong)
+        );
+        decode_str("p", "leader = program /a\r\n\tprivate_image = yes\r\n").unwrap();
+    }
+}
+
+#[cfg(kani)]
+mod proofs
+{
+    //! The decoder of a profile proved in the induction form
+    //! (docs/testing.md § Bounded verification, Parser proofs): the leader of
+    //! four words in each case of its reading; one line's step from any state,
+    //! on every key with each outcome of its value; and the end check on any
+    //! state. [`decode`]'s loop over the lines (`svc_grammar::entries`,
+    //! proved in its crate), its name and alphabet reads, and [`leader`]'s
+    //! walk of a value's words (`crate::value::Tokens`) are the drivers the
+    //! replay test and the fuzz target check through `property::profile_holds`
+    //! and `property::leader_holds`. The value readers are proved in
+    //! `crate::value`.
+
+    use svc_grammar::Entry;
+
+    use super::{Fields, Leader, OWNER_KEY, Preset, Start};
+    use crate::property;
+
+    /// The leader of four words, each case of [`property::leader_of_holds`]'s
+    /// reading: no word; each form taken; each form with a word missing and
+    /// with a word too many; a path out of the install form, an identifier
+    /// and an entry out of theirs; a first word of neither form; a word after
+    /// a gap. The forms' predicates (`objsig::name_is_install_path`,
+    /// `objsig::app::ident::is_identifier`, `is_entry_name`) are the
+    /// `objsig` crate's and are reached here on both outcomes; this proves
+    /// the structure of the words around them. The bound covers the longest
+    /// word, `program`. Each case is its own call on constant words, so the
+    /// solver reads each word's length and bytes as constants.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn leader_of_holds_on_every_word_form()
+    {
+        property::leader_of_holds([None, None, None, None]);
+        property::leader_of_holds([Some("program"), None, None, None]);
+        property::leader_of_holds([Some("program"), Some("/a"), None, None]);
+        property::leader_of_holds([Some("program"), Some("a"), None, None]);
+        property::leader_of_holds([Some("program"), Some("/a"), Some("a"), None]);
+        property::leader_of_holds([Some("app"), Some("a.b"), Some("a"), None]);
+        property::leader_of_holds([Some("app"), Some("a"), Some("a"), None]);
+        property::leader_of_holds([Some("app"), Some("a.b"), Some("A"), None]);
+        property::leader_of_holds([Some("app"), Some("a.b"), None, None]);
+        property::leader_of_holds([Some("app"), Some("a.b"), Some("a"), Some("a")]);
+        property::leader_of_holds([Some("x"), Some("/a"), None, None]);
+        property::leader_of_holds([None, Some("/a"), None, None]);
+    }
+
+    /// One line of a profile named `p` with `key` and `value`, from any lines
+    /// already set. The harnesses below take each key of the format with each
+    /// outcome of its value (taken, each refusal), `owner` and a key of none,
+    /// split by key so each fits its bound. The value readers are proved on
+    /// every short value in `crate::value`, and the leader's structure in
+    /// [`leader_of_holds_on_every_word_form`]; these prove the step around
+    /// them: its key lookup, its repeat check and its setting of one field.
+    /// Each line is its own call on constant text, so the solver reads its
+    /// lengths and bytes as constants; the bound covers the longest key,
+    /// `restart_backoff`, 15 bytes, and the walk of [`KEYS`].
+    fn step_from_any_state(key: &str, value: &str)
+    {
+        let fields = Fields {
+            lines: kani::any(),
+            ..Fields::default()
+        };
+        let entry = Entry {
+            line: kani::any(),
+            key,
+            value,
+        };
+        property::profile_step_holds(&fields, "p", entry);
+    }
+
+    /// [`step_from_any_state`] on a leader taken.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn profile_step_holds_on_a_leader()
+    {
+        step_from_any_state("leader", "program /a");
+    }
+
+    /// [`step_from_any_state`] on a leader refused.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn profile_step_holds_on_a_refused_leader()
+    {
+        step_from_any_state("leader", "a");
+    }
+
+    /// [`step_from_any_state`] on `owner` and a key of none.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn profile_step_holds_on_owner_and_unknown_keys()
+    {
+        step_from_any_state(OWNER_KEY, "a");
+        step_from_any_state("mode", "a");
+    }
+
+    /// [`step_from_any_state`] on the preset and the start.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn profile_step_holds_on_preset_and_start()
+    {
+        step_from_any_state("preset", "interactive");
+        step_from_any_state("preset", "server");
+        step_from_any_state("preset", "x");
+        step_from_any_state("start", "open");
+        step_from_any_state("start", "boot");
+        step_from_any_state("start", "x");
+    }
+
+    /// [`step_from_any_state`] on the requirements.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn profile_step_holds_on_requires()
+    {
+        step_from_any_state("requires", "a b");
+        step_from_any_state("requires", "b a");
+        step_from_any_state("requires", "A");
+        step_from_any_state("requires", "a p");
+    }
+
+    /// [`step_from_any_state`] on the memory bound and the services' share.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn profile_step_holds_on_memory()
+    {
+        step_from_any_state("memory_max", "none");
+        step_from_any_state("memory_max", "10M");
+        step_from_any_state("memory_max", "x");
+        step_from_any_state("services_share", "none");
+        step_from_any_state("services_share", "10M");
+        step_from_any_state("services_share", "x");
+    }
+
+    /// [`step_from_any_state`] on the restart limit and backoff.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn profile_step_holds_on_restart()
+    {
+        step_from_any_state("restart_limit", "1");
+        step_from_any_state("restart_limit", "0");
+        step_from_any_state("restart_limit", "101");
+        step_from_any_state("restart_limit", "x");
+        step_from_any_state("restart_backoff", "10ms");
+        step_from_any_state("restart_backoff", "0ms");
+        step_from_any_state("restart_backoff", "x");
+    }
+
+    /// [`step_from_any_state`] on the hangup grace and the private image.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn profile_step_holds_on_grace_and_image()
+    {
+        step_from_any_state("hangup_grace", "1s");
+        step_from_any_state("hangup_grace", "x");
+        step_from_any_state("private_image", "yes");
+        step_from_any_state("private_image", "no");
+        step_from_any_state("private_image", "x");
+    }
+
+    /// The end check on any state: any lines set, a leader or none, either
+    /// preset and start, any memory, restart and grace values. The bound
+    /// covers the comparison of the profile's name and leader, of 2 bytes at
+    /// most.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn profile_finish_holds_on_any_state()
+    {
+        let fields = Fields {
+            lines: kani::any(),
+            leader: kani::any::<bool>().then_some(Leader::Program("/a")),
+            preset: if kani::any()
+            {
+                Preset::Server
+            }
+            else
+            {
+                Preset::Interactive
+            },
+            start: if kani::any()
+            {
+                Start::Boot
+            }
+            else
+            {
+                Start::Open
+            },
+            requires: "",
+            memory_max: kani::any(),
+            services_share: kani::any(),
+            restart_limit: kani::any(),
+            restart_backoff_ms: kani::any(),
+            hangup_grace_ms: kani::any(),
+            private_image: kani::any(),
+        };
+        property::profile_finish_holds("p", &fields);
+    }
+}

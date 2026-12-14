@@ -120,10 +120,25 @@ pub fn verified_read(req: &IpcMessage) -> Option<VerifiedRead<'_>>
 }
 
 /// The un-badged creator's set (init, and svcmgr's mint source): every role
-/// a process runs in. `Kernel` and `Init` are loaded by the bootloader
-/// alone, `BootModule` is the bootloader's permission alone, and `Data` is
-/// never code, so a bundle entry is started in the role it runs in.
-pub const LOADABLE: RoleSet = RoleSet::of(&[Role::Service, Role::Driver, Role::Program]);
+/// a process runs in, and the app role, in which its holder reads an app's
+/// files (`READ_APP_FILE`). `Kernel` and `Init` are loaded by the
+/// bootloader alone, `BootModule` is the bootloader's permission alone, and
+/// `Data` is never code, so a bundle entry is started in the role it runs
+/// in.
+pub const LOADABLE: RoleSet = RoleSet::of(&[Role::Service, Role::Driver, Role::Program, Role::App]);
+
+/// The roles an image is signed in: those a create verifies its object in,
+/// never the app role, whose object is a seal.
+const IMAGES: RoleSet = RoleSet::of(&[Role::Service, Role::Driver, Role::Program]);
+
+/// The roles a create by a creator whose set is `policy` verifies its
+/// image in: `policy` without the app role, so an app's seal, signed in that
+/// role, is never loaded as an image.
+#[must_use]
+pub const fn image_roles(policy: RoleSet) -> RoleSet
+{
+    policy.intersection(IMAGES)
+}
 
 /// The set of a child whose verified role set is `roles`, created by a
 /// creator whose set is `creator`: a program's creates load programs only,
@@ -391,15 +406,36 @@ mod tests
     }
 
     // Defect guarded: a creator's set holding the boot-module role, so a
-    // bundle entry starts as a boot module, not in the role it runs in.
+    // bundle entry starts as a boot module, not in the role it runs in; or
+    // one without the app role, so no service reads an app's files.
     #[test]
-    fn the_unbadged_set_holds_every_runtime_role_and_nothing_else()
+    fn the_unbadged_set_holds_every_runtime_role_and_the_app_role()
     {
         for role in Role::ALL
         {
-            let process = matches!(role, Role::Service | Role::Driver | Role::Program);
-            assert_eq!(LOADABLE.contains(role), process, "{role:?}");
+            let held = matches!(
+                role,
+                Role::Service | Role::Driver | Role::Program | Role::App
+            );
+            assert_eq!(LOADABLE.contains(role), held, "{role:?}");
         }
+    }
+
+    // Defect guarded: a create verifying its image in the app role, so a
+    // seal, which is signed in it, is loaded as an image; or an image role
+    // dropped from a creator's create.
+    #[test]
+    fn a_create_verifies_its_image_without_the_app_role()
+    {
+        let images = image_roles(LOADABLE);
+        assert!(!images.contains(Role::App));
+        for role in [Role::Service, Role::Driver, Role::Program]
+        {
+            assert!(images.contains(role), "{role:?}");
+        }
+        let program = RoleSet::of(&[Role::Program]);
+        assert_eq!(image_roles(child_roles(LOADABLE, program)), program);
+        assert!(!child_roles(LOADABLE, program).contains(Role::App));
     }
 
     #[test]

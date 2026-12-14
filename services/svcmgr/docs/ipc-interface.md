@@ -109,7 +109,7 @@ svcmgr mints the `devmgr.registry` publish cap
 `MINT_CLASS_SEND` cap (`CLASS_AUTHORITY`) with which it configures devmgr's device classes
 ([service-definitions.md § Device class files](service-definitions.md#device-class-files)), and
 the `SET_DRIVERS_DIR` cap (`DRIVERS_DIR_AUTHORITY`) from the devmgr-registry source, and publishes
-the four vfsd SENDs as they arrive (their badges ride through to the
+the five vfsd SENDs as they arrive (their badges ride through to the
 seeding recipe unchanged). A version
 mismatch in `data[1]`, or a malformed `CAPS` round (including one past the
 rounds the list takes, one whose rounds-left word disagrees with them, one

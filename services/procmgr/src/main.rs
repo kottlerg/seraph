@@ -22,6 +22,7 @@
     reason = "targets 64-bit only; u64/usize conversions lossless"
 )]
 
+mod app_read;
 mod arch;
 mod crash;
 mod death_queues;
@@ -40,6 +41,8 @@ use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labe
 // pipe/namespace logic moved onto an extension trait when `ProcessTable` was
 // extracted into the `procmgr-process-table` crate.
 use process::TableExt;
+use process_table::app_read::{Deadline, SealCache};
+use process_table::client_waits::ClientWaits;
 use std::os::seraph::startup_info;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -172,6 +175,8 @@ fn main() -> !
         sched_baseline: startup.sched_control_cap,
         trust_store,
         cert_cache: Mutex::new(objsig::CertificateCache::new()),
+        seal_cache: Mutex::new(SealCache::new()),
+        client_waits: Mutex::new(ClientWaits::new()),
     }));
 
     // The memmgr record image objects are sealed on, before any create.
@@ -215,6 +220,10 @@ fn main() -> !
 /// queue on the endpoint. A create that waits on a slow file server, on
 /// memmgr, or on the kernel holds one worker, and the others go on serving.
 const RECV_WORKERS: usize = 4;
+
+// The requests waiting on servers their senders chose leave one worker that
+// never waits on such a server (`process_table::client_waits`).
+const _: () = assert!(process_table::client_waits::WAITS_MAX == RECV_WORKERS - 1);
 
 /// The reaper: wait on the death queues, and on every wake drain them, reap
 /// each dead process, and make the checks a death calls for
@@ -676,6 +685,15 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
     // `BIND_DEATH_OBSERVER`, are refused on any other badge, so only the
     // creator chooses who observes the child; and a release token is served
     // `RELEASE_HOLD` alone.
+    // procmgr's app labels are checked against their request-gate rows
+    // (`procmgr_labels::APP_TABLE`) before anything reads them: their badge
+    // kind, word count and cap count. A refused request's caps are deleted.
+    if procmgr_labels::APP_LABELS.contains(&(label & 0xFFFF))
+        && let Err(refused) = ipc::gate::gate(&procmgr_labels::APP_TABLE, &req)
+    {
+        reply.set(refused.reply());
+        return;
+    }
     if let Some(code) = process_table::sender_refusal(label & 0xFFFF, req.badge)
     {
         release_caps(req.caps());
@@ -808,6 +826,11 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
         procmgr_labels::READ_VERIFIED =>
         {
             handle_read_verified(&req, ipc_buf, ctx, reply);
+        }
+
+        procmgr_labels::READ_APP_FILE =>
+        {
+            app_read::handle_read_app_file(&req, ipc_buf, ctx, reply);
         }
 
         procmgr_labels::SNAPSHOT =>
@@ -2560,55 +2583,22 @@ fn handle_read_verified(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, r
         reply.set_status(procmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    // The sender's account, whether its node is a reserve node, which the
-    // read session's node then is too (image::read_file), and whether its
+    // The sender's account, and whether its node is a reserve node, which
+    // the read session's node then is too (image::read_file), once its
     // signature policy admits the read's role.
-    let mut reserve = false;
-    let mut admitted = false;
-    let memmgr = {
-        let state = ctx.tables.lock();
-        state
-            .table
-            .find_by_badge(req.badge)
-            .map(|entry| {
-                reserve = entry.reserve;
-                admitted = read.admitted_by(entry.sign_roles);
-                entry.memmgr_send_cap
-            })
-            .map(|cap| {
-                if cap == 0
-                {
-                    None
-                }
-                else
-                {
-                    syscall::cap_derive(cap, syscall::RIGHTS_ALL).ok()
-                }
-            })
-    };
-    let memmgr = match memmgr
+    let (memmgr, reserve) = match sender_account(req.badge, ctx, |roles| read.admitted_by(roles))
     {
-        Some(Some(cap)) if !admitted =>
-        {
-            let _ = syscall::cap_delete(cap);
-            release_caps(&[file_cap]);
-            reply.set_status(procmgr_errors::UNAUTHORIZED);
-            return;
-        }
-        Some(Some(cap)) => process::CapGuard::new(cap),
-        Some(None) =>
+        Ok(account) => account,
+        Err(code) =>
         {
             release_caps(&[file_cap]);
-            reply.set_status(procmgr_errors::OUT_OF_MEMORY);
-            return;
-        }
-        None =>
-        {
-            release_caps(&[file_cap]);
-            reply.set_status(procmgr_errors::INVALID_BADGE);
+            reply.set_status(code);
             return;
         }
     };
+    // Counted among the requests waiting on servers their senders chose; a
+    // file read is never refused by the count.
+    let wait = app_read::ClientWait::file(&ctx.client_waits);
     let result = image::read_file(
         ctx.self_aspace,
         file_cap,
@@ -2619,6 +2609,7 @@ fn handle_read_verified(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, r
         },
         ipc_buf,
         image::Shape::Contiguous,
+        Deadline::NONE,
     )
     .and_then(|buffer| {
         let verified = image::verify(ctx, buffer.bytes(), read.name, read.roles())
@@ -2631,6 +2622,7 @@ fn handle_read_verified(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, r
         let run = buffer.into_read_only()?;
         Ok((body_len, digest, pin, run))
     });
+    drop(wait);
     match result
     {
         Ok((body_len, digest, pin, run)) =>
@@ -2645,6 +2637,57 @@ fn handle_read_verified(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, r
             reply_verified_run(&answer, &run, memmgr.cap(), ctx, ipc_buf, reply);
         }
         Err(code) => reply.set_status(code),
+    }
+}
+
+/// The account of the sender `badge`: a copy of its memmgr SEND, which the
+/// guard deletes, and whether its budget node is a system-reserve node; once
+/// its signature policy meets `admits`.
+///
+/// # Errors
+///
+/// `UNAUTHORIZED` when the policy does not meet `admits`; `OUT_OF_MEMORY`
+/// when the SEND cannot be copied, or the sender has none;
+/// `INVALID_BADGE` when no live process has the badge.
+fn sender_account(
+    badge: u64,
+    ctx: &ProcmgrCtx,
+    admits: impl FnOnce(objsig::RoleSet) -> bool,
+) -> Result<(process::CapGuard, bool), u64>
+{
+    let mut reserve = false;
+    let mut admitted = false;
+    let memmgr = {
+        let state = ctx.tables.lock();
+        state
+            .table
+            .find_by_badge(badge)
+            .map(|entry| {
+                reserve = entry.reserve;
+                admitted = admits(entry.sign_roles);
+                entry.memmgr_send_cap
+            })
+            .map(|cap| {
+                if cap == 0
+                {
+                    None
+                }
+                else
+                {
+                    syscall::cap_derive(cap, syscall::RIGHTS_ALL).ok()
+                }
+            })
+    };
+    match memmgr
+    {
+        Some(Some(cap)) if !admitted =>
+        {
+            let _ = syscall::cap_delete(cap);
+            Err(procmgr_errors::UNAUTHORIZED)
+        }
+        Some(Some(cap)) => Ok((process::CapGuard::new(cap), reserve)),
+        Some(None) => Err(procmgr_errors::OUT_OF_MEMORY),
+        None => Err(procmgr_errors::INVALID_BADGE),
     }
 }
 
@@ -3054,6 +3097,54 @@ struct CreateRequest<'a>
     relay: u64,
 }
 
+/// Read a create's object, `len` bytes from `source_cap` (which the read
+/// takes), once into a buffer granted on the child's `account`: a module's
+/// copy ([`image::read_module`]) or a file's ([`image::read_file`]), the
+/// latter counted among the requests waiting on servers their senders chose
+/// (`process_table::client_waits`), which never refuses it.
+///
+/// # Errors
+///
+/// The read's code.
+fn read_object(
+    ctx: &ProcmgrCtx,
+    source: ObjectSource,
+    source_cap: process::CapGuard,
+    len: u64,
+    account: image::Account,
+    ipc_buf: *mut u64,
+) -> Result<image::ImageBuffer, u64>
+{
+    match source
+    {
+        ObjectSource::Module =>
+        {
+            let buffer = image::read_module(
+                ctx.self_aspace,
+                source_cap.cap(),
+                len,
+                account.memmgr,
+                ipc_buf,
+            );
+            drop(source_cap);
+            buffer
+        }
+        ObjectSource::File =>
+        {
+            let _wait = app_read::ClientWait::file(&ctx.client_waits);
+            image::read_file(
+                ctx.self_aspace,
+                source_cap.disarm(),
+                len,
+                account,
+                ipc_buf,
+                image::Shape::BestEffort,
+                Deadline::NONE,
+            )
+        }
+    }
+}
+
 /// Create the child of a checked request: register it with memmgr, copy its
 /// argv and env, read its object once into a buffer on its account
 /// ([`image::read_module`], [`image::read_file`]), verify the copy under the
@@ -3133,33 +3224,22 @@ fn create_child(
     // Declared after `mms`, so on every exit the buffer drops first: its
     // frames are unmapped, their caps deleted and their runs released before
     // the registration's `PROCESS_DIED` or the child's entry takes over.
-    let buffer = match request.source
-    {
-        ObjectSource::Module =>
-        {
-            let buffer = image::read_module(
-                ctx.self_aspace,
-                request.source_cap.cap(),
-                request.len,
-                mms.cap(),
-                ipc_buf,
-            );
-            drop(request.source_cap);
-            buffer
-        }
-        ObjectSource::File => image::read_file(
-            ctx.self_aspace,
-            request.source_cap.disarm(),
-            request.len,
-            image::Account {
-                memmgr: mms.cap(),
-                reserve: sched.budget.reserve,
-            },
-            ipc_buf,
-            image::Shape::BestEffort,
-        ),
-    }?;
-    let verified = image::verify(ctx, buffer.bytes(), request.name, sched.sign_roles)
+    let account = image::Account {
+        memmgr: mms.cap(),
+        reserve: sched.budget.reserve,
+    };
+    let buffer = read_object(
+        ctx,
+        request.source,
+        request.source_cap,
+        request.len,
+        account,
+        ipc_buf,
+    )?;
+    // An image is verified in the creator's roles less the app role, in
+    // which a seal is signed.
+    let image_roles = process_table::sign_policy::image_roles(sched.sign_roles);
+    let verified = image::verify(ctx, buffer.bytes(), request.name, image_roles)
         .map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?;
     sched.sign_roles =
         process_table::sign_policy::child_roles(sched.sign_roles, verified.attrs.roles);
@@ -3401,4 +3481,12 @@ pub struct ProcmgrCtx
     /// the chain every object of one signer carries is checked once; a memo,
     /// copied out and back by each verification ([`image::verify`]).
     pub cert_cache: Mutex<objsig::CertificateCache>,
+    /// The roots of the app seals procmgr verified last, under their seal
+    /// hash and root pin (`process_table::app_read::SealCache`), which
+    /// `READ_APP_FILE` reads before it reads a seal.
+    pub seal_cache: Mutex<SealCache>,
+    /// The requests waiting on servers their senders chose
+    /// (`process_table::client_waits`): app requests, bounded per sender and
+    /// in all, and file creates and verified reads, counted.
+    pub client_waits: Mutex<ClientWaits>,
 }

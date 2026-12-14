@@ -28,6 +28,7 @@ members = [
     "services/swapd",
     "services/swapd/layout",
     "services/sessiond",
+    "services/sessiond/config",
     "services/sessiond/owners",
     "services/sessiond/table",
     "services/terminal",

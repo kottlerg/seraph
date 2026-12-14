@@ -43,7 +43,10 @@ impl core::fmt::Display for DmaError
 /// `dma_ep` is ([`devmgr_dma_labels::DMA_MAP`]) with `access`, and return the
 /// device address of their first byte. The call moves `memory_cap` to
 /// devmgr, which keeps it while the mapping stands, so a caller passes a
-/// derivation of the cap it goes on using.
+/// derivation of the cap it goes on using. Whatever the outcome,
+/// `memory_cap` is not left in the caller's `CSpace`: one a failed call or a
+/// refused transfer left there is deleted (docs/ipc-design.md § Message
+/// Format).
 ///
 /// # Safety
 /// `ipc_buf` must point to the calling thread's registered IPC buffer page.
@@ -69,8 +72,10 @@ pub unsafe fn dma_map(
         .cap(memory_cap)
         .build();
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
-    let reply = unsafe { ipc_call(dma_ep, &request, ipc_buf) }.map_err(DmaError::Call)?;
-    map_reply(&reply)
+    let reply = unsafe { ipc_call(dma_ep, &request, ipc_buf) };
+    // A cap the call moved has a stale handle, whose delete fails.
+    let _ = syscall::cap_delete(memory_cap);
+    map_reply(&reply.map_err(DmaError::Call)?)
 }
 
 /// The device address a [`devmgr_dma_labels::DMA_MAP`] reply gives: its

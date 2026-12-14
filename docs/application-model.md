@@ -81,7 +81,11 @@ it against its seal (§ The manifest). xtask's packer writes every image's store
 and its set, `/system/config/apps.set`, both empty since no program of the image is an app yet,
 and the test sets of the test apps in a services-layer image or a test image
 ([testing.md](testing.md) § Sysroot layout), refusing an app whose manifest does not decode or
-disagrees with its seal. No service reads a store or a set, and no grant exists.
+disagrees with its seal. procmgr reads a file an app's seal lists, for a process whose signature
+policy holds the app role, through `READ_APP_FILE`: it verifies the seal in the app role under the
+root pin and seal hash the reader passes, and checks the file against its line
+([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Label 38: `READ_APP_FILE`).
+No service reads a set, and no grant exists.
 
 ---
 
@@ -379,8 +383,10 @@ ceiling.
 
 **Where a grant is kept.**
 
-- Image grants are kept in the signed image configuration, `/system/config/grants/` (#2155), and
-  change only with the image.
+- Image grants are kept in the signed image configuration, `/system/config/grants/`, and change
+  only with the image. Their format is sessiond's
+  ([sessiond Configuration Formats](../services/sessiond/docs/configuration.md#image-grants)
+  § Image grants); sessiond's applying them is #2155's.
 - Machine grants are kept in the machine's configuration under `/data/machine/config/`: from a
   provisioning statement (#2156), and from on-box administration on the attention screen (#2173,
   v0.5.0).

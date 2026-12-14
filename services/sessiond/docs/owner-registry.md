@@ -21,9 +21,10 @@ An owner, and its identifier, are [docs/filesystem-layout.md](../../../docs/file
 Every other owner is recorded in the registry under its key:
 
 - **Kind**: a machine profile, or a space.
-- **Label**: the profile's or the space's name, 1 to `LABEL_MAX` (64) bytes of `a` to `z`, `0` to
-  `9`, `.`, `_`, `+` and `-`, the first a letter or a digit: the entry-name form of
-  [docs/signing.md](../../../docs/signing.md) § Seals and Sets.
+- **Label**: the profile's or the space's name, an entry name
+  (`objsig::app::ident::is_entry_name`): 1 to `objsig::app::ident::ENTRY_NAME_MAX` (64) bytes of
+  `a` to `z`, `0` to `9`, `.`, `_`, `+` and `-`, the first a letter or a digit, the form of
+  [docs/signing.md](../../../docs/signing.md) § Seals and Sets. `LABEL_MAX` is that bound.
 - **Source**: the configuration that defined it, the image's (the configuration role) or a
   provisioning statement (the machine-configuration role), and the 64-byte pin of the root that
   signed it.

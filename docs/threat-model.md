@@ -200,12 +200,16 @@ service executes as built, since procmgr verified it.
   mount probe (`PROBE_TIMEOUT_MS` in `services/vfsd/src/driver.rs`), its fall-through calls and
   its `FS_UNMOUNT` (`FALLTHROUGH_TIMEOUT_MS`, `FS_UNMOUNT_TIMEOUT_MS` in
   `services/vfsd/src/main.rs`); procmgr's calls on a caller-supplied file capability
-  (`FILE_CAP_CALL_TIMEOUT_MS` in `services/procmgr/src/image.rs`) and on a snapshot's account
+  (`FILE_CAP_CALL_TIMEOUT_MS` in `services/procmgr/src/image.rs`), each app read's calls on the
+  app's directory within one deadline for the request (`APP_REQUEST_DEADLINE_MS` in
+  `services/procmgr/process-table/src/app_read.rs`), and its calls on a snapshot's account
   (`ACCOUNT_CALL_TIMEOUT_MS` in `services/procmgr/src/snapshot.rs`); svcmgr's emergency writes to
   the serial driver (`services/svcmgr/src/emergency.rs`); and every log call
   (`LOG_CALL_TIMEOUT_MS` in `shared/log/src/lib.rs`). (3) Each per-client resource is bounded:
   a process's registered threads in procmgr (`REGISTERED_THREADS_MAX`, refused in
-  `services/procmgr/process-table/src/threads.rs`) and a device's DMA mappings in devmgr
+  `services/procmgr/process-table/src/threads.rs`), its app reads in flight, one per sender and
+  three in all, so they never hold every request worker (`WAITS_MAX` in
+  `services/procmgr/process-table/src/client_waits.rs`), and a device's DMA mappings in devmgr
   (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`). (4) A reply from a
   less-trusted server decodes under rule 1: no reply decode meets it whole yet; the nearest is a
   lookup reply's consumed count and kind (`PathWalk::advance` in
@@ -240,15 +244,15 @@ service executes as built, since procmgr verified it.
   `shared/ipc/fuzz/ipc/seeds/`: logd's decode of a `STREAM_RECORD` payload and of its query
   requests, a client's decode of logd's query replies, the snapshot object's header, entries, thread
   records and checkpoint section, svcmgr's name and stop-source codecs, memmgr's capture descriptors
-  and destination, a request's name block (`name_block`), procmgr's create name and its
+  and destination, a request's name block (`name_block`), procmgr's create name, its
   `READ_VERIFIED` request and reply (`procmgr_labels::ReadVerifiedRequest::decode`,
-  `ReadVerifiedReply::decode`), logd's sink control and flush requests and a client's decode of
-  their replies, memmgr's
-  grant reply and label classes, a stream label, vfsd's boot device record, a stop source's
-  candidates, procmgr's process and child list entries, a PCI function word, a `MINT_CLASS_SEND`
-  request's class name, an input event word, the reason a `QUERY_PROCESS` answer gives, the request
-  gate's decision on sessiond's three tables (`shared/ipc/src/gate.rs`), and the
-  decoders inside the syscall wrappers: a creator's bootstrap round, its positional slots, its named
+  `ReadVerifiedReply::decode`) and its `READ_APP_FILE` request (`ReadAppFileRequest::decode`),
+  logd's sink control and flush requests and a client's decode of their replies, memmgr's grant
+  reply and label classes, a stream label, vfsd's boot device record, a stop source's candidates,
+  procmgr's process and child list entries, a PCI function word, a `MINT_CLASS_SEND` request's class
+  name, an input event word, the reason a `QUERY_PROCESS` answer gives, the request gate's decision
+  on sessiond's three tables and procmgr's app table (`shared/ipc/src/gate.rs`), and the decoders
+  inside the syscall wrappers: a creator's bootstrap round, its positional slots, its named
   entries and a child's request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's
   ready, class and DMA calls (`shared/ipc/src/devmgr_client.rs`,
   `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's `MAKE_RESIDENT` and `MAKE_PRIVATE` replies
@@ -280,26 +284,29 @@ service executes as built, since procmgr verified it.
 - The fatal services do not yet meet the four rules everywhere. Requests are decoded by each
   dispatcher, under no shared property, until the request gate's conversions
   ([#1911](https://github.com/kottlerg/seraph/issues/1911) to
-  [#1915](https://github.com/kottlerg/seraph/issues/1915));
-  devmgr's PCI scan, message-capability and acpid request decoders
-  ([#1920](https://github.com/kottlerg/seraph/issues/1920)) and procmgr's create-blob and
-  memory-max decoders ([#1921](https://github.com/kottlerg/seraph/issues/1921)) carry no property,
-  fuzz target or proof. Every call of a fatal service to a less-trusted server, and every
-  per-client resource, that the Mitigations above do not name is a gap until the inventory of
-  [#1922](https://github.com/kottlerg/seraph/issues/1922) lists it with its bound; no reply from a
-  less-trusted server is yet decoded whole under rule 1. The calls known to wait unbounded and to
-  decode their replies in place are vfsd's to the block driver (`services/vfsd/src/partition.rs`,
-  and `BLK_RETIRE_PARTITION` and `REGISTER_PARTITION` in `services/vfsd/src/main.rs`), devmgr's
-  to the IOMMU driver (`call_on` in `services/devmgr/src/iommu.rs`) and its listing of the
-  drivers directory (`list_dir` in `services/devmgr/src/decls.rs`), procmgr's park call to the
-  crash service (`services/procmgr/src/crash.rs`), svcmgr's `SHUTDOWN` to the shutdown actuator
-  (`services/svcmgr/src/main.rs`), and every path walk of devmgr and vfsd into a filesystem
-  driver through `walk` in `shared/ns-client/src/lib.rs`, which checks the reply's label and
-  takes its first capability in place and leaves its capability count unchecked. vfsd's
-  `walk_root_mount_path` (`services/vfsd/src/main.rs`) bounds each lookup
-  (`FALLTHROUGH_TIMEOUT_MS`) but walks with no `PathWalk`: it checks the reply's label, reads its
-  kind word and takes its first capability in place, leaves its capability count unchecked, and
-  deletes no capability of a refused reply.
+  [#1915](https://github.com/kottlerg/seraph/issues/1915)); devmgr's PCI scan, message-capability
+  and acpid request decoders ([#1920](https://github.com/kottlerg/seraph/issues/1920)) and procmgr's
+  create-blob and memory-max decoders ([#1921](https://github.com/kottlerg/seraph/issues/1921))
+  carry no property, fuzz target or proof. Every call of a fatal service to a less-trusted server,
+  and every per-client resource, that the Mitigations above do not name is a gap until the inventory
+  of [#1922](https://github.com/kottlerg/seraph/issues/1922) lists it with its bound; procmgr's
+  `CREATE_FROM_FILE` and `READ_VERIFIED` requests count among the requests waiting on servers their
+  senders chose but are bounded neither per sender nor in all, so four of them whose file
+  capabilities name a server that does not answer hold every request worker for up to
+  `FILE_CAP_CALL_TIMEOUT_MS` a call ([#2375](https://github.com/kottlerg/seraph/issues/2375)); no
+  reply from a less-trusted server is yet decoded whole under rule 1. The calls known to wait
+  unbounded and to decode their replies in place are vfsd's to the block driver
+  (`services/vfsd/src/partition.rs`, and `BLK_RETIRE_PARTITION` and `REGISTER_PARTITION` in
+  `services/vfsd/src/main.rs`), devmgr's to the IOMMU driver (`call_on` in
+  `services/devmgr/src/iommu.rs`) and its listing of the drivers directory (`list_dir` in
+  `services/devmgr/src/decls.rs`), procmgr's park call to the crash service
+  (`services/procmgr/src/crash.rs`), svcmgr's `SHUTDOWN` to the shutdown actuator
+  (`services/svcmgr/src/main.rs`), and every path walk of devmgr and vfsd into a filesystem driver
+  through `walk` in `shared/ns-client/src/lib.rs`, which checks the reply's label and takes its
+  first capability in place and leaves its capability count unchecked. vfsd's `walk_root_mount_path`
+  (`services/vfsd/src/main.rs`) bounds each lookup (`FALLTHROUGH_TIMEOUT_MS`) but walks with no
+  `PathWalk`: it checks the reply's label, reads its kind word and takes its first capability in
+  place, leaves its capability count unchecked, and deletes no capability of a refused reply.
 
 ---
 
@@ -904,9 +911,18 @@ servers of a session's endpoints execute as built.
   words and the `:grant` suffix, one step of a list's walk from any point of it, and the first
   token the walk reads. The loops over svc-grammar's lines and over a list's tokens, the scan of the
   text's bytes and the accessors are left to `app-manifest`.
-- Each other decoder the planned mitigations add (the profile and image-policy grammar, and the
-  new requests of procmgr, sessiond, vfsd, logd and the view service) lands with its property,
-  seeds, fuzz target and proof harnesses in the Issue that builds it.
+- `sessiond-config` (`xtask/fuzz/targets/src/bin/sessiond-config.rs`) drives
+  `sessiond_config::property::sessiond_config_holds` over an input read as an image profile, image
+  policy and image grants, from the seeds in `services/sessiond/config/fuzz/sessiond-config/seeds/`:
+  each decoder against the property's own reading of its grammar, each step of its decoder, each
+  value read as each field's, and `check_profile` and `shutdown_grace_ms` on a profile and a policy
+  both taken. The crate's `proofs` modules prove the decoders' steps by induction: each value
+  reader on its short values and its one step, each profile, policy and grants line from any state
+  on each outcome of its value, an ask after any ask, the leader's words, and the profile's end
+  check.
+- Each other decoder the planned mitigations add (the new requests of procmgr, sessiond, vfsd,
+  logd and the view service) lands with its property, seeds, fuzz target and proof harnesses in
+  the Issue that builds it.
 
 **Gaps.**
 
@@ -986,9 +1002,9 @@ configuration role ([signing.md](signing.md)).
   record decoder over every record, the CRC-32C by its step, the walk of the file and the lookup.
   CI's gating `fuzz` job runs the target, and its `kani` jobs the proofs. sessiond does not read the
   registry yet ([#2136](https://github.com/kottlerg/seraph/issues/2136)).
-- The profile and image-policy grammar and the configuration reader's records land with their
-  properties, seeds, fuzz targets and proof harnesses in
-  [#2135](https://github.com/kottlerg/seraph/issues/2135) and
+- The profile, image-policy and image-grants decoders (`services/sessiond/config`) have the
+  `sessiond-config` fuzz target and their crate's proof harnesses. The configuration reader's
+  records land with their properties, seeds, fuzz targets and proof harnesses in
   [#2156](https://github.com/kottlerg/seraph/issues/2156).
 
 **Gaps.**

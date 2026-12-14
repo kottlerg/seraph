@@ -135,6 +135,9 @@ fn fs_write_page(file: u64, data: &[u8]) -> Result<u64, u64>
     // SAFETY: `va` is this case's reserved page, written only through a raw
     // copy above; no Rust reference into it is live.
     let _ = unsafe { syscall::mem_unmap(info.self_aspace, va, 1) };
+    // A page a refused transfer left here is freed; a moved one's handle is
+    // stale (docs/ipc-design.md § Message Format).
+    let _ = syscall::cap_delete(page);
     for &cap in reply.caps()
     {
         let _ = syscall::cap_delete(cap);

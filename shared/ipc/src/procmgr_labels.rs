@@ -1348,6 +1348,203 @@ pub fn read_verified_name(req: &crate::IpcMessage) -> Option<&[u8]>
     crate::name_block(req, READ_VERIFIED_NAME_WORD, CREATE_NAME_MAX)
 }
 
+/// Read a file an app's seal names, for the sender, and give it the file
+/// read-only once it matches the seal's line (docs/signing.md § Seals and
+/// Sets): the read of an app's data a launcher or a shell makes, with no
+/// process created. Sent on the sender's own procmgr cap, a client badge of
+/// kind 0; procmgr's request gate ([`APP_TABLE`]) refuses any other kind, a
+/// word count outside 18 to [`READ_APP_FILE_MAX_WORDS`] and a cap count
+/// other than one with `gate::REQUEST_REFUSED`.
+///
+/// Data words, [`ReadAppFileRequest`]: from word [`READ_APP_FILE_PIN_WORD`]
+/// the pin of the root the app's seal must chain to, from word
+/// [`READ_APP_FILE_HASH_WORD`] the seal hash (the SHA-512 of the seal's body,
+/// a set row's), each in [`APP_DIGEST_WORDS`] words, little-endian; from word
+/// [`READ_APP_FILE_PATH_WORD`] a name block (`crate::with_name_block`) holding
+/// the file's seal path, 1 to [`READ_APP_FILE_PATH_MAX`] bytes. `caps[0]` is
+/// the app's directory in its store, which procmgr walks and deletes.
+///
+/// procmgr verifies the directory's `seal` in the app role under the pin,
+/// under the identifier the seal's signed records name, and checks that its
+/// body's SHA-512 is the seal hash, or finds the seal in its seal cache under
+/// the pair; finds the path's line, in the seal's root or in the sub-listing
+/// that holds it (read and checked against its reference); and reads the
+/// file once into one run of frames on the sender's memmgr account, checked
+/// against the line's length and SHA-512.
+///
+/// Replies `SUCCESS` with [`ReadVerifiedReply`] in its data words, as
+/// [`READ_VERIFIED`] does: `data[0]` the file's length, `data[1]` and
+/// `data[2]` the run's region id and pages, the digest words the line's
+/// SHA-512 and the pin words the root's pin; `caps[0]` a Memory cap on the
+/// run carrying `RIGHTS_MEM_MAP` alone, whose first `data[0]` bytes are the
+/// file, released by the sender as a `READ_VERIFIED` run is. Refusals:
+/// `INVALID_ARGUMENT` for a request that does not decode, a path that is not
+/// a seal path, or a line of zero bytes or longer than
+/// [`READ_VERIFIED_IMAGE_MAX`];
+/// `UNAUTHORIZED` from a sender whose signature policy does not hold the app
+/// role; `LIMIT` when the sender has an app request in flight already, or
+/// procmgr's requests waiting on a client-supplied server are at their total,
+/// or a max of the sender's account refuses the run; `SIGNATURE_REFUSED`
+/// when no record verifies, or the signed root does not parse;
+/// `procmgr_errors::SEAL_MISMATCH`, `procmgr_errors::FILE_MISMATCH` and
+/// `procmgr_errors::NOT_IN_SEAL`; `IO_ERROR`, `OUT_OF_MEMORY` and
+/// `MAP_FAILED` as for [`READ_VERIFIED`]'s read, `IO_ERROR` also when the
+/// request's deadline passes. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § `READ_APP_FILE`.
+pub const READ_APP_FILE: u64 = 38;
+
+/// The data words of a SHA-512 digest or a root pin in an app request: 64
+/// bytes, little-endian in each word.
+pub const APP_DIGEST_WORDS: usize = 8;
+
+/// The first data word of a [`READ_APP_FILE`] request holding the root's
+/// pin.
+pub const READ_APP_FILE_PIN_WORD: usize = 0;
+
+/// The first data word of a [`READ_APP_FILE`] request holding the seal
+/// hash.
+pub const READ_APP_FILE_HASH_WORD: usize = READ_APP_FILE_PIN_WORD + APP_DIGEST_WORDS;
+
+/// The data word of a [`READ_APP_FILE`] request holding the path's name
+/// block.
+pub const READ_APP_FILE_PATH_WORD: usize = READ_APP_FILE_HASH_WORD + APP_DIGEST_WORDS;
+
+/// The longest seal path a [`READ_APP_FILE`] request carries: the seal
+/// format's (`objsig::app::ident::PATH_MAX`), which procmgr's process table
+/// checks this against.
+pub const READ_APP_FILE_PATH_MAX: usize = 255;
+
+/// The most data words a [`READ_APP_FILE`] request carries: the pin, the
+/// hash, the path's length word and its longest path.
+pub const READ_APP_FILE_MAX_WORDS: usize =
+    READ_APP_FILE_PATH_WORD + 1 + READ_APP_FILE_PATH_MAX.div_ceil(8);
+
+/// The fewest data words a [`READ_APP_FILE`] request carries: the pin, the
+/// hash, the path's length word and one word of path.
+pub const READ_APP_FILE_MIN_WORDS: usize = READ_APP_FILE_PATH_WORD + 2;
+
+const _: () = core::assert!(READ_APP_FILE_MAX_WORDS <= crate::MSG_DATA_WORDS_MAX);
+
+/// A [`READ_APP_FILE`] request's data words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadAppFileRequest<'a>
+{
+    /// The pin of the root the seal must chain to.
+    pub pin: [u8; 64],
+    /// The seal hash: the SHA-512 of the seal's body.
+    pub seal_hash: [u8; 64],
+    /// The file's seal path, 1 to [`READ_APP_FILE_PATH_MAX`] bytes; procmgr
+    /// judges its form.
+    pub path: &'a [u8],
+}
+
+impl<'a> ReadAppFileRequest<'a>
+{
+    /// The request `req` carries: `None` when its name block at
+    /// [`READ_APP_FILE_PATH_WORD`] is missing, empty, longer than
+    /// [`READ_APP_FILE_PATH_MAX`] or not covered by the words delivered
+    /// (`crate::name_block`); a name block, which follows the pin and the
+    /// hash, means their words were delivered.
+    #[must_use]
+    pub fn decode(req: &'a crate::IpcMessage) -> Option<Self>
+    {
+        let path = crate::name_block(req, READ_APP_FILE_PATH_WORD, READ_APP_FILE_PATH_MAX)?;
+        Some(Self {
+            pin: digest_at(req, READ_APP_FILE_PIN_WORD),
+            seal_hash: digest_at(req, READ_APP_FILE_HASH_WORD),
+            path,
+        })
+    }
+
+    /// Write the request's data words to `out` and return how many there
+    /// are: the request is label [`READ_APP_FILE`] with these words and the
+    /// app's directory in `caps[0]`. `None` when the path is empty or longer
+    /// than [`READ_APP_FILE_PATH_MAX`], which procmgr would refuse. The words
+    /// are written in place, as `crate::with_name_block` packs the path, so
+    /// the sender moves its message builder once.
+    #[must_use]
+    pub fn encode(&self, out: &mut [u64; READ_APP_FILE_MAX_WORDS]) -> Option<usize>
+    {
+        if self.path.is_empty() || self.path.len() > READ_APP_FILE_PATH_MAX
+        {
+            return None;
+        }
+        let digests = self.pin.as_chunks::<8>().0.iter();
+        let digests = digests.chain(self.seal_hash.as_chunks::<8>().0);
+        let (head, block) = out.split_at_mut(READ_APP_FILE_PATH_WORD);
+        for (word, chunk) in head.iter_mut().zip(digests)
+        {
+            *word = u64::from_le_bytes(*chunk);
+        }
+        let (len, path) = block.split_first_mut()?;
+        *len = self.path.len() as u64;
+        for (word, bytes) in path.iter_mut().zip(self.path.chunks(8))
+        {
+            let mut chunk = [0u8; 8];
+            chunk.get_mut(..bytes.len())?.copy_from_slice(bytes);
+            *word = u64::from_le_bytes(chunk);
+        }
+        Some(
+            READ_APP_FILE_PATH_WORD
+                .saturating_add(1)
+                .saturating_add(self.path.len().div_ceil(8)),
+        )
+    }
+}
+
+/// The 64 bytes of [`APP_DIGEST_WORDS`] data words of `req` from word
+/// `first`, each word's bytes little-endian; a word the request does not
+/// deliver reads as zero (`crate::IpcMessage::word`).
+fn digest_at(req: &crate::IpcMessage, first: usize) -> [u8; 64]
+{
+    let mut out = [0u8; 64];
+    for (i, chunk) in out.as_chunks_mut::<8>().0.iter_mut().enumerate()
+    {
+        *chunk = req.word(first.saturating_add(i)).to_le_bytes();
+    }
+    out
+}
+
+/// The operations of procmgr's app labels, as its request gate admits them
+/// ([`APP_TABLE`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppOp
+{
+    /// [`READ_APP_FILE`].
+    ReadFile,
+}
+
+/// The gate rows of procmgr's app labels: each on a client badge, kind 0,
+/// with any rights, since a process's own procmgr cap may carry
+/// [`DEATH_EQ_AUTHORITY`] or [`DEBUG_AUTHORITY`]. A row's counts are `u8`s,
+/// so the word counts are written as numbers, which the assert after
+/// [`APP_LABELS`] holds to [`READ_APP_FILE_MIN_WORDS`] and
+/// [`READ_APP_FILE_MAX_WORDS`].
+const APP_ROWS: [crate::gate::Row<AppOp>; 1] = [crate::gate::Row {
+    op: AppOp::ReadFile,
+    opcode: READ_APP_FILE,
+    mask: crate::gate::WHOLE_LABEL,
+    kind: Kind::CLIENT,
+    rights: crate::gate::Need::Nothing,
+    words: crate::gate::Count::between(18, 49),
+    caps: crate::gate::Count::exactly(1),
+}];
+
+/// The table procmgr checks each request of an app label against
+/// ([`APP_LABELS`]) before its handler runs. procmgr's other labels are
+/// checked by hand in its dispatcher.
+pub const APP_TABLE: crate::gate::Table<AppOp, crate::gate::BadgeLayout> =
+    crate::gate::Table::new(&APP_ROWS);
+
+/// procmgr's app labels, which [`APP_TABLE`] serves.
+pub const APP_LABELS: [u64; 1] = [READ_APP_FILE];
+
+const _: () = core::assert!(
+    APP_TABLE.serves_labels(&APP_LABELS)
+        && READ_APP_FILE_MIN_WORDS == 18
+        && READ_APP_FILE_MAX_WORDS == 49
+);
+
 /// Right of a client badge on procmgr's main endpoint, right 1 of kind 0,
 /// that authorises [`REGISTER_CRASH_SERVICE`], [`ATTACH_PROCESS`], [`LIST_PROCESSES`],
 /// [`DETACH_PROCESS`], [`MAKE_RESIDENT`], [`MAKE_PRIVATE`], [`SNAPSHOT`] and
@@ -1508,6 +1705,20 @@ mod proofs
         kani::assume(count <= words.len());
         property::read_verified_reply_holds(&words[..count]);
     }
+
+    /// Every request of up to 18 data words is decoded as a `READ_APP_FILE`
+    /// request exactly and read back as it was built: 18 words reach the pin,
+    /// the hash and a path of up to 8 bytes, and every refusal of the path's
+    /// name block. The decoder reads the pin and the hash by their places
+    /// alone, and the block as `name_block` does, whose own proof covers
+    /// longer blocks. The longest loop is the harness's fill of the 18 words,
+    /// so an unwind bound of 19 covers it.
+    #[kani::proof]
+    #[kani::unwind(19)]
+    fn every_read_app_file_request_is_decoded_in_place()
+    {
+        property::read_app_file_request_holds(&property::any_message::<18>());
+    }
 }
 
 #[cfg(test)]
@@ -1541,6 +1752,58 @@ mod tests
         assert_eq!(ReadVerifiedReply::decode(message.words()), Some(reply));
         let short = &words[..READ_VERIFIED_REPLY_WORDS - 1];
         assert_eq!(ReadVerifiedReply::decode(short), None);
+    }
+
+    // Defect caught: procmgr and its sender disagreeing on the place or the
+    // byte order of the pin, the hash or the path, so every app read is
+    // refused as another app's; or a request with no path, or a path past the
+    // seal format's longest, decoded as one procmgr could read.
+    #[test]
+    fn a_read_app_file_request_round_trips_and_refuses_a_bad_path()
+    {
+        use procmgr_labels::{
+            READ_APP_FILE, READ_APP_FILE_MAX_WORDS, READ_APP_FILE_PATH_MAX,
+            READ_APP_FILE_PATH_WORD, ReadAppFileRequest,
+        };
+        let long = [b'p'; READ_APP_FILE_PATH_MAX + 1];
+        let request = ReadAppFileRequest {
+            pin: core::array::from_fn(|i| u8::try_from(i).unwrap()),
+            seal_hash: core::array::from_fn(|i| u8::try_from(255 - i).unwrap()),
+            path: &long[..READ_APP_FILE_PATH_MAX],
+        };
+        let mut words = [0u64; READ_APP_FILE_MAX_WORDS];
+        let count = request.encode(&mut words).unwrap();
+        let msg = IpcMessage::builder(READ_APP_FILE)
+            .cap(7)
+            .words(0, &words[..count])
+            .build();
+        assert_eq!((msg.label, msg.caps()), (READ_APP_FILE, &[7][..]));
+        assert_eq!(msg.word_count(), READ_APP_FILE_MAX_WORDS);
+        assert_eq!(msg.word(0), u64::from_le_bytes([0, 1, 2, 3, 4, 5, 6, 7]));
+        assert_eq!(
+            msg.word(8),
+            u64::from_le_bytes([255, 254, 253, 252, 251, 250, 249, 248])
+        );
+        assert_eq!(ReadAppFileRequest::decode(&msg), Some(request));
+        let empty = ReadAppFileRequest {
+            path: b"",
+            ..request
+        };
+        assert!(empty.encode(&mut words).is_none());
+        let longer = ReadAppFileRequest {
+            path: &long,
+            ..request
+        };
+        assert!(longer.encode(&mut words).is_none());
+        let bare = IpcMessage::builder(READ_APP_FILE)
+            .word(READ_APP_FILE_PATH_WORD - 1, 1)
+            .build();
+        assert_eq!(ReadAppFileRequest::decode(&bare), None);
+        let over = IpcMessage::builder(READ_APP_FILE)
+            .word(READ_APP_FILE_PATH_WORD, READ_APP_FILE_PATH_MAX as u64 + 1)
+            .bytes(READ_APP_FILE_PATH_WORD + 1, &long)
+            .build();
+        assert_eq!(ReadAppFileRequest::decode(&over), None);
     }
 
     // Defect caught: a request of no bytes, or with no name, decoded as one

@@ -206,7 +206,7 @@ pub fn decode<'a>(name: &'a [u8], bytes: &'a [u8]) -> Result<Profile<'a>, Error>
 }
 
 /// `name` as text when it is of the name form.
-fn profile_name(name: &[u8]) -> Result<&str, Error>
+pub(crate) fn profile_name(name: &[u8]) -> Result<&str, Error>
 {
     let refused = Error {
         line: 0,

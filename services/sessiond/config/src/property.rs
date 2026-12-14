@@ -22,6 +22,7 @@
 
 use svc_grammar::{Entry, MissingEquals};
 
+use crate::grants::{self, Grants};
 use crate::policy::{self, Conflict, Line, Policy, Seen};
 use crate::profile::{self, Fields, Leader, Preset, Profile, RESTART_LIMIT_MAX, Restart, Start};
 use crate::value::{self, ListFault, TIME_MAX_MS};
@@ -32,10 +33,11 @@ use crate::{Error, ErrorKind, FILE_MAX};
 const NAMES: [&str; 5] = ["console", "test", "base", "p", "Console"];
 
 /// Check the decoders' contract on `input`: its first byte picks the profile
-/// name ([`NAMES`]); the rest, up to its first NUL byte, is read as that
-/// profile, and what follows the NUL as image policy (the whole rest when it
-/// holds no NUL); each line of the rest is read by every value reader; and a
-/// profile and a policy both taken are judged together.
+/// name ([`NAMES`]); the rest, split at its NUL bytes, is read as that
+/// profile, as image policy and as that profile's image grants, the first,
+/// second and third parts (the whole rest for a part the rest lacks); each
+/// line of the rest is read by every value reader; and a profile and a policy
+/// both taken are judged together.
 ///
 /// # Panics
 ///
@@ -47,14 +49,10 @@ pub fn sessiond_config_holds(input: &[u8])
         .get(usize::from(*selector).checked_rem(NAMES.len()).unwrap_or(0))
         .copied()
         .unwrap_or("p");
-    let (profile_bytes, policy_bytes) = match rest.iter().position(|&b| b == 0)
-    {
-        Some(nul) => (
-            rest.get(..nul).unwrap_or_default(),
-            rest.get(nul.saturating_add(1)..).unwrap_or_default(),
-        ),
-        None => (rest, rest),
-    };
+    let mut parts = rest.split(|&b| b == 0);
+    let profile_bytes = parts.next().unwrap_or_default();
+    let policy_bytes = parts.next().unwrap_or(rest);
+    let grants_bytes = parts.next().unwrap_or(rest);
     for line in rest.split(|&b| b == b'\n')
     {
         values_hold(line);
@@ -67,6 +65,7 @@ pub fn sessiond_config_holds(input: &[u8])
             );
         }
     }
+    grants_holds(name.as_bytes(), grants_bytes);
     let taken = profile_holds(name.as_bytes(), profile_bytes);
     let decoded = policy_holds(policy_bytes);
     if let (Some(profile), Some(policy)) = (taken, decoded)
@@ -1015,6 +1014,242 @@ pub(crate) fn policy_holds(bytes: &[u8]) -> Option<Policy<'_>>
     Some(policy)
 }
 
+/// How the line `key = value` of image grants reads by the formats
+/// document's § Image grants: the refusal of a key other than `grant`; of a
+/// value whose first word is no identifier, whose second is no entry, that
+/// has no word after them, or a word after them `app_manifest::ask` does
+/// not take (each a value refusal); and of asks not strictly ascending, in
+/// word order. Else the identifier and the entry.
+fn grant_line_reading<'a>(key: &str, value: &'a str) -> Result<(&'a [u8], &'a [u8]), ErrorKind>
+{
+    let bad = ErrorKind::Value("grant");
+    if key != "grant"
+    {
+        return Err(ErrorKind::UnknownKey);
+    }
+    let mut all = words(value);
+    let identifier = all
+        .next()
+        .filter(|word| objsig::app::ident::is_identifier(word))
+        .ok_or(bad)?;
+    let entry = all
+        .next()
+        .filter(|word| objsig::app::ident::is_entry_name(word))
+        .ok_or(bad)?;
+    let mut last: Option<&[u8]> = None;
+    for word in all
+    {
+        if app_manifest::ask(word).is_err()
+        {
+            return Err(bad);
+        }
+        if last.is_some_and(|last| word <= last)
+        {
+            return Err(ErrorKind::Order);
+        }
+        last = Some(word);
+    }
+    last.map(|_| (identifier, entry)).ok_or(bad)
+}
+
+/// [`grants::ask_step`] judges the ask `token` after `last` as
+/// [`grant_line_reading`] judges a word after the one before it.
+pub(crate) fn ask_step_holds(last: Option<&str>, token: &str)
+{
+    let read = if app_manifest::ask(token.as_bytes()).is_err()
+    {
+        Err(ErrorKind::Value("grant"))
+    }
+    else if last.is_some_and(|last| token.as_bytes() <= last.as_bytes())
+    {
+        Err(ErrorKind::Order)
+    }
+    else
+    {
+        Ok(())
+    };
+    assert_eq!(grants::ask_step(last, token), read, "an ask misjudged");
+}
+
+/// [`grants::line`] reads `key = value` as [`grant_line_reading`] does: the
+/// same refusal, or the same identifier and entry with the asks of the
+/// words after them, in order.
+pub(crate) fn grant_line_holds(key: &str, value: &str)
+{
+    let got = grants::line(key, value);
+    let read = grant_line_reading(key, value);
+    let same = match (got, read)
+    {
+        (Ok(grant), Ok((identifier, entry))) =>
+        {
+            grant.identifier.as_bytes() == identifier
+                && grant.entry.as_bytes() == entry
+                && grant.asks().eq(words(value)
+                    .skip(2)
+                    .filter_map(|word| app_manifest::ask(word).ok()))
+        }
+        (Err(got), Err(read)) => got == read,
+        (Ok(_), Err(_)) | (Err(_), Ok(_)) => false,
+    };
+    assert!(same, "a grant line misread");
+    let before = core::iter::once(None).chain(value::tokens(value).skip(2).map(Some));
+    for (token, last) in value::tokens(value).skip(2).zip(before)
+    {
+        ask_step_holds(last, token);
+    }
+}
+
+/// What the grants line `entry` does to `seen`: [`grant_line_reading`]'s
+/// refusal; the refusal of an identifier and entry not above the last
+/// line's, the identifier compared first; else they are made the last.
+pub(crate) fn grants_step_reading<'a>(
+    seen: &mut grants::Seen<'a>,
+    entry: Entry<'a>,
+) -> Result<(), Error>
+{
+    let fail = |kind| Error {
+        line: entry.line,
+        kind,
+    };
+    let (identifier, name) = grant_line_reading(entry.key, entry.value).map_err(fail)?;
+    if let Some((last_identifier, last_name)) = seen.last
+    {
+        let above = match identifier.cmp(last_identifier.as_bytes())
+        {
+            core::cmp::Ordering::Greater => true,
+            core::cmp::Ordering::Equal => name > last_name.as_bytes(),
+            core::cmp::Ordering::Less => false,
+        };
+        if !above
+        {
+            return Err(fail(ErrorKind::Order));
+        }
+    }
+    let text = |word: &'a [u8]| core::str::from_utf8(word).unwrap_or_default();
+    seen.last = Some((text(identifier), text(name)));
+    Ok(())
+}
+
+/// [`grants::step`] takes `entry` into `seen` as [`grants_step_reading`]
+/// does: the same refusal, or the same state after it.
+pub(crate) fn grants_step_holds<'a>(seen: &grants::Seen<'a>, entry: Entry<'a>)
+{
+    let mut got = *seen;
+    let mut read = *seen;
+    let taken = grants::step(&mut got, entry);
+    assert_eq!(
+        taken,
+        grants_step_reading(&mut read, entry),
+        "a grants line misread"
+    );
+    if taken.is_ok()
+    {
+        assert_eq!(got, read, "a grants line kept another state");
+    }
+}
+
+/// How the image grants `bytes` of the profile `name` read by the formats
+/// document: the refusal of a name not of the name form at line 0, then the
+/// text of the alphabet, then each line read in order.
+fn grants_reading(name: &[u8], bytes: &[u8]) -> Result<(), Error>
+{
+    if !objsig::app::ident::is_entry_name(name)
+    {
+        return Err(Error {
+            line: 0,
+            kind: ErrorKind::Name,
+        });
+    }
+    let text = text_reading(bytes)?;
+    let mut seen = grants::Seen::default();
+    for entry in svc_grammar::entries(text)
+    {
+        let entry = entry.map_err(|MissingEquals(line)| Error {
+            line,
+            kind: ErrorKind::NoSeparator,
+        })?;
+        grants_step_reading(&mut seen, entry)?;
+    }
+    Ok(())
+}
+
+/// [`grants::decode`] takes the image grants `bytes` of the profile `name`
+/// as [`grants_reading`] does, each of its lines as [`grant_line_holds`]
+/// and [`grants_step_holds`] state; and taken grants answer as their lines
+/// state: every line in order, and for each of the first
+/// [`ANSWERS_CHECKED`] lines' identifiers and entries, the grant of exactly
+/// the line that names both. Returns the taken grants.
+pub(crate) fn grants_holds<'a>(name: &'a [u8], bytes: &'a [u8]) -> Option<Grants<'a>>
+{
+    let got = grants::decode(name, bytes);
+    assert_eq!(
+        got.map(|_| ()),
+        grants_reading(name, bytes),
+        "image grants misread"
+    );
+    let text = core::str::from_utf8(bytes).ok()?;
+    let mut seen = grants::Seen::default();
+    for entry in svc_grammar::entries(text)
+    {
+        let Ok(entry) = entry
+        else
+        {
+            break;
+        };
+        grant_line_holds(entry.key, entry.value);
+        grants_step_holds(&seen, entry);
+        if grants::step(&mut seen, entry).is_err()
+        {
+            break;
+        }
+    }
+    let taken = got.ok()?;
+    assert_eq!(
+        taken.profile.as_bytes(),
+        name,
+        "image grants of another profile"
+    );
+    let stated = || {
+        svc_grammar::entries(text)
+            .filter_map(Result::ok)
+            .map(|entry| entry.value)
+    };
+    assert!(
+        taken
+            .lines()
+            .map(|grant| (grant.identifier, grant.entry))
+            .eq(stated().filter_map(|value| {
+                let mut all = value::tokens(value);
+                Some((all.next()?, all.next()?))
+            })),
+        "image grants listed other lines"
+    );
+    let pairs = || {
+        taken
+            .lines()
+            .map(|grant| (grant.identifier, grant.entry))
+            .take(ANSWERS_CHECKED)
+    };
+    for (identifier, _) in pairs()
+    {
+        for (_, entry) in pairs()
+        {
+            let line = stated().find(|value| {
+                let mut all = words(value);
+                all.next() == Some(identifier.as_bytes()) && all.next() == Some(entry.as_bytes())
+            });
+            assert_eq!(
+                taken
+                    .for_entry(identifier, entry)
+                    .map(|grant| grant.asks().count()),
+                line.map(|value| words(value).count().saturating_sub(2)),
+                "an entry granted another line's asks"
+            );
+        }
+    }
+    Some(taken)
+}
+
 /// [`policy::check_profile`] refuses `profile` exactly when it starts at
 /// boot and a line of image policy `policy_bytes` (decoded as `policy`)
 /// lets an interface open it.
@@ -1102,31 +1337,43 @@ mod tests
         }
     }
 
-    /// The profile and the policy `input` holds, each when taken.
-    fn taken(input: &[u8]) -> (Option<Profile<'_>>, Option<Policy<'_>>)
+    /// The profile, the policy and the grants `input` holds, each when
+    /// taken.
+    fn taken(input: &[u8]) -> (Option<Profile<'_>>, Option<Policy<'_>>, Option<Grants<'_>>)
     {
         let (selector, rest) = input.split_first().unwrap();
         let name = NAMES[usize::from(*selector) % NAMES.len()];
-        let (profile, policy) = match rest.iter().position(|&b| b == 0)
-        {
-            Some(nul) => (&rest[..nul], &rest[nul + 1..]),
-            None => (rest, rest),
-        };
+        let mut parts = rest.split(|&b| b == 0);
+        let profile = parts.next().unwrap();
+        let policy = parts.next().unwrap_or(rest);
+        let grants = parts.next().unwrap_or(rest);
         (
             profile::decode(name.as_bytes(), profile).ok(),
             policy::decode(policy).ok(),
+            grants::decode(name.as_bytes(), grants).ok(),
         )
     }
 
     // Defect caught: seeds that no longer reach a taken profile of each
-    // preset, a restarting server, a policy that binds and ranks, or a boot
-    // profile judged against a policy, so the fuzz target starts from
-    // refusals alone.
+    // preset, a restarting server, a policy that binds and ranks, a boot
+    // profile judged against a policy, or grants of several lines and asks,
+    // so the fuzz target starts from refusals alone.
     #[test]
-    fn the_seeds_reach_each_preset_a_restart_and_a_binding_policy()
+    fn the_seeds_reach_each_preset_a_restart_a_binding_policy_and_grants()
     {
         let seeds = fuzz_inputs(&["seeds"]);
-        let pairs: Vec<_> = seeds.iter().map(|seed| taken(seed)).collect();
+        let all: Vec<_> = seeds.iter().map(|seed| taken(seed)).collect();
+        assert!(
+            all.iter()
+                .any(|(_, _, grants)| grants.is_some_and(|grants| {
+                    grants.lines().count() > 1
+                        && grants.lines().any(|grant| grant.asks().count() > 1)
+                }))
+        );
+        let pairs: Vec<_> = all
+            .iter()
+            .map(|(profile, policy, _)| (*profile, *policy))
+            .collect();
         let profiles = || pairs.iter().filter_map(|(profile, _)| profile.as_ref());
         assert!(profiles().any(|p| p.preset == Preset::Interactive && p.start == Start::Open));
         assert!(profiles().any(|p| p.restart.is_some()));

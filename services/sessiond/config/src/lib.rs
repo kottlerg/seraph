@@ -25,6 +25,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod grants;
 pub mod policy;
 pub mod profile;
 #[cfg(any(test, kani, fuzzing))]

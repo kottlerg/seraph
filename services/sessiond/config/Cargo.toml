@@ -13,6 +13,9 @@ publish.workspace = true
 doctest = false
 
 [dependencies]
+# The reader of one ask in the manifest's vocabulary (`app_manifest::ask`),
+# through which image grants read each ask granted.
+app-manifest = { path = "../../../shared/app-manifest" }
 # `procmgr_labels::READ_VERIFIED_MAX` bounds a file, which sessiond reads in
 # one verified read; `procmgr_labels::CREATE_NAME_MAX` bounds a program
 # leader's path; `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` clamps the

@@ -104,19 +104,23 @@ copy of its liveness cap outside the driver, by `FS_UNMOUNT`, or by the driver's
 ## Host tests
 
 The pool, its paged index and the sweep schedule are pure and tested on the host
-(`cargo xtask test`); each invariant above is established by these tests:
+(`cargo xtask test`); each invariant above is established by these tests. Beside them, the
+model-based property in `src/pool_model.rs` drives seeded random sequences of every pool call a
+driver may make against a reference model and checks every invariant of the pool after each
+call, under an index source that gives every page, one that refuses every doubling, one that
+refuses every page, and an id counter that runs out:
 
 | Invariant | Tests (`src/pool.rs` unless named) |
 |---|---|
 | An id is never reused, and resolves only by its kind | `an_id_never_resolves_again_once_its_record_goes`, `a_session_resolves_by_its_id_with_its_fields`, `a_spent_counter_refuses_sessions_and_opens_and_places_nothing` |
-| No slot is reused while a record holds it; live words survive churn | `live_records_keep_their_words_through_churn_across_pages`, `an_open_keeps_its_fields_and_its_state_words` |
-| A reused slot starts zeroed | `a_reused_slot_starts_an_open_with_zero_state_and_no_held_page` |
-| A session's first page lives with it; a later page returns when it empties | `the_first_page_is_held_while_its_session_lives`, `a_full_session_asks_for_a_page_and_a_later_page_returns_when_it_empties`, `a_held_page_in_a_later_page_returns_that_page_when_unheld` |
+| No slot is reused while a record holds it; live words survive churn | `live_records_keep_their_words_through_churn_across_pages`, `an_open_keeps_its_fields_and_its_state_words`, and the property |
+| A reused slot starts zeroed | `a_reused_slot_starts_an_open_with_zero_state_and_no_held_page`, and the property |
+| A session's first page lives with it; a later page returns when it empties | `the_first_page_is_held_while_its_session_lives`, `a_full_session_asks_for_a_page_and_a_later_page_returns_when_it_empties`, `a_held_page_in_a_later_page_returns_that_page_when_unheld`, and the property |
 | A refused page leaves no record and takes no id | `a_session_on_an_unmapped_page_is_refused_and_takes_no_id` |
-| Held pages are bounded, given back once, queued once | `held_pages_are_kept_bounded_and_given_back` |
+| Held pages are bounded, given back once, queued once | `held_pages_are_kept_bounded_and_given_back`, and the property |
 | A session end returns everything and spares the others | `a_session_end_returns_every_record_and_page_and_spares_the_others`, `the_session_list_unlinks_from_its_middle` |
 | The close of a node reaches every session | `the_opens_of_a_node_go_from_every_session_with_their_pages` |
-| The index stays bounded and loses nothing | `the_index_grows_with_its_records_and_shrinks_after_them`, `a_refused_index_page_lengthens_the_chains_and_loses_no_record`, `links_refuse_headers_and_out_of_range_places` |
+| The index stays bounded and loses nothing | `the_index_grows_with_its_records_and_shrinks_after_them`, `a_refused_index_page_lengthens_the_chains_and_loses_no_record`, `links_refuse_headers_and_out_of_range_places`, and the property |
 | Sweeps fall due on their schedule | `src/sweep.rs`: `a_sweep_falls_due_after_the_floor_while_few_sessions_live`, `a_sweep_that_leaves_many_live_sessions_waits_for_as_many_more` |
 | A paged table keeps its records' words and pages | `src/paged.rs`: every test |
 
@@ -140,6 +144,7 @@ session/
     ├── page.rs                 # Page and PageStore: the pages the pure code reaches by number
     ├── paged.rs                # PageSource, PagedWords, PagedU32: tables in granted pages
     ├── pool.rs                 # SessionPool: session, open and held-page records
+    ├── pool_model.rs           # The pool's model-based property (test only)
     ├── sweep.rs                # SweepSchedule: when FS_SESSION sweeps
     ├── charged.rs              # Grant, PageWindow, request_page, release_page (seraph)
     ├── sessions.rs             # Sessions: the driver's table and its cap calls (seraph)

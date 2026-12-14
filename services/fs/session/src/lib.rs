@@ -31,6 +31,8 @@ pub mod donation;
 pub mod page;
 pub mod paged;
 pub mod pool;
+#[cfg(test)]
+mod pool_model;
 #[cfg(target_os = "seraph")]
 pub mod request;
 #[cfg(target_os = "seraph")]

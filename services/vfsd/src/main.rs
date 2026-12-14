@@ -27,6 +27,7 @@ mod driver;
 mod partition;
 mod restart;
 mod role_guids;
+mod sessions;
 mod watch;
 mod worker;
 mod worker_pool;
@@ -431,6 +432,16 @@ fn main() -> !
         ipc::setup_failure::exit();
     };
 
+    let tree = storage_layout_tree();
+    let Some(sessions) = tree
+        .find(OWNERS_PATH)
+        .and_then(|owners| sessions::Sessions::new(caps.self_aspace, owners))
+    else
+    {
+        std::os::seraph::log!(emergency: "FATAL: session table setup failed");
+        ipc::setup_failure::exit();
+    };
+
     let boot_module_cap = caps.fatfs_module_cap;
     let runtime: &'static VfsdRuntime = Box::leak(Box::new(VfsdRuntime {
         caps,
@@ -441,10 +452,11 @@ fn main() -> !
         boot_module_cap: Mutex::new(boot_module_cap),
         namespace_ep,
         system_root_cap,
-        root_backend: Mutex::new(storage_layout_tree()),
+        root_backend: Mutex::new(tree),
         swap: Mutex::new(swap::SwapPartition::new()),
         boot_disk,
         statement: OnceLock::new(),
+        sessions,
     }));
 
     // Spawn the namespace dispatcher first: the `/esp` self-mount below
@@ -547,6 +559,9 @@ pub struct VfsdRuntime
     /// the root mount ([`read_statement`]); unset until then, and read as
     /// naming nothing ([`VfsdRuntime::statement`]).
     pub statement: OnceLock<storage_statement::Statement>,
+    /// The session minters' sessions and owners watches
+    /// ([`sessions::Sessions`]).
+    pub sessions: sessions::Sessions,
 }
 
 impl VfsdRuntime
@@ -646,11 +661,18 @@ fn service_loop(rt: &'static VfsdRuntime) -> !
 fn dispatch_service_request(
     recv: &IpcMessage,
     ipc_buf: *mut u64,
-    rt: &VfsdRuntime,
+    rt: &'static VfsdRuntime,
     reply: &mut Reply,
 )
 {
     let opcode = recv.label & 0xFFFF;
+    // A session-minter label is gated by its own table, which refuses it on
+    // a badge of any other kind (`vfsd_labels::MINTER_TABLE`).
+    if ipc::vfsd_labels::is_minter_label(recv.label)
+    {
+        sessions::serve_minter(rt, recv, ipc_buf, reply);
+        return;
+    }
     let served = ipc::vfsd_labels::served_on(opcode, recv.badge);
 
     match opcode
@@ -2017,6 +2039,7 @@ fn finish_unmount(rt: &VfsdRuntime, idx: u32, ipc_buf: *mut u64)
         {
             std::os::seraph::log!(error: "unmount: the finished removal was not under way");
         }
+        sessions::owners_follow(rt, &backend);
         backend.needs_fallthrough(idx)
     };
     // A node with a mount below it stays visible as an intermediate; the
@@ -2511,6 +2534,7 @@ fn do_mount_internal(
         {
             rt.watch.remove(&backend, fatfs.death_queue);
         }
+        sessions::owners_follow(rt, &backend);
         installed
     };
     let Some(install_result) = install_result

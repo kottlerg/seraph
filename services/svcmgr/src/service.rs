@@ -319,6 +319,10 @@ pub struct SvcmgrCaps
     /// (`vfsd_labels::SESSION_MINTER_BADGE`), published seed-only as
     /// `vfsd.sessions`. Zero if absent.
     pub vfsd_sessions: u64,
+    /// SEND of vfsd's session-minter kind on its service endpoint
+    /// (`vfsd_labels::SESSION_MINTER_TEST_BADGE`, identity 1), published
+    /// seed-only as `vfsd.sessions.test`. Zero if absent.
+    pub vfsd_sessions_test: u64,
     /// `EntropyControl` source carrying `Contribute`. svcmgr derives a copy
     /// from it per launch for the one `entropy_authority = yes` service, and
     /// never publishes it. Zero if absent.
@@ -403,6 +407,7 @@ pub fn bootstrap_caps(
                             vfsd_deny: c.vfsd_deny,
                             vfsd_swap: c.vfsd_swap,
                             vfsd_sessions: c.vfsd_sessions,
+                            vfsd_sessions_test: c.vfsd_sessions_test,
                             entropy_source: c.entropy_source,
                             pmu_source: c.pmu_source,
                             memmgr_swap: c.memmgr_swap,

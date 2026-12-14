@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+[package]
+name = "vfsd-session"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The session minter's wire types (`Minter`, `SessionId`, `RootPath`) and
+# bounds the records are sized by.
+ipc = { path = "../../../shared/ipc" }
+
+[lints]
+workspace = true

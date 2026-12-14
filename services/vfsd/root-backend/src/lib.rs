@@ -885,6 +885,17 @@ impl VfsdRootBackend
             })
     }
 
+    /// Whether the node at `idx` holds a mount, mounted, restarting or being
+    /// removed: from its install until [`Self::remove_mount`], whatever path
+    /// spelled its mount point. vfsd's owners notices follow it on
+    /// `/data/owners`.
+    #[must_use]
+    pub fn holds_mount(&self, idx: u32) -> bool
+    {
+        self.node(idx)
+            .is_some_and(|node| !matches!(node.slot, Slot::Empty))
+    }
+
     /// The record of the mount lookups cross on the node at `idx`; `None`
     /// for a node holding none, one restarting or being removed included.
     #[must_use]
@@ -1344,6 +1355,172 @@ impl NamespaceBackend for VfsdRootBackend
     fn close(&mut self, _node: NodeId) {}
 }
 
+/// Where a session root at a path lies in the tree, as
+/// [`VfsdRootBackend::session_root`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionRoot
+{
+    /// A synthetic node no mount is crossed on, by pool index: the root is
+    /// minted on the session endpoint at that node, served by
+    /// [`SessionTree`].
+    Local(u32),
+    /// Inside a filesystem: a mount point, below one, or below a name that
+    /// falls through to the root filesystem. The root is an anchor, a cap
+    /// vfsd walks to and relays to.
+    Anchor,
+    /// At or below a sealed node, or at a name a relay to the root
+    /// filesystem would refuse ([`VfsdRootBackend::relay_refused`]): only
+    /// an owner directory's root reaches it.
+    Sealed,
+    /// The path is not absolute, or a component fails [`validate_name`].
+    Invalid,
+}
+
+impl VfsdRootBackend
+{
+    /// Where a session root at `path` lies: walked one component at a time
+    /// from `/` through the visible synthetic nodes, as a lookup on the
+    /// session endpoint would walk it ([`SessionTree`]). A component that
+    /// names a sealed node, or a name the fall-through relay refuses, is
+    /// [`SessionRoot::Sealed`]; one that names a node with a mount, or
+    /// names no visible node, is [`SessionRoot::Anchor`], since what lies
+    /// there is a filesystem's; a path that ends on a synthetic node is
+    /// [`SessionRoot::Local`].
+    #[must_use]
+    pub fn session_root(&self, path: &[u8]) -> SessionRoot
+    {
+        if path.first() != Some(&b'/')
+        {
+            return SessionRoot::Invalid;
+        }
+        if path_components(path).any(|c| validate_name(c).is_err())
+        {
+            return SessionRoot::Invalid;
+        }
+        let mut cur = 0u32;
+        for component in path_components(path)
+        {
+            let Some(child) = self.find_visible_child(cur, component)
+            else
+            {
+                return if self.relay_refused(cur, component)
+                {
+                    SessionRoot::Sealed
+                }
+                else
+                {
+                    SessionRoot::Anchor
+                };
+            };
+            let Some(node) = self.node(child)
+            else
+            {
+                return SessionRoot::Invalid;
+            };
+            if node.sealed
+            {
+                return SessionRoot::Sealed;
+            }
+            if node.holds_live_mount()
+            {
+                return SessionRoot::Anchor;
+            }
+            cur = child;
+        }
+        SessionRoot::Local(cur)
+    }
+}
+
+/// The synthetic tree as a session endpoint serves it: as
+/// [`VfsdRootBackend`]'s [`NamespaceBackend`], except that a sealed node is
+/// always a [`EntryTarget::Local`] empty directory, never crossed into the
+/// mount on it, so no walk on a session endpoint reaches owners' storage; an
+/// owner directory is reached only through its own root.
+pub struct SessionTree<'a>(pub &'a mut VfsdRootBackend);
+
+impl NamespaceBackend for SessionTree<'_>
+{
+    fn lookup(&mut self, dir: NodeId, name: &[u8]) -> Result<EntryView, NsError>
+    {
+        let tree = &*self.0;
+        if let Some(child) = tree
+            .resolve(dir)
+            .and_then(|parent| tree.find_visible_child(parent, name))
+            .filter(|&child| tree.node(child).is_some_and(|n| n.sealed))
+        {
+            return Ok(EntryView {
+                target: EntryTarget::Local(NodeId::from_raw_truncated(u64::from(child))),
+                kind: NodeKind::Dir,
+                size_hint: 0,
+                max_rights: NamespaceRights::ALL,
+                visible_requires: NamespaceRights::NONE,
+            });
+        }
+        self.0.lookup(dir, name)
+    }
+
+    fn readdir_entry(&mut self, dir: NodeId, idx: u32) -> Result<Option<EntryName>, NsError>
+    {
+        let tree = &*self.0;
+        if tree
+            .resolve(dir)
+            .and_then(|i| tree.node(i))
+            .is_some_and(|n| n.sealed)
+        {
+            // A sealed node on a session endpoint lists nothing: what the
+            // mount on it holds is not served there.
+            return Ok(None);
+        }
+        self.0.readdir_entry(dir, idx)
+    }
+
+    fn may_hide_entries(&mut self, dir: NodeId) -> bool
+    {
+        self.0.may_hide_entries(dir)
+    }
+
+    fn continues_walk(&mut self, dir: NodeId) -> bool
+    {
+        self.0.continues_walk(dir)
+    }
+
+    fn stat(&mut self, node: NodeId) -> Result<NodeStat, NsError>
+    {
+        self.0.stat(node)
+    }
+
+    fn read_inline(
+        &mut self,
+        file: NodeId,
+        offset: u64,
+        max_len: usize,
+        dst: &mut [u8],
+    ) -> Result<usize, NsError>
+    {
+        self.0.read_inline(file, offset, max_len, dst)
+    }
+
+    fn read_memory(
+        &mut self,
+        file: NodeId,
+        offset: u64,
+        cookie: u64,
+    ) -> Result<MemoryReply, NsError>
+    {
+        self.0.read_memory(file, offset, cookie)
+    }
+
+    fn release_memory(&mut self, file: NodeId, cookie: u64)
+    {
+        self.0.release_memory(file, cookie);
+    }
+
+    fn close(&mut self, node: NodeId)
+    {
+        self.0.close(node);
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
@@ -1523,6 +1700,32 @@ mod tests
         assert!(b.install(b"/esp", mount(CAP + 1)).is_none());
         assert!(b.remove_mount(idx).is_some());
         assert!(b.can_install(b"/esp"));
+    }
+
+    // Defect caught: a mount whose path was spelled with a doubled or a
+    // trailing slash, or one restarting or being removed, read as no mount on
+    // its node, which would tell the owners watches of a loss or a return the
+    // tree did not make.
+    #[test]
+    fn a_node_holds_its_mount_from_install_to_removal()
+    {
+        let mut b = VfsdRootBackend::new();
+        let idx = b.find(b"/data/owners").unwrap_or(UNUSED_IDX);
+        assert!(!b.holds_mount(idx));
+        assert!(b.install(b"//data/owners/", mount(CAP)).is_some());
+        let idx = b.find(b"/data/owners").expect("installed");
+        assert!(b.holds_mount(idx));
+        b.begin_restart(idx, 0).expect("restart begun");
+        assert!(b.holds_mount(idx));
+        assert!(b.finish_restart(idx, mount(CAP + 1)));
+        b.begin_unmount(idx).expect("unmount begun");
+        assert!(b.holds_mount(idx));
+        assert!(b.restore_mount(idx));
+        assert!(b.holds_mount(idx));
+        b.begin_unmount(idx).expect("unmount begun again");
+        assert!(b.remove_mount(idx).is_some());
+        assert!(!b.holds_mount(idx));
+        assert!(!b.holds_mount(UNUSED_IDX));
     }
 
     #[test]
@@ -2387,5 +2590,90 @@ mod tests
         assert!(b.keep(b"/x/y"));
         assert!(!b.can_install(b"/x"));
         assert!(!b.has_local_child(0, b"x"));
+    }
+    // Defect caught: a session root that reaches owners' storage by a path,
+    // one minted locally inside a filesystem, or one anchored on a synthetic
+    // node vfsd serves itself.
+    #[test]
+    fn a_session_root_is_local_on_synthetic_nodes_anchored_in_filesystems_and_sealed_at_owners()
+    {
+        let mut b = VfsdRootBackend::new();
+        let (sealed, data) = sealed_tree(&mut b);
+        assert!(b.install(b"/esp", mount(CAP + 1)).is_some());
+        assert!(b.install(b"/srv/store", mount(CAP + 2)).is_some());
+        let srv = b.find(b"/srv").expect("/srv");
+        assert_eq!(b.session_root(b"/"), SessionRoot::Local(0));
+        assert_eq!(b.session_root(b"/data"), SessionRoot::Local(data));
+        assert_eq!(b.session_root(b"/data/"), SessionRoot::Local(data));
+        assert_eq!(b.session_root(b"/srv"), SessionRoot::Local(srv));
+        assert_eq!(b.session_root(b"/esp"), SessionRoot::Anchor);
+        assert_eq!(b.session_root(b"/esp/EFI"), SessionRoot::Anchor);
+        assert_eq!(b.session_root(b"/srv/store/a"), SessionRoot::Anchor);
+        assert_eq!(b.session_root(b"/system/config"), SessionRoot::Anchor);
+        assert_eq!(b.session_root(b"/data/machine"), SessionRoot::Anchor);
+        for path in [
+            SEALED,
+            &b"/data/owners/"[..],
+            b"/data/owners/0123",
+            b"/data/OWNERS",
+            b"/data/owners~1/x",
+            b"/DATA/owners",
+        ]
+        {
+            assert_eq!(b.session_root(path), SessionRoot::Sealed, "{path:?}");
+        }
+        // Mounted, being removed, or never mounted, the seal holds.
+        assert!(b.install(SEALED, mount(CAP + 3)).is_some());
+        assert_eq!(b.session_root(SEALED), SessionRoot::Sealed);
+        assert_eq!(b.begin_unmount(sealed), Ok(mount(CAP + 3)));
+        assert_eq!(b.session_root(b"/data/owners/x"), SessionRoot::Sealed);
+        for path in [&b""[..], b"data", b"/a/../b", b"/a/./b"]
+        {
+            assert_eq!(b.session_root(path), SessionRoot::Invalid, "{path:?}");
+        }
+    }
+
+    // Defect caught: a session endpoint that crosses into the mount on a
+    // sealed node, or lists it, so that a session's root at `/` reaches every
+    // owner's directory.
+    #[test]
+    fn a_session_tree_never_crosses_or_lists_a_sealed_node()
+    {
+        let mut b = VfsdRootBackend::new();
+        let (sealed, data) = sealed_tree(&mut b);
+        assert!(b.install(SEALED, mount(CAP + 1)).is_some());
+        assert!(b.install(b"/esp", mount(CAP + 2)).is_some());
+        let data_node = NodeId::from_raw_truncated(u64::from(data));
+        let sealed_node = NodeId::from_raw_truncated(u64::from(sealed));
+        let mut session = SessionTree(&mut b);
+        assert_eq!(
+            session.lookup(data_node, b"owners").map(|v| v.target),
+            Ok(EntryTarget::Local(sealed_node))
+        );
+        assert_eq!(session.readdir_entry(sealed_node, 0), Ok(None));
+        assert_eq!(
+            session.lookup(sealed_node, b"x").err(),
+            Some(NsError::NotFound)
+        );
+        assert_eq!(
+            session.lookup(NodeId::ROOT, b"esp").map(|v| v.target),
+            Ok(EntryTarget::External {
+                endpoint: CAP + 2,
+                node: NodeId::ROOT
+            })
+        );
+        assert!(
+            session
+                .readdir_entry(NodeId::ROOT, 0)
+                .is_ok_and(|e| e.is_some())
+        );
+        // The system tree still crosses it.
+        assert_eq!(
+            b.lookup(data_node, b"owners").map(|v| v.target),
+            Ok(EntryTarget::External {
+                endpoint: CAP + 1,
+                node: NodeId::ROOT
+            })
+        );
     }
 }

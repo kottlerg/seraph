@@ -313,12 +313,22 @@ fn publish_well_known(registry: &mut registry::Registry, caps: &service::SvcmgrC
     publish_endowed_send(registry, caps.vfsd_swap, ipc::published_names::VFSD_SWAP);
     // vfsd.sessions — vfsd's session minter, a SEND of its session-minter
     // kind that init mints from vfsd's source, since svcmgr holds none it
-    // could mint it from. Seed-only, without `GRANT`: sessiond's recipes and
-    // svctest's seed it.
-    publish_endowed_send(
+    // could mint it from. Seed-only, its seeds keeping `GRANT`: `OPEN_SESSION`
+    // and `WATCH_OWNERS` move caps to vfsd. sessiond's recipes seed it.
+    publish_endowed(
         registry,
         caps.vfsd_sessions,
         ipc::published_names::VFSD_SESSIONS,
+        Visibility::SeedOnlyGrant,
+    );
+    // vfsd.sessions.test — vfsd's second session minter, badged for identity
+    // 1, minted by init like `vfsd.sessions`. Seed-only, its seeds keeping
+    // `GRANT`: svctest's recipe seeds it.
+    publish_endowed(
+        registry,
+        caps.vfsd_sessions_test,
+        ipc::published_names::VFSD_SESSIONS_TEST,
+        Visibility::SeedOnlyGrant,
     );
     // memmgr.swap — memmgr's swap authority, endowed pre-badged by init
     // (`SWAP_AUTHORITY`) with `GRANT`, which its seeds keep: each swap label

@@ -779,7 +779,7 @@ driver service endpoints it creates, from which it mints the client SENDs its
 `QUERY_DEVICE` replies carry, and vfsd on the fs-driver endpoint it keeps for each
 terminal mount until its unmount.
 sessiond and vfsd are trusted minters of per-session endpoints (§ Per-session endpoint
-pattern; design intent, not yet implemented): sessiond holds the original of each
+pattern, whose implementation status it states): sessiond holds the original of each
 server session's declared endpoints and of each session's vfsd and logd endpoints for the
 session's life, and vfsd the original of each fs driver's endpoint for a session. Every other
 client receives a badged cap whose badge value is chosen by the trusted minter —
@@ -802,8 +802,8 @@ of which mints and decodes its badges through the badge type
 § Endpoint; [vfsd IPC Interface](../services/vfsd/docs/vfs-ipc-interface.md)
 § Service endpoint badges; [devmgr Responsibilities](../services/devmgr/docs/responsibilities.md)
 § Responsibilities). procmgr's launcher, job-control, view-installer,
-session-creator and job-root kinds, and the labels on logd's and vfsd's
-session-minter kinds, are design intent; not yet implemented.
+session-creator and job-root kinds, and the labels on logd's session-minter kind,
+are design intent; not yet implemented. vfsd serves its session-minter kind's labels.
 
 An endpoint that serves a mix of unprivileged and privileged labels gates the
 privileged labels on its callers' badges rather than splitting them across
@@ -974,11 +974,16 @@ it (see [capability-internals.md](../core/kernel/docs/capability-internals.md#te
 
 ### Per-session endpoint pattern
 
-Implementation status: design intent; not yet implemented. sessiond's endpoints for vfsd, logd and
-server sessions are built by [#2138](https://github.com/kottlerg/seraph/issues/2138),
-[#2159](https://github.com/kottlerg/seraph/issues/2159) and
-[#2137](https://github.com/kottlerg/seraph/issues/2137), and vfsd's for the fs drivers by
-[#2139](https://github.com/kottlerg/seraph/issues/2139).
+Implementation status: vfsd's side is built
+([vfs-ipc-interface.md](../services/vfsd/docs/vfs-ipc-interface.md) § Session minter): every
+capability vfsd mints on a session's endpoint (a root, an anchor's root, a synthetic node reached
+from one) dies at the session's end. A capability a filesystem driver mints for the session (a
+relay's reply, a mount crossing, a fall-through) is minted on the driver's own endpoint and
+outlives the session until vfsd's endpoints for the fs drivers
+([#2139](https://github.com/kottlerg/seraph/issues/2139)). sessiond's creation of the vfsd endpoint
+at a session's start is [#2138](https://github.com/kottlerg/seraph/issues/2138), and the endpoints
+of logd and of server sessions are [#2159](https://github.com/kottlerg/seraph/issues/2159) and
+[#2137](https://github.com/kottlerg/seraph/issues/2137).
 
 A per-session service capability is one a server mints for one session on an endpoint made for that
 session alone, so that one revoke at the session's end withdraws every capability minted for it,
@@ -986,20 +991,25 @@ wherever the capability went:
 
 - The endpoint's creator, a trusted minter of the server (§ Server-side rule for authority-bearing
   endpoints), creates the endpoint when the session starts or when the session first needs the
-  server, keeps its original, and hands the server the receive side, with a charge-only handle to a
-  budget node of the session for the server's records of it.
-- The server mints every capability it issues for the session from that endpoint, and receives on
-  its sessions' endpoints through wait sets.
-- At the session's end the creator revokes the original, which reaches every capability derived
-  from it in every CSpace (§ Revocation), and tells the server, which frees its records of the
-  session. No revoke waits on the server.
+  server, and keeps its original. From the original it derives a receive-only copy and a SEND
+  parent it keeps, and from the parent the SEND it hands the server, both with `GRANT` when a
+  request on a capability minted from them carries capabilities, with the receive-only copy and a
+  charge-only handle to a budget node of the session for the server's records of it.
+- The server mints every capability it issues for the session from the SEND it was handed, and
+  receives on its sessions' receive-only copies through wait sets. It cannot mint from the receive
+  side: a derivation keeps only rights its source holds (§ Derivation and the Derivation Tree).
+- At the session's end the creator revokes the parent, which reaches the server's SEND and every
+  capability minted from it in every CSpace (§ Revocation), and tells the server, which takes the
+  receive side, outside the parent's subtree and so still live, out of its wait set and frees its
+  records of the session. No revoke waits on the server. The creator then deletes the original.
 - A restarted server whose session capabilities name nothing its restart loses is handed its live
-  sessions' receive sides again, and the capabilities clients hold outlive the restart: a server
-  session that keeps its records (the default), and logd, whose log capabilities name only their
-  session's record, which the creator hands the new instance with the receive side. A server whose
-  state its restart loses (a filesystem driver) is restarted revoke and re-resolve: the creator
-  revokes the original, so every capability minted for the session fails closed, and makes a fresh
-  endpoint for the new instance ([storage.md](storage.md) § Failure and Revocation Invariants).
+  sessions' receive sides again, each a fresh receive-only copy with a fresh SEND from the parent,
+  and the capabilities clients hold outlive the restart: a server session that keeps its records
+  (the default), and logd, whose log capabilities name only their session's record, which the
+  creator hands the new instance with the receive side. A server whose state its restart loses (a
+  filesystem driver) is restarted revoke and re-resolve: the creator revokes the original, so every
+  capability minted for the session fails closed, and makes a fresh endpoint for the new instance
+  ([storage.md](storage.md) § Failure and Revocation Invariants).
 
 sessiond is the creator for the session's vfsd and logd endpoints and for the endpoints a server
 session declares, and vfsd for each fs driver a session's walks reach

@@ -189,8 +189,8 @@ well-known names it owns into its own registry
 `GRANT`), `DEVMGR_REGISTRY`,
 `DEVMGR_SHUTDOWN`, `DEVMGR_BIND` (seed-only, a name whose seeds receive `SEND|GRANT`),
 `DEVMGR_ACPI`, the `DEVMGR_CLASS_PREFIX` class names, `VFSD_MOUNT`, `VFSD_DENY`, `VFSD_SWAP`,
-`VFSD_SESSIONS`, `MEMMGR_SWAP` (seed-only, its seeds keeping `GRANT`), `LOGD_QUERY`, `LOGD_FLUSH`,
-`LOGD_SESSIONS`, minted from the endowed sources) and
+`VFSD_SESSIONS`, `VFSD_SESSIONS_TEST`, `MEMMGR_SWAP` (seed-only, its seeds keeping `GRANT`),
+`LOGD_QUERY`, `LOGD_FLUSH`, `LOGD_SESSIONS`, minted from the endowed sources) and
 installs devmgr's `/system/services/drivers/` cap via
 `devmgr_labels::SET_DRIVERS_DIR`.
 The provider names (`timed`, `pwrmgr.shutdown`, `acpid.power`, and, only in an image that stages

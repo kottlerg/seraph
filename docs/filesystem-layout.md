@@ -162,7 +162,8 @@ belongs to its session's owner, and an owner holds nothing outside its directory
 | `apps/` and `apps.set` | the owner store, by seal hash, and the owner's set (#2172, v0.5.0) |
 | `unattended/` | an account's delegation to its linger sessions, with `files/`, `settings/`, `containers/`, `groups/` and `crash/` (#2171, v0.5.0) |
 
-- vfsd creates an owner's directory, with `files/` and `settings/`, on the owner's first session;
+- vfsd creates an owner's directory, with `files/` and `settings/`, when `OWNER_ROOT` first asks
+  for it, on the owner's first session;
   the view service creates `containers/` and `groups/` entries on first use.
 - **Spaces.** A space is storage with an owner of its own, created by the image's configuration or a
   provisioning statement and granted to named owners at named rights. A granted owner's sessions

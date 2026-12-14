@@ -24,14 +24,14 @@
 //! NamespaceRights)`); per-node ops look the node up in `NodeTable`. Session
 //! badges are minted by `FS_SESSION` (badge = the session's id with
 //! `namespace_protocol::SESSION` set): each names one session, whose records
-//! live in pages charged to the node its client passed (`session`,
+//! live in pages charged to the node its client passed (`fs_session`,
 //! `file::Opens`). Per-open badges are minted by `FS_OPEN`, which a session
 //! cap must accompany (badge = `(open id, NamespaceRights)` with
 //! `namespace_protocol::OPEN_INSTANCE` set): each names one open made in that
 //! session, which holds that open's read-side memory caps and release SEND, and
 //! resolves to its node for the stateless file ops. A session keeps one
 //! liveness Notification for all its opens, and ends, with them, once its
-//! client holds no copy of it (`file::Opens::sweep_sessions`), at the latest
+//! client holds no copy of it (`fs_session::sessions::Sessions::sweep_sessions`), at the latest
 //! when memmgr signals the end of a donation (module docs, Session end). Write-side metadata patching uses the node's cached
 //! `DirEntryLocation`.
 //!
@@ -59,8 +59,8 @@
 //! start, before the driver serves, and needs no new memory to start acting.
 //! A helper whose spawn failed is not waited for.
 //!
-//! Session end: the donation-end thread waits on a Notification registered
-//! with memmgr (`memmgr_labels::REGISTER_DONATION_END`), which memmgr
+//! Session end: the donation-end thread (`fs_session::donation`) waits on a
+//! Notification registered with memmgr (`memmgr_labels::REGISTER_DONATION_END`), which memmgr
 //! signals when the handle state of a node fatfs holds a charged grant on
 //! ends: the node's release, or its owner's death. The thread marks a sweep
 //! pending and wakes the dispatch loop as the pressure thread does; the loop,
@@ -68,9 +68,9 @@
 //! copy of its liveness cap any more, with one `CAP_INFO_SOLE_REFERENCE`
 //! inquiry per live session, and gives their pages back. Signals that come
 //! while a sweep is pending coalesce into it. Sessions are swept too on a
-//! schedule of `FS_SESSION` requests (`fat_parse::sweep::SweepSchedule`),
+//! schedule of `FS_SESSION` requests (`fs_session::sweep::SweepSchedule`),
 //! and an `FS_CLOSE` that empties a session ends it when its liveness cap is
-//! gone (`Opens::close`).
+//! gone (`Sessions::close`).
 //!
 //! Cache coherence: writes go through write-through
 //! ([`cache::PageCache::write_run`]) so any outstanding
@@ -90,7 +90,6 @@ mod eviction;
 mod fat;
 mod file;
 mod held;
-mod session;
 
 use core::num::NonZeroU64;
 use std::os::seraph::thread::BuilderExt;
@@ -108,21 +107,23 @@ use dir::{
     find_in_directory, free_entry_data, insert_entry, remove_entry, update_entry_metadata,
     write_dot_entries,
 };
-use eviction::EvictionState;
+use eviction::{EvictReq, EvictionState};
 use fat::{chain_next, next_cluster, read_file_data};
-use fat_parse::sweep::SweepSchedule;
-use file::{Opens, OutstandingPage, SessionRefusal};
+use file::{Opens, OutstandingPage, ReadState};
+use fs_session::charged::PageWindow;
+use fs_session::donation::{spawn_donation_end_thread, take_sweep, wake_loop};
+use fs_session::request::{
+    OpenRequest, Started, fund_held_page, record_open, request_session, start_session,
+    sweep_sessions,
+};
+use fs_session::sweep::SweepSchedule;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, fs_labels, ns_labels};
 use namespace_protocol::{
     GateError, NamespaceRights, NodeId, NodeKind, OpenRef, gate, gate_open, is_open_instance,
-    pack as pack_badge, pack_open, pack_session, session_id,
+    pack as pack_badge,
 };
-use session::PageWindow;
 use syscall_abi::{MSG_DATA_WORDS_MAX, PAGE_SIZE, RIGHTS_MEM_MAP};
-
-// A session's ids and the badges that carry them are one width.
-const _: () = assert!(fat_parse::session_pool::ID_BITS == namespace_protocol::KIND_ID_BITS);
 
 /// [`PAGE_SIZE`] as a `usize`, for buffer and offset arithmetic.
 #[expect(clippy::cast_possible_truncation, reason = "PAGE_SIZE is 4096")]
@@ -238,7 +239,7 @@ fn main() -> !
 
     eviction::start_watchdogs();
     spawn_pressure_thread(caps.service);
-    spawn_donation_end_thread(caps.service, ipc_buf);
+    spawn_donation_end_thread::<HELPER_STACK_TOUCH_BYTES>("fatfs-donation-end", caps.service);
 
     // Every helper's spawn has returned with its stack held (module docs,
     // Helper start), so the driver serves from here.
@@ -263,13 +264,6 @@ const HELPER_STACK_TOUCH_BYTES: usize = 32 * 1024;
 /// `Critical`; the dispatch loop takes it at the top of a turn
 /// ([`release_under_pressure`]).
 static RELEASE_PENDING: AtomicBool = AtomicBool::new(false);
-
-/// Label of the pressure and donation-end threads' wake call, sent unbadged
-/// on the service endpoint. No service-level request uses it, so the
-/// dispatch loop refuses it with `UNKNOWN_OPCODE`; the turn the call costs
-/// the loop is the wake.
-const LOOP_WAKE: u64 = 0;
-const _: () = assert!(LOOP_WAKE != fs_labels::FS_MOUNT && LOOP_WAKE != fs_labels::FS_UNMOUNT);
 
 /// Start the pressure thread (module docs, Memory pressure) on an unbadged
 /// SEND derived from `service`. Logged and skipped when the process is not
@@ -336,27 +330,6 @@ fn pressure_thread(wake: u64)
     let _ = syscall::cap_delete(wake);
 }
 
-/// Wake the dispatch loop with a [`LOOP_WAKE`] call on `wake`, an unbadged
-/// SEND on the service endpoint. A call that a stop interrupts is made
-/// again, since a second wake costs the loop one more refused request.
-/// `false` when the call fails otherwise, as it does once vfsd has revoked
-/// the service endpoint.
-fn wake_loop(wake: u64) -> bool
-{
-    let msg = IpcMessage::builder(LOOP_WAKE).build();
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    loop
-    {
-        // SAFETY: ipc_buf is this thread's registered IPC buffer.
-        match unsafe { ipc::ipc_call(wake, &msg, ipc_buf) }
-        {
-            Err(e) if e == syscall_abi::SyscallError::Interrupted as i64 =>
-            {}
-            result => break result.is_ok(),
-        }
-    }
-}
-
 /// Read memmgr's level again, since it can have recovered since the
 /// pressure thread's wake, and at `Low` or `Critical` give memmgr back the
 /// cache's idle pages. Run by the dispatch thread between requests
@@ -374,115 +347,6 @@ fn release_under_pressure(cache: &PageCache, ipc_buf: *mut u64)
 }
 
 // ── Session end ────────────────────────────────────────────────────────────
-
-/// Set by the donation-end thread when memmgr signals the end of a donation;
-/// the dispatch loop takes it at the top of a turn and sweeps the sessions
-/// (module docs, Session end).
-static SESSION_SWEEP_PENDING: AtomicBool = AtomicBool::new(false);
-
-/// The bit memmgr signals on the donation-end Notification.
-const DONATION_END_BIT: u64 = 1;
-
-/// Register a Notification with memmgr for the end of the donations fatfs
-/// holds grants on (`memmgr_labels::REGISTER_DONATION_END`), and start the
-/// donation-end thread (module docs, Session end) on it and on an unbadged
-/// SEND derived from `service`. Logged and skipped when the Notification,
-/// the registration, the cap, or the thread cannot be had: sessions whose
-/// client is gone are then ended only by the sweeps `FS_SESSION` and
-/// `FS_UNMOUNT` make.
-fn spawn_donation_end_thread(service: u64, ipc_buf: *mut u64)
-{
-    let Some(signal) =
-        std::os::seraph::object_slab_retype(std::os::seraph::NOTIFICATION_RETYPE_BYTES, |slab| {
-            syscall::cap_create_notification(slab).ok()
-        })
-    else
-    {
-        std::os::seraph::log!(
-            warn: "no donation-end Notification"
-        );
-        return;
-    };
-    if !register_donation_end(signal, ipc_buf)
-    {
-        std::os::seraph::log!(
-            warn: "donation-end registration refused"
-        );
-        let _ = syscall::cap_delete(signal);
-        return;
-    }
-    let Ok(wake) = syscall::cap_derive(service, syscall::RIGHTS_EP_SEND)
-    else
-    {
-        std::os::seraph::log!(warn: "donation-end: no wake cap");
-        let _ = syscall::cap_delete(signal);
-        return;
-    };
-    if std::thread::Builder::new()
-        .name("fatfs-donation-end".into())
-        .spawn_backed::<HELPER_STACK_TOUCH_BYTES, _, _>(move || donation_end_thread(signal, wake))
-        .is_err()
-    {
-        std::os::seraph::log!(
-            warn: "donation-end thread spawn failed"
-        );
-        let _ = syscall::cap_delete(wake);
-        let _ = syscall::cap_delete(signal);
-    }
-}
-
-/// Hand memmgr a Notify copy of `signal` to signal [`DONATION_END_BIT`] on.
-/// `false` when the copy cannot be had or memmgr refuses it.
-fn register_donation_end(signal: u64, ipc_buf: *mut u64) -> bool
-{
-    let Ok(notify) = syscall::cap_derive(signal, syscall::RIGHTS_NTF_NOTIFY)
-    else
-    {
-        return false;
-    };
-    let msg = IpcMessage::builder(ipc::memmgr_labels::REGISTER_DONATION_END)
-        .word(0, DONATION_END_BIT)
-        .cap(notify)
-        .build();
-    // SAFETY: ipc_buf is the registered IPC buffer page.
-    let Ok(reply) = (unsafe { ipc::ipc_call(startup_info().memmgr_endpoint, &msg, ipc_buf) })
-    else
-    {
-        // A call that fails moves no cap: the copy is still fatfs's.
-        let _ = syscall::cap_delete(notify);
-        return false;
-    };
-    reply.label == ipc::memmgr_errors::SUCCESS
-}
-
-/// Wait on `signal`; at each signal, mark a session sweep pending and wake
-/// the dispatch loop ([`wake_loop`]). Signals that arrive before the loop
-/// takes the mark are one sweep. Ends when the wait or the wake fails.
-fn donation_end_thread(signal: u64, wake: u64)
-{
-    loop
-    {
-        match syscall::notification_wait(signal)
-        {
-            Ok(_) =>
-            {}
-            Err(e) if e == syscall_abi::SyscallError::Interrupted as i64 => continue,
-            Err(e) =>
-            {
-                std::os::seraph::log!(
-                    warn: "donation-end wait failed, err={e}"
-                );
-                break;
-            }
-        }
-        if !SESSION_SWEEP_PENDING.swap(true, Ordering::AcqRel) && !wake_loop(wake)
-        {
-            break;
-        }
-    }
-    let _ = syscall::cap_delete(wake);
-    let _ = syscall::cap_delete(signal);
-}
 
 /// Issue a single bootstrap round against the creator endpoint and assemble
 /// [`FatCaps`].
@@ -661,14 +525,14 @@ fn service_loop(
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .pick_eviction_candidate();
-            if let Some(req) = req
+            if let Some((open, page)) = req
             {
-                eviction.enqueue(req);
+                eviction.enqueue(EvictReq::new(open, &OutstandingPage::from_held(page)));
             }
         }
         // The donation-end thread marked a session sweep and woke the loop
         // (module docs, Session end).
-        if SESSION_SWEEP_PENDING.swap(false, Ordering::AcqRel)
+        if take_sweep()
         {
             // The last turn's reply goes out before this work.
             // SAFETY: ipc_buf is the registered IPC buffer page.
@@ -863,7 +727,6 @@ fn service_loop(
                     &mut session_sweeps,
                     caps,
                     cache,
-                    ipc_buf,
                     &mut reply,
                 );
                 continue;
@@ -881,7 +744,6 @@ fn service_loop(
                     opens,
                     caps,
                     cache,
-                    ipc_buf,
                     &mut reply,
                 );
                 continue;
@@ -983,7 +845,7 @@ fn service_loop(
         // the page it holds, taking the session a page with the lock released.
         if opcode == fs_labels::FS_READ_MEMORY
             && let Some(open) = open_ref
-            && let Err(code) = fund_held_page(open, opens, ipc_buf)
+            && let Err(code) = fund_held_page(open, opens)
         {
             reply_err(code, &mut reply);
             continue;
@@ -1203,8 +1065,9 @@ fn read_memory_for_open(
     };
     // Walk the cluster chain to find the sector at `offset`, from the open's
     // cursor when it still serves (storage-layout.md, Open table).
+    let read_state = ReadState::of(opens, open);
     let (walked, mut cluster) = fat_parse::walk_start(
-        opens.cursor(open),
+        read_state.and_then(|s| s.cursor),
         state.chain_epoch,
         node.cluster,
         pos.cluster_index,
@@ -1231,7 +1094,13 @@ fn read_memory_for_open(
         cluster_index: pos.cluster_index,
         cluster,
     };
-    let sequential = opens.note_read(open, cursor, offset);
+    // The cursor is where the open's read stands from here; the read
+    // continues a sequential scan when `offset` is where its last read ended.
+    let read_state = ReadState {
+        cursor: Some(cursor),
+        ..read_state.unwrap_or_default()
+    };
+    let sequential = opens.write_state(open, read_state.words()) && read_state.next_read == offset;
     let sector = u64::from(
         state
             .cluster_to_sector(cluster)
@@ -1332,7 +1201,11 @@ fn read_memory_for_open(
     let ceiling = cache.slot_ceiling();
     // Below the `u32` file size, so it never saturates.
     let next_read = offset.saturating_add(bytes_valid);
-    if !opens.track(open, entry, ceiling, next_read)
+    let read_state = ReadState {
+        next_read,
+        ..read_state
+    };
+    if !opens.track(open, entry.held(), ceiling, read_state.words())
     {
         let _ = syscall::cap_delete(child);
         let _ = syscall::cap_delete(ancestor);
@@ -1419,9 +1292,9 @@ fn read_run_pages(
 fn relieve_pressure(opens: &mut Opens, cache: &PageCache, eviction: &EvictionState)
 {
     if cache.take_pressure()
-        && let Some(req) = opens.pick_eviction_candidate()
+        && let Some((open, page)) = opens.pick_eviction_candidate()
     {
-        eviction.enqueue(req);
+        eviction.enqueue(EvictReq::new(open, &OutstandingPage::from_held(page)));
     }
 }
 
@@ -1432,7 +1305,8 @@ fn relieve_pressure(opens: &mut Opens, cache: &PageCache, eviction: &EvictionSta
 /// with a session cap whose badge names it, carrying `RIGHTS_EP_IDENTIFY`
 /// beside `SEND`, and the session's liveness cap.
 /// The sessions are swept for those whose client is gone when
-/// `session_sweeps` says a sweep is due. The success reply is left in `reply`
+/// `session_sweeps` says a sweep is due (`fs_session::request::start_session`,
+/// which also names each refusal). The success reply is left in `reply`
 /// to ride the loop's next receive; a reply the client cannot take moves no
 /// cap, the slot deletes both, and the loop ends the session (the returned
 /// [`Undo::Session`]).
@@ -1449,7 +1323,6 @@ fn handle_session_node_cap(
     session_sweeps: &mut SweepSchedule,
     caps: &FatCaps,
     cache: &PageCache,
-    ipc_buf: *mut u64,
     reply: &mut Reply,
 ) -> Option<Undo>
 {
@@ -1468,93 +1341,26 @@ fn handle_session_node_cap(
         return None;
     };
     drop_caps(rest);
-    let mut refuse = |code: u64| {
-        let _ = syscall::cap_delete(handle);
-        reply_err(code, reply);
-    };
-    if session_sweeps.note_new()
+    let started = start_session(handle, caps.service, opens, session_sweeps, cache);
+    let Started {
+        id,
+        session_cap,
+        liveness,
+    } = match started
     {
-        sweep_sessions(opens, session_sweeps, cache);
-    }
-    if !cache.fund_run_time_headroom(startup_info().self_cspace)
-    {
-        refuse(ipc::fs_errors::TOO_MANY_OPEN);
-        return None;
-    }
-    let grant = match session::request_page(handle, ipc_buf)
-    {
-        Ok(grant) => grant,
+        Ok(started) => started,
         Err(code) =>
         {
-            refuse(code);
+            reply_err(code, reply);
             return None;
         }
-    };
-    let liveness = match Liveness::create()
-    {
-        Ok(liveness) => liveness,
-        Err(code) =>
-        {
-            session::release_page(grant);
-            refuse(code);
-            return None;
-        }
-    };
-    let started = opens
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .start_session(grant, handle, liveness.parent);
-    let id = match started
-    {
-        Ok(id) => id,
-        Err(refusal) =>
-        {
-            liveness.discard();
-            session::release_page(grant);
-            refuse(refusal_code(refusal));
-            return None;
-        }
-    };
-    // A session cap carries no namespace rights: it names the session, and
-    // FS_OPEN reads it from the cap the open carries. Its endpoint rights add
-    // IDENTIFY, so its holder can ask the kernel whether a node cap is on this
-    // driver's endpoint (SYS_ENDPOINT_IDENTIFY) and find the session for it.
-    let minted = pack_session(id).and_then(|badge| {
-        syscall::cap_derive_badge(
-            caps.service,
-            syscall::RIGHTS_EP_SEND | syscall::RIGHTS_EP_IDENTIFY,
-            badge,
-        )
-        .ok()
-    });
-    let Some(session_cap) = minted
-    else
-    {
-        // Ending the session revokes the liveness child with its parent.
-        opens
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .end_session_by_id(id, cache);
-        reply_err(ipc::fs_errors::IO_ERROR, reply);
-        return None;
     };
     let answer = IpcMessage::builder(ipc::fs_errors::SUCCESS)
         .cap(session_cap)
-        .cap(liveness.child)
+        .cap(liveness)
         .build();
     reply.set_or_delete_caps(answer);
     Some(Undo::Session(id))
-}
-
-/// End every session whose client holds no copy of its liveness cap any
-/// more, and restart `session_sweeps` from the sessions left.
-fn sweep_sessions(opens: &Mutex<Opens>, session_sweeps: &mut SweepSchedule, cache: &PageCache)
-{
-    let left = opens
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .sweep_sessions(cache);
-    session_sweeps.swept(left);
 }
 
 /// `FS_OPEN` against a file node cap (services/fs/docs/fs-driver-protocol.md
@@ -1575,7 +1381,6 @@ fn handle_open_node_cap(
     opens: &Mutex<Opens>,
     caps: &FatCaps,
     cache: &PageCache,
-    ipc_buf: *mut u64,
     reply: &mut Reply,
 ) -> Option<Undo>
 {
@@ -1604,78 +1409,8 @@ fn handle_open_node_cap(
         },
         opens,
         cache,
-        ipc_buf,
         reply,
     )
-}
-
-/// The session a request's `caps[0]` names, and the release SEND its
-/// `caps[1]` carries (0 for none): the caps of `FS_OPEN` and of `FS_CREATE`
-/// with `CREATE_OPEN`. Every open is made in a session. On success the
-/// session cap and every cap past the release SEND are deleted, and the SEND
-/// is the caller's. On a refusal every cap is left for
-/// [`reply_dropping_caps`], and the error is the `fs_errors` code:
-/// `INVALID_ARGUMENT` for no `caps[0]` or one on another endpoint,
-/// `INVALID_BADGE` for one on the driver's endpoint that is no session cap.
-fn request_session(msg: &IpcMessage, service: u64) -> Result<(u64, u64), u64>
-{
-    let all = msg.caps();
-    // A cap on another endpoint (or none) leaves the badge read refused.
-    let session = all
-        .first()
-        .map(|&cap| syscall::endpoint_badge(service, cap).map(session_id));
-    let id = match session
-    {
-        Some(Ok(Some(id))) => id,
-        Some(Ok(None)) => return Err(ipc::fs_errors::INVALID_BADGE),
-        _ => return Err(ipc::fs_errors::INVALID_ARGUMENT),
-    };
-    let (release_send, rest) = match all.get(1..).and_then(<[u64]>::split_first)
-    {
-        Some((&send, rest)) => (send, rest),
-        None => (0, &[][..]),
-    };
-    let _ = all.first().copied().map(syscall::cap_delete);
-    drop_caps(rest);
-    Ok((id, release_send))
-}
-
-/// What an `FS_OPEN` asks for: the node, the rights the open cap carries,
-/// the release SEND the open keeps (0 for none), and the service endpoint the
-/// open cap is minted on. The open cap carries the node cap's rights and
-/// `SEND_GRANT`, as a node cap does, so `FS_WRITE_MEMORY` can carry its
-/// source page on it.
-#[derive(Clone, Copy)]
-struct OpenRequest
-{
-    node_id: NodeId,
-    rights: NamespaceRights,
-    service: u64,
-    release_send: u64,
-}
-
-impl OpenRequest
-{
-    /// Delete the release SEND and reply `code`: a refusal before the open
-    /// keeps the SEND.
-    fn refuse(self, code: u64, reply: &mut Reply)
-    {
-        if self.release_send != 0
-        {
-            let _ = syscall::cap_delete(self.release_send);
-        }
-        reply_err(code, reply);
-    }
-
-    /// Mint the open cap of the open `id`: a badged `SEND_GRANT` whose badge
-    /// names the open and carries the request's rights. `None` when the
-    /// driver cannot derive it.
-    fn mint(self, id: u64) -> Option<u64>
-    {
-        pack_open(id, self.rights).and_then(|badge| {
-            syscall::cap_derive_badge(self.service, syscall::RIGHTS_EP_SEND_GRANT, badge).ok()
-        })
-    }
 }
 
 /// An `FS_OPEN` in the session `session` names: record the open
@@ -1688,11 +1423,18 @@ fn open_in_session(
     open: OpenRequest,
     opens: &Mutex<Opens>,
     cache: &PageCache,
-    ipc_buf: *mut u64,
     reply: &mut Reply,
 ) -> Option<Undo>
 {
-    let id = record_open(session, open, opens, cache, ipc_buf, reply)?;
+    let id = match record_open(session, open, opens, cache)
+    {
+        Ok(id) => id,
+        Err(code) =>
+        {
+            reply_err(code, reply);
+            return None;
+        }
+    };
     let Some(open_cap) = open.mint(id)
     else
     {
@@ -1709,177 +1451,6 @@ fn open_in_session(
         .build();
     reply.set_or_delete_caps(answer);
     Some(Undo::Open(OpenRef(id)))
-}
-
-/// Record an open of `open.node_id` in the session `session` names, with
-/// its release SEND, taking the session another page when its pages are
-/// full, with the opens unlocked, since the request calls memmgr. The open's
-/// state lives in pages its client pays for; what stays on fatfs is the
-/// release SEND's slot and the open cap's. Returns the open's id. On a
-/// refusal the SEND is deleted and the refusal replied, and `None` returned:
-/// `TOO_MANY_OPEN` when the `CSpace` cannot be topped up or the driver is
-/// spent, `LIMIT` when the page would exceed the max of the session's node or
-/// an ancestor's, `INVALID_BADGE` when the session has ended, and memmgr's
-/// other refusals as [`session::request_page`] maps them.
-fn record_open(
-    session: u64,
-    open: OpenRequest,
-    opens: &Mutex<Opens>,
-    cache: &PageCache,
-    ipc_buf: *mut u64,
-    reply: &mut Reply,
-) -> Option<u64>
-{
-    if !cache.fund_run_time_headroom(startup_info().self_cspace)
-    {
-        open.refuse(ipc::fs_errors::TOO_MANY_OPEN, reply);
-        return None;
-    }
-    let room = opens
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .room_for_open(session);
-    if let Err(refusal) = room.or_else(|r| take_page(session, r, opens, ipc_buf))
-    {
-        open.refuse(refusal_code(refusal), reply);
-        return None;
-    }
-    let recorded = opens
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .open_in_session(session, open.node_id, open.release_send);
-    match recorded
-    {
-        Ok(id) => Some(id),
-        Err(refusal) =>
-        {
-            open.refuse(refusal_code(refusal), reply);
-            None
-        }
-    }
-}
-
-/// When `refusal` asks for a page, take the session `session` names one,
-/// charged through the handle the refusal carries, with the opens unlocked
-/// for the memmgr call, and add it. The `fs_errors` code to answer when no
-/// page could be added.
-fn take_page(
-    session: u64,
-    refusal: SessionRefusal,
-    opens: &Mutex<Opens>,
-    ipc_buf: *mut u64,
-) -> Result<(), SessionRefusal>
-{
-    let SessionRefusal::NeedPage(handle) = refusal
-    else
-    {
-        return Err(refusal);
-    };
-    // Only this thread ends a session, so the handle outlives the call.
-    let grant = session::request_page(handle, ipc_buf).map_err(SessionRefusal::Refused)?;
-    let added = opens
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .add_page(session, grant);
-    if added.is_err()
-    {
-        session::release_page(grant);
-    }
-    added
-}
-
-/// The `fs_errors` code a request a session refused is answered.
-const fn refusal_code(refusal: SessionRefusal) -> u64
-{
-    match refusal
-    {
-        SessionRefusal::Gone => ipc::fs_errors::INVALID_BADGE,
-        SessionRefusal::Refused(code) => code,
-        // A page was just added, or none can be: the driver is spent.
-        SessionRefusal::NeedPage(_) | SessionRefusal::Spent => ipc::fs_errors::TOO_MANY_OPEN,
-    }
-}
-
-/// Before a memory-cap read on `open`, make room in its session for the
-/// record of the page the read holds ([`take_page`]). `Ok` for an open that
-/// is not live, which the read refuses. The error is
-/// the `fs_errors` code to answer.
-fn fund_held_page(open: OpenRef, opens: &Mutex<Opens>, ipc_buf: *mut u64) -> Result<(), u64>
-{
-    let (room, session) = {
-        let opens_g = opens.lock().unwrap_or_else(PoisonError::into_inner);
-        (opens_g.room_for_held(open), opens_g.session_of(open))
-    };
-    match (room, session)
-    {
-        (Err(refusal), Some(session)) =>
-        {
-            take_page(session, refusal, opens, ipc_buf).map_err(refusal_code)
-        }
-        _ => Ok(()),
-    }
-}
-
-/// The two caps of a new session's liveness Notification: the parent fatfs
-/// keeps on it, and the zero-rights child the `FS_SESSION` reply hands the
-/// client (services/fs/docs/fs-driver-protocol.md § Label 23).
-struct Liveness
-{
-    parent: u64,
-    child: u64,
-}
-
-impl Liveness
-{
-    /// Retype a Notification from fatfs's own object slab and derive the
-    /// client's copy.
-    ///
-    /// # Errors
-    /// The `fs_errors` code of the refusal: `OUT_OF_MEMORY` when the slab
-    /// cannot be had for the retype (memmgr refuses fatfs's own memory, which
-    /// a later request can outlive), `TOO_MANY_OPEN` when the retype or the
-    /// derivation is refused, as for a `CSpace` with no slot for the cap.
-    fn create() -> Result<Self, u64>
-    {
-        let mut retype_refused = false;
-        let parent = std::os::seraph::object_slab_retype(
-            std::os::seraph::NOTIFICATION_RETYPE_BYTES,
-            |slab| {
-                let made = syscall::cap_create_notification(slab).ok();
-                retype_refused = made.is_none();
-                made
-            },
-        )
-        .ok_or(
-            if retype_refused
-            {
-                ipc::fs_errors::TOO_MANY_OPEN
-            }
-            else
-            {
-                ipc::fs_errors::OUT_OF_MEMORY
-            },
-        )?;
-        // Zero rights: the copy can neither signal nor wait; holding it is
-        // its only use.
-        if let Ok(child) = syscall::cap_derive(parent, 0)
-        {
-            Ok(Self { parent, child })
-        }
-        else
-        {
-            let _ = syscall::cap_delete(parent);
-            Err(ipc::fs_errors::TOO_MANY_OPEN)
-        }
-    }
-
-    /// Delete both caps of a liveness object no session or open kept, which
-    /// frees the Notification.
-    fn discard(self)
-    {
-        let _ = syscall::cap_delete(self.child);
-        let _ = syscall::cap_delete(self.parent);
-    }
 }
 
 /// `FS_UNMOUNT` (services/fs/docs/fs-driver-protocol.md § Label 19): sweep
@@ -3019,7 +2590,6 @@ fn create_and_open(
         opens,
         cache,
         caps,
-        ipc_buf,
         reply,
     )?;
     // Closing the open deletes its release SEND.
@@ -3103,7 +2673,6 @@ fn prepare_create_open<'a>(
     opens: &Mutex<Opens>,
     cache: &PageCache,
     caps: &FatCaps,
-    ipc_buf: *mut u64,
     reply: &mut Reply,
 ) -> Option<PreparedCreateOpen<'a>>
 {
@@ -3137,17 +2706,25 @@ fn prepare_create_open<'a>(
         Ok(cluster) => cluster,
         Err(code) =>
         {
-            open.refuse(code, reply);
+            reply_err(open.refuse(code), reply);
             return None;
         }
     };
     let Some(name) = create_name(msg)
     else
     {
-        open.refuse(ipc::fs_errors::INVALID_ARGUMENT, reply);
+        reply_err(open.refuse(ipc::fs_errors::INVALID_ARGUMENT), reply);
         return None;
     };
-    let id = record_open(session, open, opens, cache, ipc_buf, reply)?;
+    let id = match record_open(session, open, opens, cache)
+    {
+        Ok(id) => id,
+        Err(code) =>
+        {
+            reply_err(code, reply);
+            return None;
+        }
+    };
     let refused = match nodes.reserve()
     {
         Ok(()) => open.mint(id).ok_or(ipc::fs_errors::IO_ERROR),

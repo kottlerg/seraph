@@ -17,7 +17,7 @@
 //! through a hash index in O(1) expected time.
 //!
 //! **Pages.** The slots, the free list and the key index lie in pages of the
-//! [`PageSource`] the slab owns ([`crate::paged`]), never on the heap, and a
+//! [`PageSource`] the slab owns ([`fs_session::paged`]), never on the heap, and a
 //! key and a value are kept as words ([`Record`]). The slab grows with the
 //! entries its owner's clients look up, so the owner chooses whose memory pays
 //! for it by the source it gives: the fat driver's charges its pages to a node
@@ -38,7 +38,7 @@
 
 use core::hash::{BuildHasher, Hash};
 
-use crate::paged::{PageSource, PagedU32, PagedWords};
+use fs_session::paged::{PageSource, PagedU32, PagedWords};
 
 /// Bits of a node identifier holding the slab index plus one (0 is the
 /// root's identifier, which the slab never issues).
@@ -598,7 +598,7 @@ mod tests
     use std::hash::{BuildHasherDefault, Hasher, RandomState};
 
     use super::*;
-    use crate::paged::test_source::BoxSource;
+    use fs_session::paged::test_source::BoxSource;
 
     /// A slab keyed as the fat driver keys its own: with a per-process
     /// secret (std's `RandomState`), over boxed pages.

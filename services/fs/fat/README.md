@@ -12,11 +12,9 @@ fat/
 ├── README.md
 ├── fat-parse/                  # `fatfs-parse`: BPB/dir decoders, slot scans, cluster bounds,
 │                               #   FAT entries, file positions, name encoding, LFN slots
-│                               #   and tails, paged tables, node slab,
-│                               #   cache bounds and victim pick, page index, session pool
-│                               #   (records in client-paid pages), session sweep schedule,
-│                               #   a file write's sector runs, the read-only directory walk;
-│                               #   the decoders' property, fuzz seeds and proofs
+│                               #   and tails, node slab, cache bounds and victim pick, page
+│                               #   index, a file write's sector runs, the read-only directory
+│                               #   walk; the decoders' property, fuzz seeds and proofs
 ├── docs/
 │   ├── crash-safety.md         # Per-op write ordering and post-crash visible states
 │   └── storage-layout.md       # Allocator, directory mutation, page cache, NodeTable, eviction
@@ -29,8 +27,7 @@ fat/
     ├── fat.rs                  # FAT-entry reads and chain walks
     ├── cache.rs                # PageCache: read/write through BLK_*_FROM_MEMORY
     ├── eviction.rs             # Cooperative-release eviction worker
-    ├── file.rs                 # Opens: sessions and the opens made in them, held pages
-    ├── session.rs              # Session pages: window, memmgr charged grants
+    ├── file.rs                 # OutstandingPage, ReadState, the cache as the sessions' Driver
     ├── charge.rs               # Store node: tables and cache, charged outside the reserve
     └── backend.rs              # NamespaceBackend impl + NodeTable
 ```
@@ -97,7 +94,7 @@ node table that dedupes by on-disk slot, keeps a node while its entry exists and
 of removed or renamed entries (`src/backend.rs`), the cache's pages, the node table and the session
 index all in pages charged to a sub-node of the driver's own outside the system reserve
 (`src/charge.rs`), the sessions and the opens made in them, whose records live in pages charged
-to a node of their client (`src/file.rs`, `src/session.rs`), and a cooperative-release
+to a node of their client (`fs-session`, `src/file.rs`), and a cooperative-release
 eviction worker (`src/eviction.rs`). Sectors are the
 device's logical blocks, 512 to 4096 bytes. Each component's behavior is specified in
 [docs/storage-layout.md](docs/storage-layout.md).
@@ -147,6 +144,7 @@ windows.
 | [services/fs/docs/fs-driver-protocol.md](../docs/fs-driver-protocol.md) | Wire shapes for every FS_* label |
 | [docs/namespace-model.md](../../../docs/namespace-model.md) | Cap-as-namespace, rights attenuation |
 | [shared/namespace-protocol/README.md](../../../shared/namespace-protocol/README.md) | `NS_*` wire surface and `NamespaceBackend` trait |
+| [services/fs/session/README.md](../session/README.md) | The sessions, opens and held pages fatfs keeps through `fs-session` |
 
 ---
 

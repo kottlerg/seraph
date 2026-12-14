@@ -11,6 +11,12 @@ publish.workspace = true
 # `fs_errors`: the fs protocol's answer to each driver error
 # (`FatError::fs_code`), so the mapping is host-tested.
 ipc = { path = "../../../../shared/ipc" }
+# The paged tables the node table lies in (`fs_session::paged`).
+fs-session = { path = "../../session" }
+
+[dev-dependencies]
+# The host page source of the node table's tests.
+fs-session = { path = "../../session", features = ["test-source"] }
 
 [lints]
 workspace = true

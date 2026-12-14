@@ -12,6 +12,9 @@ fs/
 ├── README.md
 ├── fat/                            # FAT16/FAT32 filesystem driver (binary)
 │   └── README.md                   # fat driver scope and layout
+├── session/                        # fs-session: sessions, opens, held pages every driver keeps
+│                                   #   (library)
+│   └── README.md                   # fs-session scope and layout
 └── docs/
     ├── adding-a-filesystem.md      # Procedure for adding a filesystem driver
     └── fs-driver-protocol.md       # IPC protocol between vfsd and fs drivers
@@ -89,6 +92,7 @@ A new filesystem is a subdirectory of `fs/` holding a binary crate that implemen
 | Document | Content |
 |---|---|
 | [docs/adding-a-filesystem.md](docs/adding-a-filesystem.md) | Procedure for adding a filesystem driver |
+| [session/README.md](session/README.md) | Sessions, opens and held pages every driver keeps |
 | [docs/namespace-model.md](../../docs/namespace-model.md) | Cap-as-namespace principles |
 | [docs/ipc-design.md](../../docs/ipc-design.md) | IPC semantics, message format |
 | [docs/device-management.md](../../docs/device-management.md) | Block device endpoint origin |

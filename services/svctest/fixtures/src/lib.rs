@@ -128,7 +128,7 @@ pub fn release_fixture(install: &str) -> Option<ReleaseFixture>
 }
 
 /// The number of cold-name files, more than the nodes one page of the root
-/// filesystem driver's node table holds (85: `fat_parse::paged::USE_WORDS`
+/// filesystem driver's node table holds (85: `fs_session::paged::USE_WORDS`
 /// words of six per node), so their first walks need at least one new page
 /// of it.
 pub const COLD_NAMES: usize = 128;

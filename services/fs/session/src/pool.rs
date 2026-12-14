@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// services/fs/fat/fat-parse/src/session_pool.rs
+// services/fs/session/src/pool.rs
 
-//! The records of `fatfs`'s filesystem sessions, kept in pages each session's
-//! client pays for (services/fs/docs/fs-driver-protocol.md § Label 23).
+//! The records of a filesystem driver's sessions, kept in pages each
+//! session's client pays for (services/fs/docs/fs-driver-protocol.md
+//! § Label 23).
 //!
 //! **Pages.** A session's pages hold its records and nothing of the driver's
 //! own. Each is one [`Page`] of [`SLOTS_PER_PAGE`] slots of [`SLOT_WORDS`]
@@ -16,14 +17,17 @@
 //! its session record in slot 1 and is held for the session's life; a later
 //! page leaves the session, its frame handed back to the caller for release,
 //! when its last record does. A record takes free slots in the lowest page
-//! that has them.
+//! that has them, zeroed, and a slot a live record holds is never handed out.
 //!
 //! **Records.** A session record (one slot) holds the session's id, its two
 //! capabilities, its counts, and its place in the list of sessions. An open
 //! record (two slots, at an even slot) holds the open's id, its node, its
-//! release SEND, where its reads stand, and the chain of its held pages. A
-//! held-page record (one slot) holds one page the open's client was handed by
-//! `FS_READ_MEMORY`.
+//! release SEND, [`OPEN_STATE_WORDS`] words that are the driver's own (where
+//! its reads stand, in whatever form the driver keeps it; zero at a new
+//! open), and the chain of its held pages. A held-page record (one slot)
+//! holds one page the open's client was handed by `FS_READ_MEMORY`: its
+//! cookie, the driver's word naming what backs it, its ancestor cap, and
+//! whether it is queued for eviction.
 //!
 //! **Ids.** Every session and open takes the next value of one counter of
 //! [`ID_BITS`] bits, which never repeats: at its end the pool refuses new
@@ -36,13 +40,13 @@
 //! 4-byte heads per live session or open, and at least [`MIN_HEADS`]. The
 //! table lies in pages of a second source the caller gives the pool
 //! ([`crate::paged::PageSource`]), not on its heap, so the caller chooses whose
-//! memory pays for it (the fat driver's charges it beside its cache,
+//! memory pays for it (the fat driver charges it beside its cache,
 //! services/fs/fat/docs/storage-layout.md § Components). A doubling the
 //! source refuses leaves the chains longer; only the first table must be had.
 
 use alloc::vec::Vec;
 
-use crate::ChainCursor;
+pub use crate::page::{PAGE_WORDS, Page, PageStore};
 use crate::paged::{PageSource, PagedU32};
 
 /// Words of one record slot (64 bytes).
@@ -51,8 +55,7 @@ pub const SLOT_WORDS: usize = 8;
 /// Slots in one 4 KiB page; one bit of a page's `u64` occupancy word each.
 pub const SLOTS_PER_PAGE: usize = 64;
 
-/// Words of one page.
-pub const PAGE_WORDS: usize = SLOT_WORDS * SLOTS_PER_PAGE;
+const _: () = assert!(SLOT_WORDS * SLOTS_PER_PAGE == PAGE_WORDS);
 
 /// [`SLOTS_PER_PAGE`] as a slot number's type.
 const SLOTS_U32: u32 = 64;
@@ -70,31 +73,6 @@ pub const ID_BITS: u32 = 54;
 
 /// Fewest chain heads the index keeps once it has any.
 pub const MIN_HEADS: usize = 64;
-
-/// One page of session records, as the caller maps it.
-#[repr(C, align(4096))]
-pub struct Page(pub [u64; PAGE_WORDS]);
-
-const _: () = assert!(core::mem::size_of::<Page>() == 4096);
-
-impl Page
-{
-    /// A page of zero words.
-    #[must_use]
-    pub const fn zeroed() -> Self
-    {
-        Self([0; PAGE_WORDS])
-    }
-}
-
-/// The caller's mapped session pages, by page number (below [`MAX_PAGES`]).
-pub trait PageStore
-{
-    /// The page `no` names, when the caller holds it mapped.
-    fn page(&self, no: u32) -> Option<&Page>;
-    /// Mutable access to the page `no` names; `None` as [`Self::page`].
-    fn page_mut(&mut self, no: u32) -> Option<&mut Page>;
-}
 
 /// The place of a record: its page number and its first slot. Its raw value
 /// is never 0, since slot 0 of every page is a header.
@@ -170,23 +148,24 @@ const S_PAGES: usize = 5;
 const S_PREV: usize = 6;
 const S_NEXT: usize = 7;
 
+/// Words of an open record that are the driver's own ([`OpenFields::state`]).
+pub const OPEN_STATE_WORDS: usize = 9;
+
 // Open record words (two slots).
 const O_ID: usize = 0;
 const O_CHAIN: usize = 1;
 const O_NODE: usize = 2;
 const O_RELEASE: usize = 3;
-const O_NEXT_READ: usize = 4;
-const O_CURSOR_EPOCH: usize = 5;
-const O_CURSOR_CLUSTERS: usize = 6;
-const O_CURSOR_INDEX: usize = 7;
-const O_CURSOR_SET: usize = 8;
-const O_HELD: usize = 9;
-const O_HELD_COUNT: usize = 10;
-const O_SESSION: usize = 11;
+const O_STATE: usize = 4;
+const O_HELD: usize = O_STATE + OPEN_STATE_WORDS;
+const O_HELD_COUNT: usize = O_HELD + 1;
+const O_SESSION: usize = O_HELD_COUNT + 1;
+
+const _: () = assert!(O_SESSION < 2 * SLOT_WORDS);
 
 // Held-page record words (one slot).
 const P_COOKIE: usize = 0;
-const P_CACHE_SLOT: usize = 1;
+const P_BACKING: usize = 1;
 const P_ANCESTOR: usize = 2;
 const P_NEXT: usize = 3;
 const P_QUEUED: usize = 4;
@@ -206,10 +185,9 @@ pub struct OpenFields
     pub node: u64,
     /// The client's release SEND, 0 when the open carried none.
     pub release_cap: u64,
-    /// The offset a sequential `FS_READ_MEMORY` asks for next.
-    pub next_read: u64,
-    /// Where the open's last read stood in the file's cluster chain.
-    pub cursor: Option<ChainCursor>,
+    /// The driver's own words: zero at a new open, then what the driver
+    /// writes ([`SessionPool::write_open`]).
+    pub state: [u64; OPEN_STATE_WORDS],
 }
 
 /// One page a client holds through an open, as its held-page record keeps it.
@@ -218,8 +196,9 @@ pub struct HeldPage
 {
     /// The client's cookie for the page.
     pub cookie: u64,
-    /// The cache slot whose reference the page holds.
-    pub cache_slot: u64,
+    /// The driver's word naming what backs the page, whose reference the
+    /// page holds (the fat driver's cache slot).
+    pub backing: u64,
     /// The per-page ancestor cap, revoked to take the page back.
     pub ancestor_cap: u64,
     /// Whether the page is queued for eviction.
@@ -855,42 +834,67 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
         self.word(link, O_ID)
     }
 
-    /// The fields of the open `open` names.
+    /// The words of the record at `link`, up to the two slots an open
+    /// takes, from one lookup of its page; `None` when the store does not
+    /// hold the page.
+    fn record(&self, link: Link) -> Option<&[u64]>
+    {
+        let base = link.word_index(0);
+        let end = base.saturating_add(2 * SLOT_WORDS).min(PAGE_WORDS);
+        self.store.page(link.page())?.0.get(base..end)
+    }
+
+    /// As [`Self::record`], to write.
+    fn record_mut(&mut self, link: Link) -> Option<&mut [u64]>
+    {
+        let base = link.word_index(0);
+        let end = base.saturating_add(2 * SLOT_WORDS).min(PAGE_WORDS);
+        self.store.page_mut(link.page())?.0.get_mut(base..end)
+    }
+
+    /// The fields of the open `open` names, read with one lookup of its
+    /// page: every read request reads them.
     #[must_use]
     pub fn open_fields(&self, open: Link) -> OpenFields
     {
-        let clusters = self.word(open, O_CURSOR_CLUSTERS);
-        let cursor = (self.word(open, O_CURSOR_SET) != 0).then(|| ChainCursor {
-            epoch: self.word(open, O_CURSOR_EPOCH),
-            first_cluster: low32(clusters),
-            cluster_index: self.word(open, O_CURSOR_INDEX),
-            cluster: low32(clusters >> 32),
-        });
-        OpenFields {
-            node: self.word(open, O_NODE),
-            release_cap: self.word(open, O_RELEASE),
-            next_read: self.word(open, O_NEXT_READ),
-            cursor,
+        let mut fields = OpenFields {
+            node: 0,
+            release_cap: 0,
+            state: [0; OPEN_STATE_WORDS],
+        };
+        if let Some(words) = self.record(open)
+        {
+            fields.node = words.get(O_NODE).copied().unwrap_or(0);
+            fields.release_cap = words.get(O_RELEASE).copied().unwrap_or(0);
+            for (w, &from) in fields.state.iter_mut().zip(words.iter().skip(O_STATE))
+            {
+                *w = from;
+            }
         }
+        fields
     }
 
-    /// Write `fields` to the open `open` names.
+    /// Write `fields` to the open `open` names, with one lookup of its
+    /// page.
     pub fn write_open(&mut self, open: Link, fields: OpenFields)
     {
-        let c = fields.cursor;
-        self.set_word(open, O_NODE, fields.node);
-        self.set_word(open, O_RELEASE, fields.release_cap);
-        self.set_word(open, O_NEXT_READ, fields.next_read);
-        self.set_word(open, O_CURSOR_SET, u64::from(c.is_some()));
-        self.set_word(open, O_CURSOR_EPOCH, c.map_or(0, |c| c.epoch));
-        self.set_word(
-            open,
-            O_CURSOR_CLUSTERS,
-            c.map_or(0, |c| {
-                u64::from(c.first_cluster) | (u64::from(c.cluster) << 32)
-            }),
-        );
-        self.set_word(open, O_CURSOR_INDEX, c.map_or(0, |c| c.cluster_index));
+        let Some(words) = self.record_mut(open)
+        else
+        {
+            return;
+        };
+        if let Some(w) = words.get_mut(O_NODE)
+        {
+            *w = fields.node;
+        }
+        if let Some(w) = words.get_mut(O_RELEASE)
+        {
+            *w = fields.release_cap;
+        }
+        for (w, &from) in words.iter_mut().skip(O_STATE).zip(fields.state.iter())
+        {
+            *w = from;
+        }
     }
 
     /// The session the open `open` names belongs to.
@@ -1035,7 +1039,7 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
         }
         let link = self.take_slots(session, 1).ok_or(PoolError::NeedPage)?;
         self.set_word(link, P_COOKIE, page.cookie);
-        self.set_word(link, P_CACHE_SLOT, page.cache_slot);
+        self.set_word(link, P_BACKING, page.backing);
         self.set_word(link, P_ANCESTOR, page.ancestor_cap);
         self.set_word(link, P_QUEUED, u64::from(page.eviction_queued));
         self.set_word(link, P_NEXT, self.word(open, O_HELD));
@@ -1048,7 +1052,7 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
     {
         HeldPage {
             cookie: self.word(link, P_COOKIE),
-            cache_slot: self.word(link, P_CACHE_SLOT),
+            backing: self.word(link, P_BACKING),
             ancestor_cap: self.word(link, P_ANCESTOR),
             eviction_queued: self.word(link, P_QUEUED) != 0,
         }
@@ -1195,12 +1199,6 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
     }
 }
 
-/// The low half of a word two `u32` fields share.
-fn low32(word: u64) -> u32
-{
-    u32::try_from(word & u64::from(u32::MAX)).unwrap_or(0)
-}
-
 /// The occupancy bits of `width` slots from `slot` (below 64).
 const fn slot_mask(slot: u32, width: usize) -> u64
 {
@@ -1270,8 +1268,7 @@ mod tests
         OpenFields {
             node,
             release_cap: node + 1,
-            next_read: 0,
-            cursor: None,
+            state: [0; OPEN_STATE_WORDS],
         }
     }
 
@@ -1279,7 +1276,7 @@ mod tests
     {
         HeldPage {
             cookie,
-            cache_slot: cookie + 10,
+            backing: cookie + 10,
             ancestor_cap: cookie + 20,
             eviction_queued: false,
         }
@@ -1315,7 +1312,7 @@ mod tests
     }
 
     #[test]
-    fn an_open_keeps_its_fields_and_its_cursor()
+    fn an_open_keeps_its_fields_and_its_state_words()
     {
         let mut p = pool(1);
         let s = p.new_session(0, frame(0), 1, 2).unwrap();
@@ -1325,20 +1322,110 @@ mod tests
         assert_eq!(p.session(p.id_of(o)), None);
         assert_eq!(p.session_of(o), Some(s));
         assert_eq!(p.open_fields(o), fields(40));
-        let cursor = ChainCursor {
-            epoch: 3,
-            first_cluster: u32::MAX,
-            cluster_index: 9,
-            cluster: 0x8000_0001,
-        };
         let moved = OpenFields {
-            next_read: 4096,
-            cursor: Some(cursor),
+            state: [4096, 3, u64::MAX, 9, 1, 0x8000_0001, 7, 8, u64::MAX - 1],
             ..fields(40)
         };
         p.write_open(o, moved);
         assert_eq!(p.open_fields(o), moved);
         assert_eq!(p.session_fields(s).opens, 1);
+    }
+
+    #[test]
+    fn a_reused_slot_starts_an_open_with_zero_state_and_no_held_page()
+    {
+        let mut p = pool(1);
+        let s = p.new_session(0, frame(0), 1, 2).unwrap();
+        let o = p.new_open(s, fields(1)).unwrap();
+        p.write_open(
+            o,
+            OpenFields {
+                state: [u64::MAX; OPEN_STATE_WORDS],
+                ..fields(1)
+            },
+        );
+        p.hold(o, held(1), 4).unwrap();
+        let mut given = Vec::new();
+        p.remove_open(o, |h| given.push(h)).unwrap();
+        assert_eq!(given, vec![held(1)]);
+        let reused = p.new_open(s, fields(2)).unwrap();
+        assert_eq!(reused, o);
+        assert_eq!(p.open_fields(reused), fields(2));
+        assert_eq!(p.held(reused), Vec::new());
+        assert!(p.unhold(reused, |_| true).is_none());
+    }
+
+    #[test]
+    fn live_records_keep_their_words_through_churn_across_pages()
+    {
+        let mut pool = pool(4);
+        let first = pool.new_session(0, frame(0), 1, 2).unwrap();
+        let second = pool.new_session(1, frame(1), 3, 4).unwrap();
+        pool.add_page(first, 2, frame(2)).unwrap();
+        pool.add_page(first, 3, frame(3)).unwrap();
+        // Each live open: its link, its node, and the cookies it holds.
+        let mut live: Vec<(Link, u64, Vec<u64>)> = Vec::new();
+        let mut cookie = 0u64;
+        for round in 0..200u64
+        {
+            let session = if round % 3 == 0 { second } else { first };
+            let pick = usize::try_from(round).unwrap();
+            match round % 5
+            {
+                0..=2 =>
+                {
+                    if let Ok(open) = pool.new_open(session, fields(round))
+                    {
+                        let state = [round; OPEN_STATE_WORDS];
+                        pool.write_open(
+                            open,
+                            OpenFields {
+                                state,
+                                ..fields(round)
+                            },
+                        );
+                        live.push((open, round, Vec::new()));
+                    }
+                }
+                3 =>
+                {
+                    let count = live.len().max(1);
+                    if let Some((open, _, cookies)) = live.get_mut(pick % count)
+                    {
+                        cookie += 1;
+                        if pool.hold(*open, held(cookie), 3).is_ok()
+                        {
+                            cookies.push(cookie);
+                        }
+                    }
+                }
+                _ =>
+                {
+                    if !live.is_empty()
+                    {
+                        let (open, node, cookies) = live.remove(pick % live.len());
+                        let mut given: Vec<u64> = Vec::new();
+                        let removed = pool.remove_open(open, |h| given.push(h.cookie)).unwrap();
+                        assert_eq!(removed.node, node);
+                        given.sort_unstable();
+                        assert_eq!(given, cookies);
+                        while let Some(freed) = pool.take_freed()
+                        {
+                            pool.add_page(first, freed.page, freed.words).unwrap();
+                        }
+                    }
+                }
+            }
+            for (open, node, cookies) in &live
+            {
+                let kept = pool.open_fields(*open);
+                assert_eq!((kept.node, kept.state), (*node, [*node; OPEN_STATE_WORDS]));
+                let mut holds: Vec<u64> = pool.held(*open).iter().map(|h| h.cookie).collect();
+                holds.sort_unstable();
+                assert_eq!(&holds, cookies);
+            }
+        }
+        assert_eq!(pool.live(), live.len() + 2);
     }
 
     #[test]
@@ -1418,7 +1505,7 @@ mod tests
         assert!(emptied.is_none());
         assert!(p.unhold(o, |h| h.cookie == 2).is_none());
         assert_eq!(
-            p.held_where(o, |h| h.cookie == 1).map(|h| h.cache_slot),
+            p.held_where(o, |h| h.cookie == 1).map(|h| h.backing),
             Some(11)
         );
         assert!(p.held_where(o, |h| h.cookie == 2).is_none());

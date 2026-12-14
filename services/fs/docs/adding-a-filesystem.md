@@ -11,7 +11,10 @@ The procedure for adding a filesystem driver under `services/fs/`. The driver mo
 1. Create a subdirectory under `fs/` named for the filesystem (e.g.
    `ext4/`, `tmpfs/`).
 2. Add a `Cargo.toml` for a binary crate that depends on the
-   `namespace-protocol` and `ipc` crates from `shared/`.
+   `namespace-protocol` and `ipc` crates from `shared/`, and on `fs-session` from
+   `services/fs/session/`, which keeps its sessions, opens and held pages (see
+   [`services/fs/session/README.md`](../session/README.md) § The driver's part, the section it
+   implements).
 3. Implement `namespace_protocol::NamespaceBackend` for your
    storage layer; route incoming `NS_*` labels through
    `namespace_protocol::dispatch_request` (see

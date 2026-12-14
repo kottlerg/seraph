@@ -552,14 +552,15 @@ mod proofs
     #[kani::unwind(4)]
     fn every_sub_listing_range_is_judged_as_its_reading()
     {
-        let keys: [[u8; 2]; 4] = kani::any();
-        let lens: [usize; 4] = kani::any();
-        kani::assume(lens.iter().all(|&len| len <= 2));
-        let key = |at: usize| &keys[at][..lens[at]];
-        let first = kani::any::<bool>().then(|| key(0));
-        let last = kani::any::<bool>().then(|| key(1));
-        let next = kani::any::<bool>().then(|| key(3));
-        property::in_range_holds(first, last, key(2), next);
+        let (first, last, reference, next): ([u8; 2], [u8; 2], [u8; 2], [u8; 2]) =
+            (kani::any(), kani::any(), kani::any(), kani::any());
+        let lens: (usize, usize, usize, usize) =
+            (kani::any(), kani::any(), kani::any(), kani::any());
+        kani::assume(lens.0 <= 2 && lens.1 <= 2 && lens.2 <= 2 && lens.3 <= 2);
+        let first = kani::any::<bool>().then_some(&first[..lens.0]);
+        let last = kani::any::<bool>().then_some(&last[..lens.1]);
+        let next = kani::any::<bool>().then_some(&next[..lens.3]);
+        property::in_range_holds(first, last, &reference[..lens.2], next);
     }
 
     /// Every input of up to 72 bytes whose first key is at most 3 bytes

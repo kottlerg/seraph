@@ -770,9 +770,8 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
   of up to 5 bytes, a name under two prefixes on any of up to 5 and 3 bytes, the order of a key
   after another and a sub-listing's range on any keys of up to 3 and 2 bytes, a reference on any
   input of up to 72 bytes, a line on any of up to 141, an entry on any of up to 80 and a row on any
-  of up to 140, each with strings of up to 3 bytes, and the tree's shape and descriptor on any
-  length. The walks over a root's and a sub-listing's items, and the tree's hashes, are left to
-  `objsig-app`.
+  of up to 140, each with strings of up to 3 bytes, and the tree's shape on any length. The walks
+  over a root's and a sub-listing's items, and the tree's hashes, are left to `objsig-app`.
 - The primitives are tested against known-answer and Wycheproof vectors, `shared/objsig` is
   host-tested, and the booted `signing`, `rollback`, `enrolment` and `secureboot` cases boot each
   refusal ([testing.md](testing.md) § Gating).

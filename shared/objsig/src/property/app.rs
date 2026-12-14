@@ -382,15 +382,23 @@ fn entry_reading(bytes: &[u8]) -> Result<EntryShape<'_>, AppError>
         return Err(AppError::Exec);
     }
     let at = at.saturating_add(exec.len()).saturating_add(1);
-    let [presents, callers, flags] = bytes_or_truncated::<3>(bytes, at)?;
+    let byte = |offset: usize| {
+        bytes
+            .get(at.saturating_add(offset))
+            .copied()
+            .ok_or(AppError::Truncated)
+    };
+    let presents = byte(0)?;
     if !(1..=3).contains(&presents)
     {
         return Err(AppError::Presents);
     }
+    let callers = byte(1)?;
     if !(1..=2).contains(&callers)
     {
         return Err(AppError::Callers);
     }
+    let flags = byte(2)?;
     if flags > 0x0f
     {
         return Err(AppError::Flags);

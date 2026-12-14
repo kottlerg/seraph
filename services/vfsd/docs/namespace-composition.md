@@ -128,6 +128,7 @@ the mount's driver and to tear it down:
 | `cap` | The cap the tree resolves the mount through: below `/`, the *unbadged* SEND on the driver's namespace endpoint (§ Mount-crossing mint); for `/`, the badged SEND on the root fs, also the synthetic root's `fallthrough_cap` |
 | `endpoint` | The driver's service endpoint as vfsd created it, from which every cap on it derives (§ Revocation) |
 | `process` | procmgr's process handle for the driver, from the create reply |
+| `instance` | The driver's instance number, one per driver vfsd starts, a restart's included; each session's endpoint to the driver is kept under it (§ Per-session driver endpoints) |
 | `death_queue` | `RECV` on the driver's death queue (below) |
 | `partition` | The partition cap virtio-blk returned on `REGISTER_PARTITION`, one grant of the partition; the driver holds a `cap_derive` (`SEND_GRANT`) of it, and vfsd cuts the driver off the partition by revoking that derivation, retiring the grant (`BLK_RETIRE_PARTITION` on this cap), which ends the block regions the driver registered, and deleting this cap (§ Revocation). A restart replaces it with a new grant |
 | `disk` | The index, in vfsd's disk list, of the disk that holds the partition |
@@ -299,7 +300,8 @@ restarted: its driver's death ends vfsd (§ Driver death and device loss).
   revokes and
   deletes the driver's service endpoint, which invalidates every cap derived from it, every cap a
   client holds through the mount among them, so each fails closed; and destroys what is left of the
-  process and deletes its handle and death queue. It starts the new driver on a thread of its own,
+  process and deletes its handle and death queue, and ends every session's endpoint to the dead
+  instance (§ Per-session driver endpoints). It starts the new driver on a thread of its own,
   since that start reads the root filesystem and can block, while the watch thread must stay free
   to see the root's death and a disk's loss.
 - **Start.** The restart thread checks that the disk is not removed, registers the partition's range
@@ -475,7 +477,9 @@ The sequence is the host-tested `vfsd-grant` crate.
 Revoking a cap the backend retains reaches only that cap's descendants,
 not the driver's receive copy, so it does not stop the server.
 Per-cap revocation — invalidating one issued node cap without affecting
-its siblings — is not supported by this scheme.
+its siblings — is not supported by this scheme. A session's capabilities on
+a driver are revoked together, by vfsd's revoke of the parent of the
+session's endpoint to it (§ Per-session driver endpoints).
 
 ---
 
@@ -490,17 +494,20 @@ SEND's parent ends each of them, and serves every request on the endpoint itself
   `root_backend::SessionTree`, with every node cap minted on the session's endpoint, except that a
   sealed node (§ Sealed nodes) is an empty directory whose mount no walk crosses, whatever the state
   of the mount: owners' storage is reached only through an owner directory's own root
-  (`OWNER_ROOT`). A name that falls through is relayed to the root filesystem as on the system
-  root.
+  (`OWNER_ROOT`). A walk that crosses a mount is answered with a cap minted on the session's
+  endpoint to the mount's driver, and a name that falls through is relayed to the root filesystem
+  as on the system root, on the session's endpoint to it (§ Per-session driver endpoints).
 - **An anchor** is a root inside a filesystem: a mount point, a directory below one, or one below a
-  name that falls through. vfsd walks to the directory through the drivers from its system root when
-  the root is asked for, keeps the driver's cap on it at the anchor's rights in the session's record
-  page, and relays each request on the anchor to that cap, within `FALLTHROUGH_TIMEOUT_MS`: a walk
-  as an `NS_FORWARD` at the rights the caller's badge and request allow, `NS_STAT` and
-  `NS_READDIR` as they came; any other label with its caps only on a badge that carries exactly
-  the anchor's rights. A held cap that has died (its driver restarted, or its mount was removed)
-  is walked to again once from the system root; a request whose walk finds no directory is answered
-  `NotFound`, and one not answered within the bound `IoError`, the caps it carried revoked
+  name that falls through. When the root is asked for, vfsd enters the filesystem where its tree
+  says (`VfsdRootBackend::walk_start`: the first mount on the path, or the root filesystem's
+  directory the path falls through to) on the session's endpoint to that driver, walks the rest of
+  the path there one component at a time, keeps the driver's cap on it at the anchor's rights in the
+  session's record page, and relays each request on the anchor to that cap, within
+  `FALLTHROUGH_TIMEOUT_MS`: a walk as an `NS_FORWARD` at the rights the caller's badge and request
+  allow, `NS_STAT` and `NS_READDIR` as they came; any other label with its caps only on a badge that
+  carries exactly the anchor's rights. A held cap that has died (its driver restarted, or its mount
+  was removed) is walked to again once, the same way; a request whose walk finds no directory is
+  answered `NotFound`, and one not answered within the bound `IoError`, the caps it carried revoked
   wherever they went.
 
 A path that ends on a synthetic node with no mount on it is a root on that node; one that reaches a
@@ -520,9 +527,53 @@ driver's death with its restart budget spent, a restart that fails or its disk's
 § Driver death and device loss, § Driver restart), and when a mount is installed there again
 (`OWNERS_LOST`, `OWNERS_RETURNED`).
 
-Implementation status: the caps a relay, a mount crossing below an anchor or a fall-through returns
-are minted by the filesystem driver on its own endpoint and outlive the session until per-session
-fs-driver endpoints ([#2139](https://github.com/kottlerg/seraph/issues/2139)).
+---
+
+## Per-session driver endpoints
+
+A session reaches each filesystem driver on an endpoint vfsd makes for that session and that
+driver instance, so every capability of the session's walks into a filesystem, the driver's open
+and filesystem-session capabilities included, dies with the session
+([capability-model.md](../../../docs/capability-model.md) § Per-session endpoint pattern;
+[fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md) § Per-session endpoints). The records
+are the host-tested `vfsd-session` crate's (`drivers::Drivers`), kept beside the session table
+under `Sessions::state`: a session takes its row when it opens and frees it when it ends, so a
+request served for an ended session reaches no row.
+
+- **Reach.** At the session's first reach of a driver instance (a walk that crosses a mount, a
+  lookup relayed to the root filesystem, an anchor's walk), vfsd makes the endpoint. The session's
+  first reach of any driver requests its run through the charge-only handle of its
+  `OPEN_SESSION` (`REQUEST_MEMORY_CAPS` with `REQUEST_CHARGE_NODE`), charged to the session's
+  node: `ceil(8 × the kernel's endpoint debit class / 4096)` contiguous pages, one page while the
+  class is 512 bytes or less, from which each of the session's endpoints is retyped. vfsd keeps the
+  original and a `SEND|GRANT|IDENTIFY` parent derived from it, and hands the driver a receive-only
+  copy and a SEND derived from the parent (`FS_ADD_SESSION_ENDPOINT`), within
+  `FALLTHROUGH_TIMEOUT_MS`. One endpoint is made at a time, under `Sessions::making`, which is
+  taken inside neither `root_backend`'s lock nor `Sessions::state`.
+- **Mint.** vfsd mints every capability of the session on the driver's side on the parent, under
+  `Sessions::state`: a mount crossing (`SessionTree`'s external target is the parent), a
+  fall-through (the fall-through cap's badge, read with `SYS_ENDPOINT_BADGE` through the root
+  mount's `endpoint`), and an anchor's start; the driver mints every reply capability on the
+  endpoint the request came in on, so the rest of each walk is on it too. A capability derived
+  from the parent and used after the lock is let go is ended by the parent's revoke, and its
+  handle then fails closed.
+- **Bound.** A session reaches at most 8 driver instances (`MAX_SESSION_DRIVERS`). A walk that
+  would reach a ninth, or whose driver refuses the endpoint at its own bound (`TOO_MANY_OPEN`) or
+  for memory (`OUT_OF_MEMORY`), is answered `NsError::OutOfResources`, and `PATH_ROOT` and
+  `OWNER_ROOT` `TABLE_FULL`; any other failure to make the endpoint is answered `IoError`.
+- **End.** The session's end (`END_SESSION`, `RESET_SESSIONS`) revokes each parent, which ends
+  every capability minted for the session wherever it went, then calls each driver
+  (`FS_END_SESSION_ENDPOINT`), bounded, and none again in the same request after one call to it
+  failed, then revokes and deletes each original and gives the run back
+  ([vfs-ipc-interface.md](vfs-ipc-interface.md) § Bounds). An endpoint a driver was not told of
+  stays in its wait set until that driver dies.
+- **Teardown.** A driver's teardown (an unmount, a death, a restart) ends every session's endpoint
+  to its instance after the driver's service endpoint is revoked: vfsd revokes and deletes each
+  original, which ends the driver's receive side and every capability minted on the endpoint, and
+  frees its record, telling no one. An endpoint being made for the instance meanwhile fails its
+  hand-over, or its record, and is not kept. A session's next reach makes a fresh endpoint with the
+  driver that replaced it, retyped from the same run, since an endpoint's debit is credited back
+  when it dies.
 
 ---
 

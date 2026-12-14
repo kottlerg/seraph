@@ -977,10 +977,11 @@ it (see [capability-internals.md](../core/kernel/docs/capability-internals.md#te
 Implementation status: vfsd's side is built
 ([vfs-ipc-interface.md](../services/vfsd/docs/vfs-ipc-interface.md) § Session minter): every
 capability vfsd mints on a session's endpoint (a root, an anchor's root, a synthetic node reached
-from one) dies at the session's end. A capability a filesystem driver mints for the session (a
-relay's reply, a mount crossing, a fall-through) is minted on the driver's own endpoint and
-outlives the session until vfsd's endpoints for the fs drivers
-([#2139](https://github.com/kottlerg/seraph/issues/2139)). sessiond's creation of the vfsd endpoint
+from one) dies at the session's end, and so does every capability fatfs mints for the session (a
+relay's reply, a mount crossing, a fall-through, an open), on the endpoint vfsd made for that
+session and that driver
+([namespace-composition.md](../services/vfsd/docs/namespace-composition.md) § Per-session driver
+endpoints). sessiond's creation of the vfsd endpoint
 at a session's start is [#2138](https://github.com/kottlerg/seraph/issues/2138), and the endpoints
 of logd and of server sessions are [#2159](https://github.com/kottlerg/seraph/issues/2159) and
 [#2137](https://github.com/kottlerg/seraph/issues/2137).
@@ -993,8 +994,11 @@ wherever the capability went:
   endpoints), creates the endpoint when the session starts or when the session first needs the
   server, and keeps its original. From the original it derives a receive-only copy and a SEND
   parent it keeps, and from the parent the SEND it hands the server, both with `GRANT` when a
-  request on a capability minted from them carries capabilities, with the receive-only copy and a
-  charge-only handle to a budget node of the session for the server's records of it.
+  request on a capability minted from them carries capabilities, with the receive-only copy, and a
+  charge-only handle to a budget node of the session when the server charges its records of the
+  session to one. A server that keeps each session's endpoint in a fixed slot under a fixed total
+  is handed none: a filesystem driver
+  ([fs-driver-protocol.md](../services/fs/docs/fs-driver-protocol.md) § Per-session endpoints).
 - The server mints every capability it issues for the session from the SEND it was handed, and
   receives on its sessions' receive-only copies through wait sets. It cannot mint from the receive
   side: a derivation keeps only rights its source holds (§ Derivation and the Derivation Tree).
@@ -1009,6 +1013,7 @@ wherever the capability went:
   creator hands the new instance with the receive side. A server whose state its restart loses (a
   filesystem driver) is restarted revoke and re-resolve: the creator revokes the original, so every
   capability minted for the session fails closed, and makes a fresh endpoint for the new instance
+  when the session next reaches it
   ([storage.md](storage.md) § Failure and Revocation Invariants).
 
 sessiond is the creator for the session's vfsd and logd endpoints and for the endpoints a server

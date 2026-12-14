@@ -178,8 +178,9 @@ unless the statement names one for `/data/owners`, the boot disk's data
 partition at `/data/owners`, inside the same handler before replying — the
 same logic the startup self-mount uses. Every auto-mount is
 best-effort: a partition that is missing, tied, or not taken logs a
-diagnostic and is skipped (leaving its path to resolve through the
-root-fs fall-through) without propagating into the root mount reply
+diagnostic and is skipped (leaving a path other than `/data/owners` to
+resolve through the root-fs fall-through; `/data/owners`, sealed, stays an
+empty directory) without propagating into the root mount reply
 (see [docs/storage.md](../../../docs/storage.md#gpt-role-guid-discovery)).
 The ESP is the partition the bootloader's HardDrive descriptor names on
 the boot disk; the boot disk's data partition is its partition of the
@@ -405,17 +406,22 @@ of node:
   and `NS_FORWARD` with a path, as an `NS_FORWARD` at the rights the caller's badge and request
   allow; `NS_STAT` and `NS_READDIR` as they came, without caps; `NS_FORWARD` with no path is
   answered on the session's endpoint; any other label is relayed with its caps only when the
-  caller's badge carries exactly the anchor's rights, and is refused `PermissionDenied` otherwise.
-  A held cap that has died (its driver restarted, or its mount was removed) is walked to again
-  once from the system root; a request whose walk finds no directory is answered `NotFound`. Each
-  relay is bounded by vfsd's fall-through bound; a relay not answered within it is answered
-  `IoError`, and the caps it carried are revoked wherever they went: vfsd relays derivations of
-  the caller's caps, never the caps themselves.
+  caller's badge carries exactly the anchor's rights, and is refused `PermissionDenied` otherwise. A
+  held cap that has died (its driver restarted, or its mount was removed) is walked to again once,
+  on the session's endpoint to the driver; a request whose walk finds no directory is answered
+  `NotFound`. Each relay is bounded by vfsd's fall-through bound; a relay not answered within it is
+  answered `IoError`, and the caps it carried are revoked wherever they went: vfsd relays
+  derivations of the caller's caps, never the caps themselves.
 
-Implementation status: a cap a relay, a mount crossing or a fall-through returns is minted by the
-driver on the driver's endpoint and outlives the session; per-session driver endpoints are
-[#2139](https://github.com/kottlerg/seraph/issues/2139). The caps vfsd mints on the session's
-endpoint (roots, anchor roots, the synthetic nodes reached from them) die with the session.
+vfsd reaches each filesystem driver for a session on an endpoint it makes for that session and
+that driver at the session's first reach of it, and mints every cap of the session on the
+driver's side on it: an anchor's start, a mount crossing and a fall-through, so every cap a relay,
+a crossing or a fall-through returns, the driver's open and filesystem-session caps included, is
+the driver's mint on that endpoint and dies with the session
+([namespace-composition.md](namespace-composition.md) § Per-session driver endpoints), as do the
+caps vfsd mints on the session's endpoint (roots, anchor roots, the synthetic nodes reached from
+them). A walk that would reach a ninth driver is answered `OutOfResources`, as is one whose
+driver serves its most per-session endpoints.
 
 ### Owners notices
 
@@ -435,6 +441,14 @@ a mount is there and the losses since vfsd started.
 | Root path | 240 bytes (`vfsd_labels::MAX_ROOT_PATH`) | `INVALID_ARGUMENT` |
 | Owners watches, across minters | 4 (`vfsd_labels::MAX_OWNER_WATCHES`) | `TABLE_FULL` |
 | Sessions per wait set and receive thread | 64; 16 sets | — |
+| Filesystem drivers a session reaches | 8 (`vfsd_session::drivers::MAX_SESSION_DRIVERS`) | `OutOfResources` on a walk; `TABLE_FULL` to `PATH_ROOT` and `OWNER_ROOT` |
+
+A session's end (`END_SESSION`, or each session of a `RESET_SESSIONS`) calls each driver the
+session reached once (`FS_END_SESSION_ENDPOINT`), each call bounded by vfsd's fall-through bound
+(`FALLTHROUGH_TIMEOUT_MS`, 10 s), and calls no driver again in the same request after one call to
+it failed. A request therefore waits at most the bound times the driver instances its sessions
+reached: 8 bounds for an `END_SESSION`, and for a `RESET_SESSIONS` the bound times the distinct
+instances across the minter's sessions.
 
 The records are the host-tested [`vfsd-session`](../session/src/lib.rs) crate's.
 
@@ -461,9 +475,10 @@ cannot be made; `IO_ERROR` when the receive side does not join the set.
 ## Label 21: `END_SESSION`
 
 End the session `data[0]` names, after the minter revoked the parent: vfsd takes the receive side
-out of its wait set, deletes its caps of the session and the anchors' held caps, and gives the page
-back, once its receive thread has answered a request of the session it is serving. **Reply**:
-`SUCCESS`; `NO_SESSION` when the id names no open session of the caller.
+out of its wait set, deletes its caps of the session and the anchors' held caps, ends its
+endpoints to the filesystem drivers the session reached (§ Bounds), and gives the page and the run
+its endpoints were made from back, once its receive thread has answered a request of the session
+it is serving. **Reply**: `SUCCESS`; `NO_SESSION` when the id names no open session of the caller.
 
 ---
 
@@ -472,14 +487,17 @@ back, once its receive thread has answered a request of the session it is servin
 Mint a root of session `data[0]` at namespace rights `data[1]` on the directory at the absolute
 path `data[2]` bytes long, packed from `data[3]`. A path that ends on a synthetic node with no
 mount on it is a root on that node; one that reaches a mount, or a name the synthetic tree does not
-hold, is an anchor (§ Sessions), which vfsd walks to from its system root through the drivers. A
-session's second root of the same path and rights reuses its anchor.
+hold, is an anchor (§ Sessions), which vfsd walks to on the session's endpoint to the driver of
+the mount or the fall-through it starts at. A session's second root of the same path and rights
+reuses its anchor.
 
 **Reply**: `SUCCESS` with `caps[0]` the root; `NO_SESSION`; `INVALID_ARGUMENT` for rights
 outside the namespace rights, an empty path, one longer than 240 bytes or than its data words, or
 one that is not absolute or holds an invalid component; `UNAUTHORIZED` for `/data/owners` and
-below, which only `OWNER_ROOT` reaches; `NOT_FOUND` when no directory is at the path;
-`TABLE_FULL` when the session holds 16 anchors; `IO_ERROR` when the mint fails.
+below, which only `OWNER_ROOT` reaches; `NOT_FOUND` when no directory is at the path, or the
+session's endpoint to its driver cannot be made; `TABLE_FULL` when the session holds 16 anchors,
+or reaches 8 drivers and the path needs another, or the driver serves its most per-session
+endpoints; `IO_ERROR` when the mint fails.
 
 ---
 
@@ -492,8 +510,9 @@ creates it with `files/` and `settings/` first; a directory that lacks either is
 ([docs/filesystem-layout.md](../../../docs/filesystem-layout.md) § Owners). The root is an anchor.
 
 **Reply**: `SUCCESS` with `caps[0]` the root; `NO_SESSION`; `INVALID_ARGUMENT`; `NO_MOUNT` while
-no mount is at `/data/owners`; `TABLE_FULL`; `IO_ERROR` when the driver refuses or does not answer
-a lookup or a creation within vfsd's bound.
+no mount is at `/data/owners`; `TABLE_FULL`, as for `PATH_ROOT`; `IO_ERROR` when the session's
+endpoint to the driver cannot be made, or the driver refuses or does not answer a lookup or a
+creation within vfsd's bound.
 
 ---
 

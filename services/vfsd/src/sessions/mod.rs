@@ -21,9 +21,17 @@
 //! every session's record page, are read and written under
 //! [`Sessions::state`], which is held across no IPC. It is taken inside
 //! `VfsdRuntime::root_backend` only where the owners state follows the tree
-//! ([`owners_follow`]), and `root_backend` is never taken inside it. The wait
-//! sets are made under [`Sessions::sets`], held across the retype and the
-//! thread spawn, and never together with either.
+//! ([`owners_follow`]) and where a walk on the session's endpoint crosses a
+//! mount on the session's endpoint to its driver ([`serve_tree`]), and
+//! `root_backend` is never taken inside it. The wait sets are made under
+//! [`Sessions::sets`], held across the retype and the thread spawn, and never
+//! together with either.
+//!
+//! Every cap a session reaches a filesystem driver through is minted on an
+//! endpoint vfsd made for that session and driver ([`drivers`]): a walk's
+//! crossing of a mount, a lookup relayed to the root filesystem, and an
+//! anchor's walk ([`enter`]). One such endpoint is made at a time, under
+//! [`Sessions::making`], which is taken inside neither lock.
 //!
 //! A session's caps are used outside the lock: a minter request mints on the
 //! session's SEND under it ([`mint_root`]), but a receive thread takes its

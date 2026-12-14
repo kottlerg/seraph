@@ -1921,8 +1921,8 @@ fn handle_unmount_request(recv: &IpcMessage, ipc_buf: *mut u64, rt: &VfsdRuntime
     reply.set(answer);
 }
 
-/// Bound on the driver's answer to `FS_UNMOUNT`. The driver's single
-/// dispatch thread answers it after the operation in flight, whose block
+/// Bound on the driver's answer to `FS_UNMOUNT`. The driver, which serves
+/// one request at a time, answers it after the operation in flight, whose block
 /// I/O is bounded only by the device; a driver that has not answered by
 /// then is torn down without its cooperation.
 ///

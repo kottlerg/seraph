@@ -95,9 +95,10 @@ pub(super) struct Driver
 
 impl Driver
 {
-    /// The driver of `mount`, read under `VfsdRuntime::root_backend`, so
-    /// its endpoint is not torn down meanwhile; `None` when no SEND can be
-    /// derived.
+    /// The driver of `mount`, a record read under
+    /// `VfsdRuntime::root_backend`; `None` when no SEND can be derived, as
+    /// when a teardown has deleted the endpoint since the read, whose handle
+    /// then names nothing.
     pub(super) fn of(mount: &Mount) -> Option<Self>
     {
         let service = syscall::cap_derive(mount.endpoint, syscall::RIGHTS_EP_SEND_GRANT).ok()?;

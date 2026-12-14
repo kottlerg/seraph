@@ -95,7 +95,7 @@ use core::num::NonZeroU64;
 use std::os::seraph::thread::BuilderExt;
 use std::os::seraph::{MemoryPressure, StartupInfo, startup_info};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use alloc::{FatError, allocate_cluster};
 use backend::{FatfsBackend, NodeTable};
@@ -112,11 +112,15 @@ use fat::{chain_next, next_cluster, read_file_data};
 use file::{Opens, OutstandingPage, ReadState};
 use fs_session::charged::PageWindow;
 use fs_session::donation::{spawn_donation_end_thread, take_sweep, wake_loop};
+use fs_session::endpoints::{
+    ENDPOINTS_PER_SET, Endpoints, MAX_ENDPOINT_SETS, Refusal as EndpointRefusal, set_of, tag_of,
+};
 use fs_session::request::{
     OpenRequest, Started, fund_held_page, record_open, request_session, start_session,
     sweep_sessions,
 };
 use fs_session::sweep::SweepSchedule;
+use ipc::fs_labels::EndpointRequest;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, fs_labels, ns_labels};
 use namespace_protocol::{
@@ -207,8 +211,7 @@ fn main() -> !
     let ram_pages = cache::query_system_ram_pages(info.memmgr_endpoint, ipc_buf).unwrap_or(0);
     let window = || PageWindow::reserve(ram_pages, info.self_aspace);
 
-    let mut state = FatState::new();
-    let mut nodes = NodeTable::new(ChargedPages::new(window(), charge_node));
+    let nodes = NodeTable::new(ChargedPages::new(window(), charge_node));
     let opens = Arc::new(Mutex::new(Opens::new(
         window(),
         ChargedPages::new(window(), charge_node),
@@ -241,11 +244,33 @@ fn main() -> !
     spawn_pressure_thread(caps.service);
     spawn_donation_end_thread::<HELPER_STACK_TOUCH_BYTES>("fatfs-donation-end", caps.service);
 
+    // The per-session endpoints' table, and the wake a receive thread sends
+    // the service loop when its request found the block device gone (module
+    // docs, Dispatch).
+    let Some(endpoints) = Endpoints::new()
+    else
+    {
+        std::os::seraph::log!(error: "the endpoint table was refused");
+        syscall::thread_exit();
+    };
+    let Ok(wake) = syscall::cap_derive(caps.service, syscall::RIGHTS_EP_SEND)
+    else
+    {
+        std::os::seraph::log!(error: "the wake cap was refused");
+        syscall::thread_exit();
+    };
+    let shared = share(Shared {
+        caps,
+        dispatch: Mutex::new(Dispatch::new(nodes, endpoints)),
+        opens,
+        cache,
+        eviction,
+        wake,
+    });
+
     // Every helper's spawn has returned with its stack held (module docs,
     // Helper start), so the driver serves from here.
-    service_loop(
-        &caps, &mut state, &mut nodes, &opens, cache, ipc_buf, &eviction,
-    );
+    service_loop(shared, ipc_buf);
 }
 
 // ── Helper start ───────────────────────────────────────────────────────────
@@ -443,13 +468,289 @@ fn query_geometry(block_dev: u64, ipc_buf: *mut u64) -> Option<(u32, u64)>
 
 // ── Service loop ───────────────────────────────────────────────────────────
 
-/// Main FAT service loop.
+/// The endpoint a request came in on: the driver's service endpoint, or a
+/// per-session endpoint vfsd added (services/fs/docs/fs-driver-protocol.md
+/// § Per-session endpoints).
+#[derive(Clone, Copy)]
+struct Ep
+{
+    /// A cap with `RECEIVE` on the endpoint: what its thread receives on,
+    /// and the proof `SYS_ENDPOINT_BADGE` takes of a cap a request carries.
+    receive: u64,
+    /// An unbadged `SEND` with `GRANT` on the endpoint, which every cap the
+    /// driver mints for a request on it derives from.
+    mint: u64,
+    /// The tag of the filesystem sessions started on it: zero for the
+    /// service endpoint (`fs_session::endpoints::tag_of`).
+    tag: u64,
+}
+
+impl Ep
+{
+    /// The driver's service endpoint, whose one cap carries every right.
+    const fn service(caps: &FatCaps) -> Self
+    {
+        Self {
+            receive: caps.service,
+            mint: caps.service,
+            tag: 0,
+        }
+    }
+}
+
+/// The caps of a per-session endpoint vfsd added: its receive side and an
+/// unbadged `SEND` on it.
+struct SessionEndpoint
+{
+    receive: u64,
+    send: u64,
+}
+
+/// What a request's dispatch writes, held by one thread at a time
+/// ([`Shared::lock`]).
+struct Dispatch
+{
+    state: FatState,
+    nodes: NodeTable,
+    /// When `FS_SESSION` sweeps the sessions.
+    sweeps: SweepSchedule,
+    /// The per-session endpoints.
+    endpoints: Endpoints<SessionEndpoint>,
+    /// The wait set of each set of per-session endpoints, 0 until its first
+    /// endpoint is added; each is served by one receive thread
+    /// ([`set_loop`]).
+    sets: [u64; MAX_ENDPOINT_SETS],
+}
+
+impl Dispatch
+{
+    /// The pre-mount state, with `nodes` and `endpoints`, built on the heap.
+    #[inline(never)]
+    #[expect(
+        clippy::large_stack_frames,
+        reason = "the `FatState` it moves into its box, about 4.2 KiB (`FatState::new`), once, on \
+                  the main thread's stack before it serves"
+    )]
+    fn new(nodes: NodeTable, endpoints: Endpoints<SessionEndpoint>) -> Box<Self>
+    {
+        Box::new(Self {
+            state: FatState::new(),
+            nodes,
+            sweeps: SweepSchedule::new(),
+            endpoints,
+            sets: [0; MAX_ENDPOINT_SETS],
+        })
+    }
+}
+
+/// Keep `shared` for the driver's life.
+fn share(shared: Shared) -> &'static Shared
+{
+    Box::leak(Box::new(shared))
+}
+
+/// What every dispatching thread shares, for the driver's life.
+struct Shared
+{
+    caps: FatCaps,
+    /// Taken by a dispatching thread for the whole of a request's turn (module
+    /// docs, Dispatch).
+    dispatch: Mutex<Box<Dispatch>>,
+    /// Shared with the eviction worker.
+    opens: Arc<Mutex<Opens>>,
+    cache: &'static PageCache,
+    eviction: Arc<EvictionState>,
+    /// An unbadged `SEND` on the service endpoint, with which a receive
+    /// thread whose request found the block device gone wakes the service loop
+    /// to end the driver ([`set_loop`]).
+    wake: u64,
+}
+
+impl Shared
+{
+    /// Take the driver lock (module docs, Dispatch).
+    fn lock(&self) -> MutexGuard<'_, Box<Dispatch>>
+    {
+        self.dispatch.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The service loop: serve the service endpoint, one request a turn, each
+/// turn under the driver lock.
 ///
-/// Four request shapes share one endpoint:
-/// - `FS_MOUNT` and `FS_UNMOUNT` — unbadged (badge == 0); vfsd's
-///   BPB-validation probe and its unmount ([`handle_unmount`]).
+/// The work between turns runs under the lock too, after the last turn's
+/// reply ([`between_turns`]); the block device's loss ends the driver there,
+/// once that reply is sent, and since the lock is held, no receive thread is
+/// in a turn. A request held `held::SLOW_REQUEST` or longer, from its
+/// receipt to the end of its turn, is logged ([`held::HeldRequest`]).
+fn service_loop(sh: &'static Shared, ipc_buf: *mut u64) -> !
+{
+    let ep = Ep::service(&sh.caps);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
+    let mut reply = Reply::new();
+    // What the loop undoes when the reply a handler left is not delivered,
+    // until that reply is sent.
+    let mut pending: Option<Undo> = None;
+    loop
+    {
+        {
+            let mut d = sh.lock();
+            // The last request found the block device gone, a capability
+            // revoked, and has been answered: the device is gone for good, so
+            // the driver ends (fs-driver-protocol.md § Loss of the block
+            // device).
+            if cache::device_gone()
+            {
+                // The last turn's reply goes out before the exit, alone: a
+                // receive could bind a call the exit would fail. A call an
+                // earlier flush bound is answered as a failed block access
+                // (`Reply::send_last`).
+                // SAFETY: ipc_buf is the registered IPC buffer page.
+                unsafe { reply.send_last(device_gone_refusal, ipc_buf) };
+                std::process::exit(fs_labels::EXIT_DEVICE_GONE.cast_signed());
+            }
+            between_turns(sh, &mut d, ep, &mut reply, &mut pending, ipc_buf);
+        }
+        // SAFETY: ipc_buf is the registered IPC buffer page.
+        let received = unsafe { next_request(ep.receive, &mut reply, ipc_buf) };
+        let mut d = sh.lock();
+        settle_pending(&mut pending, &reply, &sh.opens, sh.cache);
+        let msg = match received
+        {
+            Ok(msg) => msg,
+            Err(e) =>
+            {
+                guard.on_failure(e);
+                continue;
+            }
+        };
+        guard.on_success();
+        serve(&msg, ep, &mut d, sh, ipc_buf, &mut reply, &mut pending);
+    }
+}
+
+/// The work a dispatching thread does after its turn's reply, under the
+/// driver lock: the eviction a full cache asked for, a session sweep the
+/// donation-end thread marked (module docs, Session end), and a release the
+/// pressure thread marked (module docs, Memory pressure). Each sends the
+/// thread's reply first, through `ep`, and settles its undo.
+fn between_turns(
+    sh: &Shared,
+    d: &mut Dispatch,
+    ep: Ep,
+    reply: &mut Reply,
+    pending: &mut Option<Undo>,
+    ipc_buf: *mut u64,
+)
+{
+    let cache = sh.cache;
+    // The last request may have met a full cache on a path that does not
+    // hold the opens' lock (relieve_pressure).
+    if cache.take_pressure()
+    {
+        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+        unsafe { reply.flush(ep.receive, ipc_buf) };
+        settle_pending(pending, reply, &sh.opens, cache);
+        let req = sh
+            .opens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pick_eviction_candidate();
+        if let Some((open, page)) = req
+        {
+            sh.eviction
+                .enqueue(EvictReq::new(open, &OutstandingPage::from_held(page)));
+        }
+    }
+    if take_sweep()
+    {
+        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+        unsafe { reply.flush(ep.receive, ipc_buf) };
+        settle_pending(pending, reply, &sh.opens, cache);
+        sweep_sessions(&sh.opens, &mut d.sweeps, cache);
+    }
+    if RELEASE_PENDING.swap(false, Ordering::AcqRel)
+    {
+        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+        unsafe { reply.flush(ep.receive, ipc_buf) };
+        settle_pending(pending, reply, &sh.opens, cache);
+        release_under_pressure(cache, ipc_buf);
+    }
+}
+
+/// A receive thread of the per-session endpoints in the wait set `set`: wait
+/// for one to be called, then, under the driver lock, find it, take its call
+/// with a receive that does not block, serve it, answer it, and do the work
+/// between turns ([`between_turns`]). An endpoint ended since the set
+/// reported it is not served, and neither is one whose caller left before the
+/// receive. A request that found the block device gone wakes the service
+/// loop, which ends the driver (module docs, Dispatch), and the thread ends.
+fn set_loop(sh: &'static Shared, set: u64) -> !
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    if ipc_buf.is_null()
+    {
+        std::os::seraph::log!(error: "endpoint thread has no registered IPC buffer");
+        syscall::thread_exit();
+    }
+    let mut reply = Reply::in_wait_set();
+    let mut pending: Option<Undo> = None;
+    loop
+    {
+        let token = match syscall::wait_set_wait(set)
+        {
+            Ok(token) => token,
+            Err(e) =>
+            {
+                // The set is never deleted while the driver runs, so a wait
+                // that fails would fail again.
+                std::os::seraph::log!(error: "endpoint wait set failed, {e}");
+                syscall::thread_exit();
+            }
+        };
+        let mut d = sh.lock();
+        let found = u16::try_from(token).ok().and_then(|slot| {
+            d.endpoints.get(slot).map(|(_, held)| Ep {
+                receive: held.receive,
+                mint: held.send,
+                tag: tag_of(slot),
+            })
+        });
+        let Some(ep) = found
+        else
+        {
+            continue;
+        };
+        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+        let Ok(msg) = (unsafe { ipc::ipc_try_recv(ep.receive, ipc_buf) })
+        else
+        {
+            continue;
+        };
+        serve(&msg, ep, &mut d, sh, ipc_buf, &mut reply, &mut pending);
+        // The slot sends alone, so the endpoint is not read.
+        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+        unsafe { reply.flush(ep.receive, ipc_buf) };
+        settle_pending(&mut pending, &reply, &sh.opens, sh.cache);
+        if cache::device_gone()
+        {
+            drop(d);
+            let _ = wake_loop(sh.wake);
+            syscall::thread_exit();
+        }
+        between_turns(sh, &mut d, ep, &mut reply, &mut pending, ipc_buf);
+    }
+}
+
+/// Serve one request that came in on `ep`, under the driver lock `d`.
+///
+/// Four request shapes share each endpoint:
+/// - Unbadged (badge == 0), on the service endpoint alone: vfsd's
+///   `FS_MOUNT`, its BPB-validation probe; `FS_UNMOUNT`
+///   ([`handle_unmount`]); and the per-session endpoint requests
+///   ([`handle_session_endpoint`]).
 /// - `NS_LOOKUP` / `NS_FORWARD` / `NS_STAT` / `NS_READDIR` — namespace
-///   dispatch via the protocol crate.
+///   dispatch via the protocol crate, minting on `ep`.
 /// - Per-node `FS_*` requests — badge packs `(NodeId, NamespaceRights)`
 ///   and the node is resolved through `NodeTable`: `FS_SESSION`, `FS_OPEN`, the stateless
 ///   file ops (`FS_READ`, `FS_WRITE`, `FS_WRITE_MEMORY`, `FS_TRUNCATE`), and
@@ -462,15 +763,8 @@ fn query_geometry(block_dev: u64, ipc_buf: *mut u64) -> Option<(u32, u64)>
 ///   sets `SESSION` alone, carries no request of its own: the gate refuses
 ///   it, and `FS_OPEN` reads it from the cap it carries.
 ///
-/// A release under memory pressure runs at the top of a turn, once the
-/// pressure thread has marked one pending and woken the loop
-/// ([`release_under_pressure`]), and so does a session sweep the
-/// donation-end thread marked (module docs, Session end). A request held
-/// `held::SLOW_REQUEST` or longer, from its receipt to the end of its turn,
-/// is logged ([`held::HeldRequest`]).
-///
-/// The opens are shared with the eviction worker via a `Mutex`. Main takes
-/// the lock to resolve an open cap; `FS_SESSION` and `FS_OPEN` take it only
+/// The opens are shared with the eviction worker via a `Mutex`. A turn takes
+/// that lock to resolve an open cap; `FS_SESSION` and `FS_OPEN` take it only
 /// around a sweep and their records' update, and release it for each memmgr
 /// call that takes a session a page; `FS_READ_MEMORY` releases it the same
 /// way before it holds it for the whole dispatch, as `FS_RELEASE_MEMORY` and
@@ -479,410 +773,476 @@ fn query_geometry(block_dev: u64, ipc_buf: *mut u64) -> Option<(u32, u64)>
 /// cache-pressure releases.
 #[expect(
     clippy::too_many_lines,
-    reason = "the loop is one dispatch over every label the driver serves, each arm a call into \
-              its handler; splitting it would scatter the dispatch table across functions"
+    reason = "one dispatch over every label the driver serves, each arm a call into its handler; \
+              splitting it would scatter the dispatch table across functions"
 )]
-fn service_loop(
-    caps: &FatCaps,
-    state: &mut FatState,
-    nodes: &mut NodeTable,
-    opens: &Arc<Mutex<Opens>>,
-    cache: &'static PageCache,
+fn serve(
+    msg: &IpcMessage,
+    ep: Ep,
+    d: &mut Dispatch,
+    sh: &'static Shared,
     ipc_buf: *mut u64,
-    eviction: &EvictionState,
-) -> !
+    reply: &mut Reply,
+    pending: &mut Option<Undo>,
+)
 {
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
-    let mut session_sweeps = SweepSchedule::new();
-    let mut reply = Reply::new();
-    // What the loop undoes when the reply a handler left is not delivered,
-    // until that reply is sent.
-    let mut pending: Option<Undo> = None;
-    loop
+    let Dispatch {
+        state,
+        nodes,
+        sweeps,
+        endpoints,
+        sets,
+    } = d;
+    let opens = &sh.opens;
+    let cache = sh.cache;
+    let eviction = &*sh.eviction;
+    let opcode = msg.label & 0xFFFF;
+    // Logs the request when the turn ends, if it was held too long: ahead of
+    // the reply when the handler left it for the next receive (`held`
+    // module).
+    let held = held::HeldRequest::start(opcode);
+
+    // Unbadged service-level requests, which only vfsd sends, and only on
+    // the service endpoint: FS_MOUNT, FS_UNMOUNT, and the per-session
+    // endpoint requests. On a per-session endpoint an unbadged request is
+    // none of them: vfsd mints every cap it sends there, and the driver's own
+    // SEND on it carries none.
+    if msg.badge == 0 && ep.tag != 0
     {
-        // The last request found the block device gone, a capability revoked, and
-        // has been answered: the device is gone for good, so the driver
-        // ends (fs-driver-protocol.md § Loss of the block device).
-        if cache::device_gone()
+        reply_dropping_caps(msg, opcode, ipc::fs_errors::UNKNOWN_OPCODE, reply);
+        return;
+    }
+    if msg.badge == 0 && opcode == fs_labels::FS_UNMOUNT
+    {
+        drop_caps(msg.caps());
+        let unmounted = handle_unmount(msg, state, opens, cache, ipc_buf, reply);
+        if unmounted
         {
-            // The last turn's reply goes out before the exit, alone: a
-            // receive could bind a call the exit would fail. A call an
-            // earlier flush bound is answered as a failed block access
-            // (`Reply::send_last`).
-            // SAFETY: ipc_buf is the registered IPC buffer page.
-            unsafe { reply.send_last(device_gone_refusal, ipc_buf) };
-            std::process::exit(fs_labels::EXIT_DEVICE_GONE.cast_signed());
+            // The turn ends with the process, which runs no destructor:
+            // the held-request check runs first.
+            drop(held);
+            std::process::exit(fs_labels::EXIT_UNMOUNTED.cast_signed());
         }
-        // The last request may have met a full cache on a path that does
-        // not hold the opens' lock (relieve_pressure).
-        if cache.take_pressure()
+        return;
+    }
+    if msg.badge == 0 && fs_labels::ENDPOINT_LABELS.contains(&opcode)
+    {
+        handle_session_endpoint(msg, endpoints, sets, sh, reply);
+        return;
+    }
+    if msg.badge == 0
+    {
+        // FS_MOUNT carries no caps, so none a request carried is kept.
+        let code = if opcode == fs_labels::FS_MOUNT
         {
-            // The last turn's reply goes out before this work.
-            // SAFETY: ipc_buf is the registered IPC buffer page.
-            unsafe { reply.flush(caps.service, ipc_buf) };
-            settle_pending(&mut pending, &reply, opens, cache);
-            let req = opens
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .pick_eviction_candidate();
-            if let Some((open, page)) = req
+            if msg.word(0) != u64::from(ipc::FS_LABELS_VERSION)
             {
-                eviction.enqueue(EvictReq::new(open, &OutstandingPage::from_held(page)));
+                ipc::fs_errors::LABEL_VERSION_MISMATCH
             }
-        }
-        // The donation-end thread marked a session sweep and woke the loop
-        // (module docs, Session end).
-        if take_sweep()
-        {
-            // The last turn's reply goes out before this work.
-            // SAFETY: ipc_buf is the registered IPC buffer page.
-            unsafe { reply.flush(caps.service, ipc_buf) };
-            settle_pending(&mut pending, &reply, opens, cache);
-            sweep_sessions(opens, &mut session_sweeps, cache);
-        }
-        // The pressure thread marked a release and woke the loop with a
-        // call (module docs, Memory pressure).
-        if RELEASE_PENDING.swap(false, Ordering::AcqRel)
-        {
-            // The last turn's reply goes out before this work.
-            // SAFETY: ipc_buf is the registered IPC buffer page.
-            unsafe { reply.flush(caps.service, ipc_buf) };
-            settle_pending(&mut pending, &reply, opens, cache);
-            release_under_pressure(cache, ipc_buf);
-        }
-        // SAFETY: ipc_buf is the registered IPC buffer page.
-        let received = unsafe { next_request(caps.service, &mut reply, ipc_buf) };
-        settle_pending(&mut pending, &reply, opens, cache);
-        let msg = match received
-        {
-            Ok(msg) => msg,
-            Err(e) =>
+            else if state.fat_size == 0
             {
-                guard.on_failure(e);
-                continue;
-            }
-        };
-        guard.on_success();
-
-        let opcode = msg.label & 0xFFFF;
-        // Logs the request when the turn ends, if it was held too long: ahead of
-        // the reply when the handler left it for the next receive (`held`
-        // module).
-        let held = held::HeldRequest::start(opcode);
-
-        // Unbadged service-level requests: FS_MOUNT and FS_UNMOUNT. Neither
-        // carries caps, so none a request carried is kept.
-        if msg.badge == 0 && opcode == fs_labels::FS_UNMOUNT
-        {
-            drop_caps(msg.caps());
-            let unmounted = handle_unmount(&msg, state, opens, cache, ipc_buf, &mut reply);
-            if unmounted
-            {
-                // The turn ends with the process, which runs no destructor:
-                // the held-request check runs first.
-                drop(held);
-                std::process::exit(fs_labels::EXIT_UNMOUNTED.cast_signed());
-            }
-            continue;
-        }
-        if msg.badge == 0
-        {
-            let code = if opcode == fs_labels::FS_MOUNT
-            {
-                if msg.word(0) != u64::from(ipc::FS_LABELS_VERSION)
-                {
-                    ipc::fs_errors::LABEL_VERSION_MISMATCH
-                }
-                else if state.fat_size == 0
-                {
-                    validate_bpb(caps, state, cache, ipc_buf)
-                }
-                else
-                {
-                    ipc::fs_errors::SUCCESS
-                }
+                validate_bpb(&sh.caps, state, cache, ipc_buf)
             }
             else
             {
-                ipc::fs_errors::UNKNOWN_OPCODE
+                ipc::fs_errors::SUCCESS
+            }
+        }
+        else
+        {
+            ipc::fs_errors::UNKNOWN_OPCODE
+        };
+        reply_dropping_caps(msg, opcode, code, reply);
+        return;
+    }
+
+    // NS_* requests dispatch through the protocol crate, which owns
+    // both the wire-code namespace (NsError) and the rights checks
+    // for those opcodes.
+    if matches!(
+        opcode,
+        ns_labels::NS_LOOKUP | ns_labels::NS_FORWARD | ns_labels::NS_STAT | ns_labels::NS_READDIR
+    )
+    {
+        // No NS_* request carries a cap; any it does carry is deleted
+        // so a caller cannot fill fatfs's CSpace with them.
+        drop_caps(msg.caps());
+        let mut backend = FatfsBackend::new(state, cache, ipc_buf, nodes);
+        namespace_protocol::dispatch_request(&mut backend, msg, ep.mint, reply);
+        return;
+    }
+
+    // FS_* requests: gate on the rights table, replying with
+    // fs_errors codes. `parent_rights` is the caller's
+    // per-operation rights ceiling — the cap returned by
+    // FS_CREATE/FS_MKDIR must not exceed it, or a caller holding
+    // a `MUTATE_DIR`-only parent would silently gain `READ` /
+    // `WRITE` / `EXEC` on every child they create. An open cap
+    // resolves to its open and the open's node; `open_id` is `None`
+    // for a node cap. A label sent on the wrong kind of cap is refused
+    // before its rights are checked (fs-driver-protocol.md § Label 18).
+    let kind = if is_open_instance(msg.badge)
+    {
+        CapKind::Open
+    }
+    else
+    {
+        CapKind::Node
+    };
+    if !label_accepts(opcode, kind)
+    {
+        reply_dropping_caps(msg, opcode, ipc::fs_errors::INVALID_BADGE, reply);
+        return;
+    }
+    let gated = if kind == CapKind::Open
+    {
+        gate_open(msg.label, msg.badge).map(|(open, rights)| (None, rights, Some(open)))
+    }
+    else
+    {
+        gate(msg.label, msg.badge).map(|(node, rights)| (Some(node), rights, None))
+    };
+    let (node_id, parent_rights, open_ref) = match gated
+    {
+        Ok((node, rights, open)) =>
+        {
+            let node = node.or_else(|| {
+                let opens_g = opens.lock().unwrap_or_else(PoisonError::into_inner);
+                open.and_then(|open| opens_g.node(open))
+            });
+            let Some(node) = node
+            else
+            {
+                reply_dropping_caps(msg, opcode, ipc::fs_errors::INVALID_BADGE, reply);
+                return;
             };
-            reply_dropping_caps(&msg, opcode, code, &mut reply);
-            continue;
+            (node, rights, open)
         }
+        Err(err) =>
+        {
+            let code = match err
+            {
+                GateError::UnknownLabel => ipc::fs_errors::UNKNOWN_OPCODE,
+                GateError::PermissionDenied => ipc::fs_errors::PERMISSION_DENIED,
+                GateError::WrongKind => ipc::fs_errors::INVALID_BADGE,
+            };
+            reply_dropping_caps(msg, opcode, code, reply);
+            return;
+        }
+    };
 
-        // NS_* requests dispatch through the protocol crate, which owns
-        // both the wire-code namespace (NsError) and the rights checks
-        // for those opcodes.
-        if matches!(
-            opcode,
-            ns_labels::NS_LOOKUP
-                | ns_labels::NS_FORWARD
-                | ns_labels::NS_STAT
-                | ns_labels::NS_READDIR
-        )
-        {
-            // No NS_* request carries a cap; any it does carry is deleted
-            // so a caller cannot fill fatfs's CSpace with them.
-            drop_caps(msg.caps());
-            let mut backend = FatfsBackend::new(state, cache, ipc_buf, nodes);
-            namespace_protocol::dispatch_request(&mut backend, &msg, caps.service, &mut reply);
-            continue;
-        }
+    // Only FS_SESSION (a charge-only handle), FS_OPEN and FS_CREATE with
+    // CREATE_OPEN (a session cap and a release SEND) and FS_WRITE_MEMORY
+    // (the source page) take caps; their handlers keep, return, or delete
+    // each one. Every other request's caps are deleted here, so no cap a
+    // request carries stays in fatfs's CSpace.
+    let takes_caps = matches!(
+        opcode,
+        fs_labels::FS_SESSION | fs_labels::FS_OPEN | fs_labels::FS_WRITE_MEMORY
+    ) || (opcode == fs_labels::FS_CREATE
+        && msg.label & fs_labels::CREATE_OPEN != 0);
+    if !takes_caps
+    {
+        drop_caps(msg.caps());
+    }
 
-        // FS_* requests: gate on the rights table, replying with
-        // fs_errors codes. `parent_rights` is the caller's
-        // per-operation rights ceiling — the cap returned by
-        // FS_CREATE/FS_MKDIR must not exceed it, or a caller holding
-        // a `MUTATE_DIR`-only parent would silently gain `READ` /
-        // `WRITE` / `EXEC` on every child they create. An open cap
-        // resolves to its open and the open's node; `open_id` is `None`
-        // for a node cap. A label sent on the wrong kind of cap is refused
-        // before its rights are checked (fs-driver-protocol.md § Label 18).
-        let kind = if is_open_instance(msg.badge)
-        {
-            CapKind::Open
-        }
-        else
-        {
-            CapKind::Node
-        };
-        if !label_accepts(opcode, kind)
-        {
-            reply_dropping_caps(&msg, opcode, ipc::fs_errors::INVALID_BADGE, &mut reply);
-            continue;
-        }
-        let gated = if kind == CapKind::Open
-        {
-            gate_open(msg.label, msg.badge).map(|(open, rights)| (None, rights, Some(open)))
-        }
-        else
-        {
-            gate(msg.label, msg.badge).map(|(node, rights)| (Some(node), rights, None))
-        };
-        let (node_id, parent_rights, open_ref) = match gated
-        {
-            Ok((node, rights, open)) =>
-            {
-                let node = node.or_else(|| {
-                    let opens_g = opens.lock().unwrap_or_else(PoisonError::into_inner);
-                    open.and_then(|open| opens_g.node(open))
-                });
-                let Some(node) = node
-                else
-                {
-                    reply_dropping_caps(&msg, opcode, ipc::fs_errors::INVALID_BADGE, &mut reply);
-                    continue;
-                };
-                (node, rights, open)
-            }
-            Err(err) =>
-            {
-                let code = match err
-                {
-                    GateError::UnknownLabel => ipc::fs_errors::UNKNOWN_OPCODE,
-                    GateError::PermissionDenied => ipc::fs_errors::PERMISSION_DENIED,
-                    GateError::WrongKind => ipc::fs_errors::INVALID_BADGE,
-                };
-                reply_dropping_caps(&msg, opcode, code, &mut reply);
-                continue;
-            }
-        };
+    if opcode == fs_labels::FS_READ
+    {
+        handle_read(node_id, msg, state, nodes, cache, ipc_buf, reply);
+        return;
+    }
 
-        // Only FS_SESSION (a charge-only handle), FS_OPEN and FS_CREATE with
-        // CREATE_OPEN (a session cap and a release SEND) and FS_WRITE_MEMORY
-        // (the source page) take caps; their handlers keep, return, or delete
-        // each one. Every other request's caps are deleted here, so no cap a
-        // request carries stays in fatfs's CSpace.
-        let takes_caps = matches!(
-            opcode,
-            fs_labels::FS_SESSION | fs_labels::FS_OPEN | fs_labels::FS_WRITE_MEMORY
-        ) || (opcode == fs_labels::FS_CREATE
-            && msg.label & fs_labels::CREATE_OPEN != 0);
-        if !takes_caps
+    // Mutation handlers do not need the OpenFile table lock; they
+    // operate on the NodeTable + cluster allocator + dir mutation
+    // + cache write-through.
+    match opcode
+    {
+        fs_labels::FS_SESSION =>
         {
-            drop_caps(msg.caps());
+            // Takes the opens' lock itself, only around a sweep and the
+            // session's start: its page request, CSpace top-up, and
+            // liveness object's retype call memmgr.
+            *pending =
+                handle_session_node_cap(node_id, msg, nodes, opens, sweeps, ep, cache, reply);
+            return;
         }
+        fs_labels::FS_OPEN =>
+        {
+            // Takes the opens' lock itself, only around the records'
+            // update: its CSpace top-up and its session's page request
+            // may call memmgr.
+            *pending =
+                handle_open_node_cap(node_id, parent_rights, msg, nodes, opens, ep, cache, reply);
+            return;
+        }
+        fs_labels::FS_WRITE =>
+        {
+            handle_write(node_id, msg, state, nodes, cache, ipc_buf, reply);
+            return;
+        }
+        fs_labels::FS_WRITE_MEMORY =>
+        {
+            handle_write_memory(node_id, msg, state, nodes, cache, ipc_buf, reply);
+            return;
+        }
+        fs_labels::FS_CREATE =>
+        {
+            // With CREATE_OPEN, takes the opens' lock itself, as FS_OPEN
+            // does.
+            *pending = handle_create_node_cap(
+                node_id,
+                parent_rights,
+                msg,
+                state,
+                nodes,
+                opens,
+                cache,
+                ep,
+                ipc_buf,
+                reply,
+            );
+            return;
+        }
+        fs_labels::FS_REMOVE =>
+        {
+            handle_remove_node_cap(
+                node_id, msg, state, nodes, cache, ipc_buf, reply, ep.receive,
+            );
+            release_orphaned_open_files(nodes, opens, cache);
+            return;
+        }
+        fs_labels::FS_MKDIR =>
+        {
+            handle_mkdir_node_cap(
+                node_id,
+                parent_rights,
+                msg,
+                state,
+                nodes,
+                cache,
+                ep,
+                ipc_buf,
+                reply,
+            );
+            return;
+        }
+        fs_labels::FS_RENAME =>
+        {
+            handle_rename_node_cap(
+                node_id, msg, state, nodes, cache, ipc_buf, reply, ep.receive,
+            );
+            release_orphaned_open_files(nodes, opens, cache);
+            return;
+        }
+        fs_labels::FS_TRUNCATE =>
+        {
+            handle_truncate(node_id, msg, state, nodes, cache, ipc_buf, reply);
+            return;
+        }
+        _ =>
+        {}
+    }
 
-        if opcode == fs_labels::FS_READ
+    // A memory-cap read takes general slots for its page's ancestor and,
+    // in a session, its record's page: top the CSpace up first, as
+    // FS_SESSION and FS_OPEN do, since the pages outstanding across opens,
+    // each open bounded alone by the slot ceiling, can outnumber the
+    // per-slot ancestors the funding counts.
+    if opcode == fs_labels::FS_READ_MEMORY
+        && !cache.fund_run_time_headroom(startup_info().self_cspace)
+    {
+        reply_err(ipc::fs_errors::TOO_MANY_OPEN, reply);
+        return;
+    }
+    // A memory-cap read in a session first makes room for the record of
+    // the page it holds, taking the session a page with the lock released.
+    if opcode == fs_labels::FS_READ_MEMORY
+        && let Some(open) = open_ref
+        && let Err(code) = fund_held_page(open, opens)
+    {
+        reply_err(code, reply);
+        return;
+    }
+    let mut opens_g = opens.lock().unwrap_or_else(PoisonError::into_inner);
+    match (opcode, open_ref)
+    {
+        (fs_labels::FS_READ_MEMORY, Some(open)) =>
         {
-            handle_read(node_id, &msg, state, nodes, cache, ipc_buf, &mut reply);
-            continue;
+            *pending = handle_read_memory_open_cap(
+                node_id,
+                open,
+                msg,
+                state,
+                nodes,
+                &mut opens_g,
+                cache,
+                ipc_buf,
+                eviction,
+                reply,
+            )
+            .map(|cookie| Undo::Page { open, cookie });
         }
-
-        // Mutation handlers do not need the OpenFile table lock; they
-        // operate on the NodeTable + cluster allocator + dir mutation
-        // + cache write-through.
-        match opcode
+        (fs_labels::FS_RELEASE_MEMORY, Some(open)) =>
         {
-            fs_labels::FS_SESSION =>
-            {
-                // Takes the opens' lock itself, only around a sweep and the
-                // session's start: its page request, CSpace top-up, and
-                // liveness object's retype call memmgr.
-                pending = handle_session_node_cap(
-                    node_id,
-                    &msg,
-                    nodes,
-                    opens,
-                    &mut session_sweeps,
-                    caps,
-                    cache,
-                    &mut reply,
-                );
-                continue;
-            }
-            fs_labels::FS_OPEN =>
-            {
-                // Takes the opens' lock itself, only around the records'
-                // update: its CSpace top-up and its session's page request
-                // may call memmgr.
-                pending = handle_open_node_cap(
-                    node_id,
-                    parent_rights,
-                    &msg,
-                    nodes,
-                    opens,
-                    caps,
-                    cache,
-                    &mut reply,
-                );
-                continue;
-            }
-            fs_labels::FS_WRITE =>
-            {
-                handle_write(node_id, &msg, state, nodes, cache, ipc_buf, &mut reply);
-                continue;
-            }
-            fs_labels::FS_WRITE_MEMORY =>
-            {
-                handle_write_memory(node_id, &msg, state, nodes, cache, ipc_buf, &mut reply);
-                continue;
-            }
-            fs_labels::FS_CREATE =>
-            {
-                // With CREATE_OPEN, takes the opens' lock itself, as FS_OPEN
-                // does.
-                pending = handle_create_node_cap(
-                    node_id,
-                    parent_rights,
-                    &msg,
-                    state,
-                    nodes,
-                    opens,
-                    cache,
-                    caps,
-                    ipc_buf,
-                    &mut reply,
-                );
-                continue;
-            }
-            fs_labels::FS_REMOVE =>
-            {
-                handle_remove_node_cap(
-                    node_id,
-                    &msg,
-                    state,
-                    nodes,
-                    cache,
-                    ipc_buf,
-                    &mut reply,
-                    caps.service,
-                );
-                release_orphaned_open_files(nodes, opens, cache);
-                continue;
-            }
-            fs_labels::FS_MKDIR =>
-            {
-                handle_mkdir_node_cap(
-                    node_id,
-                    parent_rights,
-                    &msg,
-                    state,
-                    nodes,
-                    cache,
-                    caps,
-                    ipc_buf,
-                    &mut reply,
-                );
-                continue;
-            }
-            fs_labels::FS_RENAME =>
-            {
-                handle_rename_node_cap(
-                    node_id,
-                    &msg,
-                    state,
-                    nodes,
-                    cache,
-                    ipc_buf,
-                    &mut reply,
-                    caps.service,
-                );
-                release_orphaned_open_files(nodes, opens, cache);
-                continue;
-            }
-            fs_labels::FS_TRUNCATE =>
-            {
-                handle_truncate(node_id, &msg, state, nodes, cache, ipc_buf, &mut reply);
-                continue;
-            }
-            _ =>
-            {}
+            handle_release_memory_open_cap(open, msg, &mut opens_g, cache, reply);
         }
-
-        // A memory-cap read takes general slots for its page's ancestor and,
-        // in a session, its record's page: top the CSpace up first, as
-        // FS_SESSION and FS_OPEN do, since the pages outstanding across opens,
-        // each open bounded alone by the slot ceiling, can outnumber the
-        // per-slot ancestors the funding counts.
-        if opcode == fs_labels::FS_READ_MEMORY
-            && !cache.fund_run_time_headroom(startup_info().self_cspace)
+        (fs_labels::FS_CLOSE, Some(open)) =>
         {
-            reply_err(ipc::fs_errors::TOO_MANY_OPEN, &mut reply);
-            continue;
+            handle_close_open_cap(open, &mut opens_g, cache, reply);
         }
-        // A memory-cap read in a session first makes room for the record of
-        // the page it holds, taking the session a page with the lock released.
-        if opcode == fs_labels::FS_READ_MEMORY
-            && let Some(open) = open_ref
-            && let Err(code) = fund_held_page(open, opens)
+        _ =>
         {
-            reply_err(code, &mut reply);
-            continue;
-        }
-        let mut opens_g = opens.lock().unwrap_or_else(PoisonError::into_inner);
-        match (opcode, open_ref)
-        {
-            (fs_labels::FS_READ_MEMORY, Some(open)) =>
-            {
-                pending = handle_read_memory_open_cap(
-                    node_id,
-                    open,
-                    &msg,
-                    state,
-                    nodes,
-                    &mut opens_g,
-                    cache,
-                    ipc_buf,
-                    eviction,
-                    &mut reply,
-                )
-                .map(|cookie| Undo::Page { open, cookie });
-            }
-            (fs_labels::FS_RELEASE_MEMORY, Some(open)) =>
-            {
-                handle_release_memory_open_cap(open, &msg, &mut opens_g, cache, &mut reply);
-            }
-            (fs_labels::FS_CLOSE, Some(open)) =>
-            {
-                handle_close_open_cap(open, &mut opens_g, cache, &mut reply);
-            }
-            _ =>
-            {
-                reply.set_status(ipc::fs_errors::UNKNOWN_OPCODE);
-            }
+            reply.set_status(ipc::fs_errors::UNKNOWN_OPCODE);
         }
     }
+}
+
+// ── Per-session endpoints ──────────────────────────────────────────────────
+
+/// `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT`
+/// (services/fs/docs/fs-driver-protocol.md § Label 25, § Label 26), unbadged
+/// on the service endpoint: checked against `fs_labels::ENDPOINT_TABLE`, read
+/// by `fs_labels::decode_endpoint`, and answered with a status alone. Every
+/// cap of a refused request is deleted.
+fn handle_session_endpoint(
+    msg: &IpcMessage,
+    endpoints: &mut Endpoints<SessionEndpoint>,
+    sets: &mut [u64; MAX_ENDPOINT_SETS],
+    sh: &'static Shared,
+    reply: &mut Reply,
+)
+{
+    let admitted = match ipc::gate::gate(&fs_labels::ENDPOINT_TABLE, msg)
+    {
+        Ok(admitted) => admitted,
+        Err(refused) =>
+        {
+            reply.set(refused.reply());
+            return;
+        }
+    };
+    let code = match fs_labels::decode_endpoint(&admitted)
+    {
+        Ok(EndpointRequest::Add { key, receive, send }) =>
+        {
+            add_session_endpoint(key, SessionEndpoint { receive, send }, endpoints, sets, sh)
+        }
+        Ok(EndpointRequest::End { key }) => end_session_endpoint(key, endpoints, sets, sh),
+        Err(code) =>
+        {
+            drop_caps(msg.caps());
+            code
+        }
+    };
+    reply.set_status(code);
+}
+
+/// Serve `added` under `key`: take it a slot ([`Endpoints::add`]), make
+/// its slot's wait set and receive thread when the set has none yet, and
+/// join its receive side to the set, the slot its badge; only then is the
+/// slot open, for the set's thread to find. Returns the status to answer;
+/// every refusal deletes both caps.
+fn add_session_endpoint(
+    key: u64,
+    added: SessionEndpoint,
+    endpoints: &mut Endpoints<SessionEndpoint>,
+    sets: &mut [u64; MAX_ENDPOINT_SETS],
+    sh: &'static Shared,
+) -> u64
+{
+    let SessionEndpoint { receive, send } = added;
+    let refuse = |code: u64| {
+        drop_caps(&[receive, send]);
+        code
+    };
+    // The badge read proves both caps on one endpoint, the first with
+    // RECEIVE, and the second unbadged.
+    if syscall::endpoint_badge(receive, send) != Ok(0)
+    {
+        return refuse(ipc::fs_errors::INVALID_ARGUMENT);
+    }
+    let joining = match endpoints.add(key, added)
+    {
+        Ok(joining) => joining,
+        Err((_, EndpointRefusal::Exists)) => return refuse(ipc::fs_errors::EXISTS),
+        Err((_, EndpointRefusal::Full)) => return refuse(ipc::fs_errors::TOO_MANY_OPEN),
+    };
+    let slot = joining.slot();
+    let Some(set) = endpoint_set(sets, set_of(slot), sh)
+    else
+    {
+        let _ = endpoints.abandon(joining);
+        return refuse(ipc::fs_errors::OUT_OF_MEMORY);
+    };
+    // A receive side in a wait set already cannot join this one.
+    if syscall::wait_set_add(set, receive, u64::from(slot)).is_err()
+    {
+        let _ = endpoints.abandon(joining);
+        return refuse(ipc::fs_errors::INVALID_ARGUMENT);
+    }
+    let _ = endpoints.join(joining);
+    ipc::fs_errors::SUCCESS
+}
+
+/// The wait set of the set `index` of per-session endpoints: made, with the
+/// receive thread that serves it ([`set_loop`]), when its first endpoint is
+/// added, and kept for the driver's life. `None` when the set or the
+/// thread cannot be made.
+fn endpoint_set(
+    sets: &mut [u64; MAX_ENDPOINT_SETS],
+    index: usize,
+    sh: &'static Shared,
+) -> Option<u64>
+{
+    let held = sets.get_mut(index)?;
+    if *held != 0
+    {
+        return Some(*held);
+    }
+    let members = u32::try_from(ENDPOINTS_PER_SET).ok()?;
+    let set = std::os::seraph::object_slab_retype(
+        std::os::seraph::wait_set_retype_bytes(u64::from(members)),
+        |slab| syscall::wait_set_create(slab, members).ok(),
+    )?;
+    let spawned = std::thread::Builder::new()
+        .name(std::format!("fatfs-endpoints-{index}"))
+        .spawn(move || set_loop(sh, set));
+    if spawned.is_err()
+    {
+        let _ = syscall::cap_delete(set);
+        return None;
+    }
+    *held = set;
+    Some(set)
+}
+
+/// End the per-session endpoint of `key`: take its receive side out of its
+/// wait set, delete both caps, and end every filesystem session started on
+/// it, with its opens. vfsd has revoked every cap it minted on the endpoint
+/// first, so no request reaches those sessions again. Returns the status to
+/// answer.
+fn end_session_endpoint(
+    key: u64,
+    endpoints: &mut Endpoints<SessionEndpoint>,
+    sets: &[u64; MAX_ENDPOINT_SETS],
+    sh: &Shared,
+) -> u64
+{
+    let Some((slot, ended)) = endpoints.end(key)
+    else
+    {
+        return ipc::fs_errors::NOT_FOUND;
+    };
+    if let Some(&set) = sets.get(set_of(slot))
+    {
+        let _ = syscall::wait_set_remove(set, ended.receive);
+    }
+    drop_caps(&[ended.receive, ended.send]);
+    sh.opens
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .end_sessions_on(tag_of(slot), sh.cache);
+    ipc::fs_errors::SUCCESS
 }
 
 /// The kind of cap a badged request arrived on, told apart by the badge's
@@ -1321,7 +1681,7 @@ fn handle_session_node_cap(
     nodes: &NodeTable,
     opens: &Mutex<Opens>,
     session_sweeps: &mut SweepSchedule,
-    caps: &FatCaps,
+    ep: Ep,
     cache: &PageCache,
     reply: &mut Reply,
 ) -> Option<Undo>
@@ -1341,7 +1701,7 @@ fn handle_session_node_cap(
         return None;
     };
     drop_caps(rest);
-    let started = start_session(handle, caps.service, opens, session_sweeps, cache);
+    let started = start_session(handle, ep.mint, ep.tag, opens, session_sweeps, cache);
     let Started {
         id,
         session_cap,
@@ -1379,7 +1739,7 @@ fn handle_open_node_cap(
     msg: &IpcMessage,
     nodes: &NodeTable,
     opens: &Mutex<Opens>,
-    caps: &FatCaps,
+    ep: Ep,
     cache: &PageCache,
     reply: &mut Reply,
 ) -> Option<Undo>
@@ -1390,7 +1750,7 @@ fn handle_open_node_cap(
         reply_dropping_caps(msg, opcode, ipc::fs_errors::INVALID_BADGE, reply);
         return None;
     }
-    let (id, release_send) = match request_session(msg, caps.service)
+    let (id, release_send) = match request_session(msg, ep.receive)
     {
         Ok(session) => session,
         Err(code) =>
@@ -1404,7 +1764,7 @@ fn handle_open_node_cap(
         OpenRequest {
             node_id,
             rights,
-            service: caps.service,
+            service: ep.mint,
             release_send,
         },
         opens,
@@ -2285,7 +2645,7 @@ fn handle_create_node_cap(
     nodes: &mut NodeTable,
     opens: &Mutex<Opens>,
     cache: &PageCache,
-    caps: &FatCaps,
+    ep: Ep,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 ) -> Option<Undo>
@@ -2302,7 +2662,7 @@ fn handle_create_node_cap(
             nodes,
             opens,
             cache,
-            caps,
+            ep,
             ipc_buf,
             reply,
         )
@@ -2322,7 +2682,7 @@ fn handle_create_node_cap(
             state,
             nodes,
             cache,
-            caps,
+            ep,
             ipc_buf,
             reply,
         );
@@ -2344,7 +2704,7 @@ fn handle_mkdir_node_cap(
     state: &mut FatState,
     nodes: &mut NodeTable,
     cache: &PageCache,
-    caps: &FatCaps,
+    ep: Ep,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 )
@@ -2362,7 +2722,7 @@ fn handle_mkdir_node_cap(
         state,
         nodes,
         cache,
-        caps,
+        ep,
         ipc_buf,
         reply,
     );
@@ -2471,7 +2831,7 @@ fn create_entry_common(
     state: &mut FatState,
     nodes: &mut NodeTable,
     cache: &PageCache,
-    caps: &FatCaps,
+    ep: Ep,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 )
@@ -2538,7 +2898,7 @@ fn create_entry_common(
         return;
     };
     let badge = pack_badge(new_node_id, child_rights);
-    let Ok(new_cap) = syscall::cap_derive_badge(caps.service, syscall::RIGHTS_EP_SEND_GRANT, badge)
+    let Ok(new_cap) = syscall::cap_derive_badge(ep.mint, syscall::RIGHTS_EP_SEND_GRANT, badge)
     else
     {
         reply_err(ipc::fs_errors::IO_ERROR, reply);
@@ -2576,7 +2936,7 @@ fn create_and_open(
     nodes: &mut NodeTable,
     opens: &Mutex<Opens>,
     cache: &PageCache,
-    caps: &FatCaps,
+    ep: Ep,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 ) -> Option<Undo>
@@ -2589,7 +2949,7 @@ fn create_and_open(
         nodes,
         opens,
         cache,
-        caps,
+        ep,
         reply,
     )?;
     // Closing the open deletes its release SEND.
@@ -2672,7 +3032,7 @@ fn prepare_create_open<'a>(
     nodes: &mut NodeTable,
     opens: &Mutex<Opens>,
     cache: &PageCache,
-    caps: &FatCaps,
+    ep: Ep,
     reply: &mut Reply,
 ) -> Option<PreparedCreateOpen<'a>>
 {
@@ -2684,7 +3044,7 @@ fn prepare_create_open<'a>(
         reply_dropping_caps(msg, opcode, ipc::fs_errors::PERMISSION_DENIED, reply);
         return None;
     }
-    let (session, release_send) = match request_session(msg, caps.service)
+    let (session, release_send) = match request_session(msg, ep.receive)
     {
         Ok(session) => session,
         Err(code) =>
@@ -2698,7 +3058,7 @@ fn prepare_create_open<'a>(
     let open = OpenRequest {
         node_id: NodeId::ROOT,
         rights,
-        service: caps.service,
+        service: ep.mint,
         release_send,
     };
     let parent_cluster = match resolve_dir_cluster(node_id, state, nodes)

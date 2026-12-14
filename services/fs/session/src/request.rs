@@ -51,7 +51,9 @@ pub struct Started
 /// sweep the sessions when `sweeps` says a sweep is due, then start a
 /// session charged through `handle`, in a first page memmgr charges to that
 /// handle's node, which the session keeps for its life, and mint its session
-/// cap on `service`, carrying `RIGHTS_EP_IDENTIFY` beside `SEND`.
+/// cap on `service`, the SEND of the endpoint the request came in on,
+/// carrying `RIGHTS_EP_IDENTIFY` beside `SEND`. The session is tagged with
+/// `endpoint`, that endpoint's tag (`Sessions::start_session`).
 ///
 /// # Errors
 /// The `fs_errors` code to answer, in the order the steps refuse:
@@ -64,6 +66,7 @@ pub struct Started
 pub fn start_session<I: PageSource>(
     handle: u64,
     service: u64,
+    endpoint: u64,
     sessions: &Mutex<Sessions<I>>,
     sweeps: &mut SweepSchedule,
     driver: &impl Driver,
@@ -96,7 +99,7 @@ pub fn start_session<I: PageSource>(
     let started = sessions
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .start_session(grant, handle, liveness.parent);
+        .start_session(grant, handle, liveness.parent, endpoint);
     let id = match started
     {
         Ok(id) => id,

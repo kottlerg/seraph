@@ -134,6 +134,9 @@ const H_OPENS: usize = 1;
 const H_NEXT: usize = 2;
 const H_FRAME_A: usize = 3;
 const H_FRAME_B: usize = 4;
+// Word 5 of a session's first page's header: the tag of the endpoint the
+// session was started on, zero for the driver's service endpoint.
+const H_ENDPOINT: usize = 5;
 const NO_PAGE: u64 = u64::MAX;
 
 // Session record words (slot 1 of the first page). The id and the chain
@@ -594,6 +597,20 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
         self.sessions = Some(link);
         self.index_insert(id, link);
         Ok(link)
+    }
+
+    /// Record that the session `session` names was started on the endpoint
+    /// `tag` names, a value the caller chooses; a new session's is zero.
+    pub fn set_endpoint(&mut self, session: Link, tag: u64)
+    {
+        self.set_header(session.page(), H_ENDPOINT, tag);
+    }
+
+    /// The endpoint tag of the session `session` names ([`Self::set_endpoint`]).
+    #[must_use]
+    pub fn endpoint_of(&self, session: Link) -> u64
+    {
+        self.header(session.page(), H_ENDPOINT)
     }
 
     /// The live session whose id is `id`.
@@ -1300,6 +1317,25 @@ mod tests
             (id, 7, 8, 0, 1)
         );
         assert_eq!(p.sessions(), vec![s]);
+    }
+
+    // Defect caught: a session's endpoint tag lost, shared with another
+    // session, or left from a page's earlier session, so the end of one
+    // endpoint would end another's sessions or miss its own.
+    #[test]
+    fn a_session_keeps_its_own_endpoint_tag()
+    {
+        let mut p = pool(2);
+        let a = p.new_session(0, frame(0), 1, 2).unwrap();
+        let b = p.new_session(1, frame(1), 3, 4).unwrap();
+        assert_eq!((p.endpoint_of(a), p.endpoint_of(b)), (0, 0));
+        p.set_endpoint(a, 5);
+        assert_eq!((p.endpoint_of(a), p.endpoint_of(b)), (5, 0));
+        let fields = p.session_fields(a);
+        assert_eq!((fields.charge_cap, fields.liveness_cap), (1, 2));
+        let _ = p.end_session(a, |_| {}, |_| {});
+        let again = p.new_session(0, frame(0), 1, 2).unwrap();
+        assert_eq!(p.endpoint_of(again), 0, "a page's earlier tag carried over");
     }
 
     #[test]

@@ -12,8 +12,9 @@
 //!
 //! The pure part is compiled everywhere and host-tested: the record pool
 //! ([`pool::SessionPool`]), the paged tables its index lies in ([`paged`]),
-//! and the schedule of the sweeps for sessions whose client is gone
-//! ([`sweep::SweepSchedule`]). The part that makes the memmgr calls and holds
+//! the schedule of the sweeps for sessions whose client is gone
+//! ([`sweep::SweepSchedule`]), and the table of the per-session endpoints vfsd
+//! hands the driver ([`endpoints::Endpoints`]). The part that makes the memmgr calls and holds
 //! the caps compiles only for seraph: the charged pages ([`charged`]), the
 //! driver's table of sessions ([`sessions::Sessions`]), the steps of the
 //! session requests ([`request`]), and the thread that learns of the end of
@@ -28,6 +29,7 @@ extern crate alloc;
 pub mod charged;
 #[cfg(target_os = "seraph")]
 pub mod donation;
+pub mod endpoints;
 pub mod page;
 pub mod paged;
 pub mod pool;

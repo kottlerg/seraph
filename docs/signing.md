@@ -174,7 +174,7 @@ holds to code it runs (§ Code with no signer).
 | **Signature substitution.** Copy a valid record onto another body. | The record signs the body's hash, so it verifies only over the body it was made for. | None. |
 | **Object swap.** Put one legitimately signed object where another is expected (a signed program in place of a service, `fatfs` in place of `procmgr`). | The signed attributes carry the object's roles and name; the verifier requires a role its caller accepts and the name it is loading. | An image packed with a test harness in its `init` slot carries the harness signed `init` (§ Signing); a system whose store trusts the key that signed that image boots the harness if it is copied into its own `init` slot. |
 | **Replay.** Replace an object with an older, legitimately signed one that has a known vulnerability. | The signed attributes carry a security version; the trust store sets a floor, a key's certificate bounds the versions it may sign, and a compromised key is revoked. The floor binds the release-line roles alone (§ Rollback Floor). Design intent (#2141, #2156): an app's freshness is its set's `sequence`, and a machine statement's its index's `sequence` (§ Seals and Sets, § Scopes). | Design intent: an older signed set or provisioning statement restored while the system is off is accepted: a set's `sequence` is held within one boot, and a statement's, kept in machine state (#2156), is restored with it by the same writer; until the local signer's counter ([#1416](https://github.com/kottlerg/seraph/issues/1416)). Without Secure Boot, a whole older image boots whose bootloader ignores the machine's floor in firmware storage (§ Rollback Floor); with it, every Seraph bootloader the firmware admits refuses itself below that floor. A platform whose firmware refuses the floor's write, or fails its read, never raises the machine's floor, so there even under Secure Boot a whole older image boots, its bootloader carrying its own lower floor. On riscv64 and on x86_64's OVMF built without SMM the running system can lower or delete the machine's floor, with the same result (§ Rollback Floor). |
-| **Key compromise.** Steal a signing key. | A key signs only the object roles and security versions every link of its chain allows; the chain is at most three keys deep, a root, at most one intermediate and the signing key; each certificate's identifier prefix lies under its issuer's; a revoked key id at any link refuses the record; a certificate with a prefix holds the app role alone (§ Certificate Format). An app key's prefix keeps it to its party's identifiers in the seals it signs (§ Seals and Sets); design intent: procmgr checks it at create (#2131). | An intermediate's compromise is that of every key it certifies, which revoking its key id retires. Revocation reaches a system whose bootloader carries the updated trust store, or that has applied a trust request revoking the key id (§ Trust Store). A key trusted for the enrolment role enrols roots on every system that trusts it, so its compromise is that of the systems' stores. A locally generated root's compromise is its builder's own risk. |
+| **Key compromise.** Steal a signing key. | A key signs only the object roles and security versions every link of its chain allows; the chain is at most three keys deep, a root, at most one intermediate and the signing key; each certificate's identifier prefix lies under its issuer's; a revoked key id at any link refuses the record; a certificate with a prefix holds the app role alone (§ Certificate Format). An app key's prefix keeps it to its party's identifiers in the seals it signs: a record whose chain's prefixes exclude the seal's identifier or a group is passed over (§ Verification); design intent: procmgr verifies seals so at create (#2131). | An intermediate's compromise is that of every key it certifies, which revoking its key id retires. Revocation reaches a system whose bootloader carries the updated trust store, or that has applied a trust request revoking the key id (§ Trust Store). A key trusted for the enrolment role enrols roots on every system that trusts it, so its compromise is that of the systems' stores. A locally generated root's compromise is its builder's own risk. |
 | **Verifier bypass.** Reach a path that loads without verifying, or that continues after a failed check. | Every check has one exit on failure and no fallback; the verifier returns the body only on success, and loaders read only what it returns. | None. |
 | **Carrier confusion.** Duplicate, nested, truncated or malformed trailers, or bytes after the trailer. | The footer and every record parse strictly; any parse error rejects the whole object; a body that itself ends in a trailer is rejected. | None. |
 | **TOCTOU.** Change the bytes between verification and use. | The verifier reads the object once into memory no other process can write, verifies that copy, and the loader parses and loads only from it. | None. |
@@ -447,12 +447,12 @@ A file of up to 2^64 − 1 bytes has at most nine levels of nodes.
 under the app's identifier as its name. Its body is the seal root. An entry's executable is a
 program-role line. A file the seal names is checked against its line by every reader (§
 Principles); a file it does not name is not the app's. The seal hash, which a set names, is the
-SHA-512 of the seal's body, so another party's record on the same seal leaves it unchanged. The
-identifier and every group lie under the longest non-empty prefix of the chain that signed the seal
-(§ Certificate Format, Prefix), so under each of its prefixes: `objsig::app::admit` checks that the
-record's name is the identifier and that the identifier and the groups lie under every prefix of
-the passing record's chain, which `objsig::verify` returns with the body; design intent: procmgr
-calls it at create (#2131).
+SHA-512 of the seal's body, so another party's record on the same seal leaves it unchanged. A seal
+passes on a record whose chain's prefixes, each under the longest non-empty one (§ Certificate
+Format, Prefix), hold the identifier and every group; a record whose chain's prefixes exclude either
+is passed over as any failing record is, so another party's record never blocks the seal
+(§ Verification, step 4). `objsig::app::verify_seal` verifies a seal so, under the identifier the
+caller expects; design intent: procmgr calls it at create (#2131).
 
 **A set** maps each identifier to one (root pin, seal hash) with the app's listing: the command
 names of its unhidden `terminal` and `none` entries, and whether it has an unhidden `display` entry.
@@ -955,8 +955,7 @@ The verifier takes the object's bytes, the trust store, and what the caller expe
 roles it accepts, the name it is loading, and the architecture it runs. Design intent (#2147): for
 an app's seal, procmgr passes the boot store together with the creator's process-tree anchor set (§
 Scopes). It returns the body, with the attributes, the anchor and the certificate chain of the
-record that passed, whose prefixes an app's seal is checked under (§ Seals and Sets), or one
-refusal.
+record that passed, or one refusal.
 
 1. **Footer.** The object is at least 16 bytes long; its footer's magic and version match;
    `record_count` is 1 to `MAX_RECORDS`; `records_len` is at most the object's length less 16.
@@ -983,12 +982,18 @@ refusal.
      and `roles` holds a role of the caller's set;
    - each certificate's prefix lies under its issuer's, and a certificate whose usage holds a role
      but app carries none;
-   - `name` and `arch` equal the caller's;
+   - `name` and `arch` equal the caller's, and `name` lies under the prefix of every certificate
+     of the chain (only an app record's chain carries one);
    - `body_len` and `body_hash` equal the body's length and hash;
    - `security_version` is at least the store's floor when `roles` holds a release-line role
      (§ Rollback Floor), and inside the range of every certificate of the chain;
    - `signature` verifies under the signing key as a composite signature, both halves
-     (§ Composite Signature).
+     (§ Composite Signature);
+   - for an app's seal, checked last: each group of the seal root lies under the prefix of every
+     certificate of the chain. The root is parsed for its identifier and groups only once a record
+     has passed every check above, at most once for the object, so bytes no anchored key signed
+     never reach the seal's parser; a signed root that does not parse, or that names another
+     identifier than the caller's, refuses the object (§ Seals and Sets).
 5. **Refusal.** When no record passes, the object is refused. The refusal says whether any record
    named an anchor (by `signer_key_id` without a certificate, by the first certificate's
    `issuer_key_id` with one) and, when one did, the check the first such record failed, so a log

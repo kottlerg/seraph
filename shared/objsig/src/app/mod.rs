@@ -32,9 +32,11 @@ use crate::EncodeError;
 use core::marker::PhantomData;
 
 use crate::prefix;
+use crate::store::TrustStore;
 use crate::trailer::Chain;
-use crate::verify::Verified;
+use crate::verify::{CertificateCache, Expectation, Refusal, Stop, Verified, verify_with};
 use crate::wire::{Reader, Writer};
+use crate::{Arch, Role, RoleSet};
 
 pub use listing::{
     Contents, ContentsSpec, Item, Items, LISTING_MAX, Listing, Location, MAX_LISTINGS, ROOT_MAX,
@@ -122,13 +124,9 @@ pub enum AppError
     CommandOrder,
     /// An entry's executable is a line of another role than program.
     ExecRole,
-    /// The record's name is not the seal's identifier.
+    /// The seal's identifier is not the one the caller expects
+    /// ([`verify_seal`]).
     Name,
-    /// The seal's identifier does not lie under a prefix of the chain that
-    /// signed it.
-    IdentifierPrefix,
-    /// A group does not lie under a prefix of the chain that signed the seal.
-    GroupPrefix,
 }
 
 /// The string at the reader: a one-byte length, then that many bytes;
@@ -349,48 +347,85 @@ pub(crate) fn lies_under_all<'p>(name: &[u8], prefixes: impl IntoIterator<Item =
         .all(|prefix| prefix::lies_under(name, prefix))
 }
 
-/// Check that `seal`'s identifier and each of its groups lie under every
-/// prefix of `chain`, the certificates of the record that signed it
-/// (docs/signing.md § Seals and Sets; § Certificate Format, Prefix).
-///
-/// # Errors
-///
-/// [`AppError::IdentifierPrefix`] when the identifier lies outside a
-/// prefix, else [`AppError::GroupPrefix`] when a group does.
-pub fn check_prefixes(seal: &Seal<'_>, chain: &Chain<'_>) -> Result<(), AppError>
+/// A seal the verifier accepted, with its parsed root.
+#[derive(Clone, Copy, Debug)]
+pub struct Admitted<'a, 's>
 {
-    let prefixes = || chain.iter().map(|link| link.body.prefix);
-    if !lies_under_all(seal.identifier, prefixes())
-    {
-        return Err(AppError::IdentifierPrefix);
-    }
-    if seal
-        .groups()
-        .iter()
-        .any(|group| !lies_under_all(group, prefixes()))
-    {
-        return Err(AppError::GroupPrefix);
-    }
-    Ok(())
+    /// The verified object: its body is the seal root.
+    pub verified: Verified<'a, 's>,
+    /// The seal root.
+    pub seal: Seal<'a>,
 }
 
-/// Admit `seal`, parsed from `verified`'s body, under the record that
-/// signed it: the record's name is the seal's identifier, and the identifier
-/// and groups lie under the prefixes of the record's chain
-/// ([`check_prefixes`]). The caller verified the object in the app role
-/// under the identifier it expects; procmgr admits a seal so at create.
+/// Why [`verify_seal`] refused a seal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SealRefusal
+{
+    /// A signed seal root does not parse, or names another identifier
+    /// (`AppError::Name`).
+    Seal(AppError),
+    /// The verifier refused the object.
+    Verify(Refusal),
+}
+
+/// Verify `object`, an app's seal, as the seal of `identifier` built for
+/// `arch` (docs/signing.md § Seals and Sets, § Verification): a record in
+/// the app role under `identifier` whose chain's prefixes hold the
+/// identifier passes the verifier's checks, its signature last; then the
+/// root is parsed, once for the object, and must name `identifier`; and the
+/// record passes when its chain's prefixes hold each of the seal's groups.
+/// A record that fails either prefix check is passed over, so another
+/// party's record on the same seal never blocks it, and bytes no anchored key
+/// signed never reach the seal's parser.
 ///
 /// # Errors
 ///
-/// [`AppError::Name`] when the record's name is not the identifier, else
-/// the error of [`check_prefixes`].
-pub fn admit(verified: &Verified<'_, '_>, seal: &Seal<'_>) -> Result<(), AppError>
+/// [`SealRefusal::Verify`] with the verifier's refusal (`NamePrefix` when
+/// the first record that chained to an anchor failed a prefix check), or
+/// [`SealRefusal::Seal`] with the error of a signed root that does not
+/// parse or names another identifier (`Name`).
+pub fn verify_seal<'a, 's>(
+    object: &'a [u8],
+    store: &TrustStore<'s>,
+    identifier: &[u8],
+    arch: Arch,
+    cache: &mut CertificateCache,
+) -> Result<Admitted<'a, 's>, SealRefusal>
 {
-    if verified.attrs.name != seal.identifier
+    let expect = Expectation {
+        roles: RoleSet::of(&[Role::App]),
+        name: identifier,
+        arch,
+    };
+    let mut parsed: Option<Seal<'a>> = None;
+    let admit = |body: &'a [u8], chain: &Chain<'a>| {
+        let seal = if let Some(seal) = parsed
+        {
+            seal
+        }
+        else
+        {
+            let seal = Seal::parse(body)?;
+            if seal.identifier != identifier
+            {
+                return Err(AppError::Name);
+            }
+            parsed = Some(seal);
+            seal
+        };
+        let prefixes = || chain.iter().map(|link| link.body.prefix);
+        Ok(seal
+            .groups()
+            .iter()
+            .all(|group| lies_under_all(group, prefixes()))
+            .then_some(seal))
+    };
+    match verify_with(object, store, &expect, cache, admit)
     {
-        return Err(AppError::Name);
+        Ok((verified, seal)) => Ok(Admitted { verified, seal }),
+        Err(Stop::Refused(refusal)) => Err(SealRefusal::Verify(refusal)),
+        Err(Stop::Caller(error)) => Err(SealRefusal::Seal(error)),
     }
-    check_prefixes(seal, &verified.chain)
 }
 
 #[cfg(test)]

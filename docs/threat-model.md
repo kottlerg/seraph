@@ -723,8 +723,9 @@ and the verifier), `shared/crypto` (the primitives), `core/boot/src/main.rs`,
 Planned mitigations, each design intent in [signing.md](signing.md) until its Issue builds it:
 
 - An identifier prefix on an app-only certificate, which keeps the key to its party's identifiers in
-  the seal it signs: `shared/objsig` checks it (`objsig::app::admit`), and procmgr calls the check
-  at create (`services/procmgr`; [#2131](https://github.com/kottlerg/seraph/issues/2131)).
+  the seal it signs: `shared/objsig` passes over a record whose chain's prefixes exclude the seal's
+  identifier or a group (`objsig::app::verify_seal`), and procmgr verifies seals so at create
+  (`services/procmgr`; [#2131](https://github.com/kottlerg/seraph/issues/2131)).
 - Tree sets: a machine or an owner root counts for the app role alone, and only in the process trees
   given it, through an anchor set procmgr builds once per tree from a statement it verified
   (`services/procmgr`; [#2147](https://github.com/kottlerg/seraph/issues/2147),
@@ -748,8 +749,8 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
   over an input read as each name form, a seal root, a set root, a sub-listing of lines and of rows
   opened under a reference, a file under its hash tree, and a name under prefixes, from the seeds in
   `shared/objsig/fuzz/objsig-app/seeds/`: `app::Seal::parse`, `app::Set::parse`, `app::Listing`'s
-  parse and `open`, the lookups, `app::tree::tree_root` and `app::admit`'s prefix check. CI's `fuzz`
-  job runs it as it runs `objsig`.
+  parse and `open`, the lookups, `app::tree::tree_root` and the prefix check of a record. CI's
+  `fuzz` job runs it as it runs `objsig`.
 - The `proofs` modules of `shared/objsig/src/trailer.rs`, `shared/objsig/src/attrs.rs`,
   `shared/objsig/src/cert.rs`, `shared/objsig/src/prefix.rs`, `shared/objsig/src/store.rs` and
   `shared/objsig/src/enrol.rs` prove the same property by induction over each walk

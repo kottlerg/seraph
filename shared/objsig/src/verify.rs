@@ -36,8 +36,8 @@ pub struct Verified<'a, 's>
     pub attrs: Attributes<'a>,
     /// The anchor the record chained to.
     pub anchor: Anchor<'s>,
-    /// The certificates of the record that passed, whose prefixes an app's
-    /// seal is checked under ([`crate::app::admit`]).
+    /// The certificates of the record that passed: the caller's name lies
+    /// under each one's prefix.
     pub chain: Chain<'a>,
 }
 
@@ -86,6 +86,10 @@ pub enum RecordFailure
     Prefix,
     /// The signed name is not the caller's.
     Name,
+    /// The caller's name lies outside a certificate's prefix, or, for an
+    /// app's seal ([`crate::app::verify_seal`]), a group of the seal does: a
+    /// key certified under a prefix signs only the identifiers under it.
+    NamePrefix,
     /// The signed architecture is not the caller's.
     Arch,
     /// The signed `body_len` is not the body's length.
@@ -155,7 +159,45 @@ pub fn verify_cached<'a, 's>(
     cache: &mut CertificateCache,
 ) -> Result<Verified<'a, 's>, Refusal>
 {
-    let signed = split(object).map_err(Refusal::Parse)?;
+    verify_with(object, store, expect, cache, |_, _| {
+        Ok::<_, core::convert::Infallible>(Some(()))
+    })
+    .map(|(verified, ())| verified)
+    .map_err(|stop| match stop
+    {
+        Stop::Refused(refusal) => refusal,
+        Stop::Caller(never) => match never {},
+    })
+}
+
+/// Why [`verify_with`] stopped: the verifier's refusal, or the caller's
+/// error, which refuses the object whatever later records hold.
+pub(crate) enum Stop<E>
+{
+    Refused(Refusal),
+    Caller(E),
+}
+
+/// [`verify_cached`], with `admit`, the caller's check of a record that
+/// passed every check of the verifier, its signature last, given the body
+/// and the record's chain: `Some` with what it took from the body passes
+/// the record, `None` passes it over as failing `NamePrefix`, and an error
+/// refuses the object. So bytes no anchored key signed never reach the
+/// caller's parse ([`crate::app::verify_seal`]).
+///
+/// # Errors
+///
+/// [`Stop::Refused`] as [`verify`]; [`Stop::Caller`] with `admit`'s
+/// error.
+pub(crate) fn verify_with<'a, 's, T, E>(
+    object: &'a [u8],
+    store: &TrustStore<'s>,
+    expect: &Expectation<'_>,
+    cache: &mut CertificateCache,
+    mut admit: impl FnMut(&'a [u8], &Chain<'a>) -> Result<Option<T>, E>,
+) -> Result<(Verified<'a, 's>, T), Stop<E>>
+{
+    let signed = split(object).map_err(|error| Stop::Refused(Refusal::Parse(error)))?;
     let body = signed.body();
     let hash = crypto::sha512(body);
     let mut first_failure = None;
@@ -165,12 +207,19 @@ pub fn verify_cached<'a, 's>(
         {
             Ok(anchor) =>
             {
-                return Ok(Verified {
+                let Some(taken) = admit(body, &record.certificates).map_err(Stop::Caller)?
+                else
+                {
+                    first_failure.get_or_insert(RecordFailure::NamePrefix);
+                    continue;
+                };
+                let verified = Verified {
                     body,
                     attrs: record.attrs,
                     anchor,
                     chain: record.certificates,
-                });
+                };
+                return Ok((verified, taken));
             }
             Err(Miss::Failed(failure)) =>
             {
@@ -180,13 +229,16 @@ pub fn verify_cached<'a, 's>(
             {}
         }
     }
-    Err(first_failure.map_or(Refusal::Untrusted, Refusal::Failed))
+    Err(Stop::Refused(
+        first_failure.map_or(Refusal::Untrusted, Refusal::Failed),
+    ))
 }
 
 /// Check one record; returns the anchor it chained to when it passes.
 ///
 /// The checks run in the order of [`RecordFailure`]: the chain's links,
-/// revocation, roles, prefixes, the caller's name and architecture, the body,
+/// revocation, roles, prefixes, the caller's name and its place under the
+/// prefixes, the architecture, the body,
 /// the security version, then the composite verifications, each
 /// certificate's under its issuer's key and the record's under the signing
 /// key, which cost the most.
@@ -228,6 +280,10 @@ fn check<'s>(
     if attrs.name != expect.name
     {
         return Err(fail(RecordFailure::Name));
+    }
+    if !crate::app::lies_under_all(expect.name, chain.iter().map(|link| link.body.prefix))
+    {
+        return Err(fail(RecordFailure::NamePrefix));
     }
     if attrs.arch != expect.arch
     {
@@ -1170,6 +1226,12 @@ mod tests
                 "{prefix:?}"
             );
         }
+        // A chain whose prefix excludes the signed name.
+        let spec = app_record(&[org, app_leaf(b"org.example.tool")]);
+        assert_eq!(
+            run(&root_store(), &[spec], &APP),
+            failed(RecordFailure::NamePrefix)
+        );
     }
 
     /// The body of the seal of `identifier` in `groups`, with no entry and no
@@ -1189,77 +1251,153 @@ mod tests
         out[..len].to_vec()
     }
 
+    /// The app-only chain of prefixes `org.example` and `leaf`.
+    fn app_chain(leaf: &'static [u8]) -> &'static [u8]
+    {
+        let org = intermediate(RoleSet::of(&[Role::App]), 0, 9, b"org.example");
+        chain(&[org, app_leaf(leaf)])
+    }
+
     /// Verify the seal of `identifier` in `groups`, signed under `name` by
-    /// the app-only chain of prefixes `org.example` and `org.example.app`,
-    /// and admit it under its record.
-    fn admit_seal(
+    /// one record for each chain of `leaves` (`app_chain`), as the seal of
+    /// `expected`.
+    fn verify_seal(
         identifier: &[u8],
-        name: &[u8],
         groups: &[&[u8]],
-    ) -> Result<(), crate::app::AppError>
+        name: &[u8],
+        leaves: &[&'static [u8]],
+        expected: &[u8],
+    ) -> Result<usize, crate::app::SealRefusal>
     {
         let store_bytes = root_store();
         let store = TrustStore::parse(&store_bytes).unwrap();
-        let org = intermediate(RoleSet::of(&[Role::App]), 0, 9, b"org.example");
         let body = seal_body(identifier, groups);
-        let spec = record(
-            &keys().signer,
-            chain(&[org, app_leaf(b"org.example.app")]),
-            attrs(&body, &[Role::App], name, 3),
-        );
-        let bytes = object(&body, &[spec]);
-        let expect = Expectation { name, ..APP };
-        let verified = verify(&bytes, &store, &expect).unwrap();
-        assert_eq!(verified.chain.len(), 2);
-        crate::app::admit(&verified, &crate::app::Seal::parse(verified.body).unwrap())
+        let records: Vec<_> = leaves
+            .iter()
+            .map(|leaf| {
+                record(
+                    &keys().signer,
+                    app_chain(leaf),
+                    attrs(&body, &[Role::App], name, 3),
+                )
+            })
+            .collect();
+        let bytes = object(&body, &records);
+        let admitted = crate::app::verify_seal(
+            &bytes,
+            &store,
+            expected,
+            Arch::X86_64,
+            &mut CertificateCache::new(),
+        )?;
+        assert_eq!(admitted.seal.identifier, identifier);
+        assert_eq!(admitted.verified.body, &body[..]);
+        Ok(admitted.verified.chain.len())
     }
 
-    // Defect caught: a seal admitted with an identifier or a group outside a
+    // Defect caught: a seal taken with an identifier or a group outside a
     // prefix of the chain that signed it, matched inside a component, or
-    // under a record signed for another identifier; or the passing record's
-    // chain not handed to the caller, so no seal could be checked under it.
+    // under a record signed for another identifier.
     #[test]
-    fn admits_a_seal_under_the_prefixes_of_its_records_chain()
+    fn a_seal_verifies_under_the_prefixes_of_its_records_chain()
     {
-        use crate::app::AppError;
+        use crate::app::{AppError, SealRefusal};
+        let app: &'static [u8] = b"org.example.app";
+        let refused = |failure| Err(SealRefusal::Verify(Refusal::Failed(failure)));
+        assert_eq!(verify_seal(app, &[], app, &[app], app), Ok(2));
+        let tool = b"org.example.app.tool";
         assert_eq!(
-            admit_seal(b"org.example.app", b"org.example.app", &[]),
-            Ok(())
+            verify_seal(tool, &[b"org.example.app.share"], tool, &[app], tool),
+            Ok(2)
         );
+        for outside in [&b"org.example.apps"[..], b"org.example.other"]
+        {
+            assert_eq!(
+                verify_seal(outside, &[], outside, &[app], outside),
+                refused(RecordFailure::NamePrefix),
+                "{outside:?}"
+            );
+        }
         assert_eq!(
-            admit_seal(
-                b"org.example.app.tool",
-                b"org.example.app.tool",
-                &[b"org.example.app.share"]
-            ),
-            Ok(())
+            verify_seal(app, &[b"org.example.share"], app, &[app], app),
+            refused(RecordFailure::NamePrefix)
         );
+        let x = b"org.example.app.x";
         assert_eq!(
-            admit_seal(b"org.example.apps", b"org.example.apps", &[]),
-            Err(AppError::IdentifierPrefix)
+            verify_seal(app, &[], x, &[app], app),
+            refused(RecordFailure::Name)
         );
+        // A record signed for the identifier expected, over a root that names
+        // another.
         assert_eq!(
-            admit_seal(b"org.example.other", b"org.example.other", &[]),
-            Err(AppError::IdentifierPrefix)
-        );
-        assert_eq!(
-            admit_seal(
-                b"org.example.app",
-                b"org.example.app",
-                &[b"org.example.share"]
-            ),
-            Err(AppError::GroupPrefix)
-        );
-        assert_eq!(
-            admit_seal(b"org.example.app", b"org.example.app.x", &[]),
-            Err(AppError::Name)
+            verify_seal(app, &[], x, &[app], x),
+            Err(SealRefusal::Seal(AppError::Name))
         );
     }
 
-    /// The expectation of an app's seal of `NAME`.
+    // Defect caught: a seal refused because a record whose chain's prefix
+    // excludes its identifier, or one of its groups, comes before one that
+    // keeps the rule, so another party's record, or a hostile one, on the same
+    // seal blocks the app.
+    #[test]
+    fn a_record_outside_its_prefix_is_passed_over()
+    {
+        let app: &'static [u8] = b"org.example.app";
+        let other: &'static [u8] = b"org.example.other";
+        let refused = Err(crate::app::SealRefusal::Verify(Refusal::Failed(
+            RecordFailure::NamePrefix,
+        )));
+        assert_eq!(verify_seal(app, &[], app, &[other, app], app), Ok(2));
+        assert_eq!(verify_seal(app, &[], app, &[other], app), refused);
+        // The first chain holds the identifier and not the group; the second,
+        // under `org.example` alone, holds both.
+        let groups: &[&[u8]] = &[b"org.example.share"];
+        let org: &'static [u8] = b"org.example";
+        assert_eq!(verify_seal(app, groups, app, &[app, org], app), Ok(2));
+        assert_eq!(verify_seal(app, groups, app, &[app], app), refused);
+    }
+
+    // Defect caught: bytes no anchored key signed parsed as a seal root, or a
+    // signed root that does not parse taken as a refusal of one record and
+    // not of the object.
+    #[test]
+    fn a_seal_root_is_parsed_only_once_a_record_verifies()
+    {
+        use crate::app::{AppError, SealRefusal};
+        let app: &'static [u8] = b"org.example.app";
+        let store_bytes = root_store();
+        let store = TrustStore::parse(&store_bytes).unwrap();
+        let body = b"a signed body that is no seal root";
+        let verify = |name: &[u8]| {
+            let spec = record(
+                &keys().signer,
+                app_chain(app),
+                attrs(body, &[Role::App], name, 3),
+            );
+            let bytes = object(body, &[spec]);
+            crate::app::verify_seal(
+                &bytes,
+                &store,
+                app,
+                Arch::X86_64,
+                &mut CertificateCache::new(),
+            )
+            .map(|admitted| admitted.verified.attrs.security_version)
+        };
+        assert_eq!(
+            verify(b"org.example.app.x"),
+            Err(SealRefusal::Verify(Refusal::Failed(RecordFailure::Name)))
+        );
+        assert_eq!(verify(app), Err(SealRefusal::Seal(AppError::Tag)));
+    }
+
+    /// The identifier the app records of these tests sign.
+    const APP_NAME: &[u8] = b"org.example.app";
+
+    /// The expectation of an app's seal of `APP_NAME`.
     const APP: Expectation<'static> = Expectation {
         roles: RoleSet::of(&[Role::App]),
-        name: NAME,
+        name: APP_NAME,
         arch: Arch::X86_64,
     };
 
@@ -1289,7 +1427,7 @@ mod tests
         record(
             &keys().signer,
             chain(links),
-            attrs(BODY, &[Role::App], NAME, 3),
+            attrs(BODY, &[Role::App], APP_NAME, 3),
         )
     }
 

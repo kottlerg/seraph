@@ -106,7 +106,17 @@ and the stack they use is touched at start, so sessiond answers oomd while memor
 sessiond/
 ├── Cargo.toml
 ├── README.md
+├── config/                # The decoders of image profiles and image policy (host-tested)
+│   ├── Cargo.toml
+│   ├── fuzz/sessiond-config/seeds/  # The fuzz target's checked-in inputs
+│   └── src/
+│       ├── lib.rs         # FILE_MAX, Error, the formats' alphabet
+│       ├── value.rs       # The value forms: name, list, decimal, size, time, yes or no
+│       ├── profile.rs     # The profile decoder: Profile, its line step and its end check
+│       ├── policy.rs      # The image policy decoder, check_profile, the shutdown grace clamp
+│       └── property.rs    # The decoders' property (test, kani and fuzzing builds only)
 ├── docs/
+│   ├── configuration.md   # The formats of image profiles and image policy, and their refusals
 │   └── ipc-interface.md   # The service and stop labels, the open sequence, the replies
 ├── src/
 │   ├── main.rs            # Startup, the threads and their locks, the dispatch of each endpoint
@@ -148,6 +158,12 @@ retired entry until its last user is done (from many threads at once), the quota
 reserve, the keys of sessions and jobs, the paging of the candidate list, the session names, and
 the leaders' rounds: the windows a session's rounds take, the end that takes its SEND, and the
 deadlines armed, found and expired.
+`config/`'s host tests cover each key of a profile and of image policy, its default and its
+refusals, the rules that span keys, the boot profile an interface lists, and the clamp of the
+shutdown grace; the crate is `no_std` with no allocation, its property is fuzzed by the
+`sessiond-config` target and proved by the Kani harnesses of each module's `proofs`
+([docs/testing.md](../../docs/testing.md#fuzzing) § Fuzzing, § Bounded verification). No image
+links it yet: sessiond's reading of the files is design intent (#2135).
 svctest's `sessiond_operator` phase drives sessiond as an interface, through its
 `sessiond.operator` seed, and as a stop-authority holder: each endpoint's gate refusals, an open
 under an unregistered nonce, the stop endpoint answering while a registration is held, 20
@@ -169,6 +185,7 @@ shutdown step ([xtask/README.md](../../xtask/README.md)).
 | Document | Content |
 |---|---|
 | [docs/ipc-interface.md](docs/ipc-interface.md) | The labels, the open sequence, the replies |
+| [docs/configuration.md](docs/configuration.md) | The formats of image profiles and image policy, which `config/` decodes |
 | [docs/session-supervision.md](../../docs/session-supervision.md) | Sessions, sessiond, attribution, stop sources |
 | [services/procmgr/docs/ipc-interface.md](../procmgr/docs/ipc-interface.md) | `CREATE_PROCESS`, `CONFIGURE_PIPE`, `CONFIGURE_NAMESPACE`, `LIST_CHILDREN`, `DESTROY_CHILD`, `REGISTER_END_QUEUE` |
 | [services/memmgr/docs/ipc-interface.md](../memmgr/docs/ipc-interface.md) | § Node Handles |

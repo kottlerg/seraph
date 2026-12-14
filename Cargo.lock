@@ -409,6 +409,7 @@ dependencies = [
  "logd-codec",
  "namespace-protocol",
  "objsig",
+ "sessiond-config",
  "storage-statement",
  "svcmgr-defs",
  "vfsd-gpt",
@@ -1098,6 +1099,15 @@ dependencies = [
  "sessiond-table",
  "syscall",
  "syscall-abi",
+]
+
+[[package]]
+name = "sessiond-config"
+version = "0.1.6"
+dependencies = [
+ "ipc",
+ "objsig",
+ "svc-grammar",
 ]
 
 [[package]]

@@ -887,10 +887,11 @@ servers of a session's endpoints execute as built.
   tree its profile flags, under its creator's view (`services/procmgr`;
   [#2158](https://github.com/kottlerg/seraph/issues/2158)).
 
-**Fuzz targets and proof harnesses.** None yet. Each decoder the planned mitigations add (the
-manifest, the profile and image-policy grammar, and the new requests of procmgr, sessiond, vfsd,
-logd and the view service) lands with its property, seeds, fuzz target and proof harnesses in the
-Issue that builds it.
+**Fuzz targets and proof harnesses.** The profile and image-policy decoders
+(`services/sessiond/config`) have the `sessiond-config` fuzz target and their crate's proof
+harnesses. Each other decoder the planned mitigations add (the manifest, and the new requests of
+procmgr, sessiond, vfsd, logd and the view service) lands with its property, seeds, fuzz target and
+proof harnesses in the Issue that builds it.
 
 **Gaps.**
 
@@ -960,9 +961,10 @@ configuration role ([signing.md](signing.md)).
   root filesystem, and on the loss of owners' storage sessiond hangs up every session that holds it
   (`services/vfsd`, `services/sessiond`; [#2138](https://github.com/kottlerg/seraph/issues/2138)).
 
-**Fuzz targets and proof harnesses.** None yet. The owner registry's record decoder, the profile
-and image-policy grammar and the configuration reader's records land with their properties, seeds,
-fuzz targets and proof harnesses in [#2135](https://github.com/kottlerg/seraph/issues/2135),
+**Fuzz targets and proof harnesses.** The profile and image-policy decoders
+(`services/sessiond/config`) have the `sessiond-config` fuzz target and their crate's proof
+harnesses. The owner registry's record decoder and the configuration reader's records land with
+their properties, seeds, fuzz targets and proof harnesses in
 [#2136](https://github.com/kottlerg/seraph/issues/2136) and
 [#2156](https://github.com/kottlerg/seraph/issues/2156).
 

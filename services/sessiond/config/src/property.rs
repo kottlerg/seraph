@@ -1,0 +1,1143 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/sessiond/config/src/property.rs
+
+//! The contract of sessiond's decoders of its image inputs as one property
+//! over any input, [`sessiond_config_holds`], which the fuzz target
+//! `sessiond-config` (`xtask/fuzz/targets`) drives, the replay test of the
+//! checked-in inputs under `fuzz/sessiond-config/` runs on every
+//! `cargo xtask test`, and the `proofs` modules of this crate check on
+//! every input up to their bounds (docs/testing.md § Fuzzing, § Bounded
+//! verification).
+//!
+//! Each check states the contract of the formats document,
+//! services/sessiond/docs/configuration.md, by its own reading
+//! of the bytes, never through the code it checks: the value readings
+//! ([`decimal_reading`] and the rest), the step of a profile's line
+//! ([`profile_step_reading`]) and its end check ([`profile_finish_reading`]),
+//! and the line of image policy ([`policy_line_reading`]). The line walk is
+//! `svc-grammar`'s, and the name form `objsig`'s, each proved in its own
+//! crate.
+
+use svc_grammar::{Entry, MissingEquals};
+
+use crate::policy::{self, Conflict, Line, Policy, Seen};
+use crate::profile::{self, Fields, Leader, Preset, Profile, RESTART_LIMIT_MAX, Restart, Start};
+use crate::value::{self, ListFault, TIME_MAX_MS};
+use crate::{Error, ErrorKind, FILE_MAX};
+
+/// The profile names an input's profile is read under: its first byte picks
+/// one. The last is not of the name form.
+const NAMES: [&str; 5] = ["console", "test", "base", "p", "Console"];
+
+/// Check the decoders' contract on `input`: its first byte picks the profile
+/// name ([`NAMES`]); the rest, up to its first NUL byte, is read as that
+/// profile, and what follows the NUL as image policy (the whole rest when it
+/// holds no NUL); each line of the rest is read by every value reader; and a
+/// profile and a policy both taken are judged together.
+///
+/// # Panics
+///
+/// When a decoder breaks its contract on `input`: a defect of the decoder.
+pub fn sessiond_config_holds(input: &[u8])
+{
+    let (selector, rest) = input.split_first().unwrap_or((&0, &[]));
+    let name = NAMES
+        .get(usize::from(*selector).checked_rem(NAMES.len()).unwrap_or(0))
+        .copied()
+        .unwrap_or("p");
+    let (profile_bytes, policy_bytes) = match rest.iter().position(|&b| b == 0)
+    {
+        Some(nul) => (
+            rest.get(..nul).unwrap_or_default(),
+            rest.get(nul.saturating_add(1)..).unwrap_or_default(),
+        ),
+        None => (rest, rest),
+    };
+    for line in rest.split(|&b| b == b'\n')
+    {
+        values_hold(line);
+        if let Some(eq) = line.iter().position(|&b| b == b'=')
+        {
+            values_hold(
+                line.get(eq.saturating_add(1)..)
+                    .unwrap_or_default()
+                    .trim_ascii(),
+            );
+        }
+    }
+    let taken = profile_holds(name.as_bytes(), profile_bytes);
+    let decoded = policy_holds(policy_bytes);
+    if let (Some(profile), Some(policy)) = (taken, decoded)
+    {
+        check_profile_holds(&profile, &policy, policy_bytes);
+        shutdown_grace_holds(&profile, &policy);
+    }
+}
+
+/// Every value reader's check on `value`.
+fn values_hold(value: &[u8])
+{
+    decimal_holds(value);
+    size_holds(value);
+    time_holds(value);
+    if let Ok(text) = core::str::from_utf8(value)
+    {
+        tokens_holds(text);
+        names_holds(text);
+        leader_holds(text);
+    }
+}
+
+/// The number the decimal `number` writes with `byte` after it, by the
+/// formats document's decimal form: ten times the number and the digit's
+/// value, below 2^64; none when `byte` is no digit.
+fn digit_reading(number: u64, byte: u8) -> Option<u64>
+{
+    let value = match byte
+    {
+        b'0'..=b'9' => u128::from(byte.abs_diff(b'0')),
+        _ => return None,
+    };
+    // A u128 holds ten times any u64 and a digit: neither saturates.
+    u64::try_from(u128::from(number).saturating_mul(10).saturating_add(value)).ok()
+}
+
+/// [`value::digit`] reads `byte` after `number` as [`digit_reading`] does.
+pub(crate) fn digit_holds(number: u64, byte: u8)
+{
+    assert_eq!(
+        value::digit(number, byte),
+        digit_reading(number, byte),
+        "a digit misread"
+    );
+}
+
+/// The number `digits` writes, by the formats document's decimal form: one
+/// or more ASCII digits, `0` alone or no leading zero, each digit read by
+/// [`digit_reading`] after the number before it.
+pub(crate) fn decimal_reading(digits: &[u8]) -> Option<u64>
+{
+    match digits
+    {
+        [] | [b'0', _, ..] => None,
+        _ => digits
+            .iter()
+            .try_fold(0u64, |number, &byte| digit_reading(number, byte)),
+    }
+}
+
+/// [`value::decimal`] reads `digits` as [`decimal_reading`] does, and
+/// each digit after the number before it as [`digit_holds`] states, the
+/// check the Kani proofs make from every number.
+pub(crate) fn decimal_holds(digits: &[u8])
+{
+    assert_eq!(
+        value::decimal(digits),
+        decimal_reading(digits),
+        "a decimal misread"
+    );
+    let mut number = 0u64;
+    for &byte in digits
+    {
+        digit_holds(number, byte);
+        match value::digit(number, byte)
+        {
+            Some(next) => number = next,
+            None => break,
+        }
+    }
+}
+
+/// The bytes `count` of the unit `unit` make: `M` 2^20 bytes, `G` 2^30,
+/// a count of at least 1, a product below 2^64.
+fn scale_reading(count: u64, unit: u8) -> Option<u64>
+{
+    let shift = match unit
+    {
+        b'M' => 20,
+        b'G' => 30,
+        _ => return None,
+    };
+    if count == 0
+    {
+        return None;
+    }
+    u64::try_from(u128::from(count) << shift).ok()
+}
+
+/// [`value::scale`] reads `count` of `unit` as [`scale_reading`] does.
+pub(crate) fn scale_holds(count: u64, unit: u8)
+{
+    assert_eq!(
+        value::scale(count, unit),
+        scale_reading(count, unit),
+        "a size misscaled"
+    );
+}
+
+/// The bytes the size `value` writes: a decimal then its unit's byte, read
+/// by [`scale_reading`].
+pub(crate) fn size_reading(value: &[u8]) -> Option<u64>
+{
+    let (unit, digits) = value.split_last()?;
+    scale_reading(decimal_reading(digits)?, *unit)
+}
+
+/// [`value::size`] reads `value` as [`size_reading`] does, and its count
+/// of its unit as [`scale_holds`] states.
+pub(crate) fn size_holds(value: &[u8])
+{
+    assert_eq!(value::size(value), size_reading(value), "a size misread");
+    if let Some((&unit, digits)) = value.split_last()
+        && let Some(count) = value::decimal(digits)
+    {
+        scale_holds(count, unit);
+    }
+}
+
+/// `count` units of `unit_ms` milliseconds each, at most [`TIME_MAX_MS`].
+fn milliseconds_reading(count: u64, unit_ms: u64) -> Option<u64>
+{
+    // A u128 holds the product of any two u64: it never saturates.
+    let ms = u128::from(count).saturating_mul(u128::from(unit_ms));
+    if ms > u128::from(TIME_MAX_MS)
+    {
+        return None;
+    }
+    u64::try_from(ms).ok()
+}
+
+/// [`value::milliseconds`] reads `count` of `unit_ms` as
+/// [`milliseconds_reading`] does.
+pub(crate) fn milliseconds_holds(count: u64, unit_ms: u64)
+{
+    assert_eq!(
+        value::milliseconds(count, unit_ms),
+        milliseconds_reading(count, unit_ms),
+        "a time misscaled"
+    );
+}
+
+/// The milliseconds the time `value` writes: a decimal then `ms`, or a
+/// decimal of seconds then `s`, at most [`TIME_MAX_MS`].
+pub(crate) fn time_reading(value: &[u8]) -> Option<u64>
+{
+    match value.strip_suffix(b"ms")
+    {
+        Some(digits) => milliseconds_reading(decimal_reading(digits)?, 1),
+        None => milliseconds_reading(decimal_reading(value.strip_suffix(b"s")?)?, 1000),
+    }
+}
+
+/// [`value::time_ms`] reads `value` as [`time_reading`] does, and its count
+/// of either unit as [`milliseconds_holds`] states.
+pub(crate) fn time_holds(value: &[u8])
+{
+    assert_eq!(value::time_ms(value), time_reading(value), "a time misread");
+    for (suffix, unit_ms) in [(&b"ms"[..], 1), (&b"s"[..], 1000)]
+    {
+        if let Some(count) = value.strip_suffix(suffix).and_then(value::decimal)
+        {
+            milliseconds_holds(count, unit_ms);
+        }
+    }
+}
+
+/// The words of `value`: its runs of bytes between spaces and tabs.
+fn words(value: &str) -> impl Iterator<Item = &[u8]>
+{
+    value
+        .as_bytes()
+        .split(|&b| b == b' ' || b == b'\t')
+        .filter(|word| !word.is_empty())
+}
+
+/// [`value::tokens`] walks `value` to the words [`words`] reads, in order.
+pub(crate) fn tokens_holds(value: &str)
+{
+    assert!(
+        value::tokens(value).map(str::as_bytes).eq(words(value)),
+        "a value's words misread"
+    );
+}
+
+/// How the word `token` of a list reads after the word `last`: of the name
+/// form, else a [`ListFault::Form`]; above `last`, else a
+/// [`ListFault::Order`].
+fn name_step_reading(last: Option<&[u8]>, token: &[u8]) -> Result<(), ListFault>
+{
+    if !objsig::app::ident::is_entry_name(token)
+    {
+        return Err(ListFault::Form);
+    }
+    match last
+    {
+        Some(last) if token <= last => Err(ListFault::Order),
+        Some(_) | None => Ok(()),
+    }
+}
+
+/// [`value::name_step`] judges `token` after `last` as
+/// [`name_step_reading`] does.
+pub(crate) fn name_step_holds(last: Option<&str>, token: &str)
+{
+    assert_eq!(
+        value::name_step(last, token),
+        name_step_reading(last.map(str::as_bytes), token.as_bytes()),
+        "a list's word misjudged"
+    );
+}
+
+/// How the list `value` reads: one or more words, each judged by
+/// [`name_step_reading`] after the word before it; the first fault in word
+/// order.
+pub(crate) fn names_reading(value: &str) -> Result<(), ListFault>
+{
+    let before = core::iter::once(None).chain(words(value).map(Some));
+    for (word, previous) in words(value).zip(before)
+    {
+        name_step_reading(previous, word)?;
+    }
+    if words(value).next().is_none()
+    {
+        return Err(ListFault::Form);
+    }
+    Ok(())
+}
+
+/// [`value::names`] reads `value` as [`names_reading`] does, and each word
+/// after the one before it as [`name_step_holds`] states.
+pub(crate) fn names_holds(value: &str)
+{
+    assert_eq!(value::names(value), names_reading(value), "a list misread");
+    let before = core::iter::once(None).chain(value::tokens(value).map(Some));
+    for (token, last) in value::tokens(value).zip(before)
+    {
+        name_step_holds(last, token);
+        if value::name_step(last, token).is_err()
+        {
+            break;
+        }
+    }
+}
+
+/// The leader four words name: exactly `program <path>`, the path an
+/// install path of at most `CREATE_NAME_MAX` bytes, or `app <identifier>
+/// <entry>`.
+fn leader_of_reading(words: [Option<&str>; 4]) -> Option<Leader<'_>>
+{
+    let [first, second, third, fourth] = words;
+    if fourth.is_some()
+    {
+        return None;
+    }
+    match (first?, second?, third)
+    {
+        ("program", path, None)
+            if path.len() <= ipc::procmgr_labels::CREATE_NAME_MAX
+                && objsig::name_is_install_path(path.as_bytes()) =>
+        {
+            Some(Leader::Program(path))
+        }
+        ("app", identifier, Some(entry))
+            if objsig::app::ident::is_identifier(identifier.as_bytes())
+                && objsig::app::ident::is_entry_name(entry.as_bytes()) =>
+        {
+            Some(Leader::App { identifier, entry })
+        }
+        _ => None,
+    }
+}
+
+/// [`profile::leader_of`] reads `words` as [`leader_of_reading`] does.
+pub(crate) fn leader_of_holds(words: [Option<&str>; 4])
+{
+    assert_eq!(
+        profile::leader_of(words),
+        leader_of_reading(words),
+        "a leader misread"
+    );
+}
+
+/// The leader `value` names: its first four words read by
+/// [`leader_of_reading`].
+pub(crate) fn leader_reading(value: &str) -> Option<Leader<'_>>
+{
+    // Each word as text of `value`, by its offset: the words split at ASCII
+    // bytes, so each lies on character boundaries.
+    let mut start = 0usize;
+    let mut all = value
+        .as_bytes()
+        .split(|&b| b == b' ' || b == b'\t')
+        .map(|word| {
+            let at = start;
+            start = start.saturating_add(word.len()).saturating_add(1);
+            value
+                .get(at..at.saturating_add(word.len()))
+                .unwrap_or_default()
+        })
+        .filter(|word| !word.is_empty());
+    let mut next = || all.next();
+    leader_of_reading([next(), next(), next(), next()])
+}
+
+/// [`profile::leader`] reads `value` as [`leader_reading`] does, and its
+/// four words as [`leader_of_holds`] states.
+pub(crate) fn leader_holds(value: &str)
+{
+    assert_eq!(
+        profile::leader(value),
+        leader_reading(value),
+        "a leader misread"
+    );
+    let mut all = value::tokens(value);
+    leader_of_holds([all.next(), all.next(), all.next(), all.next()]);
+}
+
+/// `bytes` as text by the formats document's alphabet: at most [`FILE_MAX`] bytes,
+/// each a tab, LF, CR or printable ASCII; the first other byte refused at its
+/// line.
+fn text_reading(bytes: &[u8]) -> Result<&str, Error>
+{
+    if usize::try_from(FILE_MAX).is_ok_and(|max| bytes.len() > max)
+    {
+        return Err(Error {
+            line: 0,
+            kind: ErrorKind::TooLong,
+        });
+    }
+    let printable = |b: &u8| (b' '..=b'~').contains(b) || matches!(b, b'\t' | b'\n' | b'\r');
+    if let Some(at) = bytes.iter().position(|b| !printable(b))
+    {
+        let before = bytes.get(..at).unwrap_or_default();
+        // The pieces between line feeds: one more than the feeds before.
+        let line = before.split(|&b| b == b'\n').count();
+        return Err(Error {
+            line,
+            kind: ErrorKind::NotAscii,
+        });
+    }
+    core::str::from_utf8(bytes).map_err(|_| Error {
+        line: 0,
+        kind: ErrorKind::NotAscii,
+    })
+}
+
+/// The index in [`Fields::lines`] of the profile key `key`, in the
+/// README's order of the keys.
+fn profile_key(key: &str) -> Option<usize>
+{
+    Some(match key
+    {
+        "leader" => 0,
+        "preset" => 1,
+        "start" => 2,
+        "requires" => 3,
+        "memory_max" => 4,
+        "services_share" => 5,
+        "restart_limit" => 6,
+        "restart_backoff" => 7,
+        "hangup_grace" => 8,
+        "private_image" => 9,
+        _ => return None,
+    })
+}
+
+/// What the profile line `entry` does to `fields` by the formats document's § Image
+/// profiles, the profile being `name`: the refusal of `owner`, of a key
+/// the format lacks, of a key `fields` holds a line for, and of a value its
+/// key does not take, in that order, at the line; or the field the value
+/// sets.
+pub(crate) fn profile_step_reading<'a>(
+    fields: &mut Fields<'a>,
+    name: &str,
+    entry: Entry<'a>,
+) -> Result<(), Error>
+{
+    let fail = |kind| {
+        Err(Error {
+            line: entry.line,
+            kind,
+        })
+    };
+    if entry.key == "owner"
+    {
+        return fail(ErrorKind::OwnerField);
+    }
+    let Some(index) = profile_key(entry.key)
+    else
+    {
+        return fail(ErrorKind::UnknownKey);
+    };
+    if fields.lines.get(index).is_none_or(|&line| line != 0)
+    {
+        return fail(ErrorKind::Repeated);
+    }
+    profile_value_reading(fields, name, entry.key, entry.value).map_err(|kind| Error {
+        line: entry.line,
+        kind,
+    })?;
+    if let Some(line) = fields.lines.get_mut(index)
+    {
+        *line = entry.line;
+    }
+    Ok(())
+}
+
+/// The field the value `value` of the profile key `key` sets in
+/// `fields`, the profile being `name`, or the refusal of a value outside
+/// the key's form.
+fn profile_value_reading<'a>(
+    fields: &mut Fields<'a>,
+    name: &str,
+    key: &str,
+    value: &'a str,
+) -> Result<(), ErrorKind>
+{
+    let memory = |value: &[u8]| -> Option<Option<u64>> {
+        if value == b"none"
+        {
+            Some(None)
+        }
+        else
+        {
+            size_reading(value).map(Some)
+        }
+    };
+    let yes_no = |value: &str| match value
+    {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    };
+    match key
+    {
+        "leader" => match leader_reading(value)
+        {
+            Some(leader) => fields.leader = Some(leader),
+            None => return Err(ErrorKind::Value("leader")),
+        },
+        "preset" => match value
+        {
+            "interactive" => fields.preset = Preset::Interactive,
+            "server" => fields.preset = Preset::Server,
+            _ => return Err(ErrorKind::Value("preset")),
+        },
+        "start" => match value
+        {
+            "open" => fields.start = Start::Open,
+            "boot" => fields.start = Start::Boot,
+            _ => return Err(ErrorKind::Value("start")),
+        },
+        "requires" => match names_reading(value)
+        {
+            Err(ListFault::Form) => return Err(ErrorKind::Value("requires")),
+            Err(ListFault::Order) => return Err(ErrorKind::Order),
+            Ok(()) if words(value).any(|word| word == name.as_bytes()) =>
+            {
+                return Err(ErrorKind::SelfRequires);
+            }
+            Ok(()) => fields.requires = value,
+        },
+        "memory_max" => match memory(value.as_bytes())
+        {
+            Some(max) => fields.memory_max = max,
+            None => return Err(ErrorKind::Value("memory_max")),
+        },
+        "services_share" => match memory(value.as_bytes())
+        {
+            Some(share) => fields.services_share = share,
+            None => return Err(ErrorKind::Value("services_share")),
+        },
+        "restart_limit" => match decimal_reading(value.as_bytes())
+        {
+            Some(limit @ 1..) if limit <= u64::from(RESTART_LIMIT_MAX) =>
+            {
+                fields.restart_limit = u32::try_from(limit).ok();
+            }
+            _ => return Err(ErrorKind::Value("restart_limit")),
+        },
+        "restart_backoff" => match time_reading(value.as_bytes())
+        {
+            Some(ms @ 1..) => fields.restart_backoff_ms = Some(ms),
+            _ => return Err(ErrorKind::Value("restart_backoff")),
+        },
+        "hangup_grace" => match time_reading(value.as_bytes())
+        {
+            Some(ms) => fields.hangup_grace_ms = ms,
+            None => return Err(ErrorKind::Value("hangup_grace")),
+        },
+        _ => match yes_no(value)
+        {
+            Some(private) => fields.private_image = private,
+            None => return Err(ErrorKind::Value("private_image")),
+        },
+    }
+    Ok(())
+}
+
+/// [`profile::step`] takes `entry` into `fields` as
+/// [`profile_step_reading`] does: the same refusal, or the same fields
+/// after it.
+pub(crate) fn profile_step_holds<'a>(fields: &Fields<'a>, name: &str, entry: Entry<'a>)
+{
+    let mut got = *fields;
+    let mut read = *fields;
+    let taken = profile::step(&mut got, name, entry);
+    assert_eq!(
+        taken,
+        profile_step_reading(&mut read, name, entry),
+        "a profile line misread"
+    );
+    if taken.is_ok()
+    {
+        assert!(same_fields(&got, &read), "a profile line set another field");
+    }
+}
+
+/// Whether `a` and `b` hold the same fields. Compared field by field, so
+/// the line array is compared as a walk of its lines and not as one
+/// comparison of its bytes, which a proof unwinds byte by byte; the
+/// destructuring names every field, so a field added to [`Fields`] must be
+/// compared here.
+fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
+{
+    let Fields {
+        lines,
+        leader,
+        preset,
+        start,
+        requires,
+        memory_max,
+        services_share,
+        restart_limit,
+        restart_backoff_ms,
+        hangup_grace_ms,
+        private_image,
+    } = *a;
+    lines.iter().eq(b.lines.iter())
+        && leader == b.leader
+        && preset == b.preset
+        && start == b.start
+        && requires == b.requires
+        && memory_max == b.memory_max
+        && services_share == b.services_share
+        && restart_limit == b.restart_limit
+        && restart_backoff_ms == b.restart_backoff_ms
+        && hangup_grace_ms == b.hangup_grace_ms
+        && private_image == b.private_image
+}
+
+/// The profile `fields` state by the formats document's rules that span keys, in its
+/// order: a leader (else line 0); a restart limit and a backoff both or
+/// neither (else the line of the one set); a server started at boot (else the
+/// later of the `preset` and `start` lines); a restart only on a server
+/// (else the earlier restart line); a services share below a finite max (else
+/// the later memory line).
+pub(crate) fn profile_finish_reading<'a>(
+    name: &'a str,
+    fields: &Fields<'a>,
+) -> Result<Profile<'a>, Error>
+{
+    let line = |index: usize| fields.lines.get(index).copied().unwrap_or(0);
+    let fail = |line: usize, kind| Err(Error { line, kind });
+    let Some(leader) = fields.leader
+    else
+    {
+        return fail(0, ErrorKind::MissingLeader);
+    };
+    let restart = match (fields.restart_limit, fields.restart_backoff_ms)
+    {
+        (None, None) => None,
+        (Some(limit), Some(backoff_ms)) => Some(Restart { limit, backoff_ms }),
+        (Some(_), None) => return fail(line(6), ErrorKind::RestartUnbounded),
+        (None, Some(_)) => return fail(line(7), ErrorKind::RestartUnbounded),
+    };
+    let server = matches!(fields.preset, Preset::Server);
+    if server && !matches!(fields.start, Start::Boot)
+    {
+        return fail(line(1).max(line(2)), ErrorKind::ServerNotAtBoot);
+    }
+    if !server && restart.is_some()
+    {
+        return fail(line(6).min(line(7)), ErrorKind::RestartNotServer);
+    }
+    if let (Some(max), Some(share)) = (fields.memory_max, fields.services_share)
+        && max <= share
+    {
+        return fail(line(4).max(line(5)), ErrorKind::ShareNotBelowMax);
+    }
+    Ok(Profile {
+        name,
+        leader,
+        preset: fields.preset,
+        start: fields.start,
+        requires: fields.requires,
+        memory_max: fields.memory_max,
+        services_share: fields.services_share,
+        restart,
+        hangup_grace_ms: fields.hangup_grace_ms,
+        private_image: fields.private_image,
+    })
+}
+
+/// [`profile::finish`] judges `fields` as [`profile_finish_reading`]
+/// does.
+pub(crate) fn profile_finish_holds<'a>(name: &'a str, fields: &Fields<'a>)
+{
+    assert_eq!(
+        profile::finish(name, fields),
+        profile_finish_reading(name, fields),
+        "a profile judged against its rules"
+    );
+}
+
+/// The profile `name` the file `bytes` states, by the formats document: the name of
+/// the name form, the text of the alphabet, each line read in order, then
+/// the rules that span keys.
+fn profile_reading<'a>(name: &'a [u8], bytes: &'a [u8]) -> Result<Profile<'a>, Error>
+{
+    let refused = Error {
+        line: 0,
+        kind: ErrorKind::Name,
+    };
+    if !objsig::app::ident::is_entry_name(name)
+    {
+        return Err(refused);
+    }
+    let name = core::str::from_utf8(name).map_err(|_| refused)?;
+    let text = text_reading(bytes)?;
+    let mut fields = Fields::default();
+    for entry in svc_grammar::entries(text)
+    {
+        let entry = entry.map_err(|MissingEquals(line)| Error {
+            line,
+            kind: ErrorKind::NoSeparator,
+        })?;
+        profile_step_reading(&mut fields, name, entry)?;
+    }
+    profile_finish_reading(name, &fields)
+}
+
+/// [`profile::decode`] reads the profile `name` from `bytes` as
+/// [`profile_reading`] does; each of its lines is taken as
+/// [`profile_step_holds`] states, and its end judged as
+/// [`profile_finish_holds`] states, the checks the Kani proofs make of
+/// every short line and every state. A taken profile keeps every rule: no
+/// line sets `owner`; its restart, on a server, has a limit and a backoff in
+/// their bounds; a server starts at boot; a services share lies below a
+/// finite max; its `requires` ascends and never names it. Returns the taken
+/// profile.
+pub(crate) fn profile_holds<'a>(name: &'a [u8], bytes: &'a [u8]) -> Option<Profile<'a>>
+{
+    let got = profile::decode(name, bytes);
+    assert_eq!(got, profile_reading(name, bytes), "a profile misread");
+    let (Ok(name), Ok(text)) = (core::str::from_utf8(name), core::str::from_utf8(bytes))
+    else
+    {
+        return got.ok();
+    };
+    let mut fields = Fields::default();
+    for entry in svc_grammar::entries(text)
+    {
+        let Ok(entry) = entry
+        else
+        {
+            break;
+        };
+        profile_step_holds(&fields, name, entry);
+        if profile::step(&mut fields, name, entry).is_err()
+        {
+            break;
+        }
+    }
+    profile_finish_holds(name, &fields);
+    let profile = got.ok()?;
+    assert!(
+        svc_grammar::entries(text).all(|entry| entry.is_ok_and(|entry| entry.key != "owner")),
+        "a profile with an owner taken"
+    );
+    if let Some(restart) = profile.restart
+    {
+        assert!(
+            profile.preset == Preset::Server
+                && (1..=RESTART_LIMIT_MAX).contains(&restart.limit)
+                && (1..=TIME_MAX_MS).contains(&restart.backoff_ms),
+            "a restart out of its bounds taken"
+        );
+    }
+    assert!(
+        profile.preset != Preset::Server || profile.start == Start::Boot,
+        "a server not started at boot taken"
+    );
+    if let (Some(max), Some(share)) = (profile.memory_max, profile.services_share)
+    {
+        assert!(share < max, "a services share not below its max taken");
+    }
+    assert!(
+        profile.hangup_grace_ms <= TIME_MAX_MS,
+        "a grace past the bound taken"
+    );
+    let before = core::iter::once(None).chain(profile.requires().map(Some));
+    for (required, previous) in profile.requires().zip(before)
+    {
+        assert!(
+            required != profile.name && previous.is_none_or(|previous| previous < required),
+            "a requires list out of its rules taken"
+        );
+    }
+    Some(profile)
+}
+
+/// The line `key = value` of image policy by the formats document's § Image policy:
+/// `interface.<id>` with a list of names, `rank.<profile>` with a decimal
+/// below 2^32, `shutdown_grace_max` with a time; the name after a prefix of
+/// the name form.
+pub(crate) fn policy_line_reading<'a>(key: &'a str, value: &'a str) -> Result<Line<'a>, ErrorKind>
+{
+    let named = |name: &str| {
+        if objsig::app::ident::is_entry_name(name.as_bytes())
+        {
+            Ok(())
+        }
+        else
+        {
+            Err(ErrorKind::KeyName)
+        }
+    };
+    if let Some(id) = key.strip_prefix("interface.")
+    {
+        named(id)?;
+        return match names_reading(value)
+        {
+            Ok(()) => Ok(Line::Interface {
+                id,
+                profiles: value,
+            }),
+            Err(ListFault::Form) => Err(ErrorKind::Value("interface")),
+            Err(ListFault::Order) => Err(ErrorKind::Order),
+        };
+    }
+    if let Some(profile) = key.strip_prefix("rank.")
+    {
+        named(profile)?;
+        let rank = decimal_reading(value.as_bytes()).and_then(|rank| u32::try_from(rank).ok());
+        return rank
+            .map(|rank| Line::Rank { profile, rank })
+            .ok_or(ErrorKind::Value("rank"));
+    }
+    match key
+    {
+        "shutdown_grace_max" => time_reading(value.as_bytes())
+            .map(Line::ShutdownGraceMax)
+            .ok_or(ErrorKind::Value("shutdown_grace_max")),
+        _ => Err(ErrorKind::UnknownKey),
+    }
+}
+
+/// [`policy::line`] reads `key = value` as [`policy_line_reading`] does.
+pub(crate) fn policy_line_holds(key: &str, value: &str)
+{
+    assert_eq!(
+        policy::line(key, value),
+        policy_line_reading(key, value),
+        "a policy line misread"
+    );
+}
+
+/// What the policy line `entry` does to `seen`: [`policy_line_reading`]'s
+/// refusal; for an interface or a rank, the refusal of a name not above the
+/// last of its prefix, else that name made the last; for the clamp, the
+/// refusal of a second, else the clamp kept.
+pub(crate) fn policy_step_reading<'a>(seen: &mut Seen<'a>, entry: Entry<'a>) -> Result<(), Error>
+{
+    let fail = |kind| Error {
+        line: entry.line,
+        kind,
+    };
+    let above = |last: Option<&str>, name: &str| last.is_none_or(|last| name > last);
+    match policy_line_reading(entry.key, entry.value).map_err(fail)?
+    {
+        Line::Interface { id, .. } if above(seen.interface, id) => seen.interface = Some(id),
+        Line::Rank { profile, .. } if above(seen.rank, profile) => seen.rank = Some(profile),
+        Line::Interface { .. } | Line::Rank { .. } => return Err(fail(ErrorKind::Order)),
+        Line::ShutdownGraceMax(_) if seen.shutdown_grace_max_ms.is_some() =>
+        {
+            return Err(fail(ErrorKind::Repeated));
+        }
+        Line::ShutdownGraceMax(ms) => seen.shutdown_grace_max_ms = Some(ms),
+    }
+    Ok(())
+}
+
+/// [`policy::step`] takes `entry` into `seen` as
+/// [`policy_step_reading`] does: the same refusal, or the same state after
+/// it.
+pub(crate) fn policy_step_holds<'a>(seen: &Seen<'a>, entry: Entry<'a>)
+{
+    let mut got = *seen;
+    let mut read = *seen;
+    let taken = policy::step(&mut got, entry);
+    assert_eq!(
+        taken,
+        policy_step_reading(&mut read, entry),
+        "a policy line misread"
+    );
+    if taken.is_ok()
+    {
+        assert_eq!(got, read, "a policy line kept another state");
+    }
+}
+
+/// The lines of image policy `text` states, each read by
+/// [`policy_line_reading`], the text taken.
+fn policy_lines(text: &str) -> impl Iterator<Item = Line<'_>>
+{
+    svc_grammar::entries(text)
+        .filter_map(Result::ok)
+        .filter_map(|entry| policy_line_reading(entry.key, entry.value).ok())
+}
+
+/// The clamp image policy `bytes` states, by the formats document: the text of the
+/// alphabet, then each line read in order; the ceiling when no line sets it.
+fn policy_reading(bytes: &[u8]) -> Result<u64, Error>
+{
+    let text = text_reading(bytes)?;
+    let mut seen = Seen::default();
+    for entry in svc_grammar::entries(text)
+    {
+        let entry = entry.map_err(|MissingEquals(line)| Error {
+            line,
+            kind: ErrorKind::NoSeparator,
+        })?;
+        policy_step_reading(&mut seen, entry)?;
+    }
+    Ok(seen
+        .shutdown_grace_max_ms
+        .unwrap_or(ipc::sessiond_labels::SHUTDOWN_GRACE_CEILING_MS))
+}
+
+/// The interfaces and ranks a policy's answers are checked over: the first
+/// of each, so a check grows with the input, not with its square.
+const ANSWERS_CHECKED: usize = 16;
+
+/// [`policy::decode`] takes image policy `bytes` as [`policy_reading`]
+/// does, each of its lines as [`policy_line_holds`] and
+/// [`policy_step_holds`] state; and a taken policy answers as its lines
+/// state: its interfaces, in order, with their lists; an interface opens a
+/// profile exactly when the interface's line lists it; a profile's rank is
+/// its line's, or 0. Returns the taken policy.
+pub(crate) fn policy_holds(bytes: &[u8]) -> Option<Policy<'_>>
+{
+    let got = policy::decode(bytes);
+    assert_eq!(
+        got.map(|policy| policy.shutdown_grace_max_ms),
+        policy_reading(bytes),
+        "a policy misread"
+    );
+    let text = core::str::from_utf8(bytes).ok()?;
+    let mut seen = Seen::default();
+    for entry in svc_grammar::entries(text)
+    {
+        let Ok(entry) = entry
+        else
+        {
+            break;
+        };
+        policy_line_holds(entry.key, entry.value);
+        policy_step_holds(&seen, entry);
+        if policy::step(&mut seen, entry).is_err()
+        {
+            break;
+        }
+    }
+    let policy = got.ok()?;
+    let interfaces = || {
+        policy_lines(text).filter_map(|line| match line
+        {
+            Line::Interface { id, profiles } => Some((id, profiles)),
+            Line::Rank { .. } | Line::ShutdownGraceMax(_) => None,
+        })
+    };
+    let mut answered = policy.interfaces();
+    for (id, profiles) in interfaces()
+    {
+        let next = answered.next();
+        assert!(
+            next.is_some_and(|(got_id, got_profiles)| got_id == id
+                && got_profiles.map(str::as_bytes).eq(words(profiles))),
+            "an interface answered with another list"
+        );
+    }
+    assert!(
+        answered.next().is_none(),
+        "an interface no line binds answered"
+    );
+    let listed = || {
+        interfaces()
+            .flat_map(|(_, profiles)| words(profiles))
+            .filter_map(|word| core::str::from_utf8(word).ok())
+    };
+    for (id, profiles) in interfaces().take(ANSWERS_CHECKED)
+    {
+        for profile in listed().take(ANSWERS_CHECKED)
+        {
+            assert_eq!(
+                policy.binds(id, profile),
+                words(profiles).any(|listed| listed == profile.as_bytes()),
+                "an interface opens a profile its line does not list"
+            );
+        }
+    }
+    let ranked = |profile: &str| {
+        policy_lines(text)
+            .find_map(|line| match line
+            {
+                Line::Rank {
+                    profile: ranked,
+                    rank,
+                } if ranked == profile => Some(rank),
+                Line::Interface { .. } | Line::Rank { .. } | Line::ShutdownGraceMax(_) => None,
+            })
+            .unwrap_or(0)
+    };
+    let rank_lines = policy_lines(text).filter_map(|line| match line
+    {
+        Line::Rank { profile, .. } => Some(profile),
+        Line::Interface { .. } | Line::ShutdownGraceMax(_) => None,
+    });
+    for profile in listed().chain(rank_lines).take(ANSWERS_CHECKED)
+    {
+        assert_eq!(policy.rank(profile), ranked(profile), "a rank misread");
+    }
+    Some(policy)
+}
+
+/// [`policy::check_profile`] refuses `profile` exactly when it starts at
+/// boot and a line of image policy `policy_bytes` (decoded as `policy`)
+/// lets an interface open it.
+fn check_profile_holds(profile: &Profile<'_>, policy: &Policy<'_>, policy_bytes: &[u8])
+{
+    let Ok(text) = core::str::from_utf8(policy_bytes)
+    else
+    {
+        return;
+    };
+    let bound = policy_lines(text).any(|line| match line
+    {
+        Line::Interface { profiles, .. } =>
+        {
+            words(profiles).any(|listed| listed == profile.name.as_bytes())
+        }
+        Line::Rank { .. } | Line::ShutdownGraceMax(_) => false,
+    });
+    let refused = profile.start == Start::Boot && bound;
+    assert_eq!(
+        policy::check_profile(profile, policy),
+        if refused
+        {
+            Err(Conflict::BootProfileBound)
+        }
+        else
+        {
+            Ok(())
+        },
+        "a boot profile judged against its binding"
+    );
+}
+
+/// [`policy::shutdown_grace_ms`] gives the least of the profile's
+/// `hangup_grace`, the policy's `shutdown_grace_max` and the ceiling.
+fn shutdown_grace_holds(profile: &Profile<'_>, policy: &Policy<'_>)
+{
+    let terms = [
+        profile.hangup_grace_ms,
+        policy.shutdown_grace_max_ms,
+        ipc::sessiond_labels::SHUTDOWN_GRACE_CEILING_MS,
+    ];
+    let grace = policy::shutdown_grace_ms(profile, policy);
+    assert!(
+        terms.iter().all(|&term| grace <= term) && terms.contains(&grace),
+        "a shutdown grace not the least of its terms"
+    );
+}
+
+#[cfg(test)]
+mod tests
+{
+    use std::path::Path;
+
+    use super::*;
+
+    /// The checked-in fuzz inputs of the kinds given (`seeds`, `regressions`).
+    fn fuzz_inputs(kinds: &[&str]) -> Vec<Vec<u8>>
+    {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/sessiond-config");
+        let mut inputs = Vec::new();
+        for kind in kinds
+        {
+            let Ok(dir) = std::fs::read_dir(root.join(kind))
+            else
+            {
+                continue;
+            };
+            for entry in dir
+            {
+                inputs.push(std::fs::read(entry.unwrap().path()).unwrap());
+            }
+        }
+        inputs
+    }
+
+    #[test]
+    fn every_checked_in_fuzz_input_holds_the_decoders_contract()
+    {
+        let inputs = fuzz_inputs(&["seeds", "regressions"]);
+        assert!(!inputs.is_empty(), "no checked-in fuzz input found");
+        for bytes in &inputs
+        {
+            sessiond_config_holds(bytes);
+        }
+    }
+
+    /// The profile and the policy `input` holds, each when taken.
+    fn taken(input: &[u8]) -> (Option<Profile<'_>>, Option<Policy<'_>>)
+    {
+        let (selector, rest) = input.split_first().unwrap();
+        let name = NAMES[usize::from(*selector) % NAMES.len()];
+        let (profile, policy) = match rest.iter().position(|&b| b == 0)
+        {
+            Some(nul) => (&rest[..nul], &rest[nul + 1..]),
+            None => (rest, rest),
+        };
+        (
+            profile::decode(name.as_bytes(), profile).ok(),
+            policy::decode(policy).ok(),
+        )
+    }
+
+    // Defect caught: seeds that no longer reach a taken profile of each
+    // preset, a restarting server, a policy that binds and ranks, or a boot
+    // profile judged against a policy, so the fuzz target starts from
+    // refusals alone.
+    #[test]
+    fn the_seeds_reach_each_preset_a_restart_and_a_binding_policy()
+    {
+        let seeds = fuzz_inputs(&["seeds"]);
+        let pairs: Vec<_> = seeds.iter().map(|seed| taken(seed)).collect();
+        let profiles = || pairs.iter().filter_map(|(profile, _)| profile.as_ref());
+        assert!(profiles().any(|p| p.preset == Preset::Interactive && p.start == Start::Open));
+        assert!(profiles().any(|p| p.restart.is_some()));
+        assert!(profiles().any(|p| matches!(p.leader, Leader::App { .. })));
+        assert!(profiles().any(|p| p.requires().count() > 0 && p.memory_max.is_some()));
+        assert!(pairs.iter().any(|(_, policy)| policy.is_some_and(|policy| {
+            policy.interfaces().count() > 1 && policy.rank("console") > 0
+        })));
+        assert!(pairs.iter().any(|(profile, policy)| {
+            profile.is_some_and(|p| p.start == Start::Boot)
+                && policy.is_some_and(|policy| policy.interfaces().count() > 0)
+        }));
+    }
+}

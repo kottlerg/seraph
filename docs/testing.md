@@ -139,8 +139,9 @@ images and the layer rules above are unchanged.
   by usertest on the test apps (#2141, #2144). A refusal no boot can reach is a host test, and the
   PR that adds it says so ([coding-standards.md](coding-standards.md#d-testing-invariants) § D).
 - **Parsers.** The image inputs the model stages, the services layer's profiles and image policy and
-  the test profile, are decoded by sessiond's image-profile and image-policy decoders in
-  `svc-grammar`, which fall under the parser rule (§ Fuzzing) (#2135). The test profile's shutdown
+  the test profile, are decoded by sessiond's image-profile and image-policy decoders,
+  `services/sessiond/config`, which meet the parser rule (§ Fuzzing) with the `sessiond-config`
+  fuzz target. The test profile's shutdown
   field (§ Test-image exception below) is a field of the image-profile grammar, covered by that
   decoder's property, seeds, replay test, fuzz target and proof harnesses. The model adds no parser
   of its own.

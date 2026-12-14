@@ -38,6 +38,7 @@ parser, which keeps its own error type over this one.
 | [`services/svcmgr/svc-defs`](../../services/svcmgr/README.md) | The `.svc` service definitions and the device class files (`/system/config/devmgr/classes/<class>.class`) |
 | [`services/devmgr/firmware`](../../services/devmgr/README.md) | The platform description tables (`firmware::platform::parse_table`) |
 | [`shared/boot-policy`](../boot-policy/README.md) | The boot-time policy, `/system/config/boot/policy.conf` (`boot_policy::parse`) |
+| [`services/sessiond/config`](../../services/sessiond/README.md) | The image profiles (`/system/config/profiles/<name>.profile`) and image policy (`/system/config/sessiond/policy.conf`) (`sessiond_config::profile::decode`, `policy::decode`) |
 
 ---
 

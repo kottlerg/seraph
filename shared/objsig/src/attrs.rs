@@ -39,7 +39,7 @@ pub struct Attributes<'a>
     /// The SHA-512 of the body.
     pub body_hash: [u8; HASH_LEN],
     /// The slot name (`kernel`, `init`, or `trust-request` for an enrolment
-    /// record) or install path, compared byte for byte
+    /// record), install path, or app identifier, compared byte for byte
     /// ([`crate::name_is_canonical`]).
     pub name: &'a [u8],
 }

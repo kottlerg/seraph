@@ -12,12 +12,13 @@
 pub const NAME_MAX: usize = 256;
 
 /// Whether `name` is in the canonical form: 1 to [`NAME_MAX`] bytes of
-/// UTF-8, and either a slot name (`kernel`, `init`, `trust-request`) or
-/// an install path,
-/// `/` followed by one or more components separated by single `/`.
-/// A component is nonempty, holds no `/` and no NUL, and is neither `.`
-/// nor `..`. So an install path has no empty component, no trailing `/`
-/// and nothing to resolve. Names compare byte for byte: a spelling in
+/// UTF-8, and a slot name (`kernel`, `init`, `trust-request`), an install
+/// path, or an app's identifier ([`crate::app::ident::is_identifier`], the
+/// name an app's seal is signed under). An install path is `/` followed by
+/// one or more components separated by single `/`. A component is
+/// nonempty, holds no `/` and no NUL, and is neither `.` nor `..`. So an
+/// install path has no empty component, no trailing `/` and nothing to
+/// resolve; an identifier holds no `/`, so no name is both. Names compare byte for byte: a spelling in
 /// another letter case, which a case-insensitive filesystem resolves to the
 /// same file, is another name.
 #[must_use]
@@ -31,6 +32,7 @@ pub fn name_is_canonical(name: &[u8]) -> bool
         || name == b"init"
         || name == crate::enrol::REQUEST_NAME
         || name_is_install_path(name)
+        || crate::app::ident::is_identifier(name)
 }
 
 /// Whether `name` is an install path in the canonical form
@@ -85,10 +87,11 @@ mod tests
             b"/programs/a.b",
             b"/system/tests/programs/..x",
             "/programs/\u{e9}t\u{e9}".as_bytes(),
+            b"org.example.app",
         ]
         {
             assert!(name_is_canonical(name), "{name:?}");
-            let slot = name == b"kernel" || name == b"init" || name == b"trust-request";
+            let slot = !name.starts_with(b"/");
             assert_eq!(name_is_install_path(name), !slot, "{name:?}");
         }
         let mut longest = [b'x'; NAME_MAX];
@@ -116,7 +119,8 @@ mod tests
 
     /// One component that is not a slot name is no name at all: the
     /// bundle's entry names of the earlier format, the trust store's
-    /// reserved module name among them.
+    /// reserved module name among them. Nor is a name of dots outside the
+    /// identifier form.
     #[test]
     fn a_bare_component_other_than_a_slot_name_is_not_canonical()
     {
@@ -126,6 +130,10 @@ mod tests
             b"Kernel",
             b"init2",
             b"trust-requests",
+            b"org",
+            b"Org.example",
+            b"org..example",
+            b"org.example.",
         ]
         {
             assert!(!name_is_canonical(name), "{name:?}");

@@ -431,6 +431,7 @@ dependencies = [
  "logd-codec",
  "namespace-protocol",
  "objsig",
+ "sessiond-config",
  "sessiond-owners",
  "storage-statement",
  "svcmgr-defs",
@@ -1124,10 +1125,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sessiond-config"
+version = "0.1.6"
+dependencies = [
+ "app-manifest",
+ "ipc",
+ "objsig",
+ "svc-grammar",
+]
+
+[[package]]
 name = "sessiond-owners"
 version = "0.1.6"
 dependencies = [
  "crypto",
+ "objsig",
 ]
 
 [[package]]

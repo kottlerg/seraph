@@ -29,6 +29,7 @@ bin = [
     { name = "planted-magic", path = "src/bin/planted-magic.rs", test = false },
     { name = "planted-nested", path = "src/bin/planted-nested.rs", test = false },
     { name = "pstore", path = "src/bin/pstore.rs", test = false },
+    { name = "sessiond-config", path = "src/bin/sessiond-config.rs", test = false },
     { name = "sessiond-owners", path = "src/bin/sessiond-owners.rs", test = false },
     { name = "storage-statement", path = "src/bin/storage-statement.rs", test = false },
     { name = "svcmgr-defs", path = "src/bin/svcmgr-defs.rs", test = false },
@@ -58,6 +59,7 @@ ipc = { path = "../../../shared/ipc" }
 logd-codec = { path = "../../../services/logd/codec" }
 namespace-protocol = { path = "../../../shared/namespace-protocol" }
 objsig = { path = "../../../shared/objsig" }
+sessiond-config = { path = "../../../services/sessiond/config" }
 sessiond-owners = { path = "../../../services/sessiond/owners" }
 storage-statement = { path = "../../../shared/storage-statement" }
 svcmgr-defs = { path = "../../../services/svcmgr/svc-defs" }

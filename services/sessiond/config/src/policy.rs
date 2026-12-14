@@ -1,0 +1,538 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/sessiond/config/src/policy.rs
+
+//! The decoder of image policy, `/system/config/sessiond/policy.conf`: which
+//! profiles each interface may open, each profile's rank, and the clamp on
+//! the shutdown grace (docs/session-supervision.md § Profiles).
+//!
+//! [`decode`] walks the file's lines with [`step`] over a [`Seen`]
+//! record. The lines of one prefix (`interface.<id>`, `rank.<profile>`)
+//! are strictly ascending by the name the key carries, so none repeats and
+//! the step keeps only the last name of each. A decoded [`Policy`] keeps the
+//! validated text and walks it again for each binding and rank it is asked
+//! for. The keys, their values and defaults, and the refusals, are the
+//! formats document's § Image policy (services/sessiond/docs/configuration.md).
+
+use svc_grammar::{Entry, MissingEquals};
+
+use crate::profile::{Profile, Start};
+use crate::value::{self, ListFault, tokens};
+use crate::{Error, ErrorKind, at};
+
+/// The prefix of the key that binds an interface to the profiles it may
+/// open: `interface.<id> = <profile> ...`.
+pub const INTERFACE_PREFIX: &str = "interface.";
+
+/// The prefix of the key that ranks a profile: `rank.<profile> = <r>`.
+pub const RANK_PREFIX: &str = "rank.";
+
+/// The key of the clamp on every profile's shutdown grace.
+pub const SHUTDOWN_GRACE_MAX_KEY: &str = "shutdown_grace_max";
+
+/// One line of image policy, read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Line<'a>
+{
+    /// `interface.<id> = <profile> ...`: the id and the validated list.
+    Interface
+    {
+        /// The interface's id.
+        id: &'a str,
+        /// The profiles it may open, ascending.
+        profiles: &'a str,
+    },
+    /// `rank.<profile> = <r>`.
+    Rank
+    {
+        /// The profile ranked.
+        profile: &'a str,
+        /// Its rank `r`.
+        rank: u32,
+    },
+    /// `shutdown_grace_max = <time>`, in milliseconds.
+    ShutdownGraceMax(u64),
+}
+
+/// Read one line of image policy.
+///
+/// # Errors
+/// [`ErrorKind::UnknownKey`] for a key of no form; [`ErrorKind::KeyName`]
+/// for a prefix whose name is not of the name form; [`ErrorKind::Value`] for
+/// a value outside its key's form; [`ErrorKind::Order`] for a list of
+/// profiles out of order.
+pub fn line<'a>(key: &'a str, value: &'a str) -> Result<Line<'a>, ErrorKind>
+{
+    if let Some(id) = key.strip_prefix(INTERFACE_PREFIX)
+    {
+        if !value::is_name(id.as_bytes())
+        {
+            return Err(ErrorKind::KeyName);
+        }
+        value::names(value).map_err(|fault| match fault
+        {
+            ListFault::Form => ErrorKind::Value("interface"),
+            ListFault::Order => ErrorKind::Order,
+        })?;
+        return Ok(Line::Interface {
+            id,
+            profiles: value,
+        });
+    }
+    if let Some(profile) = key.strip_prefix(RANK_PREFIX)
+    {
+        if !value::is_name(profile.as_bytes())
+        {
+            return Err(ErrorKind::KeyName);
+        }
+        let rank = value::decimal(value.as_bytes())
+            .and_then(|rank| u32::try_from(rank).ok())
+            .ok_or(ErrorKind::Value("rank"))?;
+        return Ok(Line::Rank { profile, rank });
+    }
+    if key == SHUTDOWN_GRACE_MAX_KEY
+    {
+        return value::time_ms(value.as_bytes())
+            .map(Line::ShutdownGraceMax)
+            .ok_or(ErrorKind::Value(SHUTDOWN_GRACE_MAX_KEY));
+    }
+    Err(ErrorKind::UnknownKey)
+}
+
+/// What the lines of image policy have set so far: [`step`]'s state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Seen<'a>
+{
+    /// The id of the last `interface.<id>` line.
+    pub interface: Option<&'a str>,
+    /// The profile of the last `rank.<profile>` line.
+    pub rank: Option<&'a str>,
+    /// `shutdown_grace_max`, once set.
+    pub shutdown_grace_max_ms: Option<u64>,
+}
+
+/// Take one line of image policy into `seen`.
+///
+/// # Errors
+/// [`line`]'s refusals; [`ErrorKind::Order`] for an `interface.<id>` or
+/// `rank.<profile>` line whose name is not above the last of its prefix;
+/// [`ErrorKind::Repeated`] for a second `shutdown_grace_max`; each at the
+/// line.
+pub fn step<'a>(seen: &mut Seen<'a>, entry: Entry<'a>) -> Result<(), Error>
+{
+    let refuse = at(entry.line);
+    match line(entry.key, entry.value).map_err(refuse)?
+    {
+        Line::Interface { id, .. } => ascend(&mut seen.interface, id).map_err(refuse),
+        Line::Rank { profile, .. } => ascend(&mut seen.rank, profile).map_err(refuse),
+        Line::ShutdownGraceMax(ms) =>
+        {
+            if seen.shutdown_grace_max_ms.is_some()
+            {
+                return Err(refuse(ErrorKind::Repeated));
+            }
+            seen.shutdown_grace_max_ms = Some(ms);
+            Ok(())
+        }
+    }
+}
+
+/// Make `name` the last of its prefix, when it is above the last.
+fn ascend<'a>(last: &mut Option<&'a str>, name: &'a str) -> Result<(), ErrorKind>
+{
+    if last.is_some_and(|last| last >= name)
+    {
+        return Err(ErrorKind::Order);
+    }
+    *last = Some(name);
+    Ok(())
+}
+
+/// Decoded image policy: the validated text, walked again for each answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Policy<'a>
+{
+    /// The validated text.
+    text: &'a str,
+    /// `shutdown_grace_max` in milliseconds; when the key is absent,
+    /// `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS`, which clamps the grace
+    /// in any case.
+    pub shutdown_grace_max_ms: u64,
+}
+
+/// Decode image policy from its file's `bytes`.
+///
+/// # Errors
+/// The first [`Error`]: the file's alphabet and length ([`crate::text`]),
+/// then each line's in order ([`step`]).
+pub fn decode(bytes: &[u8]) -> Result<Policy<'_>, Error>
+{
+    let text = crate::text(bytes)?;
+    let mut seen = Seen::default();
+    for entry in svc_grammar::entries(text)
+    {
+        let entry = entry.map_err(|MissingEquals(line)| Error {
+            line,
+            kind: ErrorKind::NoSeparator,
+        })?;
+        step(&mut seen, entry)?;
+    }
+    Ok(Policy {
+        text,
+        shutdown_grace_max_ms: seen
+            .shutdown_grace_max_ms
+            .unwrap_or(ipc::sessiond_labels::SHUTDOWN_GRACE_CEILING_MS),
+    })
+}
+
+impl<'a> Policy<'a>
+{
+    /// Every line of the validated text, read.
+    pub fn lines(&self) -> impl Iterator<Item = Line<'a>>
+    {
+        svc_grammar::entries(self.text)
+            .filter_map(Result::ok)
+            .filter_map(|entry| line(entry.key, entry.value).ok())
+    }
+
+    /// Each interface image policy binds, ascending by id, with the profiles
+    /// it may open.
+    pub fn interfaces(&self) -> impl Iterator<Item = (&'a str, impl Iterator<Item = &'a str>)>
+    {
+        self.lines().filter_map(|line| match line
+        {
+            Line::Interface { id, profiles } => Some((id, tokens(profiles))),
+            Line::Rank { .. } | Line::ShutdownGraceMax(_) => None,
+        })
+    }
+
+    /// Whether the interface `id` may open the profile `profile`: an
+    /// interface no line binds opens none.
+    #[must_use]
+    pub fn binds(&self, id: &str, profile: &str) -> bool
+    {
+        self.interfaces()
+            .any(|(bound, mut profiles)| bound == id && profiles.any(|p| p == profile))
+    }
+
+    /// Whether any interface may open the profile `profile`.
+    #[must_use]
+    pub fn binds_any(&self, profile: &str) -> bool
+    {
+        self.interfaces()
+            .any(|(_, mut profiles)| profiles.any(|p| p == profile))
+    }
+
+    /// The rank `r` of the profile `profile`: its `rank.<profile>` line's,
+    /// or 0 when none ranks it.
+    #[must_use]
+    pub fn rank(&self, profile: &str) -> u32
+    {
+        self.lines()
+            .find_map(|line| match line
+            {
+                Line::Rank {
+                    profile: ranked,
+                    rank,
+                } => (ranked == profile).then_some(rank),
+                Line::Interface { .. } | Line::ShutdownGraceMax(_) => None,
+            })
+            .unwrap_or(0)
+    }
+}
+
+/// How long the shutdown step waits for the sessions of `profile` to end
+/// after their terminate, in milliseconds: the profile's `hangup_grace`,
+/// clamped to image policy's `shutdown_grace_max` and to
+/// `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS`
+/// (docs/session-supervision.md § Session end, Shutdown).
+#[must_use]
+pub fn shutdown_grace_ms(profile: &Profile<'_>, policy: &Policy<'_>) -> u64
+{
+    profile
+        .hangup_grace_ms
+        .min(policy.shutdown_grace_max_ms)
+        .min(ipc::sessiond_labels::SHUTDOWN_GRACE_CEILING_MS)
+}
+
+/// Why sessiond refuses a profile against image policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Conflict
+{
+    /// A profile that starts at boot is bound to an interface: a boot
+    /// session has no interface to hand its leader's streams, and an
+    /// interface's open of it would start a second session outside its
+    /// restart limit (docs/session-supervision.md § Profiles, Validation at
+    /// load).
+    BootProfileBound,
+}
+
+/// Judge `profile` against `policy`: the rule of validation at load that
+/// spans the two files.
+///
+/// # Errors
+/// [`Conflict::BootProfileBound`] when `profile` starts at boot and an
+/// `interface.<id>` line of `policy` names it.
+pub fn check_profile(profile: &Profile<'_>, policy: &Policy<'_>) -> Result<(), Conflict>
+{
+    if profile.start == Start::Boot && policy.binds_any(profile.name)
+    {
+        return Err(Conflict::BootProfileBound);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+    use crate::profile;
+
+    const CEILING: u64 = ipc::sessiond_labels::SHUTDOWN_GRACE_CEILING_MS;
+
+    fn refusal(text: &str) -> (usize, ErrorKind)
+    {
+        let error = decode(text.as_bytes()).unwrap_err();
+        (error.line, error.kind)
+    }
+
+    const POLICY: &str = "# the default image\n\
+                          interface.console = console recovery\n\
+                          interface.rshd = remote\n\
+                          rank.console = 7\n\
+                          rank.remote = 4294967295\n\
+                          shutdown_grace_max = 1500ms\n";
+
+    // Defect caught: an interface opening a profile no line binds to it, or
+    // a binding read across interfaces, so a peer opens another profile's
+    // owner.
+    #[test]
+    fn an_interface_opens_only_the_profiles_its_line_binds()
+    {
+        let policy = decode(POLICY.as_bytes()).unwrap();
+        assert!(policy.binds("console", "console"));
+        assert!(policy.binds("console", "recovery"));
+        assert!(policy.binds("rshd", "remote"));
+        assert!(!policy.binds("rshd", "console"));
+        assert!(!policy.binds("console", "remote"));
+        assert!(!policy.binds("seat0", "console"));
+        assert!(policy.binds_any("remote"));
+        assert!(!policy.binds_any("server"));
+        let ids: Vec<_> = policy
+            .interfaces()
+            .map(|(id, profiles)| (id, profiles.collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("console", vec!["console", "recovery"]),
+                ("rshd", vec!["remote"])
+            ]
+        );
+        let empty = decode(b"").unwrap();
+        assert!(!empty.binds("console", "console"));
+    }
+
+    // Defect caught: a rank read from another profile's line, or an unranked
+    // profile ranked above 0, so oomd's order among sessions is not image
+    // policy's.
+    #[test]
+    fn a_profile_ranks_by_its_line_and_zero_without_one()
+    {
+        let policy = decode(POLICY.as_bytes()).unwrap();
+        assert_eq!(policy.rank("console"), 7);
+        assert_eq!(policy.rank("remote"), u32::MAX);
+        assert_eq!(policy.rank("recovery"), 0);
+        assert_eq!(
+            refusal("rank.a = 4294967296\n"),
+            (1, ErrorKind::Value("rank"))
+        );
+        assert_eq!(refusal("rank.a = 07\n"), (1, ErrorKind::Value("rank")));
+    }
+
+    // Defect caught: the shutdown wait past image policy's clamp or past the
+    // ceiling pwrmgr waits for, so pwrmgr goes on while sessions still run, or
+    // a wait longer than the profile asks.
+    #[test]
+    fn the_shutdown_grace_is_clamped_to_shutdown_grace_max_and_to_the_ceiling()
+    {
+        let profile_of = |grace: &str| {
+            profile::decode(
+                b"p",
+                format!("leader = program /a\nhangup_grace = {grace}\n")
+                    .as_bytes()
+                    .to_vec()
+                    .leak(),
+            )
+            .unwrap()
+        };
+        let clamped = decode(b"shutdown_grace_max = 1500ms\n").unwrap();
+        let unclamped = decode(b"").unwrap();
+        let wide = decode(b"shutdown_grace_max = 60s\n").unwrap();
+        assert_eq!(unclamped.shutdown_grace_max_ms, CEILING);
+        assert_eq!(shutdown_grace_ms(&profile_of("1s"), &clamped), 1000);
+        assert_eq!(shutdown_grace_ms(&profile_of("2s"), &clamped), 1500);
+        assert_eq!(shutdown_grace_ms(&profile_of("0ms"), &clamped), 0);
+        assert_eq!(shutdown_grace_ms(&profile_of("3600s"), &unclamped), CEILING);
+        assert_eq!(shutdown_grace_ms(&profile_of("30s"), &wide), CEILING);
+    }
+
+    // Defect caught: a policy applied in part, a repeated interface or rank
+    // line taking the later, or an unknown key ignored.
+    #[test]
+    fn a_line_at_fault_refuses_the_policy_with_its_line()
+    {
+        let cases: [(&str, usize, ErrorKind); 12] = [
+            (
+                "interface.a = x\nmachine-config = refuse\n",
+                2,
+                ErrorKind::UnknownKey,
+            ),
+            ("interface = x\n", 1, ErrorKind::UnknownKey),
+            ("interface. = x\n", 1, ErrorKind::KeyName),
+            ("rank.Console = 1\n", 1, ErrorKind::KeyName),
+            ("interface.a = \n", 1, ErrorKind::Value("interface")),
+            ("interface.a = y x\n", 1, ErrorKind::Order),
+            ("interface.b = x\ninterface.a = x\n", 2, ErrorKind::Order),
+            ("interface.a = x\ninterface.a = y\n", 2, ErrorKind::Order),
+            ("rank.a = 1\nrank.a = 2\n", 2, ErrorKind::Order),
+            (
+                "shutdown_grace_max = 1s\nshutdown_grace_max = 2s\n",
+                2,
+                ErrorKind::Repeated,
+            ),
+            (
+                "shutdown_grace_max = 2\n",
+                1,
+                ErrorKind::Value(SHUTDOWN_GRACE_MAX_KEY),
+            ),
+            ("interface.a = x\nbroken\n", 2, ErrorKind::NoSeparator),
+        ];
+        for (text, line, kind) in cases
+        {
+            assert_eq!(refusal(text), (line, kind), "{text:?}");
+        }
+        // The prefixes ascend apart: an interface line between rank lines.
+        decode(b"rank.b = 1\ninterface.a = x\nrank.c = 2\n").unwrap();
+    }
+
+    // Defect caught: a boot profile an interface may also open, which would
+    // run a second session of it that no restart limit counts.
+    #[test]
+    fn a_boot_profile_bound_to_an_interface_is_refused()
+    {
+        let policy = decode(b"interface.console = console test\n").unwrap();
+        let boot = profile::decode(b"test", b"leader = program /a\nstart = boot\n").unwrap();
+        let open = profile::decode(b"console", b"leader = program /a\n").unwrap();
+        let unbound = profile::decode(
+            b"server",
+            b"leader = program /a\npreset = server\nstart = boot\n",
+        )
+        .unwrap();
+        assert_eq!(
+            check_profile(&boot, &policy),
+            Err(Conflict::BootProfileBound)
+        );
+        assert_eq!(check_profile(&open, &policy), Ok(()));
+        assert_eq!(check_profile(&unbound, &policy), Ok(()));
+    }
+}
+
+#[cfg(kani)]
+mod proofs
+{
+    //! The decoder of image policy proved in the induction form
+    //! (docs/testing.md § Bounded verification, Parser proofs): one line's
+    //! reading on every key form and a covering set of values, and its step
+    //! from any state. [`decode`]'s loop over the lines (`svc_grammar::entries`,
+    //! proved in its crate), its alphabet read and the accessors' walks of the
+    //! validated text are the drivers the replay test and the fuzz target
+    //! check through `property::policy_holds`. The value readers are proved
+    //! in `crate::value`.
+
+    use svc_grammar::Entry;
+
+    use super::Seen;
+    use crate::property;
+
+    /// Every key form with each outcome of its value: each prefix's name in
+    /// and out of the form, and none; each value in and out of its key's
+    /// form (a list in order, out of order, repeated; a rank at and past
+    /// `u32::MAX`; a time of each unit); the clamp's key with a byte more; a
+    /// prefix without its dot; a key of no form. The value readers are proved
+    /// on every short value in `crate::value`; this proves the line's reading
+    /// around them. Each line is its own call on constant text, so the solver
+    /// reads its lengths and bytes as constants; the bound covers the longest
+    /// key, 19 bytes.
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn policy_line_holds_on_every_key_form()
+    {
+        property::policy_line_holds("interface.a", "a b");
+        property::policy_line_holds("interface.a", "b a");
+        property::policy_line_holds("interface.a", "a a");
+        property::policy_line_holds("interface.a", "A");
+        property::policy_line_holds("interface.a", "");
+        property::policy_line_holds("interface.b", "a");
+        property::policy_line_holds("interface.A", "a");
+        property::policy_line_holds("interface.", "a");
+        property::policy_line_holds("rank.a", "0");
+        property::policy_line_holds("rank.a", "4294967295");
+        property::policy_line_holds("rank.a", "4294967296");
+        property::policy_line_holds("rank.a", "x");
+        property::policy_line_holds("rank.b", "1");
+        property::policy_line_holds("rank.-", "1");
+        property::policy_line_holds("rank.", "1");
+        property::policy_line_holds("shutdown_grace_max", "1s");
+        property::policy_line_holds("shutdown_grace_max", "10ms");
+        property::policy_line_holds("shutdown_grace_max", "x");
+        property::policy_line_holds("shutdown_grace_maxx", "1s");
+        property::policy_line_holds("interface", "a");
+        property::policy_line_holds("x", "a");
+    }
+
+    /// One line of image policy from any state, each line of
+    /// [`policy_line_holds_on_every_key_form`]: the last interface and rank
+    /// names `a`, `b` or none, the clamp set or not. The bound is that
+    /// harness's.
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn policy_step_holds_from_any_state()
+    {
+        let last = || match kani::any::<u8>()
+        {
+            0 => Some("a"),
+            1 => Some("b"),
+            _ => None,
+        };
+        let seen = Seen {
+            interface: last(),
+            rank: last(),
+            shutdown_grace_max_ms: kani::any(),
+        };
+        let line = kani::any();
+        let step = |key, value| property::policy_step_holds(&seen, Entry { line, key, value });
+        step("interface.a", "a b");
+        step("interface.a", "b a");
+        step("interface.a", "a a");
+        step("interface.a", "A");
+        step("interface.a", "");
+        step("interface.b", "a");
+        step("interface.A", "a");
+        step("interface.", "a");
+        step("rank.a", "0");
+        step("rank.a", "4294967295");
+        step("rank.a", "4294967296");
+        step("rank.a", "x");
+        step("rank.b", "1");
+        step("rank.-", "1");
+        step("rank.", "1");
+        step("shutdown_grace_max", "1s");
+        step("shutdown_grace_max", "10ms");
+        step("shutdown_grace_max", "x");
+        step("shutdown_grace_maxx", "1s");
+        step("interface", "a");
+        step("x", "a");
+    }
+}

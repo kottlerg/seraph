@@ -1,0 +1,152 @@
+# sessiond Configuration Formats
+
+The formats of sessiond's image inputs: the image profiles under `/system/config/profiles/`, image
+policy, `/system/config/sessiond/policy.conf`
+([docs/session-supervision.md](../../../docs/session-supervision.md#profiles) § Profiles), and the
+image grants under `/system/config/grants/`
+([docs/application-model.md](../../../docs/application-model.md#grants) § Grants). This
+document states each format's keys, values, defaults and refusals, and is the authority for them.
+The crate `sessiond-config`, under `services/sessiond/config/`, decodes them; what each field
+does to a session is sessiond's ([services/sessiond/README.md](../README.md)).
+
+Each file is signed with the image in the configuration role, and sessiond reads each whole
+through procmgr's verified read, which hands it the body once the signature and the role check;
+the crate decodes the body. Validation at load is the decoders' refusals below and
+`policy::check_profile`, the rule that spans a profile and image policy. sessiond's reading of
+the files, and the rules that span the set of profiles (a `requires` cycle, a required profile
+that does not exist), are design intent (#2135).
+
+---
+
+## Format
+
+Every file is text in the `key = value` line grammar of
+[`svc-grammar`](../../../shared/svc-grammar/README.md): a blank line, and one whose first
+character is `#`, is skipped, and the key and the value are each trimmed. A file is at most
+`FILE_MAX` bytes, one verified read (`procmgr_labels::READ_VERIFIED_MAX`), and every byte is a
+tab, a line feed, a carriage return or printable ASCII.
+
+The vocabulary is closed. A file is taken whole or not at all: a byte outside the alphabet, a
+line with no `=`, a key the format lacks, a key set twice, and a value its key does not take
+each refuse it, naming the line at fault (`Error`); a fault of the whole file names line 0. A
+refused file is logged and changes nothing.
+
+### Value forms
+
+| Form | Grammar | Example |
+|---|---|---|
+| name | 1 to 64 bytes of `a` to `z`, `0` to `9`, `.`, `_`, `+` and `-`, the first a letter or a digit: an app's entry name (`objsig::app::ident::is_entry_name`) | `console` |
+| names | one or more names separated by spaces or tabs, strictly ascending byte for byte, so none repeats | `base logs` |
+| decimal | one or more digits, no leading zero but in `0` itself | `7` |
+| size | a decimal of at least 1, then `M` (2^20 bytes) or `G` (2^30 bytes), at most 2^64 - 1 bytes | `512M` |
+| time | a decimal then `ms`, or a decimal of seconds then `s`, at most `value::TIME_MAX_MS` (one hour) | `500ms`, `2s` |
+
+A profile's name and an interface's id are names. The name form holds no `:`, so a later form
+of a list entry that carries a prefix stays apart from a name.
+
+### Image profiles
+
+`/system/config/profiles/<name>.profile`, one file per profile, its name the file's stem.
+
+| Key | Value | Default | Meaning |
+|---|---|---|---|
+| `leader` | `program <path>`, the path an absolute install path of at most `procmgr_labels::CREATE_NAME_MAX` bytes; or `app <identifier> <entry>` | none: required | what the session runs as its leader: a program by path, or an entry of an app of the session's set |
+| `preset` | `interactive` or `server` | `interactive` | a session a person meets at an interface, or a server, which no interface opens |
+| `start` | `open` or `boot` | `open` | started when an interface opens it, or by sessiond at boot |
+| `requires` | names | none | the profiles whose sessions start before this one's |
+| `memory_max` | size, or `none` | `none` | the session node's max |
+| `services_share` | size, or `none` | `none` | the services node's max, out of `memory_max` |
+| `restart_limit` | decimal, 1 to `profile::RESTART_LIMIT_MAX` | none | the restarts the session has in one boot |
+| `restart_backoff` | time of at least 1 ms | none | the wait before each restart |
+| `hangup_grace` | time | `0ms` | how long a hung-up or terminated session has before it is ended |
+| `private_image` | `yes` or `no` | `no` | whether the session's processes run from a private image of their programs |
+
+A profile restarts when it states both `restart_limit` and `restart_backoff`, and not when it
+states neither. Beside the refusals of the format, a profile is refused:
+
+- when its name is not a name, at line 0;
+- when it sets `owner`, at that line: an image profile's owner is derived from the profile, never
+  stated by it;
+- when its `requires` is out of order, or names the profile itself, at that line;
+- when it sets no `leader`, at line 0;
+- for a restart limit without a backoff, or a backoff without a limit, at the line of the one set;
+- for a `server` that does not start at boot, at the later of its `preset` and `start` lines,
+  since no interface opens a server;
+- for a restart on an `interactive` profile, at the earlier restart line: sessiond restarts only a
+  server;
+- for a `services_share` at or above a finite `memory_max`, at the later of the two lines, which
+  would leave the session's jobs no memory.
+
+The rules that span keys are judged once every line is read, in the order above.
+
+### Image policy
+
+`/system/config/sessiond/policy.conf`, one file.
+
+| Key | Value | Default | Meaning |
+|---|---|---|---|
+| `interface.<id>` | names | no line: the interface opens no profile | the profiles the interface `<id>` may open |
+| `rank.<profile>` | decimal, at most 2^32 - 1 | `0` | the profile's rank `r` ([docs/session-supervision.md](../../../docs/session-supervision.md#stop-sources) § Stop Sources) |
+| `shutdown_grace_max` | time | `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` | the clamp on every profile's shutdown grace |
+
+The `<id>` of `interface.<id>` and the `<profile>` of `rank.<profile>` are names, refused at
+the line when they are not. The lines of each prefix are strictly ascending by that name, so a
+policy states each binding and each rank once, in one order: an `interface.<id>` or
+`rank.<profile>` line whose name is not above the one before it of its prefix is refused at the
+line, and a second `shutdown_grace_max` is too.
+
+The shutdown step waits for a profile's sessions for `policy::shutdown_grace_ms`: the profile's
+`hangup_grace`, clamped to `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS`, which bounds
+the wait pwrmgr allows sessiond
+([Session Supervision](../../../docs/session-supervision.md#session-end) § Session end).
+
+`policy::check_profile` refuses a profile that starts at boot and that an `interface.<id>`
+line lists: a boot session has no interface to hand its leader's streams to, and an interface's
+open of it would start a second session that no restart limit counts.
+
+### Image grants
+
+`/system/config/grants/<profile>.grants`, one file per profile, its name the profile's: the asks the
+image grants the apps of the image in that profile's sessions. A profile with no file has no image
+grants. The file has one key, `grant`, which appears once per app and entry.
+
+| Key | Value | Meaning |
+|---|---|---|
+| `grant` | `<identifier> <entry> <ask> ...`: an app's identifier (`objsig::app::ident::is_identifier`), an entry name, then one or more asks, strictly ascending byte for byte | the asks the image grants the entry `<entry>` of the app `<identifier>` |
+
+An ask is one the app manifest takes, read by the manifest's own reader, `app_manifest::ask`
+([shared/app-manifest](../../../shared/app-manifest/README.md) § Grammar), so a grant names only
+what a manifest can ask. A grant names an app by its identifier alone. The identity it grants is
+that identifier under the root pin that verified the grants file: the image's own programs, whose
+seals the image's pin verifies. No line states a pin, so image grants cannot grant an app another
+signer seals.
+
+The lines are strictly ascending by identifier, then by entry, so each app and entry is granted
+once, in one order. Beside the refusals of the format, image grants are refused:
+
+- when the profile's name is not a name, at line 0;
+- for a value that is not an identifier, an entry name and at least one ask, or that holds a word
+  that is no ask, at that line;
+- for asks out of order, or repeated, at that line;
+- for a line whose identifier and entry are not above the line's before it, at that line.
+
+The decoder judges the file alone. That the profile exists, and sessiond's granting of the asks to
+the identity a line names, are design intent (#2135, #2155).
+
+---
+
+## Relevant Design Documents
+
+| Document | Relevance |
+|---|---|
+| [docs/session-supervision.md](../../../docs/session-supervision.md) | § Profiles: the files, their roles and validation at load; § Session end: the shutdown grace |
+| [docs/application-model.md](../../../docs/application-model.md) | § Grants: the sources of a grant, image grants among them |
+| [docs/limits.md](../../../docs/limits.md) | § Other services: `TIME_MAX_MS` and `RESTART_LIMIT_MAX` |
+| [docs/testing.md](../../../docs/testing.md) | § Fuzzing and § Bounded verification: the parser rule the decoders meet |
+
+---
+
+## Summarized By
+
+[Session Supervision](../../../docs/session-supervision.md),
+[services/sessiond/README.md](../README.md)

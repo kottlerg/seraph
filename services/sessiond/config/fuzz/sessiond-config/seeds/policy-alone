@@ -1,0 +1,4 @@
+Einterface.console = console
+rank.console = 4294967295
+shutdown_grace_max = 3600s
+machine-config = refuse

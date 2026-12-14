@@ -157,7 +157,7 @@ fn rewrite(
     {
         Rewrite::Moved
     };
-    let files = regenerate(mode, &set, &stored, &bands, which)?;
+    let files = regenerate(mode, &set, &stored, &bands, which, &args.bench)?;
     // Calibrated before any file is written, so a refusal writes nothing.
     let calibrated = if args.bands
     {

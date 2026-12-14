@@ -916,14 +916,14 @@ baseline no run measured, and a benchmark's `FAIL` line. A run whose change owes
 skips the ktest boots and does not check the ktest suite's baselines (`bench-check --skip-suite
 ktest`), and a rewrite from that run leaves the ktest suite's files as they are. A count that fell
 past its band fails too, since the stale baseline would let a later regression of the same size
-through. A PR that
-moves a count on purpose rewrites the baselines of the benchmarks it moved from its own CI run
-(`cargo xtask bench-baseline --from-run <run id>`) and states the change and its reason in its
-body. The four-CPU counts are reported, not gated: the interleaving of the CPUs moves them. A
-four-CPU measurement, or one of a benchmark whose window idles (below), that has a baseline and that
-no run measured fails the cell all the same: a case logs its line, or does not, whatever its count,
-so a line gone from every run is a case that failed, ended early, or counted too few of its windows
-to report ([shared/bench/README.md § Window
+through. A PR that moves a count on purpose rewrites the baselines of the benchmarks it moved from
+its own CI run (`cargo xtask bench-baseline --from-run <run id> --bench <suite>.<name>`, which names
+each one, so that a count moved inside its band is rewritten as well as one moved past it) and
+states the change and its reason in its body. The four-CPU counts are reported, not gated: the
+interleaving of the CPUs moves them. A four-CPU measurement, or one of a benchmark whose window
+idles (below), that has a baseline and that no run measured fails the cell all the same: a case logs
+its line, or does not, whatever its count, so a line gone from every run is a case that failed,
+ended early, or counted too few of its windows to report ([shared/bench/README.md § Window
 rows](../shared/bench/README.md#window-rows)), which no count of it shows.
 
 A row whose operation's cost is amortized over consecutive operations, by a structure it updates,

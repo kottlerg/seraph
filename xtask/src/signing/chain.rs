@@ -8,9 +8,9 @@
 //! certificates of either version, and objects signed with any chain of them
 //! (docs/signing.md § Certificate Format, § Record).
 //!
-//! A build signs with its identity's key and that key's version-2
-//! certificate alone ([`super::Signer`]); nothing here verifies what it
-//! writes, so a test can write the records each verifier refuses as well as
+//! A build signs with its identity's key and that key's chain alone
+//! ([`super::Signer`]), which verifies each object; nothing here verifies
+//! what it writes, so a test can write the records each verifier refuses as well as
 //! those it accepts. Every key is drawn fresh and lives only in the process.
 
 use objsig::{

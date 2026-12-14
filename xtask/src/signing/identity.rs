@@ -12,15 +12,19 @@
 //! - `signer.seed`: the signing key's 64-byte secret, the Ed25519 seed and the
 //!   ML-DSA-65 seed of its composite key, absent when an external signer holds
 //!   the key;
-//! - `signer.cert`: the signing key's 5,409-byte certificate, or, for a signing
-//!   key that is itself a root, an anchor without `CERTIFY`, `signer.pub`, its
-//!   1,984-byte composite public key;
+//! - `signer.cert`: the certificates of the signing key's chain in chain
+//!   order, back to back, one or two, each of version 2 or 3 (docs/signing.md
+//!   § Certificate Format, Chains): the intermediate's, when the chain has
+//!   one, then the signing key's; or, for a signing key that is itself a
+//!   root, an anchor without `CERTIFY`, `signer.pub`, its 1,984-byte composite
+//!   public key;
 //! - `trust.store`: a trust store of the anchors the identity contributes.
 //!
 //! An absent or empty directory gets a local identity on first use
-//! ([`generate`]): a root generated on the build machine, whose seed certifies
-//! the signing key and is then discarded, and a store listing that root with
-//! `LOCAL`.
+//! ([`generate`]): a root and an intermediate generated on the build machine,
+//! the root certifying the intermediate and the intermediate the signing key,
+//! each seed discarded once it has certified, and a store listing that root
+//! with `LOCAL`.
 
 use std::fs;
 use std::io::Write;
@@ -30,8 +34,8 @@ use std::process::{Command, Stdio};
 use objsig::composite::{self, PUBLIC_KEY_LEN, SEED_LEN, SIGNATURE_LEN};
 use objsig::store::LABEL_LEN;
 use objsig::{
-    AnchorSpec, Certificate, CertificateBody, PublicKey, RoleSet, Signature, TrustStore, Usage,
-    cert, key_id,
+    AnchorSpec, Certificate, CertificateBody, KeyId, PublicKey, RoleSet, Signature, TrustStore,
+    Usage, cert, key_id,
 };
 
 use crate::error::{Context, Result, bail, ensure, err};
@@ -39,7 +43,7 @@ use crate::error::{Context, Result, bail, ensure, err};
 /// The secret seed of the signing key.
 pub const SEED_FILE: &str = "signer.seed";
 
-/// The signing key's certificate.
+/// The certificates of the signing key's chain.
 pub const CERT_FILE: &str = "signer.cert";
 
 /// The public key of a signing key that is a root and carries no certificate.
@@ -119,7 +123,11 @@ pub struct Identity
 {
     key: KeySource,
     public: Box<PublicKey>,
-    certificate: Option<Box<[u8; cert::LEN_V2]>>,
+    /// The encoded certificates of the signing key's chain in chain order;
+    /// empty when the key is a root.
+    certificates: Vec<u8>,
+    /// The key id of the chain's intermediate, when it has one.
+    intermediate: Option<KeyId>,
     store: Vec<u8>,
 }
 
@@ -174,19 +182,21 @@ impl Identity
             }
             generate(dir, fill)?;
         }
-        let certificate = read_optional(&dir.join(CERT_FILE))?
-            .map(|bytes| parse_certificate(&bytes))
+        let certificates = read_optional(&dir.join(CERT_FILE))?;
+        let links = certificates
+            .as_deref()
+            .map(chain_links)
             .transpose()
             .with_context(|| format!("reading {}", dir.join(CERT_FILE).display()))
             .with_context(|| format_hint(dir))?;
-        let public = match &certificate
+        let intermediate = links
+            .as_ref()
+            .filter(|links| links.len() == 2)
+            .and_then(|links| links.first())
+            .map(|link| key_id(link.body.subject_key));
+        let public = match links.as_ref().and_then(|links| links.last())
         {
-            Some(bytes) => Box::new(
-                *Certificate::parse(&bytes[..])
-                    .map_err(|e| err!("not a certificate ({e:?})"))?
-                    .body
-                    .subject_key,
-            ),
+            Some(link) => Box::new(*link.body.subject_key),
             None => read_exact::<PUBLIC_KEY_LEN>(&dir.join(PUB_FILE))
                 .with_context(|| {
                     format!("{} has neither {CERT_FILE} nor {PUB_FILE}", dir.display())
@@ -214,7 +224,8 @@ impl Identity
         Ok(Self {
             key,
             public,
-            certificate,
+            certificates: certificates.unwrap_or_default(),
+            intermediate,
             store,
         })
     }
@@ -225,10 +236,18 @@ impl Identity
         &self.public
     }
 
-    /// The signing key's encoded certificate; `None` when the key is a root.
-    pub fn certificate(&self) -> Option<&[u8; cert::LEN_V2]>
+    /// The encoded certificates of the signing key's chain in chain order,
+    /// back to back; empty when the key is a root.
+    pub fn certificates(&self) -> &[u8]
     {
-        self.certificate.as_deref()
+        &self.certificates
+    }
+
+    /// The key id of the intermediate of the signing key's chain; `None`
+    /// when the chain has none (a key the root certifies, or a root).
+    pub fn intermediate(&self) -> Option<KeyId>
+    {
+        self.intermediate
     }
 
     /// The encoded trust store of the anchors the identity contributes.
@@ -382,8 +401,9 @@ fn is_absent_or_empty(dir: &Path) -> Result<bool>
     }
 }
 
-/// Generate a local identity in `dir`, which is absent or empty, with seeds
-/// from `fill`.
+/// Generate a build's local identity in `dir`, which is absent or empty,
+/// with seeds from `fill`: a root, an intermediate and a signing key of every
+/// role, with no prefix ([`ChainSpec::BUILD`]).
 ///
 /// The files are written in a new directory beside `dir` and moved into
 /// place by one rename, so several builds that start at once end with one
@@ -395,7 +415,23 @@ fn is_absent_or_empty(dir: &Path) -> Result<bool>
 /// On an I/O failure other than losing that race.
 pub fn generate(dir: &Path, fill: &mut dyn FnMut(&mut [u8; 32])) -> Result<()>
 {
-    let files = local_identity(fill)?;
+    generate_chain(dir, &ChainSpec::BUILD, fill)
+}
+
+/// [`generate`] with the chain `spec` grants in place of a build's: an
+/// app signer's identity of a prefixed intermediate ([`ChainSpec::app`]),
+/// which no build signs with, since a build signs every role.
+///
+/// # Errors
+///
+/// Those of [`generate`], and a prefix [`certify`] refuses.
+pub fn generate_chain(
+    dir: &Path,
+    spec: &ChainSpec<'_>,
+    fill: &mut dyn FnMut(&mut [u8; 32]),
+) -> Result<()>
+{
+    let files = local_identity(spec, fill)?;
     let parent = dir
         .parent()
         .with_context(|| format!("{} has no parent directory", dir.display()))?;
@@ -419,46 +455,111 @@ pub fn generate(dir: &Path, fill: &mut dyn FnMut(&mut [u8; 32])) -> Result<()>
     written
 }
 
-/// The files of a local identity: the seed, the certificate and the store.
+/// The files of a local identity: the seed, the chain's certificates and the
+/// store.
 struct LocalFiles
 {
     seed: Seed,
-    certificate: Box<[u8; cert::LEN_V2]>,
+    certificates: Vec<u8>,
     store: Vec<u8>,
 }
 
-/// A local root and a signing key it certifies, from two seeds of `fill`.
-fn local_identity(fill: &mut dyn FnMut(&mut [u8; 32])) -> Result<LocalFiles>
+/// What the chain of a generated local identity grants: the roles of the
+/// root's anchor and of both certificates, and the identifier prefix of the
+/// intermediate's certificate and of the signing key's (docs/signing.md
+/// § Certificate Format, Prefix).
+#[derive(Clone, Copy, Debug)]
+pub struct ChainSpec<'a>
+{
+    /// The roles of the anchor and of each certificate.
+    pub roles: RoleSet,
+    /// The prefix of the intermediate's certificate.
+    pub intermediate_prefix: &'a [u8],
+    /// The prefix of the signing key's certificate.
+    pub signer_prefix: &'a [u8],
+}
+
+impl ChainSpec<'static>
+{
+    /// A build's identity: every role, no prefix, since a certificate whose
+    /// usage holds a role but app carries none.
+    pub const BUILD: Self = Self {
+        roles: RoleSet::ALL,
+        intermediate_prefix: b"",
+        signer_prefix: b"",
+    };
+}
+
+impl<'a> ChainSpec<'a>
+{
+    /// An app signer's identity: the app role alone, the intermediate's
+    /// certificate under `intermediate_prefix` and the signing key's under
+    /// `signer_prefix`. The writer does not check that the second lies under
+    /// the first, so a test can write the chain a verifier refuses for it
+    /// (`Failed(PrefixNotUnder)`).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "an app signer's identity signs no object of any image yet: only the host tests \
+                      write one"
+        )
+    )]
+    pub fn app(intermediate_prefix: &'a [u8], signer_prefix: &'a [u8]) -> Self
+    {
+        Self {
+            roles: RoleSet::of(&[objsig::Role::App]),
+            intermediate_prefix,
+            signer_prefix,
+        }
+    }
+}
+
+/// A local root, an intermediate it certifies and a signing key the
+/// intermediate certifies, as `spec` grants, from six seeds of `fill`, the
+/// root's first: a three-key chain of version-3 certificates. The root's
+/// and the intermediate's seeds are dropped once they have certified.
+///
+/// # Errors
+///
+/// When a prefix of `spec` is not of the identifier's form, or is not empty
+/// while `spec`'s roles hold a role but app ([`certify`]); when a
+/// certificate or the store does not encode.
+fn local_identity(spec: &ChainSpec<'_>, fill: &mut dyn FnMut(&mut [u8; 32])) -> Result<LocalFiles>
 {
     let root = Seed::drawn(fill);
+    let intermediate = Seed::drawn(fill);
     let seed = Seed::drawn(fill);
     let root_key = root.public_key();
-    let subject_key = seed.public_key();
-    // Version 2: a bootloader older than version 3 reads it, and the build
-    // writes no prefix (docs/signing.md § Certificate Format, Version 3).
-    let body = CertificateBody {
-        version: cert::Version::V2,
-        subject_key: &subject_key,
-        issuer_key_id: key_id(&root_key),
-        serial: 1,
-        usage: Usage {
-            roles: RoleSet::ALL,
-            certify: false,
-        },
-        min_security_version: 0,
-        max_security_version: u32::MAX,
-        prefix: b"",
-    };
-    let encoding = |e| err!("encoding the signing key's certificate ({e:?})");
-    let mut signed = Box::new([0u8; cert::SIGNED_LEN_V2]);
-    body.encode_signed(&mut signed[..]).map_err(encoding)?;
-    let mut certificate = Box::new([0u8; cert::LEN_V2]);
-    body.encode(&root.sign(&signed[..])?, &mut certificate[..])
-        .map_err(encoding)?;
+    let intermediate_key = intermediate.public_key();
+    let certificates = [
+        certify(
+            &root,
+            &root_key,
+            &intermediate_key,
+            Usage {
+                roles: spec.roles,
+                certify: true,
+            },
+            spec.intermediate_prefix,
+        )?,
+        certify(
+            &intermediate,
+            &intermediate_key,
+            &seed.public_key(),
+            Usage {
+                roles: spec.roles,
+                certify: false,
+            },
+            spec.signer_prefix,
+        )?,
+    ]
+    .concat();
+    drop((root, intermediate));
     let anchor = AnchorSpec {
         key: &root_key,
         usage: Usage {
-            roles: RoleSet::ALL,
+            roles: spec.roles,
             certify: true,
         },
         local: true,
@@ -473,9 +574,61 @@ fn local_identity(fill: &mut dyn FnMut(&mut [u8; 32])) -> Result<LocalFiles>
     )?;
     Ok(LocalFiles {
         seed,
-        certificate,
+        certificates,
         store,
     })
+}
+
+/// The version-3 certificate `issuer`, whose public key is `issuer_key`,
+/// issues to `subject` with `usage` and `prefix`, for every security
+/// version.
+///
+/// # Errors
+///
+/// When `prefix` is not empty and either is not of the identifier's form or
+/// `usage` holds a role but app, which the verifiers refuse
+/// (`Failed(Prefix)`, docs/signing.md § Certificate Format, Prefix); when
+/// the certificate does not encode or cannot be signed.
+fn certify(
+    issuer: &Seed,
+    issuer_key: &PublicKey,
+    subject: &PublicKey,
+    usage: Usage,
+    prefix: &[u8],
+) -> Result<Vec<u8>>
+{
+    if !prefix.is_empty()
+    {
+        let shown = String::from_utf8_lossy(prefix);
+        ensure!(
+            objsig::prefix::is_prefix(prefix),
+            "the prefix {shown:?} is not of the identifier's form (docs/signing.md \
+             § Certificate Format, Prefix)"
+        );
+        ensure!(
+            usage.roles.is_subset(RoleSet::PREFIXED),
+            "a certificate with the prefix {shown:?} holds a role but app, which every \
+             verifier refuses (docs/signing.md § Certificate Format, Prefix)"
+        );
+    }
+    let version = cert::Version::V3;
+    let body = CertificateBody {
+        version,
+        subject_key: subject,
+        issuer_key_id: key_id(issuer_key),
+        serial: 1,
+        usage,
+        min_security_version: 0,
+        max_security_version: u32::MAX,
+        prefix,
+    };
+    let encoding = |e| err!("encoding a certificate of the local identity ({e:?})");
+    let mut signed = vec![0u8; version.signed_len()];
+    body.encode_signed(&mut signed).map_err(encoding)?;
+    let mut certificate = vec![0u8; version.encoded_len()];
+    body.encode(&issuer.sign(&signed)?, &mut certificate)
+        .map_err(encoding)?;
+    Ok(certificate)
 }
 
 /// Write `files` into the new directory `staging`.
@@ -483,7 +636,7 @@ fn write_identity(staging: &Path, files: &LocalFiles) -> Result<()>
 {
     create_private_dir(staging)?;
     write_new(&staging.join(SEED_FILE), &files.seed.0)?;
-    write_new(&staging.join(CERT_FILE), &files.certificate[..])?;
+    write_new(&staging.join(CERT_FILE), &files.certificates)?;
     write_new(&staging.join(STORE_FILE), &files.store)
 }
 
@@ -557,19 +710,50 @@ fn read_exact<const N: usize>(path: &Path) -> Result<Box<[u8; N]>>
         .map_err(|bytes| err!("{} holds {} bytes, not {N}", path.display(), bytes.len()))
 }
 
-/// A certificate file's bytes, checked to be exactly one version-2
-/// certificate, the version the build signs under.
-fn parse_certificate(bytes: &[u8]) -> Result<Box<[u8; cert::LEN_V2]>>
+/// The certificates of a chain file's bytes, in chain order: one or two
+/// certificates back to back, each of version 2 or 3, its version read from
+/// its domain tag (docs/signing.md § Record), as a record carries them.
+///
+/// # Errors
+///
+/// When the bytes are not one or two whole certificates of a version this
+/// tree reads.
+pub(super) fn chain_links(bytes: &[u8]) -> Result<Vec<Certificate<'_>>>
 {
-    let raw = <&[u8; cert::LEN_V2]>::try_from(bytes).map_err(|_| {
-        err!(
-            "{} bytes, not a {}-byte certificate",
-            bytes.len(),
-            cert::LEN_V2
-        )
-    })?;
-    Certificate::parse(raw).map_err(|e| err!("not a certificate ({e:?})"))?;
-    Ok(Box::new(*raw))
+    let mut links = Vec::new();
+    let mut rest = bytes;
+    while !rest.is_empty()
+    {
+        let version = rest
+            .first_chunk::<16>()
+            .and_then(cert::Version::of_domain)
+            .with_context(|| {
+                format!(
+                    "{} bytes past certificate {}, which begin with no certificate domain tag \
+                     this tree reads",
+                    rest.len(),
+                    links.len()
+                )
+            })?;
+        let (one, next) = rest
+            .split_at_checked(version.encoded_len())
+            .with_context(|| {
+                format!(
+                    "{} bytes, short of a {}-byte certificate",
+                    rest.len(),
+                    version.encoded_len()
+                )
+            })?;
+        links.push(Certificate::parse(one).map_err(|e| err!("not a certificate ({e:?})"))?);
+        rest = next;
+    }
+    ensure!(
+        matches!(links.len(), 1 | 2),
+        "{} certificates, where a chain carries one or two (docs/signing.md § Certificate \
+         Format, Chains)",
+        links.len()
+    );
+    Ok(links)
 }
 
 #[cfg(test)]
@@ -606,21 +790,37 @@ mod tests
         let first = Identity::load(&dir, None, &work_tree(), &mut counter(1)).unwrap();
         assert_eq!(names(&dir), [CERT_FILE, SEED_FILE, STORE_FILE]);
 
-        let cert = Certificate::parse(first.certificate().unwrap()).unwrap();
+        let links = chain_links(first.certificates()).unwrap();
+        let [intermediate, cert] = links.as_slice()
+        else
+        {
+            panic!("{} certificates, not two", links.len());
+        };
         assert_eq!(cert.body.subject_key, first.public_key());
         let store = TrustStore::parse(first.store()).unwrap();
         let anchors: Vec<_> = store.anchors().collect();
         assert_eq!(anchors.len(), 1);
         let anchor = anchors[0];
         assert!(anchor.local && anchor.usage.certify);
-        assert_eq!(anchor.key_id, cert.body.issuer_key_id);
-        composite::verify(anchor.key, cert.signed(), cert.signature).unwrap();
+        assert_eq!(anchor.key_id, intermediate.body.issuer_key_id);
+        composite::verify(anchor.key, intermediate.signed(), intermediate.signature).unwrap();
+        assert_eq!(
+            Some(cert.body.issuer_key_id),
+            first.intermediate(),
+            "the signing key's certificate is the intermediate's"
+        );
+        assert_eq!(
+            key_id(intermediate.body.subject_key),
+            cert.body.issuer_key_id
+        );
+        composite::verify(intermediate.body.subject_key, cert.signed(), cert.signature).unwrap();
         let signature = first.sign(b"message").unwrap();
         composite::verify(first.public_key(), b"message", &signature).unwrap();
         // The seed is the signing key's two seeds, each drawn on its own:
-        // the root took the first two draws.
-        let mut drawn = [3u8; SEED_LEN];
-        drawn[32..].fill(4);
+        // the root and the intermediate took the first four draws, and
+        // neither of their seeds is written.
+        let mut drawn = [5u8; SEED_LEN];
+        drawn[32..].fill(6);
         assert_eq!(fs::read(dir.join(SEED_FILE)).unwrap(), drawn);
 
         let again = Identity::load(&dir, None, &work_tree(), &mut no_draw).unwrap();
@@ -762,6 +962,52 @@ mod tests
             format!("{error:#}").contains("composite signature format"),
             "{error:#}"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Defect caught: a deployer's identity whose signing key the root
+    // certifies directly, with a version-2 certificate as a build before
+    // three-key chains wrote, refused although every verifier accepts its
+    // records; or a chain of three certificates, or a trailing byte, loaded.
+    #[test]
+    fn a_chain_of_one_or_two_certificates_loads_and_a_longer_one_is_refused()
+    {
+        let root = scratch("two-key");
+        let dir = root.join("keys");
+        let issuer = Seed::drawn(&mut counter(1));
+        let seed = Seed::drawn(&mut counter(3));
+        let public = seed.public_key();
+        let body = CertificateBody {
+            version: cert::Version::V2,
+            subject_key: &public,
+            issuer_key_id: key_id(&issuer.public_key()),
+            serial: 1,
+            usage: Usage {
+                roles: RoleSet::ALL,
+                certify: false,
+            },
+            min_security_version: 0,
+            max_security_version: u32::MAX,
+            prefix: b"",
+        };
+        let mut signed = vec![0u8; cert::SIGNED_LEN_V2];
+        body.encode_signed(&mut signed).unwrap();
+        let mut v2 = vec![0u8; cert::LEN_V2];
+        body.encode(&issuer.sign(&signed).unwrap(), &mut v2)
+            .unwrap();
+        generate(&dir, &mut counter(20)).unwrap();
+        fs::write(dir.join(SEED_FILE), seed.0).unwrap();
+        fs::write(dir.join(CERT_FILE), &v2).unwrap();
+        let loaded = Identity::load(&dir, None, &work_tree(), &mut no_draw).unwrap();
+        assert_eq!(*loaded.public_key(), public);
+        assert_eq!(loaded.certificates(), &v2[..]);
+        assert_eq!(loaded.intermediate(), None);
+
+        for refused in [[&v2[..], &v2, &v2].concat(), [&v2[..], &[0]].concat()]
+        {
+            fs::write(dir.join(CERT_FILE), refused).unwrap();
+            Identity::load(&dir, None, &work_tree(), &mut no_draw).unwrap_err();
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

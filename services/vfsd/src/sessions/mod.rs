@@ -322,6 +322,11 @@ fn open(
         delete_caps(&caps);
         return Err(vfsd_errors::TABLE_FULL);
     }
+    if !crate::headroom::hold()
+    {
+        delete_caps(&caps);
+        return Err(vfsd_errors::OUT_OF_MEMORY);
+    }
     let (page_cap, page_region) = match request_page(charge, ipc_buf)
     {
         Ok(page) => page,
@@ -699,7 +704,8 @@ fn anchored_root(
     {
         return mint_root(rt, minter, id, anchor_node(index), rights);
     }
-    if full
+    // The anchor's cap is kept, and its walk may make an endpoint.
+    if full || !crate::headroom::hold()
     {
         return Err(vfsd_errors::TABLE_FULL);
     }

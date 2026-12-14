@@ -127,7 +127,7 @@ pub(super) enum Unreached
 {
     /// A bound: the session reaches `MAX_SESSION_DRIVERS` drivers already,
     /// or the driver holds as many endpoints as it serves, or has no room
-    /// for one more.
+    /// for one more, or vfsd's `CSpace` has none (`crate::headroom::hold`).
     Limit,
     /// The session ended, or the endpoint was not made or not taken.
     Failed,
@@ -150,6 +150,12 @@ pub(super) fn reach(
     ipc_buf: *mut u64,
 ) -> Result<(), Unreached>
 {
+    // The endpoint's caps are kept until the session ends.
+    if !crate::headroom::hold()
+    {
+        driver.drop_unreached();
+        return Err(Unreached::Limit);
+    }
     let sessions = &rt.sessions;
     let _making = sessions
         .making

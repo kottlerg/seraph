@@ -421,7 +421,7 @@ the driver's mint on that endpoint and dies with the session
 ([namespace-composition.md](namespace-composition.md) § Per-session driver endpoints), as do the
 caps vfsd mints on the session's endpoint (roots, anchor roots, the synthetic nodes reached from
 them). A walk that would reach a ninth driver is answered `OutOfResources`, as is one whose
-driver serves its most per-session endpoints.
+driver serves its most per-session endpoints, or for which vfsd's `CSpace` cannot be topped up.
 
 ### Owners notices
 
@@ -467,8 +467,10 @@ Open a session on the endpoint whose receive side the request carries (§ Sessio
 
 **Reply**: `SUCCESS` with `data[0]` the session's id; `INVALID_ARGUMENT` for fewer than three caps,
 or a `caps[1]` that is not a `SEND|GRANT` on an endpoint; `TABLE_FULL` at 1024 sessions;
-`OUT_OF_MEMORY` when the page cannot be charged to the node or mapped, or the wait set or its thread
-cannot be made; `IO_ERROR` when the receive side does not join the set.
+`OUT_OF_MEMORY` when the page cannot be charged to the node or mapped, the wait set or its thread
+cannot be made, or vfsd's `CSpace` cannot be topped up
+([namespace-composition.md](namespace-composition.md) § `CSpace` headroom); `IO_ERROR` when the
+receive side does not join the set.
 
 ---
 
@@ -497,7 +499,7 @@ one that is not absolute or holds an invalid component; `UNAUTHORIZED` for `/dat
 below, which only `OWNER_ROOT` reaches; `NOT_FOUND` when no directory is at the path, or the
 session's endpoint to its driver cannot be made; `TABLE_FULL` when the session holds 16 anchors,
 or reaches 8 drivers and the path needs another, or the driver serves its most per-session
-endpoints; `IO_ERROR` when the mint fails.
+endpoints, or vfsd's `CSpace` cannot be topped up for the anchor; `IO_ERROR` when the mint fails.
 
 ---
 

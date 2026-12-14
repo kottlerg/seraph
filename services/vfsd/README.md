@@ -32,6 +32,7 @@ vfsd/
 │   ├── main.rs              # Entry, root self-mount, service + namespace loops, MOUNT,
 │   │                        # UNMOUNT and GET_SWAP_PARTITION handlers
 │   ├── driver.rs            # Spawning fatfs driver instances
+│   ├── headroom.rs          # vfsd's own `CSpace` held above a low-water mark of slots
 │   ├── partition.rs         # Disk and partition discovery: block I/O over the gpt crate
 │   ├── restart.rs           # Restart of a dead fs driver on its own thread
 │   ├── role_guids.rs        # Compile-time arch-conditional root, ESP, data and swap GUIDs

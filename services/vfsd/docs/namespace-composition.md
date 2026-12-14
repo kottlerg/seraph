@@ -559,7 +559,8 @@ request served for an ended session reaches no row.
   handle then fails closed.
 - **Bound.** A session reaches at most 8 driver instances (`MAX_SESSION_DRIVERS`). A walk that
   would reach a ninth, or whose driver refuses the endpoint at its own bound (`TOO_MANY_OPEN`) or
-  for memory (`OUT_OF_MEMORY`), is answered `NsError::OutOfResources`, and `PATH_ROOT` and
+  for memory (`OUT_OF_MEMORY`), or for which vfsd's `CSpace` cannot be topped up (§ `CSpace`
+  headroom), is answered `NsError::OutOfResources`, and `PATH_ROOT` and
   `OWNER_ROOT` `TABLE_FULL`; any other failure to make the endpoint is answered `IoError`.
 - **End.** The session's end (`END_SESSION`, `RESET_SESSIONS`) revokes each parent, which ends
   every capability minted for the session wherever it went, then calls each driver
@@ -574,6 +575,32 @@ request served for an ended session reaches no row.
   hand-over, or its record, and is not kept. A session's next reach makes a fresh endpoint with the
   driver that replaced it, retyped from the same run, since an endpoint's debit is credited back
   when it dies.
+
+## `CSpace` headroom
+
+vfsd runs on the `CSpace` its creator seeds, and keeps capabilities for each session it serves:
+the session's receive side, the SEND it mints on, its charge-only handle and its record page; the
+run of each session that reaches a driver; the original, the parent and the driver's service SEND
+of each per-session endpoint; and the driver cap of each anchor. So its slots grow with the
+sessions, past what the seeded `CSpace` holds. vfsd holds its headroom above a low-water mark
+through `std::os::seraph::CSpaceHeadroom`, whose rule
+[runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § CSpace slot headroom states:
+below `CSPACE_LOW_WATER` plus a page's slots, or a growth budget below a page, it funds the
+slot-page pool from memmgr for `CSPACE_TOPUP_SLOTS`, twice the mark (`src/headroom.rs`).
+
+The mark is the most one request takes at once, for each vfsd thread that can take slots while
+one tops up: the caps the request carries, a relay's derivations of them and its reply's caps, the
+caps of a driver's reply to an endpoint's hand-over, a per-session endpoint made for it, and an
+anchor's walk, for the service threads, the namespace thread, a receive thread for each session
+wait set, the watch thread, the workers and a restart's thread: about 680 slots.
+
+vfsd holds it before each operation that keeps slots for a session: `OPEN_SESSION`, the making
+of a session's endpoint to a driver (§ Per-session driver endpoints), and an anchor's walk. A
+failed top-up is retried at the next hold, and a run of them is logged once. While the headroom is
+short of the mark and its top-up was refused, the operation keeps no capability, so the slots left
+and the IPC receive reserve the next top-up's reply needs stay free: `OPEN_SESSION` is answered
+`OUT_OF_MEMORY`, a walk that would make an endpoint `NsError::OutOfResources`, and `PATH_ROOT`
+and `OWNER_ROOT` `TABLE_FULL` ([vfs-ipc-interface.md](vfs-ipc-interface.md)).
 
 ---
 

@@ -24,6 +24,7 @@
 //! `services/fs/docs/fs-driver-protocol.md` for the driver-side protocol.
 
 mod driver;
+mod headroom;
 mod partition;
 mod restart;
 mod role_guids;

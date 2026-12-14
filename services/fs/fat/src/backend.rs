@@ -158,7 +158,7 @@ pub struct NodeTable
     /// (`fat_parse::node_slab` module docs).
     slab: NodeSlab<NodeKey, FatNode, RandomState, ChargedPages>,
     /// The node [`Self::invalidate_for_loc`] last freed, whose opens the
-    /// dispatch loop releases under the open-file table's lock after the
+    /// dispatching thread releases under the open-file table's lock after the
     /// request. One request frees at most one node (its `FS_REMOVE` or
     /// `FS_RENAME` unlinks one entry), so one id suffices and holding it
     /// allocates nothing.
@@ -248,7 +248,7 @@ impl NodeTable
     }
 
     /// The node a removal or rename freed since the last call, for the
-    /// dispatch loop to release its opens: no open cap resolves to the node
+    /// dispatching thread to release its opens: no open cap resolves to the node
     /// any more, so each open's pages would otherwise wait for an
     /// `FS_CLOSE`.
     pub fn take_orphaned_node(&mut self) -> Option<NodeId>
@@ -290,7 +290,7 @@ fn ns_error(err: FatError) -> NsError
 /// `NamespaceBackend` over a FAT volume.
 ///
 /// Holds borrowed access to fatfs's long-lived state. Constructed
-/// per-request by the main dispatch loop and dropped after the reply
+/// per-request by the dispatching thread and dropped after the reply
 /// is sent.
 pub struct FatfsBackend<'a>
 {

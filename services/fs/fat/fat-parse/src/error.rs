@@ -8,7 +8,7 @@
 
 use ipc::fs_errors;
 
-/// Why a FAT operation of the driver failed. The dispatch loop answers it
+/// Why a FAT operation of the driver failed. The dispatching thread answers it
 /// with [`Self::fs_code`]; a directory walk's caller answers the namespace
 /// protocol's own codes.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]

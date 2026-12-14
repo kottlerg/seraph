@@ -14,12 +14,17 @@
 //! `FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, and `FS_CLOSE`, and the stateless
 //! file labels.
 //! The unbadged service-level requests are vfsd's: `FS_MOUNT`, a
-//! BPB-validation probe at mount time, and `FS_UNMOUNT`, after which the
-//! driver exits. All disk I/O is performed via the block device IPC endpoint
+//! BPB-validation probe at mount time; `FS_UNMOUNT`, after which the
+//! driver exits; and `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT`,
+//! which add and end the endpoint vfsd makes for one of its sessions
+//! (module docs, Dispatch). All disk I/O is performed via the block device IPC endpoint
 //! received at creation time; a block call that finds that capability
 //! revoked ends the driver once the request in flight is answered
 //! ([`cache::block_call`]).
 //!
+//! Every cap a request returns is minted on the endpoint the request came
+//! in on (`Ep`), so a cap of a session's walk lives on that session's
+//! endpoint and dies with it.
 //! Per-node badges are minted by `NS_LOOKUP` and `NS_FORWARD` (badge = `(NodeId,
 //! NamespaceRights)`); per-node ops look the node up in `NodeTable`. Session
 //! badges are minted by `FS_SESSION` (badge = the session's id with
@@ -32,28 +37,43 @@
 //! resolves to its node for the stateless file ops. A session keeps one
 //! liveness Notification for all its opens, and ends, with them, once its
 //! client holds no copy of it (`fs_session::sessions::Sessions::sweep_sessions`), at the latest
-//! when memmgr signals the end of a donation (module docs, Session end). Write-side metadata patching uses the node's cached
-//! `DirEntryLocation`.
+//! when memmgr signals the end of a donation (module docs, Session end), or
+//! when vfsd ends the per-session endpoint it was started on
+//! (`FS_END_SESSION_ENDPOINT`). Write-side metadata patching uses the node's
+//! cached `DirEntryLocation`.
+//!
+//! Dispatch: the service loop, on `main`'s thread, receives on the service
+//! endpoint ([`service_loop`]). Each per-session endpoint vfsd adds joins one
+//! of `MAX_ENDPOINT_SETS` wait sets of `ENDPOINTS_PER_SET` endpoints
+//! (`fs_session::endpoints`), whose one receive thread, made with the set
+//! at its first endpoint and kept for the driver's life, serves it
+//! ([`set_loop`]). A thread serves a request, sends its reply and does the
+//! work between turns ([`between_turns`]) under one driver lock
+//! ([`Shared::lock`]), so one request is served at a time whichever endpoint
+//! it came in on: the dispatching thread is whichever holds the lock. A
+//! receive thread whose request found the block device gone wakes the
+//! service loop, which ends the driver under the lock once that reply is
+//! sent (`fs-driver-protocol.md` § Loss of the block device).
 //!
 //! Memory pressure: a pressure thread waits for a change of memmgr's level
 //! (`std::os::seraph::wait_memory_pressure`). Each wake at which the level
 //! reads `Low` or `Critical` begins or continues a shortage, whatever the
 //! level the last wake read, since a wake can carry a return to `Normal` and
-//! a new fall; the thread then marks a release pending and wakes the dispatch
-//! loop with an unbadged call on the service endpoint. The loop,
-//! at the top of its next turn, gives memmgr back the pages the cache holds
+//! a new fall; the thread then marks a release pending and wakes the service
+//! loop with an unbadged call on the service endpoint. The next dispatching
+//! thread, after its turn's reply, gives memmgr back the pages the cache holds
 //! idle but the few most recently used, which a miss evicts when memmgr
 //! refuses a page ([`cache::PageCache::release_idle_pages`]), and goes on
 //! serving; the cache grows again on demand, within what memmgr grants. The
-//! loop itself receives on the service endpoint alone, so a revocation of
-//! the endpoint ends the driver at its next receive.
+//! service loop receives on the service endpoint, so a revocation of that
+//! endpoint ends the driver at its next receive.
 //!
 //! Helper start: the eviction worker, the pressure thread, the donation-end
 //! thread and the [`eviction::MAX_WATCHDOGS`] release watchdogs are each
 //! spawned through `std::os::seraph::thread::BuilderExt::spawn_backed`,
 //! whose spawn returns only once the new thread has touched
 //! [`HELPER_STACK_TOUCH_BYTES`] of its demand-paged stack; `main` enters
-//! the dispatch loop, and so answers `FS_MOUNT`, after every spawn has
+//! the service loop, and so answers `FS_MOUNT`, after every spawn has
 //! returned. A helper acts when memory is short, and the first touch of a
 //! thread's stack takes pages from memmgr, so each takes its stack pages at
 //! start, before the driver serves, and needs no new memory to start acting.
@@ -63,8 +83,8 @@
 //! Notification registered with memmgr (`memmgr_labels::REGISTER_DONATION_END`), which memmgr
 //! signals when the handle state of a node fatfs holds a charged grant on
 //! ends: the node's release, or its owner's death. The thread marks a sweep
-//! pending and wakes the dispatch loop as the pressure thread does; the loop,
-//! at the top of its next turn, ends every session whose client holds no
+//! pending and wakes the service loop as the pressure thread does; the next
+//! dispatching thread, after its turn's reply, ends every session whose client holds no
 //! copy of its liveness cap any more, with one `CAP_INFO_SOLE_REFERENCE`
 //! inquiry per live session, and gives their pages back. Signals that come
 //! while a sweep is pending coalesce into it. Sessions are swept too on a
@@ -286,7 +306,7 @@ const HELPER_STACK_TOUCH_BYTES: usize = 32 * 1024;
 // ── Memory pressure ────────────────────────────────────────────────────────
 
 /// Set by the pressure thread when memmgr's level turns `Low` or
-/// `Critical`; the dispatch loop takes it at the top of a turn
+/// `Critical`; a dispatching thread takes it after its turn's reply
 /// ([`release_under_pressure`]).
 static RELEASE_PENDING: AtomicBool = AtomicBool::new(false);
 
@@ -322,11 +342,11 @@ fn spawn_pressure_thread(service: u64)
 }
 
 /// Wait for memmgr's level to change; at `Low` or `Critical`, mark a release
-/// pending and wake the dispatch loop ([`wake_loop`]). A wake at the level
+/// pending and wake the service loop ([`wake_loop`]). A wake at the level
 /// the last one read is acted on too, since the changes it carries can have
 /// passed through `Normal`, the cache growing again meanwhile. Ends when the
 /// wait fails, or when the wake fails, as it does once vfsd has revoked the
-/// service endpoint: the dispatch loop's receive then fails too and ends the
+/// service endpoint: the service loop's receive then fails too and ends the
 /// driver.
 fn pressure_thread(wake: u64)
 {
@@ -357,7 +377,7 @@ fn pressure_thread(wake: u64)
 
 /// Read memmgr's level again, since it can have recovered since the
 /// pressure thread's wake, and at `Low` or `Critical` give memmgr back the
-/// cache's idle pages. Run by the dispatch thread between requests
+/// cache's idle pages. Run by a dispatching thread between turns
 /// ([`PageCache::release_idle_pages`]).
 fn release_under_pressure(cache: &PageCache, ipc_buf: *mut u64)
 {
@@ -1822,9 +1842,10 @@ fn open_in_session(
 /// session pages back, write the `FSInfo` hints of a mounted
 /// volume, reply, and return `true`, after which the caller ends its turn
 /// and exits the process; a refused unmount leaves its refusal in `reply`,
-/// for the loop's next receive, and returns `false`. The single
-/// dispatch thread runs this between requests, so no request of this driver
-/// is in flight; the eviction worker finds the opens gone when it next takes
+/// for the loop's next receive, and returns `false`. The
+/// dispatching thread runs this between requests, so no request of this driver
+/// is in flight, as it holds the driver lock; the eviction worker finds the opens gone when it
+/// next takes
 /// their lock.
 fn handle_unmount(
     msg: &IpcMessage,
@@ -1906,7 +1927,7 @@ fn handle_read_memory_open_cap(
 /// `FS_WRITE_MEMORY` source page goes back in the reply, as § Label 12
 /// promises in every outcome, and any other cap (an `FS_OPEN` session cap or
 /// release SEND, an `FS_SESSION` handle) is deleted. Used for requests refused before any cap they
-/// carry is recorded or consumed (the dispatch loop's rights-gate and
+/// carry is recorded or consumed (the dispatching thread's rights-gate and
 /// unknown or unbadged label refusals, the cap-kind refusal, and the
 /// `FS_OPEN` handler's refusals before it records the SEND) and for
 /// `FS_MOUNT`, which carries no caps.
@@ -2513,7 +2534,8 @@ fn handle_write_memory(
     };
     // SAFETY: `va` is the page `write_memory_va` reserved from the
     // per-process arena for this handler alone, which runs only on the
-    // dispatch thread; nothing else maps it and no Rust object lies in it.
+    // dispatching thread, under the driver lock; nothing else maps it and no Rust object lies in
+    // it.
     let mapped = unsafe {
         std::os::seraph::mem_map_funded(
             restricted_cap,

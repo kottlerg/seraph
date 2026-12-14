@@ -14,7 +14,7 @@ node the client names; an open per `FS_OPEN`, made in a session; a held page per
 `FS_READ_MEMORY` hands out, which the driver can revoke on its own; and the end of a session,
 with its opens and pages, once its client holds no copy of its liveness cap. This crate keeps
 that state and makes the calls it needs. The driver keeps its storage, its node table, its
-dispatch loop and the reply of each request.
+service loop, its driver lock and the reply of each request.
 
 The crate owns:
 
@@ -30,8 +30,14 @@ The crate owns:
 - The request steps: `request` holds `FS_SESSION` after the driver's node check, the session
   and the record of an `FS_OPEN`, the room an `FS_READ_MEMORY` needs, the liveness
   Notification, and the mint of the session and open caps on the endpoint the driver passes.
+- The per-session endpoints: `endpoints::Endpoints` keeps the endpoints vfsd adds for its
+  sessions (`FS_ADD_SESSION_ENDPOINT`, [fs-driver-protocol.md](../docs/fs-driver-protocol.md)
+  § Per-session endpoints) under vfsd's keys, at most `MAX_SESSION_ENDPOINTS` (1024), in wait
+  sets of `ENDPOINTS_PER_SET` (64); a session records the tag of the endpoint it was started on
+  (`endpoints::tag_of`, zero for the service endpoint), and `Sessions::end_sessions_on` ends
+  every session of an ended endpoint.
 - The end of a donation: `donation` registers the donation-end Notification with memmgr, runs
-  the thread that waits on it, marks a sweep pending, and wakes the dispatch loop with a
+  the thread that waits on it, marks a sweep pending, and wakes the service loop with a
   `LOOP_WAKE` call; the sweep schedule (`sweep::SweepSchedule`) sweeps on `FS_SESSION` too.
 
 No filesystem notion is in the crate: a held page's backing and an open's state words are the
@@ -63,8 +69,8 @@ A driver implements `Driver`, and gives the crate these as data:
   `track`, and the reply: each step returns the `fs_errors` code it refused with and has
   deleted every cap it took.
 
-The driver serves every session request on one thread, its dispatch thread, which is the only
-thread that ends a session, so a session's charge-only handle outlives a memmgr call made with
+The driver serves one request at a time, under its driver lock, and only the thread that holds
+the lock ends a session, so a session's charge-only handle outlives a memmgr call made with
 the sessions unlocked. Other threads (the fat driver's eviction worker) may read and take held
 pages under the same lock.
 
@@ -96,6 +102,12 @@ copy of its liveness cap outside the driver, by `FS_UNMOUNT`, or by the driver's
   copies of its liveness cap, deletes its charge-only handle, and gives back every page; it
   touches no other session. Only a session whose client holds no copy of its liveness cap is
   swept.
+- **Endpoints.** A slot is *joining* from `Endpoints::add` until the driver has put its receive
+  side in its wait set, and only then *open*: `get`, what the set's receive thread reads, finds
+  an open slot alone. A key names at most one slot, and a slot no tag of the service endpoint. An
+  add past `MAX_SESSION_ENDPOINTS` is refused, and an end frees the slot for the next add. A
+  session keeps the tag it was started with until it ends, and the end of an endpoint ends the
+  sessions with its tag alone.
 - **Bounded work.** A sweep reads each live session once, and a scheduled sweep falls due only
   once the sessions started since the last reach the larger of `SWEEP_FLOOR` and those the last
   sweep left, so a sweep's work is spread over as many `FS_SESSION` requests. The id index keeps
@@ -126,6 +138,8 @@ refuses every page, and an id counter that runs out:
 | The index stays bounded and loses nothing | `the_index_grows_with_its_records_and_shrinks_after_them`, `a_refused_index_page_lengthens_the_chains_and_loses_no_record`, `links_refuse_headers_and_out_of_range_places`, and the property |
 | Sweeps fall due on their schedule | `src/sweep.rs`: `a_sweep_falls_due_after_the_floor_while_few_sessions_live`, `a_sweep_that_leaves_many_live_sessions_waits_for_as_many_more` |
 | A paged table keeps its records' words and pages | `src/paged.rs`: every test |
+| A session keeps its own endpoint tag | `a_session_keeps_its_own_endpoint_tag` |
+| An endpoint slot is found only once joined; a key names one slot; the bound refuses the next and an end makes room; no slot tags the service endpoint | `src/endpoints.rs`: `a_slot_is_found_only_once_joined`, `a_key_names_at_most_one_endpoint`, `the_bound_refuses_the_next_and_an_end_makes_room`, `end_all_frees_every_open_slot_alone`, `no_slot_tags_the_service_endpoint` |
 
 Which sessions a sweep ends depends on the kernel's answer to `CAP_INFO_SOLE_REFERENCE`, and the
 release of a held page on its revocation: the seraph-only part, which svctest's `fs_opens` and
@@ -149,6 +163,7 @@ session/
     ├── pool.rs                 # SessionPool: session, open and held-page records
     ├── pool_model.rs           # The pool's model-based property (test only)
     ├── sweep.rs                # SweepSchedule: when FS_SESSION sweeps
+    ├── endpoints.rs            # Endpoints: the per-session endpoints vfsd adds
     ├── charged.rs              # Grant, PageWindow, request_page, release_page (seraph)
     ├── sessions.rs             # Sessions: the driver's table and its cap calls (seraph)
     ├── request.rs              # FS_SESSION, FS_OPEN and FS_READ_MEMORY steps (seraph)

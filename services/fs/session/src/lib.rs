@@ -43,7 +43,7 @@ pub mod sweep;
 
 /// What a driver gives the session machinery: the release of what backs a
 /// held page, and the `CSpace` slots a request takes. Both are called on the
-/// driver's dispatch thread, the first with the sessions locked
+/// thread that holds the driver lock, the first with the sessions locked
 /// (README.md § The driver's part).
 pub trait Driver
 {

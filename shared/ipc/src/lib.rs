@@ -64,7 +64,10 @@ use syscall_abi::{
 // (`gate`) has no version constant: sessiond_labels.
 //
 //   Handshake-checked at first contact (`data[0]` unless noted):
-//     FS_LABELS_VERSION     — fs_labels::FS_MOUNT             (vfsd ↔ fatfs)
+//     FS_LABELS_VERSION     — fs_labels::FS_MOUNT             (vfsd ↔ fatfs),
+//                             and every fs_labels::FS_UNMOUNT and
+//                             per-session endpoint request
+//                             (fs_labels::ENDPOINT_TABLE)
 //     VFSD_LABELS_VERSION   — vfsd_labels::GET_SYSTEM_ROOT_CAP (init ↔ vfsd),
 //                             vfsd_labels::GET_SWAP_PARTITION
 //                             (swap service ↔ vfsd), and every
@@ -250,7 +253,7 @@ pub mod ns_labels;
 
 /// Wire-protocol version of [`fs_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const FS_LABELS_VERSION: u32 = 10;
+pub const FS_LABELS_VERSION: u32 = 11;
 pub mod fs_labels;
 
 /// Wire-protocol version of [`devmgr_labels`]; bumped as the block comment above

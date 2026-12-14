@@ -140,6 +140,10 @@ pub struct Mount
     /// The mounted partition's length in blocks, with `first_lba` the range
     /// a restart registers again for its new driver.
     pub length_lba: u64,
+    /// The driver instance: a number vfsd gives each driver it starts, never
+    /// reused, under which it keeps each session's endpoint to that driver,
+    /// so no endpoint made for a dead driver serves its successor.
+    pub instance: u64,
 }
 
 /// Why [`VfsdRootBackend::begin_unmount`] refused a node.
@@ -1355,6 +1359,18 @@ impl NamespaceBackend for VfsdRootBackend
     fn close(&mut self, _node: NodeId) {}
 }
 
+/// Where a walk to a path inside a filesystem enters it, as
+/// [`VfsdRootBackend::walk_start`] finds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalkStart
+{
+    /// The root of the mount on the node at this pool index.
+    Mount(u32),
+    /// The root filesystem's directory the node at this pool index falls
+    /// through to ([`VfsdRootBackend::fallthrough_of`]).
+    Fallthrough(u32),
+}
+
 /// Where a session root at a path lies in the tree, as
 /// [`VfsdRootBackend::session_root`] reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1431,37 +1447,132 @@ impl VfsdRootBackend
     }
 }
 
+impl VfsdRootBackend
+{
+    /// Where a walk to `path`, inside a filesystem, enters it, and how many
+    /// of the path's components the tree consumed to get there; the rest are
+    /// the filesystem's to walk. Walked one component at a time from `/`
+    /// through the visible synthetic nodes: the first node with a mount
+    /// lookups cross is [`WalkStart::Mount`]; a name no visible node has,
+    /// on a node with a fall-through, is [`WalkStart::Fallthrough`] unless
+    /// the relay refuses it ([`Self::relay_refused`]). `None` when the
+    /// path ends on a synthetic node, meets a mount being restarted, or
+    /// meets a name nothing serves.
+    #[must_use]
+    pub fn walk_start(&self, path: &[u8]) -> Option<(WalkStart, usize)>
+    {
+        let mut cur = 0u32;
+        for (consumed, component) in path_components(path).enumerate()
+        {
+            let Some(child) = self.find_visible_child(cur, component)
+            else
+            {
+                let falls = self.fallthrough_of(cur) != 0 && !self.relay_refused(cur, component);
+                return falls.then_some((WalkStart::Fallthrough(cur), consumed));
+            };
+            let node = self.node(child)?;
+            if node.mounted().is_some()
+            {
+                return Some((WalkStart::Mount(child), consumed.saturating_add(1)));
+            }
+            if node.holds_live_mount()
+            {
+                return None;
+            }
+            cur = child;
+        }
+        None
+    }
+}
+
 /// The synthetic tree as a session endpoint serves it: as
-/// [`VfsdRootBackend`]'s [`NamespaceBackend`], except that a sealed node is
-/// always a [`EntryTarget::Local`] empty directory, never crossed into the
-/// mount on it, so no walk on a session endpoint reaches owners' storage; an
-/// owner directory is reached only through its own root.
-pub struct SessionTree<'a>(pub &'a mut VfsdRootBackend);
+/// [`VfsdRootBackend`]'s [`NamespaceBackend`], except that
+///
+/// - a sealed node is always a [`EntryTarget::Local`] empty directory,
+///   never crossed into the mount on it, so no walk on a session endpoint
+///   reaches owners' storage; an owner directory is reached only through
+///   its own root;
+/// - a lookup that crosses a mount mints on the session's own endpoint to
+///   the mount's driver instance, which `endpoint_to` names, never on the
+///   mount's record, so the session's end, which revokes that endpoint,
+///   ends the cap. When the session holds none, the lookup is answered
+///   `NsError::IoError` and the mount's node kept ([`Self::wanted`]), for
+///   the caller to make the endpoint and serve the request again.
+pub struct SessionTree<'a>
+{
+    tree: &'a mut VfsdRootBackend,
+    endpoint_to: &'a dyn Fn(u64) -> Option<u64>,
+    wanted: Option<u32>,
+}
+
+impl<'a> SessionTree<'a>
+{
+    /// The tree `tree` as a session's endpoint serves it, the session's
+    /// endpoint to a driver instance (an unbadged SEND) named by
+    /// `endpoint_to`.
+    pub fn new(tree: &'a mut VfsdRootBackend, endpoint_to: &'a dyn Fn(u64) -> Option<u64>) -> Self
+    {
+        Self {
+            tree,
+            endpoint_to,
+            wanted: None,
+        }
+    }
+
+    /// The pool index of the mount node a lookup crossed for which the
+    /// session held no endpoint, if one did.
+    #[must_use]
+    pub const fn wanted(&self) -> Option<u32>
+    {
+        self.wanted
+    }
+}
 
 impl NamespaceBackend for SessionTree<'_>
 {
     fn lookup(&mut self, dir: NodeId, name: &[u8]) -> Result<EntryView, NsError>
     {
-        let tree = &*self.0;
-        if let Some(child) = tree
+        let tree = &*self.tree;
+        let child = tree
             .resolve(dir)
-            .and_then(|parent| tree.find_visible_child(parent, name))
-            .filter(|&child| tree.node(child).is_some_and(|n| n.sealed))
+            .and_then(|parent| tree.find_visible_child(parent, name));
+        if let Some((child, node)) = child.and_then(|c| Some((c, tree.node(c)?)))
         {
+            let target = if node.sealed
+            {
+                EntryTarget::Local(NodeId::from_raw_truncated(u64::from(child)))
+            }
+            else if let Some(mount) = node.mounted()
+            {
+                let Some(endpoint) = (self.endpoint_to)(mount.instance)
+                else
+                {
+                    self.wanted = Some(child);
+                    return Err(NsError::IoError);
+                };
+                EntryTarget::External {
+                    endpoint,
+                    node: NodeId::ROOT,
+                }
+            }
+            else
+            {
+                return self.tree.lookup(dir, name);
+            };
             return Ok(EntryView {
-                target: EntryTarget::Local(NodeId::from_raw_truncated(u64::from(child))),
+                target,
                 kind: NodeKind::Dir,
                 size_hint: 0,
                 max_rights: NamespaceRights::ALL,
                 visible_requires: NamespaceRights::NONE,
             });
         }
-        self.0.lookup(dir, name)
+        self.tree.lookup(dir, name)
     }
 
     fn readdir_entry(&mut self, dir: NodeId, idx: u32) -> Result<Option<EntryName>, NsError>
     {
-        let tree = &*self.0;
+        let tree = &*self.tree;
         if tree
             .resolve(dir)
             .and_then(|i| tree.node(i))
@@ -1471,22 +1582,22 @@ impl NamespaceBackend for SessionTree<'_>
             // mount on it holds is not served there.
             return Ok(None);
         }
-        self.0.readdir_entry(dir, idx)
+        self.tree.readdir_entry(dir, idx)
     }
 
     fn may_hide_entries(&mut self, dir: NodeId) -> bool
     {
-        self.0.may_hide_entries(dir)
+        self.tree.may_hide_entries(dir)
     }
 
     fn continues_walk(&mut self, dir: NodeId) -> bool
     {
-        self.0.continues_walk(dir)
+        self.tree.continues_walk(dir)
     }
 
     fn stat(&mut self, node: NodeId) -> Result<NodeStat, NsError>
     {
-        self.0.stat(node)
+        self.tree.stat(node)
     }
 
     fn read_inline(
@@ -1497,7 +1608,7 @@ impl NamespaceBackend for SessionTree<'_>
         dst: &mut [u8],
     ) -> Result<usize, NsError>
     {
-        self.0.read_inline(file, offset, max_len, dst)
+        self.tree.read_inline(file, offset, max_len, dst)
     }
 
     fn read_memory(
@@ -1507,17 +1618,17 @@ impl NamespaceBackend for SessionTree<'_>
         cookie: u64,
     ) -> Result<MemoryReply, NsError>
     {
-        self.0.read_memory(file, offset, cookie)
+        self.tree.read_memory(file, offset, cookie)
     }
 
     fn release_memory(&mut self, file: NodeId, cookie: u64)
     {
-        self.0.release_memory(file, cookie);
+        self.tree.release_memory(file, cookie);
     }
 
     fn close(&mut self, node: NodeId)
     {
-        self.0.close(node);
+        self.tree.close(node);
     }
 }
 
@@ -1547,6 +1658,7 @@ mod tests
             disk: 1,
             first_lba: cap + 500,
             length_lba: cap + 600,
+            instance: cap + 700,
         }
     }
 
@@ -2645,7 +2757,8 @@ mod tests
         assert!(b.install(b"/esp", mount(CAP + 2)).is_some());
         let data_node = NodeId::from_raw_truncated(u64::from(data));
         let sealed_node = NodeId::from_raw_truncated(u64::from(sealed));
-        let mut session = SessionTree(&mut b);
+        let endpoint_to = |instance| Some(instance + 1000);
+        let mut session = SessionTree::new(&mut b, &endpoint_to);
         assert_eq!(
             session.lookup(data_node, b"owners").map(|v| v.target),
             Ok(EntryTarget::Local(sealed_node))
@@ -2658,7 +2771,7 @@ mod tests
         assert_eq!(
             session.lookup(NodeId::ROOT, b"esp").map(|v| v.target),
             Ok(EntryTarget::External {
-                endpoint: CAP + 2,
+                endpoint: mount(CAP + 2).instance + 1000,
                 node: NodeId::ROOT
             })
         );
@@ -2667,6 +2780,7 @@ mod tests
                 .readdir_entry(NodeId::ROOT, 0)
                 .is_ok_and(|e| e.is_some())
         );
+        assert_eq!(session.wanted(), None);
         // The system tree still crosses it.
         assert_eq!(
             b.lookup(data_node, b"owners").map(|v| v.target),
@@ -2674,6 +2788,84 @@ mod tests
                 endpoint: CAP + 1,
                 node: NodeId::ROOT
             })
+        );
+    }
+
+    // Defect caught: a session's walk that crosses a mount minted on the
+    // driver's own endpoint, so the cap outlives the session's end, or on
+    // the session's endpoint to another driver instance than the mount's.
+    #[test]
+    fn a_session_tree_crosses_a_mount_only_on_the_sessions_endpoint_to_its_driver()
+    {
+        let mut b = VfsdRootBackend::new();
+        assert!(b.install(b"/esp", mount(CAP + 2)).is_some());
+        assert!(b.install(b"/srv/store", mount(CAP + 3)).is_some());
+        let esp = b.find(b"/esp").expect("/esp");
+        let srv = NodeId::from_raw_truncated(u64::from(b.find(b"/srv").expect("/srv")));
+        let store_instance = mount(CAP + 3).instance;
+        let endpoint_to = |instance| (instance == store_instance).then_some(4242);
+        let mut session = SessionTree::new(&mut b, &endpoint_to);
+        assert_eq!(
+            session.lookup(NodeId::ROOT, b"esp").err(),
+            Some(NsError::IoError)
+        );
+        assert_eq!(session.wanted(), Some(esp));
+        assert_eq!(
+            session.lookup(srv, b"store").map(|v| v.target),
+            Ok(EntryTarget::External {
+                endpoint: 4242,
+                node: NodeId::ROOT
+            })
+        );
+        assert!(
+            matches!(
+                session.lookup(NodeId::ROOT, b"srv").map(|v| v.target),
+                Ok(EntryTarget::Local(_))
+            ),
+            "a synthetic node is the tree's own"
+        );
+    }
+
+    // Defect caught: a walk to an anchor that starts on the wrong driver, or
+    // on one at all for a path the tree serves itself, a mount being
+    // restarted, or a name the relay refuses.
+    #[test]
+    fn a_walk_starts_at_the_first_mount_or_the_fall_through()
+    {
+        let mut b = VfsdRootBackend::new();
+        let (sealed, data) = sealed_tree(&mut b);
+        assert!(b.install(b"/srv/store", mount(CAP + 3)).is_some());
+        let store = b.find(b"/srv/store").expect("/srv/store");
+        assert_eq!(
+            b.walk_start(b"/srv/store/a/b"),
+            Some((WalkStart::Mount(store), 2))
+        );
+        assert_eq!(
+            b.walk_start(b"/srv/store"),
+            Some((WalkStart::Mount(store), 2))
+        );
+        assert_eq!(b.walk_start(b"/srv"), None, "a synthetic node");
+        assert_eq!(b.walk_start(b"/srv/other"), None, "no fall-through on /srv");
+        assert_eq!(b.walk_start(b"/data/owners/x"), None, "sealed, unmounted");
+        assert!(b.install(SEALED, mount(CAP + 4)).is_some());
+        assert_eq!(
+            b.walk_start(b"/data/owners/x"),
+            Some((WalkStart::Mount(sealed), 2))
+        );
+        assert_eq!(
+            b.walk_start(b"/data/machine/id"),
+            Some((WalkStart::Fallthrough(data), 1))
+        );
+        assert_eq!(
+            b.walk_start(b"/data/OWNERS"),
+            None,
+            "a name the relay refuses"
+        );
+        assert_eq!(b.begin_restart(store, 0), Ok(mount(CAP + 3)));
+        assert_eq!(
+            b.walk_start(b"/srv/store/a"),
+            None,
+            "a mount being restarted"
         );
     }
 }

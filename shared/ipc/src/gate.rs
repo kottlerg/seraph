@@ -986,12 +986,13 @@ mod tests
 
 /// Proofs of the gate's contract (`crate::property`, docs/testing.md
 /// § Bounded verification) over sessiond's tables, the pilot's: its service
-/// endpoint's, its stop endpoint's and its bootstrap endpoint's; and over
-/// vfsd's session-minter table.
+/// endpoint's, its stop endpoint's and its bootstrap endpoint's; over
+/// vfsd's session-minter table; and over an fs driver's per-session endpoint
+/// table.
 #[cfg(kani)]
 mod proofs
 {
-    use crate::{property, sessiond_labels, vfsd_labels};
+    use crate::{fs_labels, property, sessiond_labels, vfsd_labels};
 
     /// Every label, badge, capability set and request of up to 6 data words is
     /// decided by the service table's first check that fails, its badge
@@ -1068,6 +1069,47 @@ mod proofs
     fn every_minter_request_is_read_as_its_minters()
     {
         let _ = property::minter_request_decodes(&property::any_message::<4>(), kani::any());
+    }
+
+    /// As [`every_service_request_is_decided_by_the_first_failing_check`],
+    /// over an fs driver's per-session endpoint table's 2 rows.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_endpoint_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &fs_labels::ENDPOINT_TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// Every un-badged per-session endpoint request of up to 2 data words
+    /// that the table admits is read by `fs_labels::decode_endpoint` with
+    /// its nonzero key and this build's version, or refused with one of the
+    /// decoder's two codes, and read back as `fs_labels::endpoint_message`
+    /// builds it (`property::fs_endpoint_request_reads_back`). 2 words hold
+    /// every request. The longest loop is the byte compare of the 2 data
+    /// words, 16 bytes, so an unwind bound of 20 covers it and the search of
+    /// the 2 rows.
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn every_endpoint_request_reads_back()
+    {
+        property::fs_endpoint_request_reads_back(&property::any_message::<2>());
+    }
+
+    /// Every message read as a driver's reply to a per-session endpoint
+    /// request is done, refused or failed by its label, its data words and
+    /// its caps alone (`property::fs_endpoint_reply_reads_what_it_carries`).
+    /// The longest loop is the search of the 6 refusal codes, so an unwind
+    /// bound of 10 covers it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_endpoint_reply_reads_what_it_carries()
+    {
+        property::fs_endpoint_reply_reads_what_it_carries(&property::any_message::<4>());
     }
 
     /// An owner id's name, from any two words, is 32 lower-case hexadecimal

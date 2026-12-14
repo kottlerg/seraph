@@ -3,7 +3,7 @@
 
 // services/fs/fat/src/held.rs
 
-//! The dispatch loop's line for a request it held too long.
+//! The dispatching thread's line for a request it held too long.
 //!
 //! The loop takes a [`HeldRequest`] when it receives a request and drops it when its turn ends,
 //! which is before a reply the handler left for the next receive is sent. A request held
@@ -24,14 +24,15 @@ use crate::cache;
 /// vfsd's `FS_UNMOUNT_TIMEOUT_MS` (5 s, `services/vfsd/src/main.rs`), the
 /// tightest bound a client puts on a call to a filesystem driver: a request
 /// held this long has outlasted the bound of any such call queued behind it,
-/// since one thread serves them all. The other bounds on such a call, procmgr's
-/// `FILE_CAP_CALL_TIMEOUT_MS` and vfsd's `FALLTHROUGH_TIMEOUT_MS` and
-/// `PROBE_TIMEOUT_MS`, are 10 s. The constants are private to their crates,
-/// so vfsd's names this one as depending on it. A request that removes a large
-/// file can take seconds; one that reaches the bound makes an unmount queued
-/// behind it time out, so vfsd tears the mount down without the driver's
-/// cooperation, and its line names the request. A diagnostic bound that bounds
-/// no capacity: it decides only which requests are logged.
+/// since one request is served at a time, under the driver lock. The other
+/// bounds on such a call, procmgr's `FILE_CAP_CALL_TIMEOUT_MS` and vfsd's
+/// `FALLTHROUGH_TIMEOUT_MS` and `PROBE_TIMEOUT_MS`, are 10 s. The constants are
+/// private to their crates, so vfsd's names this one as depending on it. A
+/// request that removes a large file can take seconds; one that reaches the
+/// bound makes an unmount queued behind it time out, so vfsd tears the mount
+/// down without the driver's cooperation, and its line names the request. A
+/// diagnostic bound that bounds no capacity: it decides only which requests are
+/// logged.
 pub const SLOW_REQUEST: Duration = Duration::from_secs(5);
 
 /// One request's receipt: its opcode, the time, and the block-call totals.

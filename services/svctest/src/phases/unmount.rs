@@ -717,7 +717,7 @@ fn require_worker_reason(query: u64)
 
 /// The badges of the processes `LIST_PROCESSES` lists as the [`OWNERS`]
 /// mount's fs driver.
-fn data_drivers(authority: u64) -> Vec<u64>
+pub(super) fn data_drivers(authority: u64) -> Vec<u64>
 {
     let listed = core::cell::RefCell::new(Vec::new());
     let _ = super::crash::find_listed(authority, |badge, name| {
@@ -732,7 +732,7 @@ fn data_drivers(authority: u64) -> Vec<u64>
 
 /// The badge of a process listed as the [`OWNERS`] mount's fs driver that
 /// is not in `seen`.
-fn new_data_driver(authority: u64, seen: &[u64]) -> Option<u64>
+pub(super) fn new_data_driver(authority: u64, seen: &[u64]) -> Option<u64>
 {
     super::crash::find_listed(authority, |badge, name| {
         name == DATA_DRIVER_NAME && !seen.contains(&badge)

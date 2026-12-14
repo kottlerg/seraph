@@ -116,7 +116,13 @@ impl Client
             .build();
         // No ring is handed over before the open succeeds, so after any
         // refusal no leader holds one.
-        let Some(reply) = call(self.operator, &req)
+        let reply = call(self.operator, &req);
+        // The relay derivation is gone whatever the outcome: one the call
+        // moved has a stale handle, whose delete fails, and one a failed call
+        // or a refused transfer left here is freed (docs/ipc-design.md
+        // § Message Format).
+        let _ = syscall::cap_delete(relay);
+        let Some(reply) = reply
         else
         {
             stdio.refused();
@@ -222,7 +228,13 @@ impl Client
                 .cap(data)
                 .cap(space)
                 .build();
-            self.expect_success(&req, "SESSION_STDIO")?;
+            let answered = self.expect_success(&req, "SESSION_STDIO");
+            // The ring caps are gone whatever the outcome, as the relay above.
+            for cap in [memory, data, space]
+            {
+                let _ = syscall::cap_delete(cap);
+            }
+            answered?;
         }
         let req = IpcMessage::builder(sl::START_SESSION)
             .word(0, self.nonce)
@@ -296,7 +308,13 @@ impl Client
             .word(0, nonce)
             .cap(recv)
             .build();
-        match call(self.operator, &req).map(|r| r.label)
+        let label = call(self.operator, &req).map(|r| r.label);
+        // The copy is gone whatever the outcome: one the call moved has a
+        // stale handle, whose delete fails, and one a failed call or a
+        // refused transfer left here is freed (docs/ipc-design.md § Message
+        // Format). sessiond deletes the copy of a request it refuses.
+        let _ = syscall::cap_delete(recv);
+        match label
         {
             Some(sl::SUCCESS) =>
             {
@@ -305,9 +323,6 @@ impl Client
             }
             other =>
             {
-                // sessiond deletes the cap of a refused request; a failed
-                // call may have moved nothing.
-                let _ = syscall::cap_delete(recv);
                 std::os::seraph::log!(warn: "REGISTER_INTERFACE refused: {other:?}");
                 false
             }
@@ -335,13 +350,17 @@ fn register_end_queue() -> Option<u64>
         .cap(post)
         .build();
     let ep = std::os::seraph::startup_info().procmgr_endpoint;
-    if call(ep, &req).is_some_and(|r| r.label == procmgr_errors::SUCCESS)
+    let registered = call(ep, &req).is_some_and(|r| r.label == procmgr_errors::SUCCESS);
+    // The copy is gone whatever the outcome: one the call moved has a stale
+    // handle, whose delete fails, and one a failed call or a refused
+    // transfer left here is freed (docs/ipc-design.md § Message Format).
+    let _ = syscall::cap_delete(post);
+    if registered
     {
         Some(queue)
     }
     else
     {
-        let _ = syscall::cap_delete(post);
         let _ = syscall::cap_delete(queue);
         None
     }

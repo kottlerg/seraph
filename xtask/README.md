@@ -2594,8 +2594,8 @@ cell's artifacts of a CI run, or the host-mode baselines, and with `--bands` the
 saved logs of this host.
 
 ```
-cargo xtask bench-baseline --from-run ID [--all] [--baselines DIR]
-cargo xtask bench-baseline --host [--all] [--bands] [--baselines DIR] LOG...
+cargo xtask bench-baseline --from-run ID [--all] [--bench SUITE.NAME]... [--baselines DIR]
+cargo xtask bench-baseline --host [--all] [--bands] [--bench SUITE.NAME]... [--baselines DIR] LOG...
 ```
 
 | Option | Default | Description |
@@ -2604,20 +2604,25 @@ cargo xtask bench-baseline --host [--all] [--bands] [--baselines DIR] LOG...
 | `--host` | | Rewrite the host-mode baselines of the logs' architecture from `LOG...` |
 | `--all` | off | Rewrite every baseline file of the mode and architecture, and its `ENV`; with `--bands`, every band of a measurement the logs made |
 | `--bands` | off | With `--host`: calibrate `BANDS` from the same logs too (below) |
+| `--bench` | none | Rewrite this benchmark's file (`<suite>.<name>`) from the logs whatever its measurements' verdicts: one the change moved on purpose, inside its band or past it; repeatable |
 | `--baselines` | `xtask/baselines/bench` | The baselines root |
 
 The logs are read as `bench-check` reads them, and must be complete: a benchmark's `FAIL` line, a
 `PARTIAL` measurement, or a gating measurement whose loops idled or whose lines lack `idle_halts=`
 refuses the rewrite, since a baseline records no host time. Without `--all`, a benchmark's file
-is rewritten when one of its measurements has no baseline or is no longer measured, or one of its
-gating measurements (in host mode, any of them) is past its band, and is removed when none of its
-measurements remains; each rewritten file holds every measurement of its benchmark at its lowest
-value, as the statistic the logs measured it by. The files of a suite the logs measure nothing
-of are left as they are, with or without `--all`: that suite's boot did not run, as in a `bench`
-cell whose change owed no ktest boot. The `ENV` file is written when `--all` is given or it does not
-exist: the cell's own, from its artifact, with `--from-run`; this host's with `--host`. The command
-prints each file it wrote or removed. An artifact's logs are those at its top level and those one
-directory down, where the `bench` cell saves its ubench boots'.
+is rewritten when one of its measurements has no baseline or is no longer measured, one of its
+gating measurements (in host mode, any of them) is past its band, or `--bench` names it, and is
+removed when none of its measurements remains; each rewritten file holds every measurement of its
+benchmark at its lowest value, as the statistic the logs measured it by. `--bench` is how a change
+that moved a benchmark on purpose rewrites its file when the move stayed inside its band
+([docs/testing.md](../docs/testing.md#benchmarks-bench-cell) § Benchmarks); a name no log measures,
+mistyped or of a suite the logs measure nothing of, refuses the rewrite before any file is written.
+The files of a suite the logs measure nothing of are left as they are, with or without `--all`:
+that suite's boot did not run, as in a `bench` cell whose change owed no ktest boot. The `ENV` file
+is written when `--all` is given or it does not exist: the cell's own, from its artifact, with
+`--from-run`; this host's with `--host`. The command prints each file it wrote or removed. An
+artifact's logs are those at its top level and those one directory down, where the `bench` cell
+saves its ubench boots'.
 
 With `--bands` the command calibrates the host mode's `BANDS` from the same logs, before it
 writes any file, so a refusal writes nothing. A measurement's band is three times its spread
@@ -2652,7 +2657,7 @@ cargo xtask path-account write
 |---|---|---|
 | `--arch` | `x86_64` | The sysroot's architecture |
 | `--release` | off | The sysroot was built with `--release` |
-| `--reference` | | Saved logs of icount boots of the same tree, profile and image built without `--limited-debug`, whose lowest one-CPU p50s are the reference counts |
+| `--reference` | | Saved logs of icount boots of the same tree, profile and image built without `--limited-debug` (`run --icount --save-logs`), whose lowest values, as `bench-check` compares them, are the reference counts each traced value must lie within the gate's band of |
 | `--timeout` | `3600` | Seconds the whole boot may take |
 | `--reuse` | off | Account the boot log and the record the configuration's last trace left, without booting, against the same images |
 

@@ -261,7 +261,7 @@ fn driver_died(rt: &'static VfsdRuntime, queue: u64, ipc_buf: *mut u64)
                 critical: "mount lost, disk_index={} exit_reason={reason:#x}",
                 mount.disk
             );
-            crate::teardown_dead_mount(&mount, ipc_buf);
+            crate::teardown_dead_mount(rt, &mount, ipc_buf);
             crate::finish_unmount(rt, idx, ipc_buf);
         }
     }

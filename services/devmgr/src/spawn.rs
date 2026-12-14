@@ -45,10 +45,12 @@ pub struct CreateSource<'a>
 /// demand fault landing on it is then wrongly killed). Guarding it releases the
 /// cap on every not-consumed exit — a skipped spawn (e.g. headless framebuffer,
 /// absent virtio device) or any failure before `CREATE_PROCESS` moves the cap
-/// to procmgr. Call [`disarm`](Self::disarm) once ownership has moved on (the
-/// `CREATE_PROCESS` `ipc_call` returned, transferring the cap, or an inner spawn
-/// step has taken over its lifecycle) so the cap is not double-freed — the slot
-/// is freed and the kernel's LIFO freelist promptly reuses it for a live cap.
+/// to procmgr. Call [`disarm`](Self::disarm) once an inner spawn step has taken
+/// over the cap's lifecycle, so the cap is not deleted twice. Once the
+/// `CREATE_PROCESS` `ipc_call` returns, the guard is dropped: a cap the call
+/// moved has a stale handle, whose delete fails on the slot's generation even
+/// when the slot holds another cap by then, and one a failed call or a refused
+/// transfer left devmgr's is freed (docs/ipc-design.md § Message Format).
 pub struct ModuleCapGuard(u64);
 
 impl ModuleCapGuard
@@ -242,8 +244,9 @@ pub fn query_process(process_handle: u64, ipc_buf: *mut u64) -> Option<(u64, u64
 /// as a reason to try another queue; `InvalidState` when the copy cannot
 /// be derived (a `SYS_CAP_DERIVE` `OutOfMemory` is devmgr's own `CSpace`
 /// running out, not the queue, so it must not move the bind on), when the
-/// call fails, the copy released, or when procmgr refuses the bind
-/// otherwise (the child torn down already among the causes).
+/// call fails, or when procmgr refuses the bind otherwise (the child torn
+/// down already among the causes). The copy is released whatever the
+/// outcome.
 fn bind_fault_observer(
     process_handle: u64,
     eq: u64,
@@ -258,20 +261,19 @@ fn bind_fault_observer(
         .cap(post)
         .build();
     // SAFETY: every caller passes devmgr's registered IPC buffer.
-    match unsafe { ipc::ipc_call(process_handle, &msg, ipc_buf) }
+    let reply = unsafe { ipc::ipc_call(process_handle, &msg, ipc_buf) };
+    // The copy is gone whatever the outcome: one the call moved has a stale
+    // handle, whose delete fails, and one a failed call or a refused
+    // transfer left here is freed (docs/ipc-design.md § Message Format).
+    let _ = syscall::cap_delete(post);
+    match reply
     {
         Ok(reply) if reply.label == 0 => Ok(()),
         Ok(reply) if reply.label == ipc::procmgr_errors::OUT_OF_MEMORY =>
         {
             Err(syscall_abi::SyscallError::OutOfMemory as i64)
         }
-        Ok(_) => Err(syscall_abi::SyscallError::InvalidState as i64),
-        Err(_) =>
-        {
-            // The call did not transfer the copy.
-            let _ = syscall::cap_delete(post);
-            Err(syscall_abi::SyscallError::InvalidState as i64)
-        }
+        Ok(_) | Err(_) => Err(syscall_abi::SyscallError::InvalidState as i64),
     }
 }
 
@@ -568,10 +570,10 @@ fn serve_list_round(
 pub fn spawn_bound_driver(config: &BoundSpawnConfig, ipc_buf: *mut u64) -> DriverSpawn
 {
     let held = crate::headroom::hold();
-    // Release the source ELF cap on every exit before the create call
-    // consumes it. Disarmed once the ipc_call returns, which transfers the
-    // cap to procmgr.
-    let mut source_guard = ModuleCapGuard::new(config.source.cap);
+    // Release the source ELF cap on every exit before the create call, and
+    // once the call returns: a cap the call moved has a stale handle, whose
+    // delete fails.
+    let source_guard = ModuleCapGuard::new(config.source.cap);
     if !held
     {
         std::os::seraph::log!(warn: "driver spawn: CSpace short of its headroom");
@@ -669,6 +671,12 @@ pub fn spawn_bound_driver(config: &BoundSpawnConfig, ipc_buf: *mut u64) -> Drive
     {
         env.settle(reply.as_ref().map_or(0, |r| r.label));
     }
+    // Neither the source nor the badged creator stays devmgr's, whatever the
+    // outcome: a cap the call moved has a stale handle, whose delete fails,
+    // and one a failed call or a refused transfer left here is freed
+    // (docs/ipc-design.md § Message Format).
+    let _ = syscall::cap_delete(badged_creator);
+    drop(source_guard);
     // A failed call is no refusal, and is never retried: the call can end
     // after procmgr acted on it (a stop of devmgr's thread interrupting it),
     // so devmgr cannot tell whether a child was created, and a retry could
@@ -677,15 +685,8 @@ pub fn spawn_bound_driver(config: &BoundSpawnConfig, ipc_buf: *mut u64) -> Drive
     else
     {
         std::os::seraph::log!(warn: "driver create call failed");
-        // A call refused before delivery moved no cap, so the badged creator
-        // is still devmgr's; after delivery its handle is stale and the
-        // delete fails closed.
-        let _ = syscall::cap_delete(badged_creator);
         return DriverSpawn::Failed;
     };
-    // ipc_call returned: the source cap was transferred to procmgr whatever
-    // the reply label.
-    source_guard.disarm();
     if reply.label == procmgr_errors::SIGNATURE_REFUSED
     {
         std::os::seraph::log!(

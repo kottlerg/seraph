@@ -559,9 +559,10 @@ fn count(ctx: &Context, target: &Target, top: u64) -> Result<(u64, u64), Failure
 /// Call memmgr on procmgr's own endpoint ([`memmgr_call`]) with a
 /// `CAPTURE_CHUNKS` request of the data words `words`, the request of step
 /// `step`, carrying the caps `caps`, then `image` when there is one, and
-/// return the reply. A call that fails deletes the caps: one refused before
-/// memmgr received it leaves them procmgr's, and a handle the call moved is
-/// stale, its delete failing harmlessly.
+/// return the reply. The caps are deleted whatever the outcome: a call
+/// refused before memmgr received them, or a refused transfer, leaves them
+/// procmgr's, and a handle the call moved is stale, its delete failing
+/// harmlessly (docs/ipc-design.md § Message Format).
 fn call_with(
     ctx: &Context,
     step: &'static str,
@@ -576,11 +577,8 @@ fn call_with(
         msg = msg.cap(cap);
     }
     let reply = memmgr_call(ctx, step, &msg.build());
-    if reply.is_err()
-    {
-        crate::release_caps(caps);
-        crate::release_caps(image.as_slice());
-    }
+    crate::release_caps(caps);
+    crate::release_caps(image.as_slice());
     reply
 }
 

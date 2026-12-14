@@ -27158,6 +27158,16 @@ error: the argument '--from-run <ID>' cannot be used with '--host'
 ["bench-baseline","--host","a","b","--all","--baselines","d"]
 ok bench-baseline host all baselines=["d"] logs=["a","b"]
 
+["bench-baseline","--from-run","1","--bench","fsbench.open","--bench","ubench.fault_fill"]
+ok bench-baseline from_run=["1"] bench=["fsbench.open","ubench.fault_fill"]
+
+["bench-baseline","--host","a","--bench","fsbench.open"]
+ok bench-baseline host bench=["fsbench.open"] logs=["a"]
+
+["bench-baseline","--from-run","1","--bench"]
+InvalidValue
+error: a value is required for '--bench <SUITE.NAME>' but none was supplied
+
 ["bench-baseline","--host"]
 MissingRequiredArgument
 error: the following required arguments were not provided:

@@ -834,30 +834,66 @@ impl<S: PageStore, H: PageSource> SessionPool<S, H>
         self.word(link, O_ID)
     }
 
-    /// The fields of the open `open` names.
+    /// The words of the record at `link`, up to the two slots an open
+    /// takes, from one lookup of its page; `None` when the store does not
+    /// hold the page.
+    fn record(&self, link: Link) -> Option<&[u64]>
+    {
+        let base = link.word_index(0);
+        let end = base.saturating_add(2 * SLOT_WORDS).min(PAGE_WORDS);
+        self.store.page(link.page())?.0.get(base..end)
+    }
+
+    /// As [`Self::record`], to write.
+    fn record_mut(&mut self, link: Link) -> Option<&mut [u64]>
+    {
+        let base = link.word_index(0);
+        let end = base.saturating_add(2 * SLOT_WORDS).min(PAGE_WORDS);
+        self.store.page_mut(link.page())?.0.get_mut(base..end)
+    }
+
+    /// The fields of the open `open` names, read with one lookup of its
+    /// page: every read request reads them.
     #[must_use]
     pub fn open_fields(&self, open: Link) -> OpenFields
     {
-        let mut state = [0; OPEN_STATE_WORDS];
-        for (i, w) in state.iter_mut().enumerate()
+        let mut fields = OpenFields {
+            node: 0,
+            release_cap: 0,
+            state: [0; OPEN_STATE_WORDS],
+        };
+        if let Some(words) = self.record(open)
         {
-            *w = self.word(open, O_STATE.saturating_add(i));
+            fields.node = words.get(O_NODE).copied().unwrap_or(0);
+            fields.release_cap = words.get(O_RELEASE).copied().unwrap_or(0);
+            for (w, &from) in fields.state.iter_mut().zip(words.iter().skip(O_STATE))
+            {
+                *w = from;
+            }
         }
-        OpenFields {
-            node: self.word(open, O_NODE),
-            release_cap: self.word(open, O_RELEASE),
-            state,
-        }
+        fields
     }
 
-    /// Write `fields` to the open `open` names.
+    /// Write `fields` to the open `open` names, with one lookup of its
+    /// page.
     pub fn write_open(&mut self, open: Link, fields: OpenFields)
     {
-        self.set_word(open, O_NODE, fields.node);
-        self.set_word(open, O_RELEASE, fields.release_cap);
-        for (i, &w) in fields.state.iter().enumerate()
+        let Some(words) = self.record_mut(open)
+        else
         {
-            self.set_word(open, O_STATE.saturating_add(i), w);
+            return;
+        };
+        if let Some(w) = words.get_mut(O_NODE)
+        {
+            *w = fields.node;
+        }
+        if let Some(w) = words.get_mut(O_RELEASE)
+        {
+            *w = fields.release_cap;
+        }
+        for (w, &from) in words.iter_mut().skip(O_STATE).zip(fields.state.iter())
+        {
+            *w = from;
         }
     }
 

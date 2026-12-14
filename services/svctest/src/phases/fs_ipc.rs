@@ -1440,7 +1440,7 @@ pub fn fs_carried_caps_dropped_phase(_: &Caps)
     // phase holds two openers beside its Files), and the three slots of each
     // session earlier phases started and ended (the reclaim phase starts
     // sessions until a scheduled sweep, at most twice
-    // `fat_parse::sweep::SWEEP_FLOOR` in a svctest boot). Four times the
+    // `fs_session::sweep::SWEEP_FLOOR` in a svctest boot). Four times the
     // ceiling and 1024 more clears that at every RAM size.
     let requests = fatfs_slot_ceiling(ipc_buf)
         .checked_mul(4)

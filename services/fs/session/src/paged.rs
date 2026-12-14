@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// services/fs/fat/fat-parse/src/paged.rs
+// services/fs/session/src/paged.rs
 
 //! Arrays of fixed-width records kept in pages a caller grants one at a time,
 //! so a table that grows with what clients do takes no heap of its own.
 //!
-//! A [`PageSource`] hands out zeroed pages ([`crate::session_pool::Page`])
-//! by number and takes them back; the `fatfs` service backs it with one-page
-//! memmgr grants charged to a node of its choosing
-//! (services/fs/fat/docs/storage-layout.md § Components), and a host test
-//! with boxed pages. The source keeps [`SOURCE_WORDS`] words at the head of
+//! A [`PageSource`] hands out zeroed pages ([`crate::page::Page`])
+//! by number and takes them back; a filesystem driver backs it with one-page
+//! memmgr grants charged to a node of its choosing (the fat driver's,
+//! services/fs/fat/docs/storage-layout.md § Components), and a host test
+//! with boxed pages ([`test_source::BoxSource`]). The source keeps [`SOURCE_WORDS`] words at the head of
 //! each page for itself (what it needs to give the page back); the array uses the
 //! rest. A [`PagedWords`] places record `i` in data page `i / per_page`, and
 //! finds that page through a directory of two levels: a top page listing
@@ -23,7 +23,7 @@
 //! A source page is never given back implicitly: the owner shrinks the array
 //! with the source ([`PagedWords::shrink`]) before it drops it.
 
-use crate::session_pool::{PAGE_WORDS, PageStore};
+use crate::page::{PAGE_WORDS, PageStore};
 
 /// Words at the head of every page a [`PageSource`] hands out that are the
 /// source's own: no array reads or writes them.
@@ -366,14 +366,15 @@ impl Default for PagedU32
 }
 
 /// A host [`PageSource`] of boxed pages, with a bound on the pages it holds
-/// at once past which it refuses, for the tests of every paged table.
-#[cfg(test)]
-pub(crate) mod test_source
+/// at once past which it refuses, for the tests of every paged table: this
+/// crate's, and, through the `test-source` feature, a driver crate's.
+#[cfg(any(test, feature = "test-source"))]
+pub mod test_source
 {
     use std::collections::BTreeMap;
 
     use super::{PageSource, PageStore, SOURCE_WORDS};
-    use crate::session_pool::Page;
+    use crate::page::Page;
 
     /// Boxed pages by number. Writes a marker into each page's source words,
     /// and checks it at a give, so an array that writes them is caught.
@@ -390,13 +391,15 @@ pub(crate) mod test_source
     impl BoxSource
     {
         /// A source that refuses no take.
+        #[must_use]
         pub fn new() -> Self
         {
             Self::with_limit(usize::MAX)
         }
 
         /// A source that holds at most `limit` pages at once.
-        pub fn with_limit(limit: usize) -> Self
+        #[must_use]
+        pub const fn with_limit(limit: usize) -> Self
         {
             Self {
                 pages: BTreeMap::new(),
@@ -407,9 +410,24 @@ pub(crate) mod test_source
         }
 
         /// Pages held.
+        #[must_use]
         pub fn held(&self) -> usize
         {
             self.pages.len()
+        }
+
+        /// The marker written into the source words of page `no`.
+        fn marker(no: u32) -> [u64; SOURCE_WORDS]
+        {
+            [0x5eed_0000 | u64::from(no), !u64::from(no)]
+        }
+    }
+
+    impl Default for BoxSource
+    {
+        fn default() -> Self
+        {
+            Self::new()
         }
     }
 
@@ -435,24 +453,25 @@ pub(crate) mod test_source
                 return None;
             }
             let no = self.next;
-            self.next += 1;
+            self.next = self.next.checked_add(1)?;
             let mut page = Box::new(Page::zeroed());
-            page.0[0] = 0x5eed_0000 | u64::from(no);
-            page.0[1] = !u64::from(no);
+            if let Some(words) = page.0.get_mut(..SOURCE_WORDS)
+            {
+                words.copy_from_slice(&Self::marker(no));
+            }
             self.pages.insert(no, page);
-            self.taken += 1;
+            self.taken = self.taken.saturating_add(1);
             Some(no)
         }
 
         fn give(&mut self, no: u32)
         {
-            let page = self
-                .pages
-                .remove(&no)
-                .expect("a page the source handed out");
+            let page = self.pages.remove(&no);
+            assert!(page.is_some(), "a page the source handed out");
             assert_eq!(
-                page.0[..SOURCE_WORDS],
-                [0x5eed_0000 | u64::from(no), !u64::from(no)]
+                page.as_ref().and_then(|p| p.0.get(..SOURCE_WORDS)),
+                Some(&Self::marker(no)[..]),
+                "an array wrote the source words of page {no}"
             );
         }
     }

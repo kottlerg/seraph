@@ -66,6 +66,7 @@ members = [
     "services/gdbstub",
     "services/fs/fat",
     "services/fs/fat/fat-parse",
+    "services/fs/session",
     "abi/boot-protocol",
     "abi/init-protocol",
     "abi/process-abi",

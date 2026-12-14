@@ -1,28 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// services/fs/fat/src/session.rs
+// services/fs/session/src/charged.rs
 
-//! The pages a filesystem session's client pays for, and the memmgr calls
-//! that take and return them (services/fs/docs/fs-driver-protocol.md
-//! § Label 23).
+//! Pages charged to a memmgr node, and the window of the driver's address
+//! space that maps them (services/fs/docs/fs-driver-protocol.md § Label 23).
 //!
-//! A session keeps its records in pages charged to its client's node. Each
-//! page is a one-page grant fatfs asks memmgr for with `REQUEST_CHARGE_NODE`
-//! and a copy of the session's charge-only handle ([`request_page`]), maps
-//! writable into a window of its own address space ([`PageWindow`]), and
-//! gives back with `RELEASE_MEMORY_CAPS` when the session no longer needs it
-//! ([`release_page`]), so the charge returns to the node with it. The window
-//! is reserved once, at start, for as many pages as the machine has RAM (at
-//! most `fat_parse::session_pool::MAX_PAGES`), and holds no page until a
-//! session takes one; what fatfs keeps of it is one bit per page up to the
-//! highest page in use at once. The layout and lifetimes of the records the
-//! pages hold are `fat_parse::session_pool`'s.
+//! A session keeps its records in pages charged to its client's node, and a
+//! driver charges the tables that grow with what its clients do to a node of
+//! its own. Each page is a one-page grant the driver asks memmgr for with
+//! `REQUEST_CHARGE_NODE` and a copy of a charge-only handle to the node
+//! ([`request_page`]), maps writable into a window of its own address space
+//! ([`PageWindow`]), and gives back with `RELEASE_MEMORY_CAPS` when it no
+//! longer needs it ([`release_page`]), so the charge returns to the node with
+//! it. A window is reserved once, at start, for as many pages as the machine
+//! has RAM (at most [`crate::pool::MAX_PAGES`]), and holds no page until one
+//! is mapped; what the driver keeps of it is one bit per page up to the
+//! highest page in use at once. The layout and lifetimes of the session
+//! records the pages hold are [`crate::pool`]'s.
 
-use fat_parse::session_pool::{MAX_PAGES, Page, PageStore};
+use crate::page::{Page, PageStore};
+use crate::pool::MAX_PAGES;
 use ipc::{IpcMessage, fs_errors, memmgr_errors, memmgr_labels};
 use std::os::seraph::{mem_map_funded, reserve_pages, startup_info};
-use syscall_abi::{MAP_WRITABLE, PAGE_SIZE, SyscallError};
+use syscall_abi::{MAP_WRITABLE, MSG_DATA_WORDS_MAX, PAGE_SIZE, SyscallError};
 
 /// One page memmgr granted a session: its Memory cap and the region id that
 /// gives it back.
@@ -36,13 +37,15 @@ pub struct Grant
 impl Grant
 {
     /// The two words a session record keeps of the page
-    /// (`fat_parse::session_pool::Frame`).
+    /// ([`crate::pool::Frame`]).
+    #[must_use]
     pub const fn words(self) -> [u64; 2]
     {
         [self.cap, self.region_id]
     }
 
     /// The grant the two words of a record's frame name.
+    #[must_use]
     pub const fn from_words(words: [u64; 2]) -> Self
     {
         Self {
@@ -52,7 +55,7 @@ impl Grant
     }
 }
 
-/// The window of fatfs's address space that maps session pages, by page
+/// The window of the driver's address space that maps charged pages, by page
 /// number: page `n` lies at `base + n * PAGE_SIZE`. Implements
 /// [`PageStore`] over the pages it maps.
 pub struct PageWindow
@@ -61,7 +64,7 @@ pub struct PageWindow
     base: u64,
     /// Pages the window holds.
     capacity: u32,
-    /// fatfs's own address space.
+    /// The driver's own address space.
     aspace: u64,
     /// One bit per page up to the highest page mapped at once: set while the
     /// page is mapped.
@@ -72,11 +75,12 @@ pub struct PageWindow
 
 impl PageWindow
 {
-    /// Reserve the window in `aspace`, fatfs's own address space: one page
+    /// Reserve the window in `aspace`, the driver's own address space: one page
     /// per page of the machine's `ram_pages` of RAM, at most [`MAX_PAGES`],
     /// halved while the arena cannot give that much. The reservation is held
     /// for the process's life (`ReservedRange` has no `Drop`). A window of
     /// no page, which maps none, when not even one page can be had.
+    #[must_use]
     pub fn reserve(ram_pages: u64, aspace: u64) -> Self
     {
         let mut want = ram_pages.clamp(1, u64::from(MAX_PAGES));
@@ -149,11 +153,15 @@ impl PageWindow
     }
 
     /// Map `cap`, a one-page grant, writable at the lowest free page of the
-    /// window. Returns its page number, or the `fs_errors` code of the
-    /// refusal, the grant then the caller's still: `TOO_MANY_OPEN` when the
-    /// window is full, `OUT_OF_MEMORY` when the heap cannot grow the page
-    /// bits or the page tables the map needs cannot be funded, and
-    /// `IO_ERROR` when the kernel refuses the map otherwise.
+    /// window. Returns its page number.
+    ///
+    /// # Errors
+    ///
+    /// The `fs_errors` code of the refusal, the grant then the caller's
+    /// still: `TOO_MANY_OPEN` when the window is full, `OUT_OF_MEMORY` when
+    /// the heap cannot grow the page bits or the page tables the map needs
+    /// cannot be funded, and `IO_ERROR` when the kernel refuses the map
+    /// otherwise.
     pub fn map(&mut self, cap: u64) -> Result<u32, u64>
     {
         let no = self.free_page().ok_or(fs_errors::TOO_MANY_OPEN)?;
@@ -248,17 +256,25 @@ impl PageStore for PageWindow
     }
 }
 
-/// Ask memmgr for one page charged to the node of `handle`, a session's
-/// charge-only handle (`REQUEST_MEMORY_CAPS` with `REQUEST_CHARGE_NODE`
-/// and a copy of the handle). The `fs_errors` code the request that needed
-/// the page is answered when memmgr gives none: `LIMIT` at the max of the
+/// Ask memmgr for one page charged to the node of `handle`, a charge-only
+/// handle (`REQUEST_MEMORY_CAPS` with `REQUEST_CHARGE_NODE` and a copy of
+/// the handle).
+///
+/// # Safety
+///
+/// `ipc_buf` is the calling thread's registered IPC buffer.
+///
+/// # Errors
+///
+/// The `fs_errors` code the request that needed the page is answered when
+/// memmgr gives none: `LIMIT` at the max of the
 /// node or an ancestor, `INVALID_ARGUMENT` for a handle memmgr refuses,
 /// `OUT_OF_MEMORY` when memmgr refuses the page for want of memory (the
 /// free pool at a floor the node may not take, as outside the system reserve
-/// while memory is critical), `TOO_MANY_OPEN` when fatfs's `CSpace` has no
+/// while memory is critical), `TOO_MANY_OPEN` when the driver's `CSpace` has no
 /// slot for the copy, and `IO_ERROR` when the call fails or the reply
 /// carries no usable page.
-pub fn request_page(handle: u64, ipc_buf: *mut u64) -> Result<Grant, u64>
+pub unsafe fn request_page(handle: u64, ipc_buf: *mut u64) -> Result<Grant, u64>
 {
     let info = startup_info();
     let copy = syscall::cap_copy(handle, info.self_cspace, syscall::RIGHTS_EP_SEND)
@@ -268,11 +284,12 @@ pub fn request_page(handle: u64, ipc_buf: *mut u64) -> Result<Grant, u64>
         .word(0, 1 | (u64::from(flags) << 32))
         .cap(copy)
         .build();
-    // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
+    // SAFETY: ipc_buf is the calling thread's registered IPC buffer, as the
+    // caller guarantees.
     let Ok(reply) = (unsafe { ipc::ipc_call(info.memmgr_endpoint, &msg, ipc_buf) })
     else
     {
-        // A call that fails moves no cap: the copy is still fatfs's.
+        // A call that fails moves no cap: the copy is still the driver's.
         let _ = syscall::cap_delete(copy);
         return Err(fs_errors::IO_ERROR);
     };
@@ -310,17 +327,58 @@ pub fn request_page(handle: u64, ipc_buf: *mut u64) -> Result<Grant, u64>
 
 /// Give `grant`, unmapped, back to memmgr, which returns its charge to the
 /// node it was charged to. A refused release is logged: the page then stays
-/// charged until fatfs exits.
+/// charged until the driver exits.
 pub fn release_page(grant: Grant)
 {
     let _ = syscall::cap_delete(grant.cap);
-    let released = crate::cache::release_regions(
-        startup_info().memmgr_endpoint,
-        &[grant.region_id],
-        std::os::seraph::current_ipc_buf(),
-    );
+    // SAFETY: current_ipc_buf is this thread's registered IPC buffer.
+    let released = unsafe {
+        release_regions(
+            startup_info().memmgr_endpoint,
+            &[grant.region_id],
+            std::os::seraph::current_ipc_buf(),
+        )
+    };
     if !released
     {
         std::os::seraph::log!(warn: "session: a page was not given back");
+    }
+}
+
+/// Region ids [`release_regions`] sends per `RELEASE_MEMORY_CAPS`: a count
+/// word and as many ids as the message's other data words hold.
+pub const RELEASE_BATCH: usize = MSG_DATA_WORDS_MAX - 1;
+
+/// Give memmgr back the pages of `ids`, at most [`RELEASE_BATCH`] region
+/// ids, whose caps the driver has already unmapped and deleted. Returns
+/// whether memmgr took them. A refused or failed release is logged: the
+/// pages stay charged to the fs, unreachable from it, until it exits.
+///
+/// # Safety
+///
+/// `ipc_buf` is the calling thread's registered IPC buffer.
+#[must_use]
+pub unsafe fn release_regions(memmgr_ep: u64, ids: &[u64], ipc_buf: *mut u64) -> bool
+{
+    let mut req = IpcMessage::builder(memmgr_labels::RELEASE_MEMORY_CAPS).word(0, ids.len() as u64);
+    for (i, &id) in ids.iter().enumerate()
+    {
+        req = req.word(i.saturating_add(1), id);
+    }
+    let req = req.build();
+    loop
+    {
+        // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
+        match unsafe { ipc::ipc_call(memmgr_ep, &req, ipc_buf) }
+        {
+            Ok(reply) if reply.label == memmgr_errors::SUCCESS => return true,
+            Err(e) if e == SyscallError::Interrupted as i64 =>
+            {}
+            Ok(_) | Err(_) =>
+            {
+                std::os::seraph::log!(warn: "cache: memmgr refused {} released pages", ids.len());
+                return false;
+            }
+        }
     }
 }

@@ -323,6 +323,7 @@ version = "0.1.6"
 dependencies = [
  "byte-size",
  "fatfs-parse",
+ "fs-session",
  "ipc",
  "namespace-protocol",
  "recv-pool",
@@ -334,6 +335,7 @@ dependencies = [
 name = "fatfs-parse"
 version = "0.1.6"
 dependencies = [
+ "fs-session",
  "ipc",
 ]
 
@@ -376,6 +378,16 @@ version = "0.1.6"
 dependencies = [
  "cli-tester",
  "free",
+]
+
+[[package]]
+name = "fs-session"
+version = "0.1.6"
+dependencies = [
+ "ipc",
+ "namespace-protocol",
+ "syscall",
+ "syscall-abi",
 ]
 
 [[package]]

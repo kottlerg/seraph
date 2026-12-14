@@ -386,9 +386,11 @@ the receive-only copy, outside the parent's subtree, stays a member of vfsd's wa
 handle the request carries (memmgr's `REQUEST_CHARGE_NODE`), and a place in the wait set of the
 slot's group of 64. The page holds the session's anchors; vfsd maps it at the slot's page of a
 window it reserves for them. Each wait set, and the receive thread that serves it, is made at the
-first session of its group, and kept. The session's id is its slot in bits 0 to 15 and the slot's
-generation in bits 16 to 47; a slot's generation moves on each time it is freed and is never 0, so
-an ended session's id names no later one.
+first session of its group, and kept. Until the receive side has joined the set, no request finds
+the session: an `END_SESSION` or `RESET_SESSIONS` served meanwhile does not reach it, and an
+`OPEN_SESSION` whose join fails gives its slot and page back. The session's id is its slot in bits
+0 to 15 and the slot's generation in bits 16 to 47; a slot's generation moves on each time it is
+freed and is never 0, so an ended session's id names no later one.
 
 On the session's endpoint vfsd serves the namespace protocol
 ([shared/namespace-protocol/README.md](../../../shared/namespace-protocol/README.md)) on two kinds

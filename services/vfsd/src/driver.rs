@@ -524,16 +524,18 @@ fn spawn_via_module(
     {
         env.settle(create_reply.as_ref().map_or(0, |r| r.label));
     }
+    // A call refused before delivery transfers no cap, and an answered one
+    // moved all three unless the kernel refused the transfer, which leaves
+    // them vfsd's (docs/ipc-design.md § Message Format): each that moved has
+    // a stale handle, whose delete fails closed, and each that did not is
+    // deleted.
+    let _ = syscall::cap_delete(module_copy);
+    let _ = syscall::cap_delete(badged_creator);
+    let _ = syscall::cap_delete(relay);
     let Ok(create_reply) = create_reply
     else
     {
-        // A call refused before delivery transfers no cap, so all three are
-        // still vfsd's; after delivery the handles are stale and each delete
-        // fails closed.
         std::os::seraph::log!(warn: "fatfs CREATE_PROCESS ipc_call failed");
-        let _ = syscall::cap_delete(module_copy);
-        let _ = syscall::cap_delete(badged_creator);
-        let _ = syscall::cap_delete(relay);
         pool.abandon_bootstrap(badge, handle);
         return None;
     };

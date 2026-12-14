@@ -29,42 +29,37 @@ pub fn requested_name(req: &IpcMessage) -> Option<&[u8]>
 }
 
 /// The role a `READ_VERIFIED` request's role word names
-/// (`ipc::procmgr_labels::READ_VERIFIED_ROLE_WORD`): data or configuration,
-/// the two roles of a file a reader takes as trusted input, or driver, an
-/// image whose declaration its reader parses before it creates the driver
-/// from the same run (docs/driver-binding.md § Driver Declarations). `None`
-/// for any other value, so a service or program image or a bundle-only
-/// object is never handed to a reader. A file read this way is never code to
-/// its reader: only a create runs a driver image, verified again.
+/// (`ipc::procmgr_labels::READ_VERIFIED_ROLE_WORD`), a role's number: one
+/// of `objsig::RoleSet::READABLE`, the roles of a file a reader takes as
+/// trusted input, and driver, an image whose declaration its reader parses
+/// before it creates the driver from the same run
+/// (docs/driver-binding.md § Driver Declarations). `None` for any other
+/// value, so a service, program or app image or a bundle-only object is
+/// never handed to a reader. A file read this way is never code to its
+/// reader: only a create runs a driver image, verified again.
 #[must_use]
 pub const fn readable_role(word: u64) -> Option<Role>
 {
-    match word
+    match Role::from_number(word)
     {
-        ipc::procmgr_labels::READ_VERIFIED_DATA => Some(Role::Data),
-        ipc::procmgr_labels::READ_VERIFIED_CONFIGURATION => Some(Role::Configuration),
-        ipc::procmgr_labels::READ_VERIFIED_DRIVER => Some(Role::Driver),
+        Some(role) if RoleSet::READABLE.contains(role) => Some(role),
         _ => None,
     }
 }
 
 /// The most bytes a `READ_VERIFIED` file in `role` may hold, its trailer
 /// included: `READ_VERIFIED_IMAGE_MAX` for a driver image,
-/// `READ_VERIFIED_MAX` for a data or configuration file.
+/// `READ_VERIFIED_MAX` for a file of any other role.
 #[must_use]
 pub const fn read_bound(role: Role) -> u64
 {
-    match role
+    if matches!(role, Role::Driver)
     {
-        Role::Driver => ipc::procmgr_labels::READ_VERIFIED_IMAGE_MAX,
-        Role::Kernel
-        | Role::Init
-        | Role::BootModule
-        | Role::Service
-        | Role::Program
-        | Role::Data
-        | Role::Configuration
-        | Role::Enrolment => ipc::procmgr_labels::READ_VERIFIED_MAX,
+        ipc::procmgr_labels::READ_VERIFIED_IMAGE_MAX
+    }
+    else
+    {
+        ipc::procmgr_labels::READ_VERIFIED_MAX
     }
 }
 
@@ -90,27 +85,18 @@ impl VerifiedRead<'_>
     }
 
     /// Whether a sender whose signature policy is `policy` may make the
-    /// read: a data or configuration file any sender may; a driver image only
-    /// a sender whose policy loads drivers, for which the read is the first
-    /// half of a create it may make.
+    /// read: a file of `objsig::RoleSet::READ_ANY` any sender may; a driver
+    /// image only a sender whose policy loads drivers, for which the read is
+    /// the first half of a create it may make.
     #[must_use]
     pub const fn admitted_by(&self, policy: RoleSet) -> bool
     {
-        match self.role
-        {
-            Role::Data | Role::Configuration => true,
-            role @ (Role::Kernel
-            | Role::Init
-            | Role::BootModule
-            | Role::Service
-            | Role::Driver
-            | Role::Program
-            | Role::Enrolment) => policy.contains(role),
-        }
+        RoleSet::READ_ANY.contains(self.role) || policy.contains(self.role)
     }
 }
 
-/// The read a `READ_VERIFIED` request `req` asks for: its length,
+/// The read a `READ_VERIFIED` request `req` asks for, its words decoded by
+/// `ipc::procmgr_labels::ReadVerifiedRequest::decode`: its length,
 /// `data[0]`, when it is 1 to its role's [`read_bound`];
 /// its role word, when it names a [`readable_role`]; and its name block,
 /// when that is a canonical install path (`objsig::name_is_install_path`).
@@ -120,20 +106,17 @@ impl VerifiedRead<'_>
 #[must_use]
 pub fn verified_read(req: &IpcMessage) -> Option<VerifiedRead<'_>>
 {
-    use ipc::procmgr_labels::READ_VERIFIED_ROLE_WORD;
-    let len = req.word(0);
-    if req.word_count() <= READ_VERIFIED_ROLE_WORD || len == 0
+    let request = ipc::procmgr_labels::ReadVerifiedRequest::decode(req)?;
+    let role = readable_role(request.role)?;
+    if request.len > read_bound(role) || !objsig::name_is_install_path(request.name)
     {
         return None;
     }
-    let role = readable_role(req.word(READ_VERIFIED_ROLE_WORD))?;
-    if len > read_bound(role)
-    {
-        return None;
-    }
-    let name = ipc::procmgr_labels::read_verified_name(req)
-        .filter(|name| objsig::name_is_install_path(name))?;
-    Some(VerifiedRead { len, role, name })
+    Some(VerifiedRead {
+        len: request.len,
+        role,
+        name: request.name,
+    })
 }
 
 /// The un-badged creator's set (init, and svcmgr's mint source): every role
@@ -286,15 +269,29 @@ mod tests
         assert_eq!(verified_read(&IpcMessage::new(READ_VERIFIED)), None);
     }
 
-    // Defect guarded: a verified read accepting a service, program or bundle
-    // role, so a reader is handed a signed program as input it trusts; or a
-    // role word read in another numbering than the signed one.
+    // Defect guarded: a verified read accepting a service, program, app or
+    // bundle role, so a reader is handed a signed program or an app's seal as
+    // input it trusts; a role a later reader names (machine-configuration,
+    // owner-trust, boot-configuration) refused; or a role word read in
+    // another numbering than the signed one.
     #[test]
-    fn a_read_names_the_data_configuration_or_driver_role_alone()
+    fn a_read_names_a_readable_role_alone()
     {
+        use ipc::procmgr_labels::{
+            READ_VERIFIED_BOOT_CONFIGURATION, READ_VERIFIED_CONFIGURATION, READ_VERIFIED_DATA,
+            READ_VERIFIED_DRIVER, READ_VERIFIED_MACHINE_CONFIGURATION, READ_VERIFIED_OWNER_TRUST,
+        };
         for role in Role::ALL
         {
-            let readable = matches!(role, Role::Data | Role::Configuration | Role::Driver);
+            let readable = matches!(
+                role,
+                Role::Data
+                    | Role::Configuration
+                    | Role::Driver
+                    | Role::MachineConfiguration
+                    | Role::OwnerTrust
+                    | Role::BootConfiguration
+            );
             assert_eq!(
                 readable_role(role as u64),
                 readable.then_some(role),
@@ -303,14 +300,31 @@ mod tests
             let request = role_request(64, role as u64, b"/data/x");
             assert_eq!(verified_read(&request).is_some(), readable, "{role:?}");
         }
-        for word in [0, 10, 31, u64::MAX]
+        // An app's seal is verified at its create, never read.
+        assert_eq!(readable_role(Role::App as u64), None);
+        assert_eq!(verified_read(&role_request(64, 10, b"/data/x")), None);
+        for (word, role) in [
+            (READ_VERIFIED_DRIVER, Role::Driver),
+            (READ_VERIFIED_DATA, Role::Data),
+            (READ_VERIFIED_CONFIGURATION, Role::Configuration),
+            (
+                READ_VERIFIED_MACHINE_CONFIGURATION,
+                Role::MachineConfiguration,
+            ),
+            (READ_VERIFIED_OWNER_TRUST, Role::OwnerTrust),
+            (READ_VERIFIED_BOOT_CONFIGURATION, Role::BootConfiguration),
+        ]
+        {
+            assert_eq!(readable_role(word), Some(role), "{word}");
+        }
+        for word in [0, 14, 31, u64::MAX]
         {
             assert_eq!(readable_role(word), None, "{word}");
         }
     }
 
     // Defect guarded: a driver image refused at the data bound, so no
-    // driver larger than 32 KiB binds; or a data or configuration read
+    // driver larger than 64 KiB binds; or a data or configuration read
     // admitted past its own bound, so procmgr maps a copy as large as an
     // image for a file that holds a table.
     #[test]
@@ -330,7 +344,13 @@ mod tests
         let past = role_request(READ_VERIFIED_IMAGE_MAX + 1, READ_VERIFIED_DRIVER, name);
         assert_eq!(verified_read(&past), None);
         assert_eq!(read_bound(Role::Driver), READ_VERIFIED_IMAGE_MAX);
-        for role in [Role::Data, Role::Configuration]
+        for role in [
+            Role::Data,
+            Role::Configuration,
+            Role::MachineConfiguration,
+            Role::OwnerTrust,
+            Role::BootConfiguration,
+        ]
         {
             assert_eq!(read_bound(role), READ_VERIFIED_MAX, "{role:?}");
         }
@@ -338,8 +358,9 @@ mod tests
 
     // Defect guarded: a process whose policy loads no driver reading a
     // driver image through procmgr, so a program is handed a signed driver's
-    // bytes it could never run; or a data or configuration read refused to a
-    // sender whose policy holds neither role, which every reader is.
+    // bytes it could never run; or a read of input (data, configuration,
+    // machine-configuration, owner-trust, boot-configuration) refused to a
+    // sender whose policy holds none of those roles, which every reader is.
     #[test]
     fn a_driver_read_is_admitted_only_to_a_policy_that_loads_drivers()
     {
@@ -355,6 +376,12 @@ mod tests
         }
         let data = data_request(64, b"/data/x");
         assert!(verified_read(&data).unwrap().admitted_by(RoleSet::EMPTY));
+        for word in [11, 12, 13]
+        {
+            let request = role_request(64, word, b"/data/x");
+            let input = verified_read(&request).unwrap();
+            assert!(input.admitted_by(RoleSet::EMPTY), "{word}");
+        }
         let configuration = role_request(
             64,
             ipc::procmgr_labels::READ_VERIFIED_CONFIGURATION,

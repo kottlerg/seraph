@@ -5,9 +5,12 @@
 
 //! The identifier prefix a version-3 certificate carries
 //! ([docs/signing.md](../../../docs/signing.md) § Certificate Format, Prefix):
-//! its form, which the certificate's parse checks, and the rule by which a
-//! name lies under a prefix, which the verifier applies to each link of a
-//! chain and which an identifier and a group are checked by.
+//! its form, which the certificate's parse checks, the rule by which a
+//! name lies under a prefix, which an identifier and a group are checked by,
+//! and the rule of a chain's link ([`link_refusal`]), which the verifier
+//! applies to each certificate.
+
+use crate::RoleSet;
 
 /// The longest prefix, in bytes.
 pub const PREFIX_MAX: usize = 64;
@@ -85,10 +88,46 @@ pub fn lies_under(name: &[u8], prefix: &[u8]) -> bool
         .is_some_and(|rest| rest.first().is_none_or(|&byte| byte == SEPARATOR))
 }
 
+/// Why a certificate's prefix is refused as a link of a chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkRefusal
+{
+    /// The prefix does not lie under its issuer's.
+    NotUnder,
+    /// The prefix is not empty and the certificate's usage holds a role
+    /// outside [`RoleSet::PREFIXED`], which the prefix does not constrain.
+    Roles,
+}
+
+/// The refusal, if any, of a certificate whose prefix is `prefix` and whose
+/// usage holds `roles`, issued by a key whose prefix is `issuer` (empty for
+/// an anchor, which carries none): its prefix lies under its issuer's
+/// ([`lies_under`]), and only a certificate whose roles lie within
+/// [`RoleSet::PREFIXED`], app alone, carries a non-empty one, so a prefix is
+/// never read as a limit on a role it does not constrain
+/// (docs/signing.md § Certificate Format, Prefix).
+#[must_use]
+pub fn link_refusal(prefix: &[u8], roles: RoleSet, issuer: &[u8]) -> Option<LinkRefusal>
+{
+    if !lies_under(prefix, issuer)
+    {
+        Some(LinkRefusal::NotUnder)
+    }
+    else if !prefix.is_empty() && !roles.is_subset(RoleSet::PREFIXED)
+    {
+        Some(LinkRefusal::Roles)
+    }
+    else
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
     use super::*;
+    use crate::Role;
 
     // Defect caught: a prefix of a form the specification refuses taken at
     // parse, so a certificate could carry a limit no identifier can meet, or
@@ -155,6 +194,54 @@ mod tests
         }
         assert!(!lies_under(b"", b"org"));
     }
+
+    // Defect caught: a prefix taken on a certificate of a role it does not
+    // constrain, so it would read as a limit on a service or a configuration
+    // key, or a prefix refused on an app-only certificate, which no app's
+    // chain could then carry.
+    #[test]
+    fn only_an_app_only_certificate_carries_a_prefix()
+    {
+        let app = RoleSet::of(&[Role::App]);
+        assert_eq!(link_refusal(b"org.example", app, b""), None);
+        assert_eq!(link_refusal(b"org.example.app", app, b"org.example"), None);
+        assert_eq!(link_refusal(b"org.example", RoleSet::EMPTY, b""), None);
+        for roles in [
+            RoleSet::of(&[Role::App, Role::Service]),
+            RoleSet::of(&[Role::Configuration]),
+            RoleSet::of(&[Role::MachineConfiguration]),
+            RoleSet::ALL,
+        ]
+        {
+            assert_eq!(
+                link_refusal(b"org.example", roles, b""),
+                Some(LinkRefusal::Roles),
+                "{roles:?}"
+            );
+            assert_eq!(link_refusal(b"", roles, b""), None, "{roles:?}");
+        }
+    }
+
+    // Defect caught: a link whose prefix escapes its issuer's taken, so an
+    // intermediate could certify identifiers its root did not grant it.
+    #[test]
+    fn a_link_whose_prefix_escapes_its_issuers_is_refused()
+    {
+        let app = RoleSet::of(&[Role::App]);
+        assert_eq!(
+            link_refusal(b"org.other", app, b"org.example"),
+            Some(LinkRefusal::NotUnder)
+        );
+        assert_eq!(
+            link_refusal(b"org.examples", app, b"org.example"),
+            Some(LinkRefusal::NotUnder)
+        );
+        // An empty prefix holds every identifier: wider than its issuer's.
+        assert_eq!(
+            link_refusal(b"", app, b"org.example"),
+            Some(LinkRefusal::NotUnder)
+        );
+    }
 }
 
 /// Bounded proofs of the prefix rules (docs/testing.md § Bounded
@@ -164,7 +251,8 @@ mod tests
 #[cfg(kani)]
 mod proofs
 {
-    use super::{PREFIX_MAX, SEPARATOR, is_prefix, lies_under};
+    use super::{LinkRefusal, PREFIX_MAX, SEPARATOR, is_prefix, lies_under, link_refusal};
+    use crate::RoleSet;
 
     /// The prefix form read byte by byte: no more than [`PREFIX_MAX`] bytes,
     /// and, when not empty, components of the allowed bytes that neither
@@ -246,5 +334,42 @@ mod proofs
                 && name[..prefix.len()] == *prefix
                 && name[prefix.len()] == SEPARATOR);
         assert_eq!(lies_under(name, prefix), expected);
+    }
+
+    /// Every link of a prefix and an issuer's prefix of at most 6 bytes
+    /// each, and every role set: refused `NotUnder` exactly when its prefix
+    /// does not lie under its issuer's, else `Roles` exactly when its prefix
+    /// is not empty and its roles hold a bit other than app's (bit 10), else
+    /// taken. An app-only certificate may so carry a prefix, and any other
+    /// role refuses one. The role sets are read as their bits: any 32-bit
+    /// value, so every combination of roles is reached. The bounds are those
+    /// of [`a_name_lies_under_a_prefix_at_a_component_boundary_alone`], which
+    /// reach each outcome of the rule under. Loops: the compare of at most 6
+    /// bytes.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn an_app_only_link_under_its_issuer_alone_carries_a_prefix()
+    {
+        let prefix_bytes: [u8; 6] = kani::any();
+        let issuer_bytes: [u8; 6] = kani::any();
+        let prefix_len: usize = kani::any();
+        let issuer_len: usize = kani::any();
+        kani::assume(prefix_len <= prefix_bytes.len() && issuer_len <= issuer_bytes.len());
+        let prefix = &prefix_bytes[..prefix_len];
+        let issuer = &issuer_bytes[..issuer_len];
+        let roles = RoleSet(kani::any());
+        let expected = if !lies_under(prefix, issuer)
+        {
+            Some(LinkRefusal::NotUnder)
+        }
+        else if !prefix.is_empty() && roles.bits() & !(1 << 10) != 0
+        {
+            Some(LinkRefusal::Roles)
+        }
+        else
+        {
+            None
+        };
+        assert_eq!(link_refusal(prefix, roles, issuer), expected);
     }
 }

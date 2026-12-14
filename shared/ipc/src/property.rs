@@ -24,7 +24,9 @@
 //! list ([`unpack_stop_source`]) and a stop source's candidates
 //! ([`unpack_candidate`]); procmgr reads memmgr's capture descriptors
 //! ([`Descriptor::decode`]) and a create or `READ_VERIFIED` request's name
-//! ([`create_name`], [`read_verified_name`], through [`name_block`]) and
+//! ([`create_name`], [`read_verified_name`], through [`name_block`]) and a
+//! `READ_VERIFIED` request's words ([`ReadVerifiedRequest::decode`]), and
+//! a `READ_VERIFIED` reader procmgr's reply ([`ReadVerifiedReply::decode`]),
 //! argv/env header ([`ArgvEnvHeader::from_words`]), and its clients its list
 //! entries ([`unpack_list_entry`], [`unpack_child_entry`]); memmgr reads a
 //! request's destination ([`dest_spans`]) and classes its labels
@@ -112,8 +114,8 @@ use crate::procmgr_debug_client::{
 use crate::procmgr_labels::{
     ARGV_ENV_HEADER_WORDS, ArgvEnvHeader, CREATE_ARGV_ENV, CREATE_MEMORY_MAX, CREATE_NAME_MAX,
     LIST_CHILDREN_WORDS_PER_ENTRY, LIST_PROCESSES_PAGE, LIST_PROCESSES_WORDS_PER_ENTRY,
-    create_name, pack_child_entry, pack_list_entry, read_verified_name, unpack_child_entry,
-    unpack_list_entry,
+    READ_VERIFIED_REPLY_WORDS, ReadVerifiedReply, ReadVerifiedRequest, create_name,
+    pack_child_entry, pack_list_entry, read_verified_name, unpack_child_entry, unpack_list_entry,
 };
 use crate::procmgr_process_state::{EXITED, process_reason};
 use crate::procmgr_snapshot::{
@@ -287,6 +289,8 @@ fn messages_hold(words: &[u64], shape: u64)
         usize::from(byte(shape, 7)) * 2,
     );
     procmgr_names_hold(&msg);
+    read_verified_request_holds(&msg);
+    read_verified_reply_holds(data);
     class_name_holds(&msg, 2);
     class_name_holds(&msg, usize::from(byte(shape, 6)));
 
@@ -3170,6 +3174,76 @@ pub(crate) fn procmgr_names_hold(req: &IpcMessage)
     );
 }
 
+/// [`ReadVerifiedRequest::decode`] takes a request exactly when its length,
+/// word 0, is not zero and its name block at word 2 is read
+/// ([`read_verified_name`]), and then reads word 0, word 1 and that block.
+pub(crate) fn read_verified_request_holds(req: &IpcMessage)
+{
+    let name = name_block(req, 2, CREATE_NAME_MAX);
+    let expected = name.filter(|_| word_of(req, 0) != 0);
+    let decoded = ReadVerifiedRequest::decode(req);
+    assert_eq!(
+        decoded.is_some(),
+        expected.is_some(),
+        "a READ_VERIFIED request was judged otherwise"
+    );
+    if let (Some(read), Some(name)) = (decoded, expected)
+    {
+        assert!(
+            read.len == word_of(req, 0)
+                && read.role == word_of(req, 1)
+                && core::ptr::eq(read.name, name),
+            "a READ_VERIFIED request's words were misread"
+        );
+    }
+}
+
+/// [`ReadVerifiedReply::decode`] takes a reply of at least 19 data words and
+/// reads words 0 to 2 as the body's length, the region and the pages, and
+/// words 3 to 10 and 11 to 18 as the body's SHA-512 and the root's pin, each
+/// word's bytes in little-endian order; [`ReadVerifiedReply::words`] gives
+/// back the 19 words read.
+pub(crate) fn read_verified_reply_holds(words: &[u64])
+{
+    let decoded = ReadVerifiedReply::decode(words);
+    assert_eq!(
+        decoded.is_some(),
+        words.len() >= 19,
+        "a READ_VERIFIED reply's length was judged otherwise"
+    );
+    let Some(reply) = decoded
+    else
+    {
+        return;
+    };
+    let at = |i: usize| words.get(i).copied().unwrap_or(0);
+    // A 64-byte field is walked as its 8 words of 8 bytes each, so no loop
+    // runs past the harness's unwind bound.
+    let field_is = |held: &[u8; 64], first: usize| {
+        (0..64 / WORD).all(|w| {
+            (0..WORD).all(|b| {
+                held.get(w.saturating_mul(WORD).saturating_add(b)).copied()
+                    == Some(byte(at(first.saturating_add(w)), b))
+            })
+        })
+    };
+    assert!(
+        reply.body_len == at(0)
+            && reply.region == at(1)
+            && reply.pages == at(2)
+            && field_is(&reply.digest, 3)
+            && field_is(&reply.pin, 11),
+        "a READ_VERIFIED reply's words were misread"
+    );
+    // Word by word, so no loop runs past the harness's unwind bound, as a
+    // slice comparison's walk of the reply's bytes would.
+    let encoded = reply.words();
+    assert!(
+        (0..READ_VERIFIED_REPLY_WORDS).all(|i| encoded.get(i) == words.get(i)),
+        "a READ_VERIFIED reply does not round-trip"
+    );
+}
+
 /// The expected read of entry `index` of a list reply's `words` whose
 /// entries take `stride` words: the entry's words when `index` is below the
 /// count in `words[0]` and the entry, past the count word and `index`
@@ -3857,7 +3931,8 @@ mod tests
         Next as ResidentNext, next as resident_next, resident_reply,
     };
     use crate::procmgr_labels::{
-        CREATE_ARGV_ENV, CREATE_MEMORY_MAX, create_name, read_verified_name, unpack_child_entry,
+        CREATE_ARGV_ENV, CREATE_MEMORY_MAX, READ_VERIFIED_DATA, ReadVerifiedReply,
+        ReadVerifiedRequest, create_name, read_verified_name, unpack_child_entry,
         unpack_list_entry,
     };
     use crate::procmgr_snapshot::Header;
@@ -3964,6 +4039,10 @@ mod tests
             && m.label & CREATE_MEMORY_MAX != 0
             && create_name(m).is_some()));
         assert!(reaches(&|m, _| read_verified_name(m).is_some()));
+        assert!(reaches(
+            &|m, _| ReadVerifiedRequest::decode(m).is_some_and(|r| r.role == READ_VERIFIED_DATA)
+        ));
+        assert!(reaches(&|_, d| ReadVerifiedReply::decode(d).is_some()));
         assert!(reaches(
             &|m, _| m.label == MINT_CLASS_SEND && class_name_of(m, 2).is_some()
         ));

@@ -236,8 +236,9 @@ services/svctest/
         │                      #   many grants' regions, unregistration, a killed child's
         │                      #   registration ended
         ├── verified_read.rs   # procmgr's verified read of a data file: the body returned and
-        │                      #   charged while held; another name, a flipped byte, no
-        │                      #   signature, past the bound, and no length refused
+        │                      #   charged while held, the build's root pin reported; another
+        │                      #   name, another role, a flipped byte, no signature, past the
+        │                      #   bound, and no length refused
         ├── pwrmgr.rs          # Shutdown cap-deny check, terminal shutdown, `reboot` role
         ├── svcmgr.rs          # Handover refused; publish gate; badged SEND; seed-only; round 2;
         │                      #   stray caps

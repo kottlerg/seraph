@@ -15,9 +15,8 @@ migrating version 1 to it; reads each pinned root's key, and `lock_root`'s, from
 `\EFI\seraph\keys\`, and writes the key files a trust request carries; and boots under the stricter
 of its built-in lock and the variable's (Secure Boot required, who may enrol roots, whether the
 presence-only knobs apply), read before any trust request ([docs/signing.md](../../docs/signing.md)
-§ Trust Store). Design intent, not yet implemented ([docs/signing.md](../../docs/signing.md) §
-Configuration; #2126): it accepts the bundle's boot policy and index signed in boot-configuration as
-well as configuration.
+§ Trust Store). It accepts the bundle's boot policy and index signed in boot-configuration as well
+as configuration ([docs/signing.md](../../docs/signing.md) § Configuration).
 
 The boot protocol contract — `BootInfo` layout, `BOOT_PROTOCOL_VERSION`,
 `KernelMmio` / `MmioAperture` shape, and the compliant-bootloader

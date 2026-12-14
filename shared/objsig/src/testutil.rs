@@ -98,6 +98,14 @@ pub(crate) const SIGNING_ROOT: Usage = Usage {
     certify: false,
 };
 
+/// The usage of a machine's local root, the one an anchor marked
+/// `MACHINE_LOCAL` may carry at its widest: the machine-local roles, and
+/// `CERTIFY`.
+pub(crate) const MACHINE_ROOT: Usage = Usage {
+    roles: RoleSet::MACHINE_LOCAL,
+    certify: true,
+};
+
 /// A store of `anchors` (sorted here) and `revoked` (sorted here).
 pub(crate) fn store(floor: u32, anchors: &[(&Key, Usage)], revoked: &[KeyId]) -> Vec<u8>
 {

@@ -54,9 +54,9 @@ is at least 131 bytes, so a proof would reach no input of more than a line or tw
 covers it.
 
 Design intent, not yet implemented ([docs/signing.md](../../docs/signing.md) § Implementation Status
-names each part's Issue): the machine-configuration, owner-trust and boot-configuration role bits
-(#2126); the seal, the set, the identifier name form and the identifier's check under a prefix
-(#2128); and the trust file, the anchor set and the statement index's names rule (#2147).
+names each part's Issue): the seal, the set, the identifier name form and the identifier's check
+under a prefix (#2128); and the trust file, the anchor set and the statement index's names rule
+(#2147).
 
 `MAX_RECORDS` (8), `MAX_CERTIFICATES` (2), `CERTIFICATE_CACHE_LEN` (8) and the enrolled store's
 `MAX_ANCHORS` (16), `MAX_REVOKED` (396) and `MAX_KEYS` (17) are the crate's bounds beside the

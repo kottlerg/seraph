@@ -418,10 +418,12 @@ recipes, and under `/system/config/devmgr/tests/` the test device class files th
 stages (see [Gating](#gating)). Under `/system/tests/data/` are `test.txt`, a read-only fixture
 shared by `svctest` and the `shell` tester, and the build-synthesised `bench.bin`; on the data
 partition, under `/data/owners/svctest/`, are the `svctest`-only fixtures `large.bin` and
-`signed/verified.dat`, the data-role fixture of procmgr's verified read, which every pack signs
-([signing.md](signing.md) § Signing). The root partition of the services-layer and harness images
-also carries a decoy copy of the data partition's tree under `/data/owners/`, which svctest's
-unmount phases show no walk reaches ([xtask/README.md](../xtask/README.md#cargo-xtask-mkdisk)), and
+`signed/verified.dat`, the data-role fixture of procmgr's verified read, and `signed/root.pin`, the
+pin of the root the build's signing key chains to, which svctest compares with the pin each read
+reports, both of which every pack signs ([signing.md](signing.md) § Signing). The root partition of
+the services-layer and harness images also carries a decoy copy of the data partition's tree under
+`/data/owners/`, which svctest's unmount phases show no walk reaches
+([xtask/README.md](../xtask/README.md#cargo-xtask-mkdisk)), and
 `/data/machine/state/crasher-boot/die-early`, the token of the `crasher` boot-fault fixture.
 
 Design intent; not yet implemented (§ Harnesses in sessions): the test sets and their stores install
@@ -1405,7 +1407,7 @@ device cell of the local and release host runs (Coverage tiers below).
 
 Every verifier of [signing.md](signing.md) § Which Stage Verifies What refuses an object that
 does not verify, and a refusal path no boot takes is not shown to work. `cargo xtask test signing
-[--arch] [--release]` (both arches) boots the current sysroot eleven times from disk images that
+[--arch] [--release]` (both arches) boots the current sysroot fourteen times from disk images that
 carry objects no build makes, written in place of the sysroot's files at pack time, so the
 sysroot itself is never changed:
 
@@ -1447,24 +1449,33 @@ sysroot itself is never changed:
    trusted for every role but configuration and one for configuration alone, and, in
    `/system/config/svcmgr/services/`, `timed.svc` with a body byte flipped, `pwrmgr.svc` unsigned,
    `crashd.svc` signed by the first anchor's key, and `oomd.svc` by the second's, which signs
-   `/system/services/oomd` as a service too; `entropyd.svc` validly signed over a body other than
-   the one the index holds, as an older signed copy is; the directory's index, validly signed, names
-   a `removed.svc` the directory lacks and omits the `swapd.svc` it holds; and
+   `/system/services/oomd` as a service too; `logdisk.svc` signed by the build's key in
+   machine-configuration and `acpid.svc` in boot-configuration; `entropyd.svc` validly signed over a
+   body other than the one the index holds, as an older signed copy is; the directory's index,
+   validly signed, names a `removed.svc` the directory lacks and omits the `swapd.svc` it holds; and
    `/system/config/devmgr/classes/rtc.class` has a body byte flipped. procmgr refuses each
    configuration file at svcmgr's verified read (`Failed(BodyHash)`, `Parse(Magic)`,
-   `Failed(KeyUsage)`) and svcmgr reports it passed over; svcmgr refuses `entropyd.svc`, whose body
-   does not match its index line; procmgr refuses the service `oomd.svc`'s anchor signs
-   (`Failed(KeyUsage)`); svcmgr reports the file the index names but the directory lacks, and the
-   file it does not name; the boot reaches the terminal's READY line.
+   `Failed(KeyUsage)`, `Failed(Role)`) and svcmgr reports it passed over; svcmgr refuses
+   `entropyd.svc`, whose body does not match its index line; procmgr refuses the service
+   `oomd.svc`'s anchor signs (`Failed(KeyUsage)`); svcmgr reports the file the index names but the
+   directory lacks, and the file it does not name; the boot reaches the terminal's READY line.
 9. `policy-key`: the `configuration` boot's bootloader, and the bundle's policy entry signed in
    the configuration role by the key its store trusts for every role but configuration. The
    bootloader refuses the entry, `Failed(KeyUsage)`.
-10. `index`: the indexes of `/system/config/svcmgr/services/`, `/system/config/devmgr/classes/` and
+10. `policy-role`: the bundle's policy entry signed by the build's key in machine-configuration
+    alone, and the bundle's index signed again. The bootloader refuses the entry, `Failed(Role)`.
+11. `floor-roles`: the bundle's policy entry signed by the build's key in boot-configuration alone,
+    at security version 1, below the build's floor, and the bundle's index signed again; and
+    `/system/services/timed` signed in its roles at that version. The floor binds the release-line
+    roles alone ([signing.md](signing.md) § Rollback Floor), so the bootloader takes the policy, and
+    procmgr refuses the service (`Failed(SecurityFloor)`), svcmgr reports the refused launch, and
+    the boot reaches the terminal's READY line.
+12. `index`: the indexes of `/system/config/svcmgr/services/`, `/system/config/devmgr/classes/` and
    `/system/services/drivers/` each with a body byte flipped. procmgr refuses each
    (`Failed(BodyHash)`), svcmgr reports that it read no recipe and configured no class, devmgr that
    it read no driver of the directory, and svcmgr reports every service init registered as one
    without a definition.
-11. `chain`: a bootloader built under the build's trust store with a chain root added, an anchor of
+13. `chain`: a bootloader built under the build's trust store with a chain root added, an anchor of
    every role that may certify, and one of the two intermediates it certifies revoked. The kernel
    and `/system/services/terminal` each carry one record alone, of a signing key the root certifies
    through the other intermediate, a three-key chain of a version-3 and a version-2 certificate,
@@ -1474,7 +1485,10 @@ sysroot itself is never changed:
    `/system/services/crashd` signed by the intermediate under its own certificate
    (`Parse(CertificateCertify)`), `/system/services/oomd` under a certificate another key issued
    (`Failed(IssuerMismatch)`), and `/system/services/swapd` under a certificate with an identifier
-   prefix (`Failed(Prefix)`), and svcmgr reports each refused launch.
+   prefix and roles other than app (`Failed(Prefix)`), and svcmgr reports each refused launch.
+14. `prefix-module`: the `chain` boot's bootloader, and the bundle's
+    `/system/services/drivers/virtio-blk` entry signed in its roles under the certificate with a
+    prefix. The bootloader refuses the entry, `Failed(Prefix)`.
 
 A boot passes when every line it owes appears, and fails on any other refusal or fatal line, or at
 its deadline. The images are packed again from the sysroot afterwards, whatever the outcome. See
@@ -1529,9 +1543,9 @@ The bootloader keeps an enrolled trust store in a boot-services-only UEFI variab
 boot chain's lock and the pins of its roots, whose keys it keeps in key files on the ESP, and
 changes it by the trust requests it finds there ([signing.md](signing.md) § Trust Store), which
 only boots after one another on the same variable store can show. `cargo xtask test enrolment
-[--arch]` (both arches) boots the current sysroot twenty-two times on one store, a copy of the
+[--arch]` (both arches) boots the current sysroot twenty-three times on one store, a copy of the
 firmware's template given an enrolled store of version 1 holding `G`'s root and kept across the
-twenty-two boots, with four local identities `G`, `E`, `F` and `H` whose roots the build's store
+twenty-three boots, with four local identities `G`, `E`, `F` and `H` whose roots the build's store
 does not trust:
 
 1. `migrated`: no request. The bootloader migrates the store to version 2 once every object has
@@ -1549,30 +1563,32 @@ does not trust:
 7. `machine-local`: a signed request adding `H`'s root as a second machine's local root; refused.
 8. `both-flags`: an unsigned request adding `H`'s root marked both `LOCAL` and `MACHINE_LOCAL`;
    refused as malformed.
-9. `not-alone`: an unsigned request tightening the lock and adding `H`'s root. The console may
-   tighten the lock only alone, so it is refused before asking.
-10. `tightened`: an unsigned request setting `enrolment = signed` and `debug_knobs_refused`, alone,
+9. `machine-local-usage`: an unsigned request adding `H`'s root marked `MACHINE_LOCAL` with the
+   service role in its usage beside the machine-local roles; refused as malformed.
+10. `not-alone`: an unsigned request tightening the lock and adding `H`'s root. The console may
+    tighten the lock only alone, so it is refused before asking.
+11. `tightened`: an unsigned request setting `enrolment = signed` and `debug_knobs_refused`, alone,
     confirmed at the console and applied.
-11. `knobs-refused`: the `nokaslr` knob staged, which the lock refuses, so the kernel still logs a
+12. `knobs-refused`: the `nokaslr` knob staged, which the lock refuses, so the kernel still logs a
     slide; and an unsigned request adding `H`'s root, which `enrolment = signed` refuses unasked.
-12. `lock-root`: a signed request naming `E`'s root as `lock_root`; applied.
-13. `closed`: a signed request setting `enrolment = closed`; applied.
-14. `closed-add`: a signed request adding `H`'s root, refused under `closed`; and `G`'s key file
+13. `lock-root`: a signed request naming `E`'s root as `lock_root`; applied.
+14. `closed`: a signed request setting `enrolment = closed`; applied.
+15. `closed-add`: a signed request adding `H`'s root, refused under `closed`; and `G`'s key file
     holding another key, so `G` is unusable.
-15. `loosen-unrooted`: a loosening naming this machine's `machine_id` and `generation`, signed by
+16. `loosen-unrooted`: a loosening naming this machine's `machine_id` and `generation`, signed by
     the build's identity, not `lock_root`; refused.
-16. `loosen-elsewhere`: the loosening signed by `E` naming another `machine_id`; refused.
-17. `loosened`: the loosening signed by `E` naming this machine; applied, and `generation` rises.
-18. `replayed`: the loosening again, on the boot after it applied. It changes nothing and is
+17. `loosen-elsewhere`: the loosening signed by `E` naming another `machine_id`; refused.
+18. `loosened`: the loosening signed by `E` naming this machine; applied, and `generation` rises.
+19. `replayed`: the loosening again, on the boot after it applied. It changes nothing and is
     skipped ([signing.md](signing.md) § Trust Store), and the lock and `generation` stay as it left
     them.
-19. `retightened`: the `lock-root` request again, setting `enrolment = signed`; applied, and
+20. `retightened`: the `lock-root` request again, setting `enrolment = signed`; applied, and
     `generation` stays.
-20. `replayed-stale`: the loosening again, naming the old `generation`; refused.
-21. `revoked`: `F`'s key file deleted, and a revocation of the build's roots signed for enrolment
+21. `replayed-stale`: the loosening again, naming the old `generation`; refused.
+22. `revoked`: `F`'s key file deleted, and a revocation of the build's roots signed for enrolment
     by `E`, with the kernel and every bundle entry signed again by `E`. The bootloader applies it,
     and boots with the build's roots revoked.
-22. `holds`: the same request again, with the sysroot's images. The request changes nothing and is
+23. `holds`: the same request again, with the sysroot's images. The request changes nothing and is
     skipped, and the bootloader refuses the build's kernel.
 
 A boot passes when every line it owes appears; a boot after a failed one is not made. A request past
@@ -2024,8 +2040,8 @@ CI matrix cells follow these rules per boot. The `usertest` cell boots `usertest
 present), `cargo xtask test --cell usertest --lanes 3` runs the cell's cases in three lanes side by
 side, each lane on its own copy of the checkout and its cases one after another in the registry's
 order ([xtask/README.md § Cells](../xtask/README.md#cells)): the `terminal` case's boot, the
-`pstore-logd` case's three boots, the `signing` case's eleven boots, the `dma-confinement` case's
-two boots, the `rollback` case's three boots, the `enrolment` case's twenty-two boots, the
+`pstore-logd` case's three boots, the `signing` case's fourteen boots, the `dma-confinement` case's
+two boots, the `rollback` case's three boots, the `enrolment` case's twenty-three boots, the
 `secureboot` case's five boots, the `wedge` case's boots (two on x86_64, four on riscv64), on x86_64
 the `vmgenid` case's save/restore boot pair, the `storage-roles` case's five boots, the `blk-stall`
 case's boot, the `launch-stall` case's boot, and the `shutdown` case's boots, nine on x86_64 (the

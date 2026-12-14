@@ -246,8 +246,8 @@ mod tests
         refuse(&|b| b[28] = 0b1000_0100, ParseError::Roles);
         // Bit 9, enrolment, beside other roles.
         refuse(&|b| b[29] = 2, ParseError::Roles);
-        // Bit 10, which no role has yet, and bit 31, CERTIFY in a usage mask.
-        refuse(&|b| b[29] = 4, ParseError::Roles);
+        // Bit 14, which no role has yet, and bit 31, CERTIFY in a usage mask.
+        refuse(&|b| b[29] = 0x40, ParseError::Roles);
         refuse(&|b| b[31] = 0x80, ParseError::Roles);
         refuse(&|b| b[30] = 1, ParseError::Roles);
         refuse(&|b| b[98] = 0, ParseError::Arch);
@@ -285,13 +285,14 @@ mod tests
     #[test]
     fn accepts_exactly_the_signable_role_sets()
     {
-        let accepted = (0..=0x7ffu32)
+        let accepted = (0..=0x7fffu32)
             .filter(|bits| RoleSet::from_signed(*bits).is_some())
             .count();
-        // The 63 nonempty sets of the six roles from boot module to
-        // configuration, and kernel, init and enrolment alone.
-        assert_eq!(accepted, 63 + 3);
-        for bit in 10..32
+        // The 1,023 nonempty sets of the ten roles from boot module to
+        // configuration and from app to boot-configuration, and kernel, init
+        // and enrolment alone.
+        assert_eq!(accepted, 1023 + 3);
+        for bit in 14..32
         {
             let service = RoleSet::of(&[Role::Service]).bits();
             assert_eq!(

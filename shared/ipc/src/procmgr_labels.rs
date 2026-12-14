@@ -991,10 +991,12 @@ pub const MAKE_RESIDENT: u64 = 30;
 ///
 /// `data[0]` is the file's length in bytes, 1 to [`READ_VERIFIED_MAX`], or to
 /// [`READ_VERIFIED_IMAGE_MAX`] for a driver image; `data[1]` the role the
-/// file must be signed in, [`READ_VERIFIED_DATA`],
-/// [`READ_VERIFIED_CONFIGURATION`] or [`READ_VERIFIED_DRIVER`], the last
-/// only from a sender whose signature policy loads drivers; from word
-/// [`READ_VERIFIED_NAME_WORD`]
+/// file must be signed in, by its number: [`READ_VERIFIED_DATA`],
+/// [`READ_VERIFIED_CONFIGURATION`], [`READ_VERIFIED_MACHINE_CONFIGURATION`],
+/// [`READ_VERIFIED_OWNER_TRUST`], [`READ_VERIFIED_BOOT_CONFIGURATION`] or
+/// [`READ_VERIFIED_DRIVER`], the last only from a sender whose signature
+/// policy loads drivers, and never app, whose seal is verified when the app
+/// is created; from word [`READ_VERIFIED_NAME_WORD`]
 /// the name block (`crate::with_name_block`, at most [`CREATE_NAME_MAX`]
 /// bytes): the install path the file must be signed under. `caps[0]` is the
 /// file cap, which procmgr opens, reads once (`FS_READ_MEMORY`) into one run
@@ -1002,17 +1004,19 @@ pub const MAKE_RESIDENT: u64 = 30;
 /// address space alone, and deletes. procmgr verifies the copy in that role
 /// under the name, for this architecture.
 ///
-/// Replies `SUCCESS` with `data[0]` the body's length, `data[1]` the
-/// run's region id on the sender's account, `data[2]` its pages, from word
-/// [`READ_VERIFIED_DIGEST_WORD`] the SHA-512 of the body the verification
-/// checked, in [`READ_VERIFIED_DIGEST_WORDS`] words, and
-/// `caps[0]` a Memory cap on the run carrying `RIGHTS_MEM_MAP` alone, whose
+/// Replies `SUCCESS` with [`ReadVerifiedReply`] in its data words: `data[0]`
+/// the body's length, `data[1]` the run's region id on the sender's account,
+/// `data[2]` its pages, from word [`READ_VERIFIED_DIGEST_WORD`] the SHA-512
+/// of the body the verification checked, and from word
+/// [`READ_VERIFIED_PIN_WORD`] the pin of the trust anchor the record's chain
+/// ended at (`objsig::enrol::pin`, the SHA-512 of its public key), each in
+/// [`READ_VERIFIED_DIGEST_WORDS`] words; and `caps[0]` a Memory cap on the run carrying `RIGHTS_MEM_MAP` alone, whose
 /// first `data[0]` bytes are the verified body; procmgr keeps no cap on the
 /// run, so no process but memmgr can write it. The sender unmaps it,
 /// deletes the cap and releases the region (`memmgr_labels::RELEASE_MEMORY_CAPS`
 /// on its own memmgr cap) when done; its death releases it with its
 /// record. Refusals: `INVALID_ARGUMENT` for a missing cap, a length of zero
-/// or past the role's bound, a role other than the three, or a missing or
+/// or past the role's bound, a role word other than the six, or a missing or
 /// non-canonical name, and `UNAUTHORIZED` for the driver role from a sender
 /// whose policy does not load drivers, each before any read;
 /// `SIGNATURE_REFUSED` when the copy does not verify; `LIMIT` when the max of
@@ -1134,11 +1138,12 @@ pub const CHECKPOINT: u64 = 35;
 pub const QUERY_RESIDENCY: u64 = 36;
 
 /// The most bytes a [`READ_VERIFIED`] file may hold, its trailer included:
-/// 32 KiB, room for a platform description table
-/// (`MAX_TABLE_BYTES`, 8 KiB) and the other policy-bearing configuration
-/// files. procmgr refuses a longer request before it reads anything. A
+/// 64 KiB, room for a platform description table
+/// (`MAX_TABLE_BYTES`, 8 KiB), the other policy-bearing configuration
+/// files, and a machine's or an owner's statement that names roots by their
+/// pins. procmgr refuses a longer request before it reads anything. A
 /// driver image has a bound of its own, [`READ_VERIFIED_IMAGE_MAX`].
-pub const READ_VERIFIED_MAX: u64 = 32 * 1024;
+pub const READ_VERIFIED_MAX: u64 = 64 * 1024;
 
 /// The most bytes a [`READ_VERIFIED`] driver image
 /// ([`READ_VERIFIED_DRIVER`]) may hold, its trailer included: 16 MiB, room
@@ -1167,6 +1172,21 @@ pub const READ_VERIFIED_CONFIGURATION: u64 = 8;
 /// numbering of docs/signing.md § Signed Attributes.
 pub const READ_VERIFIED_DRIVER: u64 = 5;
 
+/// The role word of a [`READ_VERIFIED`] request for a file of a machine's
+/// provisioning statement or its index: role 11, machine-configuration, in
+/// the numbering of docs/signing.md § Signed Attributes.
+pub const READ_VERIFIED_MACHINE_CONFIGURATION: u64 = 11;
+
+/// The role word of a [`READ_VERIFIED`] request for an owner's trust file,
+/// the index of its trust directory or its set: role 12, owner-trust, in the
+/// numbering of docs/signing.md § Signed Attributes.
+pub const READ_VERIFIED_OWNER_TRUST: u64 = 12;
+
+/// The role word of a [`READ_VERIFIED`] request for a file signed in
+/// boot-configuration, the per-machine storage statement among them: role
+/// 13, in the numbering of docs/signing.md § Signed Attributes.
+pub const READ_VERIFIED_BOOT_CONFIGURATION: u64 = 13;
+
 /// The first data word of a [`READ_VERIFIED`] reply holding the SHA-512 of
 /// the verified body, the signed attribute the verification compared with
 /// the body's own hash (docs/signing.md § Signed Attributes): the 64 bytes
@@ -1174,35 +1194,126 @@ pub const READ_VERIFIED_DRIVER: u64 = 5;
 pub const READ_VERIFIED_DIGEST_WORD: usize = 3;
 
 /// How many data words of a [`READ_VERIFIED`] reply hold the body's
-/// SHA-512, from [`READ_VERIFIED_DIGEST_WORD`].
+/// SHA-512, from [`READ_VERIFIED_DIGEST_WORD`], and the root's pin, from
+/// [`READ_VERIFIED_PIN_WORD`].
 pub const READ_VERIFIED_DIGEST_WORDS: usize = 8;
 
-/// The [`READ_VERIFIED_DIGEST_WORDS`] words of a [`READ_VERIFIED`] reply
-/// that carry `digest`, a body's SHA-512, from [`READ_VERIFIED_DIGEST_WORD`].
-#[must_use]
-pub fn digest_words(digest: &[u8; 64]) -> [u64; READ_VERIFIED_DIGEST_WORDS]
+/// The first data word of a [`READ_VERIFIED`] reply holding the pin of the
+/// trust anchor that verified the file (`objsig::enrol::pin`), laid out as
+/// the digest is.
+pub const READ_VERIFIED_PIN_WORD: usize = READ_VERIFIED_DIGEST_WORD + READ_VERIFIED_DIGEST_WORDS;
+
+/// How many data words a [`READ_VERIFIED`] reply carries.
+pub const READ_VERIFIED_REPLY_WORDS: usize = READ_VERIFIED_PIN_WORD + READ_VERIFIED_DIGEST_WORDS;
+
+/// A [`READ_VERIFIED`] request's data words, as procmgr reads them before it
+/// judges the role and the length against its policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadVerifiedRequest<'a>
 {
-    let mut words = [0u64; READ_VERIFIED_DIGEST_WORDS];
-    for (word, bytes) in words.iter_mut().zip(digest.as_chunks::<8>().0)
-    {
-        *word = u64::from_le_bytes(*bytes);
-    }
-    words
+    /// The file's length in bytes, `data[0]`; never zero.
+    pub len: u64,
+    /// The role word, [`READ_VERIFIED_ROLE_WORD`]: a role's number.
+    pub role: u64,
+    /// The install path the file must be signed under, from its name block
+    /// ([`read_verified_name`]).
+    pub name: &'a [u8],
 }
 
-/// The body's SHA-512 a [`READ_VERIFIED`] reply carries in `words`, its
-/// data words; `None` when it has too few to hold it.
-#[must_use]
-pub fn reply_digest(words: &[u64]) -> Option<[u8; 64]>
+impl<'a> ReadVerifiedRequest<'a>
 {
-    let end = READ_VERIFIED_DIGEST_WORD.checked_add(READ_VERIFIED_DIGEST_WORDS)?;
-    let held = words.get(READ_VERIFIED_DIGEST_WORD..end)?;
-    let mut digest = [0u8; 64];
-    for (bytes, word) in digest.as_chunks_mut::<8>().0.iter_mut().zip(held)
+    /// The request `req` carries: `None` when its length is zero or its
+    /// name block is missing or malformed ([`read_verified_name`]); a name
+    /// block, which follows the role word, means the role word was
+    /// delivered.
+    #[must_use]
+    pub fn decode(req: &'a crate::IpcMessage) -> Option<Self>
     {
-        *bytes = word.to_le_bytes();
+        let len = req.word(0);
+        if len == 0
+        {
+            return None;
+        }
+        let name = read_verified_name(req)?;
+        Some(Self {
+            len,
+            role: req.word(READ_VERIFIED_ROLE_WORD),
+            name,
+        })
     }
-    Some(digest)
+}
+
+/// A successful [`READ_VERIFIED`] reply's data words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadVerifiedReply
+{
+    /// The verified body's length in bytes, `data[0]`.
+    pub body_len: u64,
+    /// The run's region id on the sender's account, `data[1]`.
+    pub region: u64,
+    /// The run's pages, `data[2]`.
+    pub pages: u64,
+    /// The body's SHA-512, from [`READ_VERIFIED_DIGEST_WORD`].
+    pub digest: [u8; 64],
+    /// The pin of the trust anchor that verified the file, from
+    /// [`READ_VERIFIED_PIN_WORD`].
+    pub pin: [u8; 64],
+}
+
+impl ReadVerifiedReply
+{
+    /// The reply's [`READ_VERIFIED_REPLY_WORDS`] data words.
+    #[must_use]
+    pub fn words(&self) -> [u64; READ_VERIFIED_REPLY_WORDS]
+    {
+        let mut words = [0u64; READ_VERIFIED_REPLY_WORDS];
+        let (head, rest) = words.split_at_mut(READ_VERIFIED_DIGEST_WORD);
+        let (digest, pin) = rest.split_at_mut(READ_VERIFIED_DIGEST_WORDS);
+        for (word, value) in head
+            .iter_mut()
+            .zip([self.body_len, self.region, self.pages])
+        {
+            *word = value;
+        }
+        for (words, bytes) in [(digest, &self.digest), (pin, &self.pin)]
+        {
+            for (word, chunk) in words.iter_mut().zip(bytes.as_chunks::<8>().0)
+            {
+                *word = u64::from_le_bytes(*chunk);
+            }
+        }
+        words
+    }
+
+    /// The reply `words`, its data words, carry; `None` when it has fewer
+    /// than [`READ_VERIFIED_REPLY_WORDS`].
+    #[must_use]
+    pub fn decode(words: &[u64]) -> Option<Self>
+    {
+        let words = words.get(..READ_VERIFIED_REPLY_WORDS)?;
+        let (head, rest) = words.split_at(READ_VERIFIED_DIGEST_WORD);
+        let (digest_words, pin_words) = rest.split_at(READ_VERIFIED_DIGEST_WORDS);
+        let bytes = |held: &[u64]| {
+            let mut out = [0u8; 64];
+            for (chunk, word) in out.as_chunks_mut::<8>().0.iter_mut().zip(held)
+            {
+                *chunk = word.to_le_bytes();
+            }
+            out
+        };
+        let [body_len, region, pages] = *head
+        else
+        {
+            return None;
+        };
+        Some(Self {
+            body_len,
+            region,
+            pages,
+            digest: bytes(digest_words),
+            pin: bytes(pin_words),
+        })
+    }
 }
 
 /// The data word of a [`READ_VERIFIED`] request holding the name block's
@@ -1353,6 +1464,32 @@ mod proofs
         kani::assume(count <= words.len());
         property::child_entry_round_trip_holds(&words[..count], kani::any());
     }
+
+    /// Every request of up to 8 data words is decoded as a `READ_VERIFIED`
+    /// request exactly: its length, its role word and its name block in
+    /// place; 8 words reach a name block of up to 40 bytes and every refusal.
+    /// Bounds as for [`every_request_name_is_read_in_place`].
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_read_verified_request_is_decoded_in_place()
+    {
+        property::read_verified_request_holds(&property::any_message::<8>());
+    }
+
+    /// Every reply of up to 20 data words, one past a whole reply, is
+    /// decoded as a `READ_VERIFIED` reply exactly and round-trips: each
+    /// length short of a whole reply is refused, and a whole one or longer
+    /// read from its first 19 words. The longest loop is the round trip's
+    /// walk of those 19 words, so an unwind bound of 20 covers it.
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn every_read_verified_reply_is_decoded_exactly()
+    {
+        let words: [u64; 20] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= words.len());
+        property::read_verified_reply_holds(&words[..count]);
+    }
 }
 
 #[cfg(test)]
@@ -1360,26 +1497,66 @@ mod tests
 {
     use crate::{IpcMessage, MSG_DATA_WORDS_MAX, procmgr_labels, svcmgr_labels};
 
-    // Defect caught: procmgr and its reader disagreeing on the digest's word
-    // order or byte order, so every indexed file is refused as a body the
-    // index was not signed with, or a reply too short read as a digest.
+    // Defect caught: procmgr and its reader disagreeing on a word's place or
+    // byte order, so every indexed file is refused as a body the index was
+    // not signed with, or a reader compares another root's pin; or a reply
+    // too short read as a whole one.
     #[test]
-    fn a_read_verified_digest_round_trips_through_its_reply_words()
+    fn a_read_verified_reply_round_trips_through_its_words()
     {
-        let digest: [u8; 64] = core::array::from_fn(|i| u8::try_from(i).unwrap());
-        let reply = IpcMessage::builder(0)
-            .word(0, 1)
-            .words(
-                procmgr_labels::READ_VERIFIED_DIGEST_WORD,
-                &procmgr_labels::digest_words(&digest),
-            )
+        use procmgr_labels::{READ_VERIFIED_REPLY_WORDS, ReadVerifiedReply};
+        let reply = ReadVerifiedReply {
+            body_len: 1,
+            region: 2,
+            pages: 3,
+            digest: core::array::from_fn(|i| u8::try_from(i).unwrap()),
+            pin: core::array::from_fn(|i| u8::try_from(200 - i).unwrap()),
+        };
+        let words = reply.words();
+        assert_eq!(words.len(), 19);
+        assert_eq!(words[3], u64::from_le_bytes([0, 1, 2, 3, 4, 5, 6, 7]));
+        assert_eq!(
+            words[11],
+            u64::from_le_bytes([200, 199, 198, 197, 196, 195, 194, 193])
+        );
+        let message = IpcMessage::builder(0).words(0, &words).build();
+        assert_eq!(ReadVerifiedReply::decode(message.words()), Some(reply));
+        let short = &words[..READ_VERIFIED_REPLY_WORDS - 1];
+        assert_eq!(ReadVerifiedReply::decode(short), None);
+    }
+
+    // Defect caught: a request of no bytes, or with no name, decoded as one
+    // procmgr could read; or the role word read from another place.
+    #[test]
+    fn a_read_verified_request_decodes_its_words_in_place()
+    {
+        use procmgr_labels::{
+            CREATE_NAME_MAX, READ_VERIFIED, READ_VERIFIED_NAME_WORD, READ_VERIFIED_OWNER_TRUST,
+            ReadVerifiedRequest,
+        };
+        let request = |len: u64, name: &[u8]| {
+            let builder = IpcMessage::builder(READ_VERIFIED)
+                .word(0, len)
+                .word(1, READ_VERIFIED_OWNER_TRUST);
+            crate::with_name_block(builder, READ_VERIFIED_NAME_WORD, name, CREATE_NAME_MAX)
+                .unwrap()
+                .build()
+        };
+        let msg = request(4096, b"/data/owners/a/trust/index");
+        assert_eq!(
+            ReadVerifiedRequest::decode(&msg),
+            Some(ReadVerifiedRequest {
+                len: 4096,
+                role: 12,
+                name: b"/data/owners/a/trust/index",
+            })
+        );
+        assert_eq!(ReadVerifiedRequest::decode(&request(0, b"/data/x")), None);
+        let bare = IpcMessage::builder(READ_VERIFIED)
+            .word(0, 64)
+            .word(1, 7)
             .build();
-        assert_eq!(procmgr_labels::reply_digest(reply.words()), Some(digest));
-        let short = reply
-            .words()
-            .get(..procmgr_labels::READ_VERIFIED_DIGEST_WORD + 7)
-            .unwrap();
-        assert_eq!(procmgr_labels::reply_digest(short), None);
+        assert_eq!(ReadVerifiedRequest::decode(&bare), None);
     }
 
     #[test]

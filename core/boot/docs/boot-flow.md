@@ -178,16 +178,18 @@ What sets, each step only once the one before it has passed:
    `init` or an install path, so none is `trust-store`, a name the bootloader reserves; no name
    twice; and the index entry `/system/config/boot/bundle.index` (`bundle::INDEX_ENTRY_NAME`) among
    them. A failure is `BootError::InvalidBundle`.
-2. The index, verified in the configuration role under its name; only then is its verified body
+2. The index, verified in the configuration or the boot-configuration role
+   (`objsig::RoleSet::BOOT_POLICY`) under its name; only then is its verified body
    parsed (`objsig::index`, `Names::Bundle`), a body that does not parse being
    `BootError::InvalidBundle`.
 3. The set, on names alone (`bundle_set_matches`): every entry but the index named by the index,
    every name of the index an entry's, and the index not naming itself. No other entry is verified
    before the set matches.
-4. Each other entry, verified under its entry name, `init` as init, an entry under `/system/config/`
-   but a platform table (`bundle::is_configuration`) as configuration, and every other entry, the
-   tables included, as a boot module, its body's SHA-512 compared with its index line; and a
-   boot-time policy entry `/system/config/boot/policy.conf` (`bundle::POLICY_ENTRY_NAME`) among them
+4. Each other entry, verified under its entry name, `init` as init, the boot-time policy
+   (`bundle::POLICY_ENTRY_NAME`) as configuration or boot-configuration, every other entry under
+   `/system/config/` but a platform table (`bundle::is_configuration`) as configuration, and every
+   other entry, the tables included, as a boot module, its body's SHA-512 compared with its index
+   line; and a boot-time policy entry `/system/config/boot/policy.conf` among them
    ([docs/signing.md](../../../docs/signing.md) § Configuration), its absence being
    `BootError::InvalidBundle`.
 

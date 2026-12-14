@@ -949,8 +949,9 @@ configuration role ([signing.md](signing.md)).
 - A profile that sets `private_image` keeps its session's text out of the image shared across
   owners, so another owner cannot time its starts through that image (`services/procmgr`;
   [#2135](https://github.com/kottlerg/seraph/issues/2135)).
-- The owner registry's records are fixed-size and checksummed, and a record that fails to decode
-  refuses its own owner's sessions alone (`services/sessiond`;
+- The owner registry's records are fixed-size and checksummed, a record that fails to decode refuses
+  its own owner's sessions alone, and no record holds an image profile's owner ([sessiond Owner
+  Registry](../services/sessiond/docs/owner-registry.md); `services/sessiond`;
   [#2136](https://github.com/kottlerg/seraph/issues/2136)).
 - sessiond never decodes a provisioning statement: a configuration reader in a budget node with a
   fixed max, under a deadline, returns fixed-form records, so a hostile or malformed statement costs
@@ -960,11 +961,19 @@ configuration role ([signing.md](signing.md)).
   root filesystem, and on the loss of owners' storage sessiond hangs up every session that holds it
   (`services/vfsd`, `services/sessiond`; [#2138](https://github.com/kottlerg/seraph/issues/2138)).
 
-**Fuzz targets and proof harnesses.** None yet. The owner registry's record decoder, the profile
-and image-policy grammar and the configuration reader's records land with their properties, seeds,
-fuzz targets and proof harnesses in [#2135](https://github.com/kottlerg/seraph/issues/2135),
-[#2136](https://github.com/kottlerg/seraph/issues/2136) and
-[#2156](https://github.com/kottlerg/seraph/issues/2156).
+**Fuzz targets and proof harnesses.**
+
+- `sessiond-owners` (`xtask/fuzz/targets/src/bin/sessiond-owners.rs`) drives
+  `sessiond_owners::property::owner_registry_holds` over a record and a whole registry file, from
+  the seeds in `services/sessiond/owners/fuzz/sessiond-owners/seeds/`, and the `proofs` modules of
+  `services/sessiond/owners/src/lib.rs` and `src/registry.rs` prove the record decoder over every
+  record, the CRC-32C by its step, the walk of the file and the lookup. CI's gating `fuzz` job runs
+  the target, and its `kani` jobs the proofs. sessiond does not read the registry yet
+  ([#2136](https://github.com/kottlerg/seraph/issues/2136)).
+- The profile and image-policy grammar and the configuration reader's records land with their
+  properties, seeds, fuzz targets and proof harnesses in
+  [#2135](https://github.com/kottlerg/seraph/issues/2135) and
+  [#2156](https://github.com/kottlerg/seraph/issues/2156).
 
 **Gaps.**
 

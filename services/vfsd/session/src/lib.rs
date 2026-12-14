@@ -27,6 +27,9 @@
 //! `MAX_OWNER_WATCHES` across every minter, and the state they report is
 //! [`Owners`].
 //!
+//! A session's endpoints to the filesystem drivers it reaches are
+//! [`drivers::Drivers`].
+//!
 //! A receive thread uses a session's caps after it lets go of the lock under
 //! which the session can be closed; [`Serving`] keeps what a session closed
 //! meanwhile held until the thread has answered.
@@ -38,6 +41,8 @@
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
+
+pub mod drivers;
 
 use alloc::vec::Vec;
 

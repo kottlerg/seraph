@@ -1473,7 +1473,7 @@ pub struct SvcmgrEndowment
     /// svcmgr publishes that SEND as received.
     pub rootfs_root_cap: u64,
     pub devmgr_registry_ep: u64,
-    /// init's un-badged `SEND` on vfsd's service endpoint (vfsd holds the
+    /// init's un-badged `SEND|GRANT` on vfsd's service endpoint (vfsd holds the
     /// endpoint's only Receive right). init mints the endowed client SENDs
     /// carrying `MOUNT_AUTHORITY` (published as `vfsd.mount`), no right
     /// (`DENY_BADGE`, published as `vfsd.deny`), and `SWAP_AUTHORITY`

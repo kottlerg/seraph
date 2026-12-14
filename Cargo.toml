@@ -45,6 +45,7 @@ members = [
     "services/vfsd/gpt",
     "services/vfsd/grant",
     "services/vfsd/root-backend",
+    "services/vfsd/session",
     "services/vfsd/swap",
     "services/drivers/cmos",
     "services/drivers/framebuffer",

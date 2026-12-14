@@ -266,13 +266,18 @@ fn abandon(rt: &VfsdRuntime, idx: u32, ipc_buf: *mut u64)
 /// lookups `NotFound`.
 fn abandon_without_walk(rt: &VfsdRuntime, idx: u32)
 {
-    if take_abandoned(rt, idx)
-        && rt
-            .root_backend
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove_mount(idx)
-            .is_none()
+    if !take_abandoned(rt, idx)
+    {
+        return;
+    }
+    let mut backend = rt
+        .root_backend
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let removed = backend.remove_mount(idx);
+    crate::sessions::owners_follow(rt, &backend);
+    drop(backend);
+    if removed.is_none()
     {
         std::os::seraph::log!(error: "restart: the abandoned removal was not under way");
     }

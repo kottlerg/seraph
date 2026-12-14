@@ -24,6 +24,8 @@ vfsd/
 │                            # § Fuzzing)
 ├── grant/                   # `vfsd-grant` crate: pure host-tested cut-off of a partition grant
 ├── root-backend/            # `vfsd-root-backend` crate: VfsdRootBackend (NamespaceBackend impl)
+├── session/                 # `vfsd-session` crate: pure host-tested records of the session
+│                            # minters' sessions: the session table, anchors, owners watches
 ├── swap/                    # `vfsd-swap` crate: pure host-tested swap-partition hand-out
 ├── src/
 │   ├── main.rs              # Entry, root self-mount, service + namespace loops, MOUNT,
@@ -32,6 +34,7 @@ vfsd/
 │   ├── partition.rs         # Disk and partition discovery: block I/O over the gpt crate
 │   ├── restart.rs           # Restart of a dead fs driver on its own thread
 │   ├── role_guids.rs        # Compile-time arch-conditional root, ESP, data and swap GUIDs
+│   ├── sessions.rs          # The session minters' labels 20-27 and the owners notices
 │   ├── watch.rs             # The watch thread: fs-driver deaths and disk removals
 │   ├── worker.rs            # Worker thread implementation
 │   └── worker_pool.rs       # Bootstrap-endpoint pool for spawned drivers
@@ -81,6 +84,13 @@ vfsd/
   filesystem. See
   [`docs/vfs-ipc-interface.md`](docs/vfs-ipc-interface.md) and
   [`docs/namespace-composition.md`](docs/namespace-composition.md#unmount).
+- **Sessions** — vfsd serves the session-minter labels `OPEN_SESSION`, `END_SESSION`, `PATH_ROOT`,
+  `OWNER_ROOT`, `RESET_SESSIONS`, `WATCH_OWNERS`, `UNWATCH_OWNERS` and `OWNERS_STATE` (labels
+  20-27) on the session minters' kind, keeping a record per session (the host-tested
+  `vfsd-session` crate) and up to 4 watches of `/data/owners`, which it notifies `OWNERS_LOST` and
+  `OWNERS_RETURNED` when the mount is removed and installed again. sessiond does not yet use them
+  (#2138). See [`docs/vfs-ipc-interface.md`](docs/vfs-ipc-interface.md) § Session minter and
+  [`docs/namespace-composition.md`](docs/namespace-composition.md) § Session endpoints.
 - **Swap-partition hand-out** — `GET_SWAP_PARTITION`, gated on the
   `SWAP_AUTHORITY` badge right, hands the swap service a raw partition cap
   on the `SERAPH_SWAP` partition, which vfsd never mounts. Each request

@@ -651,9 +651,10 @@ pub fn installed(path: &str, read: impl FnOnce() -> Result<Vec<u8>>) -> Result<I
 /// What the recipe text `text` starts, by the install paths its lines name
 /// (its `binary`, its `argv`, its `env`, its `namespace`; comment lines
 /// aside): the highest layer of them, the services layer, which svcmgr is of,
-/// at least; and the test role when it names a test feature or publishes a
-/// negative-test twin ([`provides_test_twin`]). A path no install row holds
-/// counts for nothing.
+/// at least; and the test role when it names a test feature, publishes a
+/// negative-test twin ([`provides_test_twin`]), or seeds a name only a test
+/// may hold ([`seeds_test_only`]). A path no install row holds counts for
+/// nothing.
 #[must_use]
 pub fn recipe(text: &str) -> Install
 {
@@ -666,7 +667,7 @@ pub fn recipe(text: &str) -> Install
         .filter(|line| !line.trim_start().starts_with('#'));
     for line in lines
     {
-        if provides_test_twin(line)
+        if provides_test_twin(line) || seeds_test_only(line)
         {
             named.role = Role::Test;
         }
@@ -700,6 +701,24 @@ fn provides_test_twin(line: &str) -> bool
                 name.rsplit_once('.')
                     .is_some_and(|(_, last)| last == "deny")
             })
+    })
+}
+
+/// The published names only a test recipe may seed: vfsd's test session
+/// minter, whose sessions a test opens, ends and resets beside sessiond's
+/// (`ipc::vfsd_labels::SESSION_MINTER_TEST_BADGE`).
+const TEST_ONLY_SEEDS: &[&[u8]] = &[ipc::published_names::VFSD_SESSIONS_TEST];
+
+/// Whether the recipe line `line` is a `seed` line naming one of
+/// [`TEST_ONLY_SEEDS`], so the recipe that holds it is a test feature and the
+/// default image holds none.
+fn seeds_test_only(line: &str) -> bool
+{
+    line.split_once('=').is_some_and(|(key, value)| {
+        key.trim() == "seed"
+            && value
+                .split_whitespace()
+                .any(|name| TEST_ONLY_SEEDS.contains(&name.as_bytes()))
     })
 }
 
@@ -1406,6 +1425,57 @@ mod tests
                 assert_eq!(recipe(&text).role, role, "{dir}/{name}");
             }
         }
+    }
+
+    // Defect caught: a recipe outside the test recipes seeding vfsd's test
+    // session minter, so a default image's service could open, end or reset
+    // sessions beside sessiond's; or a recipe seeding sessiond's minter, or
+    // naming the test minter in a comment, taken as a test feature.
+    #[test]
+    fn a_recipe_seeding_a_test_only_name_is_a_test_feature()
+    {
+        let judged = |text: &'static str| {
+            installed("system/config/svcmgr/services/sessiond.svc", || {
+                Ok(text.into())
+            })
+            .unwrap()
+            .role
+        };
+        assert_eq!(
+            judged(
+                "binary = /system/services/sessiond
+seed = vfsd.sessions logd.sessions
+"
+            ),
+            Role::System
+        );
+        assert_eq!(
+            judged(
+                "binary = /system/services/sessiond
+seed = logd.sessions vfsd.sessions.test
+"
+            ),
+            Role::Test
+        );
+        assert_eq!(
+            judged(
+                "# seed = vfsd.sessions.test
+binary = /system/services/sessiond
+"
+            ),
+            Role::System
+        );
+        // The repository's recipes: no default one seeds a test-only name, and
+        // svctest's seeds vfsd's test minter.
+        let rootfs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rootfs/system/config/svcmgr");
+        for entry in std::fs::read_dir(rootfs.join("services")).unwrap()
+        {
+            let path = entry.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.lines().any(seeds_test_only), "{}", path.display());
+        }
+        let svctest = std::fs::read_to_string(rootfs.join("tests/svctest.svc")).unwrap();
+        assert!(svctest.lines().any(seeds_test_only));
     }
 
     // Defect caught: an image kind holding what it may not: a test feature on

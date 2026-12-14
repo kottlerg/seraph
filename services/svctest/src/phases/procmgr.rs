@@ -1718,12 +1718,21 @@ fn spare_cap() -> u64
         .expect("deriving a spare cap to attach failed")
 }
 
-/// Call `target` with `msg` and assert procmgr replies `want`.
+/// Call `target` with `msg` and assert procmgr replies `want`. The caps
+/// `msg` carries are gone afterwards, whatever the outcome.
 fn expect_reply(target: u64, msg: &ipc::IpcMessage, want: u64, what: &str)
 {
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call(target, msg, std::os::seraph::current_ipc_buf()) }
-        .unwrap_or_else(|e| panic!("{what}: ipc_call failed ({e})"));
+    let reply = unsafe { ipc::ipc_call(target, msg, std::os::seraph::current_ipc_buf()) };
+    // A cap the call moved has a stale handle, whose delete fails, and one a
+    // refused transfer left here is freed: procmgr gives several of the
+    // refusals asserted here to a request with no cap too
+    // (docs/ipc-design.md § Message Format).
+    for &cap in msg.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    let reply = reply.unwrap_or_else(|e| panic!("{what}: ipc_call failed ({e})"));
     assert_eq!(reply.label, want, "{what}: procmgr replied {}", reply.label);
 }
 

@@ -317,17 +317,21 @@ struct Entry
 
 impl Entry
 {
-    /// The role the bootloader verifies the entry in ([`entry_role`]).
+    /// The role the build signs and checks the entry in, one the bootloader
+    /// verifies it in ([`entry_role`]).
     fn role(&self) -> Role
     {
         entry_role(&self.name)
     }
 }
 
-/// The role the bootloader verifies the bundle entry `name` in: init for the
-/// `init` slot, configuration for an install path under `/system/config/` save a
-/// platform table ([`fmt::is_configuration`], [`fmt::is_platform_table`]),
-/// boot module for every other entry (docs/signing.md § Which Stage Verifies What).
+/// The role the build signs and checks the bundle entry `name` in, one the
+/// bootloader verifies it in: init for the `init` slot, configuration for an
+/// install path under `/system/config/` save a platform table
+/// ([`fmt::is_configuration`], [`fmt::is_platform_table`]), boot module for
+/// every other entry. The bootloader also takes the boot policy in
+/// boot-configuration (`objsig::RoleSet::BOOT_POLICY`; docs/signing.md § Which
+/// Stage Verifies What).
 pub fn entry_role(name: &str) -> Role
 {
     if name == INIT_SLOT
@@ -441,7 +445,8 @@ pub fn index_body_of(named: &[(String, Vec<u8>)]) -> Result<Vec<u8>>
 
 /// Check `object` as the bootloader will check the bundle's index of the
 /// entries `bodies`: it verifies under the encoded trust store `store` as
-/// configuration under [`INDEX_NAME`] ([`check_entry`]), and its body
+/// configuration, the role the build signs it in, one of the bootloader's
+/// `objsig::RoleSet::BOOT_POLICY`, under [`INDEX_NAME`] ([`check_entry`]), and its body
 /// parses as an index of bundle names (`objsig::index::Names::Bundle`) that
 /// names each of `bodies` with the SHA-512 of its object's body and
 /// nothing else.

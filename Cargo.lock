@@ -421,6 +421,7 @@ dependencies = [
  "logd-codec",
  "namespace-protocol",
  "objsig",
+ "sessiond-owners",
  "storage-statement",
  "svcmgr-defs",
  "vfsd-gpt",
@@ -1110,6 +1111,13 @@ dependencies = [
  "sessiond-table",
  "syscall",
  "syscall-abi",
+]
+
+[[package]]
+name = "sessiond-owners"
+version = "0.1.6"
+dependencies = [
+ "crypto",
 ]
 
 [[package]]

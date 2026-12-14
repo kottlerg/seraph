@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+[package]
+name = "sessiond-owners"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# `no_std` with `alloc`: owner identifiers and sessiond's owner registry, its
+# record format, its reader and writer and its rules, as pure logic. sessiond
+# is its one reader and writer; the fuzz target reaches it by path. Host
+# tests, a fuzz target and Kani proofs cover it.
+[lib]
+test = true
+doctest = false
+
+[dependencies]
+# SHA-512, over which an image profile's owner is derived.
+crypto = { path = "../../../shared/crypto" }
+
+[lints]
+workspace = true

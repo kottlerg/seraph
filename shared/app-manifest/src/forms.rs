@@ -190,15 +190,19 @@ impl<'a> Iterator for TokenIter<'a>
     }
 }
 
-/// The ask `token` names.
+/// The ask `token` names: the reader of one token of `asks`, which the
+/// decoder applies to each, and which any other reader of an ask in the
+/// manifest's vocabulary shares.
 ///
 /// # Errors
 ///
-/// In this order: [`Refusal::Forbidden`] with `Grant` for a token that ends
-/// in `:grant`, and with `DeviceClass` for one under `devmgr.`; then
-/// [`Refusal::Form`] for a token that is no ask.
+/// In this order: [`Refusal::Forbidden`] with `StoragePath` for a token
+/// that holds a `/`, with `Grant` for one that ends in `:grant`, and with
+/// `DeviceClass` for one under `devmgr.`; then [`Refusal::Form`] for a
+/// token that is no ask.
 pub fn ask(token: &[u8]) -> Result<Ask<'_>, Refusal>
 {
+    screen(Field::Asks, token)?;
     if token.ends_with(GRANT_SUFFIX)
     {
         return Err(Refusal::Forbidden(Forbidden::Grant));
@@ -334,7 +338,7 @@ fn screen(field: Field, token: &[u8]) -> Result<(), Refusal>
 }
 
 /// Whether `token` is in the form of one token of `field`, screened.
-fn in_form(field: Field, token: &[u8]) -> Result<(), Refusal>
+pub(crate) fn in_form(field: Field, token: &[u8]) -> Result<(), Refusal>
 {
     screen(field, token)?;
     let formed = match field

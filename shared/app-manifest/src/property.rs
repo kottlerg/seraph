@@ -552,6 +552,14 @@ fn steps_hold(input: &[u8])
         for field in Field::ALL
         {
             value_holds(field, value);
+            for token in tokens(value)
+            {
+                token_holds(field, token);
+            }
+        }
+        for token in tokens(value)
+        {
+            ask_holds(token);
         }
         step_holds(decoder, pair.line, key, value);
         if decoder.step(pair.line, key, value).is_err()
@@ -896,6 +904,62 @@ pub(crate) fn value_holds(field: Field, value: &[u8])
     );
 }
 
+/// Check one token of `field` against the property's reading of its form:
+/// the decoder's reading of one token refuses it exactly as the reading
+/// does.
+///
+/// # Panics
+///
+/// When the reading breaks its contract on `token`.
+pub(crate) fn token_holds(field: Field, token: &[u8])
+{
+    let Some(index) = key_of(field.key().as_bytes())
+    else
+    {
+        return;
+    };
+    assert_eq!(
+        forms::in_form(field, token).err(),
+        token_refusal(index, token),
+        "a token read wrong"
+    );
+}
+
+/// Check the ask reader on `token`: it refuses it exactly as the
+/// property's reading of an ask does, and otherwise names the ask the token
+/// spells.
+///
+/// # Panics
+///
+/// When the reader breaks its contract on `token`.
+pub(crate) fn ask_holds(token: &[u8])
+{
+    let Some(index) = key_of(b"asks")
+    else
+    {
+        return;
+    };
+    let read = forms::ask(token);
+    assert_eq!(read.err(), token_refusal(index, token), "an ask read wrong");
+    let spelled = match read
+    {
+        Err(_) => true,
+        Ok(crate::Ask::Volume(name)) => token.strip_prefix(b"volume:".as_slice()) == Some(name),
+        Ok(crate::Ask::Space(name)) => token.strip_prefix(b"space:".as_slice()) == Some(name),
+        Ok(crate::Ask::Capability(name)) => name == token,
+        Ok(crate::Ask::Designated) => token == b"designated",
+        Ok(crate::Ask::Files) => token == b"files",
+        Ok(crate::Ask::Namespace) => token == b"namespace",
+        Ok(crate::Ask::NamespaceRead) => token == b"namespace:read",
+        Ok(crate::Ask::Home) => token == b"home",
+        Ok(crate::Ask::Commands) => token == b"commands",
+        Ok(crate::Ask::Temp) => token == b"temp",
+        Ok(crate::Ask::Runtime) => token == b"runtime",
+        Ok(crate::Ask::Pty) => token == b"pty",
+    };
+    assert!(spelled, "an ask named otherwise than its token spells");
+}
+
 /// Check one step of the decoder from `before`, a state any lines can
 /// reach, on the line `line` of `key` and `value`: it refuses exactly as
 /// the property's reading of one line does, and otherwise moves to the
@@ -1133,14 +1197,18 @@ mod tests
 /// Bounded proofs of the decoder's contract (docs/testing.md § Bounded
 /// verification, Parser proofs), in the induction form: a decoder is a step
 /// over a small state ([`Decoder`]), so the proofs take the state before
-/// the first line (the base), one step from any state the invariant below
-/// admits on any short key and value, and a value of each field whole. They
-/// compose into [`manifest_holds`]'s refusals and the state a taken
-/// manifest ends in. What lies outside them is the loop that drives the
-/// step over svc-grammar's lines and the scan of the bytes before it, in
-/// [`Manifest::decode`], and the accessors that read a taken manifest
-/// again; the fuzz target `app-manifest`, the replay of the checked-in
-/// inputs and the unit tests check them.
+/// the first line (the base) and one step from any state the invariant below
+/// admits on any short key and value; a value is one token of its field's
+/// form, or a list walked over such tokens ([`forms::check`]), so the
+/// proofs take one token of each form whole, the ask reader ([`forms::ask`])
+/// among them, and the walk of a list over the cheapest form, `compat`'s.
+/// They compose into [`manifest_holds`]'s refusals and the state a taken
+/// manifest ends in. What lies outside them is the loop that drives the step
+/// over svc-grammar's lines and the scan of the bytes before it, in
+/// [`Manifest::decode`], the bound on the groups, longer than the proofs'
+/// inputs, and the accessors that read a taken manifest again; the fuzz
+/// target `app-manifest`, the replay of the checked-in inputs and the unit
+/// tests check them.
 #[cfg(kani)]
 mod proofs
 {
@@ -1178,6 +1246,14 @@ mod proofs
         }
     }
 
+    /// Any bytes of at most `N`.
+    fn short<const N: usize>(bytes: &[u8; N]) -> &[u8]
+    {
+        let len: usize = kani::any();
+        kani::assume(len <= N);
+        &bytes[..len]
+    }
+
     /// The state before the first line admits every line: the base.
     #[kani::proof]
     fn the_first_state_is_empty()
@@ -1188,12 +1264,12 @@ mod proofs
     }
 
     /// One step from any state on a key of at most 15 bytes and a value of
-    /// at most 4 is read exactly: 15 bytes hold the longest key,
+    /// at most 3 is read exactly: 15 bytes hold the longest key,
     /// `provides-compat`, and the longest forbidden key, `stop-source`;
-    /// 4 bytes hold a value of each kind a step tells apart (a taken flag,
-    /// a name ordered either way against the last, a refused token). The
-    /// longest loop is a search over the key table's bytes, so an unwind
-    /// bound of the key's length and two covers it.
+    /// 3 bytes hold a value of each kind a step tells apart (a taken flag,
+    /// `no`, a name ordered either way against the last, a refused token).
+    /// The longest loop is the search of the forbidden keys, 24 of them, so
+    /// an unwind bound of 26 covers it.
     #[kani::proof]
     #[kani::unwind(26)]
     fn one_step_from_any_state_is_read_exactly()
@@ -1202,48 +1278,102 @@ mod proofs
         let groups: [u8; 2] = kani::any();
         let before = any_state(&name, &groups);
         let key: [u8; 15] = kani::any();
-        let key_len: usize = kani::any();
-        kani::assume(key_len <= key.len());
-        let value: [u8; 4] = kani::any();
-        let value_len: usize = kani::any();
-        kani::assume(value_len <= value.len());
-        step_holds(before, kani::any(), &key[..key_len], &value[..value_len]);
+        let value: [u8; 3] = kani::any();
+        step_holds(before, kani::any(), short(&key), short(&value));
     }
 
-    /// Every ask list of at most 16 bytes is read exactly: 16 bytes hold
-    /// `namespace:read`, a volume and a space ask with a short name, a
-    /// capability of two components with a second ask after it, an ask
-    /// under `devmgr.` and one ending in `:grant`. The longest loop is the
-    /// walk of the value's bytes, so an unwind bound of the length and two
-    /// covers it.
+    /// Every ask of at most 10 bytes is read exactly, by the ask reader and
+    /// as a token of `asks`: 10 bytes hold `volume:` and `space:` with a
+    /// name, a capability of two or three components, `devmgr.` with a
+    /// name, a token ending in `:grant`, a `/` anywhere, and each word but
+    /// `namespace:read`, a word compared whole. The longest loop is the
+    /// search of the nine words, or the walk of the token's bytes, so an
+    /// unwind bound of 12 covers it.
     #[kani::proof]
-    #[kani::unwind(18)]
-    fn every_short_ask_list_is_read_exactly()
+    #[kani::unwind(12)]
+    fn every_short_ask_is_read_exactly()
     {
-        let bytes: [u8; 16] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= bytes.len());
-        value_holds(Field::Asks, &bytes[..len]);
+        let bytes: [u8; 10] = kani::any();
+        let token = short(&bytes);
+        ask_holds(token);
+        token_holds(Field::Asks, token);
     }
 
-    /// Every value of at most 12 bytes of a field of one token, and of a
-    /// list of identifiers, of compatibility names or of compatibility
-    /// paths, is read exactly: 12 bytes hold each word of `presents`,
-    /// `callers` and a flag, a path of two components, two identifiers of
-    /// two components each, and `share/<c>` and `etc/<c>` with a
-    /// slash-holding token after them. The longest loop is the walk of the
-    /// value's bytes, so an unwind bound of the length and two covers it.
+    /// Every token of at most 10 bytes is read exactly as an entry's name
+    /// and as `exec`: 10 bytes hold a name of each byte class, a path of
+    /// three components, and each refusal of a path (an empty component,
+    /// one ending in `.`, a leading or trailing `/`). The longest loop is
+    /// the walk of the token's bytes, so an unwind bound of 12 covers it.
     #[kani::proof]
-    #[kani::unwind(14)]
-    fn every_short_value_of_the_other_fields_is_read_exactly()
+    #[kani::unwind(12)]
+    fn every_short_name_or_path_is_read_exactly()
     {
-        let bytes: [u8; 12] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= bytes.len());
-        let index: usize = kani::any();
-        kani::assume(index < Field::ALL.len());
-        let field = Field::ALL[index];
-        kani::assume(field != Field::Asks);
-        value_holds(field, &bytes[..len]);
+        let bytes: [u8; 10] = kani::any();
+        let field = if kani::any()
+        {
+            Field::Entry
+        }
+        else
+        {
+            Field::Exec
+        };
+        token_holds(field, short(&bytes));
+    }
+
+    /// Every token of at most 9 bytes is read exactly as `presents`,
+    /// `callers` and a flag: 9 bytes hold each word, the longest
+    /// `terminal`, and a byte past it. The words are compared whole, so an
+    /// unwind bound of 11 covers the walk of the token's bytes.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn every_short_word_is_read_exactly()
+    {
+        let bytes: [u8; 9] = kani::any();
+        let token = short(&bytes);
+        let field = match kani::any::<u8>() % 3
+        {
+            0 => Field::Presents,
+            1 => Field::Callers,
+            _ => Field::Hidden,
+        };
+        token_holds(field, token);
+    }
+
+    /// Every token of at most 10 bytes is read exactly as an identifier
+    /// (`groups`, `views`) and as a compatibility path
+    /// (`provides-compat`): 10 bytes hold an identifier of three
+    /// components, each refusal of a component (empty, a leading or trailing
+    /// `-`, a byte out of the set), and `share/<c>` and `etc/<c>` with a
+    /// component of up to 4 and 5 bytes or a second `/`. The longest loop is
+    /// the walk of the token's bytes, so an unwind bound of 12 covers it.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn every_short_identifier_or_compat_path_is_read_exactly()
+    {
+        let bytes: [u8; 10] = kani::any();
+        let field = if kani::any()
+        {
+            Field::Groups
+        }
+        else
+        {
+            Field::ProvidesCompat
+        };
+        token_holds(field, short(&bytes));
+    }
+
+    /// Every list of at most 9 bytes is walked exactly, read as `compat`'s
+    /// value, whose one token is `tmp`: 9 bytes hold two tokens with each
+    /// separator between them and before and after, a repeated token, two
+    /// out of order (`tmp` and `tmpx`), an empty list, and a refused token
+    /// after a taken one. The walk is the same code for every list field,
+    /// over the token forms the other proofs cover. The longest loop is the
+    /// walk of the value's bytes, so an unwind bound of 11 covers it.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn every_short_list_is_walked_exactly()
+    {
+        let bytes: [u8; 9] = kani::any();
+        value_holds(Field::Compat, short(&bytes));
     }
 }

@@ -34,7 +34,7 @@ pub mod property;
 
 pub use agree::{Disagreement, agree};
 pub use field::{FORBIDDEN_KEYS, Field, Forbidden, forbidden_key};
-pub use forms::{Ask, CAPABILITY_MAX, Compat, GROUPS_MAX, TokenIter, Tokens};
+pub use forms::{Ask, CAPABILITY_MAX, Compat, GROUPS_MAX, Refusal, TokenIter, Tokens, ask};
 use objsig::app::{Callers, Presents};
 
 use crate::decode::Decoder;
@@ -579,6 +579,34 @@ presents = display
         );
         assert_eq!(decode("entry = /a"), refused(1, storage));
         assert_eq!(decode("entry = a\nexec = /bin/tool"), refused(2, storage));
+    }
+
+    // Defect caught: the shared reader of one ask taking what the decoder
+    // refuses in `asks`, so a reader of asks outside a manifest could take
+    // a path, a grant or a device's capability.
+    #[test]
+    fn the_ask_reader_refuses_what_asks_refuses()
+    {
+        assert_eq!(ask(b"files"), Ok(Ask::Files));
+        assert_eq!(ask(b"volume:media"), Ok(Ask::Volume(b"media")));
+        assert_eq!(ask(b"logd.query"), Ok(Ask::Capability(b"logd.query")));
+        assert_eq!(
+            ask(b"/files"),
+            Err(Refusal::Forbidden(Forbidden::StoragePath))
+        );
+        assert_eq!(
+            ask(b"files/x"),
+            Err(Refusal::Forbidden(Forbidden::StoragePath))
+        );
+        assert_eq!(
+            ask(b"files:grant"),
+            Err(Refusal::Forbidden(Forbidden::Grant))
+        );
+        assert_eq!(
+            ask(b"devmgr.block"),
+            Err(Refusal::Forbidden(Forbidden::DeviceClass))
+        );
+        assert_eq!(ask(b"files home"), Err(Refusal::Form));
     }
 
     // Defect caught: a value out of its field's form, a repeated or

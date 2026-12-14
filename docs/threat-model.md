@@ -240,8 +240,10 @@ service executes as built, since procmgr verified it.
   `shared/ipc/fuzz/ipc/seeds/`: logd's decode of a `STREAM_RECORD` payload and of its query
   requests, a client's decode of logd's query replies, the snapshot object's header, entries, thread
   records and checkpoint section, svcmgr's name and stop-source codecs, memmgr's capture descriptors
-  and destination, a request's name block (`name_block`) and procmgr's create and `READ_VERIFIED`
-  names, logd's sink control and flush requests and a client's decode of their replies, memmgr's
+  and destination, a request's name block (`name_block`), procmgr's create name and its
+  `READ_VERIFIED` request and reply (`procmgr_labels::ReadVerifiedRequest::decode`,
+  `ReadVerifiedReply::decode`), logd's sink control and flush requests and a client's decode of
+  their replies, memmgr's
   grant reply and label classes, a stream label, vfsd's boot device record, a stop source's
   candidates, procmgr's process and child list entries, a PCI function word, a `MINT_CLASS_SEND`
   request's class name, an input event word, the reason a `QUERY_PROCESS` answer gives, the request
@@ -698,13 +700,14 @@ binds the bootloader to the firmware's db ([signing.md](signing.md) § Secure Bo
 
 **Mitigations.** Every object carries a composite Ed25519 and ML-DSA-65 signature over its hash,
 roles, name, architecture and security version; the bootloader verifies the kernel and every bundle
-entry, and procmgr every image it creates and every data file, configuration file or driver image a
-reader asks it to, each on a copy no other process can write, with one exit on failure and no
+entry, and procmgr every image it creates and every file a reader asks it to, in the one role the
+reader names, each on a copy no other process can write, with one exit on failure and no
 fallback ([signing.md](signing.md) § Which Stage Verifies What, § Verification, § Verifier
 Discipline). A signing key may sign only what every link of its chain allows, a chain of at most
 three keys, a root, at most one intermediate and the signing key, each certificate's identifier
-prefix under its issuer's, and a revoked key id at any link refuses the record
-([signing.md](signing.md) § Certificate Format, Chains). The machine's security floor is kept in
+prefix under its issuer's and a certificate with a prefix holding the app role alone, and a
+revoked key id at any link refuses the record ([signing.md](signing.md) § Certificate Format,
+Chains). The machine's security floor is kept in
 firmware storage and raised, a bound on the running system only where the firmware confines that
 storage from it ([signing.md](signing.md) § Trust Store, The effective lock), and the enrolled
 trust store changes only by a request signed in the enrolment role or confirmed at the console
@@ -720,9 +723,8 @@ and the verifier), `shared/crypto` (the primitives), `core/boot/src/main.rs`,
 
 Planned mitigations, each design intent in [signing.md](signing.md) until its Issue builds it:
 
-- An identifier prefix on an app-only certificate, which keeps the key to its party's identifiers;
-  until then every non-empty prefix is refused (`shared/objsig/src/verify.rs`;
-  [#2126](https://github.com/kottlerg/seraph/issues/2126)).
+- An identifier prefix on an app-only certificate, which keeps the key to its party's identifiers
+  in the seal it signs (`shared/objsig`; [#2128](https://github.com/kottlerg/seraph/issues/2128)).
 - Tree sets: a machine or an owner root counts for the app role alone, and only in the process trees
   given it, through an anchor set procmgr builds once per tree from a statement it verified
   (`services/procmgr`; [#2147](https://github.com/kottlerg/seraph/issues/2147),
@@ -780,11 +782,12 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
 - On riscv64, and on x86_64 under OVMF built without SMM (the firmware ordinary x86_64 launches
   boot), the machine's floor, the enrolled store and the variable's lock are no boundary against the
   running system, nor, by inference and not measurement, are Secure Boot's keys, which share their
-  store: code that holds the supervisor level, or the variable store's flash aperture, which the
-  bootloader hands on and init receives with the other device windows, can lower or delete the
-  floor, enrol roots, delete revocations and loosen the lock for the boots after it, so a
-  compromised kernel suffices and so does a userspace holder of that aperture
-  ([#2351](https://github.com/kottlerg/seraph/issues/2351)). The bootloader logs that the lock is
+  store: code that holds the supervisor level can lower or delete the floor, enrol roots, delete
+  revocations and loosen the lock for the boots after it, so a compromised kernel suffices. A
+  userspace program does not: the bootloader hands on no aperture over the store's flash, which
+  the firmware reports only as runtime MMIO, so no device window a driver, devmgr or init holds
+  reaches it ([core/boot/docs/firmware-parsing.md](../core/boot/docs/firmware-parsing.md)
+  § Firmware exclusion). The bootloader logs that the lock is
   not in force at every boot on riscv64, and on x86_64 when the firmware installs no MM
   communication protocol ([signing.md](signing.md) § Trust Store, The effective lock;
   [boot-media.md](boot-media.md) § Firmware Variable Store). On x86_64 under OVMF built with SMM

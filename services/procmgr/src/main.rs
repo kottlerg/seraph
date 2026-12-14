@@ -2533,10 +2533,11 @@ fn handle_create(
 }
 
 /// Handle `READ_VERIFIED`: read the file `caps[0]` names once into one run of
-/// frames on the sender's memmgr account, verify the copy in the role (data,
-/// configuration, or driver for a sender whose signature policy loads
-/// drivers) and under the name the request gives, and give the sender the run
-/// read-only (docs/signing.md § Verifier Discipline). Wire layout:
+/// frames on the sender's memmgr account, verify the copy in the role
+/// (`objsig::RoleSet::READABLE`, driver only for a sender whose signature
+/// policy loads drivers) and under the name the request gives, and give the
+/// sender the run read-only with the pin of the root that verified it
+/// (docs/signing.md § Verifier Discipline). Wire layout:
 /// [`procmgr_labels::READ_VERIFIED`].
 ///
 /// The sender's memmgr SEND is derived under the table lock, so a teardown of
@@ -2622,27 +2623,36 @@ fn handle_read_verified(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, r
     .and_then(|buffer| {
         let verified = image::verify(ctx, buffer.bytes(), read.name, read.roles())
             .map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?;
-        let (body_len, digest) = (verified.body.len(), verified.attrs.body_hash);
+        let body_len = verified.body.len() as u64;
+        let (digest, pin) = (
+            verified.attrs.body_hash,
+            objsig::enrol::pin(verified.anchor.key),
+        );
         let run = buffer.into_read_only()?;
-        Ok((body_len, digest, run))
+        Ok((body_len, digest, pin, run))
     });
     match result
     {
-        Ok((body_len, digest, run)) =>
+        Ok((body_len, digest, pin, run)) =>
         {
-            reply_verified_run(body_len, &digest, &run, memmgr.cap(), ctx, ipc_buf, reply);
+            let answer = procmgr_labels::ReadVerifiedReply {
+                body_len,
+                region: run.region,
+                pages: run.pages,
+                digest,
+                pin,
+            };
+            reply_verified_run(&answer, &run, memmgr.cap(), ctx, ipc_buf, reply);
         }
         Err(code) => reply.set_status(code),
     }
 }
 
-/// Reply to a `READ_VERIFIED` with the verified run `run`, whose body is
-/// `body_len` bytes long with the SHA-512 `digest`, moving its cap to the
-/// sender. A run the reply cannot deliver goes back to the sender's account,
-/// which `memmgr` names.
+/// Reply to a `READ_VERIFIED` with `answer`'s words and the verified run
+/// `run`, moving its cap to the sender. A run the reply cannot deliver goes
+/// back to the sender's account, which `memmgr` names.
 fn reply_verified_run(
-    body_len: usize,
-    digest: &[u8; 64],
+    answer: &procmgr_labels::ReadVerifiedReply,
     run: &image::ReadOnlyRun,
     memmgr: u64,
     ctx: &ProcmgrCtx,
@@ -2651,13 +2661,7 @@ fn reply_verified_run(
 )
 {
     let answer = IpcMessage::builder(procmgr_errors::SUCCESS)
-        .word(0, body_len as u64)
-        .word(1, run.region)
-        .word(2, run.pages)
-        .words(
-            procmgr_labels::READ_VERIFIED_DIGEST_WORD,
-            &procmgr_labels::digest_words(digest),
-        )
+        .words(0, &answer.words())
         .cap(run.cap)
         .build();
     if !reply_now(reply, &answer, ctx.self_endpoint, ipc_buf)

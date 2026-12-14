@@ -8,13 +8,14 @@
 //! firmware storage and their keys in key files, with no rebuild of the
 //! bootloader (docs/signing.md § Trust Store).
 //!
-//! The case boots twenty-two times on one variable store, the firmware's
+//! The case boots twenty-three times on one variable store, the firmware's
 //! template copied once and given an enrolled store of version 1 holding
 //! `G`'s root, so each boot sees the enrolled store the one before it left.
 //! `R` is the build's identity, whose roots the bootloader carries; `G`, `E`,
 //! `F` and `H` are local identities generated for the case, which no
 //! built-in anchor trusts. `F` is enrolled as the machine's local root
-//! (`MACHINE_LOCAL`). Each boot's image is packed from the sysroot, so the
+//! (`MACHINE_LOCAL`), its usage the machine-local roles
+//! (`objsig::RoleSet::MACHINE_LOCAL`) and `CERTIFY`. Each boot's image is packed from the sysroot, so the
 //! case stages in the sysroot's ESP the key file of each enrolled root a boot
 //! should find, and leaves out the one a boot should miss.
 //!
@@ -36,6 +37,10 @@
 //!   local root, signed by `R`; refused.
 //! - `both-flags`: an unsigned request adding `H`'s root marked both
 //!   `LOCAL` and `MACHINE_LOCAL`; refused as malformed.
+//! - `machine-local-usage`: an unsigned request adding `H`'s root marked
+//!   `MACHINE_LOCAL` with the service role in its usage beside the
+//!   machine-local roles; refused as malformed
+//!   (`Anchor(MachineLocalUsage)`).
 //! - `not-alone`: an unsigned request tightening the lock and adding `H`'s
 //!   root; the console may tighten only alone, so it is refused unasked.
 //! - `tightened`: an unsigned request setting `enrolment = signed` and
@@ -364,10 +369,19 @@ impl Root
     }
 
     /// The root marked the machine's local root, which no anchor marks
-    /// `LOCAL` too: a store or request of an anchor with both is refused.
+    /// `LOCAL` too, its usage narrowed to the roles such a root may hold
+    /// (`objsig::RoleSet::MACHINE_LOCAL`): a store or request of an anchor
+    /// with both flags, or with another role, is refused.
     fn machine_local(self) -> Self
     {
         Self {
+            usage: objsig::Usage {
+                roles: self
+                    .usage
+                    .roles
+                    .intersection(objsig::RoleSet::MACHINE_LOCAL),
+                certify: self.usage.certify,
+            },
             local: false,
             machine_local: true,
             ..self
@@ -657,7 +671,7 @@ fn slide_randomized(text: &str) -> Result<()>
 /// of the default-init bundle signed.
 #[expect(
     clippy::too_many_lines,
-    reason = "the twenty-two boots are one sequence on one variable store, each with its request, \
+    reason = "the twenty-three boots are one sequence on one variable store, each with its request, \
               key files and owed lines, read in their order"
 )]
 fn prepare(ctx: &Context, ids: &Identities, dir: &Path) -> Result<Vec<Boot>>
@@ -703,6 +717,7 @@ fn prepare(ctx: &Context, ids: &Identities, dir: &Path) -> Result<Vec<Boot>>
     let h_local = ids.h.clone().machine_local();
     let add_h_machine_local = request::build(&adding(&h_local)?, Some(&ids.build))?;
     let add_h_both_flags = both_flags(&ids.h)?;
+    let add_h_machine_local_usage = machine_local_usage(&ids.h)?;
     let mut not_alone = tighten(Enrolment::Signed, None);
     not_alone.add = vec![ids.h.store()?];
     let not_alone = request::build(&not_alone, None)?;
@@ -878,6 +893,20 @@ fn prepare(ctx: &Context, ids: &Identities, dir: &Path) -> Result<Vec<Boot>>
                 Status::Trusted,
                 [
                     "boot: trust request: refused: it does not parse (".to_owned(),
+                    BUNDLE_VERIFIED.to_owned(),
+                ],
+            ),
+        ),
+        boot(
+            "machine-local-usage",
+            Request::Malformed(add_h_machine_local_usage),
+            right(&enrolled_3),
+            owed.lines(
+                &enrolled_3,
+                Status::Trusted,
+                [
+                    "boot: trust request: refused: it does not parse (Anchor(MachineLocalUsage))"
+                        .to_owned(),
                     BUNDLE_VERIFIED.to_owned(),
                 ],
             ),
@@ -1127,6 +1156,35 @@ fn both_flags(root: &Root) -> Result<Vec<u8>>
         .get_mut(at..at + 4)
         .context("the request is shorter than its anchor")?
         .copy_from_slice(&flags.to_le_bytes());
+    Ok(bytes)
+}
+
+/// An unsigned request adding `root` marked `MACHINE_LOCAL` with the
+/// service role in its usage beside the machine-local roles, which no
+/// encoder writes: the request adding it as [`Root::machine_local`] marks
+/// it, its usage word then given the service role too.
+fn machine_local_usage(root: &Root) -> Result<Vec<u8>>
+{
+    let machine = root.clone().machine_local();
+    let mut bytes = request::build(
+        &request::Contents {
+            add: vec![machine.store()?],
+            ..request::Contents::default()
+        },
+        None,
+    )?;
+    let wider = objsig::Usage {
+        roles: machine
+            .usage
+            .roles
+            .union(objsig::RoleSet::of(&[objsig::Role::Service])),
+        certify: machine.usage.certify,
+    };
+    let at = objsig::enrol::REQUEST_HEADER_LEN + objsig::composite::PUBLIC_KEY_LEN;
+    bytes
+        .get_mut(at..at + 4)
+        .context("the request is shorter than its anchor")?
+        .copy_from_slice(&wider.to_bits().to_le_bytes());
     Ok(bytes)
 }
 
@@ -1449,5 +1507,23 @@ mod tests
         let mut one = bytes.clone();
         one[at] = 1;
         objsig::enrol::TrustRequest::parse(&one).unwrap();
+    }
+
+    // Defect caught: the request the `machine-local-usage` boot stages
+    // carrying a usage the mark allows, so the boot applies it, or another
+    // word changed, so the boot refuses it for another reason.
+    #[test]
+    fn machine_local_usage_widens_the_usage_alone()
+    {
+        let bytes = machine_local_usage(&root("h")).unwrap();
+        assert_eq!(
+            objsig::enrol::TrustRequest::parse(&bytes).unwrap_err(),
+            objsig::enrol::EnrolError::Anchor(objsig::StoreError::MachineLocalUsage)
+        );
+        let at = objsig::enrol::REQUEST_HEADER_LEN + objsig::composite::PUBLIC_KEY_LEN;
+        let mut narrowed = bytes.clone();
+        narrowed[at..at + 4]
+            .copy_from_slice(&root("h").machine_local().usage.to_bits().to_le_bytes());
+        objsig::enrol::TrustRequest::parse(&narrowed).unwrap();
     }
 }

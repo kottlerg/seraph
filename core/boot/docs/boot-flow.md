@@ -178,16 +178,18 @@ What sets, each step only once the one before it has passed:
    `init` or an install path, so none is `trust-store`, a name the bootloader reserves; no name
    twice; and the index entry `/system/config/boot/bundle.index` (`bundle::INDEX_ENTRY_NAME`) among
    them. A failure is `BootError::InvalidBundle`.
-2. The index, verified in the configuration role under its name; only then is its verified body
+2. The index, verified in the configuration or the boot-configuration role
+   (`objsig::RoleSet::BOOT_POLICY`) under its name; only then is its verified body
    parsed (`objsig::index`, `Names::Bundle`), a body that does not parse being
    `BootError::InvalidBundle`.
 3. The set, on names alone (`bundle_set_matches`): every entry but the index named by the index,
    every name of the index an entry's, and the index not naming itself. No other entry is verified
    before the set matches.
-4. Each other entry, verified under its entry name, `init` as init, an entry under `/system/config/`
-   but a platform table (`bundle::is_configuration`) as configuration, and every other entry, the
-   tables included, as a boot module, its body's SHA-512 compared with its index line; and a
-   boot-time policy entry `/system/config/boot/policy.conf` (`bundle::POLICY_ENTRY_NAME`) among them
+4. Each other entry, verified under its entry name, `init` as init, the boot-time policy
+   (`bundle::POLICY_ENTRY_NAME`) as configuration or boot-configuration, every other entry under
+   `/system/config/` but a platform table (`bundle::is_configuration`) as configuration, and every
+   other entry, the tables included, as a boot module, its body's SHA-512 compared with its index
+   line; and a boot-time policy entry `/system/config/boot/policy.conf` among them
    ([docs/signing.md](../../../docs/signing.md) § Configuration), its absence being
    `BootError::InvalidBundle`.
 
@@ -283,7 +285,8 @@ A third extraction, run in step 9, produces **seed entries** for `mmio_apertures
 transports from the firmware tables, the arch's platform-default MMIO apertures the ACPI seeder
 appends ([acpi.md](acpi.md) § Tables Consumed), and the GOP framebuffer. Each seed is clipped to
 the memory map (named seeds lose the RAM-class and firmware-exclusive ranges, heuristic PCI
-windows every non-MMIO range) and merged there with the UEFI memory map's `MemoryMappedIO` regions
+windows every range the map describes) and merged there; the UEFI memory map's `MemoryMappedIO`
+regions, which the firmware keeps for its runtime services, are no source of their own
 (firmware-parsing.md § [`mmio_apertures`
 construction](firmware-parsing.md#mmio_apertures-construction)).
 
@@ -433,7 +436,7 @@ this donated page after consuming them. The `version` field is set to
 | `acpi_rsdp` | Physical address of ACPI RSDP from step 5; zero if GUID absent |
 | `device_tree` | Physical address of DTB from step 5; zero if GUID absent |
 | `kernel_mmio` | Arch-specific MMIO bases and riscv64 hart facts, extracted from the firmware tables discovered in step 5 and written here in step 9 (see [firmware-parsing.md](firmware-parsing.md)). MMIO bases the extractor cannot populate stay zero and the kernel falls back to its compiled-in defaults, except the riscv64 `aplics` and `imsic` fields, empty or zero when neither source reports them, which the kernel requires: a zero `imsic` halts it at [Phase 4](../../kernel/docs/initialization.md#phase-4-typed-memory-cap-surface), and an empty `aplics` at Phase 5; a zero riscv64 `timebase_freq` or missing Sstc, Svpbmt, Svinval, Svnapot or Ssaia `hart_caps` bit is fatal at kernel [Phase 5](../../kernel/docs/initialization.md#phase-5-architecture-hardware-initialisation); a missing Zawrs bit only makes the kernel idle in WFI. |
-| `mmio_apertures` | Coarse `{phys_base, size}` array assembled in step 9 (UEFI MMIO regions merged with the firmware-table and framebuffer seeds, each seed clipped to the memory map as firmware-parsing.md § Firmware exclusion defines), in pages allocated in step 6 and sized from the entry array's capacity and the seeders' seed counts (`memory_map::aperture_capacity`). Empty if no MMIO regions were reported. |
+| `mmio_apertures` | Coarse `{phys_base, size}` array assembled in step 9 (the firmware-table, arch-default and framebuffer seeds merged, each clipped to the memory map as firmware-parsing.md § Firmware exclusion defines; the map's MMIO regions are no source), in pages allocated in step 6 and sized from the entry array's capacity and the seeders' seed counts (`memory_map::aperture_capacity`). Empty if no source names a window. |
 | `cpu_count` | Count of distinct hardware IDs among the enabled or online-capable Local APIC / Local x2APIC entries from MADT (x86-64) or the enabled RINTC entries (RISC-V), the BSP counted once whether or not the MADT lists it, capped at `MAX_CPUS`; or the DTB hart count (RISC-V); always ≥ 1 |
 | `bsp_id` | APIC ID of the BSP (x86-64) or boot hart ID from `EFI_RISCV_BOOT_PROTOCOL` (RISC-V) |
 | `cpu_ids` | Physical address of the per-CPU hardware identifiers, `cpu_count` `u32`s in pages of their own allocated in step 5; `cpu_ids[0] == bsp_id` |

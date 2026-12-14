@@ -126,12 +126,21 @@ pub enum Role
     /// which the bootloader applies with no one present
     /// ([`enrol`]).
     Enrolment = 9,
+    /// An app's seal.
+    App = 10,
+    /// A file of a machine's provisioning statement, or its index.
+    MachineConfiguration = 11,
+    /// An owner's trust file, the index of its trust directory, or its set.
+    OwnerTrust = 12,
+    /// The bundle's boot policy or its index as a machine's local signer
+    /// signs them, or the per-machine storage statement.
+    BootConfiguration = 13,
 }
 
 impl Role
 {
     /// Every role, in bit order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 13] = [
         Self::Kernel,
         Self::Init,
         Self::BootModule,
@@ -141,7 +150,28 @@ impl Role
         Self::Data,
         Self::Configuration,
         Self::Enrolment,
+        Self::App,
+        Self::MachineConfiguration,
+        Self::OwnerTrust,
+        Self::BootConfiguration,
     ];
+
+    /// The role whose number is `number`, as a role word on the wire names
+    /// it; `None` for a number no role has.
+    #[must_use]
+    pub const fn from_number(number: u64) -> Option<Self>
+    {
+        let mut rest: &[Self] = &Self::ALL;
+        while let [role, tail @ ..] = rest
+        {
+            if *role as u64 == number
+            {
+                return Some(*role);
+            }
+            rest = tail;
+        }
+        None
+    }
 
     /// The role's bit in a [`RoleSet`] and in a usage mask.
     const fn bit(self) -> u32
@@ -190,7 +220,63 @@ impl RoleSet
     pub const EMPTY: Self = Self(0);
 
     /// Every role.
-    pub const ALL: Self = Self(0x3fe);
+    pub const ALL: Self = Self::of(&Role::ALL);
+
+    /// The roles of the project's release line: kernel, init, boot module,
+    /// service, driver, program, data, configuration and enrolment. The
+    /// security floor binds a record whose set holds one of them, and no
+    /// other ([`Self::binds_floor`], docs/signing.md § Rollback Floor).
+    pub const RELEASE_LINE: Self = Self::of(&[
+        Role::Kernel,
+        Role::Init,
+        Role::BootModule,
+        Role::Service,
+        Role::Driver,
+        Role::Program,
+        Role::Data,
+        Role::Configuration,
+        Role::Enrolment,
+    ]);
+
+    /// The roles the usage of an anchor marked `MACHINE_LOCAL` may hold,
+    /// beside `CERTIFY`: machine-configuration, owner-trust and
+    /// boot-configuration, never configuration or a role that runs code
+    /// (docs/signing.md § Trust Store, `MACHINE_LOCAL`).
+    pub const MACHINE_LOCAL: Self = Self::of(&[
+        Role::MachineConfiguration,
+        Role::OwnerTrust,
+        Role::BootConfiguration,
+    ]);
+
+    /// The roles the usage of a certificate that carries a non-empty prefix
+    /// may hold: app alone, whose names are identifiers the prefix
+    /// constrains (docs/signing.md § Certificate Format, Prefix).
+    pub const PREFIXED: Self = Self::of(&[Role::App]);
+
+    /// The roles the bootloader verifies the bundle's boot policy and its
+    /// index in: configuration, as the image's signer signs them, and
+    /// boot-configuration, as a machine's local signer does
+    /// (docs/signing.md § Configuration, Boot-time configuration).
+    pub const BOOT_POLICY: Self = Self::of(&[Role::Configuration, Role::BootConfiguration]);
+
+    /// The roles of a file procmgr's `READ_VERIFIED` hands any reader:
+    /// input the reader takes as trusted and never runs. Data,
+    /// configuration, machine-configuration, owner-trust and
+    /// boot-configuration (docs/signing.md § Verifier Discipline).
+    pub const READ_ANY: Self = Self::of(&[
+        Role::Data,
+        Role::Configuration,
+        Role::MachineConfiguration,
+        Role::OwnerTrust,
+        Role::BootConfiguration,
+    ]);
+
+    /// The roles `READ_VERIFIED` takes: [`Self::READ_ANY`], and driver,
+    /// whose image a sender reads only when its own signature policy loads
+    /// drivers. App is not one: an app's seal is verified when the app is
+    /// created, against the set of the process tree it joins, which a read
+    /// does not consult.
+    pub const READABLE: Self = Self::READ_ANY.union(Self::of(&[Role::Driver]));
 
     /// The set of the given roles.
     #[must_use]
@@ -269,6 +355,14 @@ impl RoleSet
     {
         Self(self.0 | other.0)
     }
+
+    /// Whether the security floor binds a record whose `roles` is this set:
+    /// it holds a role of [`Self::RELEASE_LINE`], whatever else it holds.
+    #[must_use]
+    pub const fn binds_floor(self) -> bool
+    {
+        self.meets(Self::RELEASE_LINE)
+    }
 }
 
 /// A key's usage mask: the roles it may sign, and whether it may issue
@@ -309,6 +403,14 @@ impl Usage
     {
         let certify = if self.certify { Self::CERTIFY_BIT } else { 0 };
         self.roles.0 | certify
+    }
+
+    /// Whether an anchor marked `MACHINE_LOCAL` may carry the usage: its
+    /// roles lie within [`RoleSet::MACHINE_LOCAL`], `CERTIFY` either way.
+    #[must_use]
+    pub const fn fits_machine_local(self) -> bool
+    {
+        self.roles.is_subset(RoleSet::MACHINE_LOCAL)
     }
 }
 
@@ -437,6 +539,9 @@ pub enum StoreError
     RevokedOrder,
     /// A second anchor carries `MACHINE_LOCAL`.
     MachineLocal,
+    /// An anchor carrying `MACHINE_LOCAL` has a usage role outside
+    /// [`RoleSet::MACHINE_LOCAL`].
+    MachineLocalUsage,
 }
 
 #[cfg(test)]

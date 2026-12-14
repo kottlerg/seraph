@@ -161,7 +161,7 @@ pub enum ModuleError
 
 /// Parse the `/system/config/boot/policy.conf` boot module `module`: the policy its
 /// body holds, as [`parse`] reads it. The bootloader verified the module in
-/// the configuration role, so its trailer is split off with the parse checks
+/// the configuration or the boot-configuration role, so its trailer is split off with the parse checks
 /// alone (docs/signing.md § Verifier Discipline).
 ///
 /// # Errors

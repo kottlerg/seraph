@@ -102,11 +102,26 @@ impl<'s> Verifier<'s>
         name: &[u8],
     ) -> Result<&'a [u8], BootError>
     {
-        self.object_and_digest(object, role, name)
+        self.object_in(object, RoleSet::of(&[role]), name)
+    }
+
+    /// Verify `object` as [`Self::object`] does, in any role of `roles`:
+    /// its signed role set holds one of them.
+    ///
+    /// # Errors
+    /// Those of [`Self::object`].
+    pub fn object_in<'a>(
+        &mut self,
+        object: &'a [u8],
+        roles: RoleSet,
+        name: &[u8],
+    ) -> Result<&'a [u8], BootError>
+    {
+        self.object_and_digest(object, roles, name)
             .map(|(body, _)| body)
     }
 
-    /// Verify `object` as [`Self::object`] does, and return its body with
+    /// Verify `object` as [`Self::object_in`] does, and return its body with
     /// the SHA-512 of that body, which the verifier checked the body against
     /// (the signed attributes' `body_hash`), so a caller compares the body
     /// with an index line (`objsig::index`) without hashing it again.
@@ -116,12 +131,12 @@ impl<'s> Verifier<'s>
     pub fn object_and_digest<'a>(
         &mut self,
         object: &'a [u8],
-        role: Role,
+        roles: RoleSet,
         name: &[u8],
     ) -> Result<(&'a [u8], objsig::index::Digest), BootError>
     {
         let expect = Expectation {
-            roles: RoleSet::of(&[role]),
+            roles,
             name,
             arch: ARCH,
         };
@@ -299,7 +314,7 @@ mod tests
         // object's with its trailer.
         assert_eq!(
             verifier
-                .object_and_digest(&devmgr, Role::BootModule, DEVMGR)
+                .object_and_digest(&devmgr, RoleSet::of(&[Role::BootModule]), DEVMGR)
                 .unwrap(),
             (
                 b"devmgr image".as_slice(),
@@ -310,6 +325,43 @@ mod tests
 
     /// The install path of the module the refusal tests load.
     const DEVMGR: &[u8] = b"/system/services/devmgr";
+
+    // Defect caught: the boot policy refused when a machine's local signer
+    // signs it in boot-configuration, or taken in a role the bootloader
+    // never verifies it in (machine-configuration, owner-trust), so a key
+    // of a machine's statement could rewrite its boot policy.
+    #[test]
+    fn an_object_verifies_in_any_role_of_its_set_alone()
+    {
+        const POLICY: &[u8] = b"/system/config/boot/policy.conf";
+        let bytes = store_of(&ROOT_SEED);
+        let mut verifier = Verifier::new(parse_store(&bytes).unwrap());
+        for role in [Role::Configuration, Role::BootConfiguration]
+        {
+            let object = signed(&ROOT_SEED, b"policy", &[role], POLICY);
+            assert_eq!(
+                verifier
+                    .object_in(&object, RoleSet::BOOT_POLICY, POLICY)
+                    .unwrap(),
+                b"policy",
+                "{role:?}"
+            );
+        }
+        for role in [Role::MachineConfiguration, Role::OwnerTrust, Role::Data]
+        {
+            let object = signed(&ROOT_SEED, b"policy", &[role], POLICY);
+            assert!(
+                matches!(
+                    verifier.object_in(&object, RoleSet::BOOT_POLICY, POLICY),
+                    Err(BootError::SignatureRefused {
+                        refusal: Refusal::Failed(RecordFailure::Role),
+                        ..
+                    })
+                ),
+                "{role:?}"
+            );
+        }
+    }
 
     // Defect caught: a tampered, renamed, misused or unsigned object, or one
     // signed by a key the store does not trust, loaded rather than refused,

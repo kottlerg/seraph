@@ -15,12 +15,19 @@
 //! machine it boots and how that flash is programmed; this module does the
 //! rest, the same on every architecture.
 //!
-//! The path this case exercises is the direct one: a write of the store's
-//! flash through a boot `Mmio` aperture that covers it. Where the firmware
-//! reports the flash as runtime MMIO in its memory map, the bootloader hands it
-//! on as an aperture and the kernel mints it into init's capabilities, as it
-//! does every device window. A user-mode write through that mapping is the
-//! same write to the device the kernel would make: the flash, and on riscv64
+//! The path this case looks for is the direct one: a write of the store's
+//! flash through a boot `Mmio` aperture that covers it. The bootloader hands
+//! on no aperture over the store: a firmware that reports the flash as runtime
+//! MMIO in its memory map names no device there, and only a window a firmware
+//! table, the device tree or the platform names becomes an aperture
+//! (core/boot/docs/firmware-parsing.md § Firmware exclusion). So on every
+//! firmware the project boots the case finds no capability over the store and
+//! asserts that none reaches into it: the verdict `unreachable`. A test-only
+//! launch that names a window at the store's flash in a firmware table
+//! (docs/testing.md § Variable-store isolation) gives the case a capability
+//! over it, and the case then measures what the device does with a write from
+//! the running system: a user-mode write through that mapping is the same
+//! write to the device the kernel would make, since the flash, and on riscv64
 //! the physical-memory protection, judge the access by the machine's state
 //! (SMM on x86_64, M-mode on riscv64), not by the privilege of the code that
 //! makes it, and the page tables are the kernel's. The firmware's runtime
@@ -62,11 +69,12 @@
 //! The case ends with one verdict line: `writable` when the change, the
 //! delete and the restore reached the device; `refused` when the change and
 //! the delete each read back unchanged or faulted and the record still reads
-//! as it was; `unreachable` when no `Mmio` capability ktest holds covers a
-//! base the architecture names. Any other result fails it: no firmware volume at
-//! any covered base, a volume with no healthy store or no valid `SecurityFloor`
-//! record, one write reaching the device and the other not, or a restore that
-//! did not. The verdict is not judged here: one ktest image boots on firmware
+//! as it was; `unreachable` when no `Mmio` capability ktest holds reaches into
+//! the window at any base the architecture names. Any other result fails it: a
+//! capability that reaches into a window without covering it, no firmware
+//! volume at any covered base, a volume with no healthy store or no valid
+//! `SecurityFloor` record, one write reaching the device and the other not, or
+//! a restore that did not. The verdict is not judged here: one ktest image boots on firmware
 //! that confines its store and on firmware that does not, and cannot tell them
 //! apart. The `varstore` xtask case chose the firmware, so it judges the
 //! verdict against the result measured on that firmware; it boots this case
@@ -260,6 +268,15 @@ pub fn run(ctx: &TestContext) -> TestResult
         let Some(aperture) = covering_aperture(info, base)
         else
         {
+            if let Some(part) = overlapping_aperture(info, base)
+            {
+                crate::log_args(format_args!(
+                    "varstore_isolation: Mmio capability [{:#x}, +{:#x}) reaches into the \
+                     window at {base:#x}",
+                    part.aux0, part.aux1
+                ));
+                return Err("varstore_isolation: a capability covers part of the store's window");
+            }
             continue;
         };
         covered = true;
@@ -402,6 +419,18 @@ fn covering_aperture(info: &InitInfo, base: u64) -> Option<&init_protocol::CapDe
         d.cap_type == CapType::Mmio
             && base >= d.aux0
             && d.aux0.checked_add(d.aux1).is_some_and(|top| end <= top)
+    })
+}
+
+/// A boot `Mmio` aperture that reaches into `[base, base + WINDOW_BYTES)`, if
+/// ktest holds one.
+fn overlapping_aperture(info: &InitInfo, base: u64) -> Option<&init_protocol::CapDescriptor>
+{
+    let end = base.checked_add(WINDOW_BYTES)?;
+    crate::init_info::descriptors(info).iter().find(|d| {
+        d.cap_type == CapType::Mmio
+            && d.aux0 < end
+            && d.aux0.checked_add(d.aux1).is_none_or(|top| top > base)
     })
 }
 

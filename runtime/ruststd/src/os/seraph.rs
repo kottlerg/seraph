@@ -1203,6 +1203,8 @@ pub struct VerifiedData {
     region: u64,
     /// The SHA-512 of the body, which procmgr's verification checked.
     digest: [u8; 64],
+    /// The pin of the trust anchor that verified the file.
+    pin: [u8; 64],
     /// The run's cap, which a quiesce point refuses.
     _held: checkpoint::Held<{ checkpoint::CAP }>,
 }
@@ -1245,6 +1247,17 @@ impl VerifiedData {
     #[must_use]
     pub fn body_digest(&self) -> &[u8; 64] {
         &self.digest
+    }
+
+    /// The pin of the trust anchor the file's record chained to: the SHA-512
+    /// of its public key (docs/signing.md § Trust Store), as procmgr's reply
+    /// gives it (`procmgr_labels::READ_VERIFIED_PIN_WORD`). A reader that
+    /// admits the file only from given roots compares it with their pins;
+    /// procmgr takes no expected root.
+    #[stable(feature = "seraph_ext", since = "1.0.0")]
+    #[must_use]
+    pub fn root_pin(&self) -> &[u8; 64] {
+        &self.pin
     }
 }
 
@@ -1298,6 +1311,17 @@ pub enum VerifiedRole {
     /// policy loads drivers.
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     Driver,
+    /// A file of a machine's provisioning statement, or its index.
+    #[stable(feature = "seraph_ext", since = "1.0.0")]
+    MachineConfiguration,
+    /// An owner's trust file, the index of its trust directory, or its set.
+    #[stable(feature = "seraph_ext", since = "1.0.0")]
+    OwnerTrust,
+    /// A file signed in boot-configuration: the per-machine storage
+    /// statement, or the bundle's boot policy or its index as a machine's
+    /// local signer signs them.
+    #[stable(feature = "seraph_ext", since = "1.0.0")]
+    BootConfiguration,
 }
 
 impl VerifiedRole {
@@ -1307,6 +1331,11 @@ impl VerifiedRole {
             Self::Data => ipc::procmgr_labels::READ_VERIFIED_DATA,
             Self::Configuration => ipc::procmgr_labels::READ_VERIFIED_CONFIGURATION,
             Self::Driver => ipc::procmgr_labels::READ_VERIFIED_DRIVER,
+            Self::MachineConfiguration => {
+                ipc::procmgr_labels::READ_VERIFIED_MACHINE_CONFIGURATION
+            }
+            Self::OwnerTrust => ipc::procmgr_labels::READ_VERIFIED_OWNER_TRUST,
+            Self::BootConfiguration => ipc::procmgr_labels::READ_VERIFIED_BOOT_CONFIGURATION,
         }
     }
 }
@@ -1314,7 +1343,8 @@ impl VerifiedRole {
 /// Have procmgr read the file `file_cap` names, `len` bytes long (the size
 /// hint of the lookup that resolved it, [`namespace_lookup_file`]), verify it
 /// as signed in `role` under the install path `name`, and map the verified
-/// body read-only (`procmgr_labels::READ_VERIFIED`). The
+/// body read-only (`procmgr_labels::READ_VERIFIED`), with the pin of the
+/// root that verified it ([`VerifiedData::root_pin`]). The
 /// file cap moves to procmgr, which deletes it, and is deleted here when the
 /// request is not delivered; the caller holds it no longer either way.
 ///
@@ -1387,9 +1417,8 @@ pub fn read_verified(
         };
         return Err(Error::new(kind, "seraph: verified read refused"));
     }
-    let (body_len, region, pages) = (reply.word(0), reply.word(1), reply.word(2));
-    let digest = ipc::procmgr_labels::reply_digest(reply.words());
-    let (Some(digest), [cap]) = (digest, caps) else {
+    let answer = ipc::procmgr_labels::ReadVerifiedReply::decode(reply.words());
+    let (Some(answer), [cap]) = (answer, caps) else {
         for &cap in caps {
             let _ = syscall::cap_delete(cap);
         }
@@ -1398,6 +1427,7 @@ pub fn read_verified(
     // From here the value owns the cap and the region, so every exit
     // releases them.
     let cap = *cap;
+    let ipc::procmgr_labels::ReadVerifiedReply { body_len, region, pages, digest, pin } = answer;
     let mut data = VerifiedData {
         range: None,
         pages,
@@ -1405,6 +1435,7 @@ pub fn read_verified(
         cap,
         region,
         digest,
+        pin,
         _held: checkpoint::Held::new(),
     };
     let bytes = pages.checked_mul(syscall_abi::PAGE_SIZE);

@@ -78,8 +78,8 @@ pub enum RecordFailure
     Role,
     /// A certificate's prefix does not lie under its issuer's.
     PrefixNotUnder,
-    /// A certificate carries a non-empty prefix, which no role the verifier
-    /// checks yet constrains.
+    /// A certificate carries a non-empty prefix and its usage holds a role
+    /// but app, which the prefix does not constrain.
     Prefix,
     /// The signed name is not the caller's.
     Name,
@@ -89,7 +89,9 @@ pub enum RecordFailure
     BodyLength,
     /// The signed `body_hash` is not the body's SHA-512.
     BodyHash,
-    /// The signed security version is below the store's floor.
+    /// The signed security version is below the store's floor, and the
+    /// signed set holds a release-line role, which the floor binds
+    /// (`RoleSet::binds_floor`).
     SecurityFloor,
     /// The signed security version is outside a certificate's range.
     SecurityRange,
@@ -235,7 +237,7 @@ fn check<'s>(
     {
         return Err(fail(RecordFailure::BodyHash));
     }
-    if attrs.security_version < store.security_floor()
+    if attrs.roles.binds_floor() && attrs.security_version < store.security_floor()
     {
         return Err(fail(RecordFailure::SecurityFloor));
     }
@@ -333,9 +335,10 @@ fn linked_subjects(record: &Record<'_>)
     Ok(subjects)
 }
 
-/// The prefix check `chain` fails, if any: `PrefixNotUnder` for a
-/// certificate's prefix not under its issuer's, then `Prefix` for any
-/// non-empty prefix, which no role the verifier checks yet constrains.
+/// The prefix check `chain` fails, if any, at its first link that fails
+/// one (`prefix::link_refusal`): `PrefixNotUnder` for a certificate's prefix
+/// not under its issuer's, `Prefix` for a non-empty prefix on a certificate
+/// whose usage holds a role but app.
 fn prefix_failure(chain: &Chain<'_>) -> Option<RecordFailure>
 {
     // An anchor carries no prefix, so the first certificate's lies under the
@@ -343,16 +346,14 @@ fn prefix_failure(chain: &Chain<'_>) -> Option<RecordFailure>
     let mut issuer_prefix: &[u8] = &[];
     for link in chain.iter()
     {
-        if !prefix::lies_under(link.body.prefix, issuer_prefix)
+        match prefix::link_refusal(link.body.prefix, link.body.usage.roles, issuer_prefix)
         {
-            return Some(RecordFailure::PrefixNotUnder);
+            Some(prefix::LinkRefusal::NotUnder) => return Some(RecordFailure::PrefixNotUnder),
+            Some(prefix::LinkRefusal::Roles) => return Some(RecordFailure::Prefix),
+            None => issuer_prefix = link.body.prefix,
         }
-        issuer_prefix = link.body.prefix;
     }
-    chain
-        .iter()
-        .any(|link| !link.body.prefix.is_empty())
-        .then_some(RecordFailure::Prefix)
+    None
 }
 
 /// How many certificates a [`CertificateCache`] holds: the two of a
@@ -1089,10 +1090,11 @@ mod tests
         assert_eq!(run(&root_store(), &[spec], &EXPECT), Ok(()));
     }
 
-    // Defect caught: a certificate's prefix that escapes its issuer's taken,
-    // or a non-empty prefix taken before a check reads it (#2126).
+    // Defect caught: a non-empty prefix taken on a certificate whose usage
+    // holds a role it does not constrain, so the prefix would read as a
+    // limit on a service or a configuration key that it is not.
     #[test]
-    fn refuses_a_prefix_not_under_its_issuers_and_any_prefix_yet()
+    fn refuses_a_prefix_beside_a_role_but_app()
     {
         let k = keys();
         let refuse = |links: &[&[u8]], failure| {
@@ -1102,26 +1104,11 @@ mod tests
                 "{links:?}"
             );
         };
+        // On a certificate for every role, and on one for services and
+        // drivers under an issuer that carries none.
         let org = intermediate(RoleSet::ALL, 0, 9, b"org.example");
         refuse(
-            &[org, leaf(&k.intermediate, b"org.other")],
-            RecordFailure::PrefixNotUnder,
-        );
-        refuse(
-            &[org, leaf(&k.intermediate, b"org.examples")],
-            RecordFailure::PrefixNotUnder,
-        );
-        // An empty prefix holds every identifier: wider than its issuer's.
-        refuse(
-            &[org, leaf(&k.intermediate, b"")],
-            RecordFailure::PrefixNotUnder,
-        );
-        refuse(
             &[org, leaf(&k.intermediate, b"org.example.signing")],
-            RecordFailure::Prefix,
-        );
-        refuse(
-            &[org, leaf(&k.intermediate, b"org.example")],
             RecordFailure::Prefix,
         );
         let open = intermediate(RoleSet::ALL, 0, 9, b"");
@@ -1144,6 +1131,122 @@ mod tests
             run(&root_store(), &[spec], &EXPECT),
             failed(RecordFailure::Prefix)
         );
+        // An app-only certificate that carries one, under an intermediate
+        // that grants app beside service, is refused at the intermediate.
+        let wide = intermediate(RoleSet::of(&[Role::App, Role::Service]), 0, 9, b"org");
+        let spec = app_record(&[wide, app_leaf(b"org.example")]);
+        assert_eq!(
+            run(&root_store(), &[spec], &APP),
+            failed(RecordFailure::Prefix)
+        );
+    }
+
+    // Defect caught: a prefix refused on a chain of app-only certificates,
+    // which an app's signer is issued, so no app could be signed; or a
+    // certificate's prefix that escapes its issuer's taken, so an
+    // intermediate certifies identifiers its root did not grant it.
+    #[test]
+    fn takes_an_app_only_chain_whose_prefixes_lie_under_their_issuers()
+    {
+        let app = RoleSet::of(&[Role::App]);
+        let org = intermediate(app, 0, 9, b"org.example");
+        for prefix in [&b"org.example"[..], b"org.example.app"]
+        {
+            let spec = app_record(&[org, app_leaf(prefix)]);
+            assert_eq!(run(&root_store(), &[spec], &APP), Ok(()), "{prefix:?}");
+        }
+        // A link whose prefix escapes its issuer's; an empty prefix holds
+        // every identifier, so it is wider than its issuer's.
+        for prefix in [&b"org.other"[..], b"org.examples", b""]
+        {
+            let spec = app_record(&[org, app_leaf(prefix)]);
+            assert_eq!(
+                run(&root_store(), &[spec], &APP),
+                failed(RecordFailure::PrefixNotUnder),
+                "{prefix:?}"
+            );
+        }
+    }
+
+    /// The expectation of an app's seal of `NAME`.
+    const APP: Expectation<'static> = Expectation {
+        roles: RoleSet::of(&[Role::App]),
+        name: NAME,
+        arch: Arch::X86_64,
+    };
+
+    /// The certificate the intermediate signs for the signing key, for apps
+    /// alone at security versions 2 to 5, with `prefix`.
+    fn app_leaf(prefix: &'static [u8]) -> &'static [u8]
+    {
+        let k = keys();
+        let grant = CertificateBody {
+            version: Version::V3,
+            prefix,
+            ..body(
+                k.intermediate.id(),
+                &k.signer,
+                signing(RoleSet::of(&[Role::App])),
+                2,
+                5,
+            )
+        };
+        issue(&k.intermediate, &grant)
+    }
+
+    /// An app's seal of `NAME` by the signing key at security version 3,
+    /// chained by `links`.
+    fn app_record(links: &[&[u8]]) -> RecordSpec<'static>
+    {
+        record(
+            &keys().signer,
+            chain(links),
+            attrs(BODY, &[Role::App], NAME, 3),
+        )
+    }
+
+    // Defect caught: the floor applied to a record of roles outside the
+    // release line, which a machine's or an owner's signer signs at a
+    // version of its own, or not applied to a set that holds a release-line
+    // role beside such roles, which would let a stale service pass under a
+    // second role.
+    #[test]
+    fn binds_the_floor_on_release_line_roles_alone()
+    {
+        let k = keys();
+        let floor_4 = store(4, &[(&k.root, SIGNING_ROOT)], &[]);
+        for roles in [
+            &[Role::App][..],
+            &[Role::MachineConfiguration],
+            &[Role::OwnerTrust],
+            &[Role::BootConfiguration],
+            &[Role::MachineConfiguration, Role::BootConfiguration],
+        ]
+        {
+            let expect = Expectation {
+                roles: RoleSet::of(roles),
+                ..EXPECT
+            };
+            let spec = record(&k.root, &[], attrs(BODY, roles, NAME, 1));
+            assert_eq!(run(&floor_4, &[spec], &expect), Ok(()), "{roles:?}");
+        }
+        for roles in [
+            &[Role::Service, Role::App][..],
+            &[Role::Configuration, Role::BootConfiguration],
+            &[Role::Data, Role::OwnerTrust],
+        ]
+        {
+            let expect = Expectation {
+                roles: RoleSet::of(roles),
+                ..EXPECT
+            };
+            let spec = record(&k.root, &[], attrs(BODY, roles, NAME, 1));
+            assert_eq!(
+                run(&floor_4, &[spec], &expect),
+                failed(RecordFailure::SecurityFloor),
+                "{roles:?}"
+            );
+        }
     }
 
     /// The cache entry of the certificate of a record that passes, under

@@ -1272,14 +1272,15 @@ fn parse_bundle_header(bytes: &[u8]) -> Result<bundle::BundleHeader, BootError>
 /// 1. the header alone ([`bundle_index_entry`]): bodies in order on pages of
 ///    their own, every name `init` or an install path, none twice, and the
 ///    index entry `bundle::INDEX_ENTRY_NAME` among them;
-/// 2. the index, verified in the configuration role under its name, then its
+/// 2. the index, verified under its name in a role of
+///    `objsig::RoleSet::BOOT_POLICY` ([`bundle_entry_roles`]), then its
 ///    verified body parsed (`objsig::index`, [`Names::Bundle`]); no byte of
 ///    it is parsed before its signature verifies;
 /// 3. the set ([`bundle_set_matches`]): every other entry named by the
 ///    index, and every name of the index an entry; no entry is verified
 ///    before the set matches;
 /// 4. each other entry, verified under its name in the role
-///    [`bundle_entry_role`] gives, its body the one its index line holds, and
+///    [`bundle_entry_roles`] gives, its body the one its index line holds, and
 ///    the boot-time policy `bundle::POLICY_ENTRY_NAME` among them
 ///    (docs/signing.md § Configuration).
 ///
@@ -1300,8 +1301,11 @@ fn verify_bundle<'a>(
 ) -> Result<&'a [u8], BootError>
 {
     let index_object = bundle_index_entry(bytes, entry_count)?;
-    let index_body =
-        verifier.object(index_object, Role::Configuration, bundle::INDEX_ENTRY_NAME)?;
+    let index_body = verifier.object_in(
+        index_object,
+        bundle_entry_roles(bundle::INDEX_ENTRY_NAME),
+        bundle::INDEX_ENTRY_NAME,
+    )?;
     let index = Index::parse_as(index_body, Names::Bundle)
         .map_err(|_| BootError::InvalidBundle("bundle index does not parse"))?;
     bundle_set_matches(bytes, entry_count, index)?;
@@ -1316,7 +1320,7 @@ fn verify_bundle<'a>(
         {
             continue;
         }
-        let (body, digest) = verifier.object_and_digest(object, bundle_entry_role(name), name)?;
+        let (body, digest) = verifier.object_and_digest(object, bundle_entry_roles(name), name)?;
         if !index.matches_digest(name, &digest)
         {
             return Err(BootError::BundleIndex {
@@ -1447,22 +1451,30 @@ fn bundle_set_matches(bytes: &[u8], entry_count: u32, index: Index<'_>) -> Resul
     Ok(())
 }
 
-/// The role the bootloader verifies the bundle entry `name` in: init for
-/// `init`, configuration for a name under `/system/config/` but a platform table
-/// (`bundle::is_configuration`), boot module for every other.
-fn bundle_entry_role(name: &[u8]) -> Role
+/// The roles the bootloader verifies the bundle entry `name` in: init for
+/// `init`; for the boot policy and the bundle index,
+/// `objsig::RoleSet::BOOT_POLICY` (configuration as the image's signer signs
+/// them, boot-configuration as a machine's local signer does); configuration
+/// for any other name under `/system/config/` but a platform table
+/// (`bundle::is_configuration`); boot module for every other.
+fn bundle_entry_roles(name: &[u8]) -> objsig::RoleSet
 {
+    use objsig::RoleSet;
     if name == bundle::INIT_ENTRY_NAME
     {
-        Role::Init
+        RoleSet::of(&[Role::Init])
+    }
+    else if name == bundle::POLICY_ENTRY_NAME || name == bundle::INDEX_ENTRY_NAME
+    {
+        RoleSet::BOOT_POLICY
     }
     else if bundle::is_configuration(name)
     {
-        Role::Configuration
+        RoleSet::of(&[Role::Configuration])
     }
     else
     {
-        Role::BootModule
+        RoleSet::of(&[Role::BootModule])
     }
 }
 
@@ -3375,9 +3387,10 @@ unsafe fn step9_populate_boot_info(
     // SAFETY: the tables are identity-mapped and nothing writes them.
     unsafe { arch::current::populate_kernel_mmio(firm, tables, &mut kernel_mmio) };
 
-    // mmio_apertures: merge firmware-table seeds with the raw UEFI MMIO
-    // descriptors. Both ACPI and DTB parsers are tried on every architecture;
-    // derive_mmio_apertures merges duplicates.
+    // mmio_apertures: the windows the firmware tables, the arch defaults and
+    // the framebuffer name, clipped by the UEFI map; the map's MMIO
+    // descriptors are no source of their own. Both ACPI and DTB parsers are
+    // tried on every architecture; derive_mmio_apertures merges duplicates.
     // The buffers step 6 sized from the seeders' count pass. The ACPI
     // seeder's layout-heuristic PCI windows go to their own buffer:
     // derive_mmio_apertures clips them harder than the named seeds
@@ -3430,9 +3443,8 @@ unsafe fn step9_populate_boot_info(
     }
     let (mut seed_count, heuristic_count) = seeds.written;
     // GOP linear framebuffer: UEFI typically reports it as
-    // `EfiReservedMemoryType` rather than `EfiMemoryMappedIO`, so
-    // `derive_mmio_apertures` cannot recover it from the UEFI map alone.
-    // Seed it explicitly when present. The framebuffer's identity dies
+    // `EfiReservedMemoryType`, and no firmware table names it, so only GOP
+    // does. Seed it explicitly when present. The framebuffer's identity dies
     // at `ExitBootServices` (only GOP knows it pre-exit), so the
     // bootloader is the only entity that can carry this aperture
     // through to userspace.
@@ -4289,6 +4301,55 @@ mod tests
                 index_name().into(),
                 Refusal::Failed(RecordFailure::KeyUsage)
             )
+        );
+    }
+
+    // Defect caught: the boot policy or the bundle index refused in
+    // boot-configuration, which a machine's local signer signs them in; the
+    // policy taken in machine-configuration or owner-trust, so a key of a
+    // machine's provisioning statement or of an owner rewrites boot policy;
+    // or another configuration entry taken in boot-configuration, which
+    // reaches no file but those two.
+    #[test]
+    fn the_policy_and_the_index_alone_verify_in_boot_configuration()
+    {
+        const LEVELS: &str = "/system/config/init/log-levels.conf";
+        let init = signed(&ROOT_SEED, b"init image", &[Role::Init], b"init");
+        let store = store_of(&ROOT_SEED);
+        let local = policy(&[Role::BootConfiguration]);
+        let mut entries = vec![("init", init.clone()), local.clone()];
+        let index = index_of(&entries);
+        let name = index_name();
+        entries.push((
+            name,
+            signed(
+                &ROOT_SEED,
+                &index,
+                &[Role::BootConfiguration],
+                name.as_bytes(),
+            ),
+        ));
+        assert_eq!(
+            verified_as_is(&store, &entries).unwrap(),
+            b"init image".to_vec()
+        );
+        for role in [Role::MachineConfiguration, Role::OwnerTrust]
+        {
+            assert_eq!(
+                refusal_under(&store, &[("init", init.clone()), policy(&[role])]),
+                (policy_name().into(), Refusal::Failed(RecordFailure::Role)),
+                "{role:?}"
+            );
+        }
+        let levels = signed(
+            &ROOT_SEED,
+            b"vfsd = debug\n",
+            &[Role::BootConfiguration],
+            LEVELS.as_bytes(),
+        );
+        assert_eq!(
+            refusal_under(&store, &[("init", init), (LEVELS, levels), local]),
+            (LEVELS.into(), Refusal::Failed(RecordFailure::Role))
         );
     }
 

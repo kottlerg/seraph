@@ -15,9 +15,8 @@ migrating version 1 to it; reads each pinned root's key, and `lock_root`'s, from
 `\EFI\seraph\keys\`, and writes the key files a trust request carries; and boots under the stricter
 of its built-in lock and the variable's (Secure Boot required, who may enrol roots, whether the
 presence-only knobs apply), read before any trust request ([docs/signing.md](../../docs/signing.md)
-§ Trust Store). Design intent, not yet implemented ([docs/signing.md](../../docs/signing.md) §
-Configuration; #2126): it accepts the bundle's boot policy and index signed in boot-configuration as
-well as configuration.
+§ Trust Store). It accepts the bundle's boot policy and index signed in boot-configuration as well
+as configuration ([docs/signing.md](../../docs/signing.md) § Configuration).
 
 The boot protocol contract — `BootInfo` layout, `BOOT_PROTOCOL_VERSION`,
 `KernelMmio` / `MmioAperture` shape, and the compliant-bootloader
@@ -193,10 +192,10 @@ The CPU state established at the kernel entry point is specified in
   topology (`BootInfo.numa`), the
   arch-specific MMIO bases and riscv64 hart facts the kernel itself needs
   (`BootInfo.kernel_mmio`), a short list of coarse MMIO apertures
-  (`BootInfo.mmio_apertures`) derived from the UEFI memory map's MMIO ranges unioned with
-  firmware-table seeds (interrupt-controller, UART, ECAM, PCI BAR, and `virtio,mmio`
-  windows) and the GOP framebuffer, the DTB `/chosen/rng-seed` entropy fallback, and the
-  VMGENID GUID address. No per-device descriptors, no
+  (`BootInfo.mmio_apertures`) derived from firmware-table seeds (interrupt-controller, UART,
+  ECAM, PCI BAR, and `virtio,mmio` windows) and the GOP framebuffer, clipped by the UEFI memory
+  map, whose MMIO ranges, kept for the firmware's runtime services, are no source, the DTB
+  `/chosen/rng-seed` entropy fallback, and the VMGENID GUID address. No per-device descriptors, no
   IRQ descriptors, no PCI enumeration. Namespace evaluation and
   device-level assignment are userspace's responsibility. Extraction scope is in
   [core/boot/docs/firmware-parsing.md](docs/firmware-parsing.md).

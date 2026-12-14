@@ -6,7 +6,7 @@
 //! Signature refusal test: each verifier of docs/signing.md refuses an object
 //! that does not verify, and the boot reports the refusal it is owed.
 //!
-//! The case boots the current sysroot eleven times, each from disk images
+//! The case boots the current sysroot fourteen times, each from disk images
 //! that carry objects no build makes, written in place of the sysroot's
 //! through [`crate::disk::create_disk_image_substituting`]:
 //!
@@ -55,14 +55,16 @@
 //!   two more anchors, one trusted for every role but configuration and one
 //!   for configuration alone. In `/system/config/svcmgr/services/`, `timed.svc` has a
 //!   body byte flipped, `pwrmgr.svc` is unsigned, `crashd.svc` is signed by
-//!   the first anchor's key, and `oomd.svc` by the second's, which signs
+//!   the first anchor's key, `logdisk.svc` by the build's key in the
+//!   machine-configuration role alone and `acpid.svc` in the
+//!   boot-configuration role alone, and `oomd.svc` by the second anchor's key, which signs
 //!   `/system/services/oomd` as a service too; `entropyd.svc` is validly signed
 //!   over another body than the one the index holds, as an older signed copy
 //!   is; the directory's index, validly signed, names a `removed.svc` the
 //!   directory lacks and omits the `swapd.svc` it holds;
 //!   `/system/config/devmgr/classes/rtc.class` has a body byte flipped. procmgr
 //!   refuses each configuration file at svcmgr's verified read
-//!   (`Failed(BodyHash)`, `Parse(Magic)`, `Failed(KeyUsage)`) and svcmgr
+//!   (`Failed(BodyHash)`, `Parse(Magic)`, `Failed(KeyUsage)`, `Failed(Role)`) and svcmgr
 //!   reports it passed over; svcmgr refuses `entropyd.svc`, whose body does
 //!   not match its index line; svcmgr reads `oomd.svc` and procmgr refuses
 //!   the service it names (`Failed(KeyUsage)`); svcmgr reports the file the
@@ -71,6 +73,17 @@
 //! - `policy-key`: the `configuration` case's bootloader, and the bundle's
 //!   policy entry signed by the key its store trusts for every role but
 //!   configuration; the bootloader refuses it (`Failed(KeyUsage)`).
+//! - `policy-role`: the bundle's policy entry signed by the build's key in
+//!   the machine-configuration role alone, which is not a role the
+//!   bootloader reads the policy in (`objsig::RoleSet::BOOT_POLICY`); the
+//!   bootloader refuses it (`Failed(Role)`).
+//! - `floor-roles`: the bundle's policy entry signed in the
+//!   boot-configuration role alone at a security version below the build's
+//!   floor, which binds no record of that role
+//!   (`objsig::RoleSet::binds_floor`), and `/system/services/timed` signed at
+//!   that version too. The bootloader takes the policy, procmgr refuses the
+//!   service (`Failed(SecurityFloor)`), svcmgr reports the refused launch,
+//!   and the boot reaches the terminal's READY line.
 //! - `index`: the indexes of `/system/config/svcmgr/services/`,
 //!   `/system/config/devmgr/classes/` and `/system/services/drivers/` each with a body
 //!   byte flipped. procmgr refuses each (`Failed(BodyHash)`), svcmgr reports
@@ -90,7 +103,11 @@
 //!   certificate (`Parse(CertificateCertify)`), `/system/services/oomd` under a
 //!   certificate another key issued (`Failed(IssuerMismatch)`), and
 //!   `/system/services/swapd` under a certificate with an identifier prefix
-//!   (`Failed(Prefix)`); svcmgr reports each refused launch.
+//!   and roles other than app (`Failed(Prefix)`); svcmgr reports each
+//!   refused launch.
+//! - `prefix-module`: the `chain` case's bootloader, and the bundle's
+//!   `/system/services/drivers/virtio-blk` entry signed in its roles under that
+//!   prefixed certificate; the bootloader refuses it (`Failed(Prefix)`).
 //!
 //! Every boot packs the default-init harness's bundle, which the pack composes
 //! from the installed files; the substitutes are written in the images alone.
@@ -269,17 +286,24 @@ const RECIPE_TAMPERED: &str = "timed.svc";
 const RECIPE_UNSIGNED: &str = "pwrmgr.svc";
 const RECIPE_NOT_CONFIGURATION: &str = "crashd.svc";
 const RECIPE_CONFIGURATION_KEY: &str = "oomd.svc";
+const RECIPE_MACHINE_CONFIGURATION: &str = "logdisk.svc";
+const RECIPE_BOOT_CONFIGURATION: &str = "acpid.svc";
 const SERVICE_CONFIGURATION_KEY: &str = "system/services/oomd";
 const RECIPE_UNINDEXED: &str = "swapd.svc";
 const RECIPE_REPLAYED: &str = "entropyd.svc";
 const RECIPE_REMOVED: &str = "removed.svc";
 const CLASS_TAMPERED: &str = "rtc.class";
 
+/// The service the `floor-roles` case signs below the build's floor, at
+/// [`BELOW_FLOOR_VERSION`].
+const BELOW_FLOOR: &str = "system/services/timed";
+const BELOW_FLOOR_VERSION: u32 = 1;
+
 /// The services the `chain` case signs with a chain its bootloader's store
 /// refuses: through the revoked intermediate, by the root alone, by the
 /// intermediate under its own certificate, under a signing key's certificate
 /// another key issued, and under a signing key's certificate with an
-/// identifier prefix.
+/// identifier prefix and roles other than app.
 const CHAIN_THROUGH_REVOKED: &str = "system/services/timed";
 const CHAIN_BY_ROOT: &str = "system/services/pwrmgr";
 const CHAIN_BY_INTERMEDIATE: &str = "system/services/crashd";
@@ -427,7 +451,7 @@ fn prepare(ctx: &Context, args: &CaseArgs, dir: &Path) -> Result<Vec<Case>>
         answer: None,
     };
     let scoped = role_scoped(ctx, args, dir, &signer)?;
-    Ok(vec![
+    Ok([
         kernel_case,
         bundle_case,
         bundle_added_case(ctx, dir, &init_bundle, &signer)?,
@@ -437,9 +461,13 @@ fn prepare(ctx: &Context, args: &CaseArgs, dir: &Path) -> Result<Vec<Case>>
         rootfs_case(ctx, args.arch, dir, &signer)?,
         configuration_case(ctx, dir, &signer, &scoped)?,
         policy_key_case(dir, &init_bundle, &scoped, &signer)?,
+        policy_role_case(dir, &init_bundle, &signer)?,
+        floor_roles_case(ctx, dir, &init_bundle, &signer)?,
         index_case(ctx, dir)?,
-        chain_case(ctx, args, dir, &signer)?,
-    ])
+    ]
+    .into_iter()
+    .chain(chain_cases(ctx, args, dir, &init_bundle, &signer)?)
+    .collect())
 }
 
 /// A bootloader whose store trusts two keys beyond the build's, and those
@@ -609,6 +637,114 @@ fn policy_key_case(dir: &Path, bundle: &[u8], scoped: &RoleScoped, signer: &Sign
     })
 }
 
+/// The `policy-role` case: `bundle` with its policy entry signed by
+/// `signer` in the machine-configuration role alone, a role the bootloader
+/// does not read the policy in (`objsig::RoleSet::BOOT_POLICY`), and its
+/// index signed again ([`bundle_with_policy`]); the bootloader refuses it
+/// (`Failed(Role)`).
+fn policy_role_case(dir: &Path, bundle: &[u8], signer: &Signer) -> Result<Case>
+{
+    let policy = signer.sign(
+        crate::signing::body_of(&entry_of(bundle, POLICY)?)?,
+        RoleSet::of(&[Role::MachineConfiguration]),
+        POLICY,
+    )?;
+    Ok(Case {
+        name: "policy-role",
+        substitutes: vec![sub(
+            BUNDLE,
+            bundle_with_policy(
+                dir,
+                "bootstrap.bundle.policy-role",
+                bundle,
+                Some(&policy),
+                signer,
+            )?,
+        )],
+        expect: vec![boot_refusal(POLICY, "Failed(Role)")],
+        timeout: BOOTLOADER_TIMEOUT,
+        answer: None,
+    })
+}
+
+/// The `floor-roles` case: `bundle` with its policy entry signed by
+/// `signer` in the boot-configuration role alone at
+/// [`BELOW_FLOOR_VERSION`], below the build's floor, and its index signed
+/// again ([`bundle_with_policy`]); and [`BELOW_FLOOR`] signed in its
+/// installed roles at that version. The floor binds no record of the
+/// boot-configuration role alone (`objsig::RoleSet::binds_floor`), so the
+/// bootloader takes the policy and the boot reaches the terminal's READY
+/// line; it binds a service, so procmgr refuses the service
+/// (`Failed(SecurityFloor)`) and svcmgr reports the refused launch.
+fn floor_roles_case(ctx: &Context, dir: &Path, bundle: &[u8], signer: &Signer) -> Result<Case>
+{
+    ensure!(
+        BELOW_FLOOR_VERSION < crate::signing::SECURITY_VERSION,
+        "the floor-roles case's version {BELOW_FLOOR_VERSION} is not below the build's floor"
+    );
+    let policy = signer.sign_at(
+        crate::signing::body_of(&entry_of(bundle, POLICY)?)?,
+        RoleSet::of(&[Role::BootConfiguration]),
+        POLICY,
+        BELOW_FLOOR_VERSION,
+    )?;
+    let name = install_name(BELOW_FLOOR);
+    let service = read_sysroot(ctx, BELOW_FLOOR)?;
+    let older = signer.sign_below_floor(
+        crate::signing::body_of(&service)?,
+        first_roles(&service, &name)?,
+        &name,
+        BELOW_FLOOR_VERSION,
+    )?;
+    let mut expect = refused_launch(&name, "Failed(SecurityFloor)").to_vec();
+    expect.push(TERMINAL_READY.to_owned());
+    Ok(Case {
+        name: "floor-roles",
+        substitutes: vec![
+            sub(
+                BUNDLE,
+                bundle_with_policy(
+                    dir,
+                    "bootstrap.bundle.floor-roles",
+                    bundle,
+                    Some(&policy),
+                    signer,
+                )?,
+            ),
+            sub(BELOW_FLOOR, stage(dir, "timed.below-floor", &older)?),
+        ],
+        expect,
+        timeout: ROOTFS_TIMEOUT,
+        answer: None,
+    })
+}
+
+/// The entry `name` of `bundle`.
+///
+/// # Errors
+/// When `bundle` does not parse or holds no entry `name`.
+fn entry_of(bundle: &[u8], name: &str) -> Result<Vec<u8>>
+{
+    crate::bundle::parse_entries(bundle)?
+        .into_iter()
+        .find(|(entry, _)| entry == name)
+        .map(|(_, object)| object.to_vec())
+        .with_context(|| format!("the bundle holds no entry {name}"))
+}
+
+/// The roles of the first record of the signed `object`, named `name` in
+/// an error.
+fn first_roles(object: &[u8], name: &str) -> Result<RoleSet>
+{
+    Ok(objsig::split(object)
+        .map_err(|e| err!("{name}: not a signed object ({e:?})"))?
+        .records()
+        .next()
+        .with_context(|| format!("{name} carries no record"))?
+        .attrs
+        .roles)
+}
+
 /// Write to `dir/name` the bundle `bundle` with its [`POLICY`] entry
 /// replaced by `policy`, or left out when `policy` is `None`, every other
 /// entry as it was, and, last, the bundle's index of its entries then
@@ -684,10 +820,21 @@ fn revoked_case(ctx: &Context, args: &CaseArgs, dir: &Path, signer: &Signer) -> 
 /// [`CHAIN_THROUGH_REVOKED`] (`Failed(Revoked)`), [`CHAIN_BY_ROOT`]
 /// (`Failed(SignerCertifies)`), [`CHAIN_BY_INTERMEDIATE`]
 /// (`Parse(CertificateCertify)`), [`CHAIN_MISISSUED`]
-/// (`Failed(IssuerMismatch)`) and [`CHAIN_PREFIXED`] (`Failed(Prefix)`), each
+/// (`Failed(IssuerMismatch)`) and [`CHAIN_PREFIXED`], under a certificate
+/// with a prefix and roles other than app (`Failed(Prefix)`), each
 /// signed in its installed roles under its install path, and svcmgr reports
 /// each refused launch.
-fn chain_case(ctx: &Context, args: &CaseArgs, dir: &Path, signer: &Signer) -> Result<Case>
+///
+/// Then the `prefix-module` case: the same bootloader, and `bundle` with
+/// its [`BUNDLE_ENTRY`] entry signed, in its roles, under the prefixed
+/// certificate; the bootloader refuses it (`Failed(Prefix)`).
+fn chain_cases(
+    ctx: &Context,
+    args: &CaseArgs,
+    dir: &Path,
+    bundle: &[u8],
+    signer: &Signer,
+) -> Result<[Case; 2]>
 {
     let arch = crate::signing::objsig_arch(args.arch);
     let [root, intermediate, revoked, leaf, other]: [Key; 5] =
@@ -723,7 +870,8 @@ fn chain_case(ctx: &Context, args: &CaseArgs, dir: &Path, signer: &Signer) -> Re
         resign(object, name, key, certificates, arch)
     };
     step("signature test: building a bootloader under a store with a chain root");
-    let mut substitutes = bootloader_under(ctx, args, &store, &dir.join("boot.efi.chain"))?;
+    let bootloader = bootloader_under(ctx, args, &store, &dir.join("boot.efi.chain"))?;
+    let mut substitutes = bootloader.clone();
     let kernel = resigned(&read_sysroot(ctx, KERNEL)?, "kernel", &leaf, &chain)?;
     substitutes.push(sub(ESP_KERNEL, stage(dir, "kernel.chain", &kernel)?));
     let terminal = resigned(
@@ -772,11 +920,49 @@ fn chain_case(ctx: &Context, args: &CaseArgs, dir: &Path, signer: &Signer) -> Re
     substitutes.push(sub(CHAIN_BY_INTERMEDIATE, staged));
     expect.extend(refused_launch(&name, "Parse(CertificateCertify)"));
     expect.push(TERMINAL_READY.to_owned());
-    Ok(Case {
+    let chain = Case {
         name: "chain",
         substitutes,
         expect,
         timeout: ROOTFS_TIMEOUT,
+        answer: None,
+    };
+
+    let module = resigned(
+        &entry_of(bundle, BUNDLE_ENTRY)?,
+        BUNDLE_ENTRY,
+        &leaf,
+        &prefixed,
+    )?;
+    Ok([chain, prefix_module_case(dir, bundle, bootloader, &module)?])
+}
+
+/// The `prefix-module` case: the `chain` case's bootloader, the
+/// `substitutes` of its ESP copies, and `bundle` with its [`BUNDLE_ENTRY`]
+/// entry replaced by `module`, signed under the prefixed certificate; the
+/// bootloader refuses it (`Failed(Prefix)`).
+fn prefix_module_case(
+    dir: &Path,
+    bundle: &[u8],
+    mut substitutes: Vec<Substitute>,
+    module: &[u8],
+) -> Result<Case>
+{
+    substitutes.push(sub(
+        BUNDLE,
+        bundle_with_entry(
+            dir,
+            "bootstrap.bundle.prefixed",
+            bundle,
+            BUNDLE_ENTRY,
+            module,
+        )?,
+    ));
+    Ok(Case {
+        name: "prefix-module",
+        substitutes,
+        expect: vec![boot_refusal(BUNDLE_ENTRY, "Failed(Prefix)")],
+        timeout: BOOTLOADER_TIMEOUT,
         answer: None,
     })
 }
@@ -864,8 +1050,10 @@ pub(super) fn bootloader_under(
 /// recipes and a class file refused for a tampered body, no signature, or a
 /// key not trusted for configuration; a recipe signed by the
 /// configuration-only key, accepted, naming a service that key signed,
-/// refused; a recipe signed by `signer` over a body other than the one the
-/// index holds, refused; and the services directory's index, signed by
+/// refused; a recipe signed by `signer` in the machine-configuration role
+/// alone, and one in the boot-configuration role alone, each refused; a
+/// recipe signed by `signer` over a body other than the one the index holds,
+/// refused; and the services directory's index, signed by
 /// `signer`, naming a file the directory lacks and omitting one it holds.
 fn configuration_case(
     ctx: &Context,
@@ -895,13 +1083,20 @@ fn configuration_case(
     let unsigned = config_path(SERVICES_DIR, RECIPE_UNSIGNED);
     let not_configuration = config_path(SERVICES_DIR, RECIPE_NOT_CONFIGURATION);
     let by_configuration = config_path(SERVICES_DIR, RECIPE_CONFIGURATION_KEY);
+    let machine = config_path(SERVICES_DIR, RECIPE_MACHINE_CONFIGURATION);
+    let boot = config_path(SERVICES_DIR, RECIPE_BOOT_CONFIGURATION);
     let class = config_path(CLASSES_DIR, CLASS_TAMPERED);
     let replayed = config_path(SERVICES_DIR, RECIPE_REPLAYED);
     let index = config_path(SERVICES_DIR, "index");
     let services = ctx.sysroot.join(SERVICES_DIR);
     let mut names = crate::signing::config_files(&services, ".svc")?
         .context("the sysroot holds no service recipes")?;
-    for required in [RECIPE_UNINDEXED, RECIPE_REPLAYED]
+    for required in [
+        RECIPE_UNINDEXED,
+        RECIPE_REPLAYED,
+        RECIPE_MACHINE_CONFIGURATION,
+        RECIPE_BOOT_CONFIGURATION,
+    ]
     {
         ensure!(
             names.iter().any(|name| name == required),
@@ -945,6 +1140,14 @@ fn configuration_case(
                 RoleSet::of(&[Role::Service]),
             )?,
         ),
+        (
+            &machine,
+            resign(signer, &machine, RoleSet::of(&[Role::MachineConfiguration]))?,
+        ),
+        (
+            &boot,
+            resign(signer, &boot, RoleSet::of(&[Role::BootConfiguration]))?,
+        ),
         (&replayed, replayed_object),
         (&class, flip_body_byte(&read_sysroot(ctx, &class)?)?),
         (&index, index_object),
@@ -973,6 +1176,8 @@ fn configuration_owed() -> Vec<String>
     let tampered = config_path(SERVICES_DIR, RECIPE_TAMPERED);
     let unsigned = config_path(SERVICES_DIR, RECIPE_UNSIGNED);
     let not_configuration = config_path(SERVICES_DIR, RECIPE_NOT_CONFIGURATION);
+    let machine = config_path(SERVICES_DIR, RECIPE_MACHINE_CONFIGURATION);
+    let boot = config_path(SERVICES_DIR, RECIPE_BOOT_CONFIGURATION);
     let class = config_path(CLASSES_DIR, CLASS_TAMPERED);
     let refused = |relative: &str, refusal: &str| {
         format!(
@@ -994,6 +1199,10 @@ fn configuration_owed() -> Vec<String>
         recipe_dropped(&unsigned, "InvalidData"),
         refused(&not_configuration, "Failed(KeyUsage)"),
         recipe_dropped(&not_configuration, "InvalidData"),
+        refused(&machine, "Failed(Role)"),
+        recipe_dropped(&machine, "InvalidData"),
+        refused(&boot, "Failed(Role)"),
+        recipe_dropped(&boot, "InvalidData"),
         refused(SERVICE_CONFIGURATION_KEY, "Failed(KeyUsage)"),
         format!("create: {service:?} refused: its signature did not verify"),
         format!(

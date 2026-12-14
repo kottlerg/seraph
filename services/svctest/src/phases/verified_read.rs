@@ -30,8 +30,10 @@ const TAMPERED_PATH: &str = "/data/owners/svctest/tampered.dat";
 /// A file with no signature, which the phase writes.
 const UNSIGNED_PATH: &str = "/data/owners/svctest/unsigned.dat";
 
-/// A synthesised 64 KiB fixture, past `READ_VERIFIED_MAX`.
-const OVERSIZED_PATH: &str = "/system/tests/data/bench.bin";
+/// The pin of the root the build's signing key chains to, as 128 hex digits
+/// and a newline, which xtask writes beside the fixture and the pack signs
+/// in the data role (`xtask/src/sysroot.rs`, `write_svctest_root_pin`).
+const ROOT_PIN_PATH: &str = "/data/owners/svctest/signed/root.pin";
 
 pub fn phases() -> &'static [Phase]
 {
@@ -87,6 +89,27 @@ impl<'a> Request<'a>
     }
 }
 
+/// The pin `text` states: 128 hex digits, then an optional newline.
+fn parse_pin(text: &[u8]) -> [u8; 64]
+{
+    let digits = text.strip_suffix(b"\n").unwrap_or(text);
+    assert_eq!(
+        digits.len(),
+        128,
+        "verified read: {ROOT_PIN_PATH} holds other than 128 hex digits"
+    );
+    let mut pin = [0u8; 64];
+    let (pairs, _) = digits.as_chunks::<2>();
+    for (byte, pair) in pin.iter_mut().zip(pairs)
+    {
+        let pair = core::str::from_utf8(pair.as_slice())
+            .unwrap_or_else(|e| panic!("verified read: {ROOT_PIN_PATH}: {e}"));
+        *byte = u8::from_str_radix(pair, 16)
+            .unwrap_or_else(|e| panic!("verified read: {ROOT_PIN_PATH}: {e}"));
+    }
+    pin
+}
+
 /// Read `path` through procmgr's verified read as `request` asks, and
 /// assert it is refused with `want`.
 fn expect_refused(path: &str, request: &Request<'_>, want: ErrorKind, what: &str)
@@ -103,14 +126,10 @@ fn expect_refused(path: &str, request: &Request<'_>, want: ErrorKind, what: &str
 ///    this process while held and leave its account once dropped. The
 ///    session procmgr opens the file in is charged to a sub-node of this
 ///    process's node, and its charge leaves the subtree once the read ends
-///    (services/procmgr/docs/ipc-interface.md § Label 13).
-/// 2. The fixture asked for under another name, or in the configuration
-///    role, is refused.
-/// 3. A copy of it with one body byte flipped, asked for under the
-///    fixture's name, is refused.
-/// 4. A file with no signature is refused.
-/// 5. A request past `READ_VERIFIED_MAX`, and one of zero bytes, are
-///    refused before any read.
+///    (services/procmgr/docs/ipc-interface.md § Label 13). The root pin
+///    procmgr reports for it, and for the root pin file read the same way,
+///    is the pin that file states.
+/// 2. The refusals of [`expect_refusals`].
 fn procmgr_read_verified_phase(_caps: &Caps)
 {
     let before = own_pages();
@@ -123,6 +142,21 @@ fn procmgr_read_verified_phase(_caps: &Caps)
         VERIFIED_BODY,
         "verified read: the body returned"
     );
+    let (pin_cap, pin_size) = lookup(ROOT_PIN_PATH);
+    let pin_file = read_verified(pin_cap, pin_size, ROOT_PIN_PATH, VerifiedRole::Data)
+        .expect("verified read: the root pin file");
+    let root_pin = parse_pin(pin_file.bytes());
+    assert_eq!(
+        pin_file.root_pin(),
+        &root_pin,
+        "verified read: the root pin reported for {ROOT_PIN_PATH}"
+    );
+    assert_eq!(
+        data.root_pin(),
+        &root_pin,
+        "verified read: the root pin reported for the fixture"
+    );
+    drop(pin_file);
     let held = own_pages();
     let pages = size.div_ceil(syscall_abi::PAGE_SIZE);
     assert!(
@@ -142,6 +176,18 @@ fn procmgr_read_verified_phase(_caps: &Caps)
         "verified read: the read session's charge stayed on this process's subtree after the reply"
     );
 
+    expect_refusals();
+}
+
+/// 1. The fixture asked for under another name, or in the configuration or
+///    machine-configuration role, is refused.
+/// 2. A copy of it with one body byte flipped, asked for under the
+///    fixture's name, is refused.
+/// 3. A file with no signature is refused.
+/// 4. A request past `READ_VERIFIED_MAX`, and one of zero bytes, are
+///    refused before any read.
+fn expect_refusals()
+{
     expect_refused(
         VERIFIED_PATH,
         &Request::data("/data/owners/svctest/signed/other.dat"),
@@ -156,6 +202,15 @@ fn procmgr_read_verified_phase(_caps: &Caps)
         },
         ErrorKind::InvalidData,
         "the data fixture in the configuration role",
+    );
+    expect_refused(
+        VERIFIED_PATH,
+        &Request {
+            role: VerifiedRole::MachineConfiguration,
+            ..Request::data(VERIFIED_PATH)
+        },
+        ErrorKind::InvalidData,
+        "the data fixture in the machine-configuration role",
     );
 
     let mut tampered = std::fs::read(VERIFIED_PATH).expect("verified read: read the fixture");
@@ -180,10 +235,13 @@ fn procmgr_read_verified_phase(_caps: &Caps)
     );
 
     expect_refused(
-        OVERSIZED_PATH,
-        &Request::data(OVERSIZED_PATH),
+        VERIFIED_PATH,
+        &Request {
+            len: Some(ipc::procmgr_labels::READ_VERIFIED_MAX.saturating_add(1)),
+            ..Request::data(VERIFIED_PATH)
+        },
         ErrorKind::InvalidInput,
-        "a file past READ_VERIFIED_MAX",
+        "a length past READ_VERIFIED_MAX",
     );
     expect_refused(
         VERIFIED_PATH,

@@ -160,7 +160,7 @@ pub fn case(case: TestCase) -> Case
         // store, then, where the store is writable, a boot of the same store
         // to the bootloader's floor line.
         TestCase::Varstore => Case {
-            arches: &[(Arch::X86_64, 4), (Arch::Riscv64, 2)],
+            arches: &[(Arch::X86_64, 5), (Arch::Riscv64, 1)],
             bundle: Harness::Ktest,
             cell: Cell::Ci(Tester::Ktest),
             options: &[],
@@ -178,13 +178,14 @@ pub fn case(case: TestCase) -> Case
             run: pstore_logd::run,
         },
         // The kernel, bundle, bundle-added, bundle-mixed, policy-missing,
-        // revoked, rootfs, configuration, policy-key, index and chain boots.
+        // revoked, rootfs, configuration, policy-key, policy-role,
+        // floor-roles, index, chain and prefix-module boots.
         TestCase::Signing => Case {
-            arches: &[(Arch::X86_64, 11), (Arch::Riscv64, 11)],
+            arches: &[(Arch::X86_64, 14), (Arch::Riscv64, 14)],
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[CaseOption::Release],
-            weight: Some(125),
+            weight: Some(155),
             run: signing::run,
         },
         // The boot with no IOMMU, refused, then the boot behind one.
@@ -207,17 +208,17 @@ pub fn case(case: TestCase) -> Case
             run: rollback::run,
         },
         // A version-1 store migrated, its key files restored, roots enrolled
-        // signed and confirmed, a commit refused, the anchor flags, the lock
+        // signed and confirmed, a commit refused, the anchor flags and usage, the lock
         // tightened, its knob refusal, lock_root and closed enrolment, the
         // loosenings refused and made, the loosening's replay skipped, the
         // lock tightened again and the replay refused, the build's roots
-        // revoked and the revocation holding: 22 boots on one variable store.
+        // revoked and the revocation holding: 23 boots on one variable store.
         TestCase::Enrolment => Case {
-            arches: &[(Arch::X86_64, 22), (Arch::Riscv64, 22)],
+            arches: &[(Arch::X86_64, 23), (Arch::Riscv64, 23)],
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[],
-            weight: Some(350),
+            weight: Some(365),
             run: enrolment::run,
         },
         // The signed bootloader on enrolled keys, the tampered and the

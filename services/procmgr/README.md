@@ -70,10 +70,12 @@ procmgr/
   [docs/signing.md](../../docs/signing.md) § Signature Policy in procmgr.
 - **Verified data reads** — copy a data file a process asks for
   (`READ_VERIFIED`) once into frames on that process's account, verify the
-  copy in the data, configuration or driver role, as the request names it, under the name it gives
-  (the driver role only for a sender whose signature policy loads drivers), and hand it the run
-  read-only, so it parses only a verified body no other process can write. See
-  [docs/ipc-interface.md](docs/ipc-interface.md) § Label 31: `READ_VERIFIED`.
+  copy in the one role the request names (data, configuration, driver, or a
+  machine role; never app), under the name it gives (the driver role only for a
+  sender whose signature policy loads drivers), and hand it the run read-only
+  with the pin of the root that verified it, so it parses only a verified body
+  no other process can write. See [docs/ipc-interface.md](docs/ipc-interface.md)
+  § Label 31: `READ_VERIFIED`.
 - **ELF loading** — parse the verified ELF image,
   request memory caps from memmgr, map LOAD segments with correct
   permissions. A demand-paged child attaches the segments that are not

@@ -1587,20 +1587,21 @@ before it parses a file it reads from the root filesystem as trusted input. Its 
 |---|---|
 | label | `procmgr_labels::READ_VERIFIED` (31) |
 | caller's cap | The sender's own procmgr cap (`ProcessInfo.procmgr_endpoint_cap`) |
-| `data[0]` | The file's length in bytes, from the caller's `NS_LOOKUP` size hint: 1 to the role's bound: `procmgr_labels::READ_VERIFIED_MAX` (32 KiB) for data and configuration, `procmgr_labels::READ_VERIFIED_IMAGE_MAX` (16 MiB) for a driver image |
-| `data[1]` | The role word (`procmgr_labels::READ_VERIFIED_ROLE_WORD`): `READ_VERIFIED_DATA` (7), `READ_VERIFIED_CONFIGURATION` (8) or `READ_VERIFIED_DRIVER` (5), the role the copy must verify in |
+| `data[0]` | The file's length in bytes, from the caller's `NS_LOOKUP` size hint: 1 to the role's bound: `procmgr_labels::READ_VERIFIED_MAX` (64 KiB) for every role but driver, `procmgr_labels::READ_VERIFIED_IMAGE_MAX` (16 MiB) for a driver image |
+| `data[1]` | The role word (`procmgr_labels::READ_VERIFIED_ROLE_WORD`), the one role the copy must verify in, its number in docs/signing.md § Signed Attributes: `READ_VERIFIED_DATA` (7), `READ_VERIFIED_CONFIGURATION` (8), `READ_VERIFIED_DRIVER` (5), `READ_VERIFIED_MACHINE_CONFIGURATION` (11), `READ_VERIFIED_OWNER_TRUST` (12) or `READ_VERIFIED_BOOT_CONFIGURATION` (13). App (10) is not one: an app's seal is verified when procmgr creates from the app, against the roots its creator's process tree admits, which this request does not carry ([docs/signing.md](../../../docs/signing.md) § Verifier Discipline) |
 | from `data[2]` | The name block (`procmgr_labels::READ_VERIFIED_NAME_WORD`): the install path the file must be signed under, in the canonical form of § Image Verification |
 | cap[0] | File cap for the file, with Grant, as for `CREATE_FROM_FILE` (§ Label 13) |
 
 procmgr serves it as follows:
 
-1. **Checks.** A request with no file cap, a length of zero or past its role's bound, a role
-   word other than the three, or no name block or a name that is not a canonical install path is
-   refused with `INVALID_ARGUMENT` before procmgr opens the file. A request in the driver role from
-   a sender whose signature policy does not load drivers is refused with `UNAUTHORIZED` before any
-   read. A request sent on a process
-   handle, which names another process, is refused with `UNAUTHORIZED` (§ Messages), and one
-   whose badge names no live process with `INVALID_BADGE`. Every cap past cap[0] is deleted at once.
+1. **Checks.** `procmgr_labels::ReadVerifiedRequest::decode` reads the length, the role word and
+   the name block. A request with no file cap, a length of zero or past its role's bound, a role
+   word other than the six (the app role's among them), or no name block or a name that is not a
+   canonical install path is refused with `INVALID_ARGUMENT` before procmgr opens the file. A
+   request in the driver role from a sender whose signature policy does not load drivers is refused
+   with `UNAUTHORIZED` before any read. A request sent on a process handle, which names another
+   process, is refused with `UNAUTHORIZED` (§ Messages), and one whose badge names no live process
+   with `INVALID_BADGE`. Every cap past cap[0] is deleted at once.
 2. **The account.** Under the table lock procmgr derives a copy of the sender's memmgr SEND from its
    table entry, so the copy is charged to the sender: its budget bounds it, and a teardown of the
    sender that deletes the entry's slot meanwhile cannot hand the request another cap. A sender
@@ -1611,8 +1612,8 @@ procmgr serves it as follows:
    account (`REQUIRE_CONTIGUOUS`) and maps in its own address space alone, and closes it, as
    `CREATE_FROM_FILE` reads an image (§ Label 13, its bounds on every call on the file cap
    included). The file cap is deleted on every path.
-4. **Verify.** procmgr verifies the copy against the trust store in the role the request names,
-   data, configuration or driver, under the requested name, for this build's architecture. A refusal
+4. **Verify.** procmgr verifies the copy against the trust store in the one role the request
+   names, under the requested name, for this build's architecture. A refusal
    replies `SIGNATURE_REFUSED` and logs one warning naming the name and the verifier's reason, as
    an image's does; the run returns to the sender's account.
 5. **Hand over.** procmgr derives a Memory cap on the run carrying `RIGHTS_MEM_MAP` alone, unmaps
@@ -1624,12 +1625,15 @@ procmgr serves it as follows:
 **Reply (success):** `data[0]` the verified body's length, the body being the run's first `data[0]`
 bytes; `data[1]` the run's region id on the sender's account; `data[2]` its pages; `data[3..11]` the
 body's SHA-512, the digest the verification checked, as eight little-endian `u64` words
-(`procmgr_labels::READ_VERIFIED_DIGEST_WORD` = 3, `READ_VERIFIED_DIGEST_WORDS` = 8; the helpers
-`procmgr_labels::digest_words` and `reply_digest` encode and decode them); cap[0] the
-map-only Memory cap. The sender maps it read-only and parses only the body. A file read this way is
-never code to its reader: only a create runs a driver image, and verifies it again. When it is done
-it unmaps the run, deletes the cap and names the region to memmgr's `RELEASE_MEMORY_CAPS` on its own
-memmgr cap; its death releases the run with its record.
+(`procmgr_labels::READ_VERIFIED_DIGEST_WORD` = 3, `READ_VERIFIED_DIGEST_WORDS` = 8);
+`data[11..19]` the pin of the root the copy verified under (`objsig::enrol::pin` of the anchor's
+key), laid out as the digest is (`READ_VERIFIED_PIN_WORD` = 11), which a reader that admits roots
+by pin compares with its own; `procmgr_labels::ReadVerifiedReply` encodes and decodes the 19 words
+(`READ_VERIFIED_REPLY_WORDS`); cap[0] the map-only Memory cap. The sender maps it read-only and
+parses only the body. A file read this way is never code to its reader: only a create runs a driver
+image, and verifies it again. When it is done it unmaps the run, deletes the cap and names the
+region to memmgr's `RELEASE_MEMORY_CAPS` on its own memmgr cap; its death releases the run with its
+record.
 
 **Error codes:**
 
@@ -1637,7 +1641,7 @@ memmgr cap; its death releases the run with its record.
 |---|---|---|
 | 2 | `OUT_OF_MEMORY` | The run could not be had on the sender's account for a reason other than a max (`LIMIT`), the file's server refused the read session, its open or a read for want of memory (§ Label 13, **Read session**), the sender has no memmgr SEND, or the map-only cap could not be derived |
 | 4 | `INVALID_BADGE` | No live process carries the badge |
-| 7 | `INVALID_ARGUMENT` | No file cap, a length of zero or past the role's bound, a role word other than the three, or no name block or a name not in the canonical form |
+| 7 | `INVALID_ARGUMENT` | No file cap, a length of zero or past the role's bound, a role word other than the six, or no name block or a name not in the canonical form |
 | 10 | `IO_ERROR` | As for `CREATE_FROM_FILE` (§ Label 13) |
 | 11 | `MAP_FAILED` | The run could not be mapped in procmgr, or its mapping would not come down |
 | 13 | `UNAUTHORIZED` | Sent on a process handle (§ Messages), or the role is the driver role and the sender's signature policy does not load drivers |
@@ -1645,9 +1649,11 @@ memmgr cap; its death releases the run with its record.
 | 21 | `LIMIT` | The max of the sender's budget node or of an ancestor refused the run (`memmgr_errors::LIMIT`), or the read session, its open or a read (§ Label 13, **Read session**) |
 
 svctest's `procmgr_read_verified` phase reads its data-role fixture back and checks the copy's
-charge and that the read session's charge has left the sender's subtree when the reply arrives,
-and the refusal of the fixture under another name, of a copy with a flipped byte, of an unsigned
-file, of a file past the bound and of a zero length.
+charge, that the read session's charge has left the sender's subtree when the reply arrives, and
+that the pin the reply carries is the build's root's, which the build writes beside the fixture;
+and the refusal of the fixture under another name or in the configuration or
+machine-configuration role, of a copy with a flipped byte, of an unsigned file, of a length past
+the bound and of a zero length.
 
 ### Label 32: `MAKE_PRIVATE`
 

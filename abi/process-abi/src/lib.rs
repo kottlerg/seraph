@@ -107,7 +107,24 @@ use core::prelude::rust_2024::*;
 ///      (`shared/shmem/README.md` § Doorbell protocol). `ProcessInfo`'s layout
 ///      is unchanged; an end that never announces would wait forever on a
 ///      peer of this version.
-pub const PROCESS_ABI_VERSION: u32 = 26;
+/// v27: [`ProcessInfo::creator_rounds`] fills the padding after
+///      [`ProcessInfo::version`]: the protocol the creator serves on
+///      [`ProcessInfo::creator_endpoint_cap`] ([`CREATOR_ROUNDS_OWN`] or
+///      [`CREATOR_ROUNDS_NAMED`]). Every other field offset is unchanged.
+pub const PROCESS_ABI_VERSION: u32 = 27;
+
+/// [`ProcessInfo::creator_rounds`]: the creator's rounds are the program's
+/// own to take, positional or of a payload of its own
+/// (`ipc::bootstrap::request_slots`), or there are none; the runtime sends
+/// nothing on the creator endpoint.
+pub const CREATOR_ROUNDS_OWN: u32 = 0;
+
+/// [`ProcessInfo::creator_rounds`]: the creator serves named rounds
+/// (`ipc::bootstrap`, named rounds), which the runtime takes before `main`
+/// into its table of capabilities found by name. procmgr writes it only when
+/// the creator installs its endpoint with `procmgr_labels::CONFIGURE_CREATOR`
+/// naming it; a create's cap[1] serves [`CREATOR_ROUNDS_OWN`].
+pub const CREATOR_ROUNDS_NAMED: u32 = 1;
 
 // ── Address space constants ──────────────────────────────────────────────────
 
@@ -335,6 +352,11 @@ pub struct ProcessInfo
 {
     /// Protocol version. Must equal [`PROCESS_ABI_VERSION`].
     pub version: u32,
+
+    /// The protocol the creator serves on [`Self::creator_endpoint_cap`]:
+    /// [`CREATOR_ROUNDS_OWN`] or [`CREATOR_ROUNDS_NAMED`]. Any other value
+    /// reads as [`CREATOR_ROUNDS_OWN`].
+    pub creator_rounds: u32,
 
     /// `CSpace` slot of the process's own Thread capability (`RIGHTS_THREAD`:
     /// Control, Observe, and Upcall).

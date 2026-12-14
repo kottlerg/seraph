@@ -572,6 +572,24 @@ pub const PIPE_DIR_STDERR: u64 = 2;
 /// caps (the prior caps are `cap_delete`'d procmgr-side).
 pub const CONFIGURE_NAMESPACE: u64 = 12;
 
+/// Install a creator endpoint on a created, not yet started child, sent on
+/// its `process_handle`: `caps[0]` an endpoint capability with the `SEND`
+/// right, and `data[0]` the rounds protocol the creator serves on it,
+/// `process_abi::CREATOR_ROUNDS_OWN` or `CREATOR_ROUNDS_NAMED`. procmgr
+/// copies the cap into the child's `CSpace` with the rights it carries and
+/// writes `ProcessInfo.creator_endpoint_cap` and `creator_rounds`. The
+/// create's cap[1] and this request are the two ways to give a child a
+/// creator endpoint, and they exclude each other: a creator whose create has
+/// no room for cap[1] sends this request instead. Replies `SUCCESS`;
+/// `INVALID_BADGE` when the handle names no live process; `ALREADY_STARTED`
+/// once the child runs; `INVALID_ARGUMENT` without a cap, for a cap that is
+/// not an endpoint SEND, an unknown protocol, or a child that holds a creator
+/// endpoint; `OUT_OF_MEMORY` when the copy fails. procmgr deletes every cap
+/// the request carried. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 37:
+/// `CONFIGURE_CREATOR`.
+pub const CONFIGURE_CREATOR: u64 = 37;
+
 /// Register a death-notification `EventQueue` cap (`caps[0]`, POST
 /// right) with procmgr, which posts to it the death entry
 /// `(exit_reason, process badge)` of every process it tears down, so the

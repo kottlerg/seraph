@@ -208,7 +208,17 @@ impl Sessiond
         {
             *cap = 0;
         }
-        match self.create_leader(key, slot, relay)
+        // The services layer's silent leaders are given the creator
+        // endpoint for rounds of their own, which they never ask for.
+        let rounds = if self.hold && nonce == sl::SILENT_NONCE
+        {
+            process_abi::CREATOR_ROUNDS_OWN
+        }
+        else
+        {
+            process_abi::CREATOR_ROUNDS_NAMED
+        };
+        match self.create_leader(key, slot, relay, rounds)
         {
             Ok(()) =>
             {
@@ -258,14 +268,21 @@ impl Sessiond
     }
 
     /// Make the node and the leader of the session `key` names, in `slot`,
-    /// busy and pinned for the caller, with the death relay `relay`, fill its
-    /// entry, and watch the leader's end; the pin is given up whatever the
-    /// outcome. `Err(Some)` with the code `CREATE_FAILED` carries, nothing
+    /// busy and pinned for the caller, with the death relay `relay`, and the
+    /// session's SEND on the bootstrap endpoint; fill its entry, install a
+    /// copy of the SEND as the leader's creator endpoint serving `rounds`, and
+    /// watch the leader's end; the pin is given up whatever the outcome. `Err(Some)` with the code `CREATE_FAILED` carries, nothing
     /// left made and the relay deleted or posted; `Err(None)` when the
     /// session was retired meanwhile, by the shutdown step or its interface's
     /// end, what was made destroyed.
     #[inline(never)]
-    fn create_leader(&self, key: u64, slot: usize, relay: u64) -> Result<(), Option<u64>>
+    fn create_leader(
+        &self,
+        key: u64,
+        slot: usize,
+        relay: u64,
+        rounds: u32,
+    ) -> Result<(), Option<u64>>
     {
         let made = calls::create_node().inspect_err(|_| {
             let _ = syscall::cap_delete(relay);
@@ -285,6 +302,13 @@ impl Sessiond
                 return Err(Some(code));
             }
         };
+        // Its badge names the session; 0 when it cannot be made, which
+        // fails the install below.
+        let bootstrap = crate::rounds::leader_badge(key)
+            .and_then(|badge| {
+                syscall::cap_derive_badge(self.bootstrap, syscall::RIGHTS_EP_SEND, badge).ok()
+            })
+            .unwrap_or(0);
         let filled = {
             let mut tables = self.tables();
             tables
@@ -294,6 +318,7 @@ impl Sessiond
                     session.node = node;
                     session.handle = handle;
                     session.thread = thread;
+                    session.bootstrap = bootstrap;
                 })
                 .is_some()
         };
@@ -304,10 +329,22 @@ impl Sessiond
                 node,
                 handle,
                 thread,
+                bootstrap,
                 ..sessiond_table::Session::default()
             });
             self.release_session(slot);
             return Err(None);
+        }
+        // The leader's copy descends from the entry's SEND, so the revoke
+        // that ends the rounds or the session removes it.
+        let installed = syscall::cap_derive(bootstrap, syscall::RIGHTS_EP_SEND)
+            .map_err(|_| 0u64)
+            .and_then(|copy| calls::configure_creator(handle, copy, rounds));
+        if let Err(code) = installed
+        {
+            self.end_session(key, "its creator endpoint was not installed");
+            self.release_session(slot);
+            return Err(Some(code));
         }
         if let Err(code) = self.watch(key, handle, thread)
         {
@@ -362,13 +399,26 @@ impl Sessiond
     }
 
     /// End a request's work on the session `key` names, in `slot`: no longer
-    /// busy, started when `settled` says so, and the request's pin given up.
+    /// busy, started when `settled` says so, its leader's rounds then bounded
+    /// by `sessiond_labels::LEADER_ROUND_DEADLINE_MS` from now, and the
+    /// request's pin given up.
     fn settle(&self, key: u64, slot: usize, settled: Settled)
     {
-        if let Some(session) = self.tables().sessions.get_mut(key)
+        let started = matches!(settled, Settled::Started);
+        // Read before the lock, which no syscall is made under.
+        let deadline =
+            crate::rounds::now_ms(self.epoch).saturating_add(sl::LEADER_ROUND_DEADLINE_MS);
         {
-            session.busy = false;
-            session.started |= matches!(settled, Settled::Started);
+            let mut tables = self.tables();
+            if let Some(session) = tables.sessions.get_mut(key)
+            {
+                session.busy = false;
+                session.started |= started;
+            }
+            if started
+            {
+                tables.arm(key, deadline);
+            }
         }
         self.release_session(slot);
     }

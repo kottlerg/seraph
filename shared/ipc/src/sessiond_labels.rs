@@ -9,7 +9,7 @@
 //! and a stop-authority holder lists and stops the programs of those sessions
 //! (docs/session-supervision.md).
 //!
-//! sessiond serves two endpoints, each through the request gate
+//! sessiond serves three endpoints, each through the request gate
 //! ([`crate::gate`]) and a table of its own. Its service endpoint, the one its
 //! recipe provides, serves the interface labels, [`END_SESSIONS`] and
 //! [`RESUME_SESSIONS`] on client badges, by [`SERVICE_TABLE`]: svcmgr mints
@@ -19,7 +19,12 @@
 //! `stop_endpoint` key has svcmgr create, serves [`crate::stop_labels`] on a
 //! badge of the stop kind [`crate::stop_labels::STOP_AUTHORITY`], by
 //! [`STOP_TABLE`]: only the SEND svcmgr hands a stop-authority holder carries
-//! it, and one thread of sessiond's alone receives on it. Each gate refuses
+//! it, and one thread of sessiond's alone receives on it. Its bootstrap
+//! endpoint, which sessiond creates, serves [`crate::bootstrap::REQUEST`] on
+//! a client badge with no right, by [`BOOTSTRAP_TABLE`]: each session's
+//! leader holds a SEND on it whose badge's identity names its session, and
+//! asks it for its named rounds ([`crate::bootstrap::pack_named`]) until
+//! the rounds end or [`LEADER_ROUND_DEADLINE_MS`] passes. Each gate refuses
 //! every request its table has no row for, the other endpoint's labels among
 //! them, with [`crate::gate::REQUEST_REFUSED`], and deletes its capabilities;
 //! the reply codes below answer the refusals the handlers make on a request's
@@ -153,6 +158,30 @@ pub const HOLD_NONCE: u64 = 0x686f_6c64_6e6f_6e63;
 /// registration under [`HOLD_NONCE`].
 pub const HOLD_ARG: &str = "hold";
 
+/// The bound on a leader's named rounds, in milliseconds from the
+/// [`START_SESSION`] that starts it: a session whose leader has not taken
+/// its last round by then is ended, its leader destroyed and its relay
+/// posted, so no leader that never asks keeps sessiond's state. svcmgr bounds
+/// a service's bootstrap rounds with the same measure
+/// (`svcmgr_labels::BOOTSTRAP_ROUND_BOUND_MS`).
+pub const LEADER_ROUND_DEADLINE_MS: u64 = 12_000;
+
+/// The nonce of the silent interface, in a services-layer image only: under
+/// [`HOLD_ARG`], the leaders of the sessions a [`REGISTER_INTERFACE`] under
+/// this nonce opens are created without named rounds, so they never ask for
+/// them, and svctest shows [`LEADER_ROUND_DEADLINE_MS`] ending each one.
+/// Without the argument the nonce is an ordinary one.
+pub const SILENT_NONCE: u64 = 0x7369_6c65_6e74_6e63;
+
+/// The name under which, under [`HOLD_ARG`], every leader's named rounds
+/// give it a Notification of sessiond's, which svctest's leader finds by
+/// name.
+pub const HOLD_NOTIFICATION_NAME: &str = "svctest.notification";
+
+/// The name under which, under [`HOLD_ARG`], every leader's named rounds
+/// give it an `EventQueue` of sessiond's.
+pub const HOLD_QUEUE_NAME: &str = "svctest.event-queue";
+
 /// The reply label of a handled request.
 pub const SUCCESS: u64 = 0;
 /// No registered interface holds the nonce: the interface registers again.
@@ -201,6 +230,14 @@ pub enum StopOp
     Stop,
     /// [`stop_labels::LIST_CANDIDATES`].
     List,
+}
+
+/// The operations of sessiond's bootstrap endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootstrapOp
+{
+    /// [`crate::bootstrap::REQUEST`].
+    Request,
 }
 
 /// The row of a service label: a client badge carrying `right`.
@@ -287,6 +324,30 @@ const STOP_ROWS: [Row<StopOp>; 2] = stop_labels::rows(StopOp::Stop, StopOp::List
 
 /// The table sessiond's stop endpoint checks every request against.
 pub const STOP_TABLE: Table<StopOp, BadgeLayout> = Table::new(&STOP_ROWS);
+
+/// The bootstrap endpoint's gate row: a leader's request for its next round,
+/// on the client badge sessiond minted for its session, which carries no
+/// right; no word and no cap.
+const BOOTSTRAP_ROWS: [Row<BootstrapOp>; 1] = [Row {
+    op: BootstrapOp::Request,
+    opcode: crate::bootstrap::REQUEST,
+    mask: WHOLE_LABEL,
+    kind: Kind::CLIENT,
+    rights: Need::Nothing,
+    words: Count::exactly(0),
+    caps: Count::exactly(0),
+}];
+
+/// The table sessiond's bootstrap endpoint checks every request against.
+pub const BOOTSTRAP_TABLE: Table<BootstrapOp, BadgeLayout> = Table::new(&BOOTSTRAP_ROWS);
+
+/// Every label the bootstrap endpoint serves.
+pub const BOOTSTRAP_LABELS: [u64; 1] = [crate::bootstrap::REQUEST];
+
+const _: () = core::assert!(
+    BOOTSTRAP_TABLE.serves_labels(&BOOTSTRAP_LABELS),
+    "the bootstrap request has no row on sessiond's bootstrap endpoint, or a row no label"
+);
 
 const _: () = core::assert!(
     SERVICE_TABLE.serves_labels(&SERVICE_LABELS),
@@ -407,6 +468,44 @@ mod tests
                 STOP_TABLE.admit(label, stopper, 0, 0),
                 Err(Refusal::UnknownLabel)
             );
+        }
+    }
+
+    // Defect caught: the bootstrap endpoint admitting a request with words or
+    // caps, on the stop kind, or on the un-badged 0 a SEND sessiond did not
+    // mint carries, or serving a service label, so a leader reaches the
+    // session operations or a stray cap lands in sessiond's CSpace.
+    #[test]
+    fn the_bootstrap_endpoint_admits_its_request_alone()
+    {
+        let leader = client(Rights::from_raw(0).unwrap());
+        assert_eq!(
+            BOOTSTRAP_TABLE
+                .admit(crate::bootstrap::REQUEST, leader, 0, 0)
+                .map(|admitted| admitted.op),
+            Ok(BootstrapOp::Request)
+        );
+        assert_eq!(
+            BOOTSTRAP_TABLE.admit(crate::bootstrap::REQUEST, leader, 1, 0),
+            Err(Refusal::WordCount)
+        );
+        assert_eq!(
+            BOOTSTRAP_TABLE.admit(crate::bootstrap::REQUEST, leader, 0, 1),
+            Err(Refusal::CapCount)
+        );
+        assert_eq!(
+            BOOTSTRAP_TABLE.admit(crate::bootstrap::REQUEST, stop_labels::STOP_BADGE, 0, 0),
+            Err(Refusal::WrongKind)
+        );
+        for label in SERVICE_LABELS
+        {
+            if label != crate::bootstrap::REQUEST
+            {
+                assert_eq!(
+                    BOOTSTRAP_TABLE.admit(label, client(CLIENT_RIGHTS), 0, 0),
+                    Err(Refusal::UnknownLabel)
+                );
+            }
         }
     }
 }

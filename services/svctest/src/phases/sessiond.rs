@@ -258,7 +258,12 @@ impl Session
     /// operator SEND `operator`; fails `phase` on any refusal.
     pub(super) fn open(operator: u64, phase: &str) -> Self
     {
-        let nonce = nonce(operator, phase);
+        Self::open_under(operator, nonce(operator, phase), phase)
+    }
+
+    /// [`Self::open`], for the interface registered under `nonce`.
+    fn open_under(operator: u64, nonce: u64, phase: &str) -> Self
+    {
         let mut streams =
             SessionStdio::new().unwrap_or_else(|e| panic!("{phase}: SessionStdio::new: {e}"));
         let relay = streams
@@ -392,6 +397,15 @@ impl Session
 ///   request is unanswered.
 /// - [`MANY_SESSIONS`] sessions, more than a fixed table of 16 held, run at
 ///   once, and each ends on its leader's exit.
+/// - A leader finds by name the two capabilities the services layer's
+///   sessiond serves every leader in its named rounds, a Notification and an
+///   `EventQueue` (`HOLD_NOTIFICATION_NAME`, `HOLD_QUEUE_NAME`), and no
+///   longer holds its creator endpoint once its rounds have ended.
+/// - A leader that never asks for its rounds, a session of an interface
+///   registered under `SILENT_NONCE`, holds no sessiond thread: another
+///   session runs and ends meanwhile. It is ended when
+///   `LEADER_ROUND_DEADLINE_MS` passes: its relay gives `EXIT_KILLED`, and
+///   its session is no candidate after.
 fn sessiond_phase(caps: &Caps)
 {
     let phase = "sessiond_operator";
@@ -403,6 +417,8 @@ fn sessiond_phase(caps: &Caps)
     many_sessions(operator, phase);
     session_life(operator, send, phase);
     session_stop(operator, send, phase);
+    named_caps(operator, phase);
+    silent_leader(operator, send, phase);
     let _ = syscall::cap_delete(send);
 }
 
@@ -706,6 +722,103 @@ fn session_life(operator: u64, send: u64, phase: &str)
         stop_labels::NO_CANDIDATE,
         "{phase}: STOP_CANDIDATE of the ended session replied {label:#x}"
     );
+}
+
+/// A leader finds the services layer's two named capabilities, each of its
+/// kind, and its creator endpoint is gone once its rounds have ended.
+fn named_caps(operator: u64, phase: &str)
+{
+    let mut session = Session::open(operator, phase);
+    session.expect(PROMPT, phase);
+    session.send(
+        &format!(
+            "caps {} {}",
+            sl::HOLD_NOTIFICATION_NAME,
+            sl::HOLD_QUEUE_NAME
+        ),
+        phase,
+    );
+    session.expect(
+        &format!(
+            "{}=notification {}=event-queue creator=gone",
+            sl::HOLD_NOTIFICATION_NAME,
+            sl::HOLD_QUEUE_NAME
+        ),
+        phase,
+    );
+    session.send("exit", phase);
+    let status = session.wait(phase);
+    assert!(
+        status.success(),
+        "{phase}: the named-caps leader's exit gave {status}"
+    );
+}
+
+/// A leader that never asks for its named rounds: sessiond ends its session
+/// once `LEADER_ROUND_DEADLINE_MS` has passed, and not before the leader
+/// answers. The silent interface registers under `SILENT_NONCE` with an end
+/// queue of its own, which svctest posts afterwards to end it.
+fn silent_leader(operator: u64, send: u64, phase: &str)
+{
+    let queue = std::os::seraph::object_slab_retype(
+        std::os::seraph::event_queue_retype_bytes(1, 0),
+        |slab| syscall::event_queue_create(slab, 1).ok(),
+    )
+    .unwrap_or_else(|| panic!("{phase}: silent end queue creation failed"));
+    let recv = syscall::cap_derive(queue, syscall::RIGHTS_EQ_RECV)
+        .unwrap_or_else(|e| panic!("{phase}: RECV derivation failed: {e}"));
+    let (label, _) = call(
+        operator,
+        sl::REGISTER_INTERFACE,
+        &[sl::SILENT_NONCE],
+        &[recv],
+        phase,
+    );
+    assert_eq!(
+        label,
+        sl::SUCCESS,
+        "{phase}: REGISTER_INTERFACE under SILENT_NONCE replied {label:#x}"
+    );
+    let started = std::time::Instant::now();
+    let mut silent = Session::open_under(operator, sl::SILENT_NONCE, phase);
+    // The leader runs: the deadline ends a leader that has not asked, not
+    // one that never started.
+    silent.send(&format!("echo {ECHO_MARKER}"), phase);
+    silent.expect(ECHO_MARKER, phase);
+    // No sessiond thread waits on the silent leader: another session runs
+    // and ends meanwhile.
+    let mut other = Session::open(operator, phase);
+    other.send(&format!("echo {ECHO_MARKER}"), phase);
+    other.expect(ECHO_MARKER, phase);
+    other.send("exit", phase);
+    let status = other.wait(phase);
+    assert!(
+        status.success(),
+        "{phase}: a leader's exit beside the silent one gave {status}"
+    );
+    let key = silent.key;
+    let status = silent.wait(phase);
+    let waited = started.elapsed();
+    assert_eq!(
+        status.code().and_then(|c| u64::try_from(c).ok()),
+        Some(EXIT_KILLED),
+        "{phase}: the silent leader's relay gave {status}"
+    );
+    assert!(
+        waited >= Duration::from_millis(sl::LEADER_ROUND_DEADLINE_MS),
+        "{phase}: the silent leader ended after {waited:?}, before the deadline"
+    );
+    let label = super::svcmgr::stop_candidate(send, key);
+    assert_eq!(
+        label,
+        stop_labels::NO_CANDIDATE,
+        "{phase}: STOP_CANDIDATE of the silent session replied {label:#x}"
+    );
+    let post = syscall::cap_derive(queue, syscall::RIGHTS_EQ_POST)
+        .unwrap_or_else(|e| panic!("{phase}: POST derivation failed: {e}"));
+    let _ = syscall::event_post(post, 0);
+    let _ = syscall::cap_delete(post);
+    let _ = syscall::cap_delete(queue);
 }
 
 /// A session stopped through the stop SEND: its relay gives `EXIT_KILLED`.

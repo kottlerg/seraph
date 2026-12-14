@@ -15,7 +15,8 @@
 //! ([`draw_process_badge`]), the argv/env header decoder and checks for
 //! create requests ([`create_blobs`]), which bound client-controlled data
 //! words and blob bytes, the create-request cap-layout split
-//! ([`split_create_caps`]), the bounds procmgr applies to an fs driver's
+//! ([`split_create_caps`]), the checks of a `CONFIGURE_CREATOR` request
+//! ([`creator`]), the bounds procmgr applies to an fs driver's
 //! `FS_READ_MEMORY` replies and their cap split ([`fs_reads`]), the
 //! init-reap handoff state machine
 //! ([`InitReap`]), the size of procmgr's first death queue
@@ -49,6 +50,7 @@
 
 pub mod crash_registrant;
 pub mod create_blobs;
+pub mod creator;
 pub mod death_queues;
 pub mod dma_holds;
 pub mod fs_reads;

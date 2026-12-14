@@ -14,7 +14,9 @@ use crate::loader::{self, ScratchMapping};
 use death_set::DeathSet;
 use ipc::badge::{Badge, Rights};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors};
-use process_abi::{PROCESS_ABI_VERSION, PROCESS_MAIN_TLS_MAX_PAGES, resolve_stack_pages};
+use process_abi::{
+    CREATOR_ROUNDS_OWN, PROCESS_ABI_VERSION, PROCESS_MAIN_TLS_MAX_PAGES, resolve_stack_pages,
+};
 use process_layout::{ProcessLayout, choose_process_layout};
 use process_table::image_share::{self, ImageKey, SegmentSpan, ShareLayout};
 use process_table::teardowns::{Teardowns, Ticket};
@@ -344,6 +346,14 @@ pub(crate) trait TableExt
     ) -> Result<(), u64>;
 
     fn configure_namespace(&mut self, badge: u64, root_cap: u64, cwd_cap: u64) -> Result<(), u64>;
+
+    fn configure_creator(
+        &mut self,
+        badge: u64,
+        self_aspace: u64,
+        endpoint: u64,
+        rounds: u32,
+    ) -> Result<(), u64>;
 }
 
 impl TableExt for ProcessTable
@@ -507,6 +517,55 @@ impl TableExt for ProcessTable
             let _ = syscall::cap_delete(entry.cwd_override);
         }
         entry.cwd_override = cwd_cap;
+        Ok(())
+    }
+
+    /// Install `endpoint`, a checked endpoint SEND
+    /// (`process_table::creator::check_request`), as the creator endpoint of
+    /// the suspended child identified by `badge`, whose rounds protocol is
+    /// `rounds`: a copy in the child's `CSpace`, descended from `endpoint`
+    /// through a procmgr-side intermediate ([`copy_all_into_child`]), and the
+    /// `ProcessInfo` fields `creator_endpoint_cap` and `creator_rounds`.
+    /// The caller deletes `endpoint` whatever the outcome.
+    ///
+    /// # Errors
+    /// As `process_table::creator::check_target` says, and
+    /// `procmgr_errors::OUT_OF_MEMORY` when the page cannot be mapped or the
+    /// copy fails, which then installs nothing.
+    fn configure_creator(
+        &mut self,
+        badge: u64,
+        self_aspace: u64,
+        endpoint: u64,
+        rounds: u32,
+    ) -> Result<(), u64>
+    {
+        use process_table::creator::{CreatorTarget, check_target};
+        let entry = self.find_mut_by_badge(badge);
+        // The page is read only for a child that may take the endpoint.
+        check_target(entry.as_ref().map(|e| CreatorTarget {
+            started: e.started,
+            has_creator: false,
+        }))?;
+        let Some(entry) = entry
+        else
+        {
+            return Err(procmgr_errors::INVALID_BADGE);
+        };
+        let scratch =
+            ScratchMapping::map(self_aspace, entry.pi_memory_cap, 1, syscall::MAP_WRITABLE)
+                .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+        // SAFETY: the scratch mapping is writable for one page; the
+        // ProcessInfo struct lives at offset 0 per the ABI.
+        let pi = unsafe { process_abi::process_info_mut(scratch.va()) };
+        check_target(Some(CreatorTarget {
+            started: false,
+            has_creator: pi.creator_endpoint_cap != 0,
+        }))?;
+        let [slot] = copy_all_into_child(entry.cspace_cap, [(endpoint, syscall::RIGHTS_ALL)])
+            .ok_or(procmgr_errors::OUT_OF_MEMORY)?;
+        pi.creator_endpoint_cap = slot;
+        pi.creator_rounds = rounds;
         Ok(())
     }
 }
@@ -1647,6 +1706,9 @@ unsafe fn populate_child_info(
     pi.initial_priority = sched.priority;
     pi.ipc_buffer_vaddr = layout.ipc_buffer_va;
     pi.creator_endpoint_cap = creator_ep_in_child;
+    // A create's cap[1] serves the creator's own rounds; a named creator
+    // installs its endpoint with `CONFIGURE_CREATOR` instead.
+    pi.creator_rounds = CREATOR_ROUNDS_OWN;
     pi.procmgr_endpoint_cap = procmgr_ep_in_child;
     pi.memmgr_endpoint_cap = if universals.memmgr_endpoint != 0
     {

@@ -190,6 +190,30 @@ pub fn configure_pipe(handle: u64, direction: u64, capacity: u64, ring: [u64; 3]
     }
 }
 
+/// `CONFIGURE_CREATOR` on the leader `handle` names: `endpoint`, a SEND the
+/// call moves, as its creator endpoint, serving the rounds protocol
+/// `rounds`; procmgr's error, or 0 when the call failed.
+#[inline(never)]
+pub fn configure_creator(handle: u64, endpoint: u64, rounds: u32) -> Result<(), u64>
+{
+    let req = IpcMessage::builder(procmgr_labels::CONFIGURE_CREATOR)
+        .word(0, u64::from(rounds))
+        .cap(endpoint)
+        .build();
+    match call(handle, &req)
+    {
+        // procmgr deletes its copy on every reply.
+        Ok(reply) if reply.label == procmgr_errors::SUCCESS => Ok(()),
+        Ok(reply) => Err(reply.label),
+        Err(_) =>
+        {
+            // The call did not transfer the copy.
+            let _ = syscall::cap_delete(endpoint);
+            Err(0)
+        }
+    }
+}
+
 /// `CONFIGURE_NAMESPACE` with a copy of sessiond's root and no cwd, then
 /// `START_PROCESS`; the code `CREATE_FAILED` carries on a failure.
 #[inline(never)]

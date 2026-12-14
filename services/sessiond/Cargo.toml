@@ -16,6 +16,8 @@ test = false
 # The death queues and the wait set the service threads wait on.
 death-set = { path = "../../shared/death-set" }
 ipc = { path = "../../shared/ipc" }
+# The rounds protocol a leader's creator endpoint serves (CREATOR_ROUNDS_*).
+process-abi = { path = "../../abi/process-abi" }
 sessiond-table = { path = "table" }
 syscall = { path = "../../shared/syscall" }
 syscall-abi = { path = "../../abi/syscall" }

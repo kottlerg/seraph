@@ -986,7 +986,7 @@ mod tests
 
 /// Proofs of the gate's contract (`crate::property`, docs/testing.md
 /// § Bounded verification) over sessiond's tables, the pilot's: its service
-/// endpoint's and its stop endpoint's.
+/// endpoint's, its stop endpoint's and its bootstrap endpoint's.
 #[cfg(kani)]
 mod proofs
 {
@@ -1019,6 +1019,20 @@ mod proofs
     {
         property::request_gate_holds(
             &sessiond_labels::STOP_TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// As [`every_service_request_is_decided_by_the_first_failing_check`],
+    /// over the bootstrap table's one row.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_bootstrap_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &sessiond_labels::BOOTSTRAP_TABLE,
             &property::any_message::<6>(),
             kani::any(),
             kani::any(),

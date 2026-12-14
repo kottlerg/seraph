@@ -19,7 +19,13 @@
 //! [`SlotAccumulator`] / [`request_slots`] for a slot list split over as
 //! many rounds as it needs (the rounds svcmgr serves the children it
 //! launches, those std's `Command::spawn` serves a child given bootstrap
-//! caps, and init's `CAPS` endowment of svcmgr).
+//! caps, and init's `CAPS` endowment of svcmgr). It owns the named rounds
+//! too, for caps a child finds by name rather than by position:
+//! [`pack_named`] / [`unpack_named`] for one round, and [`NameTable`] /
+//! [`request_named`] for the rounds a creator serves when it installs its
+//! endpoint with `procmgr_labels::CONFIGURE_CREATOR` naming
+//! `CREATOR_ROUNDS_NAMED`, which std's `_start` drains before `main` (the
+//! leaders sessiond creates).
 
 // When this crate is compiled as a std dep via rustc-dep-of-std, the
 // crate root is `no_core` and the usual prelude is not auto-imported.
@@ -817,14 +823,494 @@ pub(crate) fn request_refusal(request: &IpcMessage, expected_badge: u64) -> Opti
     }
 }
 
+// ── Named rounds ────────────────────────────────────────────────────────────
+
+/// The longest name a named round gives a capability, in bytes: the bound
+/// of a published service name (`svcmgr_labels::NAME_MAX`), so a creator
+/// can name a capability by the service name it reached it under.
+pub const NAME_MAX: usize = 64;
+
+/// The bytes of the names one named round carries at most:
+/// `MSG_CAP_SLOTS_MAX` names of `NAME_MAX` bytes.
+const NAMED_ROUND_BYTES: usize = MSG_CAP_SLOTS_MAX * NAME_MAX;
+
+/// Data words a named round carries at most: the length word and the
+/// names' bytes, 8 to a word.
+pub const NAMED_ROUND_WORDS: usize = 1 + NAMED_ROUND_BYTES.div_ceil(8);
+
+// A named round fits a message, each name's length fits its byte of
+// `data[0]`, and the lengths of a round's caps fit the word.
+const _: () = assert!(NAMED_ROUND_WORDS <= MSG_DATA_WORDS_MAX);
+const _: () = assert!(NAME_MAX <= 0xFF);
+const _: () = assert!(MSG_CAP_SLOTS_MAX <= 8);
+
+/// Whether `name` may name a capability in a named round: 1 to
+/// [`NAME_MAX`] bytes, each visible ASCII (`0x21..=0x7E`), so no name is
+/// empty, cut short by a NUL, or holds a space or a control byte.
+#[must_use]
+pub fn valid_name(name: &[u8]) -> bool
+{
+    !name.is_empty() && name.len() <= NAME_MAX && name.iter().all(|b| (0x21..=0x7E).contains(b))
+}
+
+/// One round of named capabilities packed for the wire by [`pack_named`]:
+/// the caps the round transfers and the data words that name them.
+pub struct NamedRound
+{
+    caps: [u64; MSG_CAP_SLOTS_MAX],
+    cap_count: usize,
+    data: [u64; NAMED_ROUND_WORDS],
+    data_words: usize,
+}
+
+impl NamedRound
+{
+    /// The caps the round transfers, none of them `0`.
+    #[must_use]
+    pub fn caps(&self) -> &[u64]
+    {
+        // `pack_named` keeps `cap_count <= MSG_CAP_SLOTS_MAX`.
+        self.caps.get(..self.cap_count).unwrap_or_default()
+    }
+
+    /// The round's data words: the length word, then the names' bytes.
+    #[must_use]
+    pub fn data(&self) -> &[u64]
+    {
+        // `pack_named` keeps `data_words <= NAMED_ROUND_WORDS`.
+        self.data.get(..self.data_words).unwrap_or_default()
+    }
+}
+
+/// Pack one round of named capabilities, `names[i]` naming `caps[i]`.
+///
+/// Byte `i` of `data[0]` is the length of name `i`, and `0` past the
+/// round's last cap. The names' bytes follow in `data[1..]`, concatenated
+/// in cap order, 8 to a word, little-endian, the last word padded with zero
+/// bytes; the round carries exactly `1 + ceil(total / 8)` data words, one
+/// for a round with no caps, which a creator sends as the `DONE` round of a
+/// child it names nothing to. A creator with more than `MSG_CAP_SLOTS_MAX`
+/// entries sends them in windows of that many, the last marked `DONE`, and
+/// the child gathers them with [`request_named`].
+///
+/// Returns `None` when `names` and `caps` differ in length, hold more than
+/// `MSG_CAP_SLOTS_MAX` entries, a cap is `0`, or a name is not
+/// [`valid_name`].
+#[must_use]
+pub fn pack_named(names: &[&[u8]], caps: &[u64]) -> Option<NamedRound>
+{
+    if names.len() != caps.len() || caps.len() > MSG_CAP_SLOTS_MAX
+    {
+        return None;
+    }
+    let mut bytes = [0u8; NAMED_ROUND_BYTES];
+    let mut total = 0usize;
+    let mut round = NamedRound {
+        caps: [0; MSG_CAP_SLOTS_MAX],
+        cap_count: caps.len(),
+        data: [0; NAMED_ROUND_WORDS],
+        data_words: 1,
+    };
+    let mut lengths = [0u8; 8];
+    for (i, (&name, &cap)) in names.iter().zip(caps).enumerate()
+    {
+        if cap == 0 || !valid_name(name)
+        {
+            return None;
+        }
+        *round.caps.get_mut(i)? = cap;
+        *lengths.get_mut(i)? = u8::try_from(name.len()).ok()?;
+        let end = total.checked_add(name.len())?;
+        bytes.get_mut(total..end)?.copy_from_slice(name);
+        total = end;
+    }
+    *round.data.first_mut()? = u64::from_le_bytes(lengths);
+    let name_words = total.div_ceil(8);
+    let words = round.data.get_mut(1..name_words.checked_add(1)?)?;
+    for (word, chunk) in words.iter_mut().zip(bytes.chunks(8))
+    {
+        let mut le = [0u8; 8];
+        le.copy_from_slice(chunk);
+        *word = u64::from_le_bytes(le);
+    }
+    round.data_words = name_words.checked_add(1)?;
+    Some(round)
+}
+
+/// One named round as a child reads it with [`unpack_named`]: the caps it
+/// delivered and the name of each.
+pub struct NamedWindow
+{
+    caps: [u64; MSG_CAP_SLOTS_MAX],
+    names: [[u8; NAME_MAX]; MSG_CAP_SLOTS_MAX],
+    lengths: [u8; MSG_CAP_SLOTS_MAX],
+    count: usize,
+}
+
+impl NamedWindow
+{
+    /// The number of named caps the round delivered.
+    #[must_use]
+    pub fn len(&self) -> usize
+    {
+        self.count
+    }
+
+    /// Whether the round delivered no cap.
+    #[must_use]
+    pub fn is_empty(&self) -> bool
+    {
+        self.count == 0
+    }
+
+    /// The window of `names[i]` naming `caps[i]`, as [`unpack_named`] reads
+    /// a round packed from them, for the proofs of a [`NameTable`]; `None`
+    /// when they differ in length, hold more than `MSG_CAP_SLOTS_MAX`
+    /// entries, or a name is longer than [`NAME_MAX`].
+    #[cfg(kani)]
+    pub(crate) fn of(names: &[&[u8]], caps: &[u64]) -> Option<Self>
+    {
+        if names.len() != caps.len() || caps.len() > MSG_CAP_SLOTS_MAX
+        {
+            return None;
+        }
+        let mut window = Self {
+            caps: [0; MSG_CAP_SLOTS_MAX],
+            names: [[0; NAME_MAX]; MSG_CAP_SLOTS_MAX],
+            lengths: [0; MSG_CAP_SLOTS_MAX],
+            count: caps.len(),
+        };
+        for (i, ((slot_name, slot_len), slot_cap)) in window
+            .names
+            .iter_mut()
+            .zip(window.lengths.iter_mut())
+            .zip(window.caps.iter_mut())
+            .enumerate()
+        {
+            if let (Some(&name), Some(&cap)) = (names.get(i), caps.get(i))
+            {
+                slot_name.get_mut(..name.len())?.copy_from_slice(name);
+                *slot_len = u8::try_from(name.len()).ok()?;
+                *slot_cap = cap;
+            }
+        }
+        Some(window)
+    }
+
+    /// Entry `i` of the round: its name and the cap it names, or `None` past
+    /// the round's caps.
+    #[must_use]
+    pub fn entry(&self, i: usize) -> Option<(&[u8], u64)>
+    {
+        if i >= self.count
+        {
+            return None;
+        }
+        let len = usize::from(*self.lengths.get(i)?);
+        Some((self.names.get(i)?.get(..len)?, *self.caps.get(i)?))
+    }
+
+    /// The round's entries in cap order: each name and the cap it names.
+    pub fn entries(&self) -> impl Iterator<Item = (&[u8], u64)>
+    {
+        self.names
+            .iter()
+            .zip(self.lengths)
+            .zip(self.caps)
+            .take(self.count)
+            .map(|((name, len), cap)| (name.get(..usize::from(len)).unwrap_or_default(), cap))
+    }
+}
+
+/// Read a named round (see [`pack_named`]) from a received round.
+///
+/// # Errors
+/// [`bootstrap_errors::INVALID`] when the round's `cap_count` or
+/// `data_words` is past its array, it carries no data word, the length of
+/// a delivered cap's name is `0` or past [`NAME_MAX`], a length byte past
+/// the delivered caps is not `0`, the round carries other than
+/// `1 + ceil(total / 8)` data words, a name's byte is not visible ASCII, or
+/// a padding byte is not `0`. The round's caps stay the caller's.
+pub fn unpack_named(round: &BootstrapRound) -> Result<NamedWindow, u64>
+{
+    let invalid = bootstrap_errors::INVALID;
+    let caps = round.caps.get(..round.cap_count).ok_or(invalid)?;
+    let words = round.data.get(..round.data_words).ok_or(invalid)?;
+    let (&length_word, name_words) = words.split_first().ok_or(invalid)?;
+    let lengths = length_word.to_le_bytes();
+    let mut total = 0usize;
+    for (i, &len) in lengths.iter().enumerate()
+    {
+        let named = i < caps.len();
+        if named != (len != 0) || usize::from(len) > NAME_MAX
+        {
+            return Err(invalid);
+        }
+        total = total.saturating_add(usize::from(len));
+    }
+    if name_words.len() != total.div_ceil(8)
+    {
+        return Err(invalid);
+    }
+    // The names' words hold `total` bytes and fewer than 8 of padding.
+    for i in 0..name_words.len().saturating_mul(8)
+    {
+        let byte = name_byte(name_words, i);
+        let good = if i < total
+        {
+            (0x21..=0x7E).contains(&byte)
+        }
+        else
+        {
+            byte == 0
+        };
+        if !good
+        {
+            return Err(invalid);
+        }
+    }
+    let mut window = NamedWindow {
+        caps: [0; MSG_CAP_SLOTS_MAX],
+        names: [[0; NAME_MAX]; MSG_CAP_SLOTS_MAX],
+        lengths: [0; MSG_CAP_SLOTS_MAX],
+        count: caps.len(),
+    };
+    for (i, (slot_cap, slot_len)) in window
+        .caps
+        .iter_mut()
+        .zip(window.lengths.iter_mut())
+        .enumerate()
+    {
+        if let Some(&cap) = caps.get(i)
+        {
+            *slot_cap = cap;
+            *slot_len = *lengths.get(i).ok_or(invalid)?;
+        }
+    }
+    // One pass over the names' bytes: byte `j` is byte `k` of name `entry`.
+    // Every delivered name holds at least one byte, so `entry` stays below
+    // the round's count while `j` is below `total`.
+    let (mut entry, mut k) = (0usize, 0usize);
+    for j in 0..total
+    {
+        let len = usize::from(*window.lengths.get(entry).ok_or(invalid)?);
+        *window
+            .names
+            .get_mut(entry)
+            .and_then(|name| name.get_mut(k))
+            .ok_or(invalid)? = name_byte(name_words, j);
+        k = k.saturating_add(1);
+        if k >= len
+        {
+            entry = entry.saturating_add(1);
+            k = 0;
+        }
+    }
+    Ok(window)
+}
+
+/// Byte `i` of a named round's names, 8 to a word of `words`, little-endian;
+/// `0` past the words.
+fn name_byte(words: &[u64], i: usize) -> u8
+{
+    words
+        .get(i / 8)
+        .and_then(|word| word.to_le_bytes().get(i % 8).copied())
+        .unwrap_or(0)
+}
+
+/// One capability of a [`NameTable`] and its name.
+#[derive(Clone, Copy)]
+struct NameEntry
+{
+    name: [u8; NAME_MAX],
+    len: u8,
+    cap: u64,
+}
+
+impl NameEntry
+{
+    const EMPTY: Self = Self {
+        name: [0; NAME_MAX],
+        len: 0,
+        cap: 0,
+    };
+
+    fn name(&self) -> &[u8]
+    {
+        self.name.get(..usize::from(self.len)).unwrap_or_default()
+    }
+}
+
+/// The capabilities a child's named rounds gave it, found by name: at most
+/// `N` entries, one per name, which the table owns.
+pub struct NameTable<const N: usize>
+{
+    entries: [NameEntry; N],
+    count: usize,
+}
+
+impl<const N: usize> Default for NameTable<N>
+{
+    fn default() -> Self
+    {
+        Self::new()
+    }
+}
+
+impl<const N: usize> NameTable<N>
+{
+    /// A table with no entry.
+    #[must_use]
+    pub const fn new() -> Self
+    {
+        Self {
+            entries: [NameEntry::EMPTY; N],
+            count: 0,
+        }
+    }
+
+    /// Add a round's entries in order. An entry whose name the table already
+    /// holds, or one that finds the table full, is handed to `overflow`, so
+    /// the caller releases a cap it has no place for instead of leaking it;
+    /// the first entry of a name keeps the name.
+    pub fn push(&mut self, window: &NamedWindow, mut overflow: impl FnMut(u64))
+    {
+        for (name, cap) in window.entries()
+        {
+            if self.get(name).is_some()
+            {
+                overflow(cap);
+                continue;
+            }
+            let (Some(entry), Ok(len)) =
+                (self.entries.get_mut(self.count), u8::try_from(name.len()))
+            else
+            {
+                overflow(cap);
+                continue;
+            };
+            let Some(dst) = entry.name.get_mut(..name.len())
+            else
+            {
+                overflow(cap);
+                continue;
+            };
+            dst.copy_from_slice(name);
+            entry.len = len;
+            entry.cap = cap;
+            self.count = self.count.saturating_add(1);
+        }
+    }
+
+    /// The cap the table holds under `name`, which stays the table's.
+    #[must_use]
+    pub fn get(&self, name: &[u8]) -> Option<u64>
+    {
+        self.held()
+            .iter()
+            .find(|entry| entry.name() == name)
+            .map(|entry| entry.cap)
+    }
+
+    /// The number of entries the table holds.
+    #[must_use]
+    pub fn len(&self) -> usize
+    {
+        self.count
+    }
+
+    /// Whether the table holds no entry.
+    #[must_use]
+    pub fn is_empty(&self) -> bool
+    {
+        self.count == 0
+    }
+
+    /// Every cap the table holds, in the order its entries arrived.
+    pub fn caps(&self) -> impl Iterator<Item = u64> + '_
+    {
+        self.held().iter().map(|entry| entry.cap)
+    }
+
+    /// Forget every entry without releasing its cap: for a table whose caps
+    /// the caller has released, or whose slots name nothing it holds.
+    pub fn clear(&mut self)
+    {
+        *self = Self::new();
+    }
+
+    fn held(&self) -> &[NameEntry]
+    {
+        self.entries.get(..self.count).unwrap_or_default()
+    }
+}
+
+/// Drain a creator's named rounds into `table`: request rounds until one is
+/// marked [`DONE`], reading each with [`unpack_named`] and adding its
+/// entries with [`NameTable::push`], which deletes a cap whose name the
+/// table holds or that finds it full.
+///
+/// The round loop has no count bound, as [`request_slots`]'s has none: the
+/// creator serving it created this process and holds full authority over it.
+///
+/// # Safety
+/// `ipc_buf` must point to the caller thread's registered IPC buffer page.
+///
+/// # Errors
+/// The [`request_round`] error of a failed round, or
+/// [`bootstrap_errors::INVALID`] for a round that does not decode. On an
+/// error the caps of the failed round and every cap `table` holds are
+/// deleted, and `table` is cleared.
+pub unsafe fn request_named<const N: usize>(
+    creator_ep: u64,
+    ipc_buf: *mut u64,
+    table: &mut NameTable<N>,
+) -> Result<(), u64>
+{
+    let failed = |table: &mut NameTable<N>, code: u64| {
+        for cap in table.caps()
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+        table.clear();
+        Err(code)
+    };
+    loop
+    {
+        // SAFETY: caller guarantees `ipc_buf` is the registered IPC buffer.
+        let round = match unsafe { request_round(creator_ep, ipc_buf) }
+        {
+            Ok(round) => round,
+            Err(code) => return failed(table, code),
+        };
+        match unpack_named(&round)
+        {
+            Ok(window) => table.push(&window, |cap| {
+                let _ = syscall::cap_delete(cap);
+            }),
+            Err(code) =>
+            {
+                // `request_round` keeps `cap_count <= MSG_CAP_SLOTS_MAX`.
+                delete_slots(round.caps.get(..round.cap_count).unwrap_or_default());
+                return failed(table, code);
+            }
+        }
+        if round.done
+        {
+            return Ok(());
+        }
+    }
+}
+
 #[cfg(kani)]
 mod proofs
 {
     //! The contract of a creator's round reply, a child's request and a
-    //! round's positional slots (`crate::property`): every reply of any label
-    //! and up to 4 data words, every request of any label and badge against
-    //! any expected badge, and every window of up to `MSG_CAP_SLOTS_MAX` caps
-    //! under any presence word.
+    //! round's positional slots and names (`crate::property`): every reply of
+    //! any label and up to 4 data words, every named round of up to 2, every
+    //! request of any label and badge against any expected badge, and every
+    //! window of up to `MSG_CAP_SLOTS_MAX` caps under any presence word.
 
     use crate::property;
 
@@ -837,6 +1323,61 @@ mod proofs
     fn every_round_is_read_exactly()
     {
         property::round_holds(&property::any_message::<4>());
+    }
+
+    /// Every named round of up to 2 data words, a length word and 8 bytes
+    /// of names, is read exactly. The longest loops are the 8 length bytes
+    /// and the 8 name bytes, which an unwind bound of 10 covers. The pack
+    /// and the table of `named_round_holds` are proved by the two harnesses
+    /// below: the three in one problem exhaust the solver's memory.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_named_round_is_read_exactly()
+    {
+        property::named_read_holds(&property::any_message::<2>());
+    }
+
+    /// Every round of `MSG_CAP_SLOTS_MAX` caps, each named by one byte, is
+    /// packed exactly (a cap of `0` and a byte that is not visible ASCII
+    /// refused) and reads back to its entries; longer names and other
+    /// counts are read by `every_named_round_is_read_exactly`, and every
+    /// round of the replay and the fuzz target is also packed back. The
+    /// longest loops are the 8 length bytes, which an unwind bound of 10
+    /// covers.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_named_round_packs_and_reads_back()
+    {
+        let bytes: [u8; syscall_abi::MSG_CAP_SLOTS_MAX] = kani::any();
+        let caps: [u64; syscall_abi::MSG_CAP_SLOTS_MAX] = kani::any();
+        let mut names: [&[u8]; syscall_abi::MSG_CAP_SLOTS_MAX] =
+            [&[]; syscall_abi::MSG_CAP_SLOTS_MAX];
+        for (name, byte) in names.iter_mut().zip(bytes.chunks(1))
+        {
+            *name = byte;
+        }
+        property::named_pack_round_trip_holds(&names, &caps);
+    }
+
+    /// A table of 2 entries takes the window of `MSG_CAP_SLOTS_MAX` caps,
+    /// each named by one byte, as stated: 4 entries reach a full table, a
+    /// repeated name, and a cap handed back. The window is built from its
+    /// entries, without the codec the harnesses above prove, so the longest
+    /// loops are the 4 entries and the 2 held names, which an unwind bound
+    /// of 6 covers.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_named_table_keeps_each_first_cap()
+    {
+        let bytes: [u8; syscall_abi::MSG_CAP_SLOTS_MAX] = kani::any();
+        let caps: [u64; syscall_abi::MSG_CAP_SLOTS_MAX] = kani::any();
+        let mut names: [&[u8]; syscall_abi::MSG_CAP_SLOTS_MAX] =
+            [&[]; syscall_abi::MSG_CAP_SLOTS_MAX];
+        for (name, byte) in names.iter_mut().zip(bytes.chunks(1))
+        {
+            *name = byte;
+        }
+        property::named_table_of_holds(&names, &caps);
     }
 
     /// Every request is judged exactly.
@@ -1198,5 +1739,142 @@ mod tests
             failure(bootstrap_errors::INVALID, &mut || Some(0x1003)),
             ServeFailure::ChildDied(0x1003)
         );
+    }
+
+    /// The round a child receives for `packed`, as `request_round` builds it.
+    fn received_named(packed: &NamedRound) -> BootstrapRound
+    {
+        let mut round = BootstrapRound {
+            caps: [0; MSG_CAP_SLOTS_MAX],
+            cap_count: packed.caps().len(),
+            data: [0; MSG_DATA_WORDS_MAX],
+            data_words: packed.data().len(),
+            done: true,
+        };
+        round.caps[..packed.caps().len()].copy_from_slice(packed.caps());
+        round.data[..packed.data().len()].copy_from_slice(packed.data());
+        round
+    }
+
+    // Defect guarded: a name split at the wrong word or byte, a length read
+    // from the wrong byte, or a cap paired with another's name, so a child
+    // finds a capability under the wrong name.
+    #[test]
+    fn named_rounds_round_trip_at_every_name_length()
+    {
+        let long = [b'x'; NAME_MAX];
+        for len in [1, 7, 8, 9, 15, 16, 17, NAME_MAX]
+        {
+            let name = &long[..len];
+            let names: [&[u8]; 4] = [b"a", name, b"svc.queue", name];
+            let caps = [0x41, 0x42, 0x43, 0x44];
+            for count in 0..=MSG_CAP_SLOTS_MAX
+            {
+                let packed = pack_named(&names[..count], &caps[..count]).unwrap();
+                let total: usize = names[..count].iter().map(|n| n.len()).sum();
+                assert_eq!(packed.data().len(), 1 + total.div_ceil(8));
+                assert_eq!(packed.caps(), &caps[..count]);
+                let window = unpack_named(&received_named(&packed)).unwrap();
+                assert!(
+                    window.entries().eq(names[..count]
+                        .iter()
+                        .copied()
+                        .zip(caps[..count].iter().copied()))
+                );
+                assert_eq!(window.len(), count);
+            }
+        }
+    }
+
+    // Defect guarded: a creator that sends an empty, overlong or
+    // non-printable name, a null cap, or names and caps that do not pair.
+    #[test]
+    fn pack_named_refuses_what_a_child_would_refuse()
+    {
+        let long = [b'x'; NAME_MAX + 1];
+        assert!(pack_named(&[b""], &[1]).is_none());
+        assert!(pack_named(&[&long], &[1]).is_none());
+        assert!(pack_named(&[b"a b"], &[1]).is_none());
+        assert!(pack_named(&[b"a\0"], &[1]).is_none());
+        assert!(pack_named(&[b"a"], &[0]).is_none());
+        assert!(pack_named(&[b"a"], &[1, 2]).is_none());
+        assert!(pack_named(&[b"a".as_slice(); 5], &[1; 5]).is_none());
+        assert!(pack_named(&[&long[..NAME_MAX]], &[1]).is_some());
+    }
+
+    // Defect guarded: a decoder that takes a round whose lengths, word count,
+    // bytes or padding disagree, so a name is read from bytes the creator did
+    // not mean as it, or two encodings of one round both decode.
+    #[test]
+    fn malformed_named_rounds_are_invalid()
+    {
+        let packed = pack_named(&[b"ab", b"cde"], &[0x41, 0x42]).unwrap();
+        let good = received_named(&packed);
+        unpack_named(&good).unwrap();
+        let invalid = |edit: &dyn Fn(&mut BootstrapRound)| {
+            let mut round = received_named(&packed);
+            edit(&mut round);
+            assert!(
+                matches!(unpack_named(&round), Err(bootstrap_errors::INVALID)),
+                "a malformed named round decoded"
+            );
+        };
+        // No length word.
+        invalid(&|r| r.data_words = 0);
+        // A delivered cap with no name, and a name with no cap.
+        invalid(&|r| r.data[0] = 2);
+        invalid(&|r| r.data[0] |= 1 << 16);
+        invalid(&|r| r.data[0] |= 1 << 56);
+        // A name past `NAME_MAX`.
+        invalid(&|r| r.data[0] = (NAME_MAX as u64 + 1) | (3 << 8));
+        // One word too many, and one too few.
+        invalid(&|r| r.data_words = 3);
+        invalid(&|r| r.data_words = 1);
+        // A space, a control byte, and a nonzero padding byte.
+        invalid(&|r| r.data[1] = (r.data[1] & !0xFF) | 0x20);
+        invalid(&|r| r.data[1] = (r.data[1] & !0xFF) | 0x7F);
+        invalid(&|r| r.data[1] |= 1 << 40);
+        // A cap count past the array.
+        invalid(&|r| r.cap_count = MSG_CAP_SLOTS_MAX + 1);
+    }
+
+    #[test]
+    fn a_round_with_no_names_is_one_zero_word()
+    {
+        let packed = pack_named(&[], &[]).unwrap();
+        assert_eq!(packed.data(), &[0]);
+        assert_eq!(packed.caps().len(), 0);
+        assert!(unpack_named(&received_named(&packed)).unwrap().is_empty());
+    }
+
+    // Defect guarded: a table that lets a later round replace a name's cap,
+    // or drops a cap it has no place for instead of handing it back, so a
+    // creator's duplicate or excess leaks a slot or swaps a capability.
+    #[test]
+    fn a_name_table_keeps_the_first_cap_of_a_name_and_hands_back_the_rest()
+    {
+        let mut table = NameTable::<3>::new();
+        let mut released = [0u64; 4];
+        let mut handed = 0;
+        let first = pack_named(&[b"a", b"b"], &[0x41, 0x42]).unwrap();
+        table.push(&unpack_named(&received_named(&first)).unwrap(), |c| {
+            released[handed] = c;
+            handed += 1;
+        });
+        let second = pack_named(&[b"a", b"c", b"d"], &[0x51, 0x53, 0x54]).unwrap();
+        table.push(&unpack_named(&received_named(&second)).unwrap(), |c| {
+            released[handed] = c;
+            handed += 1;
+        });
+        assert_eq!(&released[..handed], &[0x51, 0x54]);
+        assert_eq!(table.len(), 3);
+        assert_eq!(table.get(b"a"), Some(0x41));
+        assert_eq!(table.get(b"b"), Some(0x42));
+        assert_eq!(table.get(b"c"), Some(0x53));
+        assert_eq!(table.get(b"d"), None);
+        assert_eq!(table.get(b"ab"), None);
+        assert!(table.caps().eq([0x41, 0x42, 0x53]));
+        table.clear();
+        assert!(table.is_empty() && table.get(b"a").is_none());
     }
 }

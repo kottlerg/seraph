@@ -39,7 +39,8 @@ and reads no key; the bundle's entries are chosen by a list per harness in confi
 pack checks, once it has composed the ESP, that each object on it equals its installed file, and the
 pack then checks the same of the image it wrote, its ESP against the installed files (§ The ESP);
 the bootloader refuses an entry without the boot-module role, or, under `/system/config/` (a
-platform table excepted), without the configuration role, and a bundle without the boot-time policy
+platform table excepted), without the configuration role (the boot-time policy and the bundle's
+index: with neither configuration nor boot-configuration), and a bundle without the boot-time policy
 `/system/config/boot/policy.conf` ([signing.md](signing.md) § Configuration); the default bundle is
 the bootstrap closure, the consoles' drivers and the platform description tables loaded from the
 root filesystem (§ The Bootstrap Closure); the bundle is used during bootstrap alone, apart from the
@@ -98,7 +99,8 @@ object on the ESP is signed and public, and the trust stores the bootloader veri
 built into it or kept in firmware storage ([signing.md](signing.md) § Trust Store). The build
 composes the ESP this way, and so does any later recomposition on a running system. The list names
 only objects that carry the boot-module role, or, under `/system/config/` (a platform table
-excepted), the configuration role; the bootloader refuses an entry without it, so writing the list
+excepted), the configuration role (the boot-time policy: the configuration or the boot-configuration
+role); the bootloader refuses an entry without it, so writing the list
 cannot make an object bootable that its signer did not permit.
 
 An ESP whose objects all equal their installed files verifies as those files do. Composition checks

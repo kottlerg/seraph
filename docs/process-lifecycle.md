@@ -341,7 +341,9 @@ at creation time. Examples:
   creator via `shared/process-layout` (`main_tls_vaddr` is zero when the
   binary has no `PT_TLS`).
 - `ProcessInfo.creator_endpoint_cap` — badged SEND back to the parent's
-  bootstrap endpoint, distinct per child.
+  bootstrap endpoint, distinct per child, from the create's cap[1] or a
+  `CONFIGURE_CREATOR` before the start; `creator_rounds` names the rounds
+  protocol the parent serves on it.
 - `ProcessInfo.memmgr_endpoint_cap` — badged SEND on memmgr's endpoint,
   identifying this process; minted by `REGISTER_PROCESS` per child.
 - `ProcessInfo.procmgr_endpoint_cap` — badged SEND on procmgr's

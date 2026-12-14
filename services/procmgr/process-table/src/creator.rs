@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/procmgr/process-table/src/creator.rs
+
+//! The checks of a `CONFIGURE_CREATOR` request
+//! (`services/procmgr/docs/ipc-interface.md` § Label 37), which installs a
+//! creator endpoint on a created, not yet started child whose create carried
+//! none. A child takes its creator endpoint from the create's cap[1] or from
+//! this request, never both, so the handler refuses a child that holds one.
+
+use ipc::procmgr_errors;
+use process_abi::{CREATOR_ROUNDS_NAMED, CREATOR_ROUNDS_OWN};
+
+/// What the request carries: `cap` its cap[0] (0 when absent), `send`
+/// whether that cap is an endpoint capability with the `SEND` right, and
+/// `protocol` its `data[0]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CreatorRequest
+{
+    /// cap[0]; 0 when the request carries no cap.
+    pub cap: u64,
+    /// Whether cap[0] is an endpoint capability holding `SEND`.
+    pub send: bool,
+    /// data[0]: the rounds protocol the creator serves.
+    pub protocol: u64,
+}
+
+/// The child the request names, when one does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CreatorTarget
+{
+    /// Whether `START_PROCESS` started it.
+    pub started: bool,
+    /// Whether its `ProcessInfo` already names a creator endpoint, from its
+    /// create or an earlier `CONFIGURE_CREATOR`.
+    pub has_creator: bool,
+}
+
+/// The value `ProcessInfo.creator_rounds` takes for a well-formed request.
+///
+/// # Errors
+/// `INVALID_ARGUMENT` when the request carries no cap, a cap that is not an
+/// endpoint SEND, or a protocol other than `CREATOR_ROUNDS_OWN` and
+/// `CREATOR_ROUNDS_NAMED`.
+pub fn check_request(request: CreatorRequest) -> Result<u32, u64>
+{
+    if request.cap == 0 || !request.send
+    {
+        return Err(procmgr_errors::INVALID_ARGUMENT);
+    }
+    match u32::try_from(request.protocol)
+    {
+        Ok(rounds @ (CREATOR_ROUNDS_OWN | CREATOR_ROUNDS_NAMED)) => Ok(rounds),
+        _ => Err(procmgr_errors::INVALID_ARGUMENT),
+    }
+}
+
+/// Whether the endpoint may be installed on `target`.
+///
+/// # Errors
+/// `INVALID_BADGE` when no child is named, `ALREADY_STARTED` once it
+/// runs, and `INVALID_ARGUMENT` when it holds a creator endpoint.
+pub fn check_target(target: Option<CreatorTarget>) -> Result<(), u64>
+{
+    let target = target.ok_or(procmgr_errors::INVALID_BADGE)?;
+    if target.started
+    {
+        return Err(procmgr_errors::ALREADY_STARTED);
+    }
+    if target.has_creator
+    {
+        return Err(procmgr_errors::INVALID_ARGUMENT);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    const GOOD: CreatorRequest = CreatorRequest {
+        cap: 9,
+        send: true,
+        protocol: CREATOR_ROUNDS_NAMED as u64,
+    };
+
+    const FRESH: CreatorTarget = CreatorTarget {
+        started: false,
+        has_creator: false,
+    };
+
+    // Defect guarded: a creator endpoint installed from a missing cap, from a
+    // cap a child cannot send its bootstrap request on, or under a protocol
+    // its runtime does not know, so it asks on nothing or reads rounds it
+    // cannot decode.
+    #[test]
+    fn a_request_needs_an_endpoint_send_and_a_known_protocol()
+    {
+        assert_eq!(check_request(GOOD), Ok(CREATOR_ROUNDS_NAMED));
+        assert_eq!(
+            check_request(CreatorRequest {
+                protocol: u64::from(CREATOR_ROUNDS_OWN),
+                ..GOOD
+            }),
+            Ok(CREATOR_ROUNDS_OWN)
+        );
+        for bad in [
+            CreatorRequest { cap: 0, ..GOOD },
+            CreatorRequest {
+                send: false,
+                ..GOOD
+            },
+            CreatorRequest {
+                protocol: 2,
+                ..GOOD
+            },
+            CreatorRequest {
+                protocol: u64::from(CREATOR_ROUNDS_NAMED) | (1 << 32),
+                ..GOOD
+            },
+        ]
+        {
+            assert_eq!(
+                check_request(bad),
+                Err(procmgr_errors::INVALID_ARGUMENT),
+                "{bad:?}"
+            );
+        }
+    }
+
+    // Defect guarded: an endpoint installed on a process the handle does not
+    // name, on a running child whose runtime has read its `ProcessInfo`, or
+    // over the creator endpoint its create carried, so the child holds two.
+    #[test]
+    fn a_target_is_a_named_unstarted_child_without_a_creator()
+    {
+        assert_eq!(check_target(Some(FRESH)), Ok(()));
+        assert_eq!(check_target(None), Err(procmgr_errors::INVALID_BADGE));
+        assert_eq!(
+            check_target(Some(CreatorTarget {
+                started: true,
+                ..FRESH
+            })),
+            Err(procmgr_errors::ALREADY_STARTED)
+        );
+        assert_eq!(
+            check_target(Some(CreatorTarget {
+                has_creator: true,
+                ..FRESH
+            })),
+            Err(procmgr_errors::INVALID_ARGUMENT)
+        );
+    }
+}

@@ -27,7 +27,7 @@ pub mod slots;
 pub mod tables;
 
 pub use slots::{Slots, Storage};
-pub use tables::{Interface, Limits, Refused, Session, Tables};
+pub use tables::{Interface, Limits, Refused, Round, Session, Tables};
 
 /// The bit every session key carries. procmgr draws process badges within
 /// the identity field (`ipc::badge::IDENTITY_MASK`), so no job key, a process
@@ -59,6 +59,28 @@ impl Key
             Self::Session(key)
         }
     }
+}
+
+/// The bit every bootstrap identity carries, the top bit of a badge's
+/// 48-bit identity field (`ipc::badge::IDENTITY_MASK`), so no identity is 0
+/// and no badge minted with one is the 0 an un-badged cap delivers, which
+/// the kernel refuses to derive.
+pub const BOOTSTRAP_IDENTITY_BIT: u64 = 1u64 << 47;
+
+/// The bits of the key's generation a bootstrap identity keeps, below
+/// [`BOOTSTRAP_IDENTITY_BIT`].
+const BOOTSTRAP_GENERATION_MASK: u64 = 0x7FFF;
+
+/// The identity of the badge on a session's per-session SEND on sessiond's
+/// bootstrap endpoint: [`BOOTSTRAP_IDENTITY_BIT`], the low 15 bits of the
+/// key's generation, and its slot in the low 32 bits, so
+/// [`Tables::session_of_identity`] finds the session from its slot, and a
+/// SEND of the slot's earlier session names it only when the two
+/// generations agree in those bits.
+#[must_use]
+pub const fn bootstrap_identity(key: u64) -> u64
+{
+    BOOTSTRAP_IDENTITY_BIT | (((key >> 32) & BOOTSTRAP_GENERATION_MASK) << 32) | (key & 0xFFFF_FFFF)
 }
 
 /// The slot of a key: the low 32 bits.
@@ -239,6 +261,31 @@ mod tests
         }
         assert_eq!(page.count(), 0);
         assert_eq!(page.next_cursor(), 4);
+    }
+
+    // Defect caught: a session in slot 0 whose generation has zero low bits
+    // getting identity 0, so the per-session SEND would carry badge 0 (the
+    // client kind is 0 and it has no right), which the kernel refuses to
+    // derive, and its open would fail.
+    #[test]
+    fn a_bootstrap_identity_is_never_zero_and_keeps_slot_and_generation()
+    {
+        for generation in [0u64, 0x8000, 0x1_0000, 0x7FFF_0000]
+        {
+            let key = SESSION_KEY_BIT | (generation << 32);
+            let identity = bootstrap_identity(key);
+            assert_ne!(identity, 0);
+            assert_eq!(
+                identity & !((1u64 << 48) - 1),
+                0,
+                "within the identity field"
+            );
+            assert_eq!(slot_of_key(identity), 0);
+        }
+        let key = SESSION_KEY_BIT | (0x1234u64 << 32) | 9;
+        let identity = bootstrap_identity(key);
+        assert_eq!(slot_of_key(identity), 9);
+        assert_ne!(identity, bootstrap_identity(key + (1u64 << 32)));
     }
 
     #[test]

@@ -816,7 +816,12 @@ leaves the leader answering. The leader's exit gives status 0 on the relay and i
 while a `REGISTER_INTERFACE` under `sessiond_labels::HOLD_NONCE` is held (the services-layer recipe
 gives sessiond `argv[2]` `hold`, under which such a registration waits until svctest posts the end
 queue it carries), and 20 sessions (`MANY_SESSIONS`, more than the 16 a fixed table held) run at
-once, each ending on its leader's exit.
+once, each ending on its leader's exit. A leader's `caps` finds by name the Notification and the
+`EventQueue` the services-layer sessiond serves every leader in its named rounds
+(`HOLD_NOTIFICATION_NAME`, `HOLD_QUEUE_NAME`) and reports its creator endpoint gone. A leader of an
+interface registered under `sessiond_labels::SILENT_NONCE`, which takes no named rounds, echoes
+while another session runs and ends beside it, and its relay gives `EXIT_KILLED` no sooner than
+`LEADER_ROUND_DEADLINE_MS` after its open, its key `NO_CANDIDATE` after.
 
 ---
 

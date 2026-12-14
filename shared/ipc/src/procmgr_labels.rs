@@ -1479,10 +1479,10 @@ mod proofs
     /// Every reply of up to 20 data words, one past a whole reply, is
     /// decoded as a `READ_VERIFIED` reply exactly and round-trips: each
     /// length short of a whole reply is refused, and a whole one or longer
-    /// read from its first 19 words. The longest loop is the walk of the
-    /// digest's and the pin's 8 words, so an unwind bound of 10 covers it.
+    /// read from its first 19 words. The longest loop is the round trip's
+    /// walk of those 19 words, so an unwind bound of 20 covers it.
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(20)]
     fn every_read_verified_reply_is_decoded_exactly()
     {
         let words: [u64; 20] = kani::any();

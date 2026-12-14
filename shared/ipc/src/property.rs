@@ -3217,18 +3217,29 @@ pub(crate) fn read_verified_reply_holds(words: &[u64])
         return;
     };
     let at = |i: usize| words.get(i).copied().unwrap_or(0);
-    let byte_at = |first: usize, i: usize| byte(at(first.saturating_add(i / WORD)), i % WORD);
+    // A 64-byte field is walked as its 8 words of 8 bytes each, so no loop
+    // runs past the harness's unwind bound.
+    let field_is = |held: &[u8; 64], first: usize| {
+        (0..64 / WORD).all(|w| {
+            (0..WORD).all(|b| {
+                held.get(w.saturating_mul(WORD).saturating_add(b)).copied()
+                    == Some(byte(at(first.saturating_add(w)), b))
+            })
+        })
+    };
     assert!(
         reply.body_len == at(0)
             && reply.region == at(1)
             && reply.pages == at(2)
-            && (0..64).all(|i| reply.digest.get(i).copied() == Some(byte_at(3, i)))
-            && (0..64).all(|i| reply.pin.get(i).copied() == Some(byte_at(11, i))),
+            && field_is(&reply.digest, 3)
+            && field_is(&reply.pin, 11),
         "a READ_VERIFIED reply's words were misread"
     );
-    assert_eq!(
-        reply.words().get(..),
-        words.get(..READ_VERIFIED_REPLY_WORDS),
+    // Word by word, so no loop runs past the harness's unwind bound, as a
+    // slice comparison's walk of the reply's bytes would.
+    let encoded = reply.words();
+    assert!(
+        (0..READ_VERIFIED_REPLY_WORDS).all(|i| encoded.get(i) == words.get(i)),
         "a READ_VERIFIED reply does not round-trip"
     );
 }

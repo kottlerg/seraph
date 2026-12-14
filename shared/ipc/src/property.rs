@@ -299,9 +299,7 @@ fn messages_hold(words: &[u64], shape: u64)
     // The decoders of the syscall wrappers: a creator's bootstrap round and
     // a child's request, a round's positional slots, devmgr's call replies,
     // and procmgr's MAKE_RESIDENT and MAKE_PRIVATE replies.
-    round_holds(&msg);
-    named_round_holds(&msg);
-    named_names_hold(at(META_WORDS), shape, caps);
+    bootstrap_rounds_hold(&msg, at(META_WORDS), shape, caps);
     request_refusal_holds(&msg, u64::from(byte(shape, 3)));
     spread_holds(caps, at(META_WORDS));
     devmgr_replies_hold(&msg);
@@ -3676,12 +3674,15 @@ pub(crate) fn named_read_holds(reply: &IpcMessage)
     }
 }
 
-/// [`named_pack_round_trip_holds`] on the `caps` of a message, each named
-/// by a slot of 2 bytes of `word` cut to the length from 0 to 2 that
-/// `shape`'s top byte gives it, or by the whole word for a length of 3, so
-/// an empty name, which the pack refuses, is reached too.
-fn named_names_hold(word: u64, shape: u64, caps: &[u64])
+/// A creator's rounds: [`round_holds`] and [`named_round_holds`] on `msg`,
+/// and [`named_pack_round_trip_holds`] on its `caps`, each named by a slot
+/// of 2 bytes of `word` cut to the length from 0 to 2 that `shape`'s top
+/// byte gives it, or by the whole word for a length of 3, so an empty name,
+/// which the pack refuses, is reached too.
+fn bootstrap_rounds_hold(msg: &IpcMessage, word: u64, shape: u64, caps: &[u64])
 {
+    round_holds(msg);
+    named_round_holds(msg);
     let bytes = word.to_le_bytes();
     let mut names: [&[u8]; MSG_CAP_SLOTS_MAX] = [&[]; MSG_CAP_SLOTS_MAX];
     let mut lengths = byte(shape, 7);

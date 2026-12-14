@@ -284,30 +284,29 @@ service executes as built, since procmgr verified it.
 - The fatal services do not yet meet the four rules everywhere. Requests are decoded by each
   dispatcher, under no shared property, until the request gate's conversions
   ([#1911](https://github.com/kottlerg/seraph/issues/1911) to
-  [#1915](https://github.com/kottlerg/seraph/issues/1915));
-  devmgr's PCI scan, message-capability and acpid request decoders
-  ([#1920](https://github.com/kottlerg/seraph/issues/1920)) and procmgr's create-blob and
-  memory-max decoders ([#1921](https://github.com/kottlerg/seraph/issues/1921)) carry no property,
-  fuzz target or proof. Every call of a fatal service to a less-trusted server, and every
-  per-client resource, that the Mitigations above do not name is a gap until the inventory of
-  [#1922](https://github.com/kottlerg/seraph/issues/1922) lists it with its bound; procmgr's
-  `CREATE_FROM_FILE` and `READ_VERIFIED` requests count among the requests waiting on servers
-  their senders chose but are bounded neither per sender nor in all, so four of them whose file
+  [#1915](https://github.com/kottlerg/seraph/issues/1915)); devmgr's PCI scan, message-capability
+  and acpid request decoders ([#1920](https://github.com/kottlerg/seraph/issues/1920)) and procmgr's
+  create-blob and memory-max decoders ([#1921](https://github.com/kottlerg/seraph/issues/1921))
+  carry no property, fuzz target or proof. Every call of a fatal service to a less-trusted server,
+  and every per-client resource, that the Mitigations above do not name is a gap until the inventory
+  of [#1922](https://github.com/kottlerg/seraph/issues/1922) lists it with its bound; procmgr's
+  `CREATE_FROM_FILE` and `READ_VERIFIED` requests count among the requests waiting on servers their
+  senders chose but are bounded neither per sender nor in all, so four of them whose file
   capabilities name a server that does not answer hold every request worker for up to
-  `FILE_CAP_CALL_TIMEOUT_MS` a call; no reply from a
-  less-trusted server is yet decoded whole under rule 1. The calls known to wait unbounded and to
-  decode their replies in place are vfsd's to the block driver (`services/vfsd/src/partition.rs`,
-  and `BLK_RETIRE_PARTITION` and `REGISTER_PARTITION` in `services/vfsd/src/main.rs`), devmgr's
-  to the IOMMU driver (`call_on` in `services/devmgr/src/iommu.rs`) and its listing of the
-  drivers directory (`list_dir` in `services/devmgr/src/decls.rs`), procmgr's park call to the
-  crash service (`services/procmgr/src/crash.rs`), svcmgr's `SHUTDOWN` to the shutdown actuator
-  (`services/svcmgr/src/main.rs`), and every path walk of devmgr and vfsd into a filesystem
-  driver through `walk` in `shared/ns-client/src/lib.rs`, which checks the reply's label and
-  takes its first capability in place and leaves its capability count unchecked. vfsd's
-  `walk_root_mount_path` (`services/vfsd/src/main.rs`) bounds each lookup
-  (`FALLTHROUGH_TIMEOUT_MS`) but walks with no `PathWalk`: it checks the reply's label, reads its
-  kind word and takes its first capability in place, leaves its capability count unchecked, and
-  deletes no capability of a refused reply.
+  `FILE_CAP_CALL_TIMEOUT_MS` a call ([#2375](https://github.com/kottlerg/seraph/issues/2375)); no
+  reply from a less-trusted server is yet decoded whole under rule 1. The calls known to wait
+  unbounded and to decode their replies in place are vfsd's to the block driver
+  (`services/vfsd/src/partition.rs`, and `BLK_RETIRE_PARTITION` and `REGISTER_PARTITION` in
+  `services/vfsd/src/main.rs`), devmgr's to the IOMMU driver (`call_on` in
+  `services/devmgr/src/iommu.rs`) and its listing of the drivers directory (`list_dir` in
+  `services/devmgr/src/decls.rs`), procmgr's park call to the crash service
+  (`services/procmgr/src/crash.rs`), svcmgr's `SHUTDOWN` to the shutdown actuator
+  (`services/svcmgr/src/main.rs`), and every path walk of devmgr and vfsd into a filesystem driver
+  through `walk` in `shared/ns-client/src/lib.rs`, which checks the reply's label and takes its
+  first capability in place and leaves its capability count unchecked. vfsd's `walk_root_mount_path`
+  (`services/vfsd/src/main.rs`) bounds each lookup (`FALLTHROUGH_TIMEOUT_MS`) but walks with no
+  `PathWalk`: it checks the reply's label, reads its kind word and takes its first capability in
+  place, leaves its capability count unchecked, and deletes no capability of a refused reply.
 
 ---
 

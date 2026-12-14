@@ -92,7 +92,8 @@ services/svctest/
         │                      # spawn priority; heap lock under cross-class contention
         ├── procmgr.rs         # `Command` spawn, cwd, errors; refusals; DMA hold;
         │                      # large-module create; death queues; logd death
-        │                      # forward; init reap
+        │                      # forward; init reap; the release fixtures refused
+        │                      # by both creates (`procmgr_release_refusals`)
         ├── process_faults.rs  # Stack-guard and RELRO-seal faults
         ├── process_tree.rs    # procmgr's process tree: subtree destroy, re-parenting,
         │                      #   destroy after an end, containment, child list and
@@ -895,7 +896,11 @@ unmatched token falls through to the normal run.
 
 Phases spawn these fixtures from `/system/tests/fixtures/programs/`
 ([services/fixtures/README.md](../fixtures/README.md)): `spawn-target` (procmgr, pipes and the other
-spawning phases: whatever its arguments it prints `spawn-target ran` and exits 0), `stdiotest`
+spawning phases: whatever its arguments it prints `spawn-target ran` and exits 0), the release
+fixtures `release-absent`, `release-malformed`, `release-newer` and `release-older` (copies of
+`spawn-target` whose release note the build breaks, `svctest_fixtures::RELEASE_FIXTURES`, which
+the `procmgr_release_refusals` phase creates from a file and from a grant and procmgr must refuse
+with `RELEASE_NOT_SERVED`), `stdiotest`
 (pipes, procmgr), `program-modes`
 ([services/fixtures/program-modes/README.md](../fixtures/program-modes/README.md)), one image run
 in a mode per phase: `narrow` (procmgr: it tries to start `/system/tests/fixtures/service-modes` and

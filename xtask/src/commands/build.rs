@@ -1291,10 +1291,42 @@ fn install_spec(ctx: &BuildContext, args: &BuildArgs, spec: &Spec, cargo_out: &P
         }
         install(ctx, args.arch, spec, cargo_out, &dst)?;
         step(&format!("{}: {}", spec.name, dst.display()));
+        if spec.name == svctest_fixtures::RELEASE_FIXTURE_SOURCE
+        {
+            install_release_fixtures(ctx, args.arch, &dst)?;
+        }
     }
     if spec.name == "ktest"
     {
         sysroot::record_ktest_selection(&ctx.sysroot, ktest_selection(args))?;
+    }
+    Ok(())
+}
+
+/// Install the release fixtures (`svctest_fixtures::RELEASE_FIXTURES`), each
+/// derived from the stripped binary installed at `source` with its release
+/// note broken as listed and no other byte changed
+/// ([`crate::release_note::derive`]). The pack signs them in the program role
+/// by their path, as every fixture under `programs/`.
+///
+/// # Errors
+///
+/// `source` cannot be read, a fixture cannot be derived, or a fixture cannot
+/// be written.
+fn install_release_fixtures(ctx: &BuildContext, arch: Arch, source: &Path) -> Result<()>
+{
+    let bytes = fs::read(source).with_context(|| format!("reading {}", source.display()))?;
+    for fixture in svctest_fixtures::RELEASE_FIXTURES
+    {
+        let dst = ctx.sysroot.join(fixture.path.trim_start_matches('/'));
+        let derived = crate::release_note::derive(&bytes, arch, fixture.defect)
+            .with_context(|| format!("deriving {} from {}", fixture.path, source.display()))?;
+        fs::write(&dst, derived).with_context(|| format!("writing {}", dst.display()))?;
+        step(&format!(
+            "{:?} release fixture: {}",
+            fixture.defect,
+            dst.display()
+        ));
     }
     Ok(())
 }

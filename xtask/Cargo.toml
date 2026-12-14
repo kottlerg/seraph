@@ -68,6 +68,11 @@ init-log-levels = { path = "../services/init/log-levels" }
 # svctest's fixture sets: `mkdisk --svctest` stages a set and writes its record
 # into the staged svctest recipe with the crate svctest checks the image with.
 svctest-fixtures = { path = "../services/svctest/fixtures" }
+# The release note every binary declares and the decoder procmgr refuses a
+# create with (`elf::check_release`): the build derives the release fixtures
+# with them, and every pack's image check holds each binary to its release.
+elf = { path = "../shared/elf" }
+process-abi = { path = "../abi/process-abi" }
 # procmgr's verified-read bound (`procmgr_labels::READ_VERIFIED_MAX`), which
 # the pack holds each signed directory index to; and, for the qemu tests, the
 # `test-fault` fixture's role BAR lengths, which they check the test launch's

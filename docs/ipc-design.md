@@ -396,11 +396,9 @@ fault again.
 
 ## Interface Versions
 
-Implementation status: the release note and procmgr's check of it at create are design intent;
-not yet implemented ([#2319](https://github.com/kottlerg/seraph/issues/2319)). Until its server
-serves its requests through the request gate (§ Request Contract), a protocol keeps its version
-constant and its check, as [shared/ipc/README.md](../shared/ipc/README.md) § Wire Stability lists
-them.
+Until its server serves its requests through the request gate (§ Request Contract), a protocol
+keeps its version constant and its check, as [shared/ipc/README.md](../shared/ipc/README.md)
+§ Wire Stability lists them.
 
 The rules are [conventions.md](conventions.md) § ABI / wire-protocol versions: a released label
 keeps its request shape, reply shape and meaning, and from v1.0.0 a change adds a label and retires

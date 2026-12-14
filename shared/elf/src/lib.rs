@@ -23,6 +23,8 @@
 
 use core::mem::size_of;
 
+use process_abi::Release;
+
 #[cfg(any(test, kani, fuzzing))]
 pub mod property;
 
@@ -843,6 +845,114 @@ fn stack_pages_of(desc: &[u8]) -> Option<u32>
         return None;
     }
     Fields(desc).u32()
+}
+
+/// Why a binary's release note does not admit it to a create
+/// ([`check_release`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseRefusal
+{
+    /// The binary has no note of type `process_abi::NT_SERAPH_RELEASE` and
+    /// owner `seraph` in a `.note.seraph.release` section.
+    NoNote,
+    /// The note's descriptor does not decode ([`release_of`]).
+    Malformed,
+    /// The note declares this release, newer than the newest served.
+    Newer(Release),
+    /// The note declares this release, older than the oldest served.
+    Older(Release),
+}
+
+impl core::fmt::Display for ReleaseRefusal
+{
+    /// The cause, with the declared release when the note has one.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+    {
+        match self
+        {
+            Self::NoNote => f.write_str("no release note"),
+            Self::Malformed => f.write_str("a release note that does not decode"),
+            Self::Newer(release) => write!(f, "release {release}, newer than served"),
+            Self::Older(release) => write!(f, "release {release}, older than served"),
+        }
+    }
+}
+
+/// The release the `.note.seraph.release` note of a fully-mapped ELF image
+/// declares, when the image serves it: from `process_abi::MIN_SERVED_RELEASE`
+/// to `process_abi::RELEASE`, the release of the build that runs this check
+/// (docs/conventions.md § ABI / wire-protocol versions).
+///
+/// Locates the note's first record with [`find_note`], decodes its
+/// descriptor with [`release_of`], and judges the release with [`served`].
+/// `ehdr` must come from a successful [`validate`] or
+/// [`validate_executable`] on `data`. Reads byte-wise and does not
+/// allocate.
+///
+/// # Errors
+/// [`ReleaseRefusal::NoNote`] when the image has no such note (no section
+/// headers, no such section, no such record, or one that lies outside
+/// `data`), [`ReleaseRefusal::Malformed`] when its descriptor does not
+/// decode, and [`ReleaseRefusal::Newer`] or [`ReleaseRefusal::Older`] when
+/// the release lies outside the served ones.
+pub fn check_release(ehdr: &Elf64Ehdr, data: &[u8]) -> Result<Release, ReleaseRefusal>
+{
+    let desc = find_note(
+        ehdr,
+        data,
+        process_abi::SERAPH_RELEASE_NOTE_SECTION,
+        process_abi::SERAPH_NOTE_OWNER,
+        process_abi::NT_SERAPH_RELEASE,
+    )
+    .ok_or(ReleaseRefusal::NoNote)?;
+    let release = release_of(desc).ok_or(ReleaseRefusal::Malformed)?;
+    served(
+        release,
+        process_abi::MIN_SERVED_RELEASE,
+        process_abi::RELEASE,
+    )
+}
+
+/// The release a release note's descriptor declares: `major`, `minor` and
+/// `patch`, each a little-endian `u32`, in exactly
+/// `process_abi::RELEASE_NOTE_DESC_BYTES` bytes. `None` for a descriptor of
+/// any other length.
+#[must_use]
+pub fn release_of(desc: &[u8]) -> Option<Release>
+{
+    let desc: &[u8; process_abi::RELEASE_NOTE_DESC_BYTES] = desc.try_into().ok()?;
+    let mut fields = Fields(desc);
+    Some(Release {
+        major: fields.u32()?,
+        minor: fields.u32()?,
+        patch: fields.u32()?,
+    })
+}
+
+/// `release` when it lies from `oldest` to `newest` in release order
+/// (`process_abi::Release::precedes`), both included.
+///
+/// # Errors
+/// [`ReleaseRefusal::Newer`] when `release` comes after `newest`, and
+/// [`ReleaseRefusal::Older`] when it comes before `oldest`.
+pub const fn served(
+    release: Release,
+    oldest: Release,
+    newest: Release,
+) -> Result<Release, ReleaseRefusal>
+{
+    if newest.precedes(release)
+    {
+        Err(ReleaseRefusal::Newer(release))
+    }
+    else if release.precedes(oldest)
+    {
+        Err(ReleaseRefusal::Older(release))
+    }
+    else
+    {
+        Ok(release)
+    }
 }
 
 /// Upper bound on the section name string table size accepted by the
@@ -2308,11 +2418,12 @@ mod tests
     // ── Note locator ────────────────────────────────────────────────────────
 
     /// Section name string table of a note-carrying image: the null name,
-    /// then the two Seraph note sections.
-    const NOTE_STRTAB: &[u8] = b"\0.note.seraph.stack\0.note.seraph.driver\0";
-    /// Offsets of the two names in [`NOTE_STRTAB`].
+    /// then the three Seraph note sections.
+    const NOTE_STRTAB: &[u8] = b"\0.note.seraph.stack\0.note.seraph.driver\0.note.seraph.release\0";
+    /// Offsets of the three names in [`NOTE_STRTAB`].
     const STACK_NAME: u32 = 1;
     const DRIVER_NAME: u32 = 20;
+    const RELEASE_NAME: u32 = 40;
     /// File layout past the canonical image: the string table, then the note
     /// section, then the section header table (null, strtab, notes).
     const STRTAB_OFF: usize = FILE_SIZE;
@@ -2592,6 +2703,152 @@ mod tests
         );
         let (ehdr, _) = valid_executable(&img);
         assert_eq!(parse_stack_note(&ehdr, &img), None);
+    }
+
+    /// A release note's descriptor declaring `release`.
+    fn release_desc(release: Release) -> Vec<u8>
+    {
+        [release.major, release.minor, release.patch]
+            .iter()
+            .flat_map(|c| c.to_le_bytes())
+            .collect()
+    }
+
+    /// The canonical image with one release-note record of type `ntype`
+    /// whose descriptor is `desc`.
+    fn image_with_release(ntype: u32, desc: &[u8]) -> Vec<u8>
+    {
+        image_with_notes(RELEASE_NAME, &note_record(b"seraph", ntype, desc))
+    }
+
+    fn release_check(img: &[u8]) -> Result<Release, ReleaseRefusal>
+    {
+        let (ehdr, _) = valid_executable(img);
+        check_release(&ehdr, img)
+    }
+
+    /// The release after `release` by one patch.
+    fn next_patch(release: Release) -> Release
+    {
+        Release {
+            patch: release.patch + 1,
+            ..release
+        }
+    }
+
+    // Defect caught: a binary of the image's own release refused, so no
+    // process can be created.
+    #[test]
+    fn the_image_release_is_served()
+    {
+        let desc = release_desc(process_abi::RELEASE);
+        let img = image_with_release(process_abi::NT_SERAPH_RELEASE, &desc);
+        assert_eq!(release_check(&img), Ok(process_abi::RELEASE));
+    }
+
+    // Defect caught: a binary that declares no release created, as one of
+    // the image's.
+    #[test]
+    fn a_binary_without_a_release_note_is_refused()
+    {
+        let img = build_image(ET_EXEC, &std_dynamic());
+        assert_eq!(release_check(&img), Err(ReleaseRefusal::NoNote));
+        // A stack note alone, and a record of another type in the release
+        // note's section, declare no release.
+        let desc = release_desc(process_abi::RELEASE);
+        let stack = image_with_notes(
+            STACK_NAME,
+            &note_record(b"seraph", process_abi::NT_SERAPH_RELEASE, &desc),
+        );
+        assert_eq!(release_check(&stack), Err(ReleaseRefusal::NoNote));
+        let other = image_with_release(process_abi::NT_SERAPH_STACK, &desc);
+        assert_eq!(release_check(&other), Err(ReleaseRefusal::NoNote));
+        let owner = image_with_notes(
+            RELEASE_NAME,
+            &note_record(b"other", process_abi::NT_SERAPH_RELEASE, &desc),
+        );
+        assert_eq!(release_check(&owner), Err(ReleaseRefusal::NoNote));
+    }
+
+    // Defect caught: a descriptor of another size read as a release, its
+    // first twelve bytes or its zero-padded prefix.
+    #[test]
+    fn a_release_note_of_another_descriptor_size_is_malformed()
+    {
+        let mut desc = release_desc(process_abi::RELEASE);
+        for len in [0, 4, 8, 11]
+        {
+            let img = image_with_release(process_abi::NT_SERAPH_RELEASE, &desc[..len]);
+            assert_eq!(release_check(&img), Err(ReleaseRefusal::Malformed), "{len}");
+        }
+        desc.extend_from_slice(&[0; 4]);
+        let img = image_with_release(process_abi::NT_SERAPH_RELEASE, &desc);
+        assert_eq!(release_check(&img), Err(ReleaseRefusal::Malformed));
+    }
+
+    // Defect caught: a binary of a release newer than the image's, or older
+    // than the oldest it serves, created.
+    #[test]
+    fn a_release_outside_the_served_ones_is_refused()
+    {
+        let newer = next_patch(process_abi::RELEASE);
+        let img = image_with_release(process_abi::NT_SERAPH_RELEASE, &release_desc(newer));
+        assert_eq!(release_check(&img), Err(ReleaseRefusal::Newer(newer)));
+        let older = Release {
+            major: 0,
+            minor: 0,
+            patch: 0,
+        };
+        let img = image_with_release(process_abi::NT_SERAPH_RELEASE, &release_desc(older));
+        assert_eq!(release_check(&img), Err(ReleaseRefusal::Older(older)));
+    }
+
+    // Defect caught: a range judged by one component alone, or with an end
+    // excluded, so a release the image serves is refused or one it does not
+    // is served.
+    #[test]
+    fn a_release_is_served_from_the_oldest_to_the_newest_inclusive()
+    {
+        let r = |major, minor, patch| Release {
+            major,
+            minor,
+            patch,
+        };
+        let (oldest, newest) = (r(1, 2, 3), r(1, 4, 0));
+        for ok in [oldest, newest, r(1, 2, 4), r(1, 3, 0), r(1, 3, u32::MAX)]
+        {
+            assert_eq!(served(ok, oldest, newest), Ok(ok), "{ok:?}");
+        }
+        for newer in [r(1, 4, 1), r(1, 5, 0), r(2, 0, 0), r(u32::MAX, 0, 0)]
+        {
+            assert_eq!(
+                served(newer, oldest, newest),
+                Err(ReleaseRefusal::Newer(newer))
+            );
+        }
+        for older in [r(1, 2, 2), r(1, 1, u32::MAX), r(0, u32::MAX, u32::MAX)]
+        {
+            assert_eq!(
+                served(older, oldest, newest),
+                Err(ReleaseRefusal::Older(older))
+            );
+        }
+    }
+
+    // Defect caught: a descriptor read in another order or byte order than
+    // the note's.
+    #[test]
+    fn a_release_descriptor_reads_major_minor_patch_little_endian()
+    {
+        let desc = [1, 0, 0, 0, 2, 1, 0, 0, 3, 0, 1, 0];
+        assert_eq!(
+            release_of(&desc),
+            Some(Release {
+                major: 1,
+                minor: 0x102,
+                patch: 0x1_0003,
+            })
+        );
     }
 
     /// The checked-in inputs of the fuzz target `elf` of the `kinds` given
@@ -3033,6 +3290,37 @@ mod proofs
         let len: usize = kani::any();
         kani::assume(len <= desc.len());
         property::stack_pages_holds(&desc[..len]);
+    }
+
+    /// The descriptor check of `check_release`, `release_of`, reads the
+    /// release of a descriptor of `process_abi::RELEASE_NOTE_DESC_BYTES` and
+    /// nothing of a descriptor of any other length up to four bytes past it.
+    /// No loop.
+    #[kani::proof]
+    fn every_release_descriptor_is_read_by_its_length()
+    {
+        let desc: [u8; process_abi::RELEASE_NOTE_DESC_BYTES + 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= desc.len());
+        property::release_of_holds(&desc[..len]);
+    }
+
+    /// Any release.
+    fn release() -> process_abi::Release
+    {
+        process_abi::Release {
+            major: kani::any(),
+            minor: kani::any(),
+            patch: kani::any(),
+        }
+    }
+
+    /// `served` judges every release against every range of served releases
+    /// by release order. No loop.
+    #[kani::proof]
+    fn every_release_is_served_by_its_order()
+    {
+        property::served_holds(release(), release(), release());
     }
 
     /// The note the locator proofs look for: the stack note's type under a

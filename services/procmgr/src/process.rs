@@ -3067,6 +3067,50 @@ fn relro_page_range(va: u64, size: u64, bias: u64) -> Option<(u64, u64)>
     Some((start & !0xFFF, end & !0xFFF))
 }
 
+/// A verified binary's body that this image serves: a valid executable for
+/// this machine whose release note declares a release from
+/// `process_abi::MIN_SERVED_RELEASE` to `process_abi::RELEASE`
+/// (docs/ipc-design.md § Interface Versions). [`ServedBody::check`] is its
+/// only constructor and [`create_process_from_bytes`] loads nothing else, so
+/// every create, whatever its label, passes the check before a child exists.
+#[derive(Clone, Copy)]
+pub struct ServedBody<'a>
+{
+    bytes: &'a [u8],
+}
+
+impl<'a> ServedBody<'a>
+{
+    /// Check the verified `body` of the binary signed as `name`: validate it
+    /// as an executable for this machine, then its release note
+    /// (`elf::check_release`). A refused note logs one warning naming
+    /// `name`, the cause and the releases this image serves.
+    ///
+    /// # Errors
+    /// `INVALID_ELF` when `body` is not a valid executable for this
+    /// machine; `RELEASE_NOT_SERVED` when it carries no release note, one
+    /// that does not decode, or one declaring a release this image does not
+    /// serve.
+    pub fn check(body: &'a [u8], name: &[u8]) -> Result<Self, u64>
+    {
+        let machine = crate::arch::current::EXPECTED_ELF_MACHINE;
+        let (ehdr, _) =
+            elf::validate_executable(body, machine).map_err(|_| procmgr_errors::INVALID_ELF)?;
+        if let Err(refusal) = elf::check_release(&ehdr, body)
+        {
+            std::os::seraph::log!(
+                warn: "release refused: {}: {}; this image serves {} to {}",
+                name.escape_ascii(),
+                refusal,
+                process_abi::MIN_SERVED_RELEASE,
+                process_abi::RELEASE
+            );
+            return Err(procmgr_errors::RELEASE_NOT_SERVED);
+        }
+        Ok(Self { bytes: body })
+    }
+}
+
 /// Create a process from an in-memory ELF byte slice (suspended).
 ///
 /// `image_key` names the binary by its verified body, which the child's
@@ -3106,7 +3150,7 @@ fn relro_page_range(va: u64, size: u64, bias: u64) -> Option<(u64, u64)>
               and its segment loads; splitting it would thread the partial state through helpers"
 )]
 pub fn create_process_from_bytes(
-    module_bytes: &[u8],
+    body: ServedBody<'_>,
     self_aspace: u64,
     tables: &Tables,
     self_endpoint: u64,
@@ -3123,6 +3167,7 @@ pub fn create_process_from_bytes(
 ) -> Result<CreateResult, u64>
 {
     let machine = crate::arch::current::EXPECTED_ELF_MACHINE;
+    let module_bytes = body.bytes;
     let (ehdr, kind) =
         elf::validate_executable(module_bytes, machine).map_err(|_| procmgr_errors::INVALID_ELF)?;
     // `validate_executable` returns the header decoded; the parsers borrow it.

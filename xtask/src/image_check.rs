@@ -24,6 +24,13 @@
 //! path as `crate::layers::installed` places it. A pack that wrote a file
 //! outside its kind fails, naming every such file.
 //!
+//! It then checks the release note of every ELF file on the root and data
+//! partitions outside `/system/kernel/` (`crate::release_note`): each must
+//! declare the image's release, read with the decoder procmgr refuses a create
+//! with, apart from the release fixtures `svctest_fixtures::RELEASE_FIXTURES`
+//! lists, each of which must be refused exactly as listed. A pack holding a
+//! binary that does not fails, naming every such file and its judgement.
+//!
 //! It then checks that every object on the ESP equals the installed file it
 //! copies, as composition checks the ESP it writes (`crate::esp::check`): the
 //! installed files and the bundle lists are those on the root partition, under
@@ -50,6 +57,7 @@ use crate::bundle::{self, Harness};
 use crate::error::{Context, Result, bail, ensure};
 use crate::fat_read::{self, Node};
 use crate::layers::{self, Image, Layer, Role};
+use crate::release_note;
 use crate::util::{require_tool, step};
 use crate::{disk, esp, gpt};
 
@@ -68,7 +76,8 @@ pub enum EspCheck
 /// Check the images a pack wrote: each FAT volume of `main`, and of `data` when
 /// the pack wrote one, with `fsck.fat -n`, copying each volume under `work`
 /// first; then that the root and data partitions hold only what an image of the
-/// kind `image` holds ([`check_contents`]); then, as `esp` says, the ESP of
+/// kind `image` holds ([`check_contents`]) and every binary on them declares the
+/// release it must ([`check_releases`]); then, as `esp` says, the ESP of
 /// `main` against the installed files it copies: those on its root partition,
 /// or, for the kernel layer's image, whose root partition holds none, those of
 /// the sysroot at `sysroot` ([`check_esp_copies`]).
@@ -76,7 +85,8 @@ pub enum EspCheck
 /// # Errors
 /// Fails when `fsck.fat` is not on `PATH`, an image's GPT does not parse, a
 /// partition cannot be copied or read, `fsck.fat` does not pass a volume, a
-/// partition holds a file the image's kind does not, or an object on the ESP
+/// partition holds a file the image's kind does not, a binary's release note is not
+/// what [`check_releases`] requires, or an object on the ESP
 /// of `main` is not the installed file it copies.
 pub fn check(
     main: &Path,
@@ -97,6 +107,8 @@ pub fn check(
     let volumes = Volumes::read(main, data)?;
     check_contents(&volumes, image)
         .with_context(|| format!("the images of {} (a {})", main.display(), image.label()))?;
+    check_releases(&volumes)
+        .with_context(|| format!("the images of {} (a {})", main.display(), image.label()))?;
     match esp
     {
         EspCheck::Copies =>
@@ -105,15 +117,16 @@ pub fn check(
                 .with_context(|| format!("the ESP of {}", main.display()))?;
             step(&format!(
                 "Image check: fsck.fat passed {checked} FAT volumes; the partitions hold only what \
-                 their kind holds ({}); every object on the ESP of {} is its installed file",
+                 their kind holds ({}), each binary declaring its release; every object on the ESP \
+                 of {} is its installed file",
                 image.label(),
                 main.display()
             ));
         }
         EspCheck::Skipped => step(&format!(
             "Image check: fsck.fat passed {checked} FAT volumes; the partitions hold only what \
-             their kind holds ({}); the ESP holds substitutes, so it is not checked against the \
-             installed files",
+             their kind holds ({}), each binary declaring its release; the ESP holds substitutes, \
+             so it is not checked against the installed files",
             image.label()
         )),
     }
@@ -202,16 +215,7 @@ fn read_partition<T>(
 /// that carries no decoy.
 fn check_contents(volumes: &Volumes, image: Image) -> Result<()>
 {
-    let files = volumes
-        .root
-        .iter()
-        .map(|(path, bytes)| (path.trim_start_matches('/').to_owned(), bytes))
-        .chain(volumes.data.iter().map(|(path, bytes)| {
-            (
-                format!("data/owners/{}", path.trim_start_matches('/')),
-                bytes,
-            )
-        }));
+    let files = install_paths(volumes);
     let mut faults: Vec<String> = volumes
         .root
         .keys()
@@ -239,6 +243,57 @@ fn check_contents(volumes: &Volumes, image: Image) -> Result<()>
     ensure!(
         faults.is_empty(),
         "they hold files the kind does not:\n  {}",
+        faults.join("\n  ")
+    );
+    Ok(())
+}
+
+/// The install path the content check names a partition's file by: its path
+/// on the root partition, or `data/owners/` and its path on the data
+/// partition, without a leading `/`.
+fn install_paths(volumes: &Volumes) -> impl Iterator<Item = (String, &Vec<u8>)>
+{
+    volumes
+        .root
+        .iter()
+        .map(|(path, bytes)| (path.trim_start_matches('/').to_owned(), bytes))
+        .chain(volumes.data.iter().map(|(path, bytes)| {
+            (
+                format!("data/owners/{}", path.trim_start_matches('/')),
+                bytes,
+            )
+        }))
+}
+
+/// Check that every ELF file of the root and data partitions of `volumes` outside
+/// `/system/kernel/` (the kernel and the bootloader, which neither procmgr nor init
+/// loads) is judged as procmgr's decoder judges it at create
+/// ([`release_note::judge`]) as [`release_note::expected`] requires: this build's
+/// release, or the refusal of a release fixture's defect.
+///
+/// # Errors
+/// Naming every binary judged otherwise, with its judgement.
+fn check_releases(volumes: &Volumes) -> Result<()>
+{
+    let faults: Vec<String> = install_paths(volumes)
+        .filter(|(install, bytes)| {
+            bytes.starts_with(b"\x7fELF") && !install.starts_with("system/kernel/")
+        })
+        .filter_map(|(install, bytes)| {
+            let judged = release_note::judge(bytes, volumes.arch);
+            let wanted = Some(release_note::expected(&install));
+            (judged != wanted).then(|| {
+                format!(
+                    "/{install}: {}, where it must be {}",
+                    release_note::describe(judged),
+                    release_note::describe(wanted)
+                )
+            })
+        })
+        .collect();
+    ensure!(
+        faults.is_empty(),
+        "they hold binaries whose release note is not the one required:\n  {}",
         faults.join("\n  ")
     );
     Ok(())
@@ -494,6 +549,13 @@ mod tests
 
     const MIB: u64 = 1024 * 1024;
 
+    /// A riscv64 binary declaring this build's release, told apart by `tag`,
+    /// which follows it.
+    fn bin(tag: &str) -> Vec<u8>
+    {
+        release_note::binary(Arch::Riscv64, tag.as_bytes())
+    }
+
     /// The FAT tree of the host directory `dir`, in name order.
     fn tree(dir: &Path) -> Vec<Entry>
     {
@@ -599,10 +661,10 @@ mod tests
         put(&dir.join("data"), "notes/a.txt", b"data");
         for (path, bytes) in [
             ("system/kernel/boot.efi", b"MZ bootloader".as_slice()),
-            ("system/kernel/kernel", b"\x7fELF kernel"),
-            ("system/services/init", b"\x7fELF init"),
-            ("system/services/vfsd", b"\x7fELF vfsd"),
-            ("system/tests/ktest", b"\x7fELF ktest"),
+            ("system/kernel/kernel", bin("kernel").as_slice()),
+            ("system/services/init", bin("init").as_slice()),
+            ("system/services/vfsd", bin("vfsd").as_slice()),
+            ("system/tests/ktest", bin("ktest").as_slice()),
             (
                 "system/config/bundle/init.list",
                 b"init /system/services/init\n/system/services/vfsd\n",
@@ -617,12 +679,12 @@ mod tests
         }
         put(&esp, "EFI/seraph/boot.efi", b"MZ bootloader");
         put(&esp, "EFI/BOOT/BOOTRISCV64.EFI", b"MZ bootloader");
-        put(&esp, "EFI/seraph/kernel", b"\x7fELF kernel");
+        put(&esp, "EFI/seraph/kernel", bin("kernel").as_slice());
         let index = write_indexed(
             &esp.join("EFI/seraph/bootstrap.bundle"),
             &[
-                ("init", b"\x7fELF init"),
-                ("/system/services/vfsd", b"\x7fELF vfsd"),
+                ("init", bin("init").as_slice()),
+                ("/system/services/vfsd", bin("vfsd").as_slice()),
             ],
         );
         put(&root, &bundle::INDEX_NAME[1..], &index);
@@ -682,7 +744,11 @@ mod tests
         let (esp, root, image) = fixture(&dir);
         esp_copies(&image).unwrap();
 
-        put(&root, "system/services/vfsd", b"\x7fELF vfsd, rebuilt");
+        put(
+            &root,
+            "system/services/vfsd",
+            bin("vfsd, rebuilt").as_slice(),
+        );
         pack(&image, &esp, &root, &dir.join("data"));
         let error = format!("{:#}", esp_copies(&image).unwrap_err());
         assert!(
@@ -691,8 +757,8 @@ mod tests
             ),
             "{error}"
         );
-        put(&root, "system/services/vfsd", b"\x7fELF vfsd");
-        put(&esp, "EFI/seraph/kernel", b"\x7fELF stale kernel");
+        put(&root, "system/services/vfsd", bin("vfsd").as_slice());
+        put(&esp, "EFI/seraph/kernel", bin("stale kernel").as_slice());
         pack(&image, &esp, &root, &dir.join("data"));
         let error = format!("{:#}", esp_copies(&image).unwrap_err());
         assert!(error.contains("/EFI/seraph/kernel differs"), "{error}");
@@ -732,7 +798,7 @@ mod tests
     {
         let dir = scratch("substituted");
         let (esp, root, image) = fixture(&dir);
-        put(&esp, "EFI/seraph/kernel", b"\x7fELF tampered kernel");
+        put(&esp, "EFI/seraph/kernel", bin("tampered kernel").as_slice());
         // The `signing` case's tampered recipe: a body byte that is no UTF-8.
         put(
             &root,
@@ -770,7 +836,7 @@ mod tests
             "{error}"
         );
 
-        put(&root, "programs/shell", b"\x7fELF shell");
+        put(&root, "programs/shell", bin("shell").as_slice());
         put(
             &root,
             "system/config/svcmgr/services/sessiond.svc",
@@ -873,7 +939,7 @@ mod tests
         let empty = dir.join("empty");
         let index = write_indexed(
             &esp.join("EFI/seraph/bootstrap.bundle"),
-            &[("init", b"\x7fELF ktest")],
+            &[("init", bin("ktest").as_slice())],
         );
         put(&sysroot, &bundle::INDEX_NAME[1..], &index);
         pack(&image, &esp, &empty, &empty);
@@ -890,8 +956,8 @@ mod tests
         let index = write_indexed(
             &esp.join("EFI/seraph/bootstrap.bundle"),
             &[
-                ("init", b"\x7fELF ktest"),
-                ("/system/services/vfsd", b"\x7fELF vfsd"),
+                ("init", bin("ktest").as_slice()),
+                ("/system/services/vfsd", bin("vfsd").as_slice()),
             ],
         );
         put(&sysroot, &bundle::INDEX_NAME[1..], &index);
@@ -908,5 +974,115 @@ mod tests
             "{error}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The release check of the image at `image`.
+    fn releases(image: &Path) -> Result<()>
+    {
+        check_releases(&Volumes::read(image, None)?)
+    }
+
+    // Defect caught: a pack holding a binary procmgr would refuse at create,
+    // or one of an older or newer release than the image's, on the root or
+    // the data partition, passing the check; or the kernel, which procmgr
+    // does not load, held to the rule.
+    #[test]
+    fn a_binary_not_declaring_the_image_release_is_refused()
+    {
+        let dir = scratch("release");
+        let (esp, root, image) = fixture(&dir);
+        let data = dir.join("data");
+        put(
+            &root,
+            "system/kernel/kernel",
+            b"\x7fELF kernel, no executable",
+        );
+        pack(&image, &esp, &root, &data);
+        releases(&image).unwrap();
+
+        let older = crate::release_note::test_binary(
+            Arch::Riscv64,
+            &[(
+                process_abi::NT_SERAPH_RELEASE,
+                &crate::release_note::release_desc(crate::release_note::OLDER),
+            )],
+            b"vfsd",
+        );
+        put(&root, "system/services/vfsd", &older);
+        put(&data, "svctest/bin", b"\x7fELF no executable");
+        pack(&image, &esp, &root, &data);
+        let error = format!("{:#}", releases(&image).unwrap_err());
+        assert!(
+            error.contains(&format!(
+                "/system/services/vfsd: refused, release {}, older than served, where it must be \
+                 release {}",
+                crate::release_note::OLDER,
+                process_abi::RELEASE
+            )) && error.contains("/data/owners/svctest/bin: no executable for its architecture"),
+            "{error}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Defect caught: a release fixture holding a binary its defect does not
+    // describe (a whole one, or one broken another way) passing the check, so
+    // svctest's refusal phase would test nothing it names; or a fixture broken
+    // as listed refused.
+    #[test]
+    fn a_release_fixture_must_be_broken_as_listed()
+    {
+        let dir = scratch("fixtures");
+        let (esp, root, image) = fixture(&dir);
+        let data = dir.join("data");
+        let source = bin("spawn-target");
+        for fixture in svctest_fixtures::RELEASE_FIXTURES
+        {
+            let install = &fixture.path[1..];
+            let derived =
+                crate::release_note::derive(&source, Arch::Riscv64, fixture.defect).unwrap();
+            put(&root, install, &derived);
+            pack(&image, &esp, &root, &data);
+            releases(&image).unwrap();
+
+            put(&root, install, &source);
+            pack(&image, &esp, &root, &data);
+            let error = format!("{:#}", releases(&image).unwrap_err());
+            assert!(
+                error.contains(&format!(
+                    "{}: release {}, where it must be refused",
+                    fixture.path,
+                    process_abi::RELEASE
+                )),
+                "{error}"
+            );
+
+            let other = svctest_fixtures::RELEASE_FIXTURES
+                .into_iter()
+                .find(|f| f.defect != fixture.defect)
+                .unwrap();
+            let broken = crate::release_note::derive(&source, Arch::Riscv64, other.defect).unwrap();
+            put(&root, install, &broken);
+            pack(&image, &esp, &root, &data);
+            let error = format!("{:#}", releases(&image).unwrap_err());
+            assert!(
+                error.contains(&format!("{}: refused", fixture.path)),
+                "{error}"
+            );
+            put(&root, install, &derived);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Defect caught: a release fixture on the default image, whose procmgr
+    // would refuse it at every create of it: its install row not a test
+    // feature.
+    #[test]
+    fn the_default_image_holds_no_release_fixture()
+    {
+        for fixture in svctest_fixtures::RELEASE_FIXTURES
+        {
+            let row = layers::install_row(&fixture.path[1..]).unwrap();
+            assert!(!Image::Default.holds(row), "{}", fixture.path);
+        }
     }
 }

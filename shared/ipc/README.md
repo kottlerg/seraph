@@ -147,7 +147,7 @@ rest) define inter-process wire formats. They change under the rules of docs/con
 [docs/ipc-design.md](../../docs/ipc-design.md) § Interface Versions applies to each kind of IPC
 peer: a released label keeps its request shape, reply shape and meaning, no request carries a
 version word, and procmgr checks the release each binary declares when it creates the process
-(design intent; not yet implemented, [#2319](https://github.com/kottlerg/seraph/issues/2319)).
+(`RELEASE_NOT_SERVED`).
 
 Until its server serves its requests through the request gate
 ([docs/ipc-design.md](../../docs/ipc-design.md) § Request Contract), each module keeps a

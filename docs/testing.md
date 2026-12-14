@@ -369,6 +369,8 @@ sysroot/
 │       │       ├── crashme
 │       │       ├── leader
 │       │       ├── program-modes
+│       │       ├── release-absent  # spawn-target with its release note broken,
+│       │       ├── release-…       # one per defect the release check refuses
 │       │       ├── spawn-target
 │       │       ├── stdiotest
 │       │       └── …
@@ -405,19 +407,21 @@ Under `/system/tests/fixtures/` are the test fixtures the harnesses spawn, sourc
 [`services/fixtures/`](../services/fixtures/README.md): under `/system/tests/fixtures/programs/` the
 ones spawned as programs, `crashme`, `debugger`, `fsbench`, `leader`, `program-modes`,
 `spawn-target`, and `stdiotest`, each an image of the program role, which the `programs` component
-keeps in the program signing role, and none of which installs under `/programs/`; directly under
-`/system/tests/fixtures/` the ones a harness recipe starts as services, `debug-echo`,
-`hotplug-check`, and `service-modes`. `program-modes` is one image whose first argument names the
-mode, `capexhaust`, `deadline`, `demandpaged`, `faultstorm`, `narrow`, `pipefault`, `pipestress`,
-`relrofault`, `stackoverflow`, `threadchurn` or `threadstack`; `service-modes` likewise, `crasher`,
-`memhog` or `stopsrc`. Which consumer spawns or drives each one is owned by
-[services/svctest/README.md § Fixtures](../services/svctest/README.md#fixtures) for `svctest` phases
-and by each fixture's README (`services/fixtures/<name>/README.md`, the modes of `program-modes` and
-`service-modes` each a section of theirs). Under `/system/config/svcmgr/tests/` are the harness
-recipes, and under `/system/config/devmgr/tests/` the test device class files the svctest recipe
-stages (see [Gating](#gating)). Under `/system/tests/data/` are `test.txt`, a read-only fixture
-shared by `svctest` and the `shell` tester, and the build-synthesised `bench.bin`; on the data
-partition, under `/data/owners/svctest/`, are the `svctest`-only fixtures `large.bin` and
+keeps in the program signing role, and none of which installs under `/programs/`, and the four
+release fixtures the build derives from `spawn-target` (`release-absent`, `release-malformed`,
+`release-newer` and `release-older`); directly under `/system/tests/fixtures/` the ones a harness
+recipe starts as services, `debug-echo`, `hotplug-check`, and `service-modes`. `program-modes` is
+one image whose first argument names the mode, `capexhaust`, `deadline`, `demandpaged`,
+`faultstorm`, `narrow`, `pipefault`, `pipestress`, `relrofault`, `stackoverflow`, `threadchurn` or
+`threadstack`; `service-modes` likewise, `crasher`, `memhog` or `stopsrc`. Which consumer spawns or
+drives each one is owned by [services/svctest/README.md §
+Fixtures](../services/svctest/README.md#fixtures) for `svctest` phases and by each fixture's README
+(`services/fixtures/<name>/README.md`, the modes of `program-modes` and `service-modes` each a
+section of theirs). Under `/system/config/svcmgr/tests/` are the harness recipes, and under
+`/system/config/devmgr/tests/` the test device class files the svctest recipe stages (see
+[Gating](#gating)). Under `/system/tests/data/` are `test.txt`, a read-only fixture shared by
+`svctest` and the `shell` tester, and the build-synthesised `bench.bin`; on the data partition,
+under `/data/owners/svctest/`, are the `svctest`-only fixtures `large.bin` and
 `signed/verified.dat`, the data-role fixture of procmgr's verified read, and `signed/root.pin`, the
 pin of the root the build's signing key chains to, which svctest compares with the pin each read
 reports, both of which every pack signs ([signing.md](signing.md) § Signing). The root partition of

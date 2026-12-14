@@ -37,7 +37,11 @@ Installed at `/system/tests/fixtures/programs/<name>`.
 The other program fixtures keep a binary of their own, each for a reason the shared one cannot meet:
 
 - `spawn-target`: its image is the subject of procmgr's create, read and lookup checks, and its
-  name that of the `ns` phase's LFN lookups.
+  name that of the `ns` phase's LFN lookups. The build also installs four copies of it beside it,
+  `release-absent`, `release-malformed`, `release-newer` and `release-older`, each with its
+  release note broken as `svctest_fixtures::RELEASE_FIXTURES` lists and no other byte changed,
+  which procmgr must refuse ([abi/process-abi/README.md](../../abi/process-abi/README.md)
+  § Release note).
 - `leader`: sessiond's recipe names it, and sessiond starts it with no argument.
 - `crashme`: its name is what the crash-report check, crashd's `CORE_DUMP` list and the symbolizer
   key on.

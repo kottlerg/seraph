@@ -299,6 +299,173 @@ macro_rules! stack_pages {
     };
 }
 
+// ── Release note (`.note.seraph.release`) ──────────────────────────────────
+//
+// Every binary declares the release it was built for, the project version of
+// this crate, in one ELF note this crate itself emits ([`RELEASE_NOTE`]).
+// Every userspace binary links this crate (std-built ones through std, which
+// depends on it), so every one carries the note and none names it. procmgr
+// refuses to create a process from a binary whose note is missing, does not
+// decode, or declares a release outside [`MIN_SERVED_RELEASE`] to
+// [`RELEASE`] (`elf::check_release`; docs/conventions.md § ABI /
+// wire-protocol versions).
+//
+// The record's layout is the stack note's: `namesz = 7`, `descsz =`
+// [`RELEASE_NOTE_DESC_BYTES`], `ntype =` [`NT_SERAPH_RELEASE`],
+// `name = b"seraph\0\0"`, and the descriptor a [`Release`].
+
+/// Note type for the release a binary declares, in `.note.seraph.release`.
+pub const NT_SERAPH_RELEASE: u32 = 3;
+
+/// Section name carrying the release note.
+pub const SERAPH_RELEASE_NOTE_SECTION: &str = ".note.seraph.release";
+
+/// A project version, `major.minor.patch`, and the release note's
+/// descriptor: three `u32`s in the target's byte order, little-endian on
+/// both architectures.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Release
+{
+    /// The major version.
+    pub major: u32,
+    /// The minor version.
+    pub minor: u32,
+    /// The patch version.
+    pub patch: u32,
+}
+
+impl Release
+{
+    /// Whether `self` comes before `other` in release order: by major,
+    /// then minor, then patch.
+    #[must_use]
+    pub const fn precedes(self, other: Self) -> bool
+    {
+        if self.major != other.major
+        {
+            return self.major < other.major;
+        }
+        if self.minor != other.minor
+        {
+            return self.minor < other.minor;
+        }
+        self.patch < other.patch
+    }
+}
+
+impl core::fmt::Display for Release
+{
+    /// `major.minor.patch`, as the project version is written.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+    {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+/// Bytes of the release note's descriptor, a [`Release`]: the one size its
+/// decoder (`elf::release_of`) accepts.
+pub const RELEASE_NOTE_DESC_BYTES: usize = core::mem::size_of::<Release>();
+
+/// The release of this build: the project version of this crate, which
+/// inherits the workspace's (docs/conventions.md § Project version). A
+/// component that is not a decimal `u32` fails the build.
+pub const RELEASE: Release = Release {
+    major: version_component(core::env!("CARGO_PKG_VERSION_MAJOR")),
+    minor: version_component(core::env!("CARGO_PKG_VERSION_MINOR")),
+    patch: version_component(core::env!("CARGO_PKG_VERSION_PATCH")),
+};
+
+/// The oldest release an image of this build serves: procmgr refuses a binary
+/// that declares an earlier one. Before v1.0.0 it is the image's own
+/// release; from v1.0.0 it rises only at a release whose notes announce it
+/// (docs/conventions.md § ABI / wire-protocol versions).
+pub const MIN_SERVED_RELEASE: Release = RELEASE;
+
+// The served releases are never empty, and before v1.0.0 they are the image's
+// own alone.
+const _: () = assert!(!RELEASE.precedes(MIN_SERVED_RELEASE));
+const _: () = assert!(
+    RELEASE.major != 0
+        || (!MIN_SERVED_RELEASE.precedes(RELEASE) && !RELEASE.precedes(MIN_SERVED_RELEASE))
+);
+
+/// The decimal `digits` of one version component as a `u32`; evaluated at
+/// compile time, where a failed assertion fails the build.
+#[expect(
+    clippy::panic,
+    reason = "evaluated only in a constant: the panic fails the build"
+)]
+const fn version_component(digits: &str) -> u32
+{
+    let mut rest = digits.as_bytes();
+    assert!(!rest.is_empty(), "a version component is empty");
+    let mut value: u32 = 0;
+    while let [digit, tail @ ..] = rest
+    {
+        assert!(digit.is_ascii_digit(), "a version component is not decimal");
+        let next = match value.checked_mul(10)
+        {
+            Some(tens) => tens.checked_add(digit.wrapping_sub(b'0') as u32),
+            None => None,
+        };
+        let Some(next) = next
+        else
+        {
+            panic!("a version component does not fit a u32");
+        };
+        value = next;
+        rest = tail;
+    }
+    value
+}
+
+/// Full on-disk repr of the release note, which [`RELEASE_NOTE`] places in
+/// `.note.seraph.release`.
+#[repr(C)]
+pub struct ReleaseNote
+{
+    /// Length of `name` (7 for `b"seraph\0"`).
+    pub namesz: u32,
+    /// Length of `desc`, [`RELEASE_NOTE_DESC_BYTES`].
+    pub descsz: u32,
+    /// Note type ([`NT_SERAPH_RELEASE`]).
+    pub ntype: u32,
+    /// Vendor name, NUL-terminated and padded to 4-byte alignment.
+    pub name: [u8; 8],
+    /// The declared release.
+    pub desc: Release,
+}
+
+impl ReleaseNote
+{
+    /// The note declaring `release`.
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "RELEASE_NOTE_DESC_BYTES is the size of three u32s"
+    )]
+    pub const fn new(release: Release) -> Self
+    {
+        Self {
+            namesz: 7,
+            descsz: RELEASE_NOTE_DESC_BYTES as u32,
+            ntype: NT_SERAPH_RELEASE,
+            name: SERAPH_NOTE_NAME,
+            desc: release,
+        }
+    }
+}
+
+/// This binary's release note, declaring [`RELEASE`]. Emitted in every binary
+/// built for a Seraph target that links this crate; the linker keeps it, as an
+/// `SHT_NOTE` section outside any group, and places it by its name, as it
+/// places the stack note. A host build carries none.
+#[cfg(any(target_os = "seraph", target_os = "none"))]
+#[used]
+#[unsafe(link_section = ".note.seraph.release")]
+pub static RELEASE_NOTE: ReleaseNote = ReleaseNote::new(RELEASE);
+
 /// Maximum number of 4 KiB pages in the main thread's TLS block.
 ///
 /// Loaders (init, procmgr) map the block the binary's `PT_TLS` memsz needs

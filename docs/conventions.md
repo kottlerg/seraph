@@ -71,8 +71,7 @@ and the kernel's fault messages. It changes under the rules below, which
   its `.note.seraph.release` note. procmgr refuses to create a process from a binary without the
   note, or from one that declares a release newer than the image's or older than the oldest release
   the image serves (`MIN_SERVED_RELEASE`). Before v1.0.0 the oldest release served is the image's
-  own. From v1.0.0 it rises only at a release whose notes announce it. (Design intent; not yet
-  implemented: [#2319](https://github.com/kottlerg/seraph/issues/2319).)
+  own. From v1.0.0 it rises only at a release whose notes announce it.
 - No request carries a version word, and no badge carries a version. Until its server serves its
   requests through the request gate, a protocol keeps its `<NAMESPACE>_LABELS_VERSION` constant
   and the check `shared/ipc`'s README lists (§ Wire Stability), and every breaking change to it

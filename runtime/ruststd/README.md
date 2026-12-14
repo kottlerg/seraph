@@ -531,8 +531,10 @@ procmgr's copy at `START_PROCESS` does.
 each component, as the caller spells it: a path in another letter case than the install path
 reaches the file but is refused, since the name is compared case-exactly
 ([docs/signing.md](../../docs/signing.md) § Signed Attributes). It maps `SIGNATURE_REFUSED` to
-`io::ErrorKind::PermissionDenied`; a process whose own object is signed as a program starts programs
-only ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md#image-verification)
+`io::ErrorKind::PermissionDenied`, and `RELEASE_NOT_SERVED`, a binary of a release the image does
+not serve, to `io::ErrorKind::Unsupported`; a process whose own object is signed as a program
+starts programs only
+([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md#image-verification)
 § Image Verification).
 
 A cap on an unmounted filesystem is dead: vfsd's `UNMOUNT` revokes the

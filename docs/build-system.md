@@ -259,6 +259,13 @@ bootloader's in the data region its flat binary holds. The x86-64 bootloader,
 a PE image the built-in target links, carries in its place the `CodeView`
 record lld-link writes, which names its PDB by GUID and age.
 
+No userspace image links with a linker script: the userspace targets link
+through `rust-lld` with none. lld places each `.note.seraph.*` section a
+crate emits by its name, as it places any input section: the release note
+`abi/process-abi` emits into every userspace binary
+([abi/process-abi/README.md](../abi/process-abi/README.md) § Release note),
+the stack note a binary may declare, and a driver's declaration note.
+
 Custom targets require `-Zbuild-std` (`core,alloc,compiler_builtins` for
 kernel/no_std triples; `core,alloc,std,panic_abort` for std-userspace
 triples) to rebuild the standard library from source. `cargo xtask build`

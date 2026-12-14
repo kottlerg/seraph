@@ -58,6 +58,75 @@ pub const CRASHD_STAGED_PATH: &str = "/system/config/svcmgr/services/crashd.svc"
 /// while memory is critical (services/svctest/README.md § `logd_reserve`).
 pub const COLD_NAMES_DIR: &str = "system/tests/fixtures/cold-names";
 
+/// The binary the release fixtures are copies of, installed at
+/// `/system/tests/fixtures/programs/spawn-target`.
+pub const RELEASE_FIXTURE_SOURCE: &str = "spawn-target";
+
+/// The directory the release fixtures install in, beside
+/// [`RELEASE_FIXTURE_SOURCE`].
+pub const RELEASE_FIXTURES_DIR: &str = "/system/tests/fixtures/programs";
+
+/// How a release fixture's release note is broken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReleaseDefect
+{
+    /// No record of the release note's type: every record is retyped.
+    Absent,
+    /// The first record's descriptor is shorter than a release.
+    Malformed,
+    /// The note declares the release after the image's, by one patch.
+    Newer,
+    /// The note declares a release before the oldest the image serves.
+    Older,
+}
+
+/// A release fixture: a copy of [`RELEASE_FIXTURE_SOURCE`] whose release
+/// note the build breaks as `defect` says, and nothing else, before the pack
+/// signs it. procmgr refuses each at create
+/// (`procmgr_errors::RELEASE_NOT_SERVED`), which svctest's
+/// `procmgr_release_refusals` phase checks; the image check requires each to
+/// be refused as `defect` says and every other binary to declare the image's
+/// release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseFixture
+{
+    /// The install path, under [`RELEASE_FIXTURES_DIR`].
+    pub path: &'static str,
+    /// How its note is broken.
+    pub defect: ReleaseDefect,
+}
+
+/// The release fixtures, one of each defect.
+pub const RELEASE_FIXTURES: [ReleaseFixture; 4] = [
+    ReleaseFixture {
+        path: "/system/tests/fixtures/programs/release-absent",
+        defect: ReleaseDefect::Absent,
+    },
+    ReleaseFixture {
+        path: "/system/tests/fixtures/programs/release-malformed",
+        defect: ReleaseDefect::Malformed,
+    },
+    ReleaseFixture {
+        path: "/system/tests/fixtures/programs/release-newer",
+        defect: ReleaseDefect::Newer,
+    },
+    ReleaseFixture {
+        path: "/system/tests/fixtures/programs/release-older",
+        defect: ReleaseDefect::Older,
+    },
+];
+
+/// The release fixture installed at `install`, a path from the root of the
+/// root filesystem with or without its leading `/`, if any.
+#[must_use]
+pub fn release_fixture(install: &str) -> Option<ReleaseFixture>
+{
+    let install = install.trim_start_matches('/');
+    RELEASE_FIXTURES
+        .into_iter()
+        .find(|fixture| fixture.path.trim_start_matches('/') == install)
+}
+
 /// The number of cold-name files, more than the nodes one page of the root
 /// filesystem driver's node table holds (85: `fat_parse::paged::USE_WORDS`
 /// words of six per node), so their first walks need at least one new page
@@ -429,6 +498,38 @@ impl Declared
 mod tests
 {
     use super::*;
+
+    // Defect caught: a release fixture installed outside the source's
+    // directory, under a name another fixture has, or not found by its own
+    // install path, so the image check holds it, or another binary, to the
+    // wrong rule.
+    #[test]
+    fn release_fixtures_are_distinct_files_beside_their_source()
+    {
+        let defects: std::collections::HashSet<_> =
+            RELEASE_FIXTURES.iter().map(|f| f.defect).collect();
+        assert_eq!(defects.len(), RELEASE_FIXTURES.len());
+        for fixture in RELEASE_FIXTURES
+        {
+            let name = fixture
+                .path
+                .strip_prefix(RELEASE_FIXTURES_DIR)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .unwrap_or_else(|| panic!("{} is not in {RELEASE_FIXTURES_DIR}", fixture.path));
+            assert!(
+                !name.contains('/') && name != RELEASE_FIXTURE_SOURCE,
+                "{name}"
+            );
+            assert_eq!(release_fixture(fixture.path), Some(fixture));
+            assert_eq!(release_fixture(&fixture.path[1..]), Some(fixture));
+        }
+        let source = format!("{RELEASE_FIXTURES_DIR}/{RELEASE_FIXTURE_SOURCE}");
+        assert_eq!(release_fixture(&source), None);
+        assert_eq!(
+            release_fixture("/system/tests/fixtures/programs/release"),
+            None
+        );
+    }
 
     #[test]
     fn cold_names_are_distinct_short_names()

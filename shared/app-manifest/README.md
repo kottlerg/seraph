@@ -62,7 +62,9 @@ An ask is one of the words `designated`, `files`, `namespace`, `namespace:read`,
 `commands`, `temp`, `runtime` and `pty`; `volume:<name>` or `space:<name>`, `<name>` of the
 entry name's form; or a named capability `<service>.<name>`: at most `CAPABILITY_MAX` (64) bytes,
 svcmgr's longest registry name, of two or more components separated by `.`, each of `a` to `z`,
-`0` to `9`, `_` and `-`.
+`0` to `9`, `_` and `-`. `ask(token)` reads one ask, as the decoder reads each token of `asks`;
+a reader of asks outside a manifest (sessiond's image grants) shares it, so the vocabulary has one
+reader.
 
 Every other key is refused, `defaults`, `serves`, `requires` and `handles` among them, whose
 meaning their consumers define (the document's § The manifest).

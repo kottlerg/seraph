@@ -137,9 +137,10 @@ images and the layer rules above are unchanged.
   ([xtask/README.md](../xtask/README.md#the-image-check) § The image check). The prefix refusal
   fixtures are signed with the fixture keys a generated identity holds
   ([signing.md](signing.md) § Signing, Keys): a pack under an identity without them says so and
-  writes the fixtures set without them, and the image check then does not require them. Design
-  intent: svctest's procmgr phases launch the fixture apps and report the prefix phases they skip
-  for the keys' absence by name (#2131).
+  writes the fixtures set without them, and the image check then does not require them; svctest's
+  `procmgr_app_read` phase then reports each read it skips for the keys' absence by name. Design
+  intent: svctest's procmgr phases launch the fixture apps and report the launches they skip the
+  same way (#2131).
 - **Refusals shown by a boot.** Every refusal the app and session model adds at a verifier is shown
   by a boot of an image that holds test features, as § Signature refusals holds for signatures:
   procmgr's at `CREATE_FROM_APP`, by svctest's procmgr phases on the refusal fixtures (#2131);

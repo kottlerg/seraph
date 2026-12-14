@@ -492,15 +492,15 @@ Every process of a session is created from an app's entry
 app's directory, an entry, and the root pin, identifier and seal hash the creator expects, which it
 takes from the session's set; for an interpreted entry, the interpreter's directory and triple too.
 procmgr verifies the seal in the app role against a record that chains to the expected root, and
-refuses the create unless the identifier and seal hash equal what the creator passed and the
-identifier and groups lie under the prefixes of the chain that signed the seal. It verifies the
-entry's executable, a program-role file the seal names, and loads it as steps 2 to 7 of
-§ Steady-State Process Creation do. It records on the process its identity (root pin, identifier),
-its entry and its seal hash; an interpreted entry runs its interpreter's executable, recorded as the
-script's app's identity via the interpreter. procmgr refuses a hidden entry unless the creator's
-recorded identity is the app's own, or the creator holds the session-creator capability (§ Tree
-Attributes) and is starting a server profile's leader. procmgr holds no set and decodes no
-manifest.
+refuses the create unless the identifier and seal hash equal what the creator passed; a record under
+another root, or whose chain's prefixes exclude the identifier or a group, is passed over
+([signing.md](signing.md) § Verification). It verifies the entry's executable, a program-role file
+the seal names, and loads it as steps 2 to 7 of § Steady-State Process Creation do. It records on
+the process its identity (root pin, identifier), its entry and its seal hash; an interpreted entry
+runs its interpreter's executable, recorded as the script's app's identity via the interpreter.
+procmgr refuses a hidden entry unless the creator's recorded identity is the app's own, or the
+creator holds the session-creator capability (§ Tree Attributes) and is starting a server profile's
+leader. procmgr holds no set and decodes no manifest.
 
 The reply is a launcher handle alone (§ Jobs and Job Control): no process handle and no capability
 of the child's threads reaches the creator. procmgr refuses `START` of the child until the session's

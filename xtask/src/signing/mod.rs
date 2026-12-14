@@ -2088,12 +2088,14 @@ mod tests
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// The verdict on `object`, signed in the app role, under `store`.
+    /// The verdict on `object`, signed in the app role for
+    /// `org.example.tool`, which lies under every prefix the test's chains
+    /// grant, under `store`.
     fn app_verdict(store: &[u8], object: &[u8]) -> Result<(), objsig::Refusal>
     {
         let expect = Expectation {
             roles: set(&[Role::App]),
-            name: b"/apps/tool",
+            name: b"org.example.tool",
             arch: SigArch::Riscv64,
         };
         objsig::verify(object, &TrustStore::parse(store).unwrap(), &expect).map(|_| ())
@@ -2133,7 +2135,7 @@ mod tests
                 &identity,
                 b"an app body",
                 set(&[Role::App]),
-                "/apps/tool",
+                "org.example.tool",
                 SigArch::Riscv64,
             )
             .unwrap();

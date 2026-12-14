@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// shared/objsig/src/property.rs
+// shared/objsig/src/property/mod.rs
 
 //! The contract of the crate's parsers as one property over any input,
 //! [`objsig_holds`], which the fuzz target `objsig` (`xtask/fuzz/targets`)
@@ -17,6 +17,10 @@
 //! field of what it accepts, each slice at its place in the input.
 
 use core::ptr;
+
+pub(crate) mod app;
+
+pub use app::app_holds;
 
 use crate::attrs::Attributes;
 use crate::cert::Certificate;
@@ -542,7 +546,7 @@ struct AttributesReading<'a>
 /// tag `seraph/obj/v3`, `body_len`, `security_version`, `roles`,
 /// `body_hash`, `name_len` and `arch`, then the name, 99 to 65,535 bytes in
 /// all. A role set holds bits 1 to 13 only, at least one, and kernel (1), init
-/// (2) or enrolment (9) only alone; `arch` is 1 or 2.
+/// (2), enrolment (9) or app (10) only alone; `arch` is 1 or 2.
 fn attributes_reading(bytes: &[u8]) -> Result<AttributesReading<'_>, ParseError>
 {
     if !(99..=65_535).contains(&bytes.len())
@@ -554,7 +558,7 @@ fn attributes_reading(bytes: &[u8]) -> Result<AttributesReading<'_>, ParseError>
         return Err(ParseError::AttributesDomain);
     }
     let roles = u32_at(bytes, 28);
-    let alone = (1 << 1) | (1 << 2) | (1 << 9);
+    let alone = (1 << 1) | (1 << 2) | (1 << 9) | (1 << 10);
     if roles & !0x3ffe != 0 || roles == 0 || (roles & alone != 0 && roles.count_ones() != 1)
     {
         return Err(ParseError::Roles);

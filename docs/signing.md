@@ -107,7 +107,6 @@ builds each part. The PR that builds a part removes its row and its marks.
 
 | Part | Issue |
 |---|---|
-| The seal, the set and the identifier name form (§ Signed Attributes, § Seals and Sets) | #2128 |
 | Creation from an app in the app role (§ Signature Policy in procmgr, § Which Stage Verifies What) | #2131 |
 | The view service's block checks of an app's tree (§ Principles, § Which Stage Verifies What) | #2143 |
 | Anchor sets per process tree, `TRUST_EXTEND`, the verified-index handle, the trust file and the machine set (§ Scopes, § Which Stage Verifies What) | #2147 |
@@ -173,8 +172,8 @@ holds to code it runs (§ Code with no signer).
 | **Tampering.** Change the bytes of a signed object. | The signed attributes carry the SHA-512 of the body and the body's length; the verifier hashes the bytes it will load. | None within the chain. |
 | **Signature substitution.** Copy a valid record onto another body. | The record signs the body's hash, so it verifies only over the body it was made for. | None. |
 | **Object swap.** Put one legitimately signed object where another is expected (a signed program in place of a service, `fatfs` in place of `procmgr`). | The signed attributes carry the object's roles and name; the verifier requires a role its caller accepts and the name it is loading. | An image packed with a test harness in its `init` slot carries the harness signed `init` (§ Signing); a system whose store trusts the key that signed that image boots the harness if it is copied into its own `init` slot. |
-| **Replay.** Replace an object with an older, legitimately signed one that has a known vulnerability. | The signed attributes carry a security version; the trust store sets a floor, a key's certificate bounds the versions it may sign, and a compromised key is revoked. The floor binds the release-line roles alone (§ Rollback Floor). Design intent (#2128, #2156): an app's freshness is its set's `sequence`, and a machine statement's its index's `sequence` (§ Seals and Sets, § Scopes). | Design intent: an older signed set or provisioning statement restored while the system is off is accepted: a set's `sequence` is held within one boot, and a statement's, kept in machine state (#2156), is restored with it by the same writer; until the local signer's counter ([#1416](https://github.com/kottlerg/seraph/issues/1416)). Without Secure Boot, a whole older image boots whose bootloader ignores the machine's floor in firmware storage (§ Rollback Floor); with it, every Seraph bootloader the firmware admits refuses itself below that floor. A platform whose firmware refuses the floor's write, or fails its read, never raises the machine's floor, so there even under Secure Boot a whole older image boots, its bootloader carrying its own lower floor. On riscv64 and on x86_64's OVMF built without SMM the running system can lower or delete the machine's floor, with the same result (§ Rollback Floor). |
-| **Key compromise.** Steal a signing key. | A key signs only the object roles and security versions every link of its chain allows; the chain is at most three keys deep, a root, at most one intermediate and the signing key; each certificate's identifier prefix lies under its issuer's; a revoked key id at any link refuses the record; a certificate with a prefix holds the app role alone (§ Certificate Format). Design intent (#2128): an app key's prefix keeps it to its party's identifiers. | An intermediate's compromise is that of every key it certifies, which revoking its key id retires. Revocation reaches a system whose bootloader carries the updated trust store, or that has applied a trust request revoking the key id (§ Trust Store). A key trusted for the enrolment role enrols roots on every system that trusts it, so its compromise is that of the systems' stores. A locally generated root's compromise is its builder's own risk. |
+| **Replay.** Replace an object with an older, legitimately signed one that has a known vulnerability. | The signed attributes carry a security version; the trust store sets a floor, a key's certificate bounds the versions it may sign, and a compromised key is revoked. The floor binds the release-line roles alone (§ Rollback Floor). Design intent (#2141, #2156): an app's freshness is its set's `sequence`, and a machine statement's its index's `sequence` (§ Seals and Sets, § Scopes). | Design intent: an older signed set or provisioning statement restored while the system is off is accepted: a set's `sequence` is held within one boot, and a statement's, kept in machine state (#2156), is restored with it by the same writer; until the local signer's counter ([#1416](https://github.com/kottlerg/seraph/issues/1416)). Without Secure Boot, a whole older image boots whose bootloader ignores the machine's floor in firmware storage (§ Rollback Floor); with it, every Seraph bootloader the firmware admits refuses itself below that floor. A platform whose firmware refuses the floor's write, or fails its read, never raises the machine's floor, so there even under Secure Boot a whole older image boots, its bootloader carrying its own lower floor. On riscv64 and on x86_64's OVMF built without SMM the running system can lower or delete the machine's floor, with the same result (§ Rollback Floor). |
+| **Key compromise.** Steal a signing key. | A key signs only the object roles and security versions every link of its chain allows; the chain is at most three keys deep, a root, at most one intermediate and the signing key; each certificate's identifier prefix lies under its issuer's; a revoked key id at any link refuses the record; a certificate with a prefix holds the app role alone (§ Certificate Format). An app key's prefix keeps it to its party's identifiers in the seals it signs: a record whose chain's prefixes exclude the seal's identifier or a group is passed over (§ Verification); design intent: procmgr verifies seals so at create (#2131). | An intermediate's compromise is that of every key it certifies, which revoking its key id retires. Revocation reaches a system whose bootloader carries the updated trust store, or that has applied a trust request revoking the key id (§ Trust Store). A key trusted for the enrolment role enrols roots on every system that trusts it, so its compromise is that of the systems' stores. A locally generated root's compromise is its builder's own risk. |
 | **Verifier bypass.** Reach a path that loads without verifying, or that continues after a failed check. | Every check has one exit on failure and no fallback; the verifier returns the body only on success, and loaders read only what it returns. | None. |
 | **Carrier confusion.** Duplicate, nested, truncated or malformed trailers, or bytes after the trailer. | The footer and every record parse strictly; any parse error rejects the whole object; a body that itself ends in a trailer is rejected. | None. |
 | **TOCTOU.** Change the bytes between verification and use. | The verifier reads the object once into memory no other process can write, verifies that copy, and the loader parses and loads only from it. | None. |
@@ -334,8 +333,7 @@ role `n` of the table below, for bits 1 to 13. Bit 31 is `CERTIFY`, the right to
 certificates, valid in a `usage` alone and refused in a record's `roles`. Bit 0 and bits 14 to 30
 are no role: a set with any of them set is refused wherever it appears, until a role is defined for
 the bit. A record's `roles` has at least one role, and a set that holds kernel, init or enrolment
-holds no other role; design intent (#2128), nor does a set that holds app, whose name is an
-identifier.
+holds no other role, nor does a set that holds app, whose name is an identifier.
 
 | Role `n` | Name | Objects |
 |---|---|---|
@@ -348,7 +346,7 @@ identifier.
 | 7 | data | A data file procmgr verifies for its reader (§ Verifier Discipline) |
 | 8 | configuration | A policy-bearing configuration file, or a configuration directory's index, procmgr verifies for its consumer, or the bootloader as a bundle entry under `/system/config/` but a platform table (§ Configuration) |
 | 9 | enrolment | A trust request the bootloader applies to the enrolled trust store with no one present (§ Trust Store) |
-| 10 | app | The one role a certificate with a prefix holds (§ Certificate Format); design intent (#2128): an app's seal (§ Seals and Sets) |
+| 10 | app | The one role a certificate with a prefix holds (§ Certificate Format), and an app's seal (§ Seals and Sets) |
 | 11 | machine-configuration | Design intent (#2147): a file of a machine's provisioning statement, and its index (§ Scopes) |
 | 12 | owner-trust | Design intent (#2172): an owner's trust file, the index of its trust directory, and its set (§ Scopes) |
 | 13 | boot-configuration | The bundle's boot policy and its index (§ Configuration); design intent (#1416): as the machine's local signer signs them, and the per-machine storage statement |
@@ -361,18 +359,18 @@ A role is a permission the signer grants, not a place: an installed service the 
 carries service and boot module, and the bundle's copy of it is the same bytes.
 
 The `name` is `kernel` for a set holding kernel, `init` for a set holding init, `trust-request` for
-a set holding enrolment, design intent (#2128), the app's identifier for a set holding app (§ Seals
-and Sets), and for every other object its install path from the root of the root filesystem
+a set holding enrolment, the app's identifier for a set holding app (§ Seals and Sets), and for
+every other object its install path from the root of the root filesystem
 (`/system/services/svcmgr`), wherever the object lies, a bundle entry's included. Names are compared
 byte for byte, so each has one canonical form, in which the signer signs it and procmgr requires a
 creator to give it: 1 to 256 bytes of UTF-8, and either one of the three slot names or `/` followed
 by components separated by single `/` (an install path), each component nonempty, holding no `/` and
-no NUL, and neither `.` nor `..`, or, design intent (#2128), an identifier in the name form of §
-Seals and Sets. `objsig::name_is_canonical` is the one check of it, which xtask's signer and procmgr
-both call; procmgr accepts an install path alone. The comparison is case-exact: the root filesystem
-resolves names without regard to letter case, so a path spelled in another case reaches the same
-file, but no signature names that spelling, and procmgr refuses the object under it. A creator names
-an object by its install path as xtask installs it.
+no NUL, and neither `.` nor `..`, or an identifier in the name form of § Seals and Sets.
+`objsig::name_is_canonical` is the one check of it, which xtask's signer and procmgr both call;
+procmgr accepts an install path alone. The comparison is case-exact: the root filesystem resolves
+names without regard to letter case, so a path spelled in another case reaches the same file, but no
+signature names that spelling, and procmgr refuses the object under it. A creator names an object by
+its install path as xtask installs it.
 
 ### Hashed Bytes
 
@@ -382,49 +380,88 @@ nothing is skipped, so the canonical form needs no knowledge of the body's forma
 
 ### Seals and Sets
 
-Design intent, not yet implemented (#2128). What an app, its entries, a store and a set are is
-[application-model.md](application-model.md)'s (§ Apps, § Stores and sets); this section states
-what their signed formats hold and the rules a parser applies. The byte layouts are #2128's, which
-states them here.
+Implemented by [`shared/objsig`](../shared/objsig/README.md) (`objsig::app`): the parsers and
+encoders of the seal and the set, the hash tree, and the prefix check. What an app, its entries, a
+store and a set are is [application-model.md](application-model.md)'s (§ Apps, § Stores and sets);
+this section states what their signed formats hold, byte by byte, and the rules a parser applies.
+Each reader of them is design intent, marked where it is stated.
 
-**Identifier.** An app's identifier is at most 255 bytes: two or more components separated by
-single `.`, each component one or more of the bytes `a` to `z`, `0` to `9` and `-`, neither
-beginning nor ending with `-`. A parser refuses an identifier of one component wherever it reads
-one (a seal, a set row, an interpreter triple), so no identifier equals a fixed name of one
-component. A group takes the same form.
+**Name forms.** Every name of an app is ASCII, so no name has two spellings in UTF-8.
+
+- **Identifier.** An app's identifier is at most 255 bytes: two or more components separated by
+  single `.`, each component one or more of the bytes `a` to `z`, `0` to `9` and `-`, neither
+  beginning nor ending with `-`. A parser refuses an identifier of one component wherever it reads
+  one (a seal, a group, an interpreter triple, a set row), so no identifier equals a fixed name of
+  one component. A group takes the same form.
+- **Entry name.** 1 to 64 bytes of `a` to `z`, `0` to `9`, `.`, `_`, `+` and `-`, the first a
+  letter or a digit. A command name takes the same form.
+- **Path.** A file's path relative to the app's directory: 1 to 255 bytes of components separated
+  by single `/`, so no empty component and no leading or trailing `/`, each component one or more of
+  `A` to `Z`, `a` to `z`, `0` to `9`, `.`, `_`, `-` and `+`, not ending in `.`, so neither `.` nor
+  `..`, nor a name a FAT store strips a trailing dot from.
+- **Version.** 1 to 64 bytes of `A` to `Z`, `a` to `z`, `0` to `9`, `.`, `_`, `-` and `+`.
+
+**Key order.** A listing's keys (a line's path, an entry's name, a group, a command name, a row's
+identifier) compare byte by byte with ASCII letters folded to lower case, a key that ends first
+before the longer one. Every list is strictly ascending in it, so two keys equal under the fold are
+refused: no two lines name one file of a store that resolves names without regard to letter case.
+
+**Encoding.** Integers are little-endian. A string is a `u8` length, then its bytes. A tag is 16
+bytes, ASCII then NUL bytes. A structure is refused with bytes after its end.
+
+| Structure | Layout |
+|---|---|
+| Seal root | tag `seraph/seal/v1`; flags `u8` (bit 0 `library`, the others 0); identifier; version; group count `u8`, groups; entry count `u8`, entries ascending by name; contents of lines |
+| Entry | name; executable's path; `presents` `u8` (1 `terminal`, 2 `display`, 3 `none`); `callers` `u8` (1 `leader`, 2 `any`); flags `u8` (bit 0 `hidden`, bit 1 `runs-unsealed`, bit 2 `interpreter`, bit 3 interpreted, the others 0); for an interpreted entry its interpreter: root pin (64), identifier, entry name |
+| Line | path; role `u8` (6 program, 7 data, the role numbers of § Signed Attributes; any other refused); length `u64`; SHA-512 of the file (64); for a data file over 4,096 bytes, and no other, its tree root (64) |
+| Set root | tag `seraph/set/v1`; `sequence` `u64`; contents of rows |
+| Row | identifier; root pin (64); seal hash (64); flags `u8` (bit 0 `display`, the others 0); command count `u8`, command names ascending |
+| Contents | kind `u8`: 0, the items inline, a count `u16` then the items ascending by key; 1, sub-listings, a count `u8` of 1 to 255 then their references ascending by first key |
+| Reference | the first key of its sub-listing; its length `u32`, 1 to 64 KiB; its SHA-512 (64) |
+| Sub-listing | tag `seraph/seal/lst` (lines) or `seraph/set/lst` (rows); count `u16`, at least 1; the items ascending by key |
+
+A root is at most 32 KiB and a sub-listing at most 64 KiB, one verified read. A sub-listing is
+taken only under its reference: its length and its SHA-512 are the reference's, its first key is
+the reference's, and its last key lies before the next reference's first, so the keys ascend across
+the whole listing and no key is listed twice. A lookup (a seal's by path or by entry name, a set's
+by identifier) walks the root's items, or its references to the one sub-listing whose range holds
+the key and then that sub-listing's items, and matches the key byte for byte.
+
+**Hash tree.** A data file over one block, 4,096 bytes, carries the root of a hash tree over its
+blocks, so a reader checks one block without the rest. The file is split into blocks of 4,096
+bytes, the last of 1 to 4,096 bytes and not padded. The salt is the file's SHA-512, the line's own
+digest, and enters every hash, so a subtree of one file never stands in another's tree:
+
+- a leaf is SHA-512(`seraph/tree/blk` tag (16) || salt (64) || the block's bytes);
+- a node is SHA-512(`seraph/tree/node` tag (16) || salt (64) || the hashes of 1 to 64 children, in
+  order), each level taking the one below in runs of 64, the last run shorter, until one hash is
+  left, the top (a file of one block has no node, and its top is its leaf);
+- the descriptor is `seraph/tree/v1` tag (16) || the block size, 4,096, `u32` || the file's length
+  `u64` || salt (64) || top (64), 156 bytes, and the tree root is its SHA-512.
+
+The descriptor holds the length, so a truncated or extended file never verifies against the root.
+A file of up to 2^64 − 1 bytes has at most nine levels of nodes.
 
 **The seal** is an app's signed listing: a signed object whose record holds the app role alone,
-under the app's identifier as its name. Its body, the seal root, names:
+under the app's identifier as its name. Its body is the seal root. An entry's executable is a
+program-role line. A file the seal names is checked against its line by every reader (§
+Principles); a file it does not name is not the app's. The seal hash, which a set names, is the
+SHA-512 of the seal's body, so another party's record on the same seal leaves it unchanged. A seal
+passes on a record whose chain ends in the root the caller expects and whose prefixes, each under
+the longest non-empty one (§ Certificate Format, Prefix), hold the identifier and every group; a
+record under another root, or whose chain's prefixes exclude either, is passed over as any failing
+record is, so another party's record never blocks the seal (§ Verification, step 4).
+`objsig::app::verify_seal` verifies a seal so, under the root pin and the identifier the caller
+expects; design intent: procmgr calls it at create (#2131).
 
-- the identifier, equal to the record's name;
-- the app's version and its `library` mark;
-- its groups, each at most 255 bytes;
-- its entry table: per entry, its name, its executable's relative path, and its flags
-  (`presents`, `hidden`, `callers`, `runs-unsealed`, `interpreter`), and for an interpreted
-  entry its interpreter as (root pin, identifier, entry);
-- its file lines, one per file: the relative path, the role (program or data; a line in any other
-  role is refused at parse), the length, the SHA-512 of the file, and for a data file over one page
-  the root of a hash tree over its 4 KiB blocks, computed over a descriptor that holds the block
-  size, a salt and the length, so a truncated file never verifies.
-
-An app whose lines exceed one verified read lists sub-listings, each by the SHA-512 of its bytes,
-and each holding lines. An entry's executable is a program-role line. A file the seal names is
-checked against its line by every reader (§ Principles); a file it does not name is not the app's.
-The seal hash, which a set names, is the SHA-512 of the seal's body, so another party's record on
-the same seal leaves it unchanged. The identifier and every group lie under the longest non-empty
-prefix of the chain that signed the seal (§ Certificate Format, Prefix), so under each of its
-prefixes: `shared/objsig`'s prefix check takes the identifier, the groups and the chain's
-prefixes, and procmgr calls it at create (#2131).
-
-**A set** has the seal's shape: a signed root that carries a `sequence` and rows, each mapping an
-identifier to one (root pin, seal hash) with the app's listing (the command names of its unhidden
-`terminal` and `none` entries, and whether it has a `display` entry), and sub-listings by
-SHA-512 when its rows exceed one verified read. No identifier holds two rows. The `sequence` is
-the rollback floor of the set's apps within one boot (application-model.md § Stores and sets;
-§ Scopes, The machine set). A set's role and name follow its scope: the image set,
-`/system/config/apps.set`, is signed in the configuration role under its install path; the machine
-set is a file of the provisioning statement, in the machine-configuration role (§ Scopes); an
-owner's set is in the owner-trust role under its install path (#2172).
+**A set** maps each identifier to one (root pin, seal hash) with the app's listing: the command
+names of its unhidden `terminal` and `none` entries, and whether it has an unhidden `display` entry.
+No identifier holds two rows. Design intent: the `sequence` is the rollback floor of the set's apps
+within one boot (application-model.md § Stores and sets; § Scopes, The machine set; #2141, #2147).
+A set's role and name follow its scope: the image set, `/system/config/apps.set`, is signed in the
+configuration role under its install path (#2130); the machine set is a file of the provisioning
+statement, in the machine-configuration role (§ Scopes); an owner's set is in the owner-trust role
+under its install path (#2172).
 
 ---
 
@@ -881,7 +918,7 @@ system writes the store's flash directly and can lower or delete the floor for t
 release line (kernel, init, boot module, service, driver, program, data, configuration, enrolment;
 `objsig::RoleSet::RELEASE_LINE`), whatever else it holds, and no other record: app,
 machine-configuration, owner-trust and boot-configuration are bound by the freshness of their own
-kind, design intent: an app's by its set's `sequence` (§ Seals and Sets, #2128), a provisioning
+kind, design intent: an app's by its set's `sequence` (§ Seals and Sets, #2141), a provisioning
 statement's by its index's `sequence` (§ Scopes, #2156), and a boot configuration the local signer
 signs by its counter ([#1416](https://github.com/kottlerg/seraph/issues/1416)). The certificate
 ranges of a key's chain still bound every record it signs.
@@ -916,8 +953,8 @@ bootloader to verify.
 The verifier takes the object's bytes, the trust store, and what the caller expects: the set of
 roles it accepts, the name it is loading, and the architecture it runs. Design intent (#2147): for
 an app's seal, procmgr passes the boot store together with the creator's process-tree anchor set (§
-Scopes), and the verifier returns the prefixes of the chain that passed beside its anchor. It
-returns the body, with the attributes and the anchor of the record that passed, or one refusal.
+Scopes). It returns the body, with the attributes and the anchor of the record that passed, or one
+refusal.
 
 1. **Footer.** The object is at least 16 bytes long; its footer's magic and version match;
    `record_count` is 1 to `MAX_RECORDS`; `records_len` is at most the object's length less 16.
@@ -944,12 +981,19 @@ returns the body, with the attributes and the anchor of the record that passed, 
      and `roles` holds a role of the caller's set;
    - each certificate's prefix lies under its issuer's, and a certificate whose usage holds a role
      but app carries none;
-   - `name` and `arch` equal the caller's;
+   - `name` and `arch` equal the caller's, and `name` lies under the prefix of every certificate
+     of the chain (only an app record's chain carries one);
    - `body_len` and `body_hash` equal the body's length and hash;
    - `security_version` is at least the store's floor when `roles` holds a release-line role
      (§ Rollback Floor), and inside the range of every certificate of the chain;
    - `signature` verifies under the signing key as a composite signature, both halves
-     (§ Composite Signature).
+     (§ Composite Signature);
+   - for an app's seal, checked last: the anchor is the root the caller pins, and each group of the
+     seal root lies under the prefix of every certificate of the chain. The root is parsed for its
+     identifier and groups only once a record has passed every check above, at most once for the
+     object, so bytes no anchored key signed never reach the seal's parser; a signed root that does
+     not parse, or that names another identifier than the caller's, refuses the object (§ Seals and
+     Sets).
 5. **Refusal.** When no record passes, the object is refused. The refusal says whether any record
    named an anchor (by `signer_key_id` without a certificate, by the first certificate's
    `issuer_key_id` with one) and, when one did, the check the first such record failed, so a log
@@ -1061,9 +1105,10 @@ whatever name it gives.
 **Apps.** Design intent, not yet implemented (#2131). A process of a session is created from an
 app's entry through `CREATE_FROM_APP`, which carries the app's directory, the entry, and the root
 pin, identifier and seal hash the session's set holds for it. procmgr verifies the seal in the app
-role against the boot store together with the creator's process-tree anchor set (§ Scopes), and
-creates the process only when the chain ends in that root pin, the seal's identifier and hash are
-the ones given, and the identifier and groups lie under the chain's prefixes (§ Seals and Sets); it
+role against the boot store together with the creator's process-tree anchor set (§ Scopes), on a
+record whose chain ends in that root pin and whose prefixes hold the identifier and groups, passing
+over every other record (`objsig::app::verify_seal`; § Seals and Sets), and creates the process
+only when the seal's identifier and hash are the ones given; it
 checks the entry's executable against its seal line before it parses it. A session's creator holds
 the app role in its signature policy, and `CREATE_UNSEALED` where § Code with no signer allows it.
 What procmgr records of the process, its identity and entry, is

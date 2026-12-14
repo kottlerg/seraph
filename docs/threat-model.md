@@ -723,8 +723,10 @@ and the verifier), `shared/crypto` (the primitives), `core/boot/src/main.rs`,
 
 Planned mitigations, each design intent in [signing.md](signing.md) until its Issue builds it:
 
-- An identifier prefix on an app-only certificate, which keeps the key to its party's identifiers
-  in the seal it signs (`shared/objsig`; [#2128](https://github.com/kottlerg/seraph/issues/2128)).
+- An identifier prefix on an app-only certificate, which keeps the key to its party's identifiers in
+  the seal it signs: `shared/objsig` passes over a record whose chain's prefixes exclude the seal's
+  identifier or a group (`objsig::app::verify_seal`), and procmgr verifies seals so at create
+  (`services/procmgr`; [#2131](https://github.com/kottlerg/seraph/issues/2131)).
 - Tree sets: a machine or an owner root counts for the app role alone, and only in the process trees
   given it, through an anchor set procmgr builds once per tree from a statement it verified
   (`services/procmgr`; [#2147](https://github.com/kottlerg/seraph/issues/2147),
@@ -744,6 +746,12 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
   `TrustRequest::parse` with `enrol::Lock::decode`, `enrol::key_file_key`, and
   `index::Index::parse_as` under each names rule. CI's gating `fuzz` job
   runs it on a pull request whose change can affect it and the campaign for 30 minutes.
+- `objsig-app` (`xtask/fuzz/targets/src/bin/objsig-app.rs`) drives `objsig::property::app_holds`
+  over an input read as each name form, a seal root, a set root, a sub-listing of lines and of rows
+  opened under a reference, a file under its hash tree, and a name under prefixes, from the seeds in
+  `shared/objsig/fuzz/objsig-app/seeds/`: `app::Seal::parse`, `app::Set::parse`, `app::Listing`'s
+  parse and `open`, the lookups, `app::tree::tree_root` and the prefix check of a record. CI's
+  `fuzz` job runs it as it runs `objsig`.
 - The `proofs` modules of `shared/objsig/src/trailer.rs`, `shared/objsig/src/attrs.rs`,
   `shared/objsig/src/cert.rs`, `shared/objsig/src/prefix.rs`, `shared/objsig/src/store.rs` and
   `shared/objsig/src/enrol.rs` prove the same property by induction over each walk
@@ -759,6 +767,13 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
   second `MACHINE_LOCAL` on any, the order and lookup of revoked key ids on up to 3, and a key
   file's refusal by its length on any of up to 8 bytes. The loops that drive the steps, the SHA-512
   key id of each anchor and a key file's SHA-512 are left to the fuzz target.
+- The `proofs` modules of `shared/objsig/src/app/` prove `app_holds`'s steps: each name form on any
+  name of up to 4 or 6 bytes, the key order on any two keys of up to 3, the string cut on any input
+  of up to 5 bytes, a name under two prefixes on any of up to 5 and 3 bytes, the order of a key
+  after another and a sub-listing's range on any keys of up to 3 and 2 bytes, a reference on any
+  input of up to 72 bytes, a line on any of up to 141, an entry on any of up to 80 and a row on any
+  of up to 140, each with strings of up to 3 bytes, and the tree's shape on any length. The walks
+  over a root's and a sub-listing's items, and the tree's hashes, are left to `objsig-app`.
 - The primitives are tested against known-answer and Wycheproof vectors, `shared/objsig` is
   host-tested, and the booted `signing`, `rollback`, `enrolment` and `secureboot` cases boot each
   refusal ([testing.md](testing.md) § Gating).

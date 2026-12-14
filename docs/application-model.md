@@ -178,12 +178,13 @@ store `/data/machine/apps/` ([Filesystem Layout](filesystem-layout.md)), and an 
 with owner scope (#2172). An app's directory in a store is named by its seal hash in 128 lower-case
 hex digits, and holds the files its seal lists at their paths, the manifest among them at
 `manifest`, the signed seal at `seal`, and the seal's sub-listings at `seal.0` onwards, the 0-based
-position of each one's reference in the seal's root in decimal; no line of a seal names a path whose
-first component is one of those seal names, compared with letters folded to lower case, so no file
-of the app stands in for its seal (`objsig::app::store`). A set's sub-listings lie beside it, at its
-name followed by `.0` onwards in the same way. The view service serves an app's tree from its own
-store directory by seal hash, never from a directory a caller named, and checks every block against
-the seal after a copy into pages it alone owns.
+position of each one's reference in the seal's root in decimal. A store holds no seal with a line
+whose path's first component is one of those seal names, compared with letters folded to lower case
+(`objsig::app::store::is_reserved`), so no file of an app stands in for its seal: the seal's parser
+accepts such a line, and the store's writer refuses it, as xtask's packer does. A set's sub-listings
+lie beside it, at its name followed by `.0` onwards in the same way. The view service serves an
+app's tree from its own store directory by seal hash, never from a directory a caller named, and
+checks every block against the seal after a copy into pages it alone owns.
 
 **A set** is a signed listing that maps each identifier to one (root pin, seal hash) with the
 app's listing: the command names of its unhidden `terminal` and `none` entries, and whether it

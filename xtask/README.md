@@ -310,19 +310,20 @@ The packer (`src/apps/mod.rs`) takes an app's identifier, version, groups, entri
 their roles and contents, and writes its seal: one line per file, with its length, its SHA-512 and,
 for a data file over 4,096 bytes, its hash tree's root, the lines inline in the seal's root while
 they fit and in sub-listings otherwise. It refuses an app no reader would admit: a file in a role
-other than program or data, a path whose first component is a name the app's directory holds
-beside its files (`seal`, `seal.<n>`; `objsig::app::store`), two files of one path, no
-`manifest` file, an entry whose executable is no program-role file, an interpreted entry whose
-interpreter the set does not hold as an entry marked `interpreter`, a manifest that disagrees with
-the seal, and every form the seal's encoder refuses. It signs the seal with the app role alone
-under the identifier, and writes the app's directory, named by the seal hash in hex, with the files,
-the signed seal and its sub-listings. A set (`encode_set`) holds a row per app, the identifier,
-the pin of the root its seal's chain ends in, the seal hash, and the command names of its unhidden
-`terminal` and `none` entries, refuses two rows of one identifier, and carries the `sequence`
-`APP_SET_SEQUENCE`, 1 ([docs/signing.md](../docs/signing.md) § Seals and Sets says who raises it).
-The pack signs each set with the configuration role under its install path, and writes its
-sub-listings beside it as `<set>.0` onwards. The pack rewrites each store whole, so it holds
-exactly the directories of its set's rows.
+other than program or data, a path whose first component is a name the app's directory holds beside
+its files (`seal`, `seal.<n>`; `objsig::app::store`), two files of one path, no `manifest` file, an
+entry whose executable is no program-role file, an interpreted entry whose interpreter the set does
+not hold as an entry marked `interpreter`, and every form the seal's encoder refuses. Design intent:
+it also refuses a manifest that disagrees with the seal, once the manifest decoder lands (#2129);
+until then it checks only that the manifest is present (`src/apps/manifest.rs`). It signs the seal
+with the app role alone under the identifier, and writes the app's directory, named by the seal hash
+in hex, with the files, the signed seal and its sub-listings. A set (`encode_set`) holds a row per
+app, the identifier, the pin of the root its seal's chain ends in, the seal hash, and the command
+names of its unhidden `terminal` and `none` entries, refuses two rows of one identifier, and carries
+the `sequence` `APP_SET_SEQUENCE`, 1 ([docs/signing.md](../docs/signing.md) § Seals and Sets says
+who raises it). The pack signs each set with the configuration role under its install path, and
+writes its sub-listings beside it as `<set>.0` onwards. The pack rewrites each store whole, so it
+holds exactly the directories of its set's rows.
 
 The image set, `/system/config/apps.set`, and the image store, `/system/apps/`, hold no app, since
 no program of the image is one yet. The test sets (`src/apps/test_sets.rs`) are written when the
@@ -2014,10 +2015,11 @@ cargo xtask trust-request --clear
 
 Prints the values the line of an app's seal carries for a file, as the packer computes them
 ([docs/signing.md](../docs/signing.md) § Seals and Sets): its length, its SHA-512 and its hash
-tree's root, each in hex on a line of its own after its name. A seal's line carries the root only
-for a data file over one block, 4,096 bytes; for a shorter file the command prints the root with a
-note that a line carries none. It refuses an empty file, which has no tree. The tree is not written
-to a file: a reader computes it from the file and the root the line holds.
+tree's root, each on a line of its own after its name, the length in decimal and the two digests in
+hex. A seal's line carries the root only for a data file over one block, 4,096 bytes; for a shorter
+file the command prints the root with a note that a line carries none. It refuses an empty file,
+which has no tree. The tree is not written to a file: a reader computes it from the file and the
+root the line holds.
 
 ```
 cargo xtask hash-tree <file>

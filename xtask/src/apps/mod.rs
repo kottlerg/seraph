@@ -282,7 +282,8 @@ fn line_of(file: &FileSpec) -> Result<OwnedLine>
 /// admit: a line in a role other than program or data, a path not of the seal's
 /// form or reserved, two lines of one path under the key order, no manifest,
 /// an entry whose executable is not a program line, an interpreted entry
-/// `interpreters` does not admit, and a manifest that disagrees with the seal.
+/// `interpreters` does not admit, and, once the manifest decoder of #2129
+/// lands ([`manifest::agree`]), a manifest that disagrees with the seal.
 ///
 /// # Errors
 ///

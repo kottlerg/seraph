@@ -116,7 +116,13 @@ impl Client
             .build();
         // No ring is handed over before the open succeeds, so after any
         // refusal no leader holds one.
-        let Some(reply) = call(self.operator, &req)
+        let reply = call(self.operator, &req);
+        // The relay derivation is gone whatever the outcome: one the call
+        // moved has a stale handle, whose delete fails, and one a failed call
+        // or a refused transfer left here is freed (docs/ipc-design.md
+        // § Message Format).
+        let _ = syscall::cap_delete(relay);
+        let Some(reply) = reply
         else
         {
             stdio.refused();
@@ -222,7 +228,13 @@ impl Client
                 .cap(data)
                 .cap(space)
                 .build();
-            self.expect_success(&req, "SESSION_STDIO")?;
+            let answered = self.expect_success(&req, "SESSION_STDIO");
+            // The ring caps are gone whatever the outcome, as the relay above.
+            for cap in [memory, data, space]
+            {
+                let _ = syscall::cap_delete(cap);
+            }
+            answered?;
         }
         let req = IpcMessage::builder(sl::START_SESSION)
             .word(0, self.nonce)

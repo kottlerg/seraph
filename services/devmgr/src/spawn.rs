@@ -242,8 +242,9 @@ pub fn query_process(process_handle: u64, ipc_buf: *mut u64) -> Option<(u64, u64
 /// as a reason to try another queue; `InvalidState` when the copy cannot
 /// be derived (a `SYS_CAP_DERIVE` `OutOfMemory` is devmgr's own `CSpace`
 /// running out, not the queue, so it must not move the bind on), when the
-/// call fails, the copy released, or when procmgr refuses the bind
-/// otherwise (the child torn down already among the causes).
+/// call fails, or when procmgr refuses the bind otherwise (the child torn
+/// down already among the causes). The copy is released whatever the
+/// outcome.
 fn bind_fault_observer(
     process_handle: u64,
     eq: u64,
@@ -258,20 +259,19 @@ fn bind_fault_observer(
         .cap(post)
         .build();
     // SAFETY: every caller passes devmgr's registered IPC buffer.
-    match unsafe { ipc::ipc_call(process_handle, &msg, ipc_buf) }
+    let reply = unsafe { ipc::ipc_call(process_handle, &msg, ipc_buf) };
+    // The copy is gone whatever the outcome: one the call moved has a stale
+    // handle, whose delete fails, and one a failed call or a refused
+    // transfer left here is freed (docs/ipc-design.md § Message Format).
+    let _ = syscall::cap_delete(post);
+    match reply
     {
         Ok(reply) if reply.label == 0 => Ok(()),
         Ok(reply) if reply.label == ipc::procmgr_errors::OUT_OF_MEMORY =>
         {
             Err(syscall_abi::SyscallError::OutOfMemory as i64)
         }
-        Ok(_) => Err(syscall_abi::SyscallError::InvalidState as i64),
-        Err(_) =>
-        {
-            // The call did not transfer the copy.
-            let _ = syscall::cap_delete(post);
-            Err(syscall_abi::SyscallError::InvalidState as i64)
-        }
+        Ok(_) | Err(_) => Err(syscall_abi::SyscallError::InvalidState as i64),
     }
 }
 

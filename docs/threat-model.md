@@ -931,6 +931,14 @@ servers of a session's endpoints execute as built.
 
 **Gaps.**
 
+- Until the launcher handle ([#2132](https://github.com/kottlerg/seraph/issues/2132)),
+  `CREATE_FROM_APP` answers its creator as `CREATE_FROM_FILE` does, with the process handle and the
+  child's `Thread` cap, through which the creator can rewrite the child's code and registers before
+  or after its start. procmgr's record then names the app it verified and loaded, not the code that
+  runs: a creator whose policy holds the app role can run its own code under the identity of any
+  app it can create from, and through that child start the app's hidden entries and the programs of
+  its seal and read its files. The recorded identity, the hidden-entry rule and the own-program rule
+  hold today only against a creator that leaves its child's code as procmgr loaded it.
 - Whether `namespace` and `namespace:read` may reach other apps' settings, which hold their tokens
   and configuration, and the account's linger delegation `/unattended`, through which a broadly
   granted tool could plant input for code that runs while no one is logged in, is undecided; a

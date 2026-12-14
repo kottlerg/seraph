@@ -509,7 +509,11 @@ a server profile's leader. A process of an app's own identity may also start any
 of its own seal, the child recorded under that identity. Any process may read its own identity, and
 a creator its child's, through `QUERY_IDENTITY`. procmgr holds no set and decodes no manifest.
 
-The reply is today the process handle and the child's `Thread` cap, as `CREATE_FROM_FILE`'s. By
+The reply is today the process handle and the child's `Thread` cap, as `CREATE_FROM_FILE`'s,
+through which the creator can rewrite the child's code and registers before or after its start, so
+the recorded identity, the hidden-entry rule and the own-program rule hold today only against a
+creator that leaves its child's code as procmgr loaded it ([threat-model.md](threat-model.md)
+§ Sessions and Apps, Gaps). By
 design intent it is a launcher handle alone (§ Jobs and Job Control): no process handle and no
 capability of the child's threads reaches the creator, and procmgr refuses `START` of the child
 until the session's view service has committed its view

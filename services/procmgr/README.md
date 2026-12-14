@@ -68,6 +68,12 @@ procmgr/
   parsed; a refusal creates nothing (`SIGNATURE_REFUSED`). See
   [docs/ipc-interface.md](docs/ipc-interface.md) § Image Verification and
   [docs/signing.md](../../docs/signing.md) § Signature Policy in procmgr.
+- **Release check** — refuse a verified body whose `.note.seraph.release` note
+  declares no release the image serves, before anything is built for the
+  child (`RELEASE_NOT_SERVED`); the loader takes only a body that passed the
+  check, so every create makes it. See
+  [docs/ipc-interface.md](docs/ipc-interface.md) § Image Verification and
+  [docs/ipc-design.md](../../docs/ipc-design.md) § Interface Versions.
 - **Verified data reads** — copy a data file a process asks for
   (`READ_VERIFIED`) once into frames on that process's account, verify the
   copy in the one role the request names (data, configuration, driver, or a

@@ -87,6 +87,16 @@ creates the child only from an object that verifies under that name
   `SIGNATURE_REFUSED` (18) and logs one warning naming the name and the verifier's reason; the
   create releases everything it took, as any failed create does. A child takes its creator's
   policy, narrowed to programs when its own object's role set holds program.
+- **Served release.** procmgr then validates the verified body as an executable for this machine
+  (`INVALID_ELF` otherwise) and reads the release it declares in its `.note.seraph.release` note
+  with `elf::check_release`
+  ([abi/process-abi/README.md](../../../abi/process-abi/README.md) § Release note): a body with no
+  note, one whose note does not decode, or one declaring a release newer than the image's
+  (`process_abi::RELEASE`) or older than the oldest it serves (`process_abi::MIN_SERVED_RELEASE`)
+  is refused with `RELEASE_NOT_SERVED` (24) before any address space is built, and procmgr logs
+  one warning naming the name, the cause and the releases the image serves. The loader takes only
+  a body that passed this check (`process::ServedBody`), so every create, whatever its label,
+  makes it once.
 - **Release.** The copy's frames return to memmgr (`RELEASE_MEMORY_CAPS`) once the segments are
   copied into the child's own frames, or into its binary's image object
   ([README.md](../README.md#image-sharing) § Image Sharing), whether the create succeeds or fails.
@@ -170,6 +180,7 @@ holds a handle to it.
 | 18 | `SIGNATURE_REFUSED` | The object does not verify under the name, in a role of the creator's signature policy, for this architecture (§ Image Verification) |
 | 21 | `LIMIT` | The max of the child's budget node or of an ancestor refused a charge procmgr made on the child's account (`memmgr_errors::LIMIT`): a kernel-object slab, a page, the argv and env copy, the copy of the object or a shared attachment, against the node's `CREATE_MEMORY_MAX`, the node a `CREATE_CHARGE_NODE` handle names, or the creator's own node (**Memory max and reserve**, § Label 1); or the child's node would go under a node already `memmgr_labels::MAX_NODE_DEPTH` deep (memmgr's `REGISTER_PROCESS` refused with `LIMIT`); the child is not created and its pages are returned |
 | 23 | `NOT_RESTORABLE` | With `CREATE_RESTORE`: the object carries no checkpoint mark, or is not a complete checkpoint of the verified body (**Restore** below) |
+| 24 | `RELEASE_NOT_SERVED` | The verified body declares no release this image serves: it has no release note, its note does not decode, or it declares a release newer than the image's or older than `MIN_SERVED_RELEASE` (§ Image Verification) |
 
 **argv and env.** The label's bit 29 (`CREATE_ARGV_ENV`, in the window shared with
 `CREATE_FROM_FILE`) marks a request that carries the child's argv and env in a Memory cap the caller
@@ -742,6 +753,7 @@ included, as for `CREATE_PROCESS`.
 | 18 | `SIGNATURE_REFUSED` | As for `CREATE_PROCESS` (§ Image Verification) |
 | 21 | `LIMIT` | As for `CREATE_PROCESS` (§ Label 1), or the max of the read session's node or of an ancestor's refused the session, the open or a read (**Read session**) |
 | 23 | `NOT_RESTORABLE` | With `CREATE_RESTORE`: the object carries no checkpoint mark, or is not a complete checkpoint of the verified body (**Restore**, § Label 1) |
+| 24 | `RELEASE_NOT_SERVED` | As for `CREATE_PROCESS` (§ Image Verification) |
 
 ### Label 25: `BIND_DEATH_OBSERVER`
 

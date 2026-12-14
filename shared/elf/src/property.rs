@@ -22,11 +22,12 @@ use crate::{
     DT_JMPREL, DT_NULL, DT_PLTRELSZ, DT_REL, DT_RELA, DT_RELAENT, DT_RELASZ, DT_RELR, DT_RELRSZ,
     EM_RISCV, EM_X86_64, ET_DYN, ET_EXEC, Elf64Ehdr, ElfError, ElfKind, MAX_STREAMING_STRTAB,
     PT_DYNAMIC, PT_GNU_RELRO, PT_LOAD, PT_TLS, R_RISCV_RELATIVE, R_X86_64_RELATIVE,
-    RELA_ENTRY_SIZE, RelaTable, SHT_NOTE, apply_relative_relocs, decode_rela, entry_point,
-    find_note, find_note_streaming, load_segments, load_span, parse_stack_note, rela_table,
-    relative_relocs, reloc_target_in_span, relro_span, tls_segment, validate, validate_executable,
-    validate_relative_relocs,
+    RELA_ENTRY_SIZE, RelaTable, ReleaseRefusal, SHT_NOTE, apply_relative_relocs, check_release,
+    decode_rela, entry_point, find_note, find_note_streaming, load_segments, load_span,
+    parse_stack_note, rela_table, relative_relocs, release_of, reloc_target_in_span, relro_span,
+    served, tls_segment, validate, validate_executable, validate_relative_relocs,
 };
+use process_abi::Release;
 
 /// Bytes of the ELF header.
 const EHDR_BYTES: usize = 64;
@@ -65,6 +66,13 @@ pub(crate) const STACK: Note = Note {
     ntype: process_abi::NT_SERAPH_STACK,
 };
 
+/// The release note, which [`check_release`] locates.
+pub(crate) const RELEASE_NOTE: Note = Note {
+    section: process_abi::SERAPH_RELEASE_NOTE_SECTION,
+    owner: process_abi::SERAPH_NOTE_OWNER,
+    ntype: process_abi::NT_SERAPH_RELEASE,
+};
+
 /// Check the parsers' contract on `input` read as an ELF image: the header
 /// checks for each supported machine and, past an accepted header, every
 /// program-header fold, the relocation table and its records, their
@@ -90,6 +98,16 @@ pub fn elf_holds(input: &[u8])
     phdr_read_holds(input, EHDR_BYTES, first);
     note_walk_holds(input, &STACK);
     section_name_holds(input, first, &STACK);
+    release_of_holds(
+        input
+            .get(..process_abi::RELEASE_NOTE_DESC_BYTES)
+            .unwrap_or(input),
+    );
+    let release = |at| model_release_at(input, at);
+    if let (Some(release), Some(oldest), Some(newest)) = (release(0), release(12), release(24))
+    {
+        served_holds(release, oldest, newest);
+    }
     steps_hold(input);
     let span_min = le_u64(input, 0).unwrap_or(0);
     let span_end = le_u64(input, 8).unwrap_or(u64::MAX);
@@ -119,6 +137,8 @@ pub(crate) fn image_holds(ehdr: &Elf64Ehdr, data: &[u8], machine: u16)
     }
     notes_holds(ehdr, data, &STACK);
     stack_note_holds(ehdr, data);
+    notes_holds(ehdr, data, &RELEASE_NOTE);
+    release_note_holds(ehdr, data);
     streaming_holds::<NOTE_BUF, MAX_STREAMING_STRTAB>(ehdr, data, &STACK);
     failed_reads_hold::<NOTE_BUF, MAX_STREAMING_STRTAB>(ehdr, data, &STACK);
 }
@@ -1130,6 +1150,98 @@ pub(crate) fn stack_pages_holds(desc: &[u8])
         pages,
         "another stack size was read from a descriptor"
     );
+}
+
+/// [`check_release`] refuses an image without the first release-note record
+/// [`expected_desc`] finds as having no note, one whose descriptor
+/// [`release_of`] does not decode as malformed, and judges any other by
+/// [`served_holds`]'s model against the releases this build serves.
+pub(crate) fn release_note_holds(ehdr: &Elf64Ehdr, data: &[u8])
+{
+    let expected = match expected_desc(ehdr, data, &RELEASE_NOTE)
+    {
+        None => Err(ReleaseRefusal::NoNote),
+        Some(desc) => match model_release(desc)
+        {
+            None => Err(ReleaseRefusal::Malformed),
+            Some(release) => model_served(
+                release,
+                process_abi::MIN_SERVED_RELEASE,
+                process_abi::RELEASE,
+            ),
+        },
+    };
+    assert_eq!(
+        check_release(ehdr, data),
+        expected,
+        "another release judgement was made"
+    );
+}
+
+/// [`release_of`] reads three little-endian `u32`s, major, minor and patch,
+/// of a descriptor of `process_abi::RELEASE_NOTE_DESC_BYTES` bytes, and
+/// nothing of any other.
+pub(crate) fn release_of_holds(desc: &[u8])
+{
+    assert_eq!(
+        release_of(desc),
+        model_release(desc),
+        "another release was read"
+    );
+}
+
+/// [`served`] admits `release` exactly when it lies from `oldest` to
+/// `newest` in the order of (major, minor, patch) compared as a tuple,
+/// refusing a later one as newer and an earlier one as older.
+pub(crate) fn served_holds(release: Release, oldest: Release, newest: Release)
+{
+    assert_eq!(
+        served(release, oldest, newest),
+        model_served(release, oldest, newest),
+        "another release was served"
+    );
+}
+
+/// The model of [`release_of`].
+fn model_release(desc: &[u8]) -> Option<Release>
+{
+    if desc.len() != process_abi::RELEASE_NOTE_DESC_BYTES
+    {
+        return None;
+    }
+    model_release_at(desc, 0)
+}
+
+/// The release whose three components lie at `at` of `data`.
+fn model_release_at(data: &[u8], at: usize) -> Option<Release>
+{
+    Some(Release {
+        major: le_u32(data, at)?,
+        minor: le_u32(data, at.checked_add(4)?)?,
+        patch: le_u32(data, at.checked_add(8)?)?,
+    })
+}
+
+/// The model of [`served`].
+fn model_served(
+    release: Release,
+    oldest: Release,
+    newest: Release,
+) -> Result<Release, ReleaseRefusal>
+{
+    let order = |r: Release| (r.major, r.minor, r.patch);
+    if order(release) > order(newest)
+    {
+        Err(ReleaseRefusal::Newer(release))
+    }
+    else if order(release) < order(oldest)
+    {
+        Err(ReleaseRefusal::Older(release))
+    }
+    else
+    {
+        Ok(release)
+    }
 }
 
 /// The reader [`find_note_streaming`] gets in the checks: `data`'s bytes from

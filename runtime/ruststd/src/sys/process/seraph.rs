@@ -1861,6 +1861,9 @@ fn map_procmgr_error(code: u64) -> io::Error {
         procmgr_errors::NOT_RESTORABLE => {
             io::Error::new(io::ErrorKind::Unsupported, "NOT_RESTORABLE")
         }
+        procmgr_errors::RELEASE_NOT_SERVED => {
+            io::Error::new(io::ErrorKind::Unsupported, "RELEASE_NOT_SERVED")
+        }
         procmgr_errors::UNKNOWN_OPCODE => io::Error::other("UNKNOWN_OPCODE"),
         other => io::Error::other(format!("procmgr error {other}")),
     }

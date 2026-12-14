@@ -95,5 +95,11 @@ pub const NOT_QUIESCED: u64 = 22;
 /// checkpoint mark or is not a checkpoint of the verified body. Nothing is
 /// created or kept.
 pub const NOT_RESTORABLE: u64 = 23;
+/// A create refused because the verified binary declares no release this
+/// image serves: it carries no release note, one that does not decode, or
+/// one declaring a release outside `process_abi::MIN_SERVED_RELEASE` to
+/// `process_abi::RELEASE` (docs/ipc-design.md § Interface Versions).
+/// Nothing was created.
+pub const RELEASE_NOT_SERVED: u64 = 24;
 /// Unknown opcode on procmgr endpoint.
 pub const UNKNOWN_OPCODE: u64 = 0xFFFF;

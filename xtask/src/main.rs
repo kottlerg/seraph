@@ -79,6 +79,7 @@ mod qemu;
 mod qemu_gdb;
 mod qmp;
 mod regex;
+mod release_note;
 mod rust_src;
 mod secure_boot;
 mod signing;

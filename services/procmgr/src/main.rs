@@ -3058,7 +3058,8 @@ struct CreateRequest<'a>
 /// argv and env, read its object once into a buffer on its account
 /// ([`image::read_module`], [`image::read_file`]), verify the copy under the
 /// request's name and `sched`'s signature policy ([`image::verify`]), narrow
-/// the policy by the verified role set, and load the verified body
+/// the policy by the verified role set, check that the image serves the
+/// body's release ([`process::ServedBody::check`]), and load the body
 /// (`process::create_process_from_bytes`), its read-only segments shared with
 /// the binary's other instances unless the label sets
 /// `procmgr_labels::CREATE_PRIVATE_IMAGE`. The buffer goes back to memmgr
@@ -3080,7 +3081,9 @@ struct CreateRequest<'a>
 /// deep), `OUT_OF_MEMORY` when memmgr does not register the child
 /// otherwise; the argv/env
 /// copy's code ([`process::ArgvEnvCopyError::code`]); the read's code;
-/// `SIGNATURE_REFUSED` when the object does not verify; the load's code;
+/// `SIGNATURE_REFUSED` when the object does not verify; `INVALID_ELF` or
+/// `RELEASE_NOT_SERVED` when the body is refused by its check; the load's
+/// code;
 /// for a restore, the checkpoint's codes (`INVALID_ARGUMENT` for a handle
 /// memmgr does not take, `NOT_RESTORABLE` for an object or a layout that
 /// is not a restorable checkpoint of this body) and the regions'.
@@ -3160,6 +3163,8 @@ fn create_child(
         .map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?;
     sched.sign_roles =
         process_table::sign_policy::child_roles(sched.sign_roles, verified.attrs.roles);
+    // Every create loads only a body the image serves.
+    let body = process::ServedBody::check(verified.body, request.name)?;
 
     let universals = process::UniversalCaps {
         procmgr_endpoint: ctx.self_endpoint,
@@ -3189,7 +3194,7 @@ fn create_child(
         process::Sharing::of_label(request.label)
     };
     let mut result = process::create_process_from_bytes(
-        verified.body,
+        body,
         ctx.self_aspace,
         &ctx.tables,
         ctx.self_endpoint,

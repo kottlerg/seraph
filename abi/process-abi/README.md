@@ -281,6 +281,42 @@ map the pages the binary's `PT_TLS` memsz needs (`tls_block_layout`) and refuse 
 
 The on-disk shape is read by `elf::parse_stack_note`, which parses an image held in memory.
 
+## Release note (`.note.seraph.release`)
+
+Every binary declares the release it was built for in an ELF note in section
+`.note.seraph.release`, of type `NT_SERAPH_RELEASE` (3) and owner `seraph`, whose descriptor is
+a `Release`: `major`, `minor` and `patch`, each a little-endian `u32`, in
+`RELEASE_NOTE_DESC_BYTES` (12) bytes. The release is `RELEASE`, the project version this crate
+inherits from the workspace ([docs/conventions.md](../../docs/conventions.md) § Project version),
+read at compile time from Cargo's `CARGO_PKG_VERSION_MAJOR`, `_MINOR` and `_PATCH`; a component
+that is not a decimal `u32` fails the build.
+
+This crate emits the note itself: `RELEASE_NOTE`, a `#[used] #[link_section =
+".note.seraph.release"]` static of type `ReleaseNote`, compiled for Seraph's targets only. Every
+userspace binary links this crate (a std-built one through std, which depends on it; memmgr, init
+and ktest directly or through `shared/process-layout`), so every one carries the note and none
+names it. A std-built binary that also depends on this crate links it twice and carries two
+identical records; the decoder reads the first. No userspace image links with a linker script, so
+the linker places the section by its name, as it places `.note.seraph.stack`
+([docs/build-system.md](../../docs/build-system.md) § Custom Targets), and the strip keeps it
+(§ Symbols Store there).
+
+`MIN_SERVED_RELEASE` is the oldest release an image of this build serves. Before v1.0.0 it is
+`RELEASE`; from v1.0.0 it rises only at a release whose notes announce it
+([docs/conventions.md](../../docs/conventions.md) § ABI / wire-protocol versions). Two const
+assertions hold it: it is never above `RELEASE`, and before v1.0.0 it equals it.
+
+procmgr checks the note of every binary it creates a process from, after the signature check and
+before it builds anything for the child, with `elf::check_release`: a binary with no note, one
+whose descriptor is not exactly one `Release`, or one declaring a release newer than `RELEASE` or
+older than `MIN_SERVED_RELEASE` is refused with `RELEASE_NOT_SERVED`
+([services/procmgr/docs/ipc-interface.md](../../services/procmgr/docs/ipc-interface.md)
+§ Image Verification). The note lies in the signed body, so it changes only with a new signature.
+memmgr and procmgr, which init loads before procmgr exists, are held to the image's release at
+build time instead: every pack's image check reads the note of each binary on the root partition,
+the bundle's entries among them, with the same decoder ([xtask/README.md](../../xtask/README.md)
+§ The image check).
+
 ---
 
 ## Versioning
@@ -307,6 +343,8 @@ process-abi/
                     # ARGV_ENV_MAX_PAGES, ARGV_ENV_MAX_BYTES);
                     # StartupInfo (the memmgr runtime's view); the stack-size note
                     # (StackNote, the stack_pages! macro, stack-page bounds); the
+                    # release note (Release, RELEASE, MIN_SERVED_RELEASE,
+                    # ReleaseNote, RELEASE_NOTE); the
                     # main-thread TLS bound and TLS block helpers (tls_block_layout,
                     # tls_install_tcb)
 ```

@@ -413,8 +413,11 @@ After bootstrap, every process is created by procmgr. The flow:
    name the caller gave
    ([procmgr IPC interface](../services/procmgr/docs/ipc-interface.md#image-verification)
    § Image Verification); a refusal replies `SIGNATURE_REFUSED` and
-   creates nothing. It then validates the verified ELF's headers, draws
-   the image load bias, and computes the segment layout
+   creates nothing. It then validates the verified ELF's headers and
+   checks the release its `.note.seraph.release` note declares, refusing
+   with `RELEASE_NOT_SERVED` a binary of a release the image does not
+   serve ([abi/process-abi/README.md](../abi/process-abi/README.md)
+   § Release note), draws the image load bias, and computes the segment layout
    and relocation plan (PIE; see
    [userspace-memory-model.md](userspace-memory-model.md) "Image
    Placement").

@@ -750,6 +750,10 @@ pub fn command_phases() -> &'static [Phase]
             run: create_from_file_refuses_wrong_name_phase,
         },
         Phase {
+            name: "procmgr_release_refusals",
+            run: procmgr_release_refusals_phase,
+        },
+        Phase {
             name: "death_queue_growth",
             run: death_queue_growth_phase,
         },
@@ -2588,6 +2592,69 @@ pub fn create_from_file_refuses_wrong_name_phase(_: &Caps)
         procmgr_errors::SIGNATURE_REFUSED,
         "CREATE_FROM_FILE under a different name",
     );
+}
+
+/// procmgr refuses to create a process from a binary that declares no release
+/// this image serves, with `RELEASE_NOT_SERVED` and no child, whatever the
+/// create: a `CREATE_FROM_FILE` and a `CREATE_PROCESS` from a grant of each
+/// release fixture (`svctest_fixtures::RELEASE_FIXTURES`), signed like every
+/// fixture, so each passes the signature check and reaches the release check.
+/// Every outcome is logged before any is asserted, so one run shows them all.
+pub fn procmgr_release_refusals_phase(_: &Caps)
+{
+    use ipc::{procmgr_errors, procmgr_labels};
+
+    let procmgr = startup_info().procmgr_endpoint;
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let mut outcomes = Vec::new();
+    for fixture in svctest_fixtures::RELEASE_FIXTURES
+    {
+        let name = fixture.path.rsplit('/').next().unwrap_or(fixture.path);
+        let programs = fixture_programs_dir();
+        let (file, _, size) =
+            crate::ipc_util::ns::ns_lookup(programs, name.as_bytes(), 0xFFFF, ipc_buf)
+                .unwrap_or_else(|e| panic!("ns_lookup {} failed ({e:?})", fixture.path));
+        let _ = syscall::cap_delete(programs);
+        let reply = create_call(
+            procmgr,
+            procmgr_labels::CREATE_FROM_FILE,
+            &[size],
+            fixture.path,
+            &[file],
+        )
+        .expect("raw CREATE_FROM_FILE call failed");
+        outcomes.push((format!("CREATE_FROM_FILE of {}", fixture.path), reply));
+
+        let image = std::fs::read(fixture.path)
+            .unwrap_or_else(|e| panic!("reading {} failed ({e})", fixture.path));
+        let len = image.len() as u64;
+        let pages = len.div_ceil(syscall_abi::PAGE_SIZE);
+        let (grant, region_id) = super::memmgr::try_request_contiguous(
+            u32::try_from(pages).expect("page count fits u32"),
+        )
+        .unwrap_or_else(|label| panic!("REQUEST_MEMORY_CAPS status {label:#x}"));
+        edit_grant(grant, pages, image.len(), &|dst| {
+            dst.copy_from_slice(&image);
+        });
+        let reply = create_process_of_grant(grant, len, Some(fixture.path));
+        super::memmgr::release_grant(grant, region_id);
+        outcomes.push((format!("CREATE_PROCESS of {}", fixture.path), reply));
+    }
+    for (what, reply) in &outcomes
+    {
+        std::os::seraph::log!(
+            "procmgr_release_refusals: {what}: replied {} with {} caps",
+            reply.label,
+            reply.caps().len()
+        );
+    }
+    // Defect guarded: a binary with no release note, one that does not
+    // decode, or one of a release the image does not serve, created by
+    // either create.
+    for (what, reply) in &outcomes
+    {
+        assert_refused(reply, procmgr_errors::RELEASE_NOT_SERVED, what);
+    }
 }
 
 /// `CONFIGURE_PIPE` cells on a child created (and never started) through raw

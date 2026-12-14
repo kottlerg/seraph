@@ -44,6 +44,7 @@ xtask/
 │   │                           #   and the report of QEMU's exit under a harness
 │   ├── host_lock.rs            # Host launch rules: the lock, the load check, admission
 │   ├── image_check.rs          # The check every pack makes of the images it wrote (fsck.fat, ESP)
+│   ├── release_note.rs         # The release note's rule for each binary; the release fixtures
 │   ├── layers.rs               # The layer record: the class of each path, which sets the CI
 │   │                           #   cells a change to it owes (cells)
 │   ├── log_lint.rs             # The log message lint of the build's lint pass
@@ -723,6 +724,15 @@ built on the `fatfs` service's decoders) and checks that the root and data parti
 the kind of image the pack wrote holds (the image's kind, below), each file placed by its install
 path as the layer record's install rows place it (`src/layers.rs`). It fails naming every file the
 kind does not hold and every file no install row places.
+
+It then reads the release note of every ELF file on the root and data partitions outside
+`/system/kernel/` (the kernel and the bootloader, which neither procmgr nor init loads) with the
+decoder procmgr refuses a create with (`elf::check_release`, `src/release_note.rs`;
+[abi/process-abi/README.md](../abi/process-abi/README.md) § Release note): each must declare the
+image's release, apart from the release fixtures `svctest_fixtures::RELEASE_FIXTURES` lists, each of
+which must be refused exactly as listed. The build derives those from the installed `spawn-target`,
+changing the fields of its release-note records and no other byte. It fails naming every binary
+judged otherwise, with its judgement.
 
 It then makes the check every pack makes of the ESP it composes (`src/esp.rs`), of the image this
 time ([docs/boot-media.md](../docs/boot-media.md) § The ESP): the bootloader at both of its paths

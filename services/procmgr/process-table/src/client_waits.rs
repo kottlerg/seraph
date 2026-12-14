@@ -32,7 +32,7 @@ pub enum Waiter
     File,
 }
 
-/// Why [`ClientWaits::enter`] refused an app request.
+/// Why [`ClientWaits::enter_app`] refused an app request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitRefusal
 {
@@ -64,43 +64,43 @@ impl ClientWaits
         }
     }
 
-    /// Count the request `waiter` in flight, until [`Self::leave`].
+    /// Count an app request of the sender `badge` in flight, until
+    /// [`Self::leave`].
     ///
     /// # Errors
     ///
-    /// For an app request, [`WaitRefusal::SenderBusy`] when its sender has
-    /// one in flight, and [`WaitRefusal::Full`] when [`WAITS_MAX`] requests
-    /// are in flight; nothing is counted then. A file request is always
-    /// counted.
-    pub fn enter(&mut self, waiter: Waiter) -> Result<(), WaitRefusal>
+    /// [`WaitRefusal::SenderBusy`] when the sender has one in flight, and
+    /// [`WaitRefusal::Full`] when [`WAITS_MAX`] requests of any kind are;
+    /// nothing is counted then.
+    pub fn enter_app(&mut self, badge: u64) -> Result<(), WaitRefusal>
     {
-        match waiter
+        if self.apps.contains(&Some(badge))
         {
-            Waiter::App { badge } =>
-            {
-                if self.apps.contains(&Some(badge))
-                {
-                    return Err(WaitRefusal::SenderBusy);
-                }
-                if self.total >= WAITS_MAX
-                {
-                    return Err(WaitRefusal::Full);
-                }
-                let slot = self
-                    .apps
-                    .iter_mut()
-                    .find(|slot| slot.is_none())
-                    .ok_or(WaitRefusal::Full)?;
-                *slot = Some(badge);
-            }
-            Waiter::File =>
-            {}
+            return Err(WaitRefusal::SenderBusy);
         }
+        if self.total >= WAITS_MAX
+        {
+            return Err(WaitRefusal::Full);
+        }
+        let slot = self
+            .apps
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(WaitRefusal::Full)?;
+        *slot = Some(badge);
         self.total = self.total.saturating_add(1);
         Ok(())
     }
 
-    /// The request `waiter`, which [`Self::enter`] counted, is done.
+    /// Count a file request in flight, until [`Self::leave`]: never
+    /// refused.
+    pub fn enter_file(&mut self)
+    {
+        self.total = self.total.saturating_add(1);
+    }
+
+    /// The request `waiter`, which [`Self::enter_app`] or
+    /// [`Self::enter_file`] counted, is done.
     pub fn leave(&mut self, waiter: Waiter)
     {
         if let Waiter::App { badge } = waiter
@@ -124,11 +124,11 @@ mod tests
     {
         let mut waits = ClientWaits::new();
         let one = Waiter::App { badge: 7 };
-        assert_eq!(waits.enter(one), Ok(()));
-        assert_eq!(waits.enter(one), Err(WaitRefusal::SenderBusy));
-        assert_eq!(waits.enter(Waiter::App { badge: 8 }), Ok(()));
+        assert_eq!(waits.enter_app(7), Ok(()));
+        assert_eq!(waits.enter_app(7), Err(WaitRefusal::SenderBusy));
+        assert_eq!(waits.enter_app(8), Ok(()));
         waits.leave(one);
-        assert_eq!(waits.enter(one), Ok(()));
+        assert_eq!(waits.enter_app(7), Ok(()));
     }
 
     // Defect caught: app requests taking the last worker, so procmgr serves
@@ -138,20 +138,14 @@ mod tests
     fn app_requests_leave_a_worker_free_of_every_waiting_request()
     {
         let mut waits = ClientWaits::new();
-        assert_eq!(waits.enter(Waiter::File), Ok(()));
-        assert_eq!(waits.enter(Waiter::File), Ok(()));
-        assert_eq!(waits.enter(Waiter::App { badge: 1 }), Ok(()));
-        assert_eq!(
-            waits.enter(Waiter::App { badge: 2 }),
-            Err(WaitRefusal::Full)
-        );
-        assert_eq!(waits.enter(Waiter::File), Ok(()));
+        waits.enter_file();
+        waits.enter_file();
+        assert_eq!(waits.enter_app(1), Ok(()));
+        assert_eq!(waits.enter_app(2), Err(WaitRefusal::Full));
+        waits.enter_file();
         waits.leave(Waiter::File);
-        assert_eq!(
-            waits.enter(Waiter::App { badge: 2 }),
-            Err(WaitRefusal::Full)
-        );
+        assert_eq!(waits.enter_app(2), Err(WaitRefusal::Full));
         waits.leave(Waiter::File);
-        assert_eq!(waits.enter(Waiter::App { badge: 2 }), Ok(()));
+        assert_eq!(waits.enter_app(2), Ok(()));
     }
 }

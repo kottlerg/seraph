@@ -12,9 +12,9 @@
 //! its sender chose.
 
 use alloc::vec::Vec;
+use objsig::app::MAX_LISTINGS;
 use objsig::app::store::LISTING_PREFIX;
 use objsig::app::{Digest, ROOT_MAX, ident};
-use objsig::app::{Line, MAX_LISTINGS};
 use objsig::enrol::Pin;
 use objsig::{Role, RoleSet, Signed, trailer};
 
@@ -169,14 +169,14 @@ pub fn is_seal_body(body: &[u8], seal_hash: &Digest) -> bool
     crypto::sha512(body) == *seal_hash
 }
 
-/// Whether `bytes` is the file `line` names: as long as the line states and
-/// with its SHA-512. A data file over one block is checked the same way,
-/// whole: procmgr reads such a file whole, so its hash tree, which lets a
-/// reader check one block alone, adds nothing.
+/// Whether `bytes` is the file a seal's line names by its `length` and
+/// SHA-512 `digest` (`objsig::app::Line`). A data file over one block is
+/// checked the same way, whole: procmgr reads such a file whole, so its hash
+/// tree, which lets a reader check one block alone, adds nothing.
 #[must_use]
-pub fn is_line_file(bytes: &[u8], line: &Line<'_>) -> bool
+pub fn is_line_file(bytes: &[u8], length: u64, digest: &Digest) -> bool
 {
-    u64::try_from(bytes.len()).ok() == Some(line.length) && crypto::sha512(bytes) == *line.digest
+    u64::try_from(bytes.len()).ok() == Some(length) && crypto::sha512(bytes) == *digest
 }
 
 /// Whether a line of `length` bytes is one a read hands over: 1 to `max`
@@ -364,7 +364,6 @@ impl SealCache
 mod tests
 {
     use super::*;
-    use objsig::app::LineRole;
     use objsig::{Arch, Attributes, RecordSpec, encode_trailer, split};
 
     // Defect caught: a call given the whole per-call bound after the
@@ -401,16 +400,11 @@ mod tests
     {
         let file = b"the app's data";
         let digest = crypto::sha512(file);
-        let line = Line {
-            path: b"data",
-            role: LineRole::Data,
-            length: file.len() as u64,
-            digest: &digest,
-            tree: None,
-        };
-        assert!(is_line_file(file, &line));
-        assert!(!is_line_file(&file[..4], &line));
-        assert!(!is_line_file(b"the app's dat!", &line));
+        let length = file.len() as u64;
+        assert!(is_line_file(file, length, &digest));
+        assert!(!is_line_file(&file[..4], length, &digest));
+        assert!(!is_line_file(&file[..4], 4, &digest));
+        assert!(!is_line_file(b"the app's dat!", length, &digest));
         assert!(!line_is_readable(0, 16));
         assert!(line_is_readable(16, 16));
         assert!(!line_is_readable(17, 16));

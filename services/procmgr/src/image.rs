@@ -26,6 +26,7 @@
 
 use crate::loader::{ScratchMapping, map_module};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors};
+use process_table::app_read::Deadline;
 use std::os::seraph::{ReservedRange, reserve_pages, unreserve_pages};
 use syscall_abi::{MSG_DATA_WORDS_MAX, PAGE_SIZE};
 
@@ -493,12 +494,13 @@ pub fn read_file(
     account: Account,
     ipc_buf: *mut u64,
     shape: Shape,
+    deadline: Deadline,
 ) -> Result<ImageBuffer, u64>
 {
     let memmgr = account.memmgr;
     // Dropped after the open, which closes first: the session ends with no
     // open in it.
-    let (mut session, session_cap) = match ReadSession::start(node_cap, account, ipc_buf)
+    let (mut session, session_cap) = match ReadSession::start(node_cap, account, ipc_buf, deadline)
     {
         Ok(started) => started,
         Err(code) =>
@@ -509,7 +511,7 @@ pub fn read_file(
     };
     let liveness = session.take_liveness();
     let _session = std::mem::DropGuard::new(session, move |s| s.end(ipc_buf));
-    let file = match vfs_open(node_cap, session_cap, ipc_buf)
+    let file = match vfs_open(node_cap, session_cap, ipc_buf, deadline)
     {
         Ok(file) => file,
         Err(code) =>
@@ -518,7 +520,7 @@ pub fn read_file(
             return Err(code);
         }
     };
-    let file = std::mem::DropGuard::new(file, move |file| vfs_close(file, ipc_buf));
+    let file = std::mem::DropGuard::new(file, move |file| vfs_close(file, ipc_buf, deadline));
     // Dropped before the open: the close then finds the session's liveness
     // cap gone and ends the session (fs-driver-protocol.md § Label 3), so its
     // charge has left the account before the read is answered.
@@ -530,12 +532,19 @@ pub fn read_file(
     let mut copied = 0usize;
     while copied < dst.len()
     {
-        let chunk = copy_cache_page(self_aspace, *file, ipc_buf, copied as u64, |page| {
-            // `copied` is below `dst.len()`.
-            let to = dst.get_mut(copied..)?;
-            let n = page.len().min(to.len());
-            Some((to.as_mut_ptr(), n))
-        })?;
+        let chunk = copy_cache_page(
+            self_aspace,
+            *file,
+            ipc_buf,
+            deadline,
+            copied as u64,
+            |page| {
+                // `copied` is below `dst.len()`.
+                let to = dst.get_mut(copied..)?;
+                let n = page.len().min(to.len());
+                Some((to.as_mut_ptr(), n))
+            },
+        )?;
         // `chunk` is at most `dst.len() - copied`.
         copied = copied.saturating_add(chunk);
     }
@@ -558,12 +567,13 @@ fn copy_cache_page(
     self_aspace: u64,
     file_cap: u64,
     ipc_buf: *mut u64,
+    deadline: Deadline,
     offset: u64,
     target: impl FnOnce(core::ops::Range<usize>) -> Option<(*mut u8, usize)>,
 ) -> Result<usize, u64>
 {
     let (memory_cap, bytes_valid, data_offset, cookie) =
-        vfs_read_memory(file_cap, ipc_buf, offset)?;
+        vfs_read_memory(file_cap, ipc_buf, deadline, offset)?;
     let copied = (|| {
         let mut page = ScratchMapping::map(self_aspace, memory_cap, 1, syscall::MAP_FROM_CAP)
             .map_err(|_| {
@@ -596,7 +606,7 @@ fn copy_cache_page(
         }
         Ok(n)
     })();
-    vfs_release_memory(file_cap, ipc_buf, cookie);
+    vfs_release_memory(file_cap, ipc_buf, deadline, cookie);
     copied
 }
 
@@ -642,14 +652,43 @@ pub fn verify<'a>(
 // ── File-cap calls ──────────────────────────────────────────────────────────
 
 /// Call the server of a caller-supplied file cap, bounded by
-/// [`FILE_CAP_CALL_TIMEOUT_MS`].
+/// [`FILE_CAP_CALL_TIMEOUT_MS`] and by what remains of `deadline`
+/// ([`client_call`]).
 ///
 /// # Safety
 /// `ipc_buf` is the calling thread's registered IPC buffer page.
-unsafe fn file_call(cap: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Result<IpcMessage, i64>
+unsafe fn file_call(
+    cap: u64,
+    msg: &IpcMessage,
+    ipc_buf: *mut u64,
+    deadline: Deadline,
+) -> Result<IpcMessage, i64>
 {
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
-    unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, FILE_CAP_CALL_TIMEOUT_MS) }
+    unsafe { client_call(cap, msg, ipc_buf, deadline) }
+}
+
+/// Call the server of a cap a sender supplied, or one such a server
+/// returned: bounded by [`FILE_CAP_CALL_TIMEOUT_MS`], and by what remains of
+/// `deadline` when that is less (`process_table::app_read::Deadline`). A
+/// call once less than a millisecond of the deadline remains is not made,
+/// and fails as an unanswered call does (`WouldBlock`). A timeout of 0
+/// would leave the call unbounded, so none is ever passed.
+///
+/// # Safety
+/// `ipc_buf` is the calling thread's registered IPC buffer page.
+pub unsafe fn client_call(
+    cap: u64,
+    msg: &IpcMessage,
+    ipc_buf: *mut u64,
+    deadline: Deadline,
+) -> Result<IpcMessage, i64>
+{
+    let timeout = deadline
+        .call_timeout(crate::now_ns(), FILE_CAP_CALL_TIMEOUT_MS)
+        .ok_or(syscall_abi::SyscallError::WouldBlock as i64)?;
+    // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
+    unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, timeout) }
 }
 
 /// Per-request correlation cookie for `FS_READ_MEMORY`: a random `u64` from
@@ -697,6 +736,7 @@ fn next_memory_cookie() -> Option<u64>
 fn vfs_read_memory(
     file_cap: u64,
     ipc_buf: *mut u64,
+    deadline: Deadline,
     offset: u64,
 ) -> Result<(u64, usize, usize, u64), u64>
 {
@@ -707,8 +747,8 @@ fn vfs_read_memory(
         .build();
 
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    let reply =
-        unsafe { file_call(file_cap, &msg, ipc_buf) }.map_err(|_| procmgr_errors::IO_ERROR)?;
+    let reply = unsafe { file_call(file_cap, &msg, ipc_buf, deadline) }
+        .map_err(|_| procmgr_errors::IO_ERROR)?;
     let bytes_valid = reply.word(0) as usize;
     let (kept, surplus) =
         process_table::fs_reads::read_memory_reply_caps(reply.label, bytes_valid, reply.caps());
@@ -740,7 +780,12 @@ impl ReadSession
     /// (`NODE_CHARGE_HANDLE`), and send it in `FS_SESSION` on `node_cap`.
     /// Returns the session and the session cap, which the open moves to the
     /// server. Every cap of a failure is deleted and the sub-node released.
-    fn start(node_cap: u64, account: Account, ipc_buf: *mut u64) -> Result<(Self, u64), u64>
+    fn start(
+        node_cap: u64,
+        account: Account,
+        ipc_buf: *mut u64,
+        deadline: Deadline,
+    ) -> Result<(Self, u64), u64>
     {
         let node = create_node(account, ipc_buf)?;
         let mut session = Self { node, liveness: 0 };
@@ -750,7 +795,7 @@ impl ReadSession
             session.end(ipc_buf);
             return Err(procmgr_errors::OUT_OF_MEMORY);
         };
-        match request_session(node_cap, charge, ipc_buf)
+        match request_session(node_cap, charge, ipc_buf, deadline)
         {
             Ok((session_cap, liveness)) =>
             {
@@ -853,13 +898,18 @@ fn node_call_cap(node: u64, label: u64, ipc_buf: *mut u64) -> Option<u64>
 /// # Errors
 /// [`process_table::fs_reads::fs_refusal`] of the server's refusal;
 /// `IO_ERROR` when the call fails or a success carries no two caps.
-fn request_session(node_cap: u64, charge: u64, ipc_buf: *mut u64) -> Result<(u64, u64), u64>
+fn request_session(
+    node_cap: u64,
+    charge: u64,
+    ipc_buf: *mut u64,
+    deadline: Deadline,
+) -> Result<(u64, u64), u64>
 {
     let msg = IpcMessage::builder(ipc::fs_labels::FS_SESSION)
         .cap(charge)
         .build();
     // SAFETY: `ipc_buf` is the calling thread's registered IPC buffer.
-    let reply = unsafe { file_call(node_cap, &msg, ipc_buf) };
+    let reply = unsafe { file_call(node_cap, &msg, ipc_buf, deadline) };
     // A handle the kernel did not move (a refused call) is still ours; a
     // moved one's slot is stale, and the delete is refused.
     let _ = syscall::cap_delete(charge);
@@ -883,13 +933,18 @@ fn request_session(node_cap: u64, charge: u64, ipc_buf: *mut u64) -> Result<(u64
 /// server refuses its page for want of memory
 /// ([`process_table::fs_reads::fs_refusal`]); `IO_ERROR` when the call fails
 /// or the server refuses otherwise, or the reply carries no open cap.
-fn vfs_open(node_cap: u64, session_cap: u64, ipc_buf: *mut u64) -> Result<u64, u64>
+fn vfs_open(
+    node_cap: u64,
+    session_cap: u64,
+    ipc_buf: *mut u64,
+    deadline: Deadline,
+) -> Result<u64, u64>
 {
     let msg = IpcMessage::builder(ipc::fs_labels::FS_OPEN)
         .cap(session_cap)
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    let reply = unsafe { file_call(node_cap, &msg, ipc_buf) };
+    let reply = unsafe { file_call(node_cap, &msg, ipc_buf, deadline) };
     // A session cap the kernel did not move is still procmgr's.
     let _ = syscall::cap_delete(session_cap);
     let _ = syscall::cap_delete(node_cap);
@@ -901,11 +956,11 @@ fn vfs_open(node_cap: u64, session_cap: u64, ipc_buf: *mut u64) -> Result<u64, u
 }
 
 /// Close an open file via its open cap, then delete the open cap.
-fn vfs_close(file_cap: u64, ipc_buf: *mut u64)
+fn vfs_close(file_cap: u64, ipc_buf: *mut u64, deadline: Deadline)
 {
     let msg = IpcMessage::new(ipc::fs_labels::FS_CLOSE);
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    if let Ok(reply) = unsafe { file_call(file_cap, &msg, ipc_buf) }
+    if let Ok(reply) = unsafe { file_call(file_cap, &msg, ipc_buf, deadline) }
     {
         // FS_CLOSE replies carry no caps; the untrusted server's are deleted.
         crate::release_caps(reply.caps());
@@ -917,13 +972,13 @@ fn vfs_close(file_cap: u64, ipc_buf: *mut u64)
 /// refcount and clear the outstanding-page tracking entry for `cookie`.
 /// Failure is non-fatal — the slot will be reclaimed at `FS_CLOSE` time
 /// even if the proactive release is lost.
-fn vfs_release_memory(file_cap: u64, ipc_buf: *mut u64, cookie: u64)
+fn vfs_release_memory(file_cap: u64, ipc_buf: *mut u64, deadline: Deadline, cookie: u64)
 {
     let msg = IpcMessage::builder(ipc::fs_labels::FS_RELEASE_MEMORY)
         .word(0, cookie)
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    if let Ok(reply) = unsafe { file_call(file_cap, &msg, ipc_buf) }
+    if let Ok(reply) = unsafe { file_call(file_cap, &msg, ipc_buf, deadline) }
     {
         // FS_RELEASE_MEMORY replies carry no caps; the untrusted server's
         // are deleted.

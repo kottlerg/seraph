@@ -372,3 +372,486 @@ impl<'a> Iterator for Entries<'a>
         Some(entry)
     }
 }
+
+#[cfg(test)]
+mod tests
+{
+    use objsig::app::{ContentsSpec, Seal, SealSpec, listing::ROOT_MAX, seal::encode_root};
+
+    use super::*;
+
+    /// A manifest of the app's fields and two entries, every field stated.
+    const FULL: &str = "\
+# An app's manifest.
+groups = org.example.shared org.example.tools
+provides-compat = etc/tool share/tool
+
+entry = tool
+exec = bin/tool
+presents = terminal
+callers = any
+hidden = yes
+interpreter = yes
+storage = yes
+settings = yes
+asks = commands designated files home logd.query namespace:read pty runtime space:work temp volume:media
+views = org.example.other
+compat = tmp
+
+entry = viewer
+exec = bin/viewer
+presents = display
+";
+
+    fn decode(text: &str) -> Result<Manifest<'_>, Error>
+    {
+        Manifest::decode(text.as_bytes())
+    }
+
+    /// The error of `text`, an entry `a` stating `line` after its required
+    /// fields, at line 4.
+    fn in_entry(line: &str) -> Result<Manifest<'static>, Error>
+    {
+        let text = std::format!("entry = a\nexec = a\npresents = none\n{line}\n");
+        Manifest::decode(std::boxed::Box::leak(text.into_boxed_str()).as_bytes())
+    }
+
+    fn refused(line: usize, kind: ErrorKind) -> Result<Manifest<'static>, Error>
+    {
+        Err(Error { line, kind })
+    }
+
+    // Defect caught: a field read at the wrong place, a default not applied,
+    // or an ask of a kind not read.
+    #[test]
+    fn a_full_manifest_reads_back_as_stated()
+    {
+        let manifest = decode(FULL).unwrap();
+        assert!(
+            manifest
+                .groups()
+                .iter()
+                .eq([b"org.example.shared".as_slice(), b"org.example.tools"])
+        );
+        assert!(
+            manifest
+                .provides_compat()
+                .iter()
+                .eq([b"etc/tool".as_slice(), b"share/tool"])
+        );
+        assert_eq!(manifest.entry_count(), 2);
+        let tool = manifest.entry(b"tool").unwrap();
+        assert_eq!(tool.exec, b"bin/tool");
+        assert_eq!(tool.presents, Presents::Terminal);
+        assert_eq!(tool.callers, Callers::Any);
+        assert!(tool.hidden && tool.interpreter && tool.declares.storage && tool.declares.settings);
+        let asks: std::vec::Vec<Ask<'_>> = tool.asks().collect();
+        assert_eq!(
+            asks,
+            [
+                Ask::Commands,
+                Ask::Designated,
+                Ask::Files,
+                Ask::Home,
+                Ask::Capability(b"logd.query"),
+                Ask::NamespaceRead,
+                Ask::Pty,
+                Ask::Runtime,
+                Ask::Space(b"work"),
+                Ask::Temp,
+                Ask::Volume(b"media"),
+            ]
+        );
+        assert!(tool.views().iter().eq([b"org.example.other".as_slice()]));
+        assert_eq!(tool.compat().collect::<std::vec::Vec<_>>(), [Compat::Tmp]);
+        let viewer = manifest.entry(b"viewer").unwrap();
+        assert_eq!(
+            (
+                viewer.presents,
+                viewer.callers,
+                viewer.hidden,
+                viewer.interpreter
+            ),
+            (Presents::Display, Callers::Leader, false, false)
+        );
+        assert_eq!(
+            viewer.declares,
+            Declarations {
+                storage: false,
+                settings: false
+            }
+        );
+        assert_eq!(viewer.asks().count(), 0);
+        assert!(manifest.entry(b"none").is_none());
+        let names: std::vec::Vec<&[u8]> = manifest.entries().map(|entry| entry.name).collect();
+        assert_eq!(names, [b"tool".as_slice(), b"viewer"]);
+    }
+
+    // Defect caught: a key that would carry a path in someone's storage, a
+    // device class, an oom rank, a priority, an account or a grant read as
+    // unknown, or taken, rather than refused by name.
+    #[test]
+    fn each_forbidden_key_is_refused_by_name()
+    {
+        for (key, forbidden) in FORBIDDEN_KEYS
+        {
+            assert_eq!(
+                in_entry(&std::format!("{key} = x")),
+                refused(4, ErrorKind::Forbidden(forbidden)),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            decode("Oom_Rank = 1"),
+            refused(1, ErrorKind::Forbidden(Forbidden::OomRank))
+        );
+        assert_eq!(
+            decode("SCHED_MAX = 1"),
+            refused(1, ErrorKind::Forbidden(Forbidden::Priority))
+        );
+    }
+
+    // Defect caught: a forbidden key matched by a prefix or a substring, so
+    // a key near one is refused as what it is not.
+    #[test]
+    fn a_key_near_a_forbidden_one_is_unknown()
+    {
+        for key in [
+            "prio",
+            "users",
+            "grant-x",
+            "paths",
+            "accounts",
+            "oom",
+            "device-class",
+            "uids",
+            "defaults",
+            "serves",
+            "requires",
+            "handles",
+            "Exec",
+        ]
+        {
+            assert_eq!(
+                in_entry(&std::format!("{key} = x")),
+                refused(4, ErrorKind::UnknownKey),
+                "{key}"
+            );
+        }
+    }
+
+    // Defect caught: a path in someone's storage, a grant or a device's
+    // capability taken in a field's value.
+    #[test]
+    fn each_forbidden_token_is_refused_by_name()
+    {
+        let storage = ErrorKind::Forbidden(Forbidden::StoragePath);
+        for line in [
+            "hidden = /yes",
+            "asks = /files",
+            "asks = files/x",
+            "views = org.a/b",
+            "compat = /tmp",
+            "provides-compat = /etc/x",
+        ]
+        {
+            let got = if line.starts_with("provides")
+            {
+                decode(line)
+            }
+            else
+            {
+                in_entry(line)
+            };
+            assert_eq!(got.map_err(|error| error.kind), Err(storage));
+        }
+        assert_eq!(
+            in_entry("asks = files namespace:grant"),
+            refused(4, ErrorKind::Forbidden(Forbidden::Grant))
+        );
+        assert_eq!(
+            in_entry("asks = logd.query:grant"),
+            refused(4, ErrorKind::Forbidden(Forbidden::Grant))
+        );
+        assert_eq!(
+            in_entry("asks = devmgr.block"),
+            refused(4, ErrorKind::Forbidden(Forbidden::DeviceClass))
+        );
+        assert_eq!(decode("entry = /a"), refused(1, storage));
+        assert_eq!(decode("entry = a\nexec = /bin/tool"), refused(2, storage));
+    }
+
+    // Defect caught: a value out of its field's form, a repeated or
+    // unordered token, or an empty list taken.
+    #[test]
+    fn a_value_out_of_form_or_order_is_refused()
+    {
+        let value = |field| ErrorKind::Value(field);
+        assert_eq!(in_entry("asks ="), refused(4, value(Field::Asks)));
+        assert_eq!(
+            in_entry("asks = files files"),
+            refused(4, ErrorKind::Order(Field::Asks))
+        );
+        assert_eq!(
+            in_entry("asks = temp files"),
+            refused(4, ErrorKind::Order(Field::Asks))
+        );
+        assert_eq!(in_entry("asks = logd"), refused(4, value(Field::Asks)));
+        assert_eq!(
+            in_entry("asks = logd..query"),
+            refused(4, value(Field::Asks))
+        );
+        assert_eq!(
+            in_entry("asks = Logd.query"),
+            refused(4, value(Field::Asks))
+        );
+        assert_eq!(in_entry("asks = volume:"), refused(4, value(Field::Asks)));
+        assert_eq!(in_entry("asks = space:A"), refused(4, value(Field::Asks)));
+        let long = std::format!("asks = a.{}", "b".repeat(CAPABILITY_MAX - 1));
+        assert_eq!(in_entry(&long), refused(4, value(Field::Asks)));
+        let longest = std::format!("asks = a.{}", "b".repeat(CAPABILITY_MAX - 2));
+        in_entry(&longest).unwrap();
+        assert_eq!(in_entry("hidden = true"), refused(4, value(Field::Hidden)));
+        assert_eq!(in_entry("callers = all"), refused(4, value(Field::Callers)));
+        assert_eq!(in_entry("compat = usr"), refused(4, value(Field::Compat)));
+        assert_eq!(in_entry("views = example"), refused(4, value(Field::Views)));
+        assert_eq!(
+            decode("provides-compat = lib/x"),
+            refused(1, value(Field::ProvidesCompat))
+        );
+        assert_eq!(
+            decode("provides-compat = share/x/y"),
+            refused(1, value(Field::ProvidesCompat))
+        );
+        assert_eq!(
+            decode("entry = A\nexec = a\npresents = none"),
+            refused(1, value(Field::Entry))
+        );
+        assert_eq!(
+            decode("entry = a\nexec = a b\npresents = none"),
+            refused(2, value(Field::Exec))
+        );
+    }
+
+    // Defect caught: an app's field taken among the entries, an entry's
+    // before the first, a field stated twice, an entry with no executable,
+    // or entries out of order, so two readers could take different entries.
+    #[test]
+    fn the_structure_is_refused_where_it_breaks()
+    {
+        assert_eq!(
+            decode("exec = a"),
+            refused(1, ErrorKind::Placement(Field::Exec))
+        );
+        assert_eq!(
+            decode("entry = a\nexec = a\npresents = none\ngroups = a.b"),
+            refused(4, ErrorKind::Placement(Field::Groups))
+        );
+        assert_eq!(
+            decode("groups = a.b\ngroups = a.c"),
+            refused(2, ErrorKind::DuplicateKey(Field::Groups))
+        );
+        assert_eq!(
+            in_entry("exec = b"),
+            refused(4, ErrorKind::DuplicateKey(Field::Exec))
+        );
+        assert_eq!(
+            decode("entry = a\npresents = none\nentry = b"),
+            refused(1, ErrorKind::Missing(Field::Exec))
+        );
+        assert_eq!(
+            decode("\nentry = a\nexec = a"),
+            refused(2, ErrorKind::Missing(Field::Presents))
+        );
+        assert_eq!(
+            decode("entry = b\nexec = a\npresents = none\nentry = a\nexec = a\npresents = none"),
+            refused(4, ErrorKind::Order(Field::Entry))
+        );
+        assert_eq!(
+            decode("entry = a\nexec = a\npresents = none\nentry = a\nexec = a\npresents = none"),
+            refused(4, ErrorKind::Order(Field::Entry))
+        );
+        assert_eq!(decode("entry a"), refused(1, ErrorKind::MissingEquals));
+        assert_eq!(
+            decode("# only\n\n"),
+            Ok(Manifest {
+                text: "# only\n\n",
+                groups: Tokens::new(&[]),
+                provides_compat: Tokens::new(&[]),
+                entry_count: 0
+            })
+        );
+    }
+
+    // Defect caught: a byte outside the text set, or a manifest past the
+    // bound, taken; or the line of a refused byte miscounted.
+    #[test]
+    fn the_text_is_refused_outside_its_set_and_bound()
+    {
+        assert_eq!(
+            Manifest::decode(b"entry = a\n\xc3\xa9"),
+            refused(2, ErrorKind::NotAscii)
+        );
+        assert_eq!(Manifest::decode(b"# \0"), refused(1, ErrorKind::NotAscii));
+        assert_eq!(Manifest::decode(b"\x7f"), refused(1, ErrorKind::NotAscii));
+        let mut long = std::vec![b'#'; MANIFEST_MAX];
+        Manifest::decode(&long).unwrap();
+        long.push(b'#');
+        assert_eq!(Manifest::decode(&long), refused(0, ErrorKind::TooLong));
+    }
+
+    // Defect caught: more entries or groups taken than the seal's one-byte
+    // count holds, so the packer could not seal a manifest it took.
+    #[test]
+    fn the_entries_and_groups_are_bounded_by_the_seals_counts()
+    {
+        let entries = |count: usize| {
+            let mut text = std::string::String::new();
+            for at in 0..count
+            {
+                text.push_str("entry = e");
+                std::fmt::Write::write_fmt(&mut text, format_args!("{at:03}")).unwrap();
+                text.push_str("\nexec = a\npresents = none\n");
+            }
+            text
+        };
+        let most = entries(ENTRIES_MAX);
+        assert_eq!(
+            Manifest::decode(most.as_bytes()).unwrap().entry_count(),
+            ENTRIES_MAX
+        );
+        let over = entries(ENTRIES_MAX + 1);
+        assert_eq!(
+            Manifest::decode(over.as_bytes()),
+            refused(3 * ENTRIES_MAX + 1, ErrorKind::TooMany(Field::Entry))
+        );
+        let groups = |count: usize| {
+            let names: std::vec::Vec<std::string::String> =
+                (0..count).map(|at| std::format!("a.g{at:03}")).collect();
+            std::format!("groups = {}", names.join(" "))
+        };
+        Manifest::decode(groups(GROUPS_MAX).as_bytes()).unwrap();
+        assert_eq!(
+            Manifest::decode(groups(GROUPS_MAX + 1).as_bytes()),
+            refused(1, ErrorKind::TooMany(Field::Groups))
+        );
+    }
+
+    // Defect caught: a bound out of step with the one it is taken from: a
+    // manifest procmgr can return refused, or a capability svcmgr can name.
+    #[test]
+    fn the_bounds_are_those_they_are_taken_from()
+    {
+        assert_eq!(MANIFEST_MAX as u64, ipc::procmgr_labels::READ_VERIFIED_MAX);
+        assert_eq!(CAPABILITY_MAX, ipc::svcmgr_labels::NAME_MAX);
+    }
+
+    /// The seal of `FULL`'s app with `change` applied to its entries and
+    /// groups.
+    fn agreement(
+        change: impl FnOnce(
+            &mut std::vec::Vec<objsig::app::Entry<'static>>,
+            &mut std::vec::Vec<&'static [u8]>,
+        ),
+    ) -> Result<(), Disagreement<'static>>
+    {
+        let entry = |name: &'static [u8], exec: &'static [u8], presents| objsig::app::Entry {
+            name,
+            exec,
+            presents,
+            callers: Callers::Leader,
+            hidden: false,
+            runs_unsealed: true,
+            interpreter: false,
+            interpreted: None,
+        };
+        let mut entries = std::vec![
+            objsig::app::Entry {
+                callers: Callers::Any,
+                hidden: true,
+                interpreter: true,
+                ..entry(b"tool", b"bin/tool", Presents::Terminal)
+            },
+            entry(b"viewer", b"bin/viewer", Presents::Display),
+        ];
+        let mut groups: std::vec::Vec<&'static [u8]> =
+            std::vec![b"org.example.shared", b"org.example.tools"];
+        change(&mut entries, &mut groups);
+        let spec = SealSpec {
+            library: false,
+            identifier: b"org.example.app",
+            version: b"1.0",
+            groups: &groups,
+            entries: &entries,
+            contents: ContentsSpec::Inline(&[]),
+        };
+        let out = std::boxed::Box::leak(std::vec![0u8; ROOT_MAX].into_boxed_slice());
+        let len = encode_root(&spec, out).unwrap();
+        let seal = Seal::parse(&out[..len]).unwrap();
+        agree(&decode(FULL).unwrap(), &seal)
+    }
+
+    // Defect caught: a manifest that disagrees with its seal on a compared
+    // field taken, or one that agrees refused over a field the seal alone
+    // states (`runs-unsealed`).
+    #[test]
+    fn a_manifest_that_disagrees_with_its_seal_is_refused()
+    {
+        assert_eq!(agreement(|_, _| {}), Ok(()));
+        assert_eq!(
+            agreement(|_, groups| {
+                groups.pop();
+            }),
+            Err(Disagreement::Groups)
+        );
+        assert_eq!(
+            agreement(|entries, _| {
+                entries.pop();
+            }),
+            Err(Disagreement::ExtraEntry(b"viewer"))
+        );
+        assert_eq!(
+            agreement(|entries, _| {
+                entries.remove(0);
+            }),
+            Err(Disagreement::ExtraEntry(b"tool"))
+        );
+        assert_eq!(
+            agreement(|entries, _| entries.push(objsig::app::Entry {
+                name: b"zz",
+                ..entries[1]
+            })),
+            Err(Disagreement::MissingEntry(b"zz"))
+        );
+        assert_eq!(
+            agreement(|entries, _| entries.insert(
+                0,
+                objsig::app::Entry {
+                    name: b"a",
+                    ..entries[1]
+                }
+            )),
+            Err(Disagreement::MissingEntry(b"a"))
+        );
+        assert_eq!(
+            agreement(|entries, _| entries[1].exec = b"bin/other"),
+            Err(Disagreement::Exec(b"viewer"))
+        );
+        assert_eq!(
+            agreement(|entries, _| entries[1].presents = Presents::None),
+            Err(Disagreement::Presents(b"viewer"))
+        );
+        assert_eq!(
+            agreement(|entries, _| entries[0].hidden = false),
+            Err(Disagreement::Hidden(b"tool"))
+        );
+        assert_eq!(
+            agreement(|entries, _| entries[0].callers = Callers::Leader),
+            Err(Disagreement::Callers(b"tool"))
+        );
+        assert_eq!(
+            agreement(|entries, _| entries[0].interpreter = false),
+            Err(Disagreement::Interpreter(b"tool"))
+        );
+    }
+}

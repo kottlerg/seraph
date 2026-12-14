@@ -1,0 +1,19 @@
+# An app's manifest.
+groups = org.example.shared org.example.tools
+provides-compat = etc/tool share/tool
+
+entry = tool
+exec = bin/tool
+presents = terminal
+callers = any
+hidden = yes
+interpreter = yes
+storage = yes
+settings = yes
+asks = commands designated files home logd.query namespace:read pty runtime space:work temp volume:media
+views = org.example.other
+compat = tmp
+
+entry = viewer
+exec = bin/viewer
+presents = display

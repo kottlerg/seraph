@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+[package]
+name = "app-manifest"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# `no_std`, no allocation: the decoder of an app's manifest
+# (docs/application-model.md § The manifest) and its agreement check with the
+# app's seal, for the view service, which applies a manifest, and xtask's
+# packer, which checks a manifest against the seal it writes.
+[lib]
+doctest = false
+
+[dependencies]
+# The seal's name forms, `Presents`, `Callers` and the seal root the
+# agreement check compares against.
+objsig = { path = "../objsig" }
+# The `key = value` line grammar.
+svc-grammar = { path = "../svc-grammar" }
+
+[dev-dependencies]
+# The bounds this crate states beside the bounds they are taken from.
+ipc = { path = "../ipc" }
+
+[lints]
+workspace = true

@@ -7,6 +7,7 @@ Utility crates shared across components, none of them a kernel/userspace ABI;
 |---|---|
 | [`ansi/`](ansi/README.md) | Incremental ANSI SGR colour parser for the terminal output path |
 | [`aml/`](aml/README.md) | ACPI Machine Language encodings, resource-template decoder, term parser, namespace and evaluator, host-tested over QEMU's tables |
+| [`app-manifest/`](app-manifest/README.md) | Decoder of an app's manifest and its agreement check with the app's seal, `no_std`, no allocation |
 | [`bench/`](bench/README.md) | Benchmark counters, the hardware event counters (feature `pmu`), sample statistics, and the one result line every benchmark reports, with its parser; `no_std`, no allocation |
 | [`boot-policy/`](boot-policy/README.md) | Parser of the boot-time policy, `/system/config/boot/policy.conf`, shared by devmgr and xtask, `no_std`, no allocation |
 | [`byte-size/`](byte-size/README.md) | A byte count in the form a size takes in a log message, the largest binary unit that gives a whole number, for every log line that prints a size, `no_std`, no dependencies |
@@ -39,7 +40,7 @@ Utility crates shared across components, none of them a kernel/userspace ABI;
 | [`riscv-step/`](riscv-step/README.md) | Successor-address decoder a debugger single-steps a riscv64 thread with |
 | [`shmem/`](shmem/README.md) | Shared-memory byte transport — multi-page `SharedBuffer` plus SPSC ring |
 | [`storage-statement/`](storage-statement/README.md) | Format, parser and writer of the storage statement, `/system/config/vfsd/storage.conf`, shared by vfsd and xtask, `no_std` with `alloc` |
-| [`svc-grammar/`](svc-grammar/README.md) | Line grammar of the `.svc` files (`key = value`, `#` comments), shared by svcmgr's definition and class parsers and devmgr's platform table parser |
+| [`svc-grammar/`](svc-grammar/README.md) | Line grammar of the `.svc` files (`key = value`, `#` comments), shared by svcmgr's definition and class parsers, devmgr's platform table parser, the boot-time policy's parser and the app manifest decoder |
 | [`syscall/`](syscall/README.md) | Userspace syscall wrappers — inline asm over `abi/syscall/` |
 | [`text/`](text/README.md) | Byte-stream → glyph primitives shared by every framebuffer console |
 

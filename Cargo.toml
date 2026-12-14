@@ -110,6 +110,7 @@ members = [
     "shared/shmem",
     "shared/storage-statement",
     "shared/svc-grammar",
+    "shared/app-manifest",
     "shared/text",
     "services/fixtures/crashme",
     "programs/fb-charset",

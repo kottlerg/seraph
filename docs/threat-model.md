@@ -887,10 +887,26 @@ servers of a session's endpoints execute as built.
   tree its profile flags, under its creator's view (`services/procmgr`;
   [#2158](https://github.com/kottlerg/seraph/issues/2158)).
 
-**Fuzz targets and proof harnesses.** None yet. Each decoder the planned mitigations add (the
-manifest, the profile and image-policy grammar, and the new requests of procmgr, sessiond, vfsd,
-logd and the view service) lands with its property, seeds, fuzz target and proof harnesses in the
-Issue that builds it.
+**Fuzz targets and proof harnesses.**
+
+- `app-manifest` (`xtask/fuzz/targets/src/bin/app-manifest.rs`) drives
+  `app_manifest::property::manifest_holds` over an input read as a manifest, from the seeds in
+  `shared/app-manifest/fuzz/app-manifest/seeds/`: `Manifest::decode` against the property's own
+  reading of the grammar, each step of its decoder and each line's value read as each field's, the
+  accessors of a taken manifest, and `agree` against seals encoded from it, one compared field
+  changed at a time. CI's `fuzz` job runs it on a pull request whose change can affect it and the
+  campaign for 30 minutes.
+- The `proofs` module of `shared/app-manifest/src/property.rs` proves the decoder's step by
+  induction ([testing.md](testing.md) § Bounded verification): the reading of any key of up to 15
+  bytes, an `entry` step from any state its invariant admits on any value of up to 3 bytes, each
+  other field's step from any such state on each kind of value, each field's token form on any
+  token of up to 6 to 10 bytes, the ask reader (`app_manifest::ask`) on its prefixes, its long
+  words and the `:grant` suffix, one step of a list's walk from any point of it, and the first
+  token the walk reads. The loops over svc-grammar's lines and over a list's tokens, the scan of the
+  text's bytes and the accessors are left to `app-manifest`.
+- Each other decoder the planned mitigations add (the profile and image-policy grammar, and the
+  new requests of procmgr, sessiond, vfsd, logd and the view service) lands with its property,
+  seeds, fuzz target and proof harnesses in the Issue that builds it.
 
 **Gaps.**
 

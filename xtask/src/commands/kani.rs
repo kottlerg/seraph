@@ -90,6 +90,7 @@ const SLOWEST: usize = 10;
 /// shard run's labelled with its shard. `--plan` fails on an entry that
 /// names no crate holding a harness.
 const SHARDS: &[(&str, usize)] = &[
+    ("app-manifest", 3),
     ("boot-firmware", 5),
     ("devmgr-firmware", 5),
     ("elf", 2),

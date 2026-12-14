@@ -43,7 +43,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | Part | Issue |
 |---|---|
 | The packer, the image store and the image set (§ Stores and sets) | #2130 |
-| The manifest decoder (§ The manifest) | #2129 |
 | Creation from an app and the recorded identity (§ Identity, § Launching) | #2131 |
 | Launcher handles, jobs and job ids (§ Launching) | #2132, #2133 |
 | The session's sets, `/apps` and `/commands` (§ Discovery) | #2141 |
@@ -78,8 +77,9 @@ its creator's policy admits ([Signing and Chain of Trust](signing.md) § Signatu
 procmgr). A child receives the namespace its creator delivers
 ([Namespace Model](namespace-model.md) § Sandboxing). `shared/objsig` parses and encodes the seal
 and the set and computes a file's hash tree ([Signing and Chain of Trust](signing.md) § Seals and
-Sets), but no tool writes them and no service reads them: no manifest, entry, store, set or grant
-exists.
+Sets), and [`shared/app-manifest`](../shared/app-manifest/README.md) decodes a manifest and checks
+it against its seal (§ The manifest), but no tool writes them and no service reads them: no
+manifest, entry, store, set or grant exists.
 
 ---
 
@@ -211,12 +211,18 @@ An app's manifest names, for each entry, what the entry requests. It is signer-c
 consumers (the view service and sessiond) decode it only from a body procmgr returns under the seal
 it verified. procmgr decodes no manifest.
 
-- **Fields.** Per entry: `exec`, `interpreter`, `presents`, `hidden`, `callers`, `asks`
+- **Fields.** Of the app: `groups` (§ Identity) and `provides-compat` (the compatibility paths
+  the app provides, `share/<x>` and `etc/<x>`, [Filesystem Layout](filesystem-layout.md)
+  § Compatibility mapping). Per entry: `exec` (its executable), `presents` (`terminal`,
+  `display` or `none`), `callers` (`leader` or `any`), `hidden`, `interpreter`, `asks`
   (§ Asks and declarations), `storage` and `settings` (declarations), `views` (the other apps
-  whose trees the entry holds), `compat` (the compatibility names it expects,
-  [Filesystem Layout](filesystem-layout.md) § Compatibility mapping), `groups`,
-  `provides-compat` (the compatibility paths the app provides), `defaults`, `serves`,
-  `requires` and `handles`. Their grammar is the manifest decoder's (#2129).
+  whose trees the entry holds) and `compat` (the compatibility names it expects). Their grammar,
+  bounds and defaults are [`shared/app-manifest`](../shared/app-manifest/README.md)'s, whose
+  decoder refuses every other key.
+- **Fields to come** (design intent): `handles` and `defaults`, the media types an entry opens
+  and asks to open by default, with designation (#153, v0.6.0); `serves` and `requires`, the
+  endpoints an entry serves and calls, with an app's server endpoints. Until their consumers
+  define them, the decoder refuses each as an unknown key.
 - **Agreement with the seal.** Every entry's `exec`, `presents`, `hidden`, `callers` and
   `interpreter`, and the app's `groups`, MUST equal what the seal states; a manifest that
   disagrees is refused.
@@ -235,7 +241,8 @@ ever hold; no rule refuses them, and they are not asks:
 - `settings`: the app's own settings, `/settings/<own id>`, at `/self/settings` too.
 
 **Asks** name entries of the session namespace
-([Filesystem Layout](filesystem-layout.md) § Session view) that an entry wants. Each is granted
+([Filesystem Layout](filesystem-layout.md) § Session view), and named capabilities, that an entry
+wants. Each is granted
 by a rule (§ Grants); the defaults are the rules a console profile and a desktop profile apply when
 they name none of their own:
 
@@ -250,12 +257,18 @@ they name none of their own:
 | `temp` | `/temp`, and `/tmp` for an entry whose `compat` declares `tmp` | granted | granted |
 | `runtime` | `/runtime` | granted | granted |
 | `pty` | a pseudo-terminal pair of the session's PTY service | granted | granted |
+| `volume:<name>` | `/volumes/<name>` | decided by #2155 | decided by #2155 |
+| `space:<name>` | `/spaces/<name>` | decided by #2155 | decided by #2155 |
+| `<service>.<name>` | the named capability `<name>` of the service `<service>` | decided by #2155 | decided by #2155 |
 
 - On consent, an ask is referred to the leader (§ Grants). The asks that reach the owner's
   persistent data wait for consent in both kinds of session: running a command does not consent to
   handing it the owner's files. The image's own programs receive them from image grants that name
   their identities and entries (§ Grants). Asks that reach only the session's scratch, its
   rendezvous tree, its command index or a PTY are granted in both.
+- A named-capability ask, `<service>.<name>`, names a capability of svcmgr's registry
+  (`logd.query`, `pwrmgr.deny`); an ask under `devmgr.` is refused at decode, since a device
+  class is never the manifest's to ask for.
 - Until the default rules are built (#2155), the view service grants every ask within the
   launching job's ceiling, which the leader sets when it starts the job.
 - `namespace` reaches neither other apps' settings nor `/unattended` until the security review

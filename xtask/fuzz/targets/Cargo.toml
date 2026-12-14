@@ -10,6 +10,7 @@
 # The binaries, as one array rather than `[[bin]]` tables, so each target is
 # one line; a root key, so it comes before the first table.
 bin = [
+    { name = "app-manifest", path = "src/bin/app-manifest.rs", test = false },
     { name = "boot-firmware", path = "src/bin/boot-firmware.rs", test = false },
     { name = "boot-protocol", path = "src/bin/boot-protocol.rs", test = false },
     { name = "devmgr-firmware", path = "src/bin/devmgr-firmware.rs", test = false },
@@ -42,6 +43,7 @@ publish.workspace = true
 autobins = false
 
 [dependencies]
+app-manifest = { path = "../../../shared/app-manifest" }
 boot-firmware = { path = "../../../core/boot/firmware" }
 boot-protocol = { path = "../../../abi/boot-protocol" }
 devmgr-firmware = { path = "../../../services/devmgr/firmware" }

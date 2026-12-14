@@ -284,7 +284,9 @@ pub const EXIT_DEVICE_GONE: u32 = 1;
 /// Request: un-badged, on the driver's service endpoint, as [`FS_MOUNT`];
 /// `data[0]` = caller's compiled [`super::FS_LABELS_VERSION`], `data[1]` =
 /// vfsd's key for the endpoint, nonzero; `caps[0]` = the receive side,
-/// `caps[1]` = an un-badged SEND with GRANT on the same endpoint. Reply:
+/// `caps[1]` = an un-badged SEND with GRANT and IDENTIFY on the same
+/// endpoint, from which the session caps the driver mints take IDENTIFY.
+/// Reply:
 /// `fs_errors::SUCCESS` with no data word and no cap. Errors:
 /// `LABEL_VERSION_MISMATCH`, `INVALID_ARGUMENT` (a zero key, a cap
 /// missing, or the two caps not a receive side and a SEND on one endpoint),

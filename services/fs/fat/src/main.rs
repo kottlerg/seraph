@@ -497,8 +497,9 @@ struct Ep
     /// A cap with `RECEIVE` on the endpoint: what its thread receives on,
     /// and the proof `SYS_ENDPOINT_BADGE` takes of a cap a request carries.
     receive: u64,
-    /// An unbadged `SEND` with `GRANT` on the endpoint, which every cap the
-    /// driver mints for a request on it derives from.
+    /// An unbadged cap with `SEND`, `GRANT` and `IDENTIFY` on the endpoint
+    /// (the service endpoint's own cap, or the SEND vfsd added), which every
+    /// cap the driver mints for a request on it derives from.
     mint: u64,
     /// The tag of the filesystem sessions started on it: zero for the
     /// service endpoint (`fs_session::endpoints::tag_of`).

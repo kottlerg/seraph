@@ -238,8 +238,8 @@ reaches each driver a session's walks reach on another endpoint of that
 session's own ([namespace-composition.md](../../vfsd/docs/namespace-composition.md)
 § Per-session driver endpoints): at the session's first
 reach of a driver, vfsd makes an endpoint, keeps its original and a
-`SEND|GRANT` parent, and hands the driver the receive side and an un-badged
-`SEND|GRANT` derived from that parent
+`SEND|GRANT|IDENTIFY` parent, and hands the driver the receive side and an
+un-badged `SEND|GRANT|IDENTIFY` derived from that parent
 ([`FS_ADD_SESSION_ENDPOINT`](#label-25-fs_add_session_endpoint)). The
 driver serves requests on it as on the service endpoint, apart from the
 service-level ones, and mints every cap a request there returns from that
@@ -284,7 +284,7 @@ endpoint.
 | `data[0]` | Caller's `ipc::FS_LABELS_VERSION` |
 | `data[1]` | vfsd's key for the endpoint, nonzero |
 | `caps[0]` | The endpoint's receive side |
-| `caps[1]` | An un-badged `SEND` with `GRANT` on the same endpoint, from which the driver mints |
+| `caps[1]` | An un-badged `SEND` with `GRANT` and `IDENTIFY` on the same endpoint, from which the driver mints; a session cap minted from it carries `IDENTIFY` only when it does |
 
 **Reply (success)**: `label = 0`, empty body, no cap. The driver serves
 the endpoint from then on.

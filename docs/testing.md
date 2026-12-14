@@ -877,8 +877,9 @@ follows the host's time up to its next timer deadline (QEMU's `sleep=on`), so a 
 ends the idle as it would on hardware, and a window that idles counts host time. It boots each three
 times at one CPU and once at four, the ubench boots with a framebuffer (`--display framebuffer`) and
 their logs saved in `ubench/` beside the ktest boots', and one `cargo xtask bench-check --mode
-icount` over both sets compares each measurement's lowest p50 over the runs that reported its suite
-with its baseline under `xtask/baselines/bench/icount/` ([xtask/README.md § `cargo xtask
+icount` over both sets compares each measurement's lowest value over the runs that reported its
+suite, its p50 or an amortized row's mean (below), with its baseline under
+`xtask/baselines/bench/icount/` ([xtask/README.md § `cargo xtask
 bench-check`](../xtask/README.md#cargo-xtask-bench-check)).
 
 The one-CPU counts gate: a count further from its baseline than the larger of 1% of it and 8
@@ -897,6 +898,20 @@ no run measured fails the cell all the same: a case logs its line, or does not, 
 so a line gone from every run is a case that failed, ended early, or counted too few of its windows
 to report ([shared/bench/README.md § Window
 rows](../shared/bench/README.md#window-rows)), which no count of it shows.
+
+A row whose operation's cost is amortized over consecutive operations, by a structure it updates,
+takes samples in clusters whose shares that structure fixes, so its p50 can sit at the boundary of
+two of them, where one sample moved across it, by a tick in its window or by a shift of the
+structure's phase that the history before the row sets, moves the p50 by the gap between the
+clusters. Such a row reports its samples' mean as well, and gates on its lowest mean over the runs
+in the same band ([shared/bench/README.md § Amortized
+rows](../shared/bench/README.md#amortized-rows)). A row declares itself amortized only when its
+cost is amortized by design and its window is long against a tick: the mean does not shed a tick as
+the p50 does, since every tick in a window is in it, and moves by the tick's cost over the sample
+count. `ubench.fault_fill path=grant` is the one such row, whose grants link ascending ids into a
+balanced tree in memmgr
+([services/ubench/README.md § Benchmarks](../services/ubench/README.md#benchmarks)).
+Host mode compares every line's p50, against bands calibrated from the p50s' spread over the boots.
 
 The cell measures the release profile because hardware runs it, and a count is worth what it
 says about hardware. The debug profile adds debug assertions and overflow checks, and leaves out

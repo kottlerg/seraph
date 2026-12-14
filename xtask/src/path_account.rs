@@ -201,7 +201,8 @@ pub struct Path
     pub key: String,
     /// The p50 of the boot that was traced.
     pub p50: u64,
-    /// The reference count: the lowest p50 of the reference logs.
+    /// The reference count: the measurement's lowest value over the reference
+    /// logs, its p50 or an amortized row's mean, as `bench-check` compares it.
     pub reference: u64,
     /// The sample traced: its index, from 0, among the measurement's samples
     /// in the order the benchmark took them.

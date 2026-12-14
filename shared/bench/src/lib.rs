@@ -43,11 +43,11 @@ pub use events::EventCounters;
 #[cfg(feature = "counters")]
 pub use events::{Column, ColumnPlan, EVENT_COUNTERS};
 pub use line::{
-    IDLE_HALTS, LineError, ParseError, Parsed, RESERVED_KEYS, Report, TAG, THRESHOLD_KEY, Unit,
-    Value, parse_line,
+    IDLE_HALTS, LineError, MEAN, ParseError, Parsed, RESERVED_KEYS, Report, TAG, THRESHOLD_KEY,
+    Unit, Value, parse_line,
 };
 pub use rate::{CycleRate, RATE_SLACK_MICROS, RATE_TOLERANCE_PERCENT};
 pub use settle::{SETTLE_SLEEP_MS, SETTLE_SLEEPS, Unsettled, settle};
 pub use spans::{Span, SpanError, SpanTally};
-pub use stats::{Samples, Summary, summarize};
+pub use stats::{Samples, Summary, mean, summarize};
 pub use window::{HALTED, MOVED, WINDOW_OPS, WINDOW_OPS_KEY, WindowEnd, WindowShape, WindowTally};

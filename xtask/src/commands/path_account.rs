@@ -24,7 +24,7 @@ use bench::THRESHOLD_KEY;
 use object::{Object as _, ObjectSection as _, ObjectSymbol as _, SectionKind, SymbolKind};
 
 use crate::arch::Arch;
-use crate::benchmark::{BenchMode, Key, band, gates, gather};
+use crate::benchmark::{BenchMode, Key, Statistic, band, gates, gather};
 use crate::bundle::Harness;
 use crate::cli::{PathAccountArgs, PathAccountCommand, PathAccountTraceArgs};
 use crate::commands::bench_check::{read_runs, write_file};
@@ -613,7 +613,7 @@ fn provenance(
 fn account_boot(
     record: &Record,
     lines: &[String],
-    references: &BTreeMap<Key, u64>,
+    references: &References,
     resolver: &mut Resolver<'_>,
     out_dir: &FsPath,
 ) -> Result<Vec<Path>>
@@ -677,14 +677,15 @@ fn suite_of(key: &Key) -> &str
         .map_or(key.bench.as_str(), |(suite, _)| suite)
 }
 
-/// Check one gated row's windows against their samples, its p50 and its
+/// Check one gated row's windows against their samples, its value (its p50,
+/// or an amortized row's mean, as `bench-check` compares it) against its
 /// reference count, and tally the window that ran the p50 by function: its
 /// path. Each check that fails is added to `failures`.
 fn account_row(
     record: &Record,
     taken: &[Window],
     row: &Row,
-    reference: Option<u64>,
+    reference: Option<(Statistic, u64)>,
     resolver: &mut Resolver<'_>,
     out_dir: &FsPath,
     failures: &mut Vec<String>,
@@ -719,11 +720,25 @@ fn account_row(
     }
     match reference
     {
-        Some(r) if p50.abs_diff(r) <= band(BenchMode::Icount, r, None).unwrap_or(0) =>
-        {}
-        Some(r) => failures.push(format!(
-            "{key}: the traced p50 {p50} is outside the gate's band of the reference {r}"
-        )),
+        Some((stat, r)) =>
+        {
+            let samples: Vec<u64> = taken.iter().map(|w| w.sample).collect();
+            let traced = match stat
+            {
+                Statistic::P50 => Some(p50),
+                Statistic::Mean => bench::mean(&samples),
+            };
+            let within = traced
+                .is_some_and(|t| t.abs_diff(r) <= band(BenchMode::Icount, r, None).unwrap_or(0));
+            if !within
+            {
+                failures.push(format!(
+                    "{key}: the traced {} {} is outside the gate's band of the reference {r}",
+                    stat.as_str(),
+                    traced.map_or_else(|| "-".to_string(), |t| t.to_string())
+                ));
+            }
+        }
         None => failures.push(format!("{key}: traced {p50}, no reference count")),
     }
     let (iteration, retired) = chosen.unwrap_or_else(|| {
@@ -758,15 +773,20 @@ fn account_row(
     Ok(Path {
         key: key.to_string(),
         p50,
-        reference: reference.unwrap_or(0),
+        reference: reference.map_or(0, |(_, r)| r),
         iteration: u32::try_from(iteration)?,
         tally,
     })
 }
 
-/// The reference count of each gated measurement: the lowest p50 of the
-/// `--reference` logs, and what they are.
-fn references(args: &PathAccountTraceArgs, arch: Arch) -> Result<(BTreeMap<Key, u64>, String)>
+/// The reference counts of the gated measurements, each with the statistic
+/// `bench-check` compares it by.
+type References = BTreeMap<Key, (Statistic, u64)>;
+
+/// The reference count of each gated measurement: its lowest value over the
+/// `--reference` logs, the statistic `bench-check` compares it by, and what
+/// the logs are.
+fn references(args: &PathAccountTraceArgs, arch: Arch) -> Result<(References, String)>
 {
     let runs = read_runs(&args.reference)?;
     let set = gather(BenchMode::Icount, &runs)?;
@@ -779,7 +799,7 @@ fn references(args: &PathAccountTraceArgs, arch: Arch) -> Result<(BTreeMap<Key, 
         .measured
         .iter()
         .filter(|(key, _)| gates(BenchMode::Icount, key))
-        .map(|(key, m)| (key.clone(), m.lowest))
+        .map(|(key, m)| (key.clone(), (m.stat, m.lowest)))
         .collect();
     Ok((
         counts,

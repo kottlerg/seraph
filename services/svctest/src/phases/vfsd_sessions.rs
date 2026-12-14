@@ -1,0 +1,630 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/svctest/src/phases/vfsd_sessions.rs
+
+//! vfsd's session minter, through `vfsd.sessions.test`: a SEND of vfsd's
+//! session-minter kind over identity 1
+//! (`ipc::vfsd_labels::SESSION_MINTER_TEST_BADGE`), which svctest's recipe
+//! seeds in place of sessiond's `vfsd.sessions`, so the phases' sessions,
+//! watches and reset touch none of sessiond's
+//! (services/vfsd/docs/vfs-ipc-interface.md § Session minter).
+//!
+//! Each session is opened as docs/capability-model.md § Per-session endpoint
+//! pattern describes: svctest makes the endpoint and keeps its original, hands
+//! vfsd a receive-only copy and a `SEND|GRANT` derived from a `SEND|GRANT`
+//! parent it keeps, and a charge-only handle to a node of its own.
+//!
+//! - `vfsd_session_open_end`: a session whose minting SEND lacks `GRANT` is
+//!   refused `INVALID_ARGUMENT`. The session's record page is charged to that
+//!   node; a root vfsd mints on the session endpoint carries `GRANT` and is
+//!   served; revoking the
+//!   parent kills the minting SEND and every root and anchor root minted from
+//!   it while vfsd still receives on the endpoint, which a SEND svctest
+//!   derives from the original shows; `END_SESSION` then takes the receive
+//!   side out of vfsd's wait set, which the same SEND shows unanswered, and
+//!   the page leaves the node. A second end of the id, and an id never
+//!   opened, reply `NO_SESSION`. The dead-cap check covers the caps vfsd
+//!   mints on the session endpoint: roots, anchor roots and the synthetic
+//!   nodes reached from them. A driver cap a relay, a mount crossing or a
+//!   fall-through returns is minted on the driver's endpoint and outlives the
+//!   session.
+//! - `vfsd_session_roots`: `PATH_ROOT` of a synthetic directory is served
+//!   by vfsd, `/data/owners` within it an empty directory; a root inside a
+//!   filesystem is an anchor whose requests vfsd relays to the driver;
+//!   `/data/owners` and below are refused `UNAUTHORIZED`, a relative path
+//!   and rights outside the namespace rights `INVALID_ARGUMENT`, a missing
+//!   directory `NOT_FOUND`. `OWNER_ROOT` makes the owner's directory with
+//!   `files/` and `settings/` on a first session and finds it on a second.
+//! - `vfsd_session_reset`: `RESET_SESSIONS` ends every session of its
+//!   minter and replies their count; each ended id then replies
+//!   `NO_SESSION`. A minter label on a SEND of another kind (`vfsd.mount`,
+//!   `vfsd.deny`) is refused by the request gate for its kind. A minter's
+//!   refusal of another minter's session id, and the bounds on sessions,
+//!   anchors and watches, are host-tested (services/vfsd/session).
+//! - `vfsd_owners_watch`: a watch's Notification is set `OWNERS_LOST` when
+//!   `/data/owners` is force-unmounted and `OWNERS_RETURNED` when it is
+//!   mounted again; `OWNERS_STATE` reads the mount absent between, with the
+//!   losses counted one up, and `OWNER_ROOT` replies `NO_MOUNT` then.
+//!   `UNWATCH_OWNERS` ends the watch, and a second one replies
+//!   `NO_SESSION`.
+
+use std::time::{Duration, Instant};
+
+use ipc::IpcMessage;
+use ipc::gate::{REQUEST_REFUSED, Refusal, refusal_of};
+use ipc::memmgr_labels;
+use ipc::vfsd_errors;
+use ipc::vfsd_labels::{
+    MinterRequest, OWNERS_LOST, OWNERS_RETURNED, OwnerId, OwnersState, RootPath, SessionId,
+    minter_message,
+};
+use namespace_protocol::NamespaceRights;
+
+use super::node_handle::{expect, handle_of, node_usage, notification};
+use super::unmount::{OWNERS, force_unmount_data, mount_data, set_cwd_to_owners};
+use crate::bootstrap::Caps;
+use crate::ipc_util::ns::{ns_lookup, ns_stat};
+use crate::runner::Phase;
+
+pub fn phases() -> &'static [Phase]
+{
+    &[
+        Phase {
+            name: "vfsd_session_open_end",
+            run: open_end_phase,
+        },
+        Phase {
+            name: "vfsd_session_roots",
+            run: roots_phase,
+        },
+        Phase {
+            name: "vfsd_session_reset",
+            run: reset_phase,
+        },
+        Phase {
+            name: "vfsd_owners_watch",
+            run: owners_watch_phase,
+        },
+    ]
+}
+
+/// Bound on each call to the minter or on a session cap. vfsd answers each at
+/// once, `OWNER_ROOT` after at most a few driver calls. A test wait bound, for
+/// a hang.
+const CALL_BOUND_MS: u32 = 30_000;
+
+/// How long a SEND on a session's endpoint waits for an answer once vfsd no
+/// longer receives on it: a test wait bound, long against vfsd's answer to a
+/// session request.
+const UNSERVED_BOUND_MS: u32 = 500;
+
+/// How long a phase waits for an owners notice, or for the record page to
+/// leave the node. A test wait bound.
+const SETTLE_WAIT: Duration = Duration::from_secs(30);
+
+/// The max of the node each session's record page is charged to, in pages.
+const NODE_MAX: u64 = 4;
+
+/// Every namespace right, the rights each root asks for.
+const ALL: u32 = NamespaceRights::ALL.raw();
+
+/// The owner the roots phase opens a directory for.
+const OWNER: OwnerId = OwnerId(*b"svctest-owner-01");
+
+/// Call `cap` with `msg`, bounded by [`CALL_BOUND_MS`].
+fn call(cap: u64, msg: &IpcMessage, what: &str) -> IpcMessage
+{
+    // SAFETY: current_ipc_buf is this thread's registered IPC buffer page.
+    unsafe { ipc::ipc_call_timeout(cap, msg, std::os::seraph::current_ipc_buf(), CALL_BOUND_MS) }
+        .unwrap_or_else(|e| panic!("{what}: call not answered within {CALL_BOUND_MS} ms ({e})"))
+}
+
+/// Send `request` on the minter, assert the reply's label is `want`, and
+/// return the reply.
+fn minter_call(minter: u64, request: &MinterRequest, want: u64, what: &str) -> IpcMessage
+{
+    let reply = call(minter, &minter_message(request), what);
+    assert_eq!(
+        reply.label, want,
+        "{what}: vfsd replied {:#x}, not {want:#x}",
+        reply.label
+    );
+    reply
+}
+
+/// The one cap of a minter reply that carries a root.
+fn root_of(reply: &IpcMessage, what: &str) -> u64
+{
+    match reply.caps()
+    {
+        &[root] => root,
+        other => panic!("{what}: the reply carried {} caps", other.len()),
+    }
+}
+
+/// A session svctest opened, and the caps it keeps for it.
+struct Session
+{
+    /// The session's id.
+    id: SessionId,
+    /// The endpoint's original, with every right.
+    original: u64,
+    /// The parent of the SEND vfsd mints on.
+    parent: u64,
+    /// The node the record page is charged to.
+    node: u64,
+}
+
+/// Open a session on a new endpoint through `minter`.
+fn open(minter: u64, what: &str) -> Session
+{
+    open_with(
+        minter,
+        syscall::RIGHTS_EP_SEND_GRANT,
+        vfsd_errors::SUCCESS,
+        what,
+    )
+    .unwrap_or_else(|| panic!("{what}: the session did not open"))
+}
+
+/// Open a session on a new endpoint through `minter`, the parent and the
+/// SEND handed vfsd derived at `rights`, asserting `OPEN_SESSION` replies
+/// `want`; `None`, its caps deleted, when that is a refusal.
+fn open_with(minter: u64, rights: u64, want: u64, what: &str) -> Option<Session>
+{
+    let original = std::os::seraph::create_endpoint()
+        .unwrap_or_else(|| panic!("{what}: endpoint creation failed"));
+    let receive = syscall::cap_derive(original, syscall::RIGHTS_EP_RECEIVE)
+        .unwrap_or_else(|e| panic!("{what}: deriving the receive side failed ({e})"));
+    let parent = syscall::cap_derive(original, rights)
+        .unwrap_or_else(|e| panic!("{what}: deriving the SEND parent failed ({e})"));
+    let mint = syscall::cap_derive(parent, rights)
+        .unwrap_or_else(|e| panic!("{what}: deriving the minting SEND failed ({e})"));
+    let reply = expect(
+        std::os::seraph::startup_info().memmgr_endpoint,
+        memmgr_labels::CREATE_SUB_NODE,
+        &[NODE_MAX],
+        ipc::memmgr_errors::SUCCESS,
+        what,
+    );
+    let node = handle_of(&reply, what);
+    let reply = expect(
+        node,
+        memmgr_labels::NODE_CHARGE_HANDLE,
+        &[],
+        ipc::memmgr_errors::SUCCESS,
+        what,
+    );
+    let charge = handle_of(&reply, what);
+    let reply = minter_call(
+        minter,
+        &MinterRequest::Open {
+            receive,
+            mint,
+            charge,
+        },
+        want,
+        what,
+    );
+    if want != vfsd_errors::SUCCESS
+    {
+        for cap in [parent, original, node]
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+        return None;
+    }
+    let id = SessionId::from_word(reply.word(0))
+        .unwrap_or_else(|| panic!("{what}: the reply's id {:#x} is no id", reply.word(0)));
+    Some(Session {
+        id,
+        original,
+        parent,
+        node,
+    })
+}
+
+/// Whether `cap` carries `GRANT`, so a request on it can carry caps.
+fn grants(cap: u64) -> bool
+{
+    syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS)
+        .is_ok_and(|info| info & syscall::RIGHTS_EP_GRANT != 0)
+}
+
+/// End `session` as its minter does: revoke the parent, then `END_SESSION`.
+fn end(minter: u64, session: &Session, what: &str)
+{
+    syscall::cap_revoke(session.parent)
+        .unwrap_or_else(|e| panic!("{what}: revoking the parent failed ({e})"));
+    minter_call(
+        minter,
+        &MinterRequest::End {
+            session: session.id,
+        },
+        vfsd_errors::SUCCESS,
+        what,
+    );
+    for cap in [session.parent, session.original, session.node]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+}
+
+/// A root of `session` at `path`, asserting `PATH_ROOT` replies `want`;
+/// the root when it is `SUCCESS`.
+fn path_root(minter: u64, session: &Session, path: &str, rights: u32, want: u64) -> Option<u64>
+{
+    let what = format!("PATH_ROOT {path}");
+    let path = RootPath::new(path.as_bytes()).unwrap_or_else(|| panic!("{what}: no root path"));
+    let reply = minter_call(
+        minter,
+        &MinterRequest::PathRoot {
+            session: session.id,
+            rights,
+            path,
+        },
+        want,
+        &what,
+    );
+    (want == vfsd_errors::SUCCESS).then(|| root_of(&reply, &what))
+}
+
+/// The root of `owner`'s directory on `session`, asserting `OWNER_ROOT`
+/// replies `want`.
+fn owner_root(minter: u64, session: &Session, owner: OwnerId, want: u64) -> Option<u64>
+{
+    let what = "OWNER_ROOT";
+    let reply = minter_call(
+        minter,
+        &MinterRequest::OwnerRoot {
+            session: session.id,
+            rights: ALL,
+            owner,
+        },
+        want,
+        what,
+    );
+    (want == vfsd_errors::SUCCESS).then(|| root_of(&reply, what))
+}
+
+/// Assert that `dir` holds the directory `name`.
+fn assert_dir(dir: u64, name: &str, what: &str)
+{
+    let (cap, kind, _) = ns_lookup(
+        dir,
+        name.as_bytes(),
+        u64::from(ALL),
+        std::os::seraph::current_ipc_buf(),
+    )
+    .unwrap_or_else(|e| panic!("{what}: NS_LOOKUP of {name} replied {e:#x}"));
+    let _ = syscall::cap_delete(cap);
+    assert_eq!(kind, 1, "{what}: {name} is no directory");
+}
+
+/// Assert that `cap` is a live directory cap: `NS_STAT` through it reads a
+/// directory.
+fn assert_live_dir(cap: u64, what: &str)
+{
+    let (_, _, kind) = ns_stat(cap, std::os::seraph::current_ipc_buf())
+        .unwrap_or_else(|e| panic!("{what}: NS_STAT replied {e:#x}"));
+    assert_eq!(kind, 1, "{what}: NS_STAT read no directory");
+}
+
+/// Whether a call on `cap` is answered within `bound_ms`.
+fn answered(cap: u64, bound_ms: u32) -> bool
+{
+    let msg = IpcMessage::new(ipc::ns_labels::NS_STAT);
+    // SAFETY: current_ipc_buf is this thread's registered IPC buffer page.
+    let reply =
+        unsafe { ipc::ipc_call_timeout(cap, &msg, std::os::seraph::current_ipc_buf(), bound_ms) };
+    if let Ok(reply) = &reply
+    {
+        for &held in reply.caps()
+        {
+            let _ = syscall::cap_delete(held);
+        }
+    }
+    reply.is_ok()
+}
+
+/// Whether the node `node` holds `pages` pages within [`SETTLE_WAIT`].
+fn node_settles_to(node: u64, pages: u64, what: &str) -> bool
+{
+    let start = Instant::now();
+    loop
+    {
+        if node_usage(node, what).2 == pages
+        {
+            return true;
+        }
+        if start.elapsed() >= SETTLE_WAIT
+        {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// The test minter's cap, asserted present.
+fn minter_of(caps: &Caps, phase: &str) -> u64
+{
+    assert_ne!(
+        caps.vfsd_sessions_test, 0,
+        "{phase}: no vfsd.sessions.test seed in slot 26"
+    );
+    caps.vfsd_sessions_test
+}
+
+/// See the module documentation.
+fn open_end_phase(caps: &Caps)
+{
+    let phase = "vfsd_session_open_end";
+    let minter = minter_of(caps, phase);
+    let refused = open_with(
+        minter,
+        syscall::RIGHTS_EP_SEND,
+        vfsd_errors::INVALID_ARGUMENT,
+        "OPEN_SESSION with a minting SEND without GRANT",
+    );
+    assert!(refused.is_none());
+    let session = open(minter, phase);
+    assert_eq!(
+        node_usage(session.node, phase).2,
+        1,
+        "{phase}: the record page is not charged to the session's node"
+    );
+
+    let local = path_root(minter, &session, "/data", ALL, vfsd_errors::SUCCESS).unwrap_or(0);
+    assert_live_dir(local, "the /data root");
+    let anchor = path_root(minter, &session, "/system", ALL, vfsd_errors::SUCCESS).unwrap_or(0);
+    assert_live_dir(anchor, "the /system anchor root");
+    for (root, shown) in [(local, "/data root"), (anchor, "/system anchor root")]
+    {
+        assert!(
+            grants(root),
+            "{phase}: the {shown} lacks GRANT, so no request on it carries caps"
+        );
+    }
+    let probe = syscall::cap_derive(session.original, syscall::RIGHTS_EP_SEND)
+        .unwrap_or_else(|e| panic!("{phase}: deriving a SEND from the original failed ({e})"));
+
+    syscall::cap_revoke(session.parent)
+        .unwrap_or_else(|e| panic!("{phase}: revoking the parent failed ({e})"));
+    for (root, shown) in [(local, "/data root"), (anchor, "/system anchor root")]
+    {
+        assert!(
+            !answered(root, CALL_BOUND_MS),
+            "{phase}: the {shown} outlived the revoke of its parent"
+        );
+        let _ = syscall::cap_delete(root);
+    }
+    assert!(
+        answered(probe, CALL_BOUND_MS),
+        "{phase}: vfsd stopped receiving on the session's endpoint before END_SESSION"
+    );
+
+    minter_call(
+        minter,
+        &MinterRequest::End {
+            session: session.id,
+        },
+        vfsd_errors::SUCCESS,
+        "END_SESSION",
+    );
+    assert!(
+        !answered(probe, UNSERVED_BOUND_MS),
+        "{phase}: vfsd still receives on the session's endpoint after END_SESSION"
+    );
+    assert!(
+        node_settles_to(session.node, 0, phase),
+        "{phase}: the record page stayed charged to the node after END_SESSION"
+    );
+    minter_call(
+        minter,
+        &MinterRequest::End {
+            session: session.id,
+        },
+        vfsd_errors::NO_SESSION,
+        "a second END_SESSION",
+    );
+    let never = IpcMessage::builder(ipc::vfsd_labels::END_SESSION)
+        .word(0, 1023 | (0xBEEF << 16))
+        .build();
+    let label = call(minter, &never, "END_SESSION of an id never opened").label;
+    assert_eq!(
+        label,
+        vfsd_errors::NO_SESSION,
+        "{phase}: END_SESSION of an id never opened replied {label:#x}"
+    );
+    for cap in [probe, session.parent, session.original, session.node]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    std::os::seraph::log!(
+        "{phase}: the parent's revoke killed the roots minted on the session endpoint, and \
+         END_SESSION took the receive side out and the page off the node"
+    );
+}
+
+/// See the module documentation.
+fn roots_phase(caps: &Caps)
+{
+    let phase = "vfsd_session_roots";
+    let minter = minter_of(caps, phase);
+    let session = open(minter, phase);
+
+    let data = path_root(minter, &session, "/data", ALL, vfsd_errors::SUCCESS).unwrap_or(0);
+    assert_dir(data, "owners", "the /data root");
+    let _ = syscall::cap_delete(data);
+
+    let system = path_root(minter, &session, "/system", ALL, vfsd_errors::SUCCESS).unwrap_or(0);
+    assert_live_dir(system, "the /system anchor root");
+    assert_dir(system, "config", "the /system anchor root");
+    let again = path_root(minter, &session, "/system", ALL, vfsd_errors::SUCCESS).unwrap_or(0);
+    assert_live_dir(again, "a second /system anchor root");
+    for cap in [system, again]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+
+    for (path, want) in [
+        ("/data/owners", vfsd_errors::UNAUTHORIZED),
+        ("/data/owners/svctest", vfsd_errors::UNAUTHORIZED),
+        ("data", vfsd_errors::INVALID_ARGUMENT),
+        ("/svctest-no-such-directory", vfsd_errors::NOT_FOUND),
+    ]
+    {
+        path_root(minter, &session, path, ALL, want);
+    }
+    path_root(
+        minter,
+        &session,
+        "/data",
+        u32::MAX,
+        vfsd_errors::INVALID_ARGUMENT,
+    );
+
+    let first = owner_root(minter, &session, OWNER, vfsd_errors::SUCCESS).unwrap_or(0);
+    assert_dir(first, "files", "the owner root");
+    assert_dir(first, "settings", "the owner root");
+    let _ = syscall::cap_delete(first);
+    let second_session = open(minter, phase);
+    let second = owner_root(minter, &second_session, OWNER, vfsd_errors::SUCCESS).unwrap_or(0);
+    assert_dir(second, "files", "the owner root of a second session");
+    let _ = syscall::cap_delete(second);
+
+    end(minter, &second_session, phase);
+    end(minter, &session, phase);
+    std::os::seraph::log!("{phase}: vfsd served and refused each root as its path asks");
+}
+
+/// See the module documentation.
+fn reset_phase(caps: &Caps)
+{
+    let phase = "vfsd_session_reset";
+    let minter = minter_of(caps, phase);
+    let sessions = [open(minter, phase), open(minter, phase)];
+    let reply = minter_call(
+        minter,
+        &MinterRequest::Reset,
+        vfsd_errors::SUCCESS,
+        "RESET_SESSIONS",
+    );
+    assert_eq!(
+        reply.word(0),
+        2,
+        "{phase}: RESET_SESSIONS ended {} sessions, not the minter's 2",
+        reply.word(0)
+    );
+    for session in &sessions
+    {
+        minter_call(
+            minter,
+            &MinterRequest::End {
+                session: session.id,
+            },
+            vfsd_errors::NO_SESSION,
+            "END_SESSION after RESET_SESSIONS",
+        );
+        for cap in [session.parent, session.original, session.node]
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+    }
+    for (cap, shown) in [
+        (caps.vfsd_mount, "vfsd.mount"),
+        (caps.vfsd_deny, "vfsd.deny"),
+    ]
+    {
+        assert_ne!(cap, 0, "{phase}: no {shown} seed");
+        let reply = call(cap, &minter_message(&MinterRequest::OwnersState), shown);
+        assert_eq!(
+            (reply.label, refusal_of(&reply)),
+            (REQUEST_REFUSED, Some(Refusal::WrongKind)),
+            "{phase}: OWNERS_STATE through {shown} replied {:#x} with data[0] {}",
+            reply.label,
+            reply.word(0)
+        );
+    }
+    std::os::seraph::log!("{phase}: RESET_SESSIONS ended the minter's 2 sessions");
+}
+
+/// `OWNERS_STATE` through `minter`.
+fn owners_state(minter: u64) -> OwnersState
+{
+    let reply = call(
+        minter,
+        &minter_message(&MinterRequest::OwnersState),
+        "OWNERS_STATE",
+    );
+    OwnersState::from_reply(&reply)
+        .unwrap_or_else(|| panic!("OWNERS_STATE replied {:#x}", reply.label))
+}
+
+/// Wait up to [`SETTLE_WAIT`] for `bit` on the Notification `sig`.
+fn await_notice(sig: u64, bit: u64, what: &str)
+{
+    let ms = u64::try_from(SETTLE_WAIT.as_millis()).unwrap_or(u64::MAX - 1);
+    let bits = syscall::notification_wait_timeout(sig, ms)
+        .unwrap_or_else(|e| panic!("{what}: no owners notice in {SETTLE_WAIT:?} ({e})"));
+    assert_eq!(bits & bit, bit, "{what}: the notice's bits are {bits:#x}");
+}
+
+/// See the module documentation.
+fn owners_watch_phase(caps: &Caps)
+{
+    let phase = "vfsd_owners_watch";
+    let minter = minter_of(caps, phase);
+    let (sig, notify) = notification();
+    let reply = minter_call(
+        minter,
+        &MinterRequest::Watch {
+            notification: notify,
+        },
+        vfsd_errors::SUCCESS,
+        "WATCH_OWNERS",
+    );
+    let watch = reply.word(0);
+    let before = owners_state(minter);
+    assert!(
+        before.present,
+        "{phase}: OWNERS_STATE reads {OWNERS} absent"
+    );
+    let session = open(minter, phase);
+
+    force_unmount_data(caps);
+    await_notice(sig, OWNERS_LOST, "the unmount of /data/owners");
+    let lost = owners_state(minter);
+    assert_eq!(
+        lost,
+        OwnersState {
+            present: false,
+            losses: before.losses.saturating_add(1),
+        },
+        "{phase}: OWNERS_STATE after the unmount"
+    );
+    owner_root(minter, &session, OWNER, vfsd_errors::NO_MOUNT);
+
+    mount_data(caps, OWNERS);
+    set_cwd_to_owners();
+    await_notice(sig, OWNERS_RETURNED, "the remount of /data/owners");
+    assert!(
+        owners_state(minter).present,
+        "{phase}: OWNERS_STATE reads {OWNERS} absent after the remount"
+    );
+
+    end(minter, &session, phase);
+    for want in [vfsd_errors::SUCCESS, vfsd_errors::NO_SESSION]
+    {
+        let label = call(
+            minter,
+            &minter_message(&MinterRequest::Unwatch { watch }),
+            "UNWATCH_OWNERS",
+        )
+        .label;
+        assert_eq!(label, want, "{phase}: UNWATCH_OWNERS replied {label:#x}");
+    }
+    let _ = syscall::cap_delete(sig);
+    std::os::seraph::log!("{phase}: the watch saw /data/owners lost and returned");
+}

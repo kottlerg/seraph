@@ -9,14 +9,14 @@
 //! `refcount > 0`), whether for a memory-cap read's page or for a FAT,
 //! directory, or inline-read sector, main scans the pages the opens hold
 //! for one not already queued, marks it queued, and enqueues an
-//! [`EvictReq`] for it (`relieve_pressure`, `Opens::pick_eviction_candidate`);
+//! [`EvictReq`] for it (`relieve_pressure`, `Sessions::pick_eviction_candidate`);
 //! the request is answered `IO_ERROR` and the client retries. The eviction
 //! worker pops the request and first checks that the page is still
 //! outstanding, skipping it if the client's synchronous release or the
 //! release of its open already cleaned it up. An open is released, its
 //! pages with it, by `FS_CLOSE`, the removal of the open's node, the sweep
 //! of opens whose client is gone, the end of the open's session, and an
-//! `FS_OPEN` whose reply failed (`crate::file::Opens`). When the open that read the page
+//! `FS_OPEN` whose reply failed (`fs_session::sessions::Sessions`). When the open that read the page
 //! carried a release SEND on its `FS_OPEN`, the worker sends
 //! `FS_RELEASE_MEMORY` on its own derived copy of that open's SEND, so
 //! each page's release reaches the client that read it, and waits up to
@@ -63,6 +63,7 @@ use std::time::Duration;
 
 use ipc::{IpcMessage, fs_labels};
 
+use fs_session::pool::HeldPage;
 use namespace_protocol::OpenRef;
 
 use crate::cache::PageCache;
@@ -112,6 +113,19 @@ impl EvictReq
             slot_idx: page.slot_idx,
             ancestor_cap: page.ancestor_cap,
         }
+    }
+
+    /// The held page the request was queued for, as its open's record
+    /// keeps it; the sessions match it by cookie, backing and ancestor cap.
+    fn page(&self) -> HeldPage
+    {
+        OutstandingPage {
+            cookie: self.cookie,
+            slot_idx: self.slot_idx,
+            ancestor_cap: self.ancestor_cap,
+            eviction_queued: true,
+        }
+        .held()
     }
 }
 
@@ -495,7 +509,7 @@ enum Endpoint
 fn live_release_endpoint(opens: &Mutex<Opens>, req: &EvictReq) -> Option<Endpoint>
 {
     let opens_g = opens.lock().unwrap_or_else(PoisonError::into_inner);
-    let send = opens_g.release_endpoint_if_held(req)?;
+    let send = opens_g.release_endpoint_if_held(req.open, &req.page())?;
     // The derive runs under the lock, which serialises it against the main
     // thread's release and close paths that delete the SEND.
     let endpoint = if send == 0
@@ -521,5 +535,5 @@ fn take_outstanding(opens: &Mutex<Opens>, req: &EvictReq) -> bool
     opens
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .take_held(req)
+        .take_held(req.open, &req.page())
 }

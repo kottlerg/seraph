@@ -1,8 +1,9 @@
 # vfsd Service Interface
 
 IPC interface vfsd exposes on its un-badged **service endpoint**.
-Four labels: `MOUNT`, `UNMOUNT`, `GET_SYSTEM_ROOT_CAP`, and
-`GET_SWAP_PARTITION`. The namespace surface (`NS_LOOKUP` / `NS_FORWARD` /
+Four client labels: `MOUNT`, `UNMOUNT`, `GET_SYSTEM_ROOT_CAP`, and
+`GET_SWAP_PARTITION`; and the session minters' labels 20 to 27 (§ Session minter), which open a
+session's endpoint and mint its roots. The namespace surface (`NS_LOOKUP` / `NS_FORWARD` /
 `NS_STAT` / `NS_READDIR` against the synthetic system root) lives on a separate endpoint and is
 specified in
 [`shared/namespace-protocol/README.md`](../../../shared/namespace-protocol/README.md);
@@ -45,12 +46,13 @@ is no boot disk, no partition takes any role, and the root self-mount fails
 Init holds a SEND badged with the seed right for `GET_SYSTEM_ROOT_CAP`
 during boot; it issues no `MOUNT`, since vfsd self-mounts root (see
 [services/init/docs/bootstrap.md](../../init/docs/bootstrap.md#per-stage-authority-transfers)).
-At handover init endows svcmgr with four more SENDs on the endpoint, each
+At handover init endows svcmgr with five more SENDs on the endpoint, each
 badged and so not re-badgeable: one carrying `MOUNT_AUTHORITY` alone,
 which svcmgr publishes seed-only as `vfsd.mount`, one carrying
 `DENY_BADGE` (`1`, no rights), published seed-only as `vfsd.deny`, one
-carrying `SWAP_AUTHORITY` alone, published seed-only as `vfsd.swap`, and the
-session minter (§ Service endpoint badges), published seed-only as `vfsd.sessions`.
+carrying `SWAP_AUTHORITY` alone, published seed-only as `vfsd.swap`, and the two
+session minters (§ Service endpoint badges), published seed-only as `vfsd.sessions` and
+`vfsd.sessions.test`.
 svctest seeds `vfsd.mount` and `vfsd.deny`, to drive `MOUNT`'s and
 `UNMOUNT`'s refusal and rejection paths and to unmount and remount the
 data partition; the `hotplug-check` disk fixture's recipe also seeds
@@ -77,20 +79,23 @@ badge of the label's kind that carries the label's rights (`vfsd_labels::served_
 | Kind | Code | Rights | Served |
 |---|---|---|---|
 | client | 0 | `MOUNT_AUTHORITY` (0), `SEED_AUTHORITY` (1), `SWAP_AUTHORITY` (2) | the labels below |
-| session minter | 1 | none | no label |
+| session minter | 1 | none | labels 20 to 27 (§ Session minter) |
 
 - `MOUNT` and `UNMOUNT` need the mount right, `GET_SYSTEM_ROOT_CAP` the seed right, and
   `GET_SWAP_PARTITION` the swap right. A client badge without the right is refused.
 - Init mints each authority SEND with `vfsd_labels::authority_badge(right)`: that right over
   identity 0. `DENY_BADGE` (`1`) is the client kind with no rights over identity 1, so it is served
   no label.
-- The session minter is `vfsd_labels::SESSION_MINTER_BADGE`, the session-minter kind over
-  identity 0. Init mints it onto the SEND it endows svcmgr with in the endowment's CAPS slot 10,
-  and svcmgr publishes it seed-only, without `GRANT`, as `vfsd.sessions`. sessiond's and svctest's
-  recipes seed it. vfsd serves no label on it; labels that mint a per-session namespace through it
-  are design intent; not yet implemented.
-- A request on a badge that does not serve its label is refused with `vfsd_errors::UNAUTHORIZED`
-  for a known label and `UNKNOWN_OPCODE` for an unknown one, whatever the badge's kind.
+- The session minters are `vfsd_labels::SESSION_MINTER_BADGE` and
+  `SESSION_MINTER_TEST_BADGE`, the session-minter kind over identities 0 and 1. Init mints them,
+  with `GRANT`, onto the SENDs it endows svcmgr with in the endowment's CAPS slots 10 and 11, and
+  svcmgr publishes them seed-only, their seeds keeping `GRANT`, as `vfsd.sessions` and
+  `vfsd.sessions.test`. sessiond's recipes seed the first; only svctest's, a test recipe, seeds
+  the second. vfsd serves them the labels of `vfsd_labels::MINTER_TABLE` (§ Session minter).
+- A session-minter label on a badge of another kind is refused by the request gate with
+  `REQUEST_REFUSED` (`Refusal::WrongKind`). Any other request on a badge that does not serve its
+  label is refused with `vfsd_errors::UNAUTHORIZED` for a known label and `UNKNOWN_OPCODE` for an
+  unknown one, whatever the badge's kind.
 
 All requests use `SYS_IPC_CALL` (synchronous call/reply). Numeric
 labels live in `ipc::vfsd_labels` in `shared/ipc`. A reply that hands the
@@ -349,6 +354,172 @@ host-tested.
 type on the boot disk, two there tied at the highest priority, or the partition the statement names
 not on the disk it binds it to, of another type there, or there twice), and `IO_ERROR` when the
 registration, the cut-off of the previous holder's grant, or the derivation fails).
+
+---
+
+## Session minter
+
+A session minter opens a session's endpoint with vfsd and asks vfsd for the session's roots on it
+([docs/capability-model.md](../../../docs/capability-model.md) § Per-session endpoint pattern).
+Its requests are labels 20 to 27 on the service endpoint, the rows of
+`vfsd_labels::MINTER_TABLE`, served on a badge of the session-minter kind alone with no right and
+no version word. The request gate refuses a request on a badge of any other kind, and one whose
+data words or caps its row does not admit, with `REQUEST_REFUSED` and its reason
+([docs/ipc-design.md](../../../docs/ipc-design.md) § Admission); vfsd deletes the caps of every
+refused request. The badge's identity names the minter (`vfsd_labels::Minter`), a closed
+set: identity 0 is sessiond's `vfsd.sessions`, identity 1 svctest's `vfsd.sessions.test`, which
+only a test recipe seeds; vfsd refuses any other identity with `UNAUTHORIZED`. A minter's sessions
+and watches are its own: an id of another minter's is refused as if it named none, and
+`RESET_SESSIONS` ends the caller's alone. Both minters are seed-only SENDs whose seeds keep
+`GRANT`, since `OPEN_SESSION` and `WATCH_OWNERS` move caps to vfsd.
+
+### Sessions
+
+The minter makes the session's endpoint and keeps its original, derives from it a receive-only
+copy and a `SEND|GRANT` parent it keeps, and derives from the parent the `SEND|GRANT` it hands
+vfsd. vfsd mints every capability of the session from that SEND, each with `GRANT` so a request on
+it can carry caps, so the minter's revoke of the parent ends each of them in every `CSpace`, while
+the receive-only copy, outside the parent's subtree, stays a member of vfsd's wait set until
+`END_SESSION` takes it out.
+
+`OPEN_SESSION` takes a slot of vfsd's session table, a page charged to the node of the charge-only
+handle the request carries (memmgr's `REQUEST_CHARGE_NODE`), and a place in the wait set of the
+slot's group of 64. The page holds the session's anchors; vfsd maps it at the slot's page of a
+window it reserves for them. Each wait set, and the receive thread that serves it, is made at the
+first session of its group, and kept. The session's id is its slot in bits 0 to 15 and the slot's
+generation in bits 16 to 47; a slot's generation moves on each time it is freed and is never 0, so
+an ended session's id names no later one.
+
+On the session's endpoint vfsd serves the namespace protocol
+([shared/namespace-protocol/README.md](../../../shared/namespace-protocol/README.md)) on two kinds
+of node:
+
+- A node of vfsd's synthetic tree is served as on the system root
+  ([namespace-composition.md](namespace-composition.md) § Session endpoints), with every node cap
+  minted on the session's endpoint, except that a sealed node (`/data/owners`) is an empty
+  directory whose mount no walk crosses: an owner's directory is reached only through its own root.
+- An anchor, node `(1 << 39) | index`, is a root inside a filesystem. vfsd holds a driver cap on
+  that directory at the anchor's rights, and relays each request on the anchor to it: `NS_LOOKUP`,
+  and `NS_FORWARD` with a path, as an `NS_FORWARD` at the rights the caller's badge and request
+  allow; `NS_STAT` and `NS_READDIR` as they came, without caps; `NS_FORWARD` with no path is
+  answered on the session's endpoint; any other label is relayed with its caps only when the
+  caller's badge carries exactly the anchor's rights, and is refused `PermissionDenied` otherwise.
+  A held cap that has died (its driver restarted, or its mount was removed) is walked to again
+  once from the system root; a request whose walk finds no directory is answered `NotFound`. Each
+  relay is bounded by vfsd's fall-through bound; a relay not answered within it is answered
+  `IoError`, and the caps it carried are revoked wherever they went: vfsd relays derivations of
+  the caller's caps, never the caps themselves.
+
+Implementation status: a cap a relay, a mount crossing or a fall-through returns is minted by the
+driver on the driver's endpoint and outlives the session; per-session driver endpoints are
+[#2139](https://github.com/kottlerg/seraph/issues/2139). The caps vfsd mints on the session's
+endpoint (roots, anchor roots, the synthetic nodes reached from them) die with the session.
+
+### Owners notices
+
+A minter watches `/data/owners` with `WATCH_OWNERS`. When the mount there is torn down (an
+`UNMOUNT`, its disk withdrawn, or its restart budget spent;
+[namespace-composition.md](namespace-composition.md) § Unmount), vfsd sets `OWNERS_LOST` on each
+watch's Notification; when a mount is installed there again, `OWNERS_RETURNED`. The bits coalesce,
+so a watcher reads `OWNERS_STATE` after each notice, and once after its watch is made, for whether
+a mount is there and the losses since vfsd started.
+
+### Bounds
+
+| Bound | Value | Refusal |
+|---|---|---|
+| Sessions, across minters | 1024 (`vfsd_session::MAX_SESSIONS`) | `TABLE_FULL` |
+| Anchors per session | 16 (`vfsd_labels::MAX_ANCHORS`) | `TABLE_FULL` |
+| Root path | 240 bytes (`vfsd_labels::MAX_ROOT_PATH`) | `INVALID_ARGUMENT` |
+| Owners watches, across minters | 4 (`vfsd_labels::MAX_OWNER_WATCHES`) | `TABLE_FULL` |
+| Sessions per wait set and receive thread | 64; 16 sets | — |
+
+The records are the host-tested [`vfsd-session`](../session/src/lib.rs) crate's.
+
+---
+
+## Label 20: `OPEN_SESSION`
+
+Open a session on the endpoint whose receive side the request carries (§ Sessions).
+
+| Field | Value |
+|---|---|
+| `label` | `20` |
+| `caps[0]` | Receive-only copy of the session's endpoint |
+| `caps[1]` | `SEND\|GRANT` on the endpoint, derived from the minter's parent, from which vfsd mints |
+| `caps[2]` | Charge-only handle to the node the session's page is charged to |
+
+**Reply**: `SUCCESS` with `data[0]` the session's id; `INVALID_ARGUMENT` for fewer than three caps,
+or a `caps[1]` that is not a `SEND|GRANT` on an endpoint; `TABLE_FULL` at 1024 sessions;
+`OUT_OF_MEMORY` when the page cannot be charged to the node or mapped, or the wait set or its thread
+cannot be made; `IO_ERROR` when the receive side does not join the set.
+
+---
+
+## Label 21: `END_SESSION`
+
+End the session `data[0]` names, after the minter revoked the parent: vfsd takes the receive side
+out of its wait set, deletes its caps of the session and the anchors' held caps, and gives the page
+back, once its receive thread has answered a request of the session it is serving. **Reply**:
+`SUCCESS`; `NO_SESSION` when the id names no open session of the caller.
+
+---
+
+## Label 22: `PATH_ROOT`
+
+Mint a root of session `data[0]` at namespace rights `data[1]` on the directory at the absolute
+path `data[2]` bytes long, packed from `data[3]`. A path that ends on a synthetic node with no
+mount on it is a root on that node; one that reaches a mount, or a name the synthetic tree does not
+hold, is an anchor (§ Sessions), which vfsd walks to from its system root through the drivers. A
+session's second root of the same path and rights reuses its anchor.
+
+**Reply**: `SUCCESS` with `caps[0]` the root; `NO_SESSION`; `INVALID_ARGUMENT` for rights
+outside the namespace rights, an empty path, one longer than 240 bytes or than its data words, or
+one that is not absolute or holds an invalid component; `UNAUTHORIZED` for `/data/owners` and
+below, which only `OWNER_ROOT` reaches; `NOT_FOUND` when no directory is at the path;
+`TABLE_FULL` when the session holds 16 anchors; `IO_ERROR` when the mint fails.
+
+---
+
+## Label 23: `OWNER_ROOT`
+
+Mint the owner directory `/data/owners/<owner id>/` of session `data[0]` at namespace rights
+`data[1]`, the owner id's 16 bytes in `data[2]` (bytes 0 to 7) and `data[3]` (bytes 8 to 15),
+each little-endian, named by 32 lower-case hexadecimal digits. When the directory is absent vfsd
+creates it with `files/` and `settings/` first; a directory that lacks either is given it
+([docs/filesystem-layout.md](../../../docs/filesystem-layout.md) § Owners). The root is an anchor.
+
+**Reply**: `SUCCESS` with `caps[0]` the root; `NO_SESSION`; `INVALID_ARGUMENT`; `NO_MOUNT` while
+no mount is at `/data/owners`; `TABLE_FULL`; `IO_ERROR` when the driver refuses or does not answer
+a lookup or a creation within vfsd's bound.
+
+---
+
+## Label 24: `RESET_SESSIONS`
+
+End every session and watch of the caller, as `END_SESSION` and `UNWATCH_OWNERS` do: a restarted
+minter's first request. **Reply**: `SUCCESS` with `data[0]` the sessions ended.
+
+---
+
+## Label 25: `WATCH_OWNERS`
+
+Watch `/data/owners` with the Notification `caps[0]` (§ Owners notices). **Reply**: `SUCCESS`
+with `data[0]` the watch's id; `INVALID_ARGUMENT` without a cap; `TABLE_FULL` at 4 watches.
+
+---
+
+## Label 26: `UNWATCH_OWNERS`
+
+End the caller's watch `data[0]`, deleting its Notification. **Reply**: `SUCCESS`; `NO_SESSION`
+when the id names no watch of the caller.
+
+---
+
+## Label 27: `OWNERS_STATE`
+
+**Reply**: `SUCCESS` with `data[0]` 1 while a mount is at `/data/owners` and 0 otherwise, and
+`data[1]` the losses since vfsd started.
 
 ---
 

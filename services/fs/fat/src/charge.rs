@@ -11,7 +11,7 @@
 //! `CREATE_SUB_NODE` and no flag, so the sub-node is outside the system
 //! reserve whatever fatfs's own node is ([`make_charge_node`]). Every page
 //! of a store that grows with what clients do is a one-page grant charged to
-//! it with `REQUEST_CHARGE_NODE` (`session::request_page`): the cache's slot
+//! it with `REQUEST_CHARGE_NODE` (`fs_session::charged::request_page`): the cache's slot
 //! and quarantine pages, the node table's pages and the session index's
 //! ([`ChargedPages`]). memmgr admits such a grant against the sub-node alone,
 //! so at `CRITICAL` it refuses it as it refuses any node outside the reserve,
@@ -25,15 +25,14 @@
 //! (services/memmgr/docs/memory-pool.md § Eviction, Eligible pages), so a
 //! table page fatfs holds never faults.
 
-use fat_parse::paged::{PageSource, SOURCE_WORDS};
-use fat_parse::session_pool::{Page, PageStore};
+use fs_session::charged::{Grant, PageWindow, release_page, request_page};
+use fs_session::page::{Page, PageStore};
+use fs_session::paged::{PageSource, SOURCE_WORDS};
 use ipc::{IpcMessage, memmgr_labels};
 use syscall_abi::{
     CAP_INFO_CSPACE_BUDGET, CAP_INFO_CSPACE_CAPACITY, CAP_INFO_CSPACE_USED,
     CSPACE_IPC_RECV_RESERVE, cspace_topup_pages,
 };
-
-use crate::session::{Grant, PageWindow, release_page, request_page};
 
 /// Make the sub-node fatfs charges its clients' growth to: `CREATE_SUB_NODE`
 /// under fatfs's own node, with no max and no flag, so outside the reserve.
@@ -106,7 +105,8 @@ pub fn fund_cspace(cspace: u64, slots: u64, handle: u64) -> bool
             return false;
         };
         left = rest;
-        let Ok(grant) = request_page(handle, std::os::seraph::current_ipc_buf())
+        // SAFETY: current_ipc_buf is this thread's registered IPC buffer.
+        let Ok(grant) = (unsafe { request_page(handle, std::os::seraph::current_ipc_buf()) })
         else
         {
             return false;
@@ -178,7 +178,8 @@ impl PageSource for ChargedPages
 {
     fn take(&mut self) -> Option<u32>
     {
-        let grant = match request_page(self.handle, std::os::seraph::current_ipc_buf())
+        // SAFETY: current_ipc_buf is this thread's registered IPC buffer.
+        let grant = match unsafe { request_page(self.handle, std::os::seraph::current_ipc_buf()) }
         {
             Ok(grant) => grant,
             Err(code) =>

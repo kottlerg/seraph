@@ -612,31 +612,38 @@ mod tests
 
     // Defect caught: a session minter seeded by a recipe other than
     // sessiond's two and svctest's, so a service that is not the session
-    // supervisor holds a minting capability; or one of those three missing it.
+    // supervisor holds a minting capability; vfsd's test minter seeded by any
+    // recipe but svctest's, so a default image's service could end or reset
+    // sessions beside sessiond's; or one of those recipes missing its minter.
     #[test]
     fn the_session_minters_are_seeded_only_by_sessiond_and_svctest()
     {
-        let minters = [
-            ipc::published_names::VFSD_SESSIONS,
-            ipc::published_names::LOGD_SESSIONS,
-        ];
-        let mut seeding = Vec::new();
-        for (path, text) in shipped_recipes()
-        {
-            let service = path.rsplit('/').next().unwrap().to_owned();
-            let def = parse(&service, &text).unwrap();
-            let held: Vec<bool> = minters
+        use ipc::published_names::{LOGD_SESSIONS, VFSD_SESSIONS, VFSD_SESSIONS_TEST};
+        let recipes: Vec<(String, Vec<String>)> = shipped_recipes()
+            .into_iter()
+            .map(|(path, text)| {
+                let service = path.rsplit('/').next().unwrap().to_owned();
+                let def = parse(&service, &text).unwrap();
+                (
+                    path,
+                    def.seed.iter().map(|s| s.as_str().to_owned()).collect(),
+                )
+            })
+            .collect();
+        let seeding = |minter: &[u8]| -> Vec<&str> {
+            recipes
                 .iter()
-                .map(|m| def.seed.iter().any(|s| s.as_bytes() == *m))
-                .collect();
-            if held.iter().any(|&h| h)
-            {
-                assert!(held.iter().all(|&h| h), "{path} seeds one minter alone");
-                seeding.push(path);
-            }
-        }
+                .filter(|(_, seeds)| seeds.iter().any(|s| s.as_bytes() == minter))
+                .map(|(path, _)| path.as_str())
+                .collect()
+        };
         assert_eq!(
-            seeding,
+            seeding(VFSD_SESSIONS),
+            ["services/sessiond", "tests/sessiond"]
+        );
+        assert_eq!(seeding(VFSD_SESSIONS_TEST), ["tests/svctest"]);
+        assert_eq!(
+            seeding(LOGD_SESSIONS),
             ["services/sessiond", "tests/sessiond", "tests/svctest"]
         );
     }

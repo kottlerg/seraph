@@ -102,8 +102,8 @@ pub struct Caps
     /// `MOUNT_AUTHORITY`-badged whole-disk cap.
     pub block_class: u64,
     /// SEND of vfsd's session-minter kind on its service endpoint
-    /// (`vfsd.sessions`), in slot 26.
-    pub vfsd_sessions: u64,
+    /// (`vfsd.sessions.test`), in slot 26.
+    pub vfsd_sessions_test: u64,
     /// SEND of logd's session-minter kind on the master log endpoint
     /// (`logd.sessions`), in slot 27.
     pub logd_sessions: u64,
@@ -175,7 +175,7 @@ fn request_round() -> Caps
             logd_follow,
             logd_control,
             block_class,
-            vfsd_sessions,
+            vfsd_sessions_test,
             logd_sessions,
             debug_authority,
             stop_authority,
@@ -212,7 +212,7 @@ fn request_round() -> Caps
     caps.logd_follow = logd_follow;
     caps.logd_control = logd_control;
     caps.block_class = block_class;
-    caps.vfsd_sessions = vfsd_sessions;
+    caps.vfsd_sessions_test = vfsd_sessions_test;
     caps.logd_sessions = logd_sessions;
     caps.debug_authority = debug_authority;
     caps.stop_authority = stop_authority;

@@ -35,7 +35,8 @@
 //! 8. [`unmount`] after every phase that uses `/data/owners` or the cwd: it
 //!    unmounts the data partition, killing every cap on it, before it
 //!    mounts it again and sets the cwd to it again. [`vfsd_caps`] after it,
-//!    for the same reason.
+//!    for the same reason, and [`vfsd_sessions`] just before it: its owners
+//!    watch phase force-unmounts the data partition and mounts it again.
 //! 9. [`logd_restart`] after every phase that reads logd's slots or
 //!    history before it ([`procmgr::logd_forward`], [`log_client`]): it
 //!    kills logd, whose next instance holds a fresh table, and runs the
@@ -206,6 +207,7 @@ pub mod unmount;
 pub mod verified_read;
 pub mod vfsd;
 pub mod vfsd_caps;
+pub mod vfsd_sessions;
 
 /// Ordered phase list. Order encodes cross-module dependencies, and the
 /// recipe's selection, when it makes one, filters it (see the module-level
@@ -354,6 +356,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(acpi::phases());
     out.extend_from_slice(vfsd::phases());
     out.extend_from_slice(session_minters::phases());
+    out.extend_from_slice(vfsd_sessions::phases());
     out.extend_from_slice(unmount::phases());
     out.extend_from_slice(vfsd_caps::phases());
     out.extend_from_slice(procmgr::init_reap());

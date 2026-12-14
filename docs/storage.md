@@ -433,6 +433,12 @@ The supported failure-handling primitives are:
   sealed directory instead (§ GPT Role-GUID Discovery). Only lookups and
   listings fall through a synthetic node, so nothing is created on the
   root filesystem through one.
+- **Owners notices.** When the `/data/owners` mount is removed (an
+  unmount, a withdrawn disk, or a spent restart budget), vfsd sets
+  `OWNERS_LOST` on each owners watch's Notification, and
+  `OWNERS_RETURNED` when a mount is installed there again
+  ([`services/vfsd/docs/vfs-ipc-interface.md`](../services/vfsd/docs/vfs-ipc-interface.md)
+  § Session minter).
 - **Stale handles.** A call on a cap that died with its mount fails;
   std reports it as `ErrorKind::StaleNetworkFileHandle`
   ([`runtime/ruststd/README.md`](../runtime/ruststd/README.md)

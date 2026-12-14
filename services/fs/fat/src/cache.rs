@@ -137,11 +137,12 @@ use ipc::{IpcMessage, blk_errors, blk_labels, fs_errors, memmgr_errors, memmgr_l
 use std::os::seraph::{mem_map_funded, reserve_pages};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
-use syscall_abi::{MAP_WRITABLE, MSG_DATA_WORDS_MAX, PAGE_SIZE, SyscallError};
+use syscall_abi::{MAP_WRITABLE, PAGE_SIZE, SyscallError};
 
 use fat_parse::page_index::PageIndex;
 use fat_parse::{FatError, RELEASE_KEEP, RUN_PAGES, VictimView};
 pub use fat_parse::{QUARANTINE_MAX, SLOT_COUNT, slot_ceiling};
+use fs_session::charged::{RELEASE_BATCH, release_regions};
 
 /// Process-static scratch page, a registered region (module docs, Fill path):
 /// the device side of writeback in [`PageCache::write_run`], a run of at most
@@ -686,7 +687,8 @@ impl PageCache
             .is_err()
         {
             let _ = syscall::cap_delete(page.cap);
-            if !release_regions(self.memmgr_ep, &[page.region_id], ipc_buf)
+            // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
+            if !unsafe { release_regions(self.memmgr_ep, &[page.region_id], ipc_buf) }
             {
                 std::os::seraph::log!(warn: "cache: an unmappable page was not given back");
             }
@@ -1832,7 +1834,8 @@ fn map_device_buffer(page: Page, pages: u64, self_aspace: u64) -> Result<DeviceB
 /// `charge_node`, with the region id that gives it back.
 fn request_one_page(charge_node: u64, ipc_buf: *mut u64) -> Option<Page>
 {
-    let grant = crate::session::request_page(charge_node, ipc_buf).ok()?;
+    // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
+    let grant = unsafe { fs_session::charged::request_page(charge_node, ipc_buf) }.ok()?;
     Some(Page {
         cap: grant.cap,
         region_id: grant.region_id,
@@ -1869,10 +1872,6 @@ fn request_pages(memmgr_ep: u64, pages: u64, ipc_buf: *mut u64) -> Option<Page>
         (None, _) => None,
     }
 }
-
-/// Region ids [`release_regions`] sends per `RELEASE_MEMORY_CAPS`: a count
-/// word and as many ids as the message's other data words hold.
-const RELEASE_BATCH: usize = MSG_DATA_WORDS_MAX - 1;
 
 /// Region ids queued for [`release_regions`], sent a full batch at a time
 /// from a stack array, so a release under memory pressure allocates nothing.
@@ -1913,7 +1912,8 @@ impl ReleaseBatch
     fn flush(&mut self, ipc_buf: *mut u64)
     {
         let ids = self.ids.get(..self.len).unwrap_or_default();
-        if !ids.is_empty() && release_regions(self.memmgr_ep, ids, ipc_buf)
+        // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
+        if !ids.is_empty() && unsafe { release_regions(self.memmgr_ep, ids, ipc_buf) }
         {
             self.released = self.released.saturating_add(ids.len());
         }
@@ -1925,34 +1925,5 @@ impl ReleaseBatch
     {
         self.flush(ipc_buf);
         self.released
-    }
-}
-
-/// Give memmgr back the pages of `ids`, at most [`RELEASE_BATCH`] region
-/// ids, whose caps the cache has already unmapped and deleted. Returns
-/// whether memmgr took them. A refused or failed release is logged: the
-/// pages stay charged to the fs, unreachable from it, until it exits.
-pub(crate) fn release_regions(memmgr_ep: u64, ids: &[u64], ipc_buf: *mut u64) -> bool
-{
-    let mut req = IpcMessage::builder(memmgr_labels::RELEASE_MEMORY_CAPS).word(0, ids.len() as u64);
-    for (i, &id) in ids.iter().enumerate()
-    {
-        req = req.word(i.saturating_add(1), id);
-    }
-    let req = req.build();
-    loop
-    {
-        // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-        match unsafe { ipc::ipc_call(memmgr_ep, &req, ipc_buf) }
-        {
-            Ok(reply) if reply.label == memmgr_errors::SUCCESS => return true,
-            Err(e) if e == SyscallError::Interrupted as i64 =>
-            {}
-            Ok(_) | Err(_) =>
-            {
-                std::os::seraph::log!(warn: "cache: memmgr refused {} released pages", ids.len());
-                return false;
-            }
-        }
     }
 }

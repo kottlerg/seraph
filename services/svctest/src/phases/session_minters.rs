@@ -3,14 +3,16 @@
 
 // services/svctest/src/phases/session_minters.rs
 
-//! The session minters: `vfsd.sessions` and `logd.sessions`, each a SEND of
-//! its server's session-minter kind (`ipc::badge`), on which neither server
-//! serves a label (services/svcmgr/docs/service-definitions.md § `seed`).
-//! svctest's recipe seeds both, as only sessiond's recipes otherwise do.
+//! The session minters: `vfsd.sessions.test` and `logd.sessions`, each a
+//! SEND of its server's session-minter kind (`ipc::badge`), on which vfsd
+//! serves only its session-minter labels (the `vfsd_sessions` phases) and logd no label
+//! (services/svcmgr/docs/service-definitions.md § `seed`). Only svctest's
+//! recipe seeds the first, and sessiond's recipes and svctest's the second.
 //!
-//! - `vfsd_session_minter`: every label of vfsd's service endpoint through
-//!   `vfsd.sessions` replies `UNAUTHORIZED` with no cap, and the `MOUNT` it
-//!   asks for is not made. A client SEND reaches no label outside its rights:
+//! - `vfsd_session_minter`: every client label of vfsd's service endpoint
+//!   through `vfsd.sessions.test` replies `UNAUTHORIZED` with no cap, and
+//!   the `MOUNT` it asks for is not made. A client SEND reaches no label
+//!   outside its rights:
 //!   `GET_SYSTEM_ROOT_CAP` and `GET_SWAP_PARTITION` through `vfsd.mount`, and
 //!   `MOUNT` through `vfsd.swap`, reply `UNAUTHORIZED` too.
 //! - `logd_session_minter`: logd's query, subscription and sink-control
@@ -98,17 +100,17 @@ fn assert_vfsd_refuses(cap: u64, msg: &IpcMessage, what: &str)
 fn vfsd_session_minter_phase(caps: &Caps)
 {
     let phase = "vfsd_session_minter";
-    let minter = caps.vfsd_sessions;
-    assert_ne!(minter, 0, "{phase}: no vfsd.sessions seed in slot 26");
+    let minter = caps.vfsd_sessions_test;
+    assert_ne!(minter, 0, "{phase}: no vfsd.sessions.test seed in slot 26");
     assert_ne!(caps.vfsd_mount, 0, "{phase}: no vfsd.mount seed");
     assert_ne!(caps.vfsd_swap, 0, "{phase}: no vfsd.swap seed");
 
-    assert_vfsd_refuses(minter, &mount_request(), "MOUNT through vfsd.sessions");
+    assert_vfsd_refuses(minter, &mount_request(), "MOUNT through vfsd.sessions.test");
     let label = unmount(minter, FRESH, UNFORCED).label;
     assert_eq!(
         label,
         ipc::vfsd_errors::UNAUTHORIZED,
-        "{phase}: UNMOUNT through vfsd.sessions replied {label:#x}"
+        "{phase}: UNMOUNT through vfsd.sessions.test replied {label:#x}"
     );
     for (label, shown) in [
         (ipc::vfsd_labels::GET_SYSTEM_ROOT_CAP, "GET_SYSTEM_ROOT_CAP"),
@@ -118,7 +120,7 @@ fn vfsd_session_minter_phase(caps: &Caps)
         assert_vfsd_refuses(
             minter,
             &versioned(label),
-            &format!("{shown} through vfsd.sessions"),
+            &format!("{shown} through vfsd.sessions.test"),
         );
         assert_vfsd_refuses(
             caps.vfsd_mount,
@@ -131,7 +133,7 @@ fn vfsd_session_minter_phase(caps: &Caps)
         std::fs::metadata(FRESH).is_err(),
         "{phase}: {FRESH} exists after the refused MOUNTs"
     );
-    std::os::seraph::log!("{phase}: vfsd refused its session minter every label");
+    std::os::seraph::log!("{phase}: vfsd refused its session minter every client label");
 }
 
 /// The name the phase registers through `logd.sessions`, which no slot may

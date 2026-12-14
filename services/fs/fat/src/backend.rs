@@ -50,7 +50,7 @@ const _: () =
 /// used as a directory. Only an empty file reports `cluster == 0`.
 ///
 /// A node holds no open-instance state: each `FS_OPEN` of it is a record of
-/// its own in a session's pages ([`crate::file::Opens`]), naming the node by
+/// its own in a session's pages ([`fs_session::sessions::Sessions`]), naming the node by
 /// id.
 #[derive(Copy, Clone)]
 pub struct FatNode

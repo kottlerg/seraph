@@ -39,7 +39,7 @@ the table names the Issue that builds each part, and the PR that builds it remov
 |---|---|
 | The machine store and the machine set (§ The machine's tree) | #2147 |
 | `/programs` removed (§ Today, § Session view) | #2151 |
-| Owner identifiers and the owner registry (§ Owners) | #2136 |
+| Owners given to sessions: image profiles' owners derived, the owner registry read and written by sessiond (§ Owners) | #2136 |
 | An owner's directory created on its first session; the loss of owners' storage (§ Owners) | #2138 |
 | Spaces (§ Owners) | #2156 |
 | The session view: `/apps`, `/commands`, `/files`, `/settings`, `/spaces`, the operator option (§ Session view) | #2141 |
@@ -135,14 +135,18 @@ An owner is the holder of persistent storage. Every byte a session writes to per
 belongs to its session's owner, and an owner holds nothing outside its directory.
 
 - **Identifier.** An owner is named by a 128-bit identifier, written as 32 lower-case hexadecimal
-  digits. An image profile's owner is derived: the first 128 bits of SHA-512 over the pin of the
-  root that verified the image's profile and the profile's name, so it needs no stored state and
+  digits. An image profile's owner is derived: the first 128 bits of SHA-512 over the domain tag
+  `seraph/owner/v1` NUL-padded to 16 bytes, the 64-byte pin of the root that verified the image's
+  profile, the profile name's length as one byte, and the name, so it needs no stored state and
   the console never depends on `/data`. Every other owner's identifier is drawn at random when its
   record is made.
 - **The registry.** Machine-profile owners and space owners are recorded in sessiond's owner
   registry under `/data/machine/state/sessiond/`: identifier, kind, label and source, in
-  fixed-size records each with a checksum. A record that fails to decode refuses its owner's
-  sessions and no other owner's. `owner` is never a profile field.
+  fixed-size records each with a checksum, whose format and rules are
+  [sessiond Owner Registry](../services/sessiond/docs/owner-registry.md)'s. A record that fails to
+  decode refuses its owner's sessions and no other owner's. No record holds an image profile's
+  owner: one that does is refused for its key, and no new owner is drawn as one. `owner` is never a
+  profile field.
 - **Accounts** are owners from v0.5.0 (#2170).
 
 **The owner directory**, `/data/owners/<owner id>/`:
@@ -158,7 +162,8 @@ belongs to its session's owner, and an owner holds nothing outside its directory
 | `apps/` and `apps.set` | the owner store, by seal hash, and the owner's set (#2172, v0.5.0) |
 | `unattended/` | an account's delegation to its linger sessions, with `files/`, `settings/`, `containers/`, `groups/` and `crash/` (#2171, v0.5.0) |
 
-- vfsd creates an owner's directory, with `files/` and `settings/`, on the owner's first session;
+- vfsd creates an owner's directory, with `files/` and `settings/`, when `OWNER_ROOT` first asks
+  for it, on the owner's first session;
   the view service creates `containers/` and `groups/` entries on first use.
 - **Spaces.** A space is storage with an owner of its own, created by the image's configuration or a
   provisioning statement and granted to named owners at named rights. A granted owner's sessions

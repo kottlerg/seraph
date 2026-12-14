@@ -18,6 +18,10 @@
 
 use core::ptr;
 
+pub(crate) mod app;
+
+pub use app::app_holds;
+
 use crate::attrs::Attributes;
 use crate::cert::Certificate;
 use crate::enrol::{self, EnrolError, EnrolledStore, Layout, Lists, Lock, TrustRequest};

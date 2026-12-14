@@ -392,3 +392,62 @@ pub fn admit(verified: &Verified<'_, '_>, seal: &Seal<'_>) -> Result<(), AppErro
     }
     check_prefixes(seal, &verified.chain)
 }
+
+#[cfg(test)]
+mod tests
+{
+    use super::lies_under_all;
+
+    // Defect caught: a prefix matched inside a component, so a key for
+    // `org.example` could sign `org.examples.app`; or a name taken under the
+    // first prefix of a chain and not checked under a longer one after it.
+    #[test]
+    fn a_name_lies_under_each_prefix_at_a_component_boundary()
+    {
+        let chain: [&[u8]; 2] = [b"org", b"org.example"];
+        assert!(lies_under_all(b"org.example.app", chain));
+        assert!(lies_under_all(b"org.example", chain));
+        assert!(!lies_under_all(b"org.examples.app", chain));
+        assert!(!lies_under_all(b"org.other.app", chain));
+        assert!(lies_under_all(b"org.other.app", [&b""[..], b"org"]));
+        assert!(lies_under_all(b"any.name", []));
+    }
+}
+
+/// The proofs of the string cut and of the prefix check on every input up
+/// to their bounds. Each prefix is judged by `prefix::lies_under`, whose own
+/// proof holds it to a component boundary.
+#[cfg(kani)]
+mod proofs
+{
+    use crate::property::app as property;
+
+    /// Every input of up to 5 bytes is cut into its string as the reading
+    /// does: a length byte past the input, one that fills it, and one
+    /// short of it. No loop but the slice compares, at most 5 steps.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_string_is_cut_at_its_length()
+    {
+        let bytes: [u8; 5] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        property::string_holds(&bytes[..len]);
+    }
+
+    /// Every name of up to 5 bytes under every two prefixes of up to 3
+    /// bytes is judged as the reading does: a prefix empty, equal to the
+    /// name, ending at a `.` of it, and ending inside a component. The
+    /// loops are the prefixes' and the compares, at most 6 steps.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn every_name_is_judged_under_every_prefix()
+    {
+        let name: [u8; 5] = kani::any();
+        let (first, second): ([u8; 3], [u8; 3]) = (kani::any(), kani::any());
+        let (len, first_len, second_len): (usize, usize, usize) =
+            (kani::any(), kani::any(), kani::any());
+        kani::assume(len <= 5 && first_len <= 3 && second_len <= 3);
+        property::lies_under_all_holds(&name[..len], &[&first[..first_len], &second[..second_len]]);
+    }
+}

@@ -326,3 +326,79 @@ mod tests
         assert_eq!(key_cmp(b"", b"a"), Ordering::Less);
     }
 }
+
+/// The proofs of the name forms and the key order on every input up to their
+/// bounds. Each judge walks its input once and judges each byte with the one
+/// before it, so a short input reaches every refusal: a component empty, at
+/// either end, or begun or ended with `-`; a byte out of the form; a path
+/// component ending in `.`. The length bounds are one comparison each, which
+/// the unit tests reach.
+#[cfg(kani)]
+mod proofs
+{
+    use crate::property::app as property;
+
+    /// Every name of up to 6 bytes is judged an identifier as the reading
+    /// does: 6 bytes hold three components. The loops are the judge's walk
+    /// and the reading's splits, at most 7 steps.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn every_identifier_is_judged_as_its_reading()
+    {
+        let name: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= name.len());
+        property::identifier_holds(&name[..len]);
+    }
+
+    /// Every name of up to 4 bytes is judged an entry name as the reading
+    /// does. The loops are the judge's and the reading's, at most 5 steps.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_entry_name_is_judged_as_its_reading()
+    {
+        let name: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= name.len());
+        property::entry_name_holds(&name[..len]);
+    }
+
+    /// Every path of up to 6 bytes is judged as the reading does: 6 bytes
+    /// hold three components. The loops are the judge's walk and the
+    /// reading's split, at most 7 steps.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn every_path_is_judged_as_its_reading()
+    {
+        let path: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= path.len());
+        property::path_holds(&path[..len]);
+    }
+
+    /// Every version of up to 4 bytes is judged as the reading does. The
+    /// loops are the judge's and the reading's, at most 5 steps.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_version_is_judged_as_its_reading()
+    {
+        let version: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= version.len());
+        property::version_holds(&version[..len]);
+    }
+
+    /// Every two keys of up to 3 bytes are ordered as the reading orders
+    /// them: equal under folding, one a prefix of the other, and a first
+    /// difference at each place. The loops are the comparisons', at most 4
+    /// steps.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_two_keys_are_ordered_as_their_reading()
+    {
+        let (left, right): ([u8; 3], [u8; 3]) = (kani::any(), kani::any());
+        let (left_len, right_len): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(left_len <= 3 && right_len <= 3);
+        property::key_cmp_holds(&left[..left_len], &right[..right_len]);
+    }
+}

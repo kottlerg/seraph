@@ -23,6 +23,7 @@ bin = [
     { name = "ipc", path = "src/bin/ipc.rs", test = false },
     { name = "namespace-protocol", path = "src/bin/namespace-protocol.rs", test = false },
     { name = "objsig", path = "src/bin/objsig.rs", test = false },
+    { name = "objsig-app", path = "src/bin/objsig-app.rs", test = false },
     { name = "planted-length", path = "src/bin/planted-length.rs", test = false },
     { name = "planted-magic", path = "src/bin/planted-magic.rs", test = false },
     { name = "planted-nested", path = "src/bin/planted-nested.rs", test = false },

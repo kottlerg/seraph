@@ -1172,6 +1172,90 @@ mod tests
         }
     }
 
+    /// The body of the seal of `identifier` in `groups`, with no entry and no
+    /// line.
+    fn seal_body(identifier: &[u8], groups: &[&[u8]]) -> Vec<u8>
+    {
+        let spec = crate::app::SealSpec {
+            library: false,
+            identifier,
+            version: b"1",
+            groups,
+            entries: &[],
+            contents: crate::app::listing::ContentsSpec::Inline(&[]),
+        };
+        let mut out = [0u8; 1024];
+        let len = crate::app::seal::encode_root(&spec, &mut out).unwrap();
+        out[..len].to_vec()
+    }
+
+    /// Verify the seal of `identifier` in `groups`, signed under `name` by
+    /// the app-only chain of prefixes `org.example` and `org.example.app`,
+    /// and admit it under its record.
+    fn admit_seal(
+        identifier: &[u8],
+        name: &[u8],
+        groups: &[&[u8]],
+    ) -> Result<(), crate::app::AppError>
+    {
+        let store_bytes = root_store();
+        let store = TrustStore::parse(&store_bytes).unwrap();
+        let org = intermediate(RoleSet::of(&[Role::App]), 0, 9, b"org.example");
+        let body = seal_body(identifier, groups);
+        let spec = record(
+            &keys().signer,
+            chain(&[org, app_leaf(b"org.example.app")]),
+            attrs(&body, &[Role::App], name, 3),
+        );
+        let bytes = object(&body, &[spec]);
+        let expect = Expectation { name, ..APP };
+        let verified = verify(&bytes, &store, &expect).unwrap();
+        assert_eq!(verified.chain.len(), 2);
+        crate::app::admit(&verified, &crate::app::Seal::parse(verified.body).unwrap())
+    }
+
+    // Defect caught: a seal admitted with an identifier or a group outside a
+    // prefix of the chain that signed it, matched inside a component, or
+    // under a record signed for another identifier; or the passing record's
+    // chain not handed to the caller, so no seal could be checked under it.
+    #[test]
+    fn admits_a_seal_under_the_prefixes_of_its_records_chain()
+    {
+        use crate::app::AppError;
+        assert_eq!(
+            admit_seal(b"org.example.app", b"org.example.app", &[]),
+            Ok(())
+        );
+        assert_eq!(
+            admit_seal(
+                b"org.example.app.tool",
+                b"org.example.app.tool",
+                &[b"org.example.app.share"]
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            admit_seal(b"org.example.apps", b"org.example.apps", &[]),
+            Err(AppError::IdentifierPrefix)
+        );
+        assert_eq!(
+            admit_seal(b"org.example.other", b"org.example.other", &[]),
+            Err(AppError::IdentifierPrefix)
+        );
+        assert_eq!(
+            admit_seal(
+                b"org.example.app",
+                b"org.example.app",
+                &[b"org.example.share"]
+            ),
+            Err(AppError::GroupPrefix)
+        );
+        assert_eq!(
+            admit_seal(b"org.example.app", b"org.example.app.x", &[]),
+            Err(AppError::Name)
+        );
+    }
+
     /// The expectation of an app's seal of `NAME`.
     const APP: Expectation<'static> = Expectation {
         roles: RoleSet::of(&[Role::App]),

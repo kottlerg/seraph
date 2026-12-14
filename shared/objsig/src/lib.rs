@@ -559,11 +559,19 @@ mod tests
     use crate::cert::Version;
     use crate::enrol::{EnrolledStore, TrustRequest};
 
-    /// The checked-in fuzz inputs of the kinds given (`seeds`,
-    /// `regressions`).
+    /// The checked-in fuzz inputs of the target `objsig`, of the kinds given
+    /// (`seeds`, `regressions`).
     fn fuzz_inputs(kinds: &[&str]) -> Vec<Vec<u8>>
     {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/objsig");
+        fuzz_inputs_of("objsig", kinds)
+    }
+
+    /// The checked-in fuzz inputs of `target`, of the kinds given.
+    fn fuzz_inputs_of(target: &str, kinds: &[&str]) -> Vec<Vec<u8>>
+    {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fuzz")
+            .join(target);
         let mut inputs = Vec::new();
         for kind in kinds
         {
@@ -589,6 +597,79 @@ mod tests
         {
             property::objsig_holds(bytes);
         }
+    }
+
+    #[test]
+    fn every_checked_in_app_fuzz_input_holds_the_parsers_contract()
+    {
+        let inputs = fuzz_inputs_of("objsig-app", &["seeds", "regressions"]);
+        assert!(!inputs.is_empty(), "no checked-in fuzz input found");
+        for bytes in &inputs
+        {
+            property::app_holds(bytes);
+        }
+    }
+
+    // Defect caught: seeds of `objsig-app` that no longer reach an app
+    // format's acceptance, so the fuzz target starts from refusals alone for
+    // that format.
+    #[test]
+    fn the_app_seeds_reach_each_parsers_acceptance()
+    {
+        use crate::app::{Contents, Item, Line, Listing, Reference, Row, Seal, Set};
+
+        /// Whether `bytes` is a sub-listing of `T` under the reference its
+        /// own first item and length give.
+        fn listing<'a, T: Item<'a>>(bytes: &'a [u8]) -> bool
+        {
+            let mut first = bytes.get(18..).unwrap_or_default();
+            let Ok(item) = T::read(&mut first)
+            else
+            {
+                return false;
+            };
+            let reference = Reference {
+                first: item.key(),
+                len: u32::try_from(bytes.len()).unwrap(),
+                digest: &[0; 64],
+            };
+            Listing::<T>::parse(bytes, &reference, None).is_ok()
+        }
+
+        let seeds = fuzz_inputs_of("objsig-app", &["seeds"]);
+        let taken = |parse: &dyn Fn(&[u8]) -> bool| seeds.iter().any(|bytes| parse(bytes));
+        assert!(
+            taken(&|bytes| Seal::parse(bytes)
+                .is_ok_and(|seal| matches!(seal.contents, Contents::Inline(_)))),
+            "no seed is a seal of inline lines"
+        );
+        assert!(
+            taken(&|bytes| Seal::parse(bytes)
+                .is_ok_and(|seal| matches!(seal.contents, Contents::Listings(_)))),
+            "no seed is a seal of sub-listings"
+        );
+        assert!(
+            taken(&|bytes| Set::parse(bytes)
+                .is_ok_and(|set| matches!(set.contents, Contents::Inline(_)))),
+            "no seed is a set of inline rows"
+        );
+        assert!(
+            taken(&|bytes| Set::parse(bytes)
+                .is_ok_and(|set| matches!(set.contents, Contents::Listings(_)))),
+            "no seed is a set of sub-listings"
+        );
+        assert!(
+            taken(&|bytes| listing::<Line<'_>>(bytes)),
+            "no seed is a sub-listing of lines"
+        );
+        assert!(
+            taken(&|bytes| listing::<Row<'_>>(bytes)),
+            "no seed is a sub-listing of rows"
+        );
+        assert!(
+            taken(&|bytes| bytes.len() > crate::app::tree::BLOCK_LEN),
+            "no seed is a file of more than one block"
+        );
     }
 
     // Defect caught: seeds that no longer reach a parser's acceptance, so the

@@ -521,3 +521,60 @@ pub(crate) fn fit<T: Put>(items: &[T]) -> usize
     }
     fitted
 }
+
+/// The proofs of the steps of a listing's walk: the order of two keys, the
+/// range of a sub-listing, and a reference read at its offsets, on every
+/// input up to their bounds. The walks' loops are fuzzed (`objsig-app`).
+#[cfg(kani)]
+mod proofs
+{
+    use crate::app::ident;
+    use crate::property::app as property;
+
+    /// Every key of up to 3 bytes after any key of up to 3 bytes, or none,
+    /// is taken in order as the reading takes it. The loops are the
+    /// comparisons', at most 4 steps.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_key_is_judged_in_order()
+    {
+        let (previous, key): ([u8; 3], [u8; 3]) = (kani::any(), kani::any());
+        let (previous_len, len): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(previous_len <= 3 && len <= 3);
+        let previous = kani::any::<bool>().then_some(&previous[..previous_len]);
+        property::follows_holds(previous, &key[..len]);
+    }
+
+    /// Every first and last key, reference key and next key of up to 2
+    /// bytes, each present or not, are judged in range as the reading
+    /// does. The loops are the comparisons', at most 3 steps.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn every_sub_listing_range_is_judged_as_its_reading()
+    {
+        let keys: [[u8; 2]; 4] = kani::any();
+        let lens: [usize; 4] = kani::any();
+        kani::assume(lens.iter().all(|&len| len <= 2));
+        let key = |at: usize| &keys[at][..lens[at]];
+        let first = kani::any::<bool>().then(|| key(0));
+        let last = kani::any::<bool>().then(|| key(1));
+        let next = kani::any::<bool>().then(|| key(3));
+        property::in_range_holds(first, last, key(2), next);
+    }
+
+    /// Every input of up to 72 bytes whose first key is at most 3 bytes
+    /// long is read as a reference of lines as the reading does: 72 bytes
+    /// hold a key of 3 bytes, the length and the digest, so each refusal
+    /// and a reference cut at each field are reached. The loops are the
+    /// path's judge and the reading's split, at most 4 steps.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_reference_is_read_at_its_offsets()
+    {
+        let bytes: [u8; 72] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        kani::assume(property::strings_short(&bytes[..len], &[0]));
+        property::reference_holds(&bytes[..len], ident::is_path);
+    }
+}

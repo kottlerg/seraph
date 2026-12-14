@@ -663,3 +663,448 @@ pub fn listing_fit(lines: &[Line<'_>]) -> usize
 {
     listing::fit(lines)
 }
+
+#[cfg(test)]
+mod tests
+{
+    extern crate std;
+    use std::vec::Vec;
+
+    use super::*;
+    use crate::app::{LISTING_MAX, Listing};
+
+    const DIGEST: Digest = [7; 64];
+    const PIN: Pin = [9; 64];
+
+    /// A line of `path`, `role` and `length`, with a tree root when it
+    /// carries one.
+    fn line(path: &'static [u8], role: LineRole, length: u64) -> Line<'static>
+    {
+        Line {
+            path,
+            role,
+            length,
+            digest: &DIGEST,
+            tree: Line::has_tree(role, length).then_some(&DIGEST),
+        }
+    }
+
+    /// The lines of the sample app, ascending.
+    fn lines() -> [Line<'static>; 3]
+    {
+        [
+            line(b"bin/tool", LineRole::Program, 100),
+            line(b"lib/big.dat", LineRole::Data, 5000),
+            line(b"share/a.txt", LineRole::Data, 10),
+        ]
+    }
+
+    /// A `terminal` entry named `name` that runs `exec`.
+    fn entry(name: &'static [u8], exec: &'static [u8]) -> Entry<'static>
+    {
+        Entry {
+            name,
+            exec,
+            presents: Presents::Terminal,
+            callers: Callers::Leader,
+            hidden: false,
+            runs_unsealed: false,
+            interpreter: false,
+            interpreted: None,
+        }
+    }
+
+    /// The seal of `org.example.app` in the group `org.example.shared`.
+    fn spec<'s>(entries: &'s [Entry<'s>], contents: ContentsSpec<'s, Line<'s>>) -> SealSpec<'s>
+    {
+        SealSpec {
+            library: false,
+            identifier: b"org.example.app",
+            version: b"1.0",
+            groups: &[b"org.example.shared"],
+            entries,
+            contents,
+        }
+    }
+
+    fn encoded(spec: &SealSpec<'_>) -> Vec<u8>
+    {
+        let mut out = [0u8; 4096];
+        let len = encode_root(spec, &mut out).unwrap();
+        out[..len].to_vec()
+    }
+
+    /// `bytes` with its one occurrence of `from` replaced by `to`, of the
+    /// same length.
+    fn patched(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8>
+    {
+        let at = bytes
+            .windows(from.len())
+            .position(|window| window == from)
+            .unwrap();
+        let mut out = bytes.to_vec();
+        out[at..at + to.len()].copy_from_slice(to);
+        out
+    }
+
+    // Defect caught: a field of a seal read at another place than it was
+    // written, or an entry or a line not found where the seal holds it.
+    #[test]
+    fn a_seal_reads_back_as_written()
+    {
+        let lines = lines();
+        let interpreted = Entry {
+            interpreted: Some(Interpreter {
+                pin: &PIN,
+                identifier: b"org.python.python",
+                entry: b"python3",
+            }),
+            callers: Callers::Any,
+            ..entry(b"script", b"bin/tool")
+        };
+        let entries = [interpreted, entry(b"tool", b"bin/tool")];
+        let bytes = encoded(&spec(&entries, ContentsSpec::Inline(&lines)));
+        let seal = Seal::parse(&bytes).unwrap();
+        assert_eq!(seal.identifier, b"org.example.app");
+        assert_eq!(seal.version, b"1.0");
+        assert!(!seal.library);
+        assert!(seal.groups().iter().eq([&b"org.example.shared"[..]]));
+        assert!(seal.entries().iter().eq(entries));
+        assert_eq!(seal.entry(b"script"), Some(interpreted));
+        assert_eq!(seal.entry(b"other"), None);
+        for line in lines
+        {
+            assert_eq!(seal.locate(line.path), Location::Item(line));
+        }
+        assert_eq!(seal.locate(b"bin/Tool"), Location::Absent);
+    }
+
+    // Defect caught: an entry run from a data file, which no signer signed
+    // as code.
+    #[test]
+    fn an_entrys_executable_is_a_program_line()
+    {
+        let lines = lines();
+        let entries = [entry(b"data", b"share/a.txt"), entry(b"tool", b"bin/tool")];
+        let bytes = encoded(&spec(&entries, ContentsSpec::Inline(&lines)));
+        let seal = Seal::parse(&bytes).unwrap();
+        let exec = |name: &[u8]| match seal.locate(seal.entry(name).unwrap().exec)
+        {
+            Location::Item(line) => line.executable(),
+            Location::Listing { .. } | Location::Absent => panic!("{name:?} has no line"),
+        };
+        assert_eq!(exec(b"tool"), Ok(lines[0]));
+        assert_eq!(exec(b"data"), Err(AppError::ExecRole));
+    }
+
+    // Defect caught: an identifier of one component taken in a place a seal
+    // reads one, so an app could take a fixed name of one component.
+    #[test]
+    fn an_identifier_of_one_component_is_refused_where_a_seal_reads_one()
+    {
+        let lines = lines();
+        let entries = [Entry {
+            interpreted: Some(Interpreter {
+                pin: &PIN,
+                identifier: b"ee.ff",
+                entry: b"run",
+            }),
+            ..entry(b"tool", b"bin/tool")
+        }];
+        let seal = SealSpec {
+            identifier: b"aa.bb",
+            groups: &[b"cc.dd"],
+            ..spec(&entries, ContentsSpec::Inline(&lines))
+        };
+        let bytes = encoded(&seal);
+        Seal::parse(&bytes).unwrap();
+        for (from, to, refusal) in [
+            (&b"aa.bb"[..], &b"aa-bb"[..], AppError::Identifier),
+            (b"cc.dd", b"cc-dd", AppError::Group),
+            (b"ee.ff", b"ee-ff", AppError::Interpreter),
+        ]
+        {
+            assert_eq!(
+                Seal::parse(&patched(&bytes, from, to)),
+                Err(refusal),
+                "{to:?}"
+            );
+        }
+        let mut out = [0u8; 4096];
+        let one = SealSpec {
+            identifier: b"app",
+            ..seal
+        };
+        assert_eq!(encode_root(&one, &mut out), Err(EncodeError::App));
+    }
+
+    // Defect caught: two lines that name one file of a store that resolves
+    // names without regard to letter case, so a reader could check a file
+    // against either.
+    #[test]
+    fn paths_equal_under_case_folding_are_refused()
+    {
+        let lines = [
+            line(b"bin/sool", LineRole::Program, 1),
+            line(b"bin/tool", LineRole::Program, 1),
+        ];
+        let bytes = encoded(&spec(&[], ContentsSpec::Inline(&lines)));
+        assert_eq!(
+            Seal::parse(&patched(&bytes, b"bin/sool", b"bin/TOOL")),
+            Err(AppError::Order)
+        );
+        let folded = [
+            line(b"bin/TOOL", LineRole::Program, 1),
+            line(b"bin/tool", LineRole::Program, 1),
+        ];
+        let mut out = [0u8; 4096];
+        assert_eq!(
+            encode_root(&spec(&[], ContentsSpec::Inline(&folded)), &mut out),
+            Err(EncodeError::App)
+        );
+    }
+
+    // Defect caught: a data file over one block listed without its tree, so
+    // a reader could not check a block alone, or a tree read for a file
+    // that carries none, which shifts every field after it.
+    #[test]
+    fn a_data_line_over_a_block_carries_its_tree()
+    {
+        assert!(Line::has_tree(LineRole::Data, 4097));
+        assert!(!Line::has_tree(LineRole::Data, 4096));
+        assert!(!Line::has_tree(LineRole::Program, 1 << 20));
+        let bare = [Line {
+            tree: None,
+            ..line(b"big.dat", LineRole::Data, 5000)
+        }];
+        let mut out = [0u8; 4096];
+        assert_eq!(
+            encode_root(&spec(&[], ContentsSpec::Inline(&bare)), &mut out),
+            Err(EncodeError::App)
+        );
+        let lines = lines();
+        let bytes = encoded(&spec(&[], ContentsSpec::Inline(&lines)));
+        Seal::parse(&bytes).unwrap();
+        // The data line of 5,000 bytes read as one of 10: its tree root is
+        // then read as the next line.
+        let short = patched(&bytes, &5000u64.to_le_bytes(), &10u64.to_le_bytes());
+        Seal::parse(&short).unwrap_err();
+    }
+
+    // Defect caught: bytes past the root, a root past its bound, another
+    // structure's tag, an undefined flag or contents kind, or a root that
+    // lists no sub-listing taken.
+    #[test]
+    fn a_root_out_of_its_layout_is_refused()
+    {
+        let lines = lines();
+        let bytes = encoded(&spec(&[], ContentsSpec::Inline(&lines)));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert_eq!(Seal::parse(&trailing), Err(AppError::Trailing));
+        assert_eq!(
+            Seal::parse(&std::vec![0; ROOT_MAX + 1]),
+            Err(AppError::RootLength)
+        );
+        assert_eq!(
+            Seal::parse(&patched(&bytes, b"seraph/seal/v1", b"seraph/seal/v2")),
+            Err(AppError::Tag)
+        );
+        let mut flagged = bytes.clone();
+        flagged[TAG_LEN] = 2;
+        assert_eq!(Seal::parse(&flagged), Err(AppError::Flags));
+        assert_eq!(
+            Seal::parse(&bytes[..bytes.len() - 1]),
+            Err(AppError::Truncated)
+        );
+        let contents_at = bytes.len() - (lines.iter().map(Put::encoded_len).sum::<usize>() + 3);
+        let mut kind = bytes.clone();
+        kind[contents_at] = 2;
+        assert_eq!(Seal::parse(&kind), Err(AppError::ContentsKind));
+        let none = [&bytes[..contents_at], &[1, 0]].concat();
+        assert_eq!(Seal::parse(&none), Err(AppError::ListingCount));
+    }
+
+    /// `lines` encoded as a sub-listing, and its reference.
+    fn sub_listing(lines: &[Line<'static>]) -> (Vec<u8>, Reference<'static>)
+    {
+        let mut out = [0u8; 4096];
+        let len = encode_listing(lines, &mut out).unwrap();
+        let bytes = out[..len].to_vec();
+        let digest: &'static Digest =
+            std::boxed::Box::leak(std::boxed::Box::new(crypto::sha512(&bytes)));
+        let reference = Reference {
+            first: lines[0].path,
+            len: u32::try_from(len).unwrap(),
+            digest,
+        };
+        (bytes, reference)
+    }
+
+    // Defect caught: a line looked up in a sub-listing whose range does not
+    // hold it, a sub-listing taken under another's reference or with other
+    // bytes than its reference's hash, or one whose range overlaps the next
+    // one's, so a key could be listed twice.
+    #[test]
+    fn lines_in_sub_listings_are_found_through_their_references()
+    {
+        let lines = lines();
+        let (first, first_ref) = sub_listing(&lines[..1]);
+        let (second, second_ref) = sub_listing(&lines[1..]);
+        let references = [first_ref, second_ref];
+        let bytes = encoded(&spec(&[], ContentsSpec::Listings(&references)));
+        let seal = Seal::parse(&bytes).unwrap();
+        assert_eq!(seal.locate(b"a"), Location::Absent);
+        assert_eq!(
+            seal.locate(b"bin/tool"),
+            Location::Listing {
+                index: 0,
+                reference: first_ref
+            }
+        );
+        assert_eq!(
+            seal.locate(b"share/a.txt"),
+            Location::Listing {
+                index: 1,
+                reference: second_ref
+            }
+        );
+        let listing = Listing::<Line<'_>>::open(&second, &seal.contents, 1).unwrap();
+        assert_eq!(listing.get(b"share/a.txt"), Some(lines[2]));
+        assert_eq!(listing.get(b"bin/tool"), None);
+        assert_eq!(
+            Listing::<Line<'_>>::open(&first, &seal.contents, 1),
+            Err(AppError::ListingLength)
+        );
+        assert_eq!(
+            Listing::<Line<'_>>::open(&second, &seal.contents, 2),
+            Err(AppError::ListingIndex)
+        );
+        let mut altered = second.clone();
+        *altered.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            Listing::<Line<'_>>::open(&altered, &seal.contents, 1),
+            Err(AppError::ListingHash)
+        );
+
+        // A first sub-listing that runs into the second's range.
+        let (wide, wide_ref) = sub_listing(&lines[..2]);
+        let overlapping = [wide_ref, second_ref];
+        let bytes = encoded(&spec(&[], ContentsSpec::Listings(&overlapping)));
+        let seal = Seal::parse(&bytes).unwrap();
+        assert_eq!(
+            Listing::<Line<'_>>::open(&wide, &seal.contents, 0),
+            Err(AppError::ListingRange)
+        );
+        // A sub-listing under a reference that names another first key.
+        let shifted = Reference {
+            first: b"bin/aaa",
+            ..first_ref
+        };
+        assert_eq!(
+            Listing::<Line<'_>>::parse(&first, &shifted, None),
+            Err(AppError::ListingRange)
+        );
+    }
+
+    // Defect caught: the writer's packing that puts more lines in a
+    // sub-listing than one verified read holds, or fewer than fit.
+    #[test]
+    fn a_sub_listing_holds_the_lines_its_packing_gives()
+    {
+        let names: Vec<&'static [u8]> = (0..1000)
+            .map(|index| &*std::format!("file{index:04}").into_bytes().leak())
+            .collect();
+        let many: Vec<Line<'static>> = names
+            .iter()
+            .map(|name| line(name, LineRole::Data, 1))
+            .collect();
+        let fit = listing_fit(&many);
+        assert!(fit > 0 && fit < many.len());
+        let mut out = std::vec![0u8; LISTING_MAX + 1024];
+        let len = encode_listing(&many[..fit], &mut out).unwrap();
+        assert!(len <= LISTING_MAX);
+        assert_eq!(
+            encode_listing(&many[..=fit], &mut out),
+            Err(EncodeError::App)
+        );
+    }
+
+    // Defect caught: a set row's listing that shows a hidden entry or a
+    // display entry as a command, or misses an unhidden one.
+    #[test]
+    fn the_commands_are_the_unhidden_terminal_and_none_entries()
+    {
+        let lines = lines();
+        let entries = [
+            entry(b"a", b"bin/tool"),
+            Entry {
+                presents: Presents::Display,
+                ..entry(b"b", b"bin/tool")
+            },
+            Entry {
+                presents: Presents::None,
+                hidden: true,
+                ..entry(b"c", b"bin/tool")
+            },
+            Entry {
+                presents: Presents::None,
+                ..entry(b"d", b"bin/tool")
+            },
+        ];
+        let bytes = encoded(&spec(&entries, ContentsSpec::Inline(&lines)));
+        let seal = Seal::parse(&bytes).unwrap();
+        assert!(seal.commands().eq([&b"a"[..], b"d"]));
+        assert!(seal.displays());
+        let hidden = [Entry {
+            hidden: true,
+            ..entries[1]
+        }];
+        let bytes = encoded(&spec(&hidden, ContentsSpec::Inline(&lines)));
+        assert!(!Seal::parse(&bytes).unwrap().displays());
+    }
+}
+
+/// The proofs of the steps of a seal's walk: an entry and a line, each read
+/// at its offsets on every input up to its bound. The walk's loops, the
+/// root's and a sub-listing's, are fuzzed (`objsig-app`); the name forms are
+/// proven in `ident`, whose judges these steps call.
+#[cfg(kani)]
+mod proofs
+{
+    use crate::property::app as property;
+
+    /// Every input of up to 141 bytes whose path is at most 3 bytes long is
+    /// read as the line's reading does:
+    /// 141 bytes hold a path of 3 bytes, the role, the length, the digest
+    /// and a tree root, so each refusal, a line of each role with and
+    /// without a tree, and one cut at each field are reached. The loops are
+    /// the path's judge and the reading's split, each at most 4 steps, and
+    /// the reading's slice compares.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_line_is_read_at_its_offsets()
+    {
+        let bytes: [u8; 141] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        kani::assume(property::strings_short(&bytes[..len], &[0]));
+        property::line_holds(&bytes[..len]);
+    }
+
+    /// Every input of up to 80 bytes whose strings are at most 3 bytes long
+    /// each is read as the entry's reading does: 80 bytes hold an
+    /// entry with an interpreter, so each refusal of each field, and an
+    /// entry cut at each, are reached. The loops are the name forms' judges
+    /// and the reading's splits, each at most 4 steps.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_entry_is_read_at_its_offsets()
+    {
+        let bytes: [u8; 80] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        kani::assume(property::strings_short(&bytes[..len], &[0, 67, 0, 0]));
+        property::entry_holds(&bytes[..len]);
+    }
+}

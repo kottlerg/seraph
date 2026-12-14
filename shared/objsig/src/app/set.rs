@@ -258,3 +258,162 @@ pub fn listing_fit(rows: &[RowSpec<'_>]) -> usize
 {
     listing::fit(rows)
 }
+
+#[cfg(test)]
+mod tests
+{
+    extern crate std;
+    use std::vec::Vec;
+
+    use super::*;
+
+    const PIN: Pin = [9; 64];
+    const HASH: Digest = [5; 64];
+
+    /// A row of `identifier` with `commands`.
+    fn row<'s>(identifier: &'s [u8], commands: &'s [&'s [u8]]) -> RowSpec<'s>
+    {
+        RowSpec {
+            identifier,
+            pin: &PIN,
+            seal_hash: &HASH,
+            display: true,
+            commands,
+        }
+    }
+
+    fn encoded(rows: &[RowSpec<'_>]) -> Vec<u8>
+    {
+        let mut out = [0u8; 4096];
+        let spec = SetSpec {
+            sequence: 42,
+            contents: ContentsSpec::Inline(rows),
+        };
+        let len = encode_root(&spec, &mut out).unwrap();
+        out[..len].to_vec()
+    }
+
+    /// `bytes` with its one occurrence of `from` replaced by `to`, of the
+    /// same length.
+    fn patched(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8>
+    {
+        let at = bytes
+            .windows(from.len())
+            .position(|window| window == from)
+            .unwrap();
+        let mut out = bytes.to_vec();
+        out[at..at + to.len()].copy_from_slice(to);
+        out
+    }
+
+    // Defect caught: a row's field read at another place than it was
+    // written, or a row not found by its identifier.
+    #[test]
+    fn a_set_reads_back_as_written()
+    {
+        let rows = [row(b"org.a.x", &[b"ls", b"ps"]), row(b"org.a.y", &[])];
+        let bytes = encoded(&rows);
+        let set = Set::parse(&bytes).unwrap();
+        assert_eq!(set.sequence, 42);
+        let Location::Item(found) = set.locate(b"org.a.x")
+        else
+        {
+            panic!("no row of org.a.x");
+        };
+        assert_eq!(found.identifier, b"org.a.x");
+        assert_eq!(found.pin, &PIN);
+        assert_eq!(found.seal_hash, &HASH);
+        assert!(found.display);
+        assert!(found.commands.iter().eq([&b"ls"[..], b"ps"]));
+        assert_eq!(set.locate(b"org.a.z"), Location::Absent);
+    }
+
+    // Defect caught: two rows of one identifier taken, so a set could map an
+    // identifier to two apps.
+    #[test]
+    fn an_identifier_holds_one_row()
+    {
+        let bytes = encoded(&[row(b"org.a.x", &[]), row(b"org.a.y", &[])]);
+        assert_eq!(
+            Set::parse(&patched(&bytes, b"org.a.y", b"org.a.x")),
+            Err(AppError::Order)
+        );
+        let mut out = [0u8; 4096];
+        let twice = [row(b"org.a.x", &[]), row(b"org.a.x", &[])];
+        let spec = SetSpec {
+            sequence: 1,
+            contents: ContentsSpec::Inline(&twice),
+        };
+        assert_eq!(encode_root(&spec, &mut out), Err(EncodeError::App));
+    }
+
+    // Defect caught: a row of a one-component identifier taken, or command
+    // names out of their form or order, which a command index would hold
+    // twice.
+    #[test]
+    fn a_rows_names_keep_their_forms_and_order()
+    {
+        let bytes = encoded(&[row(b"org.ab", &[b"aa", b"bb"])]);
+        Set::parse(&bytes).unwrap();
+        assert_eq!(
+            Set::parse(&patched(&bytes, b"org.ab", b"org-ab")),
+            Err(AppError::Identifier)
+        );
+        assert_eq!(
+            Set::parse(&patched(&bytes, b"bb", b"aa")),
+            Err(AppError::CommandOrder)
+        );
+        assert_eq!(
+            Set::parse(&patched(&bytes, b"bb", b"-b")),
+            Err(AppError::Command)
+        );
+    }
+
+    // Defect caught: a set's sub-listing of rows read under a seal's tag, so
+    // a seal's lines could be taken as rows.
+    #[test]
+    fn a_sub_listing_of_rows_is_its_own_structure()
+    {
+        let rows = [row(b"org.a.x", &[])];
+        let mut out = [0u8; 4096];
+        let len = encode_listing(&rows, &mut out).unwrap();
+        assert_eq!(&out[..TAG_LEN], &SET_LISTING_TAG);
+        let reference = Reference {
+            first: b"org.a.x",
+            len: u32::try_from(len).unwrap(),
+            digest: &HASH,
+        };
+        listing::Listing::<Row<'_>>::parse(&out[..len], &reference, None).unwrap();
+        assert_eq!(
+            listing::Listing::<crate::app::Line<'_>>::parse(&out[..len], &reference, None),
+            Err(AppError::Tag)
+        );
+    }
+}
+
+/// The proof of the step of a set's walk: a row, read at its offsets on
+/// every input up to its bound. The walk's loops are fuzzed (`objsig-app`);
+/// the name forms are proven in `ident`.
+#[cfg(kani)]
+mod proofs
+{
+    use crate::property::app as property;
+
+    /// Every input of up to 140 bytes whose strings are at most 3 bytes long
+    /// each is read as the row's reading does: 140 bytes hold an identifier
+    /// of 3 bytes, the pin, the seal hash, the flags, the count and two
+    /// command names of 2 bytes, so each refusal, the command order broken
+    /// and kept, and a row cut at each field are reached. The loops are the
+    /// commands' (at most 3 steps as the input holds them), the name forms'
+    /// judges and the reading's splits, each at most 4 steps.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_row_is_read_at_its_offsets()
+    {
+        let bytes: [u8; 140] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        kani::assume(property::strings_short(&bytes[..len], &[130, 0, 0, 0]));
+        property::row_holds(&bytes[..len]);
+    }
+}

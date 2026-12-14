@@ -271,3 +271,131 @@ fn subtree(salt: &Digest, bytes: &[u8], level: u32) -> Digest
     }
     hasher.finalize()
 }
+
+#[cfg(test)]
+mod tests
+{
+    extern crate std;
+    use std::vec::Vec;
+
+    use super::*;
+
+    /// A file of `len` bytes, each its offset's low byte.
+    fn file(len: usize) -> Vec<u8>
+    {
+        (0..len).map(|at| at.to_le_bytes()[0]).collect()
+    }
+
+    // Defect caught: a file of one block whose root is not the descriptor's
+    // hash over its leaf, or a descriptor that omits a field.
+    #[test]
+    fn a_one_block_files_top_is_its_leaf()
+    {
+        let data = file(10);
+        let salt = crypto::sha512(&data);
+        let top = leaf(&salt, &data);
+        assert_eq!(tree_root(&data), Ok(root(10, &salt, &top)));
+        let descriptor = descriptor(10, &salt, &top);
+        assert_eq!(&descriptor[..TAG_LEN], &TREE_TAG);
+        assert_eq!(descriptor[16..20], 4096u32.to_le_bytes());
+        assert_eq!(descriptor[20..28], 10u64.to_le_bytes());
+        assert_eq!(descriptor[28..92], salt);
+        assert_eq!(descriptor[92..], top);
+    }
+
+    // Defect caught: a node over more or fewer than 64 hashes, a level that
+    // does not take the last node's hashes, or a top taken a level too low
+    // or too high.
+    #[test]
+    fn a_node_covers_sixty_four_hashes_of_the_level_below()
+    {
+        let data = file(65 * BLOCK_LEN);
+        let salt = crypto::sha512(&data);
+        let leaves: Vec<Digest> = data
+            .chunks(BLOCK_LEN)
+            .map(|block| leaf(&salt, block))
+            .collect();
+        let top = node(
+            &salt,
+            &[node(&salt, &leaves[..64]), node(&salt, &leaves[64..])],
+        );
+        assert_eq!(tree_root(&data), Ok(root(65 * 4096, &salt, &top)));
+    }
+
+    // Defect caught: a tree of another shape than its length gives, at the
+    // block and level boundaries and at the longest file.
+    #[test]
+    fn the_length_gives_the_shape()
+    {
+        assert_eq!(Geometry::new(0), None);
+        let shape =
+            |length| Geometry::new(length).map(|geometry| (geometry.blocks(), geometry.levels()));
+        assert_eq!(shape(1), Some((1, 0)));
+        assert_eq!(shape(4096), Some((1, 0)));
+        assert_eq!(shape(4097), Some((2, 1)));
+        assert_eq!(shape(64 * 4096), Some((64, 1)));
+        assert_eq!(shape(64 * 4096 + 1), Some((65, 2)));
+        assert_eq!(shape(u64::MAX), Some((1 << 52, 9)));
+        let geometry = Geometry::new(4097).unwrap();
+        assert_eq!(geometry.block_len(0), Some(4096));
+        assert_eq!(geometry.block_len(1), Some(1));
+        assert_eq!(geometry.block_len(2), None);
+        assert_eq!(geometry.count(0), 2);
+        assert_eq!(geometry.count(1), 1);
+        assert_eq!(geometry.count(14), 1);
+    }
+
+    // Defect caught: a truncated or extended copy of a file that verifies
+    // against its root, or an empty file given a tree.
+    #[test]
+    fn a_file_of_another_length_has_another_root()
+    {
+        let data = file(2 * BLOCK_LEN + 1);
+        let root = tree_root(&data).unwrap();
+        assert_ne!(tree_root(&data[..data.len() - 1]), Ok(root));
+        let mut longer = data.clone();
+        longer.push(0);
+        assert_ne!(tree_root(&longer), Ok(root));
+        assert_eq!(tree_root(&[]), Err(TreeError::Length));
+    }
+
+    // Defect caught: a leaf or a node not salted, so one file's subtree
+    // stands in another file's tree.
+    #[test]
+    fn the_salt_enters_every_hash()
+    {
+        let (one, two) = ([1u8; 64], [2u8; 64]);
+        assert_ne!(leaf(&one, b"block"), leaf(&two, b"block"));
+        assert_ne!(node(&one, &[[0; 64]]), node(&two, &[[0; 64]]));
+        assert_ne!(leaf(&one, &[0; 64]), node(&one, &[[0; 64]]));
+    }
+}
+
+/// The proofs of the tree's shape and its descriptor on every length; the
+/// hashes themselves are SHA-512's, which no proof may stub
+/// (docs/coding-standards.md § Proof Harnesses), and the property checks
+/// the tree root against its reading on every fuzz input.
+#[cfg(kani)]
+mod proofs
+{
+    use crate::property::app as property;
+
+    /// Every length, level and block index is given the shape, the count
+    /// and the block length the reading gives. The loops are the levels',
+    /// at most 10 steps.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn every_length_has_the_shape_of_its_reading()
+    {
+        property::geometry_holds(kani::any(), kani::any(), kani::any());
+    }
+
+    /// Every length, salt and top lie at their offsets of the descriptor.
+    /// The loop is the concatenation's, 156 steps.
+    #[kani::proof]
+    #[kani::unwind(158)]
+    fn every_descriptor_lays_out_its_fields()
+    {
+        property::descriptor_holds(kani::any(), &kani::any(), &kani::any());
+    }
+}

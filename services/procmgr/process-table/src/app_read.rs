@@ -1,0 +1,491 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/procmgr/process-table/src/app_read.rs
+
+//! The pure parts of procmgr's reads of an app's files
+//! (services/procmgr/docs/ipc-interface.md § `READ_APP_FILE`): the
+//! identifiers a seal's records name, under which procmgr verifies it; the
+//! seal cache, which holds the roots of the seals procmgr verified; the bound
+//! on a seal object's length and on the file a read hands over; and the
+//! request's deadline, which bounds every call the read makes on a server
+//! its sender chose.
+
+use alloc::vec::Vec;
+use objsig::app::store::LISTING_PREFIX;
+use objsig::app::{Digest, ROOT_MAX, ident};
+use objsig::app::{Line, MAX_LISTINGS};
+use objsig::enrol::Pin;
+use objsig::{Role, RoleSet, Signed, trailer};
+
+/// How long one app request may wait, in all, on the servers its caps name:
+/// 30 s from its start. Each call it makes on them is given what remains, at
+/// most `per_call_ms` ([`Deadline::call_timeout`]), so a client whose server
+/// answers slowly holds a request worker for this long at most.
+pub const APP_REQUEST_DEADLINE_MS: u64 = 30_000;
+
+/// The longest record procmgr reads in a seal's trailer: its header, signed
+/// attributes naming a name of at most `objsig::NAME_MAX` bytes (an
+/// identifier is at most `ident::IDENTIFIER_MAX`), the longest chain of
+/// certificates, and the signature.
+const SEAL_RECORD_MAX: usize = trailer::RECORD_HEADER_LEN
+    + objsig::attrs::FIXED_LEN
+    + objsig::NAME_MAX
+    + trailer::MAX_CERTIFICATES * objsig::cert::MAX_LEN
+    + trailer::SIGNATURE_LEN;
+
+/// The longest seal object procmgr reads: a root of [`ROOT_MAX`] bytes and a
+/// trailer of `objsig::trailer::MAX_RECORDS` records of at most
+/// [`SEAL_RECORD_MAX`] bytes each. A longer object is not a seal procmgr
+/// verifies; one this long takes about 160 KiB of its sender's account for
+/// the read.
+pub const SEAL_OBJECT_MAX: u64 =
+    (ROOT_MAX + trailer::FOOTER_LEN + RECORDS_MAX * SEAL_RECORD_MAX) as u64;
+
+// The bound stays within what one read asks of its sender's account: under
+// 256 KiB.
+const _: () = assert!(SEAL_OBJECT_MAX < 256 * 1024);
+
+/// How many verified seal roots the seal cache holds: 8, so at most
+/// `8 * ROOT_MAX`, 256 KiB, of procmgr's heap.
+pub const SEAL_CACHE_LEN: usize = 8;
+
+/// The deadline of one app request: when its calls on servers its sender
+/// chose must stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deadline
+{
+    /// The time, on procmgr's clock in nanoseconds, the request must end by;
+    /// `None` for a read with no deadline of its own, each of whose calls is
+    /// bounded alone.
+    end_ns: Option<u64>,
+}
+
+impl Deadline
+{
+    /// No deadline: each call is given `per_call_ms`.
+    pub const NONE: Self = Self { end_ns: None };
+
+    /// The deadline `ms` milliseconds after `now_ns`.
+    #[must_use]
+    pub const fn after(now_ns: u64, ms: u64) -> Self
+    {
+        Self {
+            end_ns: Some(now_ns.saturating_add(ms.saturating_mul(1_000_000))),
+        }
+    }
+
+    /// The timeout of a call made at `now_ns`, in milliseconds: `per_call_ms`,
+    /// or what remains of the deadline when that is less. `None` when less
+    /// than a millisecond remains, so the call is not made.
+    #[must_use]
+    pub fn call_timeout(&self, now_ns: u64, per_call_ms: u32) -> Option<u32>
+    {
+        let Some(end) = self.end_ns
+        else
+        {
+            return Some(per_call_ms);
+        };
+        let remaining_ms = end.checked_sub(now_ns)?.checked_div(1_000_000)?;
+        if remaining_ms == 0
+        {
+            return None;
+        }
+        Some(u32::try_from(remaining_ms).map_or(per_call_ms, |ms| ms.min(per_call_ms)))
+    }
+}
+
+/// Whether a sender whose signature policy is `policy` may read an app's
+/// files: its policy holds the app role, as a launcher's does.
+#[must_use]
+pub const fn reads_apps(policy: RoleSet) -> bool
+{
+    policy.contains(Role::App)
+}
+
+/// The most records a signed object carries (`objsig::trailer::MAX_RECORDS`),
+/// so the most identifiers its records name.
+const RECORDS_MAX: usize = 8;
+
+const _: () = assert!(trailer::MAX_RECORDS == 8);
+
+/// The identifiers the records of the signed seal `signed` name in the app
+/// role over the body whose SHA-512 is `seal_hash`, each once, in record
+/// order: at most `trailer::MAX_RECORDS`. The
+/// verifier needs the identifier before it checks a record
+/// (`objsig::app::verify_seal`), and a record that does not verify names an
+/// identifier no record will verify under, so procmgr tries each; no byte of
+/// the body is read before a record over it verifies.
+#[must_use]
+pub fn seal_identifiers<'a>(signed: &Signed<'a>, seal_hash: &Digest) -> Identifiers<'a>
+{
+    let mut out = Identifiers {
+        names: [None; RECORDS_MAX],
+    };
+    let mut count = 0usize;
+    for record in signed.records()
+    {
+        let name = record.attrs.name;
+        if !record.attrs.roles.contains(Role::App)
+            || record.attrs.body_hash != *seal_hash
+            || !ident::is_identifier(name)
+            || out.iter().any(|seen| seen == name)
+        {
+            continue;
+        }
+        let Some(slot) = out.names.get_mut(count)
+        else
+        {
+            break;
+        };
+        *slot = Some(name);
+        count = count.saturating_add(1);
+    }
+    out
+}
+
+/// The identifiers [`seal_identifiers`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identifiers<'a>
+{
+    names: [Option<&'a [u8]>; RECORDS_MAX],
+}
+
+impl<'a> Identifiers<'a>
+{
+    /// The identifiers, in record order.
+    pub fn iter(&self) -> impl Iterator<Item = &'a [u8]> + use<'a>
+    {
+        self.names.into_iter().map_while(|name| name)
+    }
+}
+
+/// Whether `body`, a seal's body, is the one `seal_hash` names: its SHA-512.
+/// Hashing reads no byte as a seal, so procmgr checks it before any record
+/// verifies.
+#[must_use]
+pub fn is_seal_body(body: &[u8], seal_hash: &Digest) -> bool
+{
+    crypto::sha512(body) == *seal_hash
+}
+
+/// Whether `bytes` is the file `line` names: as long as the line states and
+/// with its SHA-512. A data file over one block is checked the same way,
+/// whole: procmgr reads such a file whole, so its hash tree, which lets a
+/// reader check one block alone, adds nothing.
+#[must_use]
+pub fn is_line_file(bytes: &[u8], line: &Line<'_>) -> bool
+{
+    u64::try_from(bytes.len()).ok() == Some(line.length) && crypto::sha512(bytes) == *line.digest
+}
+
+/// Whether a line of `length` bytes is one a read hands over: 1 to `max`
+/// bytes, `max` being `ipc::procmgr_labels::READ_VERIFIED_IMAGE_MAX`. A file
+/// of no bytes has no frame to hand over.
+#[must_use]
+pub const fn line_is_readable(length: u64, max: u64) -> bool
+{
+    length != 0 && length <= max
+}
+
+/// The longest sub-listing name: `seal.` and the three digits of the last
+/// index (`MAX_LISTINGS` is at most 255).
+const LISTING_NAME_MAX: usize = LISTING_PREFIX.len() + 3;
+
+const _: () = assert!(MAX_LISTINGS <= 255);
+
+/// The name of the sub-listing at `index` of a seal's root in the app's
+/// directory: `seal.` and the index in decimal, with no leading zero
+/// (`objsig::app::store::LISTING_PREFIX`). `None` past
+/// `objsig::app::MAX_LISTINGS`.
+#[must_use]
+pub fn listing_name(index: usize) -> Option<ListingName>
+{
+    if index >= MAX_LISTINGS
+    {
+        return None;
+    }
+    let mut name = ListingName {
+        bytes: [0u8; LISTING_NAME_MAX],
+        len: 0,
+    };
+    let prefix = LISTING_PREFIX.as_bytes();
+    name.bytes.get_mut(..prefix.len())?.copy_from_slice(prefix);
+    let mut digits = [0u8; 3];
+    let mut rest = index;
+    let mut count = 0usize;
+    loop
+    {
+        *digits.get_mut(count)? = b'0'.checked_add(u8::try_from(rest.checked_rem(10)?).ok()?)?;
+        count = count.saturating_add(1);
+        rest = rest.checked_div(10)?;
+        if rest == 0
+        {
+            break;
+        }
+    }
+    for (at, digit) in digits.iter().take(count).rev().enumerate()
+    {
+        *name.bytes.get_mut(prefix.len().saturating_add(at))? = *digit;
+    }
+    name.len = prefix.len().saturating_add(count);
+    Some(name)
+}
+
+/// A sub-listing's name ([`listing_name`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListingName
+{
+    bytes: [u8; LISTING_NAME_MAX],
+    len: usize,
+}
+
+impl ListingName
+{
+    /// The name's bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8]
+    {
+        self.bytes.get(..self.len).unwrap_or_default()
+    }
+}
+
+/// A seal root procmgr verified, kept under its seal hash and the pin of the
+/// root it verified under.
+#[derive(Debug)]
+struct CachedSeal
+{
+    seal_hash: Digest,
+    pin: Pin,
+    root: Vec<u8>,
+    /// The value of the cache's clock at the entry's last use.
+    used: u64,
+}
+
+/// The seal cache: the roots of the last [`SEAL_CACHE_LEN`] seals procmgr
+/// verified, each under the pair (seal hash, root pin), the least recently
+/// used replaced. A hit stands for the verification it skips: the trust
+/// store procmgr verifies against is fixed for its life, and the seal hash
+/// is the SHA-512 of the very body that was verified, so the same pair
+/// verifies the same bytes the same way. The identifier is the root's own,
+/// which a request that names one compares.
+#[derive(Debug, Default)]
+pub struct SealCache
+{
+    slots: Vec<CachedSeal>,
+    clock: u64,
+}
+
+impl SealCache
+{
+    /// An empty cache.
+    #[must_use]
+    pub const fn new() -> Self
+    {
+        Self {
+            slots: Vec::new(),
+            clock: 0,
+        }
+    }
+
+    /// The root cached under (`seal_hash`, `pin`), marked as the most
+    /// recently used.
+    pub fn get(&mut self, seal_hash: &Digest, pin: &Pin) -> Option<&[u8]>
+    {
+        let tick = self.tick();
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.seal_hash == *seal_hash && slot.pin == *pin)?;
+        slot.used = tick;
+        Some(&slot.root)
+    }
+
+    /// Keep `root`, verified under `pin` with the seal hash `seal_hash`,
+    /// replacing the least recently used entry when the cache is full.
+    /// Returns whether the root is kept: `false` for a root longer than
+    /// [`ROOT_MAX`], which no verified seal has, or when procmgr's heap
+    /// cannot hold the copy, so the next read verifies it again.
+    pub fn insert(&mut self, seal_hash: &Digest, pin: &Pin, root: &[u8]) -> bool
+    {
+        if root.len() > ROOT_MAX
+        {
+            return false;
+        }
+        let mut copy = Vec::new();
+        if copy.try_reserve_exact(root.len()).is_err()
+        {
+            return false;
+        }
+        copy.extend_from_slice(root);
+        let used = self.tick();
+        let entry = CachedSeal {
+            seal_hash: *seal_hash,
+            pin: *pin,
+            root: copy,
+            used,
+        };
+        let same = |slot: &CachedSeal| slot.seal_hash == *seal_hash && slot.pin == *pin;
+        if let Some(slot) = self.slots.iter_mut().find(|slot| same(slot))
+        {
+            *slot = entry;
+            return true;
+        }
+        if self.slots.len() < SEAL_CACHE_LEN
+        {
+            if self.slots.try_reserve(1).is_err()
+            {
+                return false;
+            }
+            self.slots.push(entry);
+            return true;
+        }
+        match self.slots.iter_mut().min_by_key(|slot| slot.used)
+        {
+            Some(oldest) =>
+            {
+                *oldest = entry;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The cache's clock, advanced: each use and each insert takes the next
+    /// value, so the least recently used entry has the least.
+    fn tick(&mut self) -> u64
+    {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+    use objsig::app::LineRole;
+    use objsig::{Arch, Attributes, RecordSpec, encode_trailer, split};
+
+    // Defect caught: a call given the whole per-call bound after the
+    // request's deadline is nearly spent, so a slow server holds a worker
+    // past the deadline; or a call made once the deadline has passed.
+    #[test]
+    fn each_call_is_given_what_remains_of_the_deadline_at_most()
+    {
+        let deadline = Deadline::after(1_000_000_000, APP_REQUEST_DEADLINE_MS);
+        assert_eq!(deadline.call_timeout(1_000_000_000, 10_000), Some(10_000));
+        assert_eq!(deadline.call_timeout(26_000_000_000, 10_000), Some(5_000));
+        assert_eq!(deadline.call_timeout(30_999_999_999, 10_000), None);
+        assert_eq!(deadline.call_timeout(40_000_000_000, 10_000), None);
+        assert_eq!(Deadline::NONE.call_timeout(u64::MAX, 10_000), Some(10_000));
+    }
+
+    // Defect caught: a sub-listing read under another name than the store
+    // gives it, a leading zero or a reversed number among them, so a seal
+    // with listings past the tenth fails every read through them.
+    #[test]
+    fn a_sub_listing_is_named_by_its_index_in_decimal()
+    {
+        let name = |index| listing_name(index).map(|name| name.as_bytes().to_vec());
+        assert_eq!(name(0).as_deref(), Some(&b"seal.0"[..]));
+        assert_eq!(name(12).as_deref(), Some(&b"seal.12"[..]));
+        assert_eq!(name(254).as_deref(), Some(&b"seal.254"[..]));
+        assert_eq!(name(MAX_LISTINGS), None);
+    }
+
+    // Defect caught: a file of the line's hash but another length, or the
+    // line's length but another hash, handed over as the app's.
+    #[test]
+    fn a_file_is_the_lines_only_with_its_length_and_hash()
+    {
+        let file = b"the app's data";
+        let digest = crypto::sha512(file);
+        let line = Line {
+            path: b"data",
+            role: LineRole::Data,
+            length: file.len() as u64,
+            digest: &digest,
+            tree: None,
+        };
+        assert!(is_line_file(file, &line));
+        assert!(!is_line_file(&file[..4], &line));
+        assert!(!is_line_file(b"the app's dat!", &line));
+        assert!(!line_is_readable(0, 16));
+        assert!(line_is_readable(16, 16));
+        assert!(!line_is_readable(17, 16));
+    }
+
+    fn attrs<'a>(name: &'a [u8], roles: &[Role], body_hash: [u8; 64]) -> Attributes<'a>
+    {
+        Attributes {
+            body_len: 4,
+            security_version: 0,
+            roles: RoleSet::of(roles),
+            arch: Arch::X86_64,
+            body_hash,
+            name,
+        }
+    }
+
+    // Defect caught: an identifier taken from a record outside the app role
+    // or over another body, which no record verifies under, spending a
+    // verification; one tried twice; or a name that is not an identifier
+    // handed to the verifier.
+    #[test]
+    fn the_identifiers_are_those_of_app_records_over_the_seal_each_once()
+    {
+        let body = b"root";
+        let hash = crypto::sha512(body);
+        let other = crypto::sha512(b"other");
+        let signature = [0u8; trailer::SIGNATURE_LEN];
+        let record = |attrs| RecordSpec {
+            signer_key_id: [0; objsig::KEY_ID_LEN],
+            attrs,
+            certificates: &[],
+            signature: &signature,
+        };
+        let records = [
+            record(attrs(b"org.example.one", &[Role::App], hash)),
+            record(attrs(b"org.example.data", &[Role::Data], hash)),
+            record(attrs(b"org.example.one", &[Role::App], hash)),
+            record(attrs(b"org.example.elsewhere", &[Role::App], other)),
+            record(attrs(b"Not An Identifier", &[Role::App], hash)),
+            record(attrs(b"org.example.two", &[Role::App], hash)),
+        ];
+        let mut object = vec![0u8; 64 * 1024];
+        object[..body.len()].copy_from_slice(body);
+        let len = encode_trailer(body, &records, &mut object[body.len()..]).unwrap();
+        let signed = split(&object[..body.len() + len]).unwrap();
+        let found: Vec<&[u8]> = seal_identifiers(&signed, &hash).iter().collect();
+        assert_eq!(found, [&b"org.example.one"[..], b"org.example.two"]);
+        assert!(is_seal_body(signed.body(), &hash));
+        assert!(!is_seal_body(signed.body(), &other));
+    }
+
+    // Defect caught: a hit under the seal hash alone, so a seal verified
+    // under one root answers a read under another; an entry kept past its
+    // turn while a newer one is dropped; or more entries than the bound.
+    #[test]
+    fn the_seal_cache_keeps_the_last_used_roots_under_hash_and_pin()
+    {
+        let mut cache = SealCache::new();
+        let key = |n: u8| ([n; 64], [n.wrapping_add(100); 64]);
+        for n in 0..u8::try_from(SEAL_CACHE_LEN).unwrap()
+        {
+            let (hash, pin) = key(n);
+            assert!(cache.insert(&hash, &pin, &[n]));
+        }
+        let (hash0, pin0) = key(0);
+        assert_eq!(cache.get(&hash0, &pin0), Some(&[0u8][..]));
+        assert_eq!(cache.get(&hash0, &[7; 64]), None);
+        let (hash9, pin9) = key(9);
+        assert!(cache.insert(&hash9, &pin9, &[9]));
+        assert_eq!(cache.slots.len(), SEAL_CACHE_LEN);
+        let (hash1, pin1) = key(1);
+        assert_eq!(cache.get(&hash1, &pin1), None);
+        assert_eq!(cache.get(&hash0, &pin0), Some(&[0u8][..]));
+        assert_eq!(cache.get(&hash9, &pin9), Some(&[9u8][..]));
+        assert!(!cache.insert(&hash1, &pin1, &vec![0u8; ROOT_MAX + 1]));
+    }
+}

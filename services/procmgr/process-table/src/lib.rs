@@ -48,6 +48,8 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod app_read;
+pub mod client_waits;
 pub mod crash_registrant;
 pub mod create_blobs;
 pub mod creator;

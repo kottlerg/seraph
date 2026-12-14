@@ -935,6 +935,7 @@ dependencies = [
 name = "procmgr-process-table"
 version = "0.1.6"
 dependencies = [
+ "crypto",
  "death-set",
  "ipc",
  "objsig",

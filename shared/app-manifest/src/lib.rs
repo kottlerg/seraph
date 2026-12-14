@@ -729,7 +729,7 @@ presents = display
     }
 
     // Defect caught: more entries or groups taken than the seal's one-byte
-    // count holds, so the packer could not seal a manifest it took.
+    // count holds, so a count the decoder took would not fit a seal.
     #[test]
     fn the_entries_and_groups_are_bounded_by_the_seals_counts()
     {

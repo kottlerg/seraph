@@ -56,7 +56,10 @@ The forms are objsig's: an identifier (`objsig::app::ident::is_identifier`), an 
 (`is_entry_name`) and a relative path (`is_path`). A list is one or more tokens separated by
 spaces or tabs, strictly ascending in the seal's key order (`ident::key_cmp`, so no token
 repeats); the entries are ascending by name in the same order, at most `ENTRIES_MAX` (255). Both
-bounds are the seal's one-byte counts, so the packer can seal every manifest the decoder takes.
+bounds are the seal's one-byte counts, so every count the decoder takes fits a seal. The seal's
+root has a bound of its own, `objsig::app::listing::ROOT_MAX` (32 KiB), which a manifest of long
+names can pass under `MANIFEST_MAX`: the packer refuses such a manifest when `encode_root`
+returns `BufferTooSmall`.
 
 An ask is one of the words `designated`, `files`, `namespace`, `namespace:read`, `home`,
 `commands`, `temp`, `runtime` and `pty`; `volume:<name>` or `space:<name>`, `<name>` of the

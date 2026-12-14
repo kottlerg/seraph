@@ -96,15 +96,15 @@ tests: it logs result lines, and passes when every benchmark ran
 ### Harnesses in sessions
 
 Implementation status: design intent; not yet implemented, apart from the test apps and test sets,
-which the pack writes. This subsection states how the harnesses test a system whose programs are
-apps ([Application Model](application-model.md)), each part under the Issue that builds it. The PR
+which the pack writes, and svctest's procmgr phases on the fixture apps. This subsection states how
+the harnesses test a system whose programs are apps ([Application Model](application-model.md)),
+each part under the Issue that builds it. The PR
 that builds a part removes its row and its marks, here and in § Reporting marker, § Per-program
 tester protocol, § Sysroot layout, § One shutdown-invoking harness per boot and § Cross-harness
 conventions, and states as fact what its part makes so.
 
 | Part | Issue |
 |---|---|
-| svctest's procmgr phases on fixture apps | [#2131](https://github.com/kottlerg/seraph/issues/2131) |
 | The services layer's sessions from staged profiles, and sessiond's profile refusals | [#2135](https://github.com/kottlerg/seraph/issues/2135) |
 | usertest leading the test-profile session, the test-image exception, the interim views, the testers' fixtures off `/data` | [#2141](https://github.com/kottlerg/seraph/issues/2141) |
 | usertest launching test apps through the view service | [#2144](https://github.com/kottlerg/seraph/issues/2144) |
@@ -138,12 +138,12 @@ images and the layer rules above are unchanged.
   fixtures are signed with the fixture keys a generated identity holds
   ([signing.md](signing.md) § Signing, Keys): a pack under an identity without them says so and
   writes the fixtures set without them, and the image check then does not require them; svctest's
-  `procmgr_app_read` phase then reports each read it skips for the keys' absence by name. Design
-  intent: svctest's procmgr phases launch the fixture apps and report the launches they skip the
-  same way (#2131).
+  `procmgr_app_read` and `procmgr_app_create` phases then report each read and launch they skip
+  for the keys' absence by name.
 - **Refusals shown by a boot.** Every refusal the app and session model adds at a verifier is shown
   by a boot of an image that holds test features, as § Signature refusals holds for signatures:
-  procmgr's at `CREATE_FROM_APP`, by svctest's procmgr phases on the refusal fixtures (#2131);
+  procmgr's at `READ_APP_FILE` and `CREATE_FROM_APP`, by svctest's procmgr phases on the refusal
+  fixtures ([services/svctest/README.md](../services/svctest/README.md) § Fixtures);
   sessiond's at profile validation and at an open, by svctest on the services layer's profiles
   (#2135); the view service's composition and launch refusals, by svctest on a second test set and
   by usertest on the test apps (#2141, #2144). A refusal no boot can reach is a host test, and the
@@ -157,7 +157,7 @@ images and the layer rules above are unchanged.
   unknown key. The model adds no parser of its own.
 - **The services layer.** svctest and ubench stay services svcmgr launches from their recipes, never
   in a session. svctest's procmgr phases launch the services layer's fixture apps from its test sets
-  through `CREATE_FROM_APP` (#2131), the checks of procmgr's that need no view service. The svctest
+  through `CREATE_FROM_APP`, the checks of procmgr's that need no view service. The svctest
   and ubench images' sessions are started by sessiond from the services layer's profiles and image
   policy, which their staging puts over the image's, and are led by the `leader` fixture (#2135).
   The job-leader fixture app leads a session of a services-layer profile of its own, and svctest's
@@ -1538,6 +1538,12 @@ A boot passes when every line it owes appears, and fails on any other refusal or
 its deadline. The images are packed again from the sysroot afterwards, whatever the outcome. See
 [xtask/README.md § The `signing` case](../xtask/README.md#the-signing-case) for the lines, the
 deadlines and the logs. CI runs it in each usertest cell, in the cell's profile.
+
+The case boots no app. procmgr's refusals of an app's seal and of the files it names, at
+`READ_APP_FILE` and `CREATE_FROM_APP`, are shown by svctest's `procmgr_app_read` and
+`procmgr_app_create` phases, which read and create each refusal fixture of the fixtures test set
+and check the code procmgr answers ([services/svctest/README.md](../services/svctest/README.md)
+§ Fixtures; § Harnesses in sessions above).
 
 ### Required DMA confinement (`dma-confinement` case)
 

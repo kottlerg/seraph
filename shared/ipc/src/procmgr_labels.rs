@@ -1492,6 +1492,430 @@ impl<'a> ReadAppFileRequest<'a>
     }
 }
 
+/// Create a new process from an entry of an app, or from a program of the
+/// creator's own app (docs/process-lifecycle.md § Creation from an App).
+/// Sent on the creator's own procmgr cap, a client badge of kind 0;
+/// procmgr's request gate ([`APP_TABLE`]) refuses any other kind, a word
+/// count outside [`CREATE_FROM_APP_MIN_WORDS`] to
+/// [`CREATE_FROM_APP_MAX_WORDS`], a cap count outside 1 to 4 and a label with
+/// any of bits 48 to 63 set with `gate::REQUEST_REFUSED`.
+///
+/// Label layout: bits `[16..38]` as for [`CREATE_FROM_FILE`], save that
+/// [`CREATE_APP_REFUSED`]'s flags are refused with `INVALID_ARGUMENT`; bit
+/// 38 [`CREATE_APP_INTERPRETER`], bit 39 [`CREATE_APP_OWN_PROGRAM`], and bits
+/// `[40..64]` reserved ([`CREATE_APP_RESERVED_MASK`]).
+///
+/// Data words: from word 0 the [`ArgvEnvHeader`] when [`CREATE_ARGV_ENV`] is
+/// set, then the memory max when [`CREATE_MEMORY_MAX`] is set, then the app
+/// block at [`create_app_word`] ([`AppTarget`]): for an entry, the pin of the
+/// root the app's seal must chain to and the seal hash, each in
+/// [`APP_DIGEST_WORDS`] words, little-endian, then a name block
+/// (`crate::with_name_block`) holding the app's identifier, 1 to
+/// [`CREATE_APP_IDENTIFIER_MAX`] bytes, then one holding the entry's name, 1 to
+/// [`CREATE_APP_ENTRY_MAX`] bytes; with [`CREATE_APP_OWN_PROGRAM`], a name block
+/// holding a seal path, 1 to [`CREATE_APP_PATH_MAX`] bytes, alone.
+///
+/// Caps: `[directory, interpreter?, creator_endpoint?, charge_node?,
+/// argv_env?, death_relay?]`: the app's directory in its store, then the
+/// interpreter's app directory iff [`CREATE_APP_INTERPRETER`] is set, then the
+/// caps after the source cap of [`CREATE_FROM_FILE`], placed alike. procmgr
+/// deletes every cap the create does not keep.
+///
+/// procmgr verifies the directory's seal in the app role under the pin and
+/// the identifier, checks that its body's SHA-512 is the seal hash, and finds
+/// the entry, whose executable it reads once and checks against its line;
+/// for an interpreted entry it verifies the interpreter's seal under the
+/// root pin and identifier the entry names, requires the entry it names to be
+/// marked `interpreter`, and runs that entry's executable. A hidden entry is
+/// created only for a creator whose recorded identity is the app's, and
+/// [`CREATE_APP_OWN_PROGRAM`] only for a creator with a recorded identity,
+/// whose app it names. procmgr records the identity on the child
+/// ([`QUERY_IDENTITY`]).
+///
+/// Reply as for [`CREATE_FROM_FILE`], the interim reply until the launcher
+/// handle. Refusals: `INVALID_ARGUMENT` for a request that does not decode
+/// or sets a refused or reserved flag, or an executable's line of zero bytes
+/// or longer than [`READ_VERIFIED_IMAGE_MAX`]; `UNAUTHORIZED` from a creator
+/// whose signature policy does not hold the app role, and for a hidden entry
+/// or a program path from another identity; `LIMIT` as for
+/// [`READ_APP_FILE`]; `SIGNATURE_REFUSED`, `procmgr_errors::SEAL_MISMATCH`,
+/// `procmgr_errors::FILE_MISMATCH`, `procmgr_errors::NOT_IN_SEAL` and
+/// `procmgr_errors::INTERPRETER_REFUSED`; and the create's codes. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 39: `CREATE_FROM_APP`.
+pub const CREATE_FROM_APP: u64 = 39;
+
+/// Label flag (bit 38) for [`CREATE_FROM_APP`]: the entry is interpreted, and
+/// `caps[1]` is its interpreter's app directory. procmgr refuses a request
+/// whose flag disagrees with the entry with
+/// `procmgr_errors::INTERPRETER_REFUSED`.
+pub const CREATE_APP_INTERPRETER: u64 = 1 << 38;
+
+/// Label flag (bit 39) for [`CREATE_FROM_APP`]: the app block names a seal
+/// path of a program of the creator's own app, whose root pin, identifier
+/// and seal hash procmgr takes from the creator's recorded identity.
+pub const CREATE_APP_OWN_PROGRAM: u64 = 1 << 39;
+
+/// Still-reserved bits `[40..64]` of a [`CREATE_FROM_APP`] label, which
+/// procmgr refuses (`INVALID_ARGUMENT`), its request gate first for bits 48
+/// to 63.
+pub const CREATE_APP_RESERVED_MASK: u64 = !((1 << 40) - 1);
+
+/// The create flags a [`CREATE_FROM_APP`] label may not set, which procmgr
+/// refuses with `INVALID_ARGUMENT`: an app is demand-paged, holds no device
+/// memory, sits outside the system reserve and is not restored from a
+/// checkpoint.
+pub const CREATE_APP_REFUSED: u64 =
+    CREATE_PINNED | CREATE_DMA_HOLD | CREATE_PHYS_ACCESS | CREATE_RESERVE | CREATE_RESTORE;
+
+/// The label bits that name [`CREATE_FROM_APP`] to the request gate: the
+/// opcode and the bits a gate row must cover (`gate::SHARED_LABELS`); the
+/// create's flags lie between them.
+pub const CREATE_APP_OPCODE_MASK: u64 = 0xFFFF | crate::gate::SHARED_LABELS;
+
+/// The longest identifier a [`CREATE_FROM_APP`] request carries: the seal
+/// format's (`objsig::app::ident::IDENTIFIER_MAX`), which procmgr's process
+/// table checks this against.
+pub const CREATE_APP_IDENTIFIER_MAX: usize = 255;
+
+/// The longest entry name a [`CREATE_FROM_APP`] request carries: the seal
+/// format's (`objsig::app::ident::ENTRY_NAME_MAX`).
+pub const CREATE_APP_ENTRY_MAX: usize = 64;
+
+/// The longest seal path a [`CREATE_APP_OWN_PROGRAM`] request carries: the
+/// seal format's (`objsig::app::ident::PATH_MAX`).
+pub const CREATE_APP_PATH_MAX: usize = 255;
+
+/// The most data words an app block ([`AppTarget`]) takes: the pin, the hash,
+/// and the identifier's and the entry's name blocks at their longest.
+pub const APP_TARGET_MAX_WORDS: usize = 2 * APP_DIGEST_WORDS
+    + 1
+    + CREATE_APP_IDENTIFIER_MAX.div_ceil(8)
+    + 1
+    + CREATE_APP_ENTRY_MAX.div_ceil(8);
+
+/// The most data words a [`CREATE_FROM_APP`] request carries: the argv/env
+/// header, the memory max and the longest app block.
+pub const CREATE_FROM_APP_MAX_WORDS: usize = ARGV_ENV_HEADER_WORDS + 1 + APP_TARGET_MAX_WORDS;
+
+/// The fewest data words a [`CREATE_FROM_APP`] request carries: a program
+/// path's length word and one word of path.
+pub const CREATE_FROM_APP_MIN_WORDS: usize = 2;
+
+const _: () = core::assert!(
+    CREATE_FROM_APP_MAX_WORDS <= crate::MSG_DATA_WORDS_MAX
+        && APP_TARGET_MAX_WORDS == 58
+        && CREATE_FROM_APP_MAX_WORDS == 63
+        && CREATE_APP_PATH_MAX.div_ceil(8) < APP_TARGET_MAX_WORDS
+);
+
+/// The first data word of the app block of a [`CREATE_FROM_APP`] request
+/// labelled `label`: after the [`ArgvEnvHeader`] when [`CREATE_ARGV_ENV`] is
+/// set and the memory max when [`CREATE_MEMORY_MAX`] is set. The request has
+/// no length word before them: the seal's line gives the executable's length.
+#[must_use]
+pub const fn create_app_word(label: u64) -> usize
+{
+    create_name_word(label).saturating_sub(CREATE_FIRST_WORD)
+}
+
+/// The app a [`CREATE_FROM_APP`] request names: its app block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppTarget<'a>
+{
+    /// An entry of the app the root pin, the seal hash and the identifier
+    /// name.
+    Entry
+    {
+        /// The pin of the root the seal must chain to.
+        pin: [u8; 64],
+        /// The seal hash: the SHA-512 of the seal's body.
+        seal_hash: [u8; 64],
+        /// The app's identifier, 1 to [`CREATE_APP_IDENTIFIER_MAX`] bytes;
+        /// procmgr judges its form.
+        identifier: &'a [u8],
+        /// The entry's name, 1 to [`CREATE_APP_ENTRY_MAX`] bytes.
+        entry: &'a [u8],
+    },
+    /// A program of the creator's own app ([`CREATE_APP_OWN_PROGRAM`]).
+    OwnProgram
+    {
+        /// The program's seal path, 1 to [`CREATE_APP_PATH_MAX`] bytes.
+        path: &'a [u8],
+    },
+}
+
+impl<'a> AppTarget<'a>
+{
+    /// The app block of the [`CREATE_FROM_APP`] request `req`, at
+    /// [`create_app_word`] of its label: with [`CREATE_APP_OWN_PROGRAM`] the
+    /// name block there, a path; otherwise the pin and the hash there, the
+    /// identifier's name block after them and the entry's directly after the
+    /// identifier's. `None` when a name block is missing, empty, too long or
+    /// not covered by the words delivered (`crate::name_block`); a name block
+    /// after the pin and the hash means their words were delivered.
+    #[must_use]
+    pub fn decode(req: &'a crate::IpcMessage) -> Option<Self>
+    {
+        let at = create_app_word(req.label);
+        if req.label & CREATE_APP_OWN_PROGRAM != 0
+        {
+            let path = crate::name_block(req, at, CREATE_APP_PATH_MAX)?;
+            return Some(Self::OwnProgram { path });
+        }
+        let (identifier, entry) = entry_names(req, at.saturating_add(2 * APP_DIGEST_WORDS))?;
+        Some(Self::Entry {
+            pin: digest_at(req, at),
+            seal_hash: digest_at(req, at.saturating_add(APP_DIGEST_WORDS)),
+            identifier,
+            entry,
+        })
+    }
+
+    /// Write the app block to `out` and return how many words it takes; the
+    /// sender places them at [`create_app_word`] of its label, which sets
+    /// [`CREATE_APP_OWN_PROGRAM`] exactly for [`Self::OwnProgram`]. `None`
+    /// when a name is empty or past its longest, which procmgr would refuse.
+    #[must_use]
+    pub fn encode(&self, out: &mut [u64; APP_TARGET_MAX_WORDS]) -> Option<usize>
+    {
+        match *self
+        {
+            Self::OwnProgram { path } => put_name_block(out, 0, path, CREATE_APP_PATH_MAX),
+            Self::Entry {
+                pin,
+                seal_hash,
+                identifier,
+                entry,
+            } =>
+            {
+                if entry.is_empty() || entry.len() > CREATE_APP_ENTRY_MAX
+                {
+                    return None;
+                }
+                put_digest(out, 0, &pin)?;
+                put_digest(out, APP_DIGEST_WORDS, &seal_hash)?;
+                let next = put_name_block(
+                    out,
+                    2 * APP_DIGEST_WORDS,
+                    identifier,
+                    CREATE_APP_IDENTIFIER_MAX,
+                )?;
+                put_name_block(out, next, entry, CREATE_APP_ENTRY_MAX)
+            }
+        }
+    }
+}
+
+/// Append `target`'s block to a [`CREATE_FROM_APP`] request labelled
+/// `label` whose earlier words are already set ([`create_app_word`]).
+/// `None` when `target` does not encode ([`AppTarget::encode`]) or its
+/// form is not the one `label` selects ([`CREATE_APP_OWN_PROGRAM`]), which
+/// procmgr would refuse.
+#[must_use]
+pub fn with_app_target(
+    builder: crate::IpcMessageBuilder,
+    label: u64,
+    target: &AppTarget<'_>,
+) -> Option<crate::IpcMessageBuilder>
+{
+    let own = matches!(target, AppTarget::OwnProgram { .. });
+    if own != (label & CREATE_APP_OWN_PROGRAM != 0)
+    {
+        return None;
+    }
+    let mut block = [0u64; APP_TARGET_MAX_WORDS];
+    let count = target.encode(&mut block)?;
+    Some(builder.words(create_app_word(label), block.get(..count)?))
+}
+
+/// The identifier's name block at word `at` of `msg` and the entry's name
+/// block directly after it, as an [`AppTarget::Entry`] and an
+/// [`IdentityRecord`] lay them out: `None` when either does not decode
+/// (`crate::name_block`).
+fn entry_names(msg: &crate::IpcMessage, at: usize) -> Option<(&[u8], &[u8])>
+{
+    let identifier = crate::name_block(msg, at, CREATE_APP_IDENTIFIER_MAX)?;
+    let entry_at = at
+        .saturating_add(1)
+        .saturating_add(identifier.len().div_ceil(8));
+    let entry = crate::name_block(msg, entry_at, CREATE_APP_ENTRY_MAX)?;
+    Some((identifier, entry))
+}
+
+/// Ask procmgr which app a process was created from: the sender's own when
+/// sent on its own procmgr cap, a client badge of kind 0, or its child's when
+/// sent on the child's process handle, of kind [`PROCESS_HANDLE`]. procmgr's
+/// request gate ([`APP_TABLE`]) refuses any other kind, and a request of
+/// other than one data word or with a cap, with `gate::REQUEST_REFUSED`.
+///
+/// `data[0]` selects the record: [`IDENTITY_OF_APP`] the app's identity,
+/// [`IDENTITY_OF_INTERPRETER`] the interpreter's of an interpreted entry; any
+/// other value is refused `INVALID_ARGUMENT`. Replies `SUCCESS` with the
+/// [`IdentityAnswer`] in its data words: one word, zero, when the process has
+/// no such record (a process not created from an app, or the interpreter of
+/// an entry that is not interpreted); otherwise the record
+/// ([`IdentityRecord`]). `INVALID_BADGE` when no live process has the badge.
+/// Specified in `services/procmgr/docs/ipc-interface.md` § Label 40:
+/// `QUERY_IDENTITY`.
+pub const QUERY_IDENTITY: u64 = 40;
+
+/// [`QUERY_IDENTITY`] selector: the app the process was created from.
+pub const IDENTITY_OF_APP: u64 = 0;
+
+/// [`QUERY_IDENTITY`] selector: the interpreter that runs the process's
+/// interpreted entry.
+pub const IDENTITY_OF_INTERPRETER: u64 = 1;
+
+/// [`QUERY_IDENTITY`] reply flag (bit 0): a record follows the flags word.
+pub const IDENTITY_RECORDED: u64 = 1;
+
+/// [`QUERY_IDENTITY`] reply flag (bit 1): the process's entry is
+/// interpreted, so [`IDENTITY_OF_INTERPRETER`] answers a record.
+pub const IDENTITY_INTERPRETED: u64 = 1 << 1;
+
+/// [`QUERY_IDENTITY`] reply flag (bit 2): the process runs a program of its
+/// creator's app ([`CREATE_APP_OWN_PROGRAM`]), and the record is its
+/// creator's, under whose view it runs.
+pub const IDENTITY_OWN_PROGRAM: u64 = 1 << 2;
+
+/// Every [`QUERY_IDENTITY`] reply flag.
+pub const IDENTITY_FLAGS: u64 = IDENTITY_RECORDED | IDENTITY_INTERPRETED | IDENTITY_OWN_PROGRAM;
+
+/// The most data words a [`QUERY_IDENTITY`] reply carries: the flags, the
+/// pin, the hash, and the identifier's and the entry's name blocks at their
+/// longest.
+pub const IDENTITY_REPLY_MAX_WORDS: usize = 1 + APP_TARGET_MAX_WORDS;
+
+const _: () = core::assert!(IDENTITY_REPLY_MAX_WORDS <= crate::MSG_DATA_WORDS_MAX);
+
+/// A record procmgr keeps of an app a process was created from; for the
+/// interpreter's, `entry` is the interpreter's entry and `flags` hold
+/// [`IDENTITY_RECORDED`] alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdentityRecord<'a>
+{
+    /// The reply's flags, [`IDENTITY_RECORDED`] among them.
+    pub flags: u64,
+    /// The pin of the root the app's seal chains to.
+    pub pin: [u8; 64],
+    /// The seal hash procmgr verified.
+    pub seal_hash: [u8; 64],
+    /// The app's identifier.
+    pub identifier: &'a [u8],
+    /// The entry's name.
+    pub entry: &'a [u8],
+}
+
+/// A [`QUERY_IDENTITY`] reply's data words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityAnswer<'a>
+{
+    /// The process has no such record: one word, zero.
+    Unrecorded,
+    /// The record: the flags word, then the pin, the hash and the two name
+    /// blocks laid out as an [`AppTarget::Entry`] block.
+    Recorded(IdentityRecord<'a>),
+}
+
+impl<'a> IdentityAnswer<'a>
+{
+    /// The answer the reply `reply` carries: `None` when it delivers no
+    /// flags word, its flags hold a bit outside [`IDENTITY_FLAGS`] or are
+    /// not zero without [`IDENTITY_RECORDED`], or a record's name blocks do
+    /// not decode as [`AppTarget::decode`] reads them.
+    #[must_use]
+    pub fn decode(reply: &'a crate::IpcMessage) -> Option<Self>
+    {
+        if reply.word_count() == 0
+        {
+            return None;
+        }
+        let flags = reply.word(0);
+        if flags & !IDENTITY_FLAGS != 0
+        {
+            return None;
+        }
+        if flags & IDENTITY_RECORDED == 0
+        {
+            return (flags == 0).then_some(Self::Unrecorded);
+        }
+        let (identifier, entry) = entry_names(reply, 1 + 2 * APP_DIGEST_WORDS)?;
+        Some(Self::Recorded(IdentityRecord {
+            flags,
+            pin: digest_at(reply, 1),
+            seal_hash: digest_at(reply, 1 + APP_DIGEST_WORDS),
+            identifier,
+            entry,
+        }))
+    }
+
+    /// Write the answer's data words to `out` and return how many there are.
+    /// `None` for a record whose flags lack [`IDENTITY_RECORDED`] or hold a
+    /// bit outside [`IDENTITY_FLAGS`], or whose names are empty or past their
+    /// longest.
+    #[must_use]
+    pub fn encode(&self, out: &mut [u64; IDENTITY_REPLY_MAX_WORDS]) -> Option<usize>
+    {
+        let record = match *self
+        {
+            Self::Unrecorded =>
+            {
+                *out.first_mut()? = 0;
+                return Some(1);
+            }
+            Self::Recorded(record) => record,
+        };
+        if record.flags & IDENTITY_RECORDED == 0 || record.flags & !IDENTITY_FLAGS != 0
+        {
+            return None;
+        }
+        let (flags, block) = out.split_first_mut()?;
+        *flags = record.flags;
+        let block: &mut [u64; APP_TARGET_MAX_WORDS] = block.try_into().ok()?;
+        let target = AppTarget::Entry {
+            pin: record.pin,
+            seal_hash: record.seal_hash,
+            identifier: record.identifier,
+            entry: record.entry,
+        };
+        target.encode(block).map(|count| count.saturating_add(1))
+    }
+}
+
+/// Write the name block of `name` at word `at` of `out`, as
+/// `crate::with_name_block` lays it out, and return the word after it.
+/// `None` when `name` is empty or longer than `max`, or `out` cannot hold the
+/// block.
+fn put_name_block(out: &mut [u64], at: usize, name: &[u8], max: usize) -> Option<usize>
+{
+    if name.is_empty() || name.len() > max
+    {
+        return None;
+    }
+    let words = name.len().div_ceil(8);
+    let (len, rest) = out.get_mut(at..)?.split_first_mut()?;
+    *len = name.len() as u64;
+    for (word, bytes) in rest.get_mut(..words)?.iter_mut().zip(name.chunks(8))
+    {
+        let mut chunk = [0u8; 8];
+        chunk.get_mut(..bytes.len())?.copy_from_slice(bytes);
+        *word = u64::from_le_bytes(chunk);
+    }
+    Some(at.saturating_add(1).saturating_add(words))
+}
+
+/// Write `digest` to the [`APP_DIGEST_WORDS`] words of `out` from word `at`,
+/// each word's bytes little-endian. `None` when `out` cannot hold them.
+fn put_digest(out: &mut [u64], at: usize, digest: &[u8; 64]) -> Option<()>
+{
+    let words = out.get_mut(at..at.checked_add(APP_DIGEST_WORDS)?)?;
+    for (word, chunk) in words.iter_mut().zip(digest.as_chunks::<8>().0)
+    {
+        *word = u64::from_le_bytes(*chunk);
+    }
+    Some(())
+}
+
 /// The 64 bytes of [`APP_DIGEST_WORDS`] data words of `req` from word
 /// `first`, each word's bytes little-endian; a word the request does not
 /// deliver reads as zero (`crate::IpcMessage::word`).
@@ -1512,23 +1936,56 @@ pub enum AppOp
 {
     /// [`READ_APP_FILE`].
     ReadFile,
+    /// [`CREATE_FROM_APP`].
+    Create,
+    /// [`QUERY_IDENTITY`], on the sender's own cap or on a process handle.
+    QueryIdentity,
 }
 
-/// The gate rows of procmgr's app labels: each on a client badge, kind 0,
-/// with any rights, since a process's own procmgr cap may carry
-/// [`DEATH_EQ_AUTHORITY`] or [`DEBUG_AUTHORITY`]. A row's counts are `u8`s,
-/// so the word counts are written as numbers, which the assert after
-/// [`APP_LABELS`] holds to [`READ_APP_FILE_MIN_WORDS`] and
-/// [`READ_APP_FILE_MAX_WORDS`].
-const APP_ROWS: [crate::gate::Row<AppOp>; 1] = [crate::gate::Row {
-    op: AppOp::ReadFile,
-    opcode: READ_APP_FILE,
-    mask: crate::gate::WHOLE_LABEL,
-    kind: Kind::CLIENT,
-    rights: crate::gate::Need::Nothing,
-    words: crate::gate::Count::between(18, 49),
-    caps: crate::gate::Count::exactly(1),
-}];
+/// The gate rows of procmgr's app labels. [`READ_APP_FILE`] and
+/// [`CREATE_FROM_APP`] are served on a client badge, kind 0, with any rights,
+/// since a process's own procmgr cap may carry [`DEATH_EQ_AUTHORITY`] or
+/// [`DEBUG_AUTHORITY`]; [`QUERY_IDENTITY`] on a client badge and on a process
+/// handle. A row's counts are `u8`s, so the word counts are written as
+/// numbers, which the assert after [`APP_LABELS`] holds to the constants.
+const APP_ROWS: [crate::gate::Row<AppOp>; 4] = [
+    crate::gate::Row {
+        op: AppOp::ReadFile,
+        opcode: READ_APP_FILE,
+        mask: crate::gate::WHOLE_LABEL,
+        kind: Kind::CLIENT,
+        rights: crate::gate::Need::Nothing,
+        words: crate::gate::Count::between(18, 49),
+        caps: crate::gate::Count::exactly(1),
+    },
+    crate::gate::Row {
+        op: AppOp::Create,
+        opcode: CREATE_FROM_APP,
+        mask: CREATE_APP_OPCODE_MASK,
+        kind: Kind::CLIENT,
+        rights: crate::gate::Need::Nothing,
+        words: crate::gate::Count::between(2, 63),
+        caps: crate::gate::Count::between(1, 4),
+    },
+    crate::gate::Row {
+        op: AppOp::QueryIdentity,
+        opcode: QUERY_IDENTITY,
+        mask: crate::gate::WHOLE_LABEL,
+        kind: Kind::CLIENT,
+        rights: crate::gate::Need::Nothing,
+        words: crate::gate::Count::exactly(1),
+        caps: crate::gate::Count::exactly(0),
+    },
+    crate::gate::Row {
+        op: AppOp::QueryIdentity,
+        opcode: QUERY_IDENTITY,
+        mask: crate::gate::WHOLE_LABEL,
+        kind: PROCESS_HANDLE,
+        rights: crate::gate::Need::Nothing,
+        words: crate::gate::Count::exactly(1),
+        caps: crate::gate::Count::exactly(0),
+    },
+];
 
 /// The table procmgr checks each request of an app label against
 /// ([`APP_LABELS`]) before its handler runs. procmgr's other labels are
@@ -1537,12 +1994,15 @@ pub const APP_TABLE: crate::gate::Table<AppOp, crate::gate::BadgeLayout> =
     crate::gate::Table::new(&APP_ROWS);
 
 /// procmgr's app labels, which [`APP_TABLE`] serves.
-pub const APP_LABELS: [u64; 1] = [READ_APP_FILE];
+pub const APP_LABELS: [u64; 3] = [READ_APP_FILE, CREATE_FROM_APP, QUERY_IDENTITY];
 
 const _: () = core::assert!(
     APP_TABLE.serves_labels(&APP_LABELS)
         && READ_APP_FILE_MIN_WORDS == 18
         && READ_APP_FILE_MAX_WORDS == 49
+        && CREATE_FROM_APP_MIN_WORDS == 2
+        && CREATE_FROM_APP_MAX_WORDS == 63
+        && crate::MSG_CAP_SLOTS_MAX == 4
 );
 
 /// Right of a client badge on procmgr's main endpoint, right 1 of kind 0,
@@ -1603,8 +2063,9 @@ pub const INIT_REAP_CORRELATOR: u64 = u64::MAX;
 #[cfg(kani)]
 mod proofs
 {
-    //! The contract of procmgr's create and `READ_VERIFIED` names and its list
-    //! entries (`crate::property`) on every input up to the bounds below.
+    //! The contract of procmgr's create and `READ_VERIFIED` names, its list
+    //! entries, and its app requests and replies (`crate::property`) on every
+    //! input up to the bounds below.
 
     use super::LIST_CHILDREN_WORDS_PER_ENTRY;
     use crate::property;
@@ -1719,6 +2180,34 @@ mod proofs
     {
         property::read_app_file_request_holds(&property::any_message::<18>());
     }
+    /// Every request of up to 20 data words has its `CREATE_FROM_APP` app
+    /// block decoded exactly and read back as it was built: 20 words reach,
+    /// for a label with neither the argv/env header nor the memory max, the
+    /// pin, the hash and one-word identifier and entry names, and every
+    /// refusal of either block, and a program path of up to 144 bytes; a
+    /// label that flags either field moves the block by its words. The
+    /// decoder reads the pin and the hash by their places alone, and the
+    /// blocks as `name_block` does, whose own proof covers longer blocks. The
+    /// longest loop is the harness's fill of the 20 words, so an unwind bound
+    /// of 21 covers it.
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn every_create_from_app_request_is_decoded_in_place()
+    {
+        property::create_from_app_request_holds(&property::any_message::<20>());
+    }
+
+    /// Every reply of up to 20 data words is decoded as a `QUERY_IDENTITY`
+    /// answer exactly and read back as it was built: 20 words reach the flags,
+    /// the pin, the hash and one-word names, every refusal of the flags and
+    /// of either name block. Bounds as for
+    /// [`every_create_from_app_request_is_decoded_in_place`].
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn every_identity_answer_is_decoded_exactly()
+    {
+        property::identity_answer_holds(&property::any_message::<20>());
+    }
 }
 
 #[cfg(test)]
@@ -1804,6 +2293,129 @@ mod tests
             .bytes(READ_APP_FILE_PATH_WORD + 1, &long)
             .build();
         assert_eq!(ReadAppFileRequest::decode(&over), None);
+    }
+
+    // Defect caught: procmgr and a launcher disagreeing on where the app block
+    // starts after the argv/env header and the memory max, on the place or
+    // byte order of the pin, the hash or either name, or on which form a label
+    // selects; or a name past the seal format's longest decoded as one
+    // procmgr could check.
+    #[test]
+    fn a_create_from_app_block_round_trips_after_every_optional_field()
+    {
+        use procmgr_labels::{
+            APP_TARGET_MAX_WORDS, AppTarget, CREATE_APP_ENTRY_MAX, CREATE_APP_IDENTIFIER_MAX,
+            CREATE_APP_OWN_PROGRAM, CREATE_APP_PATH_MAX, CREATE_ARGV_ENV, CREATE_FROM_APP,
+            CREATE_FROM_APP_MAX_WORDS, CREATE_MEMORY_MAX, create_app_word,
+        };
+        let identifier = [b'i'; CREATE_APP_IDENTIFIER_MAX];
+        let entry = [b'e'; CREATE_APP_ENTRY_MAX + 1];
+        let target = AppTarget::Entry {
+            pin: core::array::from_fn(|i| u8::try_from(i).unwrap()),
+            seal_hash: core::array::from_fn(|i| u8::try_from(255 - i).unwrap()),
+            identifier: &identifier,
+            entry: &entry[..CREATE_APP_ENTRY_MAX],
+        };
+        let path = [b'p'; CREATE_APP_PATH_MAX + 1];
+        let own = AppTarget::OwnProgram {
+            path: &path[..CREATE_APP_PATH_MAX],
+        };
+        for flags in [
+            0,
+            CREATE_ARGV_ENV,
+            CREATE_MEMORY_MAX,
+            CREATE_ARGV_ENV | CREATE_MEMORY_MAX,
+        ]
+        {
+            for (target, form) in [(target, 0), (own, CREATE_APP_OWN_PROGRAM)]
+            {
+                let label = CREATE_FROM_APP | flags | form;
+                let at = create_app_word(label);
+                let builder = IpcMessage::builder(label).word(0, 9);
+                let msg = procmgr_labels::with_app_target(builder, label, &target)
+                    .unwrap()
+                    .build();
+                let other = label ^ CREATE_APP_OWN_PROGRAM;
+                assert!(
+                    procmgr_labels::with_app_target(IpcMessage::builder(other), other, &target)
+                        .is_none()
+                );
+                assert!(msg.word_count() <= CREATE_FROM_APP_MAX_WORDS);
+                assert_eq!(AppTarget::decode(&msg), Some(target), "flags {flags:#x}");
+                if form == 0
+                {
+                    assert_eq!(msg.word(at), u64::from_le_bytes([0, 1, 2, 3, 4, 5, 6, 7]));
+                }
+            }
+        }
+        assert_eq!(create_app_word(CREATE_FROM_APP), 0);
+        assert_eq!(
+            create_app_word(CREATE_FROM_APP | CREATE_ARGV_ENV | CREATE_MEMORY_MAX),
+            5
+        );
+        let mut block = [0u64; APP_TARGET_MAX_WORDS];
+        let long_entry = AppTarget::Entry {
+            pin: [0; 64],
+            seal_hash: [0; 64],
+            identifier: &identifier,
+            entry: &entry,
+        };
+        assert!(long_entry.encode(&mut block).is_none());
+        assert!(
+            AppTarget::OwnProgram { path: &path }
+                .encode(&mut block)
+                .is_none()
+        );
+        assert!(
+            AppTarget::OwnProgram { path: b"" }
+                .encode(&mut block)
+                .is_none()
+        );
+        // An entry block cut short of its entry's name is refused.
+        let count = target.encode(&mut block).unwrap();
+        let cut = IpcMessage::builder(CREATE_FROM_APP)
+            .words(0, &block[..count - 1])
+            .build();
+        assert_eq!(AppTarget::decode(&cut), None);
+    }
+
+    // Defect caught: a launcher and procmgr disagreeing on the identity
+    // reply's layout, so a view is composed under another app's identity; or a
+    // reply with an unknown flag, or flags without a record, read as one.
+    #[test]
+    fn an_identity_answer_round_trips_and_refuses_unknown_flags()
+    {
+        use procmgr_labels::{
+            IDENTITY_INTERPRETED, IDENTITY_RECORDED, IDENTITY_REPLY_MAX_WORDS, IdentityAnswer,
+            IdentityRecord,
+        };
+        let record = IdentityRecord {
+            flags: IDENTITY_RECORDED | IDENTITY_INTERPRETED,
+            pin: [3; 64],
+            seal_hash: [4; 64],
+            identifier: b"test.seraph.script",
+            entry: b"run",
+        };
+        let mut words = [0u64; IDENTITY_REPLY_MAX_WORDS];
+        for answer in [IdentityAnswer::Unrecorded, IdentityAnswer::Recorded(record)]
+        {
+            let count = answer.encode(&mut words).unwrap();
+            let msg = IpcMessage::builder(0).words(0, &words[..count]).build();
+            assert_eq!(IdentityAnswer::decode(&msg), Some(answer));
+        }
+        let refused = |flags: u64| IpcMessage::builder(0).word(0, flags).build();
+        assert_eq!(IdentityAnswer::decode(&refused(1 << 3)), None);
+        assert_eq!(IdentityAnswer::decode(&refused(IDENTITY_INTERPRETED)), None);
+        assert_eq!(IdentityAnswer::decode(&refused(IDENTITY_RECORDED)), None);
+        assert_eq!(
+            IdentityAnswer::decode(&IpcMessage::builder(0).build()),
+            None
+        );
+        let unflagged = IdentityAnswer::Recorded(IdentityRecord {
+            flags: IDENTITY_INTERPRETED,
+            ..record
+        });
+        assert!(unflagged.encode(&mut words).is_none());
     }
 
     // Defect caught: a request of no bytes, or with no name, decoded as one

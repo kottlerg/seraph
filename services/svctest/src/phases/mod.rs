@@ -128,6 +128,7 @@ pub(crate) fn concurrent(name: &str) -> bool
 pub(crate) const PROGRAM_MODES_PATH: &str = "/system/tests/fixtures/programs/program-modes";
 
 pub mod acpi;
+pub mod app_create;
 pub mod app_read;
 pub mod blk_regions;
 pub mod budget;
@@ -315,6 +316,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(blk_regions::phases());
     out.extend_from_slice(verified_read::phases());
     out.extend_from_slice(app_read::phases());
+    out.extend_from_slice(app_create::phases());
     out.extend_from_slice(namespace::late());
     out.extend_from_slice(procmgr::command_phases());
     out.extend_from_slice(process_tree::phases());

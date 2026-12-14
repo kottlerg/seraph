@@ -37,7 +37,7 @@ use objsig::app::{Digest, Listing, Seal, store};
 use objsig::enrol::Pin;
 use process_table::app_read::{
     APP_REQUEST_DEADLINE_MS, Deadline, SEAL_OBJECT_MAX, is_line_file, is_seal_body,
-    line_is_readable, listing_name, lookup_refusal, reads_apps, seal_identifiers,
+    line_is_readable, listing_name, lookup_refusal, reads_apps, seal_hash_of, seal_identifiers,
     walk_step_refusal,
 };
 use process_table::client_waits::{ClientWaits, Waiter};
@@ -105,11 +105,13 @@ impl Drop for ClientWait<'_>
 }
 
 /// The file a line of a seal names: its length and SHA-512, copied out of
-/// the root or the sub-listing that holds the line.
-struct FileLine
+/// the root or the sub-listing that holds the line, and whether it is a
+/// program, as an entry's executable must be.
+pub struct FileLine
 {
-    length: u64,
-    digest: Digest,
+    pub length: u64,
+    pub digest: Digest,
+    pub program: bool,
 }
 
 /// Handle `READ_APP_FILE` (wire layout: [`procmgr_labels::READ_APP_FILE`]),
@@ -184,14 +186,14 @@ pub fn handle_read_app_file(
 
 /// One app read: the app's directory, the account its copies are granted
 /// on, and the deadline of every call it makes.
-struct AppRead<'c>
+pub struct AppRead<'c>
 {
-    ctx: &'c ProcmgrCtx,
+    pub ctx: &'c ProcmgrCtx,
     /// The app's directory, the sender's cap, which the read keeps.
-    directory: u64,
-    account: image::Account,
-    ipc_buf: *mut u64,
-    deadline: Deadline,
+    pub directory: u64,
+    pub account: image::Account,
+    pub ipc_buf: *mut u64,
+    pub deadline: Deadline,
 }
 
 impl AppRead<'_>
@@ -228,28 +230,15 @@ impl AppRead<'_>
 
     /// The verified root of the seal (`pin`, `seal_hash`) names: the seal
     /// cache's copy, or the directory's `seal` read, checked against the
-    /// hash, verified, and kept in the cache.
+    /// hash, verified under each identifier its records name, and kept in
+    /// the cache.
     fn seal_root(&self, pin: &Pin, seal_hash: &Digest) -> Result<Vec<u8>, u64>
     {
-        let cached = {
-            let mut cache = self
-                .ctx
-                .seal_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            cache.get(seal_hash, pin).map(owned).transpose()?
-        };
-        if let Some(root) = cached
+        if let Some(root) = self.cached(pin, seal_hash, None)?
         {
             return Ok(root);
         }
-        let (node, size) = self.lookup(store::SEAL.as_bytes())?;
-        if size == 0 || size > SEAL_OBJECT_MAX
-        {
-            let _ = syscall::cap_delete(node);
-            return Err(procmgr_errors::SIGNATURE_REFUSED);
-        }
-        let buffer = self.read_node(node, size, image::Shape::BestEffort)?;
+        let buffer = self.read_seal()?;
         let object = buffer.bytes();
         let signed = objsig::split(object).map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?;
         // The hash is checked before a record is: it reads no byte as a seal.
@@ -261,12 +250,143 @@ impl AppRead<'_>
             .iter()
             .find_map(|identifier| self.verify(object, pin, identifier))
             .ok_or(procmgr_errors::SIGNATURE_REFUSED)?;
+        self.keep(pin, seal_hash, root)
+    }
+
+    /// The verified root of the seal of `identifier` that (`pin`,
+    /// `seal_hash`) names: the seal cache's copy when its root names
+    /// `identifier`, or the directory's `seal` read, checked against the
+    /// hash, verified under `identifier` alone, and kept in the cache.
+    ///
+    /// # Errors
+    ///
+    /// `SEAL_MISMATCH` when the seal's body is not the hash's;
+    /// `SIGNATURE_REFUSED` when it does not verify under `identifier` and
+    /// `pin`, or the cached root names another identifier; the read's codes.
+    pub fn named_seal(
+        &self,
+        pin: &Pin,
+        seal_hash: &Digest,
+        identifier: &[u8],
+    ) -> Result<Vec<u8>, u64>
+    {
+        if let Some(root) = self.cached(pin, seal_hash, Some(identifier))?
+        {
+            return Ok(root);
+        }
+        let buffer = self.read_seal()?;
+        let object = buffer.bytes();
+        let signed = objsig::split(object).map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?;
+        if !is_seal_body(signed.body(), seal_hash)
+        {
+            return Err(procmgr_errors::SEAL_MISMATCH);
+        }
+        let root = self
+            .verify(object, pin, identifier)
+            .ok_or(procmgr_errors::SIGNATURE_REFUSED)?;
+        self.keep(pin, seal_hash, root)
+    }
+
+    /// The verified root of the directory's seal of `identifier` under the
+    /// root `pin` names, and its seal hash, which the caller does not know
+    /// beforehand: the seal is read, its hash taken, and the root is the seal
+    /// cache's copy under that hash when it names `identifier`, or the seal
+    /// verified under `identifier` alone and kept in the cache.
+    ///
+    /// # Errors
+    ///
+    /// `SIGNATURE_REFUSED` when the seal does not verify under
+    /// `identifier` and `pin`; the read's codes.
+    pub fn found_seal(&self, pin: &Pin, identifier: &[u8]) -> Result<(Vec<u8>, Digest), u64>
+    {
+        let buffer = self.read_seal()?;
+        let object = buffer.bytes();
+        let signed = objsig::split(object).map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?;
+        let seal_hash = seal_hash_of(signed.body());
+        if let Some(root) = self.cached(pin, &seal_hash, Some(identifier))?
+        {
+            return Ok((root, seal_hash));
+        }
+        let root = self
+            .verify(object, pin, identifier)
+            .ok_or(procmgr_errors::SIGNATURE_REFUSED)?;
+        Ok((self.keep(pin, &seal_hash, root)?, seal_hash))
+    }
+
+    /// A copy of the root the seal cache holds under (`seal_hash`, `pin`),
+    /// or `None` when it holds none. With `identifier`, a cached root that
+    /// names another identifier is refused: it verified under that one.
+    ///
+    /// # Errors
+    ///
+    /// `OUT_OF_MEMORY` when the heap cannot hold the copy;
+    /// `SIGNATURE_REFUSED` for a cached root of another identifier.
+    fn cached(
+        &self,
+        pin: &Pin,
+        seal_hash: &Digest,
+        identifier: Option<&[u8]>,
+    ) -> Result<Option<Vec<u8>>, u64>
+    {
+        let root = {
+            let mut cache = self
+                .ctx
+                .seal_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cache.get(seal_hash, pin).map(owned).transpose()?
+        };
+        match (root, identifier)
+        {
+            (Some(root), Some(identifier)) =>
+            {
+                // The root verified when it was cached.
+                let names = Seal::parse(&root).is_ok_and(|seal| seal.identifier == identifier);
+                if names
+                {
+                    Ok(Some(root))
+                }
+                else
+                {
+                    Err(procmgr_errors::SIGNATURE_REFUSED)
+                }
+            }
+            (root, _) => Ok(root),
+        }
+    }
+
+    /// Keep the verified `root` in the seal cache under (`seal_hash`,
+    /// `pin`), and return a copy of it.
+    ///
+    /// # Errors
+    ///
+    /// `OUT_OF_MEMORY` when the heap cannot hold the copy.
+    fn keep(&self, pin: &Pin, seal_hash: &Digest, root: &[u8]) -> Result<Vec<u8>, u64>
+    {
         self.ctx
             .seal_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(seal_hash, pin, root);
         owned(root)
+    }
+
+    /// Read the directory's `seal` once, bounded by
+    /// `SEAL_OBJECT_MAX`.
+    ///
+    /// # Errors
+    ///
+    /// `SIGNATURE_REFUSED` for a seal of no bytes or past the bound; the
+    /// lookup's and the read's codes.
+    fn read_seal(&self) -> Result<image::ImageBuffer, u64>
+    {
+        let (node, size) = self.lookup(store::SEAL.as_bytes())?;
+        if size == 0 || size > SEAL_OBJECT_MAX
+        {
+            let _ = syscall::cap_delete(node);
+            return Err(procmgr_errors::SIGNATURE_REFUSED);
+        }
+        self.read_node(node, size, image::Shape::BestEffort)
     }
 
     /// The root of the seal `object` when it verifies in the app role
@@ -311,7 +431,7 @@ impl AppRead<'_>
     /// The line of `seal` for `path`: in its root, or in the sub-listing
     /// whose range holds it, read from the directory and checked against
     /// the root's reference.
-    fn line(&self, seal: &Seal<'_>, path: &[u8]) -> Result<FileLine, u64>
+    pub fn line(&self, seal: &Seal<'_>, path: &[u8]) -> Result<FileLine, u64>
     {
         let (index, reference) = match seal.locate(path)
         {
@@ -340,7 +460,7 @@ impl AppRead<'_>
     ///
     /// `FILE_MISMATCH` when the directory holds no file at `path` or its
     /// size is not `length`; else [`Self::lookup`]'s or [`Self::read_node`]'s.
-    fn read_named(
+    pub fn read_named(
         &self,
         path: &[u8],
         length: u64,
@@ -437,6 +557,7 @@ fn file_line(line: objsig::app::Line<'_>) -> FileLine
     FileLine {
         length: line.length,
         digest: *line.digest,
+        program: line.executable().is_ok(),
     }
 }
 

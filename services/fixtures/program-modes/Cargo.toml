@@ -13,6 +13,8 @@ test = false
 # The form of a size in a log line.
 byte-size = { workspace = true }
 ipc = { path = "../../../shared/ipc" }
+# The rights an app's directory is looked up with (the `app` mode).
+namespace-protocol = { path = "../../../shared/namespace-protocol" }
 process-abi = { workspace = true }
 process-layout = { workspace = true }
 syscall = { path = "../../../shared/syscall" }

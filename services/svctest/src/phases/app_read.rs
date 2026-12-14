@@ -33,7 +33,7 @@ use crate::runner::Phase;
 
 /// The rights the phase asks for on an app's directory: procmgr looks its
 /// files up and reads them (docs/namespace-model.md § Rights composition).
-const DIRECTORY_RIGHTS: u64 =
+pub(crate) const DIRECTORY_RIGHTS: u64 =
     (namespace_protocol::rights::LOOKUP | namespace_protocol::rights::READ) as u64;
 
 /// A seal path no fixture's seal lists.
@@ -64,14 +64,14 @@ pub fn phases() -> &'static [Phase]
 
 /// The row of an app in the fixtures set, copied out.
 #[derive(Clone, Copy)]
-struct App
+pub(crate) struct App
 {
-    pin: Pin,
-    seal_hash: Digest,
+    pub(crate) pin: Pin,
+    pub(crate) seal_hash: Digest,
 }
 
 /// The fixtures set's body, verified in the configuration role.
-fn fixtures_set() -> std::os::seraph::VerifiedData
+pub(crate) fn fixtures_set() -> std::os::seraph::VerifiedData
 {
     let path = TestSet::Fixtures.set_path();
     let (cap, size) = namespace_lookup_file(root_dir_cap(), path)
@@ -82,7 +82,7 @@ fn fixtures_set() -> std::os::seraph::VerifiedData
 
 /// The row of `identifier` in `set`, read from the root or from the
 /// sub-listing that holds it; `None` when the set has none.
-fn row(set: &Set<'_>, identifier: &str) -> Option<App>
+pub(crate) fn row(set: &Set<'_>, identifier: &str) -> Option<App>
 {
     let copy = |row: Row<'_>| App {
         pin: *row.pin,
@@ -105,7 +105,7 @@ fn row(set: &Set<'_>, identifier: &str) -> Option<App>
 }
 
 /// The install path of the store directory `app`'s seal hash names.
-fn directory_path(app: &App) -> String
+pub(crate) fn directory_path(app: &App) -> String
 {
     let name = store::directory_name(&app.seal_hash);
     let name = core::str::from_utf8(&name).expect("app read: a directory name is hex");
@@ -188,7 +188,12 @@ fn read_app_file(app: &App, directory: &str, path: &str) -> Result<AppFile, u64>
         .cap(cap)
         .build();
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call(startup_info().procmgr_endpoint, &msg, current_ipc_buf()) }
+    let reply = unsafe { ipc::ipc_call(startup_info().procmgr_endpoint, &msg, current_ipc_buf()) };
+    // The directory cap is gone whatever the outcome: one the call moved has
+    // a stale handle, whose delete fails, and one a failed call or a refused
+    // transfer left here is freed (docs/ipc-design.md § Message Format).
+    let _ = syscall::cap_delete(cap);
+    let reply = reply
         .unwrap_or_else(|e| panic!("app read: READ_APP_FILE of {path}: ipc_call failed ({e})"));
     let caps = reply.caps();
     if reply.label != procmgr_errors::SUCCESS

@@ -403,8 +403,8 @@ CSpace slot conventions"). These are slot indices, not VAs.
 After bootstrap, every process is created by procmgr. The flow:
 
 1. **Caller IPC.** A service (init, svcmgr, devmgr, vfsd) sends
-   `CREATE_PROCESS` (or `CREATE_FROM_FILE`) to procmgr; a process of a session
-   sends `CREATE_FROM_APP` (§ Creation from an App; design intent).
+   `CREATE_PROCESS` (or `CREATE_FROM_FILE`) to procmgr; a process that starts an app's entry
+   sends `CREATE_FROM_APP` (§ Creation from an App).
 2. **Procmgr → memmgr.** Procmgr calls `memmgr.REGISTER_PROCESS` and
    receives a badged SEND cap identifying the new process; every later
    allocation for the child uses it.
@@ -453,8 +453,8 @@ After bootstrap, every process is created by procmgr. The flow:
    ([memmgr memory-pool.md](../services/memmgr/docs/memory-pool.md#memory-objects) § Memory
    objects).
 8. **Procmgr replies to caller.** `CREATE_PROCESS` returns the badged
-   process handle and a thread cap to the original caller; `CREATE_FROM_APP`
-   returns a launcher handle alone (§ Jobs and Job Control; design intent).
+   process handle and a thread cap to the original caller, as `CREATE_FROM_FILE` and, until
+   the launcher handle replaces its reply, `CREATE_FROM_APP` do (§ Creation from an App).
 9. **Caller sends `START_PROCESS`.** Procmgr runs `thread_configure` +
    `thread_start`; the child's std `_start` registers its IPC buffer,
    bootstraps the heap by calling `REQUEST_MEMORY_CAPS` on its own
@@ -484,10 +484,12 @@ releases every registered thread at the process's teardown
 
 ## Creation from an App
 
-Implementation status: design intent; not yet implemented. `CREATE_FROM_APP` is built by
-[#2131](https://github.com/kottlerg/seraph/issues/2131), its launcher-handle reply by
-[#2132](https://github.com/kottlerg/seraph/issues/2132), and the view committed before the start by
-[#2133](https://github.com/kottlerg/seraph/issues/2133); `CREATE_UNSEALED` by
+Implementation status: `CREATE_FROM_APP`, the identity it records and `QUERY_IDENTITY` are
+implemented ([procmgr IPC interface](../services/procmgr/docs/ipc-interface.md) § Label 39:
+`CREATE_FROM_APP`, § Label 40: `QUERY_IDENTITY`). Design intent, not yet implemented: the
+launcher-handle reply, by [#2132](https://github.com/kottlerg/seraph/issues/2132); the view
+committed before the start and the session-creator's start of a hidden entry, by
+[#2133](https://github.com/kottlerg/seraph/issues/2133); `CREATE_UNSEALED`, by
 [#2158](https://github.com/kottlerg/seraph/issues/2158).
 
 Every process of a session is created from an app's entry
@@ -501,13 +503,17 @@ another root, or whose chain's prefixes exclude the identifier or a group, is pa
 the seal names, and loads it as steps 2 to 7 of § Steady-State Process Creation do. It records on
 the process its identity (root pin, identifier), its entry and its seal hash; an interpreted entry
 runs its interpreter's executable, recorded as the script's app's identity via the interpreter.
-procmgr refuses a hidden entry unless the creator's recorded identity is the app's own, or the
-creator holds the session-creator capability (§ Tree Attributes) and is starting a server profile's
-leader. procmgr holds no set and decodes no manifest.
+procmgr refuses a hidden entry unless the creator's recorded identity is the app's own, or, by
+design intent, the creator holds the session-creator capability (§ Tree Attributes) and is starting
+a server profile's leader. A process of an app's own identity may also start any program-role file
+of its own seal, the child recorded under that identity. Any process may read its own identity, and
+a creator its child's, through `QUERY_IDENTITY`. procmgr holds no set and decodes no manifest.
 
-The reply is a launcher handle alone (§ Jobs and Job Control): no process handle and no capability
-of the child's threads reaches the creator. procmgr refuses `START` of the child until the session's
-view service has committed its view ([namespace-model.md](namespace-model.md) § Views). Code no key
+The reply is today the process handle and the child's `Thread` cap, as `CREATE_FROM_FILE`'s. By
+design intent it is a launcher handle alone (§ Jobs and Job Control): no process handle and no
+capability of the child's threads reaches the creator, and procmgr refuses `START` of the child
+until the session's view service has committed its view
+([namespace-model.md](namespace-model.md) § Views). Code no key
 signed is created only as an agent of its creator's identity, through `CREATE_UNSEALED`
 ([application-model.md](application-model.md) § Unsealed agents).
 
@@ -779,9 +785,9 @@ Death](supervision.md#core-set-and-system-death)).
 ## Out of Scope
 
 Seraph has no `fork()`. A process is always created from an image by `CREATE_PROCESS`,
-`CREATE_FROM_FILE` or `CREATE_FROM_APP` (§ Creation from an App; design intent), with the
-capabilities its creator, or for a process created from an app the session's view service, gives
-it and none inherited. A restore of a
+`CREATE_FROM_FILE` or `CREATE_FROM_APP` (§ Creation from an App), with the
+capabilities its creator, or by design intent for a process created from an app the session's view
+service, gives it and none inherited. A restore of a
 process that quiesced for a checkpoint is such a creation too, from the same signed image, whose
 memory takes the snapshot's bytes and whose capabilities are the new process's alone
 ([Checkpoint and Restore](checkpoint-restore.md)). The kernel implements no copy-on-write. memmgr,

@@ -101,19 +101,29 @@ pub const NOT_RESTORABLE: u64 = 23;
 /// `process_abi::RELEASE` (docs/ipc-design.md § Interface Versions).
 /// Nothing was created.
 pub const RELEASE_NOT_SERVED: u64 = 24;
-/// `procmgr_labels::READ_APP_FILE` (and a create from an app) refused: the
-/// seal under the app's directory verifies, but the SHA-512 of its body is
-/// not the seal hash the request gives, so the directory holds another
-/// version of the app than the one the caller named. Nothing was read.
+/// `procmgr_labels::READ_APP_FILE` or `procmgr_labels::CREATE_FROM_APP`
+/// refused: the seal under the app's directory is not the one the seal hash
+/// the request gives names, so the directory holds another version of the
+/// app than the one the caller named. Nothing was read or created.
 pub const SEAL_MISMATCH: u64 = 25;
-/// `procmgr_labels::READ_APP_FILE` (and a create from an app) refused: a
-/// file the verified seal names is missing from the app's directory, or
+/// `procmgr_labels::READ_APP_FILE` or `procmgr_labels::CREATE_FROM_APP`
+/// refused: a file the verified seal names is missing from the app's directory, or
 /// differs from its line in length or SHA-512, or a sub-listing the seal's
 /// root references differs from its reference (docs/signing.md § Seals and
-/// Sets). Nothing was read.
+/// Sets). Nothing was read or created.
 pub const FILE_MISMATCH: u64 = 26;
-/// `procmgr_labels::READ_APP_FILE` (and a create from an app) refused: the
-/// verified seal lists no line of the path the request names.
+/// `procmgr_labels::READ_APP_FILE` or `procmgr_labels::CREATE_FROM_APP`
+/// refused: the verified seal lists no line of the path the request names,
+/// or no entry of the entry name it names, or the program path of a
+/// `procmgr_labels::CREATE_APP_OWN_PROGRAM` request is no program line of
+/// the seal.
 pub const NOT_IN_SEAL: u64 = 27;
+/// `procmgr_labels::CREATE_FROM_APP` refused: the request's
+/// `procmgr_labels::CREATE_APP_INTERPRETER` flag disagrees with the entry;
+/// or the interpreter's seal does not verify in the app role under the root
+/// pin and identifier the interpreted entry names, or its entry of the name
+/// the entry gives is missing or not marked `interpreter` (docs/signing.md
+/// § Seals and Sets). Nothing was created.
+pub const INTERPRETER_REFUSED: u64 = 28;
 /// Unknown opcode on procmgr endpoint.
 pub const UNKNOWN_OPCODE: u64 = 0xFFFF;

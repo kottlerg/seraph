@@ -176,6 +176,13 @@ pub fn is_seal_body(body: &[u8], seal_hash: &Digest) -> bool
     crypto::sha512(body) == *seal_hash
 }
 
+/// The seal hash of a seal whose body is `body`: its SHA-512.
+#[must_use]
+pub fn seal_hash_of(body: &[u8]) -> Digest
+{
+    crypto::sha512(body)
+}
+
 /// Whether `bytes` is the file a seal's line names by its `length` and
 /// SHA-512 `digest` (`objsig::app::Line`). A data file over one block is
 /// checked the same way, whole: procmgr reads such a file whole, so its hash

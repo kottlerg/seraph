@@ -31,6 +31,14 @@
 //! lists, each of which must be refused exactly as listed. A pack holding a
 //! binary that does not fails, naming every such file and its judgement.
 //!
+//! It then checks the app stores and sets on the root partition
+//! (`crate::apps::check`): the image set and store in every image that holds
+//! the services layer, and each test set the image's kind holds, every app
+//! directory a row names agreeing with its seal file by file, apart from the
+//! refusal fixtures `svctest_fixtures::apps::APP_FIXTURES` lists, each of
+//! which must be broken exactly as listed. A pack holding an app that does not
+//! fails, naming every fault.
+//!
 //! It then checks that every object on the ESP equals the installed file it
 //! copies, as composition checks the ESP it writes (`crate::esp::check`): the
 //! installed files and the bundle lists are those on the root partition, under
@@ -42,7 +50,7 @@
 //! `crate::disk::create_disk_image_substituting`) skips the ESP check, since
 //! its ESP is by design no copy of its installed files.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -57,8 +65,8 @@ use crate::bundle::{self, Harness};
 use crate::error::{Context, Result, bail, ensure};
 use crate::fat_read::{self, Node};
 use crate::layers::{self, Image, Layer, Role};
-use crate::release_note;
 use crate::util::{require_tool, step};
+use crate::{apps, release_note};
 use crate::{disk, esp, gpt};
 
 /// What the check of a pack's images reads besides the FAT volumes.
@@ -109,6 +117,8 @@ pub fn check(
         .with_context(|| format!("the images of {} (a {})", main.display(), image.label()))?;
     check_releases(&volumes)
         .with_context(|| format!("the images of {} (a {})", main.display(), image.label()))?;
+    check_apps(&volumes, image)
+        .with_context(|| format!("the images of {} (a {})", main.display(), image.label()))?;
     match esp
     {
         EspCheck::Copies =>
@@ -117,16 +127,16 @@ pub fn check(
                 .with_context(|| format!("the ESP of {}", main.display()))?;
             step(&format!(
                 "Image check: fsck.fat passed {checked} FAT volumes; the partitions hold only what \
-                 their kind holds ({}), each binary declaring its release; every object on the ESP \
-                 of {} is its installed file",
+                 their kind holds ({}), each binary declaring its release and each app agreeing \
+                 with its seal; every object on the ESP of {} is its installed file",
                 image.label(),
                 main.display()
             ));
         }
         EspCheck::Skipped => step(&format!(
             "Image check: fsck.fat passed {checked} FAT volumes; the partitions hold only what \
-             their kind holds ({}), each binary declaring its release; the ESP holds substitutes, \
-             so it is not checked against the installed files",
+             their kind holds ({}), each binary declaring its release and each app agreeing with \
+             its seal; the ESP holds substitutes, so it is not checked against the installed files",
             image.label()
         )),
     }
@@ -141,6 +151,8 @@ struct Volumes
     arch: Arch,
     esp: BTreeMap<String, Vec<u8>>,
     root: BTreeMap<String, Vec<u8>>,
+    /// The directories of the root partition, by the same paths.
+    root_dirs: BTreeSet<String>,
     data: BTreeMap<String, Vec<u8>>,
 }
 
@@ -157,7 +169,7 @@ impl Volumes
         let (esp, ()) = read_partition(main, "ESP", |guid| {
             (*guid == gpt::EFI_SYSTEM_PARTITION).then_some(())
         })?;
-        let (root, arch) = read_partition(main, "root partition", |guid| match *guid
+        let ((root, root_dirs), arch) = read_tree(main, "root partition", |guid| match *guid
         {
             role_guids::SERAPH_ROOT_X86_64 => Some(Arch::X86_64),
             role_guids::SERAPH_ROOT_RISCV64 => Some(Arch::Riscv64),
@@ -170,6 +182,7 @@ impl Volumes
             arch,
             esp,
             root,
+            root_dirs,
             data,
         })
     }
@@ -187,6 +200,19 @@ fn read_partition<T>(
     kind: impl Fn(&[u8; 16]) -> Option<T>,
 ) -> Result<(BTreeMap<String, Vec<u8>>, T)>
 {
+    read_tree(image, what, kind).map(|((files, _), value)| (files, value))
+}
+
+/// [`read_partition`], with the volume's directories beside its files.
+///
+/// # Errors
+/// As [`read_partition`].
+fn read_tree<T>(
+    image: &Path,
+    what: &str,
+    kind: impl Fn(&[u8; 16]) -> Option<T>,
+) -> Result<(Tree, T)>
+{
     let block = u64::from(disk::logical_block_size(image)?);
     let mut file =
         File::open(image).with_context(|| format!("failed to open {}", image.display()))?;
@@ -200,6 +226,33 @@ fn read_partition<T>(
     let tree = fat_read::read_volume(&mut file, offset, u32::try_from(block)?)
         .with_context(|| format!("reading the {what} of {}", image.display()))?;
     Ok((files(tree), value))
+}
+
+/// Check the app stores and sets on the root partition of `volumes`, those an
+/// image of the kind `image` holds (`crate::apps::check`), the fixtures set
+/// with every refusal fixture when the build's signing identity is one xtask
+/// generated, which always holds the prefix fixture keys.
+///
+/// # Errors
+/// Naming every fault.
+fn check_apps(volumes: &Volumes, image: Image) -> Result<()>
+{
+    let holds = |install: &str| {
+        layers::install_row(install.trim_start_matches('/')).is_some_and(|row| image.holds(row))
+    };
+    let fixtures = if crate::signing::identity_is_named()
+    {
+        apps::check::Fixtures::Unchained
+    }
+    else
+    {
+        apps::check::Fixtures::All
+    };
+    let volume = apps::check::Volume {
+        files: &volumes.root,
+        dirs: &volumes.root_dirs,
+    };
+    apps::check::check(&volume, &holds, fixtures)
 }
 
 /// Check that every file of the root and data partitions of `volumes` is one an
@@ -375,16 +428,31 @@ fn one_partition<T>(
     Ok(first)
 }
 
-/// The files of a volume's tree, by path from its root, with their bytes.
-fn files(tree: BTreeMap<String, Node>) -> BTreeMap<String, Vec<u8>>
+/// A volume's files, by path from its root, with their bytes, and its
+/// directories, by the same paths.
+type Tree = (BTreeMap<String, Vec<u8>>, BTreeSet<String>);
+
+/// The files of a volume's tree, by path from its root, with their bytes,
+/// and its directories.
+fn files(tree: BTreeMap<String, Node>) -> Tree
 {
-    tree.into_iter()
-        .filter_map(|(path, node)| match node
+    let mut files = BTreeMap::new();
+    let mut dirs = BTreeSet::new();
+    for (path, node) in tree
+    {
+        match node
         {
-            Node::File(bytes) => Some((path, bytes)),
-            Node::Dir => None,
-        })
-        .collect()
+            Node::File(bytes) =>
+            {
+                files.insert(path, bytes);
+            }
+            Node::Dir =>
+            {
+                dirs.insert(path);
+            }
+        }
+    }
+    (files, dirs)
 }
 
 /// The bundle list of each harness that has one for `arch` among the installed
@@ -688,6 +756,11 @@ mod tests
             ],
         );
         put(&root, &bundle::INDEX_NAME[1..], &index);
+        // The image set and its store, which every image holding the
+        // services layer carries: no app.
+        let set = apps::encode_set(&[], apps::APP_SET_SEQUENCE).unwrap();
+        put(&root, apps::IMAGE_SET, &set.root);
+        fs::create_dir_all(root.join(apps::IMAGE_STORE)).unwrap();
         pack(&image, &esp, &root, &dir.join("data"));
         (esp, root, image)
     }

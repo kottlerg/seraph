@@ -33,6 +33,8 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod apps;
+
 use core::fmt;
 
 /// The `env` key of the staged set's record in svctest's staged recipe.

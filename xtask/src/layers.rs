@@ -533,6 +533,12 @@ pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
     ),
     ("programs/", Layer::Programs, Role::System, "the programs"),
     (
+        "system/apps/",
+        Layer::Services,
+        Role::System,
+        "the image store, the apps of the image set",
+    ),
+    (
         "system/services/",
         Layer::Services,
         Role::System,
@@ -569,6 +575,18 @@ pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
         Layer::Services,
         Role::Test,
         "the test drivers",
+    ),
+    (
+        "system/tests/apps/",
+        Layer::Services,
+        Role::Test,
+        "the services layer's test sets and their stores",
+    ),
+    (
+        "system/tests/apps/programs/",
+        Layer::Programs,
+        Role::Test,
+        "the programs layer's test set and its store",
     ),
     (
         "system/tests/programs/",
@@ -1325,6 +1343,21 @@ mod tests
             ),
             ("system/tests/programs/hello", Some((programs, test))),
             ("system/tests/usertest", Some((programs, test))),
+            ("system/apps/0a/seal", Some((services, system))),
+            ("system/config/apps.set", Some((services, system))),
+            ("system/tests/apps/fixtures.set", Some((services, test))),
+            (
+                "system/tests/apps/fixtures/0a/bin/x",
+                Some((services, test)),
+            ),
+            (
+                "system/tests/apps/programs/usertest.set",
+                Some((programs, test)),
+            ),
+            (
+                "system/tests/apps/programs/usertest/0a/seal",
+                Some((programs, test)),
+            ),
             ("programs/shell", Some((programs, system))),
             ("system/tests/usertest2", None),
             ("system/tests/other", None),

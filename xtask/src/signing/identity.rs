@@ -20,11 +20,17 @@
 //!   public key;
 //! - `trust.store`: a trust store of the anchors the identity contributes.
 //!
+//! A generated identity's directory also holds `prefix-fixtures/`
+//! ([`FIXTURE_DIR`]): the seeds and chains of the two prefix fixture keys the
+//! test sets' refusal fixtures are signed with ([`FixtureKey`]).
+//!
 //! An absent or empty directory gets a local identity on first use
 //! ([`generate`]): a root and an intermediate generated on the build machine,
 //! the root certifying the intermediate and the intermediate the signing key,
-//! each seed discarded once it has certified, and a store listing that root
-//! with `LOCAL`.
+//! and the root certifying the fixture intermediate, an app-only intermediate
+//! under the prefix `test.seraph.prefixed`, which certifies the two fixture
+//! keys; each seed discarded once it has certified, and a store listing that
+//! root with `LOCAL`.
 
 use std::fs;
 use std::io::Write;
@@ -51,6 +57,9 @@ pub const PUB_FILE: &str = "signer.pub";
 
 /// The trust store of the anchors the identity contributes.
 pub const STORE_FILE: &str = "trust.store";
+
+/// The directory, inside the identity's, of the prefix fixture keys.
+pub const FIXTURE_DIR: &str = "prefix-fixtures";
 
 /// The label of a generated local root's anchor.
 const LOCAL_LABEL: &str = "local build root";
@@ -118,6 +127,86 @@ enum KeySource
     External(PathBuf),
 }
 
+/// A prefix fixture key: a key of the app role alone, certified by the
+/// fixture intermediate, which the identity's root certifies for the app
+/// role alone under the prefix `test.seraph.prefixed`
+/// (`svctest_fixtures::apps::FIXTURE_PREFIX`). The test sets' refusal
+/// fixtures of a prefix are signed with them (`crate::apps::test_sets`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixtureKey
+{
+    /// Certified under the fixture intermediate's own prefix: it signs the
+    /// control fixture, and seals whose identifier or group lies outside it.
+    Inside,
+    /// Certified under `test.seraph.elsewhere`
+    /// (`svctest_fixtures::apps::ELSEWHERE_PREFIX`), which does not lie under
+    /// its issuer's prefix, so a verifier refuses every record it makes
+    /// (`Failed(PrefixNotUnder)`).
+    Elsewhere,
+}
+
+impl FixtureKey
+{
+    /// Both keys.
+    pub const ALL: [Self; 2] = [Self::Inside, Self::Elsewhere];
+
+    /// The stem of its files in [`FIXTURE_DIR`]: `<stem>.seed` and
+    /// `<stem>.cert`.
+    fn stem(self) -> &'static str
+    {
+        match self
+        {
+            Self::Inside => "inside",
+            Self::Elsewhere => "elsewhere",
+        }
+    }
+
+    /// The prefix its certificate carries.
+    pub fn prefix(self) -> &'static [u8]
+    {
+        match self
+        {
+            Self::Inside => svctest_fixtures::apps::FIXTURE_PREFIX.as_bytes(),
+            Self::Elsewhere => svctest_fixtures::apps::ELSEWHERE_PREFIX.as_bytes(),
+        }
+    }
+}
+
+/// A loaded prefix fixture key: its seed and its chain, the fixture
+/// intermediate's certificate then its own.
+pub struct FixtureSigner
+{
+    seed: Seed,
+    public: Box<PublicKey>,
+    certificates: Vec<u8>,
+}
+
+impl FixtureSigner
+{
+    /// The key's public key.
+    pub fn public_key(&self) -> &PublicKey
+    {
+        &self.public
+    }
+
+    /// The encoded certificates of its chain in chain order.
+    pub fn certificates(&self) -> &[u8]
+    {
+        &self.certificates
+    }
+
+    /// Its signature of `message`. The caller verifies it, or, for a record a
+    /// verifier is to refuse, does not.
+    ///
+    /// # Errors
+    ///
+    /// When the signature cannot be made.
+    pub fn sign(&self, message: &[u8]) -> Result<Box<Signature>>
+    {
+        self.seed.sign(message).map(Box::new)
+    }
+}
+
 /// A loaded signing identity.
 pub struct Identity
 {
@@ -129,6 +218,10 @@ pub struct Identity
     /// The key id of the chain's intermediate, when it has one.
     intermediate: Option<KeyId>,
     store: Vec<u8>,
+    /// The prefix fixture keys, [`FixtureKey::ALL`] in order, when the
+    /// directory holds them: always in an identity xtask generated, perhaps
+    /// not in one a deployer provides.
+    fixtures: Option<[FixtureSigner; 2]>,
 }
 
 impl std::fmt::Debug for Identity
@@ -221,12 +314,26 @@ impl Identity
             Some(program) => KeySource::External(program.to_path_buf()),
             None => KeySource::Seed(load_seed(dir, work_tree, &public)?),
         };
+        let fixtures = load_fixtures(dir, work_tree)?;
         Ok(Self {
             key,
             public,
             certificates: certificates.unwrap_or_default(),
             intermediate,
             store,
+            fixtures,
+        })
+    }
+
+    /// The prefix fixture key `key`; `None` when the directory holds no
+    /// fixture keys.
+    pub fn fixture(&self, key: FixtureKey) -> Option<&FixtureSigner>
+    {
+        let [inside, elsewhere] = self.fixtures.as_ref()?;
+        Some(match key
+        {
+            FixtureKey::Inside => inside,
+            FixtureKey::Elsewhere => elsewhere,
         })
     }
 
@@ -302,6 +409,55 @@ fn load_seed(dir: &Path, work_tree: &Path, public: &PublicKey) -> Result<Seed>
         path.display()
     );
     Ok(seed)
+}
+
+/// The prefix fixture keys in `dir`'s [`FIXTURE_DIR`], [`FixtureKey::ALL`]
+/// in order; `None` when it does not exist.
+///
+/// # Errors
+///
+/// When it lies inside `work_tree`, or exists and a key's seed or chain is
+/// missing, does not parse, or does not match: two certificates, the key's
+/// public key the second's subject and its prefix the key's.
+fn load_fixtures(dir: &Path, work_tree: &Path) -> Result<Option<[FixtureSigner; 2]>>
+{
+    let fixtures = dir.join(FIXTURE_DIR);
+    if !fixtures.exists()
+    {
+        return Ok(None);
+    }
+    refuse_inside(&fixtures, work_tree)?;
+    let load = |key: FixtureKey| -> Result<FixtureSigner> {
+        let seed_path = fixtures.join(format!("{}.seed", key.stem()));
+        let cert_path = fixtures.join(format!("{}.cert", key.stem()));
+        let seed = Seed(*read_exact::<SEED_LEN>(&seed_path)?);
+        let certificates =
+            fs::read(&cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
+        let links = chain_links(&certificates)
+            .with_context(|| format!("reading {}", cert_path.display()))?;
+        let [_, own] = links.as_slice()
+        else
+        {
+            bail!("{}: not a chain of two certificates", cert_path.display());
+        };
+        let public = Box::new(*own.body.subject_key);
+        ensure!(
+            seed.public_key() == *public && own.body.prefix == key.prefix(),
+            "{} is not the secret key {} certifies under the prefix {}",
+            seed_path.display(),
+            cert_path.display(),
+            String::from_utf8_lossy(key.prefix())
+        );
+        Ok(FixtureSigner {
+            seed,
+            public,
+            certificates,
+        })
+    };
+    Ok(Some([
+        load(FixtureKey::Inside)?,
+        load(FixtureKey::Elsewhere)?,
+    ]))
 }
 
 /// Run the external signer `program` on `message`.
@@ -403,7 +559,7 @@ fn is_absent_or_empty(dir: &Path) -> Result<bool>
 
 /// Generate a build's local identity in `dir`, which is absent or empty,
 /// with seeds from `fill`: a root, an intermediate and a signing key of every
-/// role, with no prefix ([`ChainSpec::BUILD`]).
+/// role, with no prefix, and the prefix fixture keys ([`ChainSpec::BUILD`]).
 ///
 /// The files are written in a new directory beside `dir` and moved into
 /// place by one rename, so several builds that start at once end with one
@@ -455,19 +611,22 @@ pub fn generate_chain(
     written
 }
 
-/// The files of a local identity: the seed, the chain's certificates and the
-/// store.
+/// The files of a local identity: the seed, the chain's certificates, the
+/// store, and the prefix fixture keys' seeds and chains, when the chain has
+/// them.
 struct LocalFiles
 {
     seed: Seed,
     certificates: Vec<u8>,
     store: Vec<u8>,
+    fixtures: Vec<(FixtureKey, Seed, Vec<u8>)>,
 }
 
 /// What the chain of a generated local identity grants: the roles of the
-/// root's anchor and of both certificates, and the identifier prefix of the
+/// root's anchor and of both certificates, the identifier prefix of the
 /// intermediate's certificate and of the signing key's (docs/signing.md
-/// § Certificate Format, Prefix).
+/// § Certificate Format, Prefix), and whether the root also certifies the
+/// fixture intermediate and it the prefix fixture keys ([`FixtureKey`]).
 #[derive(Clone, Copy, Debug)]
 pub struct ChainSpec<'a>
 {
@@ -477,16 +636,19 @@ pub struct ChainSpec<'a>
     pub intermediate_prefix: &'a [u8],
     /// The prefix of the signing key's certificate.
     pub signer_prefix: &'a [u8],
+    /// Whether the identity holds the prefix fixture keys.
+    pub fixtures: bool,
 }
 
 impl ChainSpec<'static>
 {
     /// A build's identity: every role, no prefix, since a certificate whose
-    /// usage holds a role but app carries none.
+    /// usage holds a role but app carries none, and the prefix fixture keys.
     pub const BUILD: Self = Self {
         roles: RoleSet::ALL,
         intermediate_prefix: b"",
         signer_prefix: b"",
+        fixtures: true,
     };
 }
 
@@ -511,14 +673,19 @@ impl<'a> ChainSpec<'a>
             roles: RoleSet::of(&[objsig::Role::App]),
             intermediate_prefix,
             signer_prefix,
+            fixtures: false,
         }
     }
 }
 
 /// A local root, an intermediate it certifies and a signing key the
 /// intermediate certifies, as `spec` grants, from six seeds of `fill`, the
-/// root's first: a three-key chain of version-3 certificates. The root's
-/// and the intermediate's seeds are dropped once they have certified.
+/// root's first: a three-key chain of version-3 certificates. When `spec`
+/// asks for them, the root also certifies the fixture intermediate, for the
+/// app role alone under [`FixtureKey::Inside`]'s prefix, and it each
+/// [`FixtureKey`] for the app role alone under the key's prefix, from six
+/// seeds more. The seed of each key that certifies is dropped once it has
+/// certified.
 ///
 /// # Errors
 ///
@@ -555,7 +722,16 @@ fn local_identity(spec: &ChainSpec<'_>, fill: &mut dyn FnMut(&mut [u8; 32])) -> 
         )?,
     ]
     .concat();
-    drop((root, intermediate));
+    drop(intermediate);
+    let fixtures = if spec.fixtures
+    {
+        fixture_keys(&root, &root_key, fill)?
+    }
+    else
+    {
+        Vec::new()
+    };
+    drop(root);
     let anchor = AnchorSpec {
         key: &root_key,
         usage: Usage {
@@ -576,7 +752,57 @@ fn local_identity(spec: &ChainSpec<'_>, fill: &mut dyn FnMut(&mut [u8; 32])) -> 
         seed,
         certificates,
         store,
+        fixtures,
     })
+}
+
+/// The fixture intermediate, which `root` certifies for the app role alone
+/// under [`FixtureKey::Inside`]'s prefix, and each [`FixtureKey`] it
+/// certifies for the app role alone under the key's prefix, from seeds of
+/// `fill`: each key's seed and chain. The fixture intermediate's seed is
+/// dropped once it has certified. The writer does not check that
+/// [`FixtureKey::Elsewhere`]'s prefix lies under its issuer's: it is the key
+/// a verifier refuses for that.
+///
+/// # Errors
+///
+/// When a certificate does not encode or cannot be signed.
+fn fixture_keys(
+    root: &Seed,
+    root_key: &PublicKey,
+    fill: &mut dyn FnMut(&mut [u8; 32]),
+) -> Result<Vec<(FixtureKey, Seed, Vec<u8>)>>
+{
+    let app = RoleSet::of(&[objsig::Role::App]);
+    let intermediate = Seed::drawn(fill);
+    let intermediate_key = intermediate.public_key();
+    let issued = certify(
+        root,
+        root_key,
+        &intermediate_key,
+        Usage {
+            roles: app,
+            certify: true,
+        },
+        FixtureKey::Inside.prefix(),
+    )?;
+    let mut keys = Vec::new();
+    for key in FixtureKey::ALL
+    {
+        let seed = Seed::drawn(fill);
+        let own = certify(
+            &intermediate,
+            &intermediate_key,
+            &seed.public_key(),
+            Usage {
+                roles: app,
+                certify: false,
+            },
+            key.prefix(),
+        )?;
+        keys.push((key, seed, [issued.as_slice(), own.as_slice()].concat()));
+    }
+    Ok(keys)
 }
 
 /// The version-3 certificate `issuer`, whose public key is `issuer_key`,
@@ -637,7 +863,18 @@ fn write_identity(staging: &Path, files: &LocalFiles) -> Result<()>
     create_private_dir(staging)?;
     write_new(&staging.join(SEED_FILE), &files.seed.0)?;
     write_new(&staging.join(CERT_FILE), &files.certificates)?;
-    write_new(&staging.join(STORE_FILE), &files.store)
+    write_new(&staging.join(STORE_FILE), &files.store)?;
+    if !files.fixtures.is_empty()
+    {
+        let fixtures = staging.join(FIXTURE_DIR);
+        create_private_dir(&fixtures)?;
+        for (key, seed, certificates) in &files.fixtures
+        {
+            write_new(&fixtures.join(format!("{}.seed", key.stem())), &seed.0)?;
+            write_new(&fixtures.join(format!("{}.cert", key.stem())), certificates)?;
+        }
+    }
+    Ok(())
 }
 
 /// Move `staging` to `dir`, which is absent or empty; leave `dir` as it
@@ -788,7 +1025,18 @@ mod tests
         let root = scratch("generate");
         let dir = root.join("keys");
         let first = Identity::load(&dir, None, &work_tree(), &mut counter(1)).unwrap();
-        assert_eq!(names(&dir), [CERT_FILE, SEED_FILE, STORE_FILE]);
+        assert_eq!(names(&dir), [FIXTURE_DIR, CERT_FILE, SEED_FILE, STORE_FILE]);
+        // The fixture keys' seeds and chains, and not the fixture
+        // intermediate's seed.
+        assert_eq!(
+            names(&dir.join(FIXTURE_DIR)),
+            [
+                "elsewhere.cert",
+                "elsewhere.seed",
+                "inside.cert",
+                "inside.seed"
+            ]
+        );
 
         let links = chain_links(first.certificates()).unwrap();
         let [intermediate, cert] = links.as_slice()

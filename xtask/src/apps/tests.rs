@@ -1,0 +1,418 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// xtask/src/apps/tests.rs
+
+//! Host tests of the packer, the test sets and the image check of the stores
+//! and sets (`crate::apps`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+use objsig::app::{Callers, Contents, Presents, SealRefusal, Set};
+use objsig::verify::CertificateCache;
+use objsig::{RecordFailure, Refusal, Role, TrustStore};
+use svctest_fixtures::apps::{self as catalogue, AppDefect, TestSet};
+
+use super::check::{Fault, Fixtures, Volume, check, faults};
+use super::test_sets::{self, PROGRAM_SOURCE};
+use super::{
+    AppSpec, EntrySpec, FileSpec, Layout, NoInterpreters, Packed, Row, Triple, app_directory,
+    encode_set, pack, pack_image, seal,
+};
+use crate::arch::Arch;
+use crate::signing::Signer;
+use crate::signing::testing::{config, counter, scratch, signer, work_tree};
+
+/// A file of an app at `path` in `role` holding `bytes`.
+fn file(path: &str, role: Role, bytes: &[u8]) -> FileSpec
+{
+    FileSpec {
+        path: path.to_owned(),
+        role,
+        bytes: bytes.to_vec(),
+    }
+}
+
+/// An app `org.example.app` of one entry, `app`, whose executable is
+/// `bin/app`, holding `files` and a manifest.
+fn app(mut files: Vec<FileSpec>) -> AppSpec
+{
+    files.push(file(
+        "manifest",
+        Role::Data,
+        b"entry = app\nexec = bin/app\n",
+    ));
+    AppSpec {
+        identifier: "org.example.app".to_owned(),
+        version: "1".to_owned(),
+        library: false,
+        groups: Vec::new(),
+        entries: vec![EntrySpec {
+            name: "app".to_owned(),
+            exec: "bin/app".to_owned(),
+            presents: Presents::None,
+            callers: Callers::Any,
+            hidden: false,
+            interpreter: false,
+            interpreted: None,
+        }],
+        files,
+    }
+}
+
+/// The error of sealing `spec`, as text.
+fn refused(spec: &AppSpec) -> String
+{
+    format!(
+        "{:#}",
+        seal(spec, Layout::Fit, &NoInterpreters).unwrap_err()
+    )
+}
+
+// Defect caught: the packer sealing an app no reader admits: a line in a role
+// other than program or data, a path the app's directory holds beside its
+// files, no manifest, an entry whose executable is no program line, two lines
+// of one path, or an interpreted entry naming an interpreter the set lacks.
+#[test]
+fn the_packer_refuses_an_app_no_reader_admits()
+{
+    let program = file("bin/app", Role::Program, b"program");
+    seal(&app(vec![program.clone()]), Layout::Fit, &NoInterpreters).unwrap();
+    let configuration = file("bin/app", Role::Configuration, b"program");
+    assert!(refused(&app(vec![configuration])).contains("Configuration role"));
+    for reserved in ["seal", "seal.0", "SEAL.12/x"]
+    {
+        let spec = app(vec![program.clone(), file(reserved, Role::Data, b"x")]);
+        assert!(refused(&spec).contains("beside its files"), "{reserved}");
+    }
+    let mut unlisted = app(vec![program.clone()]);
+    unlisted.files.retain(|file| file.path != "manifest");
+    assert!(refused(&unlisted).contains("the manifest"));
+    let data = file("bin/app", Role::Data, b"program");
+    assert!(refused(&app(vec![data])).contains("not a program line"));
+    let twice = app(vec![program.clone(), program.clone()]);
+    assert!(refused(&twice).contains("two lines name bin/app"));
+    let mut interpreted = app(vec![program]);
+    if let Some(entry) = interpreted.entries.first_mut()
+    {
+        entry.interpreted = Some(Triple {
+            pin: [0; 64],
+            identifier: "org.example.interp".to_owned(),
+            entry: "run".to_owned(),
+        });
+    }
+    assert!(refused(&interpreted).contains("no app of the set is org.example.interp"));
+}
+
+/// The files of the app directory `packed` would write, by path from it.
+fn directory(packed: &Packed) -> BTreeMap<String, Vec<u8>>
+{
+    let mut files: BTreeMap<String, Vec<u8>> = packed.files.iter().cloned().collect();
+    files.insert("seal".to_owned(), packed.seal.clone());
+    for (index, listing) in packed.listings.iter().enumerate()
+    {
+        files.insert(format!("seal.{index}"), listing.clone());
+    }
+    files
+}
+
+/// The faults of `files` against the row of `packed`.
+fn faults_of(files: &BTreeMap<String, Vec<u8>>, packed: &Packed) -> Vec<Fault>
+{
+    let borrowed: BTreeMap<&str, &[u8]> = files
+        .iter()
+        .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+        .collect();
+    faults(&borrowed, packed.identifier.as_bytes(), &packed.hash)
+}
+
+// Defect caught: the image check passing an app directory that disagrees
+// with its seal (a file changed, a file its seal does not name), or refusing
+// one that agrees, its lines inline or in sub-listings, a data file over one
+// block with its hash tree's root.
+#[test]
+fn the_image_check_reads_an_app_directory_against_its_seal()
+{
+    let large: Vec<u8> = (0..9000u32).map(|i| (i % 251) as u8).collect();
+    let spec = app(vec![
+        file("bin/app", Role::Program, b"program"),
+        file("share/large", Role::Data, &large),
+    ]);
+    for layout in [Layout::Fit, Layout::Listings]
+    {
+        let packed = pack(&spec, layout, &NoInterpreters, &|root| Ok(root.to_vec())).unwrap();
+        assert_eq!(packed.listings.is_empty(), layout == Layout::Fit);
+        let mut files = directory(&packed);
+        assert_eq!(faults_of(&files, &packed), []);
+        files.insert("extra".to_owned(), b"x".to_vec());
+        assert_eq!(
+            faults_of(&files, &packed),
+            [Fault::Unnamed("extra".to_owned())]
+        );
+        files.remove("extra");
+        if let Some(bytes) = files.get_mut("share/large")
+        {
+            bytes[100] ^= 1;
+        }
+        assert_eq!(
+            faults_of(&files, &packed),
+            [Fault::Changed("share/large".to_owned())]
+        );
+    }
+}
+
+// Defect caught: a set that loses its sequence, a row, or the order of its
+// rows, or two rows of one identifier written.
+#[test]
+fn a_set_carries_its_sequence_and_its_rows_in_order()
+{
+    let packed = |identifier: &str| {
+        let mut spec = app(vec![file("bin/app", Role::Program, identifier.as_bytes())]);
+        identifier.clone_into(&mut spec.identifier);
+        pack(&spec, Layout::Fit, &NoInterpreters, &|root| {
+            Ok(root.to_vec())
+        })
+        .unwrap()
+    };
+    let rows = [
+        Row::of(&packed("org.example.b"), [2; 64]),
+        Row::of(&packed("org.example.a"), [1; 64]),
+    ];
+    let encoded = encode_set(&rows, 7).unwrap();
+    let set = Set::parse(&encoded.root).unwrap();
+    assert_eq!(set.sequence, 7);
+    let Contents::Inline(items) = &set.contents
+    else
+    {
+        panic!("two rows lie inline");
+    };
+    let read: Vec<(&[u8], bool)> = items
+        .iter()
+        .map(|row| {
+            (
+                row.identifier,
+                row.commands.iter().any(|name| name == b"app"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        read,
+        [(&b"org.example.a"[..], true), (&b"org.example.b"[..], true)]
+    );
+    let twice = [rows[0].clone(), rows[0].clone()];
+    assert!(format!("{:#}", encode_set(&twice, 1).unwrap_err()).contains("two rows"));
+}
+
+/// The files and directories under `root`, by path from it with a leading
+/// `/`, as the image check reads a volume.
+fn volume_of(root: &Path) -> (BTreeMap<String, Vec<u8>>, BTreeSet<String>)
+{
+    let mut files = BTreeMap::new();
+    let mut dirs = BTreeSet::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop()
+    {
+        for entry in fs::read_dir(&dir).unwrap()
+        {
+            let path = entry.unwrap().path();
+            let name = format!("/{}", path.strip_prefix(root).unwrap().display());
+            if path.is_dir()
+            {
+                dirs.insert(name);
+                pending.push(path);
+            }
+            else
+            {
+                files.insert(name, fs::read(&path).unwrap());
+            }
+        }
+    }
+    (files, dirs)
+}
+
+/// A sysroot under `dir` with the program the test apps copy, packed with
+/// the image set and the test sets by `signer`.
+fn packed_sysroot(dir: &Path, signer: &Signer) -> (BTreeMap<String, Vec<u8>>, BTreeSet<String>)
+{
+    let sysroot = dir.join("sysroot");
+    let program = sysroot.join(PROGRAM_SOURCE);
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    let body: Vec<u8> = b"\x7fELF a test program"
+        .iter()
+        .copied()
+        .chain((0..5000u32).map(|i| (i % 253) as u8))
+        .collect();
+    fs::write(&program, body).unwrap();
+    pack_image(signer, &sysroot).unwrap();
+    assert_eq!(
+        test_sets::pack_test_sets(signer, &sysroot, Arch::Riscv64).unwrap(),
+        3
+    );
+    volume_of(&sysroot)
+}
+
+/// The image check of `files` and `dirs` as an image holding every set.
+fn checked(
+    files: &BTreeMap<String, Vec<u8>>,
+    dirs: &BTreeSet<String>,
+    fixtures: Fixtures,
+) -> Result<(), String>
+{
+    check(&Volume { files, dirs }, &|_| true, fixtures).map_err(|e| format!("{e:#}"))
+}
+
+/// The row of `identifier` in the fixtures set of `files`: its pin and its
+/// seal hash.
+fn fixture_row(files: &BTreeMap<String, Vec<u8>>, identifier: &str) -> ([u8; 64], [u8; 64])
+{
+    let object = &files[TestSet::Fixtures.set_path()];
+    let set = Set::parse(crate::signing::body_of(object).unwrap()).unwrap();
+    let Contents::Inline(items) = &set.contents
+    else
+    {
+        panic!("the fixtures set lies inline");
+    };
+    let row = items
+        .iter()
+        .find(|row| row.identifier == identifier.as_bytes())
+        .unwrap_or_else(|| panic!("no row of {identifier}"));
+    (*row.pin, *row.seal_hash)
+}
+
+// Defect caught: a test set whose apps disagree with their seals, a refusal
+// fixture broken otherwise than the catalogue lists or absent, a test set in
+// an image whose kind does not hold it, or the prefix fixtures signed so a
+// verifier would admit them: the fixture intermediate certified for a role
+// but app or outside its prefix, or a seal under the inside key whose
+// identifier or group lies outside it verified.
+#[test]
+fn the_test_sets_pass_the_image_check_and_their_fixtures_are_refused_as_listed()
+{
+    let dir = scratch("test-sets");
+    let signer = signer(&dir.join("keys"), Arch::Riscv64);
+    assert!(signer.has_fixture_keys());
+    let (mut files, dirs) = packed_sysroot(&dir, &signer);
+    checked(&files, &dirs, Fixtures::All).unwrap();
+
+    // The prefix fixtures, as procmgr's verifier reads them.
+    let store = TrustStore::parse(signer.store()).unwrap();
+    let pin = signer.root_pin().unwrap();
+    let verdict = |identifier: &str| {
+        let (row_pin, hash) = fixture_row(&files, identifier);
+        assert_eq!(row_pin, pin);
+        let seal = &files[&format!(
+            "{}/{}/seal",
+            TestSet::Fixtures.store_path(),
+            app_directory(&hash)
+        )];
+        objsig::app::verify_seal(
+            seal,
+            &store,
+            &pin,
+            identifier.as_bytes(),
+            objsig::Arch::Riscv64,
+            &mut CertificateCache::new(),
+        )
+        .map(|_| ())
+    };
+    verdict(catalogue::IDENTITY_APP).unwrap();
+    verdict(catalogue::PREFIXED_APP).unwrap();
+    for fixture in catalogue::APP_FIXTURES
+    {
+        let want = if fixture.defect == AppDefect::PrefixNotUnder
+        {
+            RecordFailure::PrefixNotUnder
+        }
+        else if fixture.defect.needs_fixture_chain()
+        {
+            RecordFailure::NamePrefix
+        }
+        else
+        {
+            continue;
+        };
+        assert_eq!(
+            verdict(fixture.identifier),
+            Err(SealRefusal::Verify(Refusal::Failed(want))),
+            "{}",
+            fixture.identifier
+        );
+    }
+
+    // An app's file changed, and a refusal fixture broken a second way.
+    let (_, hash) = fixture_row(&files, catalogue::IDENTITY_APP);
+    let program = format!(
+        "{}/{}/bin/{}",
+        TestSet::Fixtures.store_path(),
+        app_directory(&hash),
+        catalogue::IDENTITY_ENTRY
+    );
+    let original = files[&program].clone();
+    files.get_mut(&program).unwrap()[10] ^= 1;
+    let error = checked(&files, &dirs, Fixtures::All).unwrap_err();
+    assert!(
+        error.contains("the app test.seraph.identity shows [Changed"),
+        "{error}"
+    );
+    files.insert(program.clone(), original);
+    let changed = catalogue::app_fixture("test.seraph.refuse.changed").unwrap();
+    let (_, hash) = fixture_row(&files, changed.identifier);
+    files.insert(
+        format!(
+            "{}/{}/unnamed",
+            TestSet::Fixtures.store_path(),
+            app_directory(&hash)
+        ),
+        b"x".to_vec(),
+    );
+    let error = checked(&files, &dirs, Fixtures::All).unwrap_err();
+    assert!(
+        error.contains("test.seraph.refuse.changed shows"),
+        "{error}"
+    );
+
+    // A test set in an image whose kind does not hold the test sets.
+    let (files, dirs) = packed_sysroot(&dir, &signer);
+    let holds = |install: &str| !install.starts_with(catalogue::TEST_APPS_DIR);
+    let error = format!(
+        "{:#}",
+        check(
+            &Volume {
+                files: &files,
+                dirs: &dirs
+            },
+            &holds,
+            Fixtures::All
+        )
+        .unwrap_err()
+    );
+    assert!(
+        error.contains("a test set the image's kind does not hold"),
+        "{error}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Defect caught: an identity without the prefix fixture keys failing the
+// pack, or its fixtures set taken for whole: the image check of an identity
+// xtask generated passing a set without the prefix fixtures.
+#[test]
+fn an_identity_without_fixture_keys_packs_the_unchained_fixtures_alone()
+{
+    let dir = scratch("no-fixture-keys");
+    let keys = dir.join("keys");
+    drop(signer(&keys, Arch::Riscv64));
+    fs::remove_dir_all(keys.join(crate::signing::FIXTURE_DIR)).unwrap();
+    let signer = Signer::new(&config(&keys), &work_tree(), Arch::Riscv64, &mut counter(1)).unwrap();
+    assert!(!signer.has_fixture_keys());
+    let (files, dirs) = packed_sysroot(&dir, &signer);
+    checked(&files, &dirs, Fixtures::Unchained).unwrap();
+    let error = checked(&files, &dirs, Fixtures::All).unwrap_err();
+    assert!(
+        error.contains("no row of the fixture test.seraph.outside"),
+        "{error}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

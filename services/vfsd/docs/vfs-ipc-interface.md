@@ -407,7 +407,8 @@ of node:
   A held cap that has died (its driver restarted, or its mount was removed) is walked to again
   once from the system root; a request whose walk finds no directory is answered `NotFound`. Each
   relay is bounded by vfsd's fall-through bound; a relay not answered within it is answered
-  `IoError`.
+  `IoError`, and the caps it carried are revoked wherever they went: vfsd relays derivations of
+  the caller's caps, never the caps themselves.
 
 Implementation status: a cap a relay, a mount crossing or a fall-through returns is minted by the
 driver on the driver's endpoint and outlives the session; per-session driver endpoints are

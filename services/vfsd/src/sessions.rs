@@ -339,12 +339,10 @@ fn open(
         });
     if let Err(code) = joined
     {
-        // Not a member: its end removes nothing from the set, and no
-        // receive thread serves it.
-        if let Some(Closed {
-            held: Some((record, caps)),
-            ..
-        }) = close(rt, minter, id)
+        // Not a member, so nothing leaves the set, and no receive thread
+        // serves it.
+        let taken = take(sessions, &mut sessions.lock(), minter, id);
+        if let Some((record, caps)) = taken
         {
             drop_session(&record, caps, ipc_buf);
         }
@@ -387,40 +385,75 @@ fn session_set(rt: &'static VfsdRuntime, set: usize) -> Option<u64>
     Some(cap)
 }
 
-/// What [`close`] leaves its caller: the receive side to take out of its
-/// wait set, and the record and anchors' held caps to drop now, `None` when
-/// the set's receive thread serves the session and drops them once it has
-/// answered.
-struct Closed
+/// What [`close`] leaves its caller.
+enum Closed
 {
-    receive: u64,
-    held: Option<(Open, [u64; MAX_ANCHORS])>,
+    /// The record and its anchors' held caps, to drop now.
+    Now(Open, [u64; MAX_ANCHORS]),
+    /// The set's receive thread serves the session and drops them once it
+    /// has answered.
+    Served,
 }
 
-/// Take session `id` of `minter` out of the table, its page unmapped.
-/// `None` when `id` names no open session of `minter`.
-fn close(rt: &VfsdRuntime, minter: Minter, id: SessionId) -> Option<Closed>
+/// Take session `id` of `minter` out of the table under the held `state`:
+/// its record and its anchors' held caps, its page unmapped. `None` when
+/// `id` names no open session of `minter`.
+fn take(
+    sessions: &Sessions,
+    state: &mut State,
+    minter: Minter,
+    id: SessionId,
+) -> Option<(Open, [u64; MAX_ANCHORS])>
 {
-    let sessions = &rt.sessions;
-    let mut state = sessions.lock();
     state.table.get(minter, id)?;
-    let caps = sessions.anchors(&mut state, id.slot).clear();
+    let caps = sessions.anchors(state, id.slot).clear();
     let record = state.table.close(minter, id)?;
-    // SAFETY: the page of the slot just freed is mapped, and the lock held
-    // here keeps every reference into it from being made until the slot is
-    // open again, after its next map.
+    // SAFETY: the page of the slot just freed is mapped, and the lock the
+    // caller holds keeps every reference into it from being made until the
+    // slot is open again, after its next map.
     if unsafe { syscall::mem_unmap(sessions.aspace, sessions.page_va(id.slot), 1) }.is_err()
     {
         std::os::seraph::log!(error: "session: a record page stayed mapped");
     }
-    let receive = record.receive;
+    Some((record, caps))
+}
+
+/// End session `id` of `minter`, a member of its wait set: out of the
+/// table, its receive side out of the set. `None` when `id` names no open
+/// session of `minter`.
+///
+/// The receive side leaves the set under the lock, before the set's receive
+/// thread can be handed the record, and so before any delete of it: the set
+/// holds a reference on the endpoint, which a member keeps alive, so a
+/// receive side deleted while a member would keep the endpoint and its
+/// queued callers, and its place in the set, until the set drops it.
+fn close(rt: &VfsdRuntime, minter: Minter, id: SessionId) -> Option<Closed>
+{
+    let sessions = &rt.sessions;
+    let set = sessions
+        .sets
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(set_of(id.slot))
+        .copied()
+        .unwrap_or(0);
+    let mut state = sessions.lock();
+    let (record, caps) = take(sessions, &mut state, minter, id)?;
+    if set == 0 || syscall::wait_set_remove(set, record.receive).is_err()
+    {
+        std::os::seraph::log!(warn: "session: a receive side was not in its wait set");
+    }
     let held = state.serving.close(id, (record, caps));
     drop(state);
-    Some(Closed { receive, held })
+    Some(match held
+    {
+        Some((record, caps)) => Closed::Now(record, caps),
+        None => Closed::Served,
+    })
 }
 
 /// Drop what a closed session held: its caps and anchors' held caps deleted,
-/// its page given back to memmgr. Its receive side is out of its wait set.
+/// its page given back to memmgr. Its receive side is in no wait set.
 fn drop_session(record: &Open, anchor_caps: [u64; MAX_ANCHORS], ipc_buf: *mut u64)
 {
     delete_caps(&anchor_caps);
@@ -431,34 +464,6 @@ fn drop_session(record: &Open, anchor_caps: [u64; MAX_ANCHORS], ipc_buf: *mut u6
     release_page(record.page_region, ipc_buf);
 }
 
-/// End session `id` closed as `closed`: its receive side out of slot
-/// `id.slot`'s wait set, then what it held dropped, unless its receive
-/// thread drops it.
-///
-/// The receive side leaves the set before it is deleted: the set holds a
-/// reference on the endpoint, which a member keeps alive, so a receive side
-/// deleted while a member would keep the endpoint and its queued callers
-/// until the set drops it.
-fn finish_close(rt: &VfsdRuntime, id: SessionId, closed: Closed, ipc_buf: *mut u64)
-{
-    let set = rt
-        .sessions
-        .sets
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(set_of(id.slot))
-        .copied()
-        .unwrap_or(0);
-    if set != 0 && syscall::wait_set_remove(set, closed.receive).is_err()
-    {
-        std::os::seraph::log!(warn: "session: a receive side was not in its wait set");
-    }
-    if let Some((record, caps)) = closed.held
-    {
-        drop_session(&record, caps, ipc_buf);
-    }
-}
-
 /// [`vfsd_labels::END_SESSION`].
 fn end(
     rt: &VfsdRuntime,
@@ -467,8 +472,10 @@ fn end(
     ipc_buf: *mut u64,
 ) -> Result<IpcMessage, u64>
 {
-    let closed = close(rt, minter, id).ok_or(vfsd_errors::NO_SESSION)?;
-    finish_close(rt, id, closed, ipc_buf);
+    if let Closed::Now(record, caps) = close(rt, minter, id).ok_or(vfsd_errors::NO_SESSION)?
+    {
+        drop_session(&record, caps, ipc_buf);
+    }
     Ok(IpcMessage::new(vfsd_errors::SUCCESS))
 }
 
@@ -486,7 +493,10 @@ fn reset(rt: &VfsdRuntime, minter: Minter, ipc_buf: *mut u64) -> IpcMessage
         };
         if let Some(closed) = close(rt, minter, id)
         {
-            finish_close(rt, id, closed, ipc_buf);
+            if let Closed::Now(record, caps) = closed
+            {
+                drop_session(&record, caps, ipc_buf);
+            }
             ended = ended.saturating_add(1);
         }
     }
@@ -1132,6 +1142,7 @@ fn serve_anchor(
     };
     let opcode = recv.label & 0xFFFF;
     let path_len = (recv.label >> 16) & 0xFFFF;
+    let mut lent = Lent::default();
     let relayed = match opcode
     {
         ns_labels::NS_FORWARD if path_len == 0 =>
@@ -1185,17 +1196,50 @@ fn serve_anchor(
                 reply.set(IpcMessage::new(NsError::PermissionDenied.as_label()));
                 return;
             }
-            copy_of(recv, recv.caps())
+            let Some(caps) = Lent::of(recv.caps())
+            else
+            {
+                delete_caps(recv.caps());
+                reply.set(IpcMessage::new(NsError::IoError.as_label()));
+                return;
+            };
+            lent = caps;
+            copy_of(recv, &lent.sent)
         }
     };
-    let answer = relay(rt, id, index, anchor, &relayed, ipc_buf);
-    if answer.is_none()
-    {
-        delete_caps(relayed.caps());
-    }
-    reply.set_or_delete_caps(
-        answer.unwrap_or_else(|| IpcMessage::new(NsError::NotFound.as_label())),
+    answer_relay(rt, id, index, anchor, &relayed, &lent, ipc_buf, reply);
+}
+
+/// Relay `relayed` on anchor `index` of session `id` ([`relay`]), release
+/// `lent` as the relay ended, and set the reply.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the relay's inputs, as serve_anchor holds them"
+)]
+fn answer_relay(
+    rt: &VfsdRuntime,
+    id: SessionId,
+    index: usize,
+    anchor: Anchor,
+    relayed: &IpcMessage,
+    lent: &Lent,
+    ipc_buf: *mut u64,
+    reply: &mut Reply,
+)
+{
+    let outcome = relay(rt, id, index, anchor, relayed, ipc_buf);
+    lent.end(
+        outcome
+            .as_ref()
+            .map(|_| ())
+            .map_err(|&unanswered| unanswered),
     );
+    reply.set_or_delete_caps(match outcome
+    {
+        Ok(answer) => answer,
+        Err(Unanswered::Expired) => expired(),
+        Err(Unanswered::Unsent) => IpcMessage::new(NsError::NotFound.as_label()),
+    });
 }
 
 /// `recv`'s label and data words, with `caps`, as a relay sends them on.
@@ -1209,16 +1253,20 @@ fn copy_of(recv: &IpcMessage, caps: &[u64]) -> IpcMessage
     msg.build()
 }
 
+/// How a [`relay`] the driver did not answer ended.
+#[derive(Clone, Copy)]
+enum Unanswered
+{
+    /// [`FALLTHROUGH_TIMEOUT_MS`] ended the call: the request may have been
+    /// received, its caps with it, or not.
+    Expired,
+    /// No call was made, or the call was refused or cut off.
+    Unsent,
+}
+
 /// Call anchor `index`'s held cap with `msg`, bounded by
 /// [`FALLTHROUGH_TIMEOUT_MS`]; a held cap that is gone (the driver restarted,
-/// or none is held) is walked to again once. `None` when no cap can be had
-/// or the call was refused, the caps `msg` carries then still vfsd's.
-///
-/// A call the bound ends is answered `IoError` and keeps none of `msg`'s
-/// caps: the request may have been received, its caps with it, and the
-/// slots that held them may then hold caps another thread of vfsd has
-/// received since. The caps of a request the bound ended unreceived stay
-/// held.
+/// or none is held) is walked to again once.
 fn relay(
     rt: &VfsdRuntime,
     id: SessionId,
@@ -1226,7 +1274,7 @@ fn relay(
     anchor: Anchor,
     msg: &IpcMessage,
     ipc_buf: *mut u64,
-) -> Option<IpcMessage>
+) -> Result<IpcMessage, Unanswered>
 {
     let mut cap = anchor.cap;
     for attempt in 0..2
@@ -1236,13 +1284,16 @@ fn relay(
             // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
             match unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, FALLTHROUGH_TIMEOUT_MS) }
             {
-                Ok(answer) => return Some(answer),
-                Err(code) if code == SyscallError::WouldBlock as i64 => return Some(expired()),
+                Ok(answer) => return Ok(answer),
+                Err(code) if code == SyscallError::WouldBlock as i64 =>
+                {
+                    return Err(Unanswered::Expired);
+                }
                 Err(code)
                     if code != SyscallError::InvalidCapability as i64
                         && code != SyscallError::NoReceiver as i64 =>
                 {
-                    return None;
+                    return Err(Unanswered::Unsent);
                 }
                 Err(_) =>
                 {}
@@ -1253,7 +1304,11 @@ fn relay(
             break;
         }
         let rights = NamespaceRights::from_raw(anchor.rights);
-        let fresh = anchor_cap(rt, anchor.path.as_bytes(), rights, ipc_buf)?;
+        let Some(fresh) = anchor_cap(rt, anchor.path.as_bytes(), rights, ipc_buf)
+        else
+        {
+            return Err(Unanswered::Unsent);
+        };
         let sessions = &rt.sessions;
         let mut state = sessions.lock();
         let open = state.table.at(id.slot).is_some_and(|(now, _)| now == id);
@@ -1275,18 +1330,85 @@ fn relay(
             // The session ended, or another relay stored its own walk: this
             // call is made once with the fresh cap, which is not kept.
             // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-            let answer =
+            let relayed =
                 match unsafe { ipc::ipc_call_timeout(fresh, msg, ipc_buf, FALLTHROUGH_TIMEOUT_MS) }
                 {
-                    Ok(answer) => Some(answer),
-                    Err(code) if code == SyscallError::WouldBlock as i64 => Some(expired()),
-                    Err(_) => None,
+                    Ok(answer) => Ok(answer),
+                    Err(code) if code == SyscallError::WouldBlock as i64 =>
+                    {
+                        Err(Unanswered::Expired)
+                    }
+                    Err(_) => Err(Unanswered::Unsent),
                 };
             let _ = syscall::cap_delete(fresh);
-            return answer;
+            return relayed;
         }
     }
-    None
+    Err(Unanswered::Unsent)
+}
+
+/// The caps a relay carries for its caller. Each of the caller's caps
+/// (`kept`) has a derivation child (`hold`), and that child a child
+/// (`sent`), the cap the relay moves. A relay its bound ends may or may not
+/// have been received, and the slot of a cap it moved may hold another cap
+/// since, so the sent caps are then ended by revoking each `hold`, which
+/// reaches its `sent` wherever it went and nothing else of the caller's.
+#[derive(Default)]
+struct Lent
+{
+    kept: Vec<u64>,
+    hold: Vec<u64>,
+    sent: Vec<u64>,
+}
+
+impl Lent
+{
+    /// The caps to relay for `caps`; `None`, every cap derived here deleted,
+    /// when a derivation fails, `caps` then still the caller's to delete.
+    fn of(caps: &[u64]) -> Option<Self>
+    {
+        let mut lent = Self::default();
+        for &cap in caps
+        {
+            let pair = syscall::cap_derive(cap, syscall::RIGHTS_ALL)
+                .ok()
+                .and_then(|hold| {
+                    let sent = syscall::cap_derive(hold, syscall::RIGHTS_ALL).ok();
+                    if sent.is_none()
+                    {
+                        let _ = syscall::cap_delete(hold);
+                    }
+                    Some((hold, sent?))
+                });
+            let Some((hold, sent)) = pair
+            else
+            {
+                lent.end(Err(Unanswered::Unsent));
+                return None;
+            };
+            lent.hold.push(hold);
+            lent.sent.push(sent);
+        }
+        lent.kept = caps.to_vec();
+        Some(lent)
+    }
+
+    /// Release the caps once the relay ended as `outcome`: the sent caps are
+    /// the driver's when it answered. Otherwise each is revoked wherever it
+    /// is, in vfsd's `CSpace` when it was never received, so no slot it may
+    /// have left, and another cap may have taken since, is deleted by number.
+    fn end(&self, outcome: Result<(), Unanswered>)
+    {
+        if outcome.is_err()
+        {
+            for &hold in &self.hold
+            {
+                let _ = syscall::cap_revoke_all(hold);
+            }
+        }
+        delete_caps(&self.hold);
+        delete_caps(&self.kept);
+    }
 }
 
 /// The answer to a relay [`FALLTHROUGH_TIMEOUT_MS`] ended, logged.

@@ -500,7 +500,8 @@ SEND's parent ends each of them, and serves every request on the endpoint itself
   `NS_READDIR` as they came; any other label with its caps only on a badge that carries exactly
   the anchor's rights. A held cap that has died (its driver restarted, or its mount was removed)
   is walked to again once from the system root; a request whose walk finds no directory is answered
-  `NotFound`, and one not answered within the bound `IoError`.
+  `NotFound`, and one not answered within the bound `IoError`, the caps it carried revoked
+  wherever they went.
 
 A path that ends on a synthetic node with no mount on it is a root on that node; one that reaches a
 mount, or a name the tree does not hold, is an anchor (`VfsdRootBackend::session_root`).

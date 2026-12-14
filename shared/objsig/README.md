@@ -20,7 +20,7 @@ code reuse only.
 | Item | Role |
 |---|---|
 | `split` | Parses a signed object, `body \|\| records \|\| footer`, with every parse check of the format and no signature check; returns the body and its records. A consumer of a data module the bootloader verified takes the body through it |
-| `verify` | Verifies a signed object against a `TrustStore` and the caller's `Expectation` (the roles it accepts, the name, the architecture); returns the body with the attributes, anchor and certificate chain of the record that passed, or one `Refusal` |
+| `verify` | Verifies a signed object against a `TrustStore` and the caller's `Expectation` (the roles it accepts, the name, the architecture); returns the body with the attributes and anchor of the record that passed, or one `Refusal` |
 | `verify_cached`, `CertificateCache` | `verify` with a cache the caller keeps across objects: a certificate whose signature verified is held as the SHA-512 of its issuer key and its bytes, each certificate of a chain under its own issuer's key (`CERTIFICATE_CACHE_LEN`, 8, the oldest replaced first), and the same pair is not verified again ([docs/signing.md](../../docs/signing.md) § Verification) |
 | `TrustStore::parse` | Parses and checks a whole trust store; `anchor` finds an anchor by key id and `is_revoked` a revoked key id, each by binary search |
 | `composite::{verify, public_key, sign}` | The composite signature of Ed25519 and ML-DSA-65 ([docs/signing.md](../../docs/signing.md) § Composite Signature): `verify` refuses a signature either half of which fails; `public_key` and `sign`, from the 64-byte secret of both halves' seeds, compile with the `sign` feature alone, which only a host tool enables, as [shared/crypto](../crypto/README.md)'s |

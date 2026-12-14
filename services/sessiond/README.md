@@ -23,7 +23,7 @@ svcmgr starts sessiond from `rootfs/system/config/svcmgr/services/sessiond.svc`:
 | `restart` | `on_failure` | A restart ends every session; each interface opens a new one |
 | `critical` | `no` | Without sessiond the system runs with no operator session |
 | `namespace` | `universal` | sessiond resolves the leader's binary and hands each leader a copy of its root |
-| `seed` | `vfsd.sessions logd.sessions` | The session-minter capabilities of vfsd and logd, seed-only names svcmgr publishes without `GRANT`; sessiond holds them unused until their servers serve labels on them (design intent; not yet implemented) |
+| `seed` | `vfsd.sessions logd.sessions` | The session-minter capabilities of vfsd and logd, seed-only names svcmgr publishes, `vfsd.sessions` with `GRANT` and `logd.sessions` without; vfsd serves its session-minter labels on the first, which sessiond holds unused until #2138, and logd serves no label on the second (design intent; not yet implemented) |
 | `provides` | `sessiond.operator:client+operator:grant` | The operator authority, a `SEND\|GRANT` seeded only to the interfaces whose recipes name it |
 | | `sessiond.console:client+operator+console:grant` | The operator authority of the local console, the terminal's seed: its opens may take the slots reserved for local-console logins |
 | | `sessiond.shutdown:client+shutdown` | The shutdown step, `END_SESSIONS`, and `RESUME_SESSIONS` after an act that did not take effect, seeded only to pwrmgr |
@@ -98,6 +98,11 @@ delays a stop by at most one section under that lock. The list and stop paths al
 and the stack they use is touched at start, so sessiond answers oomd while memory is critical.
 `src/main.rs` states these rules in full.
 
+The `owners/` crate holds owners' identifiers and sessiond's owner registry, its file format and the
+rules that find, make and refuse an owner ([docs/owner-registry.md](docs/owner-registry.md)).
+sessiond does not use it yet (design intent; not yet implemented,
+[#2136](https://github.com/kottlerg/seraph/issues/2136)).
+
 ---
 
 ## Source Layout
@@ -117,7 +122,16 @@ sessiond/
 │       └── property.rs    # The decoders' property (test, kani and fuzzing builds only)
 ├── docs/
 │   ├── configuration.md   # The formats of image profiles and image policy, and their refusals
-│   └── ipc-interface.md   # The service and stop labels, the open sequence, the replies
+│   ├── ipc-interface.md   # The service and stop labels, the open sequence, the replies
+│   └── owner-registry.md  # Owners' keys, the owner registry's format, its checksum, its rules
+├── owners/                # Owner identifiers and the owner registry (host-tested, fuzzed, proved)
+│   ├── Cargo.toml
+│   ├── fuzz/
+│   │   └── sessiond-owners/   # The fuzz target's checked-in inputs
+│   └── src/
+│       ├── lib.rs         # Owner identifiers, labels, keys, the record's encoder and decoder
+│       ├── property.rs    # The property the fuzz target and the replay test drive
+│       └── registry.rs    # The registry's walk and its rules
 ├── src/
 │   ├── main.rs            # Startup, the threads and their locks, the dispatch of each endpoint
 │   ├── calls.rs           # The calls to procmgr and memmgr, on the calling thread's IPC buffer
@@ -178,6 +192,10 @@ first, then `stopsrc`'s, then the session, then `memhog`
 terminal's session end to end, and the `shutdown` case's reboot and power-button boots show the
 shutdown step ([xtask/README.md](../../xtask/README.md)).
 
+`owners/`'s host tests, the replay of its checked-in fuzz inputs, the fuzz target `sessiond-owners`
+and its Kani proofs cover the owner registry's format and rules
+([docs/owner-registry.md](docs/owner-registry.md) § Testing).
+
 ---
 
 ## Relevant Design Documents
@@ -186,6 +204,8 @@ shutdown step ([xtask/README.md](../../xtask/README.md)).
 |---|---|
 | [docs/ipc-interface.md](docs/ipc-interface.md) | The labels, the open sequence, the replies |
 | [docs/configuration.md](docs/configuration.md) | The formats of image profiles and image policy, which `config/` decodes |
+| [docs/owner-registry.md](docs/owner-registry.md) | Owners' keys, the owner registry's format and rules |
+| [docs/filesystem-layout.md](../../docs/filesystem-layout.md) | § Owners: owners and their identifiers |
 | [docs/session-supervision.md](../../docs/session-supervision.md) | Sessions, sessiond, attribution, stop sources |
 | [services/procmgr/docs/ipc-interface.md](../procmgr/docs/ipc-interface.md) | `CREATE_PROCESS`, `CONFIGURE_PIPE`, `CONFIGURE_NAMESPACE`, `LIST_CHILDREN`, `DESTROY_CHILD`, `REGISTER_END_QUEUE` |
 | [services/memmgr/docs/ipc-interface.md](../memmgr/docs/ipc-interface.md) | § Node Handles |

@@ -26,6 +26,7 @@ pub mod ident;
 pub mod listing;
 pub mod seal;
 pub mod set;
+pub mod store;
 pub mod tree;
 
 use crate::EncodeError;

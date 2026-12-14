@@ -1241,8 +1241,10 @@ fn run(info_ptr: u64) -> !
     // The same for vfsd's service endpoint: init keeps the badged `SEND`s it
     // derives, so once vfsd is absent or dead, Phase 2's
     // `GET_SYSTEM_ROOT_CAP` fails with `NoReceiver` and init halts on its
-    // `FATAL` line instead of waiting.
-    let vfsd_service_ep = keep_send_rights(vfsd_service_ep, syscall::RIGHTS_EP_SEND);
+    // `FATAL` line instead of waiting. It keeps `GRANT`, which a derive
+    // cannot add back: the session minters it mints in Phase 3 carry it,
+    // since `OPEN_SESSION` and `WATCH_OWNERS` move caps to vfsd.
+    let vfsd_service_ep = keep_send_rights(vfsd_service_ep, syscall::RIGHTS_EP_SEND_GRANT);
 
     logging::log(LEVEL_INFO, "phase 1 bootstrap complete");
 

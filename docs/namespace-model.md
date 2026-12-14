@@ -76,7 +76,7 @@ Every node capability the system ever issues derives from a server's
 server receives on, or the un-badged SEND copy of it that a composing
 server holds to mint caps across a mount (see
 [Cross-server entries](#cross-server-entries)). A server that serves
-per-session endpoints (§ Revocation, design intent) also issues node
+per-session endpoints (§ Revocation) also issues node
 capabilities on each of them, and each per-session endpoint is a
 derivation root of its own, whose original the endpoint's creator holds.
 The namespace tree therefore lives in server state, not in the kernel's
@@ -106,12 +106,15 @@ revokes it at the session's end, which revokes every capability minted
 for the session, wherever it went
 ([capability-model.md](capability-model.md) § Per-session endpoint
 pattern; [session-supervision.md](session-supervision.md) § Per-session
-endpoints). Design intent; not yet implemented: vfsd
-([#2138](https://github.com/kottlerg/seraph/issues/2138)), fatfs
+endpoints). Implementation status: vfsd serves sessions on such endpoints
+([vfs-ipc-interface.md](../services/vfsd/docs/vfs-ipc-interface.md)
+§ Session minter), and sessiond's creation of them at a session's start
+is [#2138](https://github.com/kottlerg/seraph/issues/2138). fatfs
 ([#2139](https://github.com/kottlerg/seraph/issues/2139)) and the view
-service ([#2141](https://github.com/kottlerg/seraph/issues/2141)); until
-then a server mints every client's capabilities on its one namespace
-endpoint, and they outlive the session.
+service ([#2141](https://github.com/kottlerg/seraph/issues/2141)) are
+design intent; until then a filesystem driver mints every client's
+capabilities on its one namespace endpoint, those vfsd relays to a
+session included, and they outlive the session.
 
 Revocation of one subtree within an endpoint requires server-side
 bookkeeping (revocation epochs in the badge, or per-server

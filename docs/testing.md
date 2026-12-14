@@ -95,15 +95,15 @@ tests: it logs result lines, and passes when every benchmark ran
 
 ### Harnesses in sessions
 
-Implementation status: design intent; not yet implemented. This subsection states how the harnesses
-test a system whose programs are apps ([Application Model](application-model.md)), each part under
-the Issue that builds it. The PR that builds a part removes its row and its marks, here and in
-§ Reporting marker, § Per-program tester protocol, § Sysroot layout, § One shutdown-invoking harness
-per boot and § Cross-harness conventions, and states as fact what its part makes so.
+Implementation status: design intent; not yet implemented, apart from the test apps and test sets,
+which the pack writes. This subsection states how the harnesses test a system whose programs are
+apps ([Application Model](application-model.md)), each part under the Issue that builds it. The PR
+that builds a part removes its row and its marks, here and in § Reporting marker, § Per-program
+tester protocol, § Sysroot layout, § One shutdown-invoking harness per boot and § Cross-harness
+conventions, and states as fact what its part makes so.
 
 | Part | Issue |
 |---|---|
-| Test apps, test sets and the refusal fixtures | [#2130](https://github.com/kottlerg/seraph/issues/2130) |
 | svctest's procmgr phases on fixture apps | [#2131](https://github.com/kottlerg/seraph/issues/2131) |
 | The services layer's sessions from staged profiles, and sessiond's profile refusals | [#2135](https://github.com/kottlerg/seraph/issues/2135) |
 | usertest leading the test-profile session, the test-image exception, the interim views, the testers' fixtures off `/data` | [#2141](https://github.com/kottlerg/seraph/issues/2141) |
@@ -118,19 +118,28 @@ A harness reaches an app the way the system runs one: created from a set through
 path the system no longer uses to start a program is never a harness's path to it. The layers, their
 images and the layer rules above are unchanged.
 
-- **Test apps and test sets** (#2130). A test app is packed by the pack and signed in the app role,
-  in a test set the pack signs. Each layer with test apps has test sets of its own, as the layer
-  rules above require: the services layer's hold its fixture apps (the apps svctest's phases launch,
-  the refusal fixtures, the composition fixtures, and from #2151 the `leader` fixture, `stdiotest`
-  and the `crashme` job), and the programs layer's hold the test apps usertest launches (#2144) and,
-  from #2151, usertest and the testers. The test sets and their stores install under
-  `/system/tests/`; they are test features, so only an image that holds test features (a
-  services-layer image or a test image) holds them, each only in images of its layer and above, and
-  the image set, `/system/config/apps.set`, names no test app. A refusal fixture, a seal or a set
-  entry broken as the refusal it shows needs, is written into a test set and its store by a
-  test-only path past the packer's own refusals. The image check knows each refusal fixture by name
-  and checks that it is broken as listed, so no other broken entry passes it
-  ([xtask/README.md](../xtask/README.md#the-image-check) § The image check).
+- **Test apps and test sets.** A test app is packed by the pack and signed in the app role, in a
+  test set the pack signs in the configuration role under its install path
+  ([xtask/README.md](../xtask/README.md#apps-and-sets) § Apps and sets). Each layer with test apps
+  has test sets of its own, as the layer rules above require: the services layer's,
+  `/system/tests/apps/fixtures.set` and `/system/tests/apps/composition.set`, hold its fixture apps
+  (the apps svctest's phases launch, the refusal fixtures and the composition fixtures, and from
+  #2151 the `leader` fixture, `stdiotest` and the `crashme` job), and the programs layer's,
+  `/system/tests/apps/programs/usertest.set`, the test apps usertest launches (#2144), the app
+  marked `library`, and from #2151 usertest and the testers. The test sets and their stores are
+  test features, so only an image that holds test features (a services-layer image or a test image)
+  holds them, each only in images of its layer and above, and the image set,
+  `/system/config/apps.set`, names no test app. A refusal fixture, a seal or a set entry broken as
+  the refusal it shows needs, is written into the fixtures set and its store by a test-only path
+  past the packer's own refusals. Its catalogue, `svctest_fixtures::apps::APP_FIXTURES`, names each
+  by identifier with the refusal it shows; the image check finds each in the set and checks that
+  the ones it can judge are broken as listed, so no other broken entry passes it
+  ([xtask/README.md](../xtask/README.md#the-image-check) § The image check). The prefix refusal
+  fixtures are signed with the fixture keys a generated identity holds
+  ([signing.md](signing.md) § Signing, Keys): a pack under an identity without them says so and
+  writes the fixtures set without them, and the image check then does not require them. Design
+  intent: svctest's procmgr phases launch the fixture apps and report the prefix phases they skip
+  for the keys' absence by name (#2131).
 - **Refusals shown by a boot.** Every refusal the app and session model adds at a verifier is shown
   by a boot of an image that holds test features, as § Signature refusals holds for signatures:
   procmgr's at `CREATE_FROM_APP`, by svctest's procmgr phases on the refusal fixtures (#2131);
@@ -352,13 +361,23 @@ sysroot/
 │   │   │                     # cmos-rtc | goldfish-rtc, iommu-vtd |
 │   │   │                     # iommu-riscv, and the test-only test-dma)
 │   │   └── fs/               # filesystem drivers (fatfs)
-│   ├── config/               # system configuration (from rootfs/system/config/)
+│   ├── apps/                 # the image store, apps by seal hash
+│   ├── config/               # system configuration (from rootfs/system/config/),
+│   │                         # and the image set apps.set
 │   └── tests/                # test harnesses, per-program testers, and
 │       │                     # test fixtures
 │       ├── ktest             # kernel-surface harness (bootloader-loaded)
 │       ├── svctest           # services-surface harness
 │       ├── usertest          # programs-surface orchestrator
 │       ├── ubench            # userspace benchmark suite
+│       ├── apps/             # the test sets and their stores
+│       │   ├── fixtures.set  # svctest's fixture apps, the refusal fixtures
+│       │   ├── fixtures/
+│       │   ├── composition.set # the composition fixtures
+│       │   ├── composition/
+│       │   └── programs/
+│       │       ├── usertest.set  # the test apps usertest launches
+│       │       └── usertest/
 │       ├── drivers/          # test-only drivers bound only on demand
 │       │   └── test-fault    # fault-injection driver, bound by BIND_DRIVERS
 │       ├── fixtures/         # fixtures started as services
@@ -431,8 +450,11 @@ the services-layer and harness images also carries a decoy copy of the data part
 ([xtask/README.md](../xtask/README.md#cargo-xtask-mkdisk)), and
 `/data/machine/state/crasher-boot/die-early`, the token of the `crasher` boot-fault fixture.
 
-Design intent; not yet implemented (§ Harnesses in sessions): the test sets and their stores install
-under `/system/tests/` (#2130, which names their paths). The services layer's profiles and image
+Under `/system/tests/apps/` are the test sets and their stores, each store a directory beside its
+set named as the set without `.set`: the services layer's `fixtures.set` and `composition.set`,
+and under `/system/tests/apps/programs/` the programs layer's `usertest.set`
+(§ Harnesses in sessions). Design intent; not yet implemented (§ Harnesses in sessions): the
+services layer's profiles and image
 policy, the test profile, and sessiond's usertest-image recipe are test features, each present where
 sessiond or svcmgr reads it only in the image its harness stages (#2135, #2141). `test.txt`, the
 fixture svctest and the `shell` tester share, is `/system/tests/data/test.txt`. No
@@ -2699,7 +2721,7 @@ the cells of every surface a non-inert line of its own diff is on.
 | Shared: devmgr, the VirtIO core, the IRQ delivery path, and the devmgr protocol | `services/devmgr/` and the firmware-table formats it decodes with (`shared/firmware-tables/`), `services/drivers/virtio/core/`, `core/kernel/src/irq.rs`, `core/kernel/src/arch/x86_64/ioapic.rs`, `core/kernel/src/arch/riscv64/aia.rs`, `core/kernel/src/arch/riscv64/aia_encoding.rs`, `core/kernel/src/arch/x86_64/msi.rs`, and `core/kernel/src/arch/x86_64/remap.rs`; the IRQ syscalls (`sys_irq_register`, `sys_irq_ack`, `sys_irq_split`, `sys_irq_msg_alloc`, `sys_irq_route`, and `sys_irq_remap`) and the kernel's Interrupt object (`InterruptObject`); the device-interrupt routing and entry (`route_device_irq`, `unroute_device_irq`, `irq_line_count`, `dispatch_device_irq`, the message-signaled targets' slots (`alloc_message_target`, `free_message_target`, and the slot entry a delivery reads, `slot_entry`), and, on x86_64, `irq_dispatch`, `common_irq_trampoline`, `device_irq_stubs`, `ioapics_into`, `select_ioapics`, and the allocation of the per-CPU device-vector rows the routes and targets take (`init_vector_storage`)); the interrupt-remapping switch and the entries it needs (`set_remap`, `remap_entry`, and `remap_handles`); the interrupt controller's acknowledge, mask, and unmask (by definition alone: `acknowledge`, `mask`, and `unmask` in `core/kernel/src/arch/*/interrupts.rs`); the riscv64 external-interrupt dispatch and claim (`dispatch_external`), the allocation of the IMSIC identity rows the routes and targets take (`init_eid_storage`), and the interrupt id range `SYS_IRQ_REGISTER` admits (`MIN_IRQ_ID` and `MAX_IRQ_ID`); and the devmgr protocol modules, as files (`shared/ipc/src/devmgr_labels.rs`, `shared/ipc/src/devmgr_errors.rs`, `shared/ipc/src/devmgr_dma_labels.rs`, `shared/ipc/src/devmgr_dma_errors.rs`, and `shared/ipc/src/device_info_kind.rs`); and the launchers' IOMMU attachment and the irqchip it decides (`Iommu`, `virtio_property`, `RISCV_IOMMU_DEVICE`, `X86_IOMMU_DEVICE`, `X86_IOMMU_DEVICE_DMA_ONLY`, `InterruptRemapping`, `X86Irqchip`, `X86_MACHINE_SPLIT_IRQCHIP`, and `X86_MACHINE_KVM_IRQCHIP`) | every device cell |
 | Storage-wide: vfsd, the storage protocol, and xtask's disk tooling | `services/vfsd/` (its GPT crate, `services/vfsd/gpt/`, included), the storage statement's crate `shared/storage-statement/`, `xtask/src/disk.rs`, its GPT writer `xtask/src/gpt.rs`, its FAT writer `xtask/src/fat.rs`, and `xtask/src/commands/mkdisk.rs`; the protocol modules between vfsd, the filesystem drivers, and the block drivers, as files (`shared/ipc/src/vfsd_labels.rs`, `shared/ipc/src/vfsd_errors.rs`, `shared/ipc/src/fs_labels.rs`, `shared/ipc/src/fs_errors.rs`, `shared/ipc/src/blk_labels.rs`, and `shared/ipc/src/blk_errors.rs`); and the launchers' disk devices and options (`blk_device`, `drive_arg`, `disk_cache`, `DISK_CACHE_NO_FLUSH`, `check_block_size`, `SecondDisk`, `disk_block_size`, `second_disk` and the `second_disk_*` options, `second_src`, `second_dst`, `second_line`, `DiskLine`, `SecondSlot`, `FIRST_DISK_SLOT`, `SECOND_DISK_SLOT`, `SHARED_LINE_FIRST_DISK_SLOT`, `MOVED_DISK_SLOT`, `first_disk_slot`, `SECOND_DISK_LOCATION`, `BlockSize`, and `split_data`) | every storage cell |
 | virtio-blk | `services/drivers/virtio/blk/` | every storage cell, and no-iommu |
-| fatfs | `services/fs/fat/` | 4kn |
+| fatfs | `services/fs/fat/` and `services/fs/session/` | 4kn |
 | virtio-input | `services/drivers/virtio/input/` | no-iommu |
 | virtio-rng and the `hwrng` class | `services/drivers/virtio/rng/`, its class protocol crate (`shared/hwrng-protocol/`), and svctest's hwrng checks, which drive it (by definition alone: `hwrng_read_phase`, `hwrng_restart_phase`, `hwrng_read`, and `hwrng_denied`) | no-iommu |
 | virtio-console, the debug port, and the GDB stub | `services/drivers/virtio/console/`, the fixture and the host test that drive it (`services/fixtures/debug-echo/` and `xtask/src/commands/test/debug_port/echo.rs`), the protocol crate both ends of that test frame with (`shared/gdb-rsp/`), and the launchers' debug-port attachment (`debug_port_args` and `DEBUG_PORT_CHARDEV`); the GDB stub, its target, and the host test that drives them (`services/gdbstub/`, `xtask/src/debug_stub.rs`, and `xtask/src/commands/test/debug_port/gdb.rs`; by definition alone: the `debugger` fixture's `gdb_target`, `gdb_target_tick`, and `gdb_target_worker_step`); and procmgr's side of a debugger's attach that only that test drives (by definition alone: `handle_list_processes`, `handle_detach_process`, `restore_crash_bindings`, `watch_debugger`, and `check_debuggers`) | debug-port |
@@ -2737,7 +2759,7 @@ git diff --stat "$B" <head> -- services/devmgr/ shared/firmware-tables/ \
     core/kernel/src/arch/x86_64/msi.rs core/kernel/src/arch/x86_64/remap.rs services/vfsd/ \
     shared/storage-statement/ xtask/src/disk.rs xtask/src/gpt.rs xtask/src/fat.rs \
     xtask/src/commands/mkdisk.rs \
-    services/drivers/virtio/blk/ services/fs/fat/ \
+    services/drivers/virtio/blk/ services/fs/fat/ services/fs/session/ \
     services/drivers/virtio/input/ services/drivers/virtio/rng/ shared/hwrng-protocol/ \
     services/drivers/test-dma/ services/drivers/framebuffer/ \
     services/drivers/virtio/console/ services/fixtures/debug-echo/ \

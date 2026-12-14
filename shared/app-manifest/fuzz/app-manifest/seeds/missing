@@ -1,0 +1,5 @@
+entry = a
+presents = none
+entry = b
+exec = b
+presents = none

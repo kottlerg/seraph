@@ -14,6 +14,7 @@ pub mod clean;
 pub mod compare_images;
 pub mod crypto_vectors;
 pub mod fuzz;
+pub mod hash_tree;
 pub mod hook;
 pub mod host;
 pub mod issue;

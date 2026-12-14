@@ -40,66 +40,68 @@ its identity and an unsealed agent are is specified in [application-model.md](ap
 
 The primitives exist: [`shared/crypto`](../shared/crypto/README.md) provides `ed25519_verify`,
 `ml_dsa::verify` and `Sha512`, tested against known-answer vectors, Wycheproof, and reference
-vectors computed with OpenSSL, and, behind its `sign` feature, the key generation and signing that
-§ Signing requires of it (`ed25519_public_key`, `ed25519_sign`, `ml_dsa::public_key`,
-`ml_dsa::sign`), tested against the same reference vectors and the verifiers. The composite
-signature of § Composite Signature, the formats of § Signed Object Format, § Certificate Format and
-§ Trust Store, and the verification of § Verification, are implemented and host-tested in
+vectors computed with OpenSSL, and, behind its `sign` feature, the key generation and signing that §
+Signing requires of it (`ed25519_public_key`, `ed25519_sign`, `ml_dsa::public_key`, `ml_dsa::sign`),
+tested against the same reference vectors and the verifiers. The composite signature of § Composite
+Signature, the formats of § Signed Object Format, § Certificate Format and § Trust Store, and the
+verification of § Verification, are implemented and host-tested in
 [`shared/objsig`](../shared/objsig/README.md), which xtask and the bootloader link; its `sign`
 feature, which enables `shared/crypto`'s, composes the signers. xtask, the host signer, enables the
 feature, and core/boot enables it as a dev-dependency only, since its host tests sign fixtures.
 xtask's keys and signing of § Signing are implemented: every build signs the kernel, every ELF image
-of the root filesystem, the files of its data trees and the data files the bundle lists name, each
-once, in the sysroot, under the role set and the name of § Signed Attributes, the configuration
-files of § Configuration with the index of each of their directories, the index of each drivers
-directory (§ Configuration, Directory index), composes the ESP by copying the installed files,
-builds the trust store at the path § Signing names, and embeds it in the bootloader. The bootloader
-verifies the kernel and every bundle entry against that store, each entry under `/system/config/`
-but a platform table in the configuration role, the boot policy and the bundle's index in
-boot-configuration too, refuses a bundle whose entries are not the ones its
-signed index names with their bodies (§ Which Stage Verifies What) or that lacks the boot-time
-policy (§ Configuration), and hands the store to procmgr (§ Trust Store), which parses it and keeps
-it. procmgr verifies every image it creates against that store before it parses it (§ Verifier
-Discipline), under its creator's signature policy and the name the creator gives (§ Signature Policy
-in procmgr), and verifies a data file in the data role, a configuration file in the configuration
-role, a file of a machine role in that role, or a driver image in the driver role for a reader whose
-policy loads drivers, at its reader's request, and returns the pin of the root that verified it
-(`procmgr_labels::READ_VERIFIED`, § Verifier Discipline), which svctest's
-`procmgr_read_verified` phase exercises on both architectures, which devmgr uses for the platform
-description tables and for the drivers directory's signed index and each driver image it names,
-whose declaration devmgr reads from the verified copy before it binds the driver, and which svcmgr
-uses for its service recipes and device class files, read through each directory's signed index (§
-Configuration). The right that § Signature Policy in procmgr describes, to create from an image no
-record verifies, is design intent, not yet implemented (`CREATE_UNSEALED`, § Code with no signer):
-no creator can hold it, so procmgr creates no process from an image that does not verify. `cargo
-xtask test signing` boots each refusal on both architectures: a tampered kernel, a tampered bundle
-entry, a validly signed driver added to the bundle under a name its index does not hold, a bundle
-entry validly signed over a body other than its index line's, a revoked intermediate, a bundle
-without its boot-time policy, a policy signed by a key not trusted for the configuration role, a
-policy signed in machine-configuration, and a boot module signed under a certificate with a prefix
-and roles other than app in the bootloader; a policy signed in boot-configuration below the floor,
-which boots, beside a service signed below it, which procmgr refuses; a tampered service, one signed
-without a role its creator's policy admits and one signed by an untrusted key in procmgr, beside a
-kernel and a service whose untrusted record both verifiers skip; a drivers-directory driver whose
-declaration note is tampered with and one unsigned, each refused at devmgr's verified read of its
-declaration, and a drivers index that omits a present driver and names a missing one beside a driver
-validly signed over a body other than its index line's; configuration files tampered with, unsigned,
-signed by a key not trusted for the configuration role, or signed in machine-configuration or
-boot-configuration, a service signed by a key trusted for configuration alone, a recipe validly
-signed over a body other than its index line's, and a directory index that names a missing file and
-omits a present one; and the indexes of both configuration directories and of the drivers directory
-tampered with; and a three-key chain both verifiers accept, beside chains procmgr refuses: through a
-revoked intermediate, from a root that certifies signing with no certificate, from an intermediate
-signing, under a certificate another key issued, and under a certificate with a prefix and roles
-other than app ([testing.md](testing.md) § Gating, Signature refusals). The bootloader keeps the
-machine's security floor in a boot-services-only UEFI variable, raises it, and refuses itself below
-it (§ Rollback Floor); `cargo xtask test rollback` boots the floor written, raised, and refusing an
-older bootloader on both architectures ([testing.md](testing.md) § Gating, Rollback floor). The
-bootloader keeps the enrolled trust store in firmware storage and applies trust requests to it
-(§ Trust Store); `cargo xtask test enrolment` boots a root enrolled by a signed request and by one
-confirmed at the console, a request refused at the timeout and by the commit rule, and the build's
-roots revoked, on both architectures ([testing.md](testing.md) § Gating, Root enrolment). The local
-signer of § Configuration is design intent, not yet implemented.
+of the root filesystem outside an app store, the files of its data trees and the data files the
+bundle lists name, each once, in the sysroot, under the role set and the name of § Signed
+Attributes, the configuration files of § Configuration with the index of each of their directories,
+the index of each drivers directory (§ Configuration, Directory index), the image store and the
+image set (§ Seals and Sets), and in a services-layer image or a test image the test sets and their
+stores, composes the ESP by copying the installed files, builds the trust store at the path §
+Signing names, and embeds it in the bootloader. The bootloader verifies the kernel and every bundle
+entry against that store, each entry under `/system/config/` but a platform table in the
+configuration role, the boot policy and the bundle's index in boot-configuration too, refuses a
+bundle whose entries are not the ones its signed index names with their bodies (§ Which Stage
+Verifies What) or that lacks the boot-time policy (§ Configuration), and hands the store to procmgr
+(§ Trust Store), which parses it and keeps it. procmgr verifies every image it creates against that
+store before it parses it (§ Verifier Discipline), under its creator's signature policy and the name
+the creator gives (§ Signature Policy in procmgr), and verifies a data file in the data role, a
+configuration file in the configuration role, a file of a machine role in that role, or a driver
+image in the driver role for a reader whose policy loads drivers, at its reader's request, and
+returns the pin of the root that verified it (`procmgr_labels::READ_VERIFIED`, § Verifier
+Discipline), which svctest's `procmgr_read_verified` phase exercises on both architectures, which
+devmgr uses for the platform description tables and for the drivers directory's signed index and
+each driver image it names, whose declaration devmgr reads from the verified copy before it binds
+the driver, and which svcmgr uses for its service recipes and device class files, read through each
+directory's signed index (§ Configuration). The right that § Signature Policy in procmgr describes,
+to create from an image no record verifies, is design intent, not yet implemented
+(`CREATE_UNSEALED`, § Code with no signer): no creator can hold it, so procmgr creates no process
+from an image that does not verify. `cargo xtask test signing` boots each refusal on both
+architectures: a tampered kernel, a tampered bundle entry, a validly signed driver added to the
+bundle under a name its index does not hold, a bundle entry validly signed over a body other than
+its index line's, a revoked intermediate, a bundle without its boot-time policy, a policy signed by
+a key not trusted for the configuration role, a policy signed in machine-configuration, and a boot
+module signed under a certificate with a prefix and roles other than app in the bootloader; a policy
+signed in boot-configuration below the floor, which boots, beside a service signed below it, which
+procmgr refuses; a tampered service, one signed without a role its creator's policy admits and one
+signed by an untrusted key in procmgr, beside a kernel and a service whose untrusted record both
+verifiers skip; a drivers-directory driver whose declaration note is tampered with and one unsigned,
+each refused at devmgr's verified read of its declaration, and a drivers index that omits a present
+driver and names a missing one beside a driver validly signed over a body other than its index
+line's; configuration files tampered with, unsigned, signed by a key not trusted for the
+configuration role, or signed in machine-configuration or boot-configuration, a service signed by a
+key trusted for configuration alone, a recipe validly signed over a body other than its index
+line's, and a directory index that names a missing file and omits a present one; and the indexes of
+both configuration directories and of the drivers directory tampered with; and a three-key chain
+both verifiers accept, beside chains procmgr refuses: through a revoked intermediate, from a root
+that certifies signing with no certificate, from an intermediate signing, under a certificate
+another key issued, and under a certificate with a prefix and roles other than app
+([testing.md](testing.md) § Gating, Signature refusals). The bootloader keeps the machine's security
+floor in a boot-services-only UEFI variable, raises it, and refuses itself below it (§ Rollback
+Floor); `cargo xtask test rollback` boots the floor written, raised, and refusing an older
+bootloader on both architectures ([testing.md](testing.md) § Gating, Rollback floor). The bootloader
+keeps the enrolled trust store in firmware storage and applies trust requests to it (§ Trust Store);
+`cargo xtask test enrolment` boots a root enrolled by a signed request and by one confirmed at the
+console, a request refused at the timeout and by the commit rule, and the build's roots revoked, on
+both architectures ([testing.md](testing.md) § Gating, Root enrolment). The local signer of §
+Configuration is design intent, not yet implemented.
 
 The trust design this document states beside the system as built is design intent, not yet
 implemented: each statement of it is marked where it is made, and the table names the Issue that
@@ -112,7 +114,6 @@ builds each part. The PR that builds a part removes its row and its marks.
 | Anchor sets per process tree, `TRUST_EXTEND`, the verified-index handle, the trust file and the machine set (§ Scopes, § Which Stage Verifies What) | #2147 |
 | The profile rule `trust =`, and scope and label in the identity reply (§ Showing scope) | #2148 |
 | Image profiles, image grants and image policy as configuration-role files (§ Configuration) | #2135 |
-| The image set `/system/config/apps.set` and its signing (§ Configuration, § Seals and Sets) | #2130 |
 | The view service's reading of the image set (§ Configuration, § Seals and Sets) | #2141 |
 | `admit local`, and the statement's `sequence` against machine state (§ Scopes) | #2156 |
 | `CREATE_UNSEALED` and unsealed agents (§ Code with no signer, § Verifier Discipline, § Signature Policy in procmgr) | #2158 |
@@ -458,8 +459,14 @@ expects; design intent: procmgr calls it at create (#2131).
 names of its unhidden `terminal` and `none` entries, and whether it has an unhidden `display` entry.
 No identifier holds two rows. Design intent: the `sequence` is the rollback floor of the set's apps
 within one boot (application-model.md § Stores and sets; § Scopes, The machine set; #2141, #2147).
+Every set the build signs carries the `sequence` 1 (`APP_SET_SEQUENCE` in
+`xtask/src/apps/mod.rs`): the image set and the test sets change only with the image, so a boot
+holds one of each and their `sequence` orders nothing, their rollback being the image's (§ Rollback
+Floor). The change that has the build sign a set a boot can accept in place of an earlier one of
+its scope, as it accepts a machine set (#2147), gives such a set a `sequence` that each later
+release of it raises, in place of the constant.
 A set's role and name follow its scope: the image set, `/system/config/apps.set`, is signed in the
-configuration role under its install path (#2130); the machine set is a file of the provisioning
+configuration role under its install path; the machine set is a file of the provisioning
 statement, in the machine-configuration role (§ Scopes); an owner's set is in the owner-trust role
 under its install path (#2172).
 
@@ -1281,7 +1288,7 @@ and acts on it with authority. Each is signed, and verified by its consumer befo
 | `/system/services/drivers/index` and, in a services-layer image or a test image, `/system/tests/drivers/index`, the drivers directories' indexes | devmgr | configuration, as a directory index (below); each driver image it names is signed in the driver role |
 | `/system/config/vfsd/storage.conf`, the storage statement | vfsd, through procmgr's verified read | configuration, under its install path; no index, since its removal withdraws the roles it gives and grants none ([storage.md](storage.md) § GPT Role-GUID Discovery) |
 | Image profiles, image grants and image policy (`/system/config/sessiond/policy.conf`); design intent (#2135) | sessiond, through procmgr's verified read | configuration; the profiles and grants with their directories' indexes, image policy alone |
-| The image set, `/system/config/apps.set`; design intent (#2130, #2141) | The view service, through procmgr's verified read | configuration, under its install path (§ Seals and Sets) |
+| The image set, `/system/config/apps.set`; its reader is design intent (#2141) | The view service, through procmgr's verified read | configuration, under its install path (§ Seals and Sets) |
 | The provisioning statement under `/data/machine/config/`; design intent (#2147, #2156) | sessiond's configuration reader, the view service, and procmgr for its trust files | machine-configuration, through the verified-index handle (§ Scopes) |
 | The per-machine storage statement, `/data/machine/boot/storage.conf`; design intent (#1416) | vfsd, through procmgr's verified read | boot-configuration, under its install path; vfsd accepts the role for that path alone |
 | An owner's trust directory and set; design intent (#2172, v0.5.0) | procmgr, the view service | owner-trust (§ Scopes) |
@@ -1404,20 +1411,36 @@ Implemented in xtask; the options are in
 
 **Keys.** Every builder generates a local root, an intermediate and a signing key on its first
 build, in a per-user directory outside the work tree
-(`seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13` in the user's data directory, or the
-directory `SERAPH_SIGNING_DIR` names): the root certifies the intermediate, with `CERTIFY`, and the
-intermediate the signing key, each certificate of version 3, for every role, with no prefix, since
-a certificate whose usage holds a role but app carries none (§ Certificate Format, Prefix); the
-store lists the root with `LOCAL`, trusted for every role. Every object a build signs therefore
-carries a three-key chain (§ Certificate Format, Chains). The root's and the intermediate's secret
-keys each certify once and are never written: the directory holds the signing key's secret, its
-two seeds (§ Composite Signature), readable by its owner alone, the two certificates of its chain,
-and the store of the anchors it contributes. An identity in the directory `SERAPH_SIGNING_DIR`
-names may hold a chain of one certificate or two, each of version 2 or 3. The default directory's
-last component names the signature algorithm, the depth of the key's chain and the roles, 1 to 13,
-the key is certified for, so an identity of the earlier Ed25519 format, one whose key the root
-certified directly, or one certified before the configuration, the enrolment or the machine roles
-existed, in the directory it used, is never loaded;
+(`seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures` in the user's data
+directory, or the directory `SERAPH_SIGNING_DIR` names): the root certifies the intermediate, with
+`CERTIFY`, and the intermediate the signing key, each certificate of version 3, for every role,
+with no prefix, since a certificate whose usage holds a role but app carries none (§ Certificate
+Format, Prefix); the store lists the root with `LOCAL`, trusted for every role. Every object a
+build signs therefore carries a three-key chain (§ Certificate Format, Chains).
+
+In the same generation the root certifies a second intermediate, the fixture intermediate, with
+`CERTIFY` and the app role alone, under the prefix `test.seraph.prefixed`, and that intermediate
+certifies two fixture keys, each for the app role alone: one under `test.seraph.prefixed`, and one
+under `test.seraph.elsewhere`, a prefix that does not lie under its intermediate's. The pack signs
+with them only the prefix refusal fixtures of the test sets and their control, a seal inside the
+prefix ([testing.md](testing.md) § Harnesses in sessions). They add nothing to what the identity
+can already sign: the signing key is certified for every role, the app role among them, with no
+prefix, so it signs any seal a fixture key can, while a fixture key signs a seal alone, which a
+verifier refuses whose identifier or group lies outside its chain's prefixes.
+
+The secret keys of the root, of the intermediate and of the fixture intermediate each certify during
+that one generation and are never written: the directory holds the signing key's secret, its two
+seeds (§ Composite Signature), readable by its owner alone, the two certificates of its chain, the
+fixture keys' seeds and their chains under `prefix-fixtures/`, and the store of the anchors it
+contributes. An identity in the directory `SERAPH_SIGNING_DIR` names may hold a chain of one
+certificate or two, each of version 2 or 3, and may lack the fixture keys, as one an external signer
+holds may; a pack under such an identity says so and writes the test sets without the fixtures they
+sign, and the image check requires those fixtures exactly when the identity holds the keys. The
+default directory's last component names the signature algorithm, the depth of the key's chain, the
+roles, 1 to 13, the key is certified for, and that the identity holds the fixture keys, so an
+identity of the earlier Ed25519 format, one whose key the root certified directly, one certified
+before the configuration, the enrolment or the machine roles existed, or one generated before the
+fixture keys existed, in the directory it used, is never loaded;
 xtask refuses a directory `SERAPH_SIGNING_DIR` names that holds one of another format, saying that
 its format is the reason, a signing key the build's trust store does not trust for every role,
 naming the roles it lacks, and an identity without a certificate whose key is an anchor of that
@@ -1469,19 +1492,20 @@ with the same key produce the same image.
 
 **What is signed.** xtask signs each object once, in the sysroot, under the roles and the name of §
 Signed Attributes: the kernel, and every ELF image it installs under `system/services/`, `programs/`
-and `system/tests/` ([build-system.md](build-system.md) § Build Output: the Sysroot). An image under
-a `drivers/` directory is a driver, one under a `programs/` directory a program, and every other a
-service; an image a bundle list names as an entry carries boot module beside that role. The kernel,
-installed at `/system/kernel/kernel`, is signed `kernel`, and `/system/services/init`, the object of
-the init harness's `init` slot, `init`, each with its one role. `/system/tests/ktest`, the ktest
-harness's, is signed `init` with the init role only in an image packed with the ktest harness's
-bundle, and in every other image as the service its location makes it, so an image that does not
-boot the harness carries no second object that boots as init. The configuration files a bundle list
-names (the log-level configuration, `/system/config/init/log-levels.conf`, and the boot-time policy,
-`/system/config/boot/policy.conf`) are installed files, each signed with the configuration role, in
-which the bootloader verifies a bundle entry under `/system/config/` but a platform table, the
-boot-time policy in boot-configuration too (§ Which Stage Verifies What), and their readers take the
-body through the parse-only split (§ Verifier Discipline). A platform table, installed at
+and `system/tests/` outside an app store ([build-system.md](build-system.md) § Build Output: the
+Sysroot). An image under a `drivers/` directory is a driver, one under a `programs/` directory a
+program, and every other a service; an image a bundle list names as an entry carries boot module
+beside that role. The kernel, installed at `/system/kernel/kernel`, is signed `kernel`, and
+`/system/services/init`, the object of the init harness's `init` slot, `init`, each with its one
+role. `/system/tests/ktest`, the ktest harness's, is signed `init` with the init role only in an
+image packed with the ktest harness's bundle, and in every other image as the service its location
+makes it, so an image that does not boot the harness carries no second object that boots as init.
+The configuration files a bundle list names (the log-level configuration,
+`/system/config/init/log-levels.conf`, and the boot-time policy, `/system/config/boot/policy.conf`)
+are installed files, each signed with the configuration role, in which the bootloader verifies a
+bundle entry under `/system/config/` but a platform table, the boot-time policy in
+boot-configuration too (§ Which Stage Verifies What), and their readers take the body through the
+parse-only split (§ Verifier Discipline). A platform table, installed at
 `/system/config/devmgr/platform/`, is signed with the data role alone, and procmgr verifies it for
 devmgr before devmgr parses it (§ Which Stage Verifies What). Every regular file under a data tree
 (`DATA_TREES` in `xtask/src/signing/mod.rs`: `/system/config/devmgr/platform/` and
@@ -1501,10 +1525,20 @@ no index. The pack writes the index of each drivers directory (`DRIVER_TREES` in
 the image it composes holds, naming each driver image of the directory that image holds (a test
 driver only in a services-layer image or a test image) with the SHA-512 of its signed body, and
 signs it with the configuration role under `<directory>/index`; a subdirectory, or a file that is
-not an ELF image, fails the pack. The pack writes, after every other object is signed, the bundle's
-index, `/system/config/boot/bundle.index` (§ Which Stage Verifies What), naming `init` and each
-install path the bundle list of the harness whose bundle it composes names, each with the SHA-512 of
-the signed body of the installed object, and signs it with the configuration role under its install
+not an ELF image, fails the pack. The pack writes the image store, `/system/apps/`, and the image
+set, `/system/config/apps.set`, which it signs with the configuration role under its install path,
+and in a services-layer image or a test image the test sets and their stores under
+`/system/tests/apps/`, each set signed the same way ([testing.md](testing.md) § Sysroot layout;
+`xtask/src/apps/`). It signs each app's seal with the app role alone under the app's identifier,
+writes the seal and its sub-listings into the app's directory, named by the seal hash, beside the
+app's files, and refuses an app its readers would refuse (§ Seals and Sets;
+[application-model.md](application-model.md) § Stores and sets). A sub-listing, of a seal or of a
+set, is no signed object: its reference in the signed root names its length and SHA-512. An ELF
+image inside a store is an app's file, which its seal's line covers, and carries no trailer of its
+own. The pack writes, after every other object is signed, the bundle's index,
+`/system/config/boot/bundle.index` (§ Which Stage Verifies What), naming `init` and each install
+path the bundle list of the harness whose bundle it composes names, each with the SHA-512 of the
+signed body of the installed object, and signs it with the configuration role under its install
 path; the compose appends it to the bundle as its last entry, and no bundle list may name it. Every
 path that stages a file into a configuration directory (`mkdisk --repack-only`, the debug stub, the
 harness test cases) stages it before the pack, so the pack signs it and names it in the index. The

@@ -1,0 +1,4 @@
+entry = hello
+exec = bin/hello
+presents = none
+asks = pwrmgr.deny

@@ -887,11 +887,34 @@ servers of a session's endpoints execute as built.
   tree its profile flags, under its creator's view (`services/procmgr`;
   [#2158](https://github.com/kottlerg/seraph/issues/2158)).
 
-**Fuzz targets and proof harnesses.** The profile and image-policy decoders
-(`services/sessiond/config`) have the `sessiond-config` fuzz target and their crate's proof
-harnesses. Each other decoder the planned mitigations add (the manifest, and the new requests of
-procmgr, sessiond, vfsd, logd and the view service) lands with its property, seeds, fuzz target and
-proof harnesses in the Issue that builds it.
+**Fuzz targets and proof harnesses.**
+
+- `app-manifest` (`xtask/fuzz/targets/src/bin/app-manifest.rs`) drives
+  `app_manifest::property::manifest_holds` over an input read as a manifest, from the seeds in
+  `shared/app-manifest/fuzz/app-manifest/seeds/`: `Manifest::decode` against the property's own
+  reading of the grammar, each step of its decoder and each line's value read as each field's, the
+  accessors of a taken manifest, and `agree` against seals encoded from it, one compared field
+  changed at a time. CI's `fuzz` job runs it on a pull request whose change can affect it and the
+  campaign for 30 minutes.
+- The `proofs` module of `shared/app-manifest/src/property.rs` proves the decoder's step by
+  induction ([testing.md](testing.md) § Bounded verification): the reading of any key of up to 15
+  bytes, an `entry` step from any state its invariant admits on any value of up to 3 bytes, each
+  other field's step from any such state on each kind of value, each field's token form on any
+  token of up to 6 to 10 bytes, the ask reader (`app_manifest::ask`) on its prefixes, its long
+  words and the `:grant` suffix, one step of a list's walk from any point of it, and the first
+  token the walk reads. The loops over svc-grammar's lines and over a list's tokens, the scan of the
+  text's bytes and the accessors are left to `app-manifest`.
+- `sessiond-config` (`xtask/fuzz/targets/src/bin/sessiond-config.rs`) drives
+  `sessiond_config::property::sessiond_config_holds` over an input read as an image profile and
+  image policy, from the seeds in `services/sessiond/config/fuzz/sessiond-config/seeds/`: each
+  decoder against the property's own reading of its grammar, each step of its decoder, each value
+  read as each field's, and `check_profile` and `shutdown_grace_ms` on a profile and a policy both
+  taken. The crate's `proofs` modules prove the decoders' steps by induction: each value reader on
+  its short values and its one step, each profile and policy line from any state on each outcome
+  of its value, the leader's words, and the profile's end check.
+- Each other decoder the planned mitigations add (the new requests of procmgr, sessiond, vfsd,
+  logd and the view service) lands with its property, seeds, fuzz target and proof harnesses in
+  the Issue that builds it.
 
 **Gaps.**
 
@@ -950,8 +973,9 @@ configuration role ([signing.md](signing.md)).
 - A profile that sets `private_image` keeps its session's text out of the image shared across
   owners, so another owner cannot time its starts through that image (`services/procmgr`;
   [#2135](https://github.com/kottlerg/seraph/issues/2135)).
-- The owner registry's records are fixed-size and checksummed, and a record that fails to decode
-  refuses its own owner's sessions alone (`services/sessiond`;
+- The owner registry's records are fixed-size and checksummed, a record that fails to decode refuses
+  its own owner's sessions alone, and no record holds an image profile's owner ([sessiond Owner
+  Registry](../services/sessiond/docs/owner-registry.md); `services/sessiond`;
   [#2136](https://github.com/kottlerg/seraph/issues/2136)).
 - sessiond never decodes a provisioning statement: a configuration reader in a budget node with a
   fixed max, under a deadline, returns fixed-form records, so a hostile or malformed statement costs
@@ -961,12 +985,19 @@ configuration role ([signing.md](signing.md)).
   root filesystem, and on the loss of owners' storage sessiond hangs up every session that holds it
   (`services/vfsd`, `services/sessiond`; [#2138](https://github.com/kottlerg/seraph/issues/2138)).
 
-**Fuzz targets and proof harnesses.** The profile and image-policy decoders
-(`services/sessiond/config`) have the `sessiond-config` fuzz target and their crate's proof
-harnesses. The owner registry's record decoder and the configuration reader's records land with
-their properties, seeds, fuzz targets and proof harnesses in
-[#2136](https://github.com/kottlerg/seraph/issues/2136) and
-[#2156](https://github.com/kottlerg/seraph/issues/2156).
+**Fuzz targets and proof harnesses.**
+
+- `sessiond-owners` (`xtask/fuzz/targets/src/bin/sessiond-owners.rs`) drives
+  `sessiond_owners::property::owner_registry_holds` over a record and a whole registry file, from
+  the seeds in `services/sessiond/owners/fuzz/sessiond-owners/seeds/`, and the `proofs` modules of
+  `services/sessiond/owners/src/lib.rs` and `services/sessiond/owners/src/registry.rs` prove the
+  record decoder over every record, the CRC-32C by its step, the walk of the file and the lookup.
+  CI's gating `fuzz` job runs the target, and its `kani` jobs the proofs. sessiond does not read the
+  registry yet ([#2136](https://github.com/kottlerg/seraph/issues/2136)).
+- The profile and image-policy decoders (`services/sessiond/config`) have the `sessiond-config`
+  fuzz target and their crate's proof harnesses. The configuration reader's records land with
+  their properties, seeds, fuzz targets and proof harnesses in
+  [#2156](https://github.com/kottlerg/seraph/issues/2156).
 
 **Gaps.**
 

@@ -25,6 +25,15 @@ name = "ansi"
 version = "0.1.6"
 
 [[package]]
+name = "app-manifest"
+version = "0.1.6"
+dependencies = [
+ "ipc",
+ "objsig",
+ "svc-grammar",
+]
+
+[[package]]
 name = "bench"
 version = "0.1.6"
 dependencies = [
@@ -323,6 +332,7 @@ version = "0.1.6"
 dependencies = [
  "byte-size",
  "fatfs-parse",
+ "fs-session",
  "ipc",
  "namespace-protocol",
  "recv-pool",
@@ -334,6 +344,7 @@ dependencies = [
 name = "fatfs-parse"
 version = "0.1.6"
 dependencies = [
+ "fs-session",
  "ipc",
 ]
 
@@ -379,6 +390,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs-session"
+version = "0.1.6"
+dependencies = [
+ "ipc",
+ "namespace-protocol",
+ "syscall",
+ "syscall-abi",
+]
+
+[[package]]
 name = "fsbench"
 version = "0.1.6"
 dependencies = [
@@ -395,6 +416,7 @@ version = "0.1.6"
 name = "fuzz-targets"
 version = "0.1.6"
 dependencies = [
+ "app-manifest",
  "boot-firmware",
  "boot-protocol",
  "devmgr-firmware",
@@ -410,6 +432,7 @@ dependencies = [
  "namespace-protocol",
  "objsig",
  "sessiond-config",
+ "sessiond-owners",
  "storage-statement",
  "svcmgr-defs",
  "vfsd-gpt",
@@ -1111,6 +1134,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sessiond-owners"
+version = "0.1.6"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
 name = "sessiond-table"
 version = "0.1.6"
 
@@ -1430,6 +1460,7 @@ dependencies = [
  "vfsd-gpt",
  "vfsd-grant",
  "vfsd-root-backend",
+ "vfsd-session",
  "vfsd-swap",
 ]
 
@@ -1451,6 +1482,13 @@ version = "0.1.6"
 dependencies = [
  "namespace-protocol",
  "restart-budget",
+]
+
+[[package]]
+name = "vfsd-session"
+version = "0.1.6"
+dependencies = [
+ "ipc",
 ]
 
 [[package]]
@@ -1541,6 +1579,7 @@ dependencies = [
 name = "xtask"
 version = "0.1.6"
 dependencies = [
+ "app-manifest",
  "bench",
  "boot-policy",
  "boot-protocol",

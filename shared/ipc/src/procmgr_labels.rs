@@ -2286,7 +2286,7 @@ mod proofs
     /// Every `QUERY_IDENTITY` answer, unrecorded or a record of any flags
     /// `IDENTITY_RECORDED` is among and names of up to 9 bytes, encoded in a
     /// reply of any label, is read back as it was built. Bounds as for
-    /// [`every_app_target_is_read_back_as_it_was_built`].
+    /// [`every_app_entry_is_read_back_as_it_was_built`].
     #[kani::proof]
     #[kani::unwind(10)]
     fn every_identity_answer_is_read_back_as_it_was_built()

@@ -421,7 +421,13 @@ queues' wait set. A create that waits on a slow file server, on memmgr, or on th
 worker; the others go on serving, and the reaper goes on reaping. A file server is the creator's to
 choose, so each call on a caller-supplied file cap is bounded at `FILE_CAP_CALL_TIMEOUT_MS` (10 s),
 past which the create, or the verified read (`READ_VERIFIED`), fails with `IO_ERROR`
-([docs/ipc-interface.md](docs/ipc-interface.md) § Label 13: `CREATE_FROM_FILE`). A `SNAPSHOT`
+([docs/ipc-interface.md](docs/ipc-interface.md) § Label 13: `CREATE_FROM_FILE`). An app read
+(`READ_APP_FILE`) waits on the directory server its sender chose in the same way, each call bounded
+by what remains of the request's 30 s deadline (`APP_REQUEST_DEADLINE_MS`) as well. A sender has
+one app read in flight at most, and an app read is refused while three requests wait on servers
+their senders chose, file creates and verified reads counted among them, so app reads never take
+the last worker (`process_table::client_waits`; [docs/ipc-interface.md](docs/ipc-interface.md)
+§ Label 38: `READ_APP_FILE`). A `SNAPSHOT`
 or a `CHECKPOINT` holds one worker, and the target's address space, for its capture; each call on
 the account the sender presents is bounded at `ACCOUNT_CALL_TIMEOUT_MS` (10 s) in the same way, and
 under the hold the worker calls only memmgr and writes no log line, so no held target can stall it
@@ -452,6 +458,10 @@ The shared state is behind these locks:
   gone, so two registrations cannot both find no registrant. A registration holds it across its
   park call to the crash decliner, which answers without taking any lock.
 - The `CSpace` top-up lock (§ CSpace headroom) is only tried, never waited on.
+- The seal-cache lock guards the seal cache (`process_table::app_read::SealCache`), whose holder
+  looks a seal's root up and copies it, or stores one, and the client-waits lock guards the count
+  of requests waiting on servers their senders chose (`process_table::client_waits`), whose holder
+  counts. Neither holder takes another lock or makes a call.
 - The logd-queue lock guards the cap on logd's death queue (`process::LOGD_DEATH_EQ`). Its holder
   makes one non-blocking syscall, a death forward's post or a `REGISTER_DEATH_EQ` swap, takes no
   other lock, and makes no IPC call, so a registration that replaces the queue never deletes a cap

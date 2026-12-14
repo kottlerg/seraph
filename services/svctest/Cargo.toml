@@ -50,6 +50,7 @@ logd-slot-table = { path = "../logd/slot-table" }
 # std's copy and svctest's real log stream are untouched.
 log = { path = "../../shared/log" }
 namespace-protocol = { path = "../../shared/namespace-protocol" }
+objsig = { path = "../../shared/objsig" }
 # `Pmu`, `PmuEvent` and `PmuMode`: the pmu_authority phase describes the CPU's
 # counters through the copy svcmgr delivers and names the events it opens.
 pmu = { path = "../../shared/pmu", features = ["client"] }

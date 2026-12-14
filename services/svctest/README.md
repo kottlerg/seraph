@@ -238,6 +238,10 @@ services/svctest/
         │                      #   a round trip, the refusals, one region per cap, the bound,
         │                      #   many grants' regions, unregistration, a killed child's
         │                      #   registration ended
+        ├── app_read.rs        # procmgr's read of an app's file by its seal: a program file
+        │                      #   returned as stored, an unlisted name refused, each refusal
+        │                      #   fixture refused as its defect says, and more seals than
+        │                      #   the seal cache holds each read twice
         ├── verified_read.rs   # procmgr's verified read of a data file: the body returned and
         │                      #   charged while held, the build's root pin reported; another
         │                      #   name, another role, a flipped byte, no signature, past the

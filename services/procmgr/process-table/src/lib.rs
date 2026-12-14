@@ -24,10 +24,12 @@
 //! process registers with their crash badges ([`threads`]), and the
 //! registered crash service with its registration's generation
 //! ([`crash_registrant`]), the signature policy each creator's record
-//! carries ([`sign_policy`]), the requests refused while procmgr's own
-//! `CSpace` is short of its headroom ([`headroom_refusal`]), which pages of an
-//! image the instances of one binary share and the table of the objects that
-//! hold them ([`image_share`]), and the process tree: each entry's parent, the
+//! carries ([`sign_policy`]), the checks and the seal cache of an app's
+//! file reads ([`app_read`]), the count of the requests waiting on servers
+//! their senders chose ([`client_waits`]), the requests refused while
+//! procmgr's own `CSpace` is short of its headroom ([`headroom_refusal`]),
+//! which pages of an image the instances of one binary share and the table
+//! of the objects that hold them ([`image_share`]), and the process tree: each entry's parent, the
 //! marking of a subtree a destroy has begun on, and the re-parenting or
 //! containment at a process's end ([`ProcessTable::doom_subtree`],
 //! [`ProcessTable::take_ended`]), and the count of the teardowns whose steps
@@ -1376,7 +1378,8 @@ impl Creator
     /// node handle are top-level reserve nodes (init's own record parents no
     /// process), a charged child sits under the handle's node outside the
     /// reserve, it may ask for a phys-class child, and its creates may load
-    /// every role a process runs in ([`sign_policy::LOADABLE`]).
+    /// every role a process runs in, its policy holding the app role besides
+    /// ([`sign_policy::LOADABLE`]).
     pub const UNBADGED: Creator = Creator {
         band_max: ipc::sched_policy::PROCMGR_PRIORITY,
         memmgr_badge: 0,

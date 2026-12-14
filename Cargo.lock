@@ -1262,6 +1262,7 @@ dependencies = [
  "mem-fill",
  "memmgr-free-pool",
  "namespace-protocol",
+ "objsig",
  "oomd-policy",
  "pmu",
  "process-abi",

@@ -311,6 +311,8 @@ fn add(service: u64, key: u64, receive: u64, send: u64, ipc_buf: *mut u64)
         }
         Unreached::Failed
     })?;
+    // The reply carries no cap; any it does is deleted unread.
+    super::delete_caps(reply.caps());
     match fs_labels::endpoint_reply(&reply)
     {
         Some(EndpointReply::Done) => Ok(()),
@@ -376,10 +378,11 @@ fn end_endpoints(endpoints: &[Endpoint], failed: &mut Vec<u64>, ipc_buf: *mut u6
         let reply = unsafe {
             ipc::ipc_call_timeout(endpoint.service, &msg, ipc_buf, FALLTHROUGH_TIMEOUT_MS)
         };
-        let ended = reply
-            .ok()
-            .and_then(|reply| fs_labels::endpoint_reply(&reply))
-            .is_some_and(|reply| reply == EndpointReply::Done);
+        let ended = reply.is_ok_and(|reply| {
+            // The reply carries no cap; any it does is deleted unread.
+            super::delete_caps(reply.caps());
+            fs_labels::endpoint_reply(&reply) == Some(EndpointReply::Done)
+        });
         if !ended
         {
             std::os::seraph::log!(warn: "session: a driver did not end an endpoint");

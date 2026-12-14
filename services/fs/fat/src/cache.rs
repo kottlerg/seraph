@@ -171,7 +171,8 @@ static RUN_BUFFER: OnceLock<DeviceBuffer> = OnceLock::new();
 /// A device buffer: its Memory cap, the VA it is mapped at, its length, and
 /// the region cap its registration returned.
 ///
-/// Each buffer is used by one thread only: the dispatch thread mounts
+/// Each buffer is used by one thread at a time, under the driver lock: the
+/// dispatching thread mounts
 /// ([`PageCache::register_regions`]) and calls [`PageCache::write_run`],
 /// [`PageCache::reload_sector`] and [`PageCache::acquire_page_run`], the
 /// users of the buffers, and the eviction worker touches the cache only
@@ -277,7 +278,7 @@ struct CacheSlot
     /// `CSpace` slot index of the Memory cap backing this cache page; 0 when
     /// the slot has no page.
     ///
-    /// Written by the dispatch thread when the slot takes, swaps or gives
+    /// Written by the dispatching thread when the slot takes, swaps or gives
     /// back its page. Synchronisation is via the slot `refcount` `AcqRel`
     /// pair: readers load `memory_cap` only after a successful refcount
     /// bump.
@@ -304,7 +305,7 @@ struct Page
 }
 
 /// Pages the cache holds beyond its slots (module docs § Reuse of a page a
-/// client mapped). Only the dispatch thread, which picks victims, touches it.
+/// client mapped). Only the dispatching thread, which picks victims, touches it.
 struct Quarantine
 {
     /// Pages taken out of a slot while a client still mapped them.
@@ -322,16 +323,16 @@ pub struct PageCache
     /// gave its page back ([`Self::release_idle_pages`]) or a swap lost it.
     slots: Box<[CacheSlot]>,
     /// The provisioned mark: slots below it have taken a page at least once,
-    /// in index order. Written only by the dispatch thread, the one that fills
+    /// in index order. Written only by the dispatching thread, the one that fills
     /// slots.
     provisioned: AtomicUsize,
     /// The slots that hold a page (`region_id` not 0), counted as a slot
-    /// takes or gives back its page. Written only by the dispatch thread.
+    /// takes or gives back its page. Written only by the dispatching thread.
     pages: AtomicUsize,
     /// Each cached page's LBA-base and its slot: the slots whose
     /// `page_lba_base` names a page, kept with it by [`Self::set_page_base`],
     /// through which a lookup finds a page in the same instructions wherever
-    /// its slot is (module docs § Lookup). Only the dispatch thread, which
+    /// its slot is (module docs § Lookup). Only the dispatching thread, which
     /// fills and empties slots, touches it; the lock makes the sharing
     /// explicit.
     index: Mutex<PageIndex>,
@@ -351,12 +352,12 @@ pub struct PageCache
     quarantine: Mutex<Quarantine>,
     /// [`Self::pick_victim`]'s per-slot skip marks, one per slot, allocated
     /// at init so an eviction, which runs when memory is short, allocates
-    /// nothing. Only the dispatch thread picks victims; the lock makes the
+    /// nothing. Only the dispatching thread picks victims; the lock makes the
     /// sharing explicit.
     victim_skips: Mutex<Box<[bool]>>,
     /// Set when a page acquisition found every slot held, for whichever
     /// request it served: a memory-cap read's page, or a FAT, directory, or
-    /// inline-read sector. The dispatch loop takes it
+    /// inline-read sector. A dispatching thread takes it
     /// ([`Self::take_pressure`]) and queues a held page for eviction, so
     /// pressure met on any path relieves the cache.
     pressure: AtomicBool,
@@ -665,7 +666,7 @@ impl PageCache
     /// Give a slot with no page its page, returning its index, or `None`
     /// when every slot has one or memmgr refuses a page. A slot below the
     /// provisioned mark that holds no page is taken first, so the mark moves
-    /// only when none is left. Called only by the dispatch thread on a miss,
+    /// only when none is left. Called only by the dispatching thread on a miss,
     /// and only that thread gives a slot a page or takes it away, so there
     /// is no race on `provisioned` or on the slot.
     fn provision(&self, ipc_buf: *mut u64) -> Option<usize>
@@ -712,7 +713,8 @@ impl PageCache
     /// Give memmgr back the pages the cache holds idle (module docs § Release
     /// under memory pressure): the page of each slot that no reference holds
     /// and no client maps, but the `RELEASE_KEEP` most recently used, and
-    /// every spare page of the quarantine. Returns how many pages memmgr took back. Called only by the dispatch thread,
+    /// every spare page of the quarantine. Returns how many pages memmgr took
+    /// back. Called only by the dispatching thread,
     /// the only one that takes a slot reference or gives a slot a page; the
     /// eviction worker only drops references, so a slot found unreferenced
     /// stays so for the call.
@@ -1109,7 +1111,7 @@ impl PageCache
     }
 
     /// Whether the page at `page_lba_base` is cached. Takes no reference:
-    /// only the dispatch thread fills or empties a slot, so the answer holds
+    /// only the dispatching thread fills or empties a slot, so the answer holds
     /// until that thread next acquires a page.
     pub fn contains_page(&self, page_lba_base: u64) -> bool
     {
@@ -1367,8 +1369,9 @@ impl PageCache
         let slot = self.slots.get(i)?;
         slot.refcount.fetch_add(1, Ordering::AcqRel);
         // Re-check after the bump: a concurrent eviction could have just
-        // refilled the slot with another page. The single-threaded fs of
-        // today never hits this, but the pattern is forward-compatible.
+        // refilled the slot with another page. The driver lock serves one
+        // request at a time, so this does not happen today, but the pattern is
+        // forward-compatible.
         if slot.page_lba_base.load(Ordering::Acquire) != page_lba_base
         {
             slot.refcount.fetch_sub(1, Ordering::AcqRel);
@@ -1735,14 +1738,14 @@ pub fn device_gone() -> bool
 }
 
 /// Nanoseconds the block calls have taken since the driver started
-/// ([`block_call`]), and how many there were: the dispatch loop reads them
+/// ([`block_call`]), and how many there were: the dispatching thread reads them
 /// around a request, so a slow request's line says how much of its time the
 /// block device took (`held` module).
 static BLOCK_CALL_NANOS: AtomicU64 = AtomicU64::new(0);
 static BLOCK_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// The time the block calls have taken since the driver started, and their
-/// count. Only the dispatch thread makes block calls, so the difference of
+/// count. Only the dispatching thread makes block calls, so the difference of
 /// two reads around a request is that request's own.
 pub fn block_call_totals() -> (Duration, u64)
 {

@@ -140,10 +140,10 @@ use crate::svcmgr_labels::{
 use crate::vfsd_bootstrap::{BOOT_DEVICE_WORDS, BootDevice};
 use crate::{
     IpcMessage, LOG_LABELS_VERSION, acpid_labels, bootstrap_errors, crashd_labels,
-    devmgr_dma_labels, devmgr_errors, devmgr_labels, fb_labels, input_labels, log_labels,
-    memmgr_errors, memmgr_grant_layout, memmgr_labels, name_block, pwrmgr_labels, rtc_labels,
-    serial_labels, sessiond_labels, stop_labels, stream_labels, svcmgr_labels, swapd_labels,
-    vfsd_labels,
+    devmgr_dma_labels, devmgr_errors, devmgr_labels, fb_labels, fs_labels, input_labels,
+    log_labels, memmgr_errors, memmgr_grant_layout, memmgr_labels, name_block, pwrmgr_labels,
+    rtc_labels, serial_labels, sessiond_labels, stop_labels, stream_labels, svcmgr_labels,
+    swapd_labels, vfsd_labels,
 };
 
 /// Words of an input before a message's data words: its label, its shape
@@ -2672,8 +2672,9 @@ pub(crate) fn client_gates_hold(opcode: u64, raw: u64, more: u16)
 
 /// The request gate's checks on `msg`, badged `badge`: each table of
 /// sessiond's, its service endpoint's, its stop endpoint's and its bootstrap
-/// endpoint's, and vfsd's session-minter table, decides it as
-/// [`request_gate_holds`] says, a badge holding `shape`'s bytes 6 and 7 as
+/// endpoint's, vfsd's session-minter table, procmgr's app table, and an fs
+/// driver's per-session endpoint table, decides it as [`request_gate_holds`]
+/// says, a badge holding `shape`'s bytes 6 and 7 as
 /// rights too admitted as one without them, and `shape`'s bytes 2 to 5 read as
 /// two rights sets intersect as [`rights_intersect_holds`] says.
 fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
@@ -2684,7 +2685,9 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
     request_gate_holds(&sessiond_labels::BOOTSTRAP_TABLE, msg, badge, more);
     request_gate_holds(&vfsd_labels::MINTER_TABLE, msg, badge, more);
     request_gate_holds(&crate::procmgr_labels::APP_TABLE, msg, badge, more);
+    request_gate_holds(&fs_labels::ENDPOINT_TABLE, msg, badge, more);
     minter_requests_hold(msg, badge);
+    fs_endpoint_requests_hold(msg);
     // Four session-minter requests carry no data word, so no input whose
     // `data[0]` is a minter's badge reaches their decode: each request is
     // also checked on both minters' badges.
@@ -2781,6 +2784,111 @@ pub(crate) fn minter_request_decodes(
             None
         }
     }
+}
+
+/// An fs driver's per-session endpoint requests and replies
+/// (`services/fs/docs/fs-driver-protocol.md` § Per-session endpoints), on
+/// `msg`: an un-badged request [`fs_labels::ENDPOINT_TABLE`] admits is read
+/// by [`fs_labels::decode_endpoint`] with a nonzero key, or refused with one
+/// of its two codes; what it reads, sent again as
+/// [`fs_labels::endpoint_message`] builds it, is read back the same; and
+/// [`fs_labels::endpoint_reply`] reads a reply as done exactly when it is
+/// `SUCCESS` with no data word and no cap, and as refused exactly when its
+/// label is one of [`fs_labels::ENDPOINT_REFUSALS`] with neither.
+pub(crate) fn fs_endpoint_requests_hold(msg: &IpcMessage)
+{
+    fs_endpoint_request_reads_back(msg);
+    fs_endpoint_reply_reads_what_it_carries(msg);
+}
+
+/// [`fs_endpoint_requests_hold`]'s first part: a request the table admits
+/// is read back as it was built, or refused with one of the decoder's codes.
+pub(crate) fn fs_endpoint_request_reads_back(msg: &IpcMessage)
+{
+    use fs_labels::{ENDPOINT_TABLE, decode_endpoint, endpoint_message};
+    let Some(request) = fs_endpoint_request_decodes(msg)
+    else
+    {
+        return;
+    };
+    let sent = endpoint_message(&request);
+    assert!(
+        sent.label == msg.label && sent.caps() == msg.caps(),
+        "a per-session endpoint request was built with another label or other caps"
+    );
+    let again = gate::gate_with(&ENDPOINT_TABLE, &sent, |_| {})
+        .ok()
+        .and_then(|admitted| decode_endpoint(&admitted).ok());
+    assert!(
+        again == Some(request),
+        "a per-session endpoint request was not read back as it was built"
+    );
+}
+
+/// An un-badged request on `msg` that the per-session endpoint table admits
+/// is read with a nonzero key, or refused with one of the decoder's codes:
+/// the read, when there is one.
+pub(crate) fn fs_endpoint_request_decodes(msg: &IpcMessage) -> Option<fs_labels::EndpointRequest>
+{
+    use fs_labels::{ENDPOINT_TABLE, EndpointRequest, decode_endpoint};
+    let msg = IpcMessage { badge: 0, ..*msg };
+    let admitted = gate::gate_with(&ENDPOINT_TABLE, &msg, |_| {}).ok()?;
+    match decode_endpoint(&admitted)
+    {
+        Ok(request) =>
+        {
+            let (EndpointRequest::Add { key, .. } | EndpointRequest::End { key }) = request;
+            assert!(
+                key != 0 && key == msg.word(1),
+                "a per-session endpoint request was read with another key"
+            );
+            assert!(
+                msg.word(0) == u64::from(crate::FS_LABELS_VERSION),
+                "a per-session endpoint request of another version was read"
+            );
+            Some(request)
+        }
+        Err(code) =>
+        {
+            assert!(
+                matches!(
+                    code,
+                    crate::fs_errors::LABEL_VERSION_MISMATCH | crate::fs_errors::INVALID_ARGUMENT
+                ),
+                "a per-session endpoint request was refused with another code"
+            );
+            None
+        }
+    }
+}
+
+/// [`fs_endpoint_requests_hold`]'s second part: `msg` read as a driver's
+/// reply to a per-session endpoint request is done, refused or failed by its
+/// label, its data words and its caps alone.
+pub(crate) fn fs_endpoint_reply_reads_what_it_carries(msg: &IpcMessage)
+{
+    use fs_labels::{ENDPOINT_REFUSALS, EndpointReply, endpoint_reply};
+    let bare = msg.word_count() == 0 && msg.caps().is_empty();
+    let expected = if !bare
+    {
+        None
+    }
+    else if msg.label == crate::fs_errors::SUCCESS
+    {
+        Some(EndpointReply::Done)
+    }
+    else if ENDPOINT_REFUSALS.contains(&msg.label)
+    {
+        Some(EndpointReply::Refused(msg.label))
+    }
+    else
+    {
+        None
+    };
+    assert!(
+        endpoint_reply(msg) == expected,
+        "a driver's per-session endpoint reply was read as other than it carries"
+    );
 }
 
 /// The value of the lower-case hexadecimal digit `d`.

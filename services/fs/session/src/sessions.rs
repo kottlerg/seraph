@@ -332,7 +332,10 @@ impl<I: PageSource> Sessions<I>
     // ── sessions ─────────────────────────────────────────────────────────
 
     /// Start a session in `grant`, its first page, with its charge-only
-    /// handle and the parent of its liveness cap. Returns its id.
+    /// handle and the parent of its liveness cap, started on the endpoint
+    /// `endpoint` names (`crate::endpoints::tag_of`; zero for the driver's
+    /// service endpoint), which [`Self::end_sessions_on`] ends it with.
+    /// Returns its id.
     ///
     /// # Errors
     ///
@@ -344,6 +347,7 @@ impl<I: PageSource> Sessions<I>
         grant: Grant,
         handle: u64,
         liveness: u64,
+        endpoint: u64,
     ) -> Result<u64, SessionRefusal>
     {
         let page = self
@@ -356,7 +360,11 @@ impl<I: PageSource> Sessions<I>
             .new_session(page, grant.words(), handle, liveness);
         match started
         {
-            Ok(l) => Ok(self.sessions.id_of(l)),
+            Ok(l) =>
+            {
+                self.sessions.set_endpoint(l, endpoint);
+                Ok(self.sessions.id_of(l))
+            }
             Err(e) =>
             {
                 self.sessions.store_mut().unmap(page);
@@ -521,6 +529,23 @@ impl<I: PageSource> Sessions<I>
         };
         self.end_session(l, driver);
         true
+    }
+
+    /// End every session started on the endpoint `endpoint` names, as the
+    /// end of that endpoint does: every cap minted on it is revoked by then,
+    /// so no request can reach the sessions again. Returns how many ended.
+    pub fn end_sessions_on(&mut self, endpoint: u64, driver: &impl Driver) -> usize
+    {
+        let mut ended = 0usize;
+        for session in self.sessions.sessions()
+        {
+            if self.sessions.endpoint_of(session) == endpoint
+            {
+                self.end_session(session, driver);
+                ended = ended.saturating_add(1);
+            }
+        }
+        ended
     }
 
     /// End the session `session` names: release each of its opens, revoke

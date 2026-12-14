@@ -19,8 +19,8 @@ fat/
 │   ├── crash-safety.md         # Per-op write ordering and post-crash visible states
 │   └── storage-layout.md       # Allocator, directory mutation, page cache, NodeTable, eviction
 └── src/
-    ├── main.rs                 # Dispatch loop, pressure thread, FS_* handlers, write engine
-    ├── held.rs                 # Slow-request line of the dispatch loop
+    ├── main.rs                 # Service loop, pressure thread, FS_* handlers, write engine
+    ├── held.rs                 # Slow-request line of a dispatching thread
     ├── bpb.rs                  # BPB parser, FatState fields
     ├── alloc.rs                # Cluster allocator, FAT-mirror writes, FSInfo flush
     ├── dir.rs                  # Directory walks and mutation (insert/remove/rename)
@@ -43,6 +43,8 @@ Each label's wire shape and error set are specified in
 |---|---|---|
 | `FS_MOUNT` | yes | vfsd's BPB-validation probe at mount time |
 | `FS_UNMOUNT` | yes | vfsd's unmount: refused `BUSY` while an open is live unless forced, else every open released, every session ended, and the driver exits |
+| `FS_ADD_SESSION_ENDPOINT` | yes | serve the endpoint vfsd made for one of its sessions (§ Per-session endpoints) |
+| `FS_END_SESSION_ENDPOINT` | yes | stop serving it: out of its wait set, its caps deleted, every session started on it ended |
 | `NS_LOOKUP` / `NS_FORWARD` / `NS_STAT` / `NS_READDIR` | no | namespace dispatch |
 | `FS_SESSION` | no | start a session whose records live in pages charged to the client's node, on a node cap |
 | `FS_OPEN` | no | mint a per-open cap on a file cap, in the session the request's session cap names |
@@ -101,12 +103,42 @@ device's logical blocks, 512 to 4096 bytes. Each component's behavior is specifi
 
 ---
 
+## Per-session endpoints
+
+vfsd reaches fatfs for each of its sessions on an endpoint it makes for that session
+([fs-driver-protocol.md](../docs/fs-driver-protocol.md) § Per-session endpoints). fatfs keeps each
+in a slot of a fixed table (`fs_session::endpoints`), and mints every cap a request returns on
+the endpoint the request came in on, so a session's node, open and filesystem-session caps die
+with vfsd's revoke at the session's end.
+
+| Bound | Value | Refusal |
+|---|---|---|
+| Per-session endpoints | 1024 (`MAX_SESSION_ENDPOINTS`, vfsd's session bound) | `TOO_MANY_OPEN` |
+| Endpoints per wait set and receive thread | 64 (`ENDPOINTS_PER_SET`) | — |
+| Receive threads for per-session endpoints | 16 (`MAX_ENDPOINT_SETS`), each made with its set at the set's first endpoint and kept | `OUT_OF_MEMORY` when one cannot be made |
+
+The table is on fatfs's heap, made at start; a wait set's object and its thread's stack are
+fatfs's own memory. vfsd hands no charge handle with an endpoint: a session's records are charged
+to the node its `FS_SESSION` names.
+
+## Dispatch
+
+The service loop, on `main`'s thread, receives on the service endpoint, and each wait set's receive
+thread on its per-session endpoints. A thread serves a request, sends its reply and does the work
+between turns (an eviction enqueue, a session sweep, a pressure release) under one driver lock, so
+one request of a mount is served at a time, whichever endpoint it came in on. A receive thread whose
+request found the block device gone wakes the service loop, which ends the driver once that reply is
+sent ([fs-driver-protocol.md](../docs/fs-driver-protocol.md) § Loss of the block device).
+
+---
+
 ## Slow requests
 
-One thread serves every request of a mount, so a request it holds delays every request queued
-behind it. A request held 5 seconds or longer, from its receipt to the end of its turn, which can
-come before a reply left for the next receive is sent, is logged once that turn ends, as a warning
-naming its label and saying how much of its time its block calls took and how many it made:
+One request of a mount is served at a time, under the driver lock, so a request that runs long
+delays every request queued behind it. A request held 5 seconds or longer, from its receipt to the
+end of its turn, which can come before a reply left for the next receive is sent, is logged once
+that turn ends, as a warning naming its label and
+saying how much of its time its block calls took and how many it made:
 
 ```text
 slow request: FS_REMOVE label=14 held=12034 ms block_time=11870 ms block_calls=2311

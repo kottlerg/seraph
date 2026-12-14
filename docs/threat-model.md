@@ -195,26 +195,30 @@ service executes as built, since procmgr verified it.
 - A fatal service's inputs follow the four rules of [supervision.md](supervision.md) § Fatal
   Services, against this attacker as client and as server. (1) Each decoder of less-trusted input
   carries a property, a fuzz target and proofs: the request decoders of `shared/ipc` and
-  `shared/namespace-protocol` listed below, and vfsd's partition-table decoder
-  (`services/vfsd/gpt`, § Disk Images). (2) Each wait on a less-trusted server is bounded: vfsd's
-  mount probe (`PROBE_TIMEOUT_MS` in `services/vfsd/src/driver.rs`), its fall-through calls and
-  its `FS_UNMOUNT` (`FALLTHROUGH_TIMEOUT_MS`, `FS_UNMOUNT_TIMEOUT_MS` in
-  `services/vfsd/src/main.rs`); procmgr's calls on a caller-supplied file capability
+  `shared/namespace-protocol` listed below, and vfsd's partition-table decoder (`services/vfsd/gpt`,
+  § Disk Images). (2) Each wait on a less-trusted server is bounded: vfsd's mount probe
+  (`PROBE_TIMEOUT_MS` in `services/vfsd/src/driver.rs`), its fall-through calls and its `FS_UNMOUNT`
+  (`FALLTHROUGH_TIMEOUT_MS`, `FS_UNMOUNT_TIMEOUT_MS` in `services/vfsd/src/main.rs`), and its
+  `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`FALLTHROUGH_TIMEOUT_MS`,
+  `services/vfsd/src/sessions/drivers.rs`); procmgr's calls on a caller-supplied file capability
   (`FILE_CAP_CALL_TIMEOUT_MS` in `services/procmgr/src/image.rs`), each app read's calls on the
   app's directory within one deadline for the request (`APP_REQUEST_DEADLINE_MS` in
   `services/procmgr/process-table/src/app_read.rs`), and its calls on a snapshot's account
   (`ACCOUNT_CALL_TIMEOUT_MS` in `services/procmgr/src/snapshot.rs`); svcmgr's emergency writes to
-  the serial driver (`services/svcmgr/src/emergency.rs`); and every log call
-  (`LOG_CALL_TIMEOUT_MS` in `shared/log/src/lib.rs`). (3) Each per-client resource is bounded:
-  a process's registered threads in procmgr (`REGISTERED_THREADS_MAX`, refused in
+  the serial driver (`services/svcmgr/src/emergency.rs`); and every log call (`LOG_CALL_TIMEOUT_MS`
+  in `shared/log/src/lib.rs`). (3) Each per-client resource is bounded: a process's registered
+  threads in procmgr (`REGISTERED_THREADS_MAX`, refused in
   `services/procmgr/process-table/src/threads.rs`), its app reads in flight, one per sender and
   three in all, so they never hold every request worker (`WAITS_MAX` in
-  `services/procmgr/process-table/src/client_waits.rs`), and a device's DMA mappings in devmgr
-  (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`). (4) A reply from a
+  `services/procmgr/process-table/src/client_waits.rs`), a device's DMA mappings in devmgr
+  (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`), the drivers a session
+  reaches on endpoints of its own in vfsd (`MAX_SESSION_DRIVERS` in
+  `services/vfsd/session/src/drivers.rs`), and the per-session endpoints a filesystem driver serves
+  (`MAX_SESSION_ENDPOINTS` in `services/fs/session/src/endpoints.rs`). (4) A reply from a
   less-trusted server decodes under rule 1: no reply decode meets it whole yet; the nearest is a
   lookup reply's consumed count and kind (`PathWalk::advance` in
-  `shared/namespace-protocol/src/client.rs`), which `walk` in `shared/ns-client/src/lib.rs` runs
-  for devmgr and vfsd (Gaps).
+  `shared/namespace-protocol/src/client.rs`), which `walk` in `shared/ns-client/src/lib.rs` runs for
+  devmgr and vfsd (Gaps).
 
 **Fuzz targets and proof harnesses.**
 
@@ -244,15 +248,17 @@ service executes as built, since procmgr verified it.
   `shared/ipc/fuzz/ipc/seeds/`: logd's decode of a `STREAM_RECORD` payload and of its query
   requests, a client's decode of logd's query replies, the snapshot object's header, entries, thread
   records and checkpoint section, svcmgr's name and stop-source codecs, memmgr's capture descriptors
-  and destination, a request's name block (`name_block`), procmgr's create name, its
-  `READ_VERIFIED` request and reply (`procmgr_labels::ReadVerifiedRequest::decode`,
-  `ReadVerifiedReply::decode`) and its `READ_APP_FILE` request (`ReadAppFileRequest::decode`),
-  logd's sink control and flush requests and a client's decode of their replies, memmgr's grant
-  reply and label classes, a stream label, vfsd's boot device record, a stop source's candidates,
-  procmgr's process and child list entries, a PCI function word, a `MINT_CLASS_SEND` request's class
-  name, an input event word, the reason a `QUERY_PROCESS` answer gives, the request gate's decision
-  on sessiond's three tables and procmgr's app table (`shared/ipc/src/gate.rs`), and the decoders
-  inside the syscall wrappers: a creator's bootstrap round, its positional slots, its named
+  and destination, a request's name block (`name_block`), procmgr's create name, its `READ_VERIFIED`
+  request and reply (`procmgr_labels::ReadVerifiedRequest::decode`, `ReadVerifiedReply::decode`) and
+  its `READ_APP_FILE` request (`ReadAppFileRequest::decode`), logd's sink control and flush requests
+  and a client's decode of their replies, memmgr's grant reply and label classes, a stream label,
+  vfsd's boot device record, a stop source's candidates, procmgr's process and child list entries, a
+  PCI function word, a `MINT_CLASS_SEND` request's class name, an input event word, the reason a
+  `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's three tables, procmgr's
+  app table and a filesystem driver's `ENDPOINT_TABLE` (`shared/ipc/src/gate.rs`), a filesystem
+  driver's decode of `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT`
+  (`fs_labels::decode_endpoint`) and vfsd's of their reply (`fs_labels::endpoint_reply`), and the
+  decoders inside the syscall wrappers: a creator's bootstrap round, its positional slots, its named
   entries and a child's request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's
   ready, class and DMA calls (`shared/ipc/src/devmgr_client.rs`,
   `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's `MAKE_RESIDENT` and `MAKE_PRIVATE` replies
@@ -269,8 +275,9 @@ service executes as built, since procmgr verified it.
 
 **Gaps.**
 
-- Each server's dispatcher but sessiond's checks its own labels, word counts, versions and badges;
-  no shared layer checks them until the request gate's conversions
+- Each server's dispatcher checks its own labels, word counts, versions and badges, but sessiond's
+  and a filesystem driver's per-session endpoint requests, which the request gate checks; no shared
+  layer checks the rest until the request gate's conversions
   ([#1911](https://github.com/kottlerg/seraph/issues/1911) to
   [#1918](https://github.com/kottlerg/seraph/issues/1918)), and no review has yet covered every
   label of every service against this attacker. The audit of this section
@@ -885,8 +892,9 @@ servers of a session's endpoints execute as built.
   `services/vfsd`, `services/fs/fat`, `services/logd`;
   [#2137](https://github.com/kottlerg/seraph/issues/2137),
   [#2138](https://github.com/kottlerg/seraph/issues/2138),
-  [#2139](https://github.com/kottlerg/seraph/issues/2139),
-  [#2159](https://github.com/kottlerg/seraph/issues/2159)).
+  [#2159](https://github.com/kottlerg/seraph/issues/2159)). vfsd's endpoints to fatfs are built
+  ([namespace-composition.md](../services/vfsd/docs/namespace-composition.md) § Per-session driver
+  endpoints).
 - The budget split: a session's services and the servers' records for it are charged to a services
   node whose share the jobs node cannot take (`services/sessiond`;
   [#2135](https://github.com/kottlerg/seraph/issues/2135)).

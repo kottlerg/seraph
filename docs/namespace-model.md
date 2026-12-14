@@ -109,12 +109,15 @@ pattern; [session-supervision.md](session-supervision.md) § Per-session
 endpoints). Implementation status: vfsd serves sessions on such endpoints
 ([vfs-ipc-interface.md](../services/vfsd/docs/vfs-ipc-interface.md)
 § Session minter), and sessiond's creation of them at a session's start
-is [#2138](https://github.com/kottlerg/seraph/issues/2138). fatfs
-([#2139](https://github.com/kottlerg/seraph/issues/2139)) and the view
-service ([#2141](https://github.com/kottlerg/seraph/issues/2141)) are
-design intent; until then a filesystem driver mints every client's
-capabilities on its one namespace endpoint, those vfsd relays to a
-session included, and they outlive the session.
+is [#2138](https://github.com/kottlerg/seraph/issues/2138). fatfs serves
+each session on an endpoint vfsd makes for that session and driver, and
+mints the session's capabilities on it
+([namespace-composition.md](../services/vfsd/docs/namespace-composition.md)
+§ Per-session driver endpoints); a capability reached through the system
+root, outside any session, is minted on the driver's service endpoint and
+lives until the driver's teardown. The view service
+([#2141](https://github.com/kottlerg/seraph/issues/2141)) is design
+intent.
 
 Revocation of one subtree within an endpoint requires server-side
 bookkeeping (revocation epochs in the badge, or per-server

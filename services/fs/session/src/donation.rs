@@ -4,16 +4,16 @@
 // services/fs/session/src/donation.rs
 
 //! The end of a donation, which is when a driver sweeps its sessions for
-//! those whose client is gone, and the wake of the dispatch loop that its
+//! those whose client is gone, and the wake of the driver's service loop that its
 //! helper threads share.
 //!
 //! memmgr signals a Notification the driver registered
 //! (`memmgr_labels::REGISTER_DONATION_END`) when a donation the driver holds
 //! grants on ends, as it does when a client's process exits. The
 //! donation-end thread waits on it, marks a sweep pending ([`take_sweep`]),
-//! and wakes the dispatch loop with a [`LOOP_WAKE`] call ([`wake_loop`]),
-//! which the loop refuses with `UNKNOWN_OPCODE`; the loop takes the mark at
-//! the top of its next turn and sweeps ([`crate::request::sweep_sessions`]).
+//! and wakes the service loop with a [`LOOP_WAKE`] call ([`wake_loop`]),
+//! which the loop refuses with `UNKNOWN_OPCODE`; the next dispatching thread takes
+//! the mark after its turn's reply and sweeps ([`crate::request::sweep_sessions`]).
 
 use std::os::seraph::startup_info;
 use std::os::seraph::thread::BuilderExt;
@@ -22,13 +22,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ipc::{IpcMessage, fs_labels};
 
 /// Label of a helper thread's wake call, sent unbadged on the service
-/// endpoint. No service-level request uses it, so the dispatch loop refuses
+/// endpoint. No service-level request uses it, so the service loop refuses
 /// it with `UNKNOWN_OPCODE`; the turn the call costs the loop is the wake.
 pub const LOOP_WAKE: u64 = 0;
 const _: () = assert!(LOOP_WAKE != fs_labels::FS_MOUNT && LOOP_WAKE != fs_labels::FS_UNMOUNT);
 
 /// Set by the donation-end thread when memmgr signals the end of a donation;
-/// the dispatch loop takes it at the top of a turn ([`take_sweep`]).
+/// a dispatching thread takes it after its turn's reply ([`take_sweep`]).
 static SESSION_SWEEP_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// The bit memmgr signals on the donation-end Notification.
@@ -42,7 +42,7 @@ pub fn take_sweep() -> bool
     SESSION_SWEEP_PENDING.swap(false, Ordering::AcqRel)
 }
 
-/// Wake the dispatch loop with a [`LOOP_WAKE`] call on `wake`, an unbadged
+/// Wake the service loop with a [`LOOP_WAKE`] call on `wake`, an unbadged
 /// SEND on the service endpoint. A call that a stop interrupts is made
 /// again, since a second wake costs the loop one more refused request.
 /// `false` when the call fails otherwise, as it does once vfsd has revoked
@@ -139,7 +139,7 @@ fn register_donation_end(signal: u64) -> bool
 }
 
 /// Wait on `signal`; at each signal, mark a session sweep pending and wake
-/// the dispatch loop ([`wake_loop`]). Signals that arrive before the loop
+/// the service loop ([`wake_loop`]). Signals that arrive before a dispatching thread
 /// takes the mark are one sweep. Ends when the wait or the wake fails.
 fn donation_end_thread(signal: u64, wake: u64)
 {

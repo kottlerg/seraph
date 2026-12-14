@@ -10,12 +10,12 @@
 //! (services/fs/docs/fs-driver-protocol.md § Label 18, § Label 23).
 //!
 //! Each step takes the driver's sessions under their lock, and unlocks them
-//! for each memmgr call, which only the driver's dispatch thread makes: so a
-//! session's charge-only handle outlives the call, since only that thread
-//! ends a session. Each returns the `fs_errors` code the driver answers when
-//! it refuses, and leaves the reply to the driver; every cap a refused step
-//! took is deleted by it. The endpoint every badged cap is minted on is an
-//! argument, so the steps hold none of the driver's endpoints, and each
+//! for each memmgr call, which only the thread holding the driver lock makes:
+//! so a session's charge-only handle outlives the call, since only that
+//! thread ends a session. Each returns the `fs_errors` code the driver
+//! answers when it refuses, and leaves the reply to the driver; every cap a
+//! refused step took is deleted by it. The endpoint every badged cap is
+//! minted on is an argument, so the steps hold none of the driver's endpoints, and each
 //! memmgr call is made on the calling thread's IPC buffer.
 
 use std::sync::{Mutex, PoisonError};
@@ -51,7 +51,9 @@ pub struct Started
 /// sweep the sessions when `sweeps` says a sweep is due, then start a
 /// session charged through `handle`, in a first page memmgr charges to that
 /// handle's node, which the session keeps for its life, and mint its session
-/// cap on `service`, carrying `RIGHTS_EP_IDENTIFY` beside `SEND`.
+/// cap on `service`, the SEND of the endpoint the request came in on,
+/// carrying `RIGHTS_EP_IDENTIFY` beside `SEND`. The session is tagged with
+/// `endpoint`, that endpoint's tag (`Sessions::start_session`).
 ///
 /// # Errors
 /// The `fs_errors` code to answer, in the order the steps refuse:
@@ -64,6 +66,7 @@ pub struct Started
 pub fn start_session<I: PageSource>(
     handle: u64,
     service: u64,
+    endpoint: u64,
     sessions: &Mutex<Sessions<I>>,
     sweeps: &mut SweepSchedule,
     driver: &impl Driver,
@@ -96,7 +99,7 @@ pub fn start_session<I: PageSource>(
     let started = sessions
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .start_session(grant, handle, liveness.parent);
+        .start_session(grant, handle, liveness.parent, endpoint);
     let id = match started
     {
         Ok(id) => id,
@@ -288,8 +291,8 @@ fn take_page<I: PageSource>(
     {
         return Err(refusal);
     };
-    // Only the dispatch thread ends a session, so the handle outlives the
-    // call.
+    // Only the thread holding the driver lock ends a session, so the handle
+    // outlives the call.
     // SAFETY: current_ipc_buf is this thread's registered IPC buffer.
     let grant = unsafe { charged::request_page(handle, std::os::seraph::current_ipc_buf()) }
         .map_err(SessionRefusal::Refused)?;

@@ -26,9 +26,31 @@
 //!   the page leaves the node. A second end of the id, and an id never
 //!   opened, reply `NO_SESSION`. The dead-cap check covers the caps vfsd
 //!   mints on the session endpoint: roots, anchor roots and the synthetic
-//!   nodes reached from them. A driver cap a relay, a mount crossing or a
-//!   fall-through returns is minted on the driver's endpoint and outlives the
-//!   session.
+//!   nodes reached from them, and the caps a fs driver mints on the
+//!   session's own endpoint to it, which the next phase covers.
+//! - `vfsd_session_driver_caps`: an anchor root in the root filesystem and
+//!   an owner root on the `/data/owners` mount are vfsd's, minted on the
+//!   session's endpoint, and every cap reached through them is the driver's
+//!   mint on an endpoint vfsd made for that session and driver
+//!   (services/vfsd/docs/namespace-composition.md § Per-session driver
+//!   endpoints): a node walked to from the anchor, the filesystem-session cap
+//!   `FS_SESSION` replies there and the open cap `FS_OPEN` replies in that
+//!   session. The session's first reach of a driver charges the run its
+//!   endpoints are made from to the session's node. Revoking the parent kills
+//!   the roots; `END_SESSION` kills the driver's caps, ends the filesystem
+//!   session, whose page leaves the node it was charged to, and gives the run
+//!   back.
+//! - `vfsd_session_driver_sets`: [`SET_AND_ONE`] sessions, more than one
+//!   receive set of fatfs's per-session endpoints holds, each reach the
+//!   `/data/owners` driver on an endpoint of their own and are served; the
+//!   phase logs the pages the sessions' records and runs charge to their
+//!   nodes and how long the opens and reaches took.
+//! - `vfsd_session_driver_restart`: svctest kills the `/data/owners`
+//!   driver under a live session; vfsd restarts it, the directory walked to
+//!   from the session's owner root on the dead driver stays dead, and the
+//!   session's next walk from that root and its next `OWNER_ROOT` succeed on
+//!   a fresh endpoint to the new driver. svctest's cwd is set to
+//!   `/data/owners` again.
 //! - `vfsd_session_roots`: `PATH_ROOT` of a synthetic directory is served
 //!   by vfsd, `/data/owners` within it an empty directory; a root inside a
 //!   filesystem is an anchor whose requests vfsd relays to the driver;
@@ -61,9 +83,13 @@ use ipc::vfsd_labels::{
 };
 use namespace_protocol::NamespaceRights;
 
+use super::fs_sessions::{charge_handle, sub_node};
 use super::node_handle::{expect, handle_of, node_usage, notification};
-use super::unmount::{OWNERS, force_unmount_data, mount_data, set_cwd_to_owners};
+use super::unmount::{
+    OWNERS, data_drivers, force_unmount_data, mount_data, new_data_driver, set_cwd_to_owners,
+};
 use crate::bootstrap::Caps;
+use crate::ipc_util::fs::{fs_open_in, fs_session};
 use crate::ipc_util::ns::{ns_lookup, ns_stat};
 use crate::runner::Phase;
 
@@ -77,6 +103,18 @@ pub fn phases() -> &'static [Phase]
         Phase {
             name: "vfsd_session_roots",
             run: roots_phase,
+        },
+        Phase {
+            name: "vfsd_session_driver_caps",
+            run: driver_caps_phase,
+        },
+        Phase {
+            name: "vfsd_session_driver_sets",
+            run: driver_sets_phase,
+        },
+        Phase {
+            name: "vfsd_session_driver_restart",
+            run: driver_restart_phase,
         },
         Phase {
             name: "vfsd_session_reset",
@@ -111,6 +149,15 @@ const ALL: u32 = NamespaceRights::ALL.raw();
 
 /// The owner the roots phase opens a directory for.
 const OWNER: OwnerId = OwnerId(*b"svctest-owner-01");
+
+/// How many sessions [`driver_sets_phase`] holds at once: one more than
+/// the per-session endpoints of one fatfs receive set
+/// (services/fs/fat/README.md), so at least one is served by a second set.
+const SET_AND_ONE: usize = 65;
+
+/// How long [`driver_restart_phase`] waits, at most, for vfsd's restart of
+/// the `/data/owners` driver. A test wait bound, long against a restart.
+const RESTART_WAIT: Duration = Duration::from_secs(30);
 
 /// Call `cap` with `msg`, bounded by [`CALL_BOUND_MS`].
 fn call(cap: u64, msg: &IpcMessage, what: &str) -> IpcMessage
@@ -548,6 +595,235 @@ fn reset_phase(caps: &Caps)
         );
     }
     std::os::seraph::log!("{phase}: RESET_SESSIONS ended the minter's 2 sessions");
+}
+
+/// See the module documentation.
+fn driver_caps_phase(caps: &Caps)
+{
+    let phase = "vfsd_session_driver_caps";
+    let minter = minter_of(caps, phase);
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let session = open(minter, phase);
+    let opened_pages = node_usage(session.node, phase).2;
+
+    let tests =
+        path_root(minter, &session, "/system/tests", ALL, vfsd_errors::SUCCESS).unwrap_or(0);
+    let run = node_usage(session.node, phase)
+        .2
+        .saturating_sub(opened_pages);
+    assert!(
+        (1..NODE_MAX).contains(&run),
+        "{phase}: the first reach of a driver charged {run} pages to the session's node"
+    );
+    let (file, _, _) = ns_lookup(tests, b"svctest", u64::from(ALL), ipc_buf)
+        .unwrap_or_else(|e| panic!("{phase}: NS_LOOKUP of svctest replied {e:#x}"));
+    let fs_node = sub_node(
+        std::os::seraph::startup_info().memmgr_endpoint,
+        NODE_MAX,
+        phase,
+    );
+    let (fs_session_cap, liveness) = fs_session(file, charge_handle(fs_node, phase), ipc_buf)
+        .unwrap_or_else(|e| panic!("{phase}: FS_SESSION replied {e:#x}"));
+    let _ = syscall::cap_delete(liveness);
+    let opened = fs_open_in(file, fs_session_cap, 0, ipc_buf)
+        .unwrap_or_else(|e| panic!("{phase}: FS_OPEN replied {e:#x}"));
+    let owner = owner_root(minter, &session, OWNER, vfsd_errors::SUCCESS).unwrap_or(0);
+    // vfsd's roots are minted on the session's endpoint, the driver's caps on
+    // the session's endpoint to the driver, which END_SESSION revokes.
+    let roots = [
+        (tests, "the /system/tests anchor root"),
+        (owner, "the owner root"),
+    ];
+    let drivers = [
+        (file, "the node walked to from the anchor"),
+        (fs_session_cap, "the filesystem-session cap"),
+        (opened, "the open cap"),
+    ];
+    let held = [roots[0], roots[1], drivers[0], drivers[1], drivers[2]];
+    for (cap, shown) in held
+    {
+        assert!(
+            answered(cap, CALL_BOUND_MS),
+            "{phase}: {shown} is not served while the session lives"
+        );
+    }
+    assert_eq!(
+        node_usage(session.node, phase).2,
+        opened_pages.saturating_add(run),
+        "{phase}: a second driver's endpoint charged the session's node again"
+    );
+
+    syscall::cap_revoke(session.parent)
+        .unwrap_or_else(|e| panic!("{phase}: revoking the parent failed ({e})"));
+    for (cap, shown) in roots
+    {
+        assert!(
+            !answered(cap, UNSERVED_BOUND_MS),
+            "{phase}: {shown} outlived the revoke of the session's parent"
+        );
+    }
+    minter_call(
+        minter,
+        &MinterRequest::End {
+            session: session.id,
+        },
+        vfsd_errors::SUCCESS,
+        "END_SESSION",
+    );
+    for (cap, shown) in drivers
+    {
+        assert!(
+            !answered(cap, UNSERVED_BOUND_MS),
+            "{phase}: {shown} outlived END_SESSION"
+        );
+    }
+    assert!(
+        node_settles_to(fs_node, 0, phase),
+        "{phase}: the filesystem session's page outlived the session's endpoint"
+    );
+    assert!(
+        node_settles_to(session.node, 0, phase),
+        "{phase}: the record page or the endpoints' run stayed charged after END_SESSION"
+    );
+    for (cap, _) in held
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    for cap in [fs_node, session.parent, session.original, session.node]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    std::os::seraph::log!(
+        "{phase}: the parent's revoke killed the session's roots and END_SESSION every driver cap, run={run} pages"
+    );
+}
+
+/// See the module documentation.
+fn driver_sets_phase(caps: &Caps)
+{
+    let phase = "vfsd_session_driver_sets";
+    let minter = minter_of(caps, phase);
+    let begun = Instant::now();
+    let sessions: Vec<Session> = (0..SET_AND_ONE).map(|_| open(minter, phase)).collect();
+    let roots: Vec<u64> = sessions
+        .iter()
+        .map(|session| owner_root(minter, session, OWNER, vfsd_errors::SUCCESS).unwrap_or(0))
+        .collect();
+    let elapsed = begun.elapsed().as_millis();
+    for &root in &roots
+    {
+        assert_live_dir(root, "an owner root of one of the sessions");
+    }
+    let pages: u64 = sessions
+        .iter()
+        .map(|session| node_usage(session.node, phase).2)
+        .sum();
+    for root in roots
+    {
+        let _ = syscall::cap_delete(root);
+    }
+    for session in &sessions
+    {
+        end(minter, session, phase);
+    }
+    std::os::seraph::log!(
+        "{phase}: {SET_AND_ONE} sessions reached the /data/owners driver on endpoints of their \
+         own, pages={pages} on their nodes, opened and reached in {elapsed} ms"
+    );
+}
+
+/// See the module documentation.
+fn driver_restart_phase(caps: &Caps)
+{
+    let phase = "vfsd_session_driver_restart";
+    let minter = minter_of(caps, phase);
+    let authority = caps.debug_authority;
+    assert_ne!(authority, 0, "{phase}: no debug authority");
+    let session = open(minter, phase);
+    let root = owner_root(minter, &session, OWNER, vfsd_errors::SUCCESS).unwrap_or(0);
+    // The node walked to from the root is the driver's cap, on the session's
+    // endpoint to the driver; the root is vfsd's anchor, which outlives it.
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let (before, _, _) = ns_lookup(root, b"files", u64::from(ALL), ipc_buf)
+        .unwrap_or_else(|e| panic!("{phase}: NS_LOOKUP of files replied {e:#x}"));
+    assert!(
+        answered(before, CALL_BOUND_MS),
+        "{phase}: the owner's files directory is not served before the restart"
+    );
+
+    let seen = data_drivers(authority);
+    let &[driver] = seen.as_slice()
+    else
+    {
+        panic!(
+            "{phase}: {} processes are listed as the {OWNERS} driver",
+            seen.len()
+        );
+    };
+    super::logd_restart::kill(
+        authority,
+        driver,
+        "vfsd_session_driver_restart: the /data/owners fatfs",
+    );
+    let after = owner_root_after_restart(minter, &session, authority, &seen, phase);
+    assert!(
+        !answered(before, UNSERVED_BOUND_MS),
+        "{phase}: the files directory from the dead driver is still served"
+    );
+    assert_dir(
+        root,
+        "files",
+        "the owner root, walked again after the restart",
+    );
+    assert_dir(after, "settings", "the owner root after the restart");
+    for cap in [before, root, after]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    end(minter, &session, phase);
+    set_cwd_to_owners();
+    std::os::seraph::log!("{phase}: the session's next walk reached the restarted driver");
+}
+
+/// `OWNER_ROOT` on `session` once a driver of [`OWNERS`] other than the
+/// `seen` ones is listed and the call succeeds, within [`RESTART_WAIT`].
+fn owner_root_after_restart(
+    minter: u64,
+    session: &Session,
+    authority: u64,
+    seen: &[u64],
+    phase: &str,
+) -> u64
+{
+    let begun = Instant::now();
+    let mut last = None;
+    loop
+    {
+        if new_data_driver(authority, seen).is_some()
+        {
+            let request = MinterRequest::OwnerRoot {
+                session: session.id,
+                rights: ALL,
+                owner: OWNER,
+            };
+            let reply = call(minter, &minter_message(&request), "OWNER_ROOT");
+            if reply.label == vfsd_errors::SUCCESS
+            {
+                return root_of(&reply, "OWNER_ROOT after the restart");
+            }
+            for &cap in reply.caps()
+            {
+                let _ = syscall::cap_delete(cap);
+            }
+            last = Some(reply.label);
+        }
+        assert!(
+            begun.elapsed() < RESTART_WAIT,
+            "{phase}: no OWNER_ROOT succeeded within {RESTART_WAIT:?} of the kill (last reply \
+             {last:#x?})"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// `OWNERS_STATE` through `minter`.

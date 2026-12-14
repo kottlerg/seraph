@@ -36,7 +36,8 @@
 //!    unmounts the data partition, killing every cap on it, before it
 //!    mounts it again and sets the cwd to it again. [`vfsd_caps`] after it,
 //!    for the same reason, and [`vfsd_sessions`] just before it: its owners
-//!    watch phase force-unmounts the data partition and mounts it again.
+//!    watch phase force-unmounts the data partition and mounts it again,
+//!    and its driver restart phase kills the data partition's driver.
 //! 9. [`logd_restart`] after every phase that reads logd's slots or
 //!    history before it ([`procmgr::logd_forward`], [`log_client`]): it
 //!    kills logd, whose next instance holds a fresh table, and runs the

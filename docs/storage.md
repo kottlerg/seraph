@@ -380,7 +380,12 @@ The supported failure-handling primitives are:
   endpoint, removes the mount, and the path falls through to the root
   filesystem, as after an unmount. The sequence is owned by
   [`services/vfsd/docs/namespace-composition.md`](../services/vfsd/docs/namespace-composition.md#driver-restart)
-  § Driver restart. Other mounts and the block driver are unaffected.
+  § Driver restart. vfsd also revokes each session's endpoint to the
+  dead driver, and a session reaches the new driver on a new endpoint
+  of its own at its next walk into the mount
+  ([`services/vfsd/docs/namespace-composition.md`](../services/vfsd/docs/namespace-composition.md)
+  § Per-session driver endpoints). Other mounts and the block driver
+  are unaffected.
 - **Device loss.** vfsd watches devmgr's `block` class and, on each
   change and each driver death, asks devmgr whether each disk it holds
   is still served. A disk devmgr withdrew is marked removed, its

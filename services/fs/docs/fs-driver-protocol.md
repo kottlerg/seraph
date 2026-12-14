@@ -9,6 +9,9 @@ this document covers the labels that remain fs-driver-specific:
 
 - `FS_MOUNT` — vfsd-to-driver BPB-validation probe at mount time.
 - `FS_UNMOUNT` — vfsd-to-driver unmount, after which the driver exits.
+- `FS_ADD_SESSION_ENDPOINT` / `FS_END_SESSION_ENDPOINT` — vfsd-to-driver:
+  serve, or stop serving, the endpoint vfsd made for one of its sessions
+  ([Per-session endpoints](#per-session-endpoints)).
 - `FS_SESSION` — start a session, whose opens' records live in pages
   charged to a node of the client.
 - `FS_OPEN` — mint a per-open cap on a file node cap, in a session the
@@ -31,8 +34,10 @@ this document covers the labels that remain fs-driver-specific:
 A driver runs as a separate process. After `FS_MOUNT` succeeds, the
 driver dispatches incoming requests by their badge shape:
 
-- `badge == 0` — service-level request from vfsd (`FS_MOUNT` and
-  `FS_UNMOUNT`).
+- `badge == 0` — service-level request from vfsd (`FS_MOUNT`,
+  `FS_UNMOUNT`, `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT`),
+  on the service endpoint alone. An un-badged request on a per-session
+  endpoint is answered `fs_errors::UNKNOWN_OPCODE`, its caps deleted.
 - `badge != 0` carrying namespace rights in bits 40..64, with the
   `OPEN_INSTANCE` (48) and `SESSION` (49) bits clear — node-cap request (badge layout per
   [`shared/namespace-protocol/README.md`](../../../shared/namespace-protocol/README.md)
@@ -63,7 +68,9 @@ namespace dispatch.
 
 ## Endpoint surface
 
-A filesystem driver exposes one IPC endpoint, used as both:
+A filesystem driver receives on its service endpoint and on the
+[per-session endpoints](#per-session-endpoints) vfsd adds. The service
+endpoint is used as both:
 
 - the un-badged **service endpoint** (vfsd holds a SEND, derives
   per-node badged SENDs, and the driver derives per-open badged SENDs);
@@ -73,9 +80,10 @@ A filesystem driver exposes one IPC endpoint, used as both:
 
 vfsd delivers the endpoint cap (all rights: receive and badge
 derivation) in the driver's bootstrap round; see
-[Bootstrap caps](#bootstrap-caps). The same endpoint is also the
-kernel-derivation parent for every node cap the driver ever issues
-via `cap_derive_badge`.
+[Bootstrap caps](#bootstrap-caps). The driver mints every cap a request
+returns (a node, open or session cap, by `cap_derive_badge`) on the
+endpoint the request came in on: on the service endpoint for a request
+there, and from vfsd's SEND on a per-session endpoint for a request there.
 
 Numeric label values live in `ipc::fs_labels` (this document) and
 `ipc::ns_labels` (namespace-protocol document).
@@ -220,6 +228,102 @@ process, so a driver that does not exit is killed
 when `data[0]` differs from the driver's `FS_LABELS_VERSION` (checked
 before anything else), or `BUSY` (live opens remain and `UNMOUNT_FORCE` is
 clear; `data[0]` is their number). The driver serves on after either.
+
+---
+
+## Per-session endpoints
+
+vfsd serves each of its sessions on an endpoint of the session's own, and
+reaches each driver a session's walks reach on another endpoint of that
+session's own ([namespace-composition.md](../../vfsd/docs/namespace-composition.md)
+§ Per-session driver endpoints): at the session's first
+reach of a driver, vfsd makes an endpoint, keeps its original and a
+`SEND|GRANT|IDENTIFY` parent, and hands the driver the receive side and an
+un-badged `SEND|GRANT|IDENTIFY` derived from that parent
+([`FS_ADD_SESSION_ENDPOINT`](#label-25-fs_add_session_endpoint)). The
+driver serves requests on it as on the service endpoint, apart from the
+service-level ones, and mints every cap a request there returns from that
+SEND, so every node, open and session cap of the session's walks descends
+from vfsd's parent: vfsd's revoke of the parent at the session's end kills
+them all at once. A filesystem session started on the endpoint
+([`FS_SESSION`](#label-23-fs_session)) is the endpoint's, and ends with it.
+
+vfsd ends the endpoint after the revoke
+([`FS_END_SESSION_ENDPOINT`](#label-26-fs_end_session_endpoint)): the
+driver takes its receive side out of the wait set it is in, deletes both
+caps, and ends every filesystem session started on it, closing its opens
+and giving back its pages. vfsd then revokes and deletes the original.
+
+The driver keeps each per-session endpoint in a slot of a fixed table under
+a fixed total, and the slots' receive sides join wait sets of a fixed size,
+each served by one receive thread made with the set at its first endpoint;
+the fat driver's bounds are in [services/fs/fat/README.md](../fat/README.md)
+§ Per-session endpoints. An add past the total is refused
+`TOO_MANY_OPEN`. A driver's records of a session are charged to the node
+its `FS_SESSION` names, not to the endpoint, so vfsd hands no charge handle
+with the endpoint.
+
+A driver serves one request at a time whichever endpoint it came in on: the
+fat driver's threads dispatch under one lock
+([services/fs/fat/README.md](../fat/README.md) § Dispatch). A driver that
+dies takes its per-session endpoints with it; vfsd makes fresh ones with the
+restarted driver at each session's next reach of it.
+
+---
+
+## Label 25: `FS_ADD_SESSION_ENDPOINT`
+
+Serve a per-session endpoint. Sent by vfsd on the un-badged service
+endpoint.
+
+**Request**
+
+| Field | Value |
+|---|---|
+| `label` | `25` |
+| `data[0]` | Caller's `ipc::FS_LABELS_VERSION` |
+| `data[1]` | vfsd's key for the endpoint, nonzero |
+| `caps[0]` | The endpoint's receive side |
+| `caps[1]` | An un-badged `SEND` with `GRANT` and `IDENTIFY` on the same endpoint, from which the driver mints; a session cap minted from it carries `IDENTIFY` only when it does |
+
+**Reply (success)**: `label = 0`, empty body, no cap. The driver serves
+the endpoint from then on.
+
+**Reply (error)**: `label = ipc::fs_errors::*`, and both caps deleted:
+`LABEL_VERSION_MISMATCH` when `data[0]` differs from the driver's
+`FS_LABELS_VERSION`; `INVALID_ARGUMENT` for a zero key, a cap missing, or
+two caps that are not a receive side and an un-badged SEND on one endpoint
+(`SYS_ENDPOINT_BADGE` of the second through the first); `EXISTS` when the
+key names an endpoint the driver serves; `TOO_MANY_OPEN` when the driver
+serves its most per-session endpoints; `OUT_OF_MEMORY` when the wait set or
+its receive thread could not be made. The request gate refuses a request
+with another word count or more than two caps
+(`ipc::fs_labels::ENDPOINT_TABLE`).
+
+---
+
+## Label 26: `FS_END_SESSION_ENDPOINT`
+
+Stop serving a per-session endpoint. Sent by vfsd on the un-badged service
+endpoint, after it revoked the parent of the SEND it handed the driver.
+
+**Request**
+
+| Field | Value |
+|---|---|
+| `label` | `26` |
+| `data[0]` | Caller's `ipc::FS_LABELS_VERSION` |
+| `data[1]` | The key `FS_ADD_SESSION_ENDPOINT` named |
+
+**Reply (success)**: `label = 0`, empty body, no cap. The receive side is
+out of its wait set, both caps are deleted, and every filesystem session
+started on the endpoint has ended, its opens closed and its pages given
+back.
+
+**Reply (error)**: `label = ipc::fs_errors::*`: `LABEL_VERSION_MISMATCH`,
+`INVALID_ARGUMENT` for a zero key, `NOT_FOUND` when no endpoint has the
+key. The request gate refuses a request with another word count or any
+cap.
 
 ---
 
@@ -459,7 +563,9 @@ node (`NODE_RELEASE`), which signals the driver; a session whose liveness
 cap is deleted and whose node lives on ends at the next sweep, or at the close
 of its last open. A client that deletes its liveness cap before it closes the
 session's last open has the session ended by that close, its charge returned
-before the reply. Until the session ends its pages stay charged to its node,
+before the reply. A session started on a per-session endpoint also ends when
+that endpoint ends ([§ Label 26](#label-26-fs_end_session_endpoint)). Until
+the session ends its pages stay charged to its node,
 after the node's release too, and a page it needs then is refused with
 `INVALID_ARGUMENT`. When the driver dies, memmgr returns
 every page of its sessions, and the charge, to the nodes they were charged

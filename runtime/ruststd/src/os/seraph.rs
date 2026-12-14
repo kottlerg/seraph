@@ -3519,6 +3519,12 @@ pub mod checkpoint {
         // the thread has left.
         // SAFETY: ipc_buf is the calling thread's registered IPC buffer page.
         let entered = unsafe { quiesce_call(point.procmgr, &enter, ipc_buf) };
+        // The copy is gone whatever the outcome: one the call moved has a
+        // stale handle, whose delete fails, and one a failed call or a
+        // refused transfer left here is freed (docs/ipc-design.md § Message
+        // Format). A refused transfer delivers an entry with no cap, which
+        // procmgr answers as an end.
+        let _ = syscall::cap_delete(notify);
         match entered {
             Ok(reply) if reply.label == ipc::procmgr_errors::SUCCESS => {}
             other => {
@@ -3530,9 +3536,6 @@ pub mod checkpoint {
                     // buffer page.
                     let _ = unsafe { end_point(point.procmgr, ipc_buf) };
                 }
-                // A call refused before procmgr received the cap leaves it
-                // here; procmgr deletes one it received.
-                let _ = syscall::cap_delete(notify);
                 let _ = syscall::cap_delete(notification);
                 return Err(match other {
                     Ok(reply) if reply.label == ipc::procmgr_errors::NOT_RESTORABLE => {

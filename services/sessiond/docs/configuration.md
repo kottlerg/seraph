@@ -1,8 +1,10 @@
 # sessiond Configuration Formats
 
-The formats of sessiond's image inputs: the image profiles under `/system/config/profiles/` and
-image policy, `/system/config/sessiond/policy.conf`
-([docs/session-supervision.md](../../../docs/session-supervision.md#profiles) § Profiles). This
+The formats of sessiond's image inputs: the image profiles under `/system/config/profiles/`, image
+policy, `/system/config/sessiond/policy.conf`
+([docs/session-supervision.md](../../../docs/session-supervision.md#profiles) § Profiles), and the
+image grants under `/system/config/grants/`
+([docs/application-model.md](../../../docs/application-model.md#grants) § Grants). This
 document states each format's keys, values, defaults and refusals, and is the authority for them.
 The crate `sessiond-config`, under `services/sessiond/config/`, decodes them; what each field
 does to a session is sessiond's ([services/sessiond/README.md](../README.md)).
@@ -102,6 +104,35 @@ the wait pwrmgr allows sessiond
 line lists: a boot session has no interface to hand its leader's streams to, and an interface's
 open of it would start a second session that no restart limit counts.
 
+### Image grants
+
+`/system/config/grants/<profile>.grants`, one file per profile, its name the profile's: the asks the
+image grants the apps of the image in that profile's sessions. A profile with no file has no image
+grants. The file has one key, `grant`, which appears once per app and entry.
+
+| Key | Value | Meaning |
+|---|---|---|
+| `grant` | `<identifier> <entry> <ask> ...`: an app's identifier (`objsig::app::ident::is_identifier`), an entry name, then one or more asks, strictly ascending byte for byte | the asks the image grants the entry `<entry>` of the app `<identifier>` |
+
+An ask is one the app manifest takes, read by the manifest's own reader, `app_manifest::ask`
+([shared/app-manifest](../../../shared/app-manifest/README.md) § Grammar), so a grant names only
+what a manifest can ask. A grant names an app by its identifier alone. The identity it grants is
+that identifier under the root pin that verified the grants file: the image's own programs, whose
+seals the image's pin verifies. No line states a pin, so image grants cannot grant an app another
+signer seals.
+
+The lines are strictly ascending by identifier, then by entry, so each app and entry is granted
+once, in one order. Beside the refusals of the format, image grants are refused:
+
+- when the profile's name is not a name, at line 0;
+- for a value that is not an identifier, an entry name and at least one ask, or that holds a word
+  that is no ask, at that line;
+- for asks out of order, or repeated, at that line;
+- for a line whose identifier and entry are not above the line's before it, at that line.
+
+The decoder judges the file alone. That the profile exists, and sessiond's granting of the asks to
+the identity a line names, are design intent (#2135, #2155).
+
 ---
 
 ## Relevant Design Documents
@@ -109,6 +140,7 @@ open of it would start a second session that no restart limit counts.
 | Document | Relevance |
 |---|---|
 | [docs/session-supervision.md](../../../docs/session-supervision.md) | § Profiles: the files, their roles and validation at load; § Session end: the shutdown grace |
+| [docs/application-model.md](../../../docs/application-model.md) | § Grants: the sources of a grant, image grants among them |
 | [docs/limits.md](../../../docs/limits.md) | § Other services: `TIME_MAX_MS` and `RESTART_LIMIT_MAX` |
 | [docs/testing.md](../../../docs/testing.md) | § Fuzzing and § Bounded verification: the parser rule the decoders meet |
 

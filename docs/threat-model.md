@@ -905,13 +905,14 @@ servers of a session's endpoints execute as built.
   token the walk reads. The loops over svc-grammar's lines and over a list's tokens, the scan of the
   text's bytes and the accessors are left to `app-manifest`.
 - `sessiond-config` (`xtask/fuzz/targets/src/bin/sessiond-config.rs`) drives
-  `sessiond_config::property::sessiond_config_holds` over an input read as an image profile and
-  image policy, from the seeds in `services/sessiond/config/fuzz/sessiond-config/seeds/`: each
-  decoder against the property's own reading of its grammar, each step of its decoder, each value
-  read as each field's, and `check_profile` and `shutdown_grace_ms` on a profile and a policy both
-  taken. The crate's `proofs` modules prove the decoders' steps by induction: each value reader on
-  its short values and its one step, each profile and policy line from any state on each outcome
-  of its value, the leader's words, and the profile's end check.
+  `sessiond_config::property::sessiond_config_holds` over an input read as an image profile, image
+  policy and image grants, from the seeds in `services/sessiond/config/fuzz/sessiond-config/seeds/`:
+  each decoder against the property's own reading of its grammar, each step of its decoder, each
+  value read as each field's, and `check_profile` and `shutdown_grace_ms` on a profile and a policy
+  both taken. The crate's `proofs` modules prove the decoders' steps by induction: each value
+  reader on its short values and its one step, each profile, policy and grants line from any state
+  on each outcome of its value, an ask after any ask, the leader's words, and the profile's end
+  check.
 - Each other decoder the planned mitigations add (the new requests of procmgr, sessiond, vfsd,
   logd and the view service) lands with its property, seeds, fuzz target and proof harnesses in
   the Issue that builds it.
@@ -994,9 +995,9 @@ configuration role ([signing.md](signing.md)).
   record decoder over every record, the CRC-32C by its step, the walk of the file and the lookup.
   CI's gating `fuzz` job runs the target, and its `kani` jobs the proofs. sessiond does not read the
   registry yet ([#2136](https://github.com/kottlerg/seraph/issues/2136)).
-- The profile and image-policy decoders (`services/sessiond/config`) have the `sessiond-config`
-  fuzz target and their crate's proof harnesses. The configuration reader's records land with
-  their properties, seeds, fuzz targets and proof harnesses in
+- The profile, image-policy and image-grants decoders (`services/sessiond/config`) have the
+  `sessiond-config` fuzz target and their crate's proof harnesses. The configuration reader's
+  records land with their properties, seeds, fuzz targets and proof harnesses in
   [#2156](https://github.com/kottlerg/seraph/issues/2156).
 
 **Gaps.**

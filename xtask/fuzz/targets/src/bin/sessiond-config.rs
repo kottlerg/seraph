@@ -3,9 +3,10 @@
 
 // xtask/fuzz/targets/src/bin/sessiond-config.rs
 
-//! The fuzz target of sessiond's decoders of image profiles and image policy
-//! (`services/sessiond/config`): its property `sessiond_config_holds` over
-//! inputs read as a profile, as image policy, and line by line as each value.
+//! The fuzz target of sessiond's decoders of image profiles, image policy
+//! and image grants (`services/sessiond/config`): its property
+//! `sessiond_config_holds` over inputs read as a profile, as image policy, as
+//! image grants, and line by line as each value.
 
 #[cfg(fuzzing)]
 fn main()

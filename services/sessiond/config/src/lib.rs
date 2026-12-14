@@ -5,7 +5,8 @@
 
 //! The decoders of sessiond's image inputs: the image profiles
 //! ([`profile`]) and image policy ([`policy`])
-//! (docs/session-supervision.md § Profiles). Each is signed with the image
+//! (docs/session-supervision.md § Profiles), and image grants ([`grants`])
+//! (docs/application-model.md § Grants). Each is signed with the image
 //! in the configuration role and read by sessiond through procmgr's verified
 //! read; this crate decodes the body, under the parser rule
 //! (docs/testing.md § Fuzzing).

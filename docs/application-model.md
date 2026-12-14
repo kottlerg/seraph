@@ -379,8 +379,10 @@ ceiling.
 
 **Where a grant is kept.**
 
-- Image grants are kept in the signed image configuration, `/system/config/grants/` (#2155), and
-  change only with the image.
+- Image grants are kept in the signed image configuration, `/system/config/grants/`, and change
+  only with the image. Their format is sessiond's
+  ([sessiond Configuration Formats](../services/sessiond/docs/configuration.md#image-grants)
+  § Image grants); sessiond's applying them is #2155's.
 - Machine grants are kept in the machine's configuration under `/data/machine/config/`: from a
   provisioning statement (#2156), and from on-box administration on the attention screen (#2173,
   v0.5.0).

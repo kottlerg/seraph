@@ -111,7 +111,7 @@ sessiond does not use it yet (design intent; not yet implemented,
 sessiond/
 ├── Cargo.toml
 ├── README.md
-├── config/                # The decoders of image profiles and image policy (host-tested)
+├── config/                # The decoders of image profiles, policy and grants (host-tested)
 │   ├── Cargo.toml
 │   ├── fuzz/sessiond-config/seeds/  # The fuzz target's checked-in inputs
 │   └── src/
@@ -119,9 +119,10 @@ sessiond/
 │       ├── value.rs       # The value forms: name, list, decimal, size, time, yes or no
 │       ├── profile.rs     # The profile decoder: Profile, its line step and its end check
 │       ├── policy.rs      # The image policy decoder, check_profile, the shutdown grace clamp
+│       ├── grants.rs      # The image grants decoder: Grants, its line step, an entry's grant
 │       └── property.rs    # The decoders' property (test, kani and fuzzing builds only)
 ├── docs/
-│   ├── configuration.md   # The formats of image profiles and image policy, and their refusals
+│   ├── configuration.md   # The formats of image profiles, image policy and image grants
 │   ├── ipc-interface.md   # The service and stop labels, the open sequence, the replies
 │   └── owner-registry.md  # Owners' keys, the owner registry's format, its checksum, its rules
 ├── owners/                # Owner identifiers and the owner registry (host-tested, fuzzed, proved)
@@ -173,9 +174,10 @@ reserve, the keys of sessions and jobs, the paging of the candidate list, the se
 the leaders' rounds: the windows a session's rounds take, the end that takes its SEND, and the
 deadlines armed, found and expired.
 `config/`'s host tests cover each key of a profile and of image policy, its default and its
-refusals, the rules that span keys, the boot profile an interface lists, and the clamp of the
-shutdown grace; the crate is `no_std` with no allocation, its property is fuzzed by the
-`sessiond-config` target and proved by the Kani harnesses of each module's `proofs`
+refusals, the rules that span keys, the boot profile an interface lists, the clamp of the shutdown
+grace, and each refusal of image grants and the grant of an entry; the crate is `no_std` with no
+allocation, its property is fuzzed by the `sessiond-config` target and proved by the Kani
+harnesses of each module's `proofs`
 ([docs/testing.md](../../docs/testing.md#fuzzing) § Fuzzing, § Bounded verification). No image
 links it yet: sessiond's reading of the files is design intent (#2135).
 svctest's `sessiond_operator` phase drives sessiond as an interface, through its
@@ -203,7 +205,7 @@ and its Kani proofs cover the owner registry's format and rules
 | Document | Content |
 |---|---|
 | [docs/ipc-interface.md](docs/ipc-interface.md) | The labels, the open sequence, the replies |
-| [docs/configuration.md](docs/configuration.md) | The formats of image profiles and image policy, which `config/` decodes |
+| [docs/configuration.md](docs/configuration.md) | The formats of image profiles, image policy and image grants, which `config/` decodes |
 | [docs/owner-registry.md](docs/owner-registry.md) | Owners' keys, the owner registry's format and rules |
 | [docs/filesystem-layout.md](../../docs/filesystem-layout.md) | § Owners: owners and their identifiers |
 | [docs/session-supervision.md](../../docs/session-supervision.md) | Sessions, sessiond, attribution, stop sources |

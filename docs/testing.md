@@ -148,12 +148,12 @@ images and the layer rules above are unchanged.
   by usertest on the test apps (#2141, #2144). A refusal no boot can reach is a host test, and the
   PR that adds it says so ([coding-standards.md](coding-standards.md#d-testing-invariants) § D).
 - **Parsers.** The image inputs the model stages, the services layer's profiles and image policy and
-  the test profile, are decoded by sessiond's image-profile and image-policy decoders,
-  `services/sessiond/config`, which meet the parser rule (§ Fuzzing) with the `sessiond-config`
-  fuzz target. The test profile's shutdown
-  field (§ Test-image exception below) joins the image-profile grammar with #2141, covered then by
-  that decoder's property, seeds, replay test, fuzz target and proof harnesses; until then the
-  decoder refuses it as an unknown key. The model adds no parser of its own.
+  the test profile with its image grants, are decoded by sessiond's image-profile, image-policy and
+  image-grants decoders, `services/sessiond/config`, which meet the parser rule (§ Fuzzing) with
+  the `sessiond-config` fuzz target. The test profile's shutdown field (§ Test-image exception
+  below) joins the image-profile grammar with #2141, covered then by that decoder's property,
+  seeds, replay test, fuzz target and proof harnesses; until then the decoder refuses it as an
+  unknown key. The model adds no parser of its own.
 - **The services layer.** svctest and ubench stay services svcmgr launches from their recipes, never
   in a session. svctest's procmgr phases launch the services layer's fixture apps from its test sets
   through `CREATE_FROM_APP` (#2131), the checks of procmgr's that need no view service. The svctest

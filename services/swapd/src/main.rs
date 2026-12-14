@@ -242,8 +242,12 @@ fn buffer(partition: u64, ipc_buf: *mut u64, lost: &mut bool) -> Buffer
         .cap(lent)
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call(partition, &msg, ipc_buf) }
-        .unwrap_or_else(|e| fail(format_args!("BLK_REGISTER_REGION failed, err={e}")));
+    let reply = unsafe { ipc::ipc_call(partition, &msg, ipc_buf) };
+    // The derivation is gone whatever the outcome: one the call moved has a
+    // stale handle, whose delete fails, and one a refused transfer left here
+    // is freed (docs/ipc-design.md § Message Format).
+    let _ = syscall::cap_delete(lent);
+    let reply = reply.unwrap_or_else(|e| fail(format_args!("BLK_REGISTER_REGION failed, err={e}")));
     match (reply.label, reply.caps())
     {
         (ipc::blk_errors::SUCCESS, &[region, _liveness]) => Buffer { cap, region },

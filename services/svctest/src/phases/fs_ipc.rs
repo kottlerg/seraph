@@ -1475,6 +1475,9 @@ pub fn fs_carried_caps_dropped_phase(_: &Caps)
         // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
         let reply = unsafe { ipc::ipc_call(cap, &msg, ipc_buf) }
             .expect("a request carrying a cap: ipc_call failed");
+        // A cap a refused transfer left here is freed; a moved one's handle
+        // is stale (docs/ipc-design.md § Message Format).
+        let _ = syscall::cap_delete(extra);
         assert_eq!(reply.label, 0, "request {i} carrying a cap: status");
     }
 

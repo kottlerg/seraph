@@ -127,6 +127,9 @@ fn attach(authority: u64, process: u64, what: &str) -> Vec<u64>
     // SAFETY: the IPC buffer is this thread's registered IPC buffer page.
     let reply = unsafe { ipc::ipc_call(authority, &msg, std::os::seraph::current_ipc_buf()) }
         .unwrap_or_else(|e| panic!("{what}: ATTACH_PROCESS ipc_call failed ({e})"));
+    // A watch a refused transfer left here is freed; a moved one's handle is
+    // stale (docs/ipc-design.md § Message Format).
+    let _ = syscall::cap_delete(watch);
     assert_eq!(
         reply.label,
         procmgr_errors::SUCCESS,

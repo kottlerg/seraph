@@ -1681,14 +1681,17 @@ fn register_buffer(buffer: &DeviceBuffer, block_dev: u64, ipc_buf: *mut u64) -> 
         .cap(lent)
         .build();
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-    let Some(reply) = (unsafe { block_call(block_dev, &msg, ipc_buf) })
+    let reply = unsafe { block_call(block_dev, &msg, ipc_buf) };
+    // The derivation is gone whatever the outcome: one the call moved has a
+    // stale handle, whose delete fails, and one a failed call or a refused
+    // transfer left here is freed (docs/ipc-design.md § Message Format). The
+    // driver keeps or deletes what it received.
+    let _ = syscall::cap_delete(lent);
+    let Some(reply) = reply
     else
     {
-        // The call failed, and the derivation may not have left with it.
-        let _ = syscall::cap_delete(lent);
         return Err(fs_errors::IO_ERROR);
     };
-    // A refusal deleted the derivation in the driver.
     match (reply.label, reply.caps())
     {
         (blk_errors::SUCCESS, &[region, _liveness]) =>

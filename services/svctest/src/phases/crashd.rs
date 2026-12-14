@@ -684,7 +684,14 @@ fn check_live(crashd: u64)
 
     let request = live_core_request(own_account("live"));
     // SAFETY: ipc_buf is the registered IPC buffer.
-    let reply = match unsafe { ipc::ipc_call(crashd, &request, ipc_buf) }
+    let reply = unsafe { ipc::ipc_call(crashd, &request, ipc_buf) };
+    // An account a failed call or a refused transfer left here is freed; a
+    // moved one's handle is stale (docs/ipc-design.md § Message Format).
+    for &cap in request.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    let reply = match reply
     {
         Ok(reply) => reply,
         Err(e) => panic!("crashd_live_core: live: the LIVE_CORE call failed ({e})"),
@@ -1096,6 +1103,9 @@ impl<R: Send + 'static> Account<R>
             .server
             .join()
             .unwrap_or_else(|_| panic!("crashd_live_core: {what}: the account thread panicked"));
+        // The request moved `send` unless the kernel refused the transfer
+        // (docs/ipc-design.md § Message Format); a moved one's handle is stale.
+        let _ = syscall::cap_delete(self.send);
         let _ = syscall::cap_delete(self.stop);
         let _ = syscall::cap_delete(self.ep);
         assert!(

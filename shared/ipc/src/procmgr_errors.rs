@@ -101,5 +101,19 @@ pub const NOT_RESTORABLE: u64 = 23;
 /// `process_abi::RELEASE` (docs/ipc-design.md § Interface Versions).
 /// Nothing was created.
 pub const RELEASE_NOT_SERVED: u64 = 24;
+/// `procmgr_labels::READ_APP_FILE` (and a create from an app) refused: the
+/// seal under the app's directory verifies, but the SHA-512 of its body is
+/// not the seal hash the request gives, so the directory holds another
+/// version of the app than the one the caller named. Nothing was read.
+pub const SEAL_MISMATCH: u64 = 25;
+/// `procmgr_labels::READ_APP_FILE` (and a create from an app) refused: a
+/// file the verified seal names is missing from the app's directory, or
+/// differs from its line in length or SHA-512, or a sub-listing the seal's
+/// root references differs from its reference (docs/signing.md § Seals and
+/// Sets). Nothing was read.
+pub const FILE_MISMATCH: u64 = 26;
+/// `procmgr_labels::READ_APP_FILE` (and a create from an app) refused: the
+/// verified seal lists no line of the path the request names.
+pub const NOT_IN_SEAL: u64 = 27;
 /// Unknown opcode on procmgr endpoint.
 pub const UNKNOWN_OPCODE: u64 = 0xFFFF;

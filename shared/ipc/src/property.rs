@@ -25,7 +25,8 @@
 //! ([`unpack_candidate`]); procmgr reads memmgr's capture descriptors
 //! ([`Descriptor::decode`]) and a create or `READ_VERIFIED` request's name
 //! ([`create_name`], [`read_verified_name`], through [`name_block`]) and a
-//! `READ_VERIFIED` request's words ([`ReadVerifiedRequest::decode`]), and
+//! `READ_VERIFIED` request's words ([`ReadVerifiedRequest::decode`]) and a
+//! `READ_APP_FILE` request's ([`ReadAppFileRequest::decode`]), and
 //! a `READ_VERIFIED` reader procmgr's reply ([`ReadVerifiedReply::decode`]),
 //! argv/env header ([`ArgvEnvHeader::from_words`]), and its clients its list
 //! entries ([`unpack_list_entry`], [`unpack_child_entry`]); memmgr reads a
@@ -116,8 +117,10 @@ use crate::procmgr_debug_client::{
 use crate::procmgr_labels::{
     ARGV_ENV_HEADER_WORDS, ArgvEnvHeader, CREATE_ARGV_ENV, CREATE_MEMORY_MAX, CREATE_NAME_MAX,
     LIST_CHILDREN_WORDS_PER_ENTRY, LIST_PROCESSES_PAGE, LIST_PROCESSES_WORDS_PER_ENTRY,
-    READ_VERIFIED_REPLY_WORDS, ReadVerifiedReply, ReadVerifiedRequest, create_name,
-    pack_child_entry, pack_list_entry, read_verified_name, unpack_child_entry, unpack_list_entry,
+    READ_APP_FILE_MAX_WORDS, READ_APP_FILE_PATH_MAX, READ_APP_FILE_PATH_WORD,
+    READ_VERIFIED_REPLY_WORDS, ReadAppFileRequest, ReadVerifiedReply, ReadVerifiedRequest,
+    create_name, pack_child_entry, pack_list_entry, read_verified_name, unpack_child_entry,
+    unpack_list_entry,
 };
 use crate::procmgr_process_state::{EXITED, process_reason};
 use crate::procmgr_snapshot::{
@@ -291,7 +294,7 @@ fn messages_hold(words: &[u64], shape: u64)
         usize::from(byte(shape, 7)) * 2,
     );
     procmgr_names_hold(&msg);
-    read_verified_request_holds(&msg);
+    verified_requests_hold(&msg);
     read_verified_reply_holds(data);
     class_name_holds(&msg, 2);
     class_name_holds(&msg, usize::from(byte(shape, 6)));
@@ -2680,6 +2683,7 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
     request_gate_holds(&sessiond_labels::STOP_TABLE, msg, badge, more);
     request_gate_holds(&sessiond_labels::BOOTSTRAP_TABLE, msg, badge, more);
     request_gate_holds(&vfsd_labels::MINTER_TABLE, msg, badge, more);
+    request_gate_holds(&crate::procmgr_labels::APP_TABLE, msg, badge, more);
     minter_requests_hold(msg, badge);
     // Four session-minter requests carry no data word, so no input whose
     // `data[0]` is a minter's badge reaches their decode: each request is
@@ -3410,6 +3414,71 @@ pub(crate) fn read_verified_reply_holds(words: &[u64])
     assert!(
         (0..READ_VERIFIED_REPLY_WORDS).all(|i| encoded.get(i) == words.get(i)),
         "a READ_VERIFIED reply does not round-trip"
+    );
+}
+
+/// The checks of procmgr's verified-read requests: `READ_VERIFIED`'s and
+/// `READ_APP_FILE`'s.
+fn verified_requests_hold(msg: &IpcMessage)
+{
+    read_verified_request_holds(msg);
+    read_app_file_request_holds(msg);
+}
+
+/// [`ReadAppFileRequest::decode`] takes a request exactly when its name
+/// block at word 16 is read (`name_block`, at most 255 bytes), and then
+/// reads words 0 to 7 as the root's pin and words 8 to 15 as the seal hash,
+/// each word's bytes in little-endian order, and the block as the path; what
+/// it reads, sent again as [`ReadAppFileRequest::encode`] writes it, is read
+/// back the same.
+pub(crate) fn read_app_file_request_holds(req: &IpcMessage)
+{
+    let path = name_block(req, READ_APP_FILE_PATH_WORD, READ_APP_FILE_PATH_MAX);
+    let decoded = ReadAppFileRequest::decode(req);
+    assert_eq!(
+        decoded.is_some(),
+        path.is_some(),
+        "a READ_APP_FILE request was judged otherwise"
+    );
+    let (Some(read), Some(path)) = (decoded, path)
+    else
+    {
+        return;
+    };
+    // A 64-byte field is walked as its 8 words of 8 bytes each, so no loop
+    // runs past the harness's unwind bound.
+    let field_is = |held: &[u8; 64], first: usize| {
+        (0..64 / WORD).all(|w| {
+            (0..WORD).all(|b| {
+                held.get(w.saturating_mul(WORD).saturating_add(b)).copied()
+                    == Some(byte(word_of(req, first.saturating_add(w)), b))
+            })
+        })
+    };
+    assert!(
+        field_is(&read.pin, 0) && field_is(&read.seal_hash, 8) && core::ptr::eq(read.path, path),
+        "a READ_APP_FILE request's words were misread"
+    );
+    let mut words = [0u64; READ_APP_FILE_MAX_WORDS];
+    let sent = read
+        .encode(&mut words)
+        .and_then(|count| words.get(..count))
+        .map(|words| IpcMessage::builder(req.label).words(0, words).build());
+    let again = sent.as_ref().and_then(ReadAppFileRequest::decode);
+    // The 64-byte fields are compared a word's 8 bytes at a time, so no
+    // comparison runs past the harness's unwind bound.
+    let same = |a: &[u8; 64], b: &[u8; 64]| {
+        a.as_chunks::<8>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<8>().0)
+            .all(|(a, b)| a == b)
+    };
+    assert!(
+        again.is_some_and(|again| same(&again.pin, &read.pin)
+            && same(&again.seal_hash, &read.seal_hash)
+            && again.path == read.path),
+        "a READ_APP_FILE request was not read back as it was built"
     );
 }
 

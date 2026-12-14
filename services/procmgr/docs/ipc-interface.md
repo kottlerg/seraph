@@ -41,12 +41,15 @@ handle only, and refused on any other cap with `UNAUTHORIZED` (§ Label 25, § P
 (§ Label 3). A badge of a kind procmgr's main endpoint does not define is served no label. Each of
 these refusals is `UNAUTHORIZED`, made before the label is served, and deletes the caps the request
 carried ([docs/capability-model.md](../../../docs/capability-model.md) § Kind and rights pattern).
+`READ_APP_FILE`, which names its sender too, is refused on a badge of any kind but the process's
+own by procmgr's request gate instead, with `ipc::gate::REQUEST_REFUSED` (§ Label 38).
 Labels 14–18 are specified in § `REGISTER_DEATH_EQ`, § `REGISTER_INIT_TEARDOWN`, §
 `INIT_TEARDOWN_DONE`, § `QUERY_INIT_REAP`, and § `QUERY_LIVE_PROCESSES` below, labels 19–24 and 26
 in § Crash Endpoint and Debug Authority, label 25 in § Label 25: `BIND_DEATH_OBSERVER`, labels 27–29
 in § Process Tree, label 30 in § Label 30: `MAKE_RESIDENT`, label 31 in § Label 31: `READ_VERIFIED`,
-label 32 in § Label 32: `MAKE_PRIVATE`, label 33 in § Label 33: `SNAPSHOT`, label 34 in § Label 34:
-`QUIESCE`, label 35 in § Label 35: `CHECKPOINT`, and label 36 in § Label 36: `QUERY_RESIDENCY`.
+label 38 in § Label 38: `READ_APP_FILE`, label 32 in § Label 32: `MAKE_PRIVATE`, label 33 in §
+Label 33: `SNAPSHOT`, label 34 in § Label 34: `QUIESCE`, label 35 in § Label 35: `CHECKPOINT`, and
+label 36 in § Label 36: `QUERY_RESIDENCY`.
 Labels 4–7 and 10 are unassigned; procmgr replies `UNKNOWN_OPCODE` (`0xFFFF`) to them and to any
 other unknown opcode, and deletes the caps such a request carried (see § Capability Transfer).
 
@@ -1666,6 +1669,102 @@ that the pin the reply carries is the build's root's, which the build writes bes
 and the refusal of the fixture under another name or in the configuration or
 machine-configuration role, of a copy with a flipped byte, of an unsigned file, of a length past
 the bound and of a zero length.
+
+### Label 38: `READ_APP_FILE`
+
+Read a file an app's seal lists for the sender and give it the file read-only, checked against its
+line ([docs/application-model.md](../../../docs/application-model.md) § Stores and sets): the read
+of an app's data or program a launcher or a shell makes, with no process created. The request names
+the app as a set's row does, by the pin of the root its seal chains to and its seal hash, and
+passes the app's directory in its store.
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::READ_APP_FILE` (38) |
+| caller's cap | The sender's own procmgr cap (`ProcessInfo.procmgr_endpoint_cap`) |
+| `data[0..8]` | The pin of the root the seal must chain to (`objsig::enrol::pin`), eight little-endian `u64` words (`procmgr_labels::READ_APP_FILE_PIN_WORD` = 0, `APP_DIGEST_WORDS` = 8) |
+| `data[8..16]` | The seal hash, the SHA-512 of the seal's body, laid out as the pin is (`READ_APP_FILE_HASH_WORD` = 8) |
+| from `data[16]` | The name block (`READ_APP_FILE_PATH_WORD`): the file's seal path, 1 to `READ_APP_FILE_PATH_MAX` (255) bytes in the form `objsig::app::ident::is_path` admits |
+| cap[0] | The app's directory in its store, which procmgr walks with lookup and read rights alone |
+
+`procmgr_labels::ReadAppFileRequest` encodes and decodes the request, 18 to 49 words
+(`READ_APP_FILE_MIN_WORDS`, `READ_APP_FILE_MAX_WORDS`). The request carries no identifier: the
+seal states it, and the pin and the seal hash bind the seal.
+
+procmgr serves it as follows:
+
+1. **Gate.** procmgr's request gate (`procmgr_labels::APP_TABLE`) admits the label on a client
+   badge (kind 0), with any rights, 18 to 49 data words and exactly one cap, before any other
+   check; it refuses every other request with `ipc::gate::REQUEST_REFUSED` and deletes its caps,
+   a request on a process handle among them.
+2. **Checks.** `ReadAppFileRequest::decode` reads the pin, the seal hash and the name block; no
+   name block, or a path `is_path` refuses, is refused with `INVALID_ARGUMENT`. A sender whose
+   signature policy does not hold the app role is refused with `UNAUTHORIZED`, one whose badge
+   names no live process with `INVALID_BADGE`, and the account is taken as for `READ_VERIFIED`
+   (§ Label 31, step 2).
+3. **One request per sender.** procmgr counts the requests waiting on servers their senders chose
+   (`process_table::client_waits`): a sender with an app request in flight, or a request past
+   `WAITS_MAX` (3, one fewer than `RECV_WORKERS`) waiting in all, is refused with `LIMIT`.
+   `CREATE_FROM_FILE` and `READ_VERIFIED` count in the total and are never refused by it, so an
+   app request never takes the last request worker.
+4. **Deadline.** Every call the read makes on the directory, and on each cap its walks return, is
+   bounded by what remains of the request's deadline (`APP_REQUEST_DEADLINE_MS`, 30 s from its
+   start) and by `FILE_CAP_CALL_TIMEOUT_MS` (10 s); one that fails or goes unanswered fails the
+   request with `IO_ERROR`, and one the deadline leaves no time for is not made.
+5. **The seal.** procmgr looks for the seal's verified root in its seal cache under (seal hash,
+   pin). On a miss it walks the directory to `seal`, reads it once into frames on the sender's
+   account as `READ_VERIFIED` reads a file (§ Label 31, step 3), and refuses an object of zero
+   bytes or past `process_table::app_read::SEAL_OBJECT_MAX` (about 160 KiB) with
+   `SIGNATURE_REFUSED`. A body whose SHA-512 is not the seal hash is refused with
+   `SEAL_MISMATCH`, before any record is read. procmgr then verifies the object in the app role
+   under the pin ([docs/signing.md](../../../docs/signing.md) § Signature Policy in procmgr) under
+   each identifier the trailer's records name in the app role over that body
+   (`process_table::app_read::seal_identifiers`), until one admits it; none admits it:
+   `SIGNATURE_REFUSED`, one warning logged per identifier tried. The verified root goes into the
+   cache, replacing the least recently used of its `SEAL_CACHE_LEN` (8) entries. The trust store
+   does not change while procmgr runs, so a cached root needs no second verification.
+6. **The line.** procmgr finds the path's line in the root, or in the sub-listing whose range holds
+   it: `seal.<i>`, read once from the directory and checked against the root's reference
+   (`objsig::app::Listing::open`). A sub-listing that differs from its reference is refused with
+   `FILE_MISMATCH`, and a path the seal does not list with `NOT_IN_SEAL`. A line of zero bytes,
+   which has no frame to hand over, or longer than `READ_VERIFIED_IMAGE_MAX` (16 MiB) is refused
+   with `INVALID_ARGUMENT` before the file is read.
+7. **The file.** procmgr walks the directory to the path, reads the file once, `[0, length)`, into
+   one run of frames on the sender's account as `READ_VERIFIED` does, and checks it against the
+   line's length and SHA-512. A file the directory lacks, whose size its lookup reports as other
+   than the line's length, or whose bytes differ from the line is refused with `FILE_MISMATCH`.
+   The directory cap is deleted on every path, and every cap a walk's reply carries past the
+   node's.
+8. **Hand over.** As `READ_VERIFIED` hands its run over (§ Label 31, step 5).
+
+**Reply (success):** `procmgr_labels::ReadVerifiedReply`, as `READ_VERIFIED`'s (§ Label 31): the
+file's length, the run's region id and pages, the line's SHA-512 and the request's pin; cap[0] the
+map-only Memory cap. The sender maps it, reads it and releases it as a `READ_VERIFIED` reader does.
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 2 | `OUT_OF_MEMORY` | As for `READ_VERIFIED` (§ Label 31), or procmgr's heap could not hold a copy of the seal's root |
+| 4 | `INVALID_BADGE` | No live process carries the badge |
+| 7 | `INVALID_ARGUMENT` | No name block, a path not in the seal-path form, or a line of zero bytes or longer than `READ_VERIFIED_IMAGE_MAX` |
+| 10 | `IO_ERROR` | A call on the directory or a cap its walks return failed, was refused for a reason other than an absent name, went unanswered within its bound, or the deadline left it no time; or a reply was malformed |
+| 11 | `MAP_FAILED` | As for `READ_VERIFIED` |
+| 13 | `UNAUTHORIZED` | The sender's signature policy does not hold the app role |
+| 18 | `SIGNATURE_REFUSED` | The seal object is empty or past `SEAL_OBJECT_MAX`, does not split into a body and a trailer, does not verify in the app role under the pin and an identifier its records name, or its root does not parse |
+| 21 | `LIMIT` | The sender has an app request in flight, or `WAITS_MAX` requests wait on servers their senders chose; or as for `READ_VERIFIED` |
+| 25 | `SEAL_MISMATCH` | The seal's body's SHA-512 is not the seal hash |
+| 26 | `FILE_MISMATCH` | The directory lacks the file, the seal or a sub-listing the seal names (or a component of its path is not a directory), or the file differs from its line in length or SHA-512, or a sub-listing from its reference |
+| 27 | `NOT_IN_SEAL` | The seal lists no line at the path |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request (step 1) |
+
+svctest's `procmgr_app_read` phase finds each app of the fixtures set by its row, reads a program
+file of one back as the store holds it, and is refused a name its seal does not list; reads each
+refusal fixture's executable, refused as its defect says (a changed, missing or longer file, or a
+sub-listing that differs from its reference, `FILE_MISMATCH`; a wrong seal hash `SEAL_MISMATCH`;
+a wrong pin, a line of another role or a key outside its prefix `SIGNATURE_REFUSED`), the other
+fixtures' read back; and reads the manifest of every app whose seal verifies, more seals than the
+cache holds, twice over.
 
 ### Label 32: `MAKE_PRIVATE`
 

@@ -218,7 +218,7 @@ that is not an app starts programs by path as it did before sessions: usertest i
 `/system/tests/fixtures/programs/`. What changes for them is the view they run in, which holds no
 `/data`: the testers' fixtures move as the programs layer above states. Both views end when the base
 programs become apps (#2151). usertest's image is signed in the service role, so as a leader it
-holds the creator set sessiond's creates give it, the app role included from #2131. The `leader`
+holds the creator set sessiond's creates give it, the app role included. The `leader`
 fixture's image is of the program role, and no interim rule lets a program-role leader create from
 an app: it launches apps once it is a test app (#2151).
 

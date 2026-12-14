@@ -992,8 +992,9 @@ wherever the capability went:
 - The endpoint's creator, a trusted minter of the server (§ Server-side rule for authority-bearing
   endpoints), creates the endpoint when the session starts or when the session first needs the
   server, and keeps its original. From the original it derives a receive-only copy and a SEND
-  parent it keeps, and from the parent the SEND it hands the server, with the receive-only copy
-  and a charge-only handle to a budget node of the session for the server's records of it.
+  parent it keeps, and from the parent the SEND it hands the server, both with `GRANT` when a
+  request on a capability minted from them carries capabilities, with the receive-only copy and a
+  charge-only handle to a budget node of the session for the server's records of it.
 - The server mints every capability it issues for the session from the SEND it was handed, and
   receives on its sessions' receive-only copies through wait sets. It cannot mint from the receive
   side: a derivation keeps only rights its source holds (§ Derivation and the Derivation Tree).

@@ -27,6 +27,10 @@
 //! `MAX_OWNER_WATCHES` across every minter, and the state they report is
 //! [`Owners`].
 //!
+//! A receive thread uses a session's caps after it lets go of the lock under
+//! which the session can be closed; [`Serving`] keeps what a session closed
+//! meanwhile held until the thread has answered.
+//!
 //! The crate holds cap slot numbers but makes no syscall, so it is pure and
 //! host-tested (see
 //! [coding-standards.md](../../../../docs/coding-standards.md#d-testing-invariants)).
@@ -382,6 +386,85 @@ impl Owners
     }
 }
 
+/// What each wait set's receive thread is serving: the session whose request
+/// it took, and, when that session closed before the thread answered, what
+/// the session held (`T`).
+///
+/// A receive thread uses its session's caps (the receive side, the SEND it
+/// mints on, an anchor's held cap) after it lets go of the lock under which
+/// the session can be closed. A session closed while its thread serves it
+/// keeps them until [`Self::finish`], so no slot the thread uses is freed,
+/// and taken by another cap, under it.
+pub struct Serving<T>
+{
+    /// One entry per wait set, [`MAX_SETS`] of them.
+    sets: Vec<InFlight<T>>,
+}
+
+/// One receive thread's entry of [`Serving`].
+struct InFlight<T>
+{
+    session: Option<SessionId>,
+    closed: Option<T>,
+}
+
+impl<T> Serving<T>
+{
+    /// No thread serving; `None` when the heap cannot hold the entries.
+    #[must_use]
+    pub fn new() -> Option<Self>
+    {
+        let mut sets = Vec::new();
+        sets.try_reserve_exact(MAX_SETS).ok()?;
+        sets.extend((0..MAX_SETS).map(|_| InFlight {
+            session: None,
+            closed: None,
+        }));
+        Some(Self { sets })
+    }
+
+    /// The receive thread of session `id`'s wait set takes a request of
+    /// `id`; the caller holds the lock it read `id`'s caps under.
+    pub fn begin(&mut self, id: SessionId)
+    {
+        if let Some(set) = self.sets.get_mut(set_of(id.slot))
+        {
+            set.session = Some(id);
+        }
+    }
+
+    /// Session `id` was closed, holding `held`: returned, to be dropped
+    /// now, unless its wait set's thread serves it, which then takes it at
+    /// [`Self::finish`].
+    #[must_use]
+    pub fn close(&mut self, id: SessionId, held: T) -> Option<T>
+    {
+        match self.sets.get_mut(set_of(id.slot))
+        {
+            Some(set) if set.session == Some(id) && set.closed.is_none() =>
+            {
+                set.closed = Some(held);
+                None
+            }
+            _ => Some(held),
+        }
+    }
+
+    /// The thread that began serving `id` has answered: what `id` held
+    /// when it was closed meanwhile, to be dropped now.
+    #[must_use]
+    pub fn finish(&mut self, id: SessionId) -> Option<T>
+    {
+        let set = self.sets.get_mut(set_of(id.slot))?;
+        if set.session != Some(id)
+        {
+            return None;
+        }
+        set.session = None;
+        set.closed.take()
+    }
+}
+
 /// One anchor of a session: the root's path and rights, and the driver cap
 /// vfsd holds for it at exactly those rights.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -530,6 +613,46 @@ mod tests
             rights: 3,
             path: RootPath::new(path).unwrap(),
         }
+    }
+
+    fn id(slot: u16, generation: u32) -> SessionId
+    {
+        SessionId { slot, generation }
+    }
+
+    // Defect caught: a session closed while its receive thread serves it
+    // dropping its caps at once, so the thread uses slots freed, and taken
+    // by other caps, under it; or kept past the thread's answer.
+    #[test]
+    fn a_session_closed_while_served_is_dropped_when_its_thread_answers()
+    {
+        let mut serving = Serving::new().unwrap();
+        let served = id(3, 1);
+        serving.begin(served);
+        assert_eq!(serving.close(served, 'a'), None);
+        assert_eq!(serving.finish(served), Some('a'));
+        assert_eq!(serving.finish(served), None);
+        // Answered, it is no longer served: a later close drops at once.
+        assert_eq!(serving.close(served, 'b'), Some('b'));
+    }
+
+    // Defect caught: a session that is not the one served, a later one in
+    // the same slot or another of the same set, held back as if served.
+    #[test]
+    fn only_the_session_served_is_held_for_its_thread()
+    {
+        let mut serving = Serving::new().unwrap();
+        let served = id(3, 1);
+        serving.begin(served);
+        assert_eq!(serving.close(id(3, 2), 'a'), Some('a'));
+        assert_eq!(serving.close(id(4, 1), 'b'), Some('b'));
+        let other_set = u16::try_from(SESSIONS_PER_SET).unwrap();
+        serving.begin(id(other_set, 1));
+        assert_eq!(serving.close(id(other_set, 1), 'c'), None);
+        assert_eq!(serving.close(served, 'd'), None);
+        assert_eq!(serving.finish(id(3, 2)), None);
+        assert_eq!(serving.finish(served), Some('d'));
+        assert_eq!(serving.finish(id(other_set, 1)), Some('c'));
     }
 
     // Defect caught: a table that takes a 1025th session, or loses count of

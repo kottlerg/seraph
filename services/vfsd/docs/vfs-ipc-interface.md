@@ -376,10 +376,11 @@ and watches are its own: an id of another minter's is refused as if it named non
 ### Sessions
 
 The minter makes the session's endpoint and keeps its original, derives from it a receive-only
-copy and a SEND parent it keeps, and derives from the parent the SEND it hands vfsd. vfsd mints
-every capability of the session from that SEND, so the minter's revoke of the parent ends each of
-them in every `CSpace`, while the receive-only copy, outside the parent's subtree, stays a member of
-vfsd's wait set until `END_SESSION` takes it out.
+copy and a `SEND|GRANT` parent it keeps, and derives from the parent the `SEND|GRANT` it hands
+vfsd. vfsd mints every capability of the session from that SEND, each with `GRANT` so a request on
+it can carry caps, so the minter's revoke of the parent ends each of them in every `CSpace`, while
+the receive-only copy, outside the parent's subtree, stays a member of vfsd's wait set until
+`END_SESSION` takes it out.
 
 `OPEN_SESSION` takes a slot of vfsd's session table, a page charged to the node of the charge-only
 handle the request carries (memmgr's `REQUEST_CHARGE_NODE`), and a place in the wait set of the
@@ -444,13 +445,13 @@ Open a session on the endpoint whose receive side the request carries (§ Sessio
 |---|---|
 | `label` | `20` |
 | `caps[0]` | Receive-only copy of the session's endpoint |
-| `caps[1]` | SEND on the endpoint, derived from the minter's parent, from which vfsd mints |
+| `caps[1]` | `SEND\|GRANT` on the endpoint, derived from the minter's parent, from which vfsd mints |
 | `caps[2]` | Charge-only handle to the node the session's page is charged to |
 
-**Reply**: `SUCCESS` with `data[0]` the session's id; `INVALID_ARGUMENT` for fewer than three
-caps; `TABLE_FULL` at 1024 sessions; `OUT_OF_MEMORY` when the page cannot be charged to the node
-or mapped, or the wait set or its thread cannot be made; `IO_ERROR` when the receive side does not
-join the set.
+**Reply**: `SUCCESS` with `data[0]` the session's id; `INVALID_ARGUMENT` for fewer than three caps,
+or a `caps[1]` that is not a `SEND|GRANT` on an endpoint; `TABLE_FULL` at 1024 sessions;
+`OUT_OF_MEMORY` when the page cannot be charged to the node or mapped, or the wait set or its thread
+cannot be made; `IO_ERROR` when the receive side does not join the set.
 
 ---
 
@@ -458,7 +459,8 @@ join the set.
 
 End the session `data[0]` names, after the minter revoked the parent: vfsd takes the receive side
 out of its wait set, deletes its caps of the session and the anchors' held caps, and gives the page
-back. **Reply**: `SUCCESS`; `NO_SESSION` when the id names no open session of the caller.
+back, once its receive thread has answered a request of the session it is serving. **Reply**:
+`SUCCESS`; `NO_SESSION` when the id names no open session of the caller.
 
 ---
 

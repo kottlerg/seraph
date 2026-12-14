@@ -12,11 +12,13 @@
 //!
 //! Each session is opened as docs/capability-model.md § Per-session endpoint
 //! pattern describes: svctest makes the endpoint and keeps its original, hands
-//! vfsd a receive-only copy and a SEND derived from a SEND parent it keeps,
-//! and a charge-only handle to a node of its own.
+//! vfsd a receive-only copy and a `SEND|GRANT` derived from a `SEND|GRANT`
+//! parent it keeps, and a charge-only handle to a node of its own.
 //!
-//! - `vfsd_session_open_end`: the session's record page is charged to that
-//!   node; a root vfsd mints on the session endpoint is served; revoking the
+//! - `vfsd_session_open_end`: a session whose minting SEND lacks `GRANT` is
+//!   refused `INVALID_ARGUMENT`. The session's record page is charged to that
+//!   node; a root vfsd mints on the session endpoint carries `GRANT` and is
+//!   served; revoking the
 //!   parent kills the minting SEND and every root and anchor root minted from
 //!   it while vfsd still receives on the endpoint, which a SEND svctest
 //!   derives from the original shows; `END_SESSION` then takes the receive
@@ -157,13 +159,27 @@ struct Session
 /// Open a session on a new endpoint through `minter`.
 fn open(minter: u64, what: &str) -> Session
 {
+    open_with(
+        minter,
+        syscall::RIGHTS_EP_SEND_GRANT,
+        vfsd_errors::SUCCESS,
+        what,
+    )
+    .unwrap_or_else(|| panic!("{what}: the session did not open"))
+}
+
+/// Open a session on a new endpoint through `minter`, the parent and the
+/// SEND handed vfsd derived at `rights`, asserting `OPEN_SESSION` replies
+/// `want`; `None`, its caps deleted, when that is a refusal.
+fn open_with(minter: u64, rights: u64, want: u64, what: &str) -> Option<Session>
+{
     let original = std::os::seraph::create_endpoint()
         .unwrap_or_else(|| panic!("{what}: endpoint creation failed"));
     let receive = syscall::cap_derive(original, syscall::RIGHTS_EP_RECEIVE)
         .unwrap_or_else(|e| panic!("{what}: deriving the receive side failed ({e})"));
-    let parent = syscall::cap_derive(original, syscall::RIGHTS_EP_SEND)
+    let parent = syscall::cap_derive(original, rights)
         .unwrap_or_else(|e| panic!("{what}: deriving the SEND parent failed ({e})"));
-    let mint = syscall::cap_derive(parent, syscall::RIGHTS_EP_SEND)
+    let mint = syscall::cap_derive(parent, rights)
         .unwrap_or_else(|e| panic!("{what}: deriving the minting SEND failed ({e})"));
     let reply = expect(
         std::os::seraph::startup_info().memmgr_endpoint,
@@ -188,17 +204,32 @@ fn open(minter: u64, what: &str) -> Session
             mint,
             charge,
         },
-        vfsd_errors::SUCCESS,
+        want,
         what,
     );
+    if want != vfsd_errors::SUCCESS
+    {
+        for cap in [parent, original, node]
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+        return None;
+    }
     let id = SessionId::from_word(reply.word(0))
         .unwrap_or_else(|| panic!("{what}: the reply's id {:#x} is no id", reply.word(0)));
-    Session {
+    Some(Session {
         id,
         original,
         parent,
         node,
-    }
+    })
+}
+
+/// Whether `cap` carries `GRANT`, so a request on it can carry caps.
+fn grants(cap: u64) -> bool
+{
+    syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS)
+        .is_ok_and(|info| info & syscall::RIGHTS_EP_GRANT != 0)
 }
 
 /// End `session` as its minter does: revoke the parent, then `END_SESSION`.
@@ -330,6 +361,13 @@ fn open_end_phase(caps: &Caps)
 {
     let phase = "vfsd_session_open_end";
     let minter = minter_of(caps, phase);
+    let refused = open_with(
+        minter,
+        syscall::RIGHTS_EP_SEND,
+        vfsd_errors::INVALID_ARGUMENT,
+        "OPEN_SESSION with a minting SEND without GRANT",
+    );
+    assert!(refused.is_none());
     let session = open(minter, phase);
     assert_eq!(
         node_usage(session.node, phase).2,
@@ -341,6 +379,13 @@ fn open_end_phase(caps: &Caps)
     assert_live_dir(local, "the /data root");
     let anchor = path_root(minter, &session, "/system", ALL, vfsd_errors::SUCCESS).unwrap_or(0);
     assert_live_dir(anchor, "the /system anchor root");
+    for (root, shown) in [(local, "/data root"), (anchor, "/system anchor root")]
+    {
+        assert!(
+            grants(root),
+            "{phase}: the {shown} lacks GRANT, so no request on it carries caps"
+        );
+    }
     let probe = syscall::cap_derive(session.original, syscall::RIGHTS_EP_SEND)
         .unwrap_or_else(|e| panic!("{phase}: deriving a SEND from the original failed ({e})"));
 

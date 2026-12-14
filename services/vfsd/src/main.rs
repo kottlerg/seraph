@@ -2039,9 +2039,9 @@ fn finish_unmount(rt: &VfsdRuntime, idx: u32, ipc_buf: *mut u64)
         {
             std::os::seraph::log!(error: "unmount: the finished removal was not under way");
         }
+        sessions::owners_follow(rt, &backend);
         backend.needs_fallthrough(idx)
     };
-    sessions::mount_removed(rt, idx);
     // A node with a mount below it stays visible as an intermediate; the
     // unmount walks for its fall-through cap, as an install walks for the
     // intermediates it makes visible.
@@ -2534,6 +2534,7 @@ fn do_mount_internal(
         {
             rt.watch.remove(&backend, fatfs.death_queue);
         }
+        sessions::owners_follow(rt, &backend);
         installed
     };
     let Some(install_result) = install_result
@@ -2569,7 +2570,6 @@ fn do_mount_internal(
         return Err(ipc::vfsd_errors::NO_MOUNT);
     }
 
-    sessions::owners_installed(rt, path);
     std::os::seraph::log!(debug: "mount: registered");
     Ok(caller_root_cap.unwrap_or(0))
 }

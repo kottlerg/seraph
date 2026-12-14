@@ -885,6 +885,17 @@ impl VfsdRootBackend
             })
     }
 
+    /// Whether the node at `idx` holds a mount, mounted, restarting or being
+    /// removed: from its install until [`Self::remove_mount`], whatever path
+    /// spelled its mount point. vfsd's owners notices follow it on
+    /// `/data/owners`.
+    #[must_use]
+    pub fn holds_mount(&self, idx: u32) -> bool
+    {
+        self.node(idx)
+            .is_some_and(|node| !matches!(node.slot, Slot::Empty))
+    }
+
     /// The record of the mount lookups cross on the node at `idx`; `None`
     /// for a node holding none, one restarting or being removed included.
     #[must_use]
@@ -1689,6 +1700,32 @@ mod tests
         assert!(b.install(b"/esp", mount(CAP + 1)).is_none());
         assert!(b.remove_mount(idx).is_some());
         assert!(b.can_install(b"/esp"));
+    }
+
+    // Defect caught: a mount whose path was spelled with a doubled or a
+    // trailing slash, or one restarting or being removed, read as no mount on
+    // its node, which would tell the owners watches of a loss or a return the
+    // tree did not make.
+    #[test]
+    fn a_node_holds_its_mount_from_install_to_removal()
+    {
+        let mut b = VfsdRootBackend::new();
+        let idx = b.find(b"/data/owners").unwrap_or(UNUSED_IDX);
+        assert!(!b.holds_mount(idx));
+        assert!(b.install(b"//data/owners/", mount(CAP)).is_some());
+        let idx = b.find(b"/data/owners").expect("installed");
+        assert!(b.holds_mount(idx));
+        b.begin_restart(idx, 0).expect("restart begun");
+        assert!(b.holds_mount(idx));
+        assert!(b.finish_restart(idx, mount(CAP + 1)));
+        b.begin_unmount(idx).expect("unmount begun");
+        assert!(b.holds_mount(idx));
+        assert!(b.restore_mount(idx));
+        assert!(b.holds_mount(idx));
+        b.begin_unmount(idx).expect("unmount begun again");
+        assert!(b.remove_mount(idx).is_some());
+        assert!(!b.holds_mount(idx));
+        assert!(!b.holds_mount(UNUSED_IDX));
     }
 
     #[test]

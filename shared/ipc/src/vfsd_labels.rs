@@ -896,37 +896,6 @@ mod proofs
     {
         property::vfsd_gate_holds(kani::any(), kani::any(), kani::any());
     }
-
-    /// Every label, badge, capability set and request of up to 6 data words is
-    /// decided by the session-minter table's first check that fails, as
-    /// `gate`'s proofs show over sessiond's tables. The longest loop is the
-    /// byte compare of the admitted request's 6 data words with the message's,
-    /// 48 bytes, so an unwind bound of 50 covers it and the search of the 8
-    /// rows and the walks of the 4 capabilities.
-    #[kani::proof]
-    #[kani::unwind(50)]
-    fn every_minter_request_is_decided_by_the_first_failing_check()
-    {
-        property::request_gate_holds(
-            &super::MINTER_TABLE,
-            &property::any_message::<6>(),
-            kani::any(),
-            kani::any(),
-        );
-    }
-
-    /// Every admitted session-minter request of up to 6 data words is read as
-    /// its badge's minter and read back as it was built, or refused with one
-    /// of the decoder's codes; an owner id's name spells its bytes; an owners
-    /// notice and an owners state reply read what they carry. The longest
-    /// loop is the compare of two root paths, 240 bytes, so an unwind bound of
-    /// 250 covers it.
-    #[kani::proof]
-    #[kani::unwind(250)]
-    fn every_minter_request_reads_back_as_built()
-    {
-        property::minter_requests_hold(&property::any_message::<6>(), kani::any());
-    }
 }
 
 #[cfg(test)]

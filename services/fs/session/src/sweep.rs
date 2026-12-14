@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// services/fs/fat/fat-parse/src/sweep.rs
+// services/fs/session/src/sweep.rs
 
-//! When `fatfs` sweeps its sessions for those whose client is gone.
+//! When a filesystem driver sweeps its sessions for those whose client is
+//! gone.
 //!
 //! A session lives while its client holds a copy of its liveness cap
-//! (services/fs/docs/fs-driver-protocol.md § Label 23). `fatfs` ends the
+//! (services/fs/docs/fs-driver-protocol.md § Label 23). A driver ends the
 //! sessions whose client holds none when memmgr signals the end of a donation,
 //! and also on the schedule [`SweepSchedule`] keeps, counted in `FS_SESSION`
 //! requests, so a client that drops its liveness cap without releasing its
@@ -16,7 +17,7 @@
 /// capacity: past it the interval follows the sessions a sweep leaves live
 /// ([`SweepSchedule`]). Below that it sets what a small table holds dead
 /// before a sweep, at most twice it: 128 sessions, each with three `CSpace`
-/// slots and a Notification in fatfs, about 45 KiB, and a first page charged
+/// slots and a Notification in the driver, about 45 KiB, and a first page charged
 /// to its client's node, against one sweep's lock hold per 64 sessions.
 pub const SWEEP_FLOOR: usize = 64;
 

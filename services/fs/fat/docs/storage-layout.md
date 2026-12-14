@@ -146,26 +146,26 @@ each mutation in [crash-safety.md](crash-safety.md).
   and `FS_RENAME` before it inserts the destination's, so the walk of a
   path walked, created or renamed into place since the mount takes no page,
   and only the walk of an entry nothing has reached does.
-* **Sessions and opens** (`src/session.rs`, `src/file.rs`): every `FS_OPEN` is made in a session,
-  and the records of each session and of the opens made in it live in pages charged to the node of
-  the session's charge-only handle, in a `fat_parse::session_pool::SessionPool` (its module docs
-  give the layout). Each page is a one-page grant memmgr charges to that node
-  (`REQUEST_CHARGE_NODE`), mapped writable into a window of the driver's address space reserved at
-  start for as many pages as the machine has RAM; a session takes its first page at `FS_SESSION`
-  and holds it for its life, and further ones as its opens and their held pages need them, each
-  given back with `RELEASE_MEMORY_CAPS` when its last record goes. An open holds its release SEND
-  and the records of its outstanding pages, up to the cache's slot count, in the session's pages,
-  and no liveness cap of its own: the session's liveness cap keeps all its opens. An open also
-  keeps the offset its next sequential `FS_READ_MEMORY` takes (the page cache's run fills key on
-  it) and a cursor into the file's cluster chain, `fat_parse::ChainCursor`: the cluster index and
-  cluster its last `FS_READ_MEMORY` reached, so the next one walks on from there instead of from
-  the chain's head (`fat_parse::walk_start`). A cursor serves only a read at or past it on the
-  same first cluster and in the same chain epoch, a counter (`FatState::chain_epoch`) that every
-  FAT entry write moves, so no cursor outlives a change to a link it passed. Session and open ids
-  come from one 54-bit counter that never repeats, indexed through a table of chain heads in pages
-  of the store node that doubles and halves with the live records. A donation-end thread waits on
-  the Notification registered with memmgr (`REGISTER_DONATION_END`) and has the dispatch loop sweep
-  the sessions; `FS_SESSION`, on the schedule `fat_parse::sweep::SweepSchedule` sets, and
+* **Sessions and opens** (`services/fs/session/`, and `src/file.rs` for the driver's part): every
+  `FS_OPEN` is made in a session, and the records of each session and of the opens made in it live
+  in pages charged to the node of the session's charge-only handle, in a
+  `fs_session::pool::SessionPool` (its module docs give the layout). Each page is a one-page grant
+  memmgr charges to that node (`REQUEST_CHARGE_NODE`), mapped writable into a window of the driver's
+  address space reserved at start for as many pages as the machine has RAM; a session takes its
+  first page at `FS_SESSION` and holds it for its life, and further ones as its opens and their held
+  pages need them, each given back with `RELEASE_MEMORY_CAPS` when its last record goes. An open
+  holds its release SEND and the records of its outstanding pages, up to the cache's slot count, in
+  the session's pages, and no liveness cap of its own: the session's liveness cap keeps all its
+  opens. An open also keeps the offset its next sequential `FS_READ_MEMORY` takes (the page cache's
+  run fills key on it) and a cursor into the file's cluster chain, `fat_parse::ChainCursor`: the
+  cluster index and cluster its last `FS_READ_MEMORY` reached, so the next one walks on from there
+  instead of from the chain's head (`fat_parse::walk_start`). A cursor serves only a read at or past
+  it on the same first cluster and in the same chain epoch, a counter (`FatState::chain_epoch`) that
+  every FAT entry write moves, so no cursor outlives a change to a link it passed. Session and open
+  ids come from one 54-bit counter that never repeats, indexed through a table of chain heads in
+  pages of the store node that doubles and halves with the live records. A donation-end thread waits
+  on the Notification registered with memmgr (`REGISTER_DONATION_END`) and has the dispatch loop
+  sweep the sessions; `FS_SESSION`, on the schedule `fs_session::sweep::SweepSchedule` sets, and
   `FS_UNMOUNT` sweep them too ([fs-driver-protocol.md § Label
   23](../../docs/fs-driver-protocol.md#label-23-fs_session)), and an `FS_CLOSE` that empties a
   session whose liveness cap is gone ends that session.

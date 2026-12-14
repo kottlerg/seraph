@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/fs/session/src/page.rs
+
+//! The page every session record and paged table lies in, and the store
+//! that reaches it by number.
+//!
+//! A [`Page`] is one 4 KiB page of words. The pure code of this crate holds
+//! no address: it reaches a page only through a [`PageStore`] the caller
+//! implements, by a page number the caller chose when it mapped the page.
+
+/// Words of one page.
+pub const PAGE_WORDS: usize = 512;
+
+/// One page, as the caller maps it.
+#[repr(C, align(4096))]
+pub struct Page(pub [u64; PAGE_WORDS]);
+
+// Hard size budget: a page is mapped from one one-page memmgr grant
+// (`crate::charged::PageWindow`), and every record layout of the crate
+// places its words within it.
+const _: () = assert!(core::mem::size_of::<Page>() == 4096);
+
+impl Page
+{
+    /// A page of zero words.
+    #[must_use]
+    pub const fn zeroed() -> Self
+    {
+        Self([0; PAGE_WORDS])
+    }
+}
+
+/// The caller's mapped pages, by page number.
+pub trait PageStore
+{
+    /// The page `no` names, when the caller holds it mapped.
+    fn page(&self, no: u32) -> Option<&Page>;
+    /// Mutable access to the page `no` names; `None` as [`Self::page`].
+    fn page_mut(&mut self, no: u32) -> Option<&mut Page>;
+}

@@ -758,7 +758,7 @@ fn killed_childs_open(node: u64, ipc_buf: *mut u64) -> (u64, u64)
 fn dropped_session_swept(node: u64, ipc_buf: *mut u64) -> usize
 {
     // A test bound: the sessions svctest starts before the sweep must have
-    // come. fatfs sweeps within the larger of `fat_parse::sweep::SWEEP_FLOOR`
+    // come. fatfs sweeps within the larger of `fs_session::sweep::SWEEP_FLOOR`
     // (64) and the live sessions of its last sweep, far below this in a
     // svctest boot.
     const SWEEP_BOUND: usize = 1 << 12;

@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/fs/session/src/donation.rs
+
+//! The end of a donation, which is when a driver sweeps its sessions for
+//! those whose client is gone, and the wake of the dispatch loop that its
+//! helper threads share.
+//!
+//! memmgr signals a Notification the driver registered
+//! (`memmgr_labels::REGISTER_DONATION_END`) when a donation the driver holds
+//! grants on ends, as it does when a client's process exits. The
+//! donation-end thread waits on it, marks a sweep pending ([`take_sweep`]),
+//! and wakes the dispatch loop with a [`LOOP_WAKE`] call ([`wake_loop`]),
+//! which the loop refuses with `UNKNOWN_OPCODE`; the loop takes the mark at
+//! the top of its next turn and sweeps ([`crate::request::sweep_sessions`]).
+
+use std::os::seraph::startup_info;
+use std::os::seraph::thread::BuilderExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use ipc::{IpcMessage, fs_labels};
+
+/// Label of a helper thread's wake call, sent unbadged on the service
+/// endpoint. No service-level request uses it, so the dispatch loop refuses
+/// it with `UNKNOWN_OPCODE`; the turn the call costs the loop is the wake.
+pub const LOOP_WAKE: u64 = 0;
+const _: () = assert!(LOOP_WAKE != fs_labels::FS_MOUNT && LOOP_WAKE != fs_labels::FS_UNMOUNT);
+
+/// Set by the donation-end thread when memmgr signals the end of a donation;
+/// the dispatch loop takes it at the top of a turn ([`take_sweep`]).
+static SESSION_SWEEP_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// The bit memmgr signals on the donation-end Notification.
+const DONATION_END_BIT: u64 = 1;
+
+/// Take the mark the donation-end thread left: `true` when a donation has
+/// ended since the last take, and the sessions are to be swept.
+#[must_use]
+pub fn take_sweep() -> bool
+{
+    SESSION_SWEEP_PENDING.swap(false, Ordering::AcqRel)
+}
+
+/// Wake the dispatch loop with a [`LOOP_WAKE`] call on `wake`, an unbadged
+/// SEND on the service endpoint. A call that a stop interrupts is made
+/// again, since a second wake costs the loop one more refused request.
+/// `false` when the call fails otherwise, as it does once vfsd has revoked
+/// the service endpoint.
+#[must_use]
+pub fn wake_loop(wake: u64) -> bool
+{
+    let msg = IpcMessage::builder(LOOP_WAKE).build();
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    loop
+    {
+        // SAFETY: ipc_buf is this thread's registered IPC buffer.
+        match unsafe { ipc::ipc_call(wake, &msg, ipc_buf) }
+        {
+            Err(e) if e == syscall_abi::SyscallError::Interrupted as i64 =>
+            {}
+            result => break result.is_ok(),
+        }
+    }
+}
+
+/// Register a Notification with memmgr for the end of the donations the
+/// driver holds grants on (`memmgr_labels::REGISTER_DONATION_END`), and start
+/// the donation-end thread, named `name`, on it and on an unbadged SEND
+/// derived from `service`, with `TOUCH` bytes of its stack touched at its
+/// spawn (`std::os::seraph::thread::BuilderExt::spawn_backed`). Logged and
+/// skipped when the Notification, the registration, the cap, or the thread
+/// cannot be had: sessions whose client is gone are then ended only by the
+/// sweeps `FS_SESSION` and `FS_UNMOUNT` make.
+pub fn spawn_donation_end_thread<const TOUCH: usize>(name: &str, service: u64)
+{
+    let Some(signal) =
+        std::os::seraph::object_slab_retype(std::os::seraph::NOTIFICATION_RETYPE_BYTES, |slab| {
+            syscall::cap_create_notification(slab).ok()
+        })
+    else
+    {
+        std::os::seraph::log!(
+            warn: "no donation-end Notification"
+        );
+        return;
+    };
+    if !register_donation_end(signal)
+    {
+        std::os::seraph::log!(
+            warn: "donation-end registration refused"
+        );
+        let _ = syscall::cap_delete(signal);
+        return;
+    }
+    let Ok(wake) = syscall::cap_derive(service, syscall::RIGHTS_EP_SEND)
+    else
+    {
+        std::os::seraph::log!(warn: "donation-end: no wake cap");
+        let _ = syscall::cap_delete(signal);
+        return;
+    };
+    if std::thread::Builder::new()
+        .name(name.into())
+        .spawn_backed::<TOUCH, _, _>(move || donation_end_thread(signal, wake))
+        .is_err()
+    {
+        std::os::seraph::log!(
+            warn: "donation-end thread spawn failed"
+        );
+        let _ = syscall::cap_delete(wake);
+        let _ = syscall::cap_delete(signal);
+    }
+}
+
+/// Hand memmgr a Notify copy of `signal` to signal [`DONATION_END_BIT`] on.
+/// `false` when the copy cannot be had or memmgr refuses it. The call is
+/// made on the calling thread's IPC buffer.
+fn register_donation_end(signal: u64) -> bool
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let Ok(notify) = syscall::cap_derive(signal, syscall::RIGHTS_NTF_NOTIFY)
+    else
+    {
+        return false;
+    };
+    let msg = IpcMessage::builder(ipc::memmgr_labels::REGISTER_DONATION_END)
+        .word(0, DONATION_END_BIT)
+        .cap(notify)
+        .build();
+    // SAFETY: ipc_buf is this thread's registered IPC buffer.
+    let Ok(reply) = (unsafe { ipc::ipc_call(startup_info().memmgr_endpoint, &msg, ipc_buf) })
+    else
+    {
+        // A call that fails moves no cap: the copy is still the driver's.
+        let _ = syscall::cap_delete(notify);
+        return false;
+    };
+    reply.label == ipc::memmgr_errors::SUCCESS
+}
+
+/// Wait on `signal`; at each signal, mark a session sweep pending and wake
+/// the dispatch loop ([`wake_loop`]). Signals that arrive before the loop
+/// takes the mark are one sweep. Ends when the wait or the wake fails.
+fn donation_end_thread(signal: u64, wake: u64)
+{
+    loop
+    {
+        match syscall::notification_wait(signal)
+        {
+            Ok(_) =>
+            {}
+            Err(e) if e == syscall_abi::SyscallError::Interrupted as i64 => continue,
+            Err(e) =>
+            {
+                std::os::seraph::log!(
+                    warn: "donation-end wait failed, err={e}"
+                );
+                break;
+            }
+        }
+        if !SESSION_SWEEP_PENDING.swap(true, Ordering::AcqRel) && !wake_loop(wake)
+        {
+            break;
+        }
+    }
+    let _ = syscall::cap_delete(wake);
+    let _ = syscall::cap_delete(signal);
+}

@@ -424,15 +424,19 @@ fn register_scratch(
         .cap(lent)
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    let Ok(reply) = (unsafe { ipc::ipc_call(blk_ep, &msg, ipc_buf) })
+    let reply = unsafe { ipc::ipc_call(blk_ep, &msg, ipc_buf) };
+    // A failed call moves no cap, and an answered one moved the derivation
+    // unless the kernel refused the transfer, which leaves it vfsd's
+    // (docs/ipc-design.md § Message Format). A moved derivation's handle is
+    // stale, so its delete fails closed; the driver keeps or deletes what it
+    // received.
+    let _ = syscall::cap_delete(lent);
+    let Ok(reply) = reply
     else
     {
-        // The call failed, and the derivation may not have left with it.
-        let _ = syscall::cap_delete(lent);
         std::os::seraph::log!(warn: "disk {ordinal}: BLK_REGISTER_REGION ipc_call failed");
         return None;
     };
-    // A refusal deleted the derivation in the driver.
     match (reply.label, reply.caps())
     {
         (blk_errors::SUCCESS, &[region, liveness]) => Some((region, liveness)),

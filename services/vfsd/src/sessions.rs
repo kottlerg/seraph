@@ -10,7 +10,8 @@
 //! A minter's requests arrive on the service endpoint and are checked against
 //! `vfsd_labels::MINTER_TABLE` and read by `vfsd_labels::decode_minter`
 //! before a handler here sees them ([`serve_minter`]). An opened session's
-//! receive side joins one of vfsd's session wait sets, and that set's receive
+//! receive side joins one of vfsd's session wait sets before any request or
+//! receive thread can find the session ([`open`]), and that set's receive
 //! thread serves every request on it ([`set_loop`]): on a synthetic node,
 //! the tree as a session endpoint serves it (`root_backend::SessionTree`),
 //! with every node cap minted on the session's SEND, so the minter's revoke
@@ -136,16 +137,30 @@ impl Sessions
             .wrapping_add(self.window)
     }
 
-    /// The anchors of the open session in `slot`.
+    /// Unmap the record page of `slot`, whose session the caller has just
+    /// freed in the table under the [`Self::state`] it holds.
+    fn unmap_page(&self, slot: u16)
+    {
+        // SAFETY: the page of the slot just freed is mapped, and the lock the
+        // caller holds keeps every reference into it from being made until
+        // the slot is taken again, after its next map.
+        if unsafe { syscall::mem_unmap(self.aspace, self.page_va(slot), 1) }.is_err()
+        {
+            std::os::seraph::log!(error: "session: a record page stayed mapped");
+        }
+    }
+
+    /// The anchors of the session in `slot`.
     ///
-    /// The caller holds [`Self::state`] and has found the session open: a
-    /// slot's page is mapped from before its session is entered in the table
-    /// until after it is taken out, both under the lock.
+    /// The caller holds [`Self::state`] and has found the session open, or
+    /// holds its `Joining`: a slot's page is mapped from before its session
+    /// is entered in the table until after it is taken out, both under the
+    /// lock.
     fn anchors<'g>(&self, _held: &'g mut State, slot: u16) -> Anchors<'g>
     {
-        // SAFETY: the slot's session is open, and `_held`, borrowed from the
-        // guard of the lock under which the page is mapped while the session
-        // is open, keeps the lock held while the reference lives; so its page
+        // SAFETY: the slot holds a session, and `_held`, borrowed from the
+        // guard of the lock under which the page is mapped while the slot
+        // holds it, keeps the lock held while the reference lives; so its page
         // is mapped writable at a page-aligned VA of the window, the size and
         // alignment of the array, every bit pattern of which is valid. Only
         // this module reaches the window, only through this function, and the
@@ -259,7 +274,10 @@ fn delete_caps(caps: &[u64])
 
 /// [`vfsd_labels::OPEN_SESSION`]: take a record page charged to the node,
 /// a slot, and a place in the slot's wait set, in that order, undoing each on
-/// a later refusal.
+/// a later refusal. The slot is taken joining, and the session opened in the
+/// table under the same hold of the lock in which its receive side joins the
+/// set (`session::Table::join`), so no `END_SESSION`, `RESET_SESSIONS` or
+/// receive thread finds it before it is a member.
 fn open(
     rt: &'static VfsdRuntime,
     minter: Minter,
@@ -297,60 +315,70 @@ fn open(
         page_cap,
         page_region,
     };
-    let id = {
+    let joining = {
         let mut state = sessions.lock();
-        match state.table.open(minter, record)
+        let joining = match state.table.open(minter, record)
         {
+            Ok(joining) => joining,
             Err(record) =>
             {
                 drop(state);
                 drop_session(&record, [0; MAX_ANCHORS], ipc_buf);
                 return Err(vfsd_errors::TABLE_FULL);
             }
-            Ok(id) =>
-            {
-                let va = sessions.page_va(id.slot);
-                // SAFETY: va is slot id.slot's page of the window reserved
-                // for record pages, which only this module maps and unmaps,
-                // under the lock held here; the slot was free, so nothing is
-                // mapped there and no Rust object lies in it.
-                let mapped =
-                    unsafe { mem_map_funded(page_cap, sessions.aspace, va, 0, 1, MAP_WRITABLE) };
-                if mapped.is_err()
-                {
-                    let record = state.table.close(minter, id);
-                    drop(state);
-                    if let Some(record) = record
-                    {
-                        drop_session(&record, [0; MAX_ANCHORS], ipc_buf);
-                    }
-                    return Err(vfsd_errors::OUT_OF_MEMORY);
-                }
-                let _ = sessions.anchors(&mut state, id.slot).clear();
-                id
-            }
-        }
-    };
-    let joined = session_set(rt, set_of(id.slot))
-        .ok_or(vfsd_errors::OUT_OF_MEMORY)
-        .and_then(|set| {
-            syscall::wait_set_add(set, receive, u64::from(id.slot))
-                .map_err(|_| vfsd_errors::IO_ERROR)
-        });
-    if let Err(code) = joined
-    {
-        // Not a member, so nothing leaves the set, and no receive thread
-        // serves it.
-        let taken = take(sessions, &mut sessions.lock(), minter, id);
-        if let Some((record, caps)) = taken
+        };
+        let slot = joining.id().slot;
+        let va = sessions.page_va(slot);
+        // SAFETY: va is slot `slot`'s page of the window reserved for record
+        // pages, which only this module maps and unmaps, under the lock held
+        // here; the slot was free, so nothing is mapped there and no Rust
+        // object lies in it.
+        let mapped = unsafe { mem_map_funded(page_cap, sessions.aspace, va, 0, 1, MAP_WRITABLE) };
+        if mapped.is_err()
         {
-            drop_session(&record, caps, ipc_buf);
+            let record = state.table.abandon(joining);
+            drop(state);
+            if let Some(record) = record
+            {
+                drop_session(&record, [0; MAX_ANCHORS], ipc_buf);
+            }
+            return Err(vfsd_errors::OUT_OF_MEMORY);
         }
-        return Err(code);
+        let _ = sessions.anchors(&mut state, slot).clear();
+        joining
+    };
+    // The set is made, or found, with `Sessions::sets` alone held; the
+    // session, joining, is found by no other request meanwhile.
+    let slot = joining.id().slot;
+    let set = session_set(rt, set_of(slot));
+    let mut state = sessions.lock();
+    let joined = state.table.join(joining, |record| {
+        let set = set.ok_or(vfsd_errors::OUT_OF_MEMORY)?;
+        syscall::wait_set_add(set, record.receive, u64::from(slot))
+            .map_err(|_| vfsd_errors::IO_ERROR)
+    });
+    match joined
+    {
+        Some(Ok(id)) =>
+        {
+            drop(state);
+            Ok(IpcMessage::builder(vfsd_errors::SUCCESS)
+                .word(0, id.word())
+                .build())
+        }
+        Some(Err((record, code))) =>
+        {
+            // Not a member, so nothing leaves the set, and no receive thread
+            // serves it; nothing found the session, so its page holds no
+            // anchor.
+            sessions.unmap_page(slot);
+            drop(state);
+            drop_session(&record, [0; MAX_ANCHORS], ipc_buf);
+            Err(code)
+        }
+        // The token is this table's own, so its slot is joining.
+        None => Err(vfsd_errors::IO_ERROR),
     }
-    Ok(IpcMessage::builder(vfsd_errors::SUCCESS)
-        .word(0, id.word())
-        .build())
 }
 
 /// The wait set of index `set`, made with its receive thread at its first
@@ -408,18 +436,12 @@ fn take(
     state.table.get(minter, id)?;
     let caps = sessions.anchors(state, id.slot).clear();
     let record = state.table.close(minter, id)?;
-    // SAFETY: the page of the slot just freed is mapped, and the lock the
-    // caller holds keeps every reference into it from being made until the
-    // slot is open again, after its next map.
-    if unsafe { syscall::mem_unmap(sessions.aspace, sessions.page_va(id.slot), 1) }.is_err()
-    {
-        std::os::seraph::log!(error: "session: a record page stayed mapped");
-    }
+    sessions.unmap_page(id.slot);
     Some((record, caps))
 }
 
-/// End session `id` of `minter`, a member of its wait set: out of the
-/// table, its receive side out of the set. `None` when `id` names no open
+/// End session `id` of `minter`, a member of its wait set, as every session
+/// the table finds is: out of the table, its receive side out of the set. `None` when `id` names no open
 /// session of `minter`.
 ///
 /// The receive side leaves the set under the lock, before the set's receive
@@ -868,11 +890,15 @@ fn request_page(handle: u64, ipc_buf: *mut u64) -> Result<(u64, u64), u64>
         .cap(copy)
         .build();
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-    let Ok(reply) = (unsafe { ipc::ipc_call(info.memmgr_endpoint, &msg, ipc_buf) })
+    let reply = unsafe { ipc::ipc_call(info.memmgr_endpoint, &msg, ipc_buf) };
+    // A failed call moves no cap, and an answered one moved the copy unless
+    // the kernel refused the transfer, which leaves the copy vfsd's
+    // (docs/ipc-design.md § Message Format). A moved copy's handle names
+    // nothing, its slot's generation moved on, so its delete fails.
+    let _ = syscall::cap_delete(copy);
+    let Ok(reply) = reply
     else
     {
-        // A call that fails moves no cap: the copy is still vfsd's.
-        let _ = syscall::cap_delete(copy);
         return Err(vfsd_errors::IO_ERROR);
     };
     match reply.label
@@ -1350,9 +1376,11 @@ fn relay(
 /// The caps a relay carries for its caller. Each of the caller's caps
 /// (`kept`) has a derivation child (`hold`), and that child a child
 /// (`sent`), the cap the relay moves. A relay its bound ends may or may not
-/// have been received, and the slot of a cap it moved may hold another cap
-/// since, so the sent caps are then ended by revoking each `hold`, which
-/// reaches its `sent` wherever it went and nothing else of the caller's.
+/// have been received, so the sent caps are then ended by revoking each
+/// `hold`, which reaches its `sent` wherever it went and nothing else of the
+/// caller's. A relay the driver answered moved its sent caps, unless the
+/// kernel refused the transfer and left them vfsd's
+/// (docs/ipc-design.md § Message Format).
 #[derive(Default)]
 struct Lent
 {
@@ -1393,10 +1421,12 @@ impl Lent
         Some(lent)
     }
 
-    /// Release the caps once the relay ended as `outcome`: the sent caps are
-    /// the driver's when it answered. Otherwise each is revoked wherever it
-    /// is, in vfsd's `CSpace` when it was never received, so no slot it may
-    /// have left, and another cap may have taken since, is deleted by number.
+    /// Release the caps once the relay ended as `outcome`. Unanswered, each
+    /// sent cap is revoked wherever it is. Then each sent handle is deleted:
+    /// one the transfer moved, or the revoke ended, names nothing, its slot's
+    /// generation having moved on, so its delete fails and reaches no cap
+    /// that took the slot since; one the kernel refused to transfer is still
+    /// vfsd's, and is deleted.
     fn end(&self, outcome: Result<(), Unanswered>)
     {
         if outcome.is_err()
@@ -1406,6 +1436,7 @@ impl Lent
                 let _ = syscall::cap_revoke_all(hold);
             }
         }
+        delete_caps(&self.sent);
         delete_caps(&self.hold);
         delete_caps(&self.kept);
     }

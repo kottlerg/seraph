@@ -241,8 +241,7 @@ fn handle_create_from_file(
 /// Send `CREATE_FROM_FILE` for one fs driver, with its argv and env
 /// `argv_env` when it has them, and return procmgr's reply.
 /// `file_cap`, `badged_creator` and `relay` move to procmgr with the
-/// request; on `None` (the call failed) none of them is left in vfsd's
-/// `CSpace`.
+/// request; whatever the outcome, none of them is left in vfsd's `CSpace`.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is a cap the request moves or a fact of the create"
@@ -268,23 +267,25 @@ fn call_create_from_file(
     );
 
     // SAFETY: ipc_buf is the thread-registered IPC buffer page.
-    // file_cap, badged_creator and relay ownership transfer via the IPC.
+    // The call moves file_cap, badged_creator and relay (see below).
     let create_reply = unsafe { ipc::ipc_call(procmgr_ep, &create_msg, ipc_buf) };
     // procmgr has copied the env by now, or refused the request.
     if let Some(env) = argv_env
     {
         env.settle(create_reply.as_ref().map_or(0, |r| r.label));
     }
+    // A call refused before delivery transfers no cap, and an answered one
+    // moved all three unless the kernel refused the transfer, which leaves
+    // them ours (docs/ipc-design.md § Message Format): each that moved has a
+    // stale handle, whose delete fails closed, and each that did not is
+    // deleted.
+    let _ = syscall::cap_delete(file_cap);
+    let _ = syscall::cap_delete(badged_creator);
+    let _ = syscall::cap_delete(relay);
     let Ok(create_reply) = create_reply
     else
     {
-        // A call refused before delivery transfers no cap, so all three are
-        // still ours; after delivery the handles are stale and each delete
-        // fails closed.
         std::os::seraph::log!(warn: "active worker: CREATE_FROM_FILE ipc_call failed");
-        let _ = syscall::cap_delete(file_cap);
-        let _ = syscall::cap_delete(badged_creator);
-        let _ = syscall::cap_delete(relay);
         return None;
     };
     Some(create_reply)

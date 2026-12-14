@@ -150,12 +150,6 @@ pub(super) fn reach(
     ipc_buf: *mut u64,
 ) -> Result<(), Unreached>
 {
-    // The endpoint's caps are kept until the session ends.
-    if !crate::headroom::hold()
-    {
-        driver.drop_unreached();
-        return Err(Unreached::Limit);
-    }
     let sessions = &rt.sessions;
     let _making = sessions
         .making
@@ -193,6 +187,13 @@ pub(super) fn reach(
             Reach::Make(making) => (making, charge.filter(|_| needs_run)),
         }
     };
+    // The endpoint's caps are kept until the session ends.
+    if !crate::headroom::hold()
+    {
+        sessions.lock().drivers.abandon(making);
+        driver.drop_unreached();
+        return Err(Unreached::Limit);
+    }
     // The charge handle is read under the lock and used after it: an end
     // meanwhile deletes it, and its stale handle then fails closed.
     if let Some(charge) = charge

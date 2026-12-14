@@ -421,7 +421,8 @@ the driver's mint on that endpoint and dies with the session
 ([namespace-composition.md](namespace-composition.md) § Per-session driver endpoints), as do the
 caps vfsd mints on the session's endpoint (roots, anchor roots, the synthetic nodes reached from
 them). A walk that would reach a ninth driver is answered `OutOfResources`, as is one whose
-driver serves its most per-session endpoints, or for which vfsd's `CSpace` cannot be topped up.
+driver serves its most per-session endpoints, or one that would make an endpoint while vfsd's
+`CSpace` cannot be topped up.
 
 ### Owners notices
 

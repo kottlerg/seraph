@@ -238,17 +238,30 @@ fn check_set(
             return;
         }
     };
-    let rows: Vec<app::Row<'_>> = match &set_root.contents
+    let mut rows: Vec<app::Row<'_>> = Vec::new();
+    match &set_root.contents
     {
-        Contents::Inline(items) => items.iter().collect(),
-        Contents::Listings(references) => (0..references.count())
-            .filter_map(|index| {
-                let bytes = volume.files.get(&format!("{set}.{index}"))?;
-                Listing::<app::Row<'_>>::open(bytes, &set_root.contents, index).ok()
-            })
-            .flat_map(|listing| listing.items().iter().collect::<Vec<_>>())
-            .collect(),
-    };
+        Contents::Inline(items) => rows.extend(items.iter()),
+        Contents::Listings(references) =>
+        {
+            for index in 0..references.count()
+            {
+                let name = format!("{set}.{index}");
+                let opened = volume
+                    .files
+                    .get(&name)
+                    .ok_or(AppError::ListingLength)
+                    .and_then(|bytes| {
+                        Listing::<app::Row<'_>>::open(bytes, &set_root.contents, index)
+                    });
+                match opened
+                {
+                    Ok(listing) => rows.extend(listing.items().iter()),
+                    Err(e) => faults_found.push(format!("{name}: does not open ({e:?})")),
+                }
+            }
+        }
+    }
     let mut named = BTreeSet::new();
     for row in &rows
     {
@@ -293,6 +306,15 @@ fn check_set(
                     fixture.identifier
                 ));
             }
+        }
+        // The control of the prefix fixtures, a seal inside the prefix the
+        // fixture keys sign, which a verifier admits.
+        if fixtures == Fixtures::All && !listed.contains(catalogue::PREFIXED_APP.as_bytes())
+        {
+            faults_found.push(format!(
+                "{set}: no row of the fixture {}",
+                catalogue::PREFIXED_APP
+            ));
         }
     }
 }

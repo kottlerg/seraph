@@ -60,8 +60,8 @@ pub use store::StoreMode;
 pub const SECURITY_VERSION: u32 = 2;
 
 /// The directory of the signing identity; by default
-/// `seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13` in the user's data directory
-/// ([`default_dir`]).
+/// `seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures` in the user's data
+/// directory ([`default_dir`]).
 pub const ENV_SIGNING_DIR: &str = "SERAPH_SIGNING_DIR";
 
 /// An external signer program, which holds the signing key in place of the
@@ -78,9 +78,10 @@ pub const ENV_TRUST_STORE_MODE: &str = "SERAPH_TRUST_STORE_MODE";
 
 /// The last component of the default identity directory: the signature
 /// algorithm of the identity it holds, the depth of its key's chain (a root,
-/// an intermediate and the signing key), and the roles its key is certified
-/// for (1 to 13, [`Role::ALL`]).
-const IDENTITY_DIR: &str = "ed25519-ml-dsa-65-chain-3-roles-1-13";
+/// an intermediate and the signing key), the roles its key is certified for
+/// (1 to 13, [`Role::ALL`]), and that it holds the prefix fixture keys
+/// ([`FixtureKey`]).
+const IDENTITY_DIR: &str = "ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures";
 
 /// The first four bytes of an ELF image.
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
@@ -196,15 +197,14 @@ impl Config
     }
 }
 
-/// Whether the environment names the signing identity, by
-/// [`ENV_SIGNING_DIR`] or [`ENV_SIGNER`]: an identity a deployer provides,
-/// which may lack the prefix fixture keys ([`FixtureKey`]) an identity
-/// xtask generates always holds.
-pub fn identity_is_named() -> bool
+/// Whether the signing identity the environment configures
+/// ([`Config::from_env`]) holds the prefix fixture keys ([`FixtureKey`]):
+/// always one xtask generated, perhaps not one a deployer provides. The pack
+/// writes the prefix refusal fixtures exactly when it does, and the image
+/// check requires them then.
+pub fn identity_has_fixture_keys() -> bool
 {
-    [ENV_SIGNING_DIR, ENV_SIGNER]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+    Config::from_env().is_ok_and(|config| config.dir.join(identity::FIXTURE_DIR).is_dir())
 }
 
 /// The default directory of the signing identity, from the variables `var`
@@ -2920,7 +2920,9 @@ mod tests
         let home = config_of(&[("HOME", "/home/u"), ("SERAPH_TRUST_STORE", "/s")]).unwrap();
         assert_eq!(
             home.dir,
-            Path::new("/home/u/.local/share/seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13")
+            Path::new(
+                "/home/u/.local/share/seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures"
+            )
         );
         assert_eq!(
             home.deployer_store,
@@ -2929,7 +2931,7 @@ mod tests
         let xdg = config_of(&[("HOME", "/home/u"), ("XDG_DATA_HOME", "/x")]).unwrap();
         assert_eq!(
             xdg.dir,
-            Path::new("/x/seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13")
+            Path::new("/x/seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures")
         );
         let named = config_of(&[("HOME", "/home/u"), ("SERAPH_SIGNING_DIR", "/k")]).unwrap();
         assert_eq!(named.dir, Path::new("/k"));

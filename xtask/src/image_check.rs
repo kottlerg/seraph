@@ -230,8 +230,8 @@ fn read_tree<T>(
 
 /// Check the app stores and sets on the root partition of `volumes`, those an
 /// image of the kind `image` holds (`crate::apps::check`), the fixtures set
-/// with every refusal fixture when the build's signing identity is one xtask
-/// generated, which always holds the prefix fixture keys.
+/// with every refusal fixture when the build's signing identity holds the
+/// prefix fixture keys, as one xtask generated always does.
 ///
 /// # Errors
 /// Naming every fault.
@@ -240,13 +240,13 @@ fn check_apps(volumes: &Volumes, image: Image) -> Result<()>
     let holds = |install: &str| {
         layers::install_row(install.trim_start_matches('/')).is_some_and(|row| image.holds(row))
     };
-    let fixtures = if crate::signing::identity_is_named()
+    let fixtures = if crate::signing::identity_has_fixture_keys()
     {
-        apps::check::Fixtures::Unchained
+        apps::check::Fixtures::All
     }
     else
     {
-        apps::check::Fixtures::All
+        apps::check::Fixtures::Unchained
     };
     let volume = apps::check::Volume {
         files: &volumes.root,

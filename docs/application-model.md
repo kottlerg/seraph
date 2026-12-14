@@ -42,7 +42,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| The packer, the image store and the image set (§ Stores and sets) | #2130 |
 | The manifest decoder (§ The manifest) | #2129 |
 | Creation from an app and the recorded identity (§ Identity, § Launching) | #2131 |
 | Launcher handles, jobs and job ids (§ Launching) | #2132, #2133 |
@@ -78,7 +77,10 @@ its creator's policy admits ([Signing and Chain of Trust](signing.md) § Signatu
 procmgr). A child receives the namespace its creator delivers
 ([Namespace Model](namespace-model.md) § Sandboxing). `shared/objsig` parses and encodes the seal
 and the set and computes a file's hash tree ([Signing and Chain of Trust](signing.md) § Seals and
-Sets), but no tool writes them and no service reads them: no manifest, entry, store, set or grant
+Sets). xtask's packer writes every image's store, `/system/apps/`, and its set,
+`/system/config/apps.set`, both empty since no program of the image is an app yet, and the test
+sets of the test apps in a services-layer image or a test image
+([testing.md](testing.md) § Sysroot layout). No service reads a store or a set, and no grant
 exists.
 
 ---
@@ -172,10 +174,16 @@ key the system holds for an app reads that record:
 ## Stores and sets
 
 **A store** is a directory of apps by seal hash. The image store is `/system/apps/`, the machine
-store `/data/machine/apps/` ([Filesystem Layout](filesystem-layout.md)), and an owner's store
-comes with owner scope (#2172). The view service serves an app's tree from its own store
-directory by seal hash, never from a directory a caller named, and checks every block against the
-seal after a copy into pages it alone owns.
+store `/data/machine/apps/` ([Filesystem Layout](filesystem-layout.md)), and an owner's store comes
+with owner scope (#2172). An app's directory in a store is named by its seal hash in 128 lower-case
+hex digits, and holds the files its seal lists at their paths, the manifest among them at
+`manifest`, the signed seal at `seal`, and the seal's sub-listings at `seal.0` onwards, the 0-based
+position of each one's reference in the seal's root in decimal; no line of a seal names a path whose
+first component is one of those seal names, compared with letters folded to lower case, so no file
+of the app stands in for its seal (`objsig::app::store`). A set's sub-listings lie beside it, at its
+name followed by `.0` onwards in the same way. The view service serves an app's tree from its own
+store directory by seal hash, never from a directory a caller named, and checks every block against
+the seal after a copy into pages it alone owns.
 
 **A set** is a signed listing that maps each identifier to one (root pin, seal hash) with the
 app's listing: the command names of its unhidden `terminal` and `none` entries, and whether it

@@ -12,7 +12,7 @@ use std::path::Path;
 
 use objsig::app::{Callers, Contents, Presents, SealRefusal, Set};
 use objsig::verify::CertificateCache;
-use objsig::{RecordFailure, Refusal, Role, TrustStore};
+use objsig::{Certificate, RecordFailure, Refusal, Role, RoleSet, TrustStore, Usage};
 use svctest_fixtures::apps::{self as catalogue, AppDefect, TestSet};
 
 use super::check::{Fault, Fixtures, Volume, check, faults};
@@ -22,8 +22,8 @@ use super::{
     encode_set, pack, pack_image, seal,
 };
 use crate::arch::Arch;
-use crate::signing::Signer;
 use crate::signing::testing::{config, counter, scratch, signer, work_tree};
+use crate::signing::{FixtureKey, Signer};
 
 /// A file of an app at `path` in `role` holding `bytes`.
 fn file(path: &str, role: Role, bytes: &[u8]) -> FileSpec
@@ -293,6 +293,7 @@ fn the_test_sets_pass_the_image_check_and_their_fixtures_are_refused_as_listed()
     let dir = scratch("test-sets");
     let signer = signer(&dir.join("keys"), Arch::Riscv64);
     assert!(signer.has_fixture_keys());
+
     let (mut files, dirs) = packed_sysroot(&dir, &signer);
     checked(&files, &dirs, Fixtures::All).unwrap();
 
@@ -392,6 +393,40 @@ fn the_test_sets_pass_the_image_check_and_their_fixtures_are_refused_as_listed()
         error.contains("a test set the image's kind does not hold"),
         "{error}"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Defect caught: a fixture key that can sign more than the test sets' prefix
+// refusal fixtures: its intermediate certified for a role but app or outside
+// the fixture prefix, or the key itself certified for another role or prefix.
+#[test]
+fn the_fixture_chain_certifies_the_app_role_alone_under_its_prefix()
+{
+    let dir = scratch("fixture-chain");
+    drop(signer(&dir.join("keys"), Arch::Riscv64));
+    let app_only = |certify| Usage {
+        roles: RoleSet::of(&[Role::App]),
+        certify,
+    };
+    for (key, stem) in [
+        (FixtureKey::Inside, "inside"),
+        (FixtureKey::Elsewhere, "elsewhere"),
+    ]
+    {
+        let chain = fs::read(
+            dir.join("keys")
+                .join(crate::signing::FIXTURE_DIR)
+                .join(format!("{stem}.cert")),
+        )
+        .unwrap();
+        let (issued, own) = chain.split_at(chain.len() / 2);
+        let issued = Certificate::parse(issued).unwrap();
+        let own = Certificate::parse(own).unwrap();
+        assert_eq!(issued.body.usage, app_only(true));
+        assert_eq!(issued.body.prefix, catalogue::FIXTURE_PREFIX.as_bytes());
+        assert_eq!(own.body.usage, app_only(false));
+        assert_eq!(own.body.prefix, key.prefix());
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

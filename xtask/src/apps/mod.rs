@@ -23,7 +23,7 @@ pub mod test_sets;
 mod tests;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use objsig::app::{
     self, Callers, ContentsSpec, Digest, Entry, Interpreter, Line, LineRole, Presents, Reference,
@@ -766,6 +766,16 @@ pub fn pack_image(signer: &Signer, sysroot: &Path) -> Result<bool>
     write_store(&sysroot.join(IMAGE_STORE), &[])?;
     let set = encode_set(&[], APP_SET_SEQUENCE)?;
     write_set(signer, sysroot, IMAGE_SET, &set)
+}
+
+/// The files under `sysroot` the image set may occupy, which the pack writes
+/// afresh and the rootfs mirror's prune keeps: the signed set and each
+/// sub-listing it can have.
+pub fn image_set_files(sysroot: &Path) -> Vec<PathBuf>
+{
+    std::iter::once(sysroot.join(IMAGE_SET))
+        .chain((0..app::MAX_LISTINGS).map(|index| sysroot.join(format!("{IMAGE_SET}.{index}"))))
+        .collect()
 }
 
 /// The interpreters of a set with no app.

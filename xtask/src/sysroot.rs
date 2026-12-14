@@ -542,6 +542,8 @@ pub fn install_rootfs(ctx: &BuildContext, arch: Arch) -> Result<()>
     // Each configuration and drivers directory's index, which every pack
     // writes afresh from the files the directory holds then.
     keep.extend(crate::signing::signed_indexes(&ctx.sysroot));
+    // The image set and its sub-listings, which every pack writes afresh.
+    keep.extend(crate::apps::image_set_files(&ctx.sysroot));
     for dir in EMPTY_DIRS
     {
         let dst = ctx.sysroot.join(dir);

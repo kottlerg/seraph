@@ -4,6 +4,22 @@
 // shared/ipc/src/fs_labels.rs
 
 //! IPC labels for filesystem drivers (FAT, ext4, etc.).
+//!
+//! vfsd's per-session endpoint requests, [`FS_ADD_SESSION_ENDPOINT`] and
+//! [`FS_END_SESSION_ENDPOINT`], are checked against [`ENDPOINT_TABLE`] by the
+//! request gate and read by [`decode_endpoint`]; vfsd reads the driver's
+//! reply with [`endpoint_reply`] (`services/fs/docs/fs-driver-protocol.md`
+//! § Per-session endpoints). The driver's other requests keep their own
+//! decoders.
+
+// Under `rustc-dep-of-std` the crate is `no_core`, so this module, which
+// defines functions, imports the prelude the crate root imports.
+#[cfg(feature = "rustc-dep-of-std")]
+use core::prelude::rust_2024::*;
+
+use crate::IpcMessage;
+use crate::badge::Kind;
+use crate::gate::{Admitted, BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 
 /// Read from a file node cap or open cap (driver-side). Inline reply:
 /// `data[0]` = bytes read, payload follows starting at word 1. Drivers
@@ -259,3 +275,314 @@ pub const EXIT_UNMOUNTED: u32 = 0;
 /// Exit code of a driver that found its block device gone: a region cap or
 /// its block device capability revoked.
 pub const EXIT_DEVICE_GONE: u32 = 1;
+
+/// Add a per-session endpoint: vfsd hands the driver the receive side of an
+/// endpoint it created for one session, and a SEND on it, and the driver
+/// serves that session's requests on it from then on, minting every node,
+/// open and filesystem-session cap of the session from that SEND.
+///
+/// Request: un-badged, on the driver's service endpoint, as [`FS_MOUNT`];
+/// `data[0]` = caller's compiled [`super::FS_LABELS_VERSION`], `data[1]` =
+/// vfsd's key for the endpoint, nonzero; `caps[0]` = the receive side,
+/// `caps[1]` = an un-badged SEND with GRANT on the same endpoint. Reply:
+/// `fs_errors::SUCCESS` with no data word and no cap. Errors:
+/// `LABEL_VERSION_MISMATCH`, `INVALID_ARGUMENT` (a zero key, a cap
+/// missing, or the two caps not a receive side and a SEND on one endpoint),
+/// `EXISTS` (the key names an endpoint the driver serves), `TOO_MANY_OPEN`
+/// (the driver serves its most per-session endpoints), `OUT_OF_MEMORY` (the
+/// wait set or its receive thread could not be made). Every refusal deletes
+/// the caps. Specified in `services/fs/docs/fs-driver-protocol.md` § Label
+/// 25: `FS_ADD_SESSION_ENDPOINT`.
+pub const FS_ADD_SESSION_ENDPOINT: u64 = 25;
+
+/// End a per-session endpoint: the driver takes its receive side out of its
+/// wait set, deletes both caps, and ends every filesystem session started on
+/// it, its opens closed and its pages given back.
+///
+/// Request: un-badged, on the driver's service endpoint; `data[0]` =
+/// caller's compiled [`super::FS_LABELS_VERSION`], `data[1]` = the key
+/// [`FS_ADD_SESSION_ENDPOINT`] named. Reply: `fs_errors::SUCCESS` with no
+/// data word and no cap. Errors: `LABEL_VERSION_MISMATCH`,
+/// `INVALID_ARGUMENT` (a zero key), `NOT_FOUND` (no endpoint has the
+/// key). Specified in `services/fs/docs/fs-driver-protocol.md` § Label 26:
+/// `FS_END_SESSION_ENDPOINT`.
+pub const FS_END_SESSION_ENDPOINT: u64 = 26;
+
+/// The operation of a per-session endpoint request, as [`ENDPOINT_TABLE`]
+/// admits it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndpointOp
+{
+    /// [`FS_ADD_SESSION_ENDPOINT`].
+    Add,
+    /// [`FS_END_SESSION_ENDPOINT`].
+    End,
+}
+
+/// The per-session endpoint rows, both un-badged (kind 0, no right): only
+/// vfsd holds an un-badged SEND on a driver's service endpoint.
+/// [`FS_ADD_SESSION_ENDPOINT`] admits fewer caps than it takes, since the
+/// kernel delivers a request whose transfer failed after the sender was
+/// committed with none (docs/ipc-design.md § Receive-Failure Policy):
+/// [`decode_endpoint`] then refuses it `INVALID_ARGUMENT`.
+const ENDPOINT_ROWS: [Row<EndpointOp>; 2] = [
+    Row {
+        op: EndpointOp::Add,
+        opcode: FS_ADD_SESSION_ENDPOINT,
+        mask: WHOLE_LABEL,
+        kind: Kind::CLIENT,
+        rights: Need::Nothing,
+        words: Count::exactly(2),
+        caps: Count::between(0, 2),
+    },
+    Row {
+        op: EndpointOp::End,
+        opcode: FS_END_SESSION_ENDPOINT,
+        mask: WHOLE_LABEL,
+        kind: Kind::CLIENT,
+        rights: Need::Nothing,
+        words: Count::exactly(2),
+        caps: Count::exactly(0),
+    },
+];
+
+/// The table a driver checks every un-badged per-session endpoint request
+/// against, on its service endpoint. The driver consults it for an
+/// un-badged request of one of [`ENDPOINT_LABELS`]; its node and open caps'
+/// badges are namespace badges, which this table does not read.
+pub const ENDPOINT_TABLE: Table<EndpointOp, BadgeLayout> = Table::new(&ENDPOINT_ROWS);
+
+/// Every per-session endpoint label.
+pub const ENDPOINT_LABELS: [u64; 2] = [FS_ADD_SESSION_ENDPOINT, FS_END_SESSION_ENDPOINT];
+
+const _: () = core::assert!(
+    ENDPOINT_TABLE.serves_labels(&ENDPOINT_LABELS),
+    "a per-session endpoint label has no row, or a row no label"
+);
+
+/// A per-session endpoint request, as [`decode_endpoint`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndpointRequest
+{
+    /// [`FS_ADD_SESSION_ENDPOINT`]: the key, the receive side and the SEND.
+    Add
+    {
+        key: u64, receive: u64, send: u64
+    },
+    /// [`FS_END_SESSION_ENDPOINT`]: the key.
+    End
+    {
+        key: u64
+    },
+}
+
+/// Read a request [`ENDPOINT_TABLE`] admitted.
+///
+/// # Errors
+///
+/// The `fs_errors` code to reply: `LABEL_VERSION_MISMATCH` when `data[0]`
+/// is not this build's [`super::FS_LABELS_VERSION`]; `INVALID_ARGUMENT` for
+/// a zero key or an [`FS_ADD_SESSION_ENDPOINT`] without both caps. The
+/// caller deletes the request's caps on a refusal.
+pub fn decode_endpoint(admitted: &Admitted<'_, EndpointOp>) -> Result<EndpointRequest, u64>
+{
+    use crate::fs_errors::{INVALID_ARGUMENT, LABEL_VERSION_MISMATCH};
+    if admitted.word(0) != u64::from(super::FS_LABELS_VERSION)
+    {
+        return Err(LABEL_VERSION_MISMATCH);
+    }
+    let key = admitted.word(1);
+    if key == 0
+    {
+        return Err(INVALID_ARGUMENT);
+    }
+    match admitted.op()
+    {
+        EndpointOp::Add => match admitted.caps()
+        {
+            &[receive, send] => Ok(EndpointRequest::Add { key, receive, send }),
+            _ => Err(INVALID_ARGUMENT),
+        },
+        EndpointOp::End => Ok(EndpointRequest::End { key }),
+    }
+}
+
+/// The message of a per-session endpoint request, as vfsd sends it:
+/// [`decode_endpoint`] reads it back as `request`.
+#[must_use]
+pub fn endpoint_message(request: &EndpointRequest) -> IpcMessage
+{
+    let (label, key, caps) = match *request
+    {
+        EndpointRequest::Add { key, receive, send } =>
+        {
+            (FS_ADD_SESSION_ENDPOINT, key, [receive, send].len())
+        }
+        EndpointRequest::End { key } => (FS_END_SESSION_ENDPOINT, key, 0),
+    };
+    let held = match *request
+    {
+        EndpointRequest::Add { receive, send, .. } => [receive, send],
+        EndpointRequest::End { .. } => [0, 0],
+    };
+    let mut msg = IpcMessage::builder(label).words(0, &[u64::from(super::FS_LABELS_VERSION), key]);
+    for &cap in held.get(..caps).unwrap_or_default()
+    {
+        msg = msg.cap(cap);
+    }
+    msg.build()
+}
+
+/// A driver's answer to a per-session endpoint request, as
+/// [`endpoint_reply`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndpointReply
+{
+    /// `fs_errors::SUCCESS`.
+    Done,
+    /// One of the codes the requests document, which the label is.
+    Refused(u64),
+}
+
+/// The codes a driver answers a per-session endpoint request with, other
+/// than `SUCCESS`.
+pub const ENDPOINT_REFUSALS: [u64; 6] = [
+    crate::fs_errors::LABEL_VERSION_MISMATCH,
+    crate::fs_errors::INVALID_ARGUMENT,
+    crate::fs_errors::EXISTS,
+    crate::fs_errors::TOO_MANY_OPEN,
+    crate::fs_errors::OUT_OF_MEMORY,
+    crate::fs_errors::NOT_FOUND,
+];
+
+/// Read a driver's reply to a per-session endpoint request: `None` for a
+/// reply that carries a data word or a cap, or whose label is neither
+/// `SUCCESS` nor one of [`ENDPOINT_REFUSALS`], the gate's refusal among
+/// them, which vfsd takes as the driver's failure. The caller deletes any
+/// cap the reply carries.
+#[must_use]
+pub fn endpoint_reply(reply: &IpcMessage) -> Option<EndpointReply>
+{
+    if reply.word_count() != 0 || !reply.caps().is_empty()
+    {
+        return None;
+    }
+    if reply.label == crate::fs_errors::SUCCESS
+    {
+        return Some(EndpointReply::Done);
+    }
+    ENDPOINT_REFUSALS
+        .contains(&reply.label)
+        .then_some(EndpointReply::Refused(reply.label))
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+    use crate::fs_errors;
+    use crate::gate::Refusal;
+
+    fn admit(msg: &IpcMessage, badge: u64) -> Result<EndpointRequest, u64>
+    {
+        let msg = IpcMessage { badge, ..*msg };
+        let admitted = crate::gate::gate_with(&ENDPOINT_TABLE, &msg, |_| {})
+            .map_err(|refused| refused.refusal().code())?;
+        decode_endpoint(&admitted)
+    }
+
+    // Defect caught: a request whose decode loses or alters a field.
+    #[test]
+    fn each_request_reads_back_as_built()
+    {
+        for request in [
+            EndpointRequest::Add {
+                key: 7,
+                receive: 0x31,
+                send: 0x32,
+            },
+            EndpointRequest::End { key: u64::MAX },
+        ]
+        {
+            assert_eq!(admit(&endpoint_message(&request), 0), Ok(request));
+        }
+    }
+
+    // Defect caught: a request of another build's wire read as this one's,
+    // or a zero key admitted, which names no endpoint.
+    #[test]
+    fn another_version_and_a_zero_key_are_refused()
+    {
+        let old = IpcMessage::builder(FS_END_SESSION_ENDPOINT)
+            .word(0, u64::from(crate::FS_LABELS_VERSION) - 1)
+            .word(1, 7)
+            .build();
+        assert_eq!(admit(&old, 0), Err(fs_errors::LABEL_VERSION_MISMATCH));
+        let zero = endpoint_message(&EndpointRequest::End { key: 0 });
+        assert_eq!(admit(&zero, 0), Err(fs_errors::INVALID_ARGUMENT));
+    }
+
+    // Defect caught: an add whose cap transfer failed read as one with caps
+    // it does not carry.
+    #[test]
+    fn an_add_without_both_caps_is_refused()
+    {
+        let one = IpcMessage::builder(FS_ADD_SESSION_ENDPOINT)
+            .word(0, u64::from(crate::FS_LABELS_VERSION))
+            .word(1, 7)
+            .cap(0x31)
+            .build();
+        assert_eq!(admit(&one, 0), Err(fs_errors::INVALID_ARGUMENT));
+        let none = endpoint_message(&EndpointRequest::End { key: 7 });
+        let none = IpcMessage {
+            label: FS_ADD_SESSION_ENDPOINT,
+            ..none
+        };
+        assert_eq!(admit(&none, 0), Err(fs_errors::INVALID_ARGUMENT));
+    }
+
+    // Defect caught: an end that carries caps, or a request of the wrong
+    // word count, reaching the decoder.
+    #[test]
+    fn the_gate_refuses_the_wrong_shape()
+    {
+        let end_with_cap = IpcMessage::builder(FS_END_SESSION_ENDPOINT)
+            .word(0, u64::from(crate::FS_LABELS_VERSION))
+            .word(1, 7)
+            .cap(0x31)
+            .build();
+        assert_eq!(admit(&end_with_cap, 0), Err(Refusal::CapCount.code()));
+        let short = IpcMessage::builder(FS_END_SESSION_ENDPOINT)
+            .word(0, u64::from(crate::FS_LABELS_VERSION))
+            .build();
+        assert_eq!(admit(&short, 0), Err(Refusal::WordCount.code()));
+        assert_eq!(
+            admit(&IpcMessage::new(FS_MOUNT), 0),
+            Err(Refusal::UnknownLabel.code())
+        );
+    }
+
+    // Defect caught: vfsd acting on a reply that carries more than a code,
+    // or on a code the requests do not document.
+    #[test]
+    fn a_reply_is_read_by_its_label_alone_when_bare()
+    {
+        assert_eq!(
+            endpoint_reply(&IpcMessage::new(fs_errors::SUCCESS)),
+            Some(EndpointReply::Done)
+        );
+        assert_eq!(
+            endpoint_reply(&IpcMessage::new(fs_errors::TOO_MANY_OPEN)),
+            Some(EndpointReply::Refused(fs_errors::TOO_MANY_OPEN))
+        );
+        assert_eq!(endpoint_reply(&IpcMessage::new(fs_errors::IO_ERROR)), None);
+        assert_eq!(
+            endpoint_reply(&IpcMessage::new(crate::gate::REQUEST_REFUSED)),
+            None
+        );
+        let worded = IpcMessage::builder(fs_errors::SUCCESS).word(0, 1).build();
+        assert_eq!(endpoint_reply(&worded), None);
+        let capped = IpcMessage::builder(fs_errors::SUCCESS).cap(0x31).build();
+        assert_eq!(endpoint_reply(&capped), None);
+    }
+}

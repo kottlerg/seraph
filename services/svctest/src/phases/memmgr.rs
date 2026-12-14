@@ -254,8 +254,16 @@ pub fn alloc_grow_phase(_: &Caps)
 fn memmgr_call(msg: &ipc::IpcMessage, what: &str) -> ipc::IpcMessage
 {
     // SAFETY: `current_ipc_buf` is this thread's kernel-registered IPC buffer.
-    unsafe { ipc::ipc_call(startup_info().memmgr_endpoint, msg, current_ipc_buf()) }
-        .unwrap_or_else(|e| panic!("memmgr {what} ipc_call failed: {e:?}"))
+    let reply = unsafe { ipc::ipc_call(startup_info().memmgr_endpoint, msg, current_ipc_buf()) };
+    // Every cap the request carries is gone whatever the outcome: one the
+    // call moved has a stale handle, whose delete fails, and one a failed
+    // call or a refused transfer left here is freed (docs/ipc-design.md
+    // § Message Format).
+    for &cap in msg.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    reply.unwrap_or_else(|e| panic!("memmgr {what} ipc_call failed: {e:?}"))
 }
 
 /// Request a contiguous grant of `pages` pages from memmgr:

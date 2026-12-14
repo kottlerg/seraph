@@ -468,8 +468,14 @@ pub(super) fn snapshot(procmgr: u64, badge: u64, account: Option<u64>, phase: &s
         None => b.build(),
     };
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
-    unsafe { ipc::ipc_call(procmgr, &msg, current_ipc_buf()) }
-        .unwrap_or_else(|e| panic!("{phase}: SNAPSHOT: ipc_call failed ({e})"))
+    let reply = unsafe { ipc::ipc_call(procmgr, &msg, current_ipc_buf()) };
+    // An account a refused transfer left here is freed; a moved one's handle
+    // is stale (docs/ipc-design.md § Message Format).
+    if let Some(cap) = account
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    reply.unwrap_or_else(|e| panic!("{phase}: SNAPSHOT: ipc_call failed ({e})"))
 }
 
 /// A copy of svctest's own memmgr SEND, the account a `SNAPSHOT` carries.

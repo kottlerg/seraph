@@ -194,8 +194,11 @@ fn request_charged(handle: u64, pages: u32) -> Result<(u64, u64), u64>
             &msg,
             std::os::seraph::current_ipc_buf(),
         )
-    }
-    .map_err(|_| memmgr_errors::QUOTA)?;
+    };
+    // A copy a failed call or a refused transfer left here is freed; a moved
+    // one's handle is stale (docs/ipc-design.md § Message Format).
+    let _ = syscall::cap_delete(copy);
+    let reply = reply.map_err(|_| memmgr_errors::QUOTA)?;
     if reply.label != memmgr_errors::SUCCESS
     {
         return Err(reply.label);

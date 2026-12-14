@@ -47,7 +47,16 @@ pub(crate) fn create_call(
         .expect("a create name is nonempty and within CREATE_NAME_MAX");
     let msg = caps.iter().fold(builder, |b, &cap| b.cap(cap)).build();
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
-    unsafe { ipc::ipc_call(target, &msg, std::os::seraph::current_ipc_buf()) }
+    let reply = unsafe { ipc::ipc_call(target, &msg, std::os::seraph::current_ipc_buf()) };
+    // Every cap the request carries is gone whatever the outcome: one the
+    // call moved has a stale handle, whose delete fails, and one a failed
+    // call or a refused transfer left here is freed (docs/ipc-design.md
+    // § Message Format).
+    for &cap in msg.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    reply
 }
 
 /// [`create_call`] and assert procmgr replies `want`.
@@ -2421,7 +2430,11 @@ fn create_process_of_grant(grant: u64, len: u64, name: Option<&str>) -> ipc::Ipc
             .cap(transfer)
             .build();
         // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
-        unsafe { ipc::ipc_call(procmgr, &msg, std::os::seraph::current_ipc_buf()) }
+        let reply = unsafe { ipc::ipc_call(procmgr, &msg, std::os::seraph::current_ipc_buf()) };
+        // A derivation a failed call or a refused transfer left here is freed;
+        // a moved one's handle is stale (docs/ipc-design.md § Message Format).
+        let _ = syscall::cap_delete(transfer);
+        reply
     }
     .expect("CREATE_PROCESS from the module grant: ipc_call failed")
 }

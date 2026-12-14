@@ -28,15 +28,16 @@
 //!   mints on the session endpoint: roots, anchor roots and the synthetic
 //!   nodes reached from them, and the caps a fs driver mints on the
 //!   session's own endpoint to it, which the next phase covers.
-//! - `vfsd_session_driver_caps`: every cap a session reaches a fs driver
-//!   through is the driver's mint on an endpoint vfsd made for that session
-//!   and driver (services/vfsd/docs/namespace-composition.md § Per-session
-//!   driver endpoints): an anchor root in the root filesystem, a node walked
-//!   to from it, the filesystem-session cap `FS_SESSION` replies there and
-//!   the open cap `FS_OPEN` replies in that session, and an owner root on
-//!   the `/data/owners` mount. The session's first reach of a driver charges
-//!   the run its endpoints are made from to the session's node. Revoking the
-//!   parent kills all of them; `END_SESSION` then ends the filesystem
+//! - `vfsd_session_driver_caps`: an anchor root in the root filesystem and
+//!   an owner root on the `/data/owners` mount are vfsd's, minted on the
+//!   session's endpoint, and every cap reached through them is the driver's
+//!   mint on an endpoint vfsd made for that session and driver
+//!   (services/vfsd/docs/namespace-composition.md § Per-session driver
+//!   endpoints): a node walked to from the anchor, the filesystem-session cap
+//!   `FS_SESSION` replies there and the open cap `FS_OPEN` replies in that
+//!   session. The session's first reach of a driver charges the run its
+//!   endpoints are made from to the session's node. Revoking the parent kills
+//!   the roots; `END_SESSION` kills the driver's caps, ends the filesystem
 //!   session, whose page leaves the node it was charged to, and gives the run
 //!   back.
 //! - `vfsd_session_driver_sets`: [`SET_AND_ONE`] sessions, more than one
@@ -45,9 +46,10 @@
 //!   phase logs the pages the sessions' records and runs charge to their
 //!   nodes and how long the opens and reaches took.
 //! - `vfsd_session_driver_restart`: svctest kills the `/data/owners`
-//!   driver under a live session; vfsd restarts it, the session's owner root
-//!   from the dead driver stays dead, and the session's next `OWNER_ROOT`
-//!   succeeds on a fresh endpoint to the new driver. svctest's cwd is set to
+//!   driver under a live session; vfsd restarts it, the directory walked to
+//!   from the session's owner root on the dead driver stays dead, and the
+//!   session's next walk from that root and its next `OWNER_ROOT` succeed on
+//!   a fresh endpoint to the new driver. svctest's cwd is set to
 //!   `/data/owners` again.
 //! - `vfsd_session_roots`: `PATH_ROOT` of a synthetic directory is served
 //!   by vfsd, `/data/owners` within it an empty directory; a root inside a
@@ -626,13 +628,18 @@ fn driver_caps_phase(caps: &Caps)
     let opened = fs_open_in(file, fs_session_cap, 0, ipc_buf)
         .unwrap_or_else(|e| panic!("{phase}: FS_OPEN replied {e:#x}"));
     let owner = owner_root(minter, &session, OWNER, vfsd_errors::SUCCESS).unwrap_or(0);
-    let held = [
+    // vfsd's roots are minted on the session's endpoint, the driver's caps on
+    // the session's endpoint to the driver, which END_SESSION revokes.
+    let roots = [
         (tests, "the /system/tests anchor root"),
+        (owner, "the owner root"),
+    ];
+    let drivers = [
         (file, "the node walked to from the anchor"),
         (fs_session_cap, "the filesystem-session cap"),
         (opened, "the open cap"),
-        (owner, "the owner root"),
     ];
+    let held = [roots[0], roots[1], drivers[0], drivers[1], drivers[2]];
     for (cap, shown) in held
     {
         assert!(
@@ -648,7 +655,7 @@ fn driver_caps_phase(caps: &Caps)
 
     syscall::cap_revoke(session.parent)
         .unwrap_or_else(|e| panic!("{phase}: revoking the parent failed ({e})"));
-    for (cap, shown) in held
+    for (cap, shown) in roots
     {
         assert!(
             !answered(cap, UNSERVED_BOUND_MS),
@@ -663,6 +670,13 @@ fn driver_caps_phase(caps: &Caps)
         vfsd_errors::SUCCESS,
         "END_SESSION",
     );
+    for (cap, shown) in drivers
+    {
+        assert!(
+            !answered(cap, UNSERVED_BOUND_MS),
+            "{phase}: {shown} outlived END_SESSION"
+        );
+    }
     assert!(
         node_settles_to(fs_node, 0, phase),
         "{phase}: the filesystem session's page outlived the session's endpoint"
@@ -680,7 +694,7 @@ fn driver_caps_phase(caps: &Caps)
         let _ = syscall::cap_delete(cap);
     }
     std::os::seraph::log!(
-        "{phase}: the parent's revoke killed every driver cap of the session, run={run} pages"
+        "{phase}: the parent's revoke killed the session's roots and END_SESSION every driver cap, run={run} pages"
     );
 }
 
@@ -726,8 +740,16 @@ fn driver_restart_phase(caps: &Caps)
     let authority = caps.debug_authority;
     assert_ne!(authority, 0, "{phase}: no debug authority");
     let session = open(minter, phase);
-    let before = owner_root(minter, &session, OWNER, vfsd_errors::SUCCESS).unwrap_or(0);
-    assert_dir(before, "files", "the owner root before the restart");
+    let root = owner_root(minter, &session, OWNER, vfsd_errors::SUCCESS).unwrap_or(0);
+    // The node walked to from the root is the driver's cap, on the session's
+    // endpoint to the driver; the root is vfsd's anchor, which outlives it.
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let (before, _, _) = ns_lookup(root, b"files", u64::from(ALL), ipc_buf)
+        .unwrap_or_else(|e| panic!("{phase}: NS_LOOKUP of files replied {e:#x}"));
+    assert!(
+        answered(before, CALL_BOUND_MS),
+        "{phase}: the owner's files directory is not served before the restart"
+    );
 
     let seen = data_drivers(authority);
     let &[driver] = seen.as_slice()
@@ -746,11 +768,15 @@ fn driver_restart_phase(caps: &Caps)
     let after = owner_root_after_restart(minter, &session, authority, &seen, phase);
     assert!(
         !answered(before, UNSERVED_BOUND_MS),
-        "{phase}: the owner root from the dead driver is still served"
+        "{phase}: the files directory from the dead driver is still served"
     );
-    assert_dir(after, "files", "the owner root after the restart");
+    assert_dir(
+        root,
+        "files",
+        "the owner root, walked again after the restart",
+    );
     assert_dir(after, "settings", "the owner root after the restart");
-    for cap in [before, after]
+    for cap in [before, root, after]
     {
         let _ = syscall::cap_delete(cap);
     }

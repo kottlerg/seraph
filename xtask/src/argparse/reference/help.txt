@@ -876,7 +876,7 @@ Usage: xtask path-account trace [OPTIONS] --reference <LOG>
 Options:
       --arch <ARCH>        Target architecture: the sysroot's [default: x86_64] [possible values: x86_64, riscv64]
       --release            The sysroot was built with `--release` (default: the dev profile)
-      --reference <LOG>    Saved logs of icount boots of the same tree, profile and image built without `--limited-debug` (`run --icount --save-logs`), whose lowest p50s are the reference counts each traced p50 must lie within the gate's band of
+      --reference <LOG>    Saved logs of icount boots of the same tree, profile and image built without `--limited-debug` (`run --icount --save-logs`), whose lowest values, as `bench-check` compares them, are the reference counts each traced value must lie within the gate's band of
       --timeout <TIMEOUT>  Seconds the whole boot may take [default: 3600]
       --reuse              Account the boot log and record the configuration's last trace left under target/xtask/path-account/, without booting
       --wait-host <SECS>   When the host refuses this command, wait up to SECS for it to admit it, asking again every 10 s, instead of failing at once; at the bound the command fails with the last refusal
@@ -904,7 +904,7 @@ Options:
           The sysroot was built with `--release` (default: the dev profile)
 
       --reference <LOG>
-          Saved logs of icount boots of the same tree, profile and image built without `--limited-debug` (`run --icount --save-logs`), whose lowest p50s are the reference counts each traced p50 must lie within the gate's band of
+          Saved logs of icount boots of the same tree, profile and image built without `--limited-debug` (`run --icount --save-logs`), whose lowest values, as `bench-check` compares them, are the reference counts each traced value must lie within the gate's band of
 
       --timeout <TIMEOUT>
           Seconds the whole boot may take

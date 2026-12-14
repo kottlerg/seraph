@@ -18,9 +18,12 @@ The account is taken as the kernel paths' account is
 ([hot-path-account.md](hot-path-account.md)): one boot of the image at one CPU under icount,
 with ubench staged as the benchmark cell stages it and a QEMU plugin counting every instruction
 the guest runs. Every counted window of a gated row retires exactly its sample, and each row's
-p50 lies within the gate's band of a boot of the image without debuginfo, so each table below
-sums to the count the cell sees. The method, its checks and its limits are in
-[xtask/README.md](../../../xtask/README.md) § `cargo xtask path-account`.
+value (its p50, or an amortized row's mean) lies within the gate's band of a boot of the image
+without debuginfo. Each table below accounts the row's p50 window, so it sums to the count the cell
+sees, or for an amortized row to its p50 sample beside the mean the cell compares
+([shared/bench/README.md § Amortized rows](../../../shared/bench/README.md#amortized-rows)). The
+method, its checks and its limits are in [xtask/README.md](../../../xtask/README.md) § `cargo xtask
+path-account`.
 
 ## Regenerating It
 

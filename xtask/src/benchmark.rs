@@ -4,12 +4,14 @@
 // xtask/src/benchmark.rs
 
 //! The benchmark gate's logic, for `bench-check` and `bench-baseline`: the runs a set of
-//! saved logs holds, the lowest p50 of each measurement over them, the baseline
+//! saved logs holds, the lowest value of each measurement over them, the baseline
 //! and band files, and the comparison of the one with the other.
 //!
 //! A measurement is a result line's identity (`shared/bench/README.md` § Result
 //! line: the suite, the name and the variant parameters) at one CPU count.
-//! Its value over a set of runs is the lowest of their p50s, so one slow run
+//! A line's value is its p50, or under icount its `mean=` extra when it
+//! reports one, an amortized row's ([`Statistic`]). A measurement's value
+//! over a set of runs is the lowest of their lines' values, so one slow run
 //! never fails the gate. xtask/README.md (`cargo xtask bench-check`) states the
 //! rules and the file formats; the commands that read the files and the
 //! host are `commands::bench_check` and `commands::bench_baseline`.
@@ -17,7 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
-use bench::{IDLE_HALTS, Unit, parse_line};
+use bench::{IDLE_HALTS, MEAN, Unit, parse_line};
 
 use crate::error::{Result, bail, ensure};
 use crate::host_lock::REFERENCE_CLOCKSOURCE;
@@ -91,6 +93,70 @@ impl fmt::Display for Key
     }
 }
 
+/// The statistic of a line's samples that a measurement compares: the p50,
+/// or, for an amortized row under icount, the mean
+/// (shared/bench/README.md § Amortized rows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Statistic
+{
+    /// The nearest-rank median, the line's `p50=`.
+    P50,
+    /// The mean, rounded down, the line's `mean=` extra.
+    Mean,
+}
+
+impl Statistic
+{
+    /// The statistic's key, in a result line and in a baseline line.
+    pub const fn as_str(self) -> &'static str
+    {
+        match self
+        {
+            Self::P50 => "p50",
+            Self::Mean => MEAN,
+        }
+    }
+
+    /// The statistic whose key is `token`.
+    pub fn from_token(token: &str) -> Option<Self>
+    {
+        match token
+        {
+            "p50" => Some(Self::P50),
+            MEAN => Some(Self::Mean),
+            _ => None,
+        }
+    }
+}
+
+/// One result line of a run: its measurement, its unit, its p50, and its
+/// `mean=` and `idle_halts=` extras, `None` for a line without one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunLine
+{
+    pub key: Key,
+    pub unit: Unit,
+    pub p50: u64,
+    pub mean: Option<u64>,
+    pub idle_halts: Option<u64>,
+}
+
+impl RunLine
+{
+    /// The line's statistic and value in `mode`: under icount its mean when
+    /// it reports one, an amortized row's, and its p50 otherwise. Host mode
+    /// compares every line's p50, against bands calibrated from the p50s'
+    /// spread over the runs.
+    pub fn value(&self, mode: BenchMode) -> (Statistic, u64)
+    {
+        match (mode, self.mean)
+        {
+            (BenchMode::Icount, Some(mean)) => (Statistic::Mean, mean),
+            _ => (Statistic::P50, self.p50),
+        }
+    }
+}
+
 /// What one saved run log holds: its trailer and its result lines.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunLog
@@ -108,9 +174,8 @@ pub struct RunLog
     /// The trailer's `clocksource=`: the host kernel's clocksource when the
     /// run ended; `None` in a log saved before the trailer recorded it.
     pub clocksource: Option<String>,
-    /// Each result line's measurement, unit, p50 and `idle_halts=` extra,
-    /// `None` for a line without one.
-    pub lines: Vec<(Key, Unit, u64, Option<u64>)>,
+    /// Each result line.
+    pub lines: Vec<RunLine>,
     /// The benchmarks that logged a `FAIL` line.
     pub failed: Vec<String>,
 }
@@ -190,11 +255,14 @@ pub fn parse_run(text: &str) -> Result<RunLog>
             seen.insert(key.clone()),
             "{key} is reported twice in one run"
         );
-        let idle_halts = parsed
-            .extras()
-            .find_map(|(k, v)| (k == IDLE_HALTS).then_some(v));
-        run.lines
-            .push((key, parsed.unit, parsed.summary.p50, idle_halts));
+        let extra = |name: &str| parsed.extras().find_map(|(k, v)| (k == name).then_some(v));
+        run.lines.push(RunLine {
+            key,
+            unit: parsed.unit,
+            p50: parsed.summary.p50,
+            mean: extra(MEAN),
+            idle_halts: extra(IDLE_HALTS),
+        });
     }
     Ok(run)
 }
@@ -257,12 +325,14 @@ pub struct Measured
 {
     /// The counter its samples were read from.
     pub unit: Unit,
-    /// The lowest p50 over the runs that reported it.
+    /// The statistic its value is ([`RunLine::value`]).
+    pub stat: Statistic,
+    /// The lowest value over the runs that reported it.
     pub lowest: u64,
     /// The run that reported `lowest` first, by its 1-based place among the
     /// logs given.
     pub lowest_run: usize,
-    /// The highest p50 over the runs that reported it.
+    /// The highest value over the runs that reported it.
     pub highest: u64,
     /// The run that reported `highest` first, by its 1-based place among the
     /// logs given.
@@ -283,17 +353,17 @@ pub struct Measured
 
 impl Measured
 {
-    /// Take `p50`, run `run`'s, into the lowest and the highest.
-    fn take_p50(&mut self, p50: u64, run: usize)
+    /// Take `value`, run `run`'s, into the lowest and the highest.
+    fn take(&mut self, value: u64, run: usize)
     {
-        if p50 < self.lowest
+        if value < self.lowest
         {
-            self.lowest = p50;
+            self.lowest = value;
             self.lowest_run = run;
         }
-        if p50 > self.highest
+        if value > self.highest
         {
-            self.highest = p50;
+            self.highest = value;
             self.highest_run = run;
         }
     }
@@ -321,7 +391,7 @@ pub struct RunSet
 /// other mode (icount mode takes `icount=on` runs; host mode takes `x86_64`
 /// runs under a native accelerator, on a host whose clocksource was
 /// `REFERENCE_CLOCKSOURCE`), no result line in any run, or a measurement
-/// whose unit differs between runs.
+/// whose unit or statistic differs between runs.
 pub fn gather(mode: BenchMode, runs: &[RunLog]) -> Result<RunSet>
 {
     let Some(first) = runs.first()
@@ -333,40 +403,11 @@ pub fn gather(mode: BenchMode, runs: &[RunLog]) -> Result<RunSet>
     let mut runs_at: BTreeMap<(u32, &str), usize> = BTreeMap::new();
     for (i, run) in runs.iter().enumerate()
     {
-        let n = i.saturating_add(1);
-        ensure!(
-            run.arch == first.arch,
-            "run {n} is {}, run 1 is {}",
-            run.arch,
-            first.arch
-        );
-        ensure!(
-            run.outcome == "PASS",
-            "run {n} did not pass (outcome={})",
-            run.outcome
-        );
-        match mode
-        {
-            BenchMode::Icount => ensure!(
-                run.icount,
-                "run {n} did not count instructions (no icount=on)"
-            ),
-            BenchMode::Host =>
-            {
-                ensure!(
-                    !run.icount && run.accel != "tcg",
-                    "run {n} is not a host-mode run (accel={}, icount={})",
-                    run.accel,
-                    if run.icount { "on" } else { "off" }
-                );
-                ensure!(run.arch == "x86_64", "host mode measures x86_64 only");
-                check_clocksource(n, run.clocksource.as_deref())?;
-            }
-        }
+        check_run(mode, i.saturating_add(1), run, first)?;
         let suites: BTreeSet<&str> = run
             .lines
             .iter()
-            .map(|(key, ..)| suite_of(&key.bench))
+            .map(|line| suite_of(&line.key.bench))
             .collect();
         for suite in suites
         {
@@ -385,24 +426,32 @@ pub fn gather(mode: BenchMode, runs: &[RunLog]) -> Result<RunSet>
                 .map(|b| format!("{b} (run {})", i.saturating_add(1))),
         );
         let n = i.saturating_add(1);
-        for (key, unit, p50, idle_halts) in &run.lines
+        for line in &run.lines
         {
+            let key = &line.key;
+            let (stat, value) = line.value(mode);
+            let idle_halts = &line.idle_halts;
             let expected = runs_at
                 .get(&(key.cpus, suite_of(&key.bench)))
                 .copied()
                 .unwrap_or(0);
             let entry = measured.entry(key.clone()).or_insert(Measured {
-                unit: *unit,
-                lowest: *p50,
+                unit: line.unit,
+                stat,
+                lowest: value,
                 lowest_run: n,
-                highest: *p50,
+                highest: value,
                 highest_run: n,
                 runs: 0,
                 expected,
                 idle_halts: Some(0),
             });
-            ensure!(entry.unit == *unit, "{key} is reported in two units");
-            entry.take_p50(*p50, n);
+            ensure!(entry.unit == line.unit, "{key} is reported in two units");
+            ensure!(
+                entry.stat == stat,
+                "{key} reports {MEAN}= in some runs and not in others"
+            );
+            entry.take(value, n);
             entry.runs = entry.runs.saturating_add(1);
             entry.idle_halts = entry
                 .idle_halts
@@ -421,6 +470,42 @@ pub fn gather(mode: BenchMode, runs: &[RunLog]) -> Result<RunSet>
         failed,
         idled,
     })
+}
+
+/// Refuse run `n`, `run`, unless it is of `first`'s architecture, passed,
+/// and is a run of `mode` ([`gather`]).
+fn check_run(mode: BenchMode, n: usize, run: &RunLog, first: &RunLog) -> Result<()>
+{
+    ensure!(
+        run.arch == first.arch,
+        "run {n} is {}, run 1 is {}",
+        run.arch,
+        first.arch
+    );
+    ensure!(
+        run.outcome == "PASS",
+        "run {n} did not pass (outcome={})",
+        run.outcome
+    );
+    match mode
+    {
+        BenchMode::Icount => ensure!(
+            run.icount,
+            "run {n} did not count instructions (no icount=on)"
+        ),
+        BenchMode::Host =>
+        {
+            ensure!(
+                !run.icount && run.accel != "tcg",
+                "run {n} is not a host-mode run (accel={}, icount={})",
+                run.accel,
+                if run.icount { "on" } else { "off" }
+            );
+            ensure!(run.arch == "x86_64", "host mode measures x86_64 only");
+            check_clocksource(n, run.clocksource.as_deref())?;
+        }
+    }
+    Ok(())
 }
 
 /// Refuse host-mode run `n` unless the host's clocksource was
@@ -444,14 +529,17 @@ fn check_clocksource(n: usize, clocksource: Option<&str>) -> Result<()>
     }
 }
 
-/// One line of a baseline file: a measurement's unit and stored p50.
+/// One line of a baseline file: a measurement's unit, statistic and stored
+/// value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stored
 {
-    /// The counter the stored p50 was read from.
+    /// The counter the stored value was read from.
     pub unit: Unit,
-    /// The stored p50.
-    pub p50: u64,
+    /// The statistic the stored value is.
+    pub stat: Statistic,
+    /// The stored value.
+    pub value: u64,
 }
 
 /// Whether `name` is a baseline file's name, `<suite>.<name>`.
@@ -505,8 +593,8 @@ fn number(value: &str, line: &str) -> Result<u64>
 /// Read the baseline file of `bench` (`<suite>.<name>`).
 ///
 /// # Errors
-/// A line that is not `[<variant> ...] cpus=<k> unit=<u> p50=<v>`, or two
-/// lines of one measurement.
+/// A line that is not `[<variant> ...] cpus=<k> unit=<u> p50|mean=<v>`, or
+/// two lines of one measurement.
 pub fn parse_baseline(bench: &str, text: &str) -> Result<BTreeMap<Key, Stored>>
 {
     let mut out = BTreeMap::new();
@@ -518,7 +606,7 @@ pub fn parse_baseline(bench: &str, text: &str) -> Result<BTreeMap<Key, Stored>>
         let (variant, columns) = split_columns(line);
         ensure!(
             columns.len() == 3,
-            "{line:?}: expected cpus=, unit= and p50= alone"
+            "{line:?}: expected cpus=, unit= and p50= or {MEAN}= alone"
         );
         let cpus = u32::try_from(number(column(&columns, 0, "cpus", line)?, line)?)?;
         let Some(unit) = Unit::from_token(column(&columns, 1, "unit", line)?)
@@ -526,14 +614,24 @@ pub fn parse_baseline(bench: &str, text: &str) -> Result<BTreeMap<Key, Stored>>
         {
             bail!("{line:?}: unit= is not cycles or insns");
         };
-        let p50 = number(column(&columns, 2, "p50", line)?, line)?;
+        let Some(&(stat, value)) = columns.get(2)
+        else
+        {
+            bail!("{line:?}: column p50= or {MEAN}= missing");
+        };
+        let Some(stat) = Statistic::from_token(stat)
+        else
+        {
+            bail!("{line:?}: column p50= or {MEAN}= missing or out of place");
+        };
+        let value = number(value, line)?;
         let key = Key {
             bench: bench.to_string(),
             variant,
             cpus,
         };
         ensure!(
-            out.insert(key, Stored { unit, p50 }).is_none(),
+            out.insert(key, Stored { unit, stat, value }).is_none(),
             "{line:?}: a second line of one measurement"
         );
     }
@@ -557,10 +655,11 @@ pub fn write_baseline<'a>(entries: impl IntoIterator<Item = (&'a Key, Stored)>) 
         // Writing to a String cannot fail.
         let _ = writeln!(
             out,
-            "cpus={} unit={} p50={}",
+            "cpus={} unit={} {}={}",
             key.cpus,
             stored.unit.as_str(),
-            stored.p50
+            stored.stat.as_str(),
+            stored.value
         );
     }
     out
@@ -702,9 +801,9 @@ pub enum Verdict
 {
     /// Within the band.
     Within,
-    /// Lowest p50 above the baseline by more than the band.
+    /// Lowest value above the baseline by more than the band.
     Regressed,
-    /// Lowest p50 below the baseline by more than the band: the stored count
+    /// Lowest value below the baseline by more than the band: the stored count
     /// is stale, and left in place it would let a later regression of up to
     /// this size pass.
     Improved,
@@ -716,6 +815,9 @@ pub enum Verdict
     Partial,
     /// Measured in another unit than its baseline's.
     Unit,
+    /// Measured as another statistic than its baseline's: a row that began or
+    /// stopped reporting its mean.
+    Statistic,
     /// Host mode: no band for the measurement.
     NoBand,
 }
@@ -733,6 +835,7 @@ impl Verdict
             Self::Missing => "MISSING",
             Self::Partial => "PARTIAL",
             Self::Unit => "UNIT",
+            Self::Statistic => "STAT",
             Self::NoBand => "NO-BAND",
         }
     }
@@ -748,6 +851,7 @@ impl Verdict
             Self::Missing => "has a baseline no run measured",
             Self::Partial => "was not measured by every run",
             Self::Unit => "is measured in another unit than its baseline",
+            Self::Statistic => "is measured as another statistic than its baseline",
             Self::Within | Self::NoBand => "",
         }
     }
@@ -770,6 +874,7 @@ impl Verdict
             | Self::Improved
             | Self::New
             | Self::Unit
+            | Self::Statistic
             | Self::Within
             | Self::NoBand =>
             {
@@ -784,7 +889,12 @@ impl Verdict
     {
         matches!(
             self,
-            Self::Regressed | Self::Improved | Self::New | Self::Missing | Self::Unit
+            Self::Regressed
+                | Self::Improved
+                | Self::New
+                | Self::Missing
+                | Self::Unit
+                | Self::Statistic
         )
     }
 }
@@ -819,18 +929,19 @@ pub fn compare(
         .map(|key| {
             let base = stored.get(key).copied();
             let measured = set.measured.get(key).copied();
-            let band = base.and_then(|b| band(mode, b.p50, bands.get(key).copied()));
+            let band = base.and_then(|b| band(mode, b.value, bands.get(key).copied()));
             let verdict = match (base, measured)
             {
                 (None, _) => Verdict::New,
                 (Some(_), None) => Verdict::Missing,
                 (Some(_), Some(m)) if m.runs < m.expected => Verdict::Partial,
                 (Some(b), Some(m)) if b.unit != m.unit => Verdict::Unit,
+                (Some(b), Some(m)) if b.stat != m.stat => Verdict::Statistic,
                 (Some(b), Some(m)) => match band
                 {
                     None => Verdict::NoBand,
-                    Some(band) if m.lowest > b.p50.saturating_add(band) => Verdict::Regressed,
-                    Some(band) if m.lowest < b.p50.saturating_sub(band) => Verdict::Improved,
+                    Some(band) if m.lowest > b.value.saturating_add(band) => Verdict::Regressed,
+                    Some(band) if m.lowest < b.value.saturating_sub(band) => Verdict::Improved,
                     Some(_) => Verdict::Within,
                 },
             };
@@ -901,23 +1012,30 @@ pub fn report(mode: BenchMode, set: &RunSet, rows: &[Row]) -> String
     );
     let _ = writeln!(
         out,
-        "{:<10} {:<6} {:>12} {:>12} {:>9} {:>10} {:>6}  measurement",
-        "verdict", "gate", "baseline", "lowest p50", "change", "band", "idle"
+        "{:<10} {:<6} {:<4} {:>12} {:>12} {:>9} {:>10} {:>6}  measurement",
+        "verdict", "gate", "stat", "baseline", "lowest", "change", "band", "idle"
     );
     for row in rows
     {
         let num = |v: Option<u64>| v.map_or_else(|| "-".to_string(), |v| v.to_string());
         let change = match (row.base, row.measured)
         {
-            (Some(b), Some(m)) if b.p50 > 0 => percent_change(b.p50, m.lowest),
+            (Some(b), Some(m)) if b.value > 0 && b.stat == m.stat =>
+            {
+                percent_change(b.value, m.lowest)
+            }
             _ => "-".to_string(),
         };
         let _ = writeln!(
             out,
-            "{:<10} {:<6} {:>12} {:>12} {:>9} {:>10} {:>6}  {}",
+            "{:<10} {:<6} {:<4} {:>12} {:>12} {:>9} {:>10} {:>6}  {}",
             row.verdict.label(),
             if row.gated { "gated" } else { "report" },
-            num(row.base.map(|b| b.p50)),
+            row.measured
+                .map(|m| m.stat)
+                .or(row.base.map(|b| b.stat))
+                .map_or("-", Statistic::as_str),
+            num(row.base.map(|b| b.value)),
             num(row.measured.map(|m| m.lowest)),
             change,
             num(row.band),
@@ -1020,7 +1138,7 @@ pub enum Rewrite
 /// one of its measurements has no band (`Verdict::NoBand`), or when its benchmark measures
 /// lines its file lacks or lacks lines its file holds. Each written file
 /// holds every measurement of its benchmark that the runs made, at its
-/// lowest p50. A file whose benchmark no run measured is removed, unless the
+/// lowest value, as the statistic the runs measured it by. A file whose benchmark no run measured is removed, unless the
 /// runs measured nothing of its suite: that suite's boot did not run (a bench
 /// cell that skipped its ktest boots), and its files are left as they are.
 ///
@@ -1083,7 +1201,8 @@ pub fn regenerate(
                         &r.key,
                         Stored {
                             unit: m.unit,
-                            p50: m.lowest,
+                            stat: m.stat,
+                            value: m.lowest,
                         },
                     )
                 })
@@ -1140,9 +1259,9 @@ pub fn calibrate_bands(
     let mut p50s: BTreeMap<&Key, Vec<u64>> = BTreeMap::new();
     for run in runs
     {
-        for (key, _, p50, _) in &run.lines
+        for line in &run.lines
         {
-            p50s.entry(key).or_default().push(*p50);
+            p50s.entry(&line.key).or_default().push(line.p50);
         }
     }
     let measured_suites: BTreeSet<&str> = set.measured.keys().map(|k| suite_of(&k.bench)).collect();
@@ -1303,7 +1422,8 @@ mod tests
                     k.clone(),
                     Stored {
                         unit: Unit::Insns,
-                        p50: *p50,
+                        stat: Statistic::P50,
+                        value: *p50,
                     },
                 )
             })
@@ -1335,8 +1455,11 @@ mod tests
         );
         assert_eq!(run.outcome, "PASS");
         assert_eq!(run.lines.len(), 2);
-        assert_eq!(run.lines[1].0, key("ipc_round_trip", "words=6", 1));
-        assert_eq!((run.lines[0].3, run.lines[1].3), (Some(0), None));
+        assert_eq!(run.lines[1].key, key("ipc_round_trip", "words=6", 1));
+        assert_eq!(
+            (run.lines[0].idle_halts, run.lines[1].idle_halts),
+            (Some(0), None)
+        );
         assert_eq!(run.failed, ["ktest.cap_info_lookup"]);
     }
 
@@ -1487,11 +1610,12 @@ mod tests
         let mut run = log(4, "off", &[line("b", 4, 300)]);
         run.arch = "x86_64".to_string();
         run.accel = "kvm".to_string();
-        run.lines[0].1 = Unit::Cycles;
+        run.lines[0].unit = Unit::Cycles;
         let set = gather(BenchMode::Host, &[run]).unwrap();
         let cycles = Stored {
             unit: Unit::Cycles,
-            p50: 300,
+            stat: Statistic::P50,
+            value: 300,
         };
         let base: BTreeMap<Key, Stored> =
             [(key("b", "", 4), cycles), (key("c", "", 4), cycles)].into();
@@ -1626,7 +1750,8 @@ mod tests
                     k,
                     Stored {
                         unit: Unit::Cycles,
-                        p50,
+                        stat: Statistic::P50,
+                        value: p50,
                     },
                 )
             })
@@ -1709,14 +1834,16 @@ mod tests
                 write.clone(),
                 Stored {
                     unit: Unit::Cycles,
-                    p50: 500,
+                    stat: Statistic::P50,
+                    value: 500,
                 },
             ),
             (
                 key("a", "", 4),
                 Stored {
                     unit: Unit::Insns,
-                    p50: 500,
+                    stat: Statistic::P50,
+                    value: 500,
                 },
             ),
         ]);
@@ -1786,13 +1913,14 @@ mod tests
         let mut run = log(4, "off", &[line("a", 4, 300)]);
         run.arch = "x86_64".to_string();
         run.accel = "kvm".to_string();
-        run.lines[0].1 = Unit::Cycles;
+        run.lines[0].unit = Unit::Cycles;
         let set = gather(BenchMode::Host, &[run]).unwrap();
         let base: BTreeMap<Key, Stored> = [(
             key("a", "", 4),
             Stored {
                 unit: Unit::Cycles,
-                p50: 100,
+                stat: Statistic::P50,
+                value: 100,
             },
         )]
         .into();
@@ -1812,20 +1940,22 @@ mod tests
                 &a,
                 Stored {
                     unit: Unit::Insns,
-                    p50: 42,
+                    stat: Statistic::P50,
+                    value: 42,
                 },
             ),
             (
                 &b,
                 Stored {
                     unit: Unit::Insns,
-                    p50: 7,
+                    stat: Statistic::P50,
+                    value: 7,
                 },
             ),
         ]);
         let back = parse_baseline("ktest.ipc_round_trip", &text).unwrap();
-        assert_eq!(back[&a].p50, 42);
-        assert_eq!(back[&b].p50, 7);
+        assert_eq!(back[&a].value, 42);
+        assert_eq!(back[&b].value, 7);
         for bad in [
             "cpus=1 unit=insns",
             "cpus=1 unit=ns p50=1",
@@ -2204,5 +2334,95 @@ mod tests
         let mut icount = log(1, "on", &[line("a", 1, 100)]);
         icount.clocksource = None;
         gather(BenchMode::Icount, &[icount]).unwrap();
+    }
+
+    /// A line of `ktest.<name>` at one CPU reporting `mean=`, an amortized
+    /// row's.
+    fn mean_line(name: &str, p50: u64, mean: u64) -> String
+    {
+        format!("{} {MEAN}={mean}", line(name, 1, p50))
+    }
+
+    // Defect caught: an amortized row's p50 sat on the boundary of its two
+    // clusters, so one sample moving between them moved it past its band from
+    // boot to boot of one build; the gate compares such a row's mean.
+    #[test]
+    fn an_amortized_row_is_gated_on_its_lowest_mean_under_icount_and_its_p50_in_host_mode()
+    {
+        let runs = [
+            log(1, "on", &[mean_line("grant", 1000, 1052)]),
+            log(1, "on", &[mean_line("grant", 1100, 1050)]),
+        ];
+        assert_eq!(runs[0].lines[0].mean, Some(1052));
+        let set = gather(BenchMode::Icount, &runs).unwrap();
+        let m = set.measured[&key("grant", "", 1)];
+        assert_eq!((m.stat, m.lowest, m.highest), (Statistic::Mean, 1050, 1052));
+        let base = BTreeMap::from([(
+            key("grant", "", 1),
+            Stored {
+                unit: Unit::Insns,
+                stat: Statistic::Mean,
+                value: 1051,
+            },
+        )]);
+        let rows = compare(BenchMode::Icount, &set, &base, &BTreeMap::new());
+        assert_eq!(rows[0].verdict, Verdict::Within);
+        let report = report(BenchMode::Icount, &set, &rows);
+        assert!(
+            report.contains("ok         gated  mean         1051         1050"),
+            "{report}"
+        );
+
+        let host = |p50: u64| {
+            let mut run = log(1, "off", &[mean_line("grant", p50, 1050)]);
+            run.arch = "x86_64".to_string();
+            run.accel = "kvm".to_string();
+            run
+        };
+        let set = gather(BenchMode::Host, &[host(1100), host(1000)]).unwrap();
+        let m = set.measured[&key("grant", "", 1)];
+        assert_eq!((m.stat, m.lowest), (Statistic::P50, 1000));
+    }
+
+    #[test]
+    fn a_row_that_reports_its_mean_in_some_runs_only_is_refused()
+    {
+        let runs = [
+            log(1, "on", &[mean_line("grant", 1000, 1050)]),
+            log(1, "on", &[line("grant", 1, 1000)]),
+        ];
+        let err = gather(BenchMode::Icount, &runs).unwrap_err().to_string();
+        assert!(err.contains("reports mean= in some runs"), "{err}");
+    }
+
+    #[test]
+    fn a_baseline_of_another_statistic_fails_and_is_rewritten_as_the_runs_measured_it()
+    {
+        let runs = [log(1, "on", &[mean_line("grant", 1000, 1050)])];
+        let set = gather(BenchMode::Icount, &runs).unwrap();
+        let base = stored(&[(key("grant", "", 1), 1050)]);
+        let rows = compare(BenchMode::Icount, &set, &base, &BTreeMap::new());
+        assert_eq!(rows[0].verdict, Verdict::Statistic);
+        assert!(fails(&rows[0]));
+        let files = regenerate(
+            BenchMode::Icount,
+            &set,
+            &base,
+            &BTreeMap::new(),
+            Rewrite::Moved,
+        )
+        .unwrap();
+        let text = files["ktest.grant"].clone().unwrap();
+        assert!(text.ends_with("cpus=1 unit=insns mean=1050\n"), "{text}");
+        let back = parse_baseline("ktest.grant", &text).unwrap();
+        assert_eq!(
+            back[&key("grant", "", 1)],
+            Stored {
+                unit: Unit::Insns,
+                stat: Statistic::Mean,
+                value: 1050,
+            }
+        );
+        parse_baseline("ktest.grant", "cpus=1 unit=insns p90=1").unwrap_err();
     }
 }

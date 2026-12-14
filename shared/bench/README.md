@@ -16,7 +16,7 @@ bench/
     ├── lib.rs              # Crate root and re-exports
     ├── counters.rs         # Counters, Reading
     ├── events.rs           # ColumnPlan, Column, EventCounters (feature `pmu`)
-    ├── stats.rs            # Samples, Summary, summarize
+    ├── stats.rs            # Samples, Summary, summarize, mean
     ├── rate.rs             # CycleRate: the window rate check and cycles to time
     ├── line.rs             # Report, Unit, Value, parse_line, Parsed, LineError, ParseError
     ├── window.rs           # WindowShape, WindowEnd, WindowTally
@@ -140,7 +140,7 @@ The line is a single line of space-separated tokens, wrapped above for width onl
 | `cpus=` | CPUs the system runs |
 | `unit=` | The counter the samples were read from: `cycles` or `insns` (instructions retired) |
 | `n=` to `max=` | The summary of the samples |
-| Extras | Further measurements of the run (`tlb_elided=`, `workers=`, `idle_halts=` of § Idle halts); after `max=` |
+| Extras | Further measurements of the run (`tlb_elided=`, `workers=`, `idle_halts=` of § Idle halts, `mean=` of § Amortized rows); after `max=` |
 
 The suite, the name and the variant parameters identify a measurement: a comparison of two runs
 pairs their lines by them, and compares the columns from `arch=` on. The extras are measured
@@ -157,6 +157,30 @@ reads a line with any prefix before the `bench` token (a log timestamp, a proces
 whose `bench` token, standing as a word, is followed by a token with a `.` carries a result
 line, which parses or returns the first rule it breaks; any other line returns `Ok(None)`, so a
 whole log can be scanned. A program logs no other text of the form `bench <word>.<word>`.
+
+---
+
+## Amortized rows
+
+A row's operation has an amortized cost when a structure it updates spreads its work over
+consecutive operations, as a balanced tree's rebalancing after an insert does. The row's samples
+then fall into clusters whose shares the structure fixes, not the system's code: of any run of
+consecutive operations a fixed share pays none of the structure's extra work, and the rest pay one
+or more steps of it. When a boundary between two clusters falls at the median's rank, the
+nearest-rank p50 is the dearest sample of the one cluster, or the cheapest of the other, and one
+sample moved across the boundary moves the p50 by the gap between them: a timer tick in one
+window, or a shift of the structure's phase, which the history before the row sets.
+
+Such a row reports its samples' mean, rounded down (`mean`), as the extra `mean=` (`MEAN`),
+and `bench-check` compares that mean in icount mode, not the p50
+([xtask/README.md § `cargo xtask bench-check`](../../xtask/README.md#cargo-xtask-bench-check)).
+The mean moves by a change over the sample count: a step of the structure that falls inside or
+outside the window moves it by the step's cost over the count, and a tick by the tick's cost over
+the count. It does not shed a tick as the p50 does, since every tick a window takes is in it. A row
+declares itself amortized only when its operation's cost is amortized by design, and its window is
+long against a tick, so that the ticks of a run move its mean by a small part of its band.
+`ubench.fault_fill path=grant` is such a row
+([services/ubench/README.md § Benchmarks](../../services/ubench/README.md#benchmarks)).
 
 ---
 

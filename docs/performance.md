@@ -10,7 +10,9 @@ those paths are held to, and the benchmark line each performance claim rests on.
 Every benchmark reports each measurement as one result line, its samples' summary, identified by
 its suite, its name, its variant parameters and its CPU count
 ([shared/bench/README.md § Result line](../shared/bench/README.md#result-line)). A comparison
-takes a measurement's p50, and over several runs the lowest of their p50s. The benchmarks are
+takes a measurement's p50, or under icount an amortized row's mean
+([testing.md § Benchmarks](testing.md#benchmarks-bench-cell)), and over several runs the lowest of
+them. The benchmarks are
 ktest's Tier 3 ([core/ktest/README.md](../core/ktest/README.md) § Tier 3), which measures kernel
 paths from ktest's own threads, and [ubench](../services/ubench/README.md), which measures
 userspace paths and runs [fsbench](../services/fixtures/fsbench/README.md).

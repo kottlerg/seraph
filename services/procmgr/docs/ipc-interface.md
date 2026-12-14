@@ -1726,8 +1726,9 @@ procmgr serves it as follows:
 6. **The line.** procmgr finds the path's line in the root, or in the sub-listing whose range holds
    it: `seal.<i>`, read once from the directory and checked against the root's reference
    (`objsig::app::Listing::open`). A sub-listing that differs from its reference is refused with
-   `FILE_MISMATCH`, and a path the seal does not list with `NOT_IN_SEAL`. A line longer than
-   `READ_VERIFIED_IMAGE_MAX` (16 MiB) is refused with `INVALID_ARGUMENT` before the file is read.
+   `FILE_MISMATCH`, and a path the seal does not list with `NOT_IN_SEAL`. A line of zero bytes,
+   which has no frame to hand over, or longer than `READ_VERIFIED_IMAGE_MAX` (16 MiB) is refused
+   with `INVALID_ARGUMENT` before the file is read.
 7. **The file.** procmgr walks the directory to the path, reads the file once, `[0, length)`, into
    one run of frames on the sender's account as `READ_VERIFIED` does, and checks it against the
    line's length and SHA-512. A file the directory lacks, whose size its lookup reports as other
@@ -1746,14 +1747,14 @@ map-only Memory cap. The sender maps it, reads it and releases it as a `READ_VER
 |---|---|---|
 | 2 | `OUT_OF_MEMORY` | As for `READ_VERIFIED` (§ Label 31), or procmgr's heap could not hold a copy of the seal's root |
 | 4 | `INVALID_BADGE` | No live process carries the badge |
-| 7 | `INVALID_ARGUMENT` | No name block, a path not in the seal-path form, or a line longer than `READ_VERIFIED_IMAGE_MAX` |
+| 7 | `INVALID_ARGUMENT` | No name block, a path not in the seal-path form, or a line of zero bytes or longer than `READ_VERIFIED_IMAGE_MAX` |
 | 10 | `IO_ERROR` | A call on the directory or a cap its walks return failed, was refused for a reason other than an absent name, went unanswered within its bound, or the deadline left it no time; or a reply was malformed |
 | 11 | `MAP_FAILED` | As for `READ_VERIFIED` |
 | 13 | `UNAUTHORIZED` | The sender's signature policy does not hold the app role |
 | 18 | `SIGNATURE_REFUSED` | The seal object is empty or past `SEAL_OBJECT_MAX`, does not split into a body and a trailer, does not verify in the app role under the pin and an identifier its records name, or its root does not parse |
 | 21 | `LIMIT` | The sender has an app request in flight, or `WAITS_MAX` requests wait on servers their senders chose; or as for `READ_VERIFIED` |
 | 25 | `SEAL_MISMATCH` | The seal's body's SHA-512 is not the seal hash |
-| 26 | `FILE_MISMATCH` | The directory lacks the file, the seal or a sub-listing the seal names, or the file differs from its line in length or SHA-512, or a sub-listing from its reference |
+| 26 | `FILE_MISMATCH` | The directory lacks the file, the seal or a sub-listing the seal names (or a component of its path is not a directory), or the file differs from its line in length or SHA-512, or a sub-listing from its reference |
 | 27 | `NOT_IN_SEAL` | The seal lists no line at the path |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request (step 1) |
 

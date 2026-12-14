@@ -1379,7 +1379,8 @@ pub fn read_verified_name(req: &crate::IpcMessage) -> Option<&[u8]>
 /// run carrying `RIGHTS_MEM_MAP` alone, whose first `data[0]` bytes are the
 /// file, released by the sender as a `READ_VERIFIED` run is. Refusals:
 /// `INVALID_ARGUMENT` for a request that does not decode, a path that is not
-/// a seal path, or a line longer than [`READ_VERIFIED_IMAGE_MAX`];
+/// a seal path, or a line of zero bytes or longer than
+/// [`READ_VERIFIED_IMAGE_MAX`];
 /// `UNAUTHORIZED` from a sender whose signature policy does not hold the app
 /// role; `LIMIT` when the sender has an app request in flight already, or
 /// procmgr's requests waiting on a client-supplied server are at their total,

@@ -299,9 +299,12 @@ handoff protocol is in [docs/ipc-interface.md](docs/ipc-interface.md) § `REGIST
   delivered no cap, the slot stays zero and the child has no
   namespace authority. See
   [`docs/namespace-model.md`](../../docs/namespace-model.md).
-- **Walk paths.** procmgr never traverses the namespace tree.
-  `CREATE_FROM_FILE` requires the caller to pre-walk and supply a
-  resolved file cap.
+- **Walk paths of its own.** procmgr holds no namespace cap and walks
+  no path from a root. `CREATE_FROM_FILE` and `READ_VERIFIED` require
+  the caller to pre-walk and supply a resolved file cap; the one walk
+  procmgr makes is `READ_APP_FILE`'s, down from the app directory cap
+  its sender passes, to the seal and the file the request names, each
+  call bounded by the request's deadline.
 - **Supervise services.** Crash detection and restart policy are
   svcmgr's role.
 

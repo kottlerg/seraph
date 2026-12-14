@@ -37,7 +37,8 @@ use objsig::app::{Digest, Listing, Seal, store};
 use objsig::enrol::Pin;
 use process_table::app_read::{
     APP_REQUEST_DEADLINE_MS, Deadline, SEAL_OBJECT_MAX, is_line_file, is_seal_body,
-    line_is_readable, listing_name, reads_apps, seal_identifiers,
+    line_is_readable, listing_name, lookup_refusal, reads_apps, seal_identifiers,
+    walk_step_refusal,
 };
 use process_table::client_waits::{ClientWaits, Waiter};
 use std::sync::{Mutex, PoisonError};
@@ -210,6 +211,8 @@ impl AppRead<'_>
         let seal = Seal::parse(&root).map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?;
         let line = self.line(&seal, path)?;
         drop(root);
+        // A line of no bytes has no frame to hand over, and one past the
+        // bound is not read: both are refused before the file is walked.
         if !line_is_readable(line.length, procmgr_labels::READ_VERIFIED_IMAGE_MAX)
         {
             return Err(procmgr_errors::INVALID_ARGUMENT);
@@ -377,7 +380,8 @@ impl AppRead<'_>
     /// # Errors
     ///
     /// `FILE_MISMATCH` when a server answers that a component is absent,
-    /// or the path names no file; `IO_ERROR` when a call fails, goes
+    /// a component with others after it is not a directory, or the path
+    /// names no file; `IO_ERROR` when a call fails, goes
     /// unanswered within the deadline, or is refused otherwise, or a reply
     /// is malformed.
     fn lookup(&self, path: &[u8]) -> Result<(u64, u64), u64>
@@ -417,29 +421,13 @@ impl AppRead<'_>
             kind = reply.word(0);
             size = reply.word(1);
             walk.advance(&request, reply.word(2), kind)
-                .map_err(|_| procmgr_errors::FILE_MISMATCH)?;
+                .map_err(walk_step_refusal)?;
         }
         if current.cap() == 0 || kind != NodeKind::File as u64
         {
             return Err(procmgr_errors::FILE_MISMATCH);
         }
         Ok((current.disarm(), size))
-    }
-}
-
-/// The code a refused `NS_LOOKUP` of an app's file is answered with:
-/// `FILE_MISMATCH` when the server answers that the name is absent, which
-/// is a file the seal names and the directory lacks; `IO_ERROR` for every
-/// other refusal.
-fn lookup_refusal(label: u64) -> u64
-{
-    if label == namespace_protocol::NsError::NotFound as u64
-    {
-        procmgr_errors::FILE_MISMATCH
-    }
-    else
-    {
-        procmgr_errors::IO_ERROR
     }
 }
 

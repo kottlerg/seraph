@@ -938,6 +938,7 @@ dependencies = [
  "crypto",
  "death-set",
  "ipc",
+ "namespace-protocol",
  "objsig",
  "process-abi",
  "syscall-abi",

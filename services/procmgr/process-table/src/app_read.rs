@@ -12,11 +12,18 @@
 //! its sender chose.
 
 use alloc::vec::Vec;
+use namespace_protocol::NsError;
+use namespace_protocol::client::StepError;
 use objsig::app::MAX_LISTINGS;
 use objsig::app::store::LISTING_PREFIX;
 use objsig::app::{Digest, ROOT_MAX, ident};
 use objsig::enrol::Pin;
 use objsig::{Role, RoleSet, Signed, trailer};
+
+// The wire bound on a `READ_APP_FILE` path is the seal format's: a longer
+// bound would admit paths no seal lists, a shorter one refuse paths a seal
+// lists.
+const _: () = assert!(ipc::procmgr_labels::READ_APP_FILE_PATH_MAX == ident::PATH_MAX);
 
 /// How long one app request may wait, in all, on the servers its caps name:
 /// 30 s from its start. Each call it makes on them is given what remains, at
@@ -186,6 +193,38 @@ pub fn is_line_file(bytes: &[u8], length: u64, digest: &Digest) -> bool
 pub const fn line_is_readable(length: u64, max: u64) -> bool
 {
     length != 0 && length <= max
+}
+
+/// The code a refused `NS_LOOKUP` of an app's file, the seal or a
+/// sub-listing is answered with: `FILE_MISMATCH` when the server answers
+/// that the name is absent, which is an object the seal names and the
+/// directory lacks; `IO_ERROR` for every other refusal.
+#[must_use]
+pub fn lookup_refusal(label: u64) -> u64
+{
+    if label == NsError::NotFound as u64
+    {
+        ipc::procmgr_errors::FILE_MISMATCH
+    }
+    else
+    {
+        ipc::procmgr_errors::IO_ERROR
+    }
+}
+
+/// The code a reply that cannot advance a walk of an app's path is answered
+/// with: `IO_ERROR` for a malformed reply, whose consumed count is out of
+/// range; `FILE_MISMATCH` for a path that reaches an entry that is not a
+/// directory with components left, which names no object the directory
+/// holds where the seal says it is.
+#[must_use]
+pub const fn walk_step_refusal(error: StepError) -> u64
+{
+    match error
+    {
+        StepError::ConsumedOutOfRange => ipc::procmgr_errors::IO_ERROR,
+        StepError::NotADirectory => ipc::procmgr_errors::FILE_MISMATCH,
+    }
 }
 
 /// The longest sub-listing name: `seal.` and the three digits of the last
@@ -408,6 +447,20 @@ mod tests
         assert!(!line_is_readable(0, 16));
         assert!(line_is_readable(16, 16));
         assert!(!line_is_readable(17, 16));
+    }
+
+    // Defect caught: a directory server's malformed reply, or a refusal
+    // other than an absent name, reported as an app whose store differs
+    // from its seal; or an absent file reported as a failed call.
+    #[test]
+    fn only_an_absent_object_is_a_file_mismatch()
+    {
+        use ipc::procmgr_errors::{FILE_MISMATCH, IO_ERROR};
+        assert_eq!(lookup_refusal(NsError::NotFound as u64), FILE_MISMATCH);
+        assert_eq!(lookup_refusal(NsError::PermissionDenied as u64), IO_ERROR);
+        assert_eq!(lookup_refusal(u64::MAX), IO_ERROR);
+        assert_eq!(walk_step_refusal(StepError::ConsumedOutOfRange), IO_ERROR);
+        assert_eq!(walk_step_refusal(StepError::NotADirectory), FILE_MISMATCH);
     }
 
     fn attrs<'a>(name: &'a [u8], roles: &[Role], body_hash: [u8; 64]) -> Attributes<'a>

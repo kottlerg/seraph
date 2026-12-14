@@ -935,8 +935,10 @@ dependencies = [
 name = "procmgr-process-table"
 version = "0.1.6"
 dependencies = [
+ "crypto",
  "death-set",
  "ipc",
+ "namespace-protocol",
  "objsig",
  "process-abi",
  "syscall-abi",
@@ -1261,6 +1263,7 @@ dependencies = [
  "mem-fill",
  "memmgr-free-pool",
  "namespace-protocol",
+ "objsig",
  "oomd-policy",
  "pmu",
  "process-abi",

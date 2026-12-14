@@ -190,6 +190,11 @@ fn register_rx_notify(cap: u64, notif: u64, ipc_buf: *mut u64)
             .build();
         // SAFETY: ipc_buf is this thread's kernel-registered IPC buffer.
         let _ = unsafe { ipc::ipc_call(cap, &req, ipc_buf) };
+        // The copy is gone whatever the outcome: one the call moved has a
+        // stale handle, whose delete fails, and one a failed call or a
+        // refused transfer left here is freed (docs/ipc-design.md § Message
+        // Format).
+        let _ = syscall::cap_delete(notif_send);
     }
 }
 

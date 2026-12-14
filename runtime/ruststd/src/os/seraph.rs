@@ -1387,17 +1387,13 @@ pub fn read_verified(
     };
     let msg = builder.cap(file_cap).build();
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer page.
-    let reply = match unsafe { deadline_call(info.procmgr_endpoint, &msg, ipc_buf) } {
-        Ok(reply) => reply,
-        Err(e) => {
-            // A call that failed before the kernel moved the cap leaves it
-            // in the slot; one cut short after procmgr received it leaves
-            // the slot empty, and procmgr releases the run its reply could
-            // not deliver.
-            let _ = syscall::cap_delete(file_cap);
-            return Err(call_failed(e, "seraph: verified read IPC failed"));
-        }
-    };
+    let reply = unsafe { deadline_call(info.procmgr_endpoint, &msg, ipc_buf) };
+    // The file cap is gone whatever the outcome: one the call moved has a
+    // stale handle, whose delete fails, and one a failed call or a refused
+    // transfer left here is freed (docs/ipc-design.md § Message Format).
+    // procmgr releases the run a reply it could not deliver carried.
+    let _ = syscall::cap_delete(file_cap);
+    let reply = reply.map_err(|e| call_failed(e, "seraph: verified read IPC failed"))?;
     let caps = reply.caps();
     if reply.label != ipc::procmgr_errors::SUCCESS {
         for &cap in caps {
@@ -3519,6 +3515,12 @@ pub mod checkpoint {
         // the thread has left.
         // SAFETY: ipc_buf is the calling thread's registered IPC buffer page.
         let entered = unsafe { quiesce_call(point.procmgr, &enter, ipc_buf) };
+        // The copy is gone whatever the outcome: one the call moved has a
+        // stale handle, whose delete fails, and one a failed call or a
+        // refused transfer left here is freed (docs/ipc-design.md § Message
+        // Format). A refused transfer delivers an entry with no cap, which
+        // procmgr refuses `INVALID_ARGUMENT`: it takes the refusal path below.
+        let _ = syscall::cap_delete(notify);
         match entered {
             Ok(reply) if reply.label == ipc::procmgr_errors::SUCCESS => {}
             other => {
@@ -3530,9 +3532,6 @@ pub mod checkpoint {
                     // buffer page.
                     let _ = unsafe { end_point(point.procmgr, ipc_buf) };
                 }
-                // A call refused before procmgr received the cap leaves it
-                // here; procmgr deletes one it received.
-                let _ = syscall::cap_delete(notify);
                 let _ = syscall::cap_delete(notification);
                 return Err(match other {
                     Ok(reply) if reply.label == ipc::procmgr_errors::NOT_RESTORABLE => {
@@ -3716,15 +3715,14 @@ pub mod checkpoint {
         let msg = ipc::IpcMessage::builder(ipc::procmgr_labels::CHECKPOINT).cap(account).build();
         let ipc_buf = super::current_ipc_buf();
         // SAFETY: the IPC buffer is the calling thread's registered page.
-        let reply = match unsafe { super::deadline_call(process_handle, &msg, ipc_buf) } {
-            Ok(reply) => reply,
-            Err(code) => {
-                // A call refused before procmgr received the account leaves it
-                // here; procmgr deletes one it received.
-                let _ = syscall::cap_delete(account);
-                return Err(super::call_failed(code, "seraph: checkpoint IPC failed"));
-            }
-        };
+        let reply = unsafe { super::deadline_call(process_handle, &msg, ipc_buf) };
+        // The account copy is gone whatever the outcome: one the call moved
+        // has a stale handle, whose delete fails, and one a failed call or a
+        // refused transfer left here is freed (docs/ipc-design.md § Message
+        // Format). procmgr deletes one it received.
+        let _ = syscall::cap_delete(account);
+        let reply =
+            reply.map_err(|code| super::call_failed(code, "seraph: checkpoint IPC failed"))?;
         let caps = reply.caps();
         let refused = match reply.label {
             e::SUCCESS => None,

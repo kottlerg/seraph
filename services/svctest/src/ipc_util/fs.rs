@@ -197,7 +197,7 @@ pub fn fs_open(node_cap: u64, release: u64, ipc_buf: *mut u64) -> Result<u64, u6
 
 /// Send `FS_OPEN` on `node_cap` carrying `session`, a session cap copy
 /// moved to the driver, in `caps[0]` and `release` in `caps[1]` when it is
-/// non-zero; the copy is deleted when the kernel did not move it.
+/// non-zero; each is deleted when the kernel did not move it.
 fn send_open(node_cap: u64, session: u64, release: u64, ipc_buf: *mut u64) -> Result<u64, u64>
 {
     let mut builder = ipc::IpcMessage::builder(ipc::fs_labels::FS_OPEN).cap(session);
@@ -208,9 +208,13 @@ fn send_open(node_cap: u64, session: u64, release: u64, ipc_buf: *mut u64) -> Re
     let msg = builder.build();
     // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
     let reply = unsafe { ipc::ipc_call(node_cap, &msg, ipc_buf) };
-    // A copy the kernel did not move is still svctest's; a moved one's
+    // A cap the kernel did not move is still svctest's; a moved one's
     // handle is stale, and the delete is refused.
     let _ = syscall::cap_delete(session);
+    if release != 0
+    {
+        let _ = syscall::cap_delete(release);
+    }
     let reply = reply.map_err(|_| u64::MAX)?;
     if reply.label != ipc::fs_errors::SUCCESS
     {
@@ -237,7 +241,14 @@ pub fn fs_session(node_cap: u64, handle: u64, ipc_buf: *mut u64) -> Result<(u64,
     }
     let msg = builder.build();
     // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call(node_cap, &msg, ipc_buf) }.map_err(|_| u64::MAX)?;
+    let reply = unsafe { ipc::ipc_call(node_cap, &msg, ipc_buf) };
+    // A handle a failed call or a refused transfer left here is freed; a
+    // moved one's handle is stale (docs/ipc-design.md § Message Format).
+    if handle != 0
+    {
+        let _ = syscall::cap_delete(handle);
+    }
+    let reply = reply.map_err(|_| u64::MAX)?;
     if reply.label != ipc::fs_errors::SUCCESS
     {
         return Err(reply.label);

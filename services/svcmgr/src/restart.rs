@@ -2427,21 +2427,22 @@ pub(crate) fn bind_fault_observer(
                 .cap(post)
                 .build();
             // SAFETY: `ipc_buf` is svcmgr's registered IPC buffer.
-            match unsafe { ipc::ipc_call(process_handle, &msg, ipc_buf) }
+            let reply = unsafe { ipc::ipc_call(process_handle, &msg, ipc_buf) };
+            // The copy is gone whatever the outcome: one the call moved has
+            // a stale handle, whose delete fails, and one a failed call or a
+            // refused transfer left here is freed (docs/ipc-design.md
+            // § Message Format). procmgr deletes the copy it received on
+            // every reply.
+            let _ = syscall::cap_delete(post);
+            match reply
             {
-                // procmgr deletes its copy on every reply.
                 Ok(reply) if reply.label == procmgr_errors::SUCCESS => Ok(()),
                 Ok(reply) if reply.label == procmgr_errors::OUT_OF_MEMORY =>
                 {
                     Err(SyscallError::OutOfMemory as i64)
                 }
                 Ok(_) => Err(SyscallError::InvalidArgument as i64),
-                Err(e) =>
-                {
-                    // The call did not transfer the copy.
-                    let _ = syscall::cap_delete(post);
-                    Err(e)
-                }
+                Err(e) => Err(e),
             }
         })
     })

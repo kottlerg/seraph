@@ -241,7 +241,11 @@ fn attach_code(memmgr: u64, va: u64, copy: u64) -> u64
         .cap(copy)
         .build();
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
-    unsafe { ipc::ipc_call(memmgr, &msg, current_ipc_buf()) }.map_or(u64::MAX, |r| r.label)
+    let reply = unsafe { ipc::ipc_call(memmgr, &msg, current_ipc_buf()) };
+    // A copy a failed call or a refused transfer left here is freed; a moved
+    // one's handle is stale (docs/ipc-design.md § Message Format).
+    let _ = syscall::cap_delete(copy);
+    reply.map_or(u64::MAX, |r| r.label)
 }
 
 /// `UNREGISTER_REGION` of svctest's attachment of the code object at `va`,

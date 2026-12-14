@@ -1062,11 +1062,13 @@ fn register_until_cut_off(holder: u64, made: &AtomicUsize) -> Vec<Registered>
         let reply = unsafe { ipc::ipc_call(holder, &msg, ipc_buf) };
         // A call the revoke cut off fails; one that reached the driver after
         // the retire is refused by the retired badge, and its Memory cap is
-        // deleted with the refusal.
+        // deleted with the refusal. A derivation a failed call or a refused
+        // transfer left here is freed; a moved one's handle is stale
+        // (docs/ipc-design.md § Message Format).
+        let _ = syscall::cap_delete(lent);
         let Ok(reply) = reply
         else
         {
-            let _ = syscall::cap_delete(lent);
             super::memmgr::release_grant(grant, grant_id);
             return all;
         };

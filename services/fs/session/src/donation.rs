@@ -129,14 +129,13 @@ fn register_donation_end(signal: u64) -> bool
         .cap(notify)
         .build();
     // SAFETY: ipc_buf is this thread's registered IPC buffer.
-    let Ok(reply) = (unsafe { ipc::ipc_call(startup_info().memmgr_endpoint, &msg, ipc_buf) })
-    else
-    {
-        // A call that fails moves no cap: the copy is still the driver's.
-        let _ = syscall::cap_delete(notify);
-        return false;
-    };
-    reply.label == ipc::memmgr_errors::SUCCESS
+    let reply = unsafe { ipc::ipc_call(startup_info().memmgr_endpoint, &msg, ipc_buf) };
+    // The copy is gone whatever the outcome: one the call moved has a stale
+    // handle, whose delete fails, and one a failed call or a refused
+    // transfer left the driver's is freed (docs/ipc-design.md § Message
+    // Format).
+    let _ = syscall::cap_delete(notify);
+    reply.is_ok_and(|r| r.label == ipc::memmgr_errors::SUCCESS)
 }
 
 /// Wait on `signal`; at each signal, mark a session sweep pending and wake

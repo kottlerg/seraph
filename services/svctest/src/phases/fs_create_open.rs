@@ -502,8 +502,16 @@ fn run_with_cwd(handle: u64, cwd: u64, what: &str) -> u64
 fn procmgr_call(handle: u64, msg: &IpcMessage, step: &str, what: &str)
 {
     // SAFETY: the IPC buffer is this thread's registered page.
-    let reply = unsafe { ipc::ipc_call(handle, msg, current_ipc_buf()) }
-        .unwrap_or_else(|e| panic!("{step} of {what} failed ({e})"));
+    let reply = unsafe { ipc::ipc_call(handle, msg, current_ipc_buf()) };
+    // Every cap the request carries is gone whatever the outcome: one the
+    // call moved has a stale handle, whose delete fails, and one a failed
+    // call or a refused transfer left here is freed (docs/ipc-design.md
+    // § Message Format).
+    for &cap in msg.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    let reply = reply.unwrap_or_else(|e| panic!("{step} of {what} failed ({e})"));
     assert_eq!(
         reply.label,
         procmgr_errors::SUCCESS,

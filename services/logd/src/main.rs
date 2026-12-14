@@ -914,11 +914,15 @@ fn register_with_procmgr(procmgr_send: u64, death_eq: u64, ipc_buf: *mut u64)
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer page; the cap
     // transfer moves `post_cap` into procmgr's CSpace.
-    let Ok(reply) = (unsafe { ipc::ipc_call(procmgr_send, &msg, ipc_buf) })
+    let reply = unsafe { ipc::ipc_call(procmgr_send, &msg, ipc_buf) };
+    // The copy is gone whatever the outcome: one the call moved has a stale
+    // handle, whose delete fails, and one a failed call or a refused
+    // transfer left here is freed (docs/ipc-design.md § Message Format).
+    let _ = syscall::cap_delete(post_cap);
+    let Ok(reply) = reply
     else
     {
         self_log("REGISTER_DEATH_EQ: IPC call failed");
-        let _ = syscall::cap_delete(post_cap);
         return;
     };
     if reply.label == procmgr_errors::SUCCESS

@@ -225,6 +225,11 @@ impl Port
                     .build();
                 // SAFETY: ipc_buf is the registered IPC buffer.
                 let _ = unsafe { ipc::ipc_call(driver.cap, &req, ipc_buf) };
+                // The copy is gone whatever the outcome: one the call moved
+                // has a stale handle, whose delete fails, and one a failed
+                // call or a refused transfer left here is freed
+                // (docs/ipc-design.md § Message Format).
+                let _ = syscall::cap_delete(copy);
             }
         }
         Some(driver.cap)
@@ -1630,14 +1635,25 @@ fn attach_process(
             .word(1, next);
         // The watch carries `OBSERVE` alone: procmgr only reads the thread's
         // state, which takes no right.
+        let mut sent = None;
         if !watched
             && let Some(thread) = watch
             && let Ok(cap) = syscall::cap_derive(thread, syscall_abi::RIGHTS_THREAD_OBSERVE)
         {
             req = req.cap(cap);
+            sent = Some(cap);
         }
         // SAFETY: ipc_buf is the registered IPC buffer.
-        let reply = match unsafe { ipc::ipc_call(debug, &req.build(), ipc_buf) }
+        let reply = unsafe { ipc::ipc_call(debug, &req.build(), ipc_buf) };
+        // The watch is gone whatever the outcome: one the call moved has a
+        // stale handle, whose delete fails, and one a failed call or a
+        // refused transfer left here is freed (docs/ipc-design.md § Message
+        // Format).
+        if let Some(cap) = sent
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+        let reply = match reply
         {
             Ok(reply) if reply.label == procmgr_errors::SUCCESS => reply,
             _ =>

@@ -23,7 +23,8 @@ pub const DEVICE_READS_WRITES: u64 = ACCESS_DEVICE_READ | ACCESS_DEVICE_WRITE;
 /// and return the device address of their first byte. The driver keeps
 /// `memory_cap`: devmgr is sent a derivation of it carrying only the rights
 /// the access needs (`MAP`, and `WRITE` for a device that writes), which it
-/// keeps while the mapping stands.
+/// keeps while the mapping stands; `ipc::dma_map` deletes the derivation
+/// whatever the outcome.
 ///
 /// # Safety
 /// `ipc_buf` must point to the calling thread's registered IPC buffer page.
@@ -48,13 +49,7 @@ pub unsafe fn map(
     };
     let copy = syscall::cap_derive(memory_cap, rights).map_err(ipc::DmaError::Call)?;
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
-    let mapped = unsafe { ipc::dma_map(dma_ep, copy, access, ipc_buf) };
-    if let Err(ipc::DmaError::Call(_)) = mapped
-    {
-        // The call failed before the copy moved: it is still the driver's.
-        let _ = syscall::cap_delete(copy);
-    }
-    mapped
+    unsafe { ipc::dma_map(dma_ep, copy, access, ipc_buf) }
 }
 
 /// Map the frames of `memory_cap` for the device to read and write

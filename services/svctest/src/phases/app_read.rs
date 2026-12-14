@@ -25,7 +25,7 @@ use std::os::seraph::{
 };
 use svctest_fixtures::apps::{
     APP_FIXTURES, AppDefect, HIDDEN_APP, IDENTITY_APP, INTERPRETER_APP, PREFIXED_APP, SCRIPT_APP,
-    SECOND_APP, SECOND_PROGRAM, TestSet,
+    SECOND_APP, SECOND_PROGRAM, TestSet, needs_fixture_chain,
 };
 
 use crate::bootstrap::Caps;
@@ -33,42 +33,45 @@ use crate::runner::Phase;
 
 /// The rights the phase asks for on an app's directory: procmgr looks its
 /// files up and reads them (docs/namespace-model.md § Rights composition).
-const DIRECTORY_RIGHTS: u64 =
+pub(crate) const DIRECTORY_RIGHTS: u64 =
     (namespace_protocol::rights::LOOKUP | namespace_protocol::rights::READ) as u64;
 
 /// A seal path no fixture's seal lists.
 const UNLISTED: &str = "bin/not-in-the-seal";
 
-/// The apps of the fixtures set that verify, besides the refusal fixtures
-/// whose seals do: more than `process_table::app_read::SEAL_CACHE_LEN` (8)
-/// together, so the reads evict.
-const LAUNCH_APPS: [&str; 6] = [
+/// The apps of the fixtures set that verify and every pack writes, besides
+/// the refusal fixtures whose seals do: more than
+/// `process_table::app_read::SEAL_CACHE_LEN` (8) together, so the reads
+/// evict, with or without the apps of the fixture chain.
+const LAUNCH_APPS: [&str; 5] = [
     IDENTITY_APP,
     INTERPRETER_APP,
     SCRIPT_APP,
     HIDDEN_APP,
     SECOND_APP,
-    PREFIXED_APP,
 ];
+
+/// The phase's name, in its skip lines.
+const PHASE: &str = "procmgr_app_read";
 
 pub fn phases() -> &'static [Phase]
 {
     &[Phase {
-        name: "procmgr_app_read",
+        name: PHASE,
         run: procmgr_app_read_phase,
     }]
 }
 
 /// The row of an app in the fixtures set, copied out.
 #[derive(Clone, Copy)]
-struct App
+pub(crate) struct App
 {
-    pin: Pin,
-    seal_hash: Digest,
+    pub(crate) pin: Pin,
+    pub(crate) seal_hash: Digest,
 }
 
 /// The fixtures set's body, verified in the configuration role.
-fn fixtures_set() -> std::os::seraph::VerifiedData
+pub(crate) fn fixtures_set() -> std::os::seraph::VerifiedData
 {
     let path = TestSet::Fixtures.set_path();
     let (cap, size) = namespace_lookup_file(root_dir_cap(), path)
@@ -79,7 +82,7 @@ fn fixtures_set() -> std::os::seraph::VerifiedData
 
 /// The row of `identifier` in `set`, read from the root or from the
 /// sub-listing that holds it; `None` when the set has none.
-fn row(set: &Set<'_>, identifier: &str) -> Option<App>
+pub(crate) fn row(set: &Set<'_>, identifier: &str) -> Option<App>
 {
     let copy = |row: Row<'_>| App {
         pin: *row.pin,
@@ -102,7 +105,7 @@ fn row(set: &Set<'_>, identifier: &str) -> Option<App>
 }
 
 /// The install path of the store directory `app`'s seal hash names.
-fn directory_path(app: &App) -> String
+pub(crate) fn directory_path(app: &App) -> String
 {
     let name = store::directory_name(&app.seal_hash);
     let name = core::str::from_utf8(&name).expect("app read: a directory name is hex");
@@ -185,7 +188,12 @@ fn read_app_file(app: &App, directory: &str, path: &str) -> Result<AppFile, u64>
         .cap(cap)
         .build();
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call(startup_info().procmgr_endpoint, &msg, current_ipc_buf()) }
+    let reply = unsafe { ipc::ipc_call(startup_info().procmgr_endpoint, &msg, current_ipc_buf()) };
+    // The directory cap is gone whatever the outcome: one the call moved has
+    // a stale handle, whose delete fails, and one a failed call or a refused
+    // transfer left here is freed (docs/ipc-design.md § Message Format).
+    let _ = syscall::cap_delete(cap);
+    let reply = reply
         .unwrap_or_else(|e| panic!("app read: READ_APP_FILE of {path}: ipc_call failed ({e})"));
     let caps = reply.caps();
     if reply.label != procmgr_errors::SUCCESS
@@ -244,7 +252,9 @@ fn expect_read(app: &App, directory: &str, path: &str) -> AppFile
 /// 1. A program file of an app reads back as the store holds it.
 /// 2. A name the seal does not list is refused `NOT_IN_SEAL`.
 /// 3. Each refusal fixture whose files, seal or row are broken is refused
-///    as its defect says ([`expect_fixture`]).
+///    as its defect says ([`expect_fixture`]); the fixture chain's apps,
+///    which a pack without its keys does not write, are skipped by name when
+///    the set lacks them.
 /// 4. The manifest of every app of the set whose seal verifies reads back,
 ///    twice over: more seals than procmgr's seal cache holds, so the second
 ///    pass reads seals the first evicted.
@@ -277,20 +287,33 @@ fn procmgr_app_read_phase(_caps: &Caps)
             row(&set, identifier).unwrap_or_else(|| panic!("app read: no row of {identifier}")),
         );
     }
+    // A pack under an identity without the fixture chain's keys writes none
+    // of the apps that need it (`needs_fixture_chain`): their control's row
+    // is absent exactly when theirs are.
+    let chained = row(&set, PREFIXED_APP);
+    match chained
+    {
+        Some(app) => verifying.push(app),
+        None => skip_unchained(PREFIXED_APP),
+    }
     for fixture in APP_FIXTURES
     {
         let Some(app) = row(&set, fixture.identifier)
         else
         {
-            // A build identity without the fixture chain writes none of the
-            // fixtures that need it (`AppDefect::needs_fixture_chain`).
             assert!(
-                fixture.defect.needs_fixture_chain(),
+                chained.is_none() && needs_fixture_chain(fixture.identifier),
                 "app read: no row of {}",
                 fixture.identifier
             );
+            skip_unchained(fixture.identifier);
             continue;
         };
+        assert!(
+            chained.is_some() || !needs_fixture_chain(fixture.identifier),
+            "app read: a row of {} without the fixture chain's control",
+            fixture.identifier
+        );
         if expect_fixture(&app, fixture.identifier, fixture.entry, fixture.defect)
         {
             verifying.push(app);
@@ -308,6 +331,15 @@ fn procmgr_app_read_phase(_caps: &Caps)
             drop(expect_read(app, &directory_path(app), store::MANIFEST));
         }
     }
+}
+
+/// Report by name the read of `identifier` skipped because the build
+/// identity holds no key of the fixture chain, which signs it.
+fn skip_unchained(identifier: &str)
+{
+    std::os::seraph::log!(
+        "phase={PHASE} skipped: {identifier}: the build identity holds no fixture chain keys"
+    );
 }
 
 /// Read the executable of the refusal fixture `identifier`, entry `entry`,

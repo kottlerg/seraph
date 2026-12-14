@@ -50,6 +50,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod app_create;
 pub mod app_read;
 pub mod client_waits;
 pub mod crash_registrant;
@@ -282,6 +283,11 @@ pub struct ProcessEntry
     /// (`QUIESCE`, [`quiesce`]). A teardown deletes the point's
     /// Notification.
     pub quiesce: quiesce::Quiesce,
+    /// The app the child was created from, which `QUERY_IDENTITY` answers
+    /// ([`app_create::answer`]); `None` for a child not created from an app.
+    /// procmgr sets it once, while the create holds the child suspended and
+    /// its handle unanswered ([`ProcessTable::record_app`]).
+    pub app: Option<app_create::AppIdentity>,
 }
 
 /// Where the loader placed a child's image: the load bias it drew and the
@@ -1340,6 +1346,36 @@ impl ProcessTable
                 sign_roles: e.sign_roles,
             })
     }
+
+    /// The app identity recorded on the live entry `badge`
+    /// ([`ProcessEntry::app`]); `None` for a process not created from an app,
+    /// and for a badge no live entry holds.
+    #[must_use]
+    pub fn app_of(&self, badge: u64) -> Option<&app_create::AppIdentity>
+    {
+        self.find_by_badge(badge).and_then(|e| e.app.as_ref())
+    }
+
+    /// Record `identity` on the entry `badge` of a child whose create has not
+    /// yet answered ([`ProcessEntry::unanswered`]), so no request names the
+    /// child before its identity is recorded: its handle is only in the reply,
+    /// and the child runs only once its creator starts it. Returns whether an
+    /// unanswered entry `badge` took it; a destroy that marked the entry first
+    /// leaves the create to refuse itself.
+    pub fn record_app(&mut self, badge: u64, identity: app_create::AppIdentity) -> bool
+    {
+        match self
+            .find_mut_by_badge(badge)
+            .filter(|e| e.unanswered && !e.doomed)
+        {
+            Some(entry) =>
+            {
+                entry.app = Some(identity);
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 // ── Spawn budget and physical-address class ─────────────────────────────────
@@ -1709,7 +1745,8 @@ pub enum Headroom
 
 /// The error procmgr refuses `opcode` with, before it serves it, under
 /// [`Headroom::Short`]: `OUT_OF_MEMORY` for the create labels
-/// (`CREATE_PROCESS`, `CREATE_FROM_FILE`), each of whose children takes
+/// (`CREATE_PROCESS`, `CREATE_FROM_FILE`, `CREATE_FROM_APP`), each of whose
+/// children takes
 /// several capabilities procmgr keeps; `None` for every other label.
 /// `REGISTER_THREAD`, which keeps a Thread cap for each thread, is refused
 /// at its reservation instead, after its own checks
@@ -1720,7 +1757,9 @@ pub fn headroom_refusal(opcode: u64) -> Option<u64>
 {
     matches!(
         opcode,
-        ipc::procmgr_labels::CREATE_PROCESS | ipc::procmgr_labels::CREATE_FROM_FILE
+        ipc::procmgr_labels::CREATE_PROCESS
+            | ipc::procmgr_labels::CREATE_FROM_FILE
+            | ipc::procmgr_labels::CREATE_FROM_APP
     )
     .then_some(ipc::procmgr_errors::OUT_OF_MEMORY)
 }
@@ -2314,6 +2353,43 @@ mod tests
                 len: 0,
             },
             quiesce: quiesce::Quiesce::Idle,
+            app: None,
+        }
+    }
+
+    // Defect caught: an identity recorded on a child whose create already
+    // answered, so a request that named the running child read it without
+    // one first; or on a child a destroy doomed, so the create that must
+    // refuse itself recorded an identity nothing reads; or an identity read
+    // back from another entry.
+    #[test]
+    fn an_app_identity_is_recorded_only_on_an_unanswered_live_child()
+    {
+        use app_create::{AppIdentity, AppRecord};
+        let identity = || {
+            let record = AppRecord::new(&[1; 64], &[2; 64], b"test.app", b"main").unwrap();
+            AppIdentity::new(record, None)
+        };
+        let mut table = ProcessTable::new();
+        for (badge, unanswered, doomed) in [
+            (0x40, true, false),
+            (0x41, false, false),
+            (0x42, true, true),
+        ]
+        {
+            let mut entry = entry_with_badge(badge);
+            entry.unanswered = unanswered;
+            entry.doomed = doomed;
+            table.insert(entry).unwrap();
+        }
+        assert!(table.record_app(0x40, identity()));
+        assert!(!table.record_app(0x41, identity()));
+        assert!(!table.record_app(0x42, identity()));
+        assert!(!table.record_app(0x43, identity()));
+        assert_eq!(table.app_of(0x40), Some(&identity()));
+        for badge in [0x41, 0x42, 0x43]
+        {
+            assert_eq!(table.app_of(badge), None);
         }
     }
 
@@ -2861,8 +2937,8 @@ mod tests
     fn headroom_refusal_refuses_only_the_create_labels()
     {
         use ipc::procmgr_errors::OUT_OF_MEMORY;
-        use ipc::procmgr_labels::{CREATE_FROM_FILE, CREATE_PROCESS};
-        for opcode in [CREATE_PROCESS, CREATE_FROM_FILE]
+        use ipc::procmgr_labels::{CREATE_FROM_APP, CREATE_FROM_FILE, CREATE_PROCESS};
+        for opcode in [CREATE_PROCESS, CREATE_FROM_FILE, CREATE_FROM_APP]
         {
             assert_eq!(
                 headroom_refusal(opcode),
@@ -2873,7 +2949,7 @@ mod tests
         // Every other label, `REGISTER_THREAD` (refused at its reservation)
         // and the ones that keep one cap per process or for the boot among
         // them, and an unknown opcode, is served.
-        let refused = [CREATE_PROCESS, CREATE_FROM_FILE];
+        let refused = [CREATE_PROCESS, CREATE_FROM_FILE, CREATE_FROM_APP];
         for opcode in (0..=64).filter(|op| !refused.contains(op))
         {
             assert_eq!(headroom_refusal(opcode), None, "opcode {opcode}");
@@ -3634,7 +3710,7 @@ mod tests
     #[test]
     fn the_per_process_state_has_the_documented_size()
     {
-        assert_eq!(core::mem::size_of::<ProcessEntry>(), 448);
+        assert_eq!(core::mem::size_of::<ProcessEntry>(), 520);
         assert_eq!(core::mem::size_of::<threads::RegisteredThread>(), 24);
     }
 

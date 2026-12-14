@@ -201,16 +201,16 @@ service executes as built, since procmgr verified it.
   (`FALLTHROUGH_TIMEOUT_MS`, `FS_UNMOUNT_TIMEOUT_MS` in `services/vfsd/src/main.rs`), and its
   `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`FALLTHROUGH_TIMEOUT_MS`,
   `services/vfsd/src/sessions/drivers.rs`); procmgr's calls on a caller-supplied file capability
-  (`FILE_CAP_CALL_TIMEOUT_MS` in `services/procmgr/src/image.rs`), each app read's calls on the
-  app's directory within one deadline for the request (`APP_REQUEST_DEADLINE_MS` in
-  `services/procmgr/process-table/src/app_read.rs`), and its calls on a snapshot's account
-  (`ACCOUNT_CALL_TIMEOUT_MS` in `services/procmgr/src/snapshot.rs`); svcmgr's emergency writes to
-  the serial driver (`services/svcmgr/src/emergency.rs`); and every log call (`LOG_CALL_TIMEOUT_MS`
-  in `shared/log/src/lib.rs`). (3) Each per-client resource is bounded: a process's registered
-  threads in procmgr (`REGISTERED_THREADS_MAX`, refused in
-  `services/procmgr/process-table/src/threads.rs`), its app reads in flight, one per sender and
-  three in all, so they never hold every request worker (`WAITS_MAX` in
-  `services/procmgr/process-table/src/client_waits.rs`), a device's DMA mappings in devmgr
+  (`FILE_CAP_CALL_TIMEOUT_MS` in `services/procmgr/src/image.rs`), each app request's calls on the
+  app's directories, a read's or a create's, within one deadline for the request
+  (`APP_REQUEST_DEADLINE_MS` in `services/procmgr/process-table/src/app_read.rs`), and its calls on
+  a snapshot's account (`ACCOUNT_CALL_TIMEOUT_MS` in `services/procmgr/src/snapshot.rs`); svcmgr's
+  emergency writes to the serial driver (`services/svcmgr/src/emergency.rs`); and every log call
+  (`LOG_CALL_TIMEOUT_MS` in `shared/log/src/lib.rs`). (3) Each per-client resource is bounded: a
+  process's registered threads in procmgr (`REGISTERED_THREADS_MAX`, refused in
+  `services/procmgr/process-table/src/threads.rs`), its app requests in flight, reads and creates
+  from an app, one per sender and three in all, so they never hold every request worker (`WAITS_MAX`
+  in `services/procmgr/process-table/src/client_waits.rs`), a device's DMA mappings in devmgr
   (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`), the drivers a session
   reaches on endpoints of its own in vfsd (`MAX_SESSION_DRIVERS` in
   `services/vfsd/session/src/drivers.rs`), and the per-session endpoints a filesystem driver serves
@@ -249,21 +249,22 @@ service executes as built, since procmgr verified it.
   requests, a client's decode of logd's query replies, the snapshot object's header, entries, thread
   records and checkpoint section, svcmgr's name and stop-source codecs, memmgr's capture descriptors
   and destination, a request's name block (`name_block`), procmgr's create name, its `READ_VERIFIED`
-  request and reply (`procmgr_labels::ReadVerifiedRequest::decode`, `ReadVerifiedReply::decode`) and
-  its `READ_APP_FILE` request (`ReadAppFileRequest::decode`), logd's sink control and flush requests
-  and a client's decode of their replies, memmgr's grant reply and label classes, a stream label,
-  vfsd's boot device record, a stop source's candidates, procmgr's process and child list entries, a
-  PCI function word, a `MINT_CLASS_SEND` request's class name, an input event word, the reason a
-  `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's three tables, procmgr's
-  app table and a filesystem driver's `ENDPOINT_TABLE` (`shared/ipc/src/gate.rs`), a filesystem
-  driver's decode of `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT`
-  (`fs_labels::decode_endpoint`) and vfsd's of their reply (`fs_labels::endpoint_reply`), and the
-  decoders inside the syscall wrappers: a creator's bootstrap round, its positional slots, its named
-  entries and a child's request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's
-  ready, class and DMA calls (`shared/ipc/src/devmgr_client.rs`,
-  `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's `MAKE_RESIDENT` and `MAKE_PRIVATE` replies
-  (`shared/ipc/src/procmgr_debug_client.rs`); CI's gating `fuzz` job runs it as it runs
-  `hwrng-protocol`.
+  request and reply (`procmgr_labels::ReadVerifiedRequest::decode`, `ReadVerifiedReply::decode`),
+  its `READ_APP_FILE` request (`ReadAppFileRequest::decode`), its `CREATE_FROM_APP` request's app
+  block (`AppTarget::decode`) and a creator's decode of its `QUERY_IDENTITY` answer
+  (`IdentityAnswer::decode`), logd's sink control and flush requests and a client's decode of their
+  replies, memmgr's grant reply and label classes, a stream label, vfsd's boot device record, a stop
+  source's candidates, procmgr's process and child list entries, a PCI function word, a
+  `MINT_CLASS_SEND` request's class name, an input event word, the reason a `QUERY_PROCESS` answer
+  gives, the request gate's decision on sessiond's three tables, procmgr's app table and a
+  filesystem driver's `ENDPOINT_TABLE` (`shared/ipc/src/gate.rs`), a filesystem driver's decode of
+  `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's
+  of their reply (`fs_labels::endpoint_reply`), and the decoders inside the syscall wrappers: a
+  creator's bootstrap round, its positional slots, its named entries and a child's request
+  (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
+  (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's
+  `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); CI's gating
+  `fuzz` job runs it as it runs `hwrng-protocol`.
 - The `proofs` modules of `shared/ipc` prove the same decoders: a record and a history reply by
   their steps (each field at any offset of a payload past its longest key, and its length prefixes
   and each entry at any offset of any payload or reply) and whole to a short bound, each request,
@@ -721,26 +722,26 @@ Discipline). A signing key may sign only what every link of its chain allows, a 
 three keys, a root, at most one intermediate and the signing key, each certificate's identifier
 prefix under its issuer's and a certificate with a prefix holding the app role alone, and a
 revoked key id at any link refuses the record ([signing.md](signing.md) § Certificate Format,
-Chains). The machine's security floor is kept in
-firmware storage and raised, a bound on the running system only where the firmware confines that
-storage from it ([signing.md](signing.md) § Trust Store, The effective lock), and the enrolled
-trust store changes only by a request signed in the enrolment role or confirmed at the console
-([signing.md](signing.md) § Rollback Floor, § Trust Store). The boot runs under the stricter of the
-lock in the enrolled store and the built-in store's, read once the floor check has passed and before
-any trust request, and the variable's lock loosens only under the store's `lock_root` for one
-`machine_id` and `generation`; the enrolled store holds root pins, each key in a key file on the ESP
-used only when its SHA-512 equals the pin, so a deleted key file denies its root and blocks no
-signed revocation ([signing.md](signing.md) § Trust Store). The code is `shared/objsig` (the formats
-and the verifier), `shared/crypto` (the primitives), `core/boot/src/main.rs`,
-`core/boot/src/rollback.rs`, `core/boot/src/enrolment.rs`, `core/boot/src/secure_boot.rs` and
-`services/procmgr/src/image.rs`.
+Chains). An identifier prefix on an app-only certificate keeps the key to its party's identifiers in
+the seals it signs: `shared/objsig` passes over a record whose chain's prefixes exclude the seal's
+identifier or a group (`objsig::app::verify_seal`), and procmgr verifies seals so at a reader's
+request and at a create from an app ([signing.md](signing.md) § Seals and Sets). The machine's
+security floor is kept in firmware storage and raised, a bound on the running system only where the
+firmware confines that storage from it ([signing.md](signing.md) § Trust Store, The effective lock),
+and the enrolled trust store changes only by a request signed in the enrolment role or confirmed at
+the console ([signing.md](signing.md) § Rollback Floor, § Trust Store). The boot runs under the
+stricter of the lock in the enrolled store and the built-in store's, read once the floor check has
+passed and before any trust request, and the variable's lock loosens only under the store's
+`lock_root` for one `machine_id` and `generation`; the enrolled store holds root pins, each key in a
+key file on the ESP used only when its SHA-512 equals the pin, so a deleted key file denies its root
+and blocks no signed revocation ([signing.md](signing.md) § Trust Store). The code is
+`shared/objsig` (the formats and the verifier), `shared/crypto` (the primitives),
+`core/boot/src/main.rs`, `core/boot/src/rollback.rs`, `core/boot/src/enrolment.rs`,
+`core/boot/src/secure_boot.rs`, `services/procmgr/src/image.rs`, `services/procmgr/src/app_read.rs`
+and `services/procmgr/src/app_create.rs`.
 
 Planned mitigations, each design intent in [signing.md](signing.md) until its Issue builds it:
 
-- An identifier prefix on an app-only certificate, which keeps the key to its party's identifiers in
-  the seal it signs: `shared/objsig` passes over a record whose chain's prefixes exclude the seal's
-  identifier or a group (`objsig::app::verify_seal`), and procmgr verifies seals so at create
-  (`services/procmgr`; [#2131](https://github.com/kottlerg/seraph/issues/2131)).
 - Tree sets: a machine or an owner root counts for the app role alone, and only in the process trees
   given it, through an anchor set procmgr builds once per tree from a statement it verified
   (`services/procmgr`; [#2147](https://github.com/kottlerg/seraph/issues/2147),
@@ -835,12 +836,14 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
 ## Sessions and Apps
 
 Implementation status: design intent; not yet implemented, and provisional until v0.13.0
-([#686](https://github.com/kottlerg/seraph/issues/686)). No session runs from a profile and no
-program is an app: today's session is the operator session, whose leader receives sessiond's recipe
-namespace ([session-supervision.md](session-supervision.md) § Today), and sessiond's handlers are
-§ IPC Handlers'. Each mitigation below is planned, under the Issue that builds it.
-[application-model.md](application-model.md), [session-supervision.md](session-supervision.md) and
-[namespace-model.md](namespace-model.md) § Views are authoritative for the mechanisms it names.
+([#686](https://github.com/kottlerg/seraph/issues/686)), apart from procmgr's creation of a process
+from an app's entry and the identity it records. No session runs from a profile and no program of
+the image is an app: today's session is the operator session, whose leader receives sessiond's
+recipe namespace ([session-supervision.md](session-supervision.md) § Today), and sessiond's handlers
+are § IPC Handlers'. Each mitigation below is planned, under the Issue that builds it, but for the
+part of the first that procmgr builds. [application-model.md](application-model.md),
+[session-supervision.md](session-supervision.md) and [namespace-model.md](namespace-model.md) §
+Views are authoritative for the mechanisms it names.
 
 **Attacker.** An app a session runs, whose seal verifies under a root the session's `trust` admits,
 acting against the person, the owner or another app: it asks for more than it needs, launches other
@@ -861,11 +864,12 @@ servers of a session's endpoints execute as built.
 
 - Identity from trust material: procmgr creates a process from an app's entry only when the seal
   verifies in the app role against the root the creator expects and the identifier and seal hash
-  equal the ones the creator took from the session's set, and records the identity, the entry and
-  the seal hash; the view service composes no launch view for a process whose record differs from
-  the session's set row (`services/procmgr`;
-  [#2131](https://github.com/kottlerg/seraph/issues/2131),
-  [#2144](https://github.com/kottlerg/seraph/issues/2144)).
+  equal the ones the creator passes, and records the identity, the entry and the seal hash, as built
+  (`services/procmgr/src/app_create.rs`;
+  [services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 39);
+  planned, the creator takes them from the session's set, and the view service composes no launch
+  view for a process whose record differs from the session's set row
+  ([#2144](https://github.com/kottlerg/seraph/issues/2144)).
 - A parent never holds what its child was granted: a launcher's handle carries no
   `CONFIGURE_NAMESPACE`, `CHECKPOINT` or `DEBUG`; the view service installs the child's view through
   a view installer scoped to the session's process tree, and procmgr starts the child only after the
@@ -934,6 +938,14 @@ servers of a session's endpoints execute as built.
 
 **Gaps.**
 
+- Until the launcher handle ([#2132](https://github.com/kottlerg/seraph/issues/2132)),
+  `CREATE_FROM_APP` answers its creator as `CREATE_FROM_FILE` does, with the process handle and the
+  child's `Thread` cap, through which the creator can rewrite the child's code and registers before
+  or after its start. procmgr's record then names the app it verified and loaded, not the code that
+  runs: a creator whose policy holds the app role can run its own code under the identity of any
+  app it can create from, and through that child start the app's hidden entries and the programs of
+  its seal and read its files. The recorded identity, the hidden-entry rule and the own-program rule
+  hold today only against a creator that leaves its child's code as procmgr loaded it.
 - Whether `namespace` and `namespace:read` may reach other apps' settings, which hold their tokens
   and configuration, and the account's linger delegation `/unattended`, through which a broadly
   granted tool could plant input for code that runs while no one is logged in, is undecided; a

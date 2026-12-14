@@ -172,7 +172,8 @@ services/svctest/
         │                      #   function; a text write refused until MAKE_PRIVATE, then
         │                      #   patching one child alone; MAKE_PRIVATE refusals
         ├── image_sharing.rs   # procmgr image sharing: a text write refused on a shared
-        │                      #   image and made on a private and a pinned one, untouched
+        │                      #   image and made on a private and a pinned one and on a
+        │                      #   private app instance (app_create.rs), untouched
         │                      #   text read through MAKE_RESIDENT, a breakpoint on it after
         │                      #   MAKE_PRIVATE, the free RAM a shared instance saves
         ├── snapshot.rs        # procmgr SNAPSHOT of a live child: one point in time against a
@@ -242,6 +243,10 @@ services/svctest/
         │                      #   returned as stored, an unlisted name refused, each refusal
         │                      #   fixture refused as its defect says, and more seals than
         │                      #   the seal cache holds each read twice
+        ├── app_create.rs      # procmgr's create from an app's entry and the identity it
+        │                      #   records: identity, interpreted, own-program and hidden
+        │                      #   entries, each refusal fixture answered as its defect says,
+        │                      #   more seals than the seal cache holds each created twice
         ├── verified_read.rs   # procmgr's verified read of a data file: the body returned and
         │                      #   charged while held, the build's root pin reported; another
         │                      #   name, another role, a flipped byte, no signature, past the
@@ -1064,6 +1069,26 @@ partition on the disk at the second disk's slot for `/data/owners`), the data ro
 path resolves on the boot disk, which carries none: the unmount phases make neither the refused
 mounts nor the mount over `/system/config/svcmgr/tests`, the `vfsd_namespace_stray_caps` phase is
 skipped, and the mounted-partition phase expects `NO_MOUNT` where it otherwise expects `TABLE_FULL`.
+The procmgr app phases, `procmgr_app_read` (`READ_APP_FILE`) and `procmgr_app_create`
+(`CREATE_FROM_APP` and `QUERY_IDENTITY`), take the apps of the fixtures test set from
+`/system/tests/apps` (`svctest_fixtures::apps`; [xtask/README.md](../../xtask/README.md) § Apps
+and sets), each named by its row in the set, whose program is `program-modes` in its `app` mode
+([services/fixtures/program-modes/README.md](../fixtures/program-modes/README.md) § app): the
+identity, interpreter, script, hidden, second and prefixed apps, and the refusal fixtures
+(`svctest_fixtures::apps::APP_FIXTURES`). Each phase creates or reads every refusal fixture and
+checks procmgr's answer: `test.seraph.refuse.below-floor`, a seal below the system floor, loads and
+reports its identity; `test.seraph.refuse.changed`, `.missing` and `.length`, a changed, missing
+or longer file, and `test.seraph.refuse.sub-listing`, a sub-listing that differs from its
+reference, are refused `FILE_MISMATCH`; `test.seraph.refuse.wrong-seal-hash` `SEAL_MISMATCH`;
+`test.seraph.refuse.wrong-pin`, `.wrong-identifier` and `.line-role`, a seal under another root,
+of another identifier or with a line of another role, and `test.seraph.outside`,
+`test.seraph.prefixed.group` and `test.seraph.elsewhere.key`, an identifier, a group or a signing
+key's prefix outside the prefix of the intermediate that signed the seal, `SIGNATURE_REFUSED`; and
+`test.seraph.refuse.interp-unnamed` and `.interp-unmarked`, an interpreter triple the set does not
+name and one naming an entry its seal does not mark `interpreter`, are refused
+`INTERPRETER_REFUSED` at the create, which reads the interpreter, and read back by
+`READ_APP_FILE`, which does not. A build identity without the fixture chain's keys packs none of
+the apps that chain signs, and the phases log each one skipped by name.
 The sysroot placement of all of these is listed in [docs/testing.md § Sysroot
 layout](../../docs/testing.md#sysroot-layout).
 

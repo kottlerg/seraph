@@ -1,7 +1,8 @@
 # program-modes
 
 svctest's shared program-role fixture: the processes svctest's phases, and ubench's `fault_rate`,
-spawn in the program role whose checks need no image of their own. One binary serves every mode,
+spawn in the program role whose checks need no image of their own, and the program of the test
+sets' apps, which runs under an app's identity (§ app). One binary serves every mode,
 chosen by the first argument, with the mode's own arguments after it. It installs at
 `/system/tests/fixtures/programs/program-modes`, whose `programs` path component gives it the
 program signing role ([docs/signing.md](../../../docs/signing.md)); see
@@ -12,6 +13,7 @@ first argument.
 
 | Mode | Argv | svctest phase |
 |---|---|---|
+| [`app`](#app) | `program-modes app <operation> ...` | `procmgr_app_create`, `procmgr_image_sharing` |
 | [`capexhaust`](#capexhaust) | `program-modes capexhaust` | `recv_wedge`, `console_whole_lines` |
 | [`deadline`](#deadline) | `program-modes deadline`; `program-modes deadline idle` for its idle child | `deadline` |
 | [`demandpaged`](#demandpaged) | `program-modes demandpaged [oor\|ptdrain\|teardown\|seqfill up\|seqfill down\|sparse\|streams]` | `demand_paging`, `demand_paging_segfault`, `demand_paging_pinned`, `demand_paging_pt_drain`, `demand_paging_teardown`, `demand_window_ascending`, `demand_window_descending`, `demand_window_sparse`, `demand_window_streams` |
@@ -27,6 +29,64 @@ first argument.
 Unknown mode: with no first argument or one that names no mode above, it prints
 `program-modes: no mode <argument>` on stderr, the argument in Rust's debug form (`Some("x")`, or
 `None` when there is none), and exits with code 2 (`src/main.rs`).
+
+---
+
+## app
+
+The program of the test sets' apps (services/svctest/fixtures, `svctest_fixtures::apps`): xtask
+packs this binary as each test app's program, so a child svctest creates from an app's entry through
+procmgr's `CREATE_FROM_APP` runs it, with the app role alone as its signature policy
+([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 39:
+`CREATE_FROM_APP`). It checks what procmgr recorded of it and creates from apps itself, as a
+process of an app. Source: `src/app.rs`.
+
+---
+
+### Operations
+
+The second argument names the operation:
+
+| Argv after `program-modes app` | What it does |
+|---|---|
+| `identity <identifier> <entry> [own \| <interpreter> <interpreter entry>]` | Asks procmgr for its own identity on its own procmgr cap (`QUERY_IDENTITY`, § Label 40) and checks the record names the app and entry given; with `own`, that it is flagged as a program of its creator's app; with an interpreter, that the entry is flagged interpreted and the interpreter's record names the interpreter and its entry; without one, that it has no interpreter's record |
+| `create <directory> <pin> <seal hash> <identifier> <entry> <code> [argv]` | Looks up the app's store directory, creates the entry of the app the pin and seal hash (128 hex digits each) and the identifier name, and checks procmgr answers `code`; on `0` (`SUCCESS`) it gives the child its own root, starts it with `argv` after its `program-modes`, waits up to 60 s for its exit, destroys it, and checks it exited 0 |
+| `own <directory> <path> <code> [argv]` | The same for the program at `path` of its own app (`CREATE_APP_OWN_PROGRAM`), `directory` being its app's store directory |
+| `park` | Sleeps until destroyed, in one blocking call, so a debugger finds its thread in a syscall on a page of its text |
+
+Every cap a create sends is deleted after it, whatever the outcome.
+
+| Exit | When |
+|---|---|
+| `0` | Every check held |
+| `3` | The arguments name no operation or do not parse |
+| `4` | The recorded identity is not the one the arguments name |
+| `5` | procmgr answered a create other than the code given, or a created child came with other than two caps |
+| `6` | The created child exited with a nonzero reason or did not exit within 60 s |
+| `7` | A call to procmgr or a lookup failed, or procmgr refused `QUERY_IDENTITY`, `CONFIGURE_NAMESPACE`, `START_PROCESS`, `QUERY_PROCESS` or `DESTROY_PROCESS` |
+
+Each exit other than `0` follows a line on stderr that starts `program-modes app:`.
+
+---
+
+### Driven By
+
+svctest's `procmgr_app_create` phase (`services/svctest/src/phases/app_create.rs`) creates the test
+apps' entries and has their children run `identity`, `create` and `own`: a hidden entry created by
+a child of its own app and refused to a child of another, a program of a child's own app started
+and a path its seal does not list or lists as data refused. The `procmgr_image_sharing` phase
+creates two `park` children of one entry, one with `CREATE_PRIVATE_IMAGE`, and writes their text
+([services/svctest/README.md](../../svctest/README.md) § Fixtures).
+
+---
+
+### Relevant Design Documents
+
+| Document | Content |
+|---|---|
+| [docs/application-model.md](../../../docs/application-model.md) | Apps, entries and the identity procmgr records |
+| [services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) | `CREATE_FROM_APP` and `QUERY_IDENTITY` |
+| [services/svctest/README.md](../../svctest/README.md) | The phases that create the apps |
 
 ---
 

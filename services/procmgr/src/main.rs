@@ -22,6 +22,7 @@
     reason = "targets 64-bit only; u64/usize conversions lossless"
 )]
 
+mod app_create;
 mod app_read;
 mod arch;
 mod crash;
@@ -831,6 +832,17 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
         procmgr_labels::READ_APP_FILE =>
         {
             app_read::handle_read_app_file(&req, ipc_buf, ctx, reply);
+        }
+
+        procmgr_labels::CREATE_FROM_APP =>
+        {
+            app_create::handle_create_from_app(&req, ipc_buf, ctx, reply);
+        }
+
+        procmgr_labels::QUERY_IDENTITY =>
+        {
+            // Answered from the table under its lock; no syscall.
+            app_create::handle_query_identity(&req, &ctx.tables.lock().table, reply);
         }
 
         procmgr_labels::SNAPSHOT =>
@@ -2133,7 +2145,12 @@ fn check_create_request<'a>(
     table: &process::ProcessTable,
 ) -> Option<CheckedCreate<'a>>
 {
-    let sched = resolve_create_sched(req, table)?;
+    let sched = resolve_create_sched(
+        req,
+        table,
+        procmgr_labels::CREATE_RESERVED_MASK,
+        procmgr_labels::CREATE_FIRST_WORD,
+    )?;
     let Some(name) = process_table::sign_policy::requested_name(req)
     else
     {
@@ -2185,7 +2202,9 @@ fn check_create_request<'a>(
 /// the creator's node and class; the child's signature policy starts as the
 /// creator's (`process_table::Creator::sign_roles`). `None` means the request
 /// must be rejected with
-/// `INVALID_ARGUMENT`: still-reserved label bits are set, the badge names no
+/// `INVALID_ARGUMENT`: a label bit of `refused` is set (the label's
+/// still-reserved bits, and for `CREATE_FROM_APP` the create flags an app may
+/// not take), the badge names no
 /// creator (`process_table::ProcessTable::creator_of`), the requested band
 /// exceeds the creator's, the requested priority falls outside the resolved
 /// band, `CREATE_MEMORY_MAX` comes without its word, `CREATE_PHYS_ACCESS`
@@ -2201,13 +2220,19 @@ fn check_create_request<'a>(
 /// band and under whose node the child's sits. Any other badge (a reaped process's own cap or
 /// handle, a verb-badged cap, a release token) is refused: its child would
 /// escape every memory max.
+///
+/// The memory max, when `CREATE_MEMORY_MAX` is set, is read after the
+/// argv/env header from `first_word`, the first word of the label's optional
+/// fields (`process_table::decode_memory_max`).
 fn resolve_create_sched(
     req: &IpcMessage,
     table: &process::ProcessTable,
+    refused: u64,
+    first_word: usize,
 ) -> Option<process::ChildSched>
 {
     let label = req.label;
-    if label & procmgr_labels::CREATE_RESERVED_MASK != 0
+    if label & refused != 0
     {
         return None;
     }
@@ -2227,7 +2252,7 @@ fn resolve_create_sched(
         creator.band_max,
         ipc::sched_policy::DEFAULT_SPAWN_PRIORITY,
     )?;
-    let budget = process_table::decode_memory_max(req, procmgr_labels::CREATE_FIRST_WORD)
+    let budget = process_table::decode_memory_max(req, first_word)
         .and_then(|max| process_table::child_budget(label, max, &creator));
     let budget = match budget
     {
@@ -2518,10 +2543,12 @@ fn handle_create(
 
     let request = CreateRequest {
         label,
-        source,
-        source_cap: process::CapGuard::new(caps.source),
-        len: req.word(0),
-        name: checked.name,
+        object: Object::Signed {
+            source,
+            cap: process::CapGuard::new(caps.source),
+            len: req.word(0),
+            name: checked.name,
+        },
         creator_ep: caps.creator,
         argv_env: checked.argv_env,
         argv_env_cap: caps.argv_env,
@@ -2529,20 +2556,33 @@ fn handle_create(
         relay: caps.relay,
     };
     let result = create_child(ctx, request, &mut checked.sched, ipc_buf);
+    answer_create(label, result, &caps, checked.sched, ipc_buf, ctx, reply);
+}
 
-    // The child holds its own copies of the creator endpoint and of the argv
-    // and env, or no child exists, so procmgr's slots are released on both
-    // arms before the reply. The charge node's handle went to memmgr with the
-    // registration, or is released here when the create failed before it
-    // (deleting a moved slot is harmless).
+/// Answer a create whose child [`create_child`] made or refused, `caps`
+/// being its request's: the child holds its own copies of the creator
+/// endpoint and of the argv and env, or no child exists, so procmgr's slots
+/// are released on both arms before the reply. The charge node's handle went
+/// to memmgr with the registration, or is released here when the create
+/// failed before it (deleting a moved slot is harmless). A made child is
+/// replied ([`arm_and_reply_create`]) and logged ([`log_spawn`]).
+fn answer_create(
+    label: u64,
+    result: Result<process::CreateResult, u64>,
+    caps: &process_table::CreateCaps<'_>,
+    sched: process::ChildSched,
+    ipc_buf: *mut u64,
+    ctx: &ProcmgrCtx,
+    reply: &mut Reply,
+)
+{
     release_caps(&[caps.creator, caps.argv_env, caps.charge]);
-
     match result
     {
         Ok(result) =>
         {
             arm_and_reply_create(label, &result, ipc_buf, ctx, reply);
-            log_spawn(&result, checked.sched);
+            log_spawn(&result, sched);
         }
         Err(code) =>
         {
@@ -3076,18 +3116,32 @@ fn derive_registered(
     Ok(out)
 }
 
+/// The object a create loads its child from.
+enum Object<'a>
+{
+    /// A signed object (`CREATE_PROCESS`, `CREATE_FROM_FILE`), verified
+    /// under the name the request gives.
+    Signed
+    {
+        source: ObjectSource,
+        /// The source cap, deleted when the guard drops, after the object is
+        /// read or on any earlier failure.
+        cap: process::CapGuard,
+        /// The object's length in bytes, data word 0.
+        len: u64,
+        /// The name the object must be signed under.
+        name: &'a [u8],
+    },
+    /// An app's executable (`CREATE_FROM_APP`), found and checked through
+    /// its verified seal ([`app_create::load`]).
+    App(app_create::AppObject<'a>),
+}
+
 /// What [`create_child`] takes from a checked create request.
 struct CreateRequest<'a>
 {
     label: u64,
-    source: ObjectSource,
-    /// The source cap, deleted when the guard drops, after the object is
-    /// read or on any earlier failure.
-    source_cap: process::CapGuard,
-    /// The object's length in bytes, data word 0.
-    len: u64,
-    /// The name the object must be signed under.
-    name: &'a [u8],
+    object: Object<'a>,
     creator_ep: u64,
     argv_env: Option<process::ArgvEnvRequest>,
     argv_env_cap: u64,
@@ -3157,6 +3211,13 @@ fn read_object(
 /// before the registration settles. Single exit: any failure, a refused
 /// signature among them, creates nothing and releases what it took.
 ///
+/// A create from an app (`Object::App`) reads its executable instead through
+/// the app's verified seal, on the same account ([`app_create::load`]), takes
+/// the app role alone as its policy
+/// (`process_table::sign_policy::app_child_roles`), and records the app's
+/// identity on the child's entry once the child exists
+/// (`process_table::ProcessTable::record_app`).
+///
 /// A restore (`procmgr_labels::CREATE_RESTORE`) first opens the checkpoint
 /// whose object handle the request carries ([`restore::Source::open`]),
 /// takes the child's argv and env from it, loads the verified body at the
@@ -3172,7 +3233,8 @@ fn read_object(
 /// deep), `OUT_OF_MEMORY` when memmgr does not register the child
 /// otherwise; the argv/env
 /// copy's code ([`process::ArgvEnvCopyError::code`]); the read's code;
-/// `SIGNATURE_REFUSED` when the object does not verify; `INVALID_ELF` or
+/// `SIGNATURE_REFUSED` when the object does not verify; an app's codes
+/// ([`app_create::load`]); `INVALID_ELF` or
 /// `RELEASE_NOT_SERVED` when the body is refused by its check; the load's
 /// code;
 /// for a restore, the checkpoint's codes (`INVALID_ARGUMENT` for a handle
@@ -3221,78 +3283,49 @@ fn create_child(
         Err(e) => return Err(refuse_argv_env(source, mms, e)),
     };
 
-    // Declared after `mms`, so on every exit the buffer drops first: its
-    // frames are unmapped, their caps deleted and their runs released before
-    // the registration's `PROCESS_DIED` or the child's entry takes over.
     let account = image::Account {
         memmgr: mms.cap(),
         reserve: sched.budget.reserve,
     };
-    let buffer = read_object(
+    let loader = Loader {
         ctx,
-        request.source,
-        request.source_cap,
-        request.len,
-        account,
-        ipc_buf,
-    )?;
-    // An image is verified in the creator's roles less the app role, in
-    // which a seal is signed.
-    let image_roles = process_table::sign_policy::image_roles(sched.sign_roles);
-    let verified = image::verify(ctx, buffer.bytes(), request.name, image_roles)
-        .map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?;
-    sched.sign_roles =
-        process_table::sign_policy::child_roles(sched.sign_roles, verified.attrs.roles);
-    // Every create loads only a body the image serves.
-    let body = process::ServedBody::check(verified.body, request.name)?;
-
-    let universals = process::UniversalCaps {
-        procmgr_endpoint: ctx.self_endpoint,
-        log_send_source: ctx.log_ep,
-        memmgr_endpoint: mms.cap(),
-        memmgr_badge: mms.badge(),
-        memmgr_max: mms.max(),
-        registry_send_source: ctx.registry_ep,
-        sched_baseline: ctx.sched_baseline,
-        paging: process::Paging::of_label(request.label),
-        self_memmgr_ep: ctx.memmgr_ep,
-    };
-    // The binary is named by its signed body, which the child's entry keeps; a
-    // creator's private image shares nothing (services/procmgr/README.md
-    // § Image Sharing).
-    let image_key = process_table::image_share::ImageKey {
-        hash: verified.attrs.body_hash,
-        len: verified.attrs.body_len,
-    };
-    // A checkpoint of a private image restores private.
-    let sharing = if source.as_ref().is_some_and(restore::Source::private_image)
-    {
-        process::Sharing::Private
-    }
-    else
-    {
-        process::Sharing::of_label(request.label)
-    };
-    let mut result = process::create_process_from_bytes(
-        body,
-        ctx.self_aspace,
-        &ctx.tables,
-        ctx.self_endpoint,
-        request.creator_ep,
-        &universals,
+        universals: process::UniversalCaps {
+            procmgr_endpoint: ctx.self_endpoint,
+            log_send_source: ctx.log_ep,
+            memmgr_endpoint: mms.cap(),
+            memmgr_badge: mms.badge(),
+            memmgr_max: mms.max(),
+            registry_send_source: ctx.registry_ep,
+            sched_baseline: ctx.sched_baseline,
+            paging: process::Paging::of_label(request.label),
+            self_memmgr_ep: ctx.memmgr_ep,
+        },
+        creator_ep: request.creator_ep,
+        relay: request.relay,
         argv_env,
-        &ctx.deaths,
-        request.relay,
-        *sched,
-        &image_key,
-        sharing,
-        source.as_ref(),
+        // A checkpoint of a private image restores private.
+        sharing: if source.as_ref().is_some_and(restore::Source::private_image)
+        {
+            process::Sharing::Private
+        }
+        else
+        {
+            process::Sharing::of_label(request.label)
+        },
+        source: source.as_ref(),
         ipc_buf,
-    );
-    // The segments are copied into the child's own frames or the image
-    // object's; the buffer's frames, and a restore's window, go back to
-    // memmgr before the registration settles.
-    drop(buffer);
+    };
+    // Each arm's buffer goes back to memmgr before the registration settles.
+    let mut result = match request.object
+    {
+        Object::Signed {
+            source: kind,
+            cap,
+            len,
+            name,
+        } => create_signed(kind, cap, len, name, account, sched, loader),
+        Object::App(app) => create_app(app, account, sched, loader),
+    };
     let regions = source.map(restore::Source::into_regions);
     mms.settle(&mut result);
     if let (Ok(created), Some(regions)) = (&result, &regions)
@@ -3302,6 +3335,120 @@ fn create_child(
         return Err(code);
     }
     result
+}
+
+/// What every create loads its checked body with
+/// (`process::create_process_from_bytes`), the same for each object.
+struct Loader<'r>
+{
+    ctx: &'r ProcmgrCtx,
+    universals: process::UniversalCaps,
+    creator_ep: u64,
+    relay: u64,
+    argv_env: process::ChildArgvEnv,
+    sharing: process::Sharing,
+    source: Option<&'r restore::Source>,
+    ipc_buf: *mut u64,
+}
+
+impl Loader<'_>
+{
+    /// Load `body`, the binary `image_key` names, as the child placed by
+    /// `sched`. The binary is named by its body, which the child's entry
+    /// keeps; a creator's private image shares nothing
+    /// (services/procmgr/README.md § Image Sharing).
+    fn load(
+        self,
+        body: process::ServedBody<'_>,
+        image_key: &process_table::image_share::ImageKey,
+        sched: process::ChildSched,
+    ) -> Result<process::CreateResult, u64>
+    {
+        process::create_process_from_bytes(
+            body,
+            self.ctx.self_aspace,
+            &self.ctx.tables,
+            self.ctx.self_endpoint,
+            self.creator_ep,
+            &self.universals,
+            self.argv_env,
+            &self.ctx.deaths,
+            self.relay,
+            sched,
+            image_key,
+            self.sharing,
+            self.source,
+            self.ipc_buf,
+        )
+    }
+}
+
+/// Create the child of a signed object: read it, `len` bytes from `cap`,
+/// once into a buffer on the child's `account` ([`read_object`]), verify the
+/// copy under `name` in the creator's roles less the app role, in which a
+/// seal is signed ([`image::verify`]), narrow `sched`'s policy by the verified
+/// role set, check that the image serves the body's release, and load it.
+/// The buffer goes back to memmgr on return.
+///
+/// # Errors
+/// The read's code; `SIGNATURE_REFUSED` when the object does not verify;
+/// `INVALID_ELF` or `RELEASE_NOT_SERVED` when the body is refused by its
+/// check; the load's code.
+fn create_signed(
+    kind: ObjectSource,
+    cap: process::CapGuard,
+    len: u64,
+    name: &[u8],
+    account: image::Account,
+    sched: &mut process::ChildSched,
+    loader: Loader<'_>,
+) -> Result<process::CreateResult, u64>
+{
+    let buffer = read_object(loader.ctx, kind, cap, len, account, loader.ipc_buf)?;
+    let image_roles = process_table::sign_policy::image_roles(sched.sign_roles);
+    let verified = image::verify(loader.ctx, buffer.bytes(), name, image_roles)
+        .map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?;
+    sched.sign_roles =
+        process_table::sign_policy::child_roles(sched.sign_roles, verified.attrs.roles);
+    // Every create loads only a body the image serves.
+    let body = process::ServedBody::check(verified.body, name)?;
+    let image_key = process_table::image_share::ImageKey {
+        hash: verified.attrs.body_hash,
+        len: verified.attrs.body_len,
+    };
+    loader.load(body, &image_key, *sched)
+}
+
+/// Create the child of an app: read its executable through the app's
+/// verified seal on the child's `account` ([`app_create::load`]), which
+/// carries no signature of its own, give the child the app role alone as its
+/// policy (`process_table::sign_policy::app_child_roles`), check that the
+/// image serves the body's release, load it, and record the app's identity
+/// on its entry (`process_table::ProcessTable::record_app`). The buffer goes
+/// back to memmgr on return.
+///
+/// # Errors
+/// [`app_create::load`]'s codes; `INVALID_ELF` or `RELEASE_NOT_SERVED` when
+/// the body is refused by its check; the load's code.
+fn create_app(
+    app: app_create::AppObject<'_>,
+    account: image::Account,
+    sched: &mut process::ChildSched,
+    loader: Loader<'_>,
+) -> Result<process::CreateResult, u64>
+{
+    let (ctx, ipc_buf) = (loader.ctx, loader.ipc_buf);
+    let app = app_create::load(ctx, app, account, ipc_buf)?;
+    sched.sign_roles = process_table::sign_policy::app_child_roles(sched.sign_roles);
+    let body = process::ServedBody::check(app.buffer.bytes(), &app.exec)?;
+    let created = loader.load(body, &app.key, *sched)?;
+    // The child is suspended and its handle is only in the reply the create
+    // has not made, so no request reads its identity before it is recorded.
+    ctx.tables
+        .lock()
+        .table
+        .record_app(created.badge, app.identity);
+    Ok(created)
 }
 
 /// Settle a create whose argv and env could not be taken (`e`) and return

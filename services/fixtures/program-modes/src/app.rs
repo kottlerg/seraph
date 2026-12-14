@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/fixtures/program-modes/src/app.rs
+
+//! The `app` mode: the program of the test set's launch apps, which svctest's
+//! `procmgr_app_create` and `image_sharing` phases create through procmgr's
+//! `CREATE_FROM_APP` (services/procmgr/docs/ipc-interface.md § Label 39).
+//! Its operation is the second argument:
+//!
+//! - `identity <identifier> <entry> [own | <interpreter> <interpreter entry>]`:
+//!   ask procmgr for this process's own identity (`QUERY_IDENTITY`, § Label 40)
+//!   and check it names the app and entry given, interpreted by the
+//!   interpreter given, or run as a program of its creator's app (`own`).
+//! - `create <directory> <pin> <seal hash> <identifier> <entry> <code> [argv]`:
+//!   create the entry of the app whose store directory is `directory`, the
+//!   pin and seal hash in hex, and check procmgr answers `code`; on `0`
+//!   (`SUCCESS`), run the child with `argv` after its `program-modes`
+//!   and check it exits 0.
+//! - `own <directory> <path> <code> [argv]`: the same for the program at
+//!   `path` of this process's own app (`CREATE_APP_OWN_PROGRAM`).
+//! - `park`: sleep until destroyed, so a debugger reads a page it ran.
+//!
+//! It exits 0 when every check holds and with a code of its own, after a
+//! line on stderr, when one does not.
+
+use ipc::{IpcMessage, procmgr_errors, procmgr_labels, procmgr_process_state};
+use std::os::seraph::process::ArgvEnvCap;
+use std::os::seraph::{current_ipc_buf, namespace_lookup_dir, root_dir_cap, startup_info};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+/// Exit code: the arguments name no operation or do not parse.
+const EXIT_USAGE: u8 = 3;
+
+/// Exit code: the recorded identity is not the one the arguments name.
+const EXIT_IDENTITY: u8 = 4;
+
+/// Exit code: procmgr answered the create other than the arguments expect.
+const EXIT_CREATE: u8 = 5;
+
+/// Exit code: the created child did not exit 0.
+const EXIT_CHILD: u8 = 6;
+
+/// Exit code: a call to procmgr, or a lookup, failed.
+const EXIT_CALL: u8 = 7;
+
+/// The rights asked for on an app's directory: procmgr looks its files up
+/// and reads them.
+const DIRECTORY_RIGHTS: u64 =
+    (namespace_protocol::rights::LOOKUP | namespace_protocol::rights::READ) as u64;
+
+/// How long a created child may run before this process gives up on it.
+const CHILD_EXIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The argument a child's argv starts with, before its mode.
+const ARGV0: &str = "program-modes";
+
+/// Run the operation `std::env::args()` names after the mode.
+pub fn main() -> ExitCode
+{
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let outcome = match args.split_first()
+    {
+        Some((&"identity", rest)) => identity(rest),
+        Some((&"create", rest)) => create(rest),
+        Some((&"own", rest)) => own(rest),
+        Some((&"park", [])) => park(),
+        _ => Err(fail(EXIT_USAGE, &format!("app: no operation {args:?}"))),
+    };
+    outcome.map_or_else(ExitCode::from, |()| ExitCode::SUCCESS)
+}
+
+/// Print `what` on stderr and return `code`.
+fn fail(code: u8, what: &str) -> u8
+{
+    eprintln!("program-modes app: {what}");
+    code
+}
+
+/// Check this process's own identity against `args`.
+fn identity(args: &[&str]) -> Result<(), u8>
+{
+    let (identifier, entry, rest) = match args
+    {
+        [identifier, entry, rest @ ..] => (*identifier, *entry, rest),
+        _ => return Err(fail(EXIT_USAGE, "identity: no identifier and entry")),
+    };
+    let (flags, interpreter) = match rest
+    {
+        [] => (procmgr_labels::IDENTITY_RECORDED, None),
+        ["own"] => (
+            procmgr_labels::IDENTITY_RECORDED | procmgr_labels::IDENTITY_OWN_PROGRAM,
+            None,
+        ),
+        [interpreter, interpreter_entry] => (
+            procmgr_labels::IDENTITY_RECORDED | procmgr_labels::IDENTITY_INTERPRETED,
+            Some((*interpreter, *interpreter_entry)),
+        ),
+        _ => return Err(fail(EXIT_USAGE, "identity: the arguments after the entry")),
+    };
+    let endpoint = startup_info().procmgr_endpoint;
+    expect_record(
+        endpoint,
+        procmgr_labels::IDENTITY_OF_APP,
+        Some((identifier, entry, flags)),
+    )?;
+    expect_record(
+        endpoint,
+        procmgr_labels::IDENTITY_OF_INTERPRETER,
+        interpreter
+            .map(|(identifier, entry)| (identifier, entry, procmgr_labels::IDENTITY_RECORDED)),
+    )
+}
+
+/// Ask procmgr over `endpoint` for the record `selector` names, and check
+/// it is `want` (its identifier, its entry and its flags), or that there is
+/// none when `want` is `None`.
+fn expect_record(endpoint: u64, selector: u64, want: Option<(&str, &str, u64)>) -> Result<(), u8>
+{
+    let query = IpcMessage::builder(procmgr_labels::QUERY_IDENTITY)
+        .word(0, selector)
+        .build();
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    let reply = unsafe { ipc::ipc_call(endpoint, &query, current_ipc_buf()) }
+        .map_err(|e| fail(EXIT_CALL, &format!("QUERY_IDENTITY failed ({e})")))?;
+    if reply.label != procmgr_errors::SUCCESS
+    {
+        return Err(fail(
+            EXIT_CALL,
+            &format!("QUERY_IDENTITY {selector} replied {}", reply.label),
+        ));
+    }
+    let answer = procmgr_labels::IdentityAnswer::decode(&reply);
+    let holds = match (answer, want)
+    {
+        (Some(procmgr_labels::IdentityAnswer::Unrecorded), None) => true,
+        (
+            Some(procmgr_labels::IdentityAnswer::Recorded(record)),
+            Some((identifier, entry, flags)),
+        ) =>
+        {
+            record.identifier == identifier.as_bytes()
+                && record.entry == entry.as_bytes()
+                && record.flags == flags
+        }
+        _ => false,
+    };
+    if holds
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(fail(
+            EXIT_IDENTITY,
+            &format!("QUERY_IDENTITY {selector} answered {answer:?}, not {want:?}"),
+        ))
+    }
+}
+
+/// Create the entry `args` names and check procmgr's answer.
+fn create(operands: &[&str]) -> Result<(), u8>
+{
+    let [
+        directory,
+        pin,
+        seal_hash,
+        identifier,
+        entry,
+        code,
+        argv @ ..,
+    ] = operands
+    else
+    {
+        return Err(fail(EXIT_USAGE, "create: too few arguments"));
+    };
+    let (Some(pin), Some(seal_hash)) = (digest(pin), digest(seal_hash))
+    else
+    {
+        return Err(fail(
+            EXIT_USAGE,
+            "create: a pin or seal hash is not 128 hex digits",
+        ));
+    };
+    let target = procmgr_labels::AppTarget::Entry {
+        pin,
+        seal_hash,
+        identifier: identifier.as_bytes(),
+        entry: entry.as_bytes(),
+    };
+    create_and_run(directory, &target, code, argv)
+}
+
+/// Create the program of this process's own app that `args` names and check
+/// procmgr's answer.
+fn own(operands: &[&str]) -> Result<(), u8>
+{
+    let [directory, path, code, argv @ ..] = operands
+    else
+    {
+        return Err(fail(EXIT_USAGE, "own: too few arguments"));
+    };
+    let target = procmgr_labels::AppTarget::OwnProgram {
+        path: path.as_bytes(),
+    };
+    create_and_run(directory, &target, code, argv)
+}
+
+/// The 64 bytes `hex` spells in 128 hex digits.
+fn digest(hex: &str) -> Option<[u8; 64]>
+{
+    let mut out = [0u8; 64];
+    if hex.len() != out.len().checked_mul(2)?
+    {
+        return None;
+    }
+    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+    for (byte, pair) in out.iter_mut().zip(pairs)
+    {
+        let pair = core::str::from_utf8(pair).ok()?;
+        *byte = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Send `CREATE_FROM_APP` of `target` with the app's directory at
+/// `directory` and `argv` after [`ARGV0`], check procmgr answers `code`,
+/// and on `SUCCESS` run the child to its exit.
+fn create_and_run(
+    directory: &str,
+    target: &procmgr_labels::AppTarget<'_>,
+    code: &str,
+    argv: &[&str],
+) -> Result<(), u8>
+{
+    let want: u64 = code
+        .parse()
+        .map_err(|_| fail(EXIT_USAGE, &format!("the code {code} is not a number")))?;
+    let directory_cap = namespace_lookup_dir(root_dir_cap(), directory, DIRECTORY_RIGHTS)
+        .map_err(|e| fail(EXIT_CALL, &format!("looking up {directory}: {e}")))?;
+    let mut blob = String::from(ARGV0);
+    blob.push('\0');
+    for arg in argv
+    {
+        blob.push_str(arg);
+        blob.push('\0');
+    }
+    let count = u64::try_from(argv.len().saturating_add(1)).unwrap_or(u64::MAX);
+    let argv_env = match ArgvEnvCap::new(blob.as_bytes(), count, b"", 0)
+    {
+        Ok(Some(argv_env)) => argv_env,
+        Ok(None) => return Err(fail(EXIT_CALL, "a nonempty argv built no cap")),
+        Err(e) =>
+        {
+            let _ = syscall::cap_delete(directory_cap);
+            return Err(fail(EXIT_CALL, &format!("building the argv cap: {e:?}")));
+        }
+    };
+    let answer = send_create(directory_cap, &argv_env, target);
+    // The directory cap is gone whatever the outcome: one the call moved has
+    // a stale handle, whose delete fails, and one a failed call left here is
+    // freed (docs/ipc-design.md § Message Format).
+    let _ = syscall::cap_delete(directory_cap);
+    argv_env.settle(answer.as_ref().map_or(0, |(label, _)| *label));
+    let (label, caps) =
+        answer.map_err(|e| fail(EXIT_CALL, &format!("CREATE_FROM_APP failed ({e})")))?;
+    let outcome = if label != want
+    {
+        Err(fail(
+            EXIT_CREATE,
+            &format!("CREATE_FROM_APP of {target:?} replied {label}, not {want}"),
+        ))
+    }
+    else if want != procmgr_errors::SUCCESS
+    {
+        Ok(())
+    }
+    else if let &[handle, _] = caps.as_slice()
+    {
+        run(handle)
+    }
+    else
+    {
+        Err(fail(
+            EXIT_CREATE,
+            &format!("CREATE_FROM_APP replied {} caps", caps.len()),
+        ))
+    };
+    for cap in caps
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    outcome
+}
+
+/// The `CREATE_FROM_APP` call of [`create_and_run`]: procmgr's reply label
+/// and caps, or the call's error. `INVALID_ARGUMENT` with no call for a
+/// target that does not encode.
+fn send_create(
+    directory_cap: u64,
+    argv_env: &ArgvEnvCap,
+    target: &procmgr_labels::AppTarget<'_>,
+) -> Result<(u64, Vec<u64>), i64>
+{
+    let own = if matches!(target, procmgr_labels::AppTarget::OwnProgram { .. })
+    {
+        procmgr_labels::CREATE_APP_OWN_PROGRAM
+    }
+    else
+    {
+        0
+    };
+    let label = procmgr_labels::CREATE_FROM_APP | procmgr_labels::CREATE_ARGV_ENV | own;
+    let builder = IpcMessage::builder(label).words(0, &argv_env.header_words());
+    let Some(builder) = procmgr_labels::with_app_target(builder, label, target)
+    else
+    {
+        return Ok((procmgr_errors::INVALID_ARGUMENT, Vec::new()));
+    };
+    let msg = builder.cap(directory_cap).cap(argv_env.cap()).build();
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    unsafe { ipc::ipc_call(startup_info().procmgr_endpoint, &msg, current_ipc_buf()) }
+        .map(|reply| (reply.label, reply.caps().to_vec()))
+}
+
+/// Call `target` with a message labelled `label` carrying `cap` when
+/// given, and check procmgr replies `SUCCESS`; its first two data words. The
+/// cap is gone afterwards, whatever the outcome.
+fn call(target: u64, label: u64, cap: Option<u64>, what: &str) -> Result<[u64; 2], u8>
+{
+    let builder = IpcMessage::builder(label);
+    let msg = match cap
+    {
+        Some(cap) => builder.cap(cap),
+        None => builder,
+    }
+    .build();
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    let reply = unsafe { ipc::ipc_call(target, &msg, current_ipc_buf()) };
+    if let Some(cap) = cap
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    match reply
+    {
+        Ok(reply) if reply.label == procmgr_errors::SUCCESS => Ok([reply.word(0), reply.word(1)]),
+        Ok(reply) => Err(fail(EXIT_CALL, &format!("{what} replied {}", reply.label))),
+        Err(e) => Err(fail(EXIT_CALL, &format!("{what} failed ({e})"))),
+    }
+}
+
+/// Give the created child `handle` this process's root, start it, wait for
+/// its exit, destroy it, and check it exited 0.
+fn run(handle: u64) -> Result<(), u8>
+{
+    let root = syscall::cap_copy(
+        root_dir_cap(),
+        startup_info().self_cspace,
+        syscall::RIGHTS_EP_SEND,
+    )
+    .map_err(|e| fail(EXIT_CALL, &format!("copying the root cap failed ({e})")))?;
+    call(
+        handle,
+        procmgr_labels::CONFIGURE_NAMESPACE,
+        Some(root),
+        "CONFIGURE_NAMESPACE",
+    )?;
+    call(handle, procmgr_labels::START_PROCESS, None, "START_PROCESS")?;
+    let start = Instant::now();
+    let reason = loop
+    {
+        let [state, reason] = call(handle, procmgr_labels::QUERY_PROCESS, None, "QUERY_PROCESS")?;
+        if state == procmgr_process_state::EXITED
+        {
+            break reason;
+        }
+        if start.elapsed() > CHILD_EXIT_TIMEOUT
+        {
+            return Err(fail(EXIT_CHILD, "the child did not exit"));
+        }
+        std::thread::yield_now();
+    };
+    call(
+        handle,
+        procmgr_labels::DESTROY_PROCESS,
+        None,
+        "DESTROY_PROCESS",
+    )?;
+    if reason == 0
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(fail(
+            EXIT_CHILD,
+            &format!("the child exited with reason {reason:#x}"),
+        ))
+    }
+}
+
+/// Sleep until destroyed.
+fn park() -> Result<(), u8>
+{
+    // A long sleep is one blocking syscall, so the thread is found blocked
+    // in it, its program counter on a page of this program's text.
+    #[expect(
+        clippy::infinite_loop,
+        reason = "the mode parks until its creator destroys it"
+    )]
+    loop
+    {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}

@@ -950,6 +950,7 @@ version = "0.1.6"
 dependencies = [
  "byte-size",
  "ipc",
+ "namespace-protocol",
  "process-abi",
  "process-layout",
  "syscall",

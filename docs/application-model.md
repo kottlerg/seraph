@@ -42,7 +42,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| Creation from an app and the recorded identity (§ Identity, § Launching) | #2131 |
 | Launcher handles, jobs and job ids (§ Launching) | #2132, #2133 |
 | The session's sets, `/apps` and `/commands` (§ Discovery) | #2141 |
 | Launch views, the base environment, the asks and declarations (§ Asks and declarations, § Base environment, § Launching) | #2144 |
@@ -85,7 +84,17 @@ disagrees with its seal. procmgr reads a file an app's seal lists, for a process
 policy holds the app role, through `READ_APP_FILE`: it verifies the seal in the app role under the
 root pin and seal hash the reader passes, and checks the file against its line
 ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Label 38: `READ_APP_FILE`).
-No service reads a set, and no grant exists.
+procmgr creates a process from an app's entry, for such a creator, through `CREATE_FROM_APP`: it
+verifies the seal in the app role under the root pin, identifier and seal hash the creator passes,
+runs an interpreted entry's interpreter after verifying its seal under the triple the entry names,
+checks the executable against its line, and records the identity, the entry and the seal hash on the
+process, which `QUERY_IDENTITY` answers to the process and its creator; a hidden entry starts only
+for a creator of the app's own identity, and a process of an app may start any program of its own
+seal (§ Label 39: `CREATE_FROM_APP`, § Label 40: `QUERY_IDENTITY`). Its reply is the process
+handle and the child's `Thread` cap, as `CREATE_FROM_FILE`'s, through which the creator can rewrite
+the child's code, so the recorded identity and both rules hold only against a creator that does not
+([Threat Model](threat-model.md) § Sessions and Apps, Gaps). svctest creates the test apps so;
+no launcher does yet. No service reads a set, and no grant exists.
 
 ---
 
@@ -200,7 +209,7 @@ image set's `sequence` and the machine set's are unrelated. The image set is
 `/data/machine/config/`, read through the verification of the statement's index.
 
 A set binds an identifier to one release. procmgr holds no set: it creates from an app only when
-the app's seal matches the root pin and seal hash its creator passes, and records them (#2131).
+the app's seal matches the root pin and seal hash its creator passes, and records them.
 The launch view's check (§ Launching) compares the recorded root pin, identifier and seal hash
 with the session's set row, so neither an older signed release nor an app no set admits gets a
 view under a current app's identity.

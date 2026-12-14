@@ -72,8 +72,9 @@ each driver image it names, whose declaration devmgr reads from the verified cop
 the driver, and which svcmgr uses for its service recipes and device class files, read through each
 directory's signed index (§ Configuration). procmgr also verifies an app's seal in the app role, and
 checks a file the seal lists against its line, at the request of a reader whose policy holds the app
-role (`procmgr_labels::READ_APP_FILE`, § Seals and Sets), which svctest's `procmgr_app_read` phase
-exercises on both architectures. The right that § Signature Policy in procmgr describes,
+role (`procmgr_labels::READ_APP_FILE`, § Seals and Sets), and at a create from an app's entry
+(`CREATE_FROM_APP`), which svctest's `procmgr_app_read` and `procmgr_app_create` phases exercise
+on both architectures. The right that § Signature Policy in procmgr describes,
 to create from an image no record verifies, is design intent, not yet implemented
 (`CREATE_UNSEALED`, § Code with no signer): no creator can hold it, so procmgr creates no process
 from an image that does not verify. `cargo xtask test signing` boots each refusal on both
@@ -112,7 +113,6 @@ builds each part. The PR that builds a part removes its row and its marks.
 
 | Part | Issue |
 |---|---|
-| Creation from an app in the app role (§ Signature Policy in procmgr, § Which Stage Verifies What) | #2131 |
 | The view service's block checks of an app's tree (§ Principles, § Which Stage Verifies What) | #2143 |
 | Anchor sets per process tree, `TRUST_EXTEND`, the verified-index handle, the trust file and the machine set (§ Scopes, § Which Stage Verifies What) | #2147 |
 | The profile rule `trust =`, and scope and label in the identity reply (§ Showing scope) | #2148 |
@@ -177,7 +177,7 @@ holds to code it runs (§ Code with no signer).
 | **Signature substitution.** Copy a valid record onto another body. | The record signs the body's hash, so it verifies only over the body it was made for. | None. |
 | **Object swap.** Put one legitimately signed object where another is expected (a signed program in place of a service, `fatfs` in place of `procmgr`). | The signed attributes carry the object's roles and name; the verifier requires a role its caller accepts and the name it is loading. | An image packed with a test harness in its `init` slot carries the harness signed `init` (§ Signing); a system whose store trusts the key that signed that image boots the harness if it is copied into its own `init` slot. |
 | **Replay.** Replace an object with an older, legitimately signed one that has a known vulnerability. | The signed attributes carry a security version; the trust store sets a floor, a key's certificate bounds the versions it may sign, and a compromised key is revoked. The floor binds the release-line roles alone (§ Rollback Floor). Design intent (#2141, #2156): an app's freshness is its set's `sequence`, and a machine statement's its index's `sequence` (§ Seals and Sets, § Scopes). | Design intent: an older signed set or provisioning statement restored while the system is off is accepted: a set's `sequence` is held within one boot, and a statement's, kept in machine state (#2156), is restored with it by the same writer; until the local signer's counter ([#1416](https://github.com/kottlerg/seraph/issues/1416)). Without Secure Boot, a whole older image boots whose bootloader ignores the machine's floor in firmware storage (§ Rollback Floor); with it, every Seraph bootloader the firmware admits refuses itself below that floor. A platform whose firmware refuses the floor's write, or fails its read, never raises the machine's floor, so there even under Secure Boot a whole older image boots, its bootloader carrying its own lower floor. On riscv64 and on x86_64's OVMF built without SMM the running system can lower or delete the machine's floor, with the same result (§ Rollback Floor). |
-| **Key compromise.** Steal a signing key. | A key signs only the object roles and security versions every link of its chain allows; the chain is at most three keys deep, a root, at most one intermediate and the signing key; each certificate's identifier prefix lies under its issuer's; a revoked key id at any link refuses the record; a certificate with a prefix holds the app role alone (§ Certificate Format). An app key's prefix keeps it to its party's identifiers in the seals it signs: a record whose chain's prefixes exclude the seal's identifier or a group is passed over (§ Verification); procmgr verifies seals so at a reader's request (`READ_APP_FILE`) and, design intent, at create (#2131). | An intermediate's compromise is that of every key it certifies, which revoking its key id retires. Revocation reaches a system whose bootloader carries the updated trust store, or that has applied a trust request revoking the key id (§ Trust Store). A key trusted for the enrolment role enrols roots on every system that trusts it, so its compromise is that of the systems' stores. A locally generated root's compromise is its builder's own risk. |
+| **Key compromise.** Steal a signing key. | A key signs only the object roles and security versions every link of its chain allows; the chain is at most three keys deep, a root, at most one intermediate and the signing key; each certificate's identifier prefix lies under its issuer's; a revoked key id at any link refuses the record; a certificate with a prefix holds the app role alone (§ Certificate Format). An app key's prefix keeps it to its party's identifiers in the seals it signs: a record whose chain's prefixes exclude the seal's identifier or a group is passed over (§ Verification); procmgr verifies seals so at a reader's request (`READ_APP_FILE`) and at create (`CREATE_FROM_APP`). | An intermediate's compromise is that of every key it certifies, which revoking its key id retires. Revocation reaches a system whose bootloader carries the updated trust store, or that has applied a trust request revoking the key id (§ Trust Store). A key trusted for the enrolment role enrols roots on every system that trusts it, so its compromise is that of the systems' stores. A locally generated root's compromise is its builder's own risk. |
 | **Verifier bypass.** Reach a path that loads without verifying, or that continues after a failed check. | Every check has one exit on failure and no fallback; the verifier returns the body only on success, and loaders read only what it returns. | None. |
 | **Carrier confusion.** Duplicate, nested, truncated or malformed trailers, or bytes after the trailer. | The footer and every record parse strictly; any parse error rejects the whole object; a body that itself ends in a trailer is rejected. | None. |
 | **TOCTOU.** Change the bytes between verification and use. | The verifier reads the object once into memory no other process can write, verifies that copy, and the loader parses and loads only from it. | None. |
@@ -210,8 +210,8 @@ holds to code it runs (§ Code with no signer).
 | The index of a drivers directory (§ Configuration, Directory index) | procmgr, at devmgr's request (`procmgr_labels::READ_VERIFIED`) | The same store | configuration, `<directory>/index` |
 | A driver image the drivers directory's index names, whose declaration devmgr reads before it binds the driver ([driver-binding.md](driver-binding.md) § Driver Declarations) | procmgr, at devmgr's request (`procmgr_labels::READ_VERIFIED`), and again when devmgr creates the driver from that copy; devmgr compares the body's SHA-512, which the reply carries, with the index's | The same store | driver, its install path |
 | The bundle's boot policy and its index | Bootloader | The store the boot runs on | configuration or boot-configuration, its entry name |
-| An app's seal, at a reader's request (`procmgr_labels::READ_APP_FILE`), and at `CREATE_FROM_APP`, design intent (#2131, #2143) | procmgr | The store the bootloader hands forward, together with the creator's process-tree anchor set, design intent (§ Scopes, #2147); the chain ends in the root pin the creator or the reader passes | app, the app's identifier |
-| A file of an app's tree | No signature: procmgr at a reader's request (`procmgr_labels::READ_APP_FILE`), and, design intent, at create for an entry's executable (#2131) and the view service for each block it serves (#2143), check it against the seal procmgr verified | Its seal line's length and SHA-512, or the root of its hash tree (§ Seals and Sets) | Not applicable |
+| An app's seal, at a reader's request (`procmgr_labels::READ_APP_FILE`) and at `CREATE_FROM_APP`, and, design intent, at the view service's (#2143) | procmgr | The store the bootloader hands forward, together with the creator's process-tree anchor set, design intent (§ Scopes, #2147); the chain ends in the root pin the creator or the reader passes | app, the app's identifier |
+| A file of an app's tree | No signature: procmgr at a reader's request (`procmgr_labels::READ_APP_FILE`) and at create for an entry's executable (`CREATE_FROM_APP`), and, design intent, the view service for each block it serves (#2143), check it against the seal procmgr verified | Its seal line's length and SHA-512, or the root of its hash tree (§ Seals and Sets) | Not applicable |
 | The provisioning statement's index and each file it names, the trust files and the machine set among them; design intent (#2147) | procmgr, through the verified-index handle (§ Scopes) | The store the bootloader hands forward; the root is one of the pins image policy admits | machine-configuration, its install path |
 | Code `CREATE_UNSEALED` creates; design intent (#2158) | Nothing: procmgr loads it unverified as an agent of its creator (§ Code with no signer) | Not applicable | Not applicable |
 
@@ -457,7 +457,8 @@ record under another root, or whose chain's prefixes exclude either, is passed o
 record is, so another party's record never blocks the seal (§ Verification, step 4).
 `objsig::app::verify_seal` verifies a seal so, under the root pin and the identifier the caller
 expects. procmgr calls it at a reader's request (`READ_APP_FILE`), under each identifier the seal's
-records name in the app role, and, design intent, at create (#2131).
+records name in the app role, and at create (`CREATE_FROM_APP`), under the identifier the creator
+passes.
 
 **A set** maps each identifier to one (root pin, seal hash) with the app's listing: the command
 names of its unhidden `terminal` and `none` entries, and whether it has an unhidden `display` entry.
@@ -1041,7 +1042,8 @@ capability that maps it read-only, keeping none of its own, with the pin of the 
 it, so the reader parses only the verified body, in bytes no process but memmgr can write
 ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Label 31: `READ_VERIFIED`).
 No reader names the app role: an app's seal is verified when procmgr creates from the app, against
-the roots its creator's process tree admits (§ Scopes, design intent, #2131, #2147), which a
+the boot store, together with, by design intent, the roots its creator's process tree admits
+(§ Scopes, #2147), which a
 reader's request does not carry, so procmgr refuses a request in the app role before it reads the
 file. A reader whose policy holds the app role reads a file an app's seal lists through
 `READ_APP_FILE` instead, which verifies the seal in the app role under the root pin and seal hash
@@ -1102,14 +1104,13 @@ carries its signature policy, the set of roles its creates may load, and a creat
 verified with that set as the roles it accepts. The un-badged creator (init, and svcmgr's mint
 source) loads services, drivers and programs, and holds the app role, which loads no image: a create
 verifies its object in the set's image roles alone (service, driver and program), so no seal is an
-image, and the app role admits the reads of an app's files (`READ_APP_FILE`) and, design intent, the
-creates from an app (#2131); the kernel and `init` are loaded by the bootloader
-alone, the boot-module role is the bootloader's permission alone, and a data or configuration object
-is never code.
-So every process procmgr creates, from a bundle entry's Memory cap or from a file, is verified in
-the role it runs in. A child takes its creator's set, narrowed to programs when its object's set
-holds program: a program starts programs and nothing else, and no child holds more than its
-creator.
+image, and the app role admits the reads of an app's files (`READ_APP_FILE`) and the creates from
+an app (`CREATE_FROM_APP`), whose child holds the app role alone; the kernel and `init` are loaded
+by the bootloader alone, the boot-module role is the bootloader's permission alone, and a data or
+configuration object is never code. So every process procmgr creates, from a bundle entry's Memory
+cap or from a file, is verified in the role it runs in. A child takes its creator's set, narrowed to
+programs when its object's set holds program: a program starts programs and nothing else, and no
+child holds more than its creator.
 
 Both creation labels carry the name the creator expects, in the canonical form of § Signed
 Attributes, which procmgr checks before it reads the object: `CREATE_FROM_FILE` the install path of
@@ -1119,10 +1120,11 @@ asked for: a creator can load only an object signed under the name it gives, in 
 policy admits. It cannot pass one object off as another, or start a role its policy does not hold,
 whatever name it gives.
 
-**Apps.** Design intent, not yet implemented (#2131). A process of a session is created from an
-app's entry through `CREATE_FROM_APP`, which carries the app's directory, the entry, and the root
-pin, identifier and seal hash the session's set holds for it. procmgr verifies the seal in the app
-role against the boot store together with the creator's process-tree anchor set (§ Scopes), on a
+**Apps.** A process of a session is created from an app's entry through `CREATE_FROM_APP`, which
+carries the app's directory, the entry, and the root pin, identifier and seal hash the session's set
+holds for it ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md)
+§ Label 39: `CREATE_FROM_APP`). procmgr verifies the seal in the app role against the boot store,
+together with the creator's process-tree anchor set by design intent (§ Scopes, #2147), on a
 record whose chain ends in that root pin and whose prefixes hold the identifier and groups, passing
 over every other record (`objsig::app::verify_seal`; § Seals and Sets), and creates the process
 only when the seal's identifier and hash are the ones given; it

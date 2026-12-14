@@ -1,0 +1,479 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/procmgr/src/app_create.rs
+
+//! `CREATE_FROM_APP` and `QUERY_IDENTITY`
+//! (services/procmgr/docs/ipc-interface.md § Label 39: `CREATE_FROM_APP`,
+//! § Label 40: `QUERY_IDENTITY`).
+//!
+//! A create from an app names the app by the pin of the root its seal chains
+//! to, its identifier and its seal hash, as the session's set gives them, and
+//! passes the app's directory. procmgr finds the seal's root in its seal cache
+//! under (seal hash, pin) when it names the identifier, or reads the
+//! directory's `seal` once on the child's account and verifies it in the app
+//! role under that identifier and pin (`objsig::app::verify_seal`); finds
+//! the entry, and for an interpreted entry the interpreter's seal in the
+//! interpreter's directory, verified under the triple the entry names, whose
+//! entry must be marked `interpreter`; reads the executable once, checked
+//! against its line in the seal; and loads it as `CREATE_FROM_FILE` loads a
+//! verified body. The child's identity is recorded on its entry, which
+//! `QUERY_IDENTITY` answers.
+//!
+//! Every server the create calls is one its sender chose, as for
+//! `READ_APP_FILE` (`crate::app_read`): each call is bounded by what remains
+//! of the request's deadline, and the create is counted as the sender's one
+//! app request in flight.
+
+use crate::app_read::{AppRead, ClientWait, FileLine};
+use crate::process::CapGuard;
+use crate::{CreateRequest, Object, ProcmgrCtx, image, process, release_caps};
+use ipc::serve::Reply;
+use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
+use objsig::app::{Digest, Seal, ident};
+use objsig::enrol::Pin;
+use process_table::app_create::{AppIdentity, AppRecord, hidden_admitted, split_app_caps};
+use process_table::app_read::{
+    APP_REQUEST_DEADLINE_MS, Deadline, is_line_file, line_is_readable, reads_apps,
+};
+use process_table::image_share::ImageKey;
+
+/// The app a checked `CREATE_FROM_APP` request creates from.
+pub enum AppSource<'a>
+{
+    /// The entry `entry` of the app (`pin`, `seal_hash`, `identifier`)
+    /// names.
+    Entry
+    {
+        pin: Pin,
+        seal_hash: Digest,
+        identifier: &'a [u8],
+        entry: &'a [u8],
+        /// Whether the creator's recorded identity is the app's, which a
+        /// hidden entry needs ([`hidden_admitted`]).
+        own_app: bool,
+    },
+    /// The program at `path` of the creator's own app, the child's identity
+    /// `identity` ([`AppIdentity::own_program_of`]), whose app record names
+    /// the seal.
+    OwnProgram
+    {
+        path: &'a [u8],
+        identity: AppIdentity,
+    },
+}
+
+/// What [`load`] reads an app's executable from: the request's app, its
+/// directory and the interpreter's, and the request's deadline. The guards
+/// delete the directories' caps when the object drops.
+pub struct AppObject<'a>
+{
+    pub source: AppSource<'a>,
+    pub directory: CapGuard,
+    /// The interpreter's app directory; `0` for a request that flags none.
+    pub interpreter: CapGuard,
+    pub deadline: Deadline,
+}
+
+/// An app's executable read on the child's account, with what the create
+/// keeps of it.
+pub struct LoadedApp
+{
+    /// The executable, checked against its line.
+    pub buffer: image::ImageBuffer,
+    /// The executable's SHA-512 and length, which name its image.
+    pub key: ImageKey,
+    /// The identity the child's entry records.
+    pub identity: AppIdentity,
+    /// The executable's path in its app, which a refused release check
+    /// names.
+    pub exec: Vec<u8>,
+}
+
+/// Handle `CREATE_FROM_APP` (wire layout:
+/// [`procmgr_labels::CREATE_FROM_APP`]), once procmgr's request gate admitted
+/// it. procmgr owns every transferred cap: the directories are deleted once
+/// the executable is read, and the rest as for `CREATE_FROM_FILE`
+/// (`crate::handle_create`); every cap of a refused request is deleted here.
+pub fn handle_create_from_app(
+    req: &IpcMessage,
+    ipc_buf: *mut u64,
+    ctx: &ProcmgrCtx,
+    reply: &mut Reply,
+)
+{
+    let label = req.label;
+    let all_caps = req.caps();
+    let split = if process_table::app_create::label_refused(label)
+    {
+        None
+    }
+    else
+    {
+        split_app_caps(all_caps, label)
+    };
+    let Some((interpreter, caps)) = split
+    else
+    {
+        release_caps(all_caps);
+        reply.set_status(procmgr_errors::INVALID_ARGUMENT);
+        return;
+    };
+    release_caps(caps.extra);
+    let checked = check(req, caps.argv_env, ctx);
+    // Counted as the sender's one app request in flight, before anything is
+    // read from a server it chose.
+    let wait = checked.and_then(|checked| {
+        ClientWait::app(&ctx.client_waits, req.badge).map(|wait| (checked, wait))
+    });
+    let (checked, wait) = match wait
+    {
+        Ok(admitted) => admitted,
+        Err(code) =>
+        {
+            release_caps(&[
+                caps.source,
+                interpreter,
+                caps.creator,
+                caps.argv_env,
+                caps.relay,
+                caps.charge,
+            ]);
+            reply.set_status(code);
+            return;
+        }
+    };
+    let mut sched = checked.sched;
+    sched.budget.charge = caps.charge;
+    let request = CreateRequest {
+        label,
+        object: Object::App(AppObject {
+            source: checked.source,
+            directory: CapGuard::new(caps.source),
+            interpreter: CapGuard::new(interpreter),
+            deadline: Deadline::after(crate::now_ns(), APP_REQUEST_DEADLINE_MS),
+        }),
+        creator_ep: caps.creator,
+        argv_env: checked.argv_env,
+        argv_env_cap: caps.argv_env,
+        snapshot: 0,
+        relay: caps.relay,
+    };
+    let result = crate::create_child(ctx, request, &mut sched, ipc_buf);
+    // The servers the sender chose are done with: the reply waits on none.
+    drop(wait);
+    crate::answer_create(label, result, &caps, sched, ipc_buf, ctx, reply);
+}
+
+/// A `CREATE_FROM_APP` request that passed [`check`].
+struct CheckedApp<'a>
+{
+    /// The child's placement, with its creator's signature policy.
+    sched: process::ChildSched,
+    /// The checked argv/env request; `None` without `CREATE_ARGV_ENV`.
+    argv_env: Option<process::ArgvEnvRequest>,
+    source: AppSource<'a>,
+}
+
+/// The checks a `CREATE_FROM_APP` request passes before procmgr acquires
+/// anything for the child: its app block ([`procmgr_labels::AppTarget`]),
+/// whose names must be in the seal format's forms; its creator, scheduling
+/// fields and memory max as a create's (`crate::resolve_create_sched`), the
+/// label's refused flags among its reserved bits; a creator policy that
+/// holds the app role; for a program of the creator's own app, a recorded
+/// identity of the creator's and no interpreter; and the argv/env header
+/// against the cap that holds it. The creator's recorded identity is read
+/// under the table lock once.
+///
+/// # Errors
+///
+/// `INVALID_ARGUMENT` for a request that does not decode or a check above
+/// other than the next two; `UNAUTHORIZED` for a creator whose policy lacks
+/// the app role, or a program path from a creator with no recorded identity;
+/// `OUT_OF_MEMORY` when the heap cannot hold the child's identity.
+fn check<'a>(
+    req: &'a IpcMessage,
+    argv_env_cap: u64,
+    ctx: &ProcmgrCtx,
+) -> Result<CheckedApp<'a>, u64>
+{
+    let target = procmgr_labels::AppTarget::decode(req).ok_or(procmgr_errors::INVALID_ARGUMENT)?;
+    let (sched, source) = {
+        let tables = ctx.tables.lock();
+        let table = &tables.table;
+        let sched = crate::resolve_create_sched(
+            req,
+            table,
+            procmgr_labels::CREATE_APP_RESERVED_MASK | procmgr_labels::CREATE_APP_REFUSED,
+            0,
+        )
+        .ok_or(procmgr_errors::INVALID_ARGUMENT)?;
+        if !reads_apps(sched.sign_roles)
+        {
+            return Err(procmgr_errors::UNAUTHORIZED);
+        }
+        let creator = table.app_of(req.badge);
+        let source = match target
+        {
+            procmgr_labels::AppTarget::Entry {
+                pin,
+                seal_hash,
+                identifier,
+                entry,
+            } =>
+            {
+                if !ident::is_identifier(identifier) || !ident::is_entry_name(entry)
+                {
+                    return Err(procmgr_errors::INVALID_ARGUMENT);
+                }
+                AppSource::Entry {
+                    pin,
+                    seal_hash,
+                    identifier,
+                    entry,
+                    own_app: hidden_admitted(creator, &pin, identifier),
+                }
+            }
+            procmgr_labels::AppTarget::OwnProgram { path } =>
+            {
+                if !ident::is_path(path) || req.label & procmgr_labels::CREATE_APP_INTERPRETER != 0
+                {
+                    return Err(procmgr_errors::INVALID_ARGUMENT);
+                }
+                let creator = creator.ok_or(procmgr_errors::UNAUTHORIZED)?;
+                let identity =
+                    AppIdentity::own_program_of(creator).ok_or(procmgr_errors::OUT_OF_MEMORY)?;
+                AppSource::OwnProgram { path, identity }
+            }
+        };
+        drop(tables);
+        (sched, source)
+    };
+    let argv_env = if req.label & procmgr_labels::CREATE_ARGV_ENV == 0
+    {
+        None
+    }
+    else
+    {
+        let checked = process::check_argv_env(req, 0, argv_env_cap);
+        Some(checked.map_err(|refusal| {
+            std::os::seraph::log!(warn: "app create argv/env refused: {refusal:?}");
+            procmgr_errors::INVALID_ARGUMENT
+        })?)
+    };
+    Ok(CheckedApp {
+        sched,
+        argv_env,
+        source,
+    })
+}
+
+/// Read the executable of the app `object` names once into a buffer on the
+/// child's `account`, and delete the object's directory caps: the entry's,
+/// or for an interpreted entry its interpreter's ([`interpreted`]), or the
+/// creator's own program; each checked against its line in the verified
+/// seal ([`executable`]).
+///
+/// # Errors
+///
+/// For the app's seal, `SEAL_MISMATCH` and `SIGNATURE_REFUSED` as
+/// [`AppRead::named_seal`] gives them; `NOT_IN_SEAL` for an entry the seal
+/// does not hold, or an executable that is no program line of it;
+/// `UNAUTHORIZED` for a hidden entry from a creator of another identity;
+/// `INTERPRETER_REFUSED` when the request's interpreter flag disagrees with
+/// the entry, and as [`interpreted`] gives it; `INVALID_ARGUMENT` and
+/// `FILE_MISMATCH` as [`executable`] gives them; the reads' codes;
+/// `OUT_OF_MEMORY` when the heap cannot hold the identity.
+pub fn load(
+    ctx: &ProcmgrCtx,
+    object: AppObject<'_>,
+    account: image::Account,
+    ipc_buf: *mut u64,
+) -> Result<LoadedApp, u64>
+{
+    let read = AppRead {
+        ctx,
+        directory: object.directory.cap(),
+        account,
+        ipc_buf,
+        deadline: object.deadline,
+    };
+    let (pin, seal_hash, identifier, entry, own_app) = match object.source
+    {
+        AppSource::OwnProgram { path, identity } =>
+        {
+            let app = &identity.app;
+            let root = read.named_seal(&app.pin(), &app.seal_hash(), app.identifier())?;
+            let line = line_of(&read, &root, path)?;
+            return executable(&read, path, &line, identity);
+        }
+        AppSource::Entry {
+            pin,
+            seal_hash,
+            identifier,
+            entry,
+            own_app,
+        } => (pin, seal_hash, identifier, entry, own_app),
+    };
+    let root = read.named_seal(&pin, &seal_hash, identifier)?;
+    // The root verified, here or when it was cached.
+    let seal = Seal::parse(&root).map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?;
+    let found = seal.entry(entry).ok_or(procmgr_errors::NOT_IN_SEAL)?;
+    if found.hidden && !own_app
+    {
+        return Err(procmgr_errors::UNAUTHORIZED);
+    }
+    if found.interpreted.is_some() != (object.interpreter.cap() != 0)
+    {
+        return Err(procmgr_errors::INTERPRETER_REFUSED);
+    }
+    let app =
+        AppRecord::new(&pin, &seal_hash, identifier, entry).ok_or(procmgr_errors::OUT_OF_MEMORY)?;
+    if let Some(named) = found.interpreted
+    {
+        let interpreter = AppRead {
+            directory: object.interpreter.cap(),
+            ..read
+        };
+        return interpreted(&interpreter, &named, app);
+    }
+    let line = read.line(&seal, found.exec)?;
+    executable(&read, found.exec, &line, AppIdentity::new(app, None))
+}
+
+/// Read the executable of the interpreter `named` names, from the
+/// interpreter's directory `read` reads, for an interpreted entry of `app`:
+/// the seal there, verified under the triple's root pin and identifier
+/// ([`AppRead::found_seal`]), must hold an entry of the triple's name marked
+/// `interpreter` and itself uninterpreted, whose executable is read
+/// ([`executable`]). The child's identity is `app`'s, run by that entry.
+///
+/// # Errors
+///
+/// `INTERPRETER_REFUSED` when the seal does not verify under the triple, or
+/// holds no such entry; [`executable`]'s codes; the reads' codes;
+/// `OUT_OF_MEMORY` when the heap cannot hold the record.
+fn interpreted(
+    read: &AppRead<'_>,
+    named: &objsig::app::Interpreter<'_>,
+    app: AppRecord,
+) -> Result<LoadedApp, u64>
+{
+    let (root, seal_hash) = read
+        .found_seal(named.pin, named.identifier)
+        .map_err(interpreter_refusal)?;
+    let seal = Seal::parse(&root).map_err(|_| procmgr_errors::INTERPRETER_REFUSED)?;
+    // One level: the interpreter runs its own code, never another's.
+    let entry = seal
+        .entry(named.entry)
+        .filter(|entry| entry.interpreter && entry.interpreted.is_none())
+        .ok_or(procmgr_errors::INTERPRETER_REFUSED)?;
+    let record = AppRecord::new(named.pin, &seal_hash, named.identifier, named.entry)
+        .ok_or(procmgr_errors::OUT_OF_MEMORY)?;
+    let line = read.line(&seal, entry.exec)?;
+    executable(read, entry.exec, &line, AppIdentity::new(app, Some(record)))
+}
+
+/// The line of `path` in the verified seal root `root`.
+fn line_of(read: &AppRead<'_>, root: &[u8], path: &[u8]) -> Result<FileLine, u64>
+{
+    let seal = Seal::parse(root).map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?;
+    read.line(&seal, path)
+}
+
+/// The code a refused read of the interpreter's seal answers: a seal that
+/// does not verify under the triple the entry names is the interpreter's
+/// refusal; a read that failed keeps its own code.
+fn interpreter_refusal(code: u64) -> u64
+{
+    if code == procmgr_errors::SIGNATURE_REFUSED
+    {
+        procmgr_errors::INTERPRETER_REFUSED
+    }
+    else
+    {
+        code
+    }
+}
+
+/// Read the executable at `path` of `read`'s directory, which `line`
+/// names, once on the child's account, and check it against the line.
+///
+/// # Errors
+///
+/// `NOT_IN_SEAL` for a line that is no program; `INVALID_ARGUMENT` for a
+/// line of no bytes or past `procmgr_labels::READ_VERIFIED_IMAGE_MAX`;
+/// `FILE_MISMATCH` for a file that differs from the line; the read's codes.
+fn executable(
+    read: &AppRead<'_>,
+    path: &[u8],
+    line: &FileLine,
+    identity: AppIdentity,
+) -> Result<LoadedApp, u64>
+{
+    if !line.program
+    {
+        return Err(procmgr_errors::NOT_IN_SEAL);
+    }
+    if !line_is_readable(line.length, procmgr_labels::READ_VERIFIED_IMAGE_MAX)
+    {
+        return Err(procmgr_errors::INVALID_ARGUMENT);
+    }
+    let buffer = read.read_named(path, line.length, image::Shape::BestEffort)?;
+    if !is_line_file(buffer.bytes(), line.length, &line.digest)
+    {
+        return Err(procmgr_errors::FILE_MISMATCH);
+    }
+    let mut exec = Vec::new();
+    exec.try_reserve_exact(path.len())
+        .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+    exec.extend_from_slice(path);
+    Ok(LoadedApp {
+        buffer,
+        key: ImageKey {
+            hash: line.digest,
+            len: line.length,
+        },
+        identity,
+        exec,
+    })
+}
+
+/// Handle `QUERY_IDENTITY` (wire layout: [`procmgr_labels::QUERY_IDENTITY`]),
+/// once procmgr's request gate admitted it, on `badge`, the sender's own or
+/// the child's a process handle names: the identity the process's entry
+/// records ([`process_table::app_create::answer`]). The un-badged creator,
+/// which no app started, has none. `INVALID_BADGE` when no live process has
+/// the badge, `INVALID_ARGUMENT` for an unknown selector.
+pub fn handle_query_identity(req: &IpcMessage, table: &process::ProcessTable, reply: &mut Reply)
+{
+    let identity = if req.badge == 0
+    {
+        Some(None)
+    }
+    else
+    {
+        table
+            .find_by_badge(req.badge)
+            .map(|entry| entry.app.as_ref())
+    };
+    let Some(identity) = identity
+    else
+    {
+        reply.set_status(procmgr_errors::INVALID_BADGE);
+        return;
+    };
+    let mut words = [0u64; procmgr_labels::IDENTITY_REPLY_MAX_WORDS];
+    let count = process_table::app_create::answer(identity, req.word(0))
+        .and_then(|answer| answer.encode(&mut words))
+        .and_then(|count| words.get(..count));
+    match count
+    {
+        Some(words) => reply.set(
+            IpcMessage::builder(procmgr_errors::SUCCESS)
+                .words(0, words)
+                .build(),
+        ),
+        None => reply.set_status(procmgr_errors::INVALID_ARGUMENT),
+    }
+}

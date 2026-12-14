@@ -302,6 +302,17 @@ pub const APP_FIXTURES: [AppFixture; 14] = [
     },
 ];
 
+/// Whether a set holds the row of `identifier` only when the build identity
+/// holds the fixture chain's keys: [`PREFIXED_APP`], and each fixture whose
+/// defect [`AppDefect::needs_fixture_chain`]. A pack under an identity
+/// without them writes none of these rows, and svctest skips their reads.
+#[must_use]
+pub fn needs_fixture_chain(identifier: &str) -> bool
+{
+    identifier == PREFIXED_APP
+        || app_fixture(identifier).is_some_and(|fixture| fixture.defect.needs_fixture_chain())
+}
+
 /// The refusal fixture whose row names `identifier`, if any.
 #[must_use]
 pub fn app_fixture(identifier: &str) -> Option<AppFixture>
@@ -315,6 +326,34 @@ pub fn app_fixture(identifier: &str) -> Option<AppFixture>
 mod tests
 {
     use super::*;
+
+    // Defect caught: svctest taking an app a pack writes only under the
+    // fixture chain for one every pack writes, so a boot under an identity
+    // without the chain's keys fails; or the reverse, so a set lacking an app
+    // every pack writes passes.
+    #[test]
+    fn the_fixture_chain_signs_the_prefixed_control_and_the_prefix_fixtures()
+    {
+        assert!(needs_fixture_chain(PREFIXED_APP));
+        for fixture in APP_FIXTURES
+        {
+            assert_eq!(
+                needs_fixture_chain(fixture.identifier),
+                fixture.defect.needs_fixture_chain(),
+                "{fixture:?}"
+            );
+        }
+        for app in [
+            IDENTITY_APP,
+            INTERPRETER_APP,
+            SCRIPT_APP,
+            HIDDEN_APP,
+            SECOND_APP,
+        ]
+        {
+            assert!(!needs_fixture_chain(app), "{app}");
+        }
+    }
 
     // Defect caught: two fixtures of one defect, one identifier or one entry
     // name, so the

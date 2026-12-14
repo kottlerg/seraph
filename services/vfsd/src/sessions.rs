@@ -878,7 +878,7 @@ fn unwatch(rt: &VfsdRuntime, minter: Minter, id: u64) -> Result<IpcMessage, u64>
 /// `IO_ERROR` when the call fails or the reply carries no usable page.
 ///
 /// The same request as a filesystem driver's session page
-/// (`services/fs/fat/src/session.rs`, `request_page`).
+/// (`services/fs/session/src/charged.rs`, `request_page`).
 fn request_page(handle: u64, ipc_buf: *mut u64) -> Result<(u64, u64), u64>
 {
     let info = startup_info();

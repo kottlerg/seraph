@@ -3948,7 +3948,7 @@ fn install_round_judged(req: &IpcMessage) -> Option<crate::procmgr_labels::Insta
     };
     let flags = word_of(req, 1);
     let expected = !caps.is_empty()
-        && !caps.contains(&0)
+        && (0..MSG_CAP_SLOTS_MAX).all(|i| caps.get(i) != Some(&0))
         && match words.first()
         {
             Some(&INSTALL_OPEN) =>

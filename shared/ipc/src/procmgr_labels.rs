@@ -2747,7 +2747,9 @@ impl InstallRound
     {
         let caps = req.caps();
         let (&child, after) = caps.split_first()?;
-        if child == 0 || after.contains(&0)
+        // A fixed walk of every slot a message holds, which a proof unrolls
+        // whatever the count.
+        if child == 0 || (0..crate::MSG_CAP_SLOTS_MAX).any(|i| after.get(i) == Some(&0))
         {
             return None;
         }

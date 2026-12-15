@@ -30,6 +30,7 @@ svcmgr starts sessiond from `rootfs/system/config/svcmgr/services/sessiond.svc`:
 | `stop_source` | `program` | svcmgr lists sessiond to oomd as the source of the program class, and creates it contained |
 | `stop_endpoint` | `yes` | svcmgr creates sessiond a stop endpoint apart from its service endpoint, and hands a stop-authority holder its SEND on that one |
 | `reserve` | `yes` | sessiond lists and stops while the pool outside the system reserve is spent |
+| `state` | `yes` | svcmgr makes sessiond's state directory, `/data/machine/state/sessiond`, on the root partition, which holds the owner registry |
 | `session_creator` | `yes` | svcmgr delivers sessiond a session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, in the slot after its seeds; sessiond creates every leader on it, and logs `no session creator` and exits without it |
 
 At start sessiond reads, through procmgr's verified read in the configuration role, the image
@@ -135,10 +136,14 @@ delays a stop by at most one section under that lock. The list and stop paths al
 and the stack they use is touched at start, so sessiond answers oomd while memory is critical.
 `src/main.rs` states these rules in full.
 
-The `owners/` crate holds owners' identifiers and sessiond's owner registry, its file format and the
-rules that find, make and refuse an owner ([docs/owner-registry.md](docs/owner-registry.md)).
-sessiond does not use it yet (design intent; not yet implemented,
-[#2136](https://github.com/kottlerg/seraph/issues/2136)).
+Each profile sessiond takes is given its owner, derived from the pin of the root that verified the
+profile's file and the profile's name
+([docs/filesystem-layout.md](../../docs/filesystem-layout.md) § Owners), and sessiond logs it. At
+start it reads the owner registry, which the `owners/` crate decodes, and logs each damaged record;
+an absent registry is one with no owner. It finds and makes no recorded owner until it loads machine
+profiles and spaces (design intent; not yet implemented,
+[#2156](https://github.com/kottlerg/seraph/issues/2156)). The registry's format and rules are
+[docs/owner-registry.md](docs/owner-registry.md)'s.
 
 ---
 
@@ -174,6 +179,7 @@ sessiond/
 │       └── registry.rs    # The registry's walk and its rules
 ├── src/
 │   ├── main.rs            # Startup, the threads and their locks, the dispatch of each endpoint
+│   ├── owners.rs          # The report of the profiles' owners and the owner registry at start
 │   ├── calls.rs           # The calls to procmgr and memmgr, on the calling thread's IPC buffer
 │   ├── profiles.rs        # The read of the profiles, image policy and grants at start
 │   ├── rounds.rs          # The leaders' named rounds and their deadline
@@ -224,7 +230,8 @@ harnesses of each module's `proofs`
 tests decode every profile and image policy the repository ships as sessiond does.
 svctest's `sessiond_profiles` phase reads from sessiond's log that it refused the services layer's
 two profiles validation refuses and started `required` at boot before `dependent`, which requires
-it.
+it, and that it found the owner of `operator`, which svctest derives itself, with no owner registry
+present.
 svctest's `sessiond_operator` phase drives sessiond as an interface, through its
 `sessiond.operator` seed, and as a stop-authority holder: the opens image policy refuses, a boot
 server's session stopped, restarted after its backoff and, its one restart spent, stopped for good,

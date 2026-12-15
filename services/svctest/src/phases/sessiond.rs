@@ -128,7 +128,9 @@ fn holds(bytes: &[u8], text: &str) -> bool
 ///   starts at boot and which image policy binds to an interface, and
 ///   `restart-unbounded`, a restart limit with no backoff;
 /// - `required` started at boot before `dependent`, which requires it,
-///   though its name sorts after and so its file is read after.
+///   though its name sorts after and so its file is read after;
+/// - the owner of `operator` derived with no owner registry present
+///   ([`owner_found_with_no_registry`]).
 fn profiles_phase(caps: &Caps)
 {
     let phase = "sessiond_profiles";
@@ -166,6 +168,50 @@ fn profiles_phase(caps: &Caps)
     assert!(
         dependent.is_some_and(|dependent| dependent < required),
         "{phase}: profile dependent started before the profile it requires"
+    );
+    owner_found_with_no_registry(&history, phase);
+}
+
+/// sessiond's state directory, which its recipe's `state = yes` has svcmgr
+/// make.
+const SESSIOND_STATE_DIR: &str = "/data/machine/state/sessiond";
+
+/// The owner of the image profile `operator`, as sessiond logged it from its
+/// start in `history`: derived by svctest from the pin of the root that
+/// verified the profile's file and the profile's name, while sessiond's state
+/// directory holds no owner registry and sessiond logged it absent.
+fn owner_found_with_no_registry(history: &[(u8, Vec<u8>)], phase: &str)
+{
+    use sessiond_owners::{Label, OwnerId, PATH};
+    use std::os::seraph::{VerifiedRole, namespace_lookup_file, read_verified, root_dir_cap};
+    assert!(
+        std::fs::metadata(SESSIOND_STATE_DIR).is_ok_and(|m| m.is_dir()),
+        "{phase}: no state directory {SESSIOND_STATE_DIR}"
+    );
+    assert!(
+        std::fs::metadata(PATH).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        "{phase}: an owner registry is present at {PATH}"
+    );
+    assert!(
+        history
+            .iter()
+            .any(|(_, bytes)| holds(bytes, "owner registry absent")),
+        "{phase}: sessiond's log holds no \"owner registry absent\""
+    );
+    let path = "/system/config/profiles/operator.profile";
+    let (cap, size) = namespace_lookup_file(root_dir_cap(), path)
+        .unwrap_or_else(|e| panic!("{phase}: look up {path}: {e:?}"));
+    let verified = read_verified(cap, size, path, VerifiedRole::Configuration)
+        .unwrap_or_else(|e| panic!("{phase}: verified read of {path}: {e:?}"));
+    let label = Label::new(OPERATOR_PROFILE).unwrap();
+    let hex = OwnerId::of_image_profile(verified.root_pin(), &label).hex();
+    let line = format!(
+        "profile operator owned by {}",
+        std::str::from_utf8(&hex).unwrap()
+    );
+    assert!(
+        history.iter().any(|(_, bytes)| holds(bytes, &line)),
+        "{phase}: sessiond's log holds no {line:?}"
     );
 }
 

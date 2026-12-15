@@ -50,6 +50,11 @@
 # sessiond's own process, and serve it after the seeds: sessiond creates
 # each session's leader on it.
 #
+# `state = yes` makes svcmgr make sessiond's state directory,
+# /data/machine/state/sessiond, which holds the owner registry
+# (services/sessiond/docs/owner-registry.md); it lies on the root partition,
+# so no session depends on the data partition for it.
+#
 # `namespace = universal`: sessiond reads its configuration and resolves the
 # leader's binary through it, and hands each leader a copy of its root.
 # `restart = on_failure`, `critical = no`: without sessiond the system runs
@@ -68,3 +73,4 @@ stop_source = program
 stop_endpoint = yes
 reserve     = yes
 session_creator = yes
+state       = yes

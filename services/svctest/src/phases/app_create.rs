@@ -360,7 +360,11 @@ fn run(reply: &Reply, what: &str, creator: Option<&Creator>)
 /// Step 3 of the phase, for a job-control handle: the identity app's
 /// child, stopped before its start through a job-control handle narrowed
 /// from its launcher, runs only once the handle continues it, and the
-/// handle's observer is posted the stop, the continue and the end.
+/// handle's observer is posted the stop and the end. The `CONTINUE` is
+/// answered `SUCCESS` and posted before the end, or `INVALID_BADGE` with
+/// nothing posted when the child, which ends as soon as it runs, ended
+/// during the continue (services/procmgr/docs/ipc-interface.md § Label 42:
+/// `CONTINUE`).
 fn job_control_handle(apps: &Apps)
 {
     use procmgr_labels::{
@@ -401,12 +405,25 @@ fn job_control_handle(apps: &Apps)
         None,
         "{PHASE}: {what} ran while stopped"
     );
-    expect_status(job, CONTINUE, "CONTINUE on a job-control handle");
-    queue.expect(
-        OBSERVE_EVENT_CONTINUE,
-        OBSERVE_CAUSE_REQUESTED,
-        "the continue",
+    let reply = call(
+        job,
+        &IpcMessage::new(CONTINUE),
+        "CONTINUE on a job-control handle",
     );
+    match reply.label
+    {
+        procmgr_errors::SUCCESS => queue.expect(
+            OBSERVE_EVENT_CONTINUE,
+            OBSERVE_CAUSE_REQUESTED,
+            "the continue",
+        ),
+        procmgr_errors::INVALID_BADGE =>
+        {}
+        other => panic!(
+            "{PHASE}: CONTINUE on a job-control handle replied {other:#x}, not SUCCESS, or \
+             INVALID_BADGE for an end during the continue"
+        ),
+    }
     queue.expect(OBSERVE_EVENT_END, OBSERVE_CAUSE_EXITED, "the end");
     let reason = super::budget::finish(launcher, what);
     assert_eq!(reason, 0, "{PHASE}: {what} exited with reason {reason:#x}");

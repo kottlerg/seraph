@@ -17,8 +17,10 @@
 //! - a call a child has in flight across its stop completes after the
 //!   `CONTINUE`, with the reply sent while the child was stopped: the child
 //!   does not run until then, a second `STOP` posts nothing, and its
-//!   observer is posted the stop, the continue and its end with its exit
-//!   code; a delegate holding the child's own space cap can neither hold nor
+//!   observer is posted the stop and its end with its exit code; the
+//!   `CONTINUE` is answered `SUCCESS` and posted before the end, or
+//!   `INVALID_BADGE` with nothing posted when the child, which ends as soon
+//!   as it runs, ended during the continue; a delegate holding the child's own space cap can neither hold nor
 //!   release the space while the stop holds it;
 //! - `STOP_SELF` stops the caller until a `CONTINUE`, its stop posted with
 //!   the caller's own cause;

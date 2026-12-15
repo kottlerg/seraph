@@ -741,16 +741,21 @@ delivery, fault delivery, a death post) keeps that source live until its wake co
 
 The kernel records a single **exit reason** at death, every value of which fits
 32 bits, and delivers it whole, as the payload word of the death entry, through the
-thread death-observer surface. It is a flat,
-kernel-owned space partitioned into disjoint ranges so userspace can never forge
-a fault or kill reason — defined once in `syscall_abi`:
+thread death-observer surface. It is a flat space partitioned into disjoint ranges, defined once in
+`syscall_abi`. The kernel's record cannot be forged: `sys_aspace_exit` saturates its code into the
+voluntary range, so no process makes the kernel record a fault or kill reason. The reason procmgr
+posts for an end a process stated by `EXIT_AS` (§ Jobs and Job Control) is the process's own
+statement and never a fault reason: a stated end other than a voluntary exit is posted as
+`EXIT_KILLED`, and the process's observers alone are told that the end was stated
+([procmgr's IPC interface](../services/procmgr/docs/ipc-interface.md#label-48-exit_as)
+§ Label 48: `EXIT_AS`):
 
 | Reason value | Class | Meaning |
 |---|---|---|
 | `0` (`EXIT_VOLUNTARY`) | Voluntary, clean | success — `sys_aspace_exit(0)`, `sys_thread_exit`, `ExitCode::SUCCESS` |
 | `1 ..= 0x0FFF` | Voluntary, code | `sys_aspace_exit(code)` via `encode_exit_code` (saturating); `std::process::exit(n)` / non-zero `ExitCode` |
 | `0x1000 ..= 0x1FFF` (`EXIT_FAULT_BASE + vector` on x86-64, `EXIT_FAULT_BASE + cause` on riscv64, or `EXIT_RUN_LIMIT`, `EXIT_FAULT_BASE + 0x100`) | Fault | unhandled CPU/VM fault or run-limit fault; kernel-terminated |
-| `0x2000` (`EXIT_KILLED`) | Killed | recorded by the kernel as the retained reason of a thread stopped by its `CSpace`/`AddressSpace` teardown (that stop posts no death event; an observer bound afterwards receives the retained reason through the bind); posted by procmgr to a death relay and an end queue for a process a destroy stopped |
+| `0x2000` (`EXIT_KILLED`) | Killed | recorded by the kernel as the retained reason of a thread stopped by its `CSpace`/`AddressSpace` teardown (that stop posts no death event; an observer bound afterwards receives the retained reason through the bind); posted by procmgr to a death relay and an end queue for a process a destroy stopped, and for a process that ended itself by `EXIT_AS` with a cause other than `OBSERVE_CAUSE_EXITED` or a code above `0x0FFF` (`ExitAsRequest::exit_reason`) |
 
 The address space's death surface is the process's terminal-end surface. A process ends at the first
 terminal end of any of its threads, a terminal fault or a `sys_aspace_exit`, whichever thread makes

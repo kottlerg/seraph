@@ -338,10 +338,10 @@ A process is created from an app inside a job of its session:
    handle that starts, ends, observes and controls the process, and reaches neither its namespace
    nor its memory.
 3. **The launch view.** The view service composes the child's view: it refuses a child whose
-   recorded root pin, identifier and seal hash differ from the row a set of the session holds for
-   that identifier, and a `callers = leader` entry launched by a job; reads the manifest under
-   the seal procmgr recorded; grants the asks within the job's ceiling and refers the others to the
-   leader (§ Grants); and installs the view and the granted capabilities in the child.
+   recorded root pin, identifier and seal hash differ from the one row the session's sets agree on
+   for that identifier (§ Discovery), and a `callers = leader` entry launched by a job; reads the
+   manifest under the seal procmgr recorded; grants the asks within the job's ceiling and refers the
+   others to the leader (§ Grants); and installs the view and the granted capabilities in the child.
 4. **Start.** The launcher starts the child.
 
 - **Jobs.** The leader starts each job with a job badge whose ceiling is what the job was granted.
@@ -431,6 +431,12 @@ A session's sets are the image set, the machine set, and from owner scope an own
   entries ([Filesystem Layout](filesystem-layout.md) § Session view).
 - A command name two sets export is refused at its plain name, listed under both qualified names,
   and logged. A second root for one identifier is refused and logged.
+- Two sets that give one identity, (root pin, identifier), different seal hashes name two releases
+  of one app, and the session refuses that identity and logs it, whatever the profile's order: the
+  app is absent from `/apps` and `/commands`, and the view service composes no launch view for
+  it. A set binds an identifier to one release (§ Stores and sets), and no order of sets chooses
+  between releases, so a set that names an older release never runs it under the app's identity.
+  Sets that give one identity the same seal hash name one app.
 - `trust = system machine owner` names the scopes a session accepts: all three by default in an
   interactive profile, system and machine in a server profile. sessiond gives the leader's process
   tree only the named scopes' roots, and the view service refuses a launch from a scope the rule

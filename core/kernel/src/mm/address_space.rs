@@ -2725,8 +2725,13 @@ impl AddressSpace
 
     /// Mark this address space as inactive on a CPU.
     ///
-    /// Called during context switch when switching FROM this address space.
-    /// Clears bit `cpu` in the `active_cpus` bitmask.
+    /// Called by CPU `cpu` during context switch when switching FROM this
+    /// address space, once it has loaded another root: an empty `active_cpus`
+    /// lets a teardown free the root page table
+    /// ([`wait_until_aspace_inactive`](crate::sched::wait_until_aspace_inactive)),
+    /// so the bit must not clear while this root is still in the CPU's
+    /// satp/CR3. Debug builds check that. Clears bit `cpu` in the
+    /// `active_cpus` bitmask.
     ///
     /// # Memory Ordering
     /// Uses Release ordering: ensures all TLB-dependent operations complete
@@ -2734,6 +2739,12 @@ impl AddressSpace
     /// mask (a CPU remains active until it has fully switched away).
     pub fn mark_inactive_on_cpu(&self, cpu: u32)
     {
+        #[cfg(not(test))]
+        debug_assert!(
+            // SAFETY: ring 0 / S-mode, in the context switch (see above).
+            unsafe { crate::arch::current::paging::read_root_phys() } != self.root_phys,
+            "mark_inactive_on_cpu: the space's root is still loaded on this CPU"
+        );
         // Release ordering ensures all TLB-dependent operations
         // complete before we mark inactive, so TLB shootdowns see the correct
         // mask. The clear_cpu is atomic; no data race on the mask.

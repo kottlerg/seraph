@@ -3715,7 +3715,10 @@ pub mod checkpoint {
     /// handle (`std::os::seraph::process::ChildExt::process_handle`), at its
     /// quiesce point, charged to the caller's own memmgr account
     /// (`procmgr_labels::CHECKPOINT`; docs/checkpoint-restore.md
-    /// § Checkpoint).
+    /// § Checkpoint). A request procmgr refuses `BUSY`, while requests that
+    /// wait on servers their senders chose fill its places, is sent again
+    /// after a pause until procmgr answers otherwise or the thread's call
+    /// deadline passes (`ipc::procmgr_busy`).
     ///
     /// # Errors
     /// `ResourceBusy` when the process is at no quiesce point
@@ -3725,7 +3728,9 @@ pub mod checkpoint {
     /// checkpoint mark, so no restore would accept the object
     /// (`NOT_RESTORABLE`); `WouldBlock` when another capture holds the
     /// process's space, or the hold was interrupted, so the caller may ask
-    /// again (`SPACE_HELD`); `OutOfMemory` otherwise; a failed call's error.
+    /// again (`SPACE_HELD`); `OutOfMemory` otherwise; a failed call's error,
+    /// `TimedOut` among them when the call deadline passed while procmgr
+    /// refused the request `BUSY`.
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     pub fn take(process_handle: u64) -> io::Result<Checkpoint> {
         use ipc::procmgr_errors as e;
@@ -3733,15 +3738,22 @@ pub mod checkpoint {
         let account =
             syscall::cap_copy(info.memmgr_endpoint, info.self_cspace, syscall::RIGHTS_EP_SEND)
                 .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-        let msg = ipc::IpcMessage::builder(ipc::procmgr_labels::CHECKPOINT).cap(account).build();
+        let mut msg =
+            ipc::IpcMessage::builder(ipc::procmgr_labels::CHECKPOINT).cap(account).build();
         let ipc_buf = super::current_ipc_buf();
+        // procmgr refuses the request `BUSY` while other requests that wait
+        // on servers their senders chose hold its places; it is sent again
+        // with the account each refusal carries back.
         // SAFETY: the IPC buffer is the calling thread's registered page.
-        let reply = unsafe { super::deadline_call(process_handle, &msg, ipc_buf) };
-        // The account copy is gone whatever the outcome: one the call moved
-        // has a stale handle, whose delete fails, and one a failed call or a
-        // refused transfer left here is freed (docs/ipc-design.md § Message
-        // Format). procmgr deletes one it received.
-        let _ = syscall::cap_delete(account);
+        let reply = unsafe { super::procmgr_busy_call(process_handle, &mut msg, ipc_buf) };
+        // The account copy the last attempt sent, or the last refusal carried
+        // back, is gone whatever the outcome: one the call moved has a stale
+        // handle, whose delete fails, and one a failed call or a refused
+        // transfer left here is freed (docs/ipc-design.md § Message Format).
+        // procmgr deletes one it received.
+        for &cap in msg.caps() {
+            let _ = syscall::cap_delete(cap);
+        }
         let reply =
             reply.map_err(|code| super::call_failed(code, "seraph: checkpoint IPC failed"))?;
         let caps = reply.caps();

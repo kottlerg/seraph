@@ -345,8 +345,11 @@ system can make, which the mark does not replace.
 | `INVALID_ARGUMENT` | `CREATE_RESTORE` | The create carries argv and env (`CREATE_ARGV_ENV`) |
 | `INVALID_ARGUMENT` | `CREATE_RESTORE` | The create asks for a pinned, phys-class or DMA-held process, or memmgr takes the handle for no object handle |
 
-A `CHECKPOINT` is refused as a `SNAPSHOT` is for a missing account, an ended target, a held space
-and a refused allocation, and a restore creation as any create is.
+A `CHECKPOINT` is refused as a `SNAPSHOT` is for a missing account, an ended target, a held space,
+a refused allocation and a bound on the requests that wait on a sender's server that is full
+(`BUSY`, which `checkpoint::take` sends again;
+[procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Requests that wait on a
+sender's server), and a restore creation as any create is.
 
 ---
 

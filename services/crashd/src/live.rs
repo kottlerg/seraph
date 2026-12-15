@@ -397,18 +397,30 @@ impl Object
 /// takes.
 fn snapshot(process: u64, account: u64, authority: u64, ipc_buf: *mut u64) -> Result<Object, Fail>
 {
-    let msg = IpcMessage::builder(procmgr_labels::SNAPSHOT)
+    let mut msg = IpcMessage::builder(procmgr_labels::SNAPSHOT)
         .word(0, process)
         .cap(account)
         .build();
     // A snapshot is not asked for twice: a call that failed may have been
     // served, and its object would be charged to the account until the
-    // requester exits.
+    // requester exits. A `BUSY` refusal served nothing and carried the
+    // account back, and is sent again until the dump's deadline
+    // (ipc::procmgr_busy).
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let reply = unsafe {
-        ipc::ipc_call_within(authority, &msg, ipc_buf, std::os::seraph::call_time_left())
+        ipc::procmgr_busy::call(
+            authority,
+            &mut msg,
+            ipc_buf,
+            std::os::seraph::call_time_left,
+        )
     };
-    let _ = syscall::cap_delete(account);
+    // The account the last attempt sent, or the last refusal carried back:
+    // stale once procmgr received it, crashd's own otherwise.
+    for &cap in msg.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
     let reply = match reply
     {
         Ok(reply) => reply,

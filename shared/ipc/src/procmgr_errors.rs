@@ -126,8 +126,9 @@ pub const NOT_IN_SEAL: u64 = 27;
 /// § Seals and Sets). Nothing was created.
 pub const INTERPRETER_REFUSED: u64 = 28;
 /// `procmgr_labels::CREATE_FROM_FILE`, `procmgr_labels::READ_VERIFIED`,
-/// `procmgr_labels::READ_APP_FILE` or `procmgr_labels::CREATE_FROM_APP`
-/// refused by procmgr's bound on the requests that wait on servers their
+/// `procmgr_labels::READ_APP_FILE`, `procmgr_labels::CREATE_FROM_APP`,
+/// `procmgr_labels::SNAPSHOT` or `procmgr_labels::CHECKPOINT` refused by
+/// procmgr's bound on the requests that wait on servers their
 /// senders chose: the sender has such a request in flight already, or the
 /// bound's total is in flight. Nothing was done; the reply carries back every
 /// capability the request delivered, in the order it carried them, and no

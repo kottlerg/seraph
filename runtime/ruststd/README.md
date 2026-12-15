@@ -582,13 +582,14 @@ interface](../../services/procmgr/docs/ipc-interface.md) § Label 31: `READ_VERI
 [docs/signing.md](../../docs/signing.md) § Verifier Discipline).
 
 procmgr serves one request of a process at a time among those that wait on a server the process
-chose: its verified reads and its spawns (`CREATE_FROM_FILE`), so one process's concurrent reads and
+chose: its verified reads, its spawns (`CREATE_FROM_FILE`) and the checkpoints it takes
+(`CHECKPOINT`, counted under the process the handle names), so one process's concurrent reads and
 spawns are served one after another. procmgr refuses such a request `BUSY` while another of the
-process's is in flight, or while as many as procmgr serves at once are (one fewer for a process
-that is not a fatal service: the last place is kept for the fatal services), and hands back its
-capabilities with the refusal. `read_verified` and `spawn` send the request again with them after a
-pause, `ipc::procmgr_busy`'s, until procmgr answers otherwise or the call deadline passes
-(`TimedOut`, § Call deadline) ([procmgr's IPC
+process's is in flight, or while as many as procmgr serves at once are (one fewer for a process that
+is not a fatal service: the last place is kept for the fatal services), and hands back its
+capabilities with the refusal. `read_verified`, `spawn` and `checkpoint::take` send the request
+again with them after a pause, `ipc::procmgr_busy`'s, until procmgr answers otherwise or the call
+deadline passes (`TimedOut`, § Call deadline) ([procmgr's IPC
 interface](../../services/procmgr/docs/ipc-interface.md) § Requests that wait on a sender's server).
 
 ---
@@ -994,18 +995,18 @@ trust to answer, as crashd bounds a fault's report and a core dump
   `std::process`'s spawn, `std::time::SystemTime::now`, `std::os::seraph::registry::lookup`,
   `std::os::seraph::read_verified`, `std::os::seraph::checkpoint::take`, and the system log
   (`log!`, stderr, a panic's message), whose own bound (`LOG_CALL_TIMEOUT_MS`) the time left
-  shortens. A spawn or a verified read that procmgr refuses `BUSY` is sent again after a pause
-  (§ Verified data files), and not once the deadline has passed. A call that reaches the deadline
-  fails as its API reports a failed call: `io::ErrorKind::TimedOut` where it returns `io::Result`,
-  `UNIX_EPOCH` from `SystemTime::now`, `None` from the registry lookup, and a dropped line from
-  the log. Such a call may have reached its server, which may have acted on it, and whose reply
-  then finds no caller. A spawn's wait for its child's bootstrap requests (§ Bootstrap caps), which
-  is a receive, ends at the deadline too, and fails the spawn `TimedOut`. The runtime thread
-  that a piped `Command::spawn` or a process's first `File::open` starts (§ Runtime threads)
-  makes its registration with procmgr under the caller's deadline, so the call's wait for that
-  thread to reach its wait ends by the deadline too. A registration the deadline cuts before
-  procmgr received it leaves the thread unregistered, and one cut after has been carried out
-  (§ Thread registration). A `File` dropped past
+  shortens. A spawn, a verified read or a checkpoint that procmgr refuses `BUSY` is sent again
+  after a pause (§ Verified data files), and not once the deadline has passed. A call that reaches
+  the deadline fails as its API reports a failed call: `io::ErrorKind::TimedOut` where it returns
+  `io::Result`, `UNIX_EPOCH` from `SystemTime::now`, `None` from the registry lookup, and a
+  dropped line from the log. Such a call may have reached its server, which may have acted on it,
+  and whose reply then finds no caller. A spawn's wait for its child's bootstrap requests
+  (§ Bootstrap caps), which is a receive, ends at the deadline too, and fails the spawn `TimedOut`.
+  The runtime thread that a piped `Command::spawn` or a process's first `File::open` starts
+  (§ Runtime threads) makes its registration with procmgr under the caller's deadline, so the
+  call's wait for that thread to reach its wait ends by the deadline too. A registration the
+  deadline cuts before procmgr received it leaves the thread unregistered, and one cut after has
+  been carried out (§ Thread registration). A `File` dropped past
   the deadline sends no `FS_CLOSE`: the session table keeps its open cap, and the process's next
   `File::open`, or its exit hook, sends the close within a bound of its own for the whole drain
   (`KEPT_CLOSE_DRAIN`) and that thread's deadline, whichever ends first, so a thread with no
@@ -1145,7 +1146,8 @@ signals no more.
   over and a drop releases (`OBJECT_RELEASE`, made again while a stop interrupts it, since nothing
   else releases it). A process at no quiesce point is refused `ResourceBusy`, one whose space
   another capture holds (`SPACE_HELD`, which the caller may ask again on) `WouldBlock`, and one
-  procmgr could not mark (`NOT_RESTORABLE`) `Unsupported`.
+  procmgr could not mark (`NOT_RESTORABLE`) `Unsupported`. A request procmgr refuses `BUSY` is
+  sent again after a pause (§ Verified data files).
 - `CommandExt::restore(object)` makes the next spawn of a `Command` a restore of the checkpoint
   whose handle `object` is (`CREATE_RESTORE`): the spawn sends a copy of the handle, which procmgr
   deletes, and no argv or env, since the restored process has its checkpoint's. That spawn takes

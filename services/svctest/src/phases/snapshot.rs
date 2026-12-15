@@ -498,8 +498,11 @@ pub(super) fn snapshot(procmgr: u64, badge: u64, account: Option<u64>, phase: &s
         Some(cap) => b.cap(cap).build(),
         None => b.build(),
     };
-    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call(procmgr, &msg, current_ipc_buf()) };
+    // Sent again while procmgr refuses it `BUSY`: other senders' requests that
+    // wait on servers they chose can fill procmgr's places for a moment, and a
+    // crashd snapshot, sent on a debug authority with the same badge, is one of
+    // svctest's sender's.
+    let reply = crate::ipc_util::procmgr_call(procmgr, &msg);
     // An account a refused transfer left here is freed; a moved one's handle
     // is stale (docs/ipc-design.md § Message Format).
     if let Some(cap) = account

@@ -235,10 +235,11 @@ service executes as built, since procmgr verified it.
   (`LOG_CALL_TIMEOUT_MS` in `shared/log/src/lib.rs`). (3) Each per-client resource is bounded: a
   process's registered threads in procmgr (`REGISTERED_THREADS_MAX`, refused in
   `services/procmgr/process-table/src/threads.rs`), its requests in flight that wait on servers its
-  sender chose, file creates, verified reads, and reads and creates from an app, one per sender and
-  three in all, so they never hold every request worker, of which senders other than the fatal
-  services (system-reserve drivers and services among them) hold two at most, so they never hold off
-  a fatal service, which procmgr records at its create (`WAITS_MAX` and `OTHERS_MAX` in
+  sender chose, file creates, verified reads, reads and creates from an app, and snapshots and
+  checkpoints, which call an account the sender presents, one per sender and three in all, so
+  they never hold every request worker, of which senders other than the fatal services
+  (system-reserve drivers and services among them) hold two at most, so they never hold off a
+  fatal service, which procmgr records at its create (`WAITS_MAX` and `OTHERS_MAX` in
   `services/procmgr/process-table/src/client_waits.rs`), a device's DMA mappings in devmgr
   (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`), the drivers a session
   reaches on endpoints of its own in vfsd (`MAX_SESSION_DRIVERS` in
@@ -333,15 +334,11 @@ service executes as built, since procmgr verified it.
   create-blob and memory-max decoders ([#1921](https://github.com/kottlerg/seraph/issues/1921))
   carry no property, fuzz target or proof. Every call of a fatal service to a less-trusted server,
   and every per-client resource, that the Mitigations above do not name is a gap until the inventory
-  of [#1922](https://github.com/kottlerg/seraph/issues/1922) lists it with its bound; procmgr's
-  `SNAPSHOT` and `CHECKPOINT` requests call an account the sender presents but are not counted among
-  the requests waiting on servers their senders chose, so four of them whose account names a server
-  that does not answer hold every request worker for up to `ACCOUNT_CALL_TIMEOUT_MS` a call
-  ([#2379](https://github.com/kottlerg/seraph/issues/2379)); procmgr admits the requests waiting on
-  servers their senders chose in no arrival order, so senders other than the fatal services that
-  keep their two places taken with requests on a server that never answers hold off every other
-  such sender, system-reserve drivers and services among them, whose requests wait, or fail at
-  their deadline, for as long as they go on
+  of [#1922](https://github.com/kottlerg/seraph/issues/1922) lists it with its bound; procmgr
+  admits the requests waiting on servers their senders chose in no arrival order, so senders other
+  than the fatal services that keep their two places taken with requests on a server that never
+  answers hold off every other such sender, system-reserve drivers and services among them, whose
+  requests wait, or fail at their deadline, for as long as they go on
   ([#2384](https://github.com/kottlerg/seraph/issues/2384)); no reply from a less-trusted server is
   yet decoded whole under rule 1. The calls known to wait unbounded and to decode their replies in
   place are vfsd's to the block driver

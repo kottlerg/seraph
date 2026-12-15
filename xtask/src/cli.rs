@@ -1330,8 +1330,8 @@ args! {
         pub harness: Option<String>,
 
         /// Verify the K-th of N parts of the crate's harnesses: of Kani's list
-        /// of them, sorted by path, every N-th from the K-th, so the N parts
-        /// take each harness once.
+        /// of them, the ones a deal by weight, heaviest first, gives the K-th
+        /// part, so the N parts take each harness once.
         #[arg(long, value_name = "K/N", requires = "component", conflicts_with = "harness")]
         pub shard: Option<String>,
 

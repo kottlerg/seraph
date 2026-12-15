@@ -84,20 +84,434 @@ const SLOWEST: usize = 10;
 /// The crates CI verifies in more than one job, each with its number of
 /// shards; every other crate is one job. A crate whose harnesses' times sum
 /// to more than about 10 minutes on CI's runner is split into the fewest
-/// shards that keep each shard's sum under about 600 s, so that no job's
-/// proofs take much longer than the rest of a run (docs/testing.md § Bounded
-/// verification); the closing report's time per crate gives the sums, a
+/// shards that keep each shard's sum under 450 s by the times its
+/// [`WEIGHTS`] were taken from, so that no job's proofs pass the 10 minutes
+/// with the runner's spread between runs (docs/testing.md § Bounded
+/// verification, Shards); the closing report's time per crate gives the sums, a
 /// shard run's labelled with its shard. `--plan` fails on an entry that
-/// names no crate holding a harness.
+/// names no crate holding a harness. A split crate's harnesses are dealt to
+/// its shards by their [`WEIGHTS`].
 const SHARDS: &[(&str, usize)] = &[
-    ("app-manifest", 3),
-    ("boot-firmware", 5),
+    ("app-manifest", 4),
+    ("boot-firmware", 3),
     ("devmgr-firmware", 5),
     ("elf", 2),
-    ("fatfs-parse", 4),
+    ("fatfs-parse", 3),
     ("ipc", 12),
-    ("objsig", 3),
+    ("objsig", 5),
 ];
+
+/// The verification time, in whole seconds on CI's runner, of each harness
+/// of a split crate that takes [`WEIGHT_THRESHOLD_SECS`] or more, by its
+/// package and its path in the crate: the weights [`Shard::of`] deals a
+/// crate's harnesses to its shards by, every harness this table does not name
+/// weighing [`DEFAULT_WEIGHT_SECS`]. Taken from the closing report of the
+/// newest run that verified the crate's every shard; a run flags a harness
+/// whose time has moved from its weight, or that has reached the threshold
+/// with no entry ([`weight_flags`]). A host test fails on an entry that names
+/// no harness of the tree. The times of app-manifest, devmgr-firmware,
+/// fatfs-parse and ipc are those of `build-test` run 49513072415, of objsig
+/// run 49272043072, and of boot-firmware and elf run 49258337369.
+const WEIGHTS: &[(&str, &str, u32)] = &[
+    (
+        "app-manifest",
+        "property::proofs::a_list_field_step_is_read_exactly",
+        127,
+    ),
+    (
+        "app-manifest",
+        "property::proofs::a_single_field_step_is_read_exactly",
+        188,
+    ),
+    (
+        "app-manifest",
+        "property::proofs::any_key_is_read_exactly",
+        200,
+    ),
+    (
+        "app-manifest",
+        "property::proofs::every_grant_ask_is_read_exactly",
+        66,
+    ),
+    (
+        "app-manifest",
+        "property::proofs::every_short_ask_is_read_exactly",
+        121,
+    ),
+    (
+        "app-manifest",
+        "property::proofs::every_short_name_or_path_is_read_exactly",
+        141,
+    ),
+    (
+        "app-manifest",
+        "property::proofs::every_short_word_is_read_exactly",
+        127,
+    ),
+    (
+        "app-manifest",
+        "property::proofs::the_command_and_runtime_asks_are_read_exactly",
+        67,
+    ),
+    (
+        "app-manifest",
+        "property::proofs::the_designated_and_namespace_asks_are_read_exactly",
+        124,
+    ),
+    (
+        "app-manifest",
+        "property::proofs::the_first_token_is_read_exactly",
+        96,
+    ),
+    (
+        "app-manifest",
+        "property::proofs::the_read_only_namespace_ask_is_read_exactly",
+        122,
+    ),
+    (
+        "boot-firmware",
+        "dtb::proofs::every_compatible_walk_step_nests_its_nodes",
+        209,
+    ),
+    (
+        "boot-firmware",
+        "dtb::proofs::every_compatible_walk_step_records_its_compatible",
+        64,
+    ),
+    (
+        "boot-firmware",
+        "dtb::proofs::every_compatible_walk_step_records_its_reg",
+        117,
+    ),
+    (
+        "boot-firmware",
+        "dtb::proofs::every_imsic_node_places_its_files_a_page_apart",
+        85,
+    ),
+    (
+        "boot-firmware",
+        "dtb::proofs::every_imsic_node_places_its_files_at_an_overflowing_stride",
+        141,
+    ),
+    (
+        "boot-firmware",
+        "dtb::proofs::every_imsic_node_places_its_files_two_pages_apart",
+        68,
+    ),
+    (
+        "boot-firmware",
+        "dtb::proofs::every_intc_walk_step_records_its_compatible",
+        76,
+    ),
+    (
+        "boot-firmware",
+        "dtb::proofs::every_memory_walk_step_nests_its_nodes",
+        81,
+    ),
+    (
+        "boot-firmware",
+        "dtb::proofs::every_memory_walk_step_records_its_reg",
+        83,
+    ),
+    (
+        "boot-firmware",
+        "numa::proofs::every_domain_add_keeps_the_set_ascending",
+        161,
+    ),
+    (
+        "devmgr-firmware",
+        "aml::proofs::every_descriptor_step_goes_on_or_stops",
+        118,
+    ),
+    (
+        "devmgr-firmware",
+        "aml::proofs::every_extended_named_object_reads_as_its_skip",
+        89,
+    ),
+    (
+        "devmgr-firmware",
+        "aml::proofs::every_external_and_alias_reads_as_its_skip",
+        104,
+    ),
+    (
+        "devmgr-firmware",
+        "aml::proofs::every_irq_descriptor_reports_as_its_resources",
+        198,
+    ),
+    (
+        "devmgr-firmware",
+        "aml::proofs::every_irq_descriptor_with_flags_reports_as_its_resources",
+        352,
+    ),
+    (
+        "devmgr-firmware",
+        "aml::proofs::every_large_descriptor_reports_as_its_resources",
+        66,
+    ),
+    (
+        "devmgr-firmware",
+        "dtb::proofs::every_walk_step_takes_its_cells",
+        232,
+    ),
+    (
+        "devmgr-firmware",
+        "root_routes::proofs::every_prt_entry_reads_as_its_fields",
+        231,
+    ),
+    ("elf", "proofs::every_load_segment_fits_or_is_refused", 91),
+    (
+        "elf",
+        "proofs::every_load_segment_has_its_headers_fields",
+        85,
+    ),
+    ("elf", "proofs::every_load_segment_is_its_header", 100),
+    (
+        "elf",
+        "proofs::the_note_is_located_as_the_walk_finds_it",
+        105,
+    ),
+    (
+        "elf",
+        "proofs::the_relocation_table_is_located_as_its_tags_say",
+        62,
+    ),
+    (
+        "elf",
+        "proofs::the_streamed_note_is_located_as_the_walk_finds_it",
+        98,
+    ),
+    (
+        "fatfs-parse",
+        "proofs::each_long_name_slot_steps_a_removal_scan_name",
+        86,
+    ),
+    (
+        "fatfs-parse",
+        "proofs::each_long_name_slot_steps_a_removal_scan_places",
+        61,
+    ),
+    (
+        "fatfs-parse",
+        "proofs::each_long_name_slot_steps_its_run",
+        77,
+    ),
+    (
+        "fatfs-parse",
+        "proofs::each_other_slot_steps_a_removal_scan_match",
+        205,
+    ),
+    (
+        "fatfs-parse",
+        "proofs::each_other_slot_steps_a_removal_scan_places",
+        173,
+    ),
+    (
+        "fatfs-parse",
+        "proofs::every_composed_numeric_tail_reads_back",
+        99,
+    ),
+    (
+        "fatfs-parse",
+        "proofs::every_directory_slot_holds_the_entry_contract",
+        168,
+    ),
+    (
+        "fatfs-parse",
+        "proofs::every_short_long_name_is_matched",
+        84,
+    ),
+    ("fatfs-parse", "proofs::every_short_name_is_encoded", 77),
+    ("ipc", "bootstrap::proofs::every_round_is_read_exactly", 81),
+    (
+        "ipc",
+        "gate::proofs::every_minter_request_is_read_as_its_minters",
+        64,
+    ),
+    (
+        "ipc",
+        "log_query::proofs::every_slot_entry_is_read_exactly",
+        166,
+    ),
+    (
+        "ipc",
+        "log_query::proofs::every_slot_entry_round_trips",
+        298,
+    ),
+    (
+        "ipc",
+        "log_record::proofs::every_short_record_is_decoded_whole",
+        230,
+    ),
+    (
+        "ipc",
+        "memmgr_capture::proofs::every_destination_is_split_exactly",
+        148,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_app_entry_is_read_back_as_it_was_built",
+        68,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_child_entry_is_read_exactly",
+        105,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_child_entry_round_trips",
+        122,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_process_entry_is_read_exactly",
+        156,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_process_entry_round_trips",
+        135,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_read_app_file_request_is_decoded_in_place",
+        144,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_read_verified_reply_is_decoded_exactly",
+        80,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_take_events_reply_is_read_exactly",
+        94,
+    ),
+    (
+        "ipc",
+        "procmgr_snapshot::proofs::every_checkpoint_is_decoded_exactly",
+        244,
+    ),
+    (
+        "ipc",
+        "procmgr_snapshot::proofs::every_region_entry_is_decoded_exactly",
+        187,
+    ),
+    (
+        "ipc",
+        "procmgr_snapshot::proofs::every_run_entry_is_decoded_exactly",
+        133,
+    ),
+    (
+        "ipc",
+        "procmgr_snapshot::proofs::every_thread_record_round_trips",
+        69,
+    ),
+    (
+        "ipc",
+        "stop_labels::proofs::every_candidate_is_read_exactly",
+        174,
+    ),
+    (
+        "ipc",
+        "stop_labels::proofs::every_candidate_round_trips",
+        122,
+    ),
+    (
+        "ipc",
+        "svcmgr_labels::proofs::every_name_is_read_exactly",
+        65,
+    ),
+    ("ipc", "svcmgr_labels::proofs::every_name_round_trips", 140),
+    (
+        "ipc",
+        "svcmgr_labels::proofs::every_stop_source_is_read_exactly",
+        177,
+    ),
+    (
+        "ipc",
+        "svcmgr_labels::proofs::every_stop_source_round_trips",
+        328,
+    ),
+    (
+        "objsig",
+        "enrol::proofs::every_key_id_is_found_revoked_exactly_when_listed",
+        246,
+    ),
+    (
+        "objsig",
+        "enrol::proofs::every_request_of_version_2_lays_out_as_its_header_says",
+        139,
+    ),
+    (
+        "objsig",
+        "enrol::proofs::every_store_of_version_1_lays_out_as_its_header_says",
+        93,
+    ),
+    (
+        "objsig",
+        "enrol::proofs::every_store_of_version_2_lays_out_as_its_header_says",
+        84,
+    ),
+    (
+        "objsig",
+        "prefix::proofs::every_prefix_is_judged_by_its_form",
+        61,
+    ),
+    (
+        "objsig",
+        "store::proofs::every_anchors_fields_are_checked_as_read",
+        92,
+    ),
+    (
+        "objsig",
+        "trailer::proofs::a_block_of_certificates_cuts_into_its_record_fields",
+        87,
+    ),
+    (
+        "objsig",
+        "trailer::proofs::a_certificate_of_another_length_is_refused",
+        94,
+    ),
+    (
+        "objsig",
+        "trailer::proofs::a_record_with_a_version_2_length_certificate_decodes_its_fields",
+        118,
+    ),
+    (
+        "objsig",
+        "trailer::proofs::a_record_with_a_version_3_length_certificate_decodes_its_fields",
+        139,
+    ),
+    (
+        "objsig",
+        "trailer::proofs::a_record_with_two_certificates_decodes_its_fields",
+        108,
+    ),
+    (
+        "objsig",
+        "trailer::proofs::a_record_without_a_certificate_decodes_its_fields",
+        97,
+    ),
+    (
+        "objsig",
+        "trailer::proofs::every_block_cuts_into_its_record_fields",
+        139,
+    ),
+];
+
+/// The weight of a harness [`WEIGHTS`] does not name: about the mean time, in
+/// the same runs, of the harnesses of the split crates under the threshold.
+const DEFAULT_WEIGHT_SECS: u32 = 11;
+
+/// The verification time, in seconds, from which a harness of a split crate
+/// has its own entry in [`WEIGHTS`].
+const WEIGHT_THRESHOLD_SECS: u32 = 60;
+
+/// How far a measured time may lie from its weight before the run flags it:
+/// past twice the weight or under half of it, and by at least this many
+/// seconds, since the runner's times vary by about a third between runs.
+const WEIGHT_SLACK_SECS: u32 = 30;
 
 /// A crate whose proof harnesses the command runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,12 +613,7 @@ pub fn run(ctx: &BuildContext, args: &KaniArgs) -> Result<()>
             outcomes.len().saturating_sub(proved)
         ));
     }
-    step("Kani: every harness");
-    print!("{}", outcome_table(&outcomes));
-    step(&format!("Kani: the {SLOWEST} slowest harnesses"));
-    print!("{}", outcome_table(&slowest(&outcomes)));
-    step("Kani: time per crate");
-    print!("{}", crate_times(&outcomes, shard));
+    print_closing(&outcomes, shard);
     if !failed.is_empty()
     {
         bail!("{}", failed.join("\n"));
@@ -546,12 +955,16 @@ fn none_affected(changed: &[String]) -> String
 
 // ── Shards and the plan ───────────────────────────────────────────────────────
 
-/// One part of a crate's harnesses: of Kani's list of them, sorted by path
-/// and each once, the ones at the positions `index - 1`, `index - 1 +
-/// count`, `index - 1 + 2 * count`, and so on. The parts of one `count`
-/// take every harness exactly once between them, whatever order Kani lists
-/// them in, and spread a module's harnesses, which are often of like cost,
-/// over the parts.
+/// One part of a crate's harnesses: of Kani's list of them, each once, the
+/// ones a deal by weight gives the part `index` of `count`. The deal takes
+/// the harnesses heaviest first, by path among equal weights, and gives each
+/// to the part whose weights sum least so far, the lowest-numbered among
+/// equals, so the parts' sums of time stay close whatever the order of the
+/// harnesses' paths. The parts of one `count` take every harness exactly once
+/// between them, whatever order Kani lists them in, and depend on nothing but
+/// the paths and the weights, so every job of a run deals alike. With equal
+/// weights the deal is every `count`-th harness by path from the
+/// `index`-th.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Shard
 {
@@ -576,19 +989,32 @@ impl Shard
         }
     }
 
-    /// The part of `names` this shard takes, sorted.
-    fn of(self, names: &[String]) -> Vec<String>
+    /// The part of `names` this shard takes, sorted, each harness weighing
+    /// what `weight` gives for its path.
+    fn of(self, names: &[String], weight: impl Fn(&str) -> u32) -> Vec<String>
     {
-        let mut sorted = names.to_vec();
-        sorted.sort();
-        sorted.dedup();
+        let mut dealt: Vec<(u32, String)> = names.iter().map(|n| (weight(n), n.clone())).collect();
+        dealt.sort_by(|(wa, a), (wb, b)| wb.cmp(wa).then_with(|| a.cmp(b)));
+        dealt.dedup_by(|(_, a), (_, b)| a == b);
+        let mut sums = vec![0u64; self.count];
         let first = self.index.saturating_sub(1);
-        sorted
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| i.checked_rem(self.count) == Some(first))
-            .map(|(_, name)| name)
-            .collect()
+        let mut part = Vec::new();
+        for (w, name) in dealt
+        {
+            // The first of equal sums, so the lowest-numbered part.
+            let Some((lightest, sum)) = sums.iter_mut().enumerate().min_by_key(|(_, sum)| **sum)
+            else
+            {
+                break;
+            };
+            *sum = sum.saturating_add(u64::from(w));
+            if lightest == first
+            {
+                part.push(name);
+            }
+        }
+        part.sort();
+        part
     }
 }
 
@@ -1893,7 +2319,7 @@ fn filter(
         return Ok(Filter::All);
     };
     let names = listed_harnesses(root, &harnessed.package)?;
-    let part = shard.of(&names);
+    let part = shard.of(&names, |path| weight(&harnessed.package, path));
     if part.is_empty()
     {
         bail!(
@@ -2112,6 +2538,96 @@ fn outcome_table(outcomes: &[(String, Outcome)]) -> String
         );
     }
     table
+}
+
+/// The report that closes a run of `outcomes`: every harness, the slowest,
+/// each crate's time (each shard's, for a run of `shard`), and the harnesses
+/// whose time calls for a change to [`WEIGHTS`].
+fn print_closing(outcomes: &[(String, Outcome)], shard: Option<Shard>)
+{
+    step("Kani: every harness");
+    print!("{}", outcome_table(outcomes));
+    step(&format!("Kani: the {SLOWEST} slowest harnesses"));
+    print!("{}", outcome_table(&slowest(outcomes)));
+    step("Kani: time per crate");
+    print!("{}", crate_times(outcomes, shard));
+    let flags = weight_flags(outcomes, SHARDS, WEIGHTS);
+    if !flags.is_empty()
+    {
+        step("Kani: harnesses whose time calls for a change to WEIGHTS");
+        print!("{flags}");
+    }
+}
+
+/// The weight [`WEIGHTS`] gives the harness at `path` in `package`.
+fn weight(package: &str, path: &str) -> u32
+{
+    weight_in(WEIGHTS, package, path)
+}
+
+/// The weight `weights` gives the harness at `path` in `package`, or
+/// [`DEFAULT_WEIGHT_SECS`] when it names none.
+fn weight_in(weights: &[(&str, &str, u32)], package: &str, path: &str) -> u32
+{
+    weights
+        .iter()
+        .find(|(p, h, _)| *p == package && *h == path)
+        .map_or(DEFAULT_WEIGHT_SECS, |(_, _, w)| *w)
+}
+
+/// The harnesses of `outcomes` in a crate `shards` splits whose measured
+/// time calls for a change to `weights`, one line each: one whose time lies
+/// past twice its weight or under half of it, by at least
+/// [`WEIGHT_SLACK_SECS`], and one with no weight of its own whose time reached
+/// [`WEIGHT_THRESHOLD_SECS`]. These name what to update when a shard runs past
+/// its 10 minutes.
+fn weight_flags(
+    outcomes: &[(String, Outcome)],
+    shards: &[(&str, usize)],
+    weights: &[(&str, &str, u32)],
+) -> String
+{
+    let mut flags = String::new();
+    for (package, outcome) in outcomes
+    {
+        let Some(seconds) = outcome.seconds
+        else
+        {
+            continue;
+        };
+        if !shards.iter().any(|(split, _)| split == package)
+        {
+            continue;
+        }
+        let harness = &outcome.harness;
+        match weights
+            .iter()
+            .find(|(p, h, _)| p == package && h == harness)
+        {
+            Some((_, _, weight)) =>
+            {
+                let weight_secs = f64::from(*weight);
+                let off = (seconds - weight_secs).abs() >= f64::from(WEIGHT_SLACK_SECS);
+                if off && (seconds > 2.0 * weight_secs || seconds < weight_secs / 2.0)
+                {
+                    let _ = writeln!(
+                        flags,
+                        "{seconds:>9.1}s  {package}: {harness} (weight {weight}s)"
+                    );
+                }
+            }
+            None if seconds >= f64::from(WEIGHT_THRESHOLD_SECS) =>
+            {
+                let _ = writeln!(
+                    flags,
+                    "{seconds:>9.1}s  {package}: {harness} (no weight, takes {DEFAULT_WEIGHT_SECS}s)"
+                );
+            }
+            None =>
+            {}
+        }
+    }
+    flags
 }
 
 /// Each crate's harnesses and the sum of their verification times, in the
@@ -3850,7 +4366,7 @@ CBMC timed out. You may want to rerun your proof with a larger timeout or       
             for count in 1..=len.saturating_add(2)
             {
                 let mut taken: Vec<String> = (1..=count)
-                    .flat_map(|index| Shard { index, count }.of(&all))
+                    .flat_map(|index| Shard { index, count }.of(&all, |_| DEFAULT_WEIGHT_SECS))
                     .collect();
                 taken.sort();
                 assert_eq!(taken, all, "{len} harnesses in {count} shards");
@@ -3860,8 +4376,190 @@ CBMC timed out. You may want to rerun your proof with a larger timeout or       
         reversed.reverse();
         reversed.push(reversed[0].clone());
         let shard = Shard { index: 2, count: 3 };
-        assert_eq!(shard.of(&reversed), shard.of(&names(7)));
-        assert_eq!(shard.of(&names(7)), ["m::proofs::h01", "m::proofs::h04"]);
+        let even = |_: &str| DEFAULT_WEIGHT_SECS;
+        assert_eq!(shard.of(&reversed, even), shard.of(&names(7), even));
+        assert_eq!(
+            shard.of(&names(7), even),
+            ["m::proofs::h01", "m::proofs::h04"]
+        );
+    }
+
+    // Defect caught: a deal that ignores the weights, so the slow harnesses
+    // of a crate land in one shard and its job runs past its 10 minutes while
+    // the others idle; or a weighted deal that drops or repeats a harness, or
+    // that depends on the order Kani lists them in.
+    #[test]
+    fn a_weighted_deal_spreads_the_heavy_harnesses_and_takes_each_once()
+    {
+        // h00, h03 and h06 heavy: a deal by position puts all three in the
+        // first of three parts.
+        let weight = |path: &str| match path
+        {
+            "m::proofs::h00" | "m::proofs::h03" | "m::proofs::h06" => 300,
+            _ => 10,
+        };
+        let all = names(9);
+        let parts: Vec<Vec<String>> = (1..=3)
+            .map(|index| Shard { index, count: 3 }.of(&all, weight))
+            .collect();
+        for part in &parts
+        {
+            let heavy = part.iter().filter(|name| weight(name) == 300).count();
+            assert_eq!(heavy, 1, "{part:?}");
+            let sum: u32 = part.iter().map(|name| weight(name)).sum();
+            assert_eq!(sum, 320, "{part:?}");
+        }
+        assert_eq!(
+            parts[0],
+            ["m::proofs::h00", "m::proofs::h01", "m::proofs::h05"]
+        );
+        for len in 0..12
+        {
+            let all = names(len);
+            let varied = |path: &str| {
+                u32::from(path.as_bytes().last().copied().unwrap_or(0)).saturating_mul(7) % 50
+            };
+            for count in 1..=len.saturating_add(2)
+            {
+                let mut taken: Vec<String> = (1..=count)
+                    .flat_map(|index| Shard { index, count }.of(&all, varied))
+                    .collect();
+                taken.sort();
+                assert_eq!(taken, all, "{len} harnesses in {count} shards");
+            }
+        }
+        let mut reversed = names(9);
+        reversed.reverse();
+        let shard = Shard { index: 2, count: 3 };
+        assert_eq!(shard.of(&reversed, weight), shard.of(&names(9), weight));
+    }
+
+    // Defect caught: a weight that names a harness the tree no longer has (a
+    // rename, a removal), so the table rots and the harness's successor is
+    // dealt at the default weight unnoticed; or a weight for a crate that is
+    // not split, which no deal reads.
+    #[test]
+    fn every_weight_names_a_harness_of_a_split_crate()
+    {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let crates = super::harnessed(&root).unwrap();
+        for (package, path, _) in WEIGHTS
+        {
+            assert!(
+                SHARDS.iter().any(|(split, _)| split == package),
+                "WEIGHTS entry {package} {path}: the crate is not in SHARDS"
+            );
+            let harnessed = crates
+                .iter()
+                .find(|h| h.package == *package)
+                .unwrap_or_else(|| {
+                    panic!("WEIGHTS entry {package} {path}: no crate holds a harness")
+                });
+            let segments: Vec<&str> = path.split("::").collect();
+            let (name, module) = segments.split_last().unwrap();
+            let module: Vec<&str> = module.iter().copied().filter(|s| *s != "proofs").collect();
+            let src = root.join(&harnessed.dir).join("src");
+            let file = if module.is_empty()
+            {
+                src.join("lib.rs")
+            }
+            else
+            {
+                let flat = src.join(format!("{}.rs", module.join("/")));
+                if flat.exists()
+                {
+                    flat
+                }
+                else
+                {
+                    src.join(module.join("/")).join("mod.rs")
+                }
+            };
+            let text = std::fs::read_to_string(&file).unwrap_or_else(|e| {
+                panic!("WEIGHTS entry {package} {path}: {}: {e}", file.display())
+            });
+            let lines: Vec<&str> = text.lines().map(str::trim).collect();
+            let is_proof = |i: usize, fn_line: &str| {
+                lines[i].starts_with(fn_line)
+                    && lines[..i]
+                        .iter()
+                        .rev()
+                        .take_while(|l| l.starts_with("#["))
+                        .any(|l| *l == "#[kani::proof]")
+            };
+            let written = (0..lines.len()).any(|i| is_proof(i, &format!("fn {name}(")));
+            // A harness a `macro_rules!` declares (`fn $name()` under
+            // `#[kani::proof]`) is named as the first word of a line of the
+            // macro's call.
+            let by_macro = (0..lines.len()).any(|i| is_proof(i, "fn $"))
+                && lines.iter().any(|line| {
+                    line.strip_prefix(name).is_some_and(|rest| {
+                        !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                    })
+                });
+            let declared = written || by_macro;
+            assert!(
+                declared,
+                "WEIGHTS entry {package} {path}: no such harness in {}",
+                file.display()
+            );
+        }
+    }
+
+    // Defect caught: a harness whose time has moved far from its weight, or a
+    // slow one with no weight, left unflagged, so the next shard overrun does
+    // not name what to update; or a flag for a crate no deal weighs, or for
+    // the runner's usual spread.
+    #[test]
+    fn a_time_far_from_its_weight_is_flagged()
+    {
+        let outcome = |harness: &str, seconds: f64| Outcome {
+            harness: harness.to_owned(),
+            verdict: Verdict::Passed,
+            detail: None,
+            seconds: Some(seconds),
+        };
+        let shards = [("split", 3)];
+        let weights = [
+            ("split", "a::proofs::slow", 200),
+            ("split", "a::proofs::small", 40),
+        ];
+        let flagged = |package: &str, harness: &str, seconds: f64| {
+            !weight_flags(
+                &[(package.to_owned(), outcome(harness, seconds))],
+                &shards,
+                &weights,
+            )
+            .is_empty()
+        };
+        // The usual spread, either way.
+        assert!(!flagged("split", "a::proofs::slow", 270.0));
+        assert!(!flagged("split", "a::proofs::slow", 110.0));
+        // Past twice, or under half, its weight.
+        assert!(flagged("split", "a::proofs::slow", 401.0));
+        assert!(flagged("split", "a::proofs::slow", 99.0));
+        // Twice a small weight, but within the slack.
+        assert!(!flagged("split", "a::proofs::small", 69.0));
+        assert!(flagged("split", "a::proofs::small", 85.0));
+        // No weight: flagged from the threshold.
+        assert!(!flagged("split", "a::proofs::other", 59.0));
+        assert!(flagged("split", "a::proofs::other", 60.0));
+        // A crate that is not split.
+        assert!(!flagged("whole", "a::proofs::other", 500.0));
+        let line = weight_flags(
+            &[("split".to_owned(), outcome("a::proofs::other", 75.0))],
+            &shards,
+            &weights,
+        );
+        assert_eq!(
+            line,
+            "     75.0s  split: a::proofs::other (no weight, takes 11s)\n"
+        );
+        assert_eq!(weight_in(&weights, "split", "a::proofs::slow"), 200);
+        assert_eq!(
+            weight_in(&weights, "split", "a::proofs::other"),
+            DEFAULT_WEIGHT_SECS
+        );
     }
 
     // Defect caught: a shard outside its count, or a malformed one, taken

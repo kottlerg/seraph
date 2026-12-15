@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use syscall_abi::SyscallError;
 
+use super::app_view::Views;
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
 
@@ -1348,31 +1349,39 @@ const BUSY_SIBLING_ROLE: &str = "busy-sibling-child";
 const ADMIT_WAIT: Duration = Duration::from_secs(5);
 
 /// procmgr serves at most one request per sender that waits on a server the
-/// sender chose, and a few in all, and refuses one past the bound `BUSY`,
+/// sender chose, at most one per process tree of the senders other than the
+/// fatal services, and a few in all, and refuses one past the bound `BUSY`,
 /// carrying back the request's caps (services/procmgr/docs/ipc-interface.md
 /// § Requests that wait on a sender's server). A thread of svctest serves an
 /// endpoint whose SEND cap is the file cap of a `CREATE_FROM_FILE` another
 /// thread makes, and holds procmgr's first call, the `FS_SESSION` of the
-/// read's session, unanswered. While it is held:
+/// read's session, unanswered ([`SessionStall`]). While it is held:
 ///
 /// - each of [`REFUSAL_ROUNDS`] `CREATE_FROM_FILE` and `READ_VERIFIED`
 ///   requests of svctest is refused `BUSY` at once, and the refusal carries
 ///   back the two caps it carried, in their order, and keeps no copy of them
 ///   ([`expect_busy_returns`]);
-/// - a child of svctest, another sender ([`busy_sibling_child_main`]), has a
-///   `CREATE_FROM_FILE` and a `READ_VERIFIED` admitted.
-/// - the child then holds a create of its own, so two senders other than the
-///   fatal services hold a request each, as many as the bound admits from
-///   them, and the reserve-creator fixture, a sender in the system reserve
-///   that is not a fatal service, is refused `BUSY` too: the place the bound
-///   keeps is the fatal services' alone
-///   (`critical_creates::reserve_create_once`; skipped when the fixture set
-///   does not stage it). The host tests of `process_table::client_waits`
-///   show a fatal service admitted beside full places; svctest has no fatal
-///   sender.
+/// - a child of svctest, another sender of svctest's tree
+///   ([`busy_sibling_child_main`]), has a `CREATE_FROM_FILE` and a
+///   `READ_VERIFIED` refused `BUSY` the same way: the tree holds every place
+///   it may hold, whatever places are free;
+/// - a sender of another tree, the `session-launcher` fixture, whose tree
+///   svcmgr's create of it roots, has a `CREATE_FROM_FILE` that svctest sends
+///   through the fixture's relay on its session creator admitted, and holds
+///   it ([`SessionStall`] on the relay), so two trees hold a request each,
+///   as many as the bound admits from senders other than the fatal services;
+/// - the reserve-creator fixture, a sender of a third tree in the system
+///   reserve that is not a fatal service, is then refused `BUSY` too: the
+///   place the bound keeps is the fatal services' alone
+///   (`critical_creates::reserve_create_once`). The host tests of
+///   `process_table::client_waits` show a fatal service admitted beside full
+///   places, and the order in which waiting trees take freed places; svctest
+///   has no fatal sender.
 ///
-/// The server then refuses the held `FS_SESSION`, the held create fails with
-/// `IO_ERROR`, and svctest's own two requests are admitted again. Last, a
+/// The last two checks are skipped, by a line that names the fixture, under a
+/// fixture set that does not stage it. The servers then refuse the held
+/// `FS_SESSION`s, the held creates fail with `IO_ERROR`, and svctest's own
+/// two requests are admitted again. Last, a
 /// second stalled create ([`ReadStall`]): its file server answers
 /// `FS_SESSION` and `FS_OPEN`, lends the first page of
 /// `/system/tests/fixtures/programs/spawn-target` through `FS_READ_MEMORY`,
@@ -1385,20 +1394,20 @@ const ADMIT_WAIT: Duration = Duration::from_secs(5);
 /// it, so every child must start once the stall ends and exit cleanly. A
 /// closer thread answers procmgr's `FS_CLOSE`, so the close does not wait out
 /// a second bound.
-pub fn procmgr_concurrent_spawn_phase(_: &Caps)
+pub fn procmgr_concurrent_spawn_phase(caps: &Caps)
 {
     use std::process::{Command, Stdio};
 
-    // The second sender starts before svctest holds a request: its spawn is
-    // one of svctest's own creates.
+    // The second sender of svctest's tree starts before svctest holds a
+    // request: its spawn is one of svctest's own creates.
     let sibling = Command::new("/system/tests/svctest")
         .arg(BUSY_SIBLING_ROLE)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
         .spawn()
         .expect("procmgr_concurrent_spawn: spawning the second sender failed");
+    let views = Views::of(caps, "procmgr_concurrent_spawn");
 
-    let held = SessionStall::start();
+    let held = SessionStall::start(startup_info().procmgr_endpoint);
     for _ in 0..REFUSAL_ROUNDS
     {
         expect_busy_returns(
@@ -1420,7 +1429,8 @@ pub fn procmgr_concurrent_spawn_phase(_: &Caps)
         );
     }
 
-    second_sender_beside_held(sibling);
+    same_tree_beside_held(sibling);
+    other_trees_beside_held(views);
 
     held.refuse();
     expect_admitted(
@@ -1470,12 +1480,10 @@ pub fn procmgr_concurrent_spawn_phase(_: &Caps)
     }
 }
 
-/// Run [`procmgr_concurrent_spawn_phase`]'s second sender (`sibling`,
-/// [`busy_sibling_child_main`]) while svctest holds a create: start it, wait
-/// for it to hold a create of its own, check that a system-reserve sender that
-/// is not a fatal service is refused `BUSY`, release it, and check that it
-/// exited 0.
-fn second_sender_beside_held(mut sibling: std::process::Child)
+/// Run [`procmgr_concurrent_spawn_phase`]'s second sender of svctest's tree
+/// (`sibling`, [`busy_sibling_child_main`]) while svctest holds a create:
+/// start it, and check that it exited 0, each of its requests refused `BUSY`.
+fn same_tree_beside_held(mut sibling: std::process::Child)
 {
     use std::io::Write;
 
@@ -1486,49 +1494,53 @@ fn second_sender_beside_held(mut sibling: std::process::Child)
     to_sibling
         .write_all(b"go\n")
         .expect("procmgr_concurrent_spawn: starting the second sender failed");
-    let mut from_sibling = std::io::BufReader::new(
-        sibling
-            .stdout
-            .take()
-            .expect("procmgr_concurrent_spawn: the second sender has no stdout"),
-    );
-    let mut line = String::new();
-    std::io::BufRead::read_line(&mut from_sibling, &mut line)
-        .expect("procmgr_concurrent_spawn: reading the second sender failed");
-    assert_eq!(
-        line, "held\n",
-        "the second sender did not report its held create: a request of another sender was \
-         refused or failed beside svctest's held create"
-    );
-    // Two senders other than the fatal services now hold a request each, as
-    // many as the bound admits from them: a system-reserve sender is one of
-    // them too, and is refused.
-    match super::critical_creates::reserve_create_once("procmgr_concurrent_spawn")
-    {
-        Some(label) => assert_eq!(
-            label,
-            ipc::procmgr_errors::BUSY,
-            "a system-reserve sender's CREATE_FROM_FILE beside two held requests of senders \
-             other than the fatal services replied {label}, not BUSY: it took the fatal \
-             services' place"
-        ),
-        None => super::fixtures::skip(
-            "procmgr_concurrent_spawn (fatal services' place)",
-            svctest_fixtures::Fixture::ReserveCreator,
-        ),
-    }
-    to_sibling
-        .write_all(b"release\n")
-        .expect("procmgr_concurrent_spawn: releasing the second sender failed");
     drop(to_sibling);
     let status = sibling
         .wait()
         .expect("procmgr_concurrent_spawn: waiting for the second sender failed");
     assert!(
         status.success(),
-        "the second sender exited {status}: a request of another sender was refused or failed \
-         beside svctest's held create"
+        "the second sender of svctest's tree exited {status}: one of its requests was not \
+         refused BUSY beside svctest's held create, though the tree holds a place"
     );
+}
+
+/// The senders of other trees beside svctest's held create, when the fixture
+/// set stages the `session-launcher` fixture (`views`): hold a create sent
+/// through the fixture's relay on its session creator, which procmgr counts
+/// as the fixture's, a sender of another tree; check that the reserve-creator
+/// fixture, a sender of a third, is refused `BUSY` beside the two held
+/// requests; then refuse the relayed create.
+fn other_trees_beside_held(views: Views)
+{
+    let Some(relay) = views.launcher()
+    else
+    {
+        Views::skip(
+            "procmgr_concurrent_spawn",
+            "a sender of another tree beside the held create",
+        );
+        return;
+    };
+    let other = SessionStall::start(relay);
+    // Two trees of senders other than the fatal services now hold a request
+    // each, as many as the bound admits from them: a system-reserve sender
+    // of a third tree is one of them too, and is refused.
+    match super::critical_creates::reserve_create_once("procmgr_concurrent_spawn")
+    {
+        Some(label) => assert_eq!(
+            label,
+            ipc::procmgr_errors::BUSY,
+            "a system-reserve sender's CREATE_FROM_FILE beside the held requests of two trees \
+             of senders other than the fatal services replied {label}, not BUSY: it took the \
+             fatal services' place"
+        ),
+        None => super::fixtures::skip(
+            "procmgr_concurrent_spawn (fatal services' place)",
+            svctest_fixtures::Fixture::ReserveCreator,
+        ),
+    }
+    other.refuse();
 }
 
 /// A `READ_VERIFIED` of `len` bytes in the data role, under the canonical
@@ -1727,7 +1739,7 @@ pub(super) fn expect_busy_returns(
     }
 }
 
-/// The held create of [`procmgr_concurrent_spawn_phase`]: a `CREATE_FROM_FILE`
+/// A held create of [`procmgr_concurrent_spawn_phase`]: a `CREATE_FROM_FILE`
 /// whose file server holds procmgr's `FS_SESSION` unanswered until told to
 /// refuse it.
 struct SessionStall
@@ -1740,9 +1752,11 @@ struct SessionStall
 
 impl SessionStall
 {
-    /// Start the server and the create, and return once the server holds
-    /// procmgr's `FS_SESSION`, so the create is admitted and in flight.
-    fn start() -> Self
+    /// Start the server and the create, sent on `target` (procmgr's
+    /// endpoint, or a relay to it) and sent again while procmgr refuses it
+    /// `BUSY`, and return once the server holds procmgr's `FS_SESSION`, so
+    /// the create is admitted and in flight.
+    fn start(target: u64) -> Self
     {
         use std::sync::mpsc;
 
@@ -1782,7 +1796,7 @@ impl SessionStall
             .name("stalled-create".into())
             .spawn(move || {
                 create_call(
-                    startup_info().procmgr_endpoint,
+                    target,
                     ipc::procmgr_labels::CREATE_FROM_FILE,
                     &[STALLED_FILE_SIZE],
                     SPAWN_TARGET_PATH,
@@ -1832,14 +1846,12 @@ impl SessionStall
     }
 }
 
-/// Child role: the second sender of [`procmgr_concurrent_spawn_phase`]. Once
-/// svctest, which holds a request of its own, writes a line to its stdin, it
-/// sends procmgr a `CREATE_FROM_FILE` and a `READ_VERIFIED`, each on a file
-/// server of its own, and checks that procmgr admits both
-/// ([`expect_admitted`]): the bound counts senders apart. It then holds a
-/// create of its own ([`SessionStall`]), writes `held` to its stdout, and
-/// once svctest writes a second line refuses it. Exits 0 when every request
-/// was admitted and the held create failed as refused, and panics otherwise.
+/// Child role: the second sender of svctest's tree in
+/// [`procmgr_concurrent_spawn_phase`]. Once svctest, which holds a request of
+/// its own, writes a line to its stdin, it sends procmgr a `CREATE_FROM_FILE`
+/// and a `READ_VERIFIED`, and checks that procmgr refuses each `BUSY` at once,
+/// carrying back its caps ([`expect_busy_returns`]): the bound admits one
+/// request per tree. Exits 0 when both were refused, and panics otherwise.
 fn busy_sibling_child_main() -> !
 {
     let mut line = String::new();
@@ -1847,35 +1859,23 @@ fn busy_sibling_child_main() -> !
         .read_line(&mut line)
         .expect("busy sibling: reading stdin failed");
     assert_ne!(read, 0, "busy sibling: svctest never started it");
-    expect_admitted(
-        |node| {
+    expect_busy_returns(
+        startup_info().procmgr_endpoint,
+        |caps| {
             create_request(
                 ipc::procmgr_labels::CREATE_FROM_FILE,
                 &[STALLED_FILE_SIZE],
                 SPAWN_TARGET_PATH,
-                &[node],
+                caps,
             )
         },
-        "another sender's CREATE_FROM_FILE beside svctest's held create",
+        "CREATE_FROM_FILE of another sender of svctest's tree beside its held create",
     );
-    expect_admitted(
-        |node| verified_read_request(STALLED_FILE_SIZE, &[node]),
-        "another sender's READ_VERIFIED beside svctest's held create",
+    expect_busy_returns(
+        startup_info().procmgr_endpoint,
+        |caps| verified_read_request(STALLED_FILE_SIZE, caps),
+        "READ_VERIFIED of another sender of svctest's tree beside its held create",
     );
-    let held = SessionStall::start();
-    {
-        use std::io::Write;
-        let mut out = std::io::stdout();
-        out.write_all(b"held\n")
-            .and_then(|()| out.flush())
-            .expect("busy sibling: reporting its held create failed");
-    }
-    line.clear();
-    let read = std::io::stdin()
-        .read_line(&mut line)
-        .expect("busy sibling: reading stdin failed");
-    assert_ne!(read, 0, "busy sibling: svctest never released it");
-    held.refuse();
     std::process::exit(0);
 }
 

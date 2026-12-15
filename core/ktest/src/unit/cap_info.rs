@@ -614,7 +614,10 @@ fn bound_creation_masks(ctx: &TestContext) -> TestResult
         .map_err(|_| "creation_masks: cap_create_aspace failed")?;
     let r = check_mask(
         aspace,
-        syscall_abi::RIGHTS_AS_MAP | syscall_abi::RIGHTS_AS_READ | syscall_abi::RIGHTS_AS_CONTROL,
+        syscall_abi::RIGHTS_AS_MAP
+            | syscall_abi::RIGHTS_AS_READ
+            | syscall_abi::RIGHTS_AS_CONTROL
+            | syscall_abi::RIGHTS_AS_HOLD,
         "creation_masks: address space mint mask mismatch",
     );
     if r.is_err()

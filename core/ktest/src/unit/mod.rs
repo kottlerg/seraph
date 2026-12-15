@@ -966,6 +966,14 @@ pub fn run_all(ctx: &TestContext)
         aspace_hold::insufficient_rights(ctx)
     );
     run_test!(
+        "aspace_hold::hold_right_alone",
+        aspace_hold::hold_right_alone(ctx)
+    );
+    run_test!(
+        "aspace_hold::derive_cannot_add_hold",
+        aspace_hold::derive_cannot_add_hold(ctx)
+    );
+    run_test!(
         "aspace_hold::state_machine",
         aspace_hold::state_machine(ctx)
     );

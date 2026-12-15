@@ -856,7 +856,9 @@ unsafe fn populate_memmgr_info(
 {
     let mm_thread_in_mm =
         syscall::cap_copy(caps.thread, caps.cspace, syscall::RIGHTS_THREAD).ok()?;
-    let mm_aspace_in_mm = syscall::cap_copy(caps.aspace, caps.cspace, syscall::RIGHTS_ALL).ok()?;
+    // Without `RIGHTS_AS_HOLD`, which init, memmgr's space's creator, keeps.
+    let mm_aspace_in_mm =
+        syscall::cap_copy(caps.aspace, caps.cspace, syscall::RIGHTS_AS_DELEGATE).ok()?;
     let mm_cspace_in_mm =
         syscall::cap_copy(caps.cspace, caps.cspace, syscall::RIGHTS_CS_ALL).ok()?;
     // Baseline SchedControl so memmgr can set its own threads' priorities.
@@ -1549,11 +1551,12 @@ unsafe fn populate_procmgr_info(
     // procmgr's own address space without `RIGHTS_AS_READ`: init retyped it
     // from a `PHYS` arena, so it was minted with READ, which would let procmgr
     // translate every page it maps (its children's frames included) with
-    // `SYS_ASPACE_QUERY`. procmgr never queries a mapping.
+    // `SYS_ASPACE_QUERY`. procmgr never queries a mapping. The handout mask
+    // withholds `RIGHTS_AS_HOLD`, which init, the space's creator, keeps.
     let pm_aspace_in_pm = syscall::cap_copy(
         caps.aspace,
         caps.cspace,
-        syscall::RIGHTS_ALL & !syscall::RIGHTS_AS_READ,
+        syscall::RIGHTS_AS_DELEGATE & !syscall::RIGHTS_AS_READ,
     )
     .ok()?;
     let pm_cspace_in_pm =

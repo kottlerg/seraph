@@ -2073,6 +2073,10 @@ grants, or when procmgr's heap or address space refused the capture's own memory
 `procmgr_snapshot` phase snapshots a child whose writer thread never registered, requires a
 capture whose account is a Notification to reply `OUT_OF_MEMORY` and procmgr to log its failed
 step, and checks the refusals without the authority, without an account, and for an exited child.
+It then has a child pass it a copy of the child's own address-space cap, and requires that the copy
+carries no `RIGHTS_AS_HOLD` and that its holds and releases, before and during a `SNAPSHOT` of the
+child, are refused: only procmgr holds a child's space, so no delegate of the child can hold the
+space first and turn a capture into `SPACE_HELD`, nor release the capture's hold.
 
 ### Label 34: `QUIESCE`
 

@@ -816,11 +816,11 @@ pub const SYS_ENDPOINT_BADGE: u64 = 69;
 pub const SYS_MMIO_MERGE: u64 = 70;
 /// `AddressSpace`: stop every thread of an address space without cancelling
 /// any park, and defer every start of one, until [`SYS_ASPACE_RELEASE`],
-/// through a capability carrying [`RIGHTS_AS_CONTROL`]. See
+/// through a capability carrying [`RIGHTS_AS_HOLD`]. See
 /// `core/kernel/docs/syscalls.md` § `SYS_ASPACE_HOLD` (71).
 pub const SYS_ASPACE_HOLD: u64 = 71;
 /// `AddressSpace`: end a [`SYS_ASPACE_HOLD`], starting exactly the threads it
-/// stopped, through a capability carrying [`RIGHTS_AS_CONTROL`]. See
+/// stopped, through a capability carrying [`RIGHTS_AS_HOLD`]. See
 /// `core/kernel/docs/syscalls.md` § `SYS_ASPACE_RELEASE` (72).
 pub const SYS_ASPACE_RELEASE: u64 = 72;
 /// Endpoint: answer whether a capability the caller holds names the endpoint
@@ -1617,11 +1617,27 @@ pub const RIGHTS_AS_MAP: u64 = 1 << 0;
 pub const RIGHTS_AS_READ: u64 = 1 << 1;
 
 /// `AddressSpace`: control authority — permits registering terminal-fault
-/// death observers (`aspace_bind_notification`) and holding and releasing the
-/// space's threads (`SYS_ASPACE_HOLD`, `SYS_ASPACE_RELEASE`). Held by the
-/// object's creator; mask it out of derived copies handed to components that
-/// only need to map within the space.
+/// death observers (`aspace_bind_notification`). Held by the object's
+/// creator; mask it out of derived copies handed to components that only need
+/// to map within the space.
 pub const RIGHTS_AS_CONTROL: u64 = 1 << 2;
+
+/// `AddressSpace`: may hold and release the space's threads
+/// ([`SYS_ASPACE_HOLD`], [`SYS_ASPACE_RELEASE`]).
+///
+/// `SYS_CAP_CREATE_ASPACE` mints it on the creator's capability, and a copy
+/// or derive keeps it only when its mask does. A creator hands no other
+/// process a copy that carries it, the process whose space it is included, so
+/// the creator alone holds and releases the space (docs/capability-model.md
+/// § Address Space).
+pub const RIGHTS_AS_HOLD: u64 = 1 << 3;
+
+/// `AddressSpace`: every right but [`RIGHTS_AS_HOLD`], the mask of each copy
+/// of a space cap its creator hands to another process: the process whose
+/// space it is, or a service that maps into it and captures nothing. A site
+/// that withholds more narrows this mask; none hands out a copy taken with
+/// [`RIGHTS_ALL`] (docs/capability-model.md § Address Space).
+pub const RIGHTS_AS_DELEGATE: u64 = RIGHTS_AS_MAP | RIGHTS_AS_READ | RIGHTS_AS_CONTROL;
 
 // Endpoint ──
 
@@ -2927,6 +2943,19 @@ mod tests
         assert!(cap_handle_gen(1u64 << 63) > CAP_GEN_MASK);
     }
 
+    // The address-space handout mask carries every right but Hold, so a copy
+    // taken with it can neither hold nor release the space, and no other right
+    // of the process's own copy is lost.
+    #[test]
+    fn aspace_delegate_mask_withholds_only_hold()
+    {
+        assert_eq!(RIGHTS_AS_DELEGATE & RIGHTS_AS_HOLD, 0);
+        assert_eq!(
+            RIGHTS_AS_DELEGATE | RIGHTS_AS_HOLD,
+            RIGHTS_AS_MAP | RIGHTS_AS_READ | RIGHTS_AS_CONTROL | RIGHTS_AS_HOLD
+        );
+    }
+
     // Defects guarded: a per-bit rights constant that overlaps another bit of
     // the same capability type (attenuating one right would silently attenuate
     // the other), and a bit at position >= 16 (dropped by the kernel's 16-bit
@@ -2944,7 +2973,12 @@ mod tests
                 RIGHTS_MEM_PHYS,
             ],
             // AddressSpace
-            &[RIGHTS_AS_MAP, RIGHTS_AS_READ, RIGHTS_AS_CONTROL],
+            &[
+                RIGHTS_AS_MAP,
+                RIGHTS_AS_READ,
+                RIGHTS_AS_CONTROL,
+                RIGHTS_AS_HOLD,
+            ],
             // Endpoint
             &[
                 RIGHTS_EP_SEND,

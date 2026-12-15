@@ -259,9 +259,11 @@ before logd's flush on a power-off or reset. sessiond stops opening sessions, so
 `OPEN_SESSION` is refused `SHUTTING_DOWN` and no session is restarted, then ends every session it
 holds. A session not started is ended at once. To each started session's leader it posts
 `TERMINATE_CODE` through procmgr's `INTERRUPT`, which destroys a leader that takes no upcall, and
-waits for the sessions to end up to the longest shutdown grace of their profiles
-(`sessiond_config::policy::shutdown_grace_ms`: `hangup_grace`, clamped to image policy's
-`shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS`); then it ends every session left. To end a
+waits for the sessions to end up to the longest shutdown grace of their profiles, counted from the
+step's start (`sessiond_config::policy::shutdown_grace_ms`: `hangup_grace`, clamped to image
+policy's `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS` less
+`policy::SHUTDOWN_DESTROY_MARGIN_MS`, the time kept for the destroys and the reply); then it ends
+every session left. To end a
 session
 it destroys the leader, procmgr destroys every process below it and posts the relay, and sessiond
 releases the session's nodes. A session another thread is opening is ended by that thread when it

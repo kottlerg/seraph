@@ -114,9 +114,10 @@ policy states each binding and each rank once, in one order: an `interface.<id>`
 `rank.<profile>` line whose name is not above the one before it of its prefix is refused at the
 line, and a second `shutdown_grace_max` is too.
 
-The shutdown step waits for a profile's sessions for `policy::shutdown_grace_ms`: the profile's
-`hangup_grace`, clamped to `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS`, which bounds
-the wait pwrmgr allows sessiond
+The shutdown step waits for a profile's sessions for `policy::shutdown_grace_ms` from its start:
+the profile's `hangup_grace`, clamped to `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS`,
+the wait pwrmgr allows sessiond, less `policy::SHUTDOWN_DESTROY_MARGIN_MS`, which the step keeps
+to destroy the leaders left and to answer
 ([Session Supervision](../../../docs/session-supervision.md#session-end) § Session end).
 
 `policy::check_profile` refuses a profile that starts at boot and that an `interface.<id>`

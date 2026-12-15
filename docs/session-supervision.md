@@ -340,9 +340,10 @@ terminal does.
   ([services/pwrmgr/README.md](../services/pwrmgr/README.md)). From then on sessiond opens no
   session, until pwrmgr finds that the power-off or reset returned and the machine runs on and asks
   it to open sessions again (`RESUME_SESSIONS`). It posts the terminate code to every session and
-  waits for their ends, at most the profile's `hangup_grace` clamped to image policy's
-  `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS`, and then destroys each leader still
-  running.
+  waits for their ends from the step's start, at most the profile's `hangup_grace` clamped to image
+  policy's `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS` less
+  `SHUTDOWN_DESTROY_MARGIN_MS`, and then destroys each leader still running, so the destroys and
+  its answer fall within pwrmgr's bound.
 - **sessiond's death.** procmgr destroys every session with it, servers and clients alike. The
   teardown of sessiond's CSpace revokes nothing ([Capability Model](capability-model.md)
   § Revocation), so the restarted sessiond's first request over each session-minter capability

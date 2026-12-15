@@ -1333,7 +1333,7 @@ const SPAWNS_PER_THREAD: usize = 3;
 
 /// The size the stalled create names for its file: any nonzero size, since
 /// procmgr opens the file before it reads the size.
-const STALLED_FILE_SIZE: u64 = 4096;
+pub(super) const STALLED_FILE_SIZE: u64 = 4096;
 
 /// argv[1] of [`procmgr_concurrent_spawn_phase`]'s second sender; see
 /// [`busy_sibling_child_main`].
@@ -1402,6 +1402,7 @@ pub fn procmgr_concurrent_spawn_phase(_: &Caps)
     for _ in 0..REFUSAL_ROUNDS
     {
         expect_busy_returns(
+            startup_info().procmgr_endpoint,
             |caps| {
                 create_request(
                     ipc::procmgr_labels::CREATE_FROM_FILE,
@@ -1413,6 +1414,7 @@ pub fn procmgr_concurrent_spawn_phase(_: &Caps)
             "CREATE_FROM_FILE beside the held create",
         );
         expect_busy_returns(
+            startup_info().procmgr_endpoint,
             |caps| verified_read_request(STALLED_FILE_SIZE, caps),
             "READ_VERIFIED beside the held create",
         );
@@ -1676,13 +1678,17 @@ impl Probe
     }
 }
 
-/// Make the request `build` makes around two probe caps once, and check that
-/// procmgr refuses it `BUSY` with no data words, carrying back both caps in
+/// Make the request `build` makes around two probe caps once, through
+/// `target`, and check that procmgr refuses it `BUSY` with no data words, carrying back both caps in
 /// the order the request carried them, and keeps no copy of either: once
 /// svctest deletes the cap it got back, a call on its kept SEND fails
 /// `NoReceiver`, which it does only when no cap that may receive on the
 /// endpoint is left anywhere.
-fn expect_busy_returns(build: impl FnOnce(&[u64]) -> ipc::IpcMessage, what: &str)
+pub(super) fn expect_busy_returns(
+    target: u64,
+    build: impl FnOnce(&[u64]) -> ipc::IpcMessage,
+    what: &str,
+)
 {
     let probes = [
         Probe::new(syscall::RIGHTS_ALL),
@@ -1695,7 +1701,7 @@ fn expect_busy_returns(build: impl FnOnce(&[u64]) -> ipc::IpcMessage, what: &str
     let msg = build(&[probes[0].carried, probes[1].carried]);
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call(startup_info().procmgr_endpoint, &msg, ipc_buf) }
+    let reply = unsafe { ipc::ipc_call(target, &msg, ipc_buf) }
         .unwrap_or_else(|e| panic!("{what}: ipc_call failed ({e})"));
     assert_eq!(
         (reply.label, reply.words().len(), reply.caps().len()),

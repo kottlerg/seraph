@@ -4,15 +4,16 @@
 // services/procmgr/src/client_wait.rs
 
 //! procmgr's bound on the requests that wait on servers their senders chose
-//! (`CREATE_FROM_FILE`, `READ_VERIFIED`, `READ_APP_FILE`, `CREATE_FROM_APP`;
-//! services/procmgr/docs/ipc-interface.md § Requests that wait on a sender's
-//! server): one per sender and `process_table::client_waits::WAITS_MAX` in
-//! all, one place of which is kept for the fatal services
-//! (`process_table::client_waits::OTHERS_MAX`), so one request worker never
-//! waits on such a server and no other sender holds the fatal services off. A request is
-//! admitted after its own checks and counted until its handler is done with
-//! the servers; one past the bound is refused `BUSY` before procmgr acts on
-//! it, and the refusal carries back every cap the request delivered.
+//! (`CREATE_FROM_FILE`, `READ_VERIFIED`, `READ_APP_FILE`, `CREATE_FROM_APP`,
+//! `SNAPSHOT`, `CHECKPOINT`; services/procmgr/docs/ipc-interface.md
+//! § Requests that wait on a sender's server): one per sender and
+//! `process_table::client_waits::WAITS_MAX` in all, one place of which is kept
+//! for the fatal services (`process_table::client_waits::OTHERS_MAX`), so one
+//! request worker never waits on such a server and no other sender holds the
+//! fatal services off. A request is admitted after its own checks and counted
+//! until its handler is done with the servers; one past the bound is refused
+//! `BUSY` before procmgr acts on it, and the refusal carries back every cap
+//! the request delivered.
 
 use crate::ProcmgrCtx;
 use ipc::serve::Reply;

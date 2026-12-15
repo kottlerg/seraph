@@ -175,17 +175,25 @@ creates the child only from an object that verifies under that name
 
 ### Requests that wait on a sender's server
 
-Four labels make calls on a server their sender chose: `CREATE_FROM_FILE` and `READ_VERIFIED` on
+Six labels make calls on a server their sender chose: `CREATE_FROM_FILE` and `READ_VERIFIED` on
 the file cap's server (§ Label 13, **Read session**), `READ_APP_FILE` and `CREATE_FROM_APP` on
-the app's directory and the caps its walks return (§ Label 38, § Label 39). Each such call is
+the app's directory and the caps its walks return (§ Label 38, § Label 39), and `SNAPSHOT` and
+`CHECKPOINT` on the account the sender presents, any endpoint it holds, and the object handle the
+account's grant returns (§ Label 33, § Label 35). Each such call is
 bounded in time, but a server that never answers holds the request worker for the whole bound, so
 procmgr bounds these requests per client as well
 ([docs/supervision.md](../../../docs/supervision.md) § Fatal Services, rule 3):
 
-- **The bound.** procmgr counts the requests of the four labels in flight
+- **The bound.** procmgr counts the requests of the six labels in flight
   (`process_table::client_waits`): one per sender badge, and `WAITS_MAX` (3, one fewer than
   `RECV_WORKERS`) in all, so one request worker never waits on such a server, whatever the
-  servers do. A process's own requests of the four labels are therefore served one at a time.
+  servers do. A process's own requests of the six labels are therefore served one at a time. A
+  `CHECKPOINT`, sent on a process handle, is counted under the process the handle names, so a
+  controller's checkpoints of one process are served one at a time. A `SNAPSHOT` is counted under
+  the badge it came on, the debug authority's, which svcmgr mints over identity 0 for every holder
+  (§ Crash Endpoint and Debug Authority): the holders' snapshots, crashd's live cores and
+  svctest's among them, are one sender's, served one at a time and together holding one place at
+  most.
 - **The fatal services' place.** Of the `WAITS_MAX` places, the other senders hold `OTHERS_MAX`
   (2) at most; the last is kept for the fatal services
   ([docs/supervision.md](../../../docs/supervision.md) § Fatal Services): the senders procmgr
@@ -197,7 +205,9 @@ procmgr bounds these requests per client as well
   service among them, is one of the other senders.
 - **Admission.** A request is admitted after its own checks, so a malformed or unauthorised one
   still gets its own refusal code, and before procmgr acts on any cap it carries. It stays counted
-  until its handler is done with the sender's servers, and leaves the count before its reply.
+  until its handler is done with the sender's servers: a create or a read leaves the count before
+  its reply, and a `SNAPSHOT` or a `CHECKPOINT` after it, since a reply procmgr cannot deliver
+  releases the object on its handle, a cap of the account's server (§ Label 33).
 - **`BUSY`.** A request past a bound, its sender's own, the total, or the other senders' places, is
   refused `procmgr_errors::BUSY` (29), and nothing is done for it. The refusal is
   the one reply of procmgr's that disposes of the caps a request delivered by returning them: it
@@ -216,8 +226,9 @@ procmgr bounds these requests per client as well
   then fails its request (`TimedOut`) where the endpoint queue would have served
   it in turn ([docs/threat-model.md](../../../docs/threat-model.md) § IPC Handlers). A refusal that
   carries back another number of caps than the request sent fails the call (`InvalidState`), and the
-  helper deletes the caps it carried. std's spawn and `read_verified`, init, svcmgr, vfsd and
-  sessiond call through it ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md)).
+  helper deletes the caps it carried. std's spawn, `read_verified` and `checkpoint::take`, init,
+  svcmgr, vfsd, sessiond and crashd call through it
+  ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md)).
 
 svctest's `procmgr_concurrent_spawn` phase holds one of its own file creates on a stalled server;
 while it is held, svctest's further file creates and verified reads are refused `BUSY`, each
@@ -228,6 +239,14 @@ fixture, a system-reserve sender that is not a fatal service, is refused `BUSY` 
 is the fatal services' alone. The host tests of `process_table::client_waits` show a fatal service
 admitted beside full places. Once the stall ends,
 svctest's own requests are admitted again.
+
+svctest's `procmgr_capture_bound` phase holds a `SNAPSHOT` of a quiesced child, sent on its debug
+authority, and a `CHECKPOINT` on the child's process handle, each on an account svctest serves that
+leaves procmgr's `REQUEST_MEMORY_CAPS` unanswered. While they are held, a second `SNAPSHOT` on the
+authority and a second `CHECKPOINT` on the handle are refused `BUSY` by their senders' bound, and
+svctest's own file create by the other senders' places, each refusal carrying back the request's
+caps and leaving procmgr no copy; std's `checkpoint::take` of the child, refused meanwhile, is
+admitted and captures the child once the held `CHECKPOINT` fails on its account's refusal.
 
 ### Label 1: `CREATE_PROCESS`
 
@@ -2429,7 +2448,7 @@ svctest itself.
 | label | `procmgr_labels::SNAPSHOT` (33) |
 | caller's cap badge | MUST carry `DEBUG_AUTHORITY` |
 | `data[0]` | The target's process badge |
-| `caps[0]` | A memmgr SEND the sender presents, its own or one handed to it (crashd forwards its live-core requester's, services/crashd/docs/operation.md § Live Core), the **account**: procmgr requests the snapshot's frames on it and seals them through it. procmgr deletes it, and any further cap the message carried, before it replies |
+| `caps[0]` | A memmgr SEND the sender presents, its own or one handed to it (crashd forwards its live-core requester's, services/crashd/docs/operation.md § Live Core), the **account**: procmgr requests the snapshot's frames on it and seals them through it. procmgr deletes any further cap the message carried once the request is checked and admitted, and the account once it has replied; a `BUSY` refusal carries them back instead (§ Requests that wait on a sender's server) |
 
 A debugger or a core writer that needs a consistent copy of a live process's memory asks for one
 here. procmgr finds the target under the table lock and derives copies of its `AddressSpace` cap,
@@ -2511,10 +2530,12 @@ take; `data[0]` the object's pages; and `data[1]` `procmgr_snapshot::SNAPSHOT_CO
 run of the layout is absent, else `0`. A reply procmgr cannot deliver releases the object. Refusals,
 in order: `UNAUTHORIZED` without the authority; `INVALID_ARGUMENT` without `caps[0]`;
 `INVALID_BADGE` when no live process carries the badge, or the target ended during the capture;
-`NOT_ATTACHABLE` for a process that declared itself undebuggable (Label 21); `SPACE_HELD` (20) when
-another capture of the target holds its space, or the hold was interrupted, when nothing was
-captured and the sender may ask again (a stop does not refuse a capture: the capture of a stopped
-process shares the stop's hold and leaves it stopped,
+`NOT_ATTACHABLE` for a process that declared itself undebuggable (Label 21); `BUSY` (29), once the
+checks above pass and before any call on the account, past the bound on the requests that wait on a
+sender's server, the reply carrying back the request's caps (§ Requests that wait on a sender's
+server); `SPACE_HELD` (20) when another capture of the target holds its space, or the hold was
+interrupted, when nothing was captured and the sender may ask again (a stop does not refuse a
+capture: the capture of a stopped process shares the stop's hold and leaves it stopped,
 [docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Stop and Capture Holds); `LIMIT`
 (21) when the max of the account's budget node or of an ancestor refused its frames; and
 `OUT_OF_MEMORY` when the account refused a request otherwise, failed a call or did not answer within
@@ -2563,7 +2584,7 @@ the Notification of a refused request.
 |---|---|
 | label | `procmgr_labels::CHECKPOINT` (35) |
 | caller's cap | A process handle (§ Messages), which names the process |
-| `caps[0]` | The **account**, a memmgr SEND as `SNAPSHOT` takes one (§ Label 33). procmgr deletes any further cap the message carried before it replies, and the account once it has replied |
+| `caps[0]` | The **account**, a memmgr SEND as `SNAPSHOT` takes one (§ Label 33). procmgr deletes any further cap the message carried once the request is checked and admitted, and the account once it has replied; a `BUSY` refusal carries them back instead (§ Requests that wait on a sender's server) |
 
 The process's controller, a holder of its process handle, takes a checkpoint of it at its quiesce
 point here ([docs/checkpoint-restore.md](../../../docs/checkpoint-restore.md#checkpoint)
@@ -2592,8 +2613,9 @@ signalling nothing; an incomplete capture is not marked. Refusals, in order: `UN
 that is not a process handle, a launcher handle being refused before that by the request gate with
 `ipc::gate::REQUEST_REFUSED` (§ Messages); `INVALID_ARGUMENT` without `caps[0]`; `INVALID_BADGE`
 when no live process carries the badge, or the process ended during the capture; `NOT_QUIESCED` (22)
-when the process is at no quiesce point, or left the one procmgr found before the hold;
-`SPACE_HELD`, `LIMIT` and `OUT_OF_MEMORY` as for `SNAPSHOT`; and `NOT_RESTORABLE` when memmgr
+when the process is at no quiesce point, or left the one procmgr found before the hold; `BUSY`,
+counted under the process the handle names, `SPACE_HELD`, `LIMIT` and `OUT_OF_MEMORY` as for
+`SNAPSHOT`; and `NOT_RESTORABLE` when memmgr
 refuses the mark. svctest's `procmgr_checkpoint` phase checkpoints a quiesced child and reads the
 section back, and checks the refusals of a child at no point, after its point ended and after a
 point that timed out, without an account, on a cap that is no process handle, and of a pinned

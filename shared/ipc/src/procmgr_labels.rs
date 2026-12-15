@@ -1210,8 +1210,12 @@ pub const MAKE_PRIVATE: u64 = 32;
 /// the max of the account's budget node or of an ancestor refused its frames;
 /// `OUT_OF_MEMORY` when the account refused otherwise or failed a call,
 /// granted a run procmgr refuses, or the object would take more grants than
-/// one seal names. Specified in `services/procmgr/docs/ipc-interface.md` § Label 33:
-/// `SNAPSHOT`.
+/// one seal names; `procmgr_errors::BUSY`, after the checks before the
+/// capture and before any call on the account, when the sender has a request
+/// that waits on a server it chose in flight, or procmgr's total of such
+/// requests is, the reply carrying back the request's caps
+/// (`crate::procmgr_busy`). Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 33: `SNAPSHOT`.
 pub const SNAPSHOT: u64 = 33;
 
 /// Enter or end the sender's quiesce point, where it consents to a
@@ -1244,8 +1248,10 @@ pub const QUIESCE: u64 = 34;
 /// other than a process handle; `INVALID_ARGUMENT` without `caps[0]`;
 /// `INVALID_BADGE` when the process ended before or during the capture;
 /// `NOT_QUIESCED` when it is at no quiesce point, or left it before the
-/// hold; `SPACE_HELD`, `LIMIT` and `OUT_OF_MEMORY` as for [`SNAPSHOT`];
-/// `NOT_RESTORABLE` when memmgr refused the mark, the object released.
+/// hold; `SPACE_HELD`, `LIMIT`, `OUT_OF_MEMORY` and `procmgr_errors::BUSY`
+/// as for [`SNAPSHOT`], the request counted under the process the handle
+/// names; `NOT_RESTORABLE` when memmgr refused the mark, the object
+/// released.
 /// Specified in `services/procmgr/docs/ipc-interface.md` § Label 35:
 /// `CHECKPOINT`.
 pub const CHECKPOINT: u64 = 35;

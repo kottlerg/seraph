@@ -5,8 +5,9 @@
 
 //! A request to procmgr that its bound on the requests waiting on servers
 //! their senders chose can refuse: `procmgr_labels::CREATE_FROM_FILE`,
-//! `procmgr_labels::READ_VERIFIED`, `procmgr_labels::READ_APP_FILE` and
-//! `procmgr_labels::CREATE_FROM_APP` (services/procmgr/docs/ipc-interface.md
+//! `procmgr_labels::READ_VERIFIED`, `procmgr_labels::READ_APP_FILE`,
+//! `procmgr_labels::CREATE_FROM_APP`, `procmgr_labels::SNAPSHOT` and
+//! `procmgr_labels::CHECKPOINT` (services/procmgr/docs/ipc-interface.md
 //! § Requests that wait on a sender's server).
 //!
 //! procmgr serves one such request per sender at a time, and a few in all, so

@@ -208,9 +208,10 @@ service executes as built, since procmgr verified it.
   emergency writes to the serial driver (`services/svcmgr/src/emergency.rs`); and every log call
   (`LOG_CALL_TIMEOUT_MS` in `shared/log/src/lib.rs`). (3) Each per-client resource is bounded: a
   process's registered threads in procmgr (`REGISTERED_THREADS_MAX`, refused in
-  `services/procmgr/process-table/src/threads.rs`), its app requests in flight, reads and creates
-  from an app, one per sender and three in all, so they never hold every request worker (`WAITS_MAX`
-  in `services/procmgr/process-table/src/client_waits.rs`), a device's DMA mappings in devmgr
+  `services/procmgr/process-table/src/threads.rs`), its requests in flight that wait on servers its
+  sender chose, file creates, verified reads, and reads and creates from an app, one per sender and
+  three in all, so they never hold every request worker (`WAITS_MAX` in
+  `services/procmgr/process-table/src/client_waits.rs`), a device's DMA mappings in devmgr
   (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`), the drivers a session
   reaches on endpoints of its own in vfsd (`MAX_SESSION_DRIVERS` in
   `services/vfsd/session/src/drivers.rs`), and the per-session endpoints a filesystem driver serves
@@ -298,10 +299,10 @@ service executes as built, since procmgr verified it.
   carry no property, fuzz target or proof. Every call of a fatal service to a less-trusted server,
   and every per-client resource, that the Mitigations above do not name is a gap until the inventory
   of [#1922](https://github.com/kottlerg/seraph/issues/1922) lists it with its bound; procmgr's
-  `CREATE_FROM_FILE` and `READ_VERIFIED` requests count among the requests waiting on servers their
-  senders chose but are bounded neither per sender nor in all, so four of them whose file
-  capabilities name a server that does not answer hold every request worker for up to
-  `FILE_CAP_CALL_TIMEOUT_MS` a call ([#2375](https://github.com/kottlerg/seraph/issues/2375)); no
+  `SNAPSHOT` and `CHECKPOINT` requests call an account the sender presents but are not counted among
+  the requests waiting on servers their senders chose, so four of them whose account names a server
+  that does not answer hold every request worker for up to `ACCOUNT_CALL_TIMEOUT_MS` a call
+  ([#2379](https://github.com/kottlerg/seraph/issues/2379)); no
   reply from a less-trusted server is yet decoded whole under rule 1. The calls known to wait
   unbounded and to decode their replies in place are vfsd's to the block driver
   (`services/vfsd/src/partition.rs`, and `BLK_RETIRE_PARTITION` and `REGISTER_PARTITION` in

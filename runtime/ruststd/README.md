@@ -581,6 +581,16 @@ refusal maps to an `io::ErrorKind`: `InvalidData` for a file that does not verif
 interface](../../services/procmgr/docs/ipc-interface.md) § Label 31: `READ_VERIFIED`;
 [docs/signing.md](../../docs/signing.md) § Verifier Discipline).
 
+procmgr serves one request of a process at a time among those that wait on a server the process
+chose: its verified reads and its spawns (`CREATE_FROM_FILE`), so one process's concurrent reads
+and spawns are served one after another. procmgr refuses such a request `BUSY` while another of
+the process's is in flight, or while as many as procmgr serves at once are, and hands back its
+capabilities with the refusal. `read_verified` and `spawn` send the request again with them after a
+pause, `ipc::procmgr_busy`'s, until procmgr answers otherwise or the call deadline passes
+(`TimedOut`, § Call deadline) ([procmgr's IPC
+interface](../../services/procmgr/docs/ipc-interface.md) § Requests that wait on a sender's
+server).
+
 ---
 
 ## Directory entries
@@ -984,8 +994,9 @@ trust to answer, as crashd bounds a fault's report and a core dump
   `std::process`'s spawn, `std::time::SystemTime::now`, `std::os::seraph::registry::lookup`,
   `std::os::seraph::read_verified`, `std::os::seraph::checkpoint::take`, and the system log
   (`log!`, stderr, a panic's message), whose own bound (`LOG_CALL_TIMEOUT_MS`) the time left
-  shortens. A call that reaches the deadline fails
-  as its API reports a failed call: `io::ErrorKind::TimedOut` where it returns `io::Result`,
+  shortens. A spawn or a verified read that procmgr refuses `BUSY` is sent again after a pause
+  (§ Verified data files), and not once the deadline has passed. A call that reaches the deadline
+  fails as its API reports a failed call: `io::ErrorKind::TimedOut` where it returns `io::Result`,
   `UNIX_EPOCH` from `SystemTime::now`, `None` from the registry lookup, and a dropped line from
   the log. Such a call may have reached its server, which may have acted on it, and whose reply
   then finds no caller. A spawn's wait for its child's bootstrap requests (§ Bootstrap caps), which

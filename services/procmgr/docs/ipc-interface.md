@@ -107,6 +107,46 @@ creates the child only from an object that verifies under that name
   copied into the child's own frames, or into its binary's image object
   ([README.md](../README.md#image-sharing) § Image Sharing), whether the create succeeds or fails.
 
+### Requests that wait on a sender's server
+
+Four labels make calls on a server their sender chose: `CREATE_FROM_FILE` and `READ_VERIFIED` on
+the file cap's server (§ Label 13, **Read session**), `READ_APP_FILE` and `CREATE_FROM_APP` on
+the app's directory and the caps its walks return (§ Label 38, § Label 39). Each such call is
+bounded in time, but a server that never answers holds the request worker for the whole bound, so
+procmgr bounds these requests per client as well
+([docs/supervision.md](../../../docs/supervision.md) § Fatal Services, rule 3):
+
+- **The bound.** procmgr counts the requests of the four labels in flight
+  (`process_table::client_waits`): one per sender badge, and `WAITS_MAX` (3, one fewer than
+  `RECV_WORKERS`) in all, so one request worker never waits on such a server, whatever the
+  servers do. A process's own requests of the four labels are therefore served one at a time.
+- **Admission.** A request is admitted after its own checks, so a malformed or unauthorised one
+  still gets its own refusal code, and before procmgr acts on any cap it carries. It stays counted
+  until its handler is done with the sender's servers, and leaves the count before its reply.
+- **`BUSY`.** A request past the bound, its sender's own or the total, is refused
+  `procmgr_errors::BUSY` (29), and nothing is done for it. The refusal is the one reply of
+  procmgr's that disposes of the caps a request delivered by returning them: it carries back
+  exactly the caps the request delivered, in the order the request carried them, never a derived
+  or substituted one, and no data word, so procmgr keeps nothing of the request. A refusal the
+  sender cannot take (its `CSpace` cannot hold the caps, or it is gone) leaves the caps with
+  procmgr, which deletes them; the sender's call then fails. Every other refusal of these labels,
+  the request gate's `REQUEST_REFUSED` among them, deletes the caps as § Capability Transfer
+  says.
+- **The callers.** A refusal delays a request as a queue on procmgr's endpoint would, and fails
+  none: every caller sends these labels through `ipc::procmgr_busy::call`, which sends the
+  request again with the caps the refusal carried back, after a pause of `PAUSE_FIRST_MS` (1 ms)
+  doubling to at most `PAUSE_MAX_MS` (16 ms), until procmgr answers otherwise or the caller's
+  deadline passes. A refusal that carries back another number of caps than the request sent fails
+  the call (`InvalidState`), and the helper deletes the caps it carried. std's spawn and
+  `read_verified`, init, svcmgr, vfsd and sessiond call through it
+  ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md)).
+
+svctest's `procmgr_concurrent_spawn` phase holds one of its own file creates on a stalled server;
+while it is held, svctest's further file creates and verified reads are refused `BUSY`, each
+refusal carrying back the request's caps and leaving procmgr no copy, and a child of svctest,
+another sender, has a file create and a verified read admitted. Once the stall ends, svctest's own
+requests are admitted again.
+
 ### Label 1: `CREATE_PROCESS`
 
 Create a new process from a signed object in a Memory cap, a boot module's. The process is
@@ -737,7 +777,9 @@ cap and on its open (`FS_SESSION`, `FS_OPEN`, `FS_READ_MEMORY`, `FS_RELEASE_MEMO
 answered by then fails the create with `IO_ERROR`, as a refused one does, and an unanswered release
 or close is given up as a failed one is. procmgr makes no further read of the file once one has
 failed or gone unanswered, so a server that stops answering costs the create one such wait on its
-reads.
+reads. The create is one of the requests that wait on a sender's server, admitted after
+`CREATE_PROCESS`'s checks or refused `BUSY` with its caps (§ Requests that wait on a sender's
+server).
 
 **Reply (success):** as for `CREATE_PROCESS` (data[0] the max the child's
 budget node took, cap[0] process handle, cap[1] child `Thread` cap, and, with
@@ -761,6 +803,7 @@ included, as for `CREATE_PROCESS`.
 | 21 | `LIMIT` | As for `CREATE_PROCESS` (§ Label 1), or the max of the read session's node or of an ancestor's refused the session, the open or a read (**Read session**) |
 | 23 | `NOT_RESTORABLE` | With `CREATE_RESTORE`: the object carries no checkpoint mark, or is not a complete checkpoint of the verified body (**Restore**, § Label 1) |
 | 24 | `RELEASE_NOT_SERVED` | As for `CREATE_PROCESS` (§ Image Verification) |
+| 29 | `BUSY` | The sender has a request that waits on a server it chose in flight, or `WAITS_MAX` such requests are in flight; the reply carries back the request's caps (§ Requests that wait on a sender's server) |
 
 ### Label 25: `BIND_DEATH_OBSERVER`
 
@@ -927,7 +970,8 @@ request's layout names it. procmgr deletes the caps a layout does not name
 `DESTROY_CHILD`, `INIT_TEARDOWN_DONE`, and unknown opcodes), and every cap of a refused request, a
 refused `REGISTER_THREAD`'s thread cap among them, except the init-reap
 refusals of an un-badged sender that keep caps init may still be running on
-(§ `REGISTER_INIT_TEARDOWN`). A padded or refused request from any badged sender
+(§ `REGISTER_INIT_TEARDOWN`), and the `BUSY` refusal, which carries the caps back (§ Requests that
+wait on a sender's server). A padded or refused request from any badged sender
 therefore cannot grow procmgr's CSpace. Replies to the calls procmgr makes on a
 caller-supplied file cap are treated the same way: procmgr deletes every reply
 cap it does not use.
@@ -1620,22 +1664,25 @@ procmgr serves it as follows:
    request in the driver role from a sender whose signature policy does not load drivers is refused
    with `UNAUTHORIZED` before any read. A request sent on a process handle, which names another
    process, is refused with `UNAUTHORIZED` (§ Messages), and one whose badge names no live process
-   with `INVALID_BADGE`. Every cap past cap[0] is deleted at once.
+   with `INVALID_BADGE`. Each of these refusals deletes every cap the request carried.
 2. **The account.** Under the table lock procmgr derives a copy of the sender's memmgr SEND from its
    table entry, so the copy is charged to the sender: its budget bounds it, and a teardown of the
    sender that deletes the entry's slot meanwhile cannot hand the request another cap. A sender
    procmgr registered with no memmgr SEND is refused with `OUT_OF_MEMORY`.
-3. **One copy.** With no lock held, procmgr opens the file (`FS_OPEN`) in a read session charged to
+3. **Admission.** The read is one of the requests that wait on a sender's server: admitted here,
+   or refused `BUSY` with its caps (§ Requests that wait on a sender's server). Every cap past
+   cap[0] is deleted once it is admitted.
+4. **One copy.** With no lock held, procmgr opens the file (`FS_OPEN`) in a read session charged to
    the sender's account (§ Label 13, **Read session**), reads it once, `[0,
    length)`, one `FS_READ_MEMORY` at a time, into one run of frames it requests on the sender's
    account (`REQUIRE_CONTIGUOUS`) and maps in its own address space alone, and closes it, as
    `CREATE_FROM_FILE` reads an image (§ Label 13, its bounds on every call on the file cap
    included). The file cap is deleted on every path.
-4. **Verify.** procmgr verifies the copy against the trust store in the one role the request
+5. **Verify.** procmgr verifies the copy against the trust store in the one role the request
    names, under the requested name, for this build's architecture. A refusal
    replies `SIGNATURE_REFUSED` and logs one warning naming the name and the verifier's reason, as
    an image's does; the run returns to the sender's account.
-5. **Hand over.** procmgr derives a Memory cap on the run carrying `RIGHTS_MEM_MAP` alone, unmaps
+6. **Hand over.** procmgr derives a Memory cap on the run carrying `RIGHTS_MEM_MAP` alone, unmaps
    the run from its own address space and deletes its own cap, so no process but memmgr holds a cap
    that can write it, and replies with the derived cap. A reply the sender cannot take (it is gone,
    or its `CSpace` is full) leaves the cap with procmgr, which deletes it and releases the run to
@@ -1666,6 +1713,7 @@ record.
 | 13 | `UNAUTHORIZED` | Sent on a process handle (§ Messages), or the role is the driver role and the sender's signature policy does not load drivers |
 | 18 | `SIGNATURE_REFUSED` | The copy does not verify in the requested role under the name |
 | 21 | `LIMIT` | The max of the sender's budget node or of an ancestor refused the run (`memmgr_errors::LIMIT`), or the read session, its open or a read (§ Label 13, **Read session**) |
+| 29 | `BUSY` | As for `CREATE_FROM_FILE` (§ Label 13) |
 
 svctest's `procmgr_read_verified` phase reads its data-role fixture back and checks the copy's
 charge, that the read session's charge has left the sender's subtree when the reply arrives, and
@@ -1706,11 +1754,8 @@ procmgr serves it as follows:
    signature policy does not hold the app role is refused with `UNAUTHORIZED`, one whose badge
    names no live process with `INVALID_BADGE`, and the account is taken as for `READ_VERIFIED`
    (§ Label 31, step 2).
-3. **One request per sender.** procmgr counts the requests waiting on servers their senders chose
-   (`process_table::client_waits`): a sender with an app request in flight, or a request past
-   `WAITS_MAX` (3, one fewer than `RECV_WORKERS`) waiting in all, is refused with `LIMIT`.
-   `CREATE_FROM_FILE` and `READ_VERIFIED` count in the total and are never refused by it, so an
-   app request never takes the last request worker.
+3. **Admission.** The read is one of the requests that wait on a sender's server: admitted here,
+   or refused `BUSY` with its cap (§ Requests that wait on a sender's server).
 4. **Deadline.** Every call the read makes on the directory, and on each cap its walks return, is
    bounded by what remains of the request's deadline (`APP_REQUEST_DEADLINE_MS`, 30 s from its
    start) and by `FILE_CAP_CALL_TIMEOUT_MS` (10 s); one that fails or goes unanswered fails the
@@ -1756,10 +1801,11 @@ map-only Memory cap. The sender maps it, reads it and releases it as a `READ_VER
 | 11 | `MAP_FAILED` | As for `READ_VERIFIED` |
 | 13 | `UNAUTHORIZED` | The sender's signature policy does not hold the app role |
 | 18 | `SIGNATURE_REFUSED` | The seal object is empty or past `SEAL_OBJECT_MAX`, does not split into a body and a trailer, does not verify in the app role under the pin and an identifier its records name, or its root does not parse |
-| 21 | `LIMIT` | The sender has an app request in flight, or `WAITS_MAX` requests wait on servers their senders chose; or as for `READ_VERIFIED` |
+| 21 | `LIMIT` | As for `READ_VERIFIED` |
 | 25 | `SEAL_MISMATCH` | The seal's body's SHA-512 is not the seal hash |
 | 26 | `FILE_MISMATCH` | The directory lacks the file, the seal or a sub-listing the seal names (or a component of its path is not a directory), or the file differs from its line in length or SHA-512, or a sub-listing from its reference |
 | 27 | `NOT_IN_SEAL` | The seal lists no line at the path |
+| 29 | `BUSY` | As for `CREATE_FROM_FILE` (§ Label 13) |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request (step 1) |
 
 svctest's `procmgr_app_read` phase finds each app of the fixtures set by its row, reads a program
@@ -1817,10 +1863,10 @@ procmgr serves it as follows:
    argv and env are checked as for `CREATE_PROCESS` (§ Label 1). A creator whose signature policy
    does not hold the app role is refused with `UNAUTHORIZED`, and so is a request for its own
    program from a creator with no recorded identity.
-3. **One request per sender, and the deadline.** The create counts as its sender's one app request
-   in flight, refused with `LIMIT` as `READ_APP_FILE` is (§ Label 38, step 3), and every call it
-   makes on a directory, and on each cap its walks return, is bounded by the request's deadline as
-   that label's are (step 4).
+3. **Admission, and the deadline.** The create is one of the requests that wait on a sender's
+   server: admitted after the checks above, or refused `BUSY` with its caps (§ Requests that wait
+   on a sender's server). Every call it makes on a directory, and on each cap its walks return, is
+   bounded by the request's deadline as `READ_APP_FILE`'s are (§ Label 38, step 4).
 4. **The child.** procmgr registers the child with memmgr and builds it as for `CREATE_PROCESS`;
    every read below is made into frames on the child's account, as `CREATE_FROM_FILE` reads its
    object.
@@ -1889,6 +1935,7 @@ does, the creator can rewrite the child's code and registers through these caps 
 | 26 | `FILE_MISMATCH` | As for `READ_APP_FILE`, for a seal, a sub-listing or the executable |
 | 27 | `NOT_IN_SEAL` | The seal holds no entry of the name, or the executable's line is absent or not of the program role |
 | 28 | `INTERPRETER_REFUSED` | The interpreter flag disagrees with the entry, or the interpreter's seal does not verify under the entry's triple or holds no entry of its name marked `interpreter` and uninterpreted |
+| 29 | `BUSY` | As for `CREATE_FROM_FILE` (§ Label 13) |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request (step 1) |
 
 `CREATE_FROM_FILE`'s other codes (`INVALID_ELF`, `MAP_FAILED`, `INSUFFICIENT_RIGHTS`,

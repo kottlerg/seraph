@@ -442,11 +442,11 @@ past which the create, or the verified read (`READ_VERIFIED`), fails with `IO_ER
 ([docs/ipc-interface.md](docs/ipc-interface.md) § Label 13: `CREATE_FROM_FILE`). An app read
 (`READ_APP_FILE`) and a create from an app (`CREATE_FROM_APP`) wait on the directory servers their
 sender chose in the same way, each call bounded by what remains of the request's 30 s deadline
-(`APP_REQUEST_DEADLINE_MS`) as well. A sender has one app request in flight at most, and an app
-request is refused while three requests wait on servers their senders chose, file creates and
-verified reads counted among them, so app requests never take the last worker
-(`process_table::client_waits`; [docs/ipc-interface.md](docs/ipc-interface.md) § Label 38:
-`READ_APP_FILE`, § Label 39: `CREATE_FROM_APP`). A `SNAPSHOT`
+(`APP_REQUEST_DEADLINE_MS`) as well. A sender has one of these four requests in flight at most,
+and three wait on servers their senders chose in all, so they never take the last worker; a
+request past either bound is refused `BUSY` with its caps, and its caller sends it again after a
+pause (`process_table::client_waits`; [docs/ipc-interface.md](docs/ipc-interface.md) § Requests
+that wait on a sender's server). A `SNAPSHOT`
 or a `CHECKPOINT` holds one worker, and the target's address space, for its capture; each call on
 the account the sender presents is bounded at `ACCOUNT_CALL_TIMEOUT_MS` (10 s) in the same way, and
 under the hold the worker calls only memmgr and writes no log line, so no held target can stall it

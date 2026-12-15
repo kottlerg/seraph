@@ -480,7 +480,8 @@ jobs:
         # a reserve creator's create while memory is critical. It also
         # co-stages session-launcher (session-launcher.svc), a holder of
         # procmgr's session-creator kind, through which svctest's
-        # procmgr_app_create phase starts an app's hidden entry.
+        # procmgr_app_create phase starts an app's hidden entry and its app
+        # phases have each app child's view installed.
         #
         # The usertest boot also drops the autostarted `terminal` (a
         # user-facing program, not part of the programs substrate under test)

@@ -15,14 +15,24 @@
 //! - `create <directory> <pin> <seal hash> <identifier> <entry> <code> [argv]`:
 //!   create the entry of the app whose store directory is `directory`, the
 //!   pin and seal hash in hex, and check procmgr answers `code`; on `0`
-//!   (`SUCCESS`), start the child through the launcher handle the reply
-//!   carries, with `argv` after its `program-modes`, and check it exits 0.
-//!   An app child starts with no namespace (docs/process-lifecycle.md
-//!   § Creation from an App), so this process looks `directory` up from a
-//!   root its creator gives it in one bootstrap round on its creator endpoint
-//!   (`ipc::bootstrap::request_round`), and its child runs with none.
-//! - `own <directory> <path> <code> [argv]`: the same for the program at
-//!   `path` of this process's own app (`CREATE_APP_OWN_PROGRAM`).
+//!   (`SUCCESS`), have the child's view installed, start the child through
+//!   the launcher handle the reply carries, with `argv` after its
+//!   `program-modes`, and check it exits 0. An app child runs with the caps
+//!   its view holds alone (docs/process-lifecycle.md § Creation from an App):
+//!   svctest has the `session-launcher` fixture install this process's view
+//!   with svctest's root, which `directory` is looked up from, the app's
+//!   store directory as its bundle, and a SEND on the fixture as the granted
+//!   entry `ipc::session_launcher_labels::INSTALLS_NAME`, through which this
+//!   process has the fixture install its child's view, an empty one
+//!   (`session_launcher_labels::INSTALL_CHILD`).
+//! - `own <path> <code> [argv]`: the same for the program at `path` of this
+//!   process's own app (`CREATE_APP_OWN_PROGRAM`), whose store directory is
+//!   this process's bundle.
+//! - `granted <name> <file>`: find the entry `name` in this process's own
+//!   granted table (`process_abi::ProcessInfo::granted_cap`), which its
+//!   creator never held, check the fixture answers it `PROBE`
+//!   (`session_launcher_labels::PROBE`), and look `file` up in this
+//!   process's bundle.
 //! - `text shared | private`: write a page of this program's text back
 //!   unchanged through its own Thread cap (`THREAD_MEM_TEXT`), and check the
 //!   write is refused `InvalidState` in an instance whose text is the shared
@@ -40,9 +50,14 @@
 //! It exits 0 when every check holds and with a code of its own, after a
 //! line on stderr, when one does not.
 
-use ipc::{IpcMessage, procmgr_errors, procmgr_labels, procmgr_process_state};
+use ipc::{
+    IpcMessage, procmgr_errors, procmgr_labels, procmgr_process_state, session_launcher_labels,
+};
 use std::os::seraph::process::ArgvEnvCap;
-use std::os::seraph::{current_ipc_buf, namespace_lookup_dir, startup_info};
+use std::os::seraph::{
+    current_ipc_buf, namespace_lookup_dir, namespace_lookup_file, process_info_va, root_dir_cap,
+    startup_info,
+};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -69,6 +84,10 @@ const EXIT_TEXT: u8 = 8;
 /// Exit code: the `job` operation's upcall did not arrive, or its code is
 /// not the first event `TAKE_EVENTS` took.
 const EXIT_EVENTS: u8 = 9;
+
+/// Exit code: the granted table or the bundle is not as the view svctest
+/// had installed holds it.
+const EXIT_VIEW: u8 = 10;
 
 /// The label of the `job` operation's first call to its creator, during
 /// which the creator interrupts it.
@@ -108,6 +127,7 @@ pub fn main() -> ExitCode
         Some((&"identity", rest)) => identity(rest),
         Some((&"create", rest)) => create(rest),
         Some((&"own", rest)) => own(rest),
+        Some((&"granted", rest)) => granted(rest),
         Some((&"text", [sharing])) => text(sharing),
         Some((&"spin", [])) => spin(),
         Some((&"job", rest)) => job(rest),
@@ -234,14 +254,14 @@ fn create(operands: &[&str]) -> Result<(), u8>
         identifier: identifier.as_bytes(),
         entry: entry.as_bytes(),
     };
-    create_and_run(directory, &target, code, argv)
+    create_and_run(Some(directory), &target, code, argv)
 }
 
 /// Create the program of this process's own app that `args` names and check
 /// procmgr's answer.
 fn own(operands: &[&str]) -> Result<(), u8>
 {
-    let [directory, path, code, argv @ ..] = operands
+    let [path, code, argv @ ..] = operands
     else
     {
         return Err(fail(EXIT_USAGE, "own: too few arguments"));
@@ -249,7 +269,44 @@ fn own(operands: &[&str]) -> Result<(), u8>
     let target = procmgr_labels::AppTarget::OwnProgram {
         path: path.as_bytes(),
     };
-    create_and_run(directory, &target, code, argv)
+    create_and_run(None, &target, code, argv)
+}
+
+/// This process's own `ProcessInfo` page.
+fn process_info() -> &'static process_abi::ProcessInfo
+{
+    // SAFETY: `process_info_va` is the address of this process's
+    // `ProcessInfo` page, mapped read-only for the process's lifetime once
+    // `_start` ran, which it has before `main`.
+    unsafe { process_abi::process_info_ref(process_info_va()) }
+}
+
+/// Check the granted table and the bundle `args` name; see the module
+/// documentation.
+fn granted(args: &[&str]) -> Result<(), u8>
+{
+    let [name, file] = args
+    else
+    {
+        return Err(fail(EXIT_USAGE, "granted: no name and file"));
+    };
+    let info = process_info();
+    let cap = info
+        .granted_cap(name.as_bytes())
+        .ok_or_else(|| fail(EXIT_VIEW, &format!("granted: no entry {name} in the table")))?;
+    call(cap, session_launcher_labels::PROBE, None, "PROBE")?;
+    if info.bundle_cap == 0
+    {
+        return Err(fail(EXIT_VIEW, "granted: no bundle"));
+    }
+    let (file_cap, _) = namespace_lookup_file(info.bundle_cap, file).map_err(|e| {
+        fail(
+            EXIT_VIEW,
+            &format!("granted: looking up {file} in the bundle: {e}"),
+        )
+    })?;
+    let _ = syscall::cap_delete(file_cap);
+    Ok(())
 }
 
 /// The 64 bytes `hex` spells in 128 hex digits.
@@ -270,10 +327,11 @@ fn digest(hex: &str) -> Option<[u8; 64]>
 }
 
 /// Send `CREATE_FROM_APP` of `target` with the app's directory at
-/// `directory` and `argv` after [`ARGV0`], check procmgr answers `code`,
-/// and on `SUCCESS` run the child to its exit.
+/// `directory`, looked up from this process's root, or its bundle when
+/// `None`, and `argv` after [`ARGV0`], check procmgr answers `code`, and
+/// on `SUCCESS` run the child to its exit.
 fn create_and_run(
-    directory: &str,
+    directory: Option<&str>,
     target: &procmgr_labels::AppTarget<'_>,
     code: &str,
     argv: &[&str],
@@ -282,11 +340,22 @@ fn create_and_run(
     let want: u64 = code
         .parse()
         .map_err(|_| fail(EXIT_USAGE, &format!("the code {code} is not a number")))?;
-    let root = creator_root()?;
-    let looked_up = namespace_lookup_dir(root, directory, DIRECTORY_RIGHTS);
-    let _ = syscall::cap_delete(root);
-    let directory_cap =
-        looked_up.map_err(|e| fail(EXIT_CALL, &format!("looking up {directory}: {e}")))?;
+    let directory_cap = if let Some(path) = directory
+    {
+        namespace_lookup_dir(root_dir_cap(), path, DIRECTORY_RIGHTS)
+            .map_err(|e| fail(EXIT_CALL, &format!("looking up {path}: {e}")))?
+    }
+    else
+    {
+        let bundle = process_info().bundle_cap;
+        if bundle == 0
+        {
+            return Err(fail(EXIT_VIEW, "own: no bundle"));
+        }
+        // The create moves the cap it carries: a copy, so the bundle stays.
+        syscall::cap_derive(bundle, syscall::RIGHTS_EP_SEND)
+            .map_err(|e| fail(EXIT_CALL, &format!("copying the bundle failed ({e})")))?
+    };
     let mut blob = String::from(ARGV0);
     blob.push('\0');
     for arg in argv
@@ -415,39 +484,27 @@ fn call(target: u64, label: u64, cap: Option<u64>, what: &str) -> Result<[u64; 2
     }
 }
 
-/// The root directory this process's creator gives it in one bootstrap round
-/// on its creator endpoint, the round's first cap.
-fn creator_root() -> Result<u64, u8>
-{
-    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
-    let round = unsafe {
-        ipc::bootstrap::request_round(startup_info().creator_endpoint, current_ipc_buf())
-    }
-    .map_err(|code| {
-        fail(
-            EXIT_CALL,
-            &format!("the creator's round failed ({code:#x})"),
-        )
-    })?;
-    let caps = round.caps.get(..round.cap_count).unwrap_or_default();
-    if let &[root] = caps
-    {
-        return Ok(root);
-    }
-    for &cap in caps
-    {
-        let _ = syscall::cap_delete(cap);
-    }
-    Err(fail(
-        EXIT_CALL,
-        &format!("the creator's round carried {} caps", caps.len()),
-    ))
-}
-
-/// Start the created child through its launcher handle `handle`, wait for
-/// its exit, destroy it, and check it exited 0.
+/// Have the fixture install the view of the created child whose launcher
+/// handle is `handle`, through this process's granted entry
+/// `session_launcher_labels::INSTALLS_NAME`, start the child through
+/// `handle`, wait for its exit, destroy it, and check it exited 0.
 fn run(handle: u64) -> Result<(), u8>
 {
+    let installs = process_info()
+        .granted_cap(session_launcher_labels::INSTALLS_NAME.as_bytes())
+        .ok_or_else(|| fail(EXIT_VIEW, "no view installs in the granted table"))?;
+    let child = syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND).map_err(|e| {
+        fail(
+            EXIT_CALL,
+            &format!("copying the child's handle failed ({e})"),
+        )
+    })?;
+    call(
+        installs,
+        session_launcher_labels::INSTALL_CHILD,
+        Some(child),
+        "INSTALL_CHILD",
+    )?;
     call(handle, procmgr_labels::START_PROCESS, None, "START_PROCESS")?;
     let start = Instant::now();
     let reason = loop

@@ -566,12 +566,12 @@ recipe with the fixtures of one named set, removes every other fixture's recipe 
 `/system/config/svcmgr/services/`, and writes the set into the staged recipe's `env` line as
 `SVCTEST_FIXTURES=<fixture>,...` (`none` for the empty set) before the pack signs it:
 
-| Set | Fixtures | Used by |
-|---|---|---|
-| `ci` | `crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`, `session-launcher` | the canonical svctest cells, and the local host runs that stage svctest as they do |
-| `burn-in` | `memhog`, `reserve-creator`, `stopsrc` | the burn-in svctest cell |
-| `none` | none | a boot of svctest alone |
-| `crash-endpoint` | none | the crash-endpoint boot: no crashd, and svctest runs only its startup phases, `svctest_fixtures` and `crash_endpoint` |
+| Set | Fixtures | Checks it skips | Used by |
+|---|---|---|---|
+| `ci` | `crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`, `session-launcher` | none | the canonical svctest cells, and the local host runs that stage svctest as they do |
+| `burn-in` | `memhog`, `reserve-creator`, `stopsrc`, `session-launcher` | those the four `crasher` fixtures drive | the burn-in svctest cell |
+| `none` | none | those any fixture drives, every check that starts an app child among them (`procmgr_app_create`, `procmgr_interrupt`, `image_sharing`), since only `session-launcher` installs the view such a child starts with | a boot of svctest alone |
+| `crash-endpoint` | none | every phase it does not select | the crash-endpoint boot: no crashd, and svctest runs only its startup phases, `svctest_fixtures` and `crash_endpoint` |
 
 svctest's `svctest_fixtures` phase, right after its startup phases, fails the run unless the image
 stages exactly the fixtures the record declares, naming each recipe that disagrees: a declared
@@ -579,7 +579,8 @@ fixture whose recipe is missing, or a fixture recipe the record does not declare
 way without the record, so a hand-copied svctest recipe does not boot, and when the recipes of
 oomd or sessiond, the default services its phases drive, are missing. A phase whose fixture the
 set does not declare skips, or skips the part the fixture drives, and logs
-`phase=<phase> skipped: <recipe> not staged`.
+`phase=<phase> skipped: <recipe> not staged`, or `phase=<phase> skipped: <check>: <recipe> not
+staged` for one check of the phase.
 
 Every set stages oomd's test recipe, `tests/oomd.svc`, over the default one: the same service with
 `OOMD_COOLDOWN_MS=1000` in place of the default's 5000, the grace (2000 ms) and `OOMD_STOP=yes`
@@ -2170,7 +2171,7 @@ to the tiers below.
 | Tier | Where | When | Coverage |
 |---|---|---|---|
 | Canonical | `build-test.yml` | every push / PR: the cells its change owes ([conventions.md § CI Gating](conventions.md#ci-gating)) | full arch × profile × harness at the fixed defaults, and the `bench` cell (Cells below) |
-| Burn-in | `burnin.yml` | tag push; manual dispatch on any ref | each canonical arch × profile × harness `run --runs` boot × 20 iterations, 2-way parallel (no `crasher` co-staging, `memhog`, `reserve-creator` and `stopsrc` co-staged in the svctest cell, the svctest boots headless in both profiles, no `cargo xtask test` case or cell boots), and every bounded proof whose pass no run of the repository stored at the same inputs (the `kani` jobs, [Bounded verification](#bounded-verification)) |
+| Burn-in | `burnin.yml` | tag push; manual dispatch on any ref | each canonical arch × profile × harness `run --runs` boot × 20 iterations, 2-way parallel (no `crasher` co-staging, `memhog`, `reserve-creator`, `session-launcher` and `stopsrc` co-staged in the svctest cell, the svctest boots headless in both profiles, no `cargo xtask test` case or cell boots), and every bounded proof whose pass no run of the repository stored at the same inputs (the `kani` jobs, [Bounded verification](#bounded-verification)) |
 | Local host runs | developer host, commands below | REQUIRED for a PR whose own diff changes the CPU-count surface, the memory surface, or a device surface, or that states a concurrency-fix purpose as Repeat count defines it and makes a non-inert change (see Boundary surface, Memory surface, Device surfaces, and Repeat count below; a stated concurrency-fix purpose owes the boundary set on its own), once per PR (see When the runs are owed below) | CPU-count and memory variations CI runners cannot reach, and the device cells CI does not boot |
 | Release host runs | local host, commands below | before each tag, on the commit to be tagged or an earlier one with the bump and a documentation- or comment-only change since | every boundary below (riscv64 16 and 128 harts; x86_64 16 and 128 vCPUs) once in the debug profile and once in the release profile, the userspace boundary boots once, and the memory variation, the large-memory cell, the one-CPU cell, and every device cell (the disk variations, the no-IOMMU variant, the framebuffer cell, the debug-port cell, the hotplug cell, the CET cell, and the TPM cell) once, the host-mode boots of Benchmarks on x86_64, 5 runs each, and every bounded proof, whatever the release's PRs touched, and the fuzz campaign, a manual dispatch of `fuzz.yml` (see Release host runs below) |
 

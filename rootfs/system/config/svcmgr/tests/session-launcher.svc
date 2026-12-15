@@ -3,20 +3,22 @@
 #
 # Recipe lives under /system/config/svcmgr/tests/, which svcmgr does NOT scan.
 # Co-staged with svctest (services-surface harness) by
-# `cargo xtask mkdisk --svctest ci`; a hand copy fails svctest's
+# `cargo xtask mkdisk --svctest ci` and `--svctest burn-in`; a hand copy fails svctest's
 # svctest_fixtures phase (docs/testing.md § Gating).
 #
 # `session_creator = yes` makes svcmgr create the fixture with a session
 # creator, a SEND|GRANT on procmgr of the session-creator kind over the
 # fixture's own process, and serve it after the service endpoint. The
-# fixture relays every request on `session-launcher.ctl` to procmgr through
-# it and replies procmgr's reply: svctest's procmgr_app_create phase starts
-# an app's hidden entry through it, and sends it a label the kind does not
-# serve, which procmgr's request gate refuses
+# fixture relays every request on `session-launcher.ctl` but its own labels
+# to procmgr through it and replies procmgr's reply: svctest's
+# procmgr_app_create phase starts an app's hidden entry through it, and
+# sends it a label the kind does not serve, which procmgr's request gate
+# refuses. Its own labels install the view of each app child svctest's app
+# phases start, through view installers it mints on the session creator
 # (services/fixtures/service-modes/README.md#session-launcher).
 #
 # `session-launcher.ctl:client:grant` publishes the name seed-only, svctest
-# seeding it, with GRANT for the caps a create carries.
+# seeding it, with GRANT for the caps a create or an install carries.
 # `restart = on_failure`, `critical = no`: the system runs on without it.
 binary          = /system/tests/fixtures/service-modes
 argv            = service-modes session-launcher

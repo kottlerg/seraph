@@ -95,7 +95,8 @@
 # devmgr.class.block.
 # session-launcher.ctl is the session-launcher fixture's SEND|GRANT, through
 # which the procmgr_app_create phase creates on the fixture's session
-# creator; it stays zero in a boot that does not stage the fixture. It rides
+# creator, and the app phases have each app child's view installed; it
+# stays zero in a boot that does not stage the fixture. It rides
 # after logd.sessions.
 # stop_authority = yes delivers svcmgr's stop-kind SEND in the slot
 # after that, through which the svcmgr_stop_service phase stops and lists

@@ -689,12 +689,13 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
     // `BIND_DEATH_OBSERVER`, are refused on any other badge, so only the
     // creator chooses who observes the child; and a release token is served
     // `RELEASE_HOLD` alone.
-    // procmgr's app labels, every request on a launcher handle and every
-    // `NARROW` are checked against their request-gate rows
-    // (`process_table::request_gate`) before anything reads them: their badge
-    // kind, rights, word count and cap count, so a launcher is served only the
-    // labels of `procmgr_labels::HANDLE_TABLE`, each with its right. A
-    // refused request's caps are deleted.
+    // procmgr's app labels, every request on a launcher handle, a job-control
+    // handle or a session creator, and every `NARROW` are checked against
+    // their request-gate rows (`process_table::request_gate`) before anything
+    // reads them: their badge kind, rights, word count and cap count, so such a
+    // handle is served only the labels of `procmgr_labels::HANDLE_TABLE`, each
+    // with its right, and a session creator only the creates. A refused
+    // request's caps are deleted.
     let refused = match process_table::request_gate(label, req.badge)
     {
         process_table::RequestGate::App => ipc::gate::gate(&procmgr_labels::APP_TABLE, &req)
@@ -717,7 +718,8 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
         return;
     }
     // The handle a `NARROW` is sent on, as received: its rights bound the
-    // narrower handle's.
+    // narrower handle's; and the badge a `CREATE_FROM_APP` is sent on, whose
+    // kind and rights may admit a hidden entry.
     let sender = req.badge;
     if headroom == process_table::Headroom::Short
         && let Some(code) = process_table::headroom_refusal(label & 0xFFFF)
@@ -894,7 +896,7 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
 
         procmgr_labels::CREATE_FROM_APP =>
         {
-            app_create::handle_create_from_app(&req, ipc_buf, ctx, reply);
+            app_create::handle_create_from_app(&req, sender, ipc_buf, ctx, reply);
         }
 
         procmgr_labels::QUERY_IDENTITY =>
@@ -2357,7 +2359,9 @@ fn check_create_request<'a>(
 /// or `CREATE_RESERVE` comes from a creator that may not ask for it, or
 /// `CREATE_RESERVE` comes with `CREATE_CHARGE_NODE`
 /// (`process_table::child_budget`), or `CREATE_FATAL` comes from a creator
-/// other than the un-badged one (`process_table::child_fatal`).
+/// other than the un-badged one (`process_table::child_fatal`), or
+/// `CREATE_SESSION_CREATOR` comes from a creator other than the un-badged
+/// one or with `CREATE_DMA_HOLD` (`process_table::child_session_creator`).
 ///
 /// Creator: badge `0` is init (the unbadged service-endpoint holder), or
 /// svcmgr's un-badged mint source, with the full baseline ceiling, and its
@@ -2402,7 +2406,9 @@ fn resolve_create_sched(
     let budget = process_table::decode_memory_max(req, first_word)
         .and_then(|max| process_table::child_budget(label, max, &creator));
     let budget = budget.and_then(|budget| {
-        process_table::child_fatal(label, &creator).map(|fatal| (budget, fatal))
+        let fatal = process_table::child_fatal(label, &creator)?;
+        process_table::child_session_creator(label, &creator)?;
+        Ok((budget, fatal))
     });
     let (budget, fatal) = match budget
     {
@@ -2465,10 +2471,9 @@ fn arm_held_reclaim(result: &process::CreateResult, ctx: &ProcmgrCtx) -> Result<
 }
 
 /// Refuse a `CREATE_DMA_HOLD` create whose hold [`arm_held_reclaim`] could
-/// not arm, for the reason `why`: delete both reply caps, destroy the child,
-/// which has not run (on `NotFound` the table holds no entry for the teardown
-/// to take, so nothing more is released), and answer `OUT_OF_MEMORY`, sent
-/// before the create's log line ([`reply_status_now`]).
+/// not arm, for the reason `why`, as [`refuse_created`] does (on `NotFound`
+/// the table holds no entry for the teardown to take, so nothing more is
+/// released).
 fn refuse_unarmed_create(
     result: &process::CreateResult,
     why: HoldRefusal,
@@ -2492,6 +2497,20 @@ fn refuse_unarmed_create(
             std::os::seraph::log!(warn: "release token not derived");
         }
     }
+    refuse_created(result, ipc_buf, ctx, reply);
+}
+
+/// Refuse a create whose child exists but whose reply cannot be made whole:
+/// delete the reply's caps, destroy the child, which has not run, and answer
+/// `OUT_OF_MEMORY`, sent before the create's log line
+/// ([`reply_status_now`]).
+fn refuse_created(
+    result: &process::CreateResult,
+    ipc_buf: *mut u64,
+    ctx: &ProcmgrCtx,
+    reply: &mut Reply,
+)
+{
     release_caps(&[result.thread_for_caller, result.process_handle]);
     if result.node_handle != 0
     {
@@ -2506,9 +2525,33 @@ fn refuse_unarmed_create(
     );
 }
 
+/// Derive the session creator a `CREATE_SESSION_CREATOR` create's reply
+/// carries: a SEND|GRANT on procmgr's endpoint of kind
+/// `procmgr_labels::SESSION_CREATOR` with every right of
+/// `procmgr_labels::SESSION_CREATOR_RIGHTS` over the child's badge, so a
+/// create on it is the child's own (`process_table::request_badge`) and it
+/// names nothing once the child is gone. `None` when it cannot be derived.
+fn mint_session_creator(result: &process::CreateResult, ctx: &ProcmgrCtx) -> Option<u64>
+{
+    let badge = ipc::badge::Badge::new(
+        procmgr_labels::SESSION_CREATOR,
+        procmgr_labels::SESSION_CREATOR_RIGHTS,
+        result.badge,
+    )?;
+    syscall::cap_derive_badge(
+        ctx.self_endpoint,
+        syscall::RIGHTS_EP_SEND_GRANT,
+        badge.raw(),
+    )
+    .ok()
+}
+
 /// Arm the held reclaim of a created child when its create `label` carries
-/// `CREATE_DMA_HOLD` ([`arm_held_reclaim`]), then reply the creation
-/// ([`reply_create_result`]), or refuse it when no hold can be armed.
+/// `CREATE_DMA_HOLD` ([`arm_held_reclaim`]), derive its session creator
+/// when the label carries `CREATE_SESSION_CREATOR` ([`mint_session_creator`];
+/// the two exclude each other, `process_table::child_session_creator`),
+/// then reply the creation ([`reply_create_result`]), or refuse it when no
+/// hold can be armed or no session creator derived.
 fn arm_and_reply_create(
     label: u64,
     result: &process::CreateResult,
@@ -2533,7 +2576,22 @@ fn arm_and_reply_create(
             }
         }
     };
-    reply_create_result(result, release_token, ipc_buf, ctx, reply);
+    let session_creator = if label & procmgr_labels::CREATE_SESSION_CREATOR == 0
+    {
+        None
+    }
+    else
+    {
+        let Some(cap) = mint_session_creator(result, ctx)
+        else
+        {
+            std::os::seraph::log!(warn: "session creator not derived");
+            refuse_created(result, ipc_buf, ctx, reply);
+            return;
+        };
+        Some(cap)
+    };
+    reply_create_result(result, release_token, session_creator, ipc_buf, ctx, reply);
 }
 
 /// Reply with a successful process creation result, or destroy the child
@@ -2549,9 +2607,10 @@ fn arm_and_reply_create(
 /// ([`reply_now`]), which does not block on the caller, and every answer,
 /// the refusal too, goes before the create's log line.
 ///
-/// Reply caps: `[process_handle, thread, release_token?, node_handle?]`, the
-/// token only for a `CREATE_DMA_HOLD` child and the node handle only for a
-/// `CREATE_NODE_HANDLE` one; a `CREATE_FROM_APP` child's reply carries its
+/// Reply caps: `[process_handle, thread, release_token?, node_handle?,
+/// session_creator?]`, the token only for a `CREATE_DMA_HOLD` child, the
+/// node handle only for a `CREATE_NODE_HANDLE` one and the session creator
+/// only for a `CREATE_SESSION_CREATOR` one; a `CREATE_FROM_APP` child's reply carries its
 /// launcher handle in place of the process handle and no thread
 /// (`process_table::CreatorHandle`); `data[0]` is the max the child's memmgr budget
 /// node took, `u64::MAX` for none. The reply's cap transfer is all-or-nothing: when
@@ -2563,25 +2622,25 @@ fn arm_and_reply_create(
 fn reply_create_result(
     result: &process::CreateResult,
     release_token: Option<u64>,
+    session_creator: Option<u64>,
     ipc_buf: *mut u64,
     ctx: &ProcmgrCtx,
     reply: &mut Reply,
 )
 {
-    let mut msg = IpcMessage::builder(procmgr_errors::SUCCESS)
-        .word(0, result.memory_max)
-        .cap(result.process_handle);
-    if result.thread_for_caller != 0
+    // The reply's caps in their order, each but the process handle present
+    // only when the create asked for it.
+    let caps = [
+        Some(result.process_handle),
+        (result.thread_for_caller != 0).then_some(result.thread_for_caller),
+        release_token,
+        (result.node_handle != 0).then_some(result.node_handle),
+        session_creator,
+    ];
+    let mut msg = IpcMessage::builder(procmgr_errors::SUCCESS).word(0, result.memory_max);
+    for cap in caps.into_iter().flatten()
     {
-        msg = msg.cap(result.thread_for_caller);
-    }
-    if let Some(token) = release_token
-    {
-        msg = msg.cap(token);
-    }
-    if result.node_handle != 0
-    {
-        msg = msg.cap(result.node_handle);
+        msg = msg.cap(cap);
     }
     let msg = msg.build();
     let answer = ctx.tables.lock().table.answer_create(result.badge, || {
@@ -2594,13 +2653,9 @@ fn reply_create_result(
             std::os::seraph::log!(warn: "create reply undeliverable");
         }
         release_caps(&[result.thread_for_caller, result.process_handle]);
-        if let Some(token) = release_token
+        for cap in caps[2..].iter().flatten()
         {
-            let _ = syscall::cap_delete(token);
-        }
-        if result.node_handle != 0
-        {
-            let _ = syscall::cap_delete(result.node_handle);
+            let _ = syscall::cap_delete(*cap);
         }
         // No handle to this child survives, so nothing can query its exit.
         process::destroy_created(result.badge, ctx.memmgr_ep, ipc_buf, &ctx.tables);

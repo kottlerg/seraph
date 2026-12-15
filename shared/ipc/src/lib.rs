@@ -269,6 +269,8 @@ pub mod restart_probe_labels;
 
 pub mod memhog_labels;
 
+pub mod session_launcher_labels;
+
 pub mod stopsrc_labels;
 
 pub mod test_dma_labels;

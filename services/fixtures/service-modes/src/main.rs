@@ -13,6 +13,7 @@
 
 mod crasher;
 mod memhog;
+mod session_launcher;
 mod stopsrc;
 
 /// Where the build installs this binary, which a mode that spawns itself
@@ -26,6 +27,7 @@ fn main()
     {
         Some("crasher") => crasher::main(),
         Some("memhog") => memhog::main(),
+        Some("session-launcher") => session_launcher::main(),
         Some("stopsrc") => stopsrc::main(),
         _ =>
         {

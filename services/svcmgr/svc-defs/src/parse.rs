@@ -167,7 +167,7 @@ fn parse_priority_value(lineno: usize, value: &str, key: &'static str) -> Result
 /// root under `namespace = universal`, a `cwd` outside a
 /// `namespace = subtree:` path or under one whose rights lack `LOOKUP`,
 /// `log_sink` with `seed`/`provides`, `debug_authority`, `stop_authority`,
-/// `entropy_authority` or `pmu_authority`,
+/// `entropy_authority`, `pmu_authority` or `session_creator`,
 /// a `shutdown_actuator` that names no `provides` entry of the recipe of the
 /// client kind carrying a right without `:grant` (`provides::actuates`)
 /// or sits on a `restart = never` service, `oom_stop = yes` on a recipe the
@@ -222,6 +222,7 @@ pub fn parse(name: &str, contents: &str) -> Result<Definition, ParseError>
     let mut stop_authority: Option<bool> = None;
     let mut entropy_authority: Option<bool> = None;
     let mut pmu_authority: Option<bool> = None;
+    let mut session_creator: Option<bool> = None;
     let mut reserve: Option<bool> = None;
     let mut private_image: Option<bool> = None;
     let mut state: Option<bool> = None;
@@ -482,6 +483,16 @@ pub fn parse(name: &str, contents: &str) -> Result<Definition, ParseError>
                     "pmu_authority must be yes or no",
                 )?;
             }
+            "session_creator" =>
+            {
+                set_yes_no(
+                    &mut session_creator,
+                    lineno,
+                    value,
+                    "session_creator",
+                    "session_creator must be yes or no",
+                )?;
+            }
             "stop_source" =>
             {
                 if stop_source.is_some()
@@ -678,6 +689,16 @@ pub fn parse(name: &str, contents: &str) -> Result<Definition, ParseError>
         ));
     }
 
+    let session_creator = session_creator.unwrap_or(false);
+    if log_sink && session_creator
+    {
+        // As for debug_authority: the log sink's round has no slot for it.
+        return Err(ParseError::InvalidValue(
+            0,
+            "log_sink is exclusive of session_creator",
+        ));
+    }
+
     let shutdown_actuator = match &shutdown_name
     {
         Some(name) => Some(check_shutdown_actuator(name, restart, &provides)?),
@@ -759,6 +780,7 @@ pub fn parse(name: &str, contents: &str) -> Result<Definition, ParseError>
         stop_authority,
         entropy_authority,
         pmu_authority,
+        session_creator,
         reserve,
         private_image,
         stop_source,
@@ -1567,6 +1589,44 @@ sched_max = 12\n";
             Err(ParseError::InvalidValue(
                 0,
                 "log_sink is exclusive of pmu_authority"
+            ))
+        ));
+    }
+
+    #[test]
+    fn session_creator_is_off_unless_the_recipe_sets_it()
+    {
+        assert!(!parse_with("").expect("default").session_creator);
+        assert!(
+            parse_with("session_creator = yes\n")
+                .expect("set")
+                .session_creator
+        );
+        assert!(
+            !parse_with("session_creator = no\n")
+                .expect("cleared")
+                .session_creator
+        );
+        assert!(matches!(
+            parse_with("session_creator = maybe\n"),
+            Err(ParseError::InvalidValue(_, _))
+        ));
+        assert!(matches!(
+            parse_with("session_creator = yes\nsession_creator = yes\n"),
+            Err(ParseError::DuplicateKey(_, "session_creator"))
+        ));
+    }
+
+    // Defect caught: a log sink created with a session creator its
+    // svcmgr-minted round has no slot for, the cap left undelivered.
+    #[test]
+    fn the_log_sink_cannot_hold_a_session_creator()
+    {
+        assert!(matches!(
+            parse_with("log_sink = yes\nsession_creator = yes\n"),
+            Err(ParseError::InvalidValue(
+                0,
+                "log_sink is exclusive of session_creator"
             ))
         ));
     }

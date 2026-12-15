@@ -198,6 +198,14 @@ service executes as built, since procmgr verified it.
   procmgr's own release of it ([process-lifecycle.md](process-lifecycle.md) § Stop and Capture
   Holds; [services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) §
   Label 41: `STOP`; `services/procmgr/src/job_control.rs`).
+- procmgr's session creator is minted only on a create flag from the un-badged creator, for a
+  service whose svcmgr recipe asks for it (sessiond, and in the svctest boot a test fixture), and
+  no create made on one can ask for another. Its request gate serves it the create labels alone, as
+  the create of the process it names, so it carries no authority over that process's children
+  beyond its holder's own but one: a `CREATE_FROM_APP` on it with its hidden-entry right starts an
+  app's hidden entry whatever its holder's identity
+  ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Session
+  creator; `procmgr_labels::SESSION_CREATOR`).
 - A service's blocking receive loop routes its failures through `ipc::recv_guard::RecvGuard`, which
   backs off and ends the process when a failure persists, so a wedged receive cannot spin
   ([ipc-design.md](ipc-design.md) § Receive-Failure Policy; `shared/ipc/src/recv_guard.rs`).

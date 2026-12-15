@@ -1596,6 +1596,9 @@ pub enum BudgetRefusal
     MissingMax,
     /// `CREATE_FATAL` from a creator other than the un-badged one.
     Fatal,
+    /// `CREATE_SESSION_CREATOR` from a creator other than the un-badged one,
+    /// or with `CREATE_DMA_HOLD`.
+    SessionCreator,
 }
 
 /// Whether the child of a create request labelled `label` for `creator` is
@@ -1615,6 +1618,29 @@ pub fn child_fatal(label: u64, creator: &Creator) -> Result<bool, BudgetRefusal>
         return Err(BudgetRefusal::Fatal);
     }
     Ok(fatal)
+}
+
+/// Whether a create request labelled `label` for `creator` asks for a
+/// session creator over its child (`procmgr_labels::CREATE_SESSION_CREATOR`),
+/// which the create's reply carries as its last cap: only the un-badged
+/// creator (svcmgr's un-badged cap, for a recipe that sets
+/// `session_creator = yes`) may ask, and never with
+/// `procmgr_labels::CREATE_DMA_HOLD`, whose release token would make the
+/// reply carry more caps than a message holds. `CREATE_FROM_APP` refuses
+/// the bit before this (`procmgr_labels::CREATE_APP_RESERVED_MASK`).
+///
+/// # Errors
+/// [`BudgetRefusal::SessionCreator`] when another creator asks for it, or
+/// the label sets `CREATE_DMA_HOLD` beside it.
+pub fn child_session_creator(label: u64, creator: &Creator) -> Result<bool, BudgetRefusal>
+{
+    use ipc::procmgr_labels::{CREATE_DMA_HOLD, CREATE_SESSION_CREATOR};
+    let asked = label & CREATE_SESSION_CREATOR != 0;
+    if asked && (!creator.unbadged || label & CREATE_DMA_HOLD != 0)
+    {
+        return Err(BudgetRefusal::SessionCreator);
+    }
+    Ok(asked)
 }
 
 /// The memmgr registration of the child a create request labelled `label`
@@ -1717,17 +1743,23 @@ pub enum AttachRefusal
 
 /// The badge procmgr serves a request badged `badge` under, and whether
 /// the request came on a handle: for a badge of kind
-/// `procmgr_labels::PROCESS_HANDLE`, `procmgr_labels::LAUNCHER_HANDLE` or
-/// `procmgr_labels::JOB_CONTROL_HANDLE`, its identity, the child's process
-/// badge, and `true`; for any other badge, the badge as received and
-/// `false`.
+/// `procmgr_labels::PROCESS_HANDLE`, `procmgr_labels::LAUNCHER_HANDLE`,
+/// `procmgr_labels::JOB_CONTROL_HANDLE` or
+/// `procmgr_labels::SESSION_CREATOR`, its identity, the process badge of
+/// the child it names (for a session creator, its holder), and `true`; for
+/// any other badge, the badge as received and `false`.
 #[must_use]
 pub fn request_badge(badge: u64) -> (u64, bool)
 {
-    use ipc::procmgr_labels::{JOB_CONTROL_HANDLE, LAUNCHER_HANDLE, PROCESS_HANDLE};
+    use ipc::procmgr_labels::{
+        JOB_CONTROL_HANDLE, LAUNCHER_HANDLE, PROCESS_HANDLE, SESSION_CREATOR,
+    };
     let decoded = Badge::from_raw(badge);
     let kind = decoded.kind();
-    if kind == PROCESS_HANDLE || kind == LAUNCHER_HANDLE || kind == JOB_CONTROL_HANDLE
+    if kind == PROCESS_HANDLE
+        || kind == LAUNCHER_HANDLE
+        || kind == JOB_CONTROL_HANDLE
+        || kind == SESSION_CREATOR
     {
         (decoded.identity(), true)
     }
@@ -1811,11 +1843,11 @@ pub enum RequestGate
 {
     /// `procmgr_labels::APP_TABLE`: an app label, on a badge of any kind.
     App,
-    /// `procmgr_labels::HANDLE_TABLE`: any other label on a launcher or a
-    /// job-control handle, and a label of
-    /// `procmgr_labels::HANDLE_GATED_LABELS` on a badge of any kind, so such
-    /// a handle is served only the labels of that table's rows, each with the
-    /// right of its row.
+    /// `procmgr_labels::HANDLE_TABLE`: any other label on a launcher handle, a
+    /// job-control handle or a session creator, and a label of
+    /// `procmgr_labels::HANDLE_GATED_LABELS` on a badge of any kind, so a
+    /// badge of those kinds is served only the labels of that table's rows,
+    /// each with the right of its row.
     Handle,
     /// [`sender_refusal`]: every other request.
     Sender,
@@ -1827,7 +1859,7 @@ pub enum RequestGate
 pub fn request_gate(label: u64, badge: u64) -> RequestGate
 {
     use ipc::procmgr_labels::{
-        APP_LABELS, HANDLE_GATED_LABELS, JOB_CONTROL_HANDLE, LAUNCHER_HANDLE,
+        APP_LABELS, HANDLE_GATED_LABELS, JOB_CONTROL_HANDLE, LAUNCHER_HANDLE, SESSION_CREATOR,
     };
     let opcode = label & 0xFFFF;
     let kind = Badge::from_raw(badge).kind();
@@ -1838,6 +1870,7 @@ pub fn request_gate(label: u64, badge: u64) -> RequestGate
     else if HANDLE_GATED_LABELS.contains(&opcode)
         || kind == LAUNCHER_HANDLE
         || kind == JOB_CONTROL_HANDLE
+        || kind == SESSION_CREATOR
     {
         RequestGate::Handle
     }
@@ -3131,6 +3164,33 @@ mod tests
         assert_eq!(request_badge(launcher_of(top, Rights::NONE)), (top, true));
     }
 
+    // Defect caught: a request on a session creator left to the kind check,
+    // which refuses every label on it, so its holder cannot create; or served
+    // under the badge as received, which names no process and so no creator.
+    #[test]
+    fn a_session_creator_is_gated_by_the_handle_table_and_creates_as_its_holder()
+    {
+        use ipc::procmgr_labels::{
+            CREATE_FROM_APP, CREATE_FROM_FILE, CREATE_PROCESS, QUERY_PROCESS, SESSION_CREATOR,
+            SESSION_CREATOR_RIGHTS, START_PROCESS,
+        };
+        let session = Badge::new(SESSION_CREATOR, SESSION_CREATOR_RIGHTS, 0x50)
+            .unwrap()
+            .raw();
+        for label in [
+            CREATE_PROCESS,
+            CREATE_FROM_FILE,
+            START_PROCESS,
+            QUERY_PROCESS,
+        ]
+        {
+            assert_eq!(request_gate(label, session), RequestGate::Handle);
+            assert_eq!(request_gate(label, 0x50), RequestGate::Sender);
+        }
+        assert_eq!(request_gate(CREATE_FROM_APP, session), RequestGate::App);
+        assert_eq!(request_badge(session), (0x50, true));
+    }
+
     // Defect caught: a NARROW that widens the handle it was sent on, gives a
     // handle of another kind, takes a right its kind does not define, or
     // answers for a process that is gone or being destroyed.
@@ -4265,6 +4325,38 @@ mod tests
             child_budget(phys, None, &ordinary),
             Err(BudgetRefusal::PhysAccess)
         );
+    }
+
+    // Defect caught: a session creator minted for a badged creator's child, so
+    // any process could hand itself the kind's rights; or minted beside a
+    // release token, a reply of more caps than a message holds.
+    #[test]
+    fn only_the_unbadged_creator_asks_for_a_session_creator_and_not_with_a_hold()
+    {
+        use ipc::procmgr_labels::{CREATE_DMA_HOLD, CREATE_SESSION_CREATOR};
+        let unbadged = Creator::UNBADGED;
+        assert_eq!(
+            child_session_creator(CREATE_SESSION_CREATOR, &unbadged),
+            Ok(true)
+        );
+        assert_eq!(child_session_creator(0, &unbadged), Ok(false));
+        assert_eq!(child_session_creator(CREATE_DMA_HOLD, &unbadged), Ok(false));
+        assert_eq!(
+            child_session_creator(CREATE_SESSION_CREATOR | CREATE_DMA_HOLD, &unbadged),
+            Err(BudgetRefusal::SessionCreator)
+        );
+        let fatal = Creator {
+            fatal: true,
+            ..entry_creator(0x53)
+        };
+        for creator in [fatal, entry_creator(0x54)]
+        {
+            assert_eq!(
+                child_session_creator(CREATE_SESSION_CREATOR, &creator),
+                Err(BudgetRefusal::SessionCreator)
+            );
+            assert_eq!(child_session_creator(0, &creator), Ok(false));
+        }
     }
 
     // Defect caught: the fatal services' kept place reachable by a process

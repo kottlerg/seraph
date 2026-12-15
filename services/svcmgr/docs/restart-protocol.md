@@ -529,19 +529,15 @@ identical across both code paths:
   ends it down, at most `2 x RESTART_BURST - 1` (5) rounds by the arithmetic of § Hung log sink,
   Counting, and `RESTART_BURST` (3) when its first restart opens the window.
 
-The launch path is documented in
-[service-definitions.md](service-definitions.md#reconciliation). The
-`.svc` recipe is the single source of truth for both paths: the fixed
-fields are recorded on `ServiceEntry` and the argv / env / cwd / seed,
-the log-sink, debug-authority, stop-authority, entropy-authority, PMU-authority,
-`oom_stop`, `reserve` and `private_image` flags, the `stop_source` class, and the scheduling
-fields on the parallel `RestartRecipe`, so
-a restart reproduces the first-launch spawn shape byte-for-byte, except the
-log-sink round, whose history-pull SEND is absent on a restart once procmgr
-reports init reaped (per
-[service-definitions.md](service-definitions.md#log_sink)). The binary path
-is re-walked on every spawn, so a binary update on disk is picked up by
-the next restart without code changes.
+The launch path is documented in [service-definitions.md](service-definitions.md#reconciliation).
+The `.svc` recipe is the single source of truth for both paths: the fixed fields are recorded on
+`ServiceEntry` and the argv / env / cwd / seed, the log-sink, debug-authority, stop-authority,
+entropy-authority, PMU-authority, `oom_stop`, `reserve`, `private_image` and `session_creator`
+flags, the `stop_source` class, and the scheduling fields on the parallel `RestartRecipe`, so a
+restart reproduces the first-launch spawn shape byte-for-byte, except the log-sink round, whose
+history-pull SEND is absent on a restart once procmgr reports init reaped (per
+[service-definitions.md](service-definitions.md#log_sink)). The binary path is re-walked on every
+spawn, so a binary update on disk is picked up by the next restart without code changes.
 
 ---
 
@@ -567,12 +563,11 @@ string at its own length:
 | `launched` | `true` when svcmgr launched the service from its recipe, `false` for a service init started; read by the stop eligibility rule ([service-definitions.md § `oom_stop`](service-definitions.md#oom_stop)) |
 | `node_handle` | for an `oom_stop = yes` service, the node handle to the running instance's budget node, the create reply's last cap (`CREATE_NODE_HANDLE`); `0` otherwise. Released with the instance's other caps when it dies, and replaced at each restart |
 
-The launch surfaces svcmgr replays beyond that record (the
-argv / env / cwd / seed, plus the log-sink, debug-authority,
-stop-authority, entropy-authority, PMU-authority, `oom_stop`, `reserve` and `private_image`
-flags, the `stop_source` class and the scheduling fields) are held in a parallel
-[`RestartRecipe`](../src/service.rs) table
-(`ServiceTable.recipes`), index-aligned with `services` by slot:
+The launch surfaces svcmgr replays beyond that record (the argv / env / cwd / seed, plus the
+log-sink, debug-authority, stop-authority, entropy-authority, PMU-authority, `oom_stop`, `reserve`,
+`private_image` and `session_creator` flags, the `stop_source` class and the scheduling fields) are
+held in a parallel [`RestartRecipe`](../src/service.rs) table (`ServiceTable.recipes`),
+index-aligned with `services` by slot:
 
 | Field | Source |
 |---|---|
@@ -588,6 +583,7 @@ flags, the `stop_source` class and the scheduling fields) are held in a parallel
 | `oom_stop` | `oom_stop = ...` |
 | `reserve` | `reserve = ...` |
 | `private_image` | `private_image = ...` |
+| `session_creator` | `session_creator = ...` |
 | `stop_source` | `stop_source = ...` (`None` = unset); svcmgr lists a running source by it (`LIST_STOP_SOURCES`) |
 | `priority` | `priority = ...` (`0` = unset) |
 | `sched_max` | `sched_max = ...` (`0` = unset) |

@@ -807,8 +807,9 @@ Interface](../services/svcmgr/docs/ipc-interface.md) § Badge discipline; [logd 
 Interface](../services/logd/docs/ipc-interface.md) § Endpoint; [vfsd IPC
 Interface](../services/vfsd/docs/vfs-ipc-interface.md) § Service endpoint badges; [devmgr
 Responsibilities](../services/devmgr/docs/responsibilities.md) § Responsibilities). procmgr serves
-its launcher and job-control kinds' labels; procmgr's view-installer, session-creator and job-root
-kinds, and the labels on logd's session-minter kind, are design intent; not yet implemented. vfsd
+its launcher and job-control kinds' labels, and its session-creator kind's creates and hidden-entry
+right; procmgr's view-installer and job-root kinds, the session-creator kind's other rights, and the
+labels on logd's session-minter kind, are design intent; not yet implemented. vfsd
 serves its session-minter kind's labels.
 
 An endpoint that serves a mix of unprivileged and privileged labels gates the

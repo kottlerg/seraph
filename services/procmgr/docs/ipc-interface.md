@@ -43,9 +43,10 @@ these refusals is `UNAUTHORIZED`, made before the label is served, and deletes t
 carried ([docs/capability-model.md](../../../docs/capability-model.md) § Kind and rights pattern). A
 launcher handle gets none of them: its request gate decides every request on it first, and refuses
 one with `ipc::gate::REQUEST_REFUSED` (below). `READ_APP_FILE`, which names its sender too, and
-`CREATE_FROM_APP` are refused on a badge of any kind but the process's own by procmgr's request gate
-instead, with `ipc::gate::REQUEST_REFUSED` (§ Label 38, § Label 39); `QUERY_IDENTITY` is served on
-the process's own badge, on a process handle and on a launcher handle alone (§ Label 40).
+`CREATE_FROM_APP` are refused on a badge of any kind but the process's own, and `CREATE_FROM_APP`
+but on a session creator too (§ Session creator), by procmgr's request gate instead, with
+`ipc::gate::REQUEST_REFUSED` (§ Label 38, § Label 39); `QUERY_IDENTITY` is served on the process's
+own badge, on a process handle and on a launcher handle alone (§ Label 40).
 
 A **launcher handle**, the one handle a `CREATE_FROM_APP` reply carries (§ Label 39), is badged with
 a badge of kind `procmgr_labels::LAUNCHER_HANDLE` (kind 3) whose identity is the child's process
@@ -128,6 +129,37 @@ Memory-cap allocation is owned by memmgr, not procmgr, per
 See
 [`services/memmgr/docs/ipc-interface.md`](../../memmgr/docs/ipc-interface.md)
 for `REQUEST_MEMORY_CAPS` and related labels.
+
+### Session creator
+
+A **session creator** is badged with a badge of kind `procmgr_labels::SESSION_CREATOR` (kind 6)
+whose identity is the process badge of the process it was made for and whose rights are some of the
+four of `procmgr_labels::SESSION_CREATOR_RIGHTS`, below. A create reply carries one, a `SEND|GRANT`
+with every right, as its last cap when the create's label sets `CREATE_SESSION_CREATOR`
+(**Session-creator flag**, § Label 1), which procmgr honours from the un-badged creator alone.
+svcmgr asks for it for each service whose recipe sets `session_creator = yes` and delivers it in the
+service's bootstrap rounds
+([services/svcmgr/docs/service-definitions.md](../../svcmgr/docs/service-definitions.md) §
+`session_creator`); sessiond's recipes set it, and sessiond creates each session's leader on it.
+
+procmgr serves a create on a session creator under its identity, as the create of the process it
+names: the creator, its band ceiling, its node and its recorded identity are that process's. Its
+request gate serves `CREATE_PROCESS` and `CREATE_FROM_FILE` on the kind against the handle table
+(`procmgr_labels::HANDLE_TABLE`), each with no right, 1 to 64 data words and 1 to 4 caps, and
+`CREATE_FROM_APP` against the app table (`procmgr_labels::APP_TABLE`), with no right, as on the
+process's own badge (§ Label 39, step 1). It refuses every other label on the kind with
+`ipc::gate::REQUEST_REFUSED`, deleting its caps: a label of a process handle, of a launcher or of a
+job-control handle is a wrong kind, and `NARROW` is served no session creator. A
+`CREATE_FROM_APP` on a session creator that carries `SESSION_RIGHT_HIDDEN_ENTRY` may start an
+app's hidden entry, whatever the identity the process it names has (§ Label 39, step 6); a create
+on it may not ask for another session creator, since its badge is not the un-badged creator's.
+
+| Right | Bit | What it is for |
+|---|---|---|
+| `SESSION_RIGHT_VIEW_INSTALLER` | 0 | Minting a view installer. None yet ([#2133](https://github.com/kottlerg/seraph/issues/2133)) |
+| `SESSION_RIGHT_HIDDEN_ENTRY` | 1 | `CREATE_FROM_APP` of an app's hidden entry (§ Label 39, step 6) |
+| `SESSION_RIGHT_CONFIGURE_TREE` | 2 | Configuring the tree attributes of a process it created. None yet ([#2133](https://github.com/kottlerg/seraph/issues/2133)) |
+| `SESSION_RIGHT_TRUST_EXTEND` | 3 | Extending the trust anchors of the processes it creates. Reserved |
 
 ### Image Verification
 
@@ -244,7 +276,8 @@ handle (`CONFIGURE_PIPE`, `CONFIGURE_NAMESPACE`, `CONFIGURE_CREATOR`).
 | label bits `[16..38]` | Create flags and scheduling fields (see **Pinned flag**, **Death relay**, **Containment**, **Private image**, **Restore**, **Scheduling fields**, **argv and env**, **Physical-address flag**, and **Memory max and reserve** below) |
 | label bits 38, 39 | Reserved, zero: `CREATE_FROM_APP`'s own flags there (§ Label 39) |
 | label bit 40 | `CREATE_FATAL` (**Fatal flag** below) |
-| label bits `[41..64]` | Reserved, zero |
+| label bit 41 | `CREATE_SESSION_CREATOR` (**Session-creator flag** below) |
+| label bits `[42..64]` | Reserved, zero |
 | data[0] | The object's exact length in bytes, at byte 0 of cap[0] (§ Image Verification) |
 | data[1..5] | When `CREATE_ARGV_ENV` is set: the `ArgvEnvHeader`, `args_bytes`, `args_count`, `env_bytes`, `env_count`, one `u64` each |
 | data[1], or data[5] with `CREATE_ARGV_ENV` | When `CREATE_MEMORY_MAX` is set: the child's memory max in pages (**Memory max and reserve** below) |
@@ -277,7 +310,8 @@ pages already allocated to the child return to memmgr's pool.
 | cap[0] | Process handle (a SEND on procmgr's endpoint badged `procmgr_labels::PROCESS_HANDLE` over the child's process badge; § Messages) |
 | cap[1] | Child `Thread` capability (Control, Observe, and Upcall rights, `RIGHTS_THREAD`) |
 | cap[2] | With `CREATE_DMA_HOLD` only: the release token (a SEND on procmgr's endpoint badged `procmgr_labels::RELEASE_TOKEN` over the child's process badge; **DMA hold flag** below) |
-| last cap | With `CREATE_NODE_HANDLE` only: a node handle to the child's budget node (**Memory max and reserve** below) |
+| the cap after them | With `CREATE_NODE_HANDLE` only: a node handle to the child's budget node (**Memory max and reserve** below) |
+| last cap | With `CREATE_SESSION_CREATOR` only: a session creator over the child (**Session-creator flag** below) |
 
 The process handle is a badged endpoint capability. The caller uses it for the
 per-process operations — the badge identifies the process without a forgeable
@@ -303,7 +337,7 @@ holds a handle to it.
 |---|---|---|
 | 1 | `INVALID_ELF` | The verified body's ELF validation or relocation failed (the TLS block's checks aside, see `OUT_OF_MEMORY`) |
 | 2 | `OUT_OF_MEMORY` | procmgr's own `CSpace` is short of its headroom and its top-up was refused ([README.md](../README.md) § CSpace headroom), or memory-cap, kernel-object, or badge allocation failed, the copy of the object among them, for a reason other than a max (`LIMIT`), the main thread's TLS block could not be built, the stack or IPC-buffer pages could not be mapped, the pager of a child that attaches a shared image or is restored could not be bound (**Pinned flag** below), or, with `CREATE_DMA_HOLD`, the room for the child's held reclaim or the derivation of its release token (the child, never started, is destroyed and its pages returned) |
-| 7 | `INVALID_ARGUMENT` | No module capability, the length is zero or past the cap's pages, no name block or a name not in the canonical form (§ Image Verification), `CREATE_DEATH_RELAY` or `CREATE_CHARGE_NODE` set without a cap of its own (**Death relay** below), reserved label bits (38, 39, `[41..64]`) set, the scheduling fields violate the resolution rules below (band above the creator's ceiling, or priority above the resolved band), the argv and env violate the rules of **argv and env** below, `CREATE_PHYS_ACCESS` comes from a creator that is not phys-class (**Physical-address flag** below), or the request's badge names no live process or one a destroy has begun on (§ Process Tree), as when the creator's destroy begins before the child is recorded or before procmgr's reply delivers it, or a destroy marked the child itself (`DESTROY_CHILD`, or a destroy of a subtree it is in) before procmgr's reply delivered it (§ Process Tree), `CREATE_MEMORY_MAX` comes without its data word, or `CREATE_RESERVE` comes from a creator outside the system reserve or with `CREATE_CHARGE_NODE` (**Memory max and reserve** below), `CREATE_FATAL` comes from a creator other than the un-badged one (**Fatal flag** below), `CREATE_RESTORE` comes with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `CREATE_DMA_HOLD`, or memmgr takes its handle for no object handle (**Restore** below) |
+| 7 | `INVALID_ARGUMENT` | No module capability, the length is zero or past the cap's pages, no name block or a name not in the canonical form (§ Image Verification), `CREATE_DEATH_RELAY` or `CREATE_CHARGE_NODE` set without a cap of its own (**Death relay** below), reserved label bits (38, 39, `[42..64]`) set, the scheduling fields violate the resolution rules below (band above the creator's ceiling, or priority above the resolved band), the argv and env violate the rules of **argv and env** below, `CREATE_PHYS_ACCESS` comes from a creator that is not phys-class (**Physical-address flag** below), or the request's badge names no live process or one a destroy has begun on (§ Process Tree), as when the creator's destroy begins before the child is recorded or before procmgr's reply delivers it, or a destroy marked the child itself (`DESTROY_CHILD`, or a destroy of a subtree it is in) before procmgr's reply delivered it (§ Process Tree), `CREATE_MEMORY_MAX` comes without its data word, or `CREATE_RESERVE` comes from a creator outside the system reserve or with `CREATE_CHARGE_NODE` (**Memory max and reserve** below), `CREATE_FATAL` comes from a creator other than the un-badged one (**Fatal flag** below), `CREATE_SESSION_CREATOR` comes from a creator other than the un-badged one or with `CREATE_DMA_HOLD` (**Session-creator flag** below), `CREATE_RESTORE` comes with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `CREATE_DMA_HOLD`, or memmgr takes its handle for no object handle (**Restore** below) |
 | 11 | `MAP_FAILED` | The module cap, a copy frame or a segment could not be mapped |
 | 12 | `INSUFFICIENT_RIGHTS` | The module cap lacks the map right, or a rights derivation failed during segment load |
 | 14 | `ARGV_ENV_STILL_MAPPED` | A copy window of the argv and env would not unmap; the caller withholds its argv/env run (**argv and env** below) |
@@ -562,9 +596,19 @@ fatal services it creates; svcmgr never creates on its un-badged cap. `CREATE_FR
 bit (§ Label 39), and these labels refuse bits 38 and 39, which are `CREATE_FROM_APP`'s own flags,
 so no bit means two things across the create labels.
 
+**Session-creator flag.** The label's bit 41 (`CREATE_SESSION_CREATOR`, shared with
+`CREATE_FROM_FILE`) asks for a session creator over the child (§ Session creator): the reply carries
+it as its last cap, a `SEND|GRANT` with every right of the kind. procmgr honours it only from the
+un-badged creator, and from any other, the holder of a session creator among them, replies
+`INVALID_ARGUMENT` before any resource is acquired, so only svcmgr's create of a recipe that asks
+for it mints one. It refuses the flag with `CREATE_DMA_HOLD` the same way: the reply would carry
+five caps, past `MSG_CAP_SLOTS_MAX` (4). When the kind cannot be minted (procmgr's `CSpace` short of
+a slot), the create fails with `OUT_OF_MEMORY` and the child is destroyed. `CREATE_FROM_APP`
+refuses the bit (§ Label 39).
+
 **Scheduling fields.** Bits `[18..23]` (`CREATE_PRIORITY`) and `[23..28]`
 (`CREATE_BAND_MAX`) of the label window — shared by `CREATE_PROCESS` and
-`CREATE_FROM_FILE` — carry the child's scheduling placement; bits 38, 39 and `[41..64]`
+`CREATE_FROM_FILE` — carry the child's scheduling placement; bits 38, 39 and `[42..64]`
 remain reserved and MUST be zero (`INVALID_ARGUMENT` otherwise, which keeps a
 future field addition provably additive). Resolution, against the **creator's
 band ceiling** (badge 0 = init, ceiling `sched_policy::PROCMGR_PRIORITY` (27), so no band
@@ -812,7 +856,8 @@ own namespace cap to the binary node and transfers the resulting file cap. procm
 object out with `FS_READ_MEMORY` against its own open and verifies it (§ Image Verification), and
 never holds a namespace cap of its own. Loading, the **Pinned flag**,
 the **Death relay**, **Containment**, **Private image**, **Restore**, **Memory max and reserve**,
-the **Fatal flag**, the **Scheduling fields**, and **argv and env** are as for `CREATE_PROCESS`.
+the **Fatal flag**, the **Session-creator flag**, the **Scheduling fields**, and **argv and env**
+are as for `CREATE_PROCESS`.
 
 **Request:**
 
@@ -822,7 +867,8 @@ the **Fatal flag**, the **Scheduling fields**, and **argv and env** are as for `
 | label bits `[16..38]` | As for `CREATE_PROCESS` |
 | label bits 38, 39 | Reserved, zero, as for `CREATE_PROCESS` |
 | label bit 40 | `CREATE_FATAL`, as for `CREATE_PROCESS` (**Fatal flag**, § Label 1) |
-| label bits `[41..64]` | Reserved, zero |
+| label bit 41 | `CREATE_SESSION_CREATOR`, as for `CREATE_PROCESS` (**Session-creator flag**, § Label 1) |
+| label bits `[42..64]` | Reserved, zero |
 | data[0] | `file_size` in bytes, from the caller's `NS_LOOKUP` size hint: the signed object's length (§ Image Verification) |
 | data[1..5] | When `CREATE_ARGV_ENV` is set: the `ArgvEnvHeader`, as for `CREATE_PROCESS` |
 | data[1], or data[5] with `CREATE_ARGV_ENV` | When `CREATE_MEMORY_MAX` is set: the child's memory max in pages, as for `CREATE_PROCESS` |
@@ -892,7 +938,7 @@ included, as for `CREATE_PROCESS`.
 |---|---|---|
 | 1 | `INVALID_ELF` | The verified body's ELF validation or relocation failed (the TLS block's checks aside, see `OUT_OF_MEMORY`) |
 | 2 | `OUT_OF_MEMORY` | procmgr's own `CSpace` is short of its headroom and its top-up was refused ([README.md](../README.md) § CSpace headroom), or memory-cap, kernel-object, or badge allocation failed, the copy of the object among them, for a reason other than a max (`LIMIT`), the main thread's TLS block could not be built (an oversized or overaligned `PT_TLS`, or a mapping), the stack or IPC-buffer pages could not be mapped, the pager of a child that attaches a shared image or is restored could not be bound (§ Label 1, **Pinned flag**), the file's server refused the read session, its open or a read for want of memory, the session's page or its own (`fs_errors::OUT_OF_MEMORY`, **Read session**), or, with `CREATE_DMA_HOLD`, the room for the child's held reclaim or the derivation of its release token (the child, never started, is destroyed and its pages returned) |
-| 7 | `INVALID_ARGUMENT` | No file cap, `file_size` zero, no name block or a name not in the canonical form (§ Image Verification), `CREATE_DEATH_RELAY`, `CREATE_ARGV_ENV` or `CREATE_CHARGE_NODE` set without a cap of its own, reserved label bits (38, 39, `[41..64]`) set, `CREATE_PHYS_ACCESS` from a creator that is not phys-class (Label 1's **Physical-address flag**), a badge that names no live process or one a destroy has begun on before the reply delivers the child, a destroy that marked the child itself before the reply delivered it (§ Process Tree), `CREATE_MEMORY_MAX` without its data word, or `CREATE_RESERVE` from a creator outside the system reserve or with `CREATE_CHARGE_NODE` (Label 1's **Memory max and reserve**), `CREATE_FATAL` from a creator other than the un-badged one (Label 1's **Fatal flag**), the scheduling fields violate the resolution rules (band above the creator's ceiling, or priority above the resolved band), or the argv and env violate the rules of **argv and env** (§ Label 1), `CREATE_RESTORE` comes with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `CREATE_DMA_HOLD`, or memmgr takes its handle for no object handle (**Restore**, § Label 1) |
+| 7 | `INVALID_ARGUMENT` | No file cap, `file_size` zero, no name block or a name not in the canonical form (§ Image Verification), `CREATE_DEATH_RELAY`, `CREATE_ARGV_ENV` or `CREATE_CHARGE_NODE` set without a cap of its own, reserved label bits (38, 39, `[42..64]`) set, `CREATE_PHYS_ACCESS` from a creator that is not phys-class (Label 1's **Physical-address flag**), a badge that names no live process or one a destroy has begun on before the reply delivers the child, a destroy that marked the child itself before the reply delivered it (§ Process Tree), `CREATE_MEMORY_MAX` without its data word, or `CREATE_RESERVE` from a creator outside the system reserve or with `CREATE_CHARGE_NODE` (Label 1's **Memory max and reserve**), `CREATE_FATAL` from a creator other than the un-badged one (Label 1's **Fatal flag**), `CREATE_SESSION_CREATOR` from a creator other than the un-badged one or with `CREATE_DMA_HOLD` (Label 1's **Session-creator flag**), the scheduling fields violate the resolution rules (band above the creator's ceiling, or priority above the resolved band), or the argv and env violate the rules of **argv and env** (§ Label 1), `CREATE_RESTORE` comes with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `CREATE_DMA_HOLD`, or memmgr takes its handle for no object handle (**Restore**, § Label 1) |
 | 10 | `IO_ERROR` | The `FS_SESSION` or the `FS_OPEN` of the file cap failed, for a reason other than a max (`LIMIT`) or a want of memory (`OUT_OF_MEMORY`), or went unanswered for `FILE_CAP_CALL_TIMEOUT_MS`, or the object's bytes did not all arrive: an `FS_READ_MEMORY` against procmgr's open failed for such another reason, went unanswered for that long or returned zero bytes before `file_size`, its cache page could not be mapped, or its reply named a range past that page |
 | 11 | `MAP_FAILED` | A copy frame or a segment could not be mapped |
 | 12 | `INSUFFICIENT_RIGHTS` | Rights derivation failed during segment load |
@@ -1935,7 +1981,7 @@ path (**Own program**).
 | label bits `[16..38]` | As for `CREATE_PROCESS`, save that `procmgr_labels::CREATE_APP_REFUSED`'s flags, `CREATE_PINNED`, `CREATE_DMA_HOLD`, `CREATE_PHYS_ACCESS`, `CREATE_RESERVE` and `CREATE_RESTORE`, are refused: an app is demand-paged, holds no device memory, sits outside the system reserve and is not restored. `CREATE_PRIVATE_IMAGE` keeps the child's text out of the image its entry's other instances share |
 | label bit 38 | `CREATE_APP_INTERPRETER`: the entry is interpreted, and cap[1] is its interpreter's app directory |
 | label bit 39 | `CREATE_APP_OWN_PROGRAM`: the app block names a program of the creator's own app (**Own program**) |
-| label bits `[40..64]` | Reserved, zero (`CREATE_APP_RESERVED_MASK`), bit 40, the other create labels' `CREATE_FATAL`, among them |
+| label bits `[40..64]` | Reserved, zero (`CREATE_APP_RESERVED_MASK`), bits 40 and 41, the other create labels' `CREATE_FATAL` and `CREATE_SESSION_CREATOR`, among them |
 | data[0..4] | When `CREATE_ARGV_ENV` is set: the `ArgvEnvHeader`, as for `CREATE_PROCESS` |
 | data[0], or data[4] with `CREATE_ARGV_ENV` | When `CREATE_MEMORY_MAX` is set: the child's memory max in pages, as for `CREATE_PROCESS` |
 | the words after them (`procmgr_labels::create_app_word`) | The app block (`procmgr_labels::AppTarget`). For an entry: the pin of the root the seal must chain to (`objsig::enrol::pin`) and the seal hash, the SHA-512 of the seal's body, each in eight little-endian `u64` words as `READ_APP_FILE` lays them (§ Label 38); then a name block holding the app's identifier, 1 to `CREATE_APP_IDENTIFIER_MAX` (255) bytes; then one holding the entry's name, 1 to `CREATE_APP_ENTRY_MAX` (64) bytes. With `CREATE_APP_OWN_PROGRAM`: one name block holding the program's seal path, 1 to `CREATE_APP_PATH_MAX` (255) bytes |
@@ -1952,7 +1998,8 @@ gives the executable's length. The limits are the seal format's
 procmgr serves it as follows:
 
 1. **Gate.** procmgr's request gate (`procmgr_labels::APP_TABLE`) admits the label on a client
-   badge (kind 0), with any rights, 2 to 63 data words and 1 to 4 caps, before any other check; it
+   badge (kind 0) and on a session creator (kind 6; § Session creator), with any rights, 2 to 63
+   data words and 1 to 4 caps, before any other check; it
    refuses every other request, a request on a process handle and a label with any of bits 48 to 63
    set among them, with `ipc::gate::REQUEST_REFUSED` and deletes its caps.
 2. **Checks.** A refused or reserved label bit, or caps that do not match the flags, is refused
@@ -1977,9 +2024,10 @@ procmgr serves it as follows:
    with `SEAL_MISMATCH`, and an object that does not verify in the app role under the pin and the
    request's identifier alone with `SIGNATURE_REFUSED`; the verified root goes into the cache.
 6. **The entry.** The seal's entry of the request's name, else `NOT_IN_SEAL`. A hidden entry is
-   refused with `UNAUTHORIZED` unless the creator's recorded identity is the app's: the same root
-   pin and identifier. A request whose `CREATE_APP_INTERPRETER` flag disagrees with whether the
-   entry is interpreted is refused with `INTERPRETER_REFUSED`.
+   refused with `UNAUTHORIZED` unless the creator's recorded identity is the app's, the same root
+   pin and identifier, or the request came on a session creator carrying
+   `SESSION_RIGHT_HIDDEN_ENTRY` (§ Session creator). A request whose `CREATE_APP_INTERPRETER` flag
+   disagrees with whether the entry is interpreted is refused with `INTERPRETER_REFUSED`.
 7. **The interpreter.** For an interpreted entry, procmgr reads the seal in the interpreter's
    directory (cap[1]) and takes its hash, and verifies it under the root pin and identifier the
    entry's interpreter triple names, the cache serving it as in step 5. The seal must verify under
@@ -2030,7 +2078,7 @@ meanwhile.
 | 2 | `OUT_OF_MEMORY` | As for `CREATE_FROM_FILE`, or procmgr's heap could not hold the child's identity or a copy of a seal's root |
 | 7 | `INVALID_ARGUMENT` | Step 2's checks, `CREATE_FROM_FILE`'s that apply, or an executable's line of zero bytes or longer than `READ_VERIFIED_IMAGE_MAX` |
 | 10 | `IO_ERROR` | As for `READ_APP_FILE` (§ Label 38) |
-| 13 | `UNAUTHORIZED` | The creator's signature policy does not hold the app role; a hidden entry from a creator whose identity is not the app's; an own program from a creator with no recorded identity |
+| 13 | `UNAUTHORIZED` | The creator's signature policy does not hold the app role; a hidden entry from a creator whose identity is not the app's, on no session creator carrying `SESSION_RIGHT_HIDDEN_ENTRY`; an own program from a creator with no recorded identity |
 | 18 | `SIGNATURE_REFUSED` | The app's seal does not verify in the app role under the pin and the request's identifier, a cached root names another identifier, or the object is empty or past `SEAL_OBJECT_MAX` |
 | 21 | `LIMIT` | As for `READ_APP_FILE`, or as for `CREATE_PROCESS` |
 | 24 | `RELEASE_NOT_SERVED` | As for `CREATE_PROCESS` (§ Image Verification) |
@@ -2053,13 +2101,15 @@ past the sender's rights or to another kind, and a `NARROW` on its own procmgr c
 interpreted entry sent without its interpreter and an interpreter sent for an entry that names none;
 has a child start a program of its own app, and is refused one from svctest, which has no identity,
 and a path its seal does not list or lists as data; has a hidden entry started by a process of its
-app, and refused from svctest and from a process of another app, each child that creates apps taking
-its root from svctest over its creator endpoint; and creates each refusal fixture, answered as its
-defect says, and every app whose seal verifies, more seals than the cache holds, twice over. Its
-`procmgr_image_sharing` phase runs an app's child created with `CREATE_PRIVATE_IMAGE` and one
-created without, each of which writes a page of its own text through its own `Thread` cap: the
-shared one's write is refused, since its text is the image object's, and the private one's is made
-([services/svctest/README.md](../../svctest/README.md)).
+app, and through a session creator (the `session-launcher` fixture's), and refused from svctest and
+from a process of another app, each child that creates apps taking its root from svctest over its
+creator endpoint; is refused the session-creator flag on `CREATE_FROM_APP`, and from svctest's
+badged creator on the other create labels, and `START_PROCESS` on a session creator; and creates
+each refusal fixture, answered as its defect says, and every app whose seal verifies, more seals
+than the cache holds, twice over. Its `procmgr_image_sharing` phase runs an app's child created with
+`CREATE_PRIVATE_IMAGE` and one created without, each of which writes a page of its own text through
+its own `Thread` cap: the shared one's write is refused, since its text is the image object's, and
+the private one's is made ([services/svctest/README.md](../../svctest/README.md)).
 
 ### Label 40: `QUERY_IDENTITY`
 

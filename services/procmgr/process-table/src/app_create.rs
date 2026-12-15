@@ -258,15 +258,29 @@ pub fn answer(identity: Option<&AppIdentity>, selector: u64) -> Option<IdentityA
     }
 }
 
-/// Whether a creator whose recorded identity is `creator` may create from the
-/// hidden entry of the app (`pin`, `identifier`): only a process of the app's
-/// own identity, its recorded root pin and identifier the app's
+/// Whether a request sent on the badge `sender`, as received, from a creator
+/// whose recorded identity is `creator` may create from the hidden entry of
+/// the app (`pin`, `identifier`): a request on a session creator
+/// (`procmgr_labels::SESSION_CREATOR`) carrying
+/// `procmgr_labels::SESSION_RIGHT_HIDDEN_ENTRY`, which starts a profile's
+/// hidden entry whatever its holder's identity, or a process of the app's own
+/// identity, its recorded root pin and identifier the app's
 /// (docs/application-model.md § Manifest entries). An interpreted creator's
 /// identity is its script's app's.
 #[must_use]
-pub fn hidden_admitted(creator: Option<&AppIdentity>, pin: &Pin, identifier: &[u8]) -> bool
+pub fn hidden_admitted(
+    sender: u64,
+    creator: Option<&AppIdentity>,
+    pin: &Pin,
+    identifier: &[u8],
+) -> bool
 {
-    creator.is_some_and(|creator| creator.app.is_app(pin, identifier))
+    let sender = ipc::badge::Badge::from_raw(sender);
+    let by_session = sender.kind() == procmgr_labels::SESSION_CREATOR
+        && sender
+            .rights()
+            .contains(procmgr_labels::SESSION_RIGHT_HIDDEN_ENTRY);
+    by_session || creator.is_some_and(|creator| creator.app.is_app(pin, identifier))
 }
 
 #[cfg(test)]
@@ -335,14 +349,73 @@ mod tests
     fn a_hidden_entry_is_admitted_for_the_apps_own_identity_alone()
     {
         let own = AppIdentity::new(record(b"test.seraph.hidden", b"shown"), None);
-        assert!(hidden_admitted(Some(&own), &[1; 64], b"test.seraph.hidden"));
+        assert!(hidden_admitted(
+            0x50,
+            Some(&own),
+            &[1; 64],
+            b"test.seraph.hidden"
+        ));
         assert!(!hidden_admitted(
+            0x50,
             Some(&own),
             &[9; 64],
             b"test.seraph.hidden"
         ));
-        assert!(!hidden_admitted(Some(&own), &[1; 64], b"test.seraph.other"));
-        assert!(!hidden_admitted(None, &[1; 64], b"test.seraph.hidden"));
+        assert!(!hidden_admitted(
+            0x50,
+            Some(&own),
+            &[1; 64],
+            b"test.seraph.other"
+        ));
+        assert!(!hidden_admitted(
+            0x50,
+            None,
+            &[1; 64],
+            b"test.seraph.hidden"
+        ));
+    }
+
+    // Defect caught: a session creator refused a profile's hidden entry, one
+    // without the hidden-entry right admitted, or a badge of another kind
+    // carrying the same rights bits admitted.
+    #[test]
+    fn a_session_creator_with_the_hidden_entry_right_starts_any_hidden_entry()
+    {
+        use ipc::badge::{Badge, Kind, Rights};
+        use procmgr_labels::{
+            LAUNCHER_HANDLE, LAUNCHER_RIGHTS, SESSION_CREATOR, SESSION_CREATOR_RIGHTS,
+            SESSION_RIGHT_HIDDEN_ENTRY, SESSION_RIGHT_VIEW_INSTALLER,
+        };
+        let badge = |kind: Kind, rights: Rights| Badge::new(kind, rights, 0x50).unwrap().raw();
+        let other = AppIdentity::new(record(b"test.seraph.other", b"shown"), None);
+        for rights in [SESSION_CREATOR_RIGHTS, SESSION_RIGHT_HIDDEN_ENTRY]
+        {
+            let sender = badge(SESSION_CREATOR, rights);
+            assert!(hidden_admitted(
+                sender,
+                None,
+                &[1; 64],
+                b"test.seraph.hidden"
+            ));
+            assert!(hidden_admitted(
+                sender,
+                Some(&other),
+                &[1; 64],
+                b"test.seraph.hidden"
+            ));
+        }
+        let refused = [
+            badge(SESSION_CREATOR, Rights::NONE),
+            badge(SESSION_CREATOR, SESSION_RIGHT_VIEW_INSTALLER),
+            badge(LAUNCHER_HANDLE, LAUNCHER_RIGHTS),
+        ];
+        for sender in refused
+        {
+            assert!(
+                !hidden_admitted(sender, None, &[1; 64], b"test.seraph.hidden"),
+                "{sender:#x}"
+            );
+        }
     }
 
     // Defect caught: an interpreted process answered as uninterpreted, a

@@ -17,7 +17,9 @@
 //! before the machine goes down (`sessiond_labels::END_SESSIONS`).
 //!
 //! It holds vfsd's and logd's session minters, seeded as `vfsd.sessions` and
-//! `logd.sessions`, and does not start without them.
+//! `logd.sessions`, and the session creator its recipe's `session_creator`
+//! key has svcmgr deliver (`procmgr_labels::SESSION_CREATOR`), on which it
+//! creates every leader, and does not start without them.
 //!
 //! sessiond is a stop source of the program class: on its stop endpoint, the
 //! one its recipe's `stop_endpoint` key has svcmgr create, it lists every
@@ -139,6 +141,10 @@ struct Sessiond
     service: u64,
     /// The stop endpoint's RECV, which the stop thread alone receives on.
     stop: u64,
+    /// The session creator, a SEND|GRANT on procmgr of the session-creator kind
+    /// (`procmgr_labels::SESSION_CREATOR`) over sessiond's own process: every
+    /// leader is created on it (`calls::create_process`).
+    session_creator: u64,
     /// The bootstrap endpoint, which sessiond creates: the service threads
     /// receive the leaders' rounds on it, and each session's entry holds a
     /// badged SEND on it.
@@ -175,11 +181,12 @@ fn main() -> !
     let ipc_buf = info.ipc_buffer.cast::<u64>();
     // Slot 0 is the service endpoint, then the recipe's seeds: vfsd's and
     // logd's session minters (`vfsd.sessions`, `logd.sessions`); the
-    // recipe takes no authority cap, so the stop endpoint follows.
+    // recipe takes no authority cap, so the session creator follows, and the
+    // stop endpoint last.
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    let [service, vfsd_sessions, logd_sessions, stop] =
-        unsafe { ipc::bootstrap::request_slots::<4>(info.creator_endpoint, ipc_buf) }
-            .unwrap_or([0; 4]);
+    let [service, vfsd_sessions, logd_sessions, session_creator, stop] =
+        unsafe { ipc::bootstrap::request_slots::<5>(info.creator_endpoint, ipc_buf) }
+            .unwrap_or([0; 5]);
     if service == 0 || stop == 0
     {
         std::os::seraph::log!(
@@ -199,6 +206,13 @@ fn main() -> !
             vfsd_sessions != 0,
             logd_sessions != 0
         );
+        syscall::thread_exit();
+    }
+    // Every leader is created on the session creator; sessiond does not start
+    // without it.
+    if session_creator == 0
+    {
+        std::os::seraph::log!(error: "no session creator");
         syscall::thread_exit();
     }
     // The leader is the recipe's to name: the image that holds sessiond need
@@ -225,7 +239,8 @@ fn main() -> !
     {
         Some(rounds::Named::none())
     };
-    let Some(mut sessiond) = named.and_then(|named| Sessiond::start(service, stop, leader, named))
+    let Some(mut sessiond) =
+        named.and_then(|named| Sessiond::start((service, stop, session_creator), leader, named))
     else
     {
         syscall::thread_exit();
@@ -256,9 +271,14 @@ impl Sessiond
 {
     /// Make the bootstrap endpoint, the death set, with the service and
     /// bootstrap endpoints in its wait set, and the tables, the leaders'
-    /// rounds serving `named`; `None`, logged, when one of them cannot be
-    /// made.
-    fn start(service: u64, stop: u64, leader: String, named: rounds::Named) -> Option<Self>
+    /// rounds serving `named`, for the service endpoint's RECV `service`,
+    /// the stop endpoint's `stop` and the session creator `session_creator`;
+    /// `None`, logged, when one of them cannot be made.
+    fn start(
+        (service, stop, session_creator): (u64, u64, u64),
+        leader: String,
+        named: rounds::Named,
+    ) -> Option<Self>
     {
         let Some(bootstrap) = std::os::seraph::create_endpoint()
         else
@@ -312,6 +332,7 @@ impl Sessiond
         Some(Self {
             service,
             stop,
+            session_creator,
             bootstrap,
             named,
             epoch: Instant::now(),

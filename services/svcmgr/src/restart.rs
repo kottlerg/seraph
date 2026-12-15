@@ -83,6 +83,12 @@ pub struct CreatedProcess
     /// otherwise. The caller releases it on every path that destroys the
     /// child.
     pub node_handle: u64,
+    /// The session creator, a SEND|GRANT on procmgr of the session-creator kind
+    /// over the child, the reply's last cap, when the create asked for it
+    /// (`procmgr_labels::CREATE_SESSION_CREATOR`); `0` otherwise. The caller
+    /// delivers it in the child's bootstrap rounds, or deletes it on every
+    /// path that does not reach them.
+    pub session_creator: u64,
 }
 
 /// Allocate a fresh bootstrap badge — a random `u64` from the kernel entropy
@@ -276,8 +282,8 @@ fn create_msg(
 /// [`StartupBlobs::default`] for empty surfaces.
 ///
 /// `label_bits` are the create label's fields beyond the opcode and
-/// `CREATE_ARGV_ENV`, which [`create_label_bits`] builds from the recipe:
-/// its scheduling fields, whose values above svcmgr's own band ceiling make
+/// `CREATE_ARGV_ENV`, which its caller builds from the recipe
+/// (`procmgr_labels::create_sched_bits` with the create flags): its scheduling fields, whose values above svcmgr's own band ceiling make
 /// procmgr reject the create with `INVALID_ARGUMENT`, and its create flags
 /// (`svcmgr_defs::create_flags`). With `CREATE_NODE_HANDLE` among them the
 /// reply's last cap is the child's node handle, returned in
@@ -463,7 +469,8 @@ fn create_from_file(
 /// The process procmgr's `CREATE_FROM_FILE` reply `reply` hands over, for a
 /// create of `path` with `label_bits` ([`create_from_file`]), or the step
 /// that failed: on an error label, the reply's caps are deleted; on a success reply short of its two caps, the child procmgr
-/// created is destroyed. `lines` says whether the failure's line is written
+/// created is destroyed. The caps after those two are the ones `label_bits`
+/// asked for ([`reply_tail_caps`]). `lines` says whether the failure's line is written
 /// ([`FailureLine`]); a refusal for want of memory has none here.
 fn created_from_reply(
     reply: &IpcMessage,
@@ -504,65 +511,40 @@ fn created_from_reply(
         }
         return Err(CreateStep::Start);
     };
+    let (node_handle, session_creator) = reply_tail_caps(path, label_bits, reply_caps);
     Ok(CreatedProcess {
         process_handle,
         thread_cap,
         child_badge,
-        node_handle: reply_node_handle(path, label_bits, reply_caps),
+        node_handle,
+        session_creator,
     })
 }
 
-/// The node handle a create reply carries as its last cap, after the process
-/// handle and the thread, when `label_bits` asked for one
-/// (`CREATE_NODE_HANDLE`); `0` when it did not, or when the reply carries
-/// none, which is logged.
-fn reply_node_handle(path: &str, label_bits: u64, reply_caps: &[u64]) -> u64
+/// The caps a create reply `reply_caps` carries after the process handle and
+/// the thread, in procmgr's order: the node handle when `label_bits` asked
+/// for one (`CREATE_NODE_HANDLE`), then the session creator when it asked
+/// for one (`CREATE_SESSION_CREATOR`). svcmgr asks for no release token
+/// (`CREATE_DMA_HOLD`), which would come before them. Each is `0` when not
+/// asked for, or when the reply carries none, which is logged.
+fn reply_tail_caps(path: &str, label_bits: u64, reply_caps: &[u64]) -> (u64, u64)
 {
-    if label_bits & procmgr_labels::CREATE_NODE_HANDLE == 0
-    {
-        return 0;
-    }
-    let handle = reply_caps
-        .get(2..)
-        .and_then(<[u64]>::last)
-        .copied()
-        .unwrap_or(0);
-    if handle == 0
-    {
-        crate::log!(warn: "create: {path:?} reply carries no node handle");
-    }
-    handle
-}
-
-/// The create label's fields beyond the opcode and `CREATE_ARGV_ENV` for a
-/// recipe: its scheduling fields (`priority` and `sched_max`, `0` for
-/// unspecified, when procmgr applies its defaults against svcmgr's band) and
-/// the create flags its `reserve`, `oom_stop`, `stop_source` and `private_image`
-/// keys and the shutdown actuator's role ask for (`svcmgr_defs::create_flags`).
-/// Shared by the launch and restart paths.
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "`reserve`, `oom_stop`, `stop_source` and `private_image` are whether the recipe \
-              sets the keys of those names, and `shutdown_actuator` whether it holds that role"
-)]
-pub(crate) fn create_label_bits(
-    priority: u8,
-    sched_max: u8,
-    reserve: bool,
-    oom_stop: bool,
-    stop_source: bool,
-    shutdown_actuator: bool,
-    private_image: bool,
-) -> u64
-{
-    procmgr_labels::create_sched_bits(priority, sched_max)
-        | svcmgr_defs::create_flags(
-            reserve,
-            oom_stop,
-            stop_source,
-            shutdown_actuator,
-            private_image,
-        )
+    let mut tail = reply_caps.get(2..).unwrap_or(&[]).iter().copied();
+    let mut take = |flag: u64, what: &str| {
+        if label_bits & flag == 0
+        {
+            return 0;
+        }
+        let cap = tail.next().unwrap_or(0);
+        if cap == 0
+        {
+            crate::log!(warn: "create: {path:?} reply carries no {what}");
+        }
+        cap
+    };
+    let node_handle = take(procmgr_labels::CREATE_NODE_HANDLE, "node handle");
+    let session_creator = take(procmgr_labels::CREATE_SESSION_CREATOR, "session creator");
+    (node_handle, session_creator)
 }
 
 /// Send `START_PROCESS` via the badged process handle, its failure's line
@@ -1731,6 +1713,7 @@ fn restart_process(
         thread_cap: new_thread_cap,
         child_badge,
         node_handle,
+        session_creator,
     } = match create_process(svc, recipe, ctx)
     {
         Ok(created) => created,
@@ -1743,7 +1726,7 @@ fn restart_process(
     {
         lines.restart_step_failed(svc.name_str(), "death observer bind");
         destroy_partial_child(process_handle, new_thread_cap, ctx.ipc_buf);
-        delete_caps(&[node_handle]);
+        delete_caps(&[node_handle, session_creator]);
         return Respawn::Failed(started());
     }
     svc.process_handle = process_handle;
@@ -1769,10 +1752,12 @@ fn restart_process(
     let created_ns = crate::now_ns();
     if !start_process(process_handle, ctx.ipc_buf, lines)
     {
+        delete_caps(&[session_creator]);
         return fail(svc);
     }
 
-    let Some((boot_caps, sink_kind)) = restart_boot_caps(svc, ctx, recipe, registry)
+    let Some((boot_caps, sink_kind)) =
+        restart_boot_caps(svc, ctx, (recipe, session_creator), registry)
     else
     {
         return fail(svc);
@@ -1789,32 +1774,7 @@ fn restart_process(
         Err(RoundEnd::Stopped(())) =>
         {
             delete_caps(&boot_caps);
-            // A service other than the log sink that hung before its
-            // bootstrap request dies in its bootstrap as killed; the entry
-            // keeps the instance, which the next release destroys.
-            let Some(start) = sink
-            else
-            {
-                let line = HungInBootstrap::new(svc.name_str(), created_ns, crate::now_ns());
-                crate::log!(warn: "{line}");
-                return Respawn::DiedInBootstrap(syscall_abi::EXIT_KILLED);
-            };
-            // The log sink hung before its bootstrap request.
-            let mut handle = svc.process_handle;
-            let killed = kill_hung_round(
-                svc.name_str(),
-                start,
-                &mut handle,
-                ctx,
-                registry,
-                KillOf::Bootstrap,
-            );
-            svc.process_handle = handle;
-            return match killed
-            {
-                Killed::Route { exit_reason } => Respawn::DiedInBootstrap(exit_reason),
-                Killed::Down(down) => Respawn::NotDestroyed(down),
-            };
+            return hung_in_bootstrap(svc, ctx, registry, sink, created_ns);
         }
         Err(RoundEnd::Failed(ServeFailure::ChildDied(exit_reason))) =>
         {
@@ -1844,6 +1804,43 @@ fn restart_process(
     Respawn::Started
 }
 
+/// The outcome of a restart whose bootstrap rounds reached their deadline
+/// before the new instance of `svc`, created at `created_ns`, asked for
+/// them. A service other than the log sink dies in its bootstrap as killed,
+/// and the entry keeps the instance, which the next release destroys; the log
+/// sink (`sink`, its start) is killed as [`kill_hung_round`] says.
+fn hung_in_bootstrap(
+    svc: &mut ServiceEntry,
+    ctx: &RestartCtx,
+    registry: &mut registry::Registry,
+    sink: Option<SinkStart>,
+    created_ns: u64,
+) -> Respawn
+{
+    let Some(start) = sink
+    else
+    {
+        let line = HungInBootstrap::new(svc.name_str(), created_ns, crate::now_ns());
+        crate::log!(warn: "{line}");
+        return Respawn::DiedInBootstrap(syscall_abi::EXIT_KILLED);
+    };
+    let mut handle = svc.process_handle;
+    let killed = kill_hung_round(
+        svc.name_str(),
+        start,
+        &mut handle,
+        ctx,
+        registry,
+        KillOf::Bootstrap,
+    );
+    svc.process_handle = handle;
+    match killed
+    {
+        Killed::Route { exit_reason } => Respawn::DiedInBootstrap(exit_reason),
+        Killed::Down(down) => Respawn::NotDestroyed(down),
+    }
+}
+
 /// Assemble the restart bootstrap cap set for `svc`, with, for the log sink,
 /// the kind of its start (`svcmgr_defs::sink_watch::Kind`). Returns `None`,
 /// with the resolved seeds released, when the provider-RECV derive fails; the
@@ -1870,10 +1867,16 @@ fn restart_process(
 /// consumers already hold a SEND on. A missing RECV would shift the seeds down
 /// into cap[0], where the child expects its service RECV, so it fails the
 /// restart instead, as it fails first launch.
+///
+/// `session_creator` is the session creator of the new instance's create
+/// reply, `0` for a recipe without `session_creator = yes`; it rides the slot
+/// after the authority caps and the core-death RECV, and is deleted with them
+/// on a failure. The log sink, which the parser keeps from the key, takes
+/// none.
 fn restart_boot_caps(
     svc: &ServiceEntry,
     ctx: &RestartCtx,
-    recipe: Option<&RestartRecipe>,
+    (recipe, session_creator): (Option<&RestartRecipe>, u64),
     registry: &mut registry::Registry,
 ) -> Option<(Vec<u64>, Option<Kind>)>
 {
@@ -1923,6 +1926,12 @@ fn restart_boot_caps(
     if matches!(recipe, Some(r) if r.shutdown_actuator)
     {
         restart_caps.push(mint_core_death_recv(ctx));
+    }
+    // A `session_creator = yes` service's session creator, from this
+    // instance's create reply, rides the slot after those, as on first launch.
+    if session_creator != 0
+    {
+        restart_caps.push(session_creator);
     }
     // A `stop_endpoint = yes` service's stop-endpoint RECV rides the last
     // slot, as on first launch, derived from the source the entry holds.
@@ -2023,15 +2032,15 @@ fn create_process(
         env_count,
     };
     let label_bits = recipe.map_or(0, |r| {
-        create_label_bits(
-            r.priority,
-            r.sched_max,
-            r.reserve,
-            r.oom_stop,
-            r.stop_source.is_some(),
-            r.shutdown_actuator,
-            r.private_image,
-        )
+        procmgr_labels::create_sched_bits(r.priority, r.sched_max)
+            | svcmgr_defs::create_flags(
+                r.reserve,
+                r.oom_stop,
+                r.stop_source.is_some(),
+                r.shutdown_actuator,
+                r.private_image,
+                r.session_creator,
+            )
     });
     let created = create_from_file(
         path_str,
@@ -2046,7 +2055,7 @@ fn create_process(
     let child = (created.process_handle, created.thread_cap);
     if !apply_namespace_policy(svc, (cwd, state), child, ctx, lines)
     {
-        delete_caps(&[created.node_handle]);
+        delete_caps(&[created.node_handle, created.session_creator]);
         return Err(CreateCause::since(
             CreateStep::Start,
             started_ns,

@@ -382,7 +382,7 @@ sysroot/
 │       ├── drivers/          # test-only drivers bound only on demand
 │       │   └── test-fault    # fault-injection driver, bound by BIND_DRIVERS
 │       ├── fixtures/         # fixtures started as services
-│       │   ├── service-modes # the service-role modes: crasher, memhog, stopsrc
+│       │   ├── service-modes # the service-role modes: crasher, memhog, stopsrc, session-launcher
 │       │   ├── debug-echo    # debug-port fixture (`debug-port` case)
 │       │   ├── hotplug-check # PCI Express hotplug fixture (`hotplug` case)
 │       │   ├── …
@@ -434,8 +434,8 @@ release fixtures the build derives from `spawn-target` (`release-absent`, `relea
 recipe starts as services, `debug-echo`, `hotplug-check`, and `service-modes`. `program-modes` is
 one image whose first argument names the mode, `capexhaust`, `deadline`, `demandpaged`,
 `faultstorm`, `narrow`, `pipefault`, `pipestress`, `relrofault`, `stackoverflow`, `threadchurn` or
-`threadstack`; `service-modes` likewise, `crasher`, `memhog` or `stopsrc`. Which consumer spawns or
-drives each one is owned by [services/svctest/README.md §
+`threadstack`; `service-modes` likewise, `crasher`, `memhog`, `stopsrc` or `session-launcher`. Which
+consumer spawns or drives each one is owned by [services/svctest/README.md §
 Fixtures](../services/svctest/README.md#fixtures) for `svctest` phases and by each fixture's README
 (`services/fixtures/<name>/README.md`, the modes of `program-modes` and `service-modes` each a
 section of theirs). Under `/system/config/svcmgr/tests/` are the harness recipes, and under
@@ -497,6 +497,7 @@ rootfs/system/config/svcmgr/
 │   ├── memhog.svc            # out-of-memory policy fixture; co-staged with svctest
 │   ├── reserve-creator.svc   # reserve-creator fixture; co-staged with svctest
 │   ├── stopsrc.svc           # stop-source fixture; co-staged with svctest
+│   ├── session-launcher.svc  # session-creator fixture; co-staged with svctest
 │   ├── crashd.svc            # crashd naming crashme; co-staged with svctest
 │   ├── oomd.svc              # oomd with a 1000 ms cooldown; co-staged with svctest
 │   ├── logdisk.svc           # logdisk with 32 KiB files; co-staged with svctest
@@ -567,7 +568,7 @@ recipe with the fixtures of one named set, removes every other fixture's recipe 
 
 | Set | Fixtures | Used by |
 |---|---|---|
-| `ci` | `crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc` | the canonical svctest cells, and the local host runs that stage svctest as they do |
+| `ci` | `crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`, `session-launcher` | the canonical svctest cells, and the local host runs that stage svctest as they do |
 | `burn-in` | `memhog`, `reserve-creator`, `stopsrc` | the burn-in svctest cell |
 | `none` | none | a boot of svctest alone |
 | `crash-endpoint` | none | the crash-endpoint boot: no crashd, and svctest runs only its startup phases, `svctest_fixtures` and `crash_endpoint` |
@@ -2183,7 +2184,7 @@ registry runs it on (its `md-test-cells` rule).
 
 | Cell | Tier | Architectures | Launch | Cases | Covers |
 |---|---|---|---|---|---|
-| `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`); svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`), crashd's test recipe, oomd's test recipe and logdisk's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | none | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), and the console's whole lines ([Console whole lines](#console-whole-lines)) |
+| `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`); svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`, `session-launcher`), crashd's test recipe, oomd's test recipe and logdisk's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | none | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), and the console's whole lines ([Console whole lines](#console-whole-lines)) |
 | `usertest` | Canonical | x86_64, riscv64; debug, release | the main set; usertest staged; vfsd at debug (`mkdisk --log-levels`) | `terminal`, `pstore-logd`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64), `storage-roles`, `blk-stall`, `launch-stall`, `shutdown` | the programs surface, a boot with no crash report ([Crash reports](#crash-reports)), the delivery of log levels ([Log levels](#log-levels-usertest-cell)), and what each case covers (Gating) |
 | `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 debug with `--idle-wait on`, and on x86_64 debug a second boot, of a focused ktest with `--idle-wait on` | `kaslr`, `pstore`, `varstore` | the kernel tests, the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, the persistent-store region across a warm reset ([Persistent store](#persistent-store-pstore-case)), and the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)) |
 | `bench` | Canonical | x86_64, riscv64; release | the bench-only ktest bundle, then the init image with ubench staged and a framebuffer, each under icount (`--icount`), at 1 CPU (three runs) and 4 CPUs (one) | none | each kernel and userspace benchmark's instruction count against its baseline ([Benchmarks](#benchmarks-bench-cell)), and ktest's Tier I counts, exact at 1 CPU ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--archrun_icount)) |

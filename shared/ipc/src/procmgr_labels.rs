@@ -63,7 +63,8 @@ pub const START_PROCESS: u64 = 2;
 /// * bit `37` — [`CREATE_RESTORE`]
 /// * bits `38`, `39` — reserved (zero; [`CREATE_FROM_APP`]'s own flags there)
 /// * bit `40` — [`CREATE_FATAL`]
-/// * bits `[41..64]` — reserved (zero; see [`CREATE_RESERVED_MASK`])
+/// * bit `41` — [`CREATE_SESSION_CREATOR`]
+/// * bits `[42..64]` — reserved (zero; see [`CREATE_RESERVED_MASK`])
 ///
 /// IPC data words:
 /// * `word 0` — `file_size` (u64), as reported by the caller's `NS_LOOKUP` size hint
@@ -222,7 +223,8 @@ pub const CREATE_MEMORY_MAX: u64 = 1 << 31;
 /// `CREATE_PROCESS` (**Memory max and reserve**).
 pub const CREATE_RESERVE: u64 = 1 << 32;
 /// Label flag (bit 33) for [`CREATE_PROCESS`] / [`CREATE_FROM_FILE`]: the
-/// create reply carries the child's node handle as its last cap, a SEND on
+/// create reply carries the child's node handle as its last cap but a
+/// session creator ([`CREATE_SESSION_CREATOR`]), a SEND on
 /// memmgr's endpoint naming the child's budget node
 /// (`memmgr_labels::NODE_HANDLE`), through which the creator sets the
 /// node's max, reads its usage, makes sub-nodes and registers its limit
@@ -290,21 +292,34 @@ pub const CREATE_RESTORE: u64 = 1 << 37;
 /// `services/procmgr/docs/ipc-interface.md` § Label 1: `CREATE_PROCESS`
 /// (**Fatal flag**).
 pub const CREATE_FATAL: u64 = 1 << 40;
-/// Still-reserved bits of a create label: `38`, `39` and `[41..64]`. Procmgr rejects
+/// Label flag (bit 41) for [`CREATE_PROCESS`] / [`CREATE_FROM_FILE`]: the
+/// create's reply carries, as its last cap, a [`SESSION_CREATOR`] SEND|GRANT
+/// over the child with every right of [`SESSION_CREATOR_RIGHTS`]. Honoured
+/// only from the un-badged creator; procmgr refuses it from any other, and
+/// with [`CREATE_DMA_HOLD`], whose reply would then carry more caps than a
+/// message holds (`INVALID_ARGUMENT`). svcmgr sets it on the create of a
+/// service whose recipe sets `session_creator = yes`. [`CREATE_FROM_APP`]
+/// refuses this bit ([`CREATE_APP_RESERVED_MASK`]). Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 1: `CREATE_PROCESS`
+/// (**Session-creator flag**).
+pub const CREATE_SESSION_CREATOR: u64 = 1 << 41;
+/// Still-reserved bits of a create label: `38`, `39` and `[42..64]`. Procmgr rejects
 /// labels with any of these set (`INVALID_ARGUMENT`), so a future field
 /// addition is provably additive: existing senders are known to send
 /// zeros.
-pub const CREATE_RESERVED_MASK: u64 = !((1 << 38) - 1) & !CREATE_FATAL;
+pub const CREATE_RESERVED_MASK: u64 = !((1 << 38) - 1) & !CREATE_FATAL & !CREATE_SESSION_CREATOR;
 
 // One bit means one thing across the create labels: `CREATE_PROCESS` and
 // `CREATE_FROM_FILE` refuse `CREATE_FROM_APP`'s own flags, and
-// `CREATE_FROM_APP` refuses `CREATE_FATAL`.
+// `CREATE_FROM_APP` refuses `CREATE_FATAL` and `CREATE_SESSION_CREATOR`.
 const _: () = assert!(
     CREATE_RESERVED_MASK & (CREATE_APP_INTERPRETER | CREATE_APP_OWN_PROGRAM)
         == CREATE_APP_INTERPRETER | CREATE_APP_OWN_PROGRAM
 );
 const _: () = assert!(CREATE_APP_RESERVED_MASK & CREATE_FATAL == CREATE_FATAL);
 const _: () = assert!(CREATE_RESERVED_MASK & CREATE_FATAL == 0);
+const _: () = assert!(CREATE_APP_RESERVED_MASK & CREATE_SESSION_CREATOR == CREATE_SESSION_CREATOR);
+const _: () = assert!(CREATE_RESERVED_MASK & CREATE_SESSION_CREATOR == 0);
 /// Data words an [`ArgvEnvHeader`] takes in a create request.
 pub const ARGV_ENV_HEADER_WORDS: usize = 4;
 /// The first data word of a create request after its fixed word 0, the
@@ -888,6 +903,41 @@ pub const JOB_CONTROL_RIGHTS: Rights = JOB_RIGHT_STOP
     .union(JOB_RIGHT_CONTINUE)
     .union(JOB_RIGHT_INTERRUPT)
     .union(JOB_RIGHT_OBSERVE);
+
+/// Kind of a session creator on procmgr's main endpoint, kind 6: the
+/// SEND|GRANT a create reply carries as its last cap when its label sets
+/// [`CREATE_SESSION_CREATOR`], with every right of
+/// [`SESSION_CREATOR_RIGHTS`], whose identity is the child's process badge.
+/// procmgr serves a create on it under that identity, as the holder's own
+/// create: its request gate serves [`CREATE_PROCESS`] and
+/// [`CREATE_FROM_FILE`] on it against [`HANDLE_TABLE`] and
+/// [`CREATE_FROM_APP`] against [`APP_TABLE`], each with no right, and
+/// refuses every other label on it. A [`CREATE_FROM_APP`] on a session
+/// creator carrying [`SESSION_RIGHT_HIDDEN_ENTRY`] may start an app's hidden
+/// entry, whatever the holder's own identity. svcmgr delivers it to the
+/// service whose recipe sets `session_creator = yes`, sessiond. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Session creator.
+pub const SESSION_CREATOR: Kind = Kind::new::<6>();
+
+/// Right of a session creator, right 0: minting a view installer. No label
+/// serves it yet.
+pub const SESSION_RIGHT_VIEW_INSTALLER: Rights = Rights::bit::<0>();
+/// Right of a session creator, right 1: starting an app's hidden entry with
+/// [`CREATE_FROM_APP`] on the session creator.
+pub const SESSION_RIGHT_HIDDEN_ENTRY: Rights = Rights::bit::<1>();
+/// Right of a session creator, right 2: configuring the tree attributes of a
+/// process it created. No label serves it yet.
+pub const SESSION_RIGHT_CONFIGURE_TREE: Rights = Rights::bit::<2>();
+/// Right of a session creator, right 3: extending the trust anchors of the
+/// processes it creates. Reserved: no label serves it.
+pub const SESSION_RIGHT_TRUST_EXTEND: Rights = Rights::bit::<3>();
+
+/// Every right a session creator may carry, the rights of the one a create
+/// reply carries (docs/capability-model.md § Kind and rights pattern).
+pub const SESSION_CREATOR_RIGHTS: Rights = SESSION_RIGHT_VIEW_INSTALLER
+    .union(SESSION_RIGHT_HIDDEN_ENTRY)
+    .union(SESSION_RIGHT_CONFIGURE_TREE)
+    .union(SESSION_RIGHT_TRUST_EXTEND);
 
 /// The job-control rights and the launcher right of the same name each
 /// stands for, which [`launcher_rights_for`] maps by.
@@ -2648,11 +2698,13 @@ pub enum AppOp
 /// The gate rows of procmgr's app labels. [`READ_APP_FILE`] and
 /// [`CREATE_FROM_APP`] are served on a client badge, kind 0, with any rights,
 /// since a process's own procmgr cap may carry [`DEATH_EQ_AUTHORITY`] or
-/// [`DEBUG_AUTHORITY`]; [`QUERY_IDENTITY`] on a client badge, on a process
+/// [`DEBUG_AUTHORITY`], and [`CREATE_FROM_APP`] on a session creator with
+/// any rights, its handler checking [`SESSION_RIGHT_HIDDEN_ENTRY`] for a
+/// hidden entry; [`QUERY_IDENTITY`] on a client badge, on a process
 /// handle, and on a launcher handle carrying [`LAUNCHER_RIGHT_QUERY`]. A row's
 /// counts are `u8`s, so the word counts are written as numbers, which the
 /// assert after [`APP_LABELS`] holds to the constants.
-const APP_ROWS: [crate::gate::Row<AppOp>; 5] = [
+const APP_ROWS: [crate::gate::Row<AppOp>; 6] = [
     crate::gate::Row {
         op: AppOp::ReadFile,
         opcode: READ_APP_FILE,
@@ -2667,6 +2719,15 @@ const APP_ROWS: [crate::gate::Row<AppOp>; 5] = [
         opcode: CREATE_FROM_APP,
         mask: CREATE_APP_OPCODE_MASK,
         kind: Kind::CLIENT,
+        rights: crate::gate::Need::Nothing,
+        words: crate::gate::Count::between(2, 63),
+        caps: crate::gate::Count::between(1, 4),
+    },
+    crate::gate::Row {
+        op: AppOp::Create,
+        opcode: CREATE_FROM_APP,
+        mask: CREATE_APP_OPCODE_MASK,
+        kind: SESSION_CREATOR,
         rights: crate::gate::Need::Nothing,
         words: crate::gate::Count::between(2, 63),
         caps: crate::gate::Count::between(1, 4),
@@ -2752,6 +2813,8 @@ pub enum HandleOp
     TakeEvents,
     /// [`EXIT_AS`].
     ExitAs,
+    /// [`CREATE_PROCESS`] or [`CREATE_FROM_FILE`], on a session creator.
+    Create,
 }
 
 /// A launcher handle's row of the label `opcode` for `op`, which needs the
@@ -2773,6 +2836,23 @@ const fn launcher_row(
         words,
         caps,
     )
+}
+
+/// A session creator's row of the create label `opcode`, with no right: the
+/// label's flags are packed fields, outside the row's mask, and its counts
+/// are a create's, word 0 the object's length and up to every data word, the
+/// object's source and up to every capability a message carries.
+const fn create_row(opcode: u64) -> crate::gate::Row<HandleOp>
+{
+    crate::gate::Row {
+        op: HandleOp::Create,
+        opcode,
+        mask: 0xFFFF | crate::gate::SHARED_LABELS,
+        kind: SESSION_CREATOR,
+        rights: crate::gate::Need::Nothing,
+        words: crate::gate::Count::between(1, 64),
+        caps: crate::gate::Count::between(1, 4),
+    }
 }
 
 /// The row of the label `opcode` for `op` on a badge of `kind`, which
@@ -2803,7 +2883,9 @@ const fn handle_row(
 /// job-control handle, each needing the job-control right of its name, and on
 /// a process handle, which carries no rights; and of [`STOP_SELF`],
 /// [`TAKE_EVENTS`] and [`EXIT_AS`] on a client badge, the sender's own cap,
-/// with any rights. The counts are each label's wire layout:
+/// with any rights; and of [`CREATE_PROCESS`] and [`CREATE_FROM_FILE`] on a
+/// session creator, with any rights ([`create_row`]). The counts are each
+/// label's wire layout:
 /// [`CONFIGURE_PIPE`]'s direction and ring capacity with its three
 /// capabilities, [`LIST_CHILDREN`]'s start word and the cursor it resumes
 /// after, [`DESTROY_CHILD`]'s child badge, [`NARROW`]'s [`NARROW_WORDS`],
@@ -2811,7 +2893,7 @@ const fn handle_row(
 /// [`OBSERVE`]'s correlator with its queue, and no data word for the others.
 /// The numbers are `u8`s, so the assert after [`HANDLE_LABELS`] holds
 /// each word count with a constant to it.
-const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 22] = {
+const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 24] = {
     use crate::gate::{Count, Need};
     [
         launcher_row(
@@ -2979,19 +3061,22 @@ const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 22] = {
             Count::exactly(2),
             Count::exactly(0),
         ),
+        create_row(CREATE_PROCESS),
+        create_row(CREATE_FROM_FILE),
     ]
 };
 
-/// The table procmgr checks each request on a [`LAUNCHER_HANDLE`] or a
-/// [`JOB_CONTROL_HANDLE`] badge against, but those of its app labels
-/// ([`APP_TABLE`]), and each request of a label of [`HANDLE_GATED_LABELS`]
-/// on any badge, before its handler runs: a launcher or a job-control handle
-/// is served only the labels of its rows, each with the right of its row.
+/// The table procmgr checks each request on a [`LAUNCHER_HANDLE`], a
+/// [`JOB_CONTROL_HANDLE`] or a [`SESSION_CREATOR`] badge against, but those
+/// of its app labels ([`APP_TABLE`]), and each request of a label of
+/// [`HANDLE_GATED_LABELS`] on any badge, before its handler runs: a badge of
+/// those three kinds is served only the labels of its rows, each with the
+/// right of its row.
 pub const HANDLE_TABLE: crate::gate::Table<HandleOp, crate::gate::BadgeLayout> =
     crate::gate::Table::new(&HANDLE_ROWS);
 
 /// The labels [`HANDLE_TABLE`] serves.
-pub const HANDLE_LABELS: [u64; 14] = [
+pub const HANDLE_LABELS: [u64; 16] = [
     START_PROCESS,
     DESTROY_PROCESS,
     QUERY_PROCESS,
@@ -3006,6 +3091,8 @@ pub const HANDLE_LABELS: [u64; 14] = [
     INTERRUPT,
     TAKE_EVENTS,
     EXIT_AS,
+    CREATE_PROCESS,
+    CREATE_FROM_FILE,
 ];
 
 /// The labels [`HANDLE_TABLE`] checks on a badge of any kind: those no
@@ -3027,6 +3114,8 @@ const _: () = core::assert!(
         && NARROW_WORDS == 2
         && INTERRUPT_WORDS == 2
         && EXIT_AS_WORDS == 2
+        && crate::MSG_DATA_WORDS_MAX == 64
+        && crate::MSG_CAP_SLOTS_MAX == 4
 );
 
 /// Right of a client badge on procmgr's main endpoint, right 1 of kind 0,
@@ -3664,6 +3753,75 @@ mod tests
             HANDLE_GATED_LABELS
                 .iter()
                 .all(|label| HANDLE_LABELS.contains(label))
+        );
+    }
+
+    // Defect caught: a session creator served a label other than the creates,
+    // which would let its holder act on the process it names through a kind
+    // that grants no such right; or refused a create, which is its use.
+    #[test]
+    fn a_session_creator_is_served_the_creates_alone()
+    {
+        use crate::badge::{Badge, Kind, Rights};
+        use crate::gate::{Refusal, gate_with};
+        use procmgr_labels::{
+            APP_TABLE, AppOp, CREATE_FROM_APP, CREATE_FROM_FILE, CREATE_PROCESS,
+            CREATE_SESSION_CREATOR, HANDLE_TABLE, HandleOp, LAUNCHER_HANDLE, LAUNCHER_RIGHTS,
+            NARROW, QUERY_PROCESS, SESSION_CREATOR, SESSION_CREATOR_RIGHTS, START_PROCESS, STOP,
+        };
+        let badge = |kind: Kind, rights: Rights| Badge::new(kind, rights, 0x50).unwrap().raw();
+        let decide = |msg: &IpcMessage| {
+            gate_with(&HANDLE_TABLE, msg, |_| {})
+                .map(|admitted| admitted.op())
+                .map_err(|refused| refused.refusal())
+        };
+        for rights in [SESSION_CREATOR_RIGHTS, Rights::NONE]
+        {
+            let session = badge(SESSION_CREATOR, rights);
+            for label in [CREATE_PROCESS, CREATE_FROM_FILE]
+            {
+                // The flags are packed fields the row's mask leaves out.
+                let flagged = label | CREATE_SESSION_CREATOR | (1 << 29);
+                assert_eq!(
+                    decide(&request(flagged, session, 1, 1)),
+                    Ok(HandleOp::Create)
+                );
+                assert_eq!(
+                    decide(&request(label, session, 64, 4)),
+                    Ok(HandleOp::Create)
+                );
+                assert_eq!(
+                    decide(&request(label, session, 0, 1)),
+                    Err(Refusal::WordCount)
+                );
+                assert_eq!(
+                    decide(&request(label, session, 1, 0)),
+                    Err(Refusal::CapCount)
+                );
+            }
+            for label in [START_PROCESS, QUERY_PROCESS, NARROW, STOP]
+            {
+                assert_eq!(
+                    decide(&request(label, session, 0, 0)),
+                    Err(Refusal::WrongKind)
+                );
+            }
+            assert_eq!(
+                gate_with(&APP_TABLE, &request(CREATE_FROM_APP, session, 2, 1), |_| {})
+                    .map(|admitted| admitted.op())
+                    .map_err(|refused| refused.refusal()),
+                Ok(AppOp::Create)
+            );
+        }
+        // The creates are not handle labels of any other kind.
+        assert_eq!(
+            decide(&request(
+                CREATE_FROM_FILE,
+                badge(LAUNCHER_HANDLE, LAUNCHER_RIGHTS),
+                1,
+                1
+            )),
+            Err(Refusal::WrongKind)
         );
     }
 

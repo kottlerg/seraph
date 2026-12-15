@@ -1087,6 +1087,7 @@ const SEED_ONLY_NAMES: &[&[u8]] = &[
     ipc::published_names::VFSD_SESSIONS,
     ipc::published_names::VFSD_SESSIONS_TEST,
     ipc::published_names::LOGD_SESSIONS,
+    ipc::session_launcher_labels::NAME,
     b"devmgr.class.block",
     b"devmgr.class.serial",
     b"devmgr.class.framebuffer",

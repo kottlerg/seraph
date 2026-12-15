@@ -75,6 +75,7 @@ seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount v
 | `stop_authority` | no | `yes` or `no` (default `no`). Endows the service with svcmgr's stop authority, a stop-kind SEND (`stop_labels::STOP_BADGE`) on svcmgr's service endpoint, in the bootstrap slot after its `seed` caps and its debug-authority slot. Mutually exclusive with `log_sink`. See [`stop_authority`](#stop_authority). |
 | `entropy_authority` | no | `yes` or `no` (default `no`). Endows the service with the kernel's entropy-contribution authority, an `EntropyControl` capability carrying `Contribute`, in the bootstrap slot after its `seed` caps and its debug- and stop-authority slots. One service holds it: the first recipe in launch order that sets it. Mutually exclusive with `log_sink`. A core role. See [`entropy_authority`](#entropy_authority). |
 | `pmu_authority` | no | `yes` or `no` (default `no`). Endows the service with the kernel's performance-counter authority, a `PmuControl` capability carrying `Configure`, in the bootstrap slot after its `seed` caps and its debug-, stop- and entropy-authority slots. One service holds it: the first recipe in launch order that sets it. With no recipe holding it, svcmgr deletes its source once the recipes are read. Mutually exclusive with `log_sink`. A core role. See [`pmu_authority`](#pmu_authority). |
+| `session_creator` | no | `yes` or `no` (default `no`). Asks procmgr for a session creator over the service at each create (`CREATE_SESSION_CREATOR`), a `SEND\|GRANT` on procmgr of the session-creator kind, and delivers it in the bootstrap slot after its `seed` caps, its authority slots and its core-death slot. Mutually exclusive with `log_sink`. Not a core role. See [`session_creator`](#session_creator). |
 | `stop_source` | no | `program`. Makes the service a stop source of that class: svcmgr creates it contained and lists it, with a stop-badged SEND on its endpoint, to a stop-authority holder. A core role. Needs `provides` with every entry badged (no bare name), and `restart` other than `never`. See [`stop_source`](#stop_source). |
 | `stop_endpoint` | no | `yes` \| `no` (default `no`). Gives a stop source a stop endpoint apart from its service endpoint: svcmgr creates and holds it, serves its RECV after the seeds and authority caps, and lists the source with a stop-badged SEND on it. Needs `stop_source`. See [`stop_endpoint`](#stop_endpoint). |
 | `oom_stop` | no | `yes` or `no` (default `no`). Opts the service in to being stopped by a stop-authority holder. Refused, as a parser error, on a recipe the eligibility rule refuses. See [`oom_stop`](#oom_stop). |
@@ -325,12 +326,12 @@ and rights of the provider's endpoint, which reads its badges in the kind and ri
 | `<kind>[+<right>]...[:grant]` | the kind and rights over identity `1` (`PROVIDED_IDENTITY`) | A kind and rights, each by the name the provider's row of svc-defs `PROVIDERS` gives it. `:grant` publishes the SEND with `GRANT`, so each recipe seeding the name receives `SEND\|GRANT`. e.g. `pwrmgr.shutdown:client+shutdown`, `sessiond.operator:client+operator:grant`. |
 
 `PROVIDERS` has a row for acpid (`client`, right `power`), crashd (`client`, right `live-core`),
-pwrmgr (`client`, right `shutdown`), sessiond (`client`, right `operator`), stopsrc (`client`, no
-named right) and swapd (`client`, right `redirect`). `<name>:client` mints badge `1`: the client
-kind, no rights, identity `1`, which no gated label is served on. The parser
-refuses an entry that names a number (a raw bit position), the stop kind (`stop`, which svcmgr alone
-mints), a kind or right the provider does not define (a provider with no row defines none), a right
-repeated, or an empty piece.
+pwrmgr (`client`, right `shutdown`), sessiond (`client`, right `operator`), session-launcher
+(`client`, no named right), stopsrc (`client`, no named right) and swapd (`client`, right
+`redirect`). `<name>:client` mints badge `1`: the client kind, no rights, identity `1`, which no
+gated label is served on. The parser refuses an entry that names a number (a raw bit position), the
+stop kind (`stop`, which svcmgr alone mints), a kind or right the provider does not define (a
+provider with no row defines none), a right repeated, or an empty piece.
 
 A provided name is published seed-only ([ipc-interface.md § Label
 4](ipc-interface.md#label-4-query_endpoint)) when its badge has any kind or rights bit (bits 48 to
@@ -572,6 +573,33 @@ key on no recipe, so it holds none; svctest's recipe sets it, for its `pmu_autho
 `pmu_authority = yes` alongside `log_sink = yes` is a parser error, as for `debug_authority`. The
 key is a core role, so the [`oom_stop`](#oom_stop) rule never stops the holder.
 
+## `session_creator`
+
+`yes` makes svcmgr set `procmgr_labels::CREATE_SESSION_CREATOR` on the service's create, on its
+first launch and on every restart, through the un-badged procmgr source init endows it, which alone
+procmgr honours the flag from. procmgr's reply carries a session creator as its last cap: a
+`SEND|GRANT` on procmgr's endpoint of kind `procmgr_labels::SESSION_CREATOR`, with every right of
+the kind, naming the new instance ([procmgr IPC
+Interface](../../procmgr/docs/ipc-interface.md) § Session creator). A create made on it is the
+instance's own create, and one that starts an app's hidden entry is admitted whatever the
+instance's identity. svcmgr delivers it in the bootstrap slot after the `seed` caps, after any
+debug-, stop-, entropy- and PMU-authority slots and the shutdown actuator's core-death slot, and
+before the [`stop_endpoint`](#stop_endpoint) slot (`cap[3]` for sessiond, after its two seeds). A
+launch that fails after the create deletes it with the rest of the round; svcmgr keeps no copy, so
+a restart's create mints the next instance its own, and the old one names a process that is gone.
+
+`session_creator = yes` alongside `log_sink = yes` is a parser error: the log sink's round is
+minted from the log-sink sources and has no slot for it. The key is not a core role: a holder is
+stopped as the [`oom_stop`](#oom_stop) rule allows, and the authority dies with it. sessiond's
+recipes set it, since sessiond creates each session's leader on it
+([services/sessiond/README.md](../../sessiond/README.md)), as does svctest's `session-launcher`
+fixture, which relays svctest's creates to it.
+
+```
+provides        = sessiond.operator:client+operator:grant
+session_creator = yes
+```
+
 ## `stop_source`
 
 `program` makes the service a stop source of the program class ([Session Supervision § Stop
@@ -614,17 +642,17 @@ stop_source = program
 
 ## `stop_endpoint`
 
-`yes` gives a [`stop_source`](#stop_source) a stop endpoint apart from its service endpoint, so
-its answers to a stop-authority holder do not queue behind its other callers
-([Session Supervision § Stop Sources](../../../docs/session-supervision.md#stop-sources)). svcmgr
-creates the endpoint at the service's first launch and holds its original for the service's life,
-as it holds the provided endpoint, so a SEND on it that is still held reaches the next instance. On
-every launch it serves the instance a derivation of it carrying the receive right alone, in the
-bootstrap slot after the `seed` caps and after any authority slots, the last slot (`cap[3]` for
-sessiond, after its two seeds), and `LIST_STOP_SOURCES` hands a stop-authority holder the
-stop-badged SEND on this endpoint in place of one on the service endpoint. svcmgr publishes no name
-on it, so the only SENDs on it are those the stop-source list hands out. A create or derive that
-fails fails the launch.
+`yes` gives a [`stop_source`](#stop_source) a stop endpoint apart from its service endpoint, so its
+answers to a stop-authority holder do not queue behind its other callers ([Session Supervision §
+Stop Sources](../../../docs/session-supervision.md#stop-sources)). svcmgr creates the endpoint at
+the service's first launch and holds its original for the service's life, as it holds the provided
+endpoint, so a SEND on it that is still held reaches the next instance. On every launch it serves
+the instance a derivation of it carrying the receive right alone, in the bootstrap slot after the
+`seed` caps and after any authority slots, the last slot (`cap[4]` for sessiond, after its two seeds
+and its session creator), and `LIST_STOP_SOURCES` hands a stop-authority holder the stop-badged SEND
+on this endpoint in place of one on the service endpoint. svcmgr publishes no name on it, so the
+only SENDs on it are those the stop-source list hands out. A create or derive that fails fails the
+launch.
 
 The parser rejects `yes` on a recipe without `stop_source`, since only a stop source is listed.
 sessiond's recipe sets it: its stop thread is the stop endpoint's one receiver
@@ -801,7 +829,7 @@ At `HANDOVER_COMPLETE` svcmgr reads the recipes of `/system/config/svcmgr/servic
 
 | Definition | Pending registration | Outcome |
 |---|---|---|
-| present | present | **bind only** — bind both death observers through the endowed thread cap and observer cap (devmgr and vfsd; memmgr's and procmgr's are bound at svcmgr's start on the core-death queue, [Supervision § Observing the Core Set](../../../docs/supervision.md#observing-the-core-set)); record the recipe's fixed fields on a `ServiceEntry` and its argv/env/cwd/seed, log-sink, debug-authority, stop-authority, entropy-authority, PMU-authority, `oom_stop`, `reserve` and `private_image` and `state` flags, `stop_source` class, and scheduling fields in the parallel `RestartRecipe` table for restart use. |
+| present | present | **bind only** — bind both death observers through the endowed thread cap and observer cap (devmgr and vfsd; memmgr's and procmgr's are bound at svcmgr's start on the core-death queue, [Supervision § Observing the Core Set](../../../docs/supervision.md#observing-the-core-set)); record the recipe's fixed fields on a `ServiceEntry` and its argv/env/cwd/seed, log-sink, debug-authority, stop-authority, entropy-authority, PMU-authority, `oom_stop`, `reserve`, `private_image`, `state` and `session_creator` flags, `stop_source` class, and scheduling fields in the parallel `RestartRecipe` table for restart use. |
 | present | absent | **launching** — svcmgr launches the service via [`definitions::launch`](../src/definitions/launch.rs): walk `binary`, `CREATE_FROM_FILE` with argv/env, the scheduling fields and the create flags `reserve`, `oom_stop`, `stop_source` and `private_image` ask for (`CREATE_RESERVE`, `CREATE_NODE_HANDLE`, `CREATE_CONTAIN`, `CREATE_PRIVATE_IMAGE`), `CONFIGURE_NAMESPACE` with the namespace+cwd (the state directory made first for `state = yes`), bind both death observers (whatever the `restart` policy, so they are in place before the thread runs; a bind that fails destroys the child and the launch fails), `START_PROCESS`, serve the seed bootstrap rounds, and record a `ServiceEntry`. A create that failed because the binary was not read is made again within a bound ([Restart Protocol § Launch retry](restart-protocol.md#launch-retry)). |
 | absent | present | **warn** — `registered without definition: <name>`, and svcmgr does not bind it. svcmgr has no recipe; an endowed name without a matching `.svc` is a configuration error. |
 

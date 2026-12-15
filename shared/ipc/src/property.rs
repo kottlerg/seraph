@@ -5317,6 +5317,34 @@ mod tests
         .is_some()));
     }
 
+    // Defect caught: seeds that no longer reach a create admitted on a
+    // session creator, through either table that serves one, so the search
+    // starts from no input past the gate's kind check there.
+    #[test]
+    fn the_seeds_reach_the_session_creator_rows()
+    {
+        let creator = crate::procmgr_labels::SESSION_CREATOR.code();
+        // `request_gates_hold` reads the badge from `data[0]`.
+        let messages: Vec<IpcMessage> = named_seeds()
+            .iter()
+            .map(|(_, bytes)| {
+                let msg = input_message(bytes);
+                IpcMessage {
+                    badge: word_of(&msg, 0),
+                    ..msg
+                }
+            })
+            .collect();
+        assert!(messages.iter().any(|m| {
+            crate::gate::gate_with(&crate::procmgr_labels::HANDLE_TABLE, m, |_| {})
+                .is_ok_and(|admitted| admitted.kind().code() == creator)
+        }));
+        assert!(messages.iter().any(|m| {
+            crate::gate::gate_with(&crate::procmgr_labels::APP_TABLE, m, |_| {})
+                .is_ok_and(|admitted| admitted.kind().code() == creator)
+        }));
+    }
+
     /// The seeds of the fuzz target `ipc`, each with its file name.
     fn named_seeds() -> Vec<(String, Vec<u8>)>
     {

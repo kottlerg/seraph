@@ -50,9 +50,10 @@ pub enum AppSource<'a>
         seal_hash: Digest,
         identifier: &'a [u8],
         entry: &'a [u8],
-        /// Whether the creator's recorded identity is the app's, which a
-        /// hidden entry needs ([`hidden_admitted`]).
-        own_app: bool,
+        /// Whether the request may start a hidden entry: it came on a
+        /// session creator carrying the hidden-entry right, or from a creator
+        /// whose recorded identity is the app's ([`hidden_admitted`]).
+        may_start_hidden: bool,
     },
     /// The program at `path` of the creator's own app, the child's identity
     /// `identity` ([`AppIdentity::own_program_of`]), whose app record names
@@ -93,13 +94,16 @@ pub struct LoadedApp
 
 /// Handle `CREATE_FROM_APP` (wire layout:
 /// [`procmgr_labels::CREATE_FROM_APP`]), once procmgr's request gate admitted
-/// it. procmgr owns every transferred cap: the directories are deleted once
+/// it, `req` carrying the badge it is served under
+/// (`process_table::request_badge`) and `sender` the badge as received.
+/// procmgr owns every transferred cap: the directories are deleted once
 /// the executable is read, and the rest as for `CREATE_FROM_FILE`
 /// (`crate::handle_create`); every cap of a refused request is deleted here,
 /// but those of a `BUSY` refusal, which carries them back
 /// ([`ClientWait::admit`]).
 pub fn handle_create_from_app(
     req: &IpcMessage,
+    sender: u64,
     ipc_buf: *mut u64,
     ctx: &ProcmgrCtx,
     reply: &mut Reply,
@@ -122,7 +126,7 @@ pub fn handle_create_from_app(
         reply.set_status(procmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    let checked = match check(req, caps.argv_env, ctx)
+    let checked = match check(req, sender, caps.argv_env, ctx)
     {
         Ok(checked) => checked,
         Err(code) =>
@@ -181,7 +185,9 @@ struct CheckedApp<'a>
 /// holds the app role; for a program of the creator's own app, a recorded
 /// identity of the creator's and no interpreter; and the argv/env header
 /// against the cap that holds it. The creator's recorded identity is read
-/// under the table lock once.
+/// under the table lock once; `sender` is the request's badge as received,
+/// whose kind and rights decide with that identity whether a hidden entry may
+/// start ([`hidden_admitted`]).
 ///
 /// # Errors
 ///
@@ -191,6 +197,7 @@ struct CheckedApp<'a>
 /// `OUT_OF_MEMORY` when the heap cannot hold the child's identity.
 fn check<'a>(
     req: &'a IpcMessage,
+    sender: u64,
     argv_env_cap: u64,
     ctx: &ProcmgrCtx,
 ) -> Result<CheckedApp<'a>, u64>
@@ -229,7 +236,7 @@ fn check<'a>(
                     seal_hash,
                     identifier,
                     entry,
-                    own_app: hidden_admitted(creator, &pin, identifier),
+                    may_start_hidden: hidden_admitted(sender, creator, &pin, identifier),
                 }
             }
             procmgr_labels::AppTarget::OwnProgram { path } =>
@@ -277,7 +284,8 @@ fn check<'a>(
 /// For the app's seal, `SEAL_MISMATCH` and `SIGNATURE_REFUSED` as
 /// [`AppRead::named_seal`] gives them; `NOT_IN_SEAL` for an entry the seal
 /// does not hold, or an executable that is no program line of it;
-/// `UNAUTHORIZED` for a hidden entry from a creator of another identity;
+/// `UNAUTHORIZED` for a hidden entry from a creator of another identity, not
+/// sent on a session creator carrying the hidden-entry right;
 /// `INTERPRETER_REFUSED` when the request's interpreter flag disagrees with
 /// the entry, and as [`interpreted`] gives it; `INVALID_ARGUMENT` and
 /// `FILE_MISMATCH` as [`executable`] gives them; the reads' codes;
@@ -296,7 +304,7 @@ pub fn load(
         ipc_buf,
         deadline: object.deadline,
     };
-    let (pin, seal_hash, identifier, entry, own_app) = match object.source
+    let (pin, seal_hash, identifier, entry, may_start_hidden) = match object.source
     {
         AppSource::OwnProgram { path, identity } =>
         {
@@ -310,14 +318,14 @@ pub fn load(
             seal_hash,
             identifier,
             entry,
-            own_app,
-        } => (pin, seal_hash, identifier, entry, own_app),
+            may_start_hidden,
+        } => (pin, seal_hash, identifier, entry, may_start_hidden),
     };
     let root = read.named_seal(&pin, &seal_hash, identifier)?;
     // The root verified, here or when it was cached.
     let seal = Seal::parse(&root).map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?;
     let found = seal.entry(entry).ok_or(procmgr_errors::NOT_IN_SEAL)?;
-    if found.hidden && !own_app
+    if found.hidden && !may_start_hidden
     {
         return Err(procmgr_errors::UNAUTHORIZED);
     }

@@ -89,7 +89,8 @@ in the app role under the root pin, identifier and seal hash the creator passes,
 entry's interpreter after verifying its seal under the triple the entry names, checks the executable
 against its line, and records the identity, the entry and the seal hash on the process, which
 `QUERY_IDENTITY` answers to the process and its creator; a hidden entry starts only for a creator of
-the app's own identity, and a process of an app may start any program of its own seal (§ Label 39:
+the app's own identity, or on the session-creator capability with its hidden-entry right (§ Session
+creator), and a process of an app may start any program of its own seal (§ Label 39:
 `CREATE_FROM_APP`, § Label 40: `QUERY_IDENTITY`). Its reply is a launcher handle alone, which
 starts, queries, pipes, observes, stops, continues, interrupts and ends the child and reaches
 neither its namespace, its memory nor its threads, and narrows to a job-control handle that only

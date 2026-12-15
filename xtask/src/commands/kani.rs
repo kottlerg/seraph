@@ -409,6 +409,11 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     ),
     (
         "ipc",
+        "sessiond_labels::proofs::every_open_is_read_exactly",
+        375,
+    ),
+    (
+        "ipc",
         "stop_labels::proofs::every_candidate_is_read_exactly",
         174,
     ),

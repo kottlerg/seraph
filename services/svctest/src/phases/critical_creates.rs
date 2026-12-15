@@ -73,7 +73,7 @@ const RESERVE_NAME: &[u8] = b"svctest.reserve";
 
 /// Have the reserve-creator fixture, a sender in the system reserve that is
 /// not a fatal service, ask one reserve `CREATE_FROM_FILE` of `spawn-target`
-/// (its `PREPARE`, then its `CREATE`, sent once) and destroy any child made;
+/// (its `PREPARE`, then its `CREATE_ONCE`) and destroy any child made;
 /// procmgr's reply label, `SUCCESS` for a child made. `None` when the staged
 /// fixture set does not declare the fixture (the skip is the caller's to log).
 pub(super) fn reserve_create_once(phase: &str) -> Option<u64>
@@ -88,7 +88,7 @@ pub(super) fn reserve_create_once(phase: &str) -> Option<u64>
         0,
         "{phase}: the reserve-creator fixture failed to look up its file caps"
     );
-    let label = call_label(fixture, CREATE);
+    let label = call_label(fixture, CREATE_ONCE);
     let _ = syscall::cap_delete(fixture);
     Some(label)
 }
@@ -107,6 +107,21 @@ const CREATE: u64 = 2;
 /// ([`RENAMED_COMPONENTS`]) and makes a reserve create of it, replied as
 /// [`CREATE`] is, or [`WALK_FAILED`].
 const CREATE_RENAMED: u64 = 3;
+
+/// The fixture's request that makes a reserve create as [`CREATE`] does, but
+/// sends it once: a `BUSY` refusal is its reply, where [`CREATE`] sends the
+/// request again until procmgr admits it (`ipc::procmgr_busy`).
+const CREATE_ONCE: u64 = 4;
+
+/// What the fixture does with procmgr's `BUSY` refusal of its create.
+#[derive(Clone, Copy)]
+enum OnBusy
+{
+    /// Send the request again until procmgr admits it.
+    Retry,
+    /// Reply with the refusal.
+    Refuse,
+}
 
 /// The fixture's reply when its walk to the renamed binary failed.
 const WALK_FAILED: u64 = 0xFD;
@@ -163,18 +178,43 @@ fn lookup_files() -> Files
 }
 
 /// A raw `CREATE_FROM_FILE` of `/system/tests/fixtures/programs/spawn-target` with `flags` added to
-/// the label, from `file` of `size` bytes: procmgr's reply, or `None` when the
-/// call returned none. Allocates nothing.
-fn create_spawn_target(file: u64, size: u64, flags: u64) -> Option<IpcMessage>
+/// the label, from `file` of `size` bytes, and `busy` what to do with a
+/// `BUSY` refusal: procmgr's reply, or `None` when the call returned none.
+/// Allocates nothing.
+fn create_spawn_target(file: u64, size: u64, flags: u64, busy: OnBusy) -> Option<IpcMessage>
 {
-    super::procmgr::create_call(
-        std::os::seraph::startup_info().procmgr_endpoint,
-        procmgr_labels::CREATE_FROM_FILE | flags,
-        &[size],
-        super::procmgr::SPAWN_TARGET_PATH,
-        &[file],
-    )
-    .ok()
+    let procmgr = std::os::seraph::startup_info().procmgr_endpoint;
+    let label = procmgr_labels::CREATE_FROM_FILE | flags;
+    match busy
+    {
+        OnBusy::Retry => super::procmgr::create_call(
+            procmgr,
+            label,
+            &[size],
+            super::procmgr::SPAWN_TARGET_PATH,
+            &[file],
+        )
+        .ok(),
+        OnBusy::Refuse =>
+        {
+            let msg = super::procmgr::create_request(
+                label,
+                &[size],
+                super::procmgr::SPAWN_TARGET_PATH,
+                &[file],
+            );
+            // SAFETY: the calling thread's registered IPC buffer page.
+            let reply =
+                unsafe { ipc::ipc_call(procmgr, &msg, std::os::seraph::current_ipc_buf()) }.ok();
+            // The call moved the request's caps, or a failed call left them
+            // here: deleting each frees what is left (`create_call`).
+            for &cap in msg.caps()
+            {
+                let _ = syscall::cap_delete(cap);
+            }
+            reply
+        }
+    }
 }
 
 /// Destroy the unstarted child a `SUCCESS` create `reply` carries, through
@@ -282,7 +322,7 @@ fn own_creates(files: &Files, labels: &mut [u64; ATTEMPTS]) -> usize
     for (&(file, size), slot) in files.iter().zip(labels.iter_mut())
     {
         made = made.saturating_add(1);
-        let label = match create_spawn_target(file, size, 0)
+        let label = match create_spawn_target(file, size, 0, OnBusy::Retry)
         {
             Some(reply) =>
             {
@@ -599,7 +639,8 @@ fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
     }
 }
 
-/// The reserve-creator fixture: serve [`PREPARE`] and [`CREATE`] on the
+/// The reserve-creator fixture: serve [`PREPARE`], [`CREATE`], [`CREATE_ONCE`]
+/// and [`CREATE_RENAMED`] on the
 /// endpoint its recipe provides, which svcmgr delivers in bootstrap slot 0.
 /// Its node is a reserve node, so it may allocate.
 fn fixture_main() -> !
@@ -660,7 +701,8 @@ fn fixture_main() -> !
                 next = 0;
                 0
             }
-            CREATE => reserve_create(&mut files, &mut next),
+            CREATE => reserve_create(&mut files, &mut next, OnBusy::Retry),
+            CREATE_ONCE => reserve_create(&mut files, &mut next, OnBusy::Refuse),
             CREATE_RENAMED => renamed_create(),
             _ => CREATE_FAILED,
         };
@@ -669,10 +711,11 @@ fn fixture_main() -> !
     }
 }
 
-/// Make a reserve create from the next held file cap, destroy the unstarted
-/// child, and return the fixture's reply label: procmgr's, [`NO_FILE`] with no
-/// file cap held, [`CREATE_FAILED`] when the call returned no reply.
-fn reserve_create(files: &mut Files, next: &mut usize) -> u64
+/// Make a reserve create from the next held file cap, `busy` saying what to
+/// do with a `BUSY` refusal, destroy the unstarted child, and return the
+/// fixture's reply label: procmgr's, [`NO_FILE`] with no file cap held,
+/// [`CREATE_FAILED`] when the call returned no reply.
+fn reserve_create(files: &mut Files, next: &mut usize, busy: OnBusy) -> u64
 {
     let Some(slot) = files.get_mut(*next).filter(|slot| slot.0 != 0)
     else
@@ -681,7 +724,7 @@ fn reserve_create(files: &mut Files, next: &mut usize) -> u64
     };
     let (file, size) = core::mem::take(slot);
     *next = next.saturating_add(1);
-    let Some(reply) = create_spawn_target(file, size, procmgr_labels::CREATE_RESERVE)
+    let Some(reply) = create_spawn_target(file, size, procmgr_labels::CREATE_RESERVE, busy)
     else
     {
         std::os::seraph::log!(info: "CREATE_FROM_FILE | CREATE_RESERVE returned no reply");
@@ -693,8 +736,8 @@ fn reserve_create(files: &mut Files, next: &mut usize) -> u64
     }
     else
     {
-        // A refusal's caps: none, or the file cap a `BUSY` refusal carries
-        // back.
+        // A refusal's caps: none, or the file cap a `BUSY` refusal
+        // (`OnBusy::Refuse`) carries back.
         for &cap in reply.caps()
         {
             let _ = syscall::cap_delete(cap);
@@ -718,7 +761,8 @@ fn renamed_create() -> u64
             return WALK_FAILED;
         }
     };
-    let Some(reply) = create_spawn_target(file, size, procmgr_labels::CREATE_RESERVE)
+    let Some(reply) =
+        create_spawn_target(file, size, procmgr_labels::CREATE_RESERVE, OnBusy::Retry)
     else
     {
         std::os::seraph::log!(info: "CREATE_FROM_FILE | CREATE_RESERVE of the renamed binary returned no reply");

@@ -576,8 +576,8 @@ key is a core role, so the [`oom_stop`](#oom_stop) rule never stops the holder.
 ## `session_creator`
 
 `yes` makes svcmgr set `procmgr_labels::CREATE_SESSION_CREATOR` on the service's create, on its
-first launch and on every restart, through the un-badged procmgr source init endows it, which alone
-procmgr honours the flag from. procmgr's reply carries a session creator as its last cap: a
+first launch and on every restart, on its own procmgr cap: procmgr honours the flag only from a
+fatal service, which svcmgr is. procmgr's reply carries a session creator as its last cap: a
 `SEND|GRANT` on procmgr's endpoint of kind `procmgr_labels::SESSION_CREATOR`, with every right of
 the kind, naming the new instance ([procmgr IPC
 Interface](../../procmgr/docs/ipc-interface.md) § Session creator). A create made on it is the

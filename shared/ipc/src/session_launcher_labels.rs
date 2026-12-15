@@ -11,7 +11,7 @@
 //! it receives on the endpoint of the name its recipe provides, [`NAME`], to
 //! procmgr through that cap, its label, data words and caps as they came, and
 //! replies procmgr's reply as it came, caps included, so svctest's requests
-//! reach procmgr on a kind that only an un-badged creator's create can mint.
+//! reach procmgr on a kind that only a fatal service's create can mint.
 //!
 //! The fixture has no label of its own and checks no badge bit: the name is
 //! published seed-only, with `GRANT` for the caps a request carries, to the

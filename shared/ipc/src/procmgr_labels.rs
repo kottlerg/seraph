@@ -295,7 +295,8 @@ pub const CREATE_FATAL: u64 = 1 << 40;
 /// Label flag (bit 41) for [`CREATE_PROCESS`] / [`CREATE_FROM_FILE`]: the
 /// create's reply carries, as its last cap, a [`SESSION_CREATOR`] SEND|GRANT
 /// over the child with every right of [`SESSION_CREATOR_RIGHTS`]. Honoured
-/// only from the un-badged creator; procmgr refuses it from any other, and
+/// only from a fatal service or the un-badged creator; procmgr refuses it from
+/// any other, and
 /// with [`CREATE_DMA_HOLD`], whose reply would then carry more caps than a
 /// message holds (`INVALID_ARGUMENT`). svcmgr sets it on the create of a
 /// service whose recipe sets `session_creator = yes`. [`CREATE_FROM_APP`]

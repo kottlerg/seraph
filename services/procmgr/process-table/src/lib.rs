@@ -1596,8 +1596,8 @@ pub enum BudgetRefusal
     MissingMax,
     /// `CREATE_FATAL` from a creator other than the un-badged one.
     Fatal,
-    /// `CREATE_SESSION_CREATOR` from a creator other than the un-badged one,
-    /// or with `CREATE_DMA_HOLD`.
+    /// `CREATE_SESSION_CREATOR` from a creator that is neither a fatal
+    /// service nor the un-badged one, or with `CREATE_DMA_HOLD`.
     SessionCreator,
 }
 
@@ -1622,9 +1622,9 @@ pub fn child_fatal(label: u64, creator: &Creator) -> Result<bool, BudgetRefusal>
 
 /// Whether a create request labelled `label` for `creator` asks for a
 /// session creator over its child (`procmgr_labels::CREATE_SESSION_CREATOR`),
-/// which the create's reply carries as its last cap: only the un-badged
-/// creator (svcmgr's un-badged cap, for a recipe that sets
-/// `session_creator = yes`) may ask, and never with
+/// which the create's reply carries as its last cap: only a fatal service
+/// or the un-badged creator ([`Creator::fatal`]; svcmgr, for a recipe that
+/// sets `session_creator = yes`) may ask, and never with
 /// `procmgr_labels::CREATE_DMA_HOLD`, whose release token would make the
 /// reply carry more caps than a message holds. `CREATE_FROM_APP` refuses
 /// the bit before this (`procmgr_labels::CREATE_APP_RESERVED_MASK`).
@@ -1636,7 +1636,7 @@ pub fn child_session_creator(label: u64, creator: &Creator) -> Result<bool, Budg
 {
     use ipc::procmgr_labels::{CREATE_DMA_HOLD, CREATE_SESSION_CREATOR};
     let asked = label & CREATE_SESSION_CREATOR != 0;
-    if asked && (!creator.unbadged || label & CREATE_DMA_HOLD != 0)
+    if asked && (!creator.fatal || label & CREATE_DMA_HOLD != 0)
     {
         return Err(BudgetRefusal::SessionCreator);
     }
@@ -4327,36 +4327,45 @@ mod tests
         );
     }
 
-    // Defect caught: a session creator minted for a badged creator's child, so
-    // any process could hand itself the kind's rights; or minted beside a
-    // release token, a reply of more caps than a message holds.
+    // Defect caught: a session creator minted for the child of a creator that
+    // is not a fatal service, so any process could hand itself the kind's
+    // rights; refused to svcmgr, a fatal service whose creates are badged, so
+    // no recipe's service gets one; or minted beside a release token, a reply
+    // of more caps than a message holds.
     #[test]
-    fn only_the_unbadged_creator_asks_for_a_session_creator_and_not_with_a_hold()
+    fn only_a_fatal_creator_asks_for_a_session_creator_and_not_with_a_hold()
     {
         use ipc::procmgr_labels::{CREATE_DMA_HOLD, CREATE_SESSION_CREATOR};
-        let unbadged = Creator::UNBADGED;
-        assert_eq!(
-            child_session_creator(CREATE_SESSION_CREATOR, &unbadged),
-            Ok(true)
-        );
-        assert_eq!(child_session_creator(0, &unbadged), Ok(false));
-        assert_eq!(child_session_creator(CREATE_DMA_HOLD, &unbadged), Ok(false));
-        assert_eq!(
-            child_session_creator(CREATE_SESSION_CREATOR | CREATE_DMA_HOLD, &unbadged),
-            Err(BudgetRefusal::SessionCreator)
-        );
-        let fatal = Creator {
-            fatal: true,
-            ..entry_creator(0x53)
-        };
-        for creator in [fatal, entry_creator(0x54)]
+        // svcmgr: a live entry init created with `CREATE_FATAL`, its creates
+        // badged with its own process badge.
+        let mut table = ProcessTable::new();
+        table
+            .insert(ProcessEntry {
+                fatal: true,
+                ..entry_with_badge(0x53)
+            })
+            .unwrap();
+        let svcmgr = table.creator_of(0x53).expect("a live creator");
+        assert!(!svcmgr.unbadged);
+        for fatal in [Creator::UNBADGED, svcmgr]
         {
             assert_eq!(
-                child_session_creator(CREATE_SESSION_CREATOR, &creator),
+                child_session_creator(CREATE_SESSION_CREATOR, &fatal),
+                Ok(true)
+            );
+            assert_eq!(child_session_creator(0, &fatal), Ok(false));
+            assert_eq!(child_session_creator(CREATE_DMA_HOLD, &fatal), Ok(false));
+            assert_eq!(
+                child_session_creator(CREATE_SESSION_CREATOR | CREATE_DMA_HOLD, &fatal),
                 Err(BudgetRefusal::SessionCreator)
             );
-            assert_eq!(child_session_creator(0, &creator), Ok(false));
         }
+        let ordinary = entry_creator(0x54);
+        assert_eq!(
+            child_session_creator(CREATE_SESSION_CREATOR, &ordinary),
+            Err(BudgetRefusal::SessionCreator)
+        );
+        assert_eq!(child_session_creator(0, &ordinary), Ok(false));
     }
 
     // Defect caught: the fatal services' kept place reachable by a process

@@ -2360,8 +2360,8 @@ fn check_create_request<'a>(
 /// `CREATE_RESERVE` comes with `CREATE_CHARGE_NODE`
 /// (`process_table::child_budget`), or `CREATE_FATAL` comes from a creator
 /// other than the un-badged one (`process_table::child_fatal`), or
-/// `CREATE_SESSION_CREATOR` comes from a creator other than the un-badged
-/// one or with `CREATE_DMA_HOLD` (`process_table::child_session_creator`).
+/// `CREATE_SESSION_CREATOR` comes from a creator that is not a fatal service
+/// or with `CREATE_DMA_HOLD` (`process_table::child_session_creator`).
 ///
 /// Creator: badge `0` is init (the unbadged service-endpoint holder), or
 /// svcmgr's un-badged mint source, with the full baseline ceiling, and its

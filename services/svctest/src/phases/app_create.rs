@@ -1167,7 +1167,7 @@ fn hidden_entry(apps: &Apps)
 /// flag that asks for the kind (`CREATE_SESSION_CREATOR`) is refused
 /// `INVALID_ARGUMENT`, the label reserving its bit, and so are
 /// `CREATE_FROM_FILE` and `CREATE_PROCESS` with it from svctest's badged
-/// creator, since procmgr honours it only from the un-badged creator; each
+/// creator, since procmgr honours it only from a fatal service; each
 /// label checks it before it acquires anything, so a spare cap stands in for
 /// `CREATE_PROCESS`'s module (as `super::budget` shows for
 /// `CREATE_RESERVE`). Through the `session-launcher`

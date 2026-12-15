@@ -259,6 +259,10 @@ mod tests
             observers: crate::observers::Observers::default(),
             events: crate::events::Events::default(),
             end_note: None,
+            session_root: false,
+            job_root: false,
+            job: 0,
+            tree: crate::jobs::TreeConfig::default(),
         }
     }
 

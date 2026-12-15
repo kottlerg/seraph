@@ -924,8 +924,9 @@ pub const VIEW_INSTALLER: Kind = Kind::new::<5>();
 /// create: its request gate serves [`CREATE_PROCESS`] and
 /// [`CREATE_FROM_FILE`] on it against [`HANDLE_TABLE`] and
 /// [`CREATE_FROM_APP`] against [`APP_TABLE`], each with no right, and
-/// [`MINT_VIEW_INSTALLER`] with [`SESSION_RIGHT_VIEW_INSTALLER`], and
-/// refuses every other label on it. A [`CREATE_FROM_APP`] on a session
+/// [`MINT_VIEW_INSTALLER`] with [`SESSION_RIGHT_VIEW_INSTALLER`] and
+/// [`CONFIGURE_TREE`] with [`SESSION_RIGHT_CONFIGURE_TREE`], and refuses
+/// every other label on it. A [`CREATE_FROM_APP`] on a session
 /// creator carrying [`SESSION_RIGHT_HIDDEN_ENTRY`] may start an app's hidden
 /// entry, whatever the holder's own identity. svcmgr delivers it to the
 /// service whose recipe sets `session_creator = yes`, sessiond. Specified in
@@ -939,7 +940,7 @@ pub const SESSION_RIGHT_VIEW_INSTALLER: Rights = Rights::bit::<0>();
 /// [`CREATE_FROM_APP`] on the session creator.
 pub const SESSION_RIGHT_HIDDEN_ENTRY: Rights = Rights::bit::<1>();
 /// Right of a session creator, right 2: configuring the tree attributes of a
-/// process it created. No label serves it yet.
+/// process it created, with [`CONFIGURE_TREE`].
 pub const SESSION_RIGHT_CONFIGURE_TREE: Rights = Rights::bit::<2>();
 /// Right of a session creator, right 3: extending the trust anchors of the
 /// processes it creates. Reserved: no label serves it.
@@ -951,6 +952,26 @@ pub const SESSION_CREATOR_RIGHTS: Rights = SESSION_RIGHT_VIEW_INSTALLER
     .union(SESSION_RIGHT_HIDDEN_ENTRY)
     .union(SESSION_RIGHT_CONFIGURE_TREE)
     .union(SESSION_RIGHT_TRUST_EXTEND);
+
+/// Kind of a job root on procmgr's main endpoint, kind 7: the SEND a
+/// [`CONFIGURE_TREE`] commit replies when the configuration marks its
+/// process a job root, with every right of [`JOB_ROOT_RIGHTS`], whose
+/// identity is the marked process's badge. procmgr's request gate checks
+/// every request on a badge of this kind against [`HANDLE_TABLE`]: it is
+/// served [`LIST_JOBS`] and [`DESTROY_JOB`], each needing the right of its
+/// name, and no other label. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Job root.
+pub const JOB_ROOT: Kind = Kind::new::<7>();
+
+/// Right of a job root, right 0: [`LIST_JOBS`].
+pub const JOB_ROOT_RIGHT_LIST: Rights = Rights::bit::<0>();
+/// Right of a job root, right 1: [`DESTROY_JOB`].
+pub const JOB_ROOT_RIGHT_DESTROY: Rights = Rights::bit::<1>();
+
+/// Every right a job root may carry, the rights of the one a
+/// [`CONFIGURE_TREE`] commit replies (docs/capability-model.md § Kind and
+/// rights pattern).
+pub const JOB_ROOT_RIGHTS: Rights = JOB_ROOT_RIGHT_LIST.union(JOB_ROOT_RIGHT_DESTROY);
 
 /// The job-control rights and the launcher right of the same name each
 /// stands for, which [`launcher_rights_for`] maps by.
@@ -2837,6 +2858,154 @@ pub fn install_step(child: u64, round: u64) -> crate::IpcMessage
         .build()
 }
 
+/// Configure the tree attributes of a process the session creator created and
+/// that has not started, in rounds: sent on a session creator
+/// ([`SESSION_CREATOR`]) carrying [`SESSION_RIGHT_CONFIGURE_TREE`], cap[0] a
+/// handle naming the process (any kind whose identity is a process badge,
+/// whatever its rights), `data[0]` the round ([`TreeRound`]):
+/// [`TREE_JOB_ROOT`] stages the job-root mark, [`TREE_COMMIT`] applies what
+/// the rounds staged. procmgr deletes the handle. A commit that applies the
+/// mark replies cap[0], the process's job root: a SEND of kind [`JOB_ROOT`]
+/// with every right of [`JOB_ROOT_RIGHTS`], whose identity is the process's
+/// badge; from then on each create of the process starts a job of its own.
+/// Refusals, in the order procmgr checks them: `INVALID_ARGUMENT` for a
+/// round the decoder refuses or an attribute staged twice; `INVALID_BADGE`
+/// when the handle names no live process; `UNAUTHORIZED` for a process the
+/// holder did not create on its session creator; `ALREADY_STARTED` after
+/// its start; `COMMITTED` after its commit. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 51: `CONFIGURE_TREE`.
+pub const CONFIGURE_TREE: u64 = 51;
+
+/// [`CONFIGURE_TREE`] round: stage the job-root mark.
+pub const TREE_JOB_ROOT: u64 = 1;
+/// [`CONFIGURE_TREE`] round: apply the staged attributes; no round follows.
+pub const TREE_COMMIT: u64 = 2;
+
+/// One [`CONFIGURE_TREE`] round, as [`TreeRound::decode`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeRound
+{
+    /// [`TREE_JOB_ROOT`].
+    JobRoot,
+    /// [`TREE_COMMIT`].
+    Commit,
+}
+
+impl TreeRound
+{
+    /// The round `req` carries, or `None`, which procmgr refuses
+    /// `INVALID_ARGUMENT`: exactly one data word, [`TREE_JOB_ROOT`] or
+    /// [`TREE_COMMIT`], and exactly one cap, the handle naming the process.
+    #[must_use]
+    pub fn decode(req: &crate::IpcMessage) -> Option<Self>
+    {
+        let (&[round], &[_]) = (req.words(), req.caps())
+        else
+        {
+            return None;
+        };
+        match round
+        {
+            TREE_JOB_ROOT => Some(Self::JobRoot),
+            TREE_COMMIT => Some(Self::Commit),
+            _ => None,
+        }
+    }
+
+    /// The round's word.
+    #[must_use]
+    pub const fn word(self) -> u64
+    {
+        match self
+        {
+            Self::JobRoot => TREE_JOB_ROOT,
+            Self::Commit => TREE_COMMIT,
+        }
+    }
+}
+
+/// The [`CONFIGURE_TREE`] request of `round` for the process the handle
+/// `process` names.
+#[must_use]
+pub fn tree_round(process: u64, round: TreeRound) -> crate::IpcMessage
+{
+    crate::IpcMessage::builder(CONFIGURE_TREE)
+        .cap(process)
+        .word(0, round.word())
+        .build()
+}
+
+/// List the jobs of a job root, one page per call: sent on a job root
+/// ([`JOB_ROOT`]) carrying [`JOB_ROOT_RIGHT_LIST`], `data[0]` 0 to start
+/// the listing or 1 to resume after the key in `data[1]`
+/// ([`list_jobs_after`]). The jobs are those whose first process the root
+/// created and of which a process lives. The first page draws a fresh key for
+/// each of the root's jobs, so a key of an earlier listing names no job; a
+/// key names no job id and no badge. The reply carries the page's count in
+/// `data[0]`, then per job, in ascending key order,
+/// [`LIST_JOBS_WORDS_PER_ENTRY`] words ([`pack_job_entry`]): its key, the
+/// name of its first process, and the pages charged to the budget nodes of
+/// its processes and every node below them; at most [`LIST_JOBS_PAGE`]
+/// entries, and a page shorter than that ends the listing.
+/// `INVALID_BADGE` when the root no longer lives; `INVALID_ARGUMENT` for
+/// a `data[0]` other than 0 or 1. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 52: `LIST_JOBS`.
+pub const LIST_JOBS: u64 = 52;
+
+/// Destroy a job of a job root: sent on a job root ([`JOB_ROOT`]) carrying
+/// [`JOB_ROOT_RIGHT_DESTROY`], `data[0]` a key the root's latest
+/// [`LIST_JOBS`] listing gave. Every process of the job is destroyed, as
+/// `DESTROY_PROCESS` destroys one. `INVALID_ARGUMENT` for a key that
+/// names no live job of the root, a key of an earlier listing or of an ended
+/// job among them, with nothing changed; `INVALID_BADGE` when the root no
+/// longer lives. Specified in `services/procmgr/docs/ipc-interface.md`
+/// § Label 53: `DESTROY_JOB`.
+pub const DESTROY_JOB: u64 = 53;
+
+/// Data words one [`LIST_JOBS`] entry takes: a [`LIST_CHILDREN`] entry,
+/// the job's key in place of the badge.
+pub const LIST_JOBS_WORDS_PER_ENTRY: usize = LIST_CHILDREN_WORDS_PER_ENTRY;
+
+/// Entries one [`LIST_JOBS`] reply carries at most.
+pub const LIST_JOBS_PAGE: usize = LIST_CHILDREN_PAGE;
+
+/// Where a [`LIST_JOBS`] request `req` starts: `Some(None)` for the
+/// listing's first page (`data[0]` 0, one data word), `Some(Some(key))`
+/// to resume after `key` (`data[0]` 1, `data[1]` the key); `None` for
+/// any other layout, which procmgr refuses `INVALID_ARGUMENT`.
+#[must_use]
+pub fn list_jobs_after(req: &crate::IpcMessage) -> Option<Option<u64>>
+{
+    match req.words()
+    {
+        [0] => Some(None),
+        [1, key] => Some(Some(*key)),
+        _ => None,
+    }
+}
+
+/// Write entry `index` of a [`LIST_JOBS`] reply into `words`, as
+/// [`pack_child_entry`] writes a child's: the job's key, its first
+/// process's name and its pages. Returns `false`, writing nothing, when the
+/// entry does not fit `words`.
+pub fn pack_job_entry(words: &mut [u64], index: usize, key: u64, name: &[u8], pages: u64) -> bool
+{
+    pack_child_entry(words, index, key, name, pages)
+}
+
+/// Read entry `index` of a [`LIST_JOBS`] reply's data words `words`:
+/// the job's key, its name, written to the front of `name`, the name's
+/// length, and its pages. `None` as for [`unpack_child_entry`].
+#[must_use]
+pub fn unpack_job_entry(
+    words: &[u64],
+    index: usize,
+    name: &mut [u8; super::svcmgr_labels::NAME_MAX],
+) -> Option<(u64, usize, u64)>
+{
+    unpack_child_entry(words, index, name)
+}
+
 /// [`ObserverEvent`] event: the process ended.
 pub const OBSERVE_EVENT_END: u8 = 1;
 /// [`ObserverEvent`] event: the process stopped.
@@ -2861,6 +3030,10 @@ pub const OBSERVE_CAUSE_REQUESTED: u8 = 4;
 /// [`ObserverEvent`] cause of a stop: the process's own [`STOP_SELF`]; the
 /// code is 0.
 pub const OBSERVE_CAUSE_SELF: u8 = 5;
+/// [`ObserverEvent`] cause of an end: the last process of a job ended, posted
+/// to the job's observers (an [`OBSERVE`] on a handle naming a job); the
+/// code is 0.
+pub const OBSERVE_CAUSE_JOB_ENDED: u8 = 6;
 
 /// [`ObserverEvent`] flag, bit 48 of the payload: the end was stated by the
 /// process itself ([`EXIT_AS`]), not seen by procmgr.
@@ -2899,8 +3072,9 @@ impl ObserverEvent
     }
 
     /// The event `payload` carries: an event and a cause it admits (an end
-    /// [`OBSERVE_CAUSE_EXITED`], [`OBSERVE_CAUSE_DESTROYED`] or
-    /// [`OBSERVE_CAUSE_INTERRUPTED`], a stop [`OBSERVE_CAUSE_REQUESTED`],
+    /// [`OBSERVE_CAUSE_EXITED`], [`OBSERVE_CAUSE_DESTROYED`],
+    /// [`OBSERVE_CAUSE_INTERRUPTED`] or, unstated with code 0,
+    /// [`OBSERVE_CAUSE_JOB_ENDED`], a stop [`OBSERVE_CAUSE_REQUESTED`],
     /// [`OBSERVE_CAUSE_SELF`] or [`OBSERVE_CAUSE_INTERRUPTED`], a continue
     /// [`OBSERVE_CAUSE_REQUESTED`]), the [`OBSERVE_STATED`] flag only on an
     /// end, and bits 49..64 zero; `None` otherwise.
@@ -2917,7 +3091,7 @@ impl ObserverEvent
             code: u32::try_from(payload & 0xFFFF_FFFF).ok()?,
             stated: payload & OBSERVE_STATED != 0,
         };
-        let admitted = matches!(
+        let admitted = (matches!(
             (event.event, event.cause),
             (
                 OBSERVE_EVENT_END,
@@ -2926,7 +3100,9 @@ impl ObserverEvent
                 OBSERVE_EVENT_STOP,
                 OBSERVE_CAUSE_REQUESTED | OBSERVE_CAUSE_SELF | OBSERVE_CAUSE_INTERRUPTED
             ) | (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_REQUESTED)
-        ) && (!event.stated || event.event == OBSERVE_EVENT_END);
+        ) && (!event.stated || event.event == OBSERVE_EVENT_END))
+            || (event.event, event.cause, event.code, event.stated)
+                == (OBSERVE_EVENT_END, OBSERVE_CAUSE_JOB_ENDED, 0, false);
         admitted.then_some(event)
     }
 }
@@ -3068,6 +3244,12 @@ pub enum HandleOp
     MintViewInstaller,
     /// [`INSTALL_VIEW`], on a view installer.
     InstallView,
+    /// [`CONFIGURE_TREE`], on a session creator.
+    ConfigureTree,
+    /// [`LIST_JOBS`], on a job root.
+    ListJobs,
+    /// [`DESTROY_JOB`], on a job root.
+    DestroyJob,
 }
 
 /// A launcher handle's row of the label `opcode` for `op`, which needs the
@@ -3138,20 +3320,24 @@ const fn handle_row(
 /// [`TAKE_EVENTS`] and [`EXIT_AS`] on a client badge, the sender's own cap,
 /// with any rights; of [`CREATE_PROCESS`] and [`CREATE_FROM_FILE`] on a
 /// session creator, with any rights ([`create_row`]), and of
-/// [`MINT_VIEW_INSTALLER`] on one carrying [`SESSION_RIGHT_VIEW_INSTALLER`];
-/// and of [`INSTALL_VIEW`] on a view installer. The counts are each label's
-/// wire layout:
+/// [`MINT_VIEW_INSTALLER`] on one carrying [`SESSION_RIGHT_VIEW_INSTALLER`]
+/// and [`CONFIGURE_TREE`] on one carrying [`SESSION_RIGHT_CONFIGURE_TREE`];
+/// of [`INSTALL_VIEW`] on a view installer; and of [`LIST_JOBS`] and
+/// [`DESTROY_JOB`] on a job root, each needing the job-root right of its
+/// name. The counts are each label's wire layout:
 /// [`CONFIGURE_PIPE`]'s direction and ring capacity with its three
 /// capabilities, [`LIST_CHILDREN`]'s start word and the cursor it resumes
 /// after, [`DESTROY_CHILD`]'s child badge, [`NARROW`]'s [`NARROW_WORDS`],
 /// [`INTERRUPT`]'s [`INTERRUPT_WORDS`], [`EXIT_AS`]'s [`EXIT_AS_WORDS`],
 /// [`OBSERVE`]'s correlator with its queue, [`MINT_VIEW_INSTALLER`]'s root
 /// handle, [`INSTALL_VIEW`]'s round word with up to
-/// [`INSTALL_VIEW_MAX_WORDS`] and its child with up to every capability, and
-/// no data word for the others.
+/// [`INSTALL_VIEW_MAX_WORDS`] and its child with up to every capability,
+/// [`CONFIGURE_TREE`]'s round word and process handle, [`LIST_JOBS`]'s
+/// start word and the key it resumes after, [`DESTROY_JOB`]'s key, and no
+/// data word for the others.
 /// The numbers are `u8`s, so the assert after [`HANDLE_LABELS`] holds
 /// each word count with a constant to it.
-const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 26] = {
+const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 29] = {
     use crate::gate::{Count, Need};
     [
         launcher_row(
@@ -3337,20 +3523,44 @@ const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 26] = {
             Count::between(1, 26),
             Count::between(1, 4),
         ),
+        handle_row(
+            HandleOp::ConfigureTree,
+            CONFIGURE_TREE,
+            SESSION_CREATOR,
+            Need::Every(SESSION_RIGHT_CONFIGURE_TREE),
+            Count::exactly(1),
+            Count::exactly(1),
+        ),
+        handle_row(
+            HandleOp::ListJobs,
+            LIST_JOBS,
+            JOB_ROOT,
+            Need::Every(JOB_ROOT_RIGHT_LIST),
+            Count::between(1, 2),
+            Count::exactly(0),
+        ),
+        handle_row(
+            HandleOp::DestroyJob,
+            DESTROY_JOB,
+            JOB_ROOT,
+            Need::Every(JOB_ROOT_RIGHT_DESTROY),
+            Count::exactly(1),
+            Count::exactly(0),
+        ),
     ]
 };
 
 /// The table procmgr checks each request on a [`LAUNCHER_HANDLE`], a
-/// [`JOB_CONTROL_HANDLE`], a [`VIEW_INSTALLER`] or a [`SESSION_CREATOR`]
-/// badge against, but those of its app labels ([`APP_TABLE`]), and each
-/// request of a label of [`HANDLE_GATED_LABELS`] on any badge, before its
-/// handler runs: a badge of those four kinds is served only the labels of its
-/// rows, each with the right of its row.
+/// [`JOB_CONTROL_HANDLE`], a [`VIEW_INSTALLER`], a [`SESSION_CREATOR`] or a
+/// [`JOB_ROOT`] badge against, but those of its app labels ([`APP_TABLE`]),
+/// and each request of a label of [`HANDLE_GATED_LABELS`] on any badge,
+/// before its handler runs: a badge of those five kinds is served only the
+/// labels of its rows, each with the right of its row.
 pub const HANDLE_TABLE: crate::gate::Table<HandleOp, crate::gate::BadgeLayout> =
     crate::gate::Table::new(&HANDLE_ROWS);
 
 /// The labels [`HANDLE_TABLE`] serves.
-pub const HANDLE_LABELS: [u64; 18] = [
+pub const HANDLE_LABELS: [u64; 21] = [
     START_PROCESS,
     DESTROY_PROCESS,
     QUERY_PROCESS,
@@ -3369,12 +3579,15 @@ pub const HANDLE_LABELS: [u64; 18] = [
     CREATE_FROM_FILE,
     MINT_VIEW_INSTALLER,
     INSTALL_VIEW,
+    CONFIGURE_TREE,
+    LIST_JOBS,
+    DESTROY_JOB,
 ];
 
 /// The labels [`HANDLE_TABLE`] checks on a badge of any kind: those no
 /// other gate serves, so a request of one on a badge no row of theirs names
 /// is refused by the table.
-pub const HANDLE_GATED_LABELS: [u64; 10] = [
+pub const HANDLE_GATED_LABELS: [u64; 13] = [
     NARROW,
     STOP,
     CONTINUE,
@@ -3385,6 +3598,9 @@ pub const HANDLE_GATED_LABELS: [u64; 10] = [
     EXIT_AS,
     MINT_VIEW_INSTALLER,
     INSTALL_VIEW,
+    CONFIGURE_TREE,
+    LIST_JOBS,
+    DESTROY_JOB,
 ];
 
 const _: () = core::assert!(
@@ -4426,15 +4642,28 @@ mod tests
     // Defect caught: an observer event's fields packed at other bits than a
     // client decodes, or a payload with an event, a cause or a high bit no
     // procmgr posts read as an event; or a stated flag read off a stop or a
-    // continue, which only an end carries.
+    // continue, which only an end carries; or a job's end read stated, with a
+    // code, or as a stop.
     #[test]
     fn an_observer_event_round_trips_and_refuses_what_procmgr_does_not_post()
     {
         use procmgr_labels::{
             OBSERVE_CAUSE_DESTROYED, OBSERVE_CAUSE_EXITED, OBSERVE_CAUSE_INTERRUPTED,
-            OBSERVE_CAUSE_REQUESTED, OBSERVE_CAUSE_SELF, OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_END,
-            OBSERVE_EVENT_STOP, OBSERVE_STATED, ObserverEvent,
+            OBSERVE_CAUSE_JOB_ENDED, OBSERVE_CAUSE_REQUESTED, OBSERVE_CAUSE_SELF,
+            OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_END, OBSERVE_EVENT_STOP, OBSERVE_STATED,
+            ObserverEvent,
         };
+        let job_ended = ObserverEvent {
+            event: OBSERVE_EVENT_END,
+            cause: OBSERVE_CAUSE_JOB_ENDED,
+            code: 0,
+            stated: false,
+        };
+        let payload = job_ended.payload();
+        assert_eq!(payload, (1 << 32) | (6 << 40));
+        assert_eq!(ObserverEvent::decode(payload), Some(job_ended));
+        assert_eq!(ObserverEvent::decode(payload | OBSERVE_STATED), None);
+        assert_eq!(ObserverEvent::decode(payload | 1), None);
         for (event, cause, code) in [
             (OBSERVE_EVENT_END, OBSERVE_CAUSE_EXITED, 0x0FFF),
             (OBSERVE_EVENT_END, OBSERVE_CAUSE_DESTROYED, u32::MAX),
@@ -4479,7 +4708,9 @@ mod tests
             (4, OBSERVE_CAUSE_EXITED),
             (OBSERVE_EVENT_END, OBSERVE_CAUSE_REQUESTED),
             (OBSERVE_EVENT_END, OBSERVE_CAUSE_SELF),
-            (OBSERVE_EVENT_END, 6),
+            (OBSERVE_EVENT_END, 7),
+            (OBSERVE_EVENT_STOP, OBSERVE_CAUSE_JOB_ENDED),
+            (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_JOB_ENDED),
             (OBSERVE_EVENT_STOP, OBSERVE_CAUSE_EXITED),
             (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_SELF),
             (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_INTERRUPTED),

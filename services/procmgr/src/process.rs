@@ -62,12 +62,16 @@ use syscall_abi::{
 /// reservation; `procmgr_errors::INVALID_ARGUMENT` when `creator` has ended
 /// or a destroy of it has begun since the request's checks, as for a create
 /// from a badge that names no live process.
-fn next_process_badge(tables: &Tables, creator: u64) -> Result<BadgeReservation<'_>, u64>
+fn next_process_badge(
+    tables: &Tables,
+    creator: u64,
+    on: process_table::CreateOn,
+) -> Result<BadgeReservation<'_>, u64>
 {
     let badge = draw_process_badge(
         || syscall::random_u64().map_err(|_| procmgr_errors::OUT_OF_MEMORY),
         |t| {
-            let reserved = tables.lock().table.reserve_badge(t, creator);
+            let reserved = tables.lock().table.reserve_badge(t, creator, on);
             match reserved
             {
                 Ok(()) => Ok(true),
@@ -85,8 +89,10 @@ fn next_process_badge(tables: &Tables, creator: u64) -> Result<BadgeReservation<
 
 /// A badge [`next_process_badge`] reserved for a create in progress. Its
 /// drop ends the reservation, which the entry's insertion has already ended
-/// on success. It takes the table lock, so it never drops while its thread
-/// holds that lock.
+/// on success; a failed create that was the last member of its job ends the
+/// job, whose observers it posts the job's end after the lock
+/// (`process_table::ProcessTable::release_badge`). It takes the table lock,
+/// so it never drops while its thread holds that lock.
 struct BadgeReservation<'a>
 {
     tables: &'a Tables,
@@ -105,7 +111,8 @@ impl Drop for BadgeReservation<'_>
 {
     fn drop(&mut self)
     {
-        self.tables.lock().table.release_badge(self.badge);
+        let ended = self.tables.lock().table.release_badge(self.badge);
+        crate::job_control::post_job_end(&ended);
     }
 }
 
@@ -711,6 +718,10 @@ pub struct ChildSched
     /// Whether the child is a fatal service the un-badged creator asked
     /// with `procmgr_labels::CREATE_FATAL` (`process_table::child_fatal`).
     pub fatal: bool,
+    /// The kind of badge the create came on: a session creator's makes the
+    /// child root a session tree its holder may configure
+    /// (`process_table::ProcessEntry::session_root`).
+    pub on: process_table::CreateOn,
 }
 
 /// What memmgr's `REGISTER_PROCESS` reply gave procmgr for a child
@@ -2524,6 +2535,10 @@ fn finalize_creation(
         observers: process_table::observers::Observers::default(),
         events: process_table::events::Events::default(),
         end_note: None,
+        session_root: false,
+        job_root: false,
+        job: 0,
+        tree: process_table::jobs::TreeConfig::default(),
     });
     if let Err(e) = inserted
     {
@@ -3518,7 +3533,7 @@ pub fn create_process_from_bytes(
 
     let main_tls_memory = CapGuard::new(main_tls.memory_cap);
 
-    let reservation = next_process_badge(tables, sched.creator)?;
+    let reservation = next_process_badge(tables, sched.creator, sched.on)?;
     let process_badge = reservation.badge();
     // SAFETY: `child_aspace` is the fresh address space
     // `create_child_kernel_objects` retyped for this child above.
@@ -4179,6 +4194,31 @@ pub fn destroy_process(badge: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &T
     found
 }
 
+/// Destroy every process of the job `id` (`DESTROY_JOB`, or `DESTROY_PROCESS`
+/// on a handle naming the job): one member at a time, each as
+/// [`destroy_process`] destroys it with every process below it, until no
+/// member no destroy has marked is left, then wait for every teardown tail
+/// begun before the wait. A member's create from a member not yet destroyed
+/// joins the job and is taken by a later round; one from a destroyed member
+/// is refused. Returns whether a member was found.
+pub fn destroy_job(id: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables) -> bool
+{
+    let mut found = false;
+    while let Some(member) = tables.lock().table.next_job_member(id)
+    {
+        found |= destroy_subtree(memmgr_ep, ipc_buf, tables, |state| {
+            match take_if_ended(state, member)
+            {
+                Some(tail) => Target::Ended(tail),
+                None if state.table.doom_subtree(member) => Target::Marked,
+                None => Target::Absent,
+            }
+        });
+    }
+    tables.await_teardowns();
+    found
+}
+
 /// What a destroy's hold of the table lock found of the process it names
 /// ([`destroy_subtree`]).
 enum Target
@@ -4787,6 +4827,7 @@ pub fn teardown_entry(mut entry: ProcessEntry, end: End, state: &mut TableState)
     // badge after the lock, unless the reclaim is held for the creator's
     // `RELEASE_HOLD`.
     let parked = state.table.holds_mut().park(&entry);
+    let job_observers = state.table.settle_jobs(&entry);
     TeardownTail {
         ticket: state.teardowns.begin(),
         badge: entry.badge,
@@ -4797,6 +4838,7 @@ pub fn teardown_entry(mut entry: ProcessEntry, end: End, state: &mut TableState)
         end_correlator: entry.end_correlator,
         image_ref: entry.image_ref,
         observers: entry.observers.take(),
+        job_observers,
     }
 }
 
@@ -4823,6 +4865,10 @@ pub struct TeardownTail
     /// The child's observers (`OBSERVE`), taken out of the entry with it, so
     /// no stop or continue is posted to them after the end.
     observers: Vec<Observer>,
+    /// The observers of the child's job when the child was its last member
+    /// (`process_table::ProcessTable::settle_jobs`), taken out with the job's
+    /// record, posted the job's end after the child's.
+    job_observers: Vec<Observer>,
 }
 
 impl TeardownTail
@@ -4838,7 +4884,8 @@ impl TeardownTail
     /// the end queue as `(exit_reason, end_correlator)`, the entries a death
     /// observer bound with those correlators receives, and to each observer
     /// (`OBSERVE`) as the end's `ObserverEvent` ([`End::observed`]), tagged
-    /// with the observer's correlator; each cap is deleted
+    /// with the observer's correlator, then, when the child was its job's last
+    /// member, to the job's observers as the job's end; each cap is deleted
     /// after its post. Each is posted here alone, and the teardown
     /// that leads here takes the entry once, so each receives one post in the
     /// child's life. They follow the reclaim, so a holder that learns of the
@@ -4875,6 +4922,7 @@ impl TeardownTail
             crate::job_control::post(observer, self.end.observed);
             let _ = syscall::cap_delete(observer.queue);
         }
+        crate::job_control::post_job_end(&self.job_observers);
         forward_death_to_logd(self.badge, self.end.reason);
         tables.end_teardown(self.ticket);
     }

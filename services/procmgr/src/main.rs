@@ -32,6 +32,7 @@ mod image;
 mod image_cache;
 mod init_reap;
 mod job_control;
+mod job_tree;
 mod loader;
 mod process;
 mod restore;
@@ -39,6 +40,7 @@ mod snapshot;
 mod trust_store;
 mod view_install;
 
+use ipc::badge::Badge;
 use ipc::serve::Reply;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
 // Brings `configure_pipe` / `configure_namespace` into method-call scope; their
@@ -48,6 +50,7 @@ use process::TableExt;
 use process_table::app_read::{Deadline, SealCache};
 use process_table::client_waits::ClientWaits;
 use process_table::holds::{HoldEvent, StopCause};
+use process_table::jobs::JobVerbKind;
 use std::os::seraph::startup_info;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -719,8 +722,9 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
         return;
     }
     // The handle a `NARROW` is sent on, as received: its rights bound the
-    // narrower handle's; and the badge a `CREATE_FROM_APP` is sent on, whose
-    // kind and rights may admit a hidden entry.
+    // narrower handle's; the badge a create is sent on, whose kind and
+    // rights may admit a hidden entry and make the child a session root; and
+    // the kind that says whether a handle names a job.
     let sender = req.badge;
     if headroom == process_table::Headroom::Short
         && let Some(code) = process_table::headroom_refusal(label & 0xFFFF)
@@ -741,22 +745,13 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
     {
         procmgr_labels::CREATE_PROCESS =>
         {
-            handle_create(&req, ipc_buf, ctx, ObjectSource::Module, reply);
+            handle_create(&req, sender, ipc_buf, ctx, ObjectSource::Module, reply);
         }
 
         procmgr_labels::START_PROCESS =>
         {
             release_caps(req.caps());
-            // Badge from ipc_recv identifies which process to start. The
-            // start makes syscalls only, under the table lock.
-            let started =
-                process::start_process(badge, &mut ctx.tables.lock().table, ctx.self_aspace);
-            let code = match started
-            {
-                Ok(()) => procmgr_errors::SUCCESS,
-                Err(code) => code,
-            };
-            reply.set_status(code);
+            reply.set_status(start_in_job(badge, ctx));
         }
 
         procmgr_labels::DESTROY_PROCESS =>
@@ -769,7 +764,19 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
             // every teardown tail begun before its wait has ended, the
             // reaper's of this process and of its subtree among them, so the
             // reply follows memmgr's reclaim whatever the destroy found.
-            let _ = process::destroy_process(badge, ctx.memmgr_ep, ipc_buf, &ctx.tables);
+            // On a handle naming a job, every process of the job is
+            // destroyed so (`process::destroy_job`).
+            match named_job(sender, badge, ctx)
+            {
+                Some(job) =>
+                {
+                    let _ = process::destroy_job(job, ctx.memmgr_ep, ipc_buf, &ctx.tables);
+                }
+                None =>
+                {
+                    let _ = process::destroy_process(badge, ctx.memmgr_ep, ipc_buf, &ctx.tables);
+                }
+            }
             reply_status_now(reply, procmgr_errors::SUCCESS, ctx.self_endpoint, ipc_buf);
             // A destroyed process may have been the crash service or an
             // attached debugger.
@@ -808,27 +815,41 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
             // handle carrying the right of the label's name, a process handle,
             // or, for `STOP_SELF`, the sender's own cap. The kernel call
             // waits on no lock (`job_control::transition`); a `STOP_SELF`'s
-            // reply reaches its sender after a `CONTINUE`.
+            // reply reaches its sender after a `CONTINUE`. A `STOP` or a
+            // `CONTINUE` on a handle naming a job acts on each of its members
+            // (`job_control::job_stop_or_continue`).
             let event = match label & 0xFFFF
             {
                 procmgr_labels::STOP => HoldEvent::Stop(StopCause::Requested),
                 procmgr_labels::STOP_SELF => HoldEvent::Stop(StopCause::OwnRequest),
                 _ => HoldEvent::Continue,
             };
-            reply.set_status(job_control::handle_stop_or_continue(
-                &ctx.tables,
-                badge,
-                event,
-            ));
+            let verb = match label & 0xFFFF
+            {
+                procmgr_labels::STOP => Some(JobVerbKind::Stop),
+                procmgr_labels::CONTINUE => Some(JobVerbKind::Continue),
+                _ => None,
+            };
+            let code = match verb.filter(|_| named_job(sender, badge, ctx).is_some())
+            {
+                Some(verb) => job_control::job_stop_or_continue(&ctx.tables, badge, verb),
+                None => job_control::handle_stop_or_continue(&ctx.tables, badge, event),
+            };
+            reply.set_status(code);
         }
 
         procmgr_labels::OBSERVE =>
         {
             // Admitted by `procmgr_labels::HANDLE_TABLE`: one word, one cap.
-            reply.set_status(job_control::handle_observe(&req, &ctx.tables));
+            let job = named_job(sender, badge, ctx);
+            reply.set_status(job_control::handle_observe(&req, job, &ctx.tables));
         }
 
-        procmgr_labels::INTERRUPT => serve_interrupt(&req, ipc_buf, ctx, reply),
+        procmgr_labels::INTERRUPT =>
+        {
+            let job = named_job(sender, badge, ctx);
+            serve_interrupt(&req, job, ipc_buf, ctx, reply);
+        }
 
         procmgr_labels::TAKE_EVENTS => serve_take_events(&req, ctx, reply),
 
@@ -882,7 +903,7 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
 
         procmgr_labels::CREATE_FROM_FILE =>
         {
-            handle_create(&req, ipc_buf, ctx, ObjectSource::File, reply);
+            handle_create(&req, sender, ipc_buf, ctx, ObjectSource::File, reply);
         }
 
         procmgr_labels::READ_VERIFIED =>
@@ -912,6 +933,27 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
             // Admitted by `procmgr_labels::HANDLE_TABLE`: a view installer,
             // whose root the request's badge now names.
             view_install::handle_install_view(&req, ctx, reply);
+        }
+
+        procmgr_labels::CONFIGURE_TREE =>
+        {
+            // Admitted by `procmgr_labels::HANDLE_TABLE`: a session creator
+            // with the configure-tree right, one word, one cap.
+            job_tree::handle_configure_tree(&req, ctx, reply);
+        }
+
+        procmgr_labels::LIST_JOBS =>
+        {
+            // Admitted by `procmgr_labels::HANDLE_TABLE`: a job root with the
+            // list right, no cap.
+            job_tree::handle_list_jobs(&req, ipc_buf, ctx, reply);
+        }
+
+        procmgr_labels::DESTROY_JOB =>
+        {
+            // Admitted by `procmgr_labels::HANDLE_TABLE`: a job root with the
+            // destroy right, no cap.
+            job_tree::handle_destroy_job(&req, ipc_buf, ctx, reply);
         }
 
         procmgr_labels::QUERY_IDENTITY =>
@@ -1743,9 +1785,15 @@ fn handle_bind_death_observer(req: &IpcMessage, table: &process::ProcessTable, r
 /// words and no cap on a handle carrying the right of the label's name, or a
 /// process handle. A default that destroyed the process is answered as a
 /// `DESTROY_PROCESS` is, after the teardowns it waited for.
-fn serve_interrupt(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+fn serve_interrupt(
+    req: &IpcMessage,
+    job: Option<u64>,
+    ipc_buf: *mut u64,
+    ctx: &ProcmgrCtx,
+    reply: &mut Reply,
+)
 {
-    match job_control::handle_interrupt(req, &ctx.tables, ctx.memmgr_ep, ipc_buf)
+    match job_control::handle_interrupt(req, job, &ctx.tables, ctx.memmgr_ep, ipc_buf)
     {
         job_control::Interrupted::Served { outcome, destroyed } =>
         {
@@ -1794,6 +1842,50 @@ fn serve_exit_as(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &
     let code = job_control::handle_exit_as(req, &ctx.tables, ctx.memmgr_ep, ipc_buf);
     let _ = reply_status_now(reply, code, ctx.self_endpoint, ipc_buf);
     reap_checks(ctx);
+}
+
+/// The id of the job a request on the handle `sender` (as received) names,
+/// `badge` being its identity: `Some` when the handle is of a kind that names
+/// a job (`process_table::jobs::names_job`) and `badge` is a live job's first
+/// process's badge (docs/process-lifecycle.md § Jobs and Job Control).
+fn named_job(sender: u64, badge: u64, ctx: &ProcmgrCtx) -> Option<u64>
+{
+    if !process_table::jobs::names_job(Badge::from_raw(sender).kind())
+    {
+        return None;
+    }
+    ctx.tables.lock().table.job_named(badge).map(|job| job.id)
+}
+
+/// Serve `START_PROCESS` on the process `badge` names: the start makes
+/// syscalls only, under the table lock (`process::start_process`). A process
+/// whose job's last verb was a `STOP` starts held: its space is held, as
+/// `STOP` holds it, before its thread starts, which the kernel then defers
+/// until the release; and a `CONTINUE` of the job that came between that
+/// hold and the start is made after it, so the process ends in the state the
+/// job's last verb set. Returns the reply code.
+fn start_in_job(badge: u64, ctx: &ProcmgrCtx) -> u64
+{
+    let held = ctx.tables.lock().table.job_stopped(badge);
+    if held
+    {
+        let _ = job_control::transition(
+            &ctx.tables,
+            badge,
+            HoldEvent::Stop(StopCause::Requested),
+            None,
+        );
+    }
+    let started = process::start_process(badge, &mut ctx.tables.lock().table, ctx.self_aspace);
+    if held && !ctx.tables.lock().table.job_stopped(badge)
+    {
+        let _ = job_control::transition(&ctx.tables, badge, HoldEvent::Continue, None);
+    }
+    match started
+    {
+        Ok(()) => procmgr_errors::SUCCESS,
+        Err(code) => code,
+    }
 }
 
 /// Handle `LIST_CHILDREN` — reply with one page of the children of the
@@ -2442,7 +2534,22 @@ fn resolve_create_sched(
         creator: req.badge,
         contained: label & procmgr_labels::CREATE_CONTAIN != 0,
         fatal,
+        on: process_table::CreateOn::Other,
     })
+}
+
+/// The kind of badge a create sent on `sender` (as received) came on
+/// (`process::ChildSched::on`).
+pub(crate) fn create_on(sender: u64) -> process_table::CreateOn
+{
+    if Badge::from_raw(sender).kind() == procmgr_labels::SESSION_CREATOR
+    {
+        process_table::CreateOn::SessionCreator
+    }
+    else
+    {
+        process_table::CreateOn::Other
+    }
 }
 
 /// Why [`arm_held_reclaim`] armed no hold.
@@ -2723,6 +2830,7 @@ enum ObjectSource
 /// `process_handle` between create and `START_PROCESS`.
 fn handle_create(
     req: &IpcMessage,
+    sender: u64,
     ipc_buf: *mut u64,
     ctx: &ProcmgrCtx,
     source: ObjectSource,
@@ -2770,6 +2878,7 @@ fn handle_create(
     };
     release_caps(caps.extra);
     checked.sched.budget.charge = caps.charge;
+    checked.sched.on = create_on(sender);
 
     let request = CreateRequest {
         label,

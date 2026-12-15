@@ -111,7 +111,54 @@ use core::prelude::rust_2024::*;
 ///      [`ProcessInfo::version`]: the protocol the creator serves on
 ///      [`ProcessInfo::creator_endpoint_cap`] ([`CREATOR_ROUNDS_OWN`] or
 ///      [`CREATOR_ROUNDS_NAMED`]). Every other field offset is unchanged.
-pub const PROCESS_ABI_VERSION: u32 = 27;
+/// v28: [`ProcessInfo::bundle_cap`], [`ProcessInfo::granted_count`] and
+///      [`ProcessInfo::granted`], the view a view installer committed for a
+///      process an app's entry made (`procmgr_labels::INSTALL_VIEW`), are
+///      appended after [`ProcessInfo::restore_sp`]; every other field offset
+///      is unchanged.
+pub const PROCESS_ABI_VERSION: u32 = 28;
+
+/// The entries of [`ProcessInfo::granted`]: the named capabilities a view
+/// installer grants one process at most.
+pub const GRANTED_MAX: usize = 16;
+
+/// The longest name of a [`GrantedCap`], in bytes: the bound of every name a
+/// named capability carries (`ipc::bootstrap::NAME_MAX`), which procmgr
+/// asserts equal.
+pub const GRANTED_NAME_MAX: usize = 64;
+
+/// One entry of [`ProcessInfo::granted`]: a capability the view installer
+/// granted the process, and the name it granted it under.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrantedCap
+{
+    /// `CSpace` slot of the capability.
+    pub cap: u64,
+    /// The name's length in bytes, 1 to [`GRANTED_NAME_MAX`].
+    pub len: u8,
+    /// The name, visible ASCII, in its first [`Self::len`] bytes; zero past
+    /// them.
+    pub name: [u8; GRANTED_NAME_MAX],
+}
+
+impl GrantedCap
+{
+    /// The entry with no capability and no name.
+    pub const EMPTY: Self = Self {
+        cap: 0,
+        len: 0,
+        name: [0; GRANTED_NAME_MAX],
+    };
+
+    /// The entry's name, its first [`Self::len`] bytes; empty for a length
+    /// past [`GRANTED_NAME_MAX`].
+    #[must_use]
+    pub fn name(&self) -> &[u8]
+    {
+        self.name.get(..usize::from(self.len)).unwrap_or_default()
+    }
+}
 
 /// [`ProcessInfo::creator_rounds`]: the creator's rounds are the program's
 /// own to take, positional or of a payload of its own
@@ -863,6 +910,40 @@ pub struct ProcessInfo
     /// the record when it is set (docs/checkpoint-restore.md § Restore entry
     /// and handle rebinding).
     pub restore_sp: u64,
+
+    /// `CSpace` slot of a SEND on the namespace endpoint of the directory of
+    /// the app whose entry made the process, its bundle: what the view
+    /// installer staged with `procmgr_labels::VIEW_BUNDLE`. Delivered as
+    /// [`Self::system_root_cap`] is, with the same rights. Zero when the view
+    /// carries none, and in a process no app's entry made.
+    pub bundle_cap: u64,
+
+    /// The number of entries of [`Self::granted`] in use, at most
+    /// [`GRANTED_MAX`]; the entries past it are [`GrantedCap::EMPTY`].
+    pub granted_count: u32,
+
+    /// The named capabilities the view installer granted the process
+    /// (`procmgr_labels::INSTALL_GRANTS`), in the order it staged them, each
+    /// name distinct: the process's granted table, which it reads by name
+    /// ([`Self::granted_cap`]) and which its parent never held. Empty in a
+    /// process no app's entry made.
+    pub granted: [GrantedCap; GRANTED_MAX],
+}
+
+impl ProcessInfo
+{
+    /// The capability [`Self::granted`] names `name`, among its first
+    /// [`Self::granted_count`] entries; `None` when no entry has that name.
+    #[must_use]
+    pub fn granted_cap(&self, name: &[u8]) -> Option<u64>
+    {
+        let count = usize::try_from(self.granted_count).unwrap_or(GRANTED_MAX);
+        self.granted
+            .iter()
+            .take(count)
+            .find(|entry| entry.name() == name)
+            .map(|entry| entry.cap)
+    }
 }
 
 // Hard size budget: creators write `ProcessInfo` into the one page below
@@ -1171,6 +1252,40 @@ mod tests
         );
         assert_eq!(resolve_stack_pages(Some(MAX_PROCESS_STACK_PAGES + 1)), None);
         assert_eq!(resolve_stack_pages(Some(0)), None);
+    }
+
+    // Defect guarded: a granted table read past its count, or an entry found
+    // by a prefix of its name or a name it does not carry; or a v28 field
+    // placed over an earlier one, which moves a field a process of v27 reads.
+    #[test]
+    fn a_granted_cap_is_found_by_its_whole_name_within_the_count()
+    {
+        assert_eq!(
+            core::mem::offset_of!(ProcessInfo, bundle_cap),
+            core::mem::offset_of!(ProcessInfo, restore_sp) + 8
+        );
+        let mut granted = [GrantedCap::EMPTY; GRANTED_MAX];
+        for (i, (entry, name)) in granted
+            .iter_mut()
+            .zip([&b"views"[..], b"views2", b"logs"])
+            .enumerate()
+        {
+            entry.cap = u64::try_from(i).unwrap() + 10;
+            entry.len = u8::try_from(name.len()).unwrap();
+            entry.name[..name.len()].copy_from_slice(name);
+        }
+        // SAFETY: every field of `ProcessInfo` is an integer or an array of
+        // them, for which all-zero bytes are a valid value.
+        let mut info: ProcessInfo = unsafe { core::mem::zeroed() };
+        info.granted = granted;
+        info.granted_count = 2;
+        assert_eq!(info.granted_cap(b"views"), Some(10));
+        assert_eq!(info.granted_cap(b"views2"), Some(11));
+        assert_eq!(info.granted_cap(b"view"), None);
+        assert_eq!(info.granted_cap(b"logs"), None);
+        assert_eq!(info.granted_cap(b""), None);
+        info.granted_count = u32::MAX;
+        assert_eq!(info.granted_cap(b"logs"), Some(12));
     }
 
     // Defect guarded: a `PT_TLS` memsz near `u64::MAX` whose rounding wraps to

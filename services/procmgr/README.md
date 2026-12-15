@@ -43,7 +43,9 @@ procmgr/
 │                                 child records, a space's stop and
 │                                 capture holds, a process's
 │                                 observers, its event queue and
-│                                 the end its observers are posted
+│                                 the end its observers are posted,
+│                                 and the views view installers
+│                                 stage with their rounds' checks
 ├── src/
 │   ├── main.rs                 # main() (std runtime), request workers, reaper
 │   ├── crash.rs                # Crash endpoint, its decliner, the handover
@@ -62,6 +64,8 @@ procmgr/
 │   │                           #   TAKE_EVENTS and EXIT_AS: the stop's hold of a space
 │   │                           #   beside a capture's, observer events, the interrupt's
 │   │                           #   upcall and default
+│   ├── view_install.rs         # MINT_VIEW_INSTALLER and INSTALL_VIEW: the handles
+│   │                           #   they carry, the caps a round moves
 │   ├── trust_store.rs          # The trust store the bootloader hands forward
 │   ├── loader.rs               # ELF load pipeline
 │   ├── process.rs              # Per-process state, kernel-object allocation
@@ -104,8 +108,11 @@ procmgr/
   the child, which `QUERY_IDENTITY` answers. The creator gets a launcher
   handle alone, which its own gate table serves and `NARROW` narrows, and
   which reaches neither the child's namespace, its memory nor its threads.
+  The child starts only with the view a view installer committed for it
+  (`MINT_VIEW_INSTALLER`, `INSTALL_VIEW`): its root, cwd and bundle caps
+  and its granted table, which its creator never holds.
   See [docs/ipc-interface.md](docs/ipc-interface.md) § Messages, § Label 38,
-  § Label 39, § Label 40 and § Label 45, and
+  § Label 39, § Label 40, § Label 45, § Label 49 and § Label 50, and
   [docs/application-model.md](../../docs/application-model.md).
 - **ELF loading** — parse the verified ELF image,
   request memory caps from memmgr, map LOAD segments with correct
@@ -580,8 +587,9 @@ page for its body arena procmgr funds the slot-page pool from memmgr for `CSPACE
 is retried on the next request, and the worker that finds a run of failures unreported logs it
 once. While the headroom is short of the mark and its top-up was refused, procmgr refuses with
 `OUT_OF_MEMORY` the requests whose capabilities it keeps in a number that grows with requests:
-`CREATE_PROCESS`, `CREATE_FROM_FILE` and `CREATE_FROM_APP`, each child's caps, and `OBSERVE`, an
-event queue for each of up to `OBSERVERS_MAX` observers of every process, before they are served
+`CREATE_PROCESS`, `CREATE_FROM_FILE` and `CREATE_FROM_APP`, each child's caps, `OBSERVE`, an
+event queue for each of up to `OBSERVERS_MAX` observers of every process, and `INSTALL_VIEW`, the
+caps of the view it stages for each process an app's entry made, before they are served
 (`process_table::headroom_refusal`), and `REGISTER_THREAD`, a cap for each thread, at its
 reservation, after the label's own checks, so a debugger's binding on the refused thread is taken
 back as for any refusal there (`ThreadRegistry::reserve_within`). Every other request keeps no

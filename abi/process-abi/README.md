@@ -50,7 +50,7 @@ The struct MUST be `#[repr(C)]` with stable layout. The process MUST check
 The authoritative field list, with per-field doc comments and exact order, is
 [`src/lib.rs`](src/lib.rs) (`struct ProcessInfo`). This README summarises the
 field groups rather than mirroring every field, so the two cannot drift. As of
-`PROCESS_ABI_VERSION` 27 the groups are (every `*_cap` field a `u64` capability
+`PROCESS_ABI_VERSION` 28 the groups are (every `*_cap` field a `u64` capability
 handle):
 
 - **Process identity** — `version`, `self_thread_cap`, `self_aspace_cap`,
@@ -101,6 +101,13 @@ handle):
   point, from which the runtime resumes it once it has rebound every handle
   ([docs/checkpoint-restore.md](../../docs/checkpoint-restore.md) § Restore entry and handle
   rebinding).
+- **Installed view** (v28) — `bundle_cap`, `granted_count`, `granted`: in a process an app's entry
+  made, the app's bundle directory and the granted table, up to `GRANTED_MAX` (16) named
+  capabilities (`GrantedCap`: a cap and a name of up to `GRANTED_NAME_MAX` (64) bytes), which the
+  view installer committed and procmgr copies at the start; `ProcessInfo::granted_cap` finds an
+  entry by its whole name. The view's root and working directory arrive in the **Namespace**
+  fields. Zero and empty in any other process
+  ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 50).
 
 Every cap field names a `CSpace` slot (`0` = absent); `*_vaddr` / size / count
 fields are plain values.

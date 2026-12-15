@@ -593,7 +593,8 @@ impl TableExt for ProcessTable
     }
 }
 
-/// Copy each `(cap, rights)` pair into `child_cspace`, all or none.
+/// Copy each `(cap, rights)` pair into `child_cspace`, all or none. A pair
+/// whose cap is `0` is skipped, and its slot is `0`.
 ///
 /// Each copy is made from a procmgr-side intermediate derived from the cap,
 /// so the child's copy descends from that intermediate alone. If a derive or
@@ -615,6 +616,10 @@ fn copy_all_into_child<const N: usize>(child_cspace: u64, caps: [(u64, u64); N])
         .zip(intermediates.iter_mut())
         .zip(slots.iter_mut())
     {
+        if cap == 0
+        {
+            continue;
+        }
         let Ok(intermediate) = syscall::cap_derive(cap, rights)
         else
         {
@@ -4770,6 +4775,13 @@ pub fn teardown_entry(mut entry: ProcessEntry, end: End, state: &mut TableState)
     {
         let _ = syscall::cap_delete(entry.cwd_override);
     }
+    // The caps of a view staged for the child and never delivered.
+    if let Some(view) = state.table.take_view(entry.badge)
+    {
+        view.caps().for_each(|cap| {
+            let _ = syscall::cap_delete(cap);
+        });
+    }
 
     // memmgr reclaims every memory cap attributed to this child's memmgr
     // badge after the lock, unless the reclaim is held for the creator's
@@ -4896,6 +4908,7 @@ impl TeardownTail
 ///   which is retried.
 pub fn start_process(badge: u64, table: &mut ProcessTable, self_aspace: u64) -> Result<(), u64>
 {
+    let view_ready = table.view_ready(badge);
     let entry = table
         .find_mut_by_badge(badge)
         .ok_or(procmgr_errors::INVALID_BADGE)?;
@@ -4907,6 +4920,10 @@ pub fn start_process(badge: u64, table: &mut ProcessTable, self_aspace: u64) -> 
     if entry.started
     {
         return Err(procmgr_errors::ALREADY_STARTED);
+    }
+    if !view_ready
+    {
+        return Err(procmgr_errors::VIEW_PENDING);
     }
 
     if entry.namespace_override != 0 || entry.cwd_override != 0
@@ -4949,6 +4966,11 @@ pub fn start_process(badge: u64, table: &mut ProcessTable, self_aspace: u64) -> 
             entry.cwd_override = 0;
         }
     }
+    let (pi_memory, child_cspace) = (entry.pi_memory_cap, entry.cspace_cap);
+    deliver_view(table, badge, pi_memory, child_cspace, self_aspace)?;
+    let entry = table
+        .find_mut_by_badge(badge)
+        .ok_or(procmgr_errors::INVALID_BADGE)?;
 
     // SAFETY: the thread is bound to the child's address space, never
     // procmgr's own, so its entry state touches nothing procmgr runs on.
@@ -4985,5 +5007,81 @@ pub fn start_process(badge: u64, table: &mut ProcessTable, self_aspace: u64) -> 
     }
 
     entry.started = true;
+    let _ = table.take_view(badge);
+    Ok(())
+}
+
+/// Copy the committed view of the process `badge` into it, all or none: its
+/// root and cwd caps into `ProcessInfo.system_root_cap` and
+/// `ProcessInfo.current_dir_cap` and its bundle cap into
+/// `ProcessInfo.bundle_cap`, with the endpoint rights a `CONFIGURE_NAMESPACE`
+/// cap keeps, and its granted table into `ProcessInfo.granted`, each cap with
+/// the rights the installer gave it. procmgr's copies are deleted once the
+/// child holds its own, and the view is marked delivered
+/// (`ProcessTable::view_delivered`), so a retried start copies nothing again.
+/// A process with no view, or one already delivered, is left as it is.
+///
+/// # Errors
+/// `OUT_OF_MEMORY` when the `ProcessInfo` page cannot be mapped or a copy
+/// fails; nothing is installed, and the view stays committed.
+fn deliver_view(
+    table: &mut ProcessTable,
+    badge: u64,
+    pi_memory: u64,
+    child_cspace: u64,
+    self_aspace: u64,
+) -> Result<(), u64>
+{
+    let Some(view) = table.staged_view(badge)
+    else
+    {
+        return Ok(());
+    };
+    if view.caps().next().is_none()
+    {
+        return Ok(());
+    }
+    let mut pairs = [(0u64, 0u64); 3 + process_abi::GRANTED_MAX];
+    for (pair, cap) in pairs
+        .iter_mut()
+        .zip([view.root(), view.cwd(), view.bundle()])
+    {
+        *pair = (cap, syscall::RIGHTS_EP_SEND_GRANT);
+    }
+    for (pair, entry) in pairs.iter_mut().skip(3).zip(view.granted())
+    {
+        *pair = (entry.cap, syscall::RIGHTS_ALL);
+    }
+    let scratch = ScratchMapping::map(self_aspace, pi_memory, 1, syscall::MAP_WRITABLE)
+        .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+    let slots = copy_all_into_child(child_cspace, pairs).ok_or(procmgr_errors::OUT_OF_MEMORY)?;
+    // SAFETY: the scratch VA is page-aligned and mapped writable; the
+    // `ProcessInfo` struct lives at offset 0 per the ABI.
+    let pi = unsafe { process_abi::process_info_mut(scratch.va()) };
+    let [root, cwd, bundle, granted_slots @ ..] = slots;
+    if root != 0
+    {
+        pi.system_root_cap = root;
+    }
+    if cwd != 0
+    {
+        pi.current_dir_cap = cwd;
+    }
+    pi.bundle_cap = bundle;
+    let granted = view.granted();
+    for ((out, entry), slot) in pi.granted.iter_mut().zip(granted).zip(granted_slots)
+    {
+        *out = process_abi::GrantedCap {
+            cap: slot,
+            ..*entry
+        };
+    }
+    // At most `GRANTED_MAX`, 16.
+    pi.granted_count = u32::try_from(granted.len()).unwrap_or(0);
+    for cap in view.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    table.view_delivered(badge);
     Ok(())
 }

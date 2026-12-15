@@ -3697,7 +3697,8 @@ pub(crate) fn read_app_file_request_holds(req: &IpcMessage)
 
 /// The checks of procmgr's app and handle requests and replies:
 /// `CREATE_FROM_APP`'s app block, `QUERY_IDENTITY`'s answer, a launcher's
-/// `NARROW`, `INTERRUPT`, `EXIT_AS`, and `TAKE_EVENTS`'s reply.
+/// `NARROW`, `INTERRUPT`, `EXIT_AS`, an `INSTALL_VIEW` round, and
+/// `TAKE_EVENTS`'s reply.
 fn app_requests_hold(msg: &IpcMessage)
 {
     create_from_app_request_holds(msg);
@@ -3705,6 +3706,7 @@ fn app_requests_hold(msg: &IpcMessage)
     narrow_request_holds(msg);
     interrupt_request_holds(msg);
     exit_as_request_holds(msg);
+    install_round_holds(msg);
     taken_events_holds(msg);
 }
 
@@ -3835,6 +3837,113 @@ pub(crate) fn interrupt_request_holds(req: &IpcMessage)
             "an INTERRUPT request was not read back as it was built"
         );
     }
+}
+
+/// `procmgr_labels::InstallRound::decode` takes a request exactly when it
+/// carries cap[0], the child, and a round word: `INSTALL_OPEN` with one more
+/// word, flags within `VIEW_FLAGS`, and a cap after cap[0] for each flag
+/// set; `INSTALL_GRANTS` with 1 to `INSTALL_GRANTS_MAX` caps after cap[0]
+/// that the words after the round word name as `bootstrap::unpack_named`
+/// reads a round; `INSTALL_COMMIT` or `INSTALL_ABORT` alone with cap[0].
+/// What it reads, built again by `install_open`, `install_grants` or
+/// `install_step`, carries the request's words and caps, and is read back
+/// the same.
+#[expect(
+    clippy::large_stack_frames,
+    reason = "the request's round with its named window (304 B), the window's copy into a \
+              `BootstrapRound` (568 B) and the rebuilt request (576 B); on a host test's, a fuzz \
+              target's or a proof's stack"
+)]
+pub(crate) fn install_round_holds(req: &IpcMessage)
+{
+    use crate::procmgr_labels::{
+        INSTALL_ABORT, INSTALL_COMMIT, INSTALL_GRANTS, INSTALL_GRANTS_MAX, INSTALL_OPEN,
+        InstallRound, VIEW_FLAGS, install_grants, install_open, install_step,
+    };
+    let caps = req.caps();
+    let words = req.words();
+    let after = caps.get(1..).unwrap_or_default();
+    let unpacks = || {
+        let mut round = crate::bootstrap::BootstrapRound {
+            caps: [0; MSG_CAP_SLOTS_MAX],
+            cap_count: after.len(),
+            data: [0; MSG_DATA_WORDS_MAX],
+            data_words: words.len().saturating_sub(1),
+            done: true,
+        };
+        let copied = round
+            .caps
+            .get_mut(..after.len())
+            .map(|slots| slots.copy_from_slice(after))
+            .and_then(|()| round.data.get_mut(..round.data_words))
+            .zip(words.get(1..))
+            .map(|(slots, rest)| slots.copy_from_slice(rest));
+        copied.is_some() && unpack_named(&round).is_ok()
+    };
+    let flags = word_of(req, 1);
+    let expected = !caps.is_empty()
+        && match words.first()
+        {
+            Some(&INSTALL_OPEN) =>
+            {
+                words.len() == 2
+                    && flags & !VIEW_FLAGS == 0
+                    && usize::try_from(flags.count_ones()) == Ok(after.len())
+            }
+            Some(&INSTALL_GRANTS) =>
+            {
+                !after.is_empty() && after.len() <= INSTALL_GRANTS_MAX && unpacks()
+            }
+            Some(&INSTALL_COMMIT | &INSTALL_ABORT) => words.len() == 1 && after.is_empty(),
+            _ => false,
+        };
+    let decoded = InstallRound::decode(req);
+    assert_eq!(
+        decoded.is_some(),
+        expected,
+        "an INSTALL_VIEW round was judged otherwise"
+    );
+    let (Some(read), Some(&child)) = (decoded, caps.first())
+    else
+    {
+        return;
+    };
+    let again = match &read
+    {
+        InstallRound::Open { root, cwd, bundle } =>
+        {
+            let mut rest = after.iter().copied();
+            let mut take = |set: bool| if set { rest.next() } else { None };
+            let (root, cwd, bundle) = (take(*root), take(*cwd), take(*bundle));
+            Some(install_open(child, root, cwd, bundle))
+        }
+        InstallRound::Grants(window) =>
+        {
+            let mut names: [&[u8]; INSTALL_GRANTS_MAX] = [&[]; INSTALL_GRANTS_MAX];
+            let mut named_caps = [0u64; INSTALL_GRANTS_MAX];
+            for ((slot, cap_slot), (name, cap)) in names
+                .iter_mut()
+                .zip(named_caps.iter_mut())
+                .zip(window.entries())
+            {
+                *slot = name;
+                *cap_slot = cap;
+            }
+            let count = window.len();
+            names
+                .get(..count)
+                .zip(named_caps.get(..count))
+                .and_then(|(names, named_caps)| install_grants(child, names, named_caps))
+        }
+        InstallRound::Commit => Some(install_step(child, INSTALL_COMMIT)),
+        InstallRound::Abort => Some(install_step(child, INSTALL_ABORT)),
+    };
+    assert!(
+        again.is_some_and(|again| again.words() == words
+            && again.caps() == caps
+            && InstallRound::decode(&again).is_some()),
+        "an INSTALL_VIEW round was not read back as it was built"
+    );
 }
 
 /// [`ExitAsRequest::decode`] takes a request exactly when it carries
@@ -5358,6 +5467,50 @@ mod tests
         assert!(messages.iter().any(|m| {
             crate::gate::gate_with(&crate::procmgr_labels::APP_TABLE, m, |_| {})
                 .is_ok_and(|admitted| admitted.kind().code() == creator)
+        }));
+    }
+
+    // Defect caught: seeds that no longer reach the view installer's row of
+    // INSTALL_VIEW, or the session creator's row of MINT_VIEW_INSTALLER past
+    // its kind and right, so the search starts from no input the rows admit.
+    #[test]
+    fn the_seeds_reach_the_view_installer_rows()
+    {
+        use crate::gate::Refusal;
+        use crate::procmgr_labels::{HANDLE_TABLE, HandleOp, InstallRound, MINT_VIEW_INSTALLER};
+        // `request_gates_hold` reads the badge from `data[0]`.
+        let messages: Vec<IpcMessage> = named_seeds()
+            .iter()
+            .map(|(_, bytes)| {
+                let msg = input_message(bytes);
+                IpcMessage {
+                    badge: word_of(&msg, 0),
+                    ..msg
+                }
+            })
+            .collect();
+        assert!(messages.iter().any(|m| {
+            crate::gate::gate_with(&HANDLE_TABLE, m, |_| {})
+                .is_ok_and(|admitted| admitted.op() == HandleOp::InstallView)
+        }));
+        // Past the gate, the round decoder reads an OPEN with a root and a
+        // GRANTS round.
+        assert!(messages.iter().any(|m| matches!(
+            InstallRound::decode(m),
+            Some(InstallRound::Open { root: true, .. })
+        )));
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(InstallRound::decode(m), Some(InstallRound::Grants(_))))
+        );
+        // MINT_VIEW_INSTALLER carries no data word, so its seed's badge word
+        // is past the row's count: refused for the count, after its kind and
+        // right held.
+        assert!(messages.iter().any(|m| {
+            m.label == MINT_VIEW_INSTALLER
+                && crate::gate::gate_with(&HANDLE_TABLE, m, |_| {})
+                    .is_err_and(|refused| refused.refusal() == Refusal::WordCount)
         }));
     }
 

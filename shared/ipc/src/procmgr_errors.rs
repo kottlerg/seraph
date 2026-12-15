@@ -135,5 +135,13 @@ pub const INTERPRETER_REFUSED: u64 = 28;
 /// data word, and the sender may send the request again with them
 /// (`crate::procmgr_busy`).
 pub const BUSY: u64 = 29;
+/// `procmgr_labels::START_PROCESS`, or a launcher's start, of a process
+/// `procmgr_labels::CREATE_FROM_APP` made whose view no view installer has
+/// committed (`procmgr_labels::INSTALL_VIEW`). Nothing was started; the
+/// start may be sent again once the view is committed.
+pub const VIEW_PENDING: u64 = 30;
+/// `procmgr_labels::INSTALL_VIEW`: a round of an install already committed.
+/// A child's view is installed once; nothing changed.
+pub const COMMITTED: u64 = 31;
 /// Unknown opcode on procmgr endpoint.
 pub const UNKNOWN_OPCODE: u64 = 0xFFFF;

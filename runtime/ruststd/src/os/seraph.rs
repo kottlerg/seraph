@@ -693,6 +693,8 @@ pub extern "C" fn _start(info_ptr: u64) -> ! {
         main_tls_vaddr: info.main_tls_vaddr,
     };
 
+    PROCESS_INFO_VA.store(info_ptr, Ordering::Release);
+
     // A process a restore created resumes its checkpoint's quiesce point
     // instead of running `main` (`restore_entry`).
     if info.restore_sp != 0 {
@@ -896,6 +898,7 @@ fn restore_entry(info: &process_abi::ProcessInfo, startup: StartupInfo) -> ! {
     crate::sys::time::rebind_timed();
     ::log::rebind_log(info.log_send_cap);
     ::registry_client::install_registry_cap(info.service_registry_cap);
+    PROCESS_INFO_VA.store(core::ptr::from_ref(info).addr() as u64, Ordering::Release);
     ROOT_DIR_CAP.store(info.system_root_cap, Ordering::Release);
     CURRENT_DIR_CAP.store(info.current_dir_cap, Ordering::Release);
     // The path named the captured process's cwd cap, as at a fresh start.
@@ -1010,6 +1013,25 @@ pub fn heap_is_initialized() -> bool {
 #[stable(feature = "seraph_ext", since = "1.0.0")]
 pub fn abort_thread() -> ! {
     pal_alloc::abort_thread()
+}
+
+// ── The ProcessInfo page ────────────────────────────────────────────────────
+
+/// The address of this process's `ProcessInfo` page, which `_start` is
+/// given; a restore's entry rebinds it to the new process's page.
+// restore: rebound
+static PROCESS_INFO_VA: AtomicU64 = AtomicU64::new(0);
+
+/// The address of this process's `ProcessInfo` page, mapped read-only for
+/// the process's lifetime, whose layout `abi/process-abi` defines
+/// (`process_abi::process_info_ref` reads it); zero before `_start` ran.
+/// The page holds what the creator handed this process, the view installer's
+/// granted table among it, and its address gives no authority the page's
+/// capabilities do not.
+#[must_use]
+#[stable(feature = "seraph_ext", since = "1.0.0")]
+pub fn process_info_va() -> u64 {
+    PROCESS_INFO_VA.load(Ordering::Acquire)
 }
 
 // ── System root namespace cap ──────────────────────────────────────────────

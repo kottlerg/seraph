@@ -35,7 +35,9 @@
 //! [`ProcessTable::take_ended`]), and the count of the teardowns whose steps
 //! after the table lock still run, which a destroy waits on before it replies
 //! ([`teardowns`]), and the steps of a no-lend mark, which succeeds only on
-//! memmgr's reply that its walk is done ([`no_lend`]). None of these
+//! memmgr's reply that its walk is done ([`no_lend`]), and the views view installers stage for the
+//! processes an app's entry made, with the checks of each install round
+//! ([`view`]). None of these
 //! touch a syscall, IPC, or `std::os::seraph` surface — the cap fields are
 //! slot *indices* (plain integers), never live capabilities, and the decoder
 //! reads a stack [`ipc::IpcMessage`] snapshot — so the whole crate is
@@ -74,6 +76,7 @@ pub mod sign_policy;
 pub mod snapshot;
 pub mod teardowns;
 pub mod threads;
+pub mod view;
 
 pub use create_blobs::{ArgvEnvRefusal, ArgvEnvTally, checked_total, decode_header};
 pub use dma_holds::{DmaHolds, HeldReclaim, ReleaseRefusal, release_target, release_token_badge};
@@ -666,6 +669,10 @@ pub struct ProcessTable
     /// The number of the last quiesce point recorded
     /// ([`quiesce::QuiescePoint::generation`]).
     quiesce_generation: u64,
+    /// The views view installers stage, one per process an app's entry
+    /// made, from its install's `OPEN` to its start or teardown
+    /// ([`view`]).
+    views: Vec<view::StagedView>,
 }
 
 impl ProcessTable
@@ -681,6 +688,7 @@ impl ProcessTable
             crash_badges: CrashBadges::new(),
             pending: Vec::new(),
             quiesce_generation: 0,
+            views: Vec::new(),
         }
     }
 
@@ -1744,15 +1752,16 @@ pub enum AttachRefusal
 /// The badge procmgr serves a request badged `badge` under, and whether
 /// the request came on a handle: for a badge of kind
 /// `procmgr_labels::PROCESS_HANDLE`, `procmgr_labels::LAUNCHER_HANDLE`,
-/// `procmgr_labels::JOB_CONTROL_HANDLE` or
-/// `procmgr_labels::SESSION_CREATOR`, its identity, the process badge of
-/// the child it names (for a session creator, its holder), and `true`; for
-/// any other badge, the badge as received and `false`.
+/// `procmgr_labels::JOB_CONTROL_HANDLE`, `procmgr_labels::SESSION_CREATOR`
+/// or `procmgr_labels::VIEW_INSTALLER`, its identity, the process badge of
+/// the child it names (for a session creator, its holder; for a view
+/// installer, its root), and `true`; for any other badge, the badge as
+/// received and `false`.
 #[must_use]
 pub fn request_badge(badge: u64) -> (u64, bool)
 {
     use ipc::procmgr_labels::{
-        JOB_CONTROL_HANDLE, LAUNCHER_HANDLE, PROCESS_HANDLE, SESSION_CREATOR,
+        JOB_CONTROL_HANDLE, LAUNCHER_HANDLE, PROCESS_HANDLE, SESSION_CREATOR, VIEW_INSTALLER,
     };
     let decoded = Badge::from_raw(badge);
     let kind = decoded.kind();
@@ -1760,6 +1769,7 @@ pub fn request_badge(badge: u64) -> (u64, bool)
         || kind == LAUNCHER_HANDLE
         || kind == JOB_CONTROL_HANDLE
         || kind == SESSION_CREATOR
+        || kind == VIEW_INSTALLER
     {
         (decoded.identity(), true)
     }
@@ -1844,7 +1854,7 @@ pub enum RequestGate
     /// `procmgr_labels::APP_TABLE`: an app label, on a badge of any kind.
     App,
     /// `procmgr_labels::HANDLE_TABLE`: any other label on a launcher handle, a
-    /// job-control handle or a session creator, and a label of
+    /// job-control handle, a session creator or a view installer, and a label of
     /// `procmgr_labels::HANDLE_GATED_LABELS` on a badge of any kind, so a
     /// badge of those kinds is served only the labels of that table's rows,
     /// each with the right of its row.
@@ -1860,6 +1870,7 @@ pub fn request_gate(label: u64, badge: u64) -> RequestGate
 {
     use ipc::procmgr_labels::{
         APP_LABELS, HANDLE_GATED_LABELS, JOB_CONTROL_HANDLE, LAUNCHER_HANDLE, SESSION_CREATOR,
+        VIEW_INSTALLER,
     };
     let opcode = label & 0xFFFF;
     let kind = Badge::from_raw(badge).kind();
@@ -1871,6 +1882,7 @@ pub fn request_gate(label: u64, badge: u64) -> RequestGate
         || kind == LAUNCHER_HANDLE
         || kind == JOB_CONTROL_HANDLE
         || kind == SESSION_CREATOR
+        || kind == VIEW_INSTALLER
     {
         RequestGate::Handle
     }
@@ -1985,9 +1997,11 @@ pub enum Headroom
 /// The error procmgr refuses `opcode` with, before it serves it, under
 /// [`Headroom::Short`]: `OUT_OF_MEMORY` for the create labels
 /// (`CREATE_PROCESS`, `CREATE_FROM_FILE`, `CREATE_FROM_APP`), each of whose
-/// children takes several capabilities procmgr keeps, and for `OBSERVE`, whose
+/// children takes several capabilities procmgr keeps, for `OBSERVE`, whose
 /// queue procmgr keeps for each of up to `observers::OBSERVERS_MAX` observers
-/// of every process; `None` for every other label.
+/// of every process, and for `INSTALL_VIEW`, whose caps procmgr keeps in the
+/// view it stages, up to three and `process_abi::GRANTED_MAX` for each
+/// process an app's entry made ([`view`]); `None` for every other label.
 /// `REGISTER_THREAD`, which keeps a Thread cap for each thread, is refused
 /// at its reservation instead, after its own checks
 /// ([`threads::ThreadRegistry::reserve_within`]); the rest keep no
@@ -2001,6 +2015,7 @@ pub fn headroom_refusal(opcode: u64) -> Option<u64>
             | ipc::procmgr_labels::CREATE_FROM_FILE
             | ipc::procmgr_labels::CREATE_FROM_APP
             | ipc::procmgr_labels::OBSERVE
+            | ipc::procmgr_labels::INSTALL_VIEW
     )
     .then_some(ipc::procmgr_errors::OUT_OF_MEMORY)
 }
@@ -3191,6 +3206,24 @@ mod tests
         assert_eq!(request_badge(session), (0x50, true));
     }
 
+    // Defect caught: a request on a view installer left to the kind check,
+    // which refuses every label on it, so no install is served; or served
+    // under the badge as received, which names no process and so no root whose
+    // subtree bounds the install.
+    #[test]
+    fn a_view_installer_is_gated_by_the_handle_table_and_installs_as_its_root()
+    {
+        use ipc::procmgr_labels::{INSTALL_VIEW, QUERY_PROCESS, START_PROCESS, VIEW_INSTALLER};
+        let installer = Badge::new(VIEW_INSTALLER, Rights::NONE, 0x50)
+            .unwrap()
+            .raw();
+        for label in [INSTALL_VIEW, START_PROCESS, QUERY_PROCESS]
+        {
+            assert_eq!(request_gate(label, installer), RequestGate::Handle);
+        }
+        assert_eq!(request_badge(installer), (0x50, true));
+    }
+
     // Defect caught: a NARROW that widens the handle it was sent on, gives a
     // handle of another kind, takes a right its kind does not define, or
     // answers for a process that is gone or being destroyed.
@@ -3470,11 +3503,20 @@ mod tests
     }
 
     #[test]
-    fn headroom_refusal_refuses_only_the_create_labels_and_observe()
+    fn headroom_refusal_refuses_only_the_create_labels_observe_and_install_view()
     {
         use ipc::procmgr_errors::OUT_OF_MEMORY;
-        use ipc::procmgr_labels::{CREATE_FROM_APP, CREATE_FROM_FILE, CREATE_PROCESS, OBSERVE};
-        for opcode in [CREATE_PROCESS, CREATE_FROM_FILE, CREATE_FROM_APP, OBSERVE]
+        use ipc::procmgr_labels::{
+            CREATE_FROM_APP, CREATE_FROM_FILE, CREATE_PROCESS, INSTALL_VIEW, OBSERVE,
+        };
+        let refused = [
+            CREATE_PROCESS,
+            CREATE_FROM_FILE,
+            CREATE_FROM_APP,
+            OBSERVE,
+            INSTALL_VIEW,
+        ];
+        for opcode in refused
         {
             assert_eq!(
                 headroom_refusal(opcode),
@@ -3485,7 +3527,6 @@ mod tests
         // Every other label, `REGISTER_THREAD` (refused at its reservation)
         // and the ones that keep one cap per process or for the boot among
         // them, and an unknown opcode, is served.
-        let refused = [CREATE_PROCESS, CREATE_FROM_FILE, CREATE_FROM_APP, OBSERVE];
         for opcode in (0..=64).filter(|op| !refused.contains(op))
         {
             assert_eq!(headroom_refusal(opcode), None, "opcode {opcode}");

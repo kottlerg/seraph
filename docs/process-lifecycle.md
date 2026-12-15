@@ -487,9 +487,11 @@ releases every registered thread at the process's teardown
 Implementation status: `CREATE_FROM_APP`, its launcher-handle reply, the identity it records and
 `QUERY_IDENTITY`, and the start of a hidden entry on the session-creator capability, are implemented
 ([procmgr IPC interface](../services/procmgr/docs/ipc-interface.md) § Label 39: `CREATE_FROM_APP`, §
-Label 40: `QUERY_IDENTITY`, § Session creator). Design intent, not yet implemented: the view
-committed before the start, by [#2133](https://github.com/kottlerg/seraph/issues/2133);
-`CREATE_UNSEALED`, by [#2158](https://github.com/kottlerg/seraph/issues/2158).
+Label 40: `QUERY_IDENTITY`, § Session creator), and so are the view installer and the start's
+refusal until the view is committed (§ Label 49: `MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`,
+§ Label 2: `START_PROCESS`). Design intent, not yet implemented: the session's view service, which
+installs the views, by [#2144](https://github.com/kottlerg/seraph/issues/2144); `CREATE_UNSEALED`,
+by [#2158](https://github.com/kottlerg/seraph/issues/2158).
 
 Every process of a session is created from an app's entry
 ([application-model.md](application-model.md) § Identity, § Launching). `CREATE_FROM_APP` names the
@@ -512,10 +514,10 @@ decodes no manifest.
 The reply is a launcher handle alone (§ Jobs and Job Control): no process handle and no capability
 of the child's threads reaches the creator, so the recorded identity, the hidden-entry rule and the
 own-program rule hold for the code procmgr loaded. No label a launcher is served installs a
-namespace, so the child starts with none until the view installer of
-[#2133](https://github.com/kottlerg/seraph/issues/2133) gives it its view; by design intent procmgr
-then refuses `START` of the child until the session's view service has committed that view
-([namespace-model.md](namespace-model.md) § Views). Code no key
+namespace: a view installer, minted on the session-creator capability over a root the child's parent
+chain reaches, installs the child's view (its root, working directory, bundle and granted table),
+and procmgr refuses `START` of the child until that view is committed. The session's view service
+is to hold that installer ([namespace-model.md](namespace-model.md) § Views). Code no key
 signed is created only as an agent of its creator's identity, through `CREATE_UNSEALED`
 ([application-model.md](application-model.md) § Unsealed agents).
 
@@ -677,9 +679,10 @@ A tree attribute is a value procmgr keeps for a process and gives every process 
 creates, so it holds for a whole process tree; the job-root mark alone is the marked process's own
 and passes to no process it creates (§ Jobs and Job Control). Only the holder of the session-creator
 capability sets one, and only on a process it created through that capability. The session-creator
-capability is a kind of procmgr's main endpoint, minted only on a create flag of an un-badged
-creator (svcmgr, for sessiond); its rights are minting a view installer, starting a profile's hidden
-entry, `CONFIGURE_TREE` and `TRUST_EXTEND`.
+capability is a kind of procmgr's main endpoint, minted only on a create flag from a fatal service
+or the un-badged creator (init, devmgr, vfsd and svcmgr; svcmgr sets it on its own cap, for
+sessiond); its rights are minting a view installer, starting a profile's hidden entry,
+`CONFIGURE_TREE` and `TRUST_EXTEND`.
 
 - **At the create**, the attributes that must hold from the process's first instruction: the anchor
   set, given through `TRUST_EXTEND` at `CREATE_FROM_APP` so that procmgr verifies the leader against
@@ -949,3 +952,4 @@ Handling](fault-handling.md#delivery-resume-and-kill)).
 [`.svc` Service Definitions](../services/svcmgr/docs/service-definitions.md),
 [shared/elf/README.md](../shared/elf/README.md), [shared/log/README.md](../shared/log/README.md),
 [shared/process-layout/README.md](../shared/process-layout/README.md)
+

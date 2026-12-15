@@ -905,6 +905,17 @@ pub const JOB_CONTROL_RIGHTS: Rights = JOB_RIGHT_STOP
     .union(JOB_RIGHT_INTERRUPT)
     .union(JOB_RIGHT_OBSERVE);
 
+/// Kind of a view installer on procmgr's main endpoint, kind 5, with no
+/// rights: the SEND|GRANT a [`MINT_VIEW_INSTALLER`] reply carries, whose
+/// identity is the process badge of the root it was minted over. procmgr's
+/// request gate checks every request on a badge of this kind against
+/// [`HANDLE_TABLE`]: it is served [`INSTALL_VIEW`] for every process
+/// [`CREATE_FROM_APP`] made whose parent chain reaches the root, the root
+/// included, and no other label. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 49:
+/// `MINT_VIEW_INSTALLER`.
+pub const VIEW_INSTALLER: Kind = Kind::new::<5>();
+
 /// Kind of a session creator on procmgr's main endpoint, kind 6: the
 /// SEND|GRANT a create reply carries as its last cap when its label sets
 /// [`CREATE_SESSION_CREATOR`], with every right of
@@ -913,6 +924,7 @@ pub const JOB_CONTROL_RIGHTS: Rights = JOB_RIGHT_STOP
 /// create: its request gate serves [`CREATE_PROCESS`] and
 /// [`CREATE_FROM_FILE`] on it against [`HANDLE_TABLE`] and
 /// [`CREATE_FROM_APP`] against [`APP_TABLE`], each with no right, and
+/// [`MINT_VIEW_INSTALLER`] with [`SESSION_RIGHT_VIEW_INSTALLER`], and
 /// refuses every other label on it. A [`CREATE_FROM_APP`] on a session
 /// creator carrying [`SESSION_RIGHT_HIDDEN_ENTRY`] may start an app's hidden
 /// entry, whatever the holder's own identity. svcmgr delivers it to the
@@ -920,8 +932,8 @@ pub const JOB_CONTROL_RIGHTS: Rights = JOB_RIGHT_STOP
 /// `services/procmgr/docs/ipc-interface.md` § Session creator.
 pub const SESSION_CREATOR: Kind = Kind::new::<6>();
 
-/// Right of a session creator, right 0: minting a view installer. No label
-/// serves it yet.
+/// Right of a session creator, right 0: minting a view installer with
+/// [`MINT_VIEW_INSTALLER`].
 pub const SESSION_RIGHT_VIEW_INSTALLER: Rights = Rights::bit::<0>();
 /// Right of a session creator, right 1: starting an app's hidden entry with
 /// [`CREATE_FROM_APP`] on the session creator.
@@ -2595,6 +2607,233 @@ impl ExitAsRequest
     }
 }
 
+/// Mint a view installer over a root process: sent on a session creator
+/// ([`SESSION_CREATOR`]) carrying [`SESSION_RIGHT_VIEW_INSTALLER`], with no
+/// data word and one capability, a handle naming the root that carries the
+/// authority to destroy it: a process handle ([`PROCESS_HANDLE`]), or a
+/// launcher handle ([`LAUNCHER_HANDLE`]) carrying [`LAUNCHER_RIGHT_DESTROY`].
+/// procmgr deletes the handle. The reply carries the installer: a SEND|GRANT
+/// of kind [`VIEW_INSTALLER`], with no rights, whose identity is the root's
+/// process badge. `UNAUTHORIZED` for a launcher handle without the right, a
+/// job-control handle, or a handle of any other kind; `INVALID_ARGUMENT` for
+/// a cap that is no handle on procmgr's endpoint; `INVALID_BADGE` when the
+/// root names no live process. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 49:
+/// `MINT_VIEW_INSTALLER`.
+pub const MINT_VIEW_INSTALLER: u64 = 49;
+
+/// Install the view of a child that [`CREATE_FROM_APP`] made and that has not
+/// started, in rounds: sent on a view installer ([`VIEW_INSTALLER`]), cap[0]
+/// a handle naming the child (a process, launcher or job-control handle,
+/// whatever its rights), `data[0]` the round ([`InstallRound`]):
+/// [`INSTALL_OPEN`] with the root, cwd and bundle caps `data[1]` flags,
+/// [`INSTALL_GRANTS`] with up to [`INSTALL_GRANTS_MAX`] named caps,
+/// [`INSTALL_COMMIT`] and [`INSTALL_ABORT`]. The child's parent chain must
+/// reach the installer's root. procmgr holds the staged caps on the child's
+/// entry and moves them into the child's `CSpace` and `ProcessInfo` at its
+/// `START_PROCESS`, which it refuses `VIEW_PENDING` until the commit. A
+/// refused round changes nothing and its caps are deleted. Refusals, in the
+/// order procmgr checks them, and the bounds (`process_abi::GRANTED_MAX`)
+/// granted entries per child, [`INSTALLS_OPEN_MAX`] open installs per root)
+/// are specified in `services/procmgr/docs/ipc-interface.md` § Label 50:
+/// `INSTALL_VIEW`.
+pub const INSTALL_VIEW: u64 = 50;
+
+/// [`INSTALL_VIEW`] round: open the child's install, staging the caps
+/// `data[1]` flags ([`VIEW_ROOT`], [`VIEW_CWD`], [`VIEW_BUNDLE`]), in that
+/// order after cap[0].
+pub const INSTALL_OPEN: u64 = 1;
+/// [`INSTALL_VIEW`] round: stage named caps in the child's granted table,
+/// `data[1..]` a named round as `crate::bootstrap::pack_named` packs it,
+/// naming the caps after cap[0].
+pub const INSTALL_GRANTS: u64 = 2;
+/// [`INSTALL_VIEW`] round: seal the install; the child's view is the staged
+/// one, and `START_PROCESS` may start it.
+pub const INSTALL_COMMIT: u64 = 3;
+/// [`INSTALL_VIEW`] round: drop the open install and delete its staged caps.
+pub const INSTALL_ABORT: u64 = 4;
+
+/// [`INSTALL_OPEN`] flag: a root directory cap, the child's
+/// `ProcessInfo::system_root_cap`.
+pub const VIEW_ROOT: u64 = 1 << 0;
+/// [`INSTALL_OPEN`] flag: a current-directory cap, the child's
+/// `ProcessInfo::current_dir_cap`.
+pub const VIEW_CWD: u64 = 1 << 1;
+/// [`INSTALL_OPEN`] flag: the app's bundle directory, the child's
+/// `ProcessInfo::bundle_cap`.
+pub const VIEW_BUNDLE: u64 = 1 << 2;
+/// Every [`INSTALL_OPEN`] flag.
+pub const VIEW_FLAGS: u64 = VIEW_ROOT | VIEW_CWD | VIEW_BUNDLE;
+
+/// The named caps one [`INSTALL_GRANTS`] round carries at most: every
+/// capability slot but cap[0], the child.
+pub const INSTALL_GRANTS_MAX: usize = crate::MSG_CAP_SLOTS_MAX - 1;
+
+/// The data words of an [`INSTALL_VIEW`] request at most: the round word, then
+/// an [`INSTALL_GRANTS`] round's length word and the bytes of
+/// [`INSTALL_GRANTS_MAX`] names of `crate::bootstrap::NAME_MAX` bytes.
+pub const INSTALL_VIEW_MAX_WORDS: usize =
+    2 + (INSTALL_GRANTS_MAX * crate::bootstrap::NAME_MAX).div_ceil(8);
+
+/// Open installs one root's installers hold at most, opened and not yet
+/// committed or aborted; an [`INSTALL_OPEN`] past it is refused `LIMIT`.
+pub const INSTALLS_OPEN_MAX: u8 = 4;
+
+/// One [`INSTALL_VIEW`] round, as [`InstallRound::decode`] reads it.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the crate is no_std with no allocator to box the window in, and a round lives for \
+              one handler, on a stack that already holds the message it was read from"
+)]
+pub enum InstallRound
+{
+    /// [`INSTALL_OPEN`]: which of the root, cwd and bundle caps follow cap[0],
+    /// in that order.
+    Open
+    {
+        /// [`VIEW_ROOT`] is set.
+        root: bool,
+        /// [`VIEW_CWD`] is set.
+        cwd: bool,
+        /// [`VIEW_BUNDLE`] is set.
+        bundle: bool,
+    },
+    /// [`INSTALL_GRANTS`]: the named caps after cap[0].
+    Grants(crate::bootstrap::NamedWindow),
+    /// [`INSTALL_COMMIT`].
+    Commit,
+    /// [`INSTALL_ABORT`].
+    Abort,
+}
+
+impl InstallRound
+{
+    /// The round `req` carries, or `None`, which procmgr refuses
+    /// `INVALID_ARGUMENT`: cap[0] is present in every round;
+    /// [`INSTALL_OPEN`] carries 2 data words, `data[1]` within
+    /// [`VIEW_FLAGS`], and a cap after cap[0] for each flag set;
+    /// [`INSTALL_GRANTS`] carries 1 to [`INSTALL_GRANTS_MAX`] caps after
+    /// cap[0], named by `data[1..]` as `crate::bootstrap::unpack_named`
+    /// reads a round; [`INSTALL_COMMIT`] and [`INSTALL_ABORT`] carry 1 data
+    /// word and cap[0] alone.
+    #[must_use]
+    pub fn decode(req: &crate::IpcMessage) -> Option<Self>
+    {
+        let caps = req.caps();
+        let (_, after) = caps.split_first()?;
+        let words = req.words();
+        let (&round, rest) = words.split_first()?;
+        match round
+        {
+            INSTALL_OPEN =>
+            {
+                let &[flags] = rest
+                else
+                {
+                    return None;
+                };
+                let set = usize::try_from(flags.count_ones()).ok()?;
+                (flags & !VIEW_FLAGS == 0 && after.len() == set).then_some(Self::Open {
+                    root: flags & VIEW_ROOT != 0,
+                    cwd: flags & VIEW_CWD != 0,
+                    bundle: flags & VIEW_BUNDLE != 0,
+                })
+            }
+            INSTALL_GRANTS =>
+            {
+                if after.is_empty() || after.len() > INSTALL_GRANTS_MAX
+                {
+                    return None;
+                }
+                let mut round = crate::bootstrap::BootstrapRound {
+                    caps: [0; crate::MSG_CAP_SLOTS_MAX],
+                    cap_count: after.len(),
+                    data: [0; crate::MSG_DATA_WORDS_MAX],
+                    data_words: rest.len(),
+                    done: true,
+                };
+                round.caps.get_mut(..after.len())?.copy_from_slice(after);
+                round.data.get_mut(..rest.len())?.copy_from_slice(rest);
+                crate::bootstrap::unpack_named(&round)
+                    .ok()
+                    .map(Self::Grants)
+            }
+            INSTALL_COMMIT if rest.is_empty() && after.is_empty() => Some(Self::Commit),
+            INSTALL_ABORT if rest.is_empty() && after.is_empty() => Some(Self::Abort),
+            _ => None,
+        }
+    }
+}
+
+/// The [`INSTALL_OPEN`] request of the child `child`'s install, staging
+/// each of `root`, `cwd` and `bundle` that is given.
+#[must_use]
+pub fn install_open(
+    child: u64,
+    root: Option<u64>,
+    cwd: Option<u64>,
+    bundle: Option<u64>,
+) -> crate::IpcMessage
+{
+    let mut flags = 0;
+    let mut caps = [child, 0, 0, 0];
+    let mut count = 1;
+    for (cap, flag) in [(root, VIEW_ROOT), (cwd, VIEW_CWD), (bundle, VIEW_BUNDLE)]
+    {
+        if let (Some(cap), Some(slot)) = (cap, caps.get_mut(count))
+        {
+            flags |= flag;
+            *slot = cap;
+            count = count.saturating_add(1);
+        }
+    }
+    let mut msg = crate::IpcMessage::builder(INSTALL_VIEW)
+        .word(0, INSTALL_OPEN)
+        .word(1, flags)
+        .build();
+    msg.replace_caps(caps.get(..count).unwrap_or_default());
+    msg
+}
+
+/// The [`INSTALL_GRANTS`] request of the child `child`'s install, `names[i]`
+/// naming `caps[i]`; `None` when `caps` holds none or more than
+/// [`INSTALL_GRANTS_MAX`], or `crate::bootstrap::pack_named` packs no round
+/// of them.
+#[must_use]
+#[expect(
+    clippy::large_stack_frames,
+    reason = "the packed round (568 B) and the request (576 B) with its caps' copy; on its \
+              caller's stack, 32 KiB at the smallest (a std process's main thread)"
+)]
+pub fn install_grants(child: u64, names: &[&[u8]], caps: &[u64]) -> Option<crate::IpcMessage>
+{
+    if caps.is_empty() || caps.len() > INSTALL_GRANTS_MAX
+    {
+        return None;
+    }
+    let round = crate::bootstrap::pack_named(names, caps)?;
+    let mut all = [child; 1 + INSTALL_GRANTS_MAX];
+    all.get_mut(1..=round.caps().len())?
+        .copy_from_slice(round.caps());
+    let mut msg = crate::IpcMessage::builder(INSTALL_VIEW)
+        .word(0, INSTALL_GRANTS)
+        .words(1, round.data())
+        .build();
+    msg.replace_caps(all.get(..=round.caps().len())?);
+    Some(msg)
+}
+
+/// The [`INSTALL_COMMIT`] or [`INSTALL_ABORT`] request `round` of the child
+/// `child`'s install.
+#[must_use]
+pub fn install_step(child: u64, round: u64) -> crate::IpcMessage
+{
+    crate::IpcMessage::builder(INSTALL_VIEW)
+        .cap(child)
+        .word(0, round)
+        .build()
+}
+
 /// [`ObserverEvent`] event: the process ended.
 pub const OBSERVE_EVENT_END: u8 = 1;
 /// [`ObserverEvent`] event: the process stopped.
@@ -2822,6 +3061,10 @@ pub enum HandleOp
     ExitAs,
     /// [`CREATE_PROCESS`] or [`CREATE_FROM_FILE`], on a session creator.
     Create,
+    /// [`MINT_VIEW_INSTALLER`], on a session creator.
+    MintViewInstaller,
+    /// [`INSTALL_VIEW`], on a view installer.
+    InstallView,
 }
 
 /// A launcher handle's row of the label `opcode` for `op`, which needs the
@@ -2890,17 +3133,22 @@ const fn handle_row(
 /// job-control handle, each needing the job-control right of its name, and on
 /// a process handle, which carries no rights; and of [`STOP_SELF`],
 /// [`TAKE_EVENTS`] and [`EXIT_AS`] on a client badge, the sender's own cap,
-/// with any rights; and of [`CREATE_PROCESS`] and [`CREATE_FROM_FILE`] on a
-/// session creator, with any rights ([`create_row`]). The counts are each
-/// label's wire layout:
+/// with any rights; of [`CREATE_PROCESS`] and [`CREATE_FROM_FILE`] on a
+/// session creator, with any rights ([`create_row`]), and of
+/// [`MINT_VIEW_INSTALLER`] on one carrying [`SESSION_RIGHT_VIEW_INSTALLER`];
+/// and of [`INSTALL_VIEW`] on a view installer. The counts are each label's
+/// wire layout:
 /// [`CONFIGURE_PIPE`]'s direction and ring capacity with its three
 /// capabilities, [`LIST_CHILDREN`]'s start word and the cursor it resumes
 /// after, [`DESTROY_CHILD`]'s child badge, [`NARROW`]'s [`NARROW_WORDS`],
 /// [`INTERRUPT`]'s [`INTERRUPT_WORDS`], [`EXIT_AS`]'s [`EXIT_AS_WORDS`],
-/// [`OBSERVE`]'s correlator with its queue, and no data word for the others.
+/// [`OBSERVE`]'s correlator with its queue, [`MINT_VIEW_INSTALLER`]'s root
+/// handle, [`INSTALL_VIEW`]'s round word with up to
+/// [`INSTALL_VIEW_MAX_WORDS`] and its child with up to every capability, and
+/// no data word for the others.
 /// The numbers are `u8`s, so the assert after [`HANDLE_LABELS`] holds
 /// each word count with a constant to it.
-const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 24] = {
+const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 26] = {
     use crate::gate::{Count, Need};
     [
         launcher_row(
@@ -3070,20 +3318,36 @@ const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 24] = {
         ),
         create_row(CREATE_PROCESS),
         create_row(CREATE_FROM_FILE),
+        handle_row(
+            HandleOp::MintViewInstaller,
+            MINT_VIEW_INSTALLER,
+            SESSION_CREATOR,
+            Need::Every(SESSION_RIGHT_VIEW_INSTALLER),
+            Count::exactly(0),
+            Count::exactly(1),
+        ),
+        handle_row(
+            HandleOp::InstallView,
+            INSTALL_VIEW,
+            VIEW_INSTALLER,
+            Need::Nothing,
+            Count::between(1, 26),
+            Count::between(1, 4),
+        ),
     ]
 };
 
 /// The table procmgr checks each request on a [`LAUNCHER_HANDLE`], a
-/// [`JOB_CONTROL_HANDLE`] or a [`SESSION_CREATOR`] badge against, but those
-/// of its app labels ([`APP_TABLE`]), and each request of a label of
-/// [`HANDLE_GATED_LABELS`] on any badge, before its handler runs: a badge of
-/// those three kinds is served only the labels of its rows, each with the
-/// right of its row.
+/// [`JOB_CONTROL_HANDLE`], a [`VIEW_INSTALLER`] or a [`SESSION_CREATOR`]
+/// badge against, but those of its app labels ([`APP_TABLE`]), and each
+/// request of a label of [`HANDLE_GATED_LABELS`] on any badge, before its
+/// handler runs: a badge of those four kinds is served only the labels of its
+/// rows, each with the right of its row.
 pub const HANDLE_TABLE: crate::gate::Table<HandleOp, crate::gate::BadgeLayout> =
     crate::gate::Table::new(&HANDLE_ROWS);
 
 /// The labels [`HANDLE_TABLE`] serves.
-pub const HANDLE_LABELS: [u64; 16] = [
+pub const HANDLE_LABELS: [u64; 18] = [
     START_PROCESS,
     DESTROY_PROCESS,
     QUERY_PROCESS,
@@ -3100,12 +3364,14 @@ pub const HANDLE_LABELS: [u64; 16] = [
     EXIT_AS,
     CREATE_PROCESS,
     CREATE_FROM_FILE,
+    MINT_VIEW_INSTALLER,
+    INSTALL_VIEW,
 ];
 
 /// The labels [`HANDLE_TABLE`] checks on a badge of any kind: those no
 /// other gate serves, so a request of one on a badge no row of theirs names
 /// is refused by the table.
-pub const HANDLE_GATED_LABELS: [u64; 8] = [
+pub const HANDLE_GATED_LABELS: [u64; 10] = [
     NARROW,
     STOP,
     CONTINUE,
@@ -3114,10 +3380,13 @@ pub const HANDLE_GATED_LABELS: [u64; 8] = [
     INTERRUPT,
     TAKE_EVENTS,
     EXIT_AS,
+    MINT_VIEW_INSTALLER,
+    INSTALL_VIEW,
 ];
 
 const _: () = core::assert!(
     HANDLE_TABLE.serves_labels(&HANDLE_LABELS)
+        && INSTALL_VIEW_MAX_WORDS == 26
         && NARROW_WORDS == 2
         && INTERRUPT_WORDS == 2
         && EXIT_AS_WORDS == 2
@@ -3478,6 +3747,20 @@ mod proofs
         property::exit_as_request_holds(&property::any_message::<3>());
     }
 
+    /// Every request of up to 3 data words is read as an `INSTALL_VIEW` round
+    /// exactly when its layout holds one, and each round read is written back
+    /// as it was read (`property::install_round_holds`). 3 words hold every
+    /// OPEN, COMMIT and ABORT, and a GRANTS round of names of up to 8 bytes,
+    /// whose longer names the fuzz target and the host tests reach. The longest
+    /// loop is the walk of the names' 16 bytes, so an unwind bound of 20
+    /// covers it and the walks of the 4 caps and the 8 length bytes.
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn every_install_round_is_decoded_exactly()
+    {
+        property::install_round_holds(&property::any_message::<3>());
+    }
+
     /// Every reply of up to `EVENTS_MAX` + 2 data words is read as a
     /// `TAKE_EVENTS` reply exactly when it holds the count and at most
     /// `EVENTS_MAX` codes below 2^32, and written back as it was read
@@ -3830,6 +4113,201 @@ mod tests
             )),
             Err(Refusal::WrongKind)
         );
+    }
+
+    // Defect caught: a view installer minted from a session creator without
+    // its right, INSTALL_VIEW served on a kind other than the installer, or
+    // the installer served another label, which would let its holder act on
+    // the processes below its root through a kind that grants no such right.
+    #[test]
+    fn the_view_labels_are_served_on_their_kinds_alone()
+    {
+        use crate::badge::{Badge, Kind, Rights};
+        use crate::gate::{Refusal, gate_with};
+        use procmgr_labels::{
+            HANDLE_TABLE, HandleOp, INSTALL_VIEW, LAUNCHER_HANDLE, LAUNCHER_RIGHTS,
+            MINT_VIEW_INSTALLER, PROCESS_HANDLE, SESSION_CREATOR, SESSION_CREATOR_RIGHTS,
+            SESSION_RIGHT_HIDDEN_ENTRY, SESSION_RIGHT_VIEW_INSTALLER, START_PROCESS,
+            VIEW_INSTALLER,
+        };
+        let badge = |kind: Kind, rights: Rights| Badge::new(kind, rights, 0x50).unwrap().raw();
+        let decide = |label: u64, badge: u64, words: usize, caps: usize| {
+            gate_with(&HANDLE_TABLE, &request(label, badge, words, caps), |_| {})
+                .map(|admitted| admitted.op())
+                .map_err(|refused| refused.refusal())
+        };
+        for rights in [SESSION_CREATOR_RIGHTS, SESSION_RIGHT_VIEW_INSTALLER]
+        {
+            let session = badge(SESSION_CREATOR, rights);
+            assert_eq!(
+                decide(MINT_VIEW_INSTALLER, session, 0, 1),
+                Ok(HandleOp::MintViewInstaller)
+            );
+            assert_eq!(
+                decide(MINT_VIEW_INSTALLER, session, 1, 1),
+                Err(Refusal::WordCount)
+            );
+            assert_eq!(
+                decide(MINT_VIEW_INSTALLER, session, 0, 2),
+                Err(Refusal::CapCount)
+            );
+        }
+        assert_eq!(
+            decide(
+                MINT_VIEW_INSTALLER,
+                badge(SESSION_CREATOR, SESSION_RIGHT_HIDDEN_ENTRY),
+                0,
+                1
+            ),
+            Err(Refusal::MissingRight)
+        );
+        let installer = badge(VIEW_INSTALLER, Rights::NONE);
+        assert_eq!(
+            decide(INSTALL_VIEW, installer, 1, 1),
+            Ok(HandleOp::InstallView)
+        );
+        assert_eq!(
+            decide(INSTALL_VIEW, installer, 26, 4),
+            Ok(HandleOp::InstallView)
+        );
+        assert_eq!(
+            decide(INSTALL_VIEW, installer, 27, 1),
+            Err(Refusal::WordCount)
+        );
+        assert_eq!(
+            decide(INSTALL_VIEW, installer, 0, 1),
+            Err(Refusal::WordCount)
+        );
+        assert_eq!(
+            decide(INSTALL_VIEW, installer, 1, 0),
+            Err(Refusal::CapCount)
+        );
+        for label in [START_PROCESS, MINT_VIEW_INSTALLER]
+        {
+            assert_eq!(decide(label, installer, 0, 1), Err(Refusal::WrongKind));
+        }
+        for other in [
+            badge(SESSION_CREATOR, SESSION_CREATOR_RIGHTS),
+            badge(LAUNCHER_HANDLE, LAUNCHER_RIGHTS),
+            badge(PROCESS_HANDLE, Rights::NONE),
+            badge(Kind::CLIENT, Rights::NONE),
+        ]
+        {
+            assert_eq!(decide(INSTALL_VIEW, other, 1, 1), Err(Refusal::WrongKind));
+        }
+        for other in [
+            badge(VIEW_INSTALLER, Rights::NONE),
+            badge(LAUNCHER_HANDLE, LAUNCHER_RIGHTS),
+            badge(Kind::CLIENT, Rights::NONE),
+        ]
+        {
+            assert_eq!(
+                decide(MINT_VIEW_INSTALLER, other, 0, 1),
+                Err(Refusal::WrongKind)
+            );
+        }
+    }
+
+    // Defect caught: an install round read with its caps or names shifted by
+    // the child's cap[0], a flag outside the three read as a cap, a GRANTS
+    // round past three caps or with a bad name accepted, or a round's
+    // builder writing what its decoder refuses.
+    #[test]
+    fn an_install_round_round_trips_and_refuses_what_its_layout_does_not_hold()
+    {
+        use procmgr_labels::{
+            INSTALL_ABORT, INSTALL_COMMIT, INSTALL_GRANTS, INSTALL_OPEN, INSTALL_VIEW,
+            InstallRound, VIEW_BUNDLE, VIEW_ROOT, install_grants, install_open, install_step,
+        };
+        let open = install_open(9, Some(10), None, Some(11));
+        assert_eq!(open.caps(), &[9, 10, 11]);
+        assert!(matches!(
+            InstallRound::decode(&open),
+            Some(InstallRound::Open {
+                root: true,
+                cwd: false,
+                bundle: true
+            })
+        ));
+        assert!(matches!(
+            InstallRound::decode(&install_open(9, None, None, None)),
+            Some(InstallRound::Open {
+                root: false,
+                cwd: false,
+                bundle: false
+            })
+        ));
+        let names: [&[u8]; 3] = [b"view-installs", b"a", &[b'x'; 64]];
+        let grants = install_grants(9, &names, &[20, 21, 22]).unwrap();
+        let Some(InstallRound::Grants(window)) = InstallRound::decode(&grants)
+        else
+        {
+            panic!("a GRANTS round was not read");
+        };
+        assert!(
+            window
+                .entries()
+                .eq([(names[0], 20), (names[1], 21), (names[2], 22)])
+        );
+        assert!(install_grants(9, &[b"a".as_slice(); 4], &[1, 2, 3, 4]).is_none());
+        assert!(install_grants(9, &[], &[]).is_none());
+        assert!(install_grants(9, &[b"bad name".as_slice()], &[1]).is_none());
+        for round in [INSTALL_COMMIT, INSTALL_ABORT]
+        {
+            let step = install_step(9, round);
+            assert_eq!(step.caps(), &[9]);
+            assert!(InstallRound::decode(&step).is_some());
+            let extra = IpcMessage::builder(INSTALL_VIEW)
+                .cap(9)
+                .cap(10)
+                .word(0, round)
+                .build();
+            assert!(InstallRound::decode(&extra).is_none());
+        }
+        let refused = [
+            // No child.
+            IpcMessage::builder(INSTALL_VIEW)
+                .word(0, INSTALL_COMMIT)
+                .build(),
+            // An unknown round.
+            install_step(9, 5),
+            install_step(9, 0),
+            // A flag outside the three, and a cap count the flags do not give.
+            IpcMessage::builder(INSTALL_VIEW)
+                .cap(9)
+                .word(0, INSTALL_OPEN)
+                .word(1, 8)
+                .build(),
+            IpcMessage::builder(INSTALL_VIEW)
+                .cap(9)
+                .word(0, INSTALL_OPEN)
+                .word(1, VIEW_ROOT | VIEW_BUNDLE)
+                .cap(10)
+                .build(),
+            // OPEN without its flags word.
+            IpcMessage::builder(INSTALL_VIEW)
+                .cap(9)
+                .word(0, INSTALL_OPEN)
+                .build(),
+            // GRANTS naming no cap, and naming fewer caps than it carries.
+            IpcMessage::builder(INSTALL_VIEW)
+                .cap(9)
+                .word(0, INSTALL_GRANTS)
+                .word(1, 0)
+                .build(),
+            IpcMessage::builder(INSTALL_VIEW)
+                .cap(9)
+                .cap(10)
+                .cap(11)
+                .word(0, INSTALL_GRANTS)
+                .word(1, 1)
+                .word(2, u64::from(b'a'))
+                .build(),
+        ];
+        for msg in refused
+        {
+            assert!(InstallRound::decode(&msg).is_none(), "{:?}", msg.words());
+        }
     }
 
     // Defect caught: a NARROW decoded with its words swapped or truncated, so

@@ -46,7 +46,9 @@ one with `ipc::gate::REQUEST_REFUSED` (below). `READ_APP_FILE`, which names its 
 `CREATE_FROM_APP` are refused on a badge of any kind but the process's own, and `CREATE_FROM_APP`
 but on a session creator too (§ Session creator), by procmgr's request gate instead, with
 `ipc::gate::REQUEST_REFUSED` (§ Label 38, § Label 39); `QUERY_IDENTITY` is served on the process's
-own badge, on a process handle and on a launcher handle alone (§ Label 40).
+own badge, on a process handle and on a launcher handle alone (§ Label 40). `MINT_VIEW_INSTALLER`
+is served on a session creator alone and `INSTALL_VIEW` on a view installer alone, by the request
+gate too (§ Label 49, § Label 50).
 
 A **launcher handle**, the one handle a `CREATE_FROM_APP` reply carries (§ Label 39), is badged with
 a badge of kind `procmgr_labels::LAUNCHER_HANDLE` (kind 3) whose identity is the child's process
@@ -116,7 +118,8 @@ in § Process Tree, label 30 in § Label 30: `MAKE_RESIDENT`, label 31 in § Lab
 label 38 in § Label 38: `READ_APP_FILE`, label 39 in § Label 39: `CREATE_FROM_APP`, label 40 in §
 Label 40: `QUERY_IDENTITY`, labels 41–44 and 46–48 in § Label 41: `STOP`, § Label 42: `CONTINUE`,
 § Label 43: `INTERRUPT`, § Label 44: `OBSERVE`, § Label 46: `STOP_SELF`, § Label 47: `TAKE_EVENTS`
-and § Label 48: `EXIT_AS`, label 45 in § Label 45: `NARROW`, label 32 in §
+and § Label 48: `EXIT_AS`, labels 49 and 50 in § Label 49: `MINT_VIEW_INSTALLER` and § Label 50:
+`INSTALL_VIEW`, label 45 in § Label 45: `NARROW`, label 32 in §
 Label 32: `MAKE_PRIVATE`, label 33 in § Label 33: `SNAPSHOT`, label 34 in § Label 34: `QUIESCE`,
 label 35 in § Label 35: `CHECKPOINT`, and label 36 in § Label 36: `QUERY_RESIDENCY`. Labels 4–7 and
 10 are unassigned; procmgr replies `UNKNOWN_OPCODE` (`0xFFFF`) to them and to any other
@@ -145,9 +148,11 @@ in the service's bootstrap rounds
 procmgr serves a create on a session creator under its identity, as the create of the process it
 names: the creator, its band ceiling, its node and its recorded identity are that process's. Its
 request gate serves `CREATE_PROCESS` and `CREATE_FROM_FILE` on the kind against the handle table
-(`procmgr_labels::HANDLE_TABLE`), each with no right, 1 to 64 data words and 1 to 4 caps, and
-`CREATE_FROM_APP` against the app table (`procmgr_labels::APP_TABLE`), with no right, as on the
-process's own badge (§ Label 39, step 1). It refuses every other label on the kind with
+(`procmgr_labels::HANDLE_TABLE`), each with no right, 1 to 64 data words and 1 to 4 caps,
+`MINT_VIEW_INSTALLER` against the same table, with `SESSION_RIGHT_VIEW_INSTALLER`, no data word and
+one cap (§ Label 49), and `CREATE_FROM_APP` against the app table (`procmgr_labels::APP_TABLE`),
+with no right, as on the process's own badge (§ Label 39, step 1). It refuses every other label on
+the kind with
 `ipc::gate::REQUEST_REFUSED`, deleting its caps: a label of a process handle, of a launcher or of a
 job-control handle is a wrong kind, and `NARROW` is served no session creator. A
 `CREATE_FROM_APP` on a session creator that carries `SESSION_RIGHT_HIDDEN_ENTRY` may start an
@@ -156,7 +161,7 @@ on it may not ask for another session creator, since the process it names is not
 
 | Right | Bit | What it is for |
 |---|---|---|
-| `SESSION_RIGHT_VIEW_INSTALLER` | 0 | Minting a view installer. None yet ([#2133](https://github.com/kottlerg/seraph/issues/2133)) |
+| `SESSION_RIGHT_VIEW_INSTALLER` | 0 | `MINT_VIEW_INSTALLER` (§ Label 49): no data word, one cap |
 | `SESSION_RIGHT_HIDDEN_ENTRY` | 1 | `CREATE_FROM_APP` of an app's hidden entry (§ Label 39, step 6) |
 | `SESSION_RIGHT_CONFIGURE_TREE` | 2 | Configuring the tree attributes of a process it created. None yet ([#2133](https://github.com/kottlerg/seraph/issues/2133)) |
 | `SESSION_RIGHT_TRUST_EXTEND` | 3 | Extending the trust anchors of the processes it creates. Reserved |
@@ -662,6 +667,14 @@ this operation. procmgr copies the namespace caps installed by
 `CONFIGURE_NAMESPACE` into the child's CSpace and `ProcessInfo`, configures the
 thread, and starts it.
 
+A process `CREATE_FROM_APP` made (§ Label 39) starts only once a view installer committed its view
+(§ Label 50): until then procmgr refuses the start `VIEW_PENDING`, and nothing changes, so the start
+may be sent again after the commit. At the start procmgr copies the committed view into the child's
+CSpace: the root and cwd caps as `system_root_cap` and `current_dir_cap`, the bundle as
+`bundle_cap`, each a `SEND|GRANT`, and the granted table as `ProcessInfo.granted`, each cap with
+the rights it was granted with ([abi/process-abi](../../../abi/process-abi/README.md)). The copies
+are made all or none, and procmgr deletes its own afterwards. A view with no cap copies nothing.
+
 **Request:**
 
 | Field | Value |
@@ -688,11 +701,12 @@ embedded in the endpoint capability.
 
 | Code | Name | Meaning |
 |---|---|---|
-| 2 | `OUT_OF_MEMORY` | Installing the namespace caps in the child failed |
+| 2 | `OUT_OF_MEMORY` | Installing the namespace caps or the view's caps in the child failed |
 | 3 | `THREAD_CONFIGURE_FAILED` | `thread_configure_with_tls` failed |
 | 4 | `INVALID_BADGE` | No process with the given badge exists |
 | 5 | `ALREADY_STARTED` | Process was already started |
 | 6 | `THREAD_START_FAILED` | `thread_start` failed with an error other than `Interrupted`, which procmgr retries |
+| 30 | `VIEW_PENDING` | `CREATE_FROM_APP` made the process, and no view installer has committed its view (§ Label 50) |
 
 ### Label 3: `RELEASE_HOLD`
 
@@ -2089,12 +2103,11 @@ cap[0] the child's launcher handle, with every right of `procmgr_labels::LAUNCHE
 and no capability of the child's threads reaches the creator, so the creator starts, queries, pipes
 and destroys the child, and cannot replace its namespace, read or write its memory or registers,
 or debug it: the identity procmgr records (§ Label 40), the hidden-entry rule (step 6) and **Own
-program** hold for the code procmgr loaded. The child starts with no namespace, since no label a
-launcher is served installs one; the view installer that gives an app child its view is
-[#2133](https://github.com/kottlerg/seraph/issues/2133)'s (design intent;
+program** hold for the code procmgr loaded. No label a launcher is served installs a namespace: the
+child's view is installed by a view installer over a root its parent chain reaches (§ Label 50), and
+`START_PROCESS` refuses the child `VIEW_PENDING` until that view is committed (§ Label 2;
 [docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Creation from an App). The
-creator endpoint the create carries, when it carries one, is the child's way to its creator
-meanwhile.
+creator endpoint the create carries, when it carries one, is the child's way to its creator.
 
 **Error codes:**
 
@@ -2127,14 +2140,16 @@ interpreted entry sent without its interpreter and an interpreter sent for an en
 has a child start a program of its own app, and is refused one from svctest, which has no identity,
 and a path its seal does not list or lists as data; has a hidden entry started by a process of its
 app, and through a session creator (the `session-launcher` fixture's), and refused from svctest and
-from a process of another app, each child that creates apps taking its root from svctest over its
-creator endpoint; is refused the session-creator flag on `CREATE_FROM_APP`, and from svctest's
-badged creator on the other create labels, and `START_PROCESS` on a session creator; and creates
-each refusal fixture, answered as its defect says, and every app whose seal verifies, more seals
-than the cache holds, twice over. Its `procmgr_image_sharing` phase runs an app's child created with
-`CREATE_PRIVATE_IMAGE` and one created without, each of which writes a page of its own text through
-its own `Thread` cap: the shared one's write is refused, since its text is the image object's, and
-the private one's is made ([services/svctest/README.md](../../svctest/README.md)).
+from a process of another app; is refused the session-creator flag on `CREATE_FROM_APP`, and from
+svctest's badged creator on the other create labels, and `START_PROCESS` on a session creator; and
+creates each refusal fixture, answered as its defect says, and every app whose seal verifies, more
+seals than the cache holds, twice over. Each app child it starts has its view installed by the
+fixture first, and a child that creates apps installs its own children's views through the fixture's
+SEND in its granted table; the phase's view refusals and its granted-table child are § Label 50's.
+Its `procmgr_image_sharing` phase runs an app's child created with `CREATE_PRIVATE_IMAGE` and one
+created without, each of which writes a page of its own text through its own `Thread` cap: the
+shared one's write is refused, since its text is the image object's, and the private one's is made
+([services/svctest/README.md](../../svctest/README.md)).
 
 ### Label 40: `QUERY_IDENTITY`
 
@@ -2461,6 +2476,99 @@ a fault there.
 **Error codes:** `INVALID_ARGUMENT` for an unknown cause or a code of 2^32 or more;
 `INVALID_BADGE` when the badge names no live process, or one a destroy has marked;
 `ipc::gate::REQUEST_REFUSED` from the request gate.
+
+### Label 49: `MINT_VIEW_INSTALLER`
+
+Mint a view installer over a root process: the authority to install the view of each process
+`CREATE_FROM_APP` made at or below that root (§ Label 50). A session's holder of a session creator
+mints one over the session's leader, so the views of the session's app processes come from it and
+from no parent of theirs ([docs/namespace-model.md](../../../docs/namespace-model.md)).
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::MINT_VIEW_INSTALLER` (49) |
+| caller's cap | A session creator carrying `SESSION_RIGHT_VIEW_INSTALLER` (§ Session creator) |
+| data words | None |
+| cap[0] | A handle naming the root that carries the authority to destroy it: a process handle, or a launcher handle carrying `LAUNCHER_RIGHT_DESTROY` |
+
+The request gate admits it on a session creator with the right, no data word and one cap. procmgr
+deletes cap[0] whatever the outcome. Destroy authority is the bound: an installer adds no authority
+over the root's subtree that the root's destroyer did not hold, since a destroy ends what a view
+could only shape.
+
+**Reply (success):** cap[0] the installer, a `SEND|GRANT` badged with a badge of kind
+`procmgr_labels::VIEW_INSTALLER` (kind 5, no rights) whose identity is the root's process badge.
+An installer is served `INSTALL_VIEW` alone; the request gate refuses any other label on it with
+`ipc::gate::REQUEST_REFUSED`. It stays valid while its root lives: once the root has ended, its
+rounds are refused `INVALID_BADGE`.
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 2 | `OUT_OF_MEMORY` | The installer's derive failed |
+| 4 | `INVALID_BADGE` | The root names no live process, or one a destroy has begun on |
+| 7 | `INVALID_ARGUMENT` | cap[0] is no handle on procmgr's endpoint |
+| 13 | `UNAUTHORIZED` | cap[0] is a launcher handle without `LAUNCHER_RIGHT_DESTROY`, a job-control handle, or a handle of any other kind |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: no session creator, no `SESSION_RIGHT_VIEW_INSTALLER`, a data word, or not one cap |
+
+### Label 50: `INSTALL_VIEW`
+
+Install the view of a process `CREATE_FROM_APP` made, before it starts, in rounds: an `OPEN` that
+stages its root, cwd and bundle directories, `GRANTS` rounds that stage its granted table, and a
+`COMMIT` that seals the view, after which `START_PROCESS` starts it (§ Label 2). An `ABORT` drops
+an open install. procmgr holds the staged caps on the child's entry until the start copies them into
+the child, or until the child's destroy deletes them.
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::INSTALL_VIEW` (50) |
+| caller's cap | A view installer (§ Label 49) |
+| cap[0] | A handle naming the child: a process, launcher or job-control handle, with any rights |
+| `data[0]` | The round: `INSTALL_OPEN` (1), `INSTALL_GRANTS` (2), `INSTALL_COMMIT` (3) or `INSTALL_ABORT` (4) |
+
+| Round | Data words after `data[0]` | Caps after cap[0] |
+|---|---|---|
+| `INSTALL_OPEN` | `data[1]`: flags, `VIEW_ROOT` (bit 0), `VIEW_CWD` (bit 1), `VIEW_BUNDLE` (bit 2) | One per flag set, in that order: the root directory, the current directory, the app's bundle directory |
+| `INSTALL_GRANTS` | A named round as `ipc::bootstrap::pack_named` packs it | 1 to 3, the caps the names name, each staged in the granted table under its name |
+| `INSTALL_COMMIT`, `INSTALL_ABORT` | None | None |
+
+The request gate admits it on a view installer with 1 to 26 data words and 1 to 4 caps, and
+`procmgr_labels::InstallRound::decode` reads the round. A name follows the rule of every named cap
+(`ipc::bootstrap::valid_name`, at most 64 bytes). A child's table holds at most
+`process_abi::GRANTED_MAX` (16) entries, each name distinct, and one root's installers hold at most
+`INSTALLS_OPEN_MAX` (4) installs open at once ([docs/limits.md](../../../docs/limits.md)).
+
+Only an installer of the root whose installer opened an install continues it; an install whose
+opener's root has ended is left to the next `OPEN`, which drops its caps. procmgr deletes cap[0]
+whatever the outcome. A round that succeeds moves its caps to the staged view; a refused round
+changes nothing, and procmgr deletes its caps. The child's destroy before its start deletes its
+staged caps and gives the opener's root back its open install.
+
+**Reply:** the label alone, `SUCCESS` or the code of the first check that refused the round.
+
+**Error codes**, in the order procmgr checks them:
+
+| Code | Name | Meaning |
+|---|---|---|
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: no view installer, or a data word or cap count out of bounds |
+| 7 | `INVALID_ARGUMENT` | The round's layout does not hold (an unknown round, flags past `VIEW_FLAGS`, a cap count other than the flags', a named round `unpack_named` refuses, a word or cap on `COMMIT` or `ABORT`), or cap[0] is no process, launcher or job-control handle on procmgr's endpoint |
+| 4 | `INVALID_BADGE` | The installer's root, or the child, names no live process, or one a destroy has begun on |
+| 5 | `ALREADY_STARTED` | The child has started |
+| 13 | `UNAUTHORIZED` | `CREATE_FROM_APP` did not make the child, or it is neither the installer's root nor below it in the process tree |
+| 31 | `COMMITTED` | The child's view is committed |
+| 13 | `UNAUTHORIZED` | An installer of another live root opened the child's install |
+| 7 | `INVALID_ARGUMENT` | An `OPEN` with an install open, another round with none, or a granted name the table or the round already holds |
+| 21 | `LIMIT` | An `OPEN` past `INSTALLS_OPEN_MAX` open installs of the root, or grants past `GRANTED_MAX` |
+| 2 | `OUT_OF_MEMORY` | procmgr's heap could not hold a new view |
+
+svctest's `procmgr_app_create` phase is refused a round on a started child `ALREADY_STARTED`, one
+after the commit `COMMITTED`, one for a child outside the installer's tree `UNAUTHORIZED`, a start
+before the commit `VIEW_PENDING`, and a table past `GRANTED_MAX` `LIMIT`; is refused
+`MINT_VIEW_INSTALLER` over a launcher without `LAUNCHER_RIGHT_DESTROY` and over a job-control handle
+`UNAUTHORIZED`; and runs a child that finds the `session-launcher` fixture's SEND in its granted
+table by name, calls it, and reads a file of its app's bundle through `bundle_cap`
+([services/svctest/README.md](../../svctest/README.md)).
 
 ### Label 32: `MAKE_PRIVATE`
 
@@ -2863,4 +2971,6 @@ beside its pages and regions
 [Restart Protocol](../../svcmgr/docs/restart-protocol.md),
 [`.svc` Service Definitions](../../svcmgr/docs/service-definitions.md),
 [Synthetic Root and Namespace Composition](../../vfsd/docs/namespace-composition.md)
+
+
 

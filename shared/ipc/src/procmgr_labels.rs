@@ -3748,17 +3748,17 @@ mod proofs
     }
 
     /// Every request of up to 3 data words is read as an `INSTALL_VIEW` round
-    /// exactly when its layout holds one, and each round read is written back
-    /// as it was read (`property::install_round_holds`). 3 words hold every
-    /// OPEN, COMMIT and ABORT, and a GRANTS round of names of up to 8 bytes,
-    /// whose longer names the fuzz target and the host tests reach. The longest
-    /// loop is the walk of the names' 16 bytes, so an unwind bound of 20
-    /// covers it and the walks of the 4 caps and the 8 length bytes.
+    /// exactly when its layout holds one (`property::install_round_read_holds`).
+    /// 3 words hold every OPEN, COMMIT and ABORT, and a GRANTS round of names
+    /// of up to 8 bytes, whose longer names, and the write back of each round
+    /// read, the fuzz target and the host tests reach. The longest loops are
+    /// the walks of the 8 length bytes and the 8 name bytes, which an unwind
+    /// bound of 10 covers, as for `bootstrap`'s named-round read.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(10)]
     fn every_install_round_is_decoded_exactly()
     {
-        property::install_round_holds(&property::any_message::<3>());
+        property::install_round_read_holds(&property::any_message::<3>());
     }
 
     /// Every reply of up to `EVENTS_MAX` + 2 data words is read as a

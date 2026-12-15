@@ -3850,15 +3850,68 @@ pub(crate) fn interrupt_request_holds(req: &IpcMessage)
 /// the same.
 #[expect(
     clippy::large_stack_frames,
-    reason = "the request's round with its named window (304 B), the window's copy into a \
-              `BootstrapRound` (568 B) and the rebuilt request (576 B); on a host test's, a fuzz \
-              target's or a proof's stack"
+    reason = "the rebuilt request (576 B) and the names and caps it is built from; on a host \
+              test's or a fuzz target's stack"
 )]
 pub(crate) fn install_round_holds(req: &IpcMessage)
 {
     use crate::procmgr_labels::{
+        INSTALL_ABORT, INSTALL_COMMIT, INSTALL_GRANTS_MAX, InstallRound, install_grants,
+        install_open, install_step,
+    };
+    let caps = req.caps();
+    let words = req.words();
+    let after = caps.get(1..).unwrap_or_default();
+    let (Some(read), Some(&child)) = (install_round_judged(req), caps.first())
+    else
+    {
+        return;
+    };
+    let again = match &read
+    {
+        InstallRound::Open { root, cwd, bundle } =>
+        {
+            let mut rest = after.iter().copied();
+            let mut take = |set: bool| if set { rest.next() } else { None };
+            let (root, cwd, bundle) = (take(*root), take(*cwd), take(*bundle));
+            Some(install_open(child, root, cwd, bundle))
+        }
+        InstallRound::Grants(window) =>
+        {
+            let mut names: [&[u8]; INSTALL_GRANTS_MAX] = [&[]; INSTALL_GRANTS_MAX];
+            let mut named_caps = [0u64; INSTALL_GRANTS_MAX];
+            for ((slot, cap_slot), (name, cap)) in names
+                .iter_mut()
+                .zip(named_caps.iter_mut())
+                .zip(window.entries())
+            {
+                *slot = name;
+                *cap_slot = cap;
+            }
+            let count = window.len();
+            names
+                .get(..count)
+                .zip(named_caps.get(..count))
+                .and_then(|(names, named_caps)| install_grants(child, names, named_caps))
+        }
+        InstallRound::Commit => Some(install_step(child, INSTALL_COMMIT)),
+        InstallRound::Abort => Some(install_step(child, INSTALL_ABORT)),
+    };
+    assert!(
+        again.is_some_and(|again| again.words() == words
+            && again.caps() == caps
+            && InstallRound::decode(&again).is_some()),
+        "an INSTALL_VIEW round was not read back as it was built"
+    );
+}
+
+/// The judgment of [`install_round_holds`] alone: `InstallRound::decode`
+/// takes `req` exactly when its layout holds a round. Returns what it read.
+fn install_round_judged(req: &IpcMessage) -> Option<crate::procmgr_labels::InstallRound>
+{
+    use crate::procmgr_labels::{
         INSTALL_ABORT, INSTALL_COMMIT, INSTALL_GRANTS, INSTALL_GRANTS_MAX, INSTALL_OPEN,
-        InstallRound, VIEW_FLAGS, install_grants, install_open, install_step,
+        InstallRound, VIEW_FLAGS,
     };
     let caps = req.caps();
     let words = req.words();
@@ -3903,47 +3956,15 @@ pub(crate) fn install_round_holds(req: &IpcMessage)
         expected,
         "an INSTALL_VIEW round was judged otherwise"
     );
-    let (Some(read), Some(&child)) = (decoded, caps.first())
-    else
-    {
-        return;
-    };
-    let again = match &read
-    {
-        InstallRound::Open { root, cwd, bundle } =>
-        {
-            let mut rest = after.iter().copied();
-            let mut take = |set: bool| if set { rest.next() } else { None };
-            let (root, cwd, bundle) = (take(*root), take(*cwd), take(*bundle));
-            Some(install_open(child, root, cwd, bundle))
-        }
-        InstallRound::Grants(window) =>
-        {
-            let mut names: [&[u8]; INSTALL_GRANTS_MAX] = [&[]; INSTALL_GRANTS_MAX];
-            let mut named_caps = [0u64; INSTALL_GRANTS_MAX];
-            for ((slot, cap_slot), (name, cap)) in names
-                .iter_mut()
-                .zip(named_caps.iter_mut())
-                .zip(window.entries())
-            {
-                *slot = name;
-                *cap_slot = cap;
-            }
-            let count = window.len();
-            names
-                .get(..count)
-                .zip(named_caps.get(..count))
-                .and_then(|(names, named_caps)| install_grants(child, names, named_caps))
-        }
-        InstallRound::Commit => Some(install_step(child, INSTALL_COMMIT)),
-        InstallRound::Abort => Some(install_step(child, INSTALL_ABORT)),
-    };
-    assert!(
-        again.is_some_and(|again| again.words() == words
-            && again.caps() == caps
-            && InstallRound::decode(&again).is_some()),
-        "an INSTALL_VIEW round was not read back as it was built"
-    );
+    decoded
+}
+
+/// [`install_round_holds`]'s judgment without the request built again, whose
+/// pack of a named round the bootstrap proofs and the host tests cover.
+#[cfg(kani)]
+pub(crate) fn install_round_read_holds(req: &IpcMessage)
+{
+    let _ = install_round_judged(req);
 }
 
 /// [`ExitAsRequest::decode`] takes a request exactly when it carries

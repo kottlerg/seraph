@@ -227,8 +227,10 @@ service executes as built, since procmgr verified it.
   (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`), the drivers a session
   reaches on endpoints of its own in vfsd (`MAX_SESSION_DRIVERS` in
   `services/vfsd/session/src/drivers.rs`), the per-session endpoints a filesystem driver serves
-  (`MAX_SESSION_ENDPOINTS` in `services/fs/session/src/endpoints.rs`), and the observers procmgr
-  binds of one process (`OBSERVERS_MAX` in `services/procmgr/process-table/src/observers.rs`). (4) A
+  (`MAX_SESSION_ENDPOINTS` in `services/fs/session/src/endpoints.rs`), the observers procmgr
+  binds of one process (`OBSERVERS_MAX` in `services/procmgr/process-table/src/observers.rs`), and
+  the interrupt codes procmgr queues for one process, held in its entry with the oldest dropped and
+  counted (`QUEUE_MAX` in `services/procmgr/process-table/src/events.rs`). (4) A
   reply from a less-trusted server decodes under rule 1: no reply decode meets it whole yet; the
   nearest is a lookup reply's consumed count and kind (`PathWalk::advance` in
   `shared/namespace-protocol/src/client.rs`), which `walk` in `shared/ns-client/src/lib.rs` runs for
@@ -266,8 +268,10 @@ service executes as built, since procmgr verified it.
   request and reply (`procmgr_labels::ReadVerifiedRequest::decode`, `ReadVerifiedReply::decode`),
   its `READ_APP_FILE` request (`ReadAppFileRequest::decode`), its `CREATE_FROM_APP` request's app
   block (`AppTarget::decode`), a creator's decode of its `QUERY_IDENTITY` answer
-  (`IdentityAnswer::decode`), its `NARROW` request (`NarrowRequest::decode`), an observer's decode
-  of its events (`ObserverEvent::decode`), logd's sink control and flush requests and a client's
+  (`IdentityAnswer::decode`), its `NARROW` request (`NarrowRequest::decode`), its `INTERRUPT`
+  and `EXIT_AS` requests (`InterruptRequest::decode`, `ExitAsRequest::decode`), a process's decode
+  of its `TAKE_EVENTS` reply (`TakenEvents::decode`), an observer's decode of its events
+  (`ObserverEvent::decode`), logd's sink control and flush requests and a client's
   decode of their replies, memmgr's grant reply and label classes, a stream label, vfsd's boot
   device record, a stop source's candidates, procmgr's process and child list entries, a PCI
   function word, a `MINT_CLASS_SEND` request's class name, an input event word, the reason a

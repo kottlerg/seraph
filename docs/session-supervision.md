@@ -56,7 +56,6 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 | The session's log endpoint and the per-tree log source (§ Per-session endpoints) | #2159 |
 | The session-creator capability, the tree attributes, job ids and sessiond's jobs (§ Sessions, § sessiond, § procmgr Mechanism, § Stop Sources) | #2133 |
 | Every leader an app (§ Sessions) | #2151 |
-| Job control: `INTERRUPT`, the per-process event queue and `EXIT_AS` (§ Sessions) | #2132 |
 | The hangup on an interface's death, its grace and detach (§ Session end) | #1235 (v0.3.0) |
 | Accounts as owners (§ Profiles and Interfaces) | #2170 (v0.5.0) |
 | Desktop sessions (§ Profiles and Interfaces) | #1239 (v0.6.0) |
@@ -124,9 +123,8 @@ none of which names the session.
 The coordination of a session's members (a foreground job, stopping and continuing a job,
 interrupting it) is procmgr's job control: verbs on the handles procmgr issues for a process or a
 job, held by whoever started it, with no POSIX name below the language runtimes ([Process
-Lifecycle](process-lifecycle.md) § Jobs and Job Control). The stop, the continue and the
-observation of a process are built; its interrupt (#2132) and the verbs on a job (#2133) are design
-intent. A member
+Lifecycle](process-lifecycle.md) § Jobs and Job Control). The stop, the continue, the interrupt and
+the observation of a process are built; the verbs on a job (#2133) are design intent. A member
 cannot leave its job, and a handle reaches only the processes it names.
 
 ---
@@ -342,8 +340,8 @@ terminal does.
   it to open sessions again (`RESUME_SESSIONS`). It posts the terminate code to every session and
   waits for their ends, at most the profile's `hangup_grace` clamped to image policy's
   `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS`, and then destroys each leader still
-  running. The terminate code and the wait are design intent (#2135), since procmgr has no
-  `INTERRUPT` yet (#2132): today sessiond destroys every leader at once.
+  running. The terminate code and the wait are design intent (#2135): today sessiond destroys every
+  leader at once.
 - **sessiond's death.** procmgr destroys every session with it, servers and clients alike. The
   teardown of sessiond's CSpace revokes nothing ([Capability Model](capability-model.md)
   § Revocation), so the restarted sessiond's first request over each session-minter capability

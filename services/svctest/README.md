@@ -1104,6 +1104,11 @@ name and one naming an entry its seal does not mark `interpreter`, are refused
 `INTERPRETER_REFUSED` at the create, which reads the interpreter, and read back by
 `READ_APP_FILE`, which does not. A build identity without the fixture chain's keys packs none of
 the apps that chain signs, and the phases log each one skipped by name.
+`procmgr_interrupt` (`INTERRUPT`, `TAKE_EVENTS` and `EXIT_AS`) creates the identity app with the
+`spin` and `job` operations of the same mode, through `procmgr_app_create`'s launcher and
+job-control handles, and checks each default on a process with no handler, a handler's upcall and
+its queued events, an interrupt across a stop, the queue's overrun, a stated end, and the gate's
+refusals.
 The sysroot placement of all of these is listed in [docs/testing.md § Sysroot
 layout](../../docs/testing.md#sysroot-layout).
 

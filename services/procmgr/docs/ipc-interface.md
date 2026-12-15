@@ -77,7 +77,7 @@ right of a launcher reaches the child's namespace, its memory or its debugging
 | `LAUNCHER_RIGHT_DESTROY_CHILD` | 6 | `DESTROY_CHILD` (§ Label 28): one data word, no cap |
 | `LAUNCHER_RIGHT_STOP` | 7 | `STOP` (§ Label 41): no data word, no cap |
 | `LAUNCHER_RIGHT_CONTINUE` | 8 | `CONTINUE` (§ Label 42): no data word, no cap |
-| `LAUNCHER_RIGHT_INTERRUPT` | 9 | None yet: interrupting the child (design intent, [#2132](https://github.com/kottlerg/seraph/issues/2132)) |
+| `LAUNCHER_RIGHT_INTERRUPT` | 9 | `INTERRUPT` (§ Label 43): two data words, no cap |
 | `LAUNCHER_RIGHT_NARROW` | 10 | `NARROW` (§ Label 45): two data words, no cap |
 
 A **job-control handle**, which `NARROW` makes from a launcher handle (§ Label 45), is badged with a
@@ -93,26 +93,28 @@ of each right it carries and refuses any other request with `ipc::gate::REQUEST_
 |---|---|---|
 | `JOB_RIGHT_STOP` | 0 | `STOP` (§ Label 41): no data word, no cap |
 | `JOB_RIGHT_CONTINUE` | 1 | `CONTINUE` (§ Label 42): no data word, no cap |
-| `JOB_RIGHT_INTERRUPT` | 2 | None yet: interrupting the child ([#2132](https://github.com/kottlerg/seraph/issues/2132)) |
+| `JOB_RIGHT_INTERRUPT` | 2 | `INTERRUPT` (§ Label 43): two data words, no cap |
 | `JOB_RIGHT_OBSERVE` | 3 | `OBSERVE` (§ Label 44): one data word, one cap |
 
-A process handle is served `STOP`, `CONTINUE` and `OBSERVE` too, with the same data words and
-caps, and a badge of any other kind none of them. They add no authority class to the process
-handle: its holder can already destroy the process, which ends what a stop only pauses.
-So svcmgr, which holds its services' process handles, could stop one; it does not, and its liveness
-reads (`QUERY_PROCESS`) see a stopped service as live, while its calls into one wait out their
-bounds. `STOP_SELF` (§ Label 46) is served on the sender's own procmgr cap (kind 0) alone.
+A process handle is served `STOP`, `CONTINUE`, `INTERRUPT` and `OBSERVE` too, with the same
+data words and caps, and a badge of any other kind none of them. They add no authority class to the
+process handle: its holder can already destroy the process, which ends what a stop only pauses and
+what an interrupt only asks for. So svcmgr, which holds its services' process handles, could stop
+one; it does not, and its liveness reads (`QUERY_PROCESS`) see a stopped service as live, while its
+calls into one wait out their bounds. `STOP_SELF`, `TAKE_EVENTS` and `EXIT_AS` (§ Label 46,
+§ Label 47, § Label 48) are served on the sender's own procmgr cap (kind 0) alone.
 
 Labels 14–18 are specified in § `REGISTER_DEATH_EQ`, § `REGISTER_INIT_TEARDOWN`, §
 `INIT_TEARDOWN_DONE`, § `QUERY_INIT_REAP`, and § `QUERY_LIVE_PROCESSES` below, labels 19–24 and 26
 in § Crash Endpoint and Debug Authority, label 25 in § Label 25: `BIND_DEATH_OBSERVER`, labels 27–29
 in § Process Tree, label 30 in § Label 30: `MAKE_RESIDENT`, label 31 in § Label 31: `READ_VERIFIED`,
 label 38 in § Label 38: `READ_APP_FILE`, label 39 in § Label 39: `CREATE_FROM_APP`, label 40 in §
-Label 40: `QUERY_IDENTITY`, labels 41, 42, 44 and 46 in § Label 41: `STOP`, § Label 42: `CONTINUE`,
-§ Label 44: `OBSERVE` and § Label 46: `STOP_SELF`, label 45 in § Label 45: `NARROW`, label 32 in §
+Label 40: `QUERY_IDENTITY`, labels 41–44 and 46–48 in § Label 41: `STOP`, § Label 42: `CONTINUE`,
+§ Label 43: `INTERRUPT`, § Label 44: `OBSERVE`, § Label 46: `STOP_SELF`, § Label 47: `TAKE_EVENTS`
+and § Label 48: `EXIT_AS`, label 45 in § Label 45: `NARROW`, label 32 in §
 Label 32: `MAKE_PRIVATE`, label 33 in § Label 33: `SNAPSHOT`, label 34 in § Label 34: `QUIESCE`,
-label 35 in § Label 35: `CHECKPOINT`, and label 36 in § Label 36: `QUERY_RESIDENCY`. Labels 4–7, 10,
-43, 47 and 48 are unassigned; procmgr replies `UNKNOWN_OPCODE` (`0xFFFF`) to them and to any other
+label 35 in § Label 35: `CHECKPOINT`, and label 36 in § Label 36: `QUERY_RESIDENCY`. Labels 4–7 and
+10 are unassigned; procmgr replies `UNKNOWN_OPCODE` (`0xFFFF`) to them and to any other
 unknown opcode, and deletes the caps such a request carried (see § Capability Transfer); on a
 launcher handle its request gate refuses them first, as above.
 
@@ -2198,6 +2200,60 @@ continue is answered `SUCCESS` and posted.
 | 4 | `INVALID_BADGE` | The handle names no live process, one a destroy has marked, or one that ended during the continue |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
 
+### Label 43: `INTERRUPT`
+
+Interrupt the process a handle names: procmgr queues an opaque code on the process's event queue
+(§ Label 47) and posts it to the process's main thread as an upcall the kernel delivers at any
+instruction (`SYS_THREAD_POST_UPCALL` with `UPCALL_ANY_INSTRUCTION`), so a handler the process
+bound to its upcall class takes it, a compute-bound thread included
+([docs/fault-handling.md](../../../docs/fault-handling.md) § Asynchronous Upcalls). When the thread
+cannot take it, procmgr applies the default the request names.
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::INTERRUPT` (43) |
+| caller's cap | A launcher handle carrying `LAUNCHER_RIGHT_INTERRUPT`, a job-control handle carrying `JOB_RIGHT_INTERRUPT`, or a process handle |
+| `data[0]` | The code, below 2^32 |
+| `data[1]` | The default (`procmgr_labels::InterruptDefault`): 0 none, 1 stop, 2 destroy |
+| caps | None |
+
+The request gate admits it on those handles with two data words and no cap, and
+`procmgr_labels::InterruptRequest::decode` reads them. Under the table lock procmgr queues the code
+and posts the upcall, so the thread cap it names stays procmgr's while the post is made. The kernel
+answers a post to a thread with no upcall class bound, not yet started or exited `InvalidState`,
+and procmgr then applies the default after the lock: none does nothing more; stop stops the process
+as `STOP` does (§ Label 41), the stop's cause the interrupt; destroy destroys it as
+`DESTROY_PROCESS` does (§ Label 8), its end the interrupt's. A post the kernel answers `QueueFull`,
+an upcall already pending, leaves the code queued for the handler to take. The upcall of a stopped
+process is posted as any other: the kernel delivers it at a return to user mode, which no thread of
+a held space makes, so the handler takes it after the `CONTINUE` and the stop's hold is not
+bypassed ([docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Stop and Capture Holds).
+A call the thread has in flight is not cancelled by it: the upcall is delivered once the call
+returns.
+
+**Reply (success):** `SUCCESS`, `data[0]` `INTERRUPT_POSTED` (0) when the upcall was posted or
+one was pending, or `INTERRUPT_DEFAULT_APPLIED` (1) when the default was applied. A stop the stop
+default made is posted to the process's observers (§ Label 44) as a stop with
+`OBSERVE_CAUSE_INTERRUPTED` and the code, before the reply; a stop default of a stopped process
+leaves it as it is and posts nothing. The end the destroy default made is posted as an end with
+`OBSERVE_CAUSE_INTERRUPTED` and the code, its exit reason `EXIT_KILLED`, and the reply follows the
+teardowns it waited for, as a `DESTROY_PROCESS` reply does.
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 2 | `OUT_OF_MEMORY` | The stop default: as for `STOP` |
+| 4 | `INVALID_BADGE` | The handle names no live process, or one a destroy has marked |
+| 7 | `INVALID_ARGUMENT` | `data[0]` is 2^32 or more, or `data[1]` names no default |
+| 20 | `SPACE_HELD` | The stop default: as for `STOP` |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
+
+svctest's `procmgr_interrupt` phase interrupts a compute-bound app with no handler under each
+default, and an app whose handler is bound while it is stopped in a call to svctest, requiring the
+upcall only after the `CONTINUE`; its `procmgr_job_control` phase interrupts an unstarted child on
+its process handle, whose destroy default ends it.
+
 ### Label 44: `OBSERVE`
 
 Bind an observer of the process a handle names: an event queue procmgr posts the process's stops,
@@ -2218,14 +2274,16 @@ in the tag word, and drops a post a full queue refuses, as the kernel drops a de
 
 | Bits | Field | Values |
 |---|---|---|
-| 0..32 | code | An end's exit reason, truncated to 32 bits; 0 for a stop or a continue |
+| 0..32 | code | An end's exit reason, truncated to 32 bits; the interrupt's code for `OBSERVE_CAUSE_INTERRUPTED`; the stated code of a stated end; 0 for any other stop and a continue |
 | 32..40 | event | `OBSERVE_EVENT_END` (1), `OBSERVE_EVENT_STOP` (2), `OBSERVE_EVENT_CONTINUE` (3) |
-| 40..48 | cause | `OBSERVE_CAUSE_EXITED` (1) and `OBSERVE_CAUSE_DESTROYED` (2) of an end, `OBSERVE_CAUSE_REQUESTED` (4) of a stop or a continue, `OBSERVE_CAUSE_SELF` (5) of a `STOP_SELF` |
-| 48..64 | | Zero |
+| 40..48 | cause | `OBSERVE_CAUSE_EXITED` (1) and `OBSERVE_CAUSE_DESTROYED` (2) of an end, `OBSERVE_CAUSE_INTERRUPTED` (3) of an end or a stop an `INTERRUPT`'s default made, `OBSERVE_CAUSE_REQUESTED` (4) of a stop or a continue, `OBSERVE_CAUSE_SELF` (5) of a `STOP_SELF` |
+| 48 | stated | `OBSERVE_STATED`: an end the process stated by `EXIT_AS` (§ Label 48), with the cause and code it stated |
+| 49..64 | | Zero |
 
 An end the process came to itself, by an exit or a fault, whether procmgr reaps it or a destroy
 finds it ended, is posted `OBSERVE_CAUSE_EXITED` with its exit reason; a destroy of a running or
-stopped process `OBSERVE_CAUSE_DESTROYED` with `EXIT_KILLED` (`0x2000`). Each observer is posted
+stopped process `OBSERVE_CAUSE_DESTROYED` with `EXIT_KILLED` (`0x2000`), and one an `INTERRUPT`'s
+destroy default made `OBSERVE_CAUSE_INTERRUPTED` with the interrupt's code. Each observer is posted
 the events in the order of the process's transitions, the end last: procmgr takes the observers out
 with the process's entry, posts the end, and deletes their queue caps.
 
@@ -2266,6 +2324,63 @@ after a `CONTINUE` on a handle of it. The stop is posted to the sender's observe
 **Reply (success):** `SUCCESS`, received once the sender is continued.
 
 **Error codes:** `INVALID_BADGE`, `SPACE_HELD` and `OUT_OF_MEMORY` as for `STOP`, and
+`ipc::gate::REQUEST_REFUSED` from the request gate.
+
+### Label 47: `TAKE_EVENTS`
+
+Take the sender's queued events: the codes `INTERRUPT` (§ Label 43) queued on its process's event
+queue since the last take, which a handler reads after its upcall, since an upcall a pending one
+refused carries no code of its own.
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::TAKE_EVENTS` (47) |
+| caller's cap | The sender's own procmgr cap (kind 0) |
+| data | None |
+| caps | None |
+
+The request gate admits it on a badge of kind 0 with no data word and no cap. The queue
+(`process_table::events`) holds at most `procmgr_labels::EVENTS_MAX` (16) codes in the process's
+entry; an `INTERRUPT` past that drops the oldest code and counts the drop, the count saturating.
+The queue is part of the entry, so it takes no allocation of its own and no request is refused for
+its sake (§ Label 1, the per-process state).
+
+**Reply (success):** `SUCCESS`, `data[0]` the count of codes dropped since the last take, then the
+queued codes, oldest first, one per data word (`procmgr_labels::TakenEvents`); the queue and the
+count are empty after it.
+
+**Error codes:** `INVALID_BADGE` when the badge names no live process, or one a destroy has
+marked; `ipc::gate::REQUEST_REFUSED` from the request gate.
+
+### Label 48: `EXIT_AS`
+
+End the sender as the cause and code it states. A runtime that stands in for another process (an
+interpreter, a compatibility layer) ends as that process would have, so that observers see the end
+it stands for rather than an exit of the runtime.
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::EXIT_AS` (48) |
+| caller's cap | The sender's own procmgr cap (kind 0) |
+| `data[0]` | The cause: `OBSERVE_CAUSE_EXITED` (1), `OBSERVE_CAUSE_DESTROYED` (2) or `OBSERVE_CAUSE_INTERRUPTED` (3) |
+| `data[1]` | The code, below 2^32 |
+| caps | None |
+
+The request gate admits it on a badge of kind 0 with two data words and no cap, and
+`procmgr_labels::ExitAsRequest::decode` reads them. procmgr ends the sender as its exit ends it
+([docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Process Death): its children take
+its parent, or are destroyed when it was created contained, and its exit is recorded for
+`QUERY_PROCESS`. A sender whose end came first, by an exit or a fault procmgr has not reaped yet,
+keeps that end. Its observers (§ Label 44) are posted an end with the stated cause and code, marked
+`OBSERVE_STATED`. Its death relay, its end queue, logd and `QUERY_PROCESS` carry the exit reason
+`ExitAsRequest::exit_reason` gives: the code when the cause is `OBSERVE_CAUSE_EXITED` and the
+code is a voluntary exit's (below `EXIT_FAULT_BASE`), `EXIT_KILLED` otherwise, so no process states
+a fault there.
+
+**Reply:** none reaches the sender, which has ended by then.
+
+**Error codes:** `INVALID_ARGUMENT` for an unknown cause or a code of 2^32 or more;
+`INVALID_BADGE` when the badge names no live process, or one a destroy has marked;
 `ipc::gate::REQUEST_REFUSED` from the request gate.
 
 ### Label 32: `MAKE_PRIVATE`

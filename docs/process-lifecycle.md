@@ -523,14 +523,15 @@ signed is created only as an agent of its creator's identity, through `CREATE_UN
 ## Jobs and Job Control
 
 Implementation status: the launcher handle, the job-control handle, `NARROW`, the observation of a
-process, the stop and `STOP_SELF` are implemented, a launcher being served `START`, `DESTROY`,
-`QUERY` (with the identity), `CONFIGURE_PIPE`, `OBSERVE`, `LIST_CHILDREN`, `DESTROY_CHILD`, `STOP`,
-`CONTINUE` and `NARROW`, and a job-control handle `STOP`, `CONTINUE` and `OBSERVE`
+process, the stop, the interrupt and a process's own SEND are implemented, each verb acting on one
+process, a launcher being served `START`, `DESTROY`, `QUERY` (with the identity), `CONFIGURE_PIPE`,
+`OBSERVE`, `LIST_CHILDREN`, `DESTROY_CHILD`, `STOP`, `CONTINUE`, `INTERRUPT` and `NARROW`, and a
+job-control handle `STOP`, `CONTINUE`, `INTERRUPT` and `OBSERVE`
 ([procmgr IPC interface](../services/procmgr/docs/ipc-interface.md) § Messages, § Label 41: `STOP`,
-§ Label 42: `CONTINUE`, § Label 44: `OBSERVE`, § Label 45: `NARROW`, § Label 46: `STOP_SELF`).
-Design intent, not yet implemented: `INTERRUPT`, the per-process event queue, `TAKE_EVENTS` and
-`EXIT_AS` by [#2132](https://github.com/kottlerg/seraph/issues/2132), and job ids and the verbs on a
-job by [#2133](https://github.com/kottlerg/seraph/issues/2133).
+§ Label 42: `CONTINUE`, § Label 43: `INTERRUPT`, § Label 44: `OBSERVE`, § Label 45: `NARROW`,
+§ Label 46: `STOP_SELF`, § Label 47: `TAKE_EVENTS`, § Label 48: `EXIT_AS`). Design intent, not yet
+implemented: job ids, the jobs below a root and the verbs on a job, by
+[#2133](https://github.com/kottlerg/seraph/issues/2133).
 
 A job is the set of processes started together for one task, kept whole by procmgr so that it can be
 stopped, continued, interrupted and observed as one, with no process group, signal or foreground
@@ -558,13 +559,16 @@ process as a concept below the language runtimes
   mark, to the marker alone; no other request mints one. sessiond uses it for its stop candidates
   ([session-supervision.md](session-supervision.md) § Stop Sources).
 - **Observation.** `OBSERVE` binds an observer, an event queue, to which procmgr posts every end of
-  what the handle names (an exit or a fault, a destroy) with its cause and exit code, and each stop
-  and continue with its cause; a process takes a bounded number of observers.
+  what the handle names (an exit or a fault, a destroy, an interrupt's destroy, an end the process
+  stated) with its cause and code, and each stop and continue with its cause; a process takes a
+  bounded number of observers.
 - **Interrupt.** `INTERRUPT(code, default)` delivers an opaque code to the process's main thread as
   an upcall at any instruction. When the process has bound no upcall class, procmgr applies the
   caller's default: destroy, stop, or none. Each process has a bounded queue of such events, which
   drops the oldest and counts the drops. procmgr knows no signal name; a runtime maps its standard's
-  names onto codes.
+  names onto codes. The upcall of a stopped process is posted as any other and delivered once the
+  process is continued, since no thread of a held space returns to user mode: an interrupt never
+  runs a stopped process's handler, and changes no hold (§ Stop and Capture Holds).
 - **Stop as an address-space hold.** `STOP` is procmgr's hold of the process's address space and
   `CONTINUE` its release (`SYS_ASPACE_HOLD`, `SYS_ASPACE_RELEASE`): no thread executes a user
   instruction while the space is held, and no park is cancelled, so a call in flight completes and
@@ -573,7 +577,9 @@ process as a concept below the language runtimes
   share the kernel's one hold of the space as § Stop and Capture Holds describes.
 - **A process's own SEND.** A process may stop itself (`STOP_SELF`), take the events queued for it
   (`TAKE_EVENTS`), and end with a stated end cause (`EXIT_AS`), which a runtime uses to end as
-  another process it stood in for ended.
+  another process it stood in for ended. procmgr ends it as its exit does (§ Process Death), its
+  observers posted the stated cause and code, marked stated; where only an exit reason is read, a
+  stated fault or kill reads as `EXIT_KILLED`.
 - **Holders.** sessiond holds each leader's launcher handle and the leader's job-root capability; a
   leader holds the handles of the jobs
   it starts, and passes a job-control handle to whatever presents the job to a person (the PTY
@@ -622,6 +628,10 @@ state:
 | continue | no `stop` | none | unchanged | `SUCCESS`, no event |
 | continue | `stop`, `capture` | none | no `stop` | `SUCCESS`, continue event |
 | continue | `stop`, no `capture` | release | no `stop`, not `held` | `SUCCESS`, continue event |
+
+An `INTERRUPT` takes no transition of its own: its upcall is posted in any state and delivered
+after the release, and its stop default is the stop event above, its cause the interrupt, applied
+only when the process's main thread cannot take the upcall.
 
 The transitions of one process are made one at a time: while one is between its plan and its
 commit, the next waits for that commit, and no lock is held across the kernel call. A capture is a

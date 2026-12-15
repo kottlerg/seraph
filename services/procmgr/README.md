@@ -41,8 +41,9 @@ procmgr/
 │                                 request's checks, the seal cache and
 │                                 the client waits, the app identity a
 │                                 child records, a space's stop and
-│                                 capture holds, and a process's
-│                                 observers
+│                                 capture holds, a process's
+│                                 observers, its event queue and
+│                                 the end its observers are posted
 ├── src/
 │   ├── main.rs                 # main() (std runtime), request workers, reaper
 │   ├── crash.rs                # Crash endpoint, its decliner, the handover
@@ -57,8 +58,10 @@ procmgr/
 │   │                           #   executable read through its seal, the interpreter
 │   ├── snapshot.rs             # SNAPSHOT: the held capture, the image it names, the
 │   │                           #   account's grants, the seal
-│   ├── job_control.rs          # STOP, CONTINUE, STOP_SELF and OBSERVE: the stop's hold
-│   │                           #   of a space beside a capture's, observer events
+│   ├── job_control.rs          # STOP, CONTINUE, STOP_SELF, OBSERVE, INTERRUPT,
+│   │                           #   TAKE_EVENTS and EXIT_AS: the stop's hold of a space
+│   │                           #   beside a capture's, observer events, the interrupt's
+│   │                           #   upcall and default
 │   ├── trust_store.rs          # The trust store the bootloader hands forward
 │   ├── loader.rs               # ELF load pipeline
 │   ├── process.rs              # Per-process state, kernel-object allocation
@@ -349,9 +352,11 @@ The full procmgr IPC specification is in
   configuration or driver file, read-only, in frames on the sender's account; procmgr verifies the
   copy in the role the request names under `name`; the reply also carries the body's SHA-512.
 - `START_PROCESS(process_handle)` — start a previously created process
-- `STOP`, `CONTINUE` and `OBSERVE` on a process, launcher or job-control handle, and `STOP_SELF`
-  on the sender's own cap — stop and continue a process through the one kernel hold of its address
-  space it shares with a capture, and bind an event queue procmgr posts each end, stop and continue
+- `STOP`, `CONTINUE`, `INTERRUPT` and `OBSERVE` on a process, launcher or job-control
+  handle, and `STOP_SELF`, `TAKE_EVENTS` and `EXIT_AS` on the sender's own cap — stop and continue
+  a process through the one kernel hold of its address space it shares with a capture, interrupt it
+  with a code its handler takes as an upcall and from its event queue, or with a default when it has
+  no handler, end it as it states, and bind an event queue procmgr posts each end, stop and continue
   to (§ Concurrency; [docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Jobs and Job
   Control)
 - `CONFIGURE_NAMESPACE(process_handle)` — install root and (optional)

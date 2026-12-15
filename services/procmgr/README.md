@@ -44,8 +44,12 @@ procmgr/
 │                                 capture holds, a process's
 │                                 observers, its event queue and
 │                                 the end its observers are posted,
-│                                 and the views view installers
-│                                 stage with their rounds' checks
+│                                 the views view installers
+│                                 stage with their rounds' checks,
+│                                 and the jobs: job ids and records,
+│                                 the tree configuration's rounds,
+│                                 the listing keys and the verbs'
+│                                 serialisation
 ├── src/
 │   ├── main.rs                 # main() (std runtime), request workers, reaper
 │   ├── crash.rs                # Crash endpoint, its decliner, the handover
@@ -66,6 +70,8 @@ procmgr/
 │   │                           #   upcall and default
 │   ├── view_install.rs         # MINT_VIEW_INSTALLER and INSTALL_VIEW: the handles
 │   │                           #   they carry, the caps a round moves
+│   ├── job_tree.rs             # CONFIGURE_TREE, LIST_JOBS and DESTROY_JOB: the job
+│   │                           #   root's mint, a job's pages
 │   ├── trust_store.rs          # The trust store the bootloader hands forward
 │   ├── loader.rs               # ELF load pipeline
 │   ├── process.rs              # Per-process state, kernel-object allocation
@@ -164,6 +170,16 @@ procmgr/
   `DESTROY_CHILD`); and keep the end queue a process registers on itself
   (`REGISTER_END_QUEUE`). See [docs/ipc-interface.md](docs/ipc-interface.md)
   § Process Tree.
+- **Jobs** — keep a job id on every process, a fresh one for each create
+  from a job root, which a session creator's holder marks with
+  `CONFIGURE_TREE` before the root starts; act on a whole job through a
+  handle that names it (`STOP`, `CONTINUE`, `INTERRUPT`, `OBSERVE`,
+  `DESTROY_PROCESS`), and post its end to its observers; and serve the
+  job root the mark returns (`LIST_JOBS`, `DESTROY_JOB`). See
+  [docs/ipc-interface.md](docs/ipc-interface.md) § Label 51, § Job root,
+  § Jobs, § Label 52 and § Label 53, and
+  [docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Jobs and Job
+  Control.
 - **Process registry** — maintain a table of running processes; answer
   queries from svcmgr and other services.
 - **Per-child log cap seeding** — derive a badged SEND cap on the
@@ -588,8 +604,9 @@ is retried on the next request, and the worker that finds a run of failures unre
 once. While the headroom is short of the mark and its top-up was refused, procmgr refuses with
 `OUT_OF_MEMORY` the requests whose capabilities it keeps in a number that grows with requests:
 `CREATE_PROCESS`, `CREATE_FROM_FILE` and `CREATE_FROM_APP`, each child's caps, `OBSERVE`, an
-event queue for each of up to `OBSERVERS_MAX` observers of every process, and `INSTALL_VIEW`, the
-caps of the view it stages for each process an app's entry made, before they are served
+event queue for each of up to `OBSERVERS_MAX` observers of every process and every job, and
+`INSTALL_VIEW`, the caps of the view it stages for each process an app's entry made, before they
+are served
 (`process_table::headroom_refusal`), and `REGISTER_THREAD`, a cap for each thread, at its
 reservation, after the label's own checks, so a debugger's binding on the refused thread is taken
 back as for any refusal there (`ThreadRegistry::reserve_within`). Every other request keeps no

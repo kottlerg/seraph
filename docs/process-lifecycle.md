@@ -525,16 +525,15 @@ signed is created only as an agent of its creator's identity, through `CREATE_UN
 
 ## Jobs and Job Control
 
-Implementation status: the launcher handle, the job-control handle, `NARROW`, the observation of a
-process, the stop, the interrupt and a process's own SEND are implemented, each verb acting on one
-process, a launcher being served `START`, `DESTROY`, `QUERY` (with the identity), `CONFIGURE_PIPE`,
-`OBSERVE`, `LIST_CHILDREN`, `DESTROY_CHILD`, `STOP`, `CONTINUE`, `INTERRUPT` and `NARROW`, and a
-job-control handle `STOP`, `CONTINUE`, `INTERRUPT` and `OBSERVE`
-([procmgr IPC interface](../services/procmgr/docs/ipc-interface.md) § Messages, § Label 41: `STOP`,
-§ Label 42: `CONTINUE`, § Label 43: `INTERRUPT`, § Label 44: `OBSERVE`, § Label 45: `NARROW`,
-§ Label 46: `STOP_SELF`, § Label 47: `TAKE_EVENTS`, § Label 48: `EXIT_AS`). Design intent, not yet
-implemented: job ids, the jobs below a root and the verbs on a job, by
-[#2133](https://github.com/kottlerg/seraph/issues/2133).
+Implementation status: implemented. The launcher handle, the job-control handle, `NARROW`, the
+observation, the stop, the interrupt and a process's own SEND are built, a launcher being served
+`START`, `DESTROY`, `QUERY` (with the identity), `CONFIGURE_PIPE`, `OBSERVE`, `LIST_CHILDREN`,
+`DESTROY_CHILD`, `STOP`, `CONTINUE`, `INTERRUPT` and `NARROW`, and a job-control handle `STOP`,
+`CONTINUE`, `INTERRUPT` and `OBSERVE`; and so are job ids, the verbs on a job and the job-root
+capability ([procmgr IPC interface](../services/procmgr/docs/ipc-interface.md) § Messages,
+§ Label 41: `STOP`, § Label 42: `CONTINUE`, § Label 43: `INTERRUPT`, § Label 44: `OBSERVE`,
+§ Label 45: `NARROW`, § Label 46: `STOP_SELF`, § Label 47: `TAKE_EVENTS`, § Label 48: `EXIT_AS`,
+§ Jobs, § Job root, § Label 52: `LIST_JOBS`, § Label 53: `DESTROY_JOB`).
 
 A job is the set of processes started together for one task, kept whole by procmgr so that it can be
 stopped, continued, interrupted and observed as one, with no process group, signal or foreground
@@ -667,11 +666,11 @@ and the stop's cause stays the first one's. Either way the sender returns after 
 Implementation status: the session-creator capability is implemented, served the create labels, its
 hidden-entry right and its view-installer right, and so is the view installer it mints ([procmgr IPC
 interface](../services/procmgr/docs/ipc-interface.md) § Session creator, § Label 49:
-`MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`). Design intent, not yet implemented:
-`CONFIGURE_TREE` and the job-root mark, by [#2133](https://github.com/kottlerg/seraph/issues/2133);
-the anchor set by [#2147](https://github.com/kottlerg/seraph/issues/2147), the session mark by
-[#2154](https://github.com/kottlerg/seraph/issues/2154), the private-image attribute by
-[#2135](https://github.com/kottlerg/seraph/issues/2135), the unsealed flag by
+`MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`), and so are `CONFIGURE_TREE`'s rounds and commit
+with the job-root mark, its one attribute so far (§ Label 51: `CONFIGURE_TREE`). Design intent, not
+yet implemented: the anchor set by [#2147](https://github.com/kottlerg/seraph/issues/2147), the
+session mark by [#2154](https://github.com/kottlerg/seraph/issues/2154), the private-image attribute
+by [#2135](https://github.com/kottlerg/seraph/issues/2135), the unsealed flag by
 [#2158](https://github.com/kottlerg/seraph/issues/2158), the log source by
 [#2159](https://github.com/kottlerg/seraph/issues/2159) and the origin token by
 [#2161](https://github.com/kottlerg/seraph/issues/2161).

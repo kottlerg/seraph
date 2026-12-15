@@ -925,8 +925,9 @@ mod tests
         }
     }
 
-    /// The size services/procmgr/docs/ipc-interface.md § Label 51 states for
-    /// procmgr's record of a job: a change here changes that figure.
+    /// The size services/procmgr/docs/ipc-interface.md § Jobs and
+    /// services/memmgr/docs/memory-pool.md (Server-side charges) state for
+    /// procmgr's record of a job: a change here changes those figures.
     #[test]
     fn the_job_record_has_the_documented_size()
     {

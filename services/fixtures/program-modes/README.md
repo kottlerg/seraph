@@ -13,7 +13,7 @@ first argument.
 
 | Mode | Argv | svctest phase |
 |---|---|---|
-| [`app`](#app) | `program-modes app <operation> ...` | `procmgr_app_create`, `procmgr_image_sharing`, `procmgr_interrupt` |
+| [`app`](#app) | `program-modes app <operation> ...` | `procmgr_app_create`, `procmgr_image_sharing`, `procmgr_interrupt`, `procmgr_jobs` |
 | [`capexhaust`](#capexhaust) | `program-modes capexhaust` | `recv_wedge`, `console_whole_lines` |
 | [`deadline`](#deadline) | `program-modes deadline`; `program-modes deadline idle` for its idle child | `deadline` |
 | [`demandpaged`](#demandpaged) | `program-modes demandpaged [oor\|ptdrain\|teardown\|seqfill up\|seqfill down\|sparse\|streams]` | `demand_paging`, `demand_paging_segfault`, `demand_paging_pinned`, `demand_paging_pt_drain`, `demand_paging_teardown`, `demand_window_ascending`, `demand_window_descending`, `demand_window_sparse`, `demand_window_streams` |
@@ -61,8 +61,9 @@ The second argument names the operation:
 
 Every cap a create sends is deleted after it, whatever the outcome. A launcher handle installs no
 namespace: the process runs with the view svctest has the `session-launcher` fixture install for it
-before its start, an empty one, or, for `create`, `own`, `granted`, `leader` and `first`, a root, its app's store
-directory as its bundle and the fixture's SEND as the granted entry `view-installs`
+before its start, an empty one, or, for `create`, `own`, `granted`, `leader` and `first`, a root,
+its app's store directory as its bundle and the fixture's SEND as the granted entry
+`view-installs`
 ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 50).
 
 | Exit | When |

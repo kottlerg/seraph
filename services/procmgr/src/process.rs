@@ -170,8 +170,8 @@ impl Tables
     }
 
     /// Wait, with the lock `state` holds released, until a commit of a
-    /// process's holds wakes the waiters ([`Tables::notify_holds`]), and
-    /// return the lock taken again.
+    /// process's holds, or the end of a verb on a job, wakes the waiters
+    /// ([`Tables::notify_holds`]), and return the lock taken again.
     pub fn wait_holds<'a>(&self, state: MutexGuard<'a, TableState>) -> MutexGuard<'a, TableState>
     {
         self.holds
@@ -179,7 +179,8 @@ impl Tables
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Wake every event of a process's holds waiting for a commit
+    /// Wake every event of a process's holds waiting for a commit, and every
+    /// verb on a job waiting for the one before it to end
     /// ([`Tables::wait_holds`]). Called with no lock held.
     pub fn notify_holds(&self)
     {

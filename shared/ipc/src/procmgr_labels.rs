@@ -3980,6 +3980,31 @@ mod proofs
         property::install_round_read_holds(&property::any_message::<3>());
     }
 
+    /// Every request of up to 2 data words is read as a `CONFIGURE_TREE`
+    /// round exactly when it carries one round word and one cap, and read
+    /// back as it was built (`property::tree_round_holds`); 2 words reach a
+    /// request one word too long. The longest loop is the builder's walk of
+    /// the message's caps, up to `MSG_CAP_SLOTS_MAX` (4), so an unwind bound
+    /// of 5 covers it.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_tree_round_is_decoded_exactly()
+    {
+        property::tree_round_holds(&property::any_message::<2>());
+    }
+
+    /// Every request of up to 3 data words is read as a `LIST_JOBS` request
+    /// exactly when its words are a first page's or a resumed page's
+    /// (`property::list_jobs_request_holds`); 3 words reach a request one
+    /// word too long. No loop runs past the words, so an unwind bound of 4
+    /// covers it.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn every_list_jobs_request_is_read_exactly()
+    {
+        property::list_jobs_request_holds(&property::any_message::<3>());
+    }
+
     /// Every reply of up to `EVENTS_MAX` + 2 data words is read as a
     /// `TAKE_EVENTS` reply exactly when it holds the count and at most
     /// `EVENTS_MAX` codes below 2^32, and written back as it was read

@@ -305,8 +305,10 @@ lock.
 
 svctest's `procmgr_app_create` phase starts an app's hidden entry through it, which the session
 creator's hidden-entry right admits whatever the fixture's identity, and sends it `START_PROCESS`,
-which procmgr's request gate refuses on the kind; it, `procmgr_image_sharing` and
-`procmgr_interrupt` have the fixture install each app child's view before its start, and
+which procmgr's request gate refuses on the kind; its `procmgr_jobs` phase creates a job leader
+through it and marks it a job root with `CONFIGURE_TREE`, which the fixture relays as any create;
+`procmgr_app_create`, `procmgr_image_sharing`, `procmgr_interrupt` and `procmgr_jobs` have the
+fixture install each app child's view before its start, and
 `procmgr_app_create`'s children that create apps have it install their own children's views through
 their granted SEND ([services/svctest/README.md](../../svctest/README.md)). Source:
 `src/session_launcher.rs`.

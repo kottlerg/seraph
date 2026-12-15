@@ -54,7 +54,6 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 | The configuration reader and machine profiles, the reader as a stop candidate (§ The configuration reader, § Stop Sources) | #2156 |
 | Server sessions started from profiles, and the slots reserved for their restarts (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
 | The session's log endpoint and the per-tree log source (§ Per-session endpoints) | #2159 |
-| The tree attributes, job ids and sessiond's jobs (§ Sessions, § sessiond, § procmgr Mechanism, § Stop Sources) | #2133 |
 | Every leader an app (§ Sessions) | #2151 |
 | The hangup on an interface's death, its grace and detach (§ Session end) | #1235 (v0.3.0) |
 | Accounts as owners (§ Profiles and Interfaces) | #2170 (v0.5.0) |
@@ -96,7 +95,7 @@ is the session's first process, which sessiond creates as the profile names it: 
 (#2151), a program by path. A job is a process the leader creates together with every process
 created below it: each carries the job id the leader's create drew, and procmgr keeps the job whole
 under that id after its first process exits ([Process Lifecycle](process-lifecycle.md) § Jobs and
-Job Control). Today, before job ids, a job is a child of the leader with its subtree.
+Job Control).
 
 There is one kind of session. What differs between sessions is their profile, and a profile is of
 one of two presets:
@@ -124,8 +123,8 @@ The coordination of a session's members (a foreground job, stopping and continui
 interrupting it) is procmgr's job control: verbs on the handles procmgr issues for a process or a
 job, held by whoever started it, with no POSIX name below the language runtimes ([Process
 Lifecycle](process-lifecycle.md) § Jobs and Job Control). The stop, the continue, the interrupt and
-the observation of a process are built; the verbs on a job (#2133) are design intent. A member
-cannot leave its job, and a handle reaches only the processes it names.
+the observation of a process, and the verbs on a job, are built. A member cannot leave its job, and
+a handle reaches only the processes it names.
 
 ---
 
@@ -384,8 +383,7 @@ What procmgr records and guarantees. The labels and their wire format are
   new label. The handle is the authority: its holder may already destroy the process with every
   process below it, and the badge only names one of its children. A job-root capability, which
   `CONFIGURE_TREE` returns for a job root, lists the jobs below the root and destroys one, named by
-  a key of the listing (design intent, #2133;
-  [Process Lifecycle](process-lifecycle.md) § Jobs and Job Control).
+  a key of the listing ([Process Lifecycle](process-lifecycle.md) § Jobs and Job Control).
 - **End post.** procmgr keeps the death relay a create request carries (`CREATE_DEATH_RELAY`) for
   the child's life and posts the child's end to it once, whoever ends the child: a terminal fault in
   any thread as the fault class, and an exit as the exit reason, at the reap; a destroy, a
@@ -485,10 +483,7 @@ the one class, and sessiond its one source.
   and stops one through the leader's job-root capability ([Process Lifecycle](process-lifecycle.md)
   § Jobs and Job Control, **Jobs below a root**). The stop of a job destroys every process of the
   job, and the job's starter sees the job end through its observation. The stop of a session
-  destroys the leader, which ends the session. Jobs by job id and the reader as a candidate are
-  design intent (#2133, #2156): today a job is a child of the leader, listed with the subtree pages
-  procmgr's child list gives, and its stop destroys that child with its subtree, the starter seeing
-  it end through its death relay.
+  destroys the leader, which ends the session. The reader as a candidate is design intent (#2156).
 - **Rank encoding.** A job of a session ranks `r` and the session `2^32 + r`, where `r < 2^32` is
   the rank image policy gives the session's profile, so no session ranks below any job
   (`stop_labels::rank_job`, `rank_session`). Until image policy gives it (#2135), `r` is 0 for

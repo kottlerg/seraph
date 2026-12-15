@@ -33,6 +33,7 @@ use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 /// that is no such handle; then the table's checks, in their order
 /// (`process_table::ProcessTable::configure_tree`); `OUT_OF_MEMORY` when the
 /// mint fails.
+#[inline(never)]
 pub fn handle_configure_tree(req: &IpcMessage, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let handle = CapGuard::new(req.caps().first().copied().unwrap_or(0));
@@ -97,6 +98,7 @@ fn configure(req: &IpcMessage, ctx: &ProcmgrCtx, handle: u64) -> Result<Option<u
 /// a layout `procmgr_labels::list_jobs_after` refuses; `INVALID_BADGE` when
 /// the root no longer lives; `OUT_OF_MEMORY` when the key draw or the heap
 /// fails.
+#[inline(never)]
 pub fn handle_list_jobs(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let Some(after) = procmgr_labels::list_jobs_after(req)
@@ -178,6 +180,7 @@ fn job_pages(id: u64, ipc_buf: *mut u64, ctx: &ProcmgrCtx) -> u64
 /// is destroyed as `process::destroy_job` destroys it, and the reply follows
 /// every teardown it began. `INVALID_ARGUMENT` for a key that names no live
 /// job of the root; `INVALID_BADGE` when the root no longer lives.
+#[inline(never)]
 pub fn handle_destroy_job(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let job = ctx.tables.lock().table.job_of_key(req.badge, req.word(0));

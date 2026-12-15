@@ -766,17 +766,7 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
             // reply follows memmgr's reclaim whatever the destroy found.
             // On a handle naming a job, every process of the job is
             // destroyed so (`process::destroy_job`).
-            match named_job(sender, badge, ctx)
-            {
-                Some(job) =>
-                {
-                    let _ = process::destroy_job(job, ctx.memmgr_ep, ipc_buf, &ctx.tables);
-                }
-                None =>
-                {
-                    let _ = process::destroy_process(badge, ctx.memmgr_ep, ipc_buf, &ctx.tables);
-                }
-            }
+            destroy_named(sender, badge, ipc_buf, ctx);
             reply_status_now(reply, procmgr_errors::SUCCESS, ctx.self_endpoint, ipc_buf);
             // A destroyed process may have been the crash service or an
             // attached debugger.
@@ -818,24 +808,7 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
             // reply reaches its sender after a `CONTINUE`. A `STOP` or a
             // `CONTINUE` on a handle naming a job acts on each of its members
             // (`job_control::job_stop_or_continue`).
-            let event = match label & 0xFFFF
-            {
-                procmgr_labels::STOP => HoldEvent::Stop(StopCause::Requested),
-                procmgr_labels::STOP_SELF => HoldEvent::Stop(StopCause::OwnRequest),
-                _ => HoldEvent::Continue,
-            };
-            let verb = match label & 0xFFFF
-            {
-                procmgr_labels::STOP => Some(JobVerbKind::Stop),
-                procmgr_labels::CONTINUE => Some(JobVerbKind::Continue),
-                _ => None,
-            };
-            let code = match verb.filter(|_| named_job(sender, badge, ctx).is_some())
-            {
-                Some(verb) => job_control::job_stop_or_continue(&ctx.tables, badge, verb),
-                None => job_control::handle_stop_or_continue(&ctx.tables, badge, event),
-            };
-            reply.set_status(code);
+            reply.set_status(serve_stop_or_continue(label & 0xFFFF, sender, badge, ctx));
         }
 
         procmgr_labels::OBSERVE =>
@@ -1848,6 +1821,7 @@ fn serve_exit_as(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &
 /// `badge` being its identity: `Some` when the handle is of a kind that names
 /// a job (`process_table::jobs::names_job`) and `badge` is a live job's first
 /// process's badge (docs/process-lifecycle.md § Jobs and Job Control).
+#[inline(never)]
 fn named_job(sender: u64, badge: u64, ctx: &ProcmgrCtx) -> Option<u64>
 {
     if !process_table::jobs::names_job(Badge::from_raw(sender).kind())
@@ -1857,6 +1831,53 @@ fn named_job(sender: u64, badge: u64, ctx: &ProcmgrCtx) -> Option<u64>
     ctx.tables.lock().table.job_named(badge).map(|job| job.id)
 }
 
+/// Serve `STOP`, `CONTINUE` or `STOP_SELF` (`label`) on the handle
+/// `sender` (as received) of identity `badge`: on a handle naming a job,
+/// a `STOP` or a `CONTINUE` acts on each of its members
+/// (`job_control::job_stop_or_continue`), else on the process `badge`
+/// names (`job_control::handle_stop_or_continue`). Returns the reply code.
+#[inline(never)]
+fn serve_stop_or_continue(label: u64, sender: u64, badge: u64, ctx: &ProcmgrCtx) -> u64
+{
+    let event = match label
+    {
+        procmgr_labels::STOP => HoldEvent::Stop(StopCause::Requested),
+        procmgr_labels::STOP_SELF => HoldEvent::Stop(StopCause::OwnRequest),
+        _ => HoldEvent::Continue,
+    };
+    let verb = match label
+    {
+        procmgr_labels::STOP => Some(JobVerbKind::Stop),
+        procmgr_labels::CONTINUE => Some(JobVerbKind::Continue),
+        _ => None,
+    };
+    match verb.filter(|_| named_job(sender, badge, ctx).is_some())
+    {
+        Some(verb) => job_control::job_stop_or_continue(&ctx.tables, badge, verb),
+        None => job_control::handle_stop_or_continue(&ctx.tables, badge, event),
+    }
+}
+
+/// Destroy what `DESTROY_PROCESS` on the handle `sender` (as received) of
+/// identity `badge` names: every process of the job a handle naming a job
+/// names (`process::destroy_job`), else the process `badge` names with
+/// every process below it (`process::destroy_process`).
+#[inline(never)]
+fn destroy_named(sender: u64, badge: u64, ipc_buf: *mut u64, ctx: &ProcmgrCtx)
+{
+    match named_job(sender, badge, ctx)
+    {
+        Some(job) =>
+        {
+            let _ = process::destroy_job(job, ctx.memmgr_ep, ipc_buf, &ctx.tables);
+        }
+        None =>
+        {
+            let _ = process::destroy_process(badge, ctx.memmgr_ep, ipc_buf, &ctx.tables);
+        }
+    }
+}
+
 /// Serve `START_PROCESS` on the process `badge` names: the start makes
 /// syscalls only, under the table lock (`process::start_process`). A process
 /// whose job's last verb was a `STOP` starts held: its space is held, as
@@ -1864,6 +1885,7 @@ fn named_job(sender: u64, badge: u64, ctx: &ProcmgrCtx) -> Option<u64>
 /// until the release; and a `CONTINUE` of the job that came between that
 /// hold and the start is made after it, so the process ends in the state the
 /// job's last verb set. Returns the reply code.
+#[inline(never)]
 fn start_in_job(badge: u64, ctx: &ProcmgrCtx) -> u64
 {
     let held = ctx.tables.lock().table.job_stopped(badge);

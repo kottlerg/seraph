@@ -269,10 +269,12 @@ impl Sessiond
 
     /// Make the node and the leader of the session `key` names, in `slot`,
     /// busy and pinned for the caller, with the death relay `relay`, and the
-    /// session's SEND on the bootstrap endpoint; fill its entry, install a
+    /// session's SEND on the bootstrap endpoint; mark the leader a job root,
+    /// fill its entry with what was made and the job-root capability, install a
     /// copy of the SEND as the leader's creator endpoint serving `rounds`, and
-    /// watch the leader's end; the pin is given up whatever the outcome. `Err(Some)` with the code `CREATE_FAILED` carries, nothing
-    /// left made and the relay deleted or posted; `Err(None)` when the
+    /// watch the leader's end; the pin is given up whatever the outcome.
+    /// `Err(Some)` with the code `CREATE_FAILED` carries, nothing left made
+    /// and the relay deleted or posted; `Err(None)` when the
     /// session was retired meanwhile, by the shutdown step or its interface's
     /// end, what was made destroyed.
     #[inline(never)]
@@ -309,6 +311,10 @@ impl Sessiond
                 syscall::cap_derive_badge(self.bootstrap, syscall::RIGHTS_EP_SEND, badge).ok()
             })
             .unwrap_or(0);
+        // Each create of the leader starts a job of its own, which the
+        // job-root capability lists and destroys (§ Stop Sources).
+        let marked = calls::mark_job_root(self.session_creator, handle);
+        let jobs = *marked.as_ref().unwrap_or(&0);
         let filled = {
             let mut tables = self.tables();
             tables
@@ -319,6 +325,7 @@ impl Sessiond
                     session.handle = handle;
                     session.thread = thread;
                     session.bootstrap = bootstrap;
+                    session.jobs = jobs;
                 })
                 .is_some()
         };
@@ -330,10 +337,17 @@ impl Sessiond
                 handle,
                 thread,
                 bootstrap,
+                jobs,
                 ..sessiond_table::Session::default()
             });
             self.release_session(slot);
             return Err(None);
+        }
+        if let Err(code) = marked
+        {
+            self.end_session(key, "its leader was not marked a job root");
+            self.release_session(slot);
+            return Err(Some(code));
         }
         // The leader's copy descends from the entry's SEND, so the revoke
         // that ends the rounds or the session removes it.

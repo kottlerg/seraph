@@ -13,8 +13,8 @@
 //! closing an open meets. sessiond keeps its `Tables` behind one lock, and no
 //! operation of this crate allocates under it. [`Key`] tells the two kinds of
 //! candidate key sessiond lists apart: a session's carries
-//! [`SESSION_KEY_BIT`], a bit above the identity field that no procmgr process
-//! badge carries, and a job's is the job's process badge. [`Page`] places the
+//! [`SESSION_KEY_BIT`], and a job's is the key procmgr's `LIST_JOBS` gave
+//! the job, drawn below bit 47, which never carries it. [`Page`] places the
 //! entries of a `LIST_CANDIDATES` walk on the page a cursor asks for.
 //! [`session_name`] is the name a session is listed under. Nothing here makes a
 //! syscall.
@@ -29,16 +29,15 @@ pub mod tables;
 pub use slots::{Slots, Storage};
 pub use tables::{Interface, Limits, Refused, Round, Session, Tables};
 
-/// The bit every session key carries. procmgr draws process badges within
-/// the identity field (`ipc::badge::IDENTITY_MASK`), so no job key, a process
-/// badge, carries it.
+/// The bit every session key carries. procmgr draws a job's listing key
+/// below bit 47 (`procmgr_labels::LIST_JOBS`), so no job key carries it.
 pub const SESSION_KEY_BIT: u64 = 1u64 << 63;
 
 /// What a candidate key names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key
 {
-    /// A job: the process badge of a child of a session's leader.
+    /// A job: the key a `LIST_JOBS` listing of a session's leader gave it.
     Job(u64),
     /// A session: a key of the session table.
     Session(u64),

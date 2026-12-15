@@ -316,22 +316,9 @@ pub struct ProcessEntry
     /// child's teardown; `None` otherwise. The teardown gives the child this end unless it ended
     /// first ([`ends::End::of`]).
     pub end_note: Option<ends::End>,
-    /// Set when the child was created on a session creator
-    /// (`procmgr_labels::SESSION_CREATOR`): it roots a session tree, which
-    /// that creator's holder may configure (`CONFIGURE_TREE`,
-    /// [`ProcessTable::configure_tree`]). [`ProcessTable::insert`] sets it
-    /// from the create's reservation.
-    pub session_root: bool,
-    /// Set when a committed tree configuration marked the child a job root:
-    /// each of its creates starts a job of its own ([`jobs`]).
-    pub job_root: bool,
-    /// The id of the child's job, `0` for none: a fresh one when its creator
-    /// is a job root, else its creator's ([`ProcessTable::join_job`]);
-    /// [`ProcessTable::insert`] sets it from the create's reservation.
-    pub job: u64,
-    /// What the rounds of the child's tree configuration staged
-    /// ([`ProcessTable::configure_tree`]).
-    pub tree: jobs::TreeConfig,
+    /// The child's job, whether it roots a session tree or is a job root,
+    /// and its staged tree configuration ([`jobs`]).
+    pub tree: jobs::TreePlace,
 }
 
 /// Where the loader placed a child's image: the load bias it drew and the
@@ -1021,8 +1008,8 @@ impl ProcessTable
                 return Err(InsertError::CreatorEnded);
             }
             entry.parent = pending.creator;
-            entry.job = pending.job;
-            entry.session_root = pending.session_root;
+            entry.tree.job = pending.job;
+            entry.tree.session_root = pending.session_root;
         }
         if !self.creates(entry.parent)
         {
@@ -2693,10 +2680,7 @@ mod tests
             observers: crate::observers::Observers::default(),
             events: crate::events::Events::default(),
             end_note: None,
-            session_root: false,
-            job_root: false,
-            job: 0,
-            tree: crate::jobs::TreeConfig::default(),
+            tree: crate::jobs::TreePlace::default(),
         }
     }
 
@@ -4379,7 +4363,7 @@ mod tests
     #[test]
     fn the_per_process_state_has_the_documented_size()
     {
-        assert_eq!(core::mem::size_of::<ProcessEntry>(), 672);
+        assert_eq!(core::mem::size_of::<ProcessEntry>(), 680);
         assert_eq!(core::mem::size_of::<threads::RegisteredThread>(), 24);
     }
 

@@ -19,7 +19,7 @@ struct Started
 {
     slot: usize,
     key: u64,
-    handle: u64,
+    jobs: u64,
     node: u64,
 }
 
@@ -35,28 +35,52 @@ impl Sessiond
         Some(Started {
             slot,
             key,
-            handle: session.handle,
+            jobs: session.jobs,
             node: session.node,
         })
     }
 
     /// `LIST_CANDIDATES` from `cursor`: for each started session, in slot
-    /// order, the session, then each child of its leader, a job.
+    /// order, the session, then each job its leader started, in the key order
+    /// of the leader's `LIST_JOBS` listing.
+    ///
+    /// A listing's first page (`cursor` 0) starts a `LIST_JOBS` listing of
+    /// every started session's jobs, which draws each job's key afresh, also
+    /// of the sessions after a full page, so every job a later page reaches
+    /// carries a key of this listing; a later page resumes each session's
+    /// listing from its start, drawing nothing, so the keys of its earlier
+    /// pages still name their jobs. A job started after the listing's first
+    /// page carries no key of it and is listed from the next listing on.
     #[inline(never)]
     pub(crate) fn list(&self, cursor: u64) -> IpcMessage
     {
         let mut words = [0u64; syscall_abi::MSG_DATA_WORDS_MAX];
         let mut page = Page::new(cursor, stop::LIST_CANDIDATES_PAGE);
+        // `None`: a first `LIST_JOBS` page, which draws the keys; `Some(0)`:
+        // the listing resumed before its first key.
+        let start = (cursor != 0).then_some(0);
         let mut from = 0;
+        let mut full = false;
         while let Some(session) = self.next_started(from)
         {
             from = session.slot.saturating_add(1);
-            let walked = list_session(&session, &mut page, &mut words);
+            let walked = if full
+            {
+                // Only the draw is wanted; a call that fails leaves the
+                // session's jobs on the keys they had.
+                let _ = calls::jobs(session.jobs, None);
+                Walk::Full
+            }
+            else
+            {
+                list_session(&session, start, &mut page, &mut words)
+            };
             self.release_session(session.slot);
             match walked
             {
                 Walk::More =>
                 {}
+                Walk::Full if start.is_none() => full = true,
                 Walk::Full => break,
                 Walk::Unavailable => return IpcMessage::new(stop::UNAVAILABLE),
             }
@@ -73,7 +97,10 @@ impl Sessiond
     }
 
     /// `STOP_CANDIDATE` of `key`: a session's key ends the session, a job's
-    /// destroys that child of the leader whose child it is.
+    /// destroys every process of the job, through the job root of the
+    /// session whose listing gave the key (`DESTROY_JOB`); procmgr's keys
+    /// are unique among its live jobs, so the job roots of the other
+    /// sessions refuse it.
     #[inline(never)]
     pub(crate) fn stop(&self, key: u64) -> IpcMessage
     {
@@ -100,9 +127,9 @@ impl Sessiond
                 self.end_retired(slot, "stopped for a stop-authority holder");
                 IpcMessage::new(stop::SUCCESS)
             }
-            Key::Job(badge) =>
+            Key::Job(job) =>
             {
-                if badge == 0
+                if job == 0
                 {
                     return IpcMessage::new(stop::NO_CANDIDATE);
                 }
@@ -110,19 +137,19 @@ impl Sessiond
                 while let Some(session) = self.next_started(from)
                 {
                     from = session.slot.saturating_add(1);
-                    let label = calls::destroy_child(session.handle, badge);
+                    let label = calls::destroy_job(session.jobs, job);
                     self.release_session(session.slot);
                     match label
                     {
                         Some(procmgr_errors::SUCCESS) =>
                         {
                             std::os::seraph::log!(
-                                notice: "job {badge} of session {} stopped for a stop-authority holder",
+                                notice: "a job of session {} stopped for a stop-authority holder",
                                 session.slot
                             );
                             return IpcMessage::new(stop::SUCCESS);
                         }
-                        Some(procmgr_errors::INVALID_BADGE) =>
+                        Some(procmgr_errors::INVALID_ARGUMENT | procmgr_errors::INVALID_BADGE) =>
                         {}
                         Some(_) | None => return IpcMessage::new(stop::UNAVAILABLE),
                     }
@@ -144,9 +171,10 @@ enum Walk
     Unavailable,
 }
 
-/// Place the session and each child of its leader on `page`, packing each
-/// entry taken into `words`.
-fn list_session(session: &Started, page: &mut Page, words: &mut [u64]) -> Walk
+/// Place the session and each job its leader started on `page`, packing each
+/// entry taken into `words`; the leader's `LIST_JOBS` listing starts at
+/// `start` (`None`: its first page, drawing the keys).
+fn list_session(session: &Started, start: Option<u64>, page: &mut Page, words: &mut [u64]) -> Walk
 {
     match page.place()
     {
@@ -167,10 +195,10 @@ fn list_session(session: &Started, page: &mut Page, words: &mut [u64]) -> Walk
         }
         Place::Full => return Walk::Full,
     }
-    let mut after = None;
+    let mut after = start;
     loop
     {
-        let Some(reply) = calls::children(session.handle, after)
+        let Some(reply) = calls::jobs(session.jobs, after)
         else
         {
             return Walk::Unavailable;
@@ -179,13 +207,13 @@ fn list_session(session: &Started, page: &mut Page, words: &mut [u64]) -> Walk
         for entry in 0..count
         {
             let mut name = [0u8; ipc::svcmgr_labels::NAME_MAX];
-            let Some((badge, len, pages)) =
-                procmgr_labels::unpack_child_entry(reply.words(), entry, &mut name)
+            let Some((key, len, pages)) =
+                procmgr_labels::unpack_job_entry(reply.words(), entry, &mut name)
             else
             {
                 break;
             };
-            after = Some(badge);
+            after = Some(key);
             match page.place()
             {
                 Place::Skip =>
@@ -193,12 +221,12 @@ fn list_session(session: &Started, page: &mut Page, words: &mut [u64]) -> Walk
                 Place::Take(index) =>
                 {
                     let name = name.get(..len).filter(|n| !n.is_empty()).unwrap_or(b"job");
-                    let _ = stop::pack_candidate(words, index, badge, stop::RANK_JOB, pages, name);
+                    let _ = stop::pack_candidate(words, index, key, stop::RANK_JOB, pages, name);
                 }
                 Place::Full => return Walk::Full,
             }
         }
-        if count < procmgr_labels::LIST_CHILDREN_PAGE
+        if count < procmgr_labels::LIST_JOBS_PAGE
         {
             return Walk::More;
         }

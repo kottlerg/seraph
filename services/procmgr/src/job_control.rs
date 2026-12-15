@@ -199,6 +199,7 @@ pub fn post_job_end(observers: &[Observer])
 /// on one process ([`transition`]), its own observers posted as for that
 /// verb. A member that ended meanwhile is passed over. Returns the reply
 /// code: `SUCCESS`, or `INVALID_BADGE` when the job has ended.
+#[inline(never)]
 pub fn job_stop_or_continue(tables: &Tables, first: u64, verb: JobVerbKind) -> u64
 {
     let (posted, event) = match verb
@@ -308,7 +309,8 @@ pub fn handle_interrupt(
     {
         return interrupt_one(req.badge, request, tables, memmgr_ep, ipc_buf);
     };
-    let members = match tables.lock().table.job_members(job)
+    let members = tables.lock().table.job_members(job);
+    let members = match members
     {
         Ok(members) => members,
         Err(code) => return Interrupted::Refused(code),

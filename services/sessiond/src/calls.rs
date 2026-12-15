@@ -7,6 +7,7 @@
 //! thread of sessiond's waits in them on nothing of sessiond's own. Each call
 //! uses the calling thread's own IPC buffer ([`call`]), and none takes a lock.
 
+use ipc::procmgr_labels::TreeRound;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
 use syscall_abi::SyscallError;
 
@@ -314,26 +315,72 @@ pub fn node_pages(node: u64) -> Option<u64>
     (reply.label == memmgr_errors::SUCCESS).then(|| reply.word(2))
 }
 
-/// One `LIST_CHILDREN` page of the leader `handle` names, after the badge
-/// `after`; an empty page for a leader procmgr no longer knows, whose death
-/// the queue holds; `None` when procmgr does not answer.
+/// Mark the leader `handle` names a job root on the session creator
+/// `creator`, which created it: a `CONFIGURE_TREE` round staging the mark,
+/// then the commit, each carrying a copy of the handle, which procmgr
+/// deletes. The job-root capability the commit replies, or procmgr's code (0
+/// when a call failed or the reply carried no capability).
+#[inline(never)]
+pub fn mark_job_root(creator: u64, handle: u64) -> Result<u64, u64>
+{
+    for round in [TreeRound::JobRoot, TreeRound::Commit]
+    {
+        let copy = syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND).map_err(|_| 0u64)?;
+        let Ok(reply) = call(creator, &procmgr_labels::tree_round(copy, round))
+        else
+        {
+            // The call did not transfer the copy.
+            let _ = syscall::cap_delete(copy);
+            return Err(0);
+        };
+        match (reply.label, reply.caps(), round)
+        {
+            (procmgr_errors::SUCCESS, &[], TreeRound::JobRoot) =>
+            {}
+            (procmgr_errors::SUCCESS, &[root], TreeRound::Commit) => return Ok(root),
+            (label, caps, _) =>
+            {
+                for &cap in caps
+                {
+                    let _ = syscall::cap_delete(cap);
+                }
+                return Err(
+                    if label == procmgr_errors::SUCCESS
+                    {
+                        0
+                    }
+                    else
+                    {
+                        label
+                    },
+                );
+            }
+        }
+    }
+    Err(0)
+}
+
+/// One `LIST_JOBS` page of the job root `root`: the listing's first, which
+/// draws every job's key afresh, for `after` `None`, else the page after
+/// the key `after`; an empty page for a root procmgr no longer knows, whose
+/// leader's death the queue holds; `None` when procmgr does not answer.
 #[inline(never)]
 #[expect(
     clippy::large_stack_frames,
     reason = "clippy adds up each 576-byte message of the builder chain and the call without \
               overlap; the list path's depth is what STACK_TOUCH_BYTES touches at start"
 )]
-pub fn children(handle: u64, after: Option<u64>) -> Option<IpcMessage>
+pub fn jobs(root: u64, after: Option<u64>) -> Option<IpcMessage>
 {
     let req = match after
     {
-        None => IpcMessage::builder(procmgr_labels::LIST_CHILDREN).word(0, 0),
-        Some(badge) => IpcMessage::builder(procmgr_labels::LIST_CHILDREN)
+        None => IpcMessage::builder(procmgr_labels::LIST_JOBS).word(0, 0),
+        Some(key) => IpcMessage::builder(procmgr_labels::LIST_JOBS)
             .word(0, 1)
-            .word(1, badge),
+            .word(1, key),
     }
     .build();
-    let reply = call(handle, &req).ok()?;
+    let reply = call(root, &req).ok()?;
     match reply.label
     {
         procmgr_errors::SUCCESS => Some(reply),
@@ -346,15 +393,15 @@ pub fn children(handle: u64, after: Option<u64>) -> Option<IpcMessage>
     }
 }
 
-/// `DESTROY_CHILD` of the job `badge` on the leader `handle` names:
-/// procmgr's reply label, or `None` when the call failed.
+/// `DESTROY_JOB` of the job `key` names on the job root `root`: procmgr's
+/// reply label, or `None` when the call failed.
 #[inline(never)]
-pub fn destroy_child(handle: u64, badge: u64) -> Option<u64>
+pub fn destroy_job(root: u64, key: u64) -> Option<u64>
 {
-    let req = IpcMessage::builder(procmgr_labels::DESTROY_CHILD)
-        .word(0, badge)
+    let req = IpcMessage::builder(procmgr_labels::DESTROY_JOB)
+        .word(0, key)
         .build();
-    call(handle, &req).ok().map(|r| r.label)
+    call(root, &req).ok().map(|r| r.label)
 }
 
 /// Whether `cap` is a capability of type `tag` holding every right in

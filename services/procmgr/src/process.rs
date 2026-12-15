@@ -2409,7 +2409,7 @@ fn finalize_creation(
     self_endpoint: u64,
     deaths: &Mutex<DeathSet>,
     memmgr: MemmgrRegistration,
-    process_badge: u64,
+    badge: u64,
     paging: Paging,
     handle: process_table::CreatorHandle,
     self_memmgr_ep: u64,
@@ -2425,7 +2425,6 @@ fn finalize_creation(
 ) -> Result<CreateResult, u64>
 {
     use ipc::procmgr_snapshot::{CHECKPOINT_NO_CORE, CHECKPOINT_NO_DEBUG};
-    let badge = process_badge;
     // A restored process's declarations, as `DECLARE_NO_DEBUG` and
     // `DECLARE_NO_CORE` give them, hold from its entry's insert, so no
     // debugger reaches a process its checkpoint declared undebuggable
@@ -2535,10 +2534,7 @@ fn finalize_creation(
         observers: process_table::observers::Observers::default(),
         events: process_table::events::Events::default(),
         end_note: None,
-        session_root: false,
-        job_root: false,
-        job: 0,
-        tree: process_table::jobs::TreeConfig::default(),
+        tree: process_table::jobs::TreePlace::default(),
     });
     if let Err(e) = inserted
     {
@@ -4201,11 +4197,18 @@ pub fn destroy_process(badge: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &T
 /// begun before the wait. A member's create from a member not yet destroyed
 /// joins the job and is taken by a later round; one from a destroyed member
 /// is refused. Returns whether a member was found.
+#[inline(never)]
 pub fn destroy_job(id: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables) -> bool
 {
     let mut found = false;
-    while let Some(member) = tables.lock().table.next_job_member(id)
+    loop
     {
+        let next = tables.lock().table.next_job_member(id);
+        let Some(member) = next
+        else
+        {
+            break;
+        };
         found |= destroy_subtree(memmgr_ep, ipc_buf, tables, |state| {
             match take_if_ended(state, member)
             {

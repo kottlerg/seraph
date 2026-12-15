@@ -105,6 +105,28 @@ pub fn names_job(kind: ipc::badge::Kind) -> bool
     kind == PROCESS_HANDLE || kind == LAUNCHER_HANDLE || kind == JOB_CONTROL_HANDLE
 }
 
+/// A process's place in the jobs and the session trees
+/// (`ProcessEntry::tree`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreePlace
+{
+    /// The id of the process's job, `0` for none: a fresh one when its
+    /// creator is a job root, else its creator's ([`ProcessTable::join_job`]);
+    /// [`ProcessTable::insert`] sets it from the create's reservation.
+    pub job: u64,
+    /// Set when the process was created on a session creator
+    /// (`procmgr_labels::SESSION_CREATOR`): it roots a session tree, which
+    /// that creator's holder may configure (`CONFIGURE_TREE`,
+    /// [`ProcessTable::configure_tree`]). [`ProcessTable::insert`] sets it
+    /// from the create's reservation.
+    pub session_root: bool,
+    /// Set when a committed tree configuration marked the process a job
+    /// root: each of its creates starts a job of its own.
+    pub job_root: bool,
+    /// What the rounds of the process's tree configuration staged.
+    pub config: TreeConfig,
+}
+
 /// The tree configuration of a process a session creator created
 /// (`CONFIGURE_TREE`): what its rounds staged and whether it was committed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -124,7 +146,9 @@ impl ProcessTable
     /// creator's, counted one more member; `0` for none.
     pub(crate) fn join_job(&mut self, creator: u64, first: u64) -> Result<u64, InsertError>
     {
-        let Some((job_root, id)) = self.find_by_badge(creator).map(|c| (c.job_root, c.job))
+        let Some((job_root, id)) = self
+            .find_by_badge(creator)
+            .map(|c| (c.tree.job_root, c.tree.job))
         else
         {
             return Ok(0);
@@ -182,14 +206,14 @@ impl ProcessTable
     /// so a job-root cap of its badge names none of them.
     pub fn settle_jobs(&mut self, entry: &ProcessEntry) -> Vec<Observer>
     {
-        if entry.job_root
+        if entry.tree.job_root
         {
             self.jobs
                 .iter_mut()
                 .filter(|j| j.root == entry.badge)
                 .for_each(|j| j.root = 0);
         }
-        self.leave_job(entry.job)
+        self.leave_job(entry.tree.job)
     }
 
     /// The live job a handle of identity `first` names: the job whose first
@@ -212,7 +236,7 @@ impl ProcessTable
         for entry in self
             .entries
             .iter()
-            .filter(|e| e.job == id && id != 0 && !e.doomed)
+            .filter(|e| e.tree.job == id && id != 0 && !e.doomed)
         {
             members
                 .try_reserve(1)
@@ -231,11 +255,11 @@ impl ProcessTable
     pub fn job_top_members(&self, id: u64) -> Result<Vec<u64>, u64>
     {
         let mut tops = Vec::new();
-        for entry in self.entries.iter().filter(|e| e.job == id && id != 0)
+        for entry in self.entries.iter().filter(|e| e.tree.job == id && id != 0)
         {
             let parent_member = self
                 .find_by_badge(entry.parent)
-                .is_some_and(|p| p.job == id);
+                .is_some_and(|p| p.tree.job == id);
             if !parent_member
             {
                 tops.try_reserve(1)
@@ -318,7 +342,7 @@ impl ProcessTable
     {
         self.entries
             .iter()
-            .find(|e| e.job == id && id != 0 && !e.doomed)
+            .find(|e| e.tree.job == id && id != 0 && !e.doomed)
             .map(|e| e.badge)
     }
 
@@ -330,7 +354,7 @@ impl ProcessTable
         self.find_by_badge(badge).is_some_and(|entry| {
             self.jobs
                 .iter()
-                .any(|j| j.id == entry.job && entry.job != 0 && j.stopped)
+                .any(|j| j.id == entry.tree.job && entry.tree.job != 0 && j.stopped)
         })
     }
 
@@ -347,7 +371,7 @@ impl ProcessTable
     /// root.
     fn is_job_root(&self, root: u64) -> bool
     {
-        self.find_by_badge(root).is_some_and(|e| e.job_root)
+        self.find_by_badge(root).is_some_and(|e| e.tree.job_root)
     }
 
     /// One page of the listing of the jobs of the job root `root` after the
@@ -468,7 +492,7 @@ impl ProcessTable
             .find_mut_by_badge(target)
             .filter(|e| !e.doomed)
             .ok_or(procmgr_errors::INVALID_BADGE)?;
-        if entry.parent != holder || holder == 0 || !entry.session_root
+        if entry.parent != holder || holder == 0 || !entry.tree.session_root
         {
             return Err(procmgr_errors::UNAUTHORIZED);
         }
@@ -476,27 +500,30 @@ impl ProcessTable
         {
             return Err(procmgr_errors::ALREADY_STARTED);
         }
-        if entry.tree.committed
+        if entry.tree.config.committed
         {
             return Err(procmgr_errors::COMMITTED);
         }
         match round
         {
-            TreeRound::JobRoot if entry.tree.job_root => Err(procmgr_errors::INVALID_ARGUMENT),
+            TreeRound::JobRoot if entry.tree.config.job_root =>
+            {
+                Err(procmgr_errors::INVALID_ARGUMENT)
+            }
             TreeRound::JobRoot =>
             {
-                entry.tree.job_root = true;
+                entry.tree.config.job_root = true;
                 Ok(false)
             }
             TreeRound::Commit =>
             {
-                let marked = entry.tree.job_root;
+                let marked = entry.tree.config.job_root;
                 if marked
                 {
                     mint()?;
                 }
-                entry.tree.committed = true;
-                entry.job_root = marked;
+                entry.tree.config.committed = true;
+                entry.tree.job_root = marked;
                 Ok(marked)
             }
         }
@@ -542,7 +569,7 @@ mod tests
 
     fn job_of(table: &ProcessTable, badge: u64) -> u64
     {
-        table.find_by_badge(badge).map_or(0, |e| e.job)
+        table.find_by_badge(badge).map_or(0, |e| e.tree.job)
     }
 
     /// The holder, a session root it created, marked a job root by a
@@ -634,7 +661,7 @@ mod tests
         // keeps its job, and is a top member, the only one.
         assert_eq!(end(&mut table, 0x30), []);
         assert_eq!(
-            table.find_by_badge(0x31).map(|e| (e.parent, e.job)),
+            table.find_by_badge(0x31).map(|e| (e.parent, e.tree.job)),
             Some((LEADER, a))
         );
         assert_eq!(table.job_top_members(a), Ok(vec![0x31]));
@@ -802,12 +829,16 @@ mod tests
             }),
             Err(procmgr_errors::OUT_OF_MEMORY)
         );
-        assert!(table.find_by_badge(LEADER).is_some_and(|e| !e.job_root));
+        assert!(
+            table
+                .find_by_badge(LEADER)
+                .is_some_and(|e| !e.tree.job_root)
+        );
         assert_eq!(
             table.configure_tree(HOLDER, LEADER, TreeRound::Commit, ok),
             Ok(true)
         );
-        assert!(table.find_by_badge(LEADER).is_some_and(|e| e.job_root));
+        assert!(table.find_by_badge(LEADER).is_some_and(|e| e.tree.job_root));
         assert_eq!(
             table.configure_tree(HOLDER, LEADER, TreeRound::Commit, ok),
             Err(procmgr_errors::COMMITTED)

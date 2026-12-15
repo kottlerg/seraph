@@ -536,7 +536,8 @@ impl Sessiond
 
 /// Delete what an ended session's entry holds: the per-session SEND on the
 /// bootstrap endpoint, revoked first so the leader's copy goes with it, the
-/// leader's handle and main-thread cap, and its node, released.
+/// leader's handle, main-thread cap and job-root capability, and its node,
+/// released.
 fn finish(session: &Session)
 {
     if session.bootstrap != 0
@@ -544,7 +545,7 @@ fn finish(session: &Session)
         let _ = syscall::cap_revoke_all(session.bootstrap);
         let _ = syscall::cap_delete(session.bootstrap);
     }
-    for cap in [session.handle, session.thread]
+    for cap in [session.handle, session.thread, session.jobs]
     {
         if cap != 0
         {

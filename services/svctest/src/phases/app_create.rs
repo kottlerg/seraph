@@ -133,7 +133,7 @@ pub(super) fn create_app_with(
 
 /// [`create_app_with`], the request sent through `endpoint`: procmgr's, or
 /// one that relays it to procmgr (`ipc::session_launcher_labels`).
-fn create_app_at(
+pub(super) fn create_app_at(
     endpoint: u64,
     app: &App,
     target: &procmgr_labels::AppTarget<'_>,
@@ -296,7 +296,7 @@ impl Creator
     }
 
     /// A SEND on the endpoint for one create, which the create moves.
-    fn send(&self) -> u64
+    pub(super) fn send(&self) -> u64
     {
         syscall::cap_derive_badge(self.endpoint, syscall::RIGHTS_EP_SEND, CREATOR_BADGE)
             .unwrap_or_else(|e| panic!("{PHASE}: deriving a creator SEND failed ({e})"))
@@ -612,6 +612,15 @@ impl Observer
         );
     }
 
+    /// The next event, when one is queued and tagged with the correlator.
+    pub(super) fn next(&self) -> Option<procmgr_labels::ObserverEvent>
+    {
+        syscall::event_recv_entry(self.queue, u64::MAX)
+            .ok()
+            .filter(|entry| entry.tag == Self::CORRELATOR)
+            .and_then(|entry| procmgr_labels::ObserverEvent::decode(entry.payload))
+    }
+
     /// Require no event to be queued.
     pub(super) fn expect_none(&self, what: &str)
     {
@@ -680,7 +689,7 @@ fn expect_identity(target: u64, selector: u64, want: Option<(&Launch<'_>, u64)>,
 
 /// The 128 hex digits of `bytes`, as the `app` mode reads a pin or a
 /// seal hash.
-fn hex(bytes: &[u8; 64]) -> String
+pub(super) fn hex(bytes: &[u8; 64]) -> String
 {
     use core::fmt::Write as _;
     bytes.iter().fold(String::new(), |mut out, byte| {

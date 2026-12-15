@@ -3981,15 +3981,21 @@ pub(crate) fn install_round_read_holds(req: &IpcMessage)
 }
 
 /// [`TreeRound::decode`] takes a request exactly when it carries one data
-/// word, `TREE_JOB_ROOT` or `TREE_COMMIT`, and one cap, the handle naming
+/// word, `TREE_JOB_ROOT`, `TREE_COMMIT` or `TREE_NO_OPT_OUT`, and one cap, the handle naming
 /// the process; what it reads, built again by `tree_round` over that cap,
 /// carries the request's word and cap, and is read back the same.
 ///
 /// [`TreeRound::decode`]: crate::procmgr_labels::TreeRound::decode
 pub(crate) fn tree_round_holds(req: &IpcMessage)
 {
-    use crate::procmgr_labels::{TREE_COMMIT, TREE_JOB_ROOT, TreeRound, tree_round};
-    let expected = req.caps().len() == 1 && matches!(req.words(), &[TREE_JOB_ROOT | TREE_COMMIT]);
+    use crate::procmgr_labels::{
+        TREE_COMMIT, TREE_JOB_ROOT, TREE_NO_OPT_OUT, TreeRound, tree_round,
+    };
+    let expected = req.caps().len() == 1
+        && matches!(
+            req.words(),
+            &[TREE_JOB_ROOT | TREE_COMMIT | TREE_NO_OPT_OUT]
+        );
     let decoded = TreeRound::decode(req);
     assert_eq!(
         decoded.is_some(),
@@ -5656,7 +5662,7 @@ mod tests
                 "no seed reaches {op:?}"
             );
         }
-        for round in [TreeRound::JobRoot, TreeRound::Commit]
+        for round in [TreeRound::JobRoot, TreeRound::Commit, TreeRound::NoOptOut]
         {
             assert!(seeds.iter().any(|m| TreeRound::decode(m) == Some(round)));
         }

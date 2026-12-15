@@ -658,6 +658,9 @@ struct Pending
     /// Whether the create came on a session creator
     /// ([`ProcessEntry::session_root`]).
     session_root: bool,
+    /// The creator's tree attributes ([`jobs::TreeAttrs`]), read at the
+    /// reservation, while the creator lives.
+    attrs: jobs::TreeAttrs,
 }
 
 /// Why [`ProcessTable::arm_dma_hold`] armed nothing.
@@ -925,6 +928,9 @@ impl ProcessTable
         self.pending
             .try_reserve(1)
             .map_err(|_| InsertError::OutOfMemory)?;
+        let attrs = self
+            .find_by_badge(creator)
+            .map_or_else(jobs::TreeAttrs::default, |c| c.tree.attrs);
         let job = self.join_job(creator, badge)?;
         self.pending.push(Pending {
             badge,
@@ -932,6 +938,7 @@ impl ProcessTable
             doomed: false,
             job,
             session_root: on == CreateOn::SessionCreator,
+            attrs,
         });
         Ok(())
     }
@@ -985,7 +992,8 @@ impl ProcessTable
 
     /// Insert `entry`, ending the reservation of its badge
     /// ([`Self::reserve_badge`]), and changing nothing on refusal. A reserved
-    /// badge's entry takes the reservation's creator as its parent, its job
+    /// badge's entry takes the reservation's creator as its parent, its job,
+    /// the tree attributes its creator carried (`jobs::TreePlace`)
     /// and whether it roots a session tree; an entry inserted without one keeps
     /// what it carries. A job's first process gives the job its name.
     ///
@@ -1010,6 +1018,13 @@ impl ProcessTable
             entry.parent = pending.creator;
             entry.tree.job = pending.job;
             entry.tree.session_root = pending.session_root;
+            // A create asks for the private image on itself alone, unless it
+            // came on a session creator, where it marks the tree it roots.
+            entry.tree.attrs = jobs::TreeAttrs {
+                private_image: pending.attrs.private_image
+                    || (pending.session_root && entry.tree.attrs.private_image),
+                no_opt_out: pending.attrs.no_opt_out,
+            };
         }
         if !self.creates(entry.parent)
         {
@@ -1050,6 +1065,37 @@ impl ProcessTable
             thread_cap: entry.thread_cap,
             debugger: core::mem::take(&mut entry.debugger),
         })
+    }
+
+    /// Whether each create from `creator` is loaded private, whatever its label
+    /// says: the creator carries the private-image tree attribute
+    /// ([`jobs::TreeAttrs::private_image`]), which never changes once its
+    /// entry is inserted.
+    #[must_use]
+    pub fn creates_private(&self, creator: u64) -> bool
+    {
+        self.find_by_badge(creator)
+            .is_some_and(|e| e.tree.attrs.private_image)
+    }
+
+    /// Whether the live process `badge` may declare itself undebuggable or
+    /// core-less (`DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`), or create a child
+    /// restored with either declaration.
+    ///
+    /// # Errors
+    /// `INVALID_BADGE` when no live entry holds the badge; `UNAUTHORIZED`
+    /// when it carries the no-opt-out tree attribute
+    /// ([`jobs::TreeAttrs::no_opt_out`]).
+    pub fn opt_out(&self, badge: u64) -> Result<(), u64>
+    {
+        let entry = self
+            .find_by_badge(badge)
+            .ok_or(ipc::procmgr_errors::INVALID_BADGE)?;
+        if entry.tree.attrs.no_opt_out
+        {
+            return Err(ipc::procmgr_errors::UNAUTHORIZED);
+        }
+        Ok(())
     }
 
     /// Mark the live entry whose badge matches as on the core path, the

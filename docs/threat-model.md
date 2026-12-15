@@ -310,7 +310,9 @@ service executes as built, since procmgr verified it.
   block (`AppTarget::decode`), a creator's decode of its `QUERY_IDENTITY` answer
   (`IdentityAnswer::decode`), its `NARROW` request (`NarrowRequest::decode`), its `INTERRUPT`
   and `EXIT_AS` requests (`InterruptRequest::decode`, `ExitAsRequest::decode`), its `INSTALL_VIEW`
-  round (`InstallRound::decode`), a process's decode
+  round (`InstallRound::decode`), its `CONFIGURE_TREE` round (`TreeRound::decode`) and `LIST_JOBS`
+  request (`list_jobs_after`), a job root holder's decode of a `LIST_JOBS` reply (`unpack_job_entry`),
+  a process's decode
   of its `TAKE_EVENTS` reply (`TakenEvents::decode`), an observer's decode of its events
   (`ObserverEvent::decode`), logd's sink control and flush requests and a client's
   decode of their replies, memmgr's grant reply and label classes, a stream label, vfsd's boot

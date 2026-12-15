@@ -1687,14 +1687,16 @@ pub(crate) fn open_holds(words: &[u64])
     };
     assert!(well_formed, "an ill-formed open was taken");
     assert_eq!(Some(got_len), len, "an open's name read at another length");
-    let packed = sessiond_labels::pack_open(nonce, bytes.get(..got_len).unwrap_or_default());
-    assert_eq!(
-        packed
-            .as_ref()
-            .and_then(|(packed, count)| packed.get(..*count)),
-        Some(words),
-        "an open does not round-trip"
-    );
+    // A refused pack is no words, which no read open is.
+    let (packed, count) =
+        sessiond_labels::pack_open(nonce, bytes.get(..got_len).unwrap_or_default())
+            .unwrap_or_default();
+    assert_eq!(count, words.len(), "an open packed to another word count");
+    // Word by word, so the proof's unwind bound covers the comparison.
+    for (got, want) in packed.iter().zip(words)
+    {
+        assert_eq!(got, want, "an open does not round-trip");
+    }
 }
 
 /// A name [`unpack_name`] reads, which [`name_holds`] holds to its

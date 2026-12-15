@@ -625,6 +625,10 @@ fn synthesise_svctest_large_bin(ctx: &BuildContext) -> Result<PathBuf>
 
 const SVCTEST_BENCH_BIN_SIZE: usize = 65536;
 
+/// The path of `bench.bin`, relative to the sysroot and to the root partition, whose files
+/// the root partition places first (`crate::disk`).
+pub const BENCH_BIN: &str = "system/tests/data/bench.bin";
+
 /// Emit `/system/tests/data/bench.bin`, a 64 KiB deterministic fixture
 /// consumed by `fsbench` (the `FS_READ` vs `FS_READ_FRAME` crossover
 /// benchmark) and held open by svctest's per-open eviction phase. Filled with a byte-position-derived pattern so any
@@ -633,7 +637,7 @@ const SVCTEST_BENCH_BIN_SIZE: usize = 65536;
 /// Returns the destination path (kept through the prune pass).
 fn synthesise_svctest_bench_bin(ctx: &BuildContext) -> Result<PathBuf>
 {
-    let dst = ctx.sysroot.join("system/tests/data/bench.bin");
+    let dst = ctx.sysroot.join(BENCH_BIN);
     if dst.exists()
     {
         return Ok(dst);

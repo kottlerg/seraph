@@ -10,7 +10,9 @@
 //! type rule: [`geometry`] lays a volume out as FAT16 when that gives it 4085 to 65524
 //! clusters and as FAT32 when that gives it 65525 or more, and refuses a size neither admits.
 //! Clusters are [`CLUSTER_BYTES`] and the data region starts on a cluster boundary. Each file's
-//! and directory's clusters are contiguous, allocated in the order of the tree, and every
+//! and directory's clusters are contiguous. The files the caller places first take the data
+//! region's first clusters, in the order it lists them, and everything else follows in the order
+//! of the tree, so where a placed file lies does not move with what the tree holds. Every
 //! timestamp is 1980-01-01 00:00:00, so two writes of one tree are byte-identical. A name that
 //! is an upper-case 8.3 name is stored as its short entry alone; any other takes a long-name
 //! run and a short name unique in its directory.
@@ -19,7 +21,7 @@
 //! slots and their checksum, and the short names' numeric tails) are `fatfs-parse`'s. In-tree
 //! code replaces a registry crate here (`docs/coding-standards.md` § Dependencies).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -52,7 +54,7 @@ const FSINFO_SECTOR: u16 = 1;
 /// The FAT32 backup boot sector; the backup `FSInfo` sector follows it.
 const BACKUP_BOOT_SECTOR: u16 = 6;
 
-/// The first data cluster, which holds a FAT32 volume's root directory.
+/// The first data cluster, where allocation starts.
 const FIRST_CLUSTER: u32 = 2;
 
 /// Fewest clusters of a FAT32 volume: the type rule makes a volume with fewer FAT16.
@@ -346,14 +348,19 @@ pub enum Kind
 /// `offset`: sectors of `bytes_per_sector` bytes, laid out as [`geometry`] says, and the
 /// volume serial number `volume_id`.
 ///
+/// Each file of `first`, a path relative to the volume's root, takes the data region's first
+/// clusters, in the order `first` lists them, before anything else of the tree (a FAT32 root
+/// directory included); a path at which `root` holds no file is skipped, since a volume need
+/// not hold every file its caller places first.
+///
 /// The volume's bytes must be zero, as those of a new image are: the writer writes only the
 /// sectors that hold something.
 ///
 /// # Errors
 /// Fails as [`geometry`] does; when a name cannot be stored ([`short_names`]); when the tree
 /// does not fit the volume, or its root does not fit a FAT16 root directory area; when a file
-/// exceeds a FAT file's `u32` size or does not hold the bytes its entry gives; and on an I/O
-/// error.
+/// exceeds a FAT file's `u32` size or does not hold the bytes its entry gives; when `first`
+/// lists a path twice; and on an I/O error.
 pub fn write_volume<W: Write + Seek>(
     image: &mut W,
     offset: u64,
@@ -361,6 +368,7 @@ pub fn write_volume<W: Write + Seek>(
     bytes_per_sector: u16,
     volume_id: u32,
     root: &[Entry],
+    first: &[&Path],
 ) -> Result<()>
 {
     let geo = geometry(volume_bytes, bytes_per_sector)?;
@@ -368,19 +376,58 @@ pub fn write_volume<W: Write + Seek>(
         geo,
         fat: empty_fat(&geo)?,
         next: FIRST_CLUSTER,
+        placed: BTreeMap::new(),
         image,
         offset,
         volume_bytes,
     };
-    match geo.variant
+    writer.place_first(root, first)?;
+    let top = Path::new("");
+    // The cluster a FAT32 boot sector names as the root directory; a FAT16 root has none.
+    let root_cluster = match geo.variant
     {
-        Variant::Fat16 => writer.fixed_root(root)?,
-        Variant::Fat32 =>
+        Variant::Fat16 =>
         {
-            writer.directory(root, None)?;
+            writer.fixed_root(root, top)?;
+            0
+        }
+        Variant::Fat32 => writer.directory(root, None, top)?,
+    };
+    writer.finish(volume_id, root_cluster)
+}
+
+/// The host path and length of the file at `path`, relative to the volume's root, in `root`;
+/// `None` when no file is there.
+fn find_file<'a>(root: &'a [Entry], path: &Path) -> Option<(&'a Path, u64)>
+{
+    let mut level = root;
+    let mut found = None;
+    for component in path.components()
+    {
+        let entry = level
+            .iter()
+            .find(|entry| component.as_os_str() == entry.name.as_str())?;
+        found = None;
+        match &entry.kind
+        {
+            Kind::Dir(children) => level = children,
+            Kind::File { path, len } =>
+            {
+                found = Some((path.as_path(), *len));
+                level = &[];
+            }
         }
     }
-    writer.finish(volume_id)
+    found
+}
+
+/// Byte offset, from the volume's start, of the first data cluster of a `volume_bytes`-byte
+/// volume of `bytes_per_sector`-byte sectors: where the first file placed first lies.
+#[cfg(test)]
+pub fn first_cluster_offset(volume_bytes: u64, bytes_per_sector: u16) -> u64
+{
+    let geo = geometry(volume_bytes, bytes_per_sector).unwrap();
+    geo.sector_offset(geo.data_start)
 }
 
 /// A FAT copy of `geo` whose only entries in use are the two reserved ones.
@@ -408,6 +455,9 @@ struct Writer<'a, W>
     fat: Vec<u8>,
     /// The next cluster to allocate; every cluster before it is in use.
     next: u32,
+    /// The first cluster of each file placed first, by its path relative to the volume's root,
+    /// until the walk of the tree writes its entry.
+    placed: BTreeMap<PathBuf, u32>,
     image: &'a mut W,
     /// Byte offset of the volume in `image`.
     offset: u64,
@@ -519,10 +569,34 @@ impl<W: Write + Seek> Writer<'_, W>
         Ok(first)
     }
 
+    /// Allocate and write, before the tree, each file of `first` that `root` holds, in the
+    /// order `first` lists them, so that they take the data region's first clusters; the walk
+    /// of the tree then names those clusters in their entries ([`Self::entries`]).
+    fn place_first(&mut self, root: &[Entry], first: &[&Path]) -> Result<()>
+    {
+        for &path in first
+        {
+            let Some((host, len)) = find_file(root, path)
+            else
+            {
+                continue;
+            };
+            ensure!(
+                !self.placed.contains_key(path),
+                "{} is placed first twice",
+                path.display()
+            );
+            let cluster = self.file(host, len)?;
+            self.placed.insert(path.to_path_buf(), cluster);
+        }
+        Ok(())
+    }
+
     /// Write a clustered directory holding `entries`, and everything under it; returns its
     /// first cluster. `parent` is the cluster its `..` entry names (0 for the root), or
-    /// `None` for a FAT32 root directory, which has no `.` and `..` entries.
-    fn directory(&mut self, entries: &[Entry], parent: Option<u32>) -> Result<u32>
+    /// `None` for a FAT32 root directory, which has no `.` and `..` entries. `at` is its
+    /// path relative to the volume's root.
+    fn directory(&mut self, entries: &[Entry], parent: Option<u32>, at: &Path) -> Result<u32>
     {
         let names = short_names(entries)?;
         let dots = if parent.is_some() { 2 } else { 0 };
@@ -547,15 +621,16 @@ impl<W: Write + Seek> Writer<'_, W>
             }
             None => 0,
         };
-        self.entries(entries, &names, this, &mut dir)?;
+        self.entries(entries, &names, this, at, &mut dir)?;
         dir.resize(clusters.saturating_mul(cluster), 0);
         let at = self.cluster_offset(first)?;
         self.write_at(at, &dir)?;
         Ok(first)
     }
 
-    /// Write the FAT16 fixed root directory holding `entries`, and everything under it.
-    fn fixed_root(&mut self, entries: &[Entry]) -> Result<()>
+    /// Write the FAT16 fixed root directory holding `entries`, and everything under it; `at`
+    /// is the volume root's path, which its entries' paths start from.
+    fn fixed_root(&mut self, entries: &[Entry], at: &Path) -> Result<()>
     {
         let names = short_names(entries)?;
         let capacity = usize::from(self.geo.variant.root_entries());
@@ -569,19 +644,22 @@ impl<W: Write + Seek> Writer<'_, W>
             "the root directory's {slots} entries exceed the {capacity} of a FAT16 root"
         );
         let mut dir = Vec::with_capacity(capacity.saturating_mul(ENTRY_BYTES));
-        self.entries(entries, &names, 0, &mut dir)?;
-        let at = self.geo.sector_offset(self.geo.root_area());
-        self.write_at(at, &dir)
+        self.entries(entries, &names, 0, at, &mut dir)?;
+        let area = self.geo.sector_offset(self.geo.root_area());
+        self.write_at(area, &dir)
     }
 
     /// Write everything under `entries`, then append their directory entries to `dir`: each
     /// one's long-name slots, then its short entry. `this` is the cluster of the directory
-    /// that holds them, which a subdirectory's `..` entry names.
+    /// that holds them, which a subdirectory's `..` entry names, and `at` its path relative to
+    /// the volume's root. A file placed first ([`Self::place_first`]) keeps the clusters it
+    /// took.
     fn entries(
         &mut self,
         entries: &[Entry],
         names: &[Name],
         this: u32,
+        at: &Path,
         dir: &mut Vec<u8>,
     ) -> Result<()>
     {
@@ -589,10 +667,18 @@ impl<W: Write + Seek> Writer<'_, W>
         {
             let (attr, cluster, size) = match &entry.kind
             {
-                Kind::Dir(children) => (ATTR_DIRECTORY, self.directory(children, Some(this))?, 0),
+                Kind::Dir(children) =>
+                {
+                    let cluster = self.directory(children, Some(this), &at.join(&entry.name))?;
+                    (ATTR_DIRECTORY, cluster, 0)
+                }
                 Kind::File { path, len } =>
                 {
-                    let cluster = self.file(path, *len)?;
+                    let cluster = match self.placed.remove(&at.join(&entry.name))
+                    {
+                        Some(cluster) => cluster,
+                        None => self.file(path, *len)?,
+                    };
                     (
                         ATTR_ARCHIVE,
                         cluster,
@@ -606,11 +692,11 @@ impl<W: Write + Seek> Writer<'_, W>
     }
 
     /// Write the boot sector, on FAT32 its `FSInfo` sector and both backups, and every FAT
-    /// copy.
-    fn finish(mut self, volume_id: u32) -> Result<()>
+    /// copy. `root_cluster` is a FAT32 root directory's first cluster.
+    fn finish(mut self, volume_id: u32, root_cluster: u32) -> Result<()>
     {
         let geo = self.geo;
-        let boot = boot_sector(&geo, volume_id)?;
+        let boot = boot_sector(&geo, volume_id, root_cluster)?;
         self.write_at(0, &boot)?;
         if geo.variant == Variant::Fat32
         {
@@ -638,9 +724,10 @@ impl<W: Write + Seek> Writer<'_, W>
 }
 
 /// The boot sector of a volume of `geo` with the serial number `volume_id`: a jump over the
-/// parameter block, the BIOS parameter block and its FAT16 or FAT32 extension, no boot code,
-/// and the boot signature at bytes 510 and 511.
-fn boot_sector(geo: &Geometry, volume_id: u32) -> Result<Vec<u8>>
+/// parameter block, the BIOS parameter block and its FAT16 or FAT32 extension (whose root
+/// directory starts at `root_cluster`), no boot code, and the boot signature at bytes 510 and
+/// 511.
+fn boot_sector(geo: &Geometry, volume_id: u32, root_cluster: u32) -> Result<Vec<u8>>
 {
     let sector = usize::from(geo.bytes_per_sector);
     let mut b = Vec::with_capacity(sector);
@@ -682,7 +769,7 @@ fn boot_sector(geo: &Geometry, volume_id: u32) -> Result<Vec<u8>>
         // Every FAT copy mirrored, file-system version 0.0.
         b.extend_from_slice(&0u16.to_le_bytes());
         b.extend_from_slice(&0u16.to_le_bytes());
-        b.extend_from_slice(&FIRST_CLUSTER.to_le_bytes());
+        b.extend_from_slice(&root_cluster.to_le_bytes());
         b.extend_from_slice(&FSINFO_SECTOR.to_le_bytes());
         b.extend_from_slice(&BACKUP_BOOT_SECTOR.to_le_bytes());
         b.extend_from_slice(&[0u8; 12]);
@@ -1099,7 +1186,7 @@ mod tests
             {
                 let geo = geometry(mib * MIB, sector).unwrap();
                 let Ok(bpb) = fat_parse::parse_bpb_geometry(
-                    &boot_sector(&geo, 7).unwrap(),
+                    &boot_sector(&geo, 7, FIRST_CLUSTER).unwrap(),
                     u32::from(sector),
                     mib * MIB / u64::from(sector),
                 )
@@ -1268,7 +1355,7 @@ mod tests
                 let (root, want) = tree(&scratch);
                 let offset = 3 * u64::from(sector);
                 let mut img = image(&scratch, offset + mib * MIB + 4096);
-                write_volume(&mut img, offset, mib * MIB, sector, 0x1234_5678, &root).unwrap();
+                write_volume(&mut img, offset, mib * MIB, sector, 0x1234_5678, &root, &[]).unwrap();
                 assert_eq!(
                     read_volume(&mut img, offset, u32::from(sector)).unwrap(),
                     want,
@@ -1298,7 +1385,7 @@ mod tests
         let scratch = Scratch::new("fsinfo");
         let (root, _) = tree(&scratch);
         let mut img = Cursor::new(vec![0u8; usize::try_from(300 * MIB).unwrap()]);
-        write_volume(&mut img, 0, 300 * MIB, 512, 1, &root).unwrap();
+        write_volume(&mut img, 0, 300 * MIB, 512, 1, &root, &[]).unwrap();
         let bytes = img.into_inner();
         let info = &bytes[512..1024];
         assert_eq!(&info[..4], b"RRaA");
@@ -1321,6 +1408,56 @@ mod tests
         assert_eq!(bytes[512..1024], bytes[7 * 512..8 * 512]);
     }
 
+    // Defect caught: a file placed first allocated in the order of the tree instead, so its
+    // clusters, and the FAT sector its chain lies in, move with every file the tree puts before
+    // it; or a FAT32 boot sector naming cluster 2 as the root directory once a placed file holds
+    // it.
+    #[test]
+    fn a_file_placed_first_takes_the_first_clusters_whatever_the_tree_puts_before_it()
+    {
+        for sector in [512u16, 4096]
+        {
+            for mib in [64, 300]
+            {
+                let scratch = Scratch::new(&format!("first-{sector}-{mib}"));
+                let (mut root, mut want) = tree(&scratch);
+                let placed: Vec<u8> = (0..4 * CLUSTER_BYTES + 7)
+                    .map(|i| u8::try_from(i % 241).unwrap())
+                    .collect();
+                root.push(dir("zz", vec![scratch.file("placed.bin", &placed)]));
+                want.insert("/zz".to_owned(), Node::Dir);
+                want.insert("/zz/placed.bin".to_owned(), Node::File(placed.clone()));
+                let mut img = image(&scratch, mib * MIB);
+                // A path the tree holds no file at is skipped.
+                let first = [Path::new("zz/placed.bin"), Path::new("zz/absent.bin")];
+                write_volume(&mut img, 0, mib * MIB, sector, 1, &root, &first).unwrap();
+                assert_eq!(
+                    read_volume(&mut img, 0, u32::from(sector)).unwrap(),
+                    want,
+                    "{mib} MiB, {sector}"
+                );
+                let geo = geometry(mib * MIB, sector).unwrap();
+                let mut head = vec![0u8; placed.len()];
+                img.seek(SeekFrom::Start(geo.sector_offset(geo.data_start)))
+                    .unwrap();
+                img.read_exact(&mut head).unwrap();
+                assert!(head == placed, "{mib} MiB, {sector}");
+            }
+        }
+    }
+
+    // Defect caught: a path placed first twice allocated twice, leaving the first allocation's
+    // clusters in use and named by no entry.
+    #[test]
+    fn a_path_placed_first_twice_is_refused()
+    {
+        let scratch = Scratch::new("first-twice");
+        let root = vec![scratch.file("ONE", b"one")];
+        let mut img = Cursor::new(vec![0u8; usize::try_from(17 * MIB).unwrap()]);
+        let one = Path::new("ONE");
+        write_volume(&mut img, 0, 17 * MIB, 512, 0, &root, &[one, one]).unwrap_err();
+    }
+
     #[test]
     fn two_writes_of_a_tree_are_byte_identical()
     {
@@ -1328,7 +1465,7 @@ mod tests
         let (root, _) = tree(&scratch);
         let write = || {
             let mut img = Cursor::new(vec![0u8; usize::try_from(64 * MIB).unwrap()]);
-            write_volume(&mut img, 0, 64 * MIB, 512, 9, &root).unwrap();
+            write_volume(&mut img, 0, 64 * MIB, 512, 9, &root, &[]).unwrap();
             img.into_inner()
         };
         assert!(write() == write());
@@ -1343,11 +1480,11 @@ mod tests
             .map(|i| dir(&format!("D{i}"), Vec::new()))
             .collect();
         let mut img = Cursor::new(vec![0u8; usize::try_from(17 * MIB).unwrap()]);
-        write_volume(&mut img, 0, 17 * MIB, 512, 0, &root).unwrap_err();
+        write_volume(&mut img, 0, 17 * MIB, 512, 0, &root, &[]).unwrap_err();
         let root: Vec<Entry> = (0..512)
             .map(|i| dir(&format!("D{i}"), Vec::new()))
             .collect();
-        write_volume(&mut img, 0, 17 * MIB, 512, 0, &root).unwrap();
+        write_volume(&mut img, 0, 17 * MIB, 512, 0, &root, &[]).unwrap();
         // More data than the volume's clusters hold.
         let path = scratch.0.join("large");
         File::create(&path).unwrap().set_len(17 * MIB).unwrap();
@@ -1358,7 +1495,7 @@ mod tests
                 len: 17 * MIB,
             },
         }];
-        write_volume(&mut img, 0, 17 * MIB, 512, 0, &root).unwrap_err();
+        write_volume(&mut img, 0, 17 * MIB, 512, 0, &root, &[]).unwrap_err();
         // A file shorter than its entry says.
         let path = scratch.0.join("short");
         fs::write(&path, b"abc").unwrap();
@@ -1366,6 +1503,6 @@ mod tests
             name: "SHORT".to_owned(),
             kind: Kind::File { path, len: 4 },
         }];
-        write_volume(&mut img, 0, 17 * MIB, 512, 0, &root).unwrap_err();
+        write_volume(&mut img, 0, 17 * MIB, 512, 0, &root, &[]).unwrap_err();
     }
 }

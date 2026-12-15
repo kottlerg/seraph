@@ -227,7 +227,18 @@ struct FatSource
     /// Which files under `dir` the volume holds: every one, or, for the root
     /// and data partitions, those [`Keep`] says.
     keep: Option<Keep>,
+    /// Paths relative to `dir` of the files the volume places first, in the
+    /// data region's first clusters ([`fat::write_volume`]).
+    first: &'static [&'static str],
 }
+
+/// The files the root partition places first: `bench.bin`, whose 16 clusters
+/// then lie at a fixed place, their chain inside the first FAT sector, whatever
+/// else the image holds. fatfs keeps one FAT sector cached as it walks a chain,
+/// so `fsbench`'s read of a chain that crossed into a second sector would count
+/// that sector's reads, and its gated counts would move with the files the tree
+/// puts before `system/tests/data/`.
+const ROOT_FIRST: &[&str] = &[crate::sysroot::BENCH_BIN];
 
 /// Which files of the root or the data partition's host directory the volume
 /// holds: those the image's kind holds ([`Image::holds`]) by their install
@@ -521,11 +532,12 @@ fn author_images(
 ) -> Result<()>
 {
     let [on_esp, on_root, on_data] = split_substitutes(&sources.substitutes)?;
-    let fat = |dir: &Path, substitutes, keep| {
+    let fat = |dir: &Path, substitutes, keep, first| {
         Contents::Fat(FatSource {
             dir: dir.to_path_buf(),
             substitutes,
             keep,
+            first,
         })
     };
     let keep = |prefix| {
@@ -540,7 +552,7 @@ fn author_images(
         unique_guid: ESP_UNIQUE_GUID,
         bytes: ESP_PARTITION_SIZE,
         attributes: 0,
-        contents: fat(&sources.esp, on_esp, None),
+        contents: fat(&sources.esp, on_esp, None, &[]),
     };
     let root = Volume {
         name: "ROOT",
@@ -548,7 +560,7 @@ fn author_images(
         unique_guid: ROOT_UNIQUE_GUID,
         bytes: ROOT_PARTITION_SIZE,
         attributes: 0,
-        contents: fat(&sources.root, on_root, keep("")),
+        contents: fat(&sources.root, on_root, keep(""), ROOT_FIRST),
     };
     // The owners' tree is written to the root partition only as the decoy
     // (host_tree, root_carries_decoy).
@@ -558,7 +570,7 @@ fn author_images(
         unique_guid: DATA_UNIQUE_GUID,
         bytes: DATA_PARTITION_SIZE,
         attributes: 0,
-        contents: fat(&sources.data, on_data, keep("data/owners/")),
+        contents: fat(&sources.data, on_data, keep("data/owners/"), &[]),
     };
     let swap = Volume {
         name: "SWAP",
@@ -989,8 +1001,8 @@ fn write_gpt(
 /// `image_path`, its sectors `block_size` bytes and its serial number the first four bytes of
 /// `unique_guid`, holding the tree under `source.dir` ([`host_tree`]), or nothing when that
 /// directory is absent, with each of `source.substitutes` in place of the file at its path
-/// ([`substitute`]). The partition's bytes are the new image's zeros, as
-/// [`fat::write_volume`] requires.
+/// ([`substitute`]), and `source.first` placed first. The partition's bytes are
+/// the new image's zeros, as [`fat::write_volume`] requires.
 fn write_fat_partition(
     image_path: &Path,
     offset: u64,
@@ -1021,6 +1033,7 @@ fn write_fat_partition(
         })?;
     }
     let [a, b, c, d, ..] = *unique_guid;
+    let first: Vec<&Path> = source.first.iter().map(Path::new).collect();
     let mut file = fs::OpenOptions::new()
         .write(true)
         .open(image_path)
@@ -1037,6 +1050,7 @@ fn write_fat_partition(
         block_size.fat_sector(),
         u32::from_le_bytes([a, b, c, d]),
         &tree,
+        &first,
     )
     .with_context(|| {
         format!(
@@ -2068,6 +2082,60 @@ mod tests
             ])
         );
         assert_eq!(held(Image::Kernel), but(EVERY));
+    }
+
+    // Defect caught: bench.bin allocated in the order of the tree, so its
+    // chain, and the FAT sector fatfs walks it through, move with every file
+    // the image puts before system/tests/data/, and fsbench's gated read
+    // counts with them.
+    #[test]
+    fn bench_bin_takes_the_root_partition_s_first_clusters_whatever_precedes_it()
+    {
+        let scratch = Scratch::new("bench-first");
+        let sysroot = scratch.0.join("sysroot");
+        let bench: Vec<u8> = (0..65536u32)
+            .map(|i| u8::try_from(i % 253).unwrap())
+            .collect();
+        for (path, bytes) in [
+            ("programs/shell", vec![1u8; 40_000]),
+            ("system/services/vfsd", vec![2u8; 100_000]),
+            ("system/tests/data/test.txt", b"seraph".to_vec()),
+            (crate::sysroot::BENCH_BIN, bench.clone()),
+        ]
+        {
+            let full = sysroot.join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(&full, bytes).unwrap();
+        }
+        let sources = Sources {
+            esp: sysroot.join("esp"),
+            root: sysroot.clone(),
+            data: sysroot.join(OWNERS_DIR),
+            substitutes: Vec::new(),
+            image: Image::Harness,
+        };
+        for block_size in [BlockSize::B512, BlockSize::B4096]
+        {
+            let main = scratch.0.join("disk.img");
+            let layout = DiskLayout {
+                block_size,
+                data: DataPlacement::MainImage,
+            };
+            author_images(
+                &main,
+                &scratch.0.join("disk-data.img"),
+                Arch::X86_64,
+                layout,
+                &sources,
+            )
+            .unwrap();
+            let first = fat::first_cluster_offset(ROOT_PARTITION_SIZE, block_size.fat_sector());
+            let at = IMAGE_MARGIN + ESP_PARTITION_SIZE + first;
+            assert!(
+                read_range(&main, at, bench.len() as u64) == bench,
+                "{block_size:?}"
+            );
+        }
     }
 
     // Defect caught: a file the record does not place written to an image, so

@@ -714,6 +714,7 @@ mod tests
                 512,
                 1,
                 &tree(dir),
+                &[],
             )
             .unwrap();
         }

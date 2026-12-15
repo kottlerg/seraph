@@ -44,6 +44,13 @@ sysroot at build time rather than storing it under `rootfs/`
 `fsbench` checks the first 64 bytes against that pattern and checks that a read starting at
 offset 4080, which straddles a page tail, returns `0xF0` first.
 
+The fixture's clusters are the first of the root partition's data region, whatever else the image
+holds ([xtask/README.md § `cargo xtask mkdisk`](../../../xtask/README.md#cargo-xtask-mkdisk)). fatfs
+walks a file's cluster chain through one cached FAT sector, so a read of a chain that crossed into a
+second sector would count that sector's reads; placed first, the 16-cluster chain lies in the
+first FAT sector at either block size, and the read counts do not move with the files a change
+adds before `/system/tests/data/`.
+
 The writes rewrite `/data/owners/svctest/fsbench-write.bin`, a scratch file `fsbench` creates beside
 the fixture, writes to 64 KiB before the first timed write, so no timed write extends the file, and
 removes once the writes end. Its pages hold byte `i % 251` at offset `i` within the page, which

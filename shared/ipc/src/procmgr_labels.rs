@@ -61,7 +61,9 @@ pub const START_PROCESS: u64 = 2;
 /// * bit `35` — [`CREATE_CONTAIN`]
 /// * bit `36` — [`CREATE_PRIVATE_IMAGE`]
 /// * bit `37` — [`CREATE_RESTORE`]
-/// * bits `[38..64]` — reserved (zero; see [`CREATE_RESERVED_MASK`])
+/// * bits `38`, `39` — reserved (zero; [`CREATE_FROM_APP`]'s own flags there)
+/// * bit `40` — [`CREATE_FATAL`]
+/// * bits `[41..64]` — reserved (zero; see [`CREATE_RESERVED_MASK`])
 ///
 /// IPC data words:
 /// * `word 0` — `file_size` (u64), as reported by the caller's `NS_LOOKUP` size hint
@@ -274,11 +276,35 @@ pub const CREATE_PRIVATE_IMAGE: u64 = 1 << 36;
 /// `services/procmgr/docs/ipc-interface.md` § Label 1: `CREATE_PROCESS`
 /// (**Restore**).
 pub const CREATE_RESTORE: u64 = 1 << 37;
-/// Still-reserved bits `[38..64]` of a create label. Procmgr rejects
+/// Label flag (bit 40) for [`CREATE_PROCESS`] / [`CREATE_FROM_FILE`]: the
+/// child is a fatal service (docs/supervision.md § Fatal Services), which
+/// procmgr records on its entry, so the bound on the requests that wait on
+/// servers their senders chose keeps it a place that no other sender takes
+/// (`process_table::client_waits`). Honoured only from the un-badged
+/// creator; procmgr refuses it from any other (`INVALID_ARGUMENT`). It
+/// grants the child that standing alone: the child's own children do not
+/// take it. init sets it on the fatal services it creates. Bits 38 and 39
+/// stay reserved here, since [`CREATE_FROM_APP`] gives them its own flags,
+/// and [`CREATE_FROM_APP`] refuses this bit ([`CREATE_APP_RESERVED_MASK`]),
+/// so no bit means two things across the create labels. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 1: `CREATE_PROCESS`
+/// (**Fatal flag**).
+pub const CREATE_FATAL: u64 = 1 << 40;
+/// Still-reserved bits of a create label: `38`, `39` and `[41..64]`. Procmgr rejects
 /// labels with any of these set (`INVALID_ARGUMENT`), so a future field
 /// addition is provably additive: existing senders are known to send
 /// zeros.
-pub const CREATE_RESERVED_MASK: u64 = !((1 << 38) - 1);
+pub const CREATE_RESERVED_MASK: u64 = !((1 << 38) - 1) & !CREATE_FATAL;
+
+// One bit means one thing across the create labels: `CREATE_PROCESS` and
+// `CREATE_FROM_FILE` refuse `CREATE_FROM_APP`'s own flags, and
+// `CREATE_FROM_APP` refuses `CREATE_FATAL`.
+const _: () = assert!(
+    CREATE_RESERVED_MASK & (CREATE_APP_INTERPRETER | CREATE_APP_OWN_PROGRAM)
+        == CREATE_APP_INTERPRETER | CREATE_APP_OWN_PROGRAM
+);
+const _: () = assert!(CREATE_APP_RESERVED_MASK & CREATE_FATAL == CREATE_FATAL);
+const _: () = assert!(CREATE_RESERVED_MASK & CREATE_FATAL == 0);
 /// Data words an [`ArgvEnvHeader`] takes in a create request.
 pub const ARGV_ENV_HEADER_WORDS: usize = 4;
 /// The first data word of a create request after its fixed word 0, the

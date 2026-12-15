@@ -14,15 +14,19 @@
 //! (services/procmgr/docs/ipc-interface.md § Requests that wait on a sender's
 //! server).
 //!
-//! One of the [`WAITS_MAX`] places is kept for the senders whose budget node
-//! is a system-reserve node, the core's (init, devmgr, vfsd, svcmgr and the
-//! services and drivers created in the reserve): the others are admitted
-//! only while fewer than [`OTHERS_MAX`] of their requests are in flight. A
-//! refused sender asks again after a pause, and a place freed meanwhile goes
-//! to whichever sender asks first, so the others' requests can hold each
-//! other off; they never hold a reserve sender off. The total is reached only
-//! with a reserve sender's request in flight, so a reserve sender is refused
-//! only by its own request or by the core's.
+//! One of the [`WAITS_MAX`] places is kept for the fatal services
+//! (docs/supervision.md § Fatal Services), the senders procmgr records as
+//! fatal at create (`ProcessEntry::fatal`, which only the un-badged creator
+//! may ask) and badge 0, init's and svcmgr's un-badged cap: every other
+//! sender is admitted only while fewer than [`OTHERS_MAX`] of the other
+//! senders' requests are in flight. A refused sender asks again after a pause,
+//! and a place freed meanwhile goes to whichever sender asks first, so the
+//! other senders can hold each other off; they never hold a fatal service off.
+//! The total is reached only with a fatal service's request in flight, so a
+//! fatal service is refused only by its own request or by another fatal
+//! service's. The fatal services share that one place, and badge 0 is one
+//! sender for init and svcmgr alike: they trust one another, and each of
+//! their requests ends within its own bounds, so the wait for it ends too.
 //!
 //! A refusal gives the request's capabilities back ([`refuse_busy`]) and
 //! keeps none of them.
@@ -35,8 +39,8 @@
 /// main checks against its own constant.
 pub const WAITS_MAX: usize = 3;
 
-/// The most requests in flight of senders outside the system reserve: one
-/// place of [`WAITS_MAX`] is kept for the reserve senders.
+/// The most requests in flight of senders other than the fatal services: one
+/// place of [`WAITS_MAX`] is kept for the fatal services.
 pub const OTHERS_MAX: usize = WAITS_MAX - 1;
 
 /// Why [`ClientWaits::enter`] refused a request.
@@ -45,18 +49,18 @@ pub enum WaitRefusal
 {
     /// The sender has a request in flight already.
     SenderBusy,
-    /// [`WAITS_MAX`] requests are in flight, or, for a sender outside the
-    /// system reserve, [`OTHERS_MAX`] of such senders' are.
+    /// [`WAITS_MAX`] requests are in flight, or, for a sender other than
+    /// the fatal services, [`OTHERS_MAX`] of such senders' are.
     Full,
 }
 
-/// Where a sender's budget node stands: in the system reserve or outside it
-/// (`ProcessEntry::reserve`, and the un-badged creator's reserve standing).
+/// What a sender is to the bound: a fatal service (`ProcessEntry::fatal`,
+/// or badge 0) or another sender.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Standing
 {
-    /// The sender's budget node is a system-reserve node.
-    Reserve,
+    /// The sender is a fatal service.
+    Fatal,
     /// It is not.
     Other,
 }
@@ -67,7 +71,7 @@ struct Sender
 {
     /// Its badge.
     badge: u64,
-    /// Where its budget node stands.
+    /// What it is to the bound.
     standing: Standing,
 }
 
@@ -91,14 +95,14 @@ impl ClientWaits
     }
 
     /// Count a request of the sender `badge` in flight, until
-    /// [`Self::leave`]; `standing` is where the sender's budget node stands.
+    /// [`Self::leave`]; `standing` is what the sender is to the bound.
     ///
     /// # Errors
     ///
     /// [`WaitRefusal::SenderBusy`] when the sender has one in flight, and
     /// otherwise [`WaitRefusal::Full`] when [`WAITS_MAX`] requests are, or,
-    /// for a sender outside the reserve, [`OTHERS_MAX`] of such senders'
-    /// are; nothing is counted then.
+    /// for a sender other than the fatal services, [`OTHERS_MAX`] of such
+    /// senders' are; nothing is counted then.
     pub fn enter(&mut self, badge: u64, standing: Standing) -> Result<(), WaitRefusal>
     {
         let in_flight = self.senders.iter().flatten();
@@ -238,7 +242,7 @@ mod tests
     #[test]
     fn a_sender_has_one_request_in_flight()
     {
-        for standing in [Standing::Other, Standing::Reserve]
+        for standing in [Standing::Other, Standing::Fatal]
         {
             let mut waits = ClientWaits::new();
             assert_eq!(waits.enter(7, standing), Ok(()));
@@ -257,25 +261,26 @@ mod tests
         let mut waits = ClientWaits::new();
         for badge in 1..=WAITS_MAX as u64
         {
-            assert_eq!(waits.enter(badge, Standing::Reserve), Ok(()));
+            assert_eq!(waits.enter(badge, Standing::Fatal), Ok(()));
         }
-        assert_eq!(waits.enter(9, Standing::Reserve), Err(WaitRefusal::Full));
+        assert_eq!(waits.enter(9, Standing::Fatal), Err(WaitRefusal::Full));
         assert_eq!(waits.enter(10, Standing::Other), Err(WaitRefusal::Full));
         // The sender's own request in flight is the refusal it is given.
         assert_eq!(
-            waits.enter(1, Standing::Reserve),
+            waits.enter(1, Standing::Fatal),
             Err(WaitRefusal::SenderBusy)
         );
         waits.leave(2);
-        assert_eq!(waits.enter(9, Standing::Reserve), Ok(()));
+        assert_eq!(waits.enter(9, Standing::Fatal), Ok(()));
     }
 
-    // Defect caught: senders outside the system reserve that keep requests
+    // Defect caught: senders other than the fatal services (programs, and
+    // drivers and services a crafted input compromised) that keep requests
     // stalled in flight and ask again the moment a place frees, taking every
-    // place and holding off the core's creates and reads (svcmgr's restarts,
-    // vfsd's drivers, init's start of svcmgr) without bound.
+    // place and holding off the fatal services' creates and reads (svcmgr's
+    // restarts, vfsd's drivers, init's start of svcmgr) without bound.
     #[test]
-    fn senders_outside_the_reserve_never_take_the_reserve_senders_place()
+    fn other_senders_never_take_the_fatal_services_place()
     {
         let mut waits = ClientWaits::new();
         for badge in 1..=OTHERS_MAX as u64
@@ -283,14 +288,14 @@ mod tests
             assert_eq!(waits.enter(badge, Standing::Other), Ok(()));
         }
         assert_eq!(waits.enter(9, Standing::Other), Err(WaitRefusal::Full));
-        assert_eq!(waits.enter(20, Standing::Reserve), Ok(()));
+        assert_eq!(waits.enter(20, Standing::Fatal), Ok(()));
         waits.leave(1);
-        // A place an outside sender freed goes to another outside sender, or
-        // to a reserve sender, but never leaves the reserve senders none.
+        // A place another sender freed goes to another such sender, or to a
+        // fatal service, but never leaves the fatal services none.
         assert_eq!(waits.enter(9, Standing::Other), Ok(()));
         assert_eq!(waits.enter(10, Standing::Other), Err(WaitRefusal::Full));
         waits.leave(20);
-        assert_eq!(waits.enter(21, Standing::Reserve), Ok(()));
+        assert_eq!(waits.enter(21, Standing::Fatal), Ok(()));
     }
 
     /// The badges the sequence test draws senders from: two more than
@@ -298,9 +303,9 @@ mod tests
     /// left out.
     const BADGES: u64 = WAITS_MAX as u64 + 2;
 
-    /// Whether the sequence test's sender `badge` is a reserve sender: the
-    /// first two, so a reserve sender can be refused by another's request.
-    fn reserve_badge(badge: u64) -> bool
+    /// Whether the sequence test's sender `badge` is a fatal service: the
+    /// first two, so a fatal service can be refused by another's request.
+    fn fatal_badge(badge: u64) -> bool
     {
         badge <= 2
     }
@@ -308,9 +313,9 @@ mod tests
     /// The standing of the sequence test's sender `badge`.
     fn standing(badge: u64) -> Standing
     {
-        if reserve_badge(badge)
+        if fatal_badge(badge)
         {
-            Standing::Reserve
+            Standing::Fatal
         }
         else
         {
@@ -331,9 +336,9 @@ mod tests
     // Defect caught: a table whose count drifts from the requests in flight
     // (a refusal that counts, a leave that frees another sender's slot or
     // none, a slot never freed), so that the bound admits two requests of one
-    // sender, a fourth in all or a third from outside the reserve, refuses a
+    // sender, a fourth in all or a third from the other senders, refuses a
     // sender once the requests that caused the refusal have ended, or refuses
-    // a reserve sender while no other reserve sender's request is in flight.
+    // a fatal service while no other fatal service's request is in flight.
     #[test]
     fn the_table_admits_exactly_what_the_bound_admits_after_any_sequence()
     {
@@ -343,7 +348,7 @@ mod tests
             let mut waits = ClientWaits::new();
             // The model: the senders with a request in flight.
             let mut model: Vec<u64> = Vec::new();
-            let others = |model: &Vec<u64>| model.iter().filter(|&&b| !reserve_badge(b)).count();
+            let others = |model: &Vec<u64>| model.iter().filter(|&&b| !fatal_badge(b)).count();
             let mut code = sequence;
             for _ in 0..STEPS
             {
@@ -351,12 +356,12 @@ mod tests
                 code /= ops;
                 if enter
                 {
-                    let reserve = reserve_badge(badge);
+                    let fatal = fatal_badge(badge);
                     let expected = if model.contains(&badge)
                     {
                         Err(WaitRefusal::SenderBusy)
                     }
-                    else if model.len() >= WAITS_MAX || (!reserve && others(&model) >= OTHERS_MAX)
+                    else if model.len() >= WAITS_MAX || (!fatal && others(&model) >= OTHERS_MAX)
                     {
                         Err(WaitRefusal::Full)
                     }
@@ -367,13 +372,13 @@ mod tests
                     };
                     let got = waits.enter(badge, standing(badge));
                     assert_eq!(got, expected, "sequence {sequence}");
-                    if reserve && got == Err(WaitRefusal::Full)
+                    if fatal && got == Err(WaitRefusal::Full)
                     {
-                        // The total is reached only with another reserve
-                        // sender's request in flight.
+                        // The total is reached only with another fatal
+                        // service's request in flight.
                         assert!(
-                            model.iter().any(|&b| b != badge && reserve_badge(b)),
-                            "sequence {sequence}: a reserve sender held off by the others alone"
+                            model.iter().any(|&b| b != badge && fatal_badge(b)),
+                            "sequence {sequence}: a fatal service held off by the others alone"
                         );
                     }
                 }

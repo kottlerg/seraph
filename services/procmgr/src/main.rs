@@ -2211,7 +2211,8 @@ fn check_create_request<'a>(
 /// band, `CREATE_MEMORY_MAX` comes without its word, `CREATE_PHYS_ACCESS`
 /// or `CREATE_RESERVE` comes from a creator that may not ask for it, or
 /// `CREATE_RESERVE` comes with `CREATE_CHARGE_NODE`
-/// (`process_table::child_budget`).
+/// (`process_table::child_budget`), or `CREATE_FATAL` comes from a creator
+/// other than the un-badged one (`process_table::child_fatal`).
 ///
 /// Creator: badge `0` is init (the unbadged service-endpoint holder), or
 /// svcmgr's un-badged mint source, with the full baseline ceiling, and its
@@ -2255,7 +2256,10 @@ fn resolve_create_sched(
     )?;
     let budget = process_table::decode_memory_max(req, first_word)
         .and_then(|max| process_table::child_budget(label, max, &creator));
-    let budget = match budget
+    let budget = budget.and_then(|budget| {
+        process_table::child_fatal(label, &creator).map(|fatal| (budget, fatal))
+    });
+    let (budget, fatal) = match budget
     {
         Ok(budget) => budget,
         Err(refusal) =>
@@ -2271,6 +2275,7 @@ fn resolve_create_sched(
         sign_roles: creator.sign_roles,
         creator: req.badge,
         contained: label & procmgr_labels::CREATE_CONTAIN != 0,
+        fatal,
     })
 }
 

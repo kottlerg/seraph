@@ -432,8 +432,8 @@ fn create_from_file(
     };
 
     // procmgr may refuse the request BUSY while requests of other senders
-    // wait on their own servers; svcmgr waits for its answer, as it would
-    // queued on procmgr's endpoint (ipc::procmgr_busy).
+    // wait on their own servers; svcmgr asks again after a pause until it is
+    // admitted, in no arrival order (ipc::procmgr_busy).
     // SAFETY: `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { ipc::procmgr_busy::call(procmgr_ep, &mut create_msg, ipc_buf, || None) };
     if let Some(argv_env) = argv_env

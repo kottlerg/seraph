@@ -444,10 +444,11 @@ past which the create, or the verified read (`READ_VERIFIED`), fails with `IO_ER
 sender chose in the same way, each call bounded by what remains of the request's 30 s deadline
 (`APP_REQUEST_DEADLINE_MS`) as well. A sender has one of these four requests in flight at most,
 and three wait on servers their senders chose in all, so they never take the last worker, two at
-most from senders outside the system reserve, so they never take the place kept for a reserve
-sender; a request past a bound is refused `BUSY` with its caps, and its caller sends it again after
-a pause (`process_table::client_waits`; [docs/ipc-interface.md](docs/ipc-interface.md) § Requests
-that wait on a sender's server). A `SNAPSHOT`
+most from senders other than the fatal services, so they never take the place kept for the fatal
+services (recorded at their create, `CREATE_FATAL`); a request past a bound is refused `BUSY`
+with its caps, and its caller sends it again after a pause (`process_table::client_waits`;
+[docs/ipc-interface.md](docs/ipc-interface.md) § Requests that wait on a sender's server). A
+`SNAPSHOT`
 or a `CHECKPOINT` holds one worker, and the target's address space, for its capture; each call on
 the account the sender presents is bounded at `ACCOUNT_CALL_TIMEOUT_MS` (10 s) in the same way, and
 under the hold the worker calls only memmgr and writes no log line, so no held target can stall it

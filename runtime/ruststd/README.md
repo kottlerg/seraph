@@ -585,7 +585,7 @@ procmgr serves one request of a process at a time among those that wait on a ser
 chose: its verified reads and its spawns (`CREATE_FROM_FILE`), so one process's concurrent reads and
 spawns are served one after another. procmgr refuses such a request `BUSY` while another of the
 process's is in flight, or while as many as procmgr serves at once are (one fewer for a process
-outside the system reserve: the last place is kept for the core services), and hands back its
+that is not a fatal service: the last place is kept for the fatal services), and hands back its
 capabilities with the refusal. `read_verified` and `spawn` send the request again with them after a
 pause, `ipc::procmgr_busy`'s, until procmgr answers otherwise or the call deadline passes
 (`TimedOut`, § Call deadline) ([procmgr's IPC

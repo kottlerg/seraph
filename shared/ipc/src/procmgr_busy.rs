@@ -18,8 +18,8 @@
 //! otherwise or the caller's deadline passes. procmgr's admission keeps no
 //! arrival order: a freed place goes to whichever request reaches it first,
 //! so other senders that keep the places taken can hold a request off until
-//! its deadline. One place is kept for the senders in the system reserve, so
-//! senders outside it never hold a reserve sender off.
+//! its deadline. One place is kept for the fatal services, so no other sender
+//! holds a fatal service off.
 
 // Under `rustc-dep-of-std` the crate root is `no_core`, and a submodule needs
 // its own prelude import (see `recv_guard.rs`).

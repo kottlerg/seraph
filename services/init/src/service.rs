@@ -841,10 +841,13 @@ pub fn create_devmgr_with_caps(
     // the drivers it spawns at the boot/aux driver levels. Phys-class
     // (`CREATE_PHYS_ACCESS`): devmgr reads the physical bases of the frames
     // it maps for unconfined devices, and spawns the IOMMU driver phys-class
-    // (docs/device-management.md § DMA Authorisation).
+    // (docs/device-management.md § DMA Authorisation). A fatal service
+    // (`CREATE_FATAL`): procmgr keeps it a place among the requests that wait
+    // on servers their senders chose.
     let (process_handle, thread_cap) = create_from_module(
         procmgr_ep,
         procmgr_labels::CREATE_PHYS_ACCESS
+            | procmgr_labels::CREATE_FATAL
             | procmgr_labels::create_sched_bits(
                 ipc::sched_policy::DEVMGR_PRIORITY,
                 ipc::sched_policy::DEVMGR_BAND_MAX,
@@ -1215,12 +1218,15 @@ pub fn create_vfsd_with_caps(
     // span at TEMP_MAP_BASE is unmapped once the memmgr bootstrap is done.
     let argv_env = unsafe { spawn_env.argv_env(Service::Vfsd, info.aspace_cap) };
 
+    // A fatal service (`CREATE_FATAL`): procmgr keeps it a place among the
+    // requests that wait on servers their senders chose.
     let (process_handle, thread_cap) = create_from_module(
         procmgr_ep,
-        procmgr_labels::create_sched_bits(
-            ipc::sched_policy::VFSD_PRIORITY,
-            ipc::sched_policy::VFSD_PRIORITY,
-        ),
+        procmgr_labels::CREATE_FATAL
+            | procmgr_labels::create_sched_bits(
+                ipc::sched_policy::VFSD_PRIORITY,
+                ipc::sched_policy::VFSD_PRIORITY,
+            ),
         (vfsd_module_copy, vfsd_len, module_name::VFSD),
         badged_creator,
         argv_env,
@@ -1356,8 +1362,11 @@ pub fn create_svcmgr_from_file(
 
     // Caps: [file, creator, argv_env?]; the argv/env header rides in data
     // words 1..5, after the file size, and the path, the name the file is
-    // verified under, in the name block after them.
+    // verified under, in the name block after them. A fatal service
+    // (`CREATE_FATAL`): procmgr keeps it a place among the requests that wait
+    // on servers their senders chose.
     let label = procmgr_labels::CREATE_FROM_FILE
+        | procmgr_labels::CREATE_FATAL
         | procmgr_labels::create_sched_bits(
             ipc::sched_policy::SVCMGR_PRIORITY,
             ipc::sched_policy::SVCMGR_PRIORITY,
@@ -1393,8 +1402,8 @@ pub fn create_svcmgr_from_file(
     let mut msg = builder.build();
 
     // procmgr may refuse the request BUSY while requests of other senders
-    // wait on their own servers; init waits for its answer, as it would
-    // queued on procmgr's endpoint (ipc::procmgr_busy).
+    // wait on their own servers; init asks again after a pause until it is
+    // admitted, in no arrival order (ipc::procmgr_busy).
     // SAFETY: ipc_buf is the registered IPC buffer.
     let call = unsafe { ipc::procmgr_busy::call(procmgr_ep, &mut msg, ipc_buf, || None) };
     // The caps the last attempt sent, or a failed call left here: each one

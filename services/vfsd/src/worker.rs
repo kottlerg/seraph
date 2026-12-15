@@ -268,7 +268,7 @@ fn call_create_from_file(
 
     // procmgr may refuse the request BUSY while another request of vfsd's,
     // or requests of other senders, wait on their own servers; the worker
-    // waits for its answer, as it would queued on procmgr's endpoint
+    // asks again after a pause until it is admitted, in no arrival order
     // (ipc::procmgr_busy). The call moves the request's caps (see below).
     // SAFETY: ipc_buf is the thread-registered IPC buffer page.
     let create_reply =

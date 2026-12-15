@@ -1361,12 +1361,15 @@ const ADMIT_WAIT: Duration = Duration::from_secs(5);
 ///   ([`expect_busy_returns`]);
 /// - a child of svctest, another sender ([`busy_sibling_child_main`]), has a
 ///   `CREATE_FROM_FILE` and a `READ_VERIFIED` admitted.
-/// - the child then holds a create of its own, so two senders outside the
-///   system reserve hold a request each, as many as the bound admits from
-///   outside it, and the reserve-creator fixture, a sender in the reserve,
-///   still has a `CREATE_FROM_FILE` admitted and served
+/// - the child then holds a create of its own, so two senders other than the
+///   fatal services hold a request each, as many as the bound admits from
+///   them, and the reserve-creator fixture, a sender in the system reserve
+///   that is not a fatal service, is refused `BUSY` too: the place the bound
+///   keeps is the fatal services' alone
 ///   (`critical_creates::reserve_create_once`; skipped when the fixture set
-///   does not stage it).
+///   does not stage it). The host tests of `process_table::client_waits`
+///   show a fatal service admitted beside full places; svctest has no fatal
+///   sender.
 ///
 /// The server then refuses the held `FS_SESSION`, the held create fails with
 /// `IO_ERROR`, and svctest's own two requests are admitted again. Last, a
@@ -1467,8 +1470,9 @@ pub fn procmgr_concurrent_spawn_phase(_: &Caps)
 
 /// Run [`procmgr_concurrent_spawn_phase`]'s second sender (`sibling`,
 /// [`busy_sibling_child_main`]) while svctest holds a create: start it, wait
-/// for it to hold a create of its own, check that a reserve sender is still
-/// admitted, release it, and check that it exited 0.
+/// for it to hold a create of its own, check that a system-reserve sender that
+/// is not a fatal service is refused `BUSY`, release it, and check that it
+/// exited 0.
 fn second_sender_beside_held(mut sibling: std::process::Child)
 {
     use std::io::Write;
@@ -1494,18 +1498,20 @@ fn second_sender_beside_held(mut sibling: std::process::Child)
         "the second sender did not report its held create: a request of another sender was \
          refused or failed beside svctest's held create"
     );
-    // Two senders outside the system reserve now hold a request each, as many
-    // as the bound admits from outside it: a reserve sender is still admitted.
+    // Two senders other than the fatal services now hold a request each, as
+    // many as the bound admits from them: a system-reserve sender is one of
+    // them too, and is refused.
     match super::critical_creates::reserve_create_once("procmgr_concurrent_spawn")
     {
         Some(label) => assert_eq!(
             label,
-            ipc::procmgr_errors::SUCCESS,
-            "a reserve sender's CREATE_FROM_FILE beside two held requests of senders outside \
-             the reserve replied {label}, not SUCCESS"
+            ipc::procmgr_errors::BUSY,
+            "a system-reserve sender's CREATE_FROM_FILE beside two held requests of senders \
+             other than the fatal services replied {label}, not BUSY: it took the fatal \
+             services' place"
         ),
         None => super::fixtures::skip(
-            "procmgr_concurrent_spawn (reserve place)",
+            "procmgr_concurrent_spawn (fatal services' place)",
             svctest_fixtures::Fixture::ReserveCreator,
         ),
     }

@@ -120,17 +120,20 @@ procmgr bounds these requests per client as well
   (`process_table::client_waits`): one per sender badge, and `WAITS_MAX` (3, one fewer than
   `RECV_WORKERS`) in all, so one request worker never waits on such a server, whatever the
   servers do. A process's own requests of the four labels are therefore served one at a time.
-- **The reserve's place.** Of the `WAITS_MAX` places, senders outside the system reserve hold
-  `OTHERS_MAX` (2) at most; the last is kept for the senders whose budget node is a system-reserve
-  node (`ProcessEntry::reserve`, set at the create that a reserve creator asks with
-  `CREATE_RESERVE`, or that the un-badged creator, init, makes uncharged; § Label 1, **Memory max
-  and reserve**). So no number of senders outside the reserve holds a reserve sender off: the total
-  refuses one only while another reserve sender's request is in flight.
+- **The fatal services' place.** Of the `WAITS_MAX` places, the other senders hold `OTHERS_MAX`
+  (2) at most; the last is kept for the fatal services
+  ([docs/supervision.md](../../../docs/supervision.md) § Fatal Services): the senders procmgr
+  recorded as fatal at their create (`ProcessEntry::fatal`, § Label 1, **Fatal flag**), and badge
+  0, init's and svcmgr's un-badged cap. So no number of other senders holds a fatal service off: the
+  total refuses one only while another fatal service's request is in flight. The fatal services
+  share the place, and badge 0 is one sender for init and svcmgr; they trust one another, and each
+  of their requests ends within its bounds. A sender outside the set, a system-reserve driver or
+  service among them, is one of the other senders.
 - **Admission.** A request is admitted after its own checks, so a malformed or unauthorised one
   still gets its own refusal code, and before procmgr acts on any cap it carries. It stays counted
   until its handler is done with the sender's servers, and leaves the count before its reply.
-- **`BUSY`.** A request past a bound, its sender's own, the total, or the places of senders outside
-  the reserve, is refused `procmgr_errors::BUSY` (29), and nothing is done for it. The refusal is
+- **`BUSY`.** A request past a bound, its sender's own, the total, or the other senders' places, is
+  refused `procmgr_errors::BUSY` (29), and nothing is done for it. The refusal is
   the one reply of procmgr's that disposes of the caps a request delivered by returning them: it
   carries back exactly the caps the request delivered, in the order the request carried them, never
   a derived or substituted one, and no data word, so procmgr keeps nothing of the request. A refusal
@@ -142,9 +145,9 @@ procmgr bounds these requests per client as well
   doubling to at most `PAUSE_MAX_MS` (16 ms), until procmgr answers otherwise or the caller's
   deadline passes. Admission keeps no arrival order, unlike procmgr's endpoint queue: a freed place
   goes to whichever request reaches it first, which a sender that resends at once wins over one that
-  pauses. A reserve sender keeps its place against the others (above); a sender outside the reserve
-  can be held off by other senders outside it for as long as they keep their places taken, and a
-  caller's deadline then fails its request (`TimedOut`) where the endpoint queue would have served
+  pauses. A fatal service keeps its place against the others (above); any other sender can be held
+  off by the other senders for as long as they keep their places taken, and a caller's deadline
+  then fails its request (`TimedOut`) where the endpoint queue would have served
   it in turn ([docs/threat-model.md](../../../docs/threat-model.md) § IPC Handlers). A refusal that
   carries back another number of caps than the request sent fails the call (`InvalidState`), and the
   helper deletes the caps it carried. std's spawn and `read_verified`, init, svcmgr, vfsd and
@@ -154,8 +157,10 @@ svctest's `procmgr_concurrent_spawn` phase holds one of its own file creates on 
 while it is held, svctest's further file creates and verified reads are refused `BUSY`, each
 refusal carrying back the request's caps and leaving procmgr no copy, and a child of svctest,
 another sender, has a file create and a verified read admitted. The child then holds a create of
-its own, so two senders outside the system reserve fill their places, and the reserve-creator
-fixture, a reserve sender, still has a file create admitted and served. Once the stall ends,
+its own, so two senders other than the fatal services fill their places, and the reserve-creator
+fixture, a system-reserve sender that is not a fatal service, is refused `BUSY` too: the kept place
+is the fatal services' alone. The host tests of `process_table::client_waits` show a fatal service
+admitted beside full places. Once the stall ends,
 svctest's own requests are admitted again.
 
 ### Label 1: `CREATE_PROCESS`
@@ -171,7 +176,9 @@ handle (`CONFIGURE_PIPE`, `CONFIGURE_NAMESPACE`, `CONFIGURE_CREATOR`).
 |---|---|
 | label bits `[0..16]` | 1 |
 | label bits `[16..38]` | Create flags and scheduling fields (see **Pinned flag**, **Death relay**, **Containment**, **Private image**, **Restore**, **Scheduling fields**, **argv and env**, **Physical-address flag**, and **Memory max and reserve** below) |
-| label bits `[38..64]` | Reserved, zero |
+| label bits 38, 39 | Reserved, zero: `CREATE_FROM_APP`'s own flags there (§ Label 39) |
+| label bit 40 | `CREATE_FATAL` (**Fatal flag** below) |
+| label bits `[41..64]` | Reserved, zero |
 | data[0] | The object's exact length in bytes, at byte 0 of cap[0] (§ Image Verification) |
 | data[1..5] | When `CREATE_ARGV_ENV` is set: the `ArgvEnvHeader`, `args_bytes`, `args_count`, `env_bytes`, `env_count`, one `u64` each |
 | data[1], or data[5] with `CREATE_ARGV_ENV` | When `CREATE_MEMORY_MAX` is set: the child's memory max in pages (**Memory max and reserve** below) |
@@ -230,7 +237,7 @@ holds a handle to it.
 |---|---|---|
 | 1 | `INVALID_ELF` | The verified body's ELF validation or relocation failed (the TLS block's checks aside, see `OUT_OF_MEMORY`) |
 | 2 | `OUT_OF_MEMORY` | procmgr's own `CSpace` is short of its headroom and its top-up was refused ([README.md](../README.md) § CSpace headroom), or memory-cap, kernel-object, or badge allocation failed, the copy of the object among them, for a reason other than a max (`LIMIT`), the main thread's TLS block could not be built, the stack or IPC-buffer pages could not be mapped, the pager of a child that attaches a shared image or is restored could not be bound (**Pinned flag** below), or, with `CREATE_DMA_HOLD`, the room for the child's held reclaim or the derivation of its release token (the child, never started, is destroyed and its pages returned) |
-| 7 | `INVALID_ARGUMENT` | No module capability, the length is zero or past the cap's pages, no name block or a name not in the canonical form (§ Image Verification), `CREATE_DEATH_RELAY` or `CREATE_CHARGE_NODE` set without a cap of its own (**Death relay** below), reserved label bits `[38..64]` set, the scheduling fields violate the resolution rules below (band above the creator's ceiling, or priority above the resolved band), the argv and env violate the rules of **argv and env** below, `CREATE_PHYS_ACCESS` comes from a creator that is not phys-class (**Physical-address flag** below), or the request's badge names no live process or one a destroy has begun on (§ Process Tree), as when the creator's destroy begins before the child is recorded or before procmgr's reply delivers it, or a destroy marked the child itself (`DESTROY_CHILD`, or a destroy of a subtree it is in) before procmgr's reply delivered it (§ Process Tree), `CREATE_MEMORY_MAX` comes without its data word, or `CREATE_RESERVE` comes from a creator outside the system reserve or with `CREATE_CHARGE_NODE` (**Memory max and reserve** below), `CREATE_RESTORE` comes with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `CREATE_DMA_HOLD`, or memmgr takes its handle for no object handle (**Restore** below) |
+| 7 | `INVALID_ARGUMENT` | No module capability, the length is zero or past the cap's pages, no name block or a name not in the canonical form (§ Image Verification), `CREATE_DEATH_RELAY` or `CREATE_CHARGE_NODE` set without a cap of its own (**Death relay** below), reserved label bits (38, 39, `[41..64]`) set, the scheduling fields violate the resolution rules below (band above the creator's ceiling, or priority above the resolved band), the argv and env violate the rules of **argv and env** below, `CREATE_PHYS_ACCESS` comes from a creator that is not phys-class (**Physical-address flag** below), or the request's badge names no live process or one a destroy has begun on (§ Process Tree), as when the creator's destroy begins before the child is recorded or before procmgr's reply delivers it, or a destroy marked the child itself (`DESTROY_CHILD`, or a destroy of a subtree it is in) before procmgr's reply delivered it (§ Process Tree), `CREATE_MEMORY_MAX` comes without its data word, or `CREATE_RESERVE` comes from a creator outside the system reserve or with `CREATE_CHARGE_NODE` (**Memory max and reserve** below), `CREATE_FATAL` comes from a creator other than the un-badged one (**Fatal flag** below), `CREATE_RESTORE` comes with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `CREATE_DMA_HOLD`, or memmgr takes its handle for no object handle (**Restore** below) |
 | 11 | `MAP_FAILED` | The module cap, a copy frame or a segment could not be mapped |
 | 12 | `INSUFFICIENT_RIGHTS` | The module cap lacks the map right, or a rights derivation failed during segment load |
 | 14 | `ARGV_ENV_STILL_MAPPED` | A copy window of the argv and env would not unmap; the caller withholds its argv/env run (**argv and env** below) |
@@ -477,9 +484,19 @@ takes it with the registration, and a request refused before it is deleted with 
 caps. A message carries at most `MSG_CAP_SLOTS_MAX` (4) caps, so a create that sets the flag
 carries at most two of the creator endpoint, the argv/env cap and the relay.
 
+**Fatal flag.** The label's bit 40 (`CREATE_FATAL`, shared with `CREATE_FROM_FILE`) records the
+child as a fatal service, a member of the set [docs/supervision.md](../../../docs/supervision.md)
+§ Fatal Services defines. It gives the child the place § Requests that wait on a sender's server
+keeps for the fatal services, and nothing else. procmgr honours it only from the un-badged creator,
+and from any other, a fatal service among them, replies `INVALID_ARGUMENT` before any resource is
+acquired: the standing is the child's own, and its children take none of it. init sets it on the
+fatal services it creates; svcmgr never creates on its un-badged cap. `CREATE_FROM_APP` refuses the
+bit (§ Label 39), and these labels refuse bits 38 and 39, which are `CREATE_FROM_APP`'s own flags,
+so no bit means two things across the create labels.
+
 **Scheduling fields.** Bits `[18..23]` (`CREATE_PRIORITY`) and `[23..28]`
 (`CREATE_BAND_MAX`) of the label window — shared by `CREATE_PROCESS` and
-`CREATE_FROM_FILE` — carry the child's scheduling placement; bits `[38..64]`
+`CREATE_FROM_FILE` — carry the child's scheduling placement; bits 38, 39 and `[41..64]`
 remain reserved and MUST be zero (`INVALID_ARGUMENT` otherwise, which keeps a
 future field addition provably additive). Resolution, against the **creator's
 band ceiling** (badge 0 = init, ceiling `sched_policy::PROCMGR_PRIORITY` (27), so no band
@@ -727,7 +744,7 @@ own namespace cap to the binary node and transfers the resulting file cap. procm
 object out with `FS_READ_MEMORY` against its own open and verifies it (§ Image Verification), and
 never holds a namespace cap of its own. Loading, the **Pinned flag**,
 the **Death relay**, **Containment**, **Private image**, **Restore**, **Memory max and reserve**,
-the **Scheduling fields**, and **argv and env** are as for `CREATE_PROCESS`.
+the **Fatal flag**, the **Scheduling fields**, and **argv and env** are as for `CREATE_PROCESS`.
 
 **Request:**
 
@@ -735,7 +752,9 @@ the **Scheduling fields**, and **argv and env** are as for `CREATE_PROCESS`.
 |---|---|
 | label bits `[0..16]` | 13 |
 | label bits `[16..38]` | As for `CREATE_PROCESS` |
-| label bits `[38..64]` | Reserved, zero |
+| label bits 38, 39 | Reserved, zero, as for `CREATE_PROCESS` |
+| label bit 40 | `CREATE_FATAL`, as for `CREATE_PROCESS` (**Fatal flag**, § Label 1) |
+| label bits `[41..64]` | Reserved, zero |
 | data[0] | `file_size` in bytes, from the caller's `NS_LOOKUP` size hint: the signed object's length (§ Image Verification) |
 | data[1..5] | When `CREATE_ARGV_ENV` is set: the `ArgvEnvHeader`, as for `CREATE_PROCESS` |
 | data[1], or data[5] with `CREATE_ARGV_ENV` | When `CREATE_MEMORY_MAX` is set: the child's memory max in pages, as for `CREATE_PROCESS` |
@@ -805,7 +824,7 @@ included, as for `CREATE_PROCESS`.
 |---|---|---|
 | 1 | `INVALID_ELF` | The verified body's ELF validation or relocation failed (the TLS block's checks aside, see `OUT_OF_MEMORY`) |
 | 2 | `OUT_OF_MEMORY` | procmgr's own `CSpace` is short of its headroom and its top-up was refused ([README.md](../README.md) § CSpace headroom), or memory-cap, kernel-object, or badge allocation failed, the copy of the object among them, for a reason other than a max (`LIMIT`), the main thread's TLS block could not be built (an oversized or overaligned `PT_TLS`, or a mapping), the stack or IPC-buffer pages could not be mapped, the pager of a child that attaches a shared image or is restored could not be bound (§ Label 1, **Pinned flag**), the file's server refused the read session, its open or a read for want of memory, the session's page or its own (`fs_errors::OUT_OF_MEMORY`, **Read session**), or, with `CREATE_DMA_HOLD`, the room for the child's held reclaim or the derivation of its release token (the child, never started, is destroyed and its pages returned) |
-| 7 | `INVALID_ARGUMENT` | No file cap, `file_size` zero, no name block or a name not in the canonical form (§ Image Verification), `CREATE_DEATH_RELAY`, `CREATE_ARGV_ENV` or `CREATE_CHARGE_NODE` set without a cap of its own, reserved label bits `[38..64]` set, `CREATE_PHYS_ACCESS` from a creator that is not phys-class (Label 1's **Physical-address flag**), a badge that names no live process or one a destroy has begun on before the reply delivers the child, a destroy that marked the child itself before the reply delivered it (§ Process Tree), `CREATE_MEMORY_MAX` without its data word, or `CREATE_RESERVE` from a creator outside the system reserve or with `CREATE_CHARGE_NODE` (Label 1's **Memory max and reserve**), the scheduling fields violate the resolution rules (band above the creator's ceiling, or priority above the resolved band), or the argv and env violate the rules of **argv and env** (§ Label 1), `CREATE_RESTORE` comes with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `CREATE_DMA_HOLD`, or memmgr takes its handle for no object handle (**Restore**, § Label 1) |
+| 7 | `INVALID_ARGUMENT` | No file cap, `file_size` zero, no name block or a name not in the canonical form (§ Image Verification), `CREATE_DEATH_RELAY`, `CREATE_ARGV_ENV` or `CREATE_CHARGE_NODE` set without a cap of its own, reserved label bits (38, 39, `[41..64]`) set, `CREATE_PHYS_ACCESS` from a creator that is not phys-class (Label 1's **Physical-address flag**), a badge that names no live process or one a destroy has begun on before the reply delivers the child, a destroy that marked the child itself before the reply delivered it (§ Process Tree), `CREATE_MEMORY_MAX` without its data word, or `CREATE_RESERVE` from a creator outside the system reserve or with `CREATE_CHARGE_NODE` (Label 1's **Memory max and reserve**), `CREATE_FATAL` from a creator other than the un-badged one (Label 1's **Fatal flag**), the scheduling fields violate the resolution rules (band above the creator's ceiling, or priority above the resolved band), or the argv and env violate the rules of **argv and env** (§ Label 1), `CREATE_RESTORE` comes with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `CREATE_DMA_HOLD`, or memmgr takes its handle for no object handle (**Restore**, § Label 1) |
 | 10 | `IO_ERROR` | The `FS_SESSION` or the `FS_OPEN` of the file cap failed, for a reason other than a max (`LIMIT`) or a want of memory (`OUT_OF_MEMORY`), or went unanswered for `FILE_CAP_CALL_TIMEOUT_MS`, or the object's bytes did not all arrive: an `FS_READ_MEMORY` against procmgr's open failed for such another reason, went unanswered for that long or returned zero bytes before `file_size`, its cache page could not be mapped, or its reply named a range past that page |
 | 11 | `MAP_FAILED` | A copy frame or a segment could not be mapped |
 | 12 | `INSUFFICIENT_RIGHTS` | Rights derivation failed during segment load |
@@ -814,7 +833,7 @@ included, as for `CREATE_PROCESS`.
 | 21 | `LIMIT` | As for `CREATE_PROCESS` (§ Label 1), or the max of the read session's node or of an ancestor's refused the session, the open or a read (**Read session**) |
 | 23 | `NOT_RESTORABLE` | With `CREATE_RESTORE`: the object carries no checkpoint mark, or is not a complete checkpoint of the verified body (**Restore**, § Label 1) |
 | 24 | `RELEASE_NOT_SERVED` | As for `CREATE_PROCESS` (§ Image Verification) |
-| 29 | `BUSY` | The sender has a request that waits on a server it chose in flight, or `WAITS_MAX` such requests are in flight, or, for a sender outside the system reserve, `OTHERS_MAX` such requests of senders outside it; the reply carries back the request's caps (§ Requests that wait on a sender's server) |
+| 29 | `BUSY` | The sender has a request that waits on a server it chose in flight, or `WAITS_MAX` such requests are in flight, or, for a sender other than the fatal services, `OTHERS_MAX` such requests of the other senders; the reply carries back the request's caps (§ Requests that wait on a sender's server) |
 
 ### Label 25: `BIND_DEATH_OBSERVER`
 
@@ -1846,7 +1865,7 @@ path (**Own program**).
 | label bits `[16..38]` | As for `CREATE_PROCESS`, save that `procmgr_labels::CREATE_APP_REFUSED`'s flags, `CREATE_PINNED`, `CREATE_DMA_HOLD`, `CREATE_PHYS_ACCESS`, `CREATE_RESERVE` and `CREATE_RESTORE`, are refused: an app is demand-paged, holds no device memory, sits outside the system reserve and is not restored. `CREATE_PRIVATE_IMAGE` keeps the child's text out of the image its entry's other instances share |
 | label bit 38 | `CREATE_APP_INTERPRETER`: the entry is interpreted, and cap[1] is its interpreter's app directory |
 | label bit 39 | `CREATE_APP_OWN_PROGRAM`: the app block names a program of the creator's own app (**Own program**) |
-| label bits `[40..64]` | Reserved, zero (`CREATE_APP_RESERVED_MASK`) |
+| label bits `[40..64]` | Reserved, zero (`CREATE_APP_RESERVED_MASK`), bit 40, the other create labels' `CREATE_FATAL`, among them |
 | data[0..4] | When `CREATE_ARGV_ENV` is set: the `ArgvEnvHeader`, as for `CREATE_PROCESS` |
 | data[0], or data[4] with `CREATE_ARGV_ENV` | When `CREATE_MEMORY_MAX` is set: the child's memory max in pages, as for `CREATE_PROCESS` |
 | the words after them (`procmgr_labels::create_app_word`) | The app block (`procmgr_labels::AppTarget`). For an entry: the pin of the root the seal must chain to (`objsig::enrol::pin`) and the seal hash, the SHA-512 of the seal's body, each in eight little-endian `u64` words as `READ_APP_FILE` lays them (§ Label 38); then a name block holding the app's identifier, 1 to `CREATE_APP_IDENTIFIER_MAX` (255) bytes; then one holding the entry's name, 1 to `CREATE_APP_ENTRY_MAX` (64) bytes. With `CREATE_APP_OWN_PROGRAM`: one name block holding the program's seal path, 1 to `CREATE_APP_PATH_MAX` (255) bytes |

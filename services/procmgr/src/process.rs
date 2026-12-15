@@ -676,6 +676,9 @@ pub struct ChildSched
     pub creator: u64,
     /// Whether the label set `procmgr_labels::CREATE_CONTAIN`.
     pub contained: bool,
+    /// Whether the child is a fatal service the un-badged creator asked
+    /// with `procmgr_labels::CREATE_FATAL` (`process_table::child_fatal`).
+    pub fatal: bool,
 }
 
 /// What memmgr's `REGISTER_PROCESS` reply gave procmgr for a child
@@ -2448,6 +2451,7 @@ fn finalize_creation(
         cwd_override: 0,
         band_max: sched.band_max,
         reserve: sched.budget.reserve,
+        fatal: sched.fatal,
         entry_point,
         tls_base_va: main_tls.base_va,
         stack_top_vaddr: layout.stack_top,

@@ -111,8 +111,8 @@ pub fn create_process(leader: &str, node: u64, relay: u64) -> Result<(u64, u64),
         .cap(relay)
         .build();
     // procmgr may refuse the create BUSY while requests of other senders
-    // wait on their own servers; the thread waits for its answer, as it
-    // would queued on procmgr's endpoint (ipc::procmgr_busy).
+    // wait on their own servers; the thread asks again after a pause until
+    // it is admitted, in no arrival order (ipc::procmgr_busy).
     // SAFETY: current_ipc_buf is the calling thread's registered IPC buffer
     // page (`call`).
     let reply = unsafe {

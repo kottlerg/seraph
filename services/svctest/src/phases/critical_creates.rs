@@ -71,12 +71,11 @@ use super::fixtures;
 /// The name the reserve-creator fixture provides.
 const RESERVE_NAME: &[u8] = b"svctest.reserve";
 
-/// Have the reserve-creator fixture, a sender in the system reserve, make one
-/// reserve `CREATE_FROM_FILE` of `spawn-target` and destroy the child: its
-/// `PREPARE` and then its `CREATE`, sent again on `BUSY` up to [`ATTEMPTS`]
-/// times in all, and procmgr's last reply label,
-/// `SUCCESS` for a child made. `None` when the staged fixture set does not
-/// declare the fixture (the skip is the caller's to log).
+/// Have the reserve-creator fixture, a sender in the system reserve that is
+/// not a fatal service, ask one reserve `CREATE_FROM_FILE` of `spawn-target`
+/// (its `PREPARE`, then its `CREATE`, sent once) and destroy any child made;
+/// procmgr's reply label, `SUCCESS` for a child made. `None` when the staged
+/// fixture set does not declare the fixture (the skip is the caller's to log).
 pub(super) fn reserve_create_once(phase: &str) -> Option<u64>
 {
     if !fixtures::staged(Fixture::ReserveCreator)
@@ -89,19 +88,7 @@ pub(super) fn reserve_create_once(phase: &str) -> Option<u64>
         0,
         "{phase}: the reserve-creator fixture failed to look up its file caps"
     );
-    // Another reserve sender's request can hold the reserve's place for a
-    // moment; the fixture's next file cap asks again after a short pause, so a
-    // `BUSY` that lasts across every attempt is the caller's to judge.
-    let mut label = call_label(fixture, CREATE);
-    for _ in 1..ATTEMPTS
-    {
-        if label != procmgr_errors::BUSY
-        {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        label = call_label(fixture, CREATE);
-    }
+    let label = call_label(fixture, CREATE);
     let _ = syscall::cap_delete(fixture);
     Some(label)
 }

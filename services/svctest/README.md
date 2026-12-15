@@ -97,7 +97,7 @@ services/svctest/
         │                      # forward; init reap; the release fixtures refused
         │                      # by both creates (`procmgr_release_refusals`);
         │                      # the per-sender bound's `BUSY` refusal and the
-        │                      # reserve's place (`procmgr_concurrent_spawn`)
+        │                      # fatal services' place (`procmgr_concurrent_spawn`)
         ├── process_faults.rs  # Stack-guard and RELRO-seal faults
         ├── process_tree.rs    # procmgr's process tree: subtree destroy, re-parenting,
         │                      #   destroy after an end, containment, child list and

@@ -2939,18 +2939,22 @@ fn reply_verified_run(
 /// derived (the main thread, then each registered thread the sweep leaves
 /// listed), under the table lock, so a teardown of the target meanwhile
 /// leaves caps that name its objects or that the kernel refuses, never
-/// another cap that took the slot. The capture holds no lock, and takes this
-/// worker for its length. The account cap is deleted on every path, and
-/// every cap past it at once. An object the reply cannot deliver is released.
+/// another cap that took the slot. The capture calls the account, a server
+/// its sender chose: a checked request is admitted under the bound on such
+/// requests, or refused `BUSY` with every cap it delivered
+/// ([`client_wait::ClientWait::admit`]), and stays counted until its reply
+/// and the release of an object the reply did not deliver are done. The
+/// capture holds no lock, and takes this worker for its length. The account
+/// cap of a request not refused `BUSY` is deleted on every path, and every
+/// cap past it once the request is checked or admitted.
 fn handle_snapshot(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let caps = req.caps();
-    let account = process::CapGuard::new(caps.first().copied().unwrap_or(0));
-    release_caps(caps.get(1..).unwrap_or(&[]));
+    let account = caps.first().copied().unwrap_or(0);
     let mut image_ref = 0;
     let target = {
         let table = &mut ctx.tables.lock().table;
-        process_table::snapshot_target(table, req.badge, req.word(0), account.cap())
+        process_table::snapshot_target(table, req.badge, req.word(0), account)
             .map_err(|refusal| {
                 snapshot::Failure::code(process_table::SnapshotRefusal::code(refusal), "target")
             })
@@ -2960,13 +2964,28 @@ fn handle_snapshot(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply:
             })
     };
     // Logged, when it is, after the table lock.
-    let target = target
-        .map_err(snapshot::Failure::reported)
-        .map(|target| with_image(target, image_ref));
+    let target = target.map_err(snapshot::Failure::reported);
+    // A checked request is admitted, or refused `BUSY` before procmgr
+    // releases or calls any cap it delivered.
+    let wait = match target
+    {
+        Ok(_) => match client_wait::ClientWait::admit(req, ctx, ipc_buf, reply)
+        {
+            Some(wait) => Some(wait),
+            None => return,
+        },
+        Err(_) => None,
+    };
+    let account = process::CapGuard::new(account);
+    release_caps(caps.get(1..).unwrap_or(&[]));
     let captured = target.and_then(|target| {
+        let target = with_image(target, image_ref);
         snapshot::capture(&capture_context(ctx, ipc_buf), &target, account.cap(), None)
     });
     let _ = reply_captured(captured, ipc_buf, ctx.self_endpoint, reply);
+    // The account's server is done with only now: an object the reply did
+    // not deliver was released on it.
+    drop(wait);
 }
 
 /// Handle `QUIESCE`: record or end the sender's quiesce point
@@ -3049,23 +3068,26 @@ fn is_notify_cap(cap: u64) -> bool
 /// any cap but a process handle. Wire layout: [`procmgr_labels::CHECKPOINT`].
 ///
 /// The point is found, and the target's caps derived, under the table lock.
-/// Under the hold the capture checks, under the table lock again, that the
-/// point it found is still recorded, and takes a copy of its Notification. A
-/// complete capture whose reply is delivered signals that copy, so the process
-/// learns a checkpoint of its point reached its controller; any other outcome
-/// signals nothing. The copy is deleted on every path.
+/// A checked request is admitted under the bound on the requests waiting on
+/// servers their senders chose, counted under the process the handle names,
+/// or refused `BUSY` with every cap it delivered, as [`handle_snapshot`]
+/// admits. Under the hold the capture checks, under the table lock again,
+/// that the point it found is still recorded, and takes a copy of its
+/// Notification. A complete capture whose reply is delivered signals that
+/// copy, so the process learns a checkpoint of its point reached its
+/// controller; any other outcome signals nothing. The copy is deleted on
+/// every path.
 fn handle_checkpoint(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     use ipc::procmgr_snapshot::{
         CHECKPOINT_NO_CORE, CHECKPOINT_NO_DEBUG, CHECKPOINT_PRIVATE_IMAGE, Checkpoint, Image,
     };
     let caps = req.caps();
-    let account = process::CapGuard::new(caps.first().copied().unwrap_or(0));
-    release_caps(caps.get(1..).unwrap_or(&[]));
+    let account = caps.first().copied().unwrap_or(0);
     let mut image_ref = 0;
     let found = {
         let table = &mut ctx.tables.lock().table;
-        process_table::quiesce::checkpoint_target(table, req.badge, account.cap())
+        process_table::quiesce::checkpoint_target(table, req.badge, account)
             .map_err(|refusal| {
                 snapshot::Failure::code(
                     process_table::quiesce::CheckpointRefusal::code(refusal),
@@ -3110,6 +3132,19 @@ fn handle_checkpoint(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, repl
     };
     // Logged, when it is, after the table lock.
     let found = found.map_err(snapshot::Failure::reported);
+    // As for `SNAPSHOT`: admitted, or refused `BUSY` before procmgr releases
+    // or calls any cap the request delivered.
+    let wait = match found
+    {
+        Ok(_) => match client_wait::ClientWait::admit(req, ctx, ipc_buf, reply)
+        {
+            Some(wait) => Some(wait),
+            None => return,
+        },
+        Err(_) => None,
+    };
+    let account = process::CapGuard::new(account);
+    release_caps(caps.get(1..).unwrap_or(&[]));
     let captured = found.and_then(|(target, section, generation)| {
         let target = with_image(target, image_ref);
         let mut check = || {
@@ -3147,6 +3182,9 @@ fn handle_checkpoint(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, repl
     {
         let _ = syscall::notification_send(notify.cap(), 1);
     }
+    // As for `SNAPSHOT`, counted until the release of an object the reply
+    // did not deliver is done.
+    drop(wait);
 }
 
 /// The context a capture on this worker runs in.
@@ -3802,6 +3840,7 @@ pub struct ProcmgrCtx
     pub seal_cache: Mutex<SealCache>,
     /// The requests waiting on servers their senders chose
     /// (`process_table::client_waits`, [`client_wait`]): file and app creates,
-    /// verified reads and app file reads, bounded per sender and in all.
+    /// verified reads, app file reads, snapshots and checkpoints, bounded per
+    /// sender and in all.
     pub client_waits: Mutex<ClientWaits>,
 }

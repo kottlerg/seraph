@@ -133,6 +133,7 @@ pub mod app_create;
 pub mod app_read;
 pub mod blk_regions;
 pub mod budget;
+pub mod capture_bound;
 pub mod charge_node;
 pub mod checkpoint;
 pub mod console_whole_lines;
@@ -302,6 +303,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(image_sharing::phases());
     out.extend_from_slice(snapshot::phases());
     out.extend_from_slice(checkpoint::phases());
+    out.extend_from_slice(capture_bound::phases());
     out.extend_from_slice(job_control::phases());
     out.extend_from_slice(restore::phases());
     out.extend_from_slice(shmem::phases());

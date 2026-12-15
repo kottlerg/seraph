@@ -3367,16 +3367,33 @@ release host runs prove the whole set past every stored pass (§ Coverage tiers;
 or a key missed is found before a tag.
 
 **Shards.** A crate whose harnesses' verification times sum to more than about 10 minutes on CI's
-runner is proved in several jobs, its shards: the fewest that keep each shard's sum under about 600
-s, a count `SHARDS` in `xtask/src/commands/kani.rs` lists; every other crate is one job. Shard `k/n`
-(`cargo xtask kani --component <crate> --shard k/n`) takes, of the harnesses Kani lists for the
-crate's test build, sorted by path, every n-th from the k-th, so the n shards of a crate take each
-harness exactly once, and a harness added to the crate joins a shard with no change to the table.
-Every run closes with each crate's sum of verification times, a shard job's labelled with its shard
-(`<package> k/n`), so a split crate's sum is the total over its shard jobs. The sums keep the table:
-a run that shows a shard or a whole crate past the 10 minutes, or a split crate whose sum one shard
-fewer would hold under them, moves its count. Each `prove` job has a `timeout-minutes` of 40, the
-backstop beside the time limit below.
+runner is proved in several jobs, its shards: the fewest that keep each shard's sum under 450 s by
+the times its weights (below) were taken from, so that the runner's spread of up to a third between
+runs and the error of the weights stay under the 10 minutes, a count `SHARDS` in
+`xtask/src/commands/kani.rs` lists; every other crate is one job. Shard `k/n` (`cargo xtask kani
+--component <crate> --shard k/n`) takes, of the harnesses Kani lists for the crate's test build, the
+ones a deal by weight gives the k-th part: the deal takes the harnesses heaviest first, by path
+among equal weights, and gives each to the part whose weights sum least so far, the lowest-numbered
+among equals. A harness's weight is its verification time on CI's runner as `WEIGHTS` in the same
+file lists it, for each harness of a split crate that takes 60 s or more (`WEIGHT_THRESHOLD_SECS`);
+every other harness weighs 11 s (`DEFAULT_WEIGHT_SECS`). The deal depends only on the paths and the
+weights, so the n shards of a crate take each harness exactly once, every job of a run deals alike,
+and a harness added to the crate joins a shard with no change to either table; a host test fails on
+a `WEIGHTS` entry that names no harness of a split crate. Dealt by position instead, every n-th by
+path, a crate's slow harnesses fall together by chance: ipc's 96 harnesses, 4413 s in `build-test`
+run 49513072415, gave a largest shard of 406 s at 17 shards and 827 s at 18, and a few more
+harnesses could move either past 600 s. Dealt by weight, its 12 shards take 301 to 438 s by that
+run's times, which leaves about 1000 s of new harnesses before its mean shard reaches 450 s. Every
+run closes with each harness's time and each crate's sum, a shard job's labelled with its shard
+(`<package> k/n`), so a split crate's sum is the total over its shard jobs, and names each harness
+of a split crate whose time lies past twice its weight or under half of it, by at least 30 s
+(`WEIGHT_SLACK_SECS`), or that took 60 s or more with no weight. The sums and those names keep the
+tables. A run that shows a shard past the 10 minutes updates the weights of the harnesses it names,
+from its own times, and moves the crate's count only when the deal by the new weights would leave a
+shard past 450 s. A run that shows a whole crate past them splits it, with a weight for each of its
+harnesses that reaches the threshold. A split crate that one shard fewer would deal with no shard
+past 450 s moves its count down. Each `prove` job has a `timeout-minutes` of 40, the backstop beside
+the time limit below.
 
 **Stored passes.** A job whose harnesses all passed stores its pass, and a later job with the same
 key runs no `prove` job: a harness's verdict depends only on its inputs, so a pass keyed on every
@@ -3461,17 +3478,16 @@ summing to 82 minutes. The slowest, devmgr-firmware's proof of the AML IRQ descr
 byte, took 306 s, and the next slowest 234 s. The small AML descriptors are proved one per harness,
 since all four in one CBMC problem took 29 minutes. The time limit of 10 minutes is about twice the
 slowest harness: room for a slower runner, and a harness past it costs the run no more than the
-limit. Split as `SHARDS` gives, a `prove` job holds at most about 10 minutes of harnesses. The
-matrix's measured full-set run (`build-test` run 45804003430) ran boot-firmware's harnesses 16%
-slower than run 45738265526 did. In it, boot-firmware's three shards then took 670, 715 and 213 s,
-so the crate is split in five, which put it at 518 s at most by that run's times. devmgr-firmware's
-four shards took 186 to 557 s and elf's two 439 and 377 s. In the five-way split's run (`build-test`
-run 45811677579), devmgr-firmware's four shards took 259 to 723 s, so the crate is split in five,
-and objsig's one job 594 s; objsig's chain proofs then took its harnesses to 916 s on a local host,
-so it is split in three, which put it at 352 s at most by that host's times. Each job adds about
-1.5 minutes of setup and build. The whole set runs as 22 jobs side by side. In that run, the 19
-jobs of the three-way split took 22.5 minutes from the first start to the last end, as runners came
-free beside the rest of the run, which ended a minute later.
+limit. Split as `SHARDS` and `WEIGHTS` give, a `prove` job holds at most 441 s of harnesses by the
+times the weights were taken from (`build-test` runs 49513072415, 49272043072 and 49258337369):
+app-manifest's 1493 s in four shards of 349 to 417 s, boot-firmware's 1317 s in three of 437 to 441
+s, devmgr-firmware's 1990 s in five of 368 to 409 s, elf's 801 s in two of 368 and 433 s,
+fatfs-parse's 1276 s in three of 403 to 441 s, ipc's 4413 s in twelve of 301 to 438 s, and objsig's
+1804 s in five of 335 to 384 s. Dealt by position at the counts they had before, app-manifest's,
+devmgr-firmware's and objsig's largest shards took 636, 721 and 738 s by the same times. Each job
+adds about 1.5 minutes of setup and build. The whole set runs as 50 jobs side by side. In the
+matrix's measured run `build-test` 45811677579, its 19 jobs then took 22.5 minutes from the first
+start to the last end, as runners came free beside the rest of the run, which ended a minute later.
 
 Kani verifies sequential code only: concurrency stays with the booted harnesses and the coverage
 tiers above. It compiles inline assembly to a failing check, so a harness fails only if it reaches

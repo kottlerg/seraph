@@ -552,5 +552,7 @@ fn argv_restore(object: u64) -> u64
     let builder = procmgr_labels::with_create_name(builder, label, BINARY.as_bytes())
         .expect("the binary's name fits");
     let msg = builder.cap(copy()).cap(copy()).build();
-    call(startup_info().procmgr_endpoint, &msg, "CREATE_FROM_FILE").label
+    crate::ipc_util::procmgr_call(startup_info().procmgr_endpoint, &msg)
+        .unwrap_or_else(|e| panic!("CREATE_FROM_FILE: ipc_call failed ({e})"))
+        .label
 }

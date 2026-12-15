@@ -9,7 +9,8 @@
 //! `command_cwd_inherit_phase`), `blobs_large_child_main` (spawned by
 //! `command_blobs_large_phase`), `park_child_main` (spawned by
 //! `command_from_spawned_thread_phase`), `undeliverable_reply_child_main`
-//! (spawned by `procmgr_refusals_phase`), and `logd_reclaim_child_main`
+//! (spawned by `procmgr_refusals_phase`), `busy_sibling_child_main` (spawned
+//! by `procmgr_concurrent_spawn_phase`), and `logd_reclaim_child_main`
 //! (spawned by `logd_death_forward_phase`).
 
 use std::os::seraph::process::ChildExt;
@@ -31,9 +32,19 @@ pub(crate) fn with_head(head: u64, rest: &[u64]) -> Vec<u64>
     std::iter::once(head).chain(rest.iter().copied()).collect()
 }
 
-/// Send procmgr a create request labelled `label` carrying data words `words`
-/// (the object's length first), then the name block for `name`, and `caps`;
-/// return its reply.
+/// A create request labelled `label` carrying data words `words` (the
+/// object's length first), then the name block for `name`, and `caps`.
+pub(crate) fn create_request(label: u64, words: &[u64], name: &str, caps: &[u64])
+-> ipc::IpcMessage
+{
+    let builder = ipc::IpcMessage::builder(label).words(0, words);
+    let builder = ipc::procmgr_labels::with_create_name(builder, label, name.as_bytes())
+        .expect("a create name is nonempty and within CREATE_NAME_MAX");
+    caps.iter().fold(builder, |b, &cap| b.cap(cap)).build()
+}
+
+/// Send procmgr the [`create_request`] of these arguments through `target`
+/// ([`crate::ipc_util::procmgr_call`]), and return its answer.
 pub(crate) fn create_call(
     target: u64,
     label: u64,
@@ -42,12 +53,8 @@ pub(crate) fn create_call(
     caps: &[u64],
 ) -> Result<ipc::IpcMessage, i64>
 {
-    let builder = ipc::IpcMessage::builder(label).words(0, words);
-    let builder = ipc::procmgr_labels::with_create_name(builder, label, name.as_bytes())
-        .expect("a create name is nonempty and within CREATE_NAME_MAX");
-    let msg = caps.iter().fold(builder, |b, &cap| b.cap(cap)).build();
-    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call(target, &msg, std::os::seraph::current_ipc_buf()) };
+    let msg = create_request(label, words, name, caps);
+    let reply = crate::ipc_util::procmgr_call(target, &msg);
     // Every cap the request carries is gone whatever the outcome: one the
     // call moved has a stale handle, whose delete fails, and one a failed
     // call or a refused transfer left here is freed (docs/ipc-design.md
@@ -801,6 +808,10 @@ pub fn reentry_main(role: &str)
     {
         undeliverable_reply_child_main();
     }
+    if role == BUSY_SIBLING_ROLE
+    {
+        busy_sibling_child_main();
+    }
     if role == LOGD_RECLAIM_ROLE
     {
         logd_reclaim_child_main();
@@ -1324,81 +1335,113 @@ const SPAWNS_PER_THREAD: usize = 3;
 /// procmgr opens the file before it reads the size.
 const STALLED_FILE_SIZE: u64 = 4096;
 
-/// procmgr serves a create on one request worker while others serve the rest
-/// (services/procmgr/README.md § Concurrency). A thread of svctest serves an endpoint whose SEND
-/// cap is the file cap of a `CREATE_FROM_FILE` another thread makes, and holds procmgr's first
-/// call, the `FS_SESSION` of the read's session, unanswered. While it is held,
-/// [`CONCURRENT_SPAWNERS`] threads each spawn `/system/tests/fixtures/programs/spawn-target`
-/// [`SPAWNS_PER_THREAD`] times, at once, and every child must exit cleanly. The server never
-/// answers, and the stalled create must fail with `IO_ERROR` once procmgr's bound on the call
-/// passes (`FILE_CAP_CALL_TIMEOUT_MS`, services/procmgr/docs/ipc-interface.md § Label 13). A second
-/// stalled create runs beside it: its file server answers `FS_SESSION` and `FS_OPEN`, lends the
-/// first page of `/system/tests/fixtures/programs/spawn-target` through `FS_READ_MEMORY`, then
-/// leaves the read of the second page unanswered, and that create must also fail with `IO_ERROR`
-/// under the same bound. After the stall a closer thread answers procmgr's `FS_CLOSE`, so the close
-/// does not wait out a second bound.
+/// argv[1] of [`procmgr_concurrent_spawn_phase`]'s second sender; see
+/// [`busy_sibling_child_main`].
+const BUSY_SIBLING_ROLE: &str = "busy-sibling-child";
+
+/// How long a request [`procmgr_concurrent_spawn_phase`] expects procmgr to
+/// admit may go on being refused `BUSY` before the phase fails it. Other
+/// processes' requests can fill procmgr's total for a moment; a refusal by
+/// svctest's own held request lasts as long as the phase holds it, which is
+/// longer. A test wait bound: it limits only how long a wrong refusal takes
+/// to fail the phase.
+const ADMIT_WAIT: Duration = Duration::from_secs(5);
+
+/// procmgr serves at most one request per sender that waits on a server the
+/// sender chose, and a few in all, and refuses one past the bound `BUSY`,
+/// carrying back the request's caps (services/procmgr/docs/ipc-interface.md
+/// § Requests that wait on a sender's server). A thread of svctest serves an
+/// endpoint whose SEND cap is the file cap of a `CREATE_FROM_FILE` another
+/// thread makes, and holds procmgr's first call, the `FS_SESSION` of the
+/// read's session, unanswered. While it is held:
+///
+/// - each of [`REFUSAL_ROUNDS`] `CREATE_FROM_FILE` and `READ_VERIFIED`
+///   requests of svctest is refused `BUSY` at once, and the refusal carries
+///   back the two caps it carried, in their order, and keeps no copy of them
+///   ([`expect_busy_returns`]);
+/// - a child of svctest, another sender ([`busy_sibling_child_main`]), has a
+///   `CREATE_FROM_FILE` and a `READ_VERIFIED` admitted.
+///
+/// The server then refuses the held `FS_SESSION`, the held create fails with
+/// `IO_ERROR`, and svctest's own two requests are admitted again. Last, a
+/// second stalled create ([`ReadStall`]): its file server answers
+/// `FS_SESSION` and `FS_OPEN`, lends the first page of
+/// `/system/tests/fixtures/programs/spawn-target` through `FS_READ_MEMORY`,
+/// then leaves the read of the second page unanswered, and that create must
+/// fail with `IO_ERROR` once procmgr's bound on the call passes
+/// (`FILE_CAP_CALL_TIMEOUT_MS`, services/procmgr/docs/ipc-interface.md
+/// § Label 13). While it is held, [`CONCURRENT_SPAWNERS`] threads each spawn
+/// `/system/tests/fixtures/programs/spawn-target` [`SPAWNS_PER_THREAD`]
+/// times, at once: std's spawn sends its create again while procmgr refuses
+/// it, so every child must start once the stall ends and exit cleanly. A
+/// closer thread answers procmgr's `FS_CLOSE`, so the close does not wait out
+/// a second bound.
 pub fn procmgr_concurrent_spawn_phase(_: &Caps)
 {
-    use ipc::{procmgr_errors, procmgr_labels};
-    use std::sync::mpsc;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
 
-    let endpoint = std::os::seraph::create_endpoint()
-        .expect("procmgr_concurrent_spawn: endpoint creation failed");
-    // With Grant, as a node cap is: procmgr's FS_SESSION moves a cap on it.
-    let file = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND_GRANT)
-        .expect("procmgr_concurrent_spawn: deriving the file cap failed");
+    // The second sender starts before svctest holds a request: its spawn is
+    // one of svctest's own creates.
+    let mut sibling = Command::new("/system/tests/svctest")
+        .arg(BUSY_SIBLING_ROLE)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("procmgr_concurrent_spawn: spawning the second sender failed");
 
-    // The stalled file server: receive procmgr's first call, report its
-    // label, and never answer it; the thread ends when told to.
-    let (opened_tx, opened_rx) = mpsc::channel::<u64>();
-    let (release_tx, release_rx) = mpsc::channel::<()>();
-    let server = std::thread::Builder::new()
-        .name("stalled-fs".into())
-        .spawn(move || {
-            let ipc_buf = std::os::seraph::current_ipc_buf();
-            // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-            let req = unsafe { ipc::ipc_recv(endpoint, ipc_buf) }
-                .expect("stalled file server: receive failed");
-            for &cap in req.caps()
-            {
-                let _ = syscall::cap_delete(cap);
-            }
-            opened_tx
-                .send(req.label)
-                .expect("stalled file server: report failed");
-            release_rx
-                .recv()
-                .expect("stalled file server: release failed");
-        })
-        .expect("procmgr_concurrent_spawn: server thread spawn failed");
+    let held = SessionStall::start();
+    for _ in 0..REFUSAL_ROUNDS
+    {
+        expect_busy_returns(
+            |caps| {
+                create_request(
+                    ipc::procmgr_labels::CREATE_FROM_FILE,
+                    &[STALLED_FILE_SIZE],
+                    SPAWN_TARGET_PATH,
+                    caps,
+                )
+            },
+            "CREATE_FROM_FILE beside the held create",
+        );
+        expect_busy_returns(
+            |caps| verified_read_request(STALLED_FILE_SIZE, caps),
+            "READ_VERIFIED beside the held create",
+        );
+    }
 
-    let stalled = std::thread::Builder::new()
-        .name("stalled-create".into())
-        .spawn(move || {
-            create_call(
-                startup_info().procmgr_endpoint,
-                procmgr_labels::CREATE_FROM_FILE,
+    sibling
+        .stdin
+        .take()
+        .expect("procmgr_concurrent_spawn: the second sender has no stdin")
+        .write_all(b"go\n")
+        .expect("procmgr_concurrent_spawn: starting the second sender failed");
+    let status = sibling
+        .wait()
+        .expect("procmgr_concurrent_spawn: waiting for the second sender failed");
+    assert!(
+        status.success(),
+        "the second sender exited {status}: a request of another sender was refused or failed \
+         beside svctest's held create"
+    );
+
+    held.refuse();
+    expect_admitted(
+        |node| {
+            create_request(
+                ipc::procmgr_labels::CREATE_FROM_FILE,
                 &[STALLED_FILE_SIZE],
                 SPAWN_TARGET_PATH,
-                &[file],
+                &[node],
             )
-            .expect("stalled CREATE_FROM_FILE call failed")
-            .label
-        })
-        .expect("procmgr_concurrent_spawn: create thread spawn failed");
-
-    let read_stall = ReadStall::start();
-
-    let label = opened_rx
-        .recv()
-        .expect("procmgr_concurrent_spawn: the stalled server never reported");
-    assert_eq!(
-        label,
-        ipc::fs_labels::FS_SESSION,
-        "the stalled file server received label {label}, not FS_SESSION"
+        },
+        "svctest's CREATE_FROM_FILE after its held create ended",
     );
-    let read_stall = read_stall.await_stall();
+    expect_admitted(
+        |node| verified_read_request(STALLED_FILE_SIZE, &[node]),
+        "svctest's READ_VERIFIED after its held create ended",
+    );
 
+    let read_stall = ReadStall::start().await_stall();
     let spawners: Vec<_> = (0..CONCURRENT_SPAWNERS)
         .map(|i| {
             std::thread::Builder::new()
@@ -1420,29 +1463,340 @@ pub fn procmgr_concurrent_spawn_phase(_: &Caps)
                 .expect("procmgr_concurrent_spawn: spawner thread spawn failed")
         })
         .collect();
+    read_stall.finish();
     for spawner in spawners
     {
         spawner
             .join()
             .expect("procmgr_concurrent_spawn: a spawner panicked");
     }
+}
 
-    let code = stalled
-        .join()
-        .expect("procmgr_concurrent_spawn: the stalled create panicked");
+/// A `READ_VERIFIED` of `len` bytes in the data role, carrying `caps`: the
+/// file cap first.
+fn verified_read_request(len: u64, caps: &[u64]) -> ipc::IpcMessage
+{
+    use ipc::procmgr_labels::{
+        CREATE_NAME_MAX, READ_VERIFIED, READ_VERIFIED_DATA, READ_VERIFIED_NAME_WORD,
+        READ_VERIFIED_ROLE_WORD,
+    };
+
+    let builder = ipc::IpcMessage::builder(READ_VERIFIED)
+        .word(0, len)
+        .word(READ_VERIFIED_ROLE_WORD, READ_VERIFIED_DATA);
+    let builder = ipc::with_name_block(
+        builder,
+        READ_VERIFIED_NAME_WORD,
+        b"verified.dat",
+        CREATE_NAME_MAX,
+    )
+    .expect("a verified-read name is nonempty and within CREATE_NAME_MAX");
+    caps.iter().fold(builder, |b, &cap| b.cap(cap)).build()
+}
+
+/// A file server on a fresh endpoint that refuses each of `calls` calls on
+/// it `fs_errors::IO_ERROR`, deleting every cap a call carries: the node cap
+/// (SEND with Grant, as a node cap is, since procmgr's `FS_SESSION` moves a
+/// cap on it), and the server thread, which returns the labels it received.
+fn refusing_server(calls: usize) -> (u64, std::thread::JoinHandle<Vec<u64>>)
+{
+    let endpoint = std::os::seraph::create_endpoint().expect("refusing file server: no endpoint");
+    let node = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND_GRANT)
+        .expect("refusing file server: deriving the node cap failed");
+    let server = std::thread::Builder::new()
+        .name("refusing-fs".into())
+        .spawn(move || {
+            let ipc_buf = std::os::seraph::current_ipc_buf();
+            let labels = (0..calls)
+                .map(|_| {
+                    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+                    let req = unsafe { ipc::ipc_recv(endpoint, ipc_buf) }
+                        .expect("refusing file server: receive failed");
+                    for &cap in req.caps()
+                    {
+                        let _ = syscall::cap_delete(cap);
+                    }
+                    let refusal = ipc::IpcMessage::new(ipc::fs_errors::IO_ERROR);
+                    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+                    unsafe { ipc::ipc_reply(&refusal, ipc_buf) }
+                        .expect("refusing file server: reply failed");
+                    req.label
+                })
+                .collect();
+            let _ = syscall::cap_delete(endpoint);
+            labels
+        })
+        .expect("refusing file server: thread spawn failed");
+    (node, server)
+}
+
+/// Send procmgr the request `build` makes around the node cap of a
+/// [`refusing_server`], through the `BUSY` retry (`ipc::procmgr_busy::call`)
+/// bounded by [`ADMIT_WAIT`], and check that procmgr admitted it: its one
+/// `FS_SESSION` reached the server, and its answer is the server's refusal,
+/// `IO_ERROR`.
+fn expect_admitted(build: impl FnOnce(u64) -> ipc::IpcMessage, what: &str)
+{
+    let (node, server) = refusing_server(1);
+    let mut msg = build(node);
+    let deadline = std::time::Instant::now()
+        .checked_add(ADMIT_WAIT)
+        .expect("the admission wait's deadline is representable");
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    let reply = unsafe {
+        ipc::procmgr_busy::call(
+            startup_info().procmgr_endpoint,
+            &mut msg,
+            std::os::seraph::current_ipc_buf(),
+            || Some(deadline.saturating_duration_since(std::time::Instant::now())),
+        )
+    };
+    // Stale once procmgr received them; the caller's own otherwise.
+    for &cap in msg.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    let reply = reply.unwrap_or_else(|e| panic!("{what}: not admitted within the wait ({e})"));
+    for &cap in reply.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
     assert_eq!(
-        code,
-        procmgr_errors::IO_ERROR,
-        "a create whose FS_SESSION went unanswered replied {code}, not IO_ERROR"
+        reply.label,
+        ipc::procmgr_errors::IO_ERROR,
+        "{what}: procmgr answered {}, not the file server's refusal",
+        reply.label
     );
-    read_stall.finish();
-    release_tx
-        .send(())
-        .expect("procmgr_concurrent_spawn: releasing the server failed");
-    server
+    let labels = server
         .join()
-        .expect("procmgr_concurrent_spawn: the stalled server panicked");
-    let _ = syscall::cap_delete(endpoint);
+        .unwrap_or_else(|_| panic!("{what}: the file server panicked"));
+    assert_eq!(
+        labels,
+        [ipc::fs_labels::FS_SESSION],
+        "{what}: the file server received {labels:?}"
+    );
+}
+
+/// A cap a refused request carries, on an endpoint of its own with no other
+/// cap that may receive on it, and a SEND cap on that endpoint svctest keeps.
+struct Probe
+{
+    carried: u64,
+    send: u64,
+    /// The carried cap's `CAP_INFO_TAG_RIGHTS`.
+    info: u64,
+}
+
+impl Probe
+{
+    /// A probe whose carried cap has `rights`, a subset of the fresh
+    /// endpoint cap's, or all of them for `RIGHTS_ALL`.
+    fn new(rights: u64) -> Self
+    {
+        let endpoint = std::os::seraph::create_endpoint().expect("probe: no endpoint");
+        let carried = if rights == syscall::RIGHTS_ALL
+        {
+            endpoint
+        }
+        else
+        {
+            let carried =
+                syscall::cap_derive(endpoint, rights).expect("probe: deriving the cap failed");
+            // A delete leaves the derived cap as a root.
+            syscall::cap_delete(endpoint).expect("probe: deleting the endpoint cap failed");
+            carried
+        };
+        let send = syscall::cap_derive(carried, syscall::RIGHTS_EP_SEND)
+            .expect("probe: deriving the kept SEND failed");
+        let info = syscall::cap_info(carried, syscall::CAP_INFO_TAG_RIGHTS)
+            .expect("probe: reading the carried cap's rights failed");
+        Self {
+            carried,
+            send,
+            info,
+        }
+    }
+}
+
+/// Make the request `build` makes around two probe caps once, and check that
+/// procmgr refuses it `BUSY` with no data words, carrying back both caps in
+/// the order the request carried them, and keeps no copy of either: once
+/// svctest deletes the cap it got back, a call on its kept SEND fails
+/// `NoReceiver`, which it does only when no cap that may receive on the
+/// endpoint is left anywhere.
+fn expect_busy_returns(build: impl FnOnce(&[u64]) -> ipc::IpcMessage, what: &str)
+{
+    let probes = [
+        Probe::new(syscall::RIGHTS_ALL),
+        Probe::new(syscall::RIGHTS_EP_RECEIVE | syscall::RIGHTS_EP_SEND),
+    ];
+    assert_ne!(
+        probes[0].info, probes[1].info,
+        "{what}: the two probe caps' rights do not tell them apart"
+    );
+    let msg = build(&[probes[0].carried, probes[1].carried]);
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+    let reply = unsafe { ipc::ipc_call(startup_info().procmgr_endpoint, &msg, ipc_buf) }
+        .unwrap_or_else(|e| panic!("{what}: ipc_call failed ({e})"));
+    assert_eq!(
+        (reply.label, reply.words().len(), reply.caps().len()),
+        (ipc::procmgr_errors::BUSY, 0, probes.len()),
+        "{what}: procmgr's reply is not BUSY carrying back the request's caps"
+    );
+    for (n, (probe, &back)) in probes.iter().zip(reply.caps()).enumerate()
+    {
+        assert_eq!(
+            syscall::cap_info(back, syscall::CAP_INFO_TAG_RIGHTS),
+            Ok(probe.info),
+            "{what}: cap {n} of the refusal is not cap {n} of the request"
+        );
+        syscall::cap_delete(back).expect("deleting a cap the refusal carried back failed");
+        // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+        let after = unsafe { ipc::ipc_call(probe.send, &ipc::IpcMessage::new(0), ipc_buf) };
+        assert_eq!(
+            after.map(|reply| reply.label),
+            Err(SyscallError::NoReceiver as i64),
+            "{what}: a cap that may receive on carried cap {n}'s endpoint outlived the refusal"
+        );
+        let _ = syscall::cap_delete(probe.send);
+    }
+}
+
+/// The held create of [`procmgr_concurrent_spawn_phase`]: a `CREATE_FROM_FILE`
+/// whose file server holds procmgr's `FS_SESSION` unanswered until told to
+/// refuse it.
+struct SessionStall
+{
+    endpoint: u64,
+    refuse_tx: std::sync::mpsc::Sender<()>,
+    server: std::thread::JoinHandle<()>,
+    create: std::thread::JoinHandle<u64>,
+}
+
+impl SessionStall
+{
+    /// Start the server and the create, and return once the server holds
+    /// procmgr's `FS_SESSION`, so the create is admitted and in flight.
+    fn start() -> Self
+    {
+        use std::sync::mpsc;
+
+        let endpoint = std::os::seraph::create_endpoint()
+            .expect("procmgr_concurrent_spawn: endpoint creation failed");
+        // With Grant, as a node cap is: procmgr's FS_SESSION moves a cap on it.
+        let file = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND_GRANT)
+            .expect("procmgr_concurrent_spawn: deriving the file cap failed");
+
+        let (opened_tx, opened_rx) = mpsc::channel::<u64>();
+        let (refuse_tx, refuse_rx) = mpsc::channel::<()>();
+        let server = std::thread::Builder::new()
+            .name("stalled-fs".into())
+            .spawn(move || {
+                let ipc_buf = std::os::seraph::current_ipc_buf();
+                // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+                let req = unsafe { ipc::ipc_recv(endpoint, ipc_buf) }
+                    .expect("stalled file server: receive failed");
+                for &cap in req.caps()
+                {
+                    let _ = syscall::cap_delete(cap);
+                }
+                opened_tx
+                    .send(req.label)
+                    .expect("stalled file server: report failed");
+                refuse_rx
+                    .recv()
+                    .expect("stalled file server: release failed");
+                let refusal = ipc::IpcMessage::new(ipc::fs_errors::IO_ERROR);
+                // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+                unsafe { ipc::ipc_reply(&refusal, ipc_buf) }
+                    .expect("stalled file server: refusal failed");
+            })
+            .expect("procmgr_concurrent_spawn: server thread spawn failed");
+
+        let create = std::thread::Builder::new()
+            .name("stalled-create".into())
+            .spawn(move || {
+                create_call(
+                    startup_info().procmgr_endpoint,
+                    ipc::procmgr_labels::CREATE_FROM_FILE,
+                    &[STALLED_FILE_SIZE],
+                    SPAWN_TARGET_PATH,
+                    &[file],
+                )
+                .expect("stalled CREATE_FROM_FILE call failed")
+                .label
+            })
+            .expect("procmgr_concurrent_spawn: create thread spawn failed");
+
+        let label = opened_rx
+            .recv()
+            .expect("procmgr_concurrent_spawn: the stalled server never reported");
+        assert_eq!(
+            label,
+            ipc::fs_labels::FS_SESSION,
+            "the stalled file server received label {label}, not FS_SESSION"
+        );
+        Self {
+            endpoint,
+            refuse_tx,
+            server,
+            create,
+        }
+    }
+
+    /// Refuse the held `FS_SESSION`, check that the create fails with
+    /// `IO_ERROR`, join both threads, and delete the endpoint.
+    fn refuse(self)
+    {
+        self.refuse_tx
+            .send(())
+            .expect("procmgr_concurrent_spawn: releasing the server failed");
+        self.server
+            .join()
+            .expect("procmgr_concurrent_spawn: the stalled server panicked");
+        let code = self
+            .create
+            .join()
+            .expect("procmgr_concurrent_spawn: the stalled create panicked");
+        assert_eq!(
+            code,
+            ipc::procmgr_errors::IO_ERROR,
+            "a create whose FS_SESSION was refused replied {code}, not IO_ERROR"
+        );
+        let _ = syscall::cap_delete(self.endpoint);
+    }
+}
+
+/// Child role: the second sender of [`procmgr_concurrent_spawn_phase`]. Once
+/// svctest, which holds a request of its own, writes a line to its stdin, it
+/// sends procmgr a `CREATE_FROM_FILE` and a `READ_VERIFIED`, each on a file
+/// server of its own, and checks that procmgr admits both
+/// ([`expect_admitted`]): the bound counts senders apart. Exits 0 when both
+/// were admitted, and panics otherwise.
+fn busy_sibling_child_main() -> !
+{
+    let mut line = String::new();
+    let read = std::io::stdin()
+        .read_line(&mut line)
+        .expect("busy sibling: reading stdin failed");
+    assert_ne!(read, 0, "busy sibling: svctest never started it");
+    expect_admitted(
+        |node| {
+            create_request(
+                ipc::procmgr_labels::CREATE_FROM_FILE,
+                &[STALLED_FILE_SIZE],
+                SPAWN_TARGET_PATH,
+                &[node],
+            )
+        },
+        "another sender's CREATE_FROM_FILE beside svctest's held create",
+    );
+    expect_admitted(
+        |node| verified_read_request(STALLED_FILE_SIZE, &[node]),
+        "another sender's READ_VERIFIED beside svctest's held create",
+    );
+    std::process::exit(0);
 }
 
 /// The second stalled create of [`procmgr_concurrent_spawn_phase`]: a file

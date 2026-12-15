@@ -30,7 +30,6 @@ svcmgr starts sessiond from `rootfs/system/config/svcmgr/services/sessiond.svc`:
 | `stop_source` | `program` | svcmgr lists sessiond to oomd as the source of the program class, and creates it contained |
 | `stop_endpoint` | `yes` | svcmgr creates sessiond a stop endpoint apart from its service endpoint, and hands a stop-authority holder its SEND on that one |
 | `reserve` | `yes` | sessiond lists and stops while the pool outside the system reserve is spent |
-| `state` | `yes` | svcmgr makes sessiond's state directory, `/data/machine/state/sessiond`, on the root partition, which holds the owner registry |
 | `session_creator` | `yes` | svcmgr delivers sessiond a session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, in the slot after its seeds; sessiond creates every leader on it, and logs `no session creator` and exits without it |
 
 At start sessiond reads, through procmgr's verified read in the configuration role, the image

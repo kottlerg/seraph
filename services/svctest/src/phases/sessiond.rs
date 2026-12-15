@@ -172,22 +172,14 @@ fn profiles_phase(caps: &Caps)
     owner_found_with_no_registry(&history, phase);
 }
 
-/// sessiond's state directory, which its recipe's `state = yes` has svcmgr
-/// make.
-const SESSIOND_STATE_DIR: &str = "/data/machine/state/sessiond";
-
 /// The owner of the image profile `operator`, as sessiond logged it from its
 /// start in `history`: derived by svctest from the pin of the root that
-/// verified the profile's file and the profile's name, while sessiond's state
-/// directory holds no owner registry and sessiond logged it absent.
+/// verified the profile's file and the profile's name, while no owner
+/// registry is present and sessiond logged it absent.
 fn owner_found_with_no_registry(history: &[(u8, Vec<u8>)], phase: &str)
 {
     use sessiond_owners::{Label, OwnerId, PATH};
     use std::os::seraph::{VerifiedRole, namespace_lookup_file, read_verified, root_dir_cap};
-    assert!(
-        std::fs::metadata(SESSIOND_STATE_DIR).is_ok_and(|m| m.is_dir()),
-        "{phase}: no state directory {SESSIOND_STATE_DIR}"
-    );
     assert!(
         std::fs::metadata(PATH).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
         "{phase}: an owner registry is present at {PATH}"

@@ -1,23 +1,23 @@
 # bench baseline, written by `cargo xtask bench-baseline`
 # Format: xtask/README.md (`cargo xtask bench-check`).
-size=1024 path=frame cpus=1 unit=cycles p50=66050
-size=1024 path=frame cpus=4 unit=cycles p50=75469
+size=1024 path=frame cpus=1 unit=cycles p50=66053
+size=1024 path=frame cpus=4 unit=cycles p50=75542
 size=1024 path=inline cpus=1 unit=cycles p50=58045
-size=1024 path=inline cpus=4 unit=cycles p50=77021
-size=16 path=frame cpus=1 unit=cycles p50=66050
-size=16 path=frame cpus=4 unit=cycles p50=75551
+size=1024 path=inline cpus=4 unit=cycles p50=76997
+size=16 path=frame cpus=1 unit=cycles p50=66053
+size=16 path=frame cpus=4 unit=cycles p50=75542
 size=16 path=inline cpus=1 unit=cycles p50=11450
 size=16 path=inline cpus=4 unit=cycles p50=16153
 size=16 path=inline affinity=any cpus=4 unit=cycles p50=181784
-size=16384 path=frame cpus=1 unit=cycles p50=264877
-size=16384 path=frame cpus=4 unit=cycles p50=303730
-size=16384 path=inline cpus=1 unit=cycles p50=941508
-size=16384 path=inline cpus=4 unit=cycles p50=1244681
-size=4096 path=frame cpus=1 unit=cycles p50=66050
-size=4096 path=frame cpus=4 unit=cycles p50=75469
+size=16384 path=frame cpus=1 unit=cycles p50=264889
+size=16384 path=frame cpus=4 unit=cycles p50=302860
+size=16384 path=inline cpus=1 unit=cycles p50=941507
+size=16384 path=inline cpus=4 unit=cycles p50=1246825
+size=4096 path=frame cpus=1 unit=cycles p50=66053
+size=4096 path=frame cpus=4 unit=cycles p50=75542
 size=4096 path=inline cpus=1 unit=cycles p50=232039
-size=4096 path=inline cpus=4 unit=cycles p50=307896
-size=65536 path=frame cpus=1 unit=cycles p50=1062065
-size=65536 path=frame cpus=4 unit=cycles p50=1217088
-size=65536 path=inline cpus=1 unit=cycles p50=4083927
-size=65536 path=inline cpus=4 unit=cycles p50=5317356
+size=4096 path=inline cpus=4 unit=cycles p50=308456
+size=65536 path=frame cpus=1 unit=cycles p50=1060855
+size=65536 path=frame cpus=4 unit=cycles p50=1214595
+size=65536 path=inline cpus=1 unit=cycles p50=3963159
+size=65536 path=inline cpus=4 unit=cycles p50=5186383

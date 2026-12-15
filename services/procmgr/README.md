@@ -94,9 +94,12 @@ procmgr/
   (`CREATE_FROM_APP`): verify the seal in the app role under the root pin,
   identifier and seal hash the creator passes, check the entry's executable,
   or its interpreter's, against its line, and record the app's identity on
-  the child, which `QUERY_IDENTITY` answers. See
-  [docs/ipc-interface.md](docs/ipc-interface.md) § Label 38, § Label 39 and
-  § Label 40, and [docs/application-model.md](../../docs/application-model.md).
+  the child, which `QUERY_IDENTITY` answers. The creator gets a launcher
+  handle alone, which its own gate table serves and `NARROW` narrows, and
+  which reaches neither the child's namespace, its memory nor its threads.
+  See [docs/ipc-interface.md](docs/ipc-interface.md) § Messages, § Label 38,
+  § Label 39, § Label 40 and § Label 45, and
+  [docs/application-model.md](../../docs/application-model.md).
 - **ELF loading** — parse the verified ELF image,
   request memory caps from memmgr, map LOAD segments with correct
   permissions. A demand-paged child attaches the segments that are not

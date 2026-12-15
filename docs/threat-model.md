@@ -254,16 +254,17 @@ service executes as built, since procmgr verified it.
   and destination, a request's name block (`name_block`), procmgr's create name, its `READ_VERIFIED`
   request and reply (`procmgr_labels::ReadVerifiedRequest::decode`, `ReadVerifiedReply::decode`),
   its `READ_APP_FILE` request (`ReadAppFileRequest::decode`), its `CREATE_FROM_APP` request's app
-  block (`AppTarget::decode`) and a creator's decode of its `QUERY_IDENTITY` answer
-  (`IdentityAnswer::decode`), logd's sink control and flush requests and a client's decode of their
-  replies, memmgr's grant reply and label classes, a stream label, vfsd's boot device record, a stop
-  source's candidates, procmgr's process and child list entries, a PCI function word, a
-  `MINT_CLASS_SEND` request's class name, an input event word, the reason a `QUERY_PROCESS` answer
-  gives, the request gate's decision on sessiond's three tables, procmgr's app table and a
-  filesystem driver's `ENDPOINT_TABLE` (`shared/ipc/src/gate.rs`), a filesystem driver's decode of
-  `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's
-  of their reply (`fs_labels::endpoint_reply`), and the decoders inside the syscall wrappers: a
-  creator's bootstrap round, its positional slots, its named entries and a child's request
+  block (`AppTarget::decode`), a creator's decode of its `QUERY_IDENTITY` answer
+  (`IdentityAnswer::decode`) and its `NARROW` request (`NarrowRequest::decode`), logd's sink control
+  and flush requests and a client's decode of their replies, memmgr's grant reply and label classes,
+  a stream label, vfsd's boot device record, a stop source's candidates, procmgr's process and child
+  list entries, a PCI function word, a `MINT_CLASS_SEND` request's class name, an input event word,
+  the reason a `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's three tables,
+  procmgr's app and handle tables and a filesystem driver's `ENDPOINT_TABLE`
+  (`shared/ipc/src/gate.rs`), a filesystem driver's decode of `FS_ADD_SESSION_ENDPOINT` and
+  `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's of their reply
+  (`fs_labels::endpoint_reply`), and the decoders inside the syscall wrappers: a creator's bootstrap
+  round, its positional slots, its named entries and a child's request
   (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
   (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's
   `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); CI's gating
@@ -878,11 +879,15 @@ servers of a session's endpoints execute as built.
   planned, the creator takes them from the session's set, and the view service composes no launch
   view for a process whose record differs from the session's set row
   ([#2144](https://github.com/kottlerg/seraph/issues/2144)).
-- A parent never holds what its child was granted: a launcher's handle carries no
-  `CONFIGURE_NAMESPACE`, `CHECKPOINT` or `DEBUG`; the view service installs the child's view through
-  a view installer scoped to the session's process tree, and procmgr starts the child only after the
-  install's commit (`services/procmgr`; [#2132](https://github.com/kottlerg/seraph/issues/2132),
-  [#2133](https://github.com/kottlerg/seraph/issues/2133)).
+- A parent never holds what its child was granted: `CREATE_FROM_APP` answers its creator with a
+  launcher handle alone, which carries no `CONFIGURE_NAMESPACE`, `CHECKPOINT` or `DEBUG` and no
+  capability of the child's threads, so the creator cannot replace the code procmgr loaded, and
+  `NARROW` gives only a narrower one, as built (`services/procmgr`;
+  [services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Messages, §
+  Label 45); planned, the view service installs the child's view through a view installer scoped to
+  the session's process tree, and procmgr starts the child only after the install's commit
+  ([#2133](https://github.com/kottlerg/seraph/issues/2133)). Until then an app's child starts with
+  no namespace, which weakens nothing: no service creates an app's child yet, svctest alone does.
 - Views under the rules of [namespace-model.md](namespace-model.md) § Views: an entry not granted is
   absent and answers not found; the view service composes each granted entry from its own session
   namespace by path, never from a capability a caller hands it; only `/apps/<identifier>` trees pass
@@ -946,14 +951,6 @@ servers of a session's endpoints execute as built.
 
 **Gaps.**
 
-- Until the launcher handle ([#2132](https://github.com/kottlerg/seraph/issues/2132)),
-  `CREATE_FROM_APP` answers its creator as `CREATE_FROM_FILE` does, with the process handle and the
-  child's `Thread` cap, through which the creator can rewrite the child's code and registers before
-  or after its start. procmgr's record then names the app it verified and loaded, not the code that
-  runs: a creator whose policy holds the app role can run its own code under the identity of any
-  app it can create from, and through that child start the app's hidden entries and the programs of
-  its seal and read its files. The recorded identity, the hidden-entry rule and the own-program rule
-  hold today only against a creator that leaves its child's code as procmgr loaded it.
 - Whether `namespace` and `namespace:read` may reach other apps' settings, which hold their tokens
   and configuration, and the account's linger delegation `/unattended`, through which a broadly
   granted tool could plant input for code that runs while no one is logged in, is undecided; a

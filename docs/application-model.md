@@ -42,7 +42,7 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| Launcher handles, jobs and job ids (§ Launching) | #2132, #2133 |
+| Observing, stopping and interrupting through a launcher handle, jobs and job ids (§ Launching) | #2132, #2133 |
 | The session's sets, `/apps` and `/commands` (§ Discovery) | #2141 |
 | Launch views, the base environment, the asks and declarations (§ Asks and declarations, § Base environment, § Launching) | #2144 |
 | Referred asks (§ Grants) | #2145 |
@@ -90,10 +90,11 @@ runs an interpreted entry's interpreter after verifying its seal under the tripl
 checks the executable against its line, and records the identity, the entry and the seal hash on the
 process, which `QUERY_IDENTITY` answers to the process and its creator; a hidden entry starts only
 for a creator of the app's own identity, and a process of an app may start any program of its own
-seal (§ Label 39: `CREATE_FROM_APP`, § Label 40: `QUERY_IDENTITY`). Its reply is the process
-handle and the child's `Thread` cap, as `CREATE_FROM_FILE`'s, through which the creator can rewrite
-the child's code, so the recorded identity and both rules hold only against a creator that does not
-([Threat Model](threat-model.md) § Sessions and Apps, Gaps). svctest creates the test apps so;
+seal (§ Label 39: `CREATE_FROM_APP`, § Label 40: `QUERY_IDENTITY`). Its reply is a launcher handle
+alone, which starts, queries, pipes and ends the child and reaches neither its namespace, its
+memory nor its threads (§ Messages, § Label 45: `NARROW`), so the recorded identity and both rules
+hold for the code procmgr loaded; the child starts with no namespace, since nothing installs a view
+yet. svctest creates the test apps so;
 no launcher does yet. No service reads a set, and no grant exists.
 
 ---

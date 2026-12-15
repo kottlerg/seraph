@@ -1678,15 +1678,16 @@ pub enum AttachRefusal
 }
 
 /// The badge procmgr serves a request badged `badge` under, and whether
-/// the request came on a process handle: for a badge of kind
-/// `procmgr_labels::PROCESS_HANDLE`, its identity, the child's process
-/// badge, and `true`; for any other badge, the badge as received and
-/// `false`.
+/// the request came on a handle: for a badge of kind
+/// `procmgr_labels::PROCESS_HANDLE` or `procmgr_labels::LAUNCHER_HANDLE`,
+/// its identity, the child's process badge, and `true`; for any other
+/// badge, the badge as received and `false`.
 #[must_use]
 pub fn request_badge(badge: u64) -> (u64, bool)
 {
+    use ipc::procmgr_labels::{LAUNCHER_HANDLE, PROCESS_HANDLE};
     let decoded = Badge::from_raw(badge);
-    if decoded.kind() == ipc::procmgr_labels::PROCESS_HANDLE
+    if decoded.kind() == PROCESS_HANDLE || decoded.kind() == LAUNCHER_HANDLE
     {
         (decoded.identity(), true)
     }
@@ -1761,6 +1762,130 @@ pub fn sender_refusal(opcode: u64, badge: u64) -> Option<u64>
         kind == RELEASE_TOKEN && opcode == RELEASE_HOLD
     };
     (!served).then_some(ipc::procmgr_errors::UNAUTHORIZED)
+}
+
+/// The request-gate table procmgr checks a request against before it serves
+/// it (docs/ipc-design.md § Request Contract), or that it checks it by hand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestGate
+{
+    /// `procmgr_labels::APP_TABLE`: an app label, on a badge of any kind.
+    App,
+    /// `procmgr_labels::HANDLE_TABLE`: any other label on a launcher handle,
+    /// and `NARROW` on a badge of any kind, so a launcher is served only
+    /// the labels of that table's rows, each with the right of its row.
+    Handle,
+    /// [`sender_refusal`]: every other request.
+    Sender,
+}
+
+/// The gate procmgr checks the request of label `label`, badged `badge` as
+/// received, against ([`RequestGate`]).
+#[must_use]
+pub fn request_gate(label: u64, badge: u64) -> RequestGate
+{
+    use ipc::procmgr_labels::{APP_LABELS, LAUNCHER_HANDLE, NARROW};
+    let opcode = label & 0xFFFF;
+    if APP_LABELS.contains(&opcode)
+    {
+        RequestGate::App
+    }
+    else if opcode == NARROW || Badge::from_raw(badge).kind() == LAUNCHER_HANDLE
+    {
+        RequestGate::Handle
+    }
+    else
+    {
+        RequestGate::Sender
+    }
+}
+
+/// The badge of the handle a `NARROW` request `req` asks for, sent on the
+/// handle badged `sender` (as received) of a process of `table`: the
+/// kind and rights the request names over the sender's identity, the same
+/// process.
+///
+/// # Errors
+/// `INVALID_ARGUMENT` when `req` is no `procmgr_labels::NarrowRequest`;
+/// `UNAUTHORIZED` when the asked handle's kind is not the sender's or its
+/// rights are not within the sender's, so no handle is wider than the one
+/// it was narrowed from; `INVALID_BADGE` when the sender names no process
+/// of `table` that no destroy has marked.
+pub fn narrowed_badge(
+    table: &ProcessTable,
+    sender: u64,
+    req: &ipc::IpcMessage,
+) -> Result<Badge, u64>
+{
+    use ipc::procmgr_errors::{INVALID_ARGUMENT, INVALID_BADGE, UNAUTHORIZED};
+    let asked = ipc::procmgr_labels::NarrowRequest::decode(req).ok_or(INVALID_ARGUMENT)?;
+    let sender = Badge::from_raw(sender);
+    if sender.kind() != asked.kind || !sender.rights().contains(asked.rights)
+    {
+        return Err(UNAUTHORIZED);
+    }
+    let identity = sender.identity();
+    if table.find_by_badge(identity).is_none_or(|e| e.doomed)
+    {
+        return Err(INVALID_BADGE);
+    }
+    // The identity was read out of a badge, so it fits the field.
+    Badge::new(asked.kind, asked.rights, identity).ok_or(INVALID_BADGE)
+}
+
+/// The handle a create's reply gives its creator, by the create's label
+/// (docs/process-lifecycle.md § Creation from an App).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreatorHandle
+{
+    /// A process handle (`procmgr_labels::PROCESS_HANDLE`) with a copy of
+    /// the child's main Thread cap: a create of a signed object.
+    Process,
+    /// A launcher handle (`procmgr_labels::LAUNCHER_HANDLE`) with every
+    /// right of `procmgr_labels::LAUNCHER_RIGHTS`, and no capability of the
+    /// child's threads: a `CREATE_FROM_APP`.
+    Launcher,
+}
+
+impl CreatorHandle
+{
+    /// The handle a create of label `label` replies.
+    #[must_use]
+    pub const fn of_label(label: u64) -> Self
+    {
+        if label & 0xFFFF == ipc::procmgr_labels::CREATE_FROM_APP
+        {
+            Self::Launcher
+        }
+        else
+        {
+            Self::Process
+        }
+    }
+
+    /// The handle's badge over the child's process badge `process`; `None`
+    /// for a `process` past the identity field, which no process badge is
+    /// ([`badge_is_acceptable`]).
+    #[must_use]
+    pub const fn badge(self, process: u64) -> Option<Badge>
+    {
+        match self
+        {
+            Self::Process => Badge::new(ipc::procmgr_labels::PROCESS_HANDLE, Rights::NONE, process),
+            Self::Launcher => Badge::new(
+                ipc::procmgr_labels::LAUNCHER_HANDLE,
+                ipc::procmgr_labels::LAUNCHER_RIGHTS,
+                process,
+            ),
+        }
+    }
+
+    /// Whether the reply carries a copy of the child's main Thread cap.
+    #[must_use]
+    pub const fn gives_thread(self) -> bool
+    {
+        matches!(self, Self::Process)
+    }
 }
 
 /// Whether procmgr's own `CSpace` held its headroom for the request being
@@ -2877,6 +3002,169 @@ mod tests
         {
             assert!(served_on_handle(opcode));
         }
+    }
+
+    /// A launcher handle over the child `badge` with the rights `rights`.
+    fn launcher_of(badge: u64, rights: Rights) -> u64
+    {
+        Badge::new(ipc::procmgr_labels::LAUNCHER_HANDLE, rights, badge)
+            .unwrap()
+            .raw()
+    }
+
+    /// A `NARROW` request with the data words `words`.
+    fn narrow_request(words: &[u64]) -> ipc::IpcMessage
+    {
+        let mut msg = ipc::IpcMessage::builder(ipc::procmgr_labels::NARROW);
+        for (i, &word) in words.iter().enumerate()
+        {
+            msg = msg.word(i, word);
+        }
+        msg.build()
+    }
+
+    // Defect caught: a request on a launcher handle that falls through to the
+    // kind check of the process handle, which serves it labels the launcher
+    // lacks (CONFIGURE_NAMESPACE, CHECKPOINT, ATTACH_PROCESS), or a NARROW on
+    // another kind that no table checks; or an app label taken from its own
+    // table, so a launcher's QUERY_IDENTITY is refused.
+    #[test]
+    fn a_launcher_and_narrow_are_gated_by_the_handle_table_and_app_labels_by_theirs()
+    {
+        use ipc::procmgr_labels::{
+            ATTACH_PROCESS, CHECKPOINT, CONFIGURE_NAMESPACE, CREATE_FROM_APP, LAUNCHER_RIGHTS,
+            NARROW, QUERY_IDENTITY, QUERY_PROCESS, READ_APP_FILE, START_PROCESS,
+        };
+        let launcher = launcher_of(0x50, LAUNCHER_RIGHTS);
+        let handle = handle_of(0x50);
+        let token = crate::release_token_badge(0x50).unwrap();
+        for badge in [0x50, handle, launcher, token]
+        {
+            for label in [QUERY_IDENTITY, READ_APP_FILE, CREATE_FROM_APP]
+            {
+                assert_eq!(request_gate(label, badge), RequestGate::App);
+            }
+            assert_eq!(request_gate(NARROW, badge), RequestGate::Handle);
+        }
+        for label in [
+            START_PROCESS,
+            QUERY_PROCESS,
+            CONFIGURE_NAMESPACE,
+            CHECKPOINT,
+            ATTACH_PROCESS,
+        ]
+        {
+            assert_eq!(request_gate(label, launcher), RequestGate::Handle);
+            assert_eq!(request_gate(label, handle), RequestGate::Sender);
+            assert_eq!(request_gate(label, 0x50), RequestGate::Sender);
+        }
+        // A launcher's requests are served on its child's badge.
+        assert_eq!(request_badge(launcher), (0x50, true));
+        let top = ipc::badge::IDENTITY_MASK;
+        assert_eq!(request_badge(launcher_of(top, Rights::NONE)), (top, true));
+    }
+
+    // Defect caught: a NARROW that widens the handle it was sent on, gives a
+    // handle of another kind, takes a right its kind does not define, or
+    // answers for a process that is gone or being destroyed.
+    #[test]
+    fn narrow_gives_the_asked_rights_within_the_senders_over_a_live_process()
+    {
+        use ipc::procmgr_errors::{INVALID_ARGUMENT, INVALID_BADGE, UNAUTHORIZED};
+        use ipc::procmgr_labels::{
+            LAUNCHER_HANDLE, LAUNCHER_RIGHT_NARROW, LAUNCHER_RIGHT_QUERY, LAUNCHER_RIGHT_START,
+            LAUNCHER_RIGHTS, NarrowRequest, PROCESS_HANDLE,
+        };
+        let mut table = ProcessTable::new();
+        table.insert(entry_with_badge(0x50)).unwrap();
+        let full = launcher_of(0x50, LAUNCHER_RIGHTS);
+        let query = LAUNCHER_RIGHT_QUERY.union(LAUNCHER_RIGHT_NARROW);
+        let asked = NarrowRequest {
+            kind: LAUNCHER_HANDLE,
+            rights: query,
+        };
+        let narrowed = narrowed_badge(&table, full, &narrow_request(&asked.words())).unwrap();
+        assert_eq!(narrowed.raw(), launcher_of(0x50, query));
+        // Equal rights, and no right, are within the sender's.
+        for rights in [LAUNCHER_RIGHTS, Rights::NONE]
+        {
+            let words = [u64::from(LAUNCHER_HANDLE.code()), u64::from(rights.raw())];
+            assert_eq!(
+                narrowed_badge(&table, full, &narrow_request(&words)).map(Badge::raw),
+                Ok(launcher_of(0x50, rights))
+            );
+        }
+        // A right the sender lacks.
+        let start = LAUNCHER_RIGHT_START.union(LAUNCHER_RIGHT_QUERY);
+        assert_eq!(
+            narrowed_badge(
+                &table,
+                launcher_of(0x50, query),
+                &narrow_request(&[3, u64::from(start.raw())])
+            ),
+            Err(UNAUTHORIZED)
+        );
+        // A kind procmgr does not narrow to, a right past the kind's, a right
+        // past the field, and a request of the wrong length.
+        for words in [
+            &[u64::from(PROCESS_HANDLE.code()), 0][..],
+            &[4, 1],
+            &[16, 1],
+            &[3, 1 << 11],
+            &[3, 1 << 12],
+            &[3 | (1 << 8), 1],
+            &[3],
+            &[3, 1, 0],
+        ]
+        {
+            assert_eq!(
+                narrowed_badge(&table, full, &narrow_request(words)),
+                Err(INVALID_ARGUMENT),
+                "{words:?}"
+            );
+        }
+        // No live process: none of the badge, or one a destroy marked.
+        let words = asked.words();
+        assert_eq!(
+            narrowed_badge(
+                &table,
+                launcher_of(0x51, LAUNCHER_RIGHTS),
+                &narrow_request(&words)
+            ),
+            Err(INVALID_BADGE)
+        );
+        table.find_mut_by_badge(0x50).unwrap().doomed = true;
+        assert_eq!(
+            narrowed_badge(&table, full, &narrow_request(&words)),
+            Err(INVALID_BADGE)
+        );
+    }
+
+    // Defect caught: an app child's creator given a process handle, which
+    // reaches its namespace, memory and debugging, or a copy of its main
+    // Thread cap; or a signed object's creator given a launcher.
+    #[test]
+    fn an_app_create_replies_a_full_launcher_and_no_thread()
+    {
+        use ipc::procmgr_labels::{
+            CREATE_APP_OWN_PROGRAM, CREATE_FROM_APP, CREATE_FROM_FILE, CREATE_PROCESS,
+            LAUNCHER_RIGHTS,
+        };
+        let app = CreatorHandle::of_label(CREATE_FROM_APP | CREATE_APP_OWN_PROGRAM);
+        assert_eq!(app, CreatorHandle::Launcher);
+        assert!(!app.gives_thread());
+        assert_eq!(
+            app.badge(0x50).map(Badge::raw),
+            Some(launcher_of(0x50, LAUNCHER_RIGHTS))
+        );
+        for label in [CREATE_PROCESS, CREATE_FROM_FILE]
+        {
+            let signed = CreatorHandle::of_label(label);
+            assert_eq!(signed, CreatorHandle::Process);
+            assert!(signed.gives_thread());
+            assert_eq!(signed.badge(0x50).map(Badge::raw), Some(handle_of(0x50)));
+        }
+        assert_eq!(app.badge(ipc::badge::IDENTITY_MASK + 1), None);
     }
 
     #[test]

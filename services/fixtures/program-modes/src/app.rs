@@ -15,18 +15,25 @@
 //! - `create <directory> <pin> <seal hash> <identifier> <entry> <code> [argv]`:
 //!   create the entry of the app whose store directory is `directory`, the
 //!   pin and seal hash in hex, and check procmgr answers `code`; on `0`
-//!   (`SUCCESS`), run the child with `argv` after its `program-modes`
-//!   and check it exits 0.
+//!   (`SUCCESS`), start the child through the launcher handle the reply
+//!   carries, with `argv` after its `program-modes`, and check it exits 0.
+//!   An app child starts with no namespace (docs/process-lifecycle.md
+//!   § Creation from an App), so this process looks `directory` up from a
+//!   root its creator gives it in one bootstrap round on its creator endpoint
+//!   (`ipc::bootstrap::request_round`), and its child runs with none.
 //! - `own <directory> <path> <code> [argv]`: the same for the program at
 //!   `path` of this process's own app (`CREATE_APP_OWN_PROGRAM`).
-//! - `park`: sleep until destroyed, so a debugger reads a page it ran.
+//! - `text shared | private`: write a page of this program's text back
+//!   unchanged through its own Thread cap (`THREAD_MEM_TEXT`), and check the
+//!   write is refused `InvalidState` in an instance whose text is the shared
+//!   image's (`shared`) and made in one whose text is its own (`private`).
 //!
 //! It exits 0 when every check holds and with a code of its own, after a
 //! line on stderr, when one does not.
 
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, procmgr_process_state};
 use std::os::seraph::process::ArgvEnvCap;
-use std::os::seraph::{current_ipc_buf, namespace_lookup_dir, root_dir_cap, startup_info};
+use std::os::seraph::{current_ipc_buf, namespace_lookup_dir, startup_info};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -44,6 +51,10 @@ const EXIT_CHILD: u8 = 6;
 
 /// Exit code: a call to procmgr, or a lookup, failed.
 const EXIT_CALL: u8 = 7;
+
+/// Exit code: the write of this program's text was answered other than the
+/// arguments expect.
+const EXIT_TEXT: u8 = 8;
 
 /// The rights asked for on an app's directory: procmgr looks its files up
 /// and reads them.
@@ -66,7 +77,7 @@ pub fn main() -> ExitCode
         Some((&"identity", rest)) => identity(rest),
         Some((&"create", rest)) => create(rest),
         Some((&"own", rest)) => own(rest),
-        Some((&"park", [])) => park(),
+        Some((&"text", [sharing])) => text(sharing),
         _ => Err(fail(EXIT_USAGE, &format!("app: no operation {args:?}"))),
     };
     outcome.map_or_else(ExitCode::from, |()| ExitCode::SUCCESS)
@@ -238,8 +249,11 @@ fn create_and_run(
     let want: u64 = code
         .parse()
         .map_err(|_| fail(EXIT_USAGE, &format!("the code {code} is not a number")))?;
-    let directory_cap = namespace_lookup_dir(root_dir_cap(), directory, DIRECTORY_RIGHTS)
-        .map_err(|e| fail(EXIT_CALL, &format!("looking up {directory}: {e}")))?;
+    let root = creator_root()?;
+    let looked_up = namespace_lookup_dir(root, directory, DIRECTORY_RIGHTS);
+    let _ = syscall::cap_delete(root);
+    let directory_cap =
+        looked_up.map_err(|e| fail(EXIT_CALL, &format!("looking up {directory}: {e}")))?;
     let mut blob = String::from(ARGV0);
     blob.push('\0');
     for arg in argv
@@ -277,7 +291,7 @@ fn create_and_run(
     {
         Ok(())
     }
-    else if let &[handle, _] = caps.as_slice()
+    else if let &[handle] = caps.as_slice()
     {
         run(handle)
     }
@@ -368,22 +382,39 @@ fn call(target: u64, label: u64, cap: Option<u64>, what: &str) -> Result<[u64; 2
     }
 }
 
-/// Give the created child `handle` this process's root, start it, wait for
+/// The root directory this process's creator gives it in one bootstrap round
+/// on its creator endpoint, the round's first cap.
+fn creator_root() -> Result<u64, u8>
+{
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    let round = unsafe {
+        ipc::bootstrap::request_round(startup_info().creator_endpoint, current_ipc_buf())
+    }
+    .map_err(|code| {
+        fail(
+            EXIT_CALL,
+            &format!("the creator's round failed ({code:#x})"),
+        )
+    })?;
+    let caps = round.caps.get(..round.cap_count).unwrap_or_default();
+    if let &[root] = caps
+    {
+        return Ok(root);
+    }
+    for &cap in caps
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    Err(fail(
+        EXIT_CALL,
+        &format!("the creator's round carried {} caps", caps.len()),
+    ))
+}
+
+/// Start the created child through its launcher handle `handle`, wait for
 /// its exit, destroy it, and check it exited 0.
 fn run(handle: u64) -> Result<(), u8>
 {
-    let root = syscall::cap_copy(
-        root_dir_cap(),
-        startup_info().self_cspace,
-        syscall::RIGHTS_EP_SEND,
-    )
-    .map_err(|e| fail(EXIT_CALL, &format!("copying the root cap failed ({e})")))?;
-    call(
-        handle,
-        procmgr_labels::CONFIGURE_NAMESPACE,
-        Some(root),
-        "CONFIGURE_NAMESPACE",
-    )?;
     call(handle, procmgr_labels::START_PROCESS, None, "START_PROCESS")?;
     let start = Instant::now();
     let reason = loop
@@ -418,17 +449,40 @@ fn run(handle: u64) -> Result<(), u8>
     }
 }
 
-/// Sleep until destroyed.
-fn park() -> Result<(), u8>
+/// Write the first bytes of the page of this program's text that holds
+/// [`text`] back unchanged, and check the write is answered as `sharing`
+/// (`shared` or `private`) says.
+fn text(sharing: &str) -> Result<(), u8>
 {
-    // A long sleep is one blocking syscall, so the thread is found blocked
-    // in it, its program counter on a page of this program's text.
-    #[expect(
-        clippy::infinite_loop,
-        reason = "the mode parks until its creator destroys it"
-    )]
-    loop
+    let want = match sharing
     {
-        std::thread::sleep(Duration::from_secs(3600));
+        "shared" => Err(syscall_abi::SyscallError::InvalidState as i64),
+        "private" => Ok(()),
+        _ => return Err(fail(EXIT_USAGE, &format!("text: no sharing {sharing}"))),
+    };
+    #[expect(
+        clippy::fn_to_numeric_cast_any,
+        reason = "the address of this function's code names a page of the program's text"
+    )]
+    let page = (text as fn(&str) -> Result<(), u8>) as usize as u64 & !(syscall_abi::PAGE_SIZE - 1);
+    let thread = startup_info().self_thread;
+    let mut saved = [0u8; 4];
+    syscall::thread_read_mem(thread, page, &mut saved)
+        .map_err(|e| fail(EXIT_CALL, &format!("reading the text page failed ({e})")))?;
+    // SAFETY: the write puts back the bytes the page holds, code this program
+    // runs there, and this process's one thread is in the call while the
+    // kernel writes them.
+    let wrote =
+        unsafe { syscall::thread_write_mem(thread, page, &saved, syscall_abi::THREAD_MEM_TEXT) };
+    if wrote == want
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(fail(
+            EXIT_TEXT,
+            &format!("a {sharing} text write answered {wrote:?}, not {want:?}"),
+        ))
     }
 }

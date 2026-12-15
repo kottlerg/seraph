@@ -987,12 +987,12 @@ mod tests
 /// Proofs of the gate's contract (`crate::property`, docs/testing.md
 /// § Bounded verification) over sessiond's tables, the pilot's: its service
 /// endpoint's, its stop endpoint's and its bootstrap endpoint's; over
-/// vfsd's session-minter table; and over an fs driver's per-session endpoint
-/// table.
+/// vfsd's session-minter table; over procmgr's handle table; and over an fs
+/// driver's per-session endpoint table.
 #[cfg(kani)]
 mod proofs
 {
-    use crate::{fs_labels, property, sessiond_labels, vfsd_labels};
+    use crate::{fs_labels, procmgr_labels, property, sessiond_labels, vfsd_labels};
 
     /// Every label, badge, capability set and request of up to 6 data words is
     /// decided by the service table's first check that fails, its badge
@@ -1049,6 +1049,20 @@ mod proofs
     {
         property::request_gate_holds(
             &vfsd_labels::MINTER_TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// As [`every_service_request_is_decided_by_the_first_failing_check`],
+    /// over procmgr's handle table's 7 rows.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_handle_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &procmgr_labels::HANDLE_TABLE,
             &property::any_message::<6>(),
             kani::any(),
             kani::any(),

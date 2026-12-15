@@ -812,6 +812,61 @@ pub const DECLARE_NO_DEBUG: u64 = 21;
 /// Specified in `services/procmgr/docs/ipc-interface.md` § Messages.
 pub const PROCESS_HANDLE: Kind = Kind::new::<1>();
 
+/// Kind of a launcher handle on procmgr's main endpoint, kind 3: the SEND a
+/// [`CREATE_FROM_APP`] reply carries as its first cap, with every right of
+/// [`LAUNCHER_RIGHTS`], whose identity is the child's process badge, and the
+/// SEND a [`NARROW`] reply carries, with the rights asked for. procmgr's
+/// request gate checks every request on a badge of this kind against
+/// [`HANDLE_TABLE`], and [`QUERY_IDENTITY`] against [`APP_TABLE`]: each
+/// label it serves needs the right of its row, and it serves no label that
+/// reaches the process's namespace, its memory or its debugging
+/// ([`CONFIGURE_NAMESPACE`], [`CHECKPOINT`], the [`DEBUG_AUTHORITY`] labels).
+/// Specified in `services/procmgr/docs/ipc-interface.md` § Launcher handle.
+pub const LAUNCHER_HANDLE: Kind = Kind::new::<3>();
+
+/// Right of a launcher handle, right 0: [`START_PROCESS`].
+pub const LAUNCHER_RIGHT_START: Rights = Rights::bit::<0>();
+/// Right of a launcher handle, right 1: [`DESTROY_PROCESS`].
+pub const LAUNCHER_RIGHT_DESTROY: Rights = Rights::bit::<1>();
+/// Right of a launcher handle, right 2: [`QUERY_PROCESS`] and
+/// [`QUERY_IDENTITY`].
+pub const LAUNCHER_RIGHT_QUERY: Rights = Rights::bit::<2>();
+/// Right of a launcher handle, right 3: [`CONFIGURE_PIPE`], before the start.
+pub const LAUNCHER_RIGHT_CONFIGURE_PIPE: Rights = Rights::bit::<3>();
+/// Right of a launcher handle, right 4: observing the process's ends, stops
+/// and continues. No label serves it yet (design intent, #2132).
+pub const LAUNCHER_RIGHT_OBSERVE: Rights = Rights::bit::<4>();
+/// Right of a launcher handle, right 5: [`LIST_CHILDREN`].
+pub const LAUNCHER_RIGHT_LIST_CHILDREN: Rights = Rights::bit::<5>();
+/// Right of a launcher handle, right 6: [`DESTROY_CHILD`].
+pub const LAUNCHER_RIGHT_DESTROY_CHILD: Rights = Rights::bit::<6>();
+/// Right of a launcher handle, right 7: stopping the process. No label
+/// serves it yet (design intent, #2132).
+pub const LAUNCHER_RIGHT_STOP: Rights = Rights::bit::<7>();
+/// Right of a launcher handle, right 8: continuing a stopped process. No
+/// label serves it yet (design intent, #2132).
+pub const LAUNCHER_RIGHT_CONTINUE: Rights = Rights::bit::<8>();
+/// Right of a launcher handle, right 9: interrupting the process. No label
+/// serves it yet (design intent, #2132).
+pub const LAUNCHER_RIGHT_INTERRUPT: Rights = Rights::bit::<9>();
+/// Right of a launcher handle, right 10: [`NARROW`].
+pub const LAUNCHER_RIGHT_NARROW: Rights = Rights::bit::<10>();
+
+/// Every right a launcher handle may carry, the rights of the handle a
+/// [`CREATE_FROM_APP`] reply carries (docs/capability-model.md § Kind and
+/// rights pattern).
+pub const LAUNCHER_RIGHTS: Rights = LAUNCHER_RIGHT_START
+    .union(LAUNCHER_RIGHT_DESTROY)
+    .union(LAUNCHER_RIGHT_QUERY)
+    .union(LAUNCHER_RIGHT_CONFIGURE_PIPE)
+    .union(LAUNCHER_RIGHT_OBSERVE)
+    .union(LAUNCHER_RIGHT_LIST_CHILDREN)
+    .union(LAUNCHER_RIGHT_DESTROY_CHILD)
+    .union(LAUNCHER_RIGHT_STOP)
+    .union(LAUNCHER_RIGHT_CONTINUE)
+    .union(LAUNCHER_RIGHT_INTERRUPT)
+    .union(LAUNCHER_RIGHT_NARROW);
+
 /// Thread caps one [`ATTACH_PROCESS`] reply carries at most.
 pub const ATTACH_THREADS_PAGE: usize = super::MSG_CAP_SLOTS_MAX;
 
@@ -1563,8 +1618,13 @@ impl<'a> ReadAppFileRequest<'a>
 /// whose app it names. procmgr records the identity on the child
 /// ([`QUERY_IDENTITY`]).
 ///
-/// Reply as for [`CREATE_FROM_FILE`], the interim reply until the launcher
-/// handle. Refusals: `INVALID_ARGUMENT` for a request that does not decode
+/// Reply: `data[0]` as for [`CREATE_FROM_FILE`], and the caps
+/// `[launcher_handle, node_handle?]`: a [`LAUNCHER_HANDLE`] badge with every
+/// right of [`LAUNCHER_RIGHTS`] over the child's process badge, and the node
+/// handle only for a [`CREATE_NODE_HANDLE`] child. No capability of the
+/// child's threads reaches the creator, and no process handle.
+///
+/// Refusals: `INVALID_ARGUMENT` for a request that does not decode
 /// or sets a refused or reserved flag, or an executable's line of zero bytes
 /// or longer than [`READ_VERIFIED_IMAGE_MAX`]; `UNAUTHORIZED` from a creator
 /// whose signature policy does not hold the app role, and for a hidden entry
@@ -1775,9 +1835,10 @@ fn entry_names(msg: &crate::IpcMessage, at: usize) -> Option<(&[u8], &[u8])>
 
 /// Ask procmgr which app a process was created from: the sender's own when
 /// sent on its own procmgr cap, a client badge of kind 0, or its child's when
-/// sent on the child's process handle, of kind [`PROCESS_HANDLE`]. procmgr's
-/// request gate ([`APP_TABLE`]) refuses any other kind, and a request of
-/// other than one data word or with a cap, with `gate::REQUEST_REFUSED`.
+/// sent on the child's process handle, of kind [`PROCESS_HANDLE`], or on its
+/// launcher handle carrying [`LAUNCHER_RIGHT_QUERY`]. procmgr's request gate
+/// ([`APP_TABLE`]) refuses any other badge, and a request of other than one
+/// data word or with a cap, with `gate::REQUEST_REFUSED`.
 ///
 /// `data[0]` selects the record: [`IDENTITY_OF_APP`] the app's identity,
 /// [`IDENTITY_OF_INTERPRETER`] the interpreter's of an interpreted entry; any
@@ -1960,6 +2021,74 @@ fn digest_at(req: &crate::IpcMessage, first: usize) -> [u8; 64]
     out
 }
 
+/// Make a narrower handle of the process a launcher handle names, sent on a
+/// [`LAUNCHER_HANDLE`] badge carrying [`LAUNCHER_RIGHT_NARROW`]; procmgr's
+/// request gate ([`HANDLE_TABLE`]) refuses any other badge, and a request
+/// that is not 2 data words and no capability, with `gate::REQUEST_REFUSED`.
+/// `data[0]` is the kind of the handle asked for and `data[1]` its rights in
+/// that kind's bits ([`NarrowRequest`]): a launcher handle
+/// ([`LAUNCHER_HANDLE`]) with rights of [`LAUNCHER_RIGHTS`].
+///
+/// Reply `SUCCESS` with `cap[0]` a SEND badged with the kind and the rights
+/// asked for over the sender's identity, the same process; procmgr keeps
+/// nothing for it. Refusals: `INVALID_ARGUMENT` for a kind procmgr does not
+/// narrow to, or a rights bit that kind does not define; `UNAUTHORIZED` for
+/// a right the sender's handle lacks, so no handle is wider than the one it
+/// was narrowed from; `INVALID_BADGE` when the handle names no live process;
+/// `OUT_OF_MEMORY` when the handle cannot be derived. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 45: `NARROW`.
+pub const NARROW: u64 = 45;
+
+/// The data words of a [`NARROW`] request: the kind, then the rights.
+pub const NARROW_WORDS: usize = 2;
+
+/// A [`NARROW`] request: the kind and the rights of the handle asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NarrowRequest
+{
+    /// The kind of the handle asked for: [`LAUNCHER_HANDLE`].
+    pub kind: Kind,
+    /// Its rights, within the rights [`narrowed_rights`] gives the kind.
+    pub rights: Rights,
+}
+
+impl NarrowRequest
+{
+    /// The request `req` carries: exactly [`NARROW_WORDS`] data words,
+    /// `data[0]` a kind procmgr narrows to and `data[1]` rights within that
+    /// kind's ([`narrowed_rights`]). `None` for any other request, which
+    /// procmgr refuses with `INVALID_ARGUMENT`.
+    #[must_use]
+    pub fn decode(req: &crate::IpcMessage) -> Option<Self>
+    {
+        if req.word_count() != NARROW_WORDS
+        {
+            return None;
+        }
+        let kind = u8::try_from(req.word(0)).ok().and_then(Kind::from_code)?;
+        let rights = u16::try_from(req.word(1)).ok().and_then(Rights::from_raw)?;
+        narrowed_rights(kind)
+            .filter(|defined| defined.contains(rights))
+            .map(|_| Self { kind, rights })
+    }
+
+    /// The request's data words, as [`Self::decode`] reads them.
+    #[must_use]
+    pub fn words(&self) -> [u64; NARROW_WORDS]
+    {
+        [u64::from(self.kind.code()), u64::from(self.rights.raw())]
+    }
+}
+
+/// The rights a handle of `kind` that [`NARROW`] makes may carry:
+/// [`LAUNCHER_RIGHTS`] for a launcher handle; `None` for a kind procmgr
+/// does not narrow to.
+#[must_use]
+pub fn narrowed_rights(kind: Kind) -> Option<Rights>
+{
+    (kind == LAUNCHER_HANDLE).then_some(LAUNCHER_RIGHTS)
+}
+
 /// The operations of procmgr's app labels, as its request gate admits them
 /// ([`APP_TABLE`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1976,10 +2105,11 @@ pub enum AppOp
 /// The gate rows of procmgr's app labels. [`READ_APP_FILE`] and
 /// [`CREATE_FROM_APP`] are served on a client badge, kind 0, with any rights,
 /// since a process's own procmgr cap may carry [`DEATH_EQ_AUTHORITY`] or
-/// [`DEBUG_AUTHORITY`]; [`QUERY_IDENTITY`] on a client badge and on a process
-/// handle. A row's counts are `u8`s, so the word counts are written as
-/// numbers, which the assert after [`APP_LABELS`] holds to the constants.
-const APP_ROWS: [crate::gate::Row<AppOp>; 4] = [
+/// [`DEBUG_AUTHORITY`]; [`QUERY_IDENTITY`] on a client badge, on a process
+/// handle, and on a launcher handle carrying [`LAUNCHER_RIGHT_QUERY`]. A row's
+/// counts are `u8`s, so the word counts are written as numbers, which the
+/// assert after [`APP_LABELS`] holds to the constants.
+const APP_ROWS: [crate::gate::Row<AppOp>; 5] = [
     crate::gate::Row {
         op: AppOp::ReadFile,
         opcode: READ_APP_FILE,
@@ -2016,11 +2146,21 @@ const APP_ROWS: [crate::gate::Row<AppOp>; 4] = [
         words: crate::gate::Count::exactly(1),
         caps: crate::gate::Count::exactly(0),
     },
+    crate::gate::Row {
+        op: AppOp::QueryIdentity,
+        opcode: QUERY_IDENTITY,
+        mask: crate::gate::WHOLE_LABEL,
+        kind: LAUNCHER_HANDLE,
+        rights: crate::gate::Need::Every(LAUNCHER_RIGHT_QUERY),
+        words: crate::gate::Count::exactly(1),
+        caps: crate::gate::Count::exactly(0),
+    },
 ];
 
 /// The table procmgr checks each request of an app label against
-/// ([`APP_LABELS`]) before its handler runs. procmgr's other labels are
-/// checked by hand in its dispatcher.
+/// ([`APP_LABELS`]) before its handler runs, on a badge of any kind.
+/// [`HANDLE_TABLE`] checks the requests on a launcher handle of the other
+/// labels; procmgr's other requests are checked by hand in its dispatcher.
 pub const APP_TABLE: crate::gate::Table<AppOp, crate::gate::BadgeLayout> =
     crate::gate::Table::new(&APP_ROWS);
 
@@ -2035,6 +2175,132 @@ const _: () = core::assert!(
         && CREATE_FROM_APP_MAX_WORDS == 63
         && crate::MSG_CAP_SLOTS_MAX == 4
 );
+
+/// The operations of procmgr's handle labels, as its request gate admits them
+/// ([`HANDLE_TABLE`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandleOp
+{
+    /// [`START_PROCESS`].
+    Start,
+    /// [`DESTROY_PROCESS`].
+    Destroy,
+    /// [`QUERY_PROCESS`].
+    Query,
+    /// [`CONFIGURE_PIPE`].
+    ConfigurePipe,
+    /// [`LIST_CHILDREN`].
+    ListChildren,
+    /// [`DESTROY_CHILD`].
+    DestroyChild,
+    /// [`NARROW`].
+    Narrow,
+}
+
+/// A launcher handle's row of the label `opcode` for `op`, which needs the
+/// launcher right `right` and carries `words` data words and `caps`
+/// capabilities.
+const fn launcher_row(
+    op: HandleOp,
+    opcode: u64,
+    right: Rights,
+    words: crate::gate::Count,
+    caps: crate::gate::Count,
+) -> crate::gate::Row<HandleOp>
+{
+    crate::gate::Row {
+        op,
+        opcode,
+        mask: crate::gate::WHOLE_LABEL,
+        kind: LAUNCHER_HANDLE,
+        rights: crate::gate::Need::Every(right),
+        words,
+        caps,
+    }
+}
+
+/// The gate rows of the labels a launcher handle is served, each needing the
+/// launcher right of its name, and of [`NARROW`], served on a launcher handle
+/// alone. The counts are each label's wire layout: [`CONFIGURE_PIPE`]'s
+/// direction and ring capacity with its three capabilities, [`LIST_CHILDREN`]'s
+/// start word and the cursor it resumes after, [`DESTROY_CHILD`]'s child
+/// badge, [`NARROW`]'s [`NARROW_WORDS`], and no data word for the others.
+/// The numbers are `u8`s, so the assert after [`HANDLE_LABELS`] holds
+/// [`NARROW`]'s to its constant.
+const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 7] = {
+    use crate::gate::Count;
+    [
+        launcher_row(
+            HandleOp::Start,
+            START_PROCESS,
+            LAUNCHER_RIGHT_START,
+            Count::exactly(0),
+            Count::exactly(0),
+        ),
+        launcher_row(
+            HandleOp::Destroy,
+            DESTROY_PROCESS,
+            LAUNCHER_RIGHT_DESTROY,
+            Count::exactly(0),
+            Count::exactly(0),
+        ),
+        launcher_row(
+            HandleOp::Query,
+            QUERY_PROCESS,
+            LAUNCHER_RIGHT_QUERY,
+            Count::exactly(0),
+            Count::exactly(0),
+        ),
+        launcher_row(
+            HandleOp::ConfigurePipe,
+            CONFIGURE_PIPE,
+            LAUNCHER_RIGHT_CONFIGURE_PIPE,
+            Count::exactly(2),
+            Count::exactly(3),
+        ),
+        launcher_row(
+            HandleOp::ListChildren,
+            LIST_CHILDREN,
+            LAUNCHER_RIGHT_LIST_CHILDREN,
+            Count::between(1, 2),
+            Count::exactly(0),
+        ),
+        launcher_row(
+            HandleOp::DestroyChild,
+            DESTROY_CHILD,
+            LAUNCHER_RIGHT_DESTROY_CHILD,
+            Count::exactly(1),
+            Count::exactly(0),
+        ),
+        launcher_row(
+            HandleOp::Narrow,
+            NARROW,
+            LAUNCHER_RIGHT_NARROW,
+            Count::exactly(2),
+            Count::exactly(0),
+        ),
+    ]
+};
+
+/// The table procmgr checks each request on a [`LAUNCHER_HANDLE`] badge
+/// against, but those of its app labels ([`APP_TABLE`]), and each request of
+/// [`NARROW`] on any badge, before its handler runs: a launcher handle is
+/// served only the labels of its rows, each with the right of its row.
+pub const HANDLE_TABLE: crate::gate::Table<HandleOp, crate::gate::BadgeLayout> =
+    crate::gate::Table::new(&HANDLE_ROWS);
+
+/// The labels [`HANDLE_TABLE`] serves.
+pub const HANDLE_LABELS: [u64; 7] = [
+    START_PROCESS,
+    DESTROY_PROCESS,
+    QUERY_PROCESS,
+    CONFIGURE_PIPE,
+    LIST_CHILDREN,
+    DESTROY_CHILD,
+    NARROW,
+];
+
+const _: () = core::assert!(HANDLE_TABLE.serves_labels(&HANDLE_LABELS) && NARROW_WORDS == 2);
 
 /// Right of a client badge on procmgr's main endpoint, right 1 of kind 0,
 /// that authorises [`REGISTER_CRASH_SERVICE`], [`ATTACH_PROCESS`], [`LIST_PROCESSES`],
@@ -2342,12 +2608,197 @@ mod proofs
         };
         property::identity_round_trip_holds(kani::any(), read);
     }
+
+    /// Every request of up to 3 data words is decoded as a `NARROW` exactly
+    /// when its 2 words name a kind procmgr narrows to and rights within
+    /// that kind's, and read back as it was built
+    /// (`property::narrow_request_holds`); 3 words reach a request one word
+    /// too long. The longest loop is the builder's walk of the 2 words, so an
+    /// unwind bound of 4 covers it.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn every_narrow_request_is_decoded_exactly()
+    {
+        property::narrow_request_holds(&property::any_message::<3>());
+    }
 }
 
 #[cfg(test)]
 mod tests
 {
     use crate::{IpcMessage, MSG_DATA_WORDS_MAX, procmgr_labels, svcmgr_labels};
+
+    /// A request of label `label` with `words` data words and `caps` caps,
+    /// on the badge `badge`.
+    fn request(label: u64, badge: u64, words: usize, caps: usize) -> IpcMessage
+    {
+        let mut msg = IpcMessage::builder(label);
+        for i in 0..words
+        {
+            msg = msg.word(i, 1);
+        }
+        for i in 0..caps
+        {
+            msg = msg.cap(u64::try_from(i).unwrap() + 1);
+        }
+        IpcMessage {
+            badge,
+            ..msg.build()
+        }
+    }
+
+    // Defect caught: a launcher served a label it holds no right for, a label
+    // with no row (CONFIGURE_NAMESPACE, CHECKPOINT, the debug labels), or a
+    // request of another layout than its label's; or a NARROW served on a
+    // badge of another kind than a launcher.
+    #[test]
+    fn the_handle_table_serves_a_launcher_each_label_with_its_right_alone()
+    {
+        use crate::badge::{Badge, Kind, Rights};
+        use crate::gate::{Refusal, gate_with};
+        use procmgr_labels::{
+            ATTACH_PROCESS, CHECKPOINT, CONFIGURE_NAMESPACE, CONFIGURE_PIPE, DESTROY_CHILD,
+            DESTROY_PROCESS, HANDLE_TABLE, HandleOp, LAUNCHER_HANDLE,
+            LAUNCHER_RIGHT_CONFIGURE_PIPE, LAUNCHER_RIGHT_DESTROY, LAUNCHER_RIGHT_DESTROY_CHILD,
+            LAUNCHER_RIGHT_LIST_CHILDREN, LAUNCHER_RIGHT_NARROW, LAUNCHER_RIGHT_QUERY,
+            LAUNCHER_RIGHT_START, LAUNCHER_RIGHTS, LIST_CHILDREN, NARROW, PROCESS_HANDLE,
+            QUERY_PROCESS, SNAPSHOT, START_PROCESS,
+        };
+        let launcher = |rights: Rights| Badge::new(LAUNCHER_HANDLE, rights, 0x50).unwrap().raw();
+        let decide = |msg: &IpcMessage| {
+            gate_with(&HANDLE_TABLE, msg, |_| {})
+                .map(|admitted| admitted.op())
+                .map_err(|refused| refused.refusal())
+        };
+        for (label, op, right, words, caps) in [
+            (START_PROCESS, HandleOp::Start, LAUNCHER_RIGHT_START, 0, 0),
+            (
+                DESTROY_PROCESS,
+                HandleOp::Destroy,
+                LAUNCHER_RIGHT_DESTROY,
+                0,
+                0,
+            ),
+            (QUERY_PROCESS, HandleOp::Query, LAUNCHER_RIGHT_QUERY, 0, 0),
+            (
+                CONFIGURE_PIPE,
+                HandleOp::ConfigurePipe,
+                LAUNCHER_RIGHT_CONFIGURE_PIPE,
+                2,
+                3,
+            ),
+            (
+                LIST_CHILDREN,
+                HandleOp::ListChildren,
+                LAUNCHER_RIGHT_LIST_CHILDREN,
+                2,
+                0,
+            ),
+            (
+                DESTROY_CHILD,
+                HandleOp::DestroyChild,
+                LAUNCHER_RIGHT_DESTROY_CHILD,
+                1,
+                0,
+            ),
+            (NARROW, HandleOp::Narrow, LAUNCHER_RIGHT_NARROW, 2, 0),
+        ]
+        {
+            assert_eq!(
+                decide(&request(label, launcher(right), words, caps)),
+                Ok(op)
+            );
+            assert_eq!(
+                decide(&request(label, launcher(LAUNCHER_RIGHTS), words, caps)),
+                Ok(op)
+            );
+            let others = Rights::from_raw(LAUNCHER_RIGHTS.raw() & !right.raw()).unwrap();
+            assert_eq!(
+                decide(&request(label, launcher(others), words, caps)),
+                Err(Refusal::MissingRight)
+            );
+            assert_eq!(
+                decide(&request(label, launcher(right), words + 1, caps)),
+                Err(Refusal::WordCount)
+            );
+            assert_eq!(
+                decide(&request(label, launcher(right), words, caps + 1)),
+                Err(Refusal::CapCount)
+            );
+        }
+        for label in [CONFIGURE_NAMESPACE, CHECKPOINT, ATTACH_PROCESS, SNAPSHOT]
+        {
+            assert_eq!(
+                decide(&request(label, launcher(LAUNCHER_RIGHTS), 0, 0)),
+                Err(Refusal::UnknownLabel)
+            );
+        }
+        let handle = Badge::new(PROCESS_HANDLE, Rights::NONE, 0x50)
+            .unwrap()
+            .raw();
+        for badge in [
+            handle,
+            0x50,
+            Badge::new(Kind::new::<4>(), Rights::NONE, 0x50)
+                .unwrap()
+                .raw(),
+        ]
+        {
+            assert_eq!(
+                decide(&request(NARROW, badge, 2, 0)),
+                Err(Refusal::WrongKind)
+            );
+        }
+    }
+
+    // Defect caught: a NARROW decoded with its words swapped or truncated, so
+    // a handle is narrowed to rights its holder did not ask for; or a kind
+    // procmgr does not narrow to, or a right its kind does not define, read as
+    // a request.
+    #[test]
+    fn a_narrow_request_round_trips_and_refuses_what_its_kind_does_not_define()
+    {
+        use crate::badge::Rights;
+        use procmgr_labels::{
+            LAUNCHER_HANDLE, LAUNCHER_RIGHT_QUERY, LAUNCHER_RIGHTS, NARROW, NarrowRequest,
+            PROCESS_HANDLE, narrowed_rights,
+        };
+        for rights in [Rights::NONE, LAUNCHER_RIGHT_QUERY, LAUNCHER_RIGHTS]
+        {
+            let asked = NarrowRequest {
+                kind: LAUNCHER_HANDLE,
+                rights,
+            };
+            let words = asked.words();
+            let msg = IpcMessage::builder(NARROW)
+                .word(0, words[0])
+                .word(1, words[1])
+                .build();
+            assert_eq!(NarrowRequest::decode(&msg), Some(asked));
+        }
+        assert_eq!(narrowed_rights(LAUNCHER_HANDLE), Some(LAUNCHER_RIGHTS));
+        assert_eq!(narrowed_rights(PROCESS_HANDLE), None);
+        for words in [
+            &[3, 1 << 11][..],
+            &[3, 1 << 12],
+            &[3, u64::MAX],
+            &[1, 0],
+            &[4, 0],
+            &[0, 0],
+            &[256 + 3, 0],
+            &[3],
+            &[3, 0, 0],
+            &[],
+        ]
+        {
+            let mut msg = IpcMessage::builder(NARROW);
+            for (i, &word) in words.iter().enumerate()
+            {
+                msg = msg.word(i, word);
+            }
+            assert_eq!(NarrowRequest::decode(&msg.build()), None, "{words:?}");
+        }
+    }
 
     // Defect caught: procmgr and its reader disagreeing on a word's place or
     // byte order, so every indexed file is refused as a body the index was

@@ -663,11 +663,14 @@ carries at most two of the creator endpoint, the argv/env cap and the relay.
 
 **Fatal flag.** The label's bit 40 (`CREATE_FATAL`, shared with `CREATE_FROM_FILE`) records the
 child as a fatal service, a member of the set [docs/supervision.md](../../../docs/supervision.md)
-§ Fatal Services defines. It gives the child the place § Requests that wait on a sender's server
-keeps for the fatal services, and nothing else. procmgr honours it only from the un-badged creator,
-and from any other, a fatal service among them, replies `INVALID_ARGUMENT` before any resource is
-acquired: the standing is the child's own, and its children take none of it. init sets it on the
-fatal services it creates; svcmgr never creates on its un-badged cap. `CREATE_FROM_APP` refuses the
+§ Fatal Services defines. The record has four effects: the child takes the place § Requests that
+wait on a sender's server keeps for the fatal services (**The fatal services' place**); its file
+creates and verified reads carry no `FILE_REQUEST_DEADLINE_MS` (**The file read's deadline**);
+each child it creates roots a process tree of its own (**One place per tree**); and it may set the
+**Session-creator flag** below. procmgr honours the flag only from the un-badged creator, and from
+any other, a fatal service among them, replies `INVALID_ARGUMENT` before any resource is acquired:
+the standing is the child's own, and its children take none of it. init sets it on the fatal
+services it creates; svcmgr never creates on its un-badged cap. `CREATE_FROM_APP` refuses the
 bit (§ Label 39), and these labels refuse bits 38 and 39, which are `CREATE_FROM_APP`'s own flags,
 so no bit means two things across the create labels.
 

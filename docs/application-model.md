@@ -42,7 +42,7 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| Observing, stopping and interrupting through a launcher handle, jobs and job ids (§ Launching) | #2132, #2133 |
+| Interrupting through a launcher handle, jobs and job ids (§ Launching) | #2132, #2133 |
 | The session's sets, `/apps` and `/commands` (§ Discovery) | #2141 |
 | Launch views, the base environment, the asks and declarations (§ Asks and declarations, § Base environment, § Launching) | #2144 |
 | Referred asks (§ Grants) | #2145 |
@@ -68,34 +68,35 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 ## Today
 
-No program is an app. A program is an ELF file installed under `/programs` and signed in the
-program role; the shell creates each external command from its file, by path, through ruststd's
-`Command`, and procmgr verifies the file under the install path its creator names, in the roles
-its creator's policy admits ([Signing and Chain of Trust](signing.md) § Signature Policy in
-procmgr). A child receives the namespace its creator delivers
-([Namespace Model](namespace-model.md) § Sandboxing). `shared/objsig` parses and encodes the seal
-and the set and computes a file's hash tree ([Signing and Chain of Trust](signing.md) § Seals and
-Sets), and [`shared/app-manifest`](../shared/app-manifest/README.md) decodes a manifest and checks
-it against its seal (§ The manifest). xtask's packer writes every image's store, `/system/apps/`,
-and its set, `/system/config/apps.set`, both empty since no program of the image is an app yet,
-and the test sets of the test apps in a services-layer image or a test image
-([testing.md](testing.md) § Sysroot layout), refusing an app whose manifest does not decode or
-disagrees with its seal. procmgr reads a file an app's seal lists, for a process whose signature
-policy holds the app role, through `READ_APP_FILE`: it verifies the seal in the app role under the
-root pin and seal hash the reader passes, and checks the file against its line
-([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Label 38: `READ_APP_FILE`).
-procmgr creates a process from an app's entry, for such a creator, through `CREATE_FROM_APP`: it
-verifies the seal in the app role under the root pin, identifier and seal hash the creator passes,
-runs an interpreted entry's interpreter after verifying its seal under the triple the entry names,
-checks the executable against its line, and records the identity, the entry and the seal hash on the
-process, which `QUERY_IDENTITY` answers to the process and its creator; a hidden entry starts only
-for a creator of the app's own identity, and a process of an app may start any program of its own
-seal (§ Label 39: `CREATE_FROM_APP`, § Label 40: `QUERY_IDENTITY`). Its reply is a launcher handle
-alone, which starts, queries, pipes and ends the child and reaches neither its namespace, its
-memory nor its threads (§ Messages, § Label 45: `NARROW`), so the recorded identity and both rules
-hold for the code procmgr loaded; the child starts with no namespace, since nothing installs a view
-yet. svctest creates the test apps so;
-no launcher does yet. No service reads a set, and no grant exists.
+No program is an app. A program is an ELF file installed under `/programs` and signed in the program
+role; the shell creates each external command from its file, by path, through ruststd's `Command`,
+and procmgr verifies the file under the install path its creator names, in the roles its creator's
+policy admits ([Signing and Chain of Trust](signing.md) § Signature Policy in procmgr). A child
+receives the namespace its creator delivers ([Namespace Model](namespace-model.md) § Sandboxing).
+`shared/objsig` parses and encodes the seal and the set and computes a file's hash tree ([Signing
+and Chain of Trust](signing.md) § Seals and Sets), and
+[`shared/app-manifest`](../shared/app-manifest/README.md) decodes a manifest and checks it against
+its seal (§ The manifest). xtask's packer writes every image's store, `/system/apps/`, and its set,
+`/system/config/apps.set`, both empty since no program of the image is an app yet, and the test sets
+of the test apps in a services-layer image or a test image ([testing.md](testing.md) § Sysroot
+layout), refusing an app whose manifest does not decode or disagrees with its seal. procmgr reads a
+file an app's seal lists, for a process whose signature policy holds the app role, through
+`READ_APP_FILE`: it verifies the seal in the app role under the root pin and seal hash the reader
+passes, and checks the file against its line ([procmgr IPC
+Interface](../services/procmgr/docs/ipc-interface.md) § Label 38: `READ_APP_FILE`). procmgr creates
+a process from an app's entry, for such a creator, through `CREATE_FROM_APP`: it verifies the seal
+in the app role under the root pin, identifier and seal hash the creator passes, runs an interpreted
+entry's interpreter after verifying its seal under the triple the entry names, checks the executable
+against its line, and records the identity, the entry and the seal hash on the process, which
+`QUERY_IDENTITY` answers to the process and its creator; a hidden entry starts only for a creator of
+the app's own identity, and a process of an app may start any program of its own seal (§ Label 39:
+`CREATE_FROM_APP`, § Label 40: `QUERY_IDENTITY`). Its reply is a launcher handle alone, which
+starts, queries, pipes, observes, stops, continues and ends the child and reaches neither its
+namespace, its memory nor its threads, and narrows to a job-control handle that only observes, stops
+and continues it (§ Messages, § Label 41: `STOP`, § Label 44: `OBSERVE`, § Label 45: `NARROW`), so
+the recorded identity and both rules hold for the code procmgr loaded; the child starts with no
+namespace, since nothing installs a view yet. svctest creates the test apps so; no launcher does
+yet. No service reads a set, and no grant exists.
 
 ---
 

@@ -39,8 +39,10 @@ procmgr/
 │                                 image-sharing layout and cache, a
 │                                 snapshot's listing and layout, an app
 │                                 request's checks, the seal cache and
-│                                 the client waits, and the app
-│                                 identity a child records
+│                                 the client waits, the app identity a
+│                                 child records, a space's stop and
+│                                 capture holds, and a process's
+│                                 observers
 ├── src/
 │   ├── main.rs                 # main() (std runtime), request workers, reaper
 │   ├── crash.rs                # Crash endpoint, its decliner, the handover
@@ -55,6 +57,8 @@ procmgr/
 │   │                           #   executable read through its seal, the interpreter
 │   ├── snapshot.rs             # SNAPSHOT: the held capture, the image it names, the
 │   │                           #   account's grants, the seal
+│   ├── job_control.rs          # STOP, CONTINUE, STOP_SELF and OBSERVE: the stop's hold
+│   │                           #   of a space beside a capture's, observer events
 │   ├── trust_store.rs          # The trust store the bootloader hands forward
 │   ├── loader.rs               # ELF load pipeline
 │   ├── process.rs              # Per-process state, kernel-object allocation
@@ -345,6 +349,11 @@ The full procmgr IPC specification is in
   configuration or driver file, read-only, in frames on the sender's account; procmgr verifies the
   copy in the role the request names under `name`; the reply also carries the body's SHA-512.
 - `START_PROCESS(process_handle)` — start a previously created process
+- `STOP`, `CONTINUE` and `OBSERVE` on a process, launcher or job-control handle, and `STOP_SELF`
+  on the sender's own cap — stop and continue a process through the one kernel hold of its address
+  space it shares with a capture, and bind an event queue procmgr posts each end, stop and continue
+  to (§ Concurrency; [docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Jobs and Job
+  Control)
 - `CONFIGURE_NAMESPACE(process_handle)` — install root and (optional)
   cwd caps on the child before start; the sole path that writes
   `ProcessInfo.system_root_cap` / `current_dir_cap`. Procmgr holds no
@@ -481,6 +490,14 @@ The shared state is behind these locks:
   registration, and by the check that takes the crash endpoint back from a crash service that is
   gone, so two registrations cannot both find no registrant. A registration holds it across its
   park call to the crash decliner, which answers without taking any lock.
+- The table lock also guards each process's space holds (`process_table::holds`), a stop's and a
+  capture's share of the one kernel hold of its address space. A `STOP`, `CONTINUE` or capture
+  marks the change in flight under the lock, releases it, makes its `SYS_ASPACE_HOLD` or
+  `SYS_ASPACE_RELEASE` call on a copy of the space's cap, and takes the lock again to commit; a
+  request that finds a change in flight waits on the table's condition variable (`Tables.holds`),
+  which every commit wakes. No lock is held across a kernel hold call, and the observers' posts of a
+  stop or a continue are made at its commit, non-blocking, under the lock
+  ([docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Stop and Capture Holds).
 - The `CSpace` top-up lock (§ CSpace headroom) is only tried, never waited on.
 - The seal-cache lock guards the seal cache (`process_table::app_read::SealCache`), whose holder
   looks a seal's root up and copies it, or stores one, and the client-waits lock guards the count
@@ -558,8 +575,9 @@ page for its body arena procmgr funds the slot-page pool from memmgr for `CSPACE
 is retried on the next request, and the worker that finds a run of failures unreported logs it
 once. While the headroom is short of the mark and its top-up was refused, procmgr refuses with
 `OUT_OF_MEMORY` the requests whose capabilities it keeps in a number that grows with requests:
-`CREATE_PROCESS`, `CREATE_FROM_FILE` and `CREATE_FROM_APP`, each child's caps, before they are
-served (`process_table::headroom_refusal`), and `REGISTER_THREAD`, a cap for each thread, at its
+`CREATE_PROCESS`, `CREATE_FROM_FILE` and `CREATE_FROM_APP`, each child's caps, and `OBSERVE`, an
+event queue for each of up to `OBSERVERS_MAX` observers of every process, before they are served
+(`process_table::headroom_refusal`), and `REGISTER_THREAD`, a cap for each thread, at its
 reservation, after the label's own checks, so a debugger's binding on the refused thread is taken
 back as for any refusal there (`ThreadRegistry::reserve_within`). Every other request keeps no
 capability, or at most one per process or for the boot, so the slots left and the IPC receive

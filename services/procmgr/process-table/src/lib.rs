@@ -59,10 +59,12 @@ pub mod creator;
 pub mod death_queues;
 pub mod dma_holds;
 pub mod fs_reads;
+pub mod holds;
 pub mod image_share;
 pub mod init_reap;
 pub mod names;
 pub mod no_lend;
+pub mod observers;
 pub mod quiesce;
 pub mod request_caps;
 pub mod restore;
@@ -293,6 +295,13 @@ pub struct ProcessEntry
     /// procmgr sets it once, while the create holds the child suspended and
     /// its handle unanswered ([`ProcessTable::record_app`]).
     pub app: Option<app_create::AppIdentity>,
+    /// The holds of the child's address space, a stop's and a capture's
+    /// (docs/process-lifecycle.md § Stop and Capture Holds).
+    pub holds: holds::SpaceHolds,
+    /// The child's observers (`OBSERVE`, [`ProcessTable::observe`]): each
+    /// stop and continue is posted to them under the table lock, and its
+    /// teardown takes them with the entry and posts its end.
+    pub observers: observers::Observers,
 }
 
 /// Where the loader placed a child's image: the load bias it drew and the
@@ -1220,6 +1229,26 @@ impl ProcessTable
         Ok(())
     }
 
+    /// Bind `observer` to the process `badge` names
+    /// (`procmgr_labels::OBSERVE`); the entry owns its queue from here.
+    ///
+    /// # Errors
+    /// `INVALID_BADGE` when no process carries `badge` or a destroy of it
+    /// has begun; `LIMIT` and `OUT_OF_MEMORY` as
+    /// [`observers::Observers::add`] refuses. The caller keeps the queue of a
+    /// refused observer.
+    pub fn observe(&mut self, badge: u64, observer: observers::Observer) -> Result<(), u64>
+    {
+        let entry = self
+            .find_mut_by_badge(badge)
+            .filter(|e| !e.doomed)
+            .ok_or(ipc::procmgr_errors::INVALID_BADGE)?;
+        entry
+            .observers
+            .add(observer)
+            .map_err(observers::ObserveRefusal::code)
+    }
+
     /// Visit every live entry in badge order.
     pub fn for_each<F: FnMut(&ProcessEntry)>(&self, f: F)
     {
@@ -1679,15 +1708,17 @@ pub enum AttachRefusal
 
 /// The badge procmgr serves a request badged `badge` under, and whether
 /// the request came on a handle: for a badge of kind
-/// `procmgr_labels::PROCESS_HANDLE` or `procmgr_labels::LAUNCHER_HANDLE`,
-/// its identity, the child's process badge, and `true`; for any other
-/// badge, the badge as received and `false`.
+/// `procmgr_labels::PROCESS_HANDLE`, `procmgr_labels::LAUNCHER_HANDLE` or
+/// `procmgr_labels::JOB_CONTROL_HANDLE`, its identity, the child's process
+/// badge, and `true`; for any other badge, the badge as received and
+/// `false`.
 #[must_use]
 pub fn request_badge(badge: u64) -> (u64, bool)
 {
-    use ipc::procmgr_labels::{LAUNCHER_HANDLE, PROCESS_HANDLE};
+    use ipc::procmgr_labels::{JOB_CONTROL_HANDLE, LAUNCHER_HANDLE, PROCESS_HANDLE};
     let decoded = Badge::from_raw(badge);
-    if decoded.kind() == PROCESS_HANDLE || decoded.kind() == LAUNCHER_HANDLE
+    let kind = decoded.kind();
+    if kind == PROCESS_HANDLE || kind == LAUNCHER_HANDLE || kind == JOB_CONTROL_HANDLE
     {
         (decoded.identity(), true)
     }
@@ -1771,9 +1802,11 @@ pub enum RequestGate
 {
     /// `procmgr_labels::APP_TABLE`: an app label, on a badge of any kind.
     App,
-    /// `procmgr_labels::HANDLE_TABLE`: any other label on a launcher handle,
-    /// and `NARROW` on a badge of any kind, so a launcher is served only
-    /// the labels of that table's rows, each with the right of its row.
+    /// `procmgr_labels::HANDLE_TABLE`: any other label on a launcher or a
+    /// job-control handle, and a label of
+    /// `procmgr_labels::HANDLE_GATED_LABELS` on a badge of any kind, so such
+    /// a handle is served only the labels of that table's rows, each with the
+    /// right of its row.
     Handle,
     /// [`sender_refusal`]: every other request.
     Sender,
@@ -1784,13 +1817,18 @@ pub enum RequestGate
 #[must_use]
 pub fn request_gate(label: u64, badge: u64) -> RequestGate
 {
-    use ipc::procmgr_labels::{APP_LABELS, LAUNCHER_HANDLE, NARROW};
+    use ipc::procmgr_labels::{
+        APP_LABELS, HANDLE_GATED_LABELS, JOB_CONTROL_HANDLE, LAUNCHER_HANDLE,
+    };
     let opcode = label & 0xFFFF;
+    let kind = Badge::from_raw(badge).kind();
     if APP_LABELS.contains(&opcode)
     {
         RequestGate::App
     }
-    else if opcode == NARROW || Badge::from_raw(badge).kind() == LAUNCHER_HANDLE
+    else if HANDLE_GATED_LABELS.contains(&opcode)
+        || kind == LAUNCHER_HANDLE
+        || kind == JOB_CONTROL_HANDLE
     {
         RequestGate::Handle
     }
@@ -1807,9 +1845,10 @@ pub fn request_gate(label: u64, badge: u64) -> RequestGate
 ///
 /// # Errors
 /// `INVALID_ARGUMENT` when `req` is no `procmgr_labels::NarrowRequest`;
-/// `UNAUTHORIZED` when the asked handle's kind is not the sender's or its
-/// rights are not within the sender's, so no handle is wider than the one
-/// it was narrowed from; `INVALID_BADGE` when the sender names no process
+/// `UNAUTHORIZED` when the sender is no launcher handle, or the launcher
+/// rights the asked handle stands for
+/// (`procmgr_labels::launcher_rights_for`) are not within the sender's, so
+/// no handle is wider than the one it was narrowed from; `INVALID_BADGE` when the sender names no process
 /// of `table` that no destroy has marked.
 pub fn narrowed_badge(
     table: &ProcessTable,
@@ -1820,7 +1859,9 @@ pub fn narrowed_badge(
     use ipc::procmgr_errors::{INVALID_ARGUMENT, INVALID_BADGE, UNAUTHORIZED};
     let asked = ipc::procmgr_labels::NarrowRequest::decode(req).ok_or(INVALID_ARGUMENT)?;
     let sender = Badge::from_raw(sender);
-    if sender.kind() != asked.kind || !sender.rights().contains(asked.rights)
+    let within = ipc::procmgr_labels::launcher_rights_for(asked.kind, asked.rights)
+        .is_some_and(|needed| sender.rights().contains(needed));
+    if sender.kind() != ipc::procmgr_labels::LAUNCHER_HANDLE || !within
     {
         return Err(UNAUTHORIZED);
     }
@@ -1902,8 +1943,9 @@ pub enum Headroom
 /// The error procmgr refuses `opcode` with, before it serves it, under
 /// [`Headroom::Short`]: `OUT_OF_MEMORY` for the create labels
 /// (`CREATE_PROCESS`, `CREATE_FROM_FILE`, `CREATE_FROM_APP`), each of whose
-/// children takes
-/// several capabilities procmgr keeps; `None` for every other label.
+/// children takes several capabilities procmgr keeps, and for `OBSERVE`, whose
+/// queue procmgr keeps for each of up to `observers::OBSERVERS_MAX` observers
+/// of every process; `None` for every other label.
 /// `REGISTER_THREAD`, which keeps a Thread cap for each thread, is refused
 /// at its reservation instead, after its own checks
 /// ([`threads::ThreadRegistry::reserve_within`]); the rest keep no
@@ -1916,6 +1958,7 @@ pub fn headroom_refusal(opcode: u64) -> Option<u64>
         ipc::procmgr_labels::CREATE_PROCESS
             | ipc::procmgr_labels::CREATE_FROM_FILE
             | ipc::procmgr_labels::CREATE_FROM_APP
+            | ipc::procmgr_labels::OBSERVE
     )
     .then_some(ipc::procmgr_errors::OUT_OF_MEMORY)
 }
@@ -2511,6 +2554,8 @@ mod tests
             },
             quiesce: quiesce::Quiesce::Idle,
             app: None,
+            holds: crate::holds::SpaceHolds::default(),
+            observers: crate::observers::Observers::default(),
         }
     }
 
@@ -3032,20 +3077,28 @@ mod tests
     fn a_launcher_and_narrow_are_gated_by_the_handle_table_and_app_labels_by_theirs()
     {
         use ipc::procmgr_labels::{
-            ATTACH_PROCESS, CHECKPOINT, CONFIGURE_NAMESPACE, CREATE_FROM_APP, LAUNCHER_RIGHTS,
-            NARROW, QUERY_IDENTITY, QUERY_PROCESS, READ_APP_FILE, START_PROCESS,
+            ATTACH_PROCESS, CHECKPOINT, CONFIGURE_NAMESPACE, CREATE_FROM_APP, HANDLE_GATED_LABELS,
+            JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS, LAUNCHER_RIGHTS, NARROW, QUERY_IDENTITY,
+            QUERY_PROCESS, READ_APP_FILE, START_PROCESS,
         };
         let launcher = launcher_of(0x50, LAUNCHER_RIGHTS);
         let handle = handle_of(0x50);
         let token = crate::release_token_badge(0x50).unwrap();
-        for badge in [0x50, handle, launcher, token]
+        let job = Badge::new(JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS, 0x50)
+            .unwrap()
+            .raw();
+        for badge in [0x50, handle, launcher, token, job]
         {
             for label in [QUERY_IDENTITY, READ_APP_FILE, CREATE_FROM_APP]
             {
                 assert_eq!(request_gate(label, badge), RequestGate::App);
             }
-            assert_eq!(request_gate(NARROW, badge), RequestGate::Handle);
+            for label in HANDLE_GATED_LABELS
+            {
+                assert_eq!(request_gate(label, badge), RequestGate::Handle);
+            }
         }
+        assert!(HANDLE_GATED_LABELS.contains(&NARROW));
         for label in [
             START_PROCESS,
             QUERY_PROCESS,
@@ -3055,11 +3108,14 @@ mod tests
         ]
         {
             assert_eq!(request_gate(label, launcher), RequestGate::Handle);
+            assert_eq!(request_gate(label, job), RequestGate::Handle);
             assert_eq!(request_gate(label, handle), RequestGate::Sender);
             assert_eq!(request_gate(label, 0x50), RequestGate::Sender);
         }
-        // A launcher's requests are served on its child's badge.
+        // A launcher's and a job-control handle's requests are served on
+        // the child's badge.
         assert_eq!(request_badge(launcher), (0x50, true));
+        assert_eq!(request_badge(job), (0x50, true));
         let top = ipc::badge::IDENTITY_MASK;
         assert_eq!(request_badge(launcher_of(top, Rights::NONE)), (top, true));
     }
@@ -3108,7 +3164,8 @@ mod tests
         // past the field, and a request of the wrong length.
         for words in [
             &[u64::from(PROCESS_HANDLE.code()), 0][..],
-            &[4, 1],
+            &[5, 1],
+            &[4, 1 << 4],
             &[16, 1],
             &[3, 1 << 11],
             &[3, 1 << 12],
@@ -3138,6 +3195,94 @@ mod tests
             narrowed_badge(&table, full, &narrow_request(&words)),
             Err(INVALID_BADGE)
         );
+    }
+
+    // Defect caught: a job-control handle narrowed from a launcher that
+    // lacks the launcher right one of its rights stands for, or from a
+    // handle that is no launcher.
+    #[test]
+    fn narrow_gives_a_job_control_handle_within_the_launchers_rights_of_their_names()
+    {
+        use ipc::procmgr_errors::UNAUTHORIZED;
+        use ipc::procmgr_labels::{
+            JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS, JOB_RIGHT_OBSERVE, JOB_RIGHT_STOP,
+            LAUNCHER_RIGHT_NARROW, LAUNCHER_RIGHT_STOP, LAUNCHER_RIGHTS,
+        };
+        let mut table = ProcessTable::new();
+        table.insert(entry_with_badge(0x50)).unwrap();
+        let full = launcher_of(0x50, LAUNCHER_RIGHTS);
+        // A job-control handle, its rights standing for the launcher's of
+        // their names: given by a launcher carrying them, refused by one that
+        // lacks one, and never given on a handle of another kind.
+        let job = JOB_RIGHT_STOP.union(JOB_RIGHT_OBSERVE);
+        let job_words = [u64::from(JOB_CONTROL_HANDLE.code()), u64::from(job.raw())];
+        assert_eq!(
+            narrowed_badge(&table, full, &narrow_request(&job_words)).map(Badge::raw),
+            Ok(Badge::new(JOB_CONTROL_HANDLE, job, 0x50).unwrap().raw())
+        );
+        let stop_only = LAUNCHER_RIGHT_STOP.union(LAUNCHER_RIGHT_NARROW);
+        assert_eq!(
+            narrowed_badge(
+                &table,
+                launcher_of(0x50, stop_only),
+                &narrow_request(&job_words)
+            ),
+            Err(UNAUTHORIZED)
+        );
+        let stop_words = [
+            u64::from(JOB_CONTROL_HANDLE.code()),
+            u64::from(JOB_RIGHT_STOP.raw()),
+        ];
+        assert_eq!(
+            narrowed_badge(
+                &table,
+                launcher_of(0x50, stop_only),
+                &narrow_request(&stop_words)
+            )
+            .map(Badge::raw),
+            Ok(Badge::new(JOB_CONTROL_HANDLE, JOB_RIGHT_STOP, 0x50)
+                .unwrap()
+                .raw())
+        );
+        for sender in [
+            handle_of(0x50),
+            Badge::new(JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS, 0x50)
+                .unwrap()
+                .raw(),
+        ]
+        {
+            assert_eq!(
+                narrowed_badge(&table, sender, &narrow_request(&stop_words)),
+                Err(UNAUTHORIZED)
+            );
+        }
+    }
+
+    // Defect caught: an observer bound to a process that is gone or being
+    // destroyed, whose end then never reaches it and whose queue procmgr
+    // keeps; or one past the bound kept.
+    #[test]
+    fn observe_binds_to_a_live_process_within_the_bound()
+    {
+        use crate::observers::{OBSERVERS_MAX, Observer};
+        use ipc::procmgr_errors::{INVALID_BADGE, LIMIT};
+        let mut table = ProcessTable::new();
+        table.insert(entry_with_badge(0x50)).unwrap();
+        let observer = |queue| Observer {
+            queue,
+            correlator: 7,
+        };
+        for queue in 1..=OBSERVERS_MAX as u64
+        {
+            assert_eq!(table.observe(0x50, observer(queue)), Ok(()));
+        }
+        assert_eq!(table.observe(0x50, observer(99)), Err(LIMIT));
+        assert_eq!(table.observe(0x51, observer(98)), Err(INVALID_BADGE));
+        let entry = table.find_mut_by_badge(0x50).unwrap();
+        assert_eq!(entry.observers.iter().count(), OBSERVERS_MAX);
+        entry.doomed = true;
+        let _ = entry.observers.take();
+        assert_eq!(table.observe(0x50, observer(97)), Err(INVALID_BADGE));
     }
 
     // Defect caught: an app child's creator given a process handle, which
@@ -3254,11 +3399,11 @@ mod tests
     }
 
     #[test]
-    fn headroom_refusal_refuses_only_the_create_labels()
+    fn headroom_refusal_refuses_only_the_create_labels_and_observe()
     {
         use ipc::procmgr_errors::OUT_OF_MEMORY;
-        use ipc::procmgr_labels::{CREATE_FROM_APP, CREATE_FROM_FILE, CREATE_PROCESS};
-        for opcode in [CREATE_PROCESS, CREATE_FROM_FILE, CREATE_FROM_APP]
+        use ipc::procmgr_labels::{CREATE_FROM_APP, CREATE_FROM_FILE, CREATE_PROCESS, OBSERVE};
+        for opcode in [CREATE_PROCESS, CREATE_FROM_FILE, CREATE_FROM_APP, OBSERVE]
         {
             assert_eq!(
                 headroom_refusal(opcode),
@@ -3269,7 +3414,7 @@ mod tests
         // Every other label, `REGISTER_THREAD` (refused at its reservation)
         // and the ones that keep one cap per process or for the boot among
         // them, and an unknown opcode, is served.
-        let refused = [CREATE_PROCESS, CREATE_FROM_FILE, CREATE_FROM_APP];
+        let refused = [CREATE_PROCESS, CREATE_FROM_FILE, CREATE_FROM_APP, OBSERVE];
         for opcode in (0..=64).filter(|op| !refused.contains(op))
         {
             assert_eq!(headroom_refusal(opcode), None, "opcode {opcode}");
@@ -4031,7 +4176,7 @@ mod tests
     #[test]
     fn the_per_process_state_has_the_documented_size()
     {
-        assert_eq!(core::mem::size_of::<ProcessEntry>(), 520);
+        assert_eq!(core::mem::size_of::<ProcessEntry>(), 552);
         assert_eq!(core::mem::size_of::<threads::RegisteredThread>(), 24);
     }
 

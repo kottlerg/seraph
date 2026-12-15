@@ -72,25 +72,49 @@ right of a launcher reaches the child's namespace, its memory or its debugging
 | `LAUNCHER_RIGHT_DESTROY` | 1 | `DESTROY_PROCESS` (§ Label 8): no data word, no cap |
 | `LAUNCHER_RIGHT_QUERY` | 2 | `QUERY_PROCESS` (§ Label 9): no data word, no cap; and `QUERY_IDENTITY` (§ Label 40) |
 | `LAUNCHER_RIGHT_CONFIGURE_PIPE` | 3 | `CONFIGURE_PIPE` (§ Label 11), before the start: two data words, three caps |
-| `LAUNCHER_RIGHT_OBSERVE` | 4 | None yet: observing the child's ends, stops and continues (design intent, [#2132](https://github.com/kottlerg/seraph/issues/2132)) |
+| `LAUNCHER_RIGHT_OBSERVE` | 4 | `OBSERVE` (§ Label 44): one data word, one cap |
 | `LAUNCHER_RIGHT_LIST_CHILDREN` | 5 | `LIST_CHILDREN` (§ Label 27): one or two data words, no cap |
 | `LAUNCHER_RIGHT_DESTROY_CHILD` | 6 | `DESTROY_CHILD` (§ Label 28): one data word, no cap |
-| `LAUNCHER_RIGHT_STOP` | 7 | None yet: stopping the child (design intent, [#2132](https://github.com/kottlerg/seraph/issues/2132)) |
-| `LAUNCHER_RIGHT_CONTINUE` | 8 | None yet: continuing a stopped child (design intent, [#2132](https://github.com/kottlerg/seraph/issues/2132)) |
+| `LAUNCHER_RIGHT_STOP` | 7 | `STOP` (§ Label 41): no data word, no cap |
+| `LAUNCHER_RIGHT_CONTINUE` | 8 | `CONTINUE` (§ Label 42): no data word, no cap |
 | `LAUNCHER_RIGHT_INTERRUPT` | 9 | None yet: interrupting the child (design intent, [#2132](https://github.com/kottlerg/seraph/issues/2132)) |
 | `LAUNCHER_RIGHT_NARROW` | 10 | `NARROW` (§ Label 45): two data words, no cap |
+
+A **job-control handle**, which `NARROW` makes from a launcher handle (§ Label 45), is badged with a
+badge of kind `procmgr_labels::JOB_CONTROL_HANDLE` (kind 4) whose identity is the child's process
+badge and whose rights are some of the four of `procmgr_labels::JOB_CONTROL_RIGHTS`, below. Each
+right stands for the launcher right of its name (`procmgr_labels::launcher_rights_for`), so a
+job-control handle carries no authority its launcher did not, and it is a handle a launcher can
+give a job-control client without its start, destroy, query or narrowing. procmgr's request gate
+decides every request on it against the handle table, as on a launcher handle: it serves the label
+of each right it carries and refuses any other request with `ipc::gate::REQUEST_REFUSED`.
+
+| Right | Bit | Label it is served |
+|---|---|---|
+| `JOB_RIGHT_STOP` | 0 | `STOP` (§ Label 41): no data word, no cap |
+| `JOB_RIGHT_CONTINUE` | 1 | `CONTINUE` (§ Label 42): no data word, no cap |
+| `JOB_RIGHT_INTERRUPT` | 2 | None yet: interrupting the child ([#2132](https://github.com/kottlerg/seraph/issues/2132)) |
+| `JOB_RIGHT_OBSERVE` | 3 | `OBSERVE` (§ Label 44): one data word, one cap |
+
+A process handle is served `STOP`, `CONTINUE` and `OBSERVE` too, with the same data words and
+caps, and a badge of any other kind none of them. They add no authority class to the process
+handle: its holder can already destroy the process, which ends what a stop only pauses.
+So svcmgr, which holds its services' process handles, could stop one; it does not, and its liveness
+reads (`QUERY_PROCESS`) see a stopped service as live, while its calls into one wait out their
+bounds. `STOP_SELF` (§ Label 46) is served on the sender's own procmgr cap (kind 0) alone.
 
 Labels 14–18 are specified in § `REGISTER_DEATH_EQ`, § `REGISTER_INIT_TEARDOWN`, §
 `INIT_TEARDOWN_DONE`, § `QUERY_INIT_REAP`, and § `QUERY_LIVE_PROCESSES` below, labels 19–24 and 26
 in § Crash Endpoint and Debug Authority, label 25 in § Label 25: `BIND_DEATH_OBSERVER`, labels 27–29
 in § Process Tree, label 30 in § Label 30: `MAKE_RESIDENT`, label 31 in § Label 31: `READ_VERIFIED`,
 label 38 in § Label 38: `READ_APP_FILE`, label 39 in § Label 39: `CREATE_FROM_APP`, label 40 in §
-Label 40: `QUERY_IDENTITY`, label 45 in § Label 45: `NARROW`, label 32 in § Label 32:
-`MAKE_PRIVATE`, label 33 in § Label 33: `SNAPSHOT`, label 34 in § Label 34: `QUIESCE`, label 35 in §
-Label 35: `CHECKPOINT`, and label 36 in § Label 36: `QUERY_RESIDENCY`. Labels 4–7 and 10 are
-unassigned; procmgr replies `UNKNOWN_OPCODE` (`0xFFFF`) to them and to any other unknown opcode, and
-deletes the caps such a request carried (see § Capability Transfer); on a launcher handle its
-request gate refuses them first, as above.
+Label 40: `QUERY_IDENTITY`, labels 41, 42, 44 and 46 in § Label 41: `STOP`, § Label 42: `CONTINUE`,
+§ Label 44: `OBSERVE` and § Label 46: `STOP_SELF`, label 45 in § Label 45: `NARROW`, label 32 in §
+Label 32: `MAKE_PRIVATE`, label 33 in § Label 33: `SNAPSHOT`, label 34 in § Label 34: `QUIESCE`,
+label 35 in § Label 35: `CHECKPOINT`, and label 36 in § Label 36: `QUERY_RESIDENCY`. Labels 4–7, 10,
+43, 47 and 48 are unassigned; procmgr replies `UNKNOWN_OPCODE` (`0xFFFF`) to them and to any other
+unknown opcode, and deletes the caps such a request carried (see § Capability Transfer); on a
+launcher handle its request gate refuses them first, as above.
 
 Memory-cap allocation is owned by memmgr, not procmgr, per
 [docs/process-lifecycle.md](../../../docs/process-lifecycle.md)
@@ -462,11 +486,12 @@ which the kernel forwards to the faulting thread's exception handler
 § Kernel-origin fault message).
 
 procmgr's own state for a child is charged to procmgr's node, not to the child's: its process-table
-entry (520 bytes), 6 to 13 capability slots in procmgr's `CSpace` (72 bytes each), two observer
-nodes (40 bytes each) and, for a child created from an app, its identity record (at most 894
-bytes), about 1.0 to 2.7 KiB with the growth of their containers, and
+entry (552 bytes), 6 to 13 capability slots in procmgr's `CSpace` (72 bytes each), two observer
+nodes (40 bytes each), up to `OBSERVERS_MAX` (8) observers bound by `OBSERVE` (a capability slot
+and 16 bytes each) and, for a child created from an app, its identity record (at most 894 bytes),
+about 1.0 to 3.4 KiB with the growth of their containers, and
 96 bytes for each thread it registers (Label 22). Every page of the child itself, at least 55, is
-charged to the child's node, so that state is at most 1.25% of what the child's node already pays,
+charged to the child's node, so that state is at most 1.6% of what the child's node already pays,
 and it goes with the child
 ([services/memmgr/docs/memory-pool.md](../../memmgr/docs/memory-pool.md) § Distribution policy,
 Server-side charges).
@@ -2074,7 +2099,7 @@ rights.
 |---|---|
 | label | `procmgr_labels::NARROW` (45) |
 | caller's cap | A launcher handle carrying `LAUNCHER_RIGHT_NARROW` |
-| `data[0]` | The kind of the handle asked for: `procmgr_labels::LAUNCHER_HANDLE` (3) |
+| `data[0]` | The kind of the handle asked for: `procmgr_labels::LAUNCHER_HANDLE` (3) or `procmgr_labels::JOB_CONTROL_HANDLE` (4) |
 | `data[1]` | Its rights, in that kind's bits (§ Messages) |
 | caps | None |
 
@@ -2083,10 +2108,11 @@ procmgr's request gate (`procmgr_labels::HANDLE_TABLE`) admits it on a launcher 
 of any kind, with `ipc::gate::REQUEST_REFUSED`. `procmgr_labels::NarrowRequest::decode` reads the
 words, and `process_table::narrowed_badge` decides the request under the table lock: the kind must
 be one procmgr narrows to (`procmgr_labels::narrowed_rights`) and the rights within the ones that
-kind defines, else `INVALID_ARGUMENT`; the kind must be the sender's and the rights within the
-sender's, else `UNAUTHORIZED`, so no handle is wider than the one it is made from, equal rights and
-no right being within them; and the sender must name a live process no destroy has marked, else
-`INVALID_BADGE`.
+kind defines, else `INVALID_ARGUMENT`; the launcher rights the asked handle stands for
+(`procmgr_labels::launcher_rights_for`: a launcher's own, a job-control handle's of their names)
+must be within the sender's, else `UNAUTHORIZED`, so no handle is wider than the one it is made
+from, equal rights and no right being within them; and the sender must name a live process no
+destroy has marked, else `INVALID_BADGE`.
 
 **Reply (success):** cap[0] a SEND on procmgr's endpoint, with the grant right, badged with the kind
 and the rights asked for over the sender's identity: a handle of the same process. procmgr keeps
@@ -2100,8 +2126,147 @@ it then answered as for a process that has gone.
 | 2 | `OUT_OF_MEMORY` | The handle could not be derived |
 | 4 | `INVALID_BADGE` | The sender names no live process, or one a destroy has marked |
 | 7 | `INVALID_ARGUMENT` | A kind procmgr does not narrow to, or a right that kind does not define |
-| 13 | `UNAUTHORIZED` | A kind other than the sender's, or a right the sender lacks |
+| 13 | `UNAUTHORIZED` | A right the asked handle stands for that the sender lacks |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
+
+### Label 41: `STOP`
+
+Stop the process a handle names: procmgr holds its address space (`SYS_ASPACE_HOLD`), so none of
+its threads executes a user instruction until a `CONTINUE`, and a call one of them has in flight
+is not cancelled: it completes, and returns to its thread after the `CONTINUE`
+([docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Stop and Capture Holds).
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::STOP` (41) |
+| caller's cap | A launcher handle carrying `LAUNCHER_RIGHT_STOP`, a job-control handle carrying `JOB_RIGHT_STOP`, or a process handle |
+| data | None |
+| caps | None |
+
+procmgr's request gate (`procmgr_labels::HANDLE_TABLE`) admits it on those handles with no data
+word and no cap, and refuses any other, on a badge of any kind, with `ipc::gate::REQUEST_REFUSED`.
+procmgr makes the stop as the transition table of docs/process-lifecycle.md § Stop and Capture
+Holds says: a process a capture holds is stopped with no hold of its own, the capture's end then
+keeping the hold; a process already stopped is left as it is. The kernel call is made with no lock
+held, and procmgr's calls on one process are made one at a time.
+
+**Reply (success):** `SUCCESS`, once the space is held. A stop that took effect is posted to the
+process's observers (§ Label 44) as a stop with `OBSERVE_CAUSE_REQUESTED`, before the reply; a
+stop of a stopped process posts nothing.
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 2 | `OUT_OF_MEMORY` | procmgr's `CSpace` refused the copy of the space's cap the hold names; nothing changed |
+| 4 | `INVALID_BADGE` | The handle names no live process, one a destroy has marked, or one that ended during the stop |
+| 20 | `SPACE_HELD` | A hold procmgr did not take holds the space, or the hold was interrupted; nothing changed |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
+
+Only procmgr's own cap of a space carries `RIGHTS_AS_HOLD`, so no other holder takes a hold, and
+`SPACE_HELD` is the answer to a kernel refusal procmgr does not expect. svctest's
+`procmgr_job_control` phase stops a child whose call to it is in flight, answers the call while the
+child is stopped, and requires the child to run only after the `CONTINUE`, with the reply; a
+second stop to post nothing; a holder of a copy of the child's own space cap to be refused both a
+hold and a release of the stopped space; and a destroy of a stopped child to end it.
+
+### Label 42: `CONTINUE`
+
+Continue a stopped process: procmgr ends the stop and releases its hold of the space
+(`SYS_ASPACE_RELEASE`), unless a capture holds the space, whose end then releases it.
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::CONTINUE` (42) |
+| caller's cap | A launcher handle carrying `LAUNCHER_RIGHT_CONTINUE`, a job-control handle carrying `JOB_RIGHT_CONTINUE`, or a process handle |
+| data | None |
+| caps | None |
+
+The request gate admits it as `STOP` (§ Label 41). A `CONTINUE` ends a stop whatever its cause, a
+`STOP_SELF`'s too, and never a capture's hold.
+
+**Reply (success):** `SUCCESS`. A continue that took effect is posted to the process's observers as
+a continue with `OBSERVE_CAUSE_REQUESTED`, before the reply; a continue of a process not stopped
+posts nothing. A release the kernel refuses, of a space whose teardown began, commits as made: the
+continue is answered `SUCCESS` and posted.
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 2 | `OUT_OF_MEMORY` | procmgr's `CSpace` refused the copy of the space's cap the release names; the process stays stopped |
+| 4 | `INVALID_BADGE` | The handle names no live process, one a destroy has marked, or one that ended during the continue |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
+
+### Label 44: `OBSERVE`
+
+Bind an observer of the process a handle names: an event queue procmgr posts the process's stops,
+continues and end to.
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::OBSERVE` (44) |
+| caller's cap | A launcher handle carrying `LAUNCHER_RIGHT_OBSERVE`, a job-control handle carrying `JOB_RIGHT_OBSERVE`, or a process handle |
+| `data[0]` | The observer's correlator, the tag of every event posted to it |
+| `caps[0]` | An event queue cap carrying `RIGHTS_EQ_POST`, which procmgr keeps |
+
+The request gate admits it on those handles with one data word and one cap. A process takes at most
+`process_table::observers::OBSERVERS_MAX` (8) observers, each a capability slot and 16 bytes of
+procmgr's, charged to procmgr's node (§ Label 1). procmgr posts each event to every observer, a
+`procmgr_labels::ObserverEvent` in the payload word (`ObserverEvent::payload`) and the correlator
+in the tag word, and drops a post a full queue refuses, as the kernel drops a death post:
+
+| Bits | Field | Values |
+|---|---|---|
+| 0..32 | code | An end's exit reason, truncated to 32 bits; 0 for a stop or a continue |
+| 32..40 | event | `OBSERVE_EVENT_END` (1), `OBSERVE_EVENT_STOP` (2), `OBSERVE_EVENT_CONTINUE` (3) |
+| 40..48 | cause | `OBSERVE_CAUSE_EXITED` (1) and `OBSERVE_CAUSE_DESTROYED` (2) of an end, `OBSERVE_CAUSE_REQUESTED` (4) of a stop or a continue, `OBSERVE_CAUSE_SELF` (5) of a `STOP_SELF` |
+| 48..64 | | Zero |
+
+An end the process came to itself, by an exit or a fault, whether procmgr reaps it or a destroy
+finds it ended, is posted `OBSERVE_CAUSE_EXITED` with its exit reason; a destroy of a running or
+stopped process `OBSERVE_CAUSE_DESTROYED` with `EXIT_KILLED` (`0x2000`). Each observer is posted
+the events in the order of the process's transitions, the end last: procmgr takes the observers out
+with the process's entry, posts the end, and deletes their queue caps.
+
+**Reply (success):** `SUCCESS`.
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 2 | `OUT_OF_MEMORY` | procmgr's heap refused the observer |
+| 4 | `INVALID_BADGE` | The handle names no live process, or one a destroy has marked |
+| 7 | `INVALID_ARGUMENT` | `caps[0]` is no event queue cap carrying `RIGHTS_EQ_POST` |
+| 21 | `LIMIT` | The process has `OBSERVERS_MAX` observers already |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
+
+The cap of a refused request is deleted. svctest's `procmgr_job_control` phase binds observers
+on a process handle up to the bound, requires the next refused `LIMIT` and an endpoint or a queue
+cap without POST `INVALID_ARGUMENT`, and checks every event above with its cause and code; its
+`procmgr_app_create` phase binds one on a job-control handle.
+
+### Label 46: `STOP_SELF`
+
+Stop the sender itself, as `STOP` stops a process (§ Label 41).
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::STOP_SELF` (46) |
+| caller's cap | The sender's own procmgr cap (kind 0) |
+| data | None |
+| caps | None |
+
+The request gate admits it on a badge of kind 0 with no data word and no cap, and refuses it on a
+handle, which would stop the process the handle names rather than the sender. procmgr holds the
+sender's space while the sender waits in this call, then replies: the reply reaches the sender
+after a `CONTINUE` on a handle of it. The stop is posted to the sender's observers with
+`OBSERVE_CAUSE_SELF`; a `CONTINUE` ends it as any stop.
+
+**Reply (success):** `SUCCESS`, received once the sender is continued.
+
+**Error codes:** `INVALID_BADGE`, `SPACE_HELD` and `OUT_OF_MEMORY` as for `STOP`, and
+`ipc::gate::REQUEST_REFUSED` from the request gate.
 
 ### Label 32: `MAKE_PRIVATE`
 
@@ -2224,23 +2389,26 @@ tables.
 
 Replies `SUCCESS` with `caps[0]` the object's handle, which `ATTACH_OBJECT` and `OBJECT_RELEASE`
 take; `data[0]` the object's pages; and `data[1]` `procmgr_snapshot::SNAPSHOT_COMPLETE` (1) when no
-run of the layout is absent, else `0`. A reply procmgr cannot deliver releases the object.
-Refusals, in order: `UNAUTHORIZED` without the authority; `INVALID_ARGUMENT` without `caps[0]`;
+run of the layout is absent, else `0`. A reply procmgr cannot deliver releases the object. Refusals,
+in order: `UNAUTHORIZED` without the authority; `INVALID_ARGUMENT` without `caps[0]`;
 `INVALID_BADGE` when no live process carries the badge, or the target ended during the capture;
-`NOT_ATTACHABLE` for a process that declared itself undebuggable (Label 21); `SPACE_HELD` (20)
-when the target's space is held already, by another capture of it, or the hold was interrupted,
-when nothing was captured and the sender may ask again; `LIMIT` (21) when the max of the account's
-budget node or of an ancestor refused its frames; and `OUT_OF_MEMORY` when the account refused a
-request otherwise, failed a call or did not answer within the bound, granted a cap whose size is
-not the pages its reply names, or the object would take more than `SEAL_OBJECT_MAX_GRANTS` (63)
-grants, or when procmgr's heap or address space refused the capture's own memory. svctest's
-`procmgr_snapshot` phase snapshots a child whose writer thread never registered, requires a
-capture whose account is a Notification to reply `OUT_OF_MEMORY` and procmgr to log its failed
-step, and checks the refusals without the authority, without an account, and for an exited child.
-It then has a child pass it a copy of the child's own address-space cap, and requires that the copy
-carries no `RIGHTS_AS_HOLD` and that its holds and releases, before and during a `SNAPSHOT` of the
-child, are refused: only procmgr holds a child's space, so no delegate of the child can hold the
-space first and turn a capture into `SPACE_HELD`, nor release the capture's hold.
+`NOT_ATTACHABLE` for a process that declared itself undebuggable (Label 21); `SPACE_HELD` (20) when
+another capture of the target holds its space, or the hold was interrupted, when nothing was
+captured and the sender may ask again (a stop does not refuse a capture: the capture of a stopped
+process shares the stop's hold and leaves it stopped,
+[docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Stop and Capture Holds); `LIMIT`
+(21) when the max of the account's budget node or of an ancestor refused its frames; and
+`OUT_OF_MEMORY` when the account refused a request otherwise, failed a call or did not answer within
+the bound, granted a cap whose size is not the pages its reply names, or the object would take more
+than `SEAL_OBJECT_MAX_GRANTS` (63) grants, or when procmgr's heap or address space refused the
+capture's own memory. svctest's `procmgr_snapshot` phase snapshots a child whose writer thread never
+registered, requires a capture whose account is a Notification to reply `OUT_OF_MEMORY` and procmgr
+to log its failed step, and checks the refusals without the authority, without an account, and for
+an exited child. It then has a child pass it a copy of the child's own address-space cap, and
+requires that the copy carries no `RIGHTS_AS_HOLD` and that its holds and releases, before and
+during a `SNAPSHOT` of the child, are refused: only procmgr holds a child's space, so no delegate of
+the child can hold the space first and turn a capture into `SPACE_HELD`, nor release the capture's
+hold.
 
 ### Label 34: `QUIESCE`
 

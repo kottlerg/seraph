@@ -56,7 +56,7 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 | The session's log endpoint and the per-tree log source (§ Per-session endpoints) | #2159 |
 | The session-creator capability, the tree attributes, job ids and sessiond's jobs (§ Sessions, § sessiond, § procmgr Mechanism, § Stop Sources) | #2133 |
 | Every leader an app (§ Sessions) | #2151 |
-| Job control: the handle kinds, observation, `INTERRUPT` and the stop (§ Sessions) | #2132 |
+| Job control: `INTERRUPT`, the per-process event queue and `EXIT_AS` (§ Sessions) | #2132 |
 | The hangup on an interface's death, its grace and detach (§ Session end) | #1235 (v0.3.0) |
 | Accounts as owners (§ Profiles and Interfaces) | #2170 (v0.5.0) |
 | Desktop sessions (§ Profiles and Interfaces) | #1239 (v0.6.0) |
@@ -122,9 +122,11 @@ interface handed over. procmgr keeps attributes of the leader's process tree (§
 none of which names the session.
 
 The coordination of a session's members (a foreground job, stopping and continuing a job,
-interrupting it) is procmgr's job control (design intent, #2132 and #2133): verbs on the handles
-procmgr issues for a process or a job, held by whoever started it, with no POSIX name below the
-language runtimes ([Process Lifecycle](process-lifecycle.md) § Jobs and Job Control). A member
+interrupting it) is procmgr's job control: verbs on the handles procmgr issues for a process or a
+job, held by whoever started it, with no POSIX name below the language runtimes ([Process
+Lifecycle](process-lifecycle.md) § Jobs and Job Control). The stop, the continue and the
+observation of a process are built; its interrupt (#2132) and the verbs on a job (#2133) are design
+intent. A member
 cannot leave its job, and a handle reaches only the processes it names.
 
 ---

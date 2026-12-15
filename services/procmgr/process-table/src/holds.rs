@@ -1,0 +1,673 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/procmgr/process-table/src/holds.rs
+
+//! The holds of a process's address space: how a stop and a capture share
+//! the kernel's one hold of the space (docs/process-lifecycle.md § Stop and
+//! Capture Holds). [`SpaceHolds`] is the state procmgr keeps in each process's
+//! entry, read and changed under the table lock; procmgr's transition
+//! (`holds::transition` in procmgr) plans an event from it, makes the kernel
+//! call the plan names with no lock held, and commits the kernel's answer.
+
+/// What a stop that stands was caused by, which its observers are told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopCause
+{
+    /// A `STOP` on a handle (`procmgr_labels::OBSERVE_CAUSE_REQUESTED`).
+    Requested,
+    /// The process's own `STOP_SELF` (`procmgr_labels::OBSERVE_CAUSE_SELF`).
+    OwnRequest,
+}
+
+impl StopCause
+{
+    /// The cause an observer's stop event carries.
+    #[must_use]
+    pub const fn observed(self) -> u8
+    {
+        match self
+        {
+            Self::Requested => ipc::procmgr_labels::OBSERVE_CAUSE_REQUESTED,
+            Self::OwnRequest => ipc::procmgr_labels::OBSERVE_CAUSE_SELF,
+        }
+    }
+}
+
+/// An event of a process's holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldEvent
+{
+    /// A capture (`SNAPSHOT` or `CHECKPOINT`) begins.
+    CaptureBegins,
+    /// The capture that began ends.
+    CaptureEnds,
+    /// A stop, with its cause.
+    Stop(StopCause),
+    /// A `CONTINUE`.
+    Continue,
+}
+
+/// The kernel call a planned event makes on the process's space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelCall
+{
+    /// `SYS_ASPACE_HOLD`.
+    Hold,
+    /// `SYS_ASPACE_RELEASE`.
+    Release,
+}
+
+/// The kernel's answer to a [`KernelCall`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelAnswer
+{
+    /// The call was made.
+    Made,
+    /// `InvalidState` (or `Interrupted`): a hold of a space a hold procmgr
+    /// did not take holds, or a release of a space no hold holds.
+    Refused,
+    /// Any other error: the space ended, its cap revoked.
+    Ended,
+    /// procmgr could not make the call: its `CSpace` refused the copy of the
+    /// space's cap the call names.
+    NotMade,
+}
+
+/// The observer event an event that took effect posts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Posted
+{
+    /// The process stopped, by the cause.
+    Stopped(StopCause),
+    /// The process continued.
+    Continued,
+}
+
+/// How an event ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome
+{
+    /// It took effect, posting the event, if any, to the observers.
+    Made(Option<Posted>),
+    /// A capture against a capture, or a hold procmgr did not take, holds the
+    /// space (`SPACE_HELD`); nothing changed.
+    SpaceHeld,
+    /// The process ended (`INVALID_BADGE`); nothing changed.
+    Ended,
+    /// procmgr could not make the kernel call (`OUT_OF_MEMORY`); nothing
+    /// changed.
+    NotMade,
+}
+
+impl Outcome
+{
+    /// The reply code of a request whose event ended so.
+    #[must_use]
+    pub const fn code(self) -> u64
+    {
+        match self
+        {
+            Self::Made(_) => ipc::procmgr_errors::SUCCESS,
+            Self::SpaceHeld => ipc::procmgr_errors::SPACE_HELD,
+            Self::Ended => ipc::procmgr_errors::INVALID_BADGE,
+            Self::NotMade => ipc::procmgr_errors::OUT_OF_MEMORY,
+        }
+    }
+}
+
+/// What [`SpaceHolds::plan`] found for an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plan
+{
+    /// Another event of the process is between its plan and its commit:
+    /// wait for that commit and plan again.
+    Wait,
+    /// The event needs no kernel call and has been committed.
+    Done(Outcome),
+    /// The event needs the kernel call; it is in flight until
+    /// [`SpaceHolds::commit`].
+    Call(KernelCall),
+}
+
+/// The holds of one process's space (docs/process-lifecycle.md § Stop and
+/// Capture Holds): the stop that stands, whether a capture stands, whether
+/// procmgr's kernel hold stands, and whether an event is in flight. While
+/// none is in flight, `held` is true exactly when a stop or a capture
+/// stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpaceHolds
+{
+    stop: Option<StopCause>,
+    capture: bool,
+    held: bool,
+    in_flight: bool,
+}
+
+impl SpaceHolds
+{
+    /// The cause of the stop that stands, `None` when the process is not
+    /// stopped.
+    #[must_use]
+    pub const fn stopped(&self) -> Option<StopCause>
+    {
+        self.stop
+    }
+
+    /// Whether a capture stands.
+    #[must_use]
+    pub const fn capturing(&self) -> bool
+    {
+        self.capture
+    }
+
+    /// Whether procmgr's kernel hold of the space stands.
+    #[must_use]
+    pub const fn held(&self) -> bool
+    {
+        self.held
+    }
+
+    /// Whether an event is between its plan and its commit.
+    #[must_use]
+    pub const fn in_flight(&self) -> bool
+    {
+        self.in_flight
+    }
+
+    /// Plan `event`: [`Plan::Wait`] while another is in flight; else commit
+    /// an event that needs no kernel call and return its outcome, or mark the
+    /// event in flight and return the kernel call it needs, whose answer
+    /// [`SpaceHolds::commit`] takes.
+    pub fn plan(&mut self, event: HoldEvent) -> Plan
+    {
+        if self.in_flight
+        {
+            return Plan::Wait;
+        }
+        let call = match event
+        {
+            HoldEvent::CaptureBegins if self.capture => return Plan::Done(Outcome::SpaceHeld),
+            HoldEvent::CaptureBegins if self.held =>
+            {
+                self.capture = true;
+                return Plan::Done(Outcome::Made(None));
+            }
+            HoldEvent::CaptureEnds if !self.capture => return Plan::Done(Outcome::Made(None)),
+            HoldEvent::CaptureEnds if self.stop.is_some() =>
+            {
+                self.capture = false;
+                return Plan::Done(Outcome::Made(None));
+            }
+            HoldEvent::Stop(_) if self.stop.is_some() => return Plan::Done(Outcome::Made(None)),
+            HoldEvent::Stop(cause) if self.capture =>
+            {
+                self.stop = Some(cause);
+                return Plan::Done(Outcome::Made(Some(Posted::Stopped(cause))));
+            }
+            HoldEvent::Continue if self.stop.is_none() => return Plan::Done(Outcome::Made(None)),
+            HoldEvent::Continue if self.capture =>
+            {
+                self.stop = None;
+                return Plan::Done(Outcome::Made(Some(Posted::Continued)));
+            }
+            HoldEvent::CaptureBegins | HoldEvent::Stop(_) => KernelCall::Hold,
+            HoldEvent::CaptureEnds | HoldEvent::Continue => KernelCall::Release,
+        };
+        self.in_flight = true;
+        Plan::Call(call)
+    }
+
+    /// Commit `event`, planned as the kernel call `call`, on the kernel's
+    /// `answer`, and end its flight. A hold that was made takes effect; one
+    /// refused, or that met an ended space, changes nothing. A release that
+    /// was made, was refused (no hold holds the space) or met an ended space
+    /// takes effect. A call procmgr could not make changes nothing.
+    pub fn commit(&mut self, event: HoldEvent, call: KernelCall, answer: KernelAnswer) -> Outcome
+    {
+        self.in_flight = false;
+        match (call, answer)
+        {
+            (KernelCall::Hold, KernelAnswer::Refused) => return Outcome::SpaceHeld,
+            (KernelCall::Hold, KernelAnswer::Ended) => return Outcome::Ended,
+            (_, KernelAnswer::NotMade) => return Outcome::NotMade,
+            (KernelCall::Hold, KernelAnswer::Made) => self.held = true,
+            (KernelCall::Release, _) => self.held = false,
+        }
+        match event
+        {
+            HoldEvent::CaptureBegins =>
+            {
+                self.capture = true;
+                Outcome::Made(None)
+            }
+            HoldEvent::CaptureEnds =>
+            {
+                self.capture = false;
+                Outcome::Made(None)
+            }
+            HoldEvent::Stop(cause) =>
+            {
+                self.stop = Some(cause);
+                Outcome::Made(Some(Posted::Stopped(cause)))
+            }
+            HoldEvent::Continue =>
+            {
+                self.stop = None;
+                Outcome::Made(Some(Posted::Continued))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::{
+        HoldEvent, KernelAnswer, KernelCall, Outcome, Plan, Posted, SpaceHolds, StopCause,
+    };
+    use std::collections::{BTreeSet, VecDeque};
+
+    /// The kernel's hold of one space, as `SYS_ASPACE_HOLD` and
+    /// `SYS_ASPACE_RELEASE` keep it: one hold, no holder, a second hold and a
+    /// release of no hold refused, every call on an ended space refused.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct Kernel
+    {
+        held: bool,
+        ended: bool,
+    }
+
+    impl Kernel
+    {
+        fn call(&mut self, call: KernelCall) -> KernelAnswer
+        {
+            if self.ended
+            {
+                return KernelAnswer::Ended;
+            }
+            match (call, self.held)
+            {
+                (KernelCall::Hold, false) =>
+                {
+                    self.held = true;
+                    KernelAnswer::Made
+                }
+                (KernelCall::Release, true) =>
+                {
+                    self.held = false;
+                    KernelAnswer::Made
+                }
+                _ => KernelAnswer::Refused,
+            }
+        }
+    }
+
+    /// Whether the space lives on across an event's kernel call, or ends
+    /// between the call and its commit.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Across
+    {
+        Lives,
+        Ends,
+    }
+
+    /// One step of the model: an event procmgr serves, with the space living
+    /// or ending across its kernel call, a hold or a release by a holder
+    /// procmgr is not, or the end of the space.
+    #[derive(Clone, Copy, Debug)]
+    enum Step
+    {
+        Event(HoldEvent, Across),
+        ForeignHold,
+        ForeignRelease,
+        End,
+    }
+
+    const EVENTS: [HoldEvent; 5] = [
+        HoldEvent::CaptureBegins,
+        HoldEvent::CaptureEnds,
+        HoldEvent::Stop(StopCause::Requested),
+        HoldEvent::Stop(StopCause::OwnRequest),
+        HoldEvent::Continue,
+    ];
+
+    /// The model's state: procmgr's, the kernel's, whether a capture began
+    /// that has not ended (a capture ends only after it began), and whether a
+    /// holder procmgr is not has acted.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct State
+    {
+        holds: (Option<u8>, bool, bool),
+        kernel: Kernel,
+        capturing: bool,
+        foreign: bool,
+    }
+
+    fn key(h: SpaceHolds) -> (Option<u8>, bool, bool)
+    {
+        (
+            h.stopped().map(StopCause::observed),
+            h.capturing(),
+            h.held(),
+        )
+    }
+
+    fn holds_of(key: (Option<u8>, bool, bool)) -> SpaceHolds
+    {
+        let stop = key.0.map(|c| {
+            if c == StopCause::Requested.observed()
+            {
+                StopCause::Requested
+            }
+            else
+            {
+                StopCause::OwnRequest
+            }
+        });
+        SpaceHolds {
+            stop,
+            capture: key.1,
+            held: key.2,
+            in_flight: false,
+        }
+    }
+
+    /// One event served: the state before it and the step, procmgr's holds
+    /// before and after, its outcome and the kernel call it made.
+    struct Served
+    {
+        before: State,
+        step: Step,
+        was: SpaceHolds,
+        holds: SpaceHolds,
+        outcome: Outcome,
+        call: Option<(KernelCall, KernelAnswer)>,
+    }
+
+    /// Serve `event` on `holds` against `kernel`, the space living or ending
+    /// across its kernel call; return the outcome and the call made, if any.
+    fn serve(
+        holds: &mut SpaceHolds,
+        kernel: &mut Kernel,
+        event: HoldEvent,
+        across: Across,
+    ) -> (Outcome, Option<(KernelCall, KernelAnswer)>)
+    {
+        match holds.plan(event)
+        {
+            Plan::Wait => panic!("no event is in flight between steps"),
+            Plan::Done(outcome) => (outcome, None),
+            Plan::Call(call) =>
+            {
+                assert!(holds.in_flight());
+                assert_eq!(holds.plan(event), Plan::Wait);
+                let answer = kernel.call(call);
+                if across == Across::Ends
+                {
+                    kernel.ended = true;
+                }
+                (holds.commit(event, call, answer), Some((call, answer)))
+            }
+        }
+    }
+
+    /// Check the invariants of docs/process-lifecycle.md § Stop and Capture
+    /// Holds on one served event.
+    fn check(s: &Served, event: HoldEvent)
+    {
+        let (before, step, was, holds) = (s.before, s.step, s.was, s.holds);
+        assert!(!holds.in_flight());
+        // I1: `held` is true exactly when a stop or a capture stands.
+        assert_eq!(
+            holds.held(),
+            holds.stopped().is_some() || holds.capturing(),
+            "{before:?} {step:?}"
+        );
+        // I2: procmgr's own calls are refused only after a foreign holder
+        // acted.
+        if let Some((_, KernelAnswer::Refused)) = s.call
+        {
+            assert!(before.foreign, "{before:?} {step:?}");
+        }
+        // A refused or ended event changes nothing.
+        if !matches!(s.outcome, Outcome::Made(_))
+        {
+            assert_eq!(holds, was, "{before:?} {step:?}");
+        }
+        match event
+        {
+            // I3: a capture is refused SPACE_HELD only by a capture, or a hold
+            // procmgr did not take; a capture of a stopped process rides its
+            // hold.
+            HoldEvent::CaptureBegins =>
+            {
+                if s.outcome == Outcome::SpaceHeld
+                {
+                    assert!(was.capturing() || before.foreign, "{before:?} {step:?}");
+                }
+                if was.stopped().is_some()
+                {
+                    assert_eq!(s.call, None);
+                }
+            }
+            // I4: neither a capture's end nor a continue ends the other's hold.
+            HoldEvent::CaptureEnds if was.stopped().is_some() =>
+            {
+                assert_eq!(s.call, None);
+                assert!(holds.held());
+            }
+            HoldEvent::CaptureEnds =>
+            {}
+            HoldEvent::Continue =>
+            {
+                if was.capturing()
+                {
+                    assert_eq!(s.call, None);
+                    assert!(holds.held());
+                }
+                let posted = was.stopped().is_some() && matches!(s.outcome, Outcome::Made(_));
+                assert_eq!(
+                    s.outcome == Outcome::Made(Some(Posted::Continued)),
+                    posted,
+                    "{before:?} {step:?}"
+                );
+            }
+            // I5: a stop during a capture takes no hold of its own and is
+            // posted at once; a stop of a stopped process changes nothing,
+            // posts nothing, and the first cause stays.
+            HoldEvent::Stop(cause) =>
+            {
+                if was.capturing()
+                {
+                    assert_eq!(s.call, None);
+                }
+                if was.stopped().is_some()
+                {
+                    assert_eq!(s.outcome, Outcome::Made(None));
+                    assert_eq!(holds.stopped(), was.stopped());
+                }
+                else if matches!(s.outcome, Outcome::Made(_))
+                {
+                    assert_eq!(s.outcome, Outcome::Made(Some(Posted::Stopped(cause))));
+                }
+            }
+        }
+    }
+
+    /// Take one step from `before`, checking it, and return the state after
+    /// it; `None` for the end of a capture that did not begin, which no
+    /// capture makes.
+    fn step(before: State, step: Step) -> Option<State>
+    {
+        let mut kernel = before.kernel;
+        let (event, across) = match step
+        {
+            Step::Event(e, across) => (e, across),
+            Step::ForeignHold | Step::ForeignRelease =>
+            {
+                let call = if matches!(step, Step::ForeignHold)
+                {
+                    KernelCall::Hold
+                }
+                else
+                {
+                    KernelCall::Release
+                };
+                let _ = kernel.call(call);
+                return Some(State {
+                    kernel,
+                    foreign: true,
+                    ..before
+                });
+            }
+            Step::End =>
+            {
+                kernel.ended = true;
+                return Some(State { kernel, ..before });
+            }
+        };
+        if event == HoldEvent::CaptureEnds && !before.capturing
+        {
+            return None;
+        }
+        let was = holds_of(before.holds);
+        let mut holds = was;
+        let (outcome, call) = serve(&mut holds, &mut kernel, event, across);
+        let served = Served {
+            before,
+            step,
+            was,
+            holds,
+            outcome,
+            call,
+        };
+        check(&served, event);
+        // procmgr's belief is the kernel's while no foreign holder acted and
+        // the space lives.
+        if !before.foreign && !kernel.ended
+        {
+            assert_eq!(holds.held(), kernel.held, "{before:?} {step:?}");
+        }
+        let capturing = match event
+        {
+            HoldEvent::CaptureBegins => before.capturing || matches!(outcome, Outcome::Made(_)),
+            HoldEvent::CaptureEnds => false,
+            HoldEvent::Stop(_) | HoldEvent::Continue => before.capturing,
+        };
+        Some(State {
+            holds: key(holds),
+            kernel,
+            capturing,
+            foreign: before.foreign,
+        })
+    }
+
+    // Defect caught: a stop's hold and a capture's hold disagreeing on who
+    // holds the space, so a CONTINUE releases a capture's hold, a capture's
+    // end releases a stop's, procmgr asks the kernel for a hold it holds or a
+    // release of none, a capture of a stopped process is refused, a stop is
+    // posted twice or a continue of a running process posted, or a refused
+    // event changes the state. Every state the model reaches, from every
+    // step, is checked, so every sequence of any length is.
+    #[test]
+    fn every_reachable_state_keeps_the_invariants_on_every_step()
+    {
+        let mut steps = Vec::new();
+        for e in EVENTS
+        {
+            steps.push(Step::Event(e, Across::Lives));
+            steps.push(Step::Event(e, Across::Ends));
+        }
+        steps.extend([Step::ForeignHold, Step::ForeignRelease, Step::End]);
+        let start = State {
+            holds: key(SpaceHolds::default()),
+            kernel: Kernel {
+                held: false,
+                ended: false,
+            },
+            capturing: false,
+            foreign: false,
+        };
+        let mut seen = BTreeSet::from([start]);
+        let mut queue = VecDeque::from([start]);
+        while let Some(state) = queue.pop_front()
+        {
+            for &s in &steps
+            {
+                if let Some(next) = step(state, s)
+                    && seen.insert(next)
+                {
+                    queue.push_back(next);
+                }
+            }
+        }
+        // Every combination of a stop and a capture is reached with no
+        // foreign holder, and an ended space is reached.
+        for stopped in [false, true]
+        {
+            for capture in [false, true]
+            {
+                assert!(seen.iter().any(|s| {
+                    s.holds.0.is_some() == stopped && s.holds.1 == capture && !s.foreign
+                }));
+            }
+        }
+        assert!(seen.iter().any(|s| s.kernel.ended));
+    }
+
+    // Defect caught: a second event planned while one is in flight, so two
+    // workers make kernel calls on one space at once.
+    #[test]
+    fn an_event_waits_while_another_is_in_flight()
+    {
+        let mut holds = SpaceHolds::default();
+        assert_eq!(
+            holds.plan(HoldEvent::Stop(StopCause::Requested)),
+            Plan::Call(KernelCall::Hold)
+        );
+        for e in EVENTS
+        {
+            assert_eq!(holds.plan(e), Plan::Wait);
+        }
+        assert_eq!(
+            holds.commit(
+                HoldEvent::Stop(StopCause::Requested),
+                KernelCall::Hold,
+                KernelAnswer::Made
+            ),
+            Outcome::Made(Some(Posted::Stopped(StopCause::Requested)))
+        );
+        assert_eq!(
+            holds.plan(HoldEvent::Stop(StopCause::OwnRequest)),
+            Plan::Done(Outcome::Made(None))
+        );
+        assert_eq!(holds.stopped(), Some(StopCause::Requested));
+        // A continue whose call procmgr could not make changes nothing.
+        assert_eq!(
+            holds.plan(HoldEvent::Continue),
+            Plan::Call(KernelCall::Release)
+        );
+        assert_eq!(
+            holds.commit(
+                HoldEvent::Continue,
+                KernelCall::Release,
+                KernelAnswer::NotMade
+            ),
+            Outcome::NotMade
+        );
+        assert_eq!(holds.stopped(), Some(StopCause::Requested));
+        assert!(holds.held() && !holds.in_flight());
+    }
+
+    // Defect caught: the reply codes of the outcomes swapped.
+    #[test]
+    fn each_outcome_answers_its_code()
+    {
+        use ipc::procmgr_errors::{INVALID_BADGE, OUT_OF_MEMORY, SPACE_HELD, SUCCESS};
+        assert_eq!(Outcome::Made(None).code(), SUCCESS);
+        assert_eq!(Outcome::SpaceHeld.code(), SPACE_HELD);
+        assert_eq!(Outcome::Ended.code(), INVALID_BADGE);
+        assert_eq!(Outcome::NotMade.code(), OUT_OF_MEMORY);
+    }
+}

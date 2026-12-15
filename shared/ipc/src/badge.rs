@@ -314,7 +314,7 @@ const fn counted<const CODE: u8, const RIGHTS: u32>() -> KindRights
 /// is counted.
 const ENDPOINT_KINDS: &[&[KindRights]] = &[
     // procmgr's main endpoint: the client, the process handle, the release
-    // token and the launcher handle, then, counted, the job-control handle,
+    // token, the launcher handle and the job-control handle, then, counted,
     // the view installer, the session creator and the job root.
     &[
         KindRights {
@@ -333,7 +333,10 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
             kind: procmgr_labels::LAUNCHER_HANDLE,
             rights: procmgr_labels::LAUNCHER_RIGHTS,
         },
-        counted::<4, 4>(),
+        KindRights {
+            kind: procmgr_labels::JOB_CONTROL_HANDLE,
+            rights: procmgr_labels::JOB_CONTROL_RIGHTS,
+        },
         counted::<5, 0>(),
         counted::<6, 4>(),
         // The job root (design intent, #2133): listing and destroying the

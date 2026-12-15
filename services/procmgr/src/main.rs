@@ -31,6 +31,7 @@ mod death_queues;
 mod image;
 mod image_cache;
 mod init_reap;
+mod job_control;
 mod loader;
 mod process;
 mod restore;
@@ -45,6 +46,7 @@ use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labe
 use process::TableExt;
 use process_table::app_read::{Deadline, SealCache};
 use process_table::client_waits::ClientWaits;
+use process_table::holds::{HoldEvent, StopCause};
 use std::os::seraph::startup_info;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -795,6 +797,32 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
             // Admitted by `procmgr_labels::HANDLE_TABLE`: no cap, two words,
             // a launcher handle carrying `LAUNCHER_RIGHT_NARROW`.
             handle_narrow(&req, sender, ctx, reply);
+        }
+
+        procmgr_labels::STOP | procmgr_labels::CONTINUE | procmgr_labels::STOP_SELF =>
+        {
+            // Admitted by `procmgr_labels::HANDLE_TABLE`: no word, no cap; a
+            // handle carrying the right of the label's name, a process handle,
+            // or, for `STOP_SELF`, the sender's own cap. The kernel call
+            // waits on no lock (`job_control::transition`); a `STOP_SELF`'s
+            // reply reaches its sender after a `CONTINUE`.
+            let event = match label & 0xFFFF
+            {
+                procmgr_labels::STOP => HoldEvent::Stop(StopCause::Requested),
+                procmgr_labels::STOP_SELF => HoldEvent::Stop(StopCause::OwnRequest),
+                _ => HoldEvent::Continue,
+            };
+            reply.set_status(job_control::handle_stop_or_continue(
+                &ctx.tables,
+                badge,
+                event,
+            ));
+        }
+
+        procmgr_labels::OBSERVE =>
+        {
+            // Admitted by `procmgr_labels::HANDLE_TABLE`: one word, one cap.
+            reply.set_status(job_control::handle_observe(&req, &ctx.tables));
         }
 
         procmgr_labels::LIST_CHILDREN =>
@@ -3059,9 +3087,10 @@ fn handle_checkpoint(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, repl
 }
 
 /// The context a capture on this worker runs in.
-fn capture_context(ctx: &ProcmgrCtx, ipc_buf: *mut u64) -> snapshot::Context
+fn capture_context(ctx: &ProcmgrCtx, ipc_buf: *mut u64) -> snapshot::Context<'_>
 {
     snapshot::Context {
+        tables: &ctx.tables,
         self_aspace: ctx.self_aspace,
         memmgr_ep: ctx.memmgr_ep,
         ipc_buf,
@@ -3087,6 +3116,7 @@ fn capture_target(entry: &mut process::ProcessEntry)
     };
     let (aspace, thread) = (derive(entry.aspace_cap)?, derive(entry.thread_cap)?);
     Ok(snapshot::Target {
+        badge: entry.badge,
         aspace,
         thread,
         registered: derive_registered(entry)?,

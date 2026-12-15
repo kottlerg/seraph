@@ -12,19 +12,19 @@
 use crate::image_cache::{self, Executable, ImageGuard};
 use crate::loader::{self, ScratchMapping};
 use death_set::DeathSet;
-use ipc::procmgr_labels::{OBSERVE_CAUSE_DESTROYED, OBSERVE_CAUSE_EXITED};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors};
 use process_abi::{
     CREATOR_ROUNDS_OWN, PROCESS_ABI_VERSION, PROCESS_MAIN_TLS_MAX_PAGES, resolve_stack_pages,
 };
 use process_layout::{ProcessLayout, choose_process_layout};
+use process_table::ends::End;
 use process_table::image_share::{self, ImageKey, SegmentSpan, ShareLayout};
 use process_table::observers::Observer;
 use process_table::teardowns::{Teardowns, Ticket};
 use std::os::seraph::{ReservedRange, reserve_pages, unreserve_pages};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use syscall_abi::{
-    EXIT_KILLED, FAULT_CLASS_EXCEPTION, FAULT_CLASS_UPCALL, FAULT_CLASS_VM, PAGE_SIZE, SyscallError,
+    FAULT_CLASS_EXCEPTION, FAULT_CLASS_UPCALL, FAULT_CLASS_VM, PAGE_SIZE, SyscallError,
 };
 
 /// Mint a fresh process badge: a badge of kind 0 with no rights over 48 bits
@@ -2517,6 +2517,8 @@ fn finalize_creation(
         app: None,
         holds: process_table::holds::SpaceHolds::default(),
         observers: process_table::observers::Observers::default(),
+        events: process_table::events::Events::default(),
+        end_note: None,
     });
     if let Err(e) = inserted
     {
@@ -4236,11 +4238,77 @@ fn take_if_ended(state: &mut TableState, badge: u64) -> Option<TeardownTail>
         .and_then(ended_exit_reason)?;
     let entry = state.table.take_ended(badge, delete_relay)?;
     state.recent.record(badge, exit_reason, crate::now_ns());
-    Some(teardown_entry(
-        entry,
-        (exit_reason, OBSERVE_CAUSE_EXITED),
-        state,
-    ))
+    Some(teardown_entry(entry, End::exited(exit_reason), state))
+}
+
+/// Destroy the process `badge` names, as [`destroy_process`] does, for an
+/// `INTERRUPT` whose default is a destroy: in the hold that marks its
+/// subtree, its end is noted as the interrupt's ([`End::interrupted`]), so
+/// its observers are told `OBSERVE_CAUSE_INTERRUPTED` with `code`, unless it
+/// ended first, whose end stands ([`End::of`]). A process another destroy
+/// marked keeps that destroy's end. Returns `false` when no live process
+/// holds `badge`.
+pub fn destroy_interrupted(
+    badge: u64,
+    code: u32,
+    memmgr_ep: u64,
+    ipc_buf: *mut u64,
+    tables: &Tables,
+) -> bool
+{
+    let found = destroy_subtree(memmgr_ep, ipc_buf, tables, |state| {
+        if let Some(tail) = take_if_ended(state, badge)
+        {
+            return Target::Ended(tail);
+        }
+        if let Some(entry) = state.table.find_mut_by_badge(badge).filter(|e| !e.doomed)
+        {
+            entry.end_note = Some(End::interrupted(code));
+        }
+        if state.table.doom_subtree(badge)
+        {
+            Target::Marked
+        }
+        else
+        {
+            Target::Absent
+        }
+    });
+    tables.await_teardowns();
+    found
+}
+
+/// End the process `badge` names as it states (`EXIT_AS`): `end`, the
+/// [`End`] its teardown gives it, unless it ended first, whose end stands
+/// ([`End::of`]). It is taken as its exit takes it
+/// (`ProcessTable::take_ended`): its children take its parent as theirs, or
+/// are doomed when it was created contained, and those are then torn down
+/// ([`drain_doomed`]); its exit is recorded in the recent-exits ring in the
+/// same hold. Returns `false` when no live process holds `badge`, or a
+/// destroy has marked it, whose teardown then ends it.
+pub fn exit_as(badge: u64, end: End, memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables) -> bool
+{
+    let tail = {
+        let mut state = tables.lock();
+        let Some(entry) = state.table.find_by_badge(badge).filter(|e| !e.doomed)
+        else
+        {
+            return false;
+        };
+        let end = End::of(ended_exit_reason(entry), Some(end));
+        let Some(entry) = state.table.take_ended(badge, delete_relay)
+        else
+        {
+            return false;
+        };
+        state.recent.record(badge, end.reason, crate::now_ns());
+        let tail = teardown_entry(entry, end, &mut state);
+        drop(state);
+        tail
+    };
+    tail.finish(memmgr_ep, ipc_buf, tables);
+    drain_doomed(memmgr_ep, ipc_buf, tables);
+    true
 }
 
 /// Destroy the child `child` of the process `parent` together with every
@@ -4293,7 +4361,9 @@ fn drain_doomed(memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables)
                 return;
             };
             let end = destroyed_end(&entry);
-            state.recent.record(entry.badge, end.0, crate::now_ns());
+            state
+                .recent
+                .record(entry.badge, end.reason, crate::now_ns());
             let tail = teardown_entry(entry, end, &mut state);
             drop(state);
             tail
@@ -4326,18 +4396,18 @@ pub fn destroy_created(badge: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &T
     tail.finish(memmgr_ep, ipc_buf, tables);
 }
 
-/// The exit reason a destroy tears `entry` down with, which the death
-/// relay, the end queue, logd and `QUERY_PROCESS` then read, and the cause
-/// its observers are posted: the reason it ended with when it ended before
-/// the destroy ([`ended_exit_reason`], a death procmgr's drain had not
-/// reaped yet), with `OBSERVE_CAUSE_EXITED`, else `EXIT_KILLED`, the reason
-/// the kernel records for a thread its teardown stops, with
-/// `OBSERVE_CAUSE_DESTROYED`. Reads kernel state only, under the table lock.
-fn destroyed_end(entry: &ProcessEntry) -> (u64, u8)
+/// The end a destroy tears `entry` down with, whose reason the death relay,
+/// the end queue, logd and `QUERY_PROCESS` then read, and whose event its
+/// observers are posted ([`End::of`]): the reason it ended with when it
+/// ended before the destroy ([`ended_exit_reason`], a death procmgr's drain
+/// had not reaped yet), as a reaped end; else the end an `INTERRUPT`'s
+/// destroy noted on the entry ([`ProcessEntry::end_note`]); else
+/// `EXIT_KILLED`, the reason the kernel records for a thread its teardown
+/// stops, with `OBSERVE_CAUSE_DESTROYED`. Reads the entry and kernel state
+/// only, under the table lock.
+fn destroyed_end(entry: &ProcessEntry) -> End
 {
-    ended_exit_reason(entry).map_or((EXIT_KILLED, OBSERVE_CAUSE_DESTROYED), |reason| {
-        (reason, OBSERVE_CAUSE_EXITED)
-    })
+    End::of(ended_exit_reason(entry), entry.end_note)
 }
 
 /// The reason `entry`'s process ended with when it has ended before procmgr
@@ -4389,7 +4459,7 @@ pub fn reap_dead(badge: u64, exit_reason: u64, memmgr_ep: u64, ipc_buf: *mut u64
         };
         let exit_reason = ended_exit_reason(&entry).unwrap_or(exit_reason);
         state.recent.record(badge, exit_reason, crate::now_ns());
-        let tail = teardown_entry(entry, (exit_reason, OBSERVE_CAUSE_EXITED), &mut state);
+        let tail = teardown_entry(entry, End::exited(exit_reason), &mut state);
         drop(state);
         tail
     };
@@ -4636,18 +4706,16 @@ fn notify_memmgr_died(memmgr_ep: u64, memmgr_badge: u64, ipc_buf: *mut u64)
 /// memmgr's pool through devmgr's DMA-mapping capability instead
 /// (docs/device-management.md § DMA-Safe Teardown).
 ///
-/// The end is the exit reason and the cause its observers are posted
-/// (`OBSERVE_CAUSE_EXITED` for an end procmgr reaps, `OBSERVE_CAUSE_DESTROYED`
-/// for a destroy that ended a running process); the tail posts it to them.
+/// The end is the exit reason and the event its observers are posted
+/// ([`End`]: `OBSERVE_CAUSE_EXITED` for an end procmgr reaps,
+/// `OBSERVE_CAUSE_DESTROYED` for a destroy that ended a running process, or
+/// the end an `INTERRUPT`'s destroy noted or an `EXIT_AS` stated); the tail
+/// posts it.
 ///
 /// Note: the bound death-notification observers in the child thread's TCB
 /// and address space are released automatically when the objects are torn
 /// down by the cap-revokes below — no explicit unbind syscall is required.
-pub fn teardown_entry(
-    mut entry: ProcessEntry,
-    (exit_reason, cause): (u64, u8),
-    state: &mut TableState,
-) -> TeardownTail
+pub fn teardown_entry(mut entry: ProcessEntry, end: End, state: &mut TableState) -> TeardownTail
 {
     // Order: threads first so the scheduler drops any residual reference to
     // the aspace before we tear down its page tables: the main thread, then
@@ -4710,14 +4778,13 @@ pub fn teardown_entry(
     TeardownTail {
         ticket: state.teardowns.begin(),
         badge: entry.badge,
-        exit_reason,
+        end,
         reclaim: (!parked).then_some((entry.memmgr_badge, entry.memmgr_send_cap)),
         relay: entry.relay,
         end_queue: entry.end_queue,
         end_correlator: entry.end_correlator,
         image_ref: entry.image_ref,
         observers: entry.observers.take(),
-        cause,
     }
 }
 
@@ -4728,7 +4795,9 @@ pub struct TeardownTail
     /// The tail's count among the running ones, which its finish ends.
     ticket: Ticket,
     badge: u64,
-    exit_reason: u64,
+    /// The child's end: the exit reason the relay, the end queue and logd
+    /// are posted, and the event its observers are.
+    end: End,
     /// The child's memmgr badge and procmgr's badged memmgr SEND for it,
     /// unless its reclaim was parked.
     reclaim: Option<(u64, u64)>,
@@ -4742,9 +4811,6 @@ pub struct TeardownTail
     /// The child's observers (`OBSERVE`), taken out of the entry with it, so
     /// no stop or continue is posted to them after the end.
     observers: Vec<Observer>,
-    /// The cause of the end posted to them: `OBSERVE_CAUSE_EXITED` or
-    /// `OBSERVE_CAUSE_DESTROYED`.
-    cause: u8,
 }
 
 impl TeardownTail
@@ -4759,8 +4825,8 @@ impl TeardownTail
     /// The end goes to the death relay as the entry `(exit_reason, 0)` and to
     /// the end queue as `(exit_reason, end_correlator)`, the entries a death
     /// observer bound with those correlators receives, and to each observer
-    /// (`OBSERVE`) as an `ObserverEvent` of the end, its cause and the exit
-    /// reason, tagged with the observer's correlator; each cap is deleted
+    /// (`OBSERVE`) as the end's `ObserverEvent` ([`End::observed`]), tagged
+    /// with the observer's correlator; each cap is deleted
     /// after its post. Each is posted here alone, and the teardown
     /// that leads here takes the entry once, so each receives one post in the
     /// child's life. They follow the reclaim, so a holder that learns of the
@@ -4785,24 +4851,19 @@ impl TeardownTail
             if queue != 0
             {
                 let entry = syscall::EventEntry {
-                    payload: self.exit_reason,
+                    payload: self.end.reason,
                     tag,
                 };
                 let _ = syscall::event_post_entry(queue, entry);
                 let _ = syscall::cap_delete(queue);
             }
         }
-        let end = ipc::procmgr_labels::ObserverEvent {
-            event: ipc::procmgr_labels::OBSERVE_EVENT_END,
-            cause: self.cause,
-            code: u32::try_from(self.exit_reason).unwrap_or(u32::MAX),
-        };
         for observer in &self.observers
         {
-            crate::job_control::post(observer, end);
+            crate::job_control::post(observer, self.end.observed);
             let _ = syscall::cap_delete(observer.queue);
         }
-        forward_death_to_logd(self.badge, self.exit_reason);
+        forward_death_to_logd(self.badge, self.end.reason);
         tables.end_teardown(self.ticket);
     }
 }

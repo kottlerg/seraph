@@ -184,10 +184,14 @@ service executes as built, since procmgr verified it.
   console. A session ranks above every job (`stop_labels::rank_session`), so oomd stops no session
   while a job is listed ([session-supervision.md](session-supervision.md) § Stop Sources;
   `services/sessiond`, `shared/ipc/src/stop_labels.rs`).
-- procmgr's stop, continue and observation of a process add no authority class: they are served on
-  a process handle, whose holder can already destroy the process, which ends what a stop only
-  pauses, on a launcher handle carrying their rights, and on a job-control handle narrowed from
-  one, which carries those rights alone; `STOP_SELF` stops only its sender. svcmgr, which holds its
+- procmgr's stop, continue, interrupt and observation of a process add no authority class: they are
+  served on a process handle, whose holder can already destroy the process, which ends what a stop
+  only pauses, on a launcher handle carrying their rights, and on a job-control handle narrowed
+  from one, which carries those rights alone. The interrupt right carries the stop and the destroy
+  its defaults make of a process whose main thread cannot take the upcall (none bound to the main
+  thread, or the thread not started or exited), so a launcher that gives a handle
+  it gives those with it, and they stay within the launcher's own; `STOP_SELF` stops only its
+  sender, and `EXIT_AS` ends only its sender. svcmgr, which holds its
   services' process handles, stops none, its liveness reads (`QUERY_PROCESS`) see a stopped service
   as live, and its calls into one wait out their bounds. A stop holds the process's address space
   through the one hold a capture takes too, so a stop neither refuses a capture nor ends with
@@ -227,8 +231,10 @@ service executes as built, since procmgr verified it.
   (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`), the drivers a session
   reaches on endpoints of its own in vfsd (`MAX_SESSION_DRIVERS` in
   `services/vfsd/session/src/drivers.rs`), the per-session endpoints a filesystem driver serves
-  (`MAX_SESSION_ENDPOINTS` in `services/fs/session/src/endpoints.rs`), and the observers procmgr
-  binds of one process (`OBSERVERS_MAX` in `services/procmgr/process-table/src/observers.rs`). (4) A
+  (`MAX_SESSION_ENDPOINTS` in `services/fs/session/src/endpoints.rs`), the observers procmgr
+  binds of one process (`OBSERVERS_MAX` in `services/procmgr/process-table/src/observers.rs`), and
+  the interrupt codes procmgr queues for one process, held in its entry with the oldest dropped and
+  counted (`QUEUE_MAX` in `services/procmgr/process-table/src/events.rs`). (4) A
   reply from a less-trusted server decodes under rule 1: no reply decode meets it whole yet; the
   nearest is a lookup reply's consumed count and kind (`PathWalk::advance` in
   `shared/namespace-protocol/src/client.rs`), which `walk` in `shared/ns-client/src/lib.rs` runs for
@@ -266,8 +272,10 @@ service executes as built, since procmgr verified it.
   request and reply (`procmgr_labels::ReadVerifiedRequest::decode`, `ReadVerifiedReply::decode`),
   its `READ_APP_FILE` request (`ReadAppFileRequest::decode`), its `CREATE_FROM_APP` request's app
   block (`AppTarget::decode`), a creator's decode of its `QUERY_IDENTITY` answer
-  (`IdentityAnswer::decode`), its `NARROW` request (`NarrowRequest::decode`), an observer's decode
-  of its events (`ObserverEvent::decode`), logd's sink control and flush requests and a client's
+  (`IdentityAnswer::decode`), its `NARROW` request (`NarrowRequest::decode`), its `INTERRUPT`
+  and `EXIT_AS` requests (`InterruptRequest::decode`, `ExitAsRequest::decode`), a process's decode
+  of its `TAKE_EVENTS` reply (`TakenEvents::decode`), an observer's decode of its events
+  (`ObserverEvent::decode`), logd's sink control and flush requests and a client's
   decode of their replies, memmgr's grant reply and label classes, a stream label, vfsd's boot
   device record, a stop source's candidates, procmgr's process and child list entries, a PCI
   function word, a `MINT_CLASS_SEND` request's class name, an input event word, the reason a

@@ -42,7 +42,7 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| Interrupting through a launcher handle, jobs and job ids (§ Launching) | #2132, #2133 |
+| Jobs and job ids (§ Launching) | #2133 |
 | The session's sets, `/apps` and `/commands` (§ Discovery) | #2141 |
 | Launch views, the base environment, the asks and declarations (§ Asks and declarations, § Base environment, § Launching) | #2144 |
 | Referred asks (§ Grants) | #2145 |
@@ -91,12 +91,13 @@ against its line, and records the identity, the entry and the seal hash on the p
 `QUERY_IDENTITY` answers to the process and its creator; a hidden entry starts only for a creator of
 the app's own identity, and a process of an app may start any program of its own seal (§ Label 39:
 `CREATE_FROM_APP`, § Label 40: `QUERY_IDENTITY`). Its reply is a launcher handle alone, which
-starts, queries, pipes, observes, stops, continues and ends the child and reaches neither its
-namespace, its memory nor its threads, and narrows to a job-control handle that only observes, stops
-and continues it (§ Messages, § Label 41: `STOP`, § Label 44: `OBSERVE`, § Label 45: `NARROW`), so
-the recorded identity and both rules hold for the code procmgr loaded; the child starts with no
-namespace, since nothing installs a view yet. svctest creates the test apps so; no launcher does
-yet. No service reads a set, and no grant exists.
+starts, queries, pipes, observes, stops, continues, interrupts and ends the child and reaches
+neither its namespace, its memory nor its threads, and narrows to a job-control handle that only
+observes, stops, continues and interrupts it, an interrupt's default stopping or ending a child
+whose main thread cannot take the upcall (§ Messages, § Label 41: `STOP`, § Label 43: `INTERRUPT`, §
+Label 44: `OBSERVE`, § Label 45: `NARROW`), so the recorded identity and both rules hold for the
+code procmgr loaded; the child starts with no namespace, since nothing installs a view yet. svctest
+creates the test apps so; no launcher does yet. No service reads a set, and no grant exists.
 
 ---
 

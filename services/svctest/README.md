@@ -256,6 +256,10 @@ services/svctest/
         │                      #   a job-control handle's stop, continue and observer,
         │                      #   each refusal fixture answered as its defect says,
         │                      #   more seals than the seal cache holds each created twice
+        ├── interrupt.rs       # procmgr INTERRUPT, TAKE_EVENTS and EXIT_AS on the identity
+        │                      #   app: each default with no handler bound, an interrupt of
+        │                      #   a stopped process taken after its continue, the queue's
+        │                      #   bound and drop count, a stated end; the refusals
         ├── verified_read.rs   # procmgr's verified read of a data file: the body returned and
         │                      #   charged while held, the build's root pin reported; another
         │                      #   name, another role, a flipped byte, no signature, past the
@@ -1100,6 +1104,11 @@ name and one naming an entry its seal does not mark `interpreter`, are refused
 `INTERPRETER_REFUSED` at the create, which reads the interpreter, and read back by
 `READ_APP_FILE`, which does not. A build identity without the fixture chain's keys packs none of
 the apps that chain signs, and the phases log each one skipped by name.
+`procmgr_interrupt` (`INTERRUPT`, `TAKE_EVENTS` and `EXIT_AS`) creates the identity app with the
+`spin` and `job` operations of the same mode, through `procmgr_app_create`'s launcher and
+job-control handles, and checks each default on a process with no handler, a handler's upcall and
+its queued events, an interrupt across a stop, the queue's overrun, a stated end, and the gate's
+refusals.
 The sysroot placement of all of these is listed in [docs/testing.md § Sysroot
 layout](../../docs/testing.md#sysroot-layout).
 

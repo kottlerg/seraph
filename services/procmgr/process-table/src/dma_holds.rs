@@ -257,6 +257,8 @@ mod tests
             app: None,
             holds: crate::holds::SpaceHolds::default(),
             observers: crate::observers::Observers::default(),
+            events: crate::events::Events::default(),
+            end_note: None,
         }
     }
 

@@ -17,8 +17,10 @@
 //! - a call a child has in flight across its stop completes after the
 //!   `CONTINUE`, with the reply sent while the child was stopped: the child
 //!   does not run until then, a second `STOP` posts nothing, and its
-//!   observer is posted the stop, the continue and its end with its exit
-//!   code; a delegate holding the child's own space cap can neither hold nor
+//!   observer is posted the stop and its end with its exit code; the
+//!   `CONTINUE` is answered `SUCCESS` and posted before the end, or
+//!   `INVALID_BADGE` with nothing posted when the child, which ends as soon
+//!   as it runs, ended during the continue; a delegate holding the child's own space cap can neither hold nor
 //!   release the space while the stop holds it;
 //! - `STOP_SELF` stops the caller until a `CONTINUE`, its stop posted with
 //!   the caller's own cause;
@@ -35,7 +37,8 @@
 //!   POST is refused `INVALID_ARGUMENT`, and `STOP` and `OBSERVE` on the
 //!   handle of a destroyed process `INVALID_BADGE`;
 //! - `STOP` is refused on svctest's own procmgr cap and `STOP_SELF` on a
-//!   process handle, by procmgr's request gate.
+//!   process handle, by procmgr's request gate, and an `INTERRUPT` on the
+//!   process handle of an unstarted child applies its destroy default.
 
 use std::time::Duration;
 
@@ -217,6 +220,7 @@ impl Queue
             event: want.0,
             cause: want.1,
             code: u32::try_from(want.2).expect("a test code fits a u32"),
+            stated: false,
         };
         assert!(
             got == Some(want_event) && entry.tag == CORRELATOR,
@@ -394,19 +398,11 @@ fn stop_across_a_call()
     );
     expect_stopped(process, &queue, what);
 
-    expect_label(
+    continue_to_end(
         process,
-        procmgr_labels::CONTINUE,
-        procmgr_errors::SUCCESS,
-        "CONTINUE",
-    );
-    queue.expect(
-        (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_REQUESTED, 0),
-        "the continue",
-    );
-    queue.expect(
+        &queue,
         (OBSERVE_EVENT_END, OBSERVE_CAUSE_EXITED, CALLER_CODE),
-        "the caller's end",
+        what,
     );
     let reason = budget::finish(process, what);
     assert_eq!(
@@ -447,19 +443,11 @@ fn stop_self()
     budget::start(process, what);
     queue.expect((OBSERVE_EVENT_STOP, OBSERVE_CAUSE_SELF, 0), "the own stop");
     expect_stopped(process, &queue, what);
-    expect_label(
+    continue_to_end(
         process,
-        procmgr_labels::CONTINUE,
-        procmgr_errors::SUCCESS,
-        "CONTINUE of a self-stopped process",
-    );
-    queue.expect(
-        (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_REQUESTED, 0),
-        "the continue",
-    );
-    queue.expect(
+        &queue,
         (OBSERVE_EVENT_END, OBSERVE_CAUSE_EXITED, SELF_STOPPER_CODE),
-        "the self-stopper's end",
+        what,
     );
     let reason = budget::finish(process, what);
     assert_eq!(
@@ -615,6 +603,35 @@ fn resume(handle: u64, queue: &Queue, what: &str)
         (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_REQUESTED, 0),
         &format!("the continue {what}"),
     );
+}
+
+/// `CONTINUE` the stopped process `handle` names (`what`), which ends as
+/// soon as it runs, and require its end posted as `end`. The child can end,
+/// and procmgr reap it, between the release and procmgr's commit of the
+/// continue: the continue is then answered `INVALID_BADGE` and not posted
+/// (services/procmgr/docs/ipc-interface.md § Label 42: `CONTINUE`), else
+/// answered `SUCCESS` and posted before the end.
+fn continue_to_end(handle: u64, queue: &Queue, end: (u8, u8, u64), what: &str)
+{
+    let reply = call(
+        handle,
+        &IpcMessage::new(procmgr_labels::CONTINUE),
+        &format!("CONTINUE of {what}"),
+    );
+    match reply.label
+    {
+        procmgr_errors::SUCCESS => queue.expect(
+            (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_REQUESTED, 0),
+            &format!("the continue of {what}"),
+        ),
+        procmgr_errors::INVALID_BADGE =>
+        {}
+        other => panic!(
+            "{PHASE}: CONTINUE of {what}: procmgr replied {other:#x}, not SUCCESS, or \
+             INVALID_BADGE for an end during the continue"
+        ),
+    }
+    queue.expect(end, &format!("the end of {what}"));
 }
 
 /// The quiescer's next line (`what`), read while the process `handle`
@@ -814,11 +831,33 @@ fn gate_refusals()
         Some(Refusal::WrongKind),
         "{PHASE}: STOP_SELF on a process handle"
     );
+    // An unstarted child's thread takes no upcall, so an `INTERRUPT` on its
+    // process handle applies its default, the destroy.
+    let words = procmgr_labels::InterruptRequest {
+        code: 1,
+        default: procmgr_labels::InterruptDefault::Destroy,
+    }
+    .words();
+    let reply = call(
+        process,
+        &IpcMessage::builder(procmgr_labels::INTERRUPT)
+            .words(0, &words)
+            .build(),
+        "INTERRUPT of the unstarted child",
+    );
+    assert!(
+        reply.label == procmgr_errors::SUCCESS
+            && reply.word(0) == procmgr_labels::INTERRUPT_DEFAULT_APPLIED,
+        "{PHASE}: INTERRUPT of the unstarted child on its process handle replied {:#x} with \
+         outcome {}",
+        reply.label,
+        reply.word(0)
+    );
     expect_label(
         process,
-        procmgr_labels::DESTROY_PROCESS,
-        procmgr_errors::SUCCESS,
-        "DESTROY_PROCESS of the unstarted child",
+        procmgr_labels::STOP,
+        procmgr_errors::INVALID_BADGE,
+        "STOP of the interrupted child",
     );
     let _ = syscall::cap_delete(thread);
     let _ = syscall::cap_delete(process);

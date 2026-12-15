@@ -843,8 +843,7 @@ pub const LAUNCHER_RIGHT_DESTROY_CHILD: Rights = Rights::bit::<6>();
 pub const LAUNCHER_RIGHT_STOP: Rights = Rights::bit::<7>();
 /// Right of a launcher handle, right 8: [`CONTINUE`].
 pub const LAUNCHER_RIGHT_CONTINUE: Rights = Rights::bit::<8>();
-/// Right of a launcher handle, right 9: interrupting the process. No label
-/// serves it yet (design intent, #2132).
+/// Right of a launcher handle, right 9: [`INTERRUPT`].
 pub const LAUNCHER_RIGHT_INTERRUPT: Rights = Rights::bit::<9>();
 /// Right of a launcher handle, right 10: [`NARROW`].
 pub const LAUNCHER_RIGHT_NARROW: Rights = Rights::bit::<10>();
@@ -869,8 +868,8 @@ pub const LAUNCHER_RIGHTS: Rights = LAUNCHER_RIGHT_START
 /// [`JOB_CONTROL_RIGHTS`], whose identity is the process badge of the
 /// launcher it was narrowed from. procmgr's request gate checks every request
 /// on a badge of this kind against [`HANDLE_TABLE`]: it is served [`STOP`],
-/// [`CONTINUE`] and [`OBSERVE`], each needing the right of its name, and no
-/// other label. Specified in `services/procmgr/docs/ipc-interface.md`
+/// [`CONTINUE`], [`INTERRUPT`] and [`OBSERVE`], each needing the right of
+/// its name, and no other label. Specified in `services/procmgr/docs/ipc-interface.md`
 /// § Job-control handle.
 pub const JOB_CONTROL_HANDLE: Kind = Kind::new::<4>();
 
@@ -878,8 +877,7 @@ pub const JOB_CONTROL_HANDLE: Kind = Kind::new::<4>();
 pub const JOB_RIGHT_STOP: Rights = Rights::bit::<0>();
 /// Right of a job-control handle, right 1: [`CONTINUE`].
 pub const JOB_RIGHT_CONTINUE: Rights = Rights::bit::<1>();
-/// Right of a job-control handle, right 2: interrupting the process. No
-/// label serves it yet (design intent, #2132).
+/// Right of a job-control handle, right 2: [`INTERRUPT`].
 pub const JOB_RIGHT_INTERRUPT: Rights = Rights::bit::<2>();
 /// Right of a job-control handle, right 3: [`OBSERVE`].
 pub const JOB_RIGHT_OBSERVE: Rights = Rights::bit::<3>();
@@ -2233,6 +2231,313 @@ pub const OBSERVE: u64 = 44;
 /// `services/procmgr/docs/ipc-interface.md` § Label 46: `STOP_SELF`.
 pub const STOP_SELF: u64 = 46;
 
+/// Interrupt the process a handle names: procmgr queues `data[0]`, an opaque
+/// code below 2^32, on the process's event queue ([`TAKE_EVENTS`]) and posts
+/// the code to its main thread as an any-instruction upcall
+/// (`SYS_THREAD_POST_UPCALL`); `data[1]` is the default procmgr applies when
+/// the thread cannot take the upcall ([`InterruptDefault`]). Sent on a
+/// launcher handle carrying [`LAUNCHER_RIGHT_INTERRUPT`], a job-control
+/// handle carrying [`JOB_RIGHT_INTERRUPT`], or a process handle, with
+/// [`INTERRUPT_WORDS`] data words and no capability; procmgr's request gate
+/// ([`HANDLE_TABLE`]) refuses any other request with
+/// `gate::REQUEST_REFUSED`. The upcall of a stopped process is delivered
+/// after its [`CONTINUE`] (docs/process-lifecycle.md § Stop and Capture
+/// Holds).
+///
+/// Replies `SUCCESS` with `data[0]` [`INTERRUPT_POSTED`] when the upcall is
+/// posted or one is already pending, or [`INTERRUPT_DEFAULT_APPLIED`] when the
+/// main thread has no upcall class bound, has not started, or has exited, and
+/// the default was applied: nothing more for [`InterruptDefault::None`], a stop
+/// as [`STOP`] makes, posted with [`OBSERVE_CAUSE_INTERRUPTED`] and the
+/// code, for [`InterruptDefault::Stop`], or a destroy as `DESTROY_PROCESS`
+/// makes, its end posted with [`OBSERVE_CAUSE_INTERRUPTED`] and the code,
+/// for [`InterruptDefault::Destroy`]. Refusals: `INVALID_ARGUMENT` for a
+/// code of 2^32 or more or an unknown default; `INVALID_BADGE` when the
+/// handle names no live process; `SPACE_HELD` and `OUT_OF_MEMORY` as for
+/// [`STOP`], from the stop default. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 43: `INTERRUPT`.
+pub const INTERRUPT: u64 = 43;
+
+/// The data words of an [`INTERRUPT`] request: the code, then the default.
+pub const INTERRUPT_WORDS: usize = 2;
+
+/// [`INTERRUPT`]'s reply word: the upcall was posted, or one was already
+/// pending; the code is queued either way.
+pub const INTERRUPT_POSTED: u64 = 0;
+
+/// [`INTERRUPT`]'s reply word: the main thread could not take the upcall,
+/// and the request's default was applied; the code is queued.
+pub const INTERRUPT_DEFAULT_APPLIED: u64 = 1;
+
+/// What procmgr does for an [`INTERRUPT`] whose upcall the process cannot
+/// take: no upcall class is bound to its main thread, or the thread exited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterruptDefault
+{
+    /// Nothing: the code stays queued for a later [`TAKE_EVENTS`].
+    None,
+    /// Stop the process as [`STOP`] does, the stop's cause
+    /// [`OBSERVE_CAUSE_INTERRUPTED`].
+    Stop,
+    /// Destroy the process as `DESTROY_PROCESS` does, the end's cause
+    /// [`OBSERVE_CAUSE_INTERRUPTED`].
+    Destroy,
+}
+
+impl InterruptDefault
+{
+    /// The default's code in `data[1]`.
+    #[must_use]
+    pub const fn code(self) -> u64
+    {
+        match self
+        {
+            Self::None => 0,
+            Self::Stop => 1,
+            Self::Destroy => 2,
+        }
+    }
+
+    /// The default `code` names; `None` for any other code.
+    #[must_use]
+    pub const fn from_code(code: u64) -> Option<Self>
+    {
+        match code
+        {
+            0 => Some(Self::None),
+            1 => Some(Self::Stop),
+            2 => Some(Self::Destroy),
+            _ => None,
+        }
+    }
+}
+
+/// An [`INTERRUPT`] request: the code and the default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InterruptRequest
+{
+    /// The code queued and posted with the upcall.
+    pub code: u32,
+    /// What procmgr does when the upcall cannot be taken.
+    pub default: InterruptDefault,
+}
+
+impl InterruptRequest
+{
+    /// The request `req` carries: exactly [`INTERRUPT_WORDS`] data words,
+    /// `data[0]` below 2^32 and `data[1]` a default's code. `None` for any
+    /// other request, which procmgr refuses with `INVALID_ARGUMENT`.
+    #[must_use]
+    pub fn decode(req: &crate::IpcMessage) -> Option<Self>
+    {
+        if req.word_count() != INTERRUPT_WORDS
+        {
+            return None;
+        }
+        Some(Self {
+            code: u32::try_from(req.word(0)).ok()?,
+            default: InterruptDefault::from_code(req.word(1))?,
+        })
+    }
+
+    /// The request's data words, as [`Self::decode`] reads them.
+    #[must_use]
+    pub fn words(&self) -> [u64; INTERRUPT_WORDS]
+    {
+        [u64::from(self.code), self.default.code()]
+    }
+}
+
+/// Take the sender's queued events: sent on the sender's own procmgr cap, a
+/// client badge (kind 0), with no data word and no capability. procmgr
+/// queues each [`INTERRUPT`]'s code on the process's queue, at most
+/// [`EVENTS_MAX`] of them, dropping the oldest past that and counting the
+/// drops.
+///
+/// Replies `SUCCESS` with the queue's state ([`TakenEvents`]): `data[0]`
+/// the count of codes dropped since the last take, saturating, then the
+/// queued codes, oldest first; the queue and the count are empty after it.
+/// `INVALID_BADGE` when the badge names no live process. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 47: `TAKE_EVENTS`.
+pub const TAKE_EVENTS: u64 = 47;
+
+/// The codes a process's event queue holds at most
+/// (`process_table::events`); a [`TAKE_EVENTS`] reply carries at most
+/// this many after its count word.
+pub const EVENTS_MAX: usize = 16;
+
+const _: () = core::assert!(EVENTS_MAX < crate::MSG_DATA_WORDS_MAX);
+
+/// A [`TAKE_EVENTS`] reply: the count of dropped codes and the queued codes,
+/// oldest first; the default is no drop and no code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TakenEvents
+{
+    /// The codes dropped since the last take, saturating.
+    pub dropped: u64,
+    codes: [u32; EVENTS_MAX],
+    len: usize,
+}
+
+impl TakenEvents
+{
+    /// The reply of `dropped` drops and the `codes`, oldest first; `None`
+    /// for more than [`EVENTS_MAX`] codes.
+    #[must_use]
+    pub fn new(dropped: u64, codes: &[u32]) -> Option<Self>
+    {
+        let mut taken = Self {
+            dropped,
+            codes: [0; EVENTS_MAX],
+            len: codes.len(),
+        };
+        taken.codes.get_mut(..codes.len())?.copy_from_slice(codes);
+        Some(taken)
+    }
+
+    /// The queued codes, oldest first.
+    #[must_use]
+    pub fn codes(&self) -> &[u32]
+    {
+        self.codes.get(..self.len).unwrap_or(&[])
+    }
+
+    /// The reply's data words: the count, then the codes.
+    #[must_use]
+    pub fn words(&self) -> ([u64; EVENTS_MAX + 1], usize)
+    {
+        let mut words = [0u64; EVENTS_MAX + 1];
+        if let Some((count, rest)) = words.split_first_mut()
+        {
+            *count = self.dropped;
+            for (word, &code) in rest.iter_mut().zip(self.codes())
+            {
+                *word = u64::from(code);
+            }
+        }
+        (words, self.len.saturating_add(1))
+    }
+
+    /// The reply `reply` carries: at least the count word and at most
+    /// [`EVENTS_MAX`] codes after it, each below 2^32; `None` otherwise.
+    #[must_use]
+    pub fn decode(reply: &crate::IpcMessage) -> Option<Self>
+    {
+        let len = reply.word_count().checked_sub(1)?;
+        if len > EVENTS_MAX
+        {
+            return None;
+        }
+        let mut codes = [0u32; EVENTS_MAX];
+        for (code, i) in codes.iter_mut().zip(1..=len)
+        {
+            *code = u32::try_from(reply.word(i)).ok()?;
+        }
+        Some(Self {
+            dropped: reply.word(0),
+            codes,
+            len,
+        })
+    }
+}
+
+/// End the sender as the cause and code it states: sent on the sender's own
+/// procmgr cap, a client badge (kind 0), with [`EXIT_AS_WORDS`] data words
+/// and no capability: `data[0]` the cause, [`OBSERVE_CAUSE_EXITED`],
+/// [`OBSERVE_CAUSE_DESTROYED`] or [`OBSERVE_CAUSE_INTERRUPTED`], and
+/// `data[1]` the code, below 2^32. A runtime that stands in for another
+/// process states that process's end. procmgr ends the sender as its exit
+/// ends it: its children take its parent, or are destroyed when it was
+/// created contained (docs/process-lifecycle.md § Process Death).
+///
+/// Its observers ([`OBSERVE`]) are posted an end with the stated cause and
+/// code, marked stated ([`ObserverEvent::stated`]). Its death relay, its end
+/// queue, logd and `QUERY_PROCESS` carry the exit reason
+/// [`ExitAsRequest::exit_reason`] gives, so no process states a fault or a
+/// kill there. The reply finds the sender ended. `INVALID_ARGUMENT` for an
+/// unknown cause or a code of 2^32 or more; `INVALID_BADGE` when the badge
+/// names no live process. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 48: `EXIT_AS`.
+pub const EXIT_AS: u64 = 48;
+
+/// The data words of an [`EXIT_AS`] request: the cause, then the code.
+pub const EXIT_AS_WORDS: usize = 2;
+
+/// An [`EXIT_AS`] request: the cause and the code the sender's end states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExitAsRequest
+{
+    /// [`OBSERVE_CAUSE_EXITED`], [`OBSERVE_CAUSE_DESTROYED`] or
+    /// [`OBSERVE_CAUSE_INTERRUPTED`].
+    pub cause: u8,
+    /// The code the cause gives.
+    pub code: u32,
+}
+
+impl ExitAsRequest
+{
+    /// The request `req` carries: exactly [`EXIT_AS_WORDS`] data words,
+    /// `data[0]` an end's cause and `data[1]` below 2^32. `None` for any
+    /// other request, which procmgr refuses with `INVALID_ARGUMENT`.
+    #[must_use]
+    pub fn decode(req: &crate::IpcMessage) -> Option<Self>
+    {
+        if req.word_count() != EXIT_AS_WORDS
+        {
+            return None;
+        }
+        let cause = u8::try_from(req.word(0)).ok().filter(|cause| {
+            matches!(
+                *cause,
+                OBSERVE_CAUSE_EXITED | OBSERVE_CAUSE_DESTROYED | OBSERVE_CAUSE_INTERRUPTED
+            )
+        })?;
+        Some(Self {
+            cause,
+            code: u32::try_from(req.word(1)).ok()?,
+        })
+    }
+
+    /// The request's data words, as [`Self::decode`] reads them.
+    #[must_use]
+    pub fn words(&self) -> [u64; EXIT_AS_WORDS]
+    {
+        [u64::from(self.cause), u64::from(self.code)]
+    }
+
+    /// The exit reason the sender's end is given where the kernel's encoding
+    /// is read (the death relay, the end queue, logd, `QUERY_PROCESS`): the
+    /// code when the cause is [`OBSERVE_CAUSE_EXITED`] and the code a
+    /// voluntary exit's (below `EXIT_FAULT_BASE`), else `EXIT_KILLED`
+    /// (docs/process-lifecycle.md § Exit reason).
+    #[must_use]
+    pub fn exit_reason(&self) -> u64
+    {
+        let code = u64::from(self.code);
+        if self.cause == OBSERVE_CAUSE_EXITED && code < syscall_abi::EXIT_FAULT_BASE
+        {
+            code
+        }
+        else
+        {
+            syscall_abi::EXIT_KILLED
+        }
+    }
+
+    /// The event the sender's observers are posted: an end with the stated
+    /// cause and code, marked stated.
+    #[must_use]
+    pub fn observed(&self) -> ObserverEvent
+    {
+        ObserverEvent {
+            event: OBSERVE_EVENT_END,
+            cause: self.cause,
+            code: self.code,
+            stated: true,
+        }
+    }
+}
+
 /// [`ObserverEvent`] event: the process ended.
 pub const OBSERVE_EVENT_END: u8 = 1;
 /// [`ObserverEvent`] event: the process stopped.
@@ -2248,6 +2553,9 @@ pub const OBSERVE_CAUSE_EXITED: u8 = 1;
 /// `DESTROY_CHILD`, an ancestor's destroy, or the end of the parent of a
 /// contained process); the code is `EXIT_KILLED`.
 pub const OBSERVE_CAUSE_DESTROYED: u8 = 2;
+/// [`ObserverEvent`] cause of an end or a stop: an [`INTERRUPT`] whose
+/// default ended or stopped the process; the code is the interrupt's code.
+pub const OBSERVE_CAUSE_INTERRUPTED: u8 = 3;
 /// [`ObserverEvent`] cause of a stop or a continue: a [`STOP`] or a
 /// [`CONTINUE`]; the code is 0.
 pub const OBSERVE_CAUSE_REQUESTED: u8 = 4;
@@ -2255,9 +2563,14 @@ pub const OBSERVE_CAUSE_REQUESTED: u8 = 4;
 /// code is 0.
 pub const OBSERVE_CAUSE_SELF: u8 = 5;
 
+/// [`ObserverEvent`] flag, bit 48 of the payload: the end was stated by the
+/// process itself ([`EXIT_AS`]), not seen by procmgr.
+pub const OBSERVE_STATED: u64 = 1 << 48;
+
 /// One event procmgr posts to an observer ([`OBSERVE`]): the payload word of
 /// the event-queue entry, whose tag is the observer's correlator. Bits 0..32
-/// hold the code, 32..40 the event, 40..48 the cause, and 48..64 are zero.
+/// hold the code, 32..40 the event, 40..48 the cause, bit 48 the
+/// [`OBSERVE_STATED`] flag, and 49..64 are zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ObserverEvent
 {
@@ -2268,6 +2581,9 @@ pub struct ObserverEvent
     pub cause: u8,
     /// The code the cause gives.
     pub code: u32,
+    /// Whether the process stated the end ([`EXIT_AS`]); only an end is
+    /// stated.
+    pub stated: bool,
 }
 
 impl ObserverEvent
@@ -2276,17 +2592,23 @@ impl ObserverEvent
     #[must_use]
     pub fn payload(self) -> u64
     {
-        u64::from(self.code) | (u64::from(self.event) << 32) | (u64::from(self.cause) << 40)
+        let stated = if self.stated { OBSERVE_STATED } else { 0 };
+        u64::from(self.code)
+            | (u64::from(self.event) << 32)
+            | (u64::from(self.cause) << 40)
+            | stated
     }
 
     /// The event `payload` carries: an event and a cause it admits (an end
-    /// [`OBSERVE_CAUSE_EXITED`] or [`OBSERVE_CAUSE_DESTROYED`], a stop
-    /// [`OBSERVE_CAUSE_REQUESTED`] or [`OBSERVE_CAUSE_SELF`], a continue
-    /// [`OBSERVE_CAUSE_REQUESTED`]) and bits 48..64 zero; `None` otherwise.
+    /// [`OBSERVE_CAUSE_EXITED`], [`OBSERVE_CAUSE_DESTROYED`] or
+    /// [`OBSERVE_CAUSE_INTERRUPTED`], a stop [`OBSERVE_CAUSE_REQUESTED`],
+    /// [`OBSERVE_CAUSE_SELF`] or [`OBSERVE_CAUSE_INTERRUPTED`], a continue
+    /// [`OBSERVE_CAUSE_REQUESTED`]), the [`OBSERVE_STATED`] flag only on an
+    /// end, and bits 49..64 zero; `None` otherwise.
     #[must_use]
     pub fn decode(payload: u64) -> Option<Self>
     {
-        if payload >> 48 != 0
+        if payload >> 49 != 0
         {
             return None;
         }
@@ -2294,17 +2616,18 @@ impl ObserverEvent
             event: u8::try_from((payload >> 32) & 0xFF).ok()?,
             cause: u8::try_from((payload >> 40) & 0xFF).ok()?,
             code: u32::try_from(payload & 0xFFFF_FFFF).ok()?,
+            stated: payload & OBSERVE_STATED != 0,
         };
         let admitted = matches!(
             (event.event, event.cause),
             (
                 OBSERVE_EVENT_END,
-                OBSERVE_CAUSE_EXITED | OBSERVE_CAUSE_DESTROYED
+                OBSERVE_CAUSE_EXITED | OBSERVE_CAUSE_DESTROYED | OBSERVE_CAUSE_INTERRUPTED
             ) | (
                 OBSERVE_EVENT_STOP,
-                OBSERVE_CAUSE_REQUESTED | OBSERVE_CAUSE_SELF
+                OBSERVE_CAUSE_REQUESTED | OBSERVE_CAUSE_SELF | OBSERVE_CAUSE_INTERRUPTED
             ) | (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_REQUESTED)
-        );
+        ) && (!event.stated || event.event == OBSERVE_EVENT_END);
         admitted.then_some(event)
     }
 }
@@ -2423,6 +2746,12 @@ pub enum HandleOp
     Observe,
     /// [`STOP_SELF`].
     StopSelf,
+    /// [`INTERRUPT`].
+    Interrupt,
+    /// [`TAKE_EVENTS`].
+    TakeEvents,
+    /// [`EXIT_AS`].
+    ExitAs,
 }
 
 /// A launcher handle's row of the label `opcode` for `op`, which needs the
@@ -2470,17 +2799,19 @@ const fn handle_row(
 
 /// The gate rows of the labels a launcher handle is served, each needing the
 /// launcher right of its name, and of [`NARROW`], served on a launcher handle
-/// alone; of [`STOP`], [`CONTINUE`] and [`OBSERVE`] on a job-control handle,
-/// each needing the job-control right of its name, and on a process handle,
-/// which carries no rights; and of [`STOP_SELF`] on a client badge, the
-/// sender's own cap, with any rights. The counts are each label's wire layout:
+/// alone; of [`STOP`], [`CONTINUE`], [`INTERRUPT`] and [`OBSERVE`] on a
+/// job-control handle, each needing the job-control right of its name, and on
+/// a process handle, which carries no rights; and of [`STOP_SELF`],
+/// [`TAKE_EVENTS`] and [`EXIT_AS`] on a client badge, the sender's own cap,
+/// with any rights. The counts are each label's wire layout:
 /// [`CONFIGURE_PIPE`]'s direction and ring capacity with its three
 /// capabilities, [`LIST_CHILDREN`]'s start word and the cursor it resumes
 /// after, [`DESTROY_CHILD`]'s child badge, [`NARROW`]'s [`NARROW_WORDS`],
+/// [`INTERRUPT`]'s [`INTERRUPT_WORDS`], [`EXIT_AS`]'s [`EXIT_AS_WORDS`],
 /// [`OBSERVE`]'s correlator with its queue, and no data word for the others.
 /// The numbers are `u8`s, so the assert after [`HANDLE_LABELS`] holds
-/// [`NARROW`]'s to its constant.
-const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 17] = {
+/// each word count with a constant to it.
+const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 22] = {
     use crate::gate::{Count, Need};
     [
         launcher_row(
@@ -2553,6 +2884,13 @@ const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 17] = {
             Count::exactly(1),
             Count::exactly(1),
         ),
+        launcher_row(
+            HandleOp::Interrupt,
+            INTERRUPT,
+            LAUNCHER_RIGHT_INTERRUPT,
+            Count::exactly(2),
+            Count::exactly(0),
+        ),
         handle_row(
             HandleOp::Stop,
             STOP,
@@ -2578,6 +2916,14 @@ const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 17] = {
             Count::exactly(1),
         ),
         handle_row(
+            HandleOp::Interrupt,
+            INTERRUPT,
+            JOB_CONTROL_HANDLE,
+            Need::Every(JOB_RIGHT_INTERRUPT),
+            Count::exactly(2),
+            Count::exactly(0),
+        ),
+        handle_row(
             HandleOp::Stop,
             STOP,
             PROCESS_HANDLE,
@@ -2602,11 +2948,35 @@ const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 17] = {
             Count::exactly(1),
         ),
         handle_row(
+            HandleOp::Interrupt,
+            INTERRUPT,
+            PROCESS_HANDLE,
+            Need::Nothing,
+            Count::exactly(2),
+            Count::exactly(0),
+        ),
+        handle_row(
             HandleOp::StopSelf,
             STOP_SELF,
             Kind::CLIENT,
             Need::Nothing,
             Count::exactly(0),
+            Count::exactly(0),
+        ),
+        handle_row(
+            HandleOp::TakeEvents,
+            TAKE_EVENTS,
+            Kind::CLIENT,
+            Need::Nothing,
+            Count::exactly(0),
+            Count::exactly(0),
+        ),
+        handle_row(
+            HandleOp::ExitAs,
+            EXIT_AS,
+            Kind::CLIENT,
+            Need::Nothing,
+            Count::exactly(2),
             Count::exactly(0),
         ),
     ]
@@ -2621,7 +2991,7 @@ pub const HANDLE_TABLE: crate::gate::Table<HandleOp, crate::gate::BadgeLayout> =
     crate::gate::Table::new(&HANDLE_ROWS);
 
 /// The labels [`HANDLE_TABLE`] serves.
-pub const HANDLE_LABELS: [u64; 11] = [
+pub const HANDLE_LABELS: [u64; 14] = [
     START_PROCESS,
     DESTROY_PROCESS,
     QUERY_PROCESS,
@@ -2633,14 +3003,31 @@ pub const HANDLE_LABELS: [u64; 11] = [
     CONTINUE,
     OBSERVE,
     STOP_SELF,
+    INTERRUPT,
+    TAKE_EVENTS,
+    EXIT_AS,
 ];
 
 /// The labels [`HANDLE_TABLE`] checks on a badge of any kind: those no
 /// other gate serves, so a request of one on a badge no row of theirs names
 /// is refused by the table.
-pub const HANDLE_GATED_LABELS: [u64; 5] = [NARROW, STOP, CONTINUE, OBSERVE, STOP_SELF];
+pub const HANDLE_GATED_LABELS: [u64; 8] = [
+    NARROW,
+    STOP,
+    CONTINUE,
+    OBSERVE,
+    STOP_SELF,
+    INTERRUPT,
+    TAKE_EVENTS,
+    EXIT_AS,
+];
 
-const _: () = core::assert!(HANDLE_TABLE.serves_labels(&HANDLE_LABELS) && NARROW_WORDS == 2);
+const _: () = core::assert!(
+    HANDLE_TABLE.serves_labels(&HANDLE_LABELS)
+        && NARROW_WORDS == 2
+        && INTERRUPT_WORDS == 2
+        && EXIT_AS_WORDS == 2
+);
 
 /// Right of a client badge on procmgr's main endpoint, right 1 of kind 0,
 /// that authorises [`REGISTER_CRASH_SERVICE`], [`ATTACH_PROCESS`], [`LIST_PROCESSES`],
@@ -2969,6 +3356,43 @@ mod proofs
     fn every_observer_event_is_read_exactly()
     {
         property::observer_event_holds(kani::any());
+    }
+
+    /// Every request of up to 3 data words is decoded as an `INTERRUPT`
+    /// exactly when its 2 words are a code below 2^32 and a default's code,
+    /// and read back as it was built (`property::interrupt_request_holds`).
+    /// The longest loop is the builder's walk of the 2 words, so an unwind
+    /// bound of 4 covers it.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn every_interrupt_request_is_decoded_exactly()
+    {
+        property::interrupt_request_holds(&property::any_message::<3>());
+    }
+
+    /// Every request of up to 3 data words is decoded as an `EXIT_AS`
+    /// exactly when its 2 words are an end's cause and a code below 2^32, read
+    /// back as it was built, and given a voluntary reason or `EXIT_KILLED`
+    /// (`property::exit_as_request_holds`). Unwind bound as for
+    /// `every_interrupt_request_is_decoded_exactly`.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn every_exit_as_request_is_decoded_exactly()
+    {
+        property::exit_as_request_holds(&property::any_message::<3>());
+    }
+
+    /// Every reply of up to `EVENTS_MAX` + 2 data words is read as a
+    /// `TAKE_EVENTS` reply exactly when it holds the count and at most
+    /// `EVENTS_MAX` codes below 2^32, and written back as it was read
+    /// (`property::taken_events_holds`). The longest loop walks the
+    /// `EVENTS_MAX` + 2 words, so an unwind bound of `EVENTS_MAX` + 3, 19,
+    /// covers it.
+    #[kani::proof]
+    #[kani::unwind(19)]
+    fn every_take_events_reply_is_read_exactly()
+    {
+        property::taken_events_holds(&property::any_message::<{ super::EVENTS_MAX + 2 }>());
     }
 }
 
@@ -3355,39 +3779,64 @@ mod tests
 
     // Defect caught: an observer event's fields packed at other bits than a
     // client decodes, or a payload with an event, a cause or a high bit no
-    // procmgr posts read as an event.
+    // procmgr posts read as an event; or a stated flag read off a stop or a
+    // continue, which only an end carries.
     #[test]
     fn an_observer_event_round_trips_and_refuses_what_procmgr_does_not_post()
     {
         use procmgr_labels::{
-            OBSERVE_CAUSE_DESTROYED, OBSERVE_CAUSE_EXITED, OBSERVE_CAUSE_REQUESTED,
-            OBSERVE_CAUSE_SELF, OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_END, OBSERVE_EVENT_STOP,
-            ObserverEvent,
+            OBSERVE_CAUSE_DESTROYED, OBSERVE_CAUSE_EXITED, OBSERVE_CAUSE_INTERRUPTED,
+            OBSERVE_CAUSE_REQUESTED, OBSERVE_CAUSE_SELF, OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_END,
+            OBSERVE_EVENT_STOP, OBSERVE_STATED, ObserverEvent,
         };
         for (event, cause, code) in [
             (OBSERVE_EVENT_END, OBSERVE_CAUSE_EXITED, 0x0FFF),
             (OBSERVE_EVENT_END, OBSERVE_CAUSE_DESTROYED, u32::MAX),
+            (OBSERVE_EVENT_END, OBSERVE_CAUSE_INTERRUPTED, 7),
             (OBSERVE_EVENT_STOP, OBSERVE_CAUSE_REQUESTED, 0),
             (OBSERVE_EVENT_STOP, OBSERVE_CAUSE_SELF, 0),
+            (OBSERVE_EVENT_STOP, OBSERVE_CAUSE_INTERRUPTED, 9),
             (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_REQUESTED, 0),
         ]
         {
-            let posted = ObserverEvent { event, cause, code };
+            let posted = ObserverEvent {
+                event,
+                cause,
+                code,
+                stated: false,
+            };
             let payload = posted.payload();
             assert_eq!(payload & 0xFFFF_FFFF, u64::from(code));
             assert_eq!((payload >> 32) & 0xFF, u64::from(event));
             assert_eq!((payload >> 40) & 0xFF, u64::from(cause));
+            assert_eq!(payload >> 48, 0);
             assert_eq!(ObserverEvent::decode(payload), Some(posted));
-            assert_eq!(ObserverEvent::decode(payload | (1 << 48)), None);
+            let stated = ObserverEvent::decode(payload | OBSERVE_STATED);
+            if event == OBSERVE_EVENT_END
+            {
+                let posted = ObserverEvent {
+                    stated: true,
+                    ..posted
+                };
+                assert_eq!(posted.payload(), payload | OBSERVE_STATED);
+                assert_eq!(stated, Some(posted));
+            }
+            else
+            {
+                assert_eq!(stated, None, "{event} {cause}");
+            }
+            assert_eq!(ObserverEvent::decode(payload | (1 << 49)), None);
             assert_eq!(ObserverEvent::decode(payload | (1 << 63)), None);
         }
         for (event, cause) in [
             (0, OBSERVE_CAUSE_EXITED),
             (4, OBSERVE_CAUSE_EXITED),
             (OBSERVE_EVENT_END, OBSERVE_CAUSE_REQUESTED),
-            (OBSERVE_EVENT_END, 3),
+            (OBSERVE_EVENT_END, OBSERVE_CAUSE_SELF),
+            (OBSERVE_EVENT_END, 6),
             (OBSERVE_EVENT_STOP, OBSERVE_CAUSE_EXITED),
             (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_SELF),
+            (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_INTERRUPTED),
             (OBSERVE_EVENT_CONTINUE, 0),
         ]
         {
@@ -3395,9 +3844,244 @@ mod tests
                 event,
                 cause,
                 code: 0,
+                stated: false,
             }
             .payload();
             assert_eq!(ObserverEvent::decode(payload), None, "{event} {cause}");
+        }
+    }
+
+    // Defect caught: an INTERRUPT decoded with its words swapped, a wide code
+    // cut to 32 bits so another code is posted, or an unknown default read as
+    // one procmgr applies.
+    #[test]
+    fn an_interrupt_request_round_trips_and_refuses_a_wide_code_or_an_unknown_default()
+    {
+        use procmgr_labels::{INTERRUPT, InterruptDefault, InterruptRequest};
+        for (code, default) in [
+            (0, InterruptDefault::None),
+            (7, InterruptDefault::Stop),
+            (u32::MAX, InterruptDefault::Destroy),
+        ]
+        {
+            let asked = InterruptRequest { code, default };
+            let words = asked.words();
+            let msg = IpcMessage::builder(INTERRUPT)
+                .word(0, words[0])
+                .word(1, words[1])
+                .build();
+            assert_eq!(InterruptRequest::decode(&msg), Some(asked));
+            assert_eq!(InterruptDefault::from_code(default.code()), Some(default));
+        }
+        for words in [
+            &[1u64 << 32, 0][..],
+            &[u64::MAX, 2],
+            &[1, 3],
+            &[1, u64::MAX],
+            &[1],
+            &[1, 0, 0],
+            &[],
+        ]
+        {
+            let mut msg = IpcMessage::builder(INTERRUPT);
+            for (i, &word) in words.iter().enumerate()
+            {
+                msg = msg.word(i, word);
+            }
+            assert_eq!(InterruptRequest::decode(&msg.build()), None, "{words:?}");
+        }
+    }
+
+    // Defect caught: a TAKE_EVENTS reply whose count and codes a client reads
+    // at other places than procmgr writes them, a reply longer than the queue
+    // read as one, or a code of 2^32 or more read cut.
+    #[test]
+    fn a_take_events_reply_round_trips_and_refuses_what_procmgr_does_not_send()
+    {
+        use procmgr_labels::{EVENTS_MAX, TakenEvents};
+        let full: [u32; EVENTS_MAX] = core::array::from_fn(|i| u32::try_from(i).unwrap() + 1);
+        for (dropped, codes) in [(0, &[][..]), (3, &[7, 9][..]), (u64::MAX, &full[..])]
+        {
+            let taken = TakenEvents::new(dropped, codes).unwrap();
+            assert_eq!(taken.codes(), codes);
+            let (words, count) = taken.words();
+            assert_eq!(count, 1 + codes.len());
+            let reply = IpcMessage::builder(0).words(0, &words[..count]).build();
+            assert_eq!(TakenEvents::decode(&reply), Some(taken));
+            assert_eq!(TakenEvents::decode(&reply).unwrap().dropped, dropped);
+        }
+        let mut long = [0u32; EVENTS_MAX + 1];
+        long.fill(1);
+        assert_eq!(TakenEvents::new(0, &long), None);
+        let words = [1u64; EVENTS_MAX + 2];
+        assert_eq!(
+            TakenEvents::decode(&IpcMessage::builder(0).words(0, &words).build()),
+            None
+        );
+        assert_eq!(TakenEvents::decode(&IpcMessage::builder(0).build()), None);
+        assert_eq!(
+            TakenEvents::decode(&IpcMessage::builder(0).words(0, &[0, 1 << 32]).build()),
+            None
+        );
+    }
+
+    // Defect caught: an EXIT_AS whose cause no end carries read as one, a
+    // wide code cut; or a stated end given a fault's or a kill's reason where
+    // the kernel's encoding is read, or a voluntary code lost.
+    #[test]
+    fn an_exit_as_request_round_trips_and_states_only_a_voluntary_reason()
+    {
+        use procmgr_labels::{
+            EXIT_AS, ExitAsRequest, OBSERVE_CAUSE_DESTROYED, OBSERVE_CAUSE_EXITED,
+            OBSERVE_CAUSE_INTERRUPTED, OBSERVE_CAUSE_REQUESTED, OBSERVE_CAUSE_SELF,
+            OBSERVE_EVENT_END, ObserverEvent,
+        };
+        use syscall_abi::{EXIT_FAULT_BASE, EXIT_KILLED};
+        for (cause, code, reason) in [
+            (OBSERVE_CAUSE_EXITED, 0, 0),
+            (OBSERVE_CAUSE_EXITED, 0x0FFF, 0x0FFF),
+            (OBSERVE_CAUSE_EXITED, 0x1000, EXIT_KILLED),
+            (OBSERVE_CAUSE_EXITED, u32::MAX, EXIT_KILLED),
+            (OBSERVE_CAUSE_DESTROYED, 3, EXIT_KILLED),
+            (OBSERVE_CAUSE_INTERRUPTED, 2, EXIT_KILLED),
+        ]
+        {
+            let asked = ExitAsRequest { cause, code };
+            let words = asked.words();
+            let msg = IpcMessage::builder(EXIT_AS)
+                .word(0, words[0])
+                .word(1, words[1])
+                .build();
+            assert_eq!(ExitAsRequest::decode(&msg), Some(asked));
+            assert_eq!(asked.exit_reason(), reason, "{cause} {code}");
+            assert!(asked.exit_reason() < EXIT_FAULT_BASE || asked.exit_reason() == EXIT_KILLED);
+            assert_eq!(
+                asked.observed(),
+                ObserverEvent {
+                    event: OBSERVE_EVENT_END,
+                    cause,
+                    code,
+                    stated: true,
+                }
+            );
+            assert_eq!(
+                ObserverEvent::decode(asked.observed().payload()),
+                Some(asked.observed())
+            );
+        }
+        for words in [
+            &[u64::from(OBSERVE_CAUSE_REQUESTED), 0][..],
+            &[u64::from(OBSERVE_CAUSE_SELF), 0],
+            &[0, 0],
+            &[256 + u64::from(OBSERVE_CAUSE_EXITED), 0],
+            &[u64::from(OBSERVE_CAUSE_EXITED), 1 << 32],
+            &[u64::from(OBSERVE_CAUSE_EXITED)],
+            &[u64::from(OBSERVE_CAUSE_EXITED), 0, 0],
+        ]
+        {
+            let mut msg = IpcMessage::builder(EXIT_AS);
+            for (i, &word) in words.iter().enumerate()
+            {
+                msg = msg.word(i, word);
+            }
+            assert_eq!(ExitAsRequest::decode(&msg.build()), None, "{words:?}");
+        }
+    }
+
+    // Defect caught: INTERRUPT served on a handle without the right of its
+    // name, on a handle another layout, or not at all on a process handle;
+    // TAKE_EVENTS or EXIT_AS served on another process's handle, which would
+    // let a holder take another process's events or state its end.
+    #[test]
+    fn interrupt_is_served_with_its_right_and_the_own_requests_on_the_sender_alone()
+    {
+        use crate::badge::{Badge, Kind, Rights};
+        use crate::gate::{Refusal, gate_with};
+        use procmgr_labels::{
+            EXIT_AS, HANDLE_GATED_LABELS, HANDLE_TABLE, HandleOp, INTERRUPT, JOB_CONTROL_HANDLE,
+            JOB_CONTROL_RIGHTS, JOB_RIGHT_INTERRUPT, LAUNCHER_HANDLE, LAUNCHER_RIGHT_INTERRUPT,
+            LAUNCHER_RIGHTS, PROCESS_HANDLE, TAKE_EVENTS,
+        };
+        let badge = |kind: Kind, rights: Rights| Badge::new(kind, rights, 0x50).unwrap().raw();
+        let decide = |msg: &IpcMessage| {
+            gate_with(&HANDLE_TABLE, msg, |_| {})
+                .map(|admitted| admitted.op())
+                .map_err(|refused| refused.refusal())
+        };
+        for holder in [
+            badge(LAUNCHER_HANDLE, LAUNCHER_RIGHT_INTERRUPT),
+            badge(JOB_CONTROL_HANDLE, JOB_RIGHT_INTERRUPT),
+            badge(PROCESS_HANDLE, Rights::NONE),
+        ]
+        {
+            assert_eq!(
+                decide(&request(INTERRUPT, holder, 2, 0)),
+                Ok(HandleOp::Interrupt)
+            );
+            assert_eq!(
+                decide(&request(INTERRUPT, holder, 1, 0)),
+                Err(Refusal::WordCount)
+            );
+            assert_eq!(
+                decide(&request(INTERRUPT, holder, 3, 0)),
+                Err(Refusal::WordCount)
+            );
+            assert_eq!(
+                decide(&request(INTERRUPT, holder, 2, 1)),
+                Err(Refusal::CapCount)
+            );
+        }
+        for holder in [
+            badge(
+                LAUNCHER_HANDLE,
+                Rights::from_raw(LAUNCHER_RIGHTS.raw() & !LAUNCHER_RIGHT_INTERRUPT.raw()).unwrap(),
+            ),
+            badge(
+                JOB_CONTROL_HANDLE,
+                Rights::from_raw(JOB_CONTROL_RIGHTS.raw() & !JOB_RIGHT_INTERRUPT.raw()).unwrap(),
+            ),
+        ]
+        {
+            assert_eq!(
+                decide(&request(INTERRUPT, holder, 2, 0)),
+                Err(Refusal::MissingRight)
+            );
+        }
+        assert_eq!(
+            decide(&request(INTERRUPT, 0x50, 2, 0)),
+            Err(Refusal::WrongKind)
+        );
+        assert_eq!(
+            decide(&request(TAKE_EVENTS, 0x50, 0, 0)),
+            Ok(HandleOp::TakeEvents)
+        );
+        assert_eq!(decide(&request(EXIT_AS, 0x50, 2, 0)), Ok(HandleOp::ExitAs));
+        assert_eq!(
+            decide(&request(TAKE_EVENTS, 0x50, 1, 0)),
+            Err(Refusal::WordCount)
+        );
+        assert_eq!(
+            decide(&request(EXIT_AS, 0x50, 1, 0)),
+            Err(Refusal::WordCount)
+        );
+        for sender in [
+            badge(JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS),
+            badge(LAUNCHER_HANDLE, LAUNCHER_RIGHTS),
+            badge(PROCESS_HANDLE, Rights::NONE),
+        ]
+        {
+            assert_eq!(
+                decide(&request(TAKE_EVENTS, sender, 0, 0)),
+                Err(Refusal::WrongKind)
+            );
+            assert_eq!(
+                decide(&request(EXIT_AS, sender, 2, 0)),
+                Err(Refusal::WrongKind)
+            );
+        }
+        for label in [INTERRUPT, TAKE_EVENTS, EXIT_AS]
+        {
+            assert!(HANDLE_GATED_LABELS.contains(&label));
         }
     }
 

@@ -38,6 +38,13 @@
 //! ([`Tables::arm`]): a count of the armed deadlines keeps
 //! [`Tables::next_deadline`] free while none is armed, and
 //! [`Tables::retire_expired`] retires a session whose deadline has passed.
+//!
+//! The tables keep what vfsd last reported of `/data/owners`
+//! ([`Tables::owners_read`]): while no mount is there, a profile that uses
+//! owner storage takes no slot, and its start at boot or on a restart is held
+//! until one is again. A loss hangs up every session that holds owner storage
+//! ([`Session::owner_root`]); its end is bounded by a second deadline,
+//! [`Session::hangup_ms`], counted and expired with the rounds'.
 
 use crate::slots::Slots;
 
@@ -87,6 +94,25 @@ pub struct Session
     /// When the leader's rounds must have ended, in milliseconds of sessiond's
     /// monotonic clock; 0 while no deadline is armed.
     pub deadline_ms: u64,
+    /// The original of the session's vfsd endpoint, which sessiond made; 0
+    /// until the open has made it.
+    pub vfsd_endpoint: u64,
+    /// The `SEND|GRANT` parent of the SEND vfsd mints the session's
+    /// capabilities from: its revoke ends each of them. 0 until the open has
+    /// made it.
+    pub vfsd_parent: u64,
+    /// The session's id in vfsd (`vfsd_labels::SessionId`'s word); 0 until
+    /// `OPEN_SESSION` has replied it.
+    pub vfsd_session: u64,
+    /// The session's vfsd root, at `/`, a copy of which the leader's named
+    /// rounds give it; 0 until the open has made it.
+    pub vfsd_root: u64,
+    /// The root of the session's owner directory: the session holds owner
+    /// storage while it is not 0.
+    pub owner_root: u64,
+    /// When a session hung up by the loss of owner storage is ended, in
+    /// milliseconds of sessiond's monotonic clock; 0 while it is not hung up.
+    pub hangup_ms: u64,
 }
 
 /// A registered interface.
@@ -142,9 +168,9 @@ pub struct Restarts
     /// When the next restart is due, in milliseconds of sessiond's monotonic
     /// clock; 0 while none is.
     pub due_ms: u64,
-    /// Whether the profile's start, at boot or a restart, waits for every
-    /// profile it requires to have a started session
-    /// ([`Tables::wait_for_requirements`]).
+    /// Whether the profile's start, at boot or a restart, is held until every
+    /// profile it requires has a started session and the owner storage it
+    /// uses is present ([`Tables::hold_start`]).
     pub waiting: bool,
 }
 
@@ -177,6 +203,49 @@ pub struct Round
     pub ended: u64,
 }
 
+/// Whether a mount is at `/data/owners`, as vfsd reports it
+/// ([`Tables::owners_read`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnersMount
+{
+    /// A filesystem is mounted at `/data/owners`.
+    Mounted,
+    /// Nothing is: `/data/owners` is vfsd's empty synthetic directory.
+    Absent,
+}
+
+/// Whether a profile's sessions use owner storage, which
+/// [`Tables::may_start`] holds back while it is absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerStorage
+{
+    /// They keep their owner's storage under `/data/owners`.
+    Used,
+    /// They keep nothing there.
+    Unused,
+}
+
+/// Which deadline of a session [`Tables::retire_expired`] found passed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expired
+{
+    /// Its leader's rounds outlived [`Session::deadline_ms`].
+    Rounds,
+    /// Its hangup's grace ended at [`Session::hangup_ms`].
+    Hangup,
+}
+
+/// What a read of vfsd's owners state changed ([`Tables::owners_read`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwnersChange
+{
+    /// The mount at `/data/owners` was torn down since the last read: every
+    /// session that holds owner storage is hung up.
+    pub lost: bool,
+    /// A mount is at `/data/owners` again: the starts held for it are due.
+    pub returned: bool,
+}
+
 impl Round
 {
     /// Whether this is the leader's last round.
@@ -200,9 +269,13 @@ pub struct Tables
     limits: Limits,
     /// The live sessions of the console reserve's class.
     console_live: usize,
-    /// The live sessions whose rounds' deadline is armed.
+    /// The armed deadlines of live sessions: rounds' and hangups'.
     armed: usize,
     closing: bool,
+    /// Whether a mount was at `/data/owners` at vfsd's last report.
+    owners_present: bool,
+    /// The losses of `/data/owners` vfsd had counted at its last report.
+    owners_losses: u64,
 }
 
 impl Tables
@@ -220,6 +293,8 @@ impl Tables
             console_live: 0,
             armed: 0,
             closing: false,
+            owners_present: false,
+            owners_losses: 0,
         }
     }
 
@@ -365,9 +440,12 @@ impl Tables
         {
             self.console_live = self.console_live.saturating_sub(1);
         }
-        if session.deadline_ms != 0
+        for armed in [session.deadline_ms, session.hangup_ms]
         {
-            self.armed = self.armed.saturating_sub(1);
+            if armed != 0
+            {
+                self.armed = self.armed.saturating_sub(1);
+            }
         }
         Some(slot)
     }
@@ -444,8 +522,8 @@ impl Tables
         true
     }
 
-    /// The earliest armed deadline of a live session; `None`, without a walk,
-    /// while none is armed.
+    /// The earliest armed deadline of a live session, its rounds' or its
+    /// hangup's; `None`, without a walk, while none is armed.
     #[must_use]
     pub fn next_deadline(&self) -> Option<u64>
     {
@@ -455,24 +533,87 @@ impl Tables
         }
         self.sessions
             .iter()
-            .map(|(_, s)| s.deadline_ms)
+            .flat_map(|(_, s)| [s.deadline_ms, s.hangup_ms])
             .filter(|&deadline| deadline != 0)
             .min()
     }
 
-    /// Retire the first live session whose deadline is armed and at or before
-    /// `now_ms`, as [`Self::retire_session`] does; its slot, pinned for the
-    /// caller. `None`, without a walk, while no deadline is armed.
-    pub fn retire_expired(&mut self, now_ms: u64) -> Option<usize>
+    /// Retire the first live session one of whose deadlines is armed and at
+    /// or before `now_ms`, as [`Self::retire_session`] does: its slot, pinned
+    /// for the caller, and which deadline passed, its hangup's first. `None`,
+    /// without a walk, while no deadline is armed.
+    pub fn retire_expired(&mut self, now_ms: u64) -> Option<(usize, Expired)>
     {
         if self.armed == 0
         {
             return None;
         }
+        let passed = |deadline: u64| deadline != 0 && deadline <= now_ms;
         let key = self
             .sessions
-            .find(|s| s.deadline_ms != 0 && s.deadline_ms <= now_ms)?;
-        self.retire_session(key)
+            .find(|s| passed(s.deadline_ms) || passed(s.hangup_ms))?;
+        let why = if self.sessions.get(key).is_some_and(|s| passed(s.hangup_ms))
+        {
+            Expired::Hangup
+        }
+        else
+        {
+            Expired::Rounds
+        };
+        self.retire_session(key).map(|slot| (slot, why))
+    }
+
+    // ── Owner storage ────────────────────────────────────────────────────
+
+    /// Take vfsd's report of `/data/owners`: whether a mount is there
+    /// (`mount`), and the losses it has counted since it started. A loss is a count that
+    /// moved, which a coalesced notice may hide, or a mount gone; a return is
+    /// a mount there that was not, or one there again after a loss.
+    pub fn owners_read(&mut self, mount: OwnersMount, losses: u64) -> OwnersChange
+    {
+        let present = mount == OwnersMount::Mounted;
+        let moved = losses != self.owners_losses;
+        let change = OwnersChange {
+            lost: moved || (self.owners_present && !present),
+            returned: present && (moved || !self.owners_present),
+        };
+        self.owners_present = present;
+        self.owners_losses = losses;
+        change
+    }
+
+    /// Take a report of `/data/owners` that could not be read: owner
+    /// storage counts as absent, so no profile that uses it starts, until a
+    /// report is read; no session is hung up, since no loss was reported.
+    pub const fn owners_unknown(&mut self)
+    {
+        self.owners_present = false;
+    }
+
+    /// Whether a mount was at `/data/owners` at vfsd's last report.
+    #[must_use]
+    pub const fn owners_present(&self) -> bool
+    {
+        self.owners_present
+    }
+
+    /// Hang up the session `key` names: its end armed at `deadline_ms`
+    /// (nonzero), when it is live and not hung up already; `false` when it
+    /// is not armed.
+    pub fn hang_up(&mut self, key: u64, deadline_ms: u64) -> bool
+    {
+        let Some(session) = self.sessions.get_mut(key)
+        else
+        {
+            return false;
+        };
+        if deadline_ms == 0 || session.hangup_ms != 0
+        {
+            return false;
+        }
+        session.hangup_ms = deadline_ms;
+        self.armed = self.armed.saturating_add(1);
+        true
     }
 
     /// Whether a live session of the profile `profile` has started: a
@@ -541,11 +682,12 @@ impl Tables
     }
 
     /// Hold the start of the profile `profile`, at boot or a restart, which
-    /// a profile it requires with no started session keeps from starting,
-    /// until [`Self::take_ready`] finds each such profile started. A restart
-    /// it holds was spent when the session ended, so the wait spends none.
-    /// Nothing is held once the shutdown step has begun.
-    pub fn wait_for_requirements(&mut self, profile: usize)
+    /// a profile it requires with no started session, or the absence of
+    /// owner storage it uses, keeps from starting, until [`Self::take_ready`]
+    /// finds it ready. A restart it holds was spent when the session ended,
+    /// so the wait spends none. Nothing is held once the shutdown step has
+    /// begun.
+    pub fn hold_start(&mut self, profile: usize)
     {
         let closing = self.closing;
         if let Some(restarts) = self.restarts.get_mut(profile)
@@ -554,20 +696,34 @@ impl Tables
         }
     }
 
-    /// Take the first profile whose start waits
-    /// ([`Self::wait_for_requirements`]) and each of whose `requires`, the
-    /// profiles it requires, has a started session: its index, no longer
-    /// waiting. `None` when none is ready, and once the shutdown step has
+    /// Whether the profile `profile` may start now: each of its `requires`
+    /// has a started session, and owner storage is present when its
+    /// sessions use it (`storage`).
+    #[must_use]
+    pub fn may_start(&self, requires: &[usize], storage: OwnerStorage) -> bool
+    {
+        (storage == OwnerStorage::Unused || self.owners_present)
+            && requires.iter().all(|&req| self.has_started(req))
+    }
+
+    /// Take the first profile whose start is held ([`Self::hold_start`])
+    /// and which may start ([`Self::may_start`]), `profile_of` giving each
+    /// profile's `requires` and whether it uses owner storage: its index, no
+    /// longer held. `None` when none is ready, and once the shutdown step has
     /// begun.
-    pub fn take_ready<'a>(&mut self, requires: impl Fn(usize) -> &'a [usize]) -> Option<usize>
+    pub fn take_ready<'a>(
+        &mut self,
+        profile_of: impl Fn(usize) -> (&'a [usize], OwnerStorage),
+    ) -> Option<usize>
     {
         if self.closing
         {
             return None;
         }
         let profile = (0..self.restarts.len()).find(|&profile| {
+            let (requires, storage) = profile_of(profile);
             self.restarts.get(profile).is_some_and(|r| r.waiting)
-                && requires(profile).iter().all(|&req| self.has_started(req))
+                && self.may_start(requires, storage)
         })?;
         if let Some(restarts) = self.restarts.get_mut(profile)
         {
@@ -799,13 +955,18 @@ mod tests
     fn a_waiting_start_is_taken_once_what_it_requires_has_started()
     {
         let requirements: [&[usize]; 3] = [&[], &[0], &[0, 1]];
-        let of = |profile: usize| requirements.get(profile).copied().unwrap_or_default();
+        let of = |profile: usize| {
+            (
+                requirements.get(profile).copied().unwrap_or_default(),
+                OwnerStorage::Unused,
+            )
+        };
         let (mut t, _, _) = tables(8);
         t.restarts = vec![Restarts::new(1), Restarts::new(1), Restarts::default()];
         assert_eq!(t.take_ready(of), None, "nothing waits");
-        t.wait_for_requirements(1);
-        t.wait_for_requirements(2);
-        t.wait_for_requirements(9);
+        t.hold_start(1);
+        t.hold_start(2);
+        t.hold_start(9);
         assert_eq!(t.take_ready(of), None, "profile 0 has no session");
         let required = t.open_boot(0, 0).unwrap();
         assert_eq!(t.take_ready(of), None, "profile 0 has not started");
@@ -821,17 +982,17 @@ mod tests
         end(&mut t, dependent);
         assert!(t.charge_restart(1, 10, 5));
         assert_eq!(t.take_due_restart(15), Some(1));
-        t.wait_for_requirements(1);
+        t.hold_start(1);
         assert_eq!(t.take_ready(of), None, "profile 0 is down");
         assert_eq!(t.restarts[1].left, 0);
         let required = t.open_boot(0, 0).unwrap();
         t.sessions.get_mut(required).unwrap().started = true;
         assert_eq!(t.take_ready(of), Some(1));
-        t.wait_for_requirements(1);
+        t.hold_start(1);
         t.close();
         assert!(!t.restarts[1].waiting, "the shutdown drops a waiting start");
         assert_eq!(t.take_ready(of), None);
-        t.wait_for_requirements(2);
+        t.hold_start(2);
         assert!(!t.restarts[2].waiting, "nothing waits once closing");
     }
 
@@ -912,7 +1073,8 @@ mod tests
         assert!(t.arm(key, 100));
         assert!(!t.arm(key, 50), "armed twice");
         assert_eq!(t.retire_expired(99), None);
-        let slot = t.retire_expired(100).unwrap();
+        let (slot, why) = t.retire_expired(100).unwrap();
+        assert_eq!(why, Expired::Rounds);
         assert_eq!(t.next_deadline(), None);
         assert_eq!(t.retire_expired(u64::MAX), None);
         let entry = t.sessions.unpin(slot).unwrap();
@@ -926,5 +1088,124 @@ mod tests
         end(&mut t, key);
         assert_eq!(t.next_deadline(), None);
         assert_eq!(t.retire_expired(u64::MAX), None);
+    }
+
+    // Defect caught: a loss hidden by coalesced notice bits (the mount back
+    // before sessiond read the state) not hanging up the sessions whose owner
+    // roots died, or a first report of a mount read as no return, so a start
+    // held for it stays held.
+    #[test]
+    fn an_owners_report_reads_a_moved_count_as_a_loss()
+    {
+        let (mut t, _, _) = tables(4);
+        assert!(!t.owners_present());
+        let none = OwnersChange::default();
+        let back = OwnersChange {
+            lost: false,
+            returned: true,
+        };
+        let gone = OwnersChange {
+            lost: true,
+            returned: false,
+        };
+        assert_eq!(
+            t.owners_read(OwnersMount::Mounted, 0),
+            back,
+            "the first report of a mount"
+        );
+        assert!(t.owners_present());
+        assert_eq!(t.owners_read(OwnersMount::Mounted, 0), none);
+        assert_eq!(t.owners_read(OwnersMount::Absent, 1), gone);
+        assert!(!t.owners_present());
+        assert_eq!(t.owners_read(OwnersMount::Absent, 1), none);
+        assert_eq!(t.owners_read(OwnersMount::Mounted, 1), back);
+        assert_eq!(
+            t.owners_read(OwnersMount::Mounted, 2),
+            OwnersChange {
+                lost: true,
+                returned: true,
+            },
+            "a loss and a return between two reads"
+        );
+        assert_eq!(
+            t.owners_read(OwnersMount::Absent, 2),
+            gone,
+            "a mount gone uncounted yet"
+        );
+        // A report that could not be read holds starts and hangs up nothing;
+        // the next one read decides.
+        assert_eq!(t.owners_read(OwnersMount::Mounted, 2), back);
+        t.owners_unknown();
+        assert!(!t.owners_present());
+        assert_eq!(t.owners_read(OwnersMount::Mounted, 2), back);
+        // A restarted sessiond's first read of a count vfsd has moved hangs up
+        // nothing it holds, and is a loss all the same.
+        let (mut t, _, _) = tables(4);
+        assert_eq!(t.owners_read(OwnersMount::Absent, 3), gone);
+    }
+
+    // Defect caught: a start held for owner storage taken while it is absent,
+    // or kept held once it is back, or a profile without owner storage held
+    // by its absence.
+    #[test]
+    fn a_start_held_for_owner_storage_is_taken_on_its_return()
+    {
+        let of = |profile: usize| {
+            let storage = if profile == 0
+            {
+                OwnerStorage::Used
+            }
+            else
+            {
+                OwnerStorage::Unused
+            };
+            (&[][..], storage)
+        };
+        let (mut t, _, _) = tables(4);
+        t.restarts = vec![Restarts::new(1), Restarts::new(1)];
+        assert!(!t.may_start(&[], OwnerStorage::Used));
+        assert!(t.may_start(&[], OwnerStorage::Unused));
+        t.hold_start(0);
+        t.hold_start(1);
+        assert_eq!(t.take_ready(of), Some(1), "profile 1 uses no owner storage");
+        assert_eq!(t.take_ready(of), None, "owner storage is absent");
+        let _ = t.owners_read(OwnersMount::Mounted, 0);
+        assert_eq!(t.take_ready(of), Some(0));
+        assert_eq!(t.take_ready(of), None);
+        let _ = t.owners_read(OwnersMount::Absent, 1);
+        assert!(!t.may_start(&[], OwnerStorage::Used));
+    }
+
+    // Defect caught: a hung-up session never ended, ended by its rounds'
+    // deadline's reckoning, or its hangup still counted after it ended, so a
+    // later wait is bounded by a deadline no session holds.
+    #[test]
+    fn a_hung_up_session_ends_at_its_grace()
+    {
+        let (mut t, key) = with_rounds();
+        assert!(t.arm(key, 500));
+        assert!(t.hang_up(key, 100));
+        assert!(!t.hang_up(key, 50), "hung up twice");
+        assert!(!t.hang_up(key ^ 1, 50), "no session has the key");
+        assert_eq!(t.next_deadline(), Some(100));
+        assert_eq!(t.retire_expired(99), None);
+        let (slot, why) = t.retire_expired(100).unwrap();
+        assert_eq!(why, Expired::Hangup);
+        assert_eq!(t.next_deadline(), None, "both deadlines leave with it");
+        assert_eq!(t.retire_expired(u64::MAX), None);
+        let _ = t.sessions.unpin(slot);
+        // The rounds' end disarms their deadline and leaves the hangup's.
+        let (mut t, key) = with_rounds();
+        assert!(t.arm(key, 500));
+        assert!(t.hang_up(key, 900));
+        let round = t.take_round(crate::bootstrap_identity(key), 0, 4).unwrap();
+        assert!(round.done());
+        assert_eq!(t.next_deadline(), Some(900));
+        assert_eq!(t.retire_expired(899), None);
+        assert_eq!(
+            t.retire_expired(900).map(|(_, why)| why),
+            Some(Expired::Hangup)
+        );
+        assert_eq!(t.next_deadline(), None);
     }
 }

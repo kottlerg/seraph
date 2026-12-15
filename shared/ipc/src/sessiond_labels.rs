@@ -12,7 +12,8 @@
 //! sessiond serves three endpoints, each through the request gate
 //! ([`crate::gate`]) and a table of its own. Its service endpoint, the one its
 //! recipe provides, serves the interface labels, [`END_SESSIONS`] and
-//! [`RESUME_SESSIONS`] on client badges, by [`SERVICE_TABLE`]: svcmgr mints
+//! [`RESUME_SESSIONS`] on client badges, and [`HOLD_ROOTS`] in a services-layer
+//! image, by [`SERVICE_TABLE`]: svcmgr mints
 //! them on the recipe's `provides` entries,
 //! [`crate::published_names::SESSIOND_OPERATOR`] carrying
 //! [`OPERATOR_AUTHORITY`]. Its stop endpoint, the one its recipe's
@@ -294,6 +295,31 @@ pub const HOLD_NOTIFICATION_NAME: &str = "svctest.notification";
 /// give it an `EventQueue` of sessiond's.
 pub const HOLD_QUEUE_NAME: &str = "svctest.event-queue";
 
+/// Give svctest copies of a session's vfsd roots, in a services-layer image
+/// only: under [`HOLD_ARG`], `data[0]` the nonce of the interface and
+/// `data[1]` the key of one of its sessions, which has not ended. Replies
+/// [`SUCCESS`] with `caps[0]` a copy of the session's vfsd root
+/// ([`VFSD_ROOT_NAME`]) and, when sessiond holds one, `caps[1]` a copy of
+/// its owner root, each derived from sessiond's, so the revoke that ends
+/// the session's endpoint ends them; [`UNKNOWN_INTERFACE`]; [`NO_SESSION`]
+/// when the key names no live session of the interface. Without the argument
+/// every request is refused [`INVALID_ARGUMENT`], so svctest's phases can
+/// show a node capability of an ended session sessiond created dead.
+pub const HOLD_ROOTS: u64 = 9;
+
+/// The name under which every leader's named rounds give it its session's
+/// vfsd root: a root of vfsd's tree at `/`, minted on the session's endpoint
+/// (services/vfsd/docs/vfs-ipc-interface.md § Session minter), which dies
+/// with the session.
+pub const VFSD_ROOT_NAME: &str = "vfsd.root";
+
+/// The code sessiond posts to the leader of every session that holds owner
+/// storage through `procmgr_labels::INTERRUPT` when vfsd reports
+/// `/data/owners` torn down: the session is hung up, and its leader has its
+/// profile's `hangup_grace` before sessiond ends it. The ASCII of `hang`,
+/// below 2^32 as an interrupt code is.
+pub const HANGUP_CODE: u64 = 0x6861_6e67;
+
 /// The reply label of a handled request.
 pub const SUCCESS: u64 = 0;
 /// No registered interface holds the nonce: the interface registers again.
@@ -305,7 +331,7 @@ pub const MEMORY_CRITICAL: u64 = 3;
 pub const TABLE_FULL: u64 = 4;
 /// A request's words or caps are out of protocol.
 pub const INVALID_ARGUMENT: u64 = 5;
-/// memmgr or procmgr refused a step; `data[0]` carries its error.
+/// memmgr, procmgr or vfsd refused a step; `data[0]` carries its error.
 pub const CREATE_FAILED: u64 = 6;
 /// The key names no session of the interface that has not started.
 pub const NO_SESSION: u64 = 7;
@@ -320,6 +346,11 @@ pub const NOT_READY: u64 = 10;
 /// power-off or reset did not take effect, so an interface asks again after
 /// its retry wait.
 pub const SHUTTING_DOWN: u64 = 8;
+/// [`OPEN_SESSION`]: the profile uses owner storage and no mount is at
+/// `/data/owners` (vfsd's owners notice, docs/session-supervision.md
+/// § Session end); the interface asks again after its retry wait, and the
+/// open is admitted once vfsd reports the partition mounted again.
+pub const OWNERS_ABSENT: u64 = 11;
 
 /// The operations of sessiond's service endpoint, one for each label it
 /// serves.
@@ -338,6 +369,8 @@ pub enum ServiceOp
     EndSessions,
     /// [`RESUME_SESSIONS`].
     ResumeSessions,
+    /// [`HOLD_ROOTS`].
+    HoldRoots,
 }
 
 /// The operations of sessiond's stop endpoint.
@@ -383,7 +416,7 @@ const _: () = core::assert!(
 /// the sender was committed with none (docs/ipc-design.md § Receive-Failure
 /// Policy): the handler then refuses it with [`INVALID_ARGUMENT`] and ends the
 /// session, as it does a request whose caps are of the wrong type.
-const SERVICE_ROWS: [Row<ServiceOp>; 6] = [
+const SERVICE_ROWS: [Row<ServiceOp>; 7] = [
     client(
         ServiceOp::Register,
         REGISTER_INTERFACE,
@@ -428,19 +461,27 @@ const SERVICE_ROWS: [Row<ServiceOp>; 6] = [
         0,
         Count::exactly(0),
     ),
+    client(
+        ServiceOp::HoldRoots,
+        HOLD_ROOTS,
+        OPERATOR_AUTHORITY,
+        2,
+        Count::exactly(0),
+    ),
 ];
 
 /// The table sessiond's service endpoint checks every request against.
 pub const SERVICE_TABLE: Table<ServiceOp, BadgeLayout> = Table::new(&SERVICE_ROWS);
 
 /// Every label the service endpoint serves.
-pub const SERVICE_LABELS: [u64; 6] = [
+pub const SERVICE_LABELS: [u64; 7] = [
     REGISTER_INTERFACE,
     OPEN_SESSION,
     SESSION_STDIO,
     START_SESSION,
     END_SESSIONS,
     RESUME_SESSIONS,
+    HOLD_ROOTS,
 ];
 
 /// The stop endpoint's gate rows: the stop protocol's, as every stop source
@@ -529,6 +570,7 @@ mod tests
             (START_SESSION, OPERATOR_AUTHORITY, 2, 0),
             (END_SESSIONS, SHUTDOWN_AUTHORITY, 0, 0),
             (RESUME_SESSIONS, SHUTDOWN_AUTHORITY, 0, 0),
+            (HOLD_ROOTS, OPERATOR_AUTHORITY, 2, 0),
         ];
         for (label, right, words, caps) in shapes
         {

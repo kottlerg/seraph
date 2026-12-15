@@ -46,13 +46,10 @@ pub mod drivers;
 
 use alloc::vec::Vec;
 
+pub use ipc::vfsd_labels::MAX_SESSIONS;
 use ipc::vfsd_labels::{
     MAX_ANCHORS, MAX_OWNER_WATCHES, MAX_ROOT_PATH, Minter, OwnersState, RootPath, SessionId,
 };
-
-/// The most sessions vfsd holds, across every minter (docs/limits.md § vfsd
-/// and namespace).
-pub const MAX_SESSIONS: usize = 1024;
 
 /// The receive sides one wait set holds, and one receive thread serves.
 pub const SESSIONS_PER_SET: usize = 64;

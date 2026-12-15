@@ -443,7 +443,10 @@ The supported failure-handling primitives are:
   `OWNERS_LOST` on each owners watch's Notification, and
   `OWNERS_RETURNED` when a mount is installed there again
   ([`services/vfsd/docs/vfs-ipc-interface.md`](../services/vfsd/docs/vfs-ipc-interface.md)
-  § Session minter).
+  § Session minter). sessiond holds such a watch: on a loss it hangs
+  up every session that holds owner storage, and it opens no session
+  that uses owner storage until the return
+  ([session-supervision.md](session-supervision.md) § Session end).
 - **Stale handles.** A call on a cap that died with its mount fails;
   std reports it as `ErrorKind::StaleNetworkFileHandle`
   ([`runtime/ruststd/README.md`](../runtime/ruststd/README.md)

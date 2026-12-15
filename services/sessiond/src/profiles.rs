@@ -26,6 +26,7 @@ use sessiond_config::profile::{self, Leader, Profile, Restart, Start};
 use sessiond_config::{grants, policy, set};
 
 use sessiond_config::{GRANTS_DIR, GRANTS_SUFFIX, POLICY_PATH, PROFILE_SUFFIX, PROFILES_DIR};
+use sessiond_table::OwnerStorage;
 
 /// What sessiond keeps of a profile it took.
 pub struct Record
@@ -45,6 +46,13 @@ pub struct Record
     /// The shutdown step's wait for its sessions, clamped
     /// (`policy::shutdown_grace_ms`).
     pub grace_ms: u64,
+    /// How long a session of it hung up by the loss of owner storage has
+    /// before it is ended: its `hangup_grace`, in milliseconds.
+    pub hangup_ms: u64,
+    /// Whether its sessions use owner storage, so none starts while no mount
+    /// is at `/data/owners`. Every profile's do: no profile keeps its
+    /// owner's storage anywhere else.
+    pub owner_storage: OwnerStorage,
     /// Its sessions run from private images of their programs.
     pub private_image: bool,
     /// Its sessions' processes may declare themselves undebuggable or
@@ -263,6 +271,8 @@ fn record(profile: &Profile<'_>, policy: &policy::Policy<'_>) -> Record
         budget: launch::budget(profile.memory_max, profile.services_share),
         restart: profile.restart,
         grace_ms: policy::shutdown_grace_ms(profile, policy),
+        hangup_ms: profile.hangup_grace_ms,
+        owner_storage: OwnerStorage::Used,
         private_image: profile.private_image,
         debug_opt_out: profile.debug_opt_out,
         rank: policy.rank(profile.name),

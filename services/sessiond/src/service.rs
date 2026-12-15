@@ -23,7 +23,7 @@ use ipc::procmgr_process_state::EXITED;
 use ipc::{IpcMessage, procmgr_labels, sessiond_labels as sl};
 use sessiond_config::launch::{Budget, LeaderCreate};
 use sessiond_config::profile::Start;
-use sessiond_table::{Interface, Refused, Storage, Tables};
+use sessiond_table::{Interface, OwnerStorage, Refused, Session, Storage, Tables};
 use syscall::DeathEvent;
 use syscall_abi::SyscallError;
 
@@ -44,6 +44,16 @@ enum Unopened
     Profile,
     /// A profile it requires has no started session (`NOT_READY`).
     NotReady,
+}
+
+/// What a session's start waits for, when it cannot start now.
+#[derive(Clone, Copy)]
+enum Waits
+{
+    /// A profile it requires has no started session.
+    Requirement,
+    /// It uses owner storage, and no mount is at `/data/owners`.
+    OwnerStorage,
 }
 
 /// The budget nodes of a session, made under sessiond's own node.
@@ -315,9 +325,11 @@ impl Sessiond
                 let id = tables.interfaces.get(interface).and_then(|i| i.id);
                 let profile = self.openable(id, name).ok_or(Unopened::Profile)?;
                 let rank = self.loaded.records.get(profile).map_or(0, |r| r.rank);
-                if !self.requirements_started(&tables, profile)
+                match self.waits(&tables, profile)
                 {
-                    return Err(Unopened::NotReady);
+                    Some(Waits::Requirement) => return Err(Unopened::NotReady),
+                    Some(Waits::OwnerStorage) => return Err(label(sl::OWNERS_ABSENT)),
+                    None => (),
                 }
                 match tables.open(interface, profile, rank)
                 {
@@ -340,14 +352,28 @@ impl Sessiond
         Err(label(sl::TABLE_FULL))
     }
 
-    /// Whether every profile the profile `profile` requires has a started
-    /// session.
-    fn requirements_started(&self, tables: &Tables, profile: usize) -> bool
+    /// What a session of the profile `profile` waits for before it starts:
+    /// `None` when each profile it requires has a started session and the
+    /// owner storage it uses is present.
+    fn waits(&self, tables: &Tables, profile: usize) -> Option<Waits>
     {
-        self.loaded
-            .records
-            .get(profile)
-            .is_some_and(|r| r.requires.iter().all(|&req| tables.has_started(req)))
+        let Some(record) = self.loaded.records.get(profile)
+        else
+        {
+            return Some(Waits::Requirement);
+        };
+        if !tables.may_start(&record.requires, OwnerStorage::Unused)
+        {
+            Some(Waits::Requirement)
+        }
+        else if !tables.may_start(&[], record.owner_storage)
+        {
+            Some(Waits::OwnerStorage)
+        }
+        else
+        {
+            None
+        }
     }
 
     /// Grow the session table to `wanted` slots: the room made outside the
@@ -364,8 +390,9 @@ impl Sessiond
     /// Take a session slot of the profile `profile`, which starts at boot,
     /// with no interface, growing the session table when it has no slot free:
     /// the key and the slot, pinned for the caller, or why none was taken. A
-    /// profile one of whose requirements has no started session takes none
-    /// and waits for it ([`Tables::wait_for_requirements`]).
+    /// profile one of whose requirements has no started session, or whose
+    /// owner storage is absent, takes none and waits for it
+    /// ([`Tables::hold_start`]).
     fn take_boot_slot(&self, profile: usize) -> Result<(u64, usize), &'static str>
     {
         let rank = self.loaded.records.get(profile).map_or(0, |r| r.rank);
@@ -373,10 +400,19 @@ impl Sessiond
         {
             let wanted = {
                 let mut tables = self.tables();
-                if !self.requirements_started(&tables, profile)
+                match self.waits(&tables, profile)
                 {
-                    tables.wait_for_requirements(profile);
-                    return Err("it waits for a profile it requires to start");
+                    Some(Waits::Requirement) =>
+                    {
+                        tables.hold_start(profile);
+                        return Err("it waits for a profile it requires to start");
+                    }
+                    Some(Waits::OwnerStorage) =>
+                    {
+                        tables.hold_start(profile);
+                        return Err("it waits for /data/owners to be mounted");
+                    }
+                    None => (),
                 }
                 match tables.open_boot(profile, rank)
                 {
@@ -469,8 +505,10 @@ impl Sessiond
 
     /// Wait until a boot profile's start is due, and take it: the index of
     /// its profile. A start that waits for a profile it requires is due once
-    /// each has a started session, which [`Self::settle`] notifies; a restart
-    /// once its backoff has passed.
+    /// each has a started session, which [`Self::settle`] notifies, and one
+    /// that waits for owner storage once vfsd reports `/data/owners` mounted
+    /// again, which [`Self::owners_woke`] notifies; a restart once its
+    /// backoff has passed.
     fn next_start(&self) -> usize
     {
         loop
@@ -482,7 +520,9 @@ impl Sessiond
                 self.loaded
                     .records
                     .get(profile)
-                    .map_or(&[][..], |r| r.requires.as_slice())
+                    .map_or((&[][..], OwnerStorage::Unused), |r| {
+                        (r.requires.as_slice(), r.owner_storage)
+                    })
             });
             if let Some(profile) = ready.or_else(|| tables.take_due_restart(now))
             {
@@ -545,8 +585,10 @@ impl Sessiond
 
     /// Make the budget nodes and the leader of the session `key` names, of
     /// the profile `profile`, in `slot`, busy and pinned for the caller,
-    /// with the death relay `relay` (0 for none), and the session's SEND on
-    /// the bootstrap endpoint; configure the leader's tree (a job root, and
+    /// with the death relay `relay` (0 for none), the session's vfsd
+    /// endpoint and root, its record charged to the services node
+    /// (`vfsd::Vfsd::open`), and the session's SEND on the bootstrap
+    /// endpoint; configure the leader's tree (a job root, and
     /// the no-opt-out mark when the profile denies the opt-out), fill its
     /// entry with what was made and the job-root capability, install a copy
     /// of the SEND as the leader's creator endpoint serving `rounds`, and
@@ -591,6 +633,7 @@ impl Sessiond
                 return Err(Some(code));
             }
         };
+        let vfsd = self.open_vfsd(key, slot, &nodes, handle, thread)?;
         // Its badge names the session; 0 when it cannot be made, which
         // fails the install below.
         let bootstrap = crate::rounds::leader_badge(key)
@@ -610,7 +653,7 @@ impl Sessiond
         };
         let marked = calls::mark_job_root(self.session_creator, handle, opt_out);
         let jobs = *marked.as_ref().unwrap_or(&0);
-        let made = sessiond_table::Session {
+        let made = Session {
             node: nodes.session,
             services_node: nodes.services,
             jobs_node: nodes.jobs,
@@ -618,12 +661,16 @@ impl Sessiond
             thread,
             bootstrap,
             jobs,
-            ..sessiond_table::Session::default()
+            vfsd_endpoint: vfsd.endpoint,
+            vfsd_parent: vfsd.parent,
+            vfsd_session: vfsd.session,
+            vfsd_root: vfsd.root,
+            ..Session::default()
         };
         if !self.fill(key, &made)
         {
             calls::destroy_process(handle);
-            crate::finish(&made);
+            self.finish(&made);
             self.release_session(slot);
             return Err(None);
         }
@@ -658,6 +705,34 @@ impl Sessiond
     /// jobs node, with the options `options` and the relay `relay` (0 for
     /// none): the nodes, the leader's handle and its main-thread cap, or the
     /// code `CREATE_FAILED` carries, nothing left made and the relay deleted.
+    /// Open the session `key`'s vfsd endpoint on its services node. When it
+    /// fails, the leader made (`nodes`, `handle`, `thread`) is destroyed,
+    /// the session ended and its slot `slot` released: the code to reply.
+    fn open_vfsd(
+        &self,
+        key: u64,
+        slot: usize,
+        nodes: &Nodes,
+        handle: u64,
+        thread: u64,
+    ) -> Result<crate::vfsd::Opened, Option<u64>>
+    {
+        self.vfsd.open(nodes.services).map_err(|code| {
+            calls::destroy_process(handle);
+            self.finish(&Session {
+                node: nodes.session,
+                services_node: nodes.services,
+                jobs_node: nodes.jobs,
+                handle,
+                thread,
+                ..Session::default()
+            });
+            self.end_session(key, "its vfsd endpoint was not opened");
+            self.release_session(slot);
+            Some(code)
+        })
+    }
+
     fn make_leader(
         &self,
         record: &crate::profiles::Record,
@@ -684,7 +759,7 @@ impl Sessiond
 
     /// Fill the entry of the session `key` names with what `made` holds;
     /// `false` when the session was retired meanwhile.
-    fn fill(&self, key: u64, made: &sessiond_table::Session) -> bool
+    fn fill(&self, key: u64, made: &Session) -> bool
     {
         self.tables()
             .sessions
@@ -697,6 +772,11 @@ impl Sessiond
                 session.thread = made.thread;
                 session.bootstrap = made.bootstrap;
                 session.jobs = made.jobs;
+                session.vfsd_endpoint = made.vfsd_endpoint;
+                session.vfsd_parent = made.vfsd_parent;
+                session.vfsd_session = made.vfsd_session;
+                session.vfsd_root = made.vfsd_root;
+                session.owner_root = made.owner_root;
             })
             .is_some()
     }
@@ -969,6 +1049,134 @@ impl Sessiond
         self.tables().reopen();
         std::os::seraph::log!(notice: "sessions open again: the machine did not go down");
         IpcMessage::new(sl::SUCCESS)
+    }
+
+    // ── Owner storage ────────────────────────────────────────────────────
+
+    /// vfsd set an owners notice: read its state of `/data/owners`, which
+    /// decides what changed, whatever bits the notice carried. A loss hangs
+    /// up every session that holds owner storage; a return notifies
+    /// [`Self::changed`], so the starts held for it are taken. A state that
+    /// cannot be read holds every start that uses owner storage, and hangs up
+    /// nothing, until a later notice's is.
+    pub(crate) fn owners_woke(&self)
+    {
+        if !self.vfsd.take_notice()
+        {
+            return;
+        }
+        let Some(state) = self.vfsd.owners_state()
+        else
+        {
+            self.tables().owners_unknown();
+            std::os::seraph::log!(warn: "/data/owners counts as absent: its state was not read");
+            return;
+        };
+        let change = self
+            .tables()
+            .owners_read(crate::vfsd::mount_of(&state), state.losses);
+        if change.lost
+        {
+            let hung = self.hang_up_owner_sessions();
+            std::os::seraph::log!(
+                notice: "/data/owners was lost ({} losses): {hung} sessions hung up",
+                state.losses
+            );
+        }
+        if change.returned
+        {
+            std::os::seraph::log!(notice: "/data/owners is mounted again");
+            self.changed.notify_all();
+        }
+    }
+
+    /// Hang up every session that holds owner storage and is not hung up
+    /// already: post `HANGUP_CODE` to each started leader through
+    /// `INTERRUPT`, which destroys a leader that takes no upcall, and arm
+    /// its end at its profile's `hangup_grace` from now; how many were hung
+    /// up.
+    fn hang_up_owner_sessions(&self) -> u64
+    {
+        let mut hung: u64 = 0;
+        let mut from = 0;
+        loop
+        {
+            let next = self
+                .tables()
+                .sessions
+                .pin_next(from, |s| s.owner_root != 0 && s.hangup_ms == 0);
+            let Some((slot, key)) = next
+            else
+            {
+                break;
+            };
+            let session = self.tables().sessions.at(slot).copied().unwrap_or_default();
+            if session.started && session.handle != 0
+            {
+                let _ = calls::interrupt(session.handle, sl::HANGUP_CODE);
+            }
+            let grace = self
+                .loaded
+                .records
+                .get(session.profile)
+                .map_or(0, |r| r.hangup_ms);
+            // A deadline of 0 reads as no hangup, so the earliest is 1.
+            let deadline = crate::rounds::now_ms(self.epoch)
+                .saturating_add(grace)
+                .max(1);
+            if self.tables().hang_up(key, deadline)
+            {
+                hung = hung.saturating_add(1);
+            }
+            self.release_session(slot);
+            from = slot.saturating_add(1);
+        }
+        hung
+    }
+
+    /// `HOLD_ROOTS`: copies of the vfsd roots of the session `key` names,
+    /// of the interface registered under `nonce`, derived from sessiond's
+    /// under a pin on its slot; refused `INVALID_ARGUMENT` without the
+    /// services layer's test hooks.
+    #[inline(never)]
+    pub(crate) fn hold_roots(&self, nonce: u64, key: u64) -> IpcMessage
+    {
+        if !self.hold
+        {
+            return IpcMessage::new(sl::INVALID_ARGUMENT);
+        }
+        let mut tables = self.tables();
+        let Some(interface) = tables.interface_of(nonce)
+        else
+        {
+            return IpcMessage::new(sl::UNKNOWN_INTERFACE);
+        };
+        let theirs = tables
+            .sessions
+            .get(key)
+            .is_some_and(|s| s.interface == interface && s.vfsd_root != 0);
+        let pinned = theirs
+            .then(|| tables.sessions.pin(key))
+            .flatten()
+            .and_then(|slot| tables.sessions.at(slot).copied().map(|s| (slot, s)));
+        drop(tables);
+        let Some((slot, session)) = pinned
+        else
+        {
+            return IpcMessage::new(sl::NO_SESSION);
+        };
+        let mut builder = IpcMessage::builder(sl::SUCCESS);
+        for root in [session.vfsd_root, session.owner_root]
+        {
+            if let Some(copy) = (root != 0)
+                .then(|| syscall::cap_derive(root, syscall::RIGHTS_ALL).ok())
+                .flatten()
+            {
+                builder = builder.cap(copy);
+            }
+        }
+        self.release_session(slot);
+        builder.build()
     }
 
     // ── Deaths ───────────────────────────────────────────────────────────

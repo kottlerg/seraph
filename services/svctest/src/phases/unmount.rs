@@ -18,6 +18,13 @@
 //! partition's files the image puts on the root filesystem as a decoy
 //! (docs/storage.md § GPT Role-GUID Discovery).
 //!
+//! vfsd's owners notices reach sessiond: once the forced unmount, and the
+//! teardown after the restart budget is spent, have removed the mount at
+//! `/data/owners`, sessiond refuses an open of a profile that uses owner
+//! storage `OWNERS_ABSENT`, and once the partition is mounted there again it
+//! opens one, whose session runs
+//! (services/sessiond/docs/ipc-interface.md § `OPEN_SESSION`).
+//!
 //! The phases run in order and leave `/data/owners` mounted again, with
 //! svctest's cwd set to it, as the phases before them found it.
 
@@ -327,8 +334,10 @@ fn unmount_refusals_phase(caps: &Caps)
 }
 
 /// With files open on [`OWNERS`], an unforced `UNMOUNT` replies `BUSY`
-/// with the open count and keeps the mount; a forced one succeeds, and every
-/// cap the unmount killed then fails in std with `StaleNetworkFileHandle`:
+/// with the open count and keeps the mount; a forced one succeeds, after
+/// which sessiond refuses an open of a profile that uses owner storage, and
+/// every cap the unmount killed then fails in std with
+/// `StaleNetworkFileHandle`:
 /// an open `File` on the inline and the memory-cap read paths, a `ReadDir`
 /// made before, and a relative path through the cwd svctest set to
 /// [`OWNERS`].
@@ -362,6 +371,7 @@ fn unmount_busy_then_forced_phase(caps: &Caps)
     );
 
     force_unmount_data(caps);
+    super::sessiond::assert_owners_absent(caps, "vfsd_unmount_busy_then_forced");
     small.seek(SeekFrom::Start(0)).expect("seek the data file");
     let mut inline = [0u8; 8];
     assert_stale(
@@ -505,12 +515,14 @@ fn unmount_falls_through_phase(caps: &Caps)
     );
 }
 
-/// The data partition mounts at [`OWNERS`] again: its files read as before
-/// the unmount, none of [`DECOY_SPELLINGS`] resolves, and svctest's cwd is
-/// set to it again.
+/// The data partition mounts at [`OWNERS`] again: sessiond opens sessions
+/// of a profile that uses owner storage again, its files read as before the
+/// unmount, none of [`DECOY_SPELLINGS`] resolves, and svctest's cwd is set to
+/// it again.
 fn unmount_remount_phase(caps: &Caps)
 {
     mount_data(caps, OWNERS);
+    super::sessiond::assert_owners_returned(caps, "vfsd_unmount_remount");
     let text = std::fs::read(DATA_FILE).expect("read the data file after the remount");
     assert!(!text.is_empty(), "{DATA_FILE} is empty after the remount");
     assert_decoy_unreachable("with the data partition mounted again");
@@ -598,10 +610,11 @@ fn unmount_stale_mapping_phase(caps: &Caps)
 /// `StaleNetworkFileHandle`. The next death, within the budget's window,
 /// finds the budget spent: vfsd tears the mount down without the driver,
 /// [`OWNERS`] is its empty synthetic directory again, [`DATA_DIR`] is not
-/// found and none of [`DECOY_SPELLINGS`] resolves, and a `MOUNT` at
-/// [`OWNERS`], which vfsd refuses until the teardown ends, then succeeds on
-/// the same disk, which vfsd still holds. svctest's cwd is set to [`OWNERS`]
-/// again.
+/// found and none of [`DECOY_SPELLINGS`] resolves, sessiond refuses an open
+/// of a profile that uses owner storage, and a `MOUNT` at [`OWNERS`], which
+/// vfsd refuses until the teardown ends, then succeeds on the same disk,
+/// which vfsd still holds, after which sessiond opens one again. svctest's
+/// cwd is set to [`OWNERS`] again.
 fn driver_death_phase(caps: &Caps)
 {
     let authority = caps.debug_authority;
@@ -650,7 +663,9 @@ fn driver_death_phase(caps: &Caps)
     );
     let fell_through = await_teardown(authority, &seen, first_kill);
     assert_decoy_unreachable("once vfsd tore the mount down");
+    super::sessiond::assert_owners_absent(caps, "vfsd_driver_death");
     remount_data_after_teardown(caps);
+    super::sessiond::assert_owners_returned(caps, "vfsd_driver_death");
     let mut bytes = [0u8; 8];
     assert_stale(
         open.read(&mut bytes),

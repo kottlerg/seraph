@@ -108,8 +108,8 @@ for the session, wherever it went
 pattern; [session-supervision.md](session-supervision.md) § Per-session
 endpoints). Implementation status: vfsd serves sessions on such endpoints
 ([vfs-ipc-interface.md](../services/vfsd/docs/vfs-ipc-interface.md)
-§ Session minter), and sessiond's creation of them at a session's start
-is [#2138](https://github.com/kottlerg/seraph/issues/2138). fatfs serves
+§ Session minter), and sessiond creates one at each session's start
+([services/sessiond/README.md](../services/sessiond/README.md)). fatfs serves
 each session on an endpoint vfsd makes for that session and driver, and
 mints the session's capabilities on it
 ([namespace-composition.md](../services/vfsd/docs/namespace-composition.md)

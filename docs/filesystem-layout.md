@@ -40,7 +40,7 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | The machine store and the machine set (§ The machine's tree) | #2147 |
 | `/programs` removed (§ Today, § Session view) | #2151 |
 | Owners given to sessions: image profiles' owners derived, the owner registry read and written by sessiond (§ Owners) | #2136 |
-| An owner's directory created on its first session; the loss of owners' storage (§ Owners) | #2138 |
+| An owner's directory created on its first session (§ Owners) | #2138 |
 | Spaces (§ Owners) | #2156 |
 | The session view: `/apps`, `/commands`, `/files`, `/settings`, `/spaces`, the operator option (§ Session view) | #2141 |
 | `/scratch`, `/temp`, `/runtime`, the recovery console (§ Owners, § Session view) | #2142 |

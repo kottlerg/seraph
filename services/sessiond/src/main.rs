@@ -27,7 +27,12 @@
 //! It holds vfsd's and logd's session minters, seeded as `vfsd.sessions` and
 //! `logd.sessions`, and the session creator its recipe's `session_creator`
 //! key has svcmgr deliver (`procmgr_labels::SESSION_CREATOR`), on which it
-//! creates every leader, and does not start without them.
+//! creates every leader, and does not start without them. On vfsd's minter
+//! (`vfsd`) it makes each session's vfsd endpoint and root, which the
+//! leader receives by name, and revokes them at the session's end; it
+//! watches `/data/owners`, hangs up every session that holds owner storage
+//! when vfsd reports the mount there torn down, and starts no profile that
+//! uses owner storage until vfsd reports it mounted again.
 //!
 //! sessiond is a stop source of the program class: on its stop endpoint, the
 //! one its recipe's `stop_endpoint` key has svcmgr create, it lists every
@@ -51,10 +56,13 @@
 //!
 //! [`SERVICE_THREADS`] service threads wait on one wait set over the service
 //! endpoint, the bootstrap endpoint, the death queues procmgr posts each
-//! leader's stops and end to, and each interface's end queue, each wait bounded by the
-//! earliest armed round deadline, after which the thread ends the sessions
+//! leader's stops and end to, vfsd's owners Notification, and each
+//! interface's end queue, each wait bounded by the earliest armed deadline, a
+//! leader's rounds' or a hangup's, after which the thread ends the sessions
 //! whose deadline passed; the main thread is the stop thread, the stop
-//! endpoint's one receiver. A thread that arms a deadline waits next with it
+//! endpoint's one receiver. The end thread tells vfsd of each session's end
+//! (`vfsd::Vfsd::serve_ends`), so no other thread waits on vfsd at a
+//! session's end. A thread that arms a deadline waits next with it
 //! in view, so a deadline is acted on by its time, or once that thread's
 //! request in hand is done. Each thread calls on its own IPC buffer
 //! ([`calls::call`]) and sends each reply before it waits again. The boot
@@ -87,6 +95,7 @@ mod profiles;
 mod rounds;
 mod service;
 mod stop;
+mod vfsd;
 
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -136,9 +145,11 @@ const WAKE_ENDPOINT: u64 = 0;
 const WAKE_DEATH: u64 = 1;
 /// Wait-set badge of the bootstrap endpoint.
 const WAKE_BOOTSTRAP: u64 = 2;
+/// Wait-set badge of the Notification vfsd sets the owners notices on.
+const WAKE_OWNERS: u64 = 3;
 /// Wait-set badge of the end queue of the interface in slot 0; slot `n`
 /// takes `WAKE_INTERFACE + n`.
-const WAKE_INTERFACE: u64 = 3;
+const WAKE_INTERFACE: u64 = 4;
 
 /// Bytes of stack the stop thread touches at start, below its loop's frame,
 /// so its list and stop paths fault no new stack page while memory is
@@ -170,6 +181,9 @@ struct Sessiond
     bootstrap: u64,
     /// The capabilities every leader's named rounds give it.
     named: rounds::Named,
+    /// sessiond's side of vfsd's session minter: each session's vfsd
+    /// endpoint, the end queue the end thread drains, and the owners watch.
+    vfsd: vfsd::Vfsd,
     /// The origin of sessiond's millisecond clock, on which the round
     /// deadlines are kept.
     epoch: Instant,
@@ -255,8 +269,13 @@ fn main() -> !
         Some(rounds::Named::none())
     };
     let loaded = profiles::load();
-    let Some(mut sessiond) =
-        named.and_then(|named| Sessiond::start((service, stop, session_creator), loaded, named))
+    let Some(vfsd) = vfsd::Vfsd::start(vfsd_sessions)
+    else
+    {
+        syscall::thread_exit();
+    };
+    let Some(mut sessiond) = named
+        .and_then(|named| Sessiond::start((service, stop, session_creator), loaded, named, vfsd))
     else
     {
         syscall::thread_exit();
@@ -276,6 +295,13 @@ fn main() -> !
         std::os::seraph::log!(error: "no service thread started");
         syscall::thread_exit();
     }
+    // Without the end thread no session's end reaches vfsd, which then holds
+    // every ended session until sessiond's next instance resets them.
+    if let Err(e) = std::thread::Builder::new().spawn(move || sessiond.vfsd.serve_ends())
+    {
+        std::os::seraph::log!(error: "end thread not started: {e}");
+        syscall::thread_exit();
+    }
     // The boot sessions' leaders take their rounds from the service threads.
     if let Err(e) = std::thread::Builder::new().spawn(move || sessiond.run_boot())
     {
@@ -291,15 +317,17 @@ fn main() -> !
 impl Sessiond
 {
     /// Make the bootstrap endpoint, the death set, with the service and
-    /// bootstrap endpoints in its wait set, and the tables, with the restarts
-    /// of the profiles in `loaded`, the leaders' rounds serving `named`, for
-    /// the service endpoint's RECV `service`, the stop endpoint's `stop` and
-    /// the session creator `session_creator`; `None`, logged, when one of
-    /// them cannot be made.
+    /// bootstrap endpoints and `vfsd`'s owners Notification in its wait set,
+    /// and the tables, with the restarts of the profiles in `loaded` and
+    /// vfsd's state of `/data/owners`, the leaders' rounds serving `named`,
+    /// for the service endpoint's RECV `service`, the stop endpoint's `stop`
+    /// and the session creator `session_creator`; `None`, logged, when one
+    /// of them cannot be made or the state cannot be read.
     fn start(
         (service, stop, session_creator): (u64, u64, u64),
         loaded: profiles::Loaded,
         named: rounds::Named,
+        vfsd: vfsd::Vfsd,
     ) -> Option<Self>
     {
         let Some(bootstrap) = std::os::seraph::create_endpoint()
@@ -308,8 +336,9 @@ impl Sessiond
             std::os::seraph::log!(error: "bootstrap endpoint not made");
             return None;
         };
-        // The interfaces' end queues and the bootstrap endpoint.
-        let members = u32::try_from(INTERFACE_MAX.saturating_add(1)).ok()?;
+        // The interfaces' end queues, the bootstrap endpoint and the owners
+        // Notification.
+        let members = u32::try_from(INTERFACE_MAX.saturating_add(2)).ok()?;
         let Some(deaths) = DeathSet::new(
             service,
             WAKE_ENDPOINT,
@@ -328,6 +357,19 @@ impl Sessiond
             std::os::seraph::log!(error: "bootstrap endpoint not added to the wait set");
             return None;
         }
+        // The watch is made before the state is read, so a change after the
+        // read sets a notice.
+        if deaths.add_member(vfsd.owners(), WAKE_OWNERS).is_err()
+        {
+            std::os::seraph::log!(error: "owners notification not added to the wait set");
+            return None;
+        }
+        let Some(owners) = vfsd.owners_state()
+        else
+        {
+            std::os::seraph::log!(error: "vfsd's state of /data/owners not read");
+            return None;
+        };
         // The keys' generations start at a draw of this instance's own, so a
         // stop source's key an earlier instance handed out names none of
         // this one's candidates but by chance (`Slots::seeded`).
@@ -365,12 +407,18 @@ impl Sessiond
                 .map_or_else(Restarts::default, |r| Restarts::new(r.limit))
         }));
         tables.restarts = restarts;
+        let _ = tables.owners_read(vfsd::mount_of(&owners), owners.losses);
+        if !owners.present
+        {
+            std::os::seraph::log!(warn: "/data/owners is not mounted: no profile that uses owner storage starts");
+        }
         Some(Self {
             service,
             stop,
             session_creator,
             bootstrap,
             named,
+            vfsd,
             epoch: Instant::now(),
             loaded,
             tables: Mutex::new(tables),
@@ -425,7 +473,9 @@ impl Sessiond
                     // page.
                     if let Ok(msg) = unsafe { ipc::ipc_try_recv(self.service, ipc_buf) }
                     {
-                        reply.set(self.dispatch(&msg));
+                        // A reply not delivered takes no cap of sessiond's
+                        // with it (`HOLD_ROOTS`'s copies).
+                        reply.set_or_delete_caps(self.dispatch(&msg));
                     }
                 }
                 Ok(WAKE_BOOTSTRAP) =>
@@ -438,6 +488,7 @@ impl Sessiond
                     }
                 }
                 Ok(WAKE_DEATH) => self.drain_deaths(),
+                Ok(WAKE_OWNERS) => self.owners_woke(),
                 Ok(badge) =>
                 {
                     let slot =
@@ -483,6 +534,7 @@ impl Sessiond
             sl::ServiceOp::Start => self.start_session(request.word(0), request.word(1)),
             sl::ServiceOp::EndSessions => self.end_sessions(),
             sl::ServiceOp::ResumeSessions => self.resume_sessions(),
+            sl::ServiceOp::HoldRoots => self.hold_roots(request.word(0), request.word(1)),
         };
         for cap in caps.into_iter().filter(|&cap| cap != 0)
         {
@@ -539,7 +591,48 @@ impl Sessiond
         let entry = self.tables().sessions.unpin(slot);
         if let Some(session) = entry
         {
-            finish(&session);
+            self.finish(&session);
+        }
+    }
+
+    /// Delete what an ended session's entry holds: its vfsd endpoint closed
+    /// first, the parent revoked so every capability vfsd minted for the
+    /// session dies, and the endpoint's original queued for the end thread's
+    /// `END_SESSION` (`vfsd::Vfsd::close`); the per-session SEND on the
+    /// bootstrap endpoint, revoked first so the leader's copy goes with it,
+    /// the leader's handle, main-thread cap and job-root capability, and its
+    /// budget nodes, released, the sub-nodes first. vfsd's page of the
+    /// session stays charged to the services node until vfsd frees it: a
+    /// node outlives its handle while a charge refers to it.
+    fn finish(&self, session: &Session)
+    {
+        self.vfsd.close(
+            &vfsd::Opened {
+                endpoint: session.vfsd_endpoint,
+                parent: session.vfsd_parent,
+                session: session.vfsd_session,
+                root: session.vfsd_root,
+            },
+            &[session.vfsd_root, session.owner_root],
+        );
+        if session.bootstrap != 0
+        {
+            let _ = syscall::cap_revoke_all(session.bootstrap);
+            let _ = syscall::cap_delete(session.bootstrap);
+        }
+        for cap in [session.handle, session.thread, session.jobs]
+        {
+            if cap != 0
+            {
+                let _ = syscall::cap_delete(cap);
+            }
+        }
+        for node in [session.jobs_node, session.services_node, session.node]
+        {
+            if node != 0
+            {
+                calls::release_node(node);
+            }
         }
     }
 
@@ -575,32 +668,5 @@ impl Sessiond
         retired
             .inspect(|&slot| self.end_retired(slot, why))
             .is_some()
-    }
-}
-
-/// Delete what an ended session's entry holds: the per-session SEND on the
-/// bootstrap endpoint, revoked first so the leader's copy goes with it, the
-/// leader's handle, main-thread cap and job-root capability, and its budget
-/// nodes, released, the sub-nodes first.
-fn finish(session: &Session)
-{
-    if session.bootstrap != 0
-    {
-        let _ = syscall::cap_revoke_all(session.bootstrap);
-        let _ = syscall::cap_delete(session.bootstrap);
-    }
-    for cap in [session.handle, session.thread, session.jobs]
-    {
-        if cap != 0
-        {
-            let _ = syscall::cap_delete(cap);
-        }
-    }
-    for node in [session.jobs_node, session.services_node, session.node]
-    {
-        if node != 0
-        {
-            calls::release_node(node);
-        }
     }
 }

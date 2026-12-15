@@ -1,0 +1,414 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/sessiond/src/vfsd.rs
+
+//! sessiond's calls to vfsd's session minter, `vfsd.sessions`
+//! (services/vfsd/docs/vfs-ipc-interface.md § Session minter): each session's
+//! vfsd endpoint, made at its open and ended at its end, and the watch of
+//! `/data/owners` (services/sessiond/README.md § Session endpoints).
+//!
+//! vfsd never calls sessiond, and each of its waits on a filesystem driver is
+//! bounded, so a thread of sessiond's waits in these calls on nothing of
+//! sessiond's own. Only the service threads and the end thread call vfsd: a
+//! session's end on any thread, the stop thread's included, revokes the
+//! session's capabilities with a syscall and posts the session to the end
+//! queue ([`Vfsd::close`]), and the end thread alone tells vfsd
+//! ([`Vfsd::serve_ends`]).
+
+use ipc::vfsd_labels::{
+    self as vl, MinterRequest, OwnersNotice, OwnersState, RootPath, SessionId, minter_message,
+};
+use ipc::{IpcMessage, memmgr_errors, memmgr_labels, vfsd_errors};
+use namespace_protocol::rights::NamespaceRights;
+use syscall::EventEntry;
+use syscall_abi::SyscallError;
+
+use sessiond_table::OwnersMount;
+
+use crate::calls::call;
+
+/// Entries of the end queue: one for each session vfsd holds open at most
+/// (`vfsd_labels::MAX_SESSIONS`). An entry is a session sessiond ended whose
+/// `END_SESSION` has not been sent, which vfsd still holds open, so the queue
+/// is never full.
+const END_ENTRIES: u32 = 1024;
+const _: () = assert!(END_ENTRIES as usize == vl::MAX_SESSIONS);
+
+/// The path of the root every leader receives by name.
+const ROOT_PATH: &[u8] = b"/";
+
+/// What a session's open with vfsd made, which its session entry holds.
+#[derive(Clone, Copy)]
+pub struct Opened
+{
+    /// The endpoint's original.
+    pub endpoint: u64,
+    /// The `SEND|GRANT` parent of vfsd's minting SEND.
+    pub parent: u64,
+    /// vfsd's id of the session.
+    pub session: u64,
+    /// The session's root at `/`.
+    pub root: u64,
+}
+
+/// sessiond's side of the session minter.
+pub struct Vfsd
+{
+    /// The session-minter SEND, seeded as `vfsd.sessions`.
+    minter: u64,
+    /// The end queue, an `EventQueue` sessiond made, with every right: an
+    /// ended session's id and endpoint original, posted by
+    /// [`Self::close`] and received by [`Self::serve_ends`].
+    ends: u64,
+    /// The Notification vfsd sets the owners notices on; a member of the
+    /// service threads' wait set.
+    owners: u64,
+}
+
+impl Vfsd
+{
+    /// Start sessiond's side on the session minter `minter`: drop every
+    /// session and watch an earlier instance left (`RESET_SESSIONS`), make
+    /// the end queue, and watch `/data/owners` on a Notification of its own
+    /// (`WATCH_OWNERS`). `None`, logged, when a step fails: sessiond does
+    /// not start without them.
+    pub fn start(minter: u64) -> Option<Self>
+    {
+        let reset = request(minter, &MinterRequest::Reset, "RESET_SESSIONS")?;
+        if reset.word(0) != 0
+        {
+            std::os::seraph::log!(
+                "vfsd dropped {} sessions of an earlier instance",
+                reset.word(0)
+            );
+        }
+        let ends = std::os::seraph::object_slab_retype(
+            std::os::seraph::event_queue_retype_bytes(u64::from(END_ENTRIES), 0),
+            |slab| syscall::event_queue_create(slab, END_ENTRIES).ok(),
+        );
+        let owners = std::os::seraph::object_slab_retype(
+            std::os::seraph::NOTIFICATION_RETYPE_BYTES,
+            |slab| syscall::cap_create_notification(slab).ok(),
+        );
+        let (Some(ends), Some(owners)) = (ends, owners)
+        else
+        {
+            std::os::seraph::log!(error: "the vfsd end queue or owners notification was not made");
+            return None;
+        };
+        let Ok(notification) = syscall::cap_derive(owners, syscall::RIGHTS_NTF_NOTIFY)
+        else
+        {
+            std::os::seraph::log!(error: "the owners notification's copy was not made");
+            return None;
+        };
+        request(
+            minter,
+            &MinterRequest::Watch { notification },
+            "WATCH_OWNERS",
+        )?;
+        Some(Self {
+            minter,
+            ends,
+            owners,
+        })
+    }
+
+    /// The Notification vfsd sets the owners notices on.
+    pub const fn owners(&self) -> u64
+    {
+        self.owners
+    }
+
+    /// Take the bits pending on the owners Notification, read as vfsd's
+    /// notice by the parser rule, bits vfsd does not set logged: whether a
+    /// notice was pending. Any notice is followed by a read of the state,
+    /// which decides what changed.
+    pub fn take_notice(&self) -> bool
+    {
+        let Ok(bits) = syscall::notification_try_wait(self.owners)
+        else
+        {
+            return false;
+        };
+        match OwnersNotice::from_bits(bits)
+        {
+            Some(notice) => std::os::seraph::log!(debug: "owners notice {notice:?}"),
+            None =>
+            {
+                std::os::seraph::log!(warn: "an owners notice carried bits {bits:#x} vfsd does not set");
+            }
+        }
+        true
+    }
+
+    /// vfsd's state of `/data/owners` (`OWNERS_STATE`), read by the parser
+    /// rule; `None`, logged, when the call fails or the reply is malformed.
+    pub fn owners_state(&self) -> Option<OwnersState>
+    {
+        let reply = call(self.minter, &minter_message(&MinterRequest::OwnersState)).ok()?;
+        let state = OwnersState::from_reply(&reply);
+        delete_caps(&reply);
+        if state.is_none()
+        {
+            std::os::seraph::log!(warn: "vfsd's owners state reply was malformed ({:#x})", reply.label);
+        }
+        state
+    }
+
+    /// Open a session with vfsd, its record page charged to the node
+    /// `node`: make its endpoint and keep the original, derive the
+    /// receive-only copy and the `SEND|GRANT` parent, hand vfsd the copy, a
+    /// `SEND|GRANT` derived from the parent and a charge-only handle to the
+    /// node (`OPEN_SESSION`), and ask for its root at `/` (`PATH_ROOT`). The
+    /// code `CREATE_FAILED` carries on a failure, vfsd's own or 0, nothing
+    /// left made and a session vfsd opened closed ([`Self::close`]).
+    pub fn open(&self, node: u64) -> Result<Opened, u64>
+    {
+        let endpoint = std::os::seraph::create_endpoint().ok_or(0u64)?;
+        let derived = (
+            syscall::cap_derive(endpoint, syscall::RIGHTS_EP_RECEIVE),
+            syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND_GRANT),
+        );
+        let (Ok(receive), Ok(parent)) = derived
+        else
+        {
+            for cap in [derived.0.unwrap_or(0), derived.1.unwrap_or(0), endpoint]
+            {
+                delete(cap);
+            }
+            return Err(0);
+        };
+        let unmade = |code: u64| {
+            for cap in [receive, parent, endpoint]
+            {
+                delete(cap);
+            }
+            code
+        };
+        let mint =
+            syscall::cap_derive(parent, syscall::RIGHTS_EP_SEND_GRANT).map_err(|_| unmade(0))?;
+        let charge = charge_handle(node)
+            .inspect_err(|_| delete(mint))
+            .map_err(unmade)?;
+        let open = minter_message(&MinterRequest::Open {
+            receive,
+            mint,
+            charge,
+        });
+        let reply = call(self.minter, &open);
+        // The caps vfsd received have stale handles, whose delete the kernel
+        // refuses; a call that failed before delivery left them here.
+        for cap in [mint, charge]
+        {
+            delete(cap);
+        }
+        let reply = reply.map_err(|_| unmade(0))?;
+        delete_caps(&reply);
+        let session = match (reply.label, SessionId::from_word(reply.word(0)))
+        {
+            (vfsd_errors::SUCCESS, Some(id)) => id.word(),
+            (vfsd_errors::SUCCESS, None) => return Err(unmade(0)),
+            (code, _) => return Err(unmade(code)),
+        };
+        // vfsd holds the receive side from here on; sessiond's copy goes.
+        delete(receive);
+        let opened = Opened {
+            endpoint,
+            parent,
+            session,
+            root: 0,
+        };
+        let root = RootPath::new(ROOT_PATH).ok_or(0u64).and_then(|path| {
+            self.root_of(&MinterRequest::PathRoot {
+                session: SessionId::from_word(session).ok_or(0u64)?,
+                rights: NamespaceRights::ALL.raw(),
+                path,
+            })
+        });
+        match root
+        {
+            Ok(root) => Ok(Opened { root, ..opened }),
+            Err(code) =>
+            {
+                self.close(&opened, &[]);
+                Err(code)
+            }
+        }
+    }
+
+    /// The root a `PATH_ROOT` or `OWNER_ROOT` request mints, or the code
+    /// vfsd refused it with (0 when the call failed or the reply carried no
+    /// root).
+    fn root_of(&self, request: &MinterRequest) -> Result<u64, u64>
+    {
+        let reply = call(self.minter, &minter_message(request)).map_err(|_| 0u64)?;
+        match (reply.label, reply.caps())
+        {
+            (vfsd_errors::SUCCESS, &[root]) => Ok(root),
+            (code, _) =>
+            {
+                delete_caps(&reply);
+                Err(
+                    if code == vfsd_errors::SUCCESS
+                    {
+                        0
+                    }
+                    else
+                    {
+                        code
+                    },
+                )
+            }
+        }
+    }
+
+    /// Close the session `opened` names, whose roots sessiond holds in
+    /// `roots`: revoke the parent, which ends every capability vfsd minted
+    /// for it wherever it went, delete the parent and the roots, and post the
+    /// session's id and the endpoint's original to the end queue, on which
+    /// the end thread tells vfsd and deletes the original. No call: any
+    /// thread, the stop thread's included, closes a session without waiting
+    /// on vfsd.
+    pub fn close(&self, opened: &Opened, roots: &[u64])
+    {
+        if opened.parent != 0
+        {
+            let _ = syscall::cap_revoke_all(opened.parent);
+            delete(opened.parent);
+        }
+        for &root in roots
+        {
+            delete(root);
+        }
+        if opened.endpoint == 0
+        {
+            return;
+        }
+        let entry = EventEntry {
+            payload: opened.session,
+            tag: opened.endpoint,
+        };
+        if let Err(e) = syscall::event_post_entry(self.ends, entry)
+        {
+            // vfsd keeps the session until sessiond's next instance resets
+            // its sessions; the revoke above has ended its capabilities.
+            std::os::seraph::log!(warn: "a vfsd session's end was not queued, err={e}");
+            delete(opened.endpoint);
+        }
+    }
+
+    /// The end thread: for each session the end queue holds, tell vfsd it
+    /// ended (`END_SESSION`), then delete its endpoint's original. Never
+    /// returns.
+    pub fn serve_ends(&self) -> !
+    {
+        loop
+        {
+            let entry = match syscall::event_recv_entry(self.ends, 0)
+            {
+                Ok(entry) => entry,
+                Err(e) if e == SyscallError::Interrupted as i64 => continue,
+                Err(e) =>
+                {
+                    std::os::seraph::log!(warn: "end queue receive failed, err={e}");
+                    let _ = syscall::thread_sleep(crate::WAIT_RETRY_MS);
+                    continue;
+                }
+            };
+            if let Some(session) = SessionId::from_word(entry.payload)
+            {
+                let _ = request(self.minter, &MinterRequest::End { session }, "END_SESSION");
+            }
+            delete(entry.tag);
+        }
+    }
+}
+
+/// Send `request` on the minter `minter`: its reply when it is
+/// `SUCCESS`, its caps deleted; `None`, logged as `what`, otherwise.
+fn request(minter: u64, request: &MinterRequest, what: &str) -> Option<IpcMessage>
+{
+    let msg = minter_message(request);
+    let reply = call(minter, &msg);
+    for &cap in msg.caps()
+    {
+        delete(cap);
+    }
+    match reply
+    {
+        Ok(reply) =>
+        {
+            delete_caps(&reply);
+            if reply.label == vfsd_errors::SUCCESS
+            {
+                return Some(reply);
+            }
+            std::os::seraph::log!(warn: "vfsd refused {what} ({:#x})", reply.label);
+            None
+        }
+        Err(e) =>
+        {
+            std::os::seraph::log!(warn: "{what} to vfsd failed, err={e}");
+            None
+        }
+    }
+}
+
+/// A charge-only handle to the node `node` names (memmgr's
+/// `NODE_CHARGE_HANDLE`), or memmgr's code (0 when the call failed).
+fn charge_handle(node: u64) -> Result<u64, u64>
+{
+    let reply =
+        call(node, &IpcMessage::new(memmgr_labels::NODE_CHARGE_HANDLE)).map_err(|_| 0u64)?;
+    match (reply.label, reply.caps())
+    {
+        (memmgr_errors::SUCCESS, &[handle]) => Ok(handle),
+        (code, _) =>
+        {
+            delete_caps(&reply);
+            Err(
+                if code == memmgr_errors::SUCCESS
+                {
+                    0
+                }
+                else
+                {
+                    code
+                },
+            )
+        }
+    }
+}
+
+/// Delete every cap `reply` carries.
+fn delete_caps(reply: &IpcMessage)
+{
+    for &cap in reply.caps()
+    {
+        delete(cap);
+    }
+}
+
+/// Delete `cap` when it is not 0.
+fn delete(cap: u64)
+{
+    if cap != 0
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+}
+
+/// Whether vfsd's report `state` finds a mount at `/data/owners`.
+pub const fn mount_of(state: &OwnersState) -> OwnersMount
+{
+    if state.present
+    {
+        OwnersMount::Mounted
+    }
+    else
+    {
+        OwnersMount::Absent
+    }
+}

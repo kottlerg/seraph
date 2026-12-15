@@ -593,24 +593,27 @@ on `caps[4]` to `MOUNT` of the root role at `/` and of the data role at `/esp`, 
 mounted, in each of six rounds (vfsd checks the mount point before it registers a partition or
 spawns a driver, so a rejection that started a spawn first would change a later reply); a
 `NOT_FOUND` reply to a `MOUNT` whose path length exceeds the path bytes it carries; and that the
-mounted filesystems still answer afterwards. The vfsd unmount phases require an `UNAUTHORIZED`
-reply to `UNMOUNT` on `caps[5]`, forced or not, and on `caps[4]` of `/`; `NO_MOUNT` for a path
-with no mount; `LABEL_VERSION_MISMATCH` and `NOT_FOUND` for a wrong version and a short path;
-then, on `caps[4]`, `BUSY` with svctest's open files counted, a forced unmount of `/data/owners`,
-and the mounts and unmounts of the data partition below; services/vfsd/docs/vfs-ipc-interface.md
-§ Label 11 owns the wire shape. `caps[14]` is a SEND on the same endpoint badged `SWAP_AUTHORITY`;
-the `vfsd_swap_partition` phase, which runs after the short-path phase, requires `UNAUTHORIZED` to
-`GET_SWAP_PARTITION` on `caps[4]` and `caps[5]`, and `LABEL_VERSION_MISMATCH` on `caps[14]` for a
-stale version; no hand-out is made, since a hand-out would revoke the partition cap swapd holds. The
-`vfsd.mount` and `vfsd.deny` seeds ride in a second bootstrap round, so every svctest boot
-receives a seed list longer than one round, and the svcmgr second-seed-round phase fails the run
-when either arrives empty.
-The `vfsd_session_minter` and `logd_session_minter` phases, registered right after vfsd's phases
-([`session_minters.rs`](src/phases/session_minters.rs)), check the session minters, `caps[26]` and
-`caps[27]`, each a SEND of its server's session-minter kind, on which vfsd serves only its
-session-minter labels (the `vfsd_sessions` phases) and logd serves no label.
-The first requires every client label of vfsd's service endpoint through `vfsd.sessions.test` to
-reply `UNAUTHORIZED` with no cap, the `MOUNT` it asks for not made, and a client SEND to reach no
+mounted filesystems still answer afterwards. The vfsd unmount phases require an `UNAUTHORIZED` reply
+to `UNMOUNT` on `caps[5]`, forced or not, and on `caps[4]` of `/`; `NO_MOUNT` for a path with no
+mount; `LABEL_VERSION_MISMATCH` and `NOT_FOUND` for a wrong version and a short path; then, on
+`caps[4]`, `BUSY` with svctest's open files counted, a forced unmount of `/data/owners`, and the
+mounts and unmounts of the data partition below; services/vfsd/docs/vfs-ipc-interface.md § Label 11
+owns the wire shape. Once the forced unmount, and the teardown after the fs-driver death phase's
+spent restart budget, have removed the mount at `/data/owners`, sessiond must refuse an
+`OPEN_SESSION` of the `operator` profile, which uses owner storage, `OWNERS_ABSENT` within 10 s, and
+once the data partition is mounted there again it must open one, whose leader echoes, within 10 s
+([sessiond](../sessiond/README.md)). `caps[14]` is a SEND on the same endpoint badged
+`SWAP_AUTHORITY`; the `vfsd_swap_partition` phase, which runs after the short-path phase, requires
+`UNAUTHORIZED` to `GET_SWAP_PARTITION` on `caps[4]` and `caps[5]`, and `LABEL_VERSION_MISMATCH` on
+`caps[14]` for a stale version; no hand-out is made, since a hand-out would revoke the partition cap
+swapd holds. The `vfsd.mount` and `vfsd.deny` seeds ride in a second bootstrap round, so every
+svctest boot receives a seed list longer than one round, and the svcmgr second-seed-round phase
+fails the run when either arrives empty. The `vfsd_session_minter` and `logd_session_minter` phases,
+registered right after vfsd's phases ([`session_minters.rs`](src/phases/session_minters.rs)), check
+the session minters, `caps[26]` and `caps[27]`, each a SEND of its server's session-minter kind, on
+which vfsd serves only its session-minter labels (the `vfsd_sessions` phases) and logd serves no
+label. The first requires every client label of vfsd's service endpoint through `vfsd.sessions.test`
+to reply `UNAUTHORIZED` with no cap, the `MOUNT` it asks for not made, and a client SEND to reach no
 label outside its rights: `GET_SYSTEM_ROOT_CAP` and `GET_SWAP_PARTITION` through `vfsd.mount`, and
 `MOUNT` through `vfsd.swap`, reply `UNAUTHORIZED` too. The second requires logd's query,
 subscription and sink-control labels through `logd.sessions` to reply `QUERY_DENIED`, its flush
@@ -869,7 +872,11 @@ gives sessiond `argv[2]` `hold`, under which such a registration waits until svc
 queue it carries), and 20 sessions (`MANY_SESSIONS`, more than the 16 a fixed table held) run at
 once, each ending on its leader's exit. A leader's `caps` finds by name the Notification and the
 `EventQueue` the services-layer sessiond serves every leader in its named rounds
-(`HOLD_NOTIFICATION_NAME`, `HOLD_QUEUE_NAME`) and reports its creator endpoint gone. A leader of an
+(`HOLD_NOTIFICATION_NAME`, `HOLD_QUEUE_NAME`), and its session's vfsd root (`VFSD_ROOT_NAME`) an
+endpoint, and reports its creator endpoint gone. A copy of a session's vfsd root that sessiond's
+`HOLD_ROOTS` gives serves vfsd's root directory, and `system` resolves on it; once the leader's
+exit has ended the session, neither the copy nor the node reached through it answers `NS_STAT`
+within 5 s, and `HOLD_ROOTS` of the ended key replies `NO_SESSION`. A leader of an
 interface registered under `sessiond_labels::SILENT_NONCE`, which takes no named rounds, echoes
 while another session runs and ends beside it, and its relay gives `EXIT_KILLED` no sooner than
 `LEADER_ROUND_DEADLINE_MS` after its open, its key `NO_CANDIDATE` after.

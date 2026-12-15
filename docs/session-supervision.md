@@ -49,11 +49,10 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 |---|---|
 | Owners of image profiles and the owner registry (§ Profiles) | #2136 |
 | Server-session endpoints (§ Per-session endpoints) | #2137 |
-| The session's vfsd endpoint and the loss of owners' storage (§ Per-session endpoints, § Session end) | #2138 |
 | The view service and the test profile (§ A session's services, § Profiles) | #2141 |
 | The recovery console and `persist = none` (§ Profiles) | #2142 |
 | The configuration reader and machine profiles, the reader as a stop candidate (§ The configuration reader, § Stop Sources) | #2156 |
-| Server sessions: an app or a hidden entry as a server's leader, its declared endpoints kept across its restarts, and the slots reserved for those restarts (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
+| Server sessions: an app or a hidden entry as a server's leader, its declared endpoints kept across its restarts, the slots reserved for those restarts, and those restarts held uncharged while owners' storage is lost (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
 | The session's log endpoint and the per-tree log source (§ Per-session endpoints) | #2159 |
 | Every leader an app (§ Sessions) | #2151 |
 | The hangup on an interface's death, its grace and detach (§ Session end) | #1235 (v0.3.0) |
@@ -76,6 +75,11 @@ interface through which a person starts a program:
   default image. The terminal holds no process handle and no namespace; svcmgr
   supervises it (`restart = on_failure`), and when the leader ends it opens a new session
   ([services/terminal/README.md](../services/terminal/README.md)).
+- Each session has a vfsd endpoint of its own, which sessiond opens on vfsd's session minter, and
+  its leader receives by name (`vfsd.root`) the session's root of vfsd's tree, minted on that
+  endpoint; the session's end revokes every capability vfsd minted for it (§ Per-session
+  endpoints). Every profile uses owner storage, so sessiond opens no session while no mount is at
+  `/data/owners`, and the loss of that mount hangs up every session (§ Session end).
 - The shell starts each external command with std `Command`: a job of the session, whose process
   handle the shell holds as its creator ([programs/shell/README.md](../programs/shell/README.md)).
 - An interface's death ends its sessions at once (§ Session end). pwrmgr's shutdown step posts

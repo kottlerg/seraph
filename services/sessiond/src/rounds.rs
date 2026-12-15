@@ -17,6 +17,11 @@
 //! deletes it, which removes the leader's copy: no leader holds a SEND on the
 //! endpoint once its rounds end. A started leader whose rounds have not ended
 //! by `sessiond_labels::LEADER_ROUND_DEADLINE_MS` is ended with its session.
+//!
+//! The rounds carry sessiond's named entries, then the session's own: its
+//! vfsd root, as `sessiond_labels::VFSD_ROOT_NAME`, a copy of the root the
+//! session's entry holds, derived under a pin on the session's slot so no
+//! session's end deletes it meanwhile.
 
 use std::time::Instant;
 
@@ -25,7 +30,7 @@ use ipc::gate::gate;
 use ipc::{IpcMessage, bootstrap, bootstrap_errors, sessiond_labels as sl};
 use syscall_abi::MSG_CAP_SLOTS_MAX;
 
-use sessiond_table::Round;
+use sessiond_table::{Expired, Round};
 
 use crate::Sessiond;
 
@@ -77,10 +82,22 @@ impl Named
         })
     }
 
-    /// The named entries every leader's rounds carry.
+    /// The named entries every leader's rounds carry: sessiond's, and the
+    /// session's vfsd root after them.
     pub fn len(&self) -> usize
     {
-        self.entries.len()
+        self.entries.len().saturating_add(1)
+    }
+
+    /// The named entry at `index`, its name and the original its copy is
+    /// derived from, `root` the session's vfsd root.
+    fn entry(&self, index: usize, root: u64) -> Option<(&'static str, u64)>
+    {
+        match self.entries.get(index)
+        {
+            Some(&entry) => Some(entry),
+            None => (index == self.entries.len()).then_some((sl::VFSD_ROOT_NAME, root)),
+        }
     }
 }
 
@@ -119,15 +136,34 @@ impl Sessiond
             Ok(request) => request,
             Err(refused) => return refused.reply(),
         };
-        let taken =
-            self.tables()
-                .take_round(request.identity(), self.named.len(), MSG_CAP_SLOTS_MAX);
-        let Some(round) = taken
+        let mut tables = self.tables();
+        let taken = tables
+            .take_round(request.identity(), self.named.len(), MSG_CAP_SLOTS_MAX)
+            .map(|round| {
+                let slot = tables.sessions.pin(round.key);
+                let root = slot
+                    .and_then(|slot| tables.sessions.at(slot))
+                    .map_or(0, |s| s.vfsd_root);
+                (round, slot, root)
+            });
+        drop(tables);
+        let Some((round, slot, root)) = taken
         else
         {
             return IpcMessage::new(bootstrap_errors::NO_CHILD);
         };
-        let reply = self.named_round(&round);
+        let reply = if slot.is_some()
+        {
+            self.named_round(&round, root)
+        }
+        else
+        {
+            IpcMessage::new(bootstrap_errors::INVALID)
+        };
+        if let Some(slot) = slot
+        {
+            self.release_session(slot);
+        }
         if round.done()
         {
             // The leader's copy descends from it: no SEND on the endpoint
@@ -141,21 +177,21 @@ impl Sessiond
     }
 
     /// The reply carrying `round`'s window of the named entries, each cap a
-    /// copy derived from sessiond's original; `INVALID` when a copy or the
-    /// packing fails, every copy made deleted.
-    fn named_round(&self, round: &Round) -> IpcMessage
+    /// copy derived from sessiond's original or the session's vfsd root
+    /// `root`; `INVALID` when a copy or the packing fails, every copy made
+    /// deleted.
+    fn named_round(&self, round: &Round, root: u64) -> IpcMessage
     {
-        let window = self
-            .named
-            .entries
-            .get(round.from..round.from.saturating_add(round.count))
-            .unwrap_or_default();
+        let window = (round.from..round.from.saturating_add(round.count))
+            .map_while(|index| self.named.entry(index, root));
         let mut names: [&[u8]; MSG_CAP_SLOTS_MAX] = [&[]; MSG_CAP_SLOTS_MAX];
         let mut caps = [0u64; MSG_CAP_SLOTS_MAX];
         let mut made = 0usize;
-        for ((&(name, original), name_slot), cap_slot) in
-            window.iter().zip(names.iter_mut()).zip(caps.iter_mut())
+        let mut wanted = 0usize;
+        for ((name, original), (name_slot, cap_slot)) in
+            window.zip(names.iter_mut().zip(caps.iter_mut()))
         {
+            wanted = wanted.saturating_add(1);
             let Ok(copy) = syscall::cap_derive(original, syscall::RIGHTS_ALL)
             else
             {
@@ -166,7 +202,7 @@ impl Sessiond
             made = made.saturating_add(1);
         }
         let caps = caps.get(..made).unwrap_or_default();
-        let packed = (made == window.len())
+        let packed = (made == wanted && wanted == round.count)
             .then(|| bootstrap::pack_named(names.get(..made).unwrap_or_default(), caps))
             .flatten();
         let Some(packed) = packed
@@ -196,12 +232,17 @@ impl Sessiond
         {
             let now = now_ms(self.epoch);
             let expired = self.tables().retire_expired(now);
-            let Some(slot) = expired
+            let Some((slot, why)) = expired
             else
             {
                 return;
             };
-            self.end_retired(slot, "its leader did not take its capabilities");
+            let why = match why
+            {
+                Expired::Rounds => "its leader did not take its capabilities",
+                Expired::Hangup => "its hangup's grace ran out",
+            };
+            self.end_retired(slot, why);
         }
     }
 

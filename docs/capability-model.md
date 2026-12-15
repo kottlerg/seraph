@@ -989,9 +989,10 @@ from one) dies at the session's end, and so does every capability fatfs mints fo
 relay's reply, a mount crossing, a fall-through, an open), on the endpoint vfsd made for that
 session and that driver
 ([namespace-composition.md](../services/vfsd/docs/namespace-composition.md) § Per-session driver
-endpoints). sessiond's creation of the vfsd endpoint
-at a session's start is [#2138](https://github.com/kottlerg/seraph/issues/2138), and the endpoints
-of logd and of server sessions are [#2159](https://github.com/kottlerg/seraph/issues/2159) and
+endpoints). sessiond's side of the vfsd endpoint is built too: it creates the endpoint at each
+session's start and revokes the parent at its end
+([services/sessiond/README.md](../services/sessiond/README.md)). The endpoints of logd and of
+server sessions are [#2159](https://github.com/kottlerg/seraph/issues/2159) and
 [#2137](https://github.com/kottlerg/seraph/issues/2137).
 
 A per-session service capability is one a server mints for one session on an endpoint made for that

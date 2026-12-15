@@ -1121,6 +1121,7 @@ version = "0.1.6"
 dependencies = [
  "death-set",
  "ipc",
+ "namespace-protocol",
  "objsig",
  "process-abi",
  "sessiond-config",

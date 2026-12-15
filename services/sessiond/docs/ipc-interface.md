@@ -83,10 +83,12 @@ move is deleted, whatever the reply.
   nonce, and answers `UNKNOWN_INTERFACE` until the interface registers again.
 - **Key.** A session is named by its key, to its interface and to a stop-authority holder alike: a
   value with bit 63 set, a generation and the session's table slot. A job is named, to a
-  stop-authority holder, by its procmgr process badge, which never has bit 63 set. A key names one
-  candidate and no other across sessiond's instances: each instance starts its slots' generations
-  at a random draw of its own, so a session key an earlier instance handed out names a session of a
-  later one with a probability of about 2^-31, and procmgr never hands out a process badge twice.
+  stop-authority holder, by the key procmgr's `LIST_JOBS` gave it, nonzero and below 2^47, so never
+  with bit 63 set. A key names one candidate and no other across sessiond's instances: each
+  instance starts its slots' generations at a random draw of its own, so a session key an earlier
+  instance handed out names a session of a later one with a probability of about 2^-31, and procmgr
+  draws every job's key afresh at each listing, unique among its live jobs, so a job key of an
+  earlier listing names a job of a later one with a probability of about 2^-47 a job.
 
 ---
 
@@ -96,8 +98,8 @@ An interface registers once per sessiond instance, then opens each session in th
 its operator SEND (`sessiond.operator`, or `sessiond.console` for the local console):
 
 1. `OPEN_SESSION` with its nonce and a POST cap on an event queue of its own, the leader's death
-   relay. sessiond makes the session's node and creates the leader, suspended, and replies the
-   key.
+   relay. sessiond makes the session's node, creates the leader, suspended, marks it a job root
+   with procmgr's `CONFIGURE_TREE`, keeping the job root, and replies the key.
 2. `SESSION_STDIO` once per stream (stdin, stdout, stderr), with the key, the direction, the ring
    capacity and the ring's three caps, which sessiond installs on the leader with procmgr's
    `CONFIGURE_PIPE` ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md)).
@@ -156,7 +158,7 @@ argument the nonce is an ordinary one.
 | `MEMORY_CRITICAL` (3) | memmgr's pressure level reads `CRITICAL`; the interface waits for it to change and asks again |
 | `TABLE_FULL` (4) | The interface holds `SESSIONS_PER_INTERFACE` sessions, or no slot is free to it and the table did not grow: an interface without `CONSOLE_AUTHORITY` takes a slot only while the free slots after it cover the `CONSOLE_RESERVE` slots kept for local consoles that no console session holds, and the table grows on demand unless the heap cannot hold the larger table |
 | `SHUTTING_DOWN` (8) | `END_SESSIONS` was received and no `RESUME_SESSIONS` after it: sessiond opens no session until the power-off or reset is found not to have taken effect; also when the shutdown step or the interface's end ended the session while it was being opened |
-| `CREATE_FAILED` (6) | The node or the leader was not made; `data[0]` is memmgr's or procmgr's error, or 0 for a step of sessiond's own (the lookup of the leader's binary, a derivation, a death binding) |
+| `CREATE_FAILED` (6) | The node or the leader was not made, or procmgr refused to mark the leader a job root; `data[0]` is memmgr's or procmgr's error, or 0 for a step of sessiond's own (the lookup of the leader's binary, a derivation, a death binding) |
 
 On every refusal no leader exists: the relay is deleted, or posted when a leader was made and
 destroyed again because its death could not be watched.
@@ -210,10 +212,11 @@ On a stop-kind badge, as [svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.
 
 - A session's key, of a started session: sessiond destroys the leader, procmgr destroys every
   process below it and posts the relay, and sessiond releases the session's node. `SUCCESS`.
-- A job's key: sessiond sends `DESTROY_CHILD` with the badge on each started leader's handle until
-  one destroys it. `SUCCESS`; `UNAVAILABLE` (3) when procmgr refuses otherwise than for a badge
-  that is not that leader's child.
-- Any other value, a session not started, or a job no leader has: `NO_CANDIDATE` (2).
+- A job's key: sessiond sends procmgr's `DESTROY_JOB` with the key on each started session's job
+  root until one destroys the job; procmgr's keys are unique among its live jobs, so no other root
+  takes it. `SUCCESS`; `UNAVAILABLE` (3) when procmgr refuses otherwise than for a key no job of
+  that root carries or a root that has ended.
+- Any other value, a session not started, or a key no session's job carries: `NO_CANDIDATE` (2).
 
 ---
 
@@ -221,16 +224,20 @@ On a stop-kind badge, as [svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.
 
 On a stop-kind badge, as [svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.md)
 § Label 6 specifies the label for every source, a badge of another kind refused as for Label 5.
-The walk visits each started session in slot order, the session first, then each child of its
-leader:
+The walk visits each started session in slot order, the session first, then each job its leader
+started, in the key order of procmgr's `LIST_JOBS` on the session's job root:
 
 | Candidate | Key | Rank | Pages | Name |
 |---|---|---|---|---|
 | A session | Its key | `RANK_SESSION`, `rank_session(0)` (`2^32`) | Its node's subtree pages (memmgr's `NODE_QUERY_USAGE`) | `session <slot>` |
-| A job | Its process badge | `RANK_JOB`, `rank_job(0)` (0) | Its subtree pages (procmgr's `LIST_CHILDREN`) | procmgr's name of the child, or `job` when it has none |
+| A job | Its key in procmgr's listing, nonzero and below 2^47 | `RANK_JOB`, `rank_job(0)` (0) | Its pages (procmgr's `LIST_JOBS`) | procmgr's name of the job's first process, or `job` when it has none |
 
 The cursor is the ordinal of the next entry of the walk, which sessiond makes again for each page;
-a reply's next cursor is greater than the one asked. A session not started is not listed. The reply
+a reply's next cursor is greater than the one asked. The first page (cursor 0) starts a `LIST_JOBS`
+listing on every started session's job root, which draws each job's key afresh, so a key of an
+earlier listing names no job; a later page resumes each session's listing without a draw, so the
+keys of the listing's earlier pages still name their jobs, and a job started after its first page is
+listed from the next listing on. A session not started is not listed. The reply
 is `UNAVAILABLE` (3) when memmgr or procmgr does not answer.
 
 ---

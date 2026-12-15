@@ -47,8 +47,9 @@ one with `ipc::gate::REQUEST_REFUSED` (below). `READ_APP_FILE`, which names its 
 but on a session creator too (§ Session creator), by procmgr's request gate instead, with
 `ipc::gate::REQUEST_REFUSED` (§ Label 38, § Label 39); `QUERY_IDENTITY` is served on the process's
 own badge, on a process handle and on a launcher handle alone (§ Label 40). `MINT_VIEW_INSTALLER`
-is served on a session creator alone and `INSTALL_VIEW` on a view installer alone, by the request
-gate too (§ Label 49, § Label 50).
+and `CONFIGURE_TREE` are served on a session creator alone, `INSTALL_VIEW` on a view installer
+alone, and `LIST_JOBS` and `DESTROY_JOB` on a job root alone, by the request gate too (§ Label 49,
+§ Label 50, § Label 51, § Jobs).
 
 A **launcher handle**, the one handle a `CREATE_FROM_APP` reply carries (§ Label 39), is badged with
 a badge of kind `procmgr_labels::LAUNCHER_HANDLE` (kind 3) whose identity is the child's process
@@ -111,6 +112,11 @@ one; it does not, and its liveness reads (`QUERY_PROCESS`) see a stopped service
 calls into one wait out their bounds. `STOP_SELF`, `TAKE_EVENTS` and `EXIT_AS` (§ Label 46,
 § Label 47, § Label 48) are served on the sender's own procmgr cap (kind 0) alone.
 
+A process, launcher or job-control handle whose identity is the badge of a live job's first process
+names that job, and `STOP`, `CONTINUE`, `INTERRUPT`, `OBSERVE` and `DESTROY_PROCESS` on it act
+on the whole job, under the right each already needs (§ Jobs). Every other label on it names the
+first process alone, as on any handle.
+
 Labels 14–18 are specified in § `REGISTER_DEATH_EQ`, § `REGISTER_INIT_TEARDOWN`, §
 `INIT_TEARDOWN_DONE`, § `QUERY_INIT_REAP`, and § `QUERY_LIVE_PROCESSES` below, labels 19–24 and 26
 in § Crash Endpoint and Debug Authority, label 25 in § Label 25: `BIND_DEATH_OBSERVER`, labels 27–29
@@ -119,7 +125,8 @@ label 38 in § Label 38: `READ_APP_FILE`, label 39 in § Label 39: `CREATE_FROM_
 Label 40: `QUERY_IDENTITY`, labels 41–44 and 46–48 in § Label 41: `STOP`, § Label 42: `CONTINUE`,
 § Label 43: `INTERRUPT`, § Label 44: `OBSERVE`, § Label 46: `STOP_SELF`, § Label 47: `TAKE_EVENTS`
 and § Label 48: `EXIT_AS`, labels 49 and 50 in § Label 49: `MINT_VIEW_INSTALLER` and § Label 50:
-`INSTALL_VIEW`, label 45 in § Label 45: `NARROW`, label 32 in §
+`INSTALL_VIEW`, label 51 in § Label 51: `CONFIGURE_TREE`, labels 52 and 53 in § Label 52:
+`LIST_JOBS` and § Label 53: `DESTROY_JOB`, label 45 in § Label 45: `NARROW`, label 32 in §
 Label 32: `MAKE_PRIVATE`, label 33 in § Label 33: `SNAPSHOT`, label 34 in § Label 34: `QUIESCE`,
 label 35 in § Label 35: `CHECKPOINT`, and label 36 in § Label 36: `QUERY_RESIDENCY`. Labels 4–7 and
 10 are unassigned; procmgr replies `UNKNOWN_OPCODE` (`0xFFFF`) to them and to any other
@@ -150,9 +157,10 @@ names: the creator, its band ceiling, its node and its recorded identity are tha
 request gate serves `CREATE_PROCESS` and `CREATE_FROM_FILE` on the kind against the handle table
 (`procmgr_labels::HANDLE_TABLE`), each with no right, 1 to 64 data words and 1 to 4 caps,
 `MINT_VIEW_INSTALLER` against the same table, with `SESSION_RIGHT_VIEW_INSTALLER`, no data word and
-one cap (§ Label 49), and `CREATE_FROM_APP` against the app table (`procmgr_labels::APP_TABLE`),
-with no right, as on the process's own badge (§ Label 39, step 1). It refuses every other label on
-the kind with
+one cap (§ Label 49), `CONFIGURE_TREE` against it too, with `SESSION_RIGHT_CONFIGURE_TREE`, one
+data word and one cap (§ Label 51), and `CREATE_FROM_APP` against the app table
+(`procmgr_labels::APP_TABLE`), with no right, as on the process's own badge (§ Label 39, step 1). It
+refuses every other label on the kind with
 `ipc::gate::REQUEST_REFUSED`, deleting its caps: a label of a process handle, of a launcher or of a
 job-control handle is a wrong kind, and `NARROW` is served no session creator. A
 `CREATE_FROM_APP` on a session creator that carries `SESSION_RIGHT_HIDDEN_ENTRY` may start an
@@ -163,7 +171,7 @@ on it may not ask for another session creator, since the process it names is not
 |---|---|---|
 | `SESSION_RIGHT_VIEW_INSTALLER` | 0 | `MINT_VIEW_INSTALLER` (§ Label 49): no data word, one cap |
 | `SESSION_RIGHT_HIDDEN_ENTRY` | 1 | `CREATE_FROM_APP` of an app's hidden entry (§ Label 39, step 6) |
-| `SESSION_RIGHT_CONFIGURE_TREE` | 2 | Configuring the tree attributes of a process it created. None yet ([#2133](https://github.com/kottlerg/seraph/issues/2133)) |
+| `SESSION_RIGHT_CONFIGURE_TREE` | 2 | `CONFIGURE_TREE` (§ Label 51) of a process created on it: one data word, one cap |
 | `SESSION_RIGHT_TRUST_EXTEND` | 3 | Extending the trust anchors of the processes it creates. Reserved |
 
 ### Image Verification
@@ -550,12 +558,13 @@ which the kernel forwards to the faulting thread's exception handler
 § Kernel-origin fault message).
 
 procmgr's own state for a child is charged to procmgr's node, not to the child's: its process-table
-entry (664 bytes), 6 to 13 capability slots in procmgr's `CSpace` (72 bytes each), two observer
+entry (680 bytes), 6 to 13 capability slots in procmgr's `CSpace` (72 bytes each), two observer
 nodes (40 bytes each), up to `OBSERVERS_MAX` (8) observers bound by `OBSERVE` (a capability slot
-and 16 bytes each) and, for a child created from an app, its identity record (at most 894 bytes),
-about 1.1 to 3.5 KiB with the growth of their containers, and
+and 16 bytes each), for a child created from an app, its identity record (at most 894 bytes) and,
+for the first process of a job, the job's record (144 bytes) and up to 8 observers of the job
+(§ Jobs), about 1.1 to 4.3 KiB with the growth of their containers, and
 96 bytes for each thread it registers (Label 22). Every page of the child itself, at least 55, is
-charged to the child's node, so that state is at most 1.6% of what the child's node already pays,
+charged to the child's node, so that state is at most 2.0% of what the child's node already pays,
 and it goes with the child
 ([services/memmgr/docs/memory-pool.md](../../memmgr/docs/memory-pool.md) § Distribution policy,
 Server-side charges).
@@ -751,10 +760,12 @@ to a new child.
 ### Label 8: `DESTROY_PROCESS`
 
 Destroy a process together with every process below it (§ Process Tree). Sent on the process handle
-with no data words or caps. procmgr marks the subtree first, in one hold of its table lock, and
-from then on refuses a create from any process of it. For each process of the subtree it then
-removes the process entry, revokes and deletes the process's `Thread`, `CSpace`, `AddressSpace`,
-`ProcessInfo` Memory cap, and TLS Memory cap, deletes any namespace caps never consumed by
+with no data words or caps. On a handle that names a job, every process of the job is destroyed
+instead, as `DESTROY_JOB` destroys it (§ Jobs, § Label 53). procmgr marks the subtree first, in
+one hold of its table lock, and from then on refuses a create from any process of it. For each
+process of the subtree it then removes the process entry, revokes and deletes the process's
+`Thread`, `CSpace`, `AddressSpace`, `ProcessInfo` Memory cap, and TLS Memory cap, deletes any
+namespace caps never consumed by
 `START_PROCESS`, sends memmgr `PROCESS_DIED` for its memmgr badge, unless it was created with
 `CREATE_DMA_HOLD` and started, whose reclaim waits for `RELEASE_HOLD` (§ Label 3), and posts its
 end to its death relay (§ Label 1, **Death relay**) and its end queue (§ Label 29). A process
@@ -2230,7 +2241,8 @@ it then answered as for a process that has gone.
 Stop the process a handle names: procmgr holds its address space (`SYS_ASPACE_HOLD`), so none of
 its threads executes a user instruction until a `CONTINUE`, and a call one of them has in flight
 is not cancelled: it completes, and returns to its thread after the `CONTINUE`
-([docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Stop and Capture Holds).
+([docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Stop and Capture Holds). On a
+handle that names a job, it stops every process of the job (§ Jobs).
 
 | Field | Meaning |
 |---|---|
@@ -2269,7 +2281,8 @@ hold and a release of the stopped space; and a destroy of a stopped child to end
 ### Label 42: `CONTINUE`
 
 Continue a stopped process: procmgr ends the stop and releases its hold of the space
-(`SYS_ASPACE_RELEASE`), unless a capture holds the space, whose end then releases it.
+(`SYS_ASPACE_RELEASE`), unless a capture holds the space, whose end then releases it. On a handle
+that names a job, it continues every process of the job (§ Jobs).
 
 | Field | Meaning |
 |---|---|
@@ -2301,7 +2314,8 @@ Interrupt the process a handle names: procmgr queues an opaque code on the proce
 instruction (`SYS_THREAD_POST_UPCALL` with `UPCALL_ANY_INSTRUCTION`), so a handler the process
 bound to its upcall class takes it, a compute-bound thread included
 ([docs/fault-handling.md](../../../docs/fault-handling.md) § Asynchronous Upcalls). When the thread
-cannot take it, procmgr applies the default the request names.
+cannot take it, procmgr applies the default the request names. On a handle that names a job, it
+interrupts every process of the job (§ Jobs).
 
 | Field | Meaning |
 |---|---|
@@ -2350,8 +2364,8 @@ its process handle, whose destroy default ends it.
 
 ### Label 44: `OBSERVE`
 
-Bind an observer of the process a handle names: an event queue procmgr posts the process's stops,
-continues and end to.
+Bind an observer of the process a handle names, or of the job a handle naming a job names (§ Jobs):
+an event queue procmgr posts the process's stops, continues and end to, or the job's.
 
 | Field | Meaning |
 |---|---|
@@ -2370,7 +2384,7 @@ in the tag word, and drops a post a full queue refuses, as the kernel drops a de
 |---|---|---|
 | 0..32 | code | An end's exit reason, truncated to 32 bits; the interrupt's code for `OBSERVE_CAUSE_INTERRUPTED`; the stated code of a stated end; 0 for any other stop and a continue |
 | 32..40 | event | `OBSERVE_EVENT_END` (1), `OBSERVE_EVENT_STOP` (2), `OBSERVE_EVENT_CONTINUE` (3) |
-| 40..48 | cause | `OBSERVE_CAUSE_EXITED` (1) and `OBSERVE_CAUSE_DESTROYED` (2) of an end, `OBSERVE_CAUSE_INTERRUPTED` (3) of an end or a stop an `INTERRUPT`'s default made, `OBSERVE_CAUSE_REQUESTED` (4) of a stop or a continue, `OBSERVE_CAUSE_SELF` (5) of a `STOP_SELF` |
+| 40..48 | cause | `OBSERVE_CAUSE_EXITED` (1) and `OBSERVE_CAUSE_DESTROYED` (2) of an end, `OBSERVE_CAUSE_INTERRUPTED` (3) of an end or a stop an `INTERRUPT`'s default made, `OBSERVE_CAUSE_REQUESTED` (4) of a stop or a continue, `OBSERVE_CAUSE_SELF` (5) of a `STOP_SELF`, `OBSERVE_CAUSE_JOB_ENDED` (6) of a job's end (§ Jobs) |
 | 48 | stated | `OBSERVE_STATED`: an end the process stated by `EXIT_AS` (§ Label 48), with the cause and code it stated |
 | 49..64 | | Zero |
 
@@ -2390,7 +2404,7 @@ with the process's entry, posts the end, and deletes their queue caps.
 | 2 | `OUT_OF_MEMORY` | procmgr's heap refused the observer |
 | 4 | `INVALID_BADGE` | The handle names no live process, or one a destroy has marked |
 | 7 | `INVALID_ARGUMENT` | `caps[0]` is no event queue cap carrying `RIGHTS_EQ_POST` |
-| 21 | `LIMIT` | The process has `OBSERVERS_MAX` observers already |
+| 21 | `LIMIT` | The process, or the job, has `OBSERVERS_MAX` observers already |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
 
 The cap of a refused request is deleted. svctest's `procmgr_job_control` phase binds observers
@@ -2568,6 +2582,177 @@ before the commit `VIEW_PENDING`, and a table past `GRANTED_MAX` `LIMIT`; is ref
 `MINT_VIEW_INSTALLER` over a launcher without `LAUNCHER_RIGHT_DESTROY` and over a job-control handle
 `UNAUTHORIZED`; and runs a child that finds the `session-launcher` fixture's SEND in its granted
 table by name, calls it, and reads a file of its app's bundle through `bundle_cap`
+([services/svctest/README.md](../../svctest/README.md)).
+
+### Label 51: `CONFIGURE_TREE`
+
+Configure the tree attributes of a process created on a session creator, before it starts, in
+rounds: each round stages one attribute, and a `TREE_COMMIT` round applies what the rounds staged
+(docs/process-lifecycle.md § Tree Attributes). The job-root mark is the one attribute: a process it
+marks is a job root, each create of which starts a job (§ Jobs).
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::CONFIGURE_TREE` (51) |
+| caller's cap | A session creator carrying `SESSION_RIGHT_CONFIGURE_TREE` (§ Session creator) |
+| cap[0] | A handle naming the process: a process, launcher or job-control handle, with any rights |
+| `data[0]` | The round: `TREE_JOB_ROOT` (1) stages the job-root mark, `TREE_COMMIT` (2) applies what is staged |
+
+The request gate admits it on a session creator with the right, one data word and one cap, and
+`procmgr_labels::TreeRound::decode` reads the round. procmgr deletes cap[0] whatever the outcome.
+The holder configures only a process its own session creator created: the process's parent is the
+holder, the process badge the creator's identity names, and the create was made on the creator. A
+start ends the configuration: what the rounds staged without a commit is dropped, and no round
+follows.
+
+**Reply (success):** `SUCCESS`. A commit that applies the job-root mark carries cap[0], the
+process's job root (§ Job root), minted under procmgr's table lock before the commit applies, so a
+failed mint leaves the configuration uncommitted. Any other round, and a commit with nothing
+staged, carries no cap.
+
+**Error codes**, in the order procmgr checks them:
+
+| Code | Name | Meaning |
+|---|---|---|
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: no session creator, no `SESSION_RIGHT_CONFIGURE_TREE`, or not one data word and one cap |
+| 7 | `INVALID_ARGUMENT` | `data[0]` is no round, or cap[0] is no process, launcher or job-control handle on procmgr's endpoint |
+| 4 | `INVALID_BADGE` | The process is not live, or a destroy has begun on it |
+| 13 | `UNAUTHORIZED` | The holder's session creator did not create the process |
+| 5 | `ALREADY_STARTED` | The process has started |
+| 31 | `COMMITTED` | The configuration is committed |
+| 7 | `INVALID_ARGUMENT` | A `TREE_JOB_ROOT` round with the mark staged already |
+| 2 | `OUT_OF_MEMORY` | The commit's mint of the job root failed |
+
+sessiond marks each session's leader a job root after its create and keeps the job root in the
+session ([services/sessiond/README.md](../../sessiond/README.md)). svctest's `procmgr_jobs` phase
+marks a leader it created on its own session creator, and is refused a round on a started leader
+`ALREADY_STARTED`, one after the commit `COMMITTED`, the mark staged twice `INVALID_ARGUMENT`,
+and a round on a process its creator did not create `UNAUTHORIZED`.
+
+### Job root
+
+A **job root** is badged with a badge of kind `procmgr_labels::JOB_ROOT` (kind 7) whose identity is
+the badge of the process `CONFIGURE_TREE` marked and whose rights are some of the two of
+`procmgr_labels::JOB_ROOT_RIGHTS`, below. A `CONFIGURE_TREE` commit that applies the mark replies
+one, a `SEND|GRANT` with both rights, to the marker alone; no other request mints one. procmgr's
+request gate decides every request on the kind against the handle table: it serves the label of
+each right it carries and refuses any other request with `ipc::gate::REQUEST_REFUSED`, deleting
+its caps. It names the jobs whose first process the root created while the root lives: once the
+root has ended, its jobs keep no root, and a request on it is refused `INVALID_BADGE`, whatever
+process later takes the badge.
+
+| Right | Bit | Label it is served |
+|---|---|---|
+| `JOB_ROOT_RIGHT_LIST` | 0 | `LIST_JOBS` (§ Label 52): one or two data words, no cap |
+| `JOB_ROOT_RIGHT_DESTROY` | 1 | `DESTROY_JOB` (§ Label 53): one data word, no cap |
+
+### Jobs
+
+procmgr keeps a job id on every process, `0` for none. A create from a job root starts a job: the
+child takes a fresh id and is the job's **first process**. Every other create takes its creator's
+id, and a re-parenting changes no id, so a job stays whole when its first process ends. Ids come
+from a counter of procmgr's, never reused in a boot, and no label carries one: a job is reached
+through a handle that names it, a job root's listing key, or nothing.
+
+procmgr keeps one record of a job while a process of the job lives or a create of one is in
+progress: 144 bytes and up to `OBSERVERS_MAX` (8) observers, charged to procmgr's node as the
+entry of a process is (§ Label 1). A job has at least one live process, so there are at most as
+many records as processes. While the record lives, no new process takes its first process's badge,
+so that badge names the job alone.
+
+A process, launcher or job-control handle whose identity is that badge **names the job**. A
+process's own procmgr cap (kind 0) names the process alone, so a first process's `STOP_SELF` or
+exit acts on itself. On a handle that names a job, each label below acts on the job, under the
+right it needs on that handle; every other label names the first process, and is refused
+`INVALID_BADGE` once that process has ended, as on any handle:
+
+- `STOP` and `CONTINUE` (§ Label 41, § Label 42) record the job's state and then act on each
+  member no destroy has marked, as on one process, each member's observers posted as for that
+  verb; the job's observers are posted one stop or continue, cause `OBSERVE_CAUSE_REQUESTED`,
+  when the verb changed the job's state. A verb on a job waits for the one before it on the same
+  job to end, so each member ends a verb in the state the job's last verb set. A member started
+  while its job is stopped starts held: `START_PROCESS` holds its space, as `STOP` holds it,
+  before its thread starts.
+- `INTERRUPT` (§ Label 43) is made on each member no destroy has marked, as on one process; the
+  reply is `INTERRUPT_DEFAULT_APPLIED` when a member's default applied, else `INTERRUPT_POSTED`.
+- `OBSERVE` (§ Label 44) binds an observer of the job, of which the job takes at most
+  `OBSERVERS_MAX` (8): it is posted each stop and continue of the job, and the job's end, an end
+  with cause `OBSERVE_CAUSE_JOB_ENDED` (6) and code 0, after the end of its last process.
+- `DESTROY_PROCESS` (§ Label 8) destroys the job as `DESTROY_JOB` does (§ Label 53).
+
+A member that ends while a verb on its job acts is passed over. Each verb on a job holds procmgr's
+table lock for its plan and for each member's own transition, never across a member's kernel call.
+
+### Label 52: `LIST_JOBS`
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::LIST_JOBS` (52) |
+| caller's cap | A job root carrying `JOB_ROOT_RIGHT_LIST` (§ Job root) |
+| `data[0]` | `0` to start the listing, `1` to resume after the key in `data[1]` |
+| `data[1]` | The cursor key when `data[0]` is `1` |
+| caps | none |
+
+Reply `SUCCESS` with `data[0]` = the page's count, then, for each job whose first process the root
+created and of which a process lives, above the cursor in ascending key order,
+`LIST_JOBS_WORDS_PER_ENTRY` (11) words, laid out as a `LIST_CHILDREN` entry (§ Label 27): the job's
+key, the name of its first process (kept after that process ends), and the job's pages
+(`procmgr_labels::pack_job_entry`, `unpack_job_entry`). A page holds at most `LIST_JOBS_PAGE` (5)
+entries; a page shorter than that ends the listing.
+
+A listing's first page draws a fresh key for every job of the root: a nonzero value below 2^47,
+unique among the keys of every live job, from `syscall::random_u64`, the source of procmgr's other
+unguessable values, which adds no kernel surface. A key of an earlier listing, or of another root,
+thereby names none of the root's jobs, and a key names no job id and no badge. A job a create
+starts between two pages of a listing carries no key of it and is absent from that listing.
+
+A job's pages are the subtree pages of its top members, the members whose parent is no member:
+every member is one of them or below exactly one of them, so the sum counts each member once, with
+the nodes its children and its sessions hold. procmgr reads each as `LIST_CHILDREN` reads a child's,
+one member at a time after it releases its table lock; a member that has ended meanwhile, or a
+failed query, counts `0`.
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 2 | `OUT_OF_MEMORY` | The key draw failed, gave no fresh key in 8 draws, or procmgr's heap refused the listing |
+| 4 | `INVALID_BADGE` | The root is no live job root |
+| 7 | `INVALID_ARGUMENT` | `data[0]` is other than 0 or 1, or the words are not its layout |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
+
+### Label 53: `DESTROY_JOB`
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::DESTROY_JOB` (53) |
+| caller's cap | A job root carrying `JOB_ROOT_RIGHT_DESTROY` (§ Job root) |
+| `data[0]` | A key of the root's latest listing (§ Label 52) |
+| caps | none |
+
+procmgr destroys every process of the job the key names, one member at a time, each with every
+process below it as `DESTROY_PROCESS` destroys it (§ Process Tree, **Subtree destroy**), until no
+member no destroy has marked is left. Each round first marks every create of the job in progress,
+whatever its creator, so its insert is refused: a create whose creator exited while it was in
+flight does not outlive the destroy. A create a member starts after a round's mark joins the job
+and is taken by a later round. The reply follows every teardown the destroy began, and the job's
+observers are posted its end after its last process's.
+
+**Reply (success):** `SUCCESS`.
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 4 | `INVALID_BADGE` | The root is no live job root |
+| 7 | `INVALID_ARGUMENT` | No live job of the root carries the key: a job that has ended, a key of an earlier listing, or one the root never gave |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
+
+svctest's `procmgr_jobs` phase lists the two jobs of a leader it marked, stops and continues one
+through the launcher of its first process before and after that process's exit, and checks that
+the verb reaches every member of that job and no other process; destroys it with `DESTROY_JOB`,
+its observer posted `OBSERVE_CAUSE_JOB_ENDED`; and is refused the ended job's key and a key of an
+earlier listing `INVALID_ARGUMENT`
 ([services/svctest/README.md](../../svctest/README.md)).
 
 ### Label 32: `MAKE_PRIVATE`

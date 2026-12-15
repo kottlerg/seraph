@@ -1,0 +1,984 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/procmgr/process-table/src/jobs.rs
+
+//! The jobs of the process tree and the tree configuration that makes a job
+//! root (docs/process-lifecycle.md § Jobs and Job Control, § Tree Attributes;
+//! services/procmgr/docs/ipc-interface.md § Label 51: `CONFIGURE_TREE`,
+//! § Label 52: `LIST_JOBS`, § Label 53: `DESTROY_JOB`).
+//!
+//! A job is a set of processes under one job id: a create by a process a
+//! tree configuration marked a job root draws a fresh id and starts a job
+//! whose first process is the child; every other create inherits its
+//! creator's id, and a re-parenting changes no id. procmgr keeps one record
+//! per job ([`Job`]) while a process of the job lives or a create of one is
+//! in progress, keyed by its first process's badge, which a handle naming the
+//! job carries as its identity and which no process takes while the record
+//! lives. The id is a counter of the table's, never reused in a boot and
+//! never on the wire.
+
+use alloc::vec::Vec;
+
+use ipc::procmgr_errors;
+use ipc::procmgr_labels::TreeRound;
+
+use crate::names::ProcessName;
+use crate::observers::{Observer, Observers};
+use crate::{InsertError, ProcessEntry, ProcessTable};
+
+/// The bits a listing key is drawn in: below bit 47, so no key is a
+/// bootstrap identity's or carries sessiond's session-key bit, and a key is
+/// as unguessable as a process badge.
+pub const JOB_KEY_MASK: u64 = (1u64 << 47) - 1;
+
+/// Draws of a key that may meet a live job's key before a listing gives up
+/// (`OUT_OF_MEMORY`): each meets one with a chance of the live jobs over
+/// 2^47, so the bound is never reached but by a random source that repeats.
+const KEY_DRAWS_MAX: usize = 8;
+
+/// One job: its id, its root, its first process, its listing key, its count
+/// of members and its observers.
+#[derive(Debug)]
+pub struct Job
+{
+    /// The job id, never `0`.
+    pub id: u64,
+    /// The badge of the job root whose create started the job; `0` once
+    /// the root has ended, so no later process of that badge lists it.
+    pub root: u64,
+    /// The badge of the job's first process, the identity of a handle naming
+    /// the job.
+    pub first: u64,
+    /// The key the root's latest listing gave the job; `0` before one.
+    pub key: u64,
+    /// The live entries and the creates in progress that carry the id; the
+    /// record goes when it reaches `0`.
+    members: usize,
+    /// Whether the last job verb was a `STOP`, so a member started from
+    /// then on starts held.
+    pub stopped: bool,
+    /// Whether a `STOP` or `CONTINUE` of the job is acting on its members
+    /// ([`ProcessTable::begin_job_verb`]); the next waits for its end, so
+    /// every member ends a verb in the state the job's last verb set.
+    busy: bool,
+    /// The first process's name, which a listing carries after its end.
+    pub name: ProcessName,
+    /// The job's observers (`OBSERVE` on a handle naming the job).
+    pub observers: Observers,
+}
+
+/// A job verb [`ProcessTable::begin_job_verb`] began: the job's id, the
+/// members to act on, and whether it changed the job's state, so the job's
+/// observers are posted its event.
+#[derive(Debug, PartialEq, Eq)]
+pub struct JobVerb
+{
+    /// The job's id, which [`ProcessTable::end_job_verb`] takes.
+    pub id: u64,
+    /// The badges of the members to act on ([`ProcessTable::job_members`]).
+    pub members: Vec<u64>,
+    /// Whether the verb changed whether the job is stopped.
+    pub changed: bool,
+}
+
+/// A verb on a job that sets its state ([`ProcessTable::begin_job_verb`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobVerbKind
+{
+    /// `STOP`: the job is stopped.
+    Stop,
+    /// `CONTINUE`: the job is not stopped.
+    Continue,
+}
+
+/// Whether a handle of kind `kind` names a job when its identity is a live
+/// job's first process's badge: a process handle, a launcher handle or a
+/// job-control handle, each a handle of the child it names. A process's own
+/// SEND (kind 0), whose identity is its own badge too,
+/// names the process alone, so a first process's `STOP_SELF` or exit acts
+/// on itself.
+#[must_use]
+pub fn names_job(kind: ipc::badge::Kind) -> bool
+{
+    use ipc::procmgr_labels::{JOB_CONTROL_HANDLE, LAUNCHER_HANDLE, PROCESS_HANDLE};
+    kind == PROCESS_HANDLE || kind == LAUNCHER_HANDLE || kind == JOB_CONTROL_HANDLE
+}
+
+/// A process's place in the jobs and the session trees
+/// (`ProcessEntry::tree`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreePlace
+{
+    /// The id of the process's job, `0` for none: a fresh one when its
+    /// creator is a job root, else its creator's ([`ProcessTable::join_job`]);
+    /// [`ProcessTable::insert`] sets it from the create's reservation.
+    pub job: u64,
+    /// Set when the process was created on a session creator
+    /// (`procmgr_labels::SESSION_CREATOR`): it roots a session tree, which
+    /// that creator's holder may configure (`CONFIGURE_TREE`,
+    /// [`ProcessTable::configure_tree`]). [`ProcessTable::insert`] sets it
+    /// from the create's reservation.
+    pub session_root: bool,
+    /// Set when a committed tree configuration marked the process a job
+    /// root: each of its creates starts a job of its own.
+    pub job_root: bool,
+    /// What the rounds of the process's tree configuration staged.
+    pub config: TreeConfig,
+}
+
+/// The tree configuration of a process a session creator created
+/// (`CONFIGURE_TREE`): what its rounds staged and whether it was committed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreeConfig
+{
+    /// A `TREE_JOB_ROOT` round staged the job-root mark.
+    job_root: bool,
+    /// A `TREE_COMMIT` round applied the configuration; no round follows.
+    committed: bool,
+}
+
+impl ProcessTable
+{
+    /// The job the child `first` of a create from `creator` joins, which the
+    /// reservation records ([`Self::reserve_badge`]): a fresh one, whose
+    /// record is made here, when the creator is a job root, else the
+    /// creator's, counted one more member; `0` for none.
+    pub(crate) fn join_job(&mut self, creator: u64, first: u64) -> Result<u64, InsertError>
+    {
+        let Some((job_root, id)) = self
+            .find_by_badge(creator)
+            .map(|c| (c.tree.job_root, c.tree.job))
+        else
+        {
+            return Ok(0);
+        };
+        if job_root
+        {
+            self.jobs
+                .try_reserve(1)
+                .map_err(|_| InsertError::OutOfMemory)?;
+            self.last_job = self.last_job.saturating_add(1);
+            self.jobs.push(Job {
+                id: self.last_job,
+                root: creator,
+                first,
+                key: 0,
+                members: 1,
+                stopped: false,
+                busy: false,
+                name: ProcessName::EMPTY,
+                observers: Observers::default(),
+            });
+            return Ok(self.last_job);
+        }
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id && id != 0)
+        {
+            job.members = job.members.saturating_add(1);
+        }
+        Ok(id)
+    }
+
+    /// Count one member less of the job `id` (`0`: none); when none is
+    /// left the record goes, and its observers are returned for the post of
+    /// its end, `OBSERVE_CAUSE_JOB_ENDED`.
+    pub(crate) fn leave_job(&mut self, id: u64) -> Vec<Observer>
+    {
+        let Some(idx) = self.jobs.iter().position(|j| j.id == id && id != 0)
+        else
+        {
+            return Vec::new();
+        };
+        let ended = self.jobs.get_mut(idx).is_some_and(|job| {
+            job.members = job.members.saturating_sub(1);
+            job.members == 0
+        });
+        if !ended
+        {
+            return Vec::new();
+        }
+        self.jobs.swap_remove(idx).observers.take()
+    }
+
+    /// Settle the jobs of `entry`, which its end took out of the table: it
+    /// leaves its job, whose observers are returned when it was the last
+    /// member ([`Self::leave_job`]), and a job root's jobs lose their root,
+    /// so a job-root cap of its badge names none of them.
+    pub fn settle_jobs(&mut self, entry: &ProcessEntry) -> Vec<Observer>
+    {
+        if entry.tree.job_root
+        {
+            self.jobs
+                .iter_mut()
+                .filter(|j| j.root == entry.badge)
+                .for_each(|j| j.root = 0);
+        }
+        self.leave_job(entry.tree.job)
+    }
+
+    /// The live job a handle of identity `first` names: the job whose first
+    /// process's badge it is, while a process of the job lives.
+    #[must_use]
+    pub fn job_named(&self, first: u64) -> Option<&Job>
+    {
+        self.jobs.iter().find(|j| j.first == first && first != 0)
+    }
+
+    /// The badges of the live members of the job `id` no destroy has
+    /// marked, in badge order; `OUT_OF_MEMORY` when the heap cannot hold
+    /// them.
+    ///
+    /// # Errors
+    /// `OUT_OF_MEMORY` when the heap refuses the list.
+    pub fn job_members(&self, id: u64) -> Result<Vec<u64>, u64>
+    {
+        let mut members = Vec::new();
+        for entry in self
+            .entries
+            .iter()
+            .filter(|e| e.tree.job == id && id != 0 && !e.doomed)
+        {
+            members
+                .try_reserve(1)
+                .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+            members.push(entry.badge);
+        }
+        Ok(members)
+    }
+
+    /// The badges of the top members of the job `id`: its live members whose
+    /// parent is no member, so every member is one of them or below exactly
+    /// one of them. Their subtrees' pages are the job's pages (`LIST_JOBS`).
+    ///
+    /// # Errors
+    /// `OUT_OF_MEMORY` when the heap refuses the list.
+    pub fn job_top_members(&self, id: u64) -> Result<Vec<u64>, u64>
+    {
+        let mut tops = Vec::new();
+        for entry in self.entries.iter().filter(|e| e.tree.job == id && id != 0)
+        {
+            let parent_member = self
+                .find_by_badge(entry.parent)
+                .is_some_and(|p| p.tree.job == id);
+            if !parent_member
+            {
+                tops.try_reserve(1)
+                    .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+                tops.push(entry.badge);
+            }
+        }
+        Ok(tops)
+    }
+
+    /// Bind `observer` to the job a handle of identity `first` names.
+    ///
+    /// # Errors
+    /// `INVALID_BADGE` when it names no live job; `LIMIT` at
+    /// [`crate::observers::OBSERVERS_MAX`]; `OUT_OF_MEMORY` when the heap
+    /// refuses it. The caller keeps the queue of a refused observer.
+    pub fn observe_job(&mut self, first: u64, observer: Observer) -> Result<(), u64>
+    {
+        let job = self
+            .jobs
+            .iter_mut()
+            .find(|j| j.first == first && first != 0)
+            .ok_or(procmgr_errors::INVALID_BADGE)?;
+        job.observers
+            .add(observer)
+            .map_err(crate::observers::ObserveRefusal::code)
+    }
+
+    /// Begin a `STOP` or a `CONTINUE` (`verb`) of the job
+    /// a handle of identity `first` names: record the job's state, so a
+    /// member started from then on starts as it says, and take the members
+    /// to act on. `Ok(None)` while another verb of the job is acting
+    /// ([`Self::end_job_verb`] ends it): the caller waits and asks again.
+    ///
+    /// # Errors
+    /// `INVALID_BADGE` when `first` names no live job; `OUT_OF_MEMORY`
+    /// when the heap cannot hold the members, with nothing changed.
+    pub fn begin_job_verb(&mut self, first: u64, verb: JobVerbKind)
+    -> Result<Option<JobVerb>, u64>
+    {
+        let stopped = verb == JobVerbKind::Stop;
+        let (id, busy) = self
+            .job_named(first)
+            .map(|j| (j.id, j.busy))
+            .ok_or(procmgr_errors::INVALID_BADGE)?;
+        if busy
+        {
+            return Ok(None);
+        }
+        let members = self.job_members(id)?;
+        let job = self
+            .jobs
+            .iter_mut()
+            .find(|j| j.id == id)
+            .ok_or(procmgr_errors::INVALID_BADGE)?;
+        let changed = job.stopped != stopped;
+        job.stopped = stopped;
+        job.busy = true;
+        Ok(Some(JobVerb {
+            id,
+            members,
+            changed,
+        }))
+    }
+
+    /// End the verb [`Self::begin_job_verb`] began on the job `id`; a job
+    /// that has ended since changes nothing.
+    pub fn end_job_verb(&mut self, id: u64)
+    {
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id && id != 0)
+        {
+            job.busy = false;
+        }
+    }
+
+    /// A live member of the job `id` no destroy has marked, the next a
+    /// destroy of the job takes; `None` when none is left.
+    #[must_use]
+    pub fn next_job_member(&self, id: u64) -> Option<u64>
+    {
+        self.entries
+            .iter()
+            .find(|e| e.tree.job == id && id != 0 && !e.doomed)
+            .map(|e| e.badge)
+    }
+
+    /// Mark every create in progress that joins the job `id` doomed, so
+    /// its insert is refused ([`Self::insert`]) and the job ends with its
+    /// release, whatever its creator: a create whose creator ended in flight
+    /// is in no subtree a destroy of a member marks. Returns whether one was
+    /// marked.
+    pub fn doom_job_creates(&mut self, id: u64) -> bool
+    {
+        let mut doomed = false;
+        for pending in self.pending.iter_mut().filter(|p| p.job == id && id != 0)
+        {
+            pending.doomed = true;
+            doomed = true;
+        }
+        doomed
+    }
+
+    /// Whether the job of the live process `badge` was stopped by its last
+    /// job verb, so its start starts it held.
+    #[must_use]
+    pub fn job_stopped(&self, badge: u64) -> bool
+    {
+        self.find_by_badge(badge).is_some_and(|entry| {
+            self.jobs
+                .iter()
+                .any(|j| j.id == entry.tree.job && entry.tree.job != 0 && j.stopped)
+        })
+    }
+
+    /// The observers of the job `id`, for the post of a job verb.
+    pub fn job_observers(&self, id: u64) -> impl Iterator<Item = &Observer>
+    {
+        self.jobs
+            .iter()
+            .filter(move |j| j.id == id && id != 0)
+            .flat_map(|j| j.observers.iter())
+    }
+
+    /// Whether `root` is a live process a tree configuration marked a job
+    /// root.
+    fn is_job_root(&self, root: u64) -> bool
+    {
+        self.find_by_badge(root).is_some_and(|e| e.tree.job_root)
+    }
+
+    /// One page of the listing of the jobs of the job root `root` after the
+    /// key `after` (`None`: the listing's first page), in ascending key
+    /// order, into `out`: each job's key, id and first process's name.
+    /// Returns the count written. The first page draws a fresh key for each
+    /// of the root's jobs from `draw`, masked to [`JOB_KEY_MASK`], nonzero
+    /// and unique among the keys of every live job, so a key of an earlier
+    /// listing, or another root's, names none of this root's jobs. A job made
+    /// between two pages carries no key of this listing and is not listed.
+    ///
+    /// # Errors
+    /// `INVALID_BADGE` when `root` is no live job root; `OUT_OF_MEMORY`
+    /// when `draw` fails, or gives no fresh key in [`KEY_DRAWS_MAX`] draws.
+    pub fn list_jobs(
+        &mut self,
+        root: u64,
+        after: Option<u64>,
+        mut draw: impl FnMut() -> Option<u64>,
+        out: &mut [(u64, u64, ProcessName)],
+    ) -> Result<usize, u64>
+    {
+        if !self.is_job_root(root)
+        {
+            return Err(procmgr_errors::INVALID_BADGE);
+        }
+        if after.is_none()
+        {
+            for idx in 0..self.jobs.len()
+            {
+                if self.jobs.get(idx).is_none_or(|j| j.root != root)
+                {
+                    continue;
+                }
+                let key = self.fresh_key(&mut draw)?;
+                if let Some(job) = self.jobs.get_mut(idx)
+                {
+                    job.key = key;
+                }
+            }
+        }
+        let mut cursor = after.unwrap_or(0);
+        let mut count = 0usize;
+        for slot in out.iter_mut()
+        {
+            let Some(next) = self
+                .jobs
+                .iter()
+                .filter(|j| j.root == root && j.key > cursor)
+                .min_by_key(|j| j.key)
+            else
+            {
+                break;
+            };
+            *slot = (next.key, next.id, next.name);
+            cursor = next.key;
+            // `count` counts the slots of `out`, so it cannot overflow.
+            count = count.saturating_add(1);
+        }
+        Ok(count)
+    }
+
+    /// A key no live job carries, nonzero, within [`JOB_KEY_MASK`].
+    fn fresh_key(&self, draw: &mut impl FnMut() -> Option<u64>) -> Result<u64, u64>
+    {
+        for _ in 0..KEY_DRAWS_MAX
+        {
+            let key = draw().ok_or(procmgr_errors::OUT_OF_MEMORY)? & JOB_KEY_MASK;
+            if key != 0 && self.jobs.iter().all(|j| j.key != key)
+            {
+                return Ok(key);
+            }
+        }
+        Err(procmgr_errors::OUT_OF_MEMORY)
+    }
+
+    /// The id of the live job of the job root `root` the root's latest
+    /// listing gave the key `key`.
+    ///
+    /// # Errors
+    /// `INVALID_BADGE` when `root` is no live job root; `INVALID_ARGUMENT`
+    /// when no live job of it carries the key.
+    pub fn job_of_key(&self, root: u64, key: u64) -> Result<u64, u64>
+    {
+        if !self.is_job_root(root)
+        {
+            return Err(procmgr_errors::INVALID_BADGE);
+        }
+        self.jobs
+            .iter()
+            .find(|j| j.root == root && j.key == key && key != 0)
+            .map(|j| j.id)
+            .ok_or(procmgr_errors::INVALID_ARGUMENT)
+    }
+
+    /// Serve one `CONFIGURE_TREE` round from the session creator held by
+    /// `holder` for the process `target`. A commit that applies the
+    /// job-root mark first calls `mint`, which mints the job root the reply
+    /// carries; its refusal is the round's, with nothing changed. Returns
+    /// whether the commit applied the mark (and `mint` made the cap).
+    ///
+    /// # Errors
+    /// In the order checked: `INVALID_BADGE` when `target` names no live
+    /// process, or one a destroy has marked; `UNAUTHORIZED` when the holder
+    /// did not create it on its session creator (its parent is not the
+    /// holder, or it was not created on the kind); `ALREADY_STARTED` after
+    /// its start; `COMMITTED` after its commit; `INVALID_ARGUMENT` for the
+    /// mark staged twice; `mint`'s code.
+    pub fn configure_tree(
+        &mut self,
+        holder: u64,
+        target: u64,
+        round: TreeRound,
+        mint: impl FnOnce() -> Result<(), u64>,
+    ) -> Result<bool, u64>
+    {
+        let entry = self
+            .find_mut_by_badge(target)
+            .filter(|e| !e.doomed)
+            .ok_or(procmgr_errors::INVALID_BADGE)?;
+        if entry.parent != holder || holder == 0 || !entry.tree.session_root
+        {
+            return Err(procmgr_errors::UNAUTHORIZED);
+        }
+        if entry.started
+        {
+            return Err(procmgr_errors::ALREADY_STARTED);
+        }
+        if entry.tree.config.committed
+        {
+            return Err(procmgr_errors::COMMITTED);
+        }
+        match round
+        {
+            TreeRound::JobRoot if entry.tree.config.job_root =>
+            {
+                Err(procmgr_errors::INVALID_ARGUMENT)
+            }
+            TreeRound::JobRoot =>
+            {
+                entry.tree.config.job_root = true;
+                Ok(false)
+            }
+            TreeRound::Commit =>
+            {
+                let marked = entry.tree.config.job_root;
+                if marked
+                {
+                    mint()?;
+                }
+                entry.tree.config.committed = true;
+                entry.tree.job_root = marked;
+                Ok(marked)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+    use crate::names::NameCapture;
+    use crate::tests::entry_with_badge;
+    use crate::{CreateOn, ProcessTable};
+
+    const HOLDER: u64 = 0x10;
+    const LEADER: u64 = 0x20;
+
+    fn named(name: &[u8]) -> ProcessName
+    {
+        let mut capture = NameCapture::default();
+        capture.feed(name);
+        capture.feed(&[0]);
+        capture.name()
+    }
+
+    /// Create `badge` from `creator` as procmgr does: reserve, then insert.
+    fn create(table: &mut ProcessTable, badge: u64, creator: u64, on: CreateOn)
+    {
+        assert_eq!(table.reserve_badge(badge, creator, on), Ok(()));
+        let entry = ProcessEntry {
+            name: named(&badge.to_le_bytes()[..1]),
+            ..entry_with_badge(badge)
+        };
+        assert_eq!(table.insert(entry), Ok(()));
+    }
+
+    /// End `badge` as a reap does; returns the observers of a job it ended.
+    fn end(table: &mut ProcessTable, badge: u64) -> Vec<Observer>
+    {
+        let entry = table.take_ended(badge, |_| {}).expect("live entry");
+        table.settle_jobs(&entry)
+    }
+
+    fn job_of(table: &ProcessTable, badge: u64) -> u64
+    {
+        table.find_by_badge(badge).map_or(0, |e| e.tree.job)
+    }
+
+    /// The holder, a session root it created, marked a job root by a
+    /// committed configuration.
+    fn table_with_root() -> ProcessTable
+    {
+        let mut table = ProcessTable::new();
+        assert_eq!(table.insert(entry_with_badge(HOLDER)), Ok(()));
+        create(&mut table, LEADER, HOLDER, CreateOn::SessionCreator);
+        let staged = table.configure_tree(HOLDER, LEADER, TreeRound::JobRoot, || {
+            panic!("a stage mints nothing")
+        });
+        assert_eq!(staged, Ok(false));
+        assert_eq!(
+            table.configure_tree(HOLDER, LEADER, TreeRound::Commit, || Ok(())),
+            Ok(true)
+        );
+        table
+    }
+
+    fn observer(queue: u64) -> Observer
+    {
+        Observer {
+            queue,
+            correlator: queue,
+        }
+    }
+
+    fn listing(
+        table: &mut ProcessTable,
+        root: u64,
+        keys: &mut impl Iterator<Item = u64>,
+    ) -> Vec<(u64, u64)>
+    {
+        let mut out = [(0, 0, ProcessName::EMPTY); 4];
+        let count = table
+            .list_jobs(root, None, || keys.next(), &mut out)
+            .expect("a live root lists");
+        out.iter()
+            .take(count)
+            .map(|&(key, id, _)| (key, id))
+            .collect()
+    }
+
+    // Defect caught: a job root's creates sharing a job id, a member's create
+    // drawing a fresh id, the root itself in a job of its own, or a job named
+    // other than after its first process.
+    #[test]
+    fn a_job_roots_creates_start_jobs_and_their_creates_inherit_them()
+    {
+        let mut table = table_with_root();
+        assert_eq!(job_of(&table, LEADER), 0);
+        create(&mut table, 0x30, LEADER, CreateOn::Other);
+        create(&mut table, 0x40, LEADER, CreateOn::Other);
+        create(&mut table, 0x31, 0x30, CreateOn::Other);
+        create(&mut table, 0x32, 0x31, CreateOn::Other);
+        let (a, b) = (job_of(&table, 0x30), job_of(&table, 0x40));
+        assert!(a != 0 && b != 0 && a != b);
+        assert_eq!(job_of(&table, 0x31), a);
+        assert_eq!(job_of(&table, 0x32), a);
+        assert_eq!(
+            table.job_named(0x30).map(|j| (j.id, j.root)),
+            Some((a, LEADER))
+        );
+        assert_eq!(table.job_named(0x30).map(|j| j.name), Some(named(&[0x30])));
+        assert!(table.job_named(0x31).is_none());
+        assert_eq!(table.job_members(a), Ok(vec![0x30, 0x31, 0x32]));
+        // A process created outside a job root's tree is in no job.
+        create(&mut table, 0x50, HOLDER, CreateOn::Other);
+        create(&mut table, 0x51, 0x50, CreateOn::Other);
+        assert_eq!(job_of(&table, 0x51), 0);
+    }
+
+    // Defect caught: a job ended, or its first badge handed to a new
+    // process, while a member lives; a member re-parented out of its job or
+    // counted twice in the job's pages; the job's end not handed over when
+    // its last member, a create in progress among them, ends.
+    #[test]
+    fn a_job_lives_until_its_last_member_and_a_reparented_member_counts_once()
+    {
+        let mut table = table_with_root();
+        create(&mut table, 0x30, LEADER, CreateOn::Other);
+        create(&mut table, 0x31, 0x30, CreateOn::Other);
+        create(&mut table, 0x32, 0x31, CreateOn::Other);
+        let a = job_of(&table, 0x30);
+        assert_eq!(table.observe_job(0x30, observer(0x900)), Ok(()));
+        assert_eq!(table.job_top_members(a), Ok(vec![0x30]));
+        // The first process ends: its child takes the root as its parent and
+        // keeps its job, and is a top member, the only one.
+        assert_eq!(end(&mut table, 0x30), []);
+        assert_eq!(
+            table.find_by_badge(0x31).map(|e| (e.parent, e.tree.job)),
+            Some((LEADER, a))
+        );
+        assert_eq!(table.job_top_members(a), Ok(vec![0x31]));
+        assert!(table.job_named(0x30).is_some());
+        assert!(table.badge_in_use(0x30));
+        assert_eq!(
+            table.reserve_badge(0x30, LEADER, CreateOn::Other),
+            Err(InsertError::BadgeInUse)
+        );
+        // A member whose member parent ends is a top member beside the other.
+        assert_eq!(end(&mut table, 0x31), []);
+        assert_eq!(table.job_top_members(a), Ok(vec![0x32]));
+        // A create in progress keeps the job alive past its creator.
+        assert_eq!(table.reserve_badge(0x33, 0x32, CreateOn::Other), Ok(()));
+        assert_eq!(end(&mut table, 0x32), []);
+        assert!(table.job_named(0x30).is_some());
+        assert_eq!(table.release_badge(0x33), vec![observer(0x900)]);
+        assert!(table.job_named(0x30).is_none());
+        assert!(!table.badge_in_use(0x30));
+    }
+
+    // Defect caught: a destroy of a job that leaves a create of the job in
+    // progress, whose creator ended in flight, to complete after the destroy
+    // answered, so the job outlives it.
+    #[test]
+    fn a_job_destroy_dooms_the_jobs_creates_in_progress()
+    {
+        let mut table = table_with_root();
+        create(&mut table, 0x30, LEADER, CreateOn::Other);
+        create(&mut table, 0x31, 0x30, CreateOn::Other);
+        let a = job_of(&table, 0x30);
+        assert_eq!(table.observe_job(0x30, observer(0x900)), Ok(()));
+        assert_eq!(table.reserve_badge(0x34, 0x31, CreateOn::Other), Ok(()));
+        // The creator and the first process exit: the create is in no
+        // member's subtree, and no live member is left to destroy.
+        assert_eq!(end(&mut table, 0x31), []);
+        assert_eq!(end(&mut table, 0x30), []);
+        assert_eq!(table.next_job_member(a), None);
+        assert!(table.job_named(0x30).is_some());
+        assert!(table.doom_job_creates(a));
+        assert_eq!(
+            table.insert(entry_with_badge(0x34)),
+            Err(InsertError::CreatorEnded)
+        );
+        assert_eq!(table.release_badge(0x34), vec![observer(0x900)]);
+        assert!(table.job_named(0x30).is_none());
+        // A job with no create in progress dooms nothing, nor another job's.
+        create(&mut table, 0x40, LEADER, CreateOn::Other);
+        assert_eq!(table.reserve_badge(0x41, LEADER, CreateOn::Other), Ok(()));
+        assert!(!table.doom_job_creates(job_of(&table, 0x40)));
+        assert!(!table.doom_job_creates(0));
+    }
+
+    // Defect caught: a job's end posted while a member lives, or not at all
+    // when its last member ends; an ended root still listing its jobs.
+    #[test]
+    fn the_last_members_end_hands_over_the_jobs_observers_and_a_roots_end_unlists()
+    {
+        let mut table = table_with_root();
+        create(&mut table, 0x30, LEADER, CreateOn::Other);
+        create(&mut table, 0x31, 0x30, CreateOn::Other);
+        assert_eq!(table.observe_job(0x30, observer(0x900)), Ok(()));
+        assert_eq!(
+            table.observe_job(0x31, observer(0x901)),
+            Err(procmgr_errors::INVALID_BADGE)
+        );
+        assert_eq!(end(&mut table, 0x31), []);
+        assert_eq!(end(&mut table, 0x30), vec![observer(0x900)]);
+        create(&mut table, 0x40, LEADER, CreateOn::Other);
+        let mut keys = [5, 6].into_iter();
+        assert_eq!(listing(&mut table, LEADER, &mut keys).len(), 1);
+        let leader = table.take_ended(LEADER, |_| {}).expect("live root");
+        let _ = table.settle_jobs(&leader);
+        assert!(table.job_named(0x40).is_some_and(|j| j.root == 0));
+        let mut out = [(0, 0, ProcessName::EMPTY); 4];
+        assert_eq!(
+            table.list_jobs(LEADER, None, || Some(9), &mut out),
+            Err(procmgr_errors::INVALID_BADGE)
+        );
+        assert_eq!(
+            table.job_of_key(LEADER, 5),
+            Err(procmgr_errors::INVALID_BADGE)
+        );
+    }
+
+    // Defect caught: a listing key reused across live jobs, zero, or past
+    // 47 bits; a key surviving the next listing's first page; a page out of
+    // key order or resuming at the wrong job; another root's job listed.
+    #[test]
+    fn listing_keys_are_fresh_unique_and_redrawn_at_each_first_page()
+    {
+        let mut table = table_with_root();
+        create(&mut table, 0x30, LEADER, CreateOn::Other);
+        create(&mut table, 0x40, LEADER, CreateOn::Other);
+        create(&mut table, 0x50, LEADER, CreateOn::Other);
+        let (a, b, c) = (
+            job_of(&table, 0x30),
+            job_of(&table, 0x40),
+            job_of(&table, 0x50),
+        );
+        // A zero draw and a repeated draw are drawn again; the mask is applied.
+        let mut keys = [0, 7, 7, (1 << 47) | 3, 2].into_iter();
+        let first = listing(&mut table, LEADER, &mut keys);
+        let ids: Vec<u64> = first.iter().map(|&(_, id)| id).collect();
+        assert_eq!(
+            first.iter().map(|&(key, _)| key).collect::<Vec<_>>(),
+            vec![2, 3, 7]
+        );
+        assert_eq!(ids, vec![c, b, a]);
+        assert_eq!(table.job_of_key(LEADER, 7), Ok(a));
+        // A resumed page starts after its key and draws nothing.
+        let mut out = [(0, 0, ProcessName::EMPTY); 4];
+        let count = table
+            .list_jobs(
+                LEADER,
+                Some(3),
+                || panic!("a resumed page draws no key"),
+                &mut out,
+            )
+            .expect("a live root lists");
+        assert_eq!((count, out[0].0), (1, 7));
+        // A job made between two pages carries no key of the listing.
+        create(&mut table, 0x60, LEADER, CreateOn::Other);
+        let count = table
+            .list_jobs(
+                LEADER,
+                Some(0),
+                || panic!("a resumed page draws no key"),
+                &mut out,
+            )
+            .expect("a live root lists");
+        assert_eq!(count, 3);
+        // The next listing's first page redraws every key.
+        let mut keys = [11, 12, 13, 14].into_iter();
+        assert_eq!(listing(&mut table, LEADER, &mut keys).len(), 4);
+        assert_eq!(
+            table.job_of_key(LEADER, 7),
+            Err(procmgr_errors::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            table.job_of_key(LEADER, 0),
+            Err(procmgr_errors::INVALID_ARGUMENT)
+        );
+        assert_eq!(table.job_of_key(LEADER, 11), Ok(a));
+        // Draws that never give a fresh key, and a failed draw, fail the page.
+        let mut out = [(0, 0, ProcessName::EMPTY); 4];
+        assert_eq!(
+            table.list_jobs(LEADER, None, || Some(12), &mut out),
+            Err(procmgr_errors::OUT_OF_MEMORY)
+        );
+        assert_eq!(
+            table.list_jobs(LEADER, None, || None, &mut out),
+            Err(procmgr_errors::OUT_OF_MEMORY)
+        );
+        // A process that is no job root lists nothing.
+        assert_eq!(
+            table.list_jobs(0x30, None, || Some(1), &mut out),
+            Err(procmgr_errors::INVALID_BADGE)
+        );
+    }
+
+    // Defect caught: a tree configuration accepted from another holder, for
+    // a process not created on a session creator, after its start or its
+    // commit; a refusal checked out of order; a mark applied with no job
+    // root minted, or a failed mint leaving the configuration committed.
+    #[test]
+    fn a_tree_configuration_is_refused_in_order_and_commits_once()
+    {
+        let mut table = ProcessTable::new();
+        assert_eq!(table.insert(entry_with_badge(HOLDER)), Ok(()));
+        create(&mut table, LEADER, HOLDER, CreateOn::SessionCreator);
+        create(&mut table, 0x21, HOLDER, CreateOn::Other);
+        let ok = || Ok(());
+        assert_eq!(
+            table.configure_tree(HOLDER, 0x99, TreeRound::JobRoot, ok),
+            Err(procmgr_errors::INVALID_BADGE)
+        );
+        assert_eq!(
+            table.configure_tree(0x77, LEADER, TreeRound::JobRoot, ok),
+            Err(procmgr_errors::UNAUTHORIZED)
+        );
+        assert_eq!(
+            table.configure_tree(HOLDER, 0x21, TreeRound::JobRoot, ok),
+            Err(procmgr_errors::UNAUTHORIZED)
+        );
+        assert_eq!(
+            table.configure_tree(HOLDER, LEADER, TreeRound::JobRoot, ok),
+            Ok(false)
+        );
+        assert_eq!(
+            table.configure_tree(HOLDER, LEADER, TreeRound::JobRoot, ok),
+            Err(procmgr_errors::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            table.configure_tree(HOLDER, LEADER, TreeRound::Commit, || {
+                Err(procmgr_errors::OUT_OF_MEMORY)
+            }),
+            Err(procmgr_errors::OUT_OF_MEMORY)
+        );
+        assert!(
+            table
+                .find_by_badge(LEADER)
+                .is_some_and(|e| !e.tree.job_root)
+        );
+        assert_eq!(
+            table.configure_tree(HOLDER, LEADER, TreeRound::Commit, ok),
+            Ok(true)
+        );
+        assert!(table.find_by_badge(LEADER).is_some_and(|e| e.tree.job_root));
+        assert_eq!(
+            table.configure_tree(HOLDER, LEADER, TreeRound::Commit, ok),
+            Err(procmgr_errors::COMMITTED)
+        );
+        // A commit with nothing staged mints nothing; after the start every
+        // round is refused, before the commit's own refusal.
+        create(&mut table, 0x22, HOLDER, CreateOn::SessionCreator);
+        assert_eq!(
+            table.configure_tree(HOLDER, 0x22, TreeRound::Commit, || panic!("nothing staged")),
+            Ok(false)
+        );
+        if let Some(entry) = table.find_mut_by_badge(0x22)
+        {
+            entry.started = true;
+        }
+        assert_eq!(
+            table.configure_tree(HOLDER, 0x22, TreeRound::JobRoot, ok),
+            Err(procmgr_errors::ALREADY_STARTED)
+        );
+        // A destroy's mark reads as no live process.
+        assert!(table.doom_subtree(LEADER));
+        assert_eq!(
+            table.configure_tree(HOLDER, LEADER, TreeRound::Commit, ok),
+            Err(procmgr_errors::INVALID_BADGE)
+        );
+    }
+
+    // Defect caught: two verbs of one job acting at once, a verb's state not
+    // recorded for a member started later, or the job's observers posted a
+    // verb that changed nothing.
+    #[test]
+    fn job_verbs_record_the_jobs_state_one_at_a_time()
+    {
+        let mut table = table_with_root();
+        create(&mut table, 0x30, LEADER, CreateOn::Other);
+        create(&mut table, 0x31, 0x30, CreateOn::Other);
+        let a = job_of(&table, 0x30);
+        let begun = table.begin_job_verb(0x30, JobVerbKind::Stop);
+        assert_eq!(
+            begun,
+            Ok(Some(JobVerb {
+                id: a,
+                members: vec![0x30, 0x31],
+                changed: true,
+            }))
+        );
+        assert!(table.job_stopped(0x31));
+        assert_eq!(table.begin_job_verb(0x30, JobVerbKind::Continue), Ok(None));
+        table.end_job_verb(a);
+        let again = table.begin_job_verb(0x30, JobVerbKind::Stop);
+        assert!(again.is_ok_and(|v| v.is_some_and(|v| !v.changed)));
+        table.end_job_verb(a);
+        assert!(
+            table
+                .begin_job_verb(0x30, JobVerbKind::Continue)
+                .is_ok_and(|v| v.is_some_and(|v| v.changed))
+        );
+        assert!(!table.job_stopped(0x31));
+        assert!(!table.job_stopped(LEADER));
+        assert_eq!(
+            table.begin_job_verb(0x31, JobVerbKind::Stop),
+            Err(procmgr_errors::INVALID_BADGE)
+        );
+        assert_eq!(table.next_job_member(a), Some(0x30));
+    }
+
+    // Defect caught: a process's own SEND, or a kind that names no child,
+    // reading as a handle of the job its badge's process is the first of.
+    #[test]
+    fn only_a_handle_of_a_child_names_a_job()
+    {
+        use ipc::badge::Kind;
+        use ipc::procmgr_labels::{
+            JOB_CONTROL_HANDLE, JOB_ROOT, LAUNCHER_HANDLE, PROCESS_HANDLE, SESSION_CREATOR,
+            VIEW_INSTALLER,
+        };
+        for kind in [PROCESS_HANDLE, LAUNCHER_HANDLE, JOB_CONTROL_HANDLE]
+        {
+            assert!(names_job(kind));
+        }
+        for kind in [Kind::new::<0>(), SESSION_CREATOR, VIEW_INSTALLER, JOB_ROOT]
+        {
+            assert!(!names_job(kind));
+        }
+    }
+
+    /// The size services/procmgr/docs/ipc-interface.md § Jobs and
+    /// services/memmgr/docs/memory-pool.md (Server-side charges) state for
+    /// procmgr's record of a job: a change here changes those figures.
+    #[test]
+    fn the_job_record_has_the_documented_size()
+    {
+        assert_eq!(core::mem::size_of::<Job>(), 144);
+    }
+}

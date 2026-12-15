@@ -49,8 +49,10 @@ For each session sessiond makes a budget node under its own with memmgr's `CREAT
 outside the system reserve, and creates the leader on its session creator from the file `argv[1]`
 names:
 suspended, contained, charged to that node, at priority 5 with a band ceiling of 5, with the
-interface's queue as its death relay. The interface then hands over the leader's three pipes, which
-sessiond installs with procmgr's `CONFIGURE_PIPE`, and asks sessiond to start the session:
+interface's queue as its death relay, and marks it a job root with procmgr's `CONFIGURE_TREE` on the
+same session creator, keeping the job root the commit returns in the session; a leader the mark
+refuses is destroyed and the open refused. The interface then hands over the leader's three pipes,
+which sessiond installs with procmgr's `CONFIGURE_PIPE`, and asks sessiond to start the session:
 sessiond hands the leader a copy of its own namespace root with no working directory, and starts
 it. The wire exchange is [docs/ipc-interface.md](docs/ipc-interface.md)'s.
 
@@ -82,12 +84,13 @@ creates it contained.
 sessiond is the stop source of the program class
 ([docs/session-supervision.md](../../docs/session-supervision.md) § Stop Sources). Through the
 stop-kind SEND svcmgr hands a stop-authority holder, on sessiond's stop endpoint, it lists each
-started session, ranked `rank_session(0)` (`2^32`), with its node's subtree pages, and each child of
-a session's leader, a job, ranked `rank_job(0)` (0), with the subtree pages procmgr's
-`LIST_CHILDREN` reports. It stops a session by destroying its leader, and a job with `DESTROY_CHILD`
-on its leader's handle. It opens no session while memmgr's pressure level reads `CRITICAL`: a
-session opened then would be a fresh candidate oomd stops before any service, so an interface that
-reopened its stopped session would undo the stop.
+started session, ranked `rank_session(0)` (`2^32`), with its node's subtree pages, and each job a
+session's leader started, ranked `rank_job(0)` (0), under the key and with the pages procmgr's
+`LIST_JOBS` reports on the session's job root. It stops a session by destroying its leader, and a
+job with `DESTROY_JOB` on the job root of the session whose listing gave its key. It opens no
+session while memmgr's pressure level reads `CRITICAL`: a session opened then would be a fresh
+candidate oomd stops before any service, so an interface that reopened its stopped session would
+undo the stop.
 
 Three service threads wait on one wait set over the service endpoint, the bootstrap endpoint, the
 death queues and each interface's end queue, and each sends its reply before it waits again. The
@@ -212,7 +215,7 @@ and its Kani proofs cover the owner registry's format and rules
 | [docs/owner-registry.md](docs/owner-registry.md) | Owners' keys, the owner registry's format and rules |
 | [docs/filesystem-layout.md](../../docs/filesystem-layout.md) | § Owners: owners and their identifiers |
 | [docs/session-supervision.md](../../docs/session-supervision.md) | Sessions, sessiond, attribution, stop sources |
-| [services/procmgr/docs/ipc-interface.md](../procmgr/docs/ipc-interface.md) | `CREATE_PROCESS`, `CONFIGURE_PIPE`, `CONFIGURE_NAMESPACE`, `LIST_CHILDREN`, `DESTROY_CHILD`, `REGISTER_END_QUEUE` |
+| [services/procmgr/docs/ipc-interface.md](../procmgr/docs/ipc-interface.md) | `CREATE_PROCESS`, `CONFIGURE_PIPE`, `CONFIGURE_NAMESPACE`, `CONFIGURE_TREE`, `LIST_JOBS`, `DESTROY_JOB`, `REGISTER_END_QUEUE` |
 | [services/memmgr/docs/ipc-interface.md](../memmgr/docs/ipc-interface.md) | § Node Handles |
 | [services/svcmgr/docs/service-definitions.md](../svcmgr/docs/service-definitions.md) | `provides`, `stop_source`, `stop_endpoint`, `reserve` |
 | [services/oomd/docs/operation.md](../oomd/docs/operation.md) | The stop sources and the order oomd stops in |

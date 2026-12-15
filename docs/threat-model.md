@@ -214,12 +214,25 @@ service executes as built, since procmgr verified it.
   which the system trusts as itself ([supervision.md](supervision.md) § Fatal Services), and init
   creates them. svcmgr alone sets the flag, for a service whose svcmgr recipe asks for it (sessiond,
   and in the svctest boot a test fixture), and no create made on one can ask for another. Its
-  request gate serves it the create labels alone, as the create of the process it names, so it
-  carries no authority over that process's children beyond its holder's own but one: a
-  `CREATE_FROM_APP` on it with its hidden-entry right starts an app's hidden entry whatever its
-  holder's identity
+  request gate serves it the create labels, as the create of the process it names, the mint of a
+  view installer, and `CONFIGURE_TREE`, which configures only a process the same creator created,
+  before its start, so it carries no authority over that process's children beyond its holder's
+  own but one: a `CREATE_FROM_APP` on it with its hidden-entry right starts an app's hidden entry
+  whatever its holder's identity
   ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Session
   creator; `procmgr_labels::SESSION_CREATOR`).
+- procmgr's job root adds no authority over a process its holder could not already end: only the
+  commit of a `CONFIGURE_TREE` that marks a process its holder's session creator created mints
+  one, to that holder, and it is served `LIST_JOBS` and `DESTROY_JOB` alone, over the jobs whose
+  first process the marked process created, every process of which is below it while it lives. A
+  listing key is a fresh random value below 2^47, redrawn at each listing's first page, so it names
+  no job id or badge and no stale or guessed key names a live job; a job's record is bounded by its
+  live processes and its observers by `OBSERVERS_MAX`. A handle that names a job reaches only the
+  job's members, the job's first process and what its members created, whose creates its holder
+  could already end through the first process's subtree, so a verb on it reaches no other process
+  ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 51,
+  § Job root, § Jobs; `services/procmgr/src/job_tree.rs`,
+  `services/procmgr/process-table/src/jobs.rs`).
 - A service's blocking receive loop routes its failures through `ipc::recv_guard::RecvGuard`, which
   backs off and ends the process when a failure persists, so a wedged receive cannot spin
   ([ipc-design.md](ipc-design.md) § Receive-Failure Policy; `shared/ipc/src/recv_guard.rs`).
@@ -297,7 +310,9 @@ service executes as built, since procmgr verified it.
   block (`AppTarget::decode`), a creator's decode of its `QUERY_IDENTITY` answer
   (`IdentityAnswer::decode`), its `NARROW` request (`NarrowRequest::decode`), its `INTERRUPT`
   and `EXIT_AS` requests (`InterruptRequest::decode`, `ExitAsRequest::decode`), its `INSTALL_VIEW`
-  round (`InstallRound::decode`), a process's decode
+  round (`InstallRound::decode`), its `CONFIGURE_TREE` round (`TreeRound::decode`) and `LIST_JOBS`
+  request (`list_jobs_after`), a job root holder's decode of a `LIST_JOBS` reply
+  (`unpack_job_entry`), a process's decode
   of its `TAKE_EVENTS` reply (`TakenEvents::decode`), an observer's decode of its events
   (`ObserverEvent::decode`), logd's sink control and flush requests and a client's
   decode of their replies, memmgr's grant reply and label classes, a stream label, vfsd's boot

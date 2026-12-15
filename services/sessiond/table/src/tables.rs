@@ -46,6 +46,10 @@ pub struct Session
     pub handle: u64,
     /// The leader's main-thread cap; 0 until the open has made it.
     pub thread: u64,
+    /// The leader's job-root capability (`procmgr_labels::JOB_ROOT`), which
+    /// lists and destroys the jobs the leader starts; 0 until the open has
+    /// made it.
+    pub jobs: u64,
     /// Whether `START_SESSION` started the leader.
     pub started: bool,
     /// Whether it holds a slot of the console reserve's class.

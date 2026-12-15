@@ -570,7 +570,7 @@ recipe with the fixtures of one named set, removes every other fixture's recipe 
 |---|---|---|---|
 | `ci` | `crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`, `session-launcher` | none | the canonical svctest cells, and the local host runs that stage svctest as they do |
 | `burn-in` | `memhog`, `reserve-creator`, `stopsrc`, `session-launcher` | those the four `crasher` fixtures drive | the burn-in svctest cell |
-| `none` | none | those any fixture drives, every check that starts an app child among them (`procmgr_app_create`, `procmgr_interrupt`, `image_sharing`), since only `session-launcher` installs the view such a child starts with | a boot of svctest alone |
+| `none` | none | those any fixture drives, every check that starts an app child among them (`procmgr_app_create`, `procmgr_interrupt`, `image_sharing`, `procmgr_jobs`), since only `session-launcher` installs the view such a child starts with | a boot of svctest alone |
 | `crash-endpoint` | none | every phase it does not select | the crash-endpoint boot: no crashd, and svctest runs only its startup phases, `svctest_fixtures` and `crash_endpoint` |
 
 svctest's `svctest_fixtures` phase, right after its startup phases, fails the run unless the image

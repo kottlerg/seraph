@@ -3,22 +3,25 @@
 
 // services/procmgr/src/job_control.rs
 
-//! Job control of one process: the stop, the continue, the interrupt, the
-//! observers, the event queue and the stated end (`procmgr_labels::STOP`,
-//! `CONTINUE`, `STOP_SELF`, `INTERRUPT`, `OBSERVE`, `TAKE_EVENTS`,
-//! `EXIT_AS`; docs/process-lifecycle.md § Jobs and Job Control), and the
-//! transitions of a process's holds a stop and a capture share (§ Stop and
-//! Capture Holds).
+//! Job control of one process and of a job: the stop, the continue, the
+//! interrupt, the observers, the event queue and the stated end
+//! (`procmgr_labels::STOP`, `CONTINUE`, `STOP_SELF`, `INTERRUPT`,
+//! `OBSERVE`, `TAKE_EVENTS`, `EXIT_AS`; docs/process-lifecycle.md § Jobs
+//! and Job Control), and the transitions of a process's holds a stop and a
+//! capture share (§ Stop and Capture Holds). A verb on a handle naming a job
+//! acts on each of its members through the verb on one process.
 
 use crate::process::{CapGuard, Tables};
 use ipc::procmgr_labels::{
     ExitAsRequest, INTERRUPT_DEFAULT_APPLIED, INTERRUPT_POSTED, InterruptDefault, InterruptRequest,
-    OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_STOP, ObserverEvent, TakenEvents,
+    OBSERVE_CAUSE_JOB_ENDED, OBSERVE_CAUSE_REQUESTED, OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_END,
+    OBSERVE_EVENT_STOP, ObserverEvent, TakenEvents,
 };
 use ipc::{IpcMessage, procmgr_errors};
 use process_table::ProcessEntry;
 use process_table::ends::End;
 use process_table::holds::{HoldEvent, KernelAnswer, KernelCall, Outcome, Plan, Posted, StopCause};
+use process_table::jobs::JobVerbKind;
 use process_table::observers::Observer;
 use syscall_abi::SyscallError;
 
@@ -168,6 +171,79 @@ pub fn post(observer: &Observer, event: ObserverEvent)
     let _ = syscall::event_post_entry(observer.queue, entry);
 }
 
+/// Post the end of a job, `OBSERVE_CAUSE_JOB_ENDED` with code 0, to each of
+/// `observers`, which the job's record held when its last member ended, and
+/// delete each queue after its post. Called with no lock held.
+pub fn post_job_end(observers: &[Observer])
+{
+    let ended = ObserverEvent {
+        event: OBSERVE_EVENT_END,
+        cause: OBSERVE_CAUSE_JOB_ENDED,
+        code: 0,
+        stated: false,
+    };
+    for observer in observers
+    {
+        post(observer, ended);
+        let _ = syscall::cap_delete(observer.queue);
+    }
+}
+
+/// Handle `STOP` or `CONTINUE` (`verb`) on a handle naming the job whose
+/// first process's badge is `first` (`process_table::ProcessTable::job_named`):
+/// under the table lock the job's state is recorded and its members taken
+/// (`process_table::ProcessTable::begin_job_verb`), after a verb of the job
+/// in flight has ended, and the job's observers are posted the stop or the
+/// continue, cause `OBSERVE_CAUSE_REQUESTED`, when it changed the job's
+/// state; then each member makes the event as `STOP` or `CONTINUE` makes it
+/// on one process ([`transition`]), its own observers posted as for that
+/// verb. A member that ended meanwhile is passed over. Returns the reply
+/// code: `SUCCESS`, or `INVALID_BADGE` when the job has ended.
+#[inline(never)]
+pub fn job_stop_or_continue(tables: &Tables, first: u64, verb: JobVerbKind) -> u64
+{
+    let (posted, event) = match verb
+    {
+        JobVerbKind::Stop => (OBSERVE_EVENT_STOP, HoldEvent::Stop(StopCause::Requested)),
+        JobVerbKind::Continue => (OBSERVE_EVENT_CONTINUE, HoldEvent::Continue),
+    };
+    let begun = {
+        let mut state = tables.lock();
+        loop
+        {
+            match state.table.begin_job_verb(first, verb)
+            {
+                Ok(Some(begun)) =>
+                {
+                    if begun.changed
+                    {
+                        let event = ObserverEvent {
+                            event: posted,
+                            cause: OBSERVE_CAUSE_REQUESTED,
+                            code: 0,
+                            stated: false,
+                        };
+                        state
+                            .table
+                            .job_observers(begun.id)
+                            .for_each(|observer| post(observer, event));
+                    }
+                    break begun;
+                }
+                Ok(None) => state = tables.wait_holds(state),
+                Err(code) => return code,
+            }
+        }
+    };
+    for &member in &begun.members
+    {
+        let _ = transition(tables, member, event, None);
+    }
+    tables.lock().table.end_job_verb(begun.id);
+    tables.notify_holds();
+    procmgr_errors::SUCCESS
+}
+
 /// Handle `STOP`, `CONTINUE` or `STOP_SELF` (`event`) on the process
 /// `badge` names: the request gate admitted it with no word and no cap
 /// (`procmgr_labels::HANDLE_TABLE`). Returns the reply code
@@ -210,8 +286,14 @@ pub enum Interrupted
 /// it, its end the interrupt's (`process::destroy_interrupted`). An upcall
 /// already pending (`QueueFull`) leaves the code queued for the process's
 /// handler to take.
+///
+/// On a handle naming a job (`job`, its id), the interrupt is made on each
+/// member no destroy has marked, as on one process, and the reply's outcome
+/// is `INTERRUPT_DEFAULT_APPLIED` when any member's default applied, else
+/// `INTERRUPT_POSTED`; a member that ended meanwhile is passed over.
 pub fn handle_interrupt(
     req: &IpcMessage,
+    job: Option<u64>,
     tables: &Tables,
     memmgr_ep: u64,
     ipc_buf: *mut u64,
@@ -222,12 +304,49 @@ pub fn handle_interrupt(
     {
         return Interrupted::Refused(procmgr_errors::INVALID_ARGUMENT);
     };
+    let Some(job) = job
+    else
+    {
+        return interrupt_one(req.badge, request, tables, memmgr_ep, ipc_buf);
+    };
+    let members = tables.lock().table.job_members(job);
+    let members = match members
+    {
+        Ok(members) => members,
+        Err(code) => return Interrupted::Refused(code),
+    };
+    let mut outcome = INTERRUPT_POSTED;
+    let mut destroyed = false;
+    for member in members
+    {
+        if let Interrupted::Served {
+            outcome: made,
+            destroyed: ended,
+        } = interrupt_one(member, request, tables, memmgr_ep, ipc_buf)
+        {
+            if made == INTERRUPT_DEFAULT_APPLIED
+            {
+                outcome = INTERRUPT_DEFAULT_APPLIED;
+            }
+            destroyed |= ended;
+        }
+    }
+    Interrupted::Served { outcome, destroyed }
+}
+
+/// Make the `INTERRUPT` `request` on the one process `badge` names, as
+/// [`handle_interrupt`] describes.
+fn interrupt_one(
+    badge: u64,
+    request: InterruptRequest,
+    tables: &Tables,
+    memmgr_ep: u64,
+    ipc_buf: *mut u64,
+) -> Interrupted
+{
     let posted = {
         let mut state = tables.lock();
-        let Some(entry) = state
-            .table
-            .find_mut_by_badge(req.badge)
-            .filter(|e| !e.doomed)
+        let Some(entry) = state.table.find_mut_by_badge(badge).filter(|e| !e.doomed)
         else
         {
             return Interrupted::Refused(procmgr_errors::INVALID_BADGE);
@@ -247,7 +366,7 @@ pub fn handle_interrupt(
         {}
         Err(e) if e == SyscallError::QueueFull as i64 =>
         {}
-        Err(_) => return apply_default(req.badge, request, tables, memmgr_ep, ipc_buf),
+        Err(_) => return apply_default(badge, request, tables, memmgr_ep, ipc_buf),
     }
     Interrupted::Served {
         outcome: INTERRUPT_POSTED,
@@ -336,11 +455,12 @@ pub fn handle_exit_as(req: &IpcMessage, tables: &Tables, memmgr_ep: u64, ipc_buf
 }
 
 /// Handle `OBSERVE`: bind `caps[0]`, an event queue's POST cap, as an
-/// observer of the process the handle names, with correlator `data[0]`
-/// (`services/procmgr/docs/ipc-interface.md` § Label 44: `OBSERVE`). The
-/// request gate admitted it with one word and one cap. Returns the reply
-/// code; the queue of a refused request is deleted.
-pub fn handle_observe(req: &IpcMessage, tables: &Tables) -> u64
+/// observer of the process the handle names, or of the job when it names one
+/// (`job`, its id: `process_table::jobs::names_job`), with correlator
+/// `data[0]` (`services/procmgr/docs/ipc-interface.md` § Label 44:
+/// `OBSERVE`). The request gate admitted it with one word and one cap.
+/// Returns the reply code; the queue of a refused request is deleted.
+pub fn handle_observe(req: &IpcMessage, job: Option<u64>, tables: &Tables) -> u64
 {
     let queue = CapGuard::new(req.caps().first().copied().unwrap_or(0));
     if !is_post_queue(queue.cap())
@@ -351,7 +471,17 @@ pub fn handle_observe(req: &IpcMessage, tables: &Tables) -> u64
         queue: queue.cap(),
         correlator: req.word(0),
     };
-    let bound = tables.lock().table.observe(req.badge, observer);
+    let bound = {
+        let mut state = tables.lock();
+        if job.is_some()
+        {
+            state.table.observe_job(req.badge, observer)
+        }
+        else
+        {
+            state.table.observe(req.badge, observer)
+        }
+    };
     match bound
     {
         Ok(()) =>

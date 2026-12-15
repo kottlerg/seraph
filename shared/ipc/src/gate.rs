@@ -1056,7 +1056,7 @@ mod proofs
     }
 
     /// As [`every_service_request_is_decided_by_the_first_failing_check`],
-    /// over procmgr's handle table's 26 rows.
+    /// over procmgr's handle table's 29 rows.
     #[kani::proof]
     #[kani::unwind(50)]
     fn every_handle_request_is_decided_by_the_first_failing_check()

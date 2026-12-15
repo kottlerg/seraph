@@ -24,7 +24,7 @@ use process_table::view::Round;
 
 /// The badge of `cap`, a capability on procmgr's endpoint: the handle a
 /// request carries. `None` for a cap on another endpoint or of another type.
-fn handle_badge(ctx: &ProcmgrCtx, cap: u64) -> Option<Badge>
+pub(crate) fn handle_badge(ctx: &ProcmgrCtx, cap: u64) -> Option<Badge>
 {
     syscall::endpoint_badge(ctx.self_endpoint, cap)
         .ok()

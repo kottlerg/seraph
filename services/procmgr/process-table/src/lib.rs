@@ -66,6 +66,7 @@ pub mod fs_reads;
 pub mod holds;
 pub mod image_share;
 pub mod init_reap;
+pub mod jobs;
 pub mod names;
 pub mod no_lend;
 pub mod observers;
@@ -119,9 +120,10 @@ pub const RECENT_EXIT_RETENTION_NS: u64 = 30_000_000_000;
 /// each one step no other thread interleaves.
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "`reserve`, `started`, `dma_hold`, `no_debug`, `no_core`, `contained` and \
-              `doomed` are independent facts set at different points of the child's life \
-              (creation, start, create flags, declarations, a destroy), not states of one machine"
+    reason = "`reserve`, `started`, `dma_hold`, `no_debug`, `no_core`, `contained`, \
+              `doomed`, `session_root` and `job_root` are independent facts set at different \
+              points of the child's life (creation, start, create flags, declarations, a destroy, \
+              a tree configuration), not states of one machine"
 )]
 pub struct ProcessEntry
 {
@@ -314,6 +316,9 @@ pub struct ProcessEntry
     /// child's teardown; `None` otherwise. The teardown gives the child this end unless it ended
     /// first ([`ends::End::of`]).
     pub end_note: Option<ends::End>,
+    /// The child's job, whether it roots a session tree or is a job root,
+    /// and its staged tree configuration ([`jobs`]).
+    pub tree: jobs::TreePlace,
 }
 
 /// Where the loader placed a child's image: the load bias it drew and the
@@ -585,6 +590,18 @@ impl RecentExits
     }
 }
 
+/// The kind of badge a create came on, which
+/// [`ProcessTable::reserve_badge`] records for the child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateOn
+{
+    /// Any badge but a session creator's.
+    Other,
+    /// A session creator (`procmgr_labels::SESSION_CREATOR`): the child roots
+    /// a session tree ([`ProcessEntry::session_root`]).
+    SessionCreator,
+}
+
 /// Why [`ProcessTable::insert`] refused an entry, or
 /// [`ProcessTable::reserve_badge`] a reservation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -636,6 +653,11 @@ struct Pending
     /// Set once a destroy of a subtree that held the creator has begun: the
     /// insert is refused, so the child does not escape it.
     doomed: bool,
+    /// The job the child joins ([`ProcessTable::join_job`]), `0` for none.
+    job: u64,
+    /// Whether the create came on a session creator
+    /// ([`ProcessEntry::session_root`]).
+    session_root: bool,
 }
 
 /// Why [`ProcessTable::arm_dma_hold`] armed nothing.
@@ -673,6 +695,12 @@ pub struct ProcessTable
     /// made, from its install's `OPEN` to its start or teardown
     /// ([`view`]).
     views: Vec<view::StagedView>,
+    /// The live jobs ([`jobs`]), one per job a process of which lives or is
+    /// being created, so the table's own bound bounds them.
+    jobs: Vec<jobs::Job>,
+    /// The id of the last job drawn; ids count up from 1 and are never
+    /// reused in a boot.
+    last_job: u64,
 }
 
 impl ProcessTable
@@ -689,6 +717,8 @@ impl ProcessTable
             pending: Vec::new(),
             quiesce_generation: 0,
             views: Vec::new(),
+            jobs: Vec::new(),
+            last_job: 0,
         }
     }
 
@@ -839,17 +869,19 @@ impl ProcessTable
         self.entries.is_empty()
     }
 
-    /// Whether a live entry, a held reclaim, or a create in progress
-    /// ([`Self::reserve_badge`]) holds `badge`. Badge minting redraws such a
-    /// candidate, so [`Self::insert`] does not refuse it later, no two
-    /// concurrent creates mint one badge, and no new child's process handle
-    /// can release another's held reclaim.
+    /// Whether a live entry, a held reclaim, a create in progress
+    /// ([`Self::reserve_badge`]), or a live job as its first process's badge
+    /// ([`jobs`]) holds `badge`. Badge minting redraws such a candidate, so
+    /// [`Self::insert`] does not refuse it later, no two concurrent creates
+    /// mint one badge, no new child's process handle can release another's
+    /// held reclaim, and no new child's handle names a job.
     #[must_use]
     pub fn badge_in_use(&self, badge: u64) -> bool
     {
         self.index_of_badge(badge).is_some()
             || self.holds.holds(badge)
             || self.pending.iter().any(|p| p.badge == badge)
+            || self.job_named(badge).is_some()
     }
 
     /// Whether `badge` may create: the un-badged creator (`0`), or a live
@@ -866,14 +898,21 @@ impl ProcessTable
     /// failure ([`Self::release_badge`]). The reservation keeps the child's
     /// parent current until the insert, as an entry's is
     /// ([`Self::take_ended`]), and a destroy of a subtree that holds it
-    /// dooms the create ([`Self::doom_subtree`]).
+    /// dooms the create ([`Self::doom_subtree`]). It records the job the
+    /// child joins ([`Self::join_job`]) and whether the create came on a
+    /// session creator (`on`), which the insert gives the entry.
     ///
     /// # Errors
     /// [`InsertError::BadgeInUse`] when [`Self::badge_in_use`] holds for
     /// `badge`; [`InsertError::CreatorEnded`] when `creator` names no live
     /// entry, or one a destroy has begun on; [`InsertError::OutOfMemory`]
     /// when the heap cannot hold the reservation.
-    pub fn reserve_badge(&mut self, badge: u64, creator: u64) -> Result<(), InsertError>
+    pub fn reserve_badge(
+        &mut self,
+        badge: u64,
+        creator: u64,
+        on: CreateOn,
+    ) -> Result<(), InsertError>
     {
         if self.badge_in_use(badge)
         {
@@ -886,19 +925,32 @@ impl ProcessTable
         self.pending
             .try_reserve(1)
             .map_err(|_| InsertError::OutOfMemory)?;
+        let job = self.join_job(creator, badge)?;
         self.pending.push(Pending {
             badge,
             creator,
             doomed: false,
+            job,
+            session_root: on == CreateOn::SessionCreator,
         });
         Ok(())
     }
 
     /// End the reservation of `badge` a failed create made; a badge not
-    /// reserved changes nothing.
-    pub fn release_badge(&mut self, badge: u64)
+    /// reserved changes nothing. The create leaves the job it was to join
+    /// ([`Self::leave_job`]): the observers of a job it was the last member
+    /// of are returned, for the post of the job's end.
+    pub fn release_badge(&mut self, badge: u64) -> Vec<observers::Observer>
     {
-        self.pending.retain(|p| p.badge != badge);
+        let job = self.end_reservation(badge).map_or(0, |p| p.job);
+        self.leave_job(job)
+    }
+
+    /// Take the reservation of `badge` out of the creates in progress.
+    fn end_reservation(&mut self, badge: u64) -> Option<Pending>
+    {
+        let idx = self.pending.iter().position(|p| p.badge == badge)?;
+        Some(self.pending.swap_remove(idx))
     }
 
     /// Arm the live entry `badge` for a held reclaim (`CREATE_DMA_HOLD`),
@@ -933,8 +985,9 @@ impl ProcessTable
 
     /// Insert `entry`, ending the reservation of its badge
     /// ([`Self::reserve_badge`]), and changing nothing on refusal. A reserved
-    /// badge's entry takes the reservation's creator as its parent; an entry
-    /// inserted without one keeps the parent it carries.
+    /// badge's entry takes the reservation's creator as its parent, its job
+    /// and whether it roots a session tree; an entry inserted without one keeps
+    /// what it carries. A job's first process gives the job its name.
     ///
     /// # Errors
     /// [`InsertError::BadgeInUse`] when a live entry already holds the badge;
@@ -955,6 +1008,8 @@ impl ProcessTable
                 return Err(InsertError::CreatorEnded);
             }
             entry.parent = pending.creator;
+            entry.tree.job = pending.job;
+            entry.tree.session_root = pending.session_root;
         }
         if !self.creates(entry.parent)
         {
@@ -963,7 +1018,11 @@ impl ProcessTable
         self.entries
             .try_reserve(1)
             .map_err(|_| InsertError::OutOfMemory)?;
-        self.release_badge(entry.badge);
+        let _ = self.end_reservation(entry.badge);
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.first == entry.badge)
+        {
+            job.name = entry.name;
+        }
         self.entries.insert(idx, entry);
         Ok(())
     }
@@ -1752,16 +1811,18 @@ pub enum AttachRefusal
 /// The badge procmgr serves a request badged `badge` under, and whether
 /// the request came on a handle: for a badge of kind
 /// `procmgr_labels::PROCESS_HANDLE`, `procmgr_labels::LAUNCHER_HANDLE`,
-/// `procmgr_labels::JOB_CONTROL_HANDLE`, `procmgr_labels::SESSION_CREATOR`
-/// or `procmgr_labels::VIEW_INSTALLER`, its identity, the process badge of
-/// the child it names (for a session creator, its holder; for a view
-/// installer, its root), and `true`; for any other badge, the badge as
-/// received and `false`.
+/// `procmgr_labels::JOB_CONTROL_HANDLE`, `procmgr_labels::SESSION_CREATOR`,
+/// `procmgr_labels::VIEW_INSTALLER` or `procmgr_labels::JOB_ROOT`, its
+/// identity, the process badge of the child it names (for a session creator,
+/// its holder; for a view installer, its root; for a job root, the marked
+/// process), and `true`; for any other badge, the badge as received and
+/// `false`.
 #[must_use]
 pub fn request_badge(badge: u64) -> (u64, bool)
 {
     use ipc::procmgr_labels::{
-        JOB_CONTROL_HANDLE, LAUNCHER_HANDLE, PROCESS_HANDLE, SESSION_CREATOR, VIEW_INSTALLER,
+        JOB_CONTROL_HANDLE, JOB_ROOT, LAUNCHER_HANDLE, PROCESS_HANDLE, SESSION_CREATOR,
+        VIEW_INSTALLER,
     };
     let decoded = Badge::from_raw(badge);
     let kind = decoded.kind();
@@ -1770,6 +1831,7 @@ pub fn request_badge(badge: u64) -> (u64, bool)
         || kind == JOB_CONTROL_HANDLE
         || kind == SESSION_CREATOR
         || kind == VIEW_INSTALLER
+        || kind == JOB_ROOT
     {
         (decoded.identity(), true)
     }
@@ -1854,10 +1916,10 @@ pub enum RequestGate
     /// `procmgr_labels::APP_TABLE`: an app label, on a badge of any kind.
     App,
     /// `procmgr_labels::HANDLE_TABLE`: any other label on a launcher handle, a
-    /// job-control handle, a session creator or a view installer, and a label of
-    /// `procmgr_labels::HANDLE_GATED_LABELS` on a badge of any kind, so a
-    /// badge of those kinds is served only the labels of that table's rows,
-    /// each with the right of its row.
+    /// job-control handle, a session creator, a view installer or a job root,
+    /// and a label of `procmgr_labels::HANDLE_GATED_LABELS` on a badge of any
+    /// kind, so a badge of those kinds is served only the labels of that
+    /// table's rows, each with the right of its row.
     Handle,
     /// [`sender_refusal`]: every other request.
     Sender,
@@ -1869,8 +1931,8 @@ pub enum RequestGate
 pub fn request_gate(label: u64, badge: u64) -> RequestGate
 {
     use ipc::procmgr_labels::{
-        APP_LABELS, HANDLE_GATED_LABELS, JOB_CONTROL_HANDLE, LAUNCHER_HANDLE, SESSION_CREATOR,
-        VIEW_INSTALLER,
+        APP_LABELS, HANDLE_GATED_LABELS, JOB_CONTROL_HANDLE, JOB_ROOT, LAUNCHER_HANDLE,
+        SESSION_CREATOR, VIEW_INSTALLER,
     };
     let opcode = label & 0xFFFF;
     let kind = Badge::from_raw(badge).kind();
@@ -1883,6 +1945,7 @@ pub fn request_gate(label: u64, badge: u64) -> RequestGate
         || kind == JOB_CONTROL_HANDLE
         || kind == SESSION_CREATOR
         || kind == VIEW_INSTALLER
+        || kind == JOB_ROOT
     {
         RequestGate::Handle
     }
@@ -1902,8 +1965,10 @@ pub fn request_gate(label: u64, badge: u64) -> RequestGate
 /// `UNAUTHORIZED` when the sender is no launcher handle, or the launcher
 /// rights the asked handle stands for
 /// (`procmgr_labels::launcher_rights_for`) are not within the sender's, so
-/// no handle is wider than the one it was narrowed from; `INVALID_BADGE` when the sender names no process
-/// of `table` that no destroy has marked.
+/// no handle is wider than the one it was narrowed from; `INVALID_BADGE` when
+/// the sender names neither a process of `table` that no destroy has marked
+/// nor a live job (`ProcessTable::job_named`), whose handle stays valid
+/// after its first process's end.
 pub fn narrowed_badge(
     table: &ProcessTable,
     sender: u64,
@@ -1920,7 +1985,7 @@ pub fn narrowed_badge(
         return Err(UNAUTHORIZED);
     }
     let identity = sender.identity();
-    if table.find_by_badge(identity).is_none_or(|e| e.doomed)
+    if table.find_by_badge(identity).is_none_or(|e| e.doomed) && table.job_named(identity).is_none()
     {
         return Err(INVALID_BADGE);
     }
@@ -2615,6 +2680,7 @@ mod tests
             observers: crate::observers::Observers::default(),
             events: crate::events::Events::default(),
             end_note: None,
+            tree: crate::jobs::TreePlace::default(),
         }
     }
 
@@ -3962,9 +4028,12 @@ mod tests
     fn a_reserved_badge_is_in_use_and_refused_a_second_reservation()
     {
         let mut table = ProcessTable::new();
-        assert_eq!(table.reserve_badge(0x20, 0), Ok(()));
+        assert_eq!(table.reserve_badge(0x20, 0, CreateOn::Other), Ok(()));
         assert!(table.badge_in_use(0x20));
-        assert_eq!(table.reserve_badge(0x20, 0), Err(InsertError::BadgeInUse));
+        assert_eq!(
+            table.reserve_badge(0x20, 0, CreateOn::Other),
+            Err(InsertError::BadgeInUse)
+        );
         // A reservation is no live entry: nothing finds it.
         assert!(table.find_by_badge(0x20).is_none());
         assert_eq!(table.len(), 0);
@@ -3975,19 +4044,25 @@ mod tests
     {
         let mut table = ProcessTable::new();
         assert_eq!(table.insert(entry_with_badge(0x20)), Ok(()));
-        assert_eq!(table.reserve_badge(0x20, 0), Err(InsertError::BadgeInUse));
+        assert_eq!(
+            table.reserve_badge(0x20, 0, CreateOn::Other),
+            Err(InsertError::BadgeInUse)
+        );
         assert_eq!(table.arm_dma_hold(0x20), Ok(()));
         let mut entry = table.take_by_badge(0x20).expect("live entry");
         entry.started = true;
         assert!(table.holds_mut().park(&entry));
-        assert_eq!(table.reserve_badge(0x20, 0), Err(InsertError::BadgeInUse));
+        assert_eq!(
+            table.reserve_badge(0x20, 0, CreateOn::Other),
+            Err(InsertError::BadgeInUse)
+        );
     }
 
     #[test]
     fn insert_ends_the_reservation_of_its_badge()
     {
         let mut table = ProcessTable::new();
-        assert_eq!(table.reserve_badge(0x20, 0), Ok(()));
+        assert_eq!(table.reserve_badge(0x20, 0, CreateOn::Other), Ok(()));
         assert_eq!(table.insert(entry_with_badge(0x20)), Ok(()));
         assert!(table.find_by_badge(0x20).is_some());
         // Taken out again, the badge is free: no reservation outlived it.
@@ -3999,15 +4074,15 @@ mod tests
     fn a_released_reservation_frees_its_badge_and_no_other()
     {
         let mut table = ProcessTable::new();
-        assert_eq!(table.reserve_badge(0x20, 0), Ok(()));
-        assert_eq!(table.reserve_badge(0x40, 0), Ok(()));
-        table.release_badge(0x20);
+        assert_eq!(table.reserve_badge(0x20, 0, CreateOn::Other), Ok(()));
+        assert_eq!(table.reserve_badge(0x40, 0, CreateOn::Other), Ok(()));
+        let _ = table.release_badge(0x20);
         assert!(!table.badge_in_use(0x20));
         assert!(table.badge_in_use(0x40));
         // Releasing a badge never reserved changes nothing.
-        table.release_badge(0x60);
+        let _ = table.release_badge(0x60);
         assert!(table.badge_in_use(0x40));
-        assert_eq!(table.reserve_badge(0x20, 0), Ok(()));
+        assert_eq!(table.reserve_badge(0x20, 0, CreateOn::Other), Ok(()));
     }
 
     #[test]
@@ -4288,7 +4363,7 @@ mod tests
     #[test]
     fn the_per_process_state_has_the_documented_size()
     {
-        assert_eq!(core::mem::size_of::<ProcessEntry>(), 664);
+        assert_eq!(core::mem::size_of::<ProcessEntry>(), 680);
         assert_eq!(core::mem::size_of::<threads::RegisteredThread>(), 24);
     }
 
@@ -4802,11 +4877,11 @@ mod tests
     fn an_insert_takes_its_parent_from_the_reservation()
     {
         let mut table = tree(&[(0x40, 0)]);
-        assert_eq!(table.reserve_badge(0x50, 0x40), Ok(()));
+        assert_eq!(table.reserve_badge(0x50, 0x40, CreateOn::Other), Ok(()));
         assert_eq!(table.insert(entry_with_badge(0x50)), Ok(()));
         assert_eq!(parent_of(&table, 0x50), 0x40);
         assert!(!table.badge_in_use(0x60));
-        assert_eq!(table.reserve_badge(0x60, 0), Ok(()));
+        assert_eq!(table.reserve_badge(0x60, 0, CreateOn::Other), Ok(()));
         assert_eq!(table.insert(child_of(0x60, 0x40)), Ok(()));
         assert_eq!(parent_of(&table, 0x60), 0);
     }
@@ -4816,16 +4891,16 @@ mod tests
     {
         let mut table = tree(&[(0x40, 0), (0x50, 0x40)]);
         assert_eq!(
-            table.reserve_badge(0x60, 0x99),
+            table.reserve_badge(0x60, 0x99, CreateOn::Other),
             Err(InsertError::CreatorEnded)
         );
         assert!(!table.badge_in_use(0x60));
-        assert_eq!(table.reserve_badge(0x60, 0x50), Ok(()));
+        assert_eq!(table.reserve_badge(0x60, 0x50, CreateOn::Other), Ok(()));
         assert!(table.doom_subtree(0x40));
         assert!(table.creator_of(0x40).is_none());
         assert!(table.creator_of(0x50).is_none());
         assert_eq!(
-            table.reserve_badge(0x70, 0x50),
+            table.reserve_badge(0x70, 0x50, CreateOn::Other),
             Err(InsertError::CreatorEnded)
         );
         assert_eq!(
@@ -4967,7 +5042,7 @@ mod tests
     {
         let mut table = tree(&[(0x10, 0), (0x20, 0x10), (0x30, 0x20), (0x40, 0x20)]);
         table.find_mut_by_badge(0x30).expect("live").relay = 77;
-        assert_eq!(table.reserve_badge(0x50, 0x20), Ok(()));
+        assert_eq!(table.reserve_badge(0x50, 0x20, CreateOn::Other), Ok(()));
         let mut dropped = Vec::new();
         let ended = table.take_ended(0x20, |relay| dropped.push(relay));
         assert_eq!(ended.map(|e| e.badge), Some(0x20));
@@ -4999,7 +5074,7 @@ mod tests
         ]);
         table.find_mut_by_badge(0x20).expect("live").contained = true;
         table.find_mut_by_badge(0x30).expect("live").relay = 5;
-        assert_eq!(table.reserve_badge(0x60, 0x40), Ok(()));
+        assert_eq!(table.reserve_badge(0x60, 0x40, CreateOn::Other), Ok(()));
         let ended = table.take_ended(0x20, |_| panic!("a doomed child keeps its relay"));
         assert!(ended.is_some_and(|e| e.contained));
         assert!(doomed(&table, 0x30));
@@ -5030,7 +5105,7 @@ mod tests
     fn a_doomed_create_stays_doomed_when_its_creator_ends_first()
     {
         let mut table = tree(&[(0x10, 0), (0x20, 0x10)]);
-        assert_eq!(table.reserve_badge(0x30, 0x20), Ok(()));
+        assert_eq!(table.reserve_badge(0x30, 0x20, CreateOn::Other), Ok(()));
         assert!(table.doom_subtree(0x10));
         // The root goes first; the create's creator, then the create, take its
         // parent, none, and stay doomed.

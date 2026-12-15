@@ -147,6 +147,7 @@ pub fn handle_create_from_app(
     release_caps(caps.extra);
     let mut sched = checked.sched;
     sched.budget.charge = caps.charge;
+    sched.on = crate::create_on(sender);
     let request = CreateRequest {
         label,
         object: Object::App(AppObject {

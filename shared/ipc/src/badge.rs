@@ -297,6 +297,14 @@ pub const fn kinds_hold(kinds: &[KindRights]) -> bool
 
 /// The kind of code `CODE` defining its first `RIGHTS` rights: an entry, in a
 /// row of [`ENDPOINT_KINDS`], of a kind its endpoint does not yet define.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "every kind the table counts is defined now; a row names the next kind the \
+                  table counts ahead of its definition with it"
+    )
+)]
 const fn counted<const CODE: u8, const RIGHTS: u32>() -> KindRights
 {
     KindRights {
@@ -314,8 +322,8 @@ const fn counted<const CODE: u8, const RIGHTS: u32>() -> KindRights
 /// is counted.
 const ENDPOINT_KINDS: &[&[KindRights]] = &[
     // procmgr's main endpoint: the client, the process handle, the release
-    // token, the launcher handle, the job-control handle, the view installer
-    // and the session creator, then, counted, the job root.
+    // token, the launcher handle, the job-control handle, the view installer,
+    // the session creator and the job root.
     &[
         KindRights {
             kind: Kind::CLIENT,
@@ -345,9 +353,10 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
             kind: procmgr_labels::SESSION_CREATOR,
             rights: procmgr_labels::SESSION_CREATOR_RIGHTS,
         },
-        // The job root (design intent, #2133): listing and destroying the
-        // jobs below a job root.
-        counted::<7, 2>(),
+        KindRights {
+            kind: procmgr_labels::JOB_ROOT,
+            rights: procmgr_labels::JOB_ROOT_RIGHTS,
+        },
     ],
     // procmgr's crash endpoint and a debugger's bindings: the process's own
     // binding, a thread's crash binding and a debugger's binding.

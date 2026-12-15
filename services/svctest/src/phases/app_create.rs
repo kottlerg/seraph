@@ -133,7 +133,7 @@ pub(super) fn create_app_with(
 
 /// [`create_app_with`], the request sent through `endpoint`: procmgr's, or
 /// one that relays it to procmgr (`ipc::session_launcher_labels`).
-fn create_app_at(
+pub(super) fn create_app_at(
     endpoint: u64,
     app: &App,
     target: &procmgr_labels::AppTarget<'_>,
@@ -273,10 +273,12 @@ pub(super) fn created(reply: &Reply, what: &str) -> u64
 }
 
 /// An endpoint a child calls its creator on, and a SEND on it badged
-/// [`CREATOR_BADGE`] that a create gives the child.
+/// [`CREATOR_BADGE`] that a create gives the child, with GRANT for a child
+/// that passes caps on its calls ([`Creator::granting`]).
 pub(super) struct Creator
 {
     endpoint: u64,
+    rights: u64,
 }
 
 impl Creator
@@ -286,7 +288,17 @@ impl Creator
         Self {
             endpoint: std::os::seraph::create_endpoint()
                 .unwrap_or_else(|| panic!("{PHASE}: creating a creator endpoint failed")),
+            rights: syscall::RIGHTS_EP_SEND,
         }
+    }
+
+    /// A creator whose SEND carries GRANT, so the child's calls may move
+    /// caps to the phase.
+    pub(super) fn granting() -> Self
+    {
+        let mut creator = Self::new();
+        creator.rights = syscall::RIGHTS_EP_SEND_GRANT;
+        creator
     }
 
     /// The endpoint, which the phase receives the child's calls on.
@@ -296,9 +308,9 @@ impl Creator
     }
 
     /// A SEND on the endpoint for one create, which the create moves.
-    fn send(&self) -> u64
+    pub(super) fn send(&self) -> u64
     {
-        syscall::cap_derive_badge(self.endpoint, syscall::RIGHTS_EP_SEND, CREATOR_BADGE)
+        syscall::cap_derive_badge(self.endpoint, self.rights, CREATOR_BADGE)
             .unwrap_or_else(|e| panic!("{PHASE}: deriving a creator SEND failed ({e})"))
     }
 }
@@ -612,6 +624,15 @@ impl Observer
         );
     }
 
+    /// The next event, when one is queued and tagged with the correlator.
+    pub(super) fn next(&self) -> Option<procmgr_labels::ObserverEvent>
+    {
+        syscall::event_recv_entry(self.queue, u64::MAX)
+            .ok()
+            .filter(|entry| entry.tag == Self::CORRELATOR)
+            .and_then(|entry| procmgr_labels::ObserverEvent::decode(entry.payload))
+    }
+
     /// Require no event to be queued.
     pub(super) fn expect_none(&self, what: &str)
     {
@@ -680,7 +701,7 @@ fn expect_identity(target: u64, selector: u64, want: Option<(&Launch<'_>, u64)>,
 
 /// The 128 hex digits of `bytes`, as the `app` mode reads a pin or a
 /// seal hash.
-fn hex(bytes: &[u8; 64]) -> String
+pub(super) fn hex(bytes: &[u8; 64]) -> String
 {
     use core::fmt::Write as _;
     bytes.iter().fold(String::new(), |mut out, byte| {

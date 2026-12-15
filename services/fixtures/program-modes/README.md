@@ -13,7 +13,7 @@ first argument.
 
 | Mode | Argv | svctest phase |
 |---|---|---|
-| [`app`](#app) | `program-modes app <operation> ...` | `procmgr_app_create`, `procmgr_image_sharing`, `procmgr_interrupt` |
+| [`app`](#app) | `program-modes app <operation> ...` | `procmgr_app_create`, `procmgr_image_sharing`, `procmgr_interrupt`, `procmgr_jobs` |
 | [`capexhaust`](#capexhaust) | `program-modes capexhaust` | `recv_wedge`, `console_whole_lines` |
 | [`deadline`](#deadline) | `program-modes deadline`; `program-modes deadline idle` for its idle child | `deadline` |
 | [`demandpaged`](#demandpaged) | `program-modes demandpaged [oor\|ptdrain\|teardown\|seqfill up\|seqfill down\|sparse\|streams]` | `demand_paging`, `demand_paging_segfault`, `demand_paging_pinned`, `demand_paging_pt_drain`, `demand_paging_teardown`, `demand_window_ascending`, `demand_window_descending`, `demand_window_sparse`, `demand_window_streams` |
@@ -55,22 +55,25 @@ The second argument names the operation:
 | `granted <name> <file>` | Finds the entry `name` in its own granted table (`process_abi::ProcessInfo::granted_cap`), which its creator never held, checks the `session-launcher` fixture answers it `session_launcher_labels::PROBE`, and looks `file` up in its bundle |
 | `spin` | Computes without a syscall until it is ended, with no upcall class bound, so an `INTERRUPT` applies its default (§ Label 43: `INTERRUPT`) |
 | `job <cause> <code>` | Binds its main thread's upcall class to an endpoint a handler thread of its own receives on, and calls its creator over its creator endpoint (label 1), the creator interrupting it during the call; once the interrupt's upcall reaches the handler, which resumes the thread, it takes its queued events (`TAKE_EVENTS`, § Label 47), checks the upcall's code is the first, and passes them to its creator in a call (label 2, the words of the `TAKE_EVENTS` reply), twice; then it ends as `EXIT_AS` states `cause` and `code` (§ Label 48) |
+| `leader <directory> <pin> <seal hash> <identifier> <entry> [argv]` | The job-leader app of svctest's `procmgr_jobs` phase, which marks it a job root (`CONFIGURE_TREE`, § Label 51), so each process it creates starts a job. It calls its creator for an order (label 3): on label 4, whose one cap is a SEND for the child's creator endpoint, it creates the entry the arguments name, looked up under its root, with `argv` after its `program-modes`, passes the child's launcher handle to its creator in a call (label 6; procmgr's code in its one word when the create was refused), and calls for the next order; on label 5 it exits |
+| `first <path> <directory> <pin> <seal hash> <identifier> <entry>` | The first process of a job the leader created: creates the program at `path` of its own app and the entry the rest names, each running `spin`, has each child's view installed through the fixture's `view-installs` SEND and starts it, passes both launcher handles to its creator in a call (label 7), and exits once its creator answers its next call (label 8) |
 | `text shared \| private` | Writes a page of its own text back to itself through its own `Thread` cap (`THREAD_MEM_TEXT`): the write must be refused `InvalidState` with `shared`, its text being the shared image's, and made with `private`; otherwise it exits with code 8 |
 
 Every cap a create sends is deleted after it, whatever the outcome. A launcher handle installs no
 namespace: the process runs with the view svctest has the `session-launcher` fixture install for it
-before its start, an empty one, or, for `create`, `own` and `granted`, a root, its app's store
-directory as its bundle and the fixture's SEND as the granted entry `view-installs`
+before its start, an empty one, or, for `create`, `own`, `granted`, `leader` and `first`, a root,
+its app's store directory as its bundle and the fixture's SEND as the granted entry
+`view-installs`
 ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 50).
 
 | Exit | When |
 |---|---|
 | `0` | Every check held |
-| `3` | The arguments name no operation or do not parse |
+| `3` | The arguments name no operation or do not parse, or the creator gave the `leader` operation no order it knows |
 | `4` | The recorded identity is not the one the arguments name |
-| `5` | procmgr answered a create other than the code given, or a create's success reply carried other than one cap |
+| `5` | procmgr answered a create other than the code given, or a create's success reply carried other than one cap (`first`: a create it makes was refused) |
 | `6` | The created child exited with a nonzero reason or did not exit within 60 s |
-| `7` | A call to procmgr or to the fixture or a lookup failed, building the argv cap or a copy of a cap failed, the `text` operation could not read its text page, or procmgr or the fixture refused `QUERY_IDENTITY`, `START_PROCESS`, `QUERY_PROCESS`, `DESTROY_PROCESS`, `INSTALL_CHILD` or `PROBE` |
+| `7` | A call to procmgr, to the fixture or to its creator, or a lookup failed, no creator endpoint was given (`leader`, `first`), building the argv cap or a copy of a cap failed, the `text` operation could not read its text page, or procmgr or the fixture refused `QUERY_IDENTITY`, `START_PROCESS`, `QUERY_PROCESS`, `DESTROY_PROCESS`, `INSTALL_CHILD` or `PROBE` |
 | `8` | A `text` write of its own text was answered other than its sharing expects |
 | `9` | The `job` operation's upcall did not arrive within 10 s, or its code is not the first event `TAKE_EVENTS` took |
 | `10` | Its view lacks what the operation needs: no `view-installs` entry in its granted table (`create`, `own`), no entry of the name given (`granted`), no bundle, or the bundle holds no file of the name given |

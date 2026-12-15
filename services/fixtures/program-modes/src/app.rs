@@ -46,6 +46,23 @@
 //!   (`TAKE_EVENTS`, § Label 47), check the upcall's code is the first, and
 //!   pass them to its creator ([`JOB_EVENTS`]), twice; then end as
 //!   `EXIT_AS` states `cause` and `code` (§ Label 48).
+//! - `leader <directory> <pin> <seal hash> <identifier> <entry> [argv]`: the
+//!   job-leader app of svctest's `procmgr_jobs` phase, which marks it a job
+//!   root (`CONFIGURE_TREE`, § Label 51), so each process it creates starts
+//!   a job. It calls its creator for an order ([`LEADER_READY`]): on
+//!   [`LEADER_CREATE`], whose one cap is a SEND for the child's creator
+//!   endpoint, it creates the entry the arguments name, looked up from its
+//!   root, with `argv` after its `program-modes`, passes the child's
+//!   launcher handle to its creator ([`LEADER_CREATED`], or procmgr's code
+//!   alone when the create was refused), and calls for the next order; on
+//!   [`LEADER_EXIT`] it exits.
+//! - `first <path> <directory> <pin> <seal hash> <identifier> <entry>`: the
+//!   first process of a job the leader created. It creates the program at
+//!   `path` of its own app and the entry the rest names, each running
+//!   `spin`, has each child's view installed through
+//!   `session_launcher_labels::INSTALL_CHILD` and starts it, passes both
+//!   launcher handles to its creator ([`FIRST_MEMBERS`]), and exits once its
+//!   creator answers its next call ([`FIRST_WAIT`]).
 //!
 //! It exits 0 when every check holds and with a code of its own, after a
 //! line on stderr, when one does not.
@@ -97,6 +114,28 @@ const JOB_READY: u64 = 1;
 /// events it took, the words of a `TAKE_EVENTS` reply.
 const JOB_EVENTS: u64 = 2;
 
+/// The label of the `leader` operation's call for an order.
+const LEADER_READY: u64 = 3;
+
+/// The order to create a job's first process, carrying the SEND that is its
+/// creator endpoint.
+const LEADER_CREATE: u64 = 4;
+
+/// The order to exit.
+const LEADER_EXIT: u64 = 5;
+
+/// The label of the `leader` operation's call that carries a created
+/// child's launcher handle, or procmgr's refusal in its one word.
+const LEADER_CREATED: u64 = 6;
+
+/// The label of the `first` operation's call that carries its two
+/// children's launcher handles.
+const FIRST_MEMBERS: u64 = 7;
+
+/// The label of the `first` operation's last call, whose answer it exits
+/// on.
+const FIRST_WAIT: u64 = 8;
+
 /// How long the `job` operation waits for its upcall.
 const UPCALL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -131,6 +170,8 @@ pub fn main() -> ExitCode
         Some((&"text", [sharing])) => text(sharing),
         Some((&"spin", [])) => spin(),
         Some((&"job", rest)) => job(rest),
+        Some((&"leader", rest)) => leader(rest),
+        Some((&"first", rest)) => first(rest),
         _ => Err(fail(EXIT_USAGE, &format!("app: no operation {args:?}"))),
     };
     outcome.map_or_else(ExitCode::from, |()| ExitCode::SUCCESS)
@@ -340,6 +381,47 @@ fn create_and_run(
     let want: u64 = code
         .parse()
         .map_err(|_| fail(EXIT_USAGE, &format!("the code {code} is not a number")))?;
+    let (label, caps) = create_child(directory, target, None, argv)?;
+    let outcome = if label != want
+    {
+        Err(fail(
+            EXIT_CREATE,
+            &format!("CREATE_FROM_APP of {target:?} replied {label}, not {want}"),
+        ))
+    }
+    else if want != procmgr_errors::SUCCESS
+    {
+        Ok(())
+    }
+    else if let &[handle] = caps.as_slice()
+    {
+        run(handle)
+    }
+    else
+    {
+        Err(fail(
+            EXIT_CREATE,
+            &format!("CREATE_FROM_APP replied {} caps", caps.len()),
+        ))
+    };
+    for cap in caps
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    outcome
+}
+
+/// Send `CREATE_FROM_APP` of `target` as [`create_and_run`] does, with
+/// `creator`, when given, the child's creator endpoint: procmgr's reply
+/// label and caps. The caps the request carries are gone afterwards,
+/// `creator` among them.
+fn create_child(
+    directory: Option<&str>,
+    target: &procmgr_labels::AppTarget<'_>,
+    creator: Option<u64>,
+    argv: &[&str],
+) -> Result<(u64, Vec<u64>), u8>
+{
     let directory_cap = if let Some(path) = directory
     {
         namespace_lookup_dir(root_dir_cap(), path, DIRECTORY_RIGHTS)
@@ -374,48 +456,26 @@ fn create_and_run(
             return Err(fail(EXIT_CALL, &format!("building the argv cap: {e:?}")));
         }
     };
-    let answer = send_create(directory_cap, &argv_env, target);
-    // The directory cap is gone whatever the outcome: one the call moved has
-    // a stale handle, whose delete fails, and one a failed call left here is
-    // freed (docs/ipc-design.md § Message Format).
+    let answer = send_create(directory_cap, creator, &argv_env, target);
+    // The directory and creator caps are gone whatever the outcome: one the
+    // call moved has a stale handle, whose delete fails, and one a failed
+    // call left here is freed (docs/ipc-design.md § Message Format).
     let _ = syscall::cap_delete(directory_cap);
+    if let Some(creator) = creator
+    {
+        let _ = syscall::cap_delete(creator);
+    }
     argv_env.settle(answer.as_ref().map_or(0, |(label, _)| *label));
-    let (label, caps) =
-        answer.map_err(|e| fail(EXIT_CALL, &format!("CREATE_FROM_APP failed ({e})")))?;
-    let outcome = if label != want
-    {
-        Err(fail(
-            EXIT_CREATE,
-            &format!("CREATE_FROM_APP of {target:?} replied {label}, not {want}"),
-        ))
-    }
-    else if want != procmgr_errors::SUCCESS
-    {
-        Ok(())
-    }
-    else if let &[handle] = caps.as_slice()
-    {
-        run(handle)
-    }
-    else
-    {
-        Err(fail(
-            EXIT_CREATE,
-            &format!("CREATE_FROM_APP replied {} caps", caps.len()),
-        ))
-    };
-    for cap in caps
-    {
-        let _ = syscall::cap_delete(cap);
-    }
-    outcome
+    answer.map_err(|e| fail(EXIT_CALL, &format!("CREATE_FROM_APP failed ({e})")))
 }
 
-/// The `CREATE_FROM_APP` call of [`create_and_run`]: procmgr's reply label
-/// and caps, or the call's error. `INVALID_ARGUMENT` with no call for a
-/// target that does not encode.
+/// The `CREATE_FROM_APP` call of [`create_child`], with `creator` the
+/// child's creator endpoint when given: procmgr's reply label and caps, or
+/// the call's error. `INVALID_ARGUMENT` with no call for a target that does
+/// not encode.
 fn send_create(
     directory_cap: u64,
+    creator: Option<u64>,
     argv_env: &ArgvEnvCap,
     target: &procmgr_labels::AppTarget<'_>,
 ) -> Result<(u64, Vec<u64>), i64>
@@ -435,8 +495,11 @@ fn send_create(
     {
         return Ok((procmgr_errors::INVALID_ARGUMENT, Vec::new()));
     };
-    let sent = [directory_cap, argv_env.cap()];
-    let mut msg = builder.cap(directory_cap).cap(argv_env.cap()).build();
+    let sent: Vec<u64> = [Some(directory_cap), creator, Some(argv_env.cap())]
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut msg = sent.iter().fold(builder, |b, &cap| b.cap(cap)).build();
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
     let answer = unsafe {
         ipc::procmgr_busy::call(
@@ -448,7 +511,7 @@ fn send_create(
     };
     // After a `BUSY` refusal the request's caps are those it carried back:
     // stale once the last attempt moved them, and deleted here otherwise.
-    if msg.caps() != sent
+    if msg.caps() != sent.as_slice()
     {
         for &cap in msg.caps()
         {
@@ -484,28 +547,11 @@ fn call(target: u64, label: u64, cap: Option<u64>, what: &str) -> Result<[u64; 2
     }
 }
 
-/// Have the fixture install the view of the created child whose launcher
-/// handle is `handle`, through this process's granted entry
-/// `session_launcher_labels::INSTALLS_NAME`, start the child through
-/// `handle`, wait for its exit, destroy it, and check it exited 0.
+/// Start the child whose launcher handle is `handle` ([`start`]), wait
+/// for its exit, destroy it, and check it exited 0.
 fn run(handle: u64) -> Result<(), u8>
 {
-    let installs = process_info()
-        .granted_cap(session_launcher_labels::INSTALLS_NAME.as_bytes())
-        .ok_or_else(|| fail(EXIT_VIEW, "no view installs in the granted table"))?;
-    let child = syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND).map_err(|e| {
-        fail(
-            EXIT_CALL,
-            &format!("copying the child's handle failed ({e})"),
-        )
-    })?;
-    call(
-        installs,
-        session_launcher_labels::INSTALL_CHILD,
-        Some(child),
-        "INSTALL_CHILD",
-    )?;
-    call(handle, procmgr_labels::START_PROCESS, None, "START_PROCESS")?;
+    start(handle)?;
     let start = Instant::now();
     let reason = loop
     {
@@ -537,6 +583,30 @@ fn run(handle: u64) -> Result<(), u8>
             &format!("the child exited with reason {reason:#x}"),
         ))
     }
+}
+
+/// Have the fixture install the view of the created child whose launcher
+/// handle is `handle`, through this process's granted entry
+/// `session_launcher_labels::INSTALLS_NAME`, and start the child through
+/// `handle`.
+fn start(handle: u64) -> Result<(), u8>
+{
+    let installs = process_info()
+        .granted_cap(session_launcher_labels::INSTALLS_NAME.as_bytes())
+        .ok_or_else(|| fail(EXIT_VIEW, "no view installs in the granted table"))?;
+    let child = syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND).map_err(|e| {
+        fail(
+            EXIT_CALL,
+            &format!("copying the child's handle failed ({e})"),
+        )
+    })?;
+    call(
+        installs,
+        session_launcher_labels::INSTALL_CHILD,
+        Some(child),
+        "INSTALL_CHILD",
+    )?;
+    call(handle, procmgr_labels::START_PROCESS, None, "START_PROCESS").map(|_| ())
 }
 
 /// Write the first bytes of the page of this program's text that holds
@@ -725,13 +795,150 @@ fn report(creator: u64, taken: &procmgr_labels::TakenEvents) -> Result<(), u8>
 /// Call the creator over `creator` with `msg`, and wait for its answer.
 fn creator_call(creator: u64, msg: &IpcMessage) -> Result<(), u8>
 {
+    order(creator, msg).map(|answer| {
+        for &cap in answer.caps()
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+    })
+}
+
+/// Call the creator over `creator` with `msg`: its answer. The caps `msg`
+/// carries are gone afterwards, whatever the outcome.
+fn order(creator: u64, msg: &IpcMessage) -> Result<IpcMessage, u8>
+{
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
-    unsafe { ipc::ipc_call(creator, msg, current_ipc_buf()) }
-        .map(|_| ())
-        .map_err(|e| {
-            fail(
-                EXIT_CALL,
-                &format!("job: the call {} to the creator failed ({e})", msg.label),
-            )
-        })
+    let answer = unsafe { ipc::ipc_call(creator, msg, current_ipc_buf()) };
+    // A cap the call moved has a stale handle, whose delete fails, and one a
+    // failed call left here is freed (docs/ipc-design.md § Message Format).
+    for &cap in msg.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    answer.map_err(|e| {
+        fail(
+            EXIT_CALL,
+            &format!("the call {} to the creator failed ({e})", msg.label),
+        )
+    })
+}
+
+/// The creator endpoint the `leader` and `first` operations call, `what`
+/// naming the operation.
+fn creator_endpoint(what: &str) -> Result<u64, u8>
+{
+    let creator = startup_info().creator_endpoint;
+    if creator == 0
+    {
+        return Err(fail(EXIT_CALL, &format!("{what}: no creator endpoint")));
+    }
+    Ok(creator)
+}
+
+/// The entry `args` names, after its store directory: its pin and seal
+/// hash in hex, its identifier and its entry name (`what` naming the
+/// operation).
+fn entry_target<'a>(args: [&'a str; 4], what: &str) -> Result<procmgr_labels::AppTarget<'a>, u8>
+{
+    let [pin, seal_hash, identifier, entry] = args;
+    let (Some(pin), Some(seal_hash)) = (digest(pin), digest(seal_hash))
+    else
+    {
+        return Err(fail(
+            EXIT_USAGE,
+            &format!("{what}: a pin or seal hash is not 128 hex digits"),
+        ));
+    };
+    Ok(procmgr_labels::AppTarget::Entry {
+        pin,
+        seal_hash,
+        identifier: identifier.as_bytes(),
+        entry: entry.as_bytes(),
+    })
+}
+
+/// The `leader` operation; see the module documentation.
+fn leader(operands: &[&str]) -> Result<(), u8>
+{
+    let &[directory, pin, seal_hash, identifier, entry, ref argv @ ..] = operands
+    else
+    {
+        return Err(fail(EXIT_USAGE, "leader: too few arguments"));
+    };
+    let target = entry_target([pin, seal_hash, identifier, entry], "leader")?;
+    let creator = creator_endpoint("leader")?;
+    loop
+    {
+        let next = order(creator, &IpcMessage::new(LEADER_READY))?;
+        let first_creator = match (next.label, next.caps())
+        {
+            (LEADER_EXIT, []) => return Ok(()),
+            (LEADER_CREATE, &[cap]) => cap,
+            (label, caps) =>
+            {
+                for &cap in caps
+                {
+                    let _ = syscall::cap_delete(cap);
+                }
+                return Err(fail(EXIT_USAGE, &format!("leader: no order {label}")));
+            }
+        };
+        let (label, caps) = create_child(Some(directory), &target, Some(first_creator), argv)?;
+        let created = match (label, caps.as_slice())
+        {
+            (procmgr_errors::SUCCESS, &[handle]) =>
+            {
+                IpcMessage::builder(LEADER_CREATED).cap(handle).build()
+            }
+            (label, caps) =>
+            {
+                for &cap in caps
+                {
+                    let _ = syscall::cap_delete(cap);
+                }
+                IpcMessage::builder(LEADER_CREATED).word(0, label).build()
+            }
+        };
+        creator_call(creator, &created)?;
+    }
+}
+
+/// The `first` operation; see the module documentation.
+fn first(args: &[&str]) -> Result<(), u8>
+{
+    let &[path, directory, pin, seal_hash, identifier, entry] = args
+    else
+    {
+        return Err(fail(EXIT_USAGE, "first: not a path and an entry"));
+    };
+    let other = entry_target([pin, seal_hash, identifier, entry], "first")?;
+    let creator = creator_endpoint("first")?;
+    let own = procmgr_labels::AppTarget::OwnProgram {
+        path: path.as_bytes(),
+    };
+    let mut members = Vec::new();
+    for (directory, target) in [(None, &own), (Some(directory), &other)]
+    {
+        let (label, caps) = create_child(directory, target, None, &["app", "spin"])?;
+        let &[handle] = caps.as_slice()
+        else
+        {
+            for &cap in &caps
+            {
+                let _ = syscall::cap_delete(cap);
+            }
+            return Err(fail(
+                EXIT_CREATE,
+                &format!("first: CREATE_FROM_APP of {target:?} replied {label}"),
+            ));
+        };
+        members.push(handle);
+        start(handle)?;
+    }
+    let msg = members
+        .iter()
+        .fold(IpcMessage::builder(FIRST_MEMBERS), |b, &cap| b.cap(cap))
+        .build();
+    creator_call(creator, &msg)?;
+    creator_call(creator, &IpcMessage::new(FIRST_WAIT))
 }

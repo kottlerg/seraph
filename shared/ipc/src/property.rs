@@ -344,8 +344,13 @@ fn messages_hold(words: &[u64], shape: u64)
     process_reason_holds(at(META_WORDS), at(META_WORDS + 1), at(0));
     data_words_hold(data);
 
-    // vfsd's boot device record, a stop source's candidates and procmgr's
-    // list entries.
+    list_replies_hold(data);
+}
+
+/// `data` read as vfsd's boot device record, a stop source's candidates and
+/// procmgr's list entries: its processes', its children's and its jobs'.
+fn list_replies_hold(data: &[u64])
+{
     boot_device_holds(data);
     for index in 0..=LIST_CANDIDATES_PAGE
     {
@@ -358,6 +363,7 @@ fn messages_hold(words: &[u64], shape: u64)
         list_entry_round_trip_holds(data, index);
         child_entry_holds(data, index);
         child_entry_round_trip_holds(data, index);
+        job_entry_holds(data, index);
     }
 }
 
@@ -3697,10 +3703,12 @@ pub(crate) fn read_app_file_request_holds(req: &IpcMessage)
 
 /// The checks of procmgr's app and handle requests and replies:
 /// `CREATE_FROM_APP`'s app block, `QUERY_IDENTITY`'s answer, a launcher's
-/// `NARROW`, `INTERRUPT`, `EXIT_AS`, an `INSTALL_VIEW` round, and
-/// `TAKE_EVENTS`'s reply.
+/// `NARROW`, `INTERRUPT`, `EXIT_AS`, an `INSTALL_VIEW` round, a
+/// `CONFIGURE_TREE` round, `LIST_JOBS`, and `TAKE_EVENTS`'s reply.
 fn app_requests_hold(msg: &IpcMessage)
 {
+    tree_round_holds(msg);
+    list_jobs_request_holds(msg);
     create_from_app_request_holds(msg);
     identity_answer_holds(msg);
     narrow_request_holds(msg);
@@ -3751,20 +3759,21 @@ pub(crate) fn narrow_request_holds(req: &IpcMessage)
 /// zero, its event (bits 32..40) and cause (bits 40..48) are a pair the
 /// format admits (an end exited, destroyed or interrupted, a stop requested,
 /// the process's own or interrupted, a continue requested), and its stated
-/// flag (bit 48) is clear or the event an end; it reads bits 0..32 as the
-/// code, and what it reads is posted as the same payload
+/// flag (bit 48) is clear or the event an end; or when it is a job's end
+/// (`OBSERVE_CAUSE_JOB_ENDED`), code 0 and not stated. It reads bits 0..32
+/// as the code, and what it reads is posted as the same payload
 /// (`services/procmgr/docs/ipc-interface.md` § Label 44: `OBSERVE`).
 pub(crate) fn observer_event_holds(payload: u64)
 {
     use crate::procmgr_labels::{
         OBSERVE_CAUSE_DESTROYED, OBSERVE_CAUSE_EXITED, OBSERVE_CAUSE_INTERRUPTED,
-        OBSERVE_CAUSE_REQUESTED, OBSERVE_CAUSE_SELF, OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_END,
-        OBSERVE_EVENT_STOP, ObserverEvent,
+        OBSERVE_CAUSE_JOB_ENDED, OBSERVE_CAUSE_REQUESTED, OBSERVE_CAUSE_SELF,
+        OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_END, OBSERVE_EVENT_STOP, ObserverEvent,
     };
     let event = byte(payload, 4);
     let cause = byte(payload, 5);
     let stated = byte(payload, 6);
-    let admitted = payload >> 49 == 0
+    let admitted = (payload >> 49 == 0
         && matches!(
             (event, cause),
             (
@@ -3775,7 +3784,11 @@ pub(crate) fn observer_event_holds(payload: u64)
                 OBSERVE_CAUSE_REQUESTED | OBSERVE_CAUSE_SELF | OBSERVE_CAUSE_INTERRUPTED
             ) | (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_REQUESTED)
         )
-        && (stated == 0 || event == OBSERVE_EVENT_END);
+        && (stated == 0 || event == OBSERVE_EVENT_END))
+        || ((event, cause) == (OBSERVE_EVENT_END, OBSERVE_CAUSE_JOB_ENDED)
+            && payload.trailing_zeros() >= 32
+            && stated == 0
+            && payload >> 49 == 0);
     let decoded = ObserverEvent::decode(payload);
     assert_eq!(
         decoded.is_some(),
@@ -3965,6 +3978,81 @@ fn install_round_judged(req: &IpcMessage) -> Option<crate::procmgr_labels::Insta
 pub(crate) fn install_round_read_holds(req: &IpcMessage)
 {
     let _ = install_round_judged(req);
+}
+
+/// [`TreeRound::decode`] takes a request exactly when it carries one data
+/// word, `TREE_JOB_ROOT` or `TREE_COMMIT`, and one cap, the handle naming
+/// the process; what it reads, built again by `tree_round` over that cap,
+/// carries the request's word and cap, and is read back the same.
+///
+/// [`TreeRound::decode`]: crate::procmgr_labels::TreeRound::decode
+pub(crate) fn tree_round_holds(req: &IpcMessage)
+{
+    use crate::procmgr_labels::{TREE_COMMIT, TREE_JOB_ROOT, TreeRound, tree_round};
+    let expected = req.caps().len() == 1 && matches!(req.words(), &[TREE_JOB_ROOT | TREE_COMMIT]);
+    let decoded = TreeRound::decode(req);
+    assert_eq!(
+        decoded.is_some(),
+        expected,
+        "a CONFIGURE_TREE round was judged otherwise"
+    );
+    if let (Some(round), &[handle], &[word]) = (decoded, req.caps(), req.words())
+    {
+        let again = tree_round(handle, round);
+        assert!(
+            matches!((again.words(), again.caps()), (&[w], &[c]) if w == word && c == handle)
+                && TreeRound::decode(&again) == Some(round),
+            "a CONFIGURE_TREE round was not read back as it was built"
+        );
+    }
+}
+
+/// `procmgr_labels::list_jobs_after` takes a request exactly when its data
+/// words are `[0]`, a listing's first page, or `[1, key]`, the page after
+/// `key`, and reads that.
+pub(crate) fn list_jobs_request_holds(req: &IpcMessage)
+{
+    let expected = match req.words()
+    {
+        [0] => Some(None),
+        [1, key] => Some(Some(*key)),
+        _ => None,
+    };
+    assert_eq!(
+        crate::procmgr_labels::list_jobs_after(req),
+        expected,
+        "a LIST_JOBS request was misread"
+    );
+}
+
+/// `procmgr_labels::unpack_job_entry` reads entry `index` of a `LIST_JOBS`
+/// reply as [`unpack_child_entry`] reads a `LIST_CHILDREN` reply's, the
+/// job's key in the badge's place, which [`child_entry_holds`] holds to its
+/// contract; and `procmgr_labels::pack_job_entry` writes what it read as
+/// [`pack_child_entry`] writes it.
+pub(crate) fn job_entry_holds(words: &[u64], index: usize)
+{
+    use crate::procmgr_labels::{LIST_JOBS_WORDS_PER_ENTRY, pack_job_entry, unpack_job_entry};
+    let (mut job_name, mut child_name) = ([0u8; NAME_MAX], [0u8; NAME_MAX]);
+    let job = unpack_job_entry(words, index, &mut job_name);
+    assert!(
+        job == unpack_child_entry(words, index, &mut child_name) && job_name == child_name,
+        "a job list entry was read otherwise than a child's"
+    );
+    let Some((key, len, pages)) = job
+    else
+    {
+        return;
+    };
+    let name = job_name.get(..len).unwrap_or_default();
+    let mut as_job = [0u64; 1 + LIST_JOBS_WORDS_PER_ENTRY];
+    let mut as_child = [0u64; 1 + LIST_CHILDREN_WORDS_PER_ENTRY];
+    assert!(
+        pack_job_entry(&mut as_job, 0, key, name, pages)
+            && pack_child_entry(&mut as_child, 0, key, name, pages)
+            && same_words(&as_job, &as_child),
+        "a job list entry was written otherwise than a child's"
+    );
 }
 
 /// [`ExitAsRequest::decode`] takes a request exactly when it carries
@@ -5532,6 +5620,59 @@ mod tests
             m.label == MINT_VIEW_INSTALLER
                 && crate::gate::gate_with(&HANDLE_TABLE, m, |_| {})
                     .is_err_and(|refused| refused.refusal() == Refusal::WordCount)
+        }));
+    }
+
+    // Defect caught: seeds that no longer reach the rows of CONFIGURE_TREE,
+    // LIST_JOBS and DESTROY_JOB past their kind and right, nor the decoders
+    // behind them, so the search starts from no input they admit.
+    #[test]
+    fn the_seeds_reach_the_job_rows_and_decoders()
+    {
+        use crate::procmgr_labels::{
+            HANDLE_TABLE, HandleOp, OBSERVE_CAUSE_JOB_ENDED, ObserverEvent, TreeRound,
+            list_jobs_after, unpack_job_entry,
+        };
+        let seeds: Vec<IpcMessage> = named_seeds()
+            .iter()
+            .map(|(_, bytes)| input_message(bytes))
+            .collect();
+        // `request_gates_hold` reads the badge from `data[0]`.
+        let badged = |m: &IpcMessage| IpcMessage {
+            badge: word_of(m, 0),
+            ..*m
+        };
+        for op in [
+            HandleOp::ConfigureTree,
+            HandleOp::ListJobs,
+            HandleOp::DestroyJob,
+        ]
+        {
+            assert!(
+                seeds.iter().any(|m| {
+                    crate::gate::gate_with(&HANDLE_TABLE, &badged(m), |_| {})
+                        .is_ok_and(|admitted| admitted.op() == op)
+                }),
+                "no seed reaches {op:?}"
+            );
+        }
+        for round in [TreeRound::JobRoot, TreeRound::Commit]
+        {
+            assert!(seeds.iter().any(|m| TreeRound::decode(m) == Some(round)));
+        }
+        assert!(
+            seeds
+                .iter()
+                .any(|m| matches!(list_jobs_after(m), Some(Some(_))))
+        );
+        assert!(seeds.iter().any(|m| {
+            m.words().iter().any(|&w| {
+                ObserverEvent::decode(w).is_some_and(|e| e.cause == OBSERVE_CAUSE_JOB_ENDED)
+            })
+        }));
+        assert!(seeds.iter().any(|m| {
+            let mut name = [0u8; NAME_MAX];
+            m.label == 0 && unpack_job_entry(m.words(), 0, &mut name).is_some()
         }));
     }
 

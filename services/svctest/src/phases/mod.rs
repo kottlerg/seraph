@@ -160,6 +160,7 @@ pub mod heap_commit;
 pub mod image_sharing;
 pub mod interrupt;
 pub mod job_control;
+pub mod jobs;
 pub mod layout;
 pub mod log_client;
 pub mod logd_flood;
@@ -325,6 +326,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(app_read::phases());
     out.extend_from_slice(app_create::phases());
     out.extend_from_slice(interrupt::phases());
+    out.extend_from_slice(jobs::phases());
     out.extend_from_slice(namespace::late());
     out.extend_from_slice(procmgr::command_phases());
     out.extend_from_slice(process_tree::phases());

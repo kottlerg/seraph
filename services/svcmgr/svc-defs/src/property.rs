@@ -211,8 +211,9 @@ fn entry_badge(service: &str, badge: u64) -> bool
 /// `GRANT` only on a badged entry; a stop source's entries all badged and the
 /// source restarted; a shutdown actuator's entry one of its own list, of the
 /// client kind with a right and without `GRANT`; every `seed` name within the
-/// name bound; and a `state = yes` recipe's namespace reaching its state
-/// directory.
+/// name bound; a `state = yes` recipe's namespace reaching its state
+/// directory; and no session creator on the log sink, whose round has no slot
+/// for it.
 pub(crate) fn recipe_holds(service: &str, text: &str)
 {
     let Ok(def) = parse(service, text)
@@ -254,6 +255,10 @@ fn definition_holds(service: &str, def: &Definition)
     assert!(
         !def.stop_endpoint || def.stop_source.is_some(),
         "a stop endpoint on a service that is no stop source"
+    );
+    assert!(
+        !(def.log_sink && def.session_creator),
+        "a session creator on the log sink"
     );
     if def.state
     {

@@ -29,3 +29,4 @@ provides    = sessiond.operator:client+operator:grant sessiond.console:client+op
 stop_source = program
 stop_endpoint = yes
 reserve     = yes
+session_creator = yes

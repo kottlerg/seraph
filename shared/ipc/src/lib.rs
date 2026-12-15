@@ -156,7 +156,7 @@ pub fn name_block(req: &IpcMessage, at: usize, max: usize) -> Option<&[u8]>
 
 /// Wire-protocol version of [`procmgr_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const PROCMGR_LABELS_VERSION: u32 = 35;
+pub const PROCMGR_LABELS_VERSION: u32 = 36;
 pub mod procmgr_labels;
 
 pub mod procmgr_busy;
@@ -268,6 +268,8 @@ pub mod test_fault_labels;
 pub mod restart_probe_labels;
 
 pub mod memhog_labels;
+
+pub mod session_launcher_labels;
 
 pub mod stopsrc_labels;
 

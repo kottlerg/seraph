@@ -485,11 +485,11 @@ releases every registered thread at the process's teardown
 ## Creation from an App
 
 Implementation status: `CREATE_FROM_APP`, its launcher-handle reply, the identity it records and
-`QUERY_IDENTITY` are implemented ([procmgr IPC interface](../services/procmgr/docs/ipc-interface.md)
-§ Label 39: `CREATE_FROM_APP`, § Label 40: `QUERY_IDENTITY`). Design intent, not yet implemented:
-the view committed before the start and the session-creator's start of a hidden entry, by
-[#2133](https://github.com/kottlerg/seraph/issues/2133); `CREATE_UNSEALED`, by
-[#2158](https://github.com/kottlerg/seraph/issues/2158).
+`QUERY_IDENTITY`, and the start of a hidden entry on the session-creator capability, are implemented
+([procmgr IPC interface](../services/procmgr/docs/ipc-interface.md) § Label 39: `CREATE_FROM_APP`, §
+Label 40: `QUERY_IDENTITY`, § Session creator). Design intent, not yet implemented: the view
+committed before the start, by [#2133](https://github.com/kottlerg/seraph/issues/2133);
+`CREATE_UNSEALED`, by [#2158](https://github.com/kottlerg/seraph/issues/2158).
 
 Every process of a session is created from an app's entry
 ([application-model.md](application-model.md) § Identity, § Launching). `CREATE_FROM_APP` names the
@@ -502,11 +502,12 @@ another root, or whose chain's prefixes exclude the identifier or a group, is pa
 the seal names, and loads it as steps 2 to 7 of § Steady-State Process Creation do. It records on
 the process its identity (root pin, identifier), its entry and its seal hash; an interpreted entry
 runs its interpreter's executable, recorded as the script's app's identity via the interpreter.
-procmgr refuses a hidden entry unless the creator's recorded identity is the app's own, or, by
-design intent, the creator holds the session-creator capability (§ Tree Attributes) and is starting
-a server profile's leader. A process of an app's own identity may also start any program-role file
-of its own seal, the child recorded under that identity. Any process may read its own identity, and
-a creator its child's, through `QUERY_IDENTITY`. procmgr holds no set and decodes no manifest.
+procmgr refuses a hidden entry unless the creator's recorded identity is the app's own, or the
+request comes on the session-creator capability carrying its hidden-entry right (§ Tree Attributes),
+as sessiond's start of a server profile's leader will. A process of an app's own identity may also
+start any program-role file of its own seal, the child recorded under that identity. Any process may
+read its own identity, and a creator its child's, through `QUERY_IDENTITY`. procmgr holds no set and
+decodes no manifest.
 
 The reply is a launcher handle alone (§ Jobs and Job Control): no process handle and no capability
 of the child's threads reaches the creator, so the recorded identity, the hidden-entry rule and the
@@ -661,9 +662,10 @@ and the stop's cause stays the first one's. Either way the sender returns after 
 
 ## Tree Attributes
 
-Implementation status: design intent; not yet implemented. The session-creator capability,
-`CONFIGURE_TREE` and the job-root mark are built by
-[#2133](https://github.com/kottlerg/seraph/issues/2133); the anchor set by
+Implementation status: the session-creator capability is implemented, served the create labels and
+its hidden-entry right ([procmgr IPC interface](../services/procmgr/docs/ipc-interface.md)
+§ Session creator). Design intent, not yet implemented: the view installer, `CONFIGURE_TREE` and
+the job-root mark, by [#2133](https://github.com/kottlerg/seraph/issues/2133); the anchor set by
 [#2147](https://github.com/kottlerg/seraph/issues/2147), the session mark by
 [#2154](https://github.com/kottlerg/seraph/issues/2154), the private-image attribute by
 [#2135](https://github.com/kottlerg/seraph/issues/2135), the unsealed flag by

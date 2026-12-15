@@ -167,16 +167,15 @@ svcmgr/
   restart recipes, the pending registrations, and the discovery registry all grow on the heap, with
   no fixed count.
 - **Restart management** — on detected crash, route through
-  [`restart::handle_death`](src/restart.rs); shared spawn primitives
-  re-spawn the service from the recorded recipe. The `.svc` file is the
-  single source of truth for both launch and restart — fixed fields on
-  `ServiceEntry`, the argv/env/cwd/seed, the log-sink, debug-authority,
-  stop-authority, entropy-authority, PMU-authority, `oom_stop`, `reserve` and `private_image`
+  [`restart::handle_death`](src/restart.rs); shared spawn primitives re-spawn the service from the
+  recorded recipe. The `.svc` file is the single source of truth for both launch and restart — fixed
+  fields on `ServiceEntry`, the argv/env/cwd/seed, the log-sink, debug-authority, stop-authority,
+  entropy-authority, PMU-authority, `oom_stop`, `reserve`, `private_image` and `session_creator`
   flags, the `stop_source` class, and the scheduling fields on a parallel `RestartRecipe` — so a
-  restart reproduces the first-launch surfaces
-  ([docs/restart-protocol.md](docs/restart-protocol.md) § Recipe storage). Whether a service
-  restarts is decided by its `restart` policy + budget alone; `critical` is orthogonal (see
-  graceful shutdown below and [docs/restart-protocol.md](docs/restart-protocol.md) § Decision tree).
+  restart reproduces the first-launch surfaces ([docs/restart-protocol.md](docs/restart-protocol.md)
+  § Recipe storage). Whether a service restarts is decided by its `restart` policy + budget alone;
+  `critical` is orthogonal (see graceful shutdown below and
+  [docs/restart-protocol.md](docs/restart-protocol.md) § Decision tree).
 - **Discovery registry** — svcmgr publishes the names it owns directly
   (internal `registry.publish`); `PUBLISH_ENDPOINT` is the external
   write-API (reserved for a future devmgr publisher) and `QUERY_ENDPOINT`
@@ -233,16 +232,14 @@ cwd       = /data/owners
 seed      = rootfs.root pwrmgr.shutdown devmgr.registry devmgr.bind vfsd.mount vfsd.deny
 ```
 
-Recognised keys: `binary` (required), `argv`, `env`, `restart`
-(required), `critical` (required), `namespace` (required), `cwd`,
-`seed`, `provides`, `log_sink`, `shutdown_actuator`, `debug_authority`,
-`stop_authority`, `entropy_authority`, `pmu_authority`, `oom_stop`, `reserve`, `priority`,
-`sched_max`. Unknown keys are hard errors. Restart values: `never | on_failure | always`.
-Critical values: `yes | no`. Namespace forms:
-`none | universal | subtree:<path>:<rights>`. `priority` / `sched_max`
-are the service's scheduling placement (level and `SchedControl` band
-ceiling, validated against svcmgr's own band); the parser and types live
-in the host-tested `svc-defs` crate.
+Recognised keys: `binary` (required), `argv`, `env`, `restart` (required), `critical` (required),
+`namespace` (required), `cwd`, `seed`, `provides`, `log_sink`, `shutdown_actuator`,
+`debug_authority`, `stop_authority`, `entropy_authority`, `pmu_authority`, `session_creator`,
+`oom_stop`, `reserve`, `priority`, `sched_max`. Unknown keys are hard errors. Restart values:
+`never | on_failure | always`. Critical values: `yes | no`. Namespace forms:
+`none | universal | subtree:<path>:<rights>`. `priority` / `sched_max` are the service's scheduling
+placement (level and `SchedControl` band ceiling, validated against svcmgr's own band); the parser
+and types live in the host-tested `svc-defs` crate.
 
 ---
 

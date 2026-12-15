@@ -27,9 +27,9 @@ use svcmgr_defs::memory_wait::{CreateCause, CreateFailure};
 
 use crate::restart::{
     CreatedProcess, FailureLine, RestartCtx, StartupBlobs, bind_instance_observers, caps_death,
-    create_label_bits, destroy_partial_child, kill_hung_round, mint_core_death_recv,
-    mint_debug_authority, mint_entropy_authority, mint_pmu_authority, mint_stop_authority,
-    start_process, walk_and_create_from_file,
+    destroy_partial_child, kill_hung_round, mint_core_death_recv, mint_debug_authority,
+    mint_entropy_authority, mint_pmu_authority, mint_stop_authority, start_process,
+    walk_and_create_from_file,
 };
 
 /// Outcome of a successful launch — the bits svcmgr records on the
@@ -395,9 +395,11 @@ fn publish_provided(
 /// any failure destroys the partial child and returns `None`. The recognised
 /// shutdown actuator ([`Role::ShutdownActuator`]) also receives a receive-only
 /// derivation of the core-death queue, in the slot after its seeds and
-/// authority caps. A `stop_endpoint = yes` service's persistent stop
-/// endpoint is created here too, and its RECV rides the last slot, after
-/// those.
+/// authority caps. A `session_creator = yes` service's session creator, from
+/// its create reply ([`CreatedProcess::session_creator`]), rides the slot after
+/// those; this function delivers it into the set or deletes it. A
+/// `stop_endpoint = yes` service's persistent stop endpoint is created here
+/// too, and its RECV rides the last slot, after those.
 fn assemble_provided_boot_caps(
     def: &Definition,
     created: &CreatedProcess,
@@ -417,6 +419,7 @@ fn assemble_provided_boot_caps(
         {
             crate::log!(warn: "launch {}: provider endpoint create failed", def.name);
             destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
+            delete_caps(&[created.session_creator]);
             return None;
         };
         ep
@@ -427,7 +430,7 @@ fn assemble_provided_boot_caps(
         else
         {
             crate::log!(warn: "launch {}: stop endpoint create failed", def.name);
-            delete_caps(&[provided_endpoint]);
+            delete_caps(&[provided_endpoint, created.session_creator]);
             destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
             return None;
         };
@@ -442,7 +445,9 @@ fn assemble_provided_boot_caps(
     // unresolved name becomes `0` in its slot (see `resolve_seeds`). A
     // debug-authority holder's authority cap rides the slot after them, a
     // stop-authority holder's the slot after that, and the entropy- and
-    // PMU-authority holders' the slots after those, in that order.
+    // PMU-authority holders' the slots after those, in that order; then the
+    // shutdown actuator's core-death RECV and a session-creating service's
+    // session creator.
     let mut seed_caps = resolve_seeds(&def.seed, &def.name, registry);
     if def.debug_authority
     {
@@ -463,6 +468,10 @@ fn assemble_provided_boot_caps(
     if role == Role::ShutdownActuator
     {
         seed_caps.push(mint_core_death_recv(ctx));
+    }
+    if created.session_creator != 0
+    {
+        seed_caps.push(created.session_creator);
     }
     if stop_endpoint != 0
     {
@@ -557,15 +566,15 @@ pub fn launch(
     let created = walk_and_create_from_file(
         &def.binary,
         blobs,
-        create_label_bits(
-            def.priority.unwrap_or(0),
-            def.sched_max.unwrap_or(0),
-            def.reserve,
-            def.oom_stop,
-            def.stop_source.is_some(),
-            role == Role::ShutdownActuator,
-            def.private_image,
-        ),
+        procmgr_labels::create_sched_bits(def.priority.unwrap_or(0), def.sched_max.unwrap_or(0))
+            | svcmgr_defs::create_flags(
+                def.reserve,
+                def.oom_stop,
+                def.stop_source.is_some(),
+                role == Role::ShutdownActuator,
+                def.private_image,
+                def.session_creator,
+            ),
         ctx.procmgr_ep,
         ctx.bootstrap_ep,
         ctx.ipc_buf,
@@ -598,6 +607,7 @@ fn launch_created(
 {
     if !configure_namespace(def, created, ctx)
     {
+        delete_caps(&[created.session_creator]);
         return None;
     }
 
@@ -613,13 +623,15 @@ fn launch_created(
     {
         crate::log!(warn: "launch {}: death observer bind failed", def.name);
         destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
+        delete_caps(&[created.session_creator]);
         return None;
     }
 
     // Bootstrap cap set + (for providers) the persistent service endpoint.
     // The log-sink service (real-logd) gets a svcmgr-minted round from the
     // reserved log-sink sources; the parser guarantees it declares neither
-    // `provides` nor `seed`, so it never enters the provider/seed path.
+    // `provides` nor `seed`, so it never enters the provider/seed path, nor
+    // `session_creator`, so its create reply carries no session creator.
     let (provided_endpoint, stop_endpoint, boot_caps) = if def.log_sink
     {
         (0, 0, mint_logd_boot_caps(ctx, LaunchKind::First, registry))

@@ -54,7 +54,7 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 | The configuration reader and machine profiles, the reader as a stop candidate (§ The configuration reader, § Stop Sources) | #2156 |
 | Server sessions started from profiles, and the slots reserved for their restarts (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
 | The session's log endpoint and the per-tree log source (§ Per-session endpoints) | #2159 |
-| The session-creator capability, the tree attributes, job ids and sessiond's jobs (§ Sessions, § sessiond, § procmgr Mechanism, § Stop Sources) | #2133 |
+| The tree attributes, job ids and sessiond's jobs (§ Sessions, § sessiond, § procmgr Mechanism, § Stop Sources) | #2133 |
 | Every leader an app (§ Sessions) | #2151 |
 | The hangup on an interface's death, its grace and detach (§ Session end) | #1235 (v0.3.0) |
 | Accounts as owners (§ Profiles and Interfaces) | #2170 (v0.5.0) |
@@ -68,11 +68,11 @@ The system runs with no profile and no owner, and the terminal is the only inter
 a person starts a program:
 
 - sessiond runs in operator mode ([services/sessiond/README.md](../services/sessiond/README.md)).
-  The terminal opens an operator session through its `sessiond.console` seed, and sessiond
-  creates the leader, the shell its recipe's `argv` names, contained and charged to the session's
-  node. The leader receives sessiond's own recipe namespace, the system root in the default image.
-  The terminal holds no process handle and no namespace; svcmgr supervises it
-  (`restart = on_failure`), and when the leader ends it opens a new session
+  The terminal opens an operator session through its `sessiond.console` seed, and sessiond creates
+  the leader, the shell its recipe's `argv` names, on its session-creator capability, contained and
+  charged to the session's node. The leader receives sessiond's own recipe namespace, the system
+  root in the default image. The terminal holds no process handle and no namespace; svcmgr
+  supervises it (`restart = on_failure`), and when the leader ends it opens a new session
   ([services/terminal/README.md](../services/terminal/README.md)).
 - The shell starts each external command with std `Command`: a job of the session, whose process
   handle the shell holds as its creator ([programs/shell/README.md](../programs/shell/README.md)).

@@ -38,6 +38,11 @@
 # node is made under it, outside the reserve. sessiond opens no session
 # while memory is critical.
 #
+# `session_creator = yes` makes svcmgr create sessiond with a session
+# creator, a SEND|GRANT on procmgr of the session-creator kind over
+# sessiond's own process, and serve it after the seeds: sessiond creates
+# each session's leader on it.
+#
 # `namespace = universal`: sessiond resolves the leader's binary and hands
 # each leader a copy of its root. `restart = on_failure`, `critical = no`:
 # without sessiond the system runs with no operator session, and a restart
@@ -54,3 +59,4 @@ provides    = sessiond.operator:client+operator:grant sessiond.console:client+op
 stop_source = program
 stop_endpoint = yes
 reserve     = yes
+session_creator = yes

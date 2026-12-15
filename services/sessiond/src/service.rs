@@ -288,7 +288,7 @@ impl Sessiond
             let _ = syscall::cap_delete(relay);
         });
         let made = made.and_then(|node| {
-            calls::create_process(&self.leader, node, relay)
+            calls::create_process(self.session_creator, &self.leader, node, relay)
                 .map(|(handle, thread)| (node, handle, thread))
                 .inspect_err(|_| calls::release_node(node))
         });

@@ -56,7 +56,7 @@ Installed at `/system/tests/fixtures/<name>`.
 
 | Crate | Purpose |
 |---|---|
-| [`service-modes/`](service-modes/README.md) | svctest's shared service-role fixture: the `crasher`, `memhog` and `stopsrc` modes |
+| [`service-modes/`](service-modes/README.md) | svctest's shared service-role fixture: the `crasher`, `memhog`, `stopsrc` and `session-launcher` modes |
 | [`debug-echo/`](debug-echo/README.md) | Answers fixed GDB remote serial protocol packets on the debug port |
 | [`hotplug-check/`](hotplug-check/README.md) | Checks that devmgr binds a driver to a device hot-added behind a PCI Express root port, and that its DMA and MSI work; its disk mode checks vfsd's handling of a disk removed and added again, and of its root driver's loss |
 

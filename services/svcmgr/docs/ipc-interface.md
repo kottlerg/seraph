@@ -204,13 +204,11 @@ runs [`definitions::reconcile::reconcile_and_launch`](../src/definitions/reconci
    [`Definition`](../src/definitions/mod.rs).
 2. Reconcile against the pending-registration table (the substrate triples
    parked from the endowment):
-   * **parked AND defined** — bind death-notification (devmgr and vfsd;
-     memmgr's and procmgr's observers are already on the core-death
-     queue), record the
-     recipe's fixed fields on the `ServiceEntry` and its argv/env/cwd/seed,
-     log-sink, debug-authority, stop-authority, entropy-authority, PMU-authority, `oom_stop`,
-     `reserve` and `private_image` flags, `stop_source` class, and scheduling fields in the parallel
-     `RestartRecipe` table.
+   * **parked AND defined** — bind death-notification (devmgr and vfsd; memmgr's and procmgr's
+     observers are already on the core-death queue), record the recipe's fixed fields on the
+     `ServiceEntry` and its argv/env/cwd/seed, log-sink, debug-authority, stop-authority,
+     entropy-authority, PMU-authority, `oom_stop`, `reserve`, `private_image` and `session_creator`
+     flags, `stop_source` class, and scheduling fields in the parallel `RestartRecipe` table.
    * **defined only** — launch via [`definitions::launch`](../src/definitions/launch.rs).
    * **parked without definition** — log `registered without definition: <name>`.
 3. After reconciliation the supervision loop continues unchanged.

@@ -107,15 +107,19 @@ pub struct Caps
     /// SEND of logd's session-minter kind on the master log endpoint
     /// (`logd.sessions`), in slot 27.
     pub logd_sessions: u64,
+    /// `SEND|GRANT` on the `session-launcher` fixture's service endpoint
+    /// (`session-launcher.ctl`, `ipc::session_launcher_labels`), in slot 28; `0` when the
+    /// fixture is not staged.
+    pub session_launcher: u64,
     /// `DEBUG_AUTHORITY`-badged `SEND|GRANT` on procmgr, which the recipe's
-    /// `debug_authority = yes` delivers in slot 28, after the seeds.
+    /// `debug_authority = yes` delivers in slot 29, after the seeds.
     pub debug_authority: u64,
     /// SEND of the stop kind on svcmgr's service endpoint (`STOP_BADGE`),
-    /// which the recipe's `stop_authority = yes` delivers in slot 29, after
+    /// which the recipe's `stop_authority = yes` delivers in slot 30, after
     /// the debug-authority slot.
     pub stop_authority: u64,
     /// A `PmuControl` copy carrying `Configure`, which the recipe's
-    /// `pmu_authority = yes` delivers in slot 30, after the stop-authority
+    /// `pmu_authority = yes` delivers in slot 31, after the stop-authority
     /// slot.
     pub pmu_authority: u64,
 }
@@ -145,7 +149,7 @@ fn request_round() -> Caps
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: IPC buffer is registered by `_start` and page-aligned by
     // the boot protocol.
-    // Twenty-eight seeds and the debug-, stop- and PMU-authority slots take eight rounds; an
+    // Twenty-nine seeds and the debug-, stop- and PMU-authority slots take eight rounds; an
     // absent slot decodes as `0`, and a round that does not decode leaves every slot `0`.
     let Ok(
         [
@@ -177,11 +181,12 @@ fn request_round() -> Caps
             block_class,
             vfsd_sessions_test,
             logd_sessions,
+            session_launcher,
             debug_authority,
             stop_authority,
             pmu_authority,
         ],
-    ) = (unsafe { ipc::bootstrap::request_slots::<31>(info.creator_endpoint, ipc_buf) })
+    ) = (unsafe { ipc::bootstrap::request_slots::<32>(info.creator_endpoint, ipc_buf) })
     else
     {
         return caps;
@@ -214,6 +219,7 @@ fn request_round() -> Caps
     caps.block_class = block_class;
     caps.vfsd_sessions_test = vfsd_sessions_test;
     caps.logd_sessions = logd_sessions;
+    caps.session_launcher = session_launcher;
     caps.debug_authority = debug_authority;
     caps.stop_authority = stop_authority;
     caps.pmu_authority = pmu_authority;

@@ -18,6 +18,13 @@
 //! An app child starts with no namespace (docs/process-lifecycle.md
 //! § Creation from an App), so a child that creates apps in turn takes a
 //! root from the phase in one bootstrap round on its creator endpoint.
+//!
+//! Through the `session-launcher` fixture, a holder of the session-creator kind
+//! (`procmgr_labels::SESSION_CREATOR`) that relays each request to procmgr on
+//! it (`ipc::session_launcher_labels`), the phase starts an app's hidden entry, which
+//! the kind's `HIDDEN_ENTRY` right admits, and shows a label the kind does not
+//! serve refused by the gate; and from svctest's own creator, the create flag
+//! that asks for the kind refused on `CREATE_FROM_APP`.
 
 use ipc::badge::Rights;
 use ipc::gate::Refusal;
@@ -31,7 +38,11 @@ use svctest_fixtures::apps::{
     SECOND_APP, SECOND_ENTRY, SECOND_PROGRAM, SHOWN_ENTRY, needs_fixture_chain,
 };
 
+use svctest_fixtures::Fixture;
+
 use super::app_read::{App, DIRECTORY_RIGHTS, directory_path, fixtures_set, row};
+use super::fixtures;
+use super::procmgr::{SPAWN_TARGET_PATH, expect_create, spawn_target_file};
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
 
@@ -104,6 +115,25 @@ pub(super) fn create_app_with(
     args: &[&str],
 ) -> Reply
 {
+    create_app_at(
+        startup_info().procmgr_endpoint,
+        app,
+        target,
+        (flags, interpreter, creator),
+        args,
+    )
+}
+
+/// [`create_app_with`], the request sent through `endpoint`: procmgr's, or
+/// one that relays it to procmgr (`ipc::session_launcher_labels`).
+fn create_app_at(
+    endpoint: u64,
+    app: &App,
+    target: &procmgr_labels::AppTarget<'_>,
+    (flags, interpreter, creator): (u64, Option<&App>, Option<&Creator>),
+    args: &[&str],
+) -> Reply
+{
     let lookup = |app: &App| {
         let path = directory_path(app);
         namespace_lookup_dir(root_dir_cap(), &path, DIRECTORY_RIGHTS)
@@ -143,7 +173,10 @@ pub(super) fn create_app_with(
     .into_iter()
     .flatten()
     .collect();
-    let reply = send(&caps.iter().fold(builder, |b, &cap| b.cap(cap)).build());
+    let reply = send(
+        endpoint,
+        &caps.iter().fold(builder, |b, &cap| b.cap(cap)).build(),
+    );
     // A cap the call moved has a stale handle, whose delete fails, and one a
     // failed call or a refused transfer left here is freed
     // (docs/ipc-design.md § Message Format).
@@ -187,11 +220,11 @@ impl Reply
     }
 }
 
-/// Send the create `msg` to procmgr (`crate::ipc_util::procmgr_call`); its
-/// answer, or the call's error.
-fn send(msg: &IpcMessage) -> Result<Reply, i64>
+/// Send the create `msg` to procmgr through `endpoint`
+/// (`crate::ipc_util::procmgr_call`); its answer, or the call's error.
+fn send(endpoint: u64, msg: &IpcMessage) -> Result<Reply, i64>
 {
-    crate::ipc_util::procmgr_call(startup_info().procmgr_endpoint, msg).map(|reply| Reply {
+    crate::ipc_util::procmgr_call(endpoint, msg).map(|reply| Reply {
         label: reply.label,
         words: reply.words().to_vec(),
         caps: reply.caps().to_vec(),
@@ -708,11 +741,15 @@ impl Apps
 ///    seal does not list or lists as data.
 /// 6. A hidden entry starts from a process of its own app and is refused from
 ///    svctest and from a process of another app.
-/// 7. Each refusal fixture is created and answered as its defect says, and
+/// 7. The create flag that asks for a session creator is refused on
+///    `CREATE_FROM_APP`, and from svctest's badged creator on the other create
+///    labels; through a session creator, a hidden entry starts, and a label
+///    the kind does not serve is the gate's refusal.
+/// 8. Each refusal fixture is created and answered as its defect says, and
 ///    every launch app is created again, twice over: more seals than
 ///    procmgr's seal cache holds, so the second pass verifies seals the
 ///    first evicted.
-fn procmgr_app_create_phase(_caps: &Caps)
+fn procmgr_app_create_phase(caps: &Caps)
 {
     let data = fixtures_set();
     let set = Set::parse(data.bytes()).expect("app create: the fixtures set parses");
@@ -730,6 +767,7 @@ fn procmgr_app_create_phase(_caps: &Caps)
     interpreted_entry(&apps);
     own_program(&apps);
     hidden_entry(&apps);
+    session_creator(&apps, caps.session_launcher);
     launch_all(&set, &apps, Loaded::Run);
     let verified = launch_all(&set, &apps, Loaded::Discard);
     assert!(
@@ -1125,7 +1163,86 @@ fn hidden_entry(apps: &Apps)
     );
 }
 
-/// What a pass of step 7 does with the refusal fixture that loads.
+/// Step 7 of the phase: the session-creator kind. `CREATE_FROM_APP` with the
+/// flag that asks for the kind (`CREATE_SESSION_CREATOR`) is refused
+/// `INVALID_ARGUMENT`, the label reserving its bit, and so are
+/// `CREATE_FROM_FILE` and `CREATE_PROCESS` with it from svctest's badged
+/// creator, since procmgr honours it only from a fatal service; each
+/// label checks it before it acquires anything, so a spare cap stands in for
+/// `CREATE_PROCESS`'s module (as `super::budget` shows for
+/// `CREATE_RESERVE`). Through the `session-launcher`
+/// fixture's relay `launcher` on its session creator, when the fixture is staged, the
+/// hidden entry that step 6 shows refused to svctest starts and runs, and
+/// `START_PROCESS`, a label the kind does not serve, is the gate's refusal.
+fn session_creator(apps: &Apps, launcher: u64)
+{
+    let hidden = Launch {
+        app: apps.hidden,
+        identifier: HIDDEN_APP,
+        entry: HIDDEN_ENTRY,
+    };
+    expect_refused(
+        &create_app(
+            &hidden.app,
+            &hidden.target(),
+            procmgr_labels::CREATE_SESSION_CREATOR,
+            None,
+            &[],
+        ),
+        procmgr_errors::INVALID_ARGUMENT,
+        "CREATE_FROM_APP with the session-creator flag",
+    );
+    let procmgr = startup_info().procmgr_endpoint;
+    let (file, size) = spawn_target_file();
+    expect_create(
+        procmgr,
+        procmgr_labels::CREATE_FROM_FILE | procmgr_labels::CREATE_SESSION_CREATOR,
+        &[size],
+        SPAWN_TARGET_PATH,
+        &[file],
+        procmgr_errors::INVALID_ARGUMENT,
+        "CREATE_FROM_FILE with the session-creator flag from a badged creator",
+    );
+    let spare = syscall::cap_derive(procmgr, syscall::RIGHTS_EP_SEND)
+        .unwrap_or_else(|e| panic!("{PHASE}: deriving a spare cap to attach failed ({e})"));
+    expect_create(
+        procmgr,
+        procmgr_labels::CREATE_PROCESS | procmgr_labels::CREATE_SESSION_CREATOR,
+        &[size],
+        SPAWN_TARGET_PATH,
+        &[spare],
+        procmgr_errors::INVALID_ARGUMENT,
+        "CREATE_PROCESS with the session-creator flag from a badged creator",
+    );
+    if !fixtures::staged(Fixture::SessionLauncher)
+    {
+        fixtures::skip(PHASE, Fixture::SessionLauncher);
+        return;
+    }
+    assert_ne!(
+        launcher, 0,
+        "{PHASE}: the session launcher is staged, but no session-launcher.ctl seed"
+    );
+    run(
+        &create_app_at(
+            launcher,
+            &hidden.app,
+            &hidden.target(),
+            (0, None, None),
+            &["app", "identity", HIDDEN_APP, HIDDEN_ENTRY],
+        ),
+        "a hidden entry through a session creator",
+        None,
+    );
+    expect_refusal(
+        launcher,
+        &IpcMessage::new(procmgr_labels::START_PROCESS),
+        Refusal::WrongKind,
+        "START_PROCESS on a session creator",
+    );
+}
+
+/// What a pass of step 8 does with the refusal fixture that loads.
 #[derive(Clone, Copy)]
 enum Loaded
 {
@@ -1135,7 +1252,7 @@ enum Loaded
     Discard,
 }
 
-/// Step 7 of the phase, one pass: create every launch app and assert its
+/// Step 8 of the phase, one pass: create every launch app and assert its
 /// identity, and every refusal fixture and assert its answer, doing with the
 /// fixture that loads what `loaded` says. The number of seals the pass verified.
 fn launch_all(set: &Set<'_>, apps: &Apps, loaded: Loaded) -> usize

@@ -212,12 +212,15 @@ pub enum Fixture
     /// whose gate the `oom_policy` and `rtc_create_retry` phases hold oomd
     /// off memhog with.
     Stopsrc,
+    /// `session-launcher`, a holder of the session-creator kind, through which the
+    /// `procmgr_app_create` phase starts an app's hidden entry.
+    SessionLauncher,
 }
 
 impl Fixture
 {
     /// Every fixture, in the order a record lists them.
-    pub const ALL: [Fixture; 7] = [
+    pub const ALL: [Fixture; 8] = [
         Fixture::Crasher,
         Fixture::CrasherWorker,
         Fixture::CrasherBoot,
@@ -225,6 +228,7 @@ impl Fixture
         Fixture::Memhog,
         Fixture::ReserveCreator,
         Fixture::Stopsrc,
+        Fixture::SessionLauncher,
     ];
 
     /// The fixture's name: its recipe's file name less `.svc`, and its name
@@ -241,6 +245,7 @@ impl Fixture
             Fixture::Memhog => "memhog",
             Fixture::ReserveCreator => "reserve-creator",
             Fixture::Stopsrc => "stopsrc",
+            Fixture::SessionLauncher => "session-launcher",
         }
     }
 
@@ -257,6 +262,7 @@ impl Fixture
             Fixture::Memhog => "memhog.svc",
             Fixture::ReserveCreator => "reserve-creator.svc",
             Fixture::Stopsrc => "stopsrc.svc",
+            Fixture::SessionLauncher => "session-launcher.svc",
         }
     }
 
@@ -273,6 +279,7 @@ impl Fixture
             Fixture::Memhog => "/system/config/svcmgr/services/memhog.svc",
             Fixture::ReserveCreator => "/system/config/svcmgr/services/reserve-creator.svc",
             Fixture::Stopsrc => "/system/config/svcmgr/services/stopsrc.svc",
+            Fixture::SessionLauncher => "/system/config/svcmgr/services/session-launcher.svc",
         }
     }
 

@@ -52,7 +52,8 @@ pub fn release_node(node: u64)
     let _ = syscall::cap_delete(node);
 }
 
-/// Create the leader `leader` names, suspended, contained and charged to
+/// Create the leader `leader` names on the session creator `creator`
+/// (`procmgr_labels::SESSION_CREATOR`), suspended, contained and charged to
 /// `node`, with the death relay `relay` (moved to procmgr, or deleted): its
 /// process handle and main-thread cap, or the code `CREATE_FAILED` carries.
 #[inline(never)]
@@ -62,7 +63,8 @@ pub fn release_node(node: u64)
               overlap; this is the open path, on a service thread, which runs only while memory \
               is not critical"
 )]
-pub fn create_process(leader: &str, node: u64, relay: u64) -> Result<(u64, u64), u64>
+pub fn create_process(creator: u64, leader: &str, node: u64, relay: u64)
+-> Result<(u64, u64), u64>
 {
     let unmade = |code: u64| {
         let _ = syscall::cap_delete(relay);
@@ -117,7 +119,7 @@ pub fn create_process(leader: &str, node: u64, relay: u64) -> Result<(u64, u64),
     // page (`call`).
     let reply = unsafe {
         ipc::procmgr_busy::call(
-            std::os::seraph::startup_info().procmgr_endpoint,
+            creator,
             &mut req,
             std::os::seraph::current_ipc_buf(),
             || None,

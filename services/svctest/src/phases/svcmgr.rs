@@ -621,7 +621,7 @@ fn check_source_contained(authority: u64, phase: &str)
     use ipc::stopsrc_labels as src;
     assert_ne!(
         authority, 0,
-        "{phase}: no debug-authority cap in slot 28 (debug_authority = yes)"
+        "{phase}: no debug-authority cap in slot 29 (debug_authority = yes)"
     );
     let fixture = provided_endpoint(src::NAME, phase);
     let before = badges_named(authority, STOPSRC_PATH);
@@ -701,7 +701,7 @@ fn svcmgr_stop_service_phase(caps: &Caps)
     let stop_cap = caps.stop_authority;
     assert_ne!(
         stop_cap, 0,
-        "{phase}: no stop-authority cap in slot 29 (stop_authority = yes)"
+        "{phase}: no stop-authority cap in slot 30 (stop_authority = yes)"
     );
 
     for (label, want, what) in [
@@ -1087,6 +1087,7 @@ const SEED_ONLY_NAMES: &[&[u8]] = &[
     ipc::published_names::VFSD_SESSIONS,
     ipc::published_names::VFSD_SESSIONS_TEST,
     ipc::published_names::LOGD_SESSIONS,
+    ipc::session_launcher_labels::NAME,
     b"devmgr.class.block",
     b"devmgr.class.serial",
     b"devmgr.class.framebuffer",

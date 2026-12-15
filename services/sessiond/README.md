@@ -30,6 +30,7 @@ svcmgr starts sessiond from `rootfs/system/config/svcmgr/services/sessiond.svc`:
 | `stop_source` | `program` | svcmgr lists sessiond to oomd as the source of the program class, and creates it contained |
 | `stop_endpoint` | `yes` | svcmgr creates sessiond a stop endpoint apart from its service endpoint, and hands a stop-authority holder its SEND on that one |
 | `reserve` | `yes` | sessiond lists and stops while the pool outside the system reserve is spent |
+| `session_creator` | `yes` | svcmgr delivers sessiond a session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, in the slot after its seeds; sessiond creates every leader on it, and logs `no session creator` and exits without it |
 
 sessiond has no default leader: it logs `no leader in argv` and exits when `argv[1]` is absent. The
 test recipe `rootfs/system/config/svcmgr/tests/sessiond.svc`, which `mkdisk --svctest` and `mkdisk
@@ -45,7 +46,8 @@ with a `/` as a job whose stdout and stderr it copies and to which later lines g
 and prints `leader: command not found: <cmd>` to stderr for any other.
 
 For each session sessiond makes a budget node under its own with memmgr's `CREATE_SUB_NODE`,
-outside the system reserve, and creates the leader through procmgr from the file `argv[1]` names:
+outside the system reserve, and creates the leader on its session creator from the file `argv[1]`
+names:
 suspended, contained, charged to that node, at priority 5 with a band ceiling of 5, with the
 interface's queue as its death relay. The interface then hands over the leader's three pipes, which
 sessiond installs with procmgr's `CONFIGURE_PIPE`, and asks sessiond to start the session:
@@ -156,10 +158,11 @@ sessiond/
 | `caps[0]` | The service endpoint's RECV, which svcmgr delivers to the provider |
 | `caps[1]` | `vfsd.sessions`, vfsd's session-minter SEND |
 | `caps[2]` | `logd.sessions`, logd's session-minter SEND |
-| `caps[3]` | The stop endpoint's RECV, which svcmgr serves after the seeds (`stop_endpoint = yes`) |
+| `caps[3]` | The session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, which svcmgr serves after the seeds (`session_creator = yes`); sessiond creates every leader on it |
+| `caps[4]` | The stop endpoint's RECV, which svcmgr serves after the session creator (`stop_endpoint = yes`) |
 
-sessiond requests the four at start and holds the two minters in its CSpace unused. It logs an
-error and exits when an endpoint or a minter is missing.
+sessiond requests the five at start and holds the two minters in its CSpace unused. It logs an
+error and exits when an endpoint, a minter or the session creator is missing.
 
 memmgr's endpoint, procmgr's, the log endpoint and the namespace root come in through
 `ProcessInfo`, so they are not part of the bootstrap round.

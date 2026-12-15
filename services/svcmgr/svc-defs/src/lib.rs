@@ -140,7 +140,11 @@ pub fn log_sink_handover_owed(reap_reply: Option<(u64, u64)>) -> bool
 /// memmgr (docs/fault-handling.md § Default System Pager); and
 /// [`CREATE_PRIVATE_IMAGE`](ipc::procmgr_labels::CREATE_PRIVATE_IMAGE) for a
 /// recipe that sets `private_image = yes` ([`Definition::private_image`]),
-/// so its image is private to it.
+/// so its image is private to it; and
+/// [`CREATE_SESSION_CREATOR`](ipc::procmgr_labels::CREATE_SESSION_CREATOR)
+/// for a recipe that sets `session_creator = yes`
+/// ([`Definition::session_creator`]), so the reply carries its session
+/// creator.
 #[must_use]
 #[expect(
     clippy::fn_params_excessive_bools,
@@ -152,6 +156,7 @@ pub const fn create_flags(
     stop_source: bool,
     shutdown_actuator: bool,
     private_image: bool,
+    session_creator: bool,
 ) -> u64
 {
     let mut flags = 0;
@@ -174,6 +179,10 @@ pub const fn create_flags(
     if private_image
     {
         flags |= ipc::procmgr_labels::CREATE_PRIVATE_IMAGE;
+    }
+    if session_creator
+    {
+        flags |= ipc::procmgr_labels::CREATE_SESSION_CREATOR;
     }
     flags
 }
@@ -420,7 +429,7 @@ pub enum NamespaceShape
     clippy::struct_excessive_bools,
     reason = "each bool is one independent `yes | no` recipe key: `critical`, `log_sink`, \
               `debug_authority`, `oom_stop`, `stop_authority`, `entropy_authority`, \
-              `pmu_authority`, `reserve`, `private_image` and `state`"
+              `pmu_authority`, `session_creator`, `reserve`, `private_image` and `state`"
 )]
 pub struct Definition
 {
@@ -521,6 +530,14 @@ pub struct Definition
     /// recipe keeps it, svcmgr deletes its source once the recipes are read.
     /// Exclusive of `log_sink`. A core role ([`stop::core_role`]).
     pub pmu_authority: bool,
+    /// `session_creator = yes` creates the service with a session creator
+    /// (`procmgr_labels::CREATE_SESSION_CREATOR`, [`create_flags`]), on its
+    /// launch and on every restart: procmgr's create reply carries a SEND on
+    /// procmgr of the session-creator kind (`procmgr_labels::SESSION_CREATOR`)
+    /// over the new process, and svcmgr delivers it in the bootstrap slot after
+    /// the `seed` caps, the authority caps and the shutdown actuator's
+    /// core-death RECV. Exclusive of `log_sink`. Not a core role.
+    pub session_creator: bool,
     /// `reserve = yes` creates the service in the system reserve
     /// (`procmgr_labels::CREATE_RESERVE`, [`create_flags`]), on its launch
     /// and on every restart, so it may take the pages memmgr keeps in reserve.
@@ -892,43 +909,52 @@ mod tests
     fn each_recipe_key_asks_for_its_own_create_flag()
     {
         use ipc::procmgr_labels::{
-            CREATE_CONTAIN, CREATE_NODE_HANDLE, CREATE_PINNED, CREATE_PRIVATE_IMAGE, CREATE_RESERVE,
+            CREATE_CONTAIN, CREATE_NODE_HANDLE, CREATE_PINNED, CREATE_PRIVATE_IMAGE,
+            CREATE_RESERVE, CREATE_SESSION_CREATOR,
         };
-        assert_eq!(create_flags(false, false, false, false, false), 0);
+        assert_eq!(create_flags(false, false, false, false, false, false), 0);
         assert_eq!(
-            create_flags(true, false, false, false, false),
+            create_flags(true, false, false, false, false, false),
             CREATE_RESERVE
         );
         assert_eq!(
-            create_flags(false, true, false, false, false),
+            create_flags(false, true, false, false, false, false),
             CREATE_NODE_HANDLE
         );
         assert_eq!(
-            create_flags(false, false, true, false, false),
+            create_flags(false, false, true, false, false, false),
             CREATE_CONTAIN
         );
         assert_eq!(
-            create_flags(false, false, false, false, true),
+            create_flags(false, false, false, false, true, false),
             CREATE_PRIVATE_IMAGE
         );
         // Defect caught: a shutdown actuator created demand-paged, whose
         // core-death power-off can then fault on a dead memmgr.
         assert_eq!(
-            create_flags(false, false, false, true, false),
+            create_flags(false, false, false, true, false, false),
             CREATE_PINNED
         );
+        // Defect caught: a session-creating service (sessiond) created without
+        // the cap it creates its sessions' leaders on.
         assert_eq!(
-            create_flags(true, true, true, true, true),
+            create_flags(false, false, false, false, false, true),
+            CREATE_SESSION_CREATOR
+        );
+        assert_eq!(
+            create_flags(true, true, true, true, true, true),
             CREATE_RESERVE
                 | CREATE_NODE_HANDLE
                 | CREATE_CONTAIN
                 | CREATE_PINNED
                 | CREATE_PRIVATE_IMAGE
+                | CREATE_SESSION_CREATOR
         );
         // Never a flag procmgr refuses from svcmgr: the charge-node flag, with
         // which procmgr refuses CREATE_RESERVE.
         assert_eq!(
-            create_flags(true, true, true, true, true) & ipc::procmgr_labels::CREATE_CHARGE_NODE,
+            create_flags(true, true, true, true, true, true)
+                & ipc::procmgr_labels::CREATE_CHARGE_NODE,
             0
         );
     }

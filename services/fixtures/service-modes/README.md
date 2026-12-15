@@ -19,6 +19,7 @@ first argument.
 | [`crasher`](#crasher) | `crasher-once.svc` | `service-modes crasher worker-fault` |
 | [`memhog`](#memhog) | `memhog.svc` | `service-modes memhog` |
 | [`stopsrc`](#stopsrc) | `stopsrc.svc` | `service-modes stopsrc`; its job `/system/tests/fixtures/service-modes stopsrc job <pages>` |
+| [`session-launcher`](#session-launcher) | `session-launcher.svc` | `service-modes session-launcher` |
 
 Unknown or missing mode: it registers the log name `service-modes`, logs an error
 `no mode <argument>`, the argument in Rust's debug form (`Some("x")`, or `None` when there is
@@ -257,6 +258,54 @@ part of the bootstrap round.
 | [services/oomd/docs/operation.md](../../oomd/docs/operation.md) | The stop sources and the order the fixture drives |
 | [services/svcmgr/docs/service-definitions.md](../../svcmgr/docs/service-definitions.md) | `provides`, `stop_source` |
 | [services/svcmgr/docs/ipc-interface.md](../../svcmgr/docs/ipc-interface.md) | § Label 5, § Label 6, § Label 7 |
+
+---
+
+## session-launcher
+
+Test-tier fixture that holds a session creator, procmgr's kind for the creates of a session's
+processes ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Session
+creator), so svctest can show what the kind admits without sessiond, whose session creator no test
+reaches. It is gated and opt-in: its recipe,
+`rootfs/system/config/svcmgr/tests/session-launcher.svc`, is co-staged with svctest by the `ci`
+fixture set and never launched on a normal boot.
+
+The recipe sets `argv = service-modes session-launcher`, `namespace = none`, `restart =
+on_failure`, `critical = no`, `provides = session-launcher.ctl:client:grant`, a seed-only name
+svctest seeds, with `GRANT` for the caps a create carries, and `session_creator = yes`, so svcmgr
+creates the fixture with a session creator over its own process
+([services/svcmgr/docs/service-definitions.md](../../svcmgr/docs/service-definitions.md) §
+`session_creator`). The fixture registers the log name `session-launcher`, logs `serving`, and
+relays every request on its service endpoint to procmgr with `ipc_call` on the session creator,
+then replies procmgr's reply, caps included, to the caller. It deletes each of the request's caps
+the call left in its `CSpace`, and procmgr's reply caps when the reply to the caller fails; a call
+that fails is answered `session_launcher_labels::RELAY_FAILED` (`0x1_0000`), its caps deleted.
+Without its service endpoint or its session creator it logs `no endpoint (service <bool>, session
+creator <bool>)` and exits.
+
+svctest's `procmgr_app_create` phase starts an app's hidden entry through it, which the session
+creator's hidden-entry right admits whatever the fixture's identity, and sends it `START_PROCESS`,
+which procmgr's request gate refuses on the kind
+([services/svctest/README.md](../../svctest/README.md)). Source: `src/session_launcher.rs`.
+
+---
+
+### Capabilities
+
+| Slot      | Cap                                              |
+|-----------|--------------------------------------------------|
+| `caps[0]` | The service endpoint of `session-launcher.ctl`, which svcmgr delivers to the provider |
+| `caps[1]` | The session creator, a `SEND\|GRANT` on procmgr of kind `procmgr_labels::SESSION_CREATOR` over the fixture's process |
+
+---
+
+### Relevant Design Documents
+
+| Document | Content |
+|---|---|
+| [docs/testing.md](../../../docs/testing.md) | How harnesses and fixtures are staged and co-staged |
+| [services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) | § Session creator, § Label 39 |
+| [services/svcmgr/docs/service-definitions.md](../../svcmgr/docs/service-definitions.md) | `provides`, `session_creator` |
 
 ---
 

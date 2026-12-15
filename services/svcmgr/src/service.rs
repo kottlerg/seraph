@@ -208,7 +208,7 @@ impl ServiceEntry
     clippy::struct_excessive_bools,
     reason = "each bool is one independent `yes | no` recipe key: `log_sink`, \
               `debug_authority`, `oom_stop`, `stop_authority`, `entropy_authority`, \
-              `pmu_authority`, `reserve`, `private_image` and `state`"
+              `pmu_authority`, `session_creator`, `reserve`, `private_image` and `state`"
 )]
 pub struct RestartRecipe
 {
@@ -251,6 +251,11 @@ pub struct RestartRecipe
     /// The `private_image = yes` service: each instance is created with a
     /// private image (`svcmgr_defs::create_flags`).
     pub private_image: bool,
+    /// The `session_creator = yes` service: each instance is created with a
+    /// session creator (`svcmgr_defs::create_flags`), which rides the slot
+    /// after its seeds, authority caps and core-death RECV on every launch.
+    /// See `restart::reply_tail_caps`.
+    pub session_creator: bool,
     /// The `stop_source = <class>` service's class: each instance is created
     /// contained (`svcmgr_defs::create_flags`), and while it runs, a
     /// stop-authority holder finds it, with a stop-badged SEND on its service

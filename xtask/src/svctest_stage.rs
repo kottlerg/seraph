@@ -49,8 +49,8 @@ crate::argparse::value_enum! {
     pub enum SvctestSet
     {
         /// Every fixture: crasher, crasher-worker, crasher-boot, crasher-once,
-        /// memhog, reserve-creator and stopsrc, as the canonical svctest cells
-        /// stage them
+        /// memhog, reserve-creator, stopsrc and session-launcher, as the
+        /// canonical svctest cells stage them
         #[value(name = "ci")]
         Ci,
         /// memhog, reserve-creator and stopsrc, as the burn-in svctest cell

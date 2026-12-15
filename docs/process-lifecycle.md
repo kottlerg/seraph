@@ -563,12 +563,13 @@ process as a concept below the language runtimes
   stated) with its cause and code, and each stop and continue with its cause; a process takes a
   bounded number of observers.
 - **Interrupt.** `INTERRUPT(code, default)` delivers an opaque code to the process's main thread as
-  an upcall at any instruction. When the process has bound no upcall class, procmgr applies the
-  caller's default: destroy, stop, or none. Each process has a bounded queue of such events, which
-  drops the oldest and counts the drops. procmgr knows no signal name; a runtime maps its standard's
-  names onto codes. The upcall of a stopped process is posted as any other and delivered once the
-  process is continued, since no thread of a held space returns to user mode: an interrupt never
-  runs a stopped process's handler, and changes no hold (§ Stop and Capture Holds).
+  an upcall at any instruction. When the main thread cannot take it (no upcall class bound to it, or
+  the thread not started or exited), procmgr applies the caller's default: destroy, stop, or none.
+  Each process has a bounded queue of such events, which drops the oldest and counts the drops.
+  procmgr knows no signal name; a runtime maps its standard's names onto codes. The upcall of a
+  stopped process is posted as any other and delivered once the process is continued, since no
+  thread of a held space returns to user mode: an interrupt never runs a stopped process's handler,
+  and changes no hold (§ Stop and Capture Holds).
 - **Stop as an address-space hold.** `STOP` is procmgr's hold of the process's address space and
   `CONTINUE` its release (`SYS_ASPACE_HOLD`, `SYS_ASPACE_RELEASE`): no thread executes a user
   instruction while the space is held, and no park is cancelled, so a call in flight completes and

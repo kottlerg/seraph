@@ -93,11 +93,11 @@ the app's own identity, and a process of an app may start any program of its own
 `CREATE_FROM_APP`, § Label 40: `QUERY_IDENTITY`). Its reply is a launcher handle alone, which
 starts, queries, pipes, observes, stops, continues, interrupts and ends the child and reaches
 neither its namespace, its memory nor its threads, and narrows to a job-control handle that only
-observes, stops, continues and interrupts it, an interrupt's default stopping or ending a child that
-has bound no upcall class (§ Messages, § Label 41: `STOP`, § Label 43: `INTERRUPT`, § Label 44:
-`OBSERVE`, § Label 45: `NARROW`), so the recorded identity and both rules hold for the code procmgr
-loaded; the child starts with no namespace, since nothing installs a view yet. svctest creates the
-test apps so; no launcher does yet. No service reads a set, and no grant exists.
+observes, stops, continues and interrupts it, an interrupt's default stopping or ending a child
+whose main thread cannot take the upcall (§ Messages, § Label 41: `STOP`, § Label 43: `INTERRUPT`, §
+Label 44: `OBSERVE`, § Label 45: `NARROW`), so the recorded identity and both rules hold for the
+code procmgr loaded; the child starts with no namespace, since nothing installs a view yet. svctest
+creates the test apps so; no launcher does yet. No service reads a set, and no grant exists.
 
 ---
 
@@ -481,4 +481,3 @@ transport of one app (#683, v0.9.0).
 ## Summarized By
 
 [Signing and Chain of Trust](signing.md)
-

@@ -188,7 +188,8 @@ service executes as built, since procmgr verified it.
   served on a process handle, whose holder can already destroy the process, which ends what a stop
   only pauses, on a launcher handle carrying their rights, and on a job-control handle narrowed
   from one, which carries those rights alone. The interrupt right carries the stop and the destroy
-  its defaults make of a process that has bound no upcall class, so a launcher that gives a handle
+  its defaults make of a process whose main thread cannot take the upcall (none bound to the main
+  thread, or the thread not started or exited), so a launcher that gives a handle
   it gives those with it, and they stay within the launcher's own; `STOP_SELF` stops only its
   sender, and `EXIT_AS` ends only its sender. svcmgr, which holds its
   services' process handles, stops none, its liveness reads (`QUERY_PROCESS`) see a stopped service

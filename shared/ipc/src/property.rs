@@ -3921,8 +3921,16 @@ pub(crate) fn taken_events_holds(reply: &IpcMessage)
                 && (0..count).all(|i| words.get(i).copied() == Some(reply.word(i))),
             "a TAKE_EVENTS reply was misread"
         );
+        // Compared field by field, code by code: the derived equality
+        // compares the whole code array as one memcmp, a loop of its bytes
+        // past the harness's unwind bound.
+        let codes = read.codes();
         assert!(
-            TakenEvents::new(read.dropped, read.codes()) == Some(read),
+            TakenEvents::new(read.dropped, codes).is_some_and(|built| {
+                built.dropped == read.dropped
+                    && built.codes().len() == codes.len()
+                    && (0..codes.len()).all(|i| built.codes().get(i) == codes.get(i))
+            }),
             "a TAKE_EVENTS reply was not built back as it was read"
         );
     }

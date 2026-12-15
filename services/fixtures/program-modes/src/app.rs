@@ -27,6 +27,15 @@
 //!   unchanged through its own Thread cap (`THREAD_MEM_TEXT`), and check the
 //!   write is refused `InvalidState` in an instance whose text is the shared
 //!   image's (`shared`) and made in one whose text is its own (`private`).
+//! - `spin`: compute without a syscall until ended, with no upcall class
+//!   bound, the process an `INTERRUPT` applies its default to (§ Label 43).
+//! - `job <cause> <code>`: bind its main thread's upcall class to a handler
+//!   thread of its own, and call its creator over its creator endpoint
+//!   ([`JOB_READY`]), the creator interrupting it during the call; once the
+//!   interrupt's upcall reaches the handler, take its queued events
+//!   (`TAKE_EVENTS`, § Label 47), check the upcall's code is the first, and
+//!   pass them to its creator ([`JOB_EVENTS`]), twice; then end as
+//!   `EXIT_AS` states `cause` and `code` (§ Label 48).
 //!
 //! It exits 0 when every check holds and with a code of its own, after a
 //! line on stderr, when one does not.
@@ -35,6 +44,7 @@ use ipc::{IpcMessage, procmgr_errors, procmgr_labels, procmgr_process_state};
 use std::os::seraph::process::ArgvEnvCap;
 use std::os::seraph::{current_ipc_buf, namespace_lookup_dir, startup_info};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Exit code: the arguments name no operation or do not parse.
@@ -55,6 +65,27 @@ const EXIT_CALL: u8 = 7;
 /// Exit code: the write of this program's text was answered other than the
 /// arguments expect.
 const EXIT_TEXT: u8 = 8;
+
+/// Exit code: the `job` operation's upcall did not arrive, or its code is
+/// not the first event `TAKE_EVENTS` took.
+const EXIT_EVENTS: u8 = 9;
+
+/// The label of the `job` operation's first call to its creator, during
+/// which the creator interrupts it.
+const JOB_READY: u64 = 1;
+
+/// The label of the `job` operation's calls that pass its creator the
+/// events it took, the words of a `TAKE_EVENTS` reply.
+const JOB_EVENTS: u64 = 2;
+
+/// How long the `job` operation waits for its upcall.
+const UPCALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Upcalls the `job` operation's handler thread has taken.
+static UPCALLS: AtomicU64 = AtomicU64::new(0);
+
+/// The code of the first upcall the handler took; `u64::MAX` until then.
+static FIRST_UPCALL: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// The rights asked for on an app's directory: procmgr looks its files up
 /// and reads them.
@@ -78,6 +109,8 @@ pub fn main() -> ExitCode
         Some((&"create", rest)) => create(rest),
         Some((&"own", rest)) => own(rest),
         Some((&"text", [sharing])) => text(sharing),
+        Some((&"spin", [])) => spin(),
+        Some((&"job", rest)) => job(rest),
         _ => Err(fail(EXIT_USAGE, &format!("app: no operation {args:?}"))),
     };
     outcome.map_or_else(ExitCode::from, |()| ExitCode::SUCCESS)
@@ -485,4 +518,163 @@ fn text(sharing: &str) -> Result<(), u8>
             &format!("a {sharing} text write answered {wrote:?}, not {want:?}"),
         ))
     }
+}
+
+/// Compute without a syscall until the process is ended.
+fn spin() -> !
+{
+    loop
+    {
+        core::hint::spin_loop();
+    }
+}
+
+/// The `job` operation; see the module documentation.
+fn job(args: &[&str]) -> Result<(), u8>
+{
+    let [cause, code] = args
+    else
+    {
+        return Err(fail(EXIT_USAGE, "job: no cause and code"));
+    };
+    let (Ok(cause), Ok(code)) = (cause.parse::<u8>(), code.parse::<u32>())
+    else
+    {
+        return Err(fail(
+            EXIT_USAGE,
+            "job: the cause or the code is not a number",
+        ));
+    };
+    let creator = startup_info().creator_endpoint;
+    if creator == 0
+    {
+        return Err(fail(EXIT_CALL, "job: no creator endpoint"));
+    }
+    let endpoint = std::os::seraph::create_endpoint()
+        .ok_or_else(|| fail(EXIT_CALL, "job: creating the upcall endpoint failed"))?;
+    std::thread::spawn(move || upcall_handler(endpoint));
+    syscall::thread_set_fault_handler(
+        startup_info().self_thread,
+        endpoint,
+        syscall_abi::FAULT_CLASS_UPCALL,
+    )
+    .map_err(|e| {
+        fail(
+            EXIT_CALL,
+            &format!("job: binding the upcall class failed ({e})"),
+        )
+    })?;
+
+    creator_call(creator, &IpcMessage::new(JOB_READY))?;
+    // The upcall posted while the call was in flight is taken once it returns.
+    let start = Instant::now();
+    while UPCALLS.load(Ordering::Acquire) == 0
+    {
+        if start.elapsed() > UPCALL_TIMEOUT
+        {
+            return Err(fail(EXIT_EVENTS, "job: no upcall arrived"));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let taken = take_events()?;
+    let first = FIRST_UPCALL.load(Ordering::Acquire);
+    if taken.codes().first().map(|&c| u64::from(c)) != Some(first)
+    {
+        return Err(fail(
+            EXIT_EVENTS,
+            &format!(
+                "job: the upcall's code {first} is not the first event of {:?}",
+                taken.codes()
+            ),
+        ));
+    }
+    report(creator, &taken)?;
+    // The creator interrupts it past the queue's bound during that call.
+    report(creator, &take_events()?)?;
+
+    let words = procmgr_labels::ExitAsRequest { cause, code }.words();
+    let msg = IpcMessage::builder(procmgr_labels::EXIT_AS)
+        .words(0, &words)
+        .build();
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    let answer = unsafe { ipc::ipc_call(startup_info().procmgr_endpoint, &msg, current_ipc_buf()) };
+    // A process `EXIT_AS` ended takes no reply.
+    Err(fail(
+        EXIT_CALL,
+        &format!(
+            "job: EXIT_AS was answered {:?}",
+            answer.map(|reply| reply.label)
+        ),
+    ))
+}
+
+/// The `job` operation's handler thread: take each upcall on `endpoint`,
+/// note it, and resume the thread it stopped.
+fn upcall_handler(endpoint: u64)
+{
+    let ipc_buf = current_ipc_buf();
+    loop
+    {
+        // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+        let Ok(msg) = (unsafe { ipc::ipc_recv(endpoint, ipc_buf) })
+        else
+        {
+            return;
+        };
+        if msg.label == syscall_abi::FAULT_LABEL && msg.word(0) == syscall_abi::FAULT_KIND_UPCALL
+        {
+            let _ = FIRST_UPCALL.compare_exchange(
+                u64::MAX,
+                msg.word(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            UPCALLS.fetch_add(1, Ordering::Release);
+        }
+        let resume = IpcMessage::new(syscall_abi::FAULT_REPLY_RESUME);
+        // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+        let _ = unsafe { ipc::ipc_reply(&resume, ipc_buf) };
+    }
+}
+
+/// This process's queued events, taken by `TAKE_EVENTS` on its own cap.
+fn take_events() -> Result<procmgr_labels::TakenEvents, u8>
+{
+    let msg = IpcMessage::new(procmgr_labels::TAKE_EVENTS);
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    let reply = unsafe { ipc::ipc_call(startup_info().procmgr_endpoint, &msg, current_ipc_buf()) }
+        .map_err(|e| fail(EXIT_CALL, &format!("TAKE_EVENTS failed ({e})")))?;
+    if reply.label != procmgr_errors::SUCCESS
+    {
+        return Err(fail(
+            EXIT_CALL,
+            &format!("TAKE_EVENTS replied {}", reply.label),
+        ));
+    }
+    procmgr_labels::TakenEvents::decode(&reply)
+        .ok_or_else(|| fail(EXIT_EVENTS, "TAKE_EVENTS replied a malformed list"))
+}
+
+/// Pass `taken` to the creator over `creator` ([`JOB_EVENTS`]).
+fn report(creator: u64, taken: &procmgr_labels::TakenEvents) -> Result<(), u8>
+{
+    let (words, count) = taken.words();
+    let msg = IpcMessage::builder(JOB_EVENTS)
+        .words(0, words.get(..count).unwrap_or_default())
+        .build();
+    creator_call(creator, &msg)
+}
+
+/// Call the creator over `creator` with `msg`, and wait for its answer.
+fn creator_call(creator: u64, msg: &IpcMessage) -> Result<(), u8>
+{
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    unsafe { ipc::ipc_call(creator, msg, current_ipc_buf()) }
+        .map(|_| ())
+        .map_err(|e| {
+            fail(
+                EXIT_CALL,
+                &format!("job: the call {} to the creator failed ({e})", msg.label),
+            )
+        })
 }

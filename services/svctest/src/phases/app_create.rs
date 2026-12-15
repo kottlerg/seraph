@@ -58,17 +58,17 @@ pub fn phases() -> &'static [Phase]
 
 /// An app of the fixtures set and the entry the phase creates from it.
 #[derive(Clone, Copy)]
-struct Launch<'a>
+pub(super) struct Launch<'a>
 {
-    app: App,
-    identifier: &'a str,
-    entry: &'a str,
+    pub(super) app: App,
+    pub(super) identifier: &'a str,
+    pub(super) entry: &'a str,
 }
 
 impl Launch<'_>
 {
     /// The request's target: the entry of the app the row names.
-    fn target(&self) -> procmgr_labels::AppTarget<'_>
+    pub(super) fn target(&self) -> procmgr_labels::AppTarget<'_>
     {
         procmgr_labels::AppTarget::Entry {
             pin: self.app.pin,
@@ -83,7 +83,7 @@ impl Launch<'_>
 /// label flags `flags`, the directory of `interpreter` when given, and an
 /// argv of [`ARGV0`] and `args`; procmgr's reply. The caps the request
 /// carries are gone afterwards, whatever the outcome.
-fn create_app(
+pub(super) fn create_app(
     app: &App,
     target: &procmgr_labels::AppTarget<'_>,
     flags: u64,
@@ -95,7 +95,7 @@ fn create_app(
 }
 
 /// [`create_app`], with `creator`, when given, the child's creator endpoint.
-fn create_app_with(
+pub(super) fn create_app_with(
     app: &App,
     target: &procmgr_labels::AppTarget<'_>,
     flags: u64,
@@ -160,7 +160,7 @@ fn create_app_with(
 
 /// What procmgr answered a request: its label, its data words and the caps
 /// it carried.
-struct Reply
+pub(super) struct Reply
 {
     label: u64,
     words: Vec<u64>,
@@ -170,7 +170,7 @@ struct Reply
 impl Reply
 {
     /// The caps the reply carried.
-    fn caps(&self) -> &[u64]
+    pub(super) fn caps(&self) -> &[u64]
     {
         &self.caps
     }
@@ -215,7 +215,7 @@ fn expect_refused(reply: &Reply, want: u64, what: &str)
 
 /// The launcher handle of the child `reply` created (`what`, for the
 /// messages): the reply's one cap, no capability of the child's threads.
-fn created(reply: &Reply, what: &str) -> u64
+pub(super) fn created(reply: &Reply, what: &str) -> u64
 {
     assert_eq!(
         reply.label,
@@ -234,19 +234,25 @@ fn created(reply: &Reply, what: &str) -> u64
 
 /// An endpoint the phase serves a child's bootstrap round on, and a SEND on
 /// it badged [`CREATOR_BADGE`] that a create gives the child.
-struct Creator
+pub(super) struct Creator
 {
     endpoint: u64,
 }
 
 impl Creator
 {
-    fn new() -> Self
+    pub(super) fn new() -> Self
     {
         Self {
             endpoint: std::os::seraph::create_endpoint()
                 .unwrap_or_else(|| panic!("{PHASE}: creating a creator endpoint failed")),
         }
+    }
+
+    /// The endpoint, which the phase receives the child's calls on.
+    pub(super) fn endpoint(&self) -> u64
+    {
+        self.endpoint
     }
 
     /// A SEND on the endpoint for one create, which the create moves.
@@ -295,7 +301,7 @@ impl Drop for Creator
 
 /// The exit reason of the child `handle` once it has exited; `None` while it
 /// lives.
-fn exit_reason(handle: u64) -> Option<u64>
+pub(super) fn exit_reason(handle: u64) -> Option<u64>
 {
     let query = IpcMessage::new(procmgr_labels::QUERY_PROCESS);
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
@@ -469,7 +475,7 @@ fn job_control_refusals(launcher: u64, job: u64)
 
 /// The handle a `NARROW` of `sender` to `kind` and `rights` (`what`)
 /// gives.
-fn narrowed_cap(sender: u64, kind: ipc::badge::Kind, rights: Rights, what: &str) -> u64
+pub(super) fn narrowed_cap(sender: u64, kind: ipc::badge::Kind, rights: Rights, what: &str) -> u64
 {
     let [kind, rights] = procmgr_labels::NarrowRequest { kind, rights }.words();
     let reply = narrow(sender, kind, rights);
@@ -497,7 +503,7 @@ fn expect_status(target: u64, label: u64, what: &str)
 }
 
 /// An event queue bound as an observer of a process.
-struct Observer
+pub(super) struct Observer
 {
     queue: u64,
 }
@@ -508,7 +514,7 @@ impl Observer
     const CORRELATOR: u64 = 0x10B4;
 
     /// A queue bound by `OBSERVE` on `handle`.
-    fn bind(handle: u64) -> Self
+    pub(super) fn bind(handle: u64) -> Self
     {
         let queue = std::os::seraph::object_slab_retype(
             syscall_abi::event_queue_retype_bytes(4, 0),
@@ -535,21 +541,41 @@ impl Observer
 
     /// Require the next event to be `event` with `cause` and code 0,
     /// tagged with the correlator.
-    fn expect(&self, event: u8, cause: u8, what: &str)
+    pub(super) fn expect(&self, event: u8, cause: u8, what: &str)
+    {
+        self.expect_event(
+            procmgr_labels::ObserverEvent {
+                event,
+                cause,
+                code: 0,
+                stated: false,
+            },
+            what,
+        );
+    }
+
+    /// Require the next event to be `want`, tagged with the correlator.
+    pub(super) fn expect_event(&self, want: procmgr_labels::ObserverEvent, what: &str)
     {
         use procmgr_labels::ObserverEvent;
         let entry = syscall::event_recv_entry(self.queue, 10_000)
             .unwrap_or_else(|e| panic!("{PHASE}: {what}: no event posted ({e})"));
-        let want = ObserverEvent {
-            event,
-            cause,
-            code: 0,
-        };
         assert!(
             ObserverEvent::decode(entry.payload) == Some(want) && entry.tag == Self::CORRELATOR,
             "{PHASE}: {what}: posted {:#x} tagged {:#x}, not {want:?}",
             entry.payload,
             entry.tag
+        );
+    }
+
+    /// Require no event to be queued.
+    pub(super) fn expect_none(&self, what: &str)
+    {
+        let got = syscall::event_try_recv(self.queue);
+        assert_eq!(
+            got,
+            Err(syscall_abi::SyscallError::WouldBlock as i64),
+            "{PHASE}: {what}: an event was posted"
         );
     }
 }

@@ -35,7 +35,8 @@
 //!   POST is refused `INVALID_ARGUMENT`, and `STOP` and `OBSERVE` on the
 //!   handle of a destroyed process `INVALID_BADGE`;
 //! - `STOP` is refused on svctest's own procmgr cap and `STOP_SELF` on a
-//!   process handle, by procmgr's request gate.
+//!   process handle, by procmgr's request gate, and an `INTERRUPT` on the
+//!   process handle of an unstarted child applies its destroy default.
 
 use std::time::Duration;
 
@@ -217,6 +218,7 @@ impl Queue
             event: want.0,
             cause: want.1,
             code: u32::try_from(want.2).expect("a test code fits a u32"),
+            stated: false,
         };
         assert!(
             got == Some(want_event) && entry.tag == CORRELATOR,
@@ -814,11 +816,33 @@ fn gate_refusals()
         Some(Refusal::WrongKind),
         "{PHASE}: STOP_SELF on a process handle"
     );
+    // An unstarted child's thread takes no upcall, so an `INTERRUPT` on its
+    // process handle applies its default, the destroy.
+    let words = procmgr_labels::InterruptRequest {
+        code: 1,
+        default: procmgr_labels::InterruptDefault::Destroy,
+    }
+    .words();
+    let reply = call(
+        process,
+        &IpcMessage::builder(procmgr_labels::INTERRUPT)
+            .words(0, &words)
+            .build(),
+        "INTERRUPT of the unstarted child",
+    );
+    assert!(
+        reply.label == procmgr_errors::SUCCESS
+            && reply.word(0) == procmgr_labels::INTERRUPT_DEFAULT_APPLIED,
+        "{PHASE}: INTERRUPT of the unstarted child on its process handle replied {:#x} with \
+         outcome {}",
+        reply.label,
+        reply.word(0)
+    );
     expect_label(
         process,
-        procmgr_labels::DESTROY_PROCESS,
-        procmgr_errors::SUCCESS,
-        "DESTROY_PROCESS of the unstarted child",
+        procmgr_labels::QUERY_PROCESS,
+        procmgr_errors::INVALID_BADGE,
+        "QUERY_PROCESS of the interrupted child",
     );
     let _ = syscall::cap_delete(thread);
     let _ = syscall::cap_delete(process);

@@ -256,6 +256,10 @@ services/svctest/
         │                      #   a job-control handle's stop, continue and observer,
         │                      #   each refusal fixture answered as its defect says,
         │                      #   more seals than the seal cache holds each created twice
+        ├── interrupt.rs       # procmgr INTERRUPT, TAKE_EVENTS and EXIT_AS on the identity
+        │                      #   app: each default with no handler bound, an interrupt of
+        │                      #   a stopped process taken after its continue, the queue's
+        │                      #   bound and drop count, a stated end; the refusals
         ├── verified_read.rs   # procmgr's verified read of a data file: the body returned and
         │                      #   charged while held, the build's root pin reported; another
         │                      #   name, another role, a flipped byte, no signature, past the

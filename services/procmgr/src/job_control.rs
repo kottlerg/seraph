@@ -233,11 +233,13 @@ pub fn handle_interrupt(
             return Interrupted::Refused(procmgr_errors::INVALID_BADGE);
         };
         entry.events.push(request.code);
-        syscall::thread_post_upcall(
+        let posted = syscall::thread_post_upcall(
             entry.thread_cap,
             u64::from(request.code),
             syscall_abi::UPCALL_ANY_INSTRUCTION,
-        )
+        );
+        drop(state);
+        posted
     };
     match posted
     {

@@ -4302,7 +4302,9 @@ pub fn exit_as(badge: u64, end: End, memmgr_ep: u64, ipc_buf: *mut u64, tables: 
             return false;
         };
         state.recent.record(badge, end.reason, crate::now_ns());
-        teardown_entry(entry, end, &mut state)
+        let tail = teardown_entry(entry, end, &mut state);
+        drop(state);
+        tail
     };
     tail.finish(memmgr_ep, ipc_buf, tables);
     drain_doomed(memmgr_ep, ipc_buf, tables);

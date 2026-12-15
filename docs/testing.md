@@ -3370,13 +3370,28 @@ or a key missed is found before a tag.
 runner is proved in several jobs, its shards: the fewest that keep each shard's sum under about 600
 s, a count `SHARDS` in `xtask/src/commands/kani.rs` lists; every other crate is one job. Shard `k/n`
 (`cargo xtask kani --component <crate> --shard k/n`) takes, of the harnesses Kani lists for the
-crate's test build, sorted by path, every n-th from the k-th, so the n shards of a crate take each
-harness exactly once, and a harness added to the crate joins a shard with no change to the table.
-Every run closes with each crate's sum of verification times, a shard job's labelled with its shard
-(`<package> k/n`), so a split crate's sum is the total over its shard jobs. The sums keep the table:
-a run that shows a shard or a whole crate past the 10 minutes, or a split crate whose sum one shard
-fewer would hold under them, moves its count. Each `prove` job has a `timeout-minutes` of 40, the
-backstop beside the time limit below.
+crate's test build, the ones a deal by weight gives the k-th part: the deal takes the harnesses
+heaviest first, by path among equal weights, and gives each to the part whose weights sum least so
+far, the lowest-numbered among equals. A harness's weight is its verification time on CI's runner as
+`WEIGHTS` in the same file lists it, for each harness of a split crate that takes 60 s or more
+(`WEIGHT_THRESHOLD_SECS`); every other harness weighs 12 s (`DEFAULT_WEIGHT_SECS`). The deal
+depends only on the paths and the weights, so the n shards of a crate take each harness exactly
+once, every job of a run deals alike, and a harness added to the crate joins a shard with no change
+to either table; a host test fails on a `WEIGHTS` entry that names no harness of a split crate.
+Dealt by position instead, every n-th by path, a crate's slow harnesses fall together by chance:
+ipc's 96 harnesses, 4413 s in `build-test` run 49513072415, gave a largest shard of 406 s at 17
+shards and 827 s at 18, and a few more harnesses could move either past 600 s. Dealt by weight, its
+12 shards take 302 to 440 s by that run's times, which leaves about 1000 s of new harnesses before
+its mean shard reaches 450 s. Every run closes with each harness's time and each crate's sum, a
+shard job's labelled with its shard (`<package> k/n`), so a split crate's sum is the total over its
+shard jobs, and names each harness of a split crate whose time lies past twice its weight or under
+half of it, by at least 30 s (`WEIGHT_SLACK_SECS`), or that took 60 s or more with no weight. The
+sums and those names keep the tables. A run that shows a shard past the 10 minutes updates the
+weights of the harnesses it names, from its own times, and moves the crate's count only when the
+deal by the new weights would still leave a shard past them. A run that shows a whole crate past
+them splits it, with a weight for each of its harnesses that reaches the threshold. A split crate
+whose sum one shard fewer would hold under them moves its count down. Each `prove` job has a
+`timeout-minutes` of 40, the backstop beside the time limit below.
 
 **Stored passes.** A job whose harnesses all passed stores its pass, and a later job with the same
 key runs no `prove` job: a harness's verdict depends only on its inputs, so a pass keyed on every

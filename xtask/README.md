@@ -2171,9 +2171,12 @@ fails naming the install commands ([docs/build-system.md](../docs/build-system.m
 § Toolchain) on another release or none.
 
 With `--shard K/N`, the command asks Kani for the crate's harnesses (`cargo kani --tests -p
-<package> list --format json`, under the memory limit below), sorts their paths, and verifies every
-N-th from the K-th (`--exact` and one `--harness` a path), so the N shards of a crate take each
-harness exactly once, and a harness added to the crate joins a shard with no change elsewhere. With
+<package> list --format json`, under the memory limit below) and verifies the ones a deal by weight
+gives the K-th of N parts (`--exact` and one `--harness` a path): heaviest first, by path among
+equal weights, each to the part whose weights sum least so far, the lowest-numbered among equals.
+A harness weighs the seconds `WEIGHTS` in the command's source gives it, or `DEFAULT_WEIGHT_SECS`
+(12) when it names none, so the N shards of a crate take each harness exactly once, and a harness
+added to the crate joins a shard with no change elsewhere. With
 `--plan`, it verifies nothing and prints the jobs of the crates the run would verify: one for each
 crate, or one for each shard of a crate `SHARDS` in the command's source splits, never more shards
 than the crate's harnesses; it fails on an entry of `SHARDS` that names no crate that holds a
@@ -2257,7 +2260,10 @@ with the next harness; the command fails such a harness as over budget, naming i
 crate runs, and the command then prints a table of every harness, by package and path, with its
 verdict and verification time, then the same table of the ten slowest, slowest first, then each
 crate's harness count and the sum of its harnesses' verification times, which size `SHARDS` (a
-`--shard` run labels the crate with its shard, `<package> K/N`, the sum being that shard's), and
+`--shard` run labels the crate with its shard, `<package> K/N`, the sum being that shard's), then
+under `Kani: harnesses whose time calls for a change to WEIGHTS` each harness of a crate `SHARDS`
+splits whose time lies past twice its weight or under half of it, by at least `WEIGHT_SLACK_SECS`
+(30 s), or that reached `WEIGHT_THRESHOLD_SECS` (60 s) with no weight, when there is one, and
 fails naming each crate that failed.
 
 CI's `kani` jobs (`.github/workflows/kani.yml`) run the command. Their `plan` job runs `--plan` with

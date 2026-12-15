@@ -4278,8 +4278,8 @@ pub fn destroy_interrupted(
     found
 }
 
-/// End the process `badge` names as it states (`EXIT_AS`): `end`, its
-/// [`End`] noted on the entry, unless it ended first, whose end stands
+/// End the process `badge` names as it states (`EXIT_AS`): `end`, the
+/// [`End`] its teardown gives it, unless it ended first, whose end stands
 /// ([`End::of`]). It is taken as its exit takes it
 /// (`ProcessTable::take_ended`): its children take its parent as theirs, or
 /// are doomed when it was created contained, and those are then torn down
@@ -4709,8 +4709,8 @@ fn notify_memmgr_died(memmgr_ep: u64, memmgr_badge: u64, ipc_buf: *mut u64)
 /// The end is the exit reason and the event its observers are posted
 /// ([`End`]: `OBSERVE_CAUSE_EXITED` for an end procmgr reaps,
 /// `OBSERVE_CAUSE_DESTROYED` for a destroy that ended a running process, or
-/// the end an `INTERRUPT`'s destroy or an `EXIT_AS` noted); the tail posts
-/// it.
+/// the end an `INTERRUPT`'s destroy noted or an `EXIT_AS` stated); the tail
+/// posts it.
 ///
 /// Note: the bound death-notification observers in the child thread's TCB
 /// and address space are released automatically when the objects are torn

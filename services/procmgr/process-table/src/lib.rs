@@ -307,9 +307,8 @@ pub struct ProcessEntry
     /// The child's event queue: the codes of the `INTERRUPT`s sent to it
     /// that it has not taken (`TAKE_EVENTS`).
     pub events: events::Events,
-    /// The end a request recorded when it began the child's teardown: an
-    /// `INTERRUPT`'s destroy default, or the child's `EXIT_AS`; `None`
-    /// otherwise. The teardown gives the child this end unless it ended
+    /// The end an `INTERRUPT`'s destroy default recorded when it began the
+    /// child's teardown; `None` otherwise. The teardown gives the child this end unless it ended
     /// first ([`ends::End::of`]).
     pub end_note: Option<ends::End>,
 }

@@ -85,9 +85,13 @@ badge of kind `procmgr_labels::JOB_CONTROL_HANDLE` (kind 4) whose identity is th
 badge and whose rights are some of the four of `procmgr_labels::JOB_CONTROL_RIGHTS`, below. Each
 right stands for the launcher right of its name (`procmgr_labels::launcher_rights_for`), so a
 job-control handle carries no authority its launcher did not, and it is a handle a launcher can
-give a job-control client without its start, destroy, query or narrowing. procmgr's request gate
-decides every request on it against the handle table, as on a launcher handle: it serves the label
-of each right it carries and refuses any other request with `ipc::gate::REQUEST_REFUSED`.
+give a job-control client without its start, query or narrowing, and without its destroy but for
+an interrupt's. The interrupt right, of either kind, carries the stop and the destroy that
+`INTERRUPT`'s defaults make of a process whose main thread cannot take the upcall (§ Label 43), so
+a handle that keeps it without `STOP` or `DESTROY` can still stop or end its process so. procmgr's
+request gate decides every request on it against the handle table, as on a launcher handle: it
+serves the label of each right it carries and refuses any other request with
+`ipc::gate::REQUEST_REFUSED`.
 
 | Right | Bit | Label it is served |
 |---|---|---|

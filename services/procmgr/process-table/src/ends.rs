@@ -78,9 +78,9 @@ impl End
     /// The end a teardown that ends a process gives it: `ended`, the reason
     /// it ended with when it ended before the teardown, as a reaped end
     /// ([`Self::exited`]), since the first terminal end is the process's;
-    /// else `noted`, the end a request recorded on the entry when it began
-    /// the teardown (an `INTERRUPT`'s destroy, an `EXIT_AS`); else a
-    /// destroy's ([`Self::destroyed`]).
+    /// else `noted`, the end the request that began the teardown gives it
+    /// (an `INTERRUPT`'s destroy, noted on the entry, or an `EXIT_AS`);
+    /// else a destroy's ([`Self::destroyed`]).
     #[must_use]
     pub fn of(ended: Option<u64>, noted: Option<Self>) -> Self
     {

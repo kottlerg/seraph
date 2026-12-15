@@ -7,7 +7,9 @@
 //! (`CREATE_FROM_FILE`, `READ_VERIFIED`, `READ_APP_FILE`, `CREATE_FROM_APP`;
 //! services/procmgr/docs/ipc-interface.md § Requests that wait on a sender's
 //! server): one per sender and `process_table::client_waits::WAITS_MAX` in
-//! all, so one request worker never waits on such a server. A request is
+//! all, one place of which is kept for the senders in the system reserve
+//! (`process_table::client_waits::OTHERS_MAX`), so one request worker never
+//! waits on such a server and the others never hold the core off. A request is
 //! admitted after its own checks and counted until its handler is done with
 //! the servers; one past the bound is refused `BUSY` before procmgr acts on
 //! it, and the refusal carries back every cap the request delivered.
@@ -40,11 +42,27 @@ impl<'c> ClientWait<'c>
         reply: &mut Reply,
     ) -> Option<Self>
     {
+        // Whether the sender's budget node is a system-reserve node, read
+        // under the table lock and before the count's lock is taken; badge 0,
+        // init's, is a reserve creator (`process_table::Creator::UNBADGED`).
+        let standing = if ctx
+            .tables
+            .lock()
+            .table
+            .creator_of(req.badge)
+            .is_some_and(|creator| creator.reserve)
+        {
+            process_table::client_waits::Standing::Reserve
+        }
+        else
+        {
+            process_table::client_waits::Standing::Other
+        };
         let entered = ctx
             .client_waits
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .enter(req.badge);
+            .enter(req.badge, standing);
         if entered.is_ok()
         {
             return Some(Self {

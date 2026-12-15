@@ -1390,13 +1390,19 @@ pub fn create_svcmgr_from_file(
         );
         return None;
     };
-    let msg = builder.build();
+    let mut msg = builder.build();
 
+    // procmgr may refuse the request BUSY while requests of other senders
+    // wait on their own servers; init waits for its answer, as it would
+    // queued on procmgr's endpoint (ipc::procmgr_busy).
     // SAFETY: ipc_buf is the registered IPC buffer.
-    let call = unsafe { ipc::ipc_call(procmgr_ep, &msg, ipc_buf) };
-    if let Some(env) = argv_env
+    let call = unsafe { ipc::procmgr_busy::call(procmgr_ep, &mut msg, ipc_buf, || None) };
+    // The caps the last attempt sent, or a failed call left here: each one
+    // procmgr received has a stale handle, whose delete the kernel refuses,
+    // and the argv/env derivation is among them.
+    for &cap in msg.caps()
     {
-        env.release();
+        let _ = syscall::cap_delete(cap);
     }
     let Ok(reply) = call
     else

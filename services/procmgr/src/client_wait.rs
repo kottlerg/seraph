@@ -11,10 +11,10 @@
 //! for the fatal services (`process_table::client_waits::OTHERS_MAX`), so one
 //! request worker never waits on such a server and no other sender holds the
 //! fatal services off; the other senders hold one place per process tree, and
-//! a freed place goes to the tree queued first. A request is admitted after its own checks and counted
-//! until its handler is done with the servers; one past the bound is refused
-//! `BUSY` before procmgr acts on it, and the refusal carries back every cap
-//! the request delivered.
+//! a freed place goes to the tree queued first. A request is admitted after
+//! its own checks and counted until its handler is done with the servers; one
+//! past the bound is refused `BUSY` before procmgr acts on it, and the
+//! refusal carries back every cap the request delivered.
 
 use crate::ProcmgrCtx;
 use ipc::serve::Reply;

@@ -180,8 +180,7 @@ fn file_at(dirs: &[&[u8]], name: &[u8]) -> (u64, u64)
 /// Call `target` with `msg` and return procmgr's reply.
 fn call(target: u64, msg: &ipc::IpcMessage, what: &str) -> ipc::IpcMessage
 {
-    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
-    unsafe { ipc::ipc_call(target, msg, std::os::seraph::current_ipc_buf()) }
+    crate::ipc_util::procmgr_call(target, msg)
         .unwrap_or_else(|e| panic!("{what}: ipc_call failed ({e})"))
 }
 

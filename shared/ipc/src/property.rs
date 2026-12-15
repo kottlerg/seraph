@@ -112,6 +112,7 @@ use crate::memmgr_labels::{
     NODE_RELEASE, NODE_SET_MAX, NODE_SET_RECLAIM, OBJECT_RELEASE, is_node_label, is_object_label,
     node_label_right, served_on,
 };
+use crate::procmgr_busy::{self, Step};
 use crate::procmgr_debug_client::{
     Next as ResidentNext, PENDING_TRIES, ResidentStep, next as resident_next, private_reply,
     resident_reply,
@@ -145,9 +146,9 @@ use crate::vfsd_bootstrap::{BOOT_DEVICE_WORDS, BootDevice};
 use crate::{
     IpcMessage, LOG_LABELS_VERSION, acpid_labels, bootstrap_errors, crashd_labels,
     devmgr_dma_labels, devmgr_errors, devmgr_labels, fb_labels, fs_labels, input_labels,
-    log_labels, memmgr_errors, memmgr_grant_layout, memmgr_labels, name_block, pwrmgr_labels,
-    rtc_labels, serial_labels, sessiond_labels, stop_labels, stream_labels, svcmgr_labels,
-    swapd_labels, vfsd_labels,
+    log_labels, memmgr_errors, memmgr_grant_layout, memmgr_labels, name_block, procmgr_errors,
+    pwrmgr_labels, rtc_labels, serial_labels, sessiond_labels, stop_labels, stream_labels,
+    svcmgr_labels, swapd_labels, vfsd_labels,
 };
 
 /// Words of an input before a message's data words: its label, its shape
@@ -299,7 +300,7 @@ fn messages_hold(words: &[u64], shape: u64)
     );
     procmgr_names_hold(&msg);
     verified_requests_hold(&msg);
-    read_verified_reply_holds(data);
+    procmgr_replies_hold(&msg, caps, data, at(META_WORDS), shape);
     class_name_holds(&msg, 2);
     class_name_holds(&msg, usize::from(byte(shape, 6)));
 
@@ -3536,6 +3537,76 @@ pub(crate) fn read_verified_reply_holds(words: &[u64])
     assert!(
         (0..READ_VERIFIED_REPLY_WORDS).all(|i| encoded.get(i) == words.get(i)),
         "a READ_VERIFIED reply does not round-trip"
+    );
+}
+
+/// [`procmgr_busy::step`] judges a reply to a request that carried
+/// `request`'s caps an answer unless its label is `BUSY`, a retry when a
+/// `BUSY` reply carries back as many caps as the request sent, and a
+/// mismatch otherwise; [`procmgr_busy::take_reply`] judges it the same and
+/// writes the reply's caps into the request, in their order, on a retry
+/// only, and changes nothing else of the request.
+pub(crate) fn busy_reply_holds(request: &IpcMessage, reply: &IpcMessage)
+{
+    let sent = request.caps().len();
+    let expected = if reply.label != procmgr_errors::BUSY
+    {
+        Step::Answer
+    }
+    else if reply.caps().len() == sent
+    {
+        Step::Retry
+    }
+    else
+    {
+        Step::Mismatched
+    };
+    assert_eq!(
+        procmgr_busy::step(sent, reply),
+        expected,
+        "a reply to a BUSY-refusable request was judged otherwise"
+    );
+    let mut taken = *request;
+    assert_eq!(
+        procmgr_busy::take_reply(&mut taken, reply),
+        expected,
+        "a reply taken into its request was judged otherwise"
+    );
+    let caps = if expected == Step::Retry
+    {
+        reply.caps()
+    }
+    else
+    {
+        request.caps()
+    };
+    // Word by word and cap by cap, so no loop runs past the harness's unwind
+    // bound.
+    assert!(
+        taken.label == request.label
+            && taken.badge == request.badge
+            && taken.word_count() == request.word_count()
+            && (0..request.word_count()).all(|i| taken.word(i) == request.word(i)),
+        "taking a reply changed the request's label, badge or words"
+    );
+    assert!(
+        taken.caps().len() == caps.len()
+            && (0..caps.len()).all(|i| taken.caps().get(i) == caps.get(i)),
+        "taking a reply left the request other caps than it should"
+    );
+}
+
+/// The checks of procmgr's replies: `READ_VERIFIED`'s words, and
+/// [`busy_reply_holds`] of `reply` to a request labelled `label` with the
+/// data words `data` that carried the first caps of `caps`, as many as the
+/// shape's byte 3 names.
+fn procmgr_replies_hold(reply: &IpcMessage, caps: &[u64], data: &[u64], label: u64, shape: u64)
+{
+    read_verified_reply_holds(data);
+    let sent = usize::from(byte(shape, 3)) % (MSG_CAP_SLOTS_MAX + 1);
+    busy_reply_holds(
+        &message(label, caps.get(..sent).unwrap_or(caps), data),
+        reply,
     );
 }
 

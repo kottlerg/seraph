@@ -15,7 +15,10 @@ error-code modules, the shared policy tables (`sched_policy`, `published_names`,
 requests' argv/env header codec (`procmgr_labels::ArgvEnvHeader`), the crate-level limits and masks
 (`MAX_PATH_LEN`), the svcmgr name limit and codec (`svcmgr_labels::NAME_MAX`,
 `pack_name`, `unpack_name`), reply-shape decoders (today `memmgr_grant_layout`), the driver-side
-`DMA_MAP` and `DMA_UNMAP` calls (`dma_map`, `dma_unmap`), and the log record codec (`log_record`:
+`DMA_MAP` and `DMA_UNMAP` calls (`dma_map`, `dma_unmap`), the retry of a request procmgr refuses
+`BUSY` (`procmgr_busy::call`; [procmgr IPC
+interface](../../services/procmgr/docs/ipc-interface.md) § Requests that wait on a sender's
+server), and the log record codec (`log_record`:
 the `STREAM_RECORD` payload's encoder `RecordWriter`, decoder `Record`, limits, and key alphabet;
 [logd IPC interface](../../services/logd/docs/ipc-interface.md) § `stream_labels::STREAM_RECORD`).
 
@@ -27,7 +30,9 @@ checked-in input under `fuzz/ipc/`, and the `proofs` module of each decoder's fi
 decoders' checks to their bounds ([docs/testing.md](../../docs/testing.md) § Fuzzing, § Bounded
 verification). The syscall wrappers take their verdicts from pure decoders in the same property: a
 bootstrap round and request, and the reply checks of `devmgr_client`, `devmgr_dma_client` and
-`procmgr_debug_client`. The request gate's decision is in it too (`property::request_gate_holds`).
+`procmgr_debug_client`. The request gate's decision is in it too (`property::request_gate_holds`),
+and so is the retry's rewrite of a `BUSY` refusal's returned caps into the request it sends again
+(`property::busy_reply_holds`).
 
 ---
 
@@ -63,6 +68,7 @@ shared/ipc/
     ├── devmgr_client.rs        # report_driver_ready, query_device, watch_class,
     │                           #   refresh_device, ...
     ├── devmgr_dma_client.rs    # dma_map, dma_unmap, dma_faults
+    ├── procmgr_busy.rs         # call: a request procmgr refuses BUSY, sent again with its caps
     └── memmgr_grant.rs         # memmgr_grant_layout reply decoder
 ```
 

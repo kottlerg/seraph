@@ -156,8 +156,10 @@ pub fn name_block(req: &IpcMessage, at: usize, max: usize) -> Option<&[u8]>
 
 /// Wire-protocol version of [`procmgr_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const PROCMGR_LABELS_VERSION: u32 = 32;
+pub const PROCMGR_LABELS_VERSION: u32 = 33;
 pub mod procmgr_labels;
+
+pub mod procmgr_busy;
 
 pub mod procmgr_snapshot;
 #[cfg(any(test, kani, fuzzing))]
@@ -532,6 +534,27 @@ impl IpcMessage
         self.cap_slots
             .get(..usize::from(self.cap_count))
             .unwrap_or_default()
+    }
+
+    /// Replace the message's cap handles with `caps`, in their order, and
+    /// change nothing else of it: a request sent again with the caps a
+    /// refusal carried back (`procmgr_busy`).
+    ///
+    /// # Panics
+    /// Panics in every build if `caps` holds more than `MSG_CAP_SLOTS_MAX`
+    /// handles, which no delivered message does.
+    pub fn replace_caps(&mut self, caps: &[u64])
+    {
+        assert!(
+            caps.len() <= MSG_CAP_SLOTS_MAX,
+            "IpcMessage::replace_caps: more than MSG_CAP_SLOTS_MAX caps"
+        );
+        for (slot, &cap) in self.cap_slots.iter_mut().zip(caps)
+        {
+            *slot = cap;
+        }
+        // The assertion bounds the count by `MSG_CAP_SLOTS_MAX` (4).
+        self.cap_count = caps.len() as u8;
     }
 
     /// Stage this message for `SYS_IPC_CALL` or `SYS_IPC_REPLY` by the

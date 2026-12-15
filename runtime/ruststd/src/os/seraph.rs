@@ -401,6 +401,24 @@ pub(crate) unsafe fn deadline_call(
     unsafe { ipc::ipc_call_within(ep, msg, ipc_buf, call_time_left()) }
 }
 
+/// [`deadline_call`] of a request procmgr may refuse `BUSY` while the
+/// sender, or other senders, have requests waiting on servers they chose
+/// (`ipc::procmgr_busy`): sent again with the capabilities each refusal
+/// carries back, after a pause, until procmgr answers otherwise or the
+/// thread's call deadline passes. `msg`'s capabilities are then those of the
+/// last attempt, for the caller to delete.
+///
+/// # Safety
+/// `ipc_buf` is the calling thread's registered IPC buffer page.
+pub(crate) unsafe fn procmgr_busy_call(
+    ep: u64,
+    msg: &mut ipc::IpcMessage,
+    ipc_buf: *mut u64,
+) -> Result<ipc::IpcMessage, i64> {
+    // SAFETY: the caller passes the registered IPC buffer page.
+    unsafe { ipc::procmgr_busy::call(ep, msg, ipc_buf, call_time_left) }
+}
+
 /// The error for a runtime IPC call that failed with `code`, `what` naming
 /// the call: `TimedOut` when the thread's call deadline passed first
 /// (`WouldBlock`, [`deadline_call`]), `BrokenPipe` when no thread can
@@ -1385,14 +1403,17 @@ pub fn read_verified(
         let _ = syscall::cap_delete(file_cap);
         return Err(Error::new(ErrorKind::InvalidInput, "seraph: verified read not sendable"));
     };
-    let msg = builder.cap(file_cap).build();
+    let mut msg = builder.cap(file_cap).build();
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer page.
-    let reply = unsafe { deadline_call(info.procmgr_endpoint, &msg, ipc_buf) };
-    // The file cap is gone whatever the outcome: one the call moved has a
-    // stale handle, whose delete fails, and one a failed call or a refused
-    // transfer left here is freed (docs/ipc-design.md § Message Format).
-    // procmgr releases the run a reply it could not deliver carried.
-    let _ = syscall::cap_delete(file_cap);
+    let reply = unsafe { procmgr_busy_call(info.procmgr_endpoint, &mut msg, ipc_buf) };
+    // The file cap is gone whatever the outcome: the handle the last attempt
+    // sent, which a refusal returned, is stale once the call moved it, whose
+    // delete fails, and one a failed call or a refused transfer left here is
+    // freed (docs/ipc-design.md § Message Format). procmgr releases the run
+    // a reply it could not deliver carried.
+    for &cap in msg.caps() {
+        let _ = syscall::cap_delete(cap);
+    }
     let reply = reply.map_err(|e| call_failed(e, "seraph: verified read IPC failed"))?;
     let caps = reply.caps();
     if reply.label != ipc::procmgr_errors::SUCCESS {

@@ -146,15 +146,13 @@ impl Reply
     }
 }
 
-/// Send the create `msg` to procmgr; its answer, or the call's error.
+/// Send the create `msg` to procmgr (`crate::ipc_util::procmgr_call`); its
+/// answer, or the call's error.
 fn send(msg: &IpcMessage) -> Result<Reply, i64>
 {
-    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
-    unsafe { ipc::ipc_call(startup_info().procmgr_endpoint, msg, current_ipc_buf()) }.map(|reply| {
-        Reply {
-            label: reply.label,
-            caps: reply.caps().to_vec(),
-        }
+    crate::ipc_util::procmgr_call(startup_info().procmgr_endpoint, msg).map(|reply| Reply {
+        label: reply.label,
+        caps: reply.caps().to_vec(),
     })
 }
 

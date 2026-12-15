@@ -78,7 +78,7 @@ use crate::thread::JoinHandle;
 use super::CommandEnvs;
 use super::env::{CommandEnv, CommandResolvedEnvs};
 
-use crate::os::seraph::{call_failed, deadline_call, destroy_process_call};
+use crate::os::seraph::{call_failed, deadline_call, destroy_process_call, procmgr_busy_call};
 use ipc::{procmgr_errors, procmgr_labels};
 
 /// Sentinel `event_post` payload used by `Process::Drop` to unblock the
@@ -652,27 +652,28 @@ impl Command {
             ));
         };
         // Death relay is the trailing cap (peeled off the tail procmgr-side).
-        let msg = builder.cap(death_relay).build();
+        let mut msg = builder.cap(death_relay).build();
 
         // SAFETY: `ipc_ptr` is this thread's registered IPC buffer page.
         // file_cap, the argv/env cap and death_relay ownership transfer to
         // procmgr via the IPC; procmgr cap_deletes the file cap and the
         // argv/env cap before it replies, and keeps the relay for the child's
-        // life.
-        let reply = unsafe { deadline_call(procmgr_ep, &msg, ipc_ptr) };
+        // life. A refusal `BUSY` returns them, and the call sends them again
+        // (`procmgr_busy_call`).
+        let reply = unsafe { procmgr_busy_call(procmgr_ep, &mut msg, ipc_ptr) };
         // procmgr holds no copy of the argv/env cap now; the run goes back
         // to memmgr unless procmgr may still map its pages.
         if let Some(argv_env) = argv_env {
             argv_env.settle(reply.as_ref().map_or(0, |r| r.label));
         }
+        // The call may have failed before procmgr received the caps of its
+        // last attempt (the call deadline passed, or the call timed out
+        // queued), when they are still here; a handle that moved is stale
+        // and its delete fails harmlessly.
+        for &cap in msg.caps() {
+            let _ = syscall::cap_delete(cap);
+        }
         let reply = reply.map_err(|e| {
-            // The call may have failed before procmgr received it (the call
-            // deadline passed, or the call timed out queued), when the caps
-            // it carried are still here; a handle that moved is stale and
-            // its delete fails harmlessly.
-            let _ = syscall::cap_delete(file_cap);
-            let _ = syscall::cap_delete(restore_copy);
-            let _ = syscall::cap_delete(death_relay);
             let _ = syscall::cap_delete(death_eq);
             call_failed(e, "CREATE_FROM_FILE syscall failed")
         })?;

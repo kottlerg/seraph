@@ -2909,6 +2909,9 @@ fn handle_create(
             cap: process::CapGuard::new(caps.source),
             len: req.word(0),
             name: checked.name,
+            deadline: wait
+                .as_ref()
+                .map_or(Deadline::NONE, client_wait::ClientWait::file_deadline),
         },
         creator_ep: caps.creator,
         argv_env: checked.argv_env,
@@ -3019,7 +3022,7 @@ fn handle_read_verified(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, r
         },
         ipc_buf,
         image::Shape::Contiguous,
-        Deadline::NONE,
+        wait.file_deadline(),
     )
     .and_then(|buffer| {
         let verified = image::verify(ctx, buffer.bytes(), read.name, read.roles())
@@ -3541,6 +3544,9 @@ enum Object<'a>
         len: u64,
         /// The name the object must be signed under.
         name: &'a [u8],
+        /// The deadline of a file's read
+        /// ([`client_wait::ClientWait::file_deadline`]); none for a module.
+        deadline: Deadline,
     },
     /// An app's executable (`CREATE_FROM_APP`), found and checked through
     /// its verified seal ([`app_create::load`]).
@@ -3561,46 +3567,44 @@ struct CreateRequest<'a>
     relay: u64,
 }
 
-/// Read a create's object, `len` bytes from `source_cap` (which the read
-/// takes), once into a buffer granted on the child's `account`: a module's
-/// copy ([`image::read_module`]) or a file's ([`image::read_file`]), whose
-/// create [`handle_create`] admitted under the bound on the requests waiting
-/// on servers their senders chose ([`client_wait`]).
+/// Read a create's object (`read`) once into a buffer granted on the child's
+/// `account`: a module's copy ([`image::read_module`]) or a file's
+/// ([`image::read_file`], within the read's deadline), whose create
+/// [`handle_create`] admitted under the bound on the requests waiting on
+/// servers their senders chose ([`client_wait`]).
 ///
 /// # Errors
 ///
 /// The read's code.
 fn read_object(
     ctx: &ProcmgrCtx,
-    source: ObjectSource,
-    source_cap: process::CapGuard,
-    len: u64,
+    read: SignedRead,
     account: image::Account,
     ipc_buf: *mut u64,
 ) -> Result<image::ImageBuffer, u64>
 {
-    match source
+    match read.kind
     {
         ObjectSource::Module =>
         {
             let buffer = image::read_module(
                 ctx.self_aspace,
-                source_cap.cap(),
-                len,
+                read.cap.cap(),
+                read.len,
                 account.memmgr,
                 ipc_buf,
             );
-            drop(source_cap);
+            drop(read.cap);
             buffer
         }
         ObjectSource::File => image::read_file(
             ctx.self_aspace,
-            source_cap.disarm(),
-            len,
+            read.cap.disarm(),
+            read.len,
             account,
             ipc_buf,
             image::Shape::BestEffort,
-            Deadline::NONE,
+            read.deadline,
         ),
     }
 }
@@ -3730,7 +3734,19 @@ fn create_child(
             cap,
             len,
             name,
-        } => create_signed(kind, cap, len, name, account, sched, loader),
+            deadline,
+        } => create_signed(
+            SignedRead {
+                kind,
+                cap,
+                len,
+                deadline,
+            },
+            name,
+            account,
+            sched,
+            loader,
+        ),
         Object::App(app) => create_app(app, account, sched, loader),
     };
     let regions = source.map(restore::Source::into_regions);
@@ -3790,8 +3806,19 @@ impl Loader<'_>
     }
 }
 
-/// Create the child of a signed object: read it, `len` bytes from `cap`,
-/// once into a buffer on the child's `account` ([`read_object`]), verify the
+/// The read of a signed object a create loads: from a module or a file
+/// (`kind`), `len` bytes from `cap`, which the read takes, the calls of a
+/// file's read bounded by `deadline` as well.
+struct SignedRead
+{
+    kind: ObjectSource,
+    cap: process::CapGuard,
+    len: u64,
+    deadline: Deadline,
+}
+
+/// Create the child of a signed object: `read` it once into a buffer on the
+/// child's `account` ([`read_object`]), verify the
 /// copy under `name` in the creator's roles less the app role, in which a
 /// seal is signed ([`image::verify`]), narrow `sched`'s policy by the verified
 /// role set, check that the image serves the body's release, and load it.
@@ -3802,16 +3829,14 @@ impl Loader<'_>
 /// `INVALID_ELF` or `RELEASE_NOT_SERVED` when the body is refused by its
 /// check; the load's code.
 fn create_signed(
-    kind: ObjectSource,
-    cap: process::CapGuard,
-    len: u64,
+    read: SignedRead,
     name: &[u8],
     account: image::Account,
     sched: &mut process::ChildSched,
     loader: Loader<'_>,
 ) -> Result<process::CreateResult, u64>
 {
-    let buffer = read_object(loader.ctx, kind, cap, len, account, loader.ipc_buf)?;
+    let buffer = read_object(loader.ctx, read, account, loader.ipc_buf)?;
     let image_roles = process_table::sign_policy::image_roles(sched.sign_roles);
     let verified = image::verify(loader.ctx, buffer.bytes(), name, image_roles)
         .map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?;

@@ -21,9 +21,10 @@
 //! way, counted under the child. While both are held:
 //!
 //! - a second `CHECKPOINT` on the handle is refused `BUSY`, as above;
-//! - svctest's own `CREATE_FROM_FILE`, a third sender's, is refused `BUSY`
-//!   as above: two senders other than the fatal services hold the places the
-//!   bound gives them;
+//! - svctest's own `CREATE_FROM_FILE` is refused `BUSY` as above: the
+//!   `CHECKPOINT`, counted under the child, holds the one place of svctest's
+//!   process tree, of which the child is one (`procmgr_concurrent_spawn`
+//!   shows the other senders' places);
 //! - a `std::os::seraph::checkpoint::take` of the child, started on a thread
 //!   of its own, is refused `BUSY` and sends the request again.
 //!

@@ -20,20 +20,45 @@
 //! fatal at create (`ProcessEntry::fatal`, which only the un-badged creator
 //! may ask) and badge 0, init's and svcmgr's un-badged cap: every other
 //! sender is admitted only while fewer than [`OTHERS_MAX`] of the other
-//! senders' requests are in flight. A refused sender asks again after a pause,
-//! and a place freed meanwhile goes to whichever sender asks first, so the
-//! other senders can hold each other off; they never hold a fatal service off.
-//! The total is reached only with a fatal service's request in flight, so a
-//! fatal service is refused only by its own request or by another fatal
-//! service's. The fatal services share that one place, and badge 0 is one
-//! sender for init and svcmgr alike: they trust one another, and each of
-//! their requests ends within its own bounds, so the wait for it ends too.
+//! senders' requests are in flight. The total is reached only with a fatal
+//! service's request in flight, so a fatal service is refused only by its own
+//! request or by another fatal service's. The fatal services share that one
+//! place, and badge 0 is one sender for init and svcmgr alike: they trust one
+//! another, and each of their requests ends within its own bounds, so the
+//! wait for it ends too.
+//!
+//! The other senders share their places by process tree
+//! ([`Standing::Other`], `jobs::TreePlace::id`): a session, or the
+//! processes one fatal service started with everything they create. A tree
+//! holds one place at most, so a tree's second request is refused
+//! ([`WaitRefusal::TreeBusy`]) even with a place free. A tree refused for
+//! want of a free place is queued, one entry per tree, oldest first, and a
+//! free place is kept for the oldest queued trees: a sender is admitted only
+//! while the free places outnumber the queued trees ahead of its own, or every
+//! queued tree when its own is not queued. A refused sender asks again after a
+//! pause (`ipc::procmgr_busy`), each ask keeping its tree's entry; an entry
+//! not asked on for [`WAITER_EXPIRY_MS`] is dropped, so a sender that stopped
+//! asking (its deadline passed, or it ended) keeps no place waiting, and one
+//! that asks again after that is queued last.
+//!
+//! So a request of a tree that holds no place, whose senders go on asking, is
+//! admitted after at most one request of each tree queued before its own,
+//! beside the fatal services' requests, and no tree queued after its own is
+//! admitted while its own is refused: no tree, whatever its senders do, holds
+//! it off for more than one of that tree's requests. While fewer than
+//! [`OTHERS_MAX`] other trees hold a place, fewer than [`WAITS_MAX`]
+//! requests are in flight in all, and no tree is queued, it is admitted at
+//! once.
 //!
 //! A refusal gives the request's capabilities back ([`refuse_busy`]) and
 //! keeps none of them.
 //!
 //! Every request in flight ends: each of its calls on a sender's server is
 //! bounded, and it makes a bounded number of them.
+
+use alloc::vec::Vec;
+
+use crate::app_read::Deadline;
 
 /// The most requests waiting on a server a sender chose, in all: one fewer
 /// than procmgr's request workers (`RECV_WORKERS`, 4), which procmgr's
@@ -44,26 +69,69 @@ pub const WAITS_MAX: usize = 3;
 /// place of [`WAITS_MAX`] is kept for the fatal services.
 pub const OTHERS_MAX: usize = WAITS_MAX - 1;
 
+/// How long a queued tree's entry stays without an ask from one of its
+/// senders: sixteen of the longest pause between two asks of
+/// `ipc::procmgr_busy::call` (`PAUSE_MAX_MS`), so a sender that goes on
+/// asking keeps its entry through a long scheduling delay, and a place kept
+/// for a tree whose senders stopped asking is free again within this.
+pub const WAITER_EXPIRY_MS: u64 = 16 * ipc::procmgr_busy::PAUSE_MAX_MS;
+
+/// [`WAITER_EXPIRY_MS`] in nanoseconds, the unit of the times
+/// [`ClientWaits::enter`] takes.
+const WAITER_EXPIRY_NS: u64 = WAITER_EXPIRY_MS * 1_000_000;
+
+/// How long the file read of a `CREATE_FROM_FILE` or a `READ_VERIFIED` of a
+/// sender other than the fatal services may take in all, from its start
+/// ([`file_deadline`]): each call on the file's server is given what remains,
+/// at most procmgr's `FILE_CAP_CALL_TIMEOUT_MS`, so a server that answers
+/// each read just within that bound holds the request's place this long at
+/// most, not that bound for each page. As `app_read::APP_REQUEST_DEADLINE_MS`
+/// for an app's reads, it lets a slow honest server answer a whole read.
+pub const FILE_REQUEST_DEADLINE_MS: u64 = 30_000;
+
+/// The deadline of the file read of a request whose sender stands
+/// `standing`, started at `now_ns`: [`FILE_REQUEST_DEADLINE_MS`] after it for
+/// a sender other than the fatal services, and none for a fatal service, whose
+/// creates and reads at boot gain no failure on a loaded machine; each of
+/// their calls is bounded alone, and their place is their own.
+#[must_use]
+pub const fn file_deadline(standing: Standing, now_ns: u64) -> Deadline
+{
+    match standing
+    {
+        Standing::Fatal => Deadline::NONE,
+        Standing::Other { .. } => Deadline::after(now_ns, FILE_REQUEST_DEADLINE_MS),
+    }
+}
+
 /// Why [`ClientWaits::enter`] refused a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitRefusal
 {
     /// The sender has a request in flight already.
     SenderBusy,
+    /// Another sender of the sender's tree has a request in flight.
+    TreeBusy,
     /// [`WAITS_MAX`] requests are in flight, or, for a sender other than
-    /// the fatal services, [`OTHERS_MAX`] of such senders' are.
+    /// the fatal services, no place is free but those kept for the trees
+    /// queued before its own.
     Full,
 }
 
 /// What a sender is to the bound: a fatal service (`ProcessEntry::fatal`,
-/// or badge 0) or another sender.
+/// or badge 0) or a sender of a process tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Standing
 {
     /// The sender is a fatal service.
     Fatal,
-    /// It is not.
-    Other,
+    /// It is not; `tree` is its tree's id (`jobs::TreePlace::id`), `0`
+    /// for a badge that names no process.
+    Other
+    {
+        /// The tree's id.
+        tree: u64,
+    },
 }
 
 /// The sender of a request in flight.
@@ -76,49 +144,116 @@ struct Sender
     standing: Standing,
 }
 
-/// The senders of the requests in flight on servers they chose, one each.
+/// A tree refused for want of a free place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Queued
+{
+    /// The tree's id.
+    tree: u64,
+    /// When a sender of the tree last asked, in nanoseconds.
+    asked_ns: u64,
+}
+
+/// The senders of the requests in flight on servers they chose, one each,
+/// and the trees waiting for a place.
 #[derive(Clone, Debug, Default)]
 pub struct ClientWaits
 {
     /// The sender of each request, one slot per request in flight.
     senders: [Option<Sender>; WAITS_MAX],
+    /// The trees refused for want of a free place, oldest first, one entry
+    /// each; none of them holds a place. Its length is bounded by the trees,
+    /// which only a create on a session creator or by a fatal service makes.
+    queue: Vec<Queued>,
 }
 
 impl ClientWaits
 {
-    /// No request in flight.
+    /// No request in flight and no tree waiting.
     #[must_use]
     pub const fn new() -> Self
     {
         Self {
             senders: [None; WAITS_MAX],
+            queue: Vec::new(),
         }
     }
 
+    /// The senders with a request in flight.
+    fn in_flight(&self) -> impl Iterator<Item = &Sender> + Clone
+    {
+        self.senders.iter().flatten()
+    }
+
     /// Count a request of the sender `badge` in flight, until
-    /// [`Self::leave`]; `standing` is what the sender is to the bound.
+    /// [`Self::leave`]; `standing` is what the sender is to the bound, and
+    /// `now_ns` the time of the request (monotonic nanoseconds). A sender of
+    /// a tree refused [`WaitRefusal::Full`] queues its tree, or keeps its
+    /// tree's entry.
     ///
     /// # Errors
     ///
-    /// [`WaitRefusal::SenderBusy`] when the sender has one in flight, and
-    /// otherwise [`WaitRefusal::Full`] when [`WAITS_MAX`] requests are, or,
-    /// for a sender other than the fatal services, [`OTHERS_MAX`] of such
-    /// senders' are; nothing is counted then.
-    pub fn enter(&mut self, badge: u64, standing: Standing) -> Result<(), WaitRefusal>
+    /// [`WaitRefusal::SenderBusy`] when the sender has one in flight;
+    /// otherwise, for a fatal service, [`WaitRefusal::Full`] when
+    /// [`WAITS_MAX`] requests are; for another sender,
+    /// [`WaitRefusal::TreeBusy`] when a sender of its tree has one, and
+    /// [`WaitRefusal::Full`] when the free places are no more than the
+    /// queued trees ahead of its own. Nothing is counted then.
+    pub fn enter(&mut self, badge: u64, standing: Standing, now_ns: u64)
+    -> Result<(), WaitRefusal>
     {
-        let in_flight = self.senders.iter().flatten();
-        if in_flight.clone().any(|sender| sender.badge == badge)
+        if self.in_flight().any(|sender| sender.badge == badge)
         {
             return Err(WaitRefusal::SenderBusy);
         }
-        if standing == Standing::Other
-            && in_flight
-                .filter(|sender| sender.standing == Standing::Other)
-                .count()
-                >= OTHERS_MAX
+        let Standing::Other { tree } = standing
+        else
         {
-            return Err(WaitRefusal::Full);
+            return self.take_place(badge, standing);
+        };
+        if self.in_flight().any(|sender| sender.standing == standing)
+        {
+            return Err(WaitRefusal::TreeBusy);
         }
+        self.queue
+            .retain(|entry| now_ns.saturating_sub(entry.asked_ns) < WAITER_EXPIRY_NS);
+        let others = self
+            .in_flight()
+            .filter(|sender| sender.standing != Standing::Fatal)
+            .count();
+        let free = OTHERS_MAX
+            .saturating_sub(others)
+            .min(WAITS_MAX.saturating_sub(self.in_flight().count()));
+        let queued = self.queue.iter().position(|entry| entry.tree == tree);
+        if queued.unwrap_or(self.queue.len()) < free
+        {
+            self.take_place(badge, standing)?;
+            if let Some(idx) = queued
+            {
+                self.queue.remove(idx);
+            }
+            return Ok(());
+        }
+        if let Some(entry) = queued.and_then(|idx| self.queue.get_mut(idx))
+        {
+            entry.asked_ns = now_ns;
+        }
+        // A heap that cannot hold the entry leaves the tree unqueued: refused
+        // as before, it asks again.
+        else if self.queue.try_reserve(1).is_ok()
+        {
+            self.queue.push(Queued {
+                tree,
+                asked_ns: now_ns,
+            });
+        }
+        Err(WaitRefusal::Full)
+    }
+
+    /// Count the request of `badge` in a free slot; [`WaitRefusal::Full`]
+    /// when none is.
+    fn take_place(&mut self, badge: u64, standing: Standing) -> Result<(), WaitRefusal>
+    {
         let slot = self
             .senders
             .iter_mut()
@@ -138,6 +273,26 @@ impl ClientWaits
             .find(|slot| slot.is_some_and(|sender| sender.badge == badge))
         {
             *slot = None;
+        }
+    }
+}
+
+impl crate::ProcessTable
+{
+    /// What the sender `badge` (as the request's handler keys it) is to the
+    /// bound: [`Standing::Fatal`] for the un-badged creator and a fatal
+    /// service no destroy has begun on (`ProcessTable::creator_of`), else
+    /// [`Standing::Other`] of its process's tree, tree `0` for a badge that
+    /// names no process.
+    #[must_use]
+    pub fn wait_standing(&self, badge: u64) -> Standing
+    {
+        if self.creator_of(badge).is_some_and(|creator| creator.fatal)
+        {
+            return Standing::Fatal;
+        }
+        Standing::Other {
+            tree: self.find_by_badge(badge).map_or(0, |entry| entry.tree.id),
         }
     }
 }
@@ -176,6 +331,7 @@ pub fn refuse_busy(caps: &[u64], out: &mut impl BusyReply) -> bool
 mod tests
 {
     use super::*;
+    use crate::tests::entry_with_badge;
 
     /// A reply that reaches the caller or not, as told, recording what it
     /// sent and what was deleted.
@@ -238,19 +394,71 @@ mod tests
         }
     }
 
+    /// A sender of the tree `tree`.
+    fn other(tree: u64) -> Standing
+    {
+        Standing::Other { tree }
+    }
+
+    /// A time [`WAITER_EXPIRY_MS`] less one nanosecond after `start`: the
+    /// last at which an entry asked on at `start` is still queued.
+    fn just_within(start: u64) -> u64
+    {
+        start + WAITER_EXPIRY_NS - 1
+    }
+
+    // Defect caught: a file read of a sender other than the fatal services
+    // with no bound in all, so a server answering each page just within its
+    // call bound holds a place for minutes; or a fatal service's boot-time
+    // create given a deadline a loaded machine can miss.
+    #[test]
+    fn a_file_read_has_a_deadline_unless_its_sender_is_a_fatal_service()
+    {
+        const PER_CALL_MS: u32 = 10_000;
+        let start = 5_000_000_000;
+        let end = start + FILE_REQUEST_DEADLINE_MS * 1_000_000;
+        let other = file_deadline(other(3), start);
+        assert_eq!(other.call_timeout(start, PER_CALL_MS), Some(PER_CALL_MS));
+        assert_eq!(other.call_timeout(end - 5_000_000, PER_CALL_MS), Some(5));
+        assert_eq!(other.call_timeout(end, PER_CALL_MS), None);
+        let fatal = file_deadline(Standing::Fatal, start);
+        assert_eq!(fatal.call_timeout(end * 10, PER_CALL_MS), Some(PER_CALL_MS));
+    }
+
+    // Defect caught: a fatal service counted among the other senders, so it
+    // loses its kept place, or a sender keyed under a tree other than its
+    // process's, so a session's processes spread over several trees.
+    #[test]
+    fn a_sender_stands_as_a_fatal_service_or_under_its_processs_tree()
+    {
+        let mut table = crate::ProcessTable::new();
+        let fatal = crate::ProcessEntry {
+            fatal: true,
+            ..entry_with_badge(0x10)
+        };
+        assert_eq!(table.insert(fatal), Ok(()));
+        let mut member = entry_with_badge(0x20);
+        member.tree.id = 7;
+        assert_eq!(table.insert(member), Ok(()));
+        assert_eq!(table.wait_standing(0), Standing::Fatal);
+        assert_eq!(table.wait_standing(0x10), Standing::Fatal);
+        assert_eq!(table.wait_standing(0x20), other(7));
+        assert_eq!(table.wait_standing(0x99), other(0));
+    }
+
     // Defect caught: a sender with two requests waiting at once, so one
     // client holds two workers on servers it chose.
     #[test]
     fn a_sender_has_one_request_in_flight()
     {
-        for standing in [Standing::Other, Standing::Fatal]
+        for (standing, next) in [(other(1), other(2)), (Standing::Fatal, Standing::Fatal)]
         {
             let mut waits = ClientWaits::new();
-            assert_eq!(waits.enter(7, standing), Ok(()));
-            assert_eq!(waits.enter(7, standing), Err(WaitRefusal::SenderBusy));
-            assert_eq!(waits.enter(8, standing), Ok(()));
+            assert_eq!(waits.enter(7, standing, 0), Ok(()));
+            assert_eq!(waits.enter(7, standing, 0), Err(WaitRefusal::SenderBusy));
+            assert_eq!(waits.enter(8, next, 0), Ok(()));
             waits.leave(7);
-            assert_eq!(waits.enter(7, standing), Ok(()));
+            assert_eq!(waits.enter(7, standing, 0), Ok(()));
         }
     }
 
@@ -262,17 +470,17 @@ mod tests
         let mut waits = ClientWaits::new();
         for badge in 1..=WAITS_MAX as u64
         {
-            assert_eq!(waits.enter(badge, Standing::Fatal), Ok(()));
+            assert_eq!(waits.enter(badge, Standing::Fatal, 0), Ok(()));
         }
-        assert_eq!(waits.enter(9, Standing::Fatal), Err(WaitRefusal::Full));
-        assert_eq!(waits.enter(10, Standing::Other), Err(WaitRefusal::Full));
+        assert_eq!(waits.enter(9, Standing::Fatal, 0), Err(WaitRefusal::Full));
+        assert_eq!(waits.enter(10, other(1), 0), Err(WaitRefusal::Full));
         // The sender's own request in flight is the refusal it is given.
         assert_eq!(
-            waits.enter(1, Standing::Fatal),
+            waits.enter(1, Standing::Fatal, 0),
             Err(WaitRefusal::SenderBusy)
         );
         waits.leave(2);
-        assert_eq!(waits.enter(9, Standing::Fatal), Ok(()));
+        assert_eq!(waits.enter(9, Standing::Fatal, 0), Ok(()));
     }
 
     // Defect caught: senders other than the fatal services (programs, and
@@ -286,46 +494,146 @@ mod tests
         let mut waits = ClientWaits::new();
         for badge in 1..=OTHERS_MAX as u64
         {
-            assert_eq!(waits.enter(badge, Standing::Other), Ok(()));
+            assert_eq!(waits.enter(badge, other(badge), 0), Ok(()));
         }
-        assert_eq!(waits.enter(9, Standing::Other), Err(WaitRefusal::Full));
-        assert_eq!(waits.enter(20, Standing::Fatal), Ok(()));
+        assert_eq!(waits.enter(9, other(9), 0), Err(WaitRefusal::Full));
+        assert_eq!(waits.enter(20, Standing::Fatal, 0), Ok(()));
         waits.leave(1);
         // A place another sender freed goes to another such sender, or to a
         // fatal service, but never leaves the fatal services none.
-        assert_eq!(waits.enter(9, Standing::Other), Ok(()));
-        assert_eq!(waits.enter(10, Standing::Other), Err(WaitRefusal::Full));
+        assert_eq!(waits.enter(9, other(9), 0), Ok(()));
+        assert_eq!(waits.enter(10, other(10), 0), Err(WaitRefusal::Full));
         waits.leave(20);
-        assert_eq!(waits.enter(21, Standing::Fatal), Ok(()));
+        assert_eq!(waits.enter(21, Standing::Fatal, 0), Ok(()));
     }
 
-    /// The badges the sequence test draws senders from: two more than
-    /// [`WAITS_MAX`], so the table fills and senders of both kinds are still
-    /// left out.
-    const BADGES: u64 = WAITS_MAX as u64 + 2;
-
-    /// Whether the sequence test's sender `badge` is a fatal service: the
-    /// first two, so a fatal service can be refused by another's request.
-    fn fatal_badge(badge: u64) -> bool
+    // Defect caught: one tree (a session, or a service and its children)
+    // whose senders each hold a place, so a tree's processes with stalled
+    // requests take every place of the other senders and hold every other
+    // tree off.
+    #[test]
+    fn a_tree_holds_one_place_even_with_a_place_free()
     {
-        badge <= 2
+        let mut waits = ClientWaits::new();
+        assert_eq!(waits.enter(1, other(10), 0), Ok(()));
+        assert_eq!(waits.enter(2, other(10), 0), Err(WaitRefusal::TreeBusy));
+        assert_eq!(waits.enter(3, other(20), 0), Ok(()));
+        waits.leave(1);
+        assert_eq!(waits.enter(2, other(10), 0), Ok(()));
     }
+
+    // Defect caught: a freed place that goes to whichever sender asks first,
+    // so trees that resend at once hold a tree that asked earlier off
+    // without bound; or a queued tree overtaken by one queued after it.
+    #[test]
+    fn a_freed_place_goes_to_the_oldest_queued_tree()
+    {
+        let mut waits = ClientWaits::new();
+        assert_eq!(waits.enter(1, other(10), 0), Ok(()));
+        assert_eq!(waits.enter(2, other(20), 0), Ok(()));
+        assert_eq!(waits.enter(3, other(30), 1), Err(WaitRefusal::Full));
+        assert_eq!(waits.enter(4, other(40), 2), Err(WaitRefusal::Full));
+        waits.leave(1);
+        // The place is tree 30's: tree 10, which just left it, and tree 40,
+        // queued after 30, are refused and queue behind.
+        assert_eq!(waits.enter(5, other(10), 3), Err(WaitRefusal::Full));
+        assert_eq!(waits.enter(4, other(40), 3), Err(WaitRefusal::Full));
+        assert_eq!(waits.enter(3, other(30), 4), Ok(()));
+        waits.leave(2);
+        assert_eq!(waits.enter(5, other(10), 5), Err(WaitRefusal::Full));
+        assert_eq!(waits.enter(4, other(40), 5), Ok(()));
+        waits.leave(3);
+        assert_eq!(waits.enter(5, other(10), 6), Ok(()));
+    }
+
+    // Defect caught: a place kept for a queued tree that takes a place a
+    // later arrival could have had beside it, so a queue admits fewer
+    // requests than the free places allow.
+    #[test]
+    fn an_arrival_takes_a_place_the_queued_trees_leave_over()
+    {
+        let mut waits = ClientWaits::new();
+        assert_eq!(waits.enter(1, other(10), 0), Ok(()));
+        assert_eq!(waits.enter(2, other(20), 0), Ok(()));
+        assert_eq!(waits.enter(3, other(30), 0), Err(WaitRefusal::Full));
+        waits.leave(1);
+        waits.leave(2);
+        // Two places free, one kept for tree 30: an unqueued tree takes the
+        // other, and a third tree waits.
+        assert_eq!(waits.enter(4, other(40), 1), Ok(()));
+        assert_eq!(waits.enter(5, other(50), 1), Err(WaitRefusal::Full));
+        assert_eq!(waits.enter(3, other(30), 1), Ok(()));
+    }
+
+    // Defect caught: an entry whose senders stopped asking (a deadline
+    // passed, the process ended) that keeps its place kept for good, so
+    // every later arrival is refused; or one dropped while its sender still
+    // asks within the bound.
+    #[test]
+    fn an_expired_entry_never_strands_a_kept_place()
+    {
+        let mut waits = ClientWaits::new();
+        assert_eq!(waits.enter(1, other(10), 0), Ok(()));
+        assert_eq!(waits.enter(2, other(20), 0), Ok(()));
+        assert_eq!(waits.enter(3, other(30), 0), Err(WaitRefusal::Full));
+        assert_eq!(waits.enter(4, other(40), 0), Err(WaitRefusal::Full));
+        waits.leave(1);
+        assert_eq!(
+            waits.enter(5, other(50), just_within(0)),
+            Err(WaitRefusal::Full)
+        );
+        // Trees 30 and 40 asked last at 0; tree 50 at just_within(0), so it
+        // is the only entry left once theirs expire, and the place is its.
+        let expired = just_within(0) + 1;
+        assert_eq!(waits.enter(6, other(60), expired), Err(WaitRefusal::Full));
+        assert_eq!(waits.enter(5, other(50), expired), Ok(()));
+        waits.leave(5);
+        // Every entry ahead expired: an arrival takes the place.
+        let later = just_within(expired) + 1;
+        assert_eq!(waits.enter(7, other(70), later), Ok(()));
+    }
+
+    // Defect caught: a sender descheduled past the expiry that is refused
+    // from then on, or that keeps its order over a tree that asked on
+    // meanwhile.
+    #[test]
+    fn a_sender_past_the_expiry_loses_its_order_and_not_its_admission()
+    {
+        let mut waits = ClientWaits::new();
+        assert_eq!(waits.enter(1, other(10), 0), Ok(()));
+        assert_eq!(waits.enter(2, other(20), 0), Ok(()));
+        assert_eq!(waits.enter(3, other(30), 0), Err(WaitRefusal::Full));
+        let half = WAITER_EXPIRY_NS / 2;
+        assert_eq!(waits.enter(4, other(40), half), Err(WaitRefusal::Full));
+        waits.leave(1);
+        // Tree 30's entry expired; tree 40's did not: 30 asks again and
+        // queues behind 40, which takes the place.
+        let late = just_within(0) + 1;
+        assert_eq!(waits.enter(3, other(30), late), Err(WaitRefusal::Full));
+        assert_eq!(waits.enter(4, other(40), late), Ok(()));
+        waits.leave(2);
+        assert_eq!(waits.enter(3, other(30), late), Ok(()));
+    }
+
+    /// The sequence test's senders: badge 1 a fatal service, badges 2 and 3
+    /// one tree, and badges 4 and 5 a tree each, so a tree holds a place
+    /// beside a sender of its own, two trees fill the places, and a third
+    /// queues.
+    const BADGES: u64 = 5;
 
     /// The standing of the sequence test's sender `badge`.
     fn standing(badge: u64) -> Standing
     {
-        if fatal_badge(badge)
+        match badge
         {
-            Standing::Fatal
-        }
-        else
-        {
-            Standing::Other
+            1 => Standing::Fatal,
+            2 | 3 => other(10),
+            _ => other(badge * 10),
         }
     }
 
-    /// The sequence test's length: enough to fill the table, be refused past
-    /// it, free a slot and be admitted again.
+    /// The sequence test's length: enough to fill the places, queue a tree,
+    /// free a place, refuse its last holder's tree, and admit the queued one.
     const STEPS: u32 = 6;
 
     /// One step of a sequence: an enter (`true`) or a leave of a badge.
@@ -334,22 +642,111 @@ mod tests
         (code % 2 == 0, code / 2 % BADGES + 1)
     }
 
-    // Defect caught: a table whose count drifts from the requests in flight
-    // (a refusal that counts, a leave that frees another sender's slot or
-    // none, a slot never freed), so that the bound admits two requests of one
-    // sender, a fourth in all or a third from the other senders, refuses a
-    // sender once the requests that caused the refusal have ended, or refuses
-    // a fatal service while no other fatal service's request is in flight.
+    /// The rule, as the sequence test states it: the senders in flight and
+    /// the queued trees, each with the trees queued before it when it was
+    /// queued and those of them admitted since while it had no place kept.
+    #[derive(Default)]
+    struct Model
+    {
+        in_flight: Vec<(u64, Standing)>,
+        queue: Vec<(u64, Vec<u64>, Vec<u64>)>,
+    }
+
+    impl Model
+    {
+        /// The places free to a sender other than the fatal services.
+        fn free(&self) -> usize
+        {
+            let others = self
+                .in_flight
+                .iter()
+                .filter(|(_, s)| *s != Standing::Fatal)
+                .count();
+            (OTHERS_MAX - others.min(OTHERS_MAX)).min(WAITS_MAX - self.in_flight.len())
+        }
+
+        fn position(&self, tree: u64) -> Option<usize>
+        {
+            self.queue.iter().position(|(t, _, _)| *t == tree)
+        }
+
+        fn enter(&mut self, badge: u64) -> Result<(), WaitRefusal>
+        {
+            let standing = standing(badge);
+            if self.in_flight.iter().any(|(b, _)| *b == badge)
+            {
+                return Err(WaitRefusal::SenderBusy);
+            }
+            let Standing::Other { tree } = standing
+            else
+            {
+                if self.in_flight.len() >= WAITS_MAX
+                {
+                    return Err(WaitRefusal::Full);
+                }
+                self.in_flight.push((badge, standing));
+                return Ok(());
+            };
+            if self.in_flight.iter().any(|(_, s)| *s == standing)
+            {
+                return Err(WaitRefusal::TreeBusy);
+            }
+            let queued = self.position(tree);
+            if queued.unwrap_or(self.queue.len()) >= self.free()
+            {
+                if queued.is_none()
+                {
+                    let ahead = self.queue.iter().map(|(t, _, _)| *t).collect();
+                    self.queue.push((tree, ahead, Vec::new()));
+                }
+                return Err(WaitRefusal::Full);
+            }
+            if let Some(idx) = queued
+            {
+                self.queue.remove(idx);
+            }
+            self.in_flight.push((badge, standing));
+            self.check_bound(tree);
+            Ok(())
+        }
+
+        /// The bound, after the tree `admitted` took a place: each queued
+        /// tree left without a place kept for it was passed only by a tree
+        /// queued before it, and by each such tree once.
+        fn check_bound(&mut self, admitted: u64)
+        {
+            let free = self.free();
+            for (pos, (tree, ahead, passed)) in self.queue.iter_mut().enumerate()
+            {
+                if pos < free
+                {
+                    continue;
+                }
+                assert!(
+                    ahead.contains(&admitted) && !passed.contains(&admitted),
+                    "tree {admitted} passed queued tree {tree} again or out of order"
+                );
+                passed.push(admitted);
+            }
+        }
+    }
+
+    // Defect caught: a table whose count or queue drifts from the rule (a
+    // refusal that counts, a leave that frees another sender's slot or none,
+    // a tree with two places, a queued tree overtaken or a kept place given
+    // away), so that the bound admits two requests of one sender or one tree,
+    // a fourth in all or a third from the other senders, refuses a sender
+    // once the requests that caused the refusal have ended, refuses a fatal
+    // service while no other fatal service's request is in flight, or lets a
+    // tree pass a queued tree more than once while it waits.
     #[test]
-    fn the_table_admits_exactly_what_the_bound_admits_after_any_sequence()
+    fn the_table_admits_exactly_what_the_rule_admits_after_any_sequence()
     {
         let ops = 2 * BADGES;
         for sequence in 0..ops.pow(STEPS)
         {
             let mut waits = ClientWaits::new();
-            // The model: the senders with a request in flight.
-            let mut model: Vec<u64> = Vec::new();
-            let others = |model: &Vec<u64>| model.iter().filter(|&&b| !fatal_badge(b)).count();
+            let mut model = Model::default();
             let mut code = sequence;
             for _ in 0..STEPS
             {
@@ -357,28 +754,19 @@ mod tests
                 code /= ops;
                 if enter
                 {
-                    let fatal = fatal_badge(badge);
-                    let expected = if model.contains(&badge)
-                    {
-                        Err(WaitRefusal::SenderBusy)
-                    }
-                    else if model.len() >= WAITS_MAX || (!fatal && others(&model) >= OTHERS_MAX)
-                    {
-                        Err(WaitRefusal::Full)
-                    }
-                    else
-                    {
-                        model.push(badge);
-                        Ok(())
-                    };
-                    let got = waits.enter(badge, standing(badge));
+                    let fatal_held = model
+                        .in_flight
+                        .iter()
+                        .any(|&(b, s)| b != badge && s == Standing::Fatal);
+                    let expected = model.enter(badge);
+                    let got = waits.enter(badge, standing(badge), 0);
                     assert_eq!(got, expected, "sequence {sequence}");
-                    if fatal && got == Err(WaitRefusal::Full)
+                    if standing(badge) == Standing::Fatal && got == Err(WaitRefusal::Full)
                     {
                         // The total is reached only with another fatal
                         // service's request in flight.
                         assert!(
-                            model.iter().any(|&b| b != badge && fatal_badge(b)),
+                            fatal_held,
                             "sequence {sequence}: a fatal service held off by the others alone"
                         );
                     }
@@ -386,13 +774,16 @@ mod tests
                 else
                 {
                     waits.leave(badge);
-                    model.retain(|&b| b != badge);
+                    model.in_flight.retain(|&(b, _)| b != badge);
                 }
                 let mut held: Vec<u64> = waits.senders.iter().flatten().map(|s| s.badge).collect();
                 held.sort_unstable();
-                let mut want = model.clone();
+                let mut want: Vec<u64> = model.in_flight.iter().map(|&(b, _)| b).collect();
                 want.sort_unstable();
                 assert_eq!(held, want, "sequence {sequence}");
+                let queue: Vec<u64> = waits.queue.iter().map(|q| q.tree).collect();
+                let want: Vec<u64> = model.queue.iter().map(|(t, _, _)| *t).collect();
+                assert_eq!(queue, want, "sequence {sequence}");
             }
         }
     }

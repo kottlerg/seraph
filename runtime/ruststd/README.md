@@ -593,8 +593,9 @@ procmgr serves one request of a process at a time among those that wait on a ser
 chose: its verified reads, its spawns (`CREATE_FROM_FILE`) and the checkpoints it takes
 (`CHECKPOINT`, counted under the process the handle names), so one process's concurrent reads and
 spawns are served one after another. procmgr refuses such a request `BUSY` while another of the
-process's is in flight, or while as many as procmgr serves at once are (one fewer for a process that
-is not a fatal service: the last place is kept for the fatal services), and hands back its
+process's, or of its process tree's, is in flight, or while as many as procmgr serves at once are
+(one fewer for a process that is not a fatal service: the last place is kept for the fatal
+services, and the free places go to the trees refused earlier, oldest first), and hands back its
 capabilities with the refusal. `read_verified`, `spawn` and `checkpoint::take` send the request
 again with them after a pause, `ipc::procmgr_busy`'s, until procmgr answers otherwise or the call
 deadline passes (`TimedOut`, § Call deadline) ([procmgr's IPC
@@ -949,7 +950,8 @@ and a process that hands procmgr a cap
 which a newly spawned thread serves (a file or node for `CREATE_FROM_FILE`, say) before that
 thread's registration has been served, so procmgr's call on the cap waits on a thread that waits
 for a free worker. The second holds only until procmgr's bound on each call on a caller-supplied
-file cap passes (`FILE_CAP_CALL_TIMEOUT_MS`, 10 s), which fails the create.
+file cap passes (`FILE_CAP_CALL_TIMEOUT_MS`, 10 s), which fails the create, or the read's deadline
+(`FILE_REQUEST_DEADLINE_MS`, 30 s) does.
 
 ## Runtime threads
 

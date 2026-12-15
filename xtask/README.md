@@ -2175,7 +2175,7 @@ With `--shard K/N`, the command asks Kani for the crate's harnesses (`cargo kani
 gives the K-th of N parts (`--exact` and one `--harness` a path): heaviest first, by path among
 equal weights, each to the part whose weights sum least so far, the lowest-numbered among equals.
 A harness weighs the seconds `WEIGHTS` in the command's source gives it, or `DEFAULT_WEIGHT_SECS`
-(12) when it names none, so the N shards of a crate take each harness exactly once, and a harness
+(11) when it names none, so the N shards of a crate take each harness exactly once, and a harness
 added to the crate joins a shard with no change elsewhere. With
 `--plan`, it verifies nothing and prints the jobs of the crates the run would verify: one for each
 crate, or one for each shard of a crate `SHARDS` in the command's source splits, never more shards

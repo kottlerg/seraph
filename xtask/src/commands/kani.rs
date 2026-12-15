@@ -91,13 +91,13 @@ const SLOWEST: usize = 10;
 /// names no crate holding a harness. A split crate's harnesses are dealt to
 /// its shards by their [`WEIGHTS`].
 const SHARDS: &[(&str, usize)] = &[
-    ("app-manifest", 3),
-    ("boot-firmware", 5),
+    ("app-manifest", 4),
+    ("boot-firmware", 2),
     ("devmgr-firmware", 5),
     ("elf", 2),
-    ("fatfs-parse", 4),
+    ("fatfs-parse", 3),
     ("ipc", 12),
-    ("objsig", 3),
+    ("objsig", 5),
 ];
 
 /// The verification time, in whole seconds on CI's runner, of each harness
@@ -108,9 +108,188 @@ const SHARDS: &[(&str, usize)] = &[
 /// newest run that verified the crate's every shard; a run flags a harness
 /// whose time has moved from its weight, or that has reached the threshold
 /// with no entry ([`weight_flags`]). A host test fails on an entry that names
-/// no harness of the tree. The ipc times are those of `build-test` run
-/// 49513072415.
+/// no harness of the tree. The times of app-manifest, devmgr-firmware,
+/// fatfs-parse and ipc are those of `build-test` run 49513072415, of objsig
+/// run 49272043072, and of boot-firmware and elf run 49258337369.
 const WEIGHTS: &[(&str, &str, u32)] = &[
+    (
+        "app-manifest",
+        "property::proofs::a_list_field_step_is_read_exactly",
+        127,
+    ),
+    (
+        "app-manifest",
+        "property::proofs::a_single_field_step_is_read_exactly",
+        188,
+    ),
+    (
+        "app-manifest",
+        "property::proofs::any_key_is_read_exactly",
+        200,
+    ),
+    (
+        "app-manifest",
+        "property::proofs::every_grant_ask_is_read_exactly",
+        66,
+    ),
+    (
+        "app-manifest",
+        "property::proofs::every_short_ask_is_read_exactly",
+        121,
+    ),
+    (
+        "app-manifest",
+        "property::proofs::every_short_name_or_path_is_read_exactly",
+        141,
+    ),
+    (
+        "app-manifest",
+        "property::proofs::every_short_word_is_read_exactly",
+        127,
+    ),
+    (
+        "app-manifest",
+        "property::proofs::the_command_and_runtime_asks_are_read_exactly",
+        67,
+    ),
+    (
+        "app-manifest",
+        "property::proofs::the_designated_and_namespace_asks_are_read_exactly",
+        124,
+    ),
+    (
+        "app-manifest",
+        "property::proofs::the_first_token_is_read_exactly",
+        96,
+    ),
+    (
+        "app-manifest",
+        "property::proofs::the_read_only_namespace_ask_is_read_exactly",
+        122,
+    ),
+    (
+        "boot-firmware",
+        "dtb::proofs::every_compatible_walk_step_nests_its_nodes",
+        209,
+    ),
+    (
+        "boot-firmware",
+        "dtb::proofs::every_compatible_walk_step_records_its_reg",
+        117,
+    ),
+    (
+        "boot-firmware",
+        "dtb::proofs::every_memory_walk_step_nests_its_nodes",
+        81,
+    ),
+    (
+        "boot-firmware",
+        "numa::proofs::every_domain_add_keeps_the_set_ascending",
+        161,
+    ),
+    (
+        "devmgr-firmware",
+        "aml::proofs::every_descriptor_step_goes_on_or_stops",
+        118,
+    ),
+    (
+        "devmgr-firmware",
+        "aml::proofs::every_extended_named_object_reads_as_its_skip",
+        89,
+    ),
+    (
+        "devmgr-firmware",
+        "aml::proofs::every_external_and_alias_reads_as_its_skip",
+        104,
+    ),
+    (
+        "devmgr-firmware",
+        "aml::proofs::every_irq_descriptor_reports_as_its_resources",
+        198,
+    ),
+    (
+        "devmgr-firmware",
+        "aml::proofs::every_irq_descriptor_with_flags_reports_as_its_resources",
+        352,
+    ),
+    (
+        "devmgr-firmware",
+        "aml::proofs::every_large_descriptor_reports_as_its_resources",
+        66,
+    ),
+    (
+        "devmgr-firmware",
+        "dtb::proofs::every_walk_step_takes_its_cells",
+        232,
+    ),
+    (
+        "devmgr-firmware",
+        "root_routes::proofs::every_prt_entry_reads_as_its_fields",
+        231,
+    ),
+    ("elf", "proofs::every_load_segment_fits_or_is_refused", 91),
+    (
+        "elf",
+        "proofs::every_load_segment_has_its_headers_fields",
+        85,
+    ),
+    ("elf", "proofs::every_load_segment_is_its_header", 100),
+    (
+        "elf",
+        "proofs::the_note_is_located_as_the_walk_finds_it",
+        105,
+    ),
+    (
+        "elf",
+        "proofs::the_relocation_table_is_located_as_its_tags_say",
+        62,
+    ),
+    (
+        "elf",
+        "proofs::the_streamed_note_is_located_as_the_walk_finds_it",
+        98,
+    ),
+    (
+        "fatfs-parse",
+        "proofs::each_long_name_slot_steps_a_removal_scan_name",
+        86,
+    ),
+    (
+        "fatfs-parse",
+        "proofs::each_long_name_slot_steps_a_removal_scan_places",
+        61,
+    ),
+    (
+        "fatfs-parse",
+        "proofs::each_long_name_slot_steps_its_run",
+        77,
+    ),
+    (
+        "fatfs-parse",
+        "proofs::each_other_slot_steps_a_removal_scan_match",
+        205,
+    ),
+    (
+        "fatfs-parse",
+        "proofs::each_other_slot_steps_a_removal_scan_places",
+        173,
+    ),
+    (
+        "fatfs-parse",
+        "proofs::every_composed_numeric_tail_reads_back",
+        99,
+    ),
+    (
+        "fatfs-parse",
+        "proofs::every_directory_slot_holds_the_entry_contract",
+        168,
+    ),
+    (
+        "fatfs-parse",
+        "proofs::every_short_long_name_is_matched",
+        84,
+    ),
+    ("fatfs-parse", "proofs::every_short_name_is_encoded", 77),
     ("ipc", "bootstrap::proofs::every_round_is_read_exactly", 81),
     (
         "ipc",
@@ -223,11 +402,76 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         "svcmgr_labels::proofs::every_stop_source_round_trips",
         328,
     ),
+    (
+        "objsig",
+        "enrol::proofs::every_key_id_is_found_revoked_exactly_when_listed",
+        246,
+    ),
+    (
+        "objsig",
+        "enrol::proofs::every_request_of_version_2_lays_out_as_its_header_says",
+        139,
+    ),
+    (
+        "objsig",
+        "enrol::proofs::every_store_of_version_1_lays_out_as_its_header_says",
+        93,
+    ),
+    (
+        "objsig",
+        "enrol::proofs::every_store_of_version_2_lays_out_as_its_header_says",
+        84,
+    ),
+    (
+        "objsig",
+        "prefix::proofs::every_prefix_is_judged_by_its_form",
+        61,
+    ),
+    (
+        "objsig",
+        "store::proofs::every_anchors_fields_are_checked_as_read",
+        92,
+    ),
+    (
+        "objsig",
+        "trailer::proofs::a_block_of_certificates_cuts_into_its_record_fields",
+        87,
+    ),
+    (
+        "objsig",
+        "trailer::proofs::a_certificate_of_another_length_is_refused",
+        94,
+    ),
+    (
+        "objsig",
+        "trailer::proofs::a_record_with_a_version_2_length_certificate_decodes_its_fields",
+        118,
+    ),
+    (
+        "objsig",
+        "trailer::proofs::a_record_with_a_version_3_length_certificate_decodes_its_fields",
+        139,
+    ),
+    (
+        "objsig",
+        "trailer::proofs::a_record_with_two_certificates_decodes_its_fields",
+        108,
+    ),
+    (
+        "objsig",
+        "trailer::proofs::a_record_without_a_certificate_decodes_its_fields",
+        97,
+    ),
+    (
+        "objsig",
+        "trailer::proofs::every_block_cuts_into_its_record_fields",
+        139,
+    ),
 ];
 
-/// The weight of a harness [`WEIGHTS`] does not name: about the mean time of
-/// the harnesses under the threshold in the crates the table weighs.
-const DEFAULT_WEIGHT_SECS: u32 = 12;
+/// The weight of a harness [`WEIGHTS`] does not name: about the mean time, in
+/// the same runs, of the harnesses of the split crates under the threshold.
+const DEFAULT_WEIGHT_SECS: u32 = 11;
 
 /// The verification time, in seconds, from which a harness of a split crate
 /// has its own entry in [`WEIGHTS`].
@@ -4267,7 +4511,7 @@ CBMC timed out. You may want to rerun your proof with a larger timeout or       
         );
         assert_eq!(
             line,
-            "     75.0s  split: a::proofs::other (no weight, takes 12s)\n"
+            "     75.0s  split: a::proofs::other (no weight, takes 11s)\n"
         );
         assert_eq!(weight_in(&weights, "split", "a::proofs::slow"), 200);
         assert_eq!(

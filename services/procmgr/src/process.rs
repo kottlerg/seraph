@@ -723,6 +723,10 @@ pub struct ChildSched
     /// child root a session tree its holder may configure
     /// (`process_table::ProcessEntry::session_root`).
     pub on: process_table::CreateOn,
+    /// Whether the label set `procmgr_labels::CREATE_PRIVATE_IMAGE`, which on
+    /// a session creator marks the tree the child roots
+    /// (`process_table::jobs::TreeAttrs::private_image`).
+    pub private_image: bool,
 }
 
 /// What memmgr's `REGISTER_PROCESS` reply gave procmgr for a child
@@ -2535,7 +2539,7 @@ fn finalize_creation(
         observers: process_table::observers::Observers::default(),
         events: process_table::events::Events::default(),
         end_note: None,
-        tree: process_table::jobs::TreePlace::default(),
+        tree: process_table::jobs::TreePlace::asked(sched.private_image),
     });
     if let Err(e) = inserted
     {

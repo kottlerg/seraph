@@ -27,7 +27,7 @@ pub mod slots;
 pub mod tables;
 
 pub use slots::{Slots, Storage};
-pub use tables::{Interface, Limits, Refused, Round, Session, Tables};
+pub use tables::{Interface, Limits, Refused, Restarts, Round, Session, Tables};
 
 /// The bit every session key carries. procmgr draws a job's listing key
 /// below bit 47 (`procmgr_labels::LIST_JOBS`), so no job key carries it.

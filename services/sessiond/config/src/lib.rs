@@ -6,7 +6,9 @@
 //! The decoders of sessiond's image inputs: the image profiles
 //! ([`profile`]) and image policy ([`policy`])
 //! (docs/session-supervision.md § Profiles), and image grants ([`grants`])
-//! (docs/application-model.md § Grants). Each is signed with the image
+//! (docs/application-model.md § Grants); the rules that span the set of
+//! profiles ([`set`]); and what a profile asks of a session's start, its
+//! budget nodes and its leader's create ([`launch`]). Each is signed with the image
 //! in the configuration role and read by sessiond through procmgr's verified
 //! read; this crate decodes the body, under the parser rule
 //! (docs/testing.md § Fuzzing).
@@ -27,11 +29,30 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod grants;
+pub mod launch;
 pub mod policy;
 pub mod profile;
 #[cfg(any(test, kani, fuzzing))]
 pub mod property;
+pub mod set;
 pub mod value;
+
+/// The directory of the image profiles, under its signed index: one file
+/// per profile, its name the profile's then [`PROFILE_SUFFIX`].
+pub const PROFILES_DIR: &str = "/system/config/profiles";
+
+/// The suffix of an image profile's file name, after the profile's name.
+pub const PROFILE_SUFFIX: &str = ".profile";
+
+/// Image policy's install path: one file, read alone, with no index.
+pub const POLICY_PATH: &str = "/system/config/sessiond/policy.conf";
+
+/// The directory of the image grants, under its signed index: one file per
+/// profile, its name the profile's then [`GRANTS_SUFFIX`].
+pub const GRANTS_DIR: &str = "/system/config/grants";
+
+/// The suffix of an image grants file's name, after its profile's name.
+pub const GRANTS_SUFFIX: &str = ".grants";
 
 /// The longest file, in bytes: one verified read
 /// (`procmgr_labels::READ_VERIFIED_MAX`), through which sessiond reads each

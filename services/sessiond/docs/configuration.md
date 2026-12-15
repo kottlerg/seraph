@@ -11,10 +11,10 @@ does to a session is sessiond's ([services/sessiond/README.md](../README.md)).
 
 Each file is signed with the image in the configuration role, and sessiond reads each whole
 through procmgr's verified read, which hands it the body once the signature and the role check;
-the crate decodes the body. Validation at load is the decoders' refusals below and
-`policy::check_profile`, the rule that spans a profile and image policy. sessiond's reading of
-the files, and the rules that span the set of profiles (a `requires` cycle, a required profile
-that does not exist), are design intent (#2135).
+the crate decodes the body. Validation at load is the decoders' refusals below,
+`policy::check_profile`, the rule that spans a profile and image policy, and the rules that span
+the set of profiles (§ The set of profiles), with sessiond's own refusal of a profile whose leader
+is an app ([services/sessiond/README.md](../README.md) § Profiles).
 
 ---
 
@@ -60,6 +60,7 @@ of a list entry that carries a prefix stays apart from a name.
 | `restart_backoff` | time of at least 1 ms | none | the wait before each restart |
 | `hangup_grace` | time | `0ms` | how long a hung-up or terminated session has before it is ended |
 | `private_image` | `yes` or `no` | `no` | whether the session's processes run from a private image of their programs |
+| `debug_opt_out` | `yes` or `no` | `yes` | whether the session's processes may declare themselves undebuggable or core-less (`DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`) |
 
 A profile restarts when it states both `restart_limit` and `restart_backoff`, and not when it
 states neither. Beside the refusals of the format, a profile is refused:
@@ -78,6 +79,24 @@ states neither. Beside the refusals of the format, a profile is refused:
   would leave the session's jobs no memory.
 
 The rules that span keys are judged once every line is read, in the order above.
+
+### The set of profiles
+
+The rules that span the profiles sessiond took, `set::check`, judge each profile against the
+others once every file is decoded and judged against image policy. A profile is refused:
+
+- when a profile its `requires` names is not one of the set that starts at boot: none of that
+  name was taken, it was refused, or it starts on an open, which nothing starts before the
+  profile that requires it;
+- when it starts at boot and its requirements lead back to it, or to a cycle of others, so no
+  order starts it after every profile it requires.
+
+A refusal can refuse the profiles that require the refused one in turn, so the rules are applied
+until none refuses more. The boot profiles taken start in the order `set::check` writes: each
+once every profile it requires has, the first such by file order each time. A start, at boot or a
+restart, that finds a profile it requires with no started session, as that profile's own restart
+leaves it during its backoff, waits until that profile's session has started, and spends no
+restart of its own on the wait.
 
 ### Image policy
 
@@ -130,8 +149,8 @@ once, in one order. Beside the refusals of the format, image grants are refused:
 - for asks out of order, or repeated, at that line;
 - for a line whose identifier and entry are not above the line's before it, at that line.
 
-The decoder judges the file alone. That the profile exists, and sessiond's granting of the asks to
-the identity a line names, are design intent (#2135, #2155).
+The decoder judges the file alone; sessiond refuses, and logs, a grants file whose profile it did
+not take. sessiond's granting of the asks to the identity a line names is design intent (#2155).
 
 ---
 

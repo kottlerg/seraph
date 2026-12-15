@@ -1121,7 +1121,9 @@ version = "0.1.6"
 dependencies = [
  "death-set",
  "ipc",
+ "objsig",
  "process-abi",
+ "sessiond-config",
  "sessiond-table",
  "syscall",
  "syscall-abi",
@@ -1604,6 +1606,7 @@ dependencies = [
  "procmgr-process-table",
  "restart-budget",
  "seraph-path-account-plugin",
+ "sessiond-config",
  "storage-statement",
  "svcmgr-defs",
  "svctest-fixtures",

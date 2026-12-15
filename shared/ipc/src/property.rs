@@ -20,7 +20,8 @@
 //! [`HistoryEntries`], [`Subscribed::decode`], [`decode_list_reply`],
 //! [`FlushAnswer::decode`]); a core writer or a restorer reads procmgr's
 //! snapshot object ([`Header::decode`] and the entries after it); svcmgr reads
-//! a client's name ([`unpack_name`]) and a stop holder svcmgr's stop-source
+//! a client's name ([`unpack_name`]), sessiond an open's profile name
+//! ([`sessiond_labels::unpack_open`]), and a stop holder svcmgr's stop-source
 //! list ([`unpack_stop_source`]) and a stop source's candidates
 //! ([`unpack_candidate`]); procmgr reads memmgr's capture descriptors
 //! ([`Descriptor::decode`]) and a create or `READ_VERIFIED` request's name
@@ -270,6 +271,12 @@ fn messages_hold(words: &[u64], shape: u64)
         name_holds(data, len);
         name_round_trip_holds(data, len);
     }
+
+    // sessiond's open of a profile.
+    open_holds(
+        data.get(..sessiond_labels::OPEN_WORDS_MAX.saturating_add(1))
+            .unwrap_or(data),
+    );
     for index in 0..=LIST_STOP_SOURCES_PAGE
     {
         stop_source_holds(data, index);
@@ -1650,6 +1657,45 @@ pub(crate) fn name_holds(words: &[u64], len: usize)
             let expected = if i < len { byte(word, j) } else { 0 };
             assert_eq!(b, expected, "a name's bytes were misread");
         }
+    }
+}
+
+/// [`sessiond_labels::unpack_open`] reads an `OPEN_SESSION`'s data words
+/// `words` as the label states them: the nonce in word 0 and a name of word
+/// 1's length, 1 to [`NAME_MAX`] bytes, in exactly the words after it, every
+/// byte past the length zero; it refuses every other. A request it reads
+/// packs back by [`sessiond_labels::pack_open`] to the same words.
+pub(crate) fn open_holds(words: &[u64])
+{
+    let len = words
+        .get(1)
+        .and_then(|&len| usize::try_from(len).ok())
+        .filter(|len| (1..=NAME_MAX).contains(len));
+    let name = words.get(2..).unwrap_or_default();
+    let well_formed = len.is_some_and(|len| {
+        name.len() == len.div_ceil(WORD)
+            && name.iter().enumerate().all(|(w, &word)| {
+                (0..WORD)
+                    .all(|j| w.saturating_mul(WORD).saturating_add(j) < len || byte(word, j) == 0)
+            })
+    });
+    let Some((nonce, bytes, got_len)) = sessiond_labels::unpack_open(words)
+    else
+    {
+        assert!(!well_formed, "a well-formed open was refused");
+        return;
+    };
+    assert!(well_formed, "an ill-formed open was taken");
+    assert_eq!(Some(got_len), len, "an open's name read at another length");
+    // A refused pack is no words, which no read open is.
+    let (packed, count) =
+        sessiond_labels::pack_open(nonce, bytes.get(..got_len).unwrap_or_default())
+            .unwrap_or_default();
+    assert_eq!(count, words.len(), "an open packed to another word count");
+    // Word by word, so the proof's unwind bound covers the comparison.
+    for (got, want) in packed.iter().zip(words)
+    {
+        assert_eq!(got, want, "an open does not round-trip");
     }
 }
 
@@ -3982,15 +4028,21 @@ pub(crate) fn install_round_read_holds(req: &IpcMessage)
 }
 
 /// [`TreeRound::decode`] takes a request exactly when it carries one data
-/// word, `TREE_JOB_ROOT` or `TREE_COMMIT`, and one cap, the handle naming
+/// word, `TREE_JOB_ROOT`, `TREE_COMMIT` or `TREE_NO_OPT_OUT`, and one cap, the handle naming
 /// the process; what it reads, built again by `tree_round` over that cap,
 /// carries the request's word and cap, and is read back the same.
 ///
 /// [`TreeRound::decode`]: crate::procmgr_labels::TreeRound::decode
 pub(crate) fn tree_round_holds(req: &IpcMessage)
 {
-    use crate::procmgr_labels::{TREE_COMMIT, TREE_JOB_ROOT, TreeRound, tree_round};
-    let expected = req.caps().len() == 1 && matches!(req.words(), &[TREE_JOB_ROOT | TREE_COMMIT]);
+    use crate::procmgr_labels::{
+        TREE_COMMIT, TREE_JOB_ROOT, TREE_NO_OPT_OUT, TreeRound, tree_round,
+    };
+    let expected = req.caps().len() == 1
+        && matches!(
+            req.words(),
+            &[TREE_JOB_ROOT | TREE_COMMIT | TREE_NO_OPT_OUT]
+        );
     let decoded = TreeRound::decode(req);
     assert_eq!(
         decoded.is_some(),
@@ -5669,7 +5721,7 @@ mod tests
                 "no seed reaches {op:?}"
             );
         }
-        for round in [TreeRound::JobRoot, TreeRound::Commit]
+        for round in [TreeRound::JobRoot, TreeRound::Commit, TreeRound::NoOptOut]
         {
             assert!(seeds.iter().any(|m| TreeRound::decode(m) == Some(round)));
         }

@@ -10,18 +10,53 @@
 //! and the reserve are decided once (`sessiond_table::Tables::open`); the
 //! slot's entry is busy and pinned for the opener, which fills it once the
 //! leader is made, or destroys the leader itself when the session was retired
-//! meanwhile (its interface ended, or `END_SESSIONS`).
+//! meanwhile (its interface ended, or `END_SESSIONS`). A session sessiond
+//! starts at boot, or restarts, takes its slot the same way, with no
+//! interface (`sessiond_table::Tables::open_boot`).
+
+use std::time::Duration;
 
 use ipc::badge::Rights;
 use ipc::gate::Admitted;
+use ipc::procmgr_labels::{OBSERVE_CAUSE_EXITED, OBSERVE_EVENT_END, ObserverEvent};
 use ipc::procmgr_process_state::EXITED;
 use ipc::{IpcMessage, procmgr_labels, sessiond_labels as sl};
-use sessiond_table::{Interface, Refused, Storage};
+use sessiond_config::launch::{Budget, LeaderCreate};
+use sessiond_config::profile::Start;
+use sessiond_table::{Interface, Refused, Storage, Tables};
 use syscall::DeathEvent;
 use syscall_abi::SyscallError;
 
-use crate::calls::{self, cap_is};
+use crate::calls::{self, OptOut, cap_is};
 use crate::{GROW_TRIES, Sessiond, WAKE_INTERFACE};
+
+/// The longest the restart of a session waits for the pressure level to
+/// change before it reads the level again.
+const PRESSURE_WAIT: Duration = Duration::from_secs(1);
+
+/// What an open asked that no slot was taken for.
+enum Unopened
+{
+    /// The reply's label refuses it.
+    Label(u64),
+    /// Image policy binds the profile to no interface of this one's id, or
+    /// it starts at boot (`PROFILE_REFUSED`), logged.
+    Profile,
+    /// A profile it requires has no started session (`NOT_READY`).
+    NotReady,
+}
+
+/// The budget nodes of a session, made under sessiond's own node.
+#[derive(Clone, Copy)]
+struct Nodes
+{
+    /// The session's node.
+    session: u64,
+    /// The services node, under it.
+    services: u64,
+    /// The jobs node, under it, to which the leader is charged.
+    jobs: u64,
+}
 
 /// How a request's work on a session ended ([`Sessiond::settle`]).
 #[derive(Clone, Copy)]
@@ -44,6 +79,7 @@ impl Sessiond
     pub(crate) fn register(&self, nonce: u64, rights: Rights, caps: &mut [u64]) -> IpcMessage
     {
         let console = rights.contains(sl::CONSOLE_AUTHORITY);
+        let id = sl::interface_id(rights);
         let queue = caps.first().copied().unwrap_or(0);
         if nonce == 0
             || !cap_is(
@@ -71,6 +107,7 @@ impl Sessiond
                 nonce,
                 end_queue: queue,
                 console,
+                id,
                 sessions: 0,
             })
         };
@@ -94,8 +131,9 @@ impl Sessiond
             return IpcMessage::new(sl::INVALID_ARGUMENT);
         }
         std::os::seraph::log!(
-            "interface {slot} registered{}",
-            if console { " (console)" } else { "" }
+            "interface {slot} registered as {}{}",
+            id.unwrap_or("no interface id"),
+            if console { ", console" } else { "" }
         );
         IpcMessage::new(sl::SUCCESS)
     }
@@ -179,11 +217,18 @@ impl Sessiond
 
     // ── Sessions ─────────────────────────────────────────────────────────
 
-    /// `OPEN_SESSION`: `caps[0]` the relay, moved to procmgr with the
-    /// leader's create, or deleted.
+    /// `OPEN_SESSION`: `words` the nonce and the profile's name block,
+    /// `caps[0]` the relay, moved to procmgr with the leader's create, or
+    /// deleted.
     #[inline(never)]
-    pub(crate) fn open(&self, nonce: u64, caps: &mut [u64]) -> IpcMessage
+    pub(crate) fn open(&self, words: &[u64], caps: &mut [u64]) -> IpcMessage
     {
+        let Some((nonce, name, len)) = sl::unpack_open(words)
+        else
+        {
+            return IpcMessage::new(sl::INVALID_ARGUMENT);
+        };
+        let name = name.get(..len).unwrap_or_default();
         let relay = caps.first().copied().unwrap_or(0);
         if !cap_is(
             relay,
@@ -199,10 +244,19 @@ impl Sessiond
         {
             return IpcMessage::new(sl::MEMORY_CRITICAL);
         }
-        let (key, slot) = match self.take_slot(nonce)
+        let (key, slot, profile) = match self.take_slot(nonce, name)
         {
             Ok(taken) => taken,
-            Err(label) => return IpcMessage::new(label),
+            Err(Unopened::Label(label)) => return IpcMessage::new(label),
+            Err(Unopened::Profile) =>
+            {
+                std::os::seraph::log!(
+                    warn: "an open of profile {:?} refused: image policy does not bind it to the interface",
+                    String::from_utf8_lossy(name)
+                );
+                return IpcMessage::new(sl::PROFILE_REFUSED);
+            }
+            Err(Unopened::NotReady) => return IpcMessage::new(sl::NOT_READY),
         };
         if let Some(cap) = caps.first_mut()
         {
@@ -218,7 +272,7 @@ impl Sessiond
         {
             process_abi::CREATOR_ROUNDS_NAMED
         };
-        match self.create_leader(key, slot, relay, rounds)
+        match self.create_leader(key, slot, profile, relay, rounds)
         {
             Ok(()) =>
             {
@@ -234,67 +288,300 @@ impl Sessiond
         }
     }
 
-    /// Take a session slot for the interface registered under `nonce`,
-    /// growing the session table when it has no slot free to that interface:
-    /// the key and the slot, pinned for the caller, or the label of the reply
-    /// refusing the open.
-    fn take_slot(&self, nonce: u64) -> Result<(u64, usize), u64>
+    /// The profile named `name` that an interface of the id `id` may open:
+    /// one image policy binds to that id that starts on an open.
+    fn openable(&self, id: Option<&str>, name: &[u8]) -> Option<usize>
     {
+        let id = id?;
+        let profile = self.loaded.find(name)?;
+        let record = self.loaded.records.get(profile)?;
+        (record.start == Start::Open && record.binds(id)).then_some(profile)
+    }
+
+    /// Take a session slot of the profile `name` for the interface
+    /// registered under `nonce`, growing the session table when it has no
+    /// slot free to that interface: the key, the slot, pinned for the caller,
+    /// and the profile's index, or what refuses the open.
+    fn take_slot(&self, nonce: u64, name: &[u8]) -> Result<(u64, usize, usize), Unopened>
+    {
+        let label = Unopened::Label;
         for _ in 0..GROW_TRIES
         {
             let wanted = {
                 let mut tables = self.tables();
-                let interface = tables.interface_of(nonce).ok_or(sl::UNKNOWN_INTERFACE)?;
-                match tables.open(interface)
+                let interface = tables
+                    .interface_of(nonce)
+                    .ok_or(label(sl::UNKNOWN_INTERFACE))?;
+                let id = tables.interfaces.get(interface).and_then(|i| i.id);
+                let profile = self.openable(id, name).ok_or(Unopened::Profile)?;
+                let rank = self.loaded.records.get(profile).map_or(0, |r| r.rank);
+                if !self.requirements_started(&tables, profile)
+                {
+                    return Err(Unopened::NotReady);
+                }
+                match tables.open(interface, profile, rank)
                 {
                     Ok(key) =>
                     {
-                        let slot = tables.sessions.pin(key).ok_or(sl::TABLE_FULL)?;
-                        return Ok((key, slot));
+                        let slot = tables.sessions.pin(key).ok_or(label(sl::TABLE_FULL))?;
+                        return Ok((key, slot, profile));
                     }
-                    Err(Refused::Full) => tables.room_wanted(interface).ok_or(sl::TABLE_FULL)?,
-                    Err(Refused::Closing) => return Err(sl::SHUTTING_DOWN),
-                    Err(Refused::UnknownInterface) => return Err(sl::UNKNOWN_INTERFACE),
-                    Err(Refused::Quota) => return Err(sl::TABLE_FULL),
+                    Err(Refused::Full) =>
+                    {
+                        tables.room_wanted(interface).ok_or(label(sl::TABLE_FULL))?
+                    }
+                    Err(Refused::Closing) => return Err(label(sl::SHUTTING_DOWN)),
+                    Err(Refused::UnknownInterface) => return Err(label(sl::UNKNOWN_INTERFACE)),
+                    Err(Refused::Quota) => return Err(label(sl::TABLE_FULL)),
                 }
             };
-            // Made outside the lock, installed under it, and the old room
-            // freed outside it again.
-            let room = Storage::with_capacity(wanted).ok_or(sl::TABLE_FULL)?;
-            let old = self.tables().sessions.adopt(room);
-            drop(old);
+            self.grow(wanted).ok_or(label(sl::TABLE_FULL))?;
         }
-        Err(sl::TABLE_FULL)
+        Err(label(sl::TABLE_FULL))
     }
 
-    /// Make the node and the leader of the session `key` names, in `slot`,
-    /// busy and pinned for the caller, with the death relay `relay`, and the
-    /// session's SEND on the bootstrap endpoint; mark the leader a job root,
-    /// fill its entry with what was made and the job-root capability, install a
-    /// copy of the SEND as the leader's creator endpoint serving `rounds`, and
-    /// watch the leader's end; the pin is given up whatever the outcome.
+    /// Whether every profile the profile `profile` requires has a started
+    /// session.
+    fn requirements_started(&self, tables: &Tables, profile: usize) -> bool
+    {
+        self.loaded
+            .records
+            .get(profile)
+            .is_some_and(|r| r.requires.iter().all(|&req| tables.has_started(req)))
+    }
+
+    /// Grow the session table to `wanted` slots: the room made outside the
+    /// lock, installed under it, and the old room freed outside it again;
+    /// `None` when the room cannot be made.
+    fn grow(&self, wanted: usize) -> Option<()>
+    {
+        let room = Storage::with_capacity(wanted)?;
+        let old = self.tables().sessions.adopt(room);
+        drop(old);
+        Some(())
+    }
+
+    /// Take a session slot of the profile `profile`, which starts at boot,
+    /// with no interface, growing the session table when it has no slot free:
+    /// the key and the slot, pinned for the caller, or why none was taken. A
+    /// profile one of whose requirements has no started session takes none
+    /// and waits for it ([`Tables::wait_for_requirements`]).
+    fn take_boot_slot(&self, profile: usize) -> Result<(u64, usize), &'static str>
+    {
+        let rank = self.loaded.records.get(profile).map_or(0, |r| r.rank);
+        for _ in 0..GROW_TRIES
+        {
+            let wanted = {
+                let mut tables = self.tables();
+                if !self.requirements_started(&tables, profile)
+                {
+                    tables.wait_for_requirements(profile);
+                    return Err("it waits for a profile it requires to start");
+                }
+                match tables.open_boot(profile, rank)
+                {
+                    Ok(key) =>
+                    {
+                        let slot = tables
+                            .sessions
+                            .pin(key)
+                            .ok_or("the session table is full")?;
+                        return Ok((key, slot));
+                    }
+                    Err(Refused::Closing) => return Err("the machine is shutting down"),
+                    Err(_) => tables
+                        .room_wanted_boot()
+                        .ok_or("the session table is full")?,
+                }
+            };
+            self.grow(wanted).ok_or("the session table cannot grow")?;
+        }
+        Err("the session table is full")
+    }
+
+    /// Start a session of the profile `profile`, which starts at boot: its
+    /// leader made with no relay and no stdio, then started at once. A
+    /// session not started is logged, and ended.
+    pub(crate) fn start_boot(&self, profile: usize)
+    {
+        let name = self
+            .loaded
+            .records
+            .get(profile)
+            .map_or("", |r| r.name.as_str());
+        let (key, slot) = match self.take_boot_slot(profile)
+        {
+            Ok(taken) => taken,
+            Err(why) =>
+            {
+                std::os::seraph::log!(warn: "profile {name} not started: {why}");
+                return;
+            }
+        };
+        if let Err(code) =
+            self.create_leader(key, slot, profile, 0, process_abi::CREATOR_ROUNDS_NAMED)
+        {
+            std::os::seraph::log!(
+                warn: "profile {name} not started, code={:#x}",
+                code.unwrap_or(0)
+            );
+            return;
+        }
+        let Ok((handle, slot)) = self.claim(key, 0)
+        else
+        {
+            return;
+        };
+        match self.start_claimed(key, handle, slot)
+        {
+            Ok(()) => std::os::seraph::log!("session {slot} of profile {name} started at boot"),
+            Err(code) => std::os::seraph::log!(warn: "profile {name} not started, code={code:#x}"),
+        }
+    }
+
+    /// The boot thread: start every boot profile in start order, then start
+    /// each profile whose start waits for one it requires once that one has
+    /// started, and restart each session whose profile has a restart due,
+    /// once the pressure level is below critical. Never returns.
+    pub(crate) fn run_boot(&self) -> !
+    {
+        for &profile in &self.loaded.order
+        {
+            self.start_boot(profile);
+        }
+        loop
+        {
+            let profile = self.next_start();
+            // The wait for the level to fall is not charged: a restart is
+            // spent already, and the backoff has passed.
+            while std::os::seraph::memory_pressure()
+                == Some(std::os::seraph::MemoryPressure::Critical)
+            {
+                if let Err(e) = std::os::seraph::wait_memory_pressure(Some(PRESSURE_WAIT))
+                    && e.kind() != std::io::ErrorKind::TimedOut
+                {
+                    std::thread::sleep(PRESSURE_WAIT);
+                }
+            }
+            self.start_boot(profile);
+        }
+    }
+
+    /// Wait until a boot profile's start is due, and take it: the index of
+    /// its profile. A start that waits for a profile it requires is due once
+    /// each has a started session, which [`Self::settle`] notifies; a restart
+    /// once its backoff has passed.
+    fn next_start(&self) -> usize
+    {
+        loop
+        {
+            // Read before the lock, which no syscall is made under.
+            let now = crate::rounds::now_ms(self.epoch);
+            let mut tables = self.tables();
+            let ready = tables.take_ready(|profile| {
+                self.loaded
+                    .records
+                    .get(profile)
+                    .map_or(&[][..], |r| r.requires.as_slice())
+            });
+            if let Some(profile) = ready.or_else(|| tables.take_due_restart(now))
+            {
+                return profile;
+            }
+            let wait = tables.next_restart().map(|due| due.saturating_sub(now));
+            self.wait_changed(tables, wait);
+        }
+    }
+
+    /// Wait on [`Self::changed`] with `tables`, the tables' lock, which the
+    /// wait gives up and takes again, for at most `ms` milliseconds when
+    /// `ms` is `Some`; the lock is given up on return.
+    fn wait_changed(&self, tables: std::sync::MutexGuard<'_, Tables>, ms: Option<u64>)
+    {
+        let taken = match ms
+        {
+            Some(ms) => self
+                .changed
+                .wait_timeout(tables, Duration::from_millis(ms))
+                .map_or_else(|e| e.into_inner().0, |(t, _)| t),
+            None => self
+                .changed
+                .wait(tables)
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        };
+        drop(taken);
+    }
+
+    /// Charge the end of a session of the profile `profile` to its
+    /// restarts, logged when a restart is now due.
+    pub(crate) fn charge_restart(&self, profile: usize)
+    {
+        let Some(record) = self.loaded.records.get(profile)
+        else
+        {
+            return;
+        };
+        let Some(restart) = record.restart.filter(|_| record.start == Start::Boot)
+        else
+        {
+            return;
+        };
+        let now = crate::rounds::now_ms(self.epoch);
+        let left = {
+            let mut tables = self.tables();
+            tables
+                .charge_restart(profile, now, restart.backoff_ms)
+                .then(|| tables.restarts.get(profile).map_or(0, |r| r.left))
+        };
+        if let Some(left) = left
+        {
+            std::os::seraph::log!(
+                "profile {} restarts in {} ms ({left} restarts left)",
+                record.name,
+                restart.backoff_ms
+            );
+        }
+    }
+
+    /// Make the budget nodes and the leader of the session `key` names, of
+    /// the profile `profile`, in `slot`, busy and pinned for the caller,
+    /// with the death relay `relay` (0 for none), and the session's SEND on
+    /// the bootstrap endpoint; configure the leader's tree (a job root, and
+    /// the no-opt-out mark when the profile denies the opt-out), fill its
+    /// entry with what was made and the job-root capability, install a copy
+    /// of the SEND as the leader's creator endpoint serving `rounds`, and
+    /// observe the leader; the pin is given up whatever the outcome.
     /// `Err(Some)` with the code `CREATE_FAILED` carries, nothing left made
-    /// and the relay deleted or posted; `Err(None)` when the
-    /// session was retired meanwhile, by the shutdown step or its interface's
-    /// end, what was made destroyed.
+    /// and the relay deleted or posted; `Err(None)` when the session was
+    /// retired meanwhile, by the shutdown step or its interface's end, what
+    /// was made destroyed.
     #[inline(never)]
     fn create_leader(
         &self,
         key: u64,
         slot: usize,
+        profile: usize,
         relay: u64,
         rounds: u32,
     ) -> Result<(), Option<u64>>
     {
-        let made = calls::create_node().inspect_err(|_| {
-            let _ = syscall::cap_delete(relay);
-        });
-        let made = made.and_then(|node| {
-            calls::create_process(self.session_creator, &self.leader, node, relay)
-                .map(|(handle, thread)| (node, handle, thread))
-                .inspect_err(|_| calls::release_node(node))
-        });
-        let (node, handle, thread) = match made
+        let Some(record) = self.loaded.records.get(profile)
+        else
+        {
+            if relay != 0
+            {
+                let _ = syscall::cap_delete(relay);
+            }
+            self.end_session(key, "its profile is gone");
+            self.release_session(slot);
+            return Err(Some(0));
+        };
+        let options = LeaderCreate {
+            private_image: record.private_image,
+            relay: relay != 0,
+            priority: calls::LEADER_PRIORITY,
+        };
+        let (nodes, handle, thread) = match self.make_leader(record, relay, options)
         {
             Ok(made) => made,
             Err(code) =>
@@ -313,39 +600,36 @@ impl Sessiond
             .unwrap_or(0);
         // Each create of the leader starts a job of its own, which the
         // job-root capability lists and destroys (§ Stop Sources).
-        let marked = calls::mark_job_root(self.session_creator, handle);
-        let jobs = *marked.as_ref().unwrap_or(&0);
-        let filled = {
-            let mut tables = self.tables();
-            tables
-                .sessions
-                .get_mut(key)
-                .map(|session| {
-                    session.node = node;
-                    session.handle = handle;
-                    session.thread = thread;
-                    session.bootstrap = bootstrap;
-                    session.jobs = jobs;
-                })
-                .is_some()
+        let opt_out = if record.debug_opt_out
+        {
+            OptOut::Allowed
+        }
+        else
+        {
+            OptOut::Denied
         };
-        if !filled
+        let marked = calls::mark_job_root(self.session_creator, handle, opt_out);
+        let jobs = *marked.as_ref().unwrap_or(&0);
+        let made = sessiond_table::Session {
+            node: nodes.session,
+            services_node: nodes.services,
+            jobs_node: nodes.jobs,
+            handle,
+            thread,
+            bootstrap,
+            jobs,
+            ..sessiond_table::Session::default()
+        };
+        if !self.fill(key, &made)
         {
             calls::destroy_process(handle);
-            crate::finish(&sessiond_table::Session {
-                node,
-                handle,
-                thread,
-                bootstrap,
-                jobs,
-                ..sessiond_table::Session::default()
-            });
+            crate::finish(&made);
             self.release_session(slot);
             return Err(None);
         }
         if let Err(code) = marked
         {
-            self.end_session(key, "its leader was not marked a job root");
+            self.end_session(key, "its leader's tree was not configured");
             self.release_session(slot);
             return Err(Some(code));
         }
@@ -360,32 +644,75 @@ impl Sessiond
             self.release_session(slot);
             return Err(Some(code));
         }
-        if let Err(code) = self.watch(key, handle, thread)
+        if self.watch(key, handle).is_err()
         {
-            self.end_session(key, "its death could not be watched");
+            self.end_session(key, "its leader could not be observed");
             self.release_session(slot);
-            return Err(Some(code));
+            return Err(Some(0));
         }
         self.settle(key, slot, Settled::Pending);
         Ok(())
     }
 
-    /// Bind the death set to the leader's main thread and, through procmgr,
-    /// to its address space, both with the session's key as the correlator,
-    /// so either end of the leader posts the key; the code `CREATE_FAILED`
-    /// carries when a binding fails.
-    fn watch(&self, key: u64, handle: u64, thread: u64) -> Result<(), u64>
+    /// Make the budget nodes `record` asks and the leader, charged to the
+    /// jobs node, with the options `options` and the relay `relay` (0 for
+    /// none): the nodes, the leader's handle and its main-thread cap, or the
+    /// code `CREATE_FAILED` carries, nothing left made and the relay deleted.
+    fn make_leader(
+        &self,
+        record: &crate::profiles::Record,
+        relay: u64,
+        options: LeaderCreate,
+    ) -> Result<(Nodes, u64, u64), u64>
     {
-        // The death set's lock is held across procmgr's BIND_DEATH_OBSERVER,
-        // since the bind lands on a queue the set may replace: a departure
-        // from docs/ipc-design.md § Multi-threaded servers, taken because
-        // procmgr never calls sessiond, so the call cannot wait on a thread
-        // that waits for this lock; only the service threads take it.
-        let deaths = self.deaths();
-        deaths.bind_thread(thread, key).map_err(|_| 0u64)?;
-        deaths
-            .bind_with(|queue| calls::bind_aspace_death(handle, queue, key))
-            .map_err(|_| 0u64)
+        let nodes = make_nodes(record.budget).inspect_err(|_| {
+            if relay != 0
+            {
+                let _ = syscall::cap_delete(relay);
+            }
+        })?;
+        calls::create_process(
+            self.session_creator,
+            &record.leader,
+            nodes.jobs,
+            relay,
+            options,
+        )
+        .map(|(handle, thread)| (nodes, handle, thread))
+        .inspect_err(|_| release_nodes(nodes))
+    }
+
+    /// Fill the entry of the session `key` names with what `made` holds;
+    /// `false` when the session was retired meanwhile.
+    fn fill(&self, key: u64, made: &sessiond_table::Session) -> bool
+    {
+        self.tables()
+            .sessions
+            .get_mut(key)
+            .map(|session| {
+                session.node = made.node;
+                session.services_node = made.services_node;
+                session.jobs_node = made.jobs_node;
+                session.handle = made.handle;
+                session.thread = made.thread;
+                session.bootstrap = made.bootstrap;
+                session.jobs = made.jobs;
+            })
+            .is_some()
+    }
+
+    /// Observe the leader through procmgr (`OBSERVE`), posting to a death
+    /// queue with the session's key as the correlator, so the leader's end
+    /// posts the key.
+    fn watch(&self, key: u64, handle: u64) -> Result<(), i64>
+    {
+        // The death set's lock is held across procmgr's OBSERVE, since the
+        // observer posts to a queue the set may replace: a departure from
+        // docs/ipc-design.md § Multi-threaded servers, taken because procmgr
+        // never calls sessiond, so the call cannot wait on a thread that
+        // waits for this lock; only the service threads take it.
+        self.deaths()
+            .bind_with(|queue| calls::observe(handle, queue, key))
     }
 
     /// The leader's handle of the session `key` names, and its slot, pinned
@@ -394,8 +721,20 @@ impl Sessiond
     /// label of the reply refusing it otherwise.
     fn pending(&self, nonce: u64, key: u64) -> Result<(u64, usize), u64>
     {
+        let interface = self
+            .tables()
+            .interface_of(nonce)
+            .ok_or(sl::UNKNOWN_INTERFACE)?;
+        self.claim(key, interface)
+    }
+
+    /// The leader's handle of the session `key` names, and its slot, pinned
+    /// and busy for the caller, when it belongs to the interface `interface`
+    /// (0: it was started at boot), has not started, and no other request
+    /// works on it; `NO_SESSION` otherwise.
+    fn claim(&self, key: u64, interface: u64) -> Result<(u64, usize), u64>
+    {
         let mut tables = self.tables();
-        let interface = tables.interface_of(nonce).ok_or(sl::UNKNOWN_INTERFACE)?;
         let free = tables
             .sessions
             .get(key)
@@ -414,8 +753,9 @@ impl Sessiond
 
     /// End a request's work on the session `key` names, in `slot`: no longer
     /// busy, started when `settled` says so, its leader's rounds then bounded
-    /// by `sessiond_labels::LEADER_ROUND_DEADLINE_MS` from now, and the
-    /// request's pin given up.
+    /// by `sessiond_labels::LEADER_ROUND_DEADLINE_MS` from now and
+    /// [`Self::changed`] notified, so a start waiting for its profile is
+    /// taken, and the request's pin given up.
     fn settle(&self, key: u64, slot: usize, settled: Settled)
     {
         let started = matches!(settled, Settled::Started);
@@ -433,6 +773,10 @@ impl Sessiond
             {
                 tables.arm(key, deadline);
             }
+        }
+        if started
+        {
+            self.changed.notify_all();
         }
         self.release_session(slot);
     }
@@ -499,26 +843,46 @@ impl Sessiond
             Ok(pending) => pending,
             Err(label) => return IpcMessage::new(label),
         };
+        match self.start_claimed(key, handle, slot)
+        {
+            Ok(()) =>
+            {
+                std::os::seraph::log!("session {slot} started");
+                IpcMessage::new(sl::SUCCESS)
+            }
+            Err(code) => IpcMessage::builder(sl::CREATE_FAILED).word(0, code).build(),
+        }
+    }
+
+    /// Hand the leader `handle` names, of the session `key` names, claimed
+    /// in `slot`, sessiond's namespace root and start it, giving up the
+    /// claim; a session whose start fails is ended, and the code
+    /// `CREATE_FAILED` carries returned.
+    fn start_claimed(&self, key: u64, handle: u64, slot: usize) -> Result<(), u64>
+    {
         match calls::configure_and_start(handle)
         {
             Ok(()) =>
             {
                 self.settle(key, slot, Settled::Started);
-                std::os::seraph::log!("session {slot} started");
-                IpcMessage::new(sl::SUCCESS)
+                Ok(())
             }
             Err(code) =>
             {
                 self.end_session(key, "its start failed");
                 self.settle(key, slot, Settled::Pending);
-                IpcMessage::builder(sl::CREATE_FAILED).word(0, code).build()
+                Err(code)
             }
         }
     }
 
-    /// `END_SESSIONS`: refuse every open from now on, and end every session.
-    /// A session whose open is still making its leader is retired with the
-    /// rest, and its opener destroys the leader once it is made.
+    /// `END_SESSIONS`: refuse every open and restart from now on; end every
+    /// session not started; post `TERMINATE_CODE` to each started leader
+    /// through `INTERRUPT`, which destroys a leader that takes no upcall;
+    /// wait for the sessions to end, up to the longest shutdown grace of
+    /// their profiles; then end every session left. A session whose open is
+    /// still making its leader is retired with the rest, and its opener
+    /// destroys the leader once it is made.
     #[inline(never)]
     pub(crate) fn end_sessions(&self) -> IpcMessage
     {
@@ -526,7 +890,7 @@ impl Sessiond
         let mut ended: u64 = 0;
         loop
         {
-            let retired = self.tables().retire_first(|_| true);
+            let retired = self.tables().retire_first(|s| !s.started);
             let Some(slot) = retired
             else
             {
@@ -535,8 +899,67 @@ impl Sessiond
             self.end_retired(slot, "the machine is shutting down");
             ended = ended.saturating_add(1);
         }
+        let (terminated, grace_ms) = self.terminate_started();
+        ended = ended.saturating_add(terminated);
+        let deadline = crate::rounds::now_ms(self.epoch).saturating_add(grace_ms);
+        loop
+        {
+            let now = crate::rounds::now_ms(self.epoch);
+            let tables = self.tables();
+            if now >= deadline || tables.sessions.iter().next().is_none()
+            {
+                break;
+            }
+            self.wait_changed(tables, Some(deadline.saturating_sub(now)));
+        }
+        loop
+        {
+            let retired = self.tables().retire_first(|_| true);
+            let Some(slot) = retired
+            else
+            {
+                break;
+            };
+            self.end_retired(slot, "its grace for shutdown ran out");
+        }
         std::os::seraph::log!(notice: "every session ended for shutdown ({ended} ended)");
         IpcMessage::builder(sl::SUCCESS).word(0, ended).build()
+    }
+
+    /// Post `TERMINATE_CODE` to the leader of every started session:
+    /// how many were posted to, and the longest shutdown grace of their
+    /// profiles, in milliseconds.
+    fn terminate_started(&self) -> (u64, u64)
+    {
+        let mut terminated: u64 = 0;
+        let mut grace_ms = 0;
+        let mut from = 0;
+        loop
+        {
+            let next = self
+                .tables()
+                .sessions
+                .pin_next(from, |s| s.started && s.handle != 0);
+            let Some((slot, _)) = next
+            else
+            {
+                break;
+            };
+            let session = self.tables().sessions.at(slot).copied().unwrap_or_default();
+            if calls::interrupt(session.handle, sl::TERMINATE_CODE)
+            {
+                terminated = terminated.saturating_add(1);
+                let grace = self
+                    .loaded
+                    .records
+                    .get(session.profile)
+                    .map_or(0, |r| r.grace_ms);
+                grace_ms = grace_ms.max(grace);
+            }
+            self.release_session(slot);
+            from = slot.saturating_add(1);
+        }
+        (terminated, grace_ms)
     }
 
     /// `RESUME_SESSIONS`: the power-off or reset did not take effect, so
@@ -550,13 +973,12 @@ impl Sessiond
 
     // ── Deaths ───────────────────────────────────────────────────────────
 
-    /// End the session of each death the queues hold. An entry whose key
-    /// names no live session is of a leader sessiond ended already. The line
-    /// says how the leader ended by the reason procmgr gives the process
-    /// ([`calls::leader_end`]), not by the entry's: the first entry may be
-    /// the main thread's own end, which is the process's only when it is the
-    /// first. A drain that may have missed a death, a queue having filled or
-    /// the batch not having had room, is followed by a resync.
+    /// End the session of each leader end the queues hold: each entry is an
+    /// `ObserverEvent` procmgr posted, tagged with the session's key, and a
+    /// stop or a continue of the leader ends nothing. An end whose key names
+    /// no live session is of a leader sessiond ended already. A drain that
+    /// may have missed an end, a queue having filled or the batch not having
+    /// had room, is followed by a resync.
     pub(crate) fn drain_deaths(&self)
     {
         let mut events: Vec<DeathEvent> = Vec::new();
@@ -573,19 +995,19 @@ impl Sessiond
         });
         for death in events
         {
-            let retired = {
-                let mut tables = self.tables();
-                tables.retire_session(death.correlator).map(|slot| {
-                    let handle = tables.sessions.at(slot).map_or(0, |s| s.handle);
-                    (slot, handle)
-                })
-            };
-            let Some((slot, handle)) = retired
+            let Some(event) = ObserverEvent::decode(death.exit_reason)
+                .filter(|event| event.event == OBSERVE_EVENT_END)
             else
             {
                 continue;
             };
-            let why = if handle != 0 && calls::leader_end(handle, death.exit_reason) == 0
+            let retired = self.tables().retire_session(death.correlator);
+            let Some(slot) = retired
+            else
+            {
+                continue;
+            };
+            let why = if event.cause == OBSERVE_CAUSE_EXITED && event.code == 0
             {
                 "its leader exited"
             }
@@ -623,5 +1045,34 @@ impl Sessiond
             self.release_session(slot);
             from = slot.saturating_add(1);
         }
+    }
+}
+
+/// Make a session's budget nodes for `budget`: the session's node under
+/// sessiond's own, then its services and jobs nodes under it; the code
+/// `CREATE_FAILED` carries, nothing left made, on a failure.
+fn make_nodes(budget: Budget) -> Result<Nodes, u64>
+{
+    let session = calls::create_node(budget.session)?;
+    let services = calls::create_child_node(session, budget.services).inspect_err(|_| {
+        calls::release_node(session);
+    })?;
+    let jobs = calls::create_child_node(session, budget.jobs).inspect_err(|_| {
+        calls::release_node(services);
+        calls::release_node(session);
+    })?;
+    Ok(Nodes {
+        session,
+        services,
+        jobs,
+    })
+}
+
+/// Release a session's budget nodes, the sub-nodes first.
+fn release_nodes(nodes: Nodes)
+{
+    for node in [nodes.jobs, nodes.services, nodes.session]
+    {
+        calls::release_node(node);
     }
 }

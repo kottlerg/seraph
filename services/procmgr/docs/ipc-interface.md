@@ -500,7 +500,12 @@ from its binary's image object, and only its writable segments are its own
 ([README.md](../README.md#image-sharing) § Image Sharing); a pinned child shares nothing either
 way. A key-holding service asks for it, since text it shares lets the other processes that map it
 observe, by cache timing, which of its code runs. std sets it with `CommandExt::private_image`,
-and svcmgr for a recipe that sets `private_image = yes`.
+and svcmgr for a recipe that sets `private_image = yes`. On a session creator (§ Session creator)
+the bit also sets the child's private-image tree attribute: every process created below the child,
+whatever its own label asks, is loaded private and carries the attribute in turn, so a session
+whose profile sets `private_image` shares no text with another instance of its images
+(docs/process-lifecycle.md § Tree Attributes). sessiond sets it on the leader of such a session.
+Off a session creator the bit holds for the child alone.
 
 **Restore.** The label's bit 37 (`CREATE_RESTORE`, shared with `CREATE_FROM_FILE`) creates the child
 as a restore of a checkpoint ([docs/checkpoint-restore.md](../../../docs/checkpoint-restore.md) §
@@ -1583,7 +1588,8 @@ debug-authority holder, so none attaches to itself. logd does not declare: every
 bounded, so a holder that stops it waits on its own log output for at most that bound. Nor do the
 serial and framebuffer drivers: no thread of logd's but a sink's own writer waits on either for
 longer than `SINK_STALL_MS` ([logd IPC interface](../../logd/docs/ipc-interface.md#output-sinks) §
-Output sinks). Replies `SUCCESS`; `UNAUTHORIZED` when the request came on a process handle;
+Output sinks). Replies `SUCCESS`; `UNAUTHORIZED` when the request came on a process handle, or from
+a process of a tree marked no-opt-out (§ Label 51), checked before anything is marked;
 `INVALID_BADGE` when the badge names no live process, or when memmgr holds no record of the sender,
 as for a process being torn down; or `OUT_OF_MEMORY` when the call to memmgr failed. Either failure
 makes no declaration: the sender stays debuggable. crashd ignores the reply, which leaves it bound
@@ -1819,7 +1825,8 @@ then on carries `ATTACH_FLAG_NO_CORE` in `data[7]` (Label 20); the crash service
 process whose reply carries it, and still reports the fault in the log. The mark changes nothing
 else: the process stays attachable and bound to the crash endpoint. It is one-way for the process's
 life. A repeat is answered as the first. Replies `SUCCESS`, `UNAUTHORIZED` when the request came on
-a process handle, or `INVALID_BADGE` when the badge names no live process.
+a process handle or from a process of a tree marked no-opt-out (§ Label 51), or `INVALID_BADGE`
+when the badge names no live process.
 
 The duty falls on every process a dump can wait on: vfsd, each filesystem driver, each block driver,
 devmgr, and each IOMMU driver, which each send the declaration at startup, before they serve a
@@ -2626,15 +2633,19 @@ table by name, calls it, and reads a file of its app's bundle through `bundle_ca
 
 Configure the tree attributes of a process created on a session creator, before it starts, in
 rounds: each round stages one attribute, and a `TREE_COMMIT` round applies what the rounds staged
-(docs/process-lifecycle.md § Tree Attributes). The job-root mark is the one attribute: a process it
-marks is a job root, each create of which starts a job (§ Jobs).
+(docs/process-lifecycle.md § Tree Attributes). Two attributes are configured so: the job-root mark,
+under which a process is a job root, each create of which starts a job (§ Jobs); and the
+no-opt-out mark, which every process later created below the marked one inherits at its insert,
+under which procmgr refuses the process `DECLARE_NO_DEBUG` (§ Label 21) and `DECLARE_NO_CORE`
+(§ Label 26) `UNAUTHORIZED`, and refuses a create from it that restores a checkpoint carrying
+either declaration.
 
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::CONFIGURE_TREE` (51) |
 | caller's cap | A session creator carrying `SESSION_RIGHT_CONFIGURE_TREE` (§ Session creator) |
 | cap[0] | A handle naming the process: a process, launcher or job-control handle, with any rights |
-| `data[0]` | The round: `TREE_JOB_ROOT` (1) stages the job-root mark, `TREE_COMMIT` (2) applies what is staged |
+| `data[0]` | The round: `TREE_JOB_ROOT` (1) stages the job-root mark, `TREE_NO_OPT_OUT` (3) the no-opt-out mark, `TREE_COMMIT` (2) applies what is staged |
 
 The request gate admits it on a session creator with the right, one data word and one cap, and
 `procmgr_labels::TreeRound::decode` reads the round. procmgr deletes cap[0] whatever the outcome.
@@ -2658,11 +2669,13 @@ staged, carries no cap.
 | 13 | `UNAUTHORIZED` | The holder's session creator did not create the process |
 | 5 | `ALREADY_STARTED` | The process has started |
 | 31 | `COMMITTED` | The configuration is committed |
-| 7 | `INVALID_ARGUMENT` | A `TREE_JOB_ROOT` round with the mark staged already |
+| 7 | `INVALID_ARGUMENT` | A `TREE_JOB_ROOT` or `TREE_NO_OPT_OUT` round with its mark staged already |
 | 2 | `OUT_OF_MEMORY` | The commit's mint of the job root failed |
 
 sessiond marks each session's leader a job root after its create and keeps the job root in the
-session ([services/sessiond/README.md](../../sessiond/README.md)). svctest's `procmgr_jobs` phase
+session, and marks it no-opt-out when its profile sets `debug_opt_out = no`
+([services/sessiond/README.md](../../sessiond/README.md)); svctest's `sessiond_operator` phase
+shows a job of such a session refused both declarations. svctest's `procmgr_jobs` phase
 marks a leader it created on its own session creator, and is refused a round on a started leader
 `ALREADY_STARTED`, one after the commit `COMMITTED`, the mark staged twice `INVALID_ARGUMENT`,
 and a round on a process its creator did not create `UNAUTHORIZED`.

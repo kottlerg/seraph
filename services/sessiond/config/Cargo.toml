@@ -8,7 +8,8 @@ edition.workspace = true
 publish.workspace = true
 
 # no_std, no allocation: the decoders of sessiond's image inputs, the image
-# profiles, image policy and image grants. Host-tested.
+# profiles, image policy and image grants, the rules over the set of profiles
+# and what a profile asks of a session's start. Host-tested.
 [lib]
 doctest = false
 
@@ -17,7 +18,7 @@ doctest = false
 # through which image grants read each ask granted.
 app-manifest = { path = "../../../shared/app-manifest" }
 # `procmgr_labels::READ_VERIFIED_MAX` bounds a file, which sessiond reads in
-# one verified read; `procmgr_labels::CREATE_NAME_MAX` bounds a program
+# one verified read; the create options make a leader's label; `procmgr_labels::CREATE_NAME_MAX` bounds a program
 # leader's path; `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` clamps the
 # shutdown grace.
 ipc = { path = "../../../shared/ipc" }

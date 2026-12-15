@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/sessiond/config/src/launch.rs
+
+//! What a profile asks of the start of one of its sessions
+//! (docs/session-supervision.md § Profiles): the session's budget nodes, the
+//! split of `memory_max` and `services_share`, and the options of its
+//! leader's create.
+
+use ipc::procmgr_labels;
+
+/// Bytes of the page memmgr counts a node's max in.
+pub const PAGE_BYTES: u64 = 4096;
+
+/// A node max for memmgr: `u64::MAX` for none.
+pub const NO_MAX: u64 = u64::MAX;
+
+/// The maxima, in pages, of a session's three budget nodes, [`NO_MAX`] for
+/// none: the session's node, under it the services node, where the session's
+/// own services run, and the jobs node, to which the leader and every process
+/// it starts are charged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget
+{
+    /// The session node's max: `memory_max`.
+    pub session: u64,
+    /// The services node's max: `services_share`.
+    pub services: u64,
+    /// The jobs node's max: `memory_max` less `services_share`, or the
+    /// whole `memory_max` when no share is set.
+    pub jobs: u64,
+}
+
+/// The pages `bytes` fills, rounded up; [`NO_MAX`] for none.
+const fn pages(bytes: Option<u64>) -> u64
+{
+    match bytes
+    {
+        Some(bytes) => bytes.div_ceil(PAGE_BYTES),
+        None => NO_MAX,
+    }
+}
+
+/// The budget nodes of a session of a profile whose `memory_max` is
+/// `memory_max` and `services_share` `services_share`, in bytes. A profile
+/// decoder takes holds a share below a finite max; a share at or above it
+/// gives the jobs node no page.
+#[must_use]
+pub const fn budget(memory_max: Option<u64>, services_share: Option<u64>) -> Budget
+{
+    let jobs = match (memory_max, services_share)
+    {
+        (Some(max), Some(share)) => pages(Some(max.saturating_sub(share))),
+        (Some(max), None) => pages(Some(max)),
+        (None, _) => NO_MAX,
+    };
+    Budget {
+        session: pages(memory_max),
+        services: pages(services_share),
+        jobs,
+    }
+}
+
+/// The options of the `CREATE_FROM_FILE` that creates a program leader on
+/// the session creator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeaderCreate
+{
+    /// The profile sets `private_image`: the create carries
+    /// `CREATE_PRIVATE_IMAGE`, which procmgr records on the leader's tree so
+    /// that every process of the session is loaded from a private image of
+    /// its program.
+    pub private_image: bool,
+    /// An interface handed a death relay: the create carries
+    /// `CREATE_DEATH_RELAY`. A session started at boot has none.
+    pub relay: bool,
+    /// The leader's priority, and its band ceiling.
+    pub priority: u8,
+}
+
+impl LeaderCreate
+{
+    /// The create's label: suspended, its argv given, charged to the node
+    /// the request carries and contained, at the priority, with the flags
+    /// the options ask.
+    #[must_use]
+    pub const fn label(self) -> u64
+    {
+        let mut label = procmgr_labels::CREATE_FROM_FILE
+            | procmgr_labels::CREATE_ARGV_ENV
+            | procmgr_labels::CREATE_CHARGE_NODE
+            | procmgr_labels::CREATE_CONTAIN
+            | procmgr_labels::create_sched_bits(self.priority, self.priority);
+        if self.relay
+        {
+            label |= procmgr_labels::CREATE_DEATH_RELAY;
+        }
+        if self.private_image
+        {
+            label |= procmgr_labels::CREATE_PRIVATE_IMAGE;
+        }
+        label
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    // Defect caught: the jobs node given the session's whole max beside the
+    // services' share, so the two together overrun the session, or a size
+    // rounded down, so a node takes a page less than the profile states.
+    #[test]
+    fn the_jobs_node_takes_the_max_less_the_share()
+    {
+        let mib = 1 << 20;
+        assert_eq!(
+            budget(Some(64 * mib), Some(16 * mib)),
+            Budget {
+                session: 16384,
+                services: 4096,
+                jobs: 12288,
+            }
+        );
+        assert_eq!(
+            budget(Some(64 * mib), None),
+            Budget {
+                session: 16384,
+                services: NO_MAX,
+                jobs: 16384,
+            }
+        );
+        assert_eq!(
+            budget(None, Some(mib)),
+            Budget {
+                session: NO_MAX,
+                services: 256,
+                jobs: NO_MAX,
+            }
+        );
+        assert_eq!(budget(Some(PAGE_BYTES + 1), None).session, 2);
+        assert_eq!(budget(Some(mib), Some(mib)).jobs, 0);
+    }
+
+    // Defect caught: a private-image profile's leader created shared, so its
+    // session's processes share text with every other instance; a relay
+    // flag on a boot session's create, which carries no relay cap.
+    #[test]
+    fn the_leader_label_carries_what_the_profile_and_the_opener_ask()
+    {
+        let plain = LeaderCreate {
+            private_image: false,
+            relay: false,
+            priority: 5,
+        };
+        let base = plain.label();
+        assert_eq!(base & procmgr_labels::CREATE_PRIVATE_IMAGE, 0);
+        assert_eq!(base & procmgr_labels::CREATE_DEATH_RELAY, 0);
+        assert_ne!(base & procmgr_labels::CREATE_CONTAIN, 0);
+        assert_ne!(base & procmgr_labels::CREATE_CHARGE_NODE, 0);
+        let both = LeaderCreate {
+            private_image: true,
+            relay: true,
+            ..plain
+        };
+        assert_eq!(
+            both.label(),
+            base | procmgr_labels::CREATE_PRIVATE_IMAGE | procmgr_labels::CREATE_DEATH_RELAY
+        );
+        let lowest = LeaderCreate {
+            priority: 0,
+            ..plain
+        };
+        assert_eq!(
+            base & !lowest.label(),
+            procmgr_labels::create_sched_bits(5, 5) & !procmgr_labels::create_sched_bits(0, 0)
+        );
+    }
+}

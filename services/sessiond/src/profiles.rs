@@ -1,0 +1,468 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/sessiond/src/profiles.rs
+
+//! The image's profiles, image policy and image grants, read once at start
+//! through procmgr's verified read in the configuration role
+//! (services/sessiond/docs/configuration.md), and judged: what sessiond keeps
+//! of each profile it takes ([`Record`]), and the order the boot profiles
+//! start in.
+//!
+//! A file procmgr refuses, or that its decoder refuses, is logged naming its
+//! path and changes nothing; so is a profile that image policy, the set of
+//! profiles or sessiond itself refuses. Image policy that cannot be read is
+//! logged and taken as empty: no interface opens a profile, every rank is 0,
+//! and the shutdown grace is clamped to `SHUTDOWN_GRACE_CEILING_MS` alone.
+
+use std::fs;
+use std::io;
+use std::os::seraph::fs::DirEntryExt;
+use std::os::seraph::{VerifiedData, VerifiedRole, namespace_lookup_file, read_verified};
+
+use objsig::{INDEX_NAME, Index};
+use sessiond_config::launch::{self, Budget};
+use sessiond_config::profile::{self, Leader, Profile, Restart, Start};
+use sessiond_config::{grants, policy, set};
+
+use sessiond_config::{GRANTS_DIR, GRANTS_SUFFIX, POLICY_PATH, PROFILE_SUFFIX, PROFILES_DIR};
+
+/// What sessiond keeps of a profile it took.
+pub struct Record
+{
+    /// The profile's name.
+    pub name: String,
+    /// The install path of its leader's program.
+    pub leader: String,
+    /// When its sessions start.
+    pub start: Start,
+    /// The indices of the profiles it requires.
+    pub requires: Vec<usize>,
+    /// Its sessions' budget nodes.
+    pub budget: Budget,
+    /// Its restart limit and backoff; `None` when it does not restart.
+    pub restart: Option<Restart>,
+    /// The shutdown step's wait for its sessions, clamped
+    /// (`policy::shutdown_grace_ms`).
+    pub grace_ms: u64,
+    /// Its sessions run from private images of their programs.
+    pub private_image: bool,
+    /// Its sessions' processes may declare themselves undebuggable or
+    /// core-less.
+    pub debug_opt_out: bool,
+    /// Its rank `r` in image policy.
+    pub rank: u32,
+    /// The ids of the interfaces image policy binds it to.
+    pub interfaces: Vec<String>,
+}
+
+impl Record
+{
+    /// Whether image policy binds the profile to the interface `id`.
+    pub fn binds(&self, id: &str) -> bool
+    {
+        self.interfaces.iter().any(|bound| bound == id)
+    }
+}
+
+/// The profiles sessiond took, and the order the boot profiles start in.
+pub struct Loaded
+{
+    /// Every profile taken, by its index.
+    pub records: Vec<Record>,
+    /// The indices of the boot profiles, in start order.
+    pub order: Vec<usize>,
+}
+
+impl Loaded
+{
+    /// The index of the profile named `name`.
+    pub fn find(&self, name: &[u8]) -> Option<usize>
+    {
+        self.records.iter().position(|r| r.name.as_bytes() == name)
+    }
+}
+
+/// Read image policy, the image profiles and the image grants, and judge
+/// them: the profiles taken and the order of the boot profiles. Allocation
+/// failures refuse the file or profile they meet, logged.
+pub fn load() -> Loaded
+{
+    let policy_data = match read(POLICY_PATH)
+    {
+        Ok(data) => Some(data),
+        Err(e) =>
+        {
+            std::os::seraph::log!(
+                warn: "{POLICY_PATH} not read, no interface opens a profile: {:?}",
+                e.kind()
+            );
+            None
+        }
+    };
+    let policy = match policy::decode(policy_data.as_ref().map_or(&[][..], VerifiedData::bytes))
+    {
+        Ok(policy) => policy,
+        Err(e) =>
+        {
+            std::os::seraph::log!(
+                warn: "{POLICY_PATH} refused at line {}, no interface opens a profile: {:?}",
+                e.line,
+                e.kind
+            );
+            // The empty text decodes.
+            policy::decode(b"").unwrap_or_else(|_| unreachable_policy())
+        }
+    };
+    let files = read_profiles();
+    let mut taken: Vec<Profile<'_>> = Vec::new();
+    for (name, data) in &files
+    {
+        let Some(profile) = judge(name, data, &policy)
+        else
+        {
+            continue;
+        };
+        if taken.try_reserve(1).is_err()
+        {
+            std::os::seraph::log!(warn: "{PROFILES_DIR}/{name}{PROFILE_SUFFIX}: no memory to keep it");
+            continue;
+        }
+        taken.push(profile);
+    }
+    let loaded = judge_set(&taken, &policy);
+    read_grants(&loaded);
+    loaded
+}
+
+/// The empty policy's decode cannot fail; this stands in for its error arm.
+fn unreachable_policy() -> policy::Policy<'static>
+{
+    std::os::seraph::log!(error: "the empty image policy did not decode");
+    syscall::thread_exit()
+}
+
+/// Decode the profile `name` from `data` and judge it alone and against
+/// `policy`: the profile, or `None`, logged.
+fn judge<'a>(
+    name: &'a str,
+    data: &'a VerifiedData,
+    policy: &policy::Policy<'_>,
+) -> Option<Profile<'a>>
+{
+    let profile = match profile::decode(name.as_bytes(), data.bytes())
+    {
+        Ok(profile) => profile,
+        Err(e) =>
+        {
+            std::os::seraph::log!(
+                warn: "{PROFILES_DIR}/{name}{PROFILE_SUFFIX} refused at line {}: {:?}",
+                e.line,
+                e.kind
+            );
+            return None;
+        }
+    };
+    if let Err(conflict) = policy::check_profile(&profile, policy)
+    {
+        std::os::seraph::log!(
+            warn: "{PROFILES_DIR}/{name}{PROFILE_SUFFIX} refused against image policy: {conflict:?}"
+        );
+        return None;
+    }
+    if let Leader::App { identifier, entry } = profile.leader
+    {
+        // An app leader is created through CREATE_FROM_APP from its session's
+        // set, which no profile gives yet, under the root the session's view
+        // service installs (#2141).
+        std::os::seraph::log!(
+            warn: "{PROFILES_DIR}/{name}{PROFILE_SUFFIX} refused: an app leader ({identifier} {entry}) has no set to start from"
+        );
+        return None;
+    }
+    Some(profile)
+}
+
+/// Judge the set `taken` (`set::check`), log each profile it refuses, and
+/// keep a record of each other.
+fn judge_set(taken: &[Profile<'_>], policy: &policy::Policy<'_>) -> Loaded
+{
+    let members: Vec<set::Member<'_>> = taken.iter().map(set::Member::from).collect();
+    let mut faults = vec![None; members.len()];
+    let mut order = vec![0usize; members.len()];
+    let placed = set::check(&members, &mut faults, &mut order).unwrap_or(0);
+    // The index each taken profile's record has, `None` for one refused.
+    let mut index = vec![None; taken.len()];
+    let mut records = Vec::new();
+    for ((profile, fault), slot) in taken.iter().zip(&faults).zip(index.iter_mut())
+    {
+        match fault
+        {
+            Some(set::Fault::Requires(required)) =>
+            {
+                std::os::seraph::log!(
+                    warn: "{PROFILES_DIR}/{}{PROFILE_SUFFIX} refused: it requires {required}, which no boot profile taken is",
+                    profile.name
+                );
+            }
+            Some(set::Fault::Cycle) =>
+            {
+                std::os::seraph::log!(
+                    warn: "{PROFILES_DIR}/{}{PROFILE_SUFFIX} refused: its requirements form a cycle",
+                    profile.name
+                );
+            }
+            None =>
+            {
+                *slot = Some(records.len());
+                records.push(record(profile, policy));
+            }
+        }
+    }
+    // Every required profile was taken (`set::check`).
+    for (profile, slot) in taken.iter().zip(&index)
+    {
+        let Some(at) = *slot
+        else
+        {
+            continue;
+        };
+        let requires = profile
+            .requires()
+            .filter_map(|name| taken.iter().position(|p| p.name == name))
+            .filter_map(|i| index.get(i).copied().flatten())
+            .collect();
+        if let Some(record) = records.get_mut(at)
+        {
+            record.requires = requires;
+        }
+    }
+    let order = order
+        .get(..placed)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|&i| index.get(i).copied().flatten())
+        .collect();
+    Loaded { records, order }
+}
+
+/// The record of the taken profile `profile`; its `requires` filled after.
+fn record(profile: &Profile<'_>, policy: &policy::Policy<'_>) -> Record
+{
+    let leader = match profile.leader
+    {
+        Leader::Program(path) => path,
+        // Refused at load (`judge`).
+        Leader::App { .. } => "",
+    };
+    Record {
+        name: String::from(profile.name),
+        leader: String::from(leader),
+        start: profile.start,
+        requires: Vec::new(),
+        budget: launch::budget(profile.memory_max, profile.services_share),
+        restart: profile.restart,
+        grace_ms: policy::shutdown_grace_ms(profile, policy),
+        private_image: profile.private_image,
+        debug_opt_out: profile.debug_opt_out,
+        rank: policy.rank(profile.name),
+        interfaces: policy
+            .interfaces()
+            .filter_map(|(id, mut profiles)| {
+                profiles
+                    .any(|p| p == profile.name)
+                    .then(|| String::from(id))
+            })
+            .collect(),
+    }
+}
+
+/// The profiles' files the signed index of [`PROFILES_DIR`] names, each
+/// with its profile's name; a file not read is logged and left out.
+fn read_profiles() -> Vec<(String, VerifiedData)>
+{
+    let mut files = Vec::new();
+    let Some(dir) = IndexedDir::open(PROFILES_DIR)
+    else
+    {
+        return files;
+    };
+    dir.report_unnamed();
+    for file in dir.names()
+    {
+        let Some(name) = file.strip_suffix(PROFILE_SUFFIX)
+        else
+        {
+            std::os::seraph::log!(warn: "{PROFILES_DIR}/{file}: not a profile, not read");
+            continue;
+        };
+        if let Some(data) = dir.read(file)
+            && files.try_reserve(1).is_ok()
+        {
+            files.push((String::from(name), data));
+        }
+    }
+    files
+}
+
+/// Read and decode the image grants the signed index of [`GRANTS_DIR`]
+/// names, refusing, logged, a file that does not decode or whose profile was
+/// not taken. A directory the image lacks holds no grants. Applying them is
+/// #2155's.
+fn read_grants(loaded: &Loaded)
+{
+    let Some(dir) = IndexedDir::open(GRANTS_DIR)
+    else
+    {
+        return;
+    };
+    dir.report_unnamed();
+    for file in dir.names()
+    {
+        let Some(name) = file.strip_suffix(GRANTS_SUFFIX)
+        else
+        {
+            std::os::seraph::log!(warn: "{GRANTS_DIR}/{file}: not image grants, not read");
+            continue;
+        };
+        let Some(data) = dir.read(file)
+        else
+        {
+            continue;
+        };
+        match grants::decode(name.as_bytes(), data.bytes())
+        {
+            Err(e) => std::os::seraph::log!(
+                warn: "{GRANTS_DIR}/{file} refused at line {}: {:?}",
+                e.line,
+                e.kind
+            ),
+            Ok(_) if loaded.find(name.as_bytes()).is_none() =>
+            {
+                std::os::seraph::log!(warn: "{GRANTS_DIR}/{file} refused: no profile {name} was taken");
+            }
+            Ok(_) =>
+            {}
+        }
+    }
+}
+
+/// A configuration directory under its signed index
+/// (docs/signing.md § Configuration, Directory index).
+struct IndexedDir
+{
+    /// The directory's install path.
+    dir: &'static str,
+    /// The index's verified body, which [`Index::parse`] accepted.
+    index: VerifiedData,
+}
+
+impl IndexedDir
+{
+    /// Read the index of `dir` and check that it parses; `None` when the
+    /// image has no such directory, and, logged, when the index is refused.
+    fn open(dir: &'static str) -> Option<Self>
+    {
+        let index_name = std::str::from_utf8(INDEX_NAME).ok()?;
+        let index = match read_in(dir, index_name)
+        {
+            Ok(index) => index,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(e) =>
+            {
+                std::os::seraph::log!(warn: "{dir}/{index_name} not read: {:?}", e.kind());
+                return None;
+            }
+        };
+        if Index::parse(index.bytes()).is_err()
+        {
+            std::os::seraph::log!(warn: "{dir}/{index_name} refused: not an index");
+            return None;
+        }
+        Some(Self { dir, index })
+    }
+
+    /// The names the index holds, in its order.
+    fn names(&self) -> impl Iterator<Item = &str>
+    {
+        // Parsed in `open`, so this parse succeeds and every name, a
+        // canonical component, is UTF-8.
+        Index::parse(self.index.bytes())
+            .into_iter()
+            .flat_map(Index::names)
+            .filter_map(|name| std::str::from_utf8(name).ok())
+    }
+
+    /// The file `name` of the directory, its body the one the index holds
+    /// for it; `None`, logged, otherwise.
+    fn read(&self, name: &str) -> Option<VerifiedData>
+    {
+        let data = match read_in(self.dir, name)
+        {
+            Ok(data) => data,
+            Err(e) =>
+            {
+                std::os::seraph::log!(warn: "{}/{name} not read: {:?}", self.dir, e.kind());
+                return None;
+            }
+        };
+        let matches = Index::parse(self.index.bytes())
+            .is_ok_and(|index| index.matches_digest(name.as_bytes(), data.body_digest()));
+        if !matches
+        {
+            std::os::seraph::log!(warn: "{}/{name}: body does not match the signed index", self.dir);
+            return None;
+        }
+        Some(data)
+    }
+
+    /// Log each file of the directory that is neither the index nor named by
+    /// it: it is not read.
+    fn report_unnamed(&self)
+    {
+        let Ok(entries) = fs::read_dir(self.dir)
+        else
+        {
+            return;
+        };
+        let Ok(index) = Index::parse(self.index.bytes())
+        else
+        {
+            return;
+        };
+        for entry in entries.flatten()
+        {
+            let name = entry.file_name_ref().as_encoded_bytes();
+            if name == INDEX_NAME || name == b"." || name == b".." || index.contains(name)
+            {
+                continue;
+            }
+            std::os::seraph::log!(
+                warn: "{}/{}: not named by the index",
+                self.dir,
+                String::from_utf8_lossy(name)
+            );
+        }
+    }
+}
+
+/// Read `<dir>/<name>` through procmgr's verified read in the configuration
+/// role.
+fn read_in(dir: &str, name: &str) -> io::Result<VerifiedData>
+{
+    let mut path = String::new();
+    path.try_reserve_exact(dir.len().saturating_add(1).saturating_add(name.len()))
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    path.push_str(dir);
+    path.push('/');
+    path.push_str(name);
+    read(&path)
+}
+
+/// Read the file at `path` through procmgr's verified read in the
+/// configuration role, which refuses one signed in another.
+fn read(path: &str) -> io::Result<VerifiedData>
+{
+    let (cap, size) = namespace_lookup_file(std::os::seraph::root_dir_cap(), path)?;
+    read_verified(cap, size, path, VerifiedRole::Configuration)
+}

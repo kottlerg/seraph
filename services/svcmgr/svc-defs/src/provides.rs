@@ -118,6 +118,10 @@ pub const PROVIDERS: &[Provider] = &[
                 name: "console",
                 right: ipc::sessiond_labels::CONSOLE_AUTHORITY,
             },
+            NamedRight {
+                name: "remote",
+                right: ipc::sessiond_labels::REMOTE_AUTHORITY,
+            },
         ])],
     },
     Provider {

@@ -7,7 +7,7 @@
 #
 # The terminal is an interface of sessiond (docs/session-supervision.md): it
 # opens its session through the sessiond.console SEND, and sessiond creates
-# the leader (the shell sessiond's recipe names), so the terminal holds no
+# the leader (the shell the console profile names), so the terminal holds no
 # process handle and needs no namespace. sessiond ends the terminal's sessions
 # when the terminal ends, whatever ends it, so svcmgr supervises it:
 # `restart = on_failure`, `critical = no`.

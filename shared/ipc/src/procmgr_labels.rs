@@ -261,7 +261,10 @@ pub const CREATE_CONTAIN: u64 = 1 << 35;
 /// read-only data) shared with the binary's other instances, from one
 /// memmgr memory object, and only its writable segments are its own; with
 /// it, every segment is loaded into frames of the child's own, as for a
-/// pinned child, which shares nothing. A key-holding service asks for it:
+/// pinned child, which shares nothing. On a [`SESSION_CREATOR`] it also
+/// marks the child private-image, a tree attribute every process created
+/// below it inherits: each create from a marked process is loaded private
+/// whatever its label says. A key-holding service asks for it:
 /// text it shares lets the other processes that map it observe, by cache
 /// timing, which of its code runs. Specified
 /// in `services/procmgr/docs/ipc-interface.md` § Label 1: `CREATE_PROCESS`
@@ -740,7 +743,8 @@ pub const ATTACH_FLAG_RESERVE: u64 = 1 << 1;
 /// IOMMU driver, through which a core is written, and by the log sink,
 /// which the dump's outcome line and every process's log output wait on
 /// while the dump holds its threads. No data, no caps. Replies `SUCCESS`,
-/// `UNAUTHORIZED` on a [`PROCESS_HANDLE`] badge, or `INVALID_BADGE` when
+/// `UNAUTHORIZED` on a [`PROCESS_HANDLE`] badge or from a process of a tree
+/// marked no-opt-out ([`TREE_NO_OPT_OUT`]), or `INVALID_BADGE` when
 /// the badge names no live process. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § `DECLARE_NO_CORE`.
 pub const DECLARE_NO_CORE: u64 = 26;
@@ -811,7 +815,8 @@ pub const REGISTERED_THREADS_MAX: usize = 16384;
 /// debug-authority holder: the debug port's driver and every
 /// debug-authority holder. No
 /// data, no caps. Replies `SUCCESS`; `UNAUTHORIZED` on a
-/// [`PROCESS_HANDLE`] badge; `INVALID_BADGE` when the badge names no live
+/// [`PROCESS_HANDLE`] badge, or from a process of a tree marked no-opt-out
+/// ([`TREE_NO_OPT_OUT`]); `INVALID_BADGE` when the badge names no live
 /// process, or one memmgr holds no record of; or `OUT_OF_MEMORY` when the call to memmgr
 /// failed. Either failure declares nothing: the caller stays debuggable.
 /// Specified in
@@ -2875,11 +2880,16 @@ pub fn install_step(child: u64, round: u64) -> crate::IpcMessage
 /// ([`SESSION_CREATOR`]) carrying [`SESSION_RIGHT_CONFIGURE_TREE`], cap[0] a
 /// handle naming the process (any kind whose identity is a process badge,
 /// whatever its rights), `data[0]` the round ([`TreeRound`]):
-/// [`TREE_JOB_ROOT`] stages the job-root mark, [`TREE_COMMIT`] applies what
-/// the rounds staged. procmgr deletes the handle. A commit that applies the
+/// [`TREE_JOB_ROOT`] stages the job-root mark, [`TREE_NO_OPT_OUT`] the
+/// no-opt-out mark, [`TREE_COMMIT`] applies what the rounds staged. procmgr
+/// deletes the handle. A commit that applies the
 /// mark replies cap[0], the process's job root: a SEND of kind [`JOB_ROOT`]
 /// with every right of [`JOB_ROOT_RIGHTS`], whose identity is the process's
 /// badge; from then on each create of the process starts a job of its own.
+/// A commit that applies the no-opt-out mark marks the process, and every
+/// process created below it inherits the mark: procmgr refuses
+/// [`DECLARE_NO_DEBUG`] and [`DECLARE_NO_CORE`] from a marked process, and a
+/// restore whose checkpoint carries either declaration on a marked creator.
 /// Refusals, in the order procmgr checks them: `INVALID_ARGUMENT` for a
 /// round the decoder refuses or a cap that is no handle naming a process;
 /// `INVALID_BADGE` when the handle names no live process; `UNAUTHORIZED`
@@ -2894,6 +2904,9 @@ pub const CONFIGURE_TREE: u64 = 51;
 pub const TREE_JOB_ROOT: u64 = 1;
 /// [`CONFIGURE_TREE`] round: apply the staged attributes; no round follows.
 pub const TREE_COMMIT: u64 = 2;
+/// [`CONFIGURE_TREE`] round: stage the no-opt-out mark, which the tree
+/// inherits: no process of it may declare itself undebuggable or core-less.
+pub const TREE_NO_OPT_OUT: u64 = 3;
 
 /// One [`CONFIGURE_TREE`] round, as [`TreeRound::decode`] reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2903,13 +2916,16 @@ pub enum TreeRound
     JobRoot,
     /// [`TREE_COMMIT`].
     Commit,
+    /// [`TREE_NO_OPT_OUT`].
+    NoOptOut,
 }
 
 impl TreeRound
 {
     /// The round `req` carries, or `None`, which procmgr refuses
-    /// `INVALID_ARGUMENT`: exactly one data word, [`TREE_JOB_ROOT`] or
-    /// [`TREE_COMMIT`], and exactly one cap, the handle naming the process.
+    /// `INVALID_ARGUMENT`: exactly one data word, [`TREE_JOB_ROOT`],
+    /// [`TREE_COMMIT`] or [`TREE_NO_OPT_OUT`], and exactly one cap, the handle
+    /// naming the process.
     #[must_use]
     pub fn decode(req: &crate::IpcMessage) -> Option<Self>
     {
@@ -2922,6 +2938,7 @@ impl TreeRound
         {
             TREE_JOB_ROOT => Some(Self::JobRoot),
             TREE_COMMIT => Some(Self::Commit),
+            TREE_NO_OPT_OUT => Some(Self::NoOptOut),
             _ => None,
         }
     }
@@ -2934,6 +2951,7 @@ impl TreeRound
         {
             Self::JobRoot => TREE_JOB_ROOT,
             Self::Commit => TREE_COMMIT,
+            Self::NoOptOut => TREE_NO_OPT_OUT,
         }
     }
 }

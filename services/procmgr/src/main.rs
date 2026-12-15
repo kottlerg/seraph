@@ -1124,6 +1124,15 @@ fn dispatch_debug(
     if label == procmgr_labels::DECLARE_NO_DEBUG
     {
         release_caps(req.caps());
+        // A process of a tree marked no-opt-out declares nothing; the mark
+        // never changes once the process starts, so the check holds after
+        // the lock.
+        let allowed = tables.lock().table.opt_out(req.badge);
+        if let Err(code) = allowed
+        {
+            reply.set_status(code);
+            return;
+        }
         handle_declare_no_debug(req.badge, ipc_buf, tables, memmgr_ep, reply);
         return;
     }
@@ -1155,13 +1164,11 @@ fn dispatch_debug(
             release_caps(req.caps());
             // The mark is read by `ATTACH_PROCESS` alone
             // (`services/procmgr/docs/ipc-interface.md` § `DECLARE_NO_CORE`).
-            let code = if table.declare_no_core(req.badge)
+            let code = match table.opt_out(req.badge)
             {
-                procmgr_errors::SUCCESS
-            }
-            else
-            {
-                procmgr_errors::INVALID_BADGE
+                Err(code) => code,
+                Ok(()) if table.declare_no_core(req.badge) => procmgr_errors::SUCCESS,
+                Ok(()) => procmgr_errors::INVALID_BADGE,
             };
             reply.set_status(code);
         }
@@ -1655,8 +1662,9 @@ fn derive_attach_page(
 /// registered from the crash endpoint and from any debugger
 /// (`process::unbind_declared`), and release the registered threads; the
 /// runtime copies a binding, unbound, onto the threads it spawns after. Reply
-/// `SUCCESS`, `INVALID_BADGE` when the badge names no live process, or
-/// `OUT_OF_MEMORY` when the mark failed
+/// `SUCCESS`, `INVALID_BADGE` when the badge names no live process,
+/// `UNAUTHORIZED` from a process of a tree marked no-opt-out (checked first,
+/// so nothing is marked), or `OUT_OF_MEMORY` when the mark failed
 /// (`services/procmgr/docs/ipc-interface.md` § `DECLARE_NO_DEBUG`).
 fn handle_declare_no_debug(
     badge: u64,
@@ -2557,6 +2565,7 @@ fn resolve_create_sched(
         contained: label & procmgr_labels::CREATE_CONTAIN != 0,
         fatal,
         on: process_table::CreateOn::Other,
+        private_image: label & procmgr_labels::CREATE_PRIVATE_IMAGE != 0,
     })
 }
 
@@ -3617,7 +3626,9 @@ fn read_object(
 /// body's release ([`process::ServedBody::check`]), and load the body
 /// (`process::create_process_from_bytes`), its read-only segments shared with
 /// the binary's other instances unless the label sets
-/// `procmgr_labels::CREATE_PRIVATE_IMAGE`. The buffer goes back to memmgr
+/// `procmgr_labels::CREATE_PRIVATE_IMAGE` or the creator carries the
+/// private-image tree attribute
+/// (`process_table::ProcessTable::creates_private`). The buffer goes back to memmgr
 /// before the registration settles. Single exit: any failure, a refused
 /// signature among them, creates nothing and releases what it took.
 ///
@@ -3684,6 +3695,16 @@ fn create_child(
             restore::Source::open(handle, ctx.memmgr_ep, ctx.self_aspace, mms.cap(), ipc_buf)
         })
         .transpose()?;
+    // A checkpoint that declares its process undebuggable or core-less is not
+    // restored below a creator of a tree marked no-opt-out, whose processes
+    // may make neither declaration (`procmgr_labels::TREE_NO_OPT_OUT`).
+    if source
+        .as_ref()
+        .is_some_and(|s| s.layout().checkpoint.declarations != 0)
+        && let Err(code) = ctx.tables.lock().table.opt_out(sched.creator)
+    {
+        return Err(code);
+    }
 
     // The child's checked copy of the argv and env, on its account; a
     // malformed blob refuses the create here.
@@ -3714,8 +3735,10 @@ fn create_child(
         creator_ep: request.creator_ep,
         relay: request.relay,
         argv_env,
-        // A checkpoint of a private image restores private.
+        // A checkpoint of a private image restores private, and a creator
+        // that carries the private-image tree attribute creates private.
         sharing: if source.as_ref().is_some_and(restore::Source::private_image)
+            || ctx.tables.lock().table.creates_private(sched.creator)
         {
             process::Sharing::Private
         }

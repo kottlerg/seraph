@@ -39,20 +39,21 @@ Elsewhere:
 ## Implementation Status
 
 § Today states the system as built. Elsewhere, what the code builds today is stated as fact (the
-procmgr mechanism of § procmgr Mechanism but the tree attributes of its last item, the attribution
-to a session's node, the stop sources and oomd's order), and the parts below state design intent,
+procmgr mechanism of § procmgr Mechanism but the tree attributes of its last item other than the
+job-root mark, the no-opt-out mark and the private-image attribute, the attribution to a session's
+nodes, the profiles and image policy sessiond reads, the sessions it starts as they name, the stop
+sources and oomd's order), and the parts below state design intent,
 not yet implemented, each under the Issue that builds it; the PR that builds a part removes its row.
 
 | Part | Issue |
 |---|---|
-| Profiles and image policy: sessions started as profiles name them, interface binding, the budget split, the image-policy rank, the restart charge of a stop, the leader observed through procmgr's observation, the terminate code and the grace of the shutdown step (§ Profiles, § sessiond, § Attribution, § Session end) | #2135 |
 | Owners of image profiles and the owner registry (§ Profiles) | #2136 |
 | Server-session endpoints (§ Per-session endpoints) | #2137 |
 | The session's vfsd endpoint and the loss of owners' storage (§ Per-session endpoints, § Session end) | #2138 |
 | The view service and the test profile (§ A session's services, § Profiles) | #2141 |
 | The recovery console and `persist = none` (§ Profiles) | #2142 |
 | The configuration reader and machine profiles, the reader as a stop candidate (§ The configuration reader, § Stop Sources) | #2156 |
-| Server sessions started from profiles, and the slots reserved for their restarts (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
+| Server sessions: an app or a hidden entry as a server's leader, its declared endpoints kept across its restarts, and the slots reserved for those restarts (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
 | The session's log endpoint and the per-tree log source (§ Per-session endpoints) | #2159 |
 | Every leader an app (§ Sessions) | #2151 |
 | The hangup on an interface's death, its grace and detach (§ Session end) | #1235 (v0.3.0) |
@@ -63,20 +64,22 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 
 ## Today
 
-The system runs with no profile and no owner, and the terminal is the only interface through which
-a person starts a program:
+The system runs with image profiles and image policy but no owner, and the terminal is the only
+interface through which a person starts a program:
 
-- sessiond runs in operator mode ([services/sessiond/README.md](../services/sessiond/README.md)).
-  The terminal opens an operator session through its `sessiond.console` seed, and sessiond creates
-  the leader, the shell its recipe's `argv` names, on its session-creator capability, contained and
-  charged to the session's node. The leader receives sessiond's own recipe namespace, the system
-  root in the default image. The terminal holds no process handle and no namespace; svcmgr
+- sessiond reads the image profiles and image policy at start and starts each session as its
+  profile names it ([services/sessiond/README.md](../services/sessiond/README.md)). The default
+  image holds one profile, `console`, which image policy binds to the console and whose leader is
+  the shell by path. The terminal opens a session of it through its `sessiond.console` seed, and
+  sessiond creates the leader on its session-creator capability, contained and charged to the
+  session's jobs node. The leader receives sessiond's own recipe namespace, the system root in the
+  default image. The terminal holds no process handle and no namespace; svcmgr
   supervises it (`restart = on_failure`), and when the leader ends it opens a new session
   ([services/terminal/README.md](../services/terminal/README.md)).
 - The shell starts each external command with std `Command`: a job of the session, whose process
   handle the shell holds as its creator ([programs/shell/README.md](../programs/shell/README.md)).
-- An interface's death ends its sessions at once, and pwrmgr's shutdown step ends every session at
-  once (§ Session end).
+- An interface's death ends its sessions at once (§ Session end). pwrmgr's shutdown step posts
+  the terminate code to every session's leader and waits up to the grace of its profile.
 -  sessiond is the one stop source of the program class in the default image, and serves oomd's list
   and stop on its stop endpoint, apart from its service endpoint. oomd, the holder of svcmgr's stop
   authority, stops a session's job, then a whole session, before any service that opted in, when
@@ -339,8 +342,7 @@ terminal does.
   it to open sessions again (`RESUME_SESSIONS`). It posts the terminate code to every session and
   waits for their ends, at most the profile's `hangup_grace` clamped to image policy's
   `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS`, and then destroys each leader still
-  running. The terminate code and the wait are design intent (#2135): today sessiond destroys every
-  leader at once.
+  running.
 - **sessiond's death.** procmgr destroys every session with it, servers and clients alike. The
   teardown of sessiond's CSpace revokes nothing ([Capability Model](capability-model.md)
   § Revocation), so the restarted sessiond's first request over each session-minter capability
@@ -486,8 +488,8 @@ the one class, and sessiond its one source.
   destroys the leader, which ends the session. The reader as a candidate is design intent (#2156).
 - **Rank encoding.** A job of a session ranks `r` and the session `2^32 + r`, where `r < 2^32` is
   the rank image policy gives the session's profile, so no session ranks below any job
-  (`stop_labels::rank_job`, `rank_session`). Until image policy gives it (#2135), `r` is 0 for
-  every session: a job ranks `RANK_JOB` (0) and a session `RANK_SESSION` (`2^32`).
+  (`stop_labels::rank_job`, `rank_session`). A profile image policy gives no rank has `r` 0: its
+  jobs rank `RANK_JOB` (0) and its sessions `RANK_SESSION` (`2^32`).
 - **Order.** oomd stops one candidate per cooldown, as #1098 sets: the program class before the
   service class, and within a class the lowest rank first, then the most subtree pages, ties to the
   earlier source and then the earlier entry. A rank orders candidates within the class its source
@@ -504,8 +506,7 @@ the one class, and sessiond its one source.
 
 | Profile | Preset | Interface | Leader | Issue |
 |---|---|---|---|---|
-| Operator (today) | interactive | terminal | shell, by path | #1233 |
-| Console | interactive | terminal | shell | #2135, #2151 |
+| Console | interactive | terminal | shell, by path until it is an app | #2151 |
 | Recovery console | interactive | terminal; the only profile while `/data/owners` is absent | shell | #2142 |
 | Test profile, test images only | interactive, with no interface | none: sessiond starts it | usertest | #2141 |
 | Server | server | none | an app, possibly a hidden entry | #2157 |

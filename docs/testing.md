@@ -105,7 +105,6 @@ conventions, and states as fact what its part makes so.
 
 | Part | Issue |
 |---|---|
-| The services layer's sessions from staged profiles, and sessiond's profile refusals | [#2135](https://github.com/kottlerg/seraph/issues/2135) |
 | usertest leading the test-profile session, the test-image exception, the interim views, the testers' fixtures off `/data` | [#2141](https://github.com/kottlerg/seraph/issues/2141) |
 | usertest launching test apps through the view service | [#2144](https://github.com/kottlerg/seraph/issues/2144) |
 | The job-leader fixture app's session, and no fixture launcher | [#2146](https://github.com/kottlerg/seraph/issues/2146) |
@@ -144,8 +143,9 @@ images and the layer rules above are unchanged.
   by a boot of an image that holds test features, as § Signature refusals holds for signatures:
   procmgr's at `READ_APP_FILE` and `CREATE_FROM_APP`, by svctest's procmgr phases on the refusal
   fixtures ([services/svctest/README.md](../services/svctest/README.md) § Fixtures);
-  sessiond's at profile validation and at an open, by svctest on the services layer's profiles
-  (#2135); the view service's composition and launch refusals, by svctest on a second test set and
+  sessiond's at profile validation and at an open, by svctest's `sessiond_profiles` and
+  `sessiond_operator` phases on the services layer's profiles; the view service's composition and
+  launch refusals, by svctest on a second test set and
   by usertest on the test apps (#2141, #2144). A refusal no boot can reach is a host test, and the
   PR that adds it says so ([coding-standards.md](coding-standards.md#d-testing-invariants) § D).
 - **Parsers.** The image inputs the model stages, the services layer's profiles and image policy and
@@ -159,7 +159,7 @@ images and the layer rules above are unchanged.
   in a session. svctest's procmgr phases launch the services layer's fixture apps from its test sets
   through `CREATE_FROM_APP`, the checks of procmgr's that need no view service. The svctest
   and ubench images' sessions are started by sessiond from the services layer's profiles and image
-  policy, which their staging puts over the image's, and are led by the `leader` fixture (#2135).
+  policy, which their staging puts over the image's, and are led by the `leader` fixture.
   The job-leader fixture app leads a session of a services-layer profile of its own, and svctest's
   phases that launch apps inside a job launch them through it and the view service (#2146).
   svctest's server-session phases run a server fixture app of the services layer's test sets
@@ -454,10 +454,12 @@ the services-layer and harness images also carries a decoy copy of the data part
 Under `/system/tests/apps/` are the test sets and their stores, each store a directory beside its
 set named as the set without `.set`: the services layer's `fixtures.set` and `composition.set`,
 and under `/system/tests/apps/programs/` the programs layer's `usertest.set`
-(§ Harnesses in sessions). Design intent; not yet implemented (§ Harnesses in sessions): the
+(§ Harnesses in sessions). The
 services layer's profiles and image
-policy, the test profile, and sessiond's usertest-image recipe are test features, each present where
-sessiond or svcmgr reads it only in the image its harness stages (#2135, #2141). `test.txt`, the
+policy, kept under `system/config/sessiond/tests/` and staged over the image's, are test features,
+present only in the image their harness stages. Design intent; not yet implemented (§ Harnesses in
+sessions): the test profile and sessiond's usertest-image recipe are test features too, each present
+only in the image its harness stages (#2141). `test.txt`, the
 fixture svctest and the `shell` tester share, is `/system/tests/data/test.txt`. No
 tester names `/data`: the command-line testers make their fixture directories in the working
 directory usertest starts them in (#2141). From #2151 usertest and the testers are test apps of the
@@ -489,7 +491,7 @@ rootfs/system/config/svcmgr/
 │   ├── svctest.svc
 │   ├── usertest.svc
 │   ├── ubench.svc            # userspace benchmark suite; staged by the `bench` cell
-│   ├── sessiond.svc          # sessiond: fixture leader, sessiond.deny; staged with svctest, ubench
+│   ├── sessiond.svc          # sessiond: hold, sessiond.deny; staged with svctest, ubench
 │   ├── crasher.svc           # restart-path fixture; co-staged with svctest
 │   ├── crasher-worker.svc    # worker-fault restart fixture; co-staged with svctest
 │   ├── crasher-boot.svc      # death-before-bootstrap fixture; co-staged with svctest
@@ -546,8 +548,9 @@ cargo xtask run --test-devices
 remove from `/system/config/svcmgr/services/` every recipe that names a file of the programs layer
 (the default sessiond among them), and the autostarted terminal's `terminal.svc` by name, and stage
 sessiond's test recipe
-(`tests/sessiond.svc`), whose session leader is the fixture
-`/system/tests/fixtures/programs/leader`, over the default one. The pack then writes a
+(`tests/sessiond.svc`) over the default one, and the services layer's profiles and image policy,
+from `/system/config/sessiond/tests/`, over the image's, whose profiles name the fixture
+`/system/tests/fixtures/programs/leader` as the session leader. The pack then writes a
 services-layer image, which holds no file of the programs layer (`/programs/`,
 `/system/tests/programs/`, `/system/tests/usertest`, and every recipe that names one,
 `/system/config/svcmgr/tests/usertest.svc` among them), whenever the staged services hold
@@ -1452,7 +1455,7 @@ device cell of the local and release host runs (Coverage tiers below).
 
 Every verifier of [signing.md](signing.md) § Which Stage Verifies What refuses an object that
 does not verify, and a refusal path no boot takes is not shown to work. `cargo xtask test signing
-[--arch] [--release]` (both arches) boots the current sysroot fourteen times from disk images that
+[--arch] [--release]` (both arches) boots the current sysroot sixteen times from disk images that
 carry objects no build makes, written in place of the sysroot's files at pack time, so the
 sysroot itself is never changed:
 
@@ -1535,6 +1538,13 @@ sysroot itself is never changed:
 14. `prefix-module`: the `chain` boot's bootloader, and the bundle's
     `/system/services/drivers/virtio-blk` entry signed in its roles under the certificate with a
     prefix. The bootloader refuses the entry, `Failed(Prefix)`.
+15. `policy-boot-role`: sessiond's image policy, `/system/config/sessiond/policy.conf`, signed by
+    the build's key in boot-configuration alone, not the configuration role sessiond reads it in.
+    procmgr refuses it at sessiond's verified read (`Failed(Role)`), sessiond reports that no
+    interface opens a profile, the terminal reports its open of the console profile refused, and the
+    boot reaches the terminal's READY line.
+16. `policy-machine-role`: as `policy-boot-role`, the image policy signed in
+    machine-configuration alone.
 
 A boot passes when every line it owes appears, and fails on any other refusal or fatal line, or at
 its deadline. The images are packed again from the sysroot afterwards, whatever the outcome. See
@@ -2066,7 +2076,11 @@ svctest's `sessiond_operator` phase checks sessiond's operator interface, its ga
 label its endpoint does not serve and of a missing right (`END_SESSIONS` and `RESUME_SESSIONS` among
 them), its stop endpoint answering `LIST_CANDIDATES` while a held `REGISTER_INTERFACE` waits, and 20
 sessions at once; oomd is a default service, which every svctest boot stages, and every svctest boot
-stages sessiond's test recipe in place of its default one, which names the `leader` fixture
+stages
+sessiond's test recipe
+in place of its default one, and the
+services layer's profiles and image
+policy over the image's, whose profiles name the `leader` fixture
 (`/system/tests/fixtures/programs/leader`) as the
 session leader. The `reserve-creator` fixture (`reserve-creator.svc`, `reserve = yes`) is in both
 sets: svctest's `logd_reserve` phase has it make a `CREATE_FROM_FILE | CREATE_RESERVE` of
@@ -2093,7 +2107,7 @@ CI matrix cells follow these rules per boot. The `usertest` cell boots `usertest
 present), `cargo xtask test --cell usertest --lanes 3` runs the cell's cases in three lanes side by
 side, each lane on its own copy of the checkout and its cases one after another in the registry's
 order ([xtask/README.md § Cells](../xtask/README.md#cells)): the `terminal` case's boot, the
-`pstore-logd` case's three boots, the `signing` case's fourteen boots, the `dma-confinement` case's
+`pstore-logd` case's three boots, the `signing` case's sixteen boots, the `dma-confinement` case's
 two boots, the `rollback` case's three boots, the `enrolment` case's twenty-three boots, the
 `secureboot` case's five boots, the `wedge` case's boots (two on x86_64, four on riscv64), on x86_64
 the `vmgenid` case's save/restore boot pair, the `storage-roles` case's five boots, the `blk-stall`

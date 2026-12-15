@@ -953,5 +953,3 @@ Handling](fault-handling.md#delivery-resume-and-kill)).
 [`.svc` Service Definitions](../services/svcmgr/docs/service-definitions.md),
 [shared/elf/README.md](../shared/elf/README.md), [shared/log/README.md](../shared/log/README.md),
 [shared/process-layout/README.md](../shared/process-layout/README.md)
-
-

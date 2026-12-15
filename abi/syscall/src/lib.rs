@@ -1851,9 +1851,11 @@ const _: () = assert!(MAP_EXECUTABLE == RIGHTS_MEM_EXECUTE);
 //
 // The exit reason is the value a death notification delivers (the payload word
 // of its two-word entry) when a thread dies or an address space ends. It is a single flat
-// space partitioned into disjoint ranges. The kernel's record cannot be forged:
-// `SYS_ASPACE_EXIT` saturates its code into the voluntary range. procmgr posts
-// `EXIT_KILLED` for an `EXIT_AS` end not stated as a voluntary exit
+// space partitioned into disjoint ranges. No exit code a process gives records a
+// fault or kill reason: `SYS_ASPACE_EXIT` saturates its code into the voluntary
+// range. Object teardown records `EXIT_KILLED` for the threads a process's own
+// `EXIT_AS` leaves running too, and procmgr posts it for an `EXIT_AS` end not
+// stated as a voluntary exit
 // (docs/process-lifecycle.md § Exit reason):
 //
 //   | Reason            | Class               | Meaning                            |

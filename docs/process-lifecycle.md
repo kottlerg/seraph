@@ -742,11 +742,15 @@ delivery, fault delivery, a death post) keeps that source live until its wake co
 The kernel records a single **exit reason** at death, every value of which fits
 32 bits, and delivers it whole, as the payload word of the death entry, through the
 thread death-observer surface. It is a flat space partitioned into disjoint ranges, defined once in
-`syscall_abi`. The kernel's record cannot be forged: `sys_aspace_exit` saturates its code into the
-voluntary range, so no process makes the kernel record a fault or kill reason. The reason procmgr
-posts for an end a process stated by `EXIT_AS` (§ Jobs and Job Control) is the process's own
-statement and never a fault reason: a stated end other than a voluntary exit is posted as
-`EXIT_KILLED`, and the process's observers alone are told that the end was stated
+`syscall_abi`. No exit code a process gives records a fault or kill reason: `sys_aspace_exit`
+saturates its code into the voluntary range. The kernel records a fault reason only for a fault it
+took, a run-limit fault included, and `EXIT_KILLED` only for a thread still running when an object
+teardown stopped it. procmgr's teardown follows a process's own `EXIT_AS` (§ Jobs and Job Control),
+which leaves every thread of it running, as well as a destroy, so a kernel-recorded `EXIT_KILLED`
+does not show that the process was ended from outside. The reason procmgr posts for an end a process
+stated by `EXIT_AS` is the process's own statement and never a fault reason: a stated end other than
+a voluntary exit is posted as `EXIT_KILLED`, and the process's observers alone are told that the end
+was stated
 ([procmgr's IPC interface](../services/procmgr/docs/ipc-interface.md#label-48-exit_as)
 § Label 48: `EXIT_AS`):
 

@@ -24,14 +24,12 @@
 //!   the caller's own cause;
 //! - a destroy of a stopped process ends it, its end posted as a destroy;
 //! - a `SNAPSHOT` of a stopped process, and a `CHECKPOINT` of one at its
-//!   quiesce point, complete and leave it stopped: the `CONTINUE` after
-//!   either is answered `SUCCESS` and posted, which procmgr does only while
-//!   its stop's hold stands;
+//!   quiesce point, complete and leave it stopped: the child writes no line
+//!   until the `CONTINUE`, which is answered `SUCCESS` and posted;
 //! - stops and continues racing captures of the same process are each
 //!   answered `SUCCESS` and posted before their reply, and each capture
-//!   `SUCCESS`: a continue releases no capture's hold, or a later stop
-//!   would ride none and its continue be refused `SPACE_HELD`; and the
-//!   last stop stands once the captures beside it have ended;
+//!   `SUCCESS`; the last stop stands once the captures beside it have
+//!   ended, the child writing no line until its `CONTINUE`;
 //! - a process takes `OBSERVERS_MAX` observers, each posted its end, and
 //!   refuses the next `LIMIT`; `OBSERVE` of a cap that is no event queue
 //!   POST is refused `INVALID_ARGUMENT`, and `STOP` and `OBSERVE` on the
@@ -538,9 +536,16 @@ fn captures(authority: u64)
     stop(handle, &queue);
     let reply = snapshot(authority, badge, Some(account()), PHASE);
     expect_captured(&reply, "SNAPSHOT of a stopped process");
-    resume(handle, &queue, "after a SNAPSHOT");
     child.say("quiesce 10");
-    assert_eq!(child.line("quiescing"), "quiescing");
+    assert_eq!(
+        line_once_resumed(
+            &mut child,
+            handle,
+            &queue,
+            "quiescing line after a SNAPSHOT"
+        ),
+        "quiescing"
+    );
     assert_eq!(child.line("snapshot outcome"), "not-captured");
 
     // A CHECKPOINT of a stopped process at its quiesce point leaves it
@@ -553,12 +558,22 @@ fn captures(authority: u64)
         "{PHASE}: the checkpoint of a stopped process is incomplete"
     );
     drop(checkpoint);
-    resume(handle, &queue, "after a CHECKPOINT");
-    assert_eq!(child.line("checkpoint outcome"), "captured");
+    assert_eq!(
+        line_once_resumed(
+            &mut child,
+            handle,
+            &queue,
+            "checkpoint outcome after a CHECKPOINT"
+        ),
+        "captured"
+    );
 
     race(authority, badge, handle, &queue);
     child.say("quiesce 10");
-    assert_eq!(child.line("quiescing"), "quiescing");
+    assert_eq!(
+        line_once_resumed(&mut child, handle, &queue, "quiescing line after the race"),
+        "quiescing"
+    );
     assert_eq!(child.line("race outcome"), "not-captured");
 
     observer_bound(handle, &queue);
@@ -587,8 +602,7 @@ fn stop(handle: u64, queue: &Queue)
 
 /// `CONTINUE` the stopped process `handle` names (`what`), and require
 /// the continue answered `SUCCESS` and posted: procmgr posts a continue only
-/// of a stop that stands, and answers `SPACE_HELD` when the kernel holds no
-/// hold for it to release.
+/// of a stop its record holds.
 fn resume(handle: u64, queue: &Queue, what: &str)
 {
     expect_label(
@@ -601,6 +615,31 @@ fn resume(handle: u64, queue: &Queue, what: &str)
         (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_REQUESTED, 0),
         &format!("the continue {what}"),
     );
+}
+
+/// The quiescer's next line (`what`), read while the process `handle`
+/// names is stopped: the child writes none within [`STOPPED_FOR`], so it
+/// does not run, and writes it once `resume` has continued it.
+fn line_once_resumed(child: &mut Quiescer, handle: u64, queue: &Queue, what: &str) -> String
+{
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+
+    std::thread::scope(|scope| {
+        let (sent, line) = channel();
+        scope.spawn(move || {
+            let _ = sent.send(child.line(what));
+        });
+        assert!(
+            matches!(
+                line.recv_timeout(STOPPED_FOR),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "{PHASE}: the stopped quiescer wrote its {what}"
+        );
+        resume(handle, queue, what);
+        line.recv_timeout(Duration::from_millis(WAIT_MS))
+            .unwrap_or_else(|e| panic!("{PHASE}: no {what} once continued ({e})"))
+    })
 }
 
 /// Require `reply` (`what`) to be a capture's `SUCCESS`, and release
@@ -658,8 +697,8 @@ fn checkpoint_while_stopped(handle: u64, queue: &Queue) -> std::os::seraph::chec
 
 /// Stops and continues on one thread, racing `SNAPSHOT`s of the same
 /// process on this one: every request is answered `SUCCESS`, every stop
-/// and continue is posted before its reply, the last stop still stands
-/// when the captures beside it have ended, and the process is left running.
+/// and continue is posted before its reply, and the process is left stopped
+/// by the last stop.
 fn race(authority: u64, badge: u64, handle: u64, queue: &Queue)
 {
     use std::sync::Arc;
@@ -718,8 +757,6 @@ fn race(authority: u64, badge: u64, handle: u64, queue: &Queue)
         failure, None,
         "{PHASE}: a stop or a continue racing {captures} captures (round, label, answer)"
     );
-    // The last stop stands once the captures beside it have ended.
-    resume(handle, queue, "after the captures that raced the last stop");
     queue.expect_none("after the race");
 }
 

@@ -2188,7 +2188,8 @@ The request gate admits it as `STOP` (§ Label 41). A `CONTINUE` ends a stop wha
 
 **Reply (success):** `SUCCESS`. A continue that took effect is posted to the process's observers as
 a continue with `OBSERVE_CAUSE_REQUESTED`, before the reply; a continue of a process not stopped
-posts nothing.
+posts nothing. A release the kernel refuses, of a space whose teardown began, commits as made: the
+continue is answered `SUCCESS` and posted.
 
 **Error codes:**
 
@@ -2196,7 +2197,6 @@ posts nothing.
 |---|---|---|
 | 2 | `OUT_OF_MEMORY` | procmgr's `CSpace` refused the copy of the space's cap the release names; the process stays stopped |
 | 4 | `INVALID_BADGE` | The handle names no live process, one a destroy has marked, or one that ended during the continue |
-| 20 | `SPACE_HELD` | The kernel holds no hold for procmgr to release, or the release was interrupted; nothing changed |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
 
 ### Label 44: `OBSERVE`

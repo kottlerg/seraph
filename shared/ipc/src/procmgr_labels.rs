@@ -1205,7 +1205,10 @@ pub const MAKE_PRIVATE: u64 = 32;
 /// `0`; `UNAUTHORIZED` without the authority; `INVALID_ARGUMENT` without
 /// `caps[0]`; `INVALID_BADGE` when no live process carries the badge, or it
 /// ended during the capture; `NOT_ATTACHABLE` when it declared itself
-/// undebuggable; `SPACE_HELD` when its space is held already; `LIMIT` when
+/// undebuggable; `SPACE_HELD` when another capture of it holds its space, a
+/// hold procmgr did not take does, or the hold was interrupted (a stop
+/// refuses no capture: the capture of a stopped process shares the stop's
+/// hold and leaves it stopped); `LIMIT` when
 /// the max of the account's budget node or of an ancestor refused its frames;
 /// `OUT_OF_MEMORY` when the account refused otherwise or failed a call,
 /// granted a run procmgr refuses, or the object would take more grants than
@@ -2178,7 +2181,8 @@ pub fn launcher_rights_for(kind: Kind, rights: Rights) -> Option<Rights>
 /// a process already stopped is answered `SUCCESS` with nothing posted.
 /// Refusals: `INVALID_BADGE` when the handle names no live process, or the
 /// process ended during the stop; `SPACE_HELD` when a hold procmgr did not
-/// take holds the space. Specified in
+/// take holds the space; `OUT_OF_MEMORY` when procmgr's `CSpace` refused
+/// the copy of the space's cap the hold names. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 41: `STOP`.
 pub const STOP: u64 = 41;
 
@@ -2190,9 +2194,11 @@ pub const STOP: u64 = 41;
 ///
 /// Replies `SUCCESS`, and posts a continue ([`OBSERVE_CAUSE_REQUESTED`]) to
 /// the process's observers; a process not stopped is answered `SUCCESS` with
-/// nothing posted. `INVALID_BADGE` when the handle names no live process.
-/// Specified in `services/procmgr/docs/ipc-interface.md` § Label 42:
-/// `CONTINUE`.
+/// nothing posted; a release the kernel refuses, of a space whose teardown
+/// began, commits as made. `INVALID_BADGE` when the handle names no live
+/// process; `OUT_OF_MEMORY` when procmgr's `CSpace` refused the copy of the
+/// space's cap the release names, the process staying stopped. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 42: `CONTINUE`.
 pub const CONTINUE: u64 = 42;
 
 /// Bind an observer of the process a handle names: `data[0]` is the
@@ -2223,7 +2229,7 @@ pub const OBSERVE: u64 = 44;
 /// Replies `SUCCESS`, and posts a stop ([`OBSERVE_CAUSE_SELF`]) to the
 /// sender's observers; a sender already stopped is answered `SUCCESS` with
 /// nothing posted. `INVALID_BADGE` when the badge names no live process;
-/// `SPACE_HELD` as for [`STOP`]. Specified in
+/// `SPACE_HELD` and `OUT_OF_MEMORY` as for [`STOP`]. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 46: `STOP_SELF`.
 pub const STOP_SELF: u64 = 46;
 

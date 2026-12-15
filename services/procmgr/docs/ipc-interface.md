@@ -15,11 +15,10 @@ procmgr holds the Receive-side capability.
 
 ## Messages
 
-All requests use `SYS_IPC_CALL` (synchronous call/reply). The low 16 bits of the
-message label (`label & 0xFFFF`) select the operation; the create labels carry
-further fields in the upper bits. Data words and capability slots carry
-arguments. The reply label is `procmgr_errors::SUCCESS` (0) or an error code.
-Label numbers, error codes, and query states are defined in
+All requests use `SYS_IPC_CALL` (synchronous call/reply). The low 16 bits of the message label
+(`label & 0xFFFF`) select the operation; the create labels carry further fields in the upper bits.
+Data words and capability slots carry arguments. The reply label is `procmgr_errors::SUCCESS` (0) or
+an error code. Label numbers, error codes, and query states are defined in
 [`procmgr_labels`](../../../shared/ipc/src/procmgr_labels.rs),
 [`procmgr_errors`](../../../shared/ipc/src/procmgr_errors.rs), and
 [`procmgr_process_state`](../../../shared/ipc/src/procmgr_process_state.rs). `START_PROCESS`,
@@ -36,25 +35,60 @@ handle names its child to every label, and refuses `DECLARE_NO_DEBUG`, `DECLARE_
 a badge of that kind with `UNAUTHORIZED`, deleting the caps the request carried: only the process
 itself sends them (§ Label 21, § Label 22, § Label 26, § Label 29, § Label 31, § Label 34).
 `BIND_DEATH_OBSERVER`, `LIST_CHILDREN`, `DESTROY_CHILD` and `CHECKPOINT` are served on a process
-handle only, and refused on any other cap with `UNAUTHORIZED` (§ Label 25, § Process Tree, § Label
-35). A release token is served `RELEASE_HOLD` alone, and `RELEASE_HOLD` is served on no other badge
-(§ Label 3). A badge of a kind procmgr's main endpoint does not define is served no label. Each of
-these refusals is `UNAUTHORIZED`, made before the label is served, and deletes the caps the request
-carried ([docs/capability-model.md](../../../docs/capability-model.md) § Kind and rights pattern).
+handle only, `LIST_CHILDREN` and `DESTROY_CHILD` on a launcher handle too (below), and refused on
+any other cap with `UNAUTHORIZED` (§ Label 25, § Process Tree, § Label 35). A release token is
+served `RELEASE_HOLD` alone, and `RELEASE_HOLD` is served on no other badge (§ Label 3). A badge of
+a kind procmgr's main endpoint does not define is served no label. Each of these refusals is
+`UNAUTHORIZED`, made before the label is served, and deletes the caps the request carried
+([docs/capability-model.md](../../../docs/capability-model.md) § Kind and rights pattern).
 `READ_APP_FILE`, which names its sender too, and `CREATE_FROM_APP` are refused on a badge of any
-kind but the process's own by procmgr's request gate instead, with `ipc::gate::REQUEST_REFUSED`
-(§ Label 38, § Label 39); `QUERY_IDENTITY` is served on the process's own badge and on a process
-handle alone (§ Label 40).
+kind but the process's own by procmgr's request gate instead, with `ipc::gate::REQUEST_REFUSED` (§
+Label 38, § Label 39); `QUERY_IDENTITY` is served on the process's own badge, on a process handle
+and on a launcher handle alone (§ Label 40).
+
+A **launcher handle**, the one handle a `CREATE_FROM_APP` reply carries (§ Label 39), is badged with
+a badge of kind `procmgr_labels::LAUNCHER_HANDLE` (kind 3) whose identity is the child's process
+badge and whose rights are some of the eleven of `procmgr_labels::LAUNCHER_RIGHTS`, below. procmgr
+checks every request on a launcher handle, and every `NARROW` on a badge of any kind, against its
+request gate's handle table (`procmgr_labels::HANDLE_TABLE`) before it reads it, but
+`QUERY_IDENTITY`, which the app table checks (§ Label 40). The table serves a launcher each label
+of the table below whose right it carries, with that label's data words and caps, and refuses any
+other request with `ipc::gate::REQUEST_REFUSED`, deleting its caps, the reason in its data word 0
+([docs/ipc-design.md](../../../docs/ipc-design.md) § Refusal reply): an unknown label for a label it
+has no row for, the labels this section gives the process handle alone (`CONFIGURE_NAMESPACE`,
+`CONFIGURE_CREATOR`, `BIND_DEATH_OBSERVER`, `CHECKPOINT`), the debug labels (§ Crash Endpoint and
+Debug Authority) and an unassigned opcode among them, and a missing right for a label whose right
+it lacks. A launcher
+names its child to each label it is served as a process handle does, and a section below that
+names the process handle as a label's sender names a launcher carrying the label's right too. No
+right of a launcher reaches the child's namespace, its memory or its debugging
+([docs/application-model.md](../../../docs/application-model.md) § Launching).
+
+| Right | Bit | Label it is served |
+|---|---|---|
+| `LAUNCHER_RIGHT_START` | 0 | `START_PROCESS` (§ Label 2): no data word, no cap |
+| `LAUNCHER_RIGHT_DESTROY` | 1 | `DESTROY_PROCESS` (§ Label 8): no data word, no cap |
+| `LAUNCHER_RIGHT_QUERY` | 2 | `QUERY_PROCESS` (§ Label 9): no data word, no cap; and `QUERY_IDENTITY` (§ Label 40) |
+| `LAUNCHER_RIGHT_CONFIGURE_PIPE` | 3 | `CONFIGURE_PIPE` (§ Label 11), before the start: two data words, three caps |
+| `LAUNCHER_RIGHT_OBSERVE` | 4 | None yet: observing the child's ends, stops and continues (design intent, [#2132](https://github.com/kottlerg/seraph/issues/2132)) |
+| `LAUNCHER_RIGHT_LIST_CHILDREN` | 5 | `LIST_CHILDREN` (§ Label 27): one or two data words, no cap |
+| `LAUNCHER_RIGHT_DESTROY_CHILD` | 6 | `DESTROY_CHILD` (§ Label 28): one data word, no cap |
+| `LAUNCHER_RIGHT_STOP` | 7 | None yet: stopping the child (design intent, [#2132](https://github.com/kottlerg/seraph/issues/2132)) |
+| `LAUNCHER_RIGHT_CONTINUE` | 8 | None yet: continuing a stopped child (design intent, [#2132](https://github.com/kottlerg/seraph/issues/2132)) |
+| `LAUNCHER_RIGHT_INTERRUPT` | 9 | None yet: interrupting the child (design intent, [#2132](https://github.com/kottlerg/seraph/issues/2132)) |
+| `LAUNCHER_RIGHT_NARROW` | 10 | `NARROW` (§ Label 45): two data words, no cap |
+
 Labels 14–18 are specified in § `REGISTER_DEATH_EQ`, § `REGISTER_INIT_TEARDOWN`, §
 `INIT_TEARDOWN_DONE`, § `QUERY_INIT_REAP`, and § `QUERY_LIVE_PROCESSES` below, labels 19–24 and 26
 in § Crash Endpoint and Debug Authority, label 25 in § Label 25: `BIND_DEATH_OBSERVER`, labels 27–29
 in § Process Tree, label 30 in § Label 30: `MAKE_RESIDENT`, label 31 in § Label 31: `READ_VERIFIED`,
 label 38 in § Label 38: `READ_APP_FILE`, label 39 in § Label 39: `CREATE_FROM_APP`, label 40 in §
-Label 40: `QUERY_IDENTITY`, label 32 in § Label 32: `MAKE_PRIVATE`, label 33 in §
-Label 33: `SNAPSHOT`, label 34 in § Label 34: `QUIESCE`, label 35 in § Label 35: `CHECKPOINT`, and
-label 36 in § Label 36: `QUERY_RESIDENCY`.
-Labels 4–7 and 10 are unassigned; procmgr replies `UNKNOWN_OPCODE` (`0xFFFF`) to them and to any
-other unknown opcode, and deletes the caps such a request carried (see § Capability Transfer).
+Label 40: `QUERY_IDENTITY`, label 45 in § Label 45: `NARROW`, label 32 in § Label 32:
+`MAKE_PRIVATE`, label 33 in § Label 33: `SNAPSHOT`, label 34 in § Label 34: `QUIESCE`, label 35 in §
+Label 35: `CHECKPOINT`, and label 36 in § Label 36: `QUERY_RESIDENCY`. Labels 4–7 and 10 are
+unassigned; procmgr replies `UNKNOWN_OPCODE` (`0xFFFF`) to them and to any other unknown opcode, and
+deletes the caps such a request carried (see § Capability Transfer); on a launcher handle its
+request gate refuses them first, as above.
 
 Memory-cap allocation is owned by memmgr, not procmgr, per
 [docs/process-lifecycle.md](../../../docs/process-lifecycle.md)
@@ -461,7 +495,7 @@ thread, and starts it.
 
 | Field | Value |
 |---|---|
-| endpoint | Process handle (badged endpoint from the create reply's cap[0]) |
+| endpoint | Process handle (badged endpoint from the create reply's cap[0]), or a launcher handle carrying `LAUNCHER_RIGHT_START` (§ Messages) |
 | label | 2 |
 
 No data words are required — the process is identified by the badge
@@ -849,7 +883,7 @@ parent link is the session model's process tree
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::LIST_CHILDREN` (27) |
-| sent on | the process's handle; any other cap is refused with `UNAUTHORIZED` |
+| sent on | the process's handle, or its launcher handle carrying `LAUNCHER_RIGHT_LIST_CHILDREN` (§ Messages); any other cap is refused with `UNAUTHORIZED` |
 | `data[0]` | `0` to start the walk, `1` to resume after the badge in `data[1]` |
 | `data[1]` | The cursor badge when `data[0]` is `1` |
 | caps | none; procmgr deletes any cap the message carried |
@@ -872,7 +906,7 @@ failed query, reports `0`. Refusals: `INVALID_BADGE` when the handle names no li
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::DESTROY_CHILD` (28) |
-| sent on | the parent's handle; any other cap is refused with `UNAUTHORIZED` |
+| sent on | the parent's handle, or its launcher handle carrying `LAUNCHER_RIGHT_DESTROY_CHILD` (§ Messages); any other cap is refused with `UNAUTHORIZED` |
 | `data[0]` | The badge of one child of the process, as `LIST_CHILDREN` lists it |
 | caps | none; procmgr deletes any cap the message carried |
 
@@ -1865,14 +1899,18 @@ app's own code, run under its identity. The gap the **Reply** below states holds
 procmgr deletes every cap a refused request carried; of an admitted one, the directories once the
 executable is read, and the rest as for `CREATE_FROM_FILE` (§ Label 13).
 
-**Reply (success):** as for `CREATE_FROM_FILE` (data[0] the max the child's budget node took,
-cap[0] the process handle, cap[1] the child's `Thread` cap). This reply is interim: the launcher
-handle of [#2132](https://github.com/kottlerg/seraph/issues/2132) replaces both caps
-([docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Creation from an App). Until it
-does, the creator can rewrite the child's code and registers through these caps before or after
-`START_PROCESS`, so the identity procmgr records (§ Label 40), the hidden-entry rule (step 6) and
-**Own program** hold only against a creator that leaves its child's code as procmgr loaded it
-([docs/threat-model.md](../../../docs/threat-model.md) § Sessions and Apps, Gaps).
+**Reply (success):** data[0] as for `CREATE_FROM_FILE`, the max the child's budget node took;
+cap[0] the child's launcher handle, with every right of `procmgr_labels::LAUNCHER_RIGHTS`
+(§ Messages); and cap[1] the child's node handle, only with `CREATE_NODE_HANDLE`. No process handle
+and no capability of the child's threads reaches the creator, so the creator starts, queries, pipes
+and destroys the child, and cannot replace its namespace, read or write its memory or registers,
+or debug it: the identity procmgr records (§ Label 40), the hidden-entry rule (step 6) and **Own
+program** hold for the code procmgr loaded. The child starts with no namespace, since no label a
+launcher is served installs one; the view installer that gives an app child its view is
+[#2133](https://github.com/kottlerg/seraph/issues/2133)'s (design intent;
+[docs/process-lifecycle.md](../../../docs/process-lifecycle.md) § Creation from an App). The
+creator endpoint the create carries, when it carries one, is the child's way to its creator
+meanwhile.
 
 **Error codes:**
 
@@ -1894,31 +1932,38 @@ does, the creator can rewrite the child's code and registers through these caps 
 `CREATE_FROM_FILE`'s other codes (`INVALID_ELF`, `MAP_FAILED`, `INSUFFICIENT_RIGHTS`,
 `ARGV_ENV_STILL_MAPPED`) apply as they do there.
 
-svctest's `procmgr_app_create` phase creates apps of the test set from their entries, reads each
-child's identity on its handle and has the child read it on its own cap, an interpreted entry's with
-its interpreter's; is refused an interpreted entry sent without its interpreter and an interpreter
-sent for an entry that names none; has a child start a program of its own app, and is refused one
-from svctest, which has no identity, and a path its seal does not list or lists as data; has a
-hidden entry started by a process of its app, and refused from svctest and from a process of
-another app; and creates each refusal fixture, answered as its defect says, and every app whose seal
-verifies, more seals than the cache holds, twice over. Its `procmgr_image_sharing` phase parks an
-app's child created with `CREATE_PRIVATE_IMAGE` and one created without, and writes a page of each
-one's text: the shared one's write is refused, since its text is the image object's, and the private
-one's is made ([services/svctest/README.md](../../svctest/README.md)).
+svctest's `procmgr_app_create` phase creates apps of the test set from their entries, checks that
+each reply carries the launcher handle alone, reads each child's identity on it and has the child
+read it on its own cap, an interpreted entry's with its interpreter's; is refused
+`CONFIGURE_NAMESPACE`, `CHECKPOINT`, `CONFIGURE_CREATOR`, `BIND_DEATH_OBSERVER` and the debug labels
+on a launcher, `START_PROCESS` and `DESTROY_PROCESS` on a launcher narrowed to query, a `NARROW`
+past the sender's rights or to another kind, and a `NARROW` on its own procmgr cap; is refused an
+interpreted entry sent without its interpreter and an interpreter sent for an entry that names none;
+has a child start a program of its own app, and is refused one from svctest, which has no identity,
+and a path its seal does not list or lists as data; has a hidden entry started by a process of its
+app, and refused from svctest and from a process of another app, each child that creates apps taking
+its root from svctest over its creator endpoint; and creates each refusal fixture, answered as its
+defect says, and every app whose seal verifies, more seals than the cache holds, twice over. Its
+`procmgr_image_sharing` phase runs an app's child created with `CREATE_PRIVATE_IMAGE` and one
+created without, each of which writes a page of its own text through its own `Thread` cap: the
+shared one's write is refused, since its text is the image object's, and the private one's is made
+([services/svctest/README.md](../../svctest/README.md)).
 
 ### Label 40: `QUERY_IDENTITY`
 
 Read the identity procmgr recorded on a process created from an app (§ Label 39): the sender's own,
-sent on its own procmgr cap, or its child's, sent on the child's process handle.
+sent on its own procmgr cap, or its child's, sent on the child's process handle or on its launcher
+handle carrying `LAUNCHER_RIGHT_QUERY`.
 
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::QUERY_IDENTITY` (40) |
-| caller's cap | The sender's own procmgr cap, or a process handle |
+| caller's cap | The sender's own procmgr cap, a process handle, or a launcher handle carrying `LAUNCHER_RIGHT_QUERY` |
 | `data[0]` | The record: `IDENTITY_OF_APP` (0) the app's, `IDENTITY_OF_INTERPRETER` (1) the interpreter's of an interpreted entry |
 
-procmgr's request gate admits it on a client badge (kind 0) or a process handle, with exactly one
-data word and no cap, and refuses any other with `ipc::gate::REQUEST_REFUSED`.
+procmgr's request gate (`procmgr_labels::APP_TABLE`) admits it on a client badge (kind 0), a
+process handle, or a launcher handle carrying `LAUNCHER_RIGHT_QUERY`, with exactly one data word and
+no cap, and refuses any other with `ipc::gate::REQUEST_REFUSED`.
 
 **Reply (success):** `procmgr_labels::IdentityAnswer` in the data words. A process with no such
 record (one not created from an app, the un-badged creator among them, or the interpreter of an
@@ -1937,6 +1982,44 @@ hash of the seal procmgr verified, its identifier and its entry, and its flags a
 |---|---|---|
 | 4 | `INVALID_BADGE` | No live process carries the badge |
 | 7 | `INVALID_ARGUMENT` | An unknown selector |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
+
+### Label 45: `NARROW`
+
+Make a narrower handle of the process a launcher handle names: the only way to a handle with fewer
+rights.
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::NARROW` (45) |
+| caller's cap | A launcher handle carrying `LAUNCHER_RIGHT_NARROW` |
+| `data[0]` | The kind of the handle asked for: `procmgr_labels::LAUNCHER_HANDLE` (3) |
+| `data[1]` | Its rights, in that kind's bits (§ Messages) |
+| caps | None |
+
+procmgr's request gate (`procmgr_labels::HANDLE_TABLE`) admits it on a launcher handle carrying
+`LAUNCHER_RIGHT_NARROW`, with exactly two data words and no cap, and refuses any other, on a badge
+of any kind, with `ipc::gate::REQUEST_REFUSED`. `procmgr_labels::NarrowRequest::decode` reads the
+words, and `process_table::narrowed_badge` decides the request under the table lock: the kind must
+be one procmgr narrows to (`procmgr_labels::narrowed_rights`) and the rights within the ones that
+kind defines, else `INVALID_ARGUMENT`; the kind must be the sender's and the rights within the
+sender's, else `UNAUTHORIZED`, so no handle is wider than the one it is made from, equal rights and
+no right being within them; and the sender must name a live process no destroy has marked, else
+`INVALID_BADGE`.
+
+**Reply (success):** cap[0] a SEND on procmgr's endpoint, with the grant right, badged with the kind
+and the rights asked for over the sender's identity: a handle of the same process. procmgr keeps
+nothing for it, so a handle outlives its process as the handle it came from does, every request on
+it then answered as for a process that has gone.
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 2 | `OUT_OF_MEMORY` | The handle could not be derived |
+| 4 | `INVALID_BADGE` | The sender names no live process, or one a destroy has marked |
+| 7 | `INVALID_ARGUMENT` | A kind procmgr does not narrow to, or a right that kind does not define |
+| 13 | `UNAUTHORIZED` | A kind other than the sender's, or a right the sender lacks |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
 
 ### Label 32: `MAKE_PRIVATE`

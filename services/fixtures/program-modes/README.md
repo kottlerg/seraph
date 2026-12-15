@@ -50,11 +50,12 @@ The second argument names the operation:
 | Argv after `program-modes app` | What it does |
 |---|---|
 | `identity <identifier> <entry> [own \| <interpreter> <interpreter entry>]` | Asks procmgr for its own identity on its own procmgr cap (`QUERY_IDENTITY`, § Label 40) and checks the record names the app and entry given; with `own`, that it is flagged as a program of its creator's app; with an interpreter, that the entry is flagged interpreted and the interpreter's record names the interpreter and its entry; without one, that it has no interpreter's record |
-| `create <directory> <pin> <seal hash> <identifier> <entry> <code> [argv]` | Looks up the app's store directory, creates the entry of the app the pin and seal hash (128 hex digits each) and the identifier name, and checks procmgr answers `code`; on `0` (`SUCCESS`) it gives the child its own root, starts it with `argv` after its `program-modes`, waits up to 60 s for its exit, destroys it, and checks it exited 0 |
+| `create <directory> <pin> <seal hash> <identifier> <entry> <code> [argv]` | Takes a root from its creator over its creator endpoint (one bootstrap round), looks up the app's store directory under it, creates the entry of the app the pin and seal hash (128 hex digits each) and the identifier name, and checks procmgr answers `code`; on `0` (`SUCCESS`) it checks the reply carries the launcher handle alone, starts the child on it with `argv` after its `program-modes`, waits up to 60 s for its exit, destroys it, and checks it exited 0 |
 | `own <directory> <path> <code> [argv]` | The same for the program at `path` of its own app (`CREATE_APP_OWN_PROGRAM`), `directory` being its app's store directory |
-| `park` | Sleeps until destroyed, in one blocking call, so a debugger finds its thread in a syscall on a page of its text |
+| `text shared \| private` | Writes a page of its own text back to itself through its own `Thread` cap (`THREAD_MEM_TEXT`): the write must be refused `InvalidState` with `shared`, its text being the shared image's, and made with `private`; otherwise it exits with code 8 |
 
-Every cap a create sends is deleted after it, whatever the outcome.
+Every cap a create sends is deleted after it, whatever the outcome. The child a create starts has no
+namespace, since a launcher handle installs none; the root its creator gives it is all it reaches.
 
 | Exit | When |
 |---|---|
@@ -75,7 +76,7 @@ svctest's `procmgr_app_create` phase (`services/svctest/src/phases/app_create.rs
 apps' entries and has their children run `identity`, `create` and `own`: a hidden entry created by
 a child of its own app and refused to a child of another, a program of a child's own app started
 and a path its seal does not list or lists as data refused. The `procmgr_image_sharing` phase
-creates two `park` children of one entry, one with `CREATE_PRIVATE_IMAGE`, and writes their text
+creates two `text` children of one entry, one with `CREATE_PRIVATE_IMAGE`, each writing its own text
 ([services/svctest/README.md](../../svctest/README.md) § Fixtures).
 
 ---

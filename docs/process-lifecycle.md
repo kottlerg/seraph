@@ -453,8 +453,8 @@ After bootstrap, every process is created by procmgr. The flow:
    ([memmgr memory-pool.md](../services/memmgr/docs/memory-pool.md#memory-objects) § Memory
    objects).
 8. **Procmgr replies to caller.** `CREATE_PROCESS` returns the badged
-   process handle and a thread cap to the original caller, as `CREATE_FROM_FILE` and, until
-   the launcher handle replaces its reply, `CREATE_FROM_APP` do (§ Creation from an App).
+   process handle and a thread cap to the original caller, as `CREATE_FROM_FILE` does;
+   `CREATE_FROM_APP` returns a launcher handle alone (§ Creation from an App).
 9. **Caller sends `START_PROCESS`.** Procmgr runs `thread_configure` +
    `thread_start`; the child's std `_start` registers its IPC buffer,
    bootstraps the heap by calling `REQUEST_MEMORY_CAPS` on its own
@@ -484,11 +484,10 @@ releases every registered thread at the process's teardown
 
 ## Creation from an App
 
-Implementation status: `CREATE_FROM_APP`, the identity it records and `QUERY_IDENTITY` are
-implemented ([procmgr IPC interface](../services/procmgr/docs/ipc-interface.md) § Label 39:
-`CREATE_FROM_APP`, § Label 40: `QUERY_IDENTITY`). Design intent, not yet implemented: the
-launcher-handle reply, by [#2132](https://github.com/kottlerg/seraph/issues/2132); the view
-committed before the start and the session-creator's start of a hidden entry, by
+Implementation status: `CREATE_FROM_APP`, its launcher-handle reply, the identity it records and
+`QUERY_IDENTITY` are implemented ([procmgr IPC interface](../services/procmgr/docs/ipc-interface.md)
+§ Label 39: `CREATE_FROM_APP`, § Label 40: `QUERY_IDENTITY`). Design intent, not yet implemented:
+the view committed before the start and the session-creator's start of a hidden entry, by
 [#2133](https://github.com/kottlerg/seraph/issues/2133); `CREATE_UNSEALED`, by
 [#2158](https://github.com/kottlerg/seraph/issues/2158).
 
@@ -509,14 +508,12 @@ a server profile's leader. A process of an app's own identity may also start any
 of its own seal, the child recorded under that identity. Any process may read its own identity, and
 a creator its child's, through `QUERY_IDENTITY`. procmgr holds no set and decodes no manifest.
 
-The reply is today the process handle and the child's `Thread` cap, as `CREATE_FROM_FILE`'s,
-through which the creator can rewrite the child's code and registers before or after its start, so
-the recorded identity, the hidden-entry rule and the own-program rule hold today only against a
-creator that leaves its child's code as procmgr loaded it ([threat-model.md](threat-model.md)
-§ Sessions and Apps, Gaps). By
-design intent it is a launcher handle alone (§ Jobs and Job Control): no process handle and no
-capability of the child's threads reaches the creator, and procmgr refuses `START` of the child
-until the session's view service has committed its view
+The reply is a launcher handle alone (§ Jobs and Job Control): no process handle and no capability
+of the child's threads reaches the creator, so the recorded identity, the hidden-entry rule and the
+own-program rule hold for the code procmgr loaded. No label a launcher is served installs a
+namespace, so the child starts with none until the view installer of
+[#2133](https://github.com/kottlerg/seraph/issues/2133) gives it its view; by design intent procmgr
+then refuses `START` of the child until the session's view service has committed that view
 ([namespace-model.md](namespace-model.md) § Views). Code no key
 signed is created only as an agent of its creator's identity, through `CREATE_UNSEALED`
 ([application-model.md](application-model.md) § Unsealed agents).
@@ -525,9 +522,13 @@ signed is created only as an agent of its creator's identity, through `CREATE_UN
 
 ## Jobs and Job Control
 
-Implementation status: design intent; not yet implemented. The handle kinds, observation,
-`INTERRUPT` and the stop are built by [#2132](https://github.com/kottlerg/seraph/issues/2132), and
-job ids and the verbs on a job by [#2133](https://github.com/kottlerg/seraph/issues/2133).
+Implementation status: the launcher handle and `NARROW` are implemented, a launcher being served
+`START`, `DESTROY`, `QUERY` (with the identity), `CONFIGURE_PIPE`, `LIST_CHILDREN`, `DESTROY_CHILD`
+and `NARROW` ([procmgr IPC interface](../services/procmgr/docs/ipc-interface.md) § Messages, § Label
+45: `NARROW`). Design intent, not yet implemented: the job-control handle, observation, `INTERRUPT`
+and the stop, with the launcher's `OBSERVE`, `STOP`, `CONTINUE` and `INTERRUPT`, by
+[#2132](https://github.com/kottlerg/seraph/issues/2132), and job ids and the verbs on a job by
+[#2133](https://github.com/kottlerg/seraph/issues/2133).
 
 A job is the set of processes started together for one task, kept whole by procmgr so that it can be
 stopped, continued, interrupted and observed as one, with no process group, signal or foreground

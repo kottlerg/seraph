@@ -121,10 +121,10 @@ use crate::procmgr_labels::{
     CREATE_APP_IDENTIFIER_MAX, CREATE_APP_OWN_PROGRAM, CREATE_APP_PATH_MAX, CREATE_ARGV_ENV,
     CREATE_MEMORY_MAX, CREATE_NAME_MAX, IDENTITY_FLAGS, IDENTITY_RECORDED,
     IDENTITY_REPLY_MAX_WORDS, IdentityAnswer, LIST_CHILDREN_WORDS_PER_ENTRY, LIST_PROCESSES_PAGE,
-    LIST_PROCESSES_WORDS_PER_ENTRY, READ_APP_FILE_MAX_WORDS, READ_APP_FILE_PATH_MAX,
-    READ_APP_FILE_PATH_WORD, READ_VERIFIED_REPLY_WORDS, ReadAppFileRequest, ReadVerifiedReply,
-    ReadVerifiedRequest, create_name, pack_child_entry, pack_list_entry, read_verified_name,
-    unpack_child_entry, unpack_list_entry,
+    LIST_PROCESSES_WORDS_PER_ENTRY, NARROW_WORDS, NarrowRequest, READ_APP_FILE_MAX_WORDS,
+    READ_APP_FILE_PATH_MAX, READ_APP_FILE_PATH_WORD, READ_VERIFIED_REPLY_WORDS, ReadAppFileRequest,
+    ReadVerifiedReply, ReadVerifiedRequest, create_name, pack_child_entry, pack_list_entry,
+    read_verified_name, unpack_child_entry, unpack_list_entry,
 };
 use crate::procmgr_process_state::{EXITED, process_reason};
 use crate::procmgr_snapshot::{
@@ -2686,9 +2686,9 @@ pub(crate) fn client_gates_hold(opcode: u64, raw: u64, more: u16)
 
 /// The request gate's checks on `msg`, badged `badge`: each table of
 /// sessiond's, its service endpoint's, its stop endpoint's and its bootstrap
-/// endpoint's, vfsd's session-minter table, procmgr's app table, and an fs
-/// driver's per-session endpoint table, decides it as [`request_gate_holds`]
-/// says, a badge holding `shape`'s bytes 6 and 7 as
+/// endpoint's, vfsd's session-minter table, procmgr's app table and its
+/// handle table, and an fs driver's per-session endpoint table, decides it
+/// as [`request_gate_holds`] says, a badge holding `shape`'s bytes 6 and 7 as
 /// rights too admitted as one without them, and `shape`'s bytes 2 to 5 read as
 /// two rights sets intersect as [`rights_intersect_holds`] says.
 fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
@@ -2699,6 +2699,7 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
     request_gate_holds(&sessiond_labels::BOOTSTRAP_TABLE, msg, badge, more);
     request_gate_holds(&vfsd_labels::MINTER_TABLE, msg, badge, more);
     request_gate_holds(&crate::procmgr_labels::APP_TABLE, msg, badge, more);
+    request_gate_holds(&crate::procmgr_labels::HANDLE_TABLE, msg, badge, more);
     request_gate_holds(&fs_labels::ENDPOINT_TABLE, msg, badge, more);
     minter_requests_hold(msg, badge);
     fs_endpoint_requests_hold(msg);
@@ -3606,11 +3607,49 @@ pub(crate) fn read_app_file_request_holds(req: &IpcMessage)
 }
 
 /// The checks of procmgr's app requests and replies: `CREATE_FROM_APP`'s app
-/// block and `QUERY_IDENTITY`'s answer.
+/// block, `QUERY_IDENTITY`'s answer, and a launcher's `NARROW`.
 fn app_requests_hold(msg: &IpcMessage)
 {
     create_from_app_request_holds(msg);
     identity_answer_holds(msg);
+    narrow_request_holds(msg);
+}
+
+/// [`NarrowRequest::decode`] takes a request exactly when it carries
+/// [`NARROW_WORDS`] data words, word 0 a kind code `procmgr_labels::narrowed_rights`
+/// gives rights for and word 1 rights within them, and reads them as that
+/// kind and those rights; what it reads, sent again as
+/// [`NarrowRequest::words`] writes it, is read back the same.
+pub(crate) fn narrow_request_holds(req: &IpcMessage)
+{
+    let decoded = NarrowRequest::decode(req);
+    let kind = u8::try_from(req.word(0)).ok().and_then(Kind::from_code);
+    let rights = u16::try_from(req.word(1)).ok().and_then(Rights::from_raw);
+    let expected = match (kind, rights)
+    {
+        (Some(kind), Some(rights)) if req.word_count() == NARROW_WORDS =>
+        {
+            crate::procmgr_labels::narrowed_rights(kind)
+                .is_some_and(|defined| defined.contains(rights))
+                .then_some(NarrowRequest { kind, rights })
+        }
+        _ => None,
+    };
+    assert!(decoded == expected, "a NARROW request was judged otherwise");
+    if let Some(read) = decoded
+    {
+        let words = read.words();
+        let again = IpcMessage::builder(req.label)
+            .word(0, words[0])
+            .word(1, words[1])
+            .build();
+        assert!(
+            NarrowRequest::decode(&again) == Some(read)
+                && words[0] == req.word(0)
+                && words[1] == req.word(1),
+            "a NARROW request was not read back as it was built"
+        );
+    }
 }
 
 /// Whether the 64 bytes `held` are the [`APP_DIGEST_WORDS`] words of `msg`

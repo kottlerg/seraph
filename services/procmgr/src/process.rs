@@ -12,7 +12,6 @@
 use crate::image_cache::{self, Executable, ImageGuard};
 use crate::loader::{self, ScratchMapping};
 use death_set::DeathSet;
-use ipc::badge::{Badge, Rights};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors};
 use process_abi::{
     CREATOR_ROUNDS_OWN, PROCESS_ABI_VERSION, PROCESS_MAIN_TLS_MAX_PAGES, resolve_stack_pages,
@@ -627,9 +626,13 @@ fn copy_all_into_child<const N: usize>(child_cspace: u64, caps: [(u64, u64); N])
 /// Result of a successful process creation call.
 pub struct CreateResult
 {
-    /// Badged endpoint cap for the caller to use with `START_PROCESS`.
+    /// Badged endpoint cap for the caller to use with `START_PROCESS`: a
+    /// process handle, or a launcher handle for a `CREATE_FROM_APP` child
+    /// (`process_table::CreatorHandle`).
     pub process_handle: u64,
-    /// Derived Thread cap to transfer to caller (CONTROL right).
+    /// Derived Thread cap to transfer to caller (CONTROL right); `0` for a
+    /// `CREATE_FROM_APP` child, whose creator holds no capability of its
+    /// threads.
     pub thread_for_caller: u64,
     /// The child's process badge (its table key), so a create whose reply
     /// cannot be delivered can destroy the child.
@@ -784,6 +787,9 @@ pub struct UniversalCaps
     pub sched_baseline: u64,
     /// Whether the child is demand-paged ([`Paging`]).
     pub paging: Paging,
+    /// The handle the create's reply gives its creator
+    /// (`process_table::CreatorHandle`).
+    pub handle: process_table::CreatorHandle,
     /// Procmgr's own (procmgr-badged) SEND cap on memmgr's endpoint, used to
     /// issue the procmgr-only `DELEGATE_ASPACE`. Distinct from
     /// [`Self::memmgr_endpoint`] (the child's badged cap). Zero when memmgr is
@@ -2359,6 +2365,7 @@ fn finalize_creation(
     memmgr: MemmgrRegistration,
     process_badge: u64,
     paging: Paging,
+    handle: process_table::CreatorHandle,
     self_memmgr_ep: u64,
     parent_relay_cap: u64,
     sched: ChildSched,
@@ -2392,7 +2399,8 @@ fn finalize_creation(
 
     bind_death_observers(deaths, child_thread, child_aspace, badge)?;
 
-    let (process_handle, thread_for_caller) = caller_caps(self_endpoint, child_thread, badge)?;
+    let (process_handle, thread_for_caller) =
+        caller_caps(self_endpoint, child_thread, badge, handle)?;
 
     // Demand-paged wiring (best-effort): delegate the child address space to
     // memmgr and bind the main thread's fault handler to it, then advertise
@@ -2423,8 +2431,7 @@ fn finalize_creation(
     else if image_ref != 0 || restored.is_some()
     {
         std::os::seraph::log!(warn: "spawn refused: shared image or restore without a pager");
-        let _ = syscall::cap_delete(thread_for_caller);
-        let _ = syscall::cap_delete(process_handle);
+        crate::release_caps(&[thread_for_caller, process_handle]);
         return Err(procmgr_errors::OUT_OF_MEMORY);
     }
     // A declared child is bound to neither the crash endpoint nor a
@@ -2485,8 +2492,7 @@ fn finalize_creation(
         // minted for the caller; the caller's guards still own the child
         // kernel objects and per-child memory caps and will release them when
         // finalize returns an error.
-        let _ = syscall::cap_delete(thread_for_caller);
-        let _ = syscall::cap_delete(process_handle);
+        crate::release_caps(&[thread_for_caller, process_handle]);
         return Err(insert_refusal(e));
     }
 
@@ -2545,29 +2551,38 @@ fn bind_death_observers(
 }
 
 /// The caps a create's reply gives its caller, derived for the child `badge`
-/// whose main thread is `child_thread`: the process handle, a badged SEND on
-/// procmgr's endpoint `self_endpoint`, and a copy of the thread cap. The
-/// handle's badge names this process on its later `START_PROCESS`,
-/// `CONFIGURE_*`, `QUERY_PROCESS`, and `DESTROY_PROCESS` calls; its kind,
-/// `procmgr_labels::PROCESS_HANDLE`, tells it from the child's own procmgr
-/// cap, so `DECLARE_NO_DEBUG` and `REGISTER_THREAD`, which name their
-/// sender, are refused on it (`process_table::served_on_handle`).
+/// whose main thread is `child_thread`: the handle `handle` names, a badged
+/// SEND on procmgr's endpoint `self_endpoint`, and, for a process handle, a
+/// copy of the thread cap, `0` for a launcher handle. The handle's badge
+/// names this process on its later `START_PROCESS`, `CONFIGURE_*`,
+/// `QUERY_PROCESS`, and `DESTROY_PROCESS` calls; its kind tells it from the
+/// child's own procmgr cap, so `DECLARE_NO_DEBUG` and `REGISTER_THREAD`,
+/// which name their sender, are refused on it
+/// (`process_table::served_on_handle`, `procmgr_labels::HANDLE_TABLE`).
 ///
 /// # Errors
 /// `procmgr_errors::OUT_OF_MEMORY` when either cannot be derived; none is
 /// left.
-fn caller_caps(self_endpoint: u64, child_thread: u64, badge: u64) -> Result<(u64, u64), u64>
+fn caller_caps(
+    self_endpoint: u64,
+    child_thread: u64,
+    badge: u64,
+    handle: process_table::CreatorHandle,
+) -> Result<(u64, u64), u64>
 {
     // A process badge is a kind 0 badge with no rights
     // (`process_table::draw_process_badge`), so it fits the identity field.
-    let handle_badge = Badge::new(ipc::procmgr_labels::PROCESS_HANDLE, Rights::NONE, badge)
-        .ok_or(procmgr_errors::OUT_OF_MEMORY)?;
+    let handle_badge = handle.badge(badge).ok_or(procmgr_errors::OUT_OF_MEMORY)?;
     let process_handle = syscall::cap_derive_badge(
         self_endpoint,
         syscall::RIGHTS_EP_SEND_GRANT,
         handle_badge.raw(),
     )
     .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+    if !handle.gives_thread()
+    {
+        return Ok((process_handle, 0));
+    }
     let Ok(thread_for_caller) = syscall::cap_derive(child_thread, syscall::RIGHTS_THREAD)
     else
     {
@@ -3533,6 +3548,7 @@ pub fn create_process_from_bytes(
         },
         process_badge,
         universals.paging,
+        universals.handle,
         universals.self_memmgr_ep,
         parent_relay_cap,
         sched,

@@ -186,7 +186,7 @@ fn call(target: u64, msg: &ipc::IpcMessage, what: &str) -> ipc::IpcMessage
 }
 
 /// Call `target` with `msg` and assert procmgr replies `want`.
-fn expect_reply(target: u64, msg: &ipc::IpcMessage, want: u64, what: &str)
+pub(crate) fn expect_reply(target: u64, msg: &ipc::IpcMessage, want: u64, what: &str)
 {
     let reply = call(target, msg, what);
     assert_eq!(reply.label, want, "{what}: procmgr replied {}", reply.label);

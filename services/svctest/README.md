@@ -245,7 +245,8 @@ services/svctest/
         │                      #   the seal cache holds each read twice
         ├── app_create.rs      # procmgr's create from an app's entry and the identity it
         │                      #   records: identity, interpreted, own-program and hidden
-        │                      #   entries, each refusal fixture answered as its defect says,
+        │                      #   entries, the launcher handle and its refusals, NARROW,
+        │                      #   each refusal fixture answered as its defect says,
         │                      #   more seals than the seal cache holds each created twice
         ├── verified_read.rs   # procmgr's verified read of a data file: the body returned and
         │                      #   charged while held, the build's root pin reported; another

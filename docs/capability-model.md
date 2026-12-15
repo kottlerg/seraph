@@ -793,17 +793,18 @@ of the badge bits.
 
 ### Kind and rights pattern
 
-Implementation status: implemented for every endpoint this section names, each
-of which mints and decodes its badges through the badge type
-`ipc::badge::Badge` ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md)
-§ Messages; [memmgr IPC Interface](../services/memmgr/docs/ipc-interface.md)
-§ Badge Discipline; [svcmgr IPC Interface](../services/svcmgr/docs/ipc-interface.md)
-§ Badge discipline; [logd IPC Interface](../services/logd/docs/ipc-interface.md)
-§ Endpoint; [vfsd IPC Interface](../services/vfsd/docs/vfs-ipc-interface.md)
-§ Service endpoint badges; [devmgr Responsibilities](../services/devmgr/docs/responsibilities.md)
-§ Responsibilities). procmgr's launcher, job-control, view-installer,
-session-creator and job-root kinds, and the labels on logd's session-minter kind,
-are design intent; not yet implemented. vfsd serves its session-minter kind's labels.
+Implementation status: implemented for every endpoint this section names, each of which mints and
+decodes its badges through the badge type `ipc::badge::Badge` ([procmgr IPC
+Interface](../services/procmgr/docs/ipc-interface.md) § Messages; [memmgr IPC
+Interface](../services/memmgr/docs/ipc-interface.md) § Badge Discipline; [svcmgr IPC
+Interface](../services/svcmgr/docs/ipc-interface.md) § Badge discipline; [logd IPC
+Interface](../services/logd/docs/ipc-interface.md) § Endpoint; [vfsd IPC
+Interface](../services/vfsd/docs/vfs-ipc-interface.md) § Service endpoint badges; [devmgr
+Responsibilities](../services/devmgr/docs/responsibilities.md) § Responsibilities). procmgr serves
+its launcher kind's labels but those of the observe, stop, continue and interrupt rights; those
+labels, procmgr's job-control, view-installer, session-creator and job-root kinds, and the labels on
+logd's session-minter kind, are design intent; not yet implemented. vfsd serves its session-minter
+kind's labels.
 
 An endpoint that serves a mix of unprivileged and privileged labels gates the
 privileged labels on its callers' badges rather than splitting them across

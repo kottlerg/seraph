@@ -686,21 +686,36 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
     // `BIND_DEATH_OBSERVER`, are refused on any other badge, so only the
     // creator chooses who observes the child; and a release token is served
     // `RELEASE_HOLD` alone.
-    // procmgr's app labels are checked against their request-gate rows
-    // (`procmgr_labels::APP_TABLE`) before anything reads them: their badge
-    // kind, word count and cap count. A refused request's caps are deleted.
-    if procmgr_labels::APP_LABELS.contains(&(label & 0xFFFF))
-        && let Err(refused) = ipc::gate::gate(&procmgr_labels::APP_TABLE, &req)
+    // procmgr's app labels, every request on a launcher handle and every
+    // `NARROW` are checked against their request-gate rows
+    // (`process_table::request_gate`) before anything reads them: their badge
+    // kind, rights, word count and cap count, so a launcher is served only the
+    // labels of `procmgr_labels::HANDLE_TABLE`, each with its right. A
+    // refused request's caps are deleted.
+    let refused = match process_table::request_gate(label, req.badge)
     {
-        reply.set(refused.reply());
+        process_table::RequestGate::App => ipc::gate::gate(&procmgr_labels::APP_TABLE, &req)
+            .err()
+            .map(|r| r.reply()),
+        process_table::RequestGate::Handle => ipc::gate::gate(&procmgr_labels::HANDLE_TABLE, &req)
+            .err()
+            .map(|r| r.reply()),
+        process_table::RequestGate::Sender =>
+        {
+            process_table::sender_refusal(label & 0xFFFF, req.badge).map(|code| {
+                release_caps(req.caps());
+                IpcMessage::builder(code).build()
+            })
+        }
+    };
+    if let Some(refusal) = refused
+    {
+        reply.set(refusal);
         return;
     }
-    if let Some(code) = process_table::sender_refusal(label & 0xFFFF, req.badge)
-    {
-        release_caps(req.caps());
-        reply.set_status(code);
-        return;
-    }
+    // The handle a `NARROW` is sent on, as received: its rights bound the
+    // narrower handle's.
+    let sender = req.badge;
     if headroom == process_table::Headroom::Short
         && let Some(code) = process_table::headroom_refusal(label & 0xFFFF)
     {
@@ -758,8 +773,9 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
         procmgr_labels::DESTROY_CHILD =>
         {
             release_caps(req.caps());
-            // Served on a process handle alone (`sender_refusal`): the badge
-            // names the parent, `data[0]` the child.
+            // Served on a process or launcher handle alone (`sender_refusal`,
+            // `procmgr_labels::HANDLE_TABLE`): the badge names the parent,
+            // `data[0]` the child.
             let code =
                 if process::destroy_child(badge, req.word(0), ctx.memmgr_ep, ipc_buf, &ctx.tables)
                 {
@@ -771,6 +787,13 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
                 };
             reply_status_now(reply, code, ctx.self_endpoint, ipc_buf);
             reap_checks(ctx);
+        }
+
+        procmgr_labels::NARROW =>
+        {
+            // Admitted by `procmgr_labels::HANDLE_TABLE`: no cap, two words,
+            // a launcher handle carrying `LAUNCHER_RIGHT_NARROW`.
+            handle_narrow(&req, sender, ctx, reply);
         }
 
         procmgr_labels::LIST_CHILDREN =>
@@ -2049,6 +2072,37 @@ fn handle_configure_pipe(
     reply.set_status(code);
 }
 
+/// Handle `NARROW`: answer a request sent on the handle badged `sender`
+/// (as received) with a SEND on procmgr's endpoint badged with the kind and
+/// rights it asks for over the same process
+/// (`process_table::narrowed_badge`), or refuse it with that decision's
+/// code. The check reads the table under its lock; the derivation, a
+/// syscall, follows with no lock held. A handle derived for a process a
+/// destroy has since marked names no live process, and every request on it
+/// is refused as on the handle it came from. Wire layout:
+/// [`procmgr_labels::NARROW`].
+fn handle_narrow(req: &IpcMessage, sender: u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+{
+    let narrowed = process_table::narrowed_badge(&ctx.tables.lock().table, sender, req);
+    let derived = narrowed.and_then(|badge| {
+        syscall::cap_derive_badge(
+            ctx.self_endpoint,
+            syscall::RIGHTS_EP_SEND_GRANT,
+            badge.raw(),
+        )
+        .map_err(|_| procmgr_errors::OUT_OF_MEMORY)
+    });
+    match derived
+    {
+        Ok(handle) => reply.set_or_delete_caps(
+            IpcMessage::builder(procmgr_errors::SUCCESS)
+                .cap(handle)
+                .build(),
+        ),
+        Err(code) => reply.set_status(code),
+    }
+}
+
 /// Handle `CONFIGURE_NAMESPACE` — install per-process root and
 /// (optional) cwd caps on a suspended child. Caps are consumed by
 /// procmgr on both success and failure paths; the wire-side caller
@@ -2341,8 +2395,7 @@ fn refuse_unarmed_create(
             std::os::seraph::log!(warn: "release token not derived");
         }
     }
-    let _ = syscall::cap_delete(result.thread_for_caller);
-    let _ = syscall::cap_delete(result.process_handle);
+    release_caps(&[result.thread_for_caller, result.process_handle]);
     if result.node_handle != 0
     {
         let _ = syscall::cap_delete(result.node_handle);
@@ -2401,7 +2454,9 @@ fn arm_and_reply_create(
 ///
 /// Reply caps: `[process_handle, thread, release_token?, node_handle?]`, the
 /// token only for a `CREATE_DMA_HOLD` child and the node handle only for a
-/// `CREATE_NODE_HANDLE` one; `data[0]` is the max the child's memmgr budget
+/// `CREATE_NODE_HANDLE` one; a `CREATE_FROM_APP` child's reply carries its
+/// launcher handle in place of the process handle and no thread
+/// (`process_table::CreatorHandle`); `data[0]` is the max the child's memmgr budget
 /// node took, `u64::MAX` for none. The reply's cap transfer is all-or-nothing: when
 /// the caller's `CSpace` cannot take every cap (or the caller is gone), the
 /// caller resumes with `IPC_REPLY_TRANSFER_FAILED` and no caps, and every cap
@@ -2418,8 +2473,11 @@ fn reply_create_result(
 {
     let mut msg = IpcMessage::builder(procmgr_errors::SUCCESS)
         .word(0, result.memory_max)
-        .cap(result.process_handle)
-        .cap(result.thread_for_caller);
+        .cap(result.process_handle);
+    if result.thread_for_caller != 0
+    {
+        msg = msg.cap(result.thread_for_caller);
+    }
     if let Some(token) = release_token
     {
         msg = msg.cap(token);
@@ -2438,8 +2496,7 @@ fn reply_create_result(
         {
             std::os::seraph::log!(warn: "create reply undeliverable");
         }
-        let _ = syscall::cap_delete(result.thread_for_caller);
-        let _ = syscall::cap_delete(result.process_handle);
+        release_caps(&[result.thread_for_caller, result.process_handle]);
         if let Some(token) = release_token
         {
             let _ = syscall::cap_delete(token);
@@ -3298,6 +3355,7 @@ fn create_child(
             registry_send_source: ctx.registry_ep,
             sched_baseline: ctx.sched_baseline,
             paging: process::Paging::of_label(request.label),
+            handle: process_table::CreatorHandle::of_label(request.label),
             self_memmgr_ep: ctx.memmgr_ep,
         },
         creator_ep: request.creator_ep,

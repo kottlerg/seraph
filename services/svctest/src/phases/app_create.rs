@@ -11,8 +11,16 @@
 //!
 //! The phase names each app by its row in the fixtures set, verified in the
 //! configuration role, and passes the store directory the row's seal hash
-//! names, as a launcher does (`super::app_read`).
+//! names, as a launcher does (`super::app_read`). A create's reply carries
+//! the child's launcher handle alone (`procmgr_labels::LAUNCHER_HANDLE`), and
+//! the phase shows what it is refused: the labels of a process handle it does
+//! not carry, a label whose right it lacks, and a `NARROW` past its rights.
+//! An app child starts with no namespace (docs/process-lifecycle.md
+//! § Creation from an App), so a child that creates apps in turn takes a
+//! root from the phase in one bootstrap round on its creator endpoint.
 
+use ipc::badge::Rights;
+use ipc::gate::Refusal;
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use objsig::app::{Set, store};
 use std::os::seraph::process::ArgvEnvCap;
@@ -22,7 +30,6 @@ use svctest_fixtures::apps::{
     INTERPRETER_APP, INTERPRETER_ENTRY, PREFIXED_APP, PREFIXED_ENTRY, SCRIPT_APP, SCRIPT_ENTRY,
     SECOND_APP, SECOND_ENTRY, SECOND_PROGRAM, SHOWN_ENTRY, needs_fixture_chain,
 };
-use syscall_abi::{PAGE_SIZE, SyscallError, THREAD_MEM_TEXT};
 
 use super::app_read::{App, DIRECTORY_RIGHTS, directory_path, fixtures_set, row};
 use crate::bootstrap::Caps;
@@ -37,9 +44,9 @@ const ARGV0: &str = "program-modes";
 /// A seal path no fixture's seal lists.
 const UNLISTED: &str = "bin/not-in-the-seal";
 
-/// How many times the phase tries to find a parked child blocked in its
-/// sleep before it gives up.
-const PARK_POLLS: usize = 100_000;
+/// The badge of the creator endpoint a child that creates apps takes its
+/// root from.
+const CREATOR_BADGE: u64 = 0xA9;
 
 pub fn phases() -> &'static [Phase]
 {
@@ -84,6 +91,19 @@ fn create_app(
     args: &[&str],
 ) -> Reply
 {
+    create_app_with(app, target, flags, interpreter, None, args)
+}
+
+/// [`create_app`], with `creator`, when given, the child's creator endpoint.
+fn create_app_with(
+    app: &App,
+    target: &procmgr_labels::AppTarget<'_>,
+    flags: u64,
+    interpreter: Option<&App>,
+    creator: Option<&Creator>,
+    args: &[&str],
+) -> Reply
+{
     let lookup = |app: &App| {
         let path = directory_path(app);
         namespace_lookup_dir(root_dir_cap(), &path, DIRECTORY_RIGHTS)
@@ -113,15 +133,23 @@ fn create_app(
     let builder = IpcMessage::builder(label).words(0, &argv_env.header_words());
     let builder = procmgr_labels::with_app_target(builder, label, target)
         .unwrap_or_else(|| panic!("{PHASE}: {target:?} does not encode"));
-    let caps: Vec<u64> = [Some(directory), interpreter, Some(argv_env.cap())]
-        .into_iter()
-        .flatten()
-        .collect();
+    let creator_send = creator.map(Creator::send);
+    let caps: Vec<u64> = [
+        Some(directory),
+        interpreter,
+        creator_send,
+        Some(argv_env.cap()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let reply = send(&caps.iter().fold(builder, |b, &cap| b.cap(cap)).build());
     // A cap the call moved has a stale handle, whose delete fails, and one a
     // failed call or a refused transfer left here is freed
     // (docs/ipc-design.md § Message Format).
-    for cap in [Some(directory), interpreter].into_iter().flatten()
+    for cap in [Some(directory), interpreter, creator_send]
+        .into_iter()
+        .flatten()
     {
         let _ = syscall::cap_delete(cap);
     }
@@ -130,10 +158,12 @@ fn create_app(
         .unwrap_or_else(|e| panic!("{PHASE}: CREATE_FROM_APP of {target:?}: ipc_call failed ({e})"))
 }
 
-/// What procmgr answered a create: its label and the caps it carried.
+/// What procmgr answered a request: its label, its data words and the caps
+/// it carried.
 struct Reply
 {
     label: u64,
+    words: Vec<u64>,
     caps: Vec<u64>,
 }
 
@@ -144,6 +174,17 @@ impl Reply
     {
         &self.caps
     }
+
+    /// The request gate's refusal the reply carries, if it is one.
+    fn refusal(&self) -> Option<Refusal>
+    {
+        let mut msg = IpcMessage::builder(self.label);
+        for (i, &word) in self.words.iter().enumerate()
+        {
+            msg = msg.word(i, word);
+        }
+        ipc::gate::refusal_of(&msg.build())
+    }
 }
 
 /// Send the create `msg` to procmgr; its answer, or the call's error.
@@ -153,6 +194,7 @@ fn send(msg: &IpcMessage) -> Result<Reply, i64>
     unsafe { ipc::ipc_call(startup_info().procmgr_endpoint, msg, current_ipc_buf()) }.map(|reply| {
         Reply {
             label: reply.label,
+            words: reply.words().to_vec(),
             caps: reply.caps().to_vec(),
         }
     })
@@ -173,9 +215,9 @@ fn expect_refused(reply: &Reply, want: u64, what: &str)
     );
 }
 
-/// The process handle and thread of the child `reply` created (`what`,
-/// for the messages).
-fn created(reply: &Reply, what: &str) -> (u64, u64)
+/// The launcher handle of the child `reply` created (`what`, for the
+/// messages): the reply's one cap, no capability of the child's threads.
+fn created(reply: &Reply, what: &str) -> u64
 {
     assert_eq!(
         reply.label,
@@ -184,19 +226,91 @@ fn created(reply: &Reply, what: &str) -> (u64, u64)
     );
     match reply.caps()
     {
-        &[handle, thread] => (handle, thread),
+        &[handle] => handle,
         other => panic!(
-            "{PHASE}: CREATE_FROM_APP of {what} replied {} caps",
+            "{PHASE}: CREATE_FROM_APP of {what} replied {} caps, not its launcher handle alone",
             other.len()
         ),
     }
+}
+
+/// An endpoint the phase serves a child's bootstrap round on, and a SEND on
+/// it badged [`CREATOR_BADGE`] that a create gives the child.
+struct Creator
+{
+    endpoint: u64,
+}
+
+impl Creator
+{
+    fn new() -> Self
+    {
+        Self {
+            endpoint: std::os::seraph::create_endpoint()
+                .unwrap_or_else(|| panic!("{PHASE}: creating a creator endpoint failed")),
+        }
+    }
+
+    /// A SEND on the endpoint for one create, which the create moves.
+    fn send(&self) -> u64
+    {
+        syscall::cap_derive_badge(self.endpoint, syscall::RIGHTS_EP_SEND, CREATOR_BADGE)
+            .unwrap_or_else(|e| panic!("{PHASE}: deriving a creator SEND failed ({e})"))
+    }
+
+    /// Serve the started child `handle` (`what`) its one round: a copy of
+    /// svctest's root. A child that exits first ends the wait.
+    fn give_root(&self, handle: u64, what: &str)
+    {
+        let root = syscall::cap_copy(
+            root_dir_cap(),
+            startup_info().self_cspace,
+            syscall::RIGHTS_EP_SEND,
+        )
+        .unwrap_or_else(|e| panic!("{PHASE}: copying the root cap for {what} failed ({e})"));
+        // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+        let served = unsafe {
+            ipc::bootstrap::serve_round_watched(
+                self.endpoint,
+                CREATOR_BADGE,
+                current_ipc_buf(),
+                true,
+                &[root],
+                &[],
+                ipc::bootstrap::WATCH_POLL_MS,
+                || exit_reason(handle),
+            )
+        };
+        // The round moved the copy, or left it here to free.
+        let _ = syscall::cap_delete(root);
+        served.unwrap_or_else(|failure| panic!("{PHASE}: {what}'s root round: {failure:?}"));
+    }
+}
+
+impl Drop for Creator
+{
+    fn drop(&mut self)
+    {
+        let _ = syscall::cap_delete(self.endpoint);
+    }
+}
+
+/// The exit reason of the child `handle` once it has exited; `None` while it
+/// lives.
+fn exit_reason(handle: u64) -> Option<u64>
+{
+    let query = IpcMessage::new(procmgr_labels::QUERY_PROCESS);
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    let reply = unsafe { ipc::ipc_call(handle, &query, current_ipc_buf()) }.ok()?;
+    (reply.label == procmgr_errors::SUCCESS && reply.word(0) == ipc::procmgr_process_state::EXITED)
+        .then(|| reply.word(1))
 }
 
 /// Destroy the child `reply` created (`what`), unstarted, and delete the
 /// reply's caps.
 fn discard(reply: &Reply, what: &str)
 {
-    let (handle, _) = created(reply, what);
+    let handle = created(reply, what);
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
     let destroyed = unsafe {
         ipc::ipc_call(
@@ -215,12 +329,23 @@ fn discard(reply: &Reply, what: &str)
     }
 }
 
-/// Run the child `reply` created (`what`) to its exit, assert it exited 0,
-/// and delete the reply's caps.
-fn run(reply: &Reply, what: &str)
+/// Start the child `reply` created (`what`) through its launcher handle,
+/// with no namespace, serve it its root on `creator` when given, run it to
+/// its exit, assert it exited 0, and delete the reply's caps.
+fn run(reply: &Reply, what: &str, creator: Option<&Creator>)
 {
-    let (handle, _) = created(reply, what);
-    let reason = super::budget::run_to_exit(handle, what);
+    let handle = created(reply, what);
+    super::budget::expect_reply(
+        handle,
+        &IpcMessage::new(procmgr_labels::START_PROCESS),
+        procmgr_errors::SUCCESS,
+        &format!("START_PROCESS of {what}"),
+    );
+    if let Some(creator) = creator
+    {
+        creator.give_root(handle, what);
+    }
+    let reason = super::budget::finish(handle, what);
     assert_eq!(reason, 0, "{PHASE}: {what} exited with reason {reason:#x}");
     for &cap in reply.caps()
     {
@@ -228,7 +353,7 @@ fn run(reply: &Reply, what: &str)
     }
 }
 
-/// `QUERY_IDENTITY` of `selector` over `target` (a process handle, or
+/// `QUERY_IDENTITY` of `selector` over `target` (a launcher handle, or
 /// svctest's own procmgr cap), and assert procmgr answers the record of
 /// `want` (the app, its identifier, its entry and the flags), or none.
 fn expect_identity(target: u64, selector: u64, want: Option<(&Launch<'_>, u64)>, what: &str)
@@ -316,15 +441,19 @@ impl Apps
 /// 1. svctest, created from no app, has no identity.
 /// 2. The identity app's entry starts, procmgr reports its identity on its
 ///    handle, and the child finds the same through its own cap.
-/// 3. The interpreted entry runs the interpreter's program and reports the
+/// 3. A launcher handle is refused every label of a process handle it does
+///    not carry, and a label whose right it lacks; `NARROW` gives a handle
+///    with the rights asked for, within the sender's, and is refused past
+///    them, and on any other badge.
+/// 4. The interpreted entry runs the interpreter's program and reports the
 ///    script's app and the interpreter; a create whose interpreter flag
 ///    disagrees with the entry is refused `INTERPRETER_REFUSED`.
-/// 4. A program of the creator's own app starts from a process of that app,
+/// 5. A program of the creator's own app starts from a process of that app,
 ///    and is refused from svctest, which has no identity, and for a path the
 ///    seal does not list or lists as data.
-/// 5. A hidden entry starts from a process of its own app and is refused from
+/// 6. A hidden entry starts from a process of its own app and is refused from
 ///    svctest and from a process of another app.
-/// 6. Each refusal fixture is created and answered as its defect says, and
+/// 7. Each refusal fixture is created and answered as its defect says, and
 ///    every launch app is created again, twice over: more seals than
 ///    procmgr's seal cache holds, so the second pass verifies seals the
 ///    first evicted.
@@ -341,6 +470,7 @@ fn procmgr_app_create_phase(_caps: &Caps)
         "svctest itself",
     );
     identity_app(&apps);
+    launcher_refusals(&apps);
     interpreted_entry(&apps);
     own_program(&apps);
     hidden_entry(&apps);
@@ -367,7 +497,7 @@ fn identity_app(apps: &Apps)
         None,
         &["app", "identity", IDENTITY_APP, IDENTITY_ENTRY],
     );
-    let (handle, _) = created(&reply, "the identity app");
+    let handle = created(&reply, "the identity app");
     expect_identity(
         handle,
         procmgr_labels::IDENTITY_OF_APP,
@@ -380,10 +510,179 @@ fn identity_app(apps: &Apps)
         None,
         "the identity app",
     );
-    run(&reply, "the identity app");
+    run(&reply, "the identity app", None);
 }
 
 /// Step 3 of the phase.
+fn launcher_refusals(apps: &Apps)
+{
+    let launch = Launch {
+        app: apps.identity,
+        identifier: IDENTITY_APP,
+        entry: IDENTITY_ENTRY,
+    };
+    let reply = create_app(&launch.app, &launch.target(), 0, None, &[]);
+    let handle = created(&reply, "the launcher's refusals");
+    refused_labels(handle);
+    narrowing(handle, &launch);
+    discard(&reply, "the launcher's refusals");
+}
+
+/// The labels a launcher `handle` is never served: the namespace, the
+/// checkpoint, the process handle's own and the debug labels.
+fn refused_labels(handle: u64)
+{
+    use procmgr_labels::{
+        ATTACH_PROCESS, BIND_DEATH_OBSERVER, CHECKPOINT, CONFIGURE_CREATOR, CONFIGURE_NAMESPACE,
+        LIST_PROCESSES, SNAPSHOT,
+    };
+    let root = syscall::cap_copy(
+        root_dir_cap(),
+        startup_info().self_cspace,
+        syscall::RIGHTS_EP_SEND,
+    )
+    .unwrap_or_else(|e| panic!("{PHASE}: copying the root cap failed ({e})"));
+    // The gate deletes the root a refused request carries.
+    expect_refusal(
+        handle,
+        &IpcMessage::builder(CONFIGURE_NAMESPACE).cap(root).build(),
+        Refusal::UnknownLabel,
+        "CONFIGURE_NAMESPACE on a launcher",
+    );
+    for (label, what) in [
+        (CHECKPOINT, "CHECKPOINT"),
+        (CONFIGURE_CREATOR, "CONFIGURE_CREATOR"),
+        (BIND_DEATH_OBSERVER, "BIND_DEATH_OBSERVER"),
+        (ATTACH_PROCESS, "ATTACH_PROCESS"),
+        (SNAPSHOT, "SNAPSHOT"),
+        (LIST_PROCESSES, "LIST_PROCESSES"),
+    ]
+    {
+        expect_refusal(
+            handle,
+            &IpcMessage::new(label),
+            Refusal::UnknownLabel,
+            &format!("{what} on a launcher"),
+        );
+    }
+}
+
+/// `NARROW` on the launcher `handle` of `launch`'s child: a narrower
+/// launcher names the same process and is refused what it lacks, and
+/// procmgr refuses a wider one, another kind, a right no launcher defines,
+/// and a `NARROW` on a badge that is no launcher.
+fn narrowing(handle: u64, launch: &Launch)
+{
+    use procmgr_labels::{
+        DESTROY_PROCESS, IDENTITY_OF_APP, LAUNCHER_HANDLE, LAUNCHER_RIGHT_NARROW,
+        LAUNCHER_RIGHT_QUERY, LAUNCHER_RIGHT_START, NarrowRequest, PROCESS_HANDLE, START_PROCESS,
+    };
+    let query = LAUNCHER_RIGHT_QUERY.union(LAUNCHER_RIGHT_NARROW);
+    let [kind, rights] = NarrowRequest {
+        kind: LAUNCHER_HANDLE,
+        rights: query,
+    }
+    .words();
+    let reply = narrow(handle, kind, rights);
+    let narrower = match (reply.label, reply.caps())
+    {
+        (procmgr_errors::SUCCESS, &[cap]) => cap,
+        (label, caps) => panic!(
+            "{PHASE}: NARROW to a query launcher replied {label} with {} caps",
+            caps.len()
+        ),
+    };
+    // The narrower handle names the same process and is served its rights.
+    expect_identity(
+        narrower,
+        IDENTITY_OF_APP,
+        Some((launch, procmgr_labels::IDENTITY_RECORDED)),
+        "the narrower launcher",
+    );
+    for (label, what) in [
+        (START_PROCESS, "START_PROCESS"),
+        (DESTROY_PROCESS, "DESTROY_PROCESS"),
+    ]
+    {
+        expect_refusal(
+            narrower,
+            &IpcMessage::new(label),
+            Refusal::MissingRight,
+            &format!("{what} on a launcher without its right"),
+        );
+    }
+    let wider = query.union(LAUNCHER_RIGHT_START);
+    let refused = narrow(narrower, kind, u64::from(wider.raw()));
+    assert!(
+        refused.label == procmgr_errors::UNAUTHORIZED && refused.caps().is_empty(),
+        "{PHASE}: NARROW past the sender's rights replied {}",
+        refused.label
+    );
+    for (kind, rights, what) in [
+        (u64::from(PROCESS_HANDLE.code()), 0, "to a process handle"),
+        (kind, 1 << 11, "to a right the launcher does not define"),
+    ]
+    {
+        let refused = narrow(narrower, kind, rights);
+        assert!(
+            refused.label == procmgr_errors::INVALID_ARGUMENT && refused.caps().is_empty(),
+            "{PHASE}: NARROW {what} replied {}",
+            refused.label
+        );
+    }
+    let _ = syscall::cap_delete(narrower);
+    // NARROW is served on a launcher alone.
+    expect_refusal(
+        startup_info().procmgr_endpoint,
+        &IpcMessage::builder(procmgr_labels::NARROW)
+            .word(0, kind)
+            .word(1, u64::from(Rights::NONE.raw()))
+            .build(),
+        Refusal::WrongKind,
+        "NARROW on svctest's own procmgr cap",
+    );
+}
+
+/// What procmgr answered a `NARROW` to `kind` and `rights` sent on
+/// `target`.
+fn narrow(target: u64, kind: u64, rights: u64) -> Reply
+{
+    let msg = IpcMessage::builder(procmgr_labels::NARROW)
+        .word(0, kind)
+        .word(1, rights)
+        .build();
+    call(target, &msg, "NARROW")
+}
+
+/// What procmgr answered `msg` sent on `target` (`what`, for the messages).
+fn call(target: u64, msg: &IpcMessage, what: &str) -> Reply
+{
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    match unsafe { ipc::ipc_call(target, msg, current_ipc_buf()) }
+    {
+        Ok(reply) => Reply {
+            label: reply.label,
+            words: reply.words().to_vec(),
+            caps: reply.caps().to_vec(),
+        },
+        Err(e) => panic!("{PHASE}: {what}: ipc_call failed ({e})"),
+    }
+}
+
+/// Assert procmgr's request gate refused `msg` sent on `target` (`what`)
+/// for `want`, with no cap.
+fn expect_refusal(target: u64, msg: &IpcMessage, want: Refusal, what: &str)
+{
+    let reply = call(target, msg, what);
+    let refusal = reply.refusal();
+    assert!(
+        refusal == Some(want) && reply.caps().is_empty(),
+        "{PHASE}: {what} was answered {} {refusal:?}, not the gate's {want:?}",
+        reply.label
+    );
+}
+
+/// Step 4 of the phase.
 fn interpreted_entry(apps: &Apps)
 {
     let script = Launch {
@@ -410,7 +709,7 @@ fn interpreted_entry(apps: &Apps)
             INTERPRETER_ENTRY,
         ],
     );
-    let (handle, _) = created(&reply, "the interpreted entry");
+    let handle = created(&reply, "the interpreted entry");
     expect_identity(
         handle,
         procmgr_labels::IDENTITY_OF_APP,
@@ -426,7 +725,7 @@ fn interpreted_entry(apps: &Apps)
         Some((&interpreter, procmgr_labels::IDENTITY_RECORDED)),
         "the interpreted entry",
     );
-    run(&reply, "the interpreted entry");
+    run(&reply, "the interpreted entry", None);
 
     expect_refused(
         &create_app(&script.app, &script.target(), 0, None, &[]),
@@ -451,7 +750,7 @@ fn interpreted_entry(apps: &Apps)
     );
 }
 
-/// Step 4 of the phase.
+/// Step 5 of the phase.
 fn own_program(apps: &Apps)
 {
     let second = Launch {
@@ -488,14 +787,23 @@ fn own_program(apps: &Apps)
         let mut args = vec!["app", "own", directory.as_str(), path, code.as_str()];
         args.extend_from_slice(then);
         let what = format!("the second app creating its own {path}, answered {code}");
+        let creator = Creator::new();
         run(
-            &create_app(&second.app, &second.target(), 0, None, &args),
+            &create_app_with(
+                &second.app,
+                &second.target(),
+                0,
+                None,
+                Some(&creator),
+                &args,
+            ),
             &what,
+            Some(&creator),
         );
     }
 }
 
-/// Step 5 of the phase.
+/// Step 6 of the phase.
 fn hidden_entry(apps: &Apps)
 {
     let hidden = Launch {
@@ -529,9 +837,18 @@ fn hidden_entry(apps: &Apps)
         entry: SHOWN_ENTRY,
         ..hidden
     };
+    let creator = Creator::new();
     run(
-        &create_app(&shown.app, &shown.target(), 0, None, &own_app),
+        &create_app_with(
+            &shown.app,
+            &shown.target(),
+            0,
+            None,
+            Some(&creator),
+            &own_app,
+        ),
         "the hidden app creating its hidden entry",
+        Some(&creator),
     );
     let identity = Launch {
         app: apps.identity,
@@ -539,18 +856,20 @@ fn hidden_entry(apps: &Apps)
         entry: IDENTITY_ENTRY,
     };
     run(
-        &create_app(
+        &create_app_with(
             &identity.app,
             &identity.target(),
             0,
             None,
+            Some(&creator),
             &[&creates[..], &[unauthorized.as_str()]].concat(),
         ),
         "the identity app creating another app's hidden entry",
+        Some(&creator),
     );
 }
 
-/// What a pass of step 6 does with the refusal fixture that loads.
+/// What a pass of step 7 does with the refusal fixture that loads.
 #[derive(Clone, Copy)]
 enum Loaded
 {
@@ -560,7 +879,7 @@ enum Loaded
     Discard,
 }
 
-/// Step 6 of the phase, one pass: create every launch app and assert its
+/// Step 7 of the phase, one pass: create every launch app and assert its
 /// identity, and every refusal fixture and assert its answer, doing with the
 /// fixture that loads what `loaded` says. The number of seals the pass verified.
 fn launch_all(set: &Set<'_>, apps: &Apps, loaded: Loaded) -> usize
@@ -579,7 +898,7 @@ fn launch_all(set: &Set<'_>, apps: &Apps, loaded: Loaded) -> usize
             entry,
         };
         let reply = create_app(&app, &launch.target(), 0, None, &[]);
-        let (handle, _) = created(&reply, identifier);
+        let handle = created(&reply, identifier);
         expect_identity(
             handle,
             procmgr_labels::IDENTITY_OF_APP,
@@ -680,7 +999,7 @@ fn expect_fixture(launch: &Launch<'_>, defect: AppDefect, apps: &Apps, loaded: L
             let reply = create_app(&launch.app, &launch.target(), 0, None, &args);
             match loaded
             {
-                Loaded::Run => run(&reply, launch.identifier),
+                Loaded::Run => run(&reply, launch.identifier, None),
                 Loaded::Discard => discard(&reply, launch.identifier),
             }
             return true;
@@ -726,10 +1045,11 @@ fn expect_fixture(launch: &Launch<'_>, defect: AppDefect, apps: &Apps, loaded: L
 
 /// The image-sharing phase's app check (`super::image_sharing`): two
 /// instances of the identity app's entry, one created with
-/// `CREATE_PRIVATE_IMAGE`, parked in a sleep. A text write of the page
-/// holding the syscall each is blocked in is refused `InvalidState` in the
-/// default instance, whose text is the image object's, and made in the
-/// private one, whose text is its own.
+/// `CREATE_PRIVATE_IMAGE`, each writing a page of its own text back through
+/// its own Thread cap (the `app` mode's `text` operation), since its creator
+/// holds none. The write is refused `InvalidState` in the default instance,
+/// whose text is the image object's, and made in the private one, whose text
+/// is its own.
 pub(crate) fn private_app_text()
 {
     let data = fixtures_set();
@@ -739,52 +1059,22 @@ pub(crate) fn private_app_text()
         identifier: IDENTITY_APP,
         entry: IDENTITY_ENTRY,
     };
-    for (flags, want, what) in [
-        (
-            0,
-            Err(SyscallError::InvalidState as i64),
-            "a shared app instance",
-        ),
+    for (flags, sharing, what) in [
+        (0, "shared", "a shared app instance"),
         (
             procmgr_labels::CREATE_PRIVATE_IMAGE,
-            Ok(()),
+            "private",
             "a private app instance",
         ),
     ]
     {
-        let reply = create_app(&launch.app, &launch.target(), flags, None, &["app", "park"]);
-        let (handle, thread) = created(&reply, what);
-        super::budget::start(handle, what);
-        let page = parked_page(thread, what);
-        let mut saved = [0u8; 4];
-        syscall::thread_read_mem(thread, page, &mut saved)
-            .unwrap_or_else(|e| panic!("image_sharing: reading {what}'s text failed ({e})"));
-        // SAFETY: the write lands in the child's address space, not svctest's.
-        let wrote = unsafe { syscall::thread_write_mem(thread, page, &saved, THREAD_MEM_TEXT) };
-        assert_eq!(wrote, want, "image_sharing: a text write to {what}");
-        discard(&reply, what);
+        let reply = create_app(
+            &launch.app,
+            &launch.target(),
+            flags,
+            None,
+            &["app", "text", sharing],
+        );
+        run(&reply, what, None);
     }
-}
-
-/// The page holding the syscall instruction `thread` (`what`) is blocked
-/// in, found once the thread is: a page of its program's text it ran.
-fn parked_page(thread: u64, what: &str) -> u64
-{
-    use crate::arch::current::{IP_OFFSET, REGS_SIZE, SYSCALL_INSN_BEFORE_IP};
-    for _ in 0..PARK_POLLS
-    {
-        let mut regs = [0u8; REGS_SIZE];
-        if let Ok((_, syscall_abi::THREAD_REGS_SYSCALL)) =
-            syscall::thread_read_regs(thread, &mut regs)
-        {
-            let ip = regs
-                .get(IP_OFFSET..IP_OFFSET + 8)
-                .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
-                .map(u64::from_ne_bytes)
-                .expect("the register file holds the instruction pointer");
-            return ip.wrapping_sub(SYSCALL_INSN_BEFORE_IP) & !(PAGE_SIZE - 1);
-        }
-        std::thread::yield_now();
-    }
-    panic!("image_sharing: {what} was never found blocked in a syscall");
 }

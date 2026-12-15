@@ -108,8 +108,11 @@ its operator SEND (`sessiond.operator`, or `sessiond.console` for the local cons
 3. `START_SESSION` with the key: sessiond hands the leader a copy of its namespace root and starts
    it.
 
-The interface learns of the session's end from the relay, which procmgr posts once, after it has
-torn the leader down: the leader's exit reason, its fault, or `EXIT_KILLED` for a destroy. No ring
+The relay reports the leader's end: procmgr posts it once, after it has torn the leader down, with
+the leader's exit reason, its fault, or `EXIT_KILLED` for a destroy. sessiond ends the session
+once it takes the leader's death from its own death queue, which procmgr posts with no order
+against the relay, so after the relay is read `STOP_CANDIDATE` of the key can still reply
+`SUCCESS` and the session can still count toward `SESSIONS_PER_INTERFACE`. No ring
 is mapped by a leader before step 2, so after a refusal at step 1 no leader holds one. A refusal at
 step 2 other than `UNKNOWN_INTERFACE`, `NO_SESSION` and the gate's `REQUEST_REFUSED`, and a
 refusal at step 3 other than those three, ends the session, and its relay is posted. ruststd's

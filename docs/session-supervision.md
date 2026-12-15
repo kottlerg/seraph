@@ -313,9 +313,11 @@ when its view service dies, or after a hangup or a terminate and the profile's `
 leader is contained, so procmgr destroys what is left of its subtree; sessiond destroys the
 session's services, revokes the endpoints it holds for the session (a server profile's declared
 endpoints, held for the profile, excepted: § sessiond, **Restart**), drops its record and releases
-the session's nodes. The interface learns of the end from the leader's death relay, which the
-leader's end reaches once (§ procmgr Mechanism), and opens a new session if it wants one. The
-terminal does.
+the session's nodes. The leader's death relay reports the leader's end to the interface once
+(§ procmgr Mechanism). sessiond ends the session once it takes the leader's death from its own
+death queue, which procmgr posts with no order against the relay, so the session can still count
+toward the interface's session quota after the relay is read. The interface opens a new session if
+it wants one; the terminal does.
 
 - **Hangup.** The loss of the interface a session was opened through is a hangup of that session:
   sessiond posts the hangup code to the leader through procmgr's `INTERRUPT` and ends the session

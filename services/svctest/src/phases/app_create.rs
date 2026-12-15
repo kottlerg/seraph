@@ -405,12 +405,12 @@ fn job_control_handle(apps: &Apps)
         None,
         "{PHASE}: {what} ran while stopped"
     );
-    let reply = call(
+    let continued = call(
         job,
         &IpcMessage::new(CONTINUE),
         "CONTINUE on a job-control handle",
     );
-    match reply.label
+    match continued.label
     {
         procmgr_errors::SUCCESS => queue.expect(
             OBSERVE_EVENT_CONTINUE,

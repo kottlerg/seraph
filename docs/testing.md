@@ -1619,8 +1619,9 @@ does not trust:
     tighten the lock only alone, so it is refused before asking.
 11. `tightened`: an unsigned request setting `enrolment = signed` and `debug_knobs_refused`, alone,
     confirmed at the console and applied.
-12. `knobs-refused`: the `nokaslr` knob staged, which the lock refuses, so the kernel still logs a
-    slide; and an unsigned request adding `H`'s root, which `enrolment = signed` refuses unasked.
+12. `knobs-refused`: the `nokaslr` knob staged, which the lock refuses, so the kernel still logs
+    its image randomized; and an unsigned request adding `H`'s root, which `enrolment = signed`
+    refuses unasked.
 13. `lock-root`: a signed request naming `E`'s root as `lock_root`; applied.
 14. `closed`: a signed request setting `enrolment = closed`; applied.
 15. `closed-add`: a signed request adding `H`'s root, refused under `closed`; and `G`'s key file

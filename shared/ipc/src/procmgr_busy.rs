@@ -10,17 +10,19 @@
 //! `procmgr_labels::CHECKPOINT` (services/procmgr/docs/ipc-interface.md
 //! § Requests that wait on a sender's server).
 //!
-//! procmgr serves one such request per sender at a time, and a few in all, so
-//! that one of its request workers never waits on a server a sender chose. A
-//! request past the bound is refused `procmgr_errors::BUSY` before procmgr
-//! acts on it, and the refusal carries back every capability the request
-//! delivered, in the order the request carried them. [`call`] sends the
-//! request again with those capabilities after a pause, until procmgr answers
-//! otherwise or the caller's deadline passes. procmgr's admission keeps no
-//! arrival order: a freed place goes to whichever request reaches it first,
-//! so other senders that keep the places taken can hold a request off until
-//! its deadline. One place is kept for the fatal services, so no other sender
-//! holds a fatal service off.
+//! procmgr serves one such request per sender at a time, one per process tree
+//! of the senders other than the fatal services, and a few in all, so that one
+//! of its request workers never waits on a server a sender chose. A request
+//! past the bound is refused `procmgr_errors::BUSY` before procmgr acts on it,
+//! and the refusal carries back every capability the request delivered, in
+//! the order the request carried them. [`call`] sends the request again with
+//! those capabilities after a pause, until procmgr answers otherwise or the
+//! caller's deadline passes. A tree refused for want of a free place is
+//! queued, and freed places go to the queued trees oldest first, while their
+//! senders go on asking: [`PAUSE_MAX_MS`] keeps a caller that asks again well
+//! within the time after which procmgr drops a tree that stopped asking. One
+//! place is kept for the fatal services, so no other sender holds a fatal
+//! service off.
 
 // Under `rustc-dep-of-std` the crate root is `no_core`, and a submodule needs
 // its own prelude import (see `recv_guard.rs`).

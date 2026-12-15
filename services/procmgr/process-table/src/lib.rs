@@ -661,6 +661,8 @@ struct Pending
     /// The creator's tree attributes ([`jobs::TreeAttrs`]), read at the
     /// reservation, while the creator lives.
     attrs: jobs::TreeAttrs,
+    /// The tree the child joins ([`jobs::TreePlace::id`]).
+    tree: u64,
 }
 
 /// Why [`ProcessTable::arm_dma_hold`] armed nothing.
@@ -704,6 +706,9 @@ pub struct ProcessTable
     /// The id of the last job drawn; ids count up from 1 and are never
     /// reused in a boot.
     last_job: u64,
+    /// The id of the last tree drawn ([`jobs::TreePlace::id`]); ids count
+    /// up from 1 and are never reused in a boot.
+    last_tree: u64,
 }
 
 impl ProcessTable
@@ -722,6 +727,7 @@ impl ProcessTable
             views: Vec::new(),
             jobs: Vec::new(),
             last_job: 0,
+            last_tree: 0,
         }
     }
 
@@ -902,8 +908,11 @@ impl ProcessTable
     /// parent current until the insert, as an entry's is
     /// ([`Self::take_ended`]), and a destroy of a subtree that holds it
     /// dooms the create ([`Self::doom_subtree`]). It records the job the
-    /// child joins ([`Self::join_job`]) and whether the create came on a
-    /// session creator (`on`), which the insert gives the entry.
+    /// child joins ([`Self::join_job`]), whether the create came on a
+    /// session creator (`on`), and the child's tree: a fresh one for a create
+    /// on a session creator or from a fatal service or the un-badged creator,
+    /// else the creator's ([`jobs::TreePlace::id`]); the insert gives the
+    /// entry each.
     ///
     /// # Errors
     /// [`InsertError::BadgeInUse`] when [`Self::badge_in_use`] holds for
@@ -932,6 +941,7 @@ impl ProcessTable
             .find_by_badge(creator)
             .map_or_else(jobs::TreeAttrs::default, |c| c.tree.attrs);
         let job = self.join_job(creator, badge)?;
+        let tree = self.tree_of_child(creator, on);
         self.pending.push(Pending {
             badge,
             creator,
@@ -939,8 +949,30 @@ impl ProcessTable
             job,
             session_root: on == CreateOn::SessionCreator,
             attrs,
+            tree,
         });
         Ok(())
+    }
+
+    /// The tree a child of `creator`, a creator [`Self::creates`] admits,
+    /// created on `on`, joins: a fresh id for a create on a session creator
+    /// or from a fatal service or the un-badged creator, else the creator's
+    /// ([`jobs::TreePlace::id`]).
+    fn tree_of_child(&mut self, creator: u64, on: CreateOn) -> u64
+    {
+        let inherited = self
+            .find_by_badge(creator)
+            .filter(|c| !c.fatal)
+            .map(|c| c.tree.id);
+        match inherited
+        {
+            Some(id) if on == CreateOn::Other => id,
+            _ =>
+            {
+                self.last_tree = self.last_tree.saturating_add(1);
+                self.last_tree
+            }
+        }
     }
 
     /// End the reservation of `badge` a failed create made; a badge not
@@ -993,8 +1025,8 @@ impl ProcessTable
     /// Insert `entry`, ending the reservation of its badge
     /// ([`Self::reserve_badge`]), and changing nothing on refusal. A reserved
     /// badge's entry takes the reservation's creator as its parent, its job,
-    /// the tree attributes its creator carried (`jobs::TreePlace`)
-    /// and whether it roots a session tree; an entry inserted without one keeps
+    /// the tree attributes its creator carried (`jobs::TreePlace`), whether
+    /// it roots a session tree, and its tree; an entry inserted without one keeps
     /// what it carries. A job's first process gives the job its name.
     ///
     /// # Errors
@@ -1025,6 +1057,7 @@ impl ProcessTable
                     || (pending.session_root && entry.tree.attrs.private_image),
                 no_opt_out: pending.attrs.no_opt_out,
             };
+            entry.tree.id = pending.tree;
         }
         if !self.creates(entry.parent)
         {
@@ -4409,7 +4442,7 @@ mod tests
     #[test]
     fn the_per_process_state_has_the_documented_size()
     {
-        assert_eq!(core::mem::size_of::<ProcessEntry>(), 680);
+        assert_eq!(core::mem::size_of::<ProcessEntry>(), 688);
         assert_eq!(core::mem::size_of::<threads::RegisteredThread>(), 24);
     }
 

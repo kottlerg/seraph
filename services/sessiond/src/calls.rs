@@ -147,7 +147,7 @@ pub fn create_process(
     .build();
     // procmgr may refuse the create BUSY while requests of other senders
     // wait on their own servers; the thread asks again after a pause until
-    // it is admitted, in no arrival order (ipc::procmgr_busy).
+    // it is admitted in its tree's turn (ipc::procmgr_busy).
     // SAFETY: current_ipc_buf is the calling thread's registered IPC buffer
     // page (`call`).
     let reply = unsafe {

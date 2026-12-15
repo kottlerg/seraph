@@ -10,15 +10,17 @@
 //! `process_table::client_waits::WAITS_MAX` in all, one place of which is kept
 //! for the fatal services (`process_table::client_waits::OTHERS_MAX`), so one
 //! request worker never waits on such a server and no other sender holds the
-//! fatal services off. A request is admitted after its own checks and counted
-//! until its handler is done with the servers; one past the bound is refused
-//! `BUSY` before procmgr acts on it, and the refusal carries back every cap
-//! the request delivered.
+//! fatal services off; the other senders hold one place per process tree, and
+//! a freed place goes to the tree queued first. A request is admitted after
+//! its own checks and counted until its handler is done with the servers; one
+//! past the bound is refused `BUSY` before procmgr acts on it, and the
+//! refusal carries back every cap the request delivered.
 
 use crate::ProcmgrCtx;
 use ipc::serve::Reply;
 use ipc::{IpcMessage, procmgr_errors};
-use process_table::client_waits::{BusyReply, ClientWaits, refuse_busy};
+use process_table::app_read::Deadline;
+use process_table::client_waits::{BusyReply, ClientWaits, Standing, file_deadline, refuse_busy};
 use std::sync::{Mutex, PoisonError};
 
 /// A request counted among those waiting on servers their senders chose
@@ -27,6 +29,7 @@ pub struct ClientWait<'c>
 {
     waits: &'c Mutex<ClientWaits>,
     badge: u64,
+    standing: Standing,
 }
 
 impl<'c> ClientWait<'c>
@@ -43,33 +46,22 @@ impl<'c> ClientWait<'c>
         reply: &mut Reply,
     ) -> Option<Self>
     {
-        // Whether the sender is a fatal service (`ProcessEntry::fatal`), read
-        // under the table lock and before the count's lock is taken; badge 0,
-        // init's and svcmgr's un-badged cap, is one
-        // (`process_table::Creator::UNBADGED`).
-        let standing = if ctx
-            .tables
-            .lock()
-            .table
-            .creator_of(req.badge)
-            .is_some_and(|creator| creator.fatal)
-        {
-            process_table::client_waits::Standing::Fatal
-        }
-        else
-        {
-            process_table::client_waits::Standing::Other
-        };
+        // Whether the sender is a fatal service (`ProcessEntry::fatal`), and
+        // its tree when it is not, read under the table lock and before the
+        // count's lock is taken; badge 0, init's and svcmgr's un-badged cap,
+        // is a fatal service (`process_table::Creator::UNBADGED`).
+        let standing = ctx.tables.lock().table.wait_standing(req.badge);
         let entered = ctx
             .client_waits
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .enter(req.badge, standing);
+            .enter(req.badge, standing, crate::now_ns());
         if entered.is_ok()
         {
             return Some(Self {
                 waits: &ctx.client_waits,
                 badge: req.badge,
+                standing,
             });
         }
         refuse_busy(
@@ -81,6 +73,17 @@ impl<'c> ClientWait<'c>
             },
         );
         None
+    }
+}
+
+impl ClientWait<'_>
+{
+    /// The deadline of the request's file read, started now: none for a
+    /// fatal service's, `FILE_REQUEST_DEADLINE_MS` from now for any other
+    /// sender's (`process_table::client_waits::file_deadline`).
+    pub fn file_deadline(&self) -> Deadline
+    {
+        file_deadline(self.standing, crate::now_ns())
     }
 }
 

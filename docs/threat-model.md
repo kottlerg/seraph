@@ -250,7 +250,9 @@ service executes as built, since procmgr verified it.
   (`FALLTHROUGH_TIMEOUT_MS`, `FS_UNMOUNT_TIMEOUT_MS` in `services/vfsd/src/main.rs`), and its
   `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`FALLTHROUGH_TIMEOUT_MS`,
   `services/vfsd/src/sessions/drivers.rs`); procmgr's calls on a caller-supplied file capability
-  (`FILE_CAP_CALL_TIMEOUT_MS` in `services/procmgr/src/image.rs`), each app request's calls on the
+  (`FILE_CAP_CALL_TIMEOUT_MS` in `services/procmgr/src/image.rs`), within one deadline for a file
+  create or a verified read of a sender other than the fatal services (`FILE_REQUEST_DEADLINE_MS`
+  in `services/procmgr/process-table/src/client_waits.rs`), each app request's calls on the
   app's directories, a read's or a create's, within one deadline for the request
   (`APP_REQUEST_DEADLINE_MS` in `services/procmgr/process-table/src/app_read.rs`), and its calls on
   a snapshot's account (`ACCOUNT_CALL_TIMEOUT_MS` in `services/procmgr/src/snapshot.rs`); svcmgr's
@@ -263,7 +265,10 @@ service executes as built, since procmgr verified it.
   they never hold every request worker, of which senders other than the fatal services
   (system-reserve drivers and services among them) hold two at most, so they never hold off a
   fatal service, which procmgr records at its create (`WAITS_MAX` and `OTHERS_MAX` in
-  `services/procmgr/process-table/src/client_waits.rs`), a device's DMA mappings in devmgr
+  `services/procmgr/process-table/src/client_waits.rs`), and the senders of one process tree, a
+  session or a process a fatal service created with all it creates, one, a freed place going to the
+  trees refused one oldest first, so no tree holds another's request off past one request of each
+  tree queued before it (`ClientWaits` in the same file), a device's DMA mappings in devmgr
   (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`), the drivers a session
   reaches on endpoints of its own in vfsd (`MAX_SESSION_DRIVERS` in
   `services/vfsd/session/src/drivers.rs`), the per-session endpoints a filesystem driver serves
@@ -360,12 +365,8 @@ service executes as built, since procmgr verified it.
   create-blob and memory-max decoders ([#1921](https://github.com/kottlerg/seraph/issues/1921))
   carry no property, fuzz target or proof. Every call of a fatal service to a less-trusted server,
   and every per-client resource, that the Mitigations above do not name is a gap until the inventory
-  of [#1922](https://github.com/kottlerg/seraph/issues/1922) lists it with its bound; procmgr
-  admits the requests waiting on servers their senders chose in no arrival order, so senders other
-  than the fatal services that keep their two places taken with requests on a server that never
-  answers hold off every other such sender, system-reserve drivers and services among them, whose
-  requests wait, or fail at their deadline, for as long as they go on
-  ([#2384](https://github.com/kottlerg/seraph/issues/2384)); no reply from a less-trusted server is
+  of [#1922](https://github.com/kottlerg/seraph/issues/1922) lists it with its bound; no reply from
+  a less-trusted server is
   yet decoded whole under rule 1. The calls known to wait unbounded and to decode their replies in
   place are vfsd's to the block driver
   (`services/vfsd/src/partition.rs`, and `BLK_RETIRE_PARTITION` and `REGISTER_PARTITION` in

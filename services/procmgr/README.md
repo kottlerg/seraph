@@ -483,7 +483,9 @@ on a thread of its own, the reaper (`procmgr-reaper`), the only thread that wait
 queues' wait set. A create that waits on a slow file server, on memmgr, or on the kernel holds one
 worker; the others go on serving, and the reaper goes on reaping. A file server is the creator's to
 choose, so each call on a caller-supplied file cap is bounded at `FILE_CAP_CALL_TIMEOUT_MS` (10 s),
-past which the create, or the verified read (`READ_VERIFIED`), fails with `IO_ERROR`
+past which the create, or the verified read (`READ_VERIFIED`), fails with `IO_ERROR`, as it does
+for a sender other than the fatal services when the whole read passes `FILE_REQUEST_DEADLINE_MS`
+(30 s)
 ([docs/ipc-interface.md](docs/ipc-interface.md) § Label 13: `CREATE_FROM_FILE`). An app read
 (`READ_APP_FILE`) and a create from an app (`CREATE_FROM_APP`) wait on the directory servers their
 sender chose in the same way, each call bounded by what remains of the request's 30 s deadline
@@ -493,7 +495,8 @@ it bounded at `ACCOUNT_CALL_TIMEOUT_MS` (10 s). A sender has one of these six re
 most (a `CHECKPOINT` counted under the process its handle names), and three wait on servers their
 senders chose in all, so they never take the last worker, two at most from senders other than the
 fatal services, so they never take the place kept for the fatal services (recorded at their create,
-`CREATE_FATAL`); a request past a bound is refused `BUSY` with its caps, and its caller sends it
+`CREATE_FATAL`), and one at most from a process tree, its trees served in the order they were
+refused; a request past a bound is refused `BUSY` with its caps, and its caller sends it
 again after a pause (`process_table::client_waits`;
 [docs/ipc-interface.md](docs/ipc-interface.md) § Requests that wait on a sender's server).
 Under a capture's hold the worker calls only memmgr and writes no log line, so no held target can

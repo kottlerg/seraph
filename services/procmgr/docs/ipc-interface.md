@@ -226,7 +226,7 @@ the app's directory and the caps its walks return (§ Label 38, § Label 39), an
 `CHECKPOINT` on the account the sender presents, any endpoint it holds, and the object handle the
 account's grant returns (§ Label 33, § Label 35). Each such call is
 bounded in time, but a server that never answers holds the request worker for the whole bound, so
-procmgr bounds these requests per client as well
+procmgr bounds these requests per client and per process tree as well
 ([docs/supervision.md](../../../docs/supervision.md) § Fatal Services, rule 3):
 
 - **The bound.** procmgr counts the requests of the six labels in flight
@@ -248,12 +248,48 @@ procmgr bounds these requests per client as well
   share the place, and badge 0 is one sender for init and svcmgr; they trust one another, and each
   of their requests ends within its bounds. A sender outside the set, a system-reserve driver or
   service among them, is one of the other senders.
+- **One place per tree.** Of the other senders' places, the senders of one process tree hold one at
+  most. A tree is a process that a fatal service creates, or that a create on a session creator
+  makes (§ Session creator), with every process it and its descendants create: procmgr gives such a
+  process a tree id of its own (`jobs::TreePlace::id`, drawn from a counter never reused in a boot
+  and never on the wire), and every other create gives the child its creator's. A session is one
+  tree, and so is each service svcmgr starts, each driver devmgr starts and each filesystem driver
+  vfsd starts, with everything it creates. A badge that names no process, the debug authority's
+  that carries every `SNAPSHOT`, is one tree of its own. The cost is by design: the requests of the
+  six labels of one tree are served one at a time, one refused `BUSY` while another sender of its
+  tree has one in flight, even with a place free, so a session's processes that spawn at once take
+  turns, each resent after `ipc::procmgr_busy`'s pause.
+- **Order.** A tree whose request is refused for want of a free place is queued, one entry per
+  tree, in the order of its first refusal, and the free places are kept for the queued trees,
+  oldest first: a request of a tree is admitted only while the free places outnumber the trees
+  queued before its own, or all the queued trees when its own is not queued. Each request of a
+  queued tree refused again keeps its entry; an entry no sender of its tree has asked on for
+  `WAITER_EXPIRY_MS` (256 ms, 16 times `PAUSE_MAX_MS`) is dropped, so a tree that stopped asking
+  (its deadline passed, or it ended) keeps no place from the others, and a sender held off the CPU
+  past it loses its tree's order, never its admission: it is queued again, last. The queue holds one
+  entry per tree, and trees are bounded by the process table, since only a create by a fatal
+  service or on a session creator makes one; a service svcmgr restarts is a new process with a new
+  tree, and the old tree's entry expires. So a request of a tree that holds no place, whose senders
+  go on asking, is admitted after at most one request of each tree queued before its own, beside
+  the fatal services' requests, and at once while fewer than `OTHERS_MAX` other trees hold a place,
+  fewer than `WAITS_MAX` requests are in flight in all, and no tree is queued. Each request holds
+  its place for a bounded time: `FILE_REQUEST_DEADLINE_MS` for a file create or a
+  verified read (below), `APP_REQUEST_DEADLINE_MS` for an app's read or create (§ Label 38), and
+  the bounds of § Label 33 and § Label 35 for a capture.
+- **The file read's deadline.** A `CREATE_FROM_FILE` or a `READ_VERIFIED` of a sender other than
+  the fatal services is given `FILE_REQUEST_DEADLINE_MS` (30 s) in all from its admission, each
+  call on the file cap's server what remains of it, at most `FILE_CAP_CALL_TIMEOUT_MS`; past it the
+  request fails with `IO_ERROR`, so a server that answers each read just within its call bound
+  holds the place no longer. A fatal service's has no such deadline, each of its calls bounded
+  alone, so its creates and reads at boot gain no failure on a loaded machine, and its place is its
+  own.
 - **Admission.** A request is admitted after its own checks, so a malformed or unauthorised one
   still gets its own refusal code, and before procmgr acts on any cap it carries. It stays counted
   until its handler is done with the sender's servers: a create or a read leaves the count before
   its reply, and a `SNAPSHOT` or a `CHECKPOINT` after it, since a reply procmgr cannot deliver
   releases the object on its handle, a cap of the account's server (§ Label 33).
-- **`BUSY`.** A request past a bound, its sender's own, the total, or the other senders' places, is
+- **`BUSY`.** A request past a bound, its sender's own, its tree's, the total, or the other senders'
+  places or their order, is
   refused `procmgr_errors::BUSY` (29), and nothing is done for it. The refusal is
   the one reply of procmgr's that disposes of the caps a request delivered by returning them: it
   carries back exactly the caps the request delivered, in the order the request carried them, never
@@ -264,12 +300,9 @@ procmgr bounds these requests per client as well
 - **The callers.** Every caller sends these labels through `ipc::procmgr_busy::call`, which sends
   the request again with the caps the refusal carried back, after a pause of `PAUSE_FIRST_MS` (1 ms)
   doubling to at most `PAUSE_MAX_MS` (16 ms), until procmgr answers otherwise or the caller's
-  deadline passes. Admission keeps no arrival order, unlike procmgr's endpoint queue: a freed place
-  goes to whichever request reaches it first, which a sender that resends at once wins over one that
-  pauses. A fatal service keeps its place against the others (above); any other sender can be held
-  off by the other senders for as long as they keep their places taken, and a caller's deadline
-  then fails its request (`TimedOut`) where the endpoint queue would have served
-  it in turn ([docs/threat-model.md](../../../docs/threat-model.md) § IPC Handlers). A refusal that
+  deadline passes. Its pause stays far within `WAITER_EXPIRY_MS`, so a caller that goes on asking
+  keeps its tree's place in the order (above); a caller's deadline that passes first fails its
+  request (`TimedOut`). A refusal that
   carries back another number of caps than the request sent fails the call (`InvalidState`), and the
   helper deletes the caps it carried. std's spawn, `read_verified` and `checkpoint::take`, init,
   svcmgr, vfsd, sessiond and crashd call through it
@@ -277,21 +310,25 @@ procmgr bounds these requests per client as well
 
 svctest's `procmgr_concurrent_spawn` phase holds one of its own file creates on a stalled server;
 while it is held, svctest's further file creates and verified reads are refused `BUSY`, each
-refusal carrying back the request's caps and leaving procmgr no copy, and a child of svctest,
-another sender, has a file create and a verified read admitted. The child then holds a create of
-its own, so two senders other than the fatal services fill their places, and the reserve-creator
-fixture, a system-reserve sender that is not a fatal service, is refused `BUSY` too: the kept place
-is the fatal services' alone. The host tests of `process_table::client_waits` show a fatal service
-admitted beside full places. Once the stall ends,
-svctest's own requests are admitted again.
+refusal carrying back the request's caps and leaving procmgr no copy, and so are those of a child of
+svctest, another sender of svctest's tree. A create svctest sends through the `session-launcher`
+fixture's relay on its session creator, counted as the fixture's, a sender of another tree, is
+admitted and held too, so two trees fill the other senders' places, and the reserve-creator
+fixture, a system-reserve sender of a third tree that is not a fatal service, is refused `BUSY`:
+the kept place is the fatal services' alone. The host tests of `process_table::client_waits` show
+a fatal service admitted beside full places, the queued trees taking freed places oldest first, and,
+over every sequence of a model's requests and leaves, each request admitted within the bound of
+**Order** above. Once the stalls end, svctest's own requests are admitted again.
 
 svctest's `procmgr_capture_bound` phase holds a `SNAPSHOT` of a quiesced child, sent on its debug
 authority, and a `CHECKPOINT` on the child's process handle, each on an account svctest serves that
 leaves procmgr's `REQUEST_MEMORY_CAPS` unanswered. While they are held, a second `SNAPSHOT` on the
 authority and a second `CHECKPOINT` on the handle are refused `BUSY` by their senders' bound, and
-svctest's own file create by the other senders' places, each refusal carrying back the request's
-caps and leaving procmgr no copy; std's `checkpoint::take` of the child, refused meanwhile, is
-admitted and captures the child once the held `CHECKPOINT` fails on its account's refusal.
+svctest's own file create by its tree's place, which the `CHECKPOINT`, counted under svctest's
+child, holds, each refusal carrying back the request's caps and leaving procmgr no copy (the other
+senders' places are shown by `procmgr_concurrent_spawn`, above); std's `checkpoint::take` of the
+child, refused meanwhile, is admitted and captures the child once the held `CHECKPOINT` fails on its
+account's refusal.
 
 ### Label 1: `CREATE_PROCESS`
 
@@ -563,7 +600,7 @@ which the kernel forwards to the faulting thread's exception handler
 § Kernel-origin fault message).
 
 procmgr's own state for a child is charged to procmgr's node, not to the child's: its process-table
-entry (680 bytes), 6 to 13 capability slots in procmgr's `CSpace` (72 bytes each), two observer
+entry (688 bytes), 6 to 13 capability slots in procmgr's `CSpace` (72 bytes each), two observer
 nodes (40 bytes each), up to `OBSERVERS_MAX` (8) observers bound by `OBSERVE` (a capability slot
 and 16 bytes each), for a child created from an app, its identity record (at most 894 bytes) and,
 for the first process of a job, the job's record (144 bytes) and up to 8 observers of the job
@@ -973,10 +1010,11 @@ refusal of the sub-node or its handle fails the create as a refusal of the copy 
 The file cap's server is the caller's to choose, so procmgr bounds each call it makes on the file
 cap and on its open (`FS_SESSION`, `FS_OPEN`, `FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, `FS_CLOSE`) at
 `FILE_CAP_CALL_TIMEOUT_MS` (10 s): an `FS_SESSION`, an `FS_OPEN` or a read the server has not
-answered by then fails the create with `IO_ERROR`, as a refused one does, and an unanswered release
-or close is given up as a failed one is. procmgr makes no further read of the file once one has
-failed or gone unanswered, so a server that stops answering costs the create one such wait on its
-reads. The create is one of the requests that wait on a sender's server, admitted after
+answered by then fails the create with `IO_ERROR`, as a refused one does (so does a read of a sender
+other than the fatal services that passes `FILE_REQUEST_DEADLINE_MS` in all), and an unanswered
+release or close is given up as a failed one is. procmgr makes no further read of the file once one
+has failed or gone unanswered, so a server that stops answering costs the create one such wait on
+its reads. The create is one of the requests that wait on a sender's server, admitted after
 `CREATE_PROCESS`'s checks or refused `BUSY` with its caps (§ Requests that wait on a sender's
 server).
 
@@ -994,7 +1032,7 @@ included, as for `CREATE_PROCESS`.
 | 1 | `INVALID_ELF` | The verified body's ELF validation or relocation failed (the TLS block's checks aside, see `OUT_OF_MEMORY`) |
 | 2 | `OUT_OF_MEMORY` | procmgr's own `CSpace` is short of its headroom and its top-up was refused ([README.md](../README.md) § CSpace headroom), or memory-cap, kernel-object, or badge allocation failed, the copy of the object among them, for a reason other than a max (`LIMIT`), the main thread's TLS block could not be built (an oversized or overaligned `PT_TLS`, or a mapping), the stack or IPC-buffer pages could not be mapped, the pager of a child that attaches a shared image or is restored could not be bound (§ Label 1, **Pinned flag**), the file's server refused the read session, its open or a read for want of memory, the session's page or its own (`fs_errors::OUT_OF_MEMORY`, **Read session**), or, with `CREATE_DMA_HOLD`, the room for the child's held reclaim or the derivation of its release token (the child, never started, is destroyed and its pages returned) |
 | 7 | `INVALID_ARGUMENT` | No file cap, `file_size` zero, no name block or a name not in the canonical form (§ Image Verification), `CREATE_DEATH_RELAY`, `CREATE_ARGV_ENV` or `CREATE_CHARGE_NODE` set without a cap of its own, reserved label bits (38, 39, `[42..64]`) set, `CREATE_PHYS_ACCESS` from a creator that is not phys-class (Label 1's **Physical-address flag**), a badge that names no live process or one a destroy has begun on before the reply delivers the child, a destroy that marked the child itself before the reply delivered it (§ Process Tree), `CREATE_MEMORY_MAX` without its data word, or `CREATE_RESERVE` from a creator outside the system reserve or with `CREATE_CHARGE_NODE` (Label 1's **Memory max and reserve**), `CREATE_FATAL` from a creator other than the un-badged one (Label 1's **Fatal flag**), `CREATE_SESSION_CREATOR` from a creator that is not a fatal service or with `CREATE_DMA_HOLD` (Label 1's **Session-creator flag**), the scheduling fields violate the resolution rules (band above the creator's ceiling, or priority above the resolved band), or the argv and env violate the rules of **argv and env** (§ Label 1), `CREATE_RESTORE` comes with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `CREATE_DMA_HOLD`, or memmgr takes its handle for no object handle (**Restore**, § Label 1) |
-| 10 | `IO_ERROR` | The `FS_SESSION` or the `FS_OPEN` of the file cap failed, for a reason other than a max (`LIMIT`) or a want of memory (`OUT_OF_MEMORY`), or went unanswered for `FILE_CAP_CALL_TIMEOUT_MS`, or the object's bytes did not all arrive: an `FS_READ_MEMORY` against procmgr's open failed for such another reason, went unanswered for that long or returned zero bytes before `file_size`, its cache page could not be mapped, or its reply named a range past that page |
+| 10 | `IO_ERROR` | The `FS_SESSION` or the `FS_OPEN` of the file cap failed, for a reason other than a max (`LIMIT`) or a want of memory (`OUT_OF_MEMORY`), or went unanswered for `FILE_CAP_CALL_TIMEOUT_MS`, or, for a sender other than the fatal services, the whole read passed `FILE_REQUEST_DEADLINE_MS` (30 s from admission; § Requests that wait on a sender's server), or the object's bytes did not all arrive: an `FS_READ_MEMORY` against procmgr's open failed for such another reason, went unanswered for that long or returned zero bytes before `file_size`, its cache page could not be mapped, or its reply named a range past that page |
 | 11 | `MAP_FAILED` | A copy frame or a segment could not be mapped |
 | 12 | `INSUFFICIENT_RIGHTS` | Rights derivation failed during segment load |
 | 14 | `ARGV_ENV_STILL_MAPPED` | As for `CREATE_PROCESS` (§ Label 1, **argv and env**) |
@@ -1002,7 +1040,7 @@ included, as for `CREATE_PROCESS`.
 | 21 | `LIMIT` | As for `CREATE_PROCESS` (§ Label 1), or the max of the read session's node or of an ancestor's refused the session, the open or a read (**Read session**) |
 | 23 | `NOT_RESTORABLE` | With `CREATE_RESTORE`: the object carries no checkpoint mark, or is not a complete checkpoint of the verified body (**Restore**, § Label 1) |
 | 24 | `RELEASE_NOT_SERVED` | As for `CREATE_PROCESS` (§ Image Verification) |
-| 29 | `BUSY` | The sender has a request that waits on a server it chose in flight, or `WAITS_MAX` such requests are in flight, or, for a sender other than the fatal services, `OTHERS_MAX` such requests of the other senders; the reply carries back the request's caps (§ Requests that wait on a sender's server) |
+| 29 | `BUSY` | The sender has a request that waits on a server it chose in flight, or `WAITS_MAX` such requests are in flight, or, for a sender other than the fatal services, `OTHERS_MAX` such requests of the other senders, or one of its process tree's, or no more free places than the trees refused before its own; the reply carries back the request's caps (§ Requests that wait on a sender's server) |
 
 ### Label 25: `BIND_DEATH_OBSERVER`
 
@@ -2573,7 +2611,7 @@ staged caps and gives the opener's root back its open install.
 | Code | Name | Meaning |
 |---|---|---|
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: no view installer, or a data word or cap count out of bounds |
-| 7 | `INVALID_ARGUMENT` | The round's layout does not hold (an unknown round, flags past `VIEW_FLAGS`, a cap count other than the flags', a named round `unpack_named` refuses, a word or cap on `COMMIT` or `ABORT`), or cap[0] is no process, launcher or job-control handle on procmgr's endpoint |
+| 7 | `INVALID_ARGUMENT` | The round's layout does not hold (an unknown round, flags past `VIEW_FLAGS`, a cap count other than the flags', a named round `unpack_named` refuses, a word or cap on `COMMIT` or `ABORT`, a cap of 0, which the kernel delivers for a cap a revoke freed in transfer), or cap[0] is no process, launcher or job-control handle on procmgr's endpoint |
 | 4 | `INVALID_BADGE` | The installer's root, or the child, names no live process, or one a destroy has begun on |
 | 5 | `ALREADY_STARTED` | The child has started |
 | 13 | `UNAUTHORIZED` | `CREATE_FROM_APP` did not make the child, or it is neither the installer's root nor below it in the process tree |

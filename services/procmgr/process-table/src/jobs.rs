@@ -114,6 +114,16 @@ pub struct TreePlace
     /// creator is a job root, else its creator's ([`ProcessTable::join_job`]);
     /// [`ProcessTable::insert`] sets it from the create's reservation.
     pub job: u64,
+    /// The id of the process's tree, under which the bound on the requests
+    /// waiting on servers their senders chose shares its places
+    /// ([`crate::client_waits`]): a fresh one when the process was created on
+    /// a session creator, or by a fatal service or the un-badged creator, else
+    /// its creator's ([`ProcessTable::reserve_badge`]), so a session is one
+    /// tree, and so is each process a fatal service started with everything it
+    /// creates. A counter of the table's, from 1, never reused in a boot and
+    /// never on the wire; a re-parenting changes no id.
+    /// [`ProcessTable::insert`] sets it from the create's reservation.
+    pub id: u64,
     /// Set when the process was created on a session creator
     /// (`procmgr_labels::SESSION_CREATOR`): it roots a session tree, which
     /// that creator's holder may configure (`CONFIGURE_TREE`,
@@ -1130,5 +1140,54 @@ mod tests
     fn the_job_record_has_the_documented_size()
     {
         assert_eq!(core::mem::size_of::<Job>(), 144);
+    }
+
+    // Defect caught: a tree a process outside the fatal services can make
+    // by a create of its own, so one session spreads over many trees and
+    // takes a place of the bound on waiting requests for each; a session
+    // member, or a service's child, outside its creator's tree; an id that a
+    // re-parenting changes; or an id reused, so a new tree shares an old one's
+    // place or queue entry.
+    #[test]
+    fn a_session_creator_or_a_fatal_creator_roots_a_tree_and_other_creates_inherit()
+    {
+        let mut table = ProcessTable::new();
+        let fatal = ProcessEntry {
+            fatal: true,
+            ..entry_with_badge(0x08)
+        };
+        assert_eq!(table.insert(fatal), Ok(()));
+        create(&mut table, HOLDER, 0, CreateOn::Other);
+        create(&mut table, 0x11, HOLDER, CreateOn::Other);
+        create(&mut table, LEADER, HOLDER, CreateOn::SessionCreator);
+        create(&mut table, 0x21, LEADER, CreateOn::Other);
+        create(&mut table, 0x22, 0x21, CreateOn::Other);
+        create(&mut table, 0x31, 0x08, CreateOn::Other);
+        create(&mut table, 0x32, 0x08, CreateOn::Other);
+        create(&mut table, 0x33, 0x31, CreateOn::Other);
+        let id = |table: &ProcessTable, badge| table.find_by_badge(badge).map(|e| e.tree.id);
+        let holder = id(&table, HOLDER);
+        let session = id(&table, LEADER);
+        let first = id(&table, 0x31);
+        assert_eq!(id(&table, 0x11), holder);
+        assert_eq!((id(&table, 0x21), id(&table, 0x22)), (session, session));
+        assert_eq!(id(&table, 0x33), first);
+        let mut ids = [holder, session, first, id(&table, 0x32)];
+        ids.sort_unstable();
+        assert!(
+            ids.windows(2).all(|w| w[0] < w[1]) && ids[0] > Some(0),
+            "{ids:?}"
+        );
+        // 0x22 is re-parented to the leader and keeps its tree.
+        let _ = end(&mut table, 0x21);
+        assert_eq!(table.find_by_badge(0x22).map(|e| e.parent), Some(LEADER));
+        assert_eq!(id(&table, 0x22), session);
+        // A tree ended draws no id again.
+        for badge in [0x22, LEADER]
+        {
+            let _ = end(&mut table, badge);
+        }
+        create(&mut table, 0x23, HOLDER, CreateOn::SessionCreator);
+        assert!(id(&table, 0x23) > ids[3]);
     }
 }

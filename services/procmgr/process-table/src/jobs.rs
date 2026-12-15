@@ -346,6 +346,22 @@ impl ProcessTable
             .map(|e| e.badge)
     }
 
+    /// Mark every create in progress that joins the job `id` doomed, so
+    /// its insert is refused ([`Self::insert`]) and the job ends with its
+    /// release, whatever its creator: a create whose creator ended in flight
+    /// is in no subtree a destroy of a member marks. Returns whether one was
+    /// marked.
+    pub fn doom_job_creates(&mut self, id: u64) -> bool
+    {
+        let mut doomed = false;
+        for pending in self.pending.iter_mut().filter(|p| p.job == id && id != 0)
+        {
+            pending.doomed = true;
+            doomed = true;
+        }
+        doomed
+    }
+
     /// Whether the job of the live process `badge` was stopped by its last
     /// job verb, so its start starts it held.
     #[must_use]
@@ -681,6 +697,38 @@ mod tests
         assert_eq!(table.release_badge(0x33), vec![observer(0x900)]);
         assert!(table.job_named(0x30).is_none());
         assert!(!table.badge_in_use(0x30));
+    }
+
+    // Defect caught: a destroy of a job that leaves a create of the job in
+    // progress, whose creator ended in flight, to complete after the destroy
+    // answered, so the job outlives it.
+    #[test]
+    fn a_job_destroy_dooms_the_jobs_creates_in_progress()
+    {
+        let mut table = table_with_root();
+        create(&mut table, 0x30, LEADER, CreateOn::Other);
+        create(&mut table, 0x31, 0x30, CreateOn::Other);
+        let a = job_of(&table, 0x30);
+        assert_eq!(table.observe_job(0x30, observer(0x900)), Ok(()));
+        assert_eq!(table.reserve_badge(0x34, 0x31, CreateOn::Other), Ok(()));
+        // The creator and the first process exit: the create is in no
+        // member's subtree, and no live member is left to destroy.
+        assert_eq!(end(&mut table, 0x31), []);
+        assert_eq!(end(&mut table, 0x30), []);
+        assert_eq!(table.next_job_member(a), None);
+        assert!(table.job_named(0x30).is_some());
+        assert!(table.doom_job_creates(a));
+        assert_eq!(
+            table.insert(entry_with_badge(0x34)),
+            Err(InsertError::CreatorEnded)
+        );
+        assert_eq!(table.release_badge(0x34), vec![observer(0x900)]);
+        assert!(table.job_named(0x30).is_none());
+        // A job with no create in progress dooms nothing, nor another job's.
+        create(&mut table, 0x40, LEADER, CreateOn::Other);
+        assert_eq!(table.reserve_badge(0x41, LEADER, CreateOn::Other), Ok(()));
+        assert!(!table.doom_job_creates(job_of(&table, 0x40)));
+        assert!(!table.doom_job_creates(0));
     }
 
     // Defect caught: a job's end posted while a member lives, or not at all

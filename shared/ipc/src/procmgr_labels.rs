@@ -2869,10 +2869,12 @@ pub fn install_step(child: u64, round: u64) -> crate::IpcMessage
 /// with every right of [`JOB_ROOT_RIGHTS`], whose identity is the process's
 /// badge; from then on each create of the process starts a job of its own.
 /// Refusals, in the order procmgr checks them: `INVALID_ARGUMENT` for a
-/// round the decoder refuses or an attribute staged twice; `INVALID_BADGE`
-/// when the handle names no live process; `UNAUTHORIZED` for a process the
-/// holder did not create on its session creator; `ALREADY_STARTED` after
-/// its start; `COMMITTED` after its commit. Specified in
+/// round the decoder refuses or a cap that is no handle naming a process;
+/// `INVALID_BADGE` when the handle names no live process; `UNAUTHORIZED`
+/// for a process the holder did not create on its session creator;
+/// `ALREADY_STARTED` after its start; `COMMITTED` after its commit;
+/// `INVALID_ARGUMENT` for an attribute staged twice; `OUT_OF_MEMORY` when
+/// the commit's mint of the job root fails. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 51: `CONFIGURE_TREE`.
 pub const CONFIGURE_TREE: u64 = 51;
 

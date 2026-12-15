@@ -193,7 +193,16 @@ fn list_session(session: &Started, start: Option<u64>, page: &mut Page, words: &
             let _ =
                 stop::pack_candidate(words, index, session.key, stop::RANK_SESSION, pages, name);
         }
-        Place::Full => return Walk::Full,
+        Place::Full =>
+        {
+            // A first page draws the keys of this session too, as of every
+            // session after a full page.
+            if start.is_none()
+            {
+                let _ = calls::jobs(session.jobs, None);
+            }
+            return Walk::Full;
+        }
     }
     let mut after = start;
     loop

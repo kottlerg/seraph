@@ -4195,16 +4195,23 @@ pub fn destroy_process(badge: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &T
 /// on a handle naming the job): one member at a time, each as
 /// [`destroy_process`] destroys it with every process below it, until no
 /// member no destroy has marked is left, then wait for every teardown tail
-/// begun before the wait. A member's create from a member not yet destroyed
-/// joins the job and is taken by a later round; one from a destroyed member
-/// is refused. Returns whether a member was found.
+/// begun before the wait. Each round first marks every create of the job in
+/// progress, so its insert is refused, whatever its creator
+/// (`process_table::ProcessTable::doom_job_creates`): a create from a member
+/// a round has not reached is refused with it, and one whose creator ended
+/// in flight, in no member's subtree, does not outlive the destroy. Returns
+/// whether a member or a create of the job was found.
 #[inline(never)]
 pub fn destroy_job(id: u64, memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables) -> bool
 {
     let mut found = false;
     loop
     {
-        let next = tables.lock().table.next_job_member(id);
+        let next = {
+            let mut state = tables.lock();
+            found |= state.table.doom_job_creates(id);
+            state.table.next_job_member(id)
+        };
         let Some(member) = next
         else
         {

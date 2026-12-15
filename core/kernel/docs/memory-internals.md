@@ -790,7 +790,12 @@ narrow to provide more usable tags than CPUs — `activate` uses the full-flush 
 ASID 0 + `sfence.vma`) on every switch. When tagging is enabled a claim always succeeds: a
 full pool evicts the least-recently-claimed tag not active on any CPU, and because the
 allocator keeps more usable tags than CPUs and at most one space per CPU is active, such a
-tag always exists, so no user space ever runs untagged. Threads sharing an
+tag always exists, so no user space ever runs untagged. A switch away from a user space loads
+the kernel root first and only then clears this CPU's bit in the outgoing space's
+`active_cpus`, before setting the incoming space's bit and activating it: a CPU's bit is set
+whenever its satp/CR3 can hold the space's root, which keeps one active space per CPU and lets an
+`AddressSpace` teardown free the root page table once the set is empty
+([scheduling-internals.md](scheduling-internals.md) § Thread Registry). Threads sharing an
 address space require no TLB operation on switch
 ([docs/memory-model.md](../../../docs/memory-model.md) § TLB Management). The per-CPU
 elided/performed flush counts are summed by the `CAP_INFO_TLB_*` `cap_info` selectors.

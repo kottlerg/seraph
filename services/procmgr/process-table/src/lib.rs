@@ -58,6 +58,8 @@ pub mod create_blobs;
 pub mod creator;
 pub mod death_queues;
 pub mod dma_holds;
+pub mod ends;
+pub mod events;
 pub mod fs_reads;
 pub mod holds;
 pub mod image_share;
@@ -302,6 +304,14 @@ pub struct ProcessEntry
     /// stop and continue is posted to them under the table lock, and its
     /// teardown takes them with the entry and posts its end.
     pub observers: observers::Observers,
+    /// The child's event queue: the codes of the `INTERRUPT`s sent to it
+    /// that it has not taken (`TAKE_EVENTS`).
+    pub events: events::Events,
+    /// The end a request recorded when it began the child's teardown: an
+    /// `INTERRUPT`'s destroy default, or the child's `EXIT_AS`; `None`
+    /// otherwise. The teardown gives the child this end unless it ended
+    /// first ([`ends::End::of`]).
+    pub end_note: Option<ends::End>,
 }
 
 /// Where the loader placed a child's image: the load bias it drew and the
@@ -2556,6 +2566,8 @@ mod tests
             app: None,
             holds: crate::holds::SpaceHolds::default(),
             observers: crate::observers::Observers::default(),
+            events: crate::events::Events::default(),
+            end_note: None,
         }
     }
 
@@ -4176,7 +4188,7 @@ mod tests
     #[test]
     fn the_per_process_state_has_the_documented_size()
     {
-        assert_eq!(core::mem::size_of::<ProcessEntry>(), 552);
+        assert_eq!(core::mem::size_of::<ProcessEntry>(), 664);
         assert_eq!(core::mem::size_of::<threads::RegisteredThread>(), 24);
     }
 

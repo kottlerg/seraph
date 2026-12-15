@@ -3,16 +3,22 @@
 
 // services/procmgr/src/job_control.rs
 
-//! Job control of one process: the stop, the continue and the observers
-//! (`procmgr_labels::STOP`, `CONTINUE`, `STOP_SELF`, `OBSERVE`;
-//! docs/process-lifecycle.md § Jobs and Job Control), and the transitions of
-//! a process's holds a stop and a capture share (§ Stop and Capture Holds).
+//! Job control of one process: the stop, the continue, the interrupt, the
+//! observers, the event queue and the stated end (`procmgr_labels::STOP`,
+//! `CONTINUE`, `STOP_SELF`, `INTERRUPT`, `OBSERVE`, `TAKE_EVENTS`,
+//! `EXIT_AS`; docs/process-lifecycle.md § Jobs and Job Control), and the
+//! transitions of a process's holds a stop and a capture share (§ Stop and
+//! Capture Holds).
 
 use crate::process::{CapGuard, Tables};
-use ipc::procmgr_labels::{OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_STOP, ObserverEvent};
+use ipc::procmgr_labels::{
+    ExitAsRequest, INTERRUPT_DEFAULT_APPLIED, INTERRUPT_POSTED, InterruptDefault, InterruptRequest,
+    OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_STOP, ObserverEvent, TakenEvents,
+};
 use ipc::{IpcMessage, procmgr_errors};
 use process_table::ProcessEntry;
-use process_table::holds::{HoldEvent, KernelAnswer, KernelCall, Outcome, Plan, Posted};
+use process_table::ends::End;
+use process_table::holds::{HoldEvent, KernelAnswer, KernelCall, Outcome, Plan, Posted, StopCause};
 use process_table::observers::Observer;
 use syscall_abi::SyscallError;
 
@@ -135,12 +141,14 @@ fn post_transition(entry: &ProcessEntry, outcome: Outcome)
         Outcome::Made(Some(Posted::Stopped(cause))) => ObserverEvent {
             event: OBSERVE_EVENT_STOP,
             cause: cause.observed(),
-            code: 0,
+            code: cause.code(),
+            stated: false,
         },
         Outcome::Made(Some(Posted::Continued)) => ObserverEvent {
             event: OBSERVE_EVENT_CONTINUE,
             cause: ipc::procmgr_labels::OBSERVE_CAUSE_REQUESTED,
             code: 0,
+            stated: false,
         },
         Outcome::Made(None) | Outcome::SpaceHeld | Outcome::Ended | Outcome::NotMade => return,
     };
@@ -168,6 +176,161 @@ pub fn post(observer: &Observer, event: ObserverEvent)
 pub fn handle_stop_or_continue(tables: &Tables, badge: u64, event: HoldEvent) -> u64
 {
     transition(tables, badge, event, None).code()
+}
+
+/// How an `INTERRUPT` was served ([`handle_interrupt`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interrupted
+{
+    /// Answered `SUCCESS` with the outcome word: `INTERRUPT_POSTED` or
+    /// `INTERRUPT_DEFAULT_APPLIED`; `destroyed` when the default destroyed
+    /// the process.
+    Served
+    {
+        outcome: u64, destroyed: bool
+    },
+    /// Refused with the code.
+    Refused(u64),
+}
+
+/// Handle `INTERRUPT` on the process the handle names
+/// (`services/procmgr/docs/ipc-interface.md` § Label 43: `INTERRUPT`); the
+/// request gate admitted it with two words and no cap.
+///
+/// Under the table lock the code is queued on the process's event queue
+/// (`process_table::events`) and posted to its main thread as an
+/// any-instruction upcall, so the thread cap the post names stays procmgr's
+/// while it is made. The kernel holds the upcall of a held space until its
+/// release, so a stopped process takes it after its `CONTINUE`, and a call
+/// the thread has in flight is never cancelled by it. A post the kernel
+/// refuses as `InvalidState` (no upcall class bound to the thread, or the
+/// thread not running) or otherwise applies the request's default, after the
+/// lock: the stop as `STOP` makes it, its cause the interrupt
+/// ([`StopCause::Interrupted`]), or the destroy as `DESTROY_PROCESS` makes
+/// it, its end the interrupt's (`process::destroy_interrupted`). An upcall
+/// already pending (`QueueFull`) leaves the code queued for the process's
+/// handler to take.
+pub fn handle_interrupt(
+    req: &IpcMessage,
+    tables: &Tables,
+    memmgr_ep: u64,
+    ipc_buf: *mut u64,
+) -> Interrupted
+{
+    let Some(request) = InterruptRequest::decode(req)
+    else
+    {
+        return Interrupted::Refused(procmgr_errors::INVALID_ARGUMENT);
+    };
+    let posted = {
+        let mut state = tables.lock();
+        let Some(entry) = state
+            .table
+            .find_mut_by_badge(req.badge)
+            .filter(|e| !e.doomed)
+        else
+        {
+            return Interrupted::Refused(procmgr_errors::INVALID_BADGE);
+        };
+        entry.events.push(request.code);
+        syscall::thread_post_upcall(
+            entry.thread_cap,
+            u64::from(request.code),
+            syscall_abi::UPCALL_ANY_INSTRUCTION,
+        )
+    };
+    match posted
+    {
+        Ok(()) =>
+        {}
+        Err(e) if e == SyscallError::QueueFull as i64 =>
+        {}
+        Err(_) => return apply_default(req.badge, request, tables, memmgr_ep, ipc_buf),
+    }
+    Interrupted::Served {
+        outcome: INTERRUPT_POSTED,
+        destroyed: false,
+    }
+}
+
+/// Apply the default of the `INTERRUPT` `request` to the process `badge`
+/// names, whose main thread could not take its upcall.
+fn apply_default(
+    badge: u64,
+    request: InterruptRequest,
+    tables: &Tables,
+    memmgr_ep: u64,
+    ipc_buf: *mut u64,
+) -> Interrupted
+{
+    let applied = Interrupted::Served {
+        outcome: INTERRUPT_DEFAULT_APPLIED,
+        destroyed: request.default == InterruptDefault::Destroy,
+    };
+    match request.default
+    {
+        InterruptDefault::None => applied,
+        InterruptDefault::Stop =>
+        {
+            let event = HoldEvent::Stop(StopCause::Interrupted(request.code));
+            match transition(tables, badge, event, None).code()
+            {
+                procmgr_errors::SUCCESS => applied,
+                code => Interrupted::Refused(code),
+            }
+        }
+        InterruptDefault::Destroy =>
+        {
+            if crate::process::destroy_interrupted(badge, request.code, memmgr_ep, ipc_buf, tables)
+            {
+                applied
+            }
+            else
+            {
+                Interrupted::Refused(procmgr_errors::INVALID_BADGE)
+            }
+        }
+    }
+}
+
+/// Handle `TAKE_EVENTS` on the sender's own cap: take its event queue's codes
+/// and drop count, which the reply carries ([`TakenEvents`]), emptying it
+/// (`services/procmgr/docs/ipc-interface.md` § Label 47: `TAKE_EVENTS`).
+/// `Err(INVALID_BADGE)` when the badge names no live process.
+pub fn handle_take_events(badge: u64, tables: &Tables) -> Result<TakenEvents, u64>
+{
+    tables
+        .lock()
+        .table
+        .find_mut_by_badge(badge)
+        .filter(|e| !e.doomed)
+        .map(|entry| entry.events.take())
+        .ok_or(procmgr_errors::INVALID_BADGE)
+}
+
+/// Handle `EXIT_AS` on the sender's own cap: end the sender with the cause
+/// and code it states (`process::exit_as`;
+/// `services/procmgr/docs/ipc-interface.md` § Label 48: `EXIT_AS`). Returns
+/// the reply code, which reaches no caller once the sender ended.
+pub fn handle_exit_as(req: &IpcMessage, tables: &Tables, memmgr_ep: u64, ipc_buf: *mut u64) -> u64
+{
+    let Some(request) = ExitAsRequest::decode(req)
+    else
+    {
+        return procmgr_errors::INVALID_ARGUMENT;
+    };
+    let end = End {
+        reason: request.exit_reason(),
+        observed: request.observed(),
+    };
+    if crate::process::exit_as(req.badge, end, memmgr_ep, ipc_buf, tables)
+    {
+        procmgr_errors::SUCCESS
+    }
+    else
+    {
+        procmgr_errors::INVALID_BADGE
+    }
 }
 
 /// Handle `OBSERVE`: bind `caps[0]`, an event queue's POST cap, as an

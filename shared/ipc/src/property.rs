@@ -120,11 +120,12 @@ use crate::procmgr_debug_client::{
 use crate::procmgr_labels::{
     APP_TARGET_MAX_WORDS, ARGV_ENV_HEADER_WORDS, AppTarget, ArgvEnvHeader, CREATE_APP_ENTRY_MAX,
     CREATE_APP_IDENTIFIER_MAX, CREATE_APP_OWN_PROGRAM, CREATE_APP_PATH_MAX, CREATE_ARGV_ENV,
-    CREATE_MEMORY_MAX, CREATE_NAME_MAX, IDENTITY_FLAGS, IDENTITY_RECORDED,
-    IDENTITY_REPLY_MAX_WORDS, IdentityAnswer, LIST_CHILDREN_WORDS_PER_ENTRY, LIST_PROCESSES_PAGE,
-    LIST_PROCESSES_WORDS_PER_ENTRY, NARROW_WORDS, NarrowRequest, READ_APP_FILE_MAX_WORDS,
-    READ_APP_FILE_PATH_MAX, READ_APP_FILE_PATH_WORD, READ_VERIFIED_REPLY_WORDS, ReadAppFileRequest,
-    ReadVerifiedReply, ReadVerifiedRequest, create_name, pack_child_entry, pack_list_entry,
+    CREATE_MEMORY_MAX, CREATE_NAME_MAX, EVENTS_MAX, EXIT_AS_WORDS, ExitAsRequest, IDENTITY_FLAGS,
+    IDENTITY_RECORDED, IDENTITY_REPLY_MAX_WORDS, INTERRUPT_WORDS, IdentityAnswer, InterruptRequest,
+    LIST_CHILDREN_WORDS_PER_ENTRY, LIST_PROCESSES_PAGE, LIST_PROCESSES_WORDS_PER_ENTRY,
+    NARROW_WORDS, NarrowRequest, READ_APP_FILE_MAX_WORDS, READ_APP_FILE_PATH_MAX,
+    READ_APP_FILE_PATH_WORD, READ_VERIFIED_REPLY_WORDS, ReadAppFileRequest, ReadVerifiedReply,
+    ReadVerifiedRequest, TakenEvents, create_name, pack_child_entry, pack_list_entry,
     read_verified_name, unpack_child_entry, unpack_list_entry,
 };
 use crate::procmgr_process_state::{EXITED, process_reason};
@@ -3678,13 +3679,17 @@ pub(crate) fn read_app_file_request_holds(req: &IpcMessage)
     );
 }
 
-/// The checks of procmgr's app requests and replies: `CREATE_FROM_APP`'s app
-/// block, `QUERY_IDENTITY`'s answer, and a launcher's `NARROW`.
+/// The checks of procmgr's app and handle requests and replies:
+/// `CREATE_FROM_APP`'s app block, `QUERY_IDENTITY`'s answer, a launcher's
+/// `NARROW`, `INTERRUPT`, `EXIT_AS`, and `TAKE_EVENTS`'s reply.
 fn app_requests_hold(msg: &IpcMessage)
 {
     create_from_app_request_holds(msg);
     identity_answer_holds(msg);
     narrow_request_holds(msg);
+    interrupt_request_holds(msg);
+    exit_as_request_holds(msg);
+    taken_events_holds(msg);
 }
 
 /// [`NarrowRequest::decode`] takes a request exactly when it carries
@@ -3724,31 +3729,35 @@ pub(crate) fn narrow_request_holds(req: &IpcMessage)
     }
 }
 
-/// [`ObserverEvent::decode`] takes a payload exactly when bits 48..64 are
-/// zero and its event (bits 32..40) and cause (bits 40..48) are a pair the
-/// format admits: an end exited or destroyed, a stop requested or the
-/// process's own, a continue requested; it reads bits 0..32 as the code, and
-/// what it reads is posted as the same payload
+/// [`ObserverEvent::decode`] takes a payload exactly when bits 49..64 are
+/// zero, its event (bits 32..40) and cause (bits 40..48) are a pair the
+/// format admits (an end exited, destroyed or interrupted, a stop requested,
+/// the process's own or interrupted, a continue requested), and its stated
+/// flag (bit 48) is clear or the event an end; it reads bits 0..32 as the
+/// code, and what it reads is posted as the same payload
 /// (`services/procmgr/docs/ipc-interface.md` § Label 44: `OBSERVE`).
 pub(crate) fn observer_event_holds(payload: u64)
 {
     use crate::procmgr_labels::{
-        OBSERVE_CAUSE_DESTROYED, OBSERVE_CAUSE_EXITED, OBSERVE_CAUSE_REQUESTED, OBSERVE_CAUSE_SELF,
-        OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_END, OBSERVE_EVENT_STOP, ObserverEvent,
+        OBSERVE_CAUSE_DESTROYED, OBSERVE_CAUSE_EXITED, OBSERVE_CAUSE_INTERRUPTED,
+        OBSERVE_CAUSE_REQUESTED, OBSERVE_CAUSE_SELF, OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_END,
+        OBSERVE_EVENT_STOP, ObserverEvent,
     };
     let event = byte(payload, 4);
     let cause = byte(payload, 5);
-    let admitted = payload >> 48 == 0
+    let stated = byte(payload, 6);
+    let admitted = payload >> 49 == 0
         && matches!(
             (event, cause),
             (
                 OBSERVE_EVENT_END,
-                OBSERVE_CAUSE_EXITED | OBSERVE_CAUSE_DESTROYED
+                OBSERVE_CAUSE_EXITED | OBSERVE_CAUSE_DESTROYED | OBSERVE_CAUSE_INTERRUPTED
             ) | (
                 OBSERVE_EVENT_STOP,
-                OBSERVE_CAUSE_REQUESTED | OBSERVE_CAUSE_SELF
+                OBSERVE_CAUSE_REQUESTED | OBSERVE_CAUSE_SELF | OBSERVE_CAUSE_INTERRUPTED
             ) | (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_REQUESTED)
-        );
+        )
+        && (stated == 0 || event == OBSERVE_EVENT_END);
     let decoded = ObserverEvent::decode(payload);
     assert_eq!(
         decoded.is_some(),
@@ -3761,8 +3770,160 @@ pub(crate) fn observer_event_holds(payload: u64)
             u64::from(read.code) == payload & 0xFFFF_FFFF
                 && read.event == event
                 && read.cause == cause
+                && read.stated == (stated == 1)
                 && read.payload() == payload,
             "an observer event was misread"
+        );
+    }
+}
+
+/// [`InterruptRequest::decode`] takes a request exactly when it carries
+/// [`INTERRUPT_WORDS`] data words, word 0 below 2^32 and word 1 a default's
+/// code (0 none, 1 stop, 2 destroy), and reads them as that code and default;
+/// what it reads, sent again as [`InterruptRequest::words`] writes it, is
+/// read back the same.
+pub(crate) fn interrupt_request_holds(req: &IpcMessage)
+{
+    use crate::procmgr_labels::InterruptDefault;
+    let decoded = InterruptRequest::decode(req);
+    let default = match req.word(1)
+    {
+        0 => Some(InterruptDefault::None),
+        1 => Some(InterruptDefault::Stop),
+        2 => Some(InterruptDefault::Destroy),
+        _ => None,
+    };
+    let expected = match (u32::try_from(req.word(0)).ok(), default)
+    {
+        (Some(code), Some(default)) if req.word_count() == INTERRUPT_WORDS =>
+        {
+            Some(InterruptRequest { code, default })
+        }
+        _ => None,
+    };
+    assert!(
+        decoded == expected,
+        "an INTERRUPT request was judged otherwise"
+    );
+    if let Some(read) = decoded
+    {
+        let words = read.words();
+        let again = IpcMessage::builder(req.label)
+            .word(0, words[0])
+            .word(1, words[1])
+            .build();
+        assert!(
+            InterruptRequest::decode(&again) == Some(read)
+                && words[0] == req.word(0)
+                && words[1] == req.word(1),
+            "an INTERRUPT request was not read back as it was built"
+        );
+    }
+}
+
+/// [`ExitAsRequest::decode`] takes a request exactly when it carries
+/// [`EXIT_AS_WORDS`] data words, word 0 an end's cause (exited, destroyed,
+/// interrupted) and word 1 below 2^32, and reads them as that cause and code;
+/// what it reads is read back the same from [`ExitAsRequest::words`]; its exit
+/// reason is the code for an exit with a code below `EXIT_FAULT_BASE` and
+/// `EXIT_KILLED` otherwise, so no stated end reads as a fault; and the event
+/// its observers are posted is a stated end of that cause and code
+/// (`services/procmgr/docs/ipc-interface.md` § Label 48: `EXIT_AS`).
+pub(crate) fn exit_as_request_holds(req: &IpcMessage)
+{
+    use crate::procmgr_labels::{
+        OBSERVE_CAUSE_DESTROYED, OBSERVE_CAUSE_EXITED, OBSERVE_CAUSE_INTERRUPTED,
+        OBSERVE_EVENT_END, ObserverEvent,
+    };
+    let decoded = ExitAsRequest::decode(req);
+    let cause = u8::try_from(req.word(0)).ok().filter(|cause| {
+        *cause == OBSERVE_CAUSE_EXITED
+            || *cause == OBSERVE_CAUSE_DESTROYED
+            || *cause == OBSERVE_CAUSE_INTERRUPTED
+    });
+    let expected = match (cause, u32::try_from(req.word(1)).ok())
+    {
+        (Some(cause), Some(code)) if req.word_count() == EXIT_AS_WORDS =>
+        {
+            Some(ExitAsRequest { cause, code })
+        }
+        _ => None,
+    };
+    assert!(
+        decoded == expected,
+        "an EXIT_AS request was judged otherwise"
+    );
+    if let Some(read) = decoded
+    {
+        let words = read.words();
+        let again = IpcMessage::builder(req.label)
+            .word(0, words[0])
+            .word(1, words[1])
+            .build();
+        assert!(
+            ExitAsRequest::decode(&again) == Some(read)
+                && words[0] == req.word(0)
+                && words[1] == req.word(1),
+            "an EXIT_AS request was not read back as it was built"
+        );
+        let voluntary = read.cause == OBSERVE_CAUSE_EXITED
+            && u64::from(read.code) < syscall_abi::EXIT_FAULT_BASE;
+        let reason = if voluntary
+        {
+            u64::from(read.code)
+        }
+        else
+        {
+            syscall_abi::EXIT_KILLED
+        };
+        assert_eq!(
+            read.exit_reason(),
+            reason,
+            "an EXIT_AS request was given another reason"
+        );
+        assert!(
+            read.observed()
+                == ObserverEvent {
+                    event: OBSERVE_EVENT_END,
+                    cause: read.cause,
+                    code: read.code,
+                    stated: true,
+                },
+            "an EXIT_AS request was posted as another event"
+        );
+    }
+}
+
+/// [`TakenEvents::decode`] reads a reply exactly when it carries the count
+/// word and at most [`EVENTS_MAX`] codes after it, each below 2^32, and reads
+/// word 0 as the count and the rest as the codes in their order; what it
+/// reads is written back as the same words by [`TakenEvents::words`], and
+/// built again from its count and codes by [`TakenEvents::new`]
+/// (`services/procmgr/docs/ipc-interface.md` § Label 47: `TAKE_EVENTS`).
+pub(crate) fn taken_events_holds(reply: &IpcMessage)
+{
+    let count = reply.word_count();
+    let fits = (1..=EVENTS_MAX + 1).contains(&count);
+    let codes_fit = (1..count).all(|i| u32::try_from(reply.word(i)).is_ok());
+    let decoded = TakenEvents::decode(reply);
+    assert_eq!(
+        decoded.is_some(),
+        fits && codes_fit,
+        "a TAKE_EVENTS reply was judged otherwise"
+    );
+    if let Some(read) = decoded
+    {
+        let (words, len) = read.words();
+        assert!(
+            len == count
+                && read.dropped == reply.word(0)
+                && read.codes().len().checked_add(1) == Some(count)
+                && (0..count).all(|i| words.get(i).copied() == Some(reply.word(i))),
+            "a TAKE_EVENTS reply was misread"
+        );
+        assert!(
+            TakenEvents::new(read.dropped, read.codes()) == Some(read),
+            "a TAKE_EVENTS reply was not built back as it was read"
         );
     }
 }
@@ -5120,6 +5281,11 @@ mod tests
         assert!(reaches(&|_, d| BootDevice::from_words(d)
             .is_some_and(|b| b.esp.is_some() && b.location.is_some())));
         assert!(reaches(&|_, d| unpack_candidate(d, 0).is_some()));
+        assert!(reaches(&|m, _| super::InterruptRequest::decode(m).is_some()));
+        assert!(reaches(&|m, _| super::ExitAsRequest::decode(m).is_some()));
+        assert!(reaches(
+            &|m, _| super::TakenEvents::decode(m).is_some_and(|taken| taken.codes().len() > 1)
+        ));
         // A session-minter request on the minter's badge, as
         // `request_gates_hold` checks it.
         assert!(reaches(&|m, _| {

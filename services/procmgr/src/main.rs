@@ -825,6 +825,63 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
             reply.set_status(job_control::handle_observe(&req, &ctx.tables));
         }
 
+        procmgr_labels::INTERRUPT =>
+        {
+            // Admitted by `procmgr_labels::HANDLE_TABLE`: two words, no cap; a
+            // handle carrying the right of the label's name, or a process
+            // handle. A default that destroyed the process is answered as a
+            // `DESTROY_PROCESS` is, after the teardowns it waited for.
+            match job_control::handle_interrupt(&req, &ctx.tables, ctx.memmgr_ep, ipc_buf)
+            {
+                job_control::Interrupted::Served { outcome, destroyed } =>
+                {
+                    let msg = IpcMessage::builder(procmgr_errors::SUCCESS)
+                        .word(0, outcome)
+                        .build();
+                    if destroyed
+                    {
+                        let _ = reply_now(reply, &msg, ctx.self_endpoint, ipc_buf);
+                        reap_checks(ctx);
+                    }
+                    else
+                    {
+                        reply.set(msg);
+                    }
+                }
+                job_control::Interrupted::Refused(code) => reply.set_status(code),
+            }
+        }
+
+        procmgr_labels::TAKE_EVENTS =>
+        {
+            // Admitted by `procmgr_labels::HANDLE_TABLE`: no word, no cap, the
+            // sender's own cap.
+            match job_control::handle_take_events(badge, &ctx.tables)
+            {
+                Ok(taken) =>
+                {
+                    let (words, count) = taken.words();
+                    reply.set(
+                        IpcMessage::builder(procmgr_errors::SUCCESS)
+                            .words(0, words.get(..count).unwrap_or_default())
+                            .build(),
+                    );
+                }
+                Err(code) => reply.set_status(code),
+            }
+        }
+
+        procmgr_labels::EXIT_AS =>
+        {
+            // Admitted by `procmgr_labels::HANDLE_TABLE`: two words, no cap,
+            // the sender's own cap. The sender has ended by the reply, which
+            // then reaches no caller; it may have been the crash service or
+            // an attached debugger.
+            let code = job_control::handle_exit_as(&req, &ctx.tables, ctx.memmgr_ep, ipc_buf);
+            let _ = reply_status_now(reply, code, ctx.self_endpoint, ipc_buf);
+            reap_checks(ctx);
+        }
+
         procmgr_labels::LIST_CHILDREN =>
         {
             release_caps(req.caps());

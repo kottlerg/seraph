@@ -11,13 +11,16 @@
 //! call the plan names with no lock held, and commits the kernel's answer.
 
 /// What a stop that stands was caused by, which its observers are told.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StopCause
 {
     /// A `STOP` on a handle (`procmgr_labels::OBSERVE_CAUSE_REQUESTED`).
     Requested,
     /// The process's own `STOP_SELF` (`procmgr_labels::OBSERVE_CAUSE_SELF`).
     OwnRequest,
+    /// An `INTERRUPT` whose upcall the process could not take, with the stop
+    /// default, and its code (`procmgr_labels::OBSERVE_CAUSE_INTERRUPTED`).
+    Interrupted(u32),
 }
 
 impl StopCause
@@ -30,6 +33,19 @@ impl StopCause
         {
             Self::Requested => ipc::procmgr_labels::OBSERVE_CAUSE_REQUESTED,
             Self::OwnRequest => ipc::procmgr_labels::OBSERVE_CAUSE_SELF,
+            Self::Interrupted(_) => ipc::procmgr_labels::OBSERVE_CAUSE_INTERRUPTED,
+        }
+    }
+
+    /// The code an observer's stop event carries: an interrupt's code, else
+    /// 0.
+    #[must_use]
+    pub const fn code(self) -> u32
+    {
+        match self
+        {
+            Self::Requested | Self::OwnRequest => 0,
+            Self::Interrupted(code) => code,
         }
     }
 }
@@ -324,11 +340,12 @@ mod tests
         End,
     }
 
-    const EVENTS: [HoldEvent; 5] = [
+    const EVENTS: [HoldEvent; 6] = [
         HoldEvent::CaptureBegins,
         HoldEvent::CaptureEnds,
         HoldEvent::Stop(StopCause::Requested),
         HoldEvent::Stop(StopCause::OwnRequest),
+        HoldEvent::Stop(StopCause::Interrupted(7)),
         HoldEvent::Continue,
     ];
 
@@ -338,35 +355,21 @@ mod tests
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     struct State
     {
-        holds: (Option<u8>, bool, bool),
+        holds: (Option<StopCause>, bool, bool),
         kernel: Kernel,
         capturing: bool,
         foreign: bool,
     }
 
-    fn key(h: SpaceHolds) -> (Option<u8>, bool, bool)
+    fn key(h: SpaceHolds) -> (Option<StopCause>, bool, bool)
     {
-        (
-            h.stopped().map(StopCause::observed),
-            h.capturing(),
-            h.held(),
-        )
+        (h.stopped(), h.capturing(), h.held())
     }
 
-    fn holds_of(key: (Option<u8>, bool, bool)) -> SpaceHolds
+    fn holds_of(key: (Option<StopCause>, bool, bool)) -> SpaceHolds
     {
-        let stop = key.0.map(|c| {
-            if c == StopCause::Requested.observed()
-            {
-                StopCause::Requested
-            }
-            else
-            {
-                StopCause::OwnRequest
-            }
-        });
         SpaceHolds {
-            stop,
+            stop: key.0,
             capture: key.1,
             held: key.2,
             in_flight: false,

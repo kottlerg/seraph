@@ -97,8 +97,11 @@ neither its namespace, its memory nor its threads, and narrows to a job-control 
 observes, stops, continues and interrupts it, an interrupt's default stopping or ending a child
 whose main thread cannot take the upcall (§ Messages, § Label 41: `STOP`, § Label 43: `INTERRUPT`, §
 Label 44: `OBSERVE`, § Label 45: `NARROW`), so the recorded identity and both rules hold for the
-code procmgr loaded; the child starts with no namespace, since nothing installs a view yet. svctest
-creates the test apps so; no launcher does yet. No service reads a set, and no grant exists.
+code procmgr loaded; the child starts only once a view installer, minted on the session-creator
+capability over a root its parent chain reaches, has committed its view (§ Label 49:
+`MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`). svctest creates the test apps so, its
+`session-launcher` fixture installing each child's view; no launcher does yet. No service reads a
+set, and no grant exists.
 
 ---
 

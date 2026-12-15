@@ -198,6 +198,16 @@ service executes as built, since procmgr verified it.
   procmgr's own release of it ([process-lifecycle.md](process-lifecycle.md) § Stop and Capture
   Holds; [services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) §
   Label 41: `STOP`; `services/procmgr/src/job_control.rs`).
+- procmgr's view installer adds no authority over a process its minter could not already end: it is
+  minted only on a session creator carrying its right, over a root named by a process handle or a
+  launcher carrying `LAUNCHER_RIGHT_DESTROY`, and it is served `INSTALL_VIEW` alone, for a process
+  an app's entry made at or below that root and not yet started, and only until its view is
+  committed. The view's caps are the installer's to give, so a child's parent never holds its
+  granted table. An install is continued only by an installer of the root that opened it, one root
+  holds at most `INSTALLS_OPEN_MAX` installs open, and a table at most `GRANTED_MAX` entries, so an
+  installer cannot grow procmgr's heap or `CSpace` past what its own subtree's processes bound
+  ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 49,
+  § Label 50; `services/procmgr/src/view_install.rs`, `services/procmgr/process-table/src/view.rs`).
 - procmgr's session creator is minted only on a create flag from a fatal service or the un-badged
   creator: init, devmgr, vfsd and svcmgr. That set is already trusted, so the flag widens no
   attacker's reach: devmgr, vfsd and svcmgr are fatal services, whose death is system death and
@@ -286,7 +296,8 @@ service executes as built, since procmgr verified it.
   its `READ_APP_FILE` request (`ReadAppFileRequest::decode`), its `CREATE_FROM_APP` request's app
   block (`AppTarget::decode`), a creator's decode of its `QUERY_IDENTITY` answer
   (`IdentityAnswer::decode`), its `NARROW` request (`NarrowRequest::decode`), its `INTERRUPT`
-  and `EXIT_AS` requests (`InterruptRequest::decode`, `ExitAsRequest::decode`), a process's decode
+  and `EXIT_AS` requests (`InterruptRequest::decode`, `ExitAsRequest::decode`), its `INSTALL_VIEW`
+  round (`InstallRound::decode`), a process's decode
   of its `TAKE_EVENTS` reply (`TakenEvents::decode`), an observer's decode of its events
   (`ObserverEvent::decode`), logd's sink control and flush requests and a client's
   decode of their replies, memmgr's grant reply and label classes, a stream label, vfsd's boot
@@ -913,10 +924,13 @@ servers of a session's endpoints execute as built.
   capability of the child's threads, so the creator cannot replace the code procmgr loaded, and
   `NARROW` gives only a narrower one, as built (`services/procmgr`;
   [services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Messages, §
-  Label 45); planned, the view service installs the child's view through a view installer scoped to
-  the session's process tree, and procmgr starts the child only after the install's commit
-  ([#2133](https://github.com/kottlerg/seraph/issues/2133)). Until then an app's child starts with
-  no namespace, which weakens nothing: no service creates an app's child yet, svctest alone does.
+  Label 45); procmgr starts such a child only after a view installer, minted on a session creator
+  over a root the child's parent chain reaches, committed its view, and an installer reaches no
+  process outside that tree, as built
+  ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 49,
+  § Label 50); planned, the view service holds the installer scoped to the session's process tree
+  ([#2144](https://github.com/kottlerg/seraph/issues/2144)). Until then no service creates an app's
+  child; svctest does, through its `session-launcher` fixture, which installs each child's view.
 - Views under the rules of [namespace-model.md](namespace-model.md) § Views: an entry not granted is
   absent and answers not found; the view service composes each granted entry from its own session
   namespace by path, never from a capability a caller hands it; only `/apps/<identifier>` trees pass

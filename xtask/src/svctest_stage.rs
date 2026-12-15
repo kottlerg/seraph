@@ -53,8 +53,8 @@ crate::argparse::value_enum! {
         /// canonical svctest cells stage them
         #[value(name = "ci")]
         Ci,
-        /// memhog, reserve-creator and stopsrc, as the burn-in svctest cell
-        /// stages them
+        /// memhog, reserve-creator, stopsrc and session-launcher, as the
+        /// burn-in svctest cell stages them
         #[value(name = "burn-in")]
         BurnIn,
         /// No fixture: every fixture phase skips

@@ -50,14 +50,18 @@ The second argument names the operation:
 | Argv after `program-modes app` | What it does |
 |---|---|
 | `identity <identifier> <entry> [own \| <interpreter> <interpreter entry>]` | Asks procmgr for its own identity on its own procmgr cap (`QUERY_IDENTITY`, § Label 40) and checks the record names the app and entry given; with `own`, that it is flagged as a program of its creator's app; with an interpreter, that the entry is flagged interpreted and the interpreter's record names the interpreter and its entry; without one, that it has no interpreter's record |
-| `create <directory> <pin> <seal hash> <identifier> <entry> <code> [argv]` | Takes a root from its creator over its creator endpoint (one bootstrap round), looks up the app's store directory under it, creates the entry of the app the pin and seal hash (128 hex digits each) and the identifier name, and checks procmgr answers `code`; on `0` (`SUCCESS`) it checks the reply carries one cap, the launcher handle, starts the child on it with `argv` after its `program-modes`, waits up to 60 s for its exit, destroys it, and checks it exited 0 |
-| `own <directory> <path> <code> [argv]` | The same for the program at `path` of its own app (`CREATE_APP_OWN_PROGRAM`), `directory` being its app's store directory |
+| `create <directory> <pin> <seal hash> <identifier> <entry> <code> [argv]` | Looks the app's store directory up under the root its installed view gives it, creates the entry of the app the pin and seal hash (128 hex digits each) and the identifier name, and checks procmgr answers `code`; on `0` (`SUCCESS`) it checks the reply carries one cap, the launcher handle, has the child's view installed (an empty one) through the `session-launcher` fixture's SEND its granted table holds as `view-installs` (`session_launcher_labels::INSTALL_CHILD`), starts the child on it with `argv` after its `program-modes`, waits up to 60 s for its exit, destroys it, and checks it exited 0 |
+| `own <path> <code> [argv]` | The same for the program at `path` of its own app (`CREATE_APP_OWN_PROGRAM`), its app's store directory being its bundle (`ProcessInfo.bundle_cap`) |
+| `granted <name> <file>` | Finds the entry `name` in its own granted table (`process_abi::ProcessInfo::granted_cap`), which its creator never held, checks the `session-launcher` fixture answers it `session_launcher_labels::PROBE`, and looks `file` up in its bundle |
 | `spin` | Computes without a syscall until it is ended, with no upcall class bound, so an `INTERRUPT` applies its default (§ Label 43: `INTERRUPT`) |
 | `job <cause> <code>` | Binds its main thread's upcall class to an endpoint a handler thread of its own receives on, and calls its creator over its creator endpoint (label 1), the creator interrupting it during the call; once the interrupt's upcall reaches the handler, which resumes the thread, it takes its queued events (`TAKE_EVENTS`, § Label 47), checks the upcall's code is the first, and passes them to its creator in a call (label 2, the words of the `TAKE_EVENTS` reply), twice; then it ends as `EXIT_AS` states `cause` and `code` (§ Label 48) |
 | `text shared \| private` | Writes a page of its own text back to itself through its own `Thread` cap (`THREAD_MEM_TEXT`): the write must be refused `InvalidState` with `shared`, its text being the shared image's, and made with `private`; otherwise it exits with code 8 |
 
-Every cap a create sends is deleted after it, whatever the outcome. The child a create starts has no
-namespace, since a launcher handle installs none; the root its creator gives it is all it reaches.
+Every cap a create sends is deleted after it, whatever the outcome. A launcher handle installs no
+namespace: the process runs with the view svctest has the `session-launcher` fixture install for it
+before its start, an empty one, or, for `create`, `own` and `granted`, a root, its app's store
+directory as its bundle and the fixture's SEND as the granted entry `view-installs`
+([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 50).
 
 | Exit | When |
 |---|---|
@@ -66,9 +70,10 @@ namespace, since a launcher handle installs none; the root its creator gives it 
 | `4` | The recorded identity is not the one the arguments name |
 | `5` | procmgr answered a create other than the code given, or a create's success reply carried other than one cap |
 | `6` | The created child exited with a nonzero reason or did not exit within 60 s |
-| `7` | A call to procmgr or a lookup failed, building the argv cap failed, the creator's bootstrap round failed or carried other than one cap, the `text` operation could not read its text page, or procmgr refused `QUERY_IDENTITY`, `START_PROCESS`, `QUERY_PROCESS` or `DESTROY_PROCESS` |
+| `7` | A call to procmgr or to the fixture or a lookup failed, building the argv cap or a copy of a cap failed, the `text` operation could not read its text page, or procmgr or the fixture refused `QUERY_IDENTITY`, `START_PROCESS`, `QUERY_PROCESS`, `DESTROY_PROCESS`, `INSTALL_CHILD` or `PROBE` |
 | `8` | A `text` write of its own text was answered other than its sharing expects |
 | `9` | The `job` operation's upcall did not arrive within 10 s, or its code is not the first event `TAKE_EVENTS` took |
+| `10` | Its view lacks what the operation needs: no `view-installs` entry in its granted table (`create`, `own`), no entry of the name given (`granted`), no bundle, or the bundle holds no file of the name given |
 
 Each exit other than `0` follows a line on stderr that starts `program-modes app:`.
 

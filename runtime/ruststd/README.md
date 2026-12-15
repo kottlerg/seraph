@@ -111,6 +111,14 @@ carries the fields of the process-abi type plus three that `ProcessInfo` deliver
 omits: `sched_control_cap`, `initial_priority`, and `log_send_cap`. The `ProcessInfo` layout and
 its version gating are defined in [abi/process-abi/README.md](../../abi/process-abi/README.md).
 
+`std::os::seraph::process_info_va()` gives the address of the `ProcessInfo` page itself, zero before
+`_start` ran, which a binary reads through `process_abi::process_info_ref` for a field
+`StartupInfo` does not carry: the bundle cap and the granted table a view installer committed for a
+process an app's entry made ([procmgr IPC interface](../../services/procmgr/docs/ipc-interface.md)
+§ Label 50). The function is stable: the address, and the page's layout at the version `_start`
+checked. It gives no authority the page's capabilities do not; the runtime takes no entry of the
+granted table itself.
+
 ---
 
 ## VA Management Surfaces

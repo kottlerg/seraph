@@ -266,27 +266,50 @@ part of the bootstrap round.
 Test-tier fixture that holds a session creator, procmgr's kind for the creates of a session's
 processes ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Session
 creator), so svctest can show what the kind admits without sessiond, whose session creator no test
-reaches. It is gated and opt-in: its recipe,
+reaches, and installs the view of each app child svctest starts through the view installers it mints
+on it (§ Label 49 and § Label 50 there). It is gated and opt-in: its recipe,
 `rootfs/system/config/svcmgr/tests/session-launcher.svc`, is co-staged with svctest by the `ci`
-fixture set and never launched on a normal boot.
+and `burn-in` fixture sets and never launched on a normal boot.
 
-The recipe sets `argv = service-modes session-launcher`, `namespace = none`, `restart =
-on_failure`, `critical = no`, `provides = session-launcher.ctl:client:grant`, a seed-only name
-svctest seeds, with `GRANT` for the caps a create carries, and `session_creator = yes`, so svcmgr
-creates the fixture with a session creator over its own process
+The recipe sets `argv = service-modes session-launcher`, `namespace = none`, `restart = on_failure`,
+`critical = no`, `provides = session-launcher.ctl:client:grant`, a seed-only name svctest seeds,
+with `GRANT` for the caps a create carries, and `session_creator = yes`, so svcmgr creates the
+fixture with a session creator over its own process
 ([services/svcmgr/docs/service-definitions.md](../../svcmgr/docs/service-definitions.md) §
-`session_creator`). The fixture registers the log name `session-launcher`, logs `serving`, and
-relays every request on its service endpoint to procmgr with `ipc_call` on the session creator,
-then replies procmgr's reply, caps included, to the caller. It deletes each of the request's caps
-the call left in its `CSpace`, and procmgr's reply caps when the reply to the caller fails; a call
-that fails is answered `session_launcher_labels::RELAY_FAILED` (`0x1_0000`), its caps deleted.
-Without its service endpoint or its session creator it logs `no endpoint (service <bool>, session
-creator <bool>)` and exits.
+`session_creator`). The fixture registers the log name `session-launcher`, creates an endpoint of
+its own for the SENDs it grants (the grants endpoint), which a second thread serves, logs `serving`,
+and serves its service endpoint. It relays every request whose label is no fixture label to procmgr
+with `ipc_call` on the session creator, then replies procmgr's reply, caps included, to the caller.
+It deletes each of the request's caps the call left in its `CSpace`, and procmgr's reply caps when
+the reply to the caller fails; a call that fails is answered `session_launcher_labels::RELAY_FAILED`
+(`0x1_0000`), its caps deleted. Without its service endpoint, its session creator or the grants
+endpoint it logs `no endpoint (service <bool>, session creator <bool>, grants <bool>)` and exits,
+and without its second thread `no thread for the grants endpoint`.
+
+The fixture's own labels (`ipc::session_launcher_labels`) sit in procmgr's reserved label bits,
+where no row of procmgr's request gate matches, and each fixture refusal is
+`session_launcher_labels::REFUSED` (`0x1_0001`); otherwise the reply carries procmgr's code of the
+first round procmgr refused:
+
+| Label | On | Request | Reply |
+|---|---|---|---|
+| `INSTALL` | The service endpoint | `data[0]` flags (`VIEW_ROOT`, `VIEW_CWD`, `VIEW_BUNDLE`, `GRANT_INSTALLS`); cap[0] a launcher handle with `LAUNCHER_RIGHT_DESTROY` naming the child, then the root, cwd and bundle caps the flags set | Mints a view installer over the child (`MINT_VIEW_INSTALLER`) and installs the child's view with it: `OPEN` with the caps, with `GRANT_INSTALLS` a `GRANTS` round naming a SEND on the grants endpoint `view-installs` (`INSTALLS_NAME`), and `COMMIT`, aborting the install a refused round leaves open. With `GRANT_INSTALLS` the installer is kept in one of `SLOTS` (4) slots, the SEND's badge naming the slot and its generation, and `data[0]` is the slot; without it the installer is deleted |
+| `RELEASE` | The service endpoint | `data[0]` a slot | Deletes the slot's installer and bumps its generation, so the SEND granted with it names nothing |
+| `INSTALL_CHILD` | A granted SEND | cap[0] a handle naming a child of the process the slot's installer is over | Installs the child's view, an empty one, through the slot's installer, one level below its root |
+| `PROBE` | A granted SEND | None | `data[0]` the slot the SEND names |
+
+The grants endpoint is served `INSTALL_CHILD` and `PROBE` alone and the service endpoint every
+other label, so a granted SEND reaches no relay, and the session creator's authority never leaves
+the fixture. A release waits for an install through the same slot, which runs under the slots'
+lock.
 
 svctest's `procmgr_app_create` phase starts an app's hidden entry through it, which the session
 creator's hidden-entry right admits whatever the fixture's identity, and sends it `START_PROCESS`,
-which procmgr's request gate refuses on the kind
-([services/svctest/README.md](../../svctest/README.md)). Source: `src/session_launcher.rs`.
+which procmgr's request gate refuses on the kind; it, `procmgr_image_sharing` and
+`procmgr_interrupt` have the fixture install each app child's view before its start, and
+`procmgr_app_create`'s children that create apps have it install their own children's views through
+their granted SEND ([services/svctest/README.md](../../svctest/README.md)). Source:
+`src/session_launcher.rs`.
 
 ---
 
@@ -312,3 +335,5 @@ which procmgr's request gate refuses on the kind
 ## Summarized By
 
 None
+
+

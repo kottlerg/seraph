@@ -487,9 +487,11 @@ releases every registered thread at the process's teardown
 Implementation status: `CREATE_FROM_APP`, its launcher-handle reply, the identity it records and
 `QUERY_IDENTITY`, and the start of a hidden entry on the session-creator capability, are implemented
 ([procmgr IPC interface](../services/procmgr/docs/ipc-interface.md) § Label 39: `CREATE_FROM_APP`, §
-Label 40: `QUERY_IDENTITY`, § Session creator). Design intent, not yet implemented: the view
-committed before the start, by [#2133](https://github.com/kottlerg/seraph/issues/2133);
-`CREATE_UNSEALED`, by [#2158](https://github.com/kottlerg/seraph/issues/2158).
+Label 40: `QUERY_IDENTITY`, § Session creator), and so are the view installer and the start's
+refusal until the view is committed (§ Label 49: `MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`,
+§ Label 2: `START_PROCESS`). Design intent, not yet implemented: the session's view service, which
+installs the views, by [#2144](https://github.com/kottlerg/seraph/issues/2144); `CREATE_UNSEALED`,
+by [#2158](https://github.com/kottlerg/seraph/issues/2158).
 
 Every process of a session is created from an app's entry
 ([application-model.md](application-model.md) § Identity, § Launching). `CREATE_FROM_APP` names the
@@ -512,10 +514,10 @@ decodes no manifest.
 The reply is a launcher handle alone (§ Jobs and Job Control): no process handle and no capability
 of the child's threads reaches the creator, so the recorded identity, the hidden-entry rule and the
 own-program rule hold for the code procmgr loaded. No label a launcher is served installs a
-namespace, so the child starts with none until the view installer of
-[#2133](https://github.com/kottlerg/seraph/issues/2133) gives it its view; by design intent procmgr
-then refuses `START` of the child until the session's view service has committed that view
-([namespace-model.md](namespace-model.md) § Views). Code no key
+namespace: a view installer, minted on the session-creator capability over a root the child's parent
+chain reaches, installs the child's view (its root, working directory, bundle and granted table),
+and procmgr refuses `START` of the child until that view is committed. The session's view service
+is to hold that installer ([namespace-model.md](namespace-model.md) § Views). Code no key
 signed is created only as an agent of its creator's identity, through `CREATE_UNSEALED`
 ([application-model.md](application-model.md) § Unsealed agents).
 
@@ -662,11 +664,12 @@ and the stop's cause stays the first one's. Either way the sender returns after 
 
 ## Tree Attributes
 
-Implementation status: the session-creator capability is implemented, served the create labels and
-its hidden-entry right ([procmgr IPC interface](../services/procmgr/docs/ipc-interface.md)
-§ Session creator). Design intent, not yet implemented: the view installer, `CONFIGURE_TREE` and
-the job-root mark, by [#2133](https://github.com/kottlerg/seraph/issues/2133); the anchor set by
-[#2147](https://github.com/kottlerg/seraph/issues/2147), the session mark by
+Implementation status: the session-creator capability is implemented, served the create labels, its
+hidden-entry right and its view-installer right, and so is the view installer it mints ([procmgr IPC
+interface](../services/procmgr/docs/ipc-interface.md) § Session creator, § Label 49:
+`MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`). Design intent, not yet implemented:
+`CONFIGURE_TREE` and the job-root mark, by [#2133](https://github.com/kottlerg/seraph/issues/2133);
+the anchor set by [#2147](https://github.com/kottlerg/seraph/issues/2147), the session mark by
 [#2154](https://github.com/kottlerg/seraph/issues/2154), the private-image attribute by
 [#2135](https://github.com/kottlerg/seraph/issues/2135), the unsealed flag by
 [#2158](https://github.com/kottlerg/seraph/issues/2158), the log source by

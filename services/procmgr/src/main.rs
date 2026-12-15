@@ -37,6 +37,7 @@ mod process;
 mod restore;
 mod snapshot;
 mod trust_store;
+mod view_install;
 
 use ipc::serve::Reply;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
@@ -897,6 +898,20 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
         procmgr_labels::CREATE_FROM_APP =>
         {
             app_create::handle_create_from_app(&req, sender, ipc_buf, ctx, reply);
+        }
+
+        procmgr_labels::MINT_VIEW_INSTALLER =>
+        {
+            // Admitted by `procmgr_labels::HANDLE_TABLE`: a session creator
+            // with the view-installer right, one cap, no word.
+            view_install::handle_mint_view_installer(&req, ctx, reply);
+        }
+
+        procmgr_labels::INSTALL_VIEW =>
+        {
+            // Admitted by `procmgr_labels::HANDLE_TABLE`: a view installer,
+            // whose root the request's badge now names.
+            view_install::handle_install_view(&req, ctx, reply);
         }
 
         procmgr_labels::QUERY_IDENTITY =>

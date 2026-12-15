@@ -807,10 +807,10 @@ Interface](../services/svcmgr/docs/ipc-interface.md) § Badge discipline; [logd 
 Interface](../services/logd/docs/ipc-interface.md) § Endpoint; [vfsd IPC
 Interface](../services/vfsd/docs/vfs-ipc-interface.md) § Service endpoint badges; [devmgr
 Responsibilities](../services/devmgr/docs/responsibilities.md) § Responsibilities). procmgr serves
-its launcher and job-control kinds' labels, and its session-creator kind's creates and hidden-entry
-right; procmgr's view-installer and job-root kinds, the session-creator kind's other rights, and the
-labels on logd's session-minter kind, are design intent; not yet implemented. vfsd
-serves its session-minter kind's labels.
+its launcher, job-control and view-installer kinds' labels, and its session-creator kind's creates,
+hidden-entry right and view-installer right; procmgr's job-root kind, the session-creator kind's
+other rights, and the labels on logd's session-minter kind, are design intent; not yet implemented.
+vfsd serves its session-minter kind's labels.
 
 An endpoint that serves a mix of unprivileged and privileged labels gates the
 privileged labels on its callers' badges rather than splitting them across
@@ -1375,3 +1375,4 @@ The kernel does not provide:
 [svcmgr IPC Interface](../services/svcmgr/docs/ipc-interface.md),
 [Synthetic Root and Namespace Composition](../services/vfsd/docs/namespace-composition.md),
 [shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md)
+

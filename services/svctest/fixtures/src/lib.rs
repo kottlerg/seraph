@@ -305,8 +305,9 @@ pub enum Set
     /// runs that stage svctest as they do: every fixture.
     Ci,
     /// The burn-in svctest cell (`burnin.yml`): no crasher role, so the
-    /// repeated boots run no fault fixture; `memhog`, `reserve-creator` and
-    /// `stopsrc`.
+    /// repeated boots run no fault fixture; `memhog`, `reserve-creator`,
+    /// `stopsrc` and `session-launcher`, which installs the view an app
+    /// child starts with, so the app phases start their children.
     BurnIn,
     /// No fixture: every fixture phase skips.
     None,
@@ -341,7 +342,12 @@ impl Set
         match self
         {
             Set::Ci => &Fixture::ALL,
-            Set::BurnIn => &[Fixture::Memhog, Fixture::ReserveCreator, Fixture::Stopsrc],
+            Set::BurnIn => &[
+                Fixture::Memhog,
+                Fixture::ReserveCreator,
+                Fixture::Stopsrc,
+                Fixture::SessionLauncher,
+            ],
             Set::None | Set::CrashEndpoint => &[],
         }
     }

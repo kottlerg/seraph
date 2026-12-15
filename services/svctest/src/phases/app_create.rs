@@ -15,9 +15,15 @@
 //! the child's launcher handle alone (`procmgr_labels::LAUNCHER_HANDLE`), and
 //! the phase shows what it is refused: the labels of a process handle it does
 //! not carry, a label whose right it lacks, and a `NARROW` past its rights.
-//! An app child starts with no namespace (docs/process-lifecycle.md
-//! § Creation from an App), so a child that creates apps in turn takes a
-//! root from the phase in one bootstrap round on its creator endpoint.
+//! An app child starts once a view installer has committed its view, and
+//! runs with the caps that view holds alone (docs/process-lifecycle.md
+//! § Creation from an App): the phase has the `session-launcher` fixture
+//! install each child's view before its start (`super::app_view`), an empty
+//! view, or for a child that creates apps in turn svctest's root, the app's
+//! store directory as its bundle, and the fixture's SEND as a granted entry,
+//! through which the child has its own children's views installed. Under a
+//! set that does not stage the fixture, the checks that start a child are
+//! skipped.
 //!
 //! Through the `session-launcher` fixture, a holder of the session-creator kind
 //! (`procmgr_labels::SESSION_CREATOR`) that relays each request to procmgr on
@@ -41,6 +47,7 @@ use svctest_fixtures::apps::{
 use svctest_fixtures::Fixture;
 
 use super::app_read::{App, DIRECTORY_RIGHTS, directory_path, fixtures_set, row};
+use super::app_view::{View, Views};
 use super::fixtures;
 use super::procmgr::{SPAWN_TARGET_PATH, expect_create, spawn_target_file};
 use crate::bootstrap::Caps;
@@ -55,8 +62,8 @@ const ARGV0: &str = "program-modes";
 /// A seal path no fixture's seal lists.
 const UNLISTED: &str = "bin/not-in-the-seal";
 
-/// The badge of the creator endpoint a child that creates apps takes its
-/// root from.
+/// The badge of the creator endpoint SEND a create gives a child that calls
+/// its creator (`super::interrupt`'s `job` children).
 const CREATOR_BADGE: u64 = 0xA9;
 
 pub fn phases() -> &'static [Phase]
@@ -265,8 +272,8 @@ pub(super) fn created(reply: &Reply, what: &str) -> u64
     }
 }
 
-/// An endpoint the phase serves a child's bootstrap round on, and a SEND on
-/// it badged [`CREATOR_BADGE`] that a create gives the child.
+/// An endpoint a child calls its creator on, and a SEND on it badged
+/// [`CREATOR_BADGE`] that a create gives the child.
 pub(super) struct Creator
 {
     endpoint: u64,
@@ -293,34 +300,6 @@ impl Creator
     {
         syscall::cap_derive_badge(self.endpoint, syscall::RIGHTS_EP_SEND, CREATOR_BADGE)
             .unwrap_or_else(|e| panic!("{PHASE}: deriving a creator SEND failed ({e})"))
-    }
-
-    /// Serve the started child `handle` (`what`) its one round: a copy of
-    /// svctest's root. A child that exits first ends the wait.
-    fn give_root(&self, handle: u64, what: &str)
-    {
-        let root = syscall::cap_copy(
-            root_dir_cap(),
-            startup_info().self_cspace,
-            syscall::RIGHTS_EP_SEND,
-        )
-        .unwrap_or_else(|e| panic!("{PHASE}: copying the root cap for {what} failed ({e})"));
-        // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
-        let served = unsafe {
-            ipc::bootstrap::serve_round_watched(
-                self.endpoint,
-                CREATOR_BADGE,
-                current_ipc_buf(),
-                true,
-                &[root],
-                &[],
-                ipc::bootstrap::WATCH_POLL_MS,
-                || exit_reason(handle),
-            )
-        };
-        // The round moved the copy, or left it here to free.
-        let _ = syscall::cap_delete(root);
-        served.unwrap_or_else(|failure| panic!("{PHASE}: {what}'s root round: {failure:?}"));
     }
 }
 
@@ -366,24 +345,30 @@ fn discard(reply: &Reply, what: &str)
     }
 }
 
-/// Start the child `reply` created (`what`) through its launcher handle,
-/// with no namespace, serve it its root on `creator` when given, run it to
-/// its exit, assert it exited 0, and delete the reply's caps.
-fn run(reply: &Reply, what: &str, creator: Option<&Creator>)
+/// Have the fixture install `view` for the child `reply` created (`what`),
+/// start it through its launcher handle, run it to its exit, assert it
+/// exited 0, release its view's grant, and delete the reply's caps. Under a
+/// set that stages the fixture not, destroy the child unstarted and log the
+/// skip.
+pub(super) fn run(views: Views, reply: &Reply, what: &str, view: View<'_>)
 {
+    if views.launcher().is_none()
+    {
+        Views::skip(PHASE, what);
+        discard(reply, what);
+        return;
+    }
     let handle = created(reply, what);
+    let installed = views.install(handle, view, PHASE, what);
     super::budget::expect_reply(
         handle,
         &IpcMessage::new(procmgr_labels::START_PROCESS),
         procmgr_errors::SUCCESS,
         &format!("START_PROCESS of {what}"),
     );
-    if let Some(creator) = creator
-    {
-        creator.give_root(handle, what);
-    }
     let reason = super::budget::finish(handle, what);
     assert_eq!(reason, 0, "{PHASE}: {what} exited with reason {reason:#x}");
+    views.release(installed, PHASE, what);
     for &cap in reply.caps()
     {
         let _ = syscall::cap_delete(cap);
@@ -398,7 +383,7 @@ fn run(reply: &Reply, what: &str, creator: Option<&Creator>)
 /// nothing posted when the child, which ends as soon as it runs, ended
 /// during the continue (services/procmgr/docs/ipc-interface.md § Label 42:
 /// `CONTINUE`).
-fn job_control_handle(apps: &Apps)
+fn job_control_handle(apps: &Apps, views: Views)
 {
     use procmgr_labels::{
         CONTINUE, JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS, OBSERVE_CAUSE_EXITED,
@@ -426,6 +411,14 @@ fn job_control_handle(apps: &Apps)
         "a job-control handle",
     );
     job_control_refusals(launcher, job);
+    if views.launcher().is_none()
+    {
+        Views::skip(PHASE, what);
+        let _ = syscall::cap_delete(job);
+        discard(&reply, what);
+        return;
+    }
+    let installed = views.install(launcher, View::Empty, PHASE, what);
     let queue = Observer::bind(job);
 
     // Stopped before its start, the child does not run until continued.
@@ -460,6 +453,7 @@ fn job_control_handle(apps: &Apps)
     queue.expect(OBSERVE_EVENT_END, OBSERVE_CAUSE_EXITED, "the end");
     let reason = super::budget::finish(launcher, what);
     assert_eq!(reason, 0, "{PHASE}: {what} exited with reason {reason:#x}");
+    views.release(installed, PHASE, what);
 
     let _ = syscall::cap_delete(job);
     for &cap in reply.caps()
@@ -745,10 +739,18 @@ impl Apps
 ///    `CREATE_FROM_APP`, and from svctest's badged creator on the other create
 ///    labels; through a session creator, a hidden entry starts, and a label
 ///    the kind does not serve is the gate's refusal.
-/// 8. Each refusal fixture is created and answered as its defect says, and
-///    every launch app is created again, twice over: more seals than
-///    procmgr's seal cache holds, so the second pass verifies seals the
-///    first evicted.
+/// 8. A start before the view's commit is refused `VIEW_PENDING`; through
+///    the fixture's relay, `MINT_VIEW_INSTALLER` is refused over a handle
+///    without destroy authority, and an installer it mints is refused a
+///    round outside its tree, a grant past `process_abi::GRANTED_MAX`, a
+///    round after the commit and one after the start.
+/// 9. A child finds the fixture's SEND in its own granted table, which
+///    svctest never held, has the fixture answer it, and reads its app's
+///    manifest through its bundle.
+/// 10. Each refusal fixture is created and answered as its defect says, and
+///     every launch app is created again, twice over: more seals than
+///     procmgr's seal cache holds, so the second pass verifies seals the
+///     first evicted.
 fn procmgr_app_create_phase(caps: &Caps)
 {
     let data = fixtures_set();
@@ -761,15 +763,18 @@ fn procmgr_app_create_phase(caps: &Caps)
         None,
         "svctest itself",
     );
-    identity_app(&apps);
+    let views = Views::of(caps, PHASE);
+    identity_app(&apps, views);
     launcher_refusals(&apps);
-    job_control_handle(&apps);
-    interpreted_entry(&apps);
-    own_program(&apps);
-    hidden_entry(&apps);
-    session_creator(&apps, caps.session_launcher);
-    launch_all(&set, &apps, Loaded::Run);
-    let verified = launch_all(&set, &apps, Loaded::Discard);
+    job_control_handle(&apps, views);
+    interpreted_entry(&apps, views);
+    own_program(&apps, views);
+    hidden_entry(&apps, views);
+    session_creator(&apps, views);
+    view_refusals(&apps, views);
+    granted_table(&apps, views);
+    launch_all(&set, &apps, views, Loaded::Run);
+    let verified = launch_all(&set, &apps, views, Loaded::Discard);
     assert!(
         verified > process_table::app_read::SEAL_CACHE_LEN,
         "{PHASE}: {verified} verifying seals do not outnumber the seal cache"
@@ -777,7 +782,7 @@ fn procmgr_app_create_phase(caps: &Caps)
 }
 
 /// Step 2 of the phase.
-fn identity_app(apps: &Apps)
+fn identity_app(apps: &Apps, views: Views)
 {
     let launch = Launch {
         app: apps.identity,
@@ -804,7 +809,7 @@ fn identity_app(apps: &Apps)
         None,
         "the identity app",
     );
-    run(&reply, "the identity app", None);
+    run(views, &reply, "the identity app", View::Empty);
 }
 
 /// Step 3 of the phase.
@@ -977,7 +982,7 @@ fn expect_refusal(target: u64, msg: &IpcMessage, want: Refusal, what: &str)
 }
 
 /// Step 4 of the phase.
-fn interpreted_entry(apps: &Apps)
+fn interpreted_entry(apps: &Apps, views: Views)
 {
     let script = Launch {
         app: apps.script,
@@ -1019,7 +1024,7 @@ fn interpreted_entry(apps: &Apps)
         Some((&interpreter, procmgr_labels::IDENTITY_RECORDED)),
         "the interpreted entry",
     );
-    run(&reply, "the interpreted entry", None);
+    run(views, &reply, "the interpreted entry", View::Empty);
 
     expect_refused(
         &create_app(&script.app, &script.target(), 0, None, &[]),
@@ -1045,7 +1050,7 @@ fn interpreted_entry(apps: &Apps)
 }
 
 /// Step 5 of the phase.
-fn own_program(apps: &Apps)
+fn own_program(apps: &Apps, views: Views)
 {
     let second = Launch {
         app: apps.second,
@@ -1065,7 +1070,6 @@ fn own_program(apps: &Apps)
         procmgr_errors::UNAUTHORIZED,
         "an own program from a creator of no app",
     );
-    let directory = directory_path(&second.app);
     let started = procmgr_errors::SUCCESS.to_string();
     let not_listed = procmgr_errors::NOT_IN_SEAL.to_string();
     for (path, code, then) in [
@@ -1078,27 +1082,20 @@ fn own_program(apps: &Apps)
         (store::MANIFEST, &not_listed, &[][..]),
     ]
     {
-        let mut args = vec!["app", "own", directory.as_str(), path, code.as_str()];
+        let mut args = vec!["app", "own", path, code.as_str()];
         args.extend_from_slice(then);
         let what = format!("the second app creating its own {path}, answered {code}");
-        let creator = Creator::new();
         run(
-            &create_app_with(
-                &second.app,
-                &second.target(),
-                0,
-                None,
-                Some(&creator),
-                &args,
-            ),
+            views,
+            &create_app(&second.app, &second.target(), 0, None, &args),
             &what,
-            Some(&creator),
+            View::Creating(&second.app),
         );
     }
 }
 
 /// Step 6 of the phase.
-fn hidden_entry(apps: &Apps)
+fn hidden_entry(apps: &Apps, views: Views)
 {
     let hidden = Launch {
         app: apps.hidden,
@@ -1131,18 +1128,11 @@ fn hidden_entry(apps: &Apps)
         entry: SHOWN_ENTRY,
         ..hidden
     };
-    let creator = Creator::new();
     run(
-        &create_app_with(
-            &shown.app,
-            &shown.target(),
-            0,
-            None,
-            Some(&creator),
-            &own_app,
-        ),
+        views,
+        &create_app(&shown.app, &shown.target(), 0, None, &own_app),
         "the hidden app creating its hidden entry",
-        Some(&creator),
+        View::Creating(&shown.app),
     );
     let identity = Launch {
         app: apps.identity,
@@ -1150,16 +1140,16 @@ fn hidden_entry(apps: &Apps)
         entry: IDENTITY_ENTRY,
     };
     run(
-        &create_app_with(
+        views,
+        &create_app(
             &identity.app,
             &identity.target(),
             0,
             None,
-            Some(&creator),
             &[&creates[..], &[unauthorized.as_str()]].concat(),
         ),
         "the identity app creating another app's hidden entry",
-        Some(&creator),
+        View::Creating(&identity.app),
     );
 }
 
@@ -1174,7 +1164,7 @@ fn hidden_entry(apps: &Apps)
 /// fixture's relay `launcher` on its session creator, when the fixture is staged, the
 /// hidden entry that step 6 shows refused to svctest starts and runs, and
 /// `START_PROCESS`, a label the kind does not serve, is the gate's refusal.
-fn session_creator(apps: &Apps, launcher: u64)
+fn session_creator(apps: &Apps, views: Views)
 {
     let hidden = Launch {
         app: apps.hidden,
@@ -1214,16 +1204,14 @@ fn session_creator(apps: &Apps, launcher: u64)
         procmgr_errors::INVALID_ARGUMENT,
         "CREATE_PROCESS with the session-creator flag from a badged creator",
     );
-    if !fixtures::staged(Fixture::SessionLauncher)
+    let Some(launcher) = views.launcher()
+    else
     {
         fixtures::skip(PHASE, Fixture::SessionLauncher);
         return;
-    }
-    assert_ne!(
-        launcher, 0,
-        "{PHASE}: the session launcher is staged, but no session-launcher.ctl seed"
-    );
+    };
     run(
+        views,
         &create_app_at(
             launcher,
             &hidden.app,
@@ -1232,13 +1220,249 @@ fn session_creator(apps: &Apps, launcher: u64)
             &["app", "identity", HIDDEN_APP, HIDDEN_ENTRY],
         ),
         "a hidden entry through a session creator",
-        None,
+        View::Empty,
     );
     expect_refusal(
         launcher,
         &IpcMessage::new(procmgr_labels::START_PROCESS),
         Refusal::WrongKind,
         "START_PROCESS on a session creator",
+    );
+}
+
+/// Step 8 of the phase: the view installer's refusals, on a `spin` child of
+/// the identity app. Its `START_PROCESS` before a view is committed is
+/// refused `VIEW_PENDING`. Through the fixture's relay on its session
+/// creator, when the fixture is staged: `MINT_VIEW_INSTALLER` over a
+/// launcher narrowed without `LAUNCHER_RIGHT_DESTROY`, and over a
+/// job-control handle, is refused `UNAUTHORIZED`, and over the launcher
+/// itself gives an installer whose root is the child. Through it, an
+/// `INSTALL_VIEW` for another unstarted app, outside the child's tree, is
+/// refused `UNAUTHORIZED`; the child's install takes
+/// `process_abi::GRANTED_MAX` grants and is refused the next `LIMIT`; once
+/// committed, an `OPEN` is refused `COMMITTED`; the child starts with the
+/// full table, and an `OPEN` once it started is refused `ALREADY_STARTED`.
+fn view_refusals(apps: &Apps, views: Views)
+{
+    use procmgr_labels::{INSTALL_COMMIT, START_PROCESS, install_open, install_step};
+    let launch = Launch {
+        app: apps.identity,
+        identifier: IDENTITY_APP,
+        entry: IDENTITY_ENTRY,
+    };
+    let what = "the view refusals' app";
+    let reply = create_app(&launch.app, &launch.target(), 0, None, &["app", "spin"]);
+    let launcher = created(&reply, what);
+    let pending = call(
+        launcher,
+        &IpcMessage::new(START_PROCESS),
+        "START_PROCESS before the view's commit",
+    );
+    assert_eq!(
+        pending.label,
+        procmgr_errors::VIEW_PENDING,
+        "{PHASE}: START_PROCESS before the view's commit replied {:#x}",
+        pending.label
+    );
+    let Some(relay) = views.launcher()
+    else
+    {
+        fixtures::skip(PHASE, Fixture::SessionLauncher);
+        discard(&reply, what);
+        return;
+    };
+    let installer = mint_refusals(relay, launcher);
+
+    let other_what = "another unstarted app";
+    let other_reply = create_app(&launch.app, &launch.target(), 0, None, &[]);
+    let other = created(&other_reply, other_what);
+    expect_round(
+        installer,
+        &install_open(copy(other), None, None, None),
+        procmgr_errors::UNAUTHORIZED,
+        "INSTALL_VIEW outside the installer's tree",
+    );
+    discard(&other_reply, other_what);
+
+    expect_round(
+        installer,
+        &install_open(copy(launcher), None, None, None),
+        procmgr_errors::SUCCESS,
+        "the OPEN of the child's install",
+    );
+    fill_table(installer, launcher);
+    expect_round(
+        installer,
+        &install_step(copy(launcher), INSTALL_COMMIT),
+        procmgr_errors::SUCCESS,
+        "the COMMIT of the child's install",
+    );
+    expect_round(
+        installer,
+        &install_open(copy(launcher), None, None, None),
+        procmgr_errors::COMMITTED,
+        "INSTALL_VIEW after the commit",
+    );
+    expect_status(launcher, START_PROCESS, "START_PROCESS after the commit");
+    expect_round(
+        installer,
+        &install_open(copy(launcher), None, None, None),
+        procmgr_errors::ALREADY_STARTED,
+        "INSTALL_VIEW on a started child",
+    );
+    let _ = syscall::cap_delete(installer);
+    expect_status(
+        launcher,
+        procmgr_labels::DESTROY_PROCESS,
+        "DESTROY_PROCESS of the view refusals' app",
+    );
+    for &cap in reply.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+}
+
+/// Step 8's `MINT_VIEW_INSTALLER` refusals through the fixture's relay
+/// `relay`, over handles narrowed from the child's `launcher`; then the
+/// installer minted over `launcher` itself.
+fn mint_refusals(relay: u64, launcher: u64) -> u64
+{
+    use procmgr_labels::{
+        JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS, LAUNCHER_HANDLE, LAUNCHER_RIGHT_QUERY,
+        LAUNCHER_RIGHT_START,
+    };
+    let undestroying = narrowed_cap(
+        launcher,
+        LAUNCHER_HANDLE,
+        LAUNCHER_RIGHT_START.union(LAUNCHER_RIGHT_QUERY),
+        "a launcher without DESTROY",
+    );
+    expect_mint(
+        relay,
+        undestroying,
+        procmgr_errors::UNAUTHORIZED,
+        "MINT_VIEW_INSTALLER over a launcher without DESTROY",
+    );
+    let job = narrowed_cap(
+        launcher,
+        JOB_CONTROL_HANDLE,
+        JOB_CONTROL_RIGHTS,
+        "a job-control handle",
+    );
+    expect_mint(
+        relay,
+        job,
+        procmgr_errors::UNAUTHORIZED,
+        "MINT_VIEW_INSTALLER over a job-control handle",
+    );
+    expect_mint(
+        relay,
+        copy(launcher),
+        procmgr_errors::SUCCESS,
+        "MINT_VIEW_INSTALLER over the launcher",
+    )
+}
+
+/// Step 8's granted table: `process_abi::GRANTED_MAX` grants through
+/// `installer` to the child `launcher` names, and the next refused `LIMIT`.
+fn fill_table(installer: u64, launcher: u64)
+{
+    use procmgr_labels::install_grants;
+    let procmgr = startup_info().procmgr_endpoint;
+    for index in 0..=process_abi::GRANTED_MAX
+    {
+        let name = format!("grant-{index}");
+        let granted = syscall::cap_derive(procmgr, syscall::RIGHTS_EP_SEND)
+            .unwrap_or_else(|e| panic!("{PHASE}: deriving a cap to grant failed ({e})"));
+        let msg = install_grants(copy(launcher), &[name.as_bytes()], &[granted])
+            .unwrap_or_else(|| panic!("{PHASE}: the grant {name} does not encode"));
+        let want = if index < process_abi::GRANTED_MAX
+        {
+            procmgr_errors::SUCCESS
+        }
+        else
+        {
+            procmgr_errors::LIMIT
+        };
+        expect_round(installer, &msg, want, &format!("the grant {name}"));
+    }
+}
+
+/// A copy of the handle `handle` for one request, which the request moves.
+fn copy(handle: u64) -> u64
+{
+    syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND)
+        .unwrap_or_else(|e| panic!("{PHASE}: copying a handle failed ({e})"))
+}
+
+/// Send `MINT_VIEW_INSTALLER` over `handle` through the fixture's relay
+/// `relay` (`what`), and require `want`: the installer on `SUCCESS`, `0`
+/// otherwise.
+fn expect_mint(relay: u64, handle: u64, want: u64, what: &str) -> u64
+{
+    let msg = IpcMessage::builder(procmgr_labels::MINT_VIEW_INSTALLER)
+        .cap(handle)
+        .build();
+    let reply = call(relay, &msg, what);
+    let _ = syscall::cap_delete(handle);
+    match (reply.label, reply.caps())
+    {
+        (label, &[installer]) if label == want && want == procmgr_errors::SUCCESS => installer,
+        (label, &[]) if label == want && want != procmgr_errors::SUCCESS => 0,
+        (label, caps) => panic!(
+            "{PHASE}: {what} replied {label:#x} with {} caps, not {want:#x}",
+            caps.len()
+        ),
+    }
+}
+
+/// Send the `INSTALL_VIEW` round `msg` on `installer` (`what`) and require
+/// `want`. The round's caps are gone afterwards.
+fn expect_round(installer: u64, msg: &IpcMessage, want: u64, what: &str)
+{
+    let reply = call(installer, msg, what);
+    for &cap in msg.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    assert_eq!(
+        reply.label, want,
+        "{PHASE}: {what} replied {:#x}, not {want:#x}",
+        reply.label
+    );
+}
+
+/// Step 9 of the phase: a granted capability reaches a child without
+/// passing its parent. The fixture installs the identity app child's view
+/// with its own SEND granted as `session_launcher_labels::INSTALLS_NAME`,
+/// which svctest never holds; the child (the `app` mode's `granted`
+/// operation) finds it in its own `ProcessInfo`'s granted table, the fixture
+/// answers it `PROBE`, and the child looks a file of the app up in its
+/// bundle.
+fn granted_table(apps: &Apps, views: Views)
+{
+    let launch = Launch {
+        app: apps.identity,
+        identifier: IDENTITY_APP,
+        entry: IDENTITY_ENTRY,
+    };
+    let reply = create_app(
+        &launch.app,
+        &launch.target(),
+        0,
+        None,
+        &[
+            "app",
+            "granted",
+            ipc::session_launcher_labels::INSTALLS_NAME,
+            store::MANIFEST,
+        ],
+    );
+    run(
+        views,
+        &reply,
+        "the granted-table child",
+        View::Creating(&launch.app),
     );
 }
 
@@ -1252,10 +1476,10 @@ enum Loaded
     Discard,
 }
 
-/// Step 8 of the phase, one pass: create every launch app and assert its
+/// Step 10 of the phase, one pass: create every launch app and assert its
 /// identity, and every refusal fixture and assert its answer, doing with the
 /// fixture that loads what `loaded` says. The number of seals the pass verified.
-fn launch_all(set: &Set<'_>, apps: &Apps, loaded: Loaded) -> usize
+fn launch_all(set: &Set<'_>, apps: &Apps, views: Views, loaded: Loaded) -> usize
 {
     let launches = [
         (apps.identity, IDENTITY_APP, IDENTITY_ENTRY),
@@ -1337,7 +1561,7 @@ fn launch_all(set: &Set<'_>, apps: &Apps, loaded: Loaded) -> usize
             identifier: fixture.identifier,
             entry: fixture.entry,
         };
-        if expect_fixture(&launch, fixture.defect, apps, loaded)
+        if expect_fixture(&launch, fixture.defect, apps, (views, loaded))
         {
             verified = verified.saturating_add(1);
         }
@@ -1362,7 +1586,12 @@ fn skip_unchained(identifier: &str)
 /// outside its prefix `SIGNATURE_REFUSED`; an interpreter the set does not
 /// name, or an entry its seal does not mark, `INTERPRETER_REFUSED`. Whether
 /// the fixture's seal verifies.
-fn expect_fixture(launch: &Launch<'_>, defect: AppDefect, apps: &Apps, loaded: Loaded) -> bool
+fn expect_fixture(
+    launch: &Launch<'_>,
+    defect: AppDefect,
+    apps: &Apps,
+    (views, loaded): (Views, Loaded),
+) -> bool
 {
     let (want, interpreter) = match defect
     {
@@ -1372,7 +1601,7 @@ fn expect_fixture(launch: &Launch<'_>, defect: AppDefect, apps: &Apps, loaded: L
             let reply = create_app(&launch.app, &launch.target(), 0, None, &args);
             match loaded
             {
-                Loaded::Run => run(&reply, launch.identifier, None),
+                Loaded::Run => run(views, &reply, launch.identifier, View::Empty),
                 Loaded::Discard => discard(&reply, launch.identifier),
             }
             return true;
@@ -1423,7 +1652,7 @@ fn expect_fixture(launch: &Launch<'_>, defect: AppDefect, apps: &Apps, loaded: L
 /// holds none. The write is refused `InvalidState` in the default instance,
 /// whose text is the image object's, and made in the private one, whose text
 /// is its own.
-pub(crate) fn private_app_text()
+pub(super) fn private_app_text(views: Views)
 {
     let data = fixtures_set();
     let set = Set::parse(data.bytes()).expect("app create: the fixtures set parses");
@@ -1448,6 +1677,6 @@ pub(crate) fn private_app_text()
             None,
             &["app", "text", sharing],
         );
-        run(&reply, what, None);
+        run(views, &reply, what, View::Empty);
     }
 }

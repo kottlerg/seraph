@@ -33,7 +33,7 @@ pub const RESTART_LIMIT_MAX: u32 = 100;
 pub const OWNER_KEY: &str = "owner";
 
 /// The profile's keys, in the order of [`Fields::lines`].
-pub const KEYS: [&str; 10] = [
+pub const KEYS: [&str; 11] = [
     "leader",
     "preset",
     "start",
@@ -44,6 +44,7 @@ pub const KEYS: [&str; 10] = [
     "restart_backoff",
     "hangup_grace",
     "private_image",
+    "debug_opt_out",
 ];
 
 /// The index of each key in [`KEYS`].
@@ -59,6 +60,7 @@ mod key
     pub const RESTART_BACKOFF: usize = 7;
     pub const HANGUP_GRACE: usize = 8;
     pub const PRIVATE_IMAGE: usize = 9;
+    pub const DEBUG_OPT_OUT: usize = 10;
 }
 
 /// What a session of the profile runs as its leader.
@@ -143,6 +145,9 @@ pub struct Profile<'a>
     pub hangup_grace_ms: u64,
     /// `private_image`, default no.
     pub private_image: bool,
+    /// `debug_opt_out`, default yes: whether the session's processes may
+    /// declare themselves undebuggable or core-less.
+    pub debug_opt_out: bool,
 }
 
 impl<'a> Profile<'a>
@@ -181,6 +186,8 @@ pub struct Fields<'a>
     pub hangup_grace_ms: u64,
     /// `private_image`.
     pub private_image: bool,
+    /// `debug_opt_out`; `None` while no line has set it.
+    pub debug_opt_out: Option<bool>,
 }
 
 /// Decode the profile `name` (its file's stem) from its file's `bytes`.
@@ -345,6 +352,7 @@ fn take<'a>(
         }
         key::HANGUP_GRACE => fields.hangup_grace_ms = value::time_ms(bytes).ok_or(bad)?,
         key::PRIVATE_IMAGE => fields.private_image = value::yes_no(bytes).ok_or(bad)?,
+        key::DEBUG_OPT_OUT => fields.debug_opt_out = Some(value::yes_no(bytes).ok_or(bad)?),
         _ => return Err(ErrorKind::UnknownKey),
     }
     Ok(())
@@ -406,6 +414,7 @@ pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Err
         restart,
         hangup_grace_ms: fields.hangup_grace_ms,
         private_image: fields.private_image,
+        debug_opt_out: fields.debug_opt_out.unwrap_or(true),
     })
 }
 
@@ -464,6 +473,7 @@ mod tests
                 restart: None,
                 hangup_grace_ms: 0,
                 private_image: false,
+                debug_opt_out: true,
             }
         );
         assert_eq!(profile.requires().count(), 0);
@@ -483,8 +493,10 @@ mod tests
                     restart_limit = 3\n\
                     restart_backoff = 500ms\n\
                     hangup_grace = 2s\n\
-                    private_image = yes\n";
+                    private_image = yes\n\
+                    debug_opt_out = no\n";
         let profile = decode_str("server", text).unwrap();
+        assert!(!profile.debug_opt_out);
         assert_eq!(
             profile.leader,
             Leader::App {
@@ -543,7 +555,7 @@ mod tests
     #[test]
     fn a_line_at_fault_refuses_the_profile_with_its_line()
     {
-        let cases: [(&str, usize, ErrorKind); 12] = [
+        let cases: [(&str, usize, ErrorKind); 13] = [
             ("leader = program /a\nmode = x\n", 2, ErrorKind::UnknownKey),
             (
                 "leader = program /a\nLeader = program /b\n",
@@ -585,6 +597,11 @@ mod tests
                 "leader = program /a\nhangup_grace = 2\n",
                 2,
                 ErrorKind::Value("hangup_grace"),
+            ),
+            (
+                "leader = program /a\ndebug_opt_out = off\n",
+                2,
+                ErrorKind::Value("debug_opt_out"),
             ),
             (
                 "leader = program /a\nprivate_image = on\n",
@@ -949,6 +966,16 @@ mod proofs
         step_from_any_state("private_image", "x");
     }
 
+    /// [`step_from_any_state`] on the debug and core opt-out.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn profile_step_holds_on_debug_opt_out()
+    {
+        step_from_any_state("debug_opt_out", "yes");
+        step_from_any_state("debug_opt_out", "no");
+        step_from_any_state("debug_opt_out", "x");
+    }
+
     /// The end check on any state: any lines set, a leader or none, either
     /// preset and start, any memory, restart and grace values. The bound
     /// covers the comparison of the profile's name and leader, of 2 bytes at
@@ -983,6 +1010,7 @@ mod proofs
             restart_backoff_ms: kani::any(),
             hangup_grace_ms: kani::any(),
             private_image: kani::any(),
+            debug_opt_out: kani::any(),
         };
         property::profile_finish_holds("p", &fields);
     }

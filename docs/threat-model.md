@@ -971,8 +971,10 @@ servers of a session's endpoints execute as built.
   ([namespace-composition.md](../services/vfsd/docs/namespace-composition.md) § Per-session driver
   endpoints).
 - The budget split: a session's services and the servers' records for it are charged to a services
-  node whose share the jobs node cannot take (`services/sessiond`;
-  [#2135](https://github.com/kottlerg/seraph/issues/2135)).
+  node whose share the jobs node cannot take, as built for the nodes, which sessiond makes from the
+  profile's `memory_max` and `services_share` (`services/sessiond`;
+  [services/sessiond/README.md](../services/sessiond/README.md)); planned, the session services
+  charged to it ([#2141](https://github.com/kottlerg/seraph/issues/2141)).
 - Code no key signed runs only as an agent of an entry that declares `runs-unsealed`, in a process
   tree its profile flags, under its creator's view (`services/procmgr`;
   [#2158](https://github.com/kottlerg/seraph/issues/2158)).
@@ -1049,8 +1051,8 @@ configuration role ([signing.md](signing.md)).
 **Mitigations.** Planned:
 
 - An interface opens only the profiles image policy binds to it, so a person at a shared seat or a
-  remote peer cannot open another profile's owner (`services/sessiond`;
-  [#2135](https://github.com/kottlerg/seraph/issues/2135)).
+  remote peer cannot open another profile's owner, as built (`services/sessiond`;
+  [sessiond IPC interface](../services/sessiond/docs/ipc-interface.md) § Label 2).
 - A session's owner comes from its profile, never from a request: derived for an image profile,
   recorded for a machine profile, and never a profile field; vfsd mints on the session's endpoint
   only that owner's directory and the spaces granted to it (`services/sessiond`, `services/vfsd`;
@@ -1062,8 +1064,8 @@ configuration role ([signing.md](signing.md)).
   [#2137](https://github.com/kottlerg/seraph/issues/2137),
   [#2157](https://github.com/kottlerg/seraph/issues/2157)).
 - A profile that sets `private_image` keeps its session's text out of the image shared across
-  owners, so another owner cannot time its starts through that image (`services/procmgr`;
-  [#2135](https://github.com/kottlerg/seraph/issues/2135)).
+  owners, so another owner cannot time its starts through that image, as built (`services/procmgr`,
+  `services/sessiond`; [process-lifecycle.md](process-lifecycle.md) § Tree Attributes).
 - The owner registry's records are fixed-size and checksummed, a record that fails to decode refuses
   its own owner's sessions alone, and no record holds an image profile's owner ([sessiond Owner
   Registry](../services/sessiond/docs/owner-registry.md); `services/sessiond`;

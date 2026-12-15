@@ -30,6 +30,10 @@ const PRESSURE_WAIT: Duration = Duration::from_secs(1);
 /// Entries the end queue holds: procmgr's one post of the terminal's end.
 const END_QUEUE_CAPACITY: u32 = 1;
 
+/// The profile the terminal opens: the one image policy binds to the console
+/// interface (`sessiond_labels::CONSOLE_INTERFACE`).
+const PROFILE: &[u8] = b"console";
+
 /// What became of a session that sessiond opened but did not start.
 enum Unstarted
 {
@@ -55,6 +59,9 @@ pub(crate) struct Client
     /// Whether sessiond's refusal to open while the machine goes down was
     /// logged.
     shutdown_logged: bool,
+    /// Whether sessiond's refusal of the profile, or its wait for a profile
+    /// the console's requires, was logged.
+    profile_logged: bool,
 }
 
 impl Client
@@ -67,6 +74,7 @@ impl Client
             nonce: 0,
             pressure_logged: false,
             shutdown_logged: false,
+            profile_logged: false,
         }
     }
 
@@ -110,18 +118,9 @@ impl Client
             std::thread::sleep(RETRY);
             return None;
         };
-        let req = IpcMessage::builder(sl::OPEN_SESSION)
-            .word(0, self.nonce)
-            .cap(relay)
-            .build();
         // No ring is handed over before the open succeeds, so after any
         // refusal no leader holds one.
-        let reply = call(self.operator, &req);
-        // The relay derivation is gone whatever the outcome: one the call
-        // moved has a stale handle, whose delete fails, and one a failed call
-        // or a refused transfer left here is freed (docs/ipc-design.md
-        // § Message Format).
-        let _ = syscall::cap_delete(relay);
+        let reply = self.request_open(relay);
         let Some(reply) = reply
         else
         {
@@ -130,59 +129,13 @@ impl Client
             std::thread::sleep(RETRY);
             return None;
         };
-        match reply.label
+        if reply.label != sl::SUCCESS
         {
-            sl::SUCCESS =>
-            {}
-            sl::UNKNOWN_INTERFACE =>
-            {
-                // A new sessiond instance: register with it.
-                stdio.refused();
-                self.nonce = 0;
-                return None;
-            }
-            sl::MEMORY_CRITICAL =>
-            {
-                stdio.refused();
-                if !self.pressure_logged
-                {
-                    self.pressure_logged = true;
-                    std::os::seraph::log!("OPEN_SESSION refused, memory critical");
-                }
-                // A process with no pressure registration cannot wait for a
-                // change: it asks again after the plain retry wait.
-                if let Err(e) = std::os::seraph::wait_memory_pressure(Some(PRESSURE_WAIT))
-                    && e.kind() != std::io::ErrorKind::TimedOut
-                {
-                    std::thread::sleep(RETRY);
-                }
-                return None;
-            }
-            sl::SHUTTING_DOWN =>
-            {
-                // sessiond has ended every session for a power-off or reset:
-                // the machine goes down, and the terminal asks again only in
-                // case it does not.
-                stdio.refused();
-                if !self.shutdown_logged
-                {
-                    self.shutdown_logged = true;
-                    std::os::seraph::log!("OPEN_SESSION refused, shutting down");
-                }
-                std::thread::sleep(RETRY);
-                return None;
-            }
-            label =>
-            {
-                stdio.refused();
-                std::os::seraph::log!(
-                    warn: "OPEN_SESSION refused, label={label:#x}, code={}",
-                    reply.word(0)
-                );
-                std::thread::sleep(RETRY);
-                return None;
-            }
+            stdio.refused();
+            self.wait_after_refusal(reply.label, reply.word(0));
+            return None;
         }
+        self.profile_logged = false;
         match self.hand_over(&mut stdio, reply.word(0))
         {
             Ok(()) => Some(stdio),
@@ -202,6 +155,81 @@ impl Client
                 None
             }
         }
+    }
+
+    /// After sessiond refused an open with `label` and the code `code`: log
+    /// the refusal, once for a refusal that repeats, and wait what it asks
+    /// before the next attempt.
+    fn wait_after_refusal(&mut self, label: u64, code: u64)
+    {
+        match label
+        {
+            // A new sessiond instance: register with it.
+            sl::UNKNOWN_INTERFACE => self.nonce = 0,
+            sl::MEMORY_CRITICAL =>
+            {
+                if !self.pressure_logged
+                {
+                    self.pressure_logged = true;
+                    std::os::seraph::log!("OPEN_SESSION refused, memory critical");
+                }
+                // A process with no pressure registration cannot wait for a
+                // change: it asks again after the plain retry wait.
+                if let Err(e) = std::os::seraph::wait_memory_pressure(Some(PRESSURE_WAIT))
+                    && e.kind() != std::io::ErrorKind::TimedOut
+                {
+                    std::thread::sleep(RETRY);
+                }
+            }
+            sl::PROFILE_REFUSED | sl::NOT_READY =>
+            {
+                // Image policy binds no console profile to the console, or a
+                // profile it requires has not started yet: ask again.
+                if !self.profile_logged
+                {
+                    self.profile_logged = true;
+                    std::os::seraph::log!(
+                        warn: "OPEN_SESSION of the console profile refused, label={label:#x}"
+                    );
+                }
+                std::thread::sleep(RETRY);
+            }
+            sl::SHUTTING_DOWN =>
+            {
+                // sessiond has ended every session for a power-off or reset:
+                // the machine goes down, and the terminal asks again only in
+                // case it does not.
+                if !self.shutdown_logged
+                {
+                    self.shutdown_logged = true;
+                    std::os::seraph::log!("OPEN_SESSION refused, shutting down");
+                }
+                std::thread::sleep(RETRY);
+            }
+            _ =>
+            {
+                std::os::seraph::log!(warn: "OPEN_SESSION refused, label={label:#x}, code={code}");
+                std::thread::sleep(RETRY);
+            }
+        }
+    }
+
+    /// `OPEN_SESSION` of [`PROFILE`] with the relay `relay`: sessiond's
+    /// reply, or `None` when the call failed. The relay derivation is gone
+    /// whatever the outcome: one the call moved has a stale handle, whose
+    /// delete fails, and one a failed call or a refused transfer left here is
+    /// freed (docs/ipc-design.md § Message Format).
+    fn request_open(&self, relay: u64) -> Option<IpcMessage>
+    {
+        let reply = sl::pack_open(self.nonce, PROFILE).and_then(|(words, count)| {
+            let req = IpcMessage::builder(sl::OPEN_SESSION)
+                .words(0, words.get(..count).unwrap_or_default())
+                .cap(relay)
+                .build();
+            call(self.operator, &req)
+        });
+        let _ = syscall::cap_delete(relay);
+        reply
     }
 
     /// Hand sessiond the leader's three streams, then start the session `key`

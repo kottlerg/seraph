@@ -1,11 +1,15 @@
-# sessiond — the supervisor of operator sessions (services/sessiond/README.md).
+# sessiond — the supervisor of sessions (services/sessiond/README.md).
 #
+# sessiond reads the image profiles under /system/config/profiles/ and image
+# policy, /system/config/sessiond/policy.conf, at start, starts each profile
+# that starts at boot, and opens the profiles image policy binds to an
+# interface when the interface asks (services/sessiond/docs/configuration.md).
 # An interface holding the sessiond.console SEND (the terminal, the local
-# console) or the sessiond.operator SEND opens its sessions through it. sessiond creates each session's leader, the binary
-# argv[1] names, charged to a budget node of the session's own and contained,
-# so the leader's end destroys every process it started
-# (docs/session-supervision.md). The leader runs at priority 5 with a band
-# ceiling of 5, below its interface.
+# console) or the sessiond.operator SEND opens its sessions through it.
+# sessiond creates each session's leader, the program its profile names,
+# charged to budget nodes of the session's own and contained, so the leader's
+# end destroys every process it started (docs/session-supervision.md). The
+# leader runs at priority 5 with a band ceiling of 5, below its interface.
 #
 # `stop_source = program` makes svcmgr create sessiond contained and list it
 # to a stop-authority holder (oomd) with a stop-badged SEND on its endpoint:
@@ -17,13 +21,16 @@
 # is on the stop endpoint.
 #
 # The provided names are of the client kind, none of the stop kind:
-#   * sessiond.operator — the operator right, with `:grant`: its seeders hold
-#     it with GRANT, since an interface hands sessiond the caps of each
-#     session (its end queue, the relay, the stdio rings), which sessiond
-#     checks before it keeps any.
+#   * sessiond.operator — the operator right and the remote right, with
+#     `:grant`, for an interface that is not the local console: it opens the
+#     profiles image policy binds to `remote`. Its seeders hold it with
+#     GRANT, since an interface hands sessiond the caps of each session (its
+#     end queue, the relay, the stdio rings), which sessiond checks before it
+#     keeps any.
 #   * sessiond.console — the operator right and the console right, with
-#     `:grant`, for the local console (the terminal): its opens may take the
-#     slots sessiond reserves for local console logins.
+#     `:grant`, for the local console (the terminal): it opens the profiles
+#     image policy binds to `console`, and its opens may take the slots
+#     sessiond reserves for local console logins.
 #   * sessiond.shutdown — the shutdown right, for END_SESSIONS, which ends
 #     every session before a power-off or reset (seeded by pwrmgr only).
 #
@@ -43,19 +50,20 @@
 # sessiond's own process, and serve it after the seeds: sessiond creates
 # each session's leader on it.
 #
-# `namespace = universal`: sessiond resolves the leader's binary and hands
-# each leader a copy of its root. `restart = on_failure`, `critical = no`:
-# without sessiond the system runs with no operator session, and a restart
-# ends every session, which its interface opens again.
+# `namespace = universal`: sessiond reads its configuration and resolves the
+# leader's binary through it, and hands each leader a copy of its root.
+# `restart = on_failure`, `critical = no`: without sessiond the system runs
+# with no operator session, and a restart ends every session, which its
+# interface opens again.
 binary      = /system/services/sessiond
 priority    = 10
 sched_max   = 10
-argv        = sessiond /programs/shell
+argv        = sessiond
 restart     = on_failure
 critical    = no
 namespace   = universal
 seed        = vfsd.sessions logd.sessions
-provides    = sessiond.operator:client+operator:grant sessiond.console:client+operator+console:grant sessiond.shutdown:client+shutdown
+provides    = sessiond.operator:client+operator+remote:grant sessiond.console:client+operator+console:grant sessiond.shutdown:client+shutdown
 stop_source = program
 stop_endpoint = yes
 reserve     = yes

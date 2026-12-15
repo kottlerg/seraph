@@ -116,7 +116,6 @@ builds each part. The PR that builds a part removes its row and its marks.
 | The view service's block checks of an app's tree (§ Principles, § Which Stage Verifies What) | #2143 |
 | Anchor sets per process tree, `TRUST_EXTEND`, the verified-index handle, the trust file and the machine set (§ Scopes, § Which Stage Verifies What) | #2147 |
 | The profile rule `trust =`, and scope and label in the identity reply (§ Showing scope) | #2148 |
-| Image profiles, image grants and image policy as configuration-role files (§ Configuration) | #2135 |
 | The view service's reading of the image set (§ Configuration, § Seals and Sets) | #2141 |
 | `admit local`, and the statement's `sequence` against machine state (§ Scopes) | #2156 |
 | `CREATE_UNSEALED` and unsealed agents (§ Code with no signer, § Verifier Discipline, § Signature Policy in procmgr) | #2158 |
@@ -1299,7 +1298,7 @@ and acts on it with authority. Each is signed, and verified by its consumer befo
 | `/system/config/boot/policy.conf`, the boot-time policy | devmgr, from its boot module | configuration or boot-configuration, verified by the bootloader (below) |
 | `/system/services/drivers/index` and, in a services-layer image or a test image, `/system/tests/drivers/index`, the drivers directories' indexes | devmgr | configuration, as a directory index (below); each driver image it names is signed in the driver role |
 | `/system/config/vfsd/storage.conf`, the storage statement | vfsd, through procmgr's verified read | configuration, under its install path; no index, since its removal withdraws the roles it gives and grants none ([storage.md](storage.md) § GPT Role-GUID Discovery) |
-| Image profiles, image grants and image policy (`/system/config/sessiond/policy.conf`); design intent (#2135) | sessiond, through procmgr's verified read | configuration; the profiles and grants with their directories' indexes, image policy alone |
+| Image profiles, image grants and image policy (`/system/config/sessiond/policy.conf`) | sessiond, through procmgr's verified read | configuration; the profiles and grants with their directories' indexes, image policy alone |
 | The image set, `/system/config/apps.set`; its reader is design intent (#2141) | The view service, through procmgr's verified read | configuration, under its install path (§ Seals and Sets) |
 | The provisioning statement under `/data/machine/config/`; design intent (#2147, #2156) | sessiond's configuration reader, the view service, and procmgr for its trust files | machine-configuration, through the verified-index handle (§ Scopes) |
 | The per-machine storage statement, `/data/machine/boot/storage.conf`; design intent (#1416) | vfsd, through procmgr's verified read | boot-configuration, under its install path; vfsd accepts the role for that path alone |
@@ -1390,8 +1389,8 @@ trusted for configuration alone, which signs configuration and no image. A recor
 whose usage lacks the configuration role is refused for configuration (`Failed(KeyUsage)`), as a
 record of a configuration-only key is for any image.
 
-A reader that requires configuration (the recipes and the class files, and, design intent (#2135),
-image policy, profiles and grants) refuses boot-configuration and machine-configuration, and each
+A reader that requires configuration (the recipes, the class files, and image policy, profiles and
+grants) refuses boot-configuration and machine-configuration, and each
 reader of a machine role names its role and refuses another, so a machine's configuration key signs
 neither image policy nor a recipe: `READ_VERIFIED`'s role word names the one role its reader
 requires. Its reply carries the pin of the root that verified the file, which a reader that admits

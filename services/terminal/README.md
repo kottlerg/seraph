@@ -76,16 +76,20 @@ terminal/
   sessiond under a random nonce, handing it the queue's receive right, so
   sessiond ends the terminal's sessions whatever ends the terminal. For each
   session it makes the leader's three pipes and death relay with
-  `std::os::seraph::process::SessionStdio`, opens the session through its
-  `sessiond.console` seed, hands over the pipes, and starts it
+  `std::os::seraph::process::SessionStdio`, opens a session of the `console`
+  profile through its `sessiond.console` seed, hands over the pipes, and
+  starts it
   ([sessiond IPC Interface](../../services/sessiond/docs/ipc-interface.md)).
-  sessiond creates the leader, the shell its own recipe names, so the terminal
+  sessiond creates the leader, the shell the profile names, so the terminal
   holds no process handle and no namespace. When the relay gives the leader's
   end, the terminal opens a new session. It registers again when a new
   sessiond instance answers `UNKNOWN_INTERFACE`, waits for the pressure level
   to change while sessiond answers `MEMORY_CRITICAL`, logs
   `OPEN_SESSION refused, shutting down` once on a `SHUTTING_DOWN` refusal and asks again after its
-  retry wait, and asks again after a second on any other refusal.
+  retry wait, logs `OPEN_SESSION of the console profile refused` once on a `PROFILE_REFUSED` or
+  `NOT_READY` refusal (image policy binds no `console` profile to the console, or a profile it
+  requires has not started) and asks again after its retry wait, and asks again after a second on
+  any other refusal.
 - **Supervision**: a non-bootstrap svcmgr service
   (`/system/config/svcmgr/services/terminal.svc`), `critical = no`,
   `restart = on_failure`, `namespace = none`, seeded with the input,

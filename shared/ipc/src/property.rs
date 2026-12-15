@@ -20,7 +20,8 @@
 //! [`HistoryEntries`], [`Subscribed::decode`], [`decode_list_reply`],
 //! [`FlushAnswer::decode`]); a core writer or a restorer reads procmgr's
 //! snapshot object ([`Header::decode`] and the entries after it); svcmgr reads
-//! a client's name ([`unpack_name`]) and a stop holder svcmgr's stop-source
+//! a client's name ([`unpack_name`]), sessiond an open's profile name
+//! ([`sessiond_labels::unpack_open`]), and a stop holder svcmgr's stop-source
 //! list ([`unpack_stop_source`]) and a stop source's candidates
 //! ([`unpack_candidate`]); procmgr reads memmgr's capture descriptors
 //! ([`Descriptor::decode`]) and a create or `READ_VERIFIED` request's name
@@ -270,6 +271,12 @@ fn messages_hold(words: &[u64], shape: u64)
         name_holds(data, len);
         name_round_trip_holds(data, len);
     }
+
+    // sessiond's open of a profile.
+    open_holds(
+        data.get(..sessiond_labels::OPEN_WORDS_MAX.saturating_add(1))
+            .unwrap_or(data),
+    );
     for index in 0..=LIST_STOP_SOURCES_PAGE
     {
         stop_source_holds(data, index);
@@ -1651,6 +1658,43 @@ pub(crate) fn name_holds(words: &[u64], len: usize)
             assert_eq!(b, expected, "a name's bytes were misread");
         }
     }
+}
+
+/// [`sessiond_labels::unpack_open`] reads an `OPEN_SESSION`'s data words
+/// `words` as the label states them: the nonce in word 0 and a name of word
+/// 1's length, 1 to [`NAME_MAX`] bytes, in exactly the words after it, every
+/// byte past the length zero; it refuses every other. A request it reads
+/// packs back by [`sessiond_labels::pack_open`] to the same words.
+pub(crate) fn open_holds(words: &[u64])
+{
+    let len = words
+        .get(1)
+        .and_then(|&len| usize::try_from(len).ok())
+        .filter(|len| (1..=NAME_MAX).contains(len));
+    let name = words.get(2..).unwrap_or_default();
+    let well_formed = len.is_some_and(|len| {
+        name.len() == len.div_ceil(WORD)
+            && name.iter().enumerate().all(|(w, &word)| {
+                (0..WORD)
+                    .all(|j| w.saturating_mul(WORD).saturating_add(j) < len || byte(word, j) == 0)
+            })
+    });
+    let Some((nonce, bytes, got_len)) = sessiond_labels::unpack_open(words)
+    else
+    {
+        assert!(!well_formed, "a well-formed open was refused");
+        return;
+    };
+    assert!(well_formed, "an ill-formed open was taken");
+    assert_eq!(Some(got_len), len, "an open's name read at another length");
+    let packed = sessiond_labels::pack_open(nonce, bytes.get(..got_len).unwrap_or_default());
+    assert_eq!(
+        packed
+            .as_ref()
+            .and_then(|(packed, count)| packed.get(..*count)),
+        Some(words),
+        "an open does not round-trip"
+    );
 }
 
 /// A name [`unpack_name`] reads, which [`name_holds`] holds to its

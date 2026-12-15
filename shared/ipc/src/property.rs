@@ -3073,6 +3073,11 @@ pub(crate) fn request_gate_holds<Op>(
 
 /// The decision docs/ipc-design.md § Admission orders over `rows` for `msg`
 /// from a badge of kind code `kind` and rights bits `rights`.
+///
+/// The rows are searched in one plain loop that visits each once: the same
+/// search written with `filter` and `find` is unwound by Kani once for
+/// each row it filters, which puts procmgr's handle-table proof past the
+/// time limit of docs/testing.md § Bounded verification.
 fn expected_admission<Op: Copy>(
     rows: &[Row<Op>],
     msg: &IpcMessage,
@@ -3080,14 +3085,25 @@ fn expected_admission<Op: Copy>(
     rights: u64,
 ) -> Result<Op, Refusal>
 {
-    let mut labelled = rows.iter().filter(|row| msg.label & row.mask == row.opcode);
-    if labelled.clone().next().is_none()
+    let mut labelled = false;
+    let mut first = None;
+    for row in rows
     {
-        return Err(Refusal::UnknownLabel);
+        if msg.label & row.mask == row.opcode
+        {
+            labelled = true;
+            if first.is_none() && u64::from(row.kind.code()) == kind
+            {
+                first = Some(row);
+            }
+        }
     }
-    let row = labelled
-        .find(|row| u64::from(row.kind.code()) == kind)
-        .ok_or(Refusal::WrongKind)?;
+    let row = match first
+    {
+        Some(row) => row,
+        None if labelled => return Err(Refusal::WrongKind),
+        None => return Err(Refusal::UnknownLabel),
+    };
     let met = match row.rights
     {
         Need::Every(needed) => rights & u64::from(needed.raw()) == u64::from(needed.raw()),

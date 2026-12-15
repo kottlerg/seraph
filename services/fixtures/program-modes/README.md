@@ -62,9 +62,10 @@ namespace, since a launcher handle installs none; the root its creator gives it 
 | `0` | Every check held |
 | `3` | The arguments name no operation or do not parse |
 | `4` | The recorded identity is not the one the arguments name |
-| `5` | procmgr answered a create other than the code given, or a created child came with other than two caps |
+| `5` | procmgr answered a create other than the code given, or a create's success reply carried other than the launcher handle alone |
 | `6` | The created child exited with a nonzero reason or did not exit within 60 s |
-| `7` | A call to procmgr or a lookup failed, or procmgr refused `QUERY_IDENTITY`, `CONFIGURE_NAMESPACE`, `START_PROCESS`, `QUERY_PROCESS` or `DESTROY_PROCESS` |
+| `7` | A call to procmgr or a lookup failed, the creator's bootstrap round failed or carried other than one cap, or procmgr refused `QUERY_IDENTITY`, `START_PROCESS`, `QUERY_PROCESS` or `DESTROY_PROCESS` |
+| `8` | A `text` write of its own text was answered other than its sharing expects |
 
 Each exit other than `0` follows a line on stderr that starts `program-modes app:`.
 

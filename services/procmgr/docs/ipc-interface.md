@@ -1947,8 +1947,7 @@ procmgr serves it as follows:
    request's identifier alone with `SIGNATURE_REFUSED`; the verified root goes into the cache.
 6. **The entry.** The seal's entry of the request's name, else `NOT_IN_SEAL`. A hidden entry is
    refused with `UNAUTHORIZED` unless the creator's recorded identity is the app's: the same root
-   pin and identifier, within the gap the **Reply** below states. A request whose
-   `CREATE_APP_INTERPRETER` flag disagrees with whether the
+   pin and identifier. A request whose `CREATE_APP_INTERPRETER` flag disagrees with whether the
    entry is interpreted is refused with `INTERPRETER_REFUSED`.
 7. **The interpreter.** For an interpreted entry, procmgr reads the seal in the interpreter's
    directory (cap[1]) and takes its hash, and verifies it under the root pin and identifier the
@@ -1975,7 +1974,7 @@ procmgr serves it as follows:
 from the creator's recorded identity, finds the seal as in step 5, and reads the program at the
 path's line as in step 8, cap[0] being the creator's app directory. The child's identity is the
 creator's app and entry, flagged `IDENTITY_OWN_PROGRAM`, with no interpreter: the program is the
-app's own code, run under its identity. The gap the **Reply** below states holds for it too.
+app's own code, run under its identity.
 
 procmgr deletes every cap a refused request carried; of an admitted one, the directories once the
 executable is read, and the rest as for `CREATE_FROM_FILE` (§ Label 13).

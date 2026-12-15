@@ -4824,10 +4824,11 @@ pub(crate) fn request_refusal_holds(request: &IpcMessage, expected_badge: u64)
 /// the names' bytes, each visible ASCII, 8 to a word little-endian, the rest
 /// of the last word zero, in exactly `1 + ceil(total / 8)` words; any other
 /// round is `INVALID`. A round it reads names each delivered cap in order,
-/// packs back to the same caps and words ([`named_pack_holds`]), and fills a
-/// table as [`named_table_holds`] states. A delivered cap of `0`, the handle
-/// the kernel delivers for a cap a revoke freed in transfer, is read and
-/// named like any other.
+/// packs back to the same words, and to the same caps with a stand-in for
+/// each cap of `0` ([`named_pack_holds`]), and fills a table as
+/// [`named_table_holds`] states. A delivered cap of `0`, the handle the
+/// kernel delivers for a cap a revoke freed in transfer, is read and named
+/// like any other, though no pack makes it.
 pub(crate) fn named_round_holds(reply: &IpcMessage)
 {
     if let Ok(round) = round_of(reply)

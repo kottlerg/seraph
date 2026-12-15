@@ -865,7 +865,7 @@ which also ends the session, whose relay is then posted. A session runs the
 its key and its job (`/system/tests/fixtures/programs/crashme oom-hold 16`) with `RANK_JOB` (0)
 under `/system/tests/fixtures/programs/crashme` with at least 16 pages; `STOP_CANDIDATE` of the job
 leaves the leader answering. The leader's exit gives status 0 on the relay and its key
-`NO_CANDIDATE` after; a second session stopped whole gives `EXIT_KILLED`
+`NO_CANDIDATE` once sessiond no longer lists it; a second session stopped whole gives `EXIT_KILLED`
 ([sessiond](../sessiond/README.md)). The phase shows the stop endpoint answering `LIST_CANDIDATES`
 while a `REGISTER_INTERFACE` under `sessiond_labels::HOLD_NONCE` is held (the services-layer recipe
 gives sessiond `argv[2]` `hold`, under which such a registration waits until svctest posts the end

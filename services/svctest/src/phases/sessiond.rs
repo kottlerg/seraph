@@ -1211,6 +1211,8 @@ fn many_sessions(operator: u64, phase: &str)
 /// and the leader's exit ends it.
 fn session_life(operator: u64, send: u64, phase: &str)
 {
+    // How long sessiond may take to end the session once its leader exits.
+    const END_WAIT: Duration = Duration::from_secs(5);
     let mut session = Session::open(operator, phase);
     session.send(&format!("echo {ECHO_MARKER}"), phase);
     session.expect(ECHO_MARKER, phase);
@@ -1248,6 +1250,20 @@ fn session_life(operator: u64, send: u64, phase: &str)
     let key = session.key;
     let status = session.wait(phase);
     assert!(status.success(), "{phase}: the leader's exit gave {status}");
+    // The relay carries the leader's exit before sessiond takes it off its
+    // death queue, and until then the session is started, so a stop of its
+    // key would end it: wait for sessiond to stop listing it.
+    let exited = std::time::Instant::now();
+    while super::svcmgr::list_candidates(send, phase)
+        .iter()
+        .any(|c| c.key == key)
+    {
+        assert!(
+            exited.elapsed() < END_WAIT,
+            "{phase}: sessiond still lists the session {key:#x} {END_WAIT:?} after its leader's exit"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let label = super::svcmgr::stop_candidate(send, key);
     assert_eq!(
         label,

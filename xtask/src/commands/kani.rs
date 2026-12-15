@@ -84,15 +84,16 @@ const SLOWEST: usize = 10;
 /// The crates CI verifies in more than one job, each with its number of
 /// shards; every other crate is one job. A crate whose harnesses' times sum
 /// to more than about 10 minutes on CI's runner is split into the fewest
-/// shards that keep each shard's sum under about 600 s, so that no job's
-/// proofs take much longer than the rest of a run (docs/testing.md § Bounded
-/// verification); the closing report's time per crate gives the sums, a
+/// shards that keep each shard's sum under 450 s by the times its
+/// [`WEIGHTS`] were taken from, so that no job's proofs pass the 10 minutes
+/// with the runner's spread between runs (docs/testing.md § Bounded
+/// verification, Shards); the closing report's time per crate gives the sums, a
 /// shard run's labelled with its shard. `--plan` fails on an entry that
 /// names no crate holding a harness. A split crate's harnesses are dealt to
 /// its shards by their [`WEIGHTS`].
 const SHARDS: &[(&str, usize)] = &[
     ("app-manifest", 4),
-    ("boot-firmware", 2),
+    ("boot-firmware", 3),
     ("devmgr-firmware", 5),
     ("elf", 2),
     ("fatfs-parse", 3),
@@ -174,13 +175,43 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     ),
     (
         "boot-firmware",
+        "dtb::proofs::every_compatible_walk_step_records_its_compatible",
+        64,
+    ),
+    (
+        "boot-firmware",
         "dtb::proofs::every_compatible_walk_step_records_its_reg",
         117,
     ),
     (
         "boot-firmware",
+        "dtb::proofs::every_imsic_node_places_its_files_a_page_apart",
+        85,
+    ),
+    (
+        "boot-firmware",
+        "dtb::proofs::every_imsic_node_places_its_files_at_an_overflowing_stride",
+        141,
+    ),
+    (
+        "boot-firmware",
+        "dtb::proofs::every_imsic_node_places_its_files_two_pages_apart",
+        68,
+    ),
+    (
+        "boot-firmware",
+        "dtb::proofs::every_intc_walk_step_records_its_compatible",
+        76,
+    ),
+    (
+        "boot-firmware",
         "dtb::proofs::every_memory_walk_step_nests_its_nodes",
         81,
+    ),
+    (
+        "boot-firmware",
+        "dtb::proofs::every_memory_walk_step_records_its_reg",
+        83,
     ),
     (
         "boot-firmware",
@@ -4448,14 +4479,25 @@ CBMC timed out. You may want to rerun your proof with a larger timeout or       
                 panic!("WEIGHTS entry {package} {path}: {}: {e}", file.display())
             });
             let lines: Vec<&str> = text.lines().map(str::trim).collect();
-            let declared = lines.iter().enumerate().any(|(i, line)| {
-                line.starts_with(&format!("fn {name}("))
+            let is_proof = |i: usize, fn_line: &str| {
+                lines[i].starts_with(fn_line)
                     && lines[..i]
                         .iter()
                         .rev()
                         .take_while(|l| l.starts_with("#["))
                         .any(|l| *l == "#[kani::proof]")
-            });
+            };
+            let written = (0..lines.len()).any(|i| is_proof(i, &format!("fn {name}(")));
+            // A harness a `macro_rules!` declares (`fn $name()` under
+            // `#[kani::proof]`) is named as the first word of a line of the
+            // macro's call.
+            let by_macro = (0..lines.len()).any(|i| is_proof(i, "fn $"))
+                && lines.iter().any(|line| {
+                    line.strip_prefix(name).is_some_and(|rest| {
+                        !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                    })
+                });
+            let declared = written || by_macro;
             assert!(
                 declared,
                 "WEIGHTS entry {package} {path}: no such harness in {}",

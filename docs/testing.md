@@ -3480,14 +3480,14 @@ since all four in one CBMC problem took 29 minutes. The time limit of 10 minutes
 slowest harness: room for a slower runner, and a harness past it costs the run no more than the
 limit. Split as `SHARDS` and `WEIGHTS` give, a `prove` job holds at most 441 s of harnesses by the
 times the weights were taken from (`build-test` runs 49513072415, 49272043072 and 49258337369):
-app-manifest's 1493 s in four shards of 349 to 417 s, boot-firmware's 673 s in two of 329 and 344 s,
-devmgr-firmware's 1990 s in five of 368 to 409 s, elf's 801 s in two of 368 and 433 s, fatfs-parse's
-1276 s in three of 403 to 441 s, ipc's 4413 s in twelve of 301 to 438 s, and objsig's 1804 s in five
-of 335 to 384 s. Dealt by position at the counts they had before, app-manifest's, devmgr-firmware's
-and objsig's largest shards took 636, 721 and 738 s by the same times. Each job adds about 1.5
-minutes of setup and build. The whole set runs as 49 jobs side by side. In the matrix's measured run
-`build-test` 45811677579, its 19 jobs then took 22.5 minutes from the first start to the last end,
-as runners came free beside the rest of the run, which ended a minute later.
+app-manifest's 1493 s in four shards of 349 to 417 s, boot-firmware's 1317 s in three of 437 to 441
+s, devmgr-firmware's 1990 s in five of 368 to 409 s, elf's 801 s in two of 368 and 433 s,
+fatfs-parse's 1276 s in three of 403 to 441 s, ipc's 4413 s in twelve of 301 to 438 s, and objsig's
+1804 s in five of 335 to 384 s. Dealt by position at the counts they had before, app-manifest's,
+devmgr-firmware's and objsig's largest shards took 636, 721 and 738 s by the same times. Each job
+adds about 1.5 minutes of setup and build. The whole set runs as 50 jobs side by side. In the
+matrix's measured run `build-test` 45811677579, its 19 jobs then took 22.5 minutes from the first
+start to the last end, as runners came free beside the rest of the run, which ended a minute later.
 
 Kani verifies sequential code only: concurrency stays with the booted harnesses and the coverage
 tiers above. It compiles inline assembly to a failing check, so a harness fails only if it reaches

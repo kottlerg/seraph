@@ -18,6 +18,10 @@ boot-policy = { path = "../shared/boot-policy" }
 # The storage statement's writer and parser: the split layout stages one, and
 # a pack refuses a statement vfsd's parser would refuse.
 storage-statement = { path = "../shared/storage-statement" }
+# sessiond's image inputs (`sessiond_config::POLICY_PATH`): the sign signs
+# image policy under the path sessiond reads it from, and the `signing` case
+# substitutes it there.
+sessiond-config = { path = "../services/sessiond/config" }
 # The `debug-port` case: the GDB remote serial protocol's framing, shared with the
 # guest fixture it drives.
 gdb-rsp = { path = "../shared/gdb-rsp" }

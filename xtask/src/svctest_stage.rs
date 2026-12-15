@@ -8,10 +8,12 @@
 //! (`cargo xtask mkdisk --ubench`). Both stage the services layer
 //! ([`stage_services_layer`]): every recipe in `system/config/svcmgr/services/`
 //! that names a file of the programs layer (`crate::layers::recipe`) or
-//! another services-layer harness is removed, and the terminal's with them,
-//! and sessiond's svctest recipe, whose session leader is the fixture
-//! `/system/tests/fixtures/programs/leader`, is staged over the default one. A pack of a sysroot so staged writes a
-//! services-layer image ([`services_layer`], `crate::layers::Image`), which
+//! another services-layer harness is removed, and the terminal's with them;
+//! sessiond's svctest recipe is staged over the default one, and the services
+//! layer's image profiles and image policy, from `system/config/sessiond/tests/`,
+//! over the image's ([`stage_profiles`]): each of their sessions is led by
+//! the fixture `/system/tests/fixtures/programs/leader`. A pack of a sysroot
+//! so staged writes a services-layer image ([`services_layer`], `crate::layers::Image`), which
 //! holds no file of the programs layer, so the image runs no program.
 //!
 //! The svctest boot then stages svctest's recipe and the fixtures of one
@@ -98,6 +100,17 @@ const UBENCH_RECIPE: &str = "ubench.svc";
 /// sessiond's recipe's file name, the default's and the svctest one's, which
 /// alone publishes `sessiond.deny`.
 const SESSIOND_RECIPE: &str = "sessiond.svc";
+/// The sysroot-relative directory of the image profiles sessiond reads.
+const PROFILES_DIR: &str = "system/config/profiles";
+/// The sysroot-relative directory of the services layer's image profiles and
+/// image policy.
+const TEST_SESSIOND_DIR: &str = "system/config/sessiond/tests";
+/// The sysroot-relative path of the image policy sessiond reads.
+const POLICY: &str = "system/config/sessiond/policy.conf";
+/// Image policy's file name, the image's and the services layer's.
+const POLICY_NAME: &str = "policy.conf";
+/// The suffix of an image profile's file name.
+const PROFILE_SUFFIX: &str = ".profile";
 /// oomd's recipe's file name, the default's and the svctest one's.
 const OOMD_RECIPE: &str = "oomd.svc";
 /// logdisk's recipe's file name, the default's and the svctest one's.
@@ -234,13 +247,14 @@ fn refuse_svctest_recipes(sysroot: &Path) -> Result<()>
 
 /// Stage the services layer in `sysroot`: remove each staged recipe that
 /// names a file of the programs layer (`crate::layers::installed`), is the
-/// terminal's ([`TERMINAL_RECIPE`]) or is a services-layer harness's, and
-/// stage sessiond's svctest recipe over the default one.
+/// terminal's ([`TERMINAL_RECIPE`]) or is a services-layer harness's, stage
+/// sessiond's svctest recipe over the default one, and the services layer's
+/// profiles and image policy over the image's ([`stage_profiles`]).
 ///
 /// # Errors
 ///
 /// When sessiond's svctest recipe is missing, a staged recipe cannot be read,
-/// or on an I/O failure.
+/// as [`stage_profiles`] fails, or on an I/O failure.
 fn stage_services_layer(sysroot: &Path) -> Result<()>
 {
     let services = sysroot.join(SERVICES_DIR);
@@ -269,7 +283,71 @@ fn stage_services_layer(sysroot: &Path) -> Result<()>
             fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
         }
     }
-    copy_recipe(sysroot, SESSIOND_RECIPE)
+    copy_recipe(sysroot, SESSIOND_RECIPE)?;
+    stage_profiles(sysroot)
+}
+
+/// Stage the services layer's image profiles and image policy, from
+/// [`TEST_SESSIOND_DIR`], over the image's: every file of [`PROFILES_DIR`]
+/// is removed, its index with them, which the sign before every pack writes
+/// again, each profile of the services layer is copied in, and its image
+/// policy is copied over [`POLICY`]. The image's profiles name its programs
+/// as leaders, which a services-layer image does not hold.
+///
+/// # Errors
+///
+/// When the services layer's image policy, or every profile of it, is
+/// missing, or on an I/O failure.
+fn stage_profiles(sysroot: &Path) -> Result<()>
+{
+    let source = sysroot.join(TEST_SESSIOND_DIR);
+    let policy = source.join(POLICY_NAME);
+    if !policy.is_file()
+    {
+        bail!("no services-layer image policy at {}", policy.display());
+    }
+    let profiles = sysroot.join(PROFILES_DIR);
+    fs::create_dir_all(&profiles).with_context(|| format!("creating {}", profiles.display()))?;
+    let staged =
+        fs::read_dir(&profiles).with_context(|| format!("reading {}", profiles.display()))?;
+    for entry in staged
+    {
+        let path = entry
+            .with_context(|| format!("reading {}", profiles.display()))?
+            .path();
+        if path.is_file()
+        {
+            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        }
+    }
+    let mut copied = 0usize;
+    let entries = fs::read_dir(&source).with_context(|| format!("reading {}", source.display()))?;
+    for entry in entries
+    {
+        let path = entry
+            .with_context(|| format!("reading {}", source.display()))?
+            .path();
+        let is_profile = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(PROFILE_SUFFIX));
+        if is_profile && path.is_file()
+        {
+            let name = path.file_name().context("a profile has a name")?;
+            let dst = profiles.join(name);
+            fs::copy(&path, &dst)
+                .with_context(|| format!("copying {} -> {}", path.display(), dst.display()))?;
+            copied = copied.saturating_add(1);
+        }
+    }
+    if copied == 0
+    {
+        bail!("no services-layer profile in {}", source.display());
+    }
+    let dst = sysroot.join(POLICY);
+    fs::copy(&policy, &dst)
+        .with_context(|| format!("copying {} -> {}", policy.display(), dst.display()))?;
+    Ok(())
 }
 
 /// Copy the test recipe `name` from [`TESTS_DIR`] into [`SERVICES_DIR`].
@@ -548,7 +626,34 @@ mod tests
         fs::create_dir_all(root.join(TEST_CLASSES_DIR)).unwrap();
         fs::write(root.join(TEST_CLASSES_DIR).join("test-dma.class"), "dma").unwrap();
         fs::create_dir_all(root.join(CLASSES_DIR)).unwrap();
+        let profiles = root.join(PROFILES_DIR);
+        fs::create_dir_all(&profiles).unwrap();
+        fs::write(
+            profiles.join("console.profile"),
+            "leader = program /programs/shell\n",
+        )
+        .unwrap();
+        fs::write(profiles.join("index"), "an earlier index").unwrap();
+        let test_sessiond = root.join(TEST_SESSIOND_DIR);
+        fs::create_dir_all(&test_sessiond).unwrap();
+        fs::write(root.join(POLICY), "interface.console = console\n").unwrap();
+        fs::write(test_sessiond.join(POLICY_NAME), "test policy").unwrap();
+        for name in ["operator.profile", "server.profile"]
+        {
+            fs::write(test_sessiond.join(name), name).unwrap();
+        }
         root
+    }
+
+    /// The names of the files staged in [`PROFILES_DIR`], sorted.
+    fn staged_profiles(root: &Path) -> Vec<String>
+    {
+        let mut names: Vec<String> = fs::read_dir(root.join(PROFILES_DIR))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort_unstable();
+        names
     }
 
     /// The value of `key` the staged svctest recipe's `env` line carries.
@@ -648,7 +753,8 @@ mod tests
 
     // Defect caught: a services-layer boot that still starts a program (a
     // hand-staged usertest, a service handed a program in its argv) or the
-    // terminal, leads its sessions with a program, or keeps the other
+    // terminal, keeps the image's profiles, whose leaders are programs, or
+    // its image policy, or the profiles index of an earlier staging, or keeps the other
     // services-layer harness of an earlier staging; a ubench boot that keeps
     // logdisk writing beside its measurements; a service removed because
     // its path shares a prefix with the programs layer's; or a sysroot so
@@ -710,6 +816,18 @@ mod tests
             assert_eq!(
                 staged(&root, SESSIOND_RECIPE).as_deref(),
                 Some("test sessiond")
+            );
+            assert_eq!(
+                staged_profiles(&root),
+                ["operator.profile", "server.profile"]
+            );
+            assert_eq!(
+                fs::read_to_string(root.join(PROFILES_DIR).join("server.profile")).unwrap(),
+                "server.profile"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join(POLICY)).unwrap(),
+                "test policy"
             );
             assert!(staged(&root, "timed.svc").is_some());
             assert_eq!(staged(&root, SVCTEST_RECIPE).is_some(), !ubench);
@@ -862,6 +980,59 @@ mod tests
             .collect()
     }
 
+    // Defect caught: a profile or an image policy the repository ships that
+    // sessiond refuses at its start (a byte outside the alphabet in a comment,
+    // a key it does not know), so a boot runs without the sessions the file was
+    // written for; or one of the services layer's profiles that svctest's
+    // sessiond_profiles phase reads sessiond refusing, read otherwise.
+    #[test]
+    fn the_repository_s_profiles_and_policies_decode_as_sessiond_reads_them()
+    {
+        let rootfs = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("rootfs");
+        let tests = rootfs.join(TEST_SESSIOND_DIR);
+        for (dir, policy) in [
+            (rootfs.join(PROFILES_DIR), rootfs.join(POLICY)),
+            (tests.clone(), tests.join(POLICY_NAME)),
+        ]
+        {
+            let bytes = fs::read(&policy).unwrap();
+            let policy = sessiond_config::policy::decode(&bytes)
+                .unwrap_or_else(|e| panic!("{}: {e:?}", policy.display()));
+            let mut read = 0;
+            for entry in fs::read_dir(&dir).unwrap()
+            {
+                let path = entry.unwrap().path();
+                let Some(name) = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_suffix(PROFILE_SUFFIX))
+                else
+                {
+                    continue;
+                };
+                read += 1;
+                let bytes = fs::read(&path).unwrap();
+                let decoded = sessiond_config::profile::decode(name.as_bytes(), &bytes);
+                if name == "restart-unbounded"
+                {
+                    assert!(decoded.is_err(), "{} decodes", path.display());
+                    continue;
+                }
+                let profile = decoded.unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
+                let checked = sessiond_config::policy::check_profile(&profile, &policy);
+                assert_eq!(
+                    checked.is_err(),
+                    name == "bound-boot",
+                    "{}: {checked:?}",
+                    path.display()
+                );
+            }
+            assert!(read > 0, "{} holds no profile", dir.display());
+        }
+    }
+
     // Defect caught: a set naming a fixture whose recipe the repository does
     // not ship, or svctest's repository recipe carrying a record of its own,
     // which every staging would refuse; or a svctest recipe of crashd, oomd,
@@ -897,7 +1068,7 @@ mod tests
         // Each differs from its default in the lines that make it the
         // services layer's: crashd's names crashme for core dumps and holds a
         // fault for a shorter stall, oomd's acts after a shorter cooldown,
-        // sessiond's leads sessions with the leader fixture, logdisk's keeps
+        // sessiond's holds the registrations svctest names, logdisk's keeps
         // smaller files, sessiond's, pwrmgr's and acpid's publish their
         // no-right twins.
         for (name, swaps) in [
@@ -918,15 +1089,12 @@ mod tests
             (
                 SESSIOND_RECIPE,
                 &[
+                    ("argv = sessiond", "argv = sessiond hold"),
                     (
-                        "argv = sessiond /programs/shell",
-                        "argv = sessiond /system/tests/fixtures/programs/leader hold",
-                    ),
-                    (
-                        "provides = sessiond.operator:client+operator:grant \
+                        "provides = sessiond.operator:client+operator+remote:grant \
                          sessiond.console:client+operator+console:grant \
                          sessiond.shutdown:client+shutdown",
-                        "provides = sessiond.operator:client+operator:grant \
+                        "provides = sessiond.operator:client+operator+remote:grant \
                          sessiond.console:client+operator+console:grant \
                          sessiond.shutdown:client+shutdown sessiond.deny:client",
                     ),
@@ -974,6 +1142,60 @@ mod tests
                 })
                 .collect();
             assert_eq!(test, swapped, "{name}");
+        }
+    }
+
+    // Defect caught: a profile of the services layer led by a program, which
+    // its image does not hold, or by another binary than the leader fixture
+    // svctest drives; a services layer with no image policy of its own; or
+    // either sessiond recipe naming a leader in its argv again, so the two
+    // would lead sessions differently.
+    #[test]
+    fn the_services_layer_s_profiles_are_led_by_the_leader_fixture()
+    {
+        let tests = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("rootfs")
+            .join(TEST_SESSIOND_DIR);
+        assert!(tests.join(POLICY_NAME).is_file());
+        let mut profiles = 0usize;
+        for entry in fs::read_dir(&tests).unwrap()
+        {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "profile")
+            {
+                continue;
+            }
+            let leaders: Vec<String> = fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .filter_map(|line| line.split_once('='))
+                .filter(|(key, _)| key.trim() == "leader")
+                .map(|(_, value)| value.split_whitespace().collect::<Vec<_>>().join(" "))
+                .collect();
+            assert_eq!(
+                leaders,
+                ["program /system/tests/fixtures/programs/leader"],
+                "{}",
+                path.display()
+            );
+            profiles = profiles.saturating_add(1);
+        }
+        assert_ne!(profiles, 0);
+        for dir in [SERVICES_DIR, TESTS_DIR]
+        {
+            for line in settings(dir, SESSIOND_RECIPE)
+            {
+                if let Some(argv) = line.strip_prefix("argv = ")
+                {
+                    assert_eq!(
+                        crate::layers::named_paths(argv),
+                        Vec::<&str>::new(),
+                        "{dir}: {argv}"
+                    );
+                }
+            }
         }
     }
 

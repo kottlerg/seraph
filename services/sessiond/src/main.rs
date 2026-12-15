@@ -6,15 +6,23 @@
 //! sessiond: the supervisor of operator sessions
 //! (services/sessiond/README.md, docs/session-supervision.md).
 //!
-//! An interface (the terminal) registers itself and opens sessions through
-//! the SEND svcmgr publishes as `sessiond.operator`
-//! (`ipc::sessiond_labels`). For each session sessiond makes a budget node
-//! under its own, outside the system reserve, and creates the session's
-//! leader, the binary its recipe's `argv[1]` names, charged to that node and
-//! contained, so a leader's end destroys every process it started. The
-//! interface hands it the leader's stdio pipes and death relay, and sessiond
-//! starts the leader with its own namespace root. pwrmgr ends every session
-//! before the machine goes down (`sessiond_labels::END_SESSIONS`).
+//! Every session is started from a profile: at start sessiond reads the
+//! image's profiles, image policy and image grants through procmgr's
+//! verified read and keeps the profiles it takes (`profiles`). An interface
+//! (the terminal) registers itself and opens a session of a profile image
+//! policy binds to its id through the SEND svcmgr publishes as
+//! `sessiond.operator` (`ipc::sessiond_labels`); sessiond starts each
+//! profile that starts at boot itself, in `requires` order, and restarts a
+//! server's session within its profile's limit. For each session sessiond
+//! makes a budget node under its own, outside the system reserve, with a
+//! services node and a jobs node under it (`sessiond_config::launch`), and
+//! creates the session's leader, the program its profile names, charged to
+//! the jobs node and contained, so a leader's end destroys every process it
+//! started. An interface hands it the leader's stdio pipes and death relay,
+//! and sessiond starts the leader with its own namespace root. pwrmgr ends
+//! every session before the machine goes down
+//! (`sessiond_labels::END_SESSIONS`): sessiond posts each leader the
+//! terminate code and waits its profile's grace first.
 //!
 //! It holds vfsd's and logd's session minters, seeded as `vfsd.sessions` and
 //! `logd.sessions`, and the session creator its recipe's `session_creator`
@@ -25,8 +33,10 @@
 //! one its recipe's `stop_endpoint` key has svcmgr create, it lists every
 //! started session and each leader's children, its jobs, and stops one by its
 //! key. A job goes first (`stop_labels::rank_job`), then a whole session
-//! (`stop_labels::rank_session`). It refuses to open a session while memory
-//! is critical, so a stop of a session is not undone before the level falls.
+//! (`stop_labels::rank_session`), each at its profile's rank in image
+//! policy. It refuses to open a session while memory is critical, and
+//! restarts none before the level falls, so a stop of a session is not
+//! undone before then; the stop spends one of the profile's restarts.
 //!
 //! Each session's leader takes its named capabilities in bootstrap rounds on
 //! a third endpoint, sessiond's own, through a per-session SEND whose badge
@@ -40,16 +50,20 @@
 //! # Threads and locks
 //!
 //! [`SERVICE_THREADS`] service threads wait on one wait set over the service
-//! endpoint, the bootstrap endpoint, the death queues every leader's end
-//! posts to, and each interface's end queue, each wait bounded by the
+//! endpoint, the bootstrap endpoint, the death queues procmgr posts each
+//! leader's stops and end to, and each interface's end queue, each wait bounded by the
 //! earliest armed round deadline, after which the thread ends the sessions
 //! whose deadline passed; the main thread is the stop thread, the stop
 //! endpoint's one receiver. A thread that arms a deadline waits next with it
 //! in view, so a deadline is acted on by its time, or once that thread's
 //! request in hand is done. Each thread calls on its own IPC buffer
-//! ([`calls::call`]) and sends each reply before it waits again.
+//! ([`calls::call`]) and sends each reply before it waits again. The boot
+//! thread starts the boot profiles, then waits on [`Sessiond::changed`] for
+//! a restart to fall due, or for the profiles a waiting start requires to
+//! start.
 //!
-//! - [`Sessiond::tables`] holds the sessions and the interfaces. No thread
+//! - [`Sessiond::tables`] holds the sessions, the interfaces and each
+//!   profile's restarts. No thread
 //!   holds it across a syscall, an IPC call or a heap allocation: every
 //!   section under it is a call into the `sessiond-table` crate, whose
 //!   operations make no syscall and allocate nothing, and the session table
@@ -69,18 +83,20 @@
 //!   before memory runs short.
 
 mod calls;
+mod profiles;
 mod rounds;
 mod service;
 mod stop;
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use death_set::DeathSet;
 use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, sessiond_labels as sl};
-use sessiond_table::{Limits, Session, Storage, Tables};
+use sessiond_config::profile::Start;
+use sessiond_table::{Limits, Restarts, Session, Storage, Tables};
 use syscall_abi::SyscallError;
 
 /// Interfaces sessiond holds at once (docs/limits.md): the room of the
@@ -103,12 +119,15 @@ const CONSOLE_RESERVE: usize = 2;
 /// (docs/limits.md). A fixed count, not one per CPU.
 const SERVICE_THREADS: usize = 3;
 
-/// Ring entries of each death queue: each leader posts its main thread's end
-/// and its first terminal end at most (docs/limits.md).
+/// Ring entries of each death queue: procmgr posts each leader's stops,
+/// continues and end; a post a full ring drops is found by the resync
+/// (docs/limits.md).
 const DEATH_ENTRIES: u32 = 64;
 
-/// Observer nodes of the first death queue: two bindings per leader, its main
-/// thread and its address space; each further queue has twice the last one's.
+/// Observer nodes of the first death queue: procmgr's observer of a leader
+/// takes none, so the first queue holds every observer; a further queue,
+/// which a bind that finds every queue out of nodes makes, has twice the last
+/// one's.
 const DEATH_OBSERVERS: u32 = 32;
 
 /// Wait-set badge of the service endpoint.
@@ -154,15 +173,19 @@ struct Sessiond
     /// The origin of sessiond's millisecond clock, on which the round
     /// deadlines are kept.
     epoch: Instant,
-    /// The path of every leader's binary, and the name procmgr verifies it
-    /// was signed under.
-    leader: String,
-    /// The sessions and the interfaces.
+    /// The profiles sessiond took, and the order the boot profiles start in.
+    loaded: profiles::Loaded,
+    /// The sessions, the interfaces and each profile's restarts.
     tables: Mutex<Tables>,
+    /// Notified, under no lock, after each session's end and each restart
+    /// charged, and after each session's start: the boot thread waits on it
+    /// for a restart to fall due or a waiting start's requirements to start,
+    /// and the shutdown step for the sessions to end.
+    changed: Condvar,
     /// The death queues and the wait set, with the service endpoint and the
     /// interfaces' end queues as its members.
     deaths: Mutex<DeathSet>,
-    /// Whether the services layer's test hooks are on: `argv[2]` is
+    /// Whether the services layer's test hooks are on: `argv[1]` is
     /// `sessiond_labels::HOLD_ARG`, which only that layer's recipe gives. A
     /// registration under `sessiond_labels::HOLD_NONCE` is then held, the
     /// leaders of `sessiond_labels::SILENT_NONCE`'s sessions take no named
@@ -215,16 +238,8 @@ fn main() -> !
         std::os::seraph::log!(error: "no session creator");
         syscall::thread_exit();
     }
-    // The leader is the recipe's to name: the image that holds sessiond need
-    // not hold any one program.
-    let Some(leader) = std::env::args().nth(1)
-    else
-    {
-        std::os::seraph::log!(error: "no leader in argv");
-        syscall::thread_exit();
-    };
     let hold = std::env::args()
-        .nth(2)
+        .nth(1)
         .is_some_and(|arg| arg == sl::HOLD_ARG);
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
     // The first blocking park makes the thread's notification; make it now,
@@ -239,8 +254,9 @@ fn main() -> !
     {
         Some(rounds::Named::none())
     };
+    let loaded = profiles::load();
     let Some(mut sessiond) =
-        named.and_then(|named| Sessiond::start((service, stop, session_creator), leader, named))
+        named.and_then(|named| Sessiond::start((service, stop, session_creator), loaded, named))
     else
     {
         syscall::thread_exit();
@@ -260,9 +276,14 @@ fn main() -> !
         std::os::seraph::log!(error: "no service thread started");
         syscall::thread_exit();
     }
+    // The boot sessions' leaders take their rounds from the service threads.
+    if let Err(e) = std::thread::Builder::new().spawn(move || sessiond.run_boot())
+    {
+        std::os::seraph::log!(error: "boot thread not started, no session starts at boot: {e}");
+    }
     std::os::seraph::log!(
-        "serving sessions led by {} on {spawned} service threads",
-        sessiond.leader
+        "serving sessions of {} profiles on {spawned} service threads",
+        sessiond.loaded.records.len()
     );
     sessiond.serve_stops()
 }
@@ -270,13 +291,14 @@ fn main() -> !
 impl Sessiond
 {
     /// Make the bootstrap endpoint, the death set, with the service and
-    /// bootstrap endpoints in its wait set, and the tables, the leaders'
-    /// rounds serving `named`, for the service endpoint's RECV `service`,
-    /// the stop endpoint's `stop` and the session creator `session_creator`;
-    /// `None`, logged, when one of them cannot be made.
+    /// bootstrap endpoints in its wait set, and the tables, with the restarts
+    /// of the profiles in `loaded`, the leaders' rounds serving `named`, for
+    /// the service endpoint's RECV `service`, the stop endpoint's `stop` and
+    /// the session creator `session_creator`; `None`, logged, when one of
+    /// them cannot be made.
     fn start(
         (service, stop, session_creator): (u64, u64, u64),
-        leader: String,
+        loaded: profiles::Loaded,
         named: rounds::Named,
     ) -> Option<Self>
     {
@@ -329,6 +351,20 @@ impl Sessiond
             return None;
         };
         drop(tables.interfaces.adopt(room));
+        // Only a server restarts, and a server starts at boot.
+        let mut restarts = Vec::new();
+        if restarts.try_reserve_exact(loaded.records.len()).is_err()
+        {
+            std::os::seraph::log!(error: "restart table not made");
+            return None;
+        }
+        restarts.extend(loaded.records.iter().map(|record| {
+            record
+                .restart
+                .filter(|_| record.start == Start::Boot)
+                .map_or_else(Restarts::default, |r| Restarts::new(r.limit))
+        }));
+        tables.restarts = restarts;
         Some(Self {
             service,
             stop,
@@ -336,8 +372,9 @@ impl Sessiond
             bootstrap,
             named,
             epoch: Instant::now(),
-            leader,
+            loaded,
             tables: Mutex::new(tables),
+            changed: Condvar::new(),
             deaths: Mutex::new(deaths),
             hold: false,
         })
@@ -441,7 +478,7 @@ impl Sessiond
         let reply = match request.op()
         {
             sl::ServiceOp::Register => self.register(request.word(0), request.rights(), &mut caps),
-            sl::ServiceOp::Open => self.open(request.word(0), &mut caps),
+            sl::ServiceOp::Open => self.open(request.words(), &mut caps),
             sl::ServiceOp::Stdio => self.stdio(&request, &mut caps),
             sl::ServiceOp::Start => self.start_session(request.word(0), request.word(1)),
             sl::ServiceOp::EndSessions => self.end_sessions(),
@@ -508,11 +545,16 @@ impl Sessiond
 
     /// End the session in `slot`, retired and pinned for the caller (`why`,
     /// for the log): destroy its leader, whose relay procmgr then posts, with
-    /// every process the leader started, and give up the pin. The entry's
+    /// every process the leader started, give up the pin, charge the end to
+    /// its profile's restarts, and notify [`Self::changed`]. The entry's
     /// caps are deleted by the last pin's holder ([`finish`]).
     fn end_retired(&self, slot: usize, why: &str)
     {
-        let handle = self.tables().sessions.at(slot).map_or(0, |s| s.handle);
+        let (handle, profile) = self
+            .tables()
+            .sessions
+            .at(slot)
+            .map_or((0, usize::MAX), |s| (s.handle, s.profile));
         // A session whose open has not made its leader yet holds none: its
         // opener destroys the leader it makes, finding the session retired.
         if handle != 0
@@ -521,6 +563,8 @@ impl Sessiond
         }
         self.release_session(slot);
         std::os::seraph::log!("session {slot} ended: {why}");
+        self.charge_restart(profile);
+        self.changed.notify_all();
     }
 
     /// End the session `key` names (`why`, for the log); `false` when no
@@ -536,8 +580,8 @@ impl Sessiond
 
 /// Delete what an ended session's entry holds: the per-session SEND on the
 /// bootstrap endpoint, revoked first so the leader's copy goes with it, the
-/// leader's handle, main-thread cap and job-root capability, and its node,
-/// released.
+/// leader's handle, main-thread cap and job-root capability, and its budget
+/// nodes, released, the sub-nodes first.
 fn finish(session: &Session)
 {
     if session.bootstrap != 0
@@ -552,8 +596,11 @@ fn finish(session: &Session)
             let _ = syscall::cap_delete(cap);
         }
     }
-    if session.node != 0
+    for node in [session.jobs_node, session.services_node, session.node]
     {
-        calls::release_node(session.node);
+        if node != 0
+        {
+            calls::release_node(node);
+        }
     }
 }

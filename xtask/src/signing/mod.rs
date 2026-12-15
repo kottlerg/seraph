@@ -104,12 +104,13 @@ const DATA_TREES: &[&str] = &[
 /// The sysroot directories of configuration files a service reads through
 /// the directory's signed index (docs/signing.md § Configuration), each
 /// with the suffix every file in it carries: svcmgr's service recipes and
-/// device class files. [`sign_sysroot`] writes each directory's index and
-/// signs it and every file in it in the configuration role, under its
-/// install path.
+/// device class files, and sessiond's image profiles. [`sign_sysroot`] writes
+/// each directory's index and signs it and every file in it in the
+/// configuration role, under its install path.
 const CONFIG_TREES: &[(&str, &str)] = &[
     ("system/config/svcmgr/services", ".svc"),
     ("system/config/devmgr/classes", ".class"),
+    ("system/config/profiles", ".profile"),
 ];
 
 /// The sysroot directories of driver images devmgr reads through the
@@ -125,8 +126,10 @@ const DRIVER_TREES: &[&str] = &["system/services/drivers", "system/tests/drivers
 /// verified read in the configuration role under the file's install path
 /// (docs/signing.md § Configuration), with no index: vfsd's storage
 /// statement (`storage_statement::PATH`), whose removal withdraws the roles
-/// it gives and grants none. [`sign_sysroot`] signs each the sysroot holds.
-const CONFIG_FILES: &[&str] = &[storage_statement::PATH];
+/// it gives and grants none, and sessiond's image policy
+/// (`sessiond_config::POLICY_PATH`), whose removal binds no profile to any
+/// interface. [`sign_sysroot`] signs each the sysroot holds.
+const CONFIG_FILES: &[&str] = &[storage_statement::PATH, sessiond_config::POLICY_PATH];
 
 /// The index file name, [`objsig::INDEX_NAME`], as text.
 const INDEX_FILE: &str = "index";

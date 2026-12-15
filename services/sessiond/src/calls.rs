@@ -7,13 +7,14 @@
 //! thread of sessiond's waits in them on nothing of sessiond's own. Each call
 //! uses the calling thread's own IPC buffer ([`call`]), and none takes a lock.
 
-use ipc::procmgr_labels::TreeRound;
+use ipc::procmgr_labels::{InterruptDefault, TreeRound};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
+use sessiond_config::launch::{LeaderCreate, NO_MAX};
 use syscall_abi::SyscallError;
 
 /// Priority level, and the band ceiling, of every leader: the least-trusted
 /// processes of the system, below the interface that serves them.
-const LEADER_PRIORITY: u8 = 5;
+pub const LEADER_PRIORITY: u8 = 5;
 
 /// Call `ep` with `msg` on the calling thread's IPC buffer.
 pub fn call(ep: u64, msg: &IpcMessage) -> Result<IpcMessage, i64>
@@ -24,15 +25,37 @@ pub fn call(ep: u64, msg: &IpcMessage) -> Result<IpcMessage, i64>
     unsafe { ipc::ipc_call(ep, msg, std::os::seraph::current_ipc_buf()) }
 }
 
-/// `CREATE_SUB_NODE` with no max: the handle of a session's node, or the
-/// code `CREATE_FAILED` carries.
+/// `CREATE_SUB_NODE` under sessiond's own node, of max `max` pages
+/// (`launch::NO_MAX` for none): the handle of a session's node, or the code
+/// `CREATE_FAILED` carries.
 #[inline(never)]
-pub fn create_node() -> Result<u64, u64>
+pub fn create_node(max: u64) -> Result<u64, u64>
 {
-    let req = IpcMessage::builder(memmgr_labels::CREATE_SUB_NODE)
-        .word(0, u64::MAX)
+    sub_node(
+        std::os::seraph::startup_info().memmgr_endpoint,
+        memmgr_labels::CREATE_SUB_NODE,
+        max,
+    )
+}
+
+/// `NODE_CREATE` under the node `parent` names, of max `max` pages
+/// (`launch::NO_MAX` for none): the handle of the sub-node, or the code
+/// `CREATE_FAILED` carries.
+#[inline(never)]
+pub fn create_child_node(parent: u64, max: u64) -> Result<u64, u64>
+{
+    sub_node(parent, memmgr_labels::NODE_CREATE, max)
+}
+
+/// Send `label`, a sub-node create, to `ep` with the max `max` and no
+/// flag: the reply's node handle, or its code (0 when the call failed).
+fn sub_node(ep: u64, label: u64, max: u64) -> Result<u64, u64>
+{
+    let req = IpcMessage::builder(label)
+        .word(0, if max == NO_MAX { u64::MAX } else { max })
+        .word(1, 0)
         .build();
-    let reply = call(std::os::seraph::startup_info().memmgr_endpoint, &req).map_err(|_| 0u64)?;
+    let reply = call(ep, &req).map_err(|_| 0u64)?;
     let node = reply.caps().first().copied().unwrap_or(0);
     if reply.label != memmgr_errors::SUCCESS || node == 0
     {
@@ -55,8 +78,10 @@ pub fn release_node(node: u64)
 
 /// Create the leader `leader` names on the session creator `creator`
 /// (`procmgr_labels::SESSION_CREATOR`), suspended, contained and charged to
-/// `node`, with the death relay `relay` (moved to procmgr, or deleted): its
-/// process handle and main-thread cap, or the code `CREATE_FAILED` carries.
+/// `node`, with the options `options` (`LeaderCreate::label`) and, when
+/// they ask for one, the death relay `relay` (moved to procmgr, or
+/// deleted): its process handle and main-thread cap, or the code
+/// `CREATE_FAILED` carries.
 #[inline(never)]
 #[expect(
     clippy::large_stack_frames,
@@ -64,11 +89,19 @@ pub fn release_node(node: u64)
               overlap; this is the open path, on a service thread, which runs only while memory \
               is not critical"
 )]
-pub fn create_process(creator: u64, leader: &str, node: u64, relay: u64)
--> Result<(u64, u64), u64>
+pub fn create_process(
+    creator: u64,
+    leader: &str,
+    node: u64,
+    relay: u64,
+    options: LeaderCreate,
+) -> Result<(u64, u64), u64>
 {
     let unmade = |code: u64| {
-        let _ = syscall::cap_delete(relay);
+        if relay != 0
+        {
+            let _ = syscall::cap_delete(relay);
+        }
         code
     };
     let mut blob = leader.as_bytes().to_vec();
@@ -87,12 +120,7 @@ pub fn create_process(creator: u64, leader: &str, node: u64, relay: u64)
         let _ = syscall::cap_delete(file);
         return Err(unmade(0));
     };
-    let label = procmgr_labels::CREATE_FROM_FILE
-        | procmgr_labels::CREATE_DEATH_RELAY
-        | procmgr_labels::CREATE_ARGV_ENV
-        | procmgr_labels::CREATE_CHARGE_NODE
-        | procmgr_labels::CREATE_CONTAIN
-        | procmgr_labels::create_sched_bits(LEADER_PRIORITY, LEADER_PRIORITY);
+    let label = options.label();
     let builder = IpcMessage::builder(label)
         .word(0, size)
         .words(procmgr_labels::CREATE_FIRST_WORD, &argv.header_words());
@@ -106,13 +134,17 @@ pub fn create_process(creator: u64, leader: &str, node: u64, relay: u64)
         return Err(unmade(0));
     };
     // The tail caps in the order procmgr reads them: the file, the charge
-    // node's handle, the argv/env cap, the relay last.
-    let mut req = builder
-        .cap(file)
-        .cap(charge)
-        .cap(argv.cap())
-        .cap(relay)
-        .build();
+    // node's handle, the argv/env cap, the relay last when there is one.
+    let builder = builder.cap(file).cap(charge).cap(argv.cap());
+    let mut req = if options.relay
+    {
+        builder.cap(relay)
+    }
+    else
+    {
+        builder
+    }
+    .build();
     // procmgr may refuse the create BUSY while requests of other senders
     // wait on their own servers; the thread asks again after a pause until
     // it is admitted in its tree's turn (ipc::procmgr_busy).
@@ -155,25 +187,23 @@ pub fn create_process(creator: u64, leader: &str, node: u64, relay: u64)
     }
 }
 
-/// `BIND_DEATH_OBSERVER` on the leader `handle` names, posting `key` to the
-/// queue `queue` at the end of its address space; the error
-/// `death_set::DeathSet::bind_with` reads, `OutOfMemory` for a queue with
-/// no free node.
-pub fn bind_aspace_death(handle: u64, queue: u64, key: u64) -> Result<(), i64>
+/// `OBSERVE` on the leader `handle` names: procmgr posts each stop,
+/// continue and the end of the leader to the queue `queue`, an
+/// `ObserverEvent` each, tagged `key`. A refusal is `InvalidArgument`,
+/// which `death_set::DeathSet::bind_with` returns as it is: procmgr's
+/// observer takes no node of the queue, so no other queue would take it.
+pub fn observe(handle: u64, queue: u64, key: u64) -> Result<(), i64>
 {
     let post = syscall::cap_derive(queue, syscall::RIGHTS_EQ_POST)?;
-    let req = IpcMessage::builder(procmgr_labels::BIND_DEATH_OBSERVER)
+    let req = IpcMessage::builder(procmgr_labels::OBSERVE)
         .word(0, key)
         .cap(post)
         .build();
     match call(handle, &req)
     {
-        // procmgr deletes its copy on every reply.
+        // procmgr deletes the cap of a refused request, and keeps an
+        // admitted one.
         Ok(reply) if reply.label == procmgr_errors::SUCCESS => Ok(()),
-        Ok(reply) if reply.label == procmgr_errors::OUT_OF_MEMORY =>
-        {
-            Err(SyscallError::OutOfMemory as i64)
-        }
         Ok(_) => Err(SyscallError::InvalidArgument as i64),
         Err(e) =>
         {
@@ -182,6 +212,18 @@ pub fn bind_aspace_death(handle: u64, queue: u64, key: u64) -> Result<(), i64>
             Err(e)
         }
     }
+}
+
+/// `INTERRUPT` the leader `handle` names with `code`, destroying it when
+/// it cannot take the upcall; whether procmgr took the request.
+#[inline(never)]
+pub fn interrupt(handle: u64, code: u64) -> bool
+{
+    let req = IpcMessage::builder(procmgr_labels::INTERRUPT)
+        .word(0, code)
+        .word(1, InterruptDefault::Destroy.code())
+        .build();
+    call(handle, &req).is_ok_and(|reply| reply.label == procmgr_errors::SUCCESS)
 }
 
 /// `CONFIGURE_PIPE` on the leader `handle` names: `direction` and
@@ -278,17 +320,6 @@ pub fn query_process(handle: u64) -> Option<(u64, u64)>
         .map(|reply| (reply.word(0), reply.word(1)))
 }
 
-/// The exit reason of the ended leader `handle` names: the one procmgr gives
-/// the process, which `QUERY_PROCESS` answers once it has ended and the
-/// relay, logd and the end queue carry (docs/process-lifecycle.md § Exit
-/// reason), or `posted`, the death entry's, as
-/// `ipc::procmgr_process_state::process_reason` chooses.
-#[inline(never)]
-pub fn leader_end(handle: u64, posted: u64) -> u64
-{
-    ipc::procmgr_process_state::process_reason(query_process(handle), posted)
-}
-
 /// Send `DESTROY_PROCESS` on `handle`, retrying a call a stop of this thread
 /// interrupted.
 #[inline(never)]
@@ -315,15 +346,21 @@ pub fn node_pages(node: u64) -> Option<u64>
     (reply.label == memmgr_errors::SUCCESS).then(|| reply.word(2))
 }
 
-/// Mark the leader `handle` names a job root on the session creator
-/// `creator`, which created it: a `CONFIGURE_TREE` round staging the mark,
-/// then the commit, each carrying a copy of the handle, which procmgr
-/// deletes. The job-root capability the commit replies, or procmgr's code (0
-/// when a call failed or the reply carried no capability).
+/// Configure the tree of the leader `handle` names on the session creator
+/// `creator`, which created it: a `CONFIGURE_TREE` round staging the
+/// job-root mark, one staging the no-opt-out mark when `opt_out` is
+/// [`OptOut::Denied`], then the commit, each carrying a copy of the handle,
+/// which procmgr deletes. The job-root capability the commit replies, or
+/// procmgr's code (0 when a call failed or the reply carried no capability).
 #[inline(never)]
-pub fn mark_job_root(creator: u64, handle: u64) -> Result<u64, u64>
+pub fn mark_job_root(creator: u64, handle: u64, opt_out: OptOut) -> Result<u64, u64>
 {
-    for round in [TreeRound::JobRoot, TreeRound::Commit]
+    let rounds = match opt_out
+    {
+        OptOut::Allowed => &[TreeRound::JobRoot, TreeRound::Commit][..],
+        OptOut::Denied => &[TreeRound::JobRoot, TreeRound::NoOptOut, TreeRound::Commit][..],
+    };
+    for &round in rounds
     {
         let copy = syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND).map_err(|_| 0u64)?;
         let Ok(reply) = call(creator, &procmgr_labels::tree_round(copy, round))
@@ -335,7 +372,7 @@ pub fn mark_job_root(creator: u64, handle: u64) -> Result<u64, u64>
         };
         match (reply.label, reply.caps(), round)
         {
-            (procmgr_errors::SUCCESS, &[], TreeRound::JobRoot) =>
+            (procmgr_errors::SUCCESS, &[], TreeRound::JobRoot | TreeRound::NoOptOut) =>
             {}
             (procmgr_errors::SUCCESS, &[root], TreeRound::Commit) => return Ok(root),
             (label, caps, _) =>
@@ -358,6 +395,17 @@ pub fn mark_job_root(creator: u64, handle: u64) -> Result<u64, u64>
         }
     }
     Err(0)
+}
+
+/// Whether a session's processes may declare themselves undebuggable or
+/// core-less: the profile's `debug_opt_out`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptOut
+{
+    /// They may (`debug_opt_out = yes`).
+    Allowed,
+    /// They may not: the leader's tree carries the no-opt-out attribute.
+    Denied,
 }
 
 /// One `LIST_JOBS` page of the job root `root`: the listing's first, which

@@ -133,8 +133,54 @@ pub struct TreePlace
     /// Set when a committed tree configuration marked the process a job
     /// root: each of its creates starts a job of its own.
     pub job_root: bool,
+    /// The attributes the process's tree carries, which every child of the
+    /// process inherits at its insert.
+    pub attrs: TreeAttrs,
     /// What the rounds of the process's tree configuration staged.
     pub config: TreeConfig,
+}
+
+impl TreePlace
+{
+    /// The place a create gives its entry before the insert, which
+    /// [`ProcessTable::insert`] completes: the private image set when the
+    /// create's label asked it (`private_image`), which the insert keeps only
+    /// on a session root, and gives the child its creator's tree attributes
+    /// otherwise.
+    #[must_use]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "private_image is data: whether the create's label carries CREATE_PRIVATE_IMAGE"
+    )]
+    pub fn asked(private_image: bool) -> Self
+    {
+        Self {
+            attrs: TreeAttrs {
+                private_image,
+                no_opt_out: false,
+            },
+            ..Self::default()
+        }
+    }
+}
+
+/// The attributes a session tree carries down to every process created in
+/// it (docs/process-lifecycle.md § Tree Attributes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreeAttrs
+{
+    /// The private-image tree attribute: each create from the process is
+    /// loaded private, whatever its label says
+    /// ([`ProcessTable::creates_private`]). Before the insert, the create
+    /// sets it when its label asked `procmgr_labels::CREATE_PRIVATE_IMAGE`;
+    /// [`ProcessTable::insert`] keeps that only for a session root, and sets
+    /// it for every child of a marked creator.
+    pub private_image: bool,
+    /// The no-opt-out tree attribute, which a committed tree configuration
+    /// sets and every child of a marked creator inherits at its insert: the
+    /// process may not declare itself undebuggable or core-less
+    /// ([`ProcessTable::opt_out`]).
+    pub no_opt_out: bool,
 }
 
 /// The tree configuration of a process a session creator created
@@ -144,6 +190,8 @@ pub struct TreeConfig
 {
     /// A `TREE_JOB_ROOT` round staged the job-root mark.
     job_root: bool,
+    /// A `TREE_NO_OPT_OUT` round staged the no-opt-out mark.
+    no_opt_out: bool,
     /// A `TREE_COMMIT` round applied the configuration; no round follows.
     committed: bool,
 }
@@ -504,7 +552,7 @@ impl ProcessTable
     /// process, or one a destroy has marked; `UNAUTHORIZED` when the holder
     /// did not create it on its session creator (its parent is not the
     /// holder, or it was not created on the kind); `ALREADY_STARTED` after
-    /// its start; `COMMITTED` after its commit; `INVALID_ARGUMENT` for the
+    /// its start; `COMMITTED` after its commit; `INVALID_ARGUMENT` for a
     /// mark staged twice; `mint`'s code.
     pub fn configure_tree(
         &mut self,
@@ -541,6 +589,15 @@ impl ProcessTable
                 entry.tree.config.job_root = true;
                 Ok(false)
             }
+            TreeRound::NoOptOut if entry.tree.config.no_opt_out =>
+            {
+                Err(procmgr_errors::INVALID_ARGUMENT)
+            }
+            TreeRound::NoOptOut =>
+            {
+                entry.tree.config.no_opt_out = true;
+                Ok(false)
+            }
             TreeRound::Commit =>
             {
                 let marked = entry.tree.config.job_root;
@@ -550,6 +607,7 @@ impl ProcessTable
                 }
                 entry.tree.config.committed = true;
                 entry.tree.job_root = marked;
+                entry.tree.attrs.no_opt_out = entry.tree.config.no_opt_out;
                 Ok(marked)
             }
         }
@@ -614,6 +672,98 @@ mod tests
             Ok(true)
         );
         table
+    }
+
+    /// Create `badge` from `creator` as [`create`] does, its label asking
+    /// for the private image.
+    fn create_private(table: &mut ProcessTable, badge: u64, creator: u64, on: CreateOn)
+    {
+        assert_eq!(table.reserve_badge(badge, creator, on), Ok(()));
+        let mut entry = entry_with_badge(badge);
+        entry.tree.attrs.private_image = true;
+        assert_eq!(table.insert(entry), Ok(()));
+    }
+
+    fn private(table: &ProcessTable, badge: u64) -> bool
+    {
+        table
+            .find_by_badge(badge)
+            .is_some_and(|e| e.tree.attrs.private_image)
+    }
+
+    // Defect caught: a session's leader asking for the private image while a
+    // child it creates attaches the shared one, or a create that asks for it
+    // off a session creator marking a tree, so its children too load private.
+    #[test]
+    fn a_private_image_asked_on_a_session_creator_marks_the_tree()
+    {
+        let mut table = ProcessTable::new();
+        assert_eq!(table.insert(entry_with_badge(HOLDER)), Ok(()));
+        create_private(&mut table, LEADER, HOLDER, CreateOn::SessionCreator);
+        assert!(private(&table, LEADER) && table.creates_private(LEADER));
+        // Every create below the leader is marked, whatever its label asked.
+        create(&mut table, 0x30, LEADER, CreateOn::Other);
+        create(&mut table, 0x31, 0x30, CreateOn::Other);
+        assert!(private(&table, 0x30) && private(&table, 0x31));
+        assert!(table.creates_private(0x31));
+        // The holder is not marked, so its other creates share.
+        assert!(!table.creates_private(HOLDER));
+        create(&mut table, 0x40, HOLDER, CreateOn::SessionCreator);
+        create(&mut table, 0x41, 0x40, CreateOn::Other);
+        assert!(!private(&table, 0x40) && !private(&table, 0x41));
+        // Asked off a session creator, the create alone is private.
+        create_private(&mut table, 0x42, 0x40, CreateOn::Other);
+        assert!(!private(&table, 0x42) && !table.creates_private(0x42));
+        create(&mut table, 0x43, 0x42, CreateOn::Other);
+        assert!(!private(&table, 0x43));
+        assert!(!table.creates_private(0x99));
+    }
+
+    // Defect caught: a session whose profile denies the opt-out whose leader,
+    // or a process below it, still declares itself undebuggable or
+    // core-less; the mark applied before the commit or staged twice.
+    #[test]
+    fn a_committed_no_opt_out_mark_is_inherited_and_refuses_the_declarations()
+    {
+        let mut table = ProcessTable::new();
+        assert_eq!(table.insert(entry_with_badge(HOLDER)), Ok(()));
+        create(&mut table, LEADER, HOLDER, CreateOn::SessionCreator);
+        let round = |t: &mut ProcessTable, r| t.configure_tree(HOLDER, LEADER, r, || Ok(()));
+        assert_eq!(round(&mut table, TreeRound::NoOptOut), Ok(false));
+        assert_eq!(
+            round(&mut table, TreeRound::NoOptOut),
+            Err(procmgr_errors::INVALID_ARGUMENT)
+        );
+        assert_eq!(table.opt_out(LEADER), Ok(()), "staged, not committed");
+        // No job root staged, so the commit mints nothing.
+        assert_eq!(
+            table.configure_tree(HOLDER, LEADER, TreeRound::Commit, || panic!("no mint")),
+            Ok(false)
+        );
+        assert_eq!(table.opt_out(LEADER), Err(procmgr_errors::UNAUTHORIZED));
+        create(&mut table, 0x30, LEADER, CreateOn::Other);
+        create(&mut table, 0x31, 0x30, CreateOn::Other);
+        assert_eq!(table.opt_out(0x31), Err(procmgr_errors::UNAUTHORIZED));
+        // Outside the marked tree the declarations stand.
+        assert_eq!(table.opt_out(HOLDER), Ok(()));
+        create(&mut table, 0x40, HOLDER, CreateOn::SessionCreator);
+        assert_eq!(table.opt_out(0x40), Ok(()));
+        assert_eq!(table.opt_out(0x99), Err(procmgr_errors::INVALID_BADGE));
+    }
+
+    // Defect caught: a create whose creator ends before its insert taking its
+    // parent's attributes, outside the marked tree, in place of its creator's.
+    #[test]
+    fn a_child_takes_the_attributes_its_creator_had_at_the_reservation()
+    {
+        let mut table = ProcessTable::new();
+        assert_eq!(table.insert(entry_with_badge(HOLDER)), Ok(()));
+        create_private(&mut table, LEADER, HOLDER, CreateOn::SessionCreator);
+        assert_eq!(table.reserve_badge(0x30, LEADER, CreateOn::Other), Ok(()));
+        let ended = table.take_ended(LEADER, |_| {}).expect("live entry");
+        let _ = table.settle_jobs(&ended);
+        assert_eq!(table.insert(entry_with_badge(0x30)), Ok(()));
+        assert!(private(&table, 0x30));
     }
 
     fn observer(queue: u64) -> Observer

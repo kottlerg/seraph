@@ -30,6 +30,10 @@
 //! the reply codes below answer the refusals the handlers make on a request's
 //! content. The interface labels avoid the stop labels' values.
 //!
+//! An interface is of one kind, which the rights of the badge it registered
+//! on name ([`interface_id`]): image policy binds profiles to that kind's id,
+//! and an interface opens a session of a profile bound to it alone.
+//!
 //! An interface names itself by a nonce, a random nonzero value it draws and
 //! registers ([`REGISTER_INTERFACE`]); the nonce confers nothing beyond the
 //! badge the call carries. A session is named, to its interface and to a
@@ -46,10 +50,11 @@ use core::prelude::rust_2024::*;
 use crate::badge::{Kind, Rights};
 use crate::gate::{BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 use crate::stop_labels;
+use crate::svcmgr_labels::{NAME_MAX, NAME_WORDS, pack_name, unpack_name};
 
 /// Right of a client badge on sessiond's endpoint, right 0 of kind 0
 /// (docs/capability-model.md § Kind and rights pattern): the authority to
-/// open operator sessions. svcmgr mints it on the recipe's
+/// register an interface and open sessions. svcmgr mints it on the recipe's
 /// `sessiond.operator` entry and publishes the SEND under
 /// [`crate::published_names::SESSIOND_OPERATOR`].
 pub const OPERATOR_AUTHORITY: Rights = Rights::bit::<0>();
@@ -61,11 +66,19 @@ pub const SHUTDOWN_AUTHORITY: Rights = Rights::bit::<1>();
 
 /// Right of a client badge on sessiond's service endpoint, right 2 of kind 0:
 /// an interface registered on a badge carrying it, beside
-/// [`OPERATOR_AUTHORITY`], is a local console, whose sessions take the
-/// session slots sessiond keeps in reserve (services/sessiond/README.md
-/// § Tables). svcmgr mints it on the recipe's `sessiond.console` entry, which
-/// the terminal's recipe seeds.
+/// [`OPERATOR_AUTHORITY`], is a local console ([`CONSOLE_INTERFACE`]),
+/// whose sessions take the session slots sessiond keeps in reserve
+/// (services/sessiond/README.md § Tables). svcmgr mints it on the recipe's
+/// `sessiond.console` entry, which the terminal's recipe seeds.
 pub const CONSOLE_AUTHORITY: Rights = Rights::bit::<2>();
+
+/// Right of a client badge on sessiond's service endpoint, right 3 of kind 0:
+/// an interface registered on a badge carrying it, beside
+/// [`OPERATOR_AUTHORITY`], is a remote one ([`REMOTE_INTERFACE`]), which
+/// takes no reserved slot. svcmgr mints it on the recipe's
+/// `sessiond.operator` entry, the SEND it publishes for an interface that is
+/// not the console.
+pub const REMOTE_AUTHORITY: Rights = Rights::bit::<3>();
 
 /// Every right a client badge on sessiond's service endpoint may carry. The
 /// service endpoint defines no other kind; the stop endpoint defines the
@@ -73,7 +86,37 @@ pub const CONSOLE_AUTHORITY: Rights = Rights::bit::<2>();
 /// (`crate::stop_labels`).
 pub const CLIENT_RIGHTS: Rights = OPERATOR_AUTHORITY
     .union(SHUTDOWN_AUTHORITY)
-    .union(CONSOLE_AUTHORITY);
+    .union(CONSOLE_AUTHORITY)
+    .union(REMOTE_AUTHORITY);
+
+/// The id under which image policy binds profiles to a local console's
+/// interface (`interface.console`): an interface registered on a badge
+/// carrying [`CONSOLE_AUTHORITY`].
+pub const CONSOLE_INTERFACE: &str = "console";
+
+/// The id under which image policy binds profiles to a remote interface
+/// (`interface.remote`): an interface registered on a badge carrying
+/// [`REMOTE_AUTHORITY`].
+pub const REMOTE_INTERFACE: &str = "remote";
+
+/// The id of the interface a badge carrying `rights` registers: the id of
+/// its one interface right, or `None` when it carries neither
+/// [`CONSOLE_AUTHORITY`] nor [`REMOTE_AUTHORITY`] or carries both, so no
+/// interface is of two kinds and every open of a profile is judged against
+/// one `interface.<id>` line. An interface with no id opens no session.
+#[must_use]
+pub fn interface_id(rights: Rights) -> Option<&'static str>
+{
+    match (
+        rights.contains(CONSOLE_AUTHORITY),
+        rights.contains(REMOTE_AUTHORITY),
+    )
+    {
+        (true, false) => Some(CONSOLE_INTERFACE),
+        (false, true) => Some(REMOTE_INTERFACE),
+        _ => None,
+    }
+}
 
 /// Register an interface: `data[0]` its nonce, nonzero, `caps[0]` a RECV
 /// cap on the end queue the interface registered on itself with procmgr
@@ -85,13 +128,21 @@ pub const CLIENT_RIGHTS: Rights = OPERATOR_AUTHORITY
 /// console. The cap of a refused request is deleted.
 pub const REGISTER_INTERFACE: u64 = 1;
 
-/// Open a session for the interface whose nonce is `data[0]`: `caps[0]` a
-/// POST cap on an event queue of the interface's, which becomes the
-/// leader's death relay. sessiond makes the session's budget node and
-/// creates the leader, suspended, contained and charged to that node.
-/// Replies [`SUCCESS`] with `data[0]` the session's key; [`UNKNOWN_INTERFACE`]
-/// when no interface holds the nonce (sessiond restarted since it
-/// registered); [`MEMORY_CRITICAL`] while memmgr's pressure level reads
+/// Open a session of a profile for the interface whose nonce is `data[0]`:
+/// `data[1]` the length of the profile's name, 1 to `NAME_MAX` bytes, and
+/// `data[2..]` the name, packed as `svcmgr_labels::pack_name` packs it in
+/// exactly the words it fills, its padding zero ([`pack_open`]); `caps[0]` a
+/// POST cap on an event queue of the interface's, which becomes the leader's
+/// death relay. sessiond makes the session's budget nodes as the profile
+/// sets them and creates the leader the profile names, suspended, contained
+/// and charged to the session's jobs node. Replies [`SUCCESS`] with
+/// `data[0]` the session's key; [`UNKNOWN_INTERFACE`] when no interface
+/// holds the nonce (sessiond restarted since it registered);
+/// [`INVALID_ARGUMENT`] for a name block out of that form;
+/// [`PROFILE_REFUSED`] when sessiond holds no profile of that name that
+/// image policy binds to the interface's id ([`interface_id`]) and that
+/// starts on an open; [`NOT_READY`] while a profile it `requires` has no
+/// session started; [`MEMORY_CRITICAL`] while memmgr's pressure level reads
 /// `CRITICAL`; [`TABLE_FULL`] when the interface holds its quota of
 /// sessions or no slot is free to it (the table cannot grow, or the free slots
 /// are the console's reserve); [`SHUTTING_DOWN`] from [`END_SESSIONS`] until
@@ -126,10 +177,15 @@ pub const SESSION_STDIO: u64 = 3;
 pub const START_SESSION: u64 = 4;
 
 /// End every session, before the machine goes down: from its receipt on,
-/// every [`OPEN_SESSION`] is refused [`SHUTTING_DOWN`], and sessiond destroys
-/// each session's leader, with every process below it, and posts its relay.
-/// No data word and no cap. Replies [`SUCCESS`] with `data[0]` the sessions
-/// ended, once every leader is destroyed. pwrmgr calls it before logd's flush
+/// every [`OPEN_SESSION`] is refused [`SHUTTING_DOWN`] and no session is
+/// restarted. sessiond posts [`TERMINATE_CODE`] to each session's leader
+/// through `procmgr_labels::INTERRUPT`, whose default destroys a leader that
+/// takes no upcall, waits for the leaders' ends at most the longest shutdown
+/// grace of the sessions' profiles (`sessiond_config::policy::shutdown_grace_ms`,
+/// at most [`SHUTDOWN_GRACE_CEILING_MS`]), then destroys each leader still
+/// running, with every process below it, and posts each relay. No data word
+/// and no cap. Replies [`SUCCESS`] with `data[0]` the sessions ended, once
+/// every leader is destroyed. pwrmgr calls it before logd's flush
 /// with a deadline of [`SHUTDOWN_GRACE_CEILING_MS`]
 /// (docs/session-supervision.md § Session end).
 pub const END_SESSIONS: u64 = 7;
@@ -146,6 +202,62 @@ pub const RESUME_SESSIONS: u64 = 8;
 /// sessiond has replied, and on [`RESUME_SESSIONS`].
 pub const SHUTDOWN_GRACE_CEILING_MS: u64 = 2_000;
 
+/// The code [`END_SESSIONS`] posts to every leader through
+/// `procmgr_labels::INTERRUPT`: the session is ending, and its leader has its
+/// profile's shutdown grace to end its jobs and exit. The ASCII of `term`,
+/// below 2^32 as an interrupt code is.
+pub const TERMINATE_CODE: u64 = 0x7465_726d;
+
+/// The data words an [`OPEN_SESSION`] carries at most: the nonce, the name's
+/// length and a `NAME_MAX`-byte name.
+pub const OPEN_WORDS_MAX: usize = 2 + NAME_WORDS;
+
+/// The data words of an [`OPEN_SESSION`] by the interface `nonce` of the
+/// profile `profile`, and how many of them the request carries; `None` for
+/// an empty name or one longer than `NAME_MAX`.
+#[must_use]
+pub fn pack_open(nonce: u64, profile: &[u8]) -> Option<([u64; OPEN_WORDS_MAX], usize)>
+{
+    if profile.is_empty()
+    {
+        return None;
+    }
+    let mut name = [0; NAME_WORDS];
+    let used = pack_name(profile, &mut name)?;
+    let mut words = [0; OPEN_WORDS_MAX];
+    let (head, tail) = words.split_at_mut(2);
+    head.copy_from_slice(&[nonce, profile.len() as u64]);
+    for (word, packed) in tail.iter_mut().zip(name)
+    {
+        *word = packed;
+    }
+    Some((words, used.saturating_add(2)))
+}
+
+/// The nonce and the profile's name an [`OPEN_SESSION`]'s data words
+/// `words` carry, the name zero-padded to `NAME_MAX` with its length;
+/// `None` unless the words are exactly the ones [`pack_open`] makes for a
+/// name of 1 to `NAME_MAX` bytes: a length out of bounds, a word missing or
+/// one too many, or a padding byte that is not zero.
+#[must_use]
+pub fn unpack_open(words: &[u64]) -> Option<(u64, [u8; NAME_MAX], usize)>
+{
+    let (&nonce, rest) = words.split_first()?;
+    let (&len, name) = rest.split_first()?;
+    let len = usize::try_from(len).ok()?;
+    if name.len() != len.div_ceil(8)
+    {
+        return None;
+    }
+    let bytes = unpack_name(name, len)?;
+    let tail_bits = (len % 8).saturating_mul(8);
+    if tail_bits != 0 && name.last().is_some_and(|&last| last >> tail_bits != 0)
+    {
+        return None;
+    }
+    Some((nonce, bytes, len))
+}
+
 /// The nonce of the held interface, in a services-layer image only: there
 /// sessiond's recipe gives it the argument [`HOLD_ARG`], and a
 /// [`REGISTER_INTERFACE`] under this nonce holds the service thread that took
@@ -154,7 +266,7 @@ pub const SHUTDOWN_GRACE_CEILING_MS: u64 = 2_000;
 /// endpoint is held. Without the argument the nonce is an ordinary one.
 pub const HOLD_NONCE: u64 = 0x686f_6c64_6e6f_6e63;
 
-/// sessiond's `argv[2]` in a services-layer image, which makes it hold a
+/// sessiond's `argv[1]` in a services-layer image, which makes it hold a
 /// registration under [`HOLD_NONCE`].
 pub const HOLD_ARG: &str = "hold";
 
@@ -197,6 +309,12 @@ pub const INVALID_ARGUMENT: u64 = 5;
 pub const CREATE_FAILED: u64 = 6;
 /// The key names no session of the interface that has not started.
 pub const NO_SESSION: u64 = 7;
+/// [`OPEN_SESSION`]: no profile of the name is bound to the interface and
+/// starts on an open (logged).
+pub const PROFILE_REFUSED: u64 = 9;
+/// [`OPEN_SESSION`]: a profile the opened one `requires` has no session
+/// started yet; the interface asks again after its retry wait.
+pub const NOT_READY: u64 = 10;
 /// [`OPEN_SESSION`]: the shutdown step has begun ([`END_SESSIONS`]); no
 /// session opens until a [`RESUME_SESSIONS`], which pwrmgr sends when the
 /// power-off or reset did not take effect, so an interface asks again after
@@ -255,6 +373,11 @@ const fn client(op: ServiceOp, opcode: u64, right: Rights, words: u8, caps: Coun
     }
 }
 
+const _: () = core::assert!(
+    OPEN_WORDS_MAX == 10,
+    "OPEN_SESSION's row admits 3 to OPEN_WORDS_MAX words"
+);
+
 /// The service endpoint's gate rows. [`SESSION_STDIO`] admits fewer than its
 /// three caps, since the kernel delivers a request whose transfer failed after
 /// the sender was committed with none (docs/ipc-design.md § Receive-Failure
@@ -268,13 +391,15 @@ const SERVICE_ROWS: [Row<ServiceOp>; 6] = [
         1,
         Count::exactly(1),
     ),
-    client(
-        ServiceOp::Open,
-        OPEN_SESSION,
-        OPERATOR_AUTHORITY,
-        1,
-        Count::exactly(1),
-    ),
+    Row {
+        op: ServiceOp::Open,
+        opcode: OPEN_SESSION,
+        mask: WHOLE_LABEL,
+        kind: Kind::CLIENT,
+        rights: Need::Every(OPERATOR_AUTHORITY),
+        words: Count::between(3, 10),
+        caps: Count::exactly(1),
+    },
     client(
         ServiceOp::Stdio,
         SESSION_STDIO,
@@ -382,6 +507,7 @@ mod tests
     use super::*;
     use crate::badge::Badge;
     use crate::gate::Refusal;
+    use crate::svcmgr_labels::NAME_MAX;
 
     /// A client badge carrying `rights`.
     fn client(rights: Rights) -> u64
@@ -398,7 +524,7 @@ mod tests
         let stopper = stop_labels::STOP_BADGE;
         let shapes = [
             (REGISTER_INTERFACE, OPERATOR_AUTHORITY, 1, 1),
-            (OPEN_SESSION, OPERATOR_AUTHORITY, 1, 1),
+            (OPEN_SESSION, OPERATOR_AUTHORITY, 3, 1),
             (SESSION_STDIO, OPERATOR_AUTHORITY, 4, 3),
             (START_SESSION, OPERATOR_AUTHORITY, 2, 0),
             (END_SESSIONS, SHUTDOWN_AUTHORITY, 0, 0),
@@ -434,6 +560,63 @@ mod tests
             SERVICE_TABLE.admit(REGISTER_INTERFACE, client(CONSOLE_AUTHORITY), 1, 1),
             Err(Refusal::MissingRight)
         );
+    }
+
+    // Defect caught: an interface of two kinds, or of none, given an id, so
+    // image policy's binding of one kind opens the profiles of another.
+    #[test]
+    fn an_interface_has_the_id_of_its_one_interface_right()
+    {
+        let with = |rights: Rights| interface_id(OPERATOR_AUTHORITY.union(rights));
+        assert_eq!(with(CONSOLE_AUTHORITY), Some(CONSOLE_INTERFACE));
+        assert_eq!(with(REMOTE_AUTHORITY), Some(REMOTE_INTERFACE));
+        assert_eq!(with(CONSOLE_AUTHORITY.union(REMOTE_AUTHORITY)), None);
+        assert_eq!(with(Rights::from_raw(0).unwrap()), None);
+        assert_eq!(interface_id(SHUTDOWN_AUTHORITY), None);
+    }
+
+    // Defect caught: an open whose name block is read past its words, at
+    // another length, or with stray bytes, so a profile is opened under a
+    // name the interface did not send; or a row admitting an open with no
+    // name or a name past NAME_MAX.
+    #[test]
+    fn an_open_carries_exactly_the_profile_name_it_packs()
+    {
+        let (words, count) = pack_open(7, b"console").unwrap();
+        assert_eq!(count, 3);
+        let (nonce, name, len) = unpack_open(&words[..count]).unwrap();
+        assert_eq!((nonce, &name[..len]), (7, &b"console"[..]));
+        assert_eq!(unpack_open(&words[..=count]), None, "a word too many");
+        assert_eq!(unpack_open(&words[..count - 1]), None, "a word missing");
+        let mut dirty = words;
+        dirty[2] |= 0xff << 56;
+        assert_eq!(unpack_open(&dirty[..count]), None, "a padding byte set");
+        let mut empty = words;
+        empty[1] = 0;
+        assert_eq!(unpack_open(&empty[..2]), None, "an empty name");
+        let long = [b'a'; NAME_MAX];
+        let (words, count) = pack_open(1, &long).unwrap();
+        assert_eq!(count, OPEN_WORDS_MAX);
+        assert_eq!(unpack_open(&words).map(|(_, _, len)| len), Some(NAME_MAX));
+        assert_eq!(pack_open(1, &[b'a'; NAME_MAX + 1]), None);
+        assert_eq!(pack_open(1, b""), None);
+        let operator = client(OPERATOR_AUTHORITY);
+        for words in 3..=OPEN_WORDS_MAX
+        {
+            assert_eq!(
+                SERVICE_TABLE
+                    .admit(OPEN_SESSION, operator, words, 1)
+                    .map(|_| ()),
+                Ok(())
+            );
+        }
+        for words in [2, OPEN_WORDS_MAX + 1]
+        {
+            assert_eq!(
+                SERVICE_TABLE.admit(OPEN_SESSION, operator, words, 1),
+                Err(Refusal::WordCount)
+            );
+        }
     }
 
     // Defect caught: one endpoint serving the other's labels, so a holder of
@@ -507,5 +690,31 @@ mod tests
                 );
             }
         }
+    }
+}
+
+#[cfg(kani)]
+mod proofs
+{
+    //! [`unpack_open`] on every request of up to one word past
+    //! [`OPEN_WORDS_MAX`], through `property::open_holds`.
+
+    use super::OPEN_WORDS_MAX;
+    use crate::property;
+
+    /// An open's words of any count up to one past [`OPEN_WORDS_MAX`], any
+    /// length word and any name bytes, are read as the label states or
+    /// refused, and a read open packs back to its words. The longest loop is
+    /// the walk of the name's words or of a word's 8 bytes, so an unwind
+    /// bound of `OPEN_WORDS_MAX + 1` covers it.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn every_open_is_read_exactly()
+    {
+        const _: () = assert!(OPEN_WORDS_MAX + 1 == 11);
+        let words: [u64; OPEN_WORDS_MAX + 1] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= words.len());
+        property::open_holds(&words[..count]);
     }
 }

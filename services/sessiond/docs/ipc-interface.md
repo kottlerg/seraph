@@ -15,8 +15,9 @@ sessiond serves three endpoints, each with a gate table of its own:
 - **The service endpoint**, the one its recipe provides, served by sessiond's service threads.
   svcmgr publishes three SENDs on it, each of the client kind, and seeds each only to the recipes
   that name it: `sessiond.operator`, badged `OPERATOR_AUTHORITY` (right 0) with `SEND|GRANT` (the
-  recipe's `:grant` entry); `sessiond.console`, badged `OPERATOR_AUTHORITY` and
-  `CONSOLE_AUTHORITY` (right 2) with `SEND|GRANT`, the local console's, the terminal's seed; and
+  recipe's `:grant` entry) and `REMOTE_AUTHORITY` (right 3), an interface that is not the local
+  console; `sessiond.console`, badged `OPERATOR_AUTHORITY` and `CONSOLE_AUTHORITY` (right 2) with
+  `SEND|GRANT`, the local console's, the terminal's seed; and
   `sessiond.shutdown`, badged `SHUTDOWN_AUTHORITY` (right 1), pwrmgr's seed. sessiond's test
   recipe also provides the public `sessiond.deny`, a client-kind SEND carrying no right.
 - **The stop endpoint**, which svcmgr creates for sessiond's `stop_endpoint = yes` and holds the
@@ -59,7 +60,7 @@ codes of each label below answer the refusals sessiond makes on a request's cont
 | Endpoint | Label | Badge | Data words | Caps |
 |---|---|---|---|---|
 | Service | `REGISTER_INTERFACE` (1) | Client kind with `OPERATOR_AUTHORITY` (right 0) | 1 | 1 |
-| Service | `OPEN_SESSION` (2) | Client kind with `OPERATOR_AUTHORITY` | 1 | 1 |
+| Service | `OPEN_SESSION` (2) | Client kind with `OPERATOR_AUTHORITY` | 3 to `OPEN_WORDS_MAX` (10) | 1 |
 | Service | `SESSION_STDIO` (3) | Client kind with `OPERATOR_AUTHORITY` | 4 | 0 to 3 |
 | Service | `START_SESSION` (4) | Client kind with `OPERATOR_AUTHORITY` | 2 | 0 |
 | Service | `END_SESSIONS` (7) | Client kind with `SHUTDOWN_AUTHORITY` (right 1) | 0 | 0 |
@@ -97,9 +98,10 @@ move is deleted, whatever the reply.
 An interface registers once per sessiond instance, then opens each session in three steps, all on
 its operator SEND (`sessiond.operator`, or `sessiond.console` for the local console):
 
-1. `OPEN_SESSION` with its nonce and a POST cap on an event queue of its own, the leader's death
-   relay. sessiond makes the session's node, creates the leader, suspended, marks it a job root
-   with procmgr's `CONFIGURE_TREE`, keeping the job root, and replies the key.
+1. `OPEN_SESSION` with its nonce, the name of the image profile it opens, and a POST cap on an
+   event queue of its own, the leader's death relay. sessiond makes the session's budget nodes,
+   creates the leader the profile names, suspended, marks it a job root with procmgr's
+   `CONFIGURE_TREE`, keeping the job root, and replies the key.
 2. `SESSION_STDIO` once per stream (stdin, stdout, stderr), with the key, the direction, the ring
    capacity and the ring's three caps, which sessiond installs on the leader with procmgr's
    `CONFIGURE_PIPE` ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md)).
@@ -127,7 +129,10 @@ step 1 ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md)).
 sessiond adds the queue to its wait set, and ends every session of the interface when the queue
 receives an entry, the interface's end, whatever ended it. A badge that carries `CONSOLE_AUTHORITY`
 registers a local console, whose opens may take the slots kept for local-console logins
-(Label 2).
+(Label 2). The interface's id, under which image policy binds it profiles
+(`sessiond_labels::interface_id`), is `console` for a badge carrying `CONSOLE_AUTHORITY` and
+`remote` for one carrying `REMOTE_AUTHORITY`; a badge carrying both or neither registers an
+interface with no id, every open of which is refused `PROFILE_REFUSED`.
 
 In a services-layer image, whose recipe gives sessiond the argument `hold`
 (`sessiond_labels::HOLD_ARG`), a registration under `sessiond_labels::HOLD_NONCE` holds the
@@ -148,17 +153,21 @@ argument the nonce is an ordinary one.
 | Field | Value |
 |---|---|
 | `data[0]` | The interface's nonce |
+| `data[1]` | The profile's name's length, 1 to `NAME_MAX` (64) |
+| `data[2..]` | The name, packed eight bytes a word, little-endian, the last word zero-padded: exactly as many words as the length needs (`sessiond_labels::pack_open`) |
 | `caps[0]` | A POST cap on the interface's relay queue; moved to procmgr with the leader's create, or deleted |
 
 | Reply | When |
 |---|---|
 | `SUCCESS` (0) | The leader is created, suspended; `data[0]` is the session's key |
 | `UNKNOWN_INTERFACE` (2) | No interface holds the nonce |
-| `INVALID_ARGUMENT` (5) | A cap that is not an EventQueue with `POST` |
+| `INVALID_ARGUMENT` (5) | A cap that is not an EventQueue with `POST`, or a name block other than the one `pack_open` makes |
+| `PROFILE_REFUSED` (9) | sessiond holds no profile of the name that image policy binds to the interface's id and that starts on an open (`start = open`): a name no profile file carries, a profile sessiond refused at start, a boot profile, or one bound to no interface or to another; logged |
+| `NOT_READY` (10) | A profile the opened one `requires` has no started session yet; the interface asks again after its retry wait |
 | `MEMORY_CRITICAL` (3) | memmgr's pressure level reads `CRITICAL`; the interface waits for it to change and asks again |
 | `TABLE_FULL` (4) | The interface holds `SESSIONS_PER_INTERFACE` sessions, or no slot is free to it and the table did not grow: an interface without `CONSOLE_AUTHORITY` takes a slot only while the free slots after it cover the `CONSOLE_RESERVE` slots kept for local consoles that no console session holds, and the table grows on demand unless the heap cannot hold the larger table |
 | `SHUTTING_DOWN` (8) | `END_SESSIONS` was received and no `RESUME_SESSIONS` after it: sessiond opens no session until the power-off or reset is found not to have taken effect; also when the shutdown step or the interface's end ended the session while it was being opened |
-| `CREATE_FAILED` (6) | The node or the leader was not made, or procmgr refused to mark the leader a job root; `data[0]` is memmgr's or procmgr's error, or 0 for a step of sessiond's own (the lookup of the leader's binary, a derivation, a death binding) |
+| `CREATE_FAILED` (6) | A budget node or the leader was not made, or procmgr refused to mark the leader a job root; `data[0]` is memmgr's or procmgr's error, or 0 for a step of sessiond's own (the lookup of the leader's binary, a derivation, the leader's observation) |
 
 On every refusal no leader exists: the relay is deleted, or posted when a leader was made and
 destroyed again because its death could not be watched.
@@ -211,7 +220,8 @@ On a stop-kind badge, as [svcmgr IPC Interface](../../svcmgr/docs/ipc-interface.
 `REQUEST_REFUSED`, where svcmgr replies `UNAUTHORIZED`. `data[0]` is the key:
 
 - A session's key, of a started session: sessiond destroys the leader, procmgr destroys every
-  process below it and posts the relay, and sessiond releases the session's node. `SUCCESS`.
+  process below it and posts the relay, and sessiond releases the session's nodes. `SUCCESS`. The
+  stop is charged to a boot profile's restarts as any other end.
 - A job's key: sessiond sends procmgr's `DESTROY_JOB` with the key on each started session's job
   root until one destroys the job; procmgr's keys are unique among its live jobs, so no other root
   takes it. `SUCCESS`; `UNAVAILABLE` (3) when procmgr refuses otherwise than for a key no job of
@@ -229,8 +239,8 @@ started, in the key order of procmgr's `LIST_JOBS` on the session's job root:
 
 | Candidate | Key | Rank | Pages | Name |
 |---|---|---|---|---|
-| A session | Its key | `RANK_SESSION`, `rank_session(0)` (`2^32`) | Its node's subtree pages (memmgr's `NODE_QUERY_USAGE`) | `session <slot>` |
-| A job | Its key in procmgr's listing, nonzero and below 2^47 | `RANK_JOB`, `rank_job(0)` (0) | Its pages (procmgr's `LIST_JOBS`) | procmgr's name of the job's first process, or `job` when it has none |
+| A session | Its key | `rank_session(r)` (`2^32 + r`), `r` the rank image policy gives its profile, 0 (`RANK_SESSION`) for none | Its node's subtree pages (memmgr's `NODE_QUERY_USAGE`) | `session <slot>` |
+| A job | Its key in procmgr's listing, nonzero and below 2^47 | `rank_job(r)` (`r`), of its session's profile, 0 (`RANK_JOB`) for none | Its pages (procmgr's `LIST_JOBS`) | procmgr's name of the job's first process, or `job` when it has none |
 
 The cursor is the ordinal of the next entry of the walk, which sessiond makes again for each page;
 a reply's next cursor is greater than the one asked. The first page (cursor 0) starts a `LIST_JOBS`
@@ -246,9 +256,15 @@ is `UNAVAILABLE` (3) when memmgr or procmgr does not answer.
 
 No data word and no cap, on the service endpoint, from the holder of `sessiond.shutdown` (pwrmgr),
 before logd's flush on a power-off or reset. sessiond stops opening sessions, so every later
-`OPEN_SESSION` is refused `SHUTTING_DOWN`, then ends every session it holds, opened or started:
+`OPEN_SESSION` is refused `SHUTTING_DOWN` and no session is restarted, then ends every session it
+holds. A session not started is ended at once. To each started session's leader it posts
+`TERMINATE_CODE` through procmgr's `INTERRUPT`, which destroys a leader that takes no upcall, and
+waits for the sessions to end up to the longest shutdown grace of their profiles
+(`sessiond_config::policy::shutdown_grace_ms`: `hangup_grace`, clamped to image policy's
+`shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS`); then it ends every session left. To end a
+session
 it destroys the leader, procmgr destroys every process below it and posts the relay, and sessiond
-releases the session's node. A session another thread is opening is ended by that thread when it
+releases the session's nodes. A session another thread is opening is ended by that thread when it
 finds the session gone. pwrmgr waits for the reply at most `SHUTDOWN_GRACE_CEILING_MS` and goes on
 with the shutdown whatever the answer
 ([services/pwrmgr/README.md](../../pwrmgr/README.md)).

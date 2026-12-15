@@ -1,8 +1,8 @@
 # sessiond
 
-The supervisor of operator sessions: it creates each session's leader for the interface that opens
-it, holds the leader's handle, ends the session when the leader or the interface ends, and offers
-oomd the stop of a session's programs before any service.
+The supervisor of operator sessions: it starts each session as the image profile it is of names, at
+boot or for the interface that opens it, holds the leader's handle, ends the session when the leader
+or the interface ends, and offers oomd the stop of a session's programs before any service.
 
 ---
 
@@ -19,42 +19,67 @@ svcmgr starts sessiond from `rootfs/system/config/svcmgr/services/sessiond.svc`:
 
 | Key | Value | Why |
 |---|---|---|
-| `argv` | `sessiond /programs/shell` | `argv[1]` names every leader's binary; no interface chooses it |
+| `argv` | `sessiond` | Each session's leader is the one its image profile names; no recipe and no interface chooses it |
 | `restart` | `on_failure` | A restart ends every session; each interface opens a new one |
 | `critical` | `no` | Without sessiond the system runs with no operator session |
-| `namespace` | `universal` | sessiond resolves the leader's binary and hands each leader a copy of its root |
+| `namespace` | `universal` | sessiond reads its configuration and resolves each leader's binary through it, and hands each leader a copy of its root |
 | `seed` | `vfsd.sessions logd.sessions` | The session-minter capabilities of vfsd and logd, seed-only names svcmgr publishes, `vfsd.sessions` with `GRANT` and `logd.sessions` without; vfsd serves its session-minter labels on the first, which sessiond holds unused until #2138, and logd serves no label on the second (design intent; not yet implemented) |
-| `provides` | `sessiond.operator:client+operator:grant` | The operator authority, a `SEND\|GRANT` seeded only to the interfaces whose recipes name it |
-| | `sessiond.console:client+operator+console:grant` | The operator authority of the local console, the terminal's seed: its opens may take the slots reserved for local-console logins |
+| `provides` | `sessiond.operator:client+operator+remote:grant` | The operator authority of an interface that is not the local console, a `SEND\|GRANT` seeded only to the interfaces whose recipes name it: it opens the profiles image policy binds to `remote` |
+| | `sessiond.console:client+operator+console:grant` | The operator authority of the local console, the terminal's seed: it opens the profiles image policy binds to `console`, and its opens may take the slots reserved for local-console logins |
 | | `sessiond.shutdown:client+shutdown` | The shutdown step, `END_SESSIONS`, and `RESUME_SESSIONS` after an act that did not take effect, seeded only to pwrmgr |
 | `stop_source` | `program` | svcmgr lists sessiond to oomd as the source of the program class, and creates it contained |
 | `stop_endpoint` | `yes` | svcmgr creates sessiond a stop endpoint apart from its service endpoint, and hands a stop-authority holder its SEND on that one |
 | `reserve` | `yes` | sessiond lists and stops while the pool outside the system reserve is spent |
 | `session_creator` | `yes` | svcmgr delivers sessiond a session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, in the slot after its seeds; sessiond creates every leader on it, and logs `no session creator` and exits without it |
 
-sessiond has no default leader: it logs `no leader in argv` and exits when `argv[1]` is absent. The
-test recipe `rootfs/system/config/svcmgr/tests/sessiond.svc`, which `mkdisk --svctest` and `mkdisk
---ubench` stage over this one, names the fixture `/system/tests/fixtures/programs/leader` and gives
-`argv[2]` `hold`, the test hooks: sessiond holds a `REGISTER_INTERFACE` under
-`sessiond_labels::HOLD_NONCE` until the end queue it carries is posted, so svctest can show the stop
-endpoint answering while a request is held; every leader's named rounds carry a Notification and an
-`EventQueue` of sessiond's, under `HOLD_NOTIFICATION_NAME` and `HOLD_QUEUE_NAME`; and the leaders
-of an interface registered under `SILENT_NONCE` are given their creator endpoint for rounds of their
-own, which they never ask for, so svctest can show the deadline ending them. The fixture prints the
-prompt `$ `, answers `echo`, `caps` (what it found under each name) and `exit`, starts a command
-with a `/` as a job whose stdout and stderr it copies and to which later lines go until it ends,
-and prints `leader: command not found: <cmd>` to stderr for any other.
+At start sessiond reads, through procmgr's verified read in the configuration role, the image
+profiles under `/system/config/profiles/`, image policy, `/system/config/sessiond/policy.conf`, and
+the image grants under `/system/config/grants/`, whose formats
+[docs/configuration.md](docs/configuration.md) gives. A file procmgr or its decoder refuses is
+logged naming its path and changes nothing; so is a profile image policy refuses, one the set of
+profiles refuses (a `requires` naming no boot profile, or a cycle), and a profile whose leader is an
+app's hidden entry, which no image set yet holds for sessiond to start it from (#2141). Image policy
+that cannot be read is logged and taken as empty: no interface opens a profile, every rank is 0, and
+the shutdown grace is clamped to `SHUTDOWN_GRACE_CEILING_MS` alone. A thread of sessiond's own then
+starts each profile with `start = boot` in start order, each after the profiles it `requires`, with
+no interface, no relay and no standard streams; a session of such a profile with a `restart_limit`
+is started again `restart_backoff` after each end, a stop included, until the limit is spent, and
+once memory is no longer critical. A start, at boot or a restart, that finds a profile it `requires`
+with no started session waits, spending no restart, until that profile's session has started. An
+interface opens a profile by name: `OPEN_SESSION` is refused `PROFILE_REFUSED` when image policy
+binds no open profile of that name to the interface's id
+(`console` for the `sessiond.console` seed, `remote` for `sessiond.operator`), and `NOT_READY` while
+a profile it `requires` has no started session.
 
-For each session sessiond makes a budget node under its own with memmgr's `CREATE_SUB_NODE`,
-outside the system reserve, and creates the leader on its session creator from the file `argv[1]`
-names:
-suspended, contained, charged to that node, at priority 5 with a band ceiling of 5, with the
-interface's queue as its death relay, and marks it a job root with procmgr's `CONFIGURE_TREE` on the
-same session creator, keeping the job root the commit returns in the session; a leader the mark
-refuses is destroyed and the open refused. The interface then hands over the leader's three pipes,
-which sessiond installs with procmgr's `CONFIGURE_PIPE`, and asks sessiond to start the session:
-sessiond hands the leader a copy of its own namespace root with no working directory, and starts
-it. The wire exchange is [docs/ipc-interface.md](docs/ipc-interface.md)'s.
+The test recipe `rootfs/system/config/svcmgr/tests/sessiond.svc`, which `mkdisk --svctest` and
+`mkdisk --ubench` stage over this one with the services layer's profiles and image policy from
+`rootfs/system/config/sessiond/tests/` (xtask/src/svctest_stage.rs), gives `argv[1]` `hold`, the
+test hooks: sessiond holds a `REGISTER_INTERFACE` under `sessiond_labels::HOLD_NONCE` until the end
+queue it carries is posted, so svctest can show the stop endpoint answering while a request is held;
+every leader's named rounds carry a Notification and an `EventQueue` of sessiond's, under
+`HOLD_NOTIFICATION_NAME` and `HOLD_QUEUE_NAME`; and the leaders of an interface registered under
+`SILENT_NONCE` are given their creator endpoint for rounds of their own, which they never ask for,
+so svctest can show the deadline ending them. Every profile of the services layer is led by the
+fixture `/system/tests/fixtures/programs/leader`
+([services/fixtures/leader/README.md](../fixtures/leader/README.md)).
+
+For each session sessiond makes three budget nodes with memmgr's `CREATE_SUB_NODE`, outside the
+system reserve: the session's node under its own, capped at the profile's `memory_max`, and under it
+the services node, capped at `services_share`, and the jobs node, capped at the rest
+(`sessiond_config::launch::budget`). It creates the leader on its session creator from the program
+its profile's `leader` names:
+suspended, contained, charged to the jobs node, at priority 5 with a band ceiling of 5, with the
+interface's queue as its death relay when an interface opened it, and from a private image of its
+program when the profile sets `private_image` (`CREATE_PRIVATE_IMAGE`, which procmgr records on
+the leader's tree, so every process of the session is loaded from a private image). It marks the
+leader a job root with procmgr's `CONFIGURE_TREE` on the same session creator, with the no-opt-out
+mark when the profile sets `debug_opt_out = no`, so procmgr refuses `DECLARE_NO_DEBUG` and
+`DECLARE_NO_CORE` to every process of the session, and keeps the job root the commit returns in
+the session; a leader the mark refuses is destroyed and the open refused. The interface then hands
+over the leader's three pipes, which sessiond installs with procmgr's `CONFIGURE_PIPE`, and asks
+sessiond to start the session: sessiond hands the leader a copy of its own namespace root with no
+working directory, and starts it. A session started at boot is started at once. The wire exchange
+is [docs/ipc-interface.md](docs/ipc-interface.md)'s.
 
 The leader takes its named capabilities in bootstrap rounds (`ipc::bootstrap`, named rounds) on a
 third endpoint, the bootstrap endpoint, which sessiond creates at start. For each session sessiond
@@ -71,22 +96,27 @@ wait by the earliest armed deadline and ends the sessions whose deadline passed.
 
 A session ends when its leader ends, when its interface ends, when a stop-authority holder stops it,
 or when pwrmgr ends every session before a power-off or reset (`END_SESSIONS`, through its
-`sessiond.shutdown` seed, within `SHUTDOWN_GRACE_CEILING_MS`): from then on sessiond opens no
-session, until pwrmgr finds the power-off or reset did not take effect (`RESUME_SESSIONS`), and it
-destroys every leader at once. sessiond observes the leader's end through one death queue, bound to
-the leader's main thread and, through procmgr's `BIND_DEATH_OBSERVER`, to its process, each with the
-session's key as the correlator. It observes the interface's end through the end queue the interface
-registered on itself with procmgr and handed sessiond the receive right of. At the end it destroys
-the leader, which procmgr does with every process below it and then posts the leader's end to the
-relay, and releases the session's node. sessiond's own death ends every session, since svcmgr
-creates it contained.
+`sessiond.shutdown` seed, within `SHUTDOWN_GRACE_CEILING_MS`): from then on sessiond opens and
+restarts no session, until pwrmgr finds the power-off or reset did not take effect
+(`RESUME_SESSIONS`). The shutdown step posts `TERMINATE_CODE` to each started leader through
+procmgr's `INTERRUPT`, which destroys a leader that takes no upcall, waits for the sessions to end
+up to the longest shutdown grace of their profiles (`hangup_grace`, clamped to image policy's
+`shutdown_grace_max` and to the ceiling), and then ends every session left. sessiond observes the
+leader's end through procmgr's `OBSERVE`, which posts it to a death queue with the session's key as
+the correlator; a stop or a continue of the leader ends nothing. It observes the interface's end
+through the end queue the interface registered on itself with procmgr and handed sessiond the
+receive right of. At the end it destroys the leader, which procmgr does with every process below it
+and then posts the leader's end to the relay, and releases the session's nodes. sessiond's own death
+ends every session, since svcmgr creates it contained.
 
 sessiond is the stop source of the program class
 ([docs/session-supervision.md](../../docs/session-supervision.md) § Stop Sources). Through the
 stop-kind SEND svcmgr hands a stop-authority holder, on sessiond's stop endpoint, it lists each
-started session, ranked `rank_session(0)` (`2^32`), with its node's subtree pages, and each job a
-session's leader started, ranked `rank_job(0)` (0), under the key and with the pages procmgr's
-`LIST_JOBS` reports on the session's job root. It stops a session by destroying its leader, and a
+started session, ranked `rank_session(r)` (`2^32 + r`), with its node's subtree pages, and each job
+a session's leader started, ranked `rank_job(r)` (`r`), under the key and with the pages procmgr's
+`LIST_JOBS` reports on the session's job root, `r` being the rank image policy gives the session's
+profile (0 when it gives none). It stops a session by destroying its leader, an end charged to a
+boot profile's restarts as any other is, and a
 job with `DESTROY_JOB` on the job root of the session whose listing gave its key. It opens no
 session while memmgr's pressure level reads `CRITICAL`: a session opened then would be a fresh
 candidate oomd stops before any service, so an interface that reopened its stopped session would
@@ -94,7 +124,9 @@ undo the stop.
 
 Three service threads wait on one wait set over the service endpoint, the bootstrap endpoint, the
 death queues and each interface's end queue, and each sends its reply before it waits again. The
-main thread is the stop thread, the stop endpoint's one receiver. The session table grows on demand,
+main thread is the stop thread, the stop endpoint's one receiver. A boot thread starts the boot
+profiles and then their restarts as each falls due, and each start that waits for a profile it
+requires once that profile's session has started. The session table grows on demand,
 by storage made outside its lock, with at most `SESSIONS_PER_INTERFACE` sessions an interface and
 `CONSOLE_RESERVE` slots kept for the local console; the interface table holds `INTERFACE_MAX`
 (docs/limits.md). No thread holds the tables' lock across a call, and the stop thread takes no
@@ -125,6 +157,8 @@ sessiond/
 │       ├── profile.rs     # The profile decoder: Profile, its line step and its end check
 │       ├── policy.rs      # The image policy decoder, check_profile, the shutdown grace clamp
 │       ├── grants.rs      # The image grants decoder: Grants, its line step, an entry's grant
+│       ├── set.rs         # The rules over the set of profiles, the boot profiles' start order
+│       ├── launch.rs      # A session's budget nodes and its leader's create options
 │       └── property.rs    # The decoders' property (test, kani and fuzzing builds only)
 ├── docs/
 │   ├── configuration.md   # The formats of image profiles, image policy and image grants
@@ -141,8 +175,9 @@ sessiond/
 ├── src/
 │   ├── main.rs            # Startup, the threads and their locks, the dispatch of each endpoint
 │   ├── calls.rs           # The calls to procmgr and memmgr, on the calling thread's IPC buffer
+│   ├── profiles.rs        # The read of the profiles, image policy and grants at start
 │   ├── rounds.rs          # The leaders' named rounds and their deadline
-│   ├── service.rs         # The interface and session paths, the shutdown step, the deaths
+│   ├── service.rs         # The sessions' open, boot and restart paths, the shutdown step, deaths
 │   └── stop.rs            # The list and stop paths of the stop thread
 └── table/                 # Slot tables, candidate keys, the paging of the list (host-tested)
     ├── Cargo.toml
@@ -181,14 +216,23 @@ the leaders' rounds: the windows a session's rounds take, the end that takes its
 deadlines armed, found and expired.
 `config/`'s host tests cover each key of a profile and of image policy, its default and its
 refusals, the rules that span keys, the boot profile an interface lists, the clamp of the shutdown
-grace, and each refusal of image grants and the grant of an entry; the crate is `no_std` with no
-allocation, its property is fuzzed by the `sessiond-config` target and proved by the Kani
+grace, each refusal of image grants and the grant of an entry, the rules over the set of profiles
+and the start order, the budget split and the leader's create options; the crate is `no_std` with
+no allocation, its property is fuzzed by the `sessiond-config` target and proved by the Kani
 harnesses of each module's `proofs`
-([docs/testing.md](../../docs/testing.md#fuzzing) § Fuzzing, § Bounded verification). No image
-links it yet: sessiond's reading of the files is design intent (#2135).
+([docs/testing.md](../../docs/testing.md#fuzzing) § Fuzzing, § Bounded verification). xtask's host
+tests decode every profile and image policy the repository ships as sessiond does.
+svctest's `sessiond_profiles` phase reads from sessiond's log that it refused the services layer's
+two profiles validation refuses and started `required` at boot before `dependent`, which requires
+it.
 svctest's `sessiond_operator` phase drives sessiond as an interface, through its
-`sessiond.operator` seed, and as a stop-authority holder: each endpoint's gate refusals, an open
-under an unregistered nonce, the stop endpoint answering while a registration is held, 20
+`sessiond.operator` seed, and as a stop-authority holder: the opens image policy refuses, a boot
+server's session stopped, restarted after its backoff and, its one restart spent, stopped for good,
+`dependent`'s restart waiting for the session of `required`, stopped before it, to start again, the
+opt-out refused to a job of a `debug_opt_out = no` session, a text write that succeeds on the
+leader and a job of a `private_image` session and is refused on an operator session's, which also
+shows the private profile's rank in the stop list, each endpoint's gate refusals, an open under an
+unregistered nonce, the stop endpoint answering while a registration is held, 20
 sessions at once, a session that runs the
 [`leader`](../fixtures/leader/README.md) fixture as its leader, lists its job and has it stopped,
 then exits, a session stopped whole, a leader that finds sessiond's two test capabilities by name

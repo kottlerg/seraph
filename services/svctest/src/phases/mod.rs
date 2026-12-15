@@ -270,6 +270,7 @@ pub fn all() -> Vec<Phase>
 fn ordered() -> Vec<Phase>
 {
     let mut out: Vec<Phase> = Vec::new();
+    out.extend_from_slice(sessiond::profile_phases());
     out.extend_from_slice(memmgr::phases());
     out.extend_from_slice(memory_objects::early());
     out.extend_from_slice(layout::phases());

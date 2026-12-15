@@ -6,7 +6,7 @@
 //! Signature refusal test: each verifier of docs/signing.md refuses an object
 //! that does not verify, and the boot reports the refusal it is owed.
 //!
-//! The case boots the current sysroot fourteen times, each from disk images
+//! The case boots the current sysroot sixteen times, each from disk images
 //! that carry objects no build makes, written in place of the sysroot's
 //! through [`crate::disk::create_disk_image_substituting`]:
 //!
@@ -110,6 +110,14 @@
 //! - `prefix-module`: the `chain` case's bootloader, and the bundle's
 //!   `/system/services/drivers/virtio-blk` entry signed in its roles under that
 //!   prefixed certificate; the bootloader refuses it (`Failed(Prefix)`).
+//! - `policy-boot-role`, `policy-machine-role`: sessiond's image policy,
+//!   `/system/config/sessiond/policy.conf`, signed by the build's key in the
+//!   boot-configuration role alone, and in the machine-configuration role
+//!   alone, neither the configuration role sessiond reads it in. procmgr
+//!   refuses it at sessiond's verified read (`Failed(Role)`), sessiond
+//!   reports that no interface opens a profile, the terminal reports its open
+//!   of the console profile refused, and the boot reaches the terminal's
+//!   READY line.
 //!
 //! Every boot packs the default-init harness's bundle, which the pack composes
 //! from the installed files; the substitutes are written in the images alone.
@@ -469,6 +477,22 @@ fn prepare(ctx: &Context, args: &CaseArgs, dir: &Path) -> Result<Vec<Case>>
     ]
     .into_iter()
     .chain(chain_cases(ctx, args, dir, &init_bundle, &signer)?)
+    .chain([
+        sessiond_policy_case(
+            ctx,
+            dir,
+            &signer,
+            "policy-boot-role",
+            Role::BootConfiguration,
+        )?,
+        sessiond_policy_case(
+            ctx,
+            dir,
+            &signer,
+            "policy-machine-role",
+            Role::MachineConfiguration,
+        )?,
+    ])
     .collect())
 }
 
@@ -1172,6 +1196,42 @@ fn configuration_case(
         name: "configuration",
         substitutes,
         expect: configuration_owed(),
+        timeout: ROOTFS_TIMEOUT,
+        answer: None,
+    })
+}
+
+/// The `policy-boot-role` or `policy-machine-role` case, `name`: sessiond's
+/// image policy signed by `signer` in `role` alone, which is not the
+/// configuration role sessiond reads it in. procmgr refuses it at sessiond's
+/// verified read (`Failed(Role)`); sessiond runs on the empty policy, which
+/// binds no profile to an interface, so the terminal's open of the console
+/// profile is refused, and the terminal still reaches its READY line.
+fn sessiond_policy_case(
+    ctx: &Context,
+    dir: &Path,
+    signer: &Signer,
+    name: &'static str,
+    role: Role,
+) -> Result<Case>
+{
+    let policy = sessiond_config::POLICY_PATH;
+    let relative = policy.trim_start_matches('/');
+    let object = read_sysroot(ctx, relative)?;
+    let resigned = signer.sign(
+        crate::signing::body_of(&object)?,
+        RoleSet::of(&[role]),
+        policy,
+    )?;
+    Ok(Case {
+        name,
+        substitutes: vec![sub(relative, stage(dir, name, &resigned)?)],
+        expect: vec![
+            format!("signature verification refused: {policy}: Failed(Role)"),
+            format!("{policy} not read, no interface opens a profile"),
+            "OPEN_SESSION of the console profile refused".to_owned(),
+            TERMINAL_READY.to_owned(),
+        ],
         timeout: ROOTFS_TIMEOUT,
         answer: None,
     })

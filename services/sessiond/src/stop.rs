@@ -21,6 +21,8 @@ struct Started
     key: u64,
     jobs: u64,
     node: u64,
+    /// Its profile's rank `r` in image policy.
+    rank: u32,
 }
 
 impl Sessiond
@@ -37,12 +39,13 @@ impl Sessiond
             key,
             jobs: session.jobs,
             node: session.node,
+            rank: session.rank,
         })
     }
 
     /// `LIST_CANDIDATES` from `cursor`: for each started session, in slot
     /// order, the session, then each job its leader started, in the key order
-    /// of the leader's `LIST_JOBS` listing.
+    /// of the leader's `LIST_JOBS` listing, each at its profile's rank.
     ///
     /// A listing's first page (`cursor` 0) starts a `LIST_JOBS` listing of
     /// every started session's jobs, which draws each job's key afresh, also
@@ -190,8 +193,8 @@ fn list_session(session: &Started, start: Option<u64>, page: &mut Page, words: &
             let mut name = [0u8; SESSION_NAME_MAX];
             let slot = u32::try_from(session.slot).unwrap_or(u32::MAX);
             let name = session_name(slot, &mut name);
-            let _ =
-                stop::pack_candidate(words, index, session.key, stop::RANK_SESSION, pages, name);
+            let rank = stop::rank_session(session.rank);
+            let _ = stop::pack_candidate(words, index, session.key, rank, pages, name);
         }
         Place::Full =>
         {
@@ -230,7 +233,8 @@ fn list_session(session: &Started, start: Option<u64>, page: &mut Page, words: &
                 Place::Take(index) =>
                 {
                     let name = name.get(..len).filter(|n| !n.is_empty()).unwrap_or(b"job");
-                    let _ = stop::pack_candidate(words, index, key, stop::RANK_JOB, pages, name);
+                    let rank = stop::rank_job(session.rank);
+                    let _ = stop::pack_candidate(words, index, key, rank, pages, name);
                 }
                 Place::Full => return Walk::Full,
             }

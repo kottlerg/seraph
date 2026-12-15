@@ -272,7 +272,12 @@ maps an attached page read-only on the instance's first fault on it
 - **Private images.** A creator asks for a private image with `CREATE_PRIVATE_IMAGE`
   ([docs/ipc-interface.md](docs/ipc-interface.md) § Label 1, **Private image**): with std's
   `CommandExt::private_image`, or a svcmgr recipe's `private_image = yes`. Every segment is then
-  loaded into frames of the child's own. A key-holding service asks for one, since text it shares
+  loaded into frames of the child's own. Asked on a session creator, it sets the private-image tree
+  attribute ([docs/process-lifecycle.md](../../docs/process-lifecycle.md) § Tree Attributes): every
+  process created below the child is loaded private too, whatever its own create asks, so sessiond's
+  leader of a session whose profile sets `private_image` and every process of that session share no
+  text with another instance of their images. A key-holding service asks for one, since text it
+  shares
   lets the other processes that map it observe, by cache timing, which of its code runs;
   entropyd's recipe does. A pinned process shares nothing, since it has no pager to map an
   attachment.

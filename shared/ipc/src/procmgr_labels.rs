@@ -261,7 +261,10 @@ pub const CREATE_CONTAIN: u64 = 1 << 35;
 /// read-only data) shared with the binary's other instances, from one
 /// memmgr memory object, and only its writable segments are its own; with
 /// it, every segment is loaded into frames of the child's own, as for a
-/// pinned child, which shares nothing. A key-holding service asks for it:
+/// pinned child, which shares nothing. On a [`SESSION_CREATOR`] it also
+/// marks the child private-image, a tree attribute every process created
+/// below it inherits: each create from a marked process is loaded private
+/// whatever its label says. A key-holding service asks for it:
 /// text it shares lets the other processes that map it observe, by cache
 /// timing, which of its code runs. Specified
 /// in `services/procmgr/docs/ipc-interface.md` § Label 1: `CREATE_PROCESS`
@@ -742,7 +745,8 @@ pub const ATTACH_FLAG_RESERVE: u64 = 1 << 1;
 /// IOMMU driver, through which a core is written, and by the log sink,
 /// which the dump's outcome line and every process's log output wait on
 /// while the dump holds its threads. No data, no caps. Replies `SUCCESS`,
-/// `UNAUTHORIZED` on a [`PROCESS_HANDLE`] badge, or `INVALID_BADGE` when
+/// `UNAUTHORIZED` on a [`PROCESS_HANDLE`] badge or from a process of a tree
+/// marked no-opt-out ([`TREE_NO_OPT_OUT`]), or `INVALID_BADGE` when
 /// the badge names no live process. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § `DECLARE_NO_CORE`.
 pub const DECLARE_NO_CORE: u64 = 26;
@@ -813,7 +817,8 @@ pub const REGISTERED_THREADS_MAX: usize = 16384;
 /// debug-authority holder: the debug port's driver and every
 /// debug-authority holder. No
 /// data, no caps. Replies `SUCCESS`; `UNAUTHORIZED` on a
-/// [`PROCESS_HANDLE`] badge; `INVALID_BADGE` when the badge names no live
+/// [`PROCESS_HANDLE`] badge, or from a process of a tree marked no-opt-out
+/// ([`TREE_NO_OPT_OUT`]); `INVALID_BADGE` when the badge names no live
 /// process, or one memmgr holds no record of; or `OUT_OF_MEMORY` when the call to memmgr
 /// failed. Either failure declares nothing: the caller stays debuggable.
 /// Specified in
@@ -2735,7 +2740,9 @@ pub enum InstallRound
 impl InstallRound
 {
     /// The round `req` carries, or `None`, which procmgr refuses
-    /// `INVALID_ARGUMENT`: cap[0] is present in every round;
+    /// `INVALID_ARGUMENT`: cap[0] is present in every round, and no cap is
+    /// `0`, the handle the kernel delivers for a cap a revoke freed in
+    /// transfer, which no builder writes;
     /// [`INSTALL_OPEN`] carries 2 data words, `data[1]` within
     /// [`VIEW_FLAGS`], and a cap after cap[0] for each flag set;
     /// [`INSTALL_GRANTS`] carries 1 to [`INSTALL_GRANTS_MAX`] caps after
@@ -2746,7 +2753,13 @@ impl InstallRound
     pub fn decode(req: &crate::IpcMessage) -> Option<Self>
     {
         let caps = req.caps();
-        let (_, after) = caps.split_first()?;
+        let (&child, after) = caps.split_first()?;
+        // A fixed walk of every slot a message holds, which a proof unrolls
+        // whatever the count.
+        if child == 0 || (0..crate::MSG_CAP_SLOTS_MAX).any(|i| after.get(i) == Some(&0))
+        {
+            return None;
+        }
         let words = req.words();
         let (&round, rest) = words.split_first()?;
         match round
@@ -2765,30 +2778,34 @@ impl InstallRound
                     bundle: flags & VIEW_BUNDLE != 0,
                 })
             }
-            INSTALL_GRANTS =>
-            {
-                if after.is_empty() || after.len() > INSTALL_GRANTS_MAX
-                {
-                    return None;
-                }
-                let mut round = crate::bootstrap::BootstrapRound {
-                    caps: [0; crate::MSG_CAP_SLOTS_MAX],
-                    cap_count: after.len(),
-                    data: [0; crate::MSG_DATA_WORDS_MAX],
-                    data_words: rest.len(),
-                    done: true,
-                };
-                round.caps.get_mut(..after.len())?.copy_from_slice(after);
-                round.data.get_mut(..rest.len())?.copy_from_slice(rest);
-                crate::bootstrap::unpack_named(&round)
-                    .ok()
-                    .map(Self::Grants)
-            }
+            INSTALL_GRANTS => install_grants_window(after, rest).map(Self::Grants),
             INSTALL_COMMIT if rest.is_empty() && after.is_empty() => Some(Self::Commit),
             INSTALL_ABORT if rest.is_empty() && after.is_empty() => Some(Self::Abort),
             _ => None,
         }
     }
+}
+
+/// The named caps of an [`INSTALL_GRANTS`] round: `after`, the caps after
+/// cap[0], 1 to [`INSTALL_GRANTS_MAX`] of them, named by `rest`, the data
+/// words after the round word, as `crate::bootstrap::unpack_named` reads a
+/// round; `None` otherwise.
+fn install_grants_window(after: &[u64], rest: &[u64]) -> Option<crate::bootstrap::NamedWindow>
+{
+    if after.is_empty() || after.len() > INSTALL_GRANTS_MAX
+    {
+        return None;
+    }
+    let mut round = crate::bootstrap::BootstrapRound {
+        caps: [0; crate::MSG_CAP_SLOTS_MAX],
+        cap_count: after.len(),
+        data: [0; crate::MSG_DATA_WORDS_MAX],
+        data_words: rest.len(),
+        done: true,
+    };
+    round.caps.get_mut(..after.len())?.copy_from_slice(after);
+    round.data.get_mut(..rest.len())?.copy_from_slice(rest);
+    crate::bootstrap::unpack_named(&round).ok()
 }
 
 /// The [`INSTALL_OPEN`] request of the child `child`'s install, staging
@@ -2865,11 +2882,16 @@ pub fn install_step(child: u64, round: u64) -> crate::IpcMessage
 /// ([`SESSION_CREATOR`]) carrying [`SESSION_RIGHT_CONFIGURE_TREE`], cap[0] a
 /// handle naming the process (any kind whose identity is a process badge,
 /// whatever its rights), `data[0]` the round ([`TreeRound`]):
-/// [`TREE_JOB_ROOT`] stages the job-root mark, [`TREE_COMMIT`] applies what
-/// the rounds staged. procmgr deletes the handle. A commit that applies the
+/// [`TREE_JOB_ROOT`] stages the job-root mark, [`TREE_NO_OPT_OUT`] the
+/// no-opt-out mark, [`TREE_COMMIT`] applies what the rounds staged. procmgr
+/// deletes the handle. A commit that applies the
 /// mark replies cap[0], the process's job root: a SEND of kind [`JOB_ROOT`]
 /// with every right of [`JOB_ROOT_RIGHTS`], whose identity is the process's
 /// badge; from then on each create of the process starts a job of its own.
+/// A commit that applies the no-opt-out mark marks the process, and every
+/// process created below it inherits the mark: procmgr refuses
+/// [`DECLARE_NO_DEBUG`] and [`DECLARE_NO_CORE`] from a marked process, and a
+/// restore whose checkpoint carries either declaration on a marked creator.
 /// Refusals, in the order procmgr checks them: `INVALID_ARGUMENT` for a
 /// round the decoder refuses or a cap that is no handle naming a process;
 /// `INVALID_BADGE` when the handle names no live process; `UNAUTHORIZED`
@@ -2884,6 +2906,9 @@ pub const CONFIGURE_TREE: u64 = 51;
 pub const TREE_JOB_ROOT: u64 = 1;
 /// [`CONFIGURE_TREE`] round: apply the staged attributes; no round follows.
 pub const TREE_COMMIT: u64 = 2;
+/// [`CONFIGURE_TREE`] round: stage the no-opt-out mark, which the tree
+/// inherits: no process of it may declare itself undebuggable or core-less.
+pub const TREE_NO_OPT_OUT: u64 = 3;
 
 /// One [`CONFIGURE_TREE`] round, as [`TreeRound::decode`] reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2893,13 +2918,16 @@ pub enum TreeRound
     JobRoot,
     /// [`TREE_COMMIT`].
     Commit,
+    /// [`TREE_NO_OPT_OUT`].
+    NoOptOut,
 }
 
 impl TreeRound
 {
     /// The round `req` carries, or `None`, which procmgr refuses
-    /// `INVALID_ARGUMENT`: exactly one data word, [`TREE_JOB_ROOT`] or
-    /// [`TREE_COMMIT`], and exactly one cap, the handle naming the process.
+    /// `INVALID_ARGUMENT`: exactly one data word, [`TREE_JOB_ROOT`],
+    /// [`TREE_COMMIT`] or [`TREE_NO_OPT_OUT`], and exactly one cap, the handle
+    /// naming the process.
     #[must_use]
     pub fn decode(req: &crate::IpcMessage) -> Option<Self>
     {
@@ -2912,6 +2940,7 @@ impl TreeRound
         {
             TREE_JOB_ROOT => Some(Self::JobRoot),
             TREE_COMMIT => Some(Self::Commit),
+            TREE_NO_OPT_OUT => Some(Self::NoOptOut),
             _ => None,
         }
     }
@@ -2924,6 +2953,7 @@ impl TreeRound
         {
             Self::JobRoot => TREE_JOB_ROOT,
             Self::Commit => TREE_COMMIT,
+            Self::NoOptOut => TREE_NO_OPT_OUT,
         }
     }
 }
@@ -4555,6 +4585,33 @@ mod tests
         for msg in refused
         {
             assert!(InstallRound::decode(&msg).is_none(), "{:?}", msg.words());
+        }
+    }
+
+    // Defect caught: a cap the kernel delivered as 0 (a revoke freed it in
+    // transfer) read as a round, so procmgr staged a directory the view then
+    // lacked, or a named grant of cap 0 the child received at its start, and
+    // replied SUCCESS. The fuzz target's regression input
+    // `fuzz/ipc/regressions/install-grants-null-cap` is such a GRANTS round.
+    #[test]
+    fn an_install_round_refuses_a_cap_delivered_as_null()
+    {
+        use procmgr_labels::{
+            INSTALL_COMMIT, InstallRound, install_grants, install_open, install_step,
+        };
+        let mut null_grant = install_grants(9, &[b"view-installs".as_slice()], &[20]).unwrap();
+        null_grant.replace_caps(&[9, 0]);
+        let mut null_child = install_grants(9, &[b"view-installs".as_slice()], &[20]).unwrap();
+        null_child.replace_caps(&[0, 20]);
+        for msg in [
+            install_step(0, INSTALL_COMMIT),
+            install_open(9, Some(0), None, None),
+            install_open(9, None, Some(10), Some(0)),
+            null_grant,
+            null_child,
+        ]
+        {
+            assert!(InstallRound::decode(&msg).is_none(), "{:?}", msg.caps());
         }
     }
 

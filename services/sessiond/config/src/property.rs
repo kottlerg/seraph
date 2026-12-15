@@ -440,6 +440,7 @@ fn profile_key(key: &str) -> Option<usize>
         "restart_backoff" => 7,
         "hangup_grace" => 8,
         "private_image" => 9,
+        "debug_opt_out" => 10,
         _ => return None,
     })
 }
@@ -568,10 +569,15 @@ fn profile_value_reading<'a>(
             Some(ms) => fields.hangup_grace_ms = ms,
             None => return Err(ErrorKind::Value("hangup_grace")),
         },
-        _ => match yes_no(value)
+        "private_image" => match yes_no(value)
         {
             Some(private) => fields.private_image = private,
             None => return Err(ErrorKind::Value("private_image")),
+        },
+        _ => match yes_no(value)
+        {
+            Some(opt_out) => fields.debug_opt_out = Some(opt_out),
+            None => return Err(ErrorKind::Value("debug_opt_out")),
         },
     }
     Ok(())
@@ -615,6 +621,7 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         restart_backoff_ms,
         hangup_grace_ms,
         private_image,
+        debug_opt_out,
     } = *a;
     lines.iter().eq(b.lines.iter())
         && leader == b.leader
@@ -627,6 +634,7 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         && restart_backoff_ms == b.restart_backoff_ms
         && hangup_grace_ms == b.hangup_grace_ms
         && private_image == b.private_image
+        && debug_opt_out == b.debug_opt_out
 }
 
 /// The profile `fields` state by the formats document's rules that span keys, in its
@@ -679,6 +687,7 @@ pub(crate) fn profile_finish_reading<'a>(
         restart,
         hangup_grace_ms: fields.hangup_grace_ms,
         private_image: fields.private_image,
+        debug_opt_out: fields.debug_opt_out.unwrap_or(true),
     })
 }
 

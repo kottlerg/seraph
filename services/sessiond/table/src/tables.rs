@@ -20,7 +20,14 @@
 //!   still cover the part of the reserve the console does not use, so a
 //!   local-console login finds a slot when the table cannot grow.
 //! - **Closing.** Once the shutdown step has begun ([`Tables::close`]), no
-//!   open is admitted.
+//!   open is admitted, and no session is restarted.
+//!
+//! A session sessiond starts at boot ([`Tables::open_boot`]) has no
+//! interface: it counts against no quota and takes no slot of the reserve.
+//! Each session names its profile by the index sessiond gave it at load; a
+//! profile that restarts has its count of restarts left and the time of its
+//! next restart here ([`Restarts`]), and a boot profile whose start waits
+//! for a profile it requires to start is marked there.
 //!
 //! A session's leader takes its named capabilities in bootstrap rounds on the
 //! per-session SEND its entry holds ([`Session::bootstrap`]), whose badge's
@@ -38,10 +45,22 @@ use crate::slots::Slots;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Session
 {
-    /// The key of its interface in the interface table.
+    /// The key of its interface in the interface table; 0, which no key is,
+    /// for a session started at boot.
     pub interface: u64,
+    /// The index of its profile among the profiles sessiond loaded.
+    pub profile: usize,
+    /// Its profile's rank `r` in image policy, which ranks the session and
+    /// its jobs on the stop list (`stop_labels::rank_session`, `rank_job`).
+    pub rank: u32,
     /// The handle of its budget node; 0 until the open has made it.
     pub node: u64,
+    /// The handle of its services node, under its budget node; 0 until the
+    /// open has made it.
+    pub services_node: u64,
+    /// The handle of its jobs node, under its budget node, to which the
+    /// leader is charged; 0 until the open has made it.
+    pub jobs_node: u64,
     /// The leader's process handle; 0 until the open has made it.
     pub handle: u64,
     /// The leader's main-thread cap; 0 until the open has made it.
@@ -80,6 +99,10 @@ pub struct Interface
     pub end_queue: u64,
     /// Whether it registered with the console right.
     pub console: bool,
+    /// The id image policy binds profiles to it by
+    /// (`sessiond_labels::interface_id`); `None` for an interface whose
+    /// rights give none, which opens no profile.
+    pub id: Option<&'static str>,
     /// The sessions it holds, counted against [`Limits::per_interface`].
     pub sessions: usize,
 }
@@ -107,6 +130,36 @@ pub enum Refused
     /// No slot is free to this interface: the table is full, or the free
     /// slots are the console's reserve.
     Full,
+}
+
+/// A profile's restarts: how many are left in this boot, and when the next
+/// is due; and whether its start waits for a profile it requires to start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Restarts
+{
+    /// The restarts left; 0 for a profile that does not restart.
+    pub left: u32,
+    /// When the next restart is due, in milliseconds of sessiond's monotonic
+    /// clock; 0 while none is.
+    pub due_ms: u64,
+    /// Whether the profile's start, at boot or a restart, waits for every
+    /// profile it requires to have a started session
+    /// ([`Tables::wait_for_requirements`]).
+    pub waiting: bool,
+}
+
+impl Restarts
+{
+    /// A profile's restarts, `limit` of them in one boot.
+    #[must_use]
+    pub const fn new(limit: u32) -> Self
+    {
+        Self {
+            left: limit,
+            due_ms: 0,
+            waiting: false,
+        }
+    }
 }
 
 /// One bootstrap round [`Tables::take_round`] gave a session's leader.
@@ -141,6 +194,9 @@ pub struct Tables
     pub sessions: Slots<Session>,
     /// The interfaces, whose room is fixed when sessiond starts.
     pub interfaces: Slots<Interface>,
+    /// The restarts of each loaded profile, by its index; set when sessiond
+    /// has loaded its profiles and never grown after.
+    pub restarts: alloc::vec::Vec<Restarts>,
     limits: Limits,
     /// The live sessions of the console reserve's class.
     console_live: usize,
@@ -159,6 +215,7 @@ impl Tables
         Self {
             sessions: Slots::seeded(seed),
             interfaces: Slots::seeded(seed.rotate_left(32)),
+            restarts: alloc::vec::Vec::new(),
             limits,
             console_live: 0,
             armed: 0,
@@ -209,13 +266,51 @@ impl Tables
         self.sessions.wants(room)
     }
 
-    /// Take a session slot for the interface `interface` names, its entry
-    /// busy and holding no cap yet, and count it against the interface's quota
-    /// and the reserve; its key.
+    /// The capacity the session table has to grow to before a session
+    /// started at boot can take a slot; `None` when it has the room.
+    #[must_use]
+    pub fn room_wanted_boot(&self) -> Option<usize>
+    {
+        self.sessions.wants(self.unused_reserve().saturating_add(1))
+    }
+
+    /// Take a session slot for a session of the profile `profile`, of rank
+    /// `rank`, that sessiond starts at boot, with no interface: its entry
+    /// busy and holding no cap yet, counted against no quota, and admitted
+    /// only when the free slots after it still cover the reserve's unused
+    /// part; its key.
+    ///
+    /// # Errors
+    /// [`Refused::Closing`] once the shutdown step has begun;
+    /// [`Refused::Full`] when no slot is free to it.
+    pub fn open_boot(&mut self, profile: usize, rank: u32) -> Result<u64, Refused>
+    {
+        if self.closing
+        {
+            return Err(Refused::Closing);
+        }
+        if self.sessions.free() < self.unused_reserve().saturating_add(1)
+        {
+            return Err(Refused::Full);
+        }
+        self.sessions
+            .insert(Session {
+                profile,
+                rank,
+                busy: true,
+                ..Session::default()
+            })
+            .map_err(|_| Refused::Full)
+    }
+
+    /// Take a session slot for a session of the profile `profile`, of rank
+    /// `rank`, for the interface `interface` names, its entry busy and
+    /// holding no cap yet, and count it against the interface's quota and
+    /// the reserve; its key.
     ///
     /// # Errors
     /// The [`Refused`] that holds, checked in its order.
-    pub fn open(&mut self, interface: u64) -> Result<u64, Refused>
+    pub fn open(&mut self, interface: u64, profile: usize, rank: u32) -> Result<u64, Refused>
     {
         if self.closing
         {
@@ -237,6 +332,8 @@ impl Tables
             .sessions
             .insert(Session {
                 interface,
+                profile,
+                rank,
                 console: entry.console,
                 busy: true,
                 ..Session::default()
@@ -378,10 +475,118 @@ impl Tables
         self.retire_session(key)
     }
 
-    /// Begin the shutdown step: no open is admitted from now on.
-    pub const fn close(&mut self)
+    /// Whether a live session of the profile `profile` has started: a
+    /// profile that requires it may be opened.
+    #[must_use]
+    pub fn has_started(&self, profile: usize) -> bool
+    {
+        self.sessions
+            .iter()
+            .any(|(_, s)| s.profile == profile && s.started)
+    }
+
+    // ── Restarts ─────────────────────────────────────────────────────────
+
+    /// Charge an end of a session of the profile `profile` to its restarts
+    /// at `now_ms`: when the shutdown step has not begun and one is left,
+    /// spend it and make the next restart due `backoff_ms` later; whether a
+    /// restart is due. A stop is charged as any other end, so a stopped
+    /// server does not return at once to the memory it was stopped for.
+    pub fn charge_restart(&mut self, profile: usize, now_ms: u64, backoff_ms: u64) -> bool
+    {
+        let closing = self.closing;
+        let Some(restarts) = self.restarts.get_mut(profile)
+        else
+        {
+            return false;
+        };
+        if closing || restarts.left == 0 || restarts.due_ms != 0
+        {
+            return false;
+        }
+        restarts.left = restarts.left.saturating_sub(1);
+        restarts.due_ms = now_ms.saturating_add(backoff_ms).max(1);
+        true
+    }
+
+    /// The earliest restart due; `None` when none is.
+    #[must_use]
+    pub fn next_restart(&self) -> Option<u64>
+    {
+        self.restarts
+            .iter()
+            .map(|r| r.due_ms)
+            .filter(|&due| due != 0)
+            .min()
+    }
+
+    /// Take the first restart due at or before `now_ms`: its profile's
+    /// index, the restart no longer due. `None` when none is due, and once
+    /// the shutdown step has begun.
+    pub fn take_due_restart(&mut self, now_ms: u64) -> Option<usize>
+    {
+        if self.closing
+        {
+            return None;
+        }
+        let profile = self
+            .restarts
+            .iter()
+            .position(|r| r.due_ms != 0 && r.due_ms <= now_ms)?;
+        if let Some(restarts) = self.restarts.get_mut(profile)
+        {
+            restarts.due_ms = 0;
+        }
+        Some(profile)
+    }
+
+    /// Hold the start of the profile `profile`, at boot or a restart, which
+    /// a profile it requires with no started session keeps from starting,
+    /// until [`Self::take_ready`] finds each such profile started. A restart
+    /// it holds was spent when the session ended, so the wait spends none.
+    /// Nothing is held once the shutdown step has begun.
+    pub fn wait_for_requirements(&mut self, profile: usize)
+    {
+        let closing = self.closing;
+        if let Some(restarts) = self.restarts.get_mut(profile)
+        {
+            restarts.waiting = !closing;
+        }
+    }
+
+    /// Take the first profile whose start waits
+    /// ([`Self::wait_for_requirements`]) and each of whose `requires`, the
+    /// profiles it requires, has a started session: its index, no longer
+    /// waiting. `None` when none is ready, and once the shutdown step has
+    /// begun.
+    pub fn take_ready<'a>(&mut self, requires: impl Fn(usize) -> &'a [usize]) -> Option<usize>
+    {
+        if self.closing
+        {
+            return None;
+        }
+        let profile = (0..self.restarts.len()).find(|&profile| {
+            self.restarts.get(profile).is_some_and(|r| r.waiting)
+                && requires(profile).iter().all(|&req| self.has_started(req))
+        })?;
+        if let Some(restarts) = self.restarts.get_mut(profile)
+        {
+            restarts.waiting = false;
+        }
+        Some(profile)
+    }
+
+    /// Begin the shutdown step: no open is admitted from now on, every
+    /// restart due is dropped, its restart spent, and every start waiting
+    /// for a profile it requires is dropped.
+    pub fn close(&mut self)
     {
         self.closing = true;
+        for restarts in &mut self.restarts
+        {
+            restarts.due_ms = 0;
+            restarts.waiting = false;
+        }
     }
 
     /// End the shutdown step: the power-off or reset it came before did not
@@ -448,12 +653,12 @@ mod tests
     fn an_interface_holds_its_quota_and_no_more_until_one_ends()
     {
         let (mut t, other, _) = tables(16);
-        let keys: Vec<u64> = (0..3).map(|_| t.open(other).unwrap()).collect();
-        assert_eq!(t.open(other), Err(Refused::Quota));
+        let keys: Vec<u64> = (0..3).map(|_| t.open(other, 0, 0).unwrap()).collect();
+        assert_eq!(t.open(other, 0, 0), Err(Refused::Quota));
         assert_eq!(t.interfaces.get(other).unwrap().sessions, 3);
         end(&mut t, keys[1]);
         assert_eq!(t.interfaces.get(other).unwrap().sessions, 2);
-        t.open(other).unwrap();
+        t.open(other, 0, 0).unwrap();
     }
 
     // Defect caught: an interface without the console right taking the last
@@ -464,19 +669,19 @@ mod tests
     {
         let (mut t, other, console) = tables(4);
         // Four slots, two of them the console's: two for anyone else.
-        t.open(other).unwrap();
-        t.open(other).unwrap();
-        assert_eq!(t.open(other), Err(Refused::Full));
+        t.open(other, 0, 0).unwrap();
+        t.open(other, 0, 0).unwrap();
+        assert_eq!(t.open(other, 0, 0), Err(Refused::Full));
         assert_eq!(t.room_wanted(other), Some(8));
-        let first = t.open(console).unwrap();
-        t.open(console).unwrap();
-        assert_eq!(t.open(console), Err(Refused::Full));
+        let first = t.open(console, 0, 0).unwrap();
+        t.open(console, 0, 0).unwrap();
+        assert_eq!(t.open(console, 0, 0), Err(Refused::Full));
         assert_eq!(t.room_wanted(console), Some(8));
         // A console session that ends gives its slot back to the console's
         // reserve, not to the others.
         end(&mut t, first);
-        assert_eq!(t.open(other), Err(Refused::Full));
-        t.open(console).unwrap();
+        assert_eq!(t.open(other, 0, 0), Err(Refused::Full));
+        t.open(console, 0, 0).unwrap();
     }
 
     #[test]
@@ -485,29 +690,29 @@ mod tests
         let (mut t, other, console) = tables(5);
         for _ in 0..3
         {
-            t.open(console).unwrap();
+            t.open(console, 0, 0).unwrap();
         }
         // The reserve is used, so the two free slots are anyone's.
         assert_eq!(t.room_wanted(other), None);
-        t.open(other).unwrap();
-        t.open(other).unwrap();
-        assert_eq!(t.open(other), Err(Refused::Full));
+        t.open(other, 0, 0).unwrap();
+        t.open(other, 0, 0).unwrap();
+        assert_eq!(t.open(other, 0, 0), Err(Refused::Full));
     }
 
     #[test]
     fn an_open_names_a_live_interface_and_none_after_closing()
     {
         let (mut t, other, _) = tables(8);
-        assert_eq!(t.open(other ^ 1), Err(Refused::UnknownInterface));
+        assert_eq!(t.open(other ^ 1, 0, 0), Err(Refused::UnknownInterface));
         let slot = t.interfaces.retire(other).unwrap();
         let _ = t.interfaces.unpin(slot);
-        assert_eq!(t.open(other), Err(Refused::UnknownInterface));
+        assert_eq!(t.open(other, 0, 0), Err(Refused::UnknownInterface));
         assert_eq!(t.room_wanted(other), None);
         let (mut t, other, console) = tables(8);
-        let key = t.open(other).unwrap();
+        let key = t.open(other, 0, 0).unwrap();
         t.close();
         assert!(t.is_closing());
-        assert_eq!(t.open(console), Err(Refused::Closing));
+        assert_eq!(t.open(console, 0, 0), Err(Refused::Closing));
         // Closing retires nothing by itself; the shutdown step does.
         assert!(t.sessions.get(key).is_some());
         let slot = t.retire_first(|_| true).unwrap();
@@ -516,7 +721,118 @@ mod tests
         // A power-off that did not take effect admits opens again.
         t.reopen();
         assert!(!t.is_closing());
-        t.open(console).unwrap();
+        t.open(console, 0, 0).unwrap();
+    }
+
+    // Defect caught: a boot session counted against an interface's quota,
+    // or taking the console's reserve, or opened after the shutdown step
+    // began.
+    #[test]
+    fn a_boot_session_has_no_interface_and_leaves_the_reserve()
+    {
+        let (mut t, other, _) = tables(3);
+        let key = t.open_boot(4, 9).unwrap();
+        let session = *t.sessions.get(key).unwrap();
+        assert_eq!(
+            (session.interface, session.profile, session.rank),
+            (0, 4, 9)
+        );
+        assert_eq!(t.interfaces.get(other).unwrap().sessions, 0);
+        // One slot is left, the console's reserve wants two.
+        assert_eq!(t.open_boot(4, 9), Err(Refused::Full));
+        assert_eq!(t.room_wanted_boot(), Some(6));
+        // An interface's end retires none of the boot sessions.
+        assert_eq!(t.retire_first(|s| s.interface == other), None);
+        t.close();
+        assert_eq!(t.open_boot(4, 9), Err(Refused::Closing));
+    }
+
+    // Defect caught: a profile that requires another opened while that
+    // one's session has not started, or still after it ended.
+    #[test]
+    fn a_profile_has_started_while_a_started_session_of_it_lives()
+    {
+        let (mut t, _, _) = tables(8);
+        let key = t.open_boot(2, 0).unwrap();
+        assert!(!t.has_started(2));
+        t.sessions.get_mut(key).unwrap().started = true;
+        assert!(t.has_started(2));
+        assert!(!t.has_started(1));
+        end(&mut t, key);
+        assert!(!t.has_started(2));
+    }
+
+    // Defect caught: a restart past the profile's limit, a stop or an end
+    // not charged, two restarts due at once for one profile, or a restart
+    // due once the shutdown step began.
+    #[test]
+    fn each_end_spends_one_restart_until_none_is_left()
+    {
+        let (mut t, _, _) = tables(8);
+        t.restarts = vec![Restarts::default(), Restarts::new(2)];
+        assert!(!t.charge_restart(0, 10, 5), "a profile with no restart");
+        assert!(!t.charge_restart(7, 10, 5), "no such profile");
+        assert!(t.charge_restart(1, 10, 5));
+        assert!(!t.charge_restart(1, 11, 5), "one restart due at a time");
+        assert_eq!(t.next_restart(), Some(15));
+        assert_eq!(t.take_due_restart(14), None);
+        assert_eq!(t.take_due_restart(15), Some(1));
+        assert_eq!(t.next_restart(), None);
+        assert!(t.charge_restart(1, 20, 5));
+        assert_eq!(t.take_due_restart(25), Some(1));
+        assert!(!t.charge_restart(1, 30, 5), "the limit is spent");
+        assert_eq!(t.restarts[1].left, 0);
+        let (mut t, _, _) = tables(8);
+        t.restarts = vec![Restarts::new(3)];
+        assert!(t.charge_restart(0, 10, 5));
+        t.close();
+        assert_eq!(t.next_restart(), None, "the shutdown drops a due restart");
+        assert_eq!(t.take_due_restart(u64::MAX), None);
+        assert!(!t.charge_restart(0, 20, 5));
+        assert_eq!(t.restarts[0].left, 2);
+    }
+
+    // Defect caught: a boot profile whose start or restart came while a
+    // profile it requires had no started session never started, or started
+    // before that profile had, or twice, or once the shutdown step began.
+    #[test]
+    fn a_waiting_start_is_taken_once_what_it_requires_has_started()
+    {
+        let requirements: [&[usize]; 3] = [&[], &[0], &[0, 1]];
+        let of = |profile: usize| requirements.get(profile).copied().unwrap_or_default();
+        let (mut t, _, _) = tables(8);
+        t.restarts = vec![Restarts::new(1), Restarts::new(1), Restarts::default()];
+        assert_eq!(t.take_ready(of), None, "nothing waits");
+        t.wait_for_requirements(1);
+        t.wait_for_requirements(2);
+        t.wait_for_requirements(9);
+        assert_eq!(t.take_ready(of), None, "profile 0 has no session");
+        let required = t.open_boot(0, 0).unwrap();
+        assert_eq!(t.take_ready(of), None, "profile 0 has not started");
+        t.sessions.get_mut(required).unwrap().started = true;
+        assert_eq!(t.take_ready(of), Some(1));
+        assert_eq!(t.take_ready(of), None, "profile 1 is taken once");
+        let dependent = t.open_boot(1, 0).unwrap();
+        t.sessions.get_mut(dependent).unwrap().started = true;
+        assert_eq!(t.take_ready(of), Some(2));
+        // A restart taken while its requirement is in its own backoff waits,
+        // and its count is not spent again.
+        end(&mut t, required);
+        end(&mut t, dependent);
+        assert!(t.charge_restart(1, 10, 5));
+        assert_eq!(t.take_due_restart(15), Some(1));
+        t.wait_for_requirements(1);
+        assert_eq!(t.take_ready(of), None, "profile 0 is down");
+        assert_eq!(t.restarts[1].left, 0);
+        let required = t.open_boot(0, 0).unwrap();
+        t.sessions.get_mut(required).unwrap().started = true;
+        assert_eq!(t.take_ready(of), Some(1));
+        t.wait_for_requirements(1);
+        t.close();
+        assert!(!t.restarts[1].waiting, "the shutdown drops a waiting start");
+        assert_eq!(t.take_ready(of), None);
+        t.wait_for_requirements(2);
+        assert!(!t.restarts[2].waiting, "nothing waits once closing");
     }
 
     #[test]
@@ -534,7 +850,7 @@ mod tests
     fn with_rounds() -> (Tables, u64)
     {
         let (mut t, other, _) = tables(8);
-        let key = t.open(other).unwrap();
+        let key = t.open(other, 0, 0).unwrap();
         t.sessions.get_mut(key).unwrap().bootstrap = 7;
         (t, key)
     }

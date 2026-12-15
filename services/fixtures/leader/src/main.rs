@@ -3,16 +3,17 @@
 
 // services/fixtures/leader/src/main.rs
 
-//! The session leader of svctest's operator sessions: the leader sessiond's
-//! svctest recipe names (`rootfs/system/config/svcmgr/tests/sessiond.svc`), so the
-//! services layer's sessions run no program
+//! The session leader of the services layer's sessions: the leader every
+//! profile of the services layer names
+//! (`rootfs/system/config/sessiond/tests/`), so its sessions run no program
 //! (services/fixtures/leader/README.md).
 //!
 //! It reads `\n`-terminated lines from stdin and prints the prompt
 //! [`PROMPT`] before each command. `echo <args...>` prints its arguments
 //! separated by single spaces, `caps <names...>` prints what the named
 //! rounds sessiond served it gave under each name, and whether it still holds
-//! its creator endpoint, `exit` ends it with status 0, and a command
+//! its creator endpoint, `text` prints the address of a page of its own text
+//! it has run, `exit` ends it with status 0, and a command
 //! holding a `/` starts the image at that path as a job, with the rest of
 //! the line as its arguments: the job's stdout and stderr are copied to the
 //! leader's, and each later line is forwarded to the job's stdin until the
@@ -23,6 +24,10 @@
 //! a channel, and a waiter thread posts a job's end onto the same channel,
 //! so a job that never reads its stdin does not leave the leader blocked in
 //! a read when the job ends.
+//!
+//! A leader given no stdin, that of a session sessiond starts at boot, which
+//! no interface hands streams, parks for good: its session lasts until
+//! sessiond or a stop source ends it.
 
 use std::fmt::Write as _;
 use std::io::{BufRead, Read, Write};
@@ -44,10 +49,23 @@ enum Event
 
 fn main()
 {
+    if std::os::seraph::startup_info().stdin_memory_cap == 0
+    {
+        park();
+    }
     let (tx, rx) = channel::<Event>();
     let reader_tx = tx.clone();
     thread::spawn(move || read_lines(&reader_tx));
     serve(&rx, &tx);
+}
+
+/// Wait for good: a leader with no stdin ends only when its session does.
+fn park() -> !
+{
+    loop
+    {
+        thread::park();
+    }
 }
 
 /// Send each stdin line to the main loop, then the end of input.
@@ -111,6 +129,11 @@ fn serve(rx: &Receiver<Event>, tx: &Sender<Event>)
                 let _ = writeln!(out, "{}", caps_line(&args));
                 let _ = out.flush();
             }
+            "text" =>
+            {
+                let _ = writeln!(out, "text {:#x}", ran_page());
+                let _ = out.flush();
+            }
             path if path.contains('/') =>
             {
                 if run_job(path, &args, rx, tx)
@@ -150,6 +173,14 @@ fn caps_line(names: &[&str]) -> String
     let held = creator != 0 && tag(creator).is_some();
     line.push_str(if held { "creator=held" } else { "creator=gone" });
     line
+}
+
+/// The address of the page of [`serve`]'s first instruction: a page of the
+/// leader's text it has run, so present, which svctest's image-sharing phase
+/// writes through a debugger's text route.
+fn ran_page() -> u64
+{
+    (serve as *const () as u64) & !(syscall_abi::PAGE_SIZE - 1)
 }
 
 /// Write `msg` and a newline to stderr; a failed write is dropped.

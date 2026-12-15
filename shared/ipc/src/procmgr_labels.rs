@@ -100,7 +100,9 @@ pub const START_PROCESS: u64 = 2;
 /// relay presence), and it is a cap of its own: a relay request whose
 /// only cap is `file_cap` is refused with `INVALID_ARGUMENT`. Stdio
 /// pipes are installed via separate [`CONFIGURE_PIPE`] calls between
-/// create and start.
+/// create and start. A create past procmgr's bound on the requests that wait
+/// on a server their sender chose is refused `procmgr_errors::BUSY` as
+/// [`READ_VERIFIED`] is, the reply carrying back every cap it delivered.
 pub const CREATE_FROM_FILE: u64 = 13;
 /// Label flag (bit 16) for [`CREATE_PROCESS`] / [`CREATE_FROM_FILE`]:
 /// create the new process *pinned* — eager-mapped, with no system pager.
@@ -1039,7 +1041,11 @@ pub const MAKE_RESIDENT: u64 = 30;
 /// whose policy does not load drivers, each before any read;
 /// `SIGNATURE_REFUSED` when the copy does not verify; `LIMIT` when the max of
 /// the sender's budget node or of an ancestor refuses the run; `IO_ERROR`,
-/// `OUT_OF_MEMORY` and `MAP_FAILED` as for [`CREATE_FROM_FILE`]'s read.
+/// `OUT_OF_MEMORY` and `MAP_FAILED` as for [`CREATE_FROM_FILE`]'s read;
+/// `procmgr_errors::BUSY`, after the checks above and before any read, when
+/// the sender has a request that waits on a server it chose in flight, or
+/// procmgr's total of such requests is, the reply carrying back the request's
+/// caps (`crate::procmgr_busy`).
 /// Specified in `services/procmgr/docs/ipc-interface.md` § `READ_VERIFIED`.
 pub const READ_VERIFIED: u64 = 31;
 
@@ -1382,9 +1388,8 @@ pub fn read_verified_name(req: &crate::IpcMessage) -> Option<&[u8]>
 /// a seal path, or a line of zero bytes or longer than
 /// [`READ_VERIFIED_IMAGE_MAX`];
 /// `UNAUTHORIZED` from a sender whose signature policy does not hold the app
-/// role; `LIMIT` when the sender has an app request in flight already, or
-/// procmgr's requests waiting on a client-supplied server are at their total,
-/// or a max of the sender's account refuses the run; `SIGNATURE_REFUSED`
+/// role; `procmgr_errors::BUSY` as for [`READ_VERIFIED`]; `LIMIT` when a
+/// max of the sender's account refuses the run; `SIGNATURE_REFUSED`
 /// when no record verifies, or the signed root does not parse;
 /// `procmgr_errors::SEAL_MISMATCH`, `procmgr_errors::FILE_MISMATCH` and
 /// `procmgr_errors::NOT_IN_SEAL`; `IO_ERROR`, `OUT_OF_MEMORY` and
@@ -1537,8 +1542,8 @@ impl<'a> ReadAppFileRequest<'a>
 /// or sets a refused or reserved flag, or an executable's line of zero bytes
 /// or longer than [`READ_VERIFIED_IMAGE_MAX`]; `UNAUTHORIZED` from a creator
 /// whose signature policy does not hold the app role, and for a hidden entry
-/// or a program path from another identity; `LIMIT` as for
-/// [`READ_APP_FILE`]; `SIGNATURE_REFUSED`, `procmgr_errors::SEAL_MISMATCH`,
+/// or a program path from another identity; `procmgr_errors::BUSY` as for
+/// [`READ_VERIFIED`]; `SIGNATURE_REFUSED`, `procmgr_errors::SEAL_MISMATCH`,
 /// `procmgr_errors::FILE_MISMATCH`, `procmgr_errors::NOT_IN_SEAL` and
 /// `procmgr_errors::INTERPRETER_REFUSED`; and the create's codes. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 39: `CREATE_FROM_APP`.

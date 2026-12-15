@@ -125,5 +125,14 @@ pub const NOT_IN_SEAL: u64 = 27;
 /// the entry gives is missing or not marked `interpreter` (docs/signing.md
 /// § Seals and Sets). Nothing was created.
 pub const INTERPRETER_REFUSED: u64 = 28;
+/// `procmgr_labels::CREATE_FROM_FILE`, `procmgr_labels::READ_VERIFIED`,
+/// `procmgr_labels::READ_APP_FILE` or `procmgr_labels::CREATE_FROM_APP`
+/// refused by procmgr's bound on the requests that wait on servers their
+/// senders chose: the sender has such a request in flight already, or the
+/// bound's total is in flight. Nothing was done; the reply carries back every
+/// capability the request delivered, in the order it carried them, and no
+/// data word, and the sender may send the request again with them
+/// (`crate::procmgr_busy`).
+pub const BUSY: u64 = 29;
 /// Unknown opcode on procmgr endpoint.
 pub const UNKNOWN_OPCODE: u64 = 0xFFFF;

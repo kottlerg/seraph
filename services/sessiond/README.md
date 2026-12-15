@@ -44,8 +44,10 @@ the shutdown grace is clamped to `SHUTDOWN_GRACE_CEILING_MS` alone. A thread of 
 starts each profile with `start = boot` in start order, each after the profiles it `requires`, with
 no interface, no relay and no standard streams; a session of such a profile with a `restart_limit`
 is started again `restart_backoff` after each end, a stop included, until the limit is spent, and
-once memory is no longer critical. An interface opens a profile by name: `OPEN_SESSION` is refused
-`PROFILE_REFUSED` when image policy binds no open profile of that name to the interface's id
+once memory is no longer critical. A start, at boot or a restart, that finds a profile it `requires`
+with no started session waits, spending no restart, until that profile's session has started. An
+interface opens a profile by name: `OPEN_SESSION` is refused `PROFILE_REFUSED` when image policy
+binds no open profile of that name to the interface's id
 (`console` for the `sessiond.console` seed, `remote` for `sessiond.operator`), and `NOT_READY` while
 a profile it `requires` has no started session.
 
@@ -123,7 +125,8 @@ undo the stop.
 Three service threads wait on one wait set over the service endpoint, the bootstrap endpoint, the
 death queues and each interface's end queue, and each sends its reply before it waits again. The
 main thread is the stop thread, the stop endpoint's one receiver. A boot thread starts the boot
-profiles and then their restarts as each falls due. The session table grows on demand,
+profiles and then their restarts as each falls due, and each start that waits for a profile it
+requires once that profile's session has started. The session table grows on demand,
 by storage made outside its lock, with at most `SESSIONS_PER_INTERFACE` sessions an interface and
 `CONSOLE_RESERVE` slots kept for the local console; the interface table holds `INTERFACE_MAX`
 (docs/limits.md). No thread holds the tables' lock across a call, and the stop thread takes no
@@ -225,7 +228,8 @@ it.
 svctest's `sessiond_operator` phase drives sessiond as an interface, through its
 `sessiond.operator` seed, and as a stop-authority holder: the opens image policy refuses, a boot
 server's session stopped, restarted after its backoff and, its one restart spent, stopped for good,
-the opt-out refused to a job of a `debug_opt_out = no` session, a text write that succeeds on the
+`dependent`'s restart waiting for the session of `required`, stopped before it, to start again, the
+opt-out refused to a job of a `debug_opt_out = no` session, a text write that succeeds on the
 leader and a job of a `private_image` session and is refused on an operator session's, which also
 shows the private profile's rank in the stop list, each endpoint's gate refusals, an open under an
 unregistered nonce, the stop endpoint answering while a registration is held, 20

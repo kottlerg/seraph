@@ -26,7 +26,8 @@
 //! interface: it counts against no quota and takes no slot of the reserve.
 //! Each session names its profile by the index sessiond gave it at load; a
 //! profile that restarts has its count of restarts left and the time of its
-//! next restart here ([`Restarts`]).
+//! next restart here ([`Restarts`]), and a boot profile whose start waits
+//! for a profile it requires to start is marked there.
 //!
 //! A session's leader takes its named capabilities in bootstrap rounds on the
 //! per-session SEND its entry holds ([`Session::bootstrap`]), whose badge's
@@ -131,8 +132,8 @@ pub enum Refused
     Full,
 }
 
-/// A restarting profile's restarts: how many are left in this boot, and when
-/// the next is due.
+/// A profile's restarts: how many are left in this boot, and when the next
+/// is due; and whether its start waits for a profile it requires to start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Restarts
 {
@@ -141,6 +142,10 @@ pub struct Restarts
     /// When the next restart is due, in milliseconds of sessiond's monotonic
     /// clock; 0 while none is.
     pub due_ms: u64,
+    /// Whether the profile's start, at boot or a restart, waits for every
+    /// profile it requires to have a started session
+    /// ([`Tables::wait_for_requirements`]).
+    pub waiting: bool,
 }
 
 impl Restarts
@@ -152,6 +157,7 @@ impl Restarts
         Self {
             left: limit,
             due_ms: 0,
+            waiting: false,
         }
     }
 }
@@ -534,14 +540,52 @@ impl Tables
         Some(profile)
     }
 
-    /// Begin the shutdown step: no open is admitted from now on, and every
-    /// restart due is dropped, its restart spent.
+    /// Hold the start of the profile `profile`, at boot or a restart, which
+    /// a profile it requires with no started session keeps from starting,
+    /// until [`Self::take_ready`] finds each such profile started. A restart
+    /// it holds was spent when the session ended, so the wait spends none.
+    /// Nothing is held once the shutdown step has begun.
+    pub fn wait_for_requirements(&mut self, profile: usize)
+    {
+        let closing = self.closing;
+        if let Some(restarts) = self.restarts.get_mut(profile)
+        {
+            restarts.waiting = !closing;
+        }
+    }
+
+    /// Take the first profile whose start waits
+    /// ([`Self::wait_for_requirements`]) and each of whose `requires`, the
+    /// profiles it requires, has a started session: its index, no longer
+    /// waiting. `None` when none is ready, and once the shutdown step has
+    /// begun.
+    pub fn take_ready<'a>(&mut self, requires: impl Fn(usize) -> &'a [usize]) -> Option<usize>
+    {
+        if self.closing
+        {
+            return None;
+        }
+        let profile = (0..self.restarts.len()).find(|&profile| {
+            self.restarts.get(profile).is_some_and(|r| r.waiting)
+                && requires(profile).iter().all(|&req| self.has_started(req))
+        })?;
+        if let Some(restarts) = self.restarts.get_mut(profile)
+        {
+            restarts.waiting = false;
+        }
+        Some(profile)
+    }
+
+    /// Begin the shutdown step: no open is admitted from now on, every
+    /// restart due is dropped, its restart spent, and every start waiting
+    /// for a profile it requires is dropped.
     pub fn close(&mut self)
     {
         self.closing = true;
         for restarts in &mut self.restarts
         {
             restarts.due_ms = 0;
+            restarts.waiting = false;
         }
     }
 
@@ -746,6 +790,49 @@ mod tests
         assert_eq!(t.take_due_restart(u64::MAX), None);
         assert!(!t.charge_restart(0, 20, 5));
         assert_eq!(t.restarts[0].left, 2);
+    }
+
+    // Defect caught: a boot profile whose start or restart came while a
+    // profile it requires had no started session never started, or started
+    // before that profile had, or twice, or once the shutdown step began.
+    #[test]
+    fn a_waiting_start_is_taken_once_what_it_requires_has_started()
+    {
+        let requirements: [&[usize]; 3] = [&[], &[0], &[0, 1]];
+        let of = |profile: usize| requirements.get(profile).copied().unwrap_or_default();
+        let (mut t, _, _) = tables(8);
+        t.restarts = vec![Restarts::new(1), Restarts::new(1), Restarts::default()];
+        assert_eq!(t.take_ready(of), None, "nothing waits");
+        t.wait_for_requirements(1);
+        t.wait_for_requirements(2);
+        t.wait_for_requirements(9);
+        assert_eq!(t.take_ready(of), None, "profile 0 has no session");
+        let required = t.open_boot(0, 0).unwrap();
+        assert_eq!(t.take_ready(of), None, "profile 0 has not started");
+        t.sessions.get_mut(required).unwrap().started = true;
+        assert_eq!(t.take_ready(of), Some(1));
+        assert_eq!(t.take_ready(of), None, "profile 1 is taken once");
+        let dependent = t.open_boot(1, 0).unwrap();
+        t.sessions.get_mut(dependent).unwrap().started = true;
+        assert_eq!(t.take_ready(of), Some(2));
+        // A restart taken while its requirement is in its own backoff waits,
+        // and its count is not spent again.
+        end(&mut t, required);
+        end(&mut t, dependent);
+        assert!(t.charge_restart(1, 10, 5));
+        assert_eq!(t.take_due_restart(15), Some(1));
+        t.wait_for_requirements(1);
+        assert_eq!(t.take_ready(of), None, "profile 0 is down");
+        assert_eq!(t.restarts[1].left, 0);
+        let required = t.open_boot(0, 0).unwrap();
+        t.sessions.get_mut(required).unwrap().started = true;
+        assert_eq!(t.take_ready(of), Some(1));
+        t.wait_for_requirements(1);
+        t.close();
+        assert!(!t.restarts[1].waiting, "the shutdown drops a waiting start");
+        assert_eq!(t.take_ready(of), None);
+        t.wait_for_requirements(2);
+        assert!(!t.restarts[2].waiting, "nothing waits once closing");
     }
 
     #[test]

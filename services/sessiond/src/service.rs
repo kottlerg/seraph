@@ -363,7 +363,9 @@ impl Sessiond
 
     /// Take a session slot of the profile `profile`, which starts at boot,
     /// with no interface, growing the session table when it has no slot free:
-    /// the key and the slot, pinned for the caller, or why none was taken.
+    /// the key and the slot, pinned for the caller, or why none was taken. A
+    /// profile one of whose requirements has no started session takes none
+    /// and waits for it ([`Tables::wait_for_requirements`]).
     fn take_boot_slot(&self, profile: usize) -> Result<(u64, usize), &'static str>
     {
         let rank = self.loaded.records.get(profile).map_or(0, |r| r.rank);
@@ -373,7 +375,8 @@ impl Sessiond
                 let mut tables = self.tables();
                 if !self.requirements_started(&tables, profile)
                 {
-                    return Err("a profile it requires has no started session");
+                    tables.wait_for_requirements(profile);
+                    return Err("it waits for a profile it requires to start");
                 }
                 match tables.open_boot(profile, rank)
                 {
@@ -436,9 +439,10 @@ impl Sessiond
         }
     }
 
-    /// The boot thread: start every boot profile in start order, then
-    /// restart each session whose profile has a restart due, once the
-    /// pressure level is below critical. Never returns.
+    /// The boot thread: start every boot profile in start order, then start
+    /// each profile whose start waits for one it requires once that one has
+    /// started, and restart each session whose profile has a restart due,
+    /// once the pressure level is below critical. Never returns.
     pub(crate) fn run_boot(&self) -> !
     {
         for &profile in &self.loaded.order
@@ -447,8 +451,8 @@ impl Sessiond
         }
         loop
         {
-            let profile = self.next_restart();
-            // The wait for the level to fall is not charged: the restart is
+            let profile = self.next_start();
+            // The wait for the level to fall is not charged: a restart is
             // spent already, and the backoff has passed.
             while std::os::seraph::memory_pressure()
                 == Some(std::os::seraph::MemoryPressure::Critical)
@@ -463,15 +467,24 @@ impl Sessiond
         }
     }
 
-    /// Wait until a restart is due, and take it: the index of its profile.
-    fn next_restart(&self) -> usize
+    /// Wait until a boot profile's start is due, and take it: the index of
+    /// its profile. A start that waits for a profile it requires is due once
+    /// each has a started session, which [`Self::settle`] notifies; a restart
+    /// once its backoff has passed.
+    fn next_start(&self) -> usize
     {
         loop
         {
             // Read before the lock, which no syscall is made under.
             let now = crate::rounds::now_ms(self.epoch);
             let mut tables = self.tables();
-            if let Some(profile) = tables.take_due_restart(now)
+            let ready = tables.take_ready(|profile| {
+                self.loaded
+                    .records
+                    .get(profile)
+                    .map_or(&[][..], |r| r.requires.as_slice())
+            });
+            if let Some(profile) = ready.or_else(|| tables.take_due_restart(now))
             {
                 return profile;
             }
@@ -740,8 +753,9 @@ impl Sessiond
 
     /// End a request's work on the session `key` names, in `slot`: no longer
     /// busy, started when `settled` says so, its leader's rounds then bounded
-    /// by `sessiond_labels::LEADER_ROUND_DEADLINE_MS` from now, and the
-    /// request's pin given up.
+    /// by `sessiond_labels::LEADER_ROUND_DEADLINE_MS` from now and
+    /// [`Self::changed`] notified, so a start waiting for its profile is
+    /// taken, and the request's pin given up.
     fn settle(&self, key: u64, slot: usize, settled: Settled)
     {
         let started = matches!(settled, Settled::Started);
@@ -759,6 +773,10 @@ impl Sessiond
             {
                 tables.arm(key, deadline);
             }
+        }
+        if started
+        {
+            self.changed.notify_all();
         }
         self.release_session(slot);
     }

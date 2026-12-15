@@ -275,7 +275,7 @@ services/svctest/
         ├── svcmgr.rs          # Handover refused; publish gate; badged SEND; seed-only; round 2;
         │                      #   stray caps
         ├── sessiond.rs        # sessiond's profiles loaded and started at boot; its operator
-        │                      #   interface: profile bindings, a restart, the opt-out, private
+        │                      #   interface: profile bindings, restarts, the opt-out, private
         │                      #   images, gate and registration refusals, a session's leader,
         │                      #   listed jobs, stopped whole
         ├── oom.rs             # Out-of-memory policy: memhog filled until oomd stops it, a
@@ -880,8 +880,11 @@ names another. An open of `unbound` (bound to no interface), `server` (started a
 logs the refused open of `unbound`; an open with no profile name is refused by the gate
 (`Refusal::WordCount`). A stop of the `server` profile's boot session, found among the candidates
 by its rank `rank_session(7)`, is followed within 5 s by a session of it under a new key, and a stop
-of that one, its one restart spent, by none a second later. A job of a `no-opt-out` session, the
-crashme fixture's `declare` mode, is refused `DECLARE_NO_DEBUG` and `DECLARE_NO_CORE`
+of that one, its one restart spent, by none a second later. A stop of the `required` profile's boot
+session (`rank_session(6)`, a 2 s backoff), then of the `dependent` one's (`rank_session(8)`, a
+100 ms backoff), which requires it, is followed within 10 s by a session of each, and sessiond's log
+holds the wait of `dependent`'s restart and its start after `required`'s. A job of a `no-opt-out`
+session, the crashme fixture's `declare` mode, is refused `DECLARE_NO_DEBUG` and `DECLARE_NO_CORE`
 `UNAUTHORIZED`, and one of an operator session is answered `SUCCESS`. Through `caps[29]`, a write
 to a page of its text that the leader of a `private` session (`private_image = yes`), and a leader
 it starts as a job, have run succeeds, since each runs a private copy of its image, while the same

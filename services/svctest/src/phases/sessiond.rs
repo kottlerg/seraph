@@ -44,6 +44,17 @@ const SERVER_RANK: u32 = 7;
 /// far past its profile's 100 ms backoff.
 const RESTART_WAIT: Duration = Duration::from_secs(5);
 
+/// The required profile's rank `r` in the services layer's image policy, by
+/// which svctest finds its session among the candidates.
+const REQUIRED_RANK: u32 = 6;
+
+/// The dependent profile's rank `r` in the services layer's image policy.
+const DEPENDENT_RANK: u32 = 8;
+
+/// How long the requires step waits for both sessions to start again: far
+/// past the required profile's 2 s backoff.
+const REQUIRES_WAIT: Duration = Duration::from_secs(10);
+
 /// The path of the leader fixture, which leads every session of the
 /// services layer.
 pub(super) const LEADER_PATH: &str = "/system/tests/fixtures/programs/leader";
@@ -579,6 +590,7 @@ fn sessiond_phase(caps: &Caps)
     let send = stop_send(caps, phase);
     bindings(caps, operator, phase);
     restart(send, phase);
+    requires_restart(caps, send, phase);
     opt_out(operator, phase);
     private_image(caps.debug_authority, operator, send, phase);
     gates(operator, send, phase);
@@ -667,6 +679,56 @@ fn restart(send: u64, phase: &str)
         server(phase),
         None,
         "{phase}: the server's session started again past its restart limit"
+    );
+}
+
+/// A stop of the `required` profile's boot session, then of the `dependent`
+/// profile's, which requires it: dependent's restart falls due after its
+/// 100 ms backoff, while required waits out its 2 s one, so dependent's start
+/// waits, logged, until required's session has started again, and then
+/// starts. Each restart is the profile's one.
+fn requires_restart(caps: &Caps, send: u64, phase: &str)
+{
+    let session = |rank: u32| {
+        super::svcmgr::list_candidates(send, phase)
+            .into_iter()
+            .find(|c| c.rank == stop_labels::rank_session(rank))
+            .map(|c| c.key)
+    };
+    for (rank, profile) in [(REQUIRED_RANK, "required"), (DEPENDENT_RANK, "dependent")]
+    {
+        let key =
+            session(rank).unwrap_or_else(|| panic!("{phase}: no session of profile {profile}"));
+        let label = super::svcmgr::stop_candidate(send, key);
+        assert_eq!(
+            label,
+            stop_labels::SUCCESS,
+            "{phase}: STOP_CANDIDATE({profile}) replied {label:#x}"
+        );
+    }
+    let started = std::time::Instant::now();
+    while session(REQUIRED_RANK).is_none() || session(DEPENDENT_RANK).is_none()
+    {
+        assert!(
+            started.elapsed() < REQUIRES_WAIT,
+            "{phase}: the sessions of profiles required and dependent did not both start again in {REQUIRES_WAIT:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The log is newest first, so the newest entry of a text is its first.
+    let history = super::procmgr::logd_history(caps.logd_query, None);
+    let newest = |text: &str| history.iter().position(|(_, bytes)| holds(bytes, text));
+    assert!(
+        newest("profile dependent not started: it waits for a profile it requires").is_some(),
+        "{phase}: sessiond logged no wait of profile dependent's restart"
+    );
+    let required = newest("of profile required started at boot");
+    let dependent = newest("of profile dependent started at boot");
+    assert!(
+        required
+            .zip(dependent)
+            .is_some_and(|(required, dependent)| dependent < required),
+        "{phase}: profile dependent started again before the profile it requires"
     );
 }
 

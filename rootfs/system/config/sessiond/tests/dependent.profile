@@ -1,6 +1,10 @@
-# dependent: a session started at boot once required's
+# dependent: a server started at boot once required's has started
 #
-# has started.
+# It is restarted once, 100 ms after its session ends, and only once
+# required's session has started again.
 leader = program /system/tests/fixtures/programs/leader
+preset = server
 start = boot
 requires = required
+restart_limit = 1
+restart_backoff = 100ms

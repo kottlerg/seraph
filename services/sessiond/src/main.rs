@@ -59,7 +59,8 @@
 //! request in hand is done. Each thread calls on its own IPC buffer
 //! ([`calls::call`]) and sends each reply before it waits again. The boot
 //! thread starts the boot profiles, then waits on [`Sessiond::changed`] for
-//! a restart to fall due.
+//! a restart to fall due, or for the profiles a waiting start requires to
+//! start.
 //!
 //! - [`Sessiond::tables`] holds the sessions, the interfaces and each
 //!   profile's restarts. No thread
@@ -177,8 +178,9 @@ struct Sessiond
     /// The sessions, the interfaces and each profile's restarts.
     tables: Mutex<Tables>,
     /// Notified, under no lock, after each session's end and each restart
-    /// charged: the boot thread waits on it for a restart to fall due, and
-    /// the shutdown step for the sessions to end.
+    /// charged, and after each session's start: the boot thread waits on it
+    /// for a restart to fall due or a waiting start's requirements to start,
+    /// and the shutdown step for the sessions to end.
     changed: Condvar,
     /// The death queues and the wait set, with the service endpoint and the
     /// interfaces' end queues as its members.

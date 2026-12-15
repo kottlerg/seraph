@@ -25,6 +25,7 @@
 mod app_create;
 mod app_read;
 mod arch;
+mod client_wait;
 mod crash;
 mod death_queues;
 mod image;
@@ -2493,7 +2494,8 @@ enum ObjectSource
 /// checkpoint, the charge node's handle goes to memmgr with the
 /// registration, and the relay is kept in the child's table entry by
 /// `finalize_creation` on success; every cap of a refused request is
-/// deleted here. Stdio pipe
+/// deleted here, except that a `CREATE_FROM_FILE` refused `BUSY` carries
+/// them back ([`client_wait::ClientWait::admit`]). Stdio pipe
 /// wiring is installed by separate `CONFIGURE_PIPE` IPCs on the returned
 /// `process_handle` between create and `START_PROCESS`.
 fn handle_create(
@@ -2518,7 +2520,6 @@ fn handle_create(
         reply.set_status(procmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    release_caps(caps.extra);
 
     // Resolve the scheduling fields, the name and the argv/env before any
     // resource acquisition. The transferred caps are procmgr's to release on
@@ -2528,17 +2529,23 @@ fn handle_create(
     let Some(mut checked) = checked
     else
     {
-        release_caps(&[
-            caps.source,
-            caps.creator,
-            caps.argv_env,
-            caps.snapshot,
-            caps.relay,
-            caps.charge,
-        ]);
+        release_caps(all_caps);
         reply.set_status(procmgr_errors::INVALID_ARGUMENT);
         return;
     };
+    // A file create waits on the file's server, which its sender chose: it
+    // is admitted under the bound on such requests, or refused `BUSY` with
+    // every cap it delivered, before procmgr releases any of them.
+    let wait = match source
+    {
+        ObjectSource::Module => None,
+        ObjectSource::File => match client_wait::ClientWait::admit(req, ctx, ipc_buf, reply)
+        {
+            Some(wait) => Some(wait),
+            None => return,
+        },
+    };
+    release_caps(caps.extra);
     checked.sched.budget.charge = caps.charge;
 
     let request = CreateRequest {
@@ -2556,6 +2563,8 @@ fn handle_create(
         relay: caps.relay,
     };
     let result = create_child(ctx, request, &mut checked.sched, ipc_buf);
+    // The servers the sender chose are done with: the reply waits on none.
+    drop(wait);
     answer_create(label, result, &caps, checked.sched, ipc_buf, ctx, reply);
 }
 
@@ -2608,18 +2617,19 @@ fn answer_create(
 /// that names the same account, or one memmgr refuses, never another cap
 /// that took the slot. The read and the verification hold no lock. The file
 /// cap is deleted on every path (opened, read and closed first once the
-/// request is admitted), and every cap past it at once. A run the reply
+/// request is admitted), and every cap past it once the request is admitted
+/// or refused otherwise than `BUSY`, a refusal that carries every cap back
+/// ([`client_wait::ClientWait::admit`]). A run the reply
 /// cannot deliver is released to the sender's account here.
 fn handle_read_verified(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let caps = req.caps();
     let file_cap = caps.first().copied().unwrap_or(0);
-    release_caps(caps.get(1..).unwrap_or(&[]));
     let read = process_table::sign_policy::verified_read(req).filter(|_| file_cap != 0);
     let Some(read) = read
     else
     {
-        release_caps(&[file_cap]);
+        release_caps(caps);
         reply.set_status(procmgr_errors::INVALID_ARGUMENT);
         return;
     };
@@ -2631,14 +2641,20 @@ fn handle_read_verified(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, r
         Ok(account) => account,
         Err(code) =>
         {
-            release_caps(&[file_cap]);
+            release_caps(caps);
             reply.set_status(code);
             return;
         }
     };
-    // Counted among the requests waiting on servers their senders chose; a
-    // file read is never refused by the count.
-    let wait = app_read::ClientWait::file(&ctx.client_waits);
+    // The read waits on the file's server, which the sender chose: admitted
+    // under the bound on such requests, or refused `BUSY` with every cap it
+    // delivered, before procmgr releases any of them.
+    let Some(wait) = client_wait::ClientWait::admit(req, ctx, ipc_buf, reply)
+    else
+    {
+        return;
+    };
+    release_caps(caps.get(1..).unwrap_or(&[]));
     let result = image::read_file(
         ctx.self_aspace,
         file_cap,
@@ -3153,9 +3169,9 @@ struct CreateRequest<'a>
 
 /// Read a create's object, `len` bytes from `source_cap` (which the read
 /// takes), once into a buffer granted on the child's `account`: a module's
-/// copy ([`image::read_module`]) or a file's ([`image::read_file`]), the
-/// latter counted among the requests waiting on servers their senders chose
-/// (`process_table::client_waits`), which never refuses it.
+/// copy ([`image::read_module`]) or a file's ([`image::read_file`]), whose
+/// create [`handle_create`] admitted under the bound on the requests waiting
+/// on servers their senders chose ([`client_wait`]).
 ///
 /// # Errors
 ///
@@ -3183,19 +3199,15 @@ fn read_object(
             drop(source_cap);
             buffer
         }
-        ObjectSource::File =>
-        {
-            let _wait = app_read::ClientWait::file(&ctx.client_waits);
-            image::read_file(
-                ctx.self_aspace,
-                source_cap.disarm(),
-                len,
-                account,
-                ipc_buf,
-                image::Shape::BestEffort,
-                Deadline::NONE,
-            )
-        }
+        ObjectSource::File => image::read_file(
+            ctx.self_aspace,
+            source_cap.disarm(),
+            len,
+            account,
+            ipc_buf,
+            image::Shape::BestEffort,
+            Deadline::NONE,
+        ),
     }
 }
 
@@ -3633,7 +3645,7 @@ pub struct ProcmgrCtx
     /// `READ_APP_FILE` reads before it reads a seal.
     pub seal_cache: Mutex<SealCache>,
     /// The requests waiting on servers their senders chose
-    /// (`process_table::client_waits`): app requests, bounded per sender and
-    /// in all, and file creates and verified reads, counted.
+    /// (`process_table::client_waits`, [`client_wait`]): file and app creates,
+    /// verified reads and app file reads, bounded per sender and in all.
     pub client_waits: Mutex<ClientWaits>,
 }

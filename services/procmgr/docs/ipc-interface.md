@@ -2604,7 +2604,7 @@ staged caps and gives the opener's root back its open install.
 | Code | Name | Meaning |
 |---|---|---|
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: no view installer, or a data word or cap count out of bounds |
-| 7 | `INVALID_ARGUMENT` | The round's layout does not hold (an unknown round, flags past `VIEW_FLAGS`, a cap count other than the flags', a named round `unpack_named` refuses, a word or cap on `COMMIT` or `ABORT`), or cap[0] is no process, launcher or job-control handle on procmgr's endpoint |
+| 7 | `INVALID_ARGUMENT` | The round's layout does not hold (an unknown round, flags past `VIEW_FLAGS`, a cap count other than the flags', a named round `unpack_named` refuses, a word or cap on `COMMIT` or `ABORT`, a cap of 0, which the kernel delivers for a cap a revoke freed in transfer), or cap[0] is no process, launcher or job-control handle on procmgr's endpoint |
 | 4 | `INVALID_BADGE` | The installer's root, or the child, names no live process, or one a destroy has begun on |
 | 5 | `ALREADY_STARTED` | The child has started |
 | 13 | `UNAUTHORIZED` | `CREATE_FROM_APP` did not make the child, or it is neither the installer's root nor below it in the process tree |

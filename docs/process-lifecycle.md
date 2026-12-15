@@ -566,9 +566,8 @@ process as a concept below the language runtimes
   `CONTINUE` its release (`SYS_ASPACE_HOLD`, `SYS_ASPACE_RELEASE`): no thread executes a user
   instruction while the space is held, and no park is cancelled, so a call in flight completes and
   returns its outcome after the release
-  ([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_ASPACE_HOLD` (71)). How a stop's hold and a
-  capture's hold of the same space share the kernel's one hold is specified here by #2132 before
-  its code.
+  ([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_ASPACE_HOLD` (71)). A stop and a capture
+  share the kernel's one hold of the space as § Stop and Capture Holds describes.
 - **A process's own SEND.** A process may stop itself (`STOP_SELF`), take the events queued for it
   (`TAKE_EVENTS`), and end with a stated end cause (`EXIT_AS`), which a runtime uses to end as
   another process it stood in for ended.
@@ -576,6 +575,73 @@ process as a concept below the language runtimes
   leader holds the handles of the jobs
   it starts, and passes a job-control handle to whatever presents the job to a person (the PTY
   service from v0.3.0, [#150](https://github.com/kottlerg/seraph/issues/150)).
+
+### Stop and Capture Holds
+
+The kernel keeps at most one hold of an address space, refuses a second with `InvalidState`, and
+records no holder: any holder of a cap with `RIGHTS_AS_HOLD` may release it
+([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_ASPACE_HOLD` (71), § `SYS_ASPACE_RELEASE`
+(72)). procmgr is the only holder of a process's space, since every space cap it hands out is
+derived without `RIGHTS_AS_HOLD`. Two of its actions hold the space: a stop (`STOP`, `STOP_SELF`,
+and `INTERRUPT`'s stop default) and a capture (one `SNAPSHOT` or `CHECKPOINT`,
+[procmgr IPC interface](../services/procmgr/docs/ipc-interface.md) § Label 33: `SNAPSHOT`).
+procmgr takes the kernel's one hold for both and keeps, per process, which of them stands:
+
+- `stop`: the cause of the stop that stands, or none;
+- `capture`: whether a capture stands;
+- `held`: whether procmgr's hold stands.
+
+While no transition of the process is in flight:
+
+1. `held` is true exactly when a stop or a capture stands.
+2. procmgr asks the kernel to hold only a space it does not hold and to release only one it holds,
+   so the kernel refuses none of procmgr's own calls.
+3. A capture is refused `SPACE_HELD` only by another capture. A capture of a stopped process rides
+   the stop's hold and leaves it held at its end.
+4. `CONTINUE` never ends a capture's hold, and a capture's end never ends a stop's hold.
+5. A stop during a capture takes no hold of its own: it is recorded and posted to the observers at
+   once, and the capture's end leaves the space held, so the process sees the stop begin when the
+   capture ends.
+
+Each event is planned from the state, makes its kernel call, if any, and then commits its new
+state:
+
+| Event | State | Kernel call | State after | Answer |
+|---|---|---|---|---|
+| capture begins | `capture` | none | unchanged | `SPACE_HELD` |
+| capture begins | no `capture`, `held` | none | `capture` | the capture runs |
+| capture begins | not `held` | hold | `capture`, `held` | the capture runs |
+| capture ends | `stop` | none | no `capture`, `held` | |
+| capture ends | no `stop` | release | no `capture`, not `held` | |
+| stop | `stop` | none | unchanged | `SUCCESS`, no event |
+| stop | no `stop`, `capture` | none | `stop` | `SUCCESS`, stop event |
+| stop | no `stop`, no `capture` | hold | `stop`, `held` | `SUCCESS`, stop event |
+| continue | no `stop` | none | unchanged | `SUCCESS`, no event |
+| continue | `stop`, `capture` | none | no `stop` | `SUCCESS`, continue event |
+| continue | `stop`, no `capture` | release | no `stop`, not `held` | `SUCCESS`, continue event |
+
+The transitions of one process are made one at a time: while one is between its plan and its
+commit, the next waits for that commit, and no lock is held across the kernel call. A capture is a
+transition when it begins and another when it ends, not across its reads, so a stop or a continue
+during a capture waits for one transition at most. The kernel's hold returns once every thread of
+the space has left its CPU, within the latency of `SYS_THREAD_STOP`.
+
+procmgr answers a refused kernel call without changing the state. A hold refused because the space
+ended answers `INVALID_BADGE`. A hold refused with `InvalidState`, by a hold procmgr did not take,
+which none can be while `RIGHTS_AS_HOLD` stays procmgr's, answers `SPACE_HELD`. A release the
+kernel refuses, of a space whose teardown began or that no hold holds, commits as made.
+
+An end takes no transition: the teardown removes the process's entry and the space ends, held or
+not. A transition in flight across an end finds the entry gone at its commit, releases a hold its
+call took, and answers `INVALID_BADGE`. procmgr posts a stop or a continue to the process's
+observers at its commit, under the process table's lock, so each observer receives them in the
+order of the transitions. The end takes the observers out of the entry in the same critical section
+that ends it, and posts the end to them after, so no stop or continue follows the end.
+
+`STOP_SELF` arrives while its sender is parked in its call. procmgr holds the sender's space, then
+replies; the kernel deposits the reply in the parked thread, which returns only after a release.
+During a capture, the stop joins the capture's hold. After a stop that came first, nothing changes
+and the stop's cause stays the first one's. Either way the sender returns after a `CONTINUE`.
 
 ---
 

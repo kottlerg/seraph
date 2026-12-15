@@ -3045,9 +3045,9 @@ are all already `Exited` and off-CPU, except one left `current` on a CPU that
 `fatal` halted: the re-entry then spins forever on the CPU that drains it.
 
 *AddressSpace root free.* `current` changing hands is not enough for an
-`AddressSpace`: the CPU switching away clears its `active_cpus` bit and loads
-the next root only afterwards, outside the locks (`schedule()`'s address-space
-switch). The `AddressSpace` arm therefore also spins in
+`AddressSpace`: the CPU switching away loads the kernel root and only then
+clears its `active_cpus` bit, after the hand-off and outside the locks
+(`schedule()`'s address-space switch). The `AddressSpace` arm therefore also spins in
 `wait_until_aspace_inactive` (breadcrumb `dealloc:as-active`) until
 `active_cpus` is empty before freeing the root page table; nothing can set a
 bit anew, because every bound thread is `Exited` and off every run queue and

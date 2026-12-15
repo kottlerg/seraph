@@ -622,10 +622,18 @@ context_switch(current_tcb, next_tcb):
     //     stack (memory-internals.md § Kernel Stack Guards).
     mm::stack_guard::flush_before_run(next_tcb.guard_epoch)
 
-    // 2. Switch address space if different.
+    // 2. Switch address space if different. A CPU's bit in a space's
+    //    active_cpus (TLB shootdown targets, and the teardown's wait before it
+    //    frees the root) is set whenever the space's root can be in its
+    //    CR3/satp: leaving a space loads the kernel root before clearing the
+    //    bit, entering one sets the bit before activating it.
     if current_tcb.address_space != next_tcb.address_space:
-        arch::current::paging::activate(next_tcb.address_space.root_phys)
-        // Update active_cpus on both address spaces (for TLB shootdown tracking)
+        if current_tcb.address_space != null:
+            arch::current::paging::write_satp_no_fence(kernel_root)
+            current_tcb.address_space.mark_inactive_on_cpu(cpu)
+        if next_tcb.address_space != null:
+            next_tcb.address_space.mark_active_on_cpu(cpu)
+            next_tcb.address_space.activate()
 
     // 2b. Extended state (§ What Gets Saved and Restored): save current_tcb's
     //     live registers, then, after the Acquire of next_tcb's context_saved,

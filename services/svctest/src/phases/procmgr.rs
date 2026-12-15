@@ -1361,6 +1361,12 @@ const ADMIT_WAIT: Duration = Duration::from_secs(5);
 ///   ([`expect_busy_returns`]);
 /// - a child of svctest, another sender ([`busy_sibling_child_main`]), has a
 ///   `CREATE_FROM_FILE` and a `READ_VERIFIED` admitted.
+/// - the child then holds a create of its own, so two senders outside the
+///   system reserve hold a request each, as many as the bound admits from
+///   outside it, and the reserve-creator fixture, a sender in the reserve,
+///   still has a `CREATE_FROM_FILE` admitted and served
+///   (`critical_creates::reserve_create_once`; skipped when the fixture set
+///   does not stage it).
 ///
 /// The server then refuses the held `FS_SESSION`, the held create fails with
 /// `IO_ERROR`, and svctest's own two requests are admitted again. Last, a
@@ -1378,14 +1384,14 @@ const ADMIT_WAIT: Duration = Duration::from_secs(5);
 /// a second bound.
 pub fn procmgr_concurrent_spawn_phase(_: &Caps)
 {
-    use std::io::Write;
     use std::process::{Command, Stdio};
 
     // The second sender starts before svctest holds a request: its spawn is
     // one of svctest's own creates.
-    let mut sibling = Command::new("/system/tests/svctest")
+    let sibling = Command::new("/system/tests/svctest")
         .arg(BUSY_SIBLING_ROLE)
         .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .spawn()
         .expect("procmgr_concurrent_spawn: spawning the second sender failed");
 
@@ -1409,20 +1415,7 @@ pub fn procmgr_concurrent_spawn_phase(_: &Caps)
         );
     }
 
-    sibling
-        .stdin
-        .take()
-        .expect("procmgr_concurrent_spawn: the second sender has no stdin")
-        .write_all(b"go\n")
-        .expect("procmgr_concurrent_spawn: starting the second sender failed");
-    let status = sibling
-        .wait()
-        .expect("procmgr_concurrent_spawn: waiting for the second sender failed");
-    assert!(
-        status.success(),
-        "the second sender exited {status}: a request of another sender was refused or failed \
-         beside svctest's held create"
-    );
+    second_sender_beside_held(sibling);
 
     held.refuse();
     expect_admitted(
@@ -1472,8 +1465,67 @@ pub fn procmgr_concurrent_spawn_phase(_: &Caps)
     }
 }
 
-/// A `READ_VERIFIED` of `len` bytes in the data role, carrying `caps`: the
-/// file cap first.
+/// Run [`procmgr_concurrent_spawn_phase`]'s second sender (`sibling`,
+/// [`busy_sibling_child_main`]) while svctest holds a create: start it, wait
+/// for it to hold a create of its own, check that a reserve sender is still
+/// admitted, release it, and check that it exited 0.
+fn second_sender_beside_held(mut sibling: std::process::Child)
+{
+    use std::io::Write;
+
+    let mut to_sibling = sibling
+        .stdin
+        .take()
+        .expect("procmgr_concurrent_spawn: the second sender has no stdin");
+    to_sibling
+        .write_all(b"go\n")
+        .expect("procmgr_concurrent_spawn: starting the second sender failed");
+    let mut from_sibling = std::io::BufReader::new(
+        sibling
+            .stdout
+            .take()
+            .expect("procmgr_concurrent_spawn: the second sender has no stdout"),
+    );
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut from_sibling, &mut line)
+        .expect("procmgr_concurrent_spawn: reading the second sender failed");
+    assert_eq!(
+        line, "held\n",
+        "the second sender did not report its held create: a request of another sender was \
+         refused or failed beside svctest's held create"
+    );
+    // Two senders outside the system reserve now hold a request each, as many
+    // as the bound admits from outside it: a reserve sender is still admitted.
+    match super::critical_creates::reserve_create_once("procmgr_concurrent_spawn")
+    {
+        Some(label) => assert_eq!(
+            label,
+            ipc::procmgr_errors::SUCCESS,
+            "a reserve sender's CREATE_FROM_FILE beside two held requests of senders outside \
+             the reserve replied {label}, not SUCCESS"
+        ),
+        None => super::fixtures::skip(
+            "procmgr_concurrent_spawn (reserve place)",
+            svctest_fixtures::Fixture::ReserveCreator,
+        ),
+    }
+    to_sibling
+        .write_all(b"release\n")
+        .expect("procmgr_concurrent_spawn: releasing the second sender failed");
+    drop(to_sibling);
+    let status = sibling
+        .wait()
+        .expect("procmgr_concurrent_spawn: waiting for the second sender failed");
+    assert!(
+        status.success(),
+        "the second sender exited {status}: a request of another sender was refused or failed \
+         beside svctest's held create"
+    );
+}
+
+/// A `READ_VERIFIED` of `len` bytes in the data role, under the canonical
+/// install path of svctest's signed fixture, so that procmgr's checks admit
+/// it, carrying `caps`: the file cap first.
 fn verified_read_request(len: u64, caps: &[u64]) -> ipc::IpcMessage
 {
     use ipc::procmgr_labels::{
@@ -1487,7 +1539,7 @@ fn verified_read_request(len: u64, caps: &[u64]) -> ipc::IpcMessage
     let builder = ipc::with_name_block(
         builder,
         READ_VERIFIED_NAME_WORD,
-        b"verified.dat",
+        super::verified_read::VERIFIED_PATH.as_bytes(),
         CREATE_NAME_MAX,
     )
     .expect("a verified-read name is nonempty and within CREATE_NAME_MAX");
@@ -1772,8 +1824,10 @@ impl SessionStall
 /// svctest, which holds a request of its own, writes a line to its stdin, it
 /// sends procmgr a `CREATE_FROM_FILE` and a `READ_VERIFIED`, each on a file
 /// server of its own, and checks that procmgr admits both
-/// ([`expect_admitted`]): the bound counts senders apart. Exits 0 when both
-/// were admitted, and panics otherwise.
+/// ([`expect_admitted`]): the bound counts senders apart. It then holds a
+/// create of its own ([`SessionStall`]), writes `held` to its stdout, and
+/// once svctest writes a second line refuses it. Exits 0 when every request
+/// was admitted and the held create failed as refused, and panics otherwise.
 fn busy_sibling_child_main() -> !
 {
     let mut line = String::new();
@@ -1796,6 +1850,20 @@ fn busy_sibling_child_main() -> !
         |node| verified_read_request(STALLED_FILE_SIZE, &[node]),
         "another sender's READ_VERIFIED beside svctest's held create",
     );
+    let held = SessionStall::start();
+    {
+        use std::io::Write;
+        let mut out = std::io::stdout();
+        out.write_all(b"held\n")
+            .and_then(|()| out.flush())
+            .expect("busy sibling: reporting its held create failed");
+    }
+    line.clear();
+    let read = std::io::stdin()
+        .read_line(&mut line)
+        .expect("busy sibling: reading stdin failed");
+    assert_ne!(read, 0, "busy sibling: svctest never released it");
+    held.refuse();
     std::process::exit(0);
 }
 

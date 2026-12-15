@@ -1,6 +1,7 @@
 # /system/tests/svctest reserve-creator — svctest's fixture for a reserve creator's
 # create while memory is critical (services/svctest/README.md, phase
-# logd_reserve).
+# logd_reserve), and the reserve sender procmgr admits beside a full count of
+# senders outside the reserve (phase procmgr_concurrent_spawn).
 #
 # Recipe lives under /system/config/svcmgr/tests/, which svcmgr does NOT scan.
 # Co-staged with svctest (services-surface harness) by

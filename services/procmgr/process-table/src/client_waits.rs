@@ -42,10 +42,13 @@
 //! that asks again after that is queued last.
 //!
 //! So a request of a tree that holds no place, whose senders go on asking, is
-//! admitted before any tree queued after its own, and after at most one
-//! request of each tree queued before it: no tree, whatever its senders do,
-//! holds it off for more than one of that tree's requests, and while fewer
-//! than [`OTHERS_MAX`] other trees hold a place it is admitted at once.
+//! admitted after at most one request of each tree queued before its own,
+//! beside the fatal services' requests, and no tree queued after its own is
+//! admitted while its own is refused: no tree, whatever its senders do, holds
+//! it off for more than one of that tree's requests. While fewer than
+//! [`OTHERS_MAX`] other trees hold a place, fewer than [`WAITS_MAX`]
+//! requests are in flight in all, and no tree is queued, it is admitted at
+//! once.
 //!
 //! A refusal gives the request's capabilities back ([`refuse_busy`]) and
 //! keeps none of them.

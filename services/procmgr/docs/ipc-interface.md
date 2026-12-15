@@ -270,9 +270,10 @@ procmgr bounds these requests per client and per process tree as well
   entry per tree, and trees are bounded by the process table, since only a create by a fatal
   service or on a session creator makes one; a service svcmgr restarts is a new process with a new
   tree, and the old tree's entry expires. So a request of a tree that holds no place, whose senders
-  go on asking, is admitted after at most one request of each tree queued before its own, and at
-  once while fewer than `OTHERS_MAX` other trees hold a place and none is queued. Each of those
-  requests holds its place for a bounded time: `FILE_REQUEST_DEADLINE_MS` for a file create or a
+  go on asking, is admitted after at most one request of each tree queued before its own, beside
+  the fatal services' requests, and at once while fewer than `OTHERS_MAX` other trees hold a place,
+  fewer than `WAITS_MAX` requests are in flight in all, and no tree is queued. Each request holds
+  its place for a bounded time: `FILE_REQUEST_DEADLINE_MS` for a file create or a
   verified read (below), `APP_REQUEST_DEADLINE_MS` for an app's read or create (§ Label 38), and
   the bounds of § Label 33 and § Label 35 for a capture.
 - **The file read's deadline.** A `CREATE_FROM_FILE` or a `READ_VERIFIED` of a sender other than
@@ -323,9 +324,11 @@ svctest's `procmgr_capture_bound` phase holds a `SNAPSHOT` of a quiesced child, 
 authority, and a `CHECKPOINT` on the child's process handle, each on an account svctest serves that
 leaves procmgr's `REQUEST_MEMORY_CAPS` unanswered. While they are held, a second `SNAPSHOT` on the
 authority and a second `CHECKPOINT` on the handle are refused `BUSY` by their senders' bound, and
-svctest's own file create by the other senders' places, each refusal carrying back the request's
-caps and leaving procmgr no copy; std's `checkpoint::take` of the child, refused meanwhile, is
-admitted and captures the child once the held `CHECKPOINT` fails on its account's refusal.
+svctest's own file create by its tree's place, which the `CHECKPOINT`, counted under svctest's
+child, holds, each refusal carrying back the request's caps and leaving procmgr no copy (the other
+senders' places are shown by `procmgr_concurrent_spawn`, above); std's `checkpoint::take` of the
+child, refused meanwhile, is admitted and captures the child once the held `CHECKPOINT` fails on its
+account's refusal.
 
 ### Label 1: `CREATE_PROCESS`
 
@@ -1005,8 +1008,8 @@ cap and on its open (`FS_SESSION`, `FS_OPEN`, `FS_READ_MEMORY`, `FS_RELEASE_MEMO
 answered by then fails the create with `IO_ERROR`, as a refused one does (so does a read of a sender
 other than the fatal services that passes `FILE_REQUEST_DEADLINE_MS` in all), and an unanswered
 release or close is given up as a failed one is. procmgr makes no further read of the file once one
+has failed or gone unanswered, so a server that stops answering costs the create one such wait on
 its reads. The create is one of the requests that wait on a sender's server, admitted after
-reads. The create is one of the requests that wait on a sender's server, admitted after
 `CREATE_PROCESS`'s checks or refused `BUSY` with its caps (§ Requests that wait on a sender's
 server).
 

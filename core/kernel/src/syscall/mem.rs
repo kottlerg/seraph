@@ -1355,13 +1355,13 @@ pub fn sys_aspace_harvest(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 // ── SYS_ASPACE_HOLD / SYS_ASPACE_RELEASE ──────────────────────────────────────
 
 /// Resolve the `AddressSpace` capability `idx` of the calling thread, which
-/// must carry `CONTROL`: the caller, the pinned slot, and the space.
+/// must carry `HOLD`: the caller, the pinned slot, and the space.
 ///
 /// # Errors
 /// `InvalidCapability` for no caller or a slot that names no `AddressSpace`,
-/// `InsufficientRights` for a capability without `CONTROL`.
+/// `InsufficientRights` for a capability without `HOLD`.
 #[cfg(not(test))]
-fn lookup_control_aspace(
+fn lookup_hold_aspace(
     idx: u64,
 ) -> Result<
     (
@@ -1386,7 +1386,7 @@ fn lookup_control_aspace(
     let cspace = unsafe { (*caller).cspace };
     // SAFETY: cspace is the calling thread's; lookup_cap validates the index,
     // tag and rights, and pins the slot's object.
-    let slot = unsafe { super::lookup_cap(cspace, idx, AsRights::CONTROL) }?;
+    let slot = unsafe { super::lookup_cap(cspace, idx, AsRights::HOLD) }?;
     let obj = slot.object.ok_or(SyscallError::InvalidCapability)?;
     // SAFETY: tag confirmed AddressSpace; the slot pins the object for the
     // call.
@@ -1409,7 +1409,7 @@ pub fn sys_aspace_hold(tf: UserFrame) -> Result<u64, SyscallError>
 {
     use crate::sched::hold::{HoldOutcome, hold_space};
 
-    let (caller, slot, aspace) = lookup_control_aspace(tf.arg(0))?;
+    let (caller, slot, aspace) = lookup_hold_aspace(tf.arg(0))?;
     // A thread cannot hold its own space: the hold would wait for itself.
     // SAFETY: caller is the running thread's valid TCB; address_space is
     // read-only after creation.
@@ -1446,7 +1446,7 @@ pub fn sys_aspace_hold(tf: UserFrame) -> Result<u64, SyscallError>
 #[cfg(not(test))]
 pub fn sys_aspace_release(tf: UserFrame) -> Result<u64, SyscallError>
 {
-    let (_caller, _slot, aspace) = lookup_control_aspace(tf.arg(0))?;
+    let (_caller, _slot, aspace) = lookup_hold_aspace(tf.arg(0))?;
     // SAFETY: `_slot` pins the space for the call; no lock is held.
     if unsafe { crate::sched::hold::release_space(aspace) }
     {

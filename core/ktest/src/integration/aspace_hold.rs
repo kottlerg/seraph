@@ -36,7 +36,7 @@
 //! - Deadline during the hold (F): a call whose timeout expires during the
 //!   hold reports it only after the release.
 //! - Own space (H): a thread's hold of its own space, through a capability
-//!   with Control, is refused with `InvalidArgument` and leaves the space
+//!   with Hold, is refused with `InvalidArgument` and leaves the space
 //!   free; a kernel that let it through would wait for its own caller.
 //! - Teardown (G): deleting the last cap of a held space kills its thread.
 

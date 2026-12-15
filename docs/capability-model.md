@@ -255,9 +255,15 @@ A capability to a process's virtual address space. Rights:
   their physical addresses); minted on init's kernel-created address space and,
   for an address space retyped later, only when its Memory cap carries `Phys`
 - **Control** — may register terminal-end death observers
-  (`aspace_bind_notification`) and hold and release the space's threads
-  (`SYS_ASPACE_HOLD`, `SYS_ASPACE_RELEASE`); held by the space's creator and masked out of
-  copies handed to components that only map into the space
+  (`aspace_bind_notification`); held by the space's creator and by the process's own copy,
+  and masked out of copies handed to components that only map into the space
+- **Hold** — may hold and release the space's threads (`SYS_ASPACE_HOLD`,
+  `SYS_ASPACE_RELEASE`); minted on the creator's capability, and carried only by it and the
+  copies the creator keeps for itself. Every copy a creator hands to another process, the
+  process whose space it is included, is taken with `RIGHTS_AS_DELEGATE` (every right but
+  Hold) or a narrower mask, so no process holds or releases its own space, nor can any process
+  it passes its copy to: procmgr alone holds a child's space (its captures), and init alone
+  holds memmgr's and procmgr's
 
 The kernel holds implicit authority over all address spaces; this capability is
 what allows userspace memory managers to manage mappings on behalf of a process.
@@ -1037,7 +1043,7 @@ SYS_CAP_CREATE_NOTIFICATION(memory)           → notification_cap (Notify + Wai
 SYS_CAP_CREATE_EVENT_Q(memory, capacity)      → queue_cap        (Post + Recv)
 SYS_CAP_CREATE_THREAD(memory, aspace, cspace, sched, priority)
                                               → thread_cap       (Control + Observe + Upcall)
-SYS_CAP_CREATE_ASPACE(memory, augment, pages) → aspace_cap       (Map + Control [+ Read])
+SYS_CAP_CREATE_ASPACE(memory, augment, pages) → aspace_cap       (Map + Control + Hold [+ Read])
 SYS_CAP_CREATE_CSPACE(memory, augment, pages) → cspace_cap       (Insert + Delete + Derive)
 SYS_CAP_CREATE_WAIT_SET(memory)               → wait_set_cap     (Modify + Wait)
 ```

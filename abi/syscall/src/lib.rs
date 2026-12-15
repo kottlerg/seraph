@@ -1851,8 +1851,12 @@ const _: () = assert!(MAP_EXECUTABLE == RIGHTS_MEM_EXECUTE);
 //
 // The exit reason is the value a death notification delivers (the payload word
 // of its two-word entry) when a thread dies or an address space ends. It is a single flat
-// space partitioned into disjoint ranges, kernel-owned so userspace can never
-// forge a fault or kill reason:
+// space partitioned into disjoint ranges. No exit code a process gives records a
+// fault or kill reason: `SYS_ASPACE_EXIT` saturates its code into the voluntary
+// range. Object teardown records `EXIT_KILLED` for the threads a process's own
+// `EXIT_AS` leaves running too, and procmgr posts it for an `EXIT_AS` end not
+// stated as a voluntary exit
+// (docs/process-lifecycle.md § Exit reason):
 //
 //   | Reason            | Class               | Meaning                            |
 //   |-------------------|---------------------|------------------------------------|
@@ -1865,7 +1869,9 @@ const _: () = assert!(MAP_EXECUTABLE == RIGHTS_MEM_EXECUTE);
 //   | `0x2000`          | Killed              | `EXIT_KILLED`: recorded by         |
 //   |                   |                     | object teardown (not posted by     |
 //   |                   |                     | it); posted by procmgr for a       |
-//   |                   |                     | process a destroy tore down        |
+//   |                   |                     | process a destroy tore down, and   |
+//   |                   |                     | for an `EXIT_AS` end not stated    |
+//   |                   |                     | as a voluntary exit                |
 //
 // This is a Seraph-native encoding, not POSIX: exit codes are not 8-bit
 // `WEXITSTATUS`-truncated, and faults are native fault classes, not signals.

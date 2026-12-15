@@ -46,7 +46,7 @@
 //! - `tightened`: an unsigned request setting `enrolment = signed` and
 //!   `debug_knobs_refused`, alone; confirmed and applied.
 //! - `knobs-refused`: the `nokaslr` knob staged, which the lock refuses, so
-//!   the kernel still logs a non-zero slide; and an unsigned request adding
+//!   the kernel still logs its image randomized; and an unsigned request adding
 //!   `H`'s root, which `enrolment = signed` refuses unasked.
 //! - `lock-root`: a request naming `E`'s root as `lock_root`, signed by `R`;
 //!   applied.
@@ -124,8 +124,18 @@ const SKIPPED: &str = "boot: trust request: changes nothing (already applied); s
 /// a boot's substituted request and key files land.
 const ESP_VENDOR: &str = "esp/EFI/seraph";
 
-/// The kernel's line of its layout (`core/kernel/src/main.rs`).
+/// The kernel's line of its layout, the last of its KASLR report
+/// (`report_kaslr` in `core/kernel/src/main.rs`), so a log that holds it
+/// holds the report's other lines.
 const KASLR_LINE: &str = "kaslr: slide=";
+
+/// The start of the kernel's line of where its image is: randomized, or at
+/// its link base and why.
+const KASLR_IMAGE: &str = "kaslr: image ";
+
+/// The kernel's line when its image took the bootloader's drawn slide,
+/// whichever slot the draw selected, slot 0 among them.
+const KASLR_RANDOMIZED: &str = "kaslr: image randomized";
 
 /// The kernel's line when the `nokaslr` knob disabled its layout's
 /// randomization.
@@ -642,29 +652,33 @@ fn run_boot(
         let log = dir.join(format!("{}.log", boot.name));
         let text =
             fs::read_to_string(&log).with_context(|| format!("reading {}", log.display()))?;
-        slide_randomized(&text)?;
+        image_randomized(&text)?;
     }
     Ok(())
 }
 
-/// That the kernel's log `text` shows a randomized layout: no line of the
-/// `nokaslr` knob, and a non-zero slide.
-fn slide_randomized(text: &str) -> Result<()>
+/// That the kernel's log `text` shows a randomized image: no line of the
+/// `nokaslr` knob, and the kernel's line that its image took the drawn slide.
+/// The slide itself is not judged: 0 is one of the slots a draw can select.
+fn image_randomized(text: &str) -> Result<()>
 {
     if text.contains(KASLR_DISABLED)
     {
         bail!("the kernel logged {KASLR_DISABLED:?} under a lock that refuses the knob");
     }
-    let slide = text
-        .lines()
-        .find_map(|line| line.split(KASLR_LINE).nth(1))
-        .and_then(|rest| rest.split_whitespace().next())
-        .context("the kernel logged no layout")?;
-    if slide == "0x0"
+    if text.contains(KASLR_RANDOMIZED)
     {
-        bail!("the kernel's slide is 0 under a lock that refuses the nokaslr knob");
+        return Ok(());
     }
-    Ok(())
+    let image = text
+        .lines()
+        .find_map(|line| line.split_once(KASLR_IMAGE))
+        .map(|(_, rest)| rest.trim_end())
+        .context("the kernel logged no line of where its image is")?;
+    bail!(
+        "the kernel logged \"{KASLR_IMAGE}{image}\", not {KASLR_RANDOMIZED:?}, under a lock that \
+         refuses the nokaslr knob"
+    );
 }
 
 /// The case's boots, their objects built under `dir` from the sysroot a pack
@@ -1432,7 +1446,8 @@ mod tests
 
     // Defect caught: a machine_id read from another line or cut short, so
     // every loosening names another machine and the case fails where the
-    // bootloader is right; or a knob boot passed with the knob applied.
+    // bootloader is right; a knob boot passed with the knob applied; or one
+    // failed because its drawn slide was slot 0.
     #[test]
     fn the_logs_are_read_as_the_bootloader_and_kernel_write_them()
     {
@@ -1450,13 +1465,28 @@ mod tests
         logged_machine_id(&log).unwrap_err();
         fs::remove_dir_all(&dir).unwrap();
 
-        slide_randomized("[kernel] kaslr: slide=0x1f200000 image_base=0x1 dm_base=0x2").unwrap();
-        assert!(slide_randomized("[kernel] kaslr: slide=0x0 image_base=0x1 dm_base=0x2").is_err());
+        image_randomized(
+            "[kernel] kaslr: image randomized, entropy=fw-rng\n[kernel] kaslr: slide=0x1f200000",
+        )
+        .unwrap();
+        // Slot 0 is a draw like any other.
+        image_randomized(
+            "[kernel] kaslr: image randomized, entropy=fw-rng\n[kernel] kaslr: slide=0x0",
+        )
+        .unwrap();
+        let unrandomized = image_randomized(
+            "[kernel] kaslr: image at link base, reason=no-entropy\n[kernel] kaslr: slide=0x0",
+        )
+        .unwrap_err();
         assert!(
-            slide_randomized("kaslr: disabled by knob\nkaslr: slide=0x200000 image_base=0x1")
+            unrandomized.to_string().contains("reason=no-entropy"),
+            "{unrandomized}"
+        );
+        assert!(
+            image_randomized("kaslr: disabled by knob\nkaslr: image randomized, entropy=fw-rng")
                 .is_err()
         );
-        assert!(slide_randomized("no layout").is_err());
+        assert!(image_randomized("no layout").is_err());
     }
 
     // Defect caught: an enrolled root trusted for fewer roles than its

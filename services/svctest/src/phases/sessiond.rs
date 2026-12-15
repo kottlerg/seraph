@@ -706,30 +706,42 @@ fn requires_restart(caps: &Caps, send: u64, phase: &str)
             "{phase}: STOP_CANDIDATE({profile}) replied {label:#x}"
         );
     }
+    // The log is newest first, so the newest entry of a text is its first,
+    // and a lower position a later entry. The wait ends on the log line of
+    // dependent's start after its wait, which the boot thread writes once the
+    // start is settled, so the session is listed by then too.
     let started = std::time::Instant::now();
-    while session(REQUIRED_RANK).is_none() || session(DEPENDENT_RANK).is_none()
+    let (wait, required, dependent) = loop
     {
+        let history = super::procmgr::logd_history(caps.logd_query, None);
+        let newest = |text: &str| history.iter().position(|(_, bytes)| holds(bytes, text));
+        let wait = newest("profile dependent not started: it waits for a profile it requires");
+        let dependent = newest("of profile dependent started at boot");
+        if let Some((wait, dependent)) = wait.zip(dependent).filter(|&(w, d)| d < w)
+        {
+            break (
+                wait,
+                newest("of profile required started at boot"),
+                dependent,
+            );
+        }
         assert!(
             started.elapsed() < REQUIRES_WAIT,
-            "{phase}: the sessions of profiles required and dependent did not both start again in {REQUIRES_WAIT:?}"
+            "{phase}: sessiond logged no wait of profile dependent's restart followed by its start in {REQUIRES_WAIT:?}"
         );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    // The log is newest first, so the newest entry of a text is its first.
-    let history = super::procmgr::logd_history(caps.logd_query, None);
-    let newest = |text: &str| history.iter().position(|(_, bytes)| holds(bytes, text));
+        std::thread::sleep(Duration::from_millis(100));
+    };
     assert!(
-        newest("profile dependent not started: it waits for a profile it requires").is_some(),
-        "{phase}: sessiond logged no wait of profile dependent's restart"
-    );
-    let required = newest("of profile required started at boot");
-    let dependent = newest("of profile dependent started at boot");
-    assert!(
-        required
-            .zip(dependent)
-            .is_some_and(|(required, dependent)| dependent < required),
+        required.is_some_and(|required| dependent < required && required < wait),
         "{phase}: profile dependent started again before the profile it requires"
     );
+    for (rank, profile) in [(REQUIRED_RANK, "required"), (DEPENDENT_RANK, "dependent")]
+    {
+        assert!(
+            session(rank).is_some(),
+            "{phase}: profile {profile} has no session after its restart"
+        );
+    }
 }
 
 /// A job of a session whose profile sets `debug_opt_out = no` is refused

@@ -11,7 +11,11 @@ by which sessiond finds, makes and refuses the owner of a machine profile or a s
 The crate implements every rule below. sessiond derives each image profile's owner at load, and
 reads the registry once at start and logs each damaged record. It loads no machine profile and no
 space yet, so it reserves no owner, finds and makes none, and writes no record (design intent; not
-yet implemented, [#2156](https://github.com/kottlerg/seraph/issues/2156)).
+yet implemented, [#2156](https://github.com/kottlerg/seraph/issues/2156)). No sessiond recipe asks
+for its state directory yet, so `/data/machine/state/sessiond` is absent and the read finds no
+file, the registry of no owner; the first write makes the directory, through the recipe's
+`state = yes` once every image holds `/data/machine/state` (design intent; not yet implemented,
+[#2156](https://github.com/kottlerg/seraph/issues/2156)).
 
 ---
 
@@ -38,8 +42,9 @@ name, or one name defined under two roots, are different owners.
 ## File Format
 
 The registry is the file `/data/machine/state/sessiond/owners` (`PATH`), in sessiond's state
-directory. It holds records only, with no header, so no damaged byte refuses more than the owner of
-the record it lies in. An empty file, or no file, is a registry with no owner.
+directory, which no recipe makes yet (§ Implementation Status). It holds records only, with no
+header, so no damaged byte refuses more than the owner of the record it lies in. An empty file, or
+no file, is a registry with no owner.
 
 Each record is `RECORD_SIZE` (256) bytes, so every record lies within one 512-byte sector and a
 damaged sector damages whole records. The file holds at most `RECORDS_MAX` (1024) records. Integers

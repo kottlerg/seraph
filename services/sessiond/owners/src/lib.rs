@@ -34,7 +34,9 @@ mod registry;
 pub use registry::{Attached, Damaged, Refusal, Registry, admit_machine_profile};
 
 /// The registry's path, in sessiond's state directory
-/// (services/svcmgr/docs/service-definitions.md § `state`).
+/// (services/svcmgr/docs/service-definitions.md § `state`), which no
+/// sessiond recipe asks for yet, so the file is absent (design intent; not
+/// yet implemented, #2156).
 pub const PATH: &str = "/data/machine/state/sessiond/owners";
 
 /// The size of one record in bytes. Every record lies within one 512-byte

@@ -1704,7 +1704,8 @@ impl<'a> ReadAppFileRequest<'a>
 /// for an interpreted entry it verifies the interpreter's seal under the
 /// root pin and identifier the entry names, requires the entry it names to be
 /// marked `interpreter`, and runs that entry's executable. A hidden entry is
-/// created only for a creator whose recorded identity is the app's, and
+/// created only for a creator whose recorded identity is the app's, or on a
+/// [`SESSION_CREATOR`] carrying [`SESSION_RIGHT_HIDDEN_ENTRY`], and
 /// [`CREATE_APP_OWN_PROGRAM`] only for a creator with a recorded identity,
 /// whose app it names. procmgr records the identity on the child
 /// ([`QUERY_IDENTITY`]).
@@ -1718,9 +1719,11 @@ impl<'a> ReadAppFileRequest<'a>
 /// Refusals: `INVALID_ARGUMENT` for a request that does not decode
 /// or sets a refused or reserved flag, or an executable's line of zero bytes
 /// or longer than [`READ_VERIFIED_IMAGE_MAX`]; `UNAUTHORIZED` from a creator
-/// whose signature policy does not hold the app role, and for a hidden entry
-/// or a program path from another identity; `procmgr_errors::BUSY` as for
-/// [`READ_VERIFIED`]; `SIGNATURE_REFUSED`, `procmgr_errors::SEAL_MISMATCH`,
+/// whose signature policy does not hold the app role, for a hidden entry
+/// from another identity on no [`SESSION_CREATOR`] carrying
+/// [`SESSION_RIGHT_HIDDEN_ENTRY`], and for a program path from another
+/// identity; `procmgr_errors::BUSY` as for [`READ_VERIFIED`];
+/// `SIGNATURE_REFUSED`, `procmgr_errors::SEAL_MISMATCH`,
 /// `procmgr_errors::FILE_MISMATCH`, `procmgr_errors::NOT_IN_SEAL` and
 /// `procmgr_errors::INTERPRETER_REFUSED`; and the create's codes. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 39: `CREATE_FROM_APP`.

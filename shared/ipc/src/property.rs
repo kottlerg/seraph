@@ -360,8 +360,8 @@ fn messages_hold(words: &[u64], shape: u64)
     }
 }
 
-/// Each data word read as an input event word, a PCI function word and a
-/// badge of a verb-gated endpoint, and its top byte, next two bytes and whole
+/// Each data word read as an input event word, an observer event's payload,
+/// a PCI function word and a badge of a verb-gated endpoint, and its top byte, next two bytes and whole
 /// value as a kind code, a rights value and an identity to encode as a badge,
 /// and, cut to the kind and rights fields, as the badge over the word's
 /// identity bits.
@@ -370,6 +370,7 @@ fn data_words_hold(data: &[u64])
     for &word in data
     {
         event_holds(word);
+        observer_event_holds(word);
         pci_location_holds(word);
         badge_holds(word);
         badge_round_trip_holds(
@@ -3719,6 +3720,49 @@ pub(crate) fn narrow_request_holds(req: &IpcMessage)
                 && words[0] == req.word(0)
                 && words[1] == req.word(1),
             "a NARROW request was not read back as it was built"
+        );
+    }
+}
+
+/// [`ObserverEvent::decode`] takes a payload exactly when bits 48..64 are
+/// zero and its event (bits 32..40) and cause (bits 40..48) are a pair the
+/// format admits: an end exited or destroyed, a stop requested or the
+/// process's own, a continue requested; it reads bits 0..32 as the code, and
+/// what it reads is posted as the same payload
+/// (`services/procmgr/docs/ipc-interface.md` § Label 44: `OBSERVE`).
+pub(crate) fn observer_event_holds(payload: u64)
+{
+    use crate::procmgr_labels::{
+        OBSERVE_CAUSE_DESTROYED, OBSERVE_CAUSE_EXITED, OBSERVE_CAUSE_REQUESTED, OBSERVE_CAUSE_SELF,
+        OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_END, OBSERVE_EVENT_STOP, ObserverEvent,
+    };
+    let event = byte(payload, 4);
+    let cause = byte(payload, 5);
+    let admitted = payload >> 48 == 0
+        && matches!(
+            (event, cause),
+            (
+                OBSERVE_EVENT_END,
+                OBSERVE_CAUSE_EXITED | OBSERVE_CAUSE_DESTROYED
+            ) | (
+                OBSERVE_EVENT_STOP,
+                OBSERVE_CAUSE_REQUESTED | OBSERVE_CAUSE_SELF
+            ) | (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_REQUESTED)
+        );
+    let decoded = ObserverEvent::decode(payload);
+    assert_eq!(
+        decoded.is_some(),
+        admitted,
+        "an observer event was judged otherwise"
+    );
+    if let Some(read) = decoded
+    {
+        assert!(
+            u64::from(read.code) == payload & 0xFFFF_FFFF
+                && read.event == event
+                && read.cause == cause
+                && read.payload() == payload,
+            "an observer event was misread"
         );
     }
 }

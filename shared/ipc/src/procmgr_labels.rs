@@ -2955,6 +2955,15 @@ mod proofs
     {
         property::narrow_request_holds(&property::any_message::<3>());
     }
+
+    /// Every payload word: an observer's event is read exactly
+    /// (`property::observer_event_holds`). No loop runs, so no unwind bound
+    /// is needed.
+    #[kani::proof]
+    fn every_observer_event_is_read_exactly()
+    {
+        property::observer_event_holds(kani::any());
+    }
 }
 
 #[cfg(test)]

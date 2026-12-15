@@ -184,6 +184,16 @@ service executes as built, since procmgr verified it.
   console. A session ranks above every job (`stop_labels::rank_session`), so oomd stops no session
   while a job is listed ([session-supervision.md](session-supervision.md) § Stop Sources;
   `services/sessiond`, `shared/ipc/src/stop_labels.rs`).
+- procmgr's stop, continue and observation of a process add no authority class: they are served on
+  a process handle, whose holder can already destroy the process, which ends what a stop only
+  pauses, on a launcher handle carrying their rights, and on a job-control handle narrowed from
+  one, which carries those rights alone; `STOP_SELF` stops only its sender. svcmgr, which holds its
+  services' process handles, stops none, its liveness reads (`QUERY_PROCESS`) see a stopped service
+  as live, and its calls into one wait out their bounds. A stop holds the process's address space
+  through the one hold a capture takes too, so a stop neither refuses a capture nor ends with
+  procmgr's own release of it ([process-lifecycle.md](process-lifecycle.md) § Stop and Capture
+  Holds; [services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) §
+  Label 41: `STOP`; `services/procmgr/src/job_control.rs`).
 - A service's blocking receive loop routes its failures through `ipc::recv_guard::RecvGuard`, which
   backs off and ends the process when a failure persists, so a wedged receive cannot spin
   ([ipc-design.md](ipc-design.md) § Receive-Failure Policy; `shared/ipc/src/recv_guard.rs`).
@@ -216,10 +226,11 @@ service executes as built, since procmgr verified it.
   `services/procmgr/process-table/src/client_waits.rs`), a device's DMA mappings in devmgr
   (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`), the drivers a session
   reaches on endpoints of its own in vfsd (`MAX_SESSION_DRIVERS` in
-  `services/vfsd/session/src/drivers.rs`), and the per-session endpoints a filesystem driver serves
-  (`MAX_SESSION_ENDPOINTS` in `services/fs/session/src/endpoints.rs`). (4) A reply from a
-  less-trusted server decodes under rule 1: no reply decode meets it whole yet; the nearest is a
-  lookup reply's consumed count and kind (`PathWalk::advance` in
+  `services/vfsd/session/src/drivers.rs`), the per-session endpoints a filesystem driver serves
+  (`MAX_SESSION_ENDPOINTS` in `services/fs/session/src/endpoints.rs`), and the observers procmgr
+  binds of one process (`OBSERVERS_MAX` in `services/procmgr/process-table/src/observers.rs`). (4) A
+  reply from a less-trusted server decodes under rule 1: no reply decode meets it whole yet; the
+  nearest is a lookup reply's consumed count and kind (`PathWalk::advance` in
   `shared/namespace-protocol/src/client.rs`), which `walk` in `shared/ns-client/src/lib.rs` runs for
   devmgr and vfsd (Gaps).
 
@@ -255,20 +266,21 @@ service executes as built, since procmgr verified it.
   request and reply (`procmgr_labels::ReadVerifiedRequest::decode`, `ReadVerifiedReply::decode`),
   its `READ_APP_FILE` request (`ReadAppFileRequest::decode`), its `CREATE_FROM_APP` request's app
   block (`AppTarget::decode`), a creator's decode of its `QUERY_IDENTITY` answer
-  (`IdentityAnswer::decode`) and its `NARROW` request (`NarrowRequest::decode`), logd's sink control
-  and flush requests and a client's decode of their replies, memmgr's grant reply and label classes,
-  a stream label, vfsd's boot device record, a stop source's candidates, procmgr's process and child
-  list entries, a PCI function word, a `MINT_CLASS_SEND` request's class name, an input event word,
-  the reason a `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's three tables,
-  procmgr's app and handle tables and a filesystem driver's `ENDPOINT_TABLE`
-  (`shared/ipc/src/gate.rs`), a filesystem driver's decode of `FS_ADD_SESSION_ENDPOINT` and
-  `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's of their reply
-  (`fs_labels::endpoint_reply`), and the decoders inside the syscall wrappers: a creator's bootstrap
-  round, its positional slots, its named entries and a child's request
-  (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
-  (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's
-  `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); CI's gating
-  `fuzz` job runs it as it runs `hwrng-protocol`.
+  (`IdentityAnswer::decode`), its `NARROW` request (`NarrowRequest::decode`), an observer's decode
+  of its events (`ObserverEvent::decode`), logd's sink control and flush requests and a client's
+  decode of their replies, memmgr's grant reply and label classes, a stream label, vfsd's boot
+  device record, a stop source's candidates, procmgr's process and child list entries, a PCI
+  function word, a `MINT_CLASS_SEND` request's class name, an input event word, the reason a
+  `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's three tables, procmgr's
+  app and handle tables and a filesystem driver's `ENDPOINT_TABLE` (`shared/ipc/src/gate.rs`), a
+  filesystem driver's decode of `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT`
+  (`fs_labels::decode_endpoint`) and vfsd's of their reply (`fs_labels::endpoint_reply`), and the
+  decoders inside the syscall wrappers: a creator's bootstrap round, its positional slots, its named
+  entries and a child's request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's
+  ready, class and DMA calls (`shared/ipc/src/devmgr_client.rs`,
+  `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's `MAKE_RESIDENT` and `MAKE_PRIVATE` replies
+  (`shared/ipc/src/procmgr_debug_client.rs`); CI's gating `fuzz` job runs it as it runs
+  `hwrng-protocol`.
 - The `proofs` modules of `shared/ipc` prove the same decoders: a record and a history reply by
   their steps (each field at any offset of a payload past its longest key, and its length prefixes
   and each entry at any offset of any payload or reply) and whole to a short bound, each request,

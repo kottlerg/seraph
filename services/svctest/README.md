@@ -186,6 +186,11 @@ services/svctest/
         ├── checkpoint.rs      # procmgr CHECKPOINT of a child at its quiesce point: the
         │                      #   runtime's refusals, the section read back, Captured; the
         │                      #   refusals of a child at no point and of a pinned child
+        ├── job_control.rs     # procmgr STOP, CONTINUE, STOP_SELF and OBSERVE: a call in
+        │                      #   flight across a stop, a delegate's hold refused, a stop
+        │                      #   of itself, a stopped process destroyed, captures of a
+        │                      #   stopped process and beside stops, the observer bound,
+        │                      #   each end and stop posted, the wrong kinds refused
         ├── restore.rs         # Command::restore of a checkpoint: each held value refusing the
         │                      #   quiesce, two restores resumed with their state and every
         │                      #   handle rebound, distinct HashMap keys; the refusals
@@ -248,6 +253,7 @@ services/svctest/
         ├── app_create.rs      # procmgr's create from an app's entry and the identity it
         │                      #   records: identity, interpreted, own-program and hidden
         │                      #   entries, the launcher handle and its refusals, NARROW,
+        │                      #   a job-control handle's stop, continue and observer,
         │                      #   each refusal fixture answered as its defect says,
         │                      #   more seals than the seal cache holds each created twice
         ├── verified_read.rs   # procmgr's verified read of a data file: the body returned and
@@ -900,8 +906,10 @@ unmatched token falls through to the normal run.
 | `image-sharing`             | `image_sharing` | `procmgr_image_sharing` (reports its image base, waits) |
 | `snapshot-child`            | `snapshot`     | `procmgr_snapshot` (an unregistered writer thread, an object, a zero and a demand fixture, reports their addresses) |
 | `snapshot-delegator`        | `snapshot`     | `procmgr_snapshot` (passes a copy of its own address-space cap on its creator endpoint, waits for the answer) |
-| `checkpoint-child`          | `checkpoint`   | `procmgr_checkpoint` (quiesces on command, reports each outcome) |
+| `checkpoint-child`          | `checkpoint`   | `procmgr_checkpoint`, `procmgr_job_control` (quiesces on command, reports each outcome) |
 | `checkpoint-pinned`         | `checkpoint`   | `procmgr_checkpoint` (pinned; sends `QUIESCE`, reports the reply) |
+| `job-caller`                | `job_control`  | `procmgr_job_control` (passes a copy of its own address-space cap on its creator endpoint, exits with the answer's word) |
+| `job-self-stopper`          | `job_control`  | `procmgr_job_control` (`STOP_SELF`, then exits 9) |
 | `restore-child`             | `restore`      | `procmgr_restore` (holds each value on command, quiesces, reports its restore) |
 | `swap-fixture`              | `swap`         | `memmgr_swap`, `memmgr_swap_client`, `memmgr_swap_raw`, `memmgr_superpage`, `swapd` (evicted regions, threads) |
 | `swap-commit-writer`        | `swap_commit`  | `memmgr_swap_commit`, `memmgr_commit_lend` (writes past the draw room) |

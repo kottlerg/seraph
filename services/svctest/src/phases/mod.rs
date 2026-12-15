@@ -156,6 +156,7 @@ pub mod fs_sessions;
 pub mod fs_std;
 pub mod heap_commit;
 pub mod image_sharing;
+pub mod job_control;
 pub mod layout;
 pub mod log_client;
 pub mod logd_flood;
@@ -300,6 +301,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(image_sharing::phases());
     out.extend_from_slice(snapshot::phases());
     out.extend_from_slice(checkpoint::phases());
+    out.extend_from_slice(job_control::phases());
     out.extend_from_slice(restore::phases());
     out.extend_from_slice(shmem::phases());
     out.extend_from_slice(pipes::phases());

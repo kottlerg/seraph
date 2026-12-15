@@ -522,13 +522,15 @@ signed is created only as an agent of its creator's identity, through `CREATE_UN
 
 ## Jobs and Job Control
 
-Implementation status: the launcher handle and `NARROW` are implemented, a launcher being served
-`START`, `DESTROY`, `QUERY` (with the identity), `CONFIGURE_PIPE`, `LIST_CHILDREN`, `DESTROY_CHILD`
-and `NARROW` ([procmgr IPC interface](../services/procmgr/docs/ipc-interface.md) § Messages, § Label
-45: `NARROW`). Design intent, not yet implemented: the job-control handle, observation, `INTERRUPT`
-and the stop, with the launcher's `OBSERVE`, `STOP`, `CONTINUE` and `INTERRUPT`, by
-[#2132](https://github.com/kottlerg/seraph/issues/2132), and job ids and the verbs on a job by
-[#2133](https://github.com/kottlerg/seraph/issues/2133).
+Implementation status: the launcher handle, the job-control handle, `NARROW`, the observation of a
+process, the stop and `STOP_SELF` are implemented, a launcher being served `START`, `DESTROY`,
+`QUERY` (with the identity), `CONFIGURE_PIPE`, `OBSERVE`, `LIST_CHILDREN`, `DESTROY_CHILD`, `STOP`,
+`CONTINUE` and `NARROW`, and a job-control handle `STOP`, `CONTINUE` and `OBSERVE`
+([procmgr IPC interface](../services/procmgr/docs/ipc-interface.md) § Messages, § Label 41: `STOP`,
+§ Label 42: `CONTINUE`, § Label 44: `OBSERVE`, § Label 45: `NARROW`, § Label 46: `STOP_SELF`).
+Design intent, not yet implemented: `INTERRUPT`, the per-process event queue, `TAKE_EVENTS` and
+`EXIT_AS` by [#2132](https://github.com/kottlerg/seraph/issues/2132), and job ids and the verbs on a
+job by [#2133](https://github.com/kottlerg/seraph/issues/2133).
 
 A job is the set of processes started together for one task, kept whole by procmgr so that it can be
 stopped, continued, interrupted and observed as one, with no process group, signal or foreground
@@ -555,8 +557,9 @@ process as a concept below the language runtimes
   `CONFIGURE_TREE` marks the job root, and returns it in the reply to the commit that sets the
   mark, to the marker alone; no other request mints one. sessiond uses it for its stop candidates
   ([session-supervision.md](session-supervision.md) § Stop Sources).
-- **Observation.** `OBSERVE` binds an observer, to which procmgr posts every end of what the handle
-  names (an exit, a destroy, a reap) with its cause and event code, and each stop and continue.
+- **Observation.** `OBSERVE` binds an observer, an event queue, to which procmgr posts every end of
+  what the handle names (an exit or a fault, a destroy) with its cause and exit code, and each stop
+  and continue with its cause; a process takes a bounded number of observers.
 - **Interrupt.** `INTERRUPT(code, default)` delivers an opaque code to the process's main thread as
   an upcall at any instruction. When the process has bound no upcall class, procmgr applies the
   caller's default: destroy, stop, or none. Each process has a bounded queue of such events, which

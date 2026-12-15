@@ -351,6 +351,217 @@ fn run(reply: &Reply, what: &str, creator: Option<&Creator>)
     }
 }
 
+/// Step 3 of the phase, for a job-control handle: the identity app's
+/// child, stopped before its start through a job-control handle narrowed
+/// from its launcher, runs only once the handle continues it, and the
+/// handle's observer is posted the stop, the continue and the end.
+fn job_control_handle(apps: &Apps)
+{
+    use procmgr_labels::{
+        CONTINUE, JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS, OBSERVE_CAUSE_EXITED,
+        OBSERVE_CAUSE_REQUESTED, OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_END, OBSERVE_EVENT_STOP,
+        START_PROCESS, STOP,
+    };
+    let launch = Launch {
+        app: apps.identity,
+        identifier: IDENTITY_APP,
+        entry: IDENTITY_ENTRY,
+    };
+    let reply = create_app(
+        &launch.app,
+        &launch.target(),
+        0,
+        None,
+        &["app", "identity", IDENTITY_APP, IDENTITY_ENTRY],
+    );
+    let what = "the job-controlled identity app";
+    let launcher = created(&reply, what);
+    let job = narrowed_cap(
+        launcher,
+        JOB_CONTROL_HANDLE,
+        JOB_CONTROL_RIGHTS,
+        "a job-control handle",
+    );
+    job_control_refusals(launcher, job);
+    let queue = Observer::bind(job);
+
+    // Stopped before its start, the child does not run until continued.
+    expect_status(job, STOP, "STOP on a job-control handle");
+    queue.expect(OBSERVE_EVENT_STOP, OBSERVE_CAUSE_REQUESTED, "the stop");
+    expect_status(launcher, START_PROCESS, "START_PROCESS of a stopped child");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(
+        exit_reason(launcher),
+        None,
+        "{PHASE}: {what} ran while stopped"
+    );
+    expect_status(job, CONTINUE, "CONTINUE on a job-control handle");
+    queue.expect(
+        OBSERVE_EVENT_CONTINUE,
+        OBSERVE_CAUSE_REQUESTED,
+        "the continue",
+    );
+    queue.expect(OBSERVE_EVENT_END, OBSERVE_CAUSE_EXITED, "the end");
+    let reason = super::budget::finish(launcher, what);
+    assert_eq!(reason, 0, "{PHASE}: {what} exited with reason {reason:#x}");
+
+    let _ = syscall::cap_delete(job);
+    for &cap in reply.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+}
+
+/// A job-control handle `job` is served its own labels alone, each with
+/// its right, and is narrowed from the launcher `launcher` only within the
+/// launcher rights its rights stand for.
+fn job_control_refusals(launcher: u64, job: u64)
+{
+    use procmgr_labels::{
+        JOB_CONTROL_HANDLE, JOB_RIGHT_OBSERVE, JOB_RIGHT_STOP, LAUNCHER_HANDLE,
+        LAUNCHER_RIGHT_NARROW, LAUNCHER_RIGHT_OBSERVE, QUERY_PROCESS, START_PROCESS, STOP,
+    };
+    for (label, what) in [
+        (START_PROCESS, "START_PROCESS"),
+        (QUERY_PROCESS, "QUERY_PROCESS"),
+        (procmgr_labels::NARROW, "NARROW"),
+    ]
+    {
+        expect_refusal(
+            job,
+            &IpcMessage::new(label),
+            Refusal::WrongKind,
+            &format!("{what} on a job-control handle"),
+        );
+    }
+    let observer_only = narrowed_cap(
+        launcher,
+        JOB_CONTROL_HANDLE,
+        JOB_RIGHT_OBSERVE,
+        "an observing job-control handle",
+    );
+    expect_refusal(
+        observer_only,
+        &IpcMessage::new(STOP),
+        Refusal::MissingRight,
+        "STOP on a job-control handle without its right",
+    );
+    let observing_launcher = narrowed_cap(
+        launcher,
+        LAUNCHER_HANDLE,
+        LAUNCHER_RIGHT_OBSERVE.union(LAUNCHER_RIGHT_NARROW),
+        "an observing launcher",
+    );
+    let [kind, rights] = procmgr_labels::NarrowRequest {
+        kind: JOB_CONTROL_HANDLE,
+        rights: JOB_RIGHT_STOP,
+    }
+    .words();
+    let wider = narrow(observing_launcher, kind, rights);
+    assert!(
+        wider.label == procmgr_errors::UNAUTHORIZED && wider.caps().is_empty(),
+        "{PHASE}: NARROW to a job-control STOP from a launcher without STOP replied {}",
+        wider.label
+    );
+    let _ = syscall::cap_delete(observer_only);
+    let _ = syscall::cap_delete(observing_launcher);
+}
+
+/// The handle a `NARROW` of `sender` to `kind` and `rights` (`what`)
+/// gives.
+fn narrowed_cap(sender: u64, kind: ipc::badge::Kind, rights: Rights, what: &str) -> u64
+{
+    let [kind, rights] = procmgr_labels::NarrowRequest { kind, rights }.words();
+    let reply = narrow(sender, kind, rights);
+    match (reply.label, reply.caps())
+    {
+        (procmgr_errors::SUCCESS, &[cap]) => cap,
+        (label, caps) => panic!(
+            "{PHASE}: NARROW to {what} replied {label} with {} caps",
+            caps.len()
+        ),
+    }
+}
+
+/// Send the data-less `label` on `target` (`what`) and require
+/// `SUCCESS`.
+fn expect_status(target: u64, label: u64, what: &str)
+{
+    let reply = call(target, &IpcMessage::new(label), what);
+    assert_eq!(
+        reply.label,
+        procmgr_errors::SUCCESS,
+        "{PHASE}: {what} replied {}",
+        reply.label
+    );
+}
+
+/// An event queue bound as an observer of a process.
+struct Observer
+{
+    queue: u64,
+}
+
+impl Observer
+{
+    /// The correlator the phase binds observers with.
+    const CORRELATOR: u64 = 0x10B4;
+
+    /// A queue bound by `OBSERVE` on `handle`.
+    fn bind(handle: u64) -> Self
+    {
+        let queue = std::os::seraph::object_slab_retype(
+            syscall_abi::event_queue_retype_bytes(4, 0),
+            |slab| syscall::event_queue_create(slab, 4).ok(),
+        )
+        .unwrap_or_else(|| panic!("{PHASE}: creating an event queue failed"));
+        let post = syscall::cap_derive(queue, syscall::RIGHTS_EQ_POST)
+            .unwrap_or_else(|e| panic!("{PHASE}: deriving a queue POST failed ({e})"));
+        let msg = IpcMessage::builder(procmgr_labels::OBSERVE)
+            .word(0, Self::CORRELATOR)
+            .cap(post)
+            .build();
+        let reply = call(handle, &msg, "OBSERVE");
+        // A moved cap's handle is stale, and one a refusal left here is freed.
+        let _ = syscall::cap_delete(post);
+        assert_eq!(
+            reply.label,
+            procmgr_errors::SUCCESS,
+            "{PHASE}: OBSERVE replied {}",
+            reply.label
+        );
+        Self { queue }
+    }
+
+    /// Require the next event to be `event` with `cause` and code 0,
+    /// tagged with the correlator.
+    fn expect(&self, event: u8, cause: u8, what: &str)
+    {
+        use procmgr_labels::ObserverEvent;
+        let entry = syscall::event_recv_entry(self.queue, 10_000)
+            .unwrap_or_else(|e| panic!("{PHASE}: {what}: no event posted ({e})"));
+        let want = ObserverEvent {
+            event,
+            cause,
+            code: 0,
+        };
+        assert!(
+            ObserverEvent::decode(entry.payload) == Some(want) && entry.tag == Self::CORRELATOR,
+            "{PHASE}: {what}: posted {:#x} tagged {:#x}, not {want:?}",
+            entry.payload,
+            entry.tag
+        );
+    }
+}
+
+impl Drop for Observer
+{
+    fn drop(&mut self)
+    {
+        let _ = syscall::cap_delete(self.queue);
+    }
+}
+
 /// `QUERY_IDENTITY` of `selector` over `target` (a launcher handle, or
 /// svctest's own procmgr cap), and assert procmgr answers the record of
 /// `want` (the app, its identifier, its entry and the flags), or none.
@@ -442,7 +653,10 @@ impl Apps
 /// 3. A launcher handle is refused every label of a process handle it does
 ///    not carry, and a label whose right it lacks; `NARROW` gives a handle
 ///    with the rights asked for, within the sender's, and is refused past
-///    them, and on any other badge.
+///    them, and on any other badge. A job-control handle narrowed from it
+///    stops, continues and observes its child, is refused the labels of no
+///    right it carries, and is narrowed only from a launcher carrying the
+///    launcher rights its rights stand for.
 /// 4. The interpreted entry runs the interpreter's program and reports the
 ///    script's app and the interpreter; a create whose interpreter flag
 ///    disagrees with the entry is refused `INTERPRETER_REFUSED`.
@@ -469,6 +683,7 @@ fn procmgr_app_create_phase(_caps: &Caps)
     );
     identity_app(&apps);
     launcher_refusals(&apps);
+    job_control_handle(&apps);
     interpreted_entry(&apps);
     own_program(&apps);
     hidden_entry(&apps);

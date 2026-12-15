@@ -373,7 +373,7 @@ mod tests
             kind: Kind::File { path, len: 5000 },
         }];
         let mut image = Cursor::new(vec![0u8; usize::try_from(17 * MIB).unwrap()]);
-        write_volume(&mut image, 0, 17 * MIB, 512, 1, &tree).unwrap();
+        write_volume(&mut image, 0, 17 * MIB, 512, 1, &tree, &[]).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let bytes = image.into_inner();
         let Ok(geo) = fat_parse::parse_bpb_geometry(&bytes[..512], 512, 17 * MIB / 512)

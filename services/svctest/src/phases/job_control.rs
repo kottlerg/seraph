@@ -840,9 +840,9 @@ fn gate_refusals()
     );
     expect_label(
         process,
-        procmgr_labels::QUERY_PROCESS,
+        procmgr_labels::STOP,
         procmgr_errors::INVALID_BADGE,
-        "QUERY_PROCESS of the interrupted child",
+        "STOP of the interrupted child",
     );
     let _ = syscall::cap_delete(thread);
     let _ = syscall::cap_delete(process);

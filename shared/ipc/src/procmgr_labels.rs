@@ -2245,9 +2245,9 @@ pub const STOP_SELF: u64 = 46;
 /// Holds).
 ///
 /// Replies `SUCCESS` with `data[0]` [`INTERRUPT_POSTED`] when the upcall is
-/// posted or one is already pending, or [`INTERRUPT_DEFAULT_APPLIED`] when no
-/// upcall class is bound to the main thread, or it has exited, and the
-/// default was applied: nothing more for [`InterruptDefault::None`], a stop
+/// posted or one is already pending, or [`INTERRUPT_DEFAULT_APPLIED`] when the
+/// main thread has no upcall class bound, has not started, or has exited, and
+/// the default was applied: nothing more for [`InterruptDefault::None`], a stop
 /// as [`STOP`] makes, posted with [`OBSERVE_CAUSE_INTERRUPTED`] and the
 /// code, for [`InterruptDefault::Stop`], or a destroy as `DESTROY_PROCESS`
 /// makes, its end posted with [`OBSERVE_CAUSE_INTERRUPTED`] and the code,

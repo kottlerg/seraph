@@ -873,8 +873,10 @@ rather than leave one out, and the way back is a full `mkdisk`, then the one har
 `--svctest` and `--ubench` remove from `system/config/svcmgr/services/` every recipe that names a
 file of the programs layer (the default sessiond among them) or another services-layer harness,
 and the autostarted terminal's `terminal.svc` by name, and stage sessiond's test recipe
-(`system/config/svcmgr/tests/sessiond.svc`, whose session leader is the fixture
-`/system/tests/fixtures/programs/leader`) over the default one, so a later `--repack-only` keeps the
+(`system/config/svcmgr/tests/sessiond.svc`) over the default one and the services layer's profiles
+and image policy (`system/config/sessiond/tests/`, whose profiles name the fixture
+`/system/tests/fixtures/programs/leader` as the session leader) over the image's, so a later
+`--repack-only` keeps the
 composition and the boot runs no program.
 
 Example — stage `svctest` as the canonical cells do and run it (`--repack-only` keeps the staging;
@@ -1536,7 +1538,7 @@ Check that every signature verifier refuses an object that does not verify, with
 owes, on either arch ([docs/signing.md](../docs/signing.md) § Which Stage Verifies What). The
 case packs the disk images once with the default-init bundle, so the sysroot is signed and the
 ESP holds that bundle, composed from the installed files; writes each boot's objects into
-`target/xtask/test/signing/<arch>/` from the signed ones; and boots the current sysroot fourteen
+`target/xtask/test/signing/<arch>/` from the signed ones; and boots the current sysroot sixteen
 times, each from images packed with the default-init bundle and those objects in place of the
 ESP's or the sysroot's files (`disk::create_disk_image_substituting`):
 
@@ -1556,6 +1558,8 @@ ESP's or the sysroot's files (`disk::create_disk_image_substituting`):
 | `index` | the indexes of `/system/config/svcmgr/services/`, `/system/config/devmgr/classes/` and `/system/services/drivers/` each with a body byte flipped | procmgr's `signature verification refused: <index path>: Failed(BodyHash)` for each, svcmgr's `<index path> not read, err=InvalidData` for its two, devmgr's `/system/services/drivers/index not read, err=InvalidData`, and `registered without definition: ` |
 | `chain` | both ESP copies of the bootloader, built under the build's trust store with a chain root added, an anchor of every role that may certify, and one of two intermediates it certifies revoked; the kernel and `/system/services/terminal` each with one record alone, of a signing key the root certifies through the other intermediate, a chain of a version-3 and a version-2 certificate; `/system/services/timed` signed through the revoked intermediate, `/system/services/pwrmgr` by the root with no certificate, `/system/services/crashd` by the intermediate under its own certificate, which holds `CERTIFY`, `/system/services/oomd` under a certificate a key other than the intermediate issued, and `/system/services/swapd` under a certificate with the prefix `org.example` and roles other than app | procmgr's `signature verification refused: <path>: <refusal>` (`Failed(Revoked)`, `Failed(SignerCertifies)`, `Parse(CertificateCertify)`, `Failed(IssuerMismatch)`, `Failed(Prefix)`) and svcmgr's `create: "<path>" refused: its signature did not verify` for each of the five, and `terminal: READY for injection` |
 | `prefix-module` | the `chain` boot's bootloader; the bundle with its `/system/services/drivers/virtio-blk` entry signed in its roles under the certificate with the prefix `org.example`, its index as it was | `SERAPH BOOT FATAL: signature verification refused: /system/services/drivers/virtio-blk: Failed(Prefix)` |
+| `policy-boot-role` | sessiond's image policy, `/system/config/sessiond/policy.conf`, signed by the build's key in boot-configuration alone | procmgr's `signature verification refused: /system/config/sessiond/policy.conf: Failed(Role)`, sessiond's `/system/config/sessiond/policy.conf not read, no interface opens a profile`, the terminal's `OPEN_SESSION of the console profile refused`, and `terminal: READY for injection` |
+| `policy-machine-role` | sessiond's image policy signed by the build's key in machine-configuration alone | as `policy-boot-role` |
 
 The `chain` boot's keys are drawn for the run and held only by the process, and its certificates
 written by `xtask/src/signing/chain.rs`, a writer no build uses; a record the encoder refuses to

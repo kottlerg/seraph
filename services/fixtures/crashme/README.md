@@ -30,6 +30,7 @@ fixture of an operator session it opens, in the `oom-hold` mode
 | `live` | None: it parks two registered threads, fills 4096 bytes of its heap with a known word, prints `ready mark=<address>`, and waits for a line on stdin while the crash service writes a live core of it; it then checks that its threads are still parked and the bytes still hold the word, prints `live: PASS` or `live: FAIL`, and exits 0 when both hold |
 | `live-no-core` | None: it declares itself on the core path (`DECLARE_NO_CORE`), prints `ready`, waits for a line on stdin, and exits 0; it exits 1 when procmgr refuses the declaration |
 | `live-declare` | None: it prints `ready`, waits for a line on stdin, then declares itself on the core path (`DECLARE_NO_CORE`) and prints `declared` once procmgr took it, waits for another line, and exits 0; it exits 1 when procmgr refuses the declaration |
+| `declare` | None: it sends `DECLARE_NO_DEBUG`, then `DECLARE_NO_CORE`, prints `declare: no-debug=<label> no-core=<label>`, the label of each reply in hex, and exits 0: a job of a session whose profile allows the opt-out is answered `SUCCESS`, one of a profile with `debug_opt_out = no` `UNAUTHORIZED` ([services/sessiond/docs/configuration.md](../../sessiond/docs/configuration.md)) |
 
 In each faulting mode the fixture registers the log name `crashme` and logs a line first, so logd's
 `reclaim:` line at its death names it, and prints `faulting (<mode>)` to stdout. It reaches the

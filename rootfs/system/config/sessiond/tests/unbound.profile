@@ -1,0 +1,4 @@
+# unbound: a profile image policy binds to no interface,
+#
+# so svctest's open of it is refused.
+leader = program /system/tests/fixtures/programs/leader

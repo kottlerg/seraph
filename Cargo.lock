@@ -1606,6 +1606,7 @@ dependencies = [
  "procmgr-process-table",
  "restart-budget",
  "seraph-path-account-plugin",
+ "sessiond-config",
  "storage-statement",
  "svcmgr-defs",
  "svctest-fixtures",

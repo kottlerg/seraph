@@ -30,7 +30,10 @@
 //! live-no-core` declares itself on the core path first, so the crash service
 //! refuses that core; `crashme live-declare` declares itself on a line on stdin,
 //! which svctest sends while the crash service's snapshot of it is under way.
-//! See services/fixtures/crashme/README.md.
+//! `crashme declare` does not fault: it declares itself undebuggable and on
+//! the core path and prints procmgr's reply to each, which svctest reads for
+//! a job of a session whose profile allows the opt-out and of one whose
+//! profile does not. See services/fixtures/crashme/README.md.
 
 mod arch;
 mod oom;
@@ -89,6 +92,7 @@ fn main()
         "live" => live(),
         "live-no-core" => live_no_core(),
         "live-declare" => live_declare(),
+        "declare" => declare(),
         "oom-fill" => oom::fill(std::env::args().nth(2).as_deref()),
         "oom-touch" => oom::touch(std::env::args().nth(2).as_deref()),
         "oom-hold" => oom::hold(std::env::args().nth(2).as_deref()),
@@ -96,7 +100,8 @@ fn main()
         {
             println!(
                 "usage: crashme vm|exception|worker|registry-main|registry-worker|registry-declare\
-                 |debugger-tag|live|live-no-core|live-declare|oom-fill <ms>|oom-touch <pages>|oom-hold <pages>"
+                 |debugger-tag|live|live-no-core|live-declare|declare|oom-fill <ms>\
+                 |oom-touch <pages>|oom-hold <pages>"
             );
             std::process::exit(2);
         }
@@ -272,6 +277,30 @@ fn registry_declare()
         if pass { "PASS" } else { "FAIL" }
     );
     std::process::exit(i32::from(!pass));
+}
+
+/// Send `DECLARE_NO_DEBUG`, then `DECLARE_NO_CORE`, and print the label of
+/// each reply (`u64::MAX` for a call that failed):
+/// `declare: no-debug=<label> no-core=<label>`. Exits 0 whatever procmgr
+/// replied: the labels are the result svctest reads.
+fn declare()
+{
+    let procmgr = std::os::seraph::startup_info().procmgr_endpoint;
+    let label = |request: u64| {
+        // SAFETY: the main thread's registered IPC buffer page.
+        unsafe {
+            ipc::ipc_call(
+                procmgr,
+                &IpcMessage::new(request),
+                std::os::seraph::current_ipc_buf(),
+            )
+        }
+        .map_or(u64::MAX, |reply| reply.label)
+    };
+    let no_debug = label(procmgr_labels::DECLARE_NO_DEBUG);
+    let no_core = label(procmgr_labels::DECLARE_NO_CORE);
+    println!("declare: no-debug={no_debug:#x} no-core={no_core:#x}");
+    std::process::exit(0);
 }
 
 /// What procmgr does with a debugger's binding, in the steps svctest's

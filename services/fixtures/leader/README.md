@@ -1,18 +1,22 @@
 # leader
 
-Session leader of svctest's operator sessions: a line-oriented command loop that stands in for the
-shell on a services-layer image.
+Session leader of the services layer's sessions: a line-oriented command loop that stands in for
+the shell on a services-layer image.
 
 ---
 
 ## Role
 
-sessiond starts a session's leader from the recipe's `argv[1]` and passes it no argument. A
-services-layer image holds no program, so its sessiond recipe,
-`rootfs/system/config/svcmgr/tests/sessiond.svc`, names this fixture, which speaks the protocol
-svctest's `sessiond_operator` and `oom_policy` phases drive. It is its own binary because the recipe
-names an image and the services layer has no `/programs/shell`. It installs at
+sessiond starts a session's leader as its profile's `leader` line names it and passes it no
+argument. A services-layer image holds no program, so every profile of the services layer
+(`rootfs/system/config/sessiond/tests/`, which its staging puts over the image's) names this
+fixture as a program, `leader = program /system/tests/fixtures/programs/leader`, and it speaks the
+protocol svctest's `sessiond_operator` and `oom_policy` phases drive. It is its own binary because
+the services layer has no `/programs/shell`. It installs at
 `/system/tests/fixtures/programs/leader`.
+
+A leader given no stdin, that of a session sessiond starts at boot, which no interface hands
+streams, parks for good: its session lasts until sessiond or a stop source ends it.
 
 ---
 
@@ -36,6 +40,7 @@ The leader prints the prompt `$ ` before each command and reads one line from st
 |---|---|
 | `echo <args>` | Prints the arguments, separated by single spaces, and a newline to stdout |
 | `caps <names>` | Prints `<name>=<kind>` for each name, the kind of the capability its named rounds gave under it (`notification`, `event-queue`, `other`, or `missing`), then `creator=held` or `creator=gone`, whether its creator endpoint's slot still names a capability |
+| `text` | Prints `text <address>`, the address in hex of a page of the leader's own text that it has run |
 | `exit` | Ends the leader with status `0` |
 | a word containing `/` | Starts the image at that path as a job, with the rest of the line as its arguments; its stdout and stderr are copied to the leader's, and each later line is forwarded to its stdin until it ends, after which the leader prompts again. A failed start prints `leader: <path>: <error>` to stderr |
 | anything else | Prints `leader: command not found: <cmd>` to stderr |
@@ -62,7 +67,11 @@ sessions through sessiond's operator interface and drives their leader. It asser
   leader by name, and reports `creator=gone`: sessiond revoked its creator endpoint when its rounds
   ended;
 - a leader of the silent interface (`SILENT_NONCE`), which takes no named rounds, still echoes, and
-  sessiond ends it once `LEADER_ROUND_DEADLINE_MS` has passed.
+  sessiond ends it once `LEADER_ROUND_DEADLINE_MS` has passed;
+- a job of a `no-opt-out` session (`/system/tests/fixtures/programs/crashme declare`) is refused
+  both declarations, and one of an operator session is not;
+- a write to the page `text` names succeeds for the leader of a `private` session and for this
+  fixture started by it as a job, and is refused for an operator session's, which share their text.
 
 The `oom_policy` phase (`oom.rs`) opens a session whose leader runs a job that oomd stops, and
 asserts that the leader does not exit cleanly while oomd stops programs. The `namespace` phase

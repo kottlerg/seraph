@@ -274,8 +274,10 @@ services/svctest/
         ├── pwrmgr.rs          # Shutdown cap-deny check, terminal shutdown, `reboot` role
         ├── svcmgr.rs          # Handover refused; publish gate; badged SEND; seed-only; round 2;
         │                      #   stray caps
-        ├── sessiond.rs        # sessiond's operator interface: gate refusals, registration
-        │                      #   refusals, a session's leader, listed jobs, stopped whole
+        ├── sessiond.rs        # sessiond's profiles loaded and started at boot; its operator
+        │                      #   interface: profile bindings, a restart, the opt-out, private
+        │                      #   images, gate and registration refusals, a session's leader,
+        │                      #   listed jobs, stopped whole
         ├── oom.rs             # Out-of-memory policy: memhog filled until oomd stops it, a
         │                      #   stop source's job stopped first, a held write resumed
         ├── timed.rs           # `SystemTime::now()` through svcmgr and timed; a timed started
@@ -429,7 +431,7 @@ zero.
 | `caps[3]` | `devmgr.bind`     | devmgr class-deny, bind-deny, and on-demand-bind phases: the `SEND\|GRANT` registry cap `BIND_DRIVERS` needs |
 | `caps[4]` | `vfsd.mount`      | vfsd `MOUNT` rejection phases; vfsd unmount phases: `UNMOUNT`, the remounts, and the fs-driver death phase's remount; `vfsd_namespace_stray_caps` phase: its `UNMOUNT` and both its `MOUNT`s |
 | `caps[5]` | `vfsd.deny`       | vfsd `MOUNT` deny phase; `UNMOUNT` deny case |
-| `caps[6]` | `logd.query` (`SEND\|GRANT`) | `logd_death_forward`, `logd_concurrent`, `logd_reserve`, `logd_restart`, `logd_sinks`, `entropyd_contribution`, `devmgr_on_demand_bind`, `devmgr_iommu_restart`, `rtc_create_retry`, `oom_policy`, `memmgr_swap_commit`, `memmgr_commit_lend`, `vfsd_driver_death`, `procmgr_snapshot` phases: read logd's slots and history; `logd_flush` phase: the `logd.query` SEND `LOG_FLUSH` must refuse; `logd_follow` phase: `LOG_SUBSCRIBE` from the interactive pool, the signalled lines read oldest first with and without the severity filter, and `QUERY_STALE` on another epoch; `logd_control` phase: `SINK_LIST` and `SINK_SET` must refuse `QUERY_DENIED` |
+| `caps[6]` | `logd.query` (`SEND\|GRANT`) | `logd_death_forward`, `logd_concurrent`, `logd_reserve`, `logd_restart`, `logd_sinks`, `entropyd_contribution`, `devmgr_on_demand_bind`, `devmgr_iommu_restart`, `rtc_create_retry`, `oom_policy`, `memmgr_swap_commit`, `memmgr_commit_lend`, `vfsd_driver_death`, `procmgr_snapshot`, `sessiond_profiles`, `sessiond_operator` phases: read logd's slots and history; `logd_flush` phase: the `logd.query` SEND `LOG_FLUSH` must refuse; `logd_follow` phase: `LOG_SUBSCRIBE` from the interactive pool, the signalled lines read oldest first with and without the severity filter, and `QUERY_STALE` on another epoch; `logd_control` phase: `SINK_LIST` and `SINK_SET` must refuse `QUERY_DENIED` |
 | `caps[7]` | `devmgr.class.serial` | device-location and drivers stray-cap phases, and the `serial_transmit` phase: the `serial` class SEND |
 | `caps[8]` | `devmgr.class.input` | input-ordinal, device-location, and drivers stray-cap phases: the `input` class SEND |
 | `caps[9]` | `devmgr.class.test-dma` | DMA confinement and MSI delivery, forge, churn, and release phases: the `test-dma` class SEND |
@@ -452,7 +454,7 @@ zero.
 | `caps[26]` | `vfsd.sessions.test` | `vfsd_session_minter` phase: every client label of vfsd's service endpoint through it replies `UNAUTHORIZED`; `vfsd_session_open_end`, `vfsd_session_roots`, `vfsd_session_reset` and `vfsd_owners_watch` phases: the session-minter labels; svcmgr seed-only check |
 | `caps[27]` | `logd.sessions` | `logd_session_minter` phase: logd's query, subscription, sink-control and flush labels through it are refused and a record is rejected; svcmgr seed-only check |
 | `caps[28]` | `session-launcher.ctl` (`SEND\|GRANT`) | `procmgr_app_create` phase: creates through the [`session-launcher`](../fixtures/service-modes/README.md#session-launcher) fixture's session creator, and mints a view installer through it for the view refusals; `procmgr_app_create`, `procmgr_image_sharing`, `procmgr_interrupt` and `procmgr_jobs` phases: the fixture installs each app child's view (`INSTALL`, `RELEASE`); `procmgr_jobs` phase: creates the job leader through the fixture's relay and marks it a job root (`CONFIGURE_TREE`); zero in a boot that does not stage the fixture; svcmgr seed-only check |
-| `caps[29]` | (`debug_authority`) | `crash_endpoint` phase; `logd_reserve` and `logd_restart` phases: find and attach to logd, and the `logd_reserve` phase to the `fatfs:/` and `fatfs:/data/owners` drivers; `logd_flush` phase: finds, attaches to, stops, and starts the serial driver; `logd_sinks` phase: finds, attaches to, stops, and kills the sink drivers, and finds, attaches to, and stops the restarted framebuffer driver; `serial_transmit` phase: finds and attaches to the serial driver, and stops and starts its transmitter thread; drivers hwrng restart phase: kills the virtio-rng driver; `rtc_create_retry` phase: finds devmgr and the RTC driver, attaches to devmgr, stops and starts its main thread, and kills the RTC driver; `timed_rtc_restart` phase: finds and kills the RTC driver and timed; `logdisk` phase: finds and kills logdisk; `vfsd_driver_death` phase: finds and kills the `/data/owners` fatfs driver, `RESTART_BURST` plus one times, the first time by pointing two of its threads at exit syscalls; `memmgr_swap` phase: finds the fixture child and attaches to it and to logd, reads their memory, and sends `MAKE_RESIDENT` for every process; `memmgr_node_reclaim` phase: sends `MAKE_RESIDENT` for every process; `memmgr_swap_client` phase: the same for its fixture child, and every other process's ranges; `memmgr_swap_raw` phase: the same, and `MAKE_RESIDENT` of one chunk of its fixture child, and `QUERY_RESIDENCY` of its main region, and for its badge once it has exited; `memmgr_superpage` phase: finds its fixture child, attaches to it and reads its memory, and sends `MAKE_RESIDENT` for every process; `swapd` phase: the same, and attaches to, stops, and reads the stacks of swapd, devmgr, virtio-blk, and the IOMMU driver, and kills swapd; `devmgr_iommu_restart` phase: finds and kills the IOMMU driver; `svcmgr_stop_service` phase: `LIST_PROCESSES` for `stopsrc`'s job; `memmgr_memory_object_text` phase: finds its child and svctest itself, and sends `MAKE_PRIVATE` for each; `procmgr_image_sharing` phase: finds its children, and sends `MAKE_RESIDENT` and `MAKE_PRIVATE` for them; `procmgr_snapshot` phase: finds its children and sends `SNAPSHOT` for them, and for the first one's badge once it has exited; `memmgr_swap` and `swapd` phases: send `SNAPSHOT` for the fixture child; `procmgr_capture_bound` phase: finds its child and sends `SNAPSHOT` for it; `memmgr_numa_refill` phase: finds its fixture child and sends `QUERY_RESIDENCY` of its regions by node; svctest declares itself undebuggable at startup |
+| `caps[29]` | (`debug_authority`) | `crash_endpoint` phase; `logd_reserve` and `logd_restart` phases: find and attach to logd, and the `logd_reserve` phase to the `fatfs:/` and `fatfs:/data/owners` drivers; `logd_flush` phase: finds, attaches to, stops, and starts the serial driver; `logd_sinks` phase: finds, attaches to, stops, and kills the sink drivers, and finds, attaches to, and stops the restarted framebuffer driver; `serial_transmit` phase: finds and attaches to the serial driver, and stops and starts its transmitter thread; drivers hwrng restart phase: kills the virtio-rng driver; `rtc_create_retry` phase: finds devmgr and the RTC driver, attaches to devmgr, stops and starts its main thread, and kills the RTC driver; `timed_rtc_restart` phase: finds and kills the RTC driver and timed; `logdisk` phase: finds and kills logdisk; `vfsd_driver_death` phase: finds and kills the `/data/owners` fatfs driver, `RESTART_BURST` plus one times, the first time by pointing two of its threads at exit syscalls; `memmgr_swap` phase: finds the fixture child and attaches to it and to logd, reads their memory, and sends `MAKE_RESIDENT` for every process; `memmgr_node_reclaim` phase: sends `MAKE_RESIDENT` for every process; `memmgr_swap_client` phase: the same for its fixture child, and every other process's ranges; `memmgr_swap_raw` phase: the same, and `MAKE_RESIDENT` of one chunk of its fixture child, and `QUERY_RESIDENCY` of its main region, and for its badge once it has exited; `memmgr_superpage` phase: finds its fixture child, attaches to it and reads its memory, and sends `MAKE_RESIDENT` for every process; `swapd` phase: the same, and attaches to, stops, and reads the stacks of swapd, devmgr, virtio-blk, and the IOMMU driver, and kills swapd; `devmgr_iommu_restart` phase: finds and kills the IOMMU driver; `svcmgr_stop_service` phase: `LIST_PROCESSES` for `stopsrc`'s job; `memmgr_memory_object_text` phase: finds its child and svctest itself, and sends `MAKE_PRIVATE` for each; `procmgr_image_sharing` phase: finds its children, and sends `MAKE_RESIDENT` and `MAKE_PRIVATE` for them; `procmgr_snapshot` phase: finds its children and sends `SNAPSHOT` for them, and for the first one's badge once it has exited; `memmgr_swap` and `swapd` phases: send `SNAPSHOT` for the fixture child; `procmgr_capture_bound` phase: finds its child and sends `SNAPSHOT` for it; `memmgr_numa_refill` phase: finds its fixture child and sends `QUERY_RESIDENCY` of its regions by node; `sessiond_operator` phase: finds the leaders of a private and an operator session and their jobs, attaches to each and writes a page of its text; svctest declares itself undebuggable at startup |
 | `caps[30]` | (`stop_authority`) | `svcmgr_stop_service` phase: svcmgr's `STOP_CANDIDATE`, `LIST_CANDIDATES` and `LIST_STOP_SOURCES`; `sessiond_operator` and `oom_policy` phases: `LIST_STOP_SOURCES` for sessiond's stop SEND; `oom_policy`, `logd_reserve` and `rtc_create_retry` phases, no-stop case: `LIST_CANDIDATES` and `STOP_CANDIDATE` of memhog |
 | `caps[31]` | (`pmu_authority`) | `pmu_authority` phase: checks the copy carries `Configure` alone, refuses an event set a reading cannot hold, and, pinned, counts a loop's instructions and core cycles through `bench::EventCounters` where the CPU has counters (riscv64 under QEMU), or requires the open refused `NotSupported` where it has none (x86-64 under QEMU) |
 
@@ -834,6 +836,14 @@ one is open, and no stop, and then stops memhog itself through `caps[30]`, by th
 it under before the fill. In every case memhog's next instance answers `PROBE` with a new nonce and
 0 pages ([oomd](../oomd/README.md)).
 
+The `sessiond_profiles` phase (`phases/sessiond.rs`, the first after the startup and fixture-check
+phases) reads sessiond's log through `caps[6]`, waiting up to 30 s for the boot session of the
+services layer's `dependent` profile, and fails unless sessiond logged both refusals of profile
+validation, `bound-boot` (a boot profile image policy binds to an interface) and
+`restart-unbounded` (a restart limit with no backoff), and started the boot session of `required`
+before that of `dependent`, which requires it though its file is read after
+([sessiond](../sessiond/README.md)).
+
 The `sessiond_operator` phase (`phases/sessiond.rs`, right after the svcmgr phases) fails when
 `caps[15]` is not set. sessiond's request gate must refuse with `REQUEST_REFUSED`, its reason and no
 cap: a label sessiond does not define (an unknown label); each service-endpoint label through the
@@ -862,6 +872,21 @@ once, each ending on its leader's exit. A leader's `caps` finds by name the Noti
 interface registered under `sessiond_labels::SILENT_NONCE`, which takes no named rounds, echoes
 while another session runs and ends beside it, and its relay gives `EXIT_KILLED` no sooner than
 `LEADER_ROUND_DEADLINE_MS` after its open, its key `NO_CANDIDATE` after.
+
+The phase's sessions are of the services layer's profiles, which svctest's interface opens by name
+as the interface `remote` of its image policy, its sessions of the `operator` profile unless a step
+names another. An open of `unbound` (bound to no interface), `server` (started at boot),
+`bound-boot` (refused at load) and `absent` (no such file) replies `PROFILE_REFUSED`, and sessiond
+logs the refused open of `unbound`; an open with no profile name is refused by the gate
+(`Refusal::WordCount`). A stop of the `server` profile's boot session, found among the candidates
+by its rank `rank_session(7)`, is followed within 5 s by a session of it under a new key, and a stop
+of that one, its one restart spent, by none a second later. A job of a `no-opt-out` session, the
+crashme fixture's `declare` mode, is refused `DECLARE_NO_DEBUG` and `DECLARE_NO_CORE`
+`UNAUTHORIZED`, and one of an operator session is answered `SUCCESS`. Through `caps[29]`, a write
+to a page of its text that the leader of a `private` session (`private_image = yes`), and a leader
+it starts as a job, have run succeeds, since each runs a private copy of its image, while the same
+write on an operator session's leader and its job, which share the image object's text, is refused
+`InvalidState`; the private session lists at `rank_session(5)` and its job at `rank_job(5)`.
 
 ---
 
@@ -952,7 +977,9 @@ lines), `demandpaged` and `faultstorm` (pager), `threadchurn`,
 `threadstack`, `deadline` and `pipestress` (their own phases), `fsbench` (FS IPC), and `crashme`
 (`oom-hold <pages>`, run by its path through a session's leader by the `sessiond_operator` and
 `oom_policy` phases: it touches that many heap pages, prints `holding <pages>` and waits to be
-destroyed; and the crash endpoint: svctest, its recipe granting `debug_authority`, registers as the
+destroyed; `declare`, run so by the `sessiond_operator` phase: it sends `DECLARE_NO_DEBUG` and
+`DECLARE_NO_CORE` and prints procmgr's two answers; and the crash endpoint: svctest, its recipe
+granting `debug_authority`, registers as the
 crash service and takes a `crashme` child's forwarded page fault, and the faults of two `registry-*`
 children, whose attach lists their live registered threads and none that exited or was joined, and
 whose spawned thread's crash badge names it; on the first of those it acts as a debugger, finding

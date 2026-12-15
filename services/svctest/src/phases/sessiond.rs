@@ -3,13 +3,16 @@
 
 // services/svctest/src/phases/sessiond.rs
 
-//! sessiond in operator mode (services/sessiond/docs/ipc-interface.md):
-//! svctest as an interface, opening sessions through its `sessiond.operator`
+//! sessiond (services/sessiond/docs/ipc-interface.md): the profiles it loads
+//! and starts at boot, read from its log, and svctest as an interface, opening sessions through its `sessiond.operator`
 //! seed, and as a holder of svcmgr's stop authority, listing and stopping
-//! them through the stop SEND svcmgr hands it for sessiond.
+//! them through the stop SEND svcmgr hands it for sessiond. The sessions are
+//! of the services layer's profiles, which `cargo xtask mkdisk --svctest`
+//! stages from `rootfs/system/config/sessiond/tests/`, each led by the leader
+//! fixture; svctest's interface is `remote` to image policy.
 //!
-//! [`Session`] is shared with the [`oom`](super::oom) phase, which opens a
-//! session whose job oomd stops.
+//! [`Session`] is shared with the [`oom`](super::oom) and
+//! [`image_sharing`](super::image_sharing) phases.
 
 use std::io::{Read, Write};
 use std::os::seraph::process::SessionStdio;
@@ -23,6 +26,27 @@ use syscall::EXIT_KILLED;
 
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
+
+/// The profile svctest's sessions are of unless a step names another: image
+/// policy binds it to svctest's interface, with no rank.
+pub(super) const OPERATOR_PROFILE: &[u8] = b"operator";
+
+/// The private profile's rank `r` in the services layer's image policy; the
+/// operator profile takes none, so its sessions rank `RANK_SESSION` and their
+/// jobs `RANK_JOB`.
+const PRIVATE_RANK: u32 = 5;
+
+/// The server profile's rank `r` in the services layer's image policy, by
+/// which svctest finds its session among the candidates.
+const SERVER_RANK: u32 = 7;
+
+/// How long the restart step waits for the server's session to start again:
+/// far past its profile's 100 ms backoff.
+const RESTART_WAIT: Duration = Duration::from_secs(5);
+
+/// The path of the leader fixture, which leads every session of the
+/// services layer.
+pub(super) const LEADER_PATH: &str = "/system/tests/fixtures/programs/leader";
 
 /// The marker the session phase has the leader echo.
 const ECHO_MARKER: &str = "sessiond-echo-ok";
@@ -62,6 +86,76 @@ pub fn phases() -> &'static [Phase]
         name: "sessiond_operator",
         run: sessiond_phase,
     }]
+}
+
+/// The phase that reads what sessiond did with the services layer's
+/// profiles at its start, from sessiond's log: first of the ordered phases,
+/// while the log still holds sessiond's start, before any phase opens a
+/// session.
+pub fn profile_phases() -> &'static [Phase]
+{
+    &[Phase {
+        name: "sessiond_profiles",
+        run: profiles_phase,
+    }]
+}
+
+/// How long the profiles phase waits for sessiond to have started its boot
+/// sessions.
+const BOOT_WAIT: Duration = Duration::from_secs(30);
+
+/// Whether `bytes` holds `text`.
+fn holds(bytes: &[u8], text: &str) -> bool
+{
+    bytes.windows(text.len()).any(|w| w == text.as_bytes())
+}
+
+/// The services layer's profiles as sessiond loaded and started them, from
+/// its log (newest first, so the oldest entry of a text is its last):
+///
+/// - each of the two refusals of profile validation: `bound-boot`, which
+///   starts at boot and which image policy binds to an interface, and
+///   `restart-unbounded`, a restart limit with no backoff;
+/// - `required` started at boot before `dependent`, which requires it,
+///   though its name sorts after and so its file is read after.
+fn profiles_phase(caps: &Caps)
+{
+    let phase = "sessiond_profiles";
+    assert_ne!(caps.logd_query, 0, "{phase}: no logd.query seed");
+    let started = std::time::Instant::now();
+    let history = loop
+    {
+        let history = super::procmgr::logd_history(caps.logd_query, None);
+        if history
+            .iter()
+            .any(|(_, bytes)| holds(bytes, "of profile dependent started at boot"))
+        {
+            break history;
+        }
+        assert!(
+            started.elapsed() < BOOT_WAIT,
+            "{phase}: sessiond started no session of profile dependent in {BOOT_WAIT:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let oldest = |text: &str| history.iter().rposition(|(_, bytes)| holds(bytes, text));
+    for refusal in [
+        "/system/config/profiles/bound-boot.profile refused against image policy",
+        "/system/config/profiles/restart-unbounded.profile refused at line",
+    ]
+    {
+        assert!(
+            oldest(refusal).is_some(),
+            "{phase}: sessiond's log holds no {refusal:?}"
+        );
+    }
+    let required = oldest("of profile required started at boot")
+        .unwrap_or_else(|| panic!("{phase}: sessiond started no session of profile required"));
+    let dependent = oldest("of profile dependent started at boot");
+    assert!(
+        dependent.is_some_and(|dependent| dependent < required),
+        "{phase}: profile dependent started before the profile it requires"
+    );
 }
 
 /// sessiond's operator SEND, which svctest's recipe seeds: sessiond is of
@@ -240,6 +334,35 @@ fn fresh_nonce(phase: &str) -> u64
     }
 }
 
+/// `OPEN_SESSION`'s data words for an open of `profile` by the interface
+/// registered under `nonce` (`sessiond_labels::pack_open`).
+fn open_words(nonce: u64, profile: &[u8]) -> Vec<u64>
+{
+    let (words, count) = sl::pack_open(nonce, profile)
+        .unwrap_or_else(|| panic!("a profile name of {} bytes does not pack", profile.len()));
+    words.get(..count).unwrap_or_default().to_vec()
+}
+
+/// `OPEN_SESSION` of `profile` under `nonce` with a relay of its own: the
+/// reply's label. A refused open hands no stream over, so the relay's end is
+/// let go at once.
+fn open_label(operator: u64, nonce: u64, profile: &[u8], phase: &str) -> u64
+{
+    let stray = SessionStdio::new().unwrap_or_else(|e| panic!("{phase}: SessionStdio::new: {e}"));
+    let relay = stray
+        .relay()
+        .unwrap_or_else(|e| panic!("{phase}: relay derivation: {e}"));
+    let (label, _) = call(
+        operator,
+        sl::OPEN_SESSION,
+        &open_words(nonce, profile),
+        &[relay],
+        phase,
+    );
+    stray.refused();
+    label
+}
+
 /// A session svctest opened and started, and its leader's streams.
 pub(super) struct Session
 {
@@ -254,26 +377,40 @@ pub(super) struct Session
 
 impl Session
 {
-    /// Open, hand over the streams of, and start a session through the
-    /// operator SEND `operator`; fails `phase` on any refusal.
+    /// Open, hand over the streams of, and start a session of
+    /// [`OPERATOR_PROFILE`] through the operator SEND `operator`; fails
+    /// `phase` on any refusal.
     pub(super) fn open(operator: u64, phase: &str) -> Self
     {
-        Self::open_under(operator, nonce(operator, phase), phase)
+        Self::open_profile(operator, OPERATOR_PROFILE, phase)
     }
 
-    /// [`Self::open`], for the interface registered under `nonce`.
-    fn open_under(operator: u64, nonce: u64, phase: &str) -> Self
+    /// [`Self::open`], of the profile `profile`.
+    pub(super) fn open_profile(operator: u64, profile: &[u8], phase: &str) -> Self
+    {
+        Self::open_under(operator, nonce(operator, phase), profile, phase)
+    }
+
+    /// [`Self::open_profile`], for the interface registered under `nonce`.
+    fn open_under(operator: u64, nonce: u64, profile: &[u8], phase: &str) -> Self
     {
         let mut streams =
             SessionStdio::new().unwrap_or_else(|e| panic!("{phase}: SessionStdio::new: {e}"));
         let relay = streams
             .relay()
             .unwrap_or_else(|e| panic!("{phase}: relay derivation: {e}"));
-        let (label, key) = call(operator, sl::OPEN_SESSION, &[nonce], &[relay], phase);
+        let (label, key) = call(
+            operator,
+            sl::OPEN_SESSION,
+            &open_words(nonce, profile),
+            &[relay],
+            phase,
+        );
         assert_eq!(
             label,
             sl::SUCCESS,
-            "{phase}: OPEN_SESSION replied {label:#x} ({key})"
+            "{phase}: OPEN_SESSION of {:?} replied {label:#x} ({key})",
+            String::from_utf8_lossy(profile)
         );
         for direction in [
             procmgr_labels::PIPE_DIR_STDIN,
@@ -350,6 +487,35 @@ impl Session
         }
     }
 
+    /// Read the leader's stdout until it has given `prefix`, and return the
+    /// rest of that line.
+    pub(super) fn line_after(&mut self, prefix: &str, phase: &str) -> String
+    {
+        self.expect(prefix, phase);
+        let mut buf = [0u8; 256];
+        loop
+        {
+            if let Some(end) = self.seen.iter().position(|&byte| byte == b'\n')
+            {
+                let line = String::from_utf8_lossy(self.seen.get(..end).unwrap_or_default())
+                    .trim()
+                    .to_owned();
+                self.seen.drain(..=end);
+                return line;
+            }
+            let n = self
+                .stdout
+                .read(&mut buf)
+                .unwrap_or_else(|e| panic!("{phase}: read of the session's stdout: {e}"));
+            assert_ne!(
+                n, 0,
+                "{phase}: the session's stdout ended within the line after {prefix:?}"
+            );
+            self.seen
+                .extend_from_slice(buf.get(..n).unwrap_or_default());
+        }
+    }
+
     /// Wait for the leader's end through the relay.
     pub(super) fn wait(mut self, phase: &str) -> ExitStatus
     {
@@ -411,6 +577,10 @@ fn sessiond_phase(caps: &Caps)
     let phase = "sessiond_operator";
     let operator = operator(caps, phase);
     let send = stop_send(caps, phase);
+    bindings(caps, operator, phase);
+    restart(send, phase);
+    opt_out(operator, phase);
+    private_image(caps.debug_authority, operator, send, phase);
     gates(operator, send, phase);
     cap_checks(operator, phase);
     held_stop(operator, send, phase);
@@ -420,6 +590,233 @@ fn sessiond_phase(caps: &Caps)
     named_caps(operator, phase);
     silent_leader(operator, send, phase);
     let _ = syscall::cap_delete(send);
+}
+
+/// The opens image policy refuses `PROFILE_REFUSED`, each logged: of a
+/// profile it binds to no interface, of one that starts at boot, of one
+/// refused at load, and of one the image does not hold.
+fn bindings(caps: &Caps, operator: u64, phase: &str)
+{
+    let nonce = nonce(operator, phase);
+    for (profile, what) in [
+        (
+            &b"unbound"[..],
+            "a profile image policy binds to no interface",
+        ),
+        (b"server", "a profile that starts at boot"),
+        (b"bound-boot", "a profile refused at load"),
+        (b"absent", "a profile the image does not hold"),
+    ]
+    {
+        let got = open_label(operator, nonce, profile, phase);
+        assert_eq!(
+            got,
+            sl::PROFILE_REFUSED,
+            "{phase}: OPEN_SESSION of {what} replied {got:#x}"
+        );
+    }
+    let logged = super::procmgr::logd_history(caps.logd_query, None)
+        .iter()
+        .any(|(_, bytes)| holds(bytes, "an open of profile \"unbound\" refused"));
+    assert!(
+        logged,
+        "{phase}: sessiond logged no refused open of profile unbound"
+    );
+}
+
+/// A stop of the server profile's session, as oomd's, spends its one
+/// restart: the session starts again after its backoff, under a new key;
+/// a stop of that one leaves it ended.
+fn restart(send: u64, phase: &str)
+{
+    let server = |phase: &str| {
+        super::svcmgr::list_candidates(send, phase)
+            .into_iter()
+            .find(|c| c.rank == stop_labels::rank_session(SERVER_RANK))
+            .map(|c| c.key)
+    };
+    let first = server(phase).unwrap_or_else(|| panic!("{phase}: no session of profile server"));
+    let label = super::svcmgr::stop_candidate(send, first);
+    assert_eq!(
+        label,
+        stop_labels::SUCCESS,
+        "{phase}: STOP_CANDIDATE(server) replied {label:#x}"
+    );
+    let started = std::time::Instant::now();
+    let second = loop
+    {
+        if let Some(key) = server(phase).filter(|&key| key != first)
+        {
+            break key;
+        }
+        assert!(
+            started.elapsed() < RESTART_WAIT,
+            "{phase}: the server's session did not start again in {RESTART_WAIT:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let label = super::svcmgr::stop_candidate(send, second);
+    assert_eq!(
+        label,
+        stop_labels::SUCCESS,
+        "{phase}: STOP_CANDIDATE of the restarted server replied {label:#x}"
+    );
+    // Ten backoffs: a restart charged nothing would have started by now.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        server(phase),
+        None,
+        "{phase}: the server's session started again past its restart limit"
+    );
+}
+
+/// A job of a session whose profile sets `debug_opt_out = no` is refused
+/// `DECLARE_NO_DEBUG` and `DECLARE_NO_CORE` (`UNAUTHORIZED`); a job of an
+/// operator session, whose profile allows the opt-out, is answered
+/// `SUCCESS`.
+fn opt_out(operator: u64, phase: &str)
+{
+    for (profile, answer) in [
+        (&b"no-opt-out"[..], procmgr_errors::UNAUTHORIZED),
+        (OPERATOR_PROFILE, procmgr_errors::SUCCESS),
+    ]
+    {
+        let mut session = Session::open_profile(operator, profile, phase);
+        session.expect(PROMPT, phase);
+        session.send(&format!("{CRASHME_PATH} declare"), phase);
+        let line = session.line_after("declare: ", phase);
+        assert_eq!(
+            line,
+            format!("no-debug={answer:#x} no-core={answer:#x}"),
+            "{phase}: a job of profile {:?} was answered",
+            String::from_utf8_lossy(profile)
+        );
+        session.expect(PROMPT, phase);
+        session.send("exit", phase);
+        let status = session.wait(phase);
+        assert!(status.success(), "{phase}: the leader's exit gave {status}");
+    }
+}
+
+/// A leader of a session whose profile sets `private_image = yes`, and a job
+/// it starts, run a private copy of their image: a text write of a page each
+/// has run, made through a debugger's attach, succeeds. The same write on a
+/// leader of an operator session and on its job, which share the image
+/// object's text, is refused `InvalidState`
+/// (services/procmgr/README.md § Image Sharing). The private profile's rank in
+/// image policy, `r`, places its session at `2^32 + r` among the stop
+/// candidates and its job at `r`.
+fn private_image(authority: u64, operator: u64, send: u64, phase: &str)
+{
+    assert_ne!(authority, 0, "{phase}: no debug-authority seed");
+    let shared = Err(syscall_abi::SyscallError::InvalidState as i64);
+    for (profile, wrote) in [(&b"private"[..], Ok(())), (OPERATOR_PROFILE, shared)]
+    {
+        let name = String::from_utf8_lossy(profile).into_owned();
+        let before = super::swap::listed_badges(authority);
+        let mut session = Session::open_profile(operator, profile, phase);
+        session.expect(PROMPT, phase);
+        let leader = new_leader(authority, &before, phase);
+        session.send("text", phase);
+        let page = text_page(&session.line_after("text ", phase), phase);
+        write_ran_page(
+            authority,
+            leader,
+            page,
+            wrote,
+            &format!("the {name} leader"),
+        );
+        session.expect(PROMPT, phase);
+        let before = super::swap::listed_badges(authority);
+        session.send(LEADER_PATH, phase);
+        session.expect(PROMPT, phase);
+        let job = new_leader(authority, &before, phase);
+        if profile != OPERATOR_PROFILE
+        {
+            ranked(send, session.key, PRIVATE_RANK, phase);
+        }
+        session.send("text", phase);
+        let page = text_page(&session.line_after("text ", phase), phase);
+        write_ran_page(
+            authority,
+            job,
+            page,
+            wrote,
+            &format!("the {name} leader's job"),
+        );
+        session.expect(PROMPT, phase);
+        session.send("exit", phase);
+        session.expect(PROMPT, phase);
+        session.send("exit", phase);
+        let status = session.wait(phase);
+        assert!(status.success(), "{phase}: the leader's exit gave {status}");
+    }
+}
+
+/// The session `key` is listed among the stop candidates at
+/// `2^32 + rank`, and a job of a leader at `rank`.
+fn ranked(send: u64, key: u64, rank: u32, phase: &str)
+{
+    let listed = super::svcmgr::list_candidates(send, phase);
+    assert!(
+        listed
+            .iter()
+            .any(|c| c.key == key && c.rank == (1u64 << 32) + u64::from(rank)),
+        "{phase}: the session {key:#x} is not listed at 2^32 + {rank}: {listed:?}"
+    );
+    assert!(
+        listed
+            .iter()
+            .any(|c| c.rank == u64::from(rank) && c.name == LEADER_PATH),
+        "{phase}: the session's job is not listed at {rank}: {listed:?}"
+    );
+}
+
+/// The one process named [`LEADER_PATH`] that `LIST_PROCESSES` lists and
+/// did not in `before`.
+fn new_leader(authority: u64, before: &[u64], phase: &str) -> u64
+{
+    let new: Vec<u64> = super::crash::badges_named(authority, LEADER_PATH.as_bytes())
+        .into_iter()
+        .filter(|badge| !before.contains(badge))
+        .collect();
+    let [badge] = new[..]
+    else
+    {
+        panic!("{phase}: LIST_PROCESSES lists {new:#x?} as new leaders");
+    };
+    badge
+}
+
+/// The address the leader's `text` command printed.
+fn text_page(printed: &str, phase: &str) -> u64
+{
+    printed
+        .strip_prefix("0x")
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .unwrap_or_else(|| panic!("{phase}: the leader's text command printed {printed:?}"))
+}
+
+/// Attach to `process` and write the bytes at `page`, a text page it ran,
+/// back unchanged through the kernel's text route, which must give `wrote`:
+/// `Ok` when its text is private, `InvalidState` when it is the image
+/// object's.
+fn write_ran_page(authority: u64, process: u64, page: u64, wrote: Result<(), i64>, what: &str)
+{
+    let threads = super::swap::attach(authority, process, what);
+    let thread = threads.first().copied().unwrap_or_default();
+    let mut saved = [0u8; 4];
+    syscall::thread_read_mem(thread, page, &mut saved)
+        .unwrap_or_else(|e| panic!("sessiond_operator: a read of {what}'s text gave {e}"));
+    // SAFETY: the write lands in the attached process's address space, not
+    // svctest's, and writes back the bytes read there.
+    let got =
+        unsafe { syscall::thread_write_mem(thread, page, &saved, syscall_abi::THREAD_MEM_TEXT) };
+    super::swap::detach(authority, process, &threads, what);
+    assert_eq!(
+        got, wrote,
+        "sessiond_operator: a text write of a page {what} ran"
+    );
 }
 
 /// The gates' refusals by label and right, and the refusal of an open under
@@ -493,22 +890,42 @@ fn gates(operator: u64, send: u64, phase: &str)
             phase,
         );
     }
-    let stray = SessionStdio::new().unwrap_or_else(|e| panic!("{phase}: SessionStdio::new: {e}"));
-    let relay = stray
-        .relay()
-        .unwrap_or_else(|e| panic!("{phase}: relay derivation: {e}"));
-    let (got, _) = call(
-        operator,
-        sl::OPEN_SESSION,
-        &[fresh_nonce(phase)],
-        &[relay],
-        phase,
-    );
-    stray.refused();
+    let got = open_label(operator, fresh_nonce(phase), OPERATOR_PROFILE, phase);
     assert_eq!(
         got,
         sl::UNKNOWN_INTERFACE,
         "{phase}: OPEN_SESSION under an unregistered nonce replied {got:#x}"
+    );
+}
+
+/// `OPEN_SESSION`'s refusals by shape: a second cap, and no profile name.
+fn open_shapes(operator: u64, nonce: u64, phase: &str)
+{
+    let queue = END_QUEUE.load(Ordering::Relaxed);
+    let derive = |rights: u64| {
+        syscall::cap_derive(queue, rights)
+            .unwrap_or_else(|e| panic!("{phase}: derivation of rights {rights:#x} failed: {e}"))
+    };
+    expect_refused(
+        operator,
+        sl::OPEN_SESSION,
+        &open_words(nonce, OPERATOR_PROFILE),
+        &[
+            derive(syscall::RIGHTS_EQ_POST),
+            derive(syscall::RIGHTS_EQ_POST),
+        ],
+        Refusal::CapCount,
+        "OPEN_SESSION with a second cap",
+        phase,
+    );
+    expect_refused(
+        operator,
+        sl::OPEN_SESSION,
+        &[nonce],
+        &[derive(syscall::RIGHTS_EQ_POST)],
+        Refusal::WordCount,
+        "OPEN_SESSION with no profile name",
+        phase,
     );
 }
 
@@ -541,18 +958,7 @@ fn cap_checks(operator: u64, phase: &str)
         "REGISTER_INTERFACE without its cap",
         phase,
     );
-    expect_refused(
-        operator,
-        sl::OPEN_SESSION,
-        &[nonce],
-        &[
-            derive(syscall::RIGHTS_EQ_POST),
-            derive(syscall::RIGHTS_EQ_POST),
-        ],
-        Refusal::CapCount,
-        "OPEN_SESSION with a second cap",
-        phase,
-    );
+    open_shapes(operator, nonce, phase);
     let (got, _) = call(
         operator,
         sl::REGISTER_INTERFACE,
@@ -568,7 +974,7 @@ fn cap_checks(operator: u64, phase: &str)
     let (got, _) = call(
         operator,
         sl::OPEN_SESSION,
-        &[nonce],
+        &open_words(nonce, OPERATOR_PROFILE),
         &[derive(syscall::RIGHTS_EQ_RECV)],
         phase,
     );
@@ -582,7 +988,13 @@ fn cap_checks(operator: u64, phase: &str)
     let relay = streams
         .relay()
         .unwrap_or_else(|e| panic!("{phase}: relay derivation: {e}"));
-    let (label, key) = call(operator, sl::OPEN_SESSION, &[nonce], &[relay], phase);
+    let (label, key) = call(
+        operator,
+        sl::OPEN_SESSION,
+        &open_words(nonce, OPERATOR_PROFILE),
+        &[relay],
+        phase,
+    );
     assert_eq!(
         label,
         sl::SUCCESS,
@@ -780,7 +1192,7 @@ fn silent_leader(operator: u64, send: u64, phase: &str)
         "{phase}: REGISTER_INTERFACE under SILENT_NONCE replied {label:#x}"
     );
     let started = std::time::Instant::now();
-    let mut silent = Session::open_under(operator, sl::SILENT_NONCE, phase);
+    let mut silent = Session::open_under(operator, sl::SILENT_NONCE, OPERATOR_PROFILE, phase);
     // The leader runs: the deadline ends a leader that has not asked, not
     // one that never started.
     silent.send(&format!("echo {ECHO_MARKER}"), phase);

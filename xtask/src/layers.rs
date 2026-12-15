@@ -170,10 +170,20 @@ pub const FILE_ROWS: &[(&str, Class, &str)] = &[
         "svcmgr's recipes",
     ),
     (
-        "rootfs/system/config/svcmgr/services/sessiond.svc",
+        "rootfs/system/config/profiles/",
         Class::Layer(Layer::Programs),
-        "sessiond's default recipe, whose session leader is the shell; the services layer \
+        "the image profiles, whose console session's leader is the shell; the services layer \
          stages its own",
+    ),
+    (
+        "rootfs/system/config/sessiond/policy.conf",
+        Class::Layer(Layer::Services),
+        "image policy, which names no program; the services layer stages its own over it",
+    ),
+    (
+        "rootfs/system/config/sessiond/tests/",
+        Class::Layer(Layer::Services),
+        "the services layer's image profiles and image policy",
     ),
     (
         "rootfs/system/config/svcmgr/tests/usertest.svc",
@@ -507,6 +517,12 @@ pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
         "the recipes of the harnesses and the fixtures",
     ),
     (
+        "system/config/sessiond/tests/",
+        Layer::Services,
+        Role::Test,
+        "the services layer's image profiles and image policy",
+    ),
+    (
         "data/machine/",
         Layer::Services,
         Role::System,
@@ -606,6 +622,10 @@ pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
 /// well as by their row ([`recipe`]).
 const RECIPES: &str = "system/config/svcmgr/";
 
+/// The directory of the image profiles, which are judged by the leader they
+/// name as well as by their row ([`recipe`]).
+const PROFILES: &str = "system/config/profiles/";
+
 /// The install row of `path`, relative to the sysroot, by its name alone.
 #[must_use]
 pub fn install_row(path: &str) -> Option<Install>
@@ -622,9 +642,10 @@ pub fn install_row(path: &str) -> Option<Install>
 
 /// Place the installed file at `path`, relative to the sysroot, as an image
 /// holds it: its install row and, for a recipe (a `.svc` file under
-/// `system/config/svcmgr/`), what the recipe names ([`recipe`]), the higher layer
-/// and the test role winning. `read` gives the file's bytes, a signed object
-/// or not; it is called for a recipe alone.
+/// `system/config/svcmgr/`) or an image profile (a `.profile` file under
+/// `system/config/profiles/`), what its text names ([`recipe`]), the higher
+/// layer and the test role winning. `read` gives the file's bytes, a signed
+/// object or not; it is called for a recipe or a profile alone.
 ///
 /// # Errors
 /// When no install row holds `path`, or a recipe cannot be read.
@@ -638,15 +659,14 @@ pub fn installed(path: &str, read: impl FnOnce() -> Result<Vec<u8>>) -> Result<I
              add its row"
         );
     };
-    let is_recipe = under(path, RECIPES)
-        && Path::new(path)
-            .extension()
-            .is_some_and(|extension| extension == "svc");
-    if !is_recipe
+    let extension = Path::new(path).extension();
+    let is_recipe = under(path, RECIPES) && extension.is_some_and(|e| e == "svc");
+    let is_profile = under(path, PROFILES) && extension.is_some_and(|e| e == "profile");
+    if !is_recipe && !is_profile
     {
         return Ok(row);
     }
-    let object = read().with_context(|| format!("reading the recipe {path}"))?;
+    let object = read().with_context(|| format!("reading {path}"))?;
     let body = crate::signing::body_of(&object).with_context(|| format!("reading {path}"))?;
     // A recipe that is not UTF-8 (a tampered one, which the `signing` case
     // boots on purpose for svcmgr to refuse) is judged by the paths its
@@ -1458,6 +1478,46 @@ mod tests
                 assert_eq!(recipe(&text).role, role, "{dir}/{name}");
             }
         }
+    }
+
+    // Defect caught: an image profile judged by its row alone, so a profile
+    // whose leader is a program is packed into a services-layer image, which
+    // holds no program, or one led by a fixture into the default image.
+    #[test]
+    fn a_profile_takes_the_layer_and_the_role_of_the_leader_it_names()
+    {
+        let judged = |text: &'static str| {
+            let install =
+                installed("system/config/profiles/console.profile", || Ok(text.into())).unwrap();
+            (install.layer, install.role)
+        };
+        assert_eq!(
+            judged(
+                "leader = program /programs/shell
+"
+            ),
+            (Layer::Programs, Role::System)
+        );
+        assert_eq!(
+            judged(
+                "leader = program /system/tests/fixtures/programs/leader
+"
+            ),
+            (Layer::Services, Role::Test)
+        );
+        assert_eq!(
+            judged(
+                "# leader = program /programs/shell
+leader = app a.b c
+"
+            ),
+            (Layer::Services, Role::System)
+        );
+        // The repository's default profile is led by the shell.
+        let rootfs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rootfs");
+        let console = rootfs.join("system/config/profiles/console.profile");
+        let text = std::fs::read_to_string(&console).unwrap();
+        assert_eq!(recipe(&text).layer, Layer::Programs);
     }
 
     // Defect caught: a recipe outside the test recipes seeding vfsd's test

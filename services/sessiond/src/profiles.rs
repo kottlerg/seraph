@@ -15,7 +15,8 @@
 //! derived from the pin of the root that verified its file and its name
 //! (docs/filesystem-layout.md § Owners), so it reads no stored state. Image policy that cannot be read is
 //! logged and taken as empty: no interface opens a profile, every rank is 0,
-//! and the shutdown grace is clamped to `SHUTDOWN_GRACE_CEILING_MS` alone.
+//! and the shutdown grace is clamped to `SHUTDOWN_GRACE_CEILING_MS` less
+//! `policy::SHUTDOWN_DESTROY_MARGIN_MS` alone.
 
 use std::fs;
 use std::io;

@@ -312,9 +312,11 @@ when its view service dies, or after a hangup or a terminate and the profile's `
 leader is contained, so procmgr destroys what is left of its subtree; sessiond destroys the
 session's services, revokes the endpoints it holds for the session (a server profile's declared
 endpoints, held for the profile, excepted: § sessiond, **Restart**), drops its record and releases
-the session's nodes. The interface learns of the end from the leader's death relay, which the
-leader's end reaches once (§ procmgr Mechanism), and opens a new session if it wants one. The
-terminal does.
+the session's nodes. The leader's death relay reports the leader's end to the interface once
+(§ procmgr Mechanism). sessiond ends the session once it takes the leader's death from its own
+death queue, which procmgr posts with no order against the relay, so the session can still count
+toward the interface's session quota after the relay is read. The interface opens a new session if
+it wants one; the terminal does.
 
 - **Hangup.** The loss of the interface a session was opened through is a hangup of that session:
   sessiond posts the hangup code to the leader through procmgr's `INTERRUPT` and ends the session
@@ -339,9 +341,10 @@ terminal does.
   ([services/pwrmgr/README.md](../services/pwrmgr/README.md)). From then on sessiond opens no
   session, until pwrmgr finds that the power-off or reset returned and the machine runs on and asks
   it to open sessions again (`RESUME_SESSIONS`). It posts the terminate code to every session and
-  waits for their ends, at most the profile's `hangup_grace` clamped to image policy's
-  `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS`, and then destroys each leader still
-  running.
+  waits for their ends from the step's start, at most the profile's `hangup_grace` clamped to image
+  policy's `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS` less
+  `SHUTDOWN_DESTROY_MARGIN_MS`, and then destroys each leader still running, so the destroys and
+  its answer fall within pwrmgr's bound.
 - **sessiond's death.** procmgr destroys every session with it, servers and clients alike. The
   teardown of sessiond's CSpace revokes nothing ([Capability Model](capability-model.md)
   § Revocation), so the restarted sessiond's first request over each session-minter capability

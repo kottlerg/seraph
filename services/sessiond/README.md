@@ -41,14 +41,14 @@ logged naming its path and changes nothing; so is a profile image policy refuses
 profiles refuses (a `requires` naming no boot profile, or a cycle), and a profile whose leader is an
 app's hidden entry, which no image set yet holds for sessiond to start it from (#2141). Image policy
 that cannot be read is logged and taken as empty: no interface opens a profile, every rank is 0, and
-the shutdown grace is clamped to `SHUTDOWN_GRACE_CEILING_MS` alone. A thread of sessiond's own then
-starts each profile with `start = boot` in start order, each after the profiles it `requires`, with
-no interface, no relay and no standard streams; a session of such a profile with a `restart_limit`
-is started again `restart_backoff` after each end, a stop included, until the limit is spent, and
-once memory is no longer critical. A start, at boot or a restart, that finds a profile it `requires`
-with no started session waits, spending no restart, until that profile's session has started. An
-interface opens a profile by name: `OPEN_SESSION` is refused `PROFILE_REFUSED` when image policy
-binds no open profile of that name to the interface's id
+the shutdown grace is clamped to `SHUTDOWN_GRACE_CEILING_MS` less `SHUTDOWN_DESTROY_MARGIN_MS`
+alone. A thread of sessiond's own then starts each profile with `start = boot` in start order, each
+after the profiles it `requires`, with no interface, no relay and no standard streams; a session of
+such a profile with a `restart_limit` is started again `restart_backoff` after each end, a stop
+included, until the limit is spent, and once memory is no longer critical. A start, at boot or a
+restart, that finds a profile it `requires` with no started session waits, spending no restart,
+until that profile's session has started. An interface opens a profile by name: `OPEN_SESSION` is
+refused `PROFILE_REFUSED` when image policy binds no open profile of that name to the interface's id
 (`console` for the `sessiond.console` seed, `remote` for `sessiond.operator`), and `NOT_READY` while
 a profile it `requires` has no started session.
 
@@ -101,8 +101,9 @@ or when pwrmgr ends every session before a power-off or reset (`END_SESSIONS`, t
 restarts no session, until pwrmgr finds the power-off or reset did not take effect
 (`RESUME_SESSIONS`). The shutdown step posts `TERMINATE_CODE` to each started leader through
 procmgr's `INTERRUPT`, which destroys a leader that takes no upcall, waits for the sessions to end
-up to the longest shutdown grace of their profiles (`hangup_grace`, clamped to image policy's
-`shutdown_grace_max` and to the ceiling), and then ends every session left. sessiond observes the
+up to the longest shutdown grace of their profiles from the step's start (`hangup_grace`, clamped
+to image policy's `shutdown_grace_max` and to the ceiling less `SHUTDOWN_DESTROY_MARGIN_MS`, the
+time kept for the destroys and the answer), and then ends every session left. sessiond observes the
 leader's end through procmgr's `OBSERVE`, which posts it to a death queue with the session's key as
 the correlator; a stop or a continue of the leader ends nothing. It observes the interface's end
 through the end queue the interface registered on itself with procmgr and handed sessiond the

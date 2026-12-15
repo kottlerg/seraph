@@ -87,9 +87,13 @@ Before logd's flush on `SHUTDOWN`, `REBOOT` and the x86-64 power button, pwrmgr 
 `END_SESSIONS` (`sessiond_labels::END_SESSIONS`, label 7, no data word, no cap) through its
 `sessiond.shutdown` seed, bounded by `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` (2000 ms), and
 goes on whether or not sessiond answered. sessiond then refuses every `OPEN_SESSION` with
-`SHUTTING_DOWN` (8), destroys every session's leader at once (procmgr destroys every process below
-it and posts its relay), logs `every session ended for shutdown (<n> ended)` and replies `SUCCESS`
-with `data[0]` the number ended. pwrmgr logs `sessions ended: <n>` on that reply when it comes
+`SHUTTING_DOWN` (8), posts `TERMINATE_CODE` to each started leader, waits for the sessions to end
+up to their profiles' shutdown grace, counted from the step's start and clamped to the ceiling less
+`SHUTDOWN_DESTROY_MARGIN_MS` (500 ms), destroys each leader still running (procmgr destroys every
+process below it and posts its relay), logs `every session ended for shutdown (<n> ended)` and
+replies `SUCCESS` with `data[0]` the number ended, within the ceiling
+([docs/session-supervision.md](../../docs/session-supervision.md#session-end) § Session end).
+pwrmgr logs `sessions ended: <n>` on that reply when it comes
 within the ceiling, before it waits on logd's flush, or `sessions not ended, ...` at warn otherwise.
 When the power-off or reset then returns and the platform runs on, pwrmgr calls `RESUME_SESSIONS`
 (label 8) under the same bound, so sessiond admits opens again (`sessions resumed`, or

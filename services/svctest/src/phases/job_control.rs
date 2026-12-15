@@ -396,19 +396,11 @@ fn stop_across_a_call()
     );
     expect_stopped(process, &queue, what);
 
-    expect_label(
+    continue_to_end(
         process,
-        procmgr_labels::CONTINUE,
-        procmgr_errors::SUCCESS,
-        "CONTINUE",
-    );
-    queue.expect(
-        (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_REQUESTED, 0),
-        "the continue",
-    );
-    queue.expect(
+        &queue,
         (OBSERVE_EVENT_END, OBSERVE_CAUSE_EXITED, CALLER_CODE),
-        "the caller's end",
+        what,
     );
     let reason = budget::finish(process, what);
     assert_eq!(
@@ -449,19 +441,11 @@ fn stop_self()
     budget::start(process, what);
     queue.expect((OBSERVE_EVENT_STOP, OBSERVE_CAUSE_SELF, 0), "the own stop");
     expect_stopped(process, &queue, what);
-    expect_label(
+    continue_to_end(
         process,
-        procmgr_labels::CONTINUE,
-        procmgr_errors::SUCCESS,
-        "CONTINUE of a self-stopped process",
-    );
-    queue.expect(
-        (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_REQUESTED, 0),
-        "the continue",
-    );
-    queue.expect(
+        &queue,
         (OBSERVE_EVENT_END, OBSERVE_CAUSE_EXITED, SELF_STOPPER_CODE),
-        "the self-stopper's end",
+        what,
     );
     let reason = budget::finish(process, what);
     assert_eq!(
@@ -617,6 +601,35 @@ fn resume(handle: u64, queue: &Queue, what: &str)
         (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_REQUESTED, 0),
         &format!("the continue {what}"),
     );
+}
+
+/// `CONTINUE` the stopped process `handle` names (`what`), which ends as
+/// soon as it runs, and require its end posted as `end`. The child can end,
+/// and procmgr reap it, between the release and procmgr's commit of the
+/// continue: the continue is then answered `INVALID_BADGE` and not posted
+/// (services/procmgr/docs/ipc-interface.md § Label 42: `CONTINUE`), else
+/// answered `SUCCESS` and posted before the end.
+fn continue_to_end(handle: u64, queue: &Queue, end: (u8, u8, u64), what: &str)
+{
+    let reply = call(
+        handle,
+        &IpcMessage::new(procmgr_labels::CONTINUE),
+        &format!("CONTINUE of {what}"),
+    );
+    match reply.label
+    {
+        procmgr_errors::SUCCESS => queue.expect(
+            (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_REQUESTED, 0),
+            &format!("the continue of {what}"),
+        ),
+        procmgr_errors::INVALID_BADGE =>
+        {}
+        other => panic!(
+            "{PHASE}: CONTINUE of {what}: procmgr replied {other:#x}, not SUCCESS, or \
+             INVALID_BADGE for an end during the continue"
+        ),
+    }
+    queue.expect(end, &format!("the end of {what}"));
 }
 
 /// The quiescer's next line (`what`), read while the process `handle`

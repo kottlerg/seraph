@@ -842,7 +842,10 @@ phases) reads sessiond's log through `caps[6]`, waiting up to 30 s for the boot 
 services layer's `dependent` profile, and fails unless sessiond logged both refusals of profile
 validation, `bound-boot` (a boot profile image policy binds to an interface) and
 `restart-unbounded` (a restart limit with no backoff), and started the boot session of `required`
-before that of `dependent`, which requires it though its file is read after
+before that of `dependent`, which requires it though its file is read after. It also fails unless
+no owner registry is present at `/data/machine/state/sessiond/owners`, and sessiond logged the
+registry absent and the owner of `operator` that svctest derives from the pin of the root that
+verified `operator`'s profile and the profile's name
 ([sessiond](../sessiond/README.md)).
 
 The `sessiond_operator` phase (`phases/sessiond.rs`, right after the svcmgr phases) fails when

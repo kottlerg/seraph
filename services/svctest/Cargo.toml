@@ -75,6 +75,9 @@ process_table = { path = "../procmgr/process-table", package = "procmgr-process-
 # `RecvPool`: the recv_pool phase serves an endpoint of its own through the
 # worker pool.
 recv-pool = { path = "../../shared/recv-pool" }
+# `OwnerId::of_image_profile` and `PATH`: the sessiond_profiles phase derives
+# an image profile's owner as sessiond does, with no owner registry present.
+sessiond-owners = { path = "../sessiond/owners" }
 # `RESTART_BURST` and `RESTART_WINDOW_NS`: the vfsd_driver_death phase kills
 # the /data fs driver once per restart vfsd's budget for the mount allows, and
 # once more.

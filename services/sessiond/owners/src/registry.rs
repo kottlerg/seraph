@@ -7,6 +7,7 @@
 //! the damage it holds, and the rules that find a profile's or a space's
 //! owner, make a new one, and refuse.
 
+use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
 
 use crate::{Damage, Key, Label, OwnerId, RECORD_SIZE, RECORDS_MAX, Record, decode, encode};
@@ -72,16 +73,26 @@ impl Registry
     /// so one damaged record never changes the reading of another. A last
     /// record cut short is [`Damage::Short`]; bytes past [`RECORDS_MAX`]
     /// records are not read, and one [`Damage::PastBound`] entry stands for
-    /// them. An empty file is the registry of no owner.
-    #[must_use]
-    pub fn read(file: &[u8]) -> Self
+    /// them. An empty file is the registry of no owner. The room the reading
+    /// takes ([`room`]) is reserved before the first record is read, so a
+    /// file sessiond has read allocates nothing more.
+    ///
+    /// # Errors
+    ///
+    /// The reservation's error when that room cannot be had.
+    pub fn read(file: &[u8]) -> Result<Self, TryReserveError>
     {
-        let (records, damage) = walk(file, RECORDS_MAX, decode);
-        Self {
+        let entries = room(file.len(), RECORDS_MAX);
+        let mut records = Vec::new();
+        records.try_reserve_exact(entries)?;
+        let mut damage = Vec::new();
+        damage.try_reserve_exact(entries)?;
+        walk(file, RECORDS_MAX, decode, &mut records, &mut damage);
+        Ok(Self {
             records,
             damage,
             reserved: Vec::new(),
-        }
+        })
     }
 
     /// Reserve `owners`, the image profiles' owners, which sessiond derives
@@ -191,19 +202,22 @@ impl Registry
 }
 
 /// The records of `file` at a bound of `max`, each whole record of
-/// [`RECORD_SIZE`] bytes decoded alone by `decode`, in file order, and the
-/// damage: each record `decode` refuses at its index, a last record cut short
-/// as [`Damage::Short`], and the bytes past `max` records, which are not read,
-/// as one [`Damage::PastBound`] at index `max`. [`Registry::read`] walks with
-/// [`decode`]; the proofs shrink the bound and stand a decoder of one byte in.
+/// [`RECORD_SIZE`] bytes decoded alone by `decode`, in file order, pushed to
+/// `taken`, and the damage, pushed to `damage`: each record `decode` refuses
+/// at its index, a last record cut short as [`Damage::Short`], and the bytes
+/// past `max` records, which are not read, as one [`Damage::PastBound`] at
+/// index `max`. Each list takes at most [`room`] entries, so a walk into
+/// lists that hold that room allocates nothing. [`Registry::read`] walks
+/// with [`decode`]; the proofs shrink the bound and stand a decoder of one
+/// byte in.
 pub(crate) fn walk<T>(
     file: &[u8],
     max: usize,
     decode: impl Fn(&[u8; RECORD_SIZE]) -> Result<T, Damage>,
-) -> (Vec<T>, Vec<Damaged>)
+    taken: &mut Vec<T>,
+    damage: &mut Vec<Damaged>,
+)
 {
-    let mut taken = Vec::new();
-    let mut damage = Vec::new();
     let mut chunks = file.chunks(RECORD_SIZE);
     for (index, chunk) in chunks.by_ref().take(max).enumerate()
     {
@@ -223,7 +237,14 @@ pub(crate) fn walk<T>(
             damage: Damage::PastBound,
         });
     }
-    (taken, damage)
+}
+
+/// The most entries [`walk`] pushes to either list for a file of `len`
+/// bytes at a bound of `max`: one per record the bound reaches, whole or
+/// cut short, and the one entry that stands for the bytes past it.
+pub(crate) fn room(len: usize, max: usize) -> usize
+{
+    len.div_ceil(RECORD_SIZE).min(max).saturating_add(1)
 }
 
 /// [`Registry::find`]'s rule over `entries`, each record's key and owner in
@@ -290,9 +311,10 @@ mod tests
 {
     use alloc::vec::Vec;
 
-    use super::{Attached, Damaged, Refusal, Registry, admit_machine_profile};
+    use super::{Attached, Damaged, Refusal, Registry, admit_machine_profile, room, walk};
     use crate::{
-        Damage, Key, Kind, Label, Origin, OwnerId, RECORD_SIZE, RECORDS_MAX, Record, Source, encode,
+        Damage, Key, Kind, Label, Origin, OwnerId, RECORD_SIZE, RECORDS_MAX, Record, Source,
+        decode, encode,
     };
 
     fn key(kind: Kind, name: &str, pin: u8) -> Key
@@ -346,7 +368,7 @@ mod tests
         let mut bytes = file(&[a, b, c]);
         bytes[RECORD_SIZE + 100] ^= 1;
         bytes.extend_from_slice(&[0u8; 10]);
-        let registry = Registry::read(&bytes);
+        let registry = Registry::read(&bytes).unwrap();
         assert_eq!(registry.records(), [a, c]);
         assert_eq!(
             registry.damage(),
@@ -363,6 +385,52 @@ mod tests
         );
     }
 
+    // Defect caught: the room reserved for a reading short of what the walk
+    // pushes, so a push past it allocates and a failure of that allocation
+    // aborts sessiond instead of failing the read.
+    #[test]
+    fn the_walk_pushes_no_entry_past_its_room()
+    {
+        let good = file(&[
+            record(1, key(Kind::MachineProfile, "build", 7)),
+            record(2, key(Kind::Space, "shared", 7)),
+            record(3, key(Kind::MachineProfile, "web", 7)),
+        ]);
+        let mut damaged = good.clone();
+        for at in (0..damaged.len()).step_by(RECORD_SIZE)
+        {
+            damaged[at] ^= 1;
+        }
+        for bytes in [&good, &damaged]
+        {
+            for len in [
+                0,
+                1,
+                RECORD_SIZE,
+                RECORD_SIZE + 1,
+                2 * RECORD_SIZE,
+                bytes.len(),
+            ]
+            {
+                for max in [1, 2, 3]
+                {
+                    let entries = room(len, max);
+                    let mut taken = Vec::with_capacity(entries);
+                    let mut damage = Vec::with_capacity(entries);
+                    let room_held = (taken.capacity(), damage.capacity());
+                    walk(&bytes[..len], max, decode, &mut taken, &mut damage);
+                    assert!(
+                        taken.len() <= entries && damage.len() <= entries,
+                        "{len} bytes at a bound of {max}: {} taken, {} damaged, room {entries}",
+                        taken.len(),
+                        damage.len()
+                    );
+                    assert_eq!((taken.capacity(), damage.capacity()), room_held);
+                }
+            }
+        }
+    }
+
     // Defect caught: a corrupt record that refuses every owner, or a new
     // owner made for the key whose record is the damaged one, which would
     // hide its storage.
@@ -373,7 +441,7 @@ mod tests
         let lost = key(Kind::MachineProfile, "web", 7);
         let mut bytes = file(&[record(1, good), record(2, lost)]);
         bytes[RECORD_SIZE + 3] = b'X';
-        let mut registry = Registry::read(&bytes);
+        let mut registry = Registry::read(&bytes).unwrap();
         assert_eq!(registry.find(&good), Ok(Some(id(1))));
         assert_eq!(registry.find(&lost), Err(Refusal::Damaged));
         let mut written = Vec::new();
@@ -399,7 +467,7 @@ mod tests
     fn a_key_held_twice_is_refused_and_leaves_new_owners_for_other_keys()
     {
         let twice = key(Kind::MachineProfile, "build", 7);
-        let mut registry = Registry::read(&file(&[record(1, twice), record(2, twice)]));
+        let mut registry = Registry::read(&file(&[record(1, twice), record(2, twice)])).unwrap();
         assert_eq!(registry.find(&twice), Err(Refusal::Conflict));
         let other = key(Kind::MachineProfile, "web", 7);
         let mut written = Vec::new();
@@ -416,7 +484,7 @@ mod tests
     {
         let a = key(Kind::MachineProfile, "build", 7);
         let b = key(Kind::Space, "shared", 7);
-        let mut registry = Registry::read(&file(&[record(1, a), record(1, b)]));
+        let mut registry = Registry::read(&file(&[record(1, a), record(1, b)])).unwrap();
         assert_eq!(registry.find(&a), Err(Refusal::Conflict));
         assert_eq!(registry.find(&b), Err(Refusal::Conflict));
         let mut written = Vec::new();
@@ -436,7 +504,7 @@ mod tests
     fn a_machine_profile_attaches_to_the_owner_of_its_name_from_its_source()
     {
         let recorded = key(Kind::MachineProfile, "build", 7);
-        let registry = Registry::read(&file(&[record(1, recorded)]));
+        let registry = Registry::read(&file(&[record(1, recorded)])).unwrap();
         assert_eq!(registry.find(&recorded), Ok(Some(id(1))));
         assert_eq!(
             registry.find(&key(Kind::MachineProfile, "build", 8)),
@@ -456,7 +524,7 @@ mod tests
     {
         let a = key(Kind::MachineProfile, "build", 7);
         let b = key(Kind::Space, "shared", 7);
-        let mut registry = Registry::read(&[]);
+        let mut registry = Registry::read(&[]).unwrap();
         let mut written = Vec::new();
         assert_eq!(
             registry.attach(a, id(1), keep(&mut written)),
@@ -474,7 +542,10 @@ mod tests
             Ok(Attached::Recorded(id(1)))
         );
         assert_eq!(untouched, Vec::<u8>::new(), "a found owner was written");
-        assert_eq!(Registry::read(&written).records(), registry.records());
+        assert_eq!(
+            Registry::read(&written).unwrap().records(),
+            registry.records()
+        );
     }
 
     // Defect caught: a start whose record was not written given the new
@@ -483,7 +554,7 @@ mod tests
     fn a_start_whose_record_cannot_be_written_is_refused_and_records_nothing()
     {
         let a = key(Kind::MachineProfile, "build", 7);
-        let mut registry = Registry::read(&[]);
+        let mut registry = Registry::read(&[]).unwrap();
         assert_eq!(
             registry.attach(a, id(1), |_| Err("disk full")),
             Err(Refusal::Unwritten)
@@ -498,7 +569,7 @@ mod tests
     fn a_new_owner_never_takes_a_recorded_owners_identifier()
     {
         let mut registry =
-            Registry::read(&file(&[record(1, key(Kind::MachineProfile, "build", 7))]));
+            Registry::read(&file(&[record(1, key(Kind::MachineProfile, "build", 7))])).unwrap();
         let mut written = Vec::new();
         assert_eq!(
             registry.attach(key(Kind::Space, "shared", 7), id(1), keep(&mut written)),
@@ -522,7 +593,7 @@ mod tests
                 }
             })
             .collect();
-        let past = Registry::read(&file(&records));
+        let past = Registry::read(&file(&records)).unwrap();
         assert_eq!(past.records().len(), RECORDS_MAX);
         assert_eq!(
             past.damage(),
@@ -531,7 +602,7 @@ mod tests
                 damage: Damage::PastBound
             }]
         );
-        let mut full = Registry::read(&file(&records[..RECORDS_MAX]));
+        let mut full = Registry::read(&file(&records[..RECORDS_MAX])).unwrap();
         assert_eq!(full.damage(), &[] as &[Damaged]);
         let mut written = Vec::new();
         assert_eq!(
@@ -564,7 +635,7 @@ mod tests
     {
         let a = key(Kind::MachineProfile, "build", 7);
         let b = key(Kind::Space, "shared", 7);
-        let mut registry = Registry::read(&file(&[record(1, a), record(2, b)]));
+        let mut registry = Registry::read(&file(&[record(1, a), record(2, b)])).unwrap();
         registry.reserve([id(1)]);
         assert_eq!(registry.find(&a), Err(Refusal::Conflict));
         assert_eq!(registry.find(&b), Ok(Some(id(2))));
@@ -642,7 +713,9 @@ mod proofs
             0 => Err(Damage::Magic),
             first => Ok(first),
         };
-        let (taken, damage) = walk(&file[..len], 2, by_first);
+        let mut taken = Vec::new();
+        let mut damage = Vec::new();
+        walk(&file[..len], 2, by_first, &mut taken, &mut damage);
         let whole = (len / RECORD_SIZE).min(2);
         let mut taken = taken.iter();
         let mut damage = damage.iter();

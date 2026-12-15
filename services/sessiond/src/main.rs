@@ -83,6 +83,7 @@
 //!   before memory runs short.
 
 mod calls;
+mod owners;
 mod profiles;
 mod rounds;
 mod service;
@@ -255,6 +256,7 @@ fn main() -> !
         Some(rounds::Named::none())
     };
     let loaded = profiles::load();
+    owners::report(&loaded);
     let Some(mut sessiond) =
         named.and_then(|named| Sessiond::start((service, stop, session_creator), loaded, named))
     else

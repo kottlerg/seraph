@@ -47,12 +47,11 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 
 | Part | Issue |
 |---|---|
-| Owners of image profiles and the owner registry (§ Profiles) | #2136 |
 | Server-session endpoints (§ Per-session endpoints) | #2137 |
 | The session's vfsd endpoint and the loss of owners' storage (§ Per-session endpoints, § Session end) | #2138 |
 | The view service and the test profile (§ A session's services, § Profiles) | #2141 |
 | The recovery console and `persist = none` (§ Profiles) | #2142 |
-| The configuration reader and machine profiles, the reader as a stop candidate (§ The configuration reader, § Stop Sources) | #2156 |
+| The configuration reader and machine profiles, their owners in the owner registry, the reader as a stop candidate (§ The configuration reader, § Profiles, § Stop Sources) | #2156 |
 | Server sessions: an app or a hidden entry as a server's leader, its declared endpoints kept across its restarts, and the slots reserved for those restarts (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
 | The session's log endpoint and the per-tree log source (§ Per-session endpoints) | #2159 |
 | Every leader an app (§ Sessions) | #2151 |
@@ -64,8 +63,8 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 
 ## Today
 
-The system runs with image profiles and image policy but no owner, and the terminal is the only
-interface through which a person starts a program:
+The system runs with image profiles and image policy, each image profile's owner derived but no
+owner storage, and the terminal is the only interface through which a person starts a program:
 
 - sessiond reads the image profiles and image policy at start and starts each session as its
   profile names it ([services/sessiond/README.md](../services/sessiond/README.md)). The default

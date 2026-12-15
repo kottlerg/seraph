@@ -22,8 +22,9 @@
 //! The phase requires:
 //!
 //! - `CONFIGURE_TREE` marks the leader, before its start, a job root, and
-//!   its commit replies the job-root capability; a round after the commit is
-//!   refused `COMMITTED`, one on a started process `ALREADY_STARTED`, and
+//!   its commit replies the job-root capability; the mark staged twice is
+//!   refused `INVALID_ARGUMENT`, a round after the commit `COMMITTED`,
+//!   one on a started process `ALREADY_STARTED`, and
 //!   one on a process not created on the session creator by its holder
 //!   (svctest's own child, the leader's child) `UNAUTHORIZED`;
 //! - each create of the leader starts a job of its own, which the processes
@@ -205,12 +206,13 @@ fn procmgr_jobs_phase(caps: &Caps)
 
 /// Step 1: the leader created through the fixture's relay `relay`, marked a
 /// job root before its start, and started; the refusals of `CONFIGURE_TREE`
-/// after the commit, after a start and outside the tree, and the gate's of
+/// of the mark staged twice, after the commit, after a start and outside the
+/// tree, and the gate's of
 /// `LIST_JOBS` on a launcher.
 #[inline(never)]
 fn mark_leader(relay: u64, views: Views, apps: &Apps) -> Leader
 {
-    let creator = Creator::new();
+    let creator = Creator::granting();
     let reply = create_leader(relay, apps, &creator);
     let launcher = created(&reply, "the job leader");
     expect_round(
@@ -219,6 +221,13 @@ fn mark_leader(relay: u64, views: Views, apps: &Apps) -> Leader
         TreeRound::JobRoot,
         procmgr_errors::SUCCESS,
         "the job-root mark",
+    );
+    expect_round(
+        relay,
+        launcher,
+        TreeRound::JobRoot,
+        procmgr_errors::INVALID_ARGUMENT,
+        "the job-root mark staged twice",
     );
     let root = commit(relay, launcher);
     expect_round(
@@ -293,11 +302,9 @@ fn destroy_one<'a>(leader: &Leader, a: &'a Job, b: &'a Job, first: [u64; 2]) -> 
     };
     for member in &ended.members
     {
-        member.observer.expect(
-            OBSERVE_EVENT_END,
-            OBSERVE_CAUSE_DESTROYED,
-            "a destroyed member's end",
-        );
+        member
+            .observer
+            .expect_event(destroyed(), "a destroyed member's end");
     }
     expect_quiet(live, "DESTROY_JOB of the other job");
     expect_destroy_job(
@@ -361,11 +368,9 @@ fn end_leader(leader: &Leader, live: &Job)
     );
     for member in &live.members
     {
-        member.observer.expect(
-            OBSERVE_EVENT_END,
-            OBSERVE_CAUSE_DESTROYED,
-            "a destroyed member's end",
-        );
+        member
+            .observer
+            .expect_event(destroyed(), "a destroyed member's end");
     }
     live.observer
         .expect_event(job_end(), "the job's end after DESTROY_PROCESS");
@@ -417,7 +422,7 @@ fn create_leader(relay: u64, apps: &Apps, creator: &Creator) -> super::app_creat
 fn order_job(leader_creator: &Creator, relay: u64, views: Views, second: &App, what: &str) -> Job
 {
     let _ = received(leader_creator, LEADER_READY, "the leader's order call");
-    let creator = Creator::new();
+    let creator = Creator::granting();
     answer(
         &IpcMessage::builder(LEADER_CREATE)
             .cap(creator.send())
@@ -552,6 +557,17 @@ fn expect_quiet(job: &Job, what: &str)
     for member in &job.members
     {
         member.observer.expect_none(what);
+    }
+}
+
+/// The event a destroyed process's observer is posted.
+fn destroyed() -> ObserverEvent
+{
+    ObserverEvent {
+        event: OBSERVE_EVENT_END,
+        cause: OBSERVE_CAUSE_DESTROYED,
+        code: u32::try_from(syscall_abi::EXIT_KILLED).unwrap_or(u32::MAX),
+        stated: false,
     }
 }
 

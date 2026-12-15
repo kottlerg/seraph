@@ -273,10 +273,12 @@ pub(super) fn created(reply: &Reply, what: &str) -> u64
 }
 
 /// An endpoint a child calls its creator on, and a SEND on it badged
-/// [`CREATOR_BADGE`] that a create gives the child.
+/// [`CREATOR_BADGE`] that a create gives the child, with GRANT for a child
+/// that passes caps on its calls ([`Creator::granting`]).
 pub(super) struct Creator
 {
     endpoint: u64,
+    rights: u64,
 }
 
 impl Creator
@@ -286,7 +288,17 @@ impl Creator
         Self {
             endpoint: std::os::seraph::create_endpoint()
                 .unwrap_or_else(|| panic!("{PHASE}: creating a creator endpoint failed")),
+            rights: syscall::RIGHTS_EP_SEND,
         }
+    }
+
+    /// A creator whose SEND carries GRANT, so the child's calls may move
+    /// caps to the phase.
+    pub(super) fn granting() -> Self
+    {
+        let mut creator = Self::new();
+        creator.rights = syscall::RIGHTS_EP_SEND_GRANT;
+        creator
     }
 
     /// The endpoint, which the phase receives the child's calls on.
@@ -298,7 +310,7 @@ impl Creator
     /// A SEND on the endpoint for one create, which the create moves.
     pub(super) fn send(&self) -> u64
     {
-        syscall::cap_derive_badge(self.endpoint, syscall::RIGHTS_EP_SEND, CREATOR_BADGE)
+        syscall::cap_derive_badge(self.endpoint, self.rights, CREATOR_BADGE)
             .unwrap_or_else(|e| panic!("{PHASE}: deriving a creator SEND failed ({e})"))
     }
 }

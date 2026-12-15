@@ -76,5 +76,7 @@ fn read() -> io::Result<Option<Registry>>
         .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
     file.take(u64::try_from(READ_MAX).unwrap_or(u64::MAX))
         .read_to_end(&mut bytes)?;
-    Ok(Some(Registry::read(&bytes)))
+    let registry =
+        Registry::read(&bytes).map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    Ok(Some(registry))
 }

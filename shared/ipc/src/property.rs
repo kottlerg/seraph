@@ -3853,7 +3853,7 @@ pub(crate) fn interrupt_request_holds(req: &IpcMessage)
 }
 
 /// `procmgr_labels::InstallRound::decode` takes a request exactly when it
-/// carries cap[0], the child, and a round word: `INSTALL_OPEN` with one more
+/// carries cap[0], the child, no cap of `0`, and a round word: `INSTALL_OPEN` with one more
 /// word, flags within `VIEW_FLAGS`, and a cap after cap[0] for each flag
 /// set; `INSTALL_GRANTS` with 1 to `INSTALL_GRANTS_MAX` caps after cap[0]
 /// that the words after the round word name as `bootstrap::unpack_named`
@@ -3948,6 +3948,7 @@ fn install_round_judged(req: &IpcMessage) -> Option<crate::procmgr_labels::Insta
     };
     let flags = word_of(req, 1);
     let expected = !caps.is_empty()
+        && (0..MSG_CAP_SLOTS_MAX).all(|i| caps.get(i) != Some(&0))
         && match words.first()
         {
             Some(&INSTALL_OPEN) =>
@@ -4823,8 +4824,11 @@ pub(crate) fn request_refusal_holds(request: &IpcMessage, expected_badge: u64)
 /// the names' bytes, each visible ASCII, 8 to a word little-endian, the rest
 /// of the last word zero, in exactly `1 + ceil(total / 8)` words; any other
 /// round is `INVALID`. A round it reads names each delivered cap in order,
-/// packs back to the same caps and words ([`named_pack_holds`]), and fills a
-/// table as [`named_table_holds`] states.
+/// packs back to the same words, and to the same caps with a stand-in for
+/// each cap of `0` ([`named_pack_holds`]), and fills a table as
+/// [`named_table_holds`] states. A delivered cap of `0`, the handle the
+/// kernel delivers for a cap a revoke freed in transfer, is read and named
+/// like any other, though no pack makes it.
 pub(crate) fn named_round_holds(reply: &IpcMessage)
 {
     if let Ok(round) = round_of(reply)
@@ -5004,12 +5008,21 @@ fn named_read_of_round(round: &BootstrapRound) -> Option<NamedWindow>
 }
 
 /// [`bootstrap::pack_named`] packs the entries of a named round back to the
-/// round's own caps and words.
+/// round's own words, and to its caps with a stand-in for each cap of `0`.
 fn named_pack_holds(names: &[&[u8]], caps: &[u64], words: &[u64])
 {
+    // No pack sends a cap of `0`, which the kernel delivers for a cap freed
+    // in transfer, so a stand-in packs in its place: the words do not depend
+    // on the caps.
+    let mut sent = [0u64; MSG_CAP_SLOTS_MAX];
+    for (dst, &cap) in sent.iter_mut().zip(caps)
+    {
+        *dst = if cap == 0 { 1 } else { cap };
+    }
+    let sent = sent.get(..caps.len()).unwrap_or_default();
     assert!(
-        bootstrap::pack_named(names, caps)
-            .is_some_and(|p| same_words(p.caps(), caps) && same_words(p.data(), words)),
+        bootstrap::pack_named(names, sent)
+            .is_some_and(|p| same_words(p.caps(), sent) && same_words(p.data(), words)),
         "a named round does not pack back to itself"
     );
 }

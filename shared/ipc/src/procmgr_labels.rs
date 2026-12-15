@@ -2733,7 +2733,9 @@ pub enum InstallRound
 impl InstallRound
 {
     /// The round `req` carries, or `None`, which procmgr refuses
-    /// `INVALID_ARGUMENT`: cap[0] is present in every round;
+    /// `INVALID_ARGUMENT`: cap[0] is present in every round, and no cap is
+    /// `0`, the handle the kernel delivers for a cap a revoke freed in
+    /// transfer, which no builder writes;
     /// [`INSTALL_OPEN`] carries 2 data words, `data[1]` within
     /// [`VIEW_FLAGS`], and a cap after cap[0] for each flag set;
     /// [`INSTALL_GRANTS`] carries 1 to [`INSTALL_GRANTS_MAX`] caps after
@@ -2744,7 +2746,13 @@ impl InstallRound
     pub fn decode(req: &crate::IpcMessage) -> Option<Self>
     {
         let caps = req.caps();
-        let (_, after) = caps.split_first()?;
+        let (&child, after) = caps.split_first()?;
+        // A fixed walk of every slot a message holds, which a proof unrolls
+        // whatever the count.
+        if child == 0 || (0..crate::MSG_CAP_SLOTS_MAX).any(|i| after.get(i) == Some(&0))
+        {
+            return None;
+        }
         let words = req.words();
         let (&round, rest) = words.split_first()?;
         match round
@@ -2763,30 +2771,34 @@ impl InstallRound
                     bundle: flags & VIEW_BUNDLE != 0,
                 })
             }
-            INSTALL_GRANTS =>
-            {
-                if after.is_empty() || after.len() > INSTALL_GRANTS_MAX
-                {
-                    return None;
-                }
-                let mut round = crate::bootstrap::BootstrapRound {
-                    caps: [0; crate::MSG_CAP_SLOTS_MAX],
-                    cap_count: after.len(),
-                    data: [0; crate::MSG_DATA_WORDS_MAX],
-                    data_words: rest.len(),
-                    done: true,
-                };
-                round.caps.get_mut(..after.len())?.copy_from_slice(after);
-                round.data.get_mut(..rest.len())?.copy_from_slice(rest);
-                crate::bootstrap::unpack_named(&round)
-                    .ok()
-                    .map(Self::Grants)
-            }
+            INSTALL_GRANTS => install_grants_window(after, rest).map(Self::Grants),
             INSTALL_COMMIT if rest.is_empty() && after.is_empty() => Some(Self::Commit),
             INSTALL_ABORT if rest.is_empty() && after.is_empty() => Some(Self::Abort),
             _ => None,
         }
     }
+}
+
+/// The named caps of an [`INSTALL_GRANTS`] round: `after`, the caps after
+/// cap[0], 1 to [`INSTALL_GRANTS_MAX`] of them, named by `rest`, the data
+/// words after the round word, as `crate::bootstrap::unpack_named` reads a
+/// round; `None` otherwise.
+fn install_grants_window(after: &[u64], rest: &[u64]) -> Option<crate::bootstrap::NamedWindow>
+{
+    if after.is_empty() || after.len() > INSTALL_GRANTS_MAX
+    {
+        return None;
+    }
+    let mut round = crate::bootstrap::BootstrapRound {
+        caps: [0; crate::MSG_CAP_SLOTS_MAX],
+        cap_count: after.len(),
+        data: [0; crate::MSG_DATA_WORDS_MAX],
+        data_words: rest.len(),
+        done: true,
+    };
+    round.caps.get_mut(..after.len())?.copy_from_slice(after);
+    round.data.get_mut(..rest.len())?.copy_from_slice(rest);
+    crate::bootstrap::unpack_named(&round).ok()
 }
 
 /// The [`INSTALL_OPEN`] request of the child `child`'s install, staging
@@ -4553,6 +4565,33 @@ mod tests
         for msg in refused
         {
             assert!(InstallRound::decode(&msg).is_none(), "{:?}", msg.words());
+        }
+    }
+
+    // Defect caught: a cap the kernel delivered as 0 (a revoke freed it in
+    // transfer) read as a round, so procmgr staged a directory the view then
+    // lacked, or a named grant of cap 0 the child received at its start, and
+    // replied SUCCESS. The fuzz target's regression input
+    // `fuzz/ipc/regressions/install-grants-null-cap` is such a GRANTS round.
+    #[test]
+    fn an_install_round_refuses_a_cap_delivered_as_null()
+    {
+        use procmgr_labels::{
+            INSTALL_COMMIT, InstallRound, install_grants, install_open, install_step,
+        };
+        let mut null_grant = install_grants(9, &[b"view-installs".as_slice()], &[20]).unwrap();
+        null_grant.replace_caps(&[9, 0]);
+        let mut null_child = install_grants(9, &[b"view-installs".as_slice()], &[20]).unwrap();
+        null_child.replace_caps(&[0, 20]);
+        for msg in [
+            install_step(0, INSTALL_COMMIT),
+            install_open(9, Some(0), None, None),
+            install_open(9, None, Some(10), Some(0)),
+            null_grant,
+            null_child,
+        ]
+        {
+            assert!(InstallRound::decode(&msg).is_none(), "{:?}", msg.caps());
         }
     }
 

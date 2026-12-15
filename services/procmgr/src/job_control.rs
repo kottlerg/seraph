@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/procmgr/src/job_control.rs
+
+//! Job control of one process: the stop, the continue and the observers
+//! (`procmgr_labels::STOP`, `CONTINUE`, `STOP_SELF`, `OBSERVE`;
+//! docs/process-lifecycle.md § Jobs and Job Control), and the transitions of
+//! a process's holds a stop and a capture share (§ Stop and Capture Holds).
+
+use crate::process::{CapGuard, Tables};
+use ipc::procmgr_labels::{OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_STOP, ObserverEvent};
+use ipc::{IpcMessage, procmgr_errors};
+use process_table::ProcessEntry;
+use process_table::holds::{HoldEvent, KernelAnswer, KernelCall, Outcome, Plan, Posted};
+use process_table::observers::Observer;
+use syscall_abi::SyscallError;
+
+/// Make `event` on the holds of the process `badge` names
+/// (`process_table::holds::SpaceHolds`), and return how it ended.
+///
+/// Under the table lock the event is planned: one another event of the
+/// process has in flight is waited for, with the lock released; one that
+/// needs no kernel call is committed at once. One that does is marked in
+/// flight, and its call is made with no lock held, on `aspace`, a copy of the
+/// process's space cap the caller holds, or else on a copy derived under the
+/// lock and deleted after; then, under the lock again, the kernel's answer is
+/// committed and the waiters woken. A stop or a continue that took effect is
+/// posted to the process's observers at its commit, under the lock, so each
+/// observer receives them in the order of the transitions, and none after
+/// the end, which takes the observers out with the entry.
+///
+/// A process a destroy has marked is refused every event but a capture's
+/// end, which commits to it, so the capture's hold is released. An event in
+/// flight across the process's end finds no entry in flight at its commit:
+/// it releases a hold its call made, and answers [`Outcome::Ended`].
+pub fn transition(tables: &Tables, badge: u64, event: HoldEvent, aspace: Option<u64>) -> Outcome
+{
+    let ends_capture = event == HoldEvent::CaptureEnds;
+    let mut state = tables.lock();
+    loop
+    {
+        let Some(entry) = state
+            .table
+            .find_mut_by_badge(badge)
+            .filter(|e| ends_capture || !e.doomed)
+        else
+        {
+            return Outcome::Ended;
+        };
+        let call = match entry.holds.plan(event)
+        {
+            Plan::Wait =>
+            {
+                state = tables.wait_holds(state);
+                continue;
+            }
+            Plan::Done(outcome) =>
+            {
+                post_transition(entry, outcome);
+                return outcome;
+            }
+            Plan::Call(call) => call,
+        };
+        let copy = match aspace
+        {
+            Some(_) => Ok(CapGuard::new(0)),
+            None => syscall::cap_derive(entry.aspace_cap, syscall::RIGHTS_ALL).map(CapGuard::new),
+        };
+        let Ok(copy) = copy
+        else
+        {
+            let outcome = entry.holds.commit(event, call, KernelAnswer::NotMade);
+            drop(state);
+            tables.notify_holds();
+            return outcome;
+        };
+        drop(state);
+        let cap = aspace.unwrap_or_else(|| copy.cap());
+        let answer = kernel_call(call, cap);
+        let mut state = tables.lock();
+        let outcome = if let Some(entry) = state
+            .table
+            .find_mut_by_badge(badge)
+            .filter(|e| e.holds.in_flight())
+        {
+            let outcome = entry.holds.commit(event, call, answer);
+            post_transition(entry, outcome);
+            outcome
+        }
+        else
+        {
+            if (call, answer) == (KernelCall::Hold, KernelAnswer::Made)
+            {
+                let _ = syscall::aspace_release(cap);
+            }
+            Outcome::Ended
+        };
+        drop(state);
+        tables.notify_holds();
+        return outcome;
+    }
+}
+
+/// Make `call` on the space `aspace` names, and read the kernel's answer:
+/// `InvalidState` (a hold refused by another, a release of no hold) and
+/// `Interrupted` as [`KernelAnswer::Refused`], any other error as the space's
+/// end.
+fn kernel_call(call: KernelCall, aspace: u64) -> KernelAnswer
+{
+    let made = match call
+    {
+        KernelCall::Hold => syscall::aspace_hold(aspace),
+        KernelCall::Release => syscall::aspace_release(aspace),
+    };
+    match made
+    {
+        Ok(()) => KernelAnswer::Made,
+        Err(e)
+            if e == SyscallError::InvalidState as i64 || e == SyscallError::Interrupted as i64 =>
+        {
+            KernelAnswer::Refused
+        }
+        Err(_) => KernelAnswer::Ended,
+    }
+}
+
+/// Post the stop or the continue `outcome` made, if any, to the observers
+/// of `entry`, under the table lock the caller holds. A post a full queue
+/// refuses is dropped, as the kernel drops a death post.
+fn post_transition(entry: &ProcessEntry, outcome: Outcome)
+{
+    let posted = match outcome
+    {
+        Outcome::Made(Some(Posted::Stopped(cause))) => ObserverEvent {
+            event: OBSERVE_EVENT_STOP,
+            cause: cause.observed(),
+            code: 0,
+        },
+        Outcome::Made(Some(Posted::Continued)) => ObserverEvent {
+            event: OBSERVE_EVENT_CONTINUE,
+            cause: ipc::procmgr_labels::OBSERVE_CAUSE_REQUESTED,
+            code: 0,
+        },
+        Outcome::Made(None) | Outcome::SpaceHeld | Outcome::Ended | Outcome::NotMade => return,
+    };
+    entry
+        .observers
+        .iter()
+        .for_each(|observer| post(observer, posted));
+}
+
+/// Post `event` to `observer`'s queue, tagged with its correlator.
+pub fn post(observer: &Observer, event: ObserverEvent)
+{
+    let entry = syscall::EventEntry {
+        payload: event.payload(),
+        tag: observer.correlator,
+    };
+    let _ = syscall::event_post_entry(observer.queue, entry);
+}
+
+/// Handle `STOP`, `CONTINUE` or `STOP_SELF` (`event`) on the process
+/// `badge` names: the request gate admitted it with no word and no cap
+/// (`procmgr_labels::HANDLE_TABLE`). Returns the reply code
+/// (`services/procmgr/docs/ipc-interface.md` § Label 41: `STOP`, § Label 42:
+/// `CONTINUE`, § Label 46: `STOP_SELF`).
+pub fn handle_stop_or_continue(tables: &Tables, badge: u64, event: HoldEvent) -> u64
+{
+    transition(tables, badge, event, None).code()
+}
+
+/// Handle `OBSERVE`: bind `caps[0]`, an event queue's POST cap, as an
+/// observer of the process the handle names, with correlator `data[0]`
+/// (`services/procmgr/docs/ipc-interface.md` § Label 44: `OBSERVE`). The
+/// request gate admitted it with one word and one cap. Returns the reply
+/// code; the queue of a refused request is deleted.
+pub fn handle_observe(req: &IpcMessage, tables: &Tables) -> u64
+{
+    let queue = CapGuard::new(req.caps().first().copied().unwrap_or(0));
+    if !is_post_queue(queue.cap())
+    {
+        return procmgr_errors::INVALID_ARGUMENT;
+    }
+    let observer = Observer {
+        queue: queue.cap(),
+        correlator: req.word(0),
+    };
+    let bound = tables.lock().table.observe(req.badge, observer);
+    match bound
+    {
+        Ok(()) =>
+        {
+            // The entry owns the queue from here.
+            let _ = queue.disarm();
+            procmgr_errors::SUCCESS
+        }
+        Err(code) => code,
+    }
+}
+
+/// Whether `cap` is an event queue cap with the right to post to it.
+fn is_post_queue(cap: u64) -> bool
+{
+    cap != 0
+        && syscall::cap_info(cap, syscall_abi::CAP_INFO_TAG_RIGHTS).is_ok_and(|packed| {
+            let tag = (packed >> 32) & 0xFF;
+            tag == u64::from(syscall_abi::CAP_TAG_EVENT_QUEUE)
+                && packed & syscall_abi::RIGHTS_EQ_POST != 0
+        })
+}

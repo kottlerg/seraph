@@ -60,6 +60,7 @@ use ipc::procmgr_snapshot::{
     SNAPSHOT_COMPLETE, SNAPSHOT_IMAGE, ThreadRecord, threads_offset,
 };
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors};
+use process_table::holds::{HoldEvent, Outcome};
 use process_table::snapshot::{Described, Layout, Listing, Placed, copied_pages, layout, outside};
 use std::os::seraph::{ReservedRange, reserve_pages, unreserve_pages};
 use std::time::Duration;
@@ -116,8 +117,11 @@ const CAPTURE_PAUSE_MS: u64 = 10;
 const CAPTURE_STALL_PAUSES: u32 = 100;
 
 /// What a capture needs of procmgr.
-pub struct Context
+pub struct Context<'a>
 {
+    /// procmgr's tables, whose entry of the target keeps the holds a capture
+    /// shares with a stop (`job_control::transition`).
+    pub tables: &'a crate::process::Tables,
     /// procmgr's own address space, where the frames are mapped to be filled.
     pub self_aspace: u64,
     /// procmgr's SEND on memmgr, for `CAPTURE_CHUNKS`.
@@ -131,6 +135,8 @@ pub struct Context
 /// kernel refuses, never a slot another cap took.
 pub struct Target
 {
+    /// The target's process badge, whose entry keeps its holds.
+    pub badge: u64,
     /// The target's `AddressSpace`, with the Hold right the hold takes.
     pub aspace: CapGuard,
     /// The target's main thread, through which its space is listed and read,
@@ -206,8 +212,9 @@ pub struct Captured
 ///
 /// # Errors
 /// [`Consent::check`]'s code; `NOT_RESTORABLE` when memmgr refused a
-/// complete checkpoint's mark; `SPACE_HELD` when the target's space is held already or the hold was
-/// interrupted; `INVALID_BADGE` when the target ended before or during the
+/// complete checkpoint's mark; `SPACE_HELD` when another capture of the target
+/// holds its space, or a hold procmgr did not take does
+/// (docs/process-lifecycle.md § Stop and Capture Holds); `INVALID_BADGE` when the target ended before or during the
 /// capture; `LIMIT` when the max of the account's budget node or of an
 /// ancestor refused its frames ([`Grants::cover`]); `OUT_OF_MEMORY` when
 /// the account refused otherwise or failed a call,
@@ -252,7 +259,7 @@ fn take(
     )?;
     let mut window = Window::new(ctx.self_aspace)?;
 
-    let hold = Hold::take(target.aspace.cap())?;
+    let hold = Hold::take(ctx.tables, target)?;
     // The process cannot leave its quiesce point while held: one that left it
     // before may have written its memory since.
     let (notify, checkpoint) = match consent
@@ -1052,39 +1059,50 @@ fn read_ext(cap: u64) -> Result<Vec<u8>, Failure>
     }
 }
 
-/// The target's space held (`SYS_ASPACE_HOLD`) until the value drops,
-/// which releases it on every path.
-struct Hold
+/// The capture's hold of the target's space, which it shares with a stop
+/// (docs/process-lifecycle.md § Stop and Capture Holds), standing until the
+/// value drops, which ends it on every path: the kernel's hold is released
+/// then unless a stop stands.
+struct Hold<'a>
 {
+    tables: &'a crate::process::Tables,
+    badge: u64,
     aspace: u64,
 }
 
-impl Hold
+impl<'a> Hold<'a>
 {
-    /// Hold the space `aspace` names.
-    fn take(aspace: u64) -> Result<Self, Failure>
+    /// Begin a capture of `target`: hold its space, or ride the hold of a
+    /// stop that stands, through its copy of the space's cap.
+    fn take(tables: &'a crate::process::Tables, target: &Target) -> Result<Self, Failure>
     {
-        match syscall::aspace_hold(aspace)
+        let (badge, aspace) = (target.badge, target.aspace.cap());
+        match crate::job_control::transition(tables, badge, HoldEvent::CaptureBegins, Some(aspace))
         {
-            Ok(()) => Ok(Self { aspace }),
-            Err(e)
-                if e == SyscallError::InvalidState as i64
-                    || e == SyscallError::Interrupted as i64 =>
-            {
-                Err(Failure::code(procmgr_errors::SPACE_HELD, "hold"))
-            }
-            Err(e) => Err(target_failure("hold", e)),
+            Outcome::Made(_) => Ok(Self {
+                tables,
+                badge,
+                aspace,
+            }),
+            Outcome::SpaceHeld => Err(Failure::code(procmgr_errors::SPACE_HELD, "hold")),
+            Outcome::Ended => Err(Failure::code(procmgr_errors::INVALID_BADGE, "hold")),
+            Outcome::NotMade => Err(Failure::oom("hold")),
         }
     }
 }
 
-impl Drop for Hold
+impl Drop for Hold<'_>
 {
     fn drop(&mut self)
     {
         // A space whose teardown began refuses nothing here: its release is a
         // no-op, and a revoked cap fails the call harmlessly.
-        let _ = syscall::aspace_release(self.aspace);
+        let _ = crate::job_control::transition(
+            self.tables,
+            self.badge,
+            HoldEvent::CaptureEnds,
+            Some(self.aspace),
+        );
     }
 }
 

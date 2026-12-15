@@ -833,18 +833,15 @@ pub const LAUNCHER_RIGHT_DESTROY: Rights = Rights::bit::<1>();
 pub const LAUNCHER_RIGHT_QUERY: Rights = Rights::bit::<2>();
 /// Right of a launcher handle, right 3: [`CONFIGURE_PIPE`], before the start.
 pub const LAUNCHER_RIGHT_CONFIGURE_PIPE: Rights = Rights::bit::<3>();
-/// Right of a launcher handle, right 4: observing the process's ends, stops
-/// and continues. No label serves it yet (design intent, #2132).
+/// Right of a launcher handle, right 4: [`OBSERVE`].
 pub const LAUNCHER_RIGHT_OBSERVE: Rights = Rights::bit::<4>();
 /// Right of a launcher handle, right 5: [`LIST_CHILDREN`].
 pub const LAUNCHER_RIGHT_LIST_CHILDREN: Rights = Rights::bit::<5>();
 /// Right of a launcher handle, right 6: [`DESTROY_CHILD`].
 pub const LAUNCHER_RIGHT_DESTROY_CHILD: Rights = Rights::bit::<6>();
-/// Right of a launcher handle, right 7: stopping the process. No label
-/// serves it yet (design intent, #2132).
+/// Right of a launcher handle, right 7: [`STOP`].
 pub const LAUNCHER_RIGHT_STOP: Rights = Rights::bit::<7>();
-/// Right of a launcher handle, right 8: continuing a stopped process. No
-/// label serves it yet (design intent, #2132).
+/// Right of a launcher handle, right 8: [`CONTINUE`].
 pub const LAUNCHER_RIGHT_CONTINUE: Rights = Rights::bit::<8>();
 /// Right of a launcher handle, right 9: interrupting the process. No label
 /// serves it yet (design intent, #2132).
@@ -866,6 +863,42 @@ pub const LAUNCHER_RIGHTS: Rights = LAUNCHER_RIGHT_START
     .union(LAUNCHER_RIGHT_CONTINUE)
     .union(LAUNCHER_RIGHT_INTERRUPT)
     .union(LAUNCHER_RIGHT_NARROW);
+
+/// Kind of a job-control handle on procmgr's main endpoint, kind 4: the SEND
+/// a [`NARROW`] reply carries when asked for this kind, with rights of
+/// [`JOB_CONTROL_RIGHTS`], whose identity is the process badge of the
+/// launcher it was narrowed from. procmgr's request gate checks every request
+/// on a badge of this kind against [`HANDLE_TABLE`]: it is served [`STOP`],
+/// [`CONTINUE`] and [`OBSERVE`], each needing the right of its name, and no
+/// other label. Specified in `services/procmgr/docs/ipc-interface.md`
+/// § Job-control handle.
+pub const JOB_CONTROL_HANDLE: Kind = Kind::new::<4>();
+
+/// Right of a job-control handle, right 0: [`STOP`].
+pub const JOB_RIGHT_STOP: Rights = Rights::bit::<0>();
+/// Right of a job-control handle, right 1: [`CONTINUE`].
+pub const JOB_RIGHT_CONTINUE: Rights = Rights::bit::<1>();
+/// Right of a job-control handle, right 2: interrupting the process. No
+/// label serves it yet (design intent, #2132).
+pub const JOB_RIGHT_INTERRUPT: Rights = Rights::bit::<2>();
+/// Right of a job-control handle, right 3: [`OBSERVE`].
+pub const JOB_RIGHT_OBSERVE: Rights = Rights::bit::<3>();
+
+/// Every right a job-control handle may carry
+/// (docs/capability-model.md § Kind and rights pattern).
+pub const JOB_CONTROL_RIGHTS: Rights = JOB_RIGHT_STOP
+    .union(JOB_RIGHT_CONTINUE)
+    .union(JOB_RIGHT_INTERRUPT)
+    .union(JOB_RIGHT_OBSERVE);
+
+/// The job-control rights and the launcher right of the same name each
+/// stands for, which [`launcher_rights_for`] maps by.
+const JOB_RIGHT_NAMES: [(Rights, Rights); 4] = [
+    (JOB_RIGHT_STOP, LAUNCHER_RIGHT_STOP),
+    (JOB_RIGHT_CONTINUE, LAUNCHER_RIGHT_CONTINUE),
+    (JOB_RIGHT_INTERRUPT, LAUNCHER_RIGHT_INTERRUPT),
+    (JOB_RIGHT_OBSERVE, LAUNCHER_RIGHT_OBSERVE),
+];
 
 /// Thread caps one [`ATTACH_PROCESS`] reply carries at most.
 pub const ATTACH_THREADS_PAGE: usize = super::MSG_CAP_SLOTS_MAX;
@@ -2027,7 +2060,10 @@ fn digest_at(req: &crate::IpcMessage, first: usize) -> [u8; 64]
 /// that is not 2 data words and no capability, with `gate::REQUEST_REFUSED`.
 /// `data[0]` is the kind of the handle asked for and `data[1]` its rights in
 /// that kind's bits ([`NarrowRequest`]): a launcher handle
-/// ([`LAUNCHER_HANDLE`]) with rights of [`LAUNCHER_RIGHTS`].
+/// ([`LAUNCHER_HANDLE`]) with rights of [`LAUNCHER_RIGHTS`], or a
+/// job-control handle ([`JOB_CONTROL_HANDLE`]) with rights of
+/// [`JOB_CONTROL_RIGHTS`], each standing for the launcher right of its name
+/// ([`launcher_rights_for`]).
 ///
 /// Reply `SUCCESS` with `cap[0]` a SEND badged with the kind and the rights
 /// asked for over the sender's identity, the same process; procmgr keeps
@@ -2046,7 +2082,8 @@ pub const NARROW_WORDS: usize = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NarrowRequest
 {
-    /// The kind of the handle asked for: [`LAUNCHER_HANDLE`].
+    /// The kind of the handle asked for: [`LAUNCHER_HANDLE`] or
+    /// [`JOB_CONTROL_HANDLE`].
     pub kind: Kind,
     /// Its rights, within the rights [`narrowed_rights`] gives the kind.
     pub rights: Rights,
@@ -2081,12 +2118,189 @@ impl NarrowRequest
 }
 
 /// The rights a handle of `kind` that [`NARROW`] makes may carry:
-/// [`LAUNCHER_RIGHTS`] for a launcher handle; `None` for a kind procmgr
-/// does not narrow to.
+/// [`LAUNCHER_RIGHTS`] for a launcher handle, [`JOB_CONTROL_RIGHTS`] for a
+/// job-control handle; `None` for a kind procmgr does not narrow to.
 #[must_use]
 pub fn narrowed_rights(kind: Kind) -> Option<Rights>
 {
-    (kind == LAUNCHER_HANDLE).then_some(LAUNCHER_RIGHTS)
+    if kind == LAUNCHER_HANDLE
+    {
+        Some(LAUNCHER_RIGHTS)
+    }
+    else if kind == JOB_CONTROL_HANDLE
+    {
+        Some(JOB_CONTROL_RIGHTS)
+    }
+    else
+    {
+        None
+    }
+}
+
+/// The launcher rights a handle of `kind` carrying `rights` stands for,
+/// which the launcher a [`NARROW`] is sent on must carry: `rights` for a
+/// launcher handle, the launcher right of each job-control right's name for a
+/// job-control handle, so `NARROW` never makes a handle wider than its
+/// sender's; `None` for a kind procmgr does not narrow to.
+#[must_use]
+pub fn launcher_rights_for(kind: Kind, rights: Rights) -> Option<Rights>
+{
+    if kind == LAUNCHER_HANDLE
+    {
+        Some(rights)
+    }
+    else if kind == JOB_CONTROL_HANDLE
+    {
+        Some(
+            JOB_RIGHT_NAMES
+                .iter()
+                .filter(|(job, _)| rights.contains(*job))
+                .fold(Rights::NONE, |sum, (_, launcher)| sum.union(*launcher)),
+        )
+    }
+    else
+    {
+        None
+    }
+}
+
+/// Stop the process a handle names: procmgr holds its address space, so
+/// none of its threads executes a user instruction until a [`CONTINUE`], and
+/// a call one of them has in flight completes and returns after it
+/// (docs/process-lifecycle.md § Stop and Capture Holds). Sent on a launcher
+/// handle carrying [`LAUNCHER_RIGHT_STOP`], a job-control handle carrying
+/// [`JOB_RIGHT_STOP`], or a process handle, with no data word and no
+/// capability; procmgr's request gate ([`HANDLE_TABLE`]) refuses any other
+/// request with `gate::REQUEST_REFUSED`.
+///
+/// Replies `SUCCESS` once the space is held, and posts a stop
+/// ([`OBSERVE_CAUSE_REQUESTED`]) to the process's observers ([`OBSERVE`]);
+/// a process already stopped is answered `SUCCESS` with nothing posted.
+/// Refusals: `INVALID_BADGE` when the handle names no live process, or the
+/// process ended during the stop; `SPACE_HELD` when a hold procmgr did not
+/// take holds the space. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 41: `STOP`.
+pub const STOP: u64 = 41;
+
+/// Continue a stopped process: procmgr ends the stop and releases its hold of
+/// the space, unless a capture holds it, whose end releases it then
+/// (docs/process-lifecycle.md § Stop and Capture Holds). Sent as [`STOP`]
+/// is, on a handle carrying [`LAUNCHER_RIGHT_CONTINUE`] or
+/// [`JOB_RIGHT_CONTINUE`], or on a process handle.
+///
+/// Replies `SUCCESS`, and posts a continue ([`OBSERVE_CAUSE_REQUESTED`]) to
+/// the process's observers; a process not stopped is answered `SUCCESS` with
+/// nothing posted. `INVALID_BADGE` when the handle names no live process.
+/// Specified in `services/procmgr/docs/ipc-interface.md` § Label 42:
+/// `CONTINUE`.
+pub const CONTINUE: u64 = 42;
+
+/// Bind an observer of the process a handle names: `data[0]` is the
+/// observer's correlator and `cap[0]` the POST cap of an event queue. procmgr
+/// posts to the queue each stop and continue of the process and its end, one
+/// [`ObserverEvent`] each with the correlator as its tag, and drops the
+/// observer once the end is posted. Sent on a launcher handle carrying
+/// [`LAUNCHER_RIGHT_OBSERVE`], a job-control handle carrying
+/// [`JOB_RIGHT_OBSERVE`], or a process handle, with one data word and one
+/// capability; procmgr's request gate ([`HANDLE_TABLE`]) refuses any other
+/// request.
+///
+/// Replies `SUCCESS`. Refusals: `INVALID_ARGUMENT` when `cap[0]` is no event
+/// queue cap carrying POST; `LIMIT` when the process has
+/// `process_table::observers::OBSERVERS_MAX` observers already;
+/// `INVALID_BADGE` when the handle names no live process; `OUT_OF_MEMORY`
+/// when procmgr's heap or its `CSpace` refuses the observer. The cap of a
+/// refused request is deleted. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 44: `OBSERVE`.
+pub const OBSERVE: u64 = 44;
+
+/// Stop the sender itself: sent on the sender's own procmgr cap, a client
+/// badge (kind 0), with no data word and no capability. procmgr holds the
+/// sender's space while the sender waits in this call, then replies; the
+/// reply reaches the sender after a [`CONTINUE`] (docs/process-lifecycle.md
+/// § Stop and Capture Holds).
+///
+/// Replies `SUCCESS`, and posts a stop ([`OBSERVE_CAUSE_SELF`]) to the
+/// sender's observers; a sender already stopped is answered `SUCCESS` with
+/// nothing posted. `INVALID_BADGE` when the badge names no live process;
+/// `SPACE_HELD` as for [`STOP`]. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 46: `STOP_SELF`.
+pub const STOP_SELF: u64 = 46;
+
+/// [`ObserverEvent`] event: the process ended.
+pub const OBSERVE_EVENT_END: u8 = 1;
+/// [`ObserverEvent`] event: the process stopped.
+pub const OBSERVE_EVENT_STOP: u8 = 2;
+/// [`ObserverEvent`] event: the process continued.
+pub const OBSERVE_EVENT_CONTINUE: u8 = 3;
+
+/// [`ObserverEvent`] cause of an end: a terminal end procmgr reaped, an
+/// exit or a fault; the code is the exit reason
+/// (docs/process-lifecycle.md § Exit reason).
+pub const OBSERVE_CAUSE_EXITED: u8 = 1;
+/// [`ObserverEvent`] cause of an end: a destroy (`DESTROY_PROCESS`,
+/// `DESTROY_CHILD`, an ancestor's destroy, or the end of the parent of a
+/// contained process); the code is `EXIT_KILLED`.
+pub const OBSERVE_CAUSE_DESTROYED: u8 = 2;
+/// [`ObserverEvent`] cause of a stop or a continue: a [`STOP`] or a
+/// [`CONTINUE`]; the code is 0.
+pub const OBSERVE_CAUSE_REQUESTED: u8 = 4;
+/// [`ObserverEvent`] cause of a stop: the process's own [`STOP_SELF`]; the
+/// code is 0.
+pub const OBSERVE_CAUSE_SELF: u8 = 5;
+
+/// One event procmgr posts to an observer ([`OBSERVE`]): the payload word of
+/// the event-queue entry, whose tag is the observer's correlator. Bits 0..32
+/// hold the code, 32..40 the event, 40..48 the cause, and 48..64 are zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObserverEvent
+{
+    /// [`OBSERVE_EVENT_END`], [`OBSERVE_EVENT_STOP`] or
+    /// [`OBSERVE_EVENT_CONTINUE`].
+    pub event: u8,
+    /// The cause, an `OBSERVE_CAUSE_*` the event admits.
+    pub cause: u8,
+    /// The code the cause gives.
+    pub code: u32,
+}
+
+impl ObserverEvent
+{
+    /// The payload word of the event.
+    #[must_use]
+    pub fn payload(self) -> u64
+    {
+        u64::from(self.code) | (u64::from(self.event) << 32) | (u64::from(self.cause) << 40)
+    }
+
+    /// The event `payload` carries: an event and a cause it admits (an end
+    /// [`OBSERVE_CAUSE_EXITED`] or [`OBSERVE_CAUSE_DESTROYED`], a stop
+    /// [`OBSERVE_CAUSE_REQUESTED`] or [`OBSERVE_CAUSE_SELF`], a continue
+    /// [`OBSERVE_CAUSE_REQUESTED`]) and bits 48..64 zero; `None` otherwise.
+    #[must_use]
+    pub fn decode(payload: u64) -> Option<Self>
+    {
+        if payload >> 48 != 0
+        {
+            return None;
+        }
+        let event = Self {
+            event: u8::try_from((payload >> 32) & 0xFF).ok()?,
+            cause: u8::try_from((payload >> 40) & 0xFF).ok()?,
+            code: u32::try_from(payload & 0xFFFF_FFFF).ok()?,
+        };
+        let admitted = matches!(
+            (event.event, event.cause),
+            (
+                OBSERVE_EVENT_END,
+                OBSERVE_CAUSE_EXITED | OBSERVE_CAUSE_DESTROYED
+            ) | (
+                OBSERVE_EVENT_STOP,
+                OBSERVE_CAUSE_REQUESTED | OBSERVE_CAUSE_SELF
+            ) | (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_REQUESTED)
+        );
+        admitted.then_some(event)
+    }
 }
 
 /// The operations of procmgr's app labels, as its request gate admits them
@@ -2195,6 +2409,14 @@ pub enum HandleOp
     DestroyChild,
     /// [`NARROW`].
     Narrow,
+    /// [`STOP`].
+    Stop,
+    /// [`CONTINUE`].
+    Continue,
+    /// [`OBSERVE`].
+    Observe,
+    /// [`STOP_SELF`].
+    StopSelf,
 }
 
 /// A launcher handle's row of the label `opcode` for `op`, which needs the
@@ -2208,12 +2430,33 @@ const fn launcher_row(
     caps: crate::gate::Count,
 ) -> crate::gate::Row<HandleOp>
 {
+    handle_row(
+        op,
+        opcode,
+        LAUNCHER_HANDLE,
+        crate::gate::Need::Every(right),
+        words,
+        caps,
+    )
+}
+
+/// The row of the label `opcode` for `op` on a badge of `kind`, which
+/// needs `rights` and carries `words` data words and `caps` capabilities.
+const fn handle_row(
+    op: HandleOp,
+    opcode: u64,
+    kind: Kind,
+    rights: crate::gate::Need,
+    words: crate::gate::Count,
+    caps: crate::gate::Count,
+) -> crate::gate::Row<HandleOp>
+{
     crate::gate::Row {
         op,
         opcode,
         mask: crate::gate::WHOLE_LABEL,
-        kind: LAUNCHER_HANDLE,
-        rights: crate::gate::Need::Every(right),
+        kind,
+        rights,
         words,
         caps,
     }
@@ -2221,14 +2464,18 @@ const fn launcher_row(
 
 /// The gate rows of the labels a launcher handle is served, each needing the
 /// launcher right of its name, and of [`NARROW`], served on a launcher handle
-/// alone. The counts are each label's wire layout: [`CONFIGURE_PIPE`]'s
-/// direction and ring capacity with its three capabilities, [`LIST_CHILDREN`]'s
-/// start word and the cursor it resumes after, [`DESTROY_CHILD`]'s child
-/// badge, [`NARROW`]'s [`NARROW_WORDS`], and no data word for the others.
+/// alone; of [`STOP`], [`CONTINUE`] and [`OBSERVE`] on a job-control handle,
+/// each needing the job-control right of its name, and on a process handle,
+/// which carries no rights; and of [`STOP_SELF`] on a client badge, the
+/// sender's own cap, with any rights. The counts are each label's wire layout:
+/// [`CONFIGURE_PIPE`]'s direction and ring capacity with its three
+/// capabilities, [`LIST_CHILDREN`]'s start word and the cursor it resumes
+/// after, [`DESTROY_CHILD`]'s child badge, [`NARROW`]'s [`NARROW_WORDS`],
+/// [`OBSERVE`]'s correlator with its queue, and no data word for the others.
 /// The numbers are `u8`s, so the assert after [`HANDLE_LABELS`] holds
 /// [`NARROW`]'s to its constant.
-const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 7] = {
-    use crate::gate::Count;
+const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 17] = {
+    use crate::gate::{Count, Need};
     [
         launcher_row(
             HandleOp::Start,
@@ -2279,18 +2526,96 @@ const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 7] = {
             Count::exactly(2),
             Count::exactly(0),
         ),
+        launcher_row(
+            HandleOp::Stop,
+            STOP,
+            LAUNCHER_RIGHT_STOP,
+            Count::exactly(0),
+            Count::exactly(0),
+        ),
+        launcher_row(
+            HandleOp::Continue,
+            CONTINUE,
+            LAUNCHER_RIGHT_CONTINUE,
+            Count::exactly(0),
+            Count::exactly(0),
+        ),
+        launcher_row(
+            HandleOp::Observe,
+            OBSERVE,
+            LAUNCHER_RIGHT_OBSERVE,
+            Count::exactly(1),
+            Count::exactly(1),
+        ),
+        handle_row(
+            HandleOp::Stop,
+            STOP,
+            JOB_CONTROL_HANDLE,
+            Need::Every(JOB_RIGHT_STOP),
+            Count::exactly(0),
+            Count::exactly(0),
+        ),
+        handle_row(
+            HandleOp::Continue,
+            CONTINUE,
+            JOB_CONTROL_HANDLE,
+            Need::Every(JOB_RIGHT_CONTINUE),
+            Count::exactly(0),
+            Count::exactly(0),
+        ),
+        handle_row(
+            HandleOp::Observe,
+            OBSERVE,
+            JOB_CONTROL_HANDLE,
+            Need::Every(JOB_RIGHT_OBSERVE),
+            Count::exactly(1),
+            Count::exactly(1),
+        ),
+        handle_row(
+            HandleOp::Stop,
+            STOP,
+            PROCESS_HANDLE,
+            Need::Nothing,
+            Count::exactly(0),
+            Count::exactly(0),
+        ),
+        handle_row(
+            HandleOp::Continue,
+            CONTINUE,
+            PROCESS_HANDLE,
+            Need::Nothing,
+            Count::exactly(0),
+            Count::exactly(0),
+        ),
+        handle_row(
+            HandleOp::Observe,
+            OBSERVE,
+            PROCESS_HANDLE,
+            Need::Nothing,
+            Count::exactly(1),
+            Count::exactly(1),
+        ),
+        handle_row(
+            HandleOp::StopSelf,
+            STOP_SELF,
+            Kind::CLIENT,
+            Need::Nothing,
+            Count::exactly(0),
+            Count::exactly(0),
+        ),
     ]
 };
 
-/// The table procmgr checks each request on a [`LAUNCHER_HANDLE`] badge
-/// against, but those of its app labels ([`APP_TABLE`]), and each request of
-/// [`NARROW`] on any badge, before its handler runs: a launcher handle is
-/// served only the labels of its rows, each with the right of its row.
+/// The table procmgr checks each request on a [`LAUNCHER_HANDLE`] or a
+/// [`JOB_CONTROL_HANDLE`] badge against, but those of its app labels
+/// ([`APP_TABLE`]), and each request of a label of [`HANDLE_GATED_LABELS`]
+/// on any badge, before its handler runs: a launcher or a job-control handle
+/// is served only the labels of its rows, each with the right of its row.
 pub const HANDLE_TABLE: crate::gate::Table<HandleOp, crate::gate::BadgeLayout> =
     crate::gate::Table::new(&HANDLE_ROWS);
 
 /// The labels [`HANDLE_TABLE`] serves.
-pub const HANDLE_LABELS: [u64; 7] = [
+pub const HANDLE_LABELS: [u64; 11] = [
     START_PROCESS,
     DESTROY_PROCESS,
     QUERY_PROCESS,
@@ -2298,7 +2623,16 @@ pub const HANDLE_LABELS: [u64; 7] = [
     LIST_CHILDREN,
     DESTROY_CHILD,
     NARROW,
+    STOP,
+    CONTINUE,
+    OBSERVE,
+    STOP_SELF,
 ];
+
+/// The labels [`HANDLE_TABLE`] checks on a badge of any kind: those no
+/// other gate serves, so a request of one on a badge no row of theirs names
+/// is refused by the table.
+pub const HANDLE_GATED_LABELS: [u64; 5] = [NARROW, STOP, CONTINUE, OBSERVE, STOP_SELF];
 
 const _: () = core::assert!(HANDLE_TABLE.serves_labels(&HANDLE_LABELS) && NARROW_WORDS == 2);
 
@@ -2751,6 +3085,149 @@ mod tests
         }
     }
 
+    // Defect caught: a stop, continue or observe served on a job-control
+    // handle without the right of its name, on a kind no row names, or with
+    // counts other than the label's.
+    #[test]
+    fn the_handle_table_serves_job_control_on_its_handles_with_their_rights()
+    {
+        use crate::badge::{Badge, Kind, Rights};
+        use crate::gate::{Refusal, gate_with};
+        use procmgr_labels::{
+            CONTINUE, HANDLE_TABLE, HandleOp, JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS,
+            JOB_RIGHT_CONTINUE, JOB_RIGHT_OBSERVE, JOB_RIGHT_STOP, LAUNCHER_HANDLE,
+            LAUNCHER_RIGHT_CONTINUE, LAUNCHER_RIGHT_OBSERVE, LAUNCHER_RIGHT_STOP, LAUNCHER_RIGHTS,
+            OBSERVE, PROCESS_HANDLE, STOP,
+        };
+        let badge = |kind: Kind, rights: Rights| Badge::new(kind, rights, 0x50).unwrap().raw();
+        let decide = |msg: &IpcMessage| {
+            gate_with(&HANDLE_TABLE, msg, |_| {})
+                .map(|admitted| admitted.op())
+                .map_err(|refused| refused.refusal())
+        };
+        for (label, op, job, launcher, words, caps) in [
+            (
+                STOP,
+                HandleOp::Stop,
+                JOB_RIGHT_STOP,
+                LAUNCHER_RIGHT_STOP,
+                0,
+                0,
+            ),
+            (
+                CONTINUE,
+                HandleOp::Continue,
+                JOB_RIGHT_CONTINUE,
+                LAUNCHER_RIGHT_CONTINUE,
+                0,
+                0,
+            ),
+            (
+                OBSERVE,
+                HandleOp::Observe,
+                JOB_RIGHT_OBSERVE,
+                LAUNCHER_RIGHT_OBSERVE,
+                1,
+                1,
+            ),
+        ]
+        {
+            for sender in [
+                badge(JOB_CONTROL_HANDLE, job),
+                badge(LAUNCHER_HANDLE, launcher),
+                badge(PROCESS_HANDLE, Rights::NONE),
+            ]
+            {
+                assert_eq!(decide(&request(label, sender, words, caps)), Ok(op));
+                assert_eq!(
+                    decide(&request(label, sender, words + 1, caps)),
+                    Err(Refusal::WordCount)
+                );
+                assert_eq!(
+                    decide(&request(label, sender, words, caps + 1)),
+                    Err(Refusal::CapCount)
+                );
+            }
+            let others = Rights::from_raw(JOB_CONTROL_RIGHTS.raw() & !job.raw()).unwrap();
+            assert_eq!(
+                decide(&request(
+                    label,
+                    badge(JOB_CONTROL_HANDLE, others),
+                    words,
+                    caps
+                )),
+                Err(Refusal::MissingRight)
+            );
+            let others = Rights::from_raw(LAUNCHER_RIGHTS.raw() & !launcher.raw()).unwrap();
+            assert_eq!(
+                decide(&request(label, badge(LAUNCHER_HANDLE, others), words, caps)),
+                Err(Refusal::MissingRight)
+            );
+            assert_eq!(
+                decide(&request(
+                    label,
+                    badge(Kind::CLIENT, Rights::NONE),
+                    words,
+                    caps
+                )),
+                Err(Refusal::WrongKind)
+            );
+        }
+    }
+
+    // Defect caught: STOP_SELF served on a handle, which would stop the
+    // process the handle names rather than the sender; or a job-control
+    // handle served a label of a launcher's other rights.
+    #[test]
+    fn stop_self_is_served_on_the_sender_alone_and_a_job_control_handle_nothing_else()
+    {
+        use crate::badge::{Badge, Kind, Rights};
+        use crate::gate::{Refusal, gate_with};
+        use procmgr_labels::{
+            HANDLE_GATED_LABELS, HANDLE_LABELS, HANDLE_TABLE, HandleOp, JOB_CONTROL_HANDLE,
+            JOB_CONTROL_RIGHTS, LAUNCHER_HANDLE, LAUNCHER_RIGHTS, NARROW, PROCESS_HANDLE,
+            QUERY_PROCESS, START_PROCESS, STOP_SELF,
+        };
+        let badge = |kind: Kind, rights: Rights| Badge::new(kind, rights, 0x50).unwrap().raw();
+        let decide = |msg: &IpcMessage| {
+            gate_with(&HANDLE_TABLE, msg, |_| {})
+                .map(|admitted| admitted.op())
+                .map_err(|refused| refused.refusal())
+        };
+        assert_eq!(
+            decide(&request(STOP_SELF, 0x50, 0, 0)),
+            Ok(HandleOp::StopSelf)
+        );
+        for sender in [
+            badge(JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS),
+            badge(LAUNCHER_HANDLE, LAUNCHER_RIGHTS),
+            badge(PROCESS_HANDLE, Rights::NONE),
+        ]
+        {
+            assert_eq!(
+                decide(&request(STOP_SELF, sender, 0, 0)),
+                Err(Refusal::WrongKind)
+            );
+        }
+        for label in [START_PROCESS, QUERY_PROCESS, NARROW]
+        {
+            assert_eq!(
+                decide(&request(
+                    label,
+                    badge(JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS),
+                    0,
+                    0
+                )),
+                Err(Refusal::WrongKind)
+            );
+        }
+        assert!(
+            HANDLE_GATED_LABELS
+                .iter()
+                .all(|label| HANDLE_LABELS.contains(label))
+        );
+    }
+
     // Defect caught: a NARROW decoded with its words swapped or truncated, so
     // a handle is narrowed to rights its holder did not ask for; or a kind
     // procmgr does not narrow to, or a right its kind does not define, read as
@@ -2760,8 +3237,9 @@ mod tests
     {
         use crate::badge::Rights;
         use procmgr_labels::{
-            LAUNCHER_HANDLE, LAUNCHER_RIGHT_QUERY, LAUNCHER_RIGHTS, NARROW, NarrowRequest,
-            PROCESS_HANDLE, narrowed_rights,
+            JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS, JOB_RIGHT_OBSERVE, LAUNCHER_HANDLE,
+            LAUNCHER_RIGHT_QUERY, LAUNCHER_RIGHTS, NARROW, NarrowRequest, PROCESS_HANDLE,
+            narrowed_rights,
         };
         for rights in [Rights::NONE, LAUNCHER_RIGHT_QUERY, LAUNCHER_RIGHTS]
         {
@@ -2777,13 +3255,31 @@ mod tests
             assert_eq!(NarrowRequest::decode(&msg), Some(asked));
         }
         assert_eq!(narrowed_rights(LAUNCHER_HANDLE), Some(LAUNCHER_RIGHTS));
+        assert_eq!(
+            narrowed_rights(JOB_CONTROL_HANDLE),
+            Some(JOB_CONTROL_RIGHTS)
+        );
         assert_eq!(narrowed_rights(PROCESS_HANDLE), None);
+        for rights in [Rights::NONE, JOB_RIGHT_OBSERVE, JOB_CONTROL_RIGHTS]
+        {
+            let asked = NarrowRequest {
+                kind: JOB_CONTROL_HANDLE,
+                rights,
+            };
+            let words = asked.words();
+            let msg = IpcMessage::builder(NARROW)
+                .word(0, words[0])
+                .word(1, words[1])
+                .build();
+            assert_eq!(NarrowRequest::decode(&msg), Some(asked));
+        }
         for words in [
             &[3, 1 << 11][..],
             &[3, 1 << 12],
             &[3, u64::MAX],
             &[1, 0],
-            &[4, 0],
+            &[4, 1 << 4],
+            &[5, 0],
             &[0, 0],
             &[256 + 3, 0],
             &[3],
@@ -2797,6 +3293,96 @@ mod tests
                 msg = msg.word(i, word);
             }
             assert_eq!(NarrowRequest::decode(&msg.build()), None, "{words:?}");
+        }
+    }
+
+    // Defect caught: a job-control right mapped onto a launcher right of
+    // another name, so NARROW makes a job-control handle its launcher could not
+    // send; or a kind procmgr does not narrow to mapped at all.
+    #[test]
+    fn job_control_rights_stand_for_the_launcher_rights_of_their_names()
+    {
+        use crate::badge::Rights;
+        use procmgr_labels::{
+            JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS, JOB_RIGHT_CONTINUE, JOB_RIGHT_INTERRUPT,
+            JOB_RIGHT_OBSERVE, JOB_RIGHT_STOP, LAUNCHER_HANDLE, LAUNCHER_RIGHT_CONTINUE,
+            LAUNCHER_RIGHT_INTERRUPT, LAUNCHER_RIGHT_OBSERVE, LAUNCHER_RIGHT_QUERY,
+            LAUNCHER_RIGHT_STOP, PROCESS_HANDLE, launcher_rights_for,
+        };
+        for (job, launcher) in [
+            (JOB_RIGHT_STOP, LAUNCHER_RIGHT_STOP),
+            (JOB_RIGHT_CONTINUE, LAUNCHER_RIGHT_CONTINUE),
+            (JOB_RIGHT_INTERRUPT, LAUNCHER_RIGHT_INTERRUPT),
+            (JOB_RIGHT_OBSERVE, LAUNCHER_RIGHT_OBSERVE),
+        ]
+        {
+            assert_eq!(launcher_rights_for(JOB_CONTROL_HANDLE, job), Some(launcher));
+        }
+        assert_eq!(
+            launcher_rights_for(JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS),
+            Some(
+                LAUNCHER_RIGHT_STOP
+                    .union(LAUNCHER_RIGHT_CONTINUE)
+                    .union(LAUNCHER_RIGHT_INTERRUPT)
+                    .union(LAUNCHER_RIGHT_OBSERVE)
+            )
+        );
+        assert_eq!(
+            launcher_rights_for(JOB_CONTROL_HANDLE, Rights::NONE),
+            Some(Rights::NONE)
+        );
+        assert_eq!(
+            launcher_rights_for(LAUNCHER_HANDLE, LAUNCHER_RIGHT_QUERY),
+            Some(LAUNCHER_RIGHT_QUERY)
+        );
+        assert_eq!(launcher_rights_for(PROCESS_HANDLE, Rights::NONE), None);
+    }
+
+    // Defect caught: an observer event's fields packed at other bits than a
+    // client decodes, or a payload with an event, a cause or a high bit no
+    // procmgr posts read as an event.
+    #[test]
+    fn an_observer_event_round_trips_and_refuses_what_procmgr_does_not_post()
+    {
+        use procmgr_labels::{
+            OBSERVE_CAUSE_DESTROYED, OBSERVE_CAUSE_EXITED, OBSERVE_CAUSE_REQUESTED,
+            OBSERVE_CAUSE_SELF, OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_END, OBSERVE_EVENT_STOP,
+            ObserverEvent,
+        };
+        for (event, cause, code) in [
+            (OBSERVE_EVENT_END, OBSERVE_CAUSE_EXITED, 0x0FFF),
+            (OBSERVE_EVENT_END, OBSERVE_CAUSE_DESTROYED, u32::MAX),
+            (OBSERVE_EVENT_STOP, OBSERVE_CAUSE_REQUESTED, 0),
+            (OBSERVE_EVENT_STOP, OBSERVE_CAUSE_SELF, 0),
+            (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_REQUESTED, 0),
+        ]
+        {
+            let posted = ObserverEvent { event, cause, code };
+            let payload = posted.payload();
+            assert_eq!(payload & 0xFFFF_FFFF, u64::from(code));
+            assert_eq!((payload >> 32) & 0xFF, u64::from(event));
+            assert_eq!((payload >> 40) & 0xFF, u64::from(cause));
+            assert_eq!(ObserverEvent::decode(payload), Some(posted));
+            assert_eq!(ObserverEvent::decode(payload | (1 << 48)), None);
+            assert_eq!(ObserverEvent::decode(payload | (1 << 63)), None);
+        }
+        for (event, cause) in [
+            (0, OBSERVE_CAUSE_EXITED),
+            (4, OBSERVE_CAUSE_EXITED),
+            (OBSERVE_EVENT_END, OBSERVE_CAUSE_REQUESTED),
+            (OBSERVE_EVENT_END, 3),
+            (OBSERVE_EVENT_STOP, OBSERVE_CAUSE_EXITED),
+            (OBSERVE_EVENT_CONTINUE, OBSERVE_CAUSE_SELF),
+            (OBSERVE_EVENT_CONTINUE, 0),
+        ]
+        {
+            let payload = ObserverEvent {
+                event,
+                cause,
+                code: 0,
+            }
+            .payload();
+            assert_eq!(ObserverEvent::decode(payload), None, "{event} {cause}");
         }
     }
 

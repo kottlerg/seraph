@@ -120,32 +120,43 @@ procmgr bounds these requests per client as well
   (`process_table::client_waits`): one per sender badge, and `WAITS_MAX` (3, one fewer than
   `RECV_WORKERS`) in all, so one request worker never waits on such a server, whatever the
   servers do. A process's own requests of the four labels are therefore served one at a time.
+- **The reserve's place.** Of the `WAITS_MAX` places, senders outside the system reserve hold
+  `OTHERS_MAX` (2) at most; the last is kept for the senders whose budget node is a system-reserve
+  node (`ProcessEntry::reserve`, set at the create that a reserve creator asks with
+  `CREATE_RESERVE`, or that the un-badged creator, init, makes uncharged; § Label 1, **Memory max
+  and reserve**). So no number of senders outside the reserve holds a reserve sender off: the total
+  refuses one only while another reserve sender's request is in flight.
 - **Admission.** A request is admitted after its own checks, so a malformed or unauthorised one
   still gets its own refusal code, and before procmgr acts on any cap it carries. It stays counted
   until its handler is done with the sender's servers, and leaves the count before its reply.
-- **`BUSY`.** A request past the bound, its sender's own or the total, is refused
-  `procmgr_errors::BUSY` (29), and nothing is done for it. The refusal is the one reply of
-  procmgr's that disposes of the caps a request delivered by returning them: it carries back
-  exactly the caps the request delivered, in the order the request carried them, never a derived
-  or substituted one, and no data word, so procmgr keeps nothing of the request. A refusal the
-  sender cannot take (its `CSpace` cannot hold the caps, or it is gone) leaves the caps with
+- **`BUSY`.** A request past a bound, its sender's own, the total, or the places of senders outside
+  the reserve, is refused `procmgr_errors::BUSY` (29), and nothing is done for it. The refusal is
+  the one reply of procmgr's that disposes of the caps a request delivered by returning them: it
+  carries back exactly the caps the request delivered, in the order the request carried them, never
+  a derived or substituted one, and no data word, so procmgr keeps nothing of the request. A refusal
+  the sender cannot take (its `CSpace` cannot hold the caps, or it is gone) leaves the caps with
   procmgr, which deletes them; the sender's call then fails. Every other refusal of these labels,
-  the request gate's `REQUEST_REFUSED` among them, deletes the caps as § Capability Transfer
-  says.
-- **The callers.** A refusal delays a request as a queue on procmgr's endpoint would, and fails
-  none: every caller sends these labels through `ipc::procmgr_busy::call`, which sends the
-  request again with the caps the refusal carried back, after a pause of `PAUSE_FIRST_MS` (1 ms)
+  the request gate's `REQUEST_REFUSED` among them, deletes the caps as § Capability Transfer says.
+- **The callers.** Every caller sends these labels through `ipc::procmgr_busy::call`, which sends
+  the request again with the caps the refusal carried back, after a pause of `PAUSE_FIRST_MS` (1 ms)
   doubling to at most `PAUSE_MAX_MS` (16 ms), until procmgr answers otherwise or the caller's
-  deadline passes. A refusal that carries back another number of caps than the request sent fails
-  the call (`InvalidState`), and the helper deletes the caps it carried. std's spawn and
-  `read_verified`, init, svcmgr, vfsd and sessiond call through it
-  ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md)).
+  deadline passes. Admission keeps no arrival order, unlike procmgr's endpoint queue: a freed place
+  goes to whichever request reaches it first, which a sender that resends at once wins over one that
+  pauses. A reserve sender keeps its place against the others (above); a sender outside the reserve
+  can be held off by other senders outside it for as long as they keep their places taken, and a
+  caller's deadline then fails its request (`TimedOut`) where the endpoint queue would have served
+  it in turn ([docs/threat-model.md](../../../docs/threat-model.md) § IPC Handlers). A refusal that
+  carries back another number of caps than the request sent fails the call (`InvalidState`), and the
+  helper deletes the caps it carried. std's spawn and `read_verified`, init, svcmgr, vfsd and
+  sessiond call through it ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md)).
 
 svctest's `procmgr_concurrent_spawn` phase holds one of its own file creates on a stalled server;
 while it is held, svctest's further file creates and verified reads are refused `BUSY`, each
 refusal carrying back the request's caps and leaving procmgr no copy, and a child of svctest,
-another sender, has a file create and a verified read admitted. Once the stall ends, svctest's own
-requests are admitted again.
+another sender, has a file create and a verified read admitted. The child then holds a create of
+its own, so two senders outside the system reserve fill their places, and the reserve-creator
+fixture, a reserve sender, still has a file create admitted and served. Once the stall ends,
+svctest's own requests are admitted again.
 
 ### Label 1: `CREATE_PROCESS`
 
@@ -803,7 +814,7 @@ included, as for `CREATE_PROCESS`.
 | 21 | `LIMIT` | As for `CREATE_PROCESS` (§ Label 1), or the max of the read session's node or of an ancestor's refused the session, the open or a read (**Read session**) |
 | 23 | `NOT_RESTORABLE` | With `CREATE_RESTORE`: the object carries no checkpoint mark, or is not a complete checkpoint of the verified body (**Restore**, § Label 1) |
 | 24 | `RELEASE_NOT_SERVED` | As for `CREATE_PROCESS` (§ Image Verification) |
-| 29 | `BUSY` | The sender has a request that waits on a server it chose in flight, or `WAITS_MAX` such requests are in flight; the reply carries back the request's caps (§ Requests that wait on a sender's server) |
+| 29 | `BUSY` | The sender has a request that waits on a server it chose in flight, or `WAITS_MAX` such requests are in flight, or, for a sender outside the system reserve, `OTHERS_MAX` such requests of senders outside it; the reply carries back the request's caps (§ Requests that wait on a sender's server) |
 
 ### Label 25: `BIND_DEATH_OBSERVER`
 

@@ -15,8 +15,11 @@
 //! acts on it, and the refusal carries back every capability the request
 //! delivered, in the order the request carried them. [`call`] sends the
 //! request again with those capabilities after a pause, until procmgr answers
-//! otherwise or the caller's deadline passes, so a refusal delays a request as
-//! a queue on procmgr's endpoint would, and fails none.
+//! otherwise or the caller's deadline passes. procmgr's admission keeps no
+//! arrival order: a freed place goes to whichever request reaches it first,
+//! so other senders that keep the places taken can hold a request off until
+//! its deadline. One place is kept for the senders in the system reserve, so
+//! senders outside it never hold a reserve sender off.
 
 // Under `rustc-dep-of-std` the crate root is `no_core`, and a submodule needs
 // its own prelude import (see `recv_guard.rs`).
@@ -37,8 +40,8 @@ pub const PAUSE_FIRST_MS: u64 = 1;
 
 /// The longest pause between two attempts of one request. Each pause after
 /// a refusal doubles the one before, up to this, so a request waiting out a
-/// stalled server asks about 60 times a second, and one that is admitted waits
-/// at most this long past the end of the request that held it back.
+/// stalled server asks about 60 times a second, and finds a freed place at
+/// most this long after it frees, unless another request takes it first.
 pub const PAUSE_MAX_MS: u64 = 16;
 
 /// The pause after a refusal that followed a pause of `last_ms`, `0` for

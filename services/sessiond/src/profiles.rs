@@ -13,7 +13,8 @@
 //! path and changes nothing; so is a profile that image policy, the set of
 //! profiles or sessiond itself refuses. Image policy that cannot be read is
 //! logged and taken as empty: no interface opens a profile, every rank is 0,
-//! and the shutdown grace is clamped to `SHUTDOWN_GRACE_CEILING_MS` alone.
+//! and the shutdown grace is clamped to `SHUTDOWN_GRACE_CEILING_MS` less
+//! `policy::SHUTDOWN_DESTROY_MARGIN_MS` alone.
 
 use std::fs;
 use std::io;

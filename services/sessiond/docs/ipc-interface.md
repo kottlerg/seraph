@@ -108,8 +108,11 @@ its operator SEND (`sessiond.operator`, or `sessiond.console` for the local cons
 3. `START_SESSION` with the key: sessiond hands the leader a copy of its namespace root and starts
    it.
 
-The interface learns of the session's end from the relay, which procmgr posts once, after it has
-torn the leader down: the leader's exit reason, its fault, or `EXIT_KILLED` for a destroy. No ring
+The relay reports the leader's end: procmgr posts it once, after it has torn the leader down, with
+the leader's exit reason, its fault, or `EXIT_KILLED` for a destroy. sessiond ends the session
+once it takes the leader's death from its own death queue, which procmgr posts with no order
+against the relay, so after the relay is read `STOP_CANDIDATE` of the key can still reply
+`SUCCESS` and the session can still count toward `SESSIONS_PER_INTERFACE`. No ring
 is mapped by a leader before step 2, so after a refusal at step 1 no leader holds one. A refusal at
 step 2 other than `UNKNOWN_INTERFACE`, `NO_SESSION` and the gate's `REQUEST_REFUSED`, and a
 refusal at step 3 other than those three, ends the session, and its relay is posted. ruststd's
@@ -259,9 +262,11 @@ before logd's flush on a power-off or reset. sessiond stops opening sessions, so
 `OPEN_SESSION` is refused `SHUTTING_DOWN` and no session is restarted, then ends every session it
 holds. A session not started is ended at once. To each started session's leader it posts
 `TERMINATE_CODE` through procmgr's `INTERRUPT`, which destroys a leader that takes no upcall, and
-waits for the sessions to end up to the longest shutdown grace of their profiles
-(`sessiond_config::policy::shutdown_grace_ms`: `hangup_grace`, clamped to image policy's
-`shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS`); then it ends every session left. To end a
+waits for the sessions to end up to the longest shutdown grace of their profiles, counted from the
+step's start (`sessiond_config::policy::shutdown_grace_ms`: `hangup_grace`, clamped to image
+policy's `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS` less
+`policy::SHUTDOWN_DESTROY_MARGIN_MS`, the time kept for the destroys and the reply); then it ends
+every session left. To end a
 session
 it destroys the leader, procmgr destroys every process below it and posts the relay, and sessiond
 releases the session's nodes. A session another thread is opening is ended by that thread when it

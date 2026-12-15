@@ -242,10 +242,25 @@ impl<'a> Policy<'a>
     }
 }
 
-/// How long the shutdown step waits for the sessions of `profile` to end
-/// after their terminate, in milliseconds: the profile's `hangup_grace`,
+/// The part of `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` the shutdown step
+/// keeps after its grace, in milliseconds: the time to destroy each leader
+/// still running, one procmgr call each, and to reply, before pwrmgr's
+/// deadline on `END_SESSIONS` passes. The grace is clamped to the ceiling
+/// less this margin, and the step's deadline runs from its start
+/// (docs/session-supervision.md § Session end, Shutdown).
+pub const SHUTDOWN_DESTROY_MARGIN_MS: u64 = 500;
+
+const _: () = assert!(
+    0 < SHUTDOWN_DESTROY_MARGIN_MS
+        && SHUTDOWN_DESTROY_MARGIN_MS < ipc::sessiond_labels::SHUTDOWN_GRACE_CEILING_MS,
+    "the destroy margin is empty or leaves no grace within the shutdown step's ceiling"
+);
+
+/// How long the shutdown step waits for the sessions of `profile` to end,
+/// in milliseconds from the step's start: the profile's `hangup_grace`,
 /// clamped to image policy's `shutdown_grace_max` and to
-/// `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS`
+/// `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` less
+/// [`SHUTDOWN_DESTROY_MARGIN_MS`]
 /// (docs/session-supervision.md § Session end, Shutdown).
 #[must_use]
 pub fn shutdown_grace_ms(profile: &Profile<'_>, policy: &Policy<'_>) -> u64
@@ -253,7 +268,7 @@ pub fn shutdown_grace_ms(profile: &Profile<'_>, policy: &Policy<'_>) -> u64
     profile
         .hangup_grace_ms
         .min(policy.shutdown_grace_max_ms)
-        .min(ipc::sessiond_labels::SHUTDOWN_GRACE_CEILING_MS)
+        .min(ipc::sessiond_labels::SHUTDOWN_GRACE_CEILING_MS - SHUTDOWN_DESTROY_MARGIN_MS)
 }
 
 /// Why sessiond refuses a profile against image policy.
@@ -290,6 +305,7 @@ mod tests
     use crate::profile;
 
     const CEILING: u64 = ipc::sessiond_labels::SHUTDOWN_GRACE_CEILING_MS;
+    const LIMIT: u64 = CEILING - SHUTDOWN_DESTROY_MARGIN_MS;
 
     fn refusal(text: &str) -> (usize, ErrorKind)
     {
@@ -352,8 +368,8 @@ mod tests
     }
 
     // Defect caught: the shutdown wait past image policy's clamp or past the
-    // ceiling pwrmgr waits for, so pwrmgr goes on while sessions still run, or
-    // a wait longer than the profile asks.
+    // ceiling less the destroy margin, so pwrmgr goes on while sessions still
+    // run, or a wait longer than the profile asks.
     #[test]
     fn the_shutdown_grace_is_clamped_to_shutdown_grace_max_and_to_the_ceiling()
     {
@@ -374,8 +390,42 @@ mod tests
         assert_eq!(shutdown_grace_ms(&profile_of("1s"), &clamped), 1000);
         assert_eq!(shutdown_grace_ms(&profile_of("2s"), &clamped), 1500);
         assert_eq!(shutdown_grace_ms(&profile_of("0ms"), &clamped), 0);
-        assert_eq!(shutdown_grace_ms(&profile_of("3600s"), &unclamped), CEILING);
-        assert_eq!(shutdown_grace_ms(&profile_of("30s"), &wide), CEILING);
+        assert_eq!(shutdown_grace_ms(&profile_of("3600s"), &unclamped), LIMIT);
+        assert_eq!(shutdown_grace_ms(&profile_of("30s"), &wide), LIMIT);
+    }
+
+    // Defect caught: a grace that fills the ceiling pwrmgr waits for, so the
+    // destroys of the leaders left and the reply fall after pwrmgr went on to
+    // logd's flush and the power-off.
+    #[test]
+    fn the_shutdown_grace_leaves_the_destroy_margin_within_the_ceiling()
+    {
+        let profile_of = |grace: &str| {
+            profile::decode(
+                b"p",
+                format!("leader = program /a\nhangup_grace = {grace}\n")
+                    .as_bytes()
+                    .to_vec()
+                    .leak(),
+            )
+            .unwrap()
+        };
+        for policy in [
+            "",
+            "shutdown_grace_max = 2s\n",
+            "shutdown_grace_max = 3600s\n",
+        ]
+        {
+            let policy = decode(policy.as_bytes()).unwrap();
+            for grace in ["1999ms", "2s", "3600s"]
+            {
+                let wait = shutdown_grace_ms(&profile_of(grace), &policy);
+                assert!(
+                    wait.saturating_add(SHUTDOWN_DESTROY_MARGIN_MS) <= CEILING,
+                    "{grace}: {wait} ms"
+                );
+            }
+        }
     }
 
     // Defect caught: a policy applied in part, a repeated interface or rank

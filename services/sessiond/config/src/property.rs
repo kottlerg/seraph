@@ -1293,13 +1293,14 @@ fn check_profile_holds(profile: &Profile<'_>, policy: &Policy<'_>, policy_bytes:
 }
 
 /// [`policy::shutdown_grace_ms`] gives the least of the profile's
-/// `hangup_grace`, the policy's `shutdown_grace_max` and the ceiling.
+/// `hangup_grace`, the policy's `shutdown_grace_max` and the ceiling less
+/// the destroy margin.
 fn shutdown_grace_holds(profile: &Profile<'_>, policy: &Policy<'_>)
 {
     let terms = [
         profile.hangup_grace_ms,
         policy.shutdown_grace_max_ms,
-        ipc::sessiond_labels::SHUTDOWN_GRACE_CEILING_MS,
+        ipc::sessiond_labels::SHUTDOWN_GRACE_CEILING_MS - policy::SHUTDOWN_DESTROY_MARGIN_MS,
     ];
     let grace = policy::shutdown_grace_ms(profile, policy);
     assert!(

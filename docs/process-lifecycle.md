@@ -664,11 +664,12 @@ and the stop's cause stays the first one's. Either way the sender returns after 
 
 ## Tree Attributes
 
-Implementation status: the session-creator capability is implemented, served the create labels and
-its hidden-entry right ([procmgr IPC interface](../services/procmgr/docs/ipc-interface.md)
-§ Session creator). Design intent, not yet implemented: the view installer, `CONFIGURE_TREE` and
-the job-root mark, by [#2133](https://github.com/kottlerg/seraph/issues/2133); the anchor set by
-[#2147](https://github.com/kottlerg/seraph/issues/2147), the session mark by
+Implementation status: the session-creator capability is implemented, served the create labels, its
+hidden-entry right and its view-installer right, and so is the view installer it mints ([procmgr IPC
+interface](../services/procmgr/docs/ipc-interface.md) § Session creator, § Label 49:
+`MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`). Design intent, not yet implemented:
+`CONFIGURE_TREE` and the job-root mark, by [#2133](https://github.com/kottlerg/seraph/issues/2133);
+the anchor set by [#2147](https://github.com/kottlerg/seraph/issues/2147), the session mark by
 [#2154](https://github.com/kottlerg/seraph/issues/2154), the private-image attribute by
 [#2135](https://github.com/kottlerg/seraph/issues/2135), the unsealed flag by
 [#2158](https://github.com/kottlerg/seraph/issues/2158), the log source by
@@ -952,4 +953,5 @@ Handling](fault-handling.md#delivery-resume-and-kill)).
 [`.svc` Service Definitions](../services/svcmgr/docs/service-definitions.md),
 [shared/elf/README.md](../shared/elf/README.md), [shared/log/README.md](../shared/log/README.md),
 [shared/process-layout/README.md](../shared/process-layout/README.md)
+
 

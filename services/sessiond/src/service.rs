@@ -701,10 +701,6 @@ impl Sessiond
         Ok(())
     }
 
-    /// Make the budget nodes `record` asks and the leader, charged to the
-    /// jobs node, with the options `options` and the relay `relay` (0 for
-    /// none): the nodes, the leader's handle and its main-thread cap, or the
-    /// code `CREATE_FAILED` carries, nothing left made and the relay deleted.
     /// Open the session `key`'s vfsd endpoint on its services node. When it
     /// fails, the leader made (`nodes`, `handle`, `thread`) is destroyed,
     /// the session ended and its slot `slot` released: the code to reply.
@@ -733,6 +729,10 @@ impl Sessiond
         })
     }
 
+    /// Make the budget nodes `record` asks and the leader, charged to the
+    /// jobs node, with the options `options` and the relay `relay` (0 for
+    /// none): the nodes, the leader's handle and its main-thread cap, or the
+    /// code `CREATE_FAILED` carries, nothing left made and the relay deleted.
     fn make_leader(
         &self,
         record: &crate::profiles::Record,
@@ -1058,9 +1058,15 @@ impl Sessiond
     /// up every session that holds owner storage; a return notifies
     /// [`Self::changed`], so the starts held for it are taken. A state that
     /// cannot be read holds every start that uses owner storage, and hangs up
-    /// nothing, until a later notice's is.
+    /// nothing, until a later notice's is. The service threads share the
+    /// notice, so one thread at a time takes it, reads the state and applies
+    /// it ([`Self::owners`]).
     pub(crate) fn owners_woke(&self)
     {
+        let _watch = self
+            .owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.vfsd.take_notice()
         {
             return;

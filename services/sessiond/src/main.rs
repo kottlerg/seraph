@@ -191,6 +191,12 @@ struct Sessiond
     loaded: profiles::Loaded,
     /// The sessions, the interfaces and each profile's restarts.
     tables: Mutex<Tables>,
+    /// Held by the service thread that took an owners notice from the time
+    /// it takes the notice until it has applied vfsd's state, so each state
+    /// is applied in the order it was read: a stale state applied after a
+    /// newer one would leave the mount counted absent while it is there.
+    /// Taken with no other lock held; the tables' lock is taken under it.
+    owners: Mutex<()>,
     /// Notified, under no lock, after each session's end and each restart
     /// charged, and after each session's start: the boot thread waits on it
     /// for a restart to fall due or a waiting start's requirements to start,
@@ -422,6 +428,7 @@ impl Sessiond
             epoch: Instant::now(),
             loaded,
             tables: Mutex::new(tables),
+            owners: Mutex::new(()),
             changed: Condvar::new(),
             deaths: Mutex::new(deaths),
             hold: false,

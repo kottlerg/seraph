@@ -135,21 +135,25 @@ pub const REGISTER_INTERFACE: u64 = 1;
 /// exactly the words it fills, its padding zero ([`pack_open`]); `caps[0]` a
 /// POST cap on an event queue of the interface's, which becomes the leader's
 /// death relay. sessiond makes the session's budget nodes as the profile
-/// sets them and creates the leader the profile names, suspended, contained
-/// and charged to the session's jobs node. Replies [`SUCCESS`] with
+/// sets them, creates the leader the profile names, suspended, contained
+/// and charged to the session's jobs node, and opens the session's vfsd
+/// endpoint, whose root the leader receives as [`VFSD_ROOT_NAME`]. Replies
+/// [`SUCCESS`] with
 /// `data[0]` the session's key; [`UNKNOWN_INTERFACE`] when no interface
 /// holds the nonce (sessiond restarted since it registered);
 /// [`INVALID_ARGUMENT`] for a name block out of that form;
 /// [`PROFILE_REFUSED`] when sessiond holds no profile of that name that
 /// image policy binds to the interface's id ([`interface_id`]) and that
 /// starts on an open; [`NOT_READY`] while a profile it `requires` has no
-/// session started; [`MEMORY_CRITICAL`] while memmgr's pressure level reads
+/// session started; [`OWNERS_ABSENT`] while the profile uses owner storage
+/// and no mount is at `/data/owners`; [`MEMORY_CRITICAL`] while memmgr's pressure level reads
 /// `CRITICAL`; [`TABLE_FULL`] when the interface holds its quota of
 /// sessions or no slot is free to it (the table cannot grow, or the free slots
 /// are the console's reserve); [`SHUTTING_DOWN`] from [`END_SESSIONS`] until
 /// a [`RESUME_SESSIONS`]; [`INVALID_ARGUMENT`] without a cap;
-/// [`CREATE_FAILED`] when the node or the leader is not made, with
-/// `data[0]` the label of memmgr's or procmgr's refusal, or 0 for a step of
+/// [`CREATE_FAILED`] when the node, the leader or the session's vfsd
+/// endpoint or root is not made, with `data[0]` the label of memmgr's,
+/// procmgr's or vfsd's refusal, or 0 for a step of
 /// sessiond's own (the lookup of the leader's binary, a derivation). On every
 /// refusal no leader exists: the relay is deleted, or posted when a leader
 /// made was destroyed again (a death binding failed).

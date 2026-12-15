@@ -60,7 +60,7 @@ pub(crate) struct Client
     /// logged.
     shutdown_logged: bool,
     /// Whether sessiond's refusal of the profile, or its wait for a profile
-    /// the console's requires, was logged.
+    /// the console's requires or for owner storage, was logged.
     profile_logged: bool,
 }
 
@@ -181,10 +181,11 @@ impl Client
                     std::thread::sleep(RETRY);
                 }
             }
-            sl::PROFILE_REFUSED | sl::NOT_READY =>
+            sl::PROFILE_REFUSED | sl::NOT_READY | sl::OWNERS_ABSENT =>
             {
-                // Image policy binds no console profile to the console, or a
-                // profile it requires has not started yet: ask again.
+                // Image policy binds no console profile to the console, a
+                // profile it requires has not started yet, or no mount is at
+                // `/data/owners` for the owner storage it uses: ask again.
                 if !self.profile_logged
                 {
                     self.profile_logged = true;

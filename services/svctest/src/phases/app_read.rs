@@ -187,8 +187,7 @@ fn read_app_file(app: &App, directory: &str, path: &str) -> Result<AppFile, u64>
         .words(0, words.get(..count).unwrap_or(&[]))
         .cap(cap)
         .build();
-    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call(startup_info().procmgr_endpoint, &msg, current_ipc_buf()) };
+    let reply = crate::ipc_util::procmgr_call(startup_info().procmgr_endpoint, &msg);
     // The directory cap is gone whatever the outcome: one the call moved has
     // a stale handle, whose delete fails, and one a failed call or a refused
     // transfer left here is freed (docs/ipc-design.md § Message Format).

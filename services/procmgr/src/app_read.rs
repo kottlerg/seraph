@@ -21,11 +21,11 @@
 //! Every server the read calls is one the sender chose: the directory's and
 //! each the walk reaches. Each call is bounded by what remains of the
 //! request's deadline (`process_table::app_read::APP_REQUEST_DEADLINE_MS`),
-//! and a sender has one such request in flight at most, within the count of
-//! requests waiting on servers their senders chose
-//! (`process_table::client_waits`), so app reads never hold every request
-//! worker.
+//! and the read is admitted under procmgr's bound on the requests waiting on
+//! servers their senders chose (`crate::client_wait`), so app reads never
+//! hold every request worker.
 
+use crate::client_wait::ClientWait;
 use crate::process::CapGuard;
 use crate::{ProcmgrCtx, image, release_caps};
 use ipc::serve::Reply;
@@ -40,69 +40,12 @@ use process_table::app_read::{
     line_is_readable, listing_name, lookup_refusal, reads_apps, seal_hash_of, seal_identifiers,
     walk_step_refusal,
 };
-use process_table::client_waits::{ClientWaits, Waiter};
-use std::sync::{Mutex, PoisonError};
+use std::sync::PoisonError;
 
 /// The rights procmgr asks for on each node its walks reach: lookup on a
 /// directory, read on a file. A server composes them with its own
 /// (docs/namespace-model.md § Rights composition), so no walk takes more.
 const WALK_RIGHTS: u64 = (rights::LOOKUP | rights::READ) as u64;
-
-/// A request counted among those waiting on servers their senders chose
-/// (`ClientWaits`), until it drops.
-pub struct ClientWait<'c>
-{
-    waits: &'c Mutex<ClientWaits>,
-    waiter: Waiter,
-}
-
-impl<'c> ClientWait<'c>
-{
-    /// Count an app request of the sender `badge` in `waits` until the
-    /// returned guard drops.
-    ///
-    /// # Errors
-    ///
-    /// `LIMIT` when `ClientWaits::enter_app` refuses it: the sender has an
-    /// app request in flight, or the requests waiting are at their total.
-    pub fn app(waits: &'c Mutex<ClientWaits>, badge: u64) -> Result<Self, u64>
-    {
-        waits
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .enter_app(badge)
-            .map_err(|_| procmgr_errors::LIMIT)?;
-        Ok(Self {
-            waits,
-            waiter: Waiter::App { badge },
-        })
-    }
-
-    /// Count a file request (`CREATE_FROM_FILE`, `READ_VERIFIED`) in
-    /// `waits` until the returned guard drops. The count never refuses one.
-    pub fn file(waits: &'c Mutex<ClientWaits>) -> Self
-    {
-        waits
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .enter_file();
-        Self {
-            waits,
-            waiter: Waiter::File,
-        }
-    }
-}
-
-impl Drop for ClientWait<'_>
-{
-    fn drop(&mut self)
-    {
-        self.waits
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .leave(self.waiter);
-    }
-}
 
 /// The file a line of a seal names: its length and SHA-512, copied out of
 /// the root or the sub-listing that holds the line, and whether it is a
@@ -116,7 +59,8 @@ pub struct FileLine
 
 /// Handle `READ_APP_FILE` (wire layout: [`procmgr_labels::READ_APP_FILE`]),
 /// once procmgr's request gate admitted it: one cap, the app's directory,
-/// which is deleted on every path.
+/// which is deleted on every path but a `BUSY` refusal, which carries every
+/// cap the request delivered back ([`ClientWait::admit`]).
 pub fn handle_read_app_file(
     req: &IpcMessage,
     ipc_buf: *mut u64,
@@ -125,13 +69,12 @@ pub fn handle_read_app_file(
 )
 {
     let caps = req.caps();
-    let directory = CapGuard::new(caps.first().copied().unwrap_or(0));
-    release_caps(caps.get(1..).unwrap_or(&[]));
     let request = procmgr_labels::ReadAppFileRequest::decode(req)
         .filter(|request| objsig::app::ident::is_path(request.path));
     let Some(request) = request
     else
     {
+        release_caps(caps);
         reply.set_status(procmgr_errors::INVALID_ARGUMENT);
         return;
     };
@@ -140,19 +83,20 @@ pub fn handle_read_app_file(
         Ok(account) => account,
         Err(code) =>
         {
+            release_caps(caps);
             reply.set_status(code);
             return;
         }
     };
-    let wait = match ClientWait::app(&ctx.client_waits, req.badge)
+    // Admitted under the bound, or refused `BUSY` with every cap it
+    // delivered, before procmgr releases any of them.
+    let Some(wait) = ClientWait::admit(req, ctx, ipc_buf, reply)
+    else
     {
-        Ok(wait) => wait,
-        Err(code) =>
-        {
-            reply.set_status(code);
-            return;
-        }
+        return;
     };
+    let directory = CapGuard::new(caps.first().copied().unwrap_or(0));
+    release_caps(caps.get(1..).unwrap_or(&[]));
     let read = AppRead {
         ctx,
         directory: directory.cap(),

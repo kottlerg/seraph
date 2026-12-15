@@ -11,8 +11,15 @@
 //! - A cap that is no address space, a null handle and a stale one are refused
 //!   with `InvalidCapability`; a kernel that checks the object type after the
 //!   rights, or not at all, fails the first.
-//! - A cap without `RIGHTS_AS_CONTROL` is refused with `InsufficientRights` by
-//!   both calls; a kernel that checks `Map` or `Read` instead fails it.
+//! - A cap with every right but `RIGHTS_AS_HOLD` (`RIGHTS_AS_DELEGATE`, the
+//!   mask of a copy handed to another process) is refused with
+//!   `InsufficientRights` by both calls; a kernel that checks `Control`,
+//!   `Map` or `Read` instead fails it.
+//! - A cap derived with `RIGHTS_AS_HOLD` alone holds and releases the space;
+//!   a kernel that requires another right besides fails it.
+//! - A derive or copy of a cap without `RIGHTS_AS_HOLD` cannot add it, even
+//!   through `RIGHTS_ALL`: the copy reports no Hold and is refused; a kernel
+//!   that ORs the mask in fails it.
 //! - The hold state machine: release of a space not held and hold of a held one
 //!   are `InvalidState`, and the pair repeats; a kernel that leaves the flag set
 //!   by a refused call, or clears it wrongly, fails a step.
@@ -22,7 +29,10 @@ use syscall::{
     aspace_hold, aspace_release, cap_create_aspace, cap_create_notification, cap_delete,
     cap_derive, cap_info,
 };
-use syscall_abi::{CAP_INFO_MEMORY_AVAILABLE, RIGHTS_AS_MAP, RIGHTS_AS_READ, SyscallError};
+use syscall_abi::{
+    CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_TAG_RIGHTS, RIGHTS_ALL, RIGHTS_AS_DELEGATE, RIGHTS_AS_HOLD,
+    SyscallError,
+};
 
 use crate::{TestContext, TestResult};
 
@@ -87,24 +97,71 @@ pub fn invalid_capability(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-/// A cap with `Map` and `Read` but not `Control` is refused by both calls.
+/// A cap with `Map`, `Read` and `Control` but not `Hold` is refused by both
+/// calls.
 pub fn insufficient_rights(ctx: &TestContext) -> TestResult
 {
     let space = fresh(ctx)?;
-    let weak = Cap(cap_derive(space.0, RIGHTS_AS_MAP | RIGHTS_AS_READ)
-        .map_err(|_| "aspace_hold: cap_derive failed")?);
+    let weak =
+        Cap(cap_derive(space.0, RIGHTS_AS_DELEGATE)
+            .map_err(|_| "aspace_hold: cap_derive failed")?);
     if aspace_hold(weak.0) != INSUFFICIENT_RIGHTS
     {
-        return Err("aspace_hold: hold without Control was not InsufficientRights");
+        return Err("aspace_hold: hold without Hold was not InsufficientRights");
     }
     if aspace_release(weak.0) != INSUFFICIENT_RIGHTS
     {
-        return Err("aspace_hold: release without Control was not InsufficientRights");
+        return Err("aspace_hold: release without Hold was not InsufficientRights");
     }
     // The refused hold left the space unheld: the full cap still reads it so.
     if aspace_release(space.0) != INVALID_STATE
     {
         return Err("aspace_hold: a refused hold changed the space's state");
+    }
+    Ok(())
+}
+
+/// A cap derived with `Hold` alone holds and releases the space.
+pub fn hold_right_alone(ctx: &TestContext) -> TestResult
+{
+    let space = fresh(ctx)?;
+    let holder =
+        Cap(cap_derive(space.0, RIGHTS_AS_HOLD)
+            .map_err(|_| "aspace_hold: cap_derive(Hold) failed")?);
+    aspace_hold(holder.0).map_err(|_| "aspace_hold: hold through a Hold-only cap failed")?;
+    // The hold is the space's, whichever cap took it: the full cap sees it.
+    if aspace_hold(space.0) != INVALID_STATE
+    {
+        return Err("aspace_hold: the Hold-only cap's hold did not hold the space");
+    }
+    aspace_release(holder.0).map_err(|_| "aspace_hold: release through a Hold-only cap failed")
+}
+
+/// A derive and a copy of a cap without `Hold`, each with `RIGHTS_ALL`, carry
+/// no `Hold` and are refused by both calls.
+pub fn derive_cannot_add_hold(ctx: &TestContext) -> TestResult
+{
+    let space = fresh(ctx)?;
+    let weak = Cap(cap_derive(space.0, RIGHTS_AS_DELEGATE)
+        .map_err(|_| "aspace_hold: cap_derive(delegate) failed")?);
+    let derived = Cap(cap_derive(weak.0, RIGHTS_ALL)
+        .map_err(|_| "aspace_hold: cap_derive(RIGHTS_ALL) of the weak cap failed")?);
+    let copied = Cap(syscall::cap_copy(weak.0, ctx.cspace_cap, RIGHTS_ALL)
+        .map_err(|_| "aspace_hold: cap_copy(RIGHTS_ALL) of the weak cap failed")?);
+    for cap in [derived.0, copied.0]
+    {
+        let rights = cap_info(cap, CAP_INFO_TAG_RIGHTS)
+            .map_err(|_| "aspace_hold: cap_info(TAG_RIGHTS) failed")?;
+        // The low 32 bits are the rights word (`CAP_INFO_TAG_RIGHTS`), where the
+        // bit sits.
+        if rights & RIGHTS_AS_HOLD != 0
+        {
+            return Err("aspace_hold: a copy of a cap without Hold carries Hold");
+        }
+        if aspace_hold(cap) != INSUFFICIENT_RIGHTS || aspace_release(cap) != INSUFFICIENT_RIGHTS
+        {
+            return Err("aspace_hold: a copy of a cap without Hold was not refused");
+        }
     }
     Ok(())
 }

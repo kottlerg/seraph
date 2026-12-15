@@ -422,6 +422,9 @@ define_typed_rights! {
         /// May register terminal-end death observers
         /// (`aspace_bind_notification`).
         CONTROL = syscall::RIGHTS_AS_CONTROL;
+        /// May hold and release the space's threads (`SYS_ASPACE_HOLD`,
+        /// `SYS_ASPACE_RELEASE`).
+        HOLD = syscall::RIGHTS_AS_HOLD;
     }
 }
 

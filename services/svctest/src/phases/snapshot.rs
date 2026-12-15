@@ -46,6 +46,16 @@
 //! ([`refused_account`]), and then the refusals ([`refusals`]):
 //! `UNAUTHORIZED` without the debug authority, `INVALID_ARGUMENT` without an
 //! account, and `INVALID_BADGE` for the badge of the child once it has exited.
+//!
+//! Last, a delegate ([`delegate`]): a `snapshot-delegator` child, created on
+//! an endpoint of the phase, passes the phase a `RIGHTS_ALL` derive of its own
+//! address-space cap as procmgr handed it out. The phase requires that the
+//! copy carries no `RIGHTS_AS_HOLD`, that `SYS_ASPACE_HOLD` and
+//! `SYS_ASPACE_RELEASE` through it are `InsufficientRights` before a capture,
+//! so the delegate cannot hold the space first, and that every release a
+//! thread of the phase makes through it while procmgr snapshots the child is
+//! `InsufficientRights`, the snapshot replying `SUCCESS`, so the delegate
+//! cannot release procmgr's hold.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::seraph::{current_ipc_buf, startup_info};
@@ -58,7 +68,9 @@ use ipc::procmgr_snapshot::{
     ThreadRecord, checkpoint_offset, threads_offset,
 };
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
-use syscall_abi::{MAP_READ, MAP_WRITABLE, PAGE_SIZE};
+use syscall_abi::{
+    CAP_INFO_TAG_RIGHTS, MAP_READ, MAP_WRITABLE, PAGE_SIZE, RIGHTS_AS_HOLD, SyscallError,
+};
 
 use crate::bootstrap::Caps;
 use crate::phases::heap_commit::{CHUNK_PAGES, expect_region_reply, memmgr_label, own_usage};
@@ -85,12 +97,31 @@ pub fn reentry_main(role: &str)
     {
         child_main();
     }
+    if role == DELEGATOR_ROLE
+    {
+        delegator_main();
+    }
 }
 
 const PHASE: &str = "procmgr_snapshot";
 
 /// argv[1] of the child the phase snapshots.
 const CHILD_ROLE: &str = "snapshot-child";
+
+/// argv[1] of the child that hands the phase its own address-space cap.
+const DELEGATOR_ROLE: &str = "snapshot-delegator";
+
+/// The badge of the delegator's creator endpoint.
+const DELEGATOR_BADGE: u64 = 0xDE1E;
+
+/// Milliseconds the phase waits for the delegator's call.
+const DELEGATOR_WAIT_MS: u64 = 10_000;
+
+/// Exit codes of the delegator: no creator endpoint, the derive of its own
+/// space cap refused, the call to the phase failed.
+const DELEGATOR_NO_ENDPOINT: i32 = 2;
+const DELEGATOR_NO_COPY: i32 = 3;
+const DELEGATOR_CALL_FAILED: i32 = 4;
 
 /// Pages the child's writer writes.
 const PAGES: usize = 32;
@@ -501,6 +532,7 @@ fn snapshot_phase(caps: &Caps)
     let badge = child.badge;
     child.finish();
     refusals(authority, badge);
+    delegate(authority);
 }
 
 /// Snapshot the child and check the object; see the module documentation.
@@ -1126,4 +1158,175 @@ fn refusals(authority: u64, gone: u64)
             "{PHASE}: SNAPSHOT {what} replied caps"
         );
     }
+}
+
+// ── The delegate ─────────────────────────────────────────────────────────────
+
+/// The `snapshot-delegator` role: pass the phase, over the creator endpoint, a
+/// `RIGHTS_ALL` derive of this process's own address-space cap, and exit 0
+/// once the phase answers; else exit with the step's code.
+fn delegator_main() -> !
+{
+    use std::process::exit;
+
+    let info = startup_info();
+    if info.creator_endpoint == 0
+    {
+        exit(DELEGATOR_NO_ENDPOINT);
+    }
+    // Every right the process's own cap carries goes to the delegate.
+    let Ok(copy) = syscall::cap_derive(info.self_aspace, syscall::RIGHTS_ALL)
+    else
+    {
+        exit(DELEGATOR_NO_COPY);
+    };
+    let msg = IpcMessage::builder(1).cap(copy).build();
+    // The call parks until the phase is done with this process.
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    if unsafe { ipc::ipc_call(info.creator_endpoint, &msg, current_ipc_buf()) }.is_err()
+    {
+        exit(DELEGATOR_CALL_FAILED);
+    }
+    exit(0);
+}
+
+/// The delegate check; see the module documentation.
+fn delegate(authority: u64)
+{
+    use super::budget;
+
+    let what = "the delegator child";
+    let refused: Result<(), i64> = Err(SyscallError::InsufficientRights as i64);
+    let before = listed_badges(authority);
+    let endpoint = std::os::seraph::create_endpoint().expect("endpoint retype");
+    let send = syscall::cap_derive_badge(endpoint, syscall::RIGHTS_EP_SEND_GRANT, DELEGATOR_BADGE)
+        .expect("cap_derive_badge of the delegator's creator endpoint");
+    let reply = budget::try_create_role(DELEGATOR_ROLE, 0, None, None, Some(send), what);
+    assert_eq!(
+        reply.label,
+        procmgr_errors::SUCCESS,
+        "{PHASE}: CREATE_FROM_FILE of {what} replied {:#x}",
+        reply.label
+    );
+    let &[process, thread] = reply.caps()
+    else
+    {
+        panic!(
+            "{PHASE}: CREATE_FROM_FILE of {what} replied {} caps",
+            reply.caps().len()
+        )
+    };
+    budget::start(process, what);
+    let ipc_buf = current_ipc_buf();
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+    let call = unsafe { ipc::ipc_recv_timeout(endpoint, ipc_buf, DELEGATOR_WAIT_MS) }
+        .unwrap_or_else(|e| panic!("{PHASE}: {what} never called ({e})"));
+    let &[cap] = call.caps()
+    else
+    {
+        panic!("{PHASE}: {what} passed {} caps", call.caps().len())
+    };
+    let badge = super::swap::spawned_badge(authority, &before, PHASE);
+
+    let rights = syscall::cap_info(cap, CAP_INFO_TAG_RIGHTS)
+        .unwrap_or_else(|e| panic!("{PHASE}: TAG_RIGHTS of the delegated cap failed ({e})"));
+    assert_eq!(
+        rights & RIGHTS_AS_HOLD,
+        0,
+        "{PHASE}: the child's own address-space cap carries RIGHTS_AS_HOLD"
+    );
+    assert_eq!(
+        syscall::aspace_hold(cap),
+        refused,
+        "{PHASE}: a hold through the child's own cap was not InsufficientRights"
+    );
+    assert_eq!(
+        syscall::aspace_release(cap),
+        refused,
+        "{PHASE}: a release through the child's own cap was not InsufficientRights"
+    );
+
+    capture_while_releasing(authority, badge, cap, what);
+    let _ = syscall::cap_delete(cap);
+
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+    unsafe { ipc::ipc_reply(&IpcMessage::new(0), ipc_buf) }
+        .unwrap_or_else(|e| panic!("{PHASE}: answering {what} failed ({e})"));
+    let reason = budget::finish(process, what);
+    let _ = syscall::cap_delete(thread);
+    let _ = syscall::cap_delete(process);
+    let _ = syscall::cap_delete(endpoint);
+    assert_eq!(
+        reason, 0,
+        "{PHASE}: {what} exit reason {reason:#x}: {DELEGATOR_NO_ENDPOINT}=no creator endpoint, \
+         {DELEGATOR_NO_COPY}=the derive of its own cap refused, {DELEGATOR_CALL_FAILED}=the call \
+         failed, a fault reason=the child was killed"
+    );
+}
+
+/// `SNAPSHOT` of the delegator, its badge `badge`, while a thread releases
+/// through `cap`, the delegated copy of its own space cap: every release,
+/// at least one, is `InsufficientRights`, and the capture replies `SUCCESS`.
+fn capture_while_releasing(authority: u64, badge: u64, cap: u64, what: &str)
+{
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let refused: Result<(), i64> = Err(SyscallError::InsufficientRights as i64);
+    // Releases through the delegated cap, at least one, until the capture
+    // has returned: the first result that is not the refusal.
+    let done = Arc::new(AtomicBool::new(false));
+    let releaser = {
+        let done = Arc::clone(&done);
+        std::thread::spawn(move || {
+            loop
+            {
+                let got = syscall::aspace_release(cap);
+                if got != refused
+                {
+                    return Some(got);
+                }
+                if done.load(Ordering::Acquire)
+                {
+                    return None;
+                }
+                let _ = syscall::thread_yield();
+            }
+        })
+    };
+    let snapped = snapshot(authority, badge, Some(account()), PHASE);
+    done.store(true, Ordering::Release);
+    let outcome = releaser.join().expect("the releaser thread panicked");
+    assert_eq!(
+        outcome, None,
+        "{PHASE}: a release through the child's own cap during the capture was not \
+         InsufficientRights"
+    );
+    assert_eq!(
+        snapped.label,
+        procmgr_errors::SUCCESS,
+        "{PHASE}: SNAPSHOT of {what} replied {:#x}",
+        snapped.label
+    );
+    if let Some(&handle) = snapped.caps().first()
+    {
+        let got = call_label(handle);
+        assert_eq!(
+            got,
+            memmgr_errors::SUCCESS,
+            "{PHASE}: OBJECT_RELEASE of the delegator's snapshot replied {got:#x}"
+        );
+        let _ = syscall::cap_delete(handle);
+    }
+}
+
+/// `OBJECT_RELEASE` of the snapshot object `handle` names: the reply's label.
+fn call_label(handle: u64) -> u64
+{
+    call(
+        handle,
+        &IpcMessage::new(memmgr_labels::OBJECT_RELEASE),
+        "OBJECT_RELEASE",
+    )
+    .label
 }

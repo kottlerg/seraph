@@ -679,6 +679,9 @@ pub struct ChildSched
     pub creator: u64,
     /// Whether the label set `procmgr_labels::CREATE_CONTAIN`.
     pub contained: bool,
+    /// Whether the child is a fatal service the un-badged creator asked
+    /// with `procmgr_labels::CREATE_FATAL` (`process_table::child_fatal`).
+    pub fatal: bool,
 }
 
 /// What memmgr's `REGISTER_PROCESS` reply gave procmgr for a child
@@ -1564,8 +1567,11 @@ unsafe fn populate_child_info(
     let child_thread_in_child =
         syscall::cap_copy(child_thread, child_cspace, syscall::RIGHTS_THREAD)
             .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
-    let child_aspace_in_child = syscall::cap_copy(child_aspace, child_cspace, syscall::RIGHTS_ALL)
-        .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+    // Without `RIGHTS_AS_HOLD`: procmgr alone holds the child's space (its
+    // captures), so no copy the child passes on can hold or release it.
+    let child_aspace_in_child =
+        syscall::cap_copy(child_aspace, child_cspace, syscall::RIGHTS_AS_DELEGATE)
+            .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
     let child_cspace_in_child =
         syscall::cap_copy(child_cspace, child_cspace, syscall::RIGHTS_CS_ALL)
             .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
@@ -2455,6 +2461,7 @@ fn finalize_creation(
         cwd_override: 0,
         band_max: sched.band_max,
         reserve: sched.budget.reserve,
+        fatal: sched.fatal,
         entry_point,
         tls_base_va: main_tls.base_va,
         stack_top_vaddr: layout.stack_top,
@@ -3004,13 +3011,14 @@ fn bind_pager(
 {
     // Hand memmgr its own copy of the child AS, keyed by the child's memmgr
     // badge, over procmgr's (procmgr-badged) endpoint so it lands on the
-    // privileged DELEGATE_ASPACE tier. procmgr keeps `child_aspace`. Mask out
-    // CONTROL: memmgr only maps pages into the AS; the authority to register
-    // terminal-end death observers stays with procmgr (the creator), which
-    // holds the CONTROL-bearing `child_aspace`.
+    // privileged DELEGATE_ASPACE tier. procmgr keeps `child_aspace`. The
+    // handout mask withholds HOLD, and CONTROL is masked out too: memmgr only
+    // maps pages into the AS; the authority to register terminal-end death
+    // observers and to hold the space stays with procmgr (the creator), which
+    // keeps `child_aspace` with both.
     let Ok(as_copy) = syscall::cap_derive(
         child_aspace,
-        syscall::RIGHTS_ALL & !syscall::RIGHTS_AS_CONTROL,
+        syscall::RIGHTS_AS_DELEGATE & !syscall::RIGHTS_AS_CONTROL,
     )
     else
     {

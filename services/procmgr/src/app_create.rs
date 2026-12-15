@@ -23,9 +23,10 @@
 //! Every server the create calls is one its sender chose, as for
 //! `READ_APP_FILE` (`crate::app_read`): each call is bounded by what remains
 //! of the request's deadline, and the create is counted as the sender's one
-//! app request in flight.
+//! request in flight that waits on a server it chose (`crate::client_wait`).
 
-use crate::app_read::{AppRead, ClientWait, FileLine};
+use crate::app_read::{AppRead, FileLine};
+use crate::client_wait::ClientWait;
 use crate::process::CapGuard;
 use crate::{CreateRequest, Object, ProcmgrCtx, image, process, release_caps};
 use ipc::serve::Reply;
@@ -94,7 +95,9 @@ pub struct LoadedApp
 /// [`procmgr_labels::CREATE_FROM_APP`]), once procmgr's request gate admitted
 /// it. procmgr owns every transferred cap: the directories are deleted once
 /// the executable is read, and the rest as for `CREATE_FROM_FILE`
-/// (`crate::handle_create`); every cap of a refused request is deleted here.
+/// (`crate::handle_create`); every cap of a refused request is deleted here,
+/// but those of a `BUSY` refusal, which carries them back
+/// ([`ClientWait::admit`]).
 pub fn handle_create_from_app(
     req: &IpcMessage,
     ipc_buf: *mut u64,
@@ -119,30 +122,25 @@ pub fn handle_create_from_app(
         reply.set_status(procmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    release_caps(caps.extra);
-    let checked = check(req, caps.argv_env, ctx);
-    // Counted as the sender's one app request in flight, before anything is
-    // read from a server it chose.
-    let wait = checked.and_then(|checked| {
-        ClientWait::app(&ctx.client_waits, req.badge).map(|wait| (checked, wait))
-    });
-    let (checked, wait) = match wait
+    let checked = match check(req, caps.argv_env, ctx)
     {
-        Ok(admitted) => admitted,
+        Ok(checked) => checked,
         Err(code) =>
         {
-            release_caps(&[
-                caps.source,
-                interpreter,
-                caps.creator,
-                caps.argv_env,
-                caps.relay,
-                caps.charge,
-            ]);
+            release_caps(all_caps);
             reply.set_status(code);
             return;
         }
     };
+    // Admitted under the bound on the requests waiting on servers their
+    // senders chose before anything is read from one, or refused `BUSY`
+    // with every cap it delivered, before procmgr releases any of them.
+    let Some(wait) = ClientWait::admit(req, ctx, ipc_buf, reply)
+    else
+    {
+        return;
+    };
+    release_caps(caps.extra);
     let mut sched = checked.sched;
     sched.budget.charge = caps.charge;
     let request = CreateRequest {

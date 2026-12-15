@@ -257,7 +257,7 @@ fn call_create_from_file(
     ipc_buf: *mut u64,
 ) -> Option<IpcMessage>
 {
-    let create_msg = create_from_file_msg(
+    let mut create_msg = create_from_file_msg(
         file_cap,
         file_size,
         badged_creator,
@@ -266,22 +266,27 @@ fn call_create_from_file(
         membership,
     );
 
+    // procmgr may refuse the request BUSY while another request of vfsd's,
+    // or requests of other senders, wait on their own servers; the worker
+    // asks again after a pause until it is admitted, in no arrival order
+    // (ipc::procmgr_busy). The call moves the request's caps (see below).
     // SAFETY: ipc_buf is the thread-registered IPC buffer page.
-    // The call moves file_cap, badged_creator and relay (see below).
-    let create_reply = unsafe { ipc::ipc_call(procmgr_ep, &create_msg, ipc_buf) };
+    let create_reply =
+        unsafe { ipc::procmgr_busy::call(procmgr_ep, &mut create_msg, ipc_buf, || None) };
     // procmgr has copied the env by now, or refused the request.
     if let Some(env) = argv_env
     {
         env.settle(create_reply.as_ref().map_or(0, |r| r.label));
     }
     // A call refused before delivery transfers no cap, and an answered one
-    // moved all three unless the kernel refused the transfer, which leaves
-    // them ours (docs/ipc-design.md § Message Format): each that moved has a
-    // stale handle, whose delete fails closed, and each that did not is
-    // deleted.
-    let _ = syscall::cap_delete(file_cap);
-    let _ = syscall::cap_delete(badged_creator);
-    let _ = syscall::cap_delete(relay);
+    // moved all of its last attempt's unless the kernel refused the
+    // transfer, which leaves them ours (docs/ipc-design.md § Message
+    // Format): each that moved has a stale handle, whose delete fails
+    // closed, and each that did not is deleted.
+    for &cap in create_msg.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
     let Ok(create_reply) = create_reply
     else
     {

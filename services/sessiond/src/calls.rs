@@ -104,23 +104,37 @@ pub fn create_process(leader: &str, node: u64, relay: u64) -> Result<(u64, u64),
     };
     // The tail caps in the order procmgr reads them: the file, the charge
     // node's handle, the argv/env cap, the relay last.
-    let req = builder
+    let mut req = builder
         .cap(file)
         .cap(charge)
         .cap(argv.cap())
         .cap(relay)
         .build();
-    let reply = call(std::os::seraph::startup_info().procmgr_endpoint, &req);
+    // procmgr may refuse the create BUSY while requests of other senders
+    // wait on their own servers; the thread asks again after a pause until
+    // it is admitted, in no arrival order (ipc::procmgr_busy).
+    // SAFETY: current_ipc_buf is the calling thread's registered IPC buffer
+    // page (`call`).
+    let reply = unsafe {
+        ipc::procmgr_busy::call(
+            std::os::seraph::startup_info().procmgr_endpoint,
+            &mut req,
+            std::os::seraph::current_ipc_buf(),
+            || None,
+        )
+    };
     argv.settle(reply.as_ref().map_or(0, |r| r.label));
+    // The caps of the last attempt: those procmgr received have stale
+    // handles, whose delete the kernel refuses; a call that failed before
+    // delivery left them here.
+    for &cap in req.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
     let Ok(reply) = reply
     else
     {
-        // The call moved nothing: delete what it would have.
-        for cap in [file, charge]
-        {
-            let _ = syscall::cap_delete(cap);
-        }
-        return Err(unmade(0));
+        return Err(0);
     };
     match (reply.label, reply.caps())
     {

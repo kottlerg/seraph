@@ -415,7 +415,7 @@ fn create_from_file(
     };
     let label = procmgr_labels::CREATE_FROM_FILE | label_bits | argv_env_flag;
 
-    let Some(create_msg) = create_msg(
+    let Some(mut create_msg) = create_msg(
         label,
         (file_cap, file_size, path),
         badged_creator,
@@ -431,16 +431,20 @@ fn create_from_file(
         return Err(failed(CreateStep::Prepare));
     };
 
-    // A failed call may leave `file_cap` and `badged_creator` in svcmgr's
-    // CSpace: a transport error, or a post-block refusal that delivers the
-    // request with zero caps and draws an error reply. Deleting a slot the
-    // kernel already transferred is a generation-checked no-op.
+    // procmgr may refuse the request BUSY while requests of other senders
+    // wait on their own servers; svcmgr asks again after a pause until it is
+    // admitted, in no arrival order (ipc::procmgr_busy).
     // SAFETY: `ipc_buf` is the registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call(procmgr_ep, &create_msg, ipc_buf) };
+    let reply = unsafe { ipc::procmgr_busy::call(procmgr_ep, &mut create_msg, ipc_buf, || None) };
     if let Some(argv_env) = argv_env
     {
         argv_env.settle(reply.as_ref().map_or(0, |r| r.label));
     }
+    // A failed call may leave the caps of its last attempt in svcmgr's
+    // CSpace: a transport error, or a post-block refusal that delivers the
+    // request with zero caps and draws an error reply. Deleting a slot the
+    // kernel already transferred is a generation-checked no-op.
+    delete_caps(create_msg.caps());
     let reply = match reply
     {
         Ok(r) => r,
@@ -450,33 +454,21 @@ fn create_from_file(
             {
                 crate::log!(warn: "create: CREATE_FROM_FILE call failed, err={e}");
             }
-            delete_caps(&[file_cap, badged_creator]);
             return Err(failed(CreateStep::Call(e)));
         }
     };
-    created_from_reply(
-        &reply,
-        (path, label_bits),
-        child_badge,
-        [file_cap, badged_creator],
-        ipc_buf,
-        lines,
-    )
-    .map_err(failed)
+    created_from_reply(&reply, (path, label_bits), child_badge, ipc_buf, lines).map_err(failed)
 }
 
 /// The process procmgr's `CREATE_FROM_FILE` reply `reply` hands over, for a
 /// create of `path` with `label_bits` ([`create_from_file`]), or the step
-/// that failed: on an error label, `held`, the file and badged-creator caps
-/// the call may have left in svcmgr's `CSpace`, and the reply's caps are
-/// deleted; on a success reply short of its two caps, the child procmgr
+/// that failed: on an error label, the reply's caps are deleted; on a success reply short of its two caps, the child procmgr
 /// created is destroyed. `lines` says whether the failure's line is written
 /// ([`FailureLine`]); a refusal for want of memory has none here.
 fn created_from_reply(
     reply: &IpcMessage,
     (path, label_bits): (&str, u64),
     child_badge: u64,
-    held: [u64; 2],
     ipc_buf: *mut u64,
     lines: FailureLine,
 ) -> Result<CreatedProcess, CreateStep>
@@ -484,7 +476,6 @@ fn created_from_reply(
     let written = lines == FailureLine::Written;
     if reply.label != 0
     {
-        delete_caps(&held);
         delete_caps(reply.caps());
         if written && reply.label == procmgr_errors::SIGNATURE_REFUSED
         {

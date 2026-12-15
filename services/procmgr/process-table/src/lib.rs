@@ -176,6 +176,11 @@ pub struct ProcessEntry
     /// the child may ask `CREATE_RESERVE` for its own children
     /// ([`child_budget`]).
     pub reserve: bool,
+    /// Whether the child is a fatal service, which the un-badged creator
+    /// asked with `procmgr_labels::CREATE_FATAL` ([`child_fatal`]), so the
+    /// bound on the requests that wait on servers their senders chose keeps
+    /// it a place ([`client_waits`]).
+    pub fatal: bool,
     /// The child's entry point, its ELF entry relocated by the load bias,
     /// where `start_process` starts the main thread.
     pub entry_point: u64,
@@ -1342,6 +1347,7 @@ impl ProcessTable
                 band_max: e.band_max,
                 memmgr_badge: e.memmgr_badge,
                 reserve: e.reserve,
+                fatal: e.fatal,
                 unbadged: false,
                 sign_roles: e.sign_roles,
             })
@@ -1395,6 +1401,9 @@ pub struct Creator
     pub memmgr_badge: u64,
     /// Whether the creator's budget node is a system-reserve node.
     pub reserve: bool,
+    /// Whether the creator is a fatal service ([`ProcessEntry::fatal`]),
+    /// or the un-badged creator.
+    pub fatal: bool,
     /// Whether the creator is un-badged (badge `0`): init, or svcmgr's mint
     /// source.
     pub unbadged: bool,
@@ -1420,6 +1429,7 @@ impl Creator
         band_max: ipc::sched_policy::PROCMGR_PRIORITY,
         memmgr_badge: 0,
         reserve: true,
+        fatal: true,
         unbadged: true,
         sign_roles: sign_policy::LOADABLE,
     };
@@ -1546,6 +1556,27 @@ pub enum BudgetRefusal
     Reserve,
     /// `CREATE_MEMORY_MAX` without its data word delivered.
     MissingMax,
+    /// `CREATE_FATAL` from a creator other than the un-badged one.
+    Fatal,
+}
+
+/// Whether the child of a create request labelled `label` for `creator` is
+/// a fatal service: the label sets `procmgr_labels::CREATE_FATAL`, which
+/// only the un-badged creator (init, which creates the fatal services, or
+/// svcmgr's un-badged cap) may ask. `CREATE_FROM_APP` refuses the bit
+/// before this (`procmgr_labels::CREATE_APP_RESERVED_MASK`). The standing is
+/// the child's alone: a creator's own standing gives its children none.
+///
+/// # Errors
+/// [`BudgetRefusal::Fatal`] when another creator asks for it.
+pub fn child_fatal(label: u64, creator: &Creator) -> Result<bool, BudgetRefusal>
+{
+    let fatal = label & ipc::procmgr_labels::CREATE_FATAL != 0;
+    if fatal && !creator.unbadged
+    {
+        return Err(BudgetRefusal::Fatal);
+    }
+    Ok(fatal)
 }
 
 /// The memmgr registration of the child a create request labelled `label`
@@ -2450,6 +2481,7 @@ mod tests
             cwd_override: 0,
             band_max: 0,
             reserve: false,
+            fatal: false,
             entry_point: 0,
             tls_base_va: 0,
             stack_top_vaddr: 0,
@@ -3986,6 +4018,7 @@ mod tests
             band_max: 5,
             memmgr_badge,
             reserve: true,
+            fatal: false,
             unbadged: false,
             sign_roles: sign_policy::LOADABLE,
         }
@@ -4076,6 +4109,40 @@ mod tests
             child_budget(phys, None, &ordinary),
             Err(BudgetRefusal::PhysAccess)
         );
+    }
+
+    // Defect caught: the fatal services' kept place reachable by a process
+    // that is not one: a badged creator, a fatal service among them, that
+    // makes a child fatal, or a child that takes its creator's standing.
+    #[test]
+    fn only_the_unbadged_creator_makes_a_fatal_child()
+    {
+        use ipc::procmgr_labels::CREATE_FATAL;
+        assert_eq!(child_fatal(CREATE_FATAL, &Creator::UNBADGED), Ok(true));
+        assert_eq!(child_fatal(0, &Creator::UNBADGED), Ok(false));
+        let vfsd = Creator {
+            fatal: true,
+            ..entry_creator(0x53)
+        };
+        assert_eq!(child_fatal(CREATE_FATAL, &vfsd), Err(BudgetRefusal::Fatal));
+        assert_eq!(child_fatal(0, &vfsd), Ok(false));
+        assert_eq!(
+            child_fatal(CREATE_FATAL, &entry_creator(0x54)),
+            Err(BudgetRefusal::Fatal)
+        );
+
+        // The standing is the entry's, and badge 0's.
+        let mut table = ProcessTable::new();
+        table
+            .insert(ProcessEntry {
+                fatal: true,
+                ..entry_with_badge(0x55)
+            })
+            .unwrap();
+        table.insert(entry_with_badge(0x56)).unwrap();
+        assert_eq!(table.creator_of(0x55).map(|c| c.fatal), Some(true));
+        assert_eq!(table.creator_of(0x56).map(|c| c.fatal), Some(false));
+        assert_eq!(table.creator_of(0).map(|c| c.fatal), Some(true));
     }
 
     #[test]
@@ -4260,6 +4327,7 @@ mod tests
                 band_max: 9,
                 memmgr_badge: 0x77,
                 reserve: true,
+                fatal: false,
                 unbadged: false,
                 sign_roles: objsig::RoleSet::of(&[objsig::Role::Program]),
             })

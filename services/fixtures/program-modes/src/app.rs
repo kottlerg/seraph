@@ -333,10 +333,27 @@ fn send_create(
     {
         return Ok((procmgr_errors::INVALID_ARGUMENT, Vec::new()));
     };
-    let msg = builder.cap(directory_cap).cap(argv_env.cap()).build();
+    let sent = [directory_cap, argv_env.cap()];
+    let mut msg = builder.cap(directory_cap).cap(argv_env.cap()).build();
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
-    unsafe { ipc::ipc_call(startup_info().procmgr_endpoint, &msg, current_ipc_buf()) }
-        .map(|reply| (reply.label, reply.caps().to_vec()))
+    let answer = unsafe {
+        ipc::procmgr_busy::call(
+            startup_info().procmgr_endpoint,
+            &mut msg,
+            current_ipc_buf(),
+            std::os::seraph::call_time_left,
+        )
+    };
+    // After a `BUSY` refusal the request's caps are those it carried back:
+    // stale once the last attempt moved them, and deleted here otherwise.
+    if msg.caps() != sent
+    {
+        for &cap in msg.caps()
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+    }
+    answer.map(|reply| (reply.label, reply.caps().to_vec()))
 }
 
 /// Call `target` with a message labelled `label` carrying `cap` when

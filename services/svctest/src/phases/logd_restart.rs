@@ -68,8 +68,8 @@
 //! them whatever its node: the restart check shows that a logd in the reserve
 //! restarts while memory is critical, and the attach flags are what fail for a
 //! logd outside it. The phase attaches to logd before the fill, faults it once
-//! the level reads `CRITICAL` and the cold walks of `super::critical_creates`
-//! are done, and, still inside the window, waits until the new instance's
+//! the level reads `CRITICAL` and the cold walks and creates of
+//! `super::critical_creates` are done, and, still inside the window, waits until the new instance's
 //! history holds svcmgr's lines about the death stamped after the kill, which
 //! svcmgr writes once it reads the instance's gate bit, so the instance serves
 //! ([`serves_within`], which allocates nothing and writes no log line). The
@@ -118,21 +118,19 @@
 //! wait, which the phase reports, and when no stop line follows it, the phase
 //! reports the stop as served during the wait.
 //!
-//! The kill comes first in the window but for the cold walks of
-//! `super::critical_creates`, which precede every step that frees frames.
-//! After the kill, in the same window,
-//! the phase makes the creates of `super::critical_creates` (svctest's own,
-//! refused `OUT_OF_MEMORY`, and a reserve creator's, which succeeds), and
-//! faults the `crasher-worker` fixture's worker, whose restart must be held
-//! until the level falls and then made; the window is shared because svcmgr
-//! restarts memhog at most three times a window and the boot's other memhog
-//! windows spend them. crashd logs nothing after its decline of logd's fault
+//! Before the kill, in the same window, the phase makes the cold walks of
+//! `super::critical_creates`, which precede every step that frees frames,
+//! and its creates (svctest's own, refused `OUT_OF_MEMORY`, and a reserve
+//! creator's, which succeeds); after the kill it faults the `crasher-worker`
+//! fixture's worker, whose restart must be held until the level falls and
+//! then made, through a call bounded by the time left to [`SERVE_BOUND`]
+//! after the kill. Nothing unbounded thus runs between the kill and the
+//! window's end, which the log sink's retries bound. The window is shared
+//! because svcmgr restarts memhog at most three times a window and the boot's
+//! other memhog windows spend them. crashd logs nothing after its decline of logd's fault
 //! until procmgr has torn the old instance down, so the worker's block, when
 //! crashd reports it after logd's, reaches logd's next instance whole
-//! (`services/crashd/docs/operation.md` § Per Fault). A create of svctest's
-//! own that the old instance's freed frames serve before the fixture's next
-//! tick takes them back is destroyed and made again
-//! (`super::critical_creates`).
+//! (`services/crashd/docs/operation.md` § Per Fault).
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -276,10 +274,10 @@ pub fn logd_reserve_phase(caps: &Caps)
     let mut served = false;
     super::oom::critical_window(caps, phase, || {
         creates.cold_walks();
+        creates.creates();
         killed_us = super::oom::elapsed_us();
         fault_main(&threads, phase);
-        creates.creates();
-        creates.fault_worker();
+        creates.fault_worker(ms_left(killed_us));
         served = serves_within(caps.logd_query, killed_us);
     });
     // The level has fallen, so memhog has been stopped by now.
@@ -716,6 +714,22 @@ fn fault_main(threads: &[u64], what: &str)
         .unwrap_or_else(|e| panic!("{what}: starting the main thread ({e})"));
 }
 
+/// The uptime, in microseconds, at which the `logd_reserve` phase's window
+/// ends at the latest: [`SERVE_BOUND`] after the kill at `killed_us`.
+fn serve_deadline_us(killed_us: u64) -> u64
+{
+    killed_us.saturating_add(u64::try_from(SERVE_BOUND.as_micros()).unwrap_or(u64::MAX))
+}
+
+/// The milliseconds left until [`serve_deadline_us`], at least 1, so a call
+/// bounded by it is bounded (a bound of 0 waits without one) and a step that
+/// begins past the deadline still makes its call once.
+fn ms_left(killed_us: u64) -> u32
+{
+    let left_ms = serve_deadline_us(killed_us).saturating_sub(super::oom::elapsed_us()) / 1000;
+    u32::try_from(left_ms.max(1)).unwrap_or(u32::MAX)
+}
+
 /// Whether logd's history, read through `query` every [`POLL_INTERVAL`]
 /// until [`SERVE_BOUND`] after `killed_us`, comes to hold every line of
 /// [`SVCMGR_LINES`] stamped at or after `killed_us` by the instance that
@@ -729,16 +743,9 @@ fn fault_main(threads: &[u64], what: &str)
 /// (`super::oom::critical_window`).
 fn serves_within(query: u64, killed_us: u64) -> bool
 {
-    let deadline_us =
-        killed_us.saturating_add(u64::try_from(SERVE_BOUND.as_micros()).unwrap_or(u64::MAX));
     loop
     {
-        // At least 1 ms, so a wait that begins past its deadline still reads
-        // the history once.
-        let left_ms = (deadline_us.saturating_sub(super::oom::elapsed_us()) / 1000).max(1);
-        let bound_ms = u32::try_from(left_ms)
-            .unwrap_or(u32::MAX)
-            .min(super::procmgr::logd_call_bound_ms());
+        let bound_ms = ms_left(killed_us).min(super::procmgr::logd_call_bound_ms());
         let mut held = [false; SVCMGR_LINES.len()];
         let read = super::procmgr::logd_history_quiet(query, bound_ms, |entry| {
             if entry.us >= killed_us && entry.origin == ipc::log_query::ORIGIN_LIVE
@@ -754,7 +761,7 @@ fn serves_within(query: u64, killed_us: u64) -> bool
         {
             return true;
         }
-        if super::oom::elapsed_us() >= deadline_us
+        if super::oom::elapsed_us() >= serve_deadline_us(killed_us)
         {
             return false;
         }

@@ -8,18 +8,22 @@
 //! the shutdown grace (docs/session-supervision.md § Profiles).
 //!
 //! [`decode`] walks the file's lines with [`step`] over a [`Seen`]
-//! record. The lines of one prefix (`interface.<id>`, `rank.<profile>`)
-//! are strictly ascending by the name the key carries, so none repeats and
-//! the step keeps only the last name of each. A `clients.<profile>` line
+//! record. The lines of one prefix (`interface.<id>`, `rank.<profile>`,
+//! `clients.<profile>`, `recovery.<id>`) are strictly ascending by the name
+//! the key carries, so none repeats and the step keeps only the last name of
+//! each. A `clients.<profile>` line
 //! names the profiles of another owner whose sessions may be clients of the
-//! endpoints `<profile>` declares. A decoded [`Policy`] keeps the
+//! endpoints `<profile>` declares. A `recovery.<id>` line names the
+//! profile sessiond opens for the interface `<id>` in place of one that uses
+//! owner storage while no mount is at `/data/owners`, its recovery console. A
+//! decoded [`Policy`] keeps the
 //! validated text and walks it again for each binding and rank it is asked
 //! for. The keys, their values and defaults, and the refusals, are the
 //! formats document's § Image policy (services/sessiond/docs/configuration.md).
 
 use svc_grammar::{Entry, MissingEquals};
 
-use crate::profile::{Profile, Start};
+use crate::profile::{Persist, Profile, Start};
 use crate::value::{self, ListFault, tokens};
 use crate::{Error, ErrorKind, at};
 
@@ -33,6 +37,10 @@ pub const RANK_PREFIX: &str = "rank.";
 /// The prefix of the key that admits the profiles whose sessions may be
 /// clients of a server profile's endpoints: `clients.<profile> = <client> ...`.
 pub const CLIENTS_PREFIX: &str = "clients.";
+
+/// The prefix of the key that names an interface's recovery console:
+/// `recovery.<id> = <profile>`.
+pub const RECOVERY_PREFIX: &str = "recovery.";
 
 /// The key of the clamp on every profile's shutdown grace.
 pub const SHUTDOWN_GRACE_MAX_KEY: &str = "shutdown_grace_max";
@@ -68,6 +76,15 @@ pub enum Line<'a>
         /// The profiles admitted, ascending.
         clients: &'a str,
     },
+    /// `recovery.<id> = <profile>`: the id and its recovery console.
+    Recovery
+    {
+        /// The interface's id.
+        id: &'a str,
+        /// The profile opened for it in place of one that uses owner
+        /// storage while no mount is at `/data/owners`.
+        profile: &'a str,
+    },
 }
 
 /// Read one line of image policy.
@@ -77,7 +94,7 @@ pub enum Line<'a>
 /// for a prefix whose name is not of the name form; [`ErrorKind::Value`] for
 /// a value outside its key's form; [`ErrorKind::Order`] for a list of
 /// profiles out of order; [`ErrorKind::SelfClient`] for a `clients.<profile>`
-/// list that names `<profile>`.
+/// list that names `<profile>`. A `recovery.<id>` value is one name.
 pub fn line<'a>(key: &'a str, value: &'a str) -> Result<Line<'a>, ErrorKind>
 {
     if let Some(id) = key.strip_prefix(INTERFACE_PREFIX)
@@ -127,6 +144,18 @@ pub fn line<'a>(key: &'a str, value: &'a str) -> Result<Line<'a>, ErrorKind>
             clients: value,
         });
     }
+    if let Some(id) = key.strip_prefix(RECOVERY_PREFIX)
+    {
+        if !value::is_name(id.as_bytes())
+        {
+            return Err(ErrorKind::KeyName);
+        }
+        if !value::is_name(value.as_bytes())
+        {
+            return Err(ErrorKind::Value("recovery"));
+        }
+        return Ok(Line::Recovery { id, profile: value });
+    }
     if key == SHUTDOWN_GRACE_MAX_KEY
     {
         return value::time_ms(value.as_bytes())
@@ -146,6 +175,8 @@ pub struct Seen<'a>
     pub rank: Option<&'a str>,
     /// The profile of the last `clients.<profile>` line.
     pub clients: Option<&'a str>,
+    /// The id of the last `recovery.<id>` line.
+    pub recovery: Option<&'a str>,
     /// `shutdown_grace_max`, once set.
     pub shutdown_grace_max_ms: Option<u64>,
 }
@@ -154,8 +185,8 @@ pub struct Seen<'a>
 ///
 /// # Errors
 /// [`line`]'s refusals; [`ErrorKind::Order`] for an `interface.<id>`,
-/// `rank.<profile>` or `clients.<profile>` line whose name is not above
-/// the last of its prefix;
+/// `rank.<profile>`, `clients.<profile>` or `recovery.<id>` line whose
+/// name is not above the last of its prefix;
 /// [`ErrorKind::Repeated`] for a second `shutdown_grace_max`; each at the
 /// line.
 pub fn step<'a>(seen: &mut Seen<'a>, entry: Entry<'a>) -> Result<(), Error>
@@ -166,6 +197,7 @@ pub fn step<'a>(seen: &mut Seen<'a>, entry: Entry<'a>) -> Result<(), Error>
         Line::Interface { id, .. } => ascend(&mut seen.interface, id).map_err(refuse),
         Line::Rank { profile, .. } => ascend(&mut seen.rank, profile).map_err(refuse),
         Line::Clients { profile, .. } => ascend(&mut seen.clients, profile).map_err(refuse),
+        Line::Recovery { id, .. } => ascend(&mut seen.recovery, id).map_err(refuse),
         Line::ShutdownGraceMax(ms) =>
         {
             if seen.shutdown_grace_max_ms.is_some()
@@ -243,7 +275,10 @@ impl<'a> Policy<'a>
         self.lines().filter_map(|line| match line
         {
             Line::Interface { id, profiles } => Some((id, tokens(profiles))),
-            Line::Rank { .. } | Line::ShutdownGraceMax(_) | Line::Clients { .. } => None,
+            Line::Rank { .. }
+            | Line::ShutdownGraceMax(_)
+            | Line::Clients { .. }
+            | Line::Recovery { .. } => None,
         })
     }
 
@@ -276,7 +311,10 @@ impl<'a> Policy<'a>
                     profile: ranked,
                     rank,
                 } => (ranked == profile).then_some(rank),
-                Line::Interface { .. } | Line::ShutdownGraceMax(_) | Line::Clients { .. } => None,
+                Line::Interface { .. }
+                | Line::ShutdownGraceMax(_)
+                | Line::Clients { .. }
+                | Line::Recovery { .. } => None,
             })
             .unwrap_or(0)
     }
@@ -295,7 +333,45 @@ impl<'a> Policy<'a>
             {
                 profile == server && tokens(clients).any(|c| c == client)
             }
-            Line::Interface { .. } | Line::Rank { .. } | Line::ShutdownGraceMax(_) => false,
+            Line::Interface { .. }
+            | Line::Rank { .. }
+            | Line::ShutdownGraceMax(_)
+            | Line::Recovery { .. } => false,
+        })
+    }
+
+    /// The recovery console of the interface `id`: the profile its
+    /// `recovery.<id>` line names, or `None` when no line names one
+    /// (docs/session-supervision.md § Session end, Loss of owners' storage).
+    #[must_use]
+    pub fn recovery(&self, id: &str) -> Option<&'a str>
+    {
+        self.lines().find_map(|line| match line
+        {
+            Line::Recovery {
+                id: recovered,
+                profile,
+            } => (recovered == id).then_some(profile),
+            Line::Interface { .. }
+            | Line::Rank { .. }
+            | Line::ShutdownGraceMax(_)
+            | Line::Clients { .. } => None,
+        })
+    }
+
+    /// Whether a `recovery.<id>` line names the profile `profile`.
+    #[must_use]
+    pub fn recovers_any(&self, profile: &str) -> bool
+    {
+        self.lines().any(|line| match line
+        {
+            Line::Recovery {
+                profile: recovery, ..
+            } => recovery == profile,
+            Line::Interface { .. }
+            | Line::Rank { .. }
+            | Line::ShutdownGraceMax(_)
+            | Line::Clients { .. } => false,
         })
     }
 }
@@ -303,7 +379,7 @@ impl<'a> Policy<'a>
 /// The part of `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` the shutdown step
 /// keeps after its grace, in milliseconds: the time to end each session
 /// still running, its leader and its view service destroyed through procmgr,
-/// its view service's three endpoints and its other parents revoked and its
+/// its view service's four endpoints and its other parents revoked and its
 /// nodes released, the session-scratch node among them, and to reply, before
 /// pwrmgr's deadline on `END_SESSIONS` passes; about 100 sessions
 /// (docs/limits.md, sessiond's `SHUTDOWN_DESTROY_MARGIN_MS`). The grace is clamped to the ceiling
@@ -336,12 +412,16 @@ pub fn shutdown_grace_ms(profile: &Profile<'_>, policy: &Policy<'_>) -> u64
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Conflict
 {
-    /// A profile that starts at boot is bound to an interface: a boot
-    /// session has no interface to hand its leader's streams, and an
-    /// interface's open of it would start a second session outside its
-    /// restart limit (docs/session-supervision.md § Profiles, Validation at
+    /// A profile that starts at boot is bound to an interface, or is an
+    /// interface's recovery console: a boot session has no interface to
+    /// hand its leader's streams, and an interface's open of it would start
+    /// a second session outside its restart limit (docs/session-supervision.md § Profiles, Validation at
     /// load).
     BootProfileBound,
+    /// A recovery console uses owner storage (`persist = owner`): sessiond
+    /// opens it only while no mount is at `/data/owners`, when such a
+    /// session cannot start (docs/session-supervision.md § Profiles).
+    RecoveryUsesOwnerStorage,
 }
 
 /// Judge `profile` against `policy`: the rule of validation at load that
@@ -349,12 +429,19 @@ pub enum Conflict
 ///
 /// # Errors
 /// [`Conflict::BootProfileBound`] when `profile` starts at boot and an
-/// `interface.<id>` line of `policy` names it.
+/// `interface.<id>` or `recovery.<id>` line of `policy` names it;
+/// [`Conflict::RecoveryUsesOwnerStorage`] when a `recovery.<id>` line
+/// names it and it uses owner storage.
 pub fn check_profile(profile: &Profile<'_>, policy: &Policy<'_>) -> Result<(), Conflict>
 {
-    if profile.start == Start::Boot && policy.binds_any(profile.name)
+    let recovery = policy.recovers_any(profile.name);
+    if profile.start == Start::Boot && (policy.binds_any(profile.name) || recovery)
     {
         return Err(Conflict::BootProfileBound);
+    }
+    if recovery && profile.persist == Persist::Owner
+    {
+        return Err(Conflict::RecoveryUsesOwnerStorage);
     }
     Ok(())
 }
@@ -571,6 +658,69 @@ mod tests
         assert_eq!(check_profile(&open, &policy), Ok(()));
         assert_eq!(check_profile(&unbound, &policy), Ok(()));
     }
+
+    // Defect caught: an interface given another interface's recovery
+    // console, a recovery console read from a malformed line, or the lines of
+    // the prefix taken out of order.
+    #[test]
+    fn an_interface_recovers_with_the_profile_its_line_names()
+    {
+        let policy = decode(
+            b"interface.console = console\nrecovery.console = recovery\nrecovery.rshd = rescue\n",
+        )
+        .unwrap();
+        assert_eq!(policy.recovery("console"), Some("recovery"));
+        assert_eq!(policy.recovery("rshd"), Some("rescue"));
+        assert_eq!(policy.recovery("seat0"), None);
+        assert!(policy.recovers_any("rescue"));
+        assert!(!policy.recovers_any("console"));
+        assert!(!policy.binds("console", "recovery"));
+        assert_eq!(decode(b"").unwrap().recovery("console"), None);
+        assert_eq!(
+            refusal("recovery.console = a b\n"),
+            (1, ErrorKind::Value("recovery"))
+        );
+        assert_eq!(
+            refusal("recovery.console = \n"),
+            (1, ErrorKind::Value("recovery"))
+        );
+        assert_eq!(refusal("recovery.Console = a\n"), (1, ErrorKind::KeyName));
+        assert_eq!(
+            refusal("recovery.b = a\nrecovery.a = a\n"),
+            (2, ErrorKind::Order)
+        );
+        assert_eq!(
+            refusal("recovery.a = a\nrecovery.a = b\n"),
+            (2, ErrorKind::Order)
+        );
+    }
+
+    // Defect caught: a recovery console that would wait for the owner storage
+    // it stands in for, or one started at boot, which no interface's open
+    // would then reach.
+    #[test]
+    fn a_recovery_console_with_owner_storage_or_a_boot_start_is_refused()
+    {
+        let policy = decode(b"recovery.console = recovery\n").unwrap();
+        let of = |text: &'static [u8]| profile::decode(b"recovery", text).unwrap();
+        assert_eq!(
+            check_profile(&of(b"leader = program /a\npersist = none\n"), &policy),
+            Ok(())
+        );
+        assert_eq!(
+            check_profile(&of(b"leader = program /a\n"), &policy),
+            Err(Conflict::RecoveryUsesOwnerStorage)
+        );
+        assert_eq!(
+            check_profile(
+                &of(b"leader = program /a\npersist = none\nstart = boot\n"),
+                &policy
+            ),
+            Err(Conflict::BootProfileBound)
+        );
+        let other = profile::decode(b"console", b"leader = program /a\n").unwrap();
+        assert_eq!(check_profile(&other, &policy), Ok(()));
+    }
 }
 
 #[cfg(kani)]
@@ -624,6 +774,12 @@ mod proofs
         property::policy_line_holds("clients.a", "B");
         property::policy_line_holds("clients.A", "b");
         property::policy_line_holds("clients.", "b");
+        property::policy_line_holds("recovery.a", "b");
+        property::policy_line_holds("recovery.a", "b c");
+        property::policy_line_holds("recovery.a", "B");
+        property::policy_line_holds("recovery.a", "");
+        property::policy_line_holds("recovery.A", "b");
+        property::policy_line_holds("recovery.", "b");
         property::policy_line_holds("shutdown_grace_max", "1s");
         property::policy_line_holds("shutdown_grace_max", "10ms");
         property::policy_line_holds("shutdown_grace_max", "x");
@@ -634,8 +790,8 @@ mod proofs
 
     /// One line of image policy from any state, each line of
     /// [`policy_line_holds_on_every_key_form`]: the last interface and rank
-    /// names `a`, `b` or none, the last clients profile likewise, the clamp
-    /// set or not. The bound is that
+    /// names `a`, `b` or none, the last clients profile and the last
+    /// recovery id likewise, the clamp set or not. The bound is that
     /// harness's.
     #[kani::proof]
     #[kani::unwind(21)]
@@ -651,6 +807,7 @@ mod proofs
             interface: last(),
             rank: last(),
             clients: last(),
+            recovery: last(),
             shutdown_grace_max_ms: kani::any(),
         };
         let line = kani::any();
@@ -675,6 +832,10 @@ mod proofs
         step("clients.a", "c b");
         step("clients.b", "a");
         step("clients.A", "b");
+        step("recovery.a", "b");
+        step("recovery.a", "b c");
+        step("recovery.b", "a");
+        step("recovery.A", "b");
         step("shutdown_grace_max", "1s");
         step("shutdown_grace_max", "10ms");
         step("shutdown_grace_max", "x");

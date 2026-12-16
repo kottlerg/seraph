@@ -124,7 +124,8 @@ images and the layer rules above are unchanged.
   (the apps svctest's phases launch, the refusal fixtures and the composition fixtures, and from
   #2151 the `leader` fixture, `stdiotest` and the `crashme` job), and the programs layer's,
   `/system/tests/apps/programs/usertest.set`, the test apps usertest launches (#2144), the app
-  marked `library`, and from #2151 usertest and the testers. The test sets and their stores are
+  marked `library` and its broken copies, each with one file broken as a store could break it,
+  and from #2151 usertest and the testers. The test sets and their stores are
   test features, so only an image that holds test features (a services-layer image or a test image)
   holds them, each only in images of its layer and above, and the image set,
   `/system/config/apps.set`, names no test app. A refusal fixture, a seal or a set entry broken as
@@ -164,26 +165,26 @@ images and the layer rules above are unchanged.
   (#2157). Every file these sessions use is a test feature of the services layer.
 - **The programs layer.** usertest leads a session of the test profile, a profile only test images
   carry: sessiond starts the session at boot and creates usertest as its leader, in place of
-  svcmgr's `usertest.svc`. The test profile is a test feature, so the image check refuses a
-  default image that holds it, and xtask recognises the usertest image by sessiond's usertest-image
-  recipe and the test profile. As the leader, usertest runs each tester as a program by path, and
-  launches test apps through its job badge, `CREATE_FROM_APP` and `LAUNCH_VIEW` (#2144). Before
-  its testers, usertest checks the session view: `/apps` lists exactly the `APPS` of its plan file,
-  the apps of the test profile's sets, `/settings` lists `common` and one entry per app, and a file
-  is created, renamed, read and removed in `/files/usertest-view`, which crosses into the owner's
-  storage; `/temp` and `/scratch` keep their files apart, `/runtime` is no part of `/temp`, a socket
-  bound in `/runtime` takes a connection by its path and reaches nobody once removed, and a FIFO
-  made there carries bytes from its write end to its read end. No tester names `/data`, which the
-  session's view does not hold: the command-line testers make their fixture directories under
-  `/files/usertest`, in the test session's owner
-  storage; from #2151 the directory is the `/scratch` of the tester's job. The `shell` tester's
-  read-only fixture is `/system/tests/data/test.txt`, which it shares with svctest, reached
-  through the test profile's read-only view of `/system`; from #2151 the `shell` tester
-  writes its fixture into its job's `/scratch` instead. From #2151
-  usertest and every tester are apps: usertest leads the session as one, and each tester runs in the
-  launch view the view service composes for it, with what its manifest asks and the test profile's
-  image grants allow (#2155). usertest keeps the reporting marker, and each tester the contract
-  of § Per-program tester protocol.
+  svcmgr's `usertest.svc`. The test profile is a test feature, so the image check refuses a default
+  image that holds it, and xtask recognises the usertest image by sessiond's usertest-image recipe
+  and the test profile. As the leader, usertest runs each tester as a program by path, and launches
+  test apps through its job badge, `CREATE_FROM_APP` and `LAUNCH_VIEW` (#2144). Before its testers,
+  usertest checks the session view: `/apps` lists exactly the `APPS` of its plan file, the apps of
+  the test profile's sets, the library app's files read under `/apps` as sealed, and each broken
+  copy's broken file refused or absent (`APP_FILES`), `/settings` lists `common` and one entry per
+  app, and a file is created, renamed, read and removed in `/files/usertest-view`, which crosses
+  into the owner's storage; `/temp` and `/scratch` keep their files apart, `/runtime` is no part of
+  `/temp`, a socket bound in `/runtime` takes a connection by its path and reaches nobody once
+  removed, and a FIFO made there carries bytes from its write end to its read end. No tester names
+  `/data`, which the session's view does not hold: the command-line testers make their fixture
+  directories under `/files/usertest`, in the test session's owner storage; from #2151 the directory
+  is the `/scratch` of the tester's job. The `shell` tester's read-only fixture is
+  `/system/tests/data/test.txt`, which it shares with svctest, reached through the test profile's
+  read-only view of `/system`; from #2151 the `shell` tester writes its fixture into its job's
+  `/scratch` instead. From #2151 usertest and every tester are apps: usertest leads the session as
+  one, and each tester runs in the launch view the view service composes for it, with what its
+  manifest asks and the test profile's image grants allow (#2155). usertest keeps the reporting
+  marker, and each tester the contract of § Per-program tester protocol.
 
 #### Test-image exception
 
@@ -1854,12 +1855,13 @@ the same report fails the command, as does every other fault.
 ### Storage roles (`storage-roles` case)
 
 vfsd gives the root and `/esp` to the boot disk alone, and a role on another disk only to the
-partition the signed storage statement names ([storage.md](storage.md) § GPT Role-GUID
-Discovery); no boot set without a second disk shows either. `cargo xtask test storage-roles
-[--arch]` (both arches) boots the default boot set five times with a second disk, each to the
-terminal's `terminal: READY for injection` line and swapd's `swap partition:` line, and reads
-vfsd's lines: the boot disk it found must be at the location of the boot controller it was told
-of, and each of the root, `/esp`, `/data/owners` and swap must be on the disk the boot says:
+partition the signed storage statement names ([storage.md](storage.md) § GPT Role-GUID Discovery);
+no boot set without a second disk shows either. `cargo xtask test storage-roles [--arch]` (both
+arches) boots the default boot set five times with a second disk, each to the terminal's
+`terminal: READY for injection` line, the start of the terminal's session and swapd's
+`swap partition:` line, and reads vfsd's lines: the boot disk it found must be at the location of
+the boot controller it was told of, and each of the root, `/esp`, `/data/owners` and swap must be on
+the disk the boot says:
 
 1. Repack the images in the split-data layout, which stages the statement naming the data and
    swap partitions on `disk-data.img` at the second slot's PCI location, and boot with that image
@@ -1868,7 +1870,9 @@ of, and each of the root, `/esp`, `/data/owners` and swap must be on the disk th
 2. Boot the same images with `disk-data.img` at another slot: the root and `/esp` are on the
    boot disk, and `/data/owners` and swap are not taken, vfsd logging that each named partition is
    not on its disk and naming the disk it saw it on, and swapd logging that it has no swap
-   partition.
+   partition. With no mount at `/data/owners`, sessiond opens the recovery console in place of
+   the terminal's console profile and logs it, and no session of the console profile starts
+   ([session-supervision.md](session-supervision.md) § Session end).
 3. Repack the single image, and boot with a foreign disk on the second slot whose ESP, root, data
    and swap partitions carry priority `0xFFFF`, above the boot disk's, under GUIDs of their own:
    every role is on the boot disk.
@@ -1878,9 +1882,10 @@ of, and each of the root, `/esp`, `/data/owners` and swap must be on the disk th
    disk is the one at the boot controller, and every role is on it.
 
 A `no boot disk:` line, a role on another disk than the boot says or taken where the boot says none
-is, or a missing line fails the case; the images are repacked in the layout they had, whatever the
-outcome. See [xtask/README.md § The `storage-roles` case](../xtask/README.md#the-storage-roles-case)
-for the command.
+is, the recovery console in a boot that took the data partition, or a missing line fails the case;
+the images are repacked in the layout they had, whatever the outcome. See
+[xtask/README.md § The `storage-roles` case](../xtask/README.md#the-storage-roles-case) for the
+command.
 
 ### Block stall (`blk-stall` case)
 
@@ -3501,13 +3506,14 @@ descriptor proof at 386 s and ipc's
 `procmgr_labels::proofs::every_open_index_request_shorter_than_one_pin_is_refused` at 346 s, leave
 it more than the runner's spread of a third between runs. Split as `SHARDS` and `WEIGHTS` give, a
 `prove` job holds at most 445 s of harnesses by the times the weights were taken from (`build-test`
-run 49823436782): app-manifest's 1441 s in four shards of 345 to 392 s, boot-firmware's 1380 s in
-four of 311 to 365 s, devmgr-firmware's 2021 s in six of 311 to 386 s, elf's 911 s in three of 281
-to 325 s, fatfs-parse's 1241 s in three of 396 to 445 s, ipc's 6266 s in seventeen of 333 to 422 s,
-objsig's 2362 s in seven of 313 to 396 s, and sessiond-config's 1781 s in five of 294 to 444 s. Each
-job adds about 1.5 minutes of setup and build. The whole set runs as 65 jobs side by side. In the
-matrix's measured run `build-test` 45811677579, its 19 jobs then took 22.5 minutes from the first
-start to the last end, as runners came free beside the rest of the run, which ended a minute later.
+run 49823436782, and run 49828448140 for sessiond-config's two `policy` harnesses): app-manifest's
+1441 s in four shards of 345 to 392 s, boot-firmware's 1380 s in four of 311 to 365 s,
+devmgr-firmware's 2021 s in six of 311 to 386 s, elf's 911 s in three of 281 to 325 s, fatfs-parse's
+1241 s in three of 396 to 445 s, ipc's 6266 s in seventeen of 333 to 422 s, objsig's 2362 s in seven
+of 313 to 396 s, and sessiond-config's 1872 s in five of 331 to 436 s. Each job adds about 1.5
+minutes of setup and build. The whole set runs as 65 jobs side by side. In the matrix's measured run
+`build-test` 45811677579, its 19 jobs then took 22.5 minutes from the first start to the last end,
+as runners came free beside the rest of the run, which ended a minute later.
 
 Kani verifies sequential code only: concurrency stays with the booted harnesses and the coverage
 tiers above. It compiles inline assembly to a failing check, so a harness fails only if it reaches

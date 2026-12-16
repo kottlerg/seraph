@@ -186,7 +186,7 @@ pub fn seal_hash_of(body: &[u8]) -> Digest
 }
 
 /// Whether `bytes` is the file a seal's line names by its `length` and
-/// SHA-512 `digest` (`objsig::app::Line`). A data file over one block is
+/// SHA-512 `digest` (`objsig::app::Line`). A file over one block is
 /// checked the same way, whole: procmgr reads such a file whole, so its hash
 /// tree, which lets a reader check one block alone, adds nothing.
 #[must_use]

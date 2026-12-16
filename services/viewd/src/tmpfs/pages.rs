@@ -33,19 +33,21 @@ use super::rendezvous::{FifoObject, RING_CAPACITY, SocketObject};
 /// General capability slots below which viewd tops its `CSpace` up before
 /// it takes a page: a request's pages (a write of a page's worth takes a data
 /// page and up to three index pages, and a create a record page), a session's
-/// or an open's slots, and the namespace threads' forwards.
+/// or an open's slots, the namespace threads' forwards, and the apps
+/// thread's leaf page or read page and the caps it hands over.
 const CSPACE_LOW_WATER: u64 = 64;
 
 /// Headroom a top-up funds: four times the mark, so a top-up comes about
 /// once per 192 pages taken.
 const CSPACE_TOPUP_SLOTS: u64 = 4 * CSPACE_LOW_WATER;
 
-/// viewd's `CSpace` headroom, which the tmpfs thread holds.
+/// viewd's `CSpace` headroom, which the tmpfs thread and the apps thread
+/// hold, one topping it up at a time.
 static HEADROOM: CSpaceHeadroom = CSpaceHeadroom::new(CSPACE_LOW_WATER, CSPACE_TOPUP_SLOTS);
 
 /// Hold viewd's `CSpace` above [`CSPACE_LOW_WATER`]; `false` when it was
 /// short and its top-up was refused. A run of refused top-ups is logged once.
-pub(super) fn hold_headroom() -> bool
+pub(crate) fn hold_headroom() -> bool
 {
     let held = HEADROOM.hold(startup_info().self_cspace);
     if HEADROOM.failure_to_report()

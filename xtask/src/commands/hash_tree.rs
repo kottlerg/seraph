@@ -6,8 +6,8 @@
 //! `cargo xtask hash-tree <file>`: a file's length, SHA-512 and hash tree's
 //! root, the values of the line an app's seal carries for it
 //! (docs/signing.md § Seals and Sets). A seal's line carries the root only
-//! for a data file over one block; the root is printed for any file that is
-//! not empty.
+//! for a file over one block; the root is printed for any file that is not
+//! empty.
 
 use std::fs;
 
@@ -25,10 +25,8 @@ pub fn report(bytes: &[u8]) -> Result<String>
 {
     let root = objsig::app::tree::tree_root(bytes)
         .map_err(|e| err!("no hash tree ({e:?}): an empty file has none"))?;
-    let carried = objsig::app::Line::has_tree(
-        objsig::app::LineRole::Data,
-        u64::try_from(bytes.len()).context("a file longer than u64")?,
-    );
+    let carried =
+        objsig::app::Line::has_tree(u64::try_from(bytes.len()).context("a file longer than u64")?);
     Ok(format!(
         "length {}\nsha512 {}\nroot {}{}\n",
         bytes.len(),
@@ -66,7 +64,7 @@ mod tests
     use super::*;
 
     // Defect caught: the tool printing a root other than the one the packer
-    // writes in a data file's line, or a SHA-512 other than the line's.
+    // writes in a file's line, or a SHA-512 other than the line's.
     #[test]
     fn the_report_states_the_line_the_packer_writes()
     {

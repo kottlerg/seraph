@@ -309,22 +309,23 @@ the test sets, after it has signed the ELF images and before the bundle's index 
 
 The packer (`src/apps/mod.rs`) takes an app's identifier, version, groups, entries and files with
 their roles and contents, and writes its seal: one line per file, with its length, its SHA-512 and,
-for a data file over 4,096 bytes, its hash tree's root, the lines inline in the seal's root while
-they fit and in sub-listings otherwise. It refuses an app no reader would admit: a file in a role
-other than program or data, a path whose first component is a name the app's directory holds beside
-its files (`seal`, `seal.<n>`; `objsig::app::store`), two files of one path, no `manifest` file, an
-entry whose executable is no program-role file, an interpreted entry whose interpreter the set does
-not hold as an entry marked `interpreter`, a manifest that does not decode or disagrees with the
-seal (`src/apps/manifest.rs`, through `shared/app-manifest`), and every form the seal's encoder
-refuses. It signs the seal with the app role alone under the identifier, and writes the app's
-directory, named by the seal hash in hex, with the files, the signed seal and its sub-listings. A
-set (`encode_set`) holds a row per app, the identifier, the pin of the root its seal's chain ends
-in, the seal hash, and the command names of its unhidden `terminal` and `none` entries, refuses two
-rows of one identifier, and carries the `sequence` `APP_SET_SEQUENCE`, 1
-([docs/signing.md](../docs/signing.md) § Seals and Sets says who raises it). The pack signs each set
-with the configuration role under its install path, and writes its sub-listings beside it as
-`<set>.0` onwards. The pack rewrites each store whole, so it holds exactly the directories of its
-set's rows.
+for a file over 4,096 bytes, its hash tree's root, the lines inline in the seal's root while they
+fit and in sub-listings otherwise; for each root, the store holds the tree's nodes in a tree file,
+`seal.tree/<root in hex>` (`objsig::app::tree::stored`). It refuses an app no reader would admit: a
+file in a role other than program or data, a path whose first component is a name the app's
+directory holds beside its files (`seal`, `seal.<n>`, `seal.tree`; `objsig::app::store`), two files
+of one path, no `manifest` file, an entry whose executable is no program-role file, an interpreted
+entry whose interpreter the set does not hold as an entry marked `interpreter`, a manifest that does
+not decode or disagrees with the seal (`src/apps/manifest.rs`, through `shared/app-manifest`), and
+every form the seal's encoder refuses. It signs the seal with the app role alone under the
+identifier, and writes the app's directory, named by the seal hash in hex, with the files, the
+signed seal and its sub-listings. A set (`encode_set`) holds a row per app, the identifier, the pin
+of the root its seal's chain ends in, the seal hash, and the command names of its unhidden
+`terminal` and `none` entries, refuses two rows of one identifier, and carries the `sequence`
+`APP_SET_SEQUENCE`, 1 ([docs/signing.md](../docs/signing.md) § Seals and Sets says who raises it).
+The pack signs each set with the configuration role under its install path, and writes its
+sub-listings beside it as `<set>.0` onwards. The pack rewrites each store whole, so it holds exactly
+the directories of its set's rows.
 
 The image set, `/system/config/apps.set`, and the image store, `/system/apps/`, hold no app, since
 no program of the image is one yet. The test sets (`src/apps/test_sets.rs`) are written when the
@@ -338,7 +339,7 @@ holds them ([docs/testing.md](../docs/testing.md) § Harnesses in sessions, § S
 |---|---|---|---|
 | `/system/tests/apps/fixtures.set` | `/system/tests/apps/fixtures/` | services | The fixture apps svctest's procmgr phases launch: an app that reports its identity, an interpreter app and an app whose entry it interprets, an app with a hidden entry, an app with a second program-role file; then the refusal fixtures, below |
 | `/system/tests/apps/composition.set` | `/system/tests/apps/composition/` | services | An app exporting a command name the fixtures set's identity app exports, and a row naming that app's identifier and seal under another root pin |
-| `/system/tests/apps/programs/usertest.set` | `/system/tests/apps/programs/usertest/` | programs | The app marked `library`, with a data file of one block and one over it, and one app for each ask and declaration usertest's launches exercise |
+| `/system/tests/apps/programs/usertest.set` | `/system/tests/apps/programs/usertest/` | programs | The app marked `library`, with a data file of less than a block and one of several; its broken copies (`BROKEN_LIBRARIES`), each the library app under an identifier of its own with one file changed, one byte short, one byte long, a file its seal does not name beside its files, a node of the large file's tree file changed, or that tree file absent, which usertest reads under `/apps` and the image check finds broken as listed; and one app for each ask and declaration usertest's launches exercise |
 
 The svctest fixtures crate holds the catalogue the boot and the image check share
 (`svctest_fixtures::apps`): the sets' paths, the fixture apps' identifiers and entries, and
@@ -821,21 +822,24 @@ judged otherwise, with its judgement.
 
 It then reads the stores and sets on the root partition (`src/apps/check.rs`): the image set and the
 image store in every image that holds the services layer (the ktest image holds none of it), and
-each test set the image's kind holds, when the image installs both `program-modes` and `leader`
-or holds the set; a
-test set in an image whose kind does not hold it fails the check. Each set must parse, its
-sub-listings open under its references, and each row's directory, named by its seal hash, agree with
-its seal: the seal parses, its body's SHA-512 is the row's seal hash and its identifier the row's,
-every sub-listing opens, every file a line names is present with the line's length, SHA-512 and hash
-tree root, and the directory holds no file its seal does not name. A store may hold no directory no
-row names. In the fixtures set, a refusal fixture of `svctest_fixtures::apps::APP_FIXTURES` must
-show exactly the faults its defect gives (the changed, missing, length, sub-listing, line-role,
-seal-hash and identifier fixtures one each, the others, which a later reader refuses on the set or
-the chain, none), and every fixture must have its row: the prefix fixtures and their control only
-when the signing identity holds the fixture keys, as a generated one always does (§ Apps and sets).
-The test statement's machine set, `/data/machine/config/apps.set`, is checked against the machine
-store as a set without refusal fixtures, where the pack wrote it.
-It fails naming every set, row and file judged otherwise.
+each test set the image's kind holds, when the image installs both `program-modes` and `leader` or
+holds the set; a test set in an image whose kind does not hold it fails the check. Each set must
+parse, its sub-listings open under its references, and each row's directory, named by its seal hash,
+agree with its seal: the seal parses, its body's SHA-512 is the row's seal hash and its identifier
+the row's, every sub-listing opens, every file a line names is present with the line's length,
+SHA-512 and hash tree root, beside each such file that carries a root its tree file, holding the
+nodes the packer writes for it, and the directory holds no file its seal does not name, a tree file
+no line's root names among them. A store may hold no directory no row names. In the fixtures set, a
+refusal fixture of `svctest_fixtures::apps::APP_FIXTURES` must show exactly the faults its defect
+gives (the changed, missing, length, sub-listing, line-role, seal-hash and identifier fixtures one
+each, the others, which a later reader refuses on the set or the chain, none), and every fixture
+must have its row: the prefix fixtures and their control only when the signing identity holds the
+fixture keys, as a generated one always does (§ Apps and sets). In the programs set, a broken copy
+of the library app (`test_sets::BROKEN_LIBRARIES`) must show exactly the one fault it is made with:
+the changed copy a changed file, the short and the long copies a length, the unnamed copy a file its
+seal does not name, and the node and no-tree copies a tree file. The test statement's machine set,
+`/data/machine/config/apps.set`, is checked against the machine store as a set without refusal
+fixtures, where the pack wrote it. It fails naming every set, row and file judged otherwise.
 
 It then makes the check every pack makes of the ESP it composes (`src/esp.rs`), of the image this
 time ([docs/boot-media.md](../docs/boot-media.md) § The ESP): the bootloader at both of its paths
@@ -1881,17 +1885,20 @@ host runs ([docs/testing.md](../docs/testing.md#coverage-tiers) § Coverage tier
 Check that vfsd gives each storage role to the boot disk or to the partition the storage statement
 names on the disk it binds it to, and none to another disk, on either arch. Boots the default boot
 set headless five times, each with a second disk (`virtio-blk-pci`, drive `hd1`), to the terminal's
-`terminal: READY for injection` line and swapd's `swap partition:` line, or its `no swap partition`
-line in the boot that takes none, and reads vfsd's `boot controller:`, `boot
-disk found,` and role lines (`root:`, `/esp:`, `/data/owners:`, `swap:`, each naming its disk's
-location):
+`terminal: READY for injection` line, sessiond's `of profile console started` line, or its `of
+profile recovery started` line in the boot that takes no data partition, and swapd's `swap
+partition:` line, or its `no swap partition` line in that boot, and reads vfsd's `boot
+controller:`, `boot disk found,` and role lines (`root:`, `/esp:`, `/data/owners:`, `swap:`, each
+naming its disk's location):
 
 1. the images repacked in the split-data layout, `disk-data.img` on the second slot: the root and
    `/esp` on the boot disk, `/data/owners` and swap named by the staged statement on the second
    disk;
 2. the same images, `disk-data.img` at slot `0x11`, a location the statement does not name: the
    root and `/esp` on the boot disk, `/data/owners` and swap not taken, each with vfsd's `no
-   partition named by the storage statement, bound=` line naming the disk it was seen on;
+   partition named by the storage statement, bound=` line naming the disk it was seen on, and the
+   terminal's session the recovery console, sessiond's `opened as the recovery console in place
+   of console` line logged and no session of the console profile started;
 3. the single image, and a foreign disk (`target/xtask/storage-roles/foreign.img`, authored by
    `disk::create_foreign_image`) on the second slot whose four partitions carry priority `0xFFFF`
    under unique GUIDs of their own: every role on the boot disk;
@@ -1900,7 +1907,7 @@ location):
    disk at the boot controller's location, and every role on it.
 
 A `no boot disk:` line, a role on another disk than the boot says or taken where it says none is,
-or a missing line fails the boot.
+a recovery console in a boot that took the data partition, or a missing line fails the boot.
 The scratch images are removed, and the images repacked in the layout they had, whatever the
 outcome. Each boot to its markers is bounded by four minutes. It requires a populated sysroot:
 
@@ -2048,10 +2055,10 @@ cargo xtask trust-request --clear
 Prints the values the line of an app's seal carries for a file, as the packer computes them
 ([docs/signing.md](../docs/signing.md) § Seals and Sets): its length, its SHA-512 and its hash
 tree's root, each on a line of its own after its name, the length in decimal and the two digests in
-hex. A seal's line carries the root only for a data file over one block, 4,096 bytes; for a shorter
+hex. A seal's line carries the root only for a file over one block, 4,096 bytes; for a shorter
 file the command prints the root with a note that a line carries none. It refuses an empty file,
-which has no tree. The tree is not written to a file: a reader computes it from the file and the
-root the line holds.
+which has no tree. The command writes no tree file; the packer writes each root's into the app's
+store directory (§ Apps and sets).
 
 ```
 cargo xtask hash-tree <file>

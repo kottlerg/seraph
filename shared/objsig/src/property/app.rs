@@ -279,8 +279,8 @@ type LineShape<'a> = (&'a [u8], u8, u64, &'a [u8], Option<&'a [u8]>, usize);
 
 /// The line at the start of `bytes`, read at its offsets: the path (a string
 /// in the path form), the role (6 or 7), the length (u64), the digest (64
-/// bytes), and the tree root (64 bytes) for a role of 7 and a length past
-/// 4,096.
+/// bytes), and the tree root (64 bytes) for a length past 4,096, whatever
+/// the role.
 fn line_reading(bytes: &[u8]) -> Result<LineShape<'_>, AppError>
 {
     let path = string_reading(bytes).ok_or(AppError::Truncated)?;
@@ -299,7 +299,7 @@ fn line_reading(bytes: &[u8]) -> Result<LineShape<'_>, AppError>
     let tree_at = digest_at.saturating_add(64);
     let digest = bytes.get(digest_at..tree_at).ok_or(AppError::Truncated)?;
     let length = u64_at(bytes, length_at);
-    if role == 7 && length > 4096
+    if length > 4096
     {
         let end = tree_at.saturating_add(64);
         let tree = bytes.get(tree_at..end).ok_or(AppError::Truncated)?;
@@ -816,7 +816,7 @@ type SealShape<'a> = (
 );
 
 /// The seal root `body` holds, walked: at most 32 KiB; the tag
-/// `seraph/seal/v1`; the flags (bit 0); the identifier; the version; the
+/// `seraph/seal/v2`; the flags (bit 0); the identifier; the version; the
 /// groups, each in the identifier form, ascending; the entries, ascending by
 /// name; the contents of lines; nothing after.
 fn seal_walk(body: &[u8]) -> Result<SealShape<'_>, AppError>
@@ -829,7 +829,7 @@ fn seal_walk(body: &[u8]) -> Result<SealShape<'_>, AppError>
     {
         return Err(AppError::Truncated);
     }
-    if bytes_at::<16>(body, 0) != *b"seraph/seal/v1\0\0"
+    if bytes_at::<16>(body, 0) != *b"seraph/seal/v2\0\0"
     {
         return Err(AppError::Tag);
     }

@@ -113,7 +113,6 @@ builds each part. The PR that builds a part removes its row and its marks.
 
 | Part | Issue |
 |---|---|
-| The view service's block checks of an app's tree (§ Principles, § Which Stage Verifies What) | #2143 |
 | Anchor sets per process tree, `TRUST_EXTEND`, the verified-index handle, the trust file and the machine set (§ Scopes, § Which Stage Verifies What) | #2147 |
 | The profile rule `trust =`, and scope and label in the identity reply (§ Showing scope) | #2148 |
 | `admit local`, and the statement's `sequence` against machine state (§ Scopes) | #2156 |
@@ -129,9 +128,8 @@ lists in configuration choose the bundle's entries.
 
 ## Principles
 
-Implemented, apart from the view service's hash checks in the first principle, the right in the
-third and the whole of the fourth, which are design intent, not yet implemented (§ Seals and Sets,
-§ Code with no signer, § Scopes).
+Implemented, apart from the right in the third principle and the whole of the fourth, which are
+design intent, not yet implemented (§ Code with no signer, § Scopes).
 
 - **Verify at the loader.** An object is verified by the stage that turns its bytes into running
   code or into input that code trusts: the bootloader for what it loads, procmgr for every image it
@@ -141,9 +139,9 @@ third and the whole of the fourth, which are design intent, not yet implemented 
   that reads a data file as trusted input, or a driver image's declaration, has procmgr verify it
   and parses only the body procmgr returns. Every other check a consumer makes is a hash check
   against a hash under a signature procmgr verified: svcmgr's and devmgr's of a file against its
-  directory index's line (§ Configuration), and, design intent (#2143), the view service's of each
-  block of an app's tree under `/apps/<identifier>` against the line of the seal procmgr verified
-  (§ Seals and Sets).
+  directory index's line (§ Configuration), and the view service's of each block of an app's tree
+  under `/apps/<identifier>` against the line of the seal procmgr verified (§ Seals and Sets;
+  [services/viewd/docs/apps.md](../services/viewd/docs/apps.md)).
 - **The kernel verifies nothing.** The kernel provides mechanism only; it parses no signature and
   holds no key.
 - **The right to run an unverified image is a capability**, held on procmgr's record of the
@@ -208,8 +206,8 @@ holds to code it runs (§ Code with no signer).
 | The index of a drivers directory (§ Configuration, Directory index) | procmgr, at devmgr's request (`procmgr_labels::READ_VERIFIED`) | The same store | configuration, `<directory>/index` |
 | A driver image the drivers directory's index names, whose declaration devmgr reads before it binds the driver ([driver-binding.md](driver-binding.md) § Driver Declarations) | procmgr, at devmgr's request (`procmgr_labels::READ_VERIFIED`), and again when devmgr creates the driver from that copy; devmgr compares the body's SHA-512, which the reply carries, with the index's | The same store | driver, its install path |
 | The bundle's boot policy and its index | Bootloader | The store the boot runs on | configuration or boot-configuration, its entry name |
-| An app's seal, at a reader's request (`procmgr_labels::READ_APP_FILE`) and at `CREATE_FROM_APP`, and, design intent, at the view service's (#2143) | procmgr | The store the bootloader hands forward, together with the creator's process-tree anchor set, design intent (§ Scopes, #2147); the chain ends in the root pin the creator or the reader passes | app, the app's identifier |
-| A file of an app's tree | No signature: procmgr at a reader's request (`procmgr_labels::READ_APP_FILE`) and at create for an entry's executable (`CREATE_FROM_APP`), and, design intent, the view service for each block it serves (#2143), check it against the seal procmgr verified | Its seal line's length and SHA-512, or the root of its hash tree (§ Seals and Sets) | Not applicable |
+| An app's seal, at a reader's request (`procmgr_labels::READ_APP_FILE`), at `CREATE_FROM_APP`, and at the view service's, before it serves the app's tree | procmgr | The store the bootloader hands forward, together with the creator's process-tree anchor set, design intent (§ Scopes, #2147); the chain ends in the root pin the creator or the reader passes | app, the app's identifier |
+| A file of an app's tree | No signature: procmgr at a reader's request (`procmgr_labels::READ_APP_FILE`) and at create for an entry's executable (`CREATE_FROM_APP`), and the view service for each block it serves, check it against the seal procmgr verified | Its seal line's length and SHA-512, or the root of its hash tree (§ Seals and Sets) | Not applicable |
 | The provisioning statement's index and each file it names, the trust files and the machine set among them; design intent (#2147) | procmgr, through the verified-index handle (§ Scopes) | The store the bootloader hands forward; the root is one of the pins image policy admits | machine-configuration, its install path |
 | Code `CREATE_UNSEALED` creates; design intent (#2158) | Nothing: procmgr loads it unverified as an agent of its creator (§ Code with no signer) | Not applicable | Not applicable |
 
@@ -413,9 +411,9 @@ bytes, ASCII then NUL bytes. A structure is refused with bytes after its end.
 
 | Structure | Layout |
 |---|---|
-| Seal root | tag `seraph/seal/v1`; flags `u8` (bit 0 `library`, the others 0); identifier; version; group count `u8`, groups; entry count `u8`, entries ascending by name; contents of lines |
+| Seal root | tag `seraph/seal/v2`; flags `u8` (bit 0 `library`, the others 0); identifier; version; group count `u8`, groups; entry count `u8`, entries ascending by name; contents of lines |
 | Entry | name; executable's path; `presents` `u8` (1 `terminal`, 2 `display`, 3 `none`); `callers` `u8` (1 `leader`, 2 `any`); flags `u8` (bit 0 `hidden`, bit 1 `runs-unsealed`, bit 2 `interpreter`, bit 3 interpreted, the others 0); for an interpreted entry its interpreter: root pin (64), identifier, entry name |
-| Line | path; role `u8` (6 program, 7 data, the role numbers of § Signed Attributes; any other refused); length `u64`; SHA-512 of the file (64); for a data file over 4,096 bytes, and no other, its tree root (64) |
+| Line | path; role `u8` (6 program, 7 data, the role numbers of § Signed Attributes; any other refused); length `u64`; SHA-512 of the file (64); for a file over 4,096 bytes, of either role, and no other, its tree root (64) |
 | Set root | tag `seraph/set/v1`; `sequence` `u64`; contents of rows |
 | Row | identifier; root pin (64); seal hash (64); flags `u8` (bit 0 `display`, the others 0); command count `u8`, command names ascending |
 | Contents | kind `u8`: 0, the items inline, a count `u16` then the items ascending by key; 1, sub-listings, a count `u8` of 1 to 255 then their references ascending by first key |
@@ -429,10 +427,14 @@ the whole listing and no key is listed twice. A lookup (a seal's by path or by e
 by identifier) walks the root's items, or its references to the one sub-listing whose range holds
 the key and then that sub-listing's items, and matches the key byte for byte.
 
-**Hash tree.** A data file over one block, 4,096 bytes, carries the root of a hash tree over its
-blocks, so a reader checks one block without the rest. The file is split into blocks of 4,096
-bytes, the last of 1 to 4,096 bytes and not padded. The salt is the file's SHA-512, the line's own
-digest, and enters every hash, so a subtree of one file never stands in another's tree:
+**Hash tree.** A file over one block, 4,096 bytes, carries the root of a hash tree over its blocks,
+so a reader checks one block without the rest. The rule follows the length alone, not the role: the
+view service serves every file of an app a block at a time, programs among them, and a file it could
+check only whole would cost each read the whole file's hashing. procmgr, which reads a program whole
+to create from it, checks the program's SHA-512 and length and takes no root. The file is split into
+blocks of 4,096 bytes, the last of 1 to 4,096 bytes and not padded. The salt is the file's SHA-512,
+the line's own digest, and enters every hash, so a subtree of one file never stands in another's
+tree:
 
 - a leaf is SHA-512(`seraph/tree/blk` tag (16) || salt (64) || the block's bytes);
 - a node is SHA-512(`seraph/tree/node` tag (16) || salt (64) || the hashes of 1 to 64 children, in
@@ -443,6 +445,17 @@ digest, and enters every hash, so a subtree of one file never stands in another'
 
 The descriptor holds the length, so a truncated or extended file never verifies against the root.
 A file of up to 2^64 − 1 bytes has at most nine levels of nodes.
+
+**Tree file.** A store keeps the nodes below the top of each tree a line carries in a tree file,
+named by the tree root in 128 lower-case hex digits in the directory `seal.tree` of the app's
+directory ([application-model.md](application-model.md) § Stores and sets;
+`objsig::app::tree::stored`). For L levels of nodes, it holds level L − 1's one node, then the
+nodes of each level below, down to the nodes over the leaves: a node over the hashes 64j to 64j + 63
+of its level, in order, each node filling a 4,096-byte block of the file from its start with zero
+bytes after it. A file of one block has no tree file. The seal does not list a tree file, and no
+reader trusts one: a reader hashes the first node to the top and checks the root over it, then
+checks each node it reads against the hash its parent holds, and each block against its leaf, so a
+damaged or missing tree file refuses the blocks whose paths need it and no more.
 
 **The seal** is an app's signed listing: a signed object whose record holds the app role alone,
 under the app's identifier as its name. Its body is the seal root. An entry's executable is a

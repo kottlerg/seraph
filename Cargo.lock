@@ -436,6 +436,7 @@ dependencies = [
  "storage-statement",
  "svcmgr-defs",
  "vfsd-gpt",
+ "viewd-apps",
  "virtio-core",
 ]
 
@@ -1532,8 +1533,20 @@ dependencies = [
  "shmem",
  "syscall",
  "syscall-abi",
+ "viewd-apps",
  "viewd-compose",
  "viewd-tmpfs",
+]
+
+[[package]]
+name = "viewd-apps"
+version = "0.1.6"
+dependencies = [
+ "crypto",
+ "ipc",
+ "namespace-protocol",
+ "objsig",
+ "syscall-abi",
 ]
 
 [[package]]

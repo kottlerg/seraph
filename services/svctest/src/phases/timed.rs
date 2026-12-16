@@ -32,7 +32,7 @@
 //! its create while the fixture holds every page a driver outside the system
 //! reserve could take, so procmgr refuses it. Nothing bounds how long the
 //! reads before the create take, so the window lasts until the restart has
-//! settled (`oom::WindowEnd::Done`): the phase waits in it for the `rtc`
+//! settled (`oom::critical_window`): the phase waits in it for the `rtc`
 //! class to answer `WITHDRAWN` at the dead driver's ordinal, the withdrawal
 //! having posted the restart, then queries the next ordinal, which waits for
 //! the restart's settle and answers `NO_DEVICE` once the create was refused
@@ -240,7 +240,7 @@ pub fn rtc_create_retry_phase(caps: &Caps)
     super::logd_sinks::await_gone(authority, rtc, RTC_DRIVER_NAME, "RTC");
     let mut resumed = Ok(());
     let mut settled = (Settle::TimedOut, 0);
-    super::oom::critical_window(caps, phase, super::oom::WindowEnd::Done, || {
+    super::oom::critical_window(caps, phase, || {
         // The driver's death post waits on devmgr's queue: the restart it
         // admits makes its create now, with the pool at the growth floor.
         resumed = syscall::thread_start(control);

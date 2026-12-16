@@ -1,0 +1,163 @@
+# viewd App Trees
+
+The view service's `/apps/<identifier>`: each app of the view a read-only tree of the files its seal
+lists, served from the app's directory in its store on the apps endpoint, as a filesystem driver
+serves its namespace endpoint. Every byte a client reads has been checked against the seal's line
+for its file first ([docs/signing.md](../../../docs/signing.md) § Principles). The trees,
+their block checks and the decision of which requests they serve are the host-tested `viewd-apps`
+crate (`services/viewd/apps/`); the endpoint, the store reads, the sessions and the pages are
+`src/apps/`.
+
+---
+
+## Trees
+
+An app's tree is its seal's lines: a directory for each directory a line's path names, a file for
+each line, of the line's length. Nothing else in the app's store directory is in it: the seal, its
+sub-listings, the tree files and any file no line names are absent from the tree, whatever the
+store holds.
+
+At a tree's first reach, by any request on a node of it, the view service has procmgr verify the
+seal: a `READ_APP_FILE` of the app's directory under the row's pin and seal hash for the path
+`seal`, a name no seal a store holds lists (`objsig::app::store::is_reserved`). procmgr looks a path
+up in the seal only once the directory's seal verifies in the app role under the pin and its body's
+SHA-512 is the seal hash
+([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § `READ_APP_FILE`,
+steps 5 and 6), so its `NOT_IN_SEAL` answers that the seal verified, with no file read; any refusal
+before the lookup leaves the app with no tree. The verification is kept for the view's life. The
+view service then reads `seal` and its sub-listings from the store itself, checks the body's SHA-512
+against the seal hash, the identifier the seal states against the row's, and each sub-listing
+against its reference (`objsig::app::Listing::open`), so the lines it builds the tree from are those
+procmgr verified, and builds the tree (`viewd_apps::Index`).
+
+A tree refuses a seal that lists more than `LINES_MAX` (1024) lines, or whose directories and
+files make more than `NODES_MAX` (4096) nodes, a seal whose paths put a file where a directory is,
+and a name the namespace protocol does not carry. A refused tree is logged, and every request on
+its app answers as for an app with no tree: `IO_ERROR` for an `FS_*` label, `NsError::IoError`
+for an `NS_*` one. The last `TREES_HELD` (4) trees reached are held; another is built again from
+the store when reached, to the same node numbers, since a tree is a function of its lines.
+
+A node's id names its app, by its index in the view, and its node in the app's tree
+(`viewd_apps::AppNode`, 24 bits of node), so a node cap of one app reaches no other's tree. The
+view's `/apps/<identifier>` entry is a forwarded entry whose cap is the root of the app's tree,
+minted on the apps endpoint with `LOOKUP`, `READDIR`, `STAT`, `READ` and `EXEC`
+([view.md](view.md) § Forwarded walks), without a call: the seal is read at the tree's first
+request, not at the walk.
+
+---
+
+## Block checks
+
+A seal's line commits a file of more than one block (`objsig::app::tree::BLOCK_LEN`, 4096 bytes)
+to its hash tree's root, and a file of one block or none to its SHA-512, and every file to its
+length ([docs/signing.md](../../../docs/signing.md) § Seals and Sets). The nodes of the tree below
+its top lie in the file's tree file, `seal.tree/<root>` in the app's store directory, a name no
+seal lists (`objsig::app::store`, `objsig::app::tree::stored`), so a block is checked by its
+path alone. A tree file is trusted for nothing: the store's server, or a writer of the store, can
+change it as it can change the file. Every node is read into a buffer of the view service's,
+hashed there, and compared with the hash its parent holds, or for the top node with the line's
+root over it, before it is used, and a node that does not check refuses whatever needs it
+(`viewd_apps::FileCheck`).
+
+- **`FS_OPEN`.** The view service opens the store's file and refuses one whose size is not the
+  line's length. For a file with a tree it opens the tree file, refuses one that is missing or not
+  as long as the line's tree gives (a page for each node), and checks its top node against the
+  line's root; it reads no block of the file. A refusal answers `IO_ERROR`, logged, and the open
+  is not made. The open's cost does not grow with the file's length.
+- **`FS_READ` and `FS_READ_MEMORY` on an open cap.** Each block a read covers is read from the
+  store into a buffer of the view service's; the nodes of its path the open has not kept are read,
+  checked and kept, from the top down; and the block is handed over only once its leaf is the one
+  its level-0 node holds (`FileCheck::block`, whose `Checked` block is the only form a read hands
+  over). A file of one block is handed over once its bytes hash to the line's SHA-512.
+  `FS_READ` copies the checked bytes into its reply; `FS_READ_MEMORY` copies the checked block
+  into a page only the view service has mapped, unmaps it, and only then hands the client a
+  map-only cap on it. A block or a node that does not check answers `IO_ERROR`, logged, and
+  nothing of the block is handed over. A file or a tree file the store changes after the open is
+  refused at the next read that meets a changed block or reads a changed node.
+- **`FS_READ` on a node cap.** A node cap names no open, so such a read checks the paths of the
+  blocks its range covers as an open's read does, with the nodes on the heap, and keeps nothing.
+
+A client never maps a page the store's server can write, and never reads a byte that has not been
+checked against the seal after the view service read it.
+
+---
+
+## Charging
+
+An open keeps the nodes of the last block's path, one node a level of its file's tree, each in a
+page of its own: at most `objsig::app::tree::MAX_NODE_LEVELS` (9) pages for a file of any length,
+three for a file of 1 GiB, none for a file of one block. The open takes them at `FS_OPEN`, so a
+read takes no page but the one `FS_READ_MEMORY` hands over. Both are one-page grants from memmgr
+charged through the charge-only handle the open's session carries (`REQUEST_CHARGE_NODE`,
+`fs_session::charged::request_page`; `fs_session::sessions::Sessions::charge_handle`), so the
+client that opens a file pays for its nodes and its pages, as it pays for its session's records. A
+page past the client's node's max answers `LIMIT`, and one memmgr refuses for want of memory
+`OUT_OF_MEMORY`. The index of the sessions is charged to the session-scratch node, as the tmpfs
+sessions' index is ([tmpfs.md](tmpfs.md) § Charging). Only the view service maps the node pages,
+and a read's page while it fills it, in a window of its address space, `NODE_WINDOW_PAGES` (2^12
+pages), which holds every open's pages at once.
+
+The bounds of the opens are the view service's ([docs/limits.md](../../../docs/limits.md) § Other
+services): `OPENS_MAX` (256) opens of every session at once, and `HOLDS_PER_OPEN` (16) pages one
+open hands over at once; past each the request is refused `TOO_MANY_OPEN`.
+
+An open's node pages go back when the open ends: at `FS_CLOSE`, at its session's end, or when the
+view service finds that a session sweep ended it. A handed-over page goes back at
+`FS_RELEASE_MEMORY`, the open's close or the session's end
+(`fs_session::Driver::release_backing`). Each grant the view service holds takes a slot of its
+`CSpace`, so the apps thread holds the `CSpace` headroom the tmpfs thread holds before it takes a
+page ([tmpfs.md](tmpfs.md) § Charging).
+
+---
+
+## Requests
+
+The apps endpoint, `viewd.apps`, is the fourth of the view service's endpoints
+([ipc-interface.md](ipc-interface.md) § Endpoints). Every node, open and session cap of the trees
+is minted on it; sessiond keeps its original, so the session's end revokes them all.
+
+Every request passes the request gate on `namespace_protocol::driver::TABLE` before a handler sees
+it, and a refusal answers `REQUEST_REFUSED` with its code. Then `viewd_apps::action` decides,
+from the label and the kind of cap alone, which handler serves it:
+
+- **Node caps.** `NS_LOOKUP`, `NS_STAT`, `NS_READDIR` through
+  `namespace_protocol::dispatch_request`; `FS_SESSION`, `FS_OPEN` and `FS_READ`. A file's cap
+  carries at most `STAT`, `READ` and `EXEC`, a directory's `LOOKUP`, `READDIR`, `STAT`, `READ`
+  and `EXEC`.
+- **Open caps.** `FS_READ`, `FS_READ_MEMORY`, `FS_RELEASE_MEMORY` and `FS_CLOSE`.
+- **Changes.** `FS_CREATE`, `FS_MKDIR`, `FS_REMOVE`, `FS_RENAME`, `FS_WRITE`, `FS_WRITE_MEMORY` and
+  `FS_TRUNCATE`; `FS_MOUNT` and `FS_UNMOUNT`, since the apps endpoint is no vfsd mount; and the
+  socket and FIFO operations, `FS_BIND`, `FS_CONNECT`, `FS_MKFIFO`, `FS_OPEN_FIFO_READ` and
+  `FS_OPEN_FIFO_WRITE`, which no app tree has a node for. None changes anything. The gate refuses,
+  `REQUEST_REFUSED`, each that a cap's kind or rights do not admit: an app cap carries neither
+  `WRITE` nor `MUTATE_DIR`, and the gate admits a mount label only on the un-badged SEND, of which
+  no copy exists. `viewd_apps::action` refuses each the gate admits, `FS_OPEN_FIFO_READ` on a node
+  cap that carries `READ` among them, `PERMISSION_DENIED`, whatever rights the cap carries: an
+  `FS_WRITE_MEMORY` source page goes back in the reply, every other cap the request carries is
+  deleted.
+- **The un-badged SEND.** The gate admits only `FS_MOUNT` and `FS_UNMOUNT` on it, and refuses every
+  other request on it `REQUEST_REFUSED`.
+
+An `FS_READ_MEMORY` at or past the file's end answers with no byte and no cap. A reply that hands
+over an open, a session or a page and is not delivered is undone: the open closed, the session
+ended, the page released.
+
+---
+
+## Threads and locks
+
+One thread receives on the apps endpoint, so the trees see one request at a time, and an app's store
+read never holds a walk of the view or a request on the tmpfs endpoint. No request reads more of the
+store than two blocks and the nodes of their paths, one a level, so a request holds the thread for a
+bounded number of store reads whatever the file's length ([docs/limits.md](../../../docs/limits.md)
+§ Other services gives the measured cost). The namespace threads only mint the roots of the trees,
+which reads no lock. The sessions, the trees and opens, and the handed-over pages each sit under a
+lock, taken sessions first: a released handed-over page goes back with the sessions locked
+(`fs_session::Driver::release_backing`), and the ended opens are dropped with the sessions locked,
+so no handler takes the sessions' lock while it holds another.
+
+---
+
+## Summarized By
+
+[services/viewd/README.md](../README.md)

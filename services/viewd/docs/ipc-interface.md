@@ -1,16 +1,16 @@
 # viewd IPC Interface
 
-IPC interface specification for the view service: its three endpoints, sessiond's `INIT`, a
+IPC interface specification for the view service: its four endpoints, sessiond's `INIT`, a
 launcher's `RESOLVE_COMMAND` and `RESOLVE_APP`, the namespace labels its node caps serve, and the
-fs-driver labels of its tmpfs endpoint. The label values, the request decoders and the gate table
-are `shared/ipc/src/viewd_labels.rs`; the reply codes are
+fs-driver labels of its tmpfs and apps endpoints. The label values, the request decoders and the
+gate table are `shared/ipc/src/viewd_labels.rs`; the reply codes are
 `shared/ipc/src/viewd_errors.rs`.
 
 ---
 
 ## Endpoints
 
-sessiond creates the three endpoints for each session's view service, keeps their originals for
+sessiond creates the four endpoints for each session's view service, keeps their originals for
 the session's life, and serves the view service a cap on each in its named rounds:
 
 - **The request endpoint**, `viewd.request`, a RECV, whose one receiver is the view service's main
@@ -23,6 +23,9 @@ the session's life, and serves the view service a cap on each in its named round
 - **The tmpfs endpoint**, `viewd.tmpfs`, from which the view service mints the node, open and
   session caps of its in-memory trees and on which its tmpfs thread receives
   ([docs/tmpfs.md](tmpfs.md)).
+- **The apps endpoint**, `viewd.apps`, from which the view service mints the node, open and
+  session caps of the view's app trees, `/apps/<identifier>`, and on which its apps thread
+  receives ([apps.md](apps.md)).
 
 The request and namespace endpoints check each request against one table, `viewd_labels::TABLE`,
 before a handler sees it; a refusal is `ipc::gate::REQUEST_REFUSED` with the refusal's code in
@@ -49,6 +52,9 @@ request table). It serves the `NS_*` and `FS_*` labels of
 [services/fs/docs/fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md) on node and open
 caps, apart from `FS_MOUNT` and `FS_UNMOUNT`: no copy of the endpoint is unbadged, so a request
 the table admits on the un-badged kind is refused `UNKNOWN_OPCODE`.
+
+The apps endpoint checks each request against the same table, `namespace_protocol::driver::TABLE`,
+and answers a refusal `REQUEST_REFUSED` the same way; its requests are in [apps.md](apps.md).
 
 ---
 

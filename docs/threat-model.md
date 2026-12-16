@@ -199,6 +199,18 @@ service executes as built, since procmgr verified it.
   of their sockets' and FIFOs' objects, is charged to a node of the session, so a client fills
   only its own session's quota ([services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md);
   `services/viewd`).
+- The view service checks every request on its apps endpoint, which serves the view's app trees,
+  against the same table through the same gate before any handler runs, and a node id that names no
+  app of the view or no node of its tree is refused `INVALID_BADGE`. It serves only reads, from a
+  tree it builds only from a seal procmgr verified under the row's pin and seal hash, and refuses
+  every change: the gate refuses, `REQUEST_REFUSED`, each that an app cap's kind or rights do not
+  admit, every mount label among them, and the service refuses the rest, `PERMISSION_DENIED`,
+  whatever rights the cap carries. Every byte it hands over it read from the store itself and
+  checked against the seal's line first, and a page it hands for `FS_READ_MEMORY` is a copy only it
+  wrote, so neither the store's server nor a changed file in the store gives a reader a byte the
+  seal does not commit. An open's nodes and pages are charged to its client's node, so a client
+  fills only its own quota ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md);
+  `services/viewd`).
 - sessiond answers the stop calls on a stop endpoint of its own, on which the only SENDs are those
   svcmgr's stop-source list hands a stop-authority holder, received by one thread that takes no
   lock but that of sessiond's tables, which no thread holds across a call, and calls only procmgr
@@ -1070,6 +1082,19 @@ servers of a session's endpoints execute as built.
   value reader on its short values and its one step, each profile, policy and grants line from any
   state on each outcome of its value, an ask after any ask, the leader's words, the `endpoints`
   and `uses` entries, rights and lists on their short values, and the profile's end check.
+- `viewd-apps` (`xtask/fuzz/targets/src/bin/viewd-apps.rs`) drives
+  `viewd_apps::property::viewd_apps_holds` over an input read as a request on the apps endpoint, a
+  node id, and a file's bytes against a line, from the seeds in
+  `services/viewd/apps/fuzz/viewd-apps/seeds/`: the request gate on the fs-driver table and
+  `action`'s choice of a handler, `AppNode::unpack`, and `FileCheck` against the property's own
+  reading of a line and a tree file it writes and damages, so no byte a check refuses is handed over
+  and no change is served. CI's `fuzz` job runs it as it runs `app-manifest`. The crate's `proofs`
+  modules prove that a block is handed over only after its path checks to the line's root, at any
+  block of a tree of one level of nodes and any two blocks read in turn of a tree of two, and a file
+  of one block only after its hash, that every change label is refused and every read takes its kind
+  of cap, on every label and cap kind, and that a node id reads back as its node, on every app, node
+  and id ([testing.md](testing.md) § Bounded verification). The reads of the store, the tree's build
+  and the hashes are left to the fuzz target and the host tests (`services/viewd/apps`).
 - Each other decoder the planned mitigations add (the new requests of procmgr, sessiond, vfsd
   and logd) lands with its property, seeds, fuzz target and proof harnesses in the Issue that
   builds it.
@@ -1117,9 +1142,12 @@ configuration role ([signing.md](signing.md)).
 
 **Mitigations.** Planned:
 
-- An interface opens only the profiles image policy binds to it, so a person at a shared seat or a
-  remote peer cannot open another profile's owner, as built (`services/sessiond`;
-  [sessiond IPC interface](../services/sessiond/docs/ipc-interface.md) § Label 2).
+- An interface opens only the profiles image policy binds to it and, in place of one that uses owner
+  storage while no mount is at `/data/owners`, the recovery console its `recovery.<id>` line names,
+  which uses none, so a person at a shared seat or a remote peer cannot open another profile's
+  owner, as built (`services/sessiond`;
+  [sessiond IPC interface](../services/sessiond/docs/ipc-interface.md) § Label 2;
+  [sessiond configuration](../services/sessiond/docs/configuration.md) § Image policy).
 - A session's owner comes from its profile, never from a request: derived for an image profile,
   recorded for a machine profile, and never a profile field; vfsd mints on the session's endpoint
   only that owner's directory and the spaces granted to it (`services/sessiond`, `services/vfsd`;

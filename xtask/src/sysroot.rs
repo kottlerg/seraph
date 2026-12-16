@@ -488,8 +488,9 @@ const ROOTFS_MANAGED_ROOTS: &[&str] = &["system/config", "system/tests/data", "d
 /// (services/logdisk/README.md), and `data/machine/state/`, where svcmgr makes
 /// each `state = yes` service's directory
 /// (services/svcmgr/docs/service-definitions.md § `state`). The disk packer
-/// copies a sysroot directory, empty or not.
-const EMPTY_DIRS: &[&str] = &[
+/// holds each, empty or not, in every image whose kind holds its path, also
+/// when the kind omits everything the sysroot puts in it (`crate::disk`).
+pub const EMPTY_DIRS: &[&str] = &[
     "data/machine/crash",
     "data/machine/log",
     "data/machine/state",

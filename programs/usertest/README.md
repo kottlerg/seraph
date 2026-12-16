@@ -81,18 +81,26 @@ copies to `/programs/log` ([programs/log/README.md](../log/README.md) § Tester)
 Before its testers, usertest checks the session view it leads. `/apps` lists exactly the apps the
 plan file's key `APPS` names, the apps of the test profile's sets (`/system/config/apps.set` and the
 programs layer's test set `/system/tests/apps/programs/usertest.set`), `/settings` lists `common`
-and one entry per app, and a file is created, renamed, read and removed in
-`/files/usertest-view`, which crosses into the owner's storage. The session's in-memory trees
-are checked too ([services/viewd/docs/tmpfs.md](../../services/viewd/docs/tmpfs.md)): a file made
-in `/temp` is absent from `/scratch` and one made in `/scratch` from `/temp`; `/temp` holds no
-`runtime`, and a file made in `/runtime` is absent from `/temp`; a socket bound in `/runtime`
-takes a connection by its path, answers a call on the binder's receive cap with the connection's
-nonzero badge, and reaches nobody once removed; and a FIFO made in `/runtime` carries bytes and a
-doorbell from its write end to its read end, and finds a new pipe at the open after an end
-closed it. std reads the socket and the FIFO, by path and in `/runtime`'s listing, as neither a
-file nor a directory. The view holds a read-only `/system` (`view_system = yes`) and, as a program
-leader's, a read-only `/programs`. The command-line testers make their fixture directories under
-`/files/usertest`.
+and one entry per app, and a file is created, renamed, read and removed in `/files/usertest-view`,
+which crosses into the owner's storage. The session's in-memory trees are checked too
+([services/viewd/docs/tmpfs.md](../../services/viewd/docs/tmpfs.md)): a file made in `/temp` is
+absent from `/scratch` and one made in `/scratch` from `/temp`; `/temp` holds no `runtime`, and a
+file made in `/runtime` is absent from `/temp`; a socket bound in `/runtime` takes a connection by
+its path, answers a call on the binder's receive cap with the connection's nonzero badge, and
+reaches nobody once removed; and a FIFO made in `/runtime` carries bytes and a doorbell from its
+write end to its read end, and finds a new pipe at the open after an end closed it. std reads the
+socket and the FIFO, by path and in `/runtime`'s listing, as neither a file nor a directory. Each
+file the key `APP_FILES` names is read under `/apps`
+([services/viewd/docs/apps.md](../../services/viewd/docs/apps.md)): a file named with its length and
+seed is read whole, through page reads (`FS_READ_MEMORY`) and through inline reads, and found to
+hold the pattern the pack writes with that seed, its directory lists it, and the file and its
+directory refuse every change; a file marked `refused`, the one a broken copy of the library app
+breaks or whose tree file it breaks, is found refused at its open; a file marked
+`block-refused:<n>`, the one the changed copy changes a block of, opens and serves its block 0, and
+its block n is found refused at its read, since each block is checked alone when it is read; a file
+marked `absent`, one in a copy's store directory that its seal does not name, is not found. The view
+holds a read-only `/system` (`view_system = yes`) and, as a program leader's, a read-only
+`/programs`. The command-line testers make their fixture directories under `/files/usertest`.
 
 ---
 

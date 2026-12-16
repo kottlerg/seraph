@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// shared/objsig/src/app/tree.rs
+// shared/objsig/src/app/tree/mod.rs
 
-//! The hash tree of a data file over one block (docs/signing.md § Seals and
+//! The hash tree of a file over one block (docs/signing.md § Seals and
 //! Sets): a reader that holds a file's line checks each 4 KiB block it reads
 //! against the tree, without reading the whole file first.
 //!
@@ -28,11 +28,16 @@
 //! so a file of another length (a truncated or extended copy) never verifies
 //! against the root; and a leaf, a node and a descriptor are never read as one
 //! another, each under its own tag.
+//!
+//! The nodes below the top are kept beside the file in its tree file
+//! ([`stored`]), so a reader checks a block by its path alone.
 
 use crypto::Sha512;
 
 use super::{Digest, TAG_LEN};
 use crate::wire;
+
+pub mod stored;
 
 /// The block size, in bytes.
 pub const BLOCK_LEN: usize = 4096;
@@ -70,6 +75,8 @@ pub enum TreeError
 {
     /// The file is empty: a tree covers at least one block.
     Length,
+    /// The buffer of a tree file is not as long as the file's tree file.
+    Buffer,
 }
 
 /// The shape of the tree of a file of one length.
@@ -94,8 +101,10 @@ impl Geometry
             return None;
         };
         let blocks = (last >> BLOCK_SHIFT).saturating_add(1);
+        // Bounded by MAX_NODE_LEVELS as well, which a u64 length never
+        // reaches past, so a model checker sees the loop end.
         let mut levels = 0u32;
-        while count_at(blocks, levels) > 1
+        while (levels as usize) < MAX_NODE_LEVELS && count_at(blocks, levels) > 1
         {
             levels = levels.saturating_add(1);
         }

@@ -13,9 +13,10 @@
 
 use std::time::{Duration, Instant};
 
+use ipc::sessiond_labels::VFSD_ROOT_NAME;
 use ipc::stop_labels;
 
-use super::sessiond::Session;
+use super::sessiond::{Session, Unstarted};
 
 /// `echo-server`'s rank in the services layer's image policy, by which its
 /// session is found among the stop candidates.
@@ -42,8 +43,9 @@ const END_WAIT: Duration = Duration::from_secs(5);
 /// - A copy of a client's SEND that it gave the server is alive while the
 ///   client runs and dead once its session has ended, as the server finds it.
 /// - A stop of `echo-server`'s session, which has no restart, closes its
-///   endpoint: the remaining client's SEND is gone, and a client opened
-///   after is given none.
+///   endpoint: the remaining client's SEND is gone, a client opened before
+///   and started after is given its vfsd root and no SEND, and a client
+///   opened after is given none.
 pub(super) fn server_endpoints(operator: u64, send: u64, phase: &str)
 {
     let mut first = Session::open_profile(operator, CLIENT_PROFILE, phase);
@@ -79,6 +81,7 @@ pub(super) fn server_endpoints(operator: u64, send: u64, phase: &str)
             || panic!("{phase}: no session of profile echo-server"),
             |c| c.key,
         );
+    let pending = Unstarted::open(operator, CLIENT_PROFILE, phase);
     let label = super::svcmgr::stop_candidate(send, server);
     assert_eq!(
         label,
@@ -89,6 +92,13 @@ pub(super) fn server_endpoints(operator: u64, send: u64, phase: &str)
         held_kind(&mut second, phase) == "missing"
     });
     second.close(phase);
+    let mut pending = pending.start(operator, phase);
+    pending.send(&format!("caps {VFSD_ROOT_NAME} {USED}"), phase);
+    pending.expect(
+        &format!("{VFSD_ROOT_NAME}=endpoint {USED}=missing creator=gone"),
+        phase,
+    );
+    pending.close(phase);
     let mut late = Session::open_profile(operator, CLIENT_PROFILE, phase);
     assert_eq!(
         held_kind(&mut late, phase),

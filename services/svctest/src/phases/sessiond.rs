@@ -424,23 +424,25 @@ pub(super) struct Session
     seen: Vec<u8>,
 }
 
-impl Session
+/// A session opened and handed its streams, its leader not yet started.
+pub(super) struct Unstarted
 {
-    /// Open, hand over the streams of, and start a session of
-    /// [`OPERATOR_PROFILE`] through the operator SEND `operator`; fails
-    /// `phase` on any refusal.
-    pub(super) fn open(operator: u64, phase: &str) -> Self
-    {
-        Self::open_profile(operator, OPERATOR_PROFILE, phase)
-    }
+    nonce: u64,
+    key: u64,
+    streams: SessionStdio,
+}
 
-    /// [`Self::open`], of the profile `profile`.
-    pub(super) fn open_profile(operator: u64, profile: &[u8], phase: &str) -> Self
+impl Unstarted
+{
+    /// Open a session of the profile `profile` through the operator SEND
+    /// `operator` and hand its streams over, without starting its leader;
+    /// fails `phase` on any refusal.
+    pub(super) fn open(operator: u64, profile: &[u8], phase: &str) -> Self
     {
         Self::open_under(operator, nonce(operator, phase), profile, phase)
     }
 
-    /// [`Self::open_profile`], for the interface registered under `nonce`.
+    /// [`Self::open`], for the interface registered under `nonce`.
     fn open_under(operator: u64, nonce: u64, profile: &[u8], phase: &str) -> Self
     {
         Self::try_open_under(operator, nonce, profile, phase).unwrap_or_else(|(label, code)| {
@@ -449,13 +451,6 @@ impl Session
                 String::from_utf8_lossy(profile)
             )
         })
-    }
-
-    /// [`Self::open`], an `OPEN_SESSION` refusal returned: its label and
-    /// `data[0]`.
-    pub(super) fn try_open(operator: u64, phase: &str) -> Result<Self, (u64, u64)>
-    {
-        Self::try_open_under(operator, nonce(operator, phase), OPERATOR_PROFILE, phase)
     }
 
     /// [`Self::open_under`], an `OPEN_SESSION` refusal returned: its label
@@ -500,23 +495,83 @@ impl Session
                 "{phase}: SESSION_STDIO({direction}) replied {label:#x} ({code})"
             );
         }
-        let (label, code) = call(operator, sl::START_SESSION, &[nonce, key], &[], phase);
+        Ok(Self {
+            nonce,
+            key,
+            streams,
+        })
+    }
+
+    /// Start the session's leader through the operator SEND `operator`;
+    /// fails `phase` on a refusal.
+    pub(super) fn start(mut self, operator: u64, phase: &str) -> Session
+    {
+        let (label, code) = call(
+            operator,
+            sl::START_SESSION,
+            &[self.nonce, self.key],
+            &[],
+            phase,
+        );
         assert_eq!(
             label,
             sl::SUCCESS,
             "{phase}: START_SESSION replied {label:#x} ({code})"
         );
-        let stdin = streams.take_stdin().expect("the leader's stdin end");
-        let stdout = streams.take_stdout().expect("the leader's stdout end");
-        let stderr = streams.take_stderr().expect("the leader's stderr end");
-        Ok(Self {
-            key,
-            streams,
+        let stdin = self.streams.take_stdin().expect("the leader's stdin end");
+        let stdout = self.streams.take_stdout().expect("the leader's stdout end");
+        let stderr = self.streams.take_stderr().expect("the leader's stderr end");
+        Session {
+            key: self.key,
+            streams: self.streams,
             stdin,
             stdout,
             _stderr: stderr,
             seen: Vec::with_capacity(1024),
-        })
+        }
+    }
+}
+
+impl Session
+{
+    /// Open, hand over the streams of, and start a session of
+    /// [`OPERATOR_PROFILE`] through the operator SEND `operator`; fails
+    /// `phase` on any refusal.
+    pub(super) fn open(operator: u64, phase: &str) -> Self
+    {
+        Self::open_profile(operator, OPERATOR_PROFILE, phase)
+    }
+
+    /// [`Self::open`], of the profile `profile`.
+    pub(super) fn open_profile(operator: u64, profile: &[u8], phase: &str) -> Self
+    {
+        Self::open_under(operator, nonce(operator, phase), profile, phase)
+    }
+
+    /// [`Self::open_profile`], for the interface registered under `nonce`.
+    fn open_under(operator: u64, nonce: u64, profile: &[u8], phase: &str) -> Self
+    {
+        Unstarted::open_under(operator, nonce, profile, phase).start(operator, phase)
+    }
+
+    /// [`Self::open`], an `OPEN_SESSION` refusal returned: its label and
+    /// `data[0]`.
+    pub(super) fn try_open(operator: u64, phase: &str) -> Result<Self, (u64, u64)>
+    {
+        Self::try_open_under(operator, nonce(operator, phase), OPERATOR_PROFILE, phase)
+    }
+
+    /// [`Self::open_under`], an `OPEN_SESSION` refusal returned: its label
+    /// and `data[0]`. A refused open hands no stream over.
+    fn try_open_under(
+        operator: u64,
+        nonce: u64,
+        profile: &[u8],
+        phase: &str,
+    ) -> Result<Self, (u64, u64)>
+    {
+        Unstarted::try_open_under(operator, nonce, profile, phase)
+            .map(|unstarted| unstarted.start(operator, phase))
     }
 
     /// End the session by its leader's `exit`, which must give status 0.

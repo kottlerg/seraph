@@ -891,7 +891,8 @@ and image policy admits it to, each call it and are answered with a badge of the
 0 alone and an identity of each its own; an operator session holds no SEND on it and no receive
 side; a copy of a client's SEND that it gave the server is alive while the client runs and dead once
 its session has ended; and a stop of `echo-server`, which has no restart, closes the endpoint: the
-other client's SEND is gone, and a client opened after holds none
+other client's SEND is gone, a client opened before and started after holds its vfsd root and
+no SEND, and a client opened after holds none
 ([sessiond](../sessiond/README.md) § Server endpoints;
 `src/phases/session_endpoints.rs`).
 

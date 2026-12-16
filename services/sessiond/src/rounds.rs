@@ -23,7 +23,9 @@
 //! capability its entry holds on a server-session endpoint, under the name
 //! `crate::endpoints` gives it, each a copy of what the session's entry
 //! holds, derived under a pin on the session's slot so no session's end
-//! deletes it meanwhile.
+//! deletes it meanwhile. A held capability whose copy cannot be derived,
+//! one its server profile's close has revoked, is left out of its round,
+//! which carries the rest.
 
 use std::time::Instant;
 
@@ -198,23 +200,45 @@ impl Sessiond
 
     /// The reply carrying `round`'s window of the named entries of the
     /// session `session`, each cap a copy derived from sessiond's original or
-    /// from what the session's entry holds; `INVALID` when a copy or the
-    /// packing fails, every copy made deleted.
+    /// from what the session's entry holds. An entry the session's entry
+    /// holds whose copy is not derived is logged and left out: its parent is
+    /// one its server profile's close revoked, and the session runs without
+    /// it. `INVALID` when another entry's copy or the packing fails, every
+    /// copy made deleted.
     fn named_round(&self, round: &Round, session: &Session) -> IpcMessage
     {
-        let window = (round.from..round.from.saturating_add(round.count))
-            .map_while(|index| self.session_entry(index, session));
+        let base = self.named.len();
         let mut names: [&[u8]; MSG_CAP_SLOTS_MAX] = [&[]; MSG_CAP_SLOTS_MAX];
         let mut caps = [0u64; MSG_CAP_SLOTS_MAX];
         let mut made = 0usize;
-        let mut wanted = 0usize;
-        for ((name, original), (name_slot, cap_slot)) in
-            window.zip(names.iter_mut().zip(caps.iter_mut()))
+        let mut whole = true;
+        for index in round.from..round.from.saturating_add(round.count)
         {
-            wanted = wanted.saturating_add(1);
-            let Ok(copy) = syscall::cap_derive(original, syscall::RIGHTS_ALL)
+            let Some((name, original)) = self.session_entry(index, session)
             else
             {
+                whole = false;
+                break;
+            };
+            let copy = match syscall::cap_derive(original, syscall::RIGHTS_ALL)
+            {
+                Ok(copy) => copy,
+                Err(_) if index >= base =>
+                {
+                    std::os::seraph::log!(warn: "a leader's {name} is left out of its rounds");
+                    continue;
+                }
+                Err(_) =>
+                {
+                    whole = false;
+                    break;
+                }
+            };
+            let (Some(name_slot), Some(cap_slot)) = (names.get_mut(made), caps.get_mut(made))
+            else
+            {
+                let _ = syscall::cap_delete(copy);
+                whole = false;
                 break;
             };
             *name_slot = name.as_bytes();
@@ -222,7 +246,7 @@ impl Sessiond
             made = made.saturating_add(1);
         }
         let caps = caps.get(..made).unwrap_or_default();
-        let packed = (made == wanted && wanted == round.count)
+        let packed = whole
             .then(|| bootstrap::pack_named(names.get(..made).unwrap_or_default(), caps))
             .flatten();
         let Some(packed) = packed

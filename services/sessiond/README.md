@@ -211,8 +211,10 @@ that the client gave its server dies with the client's session. When a session o
 ends and the profile will not start again, its restarts spent or the shutdown step begun, sessiond
 closes the profile: it marks it closed, then revokes and deletes the originals, which ends every
 client's SEND, and gives no session opened after a capability on them; a client's parent derived
-while the close runs is revoked by the thread that derived it once it finds the mark. A server's
-restart keeps the originals, so its clients' SENDs reach its next session.
+while the close runs is revoked by the thread that derived it once it finds the mark. A client
+opened before the close whose leader takes its rounds after it receives the rest of its named
+capabilities without that SEND. A server's restart keeps the originals, so its clients' SENDs
+reach its next session.
 
 ---
 

@@ -4517,20 +4517,39 @@ mod proofs
         property::taken_events_holds(&property::any_message::<{ super::EVENTS_MAX + 2 }>());
     }
 
-    /// Every request of up to 11 data words is decoded as an `OPEN_INDEX`
-    /// request exactly when its words are the counts, one pin and no more, and
-    /// read from their places (`property::open_index_request_read_holds`); 11
-    /// words reach the layout of one pin, and every refusal of the number of
-    /// pins and of each count. Layouts of two to four pins, whose words the
-    /// decoder reads by the same walk, and the write back of a request read
-    /// (`property::open_index_request_holds`), the fuzz target and the host
-    /// tests reach. The longest loop is the harness's fill of the 11 words, so
-    /// an unwind bound of 12 covers it.
+    /// Every request of 11 data words is decoded as an `OPEN_INDEX` request
+    /// exactly when its words are the counts, one pin and no more, and read
+    /// from their places (`property::open_index_request_read_holds`); 11
+    /// words are the layout of one pin, and reach every refusal of the number
+    /// of pins and of each count. With
+    /// [`every_open_index_request_shorter_than_one_pin_is_refused`] it covers
+    /// every request of up to 11 words, split at the layout of one pin so that
+    /// neither harness carries the time of the whole bound. Layouts of
+    /// two to four pins, whose words the decoder reads by the same walk, and
+    /// the write back of a request read (`property::open_index_request_holds`),
+    /// the fuzz target and the host tests reach. The longest loop is the
+    /// builder's fill of the 11 words, so an unwind bound of 12 covers it.
     #[kani::proof]
     #[kani::unwind(12)]
-    fn every_open_index_request_is_decoded_exactly()
+    fn every_open_index_request_of_one_pin_is_decoded_exactly()
     {
-        let _ = property::open_index_request_read_holds(&property::any_message::<11>());
+        let data: [u64; 11] = kani::any();
+        let caps: [u64; crate::MSG_CAP_SLOTS_MAX] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= crate::MSG_CAP_SLOTS_MAX);
+        let req = property::message(kani::any(), &caps[..count], &data);
+        let _ = property::open_index_request_read_holds(&req);
+    }
+
+    /// Every request of up to 10 data words, fewer than the layout of one pin,
+    /// is refused as an `OPEN_INDEX` request
+    /// (`property::open_index_request_read_holds`). The longest loop is the
+    /// harness's fill of the 10 words, so an unwind bound of 11 covers it.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn every_open_index_request_shorter_than_one_pin_is_refused()
+    {
+        let _ = property::open_index_request_read_holds(&property::any_message::<10>());
     }
 
     /// Every reply of up to 10 data words is decoded as an `OPEN_INDEX` reply

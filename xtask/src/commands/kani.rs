@@ -371,11 +371,6 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     ),
     (
         "ipc",
-        "procmgr_labels::proofs::every_open_index_request_is_decoded_exactly",
-        328,
-    ),
-    (
-        "ipc",
         "procmgr_labels::proofs::every_process_entry_is_read_exactly",
         125,
     ),

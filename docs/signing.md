@@ -116,7 +116,6 @@ builds each part. The PR that builds a part removes its row and its marks.
 | The view service's block checks of an app's tree (§ Principles, § Which Stage Verifies What) | #2143 |
 | Anchor sets per process tree, `TRUST_EXTEND`, the verified-index handle, the trust file and the machine set (§ Scopes, § Which Stage Verifies What) | #2147 |
 | The profile rule `trust =`, and scope and label in the identity reply (§ Showing scope) | #2148 |
-| The view service's reading of the image set (§ Configuration, § Seals and Sets) | #2141 |
 | `admit local`, and the statement's `sequence` against machine state (§ Scopes) | #2156 |
 | `CREATE_UNSEALED` and unsealed agents (§ Code with no signer, § Verifier Discipline, § Signature Policy in procmgr) | #2158 |
 | The local signer and its `MACHINE_LOCAL` root (§ Configuration) | #1416 (v0.5.0) |
@@ -1299,7 +1298,7 @@ and acts on it with authority. Each is signed, and verified by its consumer befo
 | `/system/services/drivers/index` and, in a services-layer image or a test image, `/system/tests/drivers/index`, the drivers directories' indexes | devmgr | configuration, as a directory index (below); each driver image it names is signed in the driver role |
 | `/system/config/vfsd/storage.conf`, the storage statement | vfsd, through procmgr's verified read | configuration, under its install path; no index, since its removal withdraws the roles it gives and grants none ([storage.md](storage.md) § GPT Role-GUID Discovery) |
 | Image profiles, image grants and image policy (`/system/config/sessiond/policy.conf`) | sessiond, through procmgr's verified read | configuration; the profiles and grants with their directories' indexes, image policy alone |
-| The image set, `/system/config/apps.set`; its reader is design intent (#2141) | The view service, through procmgr's verified read | configuration, under its install path (§ Seals and Sets) |
+| The image set, `/system/config/apps.set` | The view service, through procmgr's verified read | configuration, under its install path (§ Seals and Sets) |
 | The provisioning statement under `/data/machine/config/`; design intent (#2147, #2156) | sessiond's configuration reader, the view service, and procmgr for its trust files | machine-configuration, through the verified-index handle (§ Scopes) |
 | The per-machine storage statement, `/data/machine/boot/storage.conf`; design intent (#1416) | vfsd, through procmgr's verified read | boot-configuration, under its install path; vfsd accepts the role for that path alone |
 | An owner's trust directory and set; design intent (#2172, v0.5.0) | procmgr, the view service | owner-trust (§ Scopes) |

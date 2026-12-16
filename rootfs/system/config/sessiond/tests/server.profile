@@ -6,3 +6,6 @@ preset = server
 start = boot
 restart_limit = 1
 restart_backoff = 100ms
+memory_max = 128M
+services_share = 8M
+view_system = yes

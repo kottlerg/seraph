@@ -62,8 +62,24 @@ pub const fn budget(memory_max: Option<u64>, services_share: Option<u64>) -> Bud
     }
 }
 
-/// The options of the `CREATE_FROM_FILE` that creates a program leader on
-/// the session creator.
+/// Whether a profile of `memory_max` `memory_max` and `services_share`
+/// `services_share`, in bytes, bounds its session's view service
+/// (docs/session-supervision.md § Profiles, Validation at load): every
+/// session has one, in its services node, so a profile states a finite
+/// `memory_max` and a `services_share` below it, which leaves the jobs node
+/// at least a page.
+#[must_use]
+pub const fn bounds_view(memory_max: Option<u64>, services_share: Option<u64>) -> bool
+{
+    match (memory_max, services_share)
+    {
+        (Some(max), Some(share)) => share < max,
+        _ => false,
+    }
+}
+
+/// The options of the `CREATE_FROM_FILE` that creates a program leader, or
+/// a session's view service, on the session creator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LeaderCreate
 {
@@ -142,6 +158,20 @@ mod tests
         );
         assert_eq!(budget(Some(PAGE_BYTES + 1), None).session, 2);
         assert_eq!(budget(Some(mib), Some(mib)).jobs, 0);
+    }
+
+    // Defect caught: a profile whose view service no max bounds taken at
+    // load, so its session's services node, or its whole session, grows
+    // without bound; or a bounded profile refused.
+    #[test]
+    fn only_a_share_below_a_finite_max_bounds_the_view()
+    {
+        let mib = 1 << 20;
+        assert!(bounds_view(Some(64 * mib), Some(8 * mib)));
+        assert!(!bounds_view(None, Some(8 * mib)));
+        assert!(!bounds_view(Some(64 * mib), None));
+        assert!(!bounds_view(None, None));
+        assert!(!bounds_view(Some(mib), Some(mib)));
     }
 
     // Defect caught: a private-image profile's leader created shared, so its

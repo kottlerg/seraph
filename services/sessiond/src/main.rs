@@ -92,12 +92,14 @@
 
 mod calls;
 mod endpoints;
+mod headroom;
 mod owners;
 mod profiles;
 mod rounds;
 mod service;
 mod stop;
 mod vfsd;
+mod view;
 
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -217,6 +219,8 @@ struct Sessiond
     /// leaders of `sessiond_labels::SILENT_NONCE`'s sessions take no named
     /// rounds, and every leader's rounds carry the two held capabilities.
     hold: bool,
+    /// The view services' named rounds, which the view round thread serves.
+    view_rounds: view::ViewRounds,
 }
 
 fn main() -> !
@@ -313,6 +317,12 @@ fn main() -> !
     if let Err(e) = std::thread::Builder::new().spawn(move || sessiond.vfsd.serve_ends())
     {
         std::os::seraph::log!(error: "end thread not started: {e}");
+        syscall::thread_exit();
+    }
+    // Without the view round thread no view service starts, so no session.
+    if let Err(e) = std::thread::Builder::new().spawn(move || sessiond.view_rounds.serve())
+    {
+        std::os::seraph::log!(error: "view round thread not started: {e}");
         syscall::thread_exit();
     }
     // The boot sessions' leaders take their rounds from the service threads.
@@ -420,6 +430,7 @@ impl Sessiond
                 .map_or_else(Restarts::default, |r| Restarts::new(r.limit))
         }));
         tables.restarts = restarts;
+        let view_rounds = view::ViewRounds::new()?;
         let _ = tables.owners_read(vfsd::mount_of(&owners), owners.losses);
         if !owners.present
         {
@@ -441,6 +452,7 @@ impl Sessiond
             changed: Condvar::new(),
             deaths: Mutex::new(deaths),
             hold: false,
+            view_rounds,
         })
     }
 
@@ -611,8 +623,9 @@ impl Sessiond
         }
     }
 
-    /// Delete what an ended session's entry holds: its vfsd endpoint closed
-    /// first, the parent revoked so every capability vfsd minted for the
+    /// Delete what an ended session's entry holds: its view service
+    /// destroyed and its endpoints revoked first (`view::end`), then
+    /// its vfsd endpoint closed, the parent revoked so every capability vfsd minted for the
     /// session dies, and the endpoint's original queued for the end thread's
     /// `END_SESSION` (`vfsd::Vfsd::close`); the per-session SEND on the
     /// bootstrap endpoint, revoked first so the leader's copy goes with it,
@@ -624,6 +637,7 @@ impl Sessiond
     /// node outlives its handle while a charge refers to it.
     fn finish(&self, session: &Session)
     {
+        view::end(&session.view);
         self.vfsd.close(
             &vfsd::Opened {
                 endpoint: session.vfsd_endpoint,

@@ -994,8 +994,11 @@ session and that driver
 ([namespace-composition.md](../services/vfsd/docs/namespace-composition.md) § Per-session driver
 endpoints). sessiond's side of the vfsd endpoint is built too: it creates the endpoint at each
 session's start and revokes the parent at its end
-([services/sessiond/README.md](../services/sessiond/README.md)). The endpoints of server sessions
-are built ([services/sessiond/README.md](../services/sessiond/README.md) § Server endpoints), and
+([services/sessiond/README.md](../services/sessiond/README.md)). So are the view service's two
+endpoints, the namespace endpoint and the request endpoint, which sessiond creates for each session
+before its view service starts and whose originals it revokes at the session's end
+([services/viewd/README.md](../services/viewd/README.md)). The endpoints of server sessions are
+built ([services/sessiond/README.md](../services/sessiond/README.md) § Server endpoints), and
 logd's is [#2159](https://github.com/kottlerg/seraph/issues/2159).
 
 A per-session service capability is one a server mints for one session on an endpoint made for that
@@ -1035,8 +1038,8 @@ and each client session a SEND badged for that client and that endpoint, from a 
 parent of the client session, revoked at the client's end. The original is revoked when the
 profile's restart limit is spent, which ends every client's SEND at once.
 
-sessiond is the creator for the session's vfsd and logd endpoints and for the endpoints a server
-session declares, and vfsd for each fs driver a session's walks reach
+sessiond is the creator for the session's vfsd, logd and view service endpoints and for the
+endpoints a server session declares, and vfsd for each fs driver a session's walks reach
 ([session-supervision.md](session-supervision.md) § Per-session endpoints).
 [namespace-model.md](namespace-model.md) § Revocation makes the pattern a MUST for every system
 namespace server.

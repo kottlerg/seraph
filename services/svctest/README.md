@@ -844,9 +844,11 @@ it under before the fill. In every case memhog's next instance answers `PROBE` w
 
 The `sessiond_profiles` phase (`phases/sessiond.rs`, the first after the startup and fixture-check
 phases) reads sessiond's log through `caps[6]`, waiting up to 30 s for the boot session of the
-services layer's `dependent` profile, and fails unless sessiond logged both refusals of profile
-validation, `bound-boot` (a boot profile image policy binds to an interface) and
-`restart-unbounded` (a restart limit with no backoff), and started the boot session of `required`
+services layer's `dependent` profile, and fails unless sessiond logged the three refusals of profile
+validation, `bound-boot` (a boot profile image policy binds to an interface),
+`restart-unbounded` (a restart limit with no backoff) and `memory-unbounded` (a `services_share`
+with no finite `memory_max`, which would leave the view service bounded by nothing below the
+session's own node), and started the boot session of `required`
 before that of `dependent`, which requires it though its file is read after. It also fails unless
 no owner registry is present at `/data/machine/state/sessiond/owners`, and sessiond logged the
 registry absent and the owner of `operator` that svctest derives from the pin of the root that
@@ -877,24 +879,36 @@ gives sessiond `argv[2]` `hold`, under which such a registration waits until svc
 queue it carries), and 20 sessions (`MANY_SESSIONS`, more than the 16 a fixed table held) run at
 once, each ending on its leader's exit. A leader's `caps` finds by name the Notification and the
 `EventQueue` the services-layer sessiond serves every leader in its named rounds
-(`HOLD_NOTIFICATION_NAME`, `HOLD_QUEUE_NAME`), and its session's vfsd root (`VFSD_ROOT_NAME`) an
-endpoint, and reports its creator endpoint gone. A copy of a session's vfsd root that sessiond's
-`HOLD_ROOTS` gives serves vfsd's root directory, and `system` resolves on it; the copy of its owner
-root it gives beside it serves a directory on which `system` does not resolve; once the leader's
-exit has ended the session, neither the copies nor the node reached through it answers `NS_STAT`
-within 5 s, and `HOLD_ROOTS` of the ended key replies `NO_SESSION`. A leader of an
-interface registered under `sessiond_labels::SILENT_NONCE`, which takes no named rounds, echoes
-while another session runs and ends beside it, and its relay gives `EXIT_KILLED` no sooner than
-`LEADER_ROUND_DEADLINE_MS` after its open, its key `NO_CANDIDATE` after. Two sessions of
-`echo-client`, whose profile uses the endpoint `echo` that the boot server `echo-server` declares
-and image policy admits it to, each call it and are answered with a badge of the client kind, right
-0 alone and an identity of each its own; an operator session holds no SEND on it and no receive
-side; a copy of a client's SEND that it gave the server is alive while the client runs and dead once
-its session has ended; and a stop of `echo-server`, which has no restart, closes the endpoint: the
-other client's SEND is gone, a client opened before and started after holds its vfsd root and
-no SEND, and a client opened after holds none
-([sessiond](../sessiond/README.md) § Server endpoints;
-`src/phases/session_endpoints.rs`).
+(`HOLD_NOTIFICATION_NAME`, `HOLD_QUEUE_NAME`), its session's vfsd root (`VFSD_ROOT_NAME`) and its
+view service's resolver (`viewd_labels::RESOLVER_NAME`) endpoints, and reports its creator endpoint
+gone. A copy of a session's vfsd root that sessiond's `HOLD_ROOTS` gives serves vfsd's root
+directory, and `system` resolves on it; the copy of its owner root it gives beside it serves a
+directory on which `system` does not resolve. The copy of the session's view root it gives third
+lists `apps`, `commands`, `files`, `settings`, `system` and `programs`, the operator profile's view;
+`files` on it is the owner's directory, and `data`, which the session does not hold, is not found; a
+namespace request on the copy of the resolver it gives fourth, and `RESOLVE_COMMAND` on the view's
+root, are each refused `REQUEST_REFUSED` with `Refusal::WrongKind`. Once the leader's exit has ended
+the session, none of the four copies nor the node reached through the first answers `NS_STAT` within
+5 s, and `HOLD_ROOTS` of the ended key replies `NO_SESSION`. A session of the `composed` profile,
+whose sets are the image set and both of the services layer's test sets, has the view service log
+the clash of the command name `identity`, which the fixtures set's identity app and the composition
+set's twin both export, and the composition set's row of the identity app under a second root
+refused, read through `caps[6]` within 5 s; its `/commands` lists `test.seraph.identity:identity`
+and `test.seraph.composition.twin:identity` and not `identity`, and a lookup of
+`/apps/test.seraph.identity` asking `READ` and `EXEC` alone, and of `/settings/test.seraph.identity`
+asking `WRITE` alone, is answered. A session of the `jobs-max` profile, whose jobs node holds 16
+MiB, runs `crashme oom-hold 8192`, which reaches the node's max and dies, and its leader still
+echoes and its view still serves. A leader of an interface registered under
+`sessiond_labels::SILENT_NONCE`, which takes no named rounds, echoes while another session runs and
+ends beside it, and its relay gives `EXIT_KILLED` no sooner than `LEADER_ROUND_DEADLINE_MS` after
+its open, its key `NO_CANDIDATE` after. Two sessions of `echo-client`, whose profile uses the
+endpoint `echo` that the boot server `echo-server` declares and image policy admits it to, each call
+it and are answered with a badge of the client kind, right 0 alone and an identity of each its own;
+an operator session holds no SEND on it and no receive side; a copy of a client's SEND that it gave
+the server is alive while the client runs and dead once its session has ended; and a stop of
+`echo-server`, which has no restart, closes the endpoint: the other client's SEND is gone, a client
+opened before and started after holds its vfsd root and no SEND, and a client opened after holds
+none ([sessiond](../sessiond/README.md) § Server endpoints; `src/phases/session_endpoints.rs`).
 
 The phase's sessions are of the services layer's profiles, which svctest's interface opens by name
 as the interface `remote` of its image policy, its sessions of the `operator` profile unless a step
@@ -1132,7 +1146,10 @@ thread ends the driver with exit code 43 and its main thread then exits with 44
 (`phases/thread_exits.rs`), and vfsd's line about the death must carry the reason of code 43, the
 process's, which procmgr's relay gives. Each time vfsd restarts the driver, a new
 `fatfs:/data/owners` is listed, the file reads again by its path and is never not found, and the
-open file is stale. One more kill finds the restart budget spent: vfsd tears the mount down,
+open file is stale. A session of the `operator` profile, opened before the first kill, finds
+`files` through its view's root after the first restart, a directory on which `system` does not
+resolve, so its view service walked to the owner's storage again through the session's vfsd root.
+One more kill finds the restart budget spent: vfsd tears the mount down,
 `/data/owners` is its empty synthetic directory again, with `/data/owners/svctest` not found and no
 decoy spelling resolving, and a fresh `MOUNT` at `/data/owners` succeeds on the same disk. They
 mount `/data/owners` again and set svctest's cwd to it before they end. The

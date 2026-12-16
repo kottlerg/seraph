@@ -19,19 +19,20 @@
 //! by `sessiond_labels::LEADER_ROUND_DEADLINE_MS` is ended with its session.
 //!
 //! The rounds carry sessiond's named entries, then the session's own: its
-//! vfsd root, as `sessiond_labels::VFSD_ROOT_NAME`, then a copy of each
-//! capability its entry holds on a server-session endpoint, under the name
-//! `crate::endpoints` gives it, each a copy of what the session's entry
-//! holds, derived under a pin on the session's slot so no session's end
-//! deletes it meanwhile. A held capability whose copy cannot be derived,
-//! one its server profile's close has revoked, is left out of its round,
-//! which carries the rest.
+//! vfsd root, as `sessiond_labels::VFSD_ROOT_NAME`, and a launcher's SEND on
+//! its view service's request endpoint, as `viewd_labels::RESOLVER_NAME`,
+//! then a copy of each capability its entry holds on a server-session
+//! endpoint, under the name `crate::endpoints` gives it, each a copy of what
+//! the session's entry holds, derived under a pin on the session's slot so no
+//! session's end deletes it meanwhile. A held capability whose copy cannot be
+//! derived, one its server profile's close has revoked, is left out of its
+//! round, which carries the rest.
 
 use std::time::Instant;
 
 use ipc::badge::{Badge, Kind, Rights};
 use ipc::gate::gate;
-use ipc::{IpcMessage, bootstrap, bootstrap_errors, sessiond_labels as sl};
+use ipc::{IpcMessage, bootstrap, bootstrap_errors, sessiond_labels as sl, viewd_labels};
 use syscall_abi::MSG_CAP_SLOTS_MAX;
 
 use sessiond_table::{Expired, Round, Session};
@@ -87,21 +88,27 @@ impl Named
     }
 
     /// The named entries every leader's rounds carry: sessiond's, and the
-    /// session's vfsd root after them.
+    /// session's two after them.
     pub fn len(&self) -> usize
     {
-        self.entries.len().saturating_add(1)
+        self.entries.len().saturating_add(2)
     }
 
     /// The named entry at `index` of those every leader's rounds carry, its
     /// name and the original its copy is derived from, `root` the session's
-    /// vfsd root.
-    fn entry(&self, index: usize, root: u64) -> Option<(&'static str, u64)>
+    /// vfsd root and `resolver` its launcher's SEND on its view service's
+    /// request endpoint.
+    fn entry(&self, index: usize, (root, resolver): (u64, u64)) -> Option<(&'static str, u64)>
     {
-        match self.entries.get(index)
+        match (
+            self.entries.get(index),
+            index.checked_sub(self.entries.len()),
+        )
         {
-            Some(&entry) => Some(entry),
-            None => (index == self.entries.len()).then_some((sl::VFSD_ROOT_NAME, root)),
+            (Some(&entry), _) => Some(entry),
+            (None, Some(0)) => Some((sl::VFSD_ROOT_NAME, root)),
+            (None, Some(1)) => Some((viewd_labels::RESOLVER_NAME, resolver)),
+            (None, _) => None,
         }
     }
 }
@@ -190,7 +197,9 @@ impl Sessiond
         let base = self.named.len();
         if index < base
         {
-            return self.named.entry(index, session.vfsd_root);
+            return self
+                .named
+                .entry(index, (session.vfsd_root, session.view.resolver));
         }
         let (side, cap) = session.held.nth(index.saturating_sub(base))?;
         let record = self.loaded.records.get(session.profile)?;

@@ -117,6 +117,31 @@ pub struct Session
     /// The parents of the leader's copies on server-session endpoints, whose
     /// revoke ends each copy; none until the open has made them.
     pub held: Held,
+    /// What sessiond holds of the session's view service.
+    pub view: ViewCaps,
+}
+
+/// What sessiond holds of a session's view service
+/// (services/sessiond/src/view.rs); each 0 until the open has made it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViewCaps
+{
+    /// The view service's process handle.
+    pub handle: u64,
+    /// The original of its request endpoint, which sessiond made: its revoke
+    /// ends sessiond's SEND on it and every launcher's.
+    pub request: u64,
+    /// The original of its namespace endpoint, which sessiond made: its
+    /// revoke ends every node capability the view service minted for the
+    /// session.
+    pub namespace: u64,
+    /// The leader's root, the view's root node `INIT` replied, installed as
+    /// the leader's root at its start.
+    pub root: u64,
+    /// A launcher's SEND on the request endpoint
+    /// (`viewd_labels::RESOLVER`), a copy of which the leader's named rounds
+    /// give it.
+    pub resolver: u64,
 }
 
 /// A registered interface.
@@ -471,6 +496,21 @@ impl Tables
     {
         let key = self.sessions.key_at(crate::slot_of_key(identity))?;
         (crate::bootstrap_identity(key) == identity).then_some(key)
+    }
+
+    /// The view service of the session whose bootstrap identity is
+    /// `identity` ended: the key of the session to hang up, its view filled
+    /// in. `None` for a session still being made, whose open asks procmgr
+    /// once it has filled the entry in, or ends the session on a failed
+    /// start, and for no live session.
+    #[must_use]
+    pub fn view_ended(&self, identity: u64) -> Option<u64>
+    {
+        let key = self.session_of_identity(identity)?;
+        self.sessions
+            .get(key)
+            .filter(|s| s.view.handle != 0)
+            .map(|_| key)
     }
 
     /// Take the next round of the leader of the session whose bootstrap
@@ -1107,6 +1147,20 @@ mod tests
         let last = t.take_round(identity, 3, 4).unwrap();
         assert_eq!((last.from, last.count, last.ended), (4, 1, 7));
         assert!(t.take_round(identity, 3, 4).is_none());
+    }
+
+    // Defect caught: the end of a view service its open destroyed on a
+    // failed start hanging up the session the open ends, or a filled-in
+    // session's view service's end, or another session's, mistaken.
+    #[test]
+    fn a_view_service_end_hangs_up_a_filled_in_session_alone()
+    {
+        let (mut t, key) = with_rounds();
+        let identity = crate::bootstrap_identity(key);
+        assert_eq!(t.view_ended(identity), None);
+        t.sessions.get_mut(key).unwrap().view.handle = 9;
+        assert_eq!(t.view_ended(identity), Some(key));
+        assert_eq!(t.view_ended(identity ^ 1), None);
     }
 
     // Defect caught: a round repeating or skipping entries, a last round that

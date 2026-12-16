@@ -7,3 +7,6 @@ leader = program /system/tests/fixtures/programs/leader
 preset = server
 start = boot
 endpoints = echo:0+1
+memory_max = 128M
+services_share = 8M
+view_system = yes

@@ -1,0 +1,105 @@
+# viewd View
+
+How the view service composes a session's view from its sets and storage, the tree it serves, where
+each entry lies in storage, and how a walk crosses into the servers that hold it.
+
+---
+
+## Composition
+
+`INIT` names the session's sets in the profile's order ([ipc-interface.md](ipc-interface.md)
+§ Label 1). The view service reads each through procmgr's verified read in the configuration role,
+with its sub-listings, and takes its rows in order, set by set (`viewd_compose::Composer`); a row
+names an identifier, the pin of the root its seal chains to, its seal hash and the commands it
+exports ([Application Model](../../../docs/application-model.md) § Stores and sets).
+
+- **The first root owns an identifier.** The first row that names an identifier gives it its root.
+  A later row naming it under another root is refused and logged, and the first root keeps it.
+- **One identity, one seal.** A later row naming the identifier under its root with another seal
+  hash refuses the identifier, which is absent from the view, and is logged; no other root takes
+  it.
+- **One app per identity.** Rows naming the identifier under its root with the same seal hash are
+  one app, served from the store of the first set that named it.
+- **Commands.** Each command of a kept app is listed at its name in `/commands`. A name two or more
+  apps export is listed only at `<identifier>:<command>` for each, and logged; `:` is in neither an
+  identifier's nor a command's alphabet, so no qualified name equals a plain one. A qualified name
+  longer than a name's 255 bytes is absent and logged.
+- **Bounds.** At most `APPS_MAX` (256) apps and `COMMANDS_MAX` (1024) names; a row or a name past
+  either is refused and logged.
+
+A set's store is its install path less `.set` (`/system/config/apps.set`, the image set, is the one
+exception: its store is `/system/apps`), and an app's store directory is the store's directory named
+by the seal hash's 128 lowercase hex digits.
+
+---
+
+## The tree
+
+| Entry | Node | Rights at most | Source |
+|---|---|---|---|
+| `/` | the view's root | every right but `ADMIN` | the view |
+| `/apps` | the view's | read-only | the apps of the view, by identifier |
+| `/apps/<identifier>` | forwarded | read-only (`LOOKUP`, `READDIR`, `STAT`, `READ`, `EXEC`) | the app's store directory, from the session's vfsd root |
+| `/commands` | the view's | `LOOKUP`, `READDIR`, `STAT` | the names of the view |
+| `/commands/<name>` | the view's file, empty | `STAT` | the name; `RESOLVE_COMMAND` resolves it |
+| `/files` | forwarded | read and write (`LOOKUP`, `READDIR`, `STAT`, `READ`, `WRITE`, `MUTATE_DIR`) | `files/` of the owner root |
+| `/settings` | the view's | read and write | `common`, then the apps of the view |
+| `/settings/common` | forwarded | read and write | `settings/common/` of the owner root |
+| `/settings/<identifier>` | forwarded | read and write | `settings/<root pin>/<identifier>/` of the owner root, the root pin the app's |
+| `/system` | forwarded | read-only | `/system` of the session's vfsd root, with `VIEW_SYSTEM` |
+| `/programs` | forwarded | read-only | `/programs` of the session's vfsd root, with `VIEW_PROGRAMS` |
+
+The root lists `apps`, `commands`, then `files` and `settings` when the session holds owner storage,
+then `system` and `programs` when their flags are set. An entry the view does not hold is absent:
+not listed, and a lookup of it answers `NotFound`. No entry hides behind a right, so every directory
+lists exactly what it holds. A `/settings` directory is made in the owner's storage, each component
+of its path, when a walk first reaches it and it is absent.
+
+A walk narrows each step's rights by its parent's, so each of the view's own directories carries
+the rights of its entries at most. The view's own nodes serve walks, stats and listings alone (the
+request gate refuses every other label), so the rights past those reach nothing on them.
+
+The view's own nodes are numbered: the root 0, `/apps` 1, `/commands` 2, `/settings` 3, and the
+name at index `j` of `/commands` `0x1000 + j`.
+
+---
+
+## Forwarded walks
+
+A forwarded entry is a node cap another server minted
+([Namespace Model](../../../docs/namespace-model.md) § Cross-server entries): a walk that reaches it
+is forwarded to that cap with the rest of its path, at the rights composed for the entry, and its
+reply is the holding server's.
+
+- **Walked to when first reached.** The view service walks to an entry's directory the first time a
+  walk reaches it, from the session's vfsd root or the owner root, with no lock held, and keeps the
+  cap for the view's life. Two walks that reach an entry at once may both walk to it; the first cap
+  kept stands and the other is deleted.
+- **Bounded.** Each call of a walk to an entry and each forward waits at most 10 s
+  (`CALL_TIMEOUT_MS`); a server that does not answer in it answers the walk `IoError`.
+- **Re-resolved.** A forward that fails with `InvalidCapability` or `NoReceiver`, its server
+  restarted or gone, drops the entry's cap and walks again once, walking to the entry anew from the
+  same root; the vfsd root and the owner root are caps on the session's vfsd endpoint, which vfsd
+  re-resolves across a driver's restart. A directory absent on that walk answers `NotFound`; a
+  second stale forward answers `IoError`.
+- **No cap reused under a forward.** A forward holds the entry's cap for its call, so a cap dropped
+  as stale meanwhile is deleted only once no forward holds it, and its slot is never reused under a
+  call that still names it.
+
+The view service holds at most one cap per forwarded entry: `2 × APPS_MAX + 4` caps for a view at
+its bounds.
+
+---
+
+## Threads
+
+The main thread is the request endpoint's one receiver. Once `INIT` has composed the view, two
+threads receive on the namespace endpoint, so one walk waiting on a forward leaves the other
+serving. The view is read-only after `INIT` apart from the forwarded entries' caps, whose table is
+the one lock, held for a lookup or an insert and never across a call.
+
+---
+
+## Summarized By
+
+[services/viewd/README.md](../README.md)

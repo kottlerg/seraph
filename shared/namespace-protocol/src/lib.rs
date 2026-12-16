@@ -239,7 +239,7 @@ pub struct EntryView
 {
     /// Where the cap returned to the caller originates.
     pub target: EntryTarget,
-    /// Whether the entry is a file or directory.
+    /// The entry's kind: a file, a directory, a socket or a FIFO.
     pub kind: NodeKind,
     /// Best-effort cached file size; zero for directories.
     pub size_hint: u64,

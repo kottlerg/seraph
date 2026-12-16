@@ -89,8 +89,9 @@ in `/temp` is absent from `/scratch` and one made in `/scratch` from `/temp`; `/
 takes a connection by its path, answers a call on the binder's receive cap with the connection's
 nonzero badge, and reaches nobody once removed; and a FIFO made in `/runtime` carries bytes and a
 doorbell from its write end to its read end, and finds a new pipe at the open after an end
-closed it. The view holds a read-only `/system` (`view_system = yes`) and, as a program leader's,
-a read-only `/programs`. The command-line testers make their fixture directories under
+closed it. std reads the socket and the FIFO, by path and in `/runtime`'s listing, as neither a
+file nor a directory. The view holds a read-only `/system` (`view_system = yes`) and, as a program
+leader's, a read-only `/programs`. The command-line testers make their fixture directories under
 `/files/usertest`.
 
 ---

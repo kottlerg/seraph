@@ -74,6 +74,31 @@ fn runtime_apart() -> Result<(), String>
     round_trip("/runtime/usertest", "/temp/usertest")
 }
 
+/// `Err` unless std reads the node `name` in `/runtime` as neither a
+/// file nor a directory, by its path and in `/runtime`'s listing.
+fn neither_file_nor_dir(name: &str) -> Result<(), String>
+{
+    let path = format!("/runtime/{name}");
+    let by_path = std::fs::metadata(&path)
+        .map_err(|e| format!("stat {path}: {e}"))?
+        .file_type();
+    let listed = std::fs::read_dir("/runtime")
+        .map_err(|e| format!("list /runtime: {e}"))?
+        .filter_map(Result::ok)
+        .find(|entry| entry.file_name() == name)
+        .ok_or_else(|| format!("{name} not listed in /runtime"))?
+        .file_type()
+        .map_err(|e| format!("{name}'s listed type: {e}"))?;
+    for (how, kind) in [("by its path", by_path), ("in its listing", listed)]
+    {
+        if kind.is_file() || kind.is_dir()
+        {
+            return Err(format!("{path} reads as a file or a directory {how}"));
+        }
+    }
+    Ok(())
+}
+
 /// The caps a check holds, deleted when it ends.
 struct Caps(Vec<u64>);
 
@@ -215,6 +240,7 @@ fn socket() -> Result<(), String>
     let (node, _) = namespace_lookup_file(root_dir_cap(), "runtime/usertest.sock")
         .map_err(|e| format!("{PATH} not walked: {e}"))?;
     caps.hold(node);
+    neither_file_nor_dir("usertest.sock")?;
     let connected = call(
         node,
         fs_labels::FS_CONNECT,
@@ -340,6 +366,7 @@ fn fifo() -> Result<(), String>
         &mut caps,
     )?;
     let node = made.cap(0, "FS_MKFIFO")?;
+    neither_file_nor_dir("usertest.fifo")?;
     let reader = End::open(node, fs_labels::FS_OPEN_FIFO_READ, &mut caps)?;
     let writer = End::open(node, fs_labels::FS_OPEN_FIFO_WRITE, &mut caps)?;
     // SAFETY: each end's ring is mapped, readable and writable, for as long

@@ -2739,14 +2739,7 @@ fn ns_readdir_one(
     {
         return Err(io::Error::other("seraph fs: NS_READDIR truncated name"));
     };
-    let kind = if kind_word == NodeKind::Dir as u64
-    {
-        NodeKind::Dir
-    }
-    else
-    {
-        NodeKind::File
-    };
+    let kind = NodeKind::from_word(kind_word).unwrap_or(NodeKind::File);
     Ok(Some(ReaddirEntry {
         name: bytes[NAME_OFF..end].to_vec(),
         kind,
@@ -2831,14 +2824,7 @@ pub fn stat(path: &Path) -> io::Result<FileAttr>
     let size = reply.word(0);
     let mtime_us = reply.word(1);
     let kind_word = reply.word(2);
-    let kind = if kind_word == NodeKind::Dir as u64
-    {
-        NodeKind::Dir
-    }
-    else
-    {
-        NodeKind::File
-    };
+    let kind = NodeKind::from_word(kind_word).unwrap_or(NodeKind::File);
     Ok(FileAttr { size, kind, mtime_us })
 }
 

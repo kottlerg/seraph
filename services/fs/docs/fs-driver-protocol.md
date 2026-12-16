@@ -1278,8 +1278,10 @@ notifications, `data` (bytes came) and `space` (room came). The caps the
 labels below hand out are derived from those objects, and `FS_REMOVE` of
 the node revokes every one of them, so a removed name reaches nobody. A
 socket's cap carries at most `STAT` and `WRITE`, a FIFO's `STAT`,
-`READ` and `WRITE`; neither is a file, so `FS_OPEN`, `FS_READ`,
-`FS_WRITE` and the other file labels answer on them as on a directory.
+`READ` and `WRITE`. Neither is a file: `FS_OPEN` on one answers
+`INVALID_BADGE`, as on a directory, and `FS_READ`, `FS_WRITE`,
+`FS_WRITE_MEMORY` and `FS_TRUNCATE`, where the cap's rights admit
+them, `INVALID_ARGUMENT`.
 
 The view service's tmpfs backend serves these labels
 ([services/viewd/docs/tmpfs.md](../../viewd/docs/tmpfs.md) § Sockets and

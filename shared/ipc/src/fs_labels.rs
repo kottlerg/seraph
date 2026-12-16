@@ -355,8 +355,9 @@ pub const FS_MKFIFO: u64 = 29;
 /// `shmem::SpscHeader` and its ring, `caps[1]` = the data notification
 /// (`WAIT`), `caps[2]` = the space notification (`NOTIFY`), as
 /// `runtime/ruststd`'s pipes use them. An open that finds the pipe closed
-/// by either end makes the FIFO a new pipe first; the old one stays with
-/// the ends that hold it. Errors: as
+/// by either end makes the FIFO a new pipe first, revoking every cap of
+/// the spent one; only the mappings its ends made of its ring stay.
+/// Errors: as
 /// `services/fs/docs/fs-driver-protocol.md` § Label 30:
 /// `FS_OPEN_FIFO_READ` lists them.
 pub const FS_OPEN_FIFO_READ: u64 = 30;

@@ -27,9 +27,9 @@
 /// interpreted as "everything I'm allowed"); subsequent data words carry
 /// the path bytes packed little-endian, components joined by single `/`,
 /// length taken from the label. No request caps. Reply on success: label
-/// = 0, `data[0]` = kind of the last entry walked (0 = File, 1 = Dir),
-/// `data[1]` = its cached size hint, `data[2]` = components consumed,
-/// `caps[0]` = derived node cap of that entry. On error the label is the
+/// = 0, `data[0]` = kind of the last entry walked (0 = File, 1 = Dir,
+/// 2 = Socket, 3 = Fifo), `data[1]` = its cached size hint, `data[2]` =
+/// components consumed, `caps[0]` = derived node cap of that entry. On error the label is the
 /// matching `NsError` wire code, `data[0]` the zero-based index of the
 /// failing component, with no caps.
 pub const NS_LOOKUP: u64 = 20;

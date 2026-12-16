@@ -341,7 +341,9 @@ mod proofs
     //! list's own; and each reader on every value of a few bytes, which
     //! reaches its every branch apart from those steps: rights of none, one
     //! and two rights and a separator alone; an entry with and without each
-    //! separator; a list of none, of a separator alone and of one entry. The
+    //! separator; a list of none, of a separator alone and of one entry,
+    //! which for `uses`, whose shortest entry is 3 bytes, is an entry out of
+    //! form, so the replay test and the fuzz target check its accept path. The
     //! loops over a rights text's rights (`rights`) and over a list's words
     //! (`check_endpoints`, `check_uses`) drive the steps; the walk of a
     //! value's words (`crate::value::Tokens`) and the decimal reader are
@@ -389,15 +391,29 @@ mod proofs
         property::declared_holds(text(&bytes));
     }
 
-    /// Every `uses` entry of up to 4 bytes: each separator, and a right
-    /// after the second; the rights after it are
-    /// [`rights_holds_on_every_value_of_up_to_3_bytes`]'s.
+    /// Every `uses` entry of up to 4 bytes: each separator, and the empty
+    /// rights after the second; a right after it, which takes 5 bytes, is
+    /// [`used_holds_on_an_entry_with_a_right_of_1_byte`]'s.
     #[kani::proof]
     #[kani::unwind(6)]
     fn used_holds_on_every_word_of_up_to_4_bytes()
     {
         let bytes: [u8; 4] = kani::any();
         property::used_holds(text(&bytes));
+    }
+
+    /// The `uses` entry `p:e:` with any byte of the formats' alphabet after
+    /// it: a right, so that `used` passes its rights part on, and a rights
+    /// part out of form; the rights themselves are
+    /// [`rights_holds_on_every_value_of_up_to_3_bytes`]'s.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn used_holds_on_an_entry_with_a_right_of_1_byte()
+    {
+        let right: u8 = kani::any();
+        kani::assume(right == b'\t' || (b' '..=b'~').contains(&right));
+        let bytes = [b'p', b':', b'e', b':', right];
+        property::used_holds(core::str::from_utf8(&bytes).unwrap_or_default());
     }
 
     /// One `endpoints` word of up to 3 bytes after any count of entries,
@@ -420,14 +436,16 @@ mod proofs
     }
 
     /// One `uses` word of up to 3 bytes after any count of entries, the
-    /// last any of up to 2 bytes or none, of the profile `p`: an entry in
-    /// and out of form, naming `p` and another profile, below, equal to and
-    /// above the one before it, and one past the most a profile uses.
+    /// last any `<profile>:<endpoint>` of a byte each, any prefix of one, or
+    /// none, of the profile `p`: an entry in and out of form, naming `p`
+    /// and another profile, below, equal to and above the one before it, and
+    /// one past the most a profile uses.
     #[kani::proof]
     #[kani::unwind(5)]
     fn use_step_holds_from_any_state()
     {
-        let last: [u8; 2] = kani::any();
+        let mut last: [u8; 3] = kani::any();
+        last[1] = b':';
         let word: [u8; 3] = kani::any();
         let last = if kani::any() { Some(text(&last)) } else { None };
         property::use_step_holds(last, kani::any(), text(&word), "p");

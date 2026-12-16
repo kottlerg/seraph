@@ -1,8 +1,9 @@
 # viewd IPC Interface
 
-IPC interface specification for the view service: its four endpoints, sessiond's `INIT`, a
-launcher's `RESOLVE_COMMAND` and `RESOLVE_APP`, the namespace labels its node caps serve, and the
-fs-driver labels of its tmpfs and apps endpoints. The label values, the request decoders and the
+IPC interface specification for the view service: its four endpoints, sessiond's `INIT` and
+`ADOPT_LEADER`, a launcher's `RESOLVE_COMMAND` and `RESOLVE_APP`, the leader's `JOB_BADGE`, a
+job badge's `LAUNCH_VIEW`, the namespace labels its node caps serve, and the fs-driver labels of
+its tmpfs and apps endpoints. The label values, the request decoders and the
 gate table are `shared/ipc/src/viewd_labels.rs`; the reply codes are
 `shared/ipc/src/viewd_errors.rs`.
 
@@ -13,10 +14,12 @@ gate table are `shared/ipc/src/viewd_labels.rs`; the reply codes are
 sessiond creates the four endpoints for each session's view service, keeps their originals for
 the session's life, and serves the view service a cap on each in its named rounds:
 
-- **The request endpoint**, `viewd.request`, a RECV, whose one receiver is the view service's main
-  thread. sessiond holds a SEND badged `SESSIOND_BADGE` (kind 1) for `INIT`; a launcher holds one
-  badged `RESOLVER_BADGE` (kind 2) for `RESOLVE_COMMAND` and `RESOLVE_APP`, and sessiond one for
-  an app leader's `RESOLVE_APP`.
+- **The request endpoint**, `viewd.request`, whose one receiver is the view service's main
+  thread; the view service holds RECV, SEND and GRANT on it, and mints its job badges on it.
+  sessiond holds a SEND badged `SESSIOND_BADGE` (kind 1) for `INIT` and `ADOPT_LEADER`; the
+  leader holds one badged `LEADER_RESOLVER_BADGE` (kind 2 with `RESOLVER_RIGHT_JOBS`), its
+  `viewd.resolver`, for `RESOLVE_COMMAND`, `RESOLVE_APP` and `JOB_BADGE`, and sessiond a copy
+  of it for an app leader's `RESOLVE_APP`; a job badge (kind 3) serves `LAUNCH_VIEW`.
 - **The namespace endpoint**, `viewd.namespace`, from which the view service mints every node cap
   of the view (namespace-protocol's badge: the node in bits 0 to 39, the rights from bit 40, of kind
   0) and on which its namespace threads receive.
@@ -29,9 +32,12 @@ the session's life, and serves the view service a cap on each in its named round
 
 The request and namespace endpoints check each request against one table, `viewd_labels::TABLE`,
 before a handler sees it; a refusal is `ipc::gate::REQUEST_REFUSED` with the refusal's code in
-`data[0]`. The table's node rows serve kind 0, `INIT`'s kind 1 and `RESOLVE_COMMAND`'s and
-`RESOLVE_APP`'s kind 2, so a request on a badge of the wrong kind is refused `WrongKind` by the
-gate. A request the gate admits on the endpoint that does not serve its operation
+`data[0]`. The table's node rows serve kind 0, `INIT`'s and `ADOPT_LEADER`'s kind 1,
+`RESOLVE_COMMAND`'s, `RESOLVE_APP`'s and `JOB_BADGE`'s kind 2, and `LAUNCH_VIEW`'s kind 3, so a
+request on a badge of the wrong kind is refused `WrongKind` by the gate, and a `JOB_BADGE` on a
+resolver without `RESOLVER_RIGHT_JOBS` or a `LAUNCH_VIEW` on a job badge without
+`JOB_RIGHT_LAUNCH` is refused `MissingRights`. A request the gate admits on the endpoint that does
+not serve its operation
 (`ViewOp::endpoint`), such as a namespace label sent on the request endpoint by the endpoint's
 unbadged original, is refused `WrongKind` the same way.
 
@@ -44,6 +50,9 @@ unbadged original, is refused `WrongKind` the same way.
 | `INIT` (1) | 1 | 2 to `INIT_MAX_WORDS` | 2 or 3 |
 | `RESOLVE_COMMAND` (2) | 2 | 2 to `RESOLVE_MAX_WORDS` | 0 |
 | `RESOLVE_APP` (3) | 2 | 4 to `RESOLVE_APP_MAX_WORDS` | 0 |
+| `JOB_BADGE` (4) | 2, `RESOLVER_RIGHT_JOBS` | 1 to `PATHS_MAX_WORDS` | 0 |
+| `LAUNCH_VIEW` (5) | 3, `JOB_RIGHT_LAUNCH` | 1 to `PATHS_MAX_WORDS` | 1 |
+| `ADOPT_LEADER` (6) | 1 | 0 | 1 |
 
 The tmpfs endpoint checks each request against the fs-driver protocol's table,
 `namespace_protocol::driver::TABLE`, and answers a refusal `REQUEST_REFUSED` the same way
@@ -162,13 +171,107 @@ Reply `SUCCESS` as `RESOLVE_COMMAND`'s.
 
 ---
 
+## Label 4: `JOB_BADGE`
+
+Start a job: the leader names its ceiling, the entries of its view a launch into the job may
+grant, and takes the job's badge, with which it launches the job's first process
+([docs/launch.md](launch.md)).
+
+| Word | Content |
+|---|---|
+| `data[0]` | The count of paths, 0 to `PATHS_MAX` (9) |
+| `data[1]` on | One name block per path: its length, 1 to `SESSION_PATH_MAX` (32) bytes, then its bytes, zero-padded to a whole word; no word after the last |
+
+A path is `/`, the whole view, or one of the session paths a launch grants: `/apps`,
+`/commands`, `/files`, `/settings/common`, `/system`, `/programs`, `/temp` and `/runtime`.
+Each must be held by the leader's view.
+
+Reply `SUCCESS` with no word and cap[0] the job badge: a SEND on the request endpoint of kind
+`JOB` (3) carrying `JOB_RIGHT_LAUNCH` and `JOB_RIGHT_LEADER`, whose identity names the job and
+the leader's view. It is a copy of an original the view service keeps, which it revokes when the
+job ends.
+
+| Code | Meaning |
+|---|---|
+| `INVALID_ARGUMENT` | The paths do not decode, or a path names no entry a launch grants |
+| `NOT_INIT` | No `INIT` has composed the view |
+| `NOT_IN_VIEW` | The leader's view does not hold a path |
+| `LIMIT` | The view service holds `JOBS_MAX` (16) jobs, or the session has spent its job serials |
+| `OUT_OF_MEMORY` | The badge could not be minted |
+
+---
+
+## Label 5: `LAUNCH_VIEW`
+
+Compose and install the view of a child that `CREATE_FROM_APP` made and that has not started,
+granting it the entries the launcher names ([docs/launch.md](launch.md)). Sent on a job badge:
+the leader's, which launches the job's first process once, or the one a launch view's process
+holds as `viewd.job`, which launches into the same job.
+
+| Word | Content |
+|---|---|
+| `data[0]` on | The session paths of the entries the launch grants, as `JOB_BADGE`'s |
+| cap[0] | The child's launcher handle, carrying `LAUNCHER_RIGHT_QUERY` and `LAUNCHER_RIGHT_OBSERVE`; the view service deletes it on every path |
+
+The view service asks procmgr for the identity the child was created with (`QUERY_IDENTITY`), maps
+it to an app of the view, reads the app's manifest under the recorded seal (`READ_APP_FILE`) and
+checks it against the seal, and composes the grant: each path held by the launcher's view, asked
+by the launched entry, and within the job's ceiling. It installs the view on the child through the
+view installer sessiond handed it (`INSTALL_VIEW`): the launch view's root, the app's tree as the
+bundle, and a job badge naming the new view, without `JOB_RIGHT_LEADER`, as the granted entry
+`viewd.job`; and it observes the child, or for a job's first process its job, so the view, and at
+the job's end its badges, are freed.
+
+Reply `SUCCESS` with no word and no cap: the view is installed, and the child may start.
+
+| Code | Meaning |
+|---|---|
+| `INVALID_ARGUMENT` | As for `JOB_BADGE` |
+| `NOT_INIT` | No `INIT` has composed the view |
+| `NOT_ADOPTED` | sessiond has not handed the view service its installer (`ADOPT_LEADER`) |
+| `STALE_JOB` | The badge's job or launch view has ended |
+| `JOB_LAUNCHED` | The leader's badge, of a job whose first process was launched |
+| `NOT_ADMITTED` | procmgr recorded no app identity for the child, or no set row of the session maps the app or its interpreter |
+| `MANIFEST_REFUSED` | The manifest's read was refused, or it does not decode, disagrees with the seal, or states no such entry |
+| `LEADER_ONLY` | The entry's `callers` is `leader` and the badge lacks `JOB_RIGHT_LEADER` |
+| `NOT_IN_VIEW` | The launcher's view does not hold a path |
+| `NOT_ASKED` | No ask of the launched entry covers a path |
+| `BEYOND_CEILING` | The job's ceiling does not hold a path |
+| `LIMIT` | The view service holds `LAUNCH_VIEWS_MAX` (64) launch views, or the session has spent its view serials |
+| `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |
+| `IO_ERROR` | A call to procmgr or a read failed |
+| `OUT_OF_MEMORY` | A badge, a node cap or a copy could not be made, or the event queue was not made |
+
+---
+
+## Label 6: `ADOPT_LEADER`
+
+Hand the view service the view installer over the session's leader, once: the authority with which
+`LAUNCH_VIEW` installs the views of the leader's descendants. sessiond mints it on its session
+creator (`MINT_VIEW_INSTALLER`) once the leader is made, and sends it on its SEND.
+
+| Word | Content |
+|---|---|
+| — | No data word |
+| cap[0] | The view installer (`procmgr_labels::VIEW_INSTALLER`) |
+
+Reply `SUCCESS` with no word and no cap.
+
+| Code | Meaning |
+|---|---|
+| `NOT_INIT` | No `INIT` has composed the view; the cap is deleted |
+| `ALREADY_ADOPTED` | An installer was adopted already; the cap is deleted |
+
+---
+
 ## Namespace labels
 
 Each node cap serves `NS_LOOKUP`, `NS_STAT`, `NS_READDIR` and `NS_FORWARD` through
 `namespace_protocol::dispatch_request_or_forward`
 ([shared/namespace-protocol/README.md](../../../shared/namespace-protocol/README.md)). A walk that
 reaches a forwarded entry is forwarded to the server that holds its tree, and its reply is that
-server's; the tree and its forwarding are [docs/view.md](view.md)'s. The view's own nodes serve no
+server's; the tree and its forwarding are [docs/view.md](view.md)'s, and a launch view's
+[docs/launch.md](launch.md)'s. The view's own nodes serve no
 file label: a command's file is a name, not a program.
 
 ---

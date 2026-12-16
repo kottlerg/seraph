@@ -313,8 +313,9 @@ fn asked(asks: &[Ask<'_>], named: Named) -> Option<Access>
     asks.iter().filter_map(own).max()
 }
 
-/// The grant of a child whose entry is `launched`, launched by a caller whose view is `caller` in a job whose ceiling is
-/// `ceiling`, naming the session paths `paths`.
+/// The grant of a child whose entry is `launched`, launched by a caller
+/// whose view is `caller` in a job whose ceiling is `ceiling`, naming the
+/// session paths `paths`.
 ///
 /// Each path must name a grantable entry, lie in the caller's view, be
 /// covered by an ask, and lie within the ceiling; it is granted at the

@@ -489,9 +489,10 @@ Implementation status: `CREATE_FROM_APP`, its launcher-handle reply, the identit
 ([procmgr IPC interface](../services/procmgr/docs/ipc-interface.md) § Label 39: `CREATE_FROM_APP`, §
 Label 40: `QUERY_IDENTITY`, § Session creator), and so are the view installer and the start's
 refusal until the view is committed (§ Label 49: `MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`,
-§ Label 2: `START_PROCESS`). Design intent, not yet implemented: the session's view service, which
-installs the views, by [#2144](https://github.com/kottlerg/seraph/issues/2144); `CREATE_UNSEALED`,
-by [#2158](https://github.com/kottlerg/seraph/issues/2158).
+§ Label 2: `START_PROCESS`). The session's view service installs the views of the children a
+leader's jobs launch ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)). Design
+intent, not yet implemented: `CREATE_UNSEALED`, by
+[#2158](https://github.com/kottlerg/seraph/issues/2158).
 
 Every process of a session is created from an app's entry
 ([application-model.md](application-model.md) § Identity, § Launching). `CREATE_FROM_APP` names the

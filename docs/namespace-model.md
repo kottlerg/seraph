@@ -343,19 +343,17 @@ slots in `ProcessInfo.system_root_cap` and `ProcessInfo.current_dir_cap`
 § Label 12 and [process-lifecycle.md](process-lifecycle.md) § ProcessInfo /
 InitInfo Handover Discipline).
 
-A child created from an app in a session receives its root, its
-working directory, its own app tree in `ProcessInfo`'s `bundle` slot and
-a table of the capabilities granted to it by name from the session's
-view service, through procmgr's view installer (`INSTALL_VIEW`), never
-from its spawner: the handle its launcher holds carries no
-`CONFIGURE_NAMESPACE` ([Views](#views)). A session's app leader is the exception until the view
-service holds the installer: sessiond, its spawner, installs the view the view service composed for
-it, through an installer it mints over the leader and deletes after the commit
-([Session Supervision](session-supervision.md) § A session's services). procmgr's view installer and
-`ProcessInfo`'s `bundle_cap` and granted table are implemented
-([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Label 50); the view
-service is design intent, not yet implemented:
-[#2144](https://github.com/kottlerg/seraph/issues/2144).
+A child created from an app in a session receives its root, its working directory, its own app tree
+in `ProcessInfo`'s `bundle` slot and a table of the capabilities granted to it by name from the
+session's view service, through the view installer sessiond hands it (`INSTALL_VIEW`), never from
+its spawner: the handle its launcher holds carries no `CONFIGURE_NAMESPACE` ([Views](#views)). A
+session's app leader is the exception: sessiond, its spawner, creates it before the view service
+holds the installer and installs the view the view service composed for it, through an installer it
+mints over the leader and deletes after the commit ([Session Supervision](session-supervision.md) §
+A session's services). procmgr's view installer, the view service's install of each launched child's
+view and `ProcessInfo`'s `bundle_cap` and granted table are implemented ([procmgr IPC
+Interface](../services/procmgr/docs/ipc-interface.md) § Label 50;
+[services/viewd/docs/launch.md](../services/viewd/docs/launch.md)).
 
 A process that is delivered no namespace capability has no namespace
 access. The runtime library (`std`) treats this as the absence of
@@ -388,14 +386,13 @@ Outside a session's launches, the spawner is the cap-distribution authority: it 
 root capability at process-creation time, and absent delivery the child has no namespace access. A
 process created from an app in a session is the exception: the session's view service installs its
 view, never its spawner, and procmgr refuses to start it before that view is committed, so a parent
-never holds what its child was granted. A session's app leader is the exception until the view
-service holds the installer: sessiond, which creates it, installs its view and keeps the originals
-of what it grants it, its own named entries and the session's resolver ([Session
-Supervision](session-supervision.md) § A session's services; [Views](#views); procmgr's refusal and
-its view installer are implemented, the view service is design intent, not yet implemented:
-[#2144](https://github.com/kottlerg/seraph/issues/2144)). Procmgr holds no namespace cap of its own.
-For the wire mechanism see [`services/procmgr/README.md`](../services/procmgr/README.md); for the
-std bindings see [`runtime/ruststd/README.md`](../runtime/ruststd/README.md).
+never holds what its child was granted. A session's app leader is the exception: sessiond, which
+creates it before the view service holds the installer, installs its view and keeps the originals of
+what it grants it, its own named entries and the session's resolver ([Session
+Supervision](session-supervision.md) § A session's services; [Views](#views); procmgr's refusal, its
+view installer and the view service's install are implemented). Procmgr holds no namespace cap of
+its own. For the wire mechanism see [`services/procmgr/README.md`](../services/procmgr/README.md);
+for the std bindings see [`runtime/ruststd/README.md`](../runtime/ruststd/README.md).
 
 ---
 
@@ -404,8 +401,9 @@ std bindings see [`runtime/ruststd/README.md`](../runtime/ruststd/README.md).
 Implementation status: the view service, the session view, the view rules as the session view meets
 them and the forwarded entry (§ Cross-server entries) are built
 ([services/viewd/README.md](../services/viewd/README.md)), as is sessiond's install of the root the
-view service's `INIT` replies as the leader's (§ The leader's root below). Launch views, the trees
-passed down a job and the working directory's rule are design intent, built by
+view service's `INIT` replies as the leader's (§ The leader's root below). Launch views are built
+([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)); the trees passed down a job,
+the working directory's rule, `/self` and the declarations are design intent, built by
 [#2144](https://github.com/kottlerg/seraph/issues/2144). Designation stays design intent for
 [#153](https://github.com/kottlerg/seraph/issues/153) (v0.6.0).
 
@@ -446,18 +444,22 @@ session namespace holds and where each lies in storage are
   `NoReceiver` re-walks the held ancestor's path through the session's vfsd root and replaces the
   entry's capability; an absent mount answers absent.
 - **The leader's root.** sessiond hands the view service the session's storage, its sets and the
-  profile's view settings (`INIT`); the view service composes the session namespace and answers
-  its root, which sessiond installs as the leader's before the leader starts. A program leader's
-  comes through procmgr's `CONFIGURE_NAMESPACE`. An app leader is created after `INIT`, from the
-  answer to sessiond's `RESOLVE_APP` of its app and entry, and its view is installed at its create
-  through a view installer sessiond mints over it (`INSTALL_VIEW`): the root, the app's own tree in
-  the `bundle` slot, and by name sessiond's named capabilities and the view service's resolver.
+  profile's view settings (`INIT`); the view service composes the session namespace and answers its
+  root, which sessiond installs as the leader's before the leader starts. A program leader's comes
+  through procmgr's `CONFIGURE_NAMESPACE`. An app leader is created after `INIT`, from the answer to
+  sessiond's `RESOLVE_APP` of its app and entry, and its view is installed at its create through a
+  view installer sessiond mints over it (`INSTALL_VIEW`): the root, the app's own tree in the
+  `bundle` slot, and by name sessiond's named capabilities and the view service's resolver, which
+  carries the right to start jobs. sessiond then mints a view installer over the made leader and
+  hands it to the view service (`ADOPT_LEADER`); a session whose view service does not adopt it
+  ends.
 - **A launch view.** For each child launched from an app, the view service composes the child's
-  view and installs it through procmgr's view installer (`INSTALL_VIEW`): the root, the working
-  directory, the app's own tree in the `bundle` slot, and the granted capabilities by name.
-  procmgr refuses to start such a child before the view is committed, and refuses an install
-  outside the installer's tree or after the start. The child's parent never holds what the child
-  was granted.
+  view and installs it through the view installer it adopted from sessiond (`INSTALL_VIEW`): the
+  root, the app's own tree in the `bundle` slot, and its job badge by name (`viewd.job`); the
+  working directory and the other granted capabilities are design intent, not yet implemented.
+  procmgr refuses to start such a child before the view is committed, and refuses an install outside
+  the installer's tree or after the start. The child's parent never holds what the child was
+  granted.
 - **By path, never by capability.** The view service composes every entry it grants from its own
   session namespace, by path. A launcher names granted entries as session paths, and each is
   accepted only when it is present in the launcher's view; the view service never composes an entry
@@ -508,9 +510,8 @@ This makes the mechanism agnostic to:
   root. Other processes hold attenuations.
 - **Sessions** — each session's view service composes every process's
   view from the session's profile, its owner's storage and the grants of
-  the launch, and installs it ([Views](#views); the session view is
-  built, and launch views are design intent, not yet implemented:
-  [#2144](https://github.com/kottlerg/seraph/issues/2144)). An owner, and
+  the launch, and installs it ([Views](#views); the session view and launch views are
+  built, as [services/viewd/docs/launch.md](../services/viewd/docs/launch.md) states). An owner, and
   from v0.5.0 an authenticated account, becomes the policy-layer mapping
   from a session to the storage its views hold.
 

@@ -126,8 +126,9 @@ its operator SEND (`sessiond.operator`, or `sessiond.console` for the local cons
    procmgr's `CREATE_FROM_APP` and installs the view of (`INSTALL_VIEW`), its root being its view
    and no vfsd root given: an app leader takes no named rounds, and receives sessiond's named
    entries and the resolver by name in the granted table `INSTALL_VIEW` gives it. sessiond then
-   marks the leader a job root with procmgr's `CONFIGURE_TREE`, keeping the job root, and replies
-   the key.
+   marks the leader a job root with procmgr's `CONFIGURE_TREE`, keeping the job root, mints a view
+   installer over the leader and hands it to the view service (`ADOPT_LEADER`, bounded by
+   `ADOPT_TIMEOUT_MS`), and replies the key.
 2. `SESSION_STDIO` once per stream (stdin, stdout, stderr), with the key, the direction, the ring
    capacity and the ring's three caps, which sessiond installs on the leader with procmgr's
    `CONFIGURE_PIPE` ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md)).
@@ -198,7 +199,7 @@ argument the nonce is an ordinary one.
 | `MEMORY_CRITICAL` (3) | memmgr's pressure level reads `CRITICAL`; the interface waits for it to change and asks again |
 | `TABLE_FULL` (4) | The interface holds `SESSIONS_PER_INTERFACE` sessions, or no slot is free to it and the table did not grow: an interface without `CONSOLE_AUTHORITY` takes a slot only while the free slots after it cover the `CONSOLE_RESERVE` slots kept for local consoles that no console session holds, and the table grows on demand unless the heap cannot hold the larger table |
 | `SHUTTING_DOWN` (8) | `END_SESSIONS` was received and no `RESUME_SESSIONS` after it: sessiond opens no session until the power-off or reset is found not to have taken effect; also when the shutdown step or the interface's end ended the session while it was being opened |
-| `CREATE_FAILED` (6) | A budget node or the leader was not made, vfsd refused the session's endpoint, its root or its owner's root, the view service was not made or did not answer `INIT` within `INIT_TIMEOUT_MS`, the view service refused an app leader's `RESOLVE_APP` or did not answer it within `RESOLVE_TIMEOUT_MS`, procmgr refused an app leader's view install (`MINT_VIEW_INSTALLER`, `INSTALL_VIEW`), or procmgr refused to mark the leader a job root; `data[0]` is memmgr's, vfsd's, the view service's or procmgr's error, or 0 for a step of sessiond's own (the lookup of the leader's binary, a derivation, the leader's or the view service's observation, the view service's start, the funding of sessiond's `CSpace`) |
+| `CREATE_FAILED` (6) | A budget node or the leader was not made, vfsd refused the session's endpoint, its root or its owner's root, the view service was not made or did not answer `INIT` within `INIT_TIMEOUT_MS`, the view service refused an app leader's `RESOLVE_APP` or did not answer it within `RESOLVE_TIMEOUT_MS`, procmgr refused an app leader's view install (`MINT_VIEW_INSTALLER`, `INSTALL_VIEW`), procmgr refused to mark the leader a job root, procmgr refused the view installer over the leader, or the view service refused its `ADOPT_LEADER` or did not answer it within `ADOPT_TIMEOUT_MS`; `data[0]` is memmgr's, vfsd's, the view service's or procmgr's error, or 0 for a step of sessiond's own (the lookup of the leader's binary, a derivation, the leader's or the view service's observation, the view service's start, the funding of sessiond's `CSpace`) |
 
 On every refusal no leader exists: the relay is deleted, or posted when a leader was made and
 destroyed again because its death could not be watched.

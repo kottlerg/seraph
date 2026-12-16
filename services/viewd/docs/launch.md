@@ -1,0 +1,128 @@
+# viewd Launch Views
+
+How the view service starts a session's jobs, composes the view of each process a job launches
+from the session's view, installs it, and frees it. The labels are
+[ipc-interface.md](ipc-interface.md)'s § Label 4 to § Label 6; the session view these views are
+taken from is [view.md](view.md)'s; the model is the
+[Application Model](../../../docs/application-model.md)'s § Launching and the
+[Filesystem Layout](../../../docs/filesystem-layout.md)'s § Launch view.
+
+---
+
+## Jobs and badges
+
+The leader's `viewd.resolver` carries `RESOLVER_RIGHT_JOBS`. With it the leader starts a job
+(`JOB_BADGE`), naming the job's ceiling as session paths, each held by its own view
+(`viewd_compose::launch::ceiling`), and takes the job's badge: a SEND on the request endpoint of
+kind `JOB` with `JOB_RIGHT_LAUNCH` and `JOB_RIGHT_LEADER`, whose identity is the job's serial
+above the serial of the launcher's view, 0 for the leader's.
+
+A job badge launches into its job (`LAUNCH_VIEW`). The leader's launches the job's first process,
+once: a second launch on it is refused `JOB_LAUNCHED`, so no two procmgr jobs share one of the
+view service's. Each launched process is granted a job badge of its own as `viewd.job`, carrying
+`JOB_RIGHT_LAUNCH` alone and naming its job and its launch view, with which it launches into the
+same job from its own view.
+
+Every badge the view service hands out is a copy of an original it keeps: one per job, the
+leader's, and one per launch view. Freeing a job or a view revokes its original, so no copy
+outlives what it names (§ Lifetimes).
+
+---
+
+## The launch
+
+`LAUNCH_VIEW` carries the child's launcher handle, made by `CREATE_FROM_APP` and not started, and
+the session paths of the entries to grant. The view service, in order:
+
+1. **Reads the identity.** procmgr's `QUERY_IDENTITY` names the app and the entry the child was
+   created from, by root pin, seal hash and identifier, and its interpreter for an interpreted
+   entry. A set row of the session must map each, so the child is an app of the view; a child
+   procmgr recorded no identity for is refused `NOT_ADMITTED`.
+2. **Reads the manifest.** The app's `manifest` is read through procmgr's `READ_APP_FILE` under
+   the recorded pin and seal hash, so its bytes are those the verified seal commits, then decoded
+   and checked against the seal (`app_manifest::agree`). A manifest that does not read, decode or
+   agree, or that states no such entry, is refused `MANIFEST_REFUSED` and logged. An entry whose
+   `callers` is `leader` is launched only on a badge carrying `JOB_RIGHT_LEADER`.
+3. **Composes the grant** (§ The grant).
+4. **Installs the view** through the view installer sessiond handed over with `ADOPT_LEADER`
+   (`INSTALL_VIEW`): the launch view's root, the tree of the child's own app as its bundle, and its
+   job badge as `viewd.job`. Before the commit it observes the child (`OBSERVE`), so no committed
+   view goes unfreed. A refused round or observer aborts the install, frees the view and answers
+   `INSTALL_REFUSED`.
+
+The launcher then starts the child, which runs in its launch view alone.
+
+---
+
+## The grant
+
+A path the launch names is granted when, checked in this order:
+
+- it names an entry a launch grants (`/` or a root entry of § Jobs and badges' list), or the
+  launch is refused `INVALID_ARGUMENT`;
+- the launcher's view holds it, or `NOT_IN_VIEW`;
+- an ask of the launched entry covers it, or `NOT_ASKED`: an entry's own ask (`files`,
+  `commands`, `home` for `/settings/common`, `temp`, `runtime`) read-write, `namespace`
+  every entry read-write, `namespace:read` every entry read-only;
+- the job's ceiling holds it, or `BEYOND_CEILING`.
+
+Each entry is granted at the narrowest of the launcher's access, the ask's and the ceiling's, and
+`/` grants every entry the launcher holds within the ceiling. Until the session's default rules
+exist ([#2155](https://github.com/kottlerg/seraph/issues/2155)), every named ask within the
+ceiling is granted: no rule withholds one and none is referred. `/tmp` is held when `/temp` is
+granted and the entry's `compat` declares `tmp`. A launch view holds no `/scratch`.
+
+---
+
+## The launch view's tree
+
+A launch view is served on the namespace endpoint beside the session view, from the same records:
+its nodes are those of the session view at the same paths, under the view's serial
+([view.md](view.md) § The tree).
+
+- **Only what is granted.** Its root lists, in the session view's order, `apps` and each entry
+  granted, then `tmp`. An entry it does not hold is absent: not listed, and a lookup of it answers
+  `NotFound`.
+- **Read-only where granted so.** An entry granted read-only carries the read-only rights at most.
+- **`/apps`.** It lists every app of the view when `/apps` is granted, and otherwise the child's
+  own app, its interpreter, and the apps its entry's `views` names that the view holds.
+- **`/settings`.** It lists `common` alone.
+- **`/tmp`.** It is `/temp` at a second name.
+
+A node cap of a freed view names nothing: its serial is never reused in a session, and a lookup on
+it answers `NotFound`.
+
+---
+
+## Lifetimes
+
+procmgr posts the end of each launched process, and of each job, to one event queue, which a
+thread of the view service drains:
+
+- the first process of a job is observed through its job, as procmgr binds an observer on a handle
+  that names a job's first process to the job, so its view lives until the job ends;
+- any other launched process is observed itself, and its end frees its view;
+- a job's end frees the job and every view in it.
+
+Each freed job's and view's badge original is revoked, then deleted. The jobs and views sit under
+one lock, held for a lookup or a change and never across a call.
+
+---
+
+## Bounds
+
+| Bound | Value | Past it |
+|---|---|---|
+| `JOBS_MAX` | 16 jobs held at once | `JOB_BADGE` refused `LIMIT` |
+| `LAUNCH_VIEWS_MAX` | 64 launch views held at once | `LAUNCH_VIEW` refused `LIMIT` |
+| Serials | 2^24 - 1 jobs and launch views each per session | refused `LIMIT` |
+| Event queue | 256 entries | never reached: twice the views and jobs held |
+
+A job whose first process was never launched is never observed, and holds its place until the
+session ends.
+
+---
+
+## Summarized By
+
+[services/viewd/README.md](../README.md), [ipc-interface.md](ipc-interface.md)

@@ -177,11 +177,12 @@ service executes as built, since procmgr verified it.
   ([ipc-design.md](ipc-design.md) § Request Contract).
 - The view service checks every request on its namespace and request endpoints against one
   constant table, `viewd_labels::TABLE`, through the same gate before any handler runs: the
-  namespace endpoint serves only the namespace protocol, and the request endpoint only `INIT`, on
-  the badge of sessiond's SEND, and `RESOLVE_COMMAND` and `RESOLVE_APP`, on a resolver's, so a
-  request on the wrong endpoint is refused `REQUEST_REFUSED`, and an `INIT` after one that
-  succeeded is refused
-  `ALREADY_INIT` ([services/viewd/docs/ipc-interface.md](../services/viewd/docs/ipc-interface.md);
+  namespace endpoint serves only the namespace protocol, and the request endpoint only `INIT` and
+  `ADOPT_LEADER`, on the badge of sessiond's SEND, `RESOLVE_COMMAND` and `RESOLVE_APP`, on a
+  resolver's, `JOB_BADGE`, on a resolver's that carries `RESOLVER_RIGHT_JOBS`, and `LAUNCH_VIEW`, on
+  a job badge that carries `JOB_RIGHT_LAUNCH`, so a request on the wrong endpoint is refused
+  `REQUEST_REFUSED`, and an `INIT` after one that succeeded is refused `ALREADY_INIT`
+  ([services/viewd/docs/ipc-interface.md](../services/viewd/docs/ipc-interface.md);
   `services/viewd`).
 - The view service checks every request on its tmpfs endpoint, which serves the session's in-memory
   trees, against the fs-driver protocol's constant table, `namespace_protocol::driver::TABLE`,
@@ -998,8 +999,9 @@ servers of a session's endpoints execute as built.
   equal the ones the creator passes, and records the identity, the entry and the seal hash, as built
   (`services/procmgr/src/app_create.rs`;
   [services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 39);
-  planned, the creator takes them from the session's set, and the view service composes no launch
-  view for a process whose record differs from the session's set row
+  the view service composes no launch view for a process whose record differs from the session's set
+  row, as built ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § The launch);
+  planned, the creator takes them from the session's set
   ([#2144](https://github.com/kottlerg/seraph/issues/2144)).
 - A parent never holds what its child was granted: `CREATE_FROM_APP` answers its creator with a
   launcher handle alone, which carries no `CONFIGURE_NAMESPACE`, `CHECKPOINT` or `DEBUG` and no
@@ -1010,22 +1012,23 @@ servers of a session's endpoints execute as built.
   over a root the child's parent chain reaches, committed its view, and an installer reaches no
   process outside that tree, as built
   ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 49,
-  § Label 50); planned, the view service holds the installer scoped to the session's process tree
-  ([#2144](https://github.com/kottlerg/seraph/issues/2144)). Until then sessiond creates a session's
+  § Label 50); the view service holds an installer scoped to the session's process tree, which
+  sessiond mints over the made leader on its session creator and hands it, and it installs the view
+  of each child the leader's jobs launch, as built
+  ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)). sessiond creates a session's
   app leader and installs its view itself, through an installer it mints over the leader on its
   session creator and deletes after the commit, so it holds the originals of what it grants the
   leader, its own named entries and the session's resolver
-  ([services/sessiond/README.md](../services/sessiond/README.md)); no service creates any other
-  app's child, and svctest does, through its `session-launcher` fixture, which installs each
-  child's view.
+  ([services/sessiond/README.md](../services/sessiond/README.md)); svctest creates app children
+  through its `session-launcher` fixture, which installs each child's view.
 - Views under the rules of [namespace-model.md](namespace-model.md) § Views: an entry not granted is
   absent and answers not found; the view service composes each granted entry from its own session
   namespace by path, never from a capability a caller hands it; only `/apps/<identifier>` trees pass
   down a job, each accepted only as a node of the view service's own verified backend; `/temp` and
   `/runtime` never pass across an app boundary; a working directory passes only when its path is in
   the child's view, under `/scratch` only within the job, and never under `/self`
-  (`shared/namespace-protocol`, and `services/viewd`, which composes the session's view as built;
-  [#2140](https://github.com/kottlerg/seraph/issues/2140),
+  (`shared/namespace-protocol`, and `services/viewd`, which composes the session's view and each
+  launch view as built; [#2140](https://github.com/kottlerg/seraph/issues/2140),
   [#2141](https://github.com/kottlerg/seraph/issues/2141),
   [#2144](https://github.com/kottlerg/seraph/issues/2144)).
 - Grants are ceilings: a manifest requests and never grants, and an ask beyond the launching job's

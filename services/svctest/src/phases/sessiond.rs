@@ -1550,9 +1550,7 @@ fn composition(caps: &Caps, operator: u64, phase: &str)
 /// identifier or an entry no set names `NOT_FOUND`.
 fn app_leader(operator: u64, phase: &str)
 {
-    use svctest_fixtures::apps::{
-        LEADER_APP, LEADER_CHANGED_BLOCK, LEADER_CHANGED_FILE, LEADER_ENTRY,
-    };
+    use svctest_fixtures::apps::{LEADER_APP, LEADER_ENTRY};
 
     let mut session = Session::open_profile(operator, b"app-leader", phase);
     session.expect(PROMPT, phase);
@@ -1591,20 +1589,7 @@ fn app_leader(operator: u64, phase: &str)
         ),
         "{phase}: the app leader's caps"
     );
-    // The bundle is the view's app tree, whose blocks the view service checks
-    // against the seal: block 0 is read, and the block the store changes is
-    // refused.
-    let block = LEADER_CHANGED_BLOCK;
-    session.send(&format!("bundle {LEADER_CHANGED_FILE} {block}"), phase);
-    let reads = session.line_after(&format!("bundle {LEADER_CHANGED_FILE}: "), phase);
-    assert_eq!(
-        reads,
-        format!(
-            "block 0 read, block {block} refused {:#x}",
-            ipc::fs_errors::IO_ERROR
-        ),
-        "{phase}: the app leader's reads through its bundle"
-    );
+    bundle_reads(&mut session, phase);
     let [_, _, view, resolver] = hold_roots(operator, session.key, phase);
     let _ = syscall::cap_delete(view);
     for (identifier, entry, wanted) in [
@@ -1645,6 +1630,29 @@ fn app_leader(operator: u64, phase: &str)
     assert!(
         status.success(),
         "{phase}: the app leader's exit gave {status}"
+    );
+}
+
+/// The app leader of `session` reads through its bundle, the view's app tree
+/// whose blocks the view service checks against the seal: block 0 of the
+/// leader app's changed file is read, and the block its store changes is
+/// refused `IO_ERROR`. Apart from [`app_leader`], whose frame it would
+/// widen past the stack-frame bound.
+#[inline(never)]
+fn bundle_reads(session: &mut Session, phase: &str)
+{
+    use svctest_fixtures::apps::{LEADER_CHANGED_BLOCK, LEADER_CHANGED_FILE};
+
+    let block = LEADER_CHANGED_BLOCK;
+    session.send(&format!("bundle {LEADER_CHANGED_FILE} {block}"), phase);
+    let reads = session.line_after(&format!("bundle {LEADER_CHANGED_FILE}: "), phase);
+    assert_eq!(
+        reads,
+        format!(
+            "block 0 read, block {block} refused {:#x}",
+            ipc::fs_errors::IO_ERROR
+        ),
+        "{phase}: the app leader's reads through its bundle"
     );
 }
 

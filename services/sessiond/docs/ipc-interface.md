@@ -186,11 +186,11 @@ argument the nonce is an ordinary one.
 | `INVALID_ARGUMENT` (5) | A cap that is not an EventQueue with `POST`, or a name block other than the one `pack_open` makes |
 | `PROFILE_REFUSED` (9) | sessiond holds no profile of the name that image policy binds to the interface's id and that starts on an open (`start = open`): a name no profile file carries, a profile sessiond refused at start, a boot profile, or one bound to no interface or to another; logged |
 | `NOT_READY` (10) | A profile the opened one `requires` has no started session yet; the interface asks again after its retry wait |
-| `OWNERS_ABSENT` (11) | The profile uses owner storage, as every profile does, and vfsd's last report finds no mount at `/data/owners`, or vfsd answers the owner's root `NO_MOUNT` (`OWNER_ROOT`), or a loss of it is read while the session is opened; the interface asks again after its retry wait |
+| `OWNERS_ABSENT` (11) | The profile uses owner storage, as every profile but one with `persist = none` does, and vfsd's last report finds no mount at `/data/owners`, or vfsd answers the owner's root `NO_MOUNT` (`OWNER_ROOT`), or a loss of it is read while the session is opened; the interface asks again after its retry wait |
 | `MEMORY_CRITICAL` (3) | memmgr's pressure level reads `CRITICAL`; the interface waits for it to change and asks again |
 | `TABLE_FULL` (4) | The interface holds `SESSIONS_PER_INTERFACE` sessions, or no slot is free to it and the table did not grow: an interface without `CONSOLE_AUTHORITY` takes a slot only while the free slots after it cover the `CONSOLE_RESERVE` slots kept for local consoles that no console session holds, and the table grows on demand unless the heap cannot hold the larger table |
 | `SHUTTING_DOWN` (8) | `END_SESSIONS` was received and no `RESUME_SESSIONS` after it: sessiond opens no session until the power-off or reset is found not to have taken effect; also when the shutdown step or the interface's end ended the session while it was being opened |
-| `CREATE_FAILED` (6) | A budget node or the leader was not made, vfsd refused the session's endpoint, its root or its owner's root, the view service was not made or did not answer `INIT` within `INIT_TIMEOUT_MS`, or procmgr refused to mark the leader a job root; `data[0]` is memmgr's, vfsd's or procmgr's error, or 0 for a step of sessiond's own (the lookup of the leader's binary, a derivation, the leader's or the view service's observation, the view service's start, the funding of sessiond's `CSpace`) |
+| `CREATE_FAILED` (6) | A budget node or the leader was not made, vfsd refused the session's endpoint, its root or its owner's root, the view service was not made or did not answer `INIT` within `INIT_TIMEOUT_MS`, the view service refused an app leader's `RESOLVE_APP` or did not answer it within `RESOLVE_TIMEOUT_MS`, procmgr refused an app leader's view install (`MINT_VIEW_INSTALLER`, `INSTALL_VIEW`), or procmgr refused to mark the leader a job root; `data[0]` is memmgr's, vfsd's, the view service's or procmgr's error, or 0 for a step of sessiond's own (the lookup of the leader's binary, a derivation, the leader's or the view service's observation, the view service's start, the funding of sessiond's `CSpace`) |
 
 On every refusal no leader exists: the relay is deleted, or posted when a leader was made and
 destroyed again because its death could not be watched.
@@ -224,8 +224,9 @@ destroyed again because its death could not be watched.
 | `data[0]` | The interface's nonce |
 | `data[1]` | The session's key |
 
-sessiond sends the leader procmgr's `CONFIGURE_NAMESPACE` with the root of the session's view, which
-its view service's `INIT` answered, and no working directory, then `START_PROCESS`.
+sessiond sends a program leader procmgr's `CONFIGURE_NAMESPACE` with the root of the session's view,
+which its view service's `INIT` answered, and no working directory, then `START_PROCESS`. An app
+leader's view was installed at its create (`OPEN_SESSION`), so it is sent `START_PROCESS` alone.
 
 | Reply | When |
 |---|---|
@@ -329,7 +330,7 @@ capability of an ended session dead with them. Without the argument every reques
 
 | Reply | When |
 |---|---|
-| `SUCCESS` (0) | Copies, in order, of the session's vfsd root, its owner root, the root of its view and its resolver, each when sessiond holds it; a session that uses owner storage, as every profile does, holds all four |
+| `SUCCESS` (0) | Copies, in order, of the session's vfsd root, its owner root, the root of its view and its resolver, each when sessiond holds it; a session that uses owner storage holds all four, and one whose profile has `persist = none` holds no owner root |
 | `UNKNOWN_INTERFACE` (2) | No interface holds the nonce |
 | `NO_SESSION` (7) | The key names no live session of the interface with a vfsd root |
 | `INVALID_ARGUMENT` (5) | sessiond runs without `HOLD_ARG` |

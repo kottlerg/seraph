@@ -42,15 +42,19 @@ by the seal hash's 128 lowercase hex digits.
 | `/apps/<identifier>` | forwarded | read-only (`LOOKUP`, `READDIR`, `STAT`, `READ`, `EXEC`) | the app's store directory, from the session's vfsd root |
 | `/commands` | the view's | `LOOKUP`, `READDIR`, `STAT` | the names of the view |
 | `/commands/<name>` | the view's file, empty | `STAT` | the name; `RESOLVE_COMMAND` resolves it |
-| `/files` | forwarded | read and write (`LOOKUP`, `READDIR`, `STAT`, `READ`, `WRITE`, `MUTATE_DIR`) | `files/` of the owner root |
+| `/files` | forwarded | read and write (`LOOKUP`, `READDIR`, `STAT`, `READ`, `WRITE`, `MUTATE_DIR`) | `files/` of the owner root: the owner's directory on disk, or the owner tree in memory with `VIEW_OWNER_IN_MEMORY` |
 | `/settings` | the view's | read and write | `common`, then the apps of the view |
 | `/settings/common` | forwarded | read and write | `settings/common/` of the owner root |
 | `/settings/<identifier>` | forwarded | read and write | `settings/<root pin>/<identifier>/` of the owner root, the root pin the app's |
 | `/system` | forwarded | read-only | `/system` of the session's vfsd root, with `VIEW_SYSTEM` |
 | `/programs` | forwarded | read-only | `/programs` of the session's vfsd root, with `VIEW_PROGRAMS` |
+| `/temp` | forwarded | read and write | the session scratch, a tree of the tmpfs backend ([tmpfs.md](tmpfs.md)) |
+| `/runtime` | forwarded | read and write | the rendezvous tree, a tree of the tmpfs backend beside `/temp` |
+| `/scratch` | forwarded | read and write | the leader's job scratch, a tree of the tmpfs backend |
 
 The root lists `apps`, `commands`, then `files` and `settings` when the session holds owner storage,
-then `system` and `programs` when their flags are set. An entry the view does not hold is absent:
+on disk or in memory, then `system` and `programs` when their flags are set, then `temp`, `runtime`
+and `scratch`. An entry the view does not hold is absent:
 not listed, and a lookup of it answers `NotFound`. No entry hides behind a right, so every directory
 lists exactly what it holds. A `/settings` directory is made in the owner's storage, each component
 of its path, when a walk first reaches it and it is absent.
@@ -80,13 +84,14 @@ reply is the holding server's.
 - **Re-resolved.** A forward that fails with `InvalidCapability` or `NoReceiver`, its server
   restarted or gone, drops the entry's cap and walks again once, walking to the entry anew from the
   same root; the vfsd root and the owner root are caps on the session's vfsd endpoint, which vfsd
-  re-resolves across a driver's restart. A directory absent on that walk answers `NotFound`; a
+  re-resolves across a driver's restart. A tmpfs tree's root is minted anew on the tmpfs endpoint,
+  which lives as long as the view service. A directory absent on that walk answers `NotFound`; a
   second stale forward answers `IoError`.
 - **No cap reused under a forward.** A forward holds the entry's cap for its call, so a cap dropped
   as stale meanwhile is deleted only once no forward holds it, and its slot is never reused under a
   call that still names it.
 
-The view service holds at most one cap per forwarded entry: `2 × APPS_MAX + 4` caps for a view at
+The view service holds at most one cap per forwarded entry: `2 × APPS_MAX + 7` caps for a view at
 its bounds.
 
 ---
@@ -96,7 +101,9 @@ its bounds.
 The main thread is the request endpoint's one receiver. Once `INIT` has composed the view, two
 threads receive on the namespace endpoint, so one walk waiting on a forward leaves the other
 serving. The view is read-only after `INIT` apart from the forwarded entries' caps, whose table is
-the one lock, held for a lookup or an insert and never across a call.
+the one lock, held for a lookup or an insert and never across a call. One more thread receives on
+the tmpfs endpoint, under the tmpfs backend's own locks ([tmpfs.md](tmpfs.md) § Threads and
+locks); a namespace thread's walk to an in-memory tree is a call to it, never a lock it shares.
 
 ---
 

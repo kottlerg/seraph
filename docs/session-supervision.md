@@ -47,9 +47,9 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 
 | Part | Issue |
 |---|---|
-| The test profile, and the view service installing an app leader's root through procmgr's view installer (§ A session's services, § Profiles) | #2141 |
-| The view service installing each launched child's view (§ A session's services) | #2144 |
-| The recovery console and `persist = none` (§ Profiles) | #2142 |
+| The test profile (§ Profiles) | #2141 |
+| The view service holding procmgr's view installer and installing each launched child's view (§ A session's services) | #2144 |
+| The recovery console (§ Profiles); `/runtime`'s sockets and FIFOs (§ A session's services) | #2142 |
 | The configuration reader and machine profiles, their owners in the owner registry, the reader as a stop candidate (§ The configuration reader, § Profiles, § Stop Sources) | #2156 |
 | Server sessions: an app or a hidden entry as a server's leader, revoke-and-re-resolve of its declared endpoints, the slots reserved for its restarts, and those restarts held uncharged while owners' storage is lost (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
 | The session's log endpoint and the per-tree log source (§ Per-session endpoints) | #2159 |
@@ -63,8 +63,9 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 ## Today
 
 The system runs with image profiles and image policy, each image profile's owner derived and the
-root of its directory under `/data/owners` held for each session by sessiond and its view service,
-and the terminal is the only interface through which a person starts a program:
+root of its directory under `/data/owners` held for each session that uses owner storage (every
+profile but one with `persist = none`) by sessiond and its view service, and the terminal is the
+only interface through which a person starts a program:
 
 - sessiond reads the image profiles and image policy at start and starts each session as its
   profile names it ([services/sessiond/README.md](../services/sessiond/README.md)). The default
@@ -79,14 +80,18 @@ and the terminal is the only interface through which a person starts a program:
   its leader receives by name (`vfsd.root`) the session's root of vfsd's tree, minted on that
   endpoint; sessiond holds the root of the profile's owner's directory under `/data/owners`, which
   vfsd makes on the owner's first session; the session's end revokes every capability vfsd minted
-  for it (§ Per-session endpoints). Every profile uses owner storage, so sessiond opens no session
-  while no mount is at `/data/owners`, and the loss of that mount hangs up every session (§ Session
-  end).
+  for it (§ Per-session endpoints). A profile with `persist = none` keeps its owner's storage in
+  its view service's memory, and sessiond asks vfsd for no owner root for it; every other profile
+  uses owner storage, so sessiond opens none of their sessions while no mount is at `/data/owners`,
+  and the loss of that mount hangs up every session that holds owner storage (§ Session end).
 - Each session has a view service, which sessiond creates in the session's services node before the
-  leader and initialises with the session's vfsd root, its owner's root, the profile's sets and its
-  view settings ([services/viewd/README.md](../services/viewd/README.md)). It composes the
-  session view, `/apps`, `/commands`, `/files` and `/settings`, a read-only `/programs` for
-  a leader that is a program, and a read-only `/system` when the profile sets `view_system`;
+  leader and initialises with the session's vfsd root, its owner's root when the session uses owner
+  storage (for a profile with `persist = none`, `VIEW_OWNER_IN_MEMORY` and no owner root),
+  charge-only handles of the session-scratch node and the jobs node, the profile's sets and its view
+  settings ([services/viewd/README.md](../services/viewd/README.md)). It composes the session view,
+  `/apps`, `/commands`, `/files` and `/settings`, its in-memory `/temp`, `/runtime` and the
+  leader's `/scratch`, a read-only `/programs` for a leader that is a program, and a read-only
+  `/system` when the profile sets `view_system`;
   sessiond installs the view's root as the leader's before the start, and the leader receives the
   view service's resolver by name (`viewd.resolver`). The view service's death hangs up its
   session (§ Session end).
@@ -262,15 +267,22 @@ sessiond creates a session's own services through the session-creator capability
 with no svcmgr recipe ([Supervision](supervision.md) § Late-Launch Rule). Each runs in the session's
 services node, with the session's log source:
 
-- **The view service.** One per session, created before the leader on the two endpoints sessiond
+- **The view service.** One per session, created before the leader on the three endpoints sessiond
   makes for it (§ Per-session endpoints), which it takes by name in one named round, and
   initialised by sessiond's `INIT` ([services/viewd/README.md](../services/viewd/README.md)). It
+  holds the session's in-memory trees, `/temp`, `/runtime`, the leader's `/scratch`, and the owner
+  storage of a `persist = none` profile, which `INIT` asks for with `VIEW_OWNER_IN_MEMORY`; each
+  is charged to a node of the session (§ Attribution) and ends with the view service. It
   composes the session namespace from the owner's storage, the session's vfsd roots, its spaces and
-  the sets the profile lists, installs the leader's root, and installs every launched child's view
-  ([Namespace Model](namespace-model.md) § Views). While a leader is a program, sessiond installs
-  the root `INIT` replies as the leader's. sessiond observes the view service's handle; its death
-  hangs up the session, which ends after the profile's `hangup_grace`, and it is never restarted
-  alone.
+  the sets the profile lists, and installs every launched child's view
+  ([Namespace Model](namespace-model.md) § Views). sessiond installs the root `INIT` replies as the
+  leader's: a program leader's through procmgr's `CONFIGURE_NAMESPACE` at the session's start; an
+  app leader's at its create, which follows `INIT`. sessiond resolves the profile's app and entry on
+  the view service (`RESOLVE_APP`), creates the leader from the answer through `CREATE_FROM_APP`,
+  and installs its view through a view installer it mints over the leader (`INSTALL_VIEW`): the
+  root, the app's store directory as its bundle, and by name sessiond's named capabilities and the
+  view service's resolver. sessiond observes the view service's handle; its death hangs up the
+  session, which ends after the profile's `hangup_grace`, and it is never restarted alone.
 
 When the session ends, sessiond destroys its services with the leader's tree.
 
@@ -290,7 +302,7 @@ session's end; no revoke waits on the server the endpoint reaches.
 | Each fs driver the session's walks reach | vfsd, the first time a walk of the session reaches the driver; at the driver's restart vfsd revokes it, so every capability minted on it fails closed, and creates a fresh one for the new driver | every node, open and filesystem-session capability for the session |
 | logd | sessiond, over logd's seed-only session-minter capability, with the owner, the profile's name and the origin class; a restarted logd, which serves a fresh table, is handed each live session's receive side and record again, so the endpoint and every log capability minted from it persist | nothing: procmgr mints each of the session's processes' log capability from the session's source (§ procmgr Mechanism) |
 | A server session's declared endpoints | sessiond, from the profile's `endpoints`, one for the profile, at sessiond's start | a SEND for each client session whose profile names the endpoint in `uses` and which image policy admits, badged with the client kind, the rights the `uses` entry names and an identity sessiond draws for that (client, endpoint) pair, never reused within a boot ([services/sessiond/README.md](../services/sessiond/README.md) § Server endpoints) |
-| The view service | sessiond, both of the view service's endpoints apart: the namespace endpoint and the request endpoint | on the namespace endpoint, every node capability of the session namespace and every view's root; on the request endpoint, nothing: sessiond mints the leader's SEND on it, which resolves command names |
+| The view service | sessiond, the view service's three endpoints apart: the namespace endpoint, the request endpoint and the tmpfs endpoint | on the namespace endpoint, every node capability of the session namespace and every view's root; on the tmpfs endpoint, every node, open and filesystem-session capability of the session's in-memory trees; on the request endpoint, nothing: sessiond mints the leader's SEND on it, which resolves command names |
 
 - **Server sessions.** sessiond holds a declared endpoint's original for the server's profile,
   across the profile's sessions, and hands each session's leader the receive side at its start, so
@@ -449,9 +461,13 @@ node's handle
 Under it, it makes two nodes: the services node, whose max is the profile's `services_share`, and
 the jobs node, whose max is `memory_max` less that share. The session's services, and every
 server's records for the session (vfsd's, the fs drivers', logd's), are charged to the services
-node; the leader is charged to the jobs node with `CREATE_CHARGE_NODE`, and every job, and the
-session scratch, within it. A job at the jobs node's max therefore leaves the session's services
-running.
+node; the leader is charged to the jobs node with `CREATE_CHARGE_NODE`, and every job within it.
+Under the jobs node sessiond makes the session-scratch node, whose max is the session-scratch quota,
+a quarter of the jobs node's max (`sessiond_config::launch::scratch_quota`); the view service
+charges `/temp`, `/runtime` and in-memory owner storage to it, and the leader's `/scratch` to the
+jobs node, through charge-only handles `INIT` carries. A job at the jobs node's max therefore
+leaves the session's services running, and a full `/temp` leaves the jobs three quarters of their
+node.
 
 Every process of the session is charged within the session node's subtree, so a program's pages
 count in its job, its session and sessiond, and never in an interface's subtree: svcmgr's stop list

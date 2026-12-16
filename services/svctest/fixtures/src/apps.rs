@@ -109,6 +109,14 @@ pub const SHOWN_ENTRY: &str = "shown";
 /// The hidden entry of [`HIDDEN_APP`].
 pub const HIDDEN_ENTRY: &str = "secret";
 
+/// The app whose one entry, [`LEADER_ENTRY`], hidden, runs the `leader`
+/// fixture: the leader of the services layer's `app-leader` profile, which
+/// sessiond creates from the app's row of [`TestSet::Fixtures`].
+pub const LEADER_APP: &str = "test.seraph.leader";
+
+/// The hidden entry of [`LEADER_APP`].
+pub const LEADER_ENTRY: &str = "leader";
+
 /// The app with a second program-role file: entry [`SECOND_ENTRY`], and
 /// [`SECOND_PROGRAM`], a program line no entry names.
 pub const SECOND_APP: &str = "test.seraph.second";
@@ -348,6 +356,7 @@ mod tests
             INTERPRETER_APP,
             SCRIPT_APP,
             HIDDEN_APP,
+            LEADER_APP,
             SECOND_APP,
         ]
         {

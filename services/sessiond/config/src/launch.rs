@@ -62,6 +62,26 @@ pub const fn budget(memory_max: Option<u64>, services_share: Option<u64>) -> Bud
     }
 }
 
+/// The share of the jobs node's max the session-scratch node takes: its max
+/// is the jobs node's divided by this (docs/limits.md).
+pub const SCRATCH_SHARE: u64 = 4;
+
+/// The max, in pages, of the session-scratch node under a jobs node of max
+/// `jobs` pages: a [`SCRATCH_SHARE`]th of it, at least a page; [`NO_MAX`]
+/// under a jobs node with none. The view service charges the session's
+/// `/temp`, `/runtime` and in-memory owner storage to it, so they take at
+/// most that share of what the session's jobs may hold.
+#[must_use]
+pub const fn scratch_quota(jobs: u64) -> u64
+{
+    if jobs == NO_MAX
+    {
+        return NO_MAX;
+    }
+    let share = jobs / SCRATCH_SHARE;
+    if share == 0 { 1 } else { share }
+}
+
 /// Whether a profile of `memory_max` `memory_max` and `services_share`
 /// `services_share`, in bytes, bounds its session's view service
 /// (docs/session-supervision.md § Profiles, Validation at load): every
@@ -78,8 +98,10 @@ pub const fn bounds_view(memory_max: Option<u64>, services_share: Option<u64>) -
     }
 }
 
-/// The options of the `CREATE_FROM_FILE` that creates a program leader, or
-/// a session's view service, on the session creator.
+/// The options of the create of a session's leader, or its view service, on
+/// the session creator: the `CREATE_FROM_FILE` of a program
+/// ([`Self::label`]) or the `CREATE_FROM_APP` of an app's entry
+/// ([`Self::app_label`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LeaderCreate
 {
@@ -118,12 +140,46 @@ impl LeaderCreate
         }
         label
     }
+
+    /// The label of the `CREATE_FROM_APP` that creates an app leader from an
+    /// entry that is not interpreted: [`Self::label`]'s flags under
+    /// `CREATE_FROM_APP`'s opcode, but `CREATE_ARGV_ENV`. An app leader
+    /// takes no argv: procmgr records its entry on it, which
+    /// `QUERY_IDENTITY` answers, and the create's caps, the app's
+    /// directory, an interpreted entry's interpreter's, the charge node's
+    /// handle and the relay, then fill a message's four slots.
+    #[must_use]
+    pub const fn app_label(self) -> u64
+    {
+        (self.label() & !procmgr_labels::CREATE_APP_OPCODE_MASK & !procmgr_labels::CREATE_ARGV_ENV)
+            | procmgr_labels::CREATE_FROM_APP
+    }
+
+    /// The label of the `CREATE_FROM_APP` that creates an app leader from an
+    /// interpreted entry: [`Self::app_label`]'s, with
+    /// `CREATE_APP_INTERPRETER`.
+    #[must_use]
+    pub const fn interpreted_app_label(self) -> u64
+    {
+        self.app_label() | procmgr_labels::CREATE_APP_INTERPRETER
+    }
 }
 
 #[cfg(test)]
 mod tests
 {
     use super::*;
+
+    // Defect caught: a session-scratch node as large as the jobs node, so a
+    // session's scratch can take what its jobs need, or one of no page, so
+    // the view's first scratch page is refused.
+    #[test]
+    fn the_scratch_node_takes_a_share_of_the_jobs_node()
+    {
+        assert_eq!(scratch_quota(4096), 1024);
+        assert_eq!(scratch_quota(3), 1);
+        assert_eq!(scratch_quota(NO_MAX), NO_MAX);
+    }
 
     // Defect caught: the jobs node given the session's whole max beside the
     // services' share, so the two together overrun the session, or a size
@@ -176,7 +232,12 @@ mod tests
 
     // Defect caught: a private-image profile's leader created shared, so its
     // session's processes share text with every other instance; a relay
-    // flag on a boot session's create, which carries no relay cap.
+    // flag on a boot session's create, which carries no relay cap; an app
+    // leader's create under another opcode, without the program leader's
+    // flags, with a flag CREATE_FROM_APP refuses, or with the interpreter
+    // flag its entry does not call for; an app leader's create asking more
+    // caps than a message carries, as an interpreted entry's with an argv
+    // and a relay does.
     #[test]
     fn the_leader_label_carries_what_the_profile_and_the_opener_ask()
     {
@@ -199,6 +260,43 @@ mod tests
             both.label(),
             base | procmgr_labels::CREATE_PRIVATE_IMAGE | procmgr_labels::CREATE_DEATH_RELAY
         );
+        let app = both.app_label();
+        assert_eq!(
+            app & procmgr_labels::CREATE_APP_OPCODE_MASK,
+            procmgr_labels::CREATE_FROM_APP
+        );
+        assert_eq!(
+            app & !procmgr_labels::CREATE_APP_OPCODE_MASK,
+            both.label()
+                & !procmgr_labels::CREATE_APP_OPCODE_MASK
+                & !procmgr_labels::CREATE_ARGV_ENV
+        );
+        assert_eq!(app & procmgr_labels::CREATE_APP_REFUSED, 0);
+        assert_eq!(
+            both.interpreted_app_label(),
+            app | procmgr_labels::CREATE_APP_INTERPRETER
+        );
+        // The caps the label's flags call for: the app's directory, then one
+        // for each flag that takes a cap of its own.
+        let caps = |label: u64| {
+            [
+                procmgr_labels::CREATE_APP_INTERPRETER,
+                procmgr_labels::CREATE_CHARGE_NODE,
+                procmgr_labels::CREATE_ARGV_ENV,
+                procmgr_labels::CREATE_DEATH_RELAY,
+            ]
+            .into_iter()
+            .filter(|&flag| label & flag != 0)
+            .count()
+            .saturating_add(1)
+        };
+        for options in [plain, both]
+        {
+            for label in [options.app_label(), options.interpreted_app_label()]
+            {
+                assert!(caps(label) <= syscall_abi::MSG_CAP_SLOTS_MAX);
+            }
+        }
         let lowest = LeaderCreate {
             priority: 0,
             ..plain

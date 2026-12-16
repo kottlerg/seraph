@@ -730,6 +730,12 @@ impl Session
 ///   profile logs its sets' command-name clash and second root
 ///   ([`composition`]); a job at its session's jobs-node max leaves the
 ///   view service serving ([`jobs_max`]).
+/// - A session of the `app-leader` profile is led by the fixtures set's
+///   leader app, whose root is its view, which holds no `/programs`; the
+///   leader finds the services layer's named capabilities and its view
+///   service's resolver in its granted table, and that resolver answers
+///   `RESOLVE_APP` for the leader app and not found for an app or an entry
+///   no set names ([`app_leader`]).
 /// - A leader that never asks for its rounds, a session of an interface
 ///   registered under `SILENT_NONCE`, holds no sessiond thread: another
 ///   session runs and ends meanwhile. It is ended when
@@ -758,9 +764,11 @@ fn sessiond_phase(caps: &Caps)
     named_caps(operator, phase);
     vfsd_roots(operator, phase);
     composition(caps, operator, phase);
+    app_leader(operator, phase);
     jobs_max(operator, phase);
     silent_leader(operator, send, phase);
     super::session_endpoints::server_endpoints(operator, send, phase);
+    super::session_scratch::scratch_trees(operator, phase);
     let _ = syscall::cap_delete(send);
 }
 
@@ -1493,6 +1501,101 @@ fn composition(caps: &Caps, operator: u64, phase: &str)
     session.close(phase);
 }
 
+/// A session of the `app-leader` profile, led by the hidden entry of the
+/// fixtures set's leader app, which sessiond resolves on the session's view
+/// service and creates from the set's row. The leader's root is its view: `/`
+/// lists `system`, which the profile's `view_system` gives, and no
+/// `programs`, which an app's view never holds, and a lookup of `/programs`
+/// answers not found. Its granted table holds the services layer's two named
+/// capabilities and its view service's resolver, and no vfsd root; its
+/// `CREATE_FROM_APP` carries no creator endpoint, so `caps` reports
+/// `creator=gone`. The session's resolver answers
+/// `RESOLVE_APP` of the leader app with its store directory, and an
+/// identifier or an entry no set names `NOT_FOUND`.
+fn app_leader(operator: u64, phase: &str)
+{
+    use svctest_fixtures::apps::{LEADER_APP, LEADER_ENTRY};
+
+    let mut session = Session::open_profile(operator, b"app-leader", phase);
+    session.expect(PROMPT, phase);
+    // The directory is named by its entry name: the services layer's sources
+    // name no install path of the programs layer.
+    let programs = "programs";
+    session.send("ls /", phase);
+    let listed = session.line_after("ls /: ", phase);
+    let names: Vec<&str> = listed.split(' ').collect();
+    assert!(
+        names.contains(&"system") && !names.contains(&programs),
+        "{phase}: the app leader's root lists {listed:?}"
+    );
+    session.send(&format!("look /{programs}"), phase);
+    session.expect(&format!("look /{programs}: NotFound"), phase);
+    session.send(
+        &format!(
+            "caps {} {} {} {}",
+            sl::HOLD_NOTIFICATION_NAME,
+            sl::HOLD_QUEUE_NAME,
+            sl::VFSD_ROOT_NAME,
+            ipc::viewd_labels::RESOLVER_NAME
+        ),
+        phase,
+    );
+    // Read the line and compare it, so a wrong line fails the phase where
+    // `expect` would wait on for text that never comes.
+    let caps = session.line_after(&format!("{}=", sl::HOLD_NOTIFICATION_NAME), phase);
+    assert_eq!(
+        caps,
+        format!(
+            "notification {}=event-queue {}=missing {}=endpoint creator=gone",
+            sl::HOLD_QUEUE_NAME,
+            sl::VFSD_ROOT_NAME,
+            ipc::viewd_labels::RESOLVER_NAME
+        ),
+        "{phase}: the app leader's caps"
+    );
+    let [_, _, view, resolver] = hold_roots(operator, session.key, phase);
+    let _ = syscall::cap_delete(view);
+    for (identifier, entry, wanted) in [
+        (LEADER_APP, LEADER_ENTRY, ipc::viewd_errors::SUCCESS),
+        (
+            "test.seraph.absent",
+            LEADER_ENTRY,
+            ipc::viewd_errors::NOT_FOUND,
+        ),
+        (LEADER_APP, "absent", ipc::viewd_errors::NOT_FOUND),
+    ]
+    {
+        let msg = ipc::viewd_labels::resolve_app_message(identifier.as_bytes(), entry.as_bytes())
+            .unwrap_or_else(|| panic!("{phase}: no RESOLVE_APP of {identifier} {entry}"));
+        let ipc_buf = std::os::seraph::current_ipc_buf();
+        // SAFETY: ipc_buf is the registered IPC buffer.
+        let reply = unsafe { ipc::ipc_call(resolver, &msg, ipc_buf) }
+            .unwrap_or_else(|e| panic!("{phase}: RESOLVE_APP of {identifier} {entry}: {e:?}"));
+        let caps = reply.caps().len();
+        for &cap in reply.caps()
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+        assert_eq!(
+            reply.label, wanted,
+            "{phase}: RESOLVE_APP of {identifier} {entry} replied {:#x}",
+            reply.label
+        );
+        assert_eq!(
+            caps,
+            usize::from(wanted == ipc::viewd_errors::SUCCESS),
+            "{phase}: RESOLVE_APP of {identifier} {entry} carried {caps} capabilities"
+        );
+    }
+    let _ = syscall::cap_delete(resolver);
+    session.send("exit", phase);
+    let status = session.wait(phase);
+    assert!(
+        status.success(),
+        "{phase}: the app leader's exit gave {status}"
+    );
+}
+
 /// The view of root `view` gives `/<dir>/<name>` the rights `wanted`: a
 /// lookup asking for them alone is answered. A walk narrows each step by
 /// its parent's rights, so a directory of the view that carries fewer than
@@ -1630,17 +1733,17 @@ fn session_stop(operator: u64, send: u64, phase: &str)
 
 /// How long a step waits for a session's capabilities to die after its
 /// leader's end, which sessiond acts on once procmgr has posted it.
-const ROOT_DEATH_WAIT: Duration = Duration::from_secs(5);
+pub(super) const ROOT_DEATH_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a step waits for vfsd's owners notice to reach sessiond.
 const OWNERS_WAIT: Duration = Duration::from_secs(10);
 
 /// The interval at which a step looks again for what it waits for.
-const POLL: Duration = Duration::from_millis(10);
+pub(super) const POLL: Duration = Duration::from_millis(10);
 
 /// Whether `cap` is served: a call of `NS_STAT` on it is answered with a
 /// directory's attributes.
-fn serves_a_directory(cap: u64) -> bool
+pub(super) fn serves_a_directory(cap: u64) -> bool
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     crate::ipc_util::ns::ns_stat(cap, ipc_buf).is_ok_and(|(_, _, kind)| kind == 1)
@@ -1676,7 +1779,7 @@ pub(super) fn hold_roots(operator: u64, key: u64, phase: &str) -> [u64; 4]
 
 /// Whether `cap` is answered at all: a call of `NS_STAT` on it returns,
 /// whatever its reply.
-fn answers(cap: u64) -> bool
+pub(super) fn answers(cap: u64) -> bool
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: ipc_buf is the registered IPC buffer.
@@ -1761,13 +1864,16 @@ fn vfsd_roots(operator: u64, phase: &str)
 /// The names the root of an operator session's view lists, in order: the
 /// profile uses owner storage and sets `view_system`, and its leader is a
 /// program.
-const OPERATOR_VIEW_ROOT: [&[u8]; 6] = [
+const OPERATOR_VIEW_ROOT: [&[u8]; 9] = [
     b"apps",
     b"commands",
     b"files",
     b"settings",
     b"system",
     b"programs",
+    b"temp",
+    b"runtime",
+    b"scratch",
 ];
 
 /// The view of an operator session, of root `view`, and its view service's

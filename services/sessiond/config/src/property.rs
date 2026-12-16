@@ -27,7 +27,9 @@ use svc_grammar::{Entry, MissingEquals};
 use crate::endpoints::{self, ENDPOINT_NAME_MAX, ENDPOINTS_MAX, EntryFault, USES_MAX};
 use crate::grants::{self, Grants};
 use crate::policy::{self, Conflict, Line, Policy, Seen};
-use crate::profile::{self, Fields, Leader, Preset, Profile, RESTART_LIMIT_MAX, Restart, Start};
+use crate::profile::{
+    self, Fields, Leader, Persist, Preset, Profile, RESTART_LIMIT_MAX, Restart, Start,
+};
 use crate::value::{self, ListFault, TIME_MAX_MS};
 use crate::{Error, ErrorKind, FILE_MAX};
 
@@ -817,6 +819,7 @@ fn profile_key(key: &str) -> Option<usize>
         "view_system" => 12,
         "endpoints" => ENDPOINTS_KEY,
         "uses" => 14,
+        "persist" => 15,
         _ => return None,
     })
 }
@@ -958,6 +961,9 @@ fn profile_value_reading<'a>(
             None => return Err(ErrorKind::Value("view_system")),
         },
         "endpoints" | "uses" => profile_endpoints_value_reading(fields, name, key, value)?,
+        "persist" if value == "owner" => fields.persist = Persist::Owner,
+        "persist" if value == "none" => fields.persist = Persist::None,
+        "persist" => return Err(ErrorKind::Value("persist")),
         _ => match yes_no(value)
         {
             Some(opt_out) => fields.debug_opt_out = Some(opt_out),
@@ -1034,6 +1040,7 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         view_system,
         endpoints,
         uses,
+        persist,
     } = *a;
     lines.iter().eq(b.lines.iter())
         && leader == b.leader
@@ -1051,6 +1058,7 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         && view_system == b.view_system
         && endpoints == b.endpoints
         && uses == b.uses
+        && persist == b.persist
 }
 
 /// The profile `fields` state by the formats document's rules that span keys, in its
@@ -1058,8 +1066,10 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
 /// neither (else the line of the one set); a server started at boot (else the
 /// later of the `preset` and `start` lines); a restart only on a server
 /// (else the earlier restart line); `endpoints` only on a server (else the
-/// later of the `preset` and `endpoints` lines); a services share below a
-/// finite max (else the later memory line).
+/// later of the `preset` and `endpoints` lines); neither `endpoints` nor
+/// `uses` on a profile an app leads (else the latest of the `leader`,
+/// `endpoints` and `uses` lines); a services share below a finite max (else
+/// the later memory line).
 pub(crate) fn profile_finish_reading<'a>(
     name: &'a str,
     fields: &Fields<'a>,
@@ -1095,6 +1105,14 @@ pub(crate) fn profile_finish_reading<'a>(
             ErrorKind::EndpointsNotServer,
         );
     }
+    if matches!(leader, Leader::App { .. })
+        && (!fields.endpoints.is_empty() || !fields.uses.is_empty())
+    {
+        return fail(
+            line(0).max(line(ENDPOINTS_KEY)).max(line(14)),
+            ErrorKind::EndpointsAppLeader,
+        );
+    }
     if let (Some(max), Some(share)) = (fields.memory_max, fields.services_share)
         && max <= share
     {
@@ -1116,6 +1134,7 @@ pub(crate) fn profile_finish_reading<'a>(
         view_system: fields.view_system,
         endpoints: fields.endpoints,
         uses: fields.uses,
+        persist: fields.persist,
     })
 }
 

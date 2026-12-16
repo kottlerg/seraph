@@ -14,7 +14,7 @@ through procmgr's verified read, which hands it the body once the signature and 
 the crate decodes the body. Validation at load is the decoders' refusals below,
 `policy::check_profile`, the rule that spans a profile and image policy, and the rules that span
 the set of profiles (§ The set of profiles), with sessiond's own refusal of a profile whose leader
-is an app ([services/sessiond/README.md](../README.md) § Profiles).
+is an app but that names no set ([services/sessiond/README.md](../README.md) § Profiles).
 
 ---
 
@@ -67,6 +67,7 @@ of a list entry that carries a prefix stays apart from a name, as an entry of `e
 | `view_system` | `yes` or `no` | `no` | whether the session's view holds a read-only `/system`, the operator option ([docs/filesystem-layout.md](../../../docs/filesystem-layout.md) § Session view) |
 | `endpoints` | one to `endpoints::ENDPOINTS_MAX` entries `<endpoint>` or `<endpoint>:<rights>`, strictly ascending by `<endpoint>`, a name | none | the endpoints the server's sessions serve, each with the rights a client's badge on it may carry |
 | `uses` | one to `endpoints::USES_MAX` entries `<profile>:<endpoint>` or `<profile>:<endpoint>:<rights>`, strictly ascending by `<profile>:<endpoint>`, each part a name | none | the endpoints the session is a client of, each with the rights its badge carries |
+| `persist` | `owner` or `none` | `owner` | where the session keeps its owner's storage: in the owner's directory under `/data/owners`, so the session waits for that mount, or in its view's memory (`viewd_labels::VIEW_OWNER_IN_MEMORY` in `INIT`), ending with the session and needing no mount ([docs/session-supervision.md](../../../docs/session-supervision.md) § Profiles) |
 
 A profile restarts when it states both `restart_limit` and `restart_backoff`, and not when it
 states neither. Beside the refusals of the format, a profile is refused:
@@ -88,6 +89,10 @@ states neither. Beside the refusals of the format, a profile is refused:
   server;
 - for `endpoints` on an `interactive` profile, at the later of its `preset` and `endpoints`
   lines: only a server serves declared endpoints;
+- for `endpoints` or `uses` on a profile whose `leader` is an app, at the latest of its
+  `leader`, `endpoints` and `uses` lines: a session's endpoints reach a leader only in its
+  named rounds, which an app leader does not serve, and an app takes its capabilities from its
+  view;
 - for a `services_share` at or above a finite `memory_max`, at the later of the two lines, which
   would leave the session's jobs no memory.
 

@@ -6,10 +6,13 @@
 //! IPC labels for the view service (`viewd`), the per-session namespace
 //! server (`services/viewd/README.md`).
 //!
-//! The view service serves two endpoints, apart: the namespace endpoint, on
-//! which every node cap of the session's view is minted, and the request
+//! The view service serves three endpoints, apart: the namespace endpoint, on
+//! which every node cap of the session's view outside its in-memory trees
+//! is minted, the request
 //! endpoint, on which sessiond initialises the view ([`INIT`]) and a launcher
-//! resolves a command name ([`RESOLVE_COMMAND`]). Every request on either is
+//! resolves a command name ([`RESOLVE_COMMAND`]), and the tmpfs endpoint, on
+//! which a tmpfs thread serves the fs-driver protocol for the session's
+//! in-memory trees. Every request on the first two is
 //! checked against one request-gate table, [`TABLE`] (`crate::gate`), before
 //! a handler sees it, and an admitted request of the other endpoint's
 //! operations is refused there too ([`ViewOp::endpoint`]). Its badges are in
@@ -29,7 +32,10 @@ use core::prelude::rust_2024::*;
 
 use crate::badge::{Badge, Kind, Rights};
 use crate::gate::{Admitted, BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
-use crate::procmgr_labels::{APP_DIGEST_WORDS, APP_TARGET_MAX_WORDS, AppTarget};
+use crate::procmgr_labels::{
+    APP_DIGEST_WORDS, APP_TARGET_MAX_WORDS, AppTarget, CREATE_APP_ENTRY_MAX,
+    CREATE_APP_IDENTIFIER_MAX,
+};
 use crate::{IpcMessage, MSG_DATA_WORDS_MAX, ns_labels, viewd_errors};
 
 /// The kind of a node cap on the namespace endpoint: kind 0, which every
@@ -56,6 +62,10 @@ pub const REQUEST_NAME: &str = "viewd.request";
 /// The name under which sessiond gives the view service its namespace
 /// endpoint, on which it receives and from which it mints every node cap.
 pub const NAMESPACE_NAME: &str = "viewd.namespace";
+/// The name under which sessiond gives the view service its tmpfs endpoint,
+/// on which it receives the fs-driver protocol's requests for its in-memory
+/// trees and from which it mints their node, open and session caps.
+pub const TMPFS_NAME: &str = "viewd.tmpfs";
 /// The name under which a session's leader finds, in its named bootstrap
 /// rounds, a SEND of the [`RESOLVER`] kind on its view service's request
 /// endpoint.
@@ -63,11 +73,14 @@ pub const RESOLVER_NAME: &str = "viewd.resolver";
 
 /// Initialise the view, once, from sessiond's SEND ([`SESSIOND`]).
 ///
-/// Request: `data[0]` the view's flags ([`VIEW_SYSTEM`], [`VIEW_PROGRAMS`]);
-/// `data[1]` the count of the profile's sets, at most [`SETS_MAX`]; then one
-/// name block (`crate::with_name_block`) per set, in the profile's order, each
-/// a set's install path of 1 to [`SET_PATH_MAX`] bytes, and nothing after
-/// them. cap[0], when the session holds owner storage: its owner root. Reply
+/// Request: `data[0]` the view's flags ([`VIEW_FLAGS`]); `data[1]` the
+/// count of the profile's sets, at most [`SETS_MAX`]; then one name block
+/// (`crate::with_name_block`) per set, in the profile's order, each a set's
+/// install path of 1 to [`SET_PATH_MAX`] bytes, and nothing after them.
+/// cap[0] and cap[1]: charge-only handles to the session-scratch node and to
+/// the jobs node, which the view's in-memory trees are charged through
+/// ([`InitRequest::charges`]). cap[2], when the session holds owner storage:
+/// its owner root, never beside [`VIEW_OWNER_IN_MEMORY`]. Reply
 /// `SUCCESS` with the leader's root, the view's root node at every right, in
 /// cap[0], and the counts [`InitAnswer`] reads in its data words.
 /// `INVALID_ARGUMENT` for a request [`decode_init`] refuses or a set path
@@ -90,6 +103,21 @@ pub const INIT: u64 = 1;
 /// the one its set names, `IO_ERROR` when the store cannot be read. Specified
 /// in `services/viewd/docs/ipc-interface.md` § `RESOLVE_COMMAND`.
 pub const RESOLVE_COMMAND: u64 = 2;
+/// Resolve an entry of an app the session's sets hold, by the app's
+/// identifier and the entry's name, from a launcher's SEND ([`RESOLVER`]):
+/// how sessiond finds the row of an app leader.
+///
+/// Request: a name block (`crate::with_name_block`) holding the identifier,
+/// 1 to `procmgr_labels::CREATE_APP_IDENTIFIER_MAX` bytes, then one holding
+/// the entry's name, 1 to `procmgr_labels::CREATE_APP_ENTRY_MAX` bytes, and
+/// nothing after them. Reply as [`RESOLVE_COMMAND`]'s, a hidden entry
+/// answered as any other: the answer grants no create, which procmgr decides
+/// on the creator. `INVALID_ARGUMENT` for a request [`decode_resolve_app`]
+/// refuses, `NOT_INIT` before [`INIT`], `NOT_FOUND` for an identifier the
+/// view's apps do not hold or an entry its seal does not hold,
+/// `SEAL_MISMATCH` and `IO_ERROR` as for [`RESOLVE_COMMAND`]. Specified in
+/// `services/viewd/docs/ipc-interface.md` § `RESOLVE_APP`.
+pub const RESOLVE_APP: u64 = 3;
 
 /// [`INIT`] flag: the view holds a read-only `/system` (the operator option,
 /// `docs/filesystem-layout.md` § Session view).
@@ -97,8 +125,13 @@ pub const VIEW_SYSTEM: u64 = 1 << 0;
 /// [`INIT`] flag: the view holds a read-only `/programs`, for a leader that
 /// is not an app.
 pub const VIEW_PROGRAMS: u64 = 1 << 1;
+/// [`INIT`] flag: the session's owner storage is in memory, ending with the
+/// session (a `persist = none` profile): the view serves `/files` and
+/// `/settings` from a tree of its own, and the request carries no owner
+/// root.
+pub const VIEW_OWNER_IN_MEMORY: u64 = 1 << 2;
 /// Every [`INIT`] flag; a request setting any other bit is refused.
-pub const VIEW_FLAGS: u64 = VIEW_SYSTEM | VIEW_PROGRAMS;
+pub const VIEW_FLAGS: u64 = VIEW_SYSTEM | VIEW_PROGRAMS | VIEW_OWNER_IN_MEMORY;
 
 /// The most sets one [`INIT`] names (`docs/limits.md`).
 pub const SETS_MAX: usize = 4;
@@ -114,6 +147,10 @@ pub const COMMAND_NAME_MAX: usize = 255;
 pub const INIT_MAX_WORDS: usize = 2 + SETS_MAX * (1 + SET_PATH_MAX.div_ceil(8));
 /// The most data words of a [`RESOLVE_COMMAND`].
 pub const RESOLVE_MAX_WORDS: usize = 1 + COMMAND_NAME_MAX.div_ceil(8);
+/// The most data words of a [`RESOLVE_APP`]: the identifier's and the
+/// entry's name blocks at their longest.
+pub const RESOLVE_APP_MAX_WORDS: usize =
+    2 + CREATE_APP_IDENTIFIER_MAX.div_ceil(8) + CREATE_APP_ENTRY_MAX.div_ceil(8);
 /// The data words of a [`RESOLVE_COMMAND`] reply at its longest: the flags
 /// and the app block.
 pub const RESOLVE_REPLY_MAX_WORDS: usize = 1 + APP_TARGET_MAX_WORDS;
@@ -121,6 +158,7 @@ pub const RESOLVE_REPLY_MAX_WORDS: usize = 1 + APP_TARGET_MAX_WORDS;
 const _: () = core::assert!(
     INIT_MAX_WORDS <= MSG_DATA_WORDS_MAX
         && RESOLVE_MAX_WORDS <= MSG_DATA_WORDS_MAX
+        && RESOLVE_APP_MAX_WORDS <= MSG_DATA_WORDS_MAX
         && RESOLVE_REPLY_MAX_WORDS <= MSG_DATA_WORDS_MAX
 );
 
@@ -154,6 +192,8 @@ pub enum ViewOp
     Init,
     /// [`RESOLVE_COMMAND`].
     Resolve,
+    /// [`RESOLVE_APP`].
+    ResolveApp,
 }
 
 impl ViewOp
@@ -166,7 +206,7 @@ impl ViewOp
         match self
         {
             Self::Lookup | Self::Stat | Self::Readdir | Self::Forward => Endpoint::Namespace,
-            Self::Init | Self::Resolve => Endpoint::Request,
+            Self::Init | Self::Resolve | Self::ResolveApp => Endpoint::Request,
         }
     }
 }
@@ -195,7 +235,7 @@ const fn node(op: ViewOp, opcode: u64, mask: u64, words: Count) -> Row<ViewOp>
 
 /// The rows of [`TABLE`]. A node cap's rights are the namespace protocol's,
 /// which `namespace_protocol` checks itself, so no row asks for a right.
-const ROWS: [Row<ViewOp>; 6] = [
+const ROWS: [Row<ViewOp>; 7] = [
     node(ViewOp::Lookup, ns_labels::NS_LOOKUP, WALK_MASK, WALK_WORDS),
     node(
         ViewOp::Stat,
@@ -222,7 +262,7 @@ const ROWS: [Row<ViewOp>; 6] = [
         kind: SESSIOND,
         rights: Need::Nothing,
         words: Count::between(2, INIT_MAX_WORDS as u8),
-        caps: Count::between(0, 1),
+        caps: Count::between(2, 3),
     },
     Row {
         op: ViewOp::Resolve,
@@ -233,6 +273,15 @@ const ROWS: [Row<ViewOp>; 6] = [
         words: Count::between(2, RESOLVE_MAX_WORDS as u8),
         caps: Count::exactly(0),
     },
+    Row {
+        op: ViewOp::ResolveApp,
+        opcode: RESOLVE_APP,
+        mask: WHOLE_LABEL,
+        kind: RESOLVER,
+        rights: Need::Nothing,
+        words: Count::between(4, RESOLVE_APP_MAX_WORDS as u8),
+        caps: Count::exactly(0),
+    },
 ];
 
 /// The table the view service checks every request on both its endpoints
@@ -240,13 +289,14 @@ const ROWS: [Row<ViewOp>; 6] = [
 pub const TABLE: Table<ViewOp, BadgeLayout> = Table::new(&ROWS);
 
 /// Every label of [`TABLE`].
-pub const LABELS: [u64; 6] = [
+pub const LABELS: [u64; 7] = [
     ns_labels::NS_LOOKUP,
     ns_labels::NS_STAT,
     ns_labels::NS_READDIR,
     ns_labels::NS_FORWARD,
     INIT,
     RESOLVE_COMMAND,
+    RESOLVE_APP,
 ];
 
 const _: () = core::assert!(
@@ -285,6 +335,10 @@ pub struct InitRequest<'a>
 {
     /// The view's flags, of [`VIEW_FLAGS`].
     pub flags: u64,
+    /// Charge-only handles to the session-scratch node, which `/temp`,
+    /// `/runtime` and in-memory owner storage are charged to, and to the
+    /// jobs node, which the leader's `/scratch` is charged to.
+    pub charges: [u64; 2],
     /// The session's owner root, when it holds owner storage.
     pub owner_root: Option<u64>,
     sets: [&'a [u8]; SETS_MAX],
@@ -293,14 +347,22 @@ pub struct InitRequest<'a>
 
 impl<'a> InitRequest<'a>
 {
-    /// The request of `flags`, `sets` in the profile's order and
-    /// `owner_root`; `None` when a flag is not of [`VIEW_FLAGS`], there are
-    /// more than [`SETS_MAX`] sets, or a path is empty or longer than
-    /// [`SET_PATH_MAX`].
+    /// The request of `flags`, `sets` in the profile's order, the charge
+    /// handles `charges` and `owner_root`; `None` when a flag is not of
+    /// [`VIEW_FLAGS`], an owner root comes with [`VIEW_OWNER_IN_MEMORY`],
+    /// there are more than [`SETS_MAX`] sets, or a path is empty or longer
+    /// than [`SET_PATH_MAX`].
     #[must_use]
-    pub fn new(flags: u64, sets: &[&'a [u8]], owner_root: Option<u64>) -> Option<Self>
+    pub fn new(
+        flags: u64,
+        sets: &[&'a [u8]],
+        charges: [u64; 2],
+        owner_root: Option<u64>,
+    ) -> Option<Self>
     {
-        if flags & !VIEW_FLAGS != 0 || sets.len() > SETS_MAX
+        if flags & !VIEW_FLAGS != 0
+            || sets.len() > SETS_MAX
+            || (flags & VIEW_OWNER_IN_MEMORY != 0 && owner_root.is_some())
         {
             return None;
         }
@@ -315,6 +377,7 @@ impl<'a> InitRequest<'a>
         }
         Some(Self {
             flags,
+            charges,
             owner_root,
             sets: held,
             set_count: sets.len(),
@@ -332,22 +395,34 @@ impl<'a> InitRequest<'a>
 ///
 /// # Errors
 ///
-/// `viewd_errors::INVALID_ARGUMENT` for a flag outside [`VIEW_FLAGS`], a set
-/// count past [`SETS_MAX`], a set path that is not a name block of 1 to
-/// [`SET_PATH_MAX`] bytes, or a word after the last block. The caller deletes
-/// the request's cap on a refusal.
+/// `viewd_errors::INVALID_ARGUMENT` for a flag outside [`VIEW_FLAGS`], an
+/// owner root beside [`VIEW_OWNER_IN_MEMORY`], a set count past
+/// [`SETS_MAX`], a set path that is not a name block of 1 to
+/// [`SET_PATH_MAX`] bytes, or a word after the last block. The caller
+/// deletes the request's caps on a refusal.
 pub fn decode_init<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<InitRequest<'a>, u64>
 {
     let invalid = viewd_errors::INVALID_ARGUMENT;
     let flags = admitted.word(0);
     let count = usize::try_from(admitted.word(1)).map_err(|_| invalid)?;
-    if flags & !VIEW_FLAGS != 0 || count > SETS_MAX
+    let caps = admitted.caps();
+    // The gate admits two or three caps.
+    let (Some(&scratch), Some(&jobs)) = (caps.first(), caps.get(1))
+    else
+    {
+        return Err(invalid);
+    };
+    let owner_root = caps.get(2).copied();
+    if flags & !VIEW_FLAGS != 0
+        || count > SETS_MAX
+        || (flags & VIEW_OWNER_IN_MEMORY != 0 && owner_root.is_some())
     {
         return Err(invalid);
     }
     let mut request = InitRequest {
         flags,
-        owner_root: admitted.caps().first().copied(),
+        charges: [scratch, jobs],
+        owner_root,
         sets: [&[]; SETS_MAX],
         set_count: count,
     };
@@ -384,9 +459,11 @@ pub fn init_message(request: &InitRequest<'_>) -> IpcMessage
     let mut msg = IpcMessage::builder(INIT)
         .words(0, words.get(..at).unwrap_or_default())
         .build();
-    if let Some(root) = request.owner_root
+    let [scratch, jobs] = request.charges;
+    match request.owner_root
     {
-        msg.replace_caps(&[root]);
+        Some(root) => msg.replace_caps(&[scratch, jobs, root]),
+        None => msg.replace_caps(&[scratch, jobs]),
     }
     msg
 }
@@ -464,6 +541,58 @@ pub fn resolve_message(name: &[u8]) -> Option<IpcMessage>
         COMMAND_NAME_MAX,
     )
     .map(crate::IpcMessageBuilder::build)
+}
+
+/// Read a [`RESOLVE_APP`] the gate admitted: the identifier and the
+/// entry's name, in place.
+///
+/// # Errors
+///
+/// `viewd_errors::INVALID_ARGUMENT` for an identifier that is not a name
+/// block of 1 to `CREATE_APP_IDENTIFIER_MAX` bytes, an entry name that is not
+/// one of 1 to `CREATE_APP_ENTRY_MAX` bytes after it, or a word after them.
+pub fn decode_resolve_app<'a>(
+    admitted: &'a Admitted<'_, ViewOp>,
+) -> Result<(&'a [u8], &'a [u8]), u64>
+{
+    let (identifier, next) =
+        block_at(admitted, 0, CREATE_APP_IDENTIFIER_MAX).ok_or(viewd_errors::INVALID_ARGUMENT)?;
+    match block_at(admitted, next, CREATE_APP_ENTRY_MAX)
+    {
+        Some((entry, end)) if end == admitted.words().len() => Ok((identifier, entry)),
+        _ => Err(viewd_errors::INVALID_ARGUMENT),
+    }
+}
+
+/// The message of a [`RESOLVE_APP`] of the entry `entry` of the app
+/// `identifier`; `None` when either is empty or longer than its bound.
+#[must_use]
+#[expect(
+    clippy::large_stack_frames,
+    reason = "the builder's moves between its steps hold several copies of the message (568 B \
+              each) at once; on its caller's stack, 32 KiB at the smallest (a std process's main \
+              thread)"
+)]
+pub fn resolve_app_message(identifier: &[u8], entry: &[u8]) -> Option<IpcMessage>
+{
+    if identifier.is_empty()
+        || identifier.len() > CREATE_APP_IDENTIFIER_MAX
+        || entry.is_empty()
+        || entry.len() > CREATE_APP_ENTRY_MAX
+    {
+        return None;
+    }
+    // The entry's block follows the identifier's length word and its bytes,
+    // the same layout `crate::with_name_block` writes.
+    let at = identifier.len().div_ceil(8).saturating_add(1);
+    Some(
+        IpcMessage::builder(RESOLVE_APP)
+            .word(0, identifier.len() as u64)
+            .bytes(1, identifier)
+            .word(at, entry.len() as u64)
+            .bytes(at.saturating_add(1), entry)
+            .build(),
+    )
 }
 
 /// The data words of a [`RESOLVE_COMMAND`] reply: whether the entry is
@@ -589,18 +718,21 @@ mod proofs
     //! (`crate::property::viewd_replies_hold`) and of a `RESOLVE_COMMAND`'s
     //! round trip (`crate::property::viewd_resolve_round_trip_holds`), each
     //! on every input up to the bounds its harness states. An `INIT`'s round
-    //! trip (`crate::property::viewd_init_round_trip_holds`) lies outside
-    //! them: a harness of two one-word set paths passes the 12 GiB memory
-    //! limit. The in-place harness proves every `INIT` the decoder reads, and
-    //! the property's fuzz target and the host tests check the round trip.
+    //! trip (`crate::property::viewd_init_round_trip_holds`) and a
+    //! `RESOLVE_APP`'s (`crate::property::viewd_resolve_app_round_trip_holds`)
+    //! lie outside them: a harness of two one-word set paths, or of an
+    //! identifier of up to two words and an entry name of one byte, passes
+    //! the 12 GiB memory limit. The in-place harness proves every `INIT` and
+    //! `RESOLVE_APP` the decoders read, and the properties' fuzz target and
+    //! the host tests check the round trips.
 
     use crate::property;
 
     /// Any request of up to eight words, on any label and badge, is decided
     /// by the table's rows, admitted only on its endpoint's kind, and read in
     /// place or refused with `INVALID_ARGUMENT`: eight words reach an `INIT`
-    /// of three one-word set paths, a name of up to 56 bytes, and every
-    /// refusal. The longest loop is the harness's fill of the 8 words, so an
+    /// of three one-word set paths, a name of up to 56 bytes, a `RESOLVE_APP`
+    /// of one-word names, and every refusal. The longest loop is the harness's fill of the 8 words, so an
     /// unwind bound of 9 covers it.
     #[kani::proof]
     #[kani::unwind(9)]
@@ -686,7 +818,7 @@ mod tests
         assert_eq!(admit(&walk, node_badge()), Ok(ViewOp::Lookup));
         assert_eq!(admit(&walk, SESSIOND_BADGE), Err(Refusal::WrongKind));
         assert_eq!(admit(&walk, RESOLVER_BADGE), Err(Refusal::WrongKind));
-        let init = init_message(&InitRequest::new(0, &[], None).unwrap());
+        let init = init_message(&InitRequest::new(0, &[], [5, 6], None).unwrap());
         assert_eq!(admit(&init, SESSIOND_BADGE), Ok(ViewOp::Init));
         assert_eq!(admit(&init, node_badge()), Err(Refusal::WrongKind));
         assert_eq!(admit(&init, RESOLVER_BADGE), Err(Refusal::WrongKind));
@@ -694,9 +826,13 @@ mod tests
         assert_eq!(admit(&resolve, RESOLVER_BADGE), Ok(ViewOp::Resolve));
         assert_eq!(admit(&resolve, node_badge()), Err(Refusal::WrongKind));
         assert_eq!(admit(&resolve, SESSIOND_BADGE), Err(Refusal::WrongKind));
+        let resolve_app = resolve_app_message(b"a.b", b"c").unwrap();
+        assert_eq!(admit(&resolve_app, RESOLVER_BADGE), Ok(ViewOp::ResolveApp));
+        assert_eq!(admit(&resolve_app, node_badge()), Err(Refusal::WrongKind));
+        assert_eq!(admit(&resolve_app, SESSIOND_BADGE), Err(Refusal::WrongKind));
         for op in ROWS.map(|row| row.op)
         {
-            let on_request = matches!(op, ViewOp::Init | ViewOp::Resolve);
+            let on_request = matches!(op, ViewOp::Init | ViewOp::Resolve | ViewOp::ResolveApp);
             assert_eq!(op.endpoint() == Endpoint::Request, on_request, "{op:?}");
         }
     }
@@ -714,8 +850,12 @@ mod tests
         Some(decode_init(&admitted).map(read))
     }
 
+    /// The charge handles every INIT of the tests carries.
+    const CHARGES: [u64; 2] = [5, 6];
+
     // Defect caught: an INIT whose decode loses a set, reorders the sets,
-    // drops the owner root or reads a flag it does not define.
+    // drops a charge handle or the owner root, or reads a flag it does not
+    // define.
     #[test]
     fn an_init_reads_back_as_built()
     {
@@ -724,61 +864,72 @@ mod tests
             b"/system/tests/apps/fixtures.set",
             b"/system/tests/apps/composition.set",
         ];
-        for owner in [None, Some(41)]
+        for (flags, owner) in [
+            (VIEW_SYSTEM | VIEW_PROGRAMS, None),
+            (VIEW_SYSTEM | VIEW_PROGRAMS, Some(41)),
+            (VIEW_OWNER_IN_MEMORY, None),
+        ]
         {
-            let request = InitRequest::new(VIEW_SYSTEM | VIEW_PROGRAMS, &sets, owner).unwrap();
+            let request = InitRequest::new(flags, &sets, CHARGES, owner).unwrap();
             let read = decode(&init_message(&request), SESSIOND_BADGE, |read| {
-                read == request && read.sets().eq(sets.iter().copied()) && read.owner_root == owner
+                read == request
+                    && read.sets().eq(sets.iter().copied())
+                    && read.charges == CHARGES
+                    && read.owner_root == owner
             });
             assert_eq!(read, Some(Ok(true)));
         }
     }
 
+    /// An INIT of `words` carrying `caps`.
+    fn init_with(words: &[u64], caps: &[u64]) -> IpcMessage
+    {
+        let mut msg = IpcMessage::builder(INIT).words(0, words).build();
+        msg.replace_caps(caps);
+        msg
+    }
+
     // Defect caught: an INIT with an unknown flag, too many sets, a block
-    // past its words, a padding byte that is not zero or a word after the
-    // last block taken as a view.
+    // past its words, a padding byte that is not zero, a word after the last
+    // block, a charge handle missing, or an owner root beside in-memory owner
+    // storage taken as a view.
     #[test]
     fn an_ill_formed_init_is_refused()
     {
         let invalid = Some(Err(viewd_errors::INVALID_ARGUMENT));
         let decode = |msg: &IpcMessage| decode(msg, SESSIOND_BADGE, |_| ());
-        let flag = IpcMessage::builder(INIT).word(0, 4).word(1, 0).build();
-        assert_eq!(decode(&flag), invalid);
-        let many = IpcMessage::builder(INIT)
-            .word(0, 0)
-            .word(1, SETS_MAX as u64 + 1)
-            .build();
-        assert_eq!(decode(&many), invalid);
-        let short = IpcMessage::builder(INIT)
-            .word(0, 0)
-            .word(1, 1)
-            .word(2, 9)
-            .word(3, u64::from_le_bytes(*b"/system/"))
-            .build();
-        assert_eq!(decode(&short), invalid);
-        let long = IpcMessage::builder(INIT)
-            .word(0, 0)
-            .word(1, 1)
-            .word(2, SET_PATH_MAX as u64 + 1)
-            .build();
-        assert_eq!(decode(&long), invalid);
-        let request = InitRequest::new(0, &[b"/a.set"], None).unwrap();
+        assert_eq!(decode(&init_with(&[8, 0], &CHARGES)), invalid);
+        assert_eq!(
+            decode(&init_with(&[0, SETS_MAX as u64 + 1], &CHARGES)),
+            invalid
+        );
+        let short = [0, 1, 9, u64::from_le_bytes(*b"/system/")];
+        assert_eq!(decode(&init_with(&short, &CHARGES)), invalid);
+        assert_eq!(
+            decode(&init_with(&[0, 1, SET_PATH_MAX as u64 + 1], &CHARGES)),
+            invalid
+        );
+        let request = InitRequest::new(0, &[b"/a.set"], CHARGES, None).unwrap();
         let built = init_message(&request);
         assert_eq!(decode(&built), Some(Ok(())));
-        let trailing = IpcMessage::builder(INIT)
-            .words(0, built.words())
-            .word(built.word_count(), 0)
-            .build();
-        assert_eq!(decode(&trailing), invalid);
-        let padded = IpcMessage::builder(INIT)
-            .words(0, built.words())
-            .word(3, built.word(3) | (1 << 56))
-            .build();
-        assert_eq!(decode(&padded), invalid);
-        assert!(InitRequest::new(8, &[], None).is_none());
-        assert!(InitRequest::new(0, &[b""], None).is_none());
-        assert!(InitRequest::new(0, &[&[b'a'; SET_PATH_MAX + 1]], None).is_none());
-        assert!(InitRequest::new(0, &[b"/a.set".as_slice(); SETS_MAX + 1], None).is_none());
+        let mut trailing = built.words().to_vec();
+        trailing.push(0);
+        assert_eq!(decode(&init_with(&trailing, &CHARGES)), invalid);
+        let mut padded = built.words().to_vec();
+        padded[3] |= 1 << 56;
+        assert_eq!(decode(&init_with(&padded, &CHARGES)), invalid);
+        // One cap is no INIT: the gate refuses it by its count.
+        assert_eq!(decode(&init_with(built.words(), &[5])), None);
+        let in_memory = [VIEW_OWNER_IN_MEMORY, 0];
+        assert_eq!(decode(&init_with(&in_memory, &CHARGES)), Some(Ok(())));
+        assert_eq!(decode(&init_with(&in_memory, &[5, 6, 41])), invalid);
+        assert!(InitRequest::new(VIEW_OWNER_IN_MEMORY, &[], CHARGES, Some(41)).is_none());
+        assert!(InitRequest::new(8, &[], CHARGES, None).is_none());
+        assert!(InitRequest::new(0, &[b""], CHARGES, None).is_none());
+        assert!(InitRequest::new(0, &[&[b'a'; SET_PATH_MAX + 1]], CHARGES, None).is_none());
+        assert!(
+            InitRequest::new(0, &[b"/a.set".as_slice(); SETS_MAX + 1], CHARGES, None).is_none()
+        );
     }
 
     // Defect caught: a resolve whose name is read at another length, or one
@@ -809,6 +960,43 @@ mod tests
         assert!(resolve_message(b"").is_none());
         assert!(resolve_message(&[b'a'; COMMAND_NAME_MAX + 1]).is_none());
         assert!(resolve_message(&[b'a'; COMMAND_NAME_MAX]).is_some());
+    }
+
+    // Defect caught: a RESOLVE_APP whose decode swaps or truncates the
+    // identifier and the entry, takes a word after the entry, or whose
+    // builder takes a name out of range.
+    #[test]
+    fn a_resolve_app_reads_both_names_exactly()
+    {
+        let (identifier, entry) = (&b"test.seraph.hidden"[..], &b"secret"[..]);
+        let msg = IpcMessage {
+            badge: RESOLVER_BADGE,
+            ..resolve_app_message(identifier, entry).unwrap()
+        };
+        let admitted = crate::gate::gate_with(&TABLE, &msg, |_| {}).unwrap();
+        assert_eq!(decode_resolve_app(&admitted), Ok((identifier, entry)));
+        let mut trailing = IpcMessage::builder(RESOLVE_APP)
+            .words(0, msg.words())
+            .word(msg.word_count(), 0)
+            .build();
+        trailing.badge = RESOLVER_BADGE;
+        let admitted = crate::gate::gate_with(&TABLE, &trailing, |_| {}).unwrap();
+        assert_eq!(
+            decode_resolve_app(&admitted),
+            Err(viewd_errors::INVALID_ARGUMENT)
+        );
+        assert_eq!(admit(&msg, SESSIOND_BADGE), Err(Refusal::WrongKind));
+        assert!(resolve_app_message(b"", entry).is_none());
+        assert!(resolve_app_message(identifier, b"").is_none());
+        assert!(resolve_app_message(&[b'a'; CREATE_APP_IDENTIFIER_MAX + 1], entry).is_none());
+        assert!(resolve_app_message(identifier, &[b'a'; CREATE_APP_ENTRY_MAX + 1]).is_none());
+        assert!(
+            resolve_app_message(
+                &[b'a'; CREATE_APP_IDENTIFIER_MAX],
+                &[b'a'; CREATE_APP_ENTRY_MAX]
+            )
+            .is_some()
+        );
     }
 
     // Defect caught: a resolve answer whose app block a launcher cannot pass

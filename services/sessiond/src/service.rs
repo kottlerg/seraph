@@ -1040,7 +1040,8 @@ impl Sessiond
     /// sets that names the app; create it from that row (`CREATE_FROM_APP`)
     /// with the options `options` and the relay `relay` (0 for none); and
     /// install its view (`calls::install_view`): the view's root, the app's
-    /// store directory as its bundle, and sessiond's named entries and the
+    /// tree the view serves as `/apps/<identifier>` as its bundle
+    /// (`view::app_tree`), and sessiond's named entries and the
     /// session's resolver as its granted table ([`crate::rounds::Named::granted`]).
     /// Its launcher handle, or the code `CREATE_FAILED` carries, logged, no
     /// leader left and the relay deleted or posted.
@@ -1095,9 +1096,11 @@ impl Sessiond
             forget();
             return Err(0);
         };
-        // The app's tree, read-only as the view service walked it, which the
-        // create moves: the leader's bundle is a copy.
-        let Ok(bundle) = syscall::cap_derive(resolved.directory, syscall::RIGHTS_ALL)
+        // The leader's bundle is the view's `/apps/<identifier>`, whose
+        // blocks the view service checks against the seal; the store
+        // directory, which nothing checks, goes to procmgr's create alone,
+        // which checks what it reads itself.
+        let Ok(bundle) = view::app_tree(made.view.root, identifier)
         else
         {
             forget();

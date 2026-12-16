@@ -146,12 +146,14 @@ up the session.
 An app leader is created once the view is composed, from the view's own answer. sessiond sends the
 view service `RESOLVE_APP` with the profile's identifier and entry on the resolver, bounded by
 `RESOLVE_TIMEOUT_MS`; the answer is the app block of the row of the session's sets that names the
-app, with its store directory and, for an interpreted entry, its interpreter's. sessiond creates the
+app, with its store directory and, for an interpreted entry, its interpreter's, which go to the
+create alone, since procmgr checks what it reads of them. sessiond creates the
 leader from it with `CREATE_FROM_APP` on the session creator, whose rights take a hidden entry
 (`HIDDEN_ENTRY`), with no argv, since procmgr records its entry on it (`QUERY_IDENTITY`) and an
 interpreted entry's create carries four caps without one, and at once installs its view: it mints a
-view installer over the leader (`MINT_VIEW_INSTALLER`), installs the view's root, a copy of the
-app's store directory as its bundle, and by name its own named entries and the session's resolver as
+view installer over the leader (`MINT_VIEW_INSTALLER`), installs the view's root, the app's tree the
+view serves as `/apps/<identifier>` as its bundle, walked to on that root within
+`RESOLVE_TIMEOUT_MS`, and by name its own named entries and the session's resolver as
 its granted table (`INSTALL_VIEW`), commits the view and deletes the installer. procmgr serves an
 app's launcher handle no `CONFIGURE_CREATOR`, so an app leader takes no named rounds and holds no
 vfsd root: its root is its view. A leader not resolved, not made or whose view is not installed

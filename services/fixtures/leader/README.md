@@ -33,6 +33,7 @@ leader/
 ├── README.md
 └── src/
     ├── main.rs            # Reader thread, command loop, job runner, output pumps, `caps`
+    ├── bundle.rs          # `bundle`, block reads through an app leader's bundle
     ├── endpoint.rs        # The `echo` endpoint it serves, `call`, `give` and `probe`
     └── files.rs           # `write`, `read`, `rm` and `ls`, through `std::fs` on its view
 ```
@@ -56,6 +57,7 @@ The leader prints the prompt `$ ` before each command and reads one line from st
 | `read <path>` | Prints `read <path> <contents>`, the file's bytes, or `read <path> missing` when the view holds no such file |
 | `rm <path>` | Removes the file at `<path>` and prints `removed <path>` |
 | `ls <dir>` | Prints `ls <dir>: <names>`, the names the directory lists, in name order, separated by single spaces |
+| `bundle <path> <block>` | Opens the file at `<path>` in its bundle (`ProcessInfo.bundle_cap`, an app leader's app tree) and reads the start of its block 0 and of block `<block>` (`FS_OPEN`, `FS_READ`); prints `bundle <path>: block 0 <outcome>, block <block> <outcome>`, each outcome `read` or `refused <code>`, or `bundle <path>: ` and what failed before the reads |
 | `exit` | Ends the leader with status `0` |
 | a word containing `/` | Starts the image at that path as a job, with the rest of the line as its arguments; its stdout and stderr are copied to the leader's, and each later line is forwarded to its stdin until it ends, after which the leader prompts again. A failed start prints `leader: <path>: <error>` to stderr |
 | anything else | Prints `leader: command not found: <cmd>` to stderr |
@@ -89,7 +91,9 @@ sessions through sessiond's operator interface and drives their leader. It asser
 - a leader of an `app-leader` session, created from its app, lists `system` and no `programs` at
   `/` (`ls`), finds `/programs` absent (`look`), and `caps` finds sessiond's two capabilities and
   its view service's resolver in its granted table, no vfsd root, and `creator=gone`: its
-  `CREATE_FROM_APP` carries no creator endpoint, since an app leader takes no rounds;
+  `CREATE_FROM_APP` carries no creator endpoint, since an app leader takes no rounds; and `bundle`
+  reads block 0 of its app's file whose block 1 the app's store changes and is refused block 1:
+  its bundle is the app tree the view service serves, which checks each block against the seal;
 - a leader of the silent interface (`SILENT_NONCE`), which takes no named rounds, still echoes, and
   sessiond ends it once `LEADER_ROUND_DEADLINE_MS` has passed;
 - a job of a `no-opt-out` session (`/system/tests/fixtures/programs/crashme declare`) is refused

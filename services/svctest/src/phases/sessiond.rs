@@ -765,7 +765,9 @@ impl Session
 /// - A session of the `app-leader` profile is led by the fixtures set's
 ///   leader app, whose root is its view, which holds no `/programs`; the
 ///   leader finds the services layer's named capabilities and its view
-///   service's resolver in its granted table, and that resolver answers
+///   service's resolver in its granted table, its bundle is the view's
+///   app tree, which refuses the block of the app's file the store
+///   changes, and its view service's resolver answers
 ///   `RESOLVE_APP` for the leader app and not found for an app or an entry
 ///   no set names ([`app_leader`]).
 /// - A leader that never asks for its rounds, a session of an interface
@@ -1541,7 +1543,9 @@ fn composition(caps: &Caps, operator: u64, phase: &str)
 /// answers not found. Its granted table holds the services layer's two named
 /// capabilities and its view service's resolver, and no vfsd root; its
 /// `CREATE_FROM_APP` carries no creator endpoint, so `caps` reports
-/// `creator=gone`. The session's resolver answers
+/// `creator=gone`. Its bundle is the view's `/apps/<identifier>`: through it
+/// the leader reads block 0 of the app's file whose block 1 the store
+/// changes, and is refused that block `IO_ERROR`. The session's resolver answers
 /// `RESOLVE_APP` of the leader app with its store directory, and an
 /// identifier or an entry no set names `NOT_FOUND`.
 fn app_leader(operator: u64, phase: &str)
@@ -1585,6 +1589,7 @@ fn app_leader(operator: u64, phase: &str)
         ),
         "{phase}: the app leader's caps"
     );
+    bundle_reads(&mut session, phase);
     let [_, _, view, resolver] = hold_roots(operator, session.key, phase);
     let _ = syscall::cap_delete(view);
     for (identifier, entry, wanted) in [
@@ -1625,6 +1630,29 @@ fn app_leader(operator: u64, phase: &str)
     assert!(
         status.success(),
         "{phase}: the app leader's exit gave {status}"
+    );
+}
+
+/// The app leader of `session` reads through its bundle, the view's app tree
+/// whose blocks the view service checks against the seal: block 0 of the
+/// leader app's changed file is read, and the block its store changes is
+/// refused `IO_ERROR`. Apart from [`app_leader`], whose frame it would
+/// widen past the stack-frame bound.
+#[inline(never)]
+fn bundle_reads(session: &mut Session, phase: &str)
+{
+    use svctest_fixtures::apps::{LEADER_CHANGED_BLOCK, LEADER_CHANGED_FILE};
+
+    let block = LEADER_CHANGED_BLOCK;
+    session.send(&format!("bundle {LEADER_CHANGED_FILE} {block}"), phase);
+    let reads = session.line_after(&format!("bundle {LEADER_CHANGED_FILE}: "), phase);
+    assert_eq!(
+        reads,
+        format!(
+            "block 0 read, block {block} refused {:#x}",
+            ipc::fs_errors::IO_ERROR
+        ),
+        "{phase}: the app leader's reads through its bundle"
     );
 }
 

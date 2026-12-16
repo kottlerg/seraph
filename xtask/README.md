@@ -337,7 +337,7 @@ holds them ([docs/testing.md](../docs/testing.md) § Harnesses in sessions, § S
 
 | Set | Store | Layer | Apps |
 |---|---|---|---|
-| `/system/tests/apps/fixtures.set` | `/system/tests/apps/fixtures/` | services | The fixture apps svctest's procmgr phases launch: an app that reports its identity, an interpreter app and an app whose entry it interprets, an app with a hidden entry, an app with a second program-role file; then the refusal fixtures, below |
+| `/system/tests/apps/fixtures.set` | `/system/tests/apps/fixtures/` | services | The fixture apps svctest's procmgr phases launch: an app that reports its identity, an interpreter app and an app whose entry it interprets, an app with a hidden entry, the leader app sessiond runs as the `app-leader` profile's leader, whose data file `share/changed` (`LEADER_CHANGED_FILE`) its store copy changes a block of, an app with a second program-role file; then the refusal fixtures, below |
 | `/system/tests/apps/composition.set` | `/system/tests/apps/composition/` | services | An app exporting a command name the fixtures set's identity app exports, and a row naming that app's identifier and seal under another root pin |
 | `/system/tests/apps/programs/usertest.set` | `/system/tests/apps/programs/usertest/` | programs | The app marked `library`, with a data file of less than a block and one of several; its broken copies (`BROKEN_LIBRARIES`), each the library app under an identifier of its own with one file changed, one byte short, one byte long, a file its seal does not name beside its files, a node of the large file's tree file changed, or that tree file absent, which usertest reads under `/apps` and the image check finds broken as listed; and one app for each ask and declaration usertest's launches exercise |
 
@@ -834,7 +834,9 @@ refusal fixture of `svctest_fixtures::apps::APP_FIXTURES` must show exactly the 
 gives (the changed, missing, length, sub-listing, line-role, seal-hash and identifier fixtures one
 each, the others, which a later reader refuses on the set or the chain, none), and every fixture
 must have its row: the prefix fixtures and their control only when the signing identity holds the
-fixture keys, as a generated one always does (§ Apps and sets). In the programs set, a broken copy
+fixture keys, as a generated one always does (§ Apps and sets); and the leader app
+(`svctest_fixtures::apps::LEADER_APP`) must show exactly a changed file, its
+`LEADER_CHANGED_FILE`. In the programs set, a broken copy
 of the library app (`test_sets::BROKEN_LIBRARIES`) must show exactly the one fault it is made with:
 the changed copy a changed file, the short and the long copies a length, the unnamed copy a file its
 seal does not name, and the node and no-tree copies a tree file. The test statement's machine set,

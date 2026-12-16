@@ -21,8 +21,10 @@
 //! the `SET_DRIVERS_DIR` step and its liveness reads ([`drivers_dir`]), what
 //! follows a restart whose create failed and when one that waits for memory is
 //! retried ([`memory_wait`]), the create flags a recipe asks procmgr for
-//! ([`create_flags`]), and the correlator of a core member's death observers
-//! ([`core_death_correlator`]). Nothing here touches a syscall, IPC, or
+//! ([`create_flags`]), the correlator of a core member's death observers
+//! ([`core_death_correlator`]), and the providers a seed cycle seeds before they
+//! launch, with the registry steps for the endpoints svcmgr creates for them
+//! ([`seed_cycle`]). Nothing here touches a syscall, IPC, or
 //! `std::os::seraph` surface, so the whole crate is host-reachable and
 //! host-tested — the `.svc` and class files are
 //! external input and their parsers carry unit tests per
@@ -43,6 +45,7 @@ pub mod parse;
 #[cfg(any(test, kani, fuzzing))]
 pub mod property;
 pub mod provides;
+pub mod seed_cycle;
 pub mod serial_clients;
 pub mod sink_watch;
 pub mod stop;
@@ -50,6 +53,7 @@ pub mod stop;
 pub use death_tag::DeathTag;
 
 use namespace_protocol::rights as ns_rights;
+use registry::Visibility;
 
 /// The directory holding each service's state directory
 /// (docs/filesystem-layout.md § The machine's tree), on the root partition.
@@ -302,9 +306,10 @@ fn keep_first(
 /// The order is a stable topological order: each place takes the first
 /// provider, in name order, that seeds no name of a provider not yet placed
 /// (its own names aside). When none can (a seed cycle), the first in name
-/// order takes the place, `on_cycle` is called with it, and its seeds from
-/// the providers still unplaced resolve to nothing at its launch. A seed
-/// naming a name no recipe provides orders nothing.
+/// order takes the place, placed before the unplaced providers it seeds;
+/// [`seed_cycle::seeded_ahead`] reports each such pair, and svcmgr creates
+/// those providers' endpoints before any launch so that the seeds resolve. A
+/// seed naming a name no recipe provides orders nothing.
 ///
 /// The order says only which launch is attempted first. A provider launches
 /// whether or not the launch of a provider it seeds from succeeded; a seed of
@@ -312,7 +317,7 @@ fn keep_first(
 /// A service init already runs (bind only) is not launched, so its place
 /// does nothing. A restarted service's seeds are resolved again at its
 /// restart, from what the registry then holds.
-pub fn launch_order(defs: &mut [Definition], mut on_cycle: impl FnMut(&Definition))
+pub fn launch_order(defs: &mut [Definition])
 {
     // Service names are unique (one `.svc` suffix stripped from unique file
     // names), so the allocation-free unstable sort gives the order a stable
@@ -334,16 +339,10 @@ pub fn launch_order(defs: &mut [Definition], mut on_cycle: impl FnMut(&Definitio
                     .any(|(k, p)| k != j && seeds_from(c, p))
             })
         });
-        match ready.and_then(|j| rest.get_mut(..=j))
+        // With none ready (a seed cycle) the head keeps its place.
+        if let Some(head) = ready.and_then(|j| rest.get_mut(..=j))
         {
-            Some(head) => head.rotate_right(1),
-            None =>
-            {
-                if let Some(first) = rest.first()
-                {
-                    on_cycle(first);
-                }
-            }
+            head.rotate_right(1);
         }
         let Some((_, tail)) = core::mem::take(&mut rest).split_first_mut()
         else
@@ -618,6 +617,44 @@ impl ProvidedName
     {
         self.grant || provides::badge_is_authority(self.badge)
     }
+
+    /// The visibility svcmgr publishes the name at once its provider has
+    /// launched: [`Visibility::SeedOnlyGrant`] for a `:grant` entry, so its
+    /// seeds keep `GRANT`; [`Visibility::SeedOnly`] for another seed-only
+    /// one ([`Self::seed_only`]); [`Visibility::Public`] otherwise.
+    #[must_use]
+    pub const fn visibility(&self) -> Visibility
+    {
+        if self.grant
+        {
+            Visibility::SeedOnlyGrant
+        }
+        else if self.seed_only()
+        {
+            Visibility::SeedOnly
+        }
+        else
+        {
+            Visibility::Public
+        }
+    }
+
+    /// The visibility svcmgr reserves the name at before its provider has
+    /// launched, when a seed cycle seeds the provider first
+    /// ([`seed_cycle::reserve`]): seed-only whatever [`Self::visibility`]
+    /// is, [`Visibility::SeedOnlyGrant`] for a `:grant` entry.
+    #[must_use]
+    pub const fn reserved_visibility(&self) -> Visibility
+    {
+        if self.grant
+        {
+            Visibility::SeedOnlyGrant
+        }
+        else
+        {
+            Visibility::SeedOnly
+        }
+    }
 }
 
 /// Directory svcmgr scans for service definitions. Absolute path
@@ -790,11 +827,15 @@ mod tests
         parse::parse(name, &contents).expect("valid recipe")
     }
 
-    fn order(mut defs: Vec<Definition>) -> (Vec<String>, Vec<String>)
+    /// The names of `defs` in launch order, and each pair of names
+    /// [`seed_cycle::seeded_ahead`] reports in that order.
+    fn order(mut defs: Vec<Definition>) -> (Vec<String>, Vec<(String, String)>)
     {
-        let mut cycles = Vec::new();
-        launch_order(&mut defs, |d| cycles.push(d.name.clone()));
-        (defs.into_iter().map(|d| d.name).collect(), cycles)
+        launch_order(&mut defs);
+        let ahead = seed_cycle::seeded_ahead(&defs)
+            .map(|(s, p)| (defs[s].name.clone(), defs[p].name.clone()))
+            .collect();
+        (defs.into_iter().map(|d| d.name).collect(), ahead)
     }
 
     #[test]
@@ -802,7 +843,7 @@ mod tests
     {
         // pwrmgr seeds acpid's name; zz's provider sorts last, so the order
         // follows the seed, not the name.
-        let (names, cycles) = order(vec![
+        let (names, ahead) = order(vec![
             ordered("cons", "", "a.x zz.x"),
             ordered(
                 "pwrmgr",
@@ -819,7 +860,7 @@ mod tests
             ordered("zz", "zz.x", ""),
         ]);
         assert_eq!(names, ["acpid", "m", "pwrmgr", "zz", "a", "cons"]);
-        assert_eq!(cycles, Vec::<String>::new());
+        assert_eq!(ahead, []);
     }
 
     #[test]
@@ -828,20 +869,23 @@ mod tests
         // b seeds a name nobody provides (as a provider whose launch fails
         // provides none): it keeps its name-order place and launches with
         // that seed unresolved. c seeds its own name.
-        let (names, cycles) = order(vec![
+        let (names, ahead) = order(vec![
             ordered("c", "c.x", "c.x"),
             ordered("b", "b.x", "gone.x"),
             ordered("a", "a.x", ""),
         ]);
         assert_eq!(names, ["a", "b", "c"]);
-        assert_eq!(cycles, Vec::<String>::new());
+        assert_eq!(ahead, []);
     }
 
+    // Defect caught: the cycle's first member is not reported ahead of the
+    // provider it seeds, so svcmgr creates no endpoint for that provider and
+    // the seed resolves to nothing.
     #[test]
-    fn a_seed_cycle_launches_its_first_member_in_name_order_and_is_reported()
+    fn a_seed_cycle_places_its_first_member_in_name_order_ahead_of_the_provider_it_seeds()
     {
         // b and c seed each other, d seeds c, a is free.
-        let (names, cycles) = order(vec![
+        let (names, ahead) = order(vec![
             ordered("d", "d.x", "c.x"),
             ordered("c", "c.x", "b.x"),
             ordered("b", "b.x", "c.x"),
@@ -849,7 +893,23 @@ mod tests
             ordered("cons", "", "b.x"),
         ]);
         assert_eq!(names, ["a", "b", "c", "d", "cons"]);
-        assert_eq!(cycles, ["b"]);
+        assert_eq!(ahead, [("b".to_owned(), "c".to_owned())]);
+    }
+
+    // Defect caught: a member placed after what it seeds is reported too, so
+    // svcmgr creates an endpoint ahead of its launch that no seed needs.
+    #[test]
+    fn a_longer_cycle_seeds_ahead_only_what_its_first_member_seeds()
+    {
+        // a seeds b, b seeds c, c seeds a: once a is placed, c follows it and
+        // b follows c, so only a's seed of b is ahead of its provider.
+        let (names, ahead) = order(vec![
+            ordered("c", "c.x", "a.x"),
+            ordered("b", "b.x", "c.x"),
+            ordered("a", "a.x", "b.x"),
+        ]);
+        assert_eq!(names, ["a", "c", "b"]);
+        assert_eq!(ahead, [("a".to_owned(), "b".to_owned())]);
     }
 
     #[test]

@@ -127,6 +127,19 @@ pub struct ServiceTable
     /// `None` when no recipe declares one, or the declaring service's
     /// supervised entry did not land; graceful shutdown is then impossible.
     pub shutdown_actuator: Option<ShutdownActuator>,
+    /// The endpoints svcmgr created before any launch for the providers a
+    /// seed cycle seeds ahead of their launch (`launch::precreate`), each held
+    /// until its provider's first launch takes it or is given up. Grows on the
+    /// heap with no fixed count; one entry per recipe at most.
+    precreated: Vec<Precreated>,
+}
+
+/// An endpoint svcmgr created, and whose names it reserved, before the first
+/// launch of `name`, a provider a seed cycle seeds ahead of its launch.
+struct Precreated
+{
+    name: String,
+    endpoint: u64,
 }
 
 impl ServiceTable
@@ -138,6 +151,42 @@ impl ServiceTable
             recipes: Vec::new(),
             launches: Vec::new(),
             shutdown_actuator: None,
+            precreated: Vec::new(),
+        }
+    }
+
+    /// The endpoint created ahead of the first launch of the service `name`
+    /// (`launch::precreate`); `0` when there is none.
+    fn precreated(&self, name: &str) -> u64
+    {
+        self.precreated
+            .iter()
+            .find(|p| p.name == name)
+            .map_or(0, |p| p.endpoint)
+    }
+
+    /// Remove the endpoint created ahead of the first launch of `name` from
+    /// the table and return it, `0` when there is none: the launch that took
+    /// it now holds it on the service's entry, or its release is the caller's.
+    fn take_precreated(&mut self, name: &str) -> u64
+    {
+        let Some(at) = self.precreated.iter().position(|p| p.name == name)
+        else
+        {
+            return 0;
+        };
+        self.precreated.swap_remove(at).endpoint
+    }
+
+    /// Release the endpoint created ahead of the first launch of `def`, which
+    /// is given up (`launch::release_precreated`), so every call made through
+    /// a seed of it fails; nothing when there is none.
+    fn give_up_precreated(&mut self, def: &Definition, registry: &mut registry::Registry)
+    {
+        let endpoint = self.take_precreated(&def.name);
+        if endpoint != 0
+        {
+            launch::release_precreated(def, endpoint, registry);
         }
     }
 
@@ -168,8 +217,8 @@ impl ServiceTable
 
     /// Add `launch` after the launches that wait. When the heap cannot grow
     /// the list the launch is given up, logged, its slot, when it reserved
-    /// one, left inactive.
-    fn hold(&mut self, launch: PendingLaunch)
+    /// one, left inactive, and its pre-created endpoint released.
+    fn hold(&mut self, launch: PendingLaunch, registry: &mut registry::Registry)
     {
         if self.launches.try_reserve(1).is_err()
         {
@@ -178,6 +227,7 @@ impl ServiceTable
                 launch.def.name
             );
             crate::log!(error: "launch failed: {}", launch.def.name);
+            self.give_up_precreated(&launch.def, registry);
             return;
         }
         // Within the slot reserved above, so the push cannot grow.
@@ -358,12 +408,8 @@ pub fn reconcile_and_launch(
         release_unsupervised(pending, "no memory for the recipes");
         return Ok((Reconciled::Running, None));
     };
-    svcmgr_defs::launch_order(&mut defs, |def| {
-        crate::log!(
-            warn: "seed cycle: {} launched before a provider it seeds from",
-            def.name
-        );
-    });
+    svcmgr_defs::launch_order(&mut defs);
+    precreate_seeded_ahead(&defs, pending, table, registry);
     // The serial clients launch after every other recipe, once the log sink
     // has opened its console writers (`svcmgr_defs::serial_clients`); with no
     // Notification for the log sink to signal, none waits.
@@ -457,6 +503,61 @@ pub fn launch_deferred(
     reconciled
 }
 
+/// Create, before the reconciliation launches any recipe, the endpoint of
+/// each provider of `defs`, a recipe set in launch order, that a recipe placed
+/// before it seeds (`svcmgr_defs::seed_cycle::seeded_ahead`, which only a seed
+/// cycle produces), and reserve its names (`launch::precreate`), so the seed
+/// resolves at that recipe's launch. A pair whose provider or seeder is bind-only
+/// (`pending` holds its registration) needs none: svcmgr creates no endpoint
+/// for a bind-only provider, and launches no bind-only seeder. A provider the
+/// heap cannot record is released at once, logged, its seeds then resolving to
+/// nothing.
+fn precreate_seeded_ahead(
+    defs: &[Definition],
+    pending: &[PendingRegistration],
+    table: &mut ServiceTable,
+    registry: &mut registry::Registry,
+)
+{
+    let bind_only = |def: &Definition| pending.iter().any(|p| !p.consumed && p.matches(&def.name));
+    for (seeder, provider) in svcmgr_defs::seed_cycle::seeded_ahead(defs)
+    {
+        let (Some(seeder), Some(provider)) = (defs.get(seeder), defs.get(provider))
+        else
+        {
+            continue;
+        };
+        if bind_only(seeder) || bind_only(provider) || table.precreated(&provider.name) != 0
+        {
+            continue;
+        }
+        let Some(endpoint) = launch::precreate(provider, registry)
+        else
+        {
+            continue;
+        };
+        let name = table
+            .precreated
+            .try_reserve(1)
+            .ok()
+            .and_then(|()| try_string(&provider.name));
+        let Some(name) = name
+        else
+        {
+            crate::log!(warn: "seed cycle: no memory to record {}'s endpoint", provider.name);
+            launch::release_precreated(provider, endpoint, registry);
+            continue;
+        };
+        // Within the slot reserved above, so the push cannot grow.
+        table.precreated.push(Precreated { name, endpoint });
+        crate::log!(
+            "seed cycle: {} endpoint created, seeder={}",
+            provider.name,
+            seeder.name
+        );
+    }
+}
+
 /// Route each of `defs`, in launch order, to the bind-only or launch path
 /// ([`start_definition`]), `actuator` being the index among them of the
 /// recognised shutdown actuator, which is recorded once its entry lands; a
@@ -510,17 +611,20 @@ fn launch_defs(
         if let Some(holder) = holder
         {
             crate::log!("{}: launch held, provider={}", def.name, holder.def.name);
-            table.hold(PendingLaunch {
-                def,
-                role,
-                retry: None,
-            });
+            table.hold(
+                PendingLaunch {
+                    def,
+                    role,
+                    retry: None,
+                },
+                registry,
+            );
             continue;
         }
         if let Some(waits) =
             start_definition(def, role, pending, table, ctx, registry, &mut reconciled)
         {
-            table.hold(waits);
+            table.hold(waits, registry);
         }
     }
 
@@ -763,6 +867,7 @@ fn start_definition(
             warn: "no memory for {}'s service-table slot",
             def.name
         );
+        table.give_up_precreated(&def, registry);
         record_actuator(&def, role, table, None);
         return None;
     };
@@ -815,12 +920,14 @@ fn attempt_launch(
     else
     {
         crate::log!(warn: "no memory for {}'s entry", def.name);
+        table.give_up_precreated(&def, registry);
         record_actuator(&def, role, table, None);
         return None;
     };
     recipe.shutdown_actuator = role == launch::Role::ShutdownActuator;
 
-    let launched = match launch::launch(&def, ctx, registry, tag, role)
+    let precreated = table.precreated(&def.name);
+    let launched = match launch::launch(&def, ctx, registry, tag, role, precreated)
     {
         Ok(launched) => launched,
         Err(failure) =>
@@ -835,10 +942,13 @@ fn attempt_launch(
                 });
             }
             crate::log!(error: "launch failed: {}", def.name);
+            table.give_up_precreated(&def, registry);
             record_actuator(&def, role, table, None);
             return None;
         }
     };
+    // The entry holds the pre-created endpoint from here, as any provider's.
+    table.take_precreated(&def.name);
 
     entry.thread_cap = launched.thread_cap;
     entry.process_handle = launched.process_handle;

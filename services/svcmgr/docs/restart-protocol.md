@@ -430,28 +430,34 @@ change only with that check. Retries run from the main loop, after the
 reconciliation, which launches every other recipe meanwhile.
 
 **A consumer of a waiting provider is held.** A provider whose first launch waits to be retried has
-published none of its names, and a consumer resolves its seeds once, at its launch
-([service-definitions.md § Reconciliation](service-definitions.md#reconciliation)), so a consumer
-launched meanwhile would hold nothing in that seed's slot for the life of its instance. A first
-launch a seed of which names a name provided by a launch before it in launch order that waits, to
-be retried or held itself, is held, logged `<name>: launch held, provider=<provider>`, and is made
-once no launch before it holds it: its provider has launched, or the provider's retries are given
-up and the seed is unresolved, as the seed of any provider whose launch failed is. Only launches
-before it in launch order hold a launch, so a cycle of seeds holds nothing for good. The log sink
-declares no seed, but its round resolves the `timed` publication at its first launch
-(`svcmgr_defs::LOG_SINK_RESOLVES`), so a launch providing `timed` holds it as a seed's provider
-does. While the
-shutdown actuator's first launch waits, to be retried or held, a graceful shutdown is held, logged
-`graceful shutdown held until the shutdown actuator launches`, and started once it no longer
-waits, as a shutdown is held while the serial clients wait
-([service-definitions.md § Serial clients](service-definitions.md#serial-clients)).
+published none of its names, beyond those a seed cycle reserved for its seeds, and a consumer
+resolves its seeds once, at its launch ([service-definitions.md §
+Reconciliation](service-definitions.md#reconciliation)), so a consumer launched meanwhile would hold
+nothing in that seed's slot for the life of its instance. A first launch a seed of which names a
+name provided by a launch before it in launch order that waits, to be retried or held itself, is
+held, logged `<name>: launch held, provider=<provider>`, and is made once no launch before it holds
+it: its provider has launched, or the provider's retries are given up and the seed is unresolved, as
+the seed of any provider whose launch failed is. Only launches before it in launch order hold a
+launch, so a cycle of seeds holds nothing for good. The log sink declares no seed, but its round
+resolves the `timed` publication at its first launch (`svcmgr_defs::LOG_SINK_RESOLVES`), so a launch
+providing `timed` holds it as a seed's provider does. While the shutdown actuator's first launch
+waits, to be retried or held, a graceful shutdown is held, logged `graceful shutdown held until the
+shutdown actuator launches`, and started once it no longer waits, as a shutdown is held while the
+serial clients wait ([service-definitions.md § Serial
+clients](service-definitions.md#serial-clients)).
 
 **A waiting first launch keeps what it launches with.** Its slot holds no recipe until it lands, so
 svcmgr reads the first launches that wait, to be retried or held, beside the recipes: while the log
 sink's waits, the serial clients' wait counts a log sink that will run
 ([service-definitions.md § Serial clients](service-definitions.md#serial-clients)), and while that
 of a recipe that sets `pmu_authority` waits, svcmgr keeps the `PmuControl` source
-([service-definitions.md § `pmu_authority`](service-definitions.md#pmu_authority)).
+([service-definitions.md § `pmu_authority`](service-definitions.md#pmu_authority)). While that
+of a provider a seed cycle seeds ahead of its launch waits, svcmgr keeps the endpoint it created for
+the provider and the names reserved on it, so the calls made through them wait; once that first
+launch lands the provider's entry holds the endpoint, as any provider's, and once it is given up,
+by the end of its retries or any other failure, svcmgr removes the names and deletes the endpoint's
+source, so those calls fail with `NoReceiver`
+([service-definitions.md § Reconciliation](service-definitions.md#reconciliation)).
 
 **A restart** refused so, the death decided by step 1, waits in the launch retry
 (`ServiceEntry::launch_retry`, the death's exit reason kept): `handle_death` returns

@@ -8,28 +8,31 @@
 //! § `CSpace` slot headroom): each session's entry keeps its capabilities for
 //! the session's life, so sessiond's slots grow with the sessions it holds.
 
+use sessiond_table::held::{SERVED_MAX, USED_MAX};
 use std::os::seraph::{CSpaceHeadroom, startup_info};
 
 /// Threads that can take slots at once: the service threads, the stop
 /// thread, the end thread, the boot thread and the view round thread.
 const THREADS: u64 = crate::SERVICE_THREADS as u64 + 4;
 
-/// Slots one session's making takes at most: the 17 its entry keeps (its
+/// Slots one session's making takes at most: the 33 its entry keeps (its
 /// three nodes, its leader's handle and thread, the job root, its SEND on
-/// the bootstrap endpoint, its four vfsd capabilities, its owner root, and
-/// its view service's handle, two endpoints, root and resolver), the copies
+/// the bootstrap endpoint, its four vfsd capabilities, its owner root, its
+/// view service's handle, two endpoints, root and resolver, and its parents
+/// on server-session endpoints, up to [`SERVED_MAX`] and [`USED_MAX`]), the copies
 /// made on the way (the view service's thread, its round's SEND and two
 /// copies, the owner root's copy `INIT` moves, and the leader's creator
 /// endpoint), and a named round's window and a received message's caps.
-const REQUEST_SLOTS: u64 = 17 + 6 + 2 * syscall_abi::MSG_CAP_SLOTS_MAX as u64;
+const REQUEST_SLOTS: u64 =
+    17 + (SERVED_MAX + USED_MAX) as u64 + 6 + 2 * syscall_abi::MSG_CAP_SLOTS_MAX as u64;
 
 /// General-allocation headroom of sessiond's `CSpace` below which it tops
 /// the pool up: a session's making for each thread that can take slots
-/// while one tops up. About 220 slots.
+/// while one tops up. About 330 slots.
 const CSPACE_LOW_WATER: u64 = THREADS * REQUEST_SLOTS;
 
-/// Headroom a top-up funds: twice the mark, about 8 slot pages, so a top-up
-/// comes only after about 25 more sessions.
+/// Headroom a top-up funds: twice the mark, about 12 slot pages, so a top-up
+/// comes only after about 20 more sessions.
 const CSPACE_TOPUP_SLOTS: u64 = 2 * CSPACE_LOW_WATER;
 
 /// sessiond's `CSpace` headroom, shared by every sessiond thread.

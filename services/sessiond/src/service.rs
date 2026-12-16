@@ -104,9 +104,8 @@ enum Unmade
 /// How [`Sessiond::fill`] found the session it filled in.
 enum Filled
 {
-    /// The entry holds what was made; whether the view service ended
-    /// before it was filled in (`ViewCaps::ended`).
-    Done(bool),
+    /// The entry holds what was made.
+    Done,
     /// The session was retired meanwhile; its entry is gone.
     Retired,
     /// The entry holds what was made, an owner root among it, and a loss of
@@ -736,9 +735,9 @@ impl Sessiond
             view,
             ..opened
         };
-        let view_ended = match self.fill(key, &made, losses)
+        match self.fill(key, &made, losses)
         {
-            Filled::Done(view_ended) => view_ended,
+            Filled::Done => (),
             Filled::Retired =>
             {
                 calls::destroy_process(handle);
@@ -752,7 +751,12 @@ impl Sessiond
                 self.release_session(slot);
                 return Err(Unmade::OwnersAbsent);
             }
-        };
+        }
+        // An end of the view service before the entry was filled in found no
+        // view to hang up, and a full queue may have dropped one the resync,
+        // which visits filled-in entries alone, could not find: ask procmgr.
+        let view_exited =
+            calls::query_process(made.view.handle).is_some_and(|(state, _)| state == EXITED);
         if let Err(code) = marked
         {
             self.end_session(key, "its leader's tree was not configured");
@@ -776,9 +780,7 @@ impl Sessiond
             self.release_session(slot);
             return Err(Unmade::Failed(0));
         }
-        // Its view service ended before the entry was filled in, so its
-        // end found no view to hang up (`Self::view_ended`).
-        if view_ended && self.hang_up(key, slot)
+        if view_exited && self.hang_up(key, slot)
         {
             std::os::seraph::log!(warn: "session {slot} hung up: its view service ended");
         }
@@ -936,29 +938,30 @@ impl Sessiond
     {
         let mut tables = self.tables();
         let held = made.owner_root == 0 || tables.owners_held(losses);
-        let filled = tables.sessions.get_mut(key).map(|session| {
-            session.node = made.node;
-            session.services_node = made.services_node;
-            session.jobs_node = made.jobs_node;
-            session.handle = made.handle;
-            session.thread = made.thread;
-            session.bootstrap = made.bootstrap;
-            session.jobs = made.jobs;
-            session.vfsd_endpoint = made.vfsd_endpoint;
-            session.vfsd_parent = made.vfsd_parent;
-            session.vfsd_session = made.vfsd_session;
-            session.vfsd_root = made.vfsd_root;
-            session.owner_root = made.owner_root;
-            let ended = session.view.ended;
-            session.view = made.view;
-            ended
-        });
-        let (filled, view_ended) = (filled.is_some(), filled == Some(true));
+        let filled = tables
+            .sessions
+            .get_mut(key)
+            .map(|session| {
+                session.node = made.node;
+                session.services_node = made.services_node;
+                session.jobs_node = made.jobs_node;
+                session.handle = made.handle;
+                session.thread = made.thread;
+                session.bootstrap = made.bootstrap;
+                session.jobs = made.jobs;
+                session.vfsd_endpoint = made.vfsd_endpoint;
+                session.vfsd_parent = made.vfsd_parent;
+                session.vfsd_session = made.vfsd_session;
+                session.vfsd_root = made.vfsd_root;
+                session.owner_root = made.owner_root;
+                session.view = made.view;
+            })
+            .is_some();
         drop(tables);
         match (filled, held)
         {
             (false, _) => Filled::Retired,
-            (true, true) => Filled::Done(view_ended),
+            (true, true) => Filled::Done,
             (true, false) => Filled::OwnersLost,
         }
     }
@@ -1375,9 +1378,9 @@ impl Sessiond
         let pinned = {
             let mut tables = self.tables();
             // A session whose view service is not yet filled in is still
-            // being made, and is marked: its maker hangs it up once it fills
-            // the entry in, or ends it on a failed start, whose destroyed
-            // view service's end is no hangup.
+            // being made: its maker asks procmgr once it has filled the
+            // entry in, or ends it on a failed start, whose destroyed view
+            // service's end is no hangup.
             tables
                 .view_ended(identity)
                 .and_then(|key| tables.sessions.pin(key).map(|slot| (key, slot)))

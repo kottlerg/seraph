@@ -14,7 +14,7 @@ space yet, so it reserves no owner, finds and makes none, and writes no record (
 yet implemented, [#2156](https://github.com/kottlerg/seraph/issues/2156)). No sessiond recipe asks
 for its state directory yet, so `/data/machine/state/sessiond` is absent and the read finds no
 file, the registry of no owner; the first write makes the directory, through the recipe's
-`state = yes` once every image holds `/data/machine/state` (design intent; not yet implemented,
+`state = yes` (design intent; not yet implemented,
 [#2156](https://github.com/kottlerg/seraph/issues/2156)).
 
 ---

@@ -125,4 +125,4 @@ session ends.
 
 ## Summarized By
 
-[services/viewd/README.md](../README.md), [ipc-interface.md](ipc-interface.md)
+[services/viewd/README.md](../README.md), [viewd IPC Interface](ipc-interface.md)

@@ -898,6 +898,45 @@ After the eleven runs the phase returns, and svctest's runner logs `phase=thread
 
 ---
 
+## view
+
+The program of the programs set's launch apps (`test.seraph.asks.*`, `xtask/src/apps/test_sets.rs`
+`REQUESTERS`), which usertest launches through the view service's `LAUNCH_VIEW`
+([services/viewd/docs/ipc-interface.md](../../viewd/docs/ipc-interface.md) § `LAUNCH_VIEW`). The
+child runs with the launch view the service installed, and checks that view. Source: `src/view.rs`.
+
+---
+
+### Checks
+
+Each argument after `program-modes view` is one check:
+
+| Argument | What it checks |
+|---|---|
+| `lists:<dir>:<n1>,<n2>,...` | `read_dir(<dir>)` succeeds and lists exactly the names given, in any order; an empty list after the second colon is an empty directory. `<dir>` may be `/` |
+| `absent:<path>` | `metadata(<path>)` fails |
+| `writable:<dir>` | A file `<dir>/launch-probe` is created, takes 16 bytes, reads them back equal, and is removed |
+| `readonly:<dir>` | `read_dir(<dir>)` succeeds and creating `<dir>/launch-probe` fails |
+
+It runs every check and writes one line on stderr for each that fails, `program-modes view:
+<check>: <reason>`.
+
+| Exit | When |
+|---|---|
+| `0` | Every check held |
+| `3` | No check was given, or a check names no kind or does not parse |
+| `4` | A check did not hold |
+
+---
+
+### Driven By
+
+usertest's launch checks (`programs/usertest/src/launch.rs`), which create each launch app's entry
+with its checks as the arguments, have the view service install the child's launch view, and start
+it ([programs/usertest/README.md](../../../programs/usertest/README.md) § Launch views).
+
+---
+
 ## Summarized By
 
 None

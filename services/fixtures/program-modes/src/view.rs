@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/fixtures/program-modes/src/view.rs
+
+//! The `view` mode: the program of the programs set's launch apps
+//! (`test.seraph.asks.*`), which usertest launches through the view service's
+//! `LAUNCH_VIEW` (services/viewd/docs/ipc-interface.md § `LAUNCH_VIEW`). Each
+//! argument after the mode is one check of the view this process runs with:
+//!
+//! - `lists:<dir>:<n1>,<n2>,...`: `<dir>` lists exactly the names given, in
+//!   any order; an empty list is an empty directory.
+//! - `absent:<path>`: `<path>` is not found.
+//! - `writable:<dir>`: a file made in `<dir>` takes 16 bytes, reads them back
+//!   and is removed.
+//! - `readonly:<dir>`: `<dir>` lists, and a file made in it is refused.
+//!
+//! It runs every check, writes one line on stderr for each that fails, and
+//! exits 0 when all hold and with a code of its own when one does not.
+
+use std::collections::BTreeSet;
+use std::process::ExitCode;
+
+/// Exit code: an argument names no check or does not parse, or none was given.
+const EXIT_USAGE: u8 = 3;
+
+/// Exit code: a check did not hold.
+const EXIT_CHECK: u8 = 4;
+
+/// The file the `writable` and `readonly` checks make in a directory.
+const PROBE: &str = "launch-probe";
+
+/// The bytes the `writable` check writes and reads back.
+const PROBE_BYTES: [u8; 16] = *b"seraph-view-test";
+
+/// Run the checks `std::env::args()` names after the mode.
+pub fn main() -> ExitCode
+{
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    if args.is_empty()
+    {
+        eprintln!("program-modes view: no check given");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    let mut code = None;
+    for arg in &args
+    {
+        if let Err((exit, reason)) = check(arg)
+        {
+            eprintln!("program-modes view: {arg}: {reason}");
+            code.get_or_insert(exit);
+        }
+    }
+    code.map_or(ExitCode::SUCCESS, ExitCode::from)
+}
+
+/// Run the check `arg` names: its exit code and the reason it failed.
+fn check(arg: &str) -> Result<(), (u8, String)>
+{
+    let Some((kind, operand)) = arg.split_once(':')
+    else
+    {
+        return Err((EXIT_USAGE, "no check named".to_string()));
+    };
+    let held = match kind
+    {
+        "lists" =>
+        {
+            let Some((dir, names)) = operand.split_once(':')
+            else
+            {
+                return Err((EXIT_USAGE, "lists: no directory and names".to_string()));
+            };
+            lists(dir, names)
+        }
+        "absent" => absent(operand),
+        "writable" => writable(operand),
+        "readonly" => readonly(operand),
+        _ => return Err((EXIT_USAGE, format!("no check {kind}"))),
+    };
+    held.map_err(|reason| (EXIT_CHECK, reason))
+}
+
+/// Check `dir` lists exactly the comma-separated `names`.
+fn lists(dir: &str, names: &str) -> Result<(), String>
+{
+    let want: BTreeSet<String> = names
+        .split(',')
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut found = BTreeSet::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("{dir} not read: {e}"))?
+    {
+        let entry = entry.map_err(|e| format!("{dir} not read: {e}"))?;
+        found.insert(entry.file_name().to_string_lossy().into_owned());
+    }
+    if found == want
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(format!("{dir} lists {found:?}, not {want:?}"))
+    }
+}
+
+/// Check `path` is not found.
+fn absent(path: &str) -> Result<(), String>
+{
+    match std::fs::metadata(path)
+    {
+        Err(_) => Ok(()),
+        Ok(_) => Err(format!("{path} is found")),
+    }
+}
+
+/// The probe file's path in `dir`.
+fn probe_path(dir: &str) -> String
+{
+    format!("{}/{PROBE}", dir.trim_end_matches('/'))
+}
+
+/// Check a file made in `dir` takes [`PROBE_BYTES`], reads them back and is
+/// removed.
+fn writable(dir: &str) -> Result<(), String>
+{
+    let path = probe_path(dir);
+    std::fs::write(&path, PROBE_BYTES).map_err(|e| format!("{path} not written: {e}"))?;
+    let read = std::fs::read(&path).map_err(|e| format!("{path} not read back: {e}"))?;
+    if read != PROBE_BYTES
+    {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("{path} reads back {read:?}"));
+    }
+    std::fs::remove_file(&path).map_err(|e| format!("{path} not removed: {e}"))
+}
+
+/// Check `dir` lists and a file made in it is refused.
+fn readonly(dir: &str) -> Result<(), String>
+{
+    std::fs::read_dir(dir).map_err(|e| format!("{dir} not read: {e}"))?;
+    let path = probe_path(dir);
+    match std::fs::File::create(&path)
+    {
+        Err(_) => Ok(()),
+        Ok(file) =>
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            Err(format!("{path} was made"))
+        }
+    }
+}

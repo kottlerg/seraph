@@ -84,11 +84,18 @@ enum Unmade
     /// A step failed: the code `CREATE_FAILED` carries, memmgr's,
     /// procmgr's or vfsd's refusal, or 0 for a step of sessiond's own.
     Failed(u64),
-    /// The profile uses owner storage, and vfsd reports no mount at
-    /// `/data/owners` or a loss of it was read while the session was
-    /// opened: the open is refused `OWNERS_ABSENT`, and a boot start is
-    /// held for the mount, its end charging no restart.
+    /// The profile uses owner storage, and a loss of `/data/owners`, or
+    /// no mount there, explains vfsd's refusal of the owner's root
+    /// (`NO_MOUNT`) or was read while the session was opened: the open is
+    /// refused `OWNERS_ABSENT`, and a boot start is held for the mount,
+    /// its end charging no restart.
     OwnersAbsent,
+    /// vfsd refused the owner's root `NO_MOUNT` while its last report finds
+    /// the mount there with no loss since, as while the mount's driver
+    /// restarts: the open is refused `OWNERS_ABSENT` all the same, and a
+    /// boot start's end is charged to its restarts, so their limit and
+    /// backoff bound the retries.
+    OwnersBusy,
     /// The session was retired meanwhile, by the shutdown step or its
     /// interface's end.
     Retired,
@@ -323,7 +330,7 @@ impl Sessiond
                 std::os::seraph::log!(warn: "session not opened, code={code:#x}");
                 IpcMessage::builder(sl::CREATE_FAILED).word(0, code).build()
             }
-            Err(Unmade::OwnersAbsent) => IpcMessage::new(sl::OWNERS_ABSENT),
+            Err(Unmade::OwnersAbsent | Unmade::OwnersBusy) => IpcMessage::new(sl::OWNERS_ABSENT),
             Err(Unmade::Retired) => IpcMessage::new(sl::SHUTTING_DOWN),
         }
     }
@@ -498,6 +505,11 @@ impl Sessiond
                 // start waits for the mount, as one held before its open does.
                 self.tables().hold_start(profile);
                 std::os::seraph::log!(warn: "profile {name} not started: it waits for /data/owners to be mounted");
+                return;
+            }
+            Err(Unmade::OwnersBusy) =>
+            {
+                std::os::seraph::log!(warn: "profile {name} not started: vfsd cannot serve /data/owners yet");
                 return;
             }
             Err(Unmade::Retired) =>
@@ -677,7 +689,8 @@ impl Sessiond
         // Read before the owner root is minted: a loss read after it refuses
         // the session when its entry is filled in.
         let losses = self.tables().owners_losses();
-        let (vfsd, owner_root) = self.open_vfsd(key, slot, record, &nodes, (handle, thread))?;
+        let (vfsd, owner_root) =
+            self.open_vfsd(key, slot, record, &nodes, (handle, thread), losses)?;
         // Its badge names the session; 0 when it cannot be made, which
         // fails the install below.
         let bootstrap = crate::rounds::leader_badge(key)
@@ -763,10 +776,13 @@ impl Sessiond
     /// what was opened and that root (0 for none), which sessiond holds and
     /// the leader is not given. When either fails, the leader made
     /// (`nodes`, and `leader`'s handle and main-thread cap) is destroyed,
-    /// the session ended and its slot `slot` released: [`Unmade::OwnersAbsent`]
-    /// when vfsd reports no mount at `/data/owners` (`NO_MOUNT`), which
-    /// charges no restart and has sessiond read vfsd's state of the mount
-    /// at once ([`Self::owners_refresh`]), the code to reply otherwise.
+    /// the session ended and its slot `slot` released. When vfsd reports
+    /// no mount at `/data/owners` (`NO_MOUNT`), sessiond reads vfsd's state
+    /// of the mount at once ([`Self::owners_refresh`]): a loss read since
+    /// the report that counted `losses`, or no mount, explains the refusal,
+    /// which is [`Unmade::OwnersAbsent`] and charges no restart; otherwise
+    /// it is [`Unmade::OwnersBusy`], charged. Any other refusal is the
+    /// code to reply.
     fn open_vfsd(
         &self,
         key: u64,
@@ -774,6 +790,7 @@ impl Sessiond
         record: &crate::profiles::Record,
         nodes: &Nodes,
         leader: (u64, u64),
+        losses: u64,
     ) -> Result<(crate::vfsd::Opened, u64), Unmade>
     {
         let (handle, thread) = leader;
@@ -815,9 +832,19 @@ impl Sessiond
                 self.vfsd.close(&opened, &[opened.root]);
                 if code == vfsd_errors::NO_MOUNT
                 {
-                    unmade("no mount is at /data/owners", true);
-                    self.owners_refresh();
-                    Err(Unmade::OwnersAbsent)
+                    if self.owners_refresh(losses)
+                    {
+                        unmade("no mount is at /data/owners", true);
+                        Err(Unmade::OwnersAbsent)
+                    }
+                    else
+                    {
+                        unmade(
+                            "vfsd refused its owner's root while the mount is there",
+                            false,
+                        );
+                        Err(Unmade::OwnersBusy)
+                    }
                 }
                 else
                 {
@@ -1189,19 +1216,23 @@ impl Sessiond
         self.owners_apply();
     }
 
-    /// vfsd refused an owner root `NO_MOUNT`, which a loss sessiond has not
-    /// read from its notice yet explains: read vfsd's state of
-    /// `/data/owners` now and apply it as a notice's is, so a start held
-    /// for the mount waits for its return rather than being taken again on
-    /// a stale report. The notice, still set, is read later and finds no
-    /// change.
-    fn owners_refresh(&self)
+    /// vfsd refused an owner root `NO_MOUNT`: read vfsd's state of
+    /// `/data/owners` now and apply it as a notice's is, and say whether it
+    /// explains the refusal: no mount, or a loss read since the report that
+    /// counted `losses`, which a notice not read yet may carry. A start held
+    /// for the mount then waits on a current report rather than being taken
+    /// again on a stale one; the notice, still set, is read later and finds
+    /// no change. A refusal the state does not explain comes from a mount
+    /// that vfsd counts as there but cannot serve, as while its driver
+    /// restarts.
+    fn owners_refresh(&self, losses: u64) -> bool
     {
         let _watch = self
             .owners
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.owners_apply();
+        !self.tables().owners_held(losses)
     }
 
     /// Read vfsd's state of `/data/owners` and apply it, the caller

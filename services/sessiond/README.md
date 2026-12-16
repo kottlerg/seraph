@@ -90,22 +90,24 @@ creates the endpoint and keeps its original, derives from it a `SEND|GRANT` pare
 hands vfsd the receive side, a `SEND|GRANT` derived from the parent, and a charge-only handle to the
 session's services node, to which vfsd charges the session's record (`OPEN_SESSION`). It then has
 vfsd mint the session's root of its tree at `/` on the endpoint (`PATH_ROOT`), which the leader
-receives by name in its rounds, as `sessiond_labels::VFSD_ROOT_NAME`, after sessiond's own
-entries. For a profile that uses owner storage it also has vfsd mint the root of the profile's
-owner's directory under `/data/owners` on the endpoint (`OWNER_ROOT`), which vfsd makes on the
-owner's first session; sessiond holds that root, which marks the session as one that holds owner
-storage, and gives it to no process. vfsd's `NO_MOUNT` there refuses the open `OWNERS_ABSENT`, as
-does a loss of the mount that sessiond reads after the root is minted and before the session's
-entry holds it, since the loss's hangup may have passed the entry. A boot start refused so is held
-for the mount's return, its restart not charged, and sessiond reads vfsd's state of the mount at
-once. Every capability vfsd mints for the session descends from the parent, so the revoke of the
-parent at the session's end kills each of them wherever it went. sessiond opens no session that
-uses owner storage, which every profile does, while no mount is at `/data/owners`: it watches the
-mount on a Notification of its own (`WATCH_OWNERS`), reads vfsd's state of it (`OWNERS_STATE`) at
-start and at each notice, refuses such an open `OWNERS_ABSENT` and holds such a boot start until
-vfsd reports the mount there again. When vfsd reports the mount lost, sessiond hangs up every
-session that holds owner storage: it posts `HANGUP_CODE` to the leader through procmgr's
-`INTERRUPT`, and ends the session once its profile's `hangup_grace` has passed.
+receives by name in its rounds, as `sessiond_labels::VFSD_ROOT_NAME`, after sessiond's own entries.
+For a profile that uses owner storage it also has vfsd mint the root of the profile's owner's
+directory under `/data/owners` on the endpoint (`OWNER_ROOT`), which vfsd makes on the owner's first
+session; sessiond holds that root, which marks the session as one that holds owner storage, and
+gives it to no process. vfsd's `NO_MOUNT` there refuses the open `OWNERS_ABSENT`, as does a loss of
+the mount that sessiond reads after the root is minted and before the session's entry holds it,
+since the loss's hangup may have passed the entry. On `NO_MOUNT` sessiond reads vfsd's state of the
+mount at once: when it shows the mount gone or a loss since, a boot start refused so is held for the
+mount's return, its restart not charged; when it shows the mount there, as while its driver
+restarts, the end is charged to the profile's restarts. Every capability vfsd mints for the session
+descends from the parent, so the revoke of the parent at the session's end kills each of them
+wherever it went. sessiond opens no session that uses owner storage, which every profile does, while
+no mount is at `/data/owners`: it watches the mount on a Notification of its own (`WATCH_OWNERS`),
+reads vfsd's state of it (`OWNERS_STATE`) at start and at each notice, refuses such an open
+`OWNERS_ABSENT` and holds such a boot start until vfsd reports the mount there again. When vfsd
+reports the mount lost, sessiond hangs up every session that holds owner storage: it posts
+`HANGUP_CODE` to the leader through procmgr's `INTERRUPT`, and ends the session once its profile's
+`hangup_grace` has passed.
 
 The leader takes its named capabilities in bootstrap rounds (`ipc::bootstrap`, named rounds) on a
 third endpoint, the bootstrap endpoint, which sessiond creates at start. For each session sessiond

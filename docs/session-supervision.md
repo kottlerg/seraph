@@ -340,10 +340,11 @@ it wants one; the terminal does.
 - **Loss of owners' storage.** When vfsd reports that `/data/owners` was torn down, sessiond hangs
   up every session that holds owner storage, ends it after its `hangup_grace`, holds server restarts
   uncharged to their limits, and starts no profile that uses owner storage until vfsd reports the
-  partition mounted again. A session whose open spans the loss is refused, and a boot start
-  refused so waits for the mount, its restart not charged. sessiond never polls vfsd's mount state:
-  it reads it at each notice, and when vfsd refuses an owner's root for want of the mount
-  ([Filesystem Layout](filesystem-layout.md) § Owners).
+  partition mounted again. A session whose open spans the loss is refused, and a boot start refused
+  so waits for the mount, its restart not charged; one refused while vfsd counts the mount there but
+  cannot serve it, as while its driver restarts, is charged as any other failed start. sessiond
+  never polls vfsd's mount state: it reads it at each notice, and when vfsd refuses an owner's root
+  for want of the mount ([Filesystem Layout](filesystem-layout.md) § Owners).
 - **Shutdown.** Before logd's flush on pwrmgr's shutdown, reboot and power button, pwrmgr asks
   sessiond to end every session (`END_SESSIONS`, through the `sessiond.shutdown` seed, which only
   pwrmgr's recipe names) and waits for the answer at most `SHUTDOWN_GRACE_CEILING_MS`

@@ -60,7 +60,9 @@
 //! and every request would wait behind it. [`Shared::lock`] holds the thread's
 //! log lines with the lock (`std::os::seraph::log::hold`), and [`Turn`]
 //! releases the lock before it ends the hold, so a line logged under the lock,
-//! by fatfs or by a crate it calls, is sent once the lock is free.
+//! by fatfs or by a crate it calls, is sent once the lock is free. A path that
+//! ends the driver under the lock sends the held lines first
+//! (`std::os::seraph::log::send_held`), since it serves no further request.
 //!
 //! Memory pressure: a pressure thread waits for a change of memmgr's level
 //! (`std::os::seraph::wait_memory_pressure`). Each wake at which the level
@@ -669,6 +671,9 @@ fn service_loop(sh: &'static Shared, ipc_buf: *mut u64) -> !
                 // (`Reply::send_last`).
                 // SAFETY: ipc_buf is the registered IPC buffer page.
                 unsafe { reply.send_last(device_gone_refusal, ipc_buf) };
+                // The exit ends the hold with the process: the lines it holds
+                // are sent first.
+                std::os::seraph::log::send_held();
                 std::process::exit(fs_labels::EXIT_DEVICE_GONE.cast_signed());
             }
             between_turns(sh, &mut d, ep, &mut reply, &mut pending, ipc_buf);
@@ -796,6 +801,9 @@ fn set_loop(sh: &'static Shared, set: u64) -> !
         settle_pending(&mut pending, &reply, &sh.opens, sh.cache);
         if cache::device_gone()
         {
+            // The service loop exits once it takes the lock: the lines this
+            // thread holds, the device's loss among them, are sent first.
+            std::os::seraph::log::send_held();
             drop(d);
             let _ = wake_loop(sh.wake);
             syscall::thread_exit();
@@ -881,8 +889,10 @@ fn serve(
         if unmounted
         {
             // The turn ends with the process, which runs no destructor:
-            // the held-request check runs first.
+            // the held-request check runs first, and the lines the thread
+            // holds are sent before the exit.
             drop(held);
+            std::os::seraph::log::send_held();
             std::process::exit(fs_labels::EXIT_UNMOUNTED.cast_signed());
         }
         return;

@@ -2422,7 +2422,7 @@ pub(crate) fn unregister_guarded_stack(stack: GuardedStack) {
 pub mod log {
     use super::current_ipc_buf;
     use crate::boxed::Box;
-    use crate::cell::RefCell;
+    use crate::cell::{Cell, RefCell};
     use crate::marker::PhantomData;
 
     crate::thread_local! {
@@ -2431,6 +2431,14 @@ pub mod log {
         /// it counts any lines still queued as dropped (`::log::HeldQueue`).
         // restore: none
         static HELD: RefCell<Option<Box<::log::HeldQueue>>> = const { RefCell::new(None) };
+
+        /// Whether the calling thread holds its lines: [`HELD`]'s queue is
+        /// read only when it does. `HELD`'s first read registers its
+        /// destructor, which allocates, so a log call on a thread that never
+        /// held, the heap's bootstrap failure and the allocation-failure
+        /// message included, must not reach it; this flag has no destructor.
+        // restore: none
+        static HOLDING: Cell<bool> = const { Cell::new(false) };
     }
 
     /// The source of the calling thread's held queue that `_start` installs
@@ -2439,6 +2447,9 @@ pub mod log {
     /// on one already inside a use of its queue: a panic while the queue is
     /// being sent then sends its own lines at once.
     pub(crate) fn with_held(f: &mut dyn FnMut(&mut ::log::HeldQueue)) -> bool {
+        if !HOLDING.try_with(Cell::get).unwrap_or(false) {
+            return false;
+        }
         HELD.try_with(|held| {
             let Ok(mut held) = held.try_borrow_mut() else {
                 return false;
@@ -2503,6 +2514,9 @@ pub mod log {
                 held.as_deref_mut().map(::log::HeldQueue::begin).is_some()
             })
             .unwrap_or(false);
+        if began {
+            let _ = HOLDING.try_with(|holding| holding.set(true));
+        }
         LogHold { began, _thread: PhantomData }
     }
 
@@ -2522,9 +2536,33 @@ pub mod log {
                     // registered IPC buffer page (`_start` and the spawn
                     // trampoline set it after registering).
                     unsafe { ::log::release_held(queue, current_ipc_buf()) };
+                    let _ = HOLDING.try_with(|holding| holding.set(queue.holding()));
                 }
             });
         }
+    }
+
+    /// Send the calling thread's held lines now, in order, without ending its
+    /// holds: for a thread about to end the process (`std::process::exit`) or
+    /// itself inside a hold, whose queued lines would otherwise be lost. It
+    /// makes the log calls a hold defers, so a server calls it under its lock
+    /// only on a path that serves no further request. A thread that holds no
+    /// lines sends nothing.
+    #[stable(feature = "seraph_ext", since = "1.0.0")]
+    pub fn send_held() {
+        if !HOLDING.try_with(Cell::get).unwrap_or(false) {
+            return;
+        }
+        let _ = HELD.try_with(|held| {
+            if let Ok(mut held) = held.try_borrow_mut()
+                && let Some(queue) = held.as_deref_mut()
+            {
+                // SAFETY: `current_ipc_buf` is null or this thread's
+                // registered IPC buffer page (`_start` and the spawn
+                // trampoline set it after registering).
+                unsafe { ::log::flush_held(queue, current_ipc_buf()) };
+            }
+        });
     }
 
     /// Return the cached badged SEND cap on the system log endpoint

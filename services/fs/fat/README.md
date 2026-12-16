@@ -135,7 +135,9 @@ fatfs makes no log call while it holds the driver lock. A log call can wait on l
 would wait as long. The driver lock is taken with a hold of the thread's log lines
 ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Held log lines). The lock is
 released before the hold ends, so a line logged under the lock, by fatfs or by a crate it calls, is
-sent once the lock is free.
+sent once the lock is free. A path that ends the driver under the lock (an unmount, the block
+device's loss) sends the held lines first (`std::os::seraph::log::send_held`), since it serves no
+further request.
 
 ---
 

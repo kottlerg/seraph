@@ -1083,7 +1083,11 @@ way ([services/fs/fat/README.md](../../services/fs/fat/README.md)).
   lost with the process.
 - **Thread end.** A thread that ends with lines still queued drops them, and they are counted as
   dropped. That can happen only when the thread ends inside a hold, through a raw `thread_exit` or
-  the process's exit.
+  the process's exit. A thread about to end so calls `std::os::seraph::log::send_held()` first,
+  which sends its queue without ending its holds.
+- **No heap.** Only `hold` reads the thread's queue slot, whose first use allocates; a log call on
+  a thread that holds nothing reads a flag, so a log call before the heap exists, or after it has
+  failed, is sent as it always was.
 - **Not held.** A name registration (`register_name`) is sent at once.
 
 A hold keeps the lock's holders off the log, but not the thread itself. The thread still waits on a

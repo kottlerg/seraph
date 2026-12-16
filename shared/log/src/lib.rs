@@ -679,8 +679,9 @@ fn deliver(
 
 // ── Held lines ──────────────────────────────────────────────────────────────
 
-/// Bytes of queued messages a [`HeldQueue`] keeps: eight messages of a full
-/// [`CHUNK_SIZE`] payload, and many more lines of a usual length.
+/// Bytes of queued messages a [`HeldQueue`] keeps: seven messages of a full
+/// [`CHUNK_SIZE`] payload, each with its header, and many more lines of a
+/// usual length.
 pub const HELD_BYTES: usize = 4096;
 
 /// Bytes of a queued message's header in a [`HeldQueue`]: its label, whose
@@ -934,6 +935,20 @@ pub unsafe fn release_held(queue: &mut HeldQueue, ipc_buf: *mut u64)
 ///
 /// # Safety
 /// As for [`release_held`].
+/// Send `queue`'s messages now, in order, without ending its holds: for a
+/// thread about to end the process, or itself, inside a hold, whose queue
+/// would otherwise be lost (std's `std::os::seraph::log::send_held`).
+///
+/// # Safety
+///
+/// `ipc_buf` is null or the calling thread's registered IPC buffer page,
+/// as for [`release_held`].
+pub unsafe fn flush_held(queue: &mut HeldQueue, ipc_buf: *mut u64)
+{
+    // SAFETY: the caller's contract covers `ipc_buf`.
+    unsafe { send_held(queue, ipc_buf, Pace::Resend) };
+}
+
 unsafe fn send_held(queue: &mut HeldQueue, ipc_buf: *mut u64, pace: Pace)
 {
     let cap = BADGEED_CAP.load(Ordering::Acquire);

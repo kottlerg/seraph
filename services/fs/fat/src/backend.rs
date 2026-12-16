@@ -414,6 +414,9 @@ impl NamespaceBackend for FatfsBackend<'_>
             NodeKind::File => NamespaceRights::from_raw(
                 rights::STAT | rights::READ | rights::WRITE | rights::EXEC,
             ),
+            // A FAT volume holds no socket or FIFO: `kind` is a file's or a
+            // directory's.
+            NodeKind::Socket | NodeKind::Fifo => NamespaceRights::NONE,
         };
         Ok(EntryView {
             target: EntryTarget::Local(node_id),

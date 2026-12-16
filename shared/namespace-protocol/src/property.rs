@@ -188,7 +188,11 @@ fn driver_holds(label: u64, badge: u64, data: &[u64])
                 word(1) >= 1 && word(2) <= 4096 && Some(word(1)) <= 4096u64.checked_sub(word(2));
             assert_eq!(decode_write_memory(&admitted).is_ok(), fits);
         }
-        op @ (DriverOp::Create | DriverOp::Remove | DriverOp::Mkdir) =>
+        op @ (DriverOp::Create
+        | DriverOp::Remove
+        | DriverOp::Mkdir
+        | DriverOp::Bind
+        | DriverOp::Mkfifo) =>
         {
             named_holds(op, label, length, bytes, &admitted);
         }
@@ -213,13 +217,16 @@ fn driver_holds(label: u64, badge: u64, data: &[u64])
         | DriverOp::Open
         | DriverOp::Close
         | DriverOp::ReleaseMemory
-        | DriverOp::Truncate =>
+        | DriverOp::Truncate
+        | DriverOp::Connect
+        | DriverOp::OpenFifoRead
+        | DriverOp::OpenFifoWrite =>
         {}
     }
 }
 
-/// [`driver_holds`] on an admitted `FS_CREATE`, `FS_REMOVE` or `FS_MKDIR`
-/// of `label`, whose name is `length` bytes of the data bytes `bytes`:
+/// [`driver_holds`] on an admitted `FS_CREATE`, `FS_REMOVE`, `FS_MKDIR`,
+/// `FS_BIND` or `FS_MKFIFO` of `label`, whose name is `length` bytes of the data bytes `bytes`:
 /// only `FS_CREATE` takes a flag, `CREATE_OPEN_EXISTING` only beside
 /// `CREATE_OPEN`, and the name is one README § Names allows.
 fn named_holds(
@@ -417,8 +424,9 @@ pub(crate) fn name_char_holds(rest: &[u8])
 fn requirement(opcode: u64) -> Option<u32>
 {
     use ipc::fs_labels::{
-        FS_CLOSE, FS_CREATE, FS_MKDIR, FS_OPEN, FS_READ, FS_READ_MEMORY, FS_RELEASE_MEMORY,
-        FS_REMOVE, FS_RENAME, FS_SESSION, FS_TRUNCATE, FS_WRITE, FS_WRITE_MEMORY,
+        FS_BIND, FS_CLOSE, FS_CONNECT, FS_CREATE, FS_MKDIR, FS_MKFIFO, FS_OPEN, FS_OPEN_FIFO_READ,
+        FS_OPEN_FIFO_WRITE, FS_READ, FS_READ_MEMORY, FS_RELEASE_MEMORY, FS_REMOVE, FS_RENAME,
+        FS_SESSION, FS_TRUNCATE, FS_WRITE, FS_WRITE_MEMORY,
     };
     use ipc::ns_labels::{NS_FORWARD, NS_LOOKUP, NS_READDIR, NS_STAT};
     match opcode
@@ -426,9 +434,15 @@ fn requirement(opcode: u64) -> Option<u32>
         NS_LOOKUP => Some(rights::LOOKUP),
         NS_READDIR => Some(rights::READDIR),
         NS_STAT => Some(rights::STAT),
-        FS_READ | FS_READ_MEMORY => Some(rights::READ),
-        FS_WRITE | FS_WRITE_MEMORY | FS_TRUNCATE => Some(rights::WRITE),
-        FS_CREATE | FS_REMOVE | FS_MKDIR | FS_RENAME => Some(rights::MUTATE_DIR),
+        FS_READ | FS_READ_MEMORY | FS_OPEN_FIFO_READ => Some(rights::READ),
+        FS_WRITE | FS_WRITE_MEMORY | FS_TRUNCATE | FS_CONNECT | FS_OPEN_FIFO_WRITE =>
+        {
+            Some(rights::WRITE)
+        }
+        FS_CREATE | FS_REMOVE | FS_MKDIR | FS_RENAME | FS_BIND | FS_MKFIFO =>
+        {
+            Some(rights::MUTATE_DIR)
+        }
         NS_FORWARD | FS_RELEASE_MEMORY | FS_CLOSE | FS_OPEN | FS_SESSION => Some(0),
         _ => None,
     }
@@ -599,7 +613,7 @@ pub(crate) fn forward_rights_holds(label: u64, badge: u64, word: u64)
 ///
 /// A success (label 0) with exactly one cap passes the cap on: with the
 /// entry's kind and size hint and consumed `skip` when nothing was carried
-/// and the upstream consumed 0; with the upstream's kind (0 or 1), size hint,
+/// and the upstream consumed 0; with the upstream's kind (0 to 3), size hint,
 /// and `skip` plus its consumed count when that is 1 to `carried`. An error
 /// (an `NsError` label) with no cap passes the error on: at component
 /// `skip - 1` when nothing was carried and its index is 0, at `skip` plus
@@ -624,7 +638,7 @@ pub(crate) fn forward_reply_holds(
     let expected = match (upstream.label, caps)
     {
         (0, &[cap]) if carried == 0 && w2 == 0 => (0, (kind as u64, size_hint, skip), 3, Some(cap)),
-        (0, &[cap]) if carried != 0 && (1..=carried).contains(&w2) && w0 <= 1 =>
+        (0, &[cap]) if carried != 0 && (1..=carried).contains(&w2) && w0 <= 3 =>
         {
             (0, (w0, w1, skip.saturating_add(w2)), 3, Some(cap))
         }

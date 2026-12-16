@@ -220,8 +220,10 @@ impl FileAttr
     pub fn perm(&self) -> FilePermissions { FilePermissions { readonly: false } }
     pub fn file_type(&self) -> FileType
     {
+        // A socket or a FIFO is neither a file nor a directory.
         let is_dir = matches!(self.kind, NodeKind::Dir);
-        FileType { is_dir, is_file: !is_dir, is_symlink: false }
+        let is_file = matches!(self.kind, NodeKind::File);
+        FileType { is_dir, is_file, is_symlink: false }
     }
     pub fn modified(&self) -> io::Result<SystemTime>
     {
@@ -441,8 +443,10 @@ impl DirEntry
     }
     pub fn file_type(&self) -> io::Result<FileType>
     {
+        // A socket or a FIFO is neither a file nor a directory.
         let is_dir = matches!(self.kind, NodeKind::Dir);
-        Ok(FileType { is_dir, is_file: !is_dir, is_symlink: false })
+        let is_file = matches!(self.kind, NodeKind::File);
+        Ok(FileType { is_dir, is_file, is_symlink: false })
     }
 }
 
@@ -756,14 +760,7 @@ fn walk_components(
                 }
                 _ => {}
             }
-            leaf_kind = if kind == NodeKind::Dir as u64
-            {
-                NodeKind::Dir
-            }
-            else
-            {
-                NodeKind::File
-            };
+            leaf_kind = NodeKind::from_word(kind).unwrap_or(NodeKind::File);
         }
         size_hint = entry_size;
     }
@@ -2368,8 +2365,9 @@ pub fn readdir(path: &Path) -> io::Result<ReadDir>
     })
 }
 
-/// Unlink a regular file. Returns `IsADirectory` if the leaf resolves
-/// to a directory (use `rmdir` / `remove_dir_all` for those).
+/// Unlink a regular file, a socket or a FIFO. Returns `IsADirectory` if
+/// the leaf resolves to a directory (use `rmdir` / `remove_dir_all` for
+/// those).
 pub fn unlink(path: &Path) -> io::Result<()>
 {
     remove_leaf(path, NodeKind::File)
@@ -2415,7 +2413,13 @@ fn remove_leaf(path: &Path, expected: NodeKind) -> io::Result<()>
         }
     };
     let _ = syscall::cap_delete(walked.cap);
-    if walked.kind != expected
+    // `unlink` removes every kind but a directory.
+    let matches = match expected
+    {
+        NodeKind::Dir => walked.kind == NodeKind::Dir,
+        NodeKind::File | NodeKind::Socket | NodeKind::Fifo => walked.kind != NodeKind::Dir,
+    };
+    if !matches
     {
         release_split_parent(&split);
         return Err(match expected
@@ -2424,7 +2428,7 @@ fn remove_leaf(path: &Path, expected: NodeKind) -> io::Result<()>
                 io::ErrorKind::NotADirectory,
                 "seraph fs: target is not a directory",
             ),
-            NodeKind::File => io::const_error!(
+            NodeKind::File | NodeKind::Socket | NodeKind::Fifo => io::const_error!(
                 io::ErrorKind::IsADirectory,
                 "seraph fs: target is a directory",
             ),
@@ -2735,14 +2739,7 @@ fn ns_readdir_one(
     {
         return Err(io::Error::other("seraph fs: NS_READDIR truncated name"));
     };
-    let kind = if kind_word == NodeKind::Dir as u64
-    {
-        NodeKind::Dir
-    }
-    else
-    {
-        NodeKind::File
-    };
+    let kind = NodeKind::from_word(kind_word).unwrap_or(NodeKind::File);
     Ok(Some(ReaddirEntry {
         name: bytes[NAME_OFF..end].to_vec(),
         kind,
@@ -2827,14 +2824,7 @@ pub fn stat(path: &Path) -> io::Result<FileAttr>
     let size = reply.word(0);
     let mtime_us = reply.word(1);
     let kind_word = reply.word(2);
-    let kind = if kind_word == NodeKind::Dir as u64
-    {
-        NodeKind::Dir
-    }
-    else
-    {
-        NodeKind::File
-    };
+    let kind = NodeKind::from_word(kind_word).unwrap_or(NodeKind::File);
     Ok(FileAttr { size, kind, mtime_us })
 }
 

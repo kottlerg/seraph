@@ -322,8 +322,7 @@ impl<'m> ForwardedWalk<'m>
                 });
             }
             let kind = upstream.word(0);
-            let kinds = [NodeKind::File as u64, NodeKind::Dir as u64];
-            if consumed == 0 || consumed > self.carried || !kinds.contains(&kind)
+            if consumed == 0 || consumed > self.carried || NodeKind::from_word(kind).is_none()
             {
                 return Err(malformed);
             }

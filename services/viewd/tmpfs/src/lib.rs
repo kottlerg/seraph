@@ -6,20 +6,23 @@
 //! The trees of the view service's tmpfs backend, as pure host-tested logic
 //! (services/viewd/docs/tmpfs.md).
 //!
-//! A [`Tree`] is one tree of directories and files held in memory: the
+//! A [`Tree`] is one tree of directories, files and rendezvous nodes
+//! (sockets and FIFOs) held in memory: the
 //! session scratch (`/temp`), the rendezvous tree (`/runtime`), a job's
 //! scratch (`/scratch`), and the owner storage of a `persist = none`
 //! profile. Every word a tree holds lies in pages a [`Source`] grants it,
 //! which the view service charges to the tree's memmgr node: its node
 //! records in a paged array (`fs_session::paged::PagedWords`), a file's
-//! data in whole data pages, and a file's map of them in index pages. The
+//! data in whole data pages, a file's map of them in index pages, and a
+//! rendezvous node's kernel objects in the pages its [`Object`] holds. The
 //! tree takes no heap.
 //!
 //! The tree serves the operations of the fs-driver protocol that do not
 //! depend on the session machinery: a lookup, a listing by index, a stat, a
 //! create, a remove, a rename within one directory, a read, a write and a
 //! truncate, each by a [`NodeRef`] that names a node of one tree under a
-//! generation. The rules:
+//! generation, and keeps a rendezvous node's [`Object`], which the source
+//! makes and destroys. The rules:
 //!
 //! - **Names.** An entry's name is one `namespace_protocol::validate_name`
 //!   takes; a directory holds a name at most once.
@@ -29,15 +32,20 @@
 //!   is never used again: no reference ever names a node it did not name when
 //!   it was made.
 //! - **Bounds.** A tree holds at most [`Bounds::nodes`] nodes and
-//!   [`Bounds::pages`] pages, its record, index and data pages together; a
+//!   [`Bounds::pages`] pages, its record, index, data and object pages
+//!   together; a
 //!   create past the first is refused [`Error::TooManyNodes`], a page past
 //!   the second [`Error::NoSpace`], and a page the source refuses
 //!   [`Error::Refused`].
 //! - **Files.** A file reads as the bytes written to it, and as zeros where
 //!   no write reached below its size; no page is held past its end. A refused
 //!   write or truncate leaves the file's bytes and size as they were.
+//! - **Rendezvous nodes.** A socket or a FIFO holds the object the source
+//!   made for it from the node's make to its remove, which gives the object
+//!   back; a renew swaps it for a new one. Its stat reads size 0.
 //!
-//! Nothing here makes a syscall: the source maps and gives back the pages.
+//! Nothing here makes a syscall: the source maps and gives back the pages,
+//! and makes and destroys the objects.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -66,6 +74,34 @@ pub enum Kind
     Dir,
     /// A file of bytes.
     File,
+    /// A socket: an endpoint its binder receives on.
+    Socket,
+    /// A FIFO: a pipe of one ring.
+    Fifo,
+}
+
+impl Kind
+{
+    /// The pages the [`Object`] of a node of the kind holds: a socket's
+    /// endpoint page; a FIFO's page of notifications and its ring page; none
+    /// for a directory or a file.
+    #[must_use]
+    pub const fn object_pages(self) -> u32
+    {
+        match self
+        {
+            Self::Dir | Self::File => 0,
+            Self::Socket => 1,
+            Self::Fifo => 2,
+        }
+    }
+
+    /// Whether a node of the kind is a rendezvous node: a socket or a FIFO.
+    #[must_use]
+    pub const fn is_rendezvous(self) -> bool
+    {
+        self.object_pages() != 0
+    }
 }
 
 /// A refusal of a tree operation.
@@ -83,6 +119,9 @@ pub enum Error
     NotDir,
     /// A file operation on a directory.
     IsDir,
+    /// A file operation on a socket or a FIFO, or a rendezvous operation on
+    /// a node that is neither.
+    WrongKind,
     /// A remove of a directory that holds entries.
     NotEmpty,
     /// A name `namespace_protocol::validate_name` refuses.
@@ -157,7 +196,8 @@ pub struct Stat
 {
     /// What the node is.
     pub kind: Kind,
-    /// A file's size in bytes; a directory's entries.
+    /// A file's size in bytes; a directory's entries; 0 for a socket or a
+    /// FIFO.
     pub size: u64,
 }
 
@@ -193,9 +233,24 @@ pub struct DataPage
     pub words: [u64; 2],
 }
 
+/// The words a rendezvous node keeps of its [`Object`].
+pub const OBJECT_WORDS: usize = 7;
+
+/// The kernel objects of a socket or a FIFO, as the [`Source`] made them:
+/// the source's own words, which the tree keeps in the node's record and
+/// hands back unchanged, holding [`Kind::object_pages`] pages of the
+/// node's kind.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct Object
+{
+    /// The source's words.
+    pub words: [u64; OBJECT_WORDS],
+}
+
 /// The pages a tree is kept in: record and index pages, of which the source
-/// keeps the head words for itself (`PageSource`), and data pages, whole
-/// pages whose two words the source gives with each.
+/// keeps the head words for itself (`PageSource`); data pages, whole pages
+/// whose two words the source gives with each; and the objects of
+/// rendezvous nodes.
 pub trait Source: PageSource
 {
     /// A data page, every byte zero, mapped; `None` when the source's memory
@@ -205,6 +260,15 @@ pub trait Source: PageSource
     /// Give back `page`, which [`Self::take_data`] granted; the tree reaches
     /// it no more.
     fn give_data(&mut self, page: DataPage);
+
+    /// The object of a new rendezvous node of `kind`, holding
+    /// [`Kind::object_pages`] pages; `None` when the source's memory refused
+    /// it, having taken nothing.
+    fn take_object(&mut self, kind: Kind) -> Option<Object>;
+
+    /// Give back `object`, which [`Self::take_object`] made for `kind`; the
+    /// tree reaches it no more.
+    fn give_object(&mut self, kind: Kind, object: Object);
 }
 
 #[cfg(test)]

@@ -20,7 +20,9 @@ use crate::data::{
     set_index_slot, set_top_entry, slot_page, slot_words, top_entry, top_page, top_word, zero_from,
 };
 use crate::node::{self, NODE_WORDS};
-use crate::{Bounds, DataPage, Entry, Error, Kind, NAME_MAX, NODES_MAX, NodeRef, Source, Stat};
+use crate::{
+    Bounds, DataPage, Entry, Error, Kind, NAME_MAX, NODES_MAX, NodeRef, Object, Source, Stat,
+};
 
 /// The pages a file of `bytes` bytes spans; `usize::MAX` past the address
 /// space, which no map holds.
@@ -55,7 +57,8 @@ pub struct Tree
     free: Option<u16>,
     /// Live nodes, the root included.
     nodes: u32,
-    /// Index, top and data pages the files hold.
+    /// Pages beside the record pages: the files' index, top and data pages,
+    /// and the pages of the rendezvous nodes' objects.
     map_pages: u32,
 }
 
@@ -125,8 +128,8 @@ impl Tree
         self.nodes
     }
 
-    /// Pages the tree holds: its record pages and its files' index, top and
-    /// data pages.
+    /// Pages the tree holds: its record pages, its files' index, top and
+    /// data pages, and its rendezvous nodes' object pages.
     #[must_use]
     pub fn pages_held(&self) -> u32
     {
@@ -143,10 +146,15 @@ impl Tree
     pub fn stat<S: PageStore>(&self, src: &S, node: NodeRef) -> Result<Stat, Error>
     {
         let (slot, kind) = self.live(src, node)?;
-        Ok(Stat {
-            kind,
-            size: node::size(self.rec(src, slot)?),
-        })
+        let size = if kind.is_rendezvous()
+        {
+            0
+        }
+        else
+        {
+            node::size(self.rec(src, slot)?)
+        };
+        Ok(Stat { kind, size })
     }
 
     /// The entry `name` of directory `dir`: its reference and kind.
@@ -212,8 +220,8 @@ impl Tree
         Ok(Some(entry))
     }
 
-    /// Make an entry `name` of `kind` in directory `dir`, empty; its
-    /// reference.
+    /// Make an entry `name` of `kind` in directory `dir`, empty, a socket or
+    /// a FIFO with the object the source makes for it; its reference.
     ///
     /// # Errors
     ///
@@ -221,9 +229,9 @@ impl Tree
     /// refuses; [`Error::Stale`] and [`Error::NotDir`] as for
     /// [`Self::lookup`]; [`Error::Exists`] when `dir` holds the name;
     /// [`Error::TooManyNodes`] at [`Bounds::nodes`] or with no slot left;
-    /// [`Error::NoSpace`] and [`Error::Refused`] when a record page is
-    /// needed and the bound or the source refuses it. A refusal changes
-    /// nothing.
+    /// [`Error::NoSpace`] and [`Error::Refused`] when a record page or an
+    /// object is needed and the bound or the source refuses it. A refusal
+    /// changes nothing.
     pub fn create<S: Source>(
         &mut self,
         src: &mut S,
@@ -242,11 +250,27 @@ impl Tree
         {
             return Err(Error::TooManyNodes);
         }
-        let slot = self.take_slot(src)?;
+        let object = self.take_object(src, kind)?;
+        let slot = match self.take_slot(src)
+        {
+            Ok(slot) => slot,
+            Err(e) =>
+            {
+                if let Some(object) = object
+                {
+                    self.give_object(src, kind, object);
+                }
+                return Err(e);
+            }
+        };
         let generation = node::generation(self.rec(src, slot)?);
         let last = node::last(self.rec(src, d)?);
         let rec = self.rec_mut(src, slot)?;
         node::make(rec, kind, name, d, generation);
+        if let Some(object) = object
+        {
+            node::set_object(rec, object);
+        }
         node::set_prev(rec, last);
         match last
         {
@@ -264,9 +288,10 @@ impl Tree
         })
     }
 
-    /// Remove the entry `name` of directory `dir`, a file or an empty
-    /// directory, giving back a file's pages; the removed node's reference,
-    /// which names nothing from then on.
+    /// Remove the entry `name` of directory `dir`, a file, a socket, a FIFO
+    /// or an empty directory, giving back a file's pages and a rendezvous
+    /// node's object; the removed node's reference, which names nothing from
+    /// then on.
     ///
     /// # Errors
     ///
@@ -285,16 +310,22 @@ impl Tree
         let slot = self.find(src, d, name)?.ok_or(Error::NotFound)?;
         let rec = self.rec(src, slot)?;
         let removed = self.reference(slot, rec);
-        match node::kind(rec).ok_or(Error::Stale)?
+        let kind = node::kind(rec).ok_or(Error::Stale)?;
+        let object = node::object(rec);
+        match kind
         {
             Kind::Dir if node::size(rec) != 0 => return Err(Error::NotEmpty),
-            Kind::Dir =>
+            Kind::Dir | Kind::Socket | Kind::Fifo =>
             {}
             Kind::File => self.trim(src, slot, 0)?,
         }
         self.unlink(src, d, slot)?;
         self.free_slot(src, slot, removed.generation)?;
         self.nodes = self.nodes.saturating_sub(1);
+        if kind.is_rendezvous()
+        {
+            self.give_object(src, kind, object);
+        }
         Ok(removed)
     }
 
@@ -541,6 +572,63 @@ impl Tree
         true
     }
 
+    /// The kind and the object of the socket or FIFO `node`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stale`] when `node` names no live node of the tree, and
+    /// [`Error::WrongKind`] when it names a directory or a file.
+    pub fn object<S: PageStore>(&self, src: &S, node: NodeRef) -> Result<(Kind, Object), Error>
+    {
+        let slot = self.rendezvous(src, node)?;
+        let rec = self.rec(src, slot)?;
+        Ok((node::kind(rec).ok_or(Error::Stale)?, node::object(rec)))
+    }
+
+    /// Write `object`, the socket or FIFO `node`'s object with its source's
+    /// words changed, back into its record.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::object`].
+    pub fn set_object<S: PageStore>(
+        &self,
+        src: &mut S,
+        node: NodeRef,
+        object: Object,
+    ) -> Result<(), Error>
+    {
+        let slot = self.rendezvous(src, node)?;
+        node::set_object(self.rec_mut(src, slot)?, object);
+        Ok(())
+    }
+
+    /// Give the socket or FIFO `node` a new object of its kind, and give its
+    /// old one back; the new object.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::object`]; [`Error::NoSpace`] and [`Error::Refused`]
+    /// when the bound or the source refuses the new object, the old one then
+    /// kept.
+    pub fn renew<S: Source>(&mut self, src: &mut S, node: NodeRef) -> Result<Object, Error>
+    {
+        let (kind, old) = self.object(src, node)?;
+        let new = self.take_object(src, kind)?.ok_or(Error::WrongKind)?;
+        let slot = node.slot;
+        match self.rec_mut(src, slot)
+        {
+            Ok(rec) => node::set_object(rec, new),
+            Err(e) =>
+            {
+                self.give_object(src, kind, new);
+                return Err(e);
+            }
+        }
+        self.give_object(src, kind, old);
+        Ok(new)
+    }
+
     // ---- records and slots ----
 
     fn rec<'a, S: PageStore>(&self, src: &'a S, slot: u16) -> Result<&'a [u64], Error>
@@ -589,7 +677,17 @@ impl Tree
         match self.live(src, node)?
         {
             (slot, Kind::Dir) => Ok(slot),
-            (_, Kind::File) => Err(Error::NotDir),
+            (_, Kind::File | Kind::Socket | Kind::Fifo) => Err(Error::NotDir),
+        }
+    }
+
+    /// The slot of the live socket or FIFO `node` names.
+    fn rendezvous<S: PageStore>(&self, src: &S, node: NodeRef) -> Result<u16, Error>
+    {
+        match self.live(src, node)?
+        {
+            (slot, Kind::Socket | Kind::Fifo) => Ok(slot),
+            (_, Kind::Dir | Kind::File) => Err(Error::WrongKind),
         }
     }
 
@@ -600,6 +698,7 @@ impl Tree
         {
             (slot, Kind::File) => Ok(slot),
             (_, Kind::Dir) => Err(Error::IsDir),
+            (_, Kind::Socket | Kind::Fifo) => Err(Error::WrongKind),
         }
     }
 
@@ -756,6 +855,31 @@ impl Tree
         let p = src.take_data().ok_or(Error::Refused)?;
         self.map_pages = self.map_pages.saturating_add(1);
         Ok(p)
+    }
+
+    /// A new object for a node of `kind`, its pages counted; `None` for a
+    /// kind that holds none.
+    fn take_object<S: Source>(&mut self, src: &mut S, kind: Kind) -> Result<Option<Object>, Error>
+    {
+        let pages = kind.object_pages();
+        if pages == 0
+        {
+            return Ok(None);
+        }
+        if self.pages_held().saturating_add(pages) > self.bounds.pages
+        {
+            return Err(Error::NoSpace);
+        }
+        let object = src.take_object(kind).ok_or(Error::Refused)?;
+        self.map_pages = self.map_pages.saturating_add(pages);
+        Ok(Some(object))
+    }
+
+    /// Give back `object`, a node of `kind`'s.
+    fn give_object<S: Source>(&mut self, src: &mut S, kind: Kind, object: Object)
+    {
+        src.give_object(kind, object);
+        self.map_pages = self.map_pages.saturating_sub(kind.object_pages());
     }
 
     /// Give back the index or top page `no`.
@@ -1204,6 +1328,134 @@ mod tests
     }
 
     #[test]
+    fn a_socket_and_a_fifo_hold_their_objects_until_removed()
+    {
+        let (mut tr, mut src, root) = made(ROOMY, usize::MAX);
+        let base = tr.pages_held();
+        let s = tr.create(&mut src, root, b"s", Kind::Socket).expect("s");
+        let f = tr.create(&mut src, root, b"f", Kind::Fifo).expect("f");
+        let file = tr.create(&mut src, root, b"x", Kind::File).expect("x");
+        // The empty tree's pages, the socket's page, and the FIFO's two.
+        assert_eq!(tr.pages_held(), base + 1 + 2);
+        assert_eq!(src.held(), usize::try_from(tr.pages_held()).expect("small"));
+        assert_eq!(src.objects_held(), 2);
+        assert_eq!(
+            tr.stat(&src, s),
+            Ok(Stat {
+                kind: Kind::Socket,
+                size: 0
+            })
+        );
+        assert_eq!(tr.lookup(&src, root, b"f"), Ok((f, Kind::Fifo)));
+        assert_eq!(
+            tr.entry(&mut src, root, 0).expect("listed").map(|e| e.kind),
+            Some(Kind::Socket)
+        );
+        assert_eq!(tr.read(&src, s, 0, &mut [0; 4]), Err(Error::WrongKind));
+        assert_eq!(tr.write(&mut src, f, 0, b"x"), Err(Error::WrongKind));
+        assert_eq!(tr.create(&mut src, s, b"y", Kind::File), Err(Error::NotDir));
+        assert_eq!(tr.object(&src, file), Err(Error::WrongKind));
+        assert_eq!(tr.object(&src, root), Err(Error::WrongKind));
+
+        // The source's words are kept as it writes them.
+        let (kind, made_s) = tr.object(&src, s).expect("the socket's");
+        assert_eq!(kind, Kind::Socket);
+        let mut counted = made_s;
+        counted.words[3] = 41;
+        tr.set_object(&mut src, s, counted).expect("written");
+        assert_eq!(tr.object(&src, s), Ok((Kind::Socket, counted)));
+        tr.set_object(&mut src, s, made_s).expect("restored");
+        // A rename keeps the node's object.
+        tr.rename(&mut src, root, b"s", b"t").expect("renamed");
+        assert_eq!(tr.object(&src, s), Ok((Kind::Socket, made_s)));
+
+        let (_, old) = tr.object(&src, f).expect("the FIFO's");
+        let new = tr.renew(&mut src, f).expect("renewed");
+        assert_ne!(new, old);
+        assert_eq!(tr.object(&src, f), Ok((Kind::Fifo, new)));
+        assert_eq!(src.objects_held(), 2);
+        assert_eq!(tr.pages_held(), base + 1 + 2);
+
+        assert_eq!(tr.remove(&mut src, root, b"t"), Ok(s));
+        assert_eq!(tr.remove(&mut src, root, b"f"), Ok(f));
+        assert_eq!(src.objects_held(), 0);
+        assert_eq!(tr.pages_held(), base);
+        assert_eq!(src.held(), usize::try_from(base).expect("small"));
+        assert_eq!(tr.object(&src, s), Err(Error::Stale));
+        assert_eq!(tr.renew(&mut src, f), Err(Error::Stale));
+    }
+
+    #[test]
+    fn a_refused_object_changes_nothing()
+    {
+        // The pages an empty tree holds.
+        let base = made(ROOMY, usize::MAX).0.pages_held();
+        let held = usize::try_from(base).expect("small");
+        // The page bound: the empty tree's pages and the socket's page.
+        let (mut tr, mut src, root) = made(
+            Bounds {
+                nodes: 100,
+                pages: base + 1,
+            },
+            usize::MAX,
+        );
+        assert_eq!(
+            tr.create(&mut src, root, b"f", Kind::Fifo),
+            Err(Error::NoSpace)
+        );
+        let s = tr.create(&mut src, root, b"s", Kind::Socket).expect("s");
+        assert_eq!(
+            tr.create(&mut src, root, b"t", Kind::Socket),
+            Err(Error::NoSpace)
+        );
+        let (_, kept) = tr.object(&src, s).expect("the socket's");
+        assert_eq!(tr.renew(&mut src, s), Err(Error::NoSpace));
+        assert_eq!(tr.object(&src, s), Ok((Kind::Socket, kept)));
+        assert_eq!(
+            (tr.nodes(), src.objects_held(), tr.pages_held()),
+            (2, 1, base + 1)
+        );
+        assert_eq!(tr.lookup(&src, root, b"t"), Err(Error::NotFound));
+
+        // The source refuses the object.
+        let (mut tr, mut src, root) = made(ROOMY, held + 1);
+        assert_eq!(
+            tr.create(&mut src, root, b"f", Kind::Fifo),
+            Err(Error::Refused)
+        );
+        assert_eq!((tr.nodes(), src.objects_held(), src.held()), (1, 0, held));
+
+        // The object is taken, then the record page the slot needs is
+        // refused: the object is given back.
+        let (mut tr, mut src, root) = made(
+            Bounds {
+                nodes: 100,
+                pages: base + 1,
+            },
+            usize::MAX,
+        );
+        let per_page = (512 - fs_session::paged::SOURCE_WORDS) / crate::node::NODE_WORDS;
+        for i in 1..per_page
+        {
+            let name = [b'a', u8::try_from(i).expect("small")];
+            tr.create(&mut src, root, &name, Kind::Dir)
+                .expect("a directory");
+        }
+        assert_eq!(tr.pages_held(), base, "the first record page is full");
+        assert_eq!(
+            tr.create(&mut src, root, b"s", Kind::Socket),
+            Err(Error::NoSpace)
+        );
+        assert_eq!(
+            (src.objects_held(), tr.pages_held(), src.held()),
+            (0, base, held)
+        );
+        tr.create(&mut src, root, b"d", Kind::Dir)
+            .expect("the second record page");
+        assert_eq!(tr.pages_held(), base + 1);
+    }
+
+    #[test]
     fn the_node_bound_refuses_a_create()
     {
         let (mut tr, mut src, root) = made(
@@ -1285,6 +1537,8 @@ mod tests
     {
         Dir(Vec<(Vec<u8>, u64)>),
         File(Vec<u8>),
+        /// A socket or a FIFO and the object its record keeps.
+        Rendezvous(Kind, Object),
     }
 
     /// A small deterministic generator.
@@ -1348,11 +1602,11 @@ mod tests
             let ids: Vec<u64> = self
                 .model
                 .iter()
-                .filter(|(_, m)| {
-                    matches!(
-                        (m, kind),
-                        (Model::Dir(_), Kind::Dir) | (Model::File(_), Kind::File)
-                    )
+                .filter(|(_, m)| match (m, kind)
+                {
+                    (Model::Dir(_), Kind::Dir) | (Model::File(_), Kind::File) => true,
+                    (Model::Rendezvous(held, _), kind) => *held == kind,
+                    _ => false,
                 })
                 .map(|(&k, _)| k)
                 .collect();
@@ -1392,14 +1646,7 @@ mod tests
 
         fn create(&mut self, dir: u64, name: &[u8])
         {
-            let kind = if self.rng.below(2) == 0
-            {
-                Kind::Dir
-            }
-            else
-            {
-                Kind::File
-            };
+            let kind = [Kind::Dir, Kind::File, Kind::Socket, Kind::Fifo][self.rng.below(4)];
             let held = self.entries(dir).iter().any(|(n, _)| n == name);
             let dref = NodeRef::unpack(dir).expect("40 bits");
             match self.tree.create(&mut self.src, dref, name, kind)
@@ -1412,6 +1659,12 @@ mod tests
                     {
                         Kind::Dir => Model::Dir(Vec::new()),
                         Kind::File => Model::File(Vec::new()),
+                        Kind::Socket | Kind::Fifo =>
+                        {
+                            let (held, object) = self.tree.object(&self.src, made).expect("held");
+                            assert_eq!(held, kind);
+                            Model::Rendezvous(kind, object)
+                        }
                     };
                     assert!(self.model.insert(made.pack(), node).is_none());
                 }
@@ -1497,6 +1750,28 @@ mod tests
             }
         }
 
+        /// Give a socket or a FIFO a new object.
+        fn renew(&mut self, node: u64)
+        {
+            let r = NodeRef::unpack(node).expect("40 bits");
+            let Some(Model::Rendezvous(kind, old)) = self.model.get(&node).cloned()
+            else
+            {
+                panic!("a rendezvous node");
+            };
+            match self.tree.renew(&mut self.src, r)
+            {
+                Ok(new) =>
+                {
+                    assert_ne!(new, old);
+                    self.model.insert(node, Model::Rendezvous(kind, new));
+                }
+                Err(Error::NoSpace | Error::Refused) =>
+                {}
+                Err(e) => panic!("renew refused: {e:?}"),
+            }
+        }
+
         fn truncate(&mut self, file: u64)
         {
             let len = self.rng.below(3 * PAGE_BYTES);
@@ -1513,13 +1788,16 @@ mod tests
             let dir = self.pick(Kind::Dir).expect("the root at least");
             let name = NAMES[self.rng.below(NAMES.len())];
             let file = self.pick(Kind::File);
-            match (self.rng.below(7), file)
+            let kind = [Kind::Socket, Kind::Fifo][self.rng.below(2)];
+            let rendezvous = self.pick(kind);
+            match (self.rng.below(8), file, rendezvous)
             {
-                (0 | 1, _) => self.create(dir, name),
-                (2, _) => self.remove(dir, name),
-                (3, _) => self.rename(dir, name),
-                (4 | 5, Some(file)) => self.write(file),
-                (6, Some(file)) => self.truncate(file),
+                (0 | 1, ..) => self.create(dir, name),
+                (2, ..) => self.remove(dir, name),
+                (3, ..) => self.rename(dir, name),
+                (4 | 5, Some(file), _) => self.write(file),
+                (6, Some(file), _) => self.truncate(file),
+                (7, _, Some(node)) => self.renew(node),
                 _ =>
                 {}
             }
@@ -1560,6 +1838,11 @@ mod tests
             {
                 Model::Dir(_) => check(tree, src, model, *id),
                 Model::File(bytes) => assert_eq!(read_all(tree, src, found), *bytes),
+                Model::Rendezvous(kind, object) =>
+                {
+                    assert_eq!(tree.object(src, found), Ok((*kind, *object)));
+                    assert_eq!(tree.stat(src, found).map(|s| s.size), Ok(0));
+                }
             }
         }
         let past = u32::try_from(entries.len()).expect("small");
@@ -1590,6 +1873,12 @@ mod tests
                 run.model.remove(&file);
             }
             assert_eq!(run.src.data_held(), 0, "seed {seed}");
+            let objects = run
+                .model
+                .values()
+                .filter(|m| matches!(m, Model::Rendezvous(..)))
+                .count();
+            assert_eq!(run.src.objects_held(), objects, "seed {seed}");
             assert_eq!(
                 run.src.held(),
                 run.tree.pages_held() as usize,

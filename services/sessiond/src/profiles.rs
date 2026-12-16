@@ -223,10 +223,15 @@ fn owner(name: &str, data: &VerifiedData) -> Option<OwnerId>
 /// each profile it refuses, and keep a record of each other.
 fn judge_set(taken: &[(Profile<'_>, OwnerId)], policy: &policy::Policy<'_>) -> Loaded
 {
-    let members: Vec<set::Member<'_>> = taken.iter().map(|(p, _)| set::Member::from(p)).collect();
+    let owners: Vec<_> = taken.iter().map(|(_, owner)| owner.to_bytes()).collect();
+    let members: Vec<set::Member<'_>> = taken
+        .iter()
+        .zip(&owners)
+        .map(|((p, _), owner)| set::Member::new(p, owner))
+        .collect();
     let mut faults = vec![None; members.len()];
     let mut order = vec![0usize; members.len()];
-    let placed = set::check(&members, &mut faults, &mut order).unwrap_or(0);
+    let placed = set::check(&members, policy, &mut faults, &mut order).unwrap_or(0);
     // The index each taken profile's record has, `None` for one refused.
     let mut index = vec![None; taken.len()];
     let mut records = Vec::new();
@@ -238,6 +243,13 @@ fn judge_set(taken: &[(Profile<'_>, OwnerId)], policy: &policy::Policy<'_>) -> L
             {
                 std::os::seraph::log!(
                     warn: "{PROFILES_DIR}/{}{PROFILE_SUFFIX} refused: it requires {required}, which no boot profile taken is",
+                    profile.name
+                );
+            }
+            Some(set::Fault::Uses(endpoint)) =>
+            {
+                std::os::seraph::log!(
+                    warn: "{PROFILES_DIR}/{}{PROFILE_SUFFIX} refused: it uses {endpoint}, which no profile taken serves it",
                     profile.name
                 );
             }

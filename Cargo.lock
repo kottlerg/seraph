@@ -1152,6 +1152,9 @@ dependencies = [
 [[package]]
 name = "sessiond-table"
 version = "0.1.6"
+dependencies = [
+ "crypto",
+]
 
 [[package]]
 name = "shell"

@@ -10,7 +10,9 @@
 //! [`decode`] walks the file's lines with [`step`] over a [`Seen`]
 //! record. The lines of one prefix (`interface.<id>`, `rank.<profile>`)
 //! are strictly ascending by the name the key carries, so none repeats and
-//! the step keeps only the last name of each. A decoded [`Policy`] keeps the
+//! the step keeps only the last name of each. A `clients.<profile>` line
+//! names the profiles of another owner whose sessions may be clients of the
+//! endpoints `<profile>` declares. A decoded [`Policy`] keeps the
 //! validated text and walks it again for each binding and rank it is asked
 //! for. The keys, their values and defaults, and the refusals, are the
 //! formats document's § Image policy (services/sessiond/docs/configuration.md).
@@ -27,6 +29,10 @@ pub const INTERFACE_PREFIX: &str = "interface.";
 
 /// The prefix of the key that ranks a profile: `rank.<profile> = <r>`.
 pub const RANK_PREFIX: &str = "rank.";
+
+/// The prefix of the key that admits the profiles whose sessions may be
+/// clients of a server profile's endpoints: `clients.<profile> = <client> ...`.
+pub const CLIENTS_PREFIX: &str = "clients.";
 
 /// The key of the clamp on every profile's shutdown grace.
 pub const SHUTDOWN_GRACE_MAX_KEY: &str = "shutdown_grace_max";
@@ -53,6 +59,15 @@ pub enum Line<'a>
     },
     /// `shutdown_grace_max = <time>`, in milliseconds.
     ShutdownGraceMax(u64),
+    /// `clients.<profile> = <client> ...`: the server profile and the
+    /// validated list of the profiles admitted as its clients.
+    Clients
+    {
+        /// The server profile.
+        profile: &'a str,
+        /// The profiles admitted, ascending.
+        clients: &'a str,
+    },
 }
 
 /// Read one line of image policy.
@@ -61,7 +76,8 @@ pub enum Line<'a>
 /// [`ErrorKind::UnknownKey`] for a key of no form; [`ErrorKind::KeyName`]
 /// for a prefix whose name is not of the name form; [`ErrorKind::Value`] for
 /// a value outside its key's form; [`ErrorKind::Order`] for a list of
-/// profiles out of order.
+/// profiles out of order; [`ErrorKind::SelfClient`] for a `clients.<profile>`
+/// list that names `<profile>`.
 pub fn line<'a>(key: &'a str, value: &'a str) -> Result<Line<'a>, ErrorKind>
 {
     if let Some(id) = key.strip_prefix(INTERFACE_PREFIX)
@@ -91,6 +107,26 @@ pub fn line<'a>(key: &'a str, value: &'a str) -> Result<Line<'a>, ErrorKind>
             .ok_or(ErrorKind::Value("rank"))?;
         return Ok(Line::Rank { profile, rank });
     }
+    if let Some(profile) = key.strip_prefix(CLIENTS_PREFIX)
+    {
+        if !value::is_name(profile.as_bytes())
+        {
+            return Err(ErrorKind::KeyName);
+        }
+        value::names(value).map_err(|fault| match fault
+        {
+            ListFault::Form => ErrorKind::Value("clients"),
+            ListFault::Order => ErrorKind::Order,
+        })?;
+        if tokens(value).any(|client| client == profile)
+        {
+            return Err(ErrorKind::SelfClient);
+        }
+        return Ok(Line::Clients {
+            profile,
+            clients: value,
+        });
+    }
     if key == SHUTDOWN_GRACE_MAX_KEY
     {
         return value::time_ms(value.as_bytes())
@@ -108,6 +144,8 @@ pub struct Seen<'a>
     pub interface: Option<&'a str>,
     /// The profile of the last `rank.<profile>` line.
     pub rank: Option<&'a str>,
+    /// The profile of the last `clients.<profile>` line.
+    pub clients: Option<&'a str>,
     /// `shutdown_grace_max`, once set.
     pub shutdown_grace_max_ms: Option<u64>,
 }
@@ -115,8 +153,9 @@ pub struct Seen<'a>
 /// Take one line of image policy into `seen`.
 ///
 /// # Errors
-/// [`line`]'s refusals; [`ErrorKind::Order`] for an `interface.<id>` or
-/// `rank.<profile>` line whose name is not above the last of its prefix;
+/// [`line`]'s refusals; [`ErrorKind::Order`] for an `interface.<id>`,
+/// `rank.<profile>` or `clients.<profile>` line whose name is not above
+/// the last of its prefix;
 /// [`ErrorKind::Repeated`] for a second `shutdown_grace_max`; each at the
 /// line.
 pub fn step<'a>(seen: &mut Seen<'a>, entry: Entry<'a>) -> Result<(), Error>
@@ -126,6 +165,7 @@ pub fn step<'a>(seen: &mut Seen<'a>, entry: Entry<'a>) -> Result<(), Error>
     {
         Line::Interface { id, .. } => ascend(&mut seen.interface, id).map_err(refuse),
         Line::Rank { profile, .. } => ascend(&mut seen.rank, profile).map_err(refuse),
+        Line::Clients { profile, .. } => ascend(&mut seen.clients, profile).map_err(refuse),
         Line::ShutdownGraceMax(ms) =>
         {
             if seen.shutdown_grace_max_ms.is_some()
@@ -203,7 +243,7 @@ impl<'a> Policy<'a>
         self.lines().filter_map(|line| match line
         {
             Line::Interface { id, profiles } => Some((id, tokens(profiles))),
-            Line::Rank { .. } | Line::ShutdownGraceMax(_) => None,
+            Line::Rank { .. } | Line::ShutdownGraceMax(_) | Line::Clients { .. } => None,
         })
     }
 
@@ -236,9 +276,27 @@ impl<'a> Policy<'a>
                     profile: ranked,
                     rank,
                 } => (ranked == profile).then_some(rank),
-                Line::Interface { .. } | Line::ShutdownGraceMax(_) => None,
+                Line::Interface { .. } | Line::ShutdownGraceMax(_) | Line::Clients { .. } => None,
             })
             .unwrap_or(0)
+    }
+
+    /// Whether image policy admits the profile `client` as a client of the
+    /// endpoints of the profile `server`, whose owner is another: the
+    /// `clients.<server>` line names it. A server no line names admits only
+    /// the sessions of its own owner (docs/session-supervision.md
+    /// § Per-session endpoints).
+    #[must_use]
+    pub fn admits(&self, server: &str, client: &str) -> bool
+    {
+        self.lines().any(|line| match line
+        {
+            Line::Clients { profile, clients } =>
+            {
+                profile == server && tokens(clients).any(|c| c == client)
+            }
+            Line::Interface { .. } | Line::Rank { .. } | Line::ShutdownGraceMax(_) => false,
+        })
     }
 }
 
@@ -319,6 +377,29 @@ mod tests
                           rank.console = 7\n\
                           rank.remote = 4294967295\n\
                           shutdown_grace_max = 1500ms\n";
+
+    // Defect caught: a client admitted to a server whose line does not name
+    // it, an admission read across servers, or a profile admitted as its own
+    // client.
+    #[test]
+    fn a_server_admits_only_the_clients_its_line_names()
+    {
+        let policy = decode(b"clients.db = app web\nclients.log = app\n").unwrap();
+        assert!(policy.admits("db", "app"));
+        assert!(policy.admits("db", "web"));
+        assert!(policy.admits("log", "app"));
+        assert!(!policy.admits("log", "web"));
+        assert!(!policy.admits("web", "db"));
+        assert!(!policy.admits("srv", "app"));
+        assert_eq!(refusal("clients.db = db\n"), (1, ErrorKind::SelfClient));
+        assert_eq!(refusal("clients.db = web app\n"), (1, ErrorKind::Order));
+        assert_eq!(
+            refusal("clients.log = a\nclients.db = a\n"),
+            (2, ErrorKind::Order)
+        );
+        assert_eq!(refusal("clients.Db = a\n"), (1, ErrorKind::KeyName));
+        assert_eq!(refusal("clients.db = \n"), (1, ErrorKind::Value("clients")));
+    }
 
     // Defect caught: an interface opening a profile no line binds to it, or
     // a binding read across interfaces, so a peer opens another profile's
@@ -534,6 +615,12 @@ mod proofs
         property::policy_line_holds("rank.b", "1");
         property::policy_line_holds("rank.-", "1");
         property::policy_line_holds("rank.", "1");
+        property::policy_line_holds("clients.a", "b c");
+        property::policy_line_holds("clients.a", "a");
+        property::policy_line_holds("clients.a", "c b");
+        property::policy_line_holds("clients.a", "B");
+        property::policy_line_holds("clients.A", "b");
+        property::policy_line_holds("clients.", "b");
         property::policy_line_holds("shutdown_grace_max", "1s");
         property::policy_line_holds("shutdown_grace_max", "10ms");
         property::policy_line_holds("shutdown_grace_max", "x");
@@ -544,7 +631,8 @@ mod proofs
 
     /// One line of image policy from any state, each line of
     /// [`policy_line_holds_on_every_key_form`]: the last interface and rank
-    /// names `a`, `b` or none, the clamp set or not. The bound is that
+    /// names `a`, `b` or none, the last clients profile likewise, the clamp
+    /// set or not. The bound is that
     /// harness's.
     #[kani::proof]
     #[kani::unwind(21)]
@@ -559,6 +647,7 @@ mod proofs
         let seen = Seen {
             interface: last(),
             rank: last(),
+            clients: last(),
             shutdown_grace_max_ms: kani::any(),
         };
         let line = kani::any();
@@ -578,6 +667,11 @@ mod proofs
         step("rank.b", "1");
         step("rank.-", "1");
         step("rank.", "1");
+        step("clients.a", "b c");
+        step("clients.a", "a");
+        step("clients.a", "c b");
+        step("clients.b", "a");
+        step("clients.A", "b");
         step("shutdown_grace_max", "1s");
         step("shutdown_grace_max", "10ms");
         step("shutdown_grace_max", "x");

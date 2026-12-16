@@ -33,7 +33,7 @@ pub const RESTART_LIMIT_MAX: u32 = 100;
 pub const OWNER_KEY: &str = "owner";
 
 /// The profile's keys, in the order of [`Fields::lines`].
-pub const KEYS: [&str; 11] = [
+pub const KEYS: [&str; 13] = [
     "leader",
     "preset",
     "start",
@@ -45,6 +45,8 @@ pub const KEYS: [&str; 11] = [
     "hangup_grace",
     "private_image",
     "debug_opt_out",
+    crate::endpoints::ENDPOINTS_KEY,
+    crate::endpoints::USES_KEY,
 ];
 
 /// The index of each key in [`KEYS`].
@@ -61,6 +63,8 @@ mod key
     pub const HANGUP_GRACE: usize = 8;
     pub const PRIVATE_IMAGE: usize = 9;
     pub const DEBUG_OPT_OUT: usize = 10;
+    pub const ENDPOINTS: usize = 11;
+    pub const USES: usize = 12;
 }
 
 /// What a session of the profile runs as its leader.
@@ -148,10 +152,28 @@ pub struct Profile<'a>
     /// `debug_opt_out`, default yes: whether the session's processes may
     /// declare themselves undebuggable or core-less.
     pub debug_opt_out: bool,
+    /// `endpoints`, the validated list; empty when the key is absent.
+    pub(crate) endpoints: &'a str,
+    /// `uses`, the validated list; empty when the key is absent.
+    pub(crate) uses: &'a str,
 }
 
 impl<'a> Profile<'a>
 {
+    /// The endpoints the profile's sessions serve, ascending by name; none
+    /// when the key is absent.
+    pub fn endpoints(&self) -> impl Iterator<Item = crate::endpoints::Declared<'a>>
+    {
+        crate::endpoints::declared_entries(self.endpoints)
+    }
+
+    /// The endpoints the profile's sessions are clients of, ascending by
+    /// `<profile>:<endpoint>`; none when the key is absent.
+    pub fn uses(&self) -> impl Iterator<Item = crate::endpoints::Used<'a>>
+    {
+        crate::endpoints::used_entries(self.uses)
+    }
+
     /// The profiles `requires` names, ascending; none when the key is
     /// absent.
     pub fn requires(&self) -> impl Iterator<Item = &'a str>
@@ -188,6 +210,10 @@ pub struct Fields<'a>
     pub private_image: bool,
     /// `debug_opt_out`; `None` while no line has set it.
     pub debug_opt_out: Option<bool>,
+    /// `endpoints`, the validated list, or empty.
+    pub endpoints: &'a str,
+    /// `uses`, the validated list, or empty.
+    pub uses: &'a str,
 }
 
 /// Decode the profile `name` (its file's stem) from its file's `bytes`.
@@ -263,8 +289,10 @@ pub fn leader_of(words: [Option<&str>; 4]) -> Option<Leader<'_>>
 /// # Errors
 /// [`ErrorKind::OwnerField`] for `owner`, [`ErrorKind::UnknownKey`],
 /// [`ErrorKind::Repeated`], [`ErrorKind::Value`] for a value outside its
-/// key's form, [`ErrorKind::Order`] for a `requires` list out of order and
-/// [`ErrorKind::SelfRequires`] for one naming `name`, each at the line.
+/// key's form, [`ErrorKind::Order`] for a `requires`, `endpoints` or
+/// `uses` list out of order, [`ErrorKind::SelfRequires`] for a `requires`
+/// naming `name` and [`ErrorKind::SelfUses`] for a `uses` entry naming it,
+/// each at the line.
 pub fn step<'a>(fields: &mut Fields<'a>, name: &str, entry: Entry<'a>) -> Result<(), Error>
 {
     let refuse = at(entry.line);
@@ -353,6 +381,16 @@ fn take<'a>(
         key::HANGUP_GRACE => fields.hangup_grace_ms = value::time_ms(bytes).ok_or(bad)?,
         key::PRIVATE_IMAGE => fields.private_image = value::yes_no(bytes).ok_or(bad)?,
         key::DEBUG_OPT_OUT => fields.debug_opt_out = Some(value::yes_no(bytes).ok_or(bad)?),
+        key::ENDPOINTS =>
+        {
+            crate::endpoints::check_endpoints(value, name)?;
+            fields.endpoints = value;
+        }
+        key::USES =>
+        {
+            crate::endpoints::check_uses(value, name)?;
+            fields.uses = value;
+        }
         _ => return Err(ErrorKind::UnknownKey),
     }
     Ok(())
@@ -376,7 +414,8 @@ fn memory(value: &[u8], bad: ErrorKind) -> Result<Option<u64>, ErrorKind>
 /// [`ErrorKind::RestartUnbounded`] at the line of the one restart field set;
 /// [`ErrorKind::ServerNotAtBoot`] at the later of the `preset` and
 /// `start` lines; [`ErrorKind::RestartNotServer`] at the earlier restart
-/// field's line;
+/// field's line; [`ErrorKind::EndpointsNotServer`] at the later of the
+/// `preset` and `endpoints` lines;
 /// [`ErrorKind::ShareNotBelowMax`] at the later of the two memory lines.
 pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Error>
 {
@@ -397,6 +436,11 @@ pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Err
         let earlier = line(key::RESTART_LIMIT).min(line(key::RESTART_BACKOFF));
         return Err(at(earlier)(ErrorKind::RestartNotServer));
     }
+    if !fields.endpoints.is_empty() && fields.preset != Preset::Server
+    {
+        let later = line(key::PRESET).max(line(key::ENDPOINTS));
+        return Err(at(later)(ErrorKind::EndpointsNotServer));
+    }
     if let (Some(max), Some(share)) = (fields.memory_max, fields.services_share)
         && share >= max
     {
@@ -415,6 +459,8 @@ pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Err
         hangup_grace_ms: fields.hangup_grace_ms,
         private_image: fields.private_image,
         debug_opt_out: fields.debug_opt_out.unwrap_or(true),
+        endpoints: fields.endpoints,
+        uses: fields.uses,
     })
 }
 
@@ -474,9 +520,58 @@ mod tests
                 hangup_grace_ms: 0,
                 private_image: false,
                 debug_opt_out: true,
+                endpoints: "",
+                uses: "",
             }
         );
         assert_eq!(profile.requires().count(), 0);
+        assert_eq!(
+            (profile.endpoints().count(), profile.uses().count()),
+            (0, 0)
+        );
+    }
+
+    // Defect caught: endpoints or uses read from another line, an
+    // interactive profile taken as a server of endpoints, or a refusal of
+    // either list placed at another line.
+    #[test]
+    fn endpoints_are_a_servers_and_uses_any_profiles()
+    {
+        let text = "leader = program /a\npreset = server\nstart = boot\n\
+                    endpoints = echo:0+1 log\nuses = db:sql:2\n";
+        let profile = decode_str("srv", text).unwrap();
+        let declared: Vec<_> = profile
+            .endpoints()
+            .map(|d| (d.endpoint, d.rights))
+            .collect();
+        assert_eq!(declared, [("echo", 3), ("log", 0)]);
+        let used: Vec<_> = profile.uses().map(|u| (u.name, u.rights)).collect();
+        assert_eq!(used, [("db:sql", 4)]);
+        let client = decode_str("c", "leader = program /a\nuses = srv:echo\n").unwrap();
+        assert_eq!(
+            client.uses().map(|u| u.profile).collect::<Vec<_>>(),
+            ["srv"]
+        );
+        assert_eq!(
+            refusal("leader = program /a\nendpoints = echo\n"),
+            (2, ErrorKind::EndpointsNotServer)
+        );
+        assert_eq!(
+            refusal("endpoints = echo\nleader = program /a\npreset = interactive\n"),
+            (3, ErrorKind::EndpointsNotServer)
+        );
+        assert_eq!(
+            refusal("leader = program /a\nuses = p:echo\n"),
+            (2, ErrorKind::SelfUses)
+        );
+        assert_eq!(
+            refusal("leader = program /a\nuses = b:x a:x\n"),
+            (2, ErrorKind::Order)
+        );
+        assert_eq!(
+            refusal("leader = program /a\nuses = a:x\nuses = b:x\n"),
+            (3, ErrorKind::Repeated)
+        );
     }
 
     // Defect caught: a field read from another key's line, a unit or a list
@@ -976,6 +1071,18 @@ mod proofs
         step_from_any_state("debug_opt_out", "x");
     }
 
+    /// [`step_from_any_state`] on the endpoints served and used.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn profile_step_holds_on_endpoints_and_uses()
+    {
+        step_from_any_state("endpoints", "a");
+        step_from_any_state("endpoints", "A");
+        step_from_any_state("uses", "a:b");
+        step_from_any_state("uses", "p:b");
+        step_from_any_state("uses", "a");
+    }
+
     /// The end check on any state: any lines set, a leader or none, either
     /// preset and start, any memory, restart and grace values. The bound
     /// covers the comparison of the profile's name and leader, of 2 bytes at
@@ -1004,6 +1111,8 @@ mod proofs
                 Start::Open
             },
             requires: "",
+            endpoints: if kani::any() { "a" } else { "" },
+            uses: "",
             memory_max: kani::any(),
             services_share: kani::any(),
             restart_limit: kani::any(),

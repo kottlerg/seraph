@@ -40,9 +40,11 @@ refused file is logged and changes nothing.
 | decimal | one or more digits, no leading zero but in `0` itself | `7` |
 | size | a decimal of at least 1, then `M` (2^20 bytes) or `G` (2^30 bytes), at most 2^64 - 1 bytes | `512M` |
 | time | a decimal then `ms`, or a decimal of seconds then `s`, at most `value::TIME_MAX_MS` (one hour) | `500ms`, `2s` |
+| rights | one or more decimals, each below `ipc::badge::RIGHTS_BITS` (12) and above the one before, joined by `+`: the bits of a badge's rights field ([docs/capability-model.md](../../../docs/capability-model.md#badges) § Badges) | `0+1` |
 
 A profile's name and an interface's id are names. The name form holds no `:`, so a later form
-of a list entry that carries a prefix stays apart from a name.
+of a list entry that carries a prefix stays apart from a name, as an entry of `endpoints` and
+`uses` does.
 
 ### Image profiles
 
@@ -61,6 +63,8 @@ of a list entry that carries a prefix stays apart from a name.
 | `hangup_grace` | time | `0ms` | how long a hung-up or terminated session has before it is ended |
 | `private_image` | `yes` or `no` | `no` | whether the session's processes run from a private image of their programs |
 | `debug_opt_out` | `yes` or `no` | `yes` | whether the session's processes may declare themselves undebuggable or core-less (`DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`) |
+| `endpoints` | one to `endpoints::ENDPOINTS_MAX` entries `<endpoint>` or `<endpoint>:<rights>`, strictly ascending by `<endpoint>`, a name | none | the endpoints the server's sessions serve, each with the rights a client's badge on it may carry |
+| `uses` | one to `endpoints::USES_MAX` entries `<profile>:<endpoint>` or `<profile>:<endpoint>:<rights>`, strictly ascending by `<profile>:<endpoint>`, each part a name | none | the endpoints the session is a client of, each with the rights its badge carries |
 
 A profile restarts when it states both `restart_limit` and `restart_backoff`, and not when it
 states neither. Beside the refusals of the format, a profile is refused:
@@ -69,12 +73,19 @@ states neither. Beside the refusals of the format, a profile is refused:
 - when it sets `owner`, at that line: an image profile's owner is derived from the profile, never
   stated by it;
 - when its `requires` is out of order, or names the profile itself, at that line;
+- when an entry of its `endpoints` makes `<profile>:<endpoint>` longer than
+  `endpoints::ENDPOINT_NAME_MAX` bytes (`ipc::bootstrap::NAME_MAX`), the longest name a leader's
+  named rounds carry, or an entry of its `uses` is longer, at that line;
+- when its `uses` names the profile itself, at that line: a session is never a client of its own
+  profile's endpoints;
 - when it sets no `leader`, at line 0;
 - for a restart limit without a backoff, or a backoff without a limit, at the line of the one set;
 - for a `server` that does not start at boot, at the later of its `preset` and `start` lines,
   since no interface opens a server;
 - for a restart on an `interactive` profile, at the earlier restart line: sessiond restarts only a
   server;
+- for `endpoints` on an `interactive` profile, at the later of its `preset` and `endpoints`
+  lines: only a server serves declared endpoints;
 - for a `services_share` at or above a finite `memory_max`, at the later of the two lines, which
   would leave the session's jobs no memory.
 
@@ -88,10 +99,13 @@ others once every file is decoded and judged against image policy. A profile is 
 - when a profile its `requires` names is not one of the set that starts at boot: none of that
   name was taken, it was refused, or it starts on an open, which nothing starts before the
   profile that requires it;
+- when an entry of its `uses` is not served to it (`set::serves`): no profile taken of the name
+  `<profile>` declares `<endpoint>` with every right the entry asks, or that profile's owner is
+  not the client's and no `clients.<profile>` line of image policy lists the client;
 - when it starts at boot and its requirements lead back to it, or to a cycle of others, so no
   order starts it after every profile it requires.
 
-A refusal can refuse the profiles that require the refused one in turn, so the rules are applied
+A refusal can refuse the profiles that require the refused one, or use its endpoints, in turn, so the rules are applied
 until none refuses more. The boot profiles taken start in the order `set::check` writes: each
 once every profile it requires has, the first such by file order each time. A start, at boot or a
 restart, that finds a profile it requires with no started session, as that profile's own restart
@@ -106,13 +120,19 @@ restart of its own on the wait.
 |---|---|---|---|
 | `interface.<id>` | names | no line: the interface opens no profile | the profiles the interface `<id>` may open |
 | `rank.<profile>` | decimal, at most 2^32 - 1 | `0` | the profile's rank `r` ([docs/session-supervision.md](../../../docs/session-supervision.md#stop-sources) § Stop Sources) |
+| `clients.<profile>` | names, not naming `<profile>` | no line: only sessions of `<profile>`'s owner | the profiles of another owner whose sessions may be clients of the endpoints `<profile>` declares |
 | `shutdown_grace_max` | time | `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` | the clamp on every profile's shutdown grace |
 
-The `<id>` of `interface.<id>` and the `<profile>` of `rank.<profile>` are names, refused at
-the line when they are not. The lines of each prefix are strictly ascending by that name, so a
-policy states each binding and each rank once, in one order: an `interface.<id>` or
-`rank.<profile>` line whose name is not above the one before it of its prefix is refused at the
-line, and a second `shutdown_grace_max` is too.
+The `<id>` of `interface.<id>` and the `<profile>` of `rank.<profile>` and
+`clients.<profile>` are names, refused at the line when they are not. The lines of each prefix are
+strictly ascending by that name, so a policy states each binding, rank and admission once, in one
+order: a line of a prefix whose name is not above the one before it of its prefix is refused at
+the line, and a second `shutdown_grace_max` is too. A `clients.<profile>` line that lists
+`<profile>` is refused at the line.
+
+An image profile's owner is derived from the profile, so two image profiles never share one, and
+an image profile's endpoints serve a client of another image profile only when a
+`clients.<profile>` line admits it.
 
 The shutdown step waits for a profile's sessions for `policy::shutdown_grace_ms` from its start:
 the profile's `hangup_grace`, clamped to `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS`,

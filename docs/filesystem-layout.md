@@ -65,12 +65,14 @@ stages them ([Build System](build-system.md) § Build Output: the Sysroot). vfsd
 `/data/owners` is an empty directory, never the root filesystem's, when the partition is absent
 ([Storage](storage.md) § GPT Role-GUID Discovery). Logs are written under `/data/machine/log`,
 cores under `/data/machine/crash`, and a service whose recipe sets `state = yes` keeps its state
-in `/data/machine/state/<service>/`. A session's leader's root is its session view (§ Session
-view), which its view service composes: `/apps`, `/commands`, `/files` and `/settings`, a
-read-only `/programs` while the leader is a program, and a read-only `/system` for a profile
-that sets `view_system` ([Session Supervision](session-supervision.md) § Today). sessiond derives
-each image profile's owner and reads the owner registry at start, which no owner is recorded in
-yet, and no app exists outside the test sets of a services-layer or test image
+in `/data/machine/state/<service>/`. A session's leader's root is its session view (§ Session view),
+which its view service composes: `/apps`, `/commands`, `/files` and `/settings`, a read-only
+`/programs` while the leader is a program, and a read-only `/system` for a profile that sets
+`view_system` ([Session Supervision](session-supervision.md) § Today). sessiond derives each image
+profile's owner and reads the owner registry at start, which no owner is recorded in yet. vfsd makes
+each such owner's directory, with `files/` and `settings/`, on the owner's first session, and
+sessiond holds its root and gives a copy to the session's view service, never to the leader
+(§ Owners); no app exists outside the test sets of a services-layer or test image
 ([Testing](testing.md) § Sysroot layout).
 
 | Today | Moves to | Issue |

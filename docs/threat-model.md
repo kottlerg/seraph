@@ -1031,8 +1031,9 @@ servers of a session's endpoints execute as built.
 ## Owners and Provisioning
 
 Implementation status: design intent; not yet implemented, and provisional until v0.13.0
-([#686](https://github.com/kottlerg/seraph/issues/686)). No owner exists today: every session is an
-operator session with the system root. Each mitigation below is planned, under the Issue that builds
+([#686](https://github.com/kottlerg/seraph/issues/686)). No owner holds storage today:
+sessiond derives each image profile's owner, but every session is an operator session with the
+system root. Each mitigation below is planned, under the Issue that builds
 it. [filesystem-layout.md](filesystem-layout.md) § Owners and
 [session-supervision.md](session-supervision.md) are authoritative for the mechanisms it names.
 
@@ -1057,8 +1058,8 @@ configuration role ([signing.md](signing.md)).
 - A session's owner comes from its profile, never from a request: derived for an image profile,
   recorded for a machine profile, and never a profile field; vfsd mints on the session's endpoint
   only that owner's directory and the spaces granted to it (`services/sessiond`, `services/vfsd`;
-  [#2136](https://github.com/kottlerg/seraph/issues/2136),
-  [#2138](https://github.com/kottlerg/seraph/issues/2138)).
+  [#2138](https://github.com/kottlerg/seraph/issues/2138),
+  [#2156](https://github.com/kottlerg/seraph/issues/2156)).
 - A server session's endpoints serve only sessions of its own owner unless the image or a statement
   admits another, and each client's badge identity is drawn per (client, endpoint) pair, so two
   servers cannot correlate a client (`services/sessiond`;
@@ -1070,7 +1071,7 @@ configuration role ([signing.md](signing.md)).
 - The owner registry's records are fixed-size and checksummed, a record that fails to decode refuses
   its own owner's sessions alone, and no record holds an image profile's owner ([sessiond Owner
   Registry](../services/sessiond/docs/owner-registry.md); `services/sessiond`;
-  [#2136](https://github.com/kottlerg/seraph/issues/2136)).
+  [#2156](https://github.com/kottlerg/seraph/issues/2156)).
 - sessiond never decodes a provisioning statement: a configuration reader in a budget node with a
   fixed max, under a deadline, returns fixed-form records, so a hostile or malformed statement costs
   at most its own sessions; an index below the highest `sequence` applied is refused
@@ -1086,8 +1087,9 @@ configuration role ([signing.md](signing.md)).
   the seeds in `services/sessiond/owners/fuzz/sessiond-owners/seeds/`, and the `proofs` modules of
   `services/sessiond/owners/src/lib.rs` and `services/sessiond/owners/src/registry.rs` prove the
   record decoder over every record, the CRC-32C by its step, the walk of the file and the lookup.
-  CI's gating `fuzz` job runs the target, and its `kani` jobs the proofs. sessiond does not read the
-  registry yet ([#2136](https://github.com/kottlerg/seraph/issues/2136)).
+  CI's gating `fuzz` job runs the target, and its `kani` jobs the proofs. sessiond reads the
+  registry at start for its damage, and finds and makes owners in it once it loads machine profiles
+  and spaces ([#2156](https://github.com/kottlerg/seraph/issues/2156)).
 - The profile, image-policy and image-grants decoders (`services/sessiond/config`) have the
   `sessiond-config` fuzz target and their crate's proof harnesses. The configuration reader's
   records land with their properties, seeds, fuzz targets and proof harnesses in

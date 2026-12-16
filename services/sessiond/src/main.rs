@@ -91,6 +91,7 @@
 //!   before memory runs short.
 
 mod calls;
+mod owners;
 mod profiles;
 mod rounds;
 mod service;
@@ -275,6 +276,7 @@ fn main() -> !
         Some(rounds::Named::none())
     };
     let loaded = profiles::load();
+    owners::report(&loaded);
     let Some(vfsd) = vfsd::Vfsd::start(vfsd_sessions)
     else
     {

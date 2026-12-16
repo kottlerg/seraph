@@ -40,14 +40,14 @@ logged naming its path and changes nothing; so is a profile image policy refuses
 profiles refuses (a `requires` naming no boot profile, or a cycle), and a profile whose leader is an
 app's hidden entry, which no image set yet holds for sessiond to start it from (#2141). Image policy
 that cannot be read is logged and taken as empty: no interface opens a profile, every rank is 0, and
-the shutdown grace is clamped to `SHUTDOWN_GRACE_CEILING_MS` alone. A thread of sessiond's own then
-starts each profile with `start = boot` in start order, each after the profiles it `requires`, with
-no interface, no relay and no standard streams; a session of such a profile with a `restart_limit`
-is started again `restart_backoff` after each end, a stop included, until the limit is spent, and
-once memory is no longer critical. A start, at boot or a restart, that finds a profile it `requires`
-with no started session waits, spending no restart, until that profile's session has started. An
-interface opens a profile by name: `OPEN_SESSION` is refused `PROFILE_REFUSED` when image policy
-binds no open profile of that name to the interface's id
+the shutdown grace is clamped to `SHUTDOWN_GRACE_CEILING_MS` less `SHUTDOWN_DESTROY_MARGIN_MS`
+alone. A thread of sessiond's own then starts each profile with `start = boot` in start order, each
+after the profiles it `requires`, with no interface, no relay and no standard streams; a session of
+such a profile with a `restart_limit` is started again `restart_backoff` after each end, a stop
+included, until the limit is spent, and once memory is no longer critical. A start, at boot or a
+restart, that finds a profile it `requires` with no started session waits, spending no restart,
+until that profile's session has started. An interface opens a profile by name: `OPEN_SESSION` is
+refused `PROFILE_REFUSED` when image policy binds no open profile of that name to the interface's id
 (`console` for the `sessiond.console` seed, `remote` for `sessiond.operator`), and `NOT_READY` while
 a profile it `requires` has no started session.
 
@@ -119,8 +119,9 @@ or when pwrmgr ends every session before a power-off or reset (`END_SESSIONS`, t
 restarts no session, until pwrmgr finds the power-off or reset did not take effect
 (`RESUME_SESSIONS`). The shutdown step posts `TERMINATE_CODE` to each started leader through
 procmgr's `INTERRUPT`, which destroys a leader that takes no upcall, waits for the sessions to end
-up to the longest shutdown grace of their profiles (`hangup_grace`, clamped to image policy's
-`shutdown_grace_max` and to the ceiling), and then ends every session left. sessiond observes the
+up to the longest shutdown grace of their profiles from the step's start (`hangup_grace`, clamped
+to image policy's `shutdown_grace_max` and to the ceiling less `SHUTDOWN_DESTROY_MARGIN_MS`, the
+time kept for the destroys and the answer), and then ends every session left. sessiond observes the
 leader's end through procmgr's `OBSERVE`, which posts it to a death queue with the session's key as
 the correlator; a stop or a continue of the leader ends nothing. It observes the interface's end
 through the end queue the interface registered on itself with procmgr and handed sessiond the
@@ -160,10 +161,14 @@ delays a stop by at most one section under that lock. The list and stop paths al
 and the stack they use is touched at start, so sessiond answers oomd while memory is critical.
 `src/main.rs` states these rules in full.
 
-The `owners/` crate holds owners' identifiers and sessiond's owner registry, its file format and the
-rules that find, make and refuse an owner ([docs/owner-registry.md](docs/owner-registry.md)).
-sessiond does not use it yet (design intent; not yet implemented,
-[#2136](https://github.com/kottlerg/seraph/issues/2136)).
+Each profile sessiond takes is given its owner, derived from the pin of the root that verified the
+profile's file and the profile's name
+([docs/filesystem-layout.md](../../docs/filesystem-layout.md) § Owners), and sessiond logs it. At
+start it reads the owner registry, which the `owners/` crate decodes, and logs each damaged record;
+an absent registry is one with no owner. It finds and makes no recorded owner until it loads machine
+profiles and spaces (design intent; not yet implemented,
+[#2156](https://github.com/kottlerg/seraph/issues/2156)). The registry's format and rules are
+[docs/owner-registry.md](docs/owner-registry.md)'s.
 
 ---
 
@@ -199,6 +204,7 @@ sessiond/
 │       └── registry.rs    # The registry's walk and its rules
 ├── src/
 │   ├── main.rs            # Startup, the threads and their locks, the dispatch of each endpoint
+│   ├── owners.rs          # The report of the profiles' owners and the owner registry at start
 │   ├── calls.rs           # The calls to procmgr and memmgr, on the calling thread's IPC buffer
 │   ├── profiles.rs        # The read of the profiles, image policy and grants at start
 │   ├── rounds.rs          # The leaders' named rounds and their deadline
@@ -253,7 +259,8 @@ harnesses of each module's `proofs`
 tests decode every profile and image policy the repository ships as sessiond does.
 svctest's `sessiond_profiles` phase reads from sessiond's log that it refused the services layer's
 two profiles validation refuses and started `required` at boot before `dependent`, which requires
-it.
+it, and that it found the owner of `operator`, which svctest derives itself, with no owner registry
+present.
 svctest's `sessiond_operator` phase drives sessiond as an interface, through its
 `sessiond.operator` seed, and as a stop-authority holder: the opens image policy refuses, a boot
 server's session stopped, restarted after its backoff and, its one restart spent, stopped for good,

@@ -11,9 +11,13 @@
 //!
 //! A file procmgr refuses, or that its decoder refuses, is logged naming its
 //! path and changes nothing; so is a profile that image policy, the set of
-//! profiles or sessiond itself refuses. Image policy that cannot be read is
-//! logged and taken as empty: no interface opens a profile, every rank is 0,
-//! and the shutdown grace is clamped to `SHUTDOWN_GRACE_CEILING_MS` alone.
+//! profiles or sessiond itself refuses. Each profile taken is given its owner,
+//! derived from the pin of the root that verified its file and its name
+//! (docs/filesystem-layout.md § Owners), so it reads no stored state. Image
+//! policy that cannot be read is logged and taken as empty: no interface
+//! opens a profile, every rank is 0, and the shutdown grace is clamped to
+//! `SHUTDOWN_GRACE_CEILING_MS` less `policy::SHUTDOWN_DESTROY_MARGIN_MS`
+//! alone.
 
 use std::fs;
 use std::io;
@@ -26,6 +30,7 @@ use sessiond_config::profile::{self, Leader, Profile, Restart, Start};
 use sessiond_config::{grants, policy, set};
 
 use sessiond_config::{GRANTS_DIR, GRANTS_SUFFIX, POLICY_PATH, PROFILE_SUFFIX, PROFILES_DIR};
+use sessiond_owners::{Label, OwnerId};
 use sessiond_table::OwnerStorage;
 
 /// What sessiond keeps of a profile it took.
@@ -33,6 +38,9 @@ pub struct Record
 {
     /// The profile's name.
     pub name: String,
+    /// The owner of its sessions' persistent storage, derived from the
+    /// profile (`OwnerId::of_image_profile`).
+    pub owner: OwnerId,
     /// The install path of its leader's program.
     pub leader: String,
     /// When its sessions start.
@@ -123,10 +131,15 @@ pub fn load() -> Loaded
         }
     };
     let files = read_profiles();
-    let mut taken: Vec<Profile<'_>> = Vec::new();
+    let mut taken: Vec<(Profile<'_>, OwnerId)> = Vec::new();
     for (name, data) in &files
     {
         let Some(profile) = judge(name, data, &policy)
+        else
+        {
+            continue;
+        };
+        let Some(owner) = owner(name, data)
         else
         {
             continue;
@@ -136,7 +149,7 @@ pub fn load() -> Loaded
             std::os::seraph::log!(warn: "{PROFILES_DIR}/{name}{PROFILE_SUFFIX}: no memory to keep it");
             continue;
         }
-        taken.push(profile);
+        taken.push((profile, owner));
     }
     let loaded = judge_set(&taken, &policy);
     read_grants(&loaded);
@@ -191,18 +204,33 @@ fn judge<'a>(
     Some(profile)
 }
 
-/// Judge the set `taken` (`set::check`), log each profile it refuses, and
-/// keep a record of each other.
-fn judge_set(taken: &[Profile<'_>], policy: &policy::Policy<'_>) -> Loaded
+/// The owner of the image profile `name`, whose file procmgr verified as
+/// `data`: derived from the pin of the root that verified it and the name;
+/// `None`, logged, for a name that is not a label, which the decoder's name
+/// form excludes.
+fn owner(name: &str, data: &VerifiedData) -> Option<OwnerId>
 {
-    let members: Vec<set::Member<'_>> = taken.iter().map(set::Member::from).collect();
+    let Some(label) = Label::new(name.as_bytes())
+    else
+    {
+        std::os::seraph::log!(warn: "{PROFILES_DIR}/{name}{PROFILE_SUFFIX} refused: its name is not a label");
+        return None;
+    };
+    Some(OwnerId::of_image_profile(data.root_pin(), &label))
+}
+
+/// Judge the set `taken`, each profile with its owner (`set::check`), log
+/// each profile it refuses, and keep a record of each other.
+fn judge_set(taken: &[(Profile<'_>, OwnerId)], policy: &policy::Policy<'_>) -> Loaded
+{
+    let members: Vec<set::Member<'_>> = taken.iter().map(|(p, _)| set::Member::from(p)).collect();
     let mut faults = vec![None; members.len()];
     let mut order = vec![0usize; members.len()];
     let placed = set::check(&members, &mut faults, &mut order).unwrap_or(0);
     // The index each taken profile's record has, `None` for one refused.
     let mut index = vec![None; taken.len()];
     let mut records = Vec::new();
-    for ((profile, fault), slot) in taken.iter().zip(&faults).zip(index.iter_mut())
+    for (((profile, owner), fault), slot) in taken.iter().zip(&faults).zip(index.iter_mut())
     {
         match fault
         {
@@ -223,12 +251,12 @@ fn judge_set(taken: &[Profile<'_>], policy: &policy::Policy<'_>) -> Loaded
             None =>
             {
                 *slot = Some(records.len());
-                records.push(record(profile, policy));
+                records.push(record(profile, *owner, policy));
             }
         }
     }
     // Every required profile was taken (`set::check`).
-    for (profile, slot) in taken.iter().zip(&index)
+    for ((profile, _), slot) in taken.iter().zip(&index)
     {
         let Some(at) = *slot
         else
@@ -237,7 +265,7 @@ fn judge_set(taken: &[Profile<'_>], policy: &policy::Policy<'_>) -> Loaded
         };
         let requires = profile
             .requires()
-            .filter_map(|name| taken.iter().position(|p| p.name == name))
+            .filter_map(|name| taken.iter().position(|(p, _)| p.name == name))
             .filter_map(|i| index.get(i).copied().flatten())
             .collect();
         if let Some(record) = records.get_mut(at)
@@ -254,8 +282,9 @@ fn judge_set(taken: &[Profile<'_>], policy: &policy::Policy<'_>) -> Loaded
     Loaded { records, order }
 }
 
-/// The record of the taken profile `profile`; its `requires` filled after.
-fn record(profile: &Profile<'_>, policy: &policy::Policy<'_>) -> Record
+/// The record of the taken profile `profile`, of the owner `owner`; its
+/// `requires` filled after.
+fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>) -> Record
 {
     let leader = match profile.leader
     {
@@ -265,6 +294,7 @@ fn record(profile: &Profile<'_>, policy: &policy::Policy<'_>) -> Record
     };
     Record {
         name: String::from(profile.name),
+        owner,
         leader: String::from(leader),
         start: profile.start,
         requires: Vec::new(),

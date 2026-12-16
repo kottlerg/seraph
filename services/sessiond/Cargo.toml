@@ -25,6 +25,8 @@ process-abi = { path = "../../abi/process-abi" }
 # The decoders of the image profiles, image policy and image grants, the rules
 # over the set of profiles, and what a profile asks of a session's start.
 sessiond-config = { path = "config" }
+# The derivation of an image profile's owner and the owner registry's reader.
+sessiond-owners = { path = "owners" }
 sessiond-table = { path = "table" }
 syscall = { path = "../../shared/syscall" }
 syscall-abi = { path = "../../abi/syscall" }

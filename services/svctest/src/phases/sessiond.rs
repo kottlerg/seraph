@@ -128,7 +128,9 @@ fn holds(bytes: &[u8], text: &str) -> bool
 ///   starts at boot and which image policy binds to an interface, and
 ///   `restart-unbounded`, a restart limit with no backoff;
 /// - `required` started at boot before `dependent`, which requires it,
-///   though its name sorts after and so its file is read after.
+///   though its name sorts after and so its file is read after;
+/// - the owner of `operator` derived with no owner registry present
+///   ([`owner_found_with_no_registry`]).
 fn profiles_phase(caps: &Caps)
 {
     let phase = "sessiond_profiles";
@@ -166,6 +168,42 @@ fn profiles_phase(caps: &Caps)
     assert!(
         dependent.is_some_and(|dependent| dependent < required),
         "{phase}: profile dependent started before the profile it requires"
+    );
+    owner_found_with_no_registry(&history, phase);
+}
+
+/// The owner of the image profile `operator`, as sessiond logged it from its
+/// start in `history`: derived by svctest from the pin of the root that
+/// verified the profile's file and the profile's name, while no owner
+/// registry is present and sessiond logged it absent.
+fn owner_found_with_no_registry(history: &[(u8, Vec<u8>)], phase: &str)
+{
+    use sessiond_owners::{Label, OwnerId, PATH};
+    use std::os::seraph::{VerifiedRole, namespace_lookup_file, read_verified, root_dir_cap};
+    assert!(
+        std::fs::metadata(PATH).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        "{phase}: an owner registry is present at {PATH}"
+    );
+    assert!(
+        history
+            .iter()
+            .any(|(_, bytes)| holds(bytes, "owner registry absent")),
+        "{phase}: sessiond's log holds no \"owner registry absent\""
+    );
+    let path = "/system/config/profiles/operator.profile";
+    let (cap, size) = namespace_lookup_file(root_dir_cap(), path)
+        .unwrap_or_else(|e| panic!("{phase}: look up {path}: {e:?}"));
+    let verified = read_verified(cap, size, path, VerifiedRole::Configuration)
+        .unwrap_or_else(|e| panic!("{phase}: verified read of {path}: {e:?}"));
+    let label = Label::new(OPERATOR_PROFILE).unwrap();
+    let hex = OwnerId::of_image_profile(verified.root_pin(), &label).hex();
+    let line = format!(
+        "profile operator owned by {}",
+        std::str::from_utf8(&hex).unwrap()
+    );
+    assert!(
+        history.iter().any(|(_, bytes)| holds(bytes, &line)),
+        "{phase}: sessiond's log holds no {line:?}"
     );
 }
 
@@ -1202,6 +1240,8 @@ fn many_sessions(operator: u64, phase: &str)
 /// and the leader's exit ends it.
 fn session_life(operator: u64, send: u64, phase: &str)
 {
+    // How long sessiond may take to end the session once its leader exits.
+    const END_WAIT: Duration = Duration::from_secs(5);
     let mut session = Session::open(operator, phase);
     session.send(&format!("echo {ECHO_MARKER}"), phase);
     session.expect(ECHO_MARKER, phase);
@@ -1239,6 +1279,20 @@ fn session_life(operator: u64, send: u64, phase: &str)
     let key = session.key;
     let status = session.wait(phase);
     assert!(status.success(), "{phase}: the leader's exit gave {status}");
+    // The relay carries the leader's exit before sessiond takes it off its
+    // death queue, and until then the session is started, so a stop of its
+    // key would end it: wait for sessiond to stop listing it.
+    let exited = std::time::Instant::now();
+    while super::svcmgr::list_candidates(send, phase)
+        .iter()
+        .any(|c| c.key == key)
+    {
+        assert!(
+            exited.elapsed() < END_WAIT,
+            "{phase}: sessiond still lists the session {key:#x} {END_WAIT:?} after its leader's exit"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let label = super::svcmgr::stop_candidate(send, key);
     assert_eq!(
         label,

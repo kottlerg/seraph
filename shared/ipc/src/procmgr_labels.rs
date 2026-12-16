@@ -283,12 +283,14 @@ pub const CREATE_PRIVATE_IMAGE: u64 = 1 << 36;
 pub const CREATE_RESTORE: u64 = 1 << 37;
 /// Label flag (bit 40) for [`CREATE_PROCESS`] / [`CREATE_FROM_FILE`]: the
 /// child is a fatal service (docs/supervision.md § Fatal Services), which
-/// procmgr records on its entry, so the bound on the requests that wait on
-/// servers their senders chose keeps it a place that no other sender takes
-/// (`process_table::client_waits`). Honoured only from the un-badged
-/// creator; procmgr refuses it from any other (`INVALID_ARGUMENT`). It
-/// grants the child that standing alone: the child's own children do not
-/// take it. init sets it on the fatal services it creates. Bits 38 and 39
+/// procmgr records on its entry. The bound on the requests that wait on
+/// servers their senders chose then keeps it a place that no other sender
+/// takes, and puts no deadline in all on its file creates and verified reads
+/// (`process_table::client_waits`); each child it creates roots a process
+/// tree of its own; and it may set [`CREATE_SESSION_CREATOR`]. Honoured only
+/// from the un-badged creator; procmgr refuses it from any other
+/// (`INVALID_ARGUMENT`). The standing is the child's alone: the child's own
+/// children do not take it. init sets it on the fatal services it creates. Bits 38 and 39
 /// stay reserved here, since [`CREATE_FROM_APP`] gives them its own flags,
 /// and [`CREATE_FROM_APP`] refuses this bit ([`CREATE_APP_RESERVED_MASK`]),
 /// so no bit means two things across the create labels. Specified in

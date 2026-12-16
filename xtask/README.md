@@ -766,6 +766,11 @@ the FAT specification's type rule chooses it: at 4 KiB clusters the ESP (64 MiB)
 (192 MiB) and data (256 MiB) volumes are FAT16, and a volume too large for FAT16's 65524
 clusters is FAT32. Each volume's data region starts on a cluster boundary, every timestamp is
 1980-01-01, and the volume serial number is the first four bytes of the partition's unique GUID.
+Each file's clusters are contiguous and allocated in the order of the tree, but for the files a
+volume places first, which take the data region's first clusters: the root partition places
+`system/tests/data/bench.bin` first, so its chain lies in the first FAT sector at both block sizes
+and fsbench's read counts do not move with the files the image holds before it
+([services/fixtures/fsbench/README.md § Fixture](../services/fixtures/fsbench/README.md#fixture)).
 A name that is an upper-case 8.3 name is stored as that alone, and any other with a long name;
 mkdisk refuses a host name FAT cannot store (one not UTF-8, one with a reserved character or a
 trailing space or period, two names of one directory that differ only in case, or an upper-case

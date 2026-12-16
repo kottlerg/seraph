@@ -252,7 +252,12 @@ fn absent_owner(records: &[Record]) -> OwnerId
 /// and its rules answer as they are stated on what it read.
 fn registry_holds(input: &[u8])
 {
-    let registry = Registry::read(input);
+    // A reservation refused leaves no reading to check.
+    let Ok(registry) = Registry::read(input)
+    else
+    {
+        return;
+    };
     let mut records = Vec::new();
     let mut damage = Vec::new();
     for (index, chunk) in input.chunks(RECORD_SIZE).take(RECORDS_MAX).enumerate()

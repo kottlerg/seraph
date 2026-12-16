@@ -960,12 +960,14 @@ impl Sessiond
     /// session not started; post `TERMINATE_CODE` to each started leader
     /// through `INTERRUPT`, which destroys a leader that takes no upcall;
     /// wait for the sessions to end, up to the longest shutdown grace of
-    /// their profiles; then end every session left. A session whose open is
+    /// their profiles from the step's start, so the ends left and the reply
+    /// fall within pwrmgr's deadline; then end every session left. A session whose open is
     /// still making its leader is retired with the rest, and its opener
     /// destroys the leader once it is made.
     #[inline(never)]
     pub(crate) fn end_sessions(&self) -> IpcMessage
     {
+        let start = crate::rounds::now_ms(self.epoch);
         self.tables().close();
         let mut ended: u64 = 0;
         loop
@@ -981,7 +983,7 @@ impl Sessiond
         }
         let (terminated, grace_ms) = self.terminate_started();
         ended = ended.saturating_add(terminated);
-        let deadline = crate::rounds::now_ms(self.epoch).saturating_add(grace_ms);
+        let deadline = start.saturating_add(grace_ms);
         loop
         {
             let now = crate::rounds::now_ms(self.epoch);

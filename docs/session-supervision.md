@@ -47,11 +47,10 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 
 | Part | Issue |
 |---|---|
-| Owners of image profiles and the owner registry (§ Profiles) | #2136 |
 | Server-session endpoints (§ Per-session endpoints) | #2137 |
 | The view service and the test profile (§ A session's services, § Profiles) | #2141 |
 | The recovery console and `persist = none` (§ Profiles) | #2142 |
-| The configuration reader and machine profiles, the reader as a stop candidate (§ The configuration reader, § Stop Sources) | #2156 |
+| The configuration reader and machine profiles, their owners in the owner registry, the reader as a stop candidate (§ The configuration reader, § Profiles, § Stop Sources) | #2156 |
 | Server sessions: an app or a hidden entry as a server's leader, its declared endpoints kept across its restarts, the slots reserved for those restarts, and those restarts held uncharged while owners' storage is lost (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
 | The session's log endpoint and the per-tree log source (§ Per-session endpoints) | #2159 |
 | Every leader an app (§ Sessions) | #2151 |
@@ -63,8 +62,8 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 
 ## Today
 
-The system runs with image profiles and image policy but no owner, and the terminal is the only
-interface through which a person starts a program:
+The system runs with image profiles and image policy, each image profile's owner derived but no
+owner storage, and the terminal is the only interface through which a person starts a program:
 
 - sessiond reads the image profiles and image policy at start and starts each session as its
   profile names it ([services/sessiond/README.md](../services/sessiond/README.md)). The default
@@ -317,9 +316,11 @@ when its view service dies, or after a hangup or a terminate and the profile's `
 leader is contained, so procmgr destroys what is left of its subtree; sessiond destroys the
 session's services, revokes the endpoints it holds for the session (a server profile's declared
 endpoints, held for the profile, excepted: § sessiond, **Restart**), drops its record and releases
-the session's nodes. The interface learns of the end from the leader's death relay, which the
-leader's end reaches once (§ procmgr Mechanism), and opens a new session if it wants one. The
-terminal does.
+the session's nodes. The leader's death relay reports the leader's end to the interface once
+(§ procmgr Mechanism). sessiond ends the session once it takes the leader's death from its own
+death queue, which procmgr posts with no order against the relay, so the session can still count
+toward the interface's session quota after the relay is read. The interface opens a new session if
+it wants one; the terminal does.
 
 - **Hangup.** The loss of the interface a session was opened through is a hangup of that session:
   sessiond posts the hangup code to the leader through procmgr's `INTERRUPT` and ends the session
@@ -344,9 +345,10 @@ terminal does.
   ([services/pwrmgr/README.md](../services/pwrmgr/README.md)). From then on sessiond opens no
   session, until pwrmgr finds that the power-off or reset returned and the machine runs on and asks
   it to open sessions again (`RESUME_SESSIONS`). It posts the terminate code to every session and
-  waits for their ends, at most the profile's `hangup_grace` clamped to image policy's
-  `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS`, and then destroys each leader still
-  running.
+  waits for their ends from the step's start, at most the profile's `hangup_grace` clamped to image
+  policy's `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS` less
+  `SHUTDOWN_DESTROY_MARGIN_MS`, and then destroys each leader still running, so the destroys and
+  its answer fall within pwrmgr's bound.
 - **sessiond's death.** procmgr destroys every session with it, servers and clients alike. The
   teardown of sessiond's CSpace revokes nothing ([Capability Model](capability-model.md)
   § Revocation), so the restarted sessiond's first request over each session-minter capability

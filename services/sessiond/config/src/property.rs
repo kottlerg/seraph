@@ -28,7 +28,7 @@ use crate::endpoints::{self, ENDPOINT_NAME_MAX, ENDPOINTS_MAX, EntryFault, USES_
 use crate::grants::{self, Grants};
 use crate::policy::{self, Conflict, Line, Policy, Seen};
 use crate::profile::{
-    self, Fields, Leader, Persist, Preset, Profile, RESTART_LIMIT_MAX, Restart, Start,
+    self, Fields, Leader, OnExit, Persist, Preset, Profile, RESTART_LIMIT_MAX, Restart, Start,
 };
 use crate::value::{self, ListFault, TIME_MAX_MS};
 use crate::{Error, ErrorKind, FILE_MAX};
@@ -96,6 +96,7 @@ fn values_hold(value: &[u8])
         used_holds(text);
         endpoints_list_holds(text, "p");
         uses_list_holds(text, "p");
+        seeds_holds(text);
         checks_hold(text);
         right_step_holds(Some(0), text);
         endpoint_step_holds(Some("b"), 0, text, "p");
@@ -798,6 +799,61 @@ fn text_reading(bytes: &[u8]) -> Result<&str, Error>
 /// named so the model's refusal line follows the key order.
 const ENDPOINTS_KEY: usize = 13;
 
+/// The index of the `seeds` key, at whose line, or the `leader` line,
+/// [`profile_finish_reading`] refuses seeds on a profile an app leads.
+const SEEDS_KEY: usize = 16;
+
+/// The `seeds` list `value` by the formats document: one or more of the
+/// names of `sessiond_labels::TEST_SEEDS`, each after the one before it in
+/// byte order, as a mask with bit `i` for the name at index `i`; the
+/// form's refusal for an empty list or another name, the order's for a name
+/// not after the one before.
+fn seeds_reading(value: &str) -> Result<u8, ListFault>
+{
+    let mut mask = 0u8;
+    let mut last: &[u8] = &[];
+    let mut count = 0usize;
+    for word in words(value)
+    {
+        let mut bit = 1u8;
+        let mut found = 0u8;
+        for seed in ipc::sessiond_labels::TEST_SEEDS
+        {
+            if seed.as_bytes() == word
+            {
+                found = bit;
+            }
+            bit = bit.wrapping_shl(1);
+        }
+        if found == 0
+        {
+            return Err(ListFault::Form);
+        }
+        if count > 0 && word <= last
+        {
+            return Err(ListFault::Order);
+        }
+        mask |= found;
+        last = word;
+        count = count.saturating_add(1);
+    }
+    if count == 0
+    {
+        return Err(ListFault::Form);
+    }
+    Ok(mask)
+}
+
+/// [`profile::seeds`] reads `value` as [`seeds_reading`] does.
+pub(crate) fn seeds_holds(value: &str)
+{
+    assert_eq!(
+        profile::seeds(value),
+        seeds_reading(value),
+        "a seeds list misread"
+    );
+}
+
 /// The index in [`Fields::lines`] of the profile key `key`, in the
 /// README's order of the keys.
 fn profile_key(key: &str) -> Option<usize>
@@ -820,6 +876,8 @@ fn profile_key(key: &str) -> Option<usize>
         "endpoints" => ENDPOINTS_KEY,
         "uses" => 14,
         "persist" => 15,
+        "seeds" => SEEDS_KEY,
+        "on_exit" => 17,
         _ => return None,
     })
 }
@@ -861,6 +919,32 @@ pub(crate) fn profile_step_reading<'a>(
     if let Some(line) = fields.lines.get_mut(index)
     {
         *line = entry.line;
+    }
+    Ok(())
+}
+
+/// The field the value `value` of `persist`, `seeds` or `on_exit` sets
+/// in `fields`, or the refusal of a value outside the key's form.
+fn profile_session_value_reading(
+    fields: &mut Fields<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), ErrorKind>
+{
+    match (key, value)
+    {
+        ("persist", "owner") => fields.persist = Persist::Owner,
+        ("persist", "none") => fields.persist = Persist::None,
+        ("seeds", _) => match seeds_reading(value)
+        {
+            Ok(mask) => fields.seeds = mask,
+            Err(ListFault::Form) => return Err(ErrorKind::Value("seeds")),
+            Err(ListFault::Order) => return Err(ErrorKind::Order),
+        },
+        ("on_exit", "end") => fields.on_exit = OnExit::End,
+        ("on_exit", "shutdown") => fields.on_exit = OnExit::Shutdown,
+        ("on_exit", _) => return Err(ErrorKind::Value("on_exit")),
+        _ => return Err(ErrorKind::Value("persist")),
     }
     Ok(())
 }
@@ -961,9 +1045,7 @@ fn profile_value_reading<'a>(
             None => return Err(ErrorKind::Value("view_system")),
         },
         "endpoints" | "uses" => profile_endpoints_value_reading(fields, name, key, value)?,
-        "persist" if value == "owner" => fields.persist = Persist::Owner,
-        "persist" if value == "none" => fields.persist = Persist::None,
-        "persist" => return Err(ErrorKind::Value("persist")),
+        "persist" | "seeds" | "on_exit" => profile_session_value_reading(fields, key, value)?,
         _ => match yes_no(value)
         {
             Some(opt_out) => fields.debug_opt_out = Some(opt_out),
@@ -1041,6 +1123,8 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         endpoints,
         uses,
         persist,
+        seeds,
+        on_exit,
     } = *a;
     lines.iter().eq(b.lines.iter())
         && leader == b.leader
@@ -1059,6 +1143,8 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         && endpoints == b.endpoints
         && uses == b.uses
         && persist == b.persist
+        && seeds == b.seeds
+        && on_exit == b.on_exit
 }
 
 /// The profile `fields` state by the formats document's rules that span keys, in its
@@ -1068,8 +1154,9 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
 /// (else the earlier restart line); `endpoints` only on a server (else the
 /// later of the `preset` and `endpoints` lines); neither `endpoints` nor
 /// `uses` on a profile an app leads (else the latest of the `leader`,
-/// `endpoints` and `uses` lines); a services share below a finite max (else
-/// the later memory line).
+/// `endpoints` and `uses` lines); no `seeds` on a profile an app leads
+/// (else the later of the `leader` and `seeds` lines); a services share
+/// below a finite max (else the later memory line).
 pub(crate) fn profile_finish_reading<'a>(
     name: &'a str,
     fields: &Fields<'a>,
@@ -1113,6 +1200,10 @@ pub(crate) fn profile_finish_reading<'a>(
             ErrorKind::EndpointsAppLeader,
         );
     }
+    if matches!(leader, Leader::App { .. }) && fields.seeds != 0
+    {
+        return fail(line(0).max(line(SEEDS_KEY)), ErrorKind::SeedsAppLeader);
+    }
     if let (Some(max), Some(share)) = (fields.memory_max, fields.services_share)
         && max <= share
     {
@@ -1135,6 +1226,8 @@ pub(crate) fn profile_finish_reading<'a>(
         endpoints: fields.endpoints,
         uses: fields.uses,
         persist: fields.persist,
+        seeds: fields.seeds,
+        on_exit: fields.on_exit,
     })
 }
 

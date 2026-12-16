@@ -1,0 +1,32 @@
+# sessiond in the usertest image: the default recipe
+# (services/sessiond.svc) with the test seeds, staged over it by
+# `cargo xtask mkdisk --usertest` (docs/testing.md § Gating).
+#
+# The argument `test-seeds` (ipc::sessiond_labels::TEST_SEEDS_ARG) makes
+# sessiond take, after vfsd.sessions and logd.sessions, the four test seeds
+# of ipc::sessiond_labels::TEST_SEEDS, in that order: pwrmgr.shutdown,
+# pwrmgr.deny, logd.query and logd.control. sessiond takes seeds by
+# position, so the seed line lists exactly these, which an xtask host test
+# checks against the table. The test profile
+# (/system/config/sessiond/usertest/usertest.profile, staged into
+# /system/config/profiles/) names the last three in its `seeds` key, so
+# usertest, its session's leader, receives them by name for its testers,
+# and sets `on_exit = shutdown`, so sessiond powers the system off with
+# pwrmgr.shutdown when usertest exits (services/sessiond/docs/configuration.md).
+# Seeding a negative-test twin (pwrmgr.deny) makes this recipe a test
+# feature, which the image check refuses in a default image.
+#
+# Everything else is the default recipe's; see its comments.
+binary      = /system/services/sessiond
+priority    = 10
+sched_max   = 10
+argv        = sessiond test-seeds
+restart     = on_failure
+critical    = no
+namespace   = universal
+seed        = vfsd.sessions logd.sessions pwrmgr.shutdown pwrmgr.deny logd.query logd.control
+provides    = sessiond.operator:client+operator+remote:grant sessiond.console:client+operator+console:grant sessiond.shutdown:client+shutdown
+stop_source = program
+stop_endpoint = yes
+reserve     = yes
+session_creator = yes

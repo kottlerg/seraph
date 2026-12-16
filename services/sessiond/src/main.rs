@@ -130,8 +130,18 @@ const CONSOLE_RESERVE: usize = 2;
 /// The threads that serve the service endpoint, the death queues and the
 /// interfaces' end queues: one may sit in a slow procmgr create or in
 /// `END_SESSIONS`, and one drains deaths and ends, while one more serves
-/// (docs/limits.md). A fixed count, not one per CPU.
+/// (docs/limits.md). A power-off call for a profile whose `on_exit` is
+/// `shutdown` holds one, while a second serves the `END_SESSIONS` pwrmgr
+/// sends and the third drains the deaths it waits for. A fixed count, not
+/// one per CPU.
 const SERVICE_THREADS: usize = 3;
+
+/// The bootstrap slots sessiond asks svcmgr for: its service endpoint, its
+/// two session minters, the usertest image's test seeds
+/// (`sessiond_labels::TEST_SEEDS`, under `TEST_SEEDS_ARG` alone), its
+/// session creator and its stop endpoint. Without the argument the creator
+/// and the stop endpoint follow the minters, and the last slots are absent.
+const SLOTS_MAX: usize = 5 + ipc::sessiond_labels::TEST_SEEDS.len();
 
 /// Ring entries of each death queue: procmgr posts each leader's stops,
 /// continues and end; a post a full ring drops is found by the resync
@@ -224,6 +234,89 @@ struct Sessiond
     view_rounds: view::ViewRounds,
 }
 
+/// The capabilities of sessiond's bootstrap slots, as [`Slots::read`] places
+/// them.
+struct Slots
+{
+    service: u64,
+    vfsd_sessions: u64,
+    logd_sessions: u64,
+    /// The usertest image's test seeds, in the order of
+    /// `sessiond_labels::TEST_SEEDS`; each 0 when not seeded.
+    test_seeds: [u64; sl::TEST_SEEDS.len()],
+    session_creator: u64,
+    stop: u64,
+}
+
+/// The slot of the first test seed, after the service endpoint and the two
+/// session minters.
+const FIRST_TEST_SEED_SLOT: usize = 3;
+
+impl Slots
+{
+    /// Place `slots`: the service endpoint, vfsd's and logd's session
+    /// minters, `seeded` test seeds (all of them when the recipe's argument
+    /// is `sessiond_labels::TEST_SEEDS_ARG`, otherwise none), then the
+    /// session creator and the stop endpoint. A slot past the end reads as 0.
+    fn read(slots: &[u64], seeded: usize) -> Self
+    {
+        let slot = |index: usize| slots.get(index).copied().unwrap_or(0);
+        let creator = FIRST_TEST_SEED_SLOT.saturating_add(seeded);
+        Self {
+            service: slot(0),
+            vfsd_sessions: slot(1),
+            logd_sessions: slot(2),
+            test_seeds: core::array::from_fn(|i| {
+                if i < seeded
+                {
+                    slot(FIRST_TEST_SEED_SLOT.saturating_add(i))
+                }
+                else
+                {
+                    0
+                }
+            }),
+            session_creator: slot(creator),
+            stop: slot(creator.saturating_add(1)),
+        }
+    }
+
+    /// Whether sessiond can start on these slots; logs what is missing when
+    /// not.
+    fn complete(&self) -> bool
+    {
+        if self.service == 0 || self.stop == 0
+        {
+            std::os::seraph::log!(
+                error: "no endpoint (service {}, stop {})",
+                self.service != 0,
+                self.stop != 0
+            );
+            return false;
+        }
+        // The session minters stay in sessiond's capability space for its
+        // lifetime, the authority per-session namespace and log endpoints
+        // are minted from; sessiond does not start without both.
+        if self.vfsd_sessions == 0 || self.logd_sessions == 0
+        {
+            std::os::seraph::log!(
+                error: "no session minter (vfsd.sessions {}, logd.sessions {})",
+                self.vfsd_sessions != 0,
+                self.logd_sessions != 0
+            );
+            return false;
+        }
+        // Every leader is created on the session creator; sessiond does not
+        // start without it.
+        if self.session_creator == 0
+        {
+            std::os::seraph::log!(error: "no session creator");
+            return false;
+        }
+        true
+    }
+}
+
 fn main() -> !
 {
     std::os::seraph::log::register_name(b"sessiond");
@@ -233,45 +326,33 @@ fn main() -> !
         reason = "the IPC buffer page is 4 KiB-aligned"
     )]
     let ipc_buf = info.ipc_buffer.cast::<u64>();
+    let arg = std::env::args().nth(1);
+    let hold = arg.as_deref() == Some(sl::HOLD_ARG);
+    let test_seeds = arg.as_deref() == Some(sl::TEST_SEEDS_ARG);
     // Slot 0 is the service endpoint, then the recipe's seeds: vfsd's and
-    // logd's session minters (`vfsd.sessions`, `logd.sessions`); the
-    // recipe takes no authority cap, so the session creator follows, and the
-    // stop endpoint last.
+    // logd's session minters (`vfsd.sessions`, `logd.sessions`), and under
+    // `TEST_SEEDS_ARG` the usertest image's test seeds after them
+    // (`sessiond_labels::TEST_SEEDS`); the recipe takes no authority cap,
+    // so the session creator follows, and the stop endpoint last.
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    let [service, vfsd_sessions, logd_sessions, session_creator, stop] =
-        unsafe { ipc::bootstrap::request_slots::<5>(info.creator_endpoint, ipc_buf) }
-            .unwrap_or([0; 5]);
-    if service == 0 || stop == 0
+    let slots =
+        unsafe { ipc::bootstrap::request_slots::<SLOTS_MAX>(info.creator_endpoint, ipc_buf) }
+            .unwrap_or([0; SLOTS_MAX]);
+    let slots = Slots::read(&slots, if test_seeds { sl::TEST_SEEDS.len() } else { 0 });
+    if !slots.complete()
     {
-        std::os::seraph::log!(
-            error: "no endpoint (service {}, stop {})",
-            service != 0,
-            stop != 0
-        );
         syscall::thread_exit();
     }
-    // The session minters stay in sessiond's capability space for its
-    // lifetime, the authority per-session namespace and log endpoints are
-    // minted from; sessiond does not start without both.
-    if vfsd_sessions == 0 || logd_sessions == 0
-    {
-        std::os::seraph::log!(
-            error: "no session minter (vfsd.sessions {}, logd.sessions {})",
-            vfsd_sessions != 0,
-            logd_sessions != 0
-        );
-        syscall::thread_exit();
-    }
-    // Every leader is created on the session creator; sessiond does not start
-    // without it.
-    if session_creator == 0
-    {
-        std::os::seraph::log!(error: "no session creator");
-        syscall::thread_exit();
-    }
-    let hold = std::env::args()
-        .nth(1)
-        .is_some_and(|arg| arg == sl::HOLD_ARG);
+    let Slots {
+        service,
+        vfsd_sessions,
+        test_seeds: seeds,
+        session_creator,
+        stop,
+        // logd's minter, which `complete` requires, stays in the CSpace
+        // unused (README § Capabilities).
+        ..
+    } = slots;
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
     // The first blocking park makes the thread's notification; make it now,
     // so a wait for the tables' lock while memory is critical allocates
@@ -284,8 +365,10 @@ fn main() -> !
     else
     {
         Some(rounds::Named::none())
-    };
-    let loaded = profiles::load();
+    }
+    .map(|named| named.with_test_seeds(seeds));
+    let held_seeds = named.as_ref().map_or(0, rounds::Named::test_seeds_held);
+    let loaded = profiles::load(held_seeds);
     owners::report(&loaded);
     let Some(vfsd) = vfsd::Vfsd::start(vfsd_sessions)
     else

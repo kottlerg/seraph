@@ -689,6 +689,18 @@ fn programs_set(signing: &Signing<'_>, body: &[u8]) -> Result<PackedSet>
     Ok(set)
 }
 
+/// The identifiers of the apps of the programs set ([`PROGRAMS`]): the
+/// `library` app and the apps usertest launches, which usertest's plan file
+/// names for its `/apps` and `/settings` checks.
+#[cfg(test)]
+#[must_use]
+pub fn programs_identifiers() -> Vec<&'static str>
+{
+    std::iter::once(LIBRARY_APP)
+        .chain(REQUESTERS.iter().map(|(identifier, _, _)| *identifier))
+        .collect()
+}
+
 /// The test-only path: write each refusal fixture of the catalogue whose
 /// signing the build can make into `set`, the fixtures set, broken as its
 /// defect says.

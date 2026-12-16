@@ -380,7 +380,7 @@ jobs:
       # x tester [svctest, usertest, ktest], in that key order, so its check
       # is named `validate (<arch>, <profile>, <tester>)`. One harness per
       # cell: each cell takes its build job's tree and stages one harness
-      # (svctest's recipe with a fixture set, usertest's recipe, or the ktest
+      # (svctest's recipe with a fixture set, usertest's image, or the ktest
       # bundle), then boots it: once, or for svctest twice, its `ci` set
       # and then its `crash-endpoint` set. Avoids
       # back-to-back fatfs/sysroot state accumulation across harnesses
@@ -440,11 +440,13 @@ jobs:
           boot: ${{ matrix.tester == 'usertest' }}
 
       - name: Stage ${{ matrix.tester }} and repack disk
-        # Recipe staging: svctest and usertest live in
+        # Recipe staging: svctest's and the test recipes live in
         # `sysroot/system/config/svcmgr/tests/` (svcmgr does not scan that
-        # directory). usertest is cp'd into services/ to enable it, with
-        # pwrmgr's and acpid's test recipes, which publish the `pwrmgr.deny`
-        # and `acpid.deny` twins the default image leaves out; svctest is
+        # directory). usertest is staged by `xtask mkdisk --usertest`: sessiond's
+        # usertest-image recipe over its default, pwrmgr's and acpid's test
+        # recipes, which publish the `pwrmgr.deny` and `acpid.deny` twins the
+        # default image leaves out, and the test profile, whose session's
+        # leader is usertest, which sessiond starts at boot; svctest is
         # staged by `cargo xtask mkdisk --svctest ci`, which co-stages the
         # `ci` fixture set below and records the set in svctest's staged
         # recipe, and svctest fails a boot whose image stages other fixtures
@@ -524,9 +526,6 @@ jobs:
                 --svctest ci
               ;;
             usertest)
-              (cd sysroot/system/config/svcmgr &&
-                cp tests/usertest.svc tests/pwrmgr.svc tests/acpid.svc services/)
-              rm -f sysroot/system/config/svcmgr/services/terminal.svc
               # The build's copy ends in its signature trailer, after which an
               # appended line would be signed as body; the pack signs the
               # source copy afresh.
@@ -535,7 +534,7 @@ jobs:
               echo 'env = LOGD_SINK_SERIAL=level=debug' \
                 >> sysroot/system/config/svcmgr/services/logd.svc
               xtask mkdisk --arch ${{ matrix.arch }} --repack-only \
-                --log-levels services/init/log-levels-vfsd-debug.conf
+                --usertest --log-levels services/init/log-levels-vfsd-debug.conf
               ;;
             ktest)
               xtask mkdisk --arch ${{ matrix.arch }} --harness ktest \

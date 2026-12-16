@@ -92,6 +92,10 @@ pub struct Session
     pub bootstrap: u64,
     /// The named entries the leader's rounds have taken.
     pub served: usize,
+    /// The test seeds of sessiond's its profile's `seeds` key gives the
+    /// leader by name, bit `i` for `sessiond_labels::TEST_SEEDS[i]`; 0 for
+    /// none, as in every image but the usertest image.
+    pub seeds: u8,
     /// When the leader's rounds must have ended, in milliseconds of sessiond's
     /// monotonic clock; 0 while no deadline is armed.
     pub deadline_ms: u64,
@@ -523,8 +527,10 @@ impl Tables
     /// Take the next round of the leader of the session whose bootstrap
     /// identity is `identity`: up to `window` of its named entries, from the
     /// first its rounds have not taken. It has `base` of them, the ones every
-    /// leader's rounds carry, then one for each capability its entry holds on
-    /// a server-session endpoint ([`Held::named`]). The last round, the one that
+    /// leader's rounds carry, then one for each test seed its profile gives
+    /// the leader ([`Session::seeds`]), then one for each capability its
+    /// entry holds on a server-session endpoint ([`Held::named`]). The last
+    /// round, the one that
     /// reaches `total`, takes the per-session SEND out of the entry and
     /// disarms the deadline. `None` when no live session has the identity or
     /// its rounds have ended.
@@ -536,7 +542,10 @@ impl Tables
         {
             return None;
         }
-        let total = base.saturating_add(session.held.named());
+        let seeds = usize::try_from(session.seeds.count_ones()).unwrap_or(usize::MAX);
+        let total = base
+            .saturating_add(seeds)
+            .saturating_add(session.held.named());
         let from = session.served.min(total);
         let count = total.saturating_sub(from).min(window);
         session.served = from.saturating_add(count);
@@ -1154,6 +1163,21 @@ mod tests
         let last = t.take_round(identity, 3, 4).unwrap();
         assert_eq!((last.from, last.count, last.ended), (4, 1, 7));
         assert!(t.take_round(identity, 3, 4).is_none());
+    }
+
+    // Defect caught: the test seeds a profile gives its leader left out of
+    // its rounds' total, so its last round ends before they are given.
+    #[test]
+    fn rounds_carry_the_profile_s_test_seeds_after_the_base()
+    {
+        let (mut t, key) = with_rounds();
+        let identity = crate::bootstrap_identity(key);
+        t.sessions.get_mut(key).unwrap().seeds = 0b1110;
+        let first = t.take_round(identity, 2, 4).unwrap();
+        assert_eq!((first.from, first.count, first.ended), (0, 4, 0));
+        let last = t.take_round(identity, 2, 4).unwrap();
+        assert_eq!((last.from, last.count, last.ended), (4, 1, 7));
+        assert!(t.take_round(identity, 2, 4).is_none());
     }
 
     // Defect caught: the end of a view service its open destroyed on a

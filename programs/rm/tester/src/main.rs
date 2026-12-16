@@ -96,7 +96,7 @@ fn main()
     let run = t.run(&["-rf", ".."]);
     t.check(run.code == Some(1), "rm -rf .. does not exit 1", &run);
     t.check(
-        std::fs::metadata("/data/owners/usertest").is_ok(),
+        std::fs::metadata("/files/usertest").is_ok(),
         "rm -rf .. removed the parent directory",
         &run,
     );

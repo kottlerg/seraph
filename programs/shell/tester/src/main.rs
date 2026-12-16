@@ -158,11 +158,11 @@ fn main()
     let out = sh.turn("pwd\n");
     expect_line(&out, "/", "pwd in a child is not the root `/`");
 
-    // `ls /` lists the root filesystem's entries alongside the synthetic
-    // `esp` mount: vfsd's root readdir falls through to the root filesystem.
+    // `ls /` lists the session view's entries: the read-only `programs` the
+    // test profile's leader adds and the owner's `files`.
     let out = sh.turn("ls /\n");
     expect_line(&out, "programs", "ls / did not list `programs`");
-    expect_line(&out, "data", "ls / did not list `data`");
+    expect_line(&out, "files", "ls / did not list `files`");
 
     // Defect guarded: a relative `cd` not followed by the child's working
     // directory.

@@ -350,11 +350,11 @@ early-kernel console; svctest's and usertest's reach serial only:
   This is the harness analogue of the kernel's direct renderer — there is
   no driver in its bundle to route through — so it does not contradict the
   framebuffer driver's sole ownership in a normally-composed boot.
-- **svctest / usertest** are std-built services whose output flows through
-  the system log stream at informational, below the framebuffer sink's default level of critical
-  (path 5 above), so it reaches the screen only through that sink's emergency walk, or when a
-  recipe, or a `SINK_SET` on `logd.control`, lowers its level. No harness-specific framebuffer
-  path exists.
+- **svctest / usertest** are std-built, svctest a service svcmgr launches and usertest the leader of
+  the test profile's session, and their output flows through the system log stream at informational,
+  below the framebuffer sink's default level of critical (path 5 above), so it reaches the screen
+  only through that sink's emergency walk, or when a recipe, or a `SINK_SET` on `logd.control`,
+  lowers its level. No harness-specific framebuffer path exists.
 
 Serial is the authoritative marker channel: CI scrapes serial and
 runs the harnesses headless, where logd's framebuffer sink writes nothing, but for the release

@@ -36,8 +36,8 @@ hello from seraph userspace
 ## Tester
 
 The `hello-tester` crate installs at `/system/tests/programs/hello`, per the [per-program tester
-protocol](../../docs/testing.md#per-program-tester-protocol). It first takes the one seed
-usertest's recipe declares for it, `pwrmgr.deny`, over the bootstrap protocol
+protocol](../../docs/testing.md#per-program-tester-protocol). It first takes the one capability
+usertest's plan file declares for it, `pwrmgr.deny`, over the bootstrap protocol
 ([programs/usertest/README.md](../usertest/README.md) § Seeds), before any write, since usertest
 drains a tester's streams only once its spawn has returned, and sends pwrmgr `SHUTDOWN` on it,
 which pwrmgr refuses, so the cap that arrived is that seed. It then writes four 1024-byte lines

@@ -329,10 +329,18 @@ sessiond/
 | `caps[3]` | The session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, which svcmgr serves after the seeds (`session_creator = yes`); sessiond creates every leader on it |
 | `caps[4]` | The stop endpoint's RECV, which svcmgr serves after the session creator (`stop_endpoint = yes`) |
 
-sessiond requests the five at start, opens every session's vfsd endpoint on vfsd's minter, and
-holds logd's in its CSpace unused. It logs an error and exits when an endpoint, a minter or the
-session creator is missing, or when vfsd refuses the start of its side of the minter
-(`RESET_SESSIONS`, `WATCH_OWNERS`).
+In the usertest image, whose recipe (`tests/usertest/sessiond.svc`, `argv` `test-seeds`) seeds
+sessiond the four test seeds of `sessiond_labels::TEST_SEEDS` (`pwrmgr.shutdown`, `pwrmgr.deny`,
+`logd.query` and `logd.control`) after `logd.sessions`, the table grows by four: the test seeds are
+`caps[3]` to `caps[6]`, the session creator `caps[7]` and the stop endpoint `caps[8]`. A profile's
+`seeds` key gives its leader the test seeds it names, by name, and its `on_exit = shutdown` has
+sessiond call pwrmgr `SHUTDOWN` with `pwrmgr.shutdown` when the leader exits
+([configuration.md](docs/configuration.md) § Image profiles).
+
+sessiond requests its slots at start (the five above, nine in the usertest image), opens every
+session's vfsd endpoint on vfsd's minter, and holds logd's in its CSpace unused. It logs an error
+and exits when an endpoint, a minter or the session creator is missing, or when vfsd refuses the
+start of its side of the minter (`RESET_SESSIONS`, `WATCH_OWNERS`).
 
 memmgr's endpoint, procmgr's, the log endpoint and the namespace root come in through
 `ProcessInfo`, so they are not part of the bootstrap round.

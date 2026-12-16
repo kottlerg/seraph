@@ -42,7 +42,8 @@ use crate::util::step;
 /// installs the repository's data files in either case, then the log-level
 /// configuration `--log-levels` names over the repository's, records the
 /// harness `--harness` names, stages the svctest boot with the fixture set
-/// `--svctest` names or the ubench boot under `--ubench`, stages exactly the
+/// `--svctest` names, the ubench boot under `--ubench` or the usertest boot
+/// under `--usertest`, stages exactly the
 /// knobs `--knob` names, and
 /// regenerates `disk.img` (and `disk-data.img` under `--split-data`) at the
 /// requested block size. Cargo is not invoked; the existing per-arch sysroot
@@ -53,7 +54,7 @@ use crate::util::step;
 /// When the sysroot was built for another architecture, the `--log-levels`
 /// file cannot be read or holds a line init's parser refuses, and as
 /// [`sysroot::install_rootfs`], [`svctest_stage::stage`],
-/// [`svctest_stage::stage_ubench`], [`esp::set_knobs`]
+/// [`svctest_stage::stage_ubench`], [`svctest_stage::stage_usertest`], [`esp::set_knobs`]
 /// and [`disk::create_disk_image`] fail.
 pub fn run(ctx: &BuildContext, args: &MkdiskArgs) -> Result<()>
 {
@@ -90,6 +91,10 @@ pub fn run(ctx: &BuildContext, args: &MkdiskArgs) -> Result<()>
     if args.ubench
     {
         svctest_stage::stage_ubench(&ctx.sysroot)?;
+    }
+    if args.usertest
+    {
+        svctest_stage::stage_usertest(&ctx.sysroot)?;
     }
     esp::set_knobs(ctx, &args.knob)?;
     let layout = disk::DiskLayout {

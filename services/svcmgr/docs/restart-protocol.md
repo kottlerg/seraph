@@ -618,7 +618,7 @@ spawns are not in its table, and none of them flows through the handover endowme
 
 The table below lists the services svcmgr currently binds or launches
 (per the shipped and staged `.svc` files). A `restart = never` service
-svcmgr launches (`svctest`, `usertest`, `ubench`) is supervised as any
+svcmgr launches (`svctest`, `ubench`) is supervised as any
 other: its two death observers are bound before it runs, and it holds a
 `ServiceEntry` ([service-definitions.md](service-definitions.md#reconciliation)).
 Its death, a clean exit included, is routed by `restart::handle_death`,
@@ -631,7 +631,7 @@ serves the log endpoint, as every svcmgr line does: real logd once it has
 taken the handover, and init-logd before then; either writes it to the
 serial console.
 
-`svctest`, `usertest`, and `crasher` are test-tier fixtures: their recipes
+`svctest` and `crasher` are test-tier fixtures: their recipes
 live in `/system/config/svcmgr/tests/` (svcmgr does not read it) and are staged
 into `/system/config/svcmgr/services/` only for test boots — `crasher` is
 co-staged with `svctest` (per [testing.md](../../../docs/testing.md#gating)).
@@ -639,7 +639,7 @@ Every recipe in `/system/config/svcmgr/tests/` is `critical = no` and staged
 only by the test command that uses it. `crasher` and `stopsrc` are
 `restart = always`; `crasher-boot`, `crasher-worker`, `crashd`, `memhog`,
 `oomd`, `reserve-creator` and `sessiond` are `restart = on_failure`; the
-others (`svctest`, `usertest`, `ubench`, `crasher-once`, `debug-echo`,
+others (`svctest`, `ubench`, `crasher-once`, `debug-echo`,
 `gdb-target`, `hotplug-check`, `hotplug-check-disk` and `reboot`) are
 `restart = never`. The services outside `tests/`
 ship in `/system/config/svcmgr/services/` and load on every boot, except
@@ -650,7 +650,6 @@ that the functional harness boots drop `terminal` (per
 | Service | Source | Restart | Critical |
 |---|---|---|---|
 | `svctest` | svcmgr-launched (test-tier, staged) | `never` | `no` |
-| `usertest` | svcmgr-launched (test-tier, staged) | `never` | `no` |
 | `crasher` | svcmgr-launched (test-tier, staged) | `always` | `no` |
 | `memmgr` | init-endowed (bind only) | `never` | `yes` |
 | `procmgr` | init-endowed (bind only) | `never` | `yes` |

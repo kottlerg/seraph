@@ -11566,7 +11566,7 @@ UnknownArgument
 error: unexpected argument '--file' found
 
 ["mkdisk"]
-ok-all mkdisk arch=default["x86_64"] repack_only=default ubench=default block_size=default["512"] split_data=default
+ok-all mkdisk arch=default["x86_64"] repack_only=default ubench=default usertest=default block_size=default["512"] split_data=default
 
 ["mkdisk","-h"]
 help xtask mkdisk -h

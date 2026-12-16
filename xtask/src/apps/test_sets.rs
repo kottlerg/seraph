@@ -20,7 +20,9 @@
 //! `program-modes` fixture, which a test app's argument runs in its `app`
 //! mode: it reports its identity and creates from the apps it names; the
 //! leader app's is the installed `leader` fixture's, which sessiond runs as
-//! the leader of the services layer's `app-leader` profile.
+//! the leader of the services layer's `app-leader` profile, and its data file
+//! `svctest_fixtures::apps::LEADER_CHANGED_FILE` has a block its store copy
+//! changes.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -507,11 +509,14 @@ fn write_test_set(signer: &Signer, sysroot: &Path, place: Place, packed: &Packed
 }
 
 /// The fixtures set: the apps svctest's procmgr phases launch, the leader
-/// app, whose executable is `leader`, then the refusal fixtures.
+/// app, whose executable is `leader` and whose
+/// [`catalogue::LEADER_CHANGED_FILE`] its store copy changes, then the refusal
+/// fixtures.
 ///
 /// # Errors
 ///
-/// Those of the packer and of [`write_refusals`].
+/// Those of the packer and of [`write_refusals`]; when the leader app's
+/// changed file lacks its changed block.
 fn fixtures_set(signing: &Signing<'_>, body: &[u8], leader: &[u8]) -> Result<PackedSet>
 {
     let mut set = PackedSet::new();
@@ -564,7 +569,13 @@ fn fixtures_set(signing: &Signing<'_>, body: &[u8], leader: &[u8]) -> Result<Pac
             catalogue::LEADER_APP,
             &[],
             &[leader_entry],
-            vec![program(&leader_exec, leader)],
+            vec![
+                program(&leader_exec, leader),
+                data(
+                    catalogue::LEADER_CHANGED_FILE,
+                    pattern(LEADER_CHANGED_LEN, 5),
+                ),
+            ],
         ),
         test_app(
             catalogue::SECOND_APP,
@@ -578,8 +589,16 @@ fn fixtures_set(signing: &Signing<'_>, body: &[u8], leader: &[u8]) -> Result<Pac
     ];
     for spec in &specs
     {
-        let (packed, root) = signing.pack_in(spec, &apps)?;
+        let (mut packed, root) = signing.pack_in(spec, &apps)?;
         apps.add(&packed, &root);
+        if spec.identifier == catalogue::LEADER_APP
+        {
+            change_block(
+                &mut packed,
+                catalogue::LEADER_CHANGED_FILE,
+                catalogue::LEADER_CHANGED_BLOCK,
+            )?;
+        }
         set.push(packed, signing.pin);
     }
     write_refusals(signing, body, &mut set)?;
@@ -624,6 +643,10 @@ fn other_pin() -> Pin
 /// The length of the library app's large data file: three whole blocks and a
 /// part, so its hash tree has four leaves and a node.
 const LARGE_LEN: usize = 3 * objsig::app::tree::BLOCK_LEN + 100;
+
+/// The length of the leader app's changed file: three blocks, the last in
+/// part.
+const LEADER_CHANGED_LEN: usize = 2 * objsig::app::tree::BLOCK_LEN + 100;
 
 /// `len` bytes of a fixed pattern, so every block of a file differs.
 fn pattern(len: usize, seed: u8) -> Vec<u8>
@@ -747,13 +770,7 @@ fn broken_library(signing: &Signing<'_>, identifier: &str, broken: BrokenFile) -
     let (mut packed, _) = signing.pack_in(&library_app(identifier), &super::NoInterpreters)?;
     match broken
     {
-        BrokenFile::Changed =>
-        {
-            let byte = file_mut(&mut packed, LARGE_FILE)?
-                .get_mut(objsig::app::tree::BLOCK_LEN + 10)
-                .context("the large file holds a second block")?;
-            *byte ^= 1;
-        }
+        BrokenFile::Changed => change_block(&mut packed, LARGE_FILE, 1)?,
         BrokenFile::Short =>
         {
             file_mut(&mut packed, LARGE_FILE)?.pop();
@@ -1058,6 +1075,23 @@ fn prefixed(signing: &Signing<'_>, spec: &AppSpec, key: FixtureKey) -> Result<Pa
             .sign_with_fixture(key, root, &spec.identifier)?
             .context("the signing identity holds no prefix fixture keys")
     })
+}
+
+/// Change a byte of block `block` of the file `path` of `packed`, after
+/// its seal committed it.
+///
+/// # Errors
+///
+/// When `packed` holds no such file, or the file no such block.
+fn change_block(packed: &mut Packed, path: &str, block: usize) -> Result<()>
+{
+    let byte = objsig::app::tree::BLOCK_LEN
+        .checked_mul(block)
+        .and_then(|start| start.checked_add(10))
+        .and_then(|offset| file_mut(packed, path).ok()?.get_mut(offset))
+        .with_context(|| format!("{path} holds no block {block}"))?;
+    *byte ^= 1;
+    Ok(())
 }
 
 /// The bytes of the file `path` of `packed`.

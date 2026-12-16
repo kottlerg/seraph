@@ -189,12 +189,12 @@ argument the nonce is an ordinary one.
 
 | Reply | When |
 |---|---|
-| `SUCCESS` (0) | The leader is created, suspended; `data[0]` is the session's key |
+| `SUCCESS` (0) | The leader is created, suspended; `data[0]` is the session's key, and `data[1]` the profile opened: `OPENED_ASKED` (0) the one named, `OPENED_RECOVERY` (1) the interface's recovery console, opened in its place (below) |
 | `UNKNOWN_INTERFACE` (2) | No interface holds the nonce |
 | `INVALID_ARGUMENT` (5) | A cap that is not an EventQueue with `POST`, or a name block other than the one `pack_open` makes |
 | `PROFILE_REFUSED` (9) | sessiond holds no profile of the name that image policy binds to the interface's id and that starts on an open (`start = open`): a name no profile file carries, a profile sessiond refused at start, a boot profile, or one bound to no interface or to another; logged |
-| `NOT_READY` (10) | A profile the opened one `requires` has no started session yet; the interface asks again after its retry wait |
-| `OWNERS_ABSENT` (11) | The profile uses owner storage, as every profile but one with `persist = none` does, and vfsd's last report finds no mount at `/data/owners`, or vfsd answers the owner's root `NO_MOUNT` (`OWNER_ROOT`), or a loss of it is read while the session is opened; the interface asks again after its retry wait |
+| `NOT_READY` (10) | A profile the opened one `requires` has no started session yet, the opened one being the named profile while the owner storage it uses is present, and otherwise the recovery console opened in its place (below); the interface asks again after its retry wait |
+| `OWNERS_ABSENT` (11) | The profile uses owner storage, as every profile but one with `persist = none` does, and vfsd's last report finds no mount at `/data/owners` while image policy names the interface no recovery console, or vfsd answers the owner's root `NO_MOUNT` (`OWNER_ROOT`), or a loss of it is read while the session is opened; the interface asks again after its retry wait |
 | `MEMORY_CRITICAL` (3) | memmgr's pressure level reads `CRITICAL`; the interface waits for it to change and asks again |
 | `TABLE_FULL` (4) | The interface holds `SESSIONS_PER_INTERFACE` sessions, or no slot is free to it and the table did not grow: an interface without `CONSOLE_AUTHORITY` takes a slot only while the free slots after it cover the `CONSOLE_RESERVE` slots kept for local consoles that no console session holds, and the table grows on demand unless the heap cannot hold the larger table |
 | `SHUTTING_DOWN` (8) | `END_SESSIONS` was received and no `RESUME_SESSIONS` after it: sessiond opens no session until the power-off or reset is found not to have taken effect; also when the shutdown step or the interface's end ended the session while it was being opened |
@@ -202,6 +202,16 @@ argument the nonce is an ordinary one.
 
 On every refusal no leader exists: the relay is deleted, or posted when a leader was made and
 destroyed again because its death could not be watched.
+
+While vfsd's last report finds no mount at `/data/owners`, an open of a profile that uses owner
+storage, whatever it requires, opens instead the interface's recovery console, the profile image
+policy's `recovery.<id>` line names for the interface's id, and the reply carries `OPENED_RECOVERY`
+(sessiond logs the substitution). The session is of that profile in every respect: its leader, its
+budget, its owner, whose storage its view service keeps in memory. An interface presents it as the
+recovery console, never as the profile it named
+([docs/session-supervision.md](../../../docs/session-supervision.md#session-end) § Session end, Loss
+of owners' storage). A recovery console whose own `requires` have no started session is answered
+`NOT_READY`.
 
 ---
 

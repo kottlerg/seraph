@@ -81,14 +81,19 @@ terminal/
   starts it
   ([sessiond IPC Interface](../../services/sessiond/docs/ipc-interface.md)).
   sessiond creates the leader, the shell the profile names, so the terminal
-  holds no process handle and no namespace. When the relay gives the leader's
-  end, the terminal opens a new session. It registers again when a new
-  sessiond instance answers `UNKNOWN_INTERFACE`, waits for the pressure level
-  to change while sessiond answers `MEMORY_CRITICAL`, logs
+  holds no process handle and no namespace. While no mount is at `/data/owners`,
+  sessiond opens the console's recovery console in place of the `console`
+  profile, its leader the shell too, and says so in its reply
+  (`OPENED_RECOVERY`); the terminal runs it as any session and names no profile.
+  When the relay gives the leader's end, the terminal opens a new session. It
+  registers again when a new sessiond instance answers `UNKNOWN_INTERFACE`,
+  waits for the pressure level to change while sessiond answers
+  `MEMORY_CRITICAL`, logs
   `OPEN_SESSION refused, shutting down` once on a `SHUTTING_DOWN` refusal and asks again after its
   retry wait, logs `OPEN_SESSION of the console profile refused` once on a `PROFILE_REFUSED`,
   `NOT_READY` or `OWNERS_ABSENT` refusal (image policy binds no `console` profile to the console,
-  a profile it requires has not started, or no mount is at `/data/owners`) and asks again after its
+  a profile it requires has not started, or no mount is at `/data/owners` while image policy names
+  the console no recovery console) and asks again after its
   retry wait, and asks again after a second on
   any other refusal.
 - **Supervision**: a non-bootstrap svcmgr service

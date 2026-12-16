@@ -1885,17 +1885,20 @@ host runs ([docs/testing.md](../docs/testing.md#coverage-tiers) § Coverage tier
 Check that vfsd gives each storage role to the boot disk or to the partition the storage statement
 names on the disk it binds it to, and none to another disk, on either arch. Boots the default boot
 set headless five times, each with a second disk (`virtio-blk-pci`, drive `hd1`), to the terminal's
-`terminal: READY for injection` line and swapd's `swap partition:` line, or its `no swap partition`
-line in the boot that takes none, and reads vfsd's `boot controller:`, `boot
-disk found,` and role lines (`root:`, `/esp:`, `/data/owners:`, `swap:`, each naming its disk's
-location):
+`terminal: READY for injection` line, sessiond's `of profile console started` line, or its `of
+profile recovery started` line in the boot that takes no data partition, and swapd's `swap
+partition:` line, or its `no swap partition` line in that boot, and reads vfsd's `boot
+controller:`, `boot disk found,` and role lines (`root:`, `/esp:`, `/data/owners:`, `swap:`, each
+naming its disk's location):
 
 1. the images repacked in the split-data layout, `disk-data.img` on the second slot: the root and
    `/esp` on the boot disk, `/data/owners` and swap named by the staged statement on the second
    disk;
 2. the same images, `disk-data.img` at slot `0x11`, a location the statement does not name: the
    root and `/esp` on the boot disk, `/data/owners` and swap not taken, each with vfsd's `no
-   partition named by the storage statement, bound=` line naming the disk it was seen on;
+   partition named by the storage statement, bound=` line naming the disk it was seen on, and the
+   terminal's session the recovery console, sessiond's `opened as the recovery console in place
+   of console` line logged and no session of the console profile started;
 3. the single image, and a foreign disk (`target/xtask/storage-roles/foreign.img`, authored by
    `disk::create_foreign_image`) on the second slot whose four partitions carry priority `0xFFFF`
    under unique GUIDs of their own: every role on the boot disk;
@@ -1904,7 +1907,7 @@ location):
    disk at the boot controller's location, and every role on it.
 
 A `no boot disk:` line, a role on another disk than the boot says or taken where it says none is,
-or a missing line fails the boot.
+a recovery console in a boot that took the data partition, or a missing line fails the boot.
 The scratch images are removed, and the images repacked in the layout they had, whatever the
 outcome. Each boot to its markers is bounded by four minutes. It requires a populated sysroot:
 

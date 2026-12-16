@@ -10,15 +10,19 @@
 //! Discovery). Both arches.
 //!
 //! Five boots of the default boot set, each to the terminal's
-//! [`READY_MARKER`] and swapd's taking of the swap partition, or its line
-//! that it has none ([`NO_SWAP_MARKER`]), read vfsd's lines: the boot
+//! [`READY_MARKER`], the start of the terminal's session, and swapd's taking
+//! of the swap partition, or its line that it has none ([`NO_SWAP_MARKER`]),
+//! read vfsd's lines: the boot
 //! controller it was told of, the boot disk it found there, and, for each
 //! role (the root, `/esp`, `/data/owners` and swap), the partition it took
 //! and the location of its disk, or why it took none. Every boot also shows
 //! the machine's state on the root partition: svcmgr walked crashd's
 //! `/data/machine/crash` and logdisk's `/data/machine/log`, and logdisk
 //! used its directory ([`machine_state`]), whether or not the data partition
-//! was taken.
+//! was taken. A boot that took the data partition starts the terminal's
+//! session of the console profile; one that did not starts the recovery
+//! console in its place, which sessiond logs ([`console`];
+//! docs/session-supervision.md § Session end, Loss of owners' storage).
 //!
 //! 1. **Split**: the images in the split-data layout, `disk-data.img` on the
 //!    second slot. The statement the layout stages names `/data/owners` and
@@ -30,7 +34,8 @@
 //!    partitions on, and swapd has no partition. `/data/owners` is then the
 //!    empty directory vfsd seals it as (docs/storage.md § GPT Role-GUID
 //!    Discovery), which svctest's unmount phase shows refusing a walk; the
-//!    machine's state is on the root all the same.
+//!    machine's state is on the root all the same, and the terminal's session
+//!    is the recovery console.
 //! 3. **Foreign, higher priority**: the single image, and on the second slot a
 //!    foreign disk ([`crate::disk::create_foreign_image`]) whose ESP, root,
 //!    data and swap partitions carry priority `0xFFFF`, above `disk.img`'s.
@@ -66,6 +71,21 @@ use crate::util::{require_tool, step};
 /// The terminal's line once the boot set is up.
 const READY_MARKER: &str = "terminal: READY for injection";
 
+/// sessiond's line once the terminal's session of the console profile
+/// started. Kept in sync with `start_session` in
+/// `services/sessiond/src/service.rs`.
+const CONSOLE_STARTED: &str = "of profile console started";
+
+/// sessiond's line once the terminal's session of the recovery console
+/// started.
+const RECOVERY_STARTED: &str = "of profile recovery started";
+
+/// sessiond's line when it opened the recovery console in place of the
+/// console profile. Kept in sync with `open` in
+/// `services/sessiond/src/service.rs`.
+const RECOVERY_OPENED: &str =
+    "of profile recovery opened as the recovery console in place of console";
+
 /// swapd's line once it took the swap partition and registered it.
 const SWAP_MARKER: &str = "swap partition: ";
 
@@ -98,7 +118,7 @@ const MACHINE_WALK_FAILED: &str = "subtree walk \"/data/machine/";
 /// `services/logdisk/src/main.rs`.
 const LOG_DIR_UNUSABLE: &str = "log directory not usable";
 
-/// Wall-clock budget of one boot, to both markers.
+/// Wall-clock budget of one boot, to every marker.
 const TIMEOUT: Duration = Duration::from_mins(4);
 
 /// The roles a boot resolves, as vfsd's lines name them.
@@ -158,7 +178,10 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
         )?;
         let lines = collect(&mut guest);
         guest.shutdown();
-        check(&lines?, boot.roles).with_context(|| boot.label.to_owned())
+        let lines = lines?;
+        check(&lines, boot.roles)
+            .and_then(|()| console(&lines, boot.roles))
+            .with_context(|| boot.label.to_owned())
     };
 
     let split = DiskLayout {
@@ -275,22 +298,33 @@ fn launch(
     Guest::from_child(child)
 }
 
-/// The boot's serial lines up to both [`READY_MARKER`] and [`SWAP_MARKER`]
-/// or [`NO_SWAP_MARKER`], in either order, within [`TIMEOUT`]; ended early
-/// by vfsd's [`NO_BOOT_DISK_MARKER`], which halts the boot.
+/// The marker that stands for `marker` in [`collect`]'s wait, when
+/// another line ends the same wait: [`NO_SWAP_MARKER`] for [`SWAP_MARKER`],
+/// [`RECOVERY_STARTED`] for [`CONSOLE_STARTED`].
+fn alternative(marker: &str) -> Option<&'static str>
+{
+    match marker
+    {
+        SWAP_MARKER => Some(NO_SWAP_MARKER),
+        CONSOLE_STARTED => Some(RECOVERY_STARTED),
+        _ => None,
+    }
+}
+
+/// The boot's serial lines up to [`READY_MARKER`], [`CONSOLE_STARTED`] or
+/// [`RECOVERY_STARTED`], and [`SWAP_MARKER`] or [`NO_SWAP_MARKER`], in any
+/// order, within [`TIMEOUT`]; ended early by vfsd's [`NO_BOOT_DISK_MARKER`],
+/// which halts the boot.
 fn collect(guest: &mut Guest) -> Result<Vec<String>>
 {
     let start = std::time::Instant::now();
     let mut lines = Vec::new();
-    let mut pending = vec![READY_MARKER, SWAP_MARKER];
+    let mut pending = vec![READY_MARKER, CONSOLE_STARTED, SWAP_MARKER];
     while !pending.is_empty()
     {
         let mut awaited = pending.clone();
         awaited.push(NO_BOOT_DISK_MARKER);
-        if pending.contains(&SWAP_MARKER)
-        {
-            awaited.push(NO_SWAP_MARKER);
-        }
+        awaited.extend(pending.iter().filter_map(|marker| alternative(marker)));
         let read = guest.collect_until_any(&awaited, TIMEOUT.saturating_sub(start.elapsed()))?;
         let last = read.last().cloned().unwrap_or_default();
         lines.extend(read);
@@ -299,10 +333,35 @@ fn collect(guest: &mut Guest) -> Result<Vec<String>>
             break;
         }
         pending.retain(|marker| {
-            !(last.contains(marker) || *marker == SWAP_MARKER && last.contains(NO_SWAP_MARKER))
+            !(last.contains(marker) || alternative(marker).is_some_and(|alt| last.contains(alt)))
         });
     }
     Ok(lines)
+}
+
+/// Check the terminal's session in a boot's `lines`: of the console profile,
+/// and no recovery console, when `roles` take `/data/owners`; of the
+/// recovery console, which sessiond logs it opened in place of the console
+/// profile, and no session of the console profile, when they do not.
+fn console(lines: &[String], roles: [On; 4]) -> Result<()>
+{
+    let holds = |marker: &str| lines.iter().any(|line| line.contains(marker));
+    if roles.get(2) == Some(&On::Untaken)
+    {
+        if !holds(RECOVERY_OPENED) || !holds(RECOVERY_STARTED)
+        {
+            bail!("without /data/owners the terminal's session is not the recovery console");
+        }
+        if holds(CONSOLE_STARTED)
+        {
+            bail!("a session of the console profile started without /data/owners");
+        }
+    }
+    else if !holds(CONSOLE_STARTED) || holds(RECOVERY_OPENED)
+    {
+        bail!("with /data/owners the terminal's session is not of the console profile");
+    }
+    Ok(())
 }
 
 /// Check a boot's `lines`: vfsd found the boot disk at the boot controller,
@@ -553,6 +612,34 @@ mod tests
             );
             assert!(error.contains("not on the root partition"), "{error}");
         }
+    }
+
+    // Defect caught: a boot that took /data/owners passed with the recovery
+    // console or no console session, or one that did not passed without the
+    // recovery console in the console's place.
+    #[test]
+    fn the_terminal_session_is_the_recovery_console_without_owners_storage()
+    {
+        const OPENED: &str = "[sessiond] session 0 of profile recovery opened as the recovery console in place of console: no mount is at /data/owners";
+        const RECOVERY: &str = "[sessiond] session 0 of profile recovery started";
+        const CONSOLE: &str = "[sessiond] session 0 of profile console started";
+        let moved = [On::BootDisk, On::BootDisk, On::Untaken, On::Untaken];
+        let of = |text: &[&str]| {
+            text.iter()
+                .map(|line| (*line).to_owned())
+                .collect::<Vec<_>>()
+        };
+        console(&of(&[OPENED, RECOVERY]), moved).unwrap();
+        console(&of(&[RECOVERY]), moved).unwrap_err();
+        console(&of(&[OPENED]), moved).unwrap_err();
+        console(&of(&[OPENED, RECOVERY, CONSOLE]), moved).unwrap_err();
+        console(&of(&[CONSOLE]), [On::BootDisk; 4]).unwrap();
+        console(&of(&[]), [On::BootDisk; 4]).unwrap_err();
+        console(&of(&[OPENED, RECOVERY]), [On::BootDisk; 4]).unwrap_err();
+        console(&of(&[OPENED, CONSOLE]), [On::BootDisk; 4]).unwrap_err();
+        assert_eq!(alternative(CONSOLE_STARTED), Some(RECOVERY_STARTED));
+        assert_eq!(alternative(SWAP_MARKER), Some(NO_SWAP_MARKER));
+        assert_eq!(alternative(READY_MARKER), None);
     }
 
     // Defect caught: a boot with no boot disk, or a role vfsd logged no

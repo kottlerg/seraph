@@ -42,7 +42,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| The session's sets, `/apps` and `/commands` (§ Discovery) | #2141 |
 | Launch views, the base environment, the asks and declarations (§ Asks and declarations, § Base environment, § Launching) | #2144 |
 | Referred asks (§ Grants) | #2145 |
 | The machine set (§ Stores and sets) | #2147 |
@@ -78,29 +77,30 @@ and Chain of Trust](signing.md) § Seals and Sets), and
 its seal (§ The manifest). xtask's packer writes every image's store, `/system/apps/`, and its set,
 `/system/config/apps.set`, both empty since no program of the image is an app yet, and the test sets
 of the test apps in a services-layer image or a test image ([testing.md](testing.md) § Sysroot
-layout), refusing an app whose manifest does not decode or disagrees with its seal. procmgr reads a
-file an app's seal lists, for a process whose signature policy holds the app role, through
-`READ_APP_FILE`: it verifies the seal in the app role under the root pin and seal hash the reader
-passes, and checks the file against its line ([procmgr IPC
-Interface](../services/procmgr/docs/ipc-interface.md) § Label 38: `READ_APP_FILE`). procmgr creates
-a process from an app's entry, for such a creator, through `CREATE_FROM_APP`: it verifies the seal
-in the app role under the root pin, identifier and seal hash the creator passes, runs an interpreted
-entry's interpreter after verifying its seal under the triple the entry names, checks the executable
-against its line, and records the identity, the entry and the seal hash on the process, which
-`QUERY_IDENTITY` answers to the process and its creator; a hidden entry starts only for a creator of
-the app's own identity, or on the session-creator capability with its hidden-entry right (§ Session
-creator), and a process of an app may start any program of its own seal (§ Label 39:
-`CREATE_FROM_APP`, § Label 40: `QUERY_IDENTITY`). Its reply is a launcher handle alone, which
-starts, queries, pipes, observes, stops, continues, interrupts and ends the child and reaches
-neither its namespace, its memory nor its threads, and narrows to a job-control handle that only
-observes, stops, continues and interrupts it, an interrupt's default stopping or ending a child
-whose main thread cannot take the upcall (§ Messages, § Label 41: `STOP`, § Label 43: `INTERRUPT`, §
-Label 44: `OBSERVE`, § Label 45: `NARROW`), so the recorded identity and both rules hold for the
-code procmgr loaded; the child starts only once a view installer, minted on the session-creator
-capability over a root its parent chain reaches, has committed its view (§ Label 49:
-`MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`). svctest creates the test apps so, its
-`session-launcher` fixture installing each child's view; no launcher does yet. No service reads a
-set, and no grant exists.
+layout), refusing an app whose manifest does not decode or disagrees with its seal. Each session's
+view service reads the sets its profile lists, the image set unless the profile names others, and
+composes the session's `/apps` and `/commands` from them (§ Discovery;
+[services/viewd/README.md](../services/viewd/README.md)). procmgr reads a file an app's seal lists,
+for a process whose signature policy holds the app role, through `READ_APP_FILE`: it verifies the
+seal in the app role under the root pin and seal hash the reader passes, and checks the file against
+its line ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Label 38:
+`READ_APP_FILE`). procmgr creates a process from an app's entry, for such a creator, through
+`CREATE_FROM_APP`: it verifies the seal in the app role under the root pin, identifier and seal hash
+the creator passes, runs an interpreted entry's interpreter after verifying its seal under the
+triple the entry names, checks the executable against its line, and records the identity, the entry
+and the seal hash on the process, which `QUERY_IDENTITY` answers to the process and its creator; a
+hidden entry starts only for a creator of the app's own identity, or on the session-creator
+capability with its hidden-entry right (§ Session creator), and a process of an app may start any
+program of its own seal (§ Label 39: `CREATE_FROM_APP`, § Label 40: `QUERY_IDENTITY`). Its reply is
+a launcher handle alone, which starts, queries, pipes, observes, stops, continues, interrupts and
+ends the child and reaches neither its namespace, its memory nor its threads, and narrows to a
+job-control handle that only observes, stops, continues and interrupts it, an interrupt's default
+stopping or ending a child whose main thread cannot take the upcall (§ Messages, § Label 41: `STOP`,
+§ Label 43: `INTERRUPT`, § Label 44: `OBSERVE`, § Label 45: `NARROW`), so the recorded identity and
+both rules hold for the code procmgr loaded; the child starts only once a view installer, minted on
+the session-creator capability over a root its parent chain reaches, has committed its view (§ Label
+49: `MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`). svctest creates the test apps so, its
+`session-launcher` fixture installing each child's view; no launcher does yet. No grant exists.
 
 ---
 

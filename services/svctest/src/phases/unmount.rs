@@ -609,8 +609,10 @@ fn unmount_stale_mapping_phase(caps: &Caps)
 /// vfsd starts another: a new `fatfs:/data/owners` is listed and
 /// [`DATA_FILE`] reads again by its path, while it is never not found
 /// meanwhile, and the file open on the dead driver fails with
-/// `StaleNetworkFileHandle`. The next death, within the budget's window,
-/// finds the budget spent: vfsd tears the mount down without the driver,
+/// `StaleNetworkFileHandle`. A session of the operator profile, opened before
+/// the first death, walks into its owner's storage through its view after
+/// it ([`super::sessiond::assert_view_reresolved`]). The next death, within
+/// the budget's window, finds the budget spent: vfsd tears the mount down without the driver,
 /// [`OWNERS`] is its empty synthetic directory again, [`DATA_DIR`] is not
 /// found and none of [`DECOY_SPELLINGS`] resolves, sessiond refuses an open
 /// of a profile that uses owner storage, and a `MOUNT` at [`OWNERS`], which
@@ -626,6 +628,9 @@ fn driver_death_phase(caps: &Caps)
     mount_data(caps, OWNERS);
     let mut driver = new_data_driver(authority, &seen)
         .expect("vfsd_driver_death: LIST_PROCESSES lists no new fatfs after the MOUNT");
+    let (session, view) = super::sessiond::open_with_view(caps, "vfsd_driver_death");
+    super::sessiond::assert_view_reresolved(view, "vfsd_driver_death");
+    let mut session = Some(session);
     let first_kill = Instant::now();
     for restart in 1..=restart_budget::RESTART_BURST
     {
@@ -647,6 +652,12 @@ fn driver_death_phase(caps: &Caps)
         if restart == 1
         {
             require_worker_reason(caps.logd_query);
+            super::sessiond::assert_view_reresolved(view, "vfsd_driver_death");
+            if let Some(session) = session.take()
+            {
+                session.close("vfsd_driver_death");
+            }
+            let _ = syscall::cap_delete(view);
         }
         let mut bytes = [0u8; 8];
         assert_stale(

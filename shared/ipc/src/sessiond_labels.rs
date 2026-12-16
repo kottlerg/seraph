@@ -299,13 +299,15 @@ pub const HOLD_NOTIFICATION_NAME: &str = "svctest.notification";
 /// give it an `EventQueue` of sessiond's.
 pub const HOLD_QUEUE_NAME: &str = "svctest.event-queue";
 
-/// Give svctest copies of a session's vfsd roots, in a services-layer image
+/// Give svctest copies of a session's roots, in a services-layer image
 /// only: under [`HOLD_ARG`], `data[0]` the nonce of the interface and
 /// `data[1]` the key of one of its sessions, which has not ended. Replies
-/// [`SUCCESS`] with `caps[0]` a copy of the session's vfsd root
-/// ([`VFSD_ROOT_NAME`]) and, when sessiond holds one, `caps[1]` a copy of
-/// its owner root, each derived from sessiond's, so the revoke that ends
-/// the session's endpoint ends them; [`UNKNOWN_INTERFACE`]; [`NO_SESSION`]
+/// [`SUCCESS`] with copies, in this order, of the session's vfsd root
+/// ([`VFSD_ROOT_NAME`]), its owner root, the leader's root its view service
+/// composed, and the launcher's SEND on the view service's request endpoint
+/// (`viewd_labels::RESOLVER_NAME`), each of them sessiond holds, each
+/// derived from sessiond's, so the revoke that ends the session's endpoints
+/// ends them; [`UNKNOWN_INTERFACE`]; [`NO_SESSION`]
 /// when the key names no live session of the interface. Without the argument
 /// every request is refused [`INVALID_ARGUMENT`], so svctest's phases can
 /// show a node capability of an ended session sessiond created dead.

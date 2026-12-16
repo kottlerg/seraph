@@ -61,7 +61,7 @@ use syscall_abi::{
 // below means, is specified in shared/ipc/README.md § Wire Stability; this
 // block keeps the per-namespace assignment, with the handshake each check
 // rides on. A namespace whose server serves through the request gate
-// (`gate`) has no version constant: sessiond_labels.
+// (`gate`) has no version constant: sessiond_labels, viewd_labels.
 //
 //   Handshake-checked at first contact (`data[0]` unless noted):
 //     FS_LABELS_VERSION     — fs_labels::FS_MOUNT             (vfsd ↔ fatfs),
@@ -203,6 +203,10 @@ pub const STOP_LABELS_VERSION: u32 = 3;
 pub mod stop_labels;
 
 pub mod sessiond_labels;
+
+pub mod viewd_labels;
+
+pub mod viewd_errors;
 
 /// Wire-protocol version of [`crashd_labels`]; bumped as the block comment
 /// above the label modules describes, which also lists its runtime check, if any.

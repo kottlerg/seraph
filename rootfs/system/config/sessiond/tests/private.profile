@@ -7,3 +7,4 @@ leader = program /system/tests/fixtures/programs/leader
 memory_max = 128M
 services_share = 8M
 private_image = yes
+view_system = yes

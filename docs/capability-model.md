@@ -991,7 +991,10 @@ session and that driver
 ([namespace-composition.md](../services/vfsd/docs/namespace-composition.md) § Per-session driver
 endpoints). sessiond's side of the vfsd endpoint is built too: it creates the endpoint at each
 session's start and revokes the parent at its end
-([services/sessiond/README.md](../services/sessiond/README.md)). The endpoints of logd and of
+([services/sessiond/README.md](../services/sessiond/README.md)). So are the view service's two
+endpoints, the namespace endpoint and the request endpoint, which sessiond creates for each session
+before its view service starts and whose originals it revokes at the session's end
+([services/viewd/README.md](../services/viewd/README.md)). The endpoints of logd and of
 server sessions are [#2159](https://github.com/kottlerg/seraph/issues/2159) and
 [#2137](https://github.com/kottlerg/seraph/issues/2137).
 
@@ -1025,8 +1028,8 @@ wherever the capability went:
   when the session next reaches it
   ([storage.md](storage.md) § Failure and Revocation Invariants).
 
-sessiond is the creator for the session's vfsd and logd endpoints and for the endpoints a server
-session declares, and vfsd for each fs driver a session's walks reach
+sessiond is the creator for the session's vfsd, logd and view service endpoints and for the
+endpoints a server session declares, and vfsd for each fs driver a session's walks reach
 ([session-supervision.md](session-supervision.md) § Per-session endpoints).
 [namespace-model.md](namespace-model.md) § Revocation makes the pattern a MUST for every system
 namespace server.

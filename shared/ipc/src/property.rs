@@ -2742,7 +2742,8 @@ pub(crate) fn client_gates_hold(opcode: u64, raw: u64, more: u16)
 /// The request gate's checks on `msg`, badged `badge`: each table of
 /// sessiond's, its service endpoint's, its stop endpoint's and its bootstrap
 /// endpoint's, vfsd's session-minter table, procmgr's app table and its
-/// handle table, and an fs driver's per-session endpoint table, decides it
+/// handle table, an fs driver's per-session endpoint table, and the view
+/// service's table, decides it
 /// as [`request_gate_holds`] says, a badge holding `shape`'s bytes 6 and 7 as
 /// rights too admitted as one without them, and `shape`'s bytes 2 to 5 read as
 /// two rights sets intersect as [`rights_intersect_holds`] says.
@@ -2756,6 +2757,7 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
     request_gate_holds(&crate::procmgr_labels::APP_TABLE, msg, badge, more);
     request_gate_holds(&crate::procmgr_labels::HANDLE_TABLE, msg, badge, more);
     request_gate_holds(&fs_labels::ENDPOINT_TABLE, msg, badge, more);
+    request_gate_holds(&crate::viewd_labels::TABLE, msg, badge, more);
     minter_requests_hold(msg, badge);
     fs_endpoint_requests_hold(msg);
     // Four session-minter requests carry no data word, so no input whose
@@ -2768,10 +2770,241 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
     {
         minter_requests_hold(msg, minter);
     }
+    // A request-endpoint request carries no badge in its words either: each
+    // is also checked on both request-endpoint badges.
+    viewd_requests_hold(msg, badge);
+    for holder in [
+        crate::viewd_labels::SESSIOND_BADGE,
+        crate::viewd_labels::RESOLVER_BADGE,
+    ]
+    {
+        viewd_requests_hold(msg, holder);
+    }
+    viewd_replies_hold(msg);
+    viewd_resolve_answer_in_place_holds(msg);
+    // The view service's requests built of the message's bytes: a name, and
+    // up to two set paths split where the shape says.
+    let bytes = msg.data_bytes();
+    let cut = usize::from(byte(shape, 1))
+        .min(crate::viewd_labels::SET_PATH_MAX.saturating_add(1))
+        .min(bytes.len());
+    let (first, second) = bytes.split_at(cut);
+    viewd_resolve_round_trip_holds(first);
+    viewd_resolve_round_trip_holds(bytes);
+    let paths = [first, second];
+    viewd_init_round_trip_holds(
+        msg.word(0) & crate::viewd_labels::VIEW_FLAGS,
+        paths
+            .get(..usize::from(byte(shape, 0)) % 3)
+            .unwrap_or_default(),
+        msg.caps().first().copied(),
+    );
     rights_intersect_holds(
         u16::from_le_bytes([byte(shape, 2), byte(shape, 3)]),
         u16::from_le_bytes([byte(shape, 4), byte(shape, 5)]),
     );
+}
+
+/// The view service's requests (`services/viewd/docs/ipc-interface.md`), on
+/// `msg` badged `badge`: a request [`viewd_labels::TABLE`] admits is read
+/// by its operation's decoder or refused `INVALID_ARGUMENT`, and what it
+/// reads is the request's own words: each name the name block
+/// [`view_block_at`] finds at its place, borrowed in place, and no word past
+/// the last block. A namespace request is left to `namespace_protocol`. That
+/// a request built is read back is [`viewd_init_round_trip_holds`]'s and
+/// [`viewd_resolve_round_trip_holds`]'s; the replies are
+/// [`viewd_replies_hold`]'s.
+pub(crate) fn viewd_requests_hold(msg: &IpcMessage, badge: u64)
+{
+    use crate::viewd_labels::{
+        COMMAND_NAME_MAX, SET_PATH_MAX, TABLE, VIEW_FLAGS, ViewOp, decode_init, decode_resolve,
+    };
+    let sent = IpcMessage { badge, ..*msg };
+    let Ok(admitted) = gate::gate_with(&TABLE, &sent, |_| {})
+    else
+    {
+        return;
+    };
+    let read = match admitted.op()
+    {
+        ViewOp::Init => decode_init(&admitted).map(|request| {
+            let mut at = 2;
+            let mut count = 0u64;
+            let mut placed = true;
+            for set in request.sets()
+            {
+                let block = view_block_at(&sent, at, SET_PATH_MAX);
+                placed &= block.is_some_and(|(name, _)| same(name, set));
+                at = block.map_or(at, |(_, next)| next);
+                count = count.saturating_add(1);
+            }
+            placed
+                && request.flags == sent.word(0)
+                && request.flags & !VIEW_FLAGS == 0
+                && count == sent.word(1)
+                && at == sent.word_count()
+                && request.owner_root == sent.caps().first().copied()
+        }),
+        ViewOp::Resolve => decode_resolve(&admitted).map(|name| {
+            view_block_at(&sent, 0, COMMAND_NAME_MAX)
+                .is_some_and(|(block, next)| same(block, name) && next == sent.word_count())
+        }),
+        ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward => Ok(true),
+    };
+    match read
+    {
+        Ok(placed) => assert!(placed, "a view-service request was not read in place"),
+        Err(code) => assert!(
+            code == crate::viewd_errors::INVALID_ARGUMENT,
+            "a view-service request was refused with another code"
+        ),
+    }
+}
+
+/// The name block at word `at` of `req` as the view service reads one: the
+/// name [`block_at`] finds there, the bytes after it to the end of its last
+/// word all zero, and the word after that word; else `None`.
+fn view_block_at(req: &IpcMessage, at: usize, max: usize) -> Option<(&[u8], usize)>
+{
+    let name = block_at(req, at, max)?;
+    let first = at.saturating_add(1);
+    let next = first.saturating_add(name.len().div_ceil(WORD));
+    let padding = req
+        .data_bytes()
+        .get(first.saturating_mul(WORD).saturating_add(name.len())..next.saturating_mul(WORD))?;
+    padding.iter().all(|&b| b == 0).then_some((name, next))
+}
+
+/// An `INIT` of `flags`, `sets` and `owner_root` that
+/// `viewd_labels::InitRequest::new` takes is admitted on sessiond's badge
+/// and read back as it was built.
+pub(crate) fn viewd_init_round_trip_holds(flags: u64, sets: &[&[u8]], owner_root: Option<u64>)
+{
+    use crate::viewd_labels::{InitRequest, SESSIOND_BADGE, TABLE, decode_init, init_message};
+    let Some(request) = InitRequest::new(flags, sets, owner_root)
+    else
+    {
+        return;
+    };
+    let msg = IpcMessage {
+        badge: SESSIOND_BADGE,
+        ..init_message(&request)
+    };
+    assert!(
+        gate::gate_with(&TABLE, &msg, |_| {}).is_ok_and(|admitted| {
+            decode_init(&admitted).is_ok_and(|read| {
+                read.flags == flags
+                    && read.owner_root == owner_root
+                    && read.sets().count() == sets.len()
+                    && read
+                        .sets()
+                        .zip(sets)
+                        .all(|(read, set)| same_bytes(read, set))
+            })
+        }),
+        "an INIT was not read back as it was built"
+    );
+}
+
+/// A `RESOLVE_COMMAND` of `name` is built exactly when `name` is 1 to
+/// `COMMAND_NAME_MAX` bytes, and one built is admitted on a launcher's badge
+/// and read back as it was built.
+pub(crate) fn viewd_resolve_round_trip_holds(name: &[u8])
+{
+    use crate::viewd_labels::{
+        COMMAND_NAME_MAX, RESOLVER_BADGE, TABLE, decode_resolve, resolve_message,
+    };
+    let Some(msg) = resolve_message(name)
+    else
+    {
+        assert!(
+            name.is_empty() || name.len() > COMMAND_NAME_MAX,
+            "a RESOLVE_COMMAND of a name in range was not built"
+        );
+        return;
+    };
+    let msg = IpcMessage {
+        badge: RESOLVER_BADGE,
+        ..msg
+    };
+    assert!(
+        gate::gate_with(&TABLE, &msg, |_| {}).is_ok_and(|admitted| {
+            decode_resolve(&admitted).is_ok_and(|read| same_bytes(read, name))
+        }),
+        "a RESOLVE_COMMAND was not read back as it was built"
+    );
+}
+
+/// A reply `viewd_labels::ResolveAnswer::from_reply` reads is read in place:
+/// `SUCCESS`, the flags word of known flags, the pin and the seal hash from
+/// their words, the identifier's and the entry's name blocks at their places,
+/// each zero-padded ([`view_block_at`]), no word after them, and the caps the
+/// flags call for. That the reply read is the one built is
+/// [`viewd_replies_hold`]'s.
+pub(crate) fn viewd_resolve_answer_in_place_holds(reply: &IpcMessage)
+{
+    use crate::procmgr_labels::{
+        APP_DIGEST_WORDS, CREATE_APP_ENTRY_MAX, CREATE_APP_IDENTIFIER_MAX,
+    };
+    use crate::viewd_labels::{RESOLVED_INTERPRETED, ResolveAnswer};
+    let Some(answer) = ResolveAnswer::from_reply(reply)
+    else
+    {
+        return;
+    };
+    let digest_at = |digest: &[u8; 64], first: usize| {
+        digest.chunks(WORD).enumerate().all(|(i, chunk)| {
+            u64::from_le_bytes(padded(chunk)) == reply.word(first.saturating_add(i))
+        })
+    };
+    let names = 1 + 2 * APP_DIGEST_WORDS;
+    let identifier = view_block_at(reply, names, CREATE_APP_IDENTIFIER_MAX);
+    let entry = identifier.and_then(|(_, next)| view_block_at(reply, next, CREATE_APP_ENTRY_MAX));
+    let flags = reply.word(0);
+    let caps = if answer.interpreted { 2 } else { 1 };
+    assert!(
+        reply.label == crate::viewd_errors::SUCCESS
+            && flags & !RESOLVED_INTERPRETED == 0
+            && answer.interpreted == (flags != 0)
+            && digest_at(&answer.pin, 1)
+            && digest_at(&answer.seal_hash, 1 + APP_DIGEST_WORDS)
+            && identifier.is_some_and(|(name, _)| same(name, answer.identifier))
+            && entry.is_some_and(|(name, next)| {
+                same(name, answer.entry) && next == reply.word_count()
+            })
+            && reply.caps().len() == caps,
+        "a resolve answer was not read in place"
+    );
+}
+
+/// The view service's replies: a reply `viewd_labels::ResolveAnswer` or
+/// `viewd_labels::InitAnswer` reads is the reply of the answer it reads.
+pub(crate) fn viewd_replies_hold(msg: &IpcMessage)
+{
+    use crate::viewd_labels::{InitAnswer, ResolveAnswer};
+    if let Some(answer) = ResolveAnswer::from_reply(msg)
+    {
+        let caps = msg.caps();
+        let same = answer
+            .reply(caps.first().copied().unwrap_or(0), caps.get(1).copied())
+            .is_some_and(|reply| {
+                reply.label == msg.label
+                    && same_words(reply.words(), msg.words())
+                    && same_words(reply.caps(), caps)
+            });
+        assert!(
+            same,
+            "a resolve answer was not the reply of the answer it read"
+        );
+    }
+    if let Some((answer, root)) = InitAnswer::from_reply(msg)
+    {
+        let reply = answer.reply(root);
+        assert!(
+            same_words(reply.words(), msg.words()) && same_words(reply.caps(), msg.caps()),
+            "an init answer was not the reply of the answer it read"
+        );
+    }
 }
 
 /// vfsd's session-minter requests and replies
@@ -5739,6 +5972,56 @@ mod tests
             let mut name = [0u8; NAME_MAX];
             m.label == 0 && unpack_job_entry(m.words(), 0, &mut name).is_some()
         }));
+    }
+
+    // Defect caught: seeds that no longer reach the view service's INIT and
+    // RESOLVE_COMMAND decoders on their kinds, a node cap's row, or its
+    // answers, so the search starts from no input they read.
+    #[test]
+    fn the_seeds_reach_the_view_service_rows_and_decoders()
+    {
+        use crate::viewd_labels::{
+            InitAnswer, RESOLVER_BADGE, ResolveAnswer, SESSIOND_BADGE, TABLE, ViewOp, decode_init,
+            decode_resolve,
+        };
+        let seeds: Vec<IpcMessage> = named_seeds()
+            .iter()
+            .map(|(_, bytes)| input_message(bytes))
+            .collect();
+        let admitted = |m: &IpcMessage, badge: u64, op: ViewOp| {
+            let m = IpcMessage { badge, ..*m };
+            crate::gate::gate_with(&TABLE, &m, |_| {}).is_ok_and(|admitted| {
+                admitted.op() == op
+                    && match op
+                    {
+                        ViewOp::Init => decode_init(&admitted).is_ok(),
+                        ViewOp::Resolve => decode_resolve(&admitted).is_ok(),
+                        ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward => true,
+                    }
+            })
+        };
+        assert!(
+            seeds
+                .iter()
+                .any(|m| admitted(m, SESSIOND_BADGE, ViewOp::Init))
+        );
+        assert!(
+            seeds
+                .iter()
+                .any(|m| admitted(m, RESOLVER_BADGE, ViewOp::Resolve))
+        );
+        // `request_gates_hold` reads the badge from `data[0]`.
+        assert!(
+            seeds
+                .iter()
+                .any(|m| admitted(m, word_of(m, 0), ViewOp::Lookup))
+        );
+        assert!(
+            seeds
+                .iter()
+                .any(|m| ResolveAnswer::from_reply(m).is_some_and(|a| a.interpreted))
+        );
+        assert!(seeds.iter().any(|m| InitAnswer::from_reply(m).is_some()));
     }
 
     /// The seeds of the fuzz target `ipc`, each with its file name.

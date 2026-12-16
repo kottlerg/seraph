@@ -382,6 +382,21 @@ pub(crate) fn leader_reading(value: &str) -> Option<Leader<'_>>
     leader_of_reading([next(), next(), next(), next()])
 }
 
+/// Whether `value` is a `sets` list by the formats document: 1 to
+/// `viewd_labels::SETS_MAX` words, each an absolute install path ending
+/// `.set` of at most `viewd_labels::SET_PATH_MAX` bytes, no two the same.
+fn sets_reading(value: &str) -> bool
+{
+    let each = words(value).enumerate().all(|(at, path)| {
+        path.len() <= ipc::viewd_labels::SET_PATH_MAX
+            && path.ends_with(b".set")
+            && objsig::name_is_install_path(path)
+            && !words(value).take(at).any(|earlier| earlier == path)
+    });
+    let count = words(value).count();
+    each && (1..=ipc::viewd_labels::SETS_MAX).contains(&count)
+}
+
 /// [`profile::leader`] reads `value` as [`leader_reading`] does, and its
 /// four words as [`leader_of_holds`] states.
 pub(crate) fn leader_holds(value: &str)
@@ -441,6 +456,8 @@ fn profile_key(key: &str) -> Option<usize>
         "hangup_grace" => 8,
         "private_image" => 9,
         "debug_opt_out" => 10,
+        "sets" => 11,
+        "view_system" => 12,
         _ => return None,
     })
 }
@@ -574,6 +591,13 @@ fn profile_value_reading<'a>(
             Some(private) => fields.private_image = private,
             None => return Err(ErrorKind::Value("private_image")),
         },
+        "sets" if sets_reading(value) => fields.sets = value,
+        "sets" => return Err(ErrorKind::Value("sets")),
+        "view_system" => match yes_no(value)
+        {
+            Some(system) => fields.view_system = system,
+            None => return Err(ErrorKind::Value("view_system")),
+        },
         _ => match yes_no(value)
         {
             Some(opt_out) => fields.debug_opt_out = Some(opt_out),
@@ -622,6 +646,8 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         hangup_grace_ms,
         private_image,
         debug_opt_out,
+        sets,
+        view_system,
     } = *a;
     lines.iter().eq(b.lines.iter())
         && leader == b.leader
@@ -635,6 +661,8 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         && hangup_grace_ms == b.hangup_grace_ms
         && private_image == b.private_image
         && debug_opt_out == b.debug_opt_out
+        && sets == b.sets
+        && view_system == b.view_system
 }
 
 /// The profile `fields` state by the formats document's rules that span keys, in its
@@ -688,6 +716,8 @@ pub(crate) fn profile_finish_reading<'a>(
         hangup_grace_ms: fields.hangup_grace_ms,
         private_image: fields.private_image,
         debug_opt_out: fields.debug_opt_out.unwrap_or(true),
+        sets: fields.sets,
+        view_system: fields.view_system,
     })
 }
 

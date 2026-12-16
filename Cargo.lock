@@ -1512,6 +1512,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "viewd"
+version = "0.1.6"
+dependencies = [
+ "crypto",
+ "ipc",
+ "namespace-protocol",
+ "objsig",
+ "recv-pool",
+ "syscall",
+ "syscall-abi",
+ "viewd-compose",
+]
+
+[[package]]
+name = "viewd-compose"
+version = "0.1.6"
+dependencies = [
+ "objsig",
+]
+
+[[package]]
 name = "virtio-blk"
 version = "0.1.6"
 dependencies = [

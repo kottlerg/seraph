@@ -85,9 +85,10 @@ only interface through which a person starts a program:
   uses owner storage, so sessiond opens none of their sessions while no mount is at `/data/owners`,
   and the loss of that mount hangs up every session that holds owner storage (§ Session end).
 - Each session has a view service, which sessiond creates in the session's services node before the
-  leader and initialises with the session's vfsd root, its owner's root, charge-only handles of the
-  session-scratch node and the jobs node, the profile's sets and its view settings
-  ([services/viewd/README.md](../services/viewd/README.md)). It composes the session view,
+  leader and initialises with the session's vfsd root, its owner's root when the session uses owner
+  storage (for a profile with `persist = none`, `VIEW_OWNER_IN_MEMORY` and no owner root),
+  charge-only handles of the session-scratch node and the jobs node, the profile's sets and its view
+  settings ([services/viewd/README.md](../services/viewd/README.md)). It composes the session view,
   `/apps`, `/commands`, `/files` and `/settings`, its in-memory `/temp`, `/runtime` and the
   leader's `/scratch`, a read-only `/programs` for a leader that is a program, and a read-only
   `/system` when the profile sets `view_system`;

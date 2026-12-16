@@ -25,10 +25,12 @@ use objsig::{Role, RoleSet, Signed, Usage, trailer};
 // lists.
 const _: () = assert!(ipc::procmgr_labels::READ_APP_FILE_PATH_MAX == ident::PATH_MAX);
 
-/// How long one app request may wait, in all, on the servers its caps name:
-/// 30 s from its start. Each call it makes on them is given what remains, at
-/// most `per_call_ms` ([`Deadline::call_timeout`]), so a client whose server
-/// answers slowly holds a request worker for this long at most.
+/// How long one app request, or one request on a signed statement
+/// (`OPEN_INDEX`, `READ_MEMBER`, `TRUST_EXTEND`), may wait, in all, on the
+/// servers its caps name: 30 s from its start. Each call it makes on them is
+/// given what remains, at most `per_call_ms` ([`Deadline::call_timeout`]), so a
+/// client whose server answers slowly holds a request worker for this long at
+/// most.
 pub const APP_REQUEST_DEADLINE_MS: u64 = 30_000;
 
 /// The longest record procmgr reads in a seal's trailer: its header, signed

@@ -5,7 +5,8 @@
 
 //! procmgr's bound on the requests that wait on servers their senders chose
 //! (`CREATE_FROM_FILE`, `READ_VERIFIED`, `READ_APP_FILE`, `CREATE_FROM_APP`,
-//! `SNAPSHOT`, `CHECKPOINT`; services/procmgr/docs/ipc-interface.md
+//! `SNAPSHOT`, `CHECKPOINT`, `OPEN_INDEX`, `READ_MEMBER`, `TRUST_EXTEND`;
+//! services/procmgr/docs/ipc-interface.md
 //! § Requests that wait on a sender's server): one per sender and
 //! `process_table::client_waits::WAITS_MAX` in all, one place of which is kept
 //! for the fatal services (`process_table::client_waits::OTHERS_MAX`), so one

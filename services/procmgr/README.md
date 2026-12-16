@@ -506,12 +506,14 @@ for a sender other than the fatal services when the whole read passes `FILE_REQU
 ([docs/ipc-interface.md](docs/ipc-interface.md) § Label 13: `CREATE_FROM_FILE`). An app read
 (`READ_APP_FILE`) and a create from an app (`CREATE_FROM_APP`) wait on the directory servers their
 sender chose in the same way, each call bounded by what remains of the request's 30 s deadline
-(`APP_REQUEST_DEADLINE_MS`) as well. A `SNAPSHOT` or a `CHECKPOINT` holds one worker, and the
-target's address space, for its capture, and waits on the account the sender presents, each call on
-it bounded at `ACCOUNT_CALL_TIMEOUT_MS` (10 s). A sender has one of these six requests in flight at
-most (a `CHECKPOINT` counted under the process its handle names), and three wait on servers their
-senders chose in all, so they never take the last worker, two at most from senders other than the
-fatal services, so they never take the place kept for the fatal services (recorded at their create,
+(`APP_REQUEST_DEADLINE_MS`) as well, and so do an index's open (`OPEN_INDEX`), a member's read
+(`READ_MEMBER`) and a trust extension (`TRUST_EXTEND`) on the directory of a signed statement, under
+the same deadline. A `SNAPSHOT` or a `CHECKPOINT` holds one worker, and the target's address space,
+for its capture, and waits on the account the sender presents, each call on it bounded at
+`ACCOUNT_CALL_TIMEOUT_MS` (10 s). A sender has one of these nine requests in flight at most (a
+`CHECKPOINT` counted under the process its handle names), and three wait on servers their senders
+chose in all, so they never take the last worker, two at most from senders other than the fatal
+services, so they never take the place kept for the fatal services (recorded at their create,
 `CREATE_FATAL`), and one at most from a process tree, its trees served in the order they were
 refused; a request past a bound is refused `BUSY` with its caps, and its caller sends it
 again after a pause (`process_table::client_waits`;

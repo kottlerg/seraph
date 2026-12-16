@@ -298,21 +298,23 @@ service executes as built, since procmgr verified it.
   (`FILE_CAP_CALL_TIMEOUT_MS` in `services/procmgr/src/image.rs`), within one deadline for a file
   create or a verified read of a sender other than the fatal services (`FILE_REQUEST_DEADLINE_MS`
   in `services/procmgr/process-table/src/client_waits.rs`), each app request's calls on the
-  app's directories, a read's or a create's, within one deadline for the request
+  app's directories, a read's or a create's, and each signed statement request's calls on the
+  statement's directory, within one deadline for the request
   (`APP_REQUEST_DEADLINE_MS` in `services/procmgr/process-table/src/app_read.rs`), and its calls on
   a snapshot's account (`ACCOUNT_CALL_TIMEOUT_MS` in `services/procmgr/src/snapshot.rs`); svcmgr's
   emergency writes to the serial driver (`services/svcmgr/src/emergency.rs`); and every log call
   (`LOG_CALL_TIMEOUT_MS` in `shared/log/src/lib.rs`). (3) Each per-client resource is bounded: a
   process's registered threads in procmgr (`REGISTERED_THREADS_MAX`, refused in
   `services/procmgr/process-table/src/threads.rs`), its requests in flight that wait on servers its
-  sender chose, file creates, verified reads, reads and creates from an app, and snapshots and
-  checkpoints, which call an account the sender presents, one per sender and three in all, so
-  they never hold every request worker, of which senders other than the fatal services
-  (system-reserve drivers and services among them) hold two at most, so they never hold off a
-  fatal service, which procmgr records at its create (`WAITS_MAX` and `OTHERS_MAX` in
-  `services/procmgr/process-table/src/client_waits.rs`), and the senders of one process tree, a
-  session or a process a fatal service created with all it creates, one, a freed place going to the
-  trees refused one oldest first, so no tree holds another's request off past one request of each
+  sender chose, file creates, verified reads, reads and creates from an app, a statement's reads
+  and trust extensions, and snapshots and checkpoints, which call an account the sender presents,
+  one per sender and three in all, so they never hold every request worker, of which senders
+  other than the fatal services (system-reserve drivers and services among them) hold two at most,
+  so they never hold off a fatal service, which procmgr records at its create (`WAITS_MAX` and
+  `OTHERS_MAX` in `services/procmgr/process-table/src/client_waits.rs`), and the senders of one
+  process tree, a session or a process a fatal service created with all it creates, one, a freed
+  place going to the trees refused one oldest first, so no tree holds another's request off past one
+  request of each
   tree queued before it (`ClientWaits` in the same file), a device's DMA mappings in devmgr
   (`MAX_MAPPINGS_PER_DEVICE` in `services/devmgr/firmware/src/dma.rs`), the drivers a session
   reaches on endpoints of its own in vfsd (`MAX_SESSION_DRIVERS` in

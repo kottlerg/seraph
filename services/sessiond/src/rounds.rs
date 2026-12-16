@@ -69,7 +69,7 @@ impl Named
 
     /// These entries with the test seeds `seeds`, by their index in
     /// `sessiond_labels::TEST_SEEDS`, 0 for one not held.
-    pub const fn with_test_seeds(self, seeds: [u64; sl::TEST_SEEDS.len()]) -> Self
+    pub fn with_test_seeds(self, seeds: [u64; sl::TEST_SEEDS.len()]) -> Self
     {
         Self {
             test_seeds: seeds,

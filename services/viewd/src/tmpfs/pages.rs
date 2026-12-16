@@ -89,6 +89,8 @@ pub(crate) struct Pages
     window: PageWindow,
     /// The charge-only handle of the node the pages are charged to.
     handle: u64,
+    /// The `fs_errors` code a take answers when the window is full.
+    full: u64,
     /// The `fs_errors` code of the last take refused since
     /// [`Self::take_refusal`] last read it.
     refusal: Option<u64>,
@@ -96,19 +98,22 @@ pub(crate) struct Pages
 
 impl Pages
 {
-    /// Pages charged through `handle`, mapped into `window`.
-    pub(crate) const fn new(window: PageWindow, handle: u64) -> Self
+    /// Pages charged through `handle`, mapped into `window`; a take past
+    /// the window is refused `full`.
+    pub(crate) const fn new(window: PageWindow, handle: u64, full: u64) -> Self
     {
         Self {
             window,
             handle,
+            full,
             refusal: None,
         }
     }
 
     /// The `fs_errors` code that refused the last take since this was last
-    /// called, as `request_page` or the window's map answered it, or
-    /// `TOO_MANY_OPEN` when the `CSpace` could not hold the grant; `None`
+    /// called, as `request_page` or the window's map answered it, the
+    /// store's `full` code when the window is full, or `TOO_MANY_OPEN` when
+    /// the `CSpace` could not hold the grant; `None`
     /// when none was refused. Clears it.
     pub(crate) fn take_refusal(&mut self) -> Option<u64>
     {
@@ -142,7 +147,16 @@ impl Pages
             Err(code) =>
             {
                 release_page(grant);
-                self.refusal = Some(code);
+                self.refusal = Some(
+                    if code == ipc::fs_errors::TOO_MANY_OPEN
+                    {
+                        self.full
+                    }
+                    else
+                    {
+                        code
+                    },
+                );
                 None
             }
         }

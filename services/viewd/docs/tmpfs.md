@@ -34,8 +34,8 @@ The rules a tree keeps (`services/viewd/tmpfs/src/lib.rs`):
 - **Ids.** A node is named by its tree (bits 32 to 39 of its node id), its slot (bits 0 to 15) and
   the slot's generation (bits 16 to 31). A removed node's slot takes the next generation, so a cap
   on it names nothing, and a slot whose generation is spent is never used again.
-- **Bounds.** A create past the node bound is refused `NO_SPACE`, a page past the page bound
-  `NO_SPACE`, and a page the node's max refuses `LIMIT`. A refused write
+- **Bounds.** A create past the node bound is refused `NO_SPACE`, a page past the page bound or
+  past its store's window `NO_SPACE`, and a page the node's max refuses `LIMIT`. A refused write
   or truncate leaves the file's bytes and size as they were.
 - **Files.** A file reads as the bytes written to it, and as zeros where no write reached below
   its size; no page is held past its end. A file holds at most `FILE_PAGES_MAX` pages.
@@ -58,10 +58,15 @@ carries the two handles ([ipc-interface.md](ipc-interface.md) § Label 1: `INIT`
   charged where the leader's own memory is.
 
 A tree page past a node's max is refused, and the request that needed it answers `LIMIT`, changing
-nothing; a page memmgr refuses for want of memory answers `OUT_OF_MEMORY` (fs-driver-protocol.md
-§ Refusals: memory, bounds, and failures). The tmpfs sessions and their opens are charged
-to each client's own node, through the charge-only handle its `FS_SESSION` carries, as every
-filesystem driver charges them ([services/fs/session/README.md](../../fs/session/README.md)).
+nothing. Each tree store maps its pages into a window of the view service's address space,
+`TREE_WINDOW_PAGES` (1 GiB): one for the trees charged to the session-scratch node, one for
+`/scratch`. A node whose max is above its window, or unset, is bound by the window instead, and a
+tree page past it answers `NO_SPACE`, as a tree's own bounds do
+([docs/limits.md](../../../docs/limits.md) § Other services). A page memmgr refuses for want of
+memory answers `OUT_OF_MEMORY` (fs-driver-protocol.md § Refusals: memory, bounds, and failures). The
+tmpfs sessions and their opens are charged to each client's own node, through the charge-only handle
+its `FS_SESSION` carries, as every filesystem driver charges them
+([services/fs/session/README.md](../../fs/session/README.md)).
 
 Each grant the view service holds takes a slot of its `CSpace`, so the tmpfs thread holds the
 `CSpace` 64 slots above its use before it takes a page, and tops it up by 256 slots from the view

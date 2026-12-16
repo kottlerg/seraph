@@ -51,13 +51,15 @@ use namespace_protocol::{NamespaceRights, NodeId, OpenRef};
 
 use self::pages::{OwnerStorage, Pages, Trees};
 
-/// Pages each window of viewd's address space a tmpfs store maps into
-/// reserves at most: the trees' windows bound the pages the trees hold at
-/// once, which their nodes' maxes bound below that.
+/// Pages each tree window of viewd's address space reserves: the pages
+/// its trees hold at once, the node's max binding first while it is below
+/// the window, and a page past the window refused `NO_SPACE`
+/// (docs/limits.md).
 const TREE_WINDOW_PAGES: u64 = 1 << 18;
 
 /// Pages the window of the session pages and the window of the session index
-/// each reserve at most.
+/// each reserve, a session or an open past either refused `TOO_MANY_OPEN`
+/// (docs/limits.md).
 const SESSION_WINDOW_PAGES: u64 = 1 << 12;
 
 /// What a success reply left in the reply slot hands the client, undone when
@@ -110,8 +112,8 @@ impl Tmpfs
         let window = |pages| PageWindow::reserve(pages, aspace);
         let [scratch, jobs] = charges;
         let trees = Trees::new(
-            Pages::new(window(TREE_WINDOW_PAGES), scratch),
-            Pages::new(window(TREE_WINDOW_PAGES), jobs),
+            Pages::new(window(TREE_WINDOW_PAGES), scratch, ipc::fs_errors::NO_SPACE),
+            Pages::new(window(TREE_WINDOW_PAGES), jobs, ipc::fs_errors::NO_SPACE),
             owner,
         )
         .map_err(|code| {
@@ -126,7 +128,11 @@ impl Tmpfs
             trees: Mutex::new(trees),
             sessions: Mutex::new(Sessions::new(
                 window(SESSION_WINDOW_PAGES),
-                Pages::new(window(SESSION_WINDOW_PAGES), scratch),
+                Pages::new(
+                    window(SESSION_WINDOW_PAGES),
+                    scratch,
+                    ipc::fs_errors::TOO_MANY_OPEN,
+                ),
             )),
             copy_va,
         }));

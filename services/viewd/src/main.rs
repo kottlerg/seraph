@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/viewd/src/main.rs
+
+//! viewd: the view service of one session (services/viewd/README.md,
+//! docs/namespace-model.md § Session view).
+//!
+//! sessiond creates one per session, in the session's services node, before
+//! the session's leader, with the session's vfsd root as its namespace root,
+//! and hands it its two endpoints in named bootstrap rounds:
+//! [`REQUEST_NAME`], the RECV of the request endpoint, on which sessiond's
+//! `INIT` and the launchers' `RESOLVE_COMMAND` arrive, and
+//! [`NAMESPACE_NAME`], the namespace endpoint, whose node caps viewd mints
+//! and serves. `INIT` names the session's sets, its view flags and its
+//! owner root; viewd reads the sets through procmgr's verified read,
+//! composes them (`viewd_compose`), logs every row and name the
+//! composition refuses, and answers with the leader's root, a node cap on the
+//! root of the view (`tree`).
+//!
+//! Every request passes the request gate on `viewd_labels::TABLE` before a
+//! handler sees it; one admitted on the endpoint its operation is not served
+//! on (`ViewOp::endpoint`) is refused as of the wrong kind.
+//!
+//! # Threads and locks
+//!
+//! The main thread is the request endpoint's one receiver. Once `INIT` has
+//! composed the view, [`NAMESPACE_THREADS`] threads receive on the
+//! namespace endpoint. The view is read-only after `INIT`; the one lock is
+//! the forwarded entries' table (`tree::Forwards`), held for a lookup or an
+//! insert in it and never across a call. Each thread calls on its own IPC
+//! buffer.
+
+mod resolve;
+mod sets;
+mod tree;
+mod walk;
+
+use ipc::gate::{Admitted, REQUEST_REFUSED, Refusal, gate};
+use ipc::serve::{Reply, next_request};
+use ipc::viewd_labels::{self as vl, Endpoint, ViewOp};
+use ipc::{IpcMessage, viewd_errors};
+use namespace_protocol::{NamespaceRights, NodeId};
+
+use crate::tree::Viewd;
+
+/// The bootstrap name of the request endpoint's RECV.
+const REQUEST_NAME: &str = "viewd.request";
+
+/// The bootstrap name of the namespace endpoint, which viewd receives on and
+/// mints its node caps from.
+const NAMESPACE_NAME: &str = "viewd.namespace";
+
+/// The threads that receive on the namespace endpoint: one walk may wait on
+/// a forward for up to [`tree::FORWARD_TIMEOUT_MS`] while the other serves.
+const NAMESPACE_THREADS: usize = 2;
+
+/// The rights of the leader's root: every right a node of the view can
+/// carry; each entry's own ceiling narrows them.
+const LEADER_RIGHTS: NamespaceRights = NamespaceRights::from_raw(
+    namespace_protocol::rights::DEFINED_MASK & !namespace_protocol::rights::ADMIN,
+);
+
+// A command name the request carries is one name of `/commands`.
+const _: () = assert!(vl::COMMAND_NAME_MAX == namespace_protocol::MAX_NAME_LEN);
+
+fn main() -> !
+{
+    std::os::seraph::log::register_name(b"viewd");
+    let (Some(request), Some(namespace)) = (
+        std::os::seraph::bootstrap_cap(REQUEST_NAME),
+        std::os::seraph::bootstrap_cap(NAMESPACE_NAME),
+    )
+    else
+    {
+        std::os::seraph::log!(error: "no endpoint ({REQUEST_NAME}, {NAMESPACE_NAME})");
+        syscall::thread_exit();
+    };
+    serve_requests(request, namespace)
+}
+
+/// The refusal of a request admitted on the endpoint its operation is not
+/// served on.
+fn wrong_kind() -> IpcMessage
+{
+    IpcMessage::builder(REQUEST_REFUSED)
+        .word(0, Refusal::WrongKind.code())
+        .build()
+}
+
+/// Delete each of `caps`, the request's, which no handler keeps.
+fn delete_caps(caps: &[u64])
+{
+    for &cap in caps
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+}
+
+/// Serve the request endpoint `request` for viewd's lifetime: `INIT`
+/// once, then `RESOLVE_COMMAND`. A receive that keeps failing exits viewd
+/// (`ipc::recv_guard`), and sessiond ends the session.
+fn serve_requests(request: u64, namespace: u64) -> !
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
+    let mut reply = Reply::new();
+    let mut viewd: Option<&'static Viewd> = None;
+    loop
+    {
+        // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
+        let msg = match unsafe { next_request(request, &mut reply, ipc_buf) }
+        {
+            Ok(msg) => msg,
+            Err(e) =>
+            {
+                guard.on_failure(e);
+                continue;
+            }
+        };
+        guard.on_success();
+        match gate(&vl::TABLE, &msg)
+        {
+            Ok(admitted) => answer(&admitted, &mut viewd, namespace, ipc_buf, &mut reply),
+            Err(refused) => reply.set(refused.reply()),
+        }
+    }
+}
+
+/// Answer the request `admitted` on the request endpoint into `reply`:
+/// `INIT` sets `viewd` and starts the namespace threads on
+/// `namespace`.
+#[inline(never)]
+fn answer(
+    admitted: &Admitted<'_, ViewOp>,
+    viewd: &mut Option<&'static Viewd>,
+    namespace: u64,
+    ipc_buf: *mut u64,
+    reply: &mut Reply,
+)
+{
+    if admitted.op().endpoint() != Endpoint::Request
+    {
+        delete_caps(admitted.caps());
+        reply.set(wrong_kind());
+        return;
+    }
+    match (admitted.op(), *viewd)
+    {
+        (ViewOp::Init, Some(_)) =>
+        {
+            delete_caps(admitted.caps());
+            reply.set_status(viewd_errors::ALREADY_INIT);
+        }
+        (ViewOp::Init, None) =>
+        {
+            match vl::decode_init(admitted).and_then(|init| init_view(&init, namespace))
+            {
+                Ok((started, answer)) =>
+                {
+                    *viewd = Some(started);
+                    reply.set_or_delete_caps(answer);
+                    start_namespace_threads(started, namespace);
+                }
+                Err(code) =>
+                {
+                    delete_caps(admitted.caps());
+                    reply.set_status(code);
+                }
+            }
+        }
+        (ViewOp::Resolve, None) => reply.set_status(viewd_errors::NOT_INIT),
+        (ViewOp::Resolve, Some(viewd)) => resolve_into(admitted, viewd, ipc_buf, reply),
+        // `Endpoint::Request` holds only the two operations above.
+        (ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward, _) =>
+        {
+            reply.set(wrong_kind());
+        }
+    }
+}
+
+/// Answer the `RESOLVE_COMMAND` `admitted` on `viewd`'s view into
+/// `reply`.
+#[inline(never)]
+fn resolve_into(
+    admitted: &Admitted<'_, ViewOp>,
+    viewd: &Viewd,
+    ipc_buf: *mut u64,
+    reply: &mut Reply,
+)
+{
+    match vl::decode_resolve(admitted)
+        .and_then(|name| resolve::resolve(viewd, name.as_bytes(), ipc_buf))
+    {
+        Ok(answer) => reply.set_or_delete_caps(answer),
+        Err(code) => reply.set_status(code),
+    }
+}
+
+/// Compose the view `init` names and mint the leader's root on
+/// `namespace`: the view, kept for viewd's lifetime, and the `INIT`
+/// reply; the error code otherwise. The view keeps `init`'s owner root.
+fn init_view(init: &vl::InitRequest, namespace: u64) -> Result<(&'static Viewd, IpcMessage), u64>
+{
+    let composed = sets::compose(init.sets())?;
+    let view = composed.view;
+    for notice in view.notices()
+    {
+        sets::log_notice(notice, &composed.paths);
+    }
+    let answer = vl::InitAnswer {
+        apps: view.apps().len() as u64,
+        commands: view.commands().len() as u64,
+        refused: view
+            .notices()
+            .iter()
+            .filter(|n| sets::is_refused_row(n))
+            .count() as u64,
+    };
+    let root = syscall::cap_derive_badge(
+        namespace,
+        syscall_abi::RIGHTS_EP_SEND_GRANT,
+        namespace_protocol::pack(NodeId::ROOT, LEADER_RIGHTS),
+    )
+    .map_err(|_| viewd_errors::OUT_OF_MEMORY)?;
+    std::os::seraph::log!(
+        "view of {} sets: {} apps, {} commands, {} rows refused",
+        composed.paths.len(),
+        answer.apps,
+        answer.commands,
+        answer.refused
+    );
+    let viewd = Viewd::new(
+        view,
+        composed.stores,
+        init.flags,
+        init.owner_root,
+        namespace,
+    );
+    Ok((Box::leak(Box::new(viewd)), answer.reply(root)))
+}
+
+/// Start the namespace endpoint's receivers on `viewd`'s view; a thread that
+/// cannot be made is logged, and the rest serve.
+fn start_namespace_threads(viewd: &'static Viewd, namespace: u64)
+{
+    let started = (0..NAMESPACE_THREADS)
+        .filter(|_| {
+            std::thread::Builder::new()
+                .spawn(move || tree::serve_namespace(viewd, namespace))
+                .inspect_err(|e| std::os::seraph::log!(error: "namespace thread not started: {e}"))
+                .is_ok()
+        })
+        .count();
+    if started == 0
+    {
+        std::os::seraph::log!(error: "no namespace thread started: the view answers no walk");
+    }
+}

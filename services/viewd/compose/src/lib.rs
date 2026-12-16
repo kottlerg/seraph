@@ -405,7 +405,7 @@ pub fn store_of(set_path: &[u8]) -> Option<&[u8]>
 pub fn store_dir(store: &[u8], seal_hash: &Digest) -> Vec<u8>
 {
     let name = directory_name(seal_hash);
-    let mut path = Vec::with_capacity(store.len() + 1 + name.len());
+    let mut path = Vec::with_capacity(store.len().saturating_add(1).saturating_add(name.len()));
     path.extend_from_slice(store);
     path.push(b'/');
     path.extend_from_slice(&name);
@@ -421,7 +421,12 @@ pub fn settings_path(pin: &Pin, identifier: &[u8]) -> Vec<u8>
     // A pin and a digest are each 64 bytes, and a store names an app's
     // directory by the same lower-case hex.
     let pin_hex = directory_name(pin);
-    let mut path = Vec::with_capacity(9 + pin_hex.len() + 1 + identifier.len());
+    let mut path = Vec::with_capacity(
+        9usize
+            .saturating_add(pin_hex.len())
+            .saturating_add(1)
+            .saturating_add(identifier.len()),
+    );
     path.extend_from_slice(b"settings/");
     path.extend_from_slice(&pin_hex);
     path.push(b'/');

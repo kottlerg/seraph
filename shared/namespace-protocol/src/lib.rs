@@ -118,7 +118,7 @@ pub struct NodeStat
     /// Modification time in microseconds since the system epoch.
     /// Best-effort; zero if the backend does not track it.
     pub mtime_us: u64,
-    /// Whether this node is a file or a directory.
+    /// The node's kind: a file, a directory, a socket or a FIFO.
     pub kind: NodeKind,
 }
 
@@ -132,7 +132,7 @@ pub struct EntryName
 {
     bytes: [u8; MAX_NAME_LEN],
     len: u8,
-    /// Whether the entry refers to a file or a directory.
+    /// The entry's kind: a file, a directory, a socket or a FIFO.
     pub kind: NodeKind,
     /// Rights the caller's directory cap MUST hold for this entry to be
     /// enumerated; the same mask [`NamespaceBackend::lookup`] reports in
@@ -329,7 +329,7 @@ pub trait NamespaceBackend
         true
     }
 
-    /// Return attribute snapshot for `node` (file or directory).
+    /// Return attribute snapshot for `node`, of any kind.
     ///
     /// # Errors
     ///

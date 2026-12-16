@@ -46,6 +46,7 @@
 //! ([`Session::owner_root`]); its end is bounded by a second deadline,
 //! [`Session::hangup_ms`], counted and expired with the rounds'.
 
+use crate::held::Held;
 use crate::slots::Slots;
 
 /// A session: its leader, created and maybe started.
@@ -113,6 +114,9 @@ pub struct Session
     /// When a session hung up by the loss of owner storage is ended, in
     /// milliseconds of sessiond's monotonic clock; 0 while it is not hung up.
     pub hangup_ms: u64,
+    /// The parents of the leader's copies on server-session endpoints, whose
+    /// revoke ends each copy; none until the open has made them.
+    pub held: Held,
 }
 
 /// A registered interface.
@@ -470,12 +474,14 @@ impl Tables
     }
 
     /// Take the next round of the leader of the session whose bootstrap
-    /// identity is `identity`: up to `window` of the `total` named entries,
-    /// from the first its rounds have not taken. The last round, the one that
+    /// identity is `identity`: up to `window` of its named entries, from the
+    /// first its rounds have not taken. It has `base` of them, the ones every
+    /// leader's rounds carry, then one for each capability its entry holds on
+    /// a server-session endpoint ([`Held::named`]). The last round, the one that
     /// reaches `total`, takes the per-session SEND out of the entry and
     /// disarms the deadline. `None` when no live session has the identity or
     /// its rounds have ended.
-    pub fn take_round(&mut self, identity: u64, total: usize, window: usize) -> Option<Round>
+    pub fn take_round(&mut self, identity: u64, base: usize, window: usize) -> Option<Round>
     {
         let key = self.session_of_identity(identity)?;
         let session = self.sessions.get_mut(key)?;
@@ -483,6 +489,7 @@ impl Tables
         {
             return None;
         }
+        let total = base.saturating_add(session.held.named());
         let from = session.served.min(total);
         let count = total.saturating_sub(from).min(window);
         session.served = from.saturating_add(count);
@@ -646,6 +653,19 @@ impl Tables
     }
 
     // ── Restarts ─────────────────────────────────────────────────────────
+
+    /// Whether the profile `profile` will not restart again: the shutdown
+    /// step has begun, or no restart of it is left and none is due. A profile
+    /// with no restart entry has none.
+    #[must_use]
+    pub fn restarts_spent(&self, profile: usize) -> bool
+    {
+        self.closing
+            || self
+                .restarts
+                .get(profile)
+                .is_none_or(|r| r.left == 0 && r.due_ms == 0)
+    }
 
     /// Charge an end of a session of the profile `profile` to its restarts
     /// at `now_ms`: when the shutdown step has not begun and one is left,
@@ -1047,6 +1067,46 @@ mod tests
         assert_eq!(t.session_of_identity(identity ^ 1), None);
         end(&mut t, key);
         assert_eq!(t.session_of_identity(identity), None);
+    }
+
+    // Defect caught: a server's endpoints closed while a restart of it is
+    // still due or left, or kept open once none will come.
+    #[test]
+    fn restarts_are_spent_only_with_none_left_and_none_due_or_when_closing()
+    {
+        let mut t = Tables::new(0, LIMITS);
+        t.restarts = vec![Restarts::new(1), Restarts::default()];
+        assert!(!t.restarts_spent(0), "one is left");
+        assert!(t.charge_restart(0, 10, 5));
+        assert!(!t.restarts_spent(0), "the last is due");
+        assert_eq!(t.take_due_restart(15), Some(0));
+        assert!(t.restarts_spent(0));
+        assert!(t.restarts_spent(1), "none was ever left");
+        assert!(t.restarts_spent(2), "no entry");
+        let mut closing = Tables::new(0, LIMITS);
+        closing.restarts = vec![Restarts::new(1)];
+        closing.close();
+        assert!(closing.restarts_spent(0));
+    }
+
+    // Defect caught: a session's held capabilities on server-session
+    // endpoints left out of its rounds' total, so its leader's last round
+    // ends before they are given, or counted for another session.
+    #[test]
+    fn rounds_carry_the_session_s_held_capabilities_after_the_base()
+    {
+        let (mut t, key) = with_rounds();
+        let identity = crate::bootstrap_identity(key);
+        {
+            let held = &mut t.sessions.get_mut(key).unwrap().held;
+            held.served[0] = 30;
+            held.used[2] = 31;
+        }
+        let first = t.take_round(identity, 3, 4).unwrap();
+        assert_eq!((first.from, first.count, first.ended), (0, 4, 0));
+        let last = t.take_round(identity, 3, 4).unwrap();
+        assert_eq!((last.from, last.count, last.ended), (4, 1, 7));
+        assert!(t.take_round(identity, 3, 4).is_none());
     }
 
     // Defect caught: a round repeating or skipping entries, a last round that

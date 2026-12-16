@@ -19,9 +19,11 @@
 //! by `sessiond_labels::LEADER_ROUND_DEADLINE_MS` is ended with its session.
 //!
 //! The rounds carry sessiond's named entries, then the session's own: its
-//! vfsd root, as `sessiond_labels::VFSD_ROOT_NAME`, a copy of the root the
-//! session's entry holds, derived under a pin on the session's slot so no
-//! session's end deletes it meanwhile.
+//! vfsd root, as `sessiond_labels::VFSD_ROOT_NAME`, then a copy of each
+//! capability its entry holds on a server-session endpoint, under the name
+//! `crate::endpoints` gives it, each a copy of what the session's entry
+//! holds, derived under a pin on the session's slot so no session's end
+//! deletes it meanwhile.
 
 use std::time::Instant;
 
@@ -30,7 +32,7 @@ use ipc::gate::gate;
 use ipc::{IpcMessage, bootstrap, bootstrap_errors, sessiond_labels as sl};
 use syscall_abi::MSG_CAP_SLOTS_MAX;
 
-use sessiond_table::{Expired, Round};
+use sessiond_table::{Expired, Round, Session};
 
 use crate::Sessiond;
 
@@ -89,8 +91,9 @@ impl Named
         self.entries.len().saturating_add(1)
     }
 
-    /// The named entry at `index`, its name and the original its copy is
-    /// derived from, `root` the session's vfsd root.
+    /// The named entry at `index` of those every leader's rounds carry, its
+    /// name and the original its copy is derived from, `root` the session's
+    /// vfsd root.
     fn entry(&self, index: usize, root: u64) -> Option<(&'static str, u64)>
     {
         match self.entries.get(index)
@@ -141,20 +144,21 @@ impl Sessiond
             .take_round(request.identity(), self.named.len(), MSG_CAP_SLOTS_MAX)
             .map(|round| {
                 let slot = tables.sessions.pin(round.key);
-                let root = slot
+                let session = slot
                     .and_then(|slot| tables.sessions.at(slot))
-                    .map_or(0, |s| s.vfsd_root);
-                (round, slot, root)
+                    .copied()
+                    .unwrap_or_default();
+                (round, slot, session)
             });
         drop(tables);
-        let Some((round, slot, root)) = taken
+        let Some((round, slot, session)) = taken
         else
         {
             return IpcMessage::new(bootstrap_errors::NO_CHILD);
         };
         let reply = if slot.is_some()
         {
-            self.named_round(&round, root)
+            self.named_round(&round, &session)
         }
         else
         {
@@ -176,14 +180,30 @@ impl Sessiond
         reply
     }
 
-    /// The reply carrying `round`'s window of the named entries, each cap a
-    /// copy derived from sessiond's original or the session's vfsd root
-    /// `root`; `INVALID` when a copy or the packing fails, every copy made
-    /// deleted.
-    fn named_round(&self, round: &Round, root: u64) -> IpcMessage
+    /// The named entry at `index` of the session `session`'s rounds: one
+    /// every leader's rounds carry, or past them one its entry holds on a
+    /// server-session endpoint (`Held::nth`).
+    fn session_entry<'a>(&'a self, index: usize, session: &'a Session) -> Option<(&'a str, u64)>
+    {
+        let base = self.named.len();
+        if index < base
+        {
+            return self.named.entry(index, session.vfsd_root);
+        }
+        let (side, cap) = session.held.nth(index.saturating_sub(base))?;
+        let record = self.loaded.records.get(session.profile)?;
+        let name = self.endpoints.name(session.profile, record, side)?;
+        Some((name, cap))
+    }
+
+    /// The reply carrying `round`'s window of the named entries of the
+    /// session `session`, each cap a copy derived from sessiond's original or
+    /// from what the session's entry holds; `INVALID` when a copy or the
+    /// packing fails, every copy made deleted.
+    fn named_round(&self, round: &Round, session: &Session) -> IpcMessage
     {
         let window = (round.from..round.from.saturating_add(round.count))
-            .map_while(|index| self.named.entry(index, root));
+            .map_while(|index| self.session_entry(index, session));
         let mut names: [&[u8]; MSG_CAP_SLOTS_MAX] = [&[]; MSG_CAP_SLOTS_MAX];
         let mut caps = [0u64; MSG_CAP_SLOTS_MAX];
         let mut made = 0usize;

@@ -607,8 +607,24 @@ impl Sessiond
         drop(taken);
     }
 
+    /// Close the endpoints the profile `profile`, whose record is `record`,
+    /// declares, logged when it declares any.
+    fn close_endpoints(&self, profile: usize, record: &crate::profiles::Record)
+    {
+        if self.endpoints.close(profile)
+        {
+            std::os::seraph::log!(
+                "profile {} will not restart: its endpoints are closed",
+                record.name
+            );
+        }
+    }
+
     /// Charge the end of a session of the profile `profile` to its
-    /// restarts, logged when a restart is now due.
+    /// restarts, logged when a restart is now due. A profile that will not
+    /// restart again, having no restart left or the shutdown step begun, is
+    /// closed: its declared endpoints' originals are revoked
+    /// (`endpoints::Endpoints::close`).
     pub(crate) fn charge_restart(&self, profile: usize)
     {
         let Some(record) = self.loaded.records.get(profile)
@@ -619,15 +635,20 @@ impl Sessiond
         let Some(restart) = record.restart.filter(|_| record.start == Start::Boot)
         else
         {
+            self.close_endpoints(profile, record);
             return;
         };
         let now = crate::rounds::now_ms(self.epoch);
-        let left = {
+        let (left, spent) = {
             let mut tables = self.tables();
-            tables
-                .charge_restart(profile, now, restart.backoff_ms)
-                .then(|| tables.restarts.get(profile).map_or(0, |r| r.left))
+            let charged = tables.charge_restart(profile, now, restart.backoff_ms);
+            let left = charged.then(|| tables.restarts.get(profile).map_or(0, |r| r.left));
+            (left, !charged && tables.restarts_spent(profile))
         };
+        if spent
+        {
+            self.close_endpoints(profile, record);
+        }
         if let Some(left) = left
         {
             std::os::seraph::log!(
@@ -723,6 +744,7 @@ impl Sessiond
             vfsd_session: vfsd.session,
             vfsd_root: vfsd.root,
             owner_root,
+            held: self.endpoints.open(profile, record, slot),
             ..Session::default()
         };
         match self.fill(key, &made, losses)
@@ -910,6 +932,7 @@ impl Sessiond
                 session.vfsd_session = made.vfsd_session;
                 session.vfsd_root = made.vfsd_root;
                 session.owner_root = made.owner_root;
+                session.held = made.held;
             })
             .is_some();
         drop(tables);

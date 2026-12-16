@@ -884,20 +884,18 @@ number of rights it defines:
 | pwrmgr, acpid, crashd, swapd, framebuffer, input, rtc, hwrng | client (1) | 1 | 1 |
 | serial | client (2: write, read) | 1 | 2 |
 
-The widths hold the largest of each with room: 8 kinds of 16, and 11 rights of
-12 on an endpoint whose server defines its rights. A server session's declared
-endpoint is the exception: its profile names its rights as bits of the field, so
-it may take all 12, and sessiond mints only the ones the profile declares. A badge whose meaning its endpoint fixes is a kind 0 badge with a reserved
-nonzero identity: logd's identities 1 to 4, vfsd's `DENY_BADGE` and svcmgr's
-`PUBLISHED_SEND_BADGE`; swapd admits its right over identity 0 alone
-(`REDIRECT_BADGE`); virtio-blk's sweeper holds a region badge of a reserved
-region identity. procmgr's hold-release authority is the release token kind. A
-name a provider publishes through svcmgr's `provides` selects a kind on the
-provider's endpoint and needs no row of its own. `ENDPOINT_KINDS` in
-`shared/ipc/src/badge.rs` holds a row per row of this table, built from an
-endpoint's own kind and rights constants where it defines them, and a build-time
-assertion checks that each defines kind 0 and no kind twice; every kind and
-right already fits its field by construction.
+The widths hold the largest of each with room: 8 kinds of 16, and 11 rights of 12 on an endpoint
+whose server defines its rights. A server session's declared endpoint is the exception: its profile
+names its rights as bits of the field, so it may take all 12, and sessiond mints only the ones the
+profile declares. A badge whose meaning its endpoint fixes is a kind 0 badge with a reserved nonzero
+identity: logd's identities 1 to 4, vfsd's `DENY_BADGE` and svcmgr's `PUBLISHED_SEND_BADGE`; swapd
+admits its right over identity 0 alone (`REDIRECT_BADGE`); virtio-blk's sweeper holds a region badge
+of a reserved region identity. procmgr's hold-release authority is the release token kind. A name a
+provider publishes through svcmgr's `provides` selects a kind on the provider's endpoint and needs
+no row of its own. `ENDPOINT_KINDS` in `shared/ipc/src/badge.rs` holds a row per row of this table,
+built from an endpoint's own kind and rights constants where it defines them, and a build-time
+assertion checks that each defines kind 0 and no kind twice; every kind and right already fits its
+field by construction.
 
 ---
 

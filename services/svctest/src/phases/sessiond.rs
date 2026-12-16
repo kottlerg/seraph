@@ -667,6 +667,10 @@ impl Session
 ///   session runs and ends meanwhile. It is ended when
 ///   `LEADER_ROUND_DEADLINE_MS` passes: its relay gives `EXIT_KILLED`, and
 ///   its session is no candidate after.
+/// - Server-session endpoints serve their clients each under a badge of its
+///   own, and none to a session whose profile does not use them, and are
+///   revoked at a client's end and at the server's last
+///   ([`super::session_endpoints::server_endpoints`]).
 fn sessiond_phase(caps: &Caps)
 {
     let phase = "sessiond_operator";
@@ -686,6 +690,7 @@ fn sessiond_phase(caps: &Caps)
     named_caps(operator, phase);
     vfsd_roots(operator, phase);
     silent_leader(operator, send, phase);
+    super::session_endpoints::server_endpoints(operator, send, phase);
     let _ = syscall::cap_delete(send);
 }
 

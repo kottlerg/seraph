@@ -181,6 +181,41 @@ profiles and spaces (design intent; not yet implemented,
 
 ---
 
+## Server endpoints
+
+A server profile declares the endpoints its sessions serve in `endpoints`, each with the rights a
+client's badge on it may carry, and a profile names each endpoint its sessions are clients of in
+`uses`, with the rights their badges carry, within the declared ones
+([docs/configuration.md](docs/configuration.md)). An endpoint serves only sessions of its server's
+own owner, and image policy's `clients.<profile>` admits the profiles it names, of other owners, as
+clients of `<profile>`'s endpoints: the set of profiles refuses, logged, a profile one of whose
+uses no taken server admitting it declares
+([docs/session-supervision.md](../../docs/session-supervision.md) § Per-session endpoints).
+
+At start sessiond creates each endpoint a taken profile declares and holds its original for the
+profile, across the profile's sessions and their restarts. When it opens a session, before the
+leader starts, it derives for the session's entry a receive-only parent on each endpoint the
+profile declares, and a `SEND|GRANT` parent on each endpoint the profile uses, badged with the
+client kind, the rights the `uses` entry names and an identity sessiond draws for that session and
+endpoint (`ipc::badge`). The leader receives a copy of each in its named rounds, after sessiond's
+entries and its vfsd root: the receive side under `:<endpoint>`, the SEND under
+`<profile>:<endpoint>` (`src/endpoints.rs`). An identity is a keyed permutation of a counter
+over 48 bits (`sessiond_table::identity`), whose key sessiond draws from the kernel's random source
+at start: no identity repeats within an instance, none is 0, and two servers cannot link the
+identities of one client without the key. When the key cannot be drawn sessiond makes no endpoint
+and logs it, and a parent it cannot derive is logged and left out of the rounds.
+
+At a session's end sessiond revokes and deletes each parent its entry holds, which removes the
+leader's copy and every capability derived from it, wherever it went: a copy of a client's SEND
+that the client gave its server dies with the client's session. When a session of a server profile
+ends and the profile will not start again, its restarts spent or the shutdown step begun, sessiond
+closes the profile: it marks it closed, then revokes and deletes the originals, which ends every
+client's SEND, and gives no session opened after a capability on them; a client's parent derived
+while the close runs is revoked by the thread that derived it once it finds the mark. A server's
+restart keeps the originals, so its clients' SENDs reach its next session.
+
+---
+
 ## Source Layout
 
 ```
@@ -196,6 +231,7 @@ sessiond/
 │       ├── profile.rs     # The profile decoder: Profile, its line step and its end check
 │       ├── policy.rs      # The image policy decoder, check_profile, the shutdown grace clamp
 │       ├── grants.rs      # The image grants decoder: Grants, its line step, an entry's grant
+│       ├── endpoints.rs   # The endpoints and uses fields: rights, declared and used entries
 │       ├── set.rs         # The rules over the set of profiles, the boot profiles' start order
 │       ├── launch.rs      # A session's budget nodes and its leader's create options
 │       └── property.rs    # The decoders' property (test, kani and fuzzing builds only)
@@ -215,6 +251,7 @@ sessiond/
 │   ├── main.rs            # Startup, the threads and their locks, the dispatch of each endpoint
 │   ├── owners.rs          # The report of the profiles' owners and the owner registry at start
 │   ├── calls.rs           # The calls to procmgr and memmgr, on the calling thread's IPC buffer
+│   ├── endpoints.rs       # Server-session endpoints: their originals, each session's parents
 │   ├── profiles.rs        # The read of the profiles, image policy and grants at start
 │   ├── rounds.rs          # The leaders' named rounds and their deadline
 │   ├── service.rs         # The sessions' open, boot and restart paths, shutdown, deaths, owners
@@ -224,6 +261,8 @@ sessiond/
     ├── Cargo.toml
     └── src/
         ├── lib.rs         # Candidate keys, bootstrap identities, the list's paging, session names
+        ├── held.rs        # A session's parents on server-session endpoints, its named entries
+        ├── identity.rs    # Clients' badge identities: a keyed permutation of a counter
         ├── slots/         # The growing slot table, with pins and retired entries
         └── tables.rs      # The session and interface tables, quota, reserve, rounds, owners
 ```
@@ -254,40 +293,42 @@ memmgr's endpoint, procmgr's, the log endpoint and the namespace root come in th
 
 `table/`'s host tests cover the slot tables, their generations and growth, the pins that hold a
 retired entry until its last user is done (from many threads at once), the quota and the console
-reserve, the keys of sessions and jobs, the paging of the candidate list, the session names, and
-the leaders' rounds: the windows a session's rounds take, the end that takes its SEND, and the
-deadlines armed, found and expired; and owner storage: vfsd's reports read as a loss or a return,
-the starts held while it is absent, and the hangup's grace.
+reserve, the keys of sessions and jobs, the paging of the candidate list, the session names, and the
+leaders' rounds: the windows a session's rounds take, its held capabilities on server-session
+endpoints counted after the entries every leader takes, the end that takes its SEND, and the
+deadlines armed, found and expired; the restarts a server's close waits for; the identities of
+clients' badges, nonzero, never repeated and none past 48 bits; and owner storage: vfsd's reports
+read as a loss or a return, the starts held while it is absent, and the hangup's grace.
 `config/`'s host tests cover each key of a profile and of image policy, its default and its
 refusals, the rules that span keys, the boot profile an interface lists, the clamp of the shutdown
-grace, each refusal of image grants and the grant of an entry, the rules over the set of profiles
-and the start order, the budget split and the leader's create options; the crate is `no_std` with
-no allocation, its property is fuzzed by the `sessiond-config` target and proved by the Kani
-harnesses of each module's `proofs`
+grace, each refusal of image grants and the grant of an entry, the rules over the set of profiles (a
+`uses` entry served by no admitting server among them) and the start order, the budget split and the
+leader's create options; the crate is `no_std` with no allocation, its property is fuzzed by the
+`sessiond-config` target and proved by the Kani harnesses of each module's `proofs`
 ([docs/testing.md](../../docs/testing.md#fuzzing) § Fuzzing, § Bounded verification). xtask's host
 tests decode every profile and image policy the repository ships as sessiond does.
 svctest's `sessiond_profiles` phase reads from sessiond's log that it refused the services layer's
 two profiles validation refuses and started `required` at boot before `dependent`, which requires
 it, and that it found the owner of `operator`, which svctest derives itself, with no owner registry
 present.
-svctest's `sessiond_operator` phase drives sessiond as an interface, through its
-`sessiond.operator` seed, and as a stop-authority holder: the opens image policy refuses, a boot
-server's session stopped, restarted after its backoff and, its one restart spent, stopped for good,
-`dependent`'s restart waiting for the session of `required`, stopped before it, to start again, the
-opt-out refused to a job of a `debug_opt_out = no` session, a text write that succeeds on the
-leader and a job of a `private_image` session and is refused on an operator session's, which also
-shows the private profile's rank in the stop list, each endpoint's gate refusals, an open under an
-unregistered nonce, the stop endpoint answering while a registration is held, 20
-sessions at once, a session that runs the
-[`leader`](../fixtures/leader/README.md) fixture as its leader, lists its job and has it stopped,
-then exits, a session stopped whole, a leader that finds sessiond's two test capabilities and its
-vfsd root by name and holds no creator endpoint once its rounds end, a session's vfsd root that
-serves vfsd's tree and its owner root that serves its owner's directory, both dead, with a node
-reached through the first, once the session has ended, and a
-leader that never asks for its rounds,
-which another session runs beside and the deadline ends. Its `oom_policy` phase opens a session
-whose leader runs a job larger than the `stopsrc` fixture's, and checks that oomd stops that job
-first, then `stopsrc`'s, then the session, then `memhog`
+svctest's `sessiond_operator` phase drives sessiond as an interface, through its `sessiond.operator`
+seed, and as a stop-authority holder: the opens image policy refuses, a boot server's session
+stopped, restarted after its backoff and, its one restart spent, stopped for good, `dependent`'s
+restart waiting for the session of `required`, stopped before it, to start again, the opt-out
+refused to a job of a `debug_opt_out = no` session, a text write that succeeds on the leader and a
+job of a `private_image` session and is refused on an operator session's, which also shows the
+private profile's rank in the stop list, each endpoint's gate refusals, an open under an
+unregistered nonce, the stop endpoint answering while a registration is held, 20 sessions at once, a
+session that runs the [`leader`](../fixtures/leader/README.md) fixture as its leader, lists its job
+and has it stopped, then exits, a session stopped whole, a leader that finds sessiond's two test
+capabilities and its vfsd root by name and holds no creator endpoint once its rounds end, a
+session's vfsd root that serves vfsd's tree and its owner root that serves its owner's directory,
+both dead, with a node reached through the first, once the session has ended, and a leader that
+never asks for its rounds, which another session runs beside and the deadline ends, and a boot
+server's declared endpoint serving two clients under badges of distinct identities, none to an
+operator session, revoked at a client's end and closed at the server's last (§ Server endpoints).
+Its `oom_policy` phase opens a session whose leader runs a job larger than the `stopsrc` fixture's,
+and checks that oomd stops that job first, then `stopsrc`'s, then the session, then `memhog`
 ([services/svctest/README.md](../svctest/README.md)). Its unmount phases show sessiond refusing an
 open `OWNERS_ABSENT` once `/data/owners` is unmounted or torn down, hanging up a session opened
 before the unmount, and opening one again once it is mounted. `cargo xtask test terminal` drives the

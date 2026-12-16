@@ -885,7 +885,15 @@ exit has ended the session, neither the copies nor the node reached through it a
 within 5 s, and `HOLD_ROOTS` of the ended key replies `NO_SESSION`. A leader of an
 interface registered under `sessiond_labels::SILENT_NONCE`, which takes no named rounds, echoes
 while another session runs and ends beside it, and its relay gives `EXIT_KILLED` no sooner than
-`LEADER_ROUND_DEADLINE_MS` after its open, its key `NO_CANDIDATE` after.
+`LEADER_ROUND_DEADLINE_MS` after its open, its key `NO_CANDIDATE` after. Two sessions of
+`echo-client`, whose profile uses the endpoint `echo` that the boot server `echo-server` declares
+and image policy admits it to, each call it and are answered with a badge of the client kind, right
+0 alone and an identity of each its own; an operator session holds no SEND on it and no receive
+side; a copy of a client's SEND that it gave the server is alive while the client runs and dead once
+its session has ended; and a stop of `echo-server`, which has no restart, closes the endpoint: the
+other client's SEND is gone, and a client opened after holds none
+([sessiond](../sessiond/README.md) § Server endpoints;
+`src/phases/session_endpoints.rs`).
 
 The phase's sessions are of the services layer's profiles, which svctest's interface opens by name
 as the interface `remote` of its image policy, its sessions of the `operator` profile unless a step

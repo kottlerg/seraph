@@ -105,12 +105,12 @@ others once every file is decoded and judged against image policy. A profile is 
 - when it starts at boot and its requirements lead back to it, or to a cycle of others, so no
   order starts it after every profile it requires.
 
-A refusal can refuse the profiles that require the refused one, or use its endpoints, in turn, so the rules are applied
-until none refuses more. The boot profiles taken start in the order `set::check` writes: each
-once every profile it requires has, the first such by file order each time. A start, at boot or a
-restart, that finds a profile it requires with no started session, as that profile's own restart
-leaves it during its backoff, waits until that profile's session has started, and spends no
-restart of its own on the wait.
+A refusal can refuse the profiles that require the refused one, or use its endpoints, in turn, so
+the rules are applied until none refuses more. The boot profiles taken start in the order
+`set::check` writes: each once every profile it requires has, the first such by file order each
+time. A start, at boot or a restart, that finds a profile it requires with no started session, as
+that profile's own restart leaves it during its backoff, waits until that profile's session has
+started, and spends no restart of its own on the wait.
 
 ### Image policy
 

@@ -14,7 +14,9 @@
 //! rounds sessiond served it gave under each name, and whether it still holds
 //! its creator endpoint, `text` prints the address of a page of its own text
 //! it has run, `call`, `give` and `probe` speak to an endpoint its rounds
-//! gave it a SEND on (`endpoint`), `exit` ends it with status 0, and a command
+//! gave it a SEND on (`endpoint`), `write`, `read`, `rm` and `ls` act on
+//! files of its own view through `std::fs` (`files`), `exit` ends it with
+//! status 0, and a command
 //! holding a `/` starts the image at that path as a job, with the rest of
 //! the line as its arguments: the job's stdout and stderr are copied to the
 //! leader's, and each later line is forwarded to the job's stdin until the
@@ -37,6 +39,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
 mod endpoint;
+mod files;
 
 /// The prompt printed before each command.
 const PROMPT: &[u8] = b"$ ";
@@ -141,6 +144,11 @@ fn serve(rx: &Receiver<Event>, tx: &Sender<Event>)
             "text" =>
             {
                 let _ = writeln!(out, "text {:#x}", ran_page());
+                let _ = out.flush();
+            }
+            "write" | "read" | "rm" | "ls" =>
+            {
+                let _ = writeln!(out, "{}", files::line(command, &args));
                 let _ = out.flush();
             }
             path if path.contains('/') =>

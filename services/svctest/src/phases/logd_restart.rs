@@ -721,9 +721,10 @@ fn fault_main(threads: &[u64], what: &str)
 /// [`SVCMGR_LINES`] stamped at or after `killed_us` by the instance that
 /// retained it (`ipc::log_query::ORIGIN_LIVE`): svcmgr writes them only once it
 /// has restarted logd and read the new instance's gate bit, so they show that
-/// instance serving. A failed read, one no instance answers within its bound
-/// included (`super::procmgr::LOGD_CALL_BOUND`, cut to the time left), is read
-/// again. Allocates nothing and writes no log line, so the `logd_reserve`
+/// instance serving. It reads the history at least once, a wait that begins
+/// past its deadline included. A failed read, one no instance answers within
+/// its bound included (`super::procmgr::LOGD_CALL_BOUND`, cut to the time left,
+/// 1 ms at least), is read again until the deadline. Allocates nothing and writes no log line, so the `logd_reserve`
 /// phase waits with it inside its critical window
 /// (`super::oom::critical_window`).
 fn serves_within(query: u64, killed_us: u64) -> bool
@@ -732,11 +733,9 @@ fn serves_within(query: u64, killed_us: u64) -> bool
         killed_us.saturating_add(u64::try_from(SERVE_BOUND.as_micros()).unwrap_or(u64::MAX));
     loop
     {
-        let left_ms = deadline_us.saturating_sub(super::oom::elapsed_us()) / 1000;
-        if left_ms == 0
-        {
-            return false;
-        }
+        // At least 1 ms, so a wait that begins past its deadline still reads
+        // the history once.
+        let left_ms = (deadline_us.saturating_sub(super::oom::elapsed_us()) / 1000).max(1);
         let bound_ms = u32::try_from(left_ms)
             .unwrap_or(u32::MAX)
             .min(super::procmgr::logd_call_bound_ms());
@@ -754,6 +753,10 @@ fn serves_within(query: u64, killed_us: u64) -> bool
         if read.is_ok() && held.iter().all(|&seen| seen)
         {
             return true;
+        }
+        if super::oom::elapsed_us() >= deadline_us
+        {
+            return false;
         }
         std::thread::sleep(POLL_INTERVAL);
     }

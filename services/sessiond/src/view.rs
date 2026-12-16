@@ -17,20 +17,27 @@
 //! the leader's start installs (`Sessiond::start_claimed`), and a launcher's
 //! SEND on the request endpoint is the leader's `viewd.resolver`.
 //!
-//! The opening thread serves the round and waits for the `INIT` reply
-//! itself, each wait bounded ([`ROUND_MS`], [`INIT_TIMEOUT_MS`]): the view
-//! service is a process of the session, so no wait on it is unbounded, and
-//! its round is served on an endpoint made for it alone, so no other thread
-//! waits on it. procmgr posts its end to a death queue under the session's
-//! bootstrap identity, which no session key is, so the drain tells it from a
-//! leader's end ([`Sessiond::view_ended`]).
+//! The round is served by a thread of its own, the view round thread, on an
+//! endpoint of its own ([`ViewRounds`]): the opening thread holds its
+//! caller's pending reply, and a receive of its own would release that
+//! caller (docs/ipc-design.md § The Call/Reply Model), so it only calls. Its
+//! `INIT` call waits for the view service to have taken its round and to
+//! receive, bounded by [`INIT_TIMEOUT_MS`]: the view service is a process of
+//! the session, so no wait on it is unbounded, and the round thread answers
+//! every round at once, so no service thread waits on another. procmgr posts
+//! the view service's end to a death queue under the session's bootstrap
+//! identity, which no session key is, so the drain tells it from a leader's
+//! end ([`Sessiond::view_ended`]).
 
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ipc::badge::{Badge, Kind, Rights};
-use ipc::{bootstrap, viewd_labels as vl};
+use ipc::gate::gate;
+use ipc::serve::{Reply, next_request};
+use ipc::{IpcMessage, bootstrap, bootstrap_errors, sessiond_labels as sl, viewd_labels as vl};
 use sessiond_config::launch::LeaderCreate;
 use sessiond_table::ViewCaps;
+use syscall_abi::SyscallError;
 
 use crate::Sessiond;
 use crate::calls;
@@ -39,18 +46,173 @@ use crate::profiles::Record;
 /// The view service's install path.
 const VIEWD_PATH: &str = "/system/services/viewd";
 
-/// How long the opening thread waits for the view service's bootstrap
-/// request, in milliseconds (docs/limits.md).
-const ROUND_MS: u64 = 10_000;
-
-/// How long the opening thread waits for the reply to `INIT`, in
-/// milliseconds (docs/limits.md).
+/// How long the opening thread waits for the reply to `INIT`, from the view
+/// service's start, its round included, in milliseconds (docs/limits.md).
 const INIT_TIMEOUT_MS: u32 = 10_000;
 
-/// The identity of the badge on the view service's creator endpoint, a SEND
-/// on an endpoint made for its round alone: any identity names it, and a
-/// nonzero one makes a badge the kernel derives.
-const ROUND_IDENTITY: u64 = 1;
+/// How long the view round thread waits before it receives again after a
+/// receive that failed, in milliseconds.
+const RECV_RETRY_MS: u64 = 10;
+
+/// The view services' named rounds: the endpoint the view round thread
+/// receives them on, and the rounds owed, each a view service's two
+/// endpoint copies under the bootstrap identity of its session, which its
+/// creator endpoint's badge carries. An opening thread enters its view
+/// service's round before the start and takes it out after `INIT`, so the
+/// table holds at most one round for each thread that opens a session.
+pub struct ViewRounds
+{
+    endpoint: u64,
+    owed: Mutex<Vec<Owed>>,
+}
+
+/// One view service's round, owed until it asks for it.
+struct Owed
+{
+    identity: u64,
+    request: u64,
+    namespace: u64,
+}
+
+impl ViewRounds
+{
+    /// Make the endpoint; `None`, logged, when it cannot be made.
+    pub fn new() -> Option<Self>
+    {
+        let Some(endpoint) = std::os::seraph::create_endpoint()
+        else
+        {
+            std::os::seraph::log!(error: "view round endpoint not made");
+            return None;
+        };
+        Some(Self {
+            endpoint,
+            owed: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The rounds owed, locked. Each section is one push or one removal, so
+    /// a poisoned lock is taken as it is.
+    fn owed(&self) -> MutexGuard<'_, Vec<Owed>>
+    {
+        self.owed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Owe the round of the view service whose creator endpoint carries
+    /// `identity`: copies of the RECV of `request` and of `namespace`. The
+    /// view service's creator endpoint, a SEND on the round endpoint badged
+    /// with `identity`; `None`, nothing left made, when a copy, the badge or
+    /// the table's room cannot be made.
+    fn owe(&self, identity: u64, request: u64, namespace: u64) -> Option<u64>
+    {
+        let badge = Badge::new(Kind::CLIENT, Rights::NONE, identity).map(Badge::raw)?;
+        let send = syscall::cap_derive_badge(self.endpoint, syscall::RIGHTS_EP_SEND, badge).ok()?;
+        let request = syscall::cap_derive(request, syscall::RIGHTS_EP_RECEIVE).ok();
+        let namespace = syscall::cap_derive(namespace, syscall::RIGHTS_ALL).ok();
+        let mut owed = self.owed();
+        if let (Some(request), Some(namespace), Ok(())) = (request, namespace, owed.try_reserve(1))
+        {
+            owed.push(Owed {
+                identity,
+                request,
+                namespace,
+            });
+            return Some(send);
+        }
+        drop(owed);
+        for cap in [Some(send), request, namespace].into_iter().flatten()
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+        None
+    }
+
+    /// End the round of `identity` and its view service's creator endpoint
+    /// `send`: the copies of a round not taken are deleted, and the revoke of
+    /// `send` removes the copy procmgr installed, so the view service holds
+    /// no SEND on the round endpoint after.
+    fn settle(&self, identity: u64, send: u64)
+    {
+        let left = {
+            let mut owed = self.owed();
+            owed.iter()
+                .position(|o| o.identity == identity)
+                .map(|at| owed.swap_remove(at))
+        };
+        if let Some(left) = left
+        {
+            let _ = syscall::cap_delete(left.request);
+            let _ = syscall::cap_delete(left.namespace);
+        }
+        let _ = syscall::cap_revoke_all(send);
+        let _ = syscall::cap_delete(send);
+    }
+
+    /// The view round thread: serve the round endpoint, whose one receiver it
+    /// is, so it sends each reply with its next receive (`Reply::new`).
+    pub fn serve(&self) -> !
+    {
+        let ipc_buf = std::os::seraph::current_ipc_buf();
+        let mut reply = Reply::new();
+        loop
+        {
+            // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+            match unsafe { next_request(self.endpoint, &mut reply, ipc_buf) }
+            {
+                Ok(msg) => reply.set_or_delete_caps(self.answer(&msg)),
+                Err(e) if e == SyscallError::Interrupted as i64 =>
+                {}
+                Err(e) =>
+                {
+                    std::os::seraph::log!(warn: "view round receive failed, err={e}");
+                    let _ = syscall::thread_sleep(RECV_RETRY_MS);
+                }
+            }
+        }
+    }
+
+    /// Answer one request on the round endpoint: the gate refuses what
+    /// `BOOTSTRAP_TABLE` does not admit, with its caps deleted; an admitted
+    /// request takes the one round owed under its badge's identity, whose
+    /// two copies the reply moves, and `NO_CHILD` when none is owed.
+    fn answer(&self, msg: &IpcMessage) -> IpcMessage
+    {
+        let request = match gate(&sl::BOOTSTRAP_TABLE, msg)
+        {
+            Ok(request) => request,
+            Err(refused) => return refused.reply(),
+        };
+        let taken = {
+            let mut owed = self.owed();
+            owed.iter()
+                .position(|o| o.identity == request.identity())
+                .map(|at| owed.swap_remove(at))
+        };
+        let Some(round) = taken
+        else
+        {
+            return IpcMessage::new(bootstrap_errors::NO_CHILD);
+        };
+        let caps = [round.request, round.namespace];
+        let names = [vl::REQUEST_NAME.as_bytes(), vl::NAMESPACE_NAME.as_bytes()];
+        let Some(packed) = bootstrap::pack_named(&names, &caps)
+        else
+        {
+            for cap in caps
+            {
+                let _ = syscall::cap_delete(cap);
+            }
+            return IpcMessage::new(bootstrap_errors::INVALID);
+        };
+        let label = bootstrap::pack_reply_label(true, packed.caps().len(), packed.data().len());
+        let mut builder = IpcMessage::builder(label).words(0, packed.data());
+        for &cap in packed.caps()
+        {
+            builder = builder.cap(cap);
+        }
+        builder.build()
+    }
+}
 
 /// End what sessiond holds of a session's view service, `view`: destroy
 /// it, delete the leader's root and the resolver, and revoke and delete both
@@ -118,8 +280,10 @@ impl Sessiond
         view: &mut ViewCaps,
     ) -> Result<(), u64>
     {
-        view.request = std::os::seraph::create_endpoint().ok_or(0u64)?;
-        view.namespace = std::os::seraph::create_endpoint().ok_or(0u64)?;
+        view.request =
+            std::os::seraph::create_endpoint().ok_or_else(|| failed("its request endpoint"))?;
+        view.namespace =
+            std::os::seraph::create_endpoint().ok_or_else(|| failed("its namespace endpoint"))?;
         // Shared text, whatever the profile asks of its leader's tree: the
         // view service is sessiond's, not the session's program.
         let options = LeaderCreate {
@@ -135,96 +299,30 @@ impl Sessiond
         let observed = self
             .deaths()
             .bind_with(|queue| calls::observe(handle, queue, identity));
-        let served = observed
-            .map_err(|_| 0u64)
-            .and_then(|()| serve_round(handle, thread, view, vfsd_root));
         let _ = syscall::cap_delete(thread);
-        served?;
-        view.root = init(view.request, record, owner_root)?;
+        observed.map_err(|_| failed("its observation"))?;
+        let send = self
+            .view_rounds
+            .owe(identity, view.request, view.namespace)
+            .ok_or_else(|| failed("its round"))?;
+        let initialised = calls::configure_creator(handle, send, process_abi::CREATOR_ROUNDS_NAMED)
+            .and_then(|()| calls::configure_and_start(handle, vfsd_root))
+            .and_then(|()| init(view.request, record, owner_root));
+        self.view_rounds.settle(identity, send);
+        view.root = initialised?;
         view.resolver =
             syscall::cap_derive_badge(view.request, syscall::RIGHTS_EP_SEND, vl::RESOLVER_BADGE)
-                .map_err(|_| 0u64)?;
+                .map_err(|_| failed("its resolver"))?;
         Ok(())
     }
 }
 
-/// Install a SEND on an endpoint made for the round as the creator endpoint
-/// of the view service `handle` names, serving named rounds, its root a copy
-/// of `vfsd_root`; start it; and serve it its one named round: copies of
-/// the RECV of `view.request` and of `view.namespace`. The wait for its
-/// request ends when its main thread `thread` dies or after [`ROUND_MS`].
-/// The endpoint is revoked and deleted after, so the view service keeps no
-/// SEND on it.
-fn serve_round(handle: u64, thread: u64, view: &ViewCaps, vfsd_root: u64) -> Result<(), u64>
+/// Log that the step `what` of a view service's start failed, and return
+/// the code such a failure carries: 0, a step of sessiond's own.
+fn failed(what: &str) -> u64
 {
-    let endpoint = std::os::seraph::create_endpoint().ok_or(0u64)?;
-    let served = serve_on(endpoint, handle, thread, view, vfsd_root);
-    let _ = syscall::cap_revoke_all(endpoint);
-    let _ = syscall::cap_delete(endpoint);
-    served
-}
-
-/// [`serve_round`] on `endpoint`.
-#[inline(never)]
-fn serve_on(
-    endpoint: u64,
-    handle: u64,
-    thread: u64,
-    view: &ViewCaps,
-    vfsd_root: u64,
-) -> Result<(), u64>
-{
-    let badge = Badge::new(Kind::CLIENT, Rights::NONE, ROUND_IDENTITY)
-        .map(Badge::raw)
-        .ok_or(0u64)?;
-    let send =
-        syscall::cap_derive_badge(endpoint, syscall::RIGHTS_EP_SEND, badge).map_err(|_| 0u64)?;
-    calls::configure_creator(handle, send, process_abi::CREATOR_ROUNDS_NAMED)?;
-    calls::configure_and_start(handle, vfsd_root)?;
-    let request =
-        syscall::cap_derive(view.request, syscall::RIGHTS_EP_RECEIVE).map_err(|_| 0u64)?;
-    let Ok(namespace) = syscall::cap_derive(view.namespace, syscall::RIGHTS_ALL)
-    else
-    {
-        let _ = syscall::cap_delete(request);
-        return Err(0);
-    };
-    let caps = [request, namespace];
-    let names = [vl::REQUEST_NAME.as_bytes(), vl::NAMESPACE_NAME.as_bytes()];
-    let deadline = Instant::now().checked_add(Duration::from_millis(ROUND_MS));
-    let served = bootstrap::pack_named(&names, &caps).is_some_and(|packed| {
-        // SAFETY: current_ipc_buf is the calling thread's registered IPC
-        // buffer page (`calls::call`).
-        unsafe {
-            bootstrap::serve_round_until(
-                endpoint,
-                badge,
-                std::os::seraph::current_ipc_buf(),
-                true,
-                packed.caps(),
-                packed.data(),
-                bootstrap::WATCH_POLL_MS,
-                || bootstrap::thread_cap_death(thread),
-                || {
-                    deadline
-                        .is_none_or(|deadline| Instant::now() >= deadline)
-                        .then_some(())
-                },
-            )
-        }
-        .is_ok()
-    });
-    if !served
-    {
-        // A round not delivered left its copies here; a delivered one moved
-        // them, and the delete of a moved handle is refused.
-        for cap in caps
-        {
-            let _ = syscall::cap_delete(cap);
-        }
-        return Err(0);
-    }
-    Ok(())
+    std::os::seraph::log!(warn: "a view service's start failed at {what}");
+    0
 }
 
 /// Send the view service `INIT` on a SEND of sessiond's kind on its request
@@ -234,8 +332,10 @@ fn serve_on(
 /// `INIT`'s).
 fn init(request: u64, record: &Record, owner_root: u64) -> Result<u64, u64>
 {
-    let send = syscall::cap_derive_badge(request, syscall::RIGHTS_EP_SEND, vl::SESSIOND_BADGE)
-        .map_err(|_| 0u64)?;
+    // GRANT: the request carries the owner root.
+    let send =
+        syscall::cap_derive_badge(request, syscall::RIGHTS_EP_SEND_GRANT, vl::SESSIOND_BADGE)
+            .map_err(|_| failed("its INIT send"))?;
     let initialised = init_on(send, record, owner_root);
     let _ = syscall::cap_delete(send);
     initialised
@@ -256,7 +356,9 @@ fn init_on(send: u64, record: &Record, owner_root: u64) -> Result<u64, u64>
     let owner = match owner_root
     {
         0 => None,
-        root => Some(syscall::cap_derive(root, syscall::RIGHTS_ALL).map_err(|_| 0u64)?),
+        root => Some(
+            syscall::cap_derive(root, syscall::RIGHTS_ALL).map_err(|_| failed("its owner root"))?,
+        ),
     };
     let delete_owner = || {
         if let Some(copy) = owner
@@ -272,7 +374,7 @@ fn init_on(send: u64, record: &Record, owner_root: u64) -> Result<u64, u64>
     else
     {
         delete_owner();
-        return Err(0);
+        return Err(failed("its INIT request"));
     };
     let msg = vl::init_message(&request);
     // SAFETY: current_ipc_buf is the calling thread's registered IPC buffer
@@ -285,23 +387,22 @@ fn init_on(send: u64, record: &Record, owner_root: u64) -> Result<u64, u64>
             INIT_TIMEOUT_MS,
         )
     };
-    let Ok(reply) = reply
-    else
+    let reply = match reply
     {
-        // A call that failed before delivery left the copy here; a
-        // delivered one moved it, and the delete of a moved handle is
-        // refused.
-        delete_owner();
-        return Err(0);
+        Ok(reply) => reply,
+        Err(e) =>
+        {
+            std::os::seraph::log!(warn: "a view service's INIT not answered: {e:?}");
+            // A call that failed before delivery left the copy here; a
+            // delivered one moved it, and the delete of a moved handle is
+            // refused.
+            delete_owner();
+            return Err(0);
+        }
     };
-    if let Some((answer, root)) = vl::InitAnswer::from_reply(&reply)
+    // The view service logs what it composed.
+    if let Some((_, root)) = vl::InitAnswer::from_reply(&reply)
     {
-        std::os::seraph::log!(
-            "a view composed: {} apps, {} commands, {} set rows refused",
-            answer.apps,
-            answer.commands,
-            answer.refused
-        );
         return Ok(root);
     }
     for &cap in reply.caps()

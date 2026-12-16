@@ -42,7 +42,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| The session's sets, `/apps` and `/commands` (§ Discovery) | #2141 |
 | Launch views, the base environment, the asks and declarations (§ Asks and declarations, § Base environment, § Launching) | #2144 |
 | Referred asks (§ Grants) | #2145 |
 | The machine set (§ Stores and sets) | #2147 |
@@ -78,7 +77,10 @@ and Chain of Trust](signing.md) § Seals and Sets), and
 its seal (§ The manifest). xtask's packer writes every image's store, `/system/apps/`, and its set,
 `/system/config/apps.set`, both empty since no program of the image is an app yet, and the test sets
 of the test apps in a services-layer image or a test image ([testing.md](testing.md) § Sysroot
-layout), refusing an app whose manifest does not decode or disagrees with its seal. procmgr reads a
+layout), refusing an app whose manifest does not decode or disagrees with its seal. Each session's view
+service reads the sets its profile lists, the image set unless the profile names others, and
+composes the session's `/apps` and `/commands` from them (§ Discovery;
+[services/viewd/README.md](../services/viewd/README.md)). procmgr reads a
 file an app's seal lists, for a process whose signature policy holds the app role, through
 `READ_APP_FILE`: it verifies the seal in the app role under the root pin and seal hash the reader
 passes, and checks the file against its line ([procmgr IPC

@@ -127,6 +127,9 @@ fn holds(bytes: &[u8], text: &str) -> bool
 /// - each of the two refusals of profile validation: `bound-boot`, which
 ///   starts at boot and which image policy binds to an interface, and
 ///   `restart-unbounded`, a restart limit with no backoff;
+/// - the refusal of `memory-unbounded` at load: a `services_share` with no
+///   finite `memory_max` above it, which leaves the session's view service
+///   bounded by nothing below the session's own;
 /// - `required` started at boot before `dependent`, which requires it,
 ///   though its name sorts after and so its file is read after;
 /// - the owner of `operator` derived with no owner registry present
@@ -155,6 +158,8 @@ fn profiles_phase(caps: &Caps)
     for refusal in [
         "/system/config/profiles/bound-boot.profile refused against image policy",
         "/system/config/profiles/restart-unbounded.profile refused at line",
+        "/system/config/profiles/memory-unbounded.profile refused: its view service needs a \
+         finite memory_max",
     ]
     {
         assert!(
@@ -662,6 +667,13 @@ impl Session
 ///   its vfsd root (`HOLD_ROOTS`) serves vfsd's tree, and it, and a node
 ///   reached through it, are dead once the session has ended
 ///   ([`vfsd_roots`]).
+/// - A session's view, as `HOLD_ROOTS` copies its root and its view
+///   service's resolver, lists what its profile gives it, answers an entry
+///   it does not hold not found, and refuses a request on the endpoint of
+///   the other kind ([`session_view`]); a session of the `composed`
+///   profile logs its sets' command-name clash and second root
+///   ([`composition`]); a job at its session's jobs-node max leaves the
+///   view service serving ([`jobs_max`]).
 /// - A leader that never asks for its rounds, a session of an interface
 ///   registered under `SILENT_NONCE`, holds no sessiond thread: another
 ///   session runs and ends meanwhile. It is ended when
@@ -685,6 +697,8 @@ fn sessiond_phase(caps: &Caps)
     session_stop(operator, send, phase);
     named_caps(operator, phase);
     vfsd_roots(operator, phase);
+    composition(caps, operator, phase);
+    jobs_max(operator, phase);
     silent_leader(operator, send, phase);
     let _ = syscall::cap_delete(send);
 }
@@ -1313,27 +1327,29 @@ fn session_life(operator: u64, send: u64, phase: &str)
 }
 
 /// A leader finds the services layer's two named capabilities, each of its
-/// kind, and its session's vfsd root, and its creator endpoint is gone once
-/// its rounds have ended.
+/// kind, its session's vfsd root and its view service's resolver, and its
+/// creator endpoint is gone once its rounds have ended.
 fn named_caps(operator: u64, phase: &str)
 {
     let mut session = Session::open(operator, phase);
     session.expect(PROMPT, phase);
     session.send(
         &format!(
-            "caps {} {} {}",
+            "caps {} {} {} {}",
             sl::HOLD_NOTIFICATION_NAME,
             sl::HOLD_QUEUE_NAME,
-            sl::VFSD_ROOT_NAME
+            sl::VFSD_ROOT_NAME,
+            ipc::viewd_labels::RESOLVER_NAME
         ),
         phase,
     );
     session.expect(
         &format!(
-            "{}=notification {}=event-queue {}=endpoint creator=gone",
+            "{}=notification {}=event-queue {}=endpoint {}=endpoint creator=gone",
             sl::HOLD_NOTIFICATION_NAME,
             sl::HOLD_QUEUE_NAME,
-            sl::VFSD_ROOT_NAME
+            sl::VFSD_ROOT_NAME,
+            ipc::viewd_labels::RESOLVER_NAME
         ),
         phase,
     );
@@ -1343,6 +1359,98 @@ fn named_caps(operator: u64, phase: &str)
         status.success(),
         "{phase}: the named-caps leader's exit gave {status}"
     );
+}
+
+/// How long the composition phase waits for the view service's notices in
+/// logd's history. A test wait bound: the notices are logged before `INIT`
+/// replies, so before the open does.
+const NOTICE_WAIT: Duration = Duration::from_secs(5);
+
+/// A session of the `composed` profile, whose sets are the image set and
+/// both of the services layer's test sets, in that order. The fixtures set's
+/// identity app and the composition set's twin both export the command name
+/// `identity`: the view service logs it and lists it at `/commands` only
+/// under the two qualified names. The composition set names the identity app
+/// under another root pin: the view service logs that row refused, and the
+/// fixtures set's root keeps the app.
+fn composition(caps: &Caps, operator: u64, phase: &str)
+{
+    use svctest_fixtures::apps::{COMMAND_TWIN_APP, IDENTITY_APP, IDENTITY_ENTRY, TestSet};
+
+    assert_ne!(caps.logd_query, 0, "{phase}: no logd.query seed");
+    let session = Session::open_profile(operator, b"composed", phase);
+    let [_, _, view, _] = hold_roots(operator, session.key, phase);
+    let notices = [
+        format!(
+            "command {IDENTITY_ENTRY} exported by two or more apps: listed only under their \
+             qualified names"
+        ),
+        format!(
+            "{}: {IDENTITY_APP} under a second root refused",
+            TestSet::Composition.set_path()
+        ),
+    ];
+    let started = std::time::Instant::now();
+    while !notices.iter().all(|notice| {
+        super::procmgr::logd_history(caps.logd_query, None)
+            .iter()
+            .any(|(_, bytes)| holds(bytes, notice))
+    })
+    {
+        assert!(
+            started.elapsed() < NOTICE_WAIT,
+            "{phase}: logd's history holds not every one of {notices:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let rights = u64::from(namespace_protocol::NamespaceRights::ALL.raw());
+    let (commands, _, _) = crate::ipc_util::ns::ns_lookup(view, b"commands", rights, ipc_buf)
+        .unwrap_or_else(|e| panic!("{phase}: NS_LOOKUP of commands on the view replied {e:#x}"));
+    let listed = super::fs_ipc::listing(commands, ipc_buf);
+    let _ = syscall::cap_delete(commands);
+    for app in [IDENTITY_APP, COMMAND_TWIN_APP]
+    {
+        let qualified = format!("{app}:{IDENTITY_ENTRY}");
+        assert!(
+            listed.iter().any(|name| name == qualified.as_bytes()),
+            "{phase}: /commands does not list {qualified}"
+        );
+    }
+    assert!(
+        !listed.iter().any(|name| name == IDENTITY_ENTRY.as_bytes()),
+        "{phase}: /commands lists {IDENTITY_ENTRY}, which two apps export"
+    );
+    let _ = syscall::cap_delete(view);
+    session.close(phase);
+}
+
+/// A job at its session's jobs-node max: a session of the `jobs-max` profile,
+/// whose jobs node holds 16 MiB, runs `crashme oom-hold` of 32 MiB, which
+/// reaches the max and dies (a fault at a budget node's max is the process's
+/// own limit, which crashd does not hold). The leader still answers, and the
+/// view service, charged to the services node, still serves the session's
+/// view.
+fn jobs_max(operator: u64, phase: &str)
+{
+    /// Pages of 4 KiB past the profile's 16 MiB jobs node.
+    const PAST_THE_MAX: u64 = 8192;
+
+    let mut session = Session::open_profile(operator, b"jobs-max", phase);
+    let [_, _, view, _] = hold_roots(operator, session.key, phase);
+    session.expect(PROMPT, phase);
+    session.send(&format!("{CRASHME_PATH} oom-hold {PAST_THE_MAX}"), phase);
+    // The leader prompts again once the job has ended; a job that held its
+    // pages would print its holding line and never end.
+    session.expect(PROMPT, phase);
+    session.send(&format!("echo {ECHO_MARKER}"), phase);
+    session.expect(ECHO_MARKER, phase);
+    assert!(
+        serves_a_directory(view),
+        "{phase}: the view service does not serve the view once a job reached the jobs node's max"
+    );
+    let _ = syscall::cap_delete(view);
+    session.close(phase);
 }
 
 /// A leader that never asks for its named rounds: sessiond ends its session
@@ -1450,17 +1558,12 @@ fn serves_a_directory(cap: u64) -> bool
     crate::ipc_util::ns::ns_stat(cap, ipc_buf).is_ok_and(|(_, _, kind)| kind == 1)
 }
 
-/// A session sessiond opened has a vfsd endpoint of its own: `HOLD_ROOTS`
-/// copies the session's vfsd root, which serves vfsd's root directory and
-/// resolves `/system`, and the root of its owner's directory under
-/// `/data/owners`, which serves a directory that holds no `system`; once the leader's exit ends the session, the copy is
-/// dead (sessiond revoked the parent of every capability vfsd minted for the
-/// session), and `HOLD_ROOTS` of the ended key replies `NO_SESSION`.
-fn vfsd_roots(operator: u64, phase: &str)
+/// The capabilities `HOLD_ROOTS` copies of the running session `key`: its
+/// vfsd root, its owner root, the root of its view and its view service's
+/// resolver.
+pub(super) fn hold_roots(operator: u64, key: u64, phase: &str) -> [u64; 4]
 {
     let nonce = nonce(operator, phase);
-    let session = Session::open(operator, phase);
-    let key = session.key;
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let msg = IpcMessage::builder(sl::HOLD_ROOTS)
         .word(0, nonce)
@@ -1475,10 +1578,39 @@ fn vfsd_roots(operator: u64, phase: &str)
         "{phase}: HOLD_ROOTS replied {:#x}",
         reply.label
     );
-    let roots = reply.caps().to_vec();
-    let root = *roots
-        .first()
-        .unwrap_or_else(|| panic!("{phase}: HOLD_ROOTS carried no root"));
+    <[u64; 4]>::try_from(reply.caps()).unwrap_or_else(|_| {
+        panic!(
+            "{phase}: HOLD_ROOTS carried {} capabilities, not 4",
+            reply.caps().len()
+        )
+    })
+}
+
+/// Whether `cap` is answered at all: a call of `NS_STAT` on it returns,
+/// whatever its reply.
+fn answers(cap: u64) -> bool
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    // SAFETY: ipc_buf is the registered IPC buffer.
+    unsafe { ipc::ipc_call(cap, &IpcMessage::new(ipc::ns_labels::NS_STAT), ipc_buf) }.is_ok()
+}
+
+/// A session sessiond opened has a vfsd endpoint of its own and a view
+/// service: `HOLD_ROOTS` copies the session's vfsd root, which serves vfsd's
+/// root directory and resolves `/system`; the root of its owner's directory
+/// under `/data/owners`, which serves a directory that holds no `system`;
+/// and the root of its view and its view service's resolver, which
+/// [`session_view`] checks. Once the leader's exit ends the session, every
+/// one is dead (sessiond revoked the parent of every capability vfsd minted
+/// for the session and the originals of both of the view service's
+/// endpoints), and `HOLD_ROOTS` of the ended key replies `NO_SESSION`.
+fn vfsd_roots(operator: u64, phase: &str)
+{
+    let nonce = nonce(operator, phase);
+    let session = Session::open(operator, phase);
+    let key = session.key;
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let [root, owner_root, view, resolver] = hold_roots(operator, key, phase);
     assert!(
         serves_a_directory(root),
         "{phase}: the session's vfsd root does not serve a directory"
@@ -1499,9 +1631,6 @@ fn vfsd_roots(operator: u64, phase: &str)
     // The operator profile uses owner storage: the second root is its
     // owner's directory under /data/owners, which vfsd made on the owner's
     // first session and which holds no system directory.
-    let owner_root = *roots
-        .get(1)
-        .unwrap_or_else(|| panic!("{phase}: HOLD_ROOTS carried no owner root"));
     assert!(
         serves_a_directory(owner_root),
         "{phase}: the session's owner root does not serve a directory"
@@ -1516,16 +1645,16 @@ fn vfsd_roots(operator: u64, phase: &str)
         .is_err(),
         "{phase}: the session's owner root resolves system: it is not the owner's directory"
     );
+    session_view(view, resolver, phase);
     session.close(phase);
+    let caps = [root, owner_root, view, resolver, system];
     let start = std::time::Instant::now();
-    while roots
-        .iter()
-        .chain([&system])
-        .any(|&cap| serves_a_directory(cap))
+    while caps.iter().any(|&cap| answers(cap))
     {
         assert!(
             start.elapsed() < ROOT_DEATH_WAIT,
-            "{phase}: a capability of the ended session's vfsd endpoint still serves"
+            "{phase}: a capability of the ended session's vfsd endpoint or view service still \
+             answers"
         );
         std::thread::sleep(POLL);
     }
@@ -1535,10 +1664,126 @@ fn vfsd_roots(operator: u64, phase: &str)
         sl::NO_SESSION,
         "{phase}: HOLD_ROOTS of the ended session replied {label:#x}"
     );
-    for cap in roots.into_iter().chain([system])
+    for cap in caps
     {
         let _ = syscall::cap_delete(cap);
     }
+}
+
+/// The names the root of an operator session's view lists, in order: the
+/// profile uses owner storage and sets `view_system`, and its leader is a
+/// program.
+const OPERATOR_VIEW_ROOT: [&[u8]; 6] = [
+    b"apps",
+    b"commands",
+    b"files",
+    b"settings",
+    b"system",
+    b"programs",
+];
+
+/// The view of an operator session, of root `view`, and its view service's
+/// resolver `resolver`: its root lists [`OPERATOR_VIEW_ROOT`]; `files` is
+/// the owner's directory, which holds no `system`; `data`, an entry the
+/// session does not hold, is not found; a namespace request on the resolver,
+/// which is the request endpoint's, and `RESOLVE_COMMAND` on the view's
+/// root, which is the namespace endpoint's, are each refused by kind.
+fn session_view(view: u64, resolver: u64, phase: &str)
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let rights = u64::from(namespace_protocol::NamespaceRights::ALL.raw());
+    let listed = super::fs_ipc::listing(view, ipc_buf);
+    assert_eq!(
+        listed,
+        OPERATOR_VIEW_ROOT.map(<[u8]>::to_vec),
+        "{phase}: the session view's root lists {:?}",
+        listed
+            .iter()
+            .map(|name| String::from_utf8_lossy(name))
+            .collect::<Vec<_>>()
+    );
+    let (files, kind, _) = crate::ipc_util::ns::ns_lookup(view, b"files", rights, ipc_buf)
+        .unwrap_or_else(|e| panic!("{phase}: NS_LOOKUP of files on the view replied {e:#x}"));
+    assert_eq!(kind, 1, "{phase}: files on the view is no directory");
+    assert!(
+        crate::ipc_util::ns::ns_lookup(files, b"system", rights, ipc_buf).is_err(),
+        "{phase}: the view's files resolves system: it is not the owner's directory"
+    );
+    let _ = syscall::cap_delete(files);
+    assert_eq!(
+        crate::ipc_util::ns::ns_lookup(view, b"data", rights, ipc_buf).err(),
+        Some(namespace_protocol::NsError::NotFound.as_label()),
+        "{phase}: data, which the session does not hold, is not answered not found"
+    );
+    refused_by_kind(
+        resolver,
+        &IpcMessage::new(ipc::ns_labels::NS_STAT),
+        "NS_STAT on the view service's request endpoint",
+        phase,
+    );
+    let name = b"identity";
+    refused_by_kind(
+        view,
+        &IpcMessage::builder(ipc::viewd_labels::RESOLVE_COMMAND)
+            .word(0, name.len() as u64)
+            .bytes(1, name)
+            .build(),
+        "RESOLVE_COMMAND on the view service's namespace endpoint",
+        phase,
+    );
+}
+
+/// `msg`, `what`, on `cap` is refused by the request gate for its badge's
+/// kind.
+#[inline(never)]
+fn refused_by_kind(cap: u64, msg: &IpcMessage, what: &str, phase: &str)
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    // SAFETY: ipc_buf is the registered IPC buffer.
+    let reply = unsafe { ipc::ipc_call(cap, msg, ipc_buf) }
+        .unwrap_or_else(|e| panic!("{phase}: {what} failed: {e:?}"));
+    assert_eq!(
+        refusal_of(&reply),
+        Some(Refusal::WrongKind),
+        "{phase}: {what} replied {:#x} ({})",
+        reply.label,
+        reply.word(0)
+    );
+}
+
+/// A session of the operator profile, which uses owner storage, opened, and
+/// the root of its view, which `HOLD_ROOTS` copies: for
+/// [`assert_view_reresolved`].
+pub(super) fn open_with_view(caps: &Caps, phase: &str) -> (Session, u64)
+{
+    let operator = operator(caps, phase);
+    let session = Session::open(operator, phase);
+    let [root, owner_root, view, resolver] = hold_roots(operator, session.key, phase);
+    for cap in [root, owner_root, resolver]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    (session, view)
+}
+
+/// The view of root `view`, of a session of the operator profile, walks
+/// into its owner's storage: its `files` is found and lists. After a
+/// restart of the owner mount's driver, the view service's held capability
+/// of `files` is dead, so this walk shows the view service walked to it again
+/// through the session's vfsd root.
+pub(super) fn assert_view_reresolved(view: u64, phase: &str)
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let rights = u64::from(namespace_protocol::NamespaceRights::ALL.raw());
+    let (files, kind, _) = crate::ipc_util::ns::ns_lookup(view, b"files", rights, ipc_buf)
+        .unwrap_or_else(|e| panic!("{phase}: NS_LOOKUP of files on the view replied {e:#x}"));
+    assert_eq!(kind, 1, "{phase}: files on the view is no directory");
+    let listed = crate::ipc_util::ns::ns_readdir(files, 0, ipc_buf);
+    assert!(
+        listed.is_ok(),
+        "{phase}: NS_READDIR of the view's files replied {listed:?}"
+    );
+    let _ = syscall::cap_delete(files);
 }
 
 /// A session of the operator profile, which uses owner storage, opened and

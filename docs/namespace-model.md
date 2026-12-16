@@ -115,9 +115,11 @@ mints the session's capabilities on it
 ([namespace-composition.md](../services/vfsd/docs/namespace-composition.md)
 § Per-session driver endpoints); a capability reached through the system
 root, outside any session, is minted on the driver's service endpoint and
-lives until the driver's teardown. The view service
-([#2141](https://github.com/kottlerg/seraph/issues/2141)) is design
-intent.
+lives until the driver's teardown. The view service serves each
+session on two endpoints sessiond makes for it, and mints every node
+capability of the session's views on its namespace endpoint, whose
+original sessiond revokes at the session's end
+([services/viewd/README.md](../services/viewd/README.md)).
 
 Revocation of one subtree within an endpoint requires server-side
 bookkeeping (revocation epochs in the badge, or per-server
@@ -386,10 +388,14 @@ std bindings see
 
 ## Views
 
-Implementation status: design intent; not yet implemented, apart from the forwarded entry
-(§ Cross-server entries), which is built. The view service and the session view are built by
-[#2141](https://github.com/kottlerg/seraph/issues/2141), and launch views, the trees passed down a
-job and the working directory's rule by [#2144](https://github.com/kottlerg/seraph/issues/2144).
+Implementation status: the view service, the session view, the view rules as the session view
+meets them and the forwarded entry (§ Cross-server entries) are built
+([services/viewd/README.md](../services/viewd/README.md)); while a leader is a program, sessiond
+installs the root the view service's `INIT` replies as the leader's, and the view service's install
+of an app leader's root through the view installer is built by
+[#2141](https://github.com/kottlerg/seraph/issues/2141). Launch views, the trees passed down a
+job and the working directory's rule are design intent, built by
+[#2144](https://github.com/kottlerg/seraph/issues/2144).
 Designation stays design intent for [#153](https://github.com/kottlerg/seraph/issues/153) (v0.6.0).
 
 Each session's namespace is composed by its view service, a namespace server sessiond starts for
@@ -488,8 +494,8 @@ This makes the mechanism agnostic to:
   root. Other processes hold attenuations.
 - **Sessions** — each session's view service composes every process's
   view from the session's profile, its owner's storage and the grants of
-  the launch, and installs it ([Views](#views); design intent, not yet
-  implemented: [#2141](https://github.com/kottlerg/seraph/issues/2141),
+  the launch, and installs it ([Views](#views); the session view is
+  built, and launch views are design intent, not yet implemented:
   [#2144](https://github.com/kottlerg/seraph/issues/2144)). An owner, and
   from v0.5.0 an authenticated account, becomes the policy-layer mapping
   from a session to the storage its views hold.

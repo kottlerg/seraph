@@ -91,6 +91,7 @@
 //!   before memory runs short.
 
 mod calls;
+mod headroom;
 mod owners;
 mod profiles;
 mod rounds;
@@ -214,6 +215,8 @@ struct Sessiond
     /// leaders of `sessiond_labels::SILENT_NONCE`'s sessions take no named
     /// rounds, and every leader's rounds carry the two held capabilities.
     hold: bool,
+    /// The view services' named rounds, which the view round thread serves.
+    view_rounds: view::ViewRounds,
 }
 
 fn main() -> !
@@ -310,6 +313,12 @@ fn main() -> !
     if let Err(e) = std::thread::Builder::new().spawn(move || sessiond.vfsd.serve_ends())
     {
         std::os::seraph::log!(error: "end thread not started: {e}");
+        syscall::thread_exit();
+    }
+    // Without the view round thread no view service starts, so no session.
+    if let Err(e) = std::thread::Builder::new().spawn(move || sessiond.view_rounds.serve())
+    {
+        std::os::seraph::log!(error: "view round thread not started: {e}");
         syscall::thread_exit();
     }
     // The boot sessions' leaders take their rounds from the service threads.
@@ -417,6 +426,7 @@ impl Sessiond
                 .map_or_else(Restarts::default, |r| Restarts::new(r.limit))
         }));
         tables.restarts = restarts;
+        let view_rounds = view::ViewRounds::new()?;
         let _ = tables.owners_read(vfsd::mount_of(&owners), owners.losses);
         if !owners.present
         {
@@ -436,6 +446,7 @@ impl Sessiond
             changed: Condvar::new(),
             deaths: Mutex::new(deaths),
             hold: false,
+            view_rounds,
         })
     }
 

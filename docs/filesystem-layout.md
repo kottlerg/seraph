@@ -40,7 +40,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | The machine store and the machine set (§ The machine's tree) | #2147 |
 | `/programs` removed (§ Today, § Session view) | #2151 |
 | Spaces, and machine-profile and space owners found and recorded in the owner registry (§ Owners) | #2156 |
-| The session view: `/apps`, `/commands`, `/files`, `/settings`, `/spaces`, the operator option (§ Session view) | #2141 |
 | `/scratch`, `/temp`, `/runtime`, the recovery console (§ Owners, § Session view) | #2142 |
 | App trees served from the store (§ Session view) | #2143 |
 | Launch views, `/self`, `/tmp`, containers and groups (§ Session view, § Launch view) | #2144 |
@@ -66,12 +65,13 @@ stages them ([Build System](build-system.md) § Build Output: the Sysroot). vfsd
 `/data/owners` is an empty directory, never the root filesystem's, when the partition is absent
 ([Storage](storage.md) § GPT Role-GUID Discovery). Logs are written under `/data/machine/log`,
 cores under `/data/machine/crash`, and a service whose recipe sets `state = yes` keeps its state
-in `/data/machine/state/<service>/`. A session's leader receives
-sessiond's recipe namespace, the system root in the default image
-([Session Supervision](session-supervision.md) § Today). sessiond derives each image profile's owner
-and reads the owner registry at start, which no owner is recorded in yet; no owner's directory or
-view exists, and no app
-outside the test sets of a services-layer or test image ([Testing](testing.md) § Sysroot layout).
+in `/data/machine/state/<service>/`. A session's leader's root is its session view (§ Session
+view), which its view service composes: `/apps`, `/commands`, `/files` and `/settings`, a
+read-only `/programs` while the leader is a program, and a read-only `/system` for a profile
+that sets `view_system` ([Session Supervision](session-supervision.md) § Today). sessiond derives
+each image profile's owner and reads the owner registry at start, which no owner is recorded in
+yet, and no app exists outside the test sets of a services-layer or test image
+([Testing](testing.md) § Sysroot layout).
 
 | Today | Moves to | Issue |
 |---|---|---|

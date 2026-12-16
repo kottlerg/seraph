@@ -1024,7 +1024,10 @@ mod tests
                 }
                 let profile = decoded.unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
                 assert_eq!(
-                    sessiond_config::launch::bounds_view(profile.memory_max, profile.services_share),
+                    sessiond_config::launch::bounds_view(
+                        profile.memory_max,
+                        profile.services_share
+                    ),
                     name != "memory-unbounded",
                     "{}: its view service's bound",
                     path.display()

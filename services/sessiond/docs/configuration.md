@@ -61,6 +61,8 @@ of a list entry that carries a prefix stays apart from a name.
 | `hangup_grace` | time | `0ms` | how long a hung-up or terminated session has before it is ended |
 | `private_image` | `yes` or `no` | `no` | whether the session's processes run from a private image of their programs |
 | `debug_opt_out` | `yes` or `no` | `yes` | whether the session's processes may declare themselves undebuggable or core-less (`DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`) |
+| `sets` | 1 to `viewd_labels::SETS_MAX` (4) absolute install paths separated by spaces or tabs, each ending `.set` and at most `viewd_labels::SET_PATH_MAX` (64) bytes, none twice | `/system/config/apps.set` | the app sets the session's view composes, in order ([viewd](../../viewd/README.md)) |
+| `view_system` | `yes` or `no` | `no` | whether the session's view holds a read-only `/system`, the operator option ([docs/filesystem-layout.md](../../../docs/filesystem-layout.md) § Session view) |
 
 A profile restarts when it states both `restart_limit` and `restart_backoff`, and not when it
 states neither. Beside the refusals of the format, a profile is refused:
@@ -79,6 +81,13 @@ states neither. Beside the refusals of the format, a profile is refused:
   would leave the session's jobs no memory.
 
 The rules that span keys are judged once every line is read, in the order above.
+
+Every session runs a view service in its services node
+([docs/session-supervision.md](../../../docs/session-supervision.md)), so sessiond refuses at
+load, and logs, a profile that sets no finite `memory_max` or no `services_share` below it
+(`launch::bounds_view`): such a profile would leave the view service bounded by nothing below the
+session's own max. The rule is sessiond's, applied once the file has decoded, so
+`profile::decode` takes such a file.
 
 ### The set of profiles
 

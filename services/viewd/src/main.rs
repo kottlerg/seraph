@@ -154,6 +154,7 @@ fn answer(
                     *viewd = Some(started);
                     reply.set_or_delete_caps(answer);
                     start_namespace_threads(started, namespace);
+                    std::os::seraph::log!("serving the view: {} pages charged", own_pages());
                 }
                 Err(code) =>
                 {
@@ -231,6 +232,26 @@ fn init_view(init: &vl::InitRequest, namespace: u64) -> Result<(&'static Viewd, 
         namespace,
     );
     Ok((Box::leak(Box::new(viewd)), answer.reply(root)))
+}
+
+/// The pages memmgr charges viewd's own account (`QUERY_MEMORY_USAGE`
+/// `data[0]`), the measure of a session's view service that its `INIT` log
+/// carries; 0 when memmgr does not answer it.
+fn own_pages() -> u64
+{
+    let request = IpcMessage::new(ipc::memmgr_labels::QUERY_MEMORY_USAGE);
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
+    match unsafe {
+        ipc::ipc_call(
+            std::os::seraph::startup_info().memmgr_endpoint,
+            &request,
+            std::os::seraph::current_ipc_buf(),
+        )
+    }
+    {
+        Ok(reply) if reply.label == ipc::memmgr_errors::SUCCESS => reply.word(0),
+        _ => 0,
+    }
 }
 
 /// Start the namespace endpoint's receivers on `viewd`'s view; a thread that

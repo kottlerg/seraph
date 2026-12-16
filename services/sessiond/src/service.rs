@@ -638,6 +638,20 @@ impl Sessiond
         }
     }
 
+    /// End the session `key` names, in `slot`, before anything of it is
+    /// made, for `why`: the relay `relay` (0 for none) is deleted and the
+    /// pin given up.
+    fn unmade_before(&self, key: u64, slot: usize, relay: u64, why: &str) -> Unmade
+    {
+        if relay != 0
+        {
+            let _ = syscall::cap_delete(relay);
+        }
+        self.end_session(key, why);
+        self.release_session(slot);
+        Unmade::Failed(0)
+    }
+
     /// Make the budget nodes and the leader of the session `key` names, of
     /// the profile `profile`, in `slot`, busy and pinned for the caller,
     /// with the death relay `relay` (0 for none), the session's vfsd
@@ -664,14 +678,12 @@ impl Sessiond
         let Some(record) = self.loaded.records.get(profile)
         else
         {
-            if relay != 0
-            {
-                let _ = syscall::cap_delete(relay);
-            }
-            self.end_session(key, "its profile is gone");
-            self.release_session(slot);
-            return Err(Unmade::Failed(0));
+            return Err(self.unmade_before(key, slot, relay, "its profile is gone"));
         };
+        if !crate::headroom::hold()
+        {
+            return Err(self.unmade_before(key, slot, relay, "sessiond's CSpace was not funded"));
+        }
         let options = LeaderCreate {
             private_image: record.private_image,
             relay: relay != 0,
@@ -1356,8 +1368,12 @@ impl Sessiond
     {
         let pinned = {
             let mut tables = self.tables();
+            // A session whose view service is not yet filled in is still
+            // being made: its maker ends it on the failed start, and the end
+            // of a view service it destroyed is no hangup.
             tables
                 .session_of_identity(identity)
+                .filter(|&key| tables.sessions.get(key).is_some_and(|s| s.view.handle != 0))
                 .and_then(|key| tables.sessions.pin(key).map(|slot| (key, slot)))
         };
         let Some((key, slot)) = pinned

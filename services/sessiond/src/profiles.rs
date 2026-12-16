@@ -26,7 +26,7 @@ use std::os::seraph::{VerifiedData, VerifiedRole, namespace_lookup_file, read_ve
 
 use objsig::{INDEX_NAME, Index};
 use sessiond_config::launch::{self, Budget};
-use sessiond_config::profile::{self, Leader, Persist, Profile, Restart, Start};
+use sessiond_config::profile::{self, Leader, OnExit, Persist, Profile, Restart, Start};
 use sessiond_config::{grants, policy, set};
 
 use ipc::badge::Rights;
@@ -80,6 +80,11 @@ pub struct Record
     /// The names of the endpoints its sessions serve, in its `endpoints`
     /// order.
     pub endpoints: Vec<String>,
+    /// The test seeds its leader receives by name, bit `i` for
+    /// `sessiond_labels::TEST_SEEDS[i]`: its `seeds`.
+    pub seeds: u8,
+    /// What sessiond does when its leader ends: its `on_exit`.
+    pub on_exit: OnExit,
     /// The endpoints its sessions are clients of, in its `uses` order;
     /// filled after the records, as `requires` is.
     pub uses: Vec<Use>,
@@ -156,9 +161,11 @@ impl Loaded
 }
 
 /// Read image policy, the image profiles and the image grants, and judge
-/// them: the profiles taken and the order of the boot profiles. Allocation
-/// failures refuse the file or profile they meet, logged.
-pub fn load() -> Loaded
+/// them, sessiond holding the test seeds `held` (bit `i` for
+/// `sessiond_labels::TEST_SEEDS[i]`): the profiles taken and the order of
+/// the boot profiles. Allocation failures refuse the file or profile they
+/// meet, logged.
+pub fn load(held: u8) -> Loaded
 {
     let policy_data = match read(POLICY_PATH)
     {
@@ -190,7 +197,7 @@ pub fn load() -> Loaded
     let mut taken: Vec<(Profile<'_>, OwnerId)> = Vec::new();
     for (name, data) in &files
     {
-        let Some(profile) = judge(name, data, &policy)
+        let Some(profile) = judge(name, data, &policy, held)
         else
         {
             continue;
@@ -219,12 +226,14 @@ fn unreachable_policy() -> policy::Policy<'static>
     syscall::thread_exit()
 }
 
-/// Decode the profile `name` from `data` and judge it alone and against
-/// `policy`: the profile, or `None`, logged.
+/// Decode the profile `name` from `data` and judge it alone, against
+/// `policy` and against the test seeds sessiond holds, `held`: the
+/// profile, or `None`, logged.
 fn judge<'a>(
     name: &'a str,
     data: &'a VerifiedData,
     policy: &policy::Policy<'_>,
+    held: u8,
 ) -> Option<Profile<'a>>
 {
     let profile = match profile::decode(name.as_bytes(), data.bytes())
@@ -254,6 +263,15 @@ fn judge<'a>(
         // names its app.
         std::os::seraph::log!(
             warn: "{PROFILES_DIR}/{name}{PROFILE_SUFFIX} refused: an app leader ({identifier} {entry}) has no set to start from"
+        );
+        return None;
+    }
+    if profile.lacks_test_seeds(held)
+    {
+        // Only sessiond's usertest-image recipe seeds it with the test seeds
+        // (`sessiond_labels::TEST_SEEDS_ARG`).
+        std::os::seraph::log!(
+            warn: "{PROFILES_DIR}/{name}{PROFILE_SUFFIX} refused: it needs a test seed sessiond does not hold"
         );
         return None;
     }
@@ -449,6 +467,8 @@ fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>) ->
             .map(|declared| String::from(declared.endpoint))
             .collect(),
         uses: Vec::new(),
+        seeds: profile.seeds,
+        on_exit: profile.on_exit,
     }
 }
 

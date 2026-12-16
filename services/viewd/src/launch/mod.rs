@@ -28,9 +28,12 @@
 //! job's end frees the job and every view in it, and each freed badge's
 //! original is revoked, so no copy outlives what it names. A serial is
 //! never reused in a session, so a node cap of a freed view names nothing.
-//! The first process of a job is observed through the job, as procmgr binds
-//! an observer on a handle that names a job to the job, so its view lives
-//! until the job ends.
+//! Each observer's posts carry its view's serial. The first process of a
+//! job is observed through the job, as procmgr binds an observer on a
+//! handle that names a job to the job, so its view lives until the job
+//! ends. Before any call on the launcher handle, procmgr confirms on the
+//! installer that it names a child of the leader's tree that has not
+//! started, so no call waits on a server the caller chose.
 //!
 //! # Locks
 //!
@@ -70,12 +73,10 @@ pub(crate) const SERIAL_BITS: u32 = 24;
 /// that many jobs, or launch views, makes no more.
 const SERIAL_END: u32 = 1 << SERIAL_BITS;
 
-/// The tag bit of a job observer's correlator; a launch view's process
-/// observer's is the view's serial.
-const JOB_TAG: u64 = 1 << 63;
-
 /// Entries the event queue holds: an end of each view and job the view
-/// service holds, and room for the stops and continues procmgr posts too.
+/// service holds, and room for the stops and continues procmgr posts too,
+/// which no bound holds: a post the full queue refuses is dropped
+/// (services/viewd/docs/launch.md § Bounds).
 const EVENTS: u32 = 256;
 
 const _: () = assert!(EVENTS as usize > 2 * (LAUNCH_VIEWS_MAX + JOBS_MAX));
@@ -285,14 +286,28 @@ impl Launches
         }
     }
 
-    /// The process of the launch view `serial` ended: the view is freed
-    /// unless its job's end frees it.
-    fn process_ended(&self, serial: u32)
+    /// The observer of the launch view `serial` was posted an end of
+    /// `cause`: a process's end frees its view, and a job's end
+    /// (`OBSERVE_CAUSE_JOB_ENDED`), posted to the view of the job's first
+    /// process, frees the job and every view in it. An end for a serial no
+    /// live view holds, as from the observer of a launch refused after its
+    /// bind, frees nothing: a serial is never reused.
+    fn ended(&self, serial: u32, cause: u8)
     {
-        let ends = self.state().views.get(&serial).map(|view| view.ends);
-        if ends == Some(Ends::WithProcess)
+        let view = self
+            .state()
+            .views
+            .get(&serial)
+            .map(|view| (view.ends, view.job));
+        match view
         {
-            self.free_view(serial);
+            Some((Ends::WithProcess, _)) => self.free_view(serial),
+            Some((Ends::WithJob, job)) if cause == procmgr_labels::OBSERVE_CAUSE_JOB_ENDED =>
+            {
+                self.free_job(job);
+            }
+            _ =>
+            {}
         }
     }
 }
@@ -487,6 +502,7 @@ fn launch(
     let records = viewd.launches();
     let installer = records.state().installer.ok_or(viewd_errors::NOT_ADOPTED)?;
     let caller = caller_of(viewd, admitted.identity(), admitted.rights())?;
+    calls::check_child(installer, launcher, ipc_buf)?;
     let identity = calls::identity(launcher, procmgr_labels::IDENTITY_OF_APP, ipc_buf)?
         .ok_or(viewd_errors::NOT_ADMITTED)?;
     let own = admitted_app(viewd, &identity)?;
@@ -502,7 +518,17 @@ fn launch(
     };
     let directory = viewd.app_directory(own).ok_or(viewd_errors::NOT_ADMITTED)?;
     let manifest = calls::read_manifest(&directory, &identity, ipc_buf)?;
-    let object = crate::resolve::seal_object(viewd, own)?;
+    let object = crate::resolve::seal_object(viewd, own).map_err(|code| {
+        std::os::seraph::log!(warn: "launch: the app's seal is refused, code {code:#x}");
+        if code == viewd_errors::IO_ERROR
+        {
+            code
+        }
+        else
+        {
+            viewd_errors::MANIFEST_REFUSED
+        }
+    })?;
     let signed = objsig::trailer::split(&object).map_err(|_| viewd_errors::MANIFEST_REFUSED)?;
     let seal = Seal::parse(signed.body()).map_err(|_| viewd_errors::MANIFEST_REFUSED)?;
     let stated = stated(viewd, &manifest, &seal, &identity.entry)?;
@@ -536,19 +562,10 @@ fn launch(
     };
     let (serial, job_badge) =
         records.make_view(request, caller.job, Served { grant, apps }, ends)?;
-    let correlator = if first
-    {
-        JOB_TAG | u64::from(caller.job)
-    }
-    else
-    {
-        u64::from(serial)
-    };
     let outcome = install(
         viewd,
         (installer, launcher),
         (serial, job_badge, own),
-        correlator,
         ipc_buf,
     );
     match outcome
@@ -614,12 +631,11 @@ fn stated<'a>(
 
 /// Install the launch view `serial` on the child `launcher` names, through
 /// `installer`, granting it `job_badge`: its root the view's, its bundle the
-/// tree of the app `own`, and its end posted under `correlator`.
+/// tree of the app `own`, and its end posted under the view's serial.
 fn install(
     viewd: &Viewd,
     (installer, launcher): (u64, u64),
     (serial, job_badge, own): (u32, u64, usize),
-    correlator: u64,
     ipc_buf: *mut u64,
 ) -> Result<(), u64>
 {
@@ -649,7 +665,7 @@ fn install(
             bundle,
             job: job_badge,
         },
-        (queue, correlator),
+        (queue, u64::from(serial)),
         ipc_buf,
     )
 }
@@ -709,14 +725,7 @@ fn drain(viewd: &'static Viewd, queue: u64) -> !
         {
             continue;
         }
-        let serial = u32::try_from(entry.tag & !JOB_TAG).unwrap_or(u32::MAX);
-        if entry.tag & JOB_TAG == 0
-        {
-            viewd.launches().process_ended(serial);
-        }
-        else if event.cause == procmgr_labels::OBSERVE_CAUSE_JOB_ENDED
-        {
-            viewd.launches().free_job(serial);
-        }
+        let serial = u32::try_from(entry.tag).unwrap_or(u32::MAX);
+        viewd.launches().ended(serial, event.cause);
     }
 }

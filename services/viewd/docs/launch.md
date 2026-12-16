@@ -34,17 +34,22 @@ outlives what it names (§ Lifetimes).
 `LAUNCH_VIEW` carries the child's launcher handle, made by `CREATE_FROM_APP` and not started, and
 the session paths of the entries to grant. The view service, in order:
 
-1. **Reads the identity.** procmgr's `QUERY_IDENTITY` names the app and the entry the child was
+1. **Checks the child.** On the installer, procmgr confirms that the launcher handle names a
+   child its `CREATE_FROM_APP` made in the leader's tree that has not started: an `INSTALL_VIEW`
+   open that stages nothing, then its abort. Any other cap is refused `NOT_ADMITTED`, so every
+   later call on the handle reaches procmgr, and none waits on a server the caller chose.
+2. **Reads the identity.** procmgr's `QUERY_IDENTITY` names the app and the entry the child was
    created from, by root pin, seal hash and identifier, and its interpreter for an interpreted
    entry. A set row of the session must map each, so the child is an app of the view; a child
    procmgr recorded no identity for is refused `NOT_ADMITTED`.
-2. **Reads the manifest.** The app's `manifest` is read through procmgr's `READ_APP_FILE` under
+3. **Reads the manifest.** The app's `manifest` is read through procmgr's `READ_APP_FILE` under
    the recorded pin and seal hash, so its bytes are those the verified seal commits, then decoded
-   and checked against the seal (`app_manifest::agree`). A manifest that does not read, decode or
-   agree, or that states no such entry, is refused `MANIFEST_REFUSED` and logged. An entry whose
-   `callers` is `leader` is launched only on a badge carrying `JOB_RIGHT_LEADER`.
-3. **Composes the grant** (§ The grant).
-4. **Installs the view** through the view installer sessiond handed over with `ADOPT_LEADER`
+   and checked against the app's seal, read from its store, whose hash must be the set row's
+   (`app_manifest::agree`). A seal that does not match, or a manifest that does not read, decode
+   or agree, or that states no such entry, is refused `MANIFEST_REFUSED` and logged. An entry
+   whose `callers` is `leader` is launched only on a badge carrying `JOB_RIGHT_LEADER`.
+4. **Composes the grant** (§ The grant).
+5. **Installs the view** through the view installer sessiond handed over with `ADOPT_LEADER`
    (`INSTALL_VIEW`): the launch view's root, the tree of the child's own app as its bundle, and its
    job badge as `viewd.job`. Before the commit it observes the child (`OBSERVE`), so no committed
    view goes unfreed. A refused round or observer aborts the install, frees the view and answers
@@ -97,7 +102,9 @@ it answers `NotFound`.
 ## Lifetimes
 
 procmgr posts the end of each launched process, and of each job, to one event queue, which a
-thread of the view service drains:
+thread of the view service drains. Each observer's posts carry its view's serial, and an end for a
+serial no live view holds frees nothing, as the end the observer of a launch refused after its
+bind posts: a serial is never reused.
 
 - the first process of a job is observed through its job, as procmgr binds an observer on a handle
   that names a job's first process to the job, so its view lives until the job ends;
@@ -116,10 +123,13 @@ one lock, held for a lookup or a change and never across a call.
 | `JOBS_MAX` | 16 jobs held at once | `JOB_BADGE` refused `LIMIT` |
 | `LAUNCH_VIEWS_MAX` | 64 launch views held at once | `LAUNCH_VIEW` refused `LIMIT` |
 | Serials | 2^24 - 1 jobs and launch views each per session | refused `LIMIT` |
-| Event queue | 256 entries | never reached: twice the views and jobs held |
+| Event queue | 256 entries | a post the full queue refuses is dropped |
 
 A job whose first process was never launched is never observed, and holds its place until the
-session ends.
+session ends. The event queue holds twice the views and jobs held, but procmgr posts each launched
+process's stops and continues to it too, which no bound holds: a queue they fill drops the end
+posted next, and its view, or its job, then holds its place until the session ends
+([docs/threat-model.md](../../../docs/threat-model.md) § Sessions and Apps, Gaps).
 
 ---
 

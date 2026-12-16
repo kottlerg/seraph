@@ -213,7 +213,10 @@ holds as `viewd.job`, which launches into the same job.
 | `data[0]` on | The session paths of the entries the launch grants, as `JOB_BADGE`'s |
 | cap[0] | The child's launcher handle, carrying `LAUNCHER_RIGHT_QUERY` and `LAUNCHER_RIGHT_OBSERVE`; the view service deletes it on every path |
 
-The view service asks procmgr for the identity the child was created with (`QUERY_IDENTITY`), maps
+The view service has procmgr confirm on its installer that the launcher handle names a child
+`CREATE_FROM_APP` made in the leader's tree that has not started (an `INSTALL_VIEW` open that
+stages nothing, then its abort), so no call on the handle waits on a server the caller chose. It
+asks procmgr for the identity the child was created with (`QUERY_IDENTITY`), maps
 it to an app of the view, reads the app's manifest under the recorded seal (`READ_APP_FILE`) and
 checks it against the seal, and composes the grant: each path held by the launcher's view, asked
 by the launched entry, and within the job's ceiling. It installs the view on the child through the
@@ -231,8 +234,8 @@ Reply `SUCCESS` with no word and no cap: the view is installed, and the child ma
 | `NOT_ADOPTED` | sessiond has not handed the view service its installer (`ADOPT_LEADER`) |
 | `STALE_JOB` | The badge's job or launch view has ended |
 | `JOB_LAUNCHED` | The leader's badge, of a job whose first process was launched |
-| `NOT_ADMITTED` | procmgr recorded no app identity for the child, or no set row of the session maps the app or its interpreter |
-| `MANIFEST_REFUSED` | The manifest's read was refused, or it does not decode, disagrees with the seal, or states no such entry |
+| `NOT_ADMITTED` | procmgr does not confirm the launcher handle as a child `CREATE_FROM_APP` made in the leader's tree that has not started, procmgr recorded no app identity for the child, or no set row of the session maps the app or its interpreter |
+| `MANIFEST_REFUSED` | The app's seal in its store does not split or its hash is not the set row's, the manifest's read was refused, or it does not decode, disagrees with the seal, or states no such entry |
 | `LEADER_ONLY` | The entry's `callers` is `leader` and the badge lacks `JOB_RIGHT_LEADER` |
 | `NOT_IN_VIEW` | The launcher's view does not hold a path |
 | `NOT_ASKED` | No ask of the launched entry covers a path |

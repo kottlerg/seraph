@@ -42,6 +42,37 @@ fn delete_all(caps: &[u64])
     }
 }
 
+/// Check on `installer` that `launcher` names a child procmgr's
+/// `CREATE_FROM_APP` made in the installer's tree and has not started: an
+/// `INSTALL_VIEW` open that stages nothing, then its abort. procmgr checks
+/// the handle itself, so no call waits on a server the caller chose: every
+/// later call on `launcher` reaches procmgr.
+///
+/// # Errors
+///
+/// `NOT_ADMITTED` when procmgr refuses the open, its code logged, as for
+/// a cap that is no procmgr handle or a child that has started or that no
+/// app's entry made; `INSTALL_REFUSED` when it refuses the abort;
+/// `OUT_OF_MEMORY` when a copy of the launcher cannot be made; `IO_ERROR`
+/// when a call fails.
+pub(super) fn check_child(installer: u64, launcher: u64, ipc_buf: *mut u64) -> Result<(), u64>
+{
+    copy(launcher).and_then(|child| {
+        let msg = procmgr_labels::install_open(child, None, None, None);
+        call_moving(installer, &msg, ipc_buf).map_err(|code| {
+            if code == viewd_errors::OUT_OF_MEMORY || code == viewd_errors::IO_ERROR
+            {
+                return code;
+            }
+            std::os::seraph::log!(warn: "launch: procmgr refused the launcher, code {code:#x}");
+            viewd_errors::NOT_ADMITTED
+        })
+    })?;
+    let child = copy(launcher)?;
+    let msg = procmgr_labels::install_step(child, procmgr_labels::INSTALL_ABORT);
+    call_moving(installer, &msg, ipc_buf).map_err(|code| refused("the check's abort", code))
+}
+
 /// `QUERY_IDENTITY` of the record `of` (`procmgr_labels::IDENTITY_OF_APP`
 /// or `IDENTITY_OF_INTERPRETER`) on the handle `handle`: the record, or
 /// `None` when the process has none.
@@ -49,8 +80,7 @@ fn delete_all(caps: &[u64])
 /// # Errors
 ///
 /// `NOT_ADMITTED` when the call fails or is refused, as on a handle that
-/// names no live process or is no procmgr handle; `IO_ERROR` for a reply
-/// that does not decode.
+/// names no live process; `IO_ERROR` for a reply that does not decode.
 pub(super) fn identity(handle: u64, of: u64, ipc_buf: *mut u64) -> Result<Option<Identity>, u64>
 {
     let msg = IpcMessage::builder(procmgr_labels::QUERY_IDENTITY)

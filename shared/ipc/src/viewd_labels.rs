@@ -177,10 +177,13 @@ pub const JOB_BADGE: u64 = 4;
 /// [`ADOPT_LEADER`], `STALE_JOB` for a badge whose job or view has ended,
 /// `JOB_LAUNCHED` on the leader's job badge once its job's first process
 /// was launched,
-/// `NOT_ADMITTED` for an identity no set row of the session maps,
+/// `NOT_ADMITTED` for a launcher handle procmgr does not confirm as an
+/// unstarted child of the leader's tree or an identity no set row of the
+/// session maps,
 /// `LEADER_ONLY` for an entry whose `callers` is `leader` on a badge without
-/// [`JOB_RIGHT_LEADER`], `MANIFEST_REFUSED` for a manifest that does not
-/// decode or disagrees with the seal, `NOT_IN_VIEW`, `NOT_ASKED` and
+/// [`JOB_RIGHT_LEADER`], `MANIFEST_REFUSED` for a seal whose hash is not
+/// the set row's or a manifest that does not decode or disagrees with the
+/// seal, `NOT_IN_VIEW`, `NOT_ASKED` and
 /// `BEYOND_CEILING` for a path the caller's view does not hold, no ask of
 /// the entry covers, or the job's ceiling does not hold, `LIMIT` past the
 /// launch views the view service holds, `INSTALL_REFUSED` when procmgr

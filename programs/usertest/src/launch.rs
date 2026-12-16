@@ -502,6 +502,10 @@ fn check_refusals(resolver: u64) -> usize
         failed = failed.saturating_add(report(refusal.what, refused(resolver, job, refusal)));
     }
     failed = failed.saturating_add(report("launch refused: not an app", not_an_app(job)));
+    failed = failed.saturating_add(report(
+        "launch refused: a launcher no server answers",
+        unanswered(job),
+    ));
     let _ = syscall::cap_delete(job);
     failed.saturating_add(report(
         "job refused: unknown path",
@@ -537,6 +541,35 @@ fn not_an_app(job: u64) -> Result<(), String>
         .wait()
         .map_err(|e| format!("/programs/echo not waited for: {e}"))?;
     verdict
+}
+
+/// How long the view service may take to refuse a launcher handle that is
+/// an endpoint no server answers: well under its calls' 10 s bound, which a
+/// call on that endpoint would wait out.
+const UNANSWERED_REFUSAL: Duration = Duration::from_secs(5);
+
+/// Launch an endpoint usertest makes and never answers, in place of a
+/// launcher handle, into `job`: the view service refuses it `NOT_ADMITTED`
+/// within [`UNANSWERED_REFUSAL`], having called no server the caller chose.
+fn unanswered(job: u64) -> Result<(), String>
+{
+    let endpoint =
+        std::os::seraph::create_endpoint().ok_or_else(|| "an endpoint was not made".to_string())?;
+    let started = Instant::now();
+    let verdict = paths_of(&[]).and_then(|paths| {
+        launch_view(job, &paths, endpoint).and_then(|code| expect(code, viewd_errors::NOT_ADMITTED))
+    });
+    let took = started.elapsed();
+    let _ = syscall::cap_delete(endpoint);
+    verdict?;
+    if took < UNANSWERED_REFUSAL
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(format!("the refusal took {} ms", took.as_millis()))
+    }
 }
 
 /// A job whose ceiling holds a path no entry names is refused

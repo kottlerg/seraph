@@ -134,7 +134,9 @@ The refusals share one job whose ceiling is `/temp`, and each created child is d
 `LAUNCH_VIEW` of `test.seraph.asks.none` with `/files` is refused `NOT_ASKED`, since the caller's
 view, then the entry's asks, are checked before the ceiling; of `test.seraph.asks.files` with
 `/files`, `BEYOND_CEILING`; of `test.seraph.asks.temp` with `/nowhere`, `INVALID_ARGUMENT`; of
-`/programs/echo`, a program of no app, `NOT_ADMITTED`. A `JOB_BADGE` of `/nowhere` is refused
+`/programs/echo`, a program of no app, `NOT_ADMITTED`; of an endpoint usertest made and never
+answers, in place of a launcher handle, `NOT_ADMITTED` within 5 s, under the 10 s the view
+service's call on it would wait. A `JOB_BADGE` of `/nowhere` is refused
 `INVALID_ARGUMENT` and mints no badge. A session with no `viewd.resolver` fails the one case
 `launch: no viewd.resolver`.
 

@@ -949,8 +949,9 @@ pub const SESSION_RIGHT_HIDDEN_ENTRY: Rights = Rights::bit::<1>();
 /// Right of a session creator, right 2: configuring the tree attributes of a
 /// process it created, with [`CONFIGURE_TREE`].
 pub const SESSION_RIGHT_CONFIGURE_TREE: Rights = Rights::bit::<2>();
-/// Right of a session creator, right 3: extending the trust anchors of the
-/// processes it creates. Reserved: no label serves it.
+/// Right of a session creator, right 3: building the anchor set of the
+/// process trees it creates and minting their tree creator with
+/// [`TRUST_EXTEND`].
 pub const SESSION_RIGHT_TRUST_EXTEND: Rights = Rights::bit::<3>();
 
 /// Every right a session creator may carry, the rights of the one a create
@@ -979,6 +980,37 @@ pub const JOB_ROOT_RIGHT_DESTROY: Rights = Rights::bit::<1>();
 /// [`CONFIGURE_TREE`] commit replies (docs/capability-model.md § Kind and
 /// rights pattern).
 pub const JOB_ROOT_RIGHTS: Rights = JOB_ROOT_RIGHT_LIST.union(JOB_ROOT_RIGHT_DESTROY);
+
+/// Kind of a verified-index handle on procmgr's main endpoint, kind 8, with
+/// no rights: the SEND an [`OPEN_INDEX`] reply carries, whose identity names
+/// the handle's record in procmgr, never a process. A process reads a member
+/// through it by sending a copy of it as `caps[0]` of [`READ_MEMBER`] on its
+/// own cap, and a session creator's holder builds a set through it with
+/// [`TRUST_EXTEND`]; procmgr's request gate serves [`CLOSE_INDEX`] on it
+/// against [`HANDLE_TABLE`] and refuses every other label on it. Specified
+/// in `services/procmgr/docs/ipc-interface.md` § Verified-index handle.
+pub const VERIFIED_INDEX: Kind = Kind::new::<8>();
+
+/// Kind of a tree creator on procmgr's main endpoint, kind 9: the SEND|GRANT
+/// a [`TRUST_EXTEND`] reply carries, with the rights of the session creator
+/// it was minted on less [`SESSION_RIGHT_TRUST_EXTEND`] ([`TREE_CREATOR_RIGHTS`]
+/// at most), whose identity names its record in procmgr: the set it binds
+/// and the process that holds the session creator. procmgr serves a create
+/// on it as that session creator's, its child recorded with the set: its
+/// request gate serves [`CREATE_PROCESS`] and [`CREATE_FROM_FILE`] on it
+/// against [`HANDLE_TABLE`] and [`CREATE_FROM_APP`] against [`APP_TABLE`],
+/// each with no right, and [`RELEASE_TREE_CREATOR`], and refuses every
+/// other label on it, [`TRUST_EXTEND`] among them, so it never mints or
+/// widens a set. Specified in `services/procmgr/docs/ipc-interface.md`
+/// § Tree creator.
+pub const TREE_CREATOR: Kind = Kind::new::<9>();
+
+/// Every right a tree creator may carry: a session creator's but
+/// [`SESSION_RIGHT_TRUST_EXTEND`]. Of them a create reads
+/// [`SESSION_RIGHT_HIDDEN_ENTRY`] alone.
+pub const TREE_CREATOR_RIGHTS: Rights = SESSION_RIGHT_VIEW_INSTALLER
+    .union(SESSION_RIGHT_HIDDEN_ENTRY)
+    .union(SESSION_RIGHT_CONFIGURE_TREE);
 
 /// The job-control rights and the launcher right of the same name each
 /// stands for, which [`launcher_rights_for`] maps by.
@@ -2996,6 +3028,353 @@ pub const LIST_JOBS: u64 = 52;
 /// § Label 53: `DESTROY_JOB`.
 pub const DESTROY_JOB: u64 = 53;
 
+/// Open a verified-index handle on a machine's provisioning statement: sent
+/// on the sender's own procmgr cap, a client badge of kind 0, with any
+/// rights, `caps[0]` the statement's directory (deleted whatever the
+/// outcome) and the data words an [`OpenIndexRequest`] lays out: the
+/// `machine-config.trust` and `owner-trust.trust` counts and the pins of
+/// the roots the statement may be signed under, 1 to [`INDEX_ADMIT_MAX`].
+/// procmgr reads the directory's `index` once into frames on the sender's
+/// account, verifies it in the machine-configuration role under
+/// `/data/machine/config/index`, refuses it unless the root that verified it
+/// is one of the pins, and parses it as a statement index
+/// (`objsig::Statement`). Reply (`SUCCESS`): `caps[0]` the handle, a SEND
+/// of kind [`VERIFIED_INDEX`], and the words an [`OpenIndexReply`] lays
+/// out: the index's `sequence` and the pin of the root that verified it.
+/// A process holds at most [`INDEX_HANDLES_PER_PROCESS`] handles at once;
+/// each is closed by [`CLOSE_INDEX`] or at its opener's end.
+///
+/// Refusals: `INVALID_ARGUMENT` for words an [`OpenIndexRequest`] does not
+/// hold or an index past [`STATEMENT_INDEX_MAX`]; `LIMIT` when the sender
+/// holds [`INDEX_HANDLES_PER_PROCESS`] handles; `FILE_MISMATCH` when the
+/// directory holds no `index` file; `SIGNATURE_REFUSED` when the index does
+/// not verify or does not parse; `NOT_ADMITTED` when the root that verified
+/// it is none of the pins; a read's codes. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 54: `OPEN_INDEX`.
+pub const OPEN_INDEX: u64 = 54;
+
+/// Read a member file of a statement through a verified-index handle: sent on
+/// the sender's own procmgr cap, a client badge of kind 0, with any rights,
+/// `caps[0]` the handle (a copy the sender derived; deleted whatever the
+/// outcome) and a [`ReadMemberRequest`]: the member's relative name in a name
+/// block at word 0. procmgr finds the name's line in the index, reads the
+/// file once into one run of frames on the sender's account, verifies it in
+/// the machine-configuration role under `/data/machine/config/<name>` and a
+/// root among the handle's pins, checks the body's SHA-512 against the
+/// line's, and replies as [`READ_VERIFIED`] does
+/// ([`ReadVerifiedReply`]). Refusals: `INVALID_ARGUMENT` for a name block
+/// that is missing or past [`READ_MEMBER_NAME_MAX`], or a `caps[0]` that is
+/// no handle on procmgr's endpoint; `INVALID_BADGE` for a handle of another
+/// kind or one closed; `NOT_IN_INDEX` for a name the index does not hold;
+/// `SIGNATURE_REFUSED` when the file does not verify; `NOT_ADMITTED` when
+/// its root is none of the pins; `FILE_MISMATCH` when its body is not the
+/// line's; a read's codes. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 55: `READ_MEMBER`.
+pub const READ_MEMBER: u64 = 55;
+
+/// Close a verified-index handle: sent on the handle ([`VERIFIED_INDEX`]),
+/// no word, no cap. Its index's frames go back to its opener's account.
+/// `INVALID_BADGE` for a handle already closed. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 56: `CLOSE_INDEX`.
+pub const CLOSE_INDEX: u64 = 56;
+
+/// Build the anchor set of a process tree and mint its tree creator: sent on
+/// a session creator ([`SESSION_CREATOR`]) carrying
+/// [`SESSION_RIGHT_TRUST_EXTEND`], `caps[0]` a verified-index handle (a
+/// copy; deleted whatever the outcome), `caps[1]` a charge-only handle to
+/// the budget node the set is charged to (`memmgr_labels::NODE_CHARGE_ONLY`;
+/// it goes to memmgr with the set's grant, or is deleted), and
+/// `data[0]` the statement's trust directories, a mask of
+/// [`TRUST_DIR_MACHINE`] ([`trust_dirs`]). procmgr reads each trust file of
+/// each directory through the handle as [`READ_MEMBER`] does, takes the
+/// root each holds (`objsig::parse_trust_file`), refuses a directory of more
+/// trust files than the handle's count for it, builds the set
+/// (`objsig::AnchorSet`), keeps it in frames charged to the node, and
+/// replies (`SUCCESS`) `caps[0]`, a SEND of kind [`TREE_CREATOR`], and
+/// `data[0]`, the roots in the set. A tree creator is served the session
+/// creator's creates, each child recorded with the set, and
+/// [`RELEASE_TREE_CREATOR`]; it is never served `TRUST_EXTEND`, so it never
+/// mints or widens a set.
+///
+/// Refusals: `INVALID_ARGUMENT` for a `data[0]` [`trust_dirs`] does not
+/// take, or a cap that is no handle on procmgr's endpoint;
+/// `INVALID_BADGE` for a closed handle or one of another kind; `LIMIT` for
+/// a directory past its count or a set past `objsig::SET_MAX` roots, or when
+/// memmgr refuses the grant at a max; `TRUST_REFUSED` for a trust file that
+/// is no root of the app role, or whose root shares a boot-store root's key
+/// id under another key; a member read's codes. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 57: `TRUST_EXTEND`.
+pub const TRUST_EXTEND: u64 = 57;
+
+/// End a tree creator: sent on it ([`TREE_CREATOR`]), no word, no cap. The
+/// set lives on while a process created on it does. `INVALID_BADGE` for a
+/// tree creator already ended. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 58:
+/// `RELEASE_TREE_CREATOR`.
+pub const RELEASE_TREE_CREATOR: u64 = 58;
+
+/// The most pins an [`OPEN_INDEX`] request names: image policy's
+/// `machine-config = admit` roots.
+pub const INDEX_ADMIT_MAX: usize = 4;
+
+/// The most trust files one directory's count admits, and the most roots one
+/// set holds: `objsig::SET_MAX`, which procmgr's process table holds this to.
+pub const TRUST_COUNT_MAX: u64 = 16;
+
+/// The most verified-index handles one process holds at once.
+pub const INDEX_HANDLES_PER_PROCESS: usize = 2;
+
+/// The longest statement index procmgr reads, in bytes: its signed object,
+/// trailer included.
+pub const STATEMENT_INDEX_MAX: u64 = 64 * 1024;
+
+/// The data word of an [`OPEN_INDEX`] request holding the number of pins.
+pub const OPEN_INDEX_PIN_COUNT_WORD: usize = 2;
+
+/// The first data word of an [`OPEN_INDEX`] request holding a pin.
+pub const OPEN_INDEX_PINS_WORD: usize = OPEN_INDEX_PIN_COUNT_WORD + 1;
+
+/// The fewest data words an [`OPEN_INDEX`] request carries: the counts, the
+/// number of pins and one pin.
+pub const OPEN_INDEX_MIN_WORDS: usize = OPEN_INDEX_PINS_WORD + APP_DIGEST_WORDS;
+
+/// The most data words an [`OPEN_INDEX`] request carries: the counts, the
+/// number of pins and [`INDEX_ADMIT_MAX`] pins.
+pub const OPEN_INDEX_MAX_WORDS: usize = OPEN_INDEX_PINS_WORD + INDEX_ADMIT_MAX * APP_DIGEST_WORDS;
+
+const _: () = core::assert!(OPEN_INDEX_MAX_WORDS <= crate::MSG_DATA_WORDS_MAX);
+
+/// An [`OPEN_INDEX`] request's data words: `data[0]` the
+/// `machine-config.trust` count, `data[1]` the `owner-trust.trust` count,
+/// each 0 to [`TRUST_COUNT_MAX`], `data[2]` the number of pins, 1 to
+/// [`INDEX_ADMIT_MAX`], and that many pins after it, eight words each, each
+/// word's bytes in little-endian order; no word after them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenIndexRequest
+{
+    /// The most trust files the machine's `trust/` directory may hold.
+    pub machine_count: u64,
+    /// The most trust files an owner's trust directory may hold.
+    pub owner_count: u64,
+    pins: [[u8; 64]; INDEX_ADMIT_MAX],
+    pin_count: usize,
+}
+
+impl OpenIndexRequest
+{
+    /// The request of `machine_count`, `owner_count` and `pins`; `None`
+    /// for a count past [`TRUST_COUNT_MAX`], or no pin or more than
+    /// [`INDEX_ADMIT_MAX`], which procmgr would refuse.
+    #[must_use]
+    pub fn new(machine_count: u64, owner_count: u64, pins: &[[u8; 64]]) -> Option<Self>
+    {
+        if machine_count > TRUST_COUNT_MAX
+            || owner_count > TRUST_COUNT_MAX
+            || pins.is_empty()
+            || pins.len() > INDEX_ADMIT_MAX
+        {
+            return None;
+        }
+        let mut held = [[0u8; 64]; INDEX_ADMIT_MAX];
+        for (slot, pin) in held.iter_mut().zip(pins)
+        {
+            *slot = *pin;
+        }
+        Some(Self {
+            machine_count,
+            owner_count,
+            pins: held,
+            pin_count: pins.len(),
+        })
+    }
+
+    /// The pins, in the order the request names them.
+    #[must_use]
+    pub fn pins(&self) -> &[[u8; 64]]
+    {
+        self.pins.get(..self.pin_count).unwrap_or(&[])
+    }
+
+    /// The request `req` carries: `None` unless its word count is exactly
+    /// the counts', the number's and that number of pins', the number is 1 to
+    /// [`INDEX_ADMIT_MAX`], and each count is at most [`TRUST_COUNT_MAX`].
+    #[must_use]
+    pub fn decode(req: &crate::IpcMessage) -> Option<Self>
+    {
+        if req.word_count() <= OPEN_INDEX_PIN_COUNT_WORD
+        {
+            return None;
+        }
+        let count = usize::try_from(req.word(OPEN_INDEX_PIN_COUNT_WORD)).ok()?;
+        if count == 0 || count > INDEX_ADMIT_MAX
+        {
+            return None;
+        }
+        let words = OPEN_INDEX_PINS_WORD.checked_add(count.checked_mul(APP_DIGEST_WORDS)?)?;
+        if req.word_count() != words
+        {
+            return None;
+        }
+        let mut pins = [[0u8; 64]; INDEX_ADMIT_MAX];
+        for (i, pin) in pins.iter_mut().enumerate().take(count)
+        {
+            *pin = digest_at(
+                req,
+                OPEN_INDEX_PINS_WORD.saturating_add(i.saturating_mul(APP_DIGEST_WORDS)),
+            );
+        }
+        let machine_count = req.word(0);
+        let owner_count = req.word(1);
+        if machine_count > TRUST_COUNT_MAX || owner_count > TRUST_COUNT_MAX
+        {
+            return None;
+        }
+        Some(Self {
+            machine_count,
+            owner_count,
+            pins,
+            pin_count: count,
+        })
+    }
+
+    /// Write the request's data words to `out` and return how many there
+    /// are: the request is label [`OPEN_INDEX`] with these words and the
+    /// statement's directory in `caps[0]`.
+    #[must_use]
+    pub fn encode(&self, out: &mut [u64; OPEN_INDEX_MAX_WORDS]) -> usize
+    {
+        let (head, pins) = out.split_at_mut(OPEN_INDEX_PINS_WORD);
+        for (word, value) in
+            head.iter_mut()
+                .zip([self.machine_count, self.owner_count, self.pin_count as u64])
+        {
+            *word = value;
+        }
+        let chunks = self.pins().iter().flat_map(|pin| pin.as_chunks::<8>().0);
+        for (word, chunk) in pins.iter_mut().zip(chunks)
+        {
+            *word = u64::from_le_bytes(*chunk);
+        }
+        OPEN_INDEX_PINS_WORD.saturating_add(self.pin_count.saturating_mul(APP_DIGEST_WORDS))
+    }
+}
+
+/// The data words of an [`OPEN_INDEX`] reply: the index's `sequence` and
+/// the pin of the root that verified it.
+pub const OPEN_INDEX_REPLY_WORDS: usize = 1 + APP_DIGEST_WORDS;
+
+/// An [`OPEN_INDEX`] reply's data words: `data[0]` the statement index's
+/// `sequence`, `data[1..=8]` the pin of the root that verified it, each
+/// word's bytes in little-endian order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenIndexReply
+{
+    /// The statement index's `sequence`.
+    pub sequence: u64,
+    /// The pin of the root that verified the index.
+    pub pin: [u8; 64],
+}
+
+impl OpenIndexReply
+{
+    /// The reply's data words.
+    #[must_use]
+    pub fn words(&self) -> [u64; OPEN_INDEX_REPLY_WORDS]
+    {
+        let mut words = [0u64; OPEN_INDEX_REPLY_WORDS];
+        let (first, pin) = words.split_at_mut(1);
+        if let Some(word) = first.first_mut()
+        {
+            *word = self.sequence;
+        }
+        for (word, chunk) in pin.iter_mut().zip(self.pin.as_chunks::<8>().0)
+        {
+            *word = u64::from_le_bytes(*chunk);
+        }
+        words
+    }
+
+    /// The reply `reply` carries: `None` unless it carries at least
+    /// [`OPEN_INDEX_REPLY_WORDS`] words.
+    #[must_use]
+    pub fn decode(reply: &crate::IpcMessage) -> Option<Self>
+    {
+        if reply.word_count() < OPEN_INDEX_REPLY_WORDS
+        {
+            return None;
+        }
+        Some(Self {
+            sequence: reply.word(0),
+            pin: digest_at(reply, 1),
+        })
+    }
+}
+
+/// The longest member name a [`READ_MEMBER`] request carries: a statement
+/// index's name (`objsig::NAME_MAX`), which procmgr's process table holds
+/// this to.
+pub const READ_MEMBER_NAME_MAX: usize = 256;
+
+/// The most data words a [`READ_MEMBER`] request carries: the name's length
+/// word and its longest name.
+pub const READ_MEMBER_MAX_WORDS: usize = 1 + READ_MEMBER_NAME_MAX.div_ceil(8);
+
+const _: () = core::assert!(READ_MEMBER_MAX_WORDS <= crate::MSG_DATA_WORDS_MAX);
+
+/// A [`READ_MEMBER`] request's data words: the member's name in a name block
+/// at word 0 (`crate::name_block`), 1 to [`READ_MEMBER_NAME_MAX`] bytes;
+/// procmgr judges its form (`objsig::name_is_relative_path`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadMemberRequest<'a>
+{
+    /// The member's name, relative to the statement's directory.
+    pub name: &'a [u8],
+}
+
+impl<'a> ReadMemberRequest<'a>
+{
+    /// The request `req` carries: `None` when its name block is missing,
+    /// empty, longer than [`READ_MEMBER_NAME_MAX`] or not covered by the words
+    /// delivered.
+    #[must_use]
+    pub fn decode(req: &'a crate::IpcMessage) -> Option<Self>
+    {
+        crate::name_block(req, 0, READ_MEMBER_NAME_MAX).map(|name| Self { name })
+    }
+
+    /// The request's message, label [`READ_MEMBER`], its handle to go in
+    /// `caps[0]`; `None` for a name empty or past [`READ_MEMBER_NAME_MAX`].
+    #[must_use]
+    pub fn builder(&self) -> Option<crate::IpcMessageBuilder>
+    {
+        crate::with_name_block(
+            crate::IpcMessage::builder(READ_MEMBER),
+            0,
+            self.name,
+            READ_MEMBER_NAME_MAX,
+        )
+    }
+}
+
+/// [`TRUST_EXTEND`] directory bit 0: the machine's `trust/` directory, read
+/// under the `machine-config.trust` count. The owners' directories take the
+/// bits after it when owner scope comes.
+pub const TRUST_DIR_MACHINE: u64 = 1 << 0;
+
+/// Every [`TRUST_EXTEND`] directory bit procmgr serves.
+pub const TRUST_DIRS: u64 = TRUST_DIR_MACHINE;
+
+/// The directories a [`TRUST_EXTEND`] request `req` names: its one data
+/// word, when it names at least one directory and no bit outside
+/// [`TRUST_DIRS`]; `None` otherwise, which procmgr refuses
+/// `INVALID_ARGUMENT`.
+#[must_use]
+pub fn trust_dirs(req: &crate::IpcMessage) -> Option<u64>
+{
+    let dirs = req.word(0);
+    (req.word_count() == 1 && dirs != 0 && dirs & !TRUST_DIRS == 0).then_some(dirs)
+}
+
 /// Data words one [`LIST_JOBS`] entry takes: a [`LIST_CHILDREN`] entry,
 /// the job's key in place of the badge.
 pub const LIST_JOBS_WORDS_PER_ENTRY: usize = LIST_CHILDREN_WORDS_PER_ENTRY;
@@ -3157,13 +3536,13 @@ pub enum AppOp
 /// The gate rows of procmgr's app labels. [`READ_APP_FILE`] and
 /// [`CREATE_FROM_APP`] are served on a client badge, kind 0, with any rights,
 /// since a process's own procmgr cap may carry [`DEATH_EQ_AUTHORITY`] or
-/// [`DEBUG_AUTHORITY`], and [`CREATE_FROM_APP`] on a session creator with
-/// any rights, its handler checking [`SESSION_RIGHT_HIDDEN_ENTRY`] for a
-/// hidden entry; [`QUERY_IDENTITY`] on a client badge, on a process
+/// [`DEBUG_AUTHORITY`], and [`CREATE_FROM_APP`] on a session creator and on
+/// a tree creator with any rights, its handler checking
+/// [`SESSION_RIGHT_HIDDEN_ENTRY`] for a hidden entry; [`QUERY_IDENTITY`] on a client badge, on a process
 /// handle, and on a launcher handle carrying [`LAUNCHER_RIGHT_QUERY`]. A row's
 /// counts are `u8`s, so the word counts are written as numbers, which the
 /// assert after [`APP_LABELS`] holds to the constants.
-const APP_ROWS: [crate::gate::Row<AppOp>; 6] = [
+const APP_ROWS: [crate::gate::Row<AppOp>; 7] = [
     crate::gate::Row {
         op: AppOp::ReadFile,
         opcode: READ_APP_FILE,
@@ -3187,6 +3566,15 @@ const APP_ROWS: [crate::gate::Row<AppOp>; 6] = [
         opcode: CREATE_FROM_APP,
         mask: CREATE_APP_OPCODE_MASK,
         kind: SESSION_CREATOR,
+        rights: crate::gate::Need::Nothing,
+        words: crate::gate::Count::between(2, 63),
+        caps: crate::gate::Count::between(1, 4),
+    },
+    crate::gate::Row {
+        op: AppOp::Create,
+        opcode: CREATE_FROM_APP,
+        mask: CREATE_APP_OPCODE_MASK,
+        kind: TREE_CREATOR,
         rights: crate::gate::Need::Nothing,
         words: crate::gate::Count::between(2, 63),
         caps: crate::gate::Count::between(1, 4),
@@ -3284,6 +3672,16 @@ pub enum HandleOp
     ListJobs,
     /// [`DESTROY_JOB`], on a job root.
     DestroyJob,
+    /// [`OPEN_INDEX`], on the sender's own cap.
+    OpenIndex,
+    /// [`READ_MEMBER`], on the sender's own cap.
+    ReadMember,
+    /// [`CLOSE_INDEX`], on a verified-index handle.
+    CloseIndex,
+    /// [`TRUST_EXTEND`], on a session creator.
+    TrustExtend,
+    /// [`RELEASE_TREE_CREATOR`], on a tree creator.
+    ReleaseTreeCreator,
 }
 
 /// A launcher handle's row of the label `opcode` for `op`, which needs the
@@ -3307,17 +3705,18 @@ const fn launcher_row(
     )
 }
 
-/// A session creator's row of the create label `opcode`, with no right: the
-/// label's flags are packed fields, outside the row's mask, and its counts
-/// are a create's, word 0 the object's length and up to every data word, the
-/// object's source and up to every capability a message carries.
-const fn create_row(opcode: u64) -> crate::gate::Row<HandleOp>
+/// The row of the create label `opcode` on a session creator or a tree
+/// creator (`kind`), with no right: the label's flags are packed fields,
+/// outside the row's mask, and its counts are a create's, word 0 the object's
+/// length and up to every data word, the object's source and up to every
+/// capability a message carries.
+const fn create_row(opcode: u64, kind: Kind) -> crate::gate::Row<HandleOp>
 {
     crate::gate::Row {
         op: HandleOp::Create,
         opcode,
         mask: 0xFFFF | crate::gate::SHARED_LABELS,
-        kind: SESSION_CREATOR,
+        kind,
         rights: crate::gate::Need::Nothing,
         words: crate::gate::Count::between(1, 64),
         caps: crate::gate::Count::between(1, 4),
@@ -3358,7 +3757,12 @@ const fn handle_row(
 /// and [`CONFIGURE_TREE`] on one carrying [`SESSION_RIGHT_CONFIGURE_TREE`];
 /// of [`INSTALL_VIEW`] on a view installer; and of [`LIST_JOBS`] and
 /// [`DESTROY_JOB`] on a job root, each needing the job-root right of its
-/// name. The counts are each label's wire layout:
+/// name; of [`CREATE_PROCESS`] and [`CREATE_FROM_FILE`] on a tree creator too,
+/// and [`RELEASE_TREE_CREATOR`] on one; of [`OPEN_INDEX`] and
+/// [`READ_MEMBER`] on a client badge, with any rights, of [`CLOSE_INDEX`] on
+/// a verified-index handle, and of [`TRUST_EXTEND`] on a session creator
+/// carrying [`SESSION_RIGHT_TRUST_EXTEND`]. The counts are each label's wire
+/// layout:
 /// [`CONFIGURE_PIPE`]'s direction and ring capacity with its three
 /// capabilities, [`LIST_CHILDREN`]'s start word and the cursor it resumes
 /// after, [`DESTROY_CHILD`]'s child badge, [`NARROW`]'s [`NARROW_WORDS`],
@@ -3367,11 +3771,15 @@ const fn handle_row(
 /// handle, [`INSTALL_VIEW`]'s round word with up to
 /// [`INSTALL_VIEW_MAX_WORDS`] and its child with up to every capability,
 /// [`CONFIGURE_TREE`]'s round word and process handle, [`LIST_JOBS`]'s
-/// start word and the key it resumes after, [`DESTROY_JOB`]'s key, and no
-/// data word for the others.
+/// start word and the key it resumes after, [`DESTROY_JOB`]'s key,
+/// [`OPEN_INDEX`]'s [`OPEN_INDEX_MIN_WORDS`] to [`OPEN_INDEX_MAX_WORDS`] with
+/// the statement's directory, [`READ_MEMBER`]'s name block of up to
+/// [`READ_MEMBER_MAX_WORDS`] with the handle, [`TRUST_EXTEND`]'s directory
+/// word with the handle and the charge-only node handle, and no data word for
+/// the others.
 /// The numbers are `u8`s, so the assert after [`HANDLE_LABELS`] holds
 /// each word count with a constant to it.
-const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 29] = {
+const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 36] = {
     use crate::gate::{Count, Need};
     [
         launcher_row(
@@ -3539,8 +3947,10 @@ const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 29] = {
             Count::exactly(2),
             Count::exactly(0),
         ),
-        create_row(CREATE_PROCESS),
-        create_row(CREATE_FROM_FILE),
+        create_row(CREATE_PROCESS, SESSION_CREATOR),
+        create_row(CREATE_FROM_FILE, SESSION_CREATOR),
+        create_row(CREATE_PROCESS, TREE_CREATOR),
+        create_row(CREATE_FROM_FILE, TREE_CREATOR),
         handle_row(
             HandleOp::MintViewInstaller,
             MINT_VIEW_INSTALLER,
@@ -3581,20 +3991,61 @@ const HANDLE_ROWS: [crate::gate::Row<HandleOp>; 29] = {
             Count::exactly(1),
             Count::exactly(0),
         ),
+        handle_row(
+            HandleOp::OpenIndex,
+            OPEN_INDEX,
+            Kind::CLIENT,
+            Need::Nothing,
+            Count::between(11, 35),
+            Count::exactly(1),
+        ),
+        handle_row(
+            HandleOp::ReadMember,
+            READ_MEMBER,
+            Kind::CLIENT,
+            Need::Nothing,
+            Count::between(2, 33),
+            Count::exactly(1),
+        ),
+        handle_row(
+            HandleOp::CloseIndex,
+            CLOSE_INDEX,
+            VERIFIED_INDEX,
+            Need::Nothing,
+            Count::exactly(0),
+            Count::exactly(0),
+        ),
+        handle_row(
+            HandleOp::TrustExtend,
+            TRUST_EXTEND,
+            SESSION_CREATOR,
+            Need::Every(SESSION_RIGHT_TRUST_EXTEND),
+            Count::exactly(1),
+            Count::exactly(2),
+        ),
+        handle_row(
+            HandleOp::ReleaseTreeCreator,
+            RELEASE_TREE_CREATOR,
+            TREE_CREATOR,
+            Need::Nothing,
+            Count::exactly(0),
+            Count::exactly(0),
+        ),
     ]
 };
 
 /// The table procmgr checks each request on a [`LAUNCHER_HANDLE`], a
-/// [`JOB_CONTROL_HANDLE`], a [`VIEW_INSTALLER`], a [`SESSION_CREATOR`] or a
-/// [`JOB_ROOT`] badge against, but those of its app labels ([`APP_TABLE`]),
-/// and each request of a label of [`HANDLE_GATED_LABELS`] on any badge,
-/// before its handler runs: a badge of those five kinds is served only the
-/// labels of its rows, each with the right of its row.
+/// [`JOB_CONTROL_HANDLE`], a [`VIEW_INSTALLER`], a [`SESSION_CREATOR`], a
+/// [`JOB_ROOT`], a [`VERIFIED_INDEX`] or a [`TREE_CREATOR`] badge against,
+/// but those of its app labels ([`APP_TABLE`]), and each request of a label
+/// of [`HANDLE_GATED_LABELS`] on any badge, before its handler runs: a badge
+/// of those seven kinds is served only the labels of its rows, each with the
+/// right of its row.
 pub const HANDLE_TABLE: crate::gate::Table<HandleOp, crate::gate::BadgeLayout> =
     crate::gate::Table::new(&HANDLE_ROWS);
 
 /// The labels [`HANDLE_TABLE`] serves.
-pub const HANDLE_LABELS: [u64; 21] = [
+pub const HANDLE_LABELS: [u64; 26] = [
     START_PROCESS,
     DESTROY_PROCESS,
     QUERY_PROCESS,
@@ -3616,12 +4067,17 @@ pub const HANDLE_LABELS: [u64; 21] = [
     CONFIGURE_TREE,
     LIST_JOBS,
     DESTROY_JOB,
+    OPEN_INDEX,
+    READ_MEMBER,
+    CLOSE_INDEX,
+    TRUST_EXTEND,
+    RELEASE_TREE_CREATOR,
 ];
 
 /// The labels [`HANDLE_TABLE`] checks on a badge of any kind: those no
 /// other gate serves, so a request of one on a badge no row of theirs names
 /// is refused by the table.
-pub const HANDLE_GATED_LABELS: [u64; 13] = [
+pub const HANDLE_GATED_LABELS: [u64; 18] = [
     NARROW,
     STOP,
     CONTINUE,
@@ -3635,10 +4091,18 @@ pub const HANDLE_GATED_LABELS: [u64; 13] = [
     CONFIGURE_TREE,
     LIST_JOBS,
     DESTROY_JOB,
+    OPEN_INDEX,
+    READ_MEMBER,
+    CLOSE_INDEX,
+    TRUST_EXTEND,
+    RELEASE_TREE_CREATOR,
 ];
 
 const _: () = core::assert!(
     HANDLE_TABLE.serves_labels(&HANDLE_LABELS)
+        && OPEN_INDEX_MIN_WORDS == 11
+        && OPEN_INDEX_MAX_WORDS == 35
+        && READ_MEMBER_MAX_WORDS == 33
         && INSTALL_VIEW_MAX_WORDS == 26
         && NARROW_WORDS == 2
         && INTERRUPT_WORDS == 2
@@ -4051,6 +4515,60 @@ mod proofs
     {
         property::taken_events_holds(&property::any_message::<{ super::EVENTS_MAX + 2 }>());
     }
+
+    /// Every request of up to 11 data words is decoded as an `OPEN_INDEX`
+    /// request exactly when its words are the counts, one pin and no more, and
+    /// read from their places (`property::open_index_request_read_holds`); 11
+    /// words reach the layout of one pin, and every refusal of the number of
+    /// pins and of each count. Layouts of two to four pins, whose words the
+    /// decoder reads by the same walk, and the write back of a request read
+    /// (`property::open_index_request_holds`), the fuzz target and the host
+    /// tests reach. The longest loop is the harness's fill of the 11 words, so
+    /// an unwind bound of 12 covers it.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn every_open_index_request_is_decoded_exactly()
+    {
+        let _ = property::open_index_request_read_holds(&property::any_message::<11>());
+    }
+
+    /// Every reply of up to 10 data words is decoded as an `OPEN_INDEX` reply
+    /// exactly when it holds the sequence and the pin, and written back as it
+    /// was read (`property::open_index_reply_holds`); 10 words reach a reply
+    /// one word longer than its words. The longest loop is the harness's fill
+    /// of the 10 words, so an unwind bound of 11 covers it.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn every_open_index_reply_is_decoded_exactly()
+    {
+        property::open_index_reply_holds(&property::any_message::<10>());
+    }
+
+    /// Every request of up to 2 data words is decoded as a `READ_MEMBER`
+    /// request exactly when its name block is read, and read back as it was
+    /// built (`property::read_member_request_holds`): 2 words reach the
+    /// length and a name of up to 8 bytes, and every refusal of the block. The
+    /// decoder reads the block as `name_block` does, whose own proof covers
+    /// longer blocks. The longest loop is the copy of the name's 8 bytes, so
+    /// an unwind bound of 10 covers it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_read_member_request_is_decoded_in_place()
+    {
+        property::read_member_request_holds(&property::any_message::<2>());
+    }
+
+    /// Every request of up to 2 data words is read as a `TRUST_EXTEND`
+    /// request's directories exactly when it carries the machine's directory
+    /// alone (`property::trust_dirs_holds`); 2 words reach a request one word
+    /// too long. The longest loop is the builder's walk of the capabilities, up
+    /// to `MSG_CAP_SLOTS_MAX` (4), so an unwind bound of 5 covers it.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_trust_extend_request_names_its_directories_exactly()
+    {
+        property::trust_dirs_holds(&property::any_message::<2>());
+    }
 }
 
 #[cfg(test)]
@@ -4391,6 +4909,296 @@ mod tests
             )),
             Err(Refusal::WrongKind)
         );
+    }
+
+    // Defect caught: a trust label served on a kind other than its own, or
+    // without its right or its counts; or a verified-index handle served a
+    // label but its close.
+    #[test]
+    fn the_index_labels_and_trust_extend_are_served_on_their_kinds_alone()
+    {
+        use crate::badge::{Badge, Kind, Rights};
+        use crate::gate::{Refusal, gate_with};
+        use procmgr_labels::{
+            CLOSE_INDEX, HANDLE_TABLE, HandleOp, OPEN_INDEX, READ_MEMBER, RELEASE_TREE_CREATOR,
+            SESSION_CREATOR, SESSION_CREATOR_RIGHTS, SESSION_RIGHT_TRUST_EXTEND, TRUST_EXTEND,
+            VERIFIED_INDEX,
+        };
+        let badge = |kind: Kind, rights: Rights| Badge::new(kind, rights, 0x50).unwrap().raw();
+        let decide = |msg: &IpcMessage| {
+            gate_with(&HANDLE_TABLE, msg, |_| {})
+                .map(|admitted| admitted.op())
+                .map_err(|refused| refused.refusal())
+        };
+        let client = badge(Kind::CLIENT, Rights::NONE);
+        let index = badge(VERIFIED_INDEX, Rights::NONE);
+        let session = badge(SESSION_CREATOR, SESSION_CREATOR_RIGHTS);
+
+        // OPEN_INDEX: the counts, the number and one to four pins, one cap.
+        for pins in 1..=4
+        {
+            assert_eq!(
+                decide(&request(OPEN_INDEX, client, 3 + 8 * pins, 1)),
+                Ok(HandleOp::OpenIndex)
+            );
+        }
+        assert_eq!(
+            decide(&request(OPEN_INDEX, client, 10, 1)),
+            Err(Refusal::WordCount)
+        );
+        assert_eq!(
+            decide(&request(OPEN_INDEX, client, 36, 1)),
+            Err(Refusal::WordCount)
+        );
+        assert_eq!(
+            decide(&request(OPEN_INDEX, client, 11, 0)),
+            Err(Refusal::CapCount)
+        );
+        // READ_MEMBER: a name block, the handle's copy.
+        assert_eq!(
+            decide(&request(READ_MEMBER, client, 2, 1)),
+            Ok(HandleOp::ReadMember)
+        );
+        assert_eq!(
+            decide(&request(READ_MEMBER, client, 2, 2)),
+            Err(Refusal::CapCount)
+        );
+        // CLOSE_INDEX on the handle alone, nothing in it.
+        assert_eq!(
+            decide(&request(CLOSE_INDEX, index, 0, 0)),
+            Ok(HandleOp::CloseIndex)
+        );
+        assert_eq!(
+            decide(&request(CLOSE_INDEX, index, 1, 0)),
+            Err(Refusal::WordCount)
+        );
+        // TRUST_EXTEND on a session creator with its right: the directories,
+        // the handle's copy and the charge-only node handle.
+        assert_eq!(
+            decide(&request(TRUST_EXTEND, session, 1, 2)),
+            Ok(HandleOp::TrustExtend)
+        );
+        assert_eq!(
+            decide(&request(
+                TRUST_EXTEND,
+                badge(
+                    SESSION_CREATOR,
+                    Rights::from_raw(
+                        SESSION_CREATOR_RIGHTS.raw() & !SESSION_RIGHT_TRUST_EXTEND.raw()
+                    )
+                    .unwrap()
+                ),
+                1,
+                2
+            )),
+            Err(Refusal::MissingRight)
+        );
+        assert_eq!(
+            decide(&request(TRUST_EXTEND, session, 1, 1)),
+            Err(Refusal::CapCount)
+        );
+        assert_eq!(
+            decide(&request(CLOSE_INDEX, client, 0, 0)),
+            Err(Refusal::WrongKind)
+        );
+        for label in [OPEN_INDEX, READ_MEMBER]
+        {
+            assert_eq!(
+                decide(&request(label, index, 11, 1)),
+                Err(Refusal::WrongKind)
+            );
+        }
+        assert_eq!(
+            decide(&request(RELEASE_TREE_CREATOR, session, 0, 0)),
+            Err(Refusal::WrongKind)
+        );
+    }
+
+    // Defect caught: a tree creator served TRUST_EXTEND, which would let a
+    // tree's holder mint or widen a set, or any label but the creates and
+    // its release.
+    #[test]
+    fn a_tree_creator_is_served_its_creates_and_release_alone()
+    {
+        use crate::badge::{Badge, Kind, Rights};
+        use crate::gate::{Refusal, gate_with};
+        use procmgr_labels::{
+            APP_TABLE, AppOp, CLOSE_INDEX, CONFIGURE_TREE, CREATE_FROM_APP, CREATE_FROM_FILE,
+            CREATE_PROCESS, HANDLE_TABLE, HandleOp, MINT_VIEW_INSTALLER, NARROW, QUERY_PROCESS,
+            RELEASE_TREE_CREATOR, SESSION_CREATOR_RIGHTS, SESSION_RIGHT_TRUST_EXTEND,
+            START_PROCESS, TREE_CREATOR, TREE_CREATOR_RIGHTS, TRUST_EXTEND,
+        };
+        let badge = |kind: Kind, rights: Rights| Badge::new(kind, rights, 0x50).unwrap().raw();
+        let decide = |msg: &IpcMessage| {
+            gate_with(&HANDLE_TABLE, msg, |_| {})
+                .map(|admitted| admitted.op())
+                .map_err(|refused| refused.refusal())
+        };
+        let tree = badge(TREE_CREATOR, TREE_CREATOR_RIGHTS);
+
+        // A tree creator: its creates, its release, and nothing else; never
+        // TRUST_EXTEND, whatever rights its badge carries.
+        assert!(!TREE_CREATOR_RIGHTS.intersects(SESSION_RIGHT_TRUST_EXTEND));
+        for rights in [TREE_CREATOR_RIGHTS, SESSION_CREATOR_RIGHTS, Rights::NONE]
+        {
+            let held = badge(TREE_CREATOR, rights);
+            for label in [CREATE_PROCESS, CREATE_FROM_FILE]
+            {
+                assert_eq!(decide(&request(label, held, 1, 1)), Ok(HandleOp::Create));
+            }
+            assert_eq!(
+                gate_with(&APP_TABLE, &request(CREATE_FROM_APP, held, 2, 1), |_| {})
+                    .map(|admitted| admitted.op())
+                    .map_err(|refused| refused.refusal()),
+                Ok(AppOp::Create)
+            );
+            assert_eq!(
+                decide(&request(RELEASE_TREE_CREATOR, held, 0, 0)),
+                Ok(HandleOp::ReleaseTreeCreator)
+            );
+            assert_eq!(
+                decide(&request(TRUST_EXTEND, held, 1, 2)),
+                Err(Refusal::WrongKind)
+            );
+            for label in [
+                START_PROCESS,
+                QUERY_PROCESS,
+                NARROW,
+                MINT_VIEW_INSTALLER,
+                CONFIGURE_TREE,
+                CLOSE_INDEX,
+            ]
+            {
+                assert_eq!(decide(&request(label, held, 0, 0)), Err(Refusal::WrongKind));
+            }
+        }
+        assert_eq!(
+            decide(&request(RELEASE_TREE_CREATOR, tree, 1, 0)),
+            Err(Refusal::WordCount)
+        );
+    }
+
+    // Defect caught: an OPEN_INDEX request whose pins or counts procmgr
+    // reads at other words than its sender wrote, or one decoded with no
+    // pin, too many, a count past the bound, or a word after its pins.
+    #[test]
+    fn an_open_index_request_round_trips_and_refuses_what_its_layout_does_not_hold()
+    {
+        use procmgr_labels::{
+            INDEX_ADMIT_MAX, OPEN_INDEX, OPEN_INDEX_MAX_WORDS, OpenIndexReply, OpenIndexRequest,
+            TRUST_COUNT_MAX,
+        };
+        let pins: [[u8; 64]; INDEX_ADMIT_MAX + 1] = core::array::from_fn(|i| {
+            core::array::from_fn(|j| u8::try_from(i * 64 + j).unwrap_or(7))
+        });
+        let message = |words: &[u64]| {
+            let mut msg = IpcMessage::builder(OPEN_INDEX).cap(1);
+            for (i, word) in words.iter().enumerate()
+            {
+                msg = msg.word(i, *word);
+            }
+            msg.build()
+        };
+        for count in 1..=INDEX_ADMIT_MAX
+        {
+            let sent = OpenIndexRequest::new(3, TRUST_COUNT_MAX, &pins[..count]).unwrap();
+            let mut out = [0u64; OPEN_INDEX_MAX_WORDS];
+            let len = sent.encode(&mut out);
+            assert_eq!(len, 3 + 8 * count);
+            let decoded = OpenIndexRequest::decode(&message(&out[..len])).unwrap();
+            assert_eq!(decoded, sent);
+            assert_eq!(decoded.pins(), &pins[..count]);
+            // A word short or a word over.
+            assert_eq!(OpenIndexRequest::decode(&message(&out[..len - 1])), None);
+            let mut over = out.to_vec();
+            over.truncate(len);
+            over.push(0);
+            assert_eq!(OpenIndexRequest::decode(&message(&over)), None);
+        }
+        assert_eq!(OpenIndexRequest::new(1, 1, &[]), None);
+        assert_eq!(OpenIndexRequest::new(1, 1, &pins), None);
+        assert_eq!(
+            OpenIndexRequest::new(TRUST_COUNT_MAX + 1, 1, &pins[..1]),
+            None
+        );
+        assert_eq!(
+            OpenIndexRequest::new(1, TRUST_COUNT_MAX + 1, &pins[..1]),
+            None
+        );
+        let mut out = [0u64; OPEN_INDEX_MAX_WORDS];
+        let len = OpenIndexRequest::new(1, 1, &pins[..1])
+            .unwrap()
+            .encode(&mut out);
+        for (word, value) in [
+            (0, TRUST_COUNT_MAX + 1),
+            (1, TRUST_COUNT_MAX + 1),
+            (2, 0),
+            (2, 2),
+            (2, u64::MAX),
+        ]
+        {
+            let mut bad = out;
+            bad[word] = value;
+            assert_eq!(OpenIndexRequest::decode(&message(&bad[..len])), None);
+        }
+        assert_eq!(OpenIndexRequest::decode(&message(&[1, 1])), None);
+
+        let reply = OpenIndexReply {
+            sequence: u64::MAX - 1,
+            pin: pins[2],
+        };
+        let words = reply.words();
+        let mut msg = IpcMessage::builder(0);
+        for (i, word) in words.iter().enumerate()
+        {
+            msg = msg.word(i, *word);
+        }
+        assert_eq!(OpenIndexReply::decode(&msg.build()), Some(reply));
+        assert_eq!(
+            OpenIndexReply::decode(&message(&words[..words.len() - 1])),
+            None
+        );
+    }
+
+    // Defect caught: a READ_MEMBER name procmgr reads at another length than
+    // its sender wrote, or an empty or overlong one sent; or a TRUST_EXTEND
+    // directory word read with no directory, an unknown one, or another word.
+    #[test]
+    fn a_read_member_name_and_the_trust_directories_round_trip_and_refuse_their_bounds()
+    {
+        use procmgr_labels::{
+            READ_MEMBER_NAME_MAX, ReadMemberRequest, TRUST_DIR_MACHINE, TRUST_EXTEND, trust_dirs,
+        };
+        let long = [b'a'; READ_MEMBER_NAME_MAX + 1];
+        for len in [1, 7, 8, 9, READ_MEMBER_NAME_MAX]
+        {
+            let name = &long[..len];
+            let msg = ReadMemberRequest { name }.builder().unwrap().cap(1).build();
+            assert_eq!(
+                ReadMemberRequest::decode(&msg),
+                Some(ReadMemberRequest { name })
+            );
+        }
+        assert!(ReadMemberRequest { name: b"" }.builder().is_none());
+        assert!(ReadMemberRequest { name: &long }.builder().is_none());
+        assert_eq!(
+            ReadMemberRequest::decode(&IpcMessage::builder(0).build()),
+            None
+        );
+
+        let dirs = |words: &[u64]| {
+            let mut msg = IpcMessage::builder(TRUST_EXTEND);
+            for (i, word) in words.iter().enumerate()
+            {
+                msg = msg.word(i, *word);
+            }
+            trust_dirs(&msg.build())
+        };
+        assert_eq!(dirs(&[TRUST_DIR_MACHINE]), Some(TRUST_DIR_MACHINE));
+        assert_eq!(dirs(&[0]), None);
+        assert_eq!(dirs(&[TRUST_DIR_MACHINE << 1]), None);
+        assert_eq!(dirs(&[TRUST_DIR_MACHINE, 0]), None);
+        assert_eq!(dirs(&[]), None);
     }
 
     // Defect caught: a view installer minted from a session creator without

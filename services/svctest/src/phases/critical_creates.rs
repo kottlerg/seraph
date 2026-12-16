@@ -13,6 +13,11 @@
 //! (`services/svcmgr/docs/service-definitions.md` § `restart`), and the boot's
 //! other memhog windows spend them.
 //!
+//! The window runs check 5's walks first, then checks 1, 2 and 4, then the
+//! kill of logd, then check 3's fault, whose call is bounded by the time the
+//! phase leaves after the kill, so nothing unbounded runs between the kill
+//! and the window's end (`super::logd_restart`).
+//!
 //! 1. svctest's own `CREATE_FROM_FILE` of `/system/tests/fixtures/programs/spawn-target`, which is
 //!    outside the reserve, is refused with `OUT_OF_MEMORY`, and no other label:
 //!    svcmgr's memory wait for a restart holds only that label, so a create
@@ -312,6 +317,16 @@ fn call_label(fixture: u64, label: u64) -> u64
         .map_or(NO_REPLY, |reply| reply.label)
 }
 
+/// [`call_label`] bounded by `bound_ms`, which is not 0: a call not
+/// answered within it is [`NO_REPLY`]. Allocates nothing.
+fn call_label_within(fixture: u64, label: u64, bound_ms: u32) -> u64
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    // SAFETY: ipc_buf is the registered IPC buffer.
+    unsafe { ipc::ipc_call_timeout(fixture, &IpcMessage::new(label), ipc_buf, bound_ms) }
+        .map_or(NO_REPLY, |reply| reply.label)
+}
+
 /// Make up to [`ATTEMPTS`] creates of svctest's own, one from each of `files`,
 /// recording each reply label in `labels`, and stop at the first that is not
 /// `SUCCESS`: the creates made. Destroys each child a create makes, and
@@ -425,8 +440,8 @@ impl Checks
         }
     }
 
-    /// Checks 1, 2 and 4, inside the window. Allocates nothing and logs
-    /// nothing.
+    /// Checks 1, 2 and 4, inside the window, after the cold walks and before
+    /// the kill of logd. Allocates nothing and logs nothing.
     pub(super) fn creates(&mut self)
     {
         self.attempts = own_creates(&self.files, &mut self.labels);
@@ -460,12 +475,19 @@ impl Checks
         self.cold_walks_ms = start.elapsed().as_millis();
     }
 
-    /// Check 3's fault, inside the window. Allocates nothing and logs nothing.
-    pub(super) fn fault_worker(&mut self)
+    /// Check 3's fault, inside the window, after the kill of logd: its call
+    /// is bounded by `bound_ms`, which is not 0, so the window's end after
+    /// the kill stays bounded, and one not answered within it fails the check
+    /// after the window. Allocates nothing and logs nothing.
+    pub(super) fn fault_worker(&mut self, bound_ms: u32)
     {
         if let Some((fixture, _)) = self.worker
         {
-            self.worker_label = Some(call_label(fixture, probe::PROBE_FAULT_WORKER));
+            self.worker_label = Some(call_label_within(
+                fixture,
+                probe::PROBE_FAULT_WORKER,
+                bound_ms,
+            ));
         }
     }
 
@@ -518,7 +540,8 @@ impl Checks
             assert_eq!(
                 label,
                 probe::SUCCESS,
-                "{phase}: PROBE_FAULT_WORKER replied {label:#x}"
+                "{phase}: PROBE_FAULT_WORKER replied {label:#x} ({NO_REPLY:#x}: no reply within \
+                 its bound)"
             );
             std::os::seraph::log!("{phase}: awaiting crasher-worker's restart");
             let next =

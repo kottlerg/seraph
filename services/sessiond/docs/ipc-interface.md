@@ -288,7 +288,9 @@ policy's `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS` less
 `policy::SHUTDOWN_DESTROY_MARGIN_MS`, the time kept for the destroys and the reply); then it ends
 every session left. To end a session it destroys the leader, procmgr destroys every process below it
 and posts the relay, and sessiond destroys the session's view service, revokes every capability of
-the view service's endpoints and of the session's vfsd endpoint, and releases the session's nodes.
+the view service's endpoints, of the session's vfsd endpoint and of its copies on server sessions'
+endpoints, and releases the session's nodes; a server profile that will not restart has its declared
+endpoints revoked too.
 A session another thread is opening is ended by that thread when it finds the session gone. pwrmgr
 waits for the reply at most `SHUTDOWN_GRACE_CEILING_MS` and goes on with the shutdown whatever the
 answer ([services/pwrmgr/README.md](../../pwrmgr/README.md)).

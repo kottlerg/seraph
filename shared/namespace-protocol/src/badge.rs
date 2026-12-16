@@ -136,7 +136,7 @@ const fn spread_id(id: u64) -> u64
 }
 
 /// Gather the [`KIND_ID_BITS`]-bit identifier from its badge bits.
-const fn gather_id(badge: u64) -> u64
+pub(crate) const fn gather_id(badge: u64) -> u64
 {
     (badge & NODE_ID_MASK) | ((badge >> KIND_ID_HIGH_SHIFT) << NODE_ID_BITS)
 }

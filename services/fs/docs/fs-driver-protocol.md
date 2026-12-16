@@ -64,6 +64,16 @@ whose open is closed, whose node was freed, or whose session ended. `NS_*`
 on an open cap or a session cap is answered `NsError::NotSupported` by the
 namespace dispatch.
 
+A server that serves these labels through the request gate on
+`namespace_protocol::driver::TABLE`, the view service's tmpfs backend
+([services/viewd/docs/tmpfs.md](../../viewd/docs/tmpfs.md)), answers a
+request that no row of the table admits (its label, its badge's kind, its
+rights, its word count or its capability count) `ipc::gate::REQUEST_REFUSED`
+with the refusal's code in `data[0]`, its caps deleted, before any handler
+runs; a request the table admits is answered as this document says. The
+tmpfs backend is no driver vfsd mounts: it serves no un-badged request, and
+answers `FS_MOUNT` and `FS_UNMOUNT` `UNKNOWN_OPCODE`.
+
 ---
 
 ## Endpoint surface

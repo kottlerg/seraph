@@ -101,13 +101,13 @@ mount at once: when it shows the mount gone or a loss since, a boot start refuse
 mount's return, its restart not charged; when it shows the mount there, as while its driver
 restarts, the end is charged to the profile's restarts. Every capability vfsd mints for the session
 descends from the parent, so the revoke of the parent at the session's end kills each of them
-wherever it went. sessiond opens no session that uses owner storage, which every profile does, while
-no mount is at `/data/owners`: it watches the mount on a Notification of its own (`WATCH_OWNERS`),
-reads vfsd's state of it (`OWNERS_STATE`) at start and at each notice, refuses such an open
-`OWNERS_ABSENT` and holds such a boot start until vfsd reports the mount there again. When vfsd
-reports the mount lost, sessiond hangs up every session that holds owner storage: it posts
-`HANGUP_CODE` to the leader through procmgr's `INTERRUPT`, and ends the session once its profile's
-`hangup_grace` has passed.
+wherever it went. sessiond opens no session that uses owner storage, as every profile but one with
+`persist = none` does, while no mount is at `/data/owners`: it watches the mount on a Notification
+of its own (`WATCH_OWNERS`), reads vfsd's state of it (`OWNERS_STATE`) at start and at each notice,
+refuses such an open `OWNERS_ABSENT` and holds such a boot start until vfsd reports the mount there
+again. When vfsd reports the mount lost, sessiond hangs up every session that holds owner storage:
+it posts `HANGUP_CODE` to the leader through procmgr's `INTERRUPT`, and ends the session once its
+profile's `hangup_grace` has passed.
 
 Each session has a view service of its own ([services/viewd/README.md](../viewd/README.md);
 [docs/session-supervision.md](../../docs/session-supervision.md) § A session's services), which

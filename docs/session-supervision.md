@@ -63,8 +63,9 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 ## Today
 
 The system runs with image profiles and image policy, each image profile's owner derived and the
-root of its directory under `/data/owners` held for each session by sessiond and its view service,
-and the terminal is the only interface through which a person starts a program:
+root of its directory under `/data/owners` held for each session that uses owner storage (every
+profile but one with `persist = none`) by sessiond and its view service, and the terminal is the
+only interface through which a person starts a program:
 
 - sessiond reads the image profiles and image policy at start and starts each session as its
   profile names it ([services/sessiond/README.md](../services/sessiond/README.md)). The default

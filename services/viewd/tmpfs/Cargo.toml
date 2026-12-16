@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+[package]
+name = "viewd-tmpfs"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# no_std pure logic: the trees of the view service's tmpfs backend, their
+# directories, files and pages, kept in pages a caller's source grants.
+# Host tests, a fuzz target and Kani proofs cover it.
+[lib]
+test = true
+doctest = false
+
+[dependencies]
+# The page, the page source and the paged record array the trees are kept in
+# (`fs_session::page`, `fs_session::paged`).
+fs-session = { path = "../../fs/session" }
+# The name form a tree's entries take (`namespace_protocol::validate_name`).
+namespace-protocol = { path = "../../../shared/namespace-protocol" }
+
+[lints]
+workspace = true

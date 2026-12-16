@@ -1537,6 +1537,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "viewd-tmpfs"
+version = "0.1.6"
+dependencies = [
+ "fs-session",
+ "namespace-protocol",
+]
+
+[[package]]
 name = "virtio-blk"
 version = "0.1.6"
 dependencies = [

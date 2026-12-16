@@ -309,19 +309,70 @@ pub(crate) fn try_logd_query_call(
     msg: &ipc::IpcMessage,
 ) -> Result<ipc::IpcMessage, String>
 {
+    logd_query_call_quiet(cap, msg).map_err(|failure| failure.to_string())
+}
+
+/// [`try_logd_query_call`], with its failure as a [`QueryFailure`], so it
+/// allocates nothing.
+fn logd_query_call_quiet(cap: u64, msg: &ipc::IpcMessage) -> Result<ipc::IpcMessage, QueryFailure>
+{
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let bound = logd_call_bound_ms();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-    unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, bound) }.map_err(|e| {
-        if e == SyscallError::WouldBlock as i64
-        {
-            format!("logd query {:#x} not answered within {bound} ms", msg.label)
-        }
-        else
-        {
-            format!("logd query {:#x} failed, err={e}", msg.label)
+    unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, logd_call_bound_ms()) }.map_err(|err| {
+        QueryFailure::Call {
+            label: msg.label,
+            err,
         }
     })
+}
+
+/// Why a logd query failed, or a walk of logd's history ended before its last
+/// page. It holds no allocation, so a phase that reads logd while the pool
+/// stands at the growth floor gets its failure without allocating; its
+/// `Display` is the text the `String` forms of these reads return.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum QueryFailure
+{
+    /// The call with `label` failed with `err`, `WouldBlock` when logd did
+    /// not answer it within [`LOGD_CALL_BOUND`].
+    Call
+    {
+        /// The query's label.
+        label: u64,
+        /// The call's error.
+        err: i64,
+    },
+    /// logd refused `QUERY_HISTORY` with this reply label.
+    Refused(u64),
+    /// A one-badge walk returned an entry of another badge's slot.
+    OtherBadge,
+    /// A page held no entry and said that more follow.
+    EmptyPage,
+}
+
+impl core::fmt::Display for QueryFailure
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+    {
+        match *self
+        {
+            Self::Call { label, err } if err == SyscallError::WouldBlock as i64 =>
+            {
+                write!(
+                    f,
+                    "logd query {label:#x} not answered within {} ms",
+                    logd_call_bound_ms()
+                )
+            }
+            Self::Call { label, err } => write!(f, "logd query {label:#x} failed, err={err}"),
+            Self::Refused(label) =>
+            {
+                write!(f, "logd_death_forward: QUERY_HISTORY refused ({label:#x})")
+            }
+            Self::OtherBadge => f.write_str("logd_death_forward: another badge's entry"),
+            Self::EmptyPage => f.write_str("logd_death_forward: QUERY_HISTORY page empty but more"),
+        }
+    }
 }
 
 /// Every slot named [`LOGD_RECLAIM_NAME`], live or retired, as (badge, state,
@@ -560,8 +611,30 @@ fn walk_history(
     query: u64,
     badge: Option<u64>,
     serials: Option<[Option<u64>; 2]>,
-    mut each: impl FnMut(&ipc::log_query::HistoryEntryView<'_>) -> bool,
+    each: impl FnMut(&ipc::log_query::HistoryEntryView<'_>) -> bool,
 ) -> Result<(), String>
+{
+    walk_history_quiet(query, badge, serials, each).map_err(|failure| failure.to_string())
+}
+
+/// [`try_logd_history_each`], with its failure as a [`QueryFailure`]: it
+/// allocates nothing, on a failure too, so a phase may poll a restarting logd
+/// with it while the pool stands at the growth floor.
+pub(crate) fn logd_history_quiet(
+    query: u64,
+    each: impl FnMut(&ipc::log_query::HistoryEntryView<'_>) -> bool,
+) -> Result<(), QueryFailure>
+{
+    walk_history_quiet(query, None, None, each)
+}
+
+/// [`walk_history`], with its failure as a [`QueryFailure`].
+fn walk_history_quiet(
+    query: u64,
+    badge: Option<u64>,
+    serials: Option<[Option<u64>; 2]>,
+    mut each: impl FnMut(&ipc::log_query::HistoryEntryView<'_>) -> bool,
+) -> Result<(), QueryFailure>
 {
     use ipc::log_query::{
         HistoryEntries, HistoryRequest, QUERY_OK, Walk, reply_more, reply_status,
@@ -573,20 +646,17 @@ fn walk_history(
     };
     loop
     {
-        let reply = try_logd_query_call(query, &req.message())?;
+        let reply = logd_query_call_quiet(query, &req.message())?;
         if reply_status(reply.label) != QUERY_OK
         {
-            return Err(format!(
-                "logd_death_forward: QUERY_HISTORY refused ({:#x})",
-                reply.label
-            ));
+            return Err(QueryFailure::Refused(reply.label));
         }
         let mut read = false;
         for entry in HistoryEntries::new(&reply)
         {
             if !serials.is_none_or(|s| s.contains(&Some(entry.serial)))
             {
-                return Err(String::from("logd_death_forward: another badge's entry"));
+                return Err(QueryFailure::OtherBadge);
             }
             if !each(&entry)
             {
@@ -603,9 +673,7 @@ fn walk_history(
         }
         if !read
         {
-            return Err(String::from(
-                "logd_death_forward: QUERY_HISTORY page empty but more",
-            ));
+            return Err(QueryFailure::EmptyPage);
         }
     }
 }

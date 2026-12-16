@@ -128,9 +128,10 @@ impl ViewRounds
     }
 
     /// End the round of `identity` and its view service's creator endpoint
-    /// `send`: the copies of a round not taken are deleted, and the revoke of
-    /// `send` removes the copy procmgr installed, so the view service holds
-    /// no SEND on the round endpoint after.
+    /// `send`, which sessiond holds: the copies of a round not taken are
+    /// deleted, and the revoke of `send` removes the copy derived from it
+    /// that procmgr installed, so the view service holds no SEND on the round
+    /// endpoint after.
     fn settle(&self, identity: u64, send: u64)
     {
         let left = {
@@ -305,7 +306,13 @@ impl Sessiond
             .view_rounds
             .owe(identity, view.request, view.namespace)
             .ok_or_else(|| failed("its round"))?;
-        let initialised = calls::configure_creator(handle, send, process_abi::CREATOR_ROUNDS_NAMED)
+        // procmgr takes a copy, which the call moves: `send` stays here, so
+        // the revoke that settles the round ends the copy procmgr installed.
+        let initialised = syscall::cap_derive(send, syscall::RIGHTS_EP_SEND)
+            .map_err(|_| failed("its creator endpoint"))
+            .and_then(|copy| {
+                calls::configure_creator(handle, copy, process_abi::CREATOR_ROUNDS_NAMED)
+            })
             .and_then(|()| calls::configure_and_start(handle, vfsd_root))
             .and_then(|()| init(view.request, record, owner_root));
         self.view_rounds.settle(identity, send);
@@ -393,10 +400,12 @@ fn init_on(send: u64, record: &Record, owner_root: u64) -> Result<u64, u64>
         Err(e) =>
         {
             std::os::seraph::log!(warn: "a view service's INIT not answered: {e:?}");
-            // A call that failed before delivery left the copy here; a
-            // delivered one moved it, and the delete of a moved handle is
-            // refused.
-            delete_owner();
+            // A call that ran out may have delivered the request, which
+            // moved the copy, and its slot may hold another thread's
+            // capability by now, so the copy is not deleted here. One the
+            // call left here descends from the session's owner root, which
+            // vfsd minted for the session, so the session's end, which this
+            // failure brings, revokes it.
             return Err(0);
         }
     };

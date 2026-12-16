@@ -138,6 +138,10 @@ pub struct ViewCaps
     /// (`viewd_labels::RESOLVER`), a copy of which the leader's named rounds
     /// give it.
     pub resolver: u64,
+    /// Whether the view service ended while the open was making the session,
+    /// before it filled in the entry's view: the open, which reads it as it
+    /// fills the entry in, hangs the session up ([`Tables::view_ended`]).
+    pub ended: bool,
 }
 
 /// A registered interface.
@@ -492,6 +496,23 @@ impl Tables
     {
         let key = self.sessions.key_at(crate::slot_of_key(identity))?;
         (crate::bootstrap_identity(key) == identity).then_some(key)
+    }
+
+    /// The view service of the session whose bootstrap identity is
+    /// `identity` ended: the key of the session to hang up, its view filled
+    /// in. A session still being made is marked instead (`ViewCaps::ended`), for
+    /// the open that fills it in, and `None` is returned; so is it for no
+    /// live session.
+    pub fn view_ended(&mut self, identity: u64) -> Option<u64>
+    {
+        let key = self.session_of_identity(identity)?;
+        let session = self.sessions.get_mut(key)?;
+        if session.view.handle == 0
+        {
+            session.view.ended = true;
+            return None;
+        }
+        Some(key)
     }
 
     /// Take the next round of the leader of the session whose bootstrap
@@ -1072,6 +1093,21 @@ mod tests
         assert_eq!(t.session_of_identity(identity ^ 1), None);
         end(&mut t, key);
         assert_eq!(t.session_of_identity(identity), None);
+    }
+
+    // Defect caught: the end of a view service that ended before the open
+    // filled its entry in, dropped, so the session runs on with no view
+    // service and is never hung up.
+    #[test]
+    fn a_view_service_ended_while_made_marks_its_session()
+    {
+        let (mut t, key) = with_rounds();
+        let identity = crate::bootstrap_identity(key);
+        assert_eq!(t.view_ended(identity), None);
+        assert!(t.sessions.get(key).unwrap().view.ended);
+        t.sessions.get_mut(key).unwrap().view.handle = 9;
+        assert_eq!(t.view_ended(identity), Some(key));
+        assert_eq!(t.view_ended(identity ^ 1), None);
     }
 
     // Defect caught: a round repeating or skipping entries, a last round that

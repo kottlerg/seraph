@@ -881,26 +881,27 @@ once, each ending on its leader's exit. A leader's `caps` finds by name the Noti
 `EventQueue` the services-layer sessiond serves every leader in its named rounds
 (`HOLD_NOTIFICATION_NAME`, `HOLD_QUEUE_NAME`), its session's vfsd root (`VFSD_ROOT_NAME`) and its
 view service's resolver (`viewd_labels::RESOLVER_NAME`) endpoints, and reports its creator endpoint
-gone. A copy of a session's vfsd root that sessiond's
-`HOLD_ROOTS` gives serves vfsd's root directory, and `system` resolves on it; the copy of its owner
-root it gives beside it serves a directory on which `system` does not resolve. The copy of the
-session's view root it gives third lists `apps`, `commands`, `files`, `settings`, `system` and
-`programs`, the operator profile's view; `files` on it is the owner's directory, and `data`,
-which the session does not hold, is not found; a namespace request on the copy of the resolver it
-gives fourth, and `RESOLVE_COMMAND` on the view's root, are each refused `REQUEST_REFUSED` with
-`Refusal::WrongKind`. Once the leader's exit has ended the session, none of the four copies nor the
-node reached through the first answers `NS_STAT` within 5 s, and `HOLD_ROOTS` of the ended key
-replies `NO_SESSION`. A session of the `composed` profile, whose sets are the image set and both
-of the services layer's test sets, has the view service log the clash of the command name
-`identity`, which the fixtures set's identity app and the composition set's twin both export, and
-the composition set's row of the identity app under a second root refused, read through `caps[6]`
-within 5 s; its `/commands` lists `test.seraph.identity:identity` and
-`test.seraph.composition.twin:identity` and not `identity`. A session of the `jobs-max` profile,
-whose jobs node holds 16 MiB, runs `crashme oom-hold 8192`, which reaches the node's max and dies,
-and its leader still echoes and its view still serves. A leader of an
-interface registered under `sessiond_labels::SILENT_NONCE`, which takes no named rounds, echoes
-while another session runs and ends beside it, and its relay gives `EXIT_KILLED` no sooner than
-`LEADER_ROUND_DEADLINE_MS` after its open, its key `NO_CANDIDATE` after.
+gone. A copy of a session's vfsd root that sessiond's `HOLD_ROOTS` gives serves vfsd's root
+directory, and `system` resolves on it; the copy of its owner root it gives beside it serves a
+directory on which `system` does not resolve. The copy of the session's view root it gives third
+lists `apps`, `commands`, `files`, `settings`, `system` and `programs`, the operator profile's view;
+`files` on it is the owner's directory, and `data`, which the session does not hold, is not found; a
+namespace request on the copy of the resolver it gives fourth, and `RESOLVE_COMMAND` on the view's
+root, are each refused `REQUEST_REFUSED` with `Refusal::WrongKind`. Once the leader's exit has ended
+the session, none of the four copies nor the node reached through the first answers `NS_STAT` within
+5 s, and `HOLD_ROOTS` of the ended key replies `NO_SESSION`. A session of the `composed` profile,
+whose sets are the image set and both of the services layer's test sets, has the view service log
+the clash of the command name `identity`, which the fixtures set's identity app and the composition
+set's twin both export, and the composition set's row of the identity app under a second root
+refused, read through `caps[6]` within 5 s; its `/commands` lists `test.seraph.identity:identity`
+and `test.seraph.composition.twin:identity` and not `identity`, and a lookup of
+`/apps/test.seraph.identity` asking `READ` and `EXEC` alone, and of `/settings/test.seraph.identity`
+asking `WRITE` alone, is answered. A session of the `jobs-max` profile, whose jobs node holds 16
+MiB, runs `crashme oom-hold 8192`, which reaches the node's max and dies, and its leader still
+echoes and its view still serves. A leader of an interface registered under
+`sessiond_labels::SILENT_NONCE`, which takes no named rounds, echoes while another session runs and
+ends beside it, and its relay gives `EXIT_KILLED` no sooner than `LEADER_ROUND_DEADLINE_MS` after
+its open, its key `NO_CANDIDATE` after.
 
 The phase's sessions are of the services layer's profiles, which svctest's interface opens by name
 as the interface `remote` of its image policy, its sessions of the `operator` profile unless a step

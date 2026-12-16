@@ -31,7 +31,8 @@ use viewd_compose::{SETTINGS_COMMON, View};
 
 use crate::walk::{self, CALL_TIMEOUT_MS, Unreached};
 
-/// The rights of viewd's own directories: walked and listed.
+/// The rights of `/commands`, whose entries are viewd's own: walked and
+/// listed.
 const OWN_DIR: NamespaceRights = NamespaceRights::from_raw(LOOKUP | READDIR | STAT);
 
 /// The rights of a command's file: its name, nothing in it.
@@ -361,9 +362,13 @@ impl NamespaceBackend for Tree<'_>
         {
             0 if self.viewd.root_names().any(|present| present == name) => match name
             {
-                b"apps" => Self::local(APPS, NodeKind::Dir, OWN_DIR),
+                // A walk narrows each step by its parent's rights, so `/apps`
+                // and `/settings` carry their entries' rights. The request
+                // gate admits only walks, stats and listings, so the rights
+                // past those reach nothing on viewd's own nodes.
+                b"apps" => Self::local(APPS, NodeKind::Dir, READ_ONLY),
                 b"commands" => Self::local(COMMANDS, NodeKind::Dir, OWN_DIR),
-                b"settings" => Self::local(SETTINGS, NodeKind::Dir, OWN_DIR),
+                b"settings" => Self::local(SETTINGS, NodeKind::Dir, READ_WRITE),
                 b"files" => self.forwarded(Target::Files, READ_WRITE),
                 b"system" => self.forwarded(Target::System, READ_ONLY),
                 b"programs" => self.forwarded(Target::Programs, READ_ONLY),

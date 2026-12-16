@@ -1373,7 +1373,9 @@ const NOTICE_WAIT: Duration = Duration::from_secs(5);
 /// `identity`: the view service logs it and lists it at `/commands` only
 /// under the two qualified names. The composition set names the identity app
 /// under another root pin: the view service logs that row refused, and the
-/// fixtures set's root keeps the app.
+/// fixtures set's root keeps the app. The view gives the app's store
+/// directory `READ` and `EXEC` and its settings directory `WRITE`
+/// ([`reached_with`]).
 fn composition(caps: &Caps, operator: u64, phase: &str)
 {
     use svctest_fixtures::apps::{COMMAND_TWIN_APP, IDENTITY_APP, IDENTITY_ENTRY, TestSet};
@@ -1422,8 +1424,33 @@ fn composition(caps: &Caps, operator: u64, phase: &str)
         !listed.iter().any(|name| name == IDENTITY_ENTRY.as_bytes()),
         "{phase}: /commands lists {IDENTITY_ENTRY}, which two apps export"
     );
+    {
+        use namespace_protocol::rights::{EXEC, READ, WRITE};
+        reached_with(view, b"apps", IDENTITY_APP, READ | EXEC, phase);
+        reached_with(view, b"settings", IDENTITY_APP, WRITE, phase);
+    }
     let _ = syscall::cap_delete(view);
     session.close(phase);
+}
+
+/// The view of root `view` gives `/<dir>/<name>` the rights `wanted`: a
+/// lookup asking for them alone is answered. A walk narrows each step by
+/// its parent's rights, so a directory of the view that carries fewer than
+/// its entries refuses it `PermissionDenied`.
+fn reached_with(view: u64, dir: &[u8], name: &str, wanted: u32, phase: &str)
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let all = u64::from(namespace_protocol::NamespaceRights::ALL.raw());
+    let shown = String::from_utf8_lossy(dir);
+    let (parent, _, _) = crate::ipc_util::ns::ns_lookup(view, dir, all, ipc_buf)
+        .unwrap_or_else(|e| panic!("{phase}: NS_LOOKUP of {shown} on the view replied {e:#x}"));
+    let reached =
+        crate::ipc_util::ns::ns_lookup(parent, name.as_bytes(), u64::from(wanted), ipc_buf);
+    let _ = syscall::cap_delete(parent);
+    let (entry, _, _) = reached.unwrap_or_else(|e| {
+        panic!("{phase}: NS_LOOKUP of /{shown}/{name} for rights {wanted:#x} replied {e:#x}")
+    });
+    let _ = syscall::cap_delete(entry);
 }
 
 /// A job at its session's jobs-node max: a session of the `jobs-max` profile,

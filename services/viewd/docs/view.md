@@ -37,13 +37,13 @@ by the seal hash's 128 lowercase hex digits.
 
 | Entry | Node | Rights at most | Source |
 |---|---|---|---|
-| `/` | the view's root | `LOOKUP`, `READDIR`, `STAT` | the view |
-| `/apps` | the view's | `LOOKUP`, `READDIR`, `STAT` | the apps of the view, by identifier |
+| `/` | the view's root | every right but `ADMIN` | the view |
+| `/apps` | the view's | read-only | the apps of the view, by identifier |
 | `/apps/<identifier>` | forwarded | read-only (`LOOKUP`, `READDIR`, `STAT`, `READ`, `EXEC`) | the app's store directory, from the session's vfsd root |
 | `/commands` | the view's | `LOOKUP`, `READDIR`, `STAT` | the names of the view |
 | `/commands/<name>` | the view's file, empty | `STAT` | the name; `RESOLVE_COMMAND` resolves it |
 | `/files` | forwarded | read and write (`LOOKUP`, `READDIR`, `STAT`, `READ`, `WRITE`, `MUTATE_DIR`) | `files/` of the owner root |
-| `/settings` | the view's | `LOOKUP`, `READDIR`, `STAT` | `common`, then the apps of the view |
+| `/settings` | the view's | read and write | `common`, then the apps of the view |
 | `/settings/common` | forwarded | read and write | `settings/common/` of the owner root |
 | `/settings/<identifier>` | forwarded | read and write | `settings/<root pin>/<identifier>/` of the owner root, the root pin the app's |
 | `/system` | forwarded | read-only | `/system` of the session's vfsd root, with `VIEW_SYSTEM` |
@@ -54,6 +54,10 @@ then `system` and `programs` when their flags are set. An entry the view does no
 not listed, and a lookup of it answers `NotFound`. No entry hides behind a right, so every directory
 lists exactly what it holds. A `/settings` directory is made in the owner's storage, each component
 of its path, when a walk first reaches it and it is absent.
+
+A walk narrows each step's rights by its parent's, so each of the view's own directories carries
+the rights of its entries at most. The view's own nodes serve walks, stats and listings alone (the
+request gate refuses every other label), so the rights past those reach nothing on them.
 
 The view's own nodes are numbered: the root 0, `/apps` 1, `/commands` 2, `/settings` 3, and the
 name at index `j` of `/commands` `0x1000 + j`.

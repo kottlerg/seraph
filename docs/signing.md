@@ -1162,9 +1162,12 @@ emulator's: the code is the one the target's hardware runs, and no rule bounds t
 
 ## Scopes
 
-Design intent, not yet implemented: the system scope is the boot store as built; the machine scope,
-the verified-index handle, anchor sets and `TRUST_EXTEND` are #2147's, `admit local` and the
-statement's `sequence` against machine state #2156's, and the owner scope #2172's (v0.5.0).
+The system scope is the boot store as built. procmgr serves the verified-index handle, the trust
+file, the anchor set and `TRUST_EXTEND`
+([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 54 to
+§ Label 58). Design intent, not yet implemented: sessiond's use of them and the machine set in
+`INIT` (#2147), `admit local` and the statement's `sequence` against machine state (#2156), and
+the owner scope (#2172, v0.5.0).
 [application-model.md](application-model.md) § Stores and sets summarizes this section.
 
 Every root an app's seal chains to belongs to one trust scope, given by where the root is held:
@@ -1188,11 +1191,12 @@ names the roots whose statements a machine accepts (`machine-config = admit <roo
 `admit local` for the `MACHINE_LOCAL` anchor, #2156), and two counts: `machine-config.trust`,
 the roots a statement's trust directory may give, and `owner-trust.trust`, an owner's.
 
-**The verified-index handle.** sessiond passes procmgr the statement index's path, the pins image
-policy admits and the two counts. procmgr verifies the index in the machine-configuration role,
-refuses it unless the root that verified it is one of the admitted pins (`READ_VERIFIED` itself
-takes no expected roots), and returns a handle that carries the pins and the counts, with the
-index's `sequence` in the same reply. Every read of a file of the statement names the handle:
+**The verified-index handle.** sessiond passes procmgr the statement's directory, the pins image
+policy admits and the two counts (`OPEN_INDEX`). procmgr verifies the index in the
+machine-configuration role, refuses it unless the root that verified it is one of the admitted pins
+(`READ_VERIFIED` itself takes no expected roots), and returns a handle that carries the pins and the
+counts, with the index's `sequence` in the same reply; a process holds at most two handles at once
+([limits.md](limits.md)). Every read of a file of the statement names the handle (`READ_MEMBER`):
 procmgr verifies the file under its install path in the same role and under an admitted pin, and
 checks its body's SHA-512 against its index line. Every consumer of the statement reads through one
 verification, and none enforces the pins or the counts alone. sessiond chooses which directories a
@@ -1206,20 +1210,23 @@ whose key id is a boot-store root's under another pin, or that lies past its dir
 key id the boot store revokes is revoked in every scope.
 
 **The anchor set of a process tree.** A process tree verifies apps against the boot store together
-with one anchor set, fixed when its first process is created. sessiond creates a session's leader
-(`CREATE_FROM_APP`) and the session's view service through the session-creator kind with
-`TRUST_EXTEND`, a right of that kind, naming through the verified-index handle the trust
-directories of the scopes the profile's `trust` rule admits (§ Showing scope). procmgr builds the
-set from those trust files, verifies the created image's seal against the boot store with it, and
-records the set on the process. Every child inherits its creator's set and cannot change it; no
-later request widens it, and `CONFIGURE_TREE` carries none. The set is charged to the session's
-node, through the charge-only handle sessiond passes with `TRUST_EXTEND`, and shared by
-reference. procmgr reuses a cached verification of a seal only while its root is trusted for the
-app role in the boot store or in the creator's set.
+with one anchor set, of at most 16 roots ([limits.md](limits.md)), fixed when its first process is
+created. sessiond asks procmgr for a tree's set with `TRUST_EXTEND`, a right of the session-creator
+kind, naming through the verified-index handle the trust directories of the scopes the profile's
+`trust` rule admits (§ Showing scope). procmgr builds the set from those trust files and mints a
+tree creator, a kind served the session creator's creates and nothing that mints or widens a set;
+each process created on it is recorded with the set, and its image's seal verified against the
+boot store with it. sessiond creates the session's leader (`CREATE_FROM_APP`) and its view service
+on the tree creator. Every child inherits its creator's set and cannot change it; no later request
+widens it, and `CONFIGURE_TREE` carries none. The set is charged to the session's node, through
+the charge-only handle sessiond passes with `TRUST_EXTEND`, shared by reference, and freed when
+the tree creator and the last process of the set have ended. procmgr reuses a cached verification
+of a seal only for a reader whose boot store or set gives the seal's root the usage it verified
+under.
 
 **The machine set**, the statement's `apps.set`, is read by the session's view service through the
-same handle, which sessiond passes it in `INIT`, and composed with the image's sets. Its
-`sequence` holds within a boot: sessiond passes in `INIT` the highest machine-set `sequence` a
+same handle (`READ_MEMBER`), which sessiond passes it in `INIT`, and composed with the image's sets.
+Its `sequence` holds within a boot: sessiond passes in `INIT` the highest machine-set `sequence` a
 view service has reported this boot, the view service refuses and logs a set below it and composes
 none of its apps, and reports the `sequence` of the set it accepted; sessiond stores and compares a
 number and parses no trust material. The index's `sequence` is checked against machine state by
@@ -1299,7 +1306,7 @@ and acts on it with authority. Each is signed, and verified by its consumer befo
 | `/system/config/vfsd/storage.conf`, the storage statement | vfsd, through procmgr's verified read | configuration, under its install path; no index, since its removal withdraws the roles it gives and grants none ([storage.md](storage.md) § GPT Role-GUID Discovery) |
 | Image profiles, image grants and image policy (`/system/config/sessiond/policy.conf`) | sessiond, through procmgr's verified read | configuration; the profiles and grants with their directories' indexes, image policy alone |
 | The image set, `/system/config/apps.set` | The view service, through procmgr's verified read | configuration, under its install path (§ Seals and Sets) |
-| The provisioning statement under `/data/machine/config/`; design intent (#2147, #2156) | sessiond's configuration reader, the view service, and procmgr for its trust files | machine-configuration, through the verified-index handle (§ Scopes) |
+| The provisioning statement under `/data/machine/config/`; its readers but procmgr are design intent (#2147, #2156) | sessiond's configuration reader, the view service, and procmgr for its trust files | machine-configuration, through the verified-index handle (§ Scopes); svctest's `procmgr_trust` phase opens the test statement a test image carries |
 | The per-machine storage statement, `/data/machine/boot/storage.conf`; design intent (#1416) | vfsd, through procmgr's verified read | boot-configuration, under its install path; vfsd accepts the role for that path alone |
 | An owner's trust directory and set; design intent (#2172, v0.5.0) | procmgr, the view service | owner-trust (§ Scopes) |
 
@@ -1421,12 +1428,12 @@ Implemented in xtask; the options are in
 
 **Keys.** Every builder generates a local root, an intermediate and a signing key on its first
 build, in a per-user directory outside the work tree
-(`seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures` in the user's data
-directory, or the directory `SERAPH_SIGNING_DIR` names): the root certifies the intermediate, with
-`CERTIFY`, and the intermediate the signing key, each certificate of version 3, for every role,
+(`seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures-machine-root` in the user's
+data directory, or the directory `SERAPH_SIGNING_DIR` names): the root certifies the intermediate,
+with `CERTIFY`, and the intermediate the signing key, each certificate of version 3, for every role,
 with no prefix, since a certificate whose usage holds a role but app carries none (§ Certificate
-Format, Prefix); the store lists the root with `LOCAL`, trusted for every role. Every object a
-build signs therefore carries a three-key chain (§ Certificate Format, Chains).
+Format, Prefix); the store lists the root with `LOCAL`, trusted for every role. Every object a build
+signs therefore carries a three-key chain (§ Certificate Format, Chains).
 
 In the same generation the root certifies a second intermediate, the fixture intermediate, with
 `CERTIFY` and the app role alone, under the prefix `test.seraph.prefixed`, and that intermediate
@@ -1438,19 +1445,27 @@ can already sign: the signing key is certified for every role, the app role amon
 prefix, so it signs any seal a fixture key can, while a fixture key signs a seal alone, which a
 verifier refuses whose identifier or group lies outside its chain's prefixes.
 
+The same generation draws a fourth root key, the machine test root, which no certificate names and
+the build's trust store does not hold. The pack writes with it the trust file of the test
+statement under `/data/machine/config/` and signs the machine test app's seal directly, as a root
+in the app role, so the app verifies only in a process tree whose anchor set holds that trust file
+(§ Scopes; [testing.md](testing.md) § Harnesses in sessions).
+
 The secret keys of the root, of the intermediate and of the fixture intermediate each certify during
 that one generation and are never written: the directory holds the signing key's secret, its two
 seeds (§ Composite Signature), readable by its owner alone, the two certificates of its chain, the
-fixture keys' seeds and their chains under `prefix-fixtures/`, and the store of the anchors it
+fixture keys' seeds and their chains under `prefix-fixtures/`, the machine test root's seed under
+`machine-test-root/`, and the store of the anchors it
 contributes. An identity in the directory `SERAPH_SIGNING_DIR` names may hold a chain of one
 certificate or two, each of version 2 or 3, and may lack the fixture keys, as one an external signer
 holds may; a pack under such an identity says so and writes the test sets without the fixtures they
 sign, and the image check requires those fixtures exactly when the identity holds the keys. The
 default directory's last component names the signature algorithm, the depth of the key's chain, the
-roles, 1 to 13, the key is certified for, and that the identity holds the fixture keys, so an
+roles, 1 to 13, the key is certified for, and that the identity holds the fixture keys and the
+machine test root, so an
 identity of the earlier Ed25519 format, one whose key the root certified directly, one certified
 before the configuration, the enrolment or the machine roles existed, or one generated before the
-fixture keys existed, in the directory it used, is never loaded;
+fixture keys or the machine test root existed, in the directory it used, is never loaded;
 xtask refuses a directory `SERAPH_SIGNING_DIR` names that holds one of another format, saying that
 its format is the reason, a signing key the build's trust store does not trust for every role,
 naming the roles it lacks, and an identity without a certificate whose key is an anchor of that

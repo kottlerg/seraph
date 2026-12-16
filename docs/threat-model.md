@@ -222,10 +222,10 @@ service executes as built, since procmgr verified it.
   creates them. svcmgr alone sets the flag, for a service whose svcmgr recipe asks for it (sessiond,
   and in the svctest boot a test fixture), and no create made on one can ask for another. Its
   request gate serves it the create labels, as the create of the process it names, the mint of a
-  view installer, and `CONFIGURE_TREE`, which configures only a process the same creator created,
-  before its start, so it carries no authority over that process's children beyond its holder's
-  own but one: a `CREATE_FROM_APP` on it with its hidden-entry right starts an app's hidden entry
-  whatever its holder's identity
+  view installer, `TRUST_EXTEND` (below), and `CONFIGURE_TREE`, which configures only a process the
+  same creator created, before its start, so it carries no authority over that process's children
+  beyond its holder's own but one: a `CREATE_FROM_APP` on it with its hidden-entry right starts an
+  app's hidden entry whatever its holder's identity
   ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Session
   creator; `procmgr_labels::SESSION_CREATOR`).
 - procmgr's job root adds no authority over a process its holder could not already end: only the
@@ -240,6 +240,17 @@ service executes as built, since procmgr verified it.
   ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 51,
   § Job root, § Jobs; `services/procmgr/src/job_tree.rs`,
   `services/procmgr/process-table/src/jobs.rs`).
+- procmgr's verified-index handle and tree creator add no trust a statement's signer did not give:
+  a handle is opened only on an index that verifies in the machine-configuration role under a root
+  among the opener's pins, each member it reads is verified the same way and checked against its
+  index line, and a process holds at most `INDEX_HANDLES_PER_PROCESS` of them, their indexes on its
+  own account. A set is built only on a session creator carrying `SESSION_RIGHT_TRUST_EXTEND`, from
+  trust files of the app role alone, at most the handle's count of them, none sharing a boot-store
+  root's key id under another key, and is charged to the node the sender names. The tree creator it
+  mints is served creates and its own release, and its gate refuses `TRUST_EXTEND`, so no holder of
+  it, and no process of its tree, mints or widens a set; every child inherits its creator's set
+  ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 54 to
+  § Label 58; `services/procmgr/src/trust.rs`, `services/procmgr/process-table/src/trust_sets.rs`).
 - A service's blocking receive loop routes its failures through `ipc::recv_guard::RecvGuard`, which
   backs off and ends the process when a failure persists, so a wedged receive cannot spin
   ([ipc-design.md](ipc-design.md) § Receive-Failure Policy; `shared/ipc/src/recv_guard.rs`).

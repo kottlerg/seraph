@@ -379,6 +379,7 @@ sysroot/
 │       │   └── programs/
 │       │       ├── usertest.set  # the test apps usertest launches
 │       │       └── usertest/
+│       ├── statements/       # the provisioning statements procmgr refuses
 │       ├── drivers/          # test-only drivers bound only on demand
 │       │   └── test-fault    # fault-injection driver, bound by BIND_DRIVERS
 │       ├── fixtures/         # fixtures started as services
@@ -418,7 +419,9 @@ fixtures; those live under `/system/tests/`. Test features also install under
 `/system/config/bundle/` (the ktest bundle's list) and `/data/`, where the components under test
 look for them; the default image holds none of them, nor anything under `/system/tests/`
 ([Harnesses](#harnesses)), and the install rows of [`xtask/src/layers.rs`](../xtask/src/layers.rs)
-name each. Under `/system/services/drivers/` is
+name each. Under `/data/machine/config/` and `/data/machine/apps/` a test image holds the test
+statement and its machine store, which svctest's `procmgr_trust` phase opens
+([xtask/README.md](../xtask/README.md) § Apps and sets). Under `/system/services/drivers/` is
 [`test-dma`](../services/drivers/test-dma/README.md), the test-only driver of the `edu` DMA test
 device. Under `/system/tests/drivers/` is [`test-fault`](../services/drivers/test-fault/README.md),
 a test-only fault-injection driver that no drivers-directory pass at boot reads: devmgr binds it

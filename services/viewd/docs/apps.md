@@ -126,12 +126,14 @@ from the label and the kind of cap alone, which handler serves it:
   and `EXEC`.
 - **Open caps.** `FS_READ`, `FS_READ_MEMORY`, `FS_RELEASE_MEMORY` and `FS_CLOSE`.
 - **Changes.** `FS_CREATE`, `FS_MKDIR`, `FS_REMOVE`, `FS_RENAME`, `FS_WRITE`, `FS_WRITE_MEMORY` and
-  `FS_TRUNCATE`, and the socket and FIFO operations, `FS_BIND`, `FS_CONNECT`, `FS_MKFIFO`,
-  `FS_OPEN_FIFO_READ` and `FS_OPEN_FIFO_WRITE`, which no app tree has a node for, on any cap, are
-  refused `PERMISSION_DENIED` and change nothing; an `FS_WRITE_MEMORY` source page goes back in the
-  reply, every other cap the request carries is deleted.
-- **The un-badged kind.** `FS_MOUNT` and `FS_UNMOUNT` answer `UNKNOWN_OPCODE`: the apps endpoint
-  is no vfsd mount, and no copy of it is un-badged.
+  `FS_TRUNCATE`; `FS_MOUNT` and `FS_UNMOUNT`, since the apps endpoint is no vfsd mount; and the
+  socket and FIFO operations, `FS_BIND`, `FS_CONNECT`, `FS_MKFIFO`, `FS_OPEN_FIFO_READ` and
+  `FS_OPEN_FIFO_WRITE`, which no app tree has a node for, whatever rights the cap carries. On any
+  cap, the un-badged SEND included, they are refused `PERMISSION_DENIED` and change nothing; an
+  `FS_WRITE_MEMORY` source page goes back in the reply, every other cap the request carries is
+  deleted.
+- **The un-badged SEND.** Every other request on it answers `UNKNOWN_OPCODE`: no copy of the apps
+  endpoint is un-badged.
 
 An `FS_READ_MEMORY` at or past the file's end answers with no byte and no cap. A reply that hands
 over an open, a session or a page and is not delivered is undone: the open closed, the session

@@ -69,9 +69,10 @@ pub enum Action
 /// Whether `op` would change a tree or the mounts, or reach a socket or a
 /// FIFO: a create, a directory made, a remove, a rename, a write, a
 /// truncate, a mount or an unmount, a socket bound or connected to, a FIFO
-/// made or opened. An app tree holds no socket and no FIFO, and every
-/// operation on one needs the write right, which no cap of an app tree
-/// carries.
+/// made or opened. An app tree holds no node for a socket or a FIFO, so
+/// [`action`] refuses each such operation on every cap, whatever rights the
+/// cap carries: the gate admits some on an app cap (`FS_OPEN_FIFO_READ`
+/// needs only `READ`).
 #[must_use]
 pub const fn mutates(op: DriverOp) -> bool
 {

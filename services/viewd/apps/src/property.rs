@@ -39,7 +39,9 @@ use crate::{
 const MAX_WORDS: usize = 2 + MSG_DATA_WORDS_MAX;
 
 /// The labels of the operations that change a tree or the mounts, and of
-/// the socket and FIFO operations, which need a right no app cap carries.
+/// the socket and FIFO operations, which no app tree has a node for:
+/// `action` refuses each whatever rights the cap carries, though the gate
+/// admits some on an app cap (`FS_OPEN_FIFO_READ` needs only `READ`).
 const CHANGES: [u64; 14] = [
     fs::FS_CREATE,
     fs::FS_MKDIR,

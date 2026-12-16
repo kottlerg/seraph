@@ -202,12 +202,12 @@ service executes as built, since procmgr verified it.
 - The view service checks every request on its apps endpoint, which serves the view's app trees,
   against the same table through the same gate before any handler runs, and a node id that names no
   app of the view or no node of its tree is refused `INVALID_BADGE`. It serves only reads, refusing
-  every change `PERMISSION_DENIED` and a mount label `UNKNOWN_OPCODE`, from a tree it builds only
-  from a seal procmgr verified under the row's pin and seal hash. Every byte it hands over it read
-  from the store itself and checked against the seal's line first, and a page it hands for
-  `FS_READ_MEMORY` is a copy only it wrote, so neither the store's server nor a changed file in the
-  store gives a reader a byte the seal does not commit. An open's nodes and pages are charged to its
-  client's node, so a client fills only its own quota
+  every change, a mount label and every socket and FIFO operation among them, `PERMISSION_DENIED` on
+  every cap, from a tree it builds only from a seal procmgr verified under the row's pin and seal
+  hash. Every byte it hands over it read from the store itself and checked against the seal's line
+  first, and a page it hands for `FS_READ_MEMORY` is a copy only it wrote, so neither the store's
+  server nor a changed file in the store gives a reader a byte the seal does not commit. An open's
+  nodes and pages are charged to its client's node, so a client fills only its own quota
   ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md); `services/viewd`).
 - sessiond answers the stop calls on a stop endpoint of its own, on which the only SENDs are those
   svcmgr's stop-source list hands a stop-authority holder, received by one thread that takes no

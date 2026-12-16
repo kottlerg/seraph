@@ -137,16 +137,20 @@ pub const REGISTER_INTERFACE: u64 = 1;
 /// death relay. sessiond makes the session's budget nodes as the profile
 /// sets them, creates the leader the profile names, suspended, contained
 /// and charged to the session's jobs node, and opens the session's vfsd
-/// endpoint, whose root the leader receives as [`VFSD_ROOT_NAME`]. Replies
-/// [`SUCCESS`] with
-/// `data[0]` the session's key; [`UNKNOWN_INTERFACE`] when no interface
+/// endpoint, whose root the leader receives as [`VFSD_ROOT_NAME`]. While the
+/// profile uses owner storage and no mount is at `/data/owners`, sessiond
+/// opens instead the interface's recovery console, the profile image
+/// policy's `recovery.<id>` line names. Replies [`SUCCESS`] with `data[0]`
+/// the session's key and `data[1]` the profile opened, [`OPENED_ASKED`] or
+/// [`OPENED_RECOVERY`]; [`UNKNOWN_INTERFACE`] when no interface
 /// holds the nonce (sessiond restarted since it registered);
 /// [`INVALID_ARGUMENT`] for a name block out of that form;
 /// [`PROFILE_REFUSED`] when sessiond holds no profile of that name that
 /// image policy binds to the interface's id ([`interface_id`]) and that
-/// starts on an open; [`NOT_READY`] while a profile it `requires` has no
-/// session started; [`OWNERS_ABSENT`] while the profile uses owner storage
-/// and no mount is at `/data/owners`, or when it is lost during the open;
+/// starts on an open; [`NOT_READY`] while a profile it, or the recovery
+/// console opened in its place, `requires` has no session started; [`OWNERS_ABSENT`] while the profile uses owner storage,
+/// no mount is at `/data/owners` and image policy names the interface no
+/// recovery console, or when the mount is lost during the open;
 /// [`MEMORY_CRITICAL`] while memmgr's pressure level reads `CRITICAL`; [`TABLE_FULL`] when the interface holds its quota of
 /// sessions or no slot is free to it (the table cannot grow, or the free slots
 /// are the console's reserve); [`SHUTTING_DOWN`] from [`END_SESSIONS`] until
@@ -158,6 +162,18 @@ pub const REGISTER_INTERFACE: u64 = 1;
 /// refusal no leader exists: the relay is deleted, or posted when a leader
 /// made was destroyed again (a death binding failed).
 pub const OPEN_SESSION: u64 = 2;
+
+/// [`OPEN_SESSION`]'s `data[1]` on [`SUCCESS`]: the session is of the
+/// profile the request names.
+pub const OPENED_ASKED: u64 = 0;
+
+/// [`OPEN_SESSION`]'s `data[1]` on [`SUCCESS`]: the session is of the
+/// interface's recovery console, opened in place of the profile the request
+/// names, which uses owner storage, while no mount is at `/data/owners`
+/// (docs/session-supervision.md § Session end, Loss of owners' storage). The
+/// interface presents it as the recovery console, never as the profile it
+/// asked for.
+pub const OPENED_RECOVERY: u64 = 1;
 
 /// Install one of the leader's standard streams: `data[0]` the nonce,
 /// `data[1]` the session's key, `data[2]` the direction
@@ -376,10 +392,12 @@ pub const NOT_READY: u64 = 10;
 /// power-off or reset did not take effect, so an interface asks again after
 /// its retry wait.
 pub const SHUTTING_DOWN: u64 = 8;
-/// [`OPEN_SESSION`]: the profile uses owner storage and no mount is at
+/// [`OPEN_SESSION`]: the profile uses owner storage, no mount is at
 /// `/data/owners` (vfsd's owners notice, docs/session-supervision.md
-/// § Session end); the interface asks again after its retry wait, and the
-/// open is admitted once vfsd reports the partition mounted again.
+/// § Session end), and image policy names the interface no recovery console
+/// to open in its place; or the mount was lost during the open. The interface
+/// asks again after its retry wait, and the open is admitted once vfsd
+/// reports the partition mounted again.
 pub const OWNERS_ABSENT: u64 = 11;
 
 /// The operations of sessiond's service endpoint, one for each label it

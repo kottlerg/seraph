@@ -20,9 +20,10 @@
 //!
 //! vfsd's owners notices reach sessiond: once the forced unmount, and the
 //! teardown after the restart budget is spent, have removed the mount at
-//! `/data/owners`, sessiond refuses an open of a profile that uses owner
-//! storage `OWNERS_ABSENT`, and once the partition is mounted there again it
-//! opens one, whose session runs
+//! `/data/owners`, sessiond hangs up the session that held owner storage and
+//! answers an open of a profile that uses owner storage with a session of the
+//! interface's recovery console, its reply saying so, and once the partition
+//! is mounted there again it opens the profile asked for, whose session runs
 //! (services/sessiond/docs/ipc-interface.md § `OPEN_SESSION`).
 //!
 //! The phases run in order and leave `/data/owners` mounted again, with
@@ -335,7 +336,8 @@ fn unmount_refusals_phase(caps: &Caps)
 
 /// With files open on [`OWNERS`], an unforced `UNMOUNT` replies `BUSY`
 /// with the open count and keeps the mount; a forced one succeeds, after
-/// which sessiond refuses an open of a profile that uses owner storage, and
+/// which sessiond hangs up the session that held owner storage and opens the
+/// recovery console in place of a profile that uses it, and
 /// every cap the unmount killed then fails in std with
 /// `StaleNetworkFileHandle`:
 /// an open `File` on the inline and the memory-cap read paths, a `ReadDir`
@@ -372,7 +374,7 @@ fn unmount_busy_then_forced_phase(caps: &Caps)
 
     let owned = super::sessiond::open_owner_session(caps, "vfsd_unmount_busy_then_forced");
     force_unmount_data(caps);
-    super::sessiond::assert_owners_absent(caps, "vfsd_unmount_busy_then_forced");
+    super::sessiond::assert_recovery_console(caps, "vfsd_unmount_busy_then_forced");
     super::sessiond::assert_hung_up(owned, "vfsd_unmount_busy_then_forced");
     small.seek(SeekFrom::Start(0)).expect("seek the data file");
     let mut inline = [0u8; 8];
@@ -614,10 +616,12 @@ fn unmount_stale_mapping_phase(caps: &Caps)
 /// it ([`super::sessiond::assert_view_reresolved`]). The next death, within
 /// the budget's window, finds the budget spent: vfsd tears the mount down without the driver,
 /// [`OWNERS`] is its empty synthetic directory again, [`DATA_DIR`] is not
-/// found and none of [`DECOY_SPELLINGS`] resolves, sessiond refuses an open
-/// of a profile that uses owner storage, and a `MOUNT` at [`OWNERS`], which
+/// found and none of [`DECOY_SPELLINGS`] resolves, sessiond answers an open
+/// of a profile that uses owner storage with the `scratch` recovery console,
+/// its reply carrying `OPENED_RECOVERY`, and a `MOUNT` at [`OWNERS`], which
 /// vfsd refuses until the teardown ends, then succeeds on the same disk,
-/// which vfsd still holds, after which sessiond opens one again. svctest's
+/// which vfsd still holds, after which sessiond opens the operator profile
+/// again. svctest's
 /// cwd is set to [`OWNERS`] again.
 fn driver_death_phase(caps: &Caps)
 {
@@ -676,7 +680,7 @@ fn driver_death_phase(caps: &Caps)
     );
     let fell_through = await_teardown(authority, &seen, first_kill);
     assert_decoy_unreachable("once vfsd tore the mount down");
-    super::sessiond::assert_owners_absent(caps, "vfsd_driver_death");
+    super::sessiond::assert_recovery_console(caps, "vfsd_driver_death");
     remount_data_after_teardown(caps);
     super::sessiond::assert_owners_returned(caps, "vfsd_driver_death");
     let mut bytes = [0u8; 8];

@@ -111,7 +111,8 @@ const SHARDS: &[(&str, usize)] = &[
 /// whose time has moved from its weight, or that has reached the threshold
 /// with no entry ([`weight_flags`]). A host test fails on an entry that names
 /// no harness of the tree. The times of every split crate are those of
-/// `build-test` run 49823436782.
+/// `build-test` run 49823436782, but for sessiond-config's two `policy`
+/// harnesses, whose times are those of run 49828448140.
 const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "app-manifest",
@@ -615,8 +616,13 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     ),
     (
         "sessiond-config",
+        "policy::proofs::policy_line_holds_on_every_key_form",
+        65,
+    ),
+    (
+        "sessiond-config",
         "policy::proofs::policy_step_holds_from_any_state",
-        137,
+        215,
     ),
     (
         "sessiond-config",

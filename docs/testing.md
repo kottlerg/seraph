@@ -1854,12 +1854,13 @@ the same report fails the command, as does every other fault.
 ### Storage roles (`storage-roles` case)
 
 vfsd gives the root and `/esp` to the boot disk alone, and a role on another disk only to the
-partition the signed storage statement names ([storage.md](storage.md) § GPT Role-GUID
-Discovery); no boot set without a second disk shows either. `cargo xtask test storage-roles
-[--arch]` (both arches) boots the default boot set five times with a second disk, each to the
-terminal's `terminal: READY for injection` line and swapd's `swap partition:` line, and reads
-vfsd's lines: the boot disk it found must be at the location of the boot controller it was told
-of, and each of the root, `/esp`, `/data/owners` and swap must be on the disk the boot says:
+partition the signed storage statement names ([storage.md](storage.md) § GPT Role-GUID Discovery);
+no boot set without a second disk shows either. `cargo xtask test storage-roles [--arch]` (both
+arches) boots the default boot set five times with a second disk, each to the terminal's
+`terminal: READY for injection` line, the start of the terminal's session and swapd's
+`swap partition:` line, and reads vfsd's lines: the boot disk it found must be at the location of
+the boot controller it was told of, and each of the root, `/esp`, `/data/owners` and swap must be on
+the disk the boot says:
 
 1. Repack the images in the split-data layout, which stages the statement naming the data and
    swap partitions on `disk-data.img` at the second slot's PCI location, and boot with that image
@@ -1868,7 +1869,9 @@ of, and each of the root, `/esp`, `/data/owners` and swap must be on the disk th
 2. Boot the same images with `disk-data.img` at another slot: the root and `/esp` are on the
    boot disk, and `/data/owners` and swap are not taken, vfsd logging that each named partition is
    not on its disk and naming the disk it saw it on, and swapd logging that it has no swap
-   partition.
+   partition. With no mount at `/data/owners`, sessiond opens the recovery console in place of
+   the terminal's console profile and logs it, and no session of the console profile starts
+   ([session-supervision.md](session-supervision.md) § Session end).
 3. Repack the single image, and boot with a foreign disk on the second slot whose ESP, root, data
    and swap partitions carry priority `0xFFFF`, above the boot disk's, under GUIDs of their own:
    every role is on the boot disk.
@@ -1878,9 +1881,10 @@ of, and each of the root, `/esp`, `/data/owners` and swap must be on the disk th
    disk is the one at the boot controller, and every role is on it.
 
 A `no boot disk:` line, a role on another disk than the boot says or taken where the boot says none
-is, or a missing line fails the case; the images are repacked in the layout they had, whatever the
-outcome. See [xtask/README.md § The `storage-roles` case](../xtask/README.md#the-storage-roles-case)
-for the command.
+is, the recovery console in a boot that took the data partition, or a missing line fails the case;
+the images are repacked in the layout they had, whatever the outcome. See
+[xtask/README.md § The `storage-roles` case](../xtask/README.md#the-storage-roles-case) for the
+command.
 
 ### Block stall (`blk-stall` case)
 
@@ -3501,13 +3505,14 @@ descriptor proof at 386 s and ipc's
 `procmgr_labels::proofs::every_open_index_request_shorter_than_one_pin_is_refused` at 346 s, leave
 it more than the runner's spread of a third between runs. Split as `SHARDS` and `WEIGHTS` give, a
 `prove` job holds at most 445 s of harnesses by the times the weights were taken from (`build-test`
-run 49823436782): app-manifest's 1441 s in four shards of 345 to 392 s, boot-firmware's 1380 s in
-four of 311 to 365 s, devmgr-firmware's 2021 s in six of 311 to 386 s, elf's 911 s in three of 281
-to 325 s, fatfs-parse's 1241 s in three of 396 to 445 s, ipc's 6266 s in seventeen of 333 to 422 s,
-objsig's 2362 s in seven of 313 to 396 s, and sessiond-config's 1781 s in five of 294 to 444 s. Each
-job adds about 1.5 minutes of setup and build. The whole set runs as 65 jobs side by side. In the
-matrix's measured run `build-test` 45811677579, its 19 jobs then took 22.5 minutes from the first
-start to the last end, as runners came free beside the rest of the run, which ended a minute later.
+run 49823436782, and run 49828448140 for sessiond-config's two `policy` harnesses): app-manifest's
+1441 s in four shards of 345 to 392 s, boot-firmware's 1380 s in four of 311 to 365 s,
+devmgr-firmware's 2021 s in six of 311 to 386 s, elf's 911 s in three of 281 to 325 s, fatfs-parse's
+1241 s in three of 396 to 445 s, ipc's 6266 s in seventeen of 333 to 422 s, objsig's 2362 s in seven
+of 313 to 396 s, and sessiond-config's 1872 s in five of 331 to 436 s. Each job adds about 1.5
+minutes of setup and build. The whole set runs as 65 jobs side by side. In the matrix's measured run
+`build-test` 45811677579, its 19 jobs then took 22.5 minutes from the first start to the last end,
+as runners came free beside the rest of the run, which ended a minute later.
 
 Kani verifies sequential code only: concurrency stays with the booted harnesses and the coverage
 tiers above. It compiles inline assembly to a failing check, so a harness fails only if it reaches

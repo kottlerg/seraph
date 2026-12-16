@@ -599,11 +599,15 @@ mount; `LABEL_VERSION_MISMATCH` and `NOT_FOUND` for a wrong version and a short 
 `caps[4]`, `BUSY` with svctest's open files counted, a forced unmount of `/data/owners`, and the
 mounts and unmounts of the data partition below; services/vfsd/docs/vfs-ipc-interface.md § Label 11
 owns the wire shape. Once the forced unmount, and the teardown after the fs-driver death phase's
-spent restart budget, have removed the mount at `/data/owners`, sessiond must refuse an
-`OPEN_SESSION` of the `operator` profile, which uses owner storage, `OWNERS_ABSENT` within 10 s; a
-session of that profile opened before the forced unmount must be hung up, its relay giving an end
-its leader's `exit` did not; and
-once the data partition is mounted there again it must open one, whose leader echoes, within 10 s
+spent restart budget, have removed the mount at `/data/owners`, sessiond must answer an
+`OPEN_SESSION` of the `operator` profile, which uses owner storage, within 10 s with a session of
+the services layer's recovery console, `scratch` (`recovery.remote`), its reply carrying
+`OPENED_RECOVERY`, whose leader echoes and writes and reads back a file of its in-memory `/files`,
+and so must a second open beside it and an open of `needs-server`, whose required server uses owner
+storage too; every other open of a named profile must reply `OPENED_ASKED`; a session of the
+operator profile opened before the forced unmount must be hung up, its relay giving an end its
+leader's `exit` did not; and once the data partition is mounted there again it must open one, whose
+leader echoes, within 10 s
 ([sessiond](../sessiond/README.md)). `caps[14]` is a SEND on the same endpoint badged
 `SWAP_AUTHORITY`; the `vfsd_swap_partition` phase, which runs after the short-path phase, requires
 `UNAUTHORIZED` to `GET_SWAP_PARTITION` on `caps[4]` and `caps[5]`, and `LABEL_VERSION_MISMATCH` on

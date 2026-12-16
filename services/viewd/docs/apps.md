@@ -128,12 +128,15 @@ from the label and the kind of cap alone, which handler serves it:
 - **Changes.** `FS_CREATE`, `FS_MKDIR`, `FS_REMOVE`, `FS_RENAME`, `FS_WRITE`, `FS_WRITE_MEMORY` and
   `FS_TRUNCATE`; `FS_MOUNT` and `FS_UNMOUNT`, since the apps endpoint is no vfsd mount; and the
   socket and FIFO operations, `FS_BIND`, `FS_CONNECT`, `FS_MKFIFO`, `FS_OPEN_FIFO_READ` and
-  `FS_OPEN_FIFO_WRITE`, which no app tree has a node for, whatever rights the cap carries. On any
-  cap, the un-badged SEND included, they are refused `PERMISSION_DENIED` and change nothing; an
+  `FS_OPEN_FIFO_WRITE`, which no app tree has a node for. None changes anything. The gate refuses,
+  `REQUEST_REFUSED`, each that a cap's kind or rights do not admit: an app cap carries neither
+  `WRITE` nor `MUTATE_DIR`, and the gate admits a mount label only on the un-badged SEND, of which
+  no copy exists. `viewd_apps::action` refuses each the gate admits, `FS_OPEN_FIFO_READ` on a cap
+  that carries `READ` among them, `PERMISSION_DENIED`, whatever rights the cap carries: an
   `FS_WRITE_MEMORY` source page goes back in the reply, every other cap the request carries is
   deleted.
-- **The un-badged SEND.** Every other request on it answers `UNKNOWN_OPCODE`: no copy of the apps
-  endpoint is un-badged.
+- **The un-badged SEND.** The gate admits only `FS_MOUNT` and `FS_UNMOUNT` on it, and refuses every
+  other request on it `REQUEST_REFUSED`.
 
 An `FS_READ_MEMORY` at or past the file's end answers with no byte and no cap. A reply that hands
 over an open, a session or a page and is not delivered is undone: the open closed, the session

@@ -273,7 +273,8 @@ pub fn configure_creator(handle: u64, endpoint: u64, rounds: u32) -> Result<(), 
     }
 }
 
-/// `CONFIGURE_NAMESPACE` with a copy of sessiond's root and no cwd, then
+/// `CONFIGURE_NAMESPACE` on the process `handle` names with a copy derived
+/// from `root`, so its revoke ends the copy, and no cwd, then
 /// `START_PROCESS`; the code `CREATE_FAILED` carries on a failure.
 #[inline(never)]
 #[expect(
@@ -281,15 +282,9 @@ pub fn configure_creator(handle: u64, endpoint: u64, rounds: u32) -> Result<(), 
     reason = "clippy adds up each 576-byte message of the builder chains and calls without \
               overlap; this is the open path, on a service thread"
 )]
-pub fn configure_and_start(handle: u64) -> Result<(), u64>
+pub fn configure_and_start(handle: u64, root: u64) -> Result<(), u64>
 {
-    let info = std::os::seraph::startup_info();
-    let root = syscall::cap_copy(
-        std::os::seraph::root_dir_cap(),
-        info.self_cspace,
-        syscall::RIGHTS_EP_SEND,
-    )
-    .map_err(|_| 0u64)?;
+    let root = syscall::cap_derive(root, syscall::RIGHTS_EP_SEND).map_err(|_| 0u64)?;
     let configure = IpcMessage::builder(procmgr_labels::CONFIGURE_NAMESPACE)
         .cap(root)
         .build();
@@ -407,7 +402,6 @@ pub enum OptOut
     /// They may not: the leader's tree carries the no-opt-out attribute.
     Denied,
 }
-
 /// One `LIST_JOBS` page of the job root `root`: the listing's first, which
 /// draws every job's key afresh, for `after` `None`, else the page after
 /// the key `after`; an empty page for a root procmgr no longer knows, whose

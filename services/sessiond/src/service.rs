@@ -27,7 +27,7 @@ use sessiond_table::{Interface, OwnerStorage, Refused, Session, Storage, Tables}
 use syscall::DeathEvent;
 use syscall_abi::SyscallError;
 
-use crate::calls::{self, OptOut, cap_is};
+use crate::calls::{self, cap_is};
 use crate::{GROW_TRIES, Sessiond, WAKE_INTERFACE};
 
 /// The longest the restart of a session waits for the pressure level to
@@ -643,7 +643,8 @@ impl Sessiond
     /// with the death relay `relay` (0 for none), the session's vfsd
     /// endpoint and root, its record charged to the services node
     /// (`vfsd::Vfsd::open`), and the session's SEND on the bootstrap
-    /// endpoint; configure the leader's tree (a job root, and
+    /// endpoint, and its view service started and its view composed
+    /// (`Sessiond::start_view`); configure the leader's tree (a job root, and
     /// the no-opt-out mark when the profile denies the opt-out), fill its
     /// entry with what was made and the job-root capability, install a copy
     /// of the SEND as the leader's creator endpoint serving `rounds`, and
@@ -691,6 +692,20 @@ impl Sessiond
         let losses = self.tables().owners_losses();
         let (vfsd, owner_root) =
             self.open_vfsd(key, slot, record, &nodes, (handle, thread), losses)?;
+        let opened = Session {
+            node: nodes.session,
+            services_node: nodes.services,
+            jobs_node: nodes.jobs,
+            handle,
+            thread,
+            vfsd_endpoint: vfsd.endpoint,
+            vfsd_parent: vfsd.parent,
+            vfsd_session: vfsd.session,
+            vfsd_root: vfsd.root,
+            owner_root,
+            ..Session::default()
+        };
+        let view = self.open_view(key, slot, record, &opened)?;
         // Its badge names the session; 0 when it cannot be made, which
         // fails the install below.
         let bootstrap = crate::rounds::leader_badge(key)
@@ -700,30 +715,13 @@ impl Sessiond
             .unwrap_or(0);
         // Each create of the leader starts a job of its own, which the
         // job-root capability lists and destroys (§ Stop Sources).
-        let opt_out = if record.debug_opt_out
-        {
-            OptOut::Allowed
-        }
-        else
-        {
-            OptOut::Denied
-        };
-        let marked = calls::mark_job_root(self.session_creator, handle, opt_out);
+        let marked = calls::mark_job_root(self.session_creator, handle, record.opt_out());
         let jobs = *marked.as_ref().unwrap_or(&0);
         let made = Session {
-            node: nodes.session,
-            services_node: nodes.services,
-            jobs_node: nodes.jobs,
-            handle,
-            thread,
             bootstrap,
             jobs,
-            vfsd_endpoint: vfsd.endpoint,
-            vfsd_parent: vfsd.parent,
-            vfsd_session: vfsd.session,
-            vfsd_root: vfsd.root,
-            owner_root,
-            ..Session::default()
+            view,
+            ..opened
         };
         match self.fill(key, &made, losses)
         {
@@ -855,6 +853,31 @@ impl Sessiond
         }
     }
 
+    /// Start the view service of the session `key` names, in `slot`, of the
+    /// profile `record` (`Sessiond::start_view`), in the services node of
+    /// `made`, what was made for the session so far, over its vfsd root and
+    /// owner root. When it fails, the leader `made` holds is destroyed, what
+    /// it holds deleted, the session ended and its slot released, and the
+    /// code `CREATE_FAILED` carries returned.
+    fn open_view(
+        &self,
+        key: u64,
+        slot: usize,
+        record: &crate::profiles::Record,
+        made: &Session,
+    ) -> Result<sessiond_table::ViewCaps, Unmade>
+    {
+        let roots = (made.vfsd_root, made.owner_root);
+        self.start_view(key, record, made.services_node, roots)
+            .map_err(|code| {
+                calls::destroy_process(made.handle);
+                self.finish(made);
+                self.end_session(key, "its view service was not started");
+                self.release_session(slot);
+                Unmade::Failed(code)
+            })
+    }
+
     /// Make the budget nodes `record` asks and the leader, charged to the
     /// jobs node, with the options `options` and the relay `relay` (0 for
     /// none): the nodes, the leader's handle and its main-thread cap, or the
@@ -910,6 +933,7 @@ impl Sessiond
                 session.vfsd_session = made.vfsd_session;
                 session.vfsd_root = made.vfsd_root;
                 session.owner_root = made.owner_root;
+                session.view = made.view;
             })
             .is_some();
         drop(tables);
@@ -1053,8 +1077,8 @@ impl Sessiond
         reply
     }
 
-    /// `START_SESSION`: hand the leader sessiond's namespace root and start
-    /// it; a session whose start fails is ended.
+    /// `START_SESSION`: install the root the session's view service composed
+    /// as the leader's and start it; a session whose start fails is ended.
     #[inline(never)]
     pub(crate) fn start_session(&self, nonce: u64, key: u64) -> IpcMessage
     {
@@ -1074,13 +1098,15 @@ impl Sessiond
         }
     }
 
-    /// Hand the leader `handle` names, of the session `key` names, claimed
-    /// in `slot`, sessiond's namespace root and start it, giving up the
-    /// claim; a session whose start fails is ended, and the code
+    /// Install the root the view service of the session `key` names
+    /// composed as the root of its leader `handle` names, claimed in
+    /// `slot`, and start it, giving up the claim; a session whose start fails is ended, and the code
     /// `CREATE_FAILED` carries returned.
     fn start_claimed(&self, key: u64, handle: u64, slot: usize) -> Result<(), u64>
     {
-        match calls::configure_and_start(handle)
+        // The claim's pin keeps the entry, and its root, alive.
+        let root = self.tables().sessions.at(slot).map_or(0, |s| s.view.root);
+        match calls::configure_and_start(handle, root)
         {
             Ok(()) =>
             {
@@ -1284,21 +1310,7 @@ impl Sessiond
             {
                 break;
             };
-            let session = self.tables().sessions.at(slot).copied().unwrap_or_default();
-            if session.started && session.handle != 0
-            {
-                let _ = calls::interrupt(session.handle, sl::HANGUP_CODE);
-            }
-            let grace = self
-                .loaded
-                .records
-                .get(session.profile)
-                .map_or(0, |r| r.hangup_ms);
-            // A deadline of 0 reads as no hangup, so the earliest is 1.
-            let deadline = crate::rounds::now_ms(self.epoch)
-                .saturating_add(grace)
-                .max(1);
-            if self.tables().hang_up(key, deadline)
+            if self.hang_up(key, slot)
             {
                 hung = hung.saturating_add(1);
             }
@@ -1308,9 +1320,62 @@ impl Sessiond
         hung
     }
 
-    /// `HOLD_ROOTS`: copies of the vfsd roots of the session `key` names,
-    /// of the interface registered under `nonce`, derived from sessiond's
-    /// under a pin on its slot; refused `INVALID_ARGUMENT` without the
+    /// Hang up the session `key` names, pinned in `slot` for the caller,
+    /// when it is not hung up already: post `HANGUP_CODE` to its leader
+    /// through `INTERRUPT` when it has started, which destroys a leader that
+    /// takes no upcall, and arm its end at its profile's `hangup_grace` from
+    /// now; whether it was hung up.
+    fn hang_up(&self, key: u64, slot: usize) -> bool
+    {
+        let session = self.tables().sessions.at(slot).copied().unwrap_or_default();
+        if session.hangup_ms != 0
+        {
+            return false;
+        }
+        if session.started && session.handle != 0
+        {
+            let _ = calls::interrupt(session.handle, sl::HANGUP_CODE);
+        }
+        let grace = self
+            .loaded
+            .records
+            .get(session.profile)
+            .map_or(0, |r| r.hangup_ms);
+        // A deadline of 0 reads as no hangup, so the earliest is 1.
+        let deadline = crate::rounds::now_ms(self.epoch)
+            .saturating_add(grace)
+            .max(1);
+        self.tables().hang_up(key, deadline)
+    }
+
+    /// The view service of the session whose bootstrap identity is
+    /// `identity` ended: hang the session up, so it ends after its profile's
+    /// `hangup_grace` (docs/session-supervision.md § Session end). A view
+    /// service is never restarted alone.
+    fn view_ended(&self, identity: u64)
+    {
+        let pinned = {
+            let mut tables = self.tables();
+            tables
+                .session_of_identity(identity)
+                .and_then(|key| tables.sessions.pin(key).map(|slot| (key, slot)))
+        };
+        let Some((key, slot)) = pinned
+        else
+        {
+            return;
+        };
+        if self.hang_up(key, slot)
+        {
+            std::os::seraph::log!(warn: "session {slot} hung up: its view service ended");
+        }
+        self.release_session(slot);
+    }
+
+    /// `HOLD_ROOTS`: copies of the vfsd roots, the leader's root and the
+    /// launcher's SEND of the session `key` names, of the interface
+    /// registered under `nonce`, derived from sessiond's under a pin on its
+    /// slot; refused `INVALID_ARGUMENT` without the
     /// services layer's test hooks.
     #[inline(never)]
     pub(crate) fn hold_roots(&self, nonce: u64, key: u64) -> IpcMessage
@@ -1340,7 +1405,12 @@ impl Sessiond
             return IpcMessage::new(sl::NO_SESSION);
         };
         let mut builder = IpcMessage::builder(sl::SUCCESS);
-        for root in [session.vfsd_root, session.owner_root]
+        for root in [
+            session.vfsd_root,
+            session.owner_root,
+            session.view.root,
+            session.view.resolver,
+        ]
         {
             if let Some(copy) = (root != 0)
                 .then(|| syscall::cap_derive(root, syscall::RIGHTS_ALL).ok())
@@ -1383,6 +1453,13 @@ impl Sessiond
             {
                 continue;
             };
+            // A view service's end is posted under its session's bootstrap
+            // identity, which never carries the session-key bit.
+            if death.correlator & sessiond_table::SESSION_KEY_BIT == 0
+            {
+                self.view_ended(death.correlator);
+                continue;
+            }
             let retired = self.tables().retire_session(death.correlator);
             let Some(slot) = retired
             else
@@ -1405,8 +1482,9 @@ impl Sessiond
         }
     }
 
-    /// End every session whose leader procmgr reports exited: the deaths a
-    /// full queue dropped.
+    /// End every session whose leader procmgr reports exited, and hang up
+    /// every session whose view service it does: the deaths a full queue
+    /// dropped.
     fn resync(&self)
     {
         let mut from = 0;
@@ -1418,11 +1496,22 @@ impl Sessiond
             {
                 break;
             };
-            let handle = self.tables().sessions.at(slot).map_or(0, |s| s.handle);
-            let exited = calls::query_process(handle).is_some_and(|(state, _)| state == EXITED);
-            if exited
+            let (handle, view) = self
+                .tables()
+                .sessions
+                .at(slot)
+                .map_or((0, 0), |s| (s.handle, s.view.handle));
+            let exited = |handle: u64| {
+                handle != 0
+                    && calls::query_process(handle).is_some_and(|(state, _)| state == EXITED)
+            };
+            if exited(handle)
             {
                 self.end_session(key, "its leader ended");
+            }
+            else if exited(view)
+            {
+                self.view_ended(sessiond_table::bootstrap_identity(key));
             }
             self.release_session(slot);
             from = slot.saturating_add(1);

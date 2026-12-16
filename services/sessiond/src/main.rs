@@ -97,6 +97,7 @@ mod rounds;
 mod service;
 mod stop;
 mod vfsd;
+mod view;
 
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -605,8 +606,9 @@ impl Sessiond
         }
     }
 
-    /// Delete what an ended session's entry holds: its vfsd endpoint closed
-    /// first, the parent revoked so every capability vfsd minted for the
+    /// Delete what an ended session's entry holds: its view service
+    /// destroyed and its endpoints revoked first (`view::end`), then
+    /// its vfsd endpoint closed, the parent revoked so every capability vfsd minted for the
     /// session dies, and the endpoint's original queued for the end thread's
     /// `END_SESSION` (`vfsd::Vfsd::close`); the per-session SEND on the
     /// bootstrap endpoint, revoked first so the leader's copy goes with it,
@@ -616,6 +618,7 @@ impl Sessiond
     /// node outlives its handle while a charge refers to it.
     fn finish(&self, session: &Session)
     {
+        view::end(&session.view);
         self.vfsd.close(
             &vfsd::Opened {
                 endpoint: session.vfsd_endpoint,

@@ -38,18 +38,11 @@ mod walk;
 
 use ipc::gate::{Admitted, REQUEST_REFUSED, Refusal, gate};
 use ipc::serve::{Reply, next_request};
-use ipc::viewd_labels::{self as vl, Endpoint, ViewOp};
+use ipc::viewd_labels::{self as vl, Endpoint, NAMESPACE_NAME, REQUEST_NAME, ViewOp};
 use ipc::{IpcMessage, viewd_errors};
 use namespace_protocol::{NamespaceRights, NodeId};
 
 use crate::tree::Viewd;
-
-/// The bootstrap name of the request endpoint's RECV.
-const REQUEST_NAME: &str = "viewd.request";
-
-/// The bootstrap name of the namespace endpoint, which viewd receives on and
-/// mints its node caps from.
-const NAMESPACE_NAME: &str = "viewd.namespace";
 
 /// The threads that receive on the namespace endpoint: one walk may wait on
 /// a forward for up to [`tree::FORWARD_TIMEOUT_MS`] while the other serves.

@@ -68,12 +68,32 @@ pub struct Record
     pub debug_opt_out: bool,
     /// Its rank `r` in image policy.
     pub rank: u32,
+    /// The install paths of its sessions' sets, in the profile's order,
+    /// which the view service's `INIT` names.
+    pub sets: Vec<String>,
+    /// The view flags its sessions' `INIT` carries
+    /// (`viewd_labels::VIEW_SYSTEM`, `VIEW_PROGRAMS`).
+    pub view_flags: u64,
     /// The ids of the interfaces image policy binds it to.
     pub interfaces: Vec<String>,
 }
 
 impl Record
 {
+    /// Whether its sessions' processes may opt out of debug and core: its
+    /// `debug_opt_out`.
+    pub const fn opt_out(&self) -> crate::calls::OptOut
+    {
+        if self.debug_opt_out
+        {
+            crate::calls::OptOut::Allowed
+        }
+        else
+        {
+            crate::calls::OptOut::Denied
+        }
+    }
+
     /// Whether image policy binds the profile to the interface `id`.
     pub fn binds(&self, id: &str) -> bool
     {
@@ -201,6 +221,14 @@ fn judge<'a>(
         );
         return None;
     }
+    if !launch::bounds_view(profile.memory_max, profile.services_share)
+    {
+        // Every session runs a view service in its services node.
+        std::os::seraph::log!(
+            warn: "{PROFILES_DIR}/{name}{PROFILE_SUFFIX} refused: its view service needs a finite memory_max with services_share below it"
+        );
+        return None;
+    }
     Some(profile)
 }
 
@@ -306,6 +334,16 @@ fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>) ->
         private_image: profile.private_image,
         debug_opt_out: profile.debug_opt_out,
         rank: policy.rank(profile.name),
+        sets: profile.sets().map(String::from).collect(),
+        // A program leader runs programs by path until they are apps (#2151).
+        view_flags: if profile.view_system
+        {
+            ipc::viewd_labels::VIEW_SYSTEM | ipc::viewd_labels::VIEW_PROGRAMS
+        }
+        else
+        {
+            ipc::viewd_labels::VIEW_PROGRAMS
+        },
         interfaces: policy
             .interfaces()
             .filter_map(|(id, mut profiles)| {

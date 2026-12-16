@@ -50,6 +50,17 @@ pub const SESSIOND_BADGE: u64 = Badge::with_identity_bits(SESSIOND, Rights::NONE
 /// endpoint with: [`RESOLVER`], no rights, identity 0.
 pub const RESOLVER_BADGE: u64 = Badge::with_identity_bits(RESOLVER, Rights::NONE, 0).raw();
 
+/// The name under which the view service's creator, sessiond, gives it the
+/// RECV of its request endpoint in its named bootstrap round.
+pub const REQUEST_NAME: &str = "viewd.request";
+/// The name under which sessiond gives the view service its namespace
+/// endpoint, on which it receives and from which it mints every node cap.
+pub const NAMESPACE_NAME: &str = "viewd.namespace";
+/// The name under which a session's leader finds, in its named bootstrap
+/// rounds, a SEND of the [`RESOLVER`] kind on its view service's request
+/// endpoint.
+pub const RESOLVER_NAME: &str = "viewd.resolver";
+
 /// Initialise the view, once, from sessiond's SEND ([`SESSIOND`]).
 ///
 /// Request: `data[0]` the view's flags ([`VIEW_SYSTEM`], [`VIEW_PROGRAMS`]);

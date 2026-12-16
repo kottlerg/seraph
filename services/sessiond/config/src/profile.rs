@@ -32,8 +32,12 @@ pub const RESTART_LIMIT_MAX: u32 = 100;
 /// § Profiles, Owners).
 pub const OWNER_KEY: &str = "owner";
 
+/// The image set, the set of a session whose profile names no `sets`
+/// (docs/application-model.md § Discovery).
+pub const IMAGE_SET: &str = "/system/config/apps.set";
+
 /// The profile's keys, in the order of [`Fields::lines`].
-pub const KEYS: [&str; 11] = [
+pub const KEYS: [&str; 13] = [
     "leader",
     "preset",
     "start",
@@ -45,6 +49,8 @@ pub const KEYS: [&str; 11] = [
     "hangup_grace",
     "private_image",
     "debug_opt_out",
+    "sets",
+    "view_system",
 ];
 
 /// The index of each key in [`KEYS`].
@@ -61,6 +67,8 @@ mod key
     pub const HANGUP_GRACE: usize = 8;
     pub const PRIVATE_IMAGE: usize = 9;
     pub const DEBUG_OPT_OUT: usize = 10;
+    pub const SETS: usize = 11;
+    pub const VIEW_SYSTEM: usize = 12;
 }
 
 /// What a session of the profile runs as its leader.
@@ -148,10 +156,34 @@ pub struct Profile<'a>
     /// `debug_opt_out`, default yes: whether the session's processes may
     /// declare themselves undebuggable or core-less.
     pub debug_opt_out: bool,
+    /// `sets`, the validated list of the install paths of the session's
+    /// sets, in the profile's order; empty when the key is absent, for the
+    /// image set alone ([`Profile::sets`]).
+    pub(crate) sets: &'a str,
+    /// `view_system`, default no: the session view holds a read-only
+    /// `/system` (the operator option, docs/filesystem-layout.md § Session
+    /// view).
+    pub view_system: bool,
 }
 
 impl<'a> Profile<'a>
 {
+    /// The install paths of the session's sets, in the profile's order:
+    /// those `sets` names, or [`IMAGE_SET`] alone when the key is absent.
+    pub fn sets(&self) -> impl Iterator<Item = &'a str>
+    {
+        tokens(
+            if self.sets.is_empty()
+            {
+                IMAGE_SET
+            }
+            else
+            {
+                self.sets
+            },
+        )
+    }
+
     /// The profiles `requires` names, ascending; none when the key is
     /// absent.
     pub fn requires(&self) -> impl Iterator<Item = &'a str>
@@ -188,6 +220,10 @@ pub struct Fields<'a>
     pub private_image: bool,
     /// `debug_opt_out`; `None` while no line has set it.
     pub debug_opt_out: Option<bool>,
+    /// `sets`, the validated list, or empty.
+    pub sets: &'a str,
+    /// `view_system`.
+    pub view_system: bool,
 }
 
 /// Decode the profile `name` (its file's stem) from its file's `bytes`.
@@ -353,9 +389,41 @@ fn take<'a>(
         key::HANGUP_GRACE => fields.hangup_grace_ms = value::time_ms(bytes).ok_or(bad)?,
         key::PRIVATE_IMAGE => fields.private_image = value::yes_no(bytes).ok_or(bad)?,
         key::DEBUG_OPT_OUT => fields.debug_opt_out = Some(value::yes_no(bytes).ok_or(bad)?),
+        key::SETS => fields.sets = sets(value).ok_or(bad)?,
+        key::VIEW_SYSTEM => fields.view_system = value::yes_no(bytes).ok_or(bad)?,
         _ => return Err(ErrorKind::UnknownKey),
     }
     Ok(())
+}
+
+/// Whether `path` is the install path of a set the view service reads: an
+/// absolute install path (`objsig::name_is_install_path`) ending `.set`, of
+/// at most `viewd_labels::SET_PATH_MAX` bytes.
+#[must_use]
+pub fn is_set_path(path: &str) -> bool
+{
+    path.len() <= ipc::viewd_labels::SET_PATH_MAX
+        && path.as_bytes().ends_with(b".set")
+        && objsig::name_is_install_path(path.as_bytes())
+}
+
+/// `value` when it is a `sets` list: 1 to `viewd_labels::SETS_MAX` set
+/// paths ([`is_set_path`]), none named twice; `None` otherwise.
+fn sets(value: &str) -> Option<&str>
+{
+    let mut count = 0usize;
+    for path in tokens(value)
+    {
+        let repeated = tokens(value).take(count).any(|earlier| earlier == path);
+        if repeated || !is_set_path(path)
+        {
+            return None;
+        }
+        count = count.saturating_add(1);
+    }
+    (1..=ipc::viewd_labels::SETS_MAX)
+        .contains(&count)
+        .then_some(value)
 }
 
 /// A memory value: `none` (`None`) or a size in bytes; `bad` for any other.
@@ -415,6 +483,8 @@ pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Err
         hangup_grace_ms: fields.hangup_grace_ms,
         private_image: fields.private_image,
         debug_opt_out: fields.debug_opt_out.unwrap_or(true),
+        sets: fields.sets,
+        view_system: fields.view_system,
     })
 }
 
@@ -474,9 +544,43 @@ mod tests
                 hangup_grace_ms: 0,
                 private_image: false,
                 debug_opt_out: true,
+                sets: "",
+                view_system: false,
             }
         );
         assert_eq!(profile.requires().count(), 0);
+        assert_eq!(profile.sets().collect::<Vec<_>>(), [IMAGE_SET]);
+    }
+
+    // Defect caught: a set list the view service's INIT cannot carry taken
+    // at load, so every session of the profile fails at its open: a relative
+    // path, one not ending `.set`, one past SET_PATH_MAX, a set named twice,
+    // or more than SETS_MAX sets.
+    #[test]
+    fn a_sets_list_holds_what_init_carries()
+    {
+        let long = format!(
+            "/system/{}.set",
+            "a".repeat(ipc::viewd_labels::SET_PATH_MAX)
+        );
+        let five = "/a.set /b.set /c.set /d.set /e.set";
+        for value in [
+            "system/a.set",
+            "/system/a.sets",
+            "/system/a.set /system/a.set",
+            long.as_str(),
+            five,
+        ]
+        {
+            let text = format!("leader = program /a\nsets = {value}\n");
+            assert_eq!(refusal(&text), (2, ErrorKind::Value("sets")), "{value:?}");
+        }
+        let four = decode_str(
+            "p",
+            "leader = program /a\nsets = /a.set /b.set /c.set /d.set\n",
+        )
+        .unwrap();
+        assert_eq!(four.sets().count(), ipc::viewd_labels::SETS_MAX);
     }
 
     // Defect caught: a field read from another key's line, a unit or a list
@@ -494,9 +598,16 @@ mod tests
                     restart_backoff = 500ms\n\
                     hangup_grace = 2s\n\
                     private_image = yes\n\
-                    debug_opt_out = no\n";
+                    debug_opt_out = no\n\
+                    sets = /system/tests/b.set /system/config/apps.set\n\
+                    view_system = yes\n";
         let profile = decode_str("server", text).unwrap();
         assert!(!profile.debug_opt_out);
+        assert!(profile.view_system);
+        assert_eq!(
+            profile.sets().collect::<Vec<_>>(),
+            ["/system/tests/b.set", IMAGE_SET]
+        );
         assert_eq!(
             profile.leader,
             Leader::App {
@@ -618,6 +729,10 @@ mod tests
         {
             assert_eq!(refusal(text), (line, kind), "{text:?}");
         }
+        assert_eq!(
+            refusal("leader = program /a\nview_system = on\n"),
+            (2, ErrorKind::Value("view_system"))
+        );
         assert_eq!(
             Error {
                 line: 2,
@@ -1011,6 +1126,8 @@ mod proofs
             hangup_grace_ms: kani::any(),
             private_image: kani::any(),
             debug_opt_out: kani::any(),
+            sets: "",
+            view_system: kani::any(),
         };
         property::profile_finish_holds("p", &fields);
     }

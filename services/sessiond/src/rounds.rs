@@ -19,15 +19,16 @@
 //! by `sessiond_labels::LEADER_ROUND_DEADLINE_MS` is ended with its session.
 //!
 //! The rounds carry sessiond's named entries, then the session's own: its
-//! vfsd root, as `sessiond_labels::VFSD_ROOT_NAME`, a copy of the root the
-//! session's entry holds, derived under a pin on the session's slot so no
-//! session's end deletes it meanwhile.
+//! vfsd root, as `sessiond_labels::VFSD_ROOT_NAME`, and a launcher's SEND on
+//! its view service's request endpoint, as `viewd_labels::RESOLVER_NAME`,
+//! each a copy of what the session's entry holds, derived under a pin on the
+//! session's slot so no session's end deletes it meanwhile.
 
 use std::time::Instant;
 
 use ipc::badge::{Badge, Kind, Rights};
 use ipc::gate::gate;
-use ipc::{IpcMessage, bootstrap, bootstrap_errors, sessiond_labels as sl};
+use ipc::{IpcMessage, bootstrap, bootstrap_errors, sessiond_labels as sl, viewd_labels};
 use syscall_abi::MSG_CAP_SLOTS_MAX;
 
 use sessiond_table::{Expired, Round};
@@ -83,20 +84,26 @@ impl Named
     }
 
     /// The named entries every leader's rounds carry: sessiond's, and the
-    /// session's vfsd root after them.
+    /// session's two after them.
     pub fn len(&self) -> usize
     {
-        self.entries.len().saturating_add(1)
+        self.entries.len().saturating_add(2)
     }
 
     /// The named entry at `index`, its name and the original its copy is
-    /// derived from, `root` the session's vfsd root.
-    fn entry(&self, index: usize, root: u64) -> Option<(&'static str, u64)>
+    /// derived from, `root` the session's vfsd root and `resolver` its
+    /// launcher's SEND on its view service's request endpoint.
+    fn entry(&self, index: usize, (root, resolver): (u64, u64)) -> Option<(&'static str, u64)>
     {
-        match self.entries.get(index)
+        match (
+            self.entries.get(index),
+            index.checked_sub(self.entries.len()),
+        )
         {
-            Some(&entry) => Some(entry),
-            None => (index == self.entries.len()).then_some((sl::VFSD_ROOT_NAME, root)),
+            (Some(&entry), _) => Some(entry),
+            (None, Some(0)) => Some((sl::VFSD_ROOT_NAME, root)),
+            (None, Some(1)) => Some((viewd_labels::RESOLVER_NAME, resolver)),
+            (None, _) => None,
         }
     }
 }
@@ -141,20 +148,20 @@ impl Sessiond
             .take_round(request.identity(), self.named.len(), MSG_CAP_SLOTS_MAX)
             .map(|round| {
                 let slot = tables.sessions.pin(round.key);
-                let root = slot
+                let own = slot
                     .and_then(|slot| tables.sessions.at(slot))
-                    .map_or(0, |s| s.vfsd_root);
-                (round, slot, root)
+                    .map_or((0, 0), |s| (s.vfsd_root, s.view.resolver));
+                (round, slot, own)
             });
         drop(tables);
-        let Some((round, slot, root)) = taken
+        let Some((round, slot, own)) = taken
         else
         {
             return IpcMessage::new(bootstrap_errors::NO_CHILD);
         };
         let reply = if slot.is_some()
         {
-            self.named_round(&round, root)
+            self.named_round(&round, own)
         }
         else
         {
@@ -177,13 +184,13 @@ impl Sessiond
     }
 
     /// The reply carrying `round`'s window of the named entries, each cap a
-    /// copy derived from sessiond's original or the session's vfsd root
-    /// `root`; `INVALID` when a copy or the packing fails, every copy made
-    /// deleted.
-    fn named_round(&self, round: &Round, root: u64) -> IpcMessage
+    /// copy derived from sessiond's original or the session's own `own`
+    /// (its vfsd root and its launcher's SEND); `INVALID` when a copy or the
+    /// packing fails, every copy made deleted.
+    fn named_round(&self, round: &Round, own: (u64, u64)) -> IpcMessage
     {
         let window = (round.from..round.from.saturating_add(round.count))
-            .map_while(|index| self.named.entry(index, root));
+            .map_while(|index| self.named.entry(index, own));
         let mut names: [&[u8]; MSG_CAP_SLOTS_MAX] = [&[]; MSG_CAP_SLOTS_MAX];
         let mut caps = [0u64; MSG_CAP_SLOTS_MAX];
         let mut made = 0usize;

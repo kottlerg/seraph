@@ -113,6 +113,31 @@ pub struct Session
     /// When a session hung up by the loss of owner storage is ended, in
     /// milliseconds of sessiond's monotonic clock; 0 while it is not hung up.
     pub hangup_ms: u64,
+    /// What sessiond holds of the session's view service.
+    pub view: ViewCaps,
+}
+
+/// What sessiond holds of a session's view service
+/// (services/sessiond/src/view.rs); each 0 until the open has made it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViewCaps
+{
+    /// The view service's process handle.
+    pub handle: u64,
+    /// The original of its request endpoint, which sessiond made: its revoke
+    /// ends sessiond's SEND on it and every launcher's.
+    pub request: u64,
+    /// The original of its namespace endpoint, which sessiond made: its
+    /// revoke ends every node capability the view service minted for the
+    /// session.
+    pub namespace: u64,
+    /// The leader's root, the view's root node `INIT` replied, installed as
+    /// the leader's root at its start.
+    pub root: u64,
+    /// A launcher's SEND on the request endpoint
+    /// (`viewd_labels::RESOLVER`), a copy of which the leader's named rounds
+    /// give it.
+    pub resolver: u64,
 }
 
 /// A registered interface.

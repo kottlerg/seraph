@@ -984,7 +984,9 @@ mod tests
     // sessiond refuses at its start (a byte outside the alphabet in a comment,
     // a key it does not know), so a boot runs without the sessions the file was
     // written for; or one of the services layer's profiles that svctest's
-    // sessiond_profiles phase reads sessiond refusing, read otherwise.
+    // sessiond_profiles phase reads sessiond refusing, read otherwise; or a
+    // profile whose view service no finite memory_max bounds taken, or
+    // memory-unbounded, which the phase reads refused, taken.
     #[test]
     fn the_repository_s_profiles_and_policies_decode_as_sessiond_reads_them()
     {
@@ -1021,6 +1023,12 @@ mod tests
                     continue;
                 }
                 let profile = decoded.unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
+                assert_eq!(
+                    sessiond_config::launch::bounds_view(profile.memory_max, profile.services_share),
+                    name != "memory-unbounded",
+                    "{}: its view service's bound",
+                    path.display()
+                );
                 let checked = sessiond_config::policy::check_profile(&profile, &policy);
                 assert_eq!(
                     checked.is_err(),

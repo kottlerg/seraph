@@ -99,6 +99,7 @@ const SHARDS: &[(&str, usize)] = &[
     ("fatfs-parse", 3),
     ("ipc", 12),
     ("objsig", 5),
+    ("sessiond-config", 4),
 ];
 
 /// The verification time, in whole seconds on CI's runner, of each harness
@@ -111,7 +112,8 @@ const SHARDS: &[(&str, usize)] = &[
 /// with no entry ([`weight_flags`]). A host test fails on an entry that names
 /// no harness of the tree. The times of app-manifest, devmgr-firmware,
 /// fatfs-parse and ipc are those of `build-test` run 49513072415, of objsig
-/// run 49272043072, and of boot-firmware and elf run 49258337369.
+/// run 49272043072, of boot-firmware and elf run 49258337369, and of
+/// sessiond-config run 49716123804.
 const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "app-manifest",
@@ -502,6 +504,41 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         "objsig",
         "trailer::proofs::every_block_cuts_into_its_record_fields",
         139,
+    ),
+    (
+        "sessiond-config",
+        "endpoints::proofs::endpoint_step_holds_from_any_state",
+        118,
+    ),
+    (
+        "sessiond-config",
+        "endpoints::proofs::use_step_holds_from_any_state",
+        127,
+    ),
+    (
+        "sessiond-config",
+        "endpoints::proofs::used_holds_on_every_word_of_up_to_4_bytes",
+        124,
+    ),
+    (
+        "sessiond-config",
+        "endpoints::proofs::uses_list_holds_on_every_value_of_up_to_1_byte",
+        86,
+    ),
+    (
+        "sessiond-config",
+        "grants::proofs::grant_line_holds_on_every_line_form",
+        131,
+    ),
+    (
+        "sessiond-config",
+        "grants::proofs::grants_step_holds_from_any_state",
+        63,
+    ),
+    (
+        "sessiond-config",
+        "policy::proofs::policy_step_holds_from_any_state",
+        120,
     ),
 ];
 

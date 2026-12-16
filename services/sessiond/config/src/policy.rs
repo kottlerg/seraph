@@ -4,8 +4,10 @@
 // services/sessiond/config/src/policy.rs
 
 //! The decoder of image policy, `/system/config/sessiond/policy.conf`: which
-//! profiles each interface may open, each profile's rank, and the clamp on
-//! the shutdown grace (docs/session-supervision.md § Profiles).
+//! profiles each interface may open, each profile's rank, the clamp on the
+//! shutdown grace (docs/session-supervision.md § Profiles), and the roots
+//! whose provisioning statements the machine accepts, with the counts of
+//! roots their trust directories may give (docs/signing.md § Scopes).
 //!
 //! [`decode`] walks the file's lines with [`step`] over a [`Seen`]
 //! record. The lines of one prefix (`interface.<id>`, `rank.<profile>`,
@@ -21,6 +23,7 @@
 //! for. The keys, their values and defaults, and the refusals, are the
 //! formats document's § Image policy (services/sessiond/docs/configuration.md).
 
+use ipc::procmgr_labels::{INDEX_ADMIT_MAX, TRUST_COUNT_MAX};
 use svc_grammar::{Entry, MissingEquals};
 
 use crate::profile::{Persist, Profile, Start};
@@ -44,6 +47,21 @@ pub const RECOVERY_PREFIX: &str = "recovery.";
 
 /// The key of the clamp on every profile's shutdown grace.
 pub const SHUTDOWN_GRACE_MAX_KEY: &str = "shutdown_grace_max";
+
+/// The key that names the roots whose provisioning statements the machine
+/// accepts: `machine-config = admit <pin> ...`.
+pub const MACHINE_CONFIG_KEY: &str = "machine-config";
+
+/// The word that opens `machine-config`'s value, before its pins.
+pub const ADMIT: &str = "admit";
+
+/// The key of the most trust files an admitted statement's `trust/`
+/// directory may hold: `machine-config.trust = <n>`.
+pub const MACHINE_TRUST_KEY: &str = "machine-config.trust";
+
+/// The key of the most trust files an owner's trust directory may hold:
+/// `owner-trust.trust = <n>`.
+pub const OWNER_TRUST_KEY: &str = "owner-trust.trust";
 
 /// One line of image policy, read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +103,13 @@ pub enum Line<'a>
         /// storage while no mount is at `/data/owners`.
         profile: &'a str,
     },
+    /// `machine-config = admit <pin> ...`: the validated value, the word
+    /// [`ADMIT`] then 1 to `procmgr_labels::INDEX_ADMIT_MAX` pins, ascending.
+    MachineConfig(&'a str),
+    /// `machine-config.trust = <n>`, at most `procmgr_labels::TRUST_COUNT_MAX`.
+    MachineTrust(u64),
+    /// `owner-trust.trust = <n>`, at most `procmgr_labels::TRUST_COUNT_MAX`.
+    OwnerTrust(u64),
 }
 
 /// Read one line of image policy.
@@ -94,7 +119,11 @@ pub enum Line<'a>
 /// for a prefix whose name is not of the name form; [`ErrorKind::Value`] for
 /// a value outside its key's form; [`ErrorKind::Order`] for a list of
 /// profiles out of order; [`ErrorKind::SelfClient`] for a `clients.<profile>`
-/// list that names `<profile>`. A `recovery.<id>` value is one name.
+/// list that names `<profile>`. A `recovery.<id>` value is one name. A
+/// `machine-config` value is [`ADMIT`] and 1 to
+/// `procmgr_labels::INDEX_ADMIT_MAX` pins (`value::pins`), refused
+/// [`ErrorKind::Order`] when they are out of order; a count is a decimal of
+/// at most `procmgr_labels::TRUST_COUNT_MAX`.
 pub fn line<'a>(key: &'a str, value: &'a str) -> Result<Line<'a>, ErrorKind>
 {
     if let Some(id) = key.strip_prefix(INTERFACE_PREFIX)
@@ -162,7 +191,47 @@ pub fn line<'a>(key: &'a str, value: &'a str) -> Result<Line<'a>, ErrorKind>
             .map(Line::ShutdownGraceMax)
             .ok_or(ErrorKind::Value(SHUTDOWN_GRACE_MAX_KEY));
     }
+    if key == MACHINE_CONFIG_KEY
+    {
+        return admit(value).map(|()| Line::MachineConfig(value));
+    }
+    if key == MACHINE_TRUST_KEY
+    {
+        return count(value)
+            .map(Line::MachineTrust)
+            .ok_or(ErrorKind::Value(MACHINE_TRUST_KEY));
+    }
+    if key == OWNER_TRUST_KEY
+    {
+        return count(value)
+            .map(Line::OwnerTrust)
+            .ok_or(ErrorKind::Value(OWNER_TRUST_KEY));
+    }
     Err(ErrorKind::UnknownKey)
+}
+
+/// Check `value` is of `machine-config`'s form: the word [`ADMIT`], then a
+/// list of pins (`value::pins`) of at most `procmgr_labels::INDEX_ADMIT_MAX`.
+fn admit(value: &str) -> Result<(), ErrorKind>
+{
+    let form = ErrorKind::Value(MACHINE_CONFIG_KEY);
+    let mut words = tokens(value);
+    if words.next() != Some(ADMIT)
+    {
+        return Err(form);
+    }
+    match value::pins(words.rest())
+    {
+        Ok(pins) if pins <= INDEX_ADMIT_MAX => Ok(()),
+        Ok(_) | Err(ListFault::Form) => Err(form),
+        Err(ListFault::Order) => Err(ErrorKind::Order),
+    }
+}
+
+/// The count `value` writes: a decimal of at most `procmgr_labels::TRUST_COUNT_MAX`.
+fn count(value: &str) -> Option<u64>
+{
+    value::decimal(value.as_bytes()).filter(|&count| count <= TRUST_COUNT_MAX)
 }
 
 /// What the lines of image policy have set so far: [`step`]'s state.
@@ -179,6 +248,12 @@ pub struct Seen<'a>
     pub recovery: Option<&'a str>,
     /// `shutdown_grace_max`, once set.
     pub shutdown_grace_max_ms: Option<u64>,
+    /// `machine-config`'s value, once set.
+    pub machine_config: Option<&'a str>,
+    /// `machine-config.trust`, once set.
+    pub machine_trust: Option<u64>,
+    /// `owner-trust.trust`, once set.
+    pub owner_trust: Option<u64>,
 }
 
 /// Take one line of image policy into `seen`.
@@ -187,8 +262,9 @@ pub struct Seen<'a>
 /// [`line`]'s refusals; [`ErrorKind::Order`] for an `interface.<id>`,
 /// `rank.<profile>`, `clients.<profile>` or `recovery.<id>` line whose
 /// name is not above the last of its prefix;
-/// [`ErrorKind::Repeated`] for a second `shutdown_grace_max`; each at the
-/// line.
+/// [`ErrorKind::Repeated`] for a second `shutdown_grace_max`,
+/// `machine-config`, `machine-config.trust` or `owner-trust.trust`; each at
+/// the line.
 pub fn step<'a>(seen: &mut Seen<'a>, entry: Entry<'a>) -> Result<(), Error>
 {
     let refuse = at(entry.line);
@@ -198,16 +274,22 @@ pub fn step<'a>(seen: &mut Seen<'a>, entry: Entry<'a>) -> Result<(), Error>
         Line::Rank { profile, .. } => ascend(&mut seen.rank, profile).map_err(refuse),
         Line::Clients { profile, .. } => ascend(&mut seen.clients, profile).map_err(refuse),
         Line::Recovery { id, .. } => ascend(&mut seen.recovery, id).map_err(refuse),
-        Line::ShutdownGraceMax(ms) =>
-        {
-            if seen.shutdown_grace_max_ms.is_some()
-            {
-                return Err(refuse(ErrorKind::Repeated));
-            }
-            seen.shutdown_grace_max_ms = Some(ms);
-            Ok(())
-        }
+        Line::ShutdownGraceMax(ms) => once(&mut seen.shutdown_grace_max_ms, ms).map_err(refuse),
+        Line::MachineConfig(admit) => once(&mut seen.machine_config, admit).map_err(refuse),
+        Line::MachineTrust(count) => once(&mut seen.machine_trust, count).map_err(refuse),
+        Line::OwnerTrust(count) => once(&mut seen.owner_trust, count).map_err(refuse),
     }
+}
+
+/// Set a key that takes one line, when no line set it before.
+fn once<T>(slot: &mut Option<T>, value: T) -> Result<(), ErrorKind>
+{
+    if slot.is_some()
+    {
+        return Err(ErrorKind::Repeated);
+    }
+    *slot = Some(value);
+    Ok(())
 }
 
 /// Make `name` the last of its prefix, when it is above the last.
@@ -231,13 +313,56 @@ pub struct Policy<'a>
     /// `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS`, which clamps the grace
     /// in any case.
     pub shutdown_grace_max_ms: u64,
+    /// The provisioning statements the machine accepts: `None` with no
+    /// `machine-config` line, when sessiond opens none.
+    pub machine: Option<MachineConfig<'a>>,
+}
+
+/// Image policy's admission of provisioning statements: the roots a
+/// statement may be signed under and the two counts, which sessiond passes
+/// procmgr in `OPEN_INDEX` (docs/signing.md § Scopes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MachineConfig<'a>
+{
+    /// `machine-config`'s validated value.
+    pub(crate) admit: &'a str,
+    /// `machine-config.trust`: the most trust files the statement's
+    /// `trust/` directory may hold; 0 with no line.
+    pub trust: u64,
+    /// `owner-trust.trust`: the most trust files an owner's trust directory
+    /// may hold; 0 with no line.
+    pub owner_trust: u64,
+}
+
+impl MachineConfig<'_>
+{
+    /// The admitted pins in an array, ascending, and how many there are: 1 to
+    /// `procmgr_labels::INDEX_ADMIT_MAX`, the form
+    /// `procmgr_labels::OpenIndexRequest::new` takes.
+    #[must_use]
+    pub fn pins(&self) -> ([[u8; 64]; INDEX_ADMIT_MAX], usize)
+    {
+        let mut pins = [[0u8; 64]; INDEX_ADMIT_MAX];
+        let mut count = 0usize;
+        let admitted = tokens(self.admit)
+            .skip(1)
+            .filter_map(|word| value::pin(word.as_bytes()));
+        for (slot, pin) in pins.iter_mut().zip(admitted)
+        {
+            *slot = pin;
+            count = count.saturating_add(1);
+        }
+        (pins, count)
+    }
 }
 
 /// Decode image policy from its file's `bytes`.
 ///
 /// # Errors
 /// The first [`Error`]: the file's alphabet and length ([`crate::text`]),
-/// then each line's in order ([`step`]).
+/// then each line's in order ([`step`]); then
+/// [`ErrorKind::CountWithoutAdmit`] at line 0 for a count with no
+/// `machine-config` line.
 pub fn decode(bytes: &[u8]) -> Result<Policy<'_>, Error>
 {
     let text = crate::text(bytes)?;
@@ -250,11 +375,28 @@ pub fn decode(bytes: &[u8]) -> Result<Policy<'_>, Error>
         })?;
         step(&mut seen, entry)?;
     }
+    let machine = match seen.machine_config
+    {
+        Some(admit) => Some(MachineConfig {
+            admit,
+            trust: seen.machine_trust.unwrap_or(0),
+            owner_trust: seen.owner_trust.unwrap_or(0),
+        }),
+        None if seen.machine_trust.is_some() || seen.owner_trust.is_some() =>
+        {
+            return Err(Error {
+                line: 0,
+                kind: ErrorKind::CountWithoutAdmit,
+            });
+        }
+        None => None,
+    };
     Ok(Policy {
         text,
         shutdown_grace_max_ms: seen
             .shutdown_grace_max_ms
             .unwrap_or(ipc::sessiond_labels::SHUTDOWN_GRACE_CEILING_MS),
+        machine,
     })
 }
 
@@ -278,7 +420,10 @@ impl<'a> Policy<'a>
             Line::Rank { .. }
             | Line::ShutdownGraceMax(_)
             | Line::Clients { .. }
-            | Line::Recovery { .. } => None,
+            | Line::Recovery { .. }
+            | Line::MachineConfig(_)
+            | Line::MachineTrust(_)
+            | Line::OwnerTrust(_) => None,
         })
     }
 
@@ -314,7 +459,10 @@ impl<'a> Policy<'a>
                 Line::Interface { .. }
                 | Line::ShutdownGraceMax(_)
                 | Line::Clients { .. }
-                | Line::Recovery { .. } => None,
+                | Line::Recovery { .. }
+                | Line::MachineConfig(_)
+                | Line::MachineTrust(_)
+                | Line::OwnerTrust(_) => None,
             })
             .unwrap_or(0)
     }
@@ -336,7 +484,10 @@ impl<'a> Policy<'a>
             Line::Interface { .. }
             | Line::Rank { .. }
             | Line::ShutdownGraceMax(_)
-            | Line::Recovery { .. } => false,
+            | Line::Recovery { .. }
+            | Line::MachineConfig(_)
+            | Line::MachineTrust(_)
+            | Line::OwnerTrust(_) => false,
         })
     }
 
@@ -355,7 +506,10 @@ impl<'a> Policy<'a>
             Line::Interface { .. }
             | Line::Rank { .. }
             | Line::ShutdownGraceMax(_)
-            | Line::Clients { .. } => None,
+            | Line::Clients { .. }
+            | Line::MachineConfig(_)
+            | Line::MachineTrust(_)
+            | Line::OwnerTrust(_) => None,
         })
     }
 
@@ -371,7 +525,10 @@ impl<'a> Policy<'a>
             Line::Interface { .. }
             | Line::Rank { .. }
             | Line::ShutdownGraceMax(_)
-            | Line::Clients { .. } => false,
+            | Line::Clients { .. }
+            | Line::MachineConfig(_)
+            | Line::MachineTrust(_)
+            | Line::OwnerTrust(_) => false,
         })
     }
 }
@@ -606,7 +763,7 @@ mod tests
     {
         let cases: [(&str, usize, ErrorKind); 12] = [
             (
-                "interface.a = x\nmachine-config = refuse\n",
+                "interface.a = x\nmachine-config.admit = x\n",
                 2,
                 ErrorKind::UnknownKey,
             ),
@@ -636,6 +793,97 @@ mod tests
         }
         // The prefixes ascend apart: an interface line between rank lines.
         decode(b"rank.b = 1\ninterface.a = x\nrank.c = 2\n").unwrap();
+    }
+
+    /// A pin of 64 bytes of `byte`, in the pin form.
+    fn pin_text(byte: u8) -> String
+    {
+        format!("{byte:02x}").repeat(64)
+    }
+
+    // Defect caught: a statement admitted under a root its line does not
+    // name, a pin read in another byte order or spelling, a count past what
+    // procmgr takes, or a count kept with no statement admitted.
+    #[test]
+    fn machine_config_admits_the_pins_and_counts_its_lines_state()
+    {
+        let (a, b) = (pin_text(0x0a), pin_text(0xb1));
+        let text = format!(
+            "machine-config = admit {a} {b}\nmachine-config.trust = 16\nowner-trust.trust = 0\n"
+        );
+        let machine = decode(text.as_bytes()).unwrap().machine.unwrap();
+        let (pins, count) = machine.pins();
+        assert_eq!(count, 2);
+        assert_eq!(pins[0], [0x0a; 64]);
+        assert_eq!(pins[1], [0xb1; 64]);
+        assert_eq!((machine.trust, machine.owner_trust), (16, 0));
+        let text = format!("machine-config = admit {a}\n");
+        let alone = decode(text.as_bytes()).unwrap();
+        let machine = alone.machine.unwrap();
+        assert_eq!(
+            (machine.pins().1, machine.trust, machine.owner_trust),
+            (1, 0, 0)
+        );
+        assert_eq!(decode(b"").unwrap().machine, None);
+        let value = ErrorKind::Value(MACHINE_CONFIG_KEY);
+        let five: Vec<String> = (1..=5).map(pin_text).collect();
+        let cases: [(String, usize, ErrorKind); 13] = [
+            (
+                format!("machine-config = admit {b} {a}\n"),
+                1,
+                ErrorKind::Order,
+            ),
+            (
+                format!("machine-config = admit {a} {a}\n"),
+                1,
+                ErrorKind::Order,
+            ),
+            (
+                format!("machine-config = admit {}\n", five.join(" ")),
+                1,
+                value,
+            ),
+            ("machine-config = admit\n".into(), 1, value),
+            ("machine-config = local\n".into(), 1, value),
+            (format!("machine-config = {a}\n"), 1, value),
+            (
+                format!("machine-config = admit {}\n", a.to_uppercase()),
+                1,
+                value,
+            ),
+            (format!("machine-config = admit {}\n", &a[1..]), 1, value),
+            (
+                format!("machine-config = admit {a}\nmachine-config = admit {b}\n"),
+                2,
+                ErrorKind::Repeated,
+            ),
+            (
+                format!("machine-config = admit {a}\nmachine-config.trust = 17\n"),
+                2,
+                ErrorKind::Value(MACHINE_TRUST_KEY),
+            ),
+            (
+                format!(
+                    "machine-config = admit {a}\nowner-trust.trust = 1\nowner-trust.trust = 1\n"
+                ),
+                3,
+                ErrorKind::Repeated,
+            ),
+            (
+                "machine-config.trust = 1\n".into(),
+                0,
+                ErrorKind::CountWithoutAdmit,
+            ),
+            (
+                "owner-trust.trust = 01\n".into(),
+                1,
+                ErrorKind::Value(OWNER_TRUST_KEY),
+            ),
+        ];
+        for (text, line, kind) in cases
+        {
+            assert_eq!(refusal(&text), (line, kind), "{text:?}");
+        }
     }
 
     // Defect caught: a boot profile an interface may also open, which would
@@ -786,6 +1034,55 @@ mod proofs
         property::policy_line_holds("shutdown_grace_maxx", "1s");
         property::policy_line_holds("interface", "a");
         property::policy_line_holds("x", "a");
+        property::policy_line_holds("machine-config", "admit");
+        property::policy_line_holds("machine-config", "admitx");
+        property::policy_line_holds("machine-config", "local");
+        property::policy_line_holds("machine-config.trust", "16");
+        property::policy_line_holds("machine-config.trust", "17");
+        property::policy_line_holds("owner-trust.trust", "0");
+        property::policy_line_holds("owner-trust.trust", "x");
+    }
+
+    /// The pin forms of a `machine-config` line, whose pins of 128 digits
+    /// the key-form harness's bound does not reach: one pin, two ascending,
+    /// two descending, two equal, a pin a digit short and one with an
+    /// uppercase digit. The pins are constant text, so the solver reads them
+    /// as constants; the bound covers the longest value, 263 bytes.
+    #[kani::proof]
+    #[kani::unwind(265)]
+    fn policy_line_holds_on_the_pin_forms()
+    {
+        macro_rules! a {
+            () => {
+                concat!(
+                    "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+                    "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
+                )
+            };
+        }
+        macro_rules! b {
+            () => {
+                concat!(
+                    "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+                    "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"
+                )
+            };
+        }
+        let line = |value: &str| property::policy_line_holds("machine-config", value);
+        line(concat!("admit ", a!()));
+        line(concat!("admit ", a!(), " ", b!()));
+        line(concat!("admit ", b!(), " ", a!()));
+        line(concat!("admit ", a!(), " ", a!()));
+        line(concat!(
+            "admit ",
+            "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+            "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0"
+        ));
+        line(concat!(
+            "admit ",
+            "B1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+            "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"
+        ));
     }
 
     /// One line of image policy from any state, each line of
@@ -809,6 +1106,9 @@ mod proofs
             clients: last(),
             recovery: last(),
             shutdown_grace_max_ms: kani::any(),
+            machine_config: if kani::any() { Some("admit") } else { None },
+            machine_trust: kani::any(),
+            owner_trust: kani::any(),
         };
         let line = kani::any();
         let step = |key, value| property::policy_step_holds(&seen, Entry { line, key, value });
@@ -842,5 +1142,11 @@ mod proofs
         step("shutdown_grace_maxx", "1s");
         step("interface", "a");
         step("x", "a");
+        step("machine-config", "admit");
+        step("machine-config", "local");
+        step("machine-config.trust", "16");
+        step("machine-config.trust", "17");
+        step("owner-trust.trust", "0");
+        step("owner-trust.trust", "x");
     }
 }

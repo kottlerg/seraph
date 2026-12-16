@@ -160,6 +160,9 @@ pub struct Loaded
     pub records: Vec<Record>,
     /// The indices of the boot profiles, in start order.
     pub order: Vec<usize>,
+    /// Image policy's admission of the machine's statement; `None` when it
+    /// admits none.
+    pub machine: Option<crate::trust::Admission>,
 }
 
 impl Loaded
@@ -225,7 +228,10 @@ pub fn load(held: u8) -> Loaded
         }
         taken.push((profile, owner));
     }
-    let loaded = judge_set(&taken, &policy);
+    let loaded = Loaded {
+        machine: policy.machine.as_ref().map(crate::trust::Admission::of),
+        ..judge_set(&taken, &policy)
+    };
     read_grants(&loaded);
     loaded
 }
@@ -414,7 +420,11 @@ fn judge_set(taken: &[(Profile<'_>, OwnerId)], policy: &policy::Policy<'_>) -> L
         .iter()
         .filter_map(|&i| index.get(i).copied().flatten())
         .collect();
-    Loaded { records, order }
+    Loaded {
+        records,
+        order,
+        machine: None,
+    }
 }
 
 /// The record of the taken profile `profile`, of the owner `owner`; its
@@ -484,7 +494,10 @@ fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>) ->
                 policy::Line::Interface { .. }
                 | policy::Line::Rank { .. }
                 | policy::Line::ShutdownGraceMax(_)
-                | policy::Line::Clients { .. } => None,
+                | policy::Line::Clients { .. }
+                | policy::Line::MachineConfig(_)
+                | policy::Line::MachineTrust(_)
+                | policy::Line::OwnerTrust(_) => None,
             })
             .collect(),
         endpoints: profile

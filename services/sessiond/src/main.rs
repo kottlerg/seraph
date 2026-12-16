@@ -99,6 +99,7 @@ mod rounds;
 mod scratch;
 mod service;
 mod stop;
+mod trust;
 mod vfsd;
 mod view;
 
@@ -232,6 +233,9 @@ struct Sessiond
     hold: bool,
     /// The view services' named rounds, which the view round thread serves.
     view_rounds: view::ViewRounds,
+    /// The machine's statement as image policy admits it, the permits of
+    /// its open handles, and the machine-set mark.
+    trust: trust::Trust,
 }
 
 /// The capabilities of sessiond's bootstrap slots, as [`Slots::read`] places
@@ -521,6 +525,7 @@ impl Sessiond
             std::os::seraph::log!(warn: "/data/owners is not mounted: no profile that uses owner storage starts");
         }
         let endpoints = endpoints::Endpoints::make(&loaded.records, endpoints::draw_key());
+        let trust = trust::Trust::new(loaded.machine.as_ref());
         Some(Self {
             service,
             stop,
@@ -537,6 +542,7 @@ impl Sessiond
             deaths: Mutex::new(deaths),
             hold: false,
             view_rounds,
+            trust,
         })
     }
 
@@ -715,6 +721,7 @@ impl Sessiond
     /// bootstrap endpoint, revoked first so the leader's copy goes with it,
     /// the parents of its copies on server-session endpoints, revoked so
     /// every capability derived from them goes with them,
+    /// its tree creator, released (`trust::release`),
     /// the leader's handle, main-thread cap and job-root capability, and its
     /// budget nodes, released, the sub-nodes first. vfsd's page of the
     /// session stays charged to the services node until vfsd frees it: a
@@ -737,6 +744,7 @@ impl Sessiond
             let _ = syscall::cap_delete(session.bootstrap);
         }
         endpoints::release_held(&session.held);
+        trust::release(session.tree);
         for cap in [session.handle, session.thread, session.jobs]
         {
             if cap != 0

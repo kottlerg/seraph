@@ -725,9 +725,12 @@ impl Sessiond
     /// in `slot`, busy and pinned for the caller, in this order: its budget
     /// nodes; its vfsd endpoint and root, its record charged to the services
     /// node (`vfsd::Vfsd::open`), and its owner root ([`Self::open_vfsd`]);
-    /// its view service, started and its view composed
+    /// its tree creator, when image policy admits the machine's statement and
+    /// procmgr takes it (`crate::trust`); its view service, started and its
+    /// view composed, with the machine set when the tree holds the statement
     /// (`Sessiond::start_view`); and its leader, with the death relay `relay`
-    /// (0 for none), charged to the jobs node ([`Self::make_leader`]). The
+    /// (0 for none), charged to the jobs node ([`Self::make_leader`]); the
+    /// view service and the leader on the tree creator when there is one. The
     /// view comes before the leader, since an app leader is created from the
     /// row the view resolves and installed with the view's root. Then
     /// configure the leader's tree (a job root, and the no-opt-out mark when
@@ -780,11 +783,9 @@ impl Sessiond
             owner_root,
             ..Session::default()
         };
-        let view = self.open_view(key, slot, record, &opened, relay)?;
         let viewed = Session {
-            view,
             held: self.endpoints.open(profile, record, slot),
-            ..opened
+            ..self.open_tree_view(key, slot, record, &opened, relay)?
         };
         let (handle, thread) =
             self.make_leader(record, &viewed, relay, options)
@@ -977,13 +978,42 @@ impl Sessiond
         }
     }
 
+    /// Give the session `key` names, in `slot`, of the profile `record`, its
+    /// tree creator, when image policy admits the machine's statement and
+    /// procmgr takes it (`crate::trust`), and start its view service
+    /// ([`Self::open_view`]), with the machine set when its tree holds the
+    /// statement: `opened`, what was made for the session so far, with the
+    /// two. The statement is open, and its permit taken, until the view
+    /// service has read the machine set. On an error as `Self::open_view`.
+    fn open_tree_view(
+        &self,
+        key: u64,
+        slot: usize,
+        record: &crate::profiles::Record,
+        opened: &Session,
+        relay: u64,
+    ) -> Result<Session, Unmade>
+    {
+        let statement = self.trust.open();
+        let tree = statement
+            .as_ref()
+            .and_then(|statement| statement.extend(self.session_creator, opened.node))
+            .unwrap_or(0);
+        let made = Session { tree, ..*opened };
+        let machine = statement.as_ref().filter(|_| tree != 0);
+        let view = self.open_view(key, slot, record, &made, relay, machine)?;
+        Ok(Session { view, ..made })
+    }
+
     /// Start the view service of the session `key` names, in `slot`, of the
     /// profile `record` (`Sessiond::start_view`), in the services node of
     /// `made`, what was made for the session so far, over its vfsd root and
-    /// owner root, its session-scratch node under the jobs node of `made`.
-    /// When it fails, the relay `relay` (0 for none) is deleted, what `made`
-    /// holds deleted, the session ended and its slot released, and the code
-    /// `CREATE_FAILED` carries returned.
+    /// owner root, its session-scratch node under the jobs node of `made`, on
+    /// its creator ([`Self::creator`]), with the machine set of `machine`,
+    /// the statement open for its tree when it holds one. When it fails, the
+    /// relay `relay` (0 for none) is deleted, what `made` holds deleted, the
+    /// session ended and its slot released, and the code `CREATE_FAILED`
+    /// carries returned.
     fn open_view(
         &self,
         key: u64,
@@ -991,10 +1021,12 @@ impl Sessiond
         record: &crate::profiles::Record,
         made: &Session,
         relay: u64,
+        machine: Option<&crate::trust::Opened<'_>>,
     ) -> Result<sessiond_table::ViewCaps, Unmade>
     {
         let roots = (made.vfsd_root, made.owner_root);
-        self.start_view(key, record, (made.services_node, made.jobs_node), roots)
+        let nodes = (made.services_node, made.jobs_node);
+        self.start_view(key, record, nodes, roots, (self.creator(made), machine))
             .map_err(|code| {
                 if relay != 0
                 {
@@ -1007,8 +1039,24 @@ impl Sessiond
             })
     }
 
+    /// The creator the session `made` holds so far creates its processes on:
+    /// its tree creator, when it holds one, so each is created with its
+    /// tree's set; the session creator otherwise.
+    fn creator(&self, made: &Session) -> u64
+    {
+        if made.tree == 0
+        {
+            self.session_creator
+        }
+        else
+        {
+            made.tree
+        }
+    }
+
     /// Make the leader `record` names, charged to the jobs node of `made`,
-    /// what was made for the session so far, with the options `options` and
+    /// what was made for the session so far, on its creator
+    /// ([`Self::creator`]), with the options `options` and
     /// the relay `relay` (0 for none): a program by `calls::create_process`,
     /// an app by [`Self::make_app_leader`]. Its handle and its main-thread
     /// cap (0 for an app's, which no creator of an app is given), or the code
@@ -1026,7 +1074,7 @@ impl Sessiond
         {
             LeaderRecord::Program(path) =>
             {
-                calls::create_process(self.session_creator, path, made.jobs_node, relay, options)
+                calls::create_process(self.creator(made), path, made.jobs_node, relay, options)
             }
             LeaderRecord::App { identifier, entry } => self
                 .make_app_leader(identifier, entry, made, relay, options)
@@ -1104,7 +1152,7 @@ impl Sessiond
             return Err(0);
         };
         let handle = calls::create_from_app(
-            self.session_creator,
+            self.creator(made),
             &answer,
             directories,
             made.jobs_node,
@@ -1157,6 +1205,7 @@ impl Sessiond
                 session.vfsd_session = made.vfsd_session;
                 session.vfsd_root = made.vfsd_root;
                 session.owner_root = made.owner_root;
+                session.tree = made.tree;
                 session.held = made.held;
                 session.view = made.view;
             })

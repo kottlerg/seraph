@@ -1,0 +1,126 @@
+# viewd IPC Interface
+
+IPC interface specification for the view service: its two endpoints, sessiond's `INIT`, a
+launcher's `RESOLVE_COMMAND`, and the namespace labels its node caps serve. The label values, the
+request decoders and the gate table are `shared/ipc/src/viewd_labels.rs`; the reply codes are
+`shared/ipc/src/viewd_errors.rs`.
+
+---
+
+## Endpoints
+
+sessiond creates both endpoints for each session's view service, keeps their originals for the
+session's life, and serves the view service a cap on each in its named rounds:
+
+- **The request endpoint**, `viewd.request`, a RECV, whose one receiver is the view service's main
+  thread. sessiond holds a SEND badged `SESSIOND_BADGE` (kind 1) for `INIT`; a launcher holds one
+  badged `RESOLVER_BADGE` (kind 2) for `RESOLVE_COMMAND`.
+- **The namespace endpoint**, `viewd.namespace`, from which the view service mints every node cap
+  of the view (namespace-protocol's badge: the node in bits 0 to 39, the rights from bit 40, of kind
+  0) and on which its namespace threads receive.
+
+Both endpoints check each request against one table, `viewd_labels::TABLE`, before a handler sees
+it; a refusal is `ipc::gate::REQUEST_REFUSED` with the refusal's code in `data[0]`. The table's
+node rows serve kind 0, `INIT`'s kind 1 and `RESOLVE_COMMAND`'s kind 2, so a request on a badge of
+the wrong kind is refused `WrongKind` by the gate. A request the gate admits on the endpoint that
+does not serve its operation (`ViewOp::endpoint`), such as a namespace label sent on the
+request endpoint by the endpoint's unbadged original, is refused `WrongKind` the same way.
+
+| Row | Kind | Data words | Caps |
+|---|---|---|---|
+| `NS_LOOKUP` (path length in bits 16 to 31) | 0 | 1 to 64 | 0 |
+| `NS_STAT` | 0 | 0 | 0 |
+| `NS_READDIR` | 0 | 1 | 0 |
+| `NS_FORWARD` (path length in bits 16 to 31) | 0 | 1 to 64 | 0 |
+| `INIT` (1) | 1 | 2 to `INIT_MAX_WORDS` | 0 or 1 |
+| `RESOLVE_COMMAND` (2) | 2 | 2 to `RESOLVE_MAX_WORDS` | 0 |
+
+---
+
+## Label 1: `INIT`
+
+Compose the session's view and mint the leader's root. Served once: a second `INIT` after one that
+succeeded is refused `ALREADY_INIT`; one that failed leaves the view service uninitialised.
+
+| Word | Content |
+|---|---|
+| `data[0]` | The view flags: `VIEW_SYSTEM` (bit 0) adds a read-only `/system`, `VIEW_PROGRAMS` (bit 1) a read-only `/programs` |
+| `data[1]` | The number of sets, at most `SETS_MAX` (4) |
+| `data[2]` on | One name block per set, in the profile's order: a word holding the path's length, 1 to `SET_PATH_MAX` (64) bytes, then the path's bytes, zero-padded to a whole word |
+| `caps[0]` | The owner root, when the session holds owner storage; none otherwise |
+
+Each path is a set's install path: absolute, ending `.set`. The view service reads each set
+through procmgr's `READ_VERIFIED` in the configuration role under that path, and each of its
+sub-listings, checked against its reference's length and SHA-512, at the set's path followed by
+`.<index>` ([docs/view.md](view.md) § Composition).
+
+Reply `SUCCESS`: `data[0]` the apps `/apps` lists, `data[1]` the names `/commands` lists, `data[2]`
+the set rows the composition refused, each logged; `caps[0]` the leader's root, a SEND|GRANT node
+cap on the root of the view with every namespace right but `ADMIN`. The view service keeps the owner
+root for its life.
+
+| Code | Meaning |
+|---|---|
+| `INVALID_ARGUMENT` | A flag outside `VIEW_FLAGS`, more than `SETS_MAX` sets, a name block that does not read, a word after the last block, or a path that is not a set's install path |
+| `ALREADY_INIT` | The view is composed already |
+| `SET_REFUSED` | A set, or one of its sub-listings, cannot be read, does not verify or does not parse; logged |
+| `OUT_OF_MEMORY` | The leader's root cannot be minted |
+
+A refused `INIT`'s cap is deleted.
+
+---
+
+## Label 2: `RESOLVE_COMMAND`
+
+Resolve a name of `/commands` to its app and entry, for a launcher to create it with
+`CREATE_FROM_APP` ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md)
+§ Label 39).
+
+| Word | Content |
+|---|---|
+| `data[0]` | The name's length, 1 to `COMMAND_NAME_MAX` (255, `namespace_protocol::MAX_NAME_LEN`) bytes |
+| `data[1]` on | The name's bytes, zero-padded to a whole word |
+
+The view service reads the app's seal from its store directory, checks that the SHA-512 of the
+seal's body is the seal hash of the app's row, and takes the entry the command names from it.
+
+Reply `SUCCESS`:
+
+| Part | Content |
+|---|---|
+| `data[0]` | `RESOLVED_INTERPRETED` (bit 0) when the entry is interpreted |
+| `data[1]` on | The app block `CREATE_FROM_APP` takes for an entry: the root pin, the seal hash, the identifier and the entry's name |
+| `caps[0]` | The app's store directory, read-only |
+| `caps[1]` | When the entry is interpreted, the interpreter's store directory, read-only |
+
+The reply carries no interpreter's block. procmgr reads the interpreter's root pin, identifier and
+entry from the app's seal and verifies them itself, so a block the view service sent would be
+checked against the seal and add nothing; and with the app's block, a second block would not fit a
+message's 64 data words at the longest identifiers and entry names. The interpreter's directory is
+the view service's to give, since it is the store directory of the app of the session's sets that
+the seal's interpreter names, under that root.
+
+| Code | Meaning |
+|---|---|
+| `INVALID_ARGUMENT` | The name's block does not read |
+| `NOT_INIT` | No `INIT` has composed the view |
+| `NOT_FOUND` | `/commands` holds no such name; the entry's interpreter is no app of the view under the seal's root; or a store directory is absent |
+| `SEAL_MISMATCH` | The seal's body's SHA-512 is not the row's seal hash, the seal does not parse, or it holds no entry of the command's name |
+| `IO_ERROR` | The seal cannot be read, a walk to a store directory fails or does not answer in time, or the app block does not encode |
+
+---
+
+## Namespace labels
+
+Each node cap serves `NS_LOOKUP`, `NS_STAT`, `NS_READDIR` and `NS_FORWARD` through
+`namespace_protocol::dispatch_request_or_forward`
+([shared/namespace-protocol/README.md](../../../shared/namespace-protocol/README.md)). A walk that
+reaches a forwarded entry is forwarded to the server that holds its tree, and its reply is that
+server's; the tree and its forwarding are [docs/view.md](view.md)'s. The view's own nodes serve no
+file label: a command's file is a name, not a program.
+
+---
+
+## Summarized By
+
+[services/viewd/README.md](../README.md)

@@ -3,6 +3,8 @@
 
 // services/viewd/compose/src/tests.rs
 
+//! The composition rules and the storage mapping.
+
 use super::*;
 
 const A: Pin = [0xA0; 64];

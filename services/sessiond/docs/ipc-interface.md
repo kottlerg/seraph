@@ -33,10 +33,13 @@ sessiond serves four endpoints, each with a gate table of its own:
   (`sessiond_table::bootstrap_identity`), and the copy of each that procmgr installs as the
   session's leader's creator endpoint (`CONFIGURE_CREATOR`, protocol `CREATOR_ROUNDS_NAMED`).
   On it the leader takes its named rounds (`ipc::bootstrap`, named rounds): each request is
-  answered at once with the next window of up to `MSG_CAP_SLOTS_MAX` of sessiond's named entries
-  and, last, the session's vfsd root (`VFSD_ROOT_NAME`, § Opening a session) and a SEND on its
-  view service's request endpoint badged as a resolver (`viewd_labels::RESOLVER_NAME`), each cap a
-  derived copy, and the last is marked `DONE`. sessiond then revokes and deletes the
+  answered at once with the next window of up to `MSG_CAP_SLOTS_MAX` of sessiond's named entries,
+  then the session's vfsd root (`VFSD_ROOT_NAME`, § Opening a session) and a SEND on its view
+  service's request endpoint badged as a resolver (`viewd_labels::RESOLVER_NAME`), and, last, the
+  session's capabilities on server-session endpoints: the receive side of each endpoint its profile
+  declares, under `:<endpoint>`, then a SEND badged for the session on each endpoint its profile
+  uses, under `<profile>:<endpoint>` (README.md § Server endpoints). Each cap is a derived copy, and
+  the last round is marked `DONE`. sessiond then revokes and deletes the
   session's SEND, which removes the leader's copy. A request whose badge names no session with
   rounds left is answered `bootstrap_errors::NO_CHILD`. A started leader whose rounds have not
   ended by `LEADER_ROUND_DEADLINE_MS` is ended with its session. The endpoint does not persist
@@ -183,11 +186,11 @@ argument the nonce is an ordinary one.
 | `INVALID_ARGUMENT` (5) | A cap that is not an EventQueue with `POST`, or a name block other than the one `pack_open` makes |
 | `PROFILE_REFUSED` (9) | sessiond holds no profile of the name that image policy binds to the interface's id and that starts on an open (`start = open`): a name no profile file carries, a profile sessiond refused at start, a boot profile, or one bound to no interface or to another; logged |
 | `NOT_READY` (10) | A profile the opened one `requires` has no started session yet; the interface asks again after its retry wait |
-| `OWNERS_ABSENT` (11) | The profile uses owner storage, as every profile does, and vfsd's last report finds no mount at `/data/owners`, or vfsd answers the owner's root `NO_MOUNT` (`OWNER_ROOT`), or a loss of it is read while the session is opened; the interface asks again after its retry wait |
+| `OWNERS_ABSENT` (11) | The profile uses owner storage, as every profile but one with `persist = none` does, and vfsd's last report finds no mount at `/data/owners`, or vfsd answers the owner's root `NO_MOUNT` (`OWNER_ROOT`), or a loss of it is read while the session is opened; the interface asks again after its retry wait |
 | `MEMORY_CRITICAL` (3) | memmgr's pressure level reads `CRITICAL`; the interface waits for it to change and asks again |
 | `TABLE_FULL` (4) | The interface holds `SESSIONS_PER_INTERFACE` sessions, or no slot is free to it and the table did not grow: an interface without `CONSOLE_AUTHORITY` takes a slot only while the free slots after it cover the `CONSOLE_RESERVE` slots kept for local consoles that no console session holds, and the table grows on demand unless the heap cannot hold the larger table |
 | `SHUTTING_DOWN` (8) | `END_SESSIONS` was received and no `RESUME_SESSIONS` after it: sessiond opens no session until the power-off or reset is found not to have taken effect; also when the shutdown step or the interface's end ended the session while it was being opened |
-| `CREATE_FAILED` (6) | A budget node or the leader was not made, vfsd refused the session's endpoint, its root or its owner's root, the view service was not made or did not answer `INIT` within `INIT_TIMEOUT_MS`, or procmgr refused to mark the leader a job root; `data[0]` is memmgr's, vfsd's or procmgr's error, or 0 for a step of sessiond's own (the lookup of the leader's binary, a derivation, the leader's or the view service's observation, the view service's start, the funding of sessiond's `CSpace`) |
+| `CREATE_FAILED` (6) | A budget node or the leader was not made, vfsd refused the session's endpoint, its root or its owner's root, the view service was not made or did not answer `INIT` within `INIT_TIMEOUT_MS`, the view service refused an app leader's `RESOLVE_APP` or did not answer it within `RESOLVE_TIMEOUT_MS`, procmgr refused an app leader's view install (`MINT_VIEW_INSTALLER`, `INSTALL_VIEW`), or procmgr refused to mark the leader a job root; `data[0]` is memmgr's, vfsd's, the view service's or procmgr's error, or 0 for a step of sessiond's own (the lookup of the leader's binary, a derivation, the leader's or the view service's observation, the view service's start, the funding of sessiond's `CSpace`) |
 
 On every refusal no leader exists: the relay is deleted, or posted when a leader was made and
 destroyed again because its death could not be watched.
@@ -221,8 +224,9 @@ destroyed again because its death could not be watched.
 | `data[0]` | The interface's nonce |
 | `data[1]` | The session's key |
 
-sessiond sends the leader procmgr's `CONFIGURE_NAMESPACE` with the root of the session's view, which
-its view service's `INIT` answered, and no working directory, then `START_PROCESS`.
+sessiond sends a program leader procmgr's `CONFIGURE_NAMESPACE` with the root of the session's view,
+which its view service's `INIT` answered, and no working directory, then `START_PROCESS`. An app
+leader's view was installed at its create (`OPEN_SESSION`), so it is sent `START_PROCESS` alone.
 
 | Reply | When |
 |---|---|
@@ -284,10 +288,13 @@ step's start (`sessiond_config::policy::shutdown_grace_ms`: `hangup_grace`, clam
 policy's `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS` less
 `policy::SHUTDOWN_DESTROY_MARGIN_MS`, the time kept for the destroys and the reply); then it ends
 every session left. To end a session it destroys the leader, procmgr destroys every process below it
-and posts the relay, and sessiond revokes every capability of the session's vfsd endpoint and
-releases the session's nodes. A session another thread is opening is ended by that thread when it
-finds the session gone. pwrmgr waits for the reply at most `SHUTDOWN_GRACE_CEILING_MS` and goes on
-with the shutdown whatever the answer ([services/pwrmgr/README.md](../../pwrmgr/README.md)).
+and posts the relay, and sessiond destroys the session's view service, revokes every capability of
+the view service's endpoints, of the session's vfsd endpoint and of its copies on server sessions'
+endpoints, and releases the session's nodes; a server profile that will not restart has its declared
+endpoints revoked too.
+A session another thread is opening is ended by that thread when it finds the session gone. pwrmgr
+waits for the reply at most `SHUTDOWN_GRACE_CEILING_MS` and goes on with the shutdown whatever the
+answer ([services/pwrmgr/README.md](../../pwrmgr/README.md)).
 
 | Reply | When |
 |---|---|
@@ -323,7 +330,7 @@ capability of an ended session dead with them. Without the argument every reques
 
 | Reply | When |
 |---|---|
-| `SUCCESS` (0) | Copies, in order, of the session's vfsd root, its owner root, the root of its view and its resolver, each when sessiond holds it; a session that uses owner storage, as every profile does, holds all four |
+| `SUCCESS` (0) | Copies, in order, of the session's vfsd root, its owner root, the root of its view and its resolver, each when sessiond holds it; a session that uses owner storage holds all four, and one whose profile has `persist = none` holds no owner root |
 | `UNKNOWN_INTERFACE` (2) | No interface holds the nonce |
 | `NO_SESSION` (7) | The key names no live session of the interface with a vfsd root |
 | `INVALID_ARGUMENT` (5) | sessiond runs without `HOLD_ARG` |

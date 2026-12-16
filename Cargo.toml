@@ -33,6 +33,7 @@ members = [
     "services/sessiond/table",
     "services/viewd",
     "services/viewd/compose",
+    "services/viewd/tmpfs",
     "services/terminal",
     "services/devmgr",
     "services/devmgr/firmware",

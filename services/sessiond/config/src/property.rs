@@ -16,15 +16,20 @@
 //! of the bytes, never through the code it checks: the value readings
 //! ([`decimal_reading`] and the rest), the step of a profile's line
 //! ([`profile_step_reading`]) and its end check ([`profile_finish_reading`]),
-//! and the line of image policy ([`policy_line_reading`]). The line walk is
+//! the entries of `endpoints` and `uses` ([`declared_reading`],
+//! [`used_reading`]) and their lists, and the line of image policy
+//! ([`policy_line_reading`]). The line walk is
 //! `svc-grammar`'s, and the name form `objsig`'s, each proved in its own
 //! crate.
 
 use svc_grammar::{Entry, MissingEquals};
 
+use crate::endpoints::{self, ENDPOINT_NAME_MAX, ENDPOINTS_MAX, EntryFault, USES_MAX};
 use crate::grants::{self, Grants};
 use crate::policy::{self, Conflict, Line, Policy, Seen};
-use crate::profile::{self, Fields, Leader, Preset, Profile, RESTART_LIMIT_MAX, Restart, Start};
+use crate::profile::{
+    self, Fields, Leader, Persist, Preset, Profile, RESTART_LIMIT_MAX, Restart, Start,
+};
 use crate::value::{self, ListFault, TIME_MAX_MS};
 use crate::{Error, ErrorKind, FILE_MAX};
 
@@ -86,6 +91,15 @@ fn values_hold(value: &[u8])
         tokens_holds(text);
         names_holds(text);
         leader_holds(text);
+        rights_holds(text);
+        declared_holds(text);
+        used_holds(text);
+        endpoints_list_holds(text, "p");
+        uses_list_holds(text, "p");
+        checks_hold(text);
+        right_step_holds(Some(0), text);
+        endpoint_step_holds(Some("b"), 0, text, "p");
+        use_step_holds(Some("b:b"), 0, text, "p");
     }
 }
 
@@ -410,6 +424,346 @@ pub(crate) fn leader_holds(value: &str)
     leader_of_holds([all.next(), all.next(), all.next(), all.next()]);
 }
 
+/// The rights `text` writes by the formats document's § Image profiles:
+/// right numbers, each a decimal below `ipc::badge::RIGHTS_BITS` and above
+/// the one before, joined by `+`; one bit per right.
+fn rights_reading(text: &[u8]) -> Option<u16>
+{
+    let mut mask = 0u16;
+    let mut least = 0u64;
+    for part in text.split(|&b| b == b'+')
+    {
+        let right = decimal_reading(part)?;
+        if right < least || right >= u64::from(ipc::badge::RIGHTS_BITS)
+        {
+            return None;
+        }
+        least = right.saturating_add(1);
+        mask |= 1u16.checked_shl(u32::try_from(right).ok()?)?;
+    }
+    Some(mask)
+}
+
+/// The right `part` writes after the right `last` by the formats
+/// document: a decimal below `ipc::badge::RIGHTS_BITS` and above `last`.
+fn right_step_reading(last: Option<u32>, part: &[u8]) -> Option<u32>
+{
+    let right = decimal_reading(part)?;
+    if right >= u64::from(ipc::badge::RIGHTS_BITS)
+        || last.is_some_and(|last| right <= u64::from(last))
+    {
+        return None;
+    }
+    u32::try_from(right).ok()
+}
+
+/// [`endpoints::right_step`] reads `part` after `last` as
+/// [`right_step_reading`] does.
+pub(crate) fn right_step_holds(last: Option<u32>, part: &str)
+{
+    assert_eq!(
+        endpoints::right_step(last, part),
+        right_step_reading(last, part.as_bytes()),
+        "a right misread"
+    );
+}
+
+/// [`endpoints::rights`] reads `text` as [`rights_reading`] does.
+pub(crate) fn rights_holds(text: &str)
+{
+    assert_eq!(
+        endpoints::rights(text),
+        rights_reading(text.as_bytes()),
+        "rights misread"
+    );
+}
+
+/// The part of `word` before its first `:`, and the part after it when
+/// there is one.
+fn split_colon(word: &[u8]) -> (&[u8], Option<&[u8]>)
+{
+    match word.iter().position(|&b| b == b':')
+    {
+        Some(at) => (
+            word.get(..at).unwrap_or_default(),
+            Some(word.get(at.saturating_add(1)..).unwrap_or_default()),
+        ),
+        None => (word, None),
+    }
+}
+
+/// The rights part `rights` of an entry: none for no part, else its
+/// reading.
+fn rights_part_reading(rights: Option<&[u8]>) -> Option<u16>
+{
+    match rights
+    {
+        None => Some(0),
+        Some(rights) => rights_reading(rights),
+    }
+}
+
+/// An entry of `endpoints` by the formats document: a name of the name form,
+/// then `:` and its rights or nothing; the name and the rights.
+fn declared_reading(word: &[u8]) -> Option<(&[u8], u16)>
+{
+    let (endpoint, rights) = split_colon(word);
+    if !objsig::app::ident::is_entry_name(endpoint)
+    {
+        return None;
+    }
+    Some((endpoint, rights_part_reading(rights)?))
+}
+
+/// [`endpoints::declared`] reads `word` as [`declared_reading`] does.
+pub(crate) fn declared_holds(word: &str)
+{
+    assert_eq!(
+        endpoints::declared(word).map(|d| (d.endpoint.as_bytes(), d.rights)),
+        declared_reading(word.as_bytes()),
+        "an endpoints entry misread"
+    );
+}
+
+/// A `uses` entry read: its `<profile>:<endpoint>`, the profile, the
+/// endpoint and the rights.
+type UsedReading<'a> = (&'a [u8], &'a [u8], &'a [u8], u16);
+
+/// An entry of `uses` by the formats document: a profile's name, `:`, an
+/// endpoint's name, each of the name form, the two with their `:` at most
+/// [`ENDPOINT_NAME_MAX`] bytes, then `:` and its rights or nothing; that
+/// `<profile>:<endpoint>`, the profile, the endpoint and the rights.
+fn used_reading(word: &[u8]) -> Option<UsedReading<'_>>
+{
+    let (profile, rest) = split_colon(word);
+    let (endpoint, rights) = split_colon(rest?);
+    let named = objsig::app::ident::is_entry_name;
+    let len = profile
+        .len()
+        .saturating_add(1)
+        .saturating_add(endpoint.len());
+    if !named(profile) || !named(endpoint) || len > ENDPOINT_NAME_MAX
+    {
+        return None;
+    }
+    Some((
+        word.get(..len)?,
+        profile,
+        endpoint,
+        rights_part_reading(rights)?,
+    ))
+}
+
+/// [`endpoints::used`] reads `word` as [`used_reading`] does.
+pub(crate) fn used_holds(word: &str)
+{
+    assert_eq!(
+        endpoints::used(word).map(|u| (
+            u.name.as_bytes(),
+            u.profile.as_bytes(),
+            u.endpoint.as_bytes(),
+            u.rights
+        )),
+        used_reading(word.as_bytes()),
+        "a uses entry misread"
+    );
+}
+
+/// The word `word` of the `endpoints` of the profile `profile` by the
+/// formats document, after `count` entries whose last names `last`: the
+/// refusal of an entry out of form or whose `<profile>:<endpoint>` passes
+/// [`ENDPOINT_NAME_MAX`] bytes, of a name not above `last`, and of an entry
+/// past [`ENDPOINTS_MAX`], in that order; else the endpoint it names.
+fn endpoint_step_reading<'a>(
+    last: Option<&[u8]>,
+    count: usize,
+    word: &'a [u8],
+    profile: &str,
+) -> Result<&'a [u8], EntryFault>
+{
+    let (endpoint, _) = declared_reading(word).ok_or(EntryFault::Form)?;
+    if profile
+        .len()
+        .saturating_add(1)
+        .saturating_add(endpoint.len())
+        > ENDPOINT_NAME_MAX
+    {
+        return Err(EntryFault::Form);
+    }
+    if last.is_some_and(|last| endpoint <= last)
+    {
+        return Err(EntryFault::Order);
+    }
+    if count >= ENDPOINTS_MAX
+    {
+        return Err(EntryFault::Form);
+    }
+    Ok(endpoint)
+}
+
+/// [`endpoints::endpoint_step`] judges `word` as [`endpoint_step_reading`]
+/// does.
+pub(crate) fn endpoint_step_holds(last: Option<&str>, count: usize, word: &str, profile: &str)
+{
+    assert_eq!(
+        endpoints::endpoint_step(last, count, word, profile).map(str::as_bytes),
+        endpoint_step_reading(last.map(str::as_bytes), count, word.as_bytes(), profile),
+        "an endpoints entry misjudged"
+    );
+}
+
+/// The `endpoints` list `value` of the profile `profile` by the formats
+/// document: each word judged by [`endpoint_step_reading`] after the ones
+/// before it, the first refusal in word order; then the refusal of a list of
+/// none.
+fn endpoints_list_reading(value: &str, profile: &str) -> Result<(), EntryFault>
+{
+    let mut last: Option<&[u8]> = None;
+    let mut count = 0usize;
+    for word in words(value)
+    {
+        last = Some(endpoint_step_reading(last, count, word, profile)?);
+        count = count.saturating_add(1);
+    }
+    if count == 0
+    {
+        Err(EntryFault::Form)
+    }
+    else
+    {
+        Ok(())
+    }
+}
+
+/// [`endpoints::endpoints_list`] judges `value` as
+/// [`endpoints_list_reading`] does.
+pub(crate) fn endpoints_list_holds(value: &str, profile: &str)
+{
+    assert_eq!(
+        endpoints::endpoints_list(value, profile),
+        endpoints_list_reading(value, profile),
+        "an endpoints list misjudged"
+    );
+}
+
+/// The word `word` of the `uses` of the profile `profile` by the formats
+/// document, after `count` entries whose last is `last`: the refusal of an
+/// entry out of form, of one naming `profile`, of a `<profile>:<endpoint>`
+/// not above `last`, and of an entry past [`USES_MAX`], in that order; else
+/// its `<profile>:<endpoint>`.
+fn use_step_reading<'a>(
+    last: Option<&[u8]>,
+    count: usize,
+    word: &'a [u8],
+    profile: &str,
+) -> Result<&'a [u8], EntryFault>
+{
+    let (name, server, _, _) = used_reading(word).ok_or(EntryFault::Form)?;
+    if server == profile.as_bytes()
+    {
+        return Err(EntryFault::SelfUses);
+    }
+    if last.is_some_and(|last| name <= last)
+    {
+        return Err(EntryFault::Order);
+    }
+    if count >= USES_MAX
+    {
+        return Err(EntryFault::Form);
+    }
+    Ok(name)
+}
+
+/// [`endpoints::use_step`] judges `word` as [`use_step_reading`] does.
+pub(crate) fn use_step_holds(last: Option<&str>, count: usize, word: &str, profile: &str)
+{
+    assert_eq!(
+        endpoints::use_step(last, count, word, profile).map(str::as_bytes),
+        use_step_reading(last.map(str::as_bytes), count, word.as_bytes(), profile),
+        "a uses entry misjudged"
+    );
+}
+
+/// The `uses` list `value` of the profile `profile` by the formats
+/// document: each word judged by [`use_step_reading`] after the ones before
+/// it, the first refusal in word order; then the refusal of a list of none.
+fn uses_list_reading(value: &str, profile: &str) -> Result<(), EntryFault>
+{
+    let mut last: Option<&[u8]> = None;
+    let mut count = 0usize;
+    for word in words(value)
+    {
+        last = Some(use_step_reading(last, count, word, profile)?);
+        count = count.saturating_add(1);
+    }
+    if count == 0
+    {
+        Err(EntryFault::Form)
+    }
+    else
+    {
+        Ok(())
+    }
+}
+
+/// [`endpoints::uses_list`] judges `value` as [`uses_list_reading`] does.
+pub(crate) fn uses_list_holds(value: &str, profile: &str)
+{
+    assert_eq!(
+        endpoints::uses_list(value, profile),
+        uses_list_reading(value, profile),
+        "a uses list misjudged"
+    );
+}
+
+/// The error of a line of the key `key` refused for `fault` by the
+/// formats document: a value out of form for a list of none, an entry out of
+/// form or too long or past the most, the order's for an entry not above the
+/// one before, and the self-use's for a profile using its own endpoint.
+fn entry_fault_kind_reading(fault: EntryFault, key: &'static str) -> ErrorKind
+{
+    match fault
+    {
+        EntryFault::Form => ErrorKind::Value(key),
+        EntryFault::Order => ErrorKind::Order,
+        EntryFault::SelfUses => ErrorKind::SelfUses,
+    }
+}
+
+/// [`EntryFault::kind`] gives `fault`'s error as
+/// [`entry_fault_kind_reading`] does.
+pub(crate) fn entry_fault_kind_holds(fault: EntryFault, key: &'static str)
+{
+    assert_eq!(
+        fault.kind(key),
+        entry_fault_kind_reading(fault, key),
+        "an entry fault's error misread"
+    );
+}
+
+/// [`endpoints::check_endpoints`] and [`endpoints::check_uses`] give the
+/// error of their list's fault, `value` read as both lists of the profile
+/// `p`.
+fn checks_hold(value: &str)
+{
+    assert_eq!(
+        endpoints::check_endpoints(value, "p"),
+        endpoints_list_reading(value, "p")
+            .map_err(|fault| entry_fault_kind_reading(fault, "endpoints")),
+        "an endpoints list's error misread"
+    );
+    assert_eq!(
+        endpoints::check_uses(value, "p"),
+        uses_list_reading(value, "p").map_err(|fault| entry_fault_kind_reading(fault, "uses")),
+        "a uses list's error misread"
+    );
+    for fault in [EntryFault::Form, EntryFault::Order, EntryFault::SelfUses]
+    {
+        entry_fault_kind_holds(fault, "endpoints");
+        entry_fault_kind_holds(fault, "uses");
+    }
+}
+
 /// `bytes` as text by the formats document's alphabet: at most [`FILE_MAX`] bytes,
 /// each a tab, LF, CR or printable ASCII; the first other byte refused at its
 /// line.
@@ -439,6 +793,11 @@ fn text_reading(bytes: &[u8]) -> Result<&str, Error>
     })
 }
 
+/// The index of the `endpoints` key, which [`profile_key`] gives and
+/// [`profile_finish_reading`] reads an interactive profile's refusal at;
+/// named so the model's refusal line follows the key order.
+const ENDPOINTS_KEY: usize = 13;
+
 /// The index in [`Fields::lines`] of the profile key `key`, in the
 /// README's order of the keys.
 fn profile_key(key: &str) -> Option<usize>
@@ -458,6 +817,9 @@ fn profile_key(key: &str) -> Option<usize>
         "debug_opt_out" => 10,
         "sets" => 11,
         "view_system" => 12,
+        "endpoints" => ENDPOINTS_KEY,
+        "uses" => 14,
+        "persist" => 15,
         _ => return None,
     })
 }
@@ -598,11 +960,39 @@ fn profile_value_reading<'a>(
             Some(system) => fields.view_system = system,
             None => return Err(ErrorKind::Value("view_system")),
         },
+        "endpoints" | "uses" => profile_endpoints_value_reading(fields, name, key, value)?,
+        "persist" if value == "owner" => fields.persist = Persist::Owner,
+        "persist" if value == "none" => fields.persist = Persist::None,
+        "persist" => return Err(ErrorKind::Value("persist")),
         _ => match yes_no(value)
         {
             Some(opt_out) => fields.debug_opt_out = Some(opt_out),
             None => return Err(ErrorKind::Value("debug_opt_out")),
         },
+    }
+    Ok(())
+}
+
+/// The field the value `value` of the profile key `key`, `endpoints` or
+/// `uses`, sets in `fields`, the profile being `name`, or the refusal of
+/// an entry outside the key's form.
+fn profile_endpoints_value_reading<'a>(
+    fields: &mut Fields<'a>,
+    name: &str,
+    key: &str,
+    value: &'a str,
+) -> Result<(), ErrorKind>
+{
+    if key == "endpoints"
+    {
+        endpoints_list_reading(value, name)
+            .map_err(|fault| entry_fault_kind_reading(fault, "endpoints"))?;
+        fields.endpoints = value;
+    }
+    else
+    {
+        uses_list_reading(value, name).map_err(|fault| entry_fault_kind_reading(fault, "uses"))?;
+        fields.uses = value;
     }
     Ok(())
 }
@@ -648,6 +1038,9 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         debug_opt_out,
         sets,
         view_system,
+        endpoints,
+        uses,
+        persist,
     } = *a;
     lines.iter().eq(b.lines.iter())
         && leader == b.leader
@@ -663,13 +1056,19 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         && debug_opt_out == b.debug_opt_out
         && sets == b.sets
         && view_system == b.view_system
+        && endpoints == b.endpoints
+        && uses == b.uses
+        && persist == b.persist
 }
 
 /// The profile `fields` state by the formats document's rules that span keys, in its
 /// order: a leader (else line 0); a restart limit and a backoff both or
 /// neither (else the line of the one set); a server started at boot (else the
 /// later of the `preset` and `start` lines); a restart only on a server
-/// (else the earlier restart line); a services share below a finite max (else
+/// (else the earlier restart line); `endpoints` only on a server (else the
+/// later of the `preset` and `endpoints` lines); neither `endpoints` nor
+/// `uses` on a profile an app leads (else the latest of the `leader`,
+/// `endpoints` and `uses` lines); a services share below a finite max (else
 /// the later memory line).
 pub(crate) fn profile_finish_reading<'a>(
     name: &'a str,
@@ -699,6 +1098,21 @@ pub(crate) fn profile_finish_reading<'a>(
     {
         return fail(line(6).min(line(7)), ErrorKind::RestartNotServer);
     }
+    if !server && !fields.endpoints.is_empty()
+    {
+        return fail(
+            line(1).max(line(ENDPOINTS_KEY)),
+            ErrorKind::EndpointsNotServer,
+        );
+    }
+    if matches!(leader, Leader::App { .. })
+        && (!fields.endpoints.is_empty() || !fields.uses.is_empty())
+    {
+        return fail(
+            line(0).max(line(ENDPOINTS_KEY)).max(line(14)),
+            ErrorKind::EndpointsAppLeader,
+        );
+    }
     if let (Some(max), Some(share)) = (fields.memory_max, fields.services_share)
         && max <= share
     {
@@ -718,6 +1132,9 @@ pub(crate) fn profile_finish_reading<'a>(
         debug_opt_out: fields.debug_opt_out.unwrap_or(true),
         sets: fields.sets,
         view_system: fields.view_system,
+        endpoints: fields.endpoints,
+        uses: fields.uses,
+        persist: fields.persist,
     })
 }
 
@@ -766,8 +1183,9 @@ fn profile_reading<'a>(name: &'a [u8], bytes: &'a [u8]) -> Result<Profile<'a>, E
 /// every short line and every state. A taken profile keeps every rule: no
 /// line sets `owner`; its restart, on a server, has a limit and a backoff in
 /// their bounds; a server starts at boot; a services share lies below a
-/// finite max; its `requires` ascends and never names it. Returns the taken
-/// profile.
+/// finite max; its `requires` ascends and never names it; only a server
+/// declares endpoints, each ascending and within the rights field; its uses
+/// ascend and never name it. Returns the taken profile.
 pub(crate) fn profile_holds<'a>(name: &'a [u8], bytes: &'a [u8]) -> Option<Profile<'a>>
 {
     let got = profile::decode(name, bytes);
@@ -826,12 +1244,38 @@ pub(crate) fn profile_holds<'a>(name: &'a [u8], bytes: &'a [u8]) -> Option<Profi
             "a requires list out of its rules taken"
         );
     }
+    assert!(
+        profile.preset == Preset::Server || profile.endpoints().next().is_none(),
+        "endpoints on an interactive profile taken"
+    );
+    let rights_field = 1u16 << ipc::badge::RIGHTS_BITS;
+    let declared = || profile.endpoints().map(|declared| declared.endpoint);
+    let before = core::iter::once(None).chain(declared().map(Some));
+    for ((endpoint, previous), entry) in declared().zip(before).zip(profile.endpoints())
+    {
+        assert!(
+            previous.is_none_or(|previous| previous < endpoint) && entry.rights < rights_field,
+            "an endpoints list out of its rules taken"
+        );
+    }
+    let used = || profile.uses().map(|used| used.name);
+    let before = core::iter::once(None).chain(used().map(Some));
+    for ((name, previous), entry) in used().zip(before).zip(profile.uses())
+    {
+        assert!(
+            entry.profile != profile.name
+                && previous.is_none_or(|previous| previous < name)
+                && entry.rights < rights_field,
+            "a uses list out of its rules taken"
+        );
+    }
     Some(profile)
 }
 
 /// The line `key = value` of image policy by the formats document's § Image policy:
 /// `interface.<id>` with a list of names, `rank.<profile>` with a decimal
-/// below 2^32, `shutdown_grace_max` with a time; the name after a prefix of
+/// below 2^32, `clients.<profile>` with a list of names that does not name
+/// `<profile>`, `shutdown_grace_max` with a time; the name after a prefix of
 /// the name form.
 pub(crate) fn policy_line_reading<'a>(key: &'a str, value: &'a str) -> Result<Line<'a>, ErrorKind>
 {
@@ -866,6 +1310,23 @@ pub(crate) fn policy_line_reading<'a>(key: &'a str, value: &'a str) -> Result<Li
             .map(|rank| Line::Rank { profile, rank })
             .ok_or(ErrorKind::Value("rank"));
     }
+    if let Some(profile) = key.strip_prefix("clients.")
+    {
+        named(profile)?;
+        return match names_reading(value)
+        {
+            Ok(()) if words(value).any(|word| word == profile.as_bytes()) =>
+            {
+                Err(ErrorKind::SelfClient)
+            }
+            Ok(()) => Ok(Line::Clients {
+                profile,
+                clients: value,
+            }),
+            Err(ListFault::Form) => Err(ErrorKind::Value("clients")),
+            Err(ListFault::Order) => Err(ErrorKind::Order),
+        };
+    }
     match key
     {
         "shutdown_grace_max" => time_reading(value.as_bytes())
@@ -886,7 +1347,7 @@ pub(crate) fn policy_line_holds(key: &str, value: &str)
 }
 
 /// What the policy line `entry` does to `seen`: [`policy_line_reading`]'s
-/// refusal; for an interface or a rank, the refusal of a name not above the
+/// refusal; for an interface, a rank or a clients line, the refusal of a name not above the
 /// last of its prefix, else that name made the last; for the clamp, the
 /// refusal of a second, else the clamp kept.
 pub(crate) fn policy_step_reading<'a>(seen: &mut Seen<'a>, entry: Entry<'a>) -> Result<(), Error>
@@ -900,7 +1361,14 @@ pub(crate) fn policy_step_reading<'a>(seen: &mut Seen<'a>, entry: Entry<'a>) -> 
     {
         Line::Interface { id, .. } if above(seen.interface, id) => seen.interface = Some(id),
         Line::Rank { profile, .. } if above(seen.rank, profile) => seen.rank = Some(profile),
-        Line::Interface { .. } | Line::Rank { .. } => return Err(fail(ErrorKind::Order)),
+        Line::Clients { profile, .. } if above(seen.clients, profile) =>
+        {
+            seen.clients = Some(profile);
+        }
+        Line::Interface { .. } | Line::Rank { .. } | Line::Clients { .. } =>
+        {
+            return Err(fail(ErrorKind::Order));
+        }
         Line::ShutdownGraceMax(_) if seen.shutdown_grace_max_ms.is_some() =>
         {
             return Err(fail(ErrorKind::Repeated));
@@ -996,7 +1464,7 @@ pub(crate) fn policy_holds(bytes: &[u8]) -> Option<Policy<'_>>
         policy_lines(text).filter_map(|line| match line
         {
             Line::Interface { id, profiles } => Some((id, profiles)),
-            Line::Rank { .. } | Line::ShutdownGraceMax(_) => None,
+            Line::Rank { .. } | Line::ShutdownGraceMax(_) | Line::Clients { .. } => None,
         })
     };
     let mut answered = policy.interfaces();
@@ -1037,20 +1505,58 @@ pub(crate) fn policy_holds(bytes: &[u8]) -> Option<Policy<'_>>
                     profile: ranked,
                     rank,
                 } if ranked == profile => Some(rank),
-                Line::Interface { .. } | Line::Rank { .. } | Line::ShutdownGraceMax(_) => None,
+                Line::Interface { .. }
+                | Line::Rank { .. }
+                | Line::ShutdownGraceMax(_)
+                | Line::Clients { .. } => None,
             })
             .unwrap_or(0)
     };
     let rank_lines = policy_lines(text).filter_map(|line| match line
     {
         Line::Rank { profile, .. } => Some(profile),
-        Line::Interface { .. } | Line::ShutdownGraceMax(_) => None,
+        Line::Interface { .. } | Line::ShutdownGraceMax(_) | Line::Clients { .. } => None,
     });
     for profile in listed().chain(rank_lines).take(ANSWERS_CHECKED)
     {
         assert_eq!(policy.rank(profile), ranked(profile), "a rank misread");
     }
+    admits_holds(&policy, text);
     Some(policy)
+}
+
+/// A taken policy, of the text `text`, admits a client to a server exactly
+/// when the server's `clients.<profile>` line lists it; checked over the
+/// first names the clients lines hold.
+fn admits_holds(policy: &Policy<'_>, text: &str)
+{
+    let clients_lines = || {
+        policy_lines(text).filter_map(|line| match line
+        {
+            Line::Clients { profile, clients } => Some((profile, clients)),
+            Line::Interface { .. } | Line::Rank { .. } | Line::ShutdownGraceMax(_) => None,
+        })
+    };
+    let candidates = || {
+        clients_lines()
+            .flat_map(|(server, clients)| core::iter::once(server.as_bytes()).chain(words(clients)))
+            .filter_map(|word| core::str::from_utf8(word).ok())
+            .take(ANSWERS_CHECKED)
+    };
+    for server in candidates()
+    {
+        for client in candidates()
+        {
+            let admitted = clients_lines().any(|(profile, clients)| {
+                profile == server && words(clients).any(|listed| listed == client.as_bytes())
+            });
+            assert_eq!(
+                policy.admits(server, client),
+                admitted,
+                "a client admitted against its server's line"
+            );
+        }
+    }
 }
 
 /// How the line `key = value` of image grants reads by the formats
@@ -1305,7 +1811,7 @@ fn check_profile_holds(profile: &Profile<'_>, policy: &Policy<'_>, policy_bytes:
         {
             words(profiles).any(|listed| listed == profile.name.as_bytes())
         }
-        Line::Rank { .. } | Line::ShutdownGraceMax(_) => false,
+        Line::Rank { .. } | Line::ShutdownGraceMax(_) | Line::Clients { .. } => false,
     });
     let refused = profile.start == Start::Boot && bound;
     assert_eq!(
@@ -1396,7 +1902,8 @@ mod tests
 
     // Defect caught: seeds that no longer reach a taken profile of each
     // preset, a restarting server, a policy that binds and ranks, a boot
-    // profile judged against a policy, or grants of several lines and asks,
+    // profile judged against a policy, grants of several lines and asks, a
+    // server's endpoints, a client's uses, or a policy that admits clients,
     // so the fuzz target starts from refusals alone.
     #[test]
     fn the_seeds_reach_each_preset_a_restart_a_binding_policy_and_grants()
@@ -1419,6 +1926,13 @@ mod tests
         assert!(profiles().any(|p| p.restart.is_some()));
         assert!(profiles().any(|p| matches!(p.leader, Leader::App { .. })));
         assert!(profiles().any(|p| p.requires().count() > 0 && p.memory_max.is_some()));
+        assert!(
+            profiles().any(|p| p.endpoints().count() > 1 && p.endpoints().any(|d| d.rights != 0))
+        );
+        assert!(profiles().any(|p| p.uses().count() > 1 && p.uses().any(|u| u.rights != 0)));
+        assert!(pairs.iter().any(|(_, policy)| policy.is_some_and(|policy| {
+            policy.admits("base", "console") && !policy.admits("console", "base")
+        })));
         assert!(pairs.iter().any(|(_, policy)| policy.is_some_and(|policy| {
             policy.interfaces().count() > 1 && policy.rank("console") > 0
         })));

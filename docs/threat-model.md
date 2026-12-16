@@ -175,13 +175,25 @@ service executes as built, since procmgr verified it.
   word count or capability count no row admits is refused with one reply, and its capabilities
   deleted, so a label of one endpoint sent on the other is refused as one it does not serve
   ([ipc-design.md](ipc-design.md) § Request Contract).
-- The view service checks every request on its two endpoints against one constant table,
-  `viewd_labels::TABLE`, through the same gate before any handler runs: the namespace endpoint
-  serves only the namespace protocol, and the request endpoint only `INIT`, on the badge of
-  sessiond's SEND, and `RESOLVE_COMMAND`, on a resolver's, so a request on the wrong endpoint is
-  refused `REQUEST_REFUSED`, and an `INIT` after one that succeeded is refused `ALREADY_INIT`
-  ([services/viewd/docs/ipc-interface.md](../services/viewd/docs/ipc-interface.md);
+- The view service checks every request on its namespace and request endpoints against one
+  constant table, `viewd_labels::TABLE`, through the same gate before any handler runs: the
+  namespace endpoint serves only the namespace protocol, and the request endpoint only `INIT`, on
+  the badge of sessiond's SEND, and `RESOLVE_COMMAND` and `RESOLVE_APP`, on a resolver's, so a
+  request on the wrong endpoint is refused `REQUEST_REFUSED`, and an `INIT` after one that
+  succeeded is refused
+  `ALREADY_INIT` ([services/viewd/docs/ipc-interface.md](../services/viewd/docs/ipc-interface.md);
   `services/viewd`).
+- The view service checks every request on its tmpfs endpoint, which serves the session's in-memory
+  trees, against the fs-driver protocol's constant table, `namespace_protocol::driver::TABLE`,
+  through the same gate before any handler runs: a label, badge kind, rights, word count or
+  capability count no row admits is refused `REQUEST_REFUSED` and its capabilities deleted, a mount
+  label is refused, since no copy of the endpoint is un-badged, and a node id that names no live
+  node of a tree, by its slot's generation, is refused `INVALID_BADGE`. It reads a client's page
+  for `FS_WRITE_MEMORY` once, through a read-only mapping, into its own memory before any byte is
+  written, and hands a client a copy of a file's page for `FS_READ_MEMORY`, never the page the
+  tree keeps, so no client changes a file through a page it was lent or was handed. Every page of
+  the trees is charged to a node of the session, so a client fills only its own session's quota
+  ([services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md); `services/viewd`).
 - sessiond answers the stop calls on a stop endpoint of its own, on which the only SENDs are those
   svcmgr's stop-source list hands a stop-authority holder, received by one thread that takes no
   lock but that of sessiond's tables, which no thread holds across a call, and calls only procmgr
@@ -191,6 +203,15 @@ service executes as built, since procmgr verified it.
   console. A session ranks above every job (`stop_labels::rank_session`), so oomd stops no session
   while a job is listed ([session-supervision.md](session-supervision.md) § Stop Sources;
   `services/sessiond`, `shared/ipc/src/stop_labels.rs`).
+- A server session's declared endpoint is served by the server's leader, which receives its requests
+  with badges sessiond alone mints: each client session's SEND carries the client kind, the rights
+  its profile's `uses` entry names, within those the server's profile declares, and an identity
+  sessiond draws for that client and that endpoint. A session is handed such a SEND only when its
+  profile names the endpoint and the server's owner is its own or image policy admits it, never on a
+  request, and the un-badged original stays in sessiond, so no client reaches a server it was not
+  admitted to or carries a right it was not given. The server gates its labels on those rights
+  (`Badge::grants`) ([session-supervision.md](session-supervision.md) § Per-session endpoints;
+  `services/sessiond`).
 - procmgr's stop, continue, interrupt and observation of a process add no authority class: they are
   served on a process handle, whose holder can already destroy the process, which ends what a stop
   only pauses, on a launcher handle carrying their rights, and on a job-control handle narrowed
@@ -210,11 +231,12 @@ service executes as built, since procmgr verified it.
   launcher carrying `LAUNCHER_RIGHT_DESTROY`, and it is served `INSTALL_VIEW` alone, for a process
   an app's entry made at or below that root and not yet started, and only until its view is
   committed. The view's caps are the installer's to give, so a child's parent never holds its
-  granted table. An install is continued only by an installer of the root that opened it, one root
-  holds at most `INSTALLS_OPEN_MAX` installs open, and a table at most `GRANTED_MAX` entries, so an
-  installer cannot grow procmgr's heap or `CSpace` past what its own subtree's processes bound
-  ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 49,
-  § Label 50; `services/procmgr/src/view_install.rs`, `services/procmgr/process-table/src/view.rs`).
+  granted table unless it holds the installer too, as sessiond does for a session's app leader. An
+  install is continued only by an installer of the root that opened it, one root holds at most
+  `INSTALLS_OPEN_MAX` installs open, and a table at most `GRANTED_MAX` entries, so an installer
+  cannot grow procmgr's heap or `CSpace` past what its own subtree's processes bound
+  ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 49, §
+  Label 50; `services/procmgr/src/view_install.rs`, `services/procmgr/process-table/src/view.rs`).
 - procmgr's session creator is minted only on a create flag from a fatal service or the un-badged
   creator: init, devmgr, vfsd and svcmgr. That set is already trusted, so the flag widens no
   attacker's reach: devmgr, vfsd and svcmgr are fatal services, whose death is system death and
@@ -308,18 +330,21 @@ service executes as built, since procmgr verified it.
 - The `proofs` module of `shared/hwrng-protocol/src/lib.rs` proves `requested_len` on every request
   and, by induction over a reply's words, `decode_reply` and `encode_reply`
   ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
-- `namespace-protocol` (`xtask/fuzz/targets/src/bin/namespace-protocol.rs`) drives
+- - `namespace-protocol` (`xtask/fuzz/targets/src/bin/namespace-protocol.rs`) drives
   `namespace_protocol::property::namespace_protocol_holds` over a server's rights gate (`gate`,
-  `gate_open`), its decode of an `NS_FORWARD` rights word (`forward_start`) and its build of a
+  `gate_open`), the request gate on the fs-driver table (`driver::TABLE`) and that table's decoders
+  (`decode_read`, `decode_read_memory`, `decode_write`, `decode_write_memory`, `decode_named`,
+  `decode_rename`), its decode of an `NS_FORWARD` rights word (`forward_start`) and its build of a
   relayed one (`relay_rights_word`), its decode of an `NS_LOOKUP` path (`validate_name` on each
   component), its answer to the reply of a forwarded walk (`ForwardedWalk`), and a client's decode
   of a lookup reply (`PathWalk::advance`), from the seeds in
   `shared/namespace-protocol/fuzz/namespace-protocol/seeds/`; CI's gating `fuzz` job runs it as it
   runs `hwrng-protocol`.
 - The `proofs` modules of `shared/namespace-protocol` prove the badge decode and the rights gate on
-  every badge and label, the `NS_FORWARD` rights word on every label, badge and word, the answer
-  to every upstream reply of a forwarded walk, the path's cut on every request, the name and path
-  checks by their steps (each character from any scan state, and every name and path to a short
+  every badge and label, the fs-driver table's reading of a badge and its decoders' bounds on every
+  request up to their bounds, the `NS_FORWARD` rights word on every label, badge and word, the
+  answer to every upstream reply of a forwarded walk, the path's cut on every request, the name and
+  path checks by their steps (each character from any scan state, and every name and path to a short
   bound), and a reply's count on every count and its kind on every kind
   ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
 - `ipc` (`xtask/fuzz/targets/src/bin/ipc.rs`) drives `ipc::property::ipc_holds` over a log record's
@@ -343,10 +368,11 @@ service executes as built, since procmgr verified it.
   function word, a `MINT_CLASS_SEND` request's class name, an input event word, the reason a
   `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's three tables, procmgr's
   app and handle tables, a filesystem driver's `ENDPOINT_TABLE` and the view service's
-  `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view service's decode of its `INIT` and
-  `RESOLVE_COMMAND` requests and sessiond's and a resolver's of their answers (`viewd_labels`), a
-  filesystem driver's decode of `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT`
-  (`fs_labels::decode_endpoint`) and vfsd's of their reply (`fs_labels::endpoint_reply`), and the
+  `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view service's decode of its `INIT`,
+  `RESOLVE_COMMAND` and `RESOLVE_APP` requests and sessiond's and a resolver's of their answers
+  (`viewd_labels`), a filesystem driver's decode of `FS_ADD_SESSION_ENDPOINT` and
+  `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's of their reply
+  (`fs_labels::endpoint_reply`), and the
   decoders inside the syscall wrappers: a creator's bootstrap round, its positional slots, its named
   entries and a child's request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's
   ready, class and DMA calls (`shared/ipc/src/devmgr_client.rs`,
@@ -920,15 +946,18 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
 
 ## Sessions and Apps
 
-Implementation status: design intent; not yet implemented, and provisional until v0.13.0
-([#686](https://github.com/kottlerg/seraph/issues/686)), apart from procmgr's creation of a process
-from an app's entry and the identity it records. No session runs from a profile and no program of
-the image is an app: today's session is the operator session, whose leader receives sessiond's
-recipe namespace ([session-supervision.md](session-supervision.md) § Today), and sessiond's handlers
-are § IPC Handlers'. Each mitigation below is planned, under the Issue that builds it, but for the
-part of the first that procmgr builds. [application-model.md](application-model.md),
-[session-supervision.md](session-supervision.md) and [namespace-model.md](namespace-model.md) §
-Views are authoritative for the mechanisms it names.
+Implementation status: partly implemented, and provisional until v0.13.0
+([#686](https://github.com/kottlerg/seraph/issues/686)). Sessions run from image profiles, and each
+session's leader is a program of the image or the app entry its profile names, whose root is the
+session view its view service composes ([session-supervision.md](session-supervision.md) § Today);
+no program of the image is an app, and sessiond's handlers are § IPC Handlers'. Built: procmgr's
+creation of a process from an app's entry and the identity it records, the view service and the
+session view, sessiond's creation of an app leader from the view service's `RESOLVE_APP` answer
+and its install of that leader's view through an installer it mints, the per-session endpoints of
+vfsd, fatfs and the view service, and the budget split. Each mitigation below says which of its
+parts are built; the rest is planned, under the Issue that builds it.
+[application-model.md](application-model.md), [session-supervision.md](session-supervision.md) and
+[namespace-model.md](namespace-model.md) § Views are authoritative for the mechanisms it names.
 
 **Attacker.** An app a session runs, whose seal verifies under a root the session's `trust` admits,
 acting against the person, the owner or another app: it asks for more than it needs, launches other
@@ -945,7 +974,7 @@ every capability minted for it.
 [signing.md](signing.md) specifies (§ Boot-Chain Signatures). sessiond, the view service and the
 servers of a session's endpoints execute as built.
 
-**Mitigations.** Planned:
+**Mitigations.**
 
 - Identity from trust material: procmgr creates a process from an app's entry only when the seal
   verifies in the app role against the root the creator expects and the identifier and seal hash
@@ -965,8 +994,13 @@ servers of a session's endpoints execute as built.
   process outside that tree, as built
   ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 49,
   § Label 50); planned, the view service holds the installer scoped to the session's process tree
-  ([#2144](https://github.com/kottlerg/seraph/issues/2144)). Until then no service creates an app's
-  child; svctest does, through its `session-launcher` fixture, which installs each child's view.
+  ([#2144](https://github.com/kottlerg/seraph/issues/2144)). Until then sessiond creates a session's
+  app leader and installs its view itself, through an installer it mints over the leader on its
+  session creator and deletes after the commit, so it holds the originals of what it grants the
+  leader, its own named entries and the session's resolver
+  ([services/sessiond/README.md](../services/sessiond/README.md)); no service creates any other
+  app's child, and svctest does, through its `session-launcher` fixture, which installs each
+  child's view.
 - Views under the rules of [namespace-model.md](namespace-model.md) § Views: an entry not granted is
   absent and answers not found; the view service composes each granted entry from its own session
   namespace by path, never from a capability a caller hands it; only `/apps/<identifier>` trees pass
@@ -982,13 +1016,13 @@ servers of a session's endpoints execute as built.
   path ([application-model.md](application-model.md) § Grants; `services/sessiond`;
   [#2145](https://github.com/kottlerg/seraph/issues/2145),
   [#2155](https://github.com/kottlerg/seraph/issues/2155)).
-- Per-session revocation: vfsd, every fs driver, logd, the view service and each server session
-  serve a session on an endpoint made for it, whose original sessiond or vfsd revokes at the
-  session's end ([capability-model.md](capability-model.md) § Per-session endpoint pattern;
-  `services/sessiond`, `services/vfsd`, `services/fs/fat`, `services/logd`, `services/viewd`;
-  [#2137](https://github.com/kottlerg/seraph/issues/2137),
-  [#2159](https://github.com/kottlerg/seraph/issues/2159)). sessiond's endpoints to vfsd and to the
-  view service, and vfsd's to fatfs, are built
+- Per-session revocation: vfsd, every fs driver, logd and the view service serve a session on an
+  endpoint made for it, whose original sessiond or vfsd revokes at the session's end, and each
+  client of a server session holds a SEND from a parent sessiond revokes at the client's end, as
+  built for server sessions ([capability-model.md](capability-model.md) § Per-session endpoint
+  pattern; `services/sessiond`, `services/vfsd`, `services/fs/fat`, `services/logd`,
+  `services/viewd`; [#2159](https://github.com/kottlerg/seraph/issues/2159)). sessiond's endpoints
+  to vfsd and to the view service, and vfsd's to fatfs, are built
   ([services/sessiond/README.md](../services/sessiond/README.md);
   [namespace-composition.md](../services/vfsd/docs/namespace-composition.md) § Per-session driver
   endpoints).
@@ -1023,11 +1057,12 @@ servers of a session's endpoints execute as built.
   `sessiond_config::property::sessiond_config_holds` over an input read as an image profile, image
   policy and image grants, from the seeds in `services/sessiond/config/fuzz/sessiond-config/seeds/`:
   each decoder against the property's own reading of its grammar, each step of its decoder, each
-  value read as each field's, and `check_profile` and `shutdown_grace_ms` on a profile and a policy
-  both taken. The crate's `proofs` modules prove the decoders' steps by induction: each value
-  reader on its short values and its one step, each profile, policy and grants line from any state
-  on each outcome of its value, an ask after any ask, the leader's words, and the profile's end
-  check.
+  value read as each field's, each `endpoints` and `uses` entry, its rights and its list, image
+  policy's admission of clients, and `check_profile` and `shutdown_grace_ms` on a profile and a
+  policy both taken. The crate's `proofs` modules prove the decoders' steps by induction: each
+  value reader on its short values and its one step, each profile, policy and grants line from any
+  state on each outcome of its value, an ask after any ask, the leader's words, the `endpoints`
+  and `uses` entries, rights and lists on their short values, and the profile's end check.
 - Each other decoder the planned mitigations add (the new requests of procmgr, sessiond, vfsd
   and logd) lands with its property, seeds, fuzz target and proof harnesses in the Issue that
   builds it.
@@ -1084,10 +1119,10 @@ configuration role ([signing.md](signing.md)).
   [#2141](https://github.com/kottlerg/seraph/issues/2141),
   [#2156](https://github.com/kottlerg/seraph/issues/2156)).
 - A server session's endpoints serve only sessions of its own owner unless the image or a statement
-  admits another, and each client's badge identity is drawn per (client, endpoint) pair, so two
-  servers cannot correlate a client (`services/sessiond`;
-  [#2137](https://github.com/kottlerg/seraph/issues/2137),
-  [#2157](https://github.com/kottlerg/seraph/issues/2157)).
+  admits another, and each client's badge identity is drawn per (client, endpoint) pair under a key
+  only sessiond holds, so two servers cannot correlate a client, as built for the image's admission
+  (image policy's `clients.<profile>`; `services/sessiond`); a statement's admission is
+  [#2157](https://github.com/kottlerg/seraph/issues/2157).
 - A profile that sets `private_image` keeps its session's text out of the image shared across
   owners, so another owner cannot time its starts through that image, as built (`services/procmgr`,
   `services/sessiond`; [process-lifecycle.md](process-lifecycle.md) § Tree Attributes).

@@ -417,6 +417,12 @@ const ENDPOINT_KINDS: &[&[KindRights]] = &[
             rights: Rights::NONE,
         },
     ],
+    // A server session's declared endpoint: the client, whose rights are
+    // those its server's profile declares, any of the field's.
+    &[KindRights {
+        kind: Kind::CLIENT,
+        rights: Rights::first::<RIGHTS_BITS>(),
+    }],
     // The stopsrc fixture's endpoint, a stop source: the client and the stop
     // kind.
     &[

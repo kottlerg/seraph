@@ -10,8 +10,12 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+# `caps` reads an app leader's granted table.
+process-abi = { workspace = true }
 # `caps` reads the type of each capability it finds by name.
 syscall = { path = "../../../shared/syscall" }
+# `call`, `give` and `probe` speak to an endpoint, and the leader serves one.
+ipc = { path = "../../../shared/ipc" }
 syscall-abi = { path = "../../../abi/syscall" }
 
 [lints]

@@ -338,11 +338,11 @@ pub fn check(volume: &Volume<'_>, holds: &dyn Fn(&str) -> bool, fixtures: Fixtur
     {
         check_set(volume, &image_set, &image_store, Fixtures::None, &mut found);
     }
-    // The pack writes the test sets whenever the sysroot installs the
-    // program their apps' programs copy (`test_sets::PROGRAM_SOURCE`).
-    let source = volume
-        .files
-        .contains_key(&format!("/{}", super::test_sets::PROGRAM_SOURCE));
+    // The pack writes the test sets whenever the sysroot installs every
+    // program their apps' programs copy (`test_sets::SOURCES`).
+    let source = super::test_sets::SOURCES
+        .iter()
+        .all(|path| volume.files.contains_key(&format!("/{path}")));
     for Place { set, store } in PLACES
     {
         let present = volume.files.contains_key(set) || volume.dirs.contains(store);

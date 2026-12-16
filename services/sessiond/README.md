@@ -38,7 +38,7 @@ the image grants under `/system/config/grants/`, whose formats
 [docs/configuration.md](docs/configuration.md) gives. A file procmgr or its decoder refuses is
 logged naming its path and changes nothing; so is a profile image policy refuses, one the set of
 profiles refuses (a `requires` naming no boot profile, or a cycle), and a profile whose leader is an
-app's hidden entry, which no image set yet holds for sessiond to start it from (#2141). Image policy
+app but that names no set to create it from. Image policy
 that cannot be read is logged and taken as empty: no interface opens a profile, every rank is 0, and
 the shutdown grace is clamped to `SHUTDOWN_GRACE_CEILING_MS` less `SHUTDOWN_DESTROY_MARGIN_MS`
 alone. A thread of sessiond's own then starts each profile with `start = boot` in start order, each
@@ -62,28 +62,32 @@ vfsd roots, its view's root and its resolver, so it can show them dead once the 
 and the leaders of an interface registered under `SILENT_NONCE` are given their creator endpoint for
 rounds of their own, which they never ask for, so svctest can show the deadline ending them. Every
 profile of the services layer is led by the fixture `/system/tests/fixtures/programs/leader`
-([services/fixtures/leader/README.md](../fixtures/leader/README.md)).
+([services/fixtures/leader/README.md](../fixtures/leader/README.md)), or, `app-leader`'s, by the
+hidden entry of the services layer's fixtures set whose executable is that fixture's.
 
 For each session sessiond makes three budget nodes with memmgr's `CREATE_SUB_NODE`, outside the
 system reserve: the session's node under its own, capped at the profile's `memory_max`, and under it
 the services node, capped at `services_share`, and the jobs node, capped at the rest
-(`sessiond_config::launch::budget`). It creates the leader on its session creator from the program
-its profile's `leader` names:
+(`sessiond_config::launch::budget`). It then opens the session's vfsd endpoint and starts its view
+service (below), and once the view is composed creates the leader on its session creator, as its
+profile's `leader` names it: a program from its path (`CREATE_FROM_FILE`), or an app's entry from
+the row of the session's sets that names the app (`CREATE_FROM_APP`, below). Either is created
 suspended, contained, charged to the jobs node, at priority 5 with a band ceiling of 5, with the
 interface's queue as its death relay when an interface opened it, and from a private image of its
-program when the profile sets `private_image` (`CREATE_PRIVATE_IMAGE`, which procmgr records on
-the leader's tree, so every process of the session is loaded from a private image). It marks the
-leader a job root with procmgr's `CONFIGURE_TREE` on the same session creator, with the no-opt-out
-mark when the profile sets `debug_opt_out = no`, so procmgr refuses `DECLARE_NO_DEBUG` and
-`DECLARE_NO_CORE` to every process of the session, and keeps the job root the commit returns in
-the session; a leader the mark refuses is destroyed and the open refused. The interface then hands
-over the leader's three pipes, which sessiond installs with procmgr's `CONFIGURE_PIPE`, and asks
-sessiond to start the session: sessiond hands the leader the root of the session's view with no
-working directory, and starts it. A session started at boot is started at once. The wire exchange
-is [docs/ipc-interface.md](docs/ipc-interface.md)'s.
+program when the profile sets `private_image` (`CREATE_PRIVATE_IMAGE`, which procmgr records on the
+leader's tree, so every process of the session is loaded from a private image). It marks the leader
+a job root with procmgr's `CONFIGURE_TREE` on the same session creator, with the no-opt-out mark
+when the profile sets `debug_opt_out = no`, so procmgr refuses `DECLARE_NO_DEBUG` and
+`DECLARE_NO_CORE` to every process of the session, and keeps the job root the commit returns in the
+session; a leader the mark refuses is destroyed and the open refused. The interface then hands over
+the leader's three pipes, which sessiond installs with procmgr's `CONFIGURE_PIPE`, and asks sessiond
+to start the session: sessiond hands a program leader the root of the session's view with no working
+directory, and starts it; an app leader, whose view was installed at its create, it starts. A
+session started at boot is started at once. The wire exchange is
+[docs/ipc-interface.md](docs/ipc-interface.md)'s.
 
 Each session has a vfsd endpoint of its own, which sessiond opens on vfsd's session minter, its
-`vfsd.sessions` seed, once the leader is made
+`vfsd.sessions` seed, once its budget nodes are made
 ([services/vfsd/docs/vfs-ipc-interface.md](../vfsd/docs/vfs-ipc-interface.md) § Session minter;
 [docs/session-supervision.md](../../docs/session-supervision.md) § Per-session endpoints). sessiond
 creates the endpoint and keeps its original, derives from it a `SEND|GRANT` parent it keeps, and
@@ -101,30 +105,49 @@ mount at once: when it shows the mount gone or a loss since, a boot start refuse
 mount's return, its restart not charged; when it shows the mount there, as while its driver
 restarts, the end is charged to the profile's restarts. Every capability vfsd mints for the session
 descends from the parent, so the revoke of the parent at the session's end kills each of them
-wherever it went. sessiond opens no session that uses owner storage, which every profile does, while
-no mount is at `/data/owners`: it watches the mount on a Notification of its own (`WATCH_OWNERS`),
-reads vfsd's state of it (`OWNERS_STATE`) at start and at each notice, refuses such an open
-`OWNERS_ABSENT` and holds such a boot start until vfsd reports the mount there again. When vfsd
-reports the mount lost, sessiond hangs up every session that holds owner storage: it posts
-`HANGUP_CODE` to the leader through procmgr's `INTERRUPT`, and ends the session once its profile's
-`hangup_grace` has passed.
+wherever it went. sessiond opens no session that uses owner storage, as every profile but one with
+`persist = none` does, while no mount is at `/data/owners`: it watches the mount on a Notification
+of its own (`WATCH_OWNERS`), reads vfsd's state of it (`OWNERS_STATE`) at start and at each notice,
+refuses such an open `OWNERS_ABSENT` and holds such a boot start until vfsd reports the mount there
+again. When vfsd reports the mount lost, sessiond hangs up every session that holds owner storage:
+it posts `HANGUP_CODE` to the leader through procmgr's `INTERRUPT`, and ends the session once its
+profile's `hangup_grace` has passed.
 
 Each session has a view service of its own ([services/viewd/README.md](../viewd/README.md);
 [docs/session-supervision.md](../../docs/session-supervision.md) § A session's services), which
 sessiond creates on the session creator once the session's vfsd root is minted, contained, in the
 session's services node and from `/system/services/viewd` (`src/view.rs`). sessiond creates its
-two endpoints, the request endpoint and the namespace endpoint, and keeps their originals; gives it
-the request endpoint's RECV and the namespace endpoint by name in one named round; installs the
+three endpoints, the request endpoint, the namespace endpoint and the tmpfs endpoint, and keeps
+their originals; gives it the request endpoint's RECV and the namespace and tmpfs endpoints by name
+in one named round; installs the
 session's vfsd root as its namespace root; and starts it. The round is served on an endpoint of its
 own, the view round endpoint, by a thread of its own, since the opening thread holds its caller's
-reply and a receive of its own would release that caller. The opening thread then sends `INIT`,
-with the profile's sets and view flags and a copy of the owner root, bounded by `INIT_TIMEOUT_MS`
+reply and a receive of its own would release that caller. Before it sends `INIT`, sessiond makes the
+session-scratch node under the jobs node, with a max of `sessiond_config::launch::scratch_quota`
+of the jobs node's (`src/scratch.rs`), which it releases with the session's other nodes. The
+opening thread then sends `INIT`, with the profile's sets and view flags, charge-only handles of
+the session-scratch node and the jobs node, and a copy of the owner root, or, for a profile with
+`persist = none`, no owner root and `VIEW_OWNER_IN_MEMORY`, bounded by `INIT_TIMEOUT_MS`
 from the view service's start: the root its answer carries is the leader's namespace root, and a
-SEND on the request endpoint, badged as a resolver, is the leader's `viewd.resolver`, which its
-rounds carry after its vfsd root. A view service not made or not answering refuses the open
-`CREATE_FAILED`, and is destroyed. sessiond observes it under the session's bootstrap identity,
-which no session key is, so its death queue tells its end from the leader's; its end hangs up the
-session.
+SEND on the request endpoint, badged as a resolver, is the leader's `viewd.resolver`, which a
+program leader's rounds carry after its vfsd root. A view service not made or not answering refuses
+the open `CREATE_FAILED`, and is destroyed. sessiond observes it under the session's bootstrap
+identity, which no session key is, so its death queue tells its end from the leader's; its end hangs
+up the session.
+
+An app leader is created once the view is composed, from the view's own answer. sessiond sends the
+view service `RESOLVE_APP` with the profile's identifier and entry on the resolver, bounded by
+`RESOLVE_TIMEOUT_MS`; the answer is the app block of the row of the session's sets that names the
+app, with its store directory and, for an interpreted entry, its interpreter's. sessiond creates the
+leader from it with `CREATE_FROM_APP` on the session creator, whose rights take a hidden entry
+(`HIDDEN_ENTRY`), with no argv, since procmgr records its entry on it (`QUERY_IDENTITY`) and an
+interpreted entry's create carries four caps without one, and at once installs its view: it mints a
+view installer over the leader (`MINT_VIEW_INSTALLER`), installs the view's root, a copy of the
+app's store directory as its bundle, and by name its own named entries and the session's resolver as
+its granted table (`INSTALL_VIEW`), commits the view and deletes the installer. procmgr serves an
+app's launcher handle no `CONFIGURE_CREATOR`, so an app leader takes no named rounds and holds no
+vfsd root: its root is its view. A leader not resolved, not made or whose view is not installed
+refuses the open `CREATE_FAILED`, and no leader is left.
 
 The leader takes its named capabilities in bootstrap rounds (`ipc::bootstrap`, named rounds) on a
 third endpoint, the bootstrap endpoint, which sessiond creates at start. For each session sessiond
@@ -145,19 +168,19 @@ or when pwrmgr ends every session before a power-off or reset (`END_SESSIONS`, t
 restarts no session, until pwrmgr finds the power-off or reset did not take effect
 (`RESUME_SESSIONS`). The shutdown step posts `TERMINATE_CODE` to each started leader through
 procmgr's `INTERRUPT`, which destroys a leader that takes no upcall, waits for the sessions to end
-up to the longest shutdown grace of their profiles from the step's start (`hangup_grace`, clamped
-to image policy's `shutdown_grace_max` and to the ceiling less `SHUTDOWN_DESTROY_MARGIN_MS`, the
-time kept for the destroys and the answer), and then ends every session left. sessiond observes the
+up to the longest shutdown grace of their profiles from the step's start (`hangup_grace`, clamped to
+image policy's `shutdown_grace_max` and to the ceiling less `SHUTDOWN_DESTROY_MARGIN_MS`, the time
+kept for the destroys and the answer), and then ends every session left. sessiond observes the
 leader's end through procmgr's `OBSERVE`, which posts it to a death queue with the session's key as
 the correlator; a stop or a continue of the leader ends nothing. It observes the interface's end
 through the end queue the interface registered on itself with procmgr and handed sessiond the
 receive right of. At the end it destroys the leader, which procmgr does with every process below it
 and then posts the leader's end to the relay, destroys the view service and revokes and deletes its
-two endpoints' originals, revokes the parent of the session's vfsd capabilities, and releases the
-session's nodes. The end thread then tells vfsd of the session's end
-(`END_SESSION`), which can wait on the session's open files, and deletes the endpoint's original,
-so no other thread waits on vfsd at a session's end. sessiond's own death
-ends every session, since svcmgr creates it contained.
+three endpoints' originals, releases the session-scratch node, revokes the parent of the session's
+vfsd capabilities, and releases the session's nodes. The end thread then tells vfsd of the session's
+end (`END_SESSION`), which can wait on the session's open files, and deletes the endpoint's
+original, so no other thread waits on vfsd at a session's end. sessiond's own death ends every
+session, since svcmgr creates it contained.
 
 sessiond is the stop source of the program class
 ([docs/session-supervision.md](../../docs/session-supervision.md) § Stop Sources). Through the
@@ -202,6 +225,43 @@ profiles and spaces (design intent; not yet implemented,
 
 ---
 
+## Server endpoints
+
+A server profile declares the endpoints its sessions serve in `endpoints`, each with the rights a
+client's badge on it may carry, and a profile names each endpoint its sessions are clients of in
+`uses`, with the rights their badges carry, within the declared ones
+([docs/configuration.md](docs/configuration.md)). An endpoint serves only sessions of its server's
+own owner, and image policy's `clients.<profile>` admits the profiles it names, of other owners, as
+clients of `<profile>`'s endpoints: the set of profiles refuses, logged, a profile one of whose
+uses no taken server admitting it declares
+([docs/session-supervision.md](../../docs/session-supervision.md) § Per-session endpoints).
+
+At start sessiond creates each endpoint a taken profile declares and holds its original for the
+profile, across the profile's sessions and their restarts. When it opens a session, before the
+leader starts, it derives for the session's entry a receive-only parent on each endpoint the
+profile declares, and a `SEND|GRANT` parent on each endpoint the profile uses, badged with the
+client kind, the rights the `uses` entry names and an identity sessiond draws for that session and
+endpoint (`ipc::badge`). The leader receives a copy of each in its named rounds, after sessiond's
+entries and its vfsd root: the receive side under `:<endpoint>`, the SEND under
+`<profile>:<endpoint>` (`src/endpoints.rs`). An identity is a keyed permutation of a counter
+over 48 bits (`sessiond_table::identity`), whose key sessiond draws from the kernel's random source
+at start: no identity repeats within an instance, none is 0, and two servers cannot link the
+identities of one client without the key. When the key cannot be drawn sessiond makes no endpoint
+and logs it, and a parent it cannot derive is logged and left out of the rounds.
+
+At a session's end sessiond revokes and deletes each parent its entry holds, which removes the
+leader's copy and every capability derived from it, wherever it went: a copy of a client's SEND
+that the client gave its server dies with the client's session. When a session of a server profile
+ends and the profile will not start again, its restarts spent or the shutdown step begun, sessiond
+closes the profile: it marks it closed, then revokes and deletes the originals, which ends every
+client's SEND, and gives no session opened after a capability on them; a client's parent derived
+while the close runs is revoked by the thread that derived it once it finds the mark. A client
+opened before the close whose leader takes its rounds after it receives the rest of its named
+capabilities without that SEND. A server's restart keeps the originals, so its clients' SENDs
+reach its next session.
+
+---
+
 ## Source Layout
 
 ```
@@ -217,6 +277,7 @@ sessiond/
 │       ├── profile.rs     # The profile decoder: Profile, its line step and its end check
 │       ├── policy.rs      # The image policy decoder, check_profile, the shutdown grace clamp
 │       ├── grants.rs      # The image grants decoder: Grants, its line step, an entry's grant
+│       ├── endpoints.rs   # The endpoints and uses fields: rights, declared and used entries
 │       ├── set.rs         # The rules over the set of profiles, the boot profiles' start order
 │       ├── launch.rs      # A session's budget nodes and its leader's create options
 │       └── property.rs    # The decoders' property (test, kani and fuzzing builds only)
@@ -236,17 +297,21 @@ sessiond/
 │   ├── main.rs            # Startup, the threads and their locks, the dispatch of each endpoint
 │   ├── owners.rs          # The report of the profiles' owners and the owner registry at start
 │   ├── calls.rs           # The calls to procmgr and memmgr, on the calling thread's IPC buffer
+│   ├── endpoints.rs       # Server-session endpoints: their originals, each session's parents
 │   ├── headroom.rs        # sessiond's CSpace held above its low-water mark of free slots
 │   ├── profiles.rs        # The read of the profiles, image policy and grants at start
 │   ├── rounds.rs          # The leaders' named rounds and their deadline
+│   ├── scratch.rs         # The session-scratch node under the jobs node, its charge handles
 │   ├── service.rs         # The sessions' open, boot and restart paths, shutdown, deaths, owners
 │   ├── stop.rs            # The list and stop paths of the stop thread
 │   ├── vfsd.rs            # The session minter: each session's endpoint and root, its end, owners
-│   └── view.rs            # Each session's view service: its endpoints, its round, INIT, its end
+│   └── view.rs            # Each session's view service: endpoints, round, INIT, RESOLVE_APP, end
 └── table/                 # Slot tables, candidate keys, the paging of the list (host-tested)
     ├── Cargo.toml
     └── src/
         ├── lib.rs         # Candidate keys, bootstrap identities, the list's paging, session names
+        ├── held.rs        # A session's parents on server-session endpoints, its named entries
+        ├── identity.rs    # Clients' badge identities: a keyed permutation of a counter
         ├── slots/         # The growing slot table, with pins and retired entries
         └── tables.rs      # The session and interface tables, quota, reserve, rounds, owners
 ```
@@ -278,14 +343,17 @@ memmgr's endpoint, procmgr's, the log endpoint and the namespace root come in th
 `table/`'s host tests cover the slot tables, their generations and growth, the pins that hold a
 retired entry until its last user is done (from many threads at once), the quota and the console
 reserve, the keys of sessions and jobs, the paging of the candidate list, the session names, and the
-leaders' rounds: the windows a session's rounds take, the end that takes its SEND, and the deadlines
-armed, found and expired; and owner storage: vfsd's reports read as a loss or a return, the starts
-held while it is absent, and the hangup's grace. `config/`'s host tests cover each key of a profile
-and of image policy, its default and its refusals, the rules that span keys, the boot profile an
-interface lists, the clamp of the shutdown grace, each refusal of image grants and the grant of an
-entry, the rules over the set of profiles and the start order, the budget split and the leader's
-create options; the crate is `no_std` with no allocation, its property is fuzzed by the
-`sessiond-config` target and proved by the Kani harnesses of each module's `proofs`
+leaders' rounds: the windows a session's rounds take, its held capabilities on server-session
+endpoints counted after the entries every leader takes, the end that takes its SEND, and the
+deadlines armed, found and expired; the restarts a server's close waits for; the identities of
+clients' badges, nonzero, never repeated and none past 48 bits; and owner storage: vfsd's reports
+read as a loss or a return, the starts held while it is absent, and the hangup's grace. `config/`'s
+host tests cover each key of a profile and of image policy, its default and its refusals, the rules
+that span keys, the boot profile an interface lists, the clamp of the shutdown grace, each refusal
+of image grants and the grant of an entry, the rules over the set of profiles (a `uses` entry served
+by no admitting server among them) and the start order, the budget split and the leader's create
+options; the crate is `no_std` with no allocation, its property is fuzzed by the `sessiond-config`
+target and proved by the Kani harnesses of each module's `proofs`
 ([docs/testing.md](../../docs/testing.md#fuzzing) § Fuzzing, § Bounded verification). xtask's host
 tests decode every profile and image policy the repository ships as sessiond does. svctest's
 `sessiond_profiles` phase reads from sessiond's log that it refused the services layer's three
@@ -306,11 +374,15 @@ end, a session's vfsd root that serves vfsd's tree, its owner root that serves i
 directory, and its view, whose root lists what the profile gives it and answers an entry it does not
 hold not found, and whose two endpoints each refuse the other's requests, all dead, with a node
 reached through the first, once the session has ended, a session of three sets whose view lists a
-shared command name only under its qualified names and logs the clash and a second root, a job that
+shared command name only under its qualified names and logs the clash and a second root, a session
+led by an app, whose root lists no `programs`, whose granted table holds sessiond's two test
+capabilities and its resolver, and whose resolver answers `RESOLVE_APP`, a job that
 reaches its session's jobs-node max and dies while the view service serves on, and a leader that
-never asks for its rounds, which another session runs beside and the deadline ends. Its `oom_policy`
-phase opens a session whose leader runs a job larger than the `stopsrc` fixture's, and checks that
-oomd stops that job first, then `stopsrc`'s, then the session, then `memhog`
+never asks for its rounds, which another session runs beside and the deadline ends, and a boot
+server's declared endpoint serving two clients under badges of distinct identities, none to an
+operator session, revoked at a client's end and closed at the server's last (§ Server endpoints).
+Its `oom_policy` phase opens a session whose leader runs a job larger than the `stopsrc` fixture's,
+and checks that oomd stops that job first, then `stopsrc`'s, then the session, then `memhog`
 ([services/svctest/README.md](../svctest/README.md)). Its unmount phases show sessiond refusing an
 open `OWNERS_ABSENT` once `/data/owners` is unmounted or torn down, hanging up a session opened
 before the unmount, and opening one again once it is mounted. `cargo xtask test terminal` drives the
@@ -333,7 +405,8 @@ and its Kani proofs cover the owner registry's format and rules
 | [docs/filesystem-layout.md](../../docs/filesystem-layout.md) | § Owners: owners and their identifiers |
 | [docs/session-supervision.md](../../docs/session-supervision.md) | Sessions, sessiond, attribution, stop sources |
 | [services/vfsd/docs/vfs-ipc-interface.md](../vfsd/docs/vfs-ipc-interface.md) | § Session minter: `OPEN_SESSION`, `PATH_ROOT`, `END_SESSION`, the owners watch |
-| [services/procmgr/docs/ipc-interface.md](../procmgr/docs/ipc-interface.md) | `CREATE_PROCESS`, `CONFIGURE_PIPE`, `CONFIGURE_NAMESPACE`, `CONFIGURE_TREE`, `LIST_JOBS`, `DESTROY_JOB`, `REGISTER_END_QUEUE` |
+| [services/procmgr/docs/ipc-interface.md](../procmgr/docs/ipc-interface.md) | `CREATE_PROCESS`, `CREATE_FROM_APP`, `MINT_VIEW_INSTALLER`, `INSTALL_VIEW`, `CONFIGURE_PIPE`, `CONFIGURE_NAMESPACE`, `CONFIGURE_TREE`, `LIST_JOBS`, `DESTROY_JOB`, `REGISTER_END_QUEUE` |
+| [services/viewd/docs/ipc-interface.md](../viewd/docs/ipc-interface.md) | `INIT`, `RESOLVE_APP` |
 | [services/memmgr/docs/ipc-interface.md](../memmgr/docs/ipc-interface.md) | § Node Handles |
 | [services/svcmgr/docs/service-definitions.md](../svcmgr/docs/service-definitions.md) | `provides`, `stop_source`, `stop_endpoint`, `reserve` |
 | [services/oomd/docs/operation.md](../oomd/docs/operation.md) | The stop sources and the order oomd stops in |

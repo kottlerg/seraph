@@ -18,7 +18,9 @@
 //!
 //! Every program file of a test app is a copy of the body of the installed
 //! `program-modes` fixture, which a test app's argument runs in its `app`
-//! mode: it reports its identity and creates from the apps it names.
+//! mode: it reports its identity and creates from the apps it names; the
+//! leader app's is the installed `leader` fixture's, which sessiond runs as
+//! the leader of the services layer's `app-leader` profile.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -42,6 +44,15 @@ use crate::util::step;
 /// The installed program every test app's program files copy, relative to
 /// the sysroot.
 pub const PROGRAM_SOURCE: &str = "system/tests/fixtures/programs/program-modes";
+
+/// The installed program the leader app's executable copies, relative to the
+/// sysroot: the services layer's session leader, which the build installs
+/// beside [`PROGRAM_SOURCE`].
+pub const LEADER_SOURCE: &str = "system/tests/fixtures/programs/leader";
+
+/// The installed programs the test apps copy, relative to the sysroot: the
+/// test sets are written only into a sysroot that installs every one.
+pub const SOURCES: [&str; 2] = [PROGRAM_SOURCE, LEADER_SOURCE];
 
 /// The version every test app's seal carries.
 const VERSION: &str = "1";
@@ -370,9 +381,9 @@ impl Signing<'_>
 }
 
 /// Write every test set into the sysroot at `sysroot`, signed by `signer`
-/// for `arch`; returns how many sets were written. With no installed
-/// `program-modes` (a build of some components alone) the test sets are
-/// removed and none is written.
+/// for `arch`; returns how many sets were written. Without every program of
+/// [`SOURCES`] installed (a build of some components alone) the test sets
+/// are removed and none is written.
 ///
 /// # Errors
 ///
@@ -380,8 +391,7 @@ impl Signing<'_>
 pub fn pack_test_sets(signer: &Signer, sysroot: &Path, arch: Arch) -> Result<usize>
 {
     let dir = sysroot.join(tests_dir());
-    let source = sysroot.join(PROGRAM_SOURCE);
-    if !source.is_file()
+    if !SOURCES.iter().all(|source| sysroot.join(source).is_file())
     {
         if dir.exists()
         {
@@ -389,14 +399,19 @@ pub fn pack_test_sets(signer: &Signer, sysroot: &Path, arch: Arch) -> Result<usi
         }
         return Ok(0);
     }
+    let source = sysroot.join(PROGRAM_SOURCE);
     let bytes = fs::read(&source).with_context(|| format!("reading {}", source.display()))?;
     let body = signing::body_of(&bytes)?.to_vec();
+    let leader_source = sysroot.join(LEADER_SOURCE);
+    let leader_bytes =
+        fs::read(&leader_source).with_context(|| format!("reading {}", leader_source.display()))?;
+    let leader = signing::body_of(&leader_bytes)?;
     let signing = Signing {
         signer,
         pin: signer.root_pin()?,
         arch,
     };
-    let fixtures = fixtures_set(&signing, &body)?;
+    let fixtures = fixtures_set(&signing, &body, leader)?;
     let composition = composition_set(&signing, &body, &fixtures)?;
     let programs = programs_set(&signing, &body)?;
     for (place, packed) in PLACES.into_iter().zip([fixtures, composition, programs])
@@ -442,13 +457,13 @@ fn write_test_set(signer: &Signer, sysroot: &Path, place: Place, packed: &Packed
     Ok(())
 }
 
-/// The fixtures set: the apps svctest's procmgr phases launch, then the
-/// refusal fixtures.
+/// The fixtures set: the apps svctest's procmgr phases launch, the leader
+/// app, whose executable is `leader`, then the refusal fixtures.
 ///
 /// # Errors
 ///
 /// Those of the packer and of [`write_refusals`].
-fn fixtures_set(signing: &Signing<'_>, body: &[u8]) -> Result<PackedSet>
+fn fixtures_set(signing: &Signing<'_>, body: &[u8], leader: &[u8]) -> Result<PackedSet>
 {
     let mut set = PackedSet::new();
     let mut apps = SetApps {
@@ -465,6 +480,9 @@ fn fixtures_set(signing: &Signing<'_>, body: &[u8]) -> Result<PackedSet>
     });
     let mut hidden = entry(catalogue::HIDDEN_ENTRY, "bin/hidden", Presents::None);
     hidden.entry.hidden = true;
+    let leader_exec = format!("bin/{}", catalogue::LEADER_ENTRY);
+    let mut leader_entry = entry(catalogue::LEADER_ENTRY, &leader_exec, Presents::None);
+    leader_entry.entry.hidden = true;
     let second_exec = format!("bin/{}", catalogue::SECOND_ENTRY);
     // The interpreter precedes the app whose entry names it.
     let specs = [
@@ -492,6 +510,12 @@ fn fixtures_set(signing: &Signing<'_>, body: &[u8]) -> Result<PackedSet>
                 entry(catalogue::SHOWN_ENTRY, "bin/hidden", Presents::None),
             ],
             vec![program("bin/hidden", body)],
+        ),
+        test_app(
+            catalogue::LEADER_APP,
+            &[],
+            &[leader_entry],
+            vec![program(&leader_exec, leader)],
         ),
         test_app(
             catalogue::SECOND_APP,

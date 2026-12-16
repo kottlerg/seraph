@@ -2796,13 +2796,18 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
     let (first, second) = bytes.split_at(cut);
     viewd_resolve_round_trip_holds(first);
     viewd_resolve_round_trip_holds(bytes);
+    viewd_resolve_app_round_trip_holds(first, second);
     let paths = [first, second];
     viewd_init_round_trip_holds(
         msg.word(0) & crate::viewd_labels::VIEW_FLAGS,
         paths
             .get(..usize::from(byte(shape, 0)) % 3)
             .unwrap_or_default(),
-        msg.caps().first().copied(),
+        [
+            msg.caps().first().copied().unwrap_or(0),
+            msg.caps().get(1).copied().unwrap_or(0),
+        ],
+        msg.caps().get(2).copied(),
     );
     rights_intersect_holds(
         u16::from_le_bytes([byte(shape, 2), byte(shape, 3)]),
@@ -2821,8 +2826,10 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
 /// [`viewd_replies_hold`]'s.
 pub(crate) fn viewd_requests_hold(msg: &IpcMessage, badge: u64)
 {
+    use crate::procmgr_labels::{CREATE_APP_ENTRY_MAX, CREATE_APP_IDENTIFIER_MAX};
     use crate::viewd_labels::{
-        COMMAND_NAME_MAX, SET_PATH_MAX, TABLE, VIEW_FLAGS, ViewOp, decode_init, decode_resolve,
+        COMMAND_NAME_MAX, SET_PATH_MAX, TABLE, VIEW_FLAGS, VIEW_OWNER_IN_MEMORY, ViewOp,
+        decode_init, decode_resolve, decode_resolve_app,
     };
     let sent = IpcMessage { badge, ..*msg };
     let Ok(admitted) = gate::gate_with(&TABLE, &sent, |_| {})
@@ -2848,11 +2855,21 @@ pub(crate) fn viewd_requests_hold(msg: &IpcMessage, badge: u64)
                 && request.flags & !VIEW_FLAGS == 0
                 && count == sent.word(1)
                 && at == sent.word_count()
-                && request.owner_root == sent.caps().first().copied()
+                && sent.caps().first() == request.charges.first()
+                && sent.caps().get(1) == request.charges.get(1)
+                && request.owner_root == sent.caps().get(2).copied()
+                && !(request.flags & VIEW_OWNER_IN_MEMORY != 0 && request.owner_root.is_some())
         }),
         ViewOp::Resolve => decode_resolve(&admitted).map(|name| {
             view_block_at(&sent, 0, COMMAND_NAME_MAX)
                 .is_some_and(|(block, next)| same(block, name) && next == sent.word_count())
+        }),
+        ViewOp::ResolveApp => decode_resolve_app(&admitted).map(|(identifier, entry)| {
+            view_block_at(&sent, 0, CREATE_APP_IDENTIFIER_MAX).is_some_and(|(block, next)| {
+                same(block, identifier)
+                    && view_block_at(&sent, next, CREATE_APP_ENTRY_MAX)
+                        .is_some_and(|(block, end)| same(block, entry) && end == sent.word_count())
+            })
         }),
         ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward => Ok(true),
     };
@@ -2880,13 +2897,18 @@ fn view_block_at(req: &IpcMessage, at: usize, max: usize) -> Option<(&[u8], usiz
     padding.iter().all(|&b| b == 0).then_some((name, next))
 }
 
-/// An `INIT` of `flags`, `sets` and `owner_root` that
+/// An `INIT` of `flags`, `sets`, `charges` and `owner_root` that
 /// `viewd_labels::InitRequest::new` takes is admitted on sessiond's badge
 /// and read back as it was built.
-pub(crate) fn viewd_init_round_trip_holds(flags: u64, sets: &[&[u8]], owner_root: Option<u64>)
+pub(crate) fn viewd_init_round_trip_holds(
+    flags: u64,
+    sets: &[&[u8]],
+    charges: [u64; 2],
+    owner_root: Option<u64>,
+)
 {
     use crate::viewd_labels::{InitRequest, SESSIOND_BADGE, TABLE, decode_init, init_message};
-    let Some(request) = InitRequest::new(flags, sets, owner_root)
+    let Some(request) = InitRequest::new(flags, sets, charges, owner_root)
     else
     {
         return;
@@ -2899,6 +2921,7 @@ pub(crate) fn viewd_init_round_trip_holds(flags: u64, sets: &[&[u8]], owner_root
         gate::gate_with(&TABLE, &msg, |_| {}).is_ok_and(|admitted| {
             decode_init(&admitted).is_ok_and(|read| {
                 read.flags == flags
+                    && read.charges == charges
                     && read.owner_root == owner_root
                     && read.sets().count() == sets.len()
                     && read
@@ -2937,6 +2960,38 @@ pub(crate) fn viewd_resolve_round_trip_holds(name: &[u8])
             decode_resolve(&admitted).is_ok_and(|read| same_bytes(read, name))
         }),
         "a RESOLVE_COMMAND was not read back as it was built"
+    );
+}
+
+/// A `RESOLVE_APP` of `identifier` and `entry` is built exactly when both
+/// are in range, admitted on a launcher's badge and read back as it was
+/// built.
+pub(crate) fn viewd_resolve_app_round_trip_holds(identifier: &[u8], entry: &[u8])
+{
+    use crate::procmgr_labels::{CREATE_APP_ENTRY_MAX, CREATE_APP_IDENTIFIER_MAX};
+    use crate::viewd_labels::{RESOLVER_BADGE, TABLE, decode_resolve_app, resolve_app_message};
+    let in_range = |name: &[u8], max: usize| !name.is_empty() && name.len() <= max;
+    let Some(msg) = resolve_app_message(identifier, entry)
+    else
+    {
+        assert!(
+            !in_range(identifier, CREATE_APP_IDENTIFIER_MAX)
+                || !in_range(entry, CREATE_APP_ENTRY_MAX),
+            "a RESOLVE_APP of names in range was not built"
+        );
+        return;
+    };
+    let msg = IpcMessage {
+        badge: RESOLVER_BADGE,
+        ..msg
+    };
+    assert!(
+        gate::gate_with(&TABLE, &msg, |_| {}).is_ok_and(|admitted| {
+            decode_resolve_app(&admitted).is_ok_and(|(read_identifier, read_entry)| {
+                same_bytes(read_identifier, identifier) && same_bytes(read_entry, entry)
+            })
+        }),
+        "a RESOLVE_APP was not read back as it was built"
     );
 }
 
@@ -6249,15 +6304,15 @@ mod tests
         );
     }
 
-    // Defect caught: seeds that no longer reach the view service's INIT and
-    // RESOLVE_COMMAND decoders on their kinds, a node cap's row, or its
+    // Defect caught: seeds that no longer reach the view service's INIT,
+    // RESOLVE_COMMAND and RESOLVE_APP decoders on their kinds, a node cap's row, or its
     // answers, so the search starts from no input they read.
     #[test]
     fn the_seeds_reach_the_view_service_rows_and_decoders()
     {
         use crate::viewd_labels::{
             InitAnswer, RESOLVER_BADGE, ResolveAnswer, SESSIOND_BADGE, TABLE, ViewOp, decode_init,
-            decode_resolve,
+            decode_resolve, decode_resolve_app,
         };
         let seeds: Vec<IpcMessage> = named_seeds()
             .iter()
@@ -6271,6 +6326,7 @@ mod tests
                     {
                         ViewOp::Init => decode_init(&admitted).is_ok(),
                         ViewOp::Resolve => decode_resolve(&admitted).is_ok(),
+                        ViewOp::ResolveApp => decode_resolve_app(&admitted).is_ok(),
                         ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward => true,
                     }
             })
@@ -6284,6 +6340,11 @@ mod tests
             seeds
                 .iter()
                 .any(|m| admitted(m, RESOLVER_BADGE, ViewOp::Resolve))
+        );
+        assert!(
+            seeds
+                .iter()
+                .any(|m| admitted(m, RESOLVER_BADGE, ViewOp::ResolveApp))
         );
         // `request_gates_hold` reads the badge from `data[0]`.
         assert!(

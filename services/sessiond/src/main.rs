@@ -91,10 +91,12 @@
 //!   before memory runs short.
 
 mod calls;
+mod endpoints;
 mod headroom;
 mod owners;
 mod profiles;
 mod rounds;
+mod scratch;
 mod service;
 mod stop;
 mod vfsd;
@@ -187,6 +189,9 @@ struct Sessiond
     /// sessiond's side of vfsd's session minter: each session's vfsd
     /// endpoint, the end queue the end thread drains, and the owners watch.
     vfsd: vfsd::Vfsd,
+    /// The endpoints the taken server profiles declare, and the identities
+    /// of their clients' badges.
+    endpoints: endpoints::Endpoints,
     /// The origin of sessiond's millisecond clock, on which the round
     /// deadlines are kept.
     epoch: Instant,
@@ -432,6 +437,7 @@ impl Sessiond
         {
             std::os::seraph::log!(warn: "/data/owners is not mounted: no profile that uses owner storage starts");
         }
+        let endpoints = endpoints::Endpoints::make(&loaded.records, endpoints::draw_key());
         Some(Self {
             service,
             stop,
@@ -439,6 +445,7 @@ impl Sessiond
             bootstrap,
             named,
             vfsd,
+            endpoints,
             epoch: Instant::now(),
             loaded,
             tables: Mutex::new(tables),
@@ -623,6 +630,8 @@ impl Sessiond
     /// session dies, and the endpoint's original queued for the end thread's
     /// `END_SESSION` (`vfsd::Vfsd::close`); the per-session SEND on the
     /// bootstrap endpoint, revoked first so the leader's copy goes with it,
+    /// the parents of its copies on server-session endpoints, revoked so
+    /// every capability derived from them goes with them,
     /// the leader's handle, main-thread cap and job-root capability, and its
     /// budget nodes, released, the sub-nodes first. vfsd's page of the
     /// session stays charged to the services node until vfsd frees it: a
@@ -644,6 +653,7 @@ impl Sessiond
             let _ = syscall::cap_revoke_all(session.bootstrap);
             let _ = syscall::cap_delete(session.bootstrap);
         }
+        endpoints::release_held(&session.held);
         for cap in [session.handle, session.thread, session.jobs]
         {
             if cap != 0

@@ -884,24 +884,45 @@ view service's resolver (`viewd_labels::RESOLVER_NAME`) endpoints, and reports i
 gone. A copy of a session's vfsd root that sessiond's `HOLD_ROOTS` gives serves vfsd's root
 directory, and `system` resolves on it; the copy of its owner root it gives beside it serves a
 directory on which `system` does not resolve. The copy of the session's view root it gives third
-lists `apps`, `commands`, `files`, `settings`, `system` and `programs`, the operator profile's view;
-`files` on it is the owner's directory, and `data`, which the session does not hold, is not found; a
-namespace request on the copy of the resolver it gives fourth, and `RESOLVE_COMMAND` on the view's
-root, are each refused `REQUEST_REFUSED` with `Refusal::WrongKind`. Once the leader's exit has ended
-the session, none of the four copies nor the node reached through the first answers `NS_STAT` within
-5 s, and `HOLD_ROOTS` of the ended key replies `NO_SESSION`. A session of the `composed` profile,
-whose sets are the image set and both of the services layer's test sets, has the view service log
-the clash of the command name `identity`, which the fixtures set's identity app and the composition
-set's twin both export, and the composition set's row of the identity app under a second root
-refused, read through `caps[6]` within 5 s; its `/commands` lists `test.seraph.identity:identity`
-and `test.seraph.composition.twin:identity` and not `identity`, and a lookup of
+lists `apps`, `commands`, `files`, `settings`, `system`, `programs`, `temp`, `runtime` and
+`scratch`, the operator profile's view; `files` on it is the owner's directory, and `data`, which
+the session does not hold, is not found; a namespace request on the copy of the resolver it gives
+fourth, and `RESOLVE_COMMAND` on the view's root, are each refused `REQUEST_REFUSED` with
+`Refusal::WrongKind`. Once the leader's exit has ended the session, none of the four copies nor the
+node reached through the first answers `NS_STAT` within 5 s, and `HOLD_ROOTS` of the ended key
+replies `NO_SESSION`. A session of the `composed` profile, whose sets are the image set and both of
+the services layer's test sets, has the view service log the clash of the command name `identity`,
+which the fixtures set's identity app and the composition set's twin both export, and the
+composition set's row of the identity app under a second root refused, read through `caps[6]` within
+5 s; its `/commands` lists `test.seraph.identity:identity` and
+`test.seraph.composition.twin:identity` and not `identity`, and a lookup of
 `/apps/test.seraph.identity` asking `READ` and `EXEC` alone, and of `/settings/test.seraph.identity`
-asking `WRITE` alone, is answered. A session of the `jobs-max` profile, whose jobs node holds 16
+asking `WRITE` alone, is answered. A session of the `app-leader` profile is led by the hidden entry
+`leader` of the fixtures set's app `test.seraph.leader`, whose executable is the `leader`
+fixture's: its `ls /` lists `system` and no `programs`, its `look` of that directory answers
+`NotFound`, and its `caps` finds sessiond's two test capabilities and the resolver in its granted
+table, no vfsd root, and no creator endpoint; the session's resolver, which `HOLD_ROOTS`
+gives, answers `RESOLVE_APP` of that entry `SUCCESS` with one cap, and of an identifier or an entry
+no set names `NOT_FOUND`. A session of the `jobs-max` profile, whose jobs node holds 16
 MiB, runs `crashme oom-hold 8192`, which reaches the node's max and dies, and its leader still
 echoes and its view still serves. A leader of an interface registered under
 `sessiond_labels::SILENT_NONCE`, which takes no named rounds, echoes while another session runs and
 ends beside it, and its relay gives `EXIT_KILLED` no sooner than `LEADER_ROUND_DEADLINE_MS` after
-its open, its key `NO_CANDIDATE` after.
+its open, its key `NO_CANDIDATE` after. Two sessions of `echo-client`, whose profile uses the
+endpoint `echo` that the boot server `echo-server` declares and image policy admits it to, each call
+it and are answered with a badge of the client kind, right 0 alone and an identity of each its own;
+an operator session holds no SEND on it and no receive side; a copy of a client's SEND that it gave
+the server is alive while the client runs and dead once its session has ended; and a stop of
+`echo-server`, which has no restart, closes the endpoint: the other client's SEND is gone, a client
+opened before and started after holds its vfsd root and no SEND, and a client opened after holds
+none ([sessiond](../sessiond/README.md) § Server endpoints; `src/phases/session_endpoints.rs`). An
+operator session's leader writes a file in `/temp`, in `/scratch` and in `/runtime` through its
+`write`, reads each back, and each tree lists its own file alone; the `/temp` file removed reads as
+missing. The roots of the three trees, walked to from the view's root, serve a directory while the
+session runs and none answers `NS_STAT` within 5 s of its end. A session of the `scratch` profile,
+`persist = none`, writes and reads back `/files/kept`, and a second session of it reads it as
+missing: its owner storage is its view's, in memory ([viewd](../viewd/docs/tmpfs.md);
+`src/phases/session_scratch.rs`).
 
 The phase's sessions are of the services layer's profiles, which svctest's interface opens by name
 as the interface `remote` of its image policy, its sessions of the `operator` profile unless a step

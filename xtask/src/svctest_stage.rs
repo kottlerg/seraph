@@ -12,7 +12,8 @@
 //! sessiond's svctest recipe is staged over the default one, and the services
 //! layer's image profiles and image policy, from `system/config/sessiond/tests/`,
 //! over the image's ([`stage_profiles`]): each of their sessions is led by
-//! the fixture `/system/tests/fixtures/programs/leader`. A pack of a sysroot
+//! the fixture `/system/tests/fixtures/programs/leader`, or by the test app
+//! whose executable is that fixture's. A pack of a sysroot
 //! so staged writes a services-layer image ([`services_layer`], `crate::layers::Image`), which
 //! holds no file of the programs layer, so the image runs no program.
 //!
@@ -1158,7 +1159,7 @@ mod tests
 
     // Defect caught: a profile of the services layer led by a program, which
     // its image does not hold, or by another binary than the leader fixture
-    // svctest drives; a services layer with no image policy of its own; or
+    // svctest drives or the test app that runs it; a services layer with no image policy of its own; or
     // either sessiond recipe naming a leader in its argv again, so the two
     // would lead sessions differently.
     #[test]
@@ -1185,10 +1186,14 @@ mod tests
                 .filter(|(key, _)| key.trim() == "leader")
                 .map(|(_, value)| value.split_whitespace().collect::<Vec<_>>().join(" "))
                 .collect();
-            assert_eq!(
-                leaders,
-                ["program /system/tests/fixtures/programs/leader"],
-                "{}",
+            let app = format!(
+                "app {} {}",
+                svctest_fixtures::apps::LEADER_APP,
+                svctest_fixtures::apps::LEADER_ENTRY
+            );
+            assert!(
+                leaders == ["program /system/tests/fixtures/programs/leader"] || leaders == [app],
+                "{}: {leaders:?}",
                 path.display()
             );
             profiles = profiles.saturating_add(1);

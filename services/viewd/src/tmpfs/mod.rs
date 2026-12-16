@@ -1,0 +1,419 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/viewd/src/tmpfs/mod.rs
+
+//! The tmpfs backend: the session's in-memory trees, served on the tmpfs
+//! endpoint as a filesystem driver serves its namespace endpoint
+//! (services/viewd/docs/tmpfs.md, services/fs/docs/fs-driver-protocol.md).
+//!
+//! sessiond makes the tmpfs endpoint and keeps its original, and hands viewd
+//! a copy in the named bootstrap round ([`viewd_labels::TMPFS_NAME`]).
+//! `INIT` hands it the charge-only handles of the session-scratch node and
+//! the jobs node; viewd makes the trees ([`pages::Trees`]) and starts one
+//! thread that receives on the endpoint. The view's `/temp`, `/runtime`
+//! and `/scratch` entries are forwarded to the roots of their trees, and a
+//! session that keeps its owner storage in memory has its owner root on the
+//! owner tree's root ([`Tmpfs::root`]).
+//!
+//! Every request passes the request gate on
+//! `namespace_protocol::driver::TABLE` before a handler sees it. The
+//! `NS_*` labels go to `namespace_protocol::dispatch_request` over the
+//! trees ([`backend`]); the `FS_*` labels to the handlers of [`files`]
+//! and [`entries`]. The sessions, opens and held pages are
+//! `fs_session`'s, as every driver keeps them: their records in pages each
+//! session's client pays for. An `FS_READ_MEMORY` hands the client a copy of
+//! the file's page, held until it is released, so a later write never
+//! changes a page a client has mapped.
+//!
+//! # Threads and locks
+//!
+//! One thread serves the endpoint. The trees and the sessions each sit under
+//! a lock, taken sessions first: a released held page gives its copy back to
+//! its tree with the sessions locked (`fs_session::Driver::release_backing`),
+//! so no handler takes the sessions while it holds the trees.
+
+mod backend;
+mod entries;
+mod files;
+pub(crate) mod pages;
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use fs_session::charged::PageWindow;
+use fs_session::sessions::Sessions;
+use fs_session::sweep::SweepSchedule;
+use ipc::IpcMessage;
+use ipc::gate::gate;
+use ipc::serve::{Reply, next_request};
+use namespace_protocol::driver::{self, DriverOp, Holder};
+use namespace_protocol::{NamespaceRights, NodeId, OpenRef};
+
+use self::pages::{OwnerStorage, Pages, Trees};
+
+/// Pages each window of viewd's address space a tmpfs store maps into
+/// reserves at most: the trees' windows bound the pages the trees hold at
+/// once, which their nodes' maxes bound below that.
+const TREE_WINDOW_PAGES: u64 = 1 << 18;
+
+/// Pages the window of the session pages and the window of the session index
+/// each reserve at most.
+const SESSION_WINDOW_PAGES: u64 = 1 << 12;
+
+/// What a success reply left in the reply slot hands the client, undone when
+/// that reply is not delivered, since the client then holds no cap through
+/// which to undo it.
+#[derive(Clone, Copy)]
+enum Undo
+{
+    /// The page an `FS_READ_MEMORY` reply hands over, held on `open` under
+    /// `cookie`: released as `FS_RELEASE_MEMORY` would.
+    Page
+    {
+        open: OpenRef, cookie: u64
+    },
+    /// The open an `FS_OPEN` or create-open reply names: closed.
+    Open(OpenRef),
+    /// The session, by id, an `FS_SESSION` reply names: ended.
+    Session(u64),
+}
+
+/// The tmpfs backend of one session's view.
+pub(crate) struct Tmpfs
+{
+    /// viewd's copy of the tmpfs endpoint: it receives on it and mints the
+    /// node, open and session caps on it.
+    endpoint: u64,
+    trees: Mutex<Trees>,
+    sessions: Mutex<Sessions<Pages>>,
+    /// The page of viewd's address space an `FS_WRITE_MEMORY` maps its
+    /// source page at.
+    copy_va: u64,
+}
+
+impl Tmpfs
+{
+    /// Make the trees on the charge-only handles `charges` (the
+    /// session-scratch node's, then the jobs node's), the owner tree too when
+    /// `owner` keeps the owner storage in memory, served on `endpoint`, and
+    /// start the thread that serves them.
+    /// The `viewd_errors` code otherwise; the handles are then the caller's
+    /// still, and the pages taken stay charged until viewd ends, which the
+    /// refused `INIT` brings.
+    pub(crate) fn start(
+        endpoint: u64,
+        charges: [u64; 2],
+        owner: OwnerStorage,
+    ) -> Result<&'static Self, u64>
+    {
+        let aspace = std::os::seraph::startup_info().self_aspace;
+        let window = |pages| PageWindow::reserve(pages, aspace);
+        let [scratch, jobs] = charges;
+        let trees = Trees::new(
+            Pages::new(window(TREE_WINDOW_PAGES), scratch),
+            Pages::new(window(TREE_WINDOW_PAGES), jobs),
+            owner,
+        )
+        .map_err(|code| {
+            std::os::seraph::log!(error: "tmpfs: the trees were not made, code {code:#x}");
+            ipc::viewd_errors::OUT_OF_MEMORY
+        })?;
+        let copy_va = std::os::seraph::reserve_pages(1)
+            .map(|range| range.va_start())
+            .map_err(|_| ipc::viewd_errors::OUT_OF_MEMORY)?;
+        let tmpfs: &'static Self = Box::leak(Box::new(Self {
+            endpoint,
+            trees: Mutex::new(trees),
+            sessions: Mutex::new(Sessions::new(
+                window(SESSION_WINDOW_PAGES),
+                Pages::new(window(SESSION_WINDOW_PAGES), scratch),
+            )),
+            copy_va,
+        }));
+        std::thread::Builder::new()
+            .spawn(move || tmpfs.serve())
+            .map_err(|e| {
+                std::os::seraph::log!(error: "tmpfs: thread not started: {e}");
+                ipc::viewd_errors::OUT_OF_MEMORY
+            })?;
+        Ok(tmpfs)
+    }
+
+    /// A node cap on the root of tree `id` carrying `rights`: a SEND on the
+    /// tmpfs endpoint badged with the root's node id. `None` when the tree is
+    /// not held or the cap cannot be made.
+    pub(crate) fn root(&self, id: u8, rights: NamespaceRights) -> Option<u64>
+    {
+        let root = self.trees().root(id)?;
+        syscall::cap_derive_badge(
+            self.endpoint,
+            syscall_abi::RIGHTS_EP_SEND_GRANT,
+            namespace_protocol::pack(backend::node_id(root), rights),
+        )
+        .ok()
+    }
+
+    fn trees(&self) -> MutexGuard<'_, Trees>
+    {
+        self.trees.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn sessions(&self) -> MutexGuard<'_, Sessions<Pages>>
+    {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Serve the tmpfs endpoint for viewd's lifetime. A receive that keeps
+    /// failing exits viewd (`ipc::recv_guard`), and sessiond ends the
+    /// session.
+    fn serve(&'static self) -> !
+    {
+        let ipc_buf = std::os::seraph::current_ipc_buf();
+        let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
+        let mut reply = Reply::new();
+        let mut pending: Option<Undo> = None;
+        let mut sweeps = SweepSchedule::new();
+        loop
+        {
+            // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
+            let received = unsafe { next_request(self.endpoint, &mut reply, ipc_buf) };
+            self.settle(&mut pending, &reply);
+            let msg = match received
+            {
+                Ok(msg) => msg,
+                Err(e) =>
+                {
+                    guard.on_failure(e);
+                    continue;
+                }
+            };
+            guard.on_success();
+            pending = self.answer(&msg, &mut sweeps, &mut reply);
+        }
+    }
+
+    /// After the send of the slot's reply: undo `pending` when that reply was
+    /// not delivered, and clear it either way.
+    fn settle(&self, pending: &mut Option<Undo>, reply: &Reply)
+    {
+        if reply.is_set()
+        {
+            return;
+        }
+        let Some(undo) = pending.take()
+        else
+        {
+            return;
+        };
+        if !reply.undelivered()
+        {
+            return;
+        }
+        let mut sessions = self.sessions();
+        match undo
+        {
+            Undo::Page { open, cookie } =>
+            {
+                sessions.release_held(open, cookie, self);
+            }
+            Undo::Open(open) =>
+            {
+                sessions.close(open, self);
+            }
+            Undo::Session(id) =>
+            {
+                sessions.end_session_by_id(id, self);
+            }
+        }
+    }
+
+    /// Answer `msg` into `reply`: what to undo when the reply is not
+    /// delivered.
+    fn answer(
+        &self,
+        msg: &IpcMessage,
+        sweeps: &mut SweepSchedule,
+        reply: &mut Reply,
+    ) -> Option<Undo>
+    {
+        let admitted = match gate(&driver::TABLE, msg)
+        {
+            Ok(admitted) => admitted,
+            Err(refused) =>
+            {
+                reply.set(refused.reply());
+                return None;
+            }
+        };
+        let (node, rights, open) = match driver::holder(&admitted)
+        {
+            // The tmpfs endpoint is no vfsd mount: nothing is served on an
+            // un-badged SEND, which no copy of the endpoint carries.
+            Holder::Service =>
+            {
+                files::reply_keeping_none(&admitted, ipc::fs_errors::UNKNOWN_OPCODE, reply);
+                return None;
+            }
+            Holder::Node(node, rights) => (node, rights, None),
+            Holder::Open(open, rights) =>
+            {
+                let Some(node) = self.sessions().node(open)
+                else
+                {
+                    files::reply_keeping_none(&admitted, ipc::fs_errors::INVALID_BADGE, reply);
+                    return None;
+                };
+                (node, rights, Some(open))
+            }
+        };
+        let request = Request {
+            msg,
+            admitted: &admitted,
+            node,
+            rights,
+        };
+        self.dispatch(&request, open, sweeps, reply)
+    }
+
+    /// `FS_RELEASE_MEMORY` of the copy held under `cookie` on `open`, or
+    /// `FS_CLOSE` of `open` when `cookie` is `None`: `INVALID_BADGE` when
+    /// it names no live open or held copy.
+    fn end_open(&self, open: OpenRef, cookie: Option<u64>, reply: &mut Reply)
+    {
+        let ended = match cookie
+        {
+            Some(cookie) => self.sessions().release_held(open, cookie, self),
+            None => self.sessions().close(open, self),
+        };
+        reply.set_status(
+            if ended
+            {
+                ipc::fs_errors::SUCCESS
+            }
+            else
+            {
+                ipc::fs_errors::INVALID_BADGE
+            },
+        );
+    }
+
+    /// Answer the admitted `request`, on the open `open` when its cap is an
+    /// open cap, by its operation: what to undo when the reply is not
+    /// delivered.
+    fn dispatch(
+        &self,
+        request: &Request<'_, '_>,
+        open: Option<OpenRef>,
+        sweeps: &mut SweepSchedule,
+        reply: &mut Reply,
+    ) -> Option<Undo>
+    {
+        let admitted = request.admitted;
+        match (admitted.op(), open)
+        {
+            (DriverOp::Lookup | DriverOp::Stat | DriverOp::Readdir | DriverOp::Forward, _) =>
+            {
+                namespace_protocol::dispatch_request(
+                    &mut backend::Backend {
+                        trees: &mut self.trees(),
+                    },
+                    request.msg,
+                    self.endpoint,
+                    reply,
+                );
+                None
+            }
+            (DriverOp::Session, None) => self.start_session(request, sweeps, reply),
+            (DriverOp::Open, None) => self.open(request, reply),
+            (DriverOp::Create, None) => self.create(request, reply),
+            (DriverOp::Mkdir, None) =>
+            {
+                self.mkdir(request, reply);
+                None
+            }
+            (DriverOp::Remove, None) =>
+            {
+                self.remove(request, reply);
+                None
+            }
+            (DriverOp::Rename, None) =>
+            {
+                self.rename(request, reply);
+                None
+            }
+            (DriverOp::Read, _) =>
+            {
+                self.read(request, reply);
+                None
+            }
+            (DriverOp::Write, _) =>
+            {
+                self.write(request, reply);
+                None
+            }
+            (DriverOp::WriteMemory, _) =>
+            {
+                self.write_memory(request, reply);
+                None
+            }
+            (DriverOp::Truncate, _) =>
+            {
+                self.truncate(request, reply);
+                None
+            }
+            (DriverOp::ReadMemory, Some(open)) => self.read_memory(request, open, reply),
+            (DriverOp::ReleaseMemory, Some(open)) =>
+            {
+                self.end_open(open, Some(admitted.word(0)), reply);
+                None
+            }
+            (DriverOp::Close, Some(open)) =>
+            {
+                self.end_open(open, None, reply);
+                None
+            }
+            // The gate admits the open's own labels only on an open cap and
+            // the directory labels only on a node cap; a mount's labels only
+            // on the un-badged SEND, refused above.
+            (
+                DriverOp::Session
+                | DriverOp::Open
+                | DriverOp::Create
+                | DriverOp::Mkdir
+                | DriverOp::Remove
+                | DriverOp::Rename
+                | DriverOp::Mount
+                | DriverOp::Unmount,
+                _,
+            )
+            | (DriverOp::ReadMemory | DriverOp::ReleaseMemory | DriverOp::Close, None) =>
+            {
+                files::reply_keeping_none(admitted, ipc::fs_errors::INVALID_BADGE, reply);
+                None
+            }
+        }
+    }
+}
+
+/// An admitted `FS_*` request and what its badge names: the node (an open
+/// cap's open's node) and the rights the badge carries.
+struct Request<'a, 'm>
+{
+    msg: &'a IpcMessage,
+    admitted: &'a ipc::gate::Admitted<'m, DriverOp>,
+    node: NodeId,
+    rights: NamespaceRights,
+}
+
+impl fs_session::Driver for Tmpfs
+{
+    fn release_backing(&self, backing: u64)
+    {
+        self.trees().release_hold(backing);
+    }
+
+    fn fund_headroom(&self) -> bool
+    {
+        pages::hold_headroom()
+    }
+}

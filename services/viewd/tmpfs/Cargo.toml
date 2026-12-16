@@ -9,7 +9,7 @@ publish.workspace = true
 
 # no_std pure logic: the trees of the view service's tmpfs backend, their
 # directories, files and pages, kept in pages a caller's source grants.
-# Host tests, a fuzz target and Kani proofs cover it.
+# Host tests, a model-checked random walk and Kani proofs cover it.
 [lib]
 test = true
 doctest = false

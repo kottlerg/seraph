@@ -889,7 +889,7 @@ impl Tree
                 }
             }
         }
-        let tail = usize::try_from(keep % PAGE_BYTES as u64).unwrap_or(0);
+        let tail = usize::try_from(keep.checked_rem(PAGE_BYTES as u64).unwrap_or(0)).unwrap_or(0);
         if tail != 0
             && let Some(p) = self.page_at(src, f, from.saturating_sub(1))?
         {
@@ -989,8 +989,9 @@ fn span(offset: u64, done: usize, n: usize) -> Result<(usize, usize, usize), Err
     let pos = offset
         .checked_add(u64::try_from(done).map_err(|_| Error::Stale)?)
         .ok_or(Error::Stale)?;
-    let k = usize::try_from(pos / PAGE_BYTES as u64).map_err(|_| Error::Stale)?;
-    let at = usize::try_from(pos % PAGE_BYTES as u64).map_err(|_| Error::Stale)?;
+    let page = PAGE_BYTES as u64;
+    let k = usize::try_from(pos.checked_div(page).unwrap_or(0)).map_err(|_| Error::Stale)?;
+    let at = usize::try_from(pos.checked_rem(page).unwrap_or(0)).map_err(|_| Error::Stale)?;
     let chunk = PAGE_BYTES.saturating_sub(at).min(n.saturating_sub(done));
     Ok((k, at, chunk))
 }

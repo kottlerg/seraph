@@ -116,9 +116,10 @@ mints the session's capabilities on it
 § Per-session driver endpoints); a capability reached through the system
 root, outside any session, is minted on the driver's service endpoint and
 lives until the driver's teardown. The view service serves each
-session on two endpoints sessiond makes for it, and mints every node
-capability of the session's views on its namespace endpoint, whose
-original sessiond revokes at the session's end
+session on three endpoints sessiond makes for it: it mints every node
+capability of the session's views on its namespace endpoint, apart from
+those of its in-memory trees, which it mints on its tmpfs endpoint, and
+sessiond revokes both originals at the session's end
 ([services/viewd/README.md](../services/viewd/README.md)).
 
 Revocation of one subtree within an endpoint requires server-side

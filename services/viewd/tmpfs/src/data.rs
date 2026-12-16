@@ -162,7 +162,7 @@ fn put_byte(page: &mut Page, pos: usize, b: u8)
 {
     if let Some(word) = page.0.get_mut(pos / 8)
     {
-        let shift = (pos % 8) * 8;
+        let shift = (pos & 7).wrapping_mul(8);
         *word = (*word & !(0xFF << shift)) | (u64::from(b) << shift);
     }
 }

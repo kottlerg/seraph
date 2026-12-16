@@ -112,12 +112,14 @@ pub(crate) fn generation(rec: &[u64]) -> u16
 }
 
 /// The slot of the record's parent directory.
+#[cfg(test)]
 pub(crate) fn parent(rec: &[u64]) -> u16
 {
     rec.get(HEADER).map_or(0, |&w| field16(w, 32))
 }
 
 /// Whether the slot is retired: its generation is spent.
+#[cfg(test)]
 pub(crate) fn retired(rec: &[u64]) -> bool
 {
     rec.get(HEADER).is_some_and(|w| w & RETIRED != 0)

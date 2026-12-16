@@ -10,7 +10,9 @@
 //! viewd's own nodes are the root, `/apps`, `/commands` with a file per
 //! name, and `/settings`. Every other entry is forwarded: an app's store
 //! directory and `/system` and `/programs` from the session's vfsd root,
-//! `/files` and the settings directories from the owner root. An entry's
+//! `/files` and the settings directories from the owner root, and `/temp`,
+//! `/runtime` and `/scratch` to the roots of the tmpfs trees
+//! (`crate::tmpfs`). An entry's
 //! cap is walked to when a walk first reaches it, outside every lock, and
 //! held until a forward to it fails as stale, when it is dropped and walked
 //! to again.
@@ -29,6 +31,8 @@ use namespace_protocol::{
 use syscall_abi::SyscallError;
 use viewd_compose::{SETTINGS_COMMON, View};
 
+use crate::tmpfs::Tmpfs;
+use crate::tmpfs::pages::{RUNTIME, SCRATCH, TEMP};
 use crate::walk::{self, CALL_TIMEOUT_MS, Unreached};
 
 /// The rights of `/commands`, whose entries are viewd's own: walked and
@@ -42,7 +46,8 @@ const COMMAND_FILE: NamespaceRights = NamespaceRights::from_raw(STAT);
 /// `/system` and `/programs`.
 const READ_ONLY: NamespaceRights = NamespaceRights::from_raw(LOOKUP | READDIR | STAT | READ | EXEC);
 
-/// The rights of a forwarded directory of the owner's storage.
+/// The rights of a forwarded directory of the owner's storage, and of the
+/// roots of the tmpfs trees.
 const READ_WRITE: NamespaceRights =
     NamespaceRights::from_raw(LOOKUP | READDIR | STAT | READ | WRITE | MUTATE_DIR);
 
@@ -61,7 +66,7 @@ const SYSTEM_PATH: &[u8] = b"system";
 /// The path of `/programs` in the session's vfsd root.
 const PROGRAMS_PATH: &[u8] = b"programs";
 /// The path of `/files` in the owner root.
-const FILES_PATH: &[u8] = b"files";
+pub(crate) const FILES_PATH: &[u8] = b"files";
 
 /// A forwarded entry of the view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +84,12 @@ enum Target
     System,
     /// `/programs`.
     Programs,
+    /// `/temp`, the session scratch.
+    Temp,
+    /// `/runtime`, the rendezvous tree.
+    Runtime,
+    /// `/scratch`, the leader's job scratch.
+    Scratch,
 }
 
 /// A forwarded entry's cap, deleted when the last holder drops it: a walk
@@ -112,6 +123,9 @@ pub(crate) struct Viewd
     owner: Option<u64>,
     /// The namespace endpoint, which the node caps are minted from.
     namespace: u64,
+    /// The tmpfs backend, whose trees' roots `/temp`, `/runtime` and
+    /// `/scratch` are.
+    tmpfs: &'static Tmpfs,
     /// The forwarded entries' caps walked to so far.
     forwards: Mutex<Vec<Arc<Held>>>,
 }
@@ -119,12 +133,13 @@ pub(crate) struct Viewd
 impl Viewd
 {
     /// The view `view` of sets whose store directories are `stores`, with
-    /// `flags` and the owner root `owner`, served on `namespace`.
+    /// `flags` and the owner root `owner`, served on `namespace`, its
+    /// in-memory trees `tmpfs`'s.
     pub(crate) const fn new(
         view: View,
         stores: Vec<Vec<u8>>,
         flags: u64,
-        owner: Option<u64>,
+        (owner, tmpfs): (Option<u64>, &'static Tmpfs),
         namespace: u64,
     ) -> Self
     {
@@ -134,6 +149,7 @@ impl Viewd
             flags,
             owner,
             namespace,
+            tmpfs,
             forwards: Mutex::new(Vec::new()),
         }
     }
@@ -164,6 +180,9 @@ impl Viewd
             (b"settings", owned),
             (b"system", self.flags & vl::VIEW_SYSTEM != 0),
             (b"programs", self.flags & vl::VIEW_PROGRAMS != 0),
+            (b"temp", true),
+            (b"runtime", true),
+            (b"scratch", true),
         ]
         .into_iter()
         .filter_map(|(name, present)| present.then_some(name))
@@ -204,12 +223,17 @@ impl Viewd
             .retain(|held| held.cap != cap);
     }
 
-    /// Walk to `target`'s directory.
+    /// Walk to `target`'s directory: a tmpfs tree's is its root, a node cap
+    /// minted on the tmpfs endpoint.
     fn walk_to(&self, target: Target, ipc_buf: *mut u64) -> Result<u64, Unreached>
     {
         let root = std::os::seraph::root_dir_cap();
+        let tree = |id| self.tmpfs.root(id, READ_WRITE).ok_or(Unreached::Failed);
         match target
         {
+            Target::Temp => tree(TEMP),
+            Target::Runtime => tree(RUNTIME),
+            Target::Scratch => tree(SCRATCH),
             Target::App(index) =>
             {
                 let path = self.app_directory(index).ok_or(Unreached::Absent)?;
@@ -372,6 +396,9 @@ impl NamespaceBackend for Tree<'_>
                 b"files" => self.forwarded(Target::Files, READ_WRITE),
                 b"system" => self.forwarded(Target::System, READ_ONLY),
                 b"programs" => self.forwarded(Target::Programs, READ_ONLY),
+                b"temp" => self.forwarded(Target::Temp, READ_WRITE),
+                b"runtime" => self.forwarded(Target::Runtime, READ_WRITE),
+                b"scratch" => self.forwarded(Target::Scratch, READ_WRITE),
                 _ => Err(NsError::NotFound),
             },
             APPS => match view.app(name)

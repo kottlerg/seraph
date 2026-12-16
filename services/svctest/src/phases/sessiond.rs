@@ -1506,8 +1506,9 @@ fn composition(caps: &Caps, operator: u64, phase: &str)
 /// lists `system`, which the profile's `view_system` gives, and no
 /// `programs`, which an app's view never holds, and a lookup of `/programs`
 /// answers not found. Its granted table holds the services layer's two named
-/// capabilities and its view service's resolver, and no vfsd root; it keeps
-/// the creator endpoint procmgr gives an app. The session's resolver answers
+/// capabilities and its view service's resolver, and no vfsd root; its
+/// `CREATE_FROM_APP` carries no creator endpoint, so `caps` reports
+/// `creator=gone`. The session's resolver answers
 /// `RESOLVE_APP` of the leader app with its store directory, and an
 /// identifier or an entry no set names `NOT_FOUND`.
 fn app_leader(operator: u64, phase: &str)

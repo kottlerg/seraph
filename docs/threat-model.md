@@ -922,10 +922,12 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
 
 Implementation status: partly implemented, and provisional until v0.13.0
 ([#686](https://github.com/kottlerg/seraph/issues/686)). Sessions run from image profiles, and each
-session's leader is a program of the image whose root is the session view its view service composes
-([session-supervision.md](session-supervision.md) § Today); no program of the image is an app, and
-sessiond's handlers are § IPC Handlers'. Built: procmgr's creation of a process from an app's entry
-and the identity it records, the view service and the session view, the per-session endpoints of
+session's leader is a program of the image or the app entry its profile names, whose root is the
+session view its view service composes ([session-supervision.md](session-supervision.md) § Today);
+no program of the image is an app, and sessiond's handlers are § IPC Handlers'. Built: procmgr's
+creation of a process from an app's entry and the identity it records, the view service and the
+session view, sessiond's creation of an app leader from the view service's `RESOLVE_APP` answer
+and its install of that leader's view through an installer it mints, the per-session endpoints of
 vfsd, fatfs and the view service, and the budget split. Each mitigation below says which of its
 parts are built; the rest is planned, under the Issue that builds it.
 [application-model.md](application-model.md), [session-supervision.md](session-supervision.md) and

@@ -16,7 +16,10 @@ svcmgr also owns the system-wide discovery registry: it publishes the well-known
 `memmgr.swap`, `logd.query`, `logd.follow`, `logd.control`, `logd.flush`, `logd.sessions`, a
 `devmgr.class.<stem>` per device class file (`<stem>` is the file's name without `.class`), and each
 provider's `provides` names like `pwrmgr.shutdown` / `acpid.power` / `timed`) into the registry
-itself — from the source caps init endows it with at handover, and from each provider's launch.
+itself — from the source caps init endows it with at handover, and from each provider's launch,
+or for a provider a seed cycle seeds ahead of its launch, from the endpoint svcmgr creates for it
+first, its names reserved for seeds until it launches
+([docs/service-definitions.md](docs/service-definitions.md) § Reconciliation).
 Consumers resolve any name through their `.svc` `seed = ...` line at launch time, and the public
 names (`svcmgr`, `timed`, and in an svctest image or a test image `pwrmgr.deny` and `acpid.deny`)
 also via `QUERY_ENDPOINT`; a name whose cap carries authority is seed-only, so `QUERY_ENDPOINT`
@@ -251,7 +254,8 @@ no init-side `PUBLISH_ENDPOINT` traffic. Every name of the table above
 drained, from the source caps init
 endows svcmgr with at handover; the provider names are published on each
 provider's launch path from its `provides` line
-([docs/service-definitions.md](docs/service-definitions.md) § `provides`). Names are
+([docs/service-definitions.md](docs/service-definitions.md) § `provides`), and reserved for seeds
+before it for a provider a seed cycle seeds ahead of its launch (§ Reconciliation there). Names are
 FS-driver- and platform-agnostic by
 design; consumers resolve them through their `.svc` `seed = ...` lines,
 and the public ones also via direct `QUERY_ENDPOINT` calls (the Query

@@ -287,10 +287,10 @@ services node, with the session's log source:
   session's start; an app leader's at its create, which follows `INIT`. sessiond resolves the
   profile's app and entry on the view service (`RESOLVE_APP`), creates the leader from the answer
   through `CREATE_FROM_APP`, and installs its view through a view installer it mints over the leader
-  (`INSTALL_VIEW`): the root, the app's store directory as its bundle, and by name sessiond's named
-  capabilities and the view service's resolver. sessiond observes the view service's handle; its
-  death hangs up the session, which ends after the profile's `hangup_grace`, and it is never
-  restarted alone.
+  (`INSTALL_VIEW`): the root, the app's tree the view serves as `/apps/<identifier>` as its bundle,
+  and by name sessiond's named capabilities and the view service's resolver. sessiond observes the
+  view service's handle; its death hangs up the session, which ends after the profile's
+  `hangup_grace`, and it is never restarted alone.
 
 When the session ends, sessiond destroys its services with the leader's tree.
 

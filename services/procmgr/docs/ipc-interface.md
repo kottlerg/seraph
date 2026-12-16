@@ -264,19 +264,21 @@ creates the child only from an object that verifies under that name
 
 ### Requests that wait on a sender's server
 
-Six labels make calls on a server their sender chose: `CREATE_FROM_FILE` and `READ_VERIFIED` on
+Nine labels make calls on a server their sender chose: `CREATE_FROM_FILE` and `READ_VERIFIED` on
 the file cap's server (§ Label 13, **Read session**), `READ_APP_FILE` and `CREATE_FROM_APP` on
-the app's directory and the caps its walks return (§ Label 38, § Label 39), and `SNAPSHOT` and
+the app's directory and the caps its walks return (§ Label 38, § Label 39), `SNAPSHOT` and
 `CHECKPOINT` on the account the sender presents, any endpoint it holds, and the object handle the
-account's grant returns (§ Label 33, § Label 35). Each such call is
-bounded in time, but a server that never answers holds the request worker for the whole bound, so
-procmgr bounds these requests per client and per process tree as well
+account's grant returns (§ Label 33, § Label 35), and `OPEN_INDEX`, `READ_MEMBER` and
+`TRUST_EXTEND` on a statement's directory, which the opener of the verified-index handle chose,
+and the caps its walks return (§ Label 54, § Label 55, § Label 57). Each such call is bounded in
+time, but a server that never answers holds the request worker for the whole bound, so procmgr
+bounds these requests per client and per process tree as well
 ([docs/supervision.md](../../../docs/supervision.md) § Fatal Services, rule 3):
 
-- **The bound.** procmgr counts the requests of the six labels in flight
+- **The bound.** procmgr counts the requests of the nine labels in flight
   (`process_table::client_waits`): one per sender badge, and `WAITS_MAX` (3, one fewer than
   `RECV_WORKERS`) in all, so one request worker never waits on such a server, whatever the
-  servers do. A process's own requests of the six labels are therefore served one at a time. A
+  servers do. A process's own requests of the nine labels are therefore served one at a time. A
   `CHECKPOINT`, sent on a process handle, is counted under the process the handle names, so a
   controller's checkpoints of one process are served one at a time. A `SNAPSHOT` is counted under
   the badge it came on, the debug authority's, which svcmgr mints over identity 0 for every holder
@@ -300,7 +302,7 @@ procmgr bounds these requests per client and per process tree as well
   tree, and so is each service svcmgr starts, each driver devmgr starts and each filesystem driver
   vfsd starts, with everything it creates. A badge that names no process, the debug authority's
   that carries every `SNAPSHOT`, is one tree of its own. The cost is by design: the requests of the
-  six labels of one tree are served one at a time, one refused `BUSY` while another sender of its
+  nine labels of one tree are served one at a time, one refused `BUSY` while another sender of its
   tree has one in flight, even with a place free, so a session's processes that spawn at once take
   turns, each resent after `ipc::procmgr_busy`'s pause.
 - **Order.** A tree whose request is refused for want of a free place is queued, one entry per
@@ -318,8 +320,9 @@ procmgr bounds these requests per client and per process tree as well
   the fatal services' requests, and at once while fewer than `OTHERS_MAX` other trees hold a place,
   fewer than `WAITS_MAX` requests are in flight in all, and no tree is queued. Each request holds
   its place for a bounded time: `FILE_REQUEST_DEADLINE_MS` for a file create or a
-  verified read (below), `APP_REQUEST_DEADLINE_MS` for an app's read or create (§ Label 38), and
-  the bounds of § Label 33 and § Label 35 for a capture.
+  verified read (below), `APP_REQUEST_DEADLINE_MS` for an app's read or create (§ Label 38) and
+  for an index's open, a member's read or a trust extension (§ Label 54, § Label 55, § Label 57),
+  and the bounds of § Label 33 and § Label 35 for a capture.
 - **The file read's deadline.** A `CREATE_FROM_FILE` or a `READ_VERIFIED` of a sender other than
   the fatal services is given `FILE_REQUEST_DEADLINE_MS` (30 s) in all from its admission, each
   call on the file cap's server what remains of it, at most `FILE_CAP_CALL_TIMEOUT_MS`; past it the
@@ -329,9 +332,9 @@ procmgr bounds these requests per client and per process tree as well
   own.
 - **Admission.** A request is admitted after its own checks, so a malformed or unauthorised one
   still gets its own refusal code, and before procmgr acts on any cap it carries. It stays counted
-  until its handler is done with the sender's servers: a create or a read leaves the count before
-  its reply, and a `SNAPSHOT` or a `CHECKPOINT` after it, since a reply procmgr cannot deliver
-  releases the object on its handle, a cap of the account's server (§ Label 33).
+  until its handler is done with the sender's servers: every request but a capture leaves the count
+  before its reply, and a `SNAPSHOT` or a `CHECKPOINT` after it, since a reply procmgr cannot
+  deliver releases the object on its handle, a cap of the account's server (§ Label 33).
 - **`BUSY`.** A request past a bound, its sender's own, its tree's, the total, or the other senders'
   places or their order, is
   refused `procmgr_errors::BUSY` (29), and nothing is done for it. The refusal is

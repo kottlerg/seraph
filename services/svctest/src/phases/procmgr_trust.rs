@@ -292,7 +292,7 @@ fn procmgr_trust_phase(caps: &Caps)
 
 /// `TRUST_EXTEND` of the machine directory through `handle` and the
 /// charge-only handle `charge`, sent on `target`: procmgr's reply.
-fn trust_extend(target: u64, handle: u64, charge: u64) -> IpcMessage
+pub(super) fn trust_extend(target: u64, handle: u64, charge: u64) -> IpcMessage
 {
     let msg = IpcMessage::builder(procmgr_labels::TRUST_EXTEND)
         .word(0, procmgr_labels::TRUST_DIR_MACHINE)

@@ -4136,7 +4136,7 @@ pub struct ProcmgrCtx
     pub seal_cache: Mutex<SealCache>,
     /// The requests waiting on servers their senders chose
     /// (`process_table::client_waits`, [`client_wait`]): file and app creates,
-    /// verified reads, app file reads, snapshots and checkpoints, bounded per
-    /// sender and in all.
+    /// verified reads, app file reads, a statement's reads and trust
+    /// extensions, snapshots and checkpoints, bounded per sender and in all.
     pub client_waits: Mutex<ClientWaits>,
 }

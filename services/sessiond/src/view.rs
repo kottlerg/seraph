@@ -58,7 +58,8 @@ const INIT_TIMEOUT_MS: u32 = 10_000;
 
 /// How long an app leader's create waits for the view service's answer to
 /// its `RESOLVE_APP`, in milliseconds (docs/limits.md): the answer reads the
-/// app's seal from its store.
+/// app's seal from its store. The walk to the leader's app tree
+/// ([`app_tree`]) has the same bound.
 const RESOLVE_TIMEOUT_MS: u32 = 10_000;
 
 /// How long a leader's create waits for the view service's answer to its
@@ -499,6 +500,29 @@ pub fn adopt_leader(creator: u64, request: u64, handle: u64) -> Result<(), u64>
             Err(0)
         }
     }
+}
+
+/// The app tree the view at `root` serves as `/apps/<identifier>`, walked
+/// to on the view's root (`NS_LOOKUP`) within [`RESOLVE_TIMEOUT_MS`]: the
+/// node the view service mints on its apps endpoint, each block of whose
+/// files it checks against the app's seal before it hands it over
+/// (services/viewd/docs/apps.md § Block checks). The node, or 0, the code of
+/// a step of sessiond's own, when the walk failed or ran out.
+#[inline(never)]
+pub fn app_tree(root: u64, identifier: &str) -> Result<u64, u64>
+{
+    let bound = std::time::Duration::from_millis(u64::from(RESOLVE_TIMEOUT_MS));
+    let now = std::time::Instant::now();
+    let path = format!("apps/{identifier}");
+    // 0xFFFF asks every right the walk's hops allow: the view narrows
+    // `/apps` and its entries to reading.
+    std::os::seraph::with_call_deadline(now.checked_add(bound).unwrap_or(now), || {
+        std::os::seraph::namespace_lookup_dir(root, &path, 0xFFFF)
+    })
+    .map_err(|e| {
+        std::os::seraph::log!(warn: "a view service's /apps/{identifier} not walked: {e}");
+        0
+    })
 }
 
 /// Send the view service `INIT` on a SEND of sessiond's kind on its request

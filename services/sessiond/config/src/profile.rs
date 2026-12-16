@@ -1072,7 +1072,7 @@ mod proofs
 
     use svc_grammar::Entry;
 
-    use super::{Fields, Leader, OWNER_KEY, Preset, Start};
+    use super::{Fields, Leader, OWNER_KEY, Persist, Preset, Start};
     use crate::property;
 
     /// The leader of four words, each case of [`property::leader_of_holds`]'s
@@ -1271,6 +1271,14 @@ mod proofs
             requires: "",
             endpoints: if kani::any() { "a" } else { "" },
             uses: "",
+            persist: if kani::any()
+            {
+                Persist::None
+            }
+            else
+            {
+                Persist::Owner
+            },
             memory_max: kani::any(),
             services_share: kani::any(),
             restart_limit: kani::any(),

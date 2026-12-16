@@ -150,6 +150,9 @@ pub struct ViewCaps
     /// ends every node, open and session capability of the view's in-memory
     /// trees.
     pub tmpfs: u64,
+    /// The original of its apps endpoint, which sessiond made: its revoke
+    /// ends every node, open and session capability of the view's app trees.
+    pub apps: u64,
     /// The session-scratch node, under the jobs node, which the view's
     /// `/temp`, `/runtime` and in-memory owner storage are charged to.
     pub scratch: u64,

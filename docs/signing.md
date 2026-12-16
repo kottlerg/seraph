@@ -113,7 +113,6 @@ builds each part. The PR that builds a part removes its row and its marks.
 
 | Part | Issue |
 |---|---|
-| The view service's block checks of an app's tree (§ Principles, § Which Stage Verifies What) | #2143 |
 | Anchor sets per process tree, `TRUST_EXTEND`, the verified-index handle, the trust file and the machine set (§ Scopes, § Which Stage Verifies What) | #2147 |
 | The profile rule `trust =`, and scope and label in the identity reply (§ Showing scope) | #2148 |
 | `admit local`, and the statement's `sequence` against machine state (§ Scopes) | #2156 |
@@ -129,9 +128,8 @@ lists in configuration choose the bundle's entries.
 
 ## Principles
 
-Implemented, apart from the view service's hash checks in the first principle, the right in the
-third and the whole of the fourth, which are design intent, not yet implemented (§ Seals and Sets,
-§ Code with no signer, § Scopes).
+Implemented, apart from the right in the third principle and the whole of the fourth, which are
+design intent, not yet implemented (§ Code with no signer, § Scopes).
 
 - **Verify at the loader.** An object is verified by the stage that turns its bytes into running
   code or into input that code trusts: the bootloader for what it loads, procmgr for every image it
@@ -141,9 +139,9 @@ third and the whole of the fourth, which are design intent, not yet implemented 
   that reads a data file as trusted input, or a driver image's declaration, has procmgr verify it
   and parses only the body procmgr returns. Every other check a consumer makes is a hash check
   against a hash under a signature procmgr verified: svcmgr's and devmgr's of a file against its
-  directory index's line (§ Configuration), and, design intent (#2143), the view service's of each
-  block of an app's tree under `/apps/<identifier>` against the line of the seal procmgr verified
-  (§ Seals and Sets).
+  directory index's line (§ Configuration), and the view service's of each block of an app's tree
+  under `/apps/<identifier>` against the line of the seal procmgr verified (§ Seals and Sets;
+  [services/viewd/docs/apps.md](../services/viewd/docs/apps.md)).
 - **The kernel verifies nothing.** The kernel provides mechanism only; it parses no signature and
   holds no key.
 - **The right to run an unverified image is a capability**, held on procmgr's record of the
@@ -208,8 +206,8 @@ holds to code it runs (§ Code with no signer).
 | The index of a drivers directory (§ Configuration, Directory index) | procmgr, at devmgr's request (`procmgr_labels::READ_VERIFIED`) | The same store | configuration, `<directory>/index` |
 | A driver image the drivers directory's index names, whose declaration devmgr reads before it binds the driver ([driver-binding.md](driver-binding.md) § Driver Declarations) | procmgr, at devmgr's request (`procmgr_labels::READ_VERIFIED`), and again when devmgr creates the driver from that copy; devmgr compares the body's SHA-512, which the reply carries, with the index's | The same store | driver, its install path |
 | The bundle's boot policy and its index | Bootloader | The store the boot runs on | configuration or boot-configuration, its entry name |
-| An app's seal, at a reader's request (`procmgr_labels::READ_APP_FILE`) and at `CREATE_FROM_APP`, and, design intent, at the view service's (#2143) | procmgr | The store the bootloader hands forward, together with the creator's process-tree anchor set, design intent (§ Scopes, #2147); the chain ends in the root pin the creator or the reader passes | app, the app's identifier |
-| A file of an app's tree | No signature: procmgr at a reader's request (`procmgr_labels::READ_APP_FILE`) and at create for an entry's executable (`CREATE_FROM_APP`), and, design intent, the view service for each block it serves (#2143), check it against the seal procmgr verified | Its seal line's length and SHA-512, or the root of its hash tree (§ Seals and Sets) | Not applicable |
+| An app's seal, at a reader's request (`procmgr_labels::READ_APP_FILE`), at `CREATE_FROM_APP`, and at the view service's, before it serves the app's tree | procmgr | The store the bootloader hands forward, together with the creator's process-tree anchor set, design intent (§ Scopes, #2147); the chain ends in the root pin the creator or the reader passes | app, the app's identifier |
+| A file of an app's tree | No signature: procmgr at a reader's request (`procmgr_labels::READ_APP_FILE`) and at create for an entry's executable (`CREATE_FROM_APP`), and the view service for each block it serves, check it against the seal procmgr verified | Its seal line's length and SHA-512, or the root of its hash tree (§ Seals and Sets) | Not applicable |
 | The provisioning statement's index and each file it names, the trust files and the machine set among them; design intent (#2147) | procmgr, through the verified-index handle (§ Scopes) | The store the bootloader hands forward; the root is one of the pins image policy admits | machine-configuration, its install path |
 | Code `CREATE_UNSEALED` creates; design intent (#2158) | Nothing: procmgr loads it unverified as an agent of its creator (§ Code with no signer) | Not applicable | Not applicable |
 

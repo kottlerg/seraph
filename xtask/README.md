@@ -337,7 +337,7 @@ holds them ([docs/testing.md](../docs/testing.md) § Harnesses in sessions, § S
 |---|---|---|---|
 | `/system/tests/apps/fixtures.set` | `/system/tests/apps/fixtures/` | services | The fixture apps svctest's procmgr phases launch: an app that reports its identity, an interpreter app and an app whose entry it interprets, an app with a hidden entry, an app with a second program-role file; then the refusal fixtures, below |
 | `/system/tests/apps/composition.set` | `/system/tests/apps/composition/` | services | An app exporting a command name the fixtures set's identity app exports, and a row naming that app's identifier and seal under another root pin |
-| `/system/tests/apps/programs/usertest.set` | `/system/tests/apps/programs/usertest/` | programs | The app marked `library`, with a data file of one block and one over it, and one app for each ask and declaration usertest's launches exercise |
+| `/system/tests/apps/programs/usertest.set` | `/system/tests/apps/programs/usertest/` | programs | The app marked `library`, with a data file of less than a block and one of several; its broken copies (`BROKEN_LIBRARIES`), each the library app under an identifier of its own with one file changed, one byte short, one byte long, or a file its seal does not name beside its files, which usertest reads under `/apps` and the image check finds broken as listed; and one app for each ask and declaration usertest's launches exercise |
 
 The svctest fixtures crate holds the catalogue the boot and the image check share
 (`svctest_fixtures::apps`): the sets' paths, the fixture apps' identifiers and entries, and
@@ -819,6 +819,9 @@ show exactly the faults its defect gives (the changed, missing, length, sub-list
 seal-hash and identifier fixtures one each, the others, which a later reader refuses on the set or
 the chain, none), and every fixture must have its row: the prefix fixtures and their control only
 when the signing identity holds the fixture keys, as a generated one always does (§ Apps and sets).
+In the programs set, a broken copy of the library app (`test_sets::BROKEN_LIBRARIES`) must show
+exactly the one fault it is made with: the changed copy a changed file, the short and the long
+copies a length, and the unnamed copy a file its seal does not name.
 It fails naming every set, row and file judged otherwise.
 
 It then makes the check every pack makes of the ESP it composes (`src/esp.rs`), of the image this

@@ -124,7 +124,8 @@ images and the layer rules above are unchanged.
   (the apps svctest's phases launch, the refusal fixtures and the composition fixtures, and from
   #2151 the `leader` fixture, `stdiotest` and the `crashme` job), and the programs layer's,
   `/system/tests/apps/programs/usertest.set`, the test apps usertest launches (#2144), the app
-  marked `library`, and from #2151 usertest and the testers. The test sets and their stores are
+  marked `library` and its broken copies, each with one file broken as a store could break it,
+  and from #2151 usertest and the testers. The test sets and their stores are
   test features, so only an image that holds test features (a services-layer image or a test image)
   holds them, each only in images of its layer and above, and the image set,
   `/system/config/apps.set`, names no test app. A refusal fixture, a seal or a set entry broken as
@@ -164,23 +165,23 @@ images and the layer rules above are unchanged.
   (#2157). Every file these sessions use is a test feature of the services layer.
 - **The programs layer.** usertest leads a session of the test profile, a profile only test images
   carry: sessiond starts the session at boot and creates usertest as its leader, in place of
-  svcmgr's `usertest.svc`. The test profile is a test feature, so the image check refuses a
-  default image that holds it, and xtask recognises the usertest image by sessiond's usertest-image
-  recipe and the test profile. As the leader, usertest runs each tester as a program by path, and
-  launches test apps through its job badge, `CREATE_FROM_APP` and `LAUNCH_VIEW` (#2144). Before
-  its testers, usertest checks the session view: `/apps` lists exactly the `APPS` of its plan file,
-  the apps of the test profile's sets, `/settings` lists `common` and one entry per app, and a file
-  is created, renamed, read and removed in `/files/usertest-view`, which crosses into the owner's
-  storage. No tester names `/data`, which the session's view does not hold: the command-line
-  testers make their fixture directories under `/files/usertest`, in the test session's owner
-  storage; from #2151 the directory is the `/scratch` of the tester's job. The `shell` tester's
-  read-only fixture is `/system/tests/data/test.txt`, which it shares with svctest, reached
-  through the test profile's read-only view of `/system`; from #2151 the `shell` tester
-  writes its fixture into its job's `/scratch` instead. From #2151
-  usertest and every tester are apps: usertest leads the session as one, and each tester runs in the
-  launch view the view service composes for it, with what its manifest asks and the test profile's
-  image grants allow (#2155). usertest keeps the reporting marker, and each tester the contract
-  of § Per-program tester protocol.
+  svcmgr's `usertest.svc`. The test profile is a test feature, so the image check refuses a default
+  image that holds it, and xtask recognises the usertest image by sessiond's usertest-image recipe
+  and the test profile. As the leader, usertest runs each tester as a program by path, and launches
+  test apps through its job badge, `CREATE_FROM_APP` and `LAUNCH_VIEW` (#2144). Before its testers,
+  usertest checks the session view: `/apps` lists exactly the `APPS` of its plan file, the apps of
+  the test profile's sets, the library app's files read under `/apps` as sealed, and each broken
+  copy's broken file refused or absent (`APP_FILES`), `/settings` lists `common` and one entry per
+  app, and a file is created, renamed, read and removed in `/files/usertest-view`, which crosses
+  into the owner's storage. No tester names `/data`, which the session's view does not hold: the
+  command-line testers make their fixture directories under `/files/usertest`, in the test session's
+  owner storage; from #2151 the directory is the `/scratch` of the tester's job. The `shell`
+  tester's read-only fixture is `/system/tests/data/test.txt`, which it shares with svctest, reached
+  through the test profile's read-only view of `/system`; from #2151 the `shell` tester writes its
+  fixture into its job's `/scratch` instead. From #2151 usertest and every tester are apps: usertest
+  leads the session as one, and each tester runs in the launch view the view service composes for
+  it, with what its manifest asks and the test profile's image grants allow (#2155). usertest keeps
+  the reporting marker, and each tester the contract of § Per-program tester protocol.
 
 #### Test-image exception
 

@@ -2,8 +2,9 @@
 
 The view service: one per session, it composes the session namespace from the session's sets, the
 owner's storage and the session's vfsd root, serves it on its namespace endpoint, keeps the
-session's in-memory trees (its tmpfs backend), and resolves a command name to the app that exports
-it.
+session's in-memory trees (its tmpfs backend), serves each app of the view read-only from its store,
+every block checked against the app's seal (its app trees), and resolves a command name to the app
+that exports it.
 
 ---
 
@@ -11,7 +12,7 @@ it.
 
 sessiond creates one view service for each session, in the session's services node and before the
 session's leader, with the session's vfsd root as its namespace root
-([Session Supervision](../../docs/session-supervision.md) § A session's services). It serves three
+([Session Supervision](../../docs/session-supervision.md) § A session's services). It serves four
 endpoints, apart, which sessiond makes for it and whose originals sessiond keeps, so the session's
 end revokes every capability minted on them
 ([Session Supervision](../../docs/session-supervision.md) § Per-session endpoints):
@@ -29,17 +30,22 @@ end revokes every capability minted on them
 - **The tmpfs endpoint.** The session's in-memory trees, `/temp`, `/runtime`, `/scratch` and the
   owner storage of a `persist = none` profile, served as a filesystem driver serves its namespace
   endpoint, each charged to a node of the session ([docs/tmpfs.md](docs/tmpfs.md)).
+- **The apps endpoint.** The view's app trees, `/apps/<identifier>`: each app's files as its seal
+  lists them, served read-only from its store directory once procmgr has verified the seal, every
+  block a client reads checked against the seal's line first, the leaves and pages an open needs
+  charged to its client ([docs/apps.md](docs/apps.md)).
 
 Every request on the request and namespace endpoints passes the request gate on one table,
 `ipc::viewd_labels::TABLE`; a request whose operation the other endpoint serves is refused as of
-the wrong kind. Every request on the tmpfs endpoint passes the request gate on the fs-driver
-protocol's table, `namespace_protocol::driver::TABLE`.
+the wrong kind. Every request on the tmpfs and apps endpoints passes the request gate on the
+fs-driver protocol's table, `namespace_protocol::driver::TABLE`.
 
 The view holds `/apps`, `/commands`, `/files`, `/settings`, `/temp`, `/runtime` and `/scratch`,
 with `/system` and `/programs` read-only for the profiles that set the operator option. The
 composition rules, the tree, its storage mapping and the forwarded walks are
 [docs/view.md](docs/view.md)'s; the in-memory trees, their charging and their bounds are
-[docs/tmpfs.md](docs/tmpfs.md)'s.
+[docs/tmpfs.md](docs/tmpfs.md)'s; the app trees, their block checks and their bounds are
+[docs/apps.md](docs/apps.md)'s.
 
 ---
 
@@ -49,16 +55,32 @@ composition rules, the tree, its storage mapping and the forwarded walks are
 viewd/
 ├── Cargo.toml
 ├── README.md
+├── apps/                  # The app trees, their block checks, the read-only decision (host-tested)
+│   ├── Cargo.toml
+│   ├── fuzz/viewd-apps/seeds/ # The fuzz target's seeds, replayed by a host test
+│   └── src/
+│       ├── lib.rs         # The re-exports, the seeds' replay
+│       ├── check.rs       # FileCheck, check_block, Checked: a file and a block against a line
+│       ├── index.rs       # Index, FileLine: an app's tree from its seal's lines
+│       ├── node.rs        # AppNode: an app and a node of its tree in a node id
+│       ├── property.rs    # The fuzz target's property
+│       └── serve.rs       # action: which requests the trees serve, and on which cap
 ├── compose/               # The composition of a session's sets and its storage paths (host-tested)
 │   ├── Cargo.toml
 │   └── src/
 │       ├── lib.rs         # Composer, View, the notices, the qualified names, the storage paths
 │       └── tests.rs       # The composition rules and the storage mapping
 ├── docs/
+│   ├── apps.md            # The app trees, their block checks, charging, bounds and requests
 │   ├── ipc-interface.md   # The endpoints, INIT, RESOLVE_COMMAND, RESOLVE_APP, the namespace labels
 │   ├── tmpfs.md           # The in-memory trees, their charging, bounds and requests
 │   └── view.md            # The composition, the tree, the storage mapping, forwarded walks
 ├── src/
+│   ├── apps/              # The apps backend: the apps endpoint's loop and handlers
+│   │   ├── mod.rs         # Apps, its start, the loop, the gate, the dispatch, the undo of a reply
+│   │   ├── backend.rs     # The NS_* labels over the trees
+│   │   ├── files.rs       # FS_SESSION, FS_OPEN, FS_READ, FS_READ_MEMORY: the block checks
+│   │   └── trees.rs       # The seal verified by procmgr, read from the store, the trees held
 │   ├── main.rs            # Startup, the request endpoint's loop, INIT, the namespace threads
 │   ├── resolve.rs         # RESOLVE_COMMAND, RESOLVE_APP: the seal read and checked, the reply
 │   ├── sets.rs            # The sets read through procmgr's verified read, the notices logged
@@ -89,8 +111,9 @@ viewd/
 | `viewd.request` | The request endpoint's RECV, from sessiond's named rounds |
 | `viewd.namespace` | The namespace endpoint, received on and minted from, from sessiond's named rounds |
 | `viewd.tmpfs` | The tmpfs endpoint, received on and minted from, from sessiond's named rounds |
+| `viewd.apps` | The apps endpoint, received on and minted from, from sessiond's named rounds |
 | (namespace root) | The session's vfsd root: the sets, the stores, `/system` and `/programs` are walked from it |
-| (`INIT` cap[0]) | A charge-only handle to the session-scratch node: `/temp`, `/runtime`, in-memory owner storage |
+| (`INIT` cap[0]) | A charge-only handle to the session-scratch node: `/temp`, `/runtime`, in-memory owner storage, the sessions' indexes |
 | (`INIT` cap[1]) | A charge-only handle to the jobs node: `/scratch` |
 | (`INIT` cap[2]) | The owner root, when the session holds owner storage on disk: `/files` and `/settings` |
 
@@ -100,15 +123,21 @@ viewd/
 
 `compose/` is host-tested: the composition rules (the first root owns an identifier, a second seal
 hash refuses it, a shared command is listed only under qualified names, the bounds) and the storage
-mapping of `/settings/<identifier>`. `tmpfs/` is host-tested: a tree's operations, its bounds,
-its refusals that change nothing, and a random walk of operations against a model, with Kani proofs
-of the page map and the node references. The request decoders and the gate tables are
-`shared/ipc/src/viewd_labels.rs`'s and `shared/namespace-protocol/src/driver.rs`'s, with their
-properties, the fuzz targets' seeds, the replay tests and Kani proofs
-([shared/ipc/README.md](../../shared/ipc/README.md),
+mapping of `/settings/<identifier>`. `tmpfs/` is host-tested: a tree's operations, its bounds, its
+refusals that change nothing, and a random walk of operations against a model, with Kani proofs of
+the page map and the node references. `apps/` is host-tested: a tree built from a seal's lines and
+its refusals, a file checked whole against its line and each block against its leaf, a changed,
+short or long file refused, and the decision that refuses every change, with a property over a
+request and a tree, its fuzz target's seeds replayed, and Kani proofs that a block is handed over
+only after its check, that every change is refused, and that a node id reads back. The request
+decoders and the gate tables are `shared/ipc/src/viewd_labels.rs`'s and
+`shared/namespace-protocol/src/driver.rs`'s, with their properties, the fuzz targets' seeds, the
+replay tests and Kani proofs ([shared/ipc/README.md](../../shared/ipc/README.md),
 [shared/namespace-protocol/README.md](../../shared/namespace-protocol/README.md)). A boot exercises
 the service through sessiond, which creates it for every session; svctest's sessiond phase walks a
-session's `/temp`, `/runtime` and `/scratch`.
+session's `/temp`, `/runtime` and `/scratch`; usertest reads the library app's files under `/apps`,
+and finds the file each broken copy of it breaks refused or absent
+([programs/usertest/README.md](../../programs/usertest/README.md)).
 
 ---
 
@@ -119,12 +148,14 @@ session's `/temp`, `/runtime` and `/scratch`.
 | [docs/ipc-interface.md](docs/ipc-interface.md) | The endpoints, the labels, the replies |
 | [docs/view.md](docs/view.md) | The composition, the tree, the storage mapping, forwarded walks |
 | [docs/tmpfs.md](docs/tmpfs.md) | The in-memory trees, their charging, bounds and requests |
-| [services/fs/docs/fs-driver-protocol.md](../fs/docs/fs-driver-protocol.md) | The labels the tmpfs endpoint serves |
+| [docs/apps.md](docs/apps.md) | The app trees, their block checks, charging, bounds and requests |
+| [services/fs/docs/fs-driver-protocol.md](../fs/docs/fs-driver-protocol.md) | The labels the tmpfs and apps endpoints serve |
 | [docs/namespace-model.md](../../docs/namespace-model.md) | § Views: the view rules; § Cross-server entries: forwarded entries |
 | [docs/filesystem-layout.md](../../docs/filesystem-layout.md) | § Session view: the names of the session namespace and their storage |
 | [docs/application-model.md](../../docs/application-model.md) | § Stores and sets, § Identity: sets, rows and roots |
 | [docs/session-supervision.md](../../docs/session-supervision.md) | § A session's services: the view service's creation and death |
-| [services/procmgr/docs/ipc-interface.md](../procmgr/docs/ipc-interface.md) | `READ_VERIFIED`, `CREATE_FROM_APP` |
+| [services/procmgr/docs/ipc-interface.md](../procmgr/docs/ipc-interface.md) | `READ_VERIFIED`, `READ_APP_FILE`, `CREATE_FROM_APP` |
+| [docs/signing.md](../../docs/signing.md) | § Seals and Sets, § Verifier Discipline: the lines a file is checked against |
 
 ---
 

@@ -118,9 +118,9 @@ Each session has a view service of its own ([services/viewd/README.md](../viewd/
 [docs/session-supervision.md](../../docs/session-supervision.md) § A session's services), which
 sessiond creates on the session creator once the session's vfsd root is minted, contained, in the
 session's services node and from `/system/services/viewd` (`src/view.rs`). sessiond creates its
-three endpoints, the request endpoint, the namespace endpoint and the tmpfs endpoint, and keeps
-their originals; gives it the request endpoint's RECV and the namespace and tmpfs endpoints by name
-in one named round; installs the
+four endpoints, the request endpoint, the namespace endpoint, the tmpfs endpoint and the apps
+endpoint, and keeps their originals; gives it the request endpoint's RECV and the namespace, tmpfs
+and apps endpoints by name in one named round; installs the
 session's vfsd root as its namespace root; and starts it. The round is served on an endpoint of its
 own, the view round endpoint, by a thread of its own, since the opening thread holds its caller's
 reply and a receive of its own would release that caller. Before it sends `INIT`, sessiond makes the
@@ -177,7 +177,7 @@ the correlator; a stop or a continue of the leader ends nothing. It observes the
 through the end queue the interface registered on itself with procmgr and handed sessiond the
 receive right of. At the end it destroys the leader, which procmgr does with every process below it
 and then posts the leader's end to the relay, destroys the view service and revokes and deletes its
-three endpoints' originals, releases the session-scratch node, revokes the parent of the session's
+four endpoints' originals, releases the session-scratch node, revokes the parent of the session's
 vfsd capabilities, and releases the session's nodes. The end thread then tells vfsd of the session's
 end (`END_SESSION`), which can wait on the session's open files, and deletes the endpoint's
 original, so no other thread waits on vfsd at a session's end. sessiond's own death ends every

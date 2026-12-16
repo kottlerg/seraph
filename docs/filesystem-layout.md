@@ -41,7 +41,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | `/programs` removed (§ Today, § Session view) | #2151 |
 | Spaces, and machine-profile and space owners found and recorded in the owner registry (§ Owners) | #2156 |
 | `/runtime`'s sockets and FIFOs, the recovery console (§ Owners, § Session view) | #2142 |
-| App trees served from the store (§ Session view) | #2143 |
 | Launch views, `/self`, `/tmp`, a launched job's own `/scratch`, containers and groups (§ Session view, § Launch view) | #2144 |
 | `/volumes` (§ Session view) | #2145 |
 | The compatibility variables (§ Compatibility mapping) | #2152 |
@@ -72,7 +71,10 @@ and a read-only `/system` for a profile that sets `view_system`
 ([Session Supervision](session-supervision.md) § Today). `/temp`, `/runtime` and `/scratch` are
 trees in the view service's memory, charged to the session's nodes, as is the owner storage of a
 profile with `persist = none` (§ Owners;
-[services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md)). sessiond derives each image
+[services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md)). `/apps/<identifier>` is the
+app's tree, the files its seal lists, which the view service serves read-only from the app's store
+directory, every block a reader reads checked against the seal first
+([services/viewd/docs/apps.md](../services/viewd/docs/apps.md)). sessiond derives each image
 profile's owner and reads the owner registry at start, which no owner is recorded in yet. vfsd makes
 each such owner's directory, with `files/` and `settings/`, on the owner's first session, and
 sessiond holds its root and gives a copy to the session's view service, never to the leader
@@ -196,7 +198,7 @@ is absent from it: not listed, and a lookup of it answers not found
 
 | Name | Tree | In storage, or source |
 |---|---|---|
-| `/apps/<identifier>/` | an app's read-only tree, served from its store, every block checked against its seal; the leader's `/apps` holds every app of the session's sets that the profile's `trust` admits, whatever its entries present, in the profile's order | the store, by seal hash |
+| `/apps/<identifier>/` | an app's read-only tree, served from its store, every block checked against its seal, a library's as every app's ([Application Model](application-model.md) § Apps); the leader's `/apps` holds every app of the session's sets that the profile's `trust` admits, whatever its entries present, in the profile's order | the store, by seal hash |
 | `/commands` | the command-name index of the session's sets | composed by the view service |
 | `/files` | the owner's files | `files/` |
 | `/settings/<identifier>/` | an app's own settings | `settings/<root pin>/<identifier>/` |

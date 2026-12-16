@@ -65,6 +65,9 @@ A driver implements `Driver`, and gives the crate these as data:
   cursor).
 - The index's `PageSource` (the fat driver's pages charged to its store node outside the
   reserve), and the two windows: one for session pages, one for the source.
+- What else a session's requests cost the driver, charged through the session's own charge-only
+  handle, which `Sessions::charge_handle` reads by the session's id (the view service's app
+  trees: the leaves an open's checks keep and the pages `FS_READ_MEMORY` hands over).
 - The node check before `FS_SESSION` and `FS_OPEN`, the held-page limit per open it passes to
   `track`, and the reply: each step returns the `fs_errors` code it refused with and has
   deleted every cap it took.

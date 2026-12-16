@@ -98,6 +98,43 @@ pub const PLACES: [Place; 3] = [
 /// The `library` app of [`PROGRAMS`].
 pub const LIBRARY_APP: &str = "test.seraph.library";
 
+/// The library app's data file of less than a block, and its length.
+pub const SMALL_FILE: &str = "share/small";
+const SMALL_LEN: usize = 100;
+
+/// The library app's data file of several blocks, which its broken copies
+/// break.
+pub const LARGE_FILE: &str = "share/large";
+
+/// The file a broken copy's directory holds and its seal does not name.
+pub const UNNAMED_FILE: &str = "share/unnamed";
+
+/// How a broken copy of the library app differs from its seal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrokenFile
+{
+    /// A byte of [`LARGE_FILE`]'s second block is changed.
+    Changed,
+    /// [`LARGE_FILE`] is one byte short.
+    Short,
+    /// [`LARGE_FILE`] is one byte long.
+    Long,
+    /// The directory holds [`UNNAMED_FILE`] besides the seal's files.
+    Unnamed,
+}
+
+/// The broken copies of the library app the programs set holds, each under
+/// an identifier of its own, its seal the library app's but for the
+/// identifier: the view service refuses to serve the file each breaks
+/// (services/viewd/docs/apps.md), which usertest checks, and the image check
+/// finds exactly the fault each is broken with.
+pub const BROKEN_LIBRARIES: [(&str, BrokenFile); 4] = [
+    ("test.seraph.library.changed", BrokenFile::Changed),
+    ("test.seraph.library.short", BrokenFile::Short),
+    ("test.seraph.library.long", BrokenFile::Long),
+    ("test.seraph.library.unnamed", BrokenFile::Unnamed),
+];
+
 /// The test-sets directory, relative to the sysroot.
 fn tests_dir() -> &'static str
 {
@@ -654,9 +691,56 @@ impl Requests
     };
 }
 
+/// The library app's spec under `identifier`: a data file of less than a
+/// block and one of several.
+fn library_app(identifier: &str) -> AppSpec
+{
+    let mut library = test_app(
+        identifier,
+        &[],
+        &[],
+        vec![
+            data(SMALL_FILE, pattern(SMALL_LEN, 1)),
+            data(LARGE_FILE, pattern(LARGE_LEN, 2)),
+        ],
+    );
+    library.library = true;
+    library
+}
+
+/// The library app under `identifier`, packed, and its files broken as
+/// `broken` says.
+///
+/// # Errors
+///
+/// Those of the packer; when the packed app lacks [`LARGE_FILE`].
+fn broken_library(signing: &Signing<'_>, identifier: &str, broken: BrokenFile) -> Result<Packed>
+{
+    let (mut packed, _) = signing.pack_in(&library_app(identifier), &super::NoInterpreters)?;
+    match broken
+    {
+        BrokenFile::Changed =>
+        {
+            let byte = file_mut(&mut packed, LARGE_FILE)?
+                .get_mut(objsig::app::tree::BLOCK_LEN + 10)
+                .context("the large file holds a second block")?;
+            *byte ^= 1;
+        }
+        BrokenFile::Short =>
+        {
+            file_mut(&mut packed, LARGE_FILE)?.pop();
+        }
+        BrokenFile::Long => file_mut(&mut packed, LARGE_FILE)?.push(0),
+        BrokenFile::Unnamed => packed
+            .files
+            .push((UNNAMED_FILE.to_owned(), pattern(SMALL_LEN, 3))),
+    }
+    Ok(packed)
+}
+
 /// The programs set: the `library` app, with a data file of one block and
-/// one over it, and the apps usertest launches, each asking for or declaring
-/// one part of a launch view.
+/// one over it, its broken copies ([`BROKEN_LIBRARIES`]), and the apps
+/// usertest launches, each asking for or declaring one part of a launch view.
 ///
 /// # Errors
 ///
@@ -664,18 +748,14 @@ impl Requests
 fn programs_set(signing: &Signing<'_>, body: &[u8]) -> Result<PackedSet>
 {
     let mut set = PackedSet::new();
-    let mut library = test_app(
-        LIBRARY_APP,
-        &[],
-        &[],
-        vec![
-            data("share/small", pattern(100, 1)),
-            data("share/large", pattern(LARGE_LEN, 2)),
-        ],
-    );
-    library.library = true;
-    let (packed, _) = signing.pack_in(&library, &super::NoInterpreters)?;
+    let (packed, _) = signing.pack_in(&library_app(LIBRARY_APP), &super::NoInterpreters)?;
     set.push(packed, signing.pin);
+    for (identifier, broken) in BROKEN_LIBRARIES
+    {
+        let packed = broken_library(signing, identifier, broken)
+            .with_context(|| format!("the broken copy {identifier}"))?;
+        set.push(packed, signing.pin);
+    }
     for (identifier, name, requests) in REQUESTERS
     {
         let exec = format!("bin/{name}");
@@ -690,15 +770,43 @@ fn programs_set(signing: &Signing<'_>, body: &[u8]) -> Result<PackedSet>
 }
 
 /// The identifiers of the apps of the programs set ([`PROGRAMS`]): the
-/// `library` app and the apps usertest launches, which usertest's plan file
-/// names for its `/apps` and `/settings` checks.
+/// `library` app, its broken copies and the apps usertest launches, which
+/// usertest's plan file names for its `/apps` and `/settings` checks.
 #[cfg(test)]
 #[must_use]
 pub fn programs_identifiers() -> Vec<&'static str>
 {
     std::iter::once(LIBRARY_APP)
+        .chain(BROKEN_LIBRARIES.iter().map(|(identifier, _)| *identifier))
         .chain(REQUESTERS.iter().map(|(identifier, _, _)| *identifier))
         .collect()
+}
+
+/// The reads of the library app and its broken copies under `/apps` that
+/// usertest's plan file names (`APP_FILES`): each library file with its
+/// length and the seed of its pattern, each file a copy breaks refused, and
+/// the file a copy's seal does not name absent.
+#[cfg(test)]
+#[must_use]
+pub fn app_file_reads() -> Vec<String>
+{
+    let mut reads = vec![
+        format!("{LIBRARY_APP}/{SMALL_FILE}:{SMALL_LEN}:1"),
+        format!("{LIBRARY_APP}/{LARGE_FILE}:{LARGE_LEN}:2"),
+    ];
+    reads.extend(
+        BROKEN_LIBRARIES
+            .iter()
+            .map(|(identifier, broken)| match broken
+            {
+                BrokenFile::Unnamed => format!("{identifier}/{UNNAMED_FILE}:absent"),
+                BrokenFile::Changed | BrokenFile::Short | BrokenFile::Long =>
+                {
+                    format!("{identifier}/{LARGE_FILE}:refused")
+                }
+            }),
+    );
+    reads
 }
 
 /// The test-only path: write each refusal fixture of the catalogue whose

@@ -32,6 +32,7 @@ members = [
     "services/sessiond/owners",
     "services/sessiond/table",
     "services/viewd",
+    "services/viewd/apps",
     "services/viewd/compose",
     "services/viewd/tmpfs",
     "services/terminal",

@@ -270,7 +270,7 @@ sessiond creates a session's own services through the session-creator capability
 with no svcmgr recipe ([Supervision](supervision.md) § Late-Launch Rule). Each runs in the session's
 services node, with the session's log source:
 
-- **The view service.** One per session, created before the leader on the three endpoints sessiond
+- **The view service.** One per session, created before the leader on the four endpoints sessiond
   makes for it (§ Per-session endpoints), which it takes by name in one named round, and
   initialised by sessiond's `INIT` ([services/viewd/README.md](../services/viewd/README.md)). It
   holds the session's in-memory trees, `/temp`, `/runtime`, the leader's `/scratch`, and the owner
@@ -305,7 +305,7 @@ session's end; no revoke waits on the server the endpoint reaches.
 | Each fs driver the session's walks reach | vfsd, the first time a walk of the session reaches the driver; at the driver's restart vfsd revokes it, so every capability minted on it fails closed, and creates a fresh one for the new driver | every node, open and filesystem-session capability for the session |
 | logd | sessiond, over logd's seed-only session-minter capability, with the owner, the profile's name and the origin class; a restarted logd, which serves a fresh table, is handed each live session's receive side and record again, so the endpoint and every log capability minted from it persist | nothing: procmgr mints each of the session's processes' log capability from the session's source (§ procmgr Mechanism) |
 | A server session's declared endpoints | sessiond, from the profile's `endpoints`, one for the profile, at sessiond's start | a SEND for each client session whose profile names the endpoint in `uses` and which image policy admits, badged with the client kind, the rights the `uses` entry names and an identity sessiond draws for that (client, endpoint) pair, never reused within a boot ([services/sessiond/README.md](../services/sessiond/README.md) § Server endpoints) |
-| The view service | sessiond, the view service's three endpoints apart: the namespace endpoint, the request endpoint and the tmpfs endpoint | on the namespace endpoint, every node capability of the session namespace and every view's root; on the tmpfs endpoint, every node, open and filesystem-session capability of the session's in-memory trees; on the request endpoint, nothing: sessiond mints the leader's SEND on it, which resolves command names |
+| The view service | sessiond, the view service's four endpoints apart: the namespace endpoint, the request endpoint, the tmpfs endpoint and the apps endpoint | on the namespace endpoint, every node capability of the session namespace and every view's root; on the tmpfs endpoint, every node, open and filesystem-session capability of the session's in-memory trees; on the apps endpoint, every node, open and session capability of the view's app trees, read-only; on the request endpoint, nothing: sessiond mints the leader's SEND on it, which resolves command names |
 
 - **Server sessions.** sessiond holds a declared endpoint's original for the server's profile,
   across the profile's sessions, and hands each session's leader the receive side at its start, so

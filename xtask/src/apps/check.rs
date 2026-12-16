@@ -7,14 +7,15 @@
 //! (`crate::image_check`): every app directory a set's row names agrees with
 //! its seal, file by file, unless it is a refusal fixture of the catalogue
 //! (`svctest_fixtures::apps::APP_FIXTURES`) broken exactly as its defect
-//! lists.
+//! lists, or a broken copy of the library app
+//! (`test_sets::BROKEN_LIBRARIES`) broken exactly as it is made.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use objsig::app::{self, AppError, Contents, Line, Listing, Seal, Set, store};
 use svctest_fixtures::apps::{self as catalogue, AppDefect, TestSet};
 
-use super::test_sets::{PLACES, Place};
+use super::test_sets::{BROKEN_LIBRARIES, BrokenFile, LARGE_FILE, PLACES, Place, UNNAMED_FILE};
 use super::{IMAGE_SET, IMAGE_STORE, app_directory};
 use crate::error::{Result, ensure};
 use crate::signing::body_of;
@@ -203,6 +204,23 @@ pub enum Fixtures
     All,
 }
 
+/// The faults the broken copy of the library app `identifier` shows,
+/// exactly; none for an identifier of no broken copy.
+fn broken_library_faults(identifier: &str) -> Vec<Fault>
+{
+    BROKEN_LIBRARIES
+        .iter()
+        .find(|(broken, _)| *broken == identifier)
+        .map_or_else(Vec::new, |(_, broken)| {
+            vec![match broken
+            {
+                BrokenFile::Changed => Fault::Changed(LARGE_FILE.to_owned()),
+                BrokenFile::Short | BrokenFile::Long => Fault::Length(LARGE_FILE.to_owned()),
+                BrokenFile::Unnamed => Fault::Unnamed(UNNAMED_FILE.to_owned()),
+            }]
+        })
+}
+
 /// Check the set at `set` and its store at `store_dir` on `volume`: the set
 /// parses, each row's directory agrees with it as [`faults`] reads it, unless
 /// the row is a refusal fixture broken as listed, the store holds no
@@ -275,9 +293,10 @@ fn check_set(
         named.insert(directory);
         let wanted = catalogue::app_fixture(&identifier)
             .filter(|_| fixtures != Fixtures::None)
-            .map_or_else(Vec::new, |fixture| {
-                expected(fixture.defect, &format!("bin/{}", fixture.entry))
-            });
+            .map_or_else(
+                || broken_library_faults(&identifier),
+                |fixture| expected(fixture.defect, &format!("bin/{}", fixture.entry)),
+            );
         if found != wanted
         {
             faults_found.push(format!(

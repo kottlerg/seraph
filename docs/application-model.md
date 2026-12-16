@@ -80,7 +80,11 @@ of the test apps in a services-layer image or a test image ([testing.md](testing
 layout), refusing an app whose manifest does not decode or disagrees with its seal. Each session's
 view service reads the sets its profile lists, the image set unless the profile names others, and
 composes the session's `/apps` and `/commands` from them (§ Discovery;
-[services/viewd/README.md](../services/viewd/README.md)). procmgr reads a file an app's seal lists,
+[services/viewd/README.md](../services/viewd/README.md)), and serves each app's tree under
+`/apps/<identifier>` read-only from the app's store directory, once procmgr has verified the
+seal, every block a reader reads checked against the seal's line first
+([services/viewd/docs/apps.md](../services/viewd/docs/apps.md)). procmgr reads a file an app's
+seal lists,
 for a process whose signature policy holds the app role, through `READ_APP_FILE`: it verifies the
 seal in the app role under the root pin and seal hash the reader passes, and checks the file against
 its line ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Label 38:

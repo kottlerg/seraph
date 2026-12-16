@@ -171,11 +171,11 @@ argument the nonce is an ordinary one.
 | `INVALID_ARGUMENT` (5) | A cap that is not an EventQueue with `POST`, or a name block other than the one `pack_open` makes |
 | `PROFILE_REFUSED` (9) | sessiond holds no profile of the name that image policy binds to the interface's id and that starts on an open (`start = open`): a name no profile file carries, a profile sessiond refused at start, a boot profile, or one bound to no interface or to another; logged |
 | `NOT_READY` (10) | A profile the opened one `requires` has no started session yet; the interface asks again after its retry wait |
-| `OWNERS_ABSENT` (11) | The profile uses owner storage, as every profile does, and vfsd's last report finds no mount at `/data/owners`; the interface asks again after its retry wait |
+| `OWNERS_ABSENT` (11) | The profile uses owner storage, as every profile does, and vfsd's last report finds no mount at `/data/owners`, or vfsd answers the owner's root `NO_MOUNT` (`OWNER_ROOT`); the interface asks again after its retry wait |
 | `MEMORY_CRITICAL` (3) | memmgr's pressure level reads `CRITICAL`; the interface waits for it to change and asks again |
 | `TABLE_FULL` (4) | The interface holds `SESSIONS_PER_INTERFACE` sessions, or no slot is free to it and the table did not grow: an interface without `CONSOLE_AUTHORITY` takes a slot only while the free slots after it cover the `CONSOLE_RESERVE` slots kept for local consoles that no console session holds, and the table grows on demand unless the heap cannot hold the larger table |
 | `SHUTTING_DOWN` (8) | `END_SESSIONS` was received and no `RESUME_SESSIONS` after it: sessiond opens no session until the power-off or reset is found not to have taken effect; also when the shutdown step or the interface's end ended the session while it was being opened |
-| `CREATE_FAILED` (6) | A budget node or the leader was not made, vfsd refused the session's endpoint or root, or procmgr refused to mark the leader a job root; `data[0]` is memmgr's, vfsd's or procmgr's error, or 0 for a step of sessiond's own (the lookup of the leader's binary, a derivation, the leader's observation) |
+| `CREATE_FAILED` (6) | A budget node or the leader was not made, vfsd refused the session's endpoint, its root or its owner's root, or procmgr refused to mark the leader a job root; `data[0]` is memmgr's, vfsd's or procmgr's error, or 0 for a step of sessiond's own (the lookup of the leader's binary, a derivation, the leader's observation) |
 
 On every refusal no leader exists: the relay is deleted, or posted when a leader was made and
 destroyed again because its death could not be watched.

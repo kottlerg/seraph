@@ -76,9 +76,11 @@ owner storage, and the terminal is the only interface through which a person sta
   ([services/terminal/README.md](../services/terminal/README.md)).
 - Each session has a vfsd endpoint of its own, which sessiond opens on vfsd's session minter, and
   its leader receives by name (`vfsd.root`) the session's root of vfsd's tree, minted on that
-  endpoint; the session's end revokes every capability vfsd minted for it (§ Per-session
-  endpoints). Every profile uses owner storage, so sessiond opens no session while no mount is at
-  `/data/owners`, and the loss of that mount hangs up every session (§ Session end).
+  endpoint; sessiond holds the root of the profile's owner's directory under `/data/owners`, which
+  vfsd makes on the owner's first session; the session's end revokes every capability vfsd minted
+  for it (§ Per-session endpoints). Every profile uses owner storage, so sessiond opens no session
+  while no mount is at `/data/owners`, and the loss of that mount hangs up every session (§ Session
+  end).
 - The shell starts each external command with std `Command`: a job of the session, whose process
   handle the shell holds as its creator ([programs/shell/README.md](../programs/shell/README.md)).
 - An interface's death ends its sessions at once (§ Session end). pwrmgr's shutdown step posts

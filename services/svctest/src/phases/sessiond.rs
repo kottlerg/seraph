@@ -527,6 +527,17 @@ impl Session
         assert!(status.success(), "{phase}: the leader's exit gave {status}");
     }
 
+    /// End the session by its leader's `exit`, or by whatever ended it
+    /// first: the status its relay gives.
+    pub(super) fn end(mut self, phase: &str) -> ExitStatus
+    {
+        let _ = self
+            .stdin
+            .write_all(b"exit\n")
+            .and_then(|()| self.stdin.flush());
+        self.wait(phase)
+    }
+
     /// Write `line` and a newline to the leader's stdin.
     pub(super) fn send(&mut self, line: &str, phase: &str)
     {
@@ -1441,7 +1452,8 @@ fn serves_a_directory(cap: u64) -> bool
 
 /// A session sessiond opened has a vfsd endpoint of its own: `HOLD_ROOTS`
 /// copies the session's vfsd root, which serves vfsd's root directory and
-/// resolves `/system`; once the leader's exit ends the session, the copy is
+/// resolves `/system`, and the root of its owner's directory under
+/// `/data/owners`, which serves a directory that holds no `system`; once the leader's exit ends the session, the copy is
 /// dead (sessiond revoked the parent of every capability vfsd minted for the
 /// session), and `HOLD_ROOTS` of the ended key replies `NO_SESSION`.
 fn vfsd_roots(operator: u64, phase: &str)
@@ -1484,6 +1496,26 @@ fn vfsd_roots(operator: u64, phase: &str)
         kind, 1,
         "{phase}: system on the session's root is no directory"
     );
+    // The operator profile uses owner storage: the second root is its
+    // owner's directory under /data/owners, which vfsd made on the owner's
+    // first session and which holds no system directory.
+    let owner_root = *roots
+        .get(1)
+        .unwrap_or_else(|| panic!("{phase}: HOLD_ROOTS carried no owner root"));
+    assert!(
+        serves_a_directory(owner_root),
+        "{phase}: the session's owner root does not serve a directory"
+    );
+    assert!(
+        crate::ipc_util::ns::ns_lookup(
+            owner_root,
+            b"system",
+            u64::from(namespace_protocol::NamespaceRights::ALL.raw()),
+            ipc_buf,
+        )
+        .is_err(),
+        "{phase}: the session's owner root resolves system: it is not the owner's directory"
+    );
     session.close(phase);
     let start = std::time::Instant::now();
     while roots
@@ -1509,10 +1541,34 @@ fn vfsd_roots(operator: u64, phase: &str)
     }
 }
 
+/// A session of the operator profile, which uses owner storage, opened and
+/// running before `/data/owners` is torn down, for [`assert_hung_up`].
+pub(super) fn open_owner_session(caps: &Caps, phase: &str) -> Session
+{
+    let mut session = Session::open(operator(caps, phase), phase);
+    session.send(&format!("echo {ECHO_MARKER}"), phase);
+    session.expect(ECHO_MARKER, phase);
+    session
+}
+
+/// Once `/data/owners` is torn down, sessiond hangs up `session`, which
+/// holds owner storage: it interrupts the leader with `HANGUP_CODE` and ends
+/// the session at its profile's `hangup_grace` at the latest, so its relay
+/// gives an end the leader's `exit` did not.
+pub(super) fn assert_hung_up(session: Session, phase: &str)
+{
+    let status = session.wait(phase);
+    assert!(
+        !status.success(),
+        "{phase}: the session that held owner storage ended by its own exit"
+    );
+    std::os::seraph::log!("{phase}: the loss of /data/owners hung up the session ({status})");
+}
+
 /// Once `/data/owners` is torn down, vfsd's notice reaches sessiond within
 /// [`OWNERS_WAIT`], and sessiond refuses an open of the operator profile,
 /// which uses owner storage, `OWNERS_ABSENT`; a session it opened before the
-/// notice reached it is ended by its leader's exit.
+/// notice reached it is ended by its leader's exit or by its hangup.
 pub(super) fn assert_owners_absent(caps: &Caps, phase: &str)
 {
     let operator = operator(caps, phase);
@@ -1522,7 +1578,12 @@ pub(super) fn assert_owners_absent(caps: &Caps, phase: &str)
         match Session::try_open(operator, phase)
         {
             Err((sl::OWNERS_ABSENT, _)) => break,
-            Ok(session) => session.close(phase),
+            // A session opened before the notice reached sessiond may be
+            // hung up before its exit.
+            Ok(session) =>
+            {
+                let _ = session.end(phase);
+            }
             Err((label, code)) =>
             {
                 panic!("{phase}: OPEN_SESSION without /data/owners replied {label:#x} ({code})")

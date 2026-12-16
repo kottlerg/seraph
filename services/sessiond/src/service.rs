@@ -20,7 +20,7 @@ use ipc::badge::Rights;
 use ipc::gate::Admitted;
 use ipc::procmgr_labels::{OBSERVE_CAUSE_EXITED, OBSERVE_EVENT_END, ObserverEvent};
 use ipc::procmgr_process_state::EXITED;
-use ipc::{IpcMessage, procmgr_labels, sessiond_labels as sl};
+use ipc::{IpcMessage, procmgr_labels, sessiond_labels as sl, vfsd_errors};
 use sessiond_config::launch::{Budget, LeaderCreate};
 use sessiond_config::profile::Start;
 use sessiond_table::{Interface, OwnerStorage, Refused, Session, Storage, Tables};
@@ -76,6 +76,20 @@ enum Settled
     Pending,
     /// `START_SESSION` started the leader.
     Started,
+}
+
+/// Why the leader of a session was not made; nothing is left made.
+enum Unmade
+{
+    /// A step failed: the code `CREATE_FAILED` carries, memmgr's,
+    /// procmgr's or vfsd's refusal, or 0 for a step of sessiond's own.
+    Failed(u64),
+    /// The profile uses owner storage and vfsd reports no mount at
+    /// `/data/owners`: the open is refused `OWNERS_ABSENT`.
+    OwnersAbsent,
+    /// The session was retired meanwhile, by the shutdown step or its
+    /// interface's end.
+    Retired,
 }
 
 impl Sessiond
@@ -289,12 +303,13 @@ impl Sessiond
                 std::os::seraph::log!(debug: "session {slot} opened");
                 IpcMessage::builder(sl::SUCCESS).word(0, key).build()
             }
-            Err(Some(code)) =>
+            Err(Unmade::Failed(code)) =>
             {
                 std::os::seraph::log!(warn: "session not opened, code={code:#x}");
                 IpcMessage::builder(sl::CREATE_FAILED).word(0, code).build()
             }
-            Err(None) => IpcMessage::new(sl::SHUTTING_DOWN),
+            Err(Unmade::OwnersAbsent) => IpcMessage::new(sl::OWNERS_ABSENT),
+            Err(Unmade::Retired) => IpcMessage::new(sl::SHUTTING_DOWN),
         }
     }
 
@@ -454,14 +469,24 @@ impl Sessiond
                 return;
             }
         };
-        if let Err(code) =
-            self.create_leader(key, slot, profile, 0, process_abi::CREATOR_ROUNDS_NAMED)
+        match self.create_leader(key, slot, profile, 0, process_abi::CREATOR_ROUNDS_NAMED)
         {
-            std::os::seraph::log!(
-                warn: "profile {name} not started, code={:#x}",
-                code.unwrap_or(0)
-            );
-            return;
+            Ok(()) => (),
+            Err(Unmade::Failed(code)) =>
+            {
+                std::os::seraph::log!(warn: "profile {name} not started, code={code:#x}");
+                return;
+            }
+            Err(Unmade::OwnersAbsent) =>
+            {
+                std::os::seraph::log!(warn: "profile {name} not started: no mount is at /data/owners");
+                return;
+            }
+            Err(Unmade::Retired) =>
+            {
+                std::os::seraph::log!(warn: "profile {name} not started: its session was retired");
+                return;
+            }
         }
         let Ok((handle, slot)) = self.claim(key, 0)
         else
@@ -593,10 +618,8 @@ impl Sessiond
     /// entry with what was made and the job-root capability, install a copy
     /// of the SEND as the leader's creator endpoint serving `rounds`, and
     /// observe the leader; the pin is given up whatever the outcome.
-    /// `Err(Some)` with the code `CREATE_FAILED` carries, nothing left made
-    /// and the relay deleted or posted; `Err(None)` when the session was
-    /// retired meanwhile, by the shutdown step or its interface's end, what
-    /// was made destroyed.
+    /// On an error nothing is left made, and the relay is deleted or posted
+    /// ([`Unmade`]).
     #[inline(never)]
     fn create_leader(
         &self,
@@ -605,7 +628,7 @@ impl Sessiond
         profile: usize,
         relay: u64,
         rounds: u32,
-    ) -> Result<(), Option<u64>>
+    ) -> Result<(), Unmade>
     {
         let Some(record) = self.loaded.records.get(profile)
         else
@@ -616,7 +639,7 @@ impl Sessiond
             }
             self.end_session(key, "its profile is gone");
             self.release_session(slot);
-            return Err(Some(0));
+            return Err(Unmade::Failed(0));
         };
         let options = LeaderCreate {
             private_image: record.private_image,
@@ -630,10 +653,10 @@ impl Sessiond
             {
                 self.end_session(key, "its leader was not made");
                 self.release_session(slot);
-                return Err(Some(code));
+                return Err(Unmade::Failed(code));
             }
         };
-        let vfsd = self.open_vfsd(key, slot, &nodes, handle, thread)?;
+        let (vfsd, owner_root) = self.open_vfsd(key, slot, record, &nodes, (handle, thread))?;
         // Its badge names the session; 0 when it cannot be made, which
         // fails the install below.
         let bootstrap = crate::rounds::leader_badge(key)
@@ -665,6 +688,7 @@ impl Sessiond
             vfsd_parent: vfsd.parent,
             vfsd_session: vfsd.session,
             vfsd_root: vfsd.root,
+            owner_root,
             ..Session::default()
         };
         if !self.fill(key, &made)
@@ -672,13 +696,13 @@ impl Sessiond
             calls::destroy_process(handle);
             self.finish(&made);
             self.release_session(slot);
-            return Err(None);
+            return Err(Unmade::Retired);
         }
         if let Err(code) = marked
         {
             self.end_session(key, "its leader's tree was not configured");
             self.release_session(slot);
-            return Err(Some(code));
+            return Err(Unmade::Failed(code));
         }
         // The leader's copy descends from the entry's SEND, so the revoke
         // that ends the rounds or the session removes it.
@@ -689,31 +713,39 @@ impl Sessiond
         {
             self.end_session(key, "its creator endpoint was not installed");
             self.release_session(slot);
-            return Err(Some(code));
+            return Err(Unmade::Failed(code));
         }
         if self.watch(key, handle).is_err()
         {
             self.end_session(key, "its leader could not be observed");
             self.release_session(slot);
-            return Err(Some(0));
+            return Err(Unmade::Failed(0));
         }
         self.settle(key, slot, Settled::Pending);
         Ok(())
     }
 
-    /// Open the session `key`'s vfsd endpoint on its services node. When it
-    /// fails, the leader made (`nodes`, `handle`, `thread`) is destroyed,
-    /// the session ended and its slot `slot` released: the code to reply.
+    /// Open the session `key`'s vfsd endpoint on its services node and,
+    /// when the profile `record` uses owner storage, have vfsd mint the
+    /// root of its owner's directory under `/data/owners` on it
+    /// (`OWNER_ROOT`), which vfsd makes on the owner's first session:
+    /// what was opened and that root (0 for none), which sessiond holds and
+    /// the leader is not given. When either fails, the leader made
+    /// (`nodes`, and `leader`'s handle and main-thread cap) is destroyed,
+    /// the session ended and its slot `slot` released: [`Unmade::OwnersAbsent`]
+    /// when vfsd reports no mount at `/data/owners` (`NO_MOUNT`), the code
+    /// to reply otherwise.
     fn open_vfsd(
         &self,
         key: u64,
         slot: usize,
+        record: &crate::profiles::Record,
         nodes: &Nodes,
-        handle: u64,
-        thread: u64,
-    ) -> Result<crate::vfsd::Opened, Option<u64>>
+        leader: (u64, u64),
+    ) -> Result<(crate::vfsd::Opened, u64), Unmade>
     {
-        self.vfsd.open(nodes.services).map_err(|code| {
+        let (handle, thread) = leader;
+        let unmade = |why: &str| {
             calls::destroy_process(handle);
             self.finish(&Session {
                 node: nodes.session,
@@ -723,10 +755,37 @@ impl Sessiond
                 thread,
                 ..Session::default()
             });
-            self.end_session(key, "its vfsd endpoint was not opened");
+            self.end_session(key, why);
             self.release_session(slot);
-            Some(code)
-        })
+        };
+        let opened = self.vfsd.open(nodes.services).map_err(|code| {
+            unmade("its vfsd endpoint was not opened");
+            Unmade::Failed(code)
+        })?;
+        if record.owner_storage == OwnerStorage::Unused
+        {
+            return Ok((opened, 0));
+        }
+        match self
+            .vfsd
+            .owner_root(opened.session, record.owner.to_bytes())
+        {
+            Ok(root) => Ok((opened, root)),
+            Err(code) =>
+            {
+                self.vfsd.close(&opened, &[opened.root]);
+                if code == vfsd_errors::NO_MOUNT
+                {
+                    unmade("no mount is at /data/owners");
+                    Err(Unmade::OwnersAbsent)
+                }
+                else
+                {
+                    unmade("its owner's root was not made");
+                    Err(Unmade::Failed(code))
+                }
+            }
+        }
     }
 
     /// Make the budget nodes `record` asks and the leader, charged to the

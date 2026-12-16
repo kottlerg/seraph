@@ -238,6 +238,21 @@ impl Vfsd
         }
     }
 
+    /// The root of the owner `owner`'s directory under `/data/owners` that
+    /// vfsd mints on the session `session` (`OWNER_ROOT`), making the
+    /// directory when it is absent, or the code vfsd refused it with
+    /// (`vfsd_errors::NO_MOUNT` while no mount is at `/data/owners`; 0 when
+    /// the call failed).
+    pub fn owner_root(&self, session: u64, owner: [u8; 16]) -> Result<u64, u64>
+    {
+        let session = SessionId::from_word(session).ok_or(0u64)?;
+        self.root_of(&MinterRequest::OwnerRoot {
+            session,
+            rights: NamespaceRights::ALL.raw(),
+            owner: vl::OwnerId(owner),
+        })
+    }
+
     /// The root a `PATH_ROOT` or `OWNER_ROOT` request mints, or the code
     /// vfsd refused it with (0 when the call failed or the reply carried no
     /// root).

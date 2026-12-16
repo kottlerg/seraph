@@ -370,8 +370,10 @@ fn unmount_busy_then_forced_phase(caps: &Caps)
         "the relative path {DATA_FILE_RELATIVE} no longer resolves after BUSY"
     );
 
+    let owned = super::sessiond::open_owner_session(caps, "vfsd_unmount_busy_then_forced");
     force_unmount_data(caps);
     super::sessiond::assert_owners_absent(caps, "vfsd_unmount_busy_then_forced");
+    super::sessiond::assert_hung_up(owned, "vfsd_unmount_busy_then_forced");
     small.seek(SeekFrom::Start(0)).expect("seek the data file");
     let mut inline = [0u8; 8];
     assert_stale(

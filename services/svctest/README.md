@@ -600,7 +600,9 @@ mount; `LABEL_VERSION_MISMATCH` and `NOT_FOUND` for a wrong version and a short 
 mounts and unmounts of the data partition below; services/vfsd/docs/vfs-ipc-interface.md § Label 11
 owns the wire shape. Once the forced unmount, and the teardown after the fs-driver death phase's
 spent restart budget, have removed the mount at `/data/owners`, sessiond must refuse an
-`OPEN_SESSION` of the `operator` profile, which uses owner storage, `OWNERS_ABSENT` within 10 s, and
+`OPEN_SESSION` of the `operator` profile, which uses owner storage, `OWNERS_ABSENT` within 10 s; a
+session of that profile opened before the forced unmount must be hung up, its relay giving an end
+its leader's `exit` did not; and
 once the data partition is mounted there again it must open one, whose leader echoes, within 10 s
 ([sessiond](../sessiond/README.md)). `caps[14]` is a SEND on the same endpoint badged
 `SWAP_AUTHORITY`; the `vfsd_swap_partition` phase, which runs after the short-path phase, requires
@@ -877,8 +879,9 @@ once, each ending on its leader's exit. A leader's `caps` finds by name the Noti
 `EventQueue` the services-layer sessiond serves every leader in its named rounds
 (`HOLD_NOTIFICATION_NAME`, `HOLD_QUEUE_NAME`), and its session's vfsd root (`VFSD_ROOT_NAME`) an
 endpoint, and reports its creator endpoint gone. A copy of a session's vfsd root that sessiond's
-`HOLD_ROOTS` gives serves vfsd's root directory, and `system` resolves on it; once the leader's
-exit has ended the session, neither the copy nor the node reached through it answers `NS_STAT`
+`HOLD_ROOTS` gives serves vfsd's root directory, and `system` resolves on it; the copy of its owner
+root it gives beside it serves a directory on which `system` does not resolve; once the leader's
+exit has ended the session, neither the copies nor the node reached through it answers `NS_STAT`
 within 5 s, and `HOLD_ROOTS` of the ended key replies `NO_SESSION`. A leader of an
 interface registered under `sessiond_labels::SILENT_NONCE`, which takes no named rounds, echoes
 while another session runs and ends beside it, and its relay gives `EXIT_KILLED` no sooner than

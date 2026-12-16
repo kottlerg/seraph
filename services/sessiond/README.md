@@ -91,7 +91,11 @@ hands vfsd the receive side, a `SEND|GRANT` derived from the parent, and a charg
 session's services node, to which vfsd charges the session's record (`OPEN_SESSION`). It then has
 vfsd mint the session's root of its tree at `/` on the endpoint (`PATH_ROOT`), which the leader
 receives by name in its rounds, as `sessiond_labels::VFSD_ROOT_NAME`, after sessiond's own
-entries. Every capability vfsd mints for the session descends from the parent, so the revoke of the
+entries. For a profile that uses owner storage it also has vfsd mint the root of the profile's
+owner's directory under `/data/owners` on the endpoint (`OWNER_ROOT`), which vfsd makes on the
+owner's first session; sessiond holds that root, which marks the session as one that holds owner
+storage, and gives it to no process. vfsd's `NO_MOUNT` there refuses the open `OWNERS_ABSENT`.
+Every capability vfsd mints for the session descends from the parent, so the revoke of the
 parent at the session's end kills each of them wherever it went. sessiond opens no session that
 uses owner storage, which every profile does, while no mount is at `/data/owners`: it watches the
 mount on a Notification of its own (`WATCH_OWNERS`), reads vfsd's state of it (`OWNERS_STATE`) at
@@ -273,14 +277,15 @@ sessions at once, a session that runs the
 [`leader`](../fixtures/leader/README.md) fixture as its leader, lists its job and has it stopped,
 then exits, a session stopped whole, a leader that finds sessiond's two test capabilities and its
 vfsd root by name and holds no creator endpoint once its rounds end, a session's vfsd root that
-serves vfsd's tree and is dead, with a node reached through it, once the session has ended, and a
+serves vfsd's tree and its owner root that serves its owner's directory, both dead, with a node
+reached through the first, once the session has ended, and a
 leader that never asks for its rounds,
 which another session runs beside and the deadline ends. Its `oom_policy` phase opens a session
 whose leader runs a job larger than the `stopsrc` fixture's, and checks that oomd stops that job
 first, then `stopsrc`'s, then the session, then `memhog`
 ([services/svctest/README.md](../svctest/README.md)). Its unmount phases show sessiond refusing an
-open `OWNERS_ABSENT` once `/data/owners` is unmounted or torn down, and opening one again once it is
-mounted. `cargo xtask test terminal` drives the
+open `OWNERS_ABSENT` once `/data/owners` is unmounted or torn down, hanging up a session opened
+before the unmount, and opening one again once it is mounted. `cargo xtask test terminal` drives the
 terminal's session end to end, and the `shutdown` case's reboot and power-button boots show the
 shutdown step ([xtask/README.md](../../xtask/README.md)).
 

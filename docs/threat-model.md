@@ -1058,7 +1058,7 @@ configuration role ([signing.md](signing.md)).
 - A session's owner comes from its profile, never from a request: derived for an image profile,
   recorded for a machine profile, and never a profile field; vfsd mints on the session's endpoint
   only that owner's directory and the spaces granted to it (`services/sessiond`, `services/vfsd`;
-  [#2138](https://github.com/kottlerg/seraph/issues/2138),
+  [#2141](https://github.com/kottlerg/seraph/issues/2141),
   [#2156](https://github.com/kottlerg/seraph/issues/2156)).
 - A server session's endpoints serve only sessions of its own owner unless the image or a statement
   admits another, and each client's badge identity is drawn per (client, endpoint) pair, so two

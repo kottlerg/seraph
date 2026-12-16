@@ -4,64 +4,180 @@
 // programs/usertest/src/lib.rs
 
 //! Host-testable part of the programs-surface test orchestrator: the
-//! declarations of its recipe's env and the supervision of one tester's run
+//! declarations of its plan file and the supervision of one tester's run
 //! (docs/testing.md § Per-program tester protocol).
 //!
-//! The recipe names the testers the image holds in the env entry
-//! `TESTERS` ([`TesterList`]), bounds each tester's run in
-//! `TESTER_BOUND_MS` ([`parse_bound`], [`supervise`]), and the whole run of
-//! the testers in `TESTER_RUN_BOUND_MS` ([`tester_bound`]).
+//! The plan file [`PLAN_PATH`] holds one `KEY = value` per line ([`Plan`]). It
+//! names the testers the image holds under `TESTERS` ([`TesterList`]), bounds
+//! each tester's run in `TESTER_BOUND_MS` ([`parse_bound`], [`supervise`]), and
+//! the whole run of the testers in `TESTER_RUN_BOUND_MS` ([`tester_bound`]).
 //!
-//! usertest's recipe seeds the authorities its testers need and declares, in
-//! the env entry `TESTER_SEEDS`, which tester takes which:
-//! `<tester>:<slot>[,<slot>...]`, one entry per tester, entries joined by
-//! `;`. A slot indexes usertest's own seed list; the tester's bootstrap slot
-//! `k` is the `k`-th slot its entry names.
+//! usertest is the leader of a session whose creator serves the authorities its
+//! testers need as named capabilities. The plan file declares, under
+//! `TESTER_SEEDS`, which tester takes which:
+//! `<tester>:<name>[,<name>...]`, one entry per tester, entries joined by `;`.
+//! A name is a capability usertest finds by name at bootstrap; the tester's
+//! bootstrap slot `k` is the `k`-th name its entry names.
 
 use std::time::Duration;
 
-/// The env entry that carries the seed declaration.
+/// The plan file usertest reads its declarations from.
+pub const PLAN_PATH: &str = "/system/tests/usertest.conf";
+
+/// The plan key that carries the seed declaration.
 pub const TESTER_SEEDS: &str = "TESTER_SEEDS";
 
-/// usertest's own seed slot: `pwrmgr.shutdown`, which ends the run and which
-/// no tester may take.
-pub const OWN_SLOT: usize = 0;
+/// The plan key that names the apps of the test profile's sets, each by its
+/// identifier, joined by `;`: those `/apps` lists, and `/settings` beside
+/// `common` ([`view_listing`]).
+pub const APPS: &str = "APPS";
+
+/// The keys a plan file may set.
+const PLAN_KEYS: [&str; 5] = [
+    TESTERS,
+    TESTER_BOUND_MS,
+    TESTER_RUN_BOUND_MS,
+    TESTER_SEEDS,
+    APPS,
+];
+
+/// The entry `/settings` holds beside one per app: the ported tools'
+/// dotfiles and XDG configuration, never an identifier.
+pub const SETTINGS_COMMON: &str = "common";
+
+/// The names a directory of the session view must list, `expected`, against
+/// those it lists, `found`: each expected one absent is
+/// [`Mismatch::Missing`], then each listed one not expected
+/// [`Mismatch::Unnamed`]. Empty when the listing is exactly the expected
+/// names, in any order.
+#[must_use]
+pub fn view_listing(expected: &[String], found: &[String]) -> Vec<Mismatch>
+{
+    expected
+        .iter()
+        .filter(|name| !found.contains(name))
+        .map(|name| Mismatch::Missing(name.clone()))
+        .chain(
+            found
+                .iter()
+                .filter(|name| !expected.contains(name))
+                .map(|name| Mismatch::Unnamed(name.clone())),
+        )
+        .collect()
+}
+
+/// The identifiers `value`, the value of [`APPS`], names; empty entries are
+/// skipped.
+#[must_use]
+pub fn apps(value: &str) -> Vec<String>
+{
+    value
+        .split(';')
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Why a plan file was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanError
+{
+    /// The 1-based line has no `=`.
+    NoSeparator(usize),
+    /// The 1-based line sets a key the plan does not define.
+    UnknownKey(usize, String),
+    /// The 1-based line sets a key an earlier line set.
+    Repeated(usize, String),
+}
+
+/// The parsed plan file: the value each key it sets carries.
+#[derive(Debug, Default)]
+pub struct Plan
+{
+    values: Vec<(String, String)>,
+}
+
+impl Plan
+{
+    /// Parse `text`, the plan file: one `KEY = value` per line, whitespace around the `=`
+    /// and at the line's ends trimmed, blank lines and lines starting with `#` skipped.
+    ///
+    /// # Errors
+    /// The first line that does not hold, as [`PlanError`] says.
+    pub fn parse(text: &str) -> Result<Plan, PlanError>
+    {
+        let mut plan = Plan::default();
+        for (index, raw) in text.lines().enumerate()
+        {
+            let line_no = index.saturating_add(1);
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#')
+            {
+                continue;
+            }
+            let (key, value) = line
+                .split_once('=')
+                .ok_or(PlanError::NoSeparator(line_no))?;
+            let key = key.trim();
+            if !PLAN_KEYS.contains(&key)
+            {
+                return Err(PlanError::UnknownKey(line_no, key.to_string()));
+            }
+            if plan.values.iter().any(|(k, _)| k == key)
+            {
+                return Err(PlanError::Repeated(line_no, key.to_string()));
+            }
+            plan.values
+                .push((key.to_string(), value.trim().to_string()));
+        }
+        Ok(plan)
+    }
+
+    /// The value the file sets for `key`, empty when it does not set it.
+    #[must_use]
+    pub fn get(&self, key: &str) -> &str
+    {
+        self.values
+            .iter()
+            .find(|(k, _)| k == key)
+            .map_or("", |(_, v)| v.as_str())
+    }
+}
 
 /// Why a declaration was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SeedsError
 {
-    /// An entry without the `:` between the tester and its slots, or with
+    /// An entry without the `:` between the tester and its names, or with
     /// an empty tester name.
     Entry(String),
-    /// A slot that is not a decimal number, is usertest's own
-    /// ([`OWN_SLOT`]), or lies at or past the seed slots usertest takes.
-    Slot(String),
+    /// An empty capability name, which no capability has.
+    Name(String),
     /// A tester named by two entries.
     Repeated(String),
 }
 
-/// The parsed declaration: each tester's slots, in the order its bootstrap
-/// slots take them.
+/// The parsed declaration: each tester's capability names, in the order its
+/// bootstrap slots take them.
 #[derive(Debug, Default)]
 pub struct SeedPlan
 {
-    entries: Vec<(String, Vec<usize>)>,
+    entries: Vec<(String, Vec<String>)>,
 }
 
 impl SeedPlan
 {
-    /// Parse `decl`, the value of [`TESTER_SEEDS`], against usertest's
-    /// `slot_count` seed slots. An empty value declares nothing.
+    /// Parse `decl`, the value of [`TESTER_SEEDS`]. An empty value declares
+    /// nothing.
     ///
     /// # Errors
-    /// The first entry or slot that does not hold, as [`SeedsError`] says.
-    pub fn parse(decl: &str, slot_count: usize) -> Result<SeedPlan, SeedsError>
+    /// The first entry or name that does not hold, as [`SeedsError`] says.
+    pub fn parse(decl: &str) -> Result<SeedPlan, SeedsError>
     {
         let mut plan = SeedPlan::default();
         for entry in decl.split(';').filter(|e| !e.is_empty())
         {
-            let (tester, slots) = entry
+            let (tester, names) = entry
                 .split_once(':')
                 .filter(|(tester, _)| !tester.is_empty())
                 .ok_or_else(|| SeedsError::Entry(entry.to_string()))?;
@@ -69,27 +185,32 @@ impl SeedPlan
             {
                 return Err(SeedsError::Repeated(tester.to_string()));
             }
-            let slots = slots
+            let names = names
                 .split(',')
-                .map(|s| match s.parse::<usize>()
-                {
-                    Ok(slot) if slot != OWN_SLOT && slot < slot_count => Ok(slot),
-                    _ => Err(SeedsError::Slot(s.to_string())),
+                .map(|n| {
+                    if n.is_empty()
+                    {
+                        Err(SeedsError::Name(n.to_string()))
+                    }
+                    else
+                    {
+                        Ok(n.to_string())
+                    }
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            plan.entries.push((tester.to_string(), slots));
+            plan.entries.push((tester.to_string(), names));
         }
         Ok(plan)
     }
 
-    /// The slots declared for `tester`, empty when it has no entry.
+    /// The capability names declared for `tester`, empty when it has no entry.
     #[must_use]
-    pub fn slots_for(&self, tester: &str) -> &[usize]
+    pub fn names_for(&self, tester: &str) -> &[String]
     {
         self.entries
             .iter()
             .find(|(t, _)| t == tester)
-            .map_or(&[], |(_, slots)| slots.as_slice())
+            .map_or(&[], |(_, names)| names.as_slice())
     }
 
     /// The testers the declaration has an entry for.
@@ -97,15 +218,28 @@ impl SeedPlan
     {
         self.entries.iter().map(|(t, _)| t.as_str())
     }
+
+    /// The first declared name, with its tester, for which `held` is false:
+    /// a capability usertest did not receive, which fails the run before any
+    /// tester starts. `None` when `held` holds for every name.
+    pub fn first_unheld(&self, held: impl Fn(&str) -> bool) -> Option<(&str, &str)>
+    {
+        self.entries.iter().find_map(|(tester, names)| {
+            names
+                .iter()
+                .find(|name| !held(name))
+                .map(|name| (tester.as_str(), name.as_str()))
+        })
+    }
 }
 
-/// The env entry that names the testers the image holds.
+/// The plan key that names the testers the image holds.
 pub const TESTERS: &str = "TESTERS";
 
-/// The env entry that bounds each tester's run, in milliseconds.
+/// The plan key that bounds each tester's run, in milliseconds.
 pub const TESTER_BOUND_MS: &str = "TESTER_BOUND_MS";
 
-/// The env entry that bounds the whole run of the testers, in milliseconds.
+/// The plan key that bounds the whole run of the testers, in milliseconds.
 pub const TESTER_RUN_BOUND_MS: &str = "TESTER_RUN_BOUND_MS";
 
 /// The bound of the next tester's run, started `elapsed` into the whole run:
@@ -138,7 +272,7 @@ pub enum TestersError
     Repeated(String),
 }
 
-/// The testers usertest's recipe names under [`TESTERS`], `<tester>;<tester>...`: the set the
+/// The testers usertest's plan file names under [`TESTERS`], `<tester>;<tester>...`: the set the
 /// testers directory must hold, no more and no fewer.
 #[derive(Debug)]
 pub struct TesterList
@@ -477,9 +611,29 @@ mod tests
     }
 
     #[test]
+    fn a_declared_name_usertest_did_not_receive_is_found()
+    {
+        // Defect caught: a name usertest did not receive found only when its
+        // tester is spawned, after the testers before it ran, rather than
+        // before any tester starts.
+        let plan = SeedPlan::parse("hello:pwrmgr.deny;log:logd.query,logd.control").unwrap();
+        let held = |received: &'static [&'static str]| move |name: &str| received.contains(&name);
+        assert_eq!(
+            plan.first_unheld(held(&["pwrmgr.deny", "logd.query", "logd.control"])),
+            None
+        );
+        assert_eq!(
+            plan.first_unheld(held(&["pwrmgr.deny", "logd.query"])),
+            Some(("log", "logd.control"))
+        );
+        assert_eq!(plan.first_unheld(held(&[])), Some(("hello", "pwrmgr.deny")));
+        assert_eq!(SeedPlan::parse("").unwrap().first_unheld(held(&[])), None);
+    }
+
+    #[test]
     fn a_seed_entry_for_a_tester_the_list_does_not_name_is_found()
     {
-        let plan = SeedPlan::parse("hello:1;crashme:2", 4).unwrap();
+        let plan = SeedPlan::parse("hello:a;crashme:b").unwrap();
         assert_eq!(
             TesterList::parse("hello")
                 .unwrap()
@@ -673,63 +827,132 @@ mod tests
         assert_eq!(run.killed_at, Some(Duration::ZERO));
     }
 
+    // The defect caught: a tester handed the capabilities of another entry, or in an order other
+    // than its entry's, which fixes the bootstrap slot each lands in.
     #[test]
-    fn each_tester_takes_the_slots_its_entry_names_in_order()
+    fn each_tester_takes_the_names_its_entry_lists_in_order()
     {
-        let plan = SeedPlan::parse("hello:1;crashme:3,2", 4).unwrap();
-        assert_eq!(plan.slots_for("hello"), &[1]);
-        assert_eq!(plan.slots_for("crashme"), &[3, 2]);
+        let plan = SeedPlan::parse("hello:pwrmgr.deny;log:logd.query,logd.control").unwrap();
+        assert_eq!(plan.names_for("hello"), names(&["pwrmgr.deny"]));
+        assert_eq!(
+            plan.names_for("log"),
+            names(&["logd.query", "logd.control"])
+        );
     }
 
+    // The defect caught: a tester without an entry handed a capability it never declared.
     #[test]
     fn a_tester_without_an_entry_and_an_empty_declaration_take_nothing()
     {
-        let plan = SeedPlan::parse("hello:1", 4).unwrap();
-        assert_eq!(plan.slots_for("deadline"), &[] as &[usize]);
+        let plan = SeedPlan::parse("hello:pwrmgr.deny").unwrap();
+        assert_eq!(plan.names_for("deadline"), &[] as &[String]);
         assert_eq!(
-            SeedPlan::parse("", 4).unwrap().slots_for("hello"),
-            &[] as &[usize]
+            SeedPlan::parse("").unwrap().names_for("hello"),
+            &[] as &[String]
         );
     }
 
-    // The defect caught: a tester handed usertest's own shutdown authority,
-    // or a slot usertest never took, which would reach the tester as an
-    // absent cap instead of failing the run.
+    // The defect caught: a tester declared an empty name, which no capability
+    // has, taken instead of failing the run.
     #[test]
-    fn the_own_slot_and_a_slot_past_the_seeds_are_refused()
+    fn an_empty_name_is_refused()
     {
         assert_eq!(
-            SeedPlan::parse("hello:0", 4).unwrap_err(),
-            SeedsError::Slot("0".to_string())
+            SeedPlan::parse("hello:").unwrap_err(),
+            SeedsError::Name(String::new())
         );
         assert_eq!(
-            SeedPlan::parse("hello:4", 4).unwrap_err(),
-            SeedsError::Slot("4".to_string())
+            SeedPlan::parse("hello:a,,b").unwrap_err(),
+            SeedsError::Name(String::new())
         );
     }
 
+    // The defect caught: an entry with no tester or no separator, or a tester named twice,
+    // accepted and its names given to the wrong tester.
     #[test]
     fn malformed_entries_and_repeated_testers_are_refused()
     {
         assert_eq!(
-            SeedPlan::parse("hello", 4).unwrap_err(),
+            SeedPlan::parse("hello").unwrap_err(),
             SeedsError::Entry("hello".to_string())
         );
         assert_eq!(
-            SeedPlan::parse(":1", 4).unwrap_err(),
-            SeedsError::Entry(":1".to_string())
+            SeedPlan::parse(":a").unwrap_err(),
+            SeedsError::Entry(":a".to_string())
         );
         assert_eq!(
-            SeedPlan::parse("hello:x", 4).unwrap_err(),
-            SeedsError::Slot("x".to_string())
-        );
-        assert_eq!(
-            SeedPlan::parse("hello:", 4).unwrap_err(),
-            SeedsError::Slot(String::new())
-        );
-        assert_eq!(
-            SeedPlan::parse("hello:1;hello:2", 4).unwrap_err(),
+            SeedPlan::parse("hello:a;hello:b").unwrap_err(),
             SeedsError::Repeated("hello".to_string())
         );
+    }
+
+    // The defect caught: a plan file read with its comments, blank lines or padding taken as
+    // part of a value.
+    #[test]
+    fn a_plan_file_with_its_four_keys_comments_and_blank_lines_is_read()
+    {
+        let plan = Plan::parse(
+            "# the testers\n\n  TESTERS = hello;shell  \nTESTER_BOUND_MS=2000\n\
+             TESTER_RUN_BOUND_MS\t=\t60000\n  # note\nTESTER_SEEDS = hello:pwrmgr.deny\n",
+        )
+        .unwrap();
+        assert_eq!(plan.get(TESTERS), "hello;shell");
+        assert_eq!(plan.get(TESTER_BOUND_MS), "2000");
+        assert_eq!(plan.get(TESTER_RUN_BOUND_MS), "60000");
+        assert_eq!(plan.get(TESTER_SEEDS), "hello:pwrmgr.deny");
+    }
+
+    // The defect caught: a key the file does not set reading as something other than empty,
+    // which the declarations then take for a value.
+    #[test]
+    fn a_key_the_file_lacks_reads_empty()
+    {
+        let plan = Plan::parse("TESTERS = hello\n").unwrap();
+        assert_eq!(plan.get(TESTER_SEEDS), "");
+        assert_eq!(Plan::parse("").unwrap().get(TESTERS), "");
+    }
+
+    // The defect caught: a line without `=` skipped, so a mistyped plan runs with a value
+    // missing.
+    #[test]
+    fn a_line_without_a_separator_is_refused_at_its_line()
+    {
+        assert_eq!(
+            Plan::parse("TESTERS = hello\n\nTESTER_BOUND_MS 2000\n").unwrap_err(),
+            PlanError::NoSeparator(3)
+        );
+    }
+
+    // The defect caught: a misspelt key ignored, or a key set twice with one value silently
+    // winning.
+    #[test]
+    fn an_unknown_key_and_a_repeated_key_are_refused_at_their_line()
+    {
+        assert_eq!(
+            Plan::parse("TESTERS = hello\nTESTER_BOUND = 5\n").unwrap_err(),
+            PlanError::UnknownKey(2, "TESTER_BOUND".to_string())
+        );
+        assert_eq!(
+            Plan::parse("TESTERS = hello\n# c\nTESTERS = shell\n").unwrap_err(),
+            PlanError::Repeated(3, "TESTERS".to_string())
+        );
+    }
+
+    // The defect caught: a session view's directory that leaves out an app
+    // of the profile's sets, or lists one no set names, taken as a pass.
+    #[test]
+    fn a_view_listing_must_be_exactly_the_expected_names()
+    {
+        let expected = apps("a.b;c.d;");
+        assert_eq!(expected, names(&["a.b", "c.d"]));
+        assert_eq!(view_listing(&expected, &names(&["c.d", "a.b"])), Vec::new());
+        assert_eq!(
+            view_listing(&expected, &names(&["c.d", "e.f"])),
+            vec![
+                Mismatch::Missing("a.b".to_string()),
+                Mismatch::Unnamed("e.f".to_string())
+            ]
+        );
+        assert_eq!(view_listing(&[], &[]), Vec::new());
     }
 }

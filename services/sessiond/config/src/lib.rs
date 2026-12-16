@@ -126,6 +126,9 @@ pub enum ErrorKind
     /// capabilities from its view, and a session's endpoints reach a leader
     /// only in its named rounds, which an app leader does not serve.
     EndpointsAppLeader,
+    /// `seeds` on a profile an app leads: the seeds reach a leader only in
+    /// its named rounds, which an app leader does not serve.
+    SeedsAppLeader,
 }
 
 impl core::fmt::Display for Error
@@ -161,6 +164,7 @@ impl core::fmt::Display for Error
             {
                 f.write_str("endpoints or uses on a profile an app leads")
             }
+            ErrorKind::SeedsAppLeader => f.write_str("seeds on a profile an app leads"),
         }
     }
 }

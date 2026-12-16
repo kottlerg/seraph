@@ -86,7 +86,8 @@ pub enum ImageHarness
     Ktest,
     /// The services harness, which svcmgr launches from its recipe.
     Svctest,
-    /// The programs harness, which svcmgr launches from its recipe.
+    /// The programs harness, which sessiond starts as the leader of the test
+    /// profile's session.
     Usertest,
     /// The userspace benchmark suite, which svcmgr launches from its recipe.
     Ubench,
@@ -94,8 +95,9 @@ pub enum ImageHarness
 
 impl ImageHarness
 {
-    /// The harnesses svcmgr launches, each from the recipe of its name
-    /// ([`Self::recipe`]) staged in `system/config/svcmgr/services/`.
+    /// The harnesses a supervisor launches: svctest and ubench by svcmgr from
+    /// their recipes, usertest by sessiond from the test profile
+    /// ([`Self::staged`]).
     pub const SUPERVISED: [Self; 3] = [Self::Svctest, Self::Usertest, Self::Ubench];
 
     /// The harness's name: the `<name>` of its terminal marker, and, for a
@@ -113,16 +115,31 @@ impl ImageHarness
         }
     }
 
-    /// The file name of the recipe svcmgr launches the harness from, `None`
+    /// The sysroot-relative path of the file whose presence stages the
+    /// harness: the recipe svcmgr launches svctest or ubench from, and the
+    /// test profile sessiond starts at boot, whose leader is usertest. `None`
     /// for ktest, which no supervisor launches.
     #[must_use]
-    pub fn recipe(self) -> Option<String>
+    pub fn staged(self) -> Option<&'static str>
     {
         match self
         {
             Self::Ktest => None,
-            Self::Svctest | Self::Usertest | Self::Ubench => Some(format!("{}.svc", self.name())),
+            Self::Svctest => Some("system/config/svcmgr/services/svctest.svc"),
+            Self::Ubench => Some("system/config/svcmgr/services/ubench.svc"),
+            Self::Usertest => Some("system/config/profiles/usertest.profile"),
         }
+    }
+
+    /// Whether svcmgr launches the harness from its recipe, so its failed
+    /// launch or death is svcmgr's to log: svctest and ubench. sessiond starts
+    /// usertest, as its test profile's leader, and powers the system off when
+    /// it exits, so a usertest that ends before its marker ends the boot
+    /// without one.
+    #[must_use]
+    pub fn launched_by_svcmgr(self) -> bool
+    {
+        matches!(self, Self::Svctest | Self::Ubench)
     }
 
     fn parse(name: &str) -> Option<Self>

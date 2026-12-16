@@ -433,16 +433,21 @@ fn pack(
 /// The sysroot-relative directory of the recipes svcmgr starts.
 const STAGED_RECIPES: &str = "system/config/svcmgr/services";
 
+/// The sysroot-relative directory of the image profiles sessiond starts.
+const STAGED_PROFILES: &str = "system/config/profiles";
+
 /// The kind of image a pack of the sysroot at `sysroot` with `harness`'s
 /// bundle writes: the kernel layer's for ktest; a services-layer image when
 /// the sysroot stages a services-layer harness
 /// (`crate::svctest_stage::services_layer`); a test image when a recipe it
-/// stages in `system/config/svcmgr/services/` names a test feature or
-/// publishes a negative-test twin ([`layers::installed`]); the default image otherwise.
+/// stages in `system/config/svcmgr/services/` names a test feature, publishes
+/// a negative-test twin or seeds one, or an image profile it stages in
+/// `system/config/profiles/` is led by one ([`layers::installed`]); the
+/// default image otherwise.
 ///
 /// # Errors
-/// When the staged recipes are two harnesses' (`services_layer`), or a staged
-/// recipe cannot be read, or its name or text is not UTF-8.
+/// When the staged harnesses are two harnesses' (`services_layer`), or a staged
+/// recipe or profile cannot be read, or its name or text is not UTF-8.
 pub fn image_of(sysroot: &Path, harness: Harness) -> Result<Image>
 {
     if matches!(harness, Harness::Ktest)
@@ -453,10 +458,28 @@ pub fn image_of(sysroot: &Path, harness: Harness) -> Result<Image>
     {
         return Ok(Image::Services);
     }
-    let staged = sysroot.join(STAGED_RECIPES);
+    for dir in [STAGED_RECIPES, STAGED_PROFILES]
+    {
+        if staged_test_feature(sysroot, dir)?
+        {
+            return Ok(Image::Harness);
+        }
+    }
+    Ok(Image::Default)
+}
+
+/// Whether a file staged in the sysroot-relative directory `dir` of the
+/// sysroot at `sysroot` is a test feature ([`layers::installed`]); a
+/// directory the sysroot lacks holds none.
+///
+/// # Errors
+/// When a staged file cannot be read, or its name or text is not UTF-8.
+fn staged_test_feature(sysroot: &Path, dir: &str) -> Result<bool>
+{
+    let staged = sysroot.join(dir);
     if !staged.is_dir()
     {
-        return Ok(Image::Default);
+        return Ok(false);
     }
     for entry in
         fs::read_dir(&staged).with_context(|| format!("failed to read {}", staged.display()))?
@@ -472,25 +495,25 @@ pub fn image_of(sysroot: &Path, harness: Harness) -> Result<Image>
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| err!("{} has a name that is not UTF-8", path.display()))?;
-        let install = layers::installed(&format!("{STAGED_RECIPES}/{name}"), || {
+        let install = layers::installed(&format!("{dir}/{name}"), || {
             fs::read(&path).with_context(|| format!("failed to read {}", path.display()))
         })?;
         if install.role == Role::Test
         {
-            return Ok(Image::Harness);
+            return Ok(true);
         }
     }
-    Ok(Image::Default)
+    Ok(false)
 }
 
 /// The harnesses an image of kind `image`, packed from the sysroot at
 /// `sysroot` with `harness`'s bundle, boots: ktest for the ktest bundle, and
-/// otherwise each harness svcmgr launches whose recipe is staged in
-/// `system/config/svcmgr/services/` and held by the image (a services-layer image
+/// otherwise each harness a supervisor launches whose file is staged
+/// ([`ImageHarness::staged`]) and held by the image (a services-layer image
 /// leaves usertest's out).
 ///
 /// # Errors
-/// When a staged harness recipe cannot be read, or no install row places it.
+/// When a staged harness file cannot be read, or no install row places it.
 fn image_harnesses(sysroot: &Path, harness: Harness, image: Image) -> Result<Vec<ImageHarness>>
 {
     if matches!(harness, Harness::Ktest)
@@ -500,17 +523,17 @@ fn image_harnesses(sysroot: &Path, harness: Harness, image: Image) -> Result<Vec
     let mut booted = Vec::new();
     for candidate in ImageHarness::SUPERVISED
     {
-        let Some(recipe) = candidate.recipe()
+        let Some(staged) = candidate.staged()
         else
         {
             continue;
         };
-        let path = sysroot.join(STAGED_RECIPES).join(&recipe);
+        let path = sysroot.join(staged);
         if !path.is_file()
         {
             continue;
         }
-        let install = layers::installed(&format!("{STAGED_RECIPES}/{recipe}"), || {
+        let install = layers::installed(staged, || {
             fs::read(&path).with_context(|| format!("failed to read {}", path.display()))
         })?;
         if image.holds(install)
@@ -1952,7 +1975,9 @@ mod tests
         "/system/config",
         "/system/config/svcmgr",
         "/system/config/svcmgr/tests",
-        "/system/config/svcmgr/tests/usertest.svc",
+        "/system/config/sessiond",
+        "/system/config/sessiond/usertest",
+        "/system/config/sessiond/usertest/usertest.profile",
         "/system/config/svcmgr/tests/svctest.svc",
         "/system/config/svcmgr/services",
         "/system/config/svcmgr/services/sessiond.svc",
@@ -1998,8 +2023,8 @@ mod tests
             ("system/services/vfsd", "vfsd"),
             ("system/services/drivers/test-dma", "test-dma"),
             (
-                "system/config/svcmgr/tests/usertest.svc",
-                "binary = /system/tests/usertest\n",
+                "system/config/sessiond/usertest/usertest.profile",
+                "leader = program /system/tests/usertest\n",
             ),
             (
                 "system/config/svcmgr/tests/svctest.svc",
@@ -2067,7 +2092,7 @@ mod tests
                 "/programs",
                 "/system/tests/programs",
                 "/system/tests/usertest",
-                "/system/config/svcmgr/tests/usertest.svc",
+                "/system/config/sessiond",
                 "/system/config/svcmgr/services",
             ])
         );
@@ -2077,6 +2102,7 @@ mod tests
                 "/system/tests",
                 "/system/services/drivers",
                 "/system/config/svcmgr/tests",
+                "/system/config/sessiond",
                 "/data/owners",
                 "[data]/svctest",
             ])
@@ -2191,11 +2217,38 @@ mod tests
         .unwrap();
         assert_eq!(image_of(&sysroot, Harness::Init).unwrap(), Image::Default);
         assert_eq!(image_of(&sysroot, Harness::Ktest).unwrap(), Image::Kernel);
+        // The default profile, led by the shell, makes no test image; the
+        // test profile, led by usertest, does.
+        let profiles = sysroot.join(STAGED_PROFILES);
+        fs::create_dir_all(&profiles).unwrap();
         fs::write(
-            services.join("usertest.svc"),
-            "binary = /system/tests/usertest\n",
+            profiles.join("console.profile"),
+            "leader = program /programs/shell\n",
         )
         .unwrap();
+        assert_eq!(image_of(&sysroot, Harness::Init).unwrap(), Image::Default);
+        // The usertest image as `mkdisk --usertest` stages it: sessiond's
+        // usertest-image recipe, which seeds the deny twin, over the default
+        // one, and the test profile; each alone makes a test image.
+        let default_recipe = fs::read(services.join("sessiond.svc")).unwrap();
+        fs::write(
+            services.join("sessiond.svc"),
+            include_str!("../../rootfs/system/config/svcmgr/tests/usertest/sessiond.svc"),
+        )
+        .unwrap();
+        assert_eq!(image_of(&sysroot, Harness::Init).unwrap(), Image::Harness);
+        let usertest = sysroot.join(ImageHarness::Usertest.staged().unwrap());
+        fs::write(
+            &usertest,
+            include_str!("../../rootfs/system/config/sessiond/usertest/usertest.profile"),
+        )
+        .unwrap();
+        assert_eq!(image_of(&sysroot, Harness::Init).unwrap(), Image::Harness);
+        assert_eq!(
+            image_harnesses(&sysroot, Harness::Init, Image::Harness).unwrap(),
+            [ImageHarness::Usertest]
+        );
+        fs::write(services.join("sessiond.svc"), default_recipe).unwrap();
         assert_eq!(image_of(&sysroot, Harness::Init).unwrap(), Image::Harness);
         fs::write(
             services.join("svctest.svc"),
@@ -2206,12 +2259,12 @@ mod tests
         // whose image holds no recipe.
         image_of(&sysroot, Harness::Init).unwrap_err();
         assert_eq!(image_of(&sysroot, Harness::Ktest).unwrap(), Image::Kernel);
-        fs::remove_file(services.join("usertest.svc")).unwrap();
+        fs::remove_file(&usertest).unwrap();
         assert_eq!(image_of(&sysroot, Harness::Init).unwrap(), Image::Services);
     }
 
     // Defect caught: a record naming a harness the image does not boot (a
-    // services-layer image's usertest recipe, which the pack leaves out, or
+    // services-layer image's usertest profile, which the pack leaves out, or
     // svctest under the ktest bundle), or missing one it boots, so `run`
     // binds its default pass marker and its death line to the wrong harness.
     #[test]
@@ -2228,14 +2281,12 @@ mod tests
         .unwrap();
         let of = |harness| image_harnesses(&sysroot, harness, image_of(&sysroot, harness).unwrap());
         assert_eq!(of(Harness::Init).unwrap(), []);
-        fs::write(
-            services.join("usertest.svc"),
-            "binary = /system/tests/usertest\n",
-        )
-        .unwrap();
+        let usertest = sysroot.join(ImageHarness::Usertest.staged().unwrap());
+        fs::create_dir_all(usertest.parent().unwrap()).unwrap();
+        fs::write(&usertest, "leader = program /system/tests/usertest\n").unwrap();
         assert_eq!(of(Harness::Init).unwrap(), [ImageHarness::Usertest]);
         assert_eq!(of(Harness::Ktest).unwrap(), [ImageHarness::Ktest]);
-        fs::remove_file(services.join("usertest.svc")).unwrap();
+        fs::remove_file(&usertest).unwrap();
         fs::write(
             services.join("svctest.svc"),
             "binary = /system/tests/svctest\n",

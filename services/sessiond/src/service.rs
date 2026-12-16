@@ -22,7 +22,7 @@ use ipc::procmgr_labels::{OBSERVE_CAUSE_EXITED, OBSERVE_EVENT_END, ObserverEvent
 use ipc::procmgr_process_state::has_ended;
 use ipc::{IpcMessage, procmgr_labels, sessiond_labels as sl, vfsd_errors};
 use sessiond_config::launch::{Budget, LeaderCreate};
-use sessiond_config::profile::Start;
+use sessiond_config::profile::{OnExit, Start};
 use sessiond_table::{Interface, OwnerStorage, Refused, Session, Storage, Tables};
 use syscall::DeathEvent;
 use syscall_abi::SyscallError;
@@ -757,6 +757,7 @@ impl Sessiond
             thread,
             bootstrap,
             jobs,
+            seeds: record.seeds,
             ..viewed
         };
         match self.fill(key, &made, losses)
@@ -1102,6 +1103,7 @@ impl Sessiond
                 session.handle = made.handle;
                 session.thread = made.thread;
                 session.bootstrap = made.bootstrap;
+                session.seeds = made.seeds;
                 session.jobs = made.jobs;
                 session.vfsd_endpoint = made.vfsd_endpoint;
                 session.vfsd_parent = made.vfsd_parent;
@@ -1673,11 +1675,49 @@ impl Sessiond
             {
                 "its leader ended abnormally"
             };
-            self.end_retired(slot, why);
+            self.end_by_leader(slot, why);
         }
         if full || missed
         {
             self.resync();
+        }
+    }
+
+    /// End the session in `slot`, retired for its leader's end (`why`, for
+    /// the log), then power the system off when its profile's `on_exit` is
+    /// `shutdown`, as the usertest image's test profile's is. The call to
+    /// pwrmgr holds this service thread: pwrmgr's shutdown asks for
+    /// `END_SESSIONS` on another, and with the power off no reply comes. A
+    /// reply, pwrmgr's refusal, is logged, and the system runs on.
+    fn end_by_leader(&self, slot: usize, why: &str)
+    {
+        let profile = self
+            .tables()
+            .sessions
+            .at(slot)
+            .map_or(usize::MAX, |s| s.profile);
+        self.end_retired(slot, why);
+        let shutdown = self
+            .loaded
+            .records
+            .get(profile)
+            .is_some_and(|record| record.on_exit == OnExit::Shutdown);
+        // A profile of `on_exit = shutdown` is taken only while sessiond
+        // holds the seed (`profiles::load`).
+        let seed = self.named.shutdown_seed();
+        if !shutdown || seed == 0
+        {
+            return;
+        }
+        std::os::seraph::log!(notice: "powering off: its profile's on_exit is shutdown");
+        let reply = calls::call(seed, &IpcMessage::new(ipc::pwrmgr_labels::SHUTDOWN));
+        match reply
+        {
+            Ok(reply) => std::os::seraph::log!(
+                warn: "pwrmgr answered the power-off, label {:#x}",
+                reply.label
+            ),
+            Err(e) => std::os::seraph::log!(warn: "the power-off call failed: {e}"),
         }
     }
 
@@ -1706,7 +1746,11 @@ impl Sessiond
             };
             if exited(handle)
             {
-                self.end_session(key, "its leader ended");
+                let retired = self.tables().retire_session(key);
+                if let Some(retired) = retired
+                {
+                    self.end_by_leader(retired, "its leader ended");
+                }
             }
             else if exited(view)
             {

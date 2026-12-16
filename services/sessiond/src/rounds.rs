@@ -21,8 +21,10 @@
 //! The rounds carry sessiond's named entries, then the session's own: its
 //! vfsd root, as `sessiond_labels::VFSD_ROOT_NAME`, and a launcher's SEND on
 //! its view service's request endpoint, as `viewd_labels::RESOLVER_NAME`,
-//! then a copy of each capability its entry holds on a server-session
-//! endpoint, under the name `crate::endpoints` gives it, each a copy of what
+//! then, in the usertest image, a copy of each of sessiond's test seeds its
+//! profile's `seeds` key names, under its name in
+//! `sessiond_labels::TEST_SEEDS`, then a copy of each capability its entry
+//! holds on a server-session endpoint, under the name `crate::endpoints` gives it, each a copy of what
 //! the session's entry holds, derived under a pin on the session's slot so no
 //! session's end deletes it meanwhile. A held capability whose copy cannot be
 //! derived, one its server profile's close has revoked, is left out of its
@@ -46,6 +48,9 @@ use crate::Sessiond;
 pub struct Named
 {
     entries: Vec<(&'static str, u64)>,
+    /// The usertest image's test seeds, by their index in
+    /// `sessiond_labels::TEST_SEEDS`; each 0 when sessiond does not hold it.
+    test_seeds: [u64; sl::TEST_SEEDS.len()],
 }
 
 /// Ring entries of the held `EventQueue`.
@@ -58,7 +63,61 @@ impl Named
     {
         Self {
             entries: Vec::new(),
+            test_seeds: [0; sl::TEST_SEEDS.len()],
         }
+    }
+
+    /// These entries with the test seeds `seeds`, by their index in
+    /// `sessiond_labels::TEST_SEEDS`, 0 for one not held.
+    pub fn with_test_seeds(self, seeds: [u64; sl::TEST_SEEDS.len()]) -> Self
+    {
+        Self {
+            test_seeds: seeds,
+            ..self
+        }
+    }
+
+    /// The test seeds held, bit `i` for `sessiond_labels::TEST_SEEDS[i]`.
+    pub fn test_seeds_held(&self) -> u8
+    {
+        self.test_seeds
+            .iter()
+            .enumerate()
+            .filter(|&(_, &cap)| cap != 0)
+            .fold(0, |mask, (i, _)| {
+                mask | 1u8
+                    .checked_shl(u32::try_from(i).unwrap_or(u32::MAX))
+                    .unwrap_or(0)
+            })
+    }
+
+    /// The test seed sessiond powers off with, `pwrmgr.shutdown`; 0 when it
+    /// does not hold it.
+    pub fn shutdown_seed(&self) -> u64
+    {
+        self.test_seeds
+            .get(sl::TEST_SEED_SHUTDOWN)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The `nth` of the test seeds the mask `seeds` gives a leader, in the
+    /// order of `sessiond_labels::TEST_SEEDS`: its name and sessiond's seed.
+    fn test_seed(&self, nth: usize, seeds: u8) -> Option<(&'static str, u64)>
+    {
+        sl::TEST_SEEDS
+            .iter()
+            .zip(self.test_seeds)
+            .enumerate()
+            .filter(|&(i, _)| {
+                seeds
+                    .checked_shr(u32::try_from(i).unwrap_or(u32::MAX))
+                    .unwrap_or(0)
+                    & 1
+                    != 0
+            })
+            .nth(nth)
+            .map(|(_, (&name, cap))| (name, cap))
     }
 
     /// The two held originals of an instance given `HOLD_ARG`; `None`,
@@ -84,6 +143,7 @@ impl Named
                 (sl::HOLD_NOTIFICATION_NAME, notification),
                 (sl::HOLD_QUEUE_NAME, queue),
             ],
+            test_seeds: [0; sl::TEST_SEEDS.len()],
         })
     }
 
@@ -208,8 +268,9 @@ impl Sessiond
     }
 
     /// The named entry at `index` of the session `session`'s rounds: one
-    /// every leader's rounds carry, or past them one its entry holds on a
-    /// server-session endpoint (`Held::nth`).
+    /// every leader's rounds carry, past them one of the test seeds its
+    /// profile gives the leader (`Session::seeds`), and past those one its
+    /// entry holds on a server-session endpoint (`Held::nth`).
     fn session_entry<'a>(&'a self, index: usize, session: &'a Session) -> Option<(&'a str, u64)>
     {
         let base = self.named.len();
@@ -219,7 +280,13 @@ impl Sessiond
                 .named
                 .entry(index, (session.vfsd_root, session.view.resolver));
         }
-        let (side, cap) = session.held.nth(index.saturating_sub(base))?;
+        let past = index.saturating_sub(base);
+        let seeds = usize::try_from(session.seeds.count_ones()).unwrap_or(usize::MAX);
+        if past < seeds
+        {
+            return self.named.test_seed(past, session.seeds);
+        }
+        let (side, cap) = session.held.nth(past.saturating_sub(seeds))?;
         let record = self.loaded.records.get(session.profile)?;
         let name = self.endpoints.name(session.profile, record, side)?;
         Some((name, cap))

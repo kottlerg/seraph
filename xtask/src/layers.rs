@@ -186,9 +186,19 @@ pub const FILE_ROWS: &[(&str, Class, &str)] = &[
         "the services layer's image profiles and image policy",
     ),
     (
-        "rootfs/system/config/svcmgr/tests/usertest.svc",
+        "rootfs/system/config/svcmgr/tests/usertest/",
         Class::Layer(Layer::Programs),
-        "usertest's recipe",
+        "sessiond's recipe in the usertest image, which seeds it the test seeds",
+    ),
+    (
+        "rootfs/system/config/sessiond/usertest/",
+        Class::Layer(Layer::Programs),
+        "the test profile, whose session's leader is usertest",
+    ),
+    (
+        "rootfs/system/tests/usertest.conf",
+        Class::Layer(Layer::Programs),
+        "usertest's plan file: its testers, their bounds and the capabilities each takes",
     ),
     (
         "rootfs/data/machine/",
@@ -517,6 +527,12 @@ pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
         "the recipes of the harnesses and the fixtures",
     ),
     (
+        "system/config/svcmgr/tests/usertest/",
+        Layer::Programs,
+        Role::Test,
+        "sessiond's recipe in the usertest image",
+    ),
+    (
         "system/config/sessiond/tests/",
         Layer::Services,
         Role::Test,
@@ -633,6 +649,18 @@ pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
         Layer::Programs,
         Role::Test,
         "usertest",
+    ),
+    (
+        "system/config/sessiond/usertest/",
+        Layer::Programs,
+        Role::Test,
+        "the test profile",
+    ),
+    (
+        "system/tests/usertest.conf",
+        Layer::Programs,
+        Role::Test,
+        "usertest's plan file",
     ),
 ];
 
@@ -752,29 +780,37 @@ fn provides_test_twin(line: &str) -> bool
 {
     line.split_once('=').is_some_and(|(key, value)| {
         key.trim() == "provides"
-            && value.split_whitespace().any(|entry| {
-                let name = entry.split_once(':').map_or(entry, |(name, _)| name);
-                name.rsplit_once('.')
-                    .is_some_and(|(_, last)| last == "deny")
-            })
+            && value
+                .split_whitespace()
+                .any(|entry| is_test_twin(entry.split_once(':').map_or(entry, |(name, _)| name)))
     })
 }
 
-/// The published names only a test recipe may seed: vfsd's test session
-/// minter, whose sessions a test opens, ends and resets beside sessiond's
+/// Whether the published name `name` is a negative-test twin: its last
+/// dot-component is `deny`.
+fn is_test_twin(name: &str) -> bool
+{
+    name.rsplit_once('.')
+        .is_some_and(|(_, last)| last == "deny")
+}
+
+/// The published names, besides the negative-test twins, only a test recipe
+/// may seed: vfsd's test session minter, whose sessions a test opens, ends and resets beside sessiond's
 /// (`ipc::vfsd_labels::SESSION_MINTER_TEST_BADGE`).
 const TEST_ONLY_SEEDS: &[&[u8]] = &[ipc::published_names::VFSD_SESSIONS_TEST];
 
 /// Whether the recipe line `line` is a `seed` line naming one of
-/// [`TEST_ONLY_SEEDS`], so the recipe that holds it is a test feature and the
-/// default image holds none.
+/// [`TEST_ONLY_SEEDS`] or a negative-test twin (`pwrmgr.deny`, as
+/// [`provides_test_twin`] judges a `provides` entry), which only a test image
+/// publishes, so the recipe that holds it is a test feature and the default
+/// image holds none.
 fn seeds_test_only(line: &str) -> bool
 {
     line.split_once('=').is_some_and(|(key, value)| {
         key.trim() == "seed"
             && value
                 .split_whitespace()
-                .any(|name| TEST_ONLY_SEEDS.contains(&name.as_bytes()))
+                .any(|name| TEST_ONLY_SEEDS.contains(&name.as_bytes()) || is_test_twin(name))
     })
 }
 
@@ -1416,6 +1452,11 @@ mod tests
                 Some((programs, test)),
             ),
             ("programs/shell", Some((programs, system))),
+            ("system/tests/usertest.conf", Some((programs, test))),
+            (
+                "system/config/sessiond/usertest/usertest.profile",
+                Some((programs, test)),
+            ),
             ("system/tests/usertest2", None),
             ("system/tests/other", None),
             ("stray", None),
@@ -1428,8 +1469,8 @@ mod tests
             .to_string();
         assert!(refused.contains("stray/file: no install row"), "{refused}");
         // A recipe is judged by what it names as well as by its row.
-        let staged = installed("system/config/svcmgr/services/usertest.svc", || {
-            Ok(b"binary = /system/tests/usertest\n".to_vec())
+        let staged = installed("system/config/profiles/usertest.profile", || {
+            Ok(b"leader = program /system/tests/usertest\n".to_vec())
         })
         .unwrap();
         assert_eq!((staged.layer, staged.role), (programs, test));
@@ -1476,14 +1517,16 @@ mod tests
             judged("binary = /system/services/x\nprovides = x.ctl:client\nstop_source = program\n"),
             (services, Role::System)
         );
-        // A comment naming the twin, or another key, publishes nothing.
+        // A comment naming the twin publishes nothing.
         assert_eq!(
             judged("# provides = pwrmgr.deny:client\nbinary = /system/services/pwrmgr\n"),
             (services, Role::System)
         );
+        // A seed of the twin, which only a test image publishes, is a test
+        // feature (`seeds_test_only`).
         assert_eq!(
             judged("binary = /system/services/pwrmgr\nseed = pwrmgr.deny\n"),
-            (services, Role::System)
+            (services, Role::Test)
         );
         // The repository's recipes: the default ones publish no twin, the test
         // ones do.
@@ -1572,6 +1615,22 @@ seed = logd.sessions vfsd.sessions.test
             judged(
                 "# seed = vfsd.sessions.test
 binary = /system/services/sessiond
+"
+            ),
+            Role::System
+        );
+        assert_eq!(
+            judged(
+                "binary = /system/services/sessiond
+seed = vfsd.sessions pwrmgr.deny
+"
+            ),
+            Role::Test
+        );
+        assert_eq!(
+            judged(
+                "binary = /system/services/sessiond
+seed = vfsd.sessions pwrmgr.denied deny
 "
             ),
             Role::System

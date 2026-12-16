@@ -1,9 +1,16 @@
 # usertest
 
 Programs-surface test orchestrator. Checks the per-program tester binaries
-under `/system/tests/programs/` against the testers its recipe names, spawns each,
+under `/system/tests/programs/` against the testers its plan file names, spawns each,
 and reports a pass/fail verdict from the child's exit status, per the
 harness model in [docs/testing.md](../../docs/testing.md).
+
+usertest is the leader of the test profile's session
+(`rootfs/system/config/sessiond/usertest/usertest.profile`), which sessiond starts at boot in the
+usertest image (`cargo xtask mkdisk --usertest`). It reads its plan file,
+`/system/tests/usertest.conf`, through the profile's read-only `/system`, prints its marker and
+exits; sessiond, on the profile's `on_exit = shutdown`, then powers the system off with its own
+`pwrmgr.shutdown` seed, which usertest never holds.
 
 Each tester runs with its stdout and stderr piped. `usertest` forwards every line of both to the
 boot log as `[<tester>:out]` or `[<tester>:err]`, and drains the two streams at once, each on a
@@ -14,8 +21,8 @@ for the tester's exit status and the end of both streams within the run's bound 
 
 ## Testers
 
-The recipe's env entry `TESTERS` names the testers the image holds, entries joined by `;`
-(`rootfs/system/config/svcmgr/tests/usertest.svc`); a new tester is added to it. The list is written
+The plan file's key `TESTERS` names the testers the image holds, entries joined by `;`
+(`rootfs/system/tests/usertest.conf`); a new tester is added to it. The list is written
 by hand rather than derived from the build, so a build or a staging that drops or renames a tester
 fails the run instead of shrinking it. Before any tester starts, `usertest` compares the files under
 `/system/tests/programs/` with the list: each tester named and absent, and each present and unnamed,
@@ -24,7 +31,7 @@ is a FAIL line of its own (`<tester>: FAIL, not in /system/tests/programs`,
 tester named twice, and a `TESTER_SEEDS` entry for a tester the list does not name fail the run
 before any tester starts.
 
-The env entry `TESTER_BOUND_MS` bounds each tester's run, from its spawn to its exit and the end of
+The key `TESTER_BOUND_MS` bounds each tester's run, from its spawn to its exit and the end of
 both its output streams. A tester still running at the bound is killed and reported as
 `<tester>: FAIL, no exit within <ms> ms`, and the testers after it run. A tester that exits while a
 process it started holds its output open fails at the bound too, with nothing to kill, and a seeded
@@ -36,7 +43,7 @@ tester's pass. It is 20000 ms: six times the slowest tester's pass on a loaded h
 riscv64 debug at a host load of about 10). A missing, zero or non-numeric bound fails the run before
 any tester starts.
 
-The env entry `TESTER_RUN_BOUND_MS` bounds the whole run of the testers, from the first tester's
+The key `TESTER_RUN_BOUND_MS` bounds the whole run of the testers, from the first tester's
 spawn. Each tester's bound is the lesser of `TESTER_BOUND_MS` and the time the whole run has left,
 and a tester not started when the whole run's bound passes is a FAIL line of its own
 (`<tester>: FAIL, not started: the run's bound of <ms> ms passed`). So hung testers hold a boot at
@@ -53,19 +60,31 @@ the run before any tester starts.
 
 ## Seeds
 
-usertest takes its recipe's seeds over the bootstrap protocol, up to eight slots. Slot 0 is its
-own, `pwrmgr.shutdown`, with which it powers off at the end of the run. The later seeds are
-authorities testers take: the recipe's env entry `TESTER_SEEDS` declares, per tester, the slots
-usertest hands it (`<tester>:<slot>[,<slot>...]`, entries joined by `;`), and usertest gives that
-tester a copy of each as its bootstrap caps
+usertest takes the capabilities its testers need by name, with `bootstrap_cap`, among those the
+test profile's `seeds` key gives it through sessiond's named rounds. It holds no
+`pwrmgr.shutdown`. The plan file's key `TESTER_SEEDS` declares, per tester, the names usertest
+hands it (`<tester>:<name>[,<name>...]`, entries joined by `;`), and usertest gives that tester a
+copy of each as its bootstrap caps
 ([runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Bootstrap caps), the tester's slot
-`k` being the `k`-th slot its entry names. A tester with no entry gets no creator endpoint. A
-declaration that names slot 0, a slot past the eight, a tester twice, or a tester `TESTERS` does not
-name, or that does not parse, fails the run before any tester starts. The recipe declares
-`hello:1`: the hello tester takes `pwrmgr.deny` and checks that pwrmgr refuses it
-([programs/hello/README.md](../hello/README.md) § Tester). It declares `log:2,3`: the log tester
-takes `logd.query` and `logd.control` and hands copies to `/programs/log`
-([programs/log/README.md](../log/README.md) § Tester).
+`k` being the `k`-th name its entry lists. A tester with no entry gets no creator endpoint. A
+declaration that names a capability usertest did not receive, a tester twice, or a tester
+`TESTERS` does not name, or that does not parse, fails the run before any tester starts. The plan
+file declares `hello:pwrmgr.deny`: the hello tester takes `pwrmgr.deny` and checks that pwrmgr
+refuses it ([programs/hello/README.md](../hello/README.md) § Tester). It declares
+`log:logd.query,logd.control`: the log tester takes `logd.query` and `logd.control` and hands
+copies to `/programs/log` ([programs/log/README.md](../log/README.md) § Tester).
+
+---
+
+## Session view
+
+Before its testers, usertest checks the session view it leads. `/apps` lists exactly the apps the
+plan file's key `APPS` names, the apps of the test profile's sets (`/system/config/apps.set` and the
+programs layer's test set `/system/tests/apps/programs/usertest.set`), `/settings` lists `common`
+and one entry per app, and a file is created, renamed, read and removed in
+`/files/usertest-view`, which crosses into the owner's storage. The view holds a read-only
+`/system` (`view_system = yes`) and, as a program leader's, a read-only `/programs`. The
+command-line testers make their fixture directories under `/files/usertest`.
 
 ---
 
@@ -76,13 +95,13 @@ programs/usertest/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    ├── lib.rs    # recipe env parsers, tester reconciliation, run bound (host-tested)
+    ├── lib.rs    # plan file parsers, tester reconciliation, run bound (host-tested)
     └── main.rs   # seed bootstrap + discovery + spawn loop + summary marker
 ```
 
 `usertest` ships no per-program testers itself. Each program under `programs/<name>/` may ship a
 tester at `programs/<name>/tester/`; the tester binary lands at `/system/tests/programs/<name>`, is
-named in the recipe's `TESTERS` (§ Testers), and is discovered at runtime, per [docs/testing.md §
+named in the plan file's `TESTERS` (§ Testers), and is discovered at runtime, per [docs/testing.md §
 Per-program tester protocol](../../docs/testing.md#per-program-tester-protocol).
 
 ---

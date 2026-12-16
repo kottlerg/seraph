@@ -37,7 +37,7 @@ pub const OWNER_KEY: &str = "owner";
 pub const IMAGE_SET: &str = "/system/config/apps.set";
 
 /// The profile's keys, in the order of [`Fields::lines`].
-pub const KEYS: [&str; 16] = [
+pub const KEYS: [&str; 18] = [
     "leader",
     "preset",
     "start",
@@ -54,6 +54,8 @@ pub const KEYS: [&str; 16] = [
     crate::endpoints::ENDPOINTS_KEY,
     crate::endpoints::USES_KEY,
     "persist",
+    "seeds",
+    "on_exit",
 ];
 
 /// The index of each key in [`KEYS`].
@@ -75,6 +77,8 @@ mod key
     pub const ENDPOINTS: usize = 13;
     pub const USES: usize = 14;
     pub const PERSIST: usize = 15;
+    pub const SEEDS: usize = 16;
+    pub const ON_EXIT: usize = 17;
 }
 
 /// What a session of the profile runs as its leader.
@@ -135,6 +139,20 @@ pub enum Persist
     None,
 }
 
+/// What sessiond does when a session's leader exits, beyond ending the
+/// session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OnExit
+{
+    /// `end`, the default: nothing more.
+    #[default]
+    End,
+    /// `shutdown`: power the system off with sessiond's `pwrmgr.shutdown`
+    /// seed, which sessiond holds in the usertest image alone
+    /// (`sessiond_labels::TEST_SEEDS_ARG`).
+    Shutdown,
+}
+
 /// A restarting profile's limit and backoff: a profile restarts when it
 /// states both, `restart_limit` and `restart_backoff`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +209,12 @@ pub struct Profile<'a>
     pub(crate) uses: &'a str,
     /// `persist`, default `owner`.
     pub persist: Persist,
+    /// `seeds`: the seeds of `sessiond_labels::TEST_SEEDS` the leader
+    /// receives by name, bit `i` for the seed at index `i`; 0 when the
+    /// key is absent.
+    pub seeds: u8,
+    /// `on_exit`, default `end`.
+    pub on_exit: OnExit,
 }
 
 impl<'a> Profile<'a>
@@ -223,6 +247,26 @@ impl<'a> Profile<'a>
     pub fn uses(&self) -> impl Iterator<Item = crate::endpoints::Used<'a>>
     {
         crate::endpoints::used_entries(self.uses)
+    }
+
+    /// Whether the profile names a test seed sessiond does not hold, `held`
+    /// being bit `i` for each `sessiond_labels::TEST_SEEDS[i]` it holds: a
+    /// seed its `seeds` gives the leader, or `pwrmgr.shutdown` for an
+    /// `on_exit = shutdown`. sessiond refuses such a profile at load: only
+    /// its usertest-image recipe seeds it with them.
+    #[must_use]
+    pub fn lacks_test_seeds(&self, held: u8) -> bool
+    {
+        let shutdown = u8::try_from(ipc::sessiond_labels::TEST_SEED_SHUTDOWN)
+            .ok()
+            .and_then(|index| 1u8.checked_shl(u32::from(index)))
+            .unwrap_or(0);
+        let needed = match self.on_exit
+        {
+            OnExit::End => self.seeds,
+            OnExit::Shutdown => self.seeds | shutdown,
+        };
+        needed & !held != 0
     }
 
     /// The profiles `requires` names, ascending; none when the key is
@@ -271,6 +315,10 @@ pub struct Fields<'a>
     pub uses: &'a str,
     /// `persist`.
     pub persist: Persist,
+    /// `seeds`, bit `i` for `sessiond_labels::TEST_SEEDS[i]`.
+    pub seeds: u8,
+    /// `on_exit`.
+    pub on_exit: OnExit,
 }
 
 /// Decode the profile `name` (its file's stem) from its file's `bytes`.
@@ -459,6 +507,23 @@ fn take<'a>(
                 _ => return Err(bad),
             };
         }
+        key::SEEDS =>
+        {
+            fields.seeds = seeds(value).map_err(|fault| match fault
+            {
+                ListFault::Form => bad,
+                ListFault::Order => ErrorKind::Order,
+            })?;
+        }
+        key::ON_EXIT =>
+        {
+            fields.on_exit = match value
+            {
+                "end" => OnExit::End,
+                "shutdown" => OnExit::Shutdown,
+                _ => return Err(bad),
+            };
+        }
         _ => return Err(ErrorKind::UnknownKey),
     }
     Ok(())
@@ -494,6 +559,39 @@ fn sets(value: &str) -> Option<&str>
         .then_some(value)
 }
 
+/// The `seeds` list `value` as a mask, bit `i` for
+/// `sessiond_labels::TEST_SEEDS[i]`: one or more of those names, strictly
+/// ascending.
+///
+/// # Errors
+/// [`ListFault::Form`] for an empty list or a name that is none of them,
+/// [`ListFault::Order`] for a name not after the one before it.
+pub(crate) fn seeds(value: &str) -> Result<u8, ListFault>
+{
+    let mut mask = 0u8;
+    let mut last: Option<&str> = None;
+    for name in tokens(value)
+    {
+        let index = ipc::sessiond_labels::TEST_SEEDS
+            .iter()
+            .position(|&seed| seed == name)
+            .ok_or(ListFault::Form)?;
+        if last.is_some_and(|last| last >= name)
+        {
+            return Err(ListFault::Order);
+        }
+        last = Some(name);
+        mask |= 1u8
+            .checked_shl(u32::try_from(index).unwrap_or(u32::MAX))
+            .unwrap_or(0);
+    }
+    if mask == 0
+    {
+        return Err(ListFault::Form);
+    }
+    Ok(mask)
+}
+
 /// A memory value: `none` (`None`) or a size in bytes; `bad` for any other.
 fn memory(value: &[u8], bad: ErrorKind) -> Result<Option<u64>, ErrorKind>
 {
@@ -515,7 +613,9 @@ fn memory(value: &[u8], bad: ErrorKind) -> Result<Option<u64>, ErrorKind>
 /// field's line; [`ErrorKind::EndpointsNotServer`] at the later of the
 /// `preset` and `endpoints` lines; [`ErrorKind::EndpointsAppLeader`] at the
 /// latest of the `leader`, `endpoints` and `uses` lines;
-/// [`ErrorKind::ShareNotBelowMax`] at the later of the two memory lines.
+/// [`ErrorKind::SeedsAppLeader`] at the later of the `leader` and `seeds`
+/// lines; [`ErrorKind::ShareNotBelowMax`] at the later of the two memory
+/// lines.
 pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Error>
 {
     let line = |index: usize| fields.lines.get(index).copied().unwrap_or(0);
@@ -548,6 +648,11 @@ pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Err
             .max(line(key::USES));
         return Err(at(later)(ErrorKind::EndpointsAppLeader));
     }
+    if matches!(leader, Leader::App { .. }) && fields.seeds != 0
+    {
+        let later = line(key::LEADER).max(line(key::SEEDS));
+        return Err(at(later)(ErrorKind::SeedsAppLeader));
+    }
     if let (Some(max), Some(share)) = (fields.memory_max, fields.services_share)
         && share >= max
     {
@@ -571,6 +676,8 @@ pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Err
         endpoints: fields.endpoints,
         uses: fields.uses,
         persist: fields.persist,
+        seeds: fields.seeds,
+        on_exit: fields.on_exit,
     })
 }
 
@@ -635,6 +742,8 @@ mod tests
                 endpoints: "",
                 uses: "",
                 persist: Persist::Owner,
+                seeds: 0,
+                on_exit: OnExit::End,
             }
         );
         assert_eq!(profile.requires().count(), 0);
@@ -777,6 +886,99 @@ mod tests
         );
         assert_eq!(profile.hangup_grace_ms, 2000);
         assert!(profile.private_image);
+    }
+
+    // Defect caught: a seed sessiond does not take given to a leader, a seed
+    // listed twice or out of order taken, seeds given to an app leader, which
+    // takes no named rounds, or a power-off read from another value.
+    #[test]
+    fn seeds_name_sessiond_test_seeds_for_a_program_leader()
+    {
+        let profile = decode_str(
+            "usertest",
+            "leader = program /system/tests/usertest
+             seeds = logd.control logd.query pwrmgr.deny
+             on_exit = shutdown
+",
+        )
+        .unwrap();
+        assert_eq!(profile.seeds, 0b1110);
+        assert_eq!(profile.on_exit, OnExit::Shutdown);
+        assert_eq!(
+            decode_str(
+                "p",
+                "leader = program /a
+on_exit = end
+"
+            )
+            .unwrap()
+            .on_exit,
+            OnExit::End
+        );
+        for (value, kind) in [
+            ("", ErrorKind::Value("seeds")),
+            ("svcmgr.boot", ErrorKind::Value("seeds")),
+            ("logd.query logd.control", ErrorKind::Order),
+            ("logd.query logd.query", ErrorKind::Order),
+            ("pwrmgr.deny Pwrmgr.shutdown", ErrorKind::Value("seeds")),
+        ]
+        {
+            assert_eq!(
+                refusal(&format!(
+                    "leader = program /a
+seeds = {value}
+"
+                )),
+                (2, kind),
+                "{value:?}"
+            );
+        }
+        assert_eq!(
+            refusal(
+                "leader = program /a
+on_exit = power-off
+"
+            ),
+            (2, ErrorKind::Value("on_exit"))
+        );
+        assert_eq!(
+            refusal(
+                "seeds = pwrmgr.deny
+leader = app org.seraph.leader main
+"
+            ),
+            (2, ErrorKind::SeedsAppLeader)
+        );
+    }
+
+    // Defect caught: a profile that powers the system off, or hands its
+    // leader a test seed, taken by a sessiond that holds no such seed, as in
+    // every image but the usertest image.
+    #[test]
+    fn a_profile_needing_a_test_seed_sessiond_lacks_is_refused()
+    {
+        let shutdown = decode_str(
+            "t",
+            "leader = program /a
+on_exit = shutdown
+",
+        )
+        .unwrap();
+        assert!(shutdown.lacks_test_seeds(0));
+        assert!(shutdown.lacks_test_seeds(0b1110));
+        assert!(!shutdown.lacks_test_seeds(0b0001));
+        let seeded = decode_str(
+            "t",
+            "leader = program /a
+seeds = logd.query pwrmgr.deny
+",
+        )
+        .unwrap();
+        assert!(seeded.lacks_test_seeds(0));
+        assert!(seeded.lacks_test_seeds(0b0010));
+        assert!(!seeded.lacks_test_seeds(0b0110));
+        let plain = decode_str("t", CONSOLE).unwrap();
+        assert!(!plain.lacks_test_seeds(0));
     }
 
     // Defect caught: a leader of neither form, or one with a relative or
@@ -1091,7 +1293,7 @@ mod proofs
 
     use svc_grammar::Entry;
 
-    use super::{Fields, Leader, OWNER_KEY, Persist, Preset, Start};
+    use super::{Fields, Leader, OWNER_KEY, OnExit, Persist, Preset, Start};
     use crate::property;
 
     /// The leader of four words, each case of [`property::leader_of_holds`]'s
@@ -1148,7 +1350,7 @@ mod proofs
 
     /// [`step_from_any_state`] on a leader taken.
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(19)]
     fn profile_step_holds_on_a_leader()
     {
         step_from_any_state("leader", "program /a");
@@ -1156,7 +1358,7 @@ mod proofs
 
     /// [`step_from_any_state`] on a leader refused.
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(19)]
     fn profile_step_holds_on_a_refused_leader()
     {
         step_from_any_state("leader", "a");
@@ -1164,7 +1366,7 @@ mod proofs
 
     /// [`step_from_any_state`] on `owner` and a key of none.
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(19)]
     fn profile_step_holds_on_owner_and_unknown_keys()
     {
         step_from_any_state(OWNER_KEY, "a");
@@ -1173,7 +1375,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the preset and the start.
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(19)]
     fn profile_step_holds_on_preset_and_start()
     {
         step_from_any_state("preset", "interactive");
@@ -1186,7 +1388,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the requirements.
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(19)]
     fn profile_step_holds_on_requires()
     {
         step_from_any_state("requires", "a b");
@@ -1197,7 +1399,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the memory bound and the services' share.
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(19)]
     fn profile_step_holds_on_memory()
     {
         step_from_any_state("memory_max", "none");
@@ -1210,7 +1412,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the restart limit and backoff.
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(19)]
     fn profile_step_holds_on_restart()
     {
         step_from_any_state("restart_limit", "1");
@@ -1225,7 +1427,7 @@ mod proofs
     /// [`step_from_any_state`] on the hangup grace, the private image and
     /// the persistence.
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(19)]
     fn profile_step_holds_on_grace_and_image()
     {
         step_from_any_state("hangup_grace", "1s");
@@ -1240,7 +1442,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the debug and core opt-out.
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(19)]
     fn profile_step_holds_on_debug_opt_out()
     {
         step_from_any_state("debug_opt_out", "yes");
@@ -1248,9 +1450,21 @@ mod proofs
         step_from_any_state("debug_opt_out", "x");
     }
 
+    /// [`step_from_any_state`] on the seeds and the leader's exit.
+    #[kani::proof]
+    #[kani::unwind(19)]
+    fn profile_step_holds_on_seeds_and_on_exit()
+    {
+        step_from_any_state("seeds", "logd.query");
+        step_from_any_state("seeds", "a");
+        step_from_any_state("on_exit", "end");
+        step_from_any_state("on_exit", "shutdown");
+        step_from_any_state("on_exit", "x");
+    }
+
     /// [`step_from_any_state`] on the endpoints served and used.
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(19)]
     fn profile_step_holds_on_endpoints_and_uses()
     {
         step_from_any_state("endpoints", "a");
@@ -1307,6 +1521,15 @@ mod proofs
             debug_opt_out: kani::any(),
             sets: "",
             view_system: kani::any(),
+            seeds: kani::any(),
+            on_exit: if kani::any()
+            {
+                OnExit::Shutdown
+            }
+            else
+            {
+                OnExit::End
+            },
         };
         property::profile_finish_holds("p", &fields);
     }

@@ -68,6 +68,8 @@ of a list entry that carries a prefix stays apart from a name, as an entry of `e
 | `endpoints` | one to `endpoints::ENDPOINTS_MAX` entries `<endpoint>` or `<endpoint>:<rights>`, strictly ascending by `<endpoint>`, a name | none | the endpoints the server's sessions serve, each with the rights a client's badge on it may carry |
 | `uses` | one to `endpoints::USES_MAX` entries `<profile>:<endpoint>` or `<profile>:<endpoint>:<rights>`, strictly ascending by `<profile>:<endpoint>`, each part a name | none | the endpoints the session is a client of, each with the rights its badge carries |
 | `persist` | `owner` or `none` | `owner` | where the session keeps its owner's storage: in the owner's directory under `/data/owners`, so the session waits for that mount, or in its view's memory (`viewd_labels::VIEW_OWNER_IN_MEMORY` in `INIT`), ending with the session and needing no mount ([docs/session-supervision.md](../../../docs/session-supervision.md) § Profiles) |
+| `seeds` | one or more names among `sessiond_labels::TEST_SEEDS` (`pwrmgr.shutdown`, `pwrmgr.deny`, `logd.query`, `logd.control`), separated by spaces or tabs, strictly ascending | none | the test seeds the leader receives, each by name in its named rounds, after the session's own entries (vfsd's root, the resolver) and before the server-session endpoints; the usertest image's test profile alone sets it ([docs/testing.md](../../../docs/testing.md) § Test-image exception) |
+| `on_exit` | `end` or `shutdown` | `end` | what sessiond does when the leader exits: the session ends, or sessiond also calls pwrmgr `SHUTDOWN` with its `pwrmgr.shutdown` seed |
 
 A profile restarts when it states both `restart_limit` and `restart_backoff`, and not when it
 states neither. Beside the refusals of the format, a profile is refused:
@@ -93,6 +95,9 @@ states neither. Beside the refusals of the format, a profile is refused:
   `leader`, `endpoints` and `uses` lines: a session's endpoints reach a leader only in its
   named rounds, which an app leader does not serve, and an app takes its capabilities from its
   view;
+- for `seeds` on a profile whose `leader` is an app (`ErrorKind::SeedsAppLeader`), at the later of
+  its `leader` and `seeds` lines: the seeds reach a leader only in its named rounds, which an app
+  leader does not serve;
 - for a `services_share` at or above a finite `memory_max`, at the later of the two lines, which
   would leave the session's jobs no memory.
 
@@ -104,6 +109,11 @@ load, and logs, a profile that sets no finite `memory_max` or no `services_share
 (`launch::bounds_view`): such a profile would leave the view service bounded by nothing below the
 session's own max. The rule is sessiond's, applied once the file has decoded, so
 `profile::decode` takes such a file.
+
+sessiond likewise refuses at load, and logs, a profile whose `seeds` names a test seed it does not
+hold, or whose `on_exit = shutdown` needs a `pwrmgr.shutdown` it does not hold
+(`Profile::lacks_test_seeds`): only sessiond's usertest-image recipe seeds it with the test seeds
+(its argument `test-seeds`), so every other image refuses such a profile.
 
 ### The set of profiles
 

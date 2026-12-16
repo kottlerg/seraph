@@ -2793,13 +2793,11 @@ mod tests
             index("system/services/drivers"),
             index_of(&[("virtio-rng", rng)])
         );
-        // A staged recipe naming a test feature makes the image a test image,
+        // A staged profile led by a test feature makes the image a test image,
         // which holds every driver.
-        let recipe = ctx
-            .sysroot
-            .join("system/config/svcmgr/services/usertest.svc");
-        fs::create_dir_all(recipe.parent().unwrap()).unwrap();
-        fs::write(&recipe, b"binary = /system/tests/usertest\n").unwrap();
+        let profile = ctx.sysroot.join("system/config/profiles/usertest.profile");
+        fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        fs::write(&profile, b"leader = program /system/tests/usertest\n").unwrap();
         sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap();
         assert_eq!(
             index("system/services/drivers"),

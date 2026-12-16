@@ -361,9 +361,9 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
 /// The directory of the sysroot whose recipes svcmgr starts at boot.
 const SERVICES: &str = "system/config/svcmgr/services";
 
-/// The harness svcmgr launches (`ImageHarness::SUPERVISED`) whose recipe
-/// the sysroot at `sysroot` stages, if any. Such a harness runs beside the
-/// fixture in every boot of the case: its phases look up paths at `/` while
+/// The harness a supervisor launches (`ImageHarness::SUPERVISED`) whose
+/// staging file ([`ImageHarness::staged`]) the sysroot at `sysroot` holds,
+/// if any. Such a harness runs beside the fixture in every boot of the case: its phases look up paths at `/` while
 /// the storage boots stop the root mount's driver and remove the boot disk,
 /// and its failure shuts the system down before the host has read the loss
 /// it waits for, so the case's verdict would hang on the order of two
@@ -372,8 +372,8 @@ fn staged_harness(sysroot: &Path) -> Option<ImageHarness>
 {
     ImageHarness::SUPERVISED.into_iter().find(|harness| {
         harness
-            .recipe()
-            .is_some_and(|recipe| sysroot.join(SERVICES).join(recipe).is_file())
+            .staged()
+            .is_some_and(|staged| sysroot.join(staged).is_file())
     })
 }
 

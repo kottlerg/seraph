@@ -641,14 +641,16 @@ earlier one left under `target/xtask/run/`, so the preserved files are its own.
 1. `--fail` regex matches → `FAIL` (a live match also triggers early abort
    after `--fail-grace-secs`, bounded by `--timeout`; the verdict is unchanged)
 2. svcmgr's `[svcmgr] launch failed: <harness>` or `[svcmgr] service died: <harness>` line for a
-   recorded harness that svcmgr launches (`svctest`, `usertest`, `ubench`), before the first
-   `--pass` match → `FAIL`, its reason naming the line. svcmgr logs the first when it gives up the
-   harness's launch, its retries spent, so the harness never runs; a fault in the harness's own
-   process logs no marker. Either leaves the system idle; a live match arms the
-   `--fail-grace-secs` kill as rule 1's does. A death line after the
-   pass marker, the harness's own exit after a `SHUTDOWN` that pwrmgr answered, changes nothing,
-   and a marker a restarted instance logs after the death does not make the run a `PASS`. ktest
-   has no supervisor to log its death: a fault of its own thread stays a `HANG`
+   recorded harness that svcmgr launches (`svctest`, `ubench`), before the first `--pass` match →
+   `FAIL`, its reason naming the line. svcmgr logs the first when it gives up the harness's launch,
+   its retries spent, so the harness never runs; a fault in the harness's own process logs no
+   marker. Either leaves the system idle; a live match arms the `--fail-grace-secs` kill as rule 1's
+   does. A death line after the pass marker, the harness's own exit after a `SHUTDOWN` that pwrmgr
+   answered, changes nothing, and a marker a restarted instance logs after the death does not make
+   the run a `PASS`. usertest leads the test profile's session, so for its image sessiond's
+   `[sessiond] session <slot> ended: its leader …` line, and svcmgr's two lines for `sessiond`,
+   whose death ends that session, take the harness's lines' place. ktest has no supervisor to log
+   its death: a fault of its own thread stays a `HANG`
 3. svcmgr's report of a file of one of its configuration directories,
    `/system/config/svcmgr/services/` (the recipes) and `/system/config/devmgr/classes/` (devmgr's
    class files), or of a directory's index, that it did not apply: a `[svcmgr]` line at `WARN` or a
@@ -852,8 +854,8 @@ half a second to a pack at 512-byte blocks, and under a second at 4096.
 
 ```
 cargo xtask mkdisk [--arch x86_64|riscv64] [--repack-only] [--harness init|ktest] \
-    [--svctest ci|burn-in|none|crash-endpoint | --ubench] [--knob nokaslr|mapredo|nopstore]... \
-    [--log-levels FILE] \
+    [--svctest ci|burn-in|none|crash-endpoint | --ubench | --usertest] \
+    [--knob nokaslr|mapredo|nopstore]... [--log-levels FILE] \
     [--block-size 512|4096] [--split-data]
 ```
 
@@ -864,6 +866,7 @@ cargo xtask mkdisk [--arch x86_64|riscv64] [--repack-only] [--harness init|ktest
 | `--harness` | the recorded one | Record the harness whose bundle this and every later pack composes: `init` for the regular userspace init, `ktest` for the kernel-test harness |
 | `--svctest` | none | Stage the svctest boot with a fixture set, on the services layer (below): svctest's recipe, sessiond's test recipe and the set's fixture recipes copied from `system/config/svcmgr/tests/` into `system/config/svcmgr/services/`, every other fixture's recipe removed from it, oomd's and logdisk's test recipes copied over the default ones, crashd's test recipe copied over the default one (no crashd at all for `crash-endpoint`), the test class files of `system/config/devmgr/tests/` copied into `system/config/devmgr/classes/`, and the set's record written into the staged recipe's `env` line as `SVCTEST_FIXTURES` (with `SVCTEST_PHASES` for a set that selects phases); `ci` stages every fixture, as the canonical svctest cells do, `burn-in` `memhog`, `reserve-creator`, `session-launcher` and `stopsrc`, as the burn-in cell does, `none` no fixture, and `crash-endpoint` no fixture and no crashd, with svctest running only its startup phases, `svctest_fixtures` and `crash_endpoint`; refused when a recipe the set needs is missing ([docs/testing.md](../docs/testing.md#gating) § Gating, svctest fixture sets) |
 | `--ubench` | `false` | Stage the ubench boot on the services layer, as `--svctest` stages svctest's: ubench's recipe copied from `system/config/svcmgr/tests/` into `system/config/svcmgr/services/`, and logdisk's recipe and svctest's fixture recipes removed, whose work would run beside the measurements; refused when crashd's or oomd's staged recipe is svctest's test recipe, which an earlier svctest staging left and only the re-mirror replaces (a `--repack-only` pack); conflicts with `--svctest` |
+| `--usertest` | `false` | Stage the usertest boot, led by a session of the test profile: sessiond's usertest recipe, pwrmgr's and acpid's test recipes copied from `system/config/svcmgr/tests/` over the default ones in `system/config/svcmgr/services/`, the terminal's recipe removed, and the test profile copied from `system/config/sessiond/usertest/` into `system/config/profiles/`; refused when svctest's or ubench's recipe is staged, which an earlier staging left and only the re-mirror replaces, and under `--harness ktest`; conflicts with `--svctest` and `--ubench` |
 | `--knob` | none | Stage a presence-only bootloader knob in `\EFI\seraph\`, repeatable or comma-separated: `nokaslr` boots the kernel at its deterministic (un-randomized) layout ([core/boot/docs/boot-flow.md](../core/boot/docs/boot-flow.md) § Step 5d: Apply the KASLR Slide), for GDB / symbolization; `mapredo` makes the first attempt of the bootloader's steps 6 and 7 redo whatever its memory map's size ([core/boot/docs/memory-map.md](../core/boot/docs/memory-map.md) § Sizing the Entry Array); `nopstore` makes the bootloader reserve no persistent-store region. Every knob not named is removed |
 | `--log-levels` | the repository's | Install `FILE` at `/system/config/init/log-levels.conf` in place of `services/init/log-levels.conf`; refused, before anything changes, unless init's parser (`services/init/log-levels`) accepts every line, since init ignores a line it refuses |
 | `--block-size` | `512` | Logical block size of the authored images: `4096` writes the GPT at 4096-byte LBAs and formats every FAT volume with 4096-byte sectors (a 4Kn disk) |
@@ -890,9 +893,10 @@ a negative-test twin (pwrmgr's and acpid's test recipes), it writes a test image
 with its test features. Otherwise it writes the default image, the whole system without any test
 feature: nothing under `/system/tests/`, and neither `test-dma`, nor the test recipes, class files
 and data files, nor the ktest bundle's list. A file no install row places fails the pack, and so
-does a staging whose services hold the recipes of two harnesses (`svctest.svc`, `ubench.svc`,
-`usertest.svc`): an image boots one harness, so the pack names each recipe and how it is staged
-rather than leave one out, and the way back is a full `mkdisk`, then the one harness's staging.
+does a staging of two harnesses (the recipes `svctest.svc` and `ubench.svc`, and the test
+profile `system/config/profiles/usertest.profile`): an image boots one harness, so the pack names
+each recipe and how it is staged rather than leave one out, and the way back is a full `mkdisk`,
+then the one harness's staging.
 `--svctest` and `--ubench` remove from `system/config/svcmgr/services/` every recipe that names a
 file of the programs layer (the default sessiond among them) or another services-layer harness,
 and the autostarted terminal's `terminal.svc` by name, and stage sessiond's test recipe
@@ -1855,12 +1859,13 @@ It kills QEMU after each boot, then removes the staged files and repacks the ima
 again, whatever the outcome. [docs/testing.md](../docs/testing.md#pci-express-hotplug-hotplug-case)
 § PCI Express hotplug lists what the fixture checks.
 
-It requires a populated sysroot in its default staging. A harness svcmgr launches (`svctest`,
-`usertest`, `ubench`) whose recipe is staged in `system/config/svcmgr/services/` would run beside
-the fixture in every boot: its phases look up paths at `/` while a storage boot stops the root
-mount's driver, and its failure shuts the system down before the host has read the loss it waits
-for. The case refuses such a sysroot before it stages anything, naming the harness;
-`cargo xtask mkdisk --arch <a>` restores the default staging.
+It requires a populated sysroot in its default staging. A staged harness (`svctest` or `ubench`, its
+recipe in `system/config/svcmgr/services/`, or `usertest`, its test profile
+`system/config/profiles/usertest.profile`) would run beside the fixture in every boot: its phases
+look up paths at `/` while a storage boot stops the root mount's driver, and its failure shuts the
+system down before the host has read the loss it waits for. The case refuses such a sysroot before
+it stages anything, naming the harness; `cargo xtask mkdisk --arch <a>` restores the default
+staging.
 
 ```sh
 cargo xtask build [--arch x86_64|riscv64]

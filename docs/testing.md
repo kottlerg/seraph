@@ -64,12 +64,11 @@ layer and the layers below and nothing above.
 - **The default image holds no test feature.** The pack composes four kinds of image from the
   record ([`xtask/src/disk.rs`](../xtask/src/disk.rs)): the kernel layer's for the ktest bundle,
   a services-layer image when svctest or ubench is staged, a test image, the whole system with its
-  test features, when a staged recipe names a test feature (usertest's, a case's fixture's) or
-  publishes a negative-test twin (a `provides` name of the form `<provider>.deny`, which only a
-  refusal test resolves: pwrmgr's, acpid's and sessiond's test recipes publish `pwrmgr.deny`,
-  `acpid.deny` and `sessiond.deny`),
-  and
-  the default image, the whole system without any test feature, otherwise. Every pack reads its
+  test features, when a staged recipe names a test feature (sessiond's usertest-image recipe, a
+  case's fixture's) or publishes a negative-test twin (a `provides` name of the form
+  `<provider>.deny`, which only a refusal test resolves: pwrmgr's, acpid's and sessiond's test
+  recipes publish `pwrmgr.deny`, `acpid.deny` and `sessiond.deny`), and the default image, the whole
+  system without any test feature, otherwise. Every pack reads its
   images back and fails when they hold a file their kind does not
   ([xtask/README.md](../xtask/README.md#the-image-check) § The image check).
 - The layers have directories: `core/` is the kernel layer, `services/` the services layer, and
@@ -82,7 +81,7 @@ Each harness is launched as follows:
 |---|---|---|
 | `ktest` | [`core/ktest/`](../core/ktest/README.md) | Bootloader-loaded init replacement (`cargo xtask mkdisk --harness ktest`) |
 | `svctest` | [`services/svctest/`](../services/svctest/README.md) | `svcmgr` spawns from `/system/config/svcmgr/services/` recipe (`cargo xtask mkdisk --svctest <set>`) |
-| `usertest` | [`programs/usertest/`](../programs/usertest/README.md) | `svcmgr` spawns from `/system/config/svcmgr/services/` recipe; drives binaries under `programs/` through their real I/O surfaces. The terminal interactive test (the `terminal` case, `cargo xtask test terminal`) runs as a separate boot in the `usertest` CI cell; it drives the autostarted terminal through both input sources — keys over QMP through the live virtio-input driver, then the same sequence over the guest serial RX — and then keys again after a restart of the virtio-input driver |
+| `usertest` | [`programs/usertest/`](../programs/usertest/README.md) | sessiond starts it as the leader of the test profile's session (`mkdisk --usertest` stages the profile); drives binaries under `programs/` through their real I/O surfaces. The terminal interactive test (the `terminal` case, `cargo xtask test terminal`) runs as a separate boot in the `usertest` CI cell; it drives the autostarted terminal through both input sources — keys over QMP through the live virtio-input driver, then the same sequence over the guest serial RX — and then keys again after a restart of the virtio-input driver |
 
 `ktest` and `svctest` are authoritative for their own surface; the harness
 itself owns its phases. `usertest` is an orchestrator that runs the per-program
@@ -96,16 +95,16 @@ tests: it logs result lines, and passes when every benchmark ran
 ### Harnesses in sessions
 
 Implementation status: design intent; not yet implemented, apart from the test apps and test sets,
-which the pack writes, and svctest's procmgr phases on the fixture apps. This subsection states how
-the harnesses test a system whose programs are apps ([Application Model](application-model.md)),
-each part under the Issue that builds it. The PR
-that builds a part removes its row and its marks, here and in § Reporting marker, § Per-program
-tester protocol, § Sysroot layout, § One shutdown-invoking harness per boot and § Cross-harness
-conventions, and states as fact what its part makes so.
+which the pack writes, svctest's procmgr phases on the fixture apps, and usertest leading the
+test-profile session, with the test-image exception and the interim views. This subsection states
+how the harnesses test a system whose programs are apps ([Application Model](application-model.md)),
+each part under the Issue that builds it. The PR that builds a part removes its row and its marks,
+here and in § Reporting marker, § Per-program tester protocol, § Sysroot layout, § One
+shutdown-invoking harness per boot and § Cross-harness conventions, and states as fact what its
+part makes so.
 
 | Part | Issue |
 |---|---|
-| usertest leading the test-profile session, the test-image exception, the interim views, the testers' fixtures off `/data` | [#2141](https://github.com/kottlerg/seraph/issues/2141) |
 | usertest launching test apps through the view service | [#2144](https://github.com/kottlerg/seraph/issues/2144) |
 | The job-leader fixture app's session, and no fixture launcher | [#2146](https://github.com/kottlerg/seraph/issues/2146) |
 | usertest and its testers as apps, and the end of the interim views | [#2151](https://github.com/kottlerg/seraph/issues/2151) |
@@ -146,15 +145,14 @@ images and the layer rules above are unchanged.
   sessiond's at profile validation and at an open, by svctest's `sessiond_profiles` and
   `sessiond_operator` phases on the services layer's profiles; the view service's composition and
   launch refusals, by svctest on a second test set and
-  by usertest on the test apps (#2141, #2144). A refusal no boot can reach is a host test, and the
+  by usertest on the test apps (#2144). A refusal no boot can reach is a host test, and the
   PR that adds it says so ([coding-standards.md](coding-standards.md#d-testing-invariants) § D).
 - **Parsers.** The image inputs the model stages, the services layer's profiles and image policy and
   the test profile with its image grants, are decoded by sessiond's image-profile, image-policy and
   image-grants decoders, `services/sessiond/config`, which meet the parser rule (§ Fuzzing) with
-  the `sessiond-config` fuzz target. The test profile's shutdown field (§ Test-image exception
-  below) joins the image-profile grammar with #2141, covered then by that decoder's property,
-  seeds, replay test, fuzz target and proof harnesses; until then the decoder refuses it as an
-  unknown key. The model adds no parser of its own.
+  the `sessiond-config` fuzz target. The test profile's `seeds` and `on_exit` keys (§ Test-image
+  exception below) are part of the image-profile grammar, covered by that decoder's property,
+  seeds, replay test, fuzz target and proof harnesses. The model adds no parser of its own.
 - **The services layer.** svctest and ubench stay services svcmgr launches from their recipes, never
   in a session. svctest's procmgr phases launch the services layer's fixture apps from its test sets
   through `CREATE_FROM_APP`, the checks of procmgr's that need no view service. The svctest
@@ -166,16 +164,18 @@ images and the layer rules above are unchanged.
   (#2157). Every file these sessions use is a test feature of the services layer.
 - **The programs layer.** usertest leads a session of the test profile, a profile only test images
   carry: sessiond starts the session at boot and creates usertest as its leader, in place of
-  svcmgr's `usertest.svc` (#2141). The test profile is a test feature, so the image check refuses a
+  svcmgr's `usertest.svc`. The test profile is a test feature, so the image check refuses a
   default image that holds it, and xtask recognises the usertest image by sessiond's usertest-image
-  recipe and the test profile. As the leader, usertest runs each tester as a program by path
-  (#2141), and launches test apps through its job badge, `CREATE_FROM_APP` and `LAUNCH_VIEW`
-  (#2144). A tester's fixture root is the working directory usertest starts it in, and no tester
-  names `/data`, which the session's view does not hold: usertest starts in `/files` and starts each
-  tester there, with that directory's path, so the tester's `std::env::current_dir` reports it
-  (#2141); from #2151 the directory is the `/scratch` of the tester's job. The `shell` tester's
+  recipe and the test profile. As the leader, usertest runs each tester as a program by path, and
+  launches test apps through its job badge, `CREATE_FROM_APP` and `LAUNCH_VIEW` (#2144). Before
+  its testers, usertest checks the session view: `/apps` lists exactly the `APPS` of its plan file,
+  the apps of the test profile's sets, `/settings` lists `common` and one entry per app, and a file
+  is created, renamed, read and removed in `/files/usertest-view`, which crosses into the owner's
+  storage. No tester names `/data`, which the session's view does not hold: the command-line
+  testers make their fixture directories under `/files/usertest`, in the test session's owner
+  storage; from #2151 the directory is the `/scratch` of the tester's job. The `shell` tester's
   read-only fixture is `/system/tests/data/test.txt`, which it shares with svctest, reached
-  through the test profile's read-only view of `/system` (#2141); from #2151 the `shell` tester
+  through the test profile's read-only view of `/system`; from #2151 the `shell` tester
   writes its fixture into its job's `/scratch` instead. From #2151
   usertest and every tester are apps: usertest leads the session as one, and each tester runs in the
   launch view the view service composes for it, with what its manifest asks and the test profile's
@@ -186,42 +186,45 @@ images and the layer rules above are unchanged.
 
 A session receives no capability that svcmgr publishes seed-only
 ([Session Supervision](session-supervision.md#sessiond) § sessiond). The test-profile session is the
-one exception, and only a test image carries it (#2141):
+one exception, and only a test image carries it:
 
 - **The seeds.** sessiond's usertest-image recipe, a test feature, is seeded `pwrmgr.shutdown`,
-  `pwrmgr.deny`, `logd.query` and `logd.control`. No other recipe of sessiond's carries any of
+  `pwrmgr.deny`, `logd.query` and `logd.control` (`sessiond_labels::TEST_SEEDS`), and takes the
+  argument `test-seeds`. No other recipe of sessiond's carries any of
   them, the services layer's included. `pwrmgr.deny` and `acpid.deny` are published only in images
   that hold test features, by pwrmgr's and acpid's test recipes, which the svctest and usertest
   stagings stage.
-- **The shutdown field.** A field of the test profile has sessiond invoke `pwrmgr.shutdown` when the
-  session's leader exits: after usertest prints its marker, and on any other end of usertest, so a
-  usertest that dies before its marker still ends the boot, without the pass marker. sessiond cannot
+- **The shutdown key.** The test profile's `on_exit = shutdown` has sessiond invoke
+  `pwrmgr.shutdown` when the session's leader exits: after usertest prints its marker, and on any
+  other end of usertest, so a usertest that dies before its marker still ends the boot, without the
+  pass marker. sessiond cannot
   tell a test image from another by itself, so the seed is the signal: sessiond honours the field
   only while it holds the `pwrmgr.shutdown` seed, which only the usertest-image recipe carries, and
-  otherwise refuses the profile at validation and logs the refusal
+  otherwise refuses the profile at load and logs the refusal
   ([Session Supervision](session-supervision.md#profiles) § Profiles). The test profile never
   restarts its leader.
 - **The named capabilities.** `logd.query`, `logd.control` and `pwrmgr.deny` reach usertest by name,
-  in sessiond's named bootstrap rounds, as named capabilities of the test profile, which sessiond
-  takes from its own seeds; `logd.query` until the session has its own log read capability
-  ([#2160](https://github.com/kottlerg/seraph/issues/2160)). usertest hands each tester the
-  capabilities `TESTER_SEEDS` declares for it (§ Per-program tester protocol, Seeds) until #2151,
-  from which the test profile's image grants cover the testers' manifests' asks for them.
+  in sessiond's named bootstrap rounds, as the named capabilities the test profile's `seeds` key
+  lists, which sessiond takes from its own seeds; `logd.query` until the session has its own log
+  read capability ([#2160](https://github.com/kottlerg/seraph/issues/2160)). usertest hands each
+  tester the capabilities `TESTER_SEEDS` of its plan file declares for it (§ Per-program tester
+  protocol, Seeds) until #2151, from which the test profile's image grants cover the testers'
+  manifests' asks for them.
 
 #### Interim views
 
 Until the base programs are apps (#2151), a profile whose leader is not an app adds a read-only view
 of `/programs`, and the test profile and the services layer's profiles, and no other, add a
 read-only view of `/system`, the operator option of
-[Filesystem Layout](filesystem-layout.md#session-view) § Session view (#2141). Through them a leader
+[Filesystem Layout](filesystem-layout.md#session-view) § Session view. Through them a leader
 that is not an app starts programs by path as it did before sessions: usertest its testers under
 `/system/tests/programs/`, and the `leader` fixture its program-role children under
 `/system/tests/fixtures/programs/`. What changes for them is the view they run in, which holds no
-`/data`: the testers' fixtures move as the programs layer above states. Both views end when the base
-programs become apps (#2151). usertest's image is signed in the service role, so as a leader it
-holds the creator set sessiond's creates give it, the app role included. The `leader`
-fixture's image is of the program role, and no interim rule lets a program-role leader create from
-an app: it launches apps once it is a test app (#2151).
+`/data`: the testers' fixtures are under `/files`, as the programs layer above states. Both views
+end when the base programs become apps (#2151). usertest's image is signed in the service role, so
+as a leader it holds the creator set sessiond's creates give it, the app role included. The
+`leader` fixture's image is of the program role, and no interim rule lets a program-role leader
+create from an app: it launches apps once it is a test app (#2151).
 
 ---
 
@@ -257,7 +260,7 @@ of another process holding it is not a pass. A harness launched as a service tha
 marker, as a fault in its own process does, or whose launch svcmgr gives up, fails the run: svcmgr
 logs `service died: <harness>` or `launch failed: <harness>`, and `run` reads either line, before
 the harness's pass marker, as a failure within its fail grace window. usertest, as the test
-profile's leader (§ Harnesses in sessions; design intent; not yet implemented, #2141), is observed
+profile's leader (§ Harnesses in sessions), is observed
 by sessiond, not svcmgr: `run` reads sessiond's line for the leader's end before usertest's marker,
 and svcmgr's `service died: sessiond`, which ends the session and would start it again, as failures
 in the same way. ktest has no supervisor to log its death: a fault of its own thread logs no marker,
@@ -288,22 +291,21 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
 - The install path is controlled by `xtask`'s `SPECS` entry for the tester
   crate; the tester crate MUST NOT rely on its own binary name to land at
   the correct sysroot path.
-- The tester MUST be named in the `TESTERS` env entry of usertest's recipe
-  (`rootfs/system/config/svcmgr/tests/usertest.svc`), the testers the image holds. usertest fails
-  the run for each tester named and absent from `/system/tests/programs/`, for each one there that
-  the list does not name, and for an empty list
-  ([programs/usertest/README.md](../programs/usertest/README.md) § Testers). From #2141 the test
-  profile carries `TESTERS`, `TESTER_BOUND_MS`, `TESTER_RUN_BOUND_MS` and `TESTER_SEEDS` as its
-  leader's environment, in place of usertest's recipe, which is removed (design intent; not yet
-  implemented, #2141); from #2151 usertest fails each tester named and not an app of the session's
-  sets, and each tester app there that the list does not name (design intent; not yet implemented,
-  #2151).
+- The tester MUST be named in the `TESTERS` key of usertest's plan file
+  (`rootfs/system/tests/usertest.conf`), the testers the image holds. usertest fails the run for
+  each tester named and absent from `/system/tests/programs/`, for each one there that the list
+  does not name, and for an empty list
+  ([programs/usertest/README.md](../programs/usertest/README.md) § Testers). The plan file also
+  holds `TESTER_BOUND_MS`, `TESTER_RUN_BOUND_MS`, `TESTER_SEEDS` and `APPS`; usertest reads it at
+  `/system/tests/usertest.conf` through the test profile's read-only view of `/system`. From #2151
+  usertest fails each tester named and not an app of the session's sets, and each tester app there
+  that the list does not name (design intent; not yet implemented, #2151).
 
   ### Contract
 
 - The tester binary MUST exit `0` on pass and non-zero on fail.
 - The tester MUST exit, and its stdout and stderr MUST close, within the
-  bound usertest's recipe sets in `TESTER_BOUND_MS`, cut to the time the whole
+  bound usertest's plan file sets in `TESTER_BOUND_MS`, cut to the time the whole
   run has left of `TESTER_RUN_BOUND_MS`. usertest kills a tester still running
   at the bound, reports it as FAIL, runs the testers after it, and fails each
   tester not started when the whole run's bound passes
@@ -317,10 +319,10 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
   rely on this line for the verdict.
 - The tester drives the program under test, `/programs/<name>`, through its real I/O surface — stdio
   (via `std::process::Command` with `Stdio::piped()`), argv, environment, filesystem — and asserts
-  whatever invariant fits that program. From #2141 a tester writes its fixtures only in the working
-  directory usertest starts it in, names no `/data`, and until #2151 reads a read-only fixture only
-  under `/system/tests/data/`, through the test profile's read-only view of `/system` (§ Harnesses
-  in sessions; design intent; not yet implemented, #2141). From #2151 the tester has no `/system`
+  whatever invariant fits that program. A tester writes its fixtures only under `/files`, in the
+  owner's storage of the test session, names no `/data`, and until #2151 reads a read-only fixture
+  only under `/system/tests/data/`, through the test profile's read-only view of `/system` (§
+  Harnesses in sessions). From #2151 the tester has no `/system`
   view: it writes every fixture it needs in its job's `/scratch`, its working directory, and starts
   its subject through `/commands` or its job badge, never by a path (design intent; not yet
   implemented, #2151).
@@ -328,22 +330,19 @@ default. A test fixture under `services/fixtures/` ships none: svctest's phases 
 ### Seeds
 
 - A tester that needs an authority no lookup gives (a seed-only name, or a
-  cap with `GRANT`) takes it as a seed of usertest's recipe
-  (`rootfs/system/config/svcmgr/tests/usertest.svc`): the recipe's `seed` line names
-  it, and its env entry `TESTER_SEEDS` declares the slot for the tester
-  (`<tester>:<slot>[,<slot>...]`, entries joined by `;`; slot 0 is usertest's
-  own `pwrmgr.shutdown`).
-- usertest hands the tester a copy of each declared seed as its bootstrap
+  cap with `GRANT`) takes it as a named capability of the test profile
+  (`rootfs/system/config/sessiond/usertest/usertest.profile`): the profile's `seeds` key names
+  it, and the `TESTER_SEEDS` key of usertest's plan file declares it for the tester
+  (`<tester>:<name>[,<name>...]`, entries joined by `;`), which usertest finds with
+  `bootstrap_cap` among those sessiond's named rounds gave it. usertest holds no
+  `pwrmgr.shutdown`.
+- usertest hands the tester a copy of each declared capability as its bootstrap
   caps, in the order its entry names them, and the tester takes them with
   `ipc::bootstrap::request_slots` on its `creator_endpoint` before it writes
   to its stdout or stderr
   ([programs/usertest/README.md](../programs/usertest/README.md) § Seeds).
 - A tester with no entry is spawned with no creator endpoint.
-- From #2141 usertest holds no `pwrmgr.shutdown`, and takes the capabilities its testers need by
-  name, as named capabilities of the test profile (§ Harnesses in sessions, Test-image exception):
-  `TESTER_SEEDS` then declares each tester's capabilities by name (`<tester>:<name>[,<name>...]`) in
-  place of slots, and the tester takes them as above (design intent; not yet implemented, #2141).
-  From #2151 `TESTER_SEEDS` is removed: a tester's manifest asks for the capability, the test
+- From #2151 `TESTER_SEEDS` is removed: a tester's manifest asks for the capability, the test
   profile grants it in test images only, and the tester reads it from its named-capability table
   (design intent; not yet implemented, #2151).
 
@@ -457,19 +456,19 @@ the services-layer and harness images also carries a decoy copy of the data part
 Under `/system/tests/apps/` are the test sets and their stores, each store a directory beside its
 set named as the set without `.set`: the services layer's `fixtures.set` and `composition.set`,
 and under `/system/tests/apps/programs/` the programs layer's `usertest.set`
-(§ Harnesses in sessions). The
-services layer's profiles and image
-policy, kept under `system/config/sessiond/tests/` and staged over the image's, are test features,
-present only in the image their harness stages. Design intent; not yet implemented (§ Harnesses in
-sessions): the test profile and sessiond's usertest-image recipe are test features too, each present
-only in the image its harness stages (#2141). `test.txt`, the
-fixture svctest and the `shell` tester share, is `/system/tests/data/test.txt`. No
-tester names `/data`: the command-line testers make their fixture directories in the working
-directory usertest starts them in (#2141). From #2151 usertest and the testers are test apps of the
-programs layer's test sets; the `leader` fixture, `stdiotest` and the job the `leader` fixture
-starts for svctest's session phases are test apps of the services layer's test sets; `/programs/` is
-removed; and the program-role fixtures svctest itself creates stay under
-`/system/tests/fixtures/programs/`.
+(§ Harnesses in sessions). usertest's plan file is
+`/system/tests/usertest.conf`. The services layer's profiles and image policy, kept under
+`system/config/sessiond/tests/` and staged over the image's, are test features, present only in the
+image their harness stages. The test profile (`system/config/sessiond/usertest/usertest.profile`,
+staged into `/system/config/profiles/`) and sessiond's usertest-image recipe
+(`tests/usertest/sessiond.svc`) are test features too, each present only in the image its harness
+stages. `test.txt`, the fixture svctest and the `shell` tester share, is
+`/system/tests/data/test.txt`. No tester names `/data`: the command-line testers make their fixture
+directories under `/files/usertest`, in the test session's owner storage. From #2151 usertest and
+the testers are test apps of the programs layer's test sets; the `leader` fixture, `stdiotest` and
+the job the `leader` fixture starts for svctest's session phases are test apps of the services
+layer's test sets; `/programs/` is removed; and the program-role fixtures svctest itself creates
+stay under `/system/tests/fixtures/programs/`.
 
 ---
 
@@ -492,7 +491,7 @@ rootfs/system/config/svcmgr/
 │   └── …
 ├── tests/                    # NOT loaded by svcmgr
 │   ├── svctest.svc
-│   ├── usertest.svc
+│   ├── usertest/sessiond.svc # sessiond's usertest-image recipe; staged by `mkdisk --usertest`
 │   ├── ubench.svc            # userspace benchmark suite; staged by the `bench` cell
 │   ├── sessiond.svc          # sessiond: hold, sessiond.deny; staged with svctest, ubench
 │   ├── crasher.svc           # restart-path fixture; co-staged with svctest
@@ -534,12 +533,13 @@ To enable a harness for a boot, copy its recipe from
 `sysroot/system/config/svcmgr/tests/` into `sysroot/system/config/svcmgr/services/` after
 `cargo xtask build`, then repack with `cargo xtask mkdisk --repack-only` before
 `cargo xtask run` (`run` boots the existing `disk.img`, and a normal `mkdisk`
-re-mirror prunes the hand-staged recipe). A staged recipe that names a test feature, usertest's
-among them, or publishes a negative-test twin, as pwrmgr's and acpid's test recipes do, makes the
-pack write a test image, the whole system with its test features; a sysroot that stages none packs
-the default image, which holds no test feature ([Harnesses](#harnesses)). svctest and ubench are
-staged by `mkdisk` itself: svctest with a fixture set (`--svctest ci|burn-in|none|crash-endpoint`,
-below), ubench with `--ubench`:
+re-mirror prunes the hand-staged recipe). A staged recipe that names a test feature, sessiond's
+usertest-image recipe among them, or publishes a negative-test twin, as pwrmgr's and acpid's test
+recipes do, makes the pack write a test image, the whole system with its test features; a sysroot
+that stages none packs the default image, which holds no test feature
+([Harnesses](#harnesses)). svctest, ubench and usertest are staged by `mkdisk` itself: svctest with
+a fixture set (`--svctest ci|burn-in|none|crash-endpoint`, below), ubench with `--ubench`, usertest
+with `--usertest` (below):
 
 ```sh
 cargo xtask build
@@ -556,7 +556,7 @@ from `/system/config/sessiond/tests/`, over the image's, whose profiles name the
 `/system/tests/fixtures/programs/leader` as the session leader. The pack then writes a
 services-layer image, which holds no file of the programs layer (`/programs/`,
 `/system/tests/programs/`, `/system/tests/usertest`, and every recipe that names one,
-`/system/config/svcmgr/tests/usertest.svc` among them), whenever the staged services hold
+`/system/config/svcmgr/tests/usertest/sessiond.svc` among them), whenever the staged services hold
 `svctest.svc` or `ubench.svc`, so a later `--repack-only` keeps the omission and the boot runs no
 program.
 
@@ -607,15 +607,14 @@ and one without crashd when it is not.
 
 The usertest boot stages no crashd test recipe and runs no faulting fixture. Its testers are the 21
 under `/system/tests/programs/`, `hello`, `shell`, `log` and one per command-line tool
-([programs/README.md](../programs/README.md)); it is staged by hand and booted with
-`--crash-reports none`:
+([programs/README.md](../programs/README.md)); `mkdisk --usertest` stages it (sessiond's
+usertest-image recipe over `services/sessiond.svc`, pwrmgr's and acpid's test recipes, the
+terminal's recipe removed, and the test profile into `/system/config/profiles/`), and it is booted
+with `--crash-reports none`:
 
 ```sh
 cargo xtask build
-(cd sysroot/system/config/svcmgr && cp tests/usertest.svc tests/pwrmgr.svc \
-    tests/acpid.svc services/)
-rm -f sysroot/system/config/svcmgr/services/terminal.svc
-cargo xtask mkdisk --repack-only
+cargo xtask mkdisk --usertest
 cargo xtask run --crash-reports none
 ```
 
@@ -1246,13 +1245,13 @@ sink to debug in logd's recipe, whose default of info would hide the debug lines
 ([services/logd/docs/sinks.md](../services/logd/docs/sinks.md) § Settings), and its own boot
 requires vfsd's and fatfs's debug lines and fails on devmgr's or procmgr's. The line is appended
 to the source copy of logd's recipe: the sysroot's ends in its signature trailer, after which an
-appended line is signed as body and svcmgr refuses the recipe. Locally, after the usertest staging
+appended line is signed as body and svcmgr refuses the recipe. Locally, with the usertest staging
 of [Gating](#gating):
 
 ```sh
 cp rootfs/system/config/svcmgr/services/logd.svc sysroot/system/config/svcmgr/services/
 echo 'env = LOGD_SINK_SERIAL=level=debug' >> sysroot/system/config/svcmgr/services/logd.svc
-cargo xtask mkdisk --arch <arch> --repack-only \
+cargo xtask mkdisk --arch <arch> --repack-only --usertest \
     --log-levels services/init/log-levels-vfsd-debug.conf
 cargo xtask run --arch <arch> --runs 1 --require 'DEBUG  \[vfsd\] ' \
     --require 'DEBUG  \[fatfs\] ' --fail-also 'DEBUG  \[(devmgr|procmgr)\] '
@@ -2039,15 +2038,14 @@ below).
 
 ### One shutdown-invoking harness per boot
 
-`svctest` and `usertest` invoke `pwrmgr` shutdown on completion. Two such
+`svctest` invokes `pwrmgr` shutdown on completion, and so does sessiond on usertest's exit. Two such
 harnesses staged together race on shutdown — the slower one may not finish.
 Per boot, at most one *shutdown-invoking* harness recipe MUST be staged in
 `/system/config/svcmgr/services/`.
 
-From #2141 sessiond invokes usertest's shutdown on usertest's exit, under the test profile's
-shutdown field, and the usertest image's shutdown-invoking recipe is sessiond's usertest-image
-recipe, staged with the test profile in place of `usertest.svc` (§ Harnesses in sessions, Test-image
-exception; design intent; not yet implemented, #2141).
+sessiond invokes usertest's shutdown on usertest's exit, under the test profile's
+`on_exit = shutdown`, and the usertest image's shutdown-invoking recipe is sessiond's usertest-image
+recipe, staged with the test profile (§ Harnesses in sessions, Test-image exception).
 
 Non-shutdown fixtures may co-stage alongside one harness; svctest's are staged by the fixture sets
 above, and each phase below skips, logging the skip line, when the staged set does not declare its
@@ -3009,7 +3007,8 @@ tears down the mount of a disk removed behind a port and mounts it again when it
 gives the data role to that disk back at its location and not to a copy of it added at another,
 and ends at the loss of its root filesystem's driver and of the boot disk. The command stages and
 unstages its own files on the current sysroot, a debug-profile build, and refuses one that stages a
-harness svcmgr launches, which would run beside the fixture. It bounds each boot to its
+harness (svctest's or ubench's recipe, or usertest's test profile), which would run beside the
+fixture. It bounds each boot to its
 markers by five minutes, the fixture's probes and the disk's bind by three minutes after each
 hot-add, and the removal by one minute from `device_del`; it has no boot budget. The boots are the
 hotplug device cell (Device surfaces above).
@@ -3134,10 +3133,7 @@ cargo xtask mkdisk --arch <arch> --repack-only --svctest ci
 cargo xtask run --arch <arch> --cpus 1 --runs 1 --timeout 1020 --test-devices \
     --crash-reports reports
 cargo xtask mkdisk --arch <arch>
-(cd sysroot/system/config/svcmgr && cp tests/usertest.svc tests/pwrmgr.svc \
-    tests/acpid.svc services/)
-rm -f sysroot/system/config/svcmgr/services/terminal.svc
-cargo xtask mkdisk --arch <arch> --repack-only
+cargo xtask mkdisk --arch <arch> --repack-only --usertest
 cargo xtask run --arch <arch> --cpus 1 --runs 1 --timeout 120 --crash-reports none
 ```
 
@@ -3540,10 +3536,10 @@ intent, not yet implemented, for every other parser of hostile input.
 
 ## Cross-harness conventions
 
-These conventions apply to harnesses launched as svcmgr services (`svctest`,
-`usertest`); `ktest`, the init replacement, has no recipe and powers off directly
-via ACPI (x86_64) or SBI (riscv64) per `KtestConfig::DEFAULT.shutdown_policy`
-(see [core/ktest/README.md § Shutdown](../core/ktest/README.md#shutdown)).
+These conventions apply to harnesses launched as svcmgr services (`svctest`) and to `usertest`,
+the leader of a session, as stated below; `ktest`, the init replacement, has no recipe and powers
+off directly via ACPI (x86_64) or SBI (riscv64) per `KtestConfig::DEFAULT.shutdown_policy` (see
+[core/ktest/README.md § Shutdown](../core/ktest/README.md#shutdown)).
 
 - **Completion behavior.** A harness MUST request `pwrmgr` shutdown when
   it finishes (pass or fail). This terminates the QEMU instance and lets
@@ -3561,12 +3557,11 @@ via ACPI (x86_64) or SBI (riscv64) per `KtestConfig::DEFAULT.shutdown_policy`
   when it skips or fails, so failures attributable to missing capabilities
   are diagnosable.
 
-From #2141 usertest is not launched by svcmgr: it leads the test-profile session (§ Harnesses in
-sessions), and the conventions hold for it through the test profile in place of a recipe (design
-intent; not yet implemented, #2141). It holds no `pwrmgr.shutdown` and exits when it finishes, pass
-or fail, and sessiond requests the shutdown on that exit; the test profile never restarts its
-leader; and usertest depends only on the test profile's named capabilities and the public names it
-resolves, logging a missing one as above.
+usertest is not launched by svcmgr: it leads the test-profile session (§ Harnesses in sessions),
+and the conventions hold for it through the test profile in place of a recipe. It holds no
+`pwrmgr.shutdown` and exits when it finishes, pass or fail, and sessiond requests the shutdown on
+that exit; the test profile never restarts its leader; and usertest depends only on the test
+profile's named capabilities and the public names it resolves, logging a missing one as above.
 
 ---
 

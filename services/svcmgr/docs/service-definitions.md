@@ -172,7 +172,7 @@ The primary lever for confining a service to only what it needs.
 | Form | Effect |
 |---|---|
 | `none` | No namespace cap delivered. The child's `ProcessInfo.system_root_cap` stays zero; std-side absolute-path filesystem operations return `Unsupported` (see [Namespace Model](../../../docs/namespace-model.md#initial-capability-delivery)). Default tight choice for services with no filesystem dependency. |
-| `universal` | `cap_copy` of svcmgr's own root (the system universal root). Reserved for services that need genuine root authority. The recipes that declare it are `svctest` (the namespace tester), `usertest`, `sessiond`, and the `stopsrc` test fixture, which resolve and spawn programs; the recipes of the init-bootstrapped substrate services declare `none`, since init, not svcmgr, spawned them. |
+| `universal` | `cap_copy` of svcmgr's own root (the system universal root). Reserved for services that need genuine root authority. The recipes that declare it are `svctest` (the namespace tester), `sessiond`, and the `stopsrc` test fixture, which resolve and spawn programs; the recipes of the init-bootstrapped substrate services declare `none`, since init, not svcmgr, spawned them. |
 | `subtree:<path>:<rights>` | Walk `<path>` from svcmgr's root requesting `<rights>` per hop, hand the resulting directory cap to the child. `<path>` is absolute, names a directory below the root, and is at most `ipc::MAX_PATH_LEN` (4096) bytes; longer is a parser error, and so is a path with no components (`subtree:/`, which no namespace server would attenuate; use `universal`). `<rights>` is a `+`-joined list of rights names (`LOOKUP`, `READDIR`, `STAT`, `READ`, `WRITE`, `EXEC`, `MUTATE_DIR`, `ADMIN` — see [`shared/namespace-protocol/src/rights.rs`](../../../shared/namespace-protocol/src/rights.rs)). Unknown rights names are parser errors. Empty rights list is a parser error. |
 
 Example subtree clause:
@@ -311,7 +311,9 @@ derive fails, on first launch or on a restart, svcmgr destroys the new
 child instead of shifting the seeds down into cap[0]. Providers
 launch ahead of pure consumers during reconciliation, and a provider after
 each provider whose name it seeds (§ Reconciliation), so a provided name
-is resolvable before any service launched in the scan queries it. The endpoint persists across
+is resolvable before any service launched in the scan queries it; the endpoint of a provider a seed
+cycle seeds ahead of its launch is created, and its names reserved for seeds, before the scan
+launches any recipe (§ Reconciliation). The endpoint persists across
 restarts (svcmgr holds the source), so a cached client cap survives a
 crash-restart and no re-publish is needed.
 
@@ -850,13 +852,30 @@ svcmgr launches the **launching** entries in launch order, which
 `svcmgr_defs::launch_order` computes over every parsed recipe: providers (a non-empty
 `provides`) ahead of pure consumers, each group in service-name order, and among the providers
 each one after every provider whose name it seeds. svcmgr publishes a provided name only once
-its provider has launched, so this order is what lets one provider seed another's name: pwrmgr
-seeds `acpid.power`, so acpid launches first. A seed naming a name no recipe provides orders
-nothing. When providers seed each other in a cycle, the first of them in name order is placed
-first, which svcmgr logs (`seed cycle: <name> launched before a provider it seeds from`),
-and its seeds of the others' names resolve to nothing at its launch. The serial clients and the
-recipes that seed their names come after every other launching entry, once the log sink has
-opened its console writers ([Serial clients](#serial-clients)).
+its provider has launched, a seed cycle's reservations below aside, so this order is what lets one
+provider seed another's name: pwrmgr seeds `acpid.power`, so acpid launches first. A seed naming
+a name no recipe provides orders nothing. The serial clients and the recipes that seed their names
+come after every other launching entry, once the log sink has opened its console writers
+([Serial clients](#serial-clients)).
+
+When providers seed each other in a cycle, the first of them in name order is placed first, ahead
+of the providers of the cycle it seeds (`svcmgr_defs::seed_cycle::seeded_ahead`). Before it
+launches any recipe, svcmgr creates the endpoint of each provider seeded so and reserves the
+provider's names on it seed-only, logged `seed cycle: <provider> endpoint created,
+seeder=<seeder>` at info. The seed then resolves, at the seeder's launch and at each of its
+restarts, and a call made through it waits in the endpoint's queue, svcmgr holding the endpoint's
+source, until the provider launches and receives on it. `QUERY_ENDPOINT` finds a public name of
+the provider from its launch, as any provider's. A pre-creation that fails is logged at warn and
+leaves nothing reserved, and the seed resolves to nothing at the seeder's launch. When the
+provider's first launch is given up, svcmgr removes the reserved names and deletes the endpoint's
+source, logged `seed cycle: <provider> endpoint deleted` at info, so the calls waiting in the
+queue and every later call through the seed fail with `NoReceiver` ([Restart Protocol § Launch
+retry](restart-protocol.md#launch-retry)). Outside a cycle no endpoint is created before its
+provider's launch.
+
+A member of a seed cycle therefore must not call a peer of the cycle before the member has taken
+its bootstrap rounds: svcmgr serves a launch's rounds before it launches the next recipe, so such a
+call waits for good on a peer launched after the member.
 
 The order promises only which launch is attempted first, within the one pass:
 

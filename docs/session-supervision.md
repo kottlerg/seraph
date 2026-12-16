@@ -42,12 +42,12 @@ Elsewhere:
 procmgr mechanism of § procmgr Mechanism but the tree attributes of its last item other than the
 job-root mark, the no-opt-out mark and the private-image attribute, the attribution to a session's
 nodes, the profiles and image policy sessiond reads, the sessions it starts as they name, each
-session's view service, the stop sources and oomd's order), and the parts below state design intent,
-not yet implemented, each under the Issue that builds it; the PR that builds a part removes its row.
+session's view service, the stop sources, oomd's order and the test profile), and the parts below
+state design intent, not yet implemented, each under the Issue that builds it; the PR that builds a
+part removes its row.
 
 | Part | Issue |
 |---|---|
-| The test profile (§ Profiles) | #2141 |
 | The view service holding procmgr's view installer and installing each launched child's view (§ A session's services) | #2144 |
 | The recovery console (§ Profiles); `/runtime`'s sockets and FIFOs (§ A session's services) | #2142 |
 | The configuration reader and machine profiles, their owners in the owner registry, the reader as a stop candidate (§ The configuration reader, § Profiles, § Stop Sources) | #2156 |
@@ -77,8 +77,9 @@ only interface through which a person starts a program:
   supervises it (`restart = on_failure`), and when the leader ends it opens a new session
   ([services/terminal/README.md](../services/terminal/README.md)).
 - Each session has a vfsd endpoint of its own, which sessiond opens on vfsd's session minter, and
-  its leader receives by name (`vfsd.root`) the session's root of vfsd's tree, minted on that
-  endpoint; sessiond holds the root of the profile's owner's directory under `/data/owners`, which
+  a program leader receives by name (`vfsd.root`) the session's root of vfsd's tree, minted on
+  that endpoint, while an app leader receives none, its root being its view, installed at its
+  create; sessiond holds the root of the profile's owner's directory under `/data/owners`, which
   vfsd makes on the owner's first session; the session's end revokes every capability vfsd minted
   for it (§ Per-session endpoints). A profile with `persist = none` keeps its owner's storage in
   its view service's memory, and sessiond asks vfsd for no owner root for it; every other profile
@@ -240,18 +241,20 @@ profile to the authority its processes receive, stay in sessiond and out of ever
   creates the leader through the session-creator capability: contained, charged to the jobs node,
   marked a job root, keeping the job-root capability the mark returns, with the interface's queue
   as its death relay. It observes the leader's end through procmgr's observation of the handle the
-  create returns, delivers the leader's named capabilities in its bootstrap rounds, and starts it.
+  create returns, delivers the leader's named capabilities, a program leader's in its bootstrap
+  rounds and an app leader's in the granted table of its view's install at its create, and starts
+  it.
   A session starts only after the sessions and services its profile `requires`. sessiond hands a
   session no capability that svcmgr publishes seed-only, its own seeds included (the
   session-creator capability, vfsd's and logd's session-minter capabilities). The one exception is
-  a test image's (design intent, #2141;
-  [#2120](https://github.com/kottlerg/seraph/issues/2120) writes it into [Testing](testing.md)
-  § Test-image exception): sessiond's usertest-image recipe, and no other recipe of sessiond's, is
-  seeded `pwrmgr.shutdown`, `pwrmgr.deny`, `logd.query` and `logd.control`. The test profile's
-  shutdown field has sessiond itself invoke `pwrmgr.shutdown` when the leader exits, and sessiond
-  honours the field only while it holds that seed, otherwise refusing the profile at validation and
-  logging the refusal; `logd.query`, `logd.control` and `pwrmgr.deny` reach the leader as named
-  capabilities, which sessiond takes from its own seeds. The leader never holds `pwrmgr.shutdown`.
+  a test image's ([Testing](testing.md) § Test-image exception): sessiond's usertest-image recipe,
+  and no other recipe of sessiond's, is seeded `pwrmgr.shutdown`, `pwrmgr.deny`, `logd.query` and
+  `logd.control`. The test profile's `on_exit = shutdown` has sessiond itself invoke
+  `pwrmgr.shutdown` when the leader exits, and sessiond honours the key only while it holds that
+  seed, otherwise refusing the profile at load and logging the refusal; the profile's `seeds` key
+  names the test seeds (`pwrmgr.deny`, `logd.query`, `logd.control`) that reach the leader as
+  named capabilities, which sessiond takes from its own seeds. The leader never holds
+  `pwrmgr.shutdown`.
 - **Restart.** A server session that ends, by its leader's end or an oomd stop, is started again as
   a new session of its profile under the profile's restart limit and backoff. The originals of its
   declared endpoints are held for the profile, not the session (§ Per-session endpoints), so its
@@ -548,7 +551,7 @@ the one class, and sessiond its one source.
 |---|---|---|---|---|
 | Console | interactive | terminal | shell, by path until it is an app | #2151 |
 | Recovery console | interactive | terminal; the only profile while `/data/owners` is absent | shell | #2142 |
-| Test profile, test images only | interactive, with no interface | none: sessiond starts it | usertest | #2141 |
+| Test profile, test images only | interactive, with no interface | none: sessiond starts it | usertest | none |
 | Server | server | none | an app, possibly a hidden entry | #2157 |
 | Sessions over a PTY | interactive | one interface per seat or console, each with its own sessions | shell | #1235 (v0.3.0) |
 | Remote login | interactive | rshd | shell | #1236 (v0.4.0) |

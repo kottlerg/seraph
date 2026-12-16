@@ -365,8 +365,9 @@ it wants one; the terminal does.
   it to open sessions again (`RESUME_SESSIONS`). It posts the terminate code to every session and
   waits for their ends from the step's start, at most the profile's `hangup_grace` clamped to image
   policy's `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS` less
-  `SHUTDOWN_DESTROY_MARGIN_MS`, and then destroys each leader still running, so the destroys and
-  its answer fall within pwrmgr's bound.
+  `SHUTDOWN_DESTROY_MARGIN_MS`, and then ends each session still running, its leader and its view
+  service destroyed, so the ends of up to about 100 sessions and its answer fall within pwrmgr's
+  bound ([Limits](limits.md), `SHUTDOWN_DESTROY_MARGIN_MS`).
 - **sessiond's death.** procmgr destroys every session with it, servers and clients alike. The
   teardown of sessiond's CSpace revokes nothing ([Capability Model](capability-model.md)
   § Revocation), so the restarted sessiond's first request over each session-minter capability

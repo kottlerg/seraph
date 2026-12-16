@@ -113,7 +113,8 @@ const SHARDS: &[(&str, usize)] = &[
 /// no harness of the tree. The times of app-manifest, devmgr-firmware,
 /// fatfs-parse and ipc are those of `build-test` run 49513072415, of objsig
 /// run 49272043072, of boot-firmware and elf run 49258337369, and of
-/// sessiond-config run 49716123804.
+/// sessiond-config run 49716123804 but for its two `policy` harnesses,
+/// whose times are those of run 49828448140.
 const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "app-manifest",
@@ -537,8 +538,13 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     ),
     (
         "sessiond-config",
+        "policy::proofs::policy_line_holds_on_every_key_form",
+        65,
+    ),
+    (
+        "sessiond-config",
         "policy::proofs::policy_step_holds_from_any_state",
-        120,
+        215,
     ),
 ];
 

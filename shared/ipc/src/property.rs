@@ -5821,6 +5821,56 @@ mod tests
         }));
     }
 
+    // Defect caught: seeds that no longer reach the view service's INIT and
+    // RESOLVE_COMMAND decoders on their kinds, a node cap's row, or its
+    // answers, so the search starts from no input they read.
+    #[test]
+    fn the_seeds_reach_the_view_service_rows_and_decoders()
+    {
+        use crate::viewd_labels::{
+            InitAnswer, RESOLVER_BADGE, ResolveAnswer, SESSIOND_BADGE, TABLE, ViewOp, decode_init,
+            decode_resolve,
+        };
+        let seeds: Vec<IpcMessage> = named_seeds()
+            .iter()
+            .map(|(_, bytes)| input_message(bytes))
+            .collect();
+        let admitted = |m: &IpcMessage, badge: u64, op: ViewOp| {
+            let m = IpcMessage { badge, ..*m };
+            crate::gate::gate_with(&TABLE, &m, |_| {}).is_ok_and(|admitted| {
+                admitted.op() == op
+                    && match op
+                    {
+                        ViewOp::Init => decode_init(&admitted).is_ok(),
+                        ViewOp::Resolve => decode_resolve(&admitted).is_ok(),
+                        ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward => true,
+                    }
+            })
+        };
+        assert!(
+            seeds
+                .iter()
+                .any(|m| admitted(m, SESSIOND_BADGE, ViewOp::Init))
+        );
+        assert!(
+            seeds
+                .iter()
+                .any(|m| admitted(m, RESOLVER_BADGE, ViewOp::Resolve))
+        );
+        // `request_gates_hold` reads the badge from `data[0]`.
+        assert!(
+            seeds
+                .iter()
+                .any(|m| admitted(m, word_of(m, 0), ViewOp::Lookup))
+        );
+        assert!(
+            seeds
+                .iter()
+                .any(|m| ResolveAnswer::from_reply(m).is_some_and(|a| a.interpreted))
+        );
+        assert!(seeds.iter().any(|m| InitAnswer::from_reply(m).is_some()));
+    }
+
     /// The seeds of the fuzz target `ipc`, each with its file name.
     fn named_seeds() -> Vec<(String, Vec<u8>)>
     {

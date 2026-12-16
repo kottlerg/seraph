@@ -282,6 +282,23 @@ fn call(cap: u64, label: u64, words: &[u64], caps: &[u64], phase: &str) -> (u64,
     (reply.label, reply.word(0))
 }
 
+/// Call `OPEN_SESSION` on `cap` with the data words `words` and the relay
+/// `relay`: the reply's label and its first two data words, the key and the
+/// profile opened on `SUCCESS`. Its own frame holds the message.
+#[inline(never)]
+fn open_call(cap: u64, words: &[u64], relay: u64, phase: &str) -> (u64, u64, u64)
+{
+    let msg = IpcMessage::builder(sl::OPEN_SESSION)
+        .words(0, words)
+        .cap(relay)
+        .build();
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    // SAFETY: ipc_buf is the registered IPC buffer.
+    let reply = unsafe { ipc::ipc_call(cap, &msg, ipc_buf) }
+        .unwrap_or_else(|e| panic!("{phase}: OPEN_SESSION failed: {e:?}"));
+    (reply.label, reply.word(0), reply.word(1))
+}
+
 /// Call `label` on `cap` with the data words `words` and the caps `caps`, a
 /// request sessiond's gate refuses: fails `phase` unless the reply is
 /// `REQUEST_REFUSED` with `reason` and no cap. The gate deletes `caps`. Its
@@ -427,6 +444,9 @@ pub(super) struct Session
     _stderr: ChildStderr,
     /// What the leader's stdout gave since the last [`Self::expect`] matched.
     seen: Vec<u8>,
+    /// The profile `OPEN_SESSION` replied it opened: `sl::OPENED_ASKED`, or
+    /// `sl::OPENED_RECOVERY` for the interface's recovery console.
+    pub(super) opened: u64,
 }
 
 /// A session opened and handed its streams, its leader not yet started.
@@ -435,6 +455,8 @@ pub(super) struct Unstarted
     nonce: u64,
     key: u64,
     streams: SessionStdio,
+    /// `OPEN_SESSION`'s `data[1]`, as [`Session::opened`].
+    opened: u64,
 }
 
 impl Unstarted
@@ -447,15 +469,25 @@ impl Unstarted
         Self::open_under(operator, nonce(operator, phase), profile, phase)
     }
 
-    /// [`Self::open`], for the interface registered under `nonce`.
+    /// [`Self::open`], for the interface registered under `nonce`; fails
+    /// `phase` when sessiond opened another profile in place of `profile`.
     fn open_under(operator: u64, nonce: u64, profile: &[u8], phase: &str) -> Self
     {
-        Self::try_open_under(operator, nonce, profile, phase).unwrap_or_else(|(label, code)| {
-            panic!(
-                "{phase}: OPEN_SESSION of {:?} replied {label:#x} ({code})",
-                String::from_utf8_lossy(profile)
-            )
-        })
+        let unstarted = Self::try_open_under(operator, nonce, profile, phase).unwrap_or_else(
+            |(label, code)| {
+                panic!(
+                    "{phase}: OPEN_SESSION of {:?} replied {label:#x} ({code})",
+                    String::from_utf8_lossy(profile)
+                )
+            },
+        );
+        assert_eq!(
+            unstarted.opened,
+            sl::OPENED_ASKED,
+            "{phase}: OPEN_SESSION of {:?} opened another profile",
+            String::from_utf8_lossy(profile)
+        );
+        unstarted
     }
 
     /// [`Self::open_under`], an `OPEN_SESSION` refusal returned: its label
@@ -472,13 +504,7 @@ impl Unstarted
         let relay = streams
             .relay()
             .unwrap_or_else(|e| panic!("{phase}: relay derivation: {e}"));
-        let (label, key) = call(
-            operator,
-            sl::OPEN_SESSION,
-            &open_words(nonce, profile),
-            &[relay],
-            phase,
-        );
+        let (label, key, opened) = open_call(operator, &open_words(nonce, profile), relay, phase);
         if label != sl::SUCCESS
         {
             return Err((label, key));
@@ -504,6 +530,7 @@ impl Unstarted
             nonce,
             key,
             streams,
+            opened,
         })
     }
 
@@ -533,6 +560,7 @@ impl Unstarted
             stdout,
             _stderr: stderr,
             seen: Vec::with_capacity(1024),
+            opened: self.opened,
         }
     }
 }
@@ -2005,24 +2033,36 @@ pub(super) fn assert_hung_up(session: Session, phase: &str)
 }
 
 /// Once `/data/owners` is torn down, vfsd's notice reaches sessiond within
-/// [`OWNERS_WAIT`], and sessiond refuses an open of the operator profile,
-/// which uses owner storage, `OWNERS_ABSENT`; a session it opened before the
-/// notice reached it is ended by its leader's exit or by its hangup.
-pub(super) fn assert_owners_absent(caps: &Caps, phase: &str)
+/// [`OWNERS_WAIT`], and sessiond answers an open of the operator profile,
+/// which uses owner storage, with a session of the interface's recovery
+/// console, the services layer's `scratch` (image policy's
+/// `recovery.remote`), its reply saying so (`sl::OPENED_RECOVERY`): its
+/// leader runs and keeps a file of its owner's storage in memory, and a
+/// second open beside it is answered so too. A session
+/// of the operator profile opened before the notice reached sessiond is ended
+/// by its leader's exit or by its hangup, and an `OWNERS_ABSENT` refusal is
+/// of an open the loss overtook.
+pub(super) fn assert_recovery_console(caps: &Caps, phase: &str)
 {
     let operator = operator(caps, phase);
     let start = std::time::Instant::now();
-    loop
+    let mut session = loop
     {
         match Session::try_open(operator, phase)
         {
-            Err((sl::OWNERS_ABSENT, _)) => break,
+            Ok(session) if session.opened == sl::OPENED_RECOVERY => break session,
             // A session opened before the notice reached sessiond may be
             // hung up before its exit.
             Ok(session) =>
             {
+                assert_eq!(
+                    session.opened,
+                    sl::OPENED_ASKED,
+                    "{phase}: OPEN_SESSION replied an unknown profile opened"
+                );
                 let _ = session.end(phase);
             }
+            Err((sl::OWNERS_ABSENT, _)) => (),
             Err((label, code)) =>
             {
                 panic!("{phase}: OPEN_SESSION without /data/owners replied {label:#x} ({code})")
@@ -2030,16 +2070,35 @@ pub(super) fn assert_owners_absent(caps: &Caps, phase: &str)
         }
         assert!(
             start.elapsed() < OWNERS_WAIT,
-            "{phase}: sessiond still opens sessions without /data/owners"
+            "{phase}: sessiond opened no recovery console without /data/owners"
         );
         std::thread::sleep(POLL);
-    }
-    std::os::seraph::log!("{phase}: sessiond refuses an open without /data/owners");
+    };
+    session.send(&format!("echo {ECHO_MARKER}"), phase);
+    session.expect(ECHO_MARKER, phase);
+    session.send("write /files/recovery recovery-bytes", phase);
+    session.expect("wrote /files/recovery\n", phase);
+    session.send("read /files/recovery", phase);
+    session.expect("read /files/recovery recovery-bytes\n", phase);
+    // No other profile starts: an open beside the running recovery console
+    // is answered with another.
+    let again = Session::try_open(operator, phase).unwrap_or_else(|(label, code)| {
+        panic!("{phase}: a second OPEN_SESSION without /data/owners replied {label:#x} ({code})")
+    });
+    assert_eq!(
+        again.opened,
+        sl::OPENED_RECOVERY,
+        "{phase}: an open without /data/owners started the operator profile"
+    );
+    again.close(phase);
+    session.close(phase);
+    std::os::seraph::log!("{phase}: sessiond opens the recovery console without /data/owners");
 }
 
 /// Once `/data/owners` is mounted again, vfsd's second notice reaches
 /// sessiond within [`OWNERS_WAIT`], and a session of the operator profile
-/// opens and runs again.
+/// opens and runs again; until then an open is answered with the recovery
+/// console, ended at once, or refused `OWNERS_ABSENT`.
 pub(super) fn assert_owners_returned(caps: &Caps, phase: &str)
 {
     let operator = operator(caps, phase);
@@ -2048,7 +2107,16 @@ pub(super) fn assert_owners_returned(caps: &Caps, phase: &str)
     {
         match Session::try_open(operator, phase)
         {
-            Ok(session) => break session,
+            Ok(session) if session.opened == sl::OPENED_ASKED => break session,
+            Ok(recovery) =>
+            {
+                recovery.close(phase);
+                assert!(
+                    start.elapsed() < OWNERS_WAIT,
+                    "{phase}: sessiond still opens the recovery console with /data/owners mounted"
+                );
+                std::thread::sleep(POLL);
+            }
             Err((sl::OWNERS_ABSENT, _)) =>
             {
                 assert!(

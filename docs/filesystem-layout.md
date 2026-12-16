@@ -40,7 +40,7 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | The machine store and the machine set (§ The machine's tree) | #2147 |
 | `/programs` removed (§ Today, § Session view) | #2151 |
 | Spaces, and machine-profile and space owners found and recorded in the owner registry (§ Owners) | #2156 |
-| `/runtime`'s sockets and FIFOs, the recovery console (§ Owners, § Session view) | #2142 |
+| `/runtime`'s sockets and FIFOs (§ Session view) | #2142 |
 | App trees served from the store (§ Session view) | #2143 |
 | Launch views, `/self`, `/tmp`, a launched job's own `/scratch`, containers and groups (§ Session view, § Launch view) | #2144 |
 | `/volumes` (§ Session view) | #2145 |
@@ -177,10 +177,11 @@ belongs to its session's owner, and an owner holds nothing outside its directory
 - **Loss of owners' storage.** When `/data/owners` is absent at boot, or torn down while the system
   runs, vfsd leaves the node empty, and sessiond hangs up every session that holds owner storage,
   ends it after its grace, and starts no profile that uses owner storage until the partition
-  returns ([Storage](storage.md)).
+  returns, opening an interface's recovery console in its place ([Storage](storage.md)).
 - **The recovery console.** A profile with `persist = none` keeps its owner's storage in memory,
-  ending with the session. The image's recovery console is such a profile, and is the only profile
-  sessiond starts while `/data/owners` is absent.
+  ending with the session. The image's recovery console is such a profile, which sessiond opens for
+  the terminal in place of the console profile while `/data/owners` is absent
+  ([Session Supervision](session-supervision.md#session-end) § Session end).
 
 ---
 

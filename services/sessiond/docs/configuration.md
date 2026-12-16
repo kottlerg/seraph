@@ -145,9 +145,10 @@ started, and spends no restart of its own on the wait.
 | `interface.<id>` | names | no line: the interface opens no profile | the profiles the interface `<id>` may open |
 | `rank.<profile>` | decimal, at most 2^32 - 1 | `0` | the profile's rank `r` ([docs/session-supervision.md](../../../docs/session-supervision.md#stop-sources) § Stop Sources) |
 | `clients.<profile>` | names, not naming `<profile>` | no line: only sessions of `<profile>`'s owner | the profiles of another owner whose sessions may be clients of the endpoints `<profile>` declares |
+| `recovery.<id>` | name | no line: the interface has no recovery console | the interface `<id>`'s recovery console: the profile sessiond opens in place of one that uses owner storage while no mount is at `/data/owners` |
 | `shutdown_grace_max` | time | `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` | the clamp on every profile's shutdown grace |
 
-The `<id>` of `interface.<id>` and the `<profile>` of `rank.<profile>` and
+The `<id>` of `interface.<id>` and `recovery.<id>` and the `<profile>` of `rank.<profile>` and
 `clients.<profile>` are names, refused at the line when they are not. The lines of each prefix are
 strictly ascending by that name, so a policy states each binding, rank and admission once, in one
 order: a line of a prefix whose name is not above the one before it of its prefix is refused at
@@ -165,8 +166,12 @@ to end the sessions left and to answer
 ([Session Supervision](../../../docs/session-supervision.md#session-end) § Session end).
 
 `policy::check_profile` refuses a profile that starts at boot and that an `interface.<id>`
-line lists: a boot session has no interface to hand its leader's streams to, and an interface's
-open of it would start a second session that no restart limit counts.
+line lists or a `recovery.<id>` line names: a boot session has no interface to hand its leader's
+streams to, and an interface's open of it would start a second session that no restart limit
+counts. It refuses a profile that a `recovery.<id>` line names and that uses owner storage
+(`persist = owner`, the default): sessiond opens a recovery console only while no mount is at
+`/data/owners`, when such a session cannot start. A recovery console need not be bound by an
+`interface.<id>` line: the interface opens it only in another profile's place.
 
 ### Image grants
 

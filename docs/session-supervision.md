@@ -49,7 +49,7 @@ part removes its row.
 | Part | Issue |
 |---|---|
 | The view service holding procmgr's view installer and installing each launched child's view (§ A session's services) | #2144 |
-| The recovery console (§ Profiles); `/runtime`'s sockets and FIFOs (§ A session's services) | #2142 |
+| `/runtime`'s sockets and FIFOs (§ A session's services) | #2142 |
 | The configuration reader and machine profiles, their owners in the owner registry, the reader as a stop candidate (§ The configuration reader, § Profiles, § Stop Sources) | #2156 |
 | Server sessions: an app or a hidden entry as a server's leader, revoke-and-re-resolve of its declared endpoints, the slots reserved for its restarts, and those restarts held uncharged while owners' storage is lost (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
 | The session's log endpoint and the per-tree log source (§ Per-session endpoints) | #2159 |
@@ -67,14 +67,15 @@ root of its directory under `/data/owners` held for each session that uses owner
 profile but one with `persist = none`) by sessiond and its view service, and the terminal is the
 only interface through which a person starts a program:
 
-- sessiond reads the image profiles and image policy at start and starts each session as its
-  profile names it ([services/sessiond/README.md](../services/sessiond/README.md)). The default
-  image holds one profile, `console`, which image policy binds to the console and whose leader is
-  the shell by path. The terminal opens a session of it through its `sessiond.console` seed, and
+- sessiond reads the image profiles and image policy at start and starts each session as its profile
+  names it ([services/sessiond/README.md](../services/sessiond/README.md)). The default image holds
+  two profiles: `console`, which image policy binds to the console and whose leader is the shell by
+  path, and `recovery`, the console's recovery console, led by the shell too, with `persist = none`
+  (§ Session end). The terminal opens a session of it through its `sessiond.console` seed, and
   sessiond creates the leader on its session-creator capability, contained and charged to the
   session's jobs node. The leader's root is its session's view (below). The terminal holds no
-  process handle and no namespace; svcmgr
-  supervises it (`restart = on_failure`), and when the leader ends it opens a new session
+  process handle and no namespace; svcmgr supervises it (`restart = on_failure`), and when the
+  leader ends it opens a new session
   ([services/terminal/README.md](../services/terminal/README.md)).
 - Each session has a vfsd endpoint of its own, which sessiond opens on vfsd's session minter, and
   a program leader receives by name (`vfsd.root`) the session's root of vfsd's tree, minted on
@@ -84,7 +85,8 @@ only interface through which a person starts a program:
   for it (§ Per-session endpoints). A profile with `persist = none` keeps its owner's storage in
   its view service's memory, and sessiond asks vfsd for no owner root for it; every other profile
   uses owner storage, so sessiond opens none of their sessions while no mount is at `/data/owners`,
-  and the loss of that mount hangs up every session that holds owner storage (§ Session end).
+  opening the interface's recovery console in their place when image policy names one, and the
+  loss of that mount hangs up every session that holds owner storage (§ Session end).
 - Each session has a view service, which sessiond creates in the session's services node before the
   leader and initialises with the session's vfsd root, its owner's root when the session uses owner
   storage (for a profile with `persist = none`, `VIEW_OWNER_IN_MEMORY` and no owner root),
@@ -170,25 +172,27 @@ the authority for them, on `shared/svc-grammar`'s line grammar; each field's mea
   an image profile signed in any other role.
 - **Image policy**, `/system/config/sessiond/policy.conf`, read alone and signed with the image in
   the configuration role, binds each interface to the profiles it may open (`interface.<id>` lines),
-  gives each profile its rank `r` (§ Stop Sources), clamps the shutdown grace
+  names each interface's recovery console (`recovery.<id>` lines, § Session end), gives each
+  profile its rank `r` (§ Stop Sources), clamps the shutdown grace
   (`shutdown_grace_max`), and sets the ceiling of what a provisioning statement may configure, or
   refuses every statement (`refuse`).
 - **Validation at load.** sessiond refuses a profile that starts at boot and that image policy binds
-  to an interface, one with a restart limit without a backoff or a backoff without a limit, one
-  whose `services_share` is not below a finite `memory_max`, a machine profile named as an image
-  profile, and one carrying a field sessiond lacks the authority to honour. A refused profile is
-  logged and starts no session; no other profile is affected. Every session has a view service
-  (§ A session's services), so sessiond also refuses a profile with no finite `memory_max` with
-  `services_share` below it.
+  to an interface or names a recovery console, a recovery console that uses owner storage, one with
+  a restart limit without a backoff or a backoff without a limit, one whose `services_share` is not
+  below a finite `memory_max`, a machine profile named as an image profile, and one carrying a field
+  sessiond lacks the authority to honour. A refused profile is logged and starts no session; no
+  other profile is affected. Every session has a view service (§ A session's services), so sessiond
+  also refuses a profile with no finite `memory_max` with `services_share` below it.
 - **Owners.** Every session has an owner, which holds every persistent byte the session writes
   ([Filesystem Layout](filesystem-layout.md) § Owners). An image profile's owner is derived from the
   profile, so the console needs no stored state; a machine profile's is recorded in sessiond's owner
   registry. `owner` is never a profile field.
 - **The image's profiles.** The console profile, led by the shell for the terminal; the recovery
-  console, a profile with `persist = none`, which is the only profile sessiond starts while
-  `/data/owners` is absent; and, in images that hold test features only, the test profile, in test
-  images, led by usertest, and the services layer's profiles, in services-layer images, led by the
-  `leader` fixture ([Testing](testing.md#harnesses-in-sessions) § Harnesses in sessions).
+  console, a profile with `persist = none` led by the shell, which sessiond opens for the terminal
+  in place of the console profile while `/data/owners` is absent (§ Session end); and, in images
+  that hold test features only, the test profile, in test images, led by usertest, and the services
+  layer's profiles, in services-layer images, led by the `leader` fixture
+  ([Testing](testing.md#harnesses-in-sessions) § Harnesses in sessions).
 
 ---
 
@@ -367,11 +371,17 @@ it wants one; the terminal does.
 - **Loss of owners' storage.** When vfsd reports that `/data/owners` was torn down, sessiond hangs
   up every session that holds owner storage, ends it after its `hangup_grace`, holds server restarts
   uncharged to their limits, and starts no profile that uses owner storage until vfsd reports the
-  partition mounted again. A session whose open spans the loss is refused, and a boot start refused
-  so waits for the mount, its restart not charged; one refused while vfsd counts the mount there but
-  cannot serve it, as while its driver restarts, is charged as any other failed start. sessiond
-  never polls vfsd's mount state: it reads it at each notice, and when vfsd refuses an owner's root
-  for want of the mount ([Filesystem Layout](filesystem-layout.md) § Owners).
+  partition mounted again. While no mount is at `/data/owners`, from boot or after such a loss, it
+  answers an interface's open of a profile that uses owner storage with a session of the interface's
+  recovery console, the profile with `persist = none` that image policy names for it
+  (`recovery.<id>`), and its reply says so, so the interface never presents that session as the
+  profile it asked for; an interface for which image policy names no recovery console is refused
+  `OWNERS_ABSENT` and asks again after its retry wait. A session whose open spans the loss is
+  refused, and a boot start refused so waits for the mount, its restart not charged; one refused
+  while vfsd counts the mount there but cannot serve it, as while its driver restarts, is charged as
+  any other failed start. sessiond never polls vfsd's mount state: it reads it at each notice, and
+  when vfsd refuses an owner's root for want of the mount ([Filesystem Layout](filesystem-layout.md)
+  § Owners).
 - **Shutdown.** Before logd's flush on pwrmgr's shutdown, reboot and power button, pwrmgr asks
   sessiond to end every session (`END_SESSIONS`, through the `sessiond.shutdown` seed, which only
   pwrmgr's recipe names) and waits for the answer at most `SHUTDOWN_GRACE_CEILING_MS`
@@ -550,7 +560,7 @@ the one class, and sessiond its one source.
 | Profile | Preset | Interface | Leader | Issue |
 |---|---|---|---|---|
 | Console | interactive | terminal | shell, by path until it is an app | #2151 |
-| Recovery console | interactive | terminal; the only profile while `/data/owners` is absent | shell | #2142 |
+| Recovery console | interactive | terminal, in place of the console while `/data/owners` is absent | shell, by path until it is an app | #2151 |
 | Test profile, test images only | interactive, with no interface | none: sessiond starts it | usertest | none |
 | Server | server | none | an app, possibly a hidden entry | #2157 |
 | Sessions over a PTY | interactive | one interface per seat or console, each with its own sessions | shell | #1235 (v0.3.0) |

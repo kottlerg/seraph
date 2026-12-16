@@ -77,6 +77,10 @@ pub struct Record
     pub view_flags: u64,
     /// The ids of the interfaces image policy binds it to.
     pub interfaces: Vec<String>,
+    /// The ids of the interfaces whose recovery console image policy names
+    /// it: opened in place of a profile that uses owner storage while no
+    /// mount is at `/data/owners`.
+    pub recovers: Vec<String>,
     /// The names of the endpoints its sessions serve, in its `endpoints`
     /// order.
     pub endpoints: Vec<String>,
@@ -139,6 +143,13 @@ impl Record
     pub fn binds(&self, id: &str) -> bool
     {
         self.interfaces.iter().any(|bound| bound == id)
+    }
+
+    /// Whether image policy names the profile the recovery console of the
+    /// interface `id`.
+    pub fn recovers(&self, id: &str) -> bool
+    {
+        self.recovers.iter().any(|recovered| recovered == id)
     }
 }
 
@@ -460,6 +471,20 @@ fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>) ->
                 profiles
                     .any(|p| p == profile.name)
                     .then(|| String::from(id))
+            })
+            .collect(),
+        recovers: policy
+            .lines()
+            .filter_map(|line| match line
+            {
+                policy::Line::Recovery {
+                    id,
+                    profile: recovery,
+                } => (recovery == profile.name).then(|| String::from(id)),
+                policy::Line::Interface { .. }
+                | policy::Line::Rank { .. }
+                | policy::Line::ShutdownGraceMax(_)
+                | policy::Line::Clients { .. } => None,
             })
             .collect(),
         endpoints: profile

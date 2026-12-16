@@ -291,7 +291,7 @@ impl Sessiond
         {
             return IpcMessage::new(sl::MEMORY_CRITICAL);
         }
-        let (key, slot, profile) = match self.take_slot(nonce, name)
+        let (key, slot, profile, recovered) = match self.take_slot(nonce, name)
         {
             Ok(taken) => taken,
             Err(Unopened::Label(label)) => return IpcMessage::new(label),
@@ -321,10 +321,29 @@ impl Sessiond
         };
         match self.create_leader(key, slot, profile, relay, rounds)
         {
+            Ok(()) if recovered =>
+            {
+                let recovery = self
+                    .loaded
+                    .records
+                    .get(profile)
+                    .map_or("", |r| r.name.as_str());
+                std::os::seraph::log!(
+                    "session {slot} of profile {recovery} opened as the recovery console in place of {}: no mount is at /data/owners",
+                    String::from_utf8_lossy(name)
+                );
+                IpcMessage::builder(sl::SUCCESS)
+                    .word(0, key)
+                    .word(1, sl::OPENED_RECOVERY)
+                    .build()
+            }
             Ok(()) =>
             {
                 std::os::seraph::log!(debug: "session {slot} opened");
-                IpcMessage::builder(sl::SUCCESS).word(0, key).build()
+                IpcMessage::builder(sl::SUCCESS)
+                    .word(0, key)
+                    .word(1, sl::OPENED_ASKED)
+                    .build()
             }
             Err(Unmade::Failed(code)) =>
             {
@@ -334,6 +353,19 @@ impl Sessiond
             Err(Unmade::OwnersAbsent | Unmade::OwnersBusy) => IpcMessage::new(sl::OWNERS_ABSENT),
             Err(Unmade::Retired) => IpcMessage::new(sl::SHUTTING_DOWN),
         }
+    }
+
+    /// The recovery console of the interface of the id `id`: the profile
+    /// image policy names it, when sessiond took it (`check_profile` refuses
+    /// one that starts at boot or uses owner storage).
+    fn recovery(&self, id: Option<&str>) -> Option<usize>
+    {
+        let id = id?;
+        self.loaded.records.iter().position(|record| {
+            record.recovers(id)
+                && record.start == Start::Open
+                && record.owner_storage == OwnerStorage::Unused
+        })
     }
 
     /// The profile named `name` that an interface of the id `id` may open:
@@ -349,8 +381,12 @@ impl Sessiond
     /// Take a session slot of the profile `name` for the interface
     /// registered under `nonce`, growing the session table when it has no
     /// slot free to that interface: the key, the slot, pinned for the caller,
-    /// and the profile's index, or what refuses the open.
-    fn take_slot(&self, nonce: u64, name: &[u8]) -> Result<(u64, usize, usize), Unopened>
+    /// the profile's index, and whether it is the interface's recovery
+    /// console, opened in its place, or what refuses the open. A profile that
+    /// waits for owner storage is opened as the interface's recovery console,
+    /// or refused `OWNERS_ABSENT` when image policy names none
+    /// (docs/session-supervision.md § Session end, Loss of owners' storage).
+    fn take_slot(&self, nonce: u64, name: &[u8]) -> Result<(u64, usize, usize, bool), Unopened>
     {
         let label = Unopened::Label;
         for _ in 0..GROW_TRIES
@@ -361,20 +397,28 @@ impl Sessiond
                     .interface_of(nonce)
                     .ok_or(label(sl::UNKNOWN_INTERFACE))?;
                 let id = tables.interfaces.get(interface).and_then(|i| i.id);
-                let profile = self.openable(id, name).ok_or(Unopened::Profile)?;
-                let rank = self.loaded.records.get(profile).map_or(0, |r| r.rank);
-                match self.waits(&tables, profile)
+                let asked = self.openable(id, name).ok_or(Unopened::Profile)?;
+                let profile = match self.waits(&tables, asked)
                 {
                     Some(Waits::Requirement) => return Err(Unopened::NotReady),
-                    Some(Waits::OwnerStorage) => return Err(label(sl::OWNERS_ABSENT)),
-                    None => (),
-                }
+                    Some(Waits::OwnerStorage) =>
+                    {
+                        let recovery = self.recovery(id).ok_or(label(sl::OWNERS_ABSENT))?;
+                        if self.waits(&tables, recovery).is_some()
+                        {
+                            return Err(Unopened::NotReady);
+                        }
+                        recovery
+                    }
+                    None => asked,
+                };
+                let rank = self.loaded.records.get(profile).map_or(0, |r| r.rank);
                 match tables.open(interface, profile, rank)
                 {
                     Ok(key) =>
                     {
                         let slot = tables.sessions.pin(key).ok_or(label(sl::TABLE_FULL))?;
-                        return Ok((key, slot, profile));
+                        return Ok((key, slot, profile, profile != asked));
                     }
                     Err(Refused::Full) =>
                     {
@@ -1270,7 +1314,11 @@ impl Sessiond
         {
             Ok(()) =>
             {
-                std::os::seraph::log!("session {slot} started");
+                let profile = self.tables().sessions.get(key).map(|s| s.profile);
+                let name = profile
+                    .and_then(|profile| self.loaded.records.get(profile))
+                    .map_or("", |r| r.name.as_str());
+                std::os::seraph::log!("session {slot} of profile {name} started");
                 IpcMessage::new(sl::SUCCESS)
             }
             Err(code) => IpcMessage::builder(sl::CREATE_FAILED).word(0, code).build(),

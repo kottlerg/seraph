@@ -1848,12 +1848,13 @@ the same report fails the command, as does every other fault.
 ### Storage roles (`storage-roles` case)
 
 vfsd gives the root and `/esp` to the boot disk alone, and a role on another disk only to the
-partition the signed storage statement names ([storage.md](storage.md) § GPT Role-GUID
-Discovery); no boot set without a second disk shows either. `cargo xtask test storage-roles
-[--arch]` (both arches) boots the default boot set five times with a second disk, each to the
-terminal's `terminal: READY for injection` line and swapd's `swap partition:` line, and reads
-vfsd's lines: the boot disk it found must be at the location of the boot controller it was told
-of, and each of the root, `/esp`, `/data/owners` and swap must be on the disk the boot says:
+partition the signed storage statement names ([storage.md](storage.md) § GPT Role-GUID Discovery);
+no boot set without a second disk shows either. `cargo xtask test storage-roles [--arch]` (both
+arches) boots the default boot set five times with a second disk, each to the terminal's
+`terminal: READY for injection` line, the start of the terminal's session and swapd's
+`swap partition:` line, and reads vfsd's lines: the boot disk it found must be at the location of
+the boot controller it was told of, and each of the root, `/esp`, `/data/owners` and swap must be on
+the disk the boot says:
 
 1. Repack the images in the split-data layout, which stages the statement naming the data and
    swap partitions on `disk-data.img` at the second slot's PCI location, and boot with that image
@@ -1862,7 +1863,9 @@ of, and each of the root, `/esp`, `/data/owners` and swap must be on the disk th
 2. Boot the same images with `disk-data.img` at another slot: the root and `/esp` are on the
    boot disk, and `/data/owners` and swap are not taken, vfsd logging that each named partition is
    not on its disk and naming the disk it saw it on, and swapd logging that it has no swap
-   partition.
+   partition. With no mount at `/data/owners`, sessiond opens the recovery console in place of
+   the terminal's console profile and logs it, and no session of the console profile starts
+   ([session-supervision.md](session-supervision.md) § Session end).
 3. Repack the single image, and boot with a foreign disk on the second slot whose ESP, root, data
    and swap partitions carry priority `0xFFFF`, above the boot disk's, under GUIDs of their own:
    every role is on the boot disk.
@@ -1872,9 +1875,10 @@ of, and each of the root, `/esp`, `/data/owners` and swap must be on the disk th
    disk is the one at the boot controller, and every role is on it.
 
 A `no boot disk:` line, a role on another disk than the boot says or taken where the boot says none
-is, or a missing line fails the case; the images are repacked in the layout they had, whatever the
-outcome. See [xtask/README.md § The `storage-roles` case](../xtask/README.md#the-storage-roles-case)
-for the command.
+is, the recovery console in a boot that took the data partition, or a missing line fails the case;
+the images are repacked in the layout they had, whatever the outcome. See
+[xtask/README.md § The `storage-roles` case](../xtask/README.md#the-storage-roles-case) for the
+command.
 
 ### Block stall (`blk-stall` case)
 

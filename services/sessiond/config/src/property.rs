@@ -1368,8 +1368,8 @@ pub(crate) fn profile_holds<'a>(name: &'a [u8], bytes: &'a [u8]) -> Option<Profi
 /// The line `key = value` of image policy by the formats document's § Image policy:
 /// `interface.<id>` with a list of names, `rank.<profile>` with a decimal
 /// below 2^32, `clients.<profile>` with a list of names that does not name
-/// `<profile>`, `shutdown_grace_max` with a time; the name after a prefix of
-/// the name form.
+/// `<profile>`, `recovery.<id>` with one name, `shutdown_grace_max` with a
+/// time; the name after a prefix of the name form.
 pub(crate) fn policy_line_reading<'a>(key: &'a str, value: &'a str) -> Result<Line<'a>, ErrorKind>
 {
     let named = |name: &str| {
@@ -1420,6 +1420,18 @@ pub(crate) fn policy_line_reading<'a>(key: &'a str, value: &'a str) -> Result<Li
             Err(ListFault::Order) => Err(ErrorKind::Order),
         };
     }
+    if let Some(id) = key.strip_prefix("recovery.")
+    {
+        named(id)?;
+        return match names_reading(value)
+        {
+            Ok(()) if words(value).eq(core::iter::once(value.as_bytes())) =>
+            {
+                Ok(Line::Recovery { id, profile: value })
+            }
+            Ok(()) | Err(ListFault::Form | ListFault::Order) => Err(ErrorKind::Value("recovery")),
+        };
+    }
     match key
     {
         "shutdown_grace_max" => time_reading(value.as_bytes())
@@ -1440,8 +1452,9 @@ pub(crate) fn policy_line_holds(key: &str, value: &str)
 }
 
 /// What the policy line `entry` does to `seen`: [`policy_line_reading`]'s
-/// refusal; for an interface, a rank or a clients line, the refusal of a name not above the
-/// last of its prefix, else that name made the last; for the clamp, the
+/// refusal; for an interface, a rank, a clients or a recovery line, the
+/// refusal of a name not above the last of its prefix, else that name made
+/// the last; for the clamp, the
 /// refusal of a second, else the clamp kept.
 pub(crate) fn policy_step_reading<'a>(seen: &mut Seen<'a>, entry: Entry<'a>) -> Result<(), Error>
 {
@@ -1458,7 +1471,11 @@ pub(crate) fn policy_step_reading<'a>(seen: &mut Seen<'a>, entry: Entry<'a>) -> 
         {
             seen.clients = Some(profile);
         }
-        Line::Interface { .. } | Line::Rank { .. } | Line::Clients { .. } =>
+        Line::Recovery { id, .. } if above(seen.recovery, id) => seen.recovery = Some(id),
+        Line::Interface { .. }
+        | Line::Rank { .. }
+        | Line::Clients { .. }
+        | Line::Recovery { .. } =>
         {
             return Err(fail(ErrorKind::Order));
         }
@@ -1557,7 +1574,10 @@ pub(crate) fn policy_holds(bytes: &[u8]) -> Option<Policy<'_>>
         policy_lines(text).filter_map(|line| match line
         {
             Line::Interface { id, profiles } => Some((id, profiles)),
-            Line::Rank { .. } | Line::ShutdownGraceMax(_) | Line::Clients { .. } => None,
+            Line::Rank { .. }
+            | Line::ShutdownGraceMax(_)
+            | Line::Clients { .. }
+            | Line::Recovery { .. } => None,
         })
     };
     let mut answered = policy.interfaces();
@@ -1601,21 +1621,71 @@ pub(crate) fn policy_holds(bytes: &[u8]) -> Option<Policy<'_>>
                 Line::Interface { .. }
                 | Line::Rank { .. }
                 | Line::ShutdownGraceMax(_)
-                | Line::Clients { .. } => None,
+                | Line::Clients { .. }
+                | Line::Recovery { .. } => None,
             })
             .unwrap_or(0)
     };
     let rank_lines = policy_lines(text).filter_map(|line| match line
     {
         Line::Rank { profile, .. } => Some(profile),
-        Line::Interface { .. } | Line::ShutdownGraceMax(_) | Line::Clients { .. } => None,
+        Line::Interface { .. }
+        | Line::ShutdownGraceMax(_)
+        | Line::Clients { .. }
+        | Line::Recovery { .. } => None,
     });
     for profile in listed().chain(rank_lines).take(ANSWERS_CHECKED)
     {
         assert_eq!(policy.rank(profile), ranked(profile), "a rank misread");
     }
     admits_holds(&policy, text);
+    recovery_holds(&policy, text);
     Some(policy)
+}
+
+/// A taken policy, of the text `text`, gives an interface the recovery
+/// console its `recovery.<id>` line names and none without one, and names a
+/// profile a recovery console exactly when such a line names it; checked over
+/// the first ids and names the interface and recovery lines hold.
+fn recovery_holds(policy: &Policy<'_>, text: &str)
+{
+    let recovery_lines = || {
+        policy_lines(text).filter_map(|line| match line
+        {
+            Line::Recovery { id, profile } => Some((id, profile)),
+            Line::Interface { .. }
+            | Line::Rank { .. }
+            | Line::ShutdownGraceMax(_)
+            | Line::Clients { .. } => None,
+        })
+    };
+    let names = || {
+        policy_lines(text)
+            .flat_map(|line| match line
+            {
+                Line::Recovery { id, profile } => [Some(id), Some(profile)],
+                Line::Interface { id, .. } => [Some(id), None],
+                Line::Rank { .. } | Line::ShutdownGraceMax(_) | Line::Clients { .. } =>
+                {
+                    [None, None]
+                }
+            })
+            .flatten()
+            .take(ANSWERS_CHECKED)
+    };
+    for name in names()
+    {
+        assert_eq!(
+            policy.recovery(name),
+            recovery_lines().find_map(|(id, profile)| (id == name).then_some(profile)),
+            "an interface given another recovery console"
+        );
+        assert_eq!(
+            policy.recovers_any(name),
+            recovery_lines().any(|(_, profile)| profile == name),
+            "a recovery console misread"
+        );
+    }
 }
 
 /// A taken policy, of the text `text`, admits a client to a server exactly
@@ -1627,7 +1697,10 @@ fn admits_holds(policy: &Policy<'_>, text: &str)
         policy_lines(text).filter_map(|line| match line
         {
             Line::Clients { profile, clients } => Some((profile, clients)),
-            Line::Interface { .. } | Line::Rank { .. } | Line::ShutdownGraceMax(_) => None,
+            Line::Interface { .. }
+            | Line::Rank { .. }
+            | Line::ShutdownGraceMax(_)
+            | Line::Recovery { .. } => None,
         })
     };
     let candidates = || {
@@ -1888,9 +1961,11 @@ pub(crate) fn grants_holds<'a>(name: &'a [u8], bytes: &'a [u8]) -> Option<Grants
     Some(taken)
 }
 
-/// [`policy::check_profile`] refuses `profile` exactly when it starts at
-/// boot and a line of image policy `policy_bytes` (decoded as `policy`)
-/// lets an interface open it.
+/// [`policy::check_profile`] refuses `profile` as bound at boot exactly
+/// when it starts at boot and a line of image policy `policy_bytes`
+/// (decoded as `policy`) lets an interface open it or names it a recovery
+/// console, and else as a recovery console with owner storage exactly when
+/// such a line names it and it uses owner storage.
 fn check_profile_holds(profile: &Profile<'_>, policy: &Policy<'_>, policy_bytes: &[u8])
 {
     let Ok(text) = core::str::from_utf8(policy_bytes)
@@ -1904,14 +1979,30 @@ fn check_profile_holds(profile: &Profile<'_>, policy: &Policy<'_>, policy_bytes:
         {
             words(profiles).any(|listed| listed == profile.name.as_bytes())
         }
-        Line::Rank { .. } | Line::ShutdownGraceMax(_) | Line::Clients { .. } => false,
+        Line::Rank { .. }
+        | Line::ShutdownGraceMax(_)
+        | Line::Clients { .. }
+        | Line::Recovery { .. } => false,
     });
-    let refused = profile.start == Start::Boot && bound;
+    let recovery = policy_lines(text).any(|line| match line
+    {
+        Line::Recovery {
+            profile: recovery, ..
+        } => recovery == profile.name,
+        Line::Interface { .. }
+        | Line::Rank { .. }
+        | Line::ShutdownGraceMax(_)
+        | Line::Clients { .. } => false,
+    });
     assert_eq!(
         policy::check_profile(profile, policy),
-        if refused
+        if profile.start == Start::Boot && (bound || recovery)
         {
             Err(Conflict::BootProfileBound)
+        }
+        else if recovery && profile.persist == Persist::Owner
+        {
+            Err(Conflict::RecoveryUsesOwnerStorage)
         }
         else
         {
@@ -1996,8 +2087,9 @@ mod tests
     // Defect caught: seeds that no longer reach a taken profile of each
     // preset, a restarting server, a policy that binds and ranks, a boot
     // profile judged against a policy, grants of several lines and asks, a
-    // server's endpoints, a client's uses, or a policy that admits clients,
-    // so the fuzz target starts from refusals alone.
+    // server's endpoints, a client's uses, a policy that admits clients, or a
+    // recovery console judged with and without owner storage, so the fuzz
+    // target starts from refusals alone.
     #[test]
     fn the_seeds_reach_each_preset_a_restart_a_binding_policy_and_grants()
     {
@@ -2033,5 +2125,17 @@ mod tests
             profile.is_some_and(|p| p.start == Start::Boot)
                 && policy.is_some_and(|policy| policy.interfaces().count() > 0)
         }));
+        let recovery = |persist| {
+            pairs.iter().any(|(profile, policy)| {
+                profile.is_some_and(|p| {
+                    p.persist == persist
+                        && policy.is_some_and(|policy| {
+                            policy.recovers_any(p.name) && policy.recovery("console").is_some()
+                        })
+                })
+            })
+        };
+        assert!(recovery(Persist::None));
+        assert!(recovery(Persist::Owner));
     }
 }

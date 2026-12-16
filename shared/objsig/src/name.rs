@@ -92,22 +92,23 @@ mod proofs
 {
     use super::{name_is_component, name_is_relative_path};
 
-    /// Every name of up to 4 bytes is a relative path exactly when it is one
-    /// or more components, each a component ([`name_is_component`]), cut at
-    /// the `/` between them: so no component is empty, and no `/` leads or
-    /// trails. 4 bytes hold a separator among two components of 1 byte, a
-    /// `.` and a `..`, and a UTF-8 sequence of up to 4 bytes whole or cut. The
-    /// validation of UTF-8 over 6 symbolic bytes is past the memory limit
-    /// `cargo xtask kani` sets (`store.rs` § proofs). The loops are the
-    /// walk's and UTF-8 validation's, each at most 5 steps.
-    #[kani::proof]
-    #[kani::unwind(7)]
-    fn a_relative_path_is_slash_separated_components()
+    /// Every name of `N` bytes is a relative path exactly when it is one or
+    /// more components, each a component ([`name_is_component`]), cut at the
+    /// `/` between them: so no component is empty, and no `/` leads or
+    /// trails. The harnesses below prove it for every length up to 4 bytes,
+    /// one length each, so that no harness carries the time of the whole
+    /// bound: a slice of symbolic length costs about as much as all five
+    /// lengths apart, and one harness over several lengths more than its
+    /// lengths apart. 4 bytes hold a separator among two components of 1
+    /// byte, a `.` and a `..`, and a UTF-8 sequence of up to 4 bytes whole
+    /// or cut. The validation of UTF-8 over 6 symbolic bytes is past the
+    /// memory limit `cargo xtask kani` sets (`store.rs` § proofs). The loops
+    /// are the walk's and UTF-8 validation's, each at most 5 steps.
+    fn relative_path_is_slash_separated_components<const N: usize>()
     {
-        let bytes: [u8; 4] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= bytes.len());
-        let name = &bytes[..len];
+        let bytes: [u8; N] = kani::any();
+        let name = &bytes[..];
+        let len = name.len();
         let mut expected = len > 0 && name[0] != b'/' && name[len - 1] != b'/';
         let mut start = 0;
         let mut at = 0;
@@ -121,6 +122,51 @@ mod proofs
             at += 1;
         }
         assert_eq!(name_is_relative_path(name), expected);
+    }
+
+    /// The rule for every name of 4 bytes; the bounds and the loops are
+    /// those [`relative_path_is_slash_separated_components`] states.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn a_relative_path_of_4_bytes_is_slash_separated_components()
+    {
+        relative_path_is_slash_separated_components::<4>();
+    }
+
+    /// The rule for every name of 3 bytes; the bounds and the loops are
+    /// those [`relative_path_is_slash_separated_components`] states.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn a_relative_path_of_3_bytes_is_slash_separated_components()
+    {
+        relative_path_is_slash_separated_components::<3>();
+    }
+
+    /// The rule for every name of 2 bytes; the bounds and the loops are
+    /// those [`relative_path_is_slash_separated_components`] states.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn a_relative_path_of_2_bytes_is_slash_separated_components()
+    {
+        relative_path_is_slash_separated_components::<2>();
+    }
+
+    /// The rule for every name of 1 byte; the bounds and the loops are
+    /// those [`relative_path_is_slash_separated_components`] states.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn a_relative_path_of_1_byte_is_slash_separated_components()
+    {
+        relative_path_is_slash_separated_components::<1>();
+    }
+
+    /// The rule for the empty name, which is no relative path; the loops
+    /// are those [`relative_path_is_slash_separated_components`] states.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn the_empty_name_is_no_relative_path()
+    {
+        relative_path_is_slash_separated_components::<0>();
     }
 }
 

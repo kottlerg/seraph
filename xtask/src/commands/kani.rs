@@ -260,11 +260,13 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         "root_routes::proofs::every_prt_entry_reads_as_its_fields",
         231,
     ),
+    ("elf", "proofs::every_load_segment_fits_or_is_refused", 91),
     (
         "elf",
         "proofs::every_load_segment_has_its_headers_fields",
         85,
     ),
+    ("elf", "proofs::every_load_segment_is_its_header", 100),
     (
         "elf",
         "proofs::the_note_is_located_as_the_walk_finds_it",
@@ -320,6 +322,7 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         "proofs::every_short_long_name_is_matched",
         84,
     ),
+    ("fatfs-parse", "proofs::every_short_name_is_encoded", 77),
     ("ipc", "bootstrap::proofs::every_round_is_read_exactly", 61),
     (
         "ipc",
@@ -486,11 +489,6 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         "objsig",
         "enrol::proofs::every_store_of_version_2_lays_out_as_its_header_says",
         92,
-    ),
-    (
-        "objsig",
-        "name::proofs::a_relative_path_is_slash_separated_components",
-        436,
     ),
     (
         "objsig",

@@ -3508,7 +3508,7 @@ elf's 801 s in two of 368 and 433 s, fatfs-parse's 1276 s in three of 403 to 441
 sixteen of 287 to 449 s, objsig's 2245 s in six of 334 to 436 s, and sessiond-config's 1291 s in
 four of 256 to 410 s. Dealt by position at the counts they had before, app-manifest's and
 devmgr-firmware's largest shards took 636 and 721 s by the same times. Each job adds about 1.5
-minutes of setup and build. The whole set runs as 58 jobs side by side. In the matrix's measured run
+minutes of setup and build. The whole set runs as 59 jobs side by side. In the matrix's measured run
 `build-test` 45811677579, its 19 jobs then took 22.5 minutes from the first start to the last end,
 as runners came free beside the rest of the run, which ended a minute later.
 

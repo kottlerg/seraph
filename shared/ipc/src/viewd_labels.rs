@@ -531,8 +531,9 @@ impl<'a> ResolveAnswer<'a>
     }
 
     /// The answer of a reply to [`RESOLVE_COMMAND`]: `SUCCESS` with known
-    /// flags, an app block that decodes and nothing after it, and one cap, or
-    /// two for an interpreted entry; `None` for any other reply.
+    /// flags, an app block that decodes with its names zero-padded, as
+    /// [`Self::reply`] builds it, and nothing after it, and one cap, or two for
+    /// an interpreted entry; `None` for any other reply.
     #[must_use]
     pub fn from_reply(reply: &'a IpcMessage) -> Option<Self>
     {
@@ -545,11 +546,16 @@ impl<'a> ResolveAnswer<'a>
         let caps = if interpreted { 2 } else { 1 };
         let names = 1 + 2 * APP_DIGEST_WORDS;
         let (identifier, entry) = crate::procmgr_labels::entry_names(reply, names)?;
-        let end = names
-            .saturating_add(2)
-            .saturating_add(identifier.len().div_ceil(8))
+        let entry_at = names
+            .saturating_add(1)
+            .saturating_add(identifier.len().div_ceil(8));
+        let end = entry_at
+            .saturating_add(1)
             .saturating_add(entry.len().div_ceil(8));
-        if reply.caps().len() != caps || reply.word_count() != end
+        if reply.caps().len() != caps
+            || reply.word_count() != end
+            || !padding_is_zero(reply, names, identifier.len())
+            || !padding_is_zero(reply, entry_at, entry.len())
         {
             return None;
         }
@@ -561,6 +567,18 @@ impl<'a> ResolveAnswer<'a>
             entry,
         })
     }
+}
+
+/// Whether the name block of `len` bytes at word `at` of `msg` is zero
+/// from the end of the name to the end of its last word.
+fn padding_is_zero(msg: &IpcMessage, at: usize, len: usize) -> bool
+{
+    let first = at.saturating_add(1);
+    let start = first.saturating_mul(8).saturating_add(len);
+    let end = first.saturating_add(len.div_ceil(8)).saturating_mul(8);
+    msg.data_bytes()
+        .get(start..end)
+        .is_some_and(|padding| padding.iter().all(|&b| b == 0))
 }
 
 #[cfg(kani)]
@@ -607,9 +625,26 @@ mod proofs
         property::viewd_resolve_round_trip_holds(&name[..len]);
     }
 
+    /// Every reply of up to 21 words labelled `SUCCESS` that a
+    /// `ResolveAnswer` reads is read in place: 21 words reach the flags, the
+    /// pin, the hash and one-word names, and every refusal of either name
+    /// block or its padding. That the reply read is the one built is checked
+    /// by the property's fuzz target and the host tests, past the memory
+    /// limit here. The longest loop is the harness's fill of the 21 words, so
+    /// an unwind bound of 22 covers it.
+    #[kani::proof]
+    #[kani::unwind(22)]
+    fn every_resolve_answer_is_read_in_place()
+    {
+        let mut reply = property::any_message::<21>();
+        reply.label = crate::viewd_errors::SUCCESS;
+        property::viewd_resolve_answer_in_place_holds(&reply);
+    }
+
     /// Any reply of up to eight words that an answer reads is the reply of
-    /// the answer it reads. The longest loop is the harness's fill of the 8
-    /// words, so an unwind bound of 9 covers it.
+    /// the answer it reads: eight words reach an `INIT` answer and the
+    /// refusal of every shorter `RESOLVE_COMMAND` answer. The longest loop is
+    /// the harness's fill of the 8 words, so an unwind bound of 9 covers it.
     #[kani::proof]
     #[kani::unwind(9)]
     fn every_reply_is_read_exactly()
@@ -777,8 +812,9 @@ mod tests
     }
 
     // Defect caught: a resolve answer whose app block a launcher cannot pass
-    // to CREATE_FROM_APP as read, or whose interpreter's directory is taken
-    // for an entry that is not interpreted.
+    // to CREATE_FROM_APP as read, whose interpreter's directory is taken for
+    // an entry that is not interpreted, or whose name carries bytes in its
+    // padding, which the reply read back would not.
     #[test]
     fn a_resolve_answer_reads_back_with_its_caps()
     {
@@ -799,6 +835,13 @@ mod tests
             let mut block = [0u64; APP_TARGET_MAX_WORDS];
             let count = answer.target().encode(&mut block).unwrap();
             assert_eq!(reply.words().get(1..), block.get(..count));
+            // The identifier's 18 bytes end in word 20, at its third byte.
+            let mut padded = IpcMessage::builder(viewd_errors::SUCCESS)
+                .words(0, reply.words())
+                .word(20, reply.word(20) | (0xFF << 40))
+                .build();
+            padded.replace_caps(reply.caps());
+            assert_eq!(ResolveAnswer::from_reply(&padded), None);
         }
         let unknown = IpcMessage::builder(viewd_errors::SUCCESS)
             .word(0, 2)

@@ -2781,6 +2781,7 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
         viewd_requests_hold(msg, holder);
     }
     viewd_replies_hold(msg);
+    viewd_resolve_answer_in_place_holds(msg);
     // The view service's requests built of the message's bytes: a name, and
     // up to two set paths split where the shape says.
     let bytes = msg.data_bytes();
@@ -2931,6 +2932,48 @@ pub(crate) fn viewd_resolve_round_trip_holds(name: &[u8])
             decode_resolve(&admitted).is_ok_and(|read| same_bytes(read, name))
         }),
         "a RESOLVE_COMMAND was not read back as it was built"
+    );
+}
+
+/// A reply `viewd_labels::ResolveAnswer::from_reply` reads is read in place:
+/// `SUCCESS`, the flags word of known flags, the pin and the seal hash from
+/// their words, the identifier's and the entry's name blocks at their places,
+/// each zero-padded ([`view_block_at`]), no word after them, and the caps the
+/// flags call for. That the reply read is the one built is
+/// [`viewd_replies_hold`]'s.
+pub(crate) fn viewd_resolve_answer_in_place_holds(reply: &IpcMessage)
+{
+    use crate::procmgr_labels::{
+        APP_DIGEST_WORDS, CREATE_APP_ENTRY_MAX, CREATE_APP_IDENTIFIER_MAX,
+    };
+    use crate::viewd_labels::{RESOLVED_INTERPRETED, ResolveAnswer};
+    let Some(answer) = ResolveAnswer::from_reply(reply)
+    else
+    {
+        return;
+    };
+    let digest_at = |digest: &[u8; 64], first: usize| {
+        digest.chunks(WORD).enumerate().all(|(i, chunk)| {
+            u64::from_le_bytes(padded(chunk)) == reply.word(first.saturating_add(i))
+        })
+    };
+    let names = 1 + 2 * APP_DIGEST_WORDS;
+    let identifier = view_block_at(reply, names, CREATE_APP_IDENTIFIER_MAX);
+    let entry = identifier.and_then(|(_, next)| view_block_at(reply, next, CREATE_APP_ENTRY_MAX));
+    let flags = reply.word(0);
+    let caps = if answer.interpreted { 2 } else { 1 };
+    assert!(
+        reply.label == crate::viewd_errors::SUCCESS
+            && flags & !RESOLVED_INTERPRETED == 0
+            && answer.interpreted == (flags != 0)
+            && digest_at(&answer.pin, 1)
+            && digest_at(&answer.seal_hash, 1 + APP_DIGEST_WORDS)
+            && identifier.is_some_and(|(name, _)| same(name, answer.identifier))
+            && entry.is_some_and(|(name, next)| {
+                same(name, answer.entry) && next == reply.word_count()
+            })
+            && reply.caps().len() == caps,
+        "a resolve answer was not read in place"
     );
 }
 

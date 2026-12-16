@@ -93,8 +93,9 @@ Each session has a vfsd endpoint of its own, which sessiond opens on vfsd's sess
 creates the endpoint and keeps its original, derives from it a `SEND|GRANT` parent it keeps, and
 hands vfsd the receive side, a `SEND|GRANT` derived from the parent, and a charge-only handle to the
 session's services node, to which vfsd charges the session's record (`OPEN_SESSION`). It then has
-vfsd mint the session's root of its tree at `/` on the endpoint (`PATH_ROOT`), which the leader
-receives by name in its rounds, as `sessiond_labels::VFSD_ROOT_NAME`, after sessiond's own entries.
+vfsd mint the session's root of its tree at `/` on the endpoint (`PATH_ROOT`), which a program
+leader receives by name in its rounds, as `sessiond_labels::VFSD_ROOT_NAME`, after sessiond's own
+entries; an app leader, which takes no named rounds, receives none.
 For a profile that uses owner storage it also has vfsd mint the root of the profile's owner's
 directory under `/data/owners` on the endpoint (`OWNER_ROOT`), which vfsd makes on the owner's first
 session; sessiond holds that root, which marks the session as one that holds owner storage, and

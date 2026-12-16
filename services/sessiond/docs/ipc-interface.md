@@ -115,17 +115,21 @@ its operator SEND (`sessiond.operator`, or `sessiond.console` for the local cons
 
 1. `OPEN_SESSION` with its nonce, the name of the image profile it opens, and a POST cap on an
    event queue of its own, the leader's death relay. sessiond makes the session's budget nodes,
-   creates the leader the profile names, suspended, opens the session's vfsd endpoint and mints
-   its root of vfsd's tree at `/` on it ([vfsd IPC Interface](../../vfsd/docs/vfs-ipc-interface.md)
-   § Session minter), which the leader receives by name in its rounds, starts the session's view
-   service and composes its view (`INIT`, [viewd IPC Interface](../../viewd/docs/ipc-interface.md)),
-   marks the leader a job root with procmgr's `CONFIGURE_TREE`, keeping the job root, and replies
-   the key.
+   opens the session's vfsd endpoint and mints its root of vfsd's tree at `/` on it
+   ([vfsd IPC Interface](../../vfsd/docs/vfs-ipc-interface.md) § Session minter), starts the
+   session's view service and composes its view (`INIT`,
+   [viewd IPC Interface](../../viewd/docs/ipc-interface.md)), then creates the leader the profile
+   names, suspended: a program by path, which receives the vfsd root by name in its rounds; or an
+   app's entry, which sessiond resolves on the view service (`RESOLVE_APP`), creates through
+   procmgr's `CREATE_FROM_APP` and installs the view of (`INSTALL_VIEW`), its root being its view
+   and no vfsd root given. sessiond then marks the leader a job root with procmgr's
+   `CONFIGURE_TREE`, keeping the job root, and replies the key.
 2. `SESSION_STDIO` once per stream (stdin, stdout, stderr), with the key, the direction, the ring
    capacity and the ring's three caps, which sessiond installs on the leader with procmgr's
    `CONFIGURE_PIPE` ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md)).
-3. `START_SESSION` with the key: sessiond hands the leader the root of the session's view and
-   starts it.
+3. `START_SESSION` with the key: sessiond hands a program leader the root of the session's view
+   (`CONFIGURE_NAMESPACE`) and starts it, and starts an app leader, whose view it installed at its
+   create.
 
 The relay reports the leader's end: procmgr posts it once, after it has torn the leader down, with
 the leader's exit reason, its fault, or `EXIT_KILLED` for a destroy. sessiond ends the session

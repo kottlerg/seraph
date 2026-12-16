@@ -77,8 +77,9 @@ only interface through which a person starts a program:
   supervises it (`restart = on_failure`), and when the leader ends it opens a new session
   ([services/terminal/README.md](../services/terminal/README.md)).
 - Each session has a vfsd endpoint of its own, which sessiond opens on vfsd's session minter, and
-  its leader receives by name (`vfsd.root`) the session's root of vfsd's tree, minted on that
-  endpoint; sessiond holds the root of the profile's owner's directory under `/data/owners`, which
+  a program leader receives by name (`vfsd.root`) the session's root of vfsd's tree, minted on
+  that endpoint, while an app leader receives none, its root being its view, installed at its
+  create; sessiond holds the root of the profile's owner's directory under `/data/owners`, which
   vfsd makes on the owner's first session; the session's end revokes every capability vfsd minted
   for it (§ Per-session endpoints). A profile with `persist = none` keeps its owner's storage in
   its view service's memory, and sessiond asks vfsd for no owner root for it; every other profile

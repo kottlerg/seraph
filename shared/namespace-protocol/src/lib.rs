@@ -38,6 +38,7 @@ use core::prelude::rust_2024::*;
 
 pub mod badge;
 pub mod client;
+pub mod driver;
 pub mod forward;
 pub mod gate;
 pub mod name;

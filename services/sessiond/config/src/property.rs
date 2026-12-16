@@ -27,7 +27,9 @@ use svc_grammar::{Entry, MissingEquals};
 use crate::endpoints::{self, ENDPOINT_NAME_MAX, ENDPOINTS_MAX, EntryFault, USES_MAX};
 use crate::grants::{self, Grants};
 use crate::policy::{self, Conflict, Line, Policy, Seen};
-use crate::profile::{self, Fields, Leader, Preset, Profile, RESTART_LIMIT_MAX, Restart, Start};
+use crate::profile::{
+    self, Fields, Leader, Persist, Preset, Profile, RESTART_LIMIT_MAX, Restart, Start,
+};
 use crate::value::{self, ListFault, TIME_MAX_MS};
 use crate::{Error, ErrorKind, FILE_MAX};
 
@@ -817,6 +819,7 @@ fn profile_key(key: &str) -> Option<usize>
         "view_system" => 12,
         "endpoints" => ENDPOINTS_KEY,
         "uses" => 14,
+        "persist" => 15,
         _ => return None,
     })
 }
@@ -958,6 +961,9 @@ fn profile_value_reading<'a>(
             None => return Err(ErrorKind::Value("view_system")),
         },
         "endpoints" | "uses" => profile_endpoints_value_reading(fields, name, key, value)?,
+        "persist" if value == "owner" => fields.persist = Persist::Owner,
+        "persist" if value == "none" => fields.persist = Persist::None,
+        "persist" => return Err(ErrorKind::Value("persist")),
         _ => match yes_no(value)
         {
             Some(opt_out) => fields.debug_opt_out = Some(opt_out),
@@ -1034,6 +1040,7 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         view_system,
         endpoints,
         uses,
+        persist,
     } = *a;
     lines.iter().eq(b.lines.iter())
         && leader == b.leader
@@ -1051,6 +1058,7 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         && view_system == b.view_system
         && endpoints == b.endpoints
         && uses == b.uses
+        && persist == b.persist
 }
 
 /// The profile `fields` state by the formats document's rules that span keys, in its
@@ -1126,6 +1134,7 @@ pub(crate) fn profile_finish_reading<'a>(
         view_system: fields.view_system,
         endpoints: fields.endpoints,
         uses: fields.uses,
+        persist: fields.persist,
     })
 }
 

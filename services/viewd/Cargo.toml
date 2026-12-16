@@ -15,16 +15,23 @@ test = false
 [dependencies]
 # The SHA-512 a seal's body is checked against its row's seal hash with.
 crypto = { path = "../../shared/crypto" }
+# The sessions, opens and held pages of the tmpfs backend, kept as every
+# filesystem driver keeps them, and the charged pages its trees lie in.
+fs-session = { path = "../fs/session" }
 ipc = { path = "../../shared/ipc" }
 namespace-protocol = { path = "../../shared/namespace-protocol" }
 # The set, its sub-listings and the seal (`objsig::app`), and the signed
 # object's split (`objsig::trailer`).
 objsig = { path = "../../shared/objsig" }
 recv-pool = { path = "../../shared/recv-pool" }
+# The one read of a client's page an FS_WRITE_MEMORY copies from.
+shmem = { path = "../../shared/shmem" }
 syscall = { path = "../../shared/syscall" }
 syscall-abi = { path = "../../abi/syscall" }
 # The composition of the session's sets, host-tested.
 viewd-compose = { path = "compose" }
+# The tmpfs backend's trees, host-tested.
+viewd-tmpfs = { path = "tmpfs" }
 
 [lints]
 workspace = true

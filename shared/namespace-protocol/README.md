@@ -389,6 +389,31 @@ badge and returns the open it names (`OpenRef`) and its rights, with
 `GateError::WrongKind` for a node or session badge, or one with both kind flags. Unbadged
 service-level labels (`FS_MOUNT`, `FS_UNMOUNT`) are dispatched outside both.
 
+### Driver request table
+
+`driver::TABLE` is the fs-driver protocol's request gate (`ipc::gate`,
+[docs/ipc-design.md](../../docs/ipc-design.md)): one table for every request a filesystem driver
+answers on its namespace endpoint, the `NS_*` labels and the `FS_*` labels of
+[fs-driver-protocol.md](../../services/fs/docs/fs-driver-protocol.md). `driver::DriverLayout`
+reads a badge into the gate's kinds: `NODE` (no kind flag), `OPEN` (`OPEN_INSTANCE`),
+`SESSION_CAP` (`SESSION`, on which no row admits a request), `SERVICE` (badge 0, the un-badged
+SEND only vfsd holds, carrying `FS_MOUNT` and `FS_UNMOUNT`) and `NAMELESS` (both flags, admitted
+nowhere). A row names the label, the kind it is sent on, the rights the badge must hold (the
+requirement of § Rights, as `gate` asks it), and the data words and caps the request carries; a
+label sent on two kinds (`FS_READ`, `FS_WRITE`, `FS_WRITE_MEMORY`, `FS_TRUNCATE` on a node cap
+and on an open cap) has a row for each. The typed decoders (`decode_read`, `decode_read_memory`,
+`decode_write`, `decode_write_memory`, `decode_named`, `decode_rename`) read the fields inside
+the words, and `driver::holder` the node or open the badge names.
+
+The table holds every label a driver must answer, so a driver that does not serve one of them
+refuses it in its own handler. A driver on this table answers a request the gate refuses with the
+gate's refusal (`ipc::gate`, `REQUEST_REFUSED`) and deletes the caps it carried, in place of the
+`UNKNOWN_OPCODE`, `INVALID_BADGE` and `PERMISSION_DENIED` answers of a driver on `gate`. The
+per-session endpoint labels, un-badged on the service endpoint, have their own table
+(`ipc::fs_labels::ENDPOINT_TABLE`). The rows ask each label the rights `gate` asks of it, which
+the test `the_driver_table_asks_the_rights_this_gate_asks` compares in both directions, so a
+driver on either gate gives a label the same rights.
+
 ---
 
 ## Errors
@@ -536,6 +561,8 @@ namespace-protocol/
     │                  #   the proofs of the path decode
     ├── badge.rs       # NodeId and badge packing (pack)
     ├── client.rs      # PathWalk: the client's NS_LOOKUP requests and continuation
+    ├── driver.rs      # The fs-driver request gate: TABLE, DriverLayout, DriverOp, holder, and
+    │                  #   the decoders of its variable-length requests; their proofs
     ├── forward.rs     # ForwardedWalk, the NS_FORWARD rights word (forward_rights_word,
     │                  #   relay_rights_word); the proofs of the word's decode and the reply
     ├── gate.rs        # gate, GateError, the per-label table

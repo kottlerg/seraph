@@ -26,7 +26,7 @@ use std::os::seraph::{VerifiedData, VerifiedRole, namespace_lookup_file, read_ve
 
 use objsig::{INDEX_NAME, Index};
 use sessiond_config::launch::{self, Budget};
-use sessiond_config::profile::{self, Leader, Profile, Restart, Start};
+use sessiond_config::profile::{self, Leader, Persist, Profile, Restart, Start};
 use sessiond_config::{grants, policy, set};
 
 use ipc::badge::Rights;
@@ -59,8 +59,8 @@ pub struct Record
     /// before it is ended: its `hangup_grace`, in milliseconds.
     pub hangup_ms: u64,
     /// Whether its sessions use owner storage, so none starts while no mount
-    /// is at `/data/owners`. Every profile's do: no profile keeps its
-    /// owner's storage anywhere else.
+    /// is at `/data/owners`: those of a profile of `persist = none` keep
+    /// their owner's storage in the view service's memory instead.
     pub owner_storage: OwnerStorage,
     /// Its sessions run from private images of their programs.
     pub private_image: bool,
@@ -426,7 +426,11 @@ fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>) ->
         restart: profile.restart,
         grace_ms: policy::shutdown_grace_ms(profile, policy),
         hangup_ms: profile.hangup_grace_ms,
-        owner_storage: OwnerStorage::Used,
+        owner_storage: match profile.persist
+        {
+            Persist::Owner => OwnerStorage::Used,
+            Persist::None => OwnerStorage::Unused,
+        },
         private_image: profile.private_image,
         debug_opt_out: profile.debug_opt_out,
         rank: policy.rank(profile.name),

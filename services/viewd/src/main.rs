@@ -8,15 +8,19 @@
 //!
 //! sessiond creates one per session, in the session's services node, before
 //! the session's leader, with the session's vfsd root as its namespace root,
-//! and hands it its two endpoints in named bootstrap rounds:
+//! and hands it its three endpoints in named bootstrap rounds:
 //! [`REQUEST_NAME`], the RECV of the request endpoint, on which sessiond's
-//! `INIT` and the launchers' `RESOLVE_COMMAND` arrive, and
+//! `INIT` and the launchers' `RESOLVE_COMMAND` arrive,
 //! [`NAMESPACE_NAME`], the namespace endpoint, whose node caps viewd mints
-//! and serves. `INIT` names the session's sets, its view flags and its
-//! owner root; viewd reads the sets through procmgr's verified read,
+//! and serves, and [`TMPFS_NAME`], the tmpfs endpoint, on which the
+//! session's in-memory trees are served (`tmpfs`). `INIT` names the
+//! session's sets, its view flags, the charge-only handles of the
+//! session-scratch node and the jobs node, and its owner root; viewd makes
+//! the in-memory trees, reads the sets through procmgr's verified read,
 //! composes them (`viewd_compose`), logs every row and name the
 //! composition refuses, and answers with the leader's root, a node cap on the
-//! root of the view (`tree`).
+//! root of the view (`tree`). A view whose flags keep the owner storage in
+//! memory (`VIEW_OWNER_IN_MEMORY`) has its owner root on the owner tree.
 //!
 //! Every request passes the request gate on `viewd_labels::TABLE` before a
 //! handler sees it; one admitted on the endpoint its operation is not served
@@ -26,19 +30,21 @@
 //!
 //! The main thread is the request endpoint's one receiver. Once `INIT` has
 //! composed the view, [`NAMESPACE_THREADS`] threads receive on the
-//! namespace endpoint. The view is read-only after `INIT`; the one lock is
+//! namespace endpoint, and one on the tmpfs endpoint, whose locks are its
+//! own (`tmpfs`). The view is read-only after `INIT`; the one lock is
 //! the forwarded entries' table (`tree::Forwards`), held for a lookup or an
 //! insert in it and never across a call. Each thread calls on its own IPC
 //! buffer.
 
 mod resolve;
 mod sets;
+mod tmpfs;
 mod tree;
 mod walk;
 
 use ipc::gate::{Admitted, REQUEST_REFUSED, Refusal, gate};
 use ipc::serve::{Reply, next_request};
-use ipc::viewd_labels::{self as vl, Endpoint, NAMESPACE_NAME, REQUEST_NAME, ViewOp};
+use ipc::viewd_labels::{self as vl, Endpoint, NAMESPACE_NAME, REQUEST_NAME, TMPFS_NAME, ViewOp};
 use ipc::{IpcMessage, viewd_errors};
 use namespace_protocol::{NamespaceRights, NodeId};
 
@@ -60,16 +66,17 @@ const _: () = assert!(vl::COMMAND_NAME_MAX == namespace_protocol::MAX_NAME_LEN);
 fn main() -> !
 {
     std::os::seraph::log::register_name(b"viewd");
-    let (Some(request), Some(namespace)) = (
+    let (Some(request), Some(namespace), Some(tmpfs)) = (
         std::os::seraph::bootstrap_cap(REQUEST_NAME),
         std::os::seraph::bootstrap_cap(NAMESPACE_NAME),
+        std::os::seraph::bootstrap_cap(TMPFS_NAME),
     )
     else
     {
-        std::os::seraph::log!(error: "no endpoint ({REQUEST_NAME}, {NAMESPACE_NAME})");
+        std::os::seraph::log!(error: "no endpoint ({REQUEST_NAME}, {NAMESPACE_NAME}, {TMPFS_NAME})");
         syscall::thread_exit();
     };
-    serve_requests(request, namespace)
+    serve_requests(request, Endpoints { namespace, tmpfs })
 }
 
 /// The refusal of a request admitted on the endpoint its operation is not
@@ -90,10 +97,19 @@ fn delete_caps(caps: &[u64])
     }
 }
 
+/// The endpoints `INIT` starts serving: the namespace endpoint and the
+/// tmpfs endpoint.
+#[derive(Clone, Copy)]
+struct Endpoints
+{
+    namespace: u64,
+    tmpfs: u64,
+}
+
 /// Serve the request endpoint `request` for viewd's lifetime: `INIT`
 /// once, then `RESOLVE_COMMAND`. A receive that keeps failing exits viewd
 /// (`ipc::recv_guard`), and sessiond ends the session.
-fn serve_requests(request: u64, namespace: u64) -> !
+fn serve_requests(request: u64, endpoints: Endpoints) -> !
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
@@ -114,20 +130,19 @@ fn serve_requests(request: u64, namespace: u64) -> !
         guard.on_success();
         match gate(&vl::TABLE, &msg)
         {
-            Ok(admitted) => answer(&admitted, &mut viewd, namespace, ipc_buf, &mut reply),
+            Ok(admitted) => answer(&admitted, &mut viewd, endpoints, ipc_buf, &mut reply),
             Err(refused) => reply.set(refused.reply()),
         }
     }
 }
 
 /// Answer the request `admitted` on the request endpoint into `reply`:
-/// `INIT` sets `viewd` and starts the namespace threads on
-/// `namespace`.
+/// `INIT` sets `viewd` and starts the threads of `endpoints`.
 #[inline(never)]
 fn answer(
     admitted: &Admitted<'_, ViewOp>,
     viewd: &mut Option<&'static Viewd>,
-    namespace: u64,
+    endpoints: Endpoints,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 )
@@ -147,13 +162,13 @@ fn answer(
         }
         (ViewOp::Init, None) =>
         {
-            match vl::decode_init(admitted).and_then(|init| init_view(&init, namespace))
+            match vl::decode_init(admitted).and_then(|init| init_view(&init, endpoints))
             {
                 Ok((started, answer)) =>
                 {
                     *viewd = Some(started);
                     reply.set_or_delete_caps(answer);
-                    start_namespace_threads(started, namespace);
+                    start_namespace_threads(started, endpoints.namespace);
                     std::os::seraph::log!("serving the view: {} pages charged", own_pages());
                 }
                 Err(code) =>
@@ -202,14 +217,17 @@ fn resolve_into(
     }
 }
 
-/// Compose the view `init` names and mint the leader's root on
-/// `namespace`: the view, kept for viewd's lifetime, and the `INIT`
-/// reply; the error code otherwise. The view keeps `init`'s owner root.
+/// Compose the view `init` names, start its in-memory trees on the tmpfs
+/// endpoint, and mint the leader's root on the namespace endpoint: the view,
+/// kept for viewd's lifetime, and the `INIT` reply; the error code
+/// otherwise. The view keeps `init`'s owner root, and the trees its charge
+/// handles.
 fn init_view(
     init: &vl::InitRequest<'_>,
-    namespace: u64,
+    endpoints: Endpoints,
 ) -> Result<(&'static Viewd, IpcMessage), u64>
 {
+    let namespace = endpoints.namespace;
     let composed = sets::compose(init.sets())?;
     let view = composed.view;
     for notice in view.notices()
@@ -225,6 +243,29 @@ fn init_view(
             .filter(|n| sets::is_refused_row(n))
             .count() as u64,
     };
+    let owner_storage = if init.flags & vl::VIEW_OWNER_IN_MEMORY == 0
+    {
+        tmpfs::pages::OwnerStorage::OnDisk
+    }
+    else
+    {
+        tmpfs::pages::OwnerStorage::InMemory
+    };
+    let tmpfs = tmpfs::Tmpfs::start(endpoints.tmpfs, init.charges, owner_storage)?;
+    let owner = if owner_storage == tmpfs::pages::OwnerStorage::InMemory
+    {
+        // The owner storage's root: every right a node of it can carry, as
+        // an owner root vfsd mints carries.
+        Some(
+            tmpfs
+                .root(tmpfs::pages::OWNER, LEADER_RIGHTS)
+                .ok_or(viewd_errors::OUT_OF_MEMORY)?,
+        )
+    }
+    else
+    {
+        init.owner_root
+    };
     let root = syscall::cap_derive_badge(
         namespace,
         syscall_abi::RIGHTS_EP_SEND_GRANT,
@@ -238,13 +279,7 @@ fn init_view(
         answer.commands,
         answer.refused
     );
-    let viewd = Viewd::new(
-        view,
-        composed.stores,
-        init.flags,
-        init.owner_root,
-        namespace,
-    );
+    let viewd = Viewd::new(view, composed.stores, init.flags, (owner, tmpfs), namespace);
     Ok((Box::leak(Box::new(viewd)), answer.reply(root)))
 }
 

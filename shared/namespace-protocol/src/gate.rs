@@ -214,6 +214,46 @@ mod tests
     use super::*;
     use crate::badge::pack;
 
+    /// The rights the request gate's table asks of a label on a node or an
+    /// open cap are those this gate asks, for every label either serves.
+    #[test]
+    fn the_driver_table_asks_the_rights_this_gate_asks()
+    {
+        use ipc::badge::Rights;
+        use ipc::gate::Need;
+
+        use crate::driver::{NODE, OPEN, TABLE};
+
+        let right = |bits: u32| Rights::from_raw(u16::try_from(bits).unwrap()).unwrap();
+        let need = |requirement: RightsRequirement| match requirement
+        {
+            RightsRequirement::Bits(bits) => Need::Every(right(bits.get())),
+            RightsRequirement::AnyNonEmpty => Need::Any(right(rights::DEFINED_MASK)),
+        };
+        let badged = |kind| kind == NODE || kind == OPEN;
+        for &(label, requirement) in RIGHTS_TABLE
+        {
+            let mut rows = TABLE
+                .rows()
+                .iter()
+                .filter(|row| row.opcode == label && badged(row.kind))
+                .peekable();
+            assert!(rows.peek().is_some(), "label {label} has no badged row");
+            for row in rows
+            {
+                assert_eq!(row.rights, need(requirement), "label {label}");
+            }
+        }
+        for row in TABLE.rows().iter().filter(|row| badged(row.kind))
+        {
+            assert!(
+                required_rights_for(row.opcode).is_some(),
+                "label {} has no rights here",
+                row.opcode
+            );
+        }
+    }
+
     fn badge_with(rights_bits: u32) -> u64
     {
         pack(

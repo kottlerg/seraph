@@ -12,11 +12,12 @@
 //! [`PROMPT`] before each command. `echo <args...>` prints its arguments
 //! separated by single spaces, `caps <names...>` prints what sessiond gave it
 //! under each name, in its named rounds or, as an app leader, in its granted
-//! table, and whether it still holds its creator endpoint, `ls <dir>` prints
-//! the names the directory lists, `look <path>` how a lookup of the path
-//! answers, `text` prints the address of a page of its own text it has run,
-//! `call`, `give` and `probe` speak to an endpoint its rounds gave it a
-//! SEND on (`endpoint`), `exit` ends it with status 0, and a command
+//! table, and whether it still holds its creator endpoint, `look <path>`
+//! prints how a lookup of the path answers, `text` prints the address of a
+//! page of its own text it has run, `call`, `give` and `probe` speak to an
+//! endpoint its rounds gave it a SEND on (`endpoint`), `write`, `read`,
+//! `rm` and `ls` act on files of its own view through `std::fs` (`files`),
+//! `exit` ends it with status 0, and a command
 //! holding a `/` starts the image at that path as a job, with the rest of
 //! the line as its arguments: the job's stdout and stderr are copied to the
 //! leader's, and each later line is forwarded to the job's stdin until the
@@ -39,6 +40,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
 mod endpoint;
+mod files;
 
 /// The prompt printed before each command.
 const PROMPT: &[u8] = b"$ ";
@@ -135,11 +137,6 @@ fn serve(rx: &Receiver<Event>, tx: &Sender<Event>)
                 let _ = writeln!(out, "{}", caps_line(&args));
                 let _ = out.flush();
             }
-            "ls" =>
-            {
-                let _ = writeln!(out, "{}", ls_line(args.first().copied().unwrap_or("/")));
-                let _ = out.flush();
-            }
             "look" =>
             {
                 let _ = writeln!(out, "{}", look_line(args.first().copied().unwrap_or("/")));
@@ -153,6 +150,11 @@ fn serve(rx: &Receiver<Event>, tx: &Sender<Event>)
             "text" =>
             {
                 let _ = writeln!(out, "text {:#x}", ran_page());
+                let _ = out.flush();
+            }
+            "write" | "read" | "rm" | "ls" =>
+            {
+                let _ = writeln!(out, "{}", files::line(command, &args));
                 let _ = out.flush();
             }
             path if path.contains('/') =>
@@ -208,26 +210,6 @@ fn granted(name: &str) -> Option<u64>
     // `_start` ran, which it has before `main`.
     let info = unsafe { process_abi::process_info_ref(std::os::seraph::process_info_va()) };
     info.granted_cap(name.as_bytes())
-}
-
-/// `ls <dir>: <names...>`, the names `dir` lists, sorted and separated by
-/// single spaces, or `ls <dir>: <error kind>` when it is not read.
-fn ls_line(dir: &str) -> String
-{
-    match std::fs::read_dir(dir)
-    {
-        Ok(entries) =>
-        {
-            let mut names: Vec<String> = entries
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .filter(|name| name != "." && name != "..")
-                .collect();
-            names.sort();
-            format!("ls {dir}: {}", names.join(" "))
-        }
-        Err(e) => format!("ls {dir}: {:?}", e.kind()),
-    }
 }
 
 /// `look <path>: found`, or `look <path>: <error kind>` for a lookup of

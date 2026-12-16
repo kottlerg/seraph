@@ -195,6 +195,7 @@ pub mod restore;
 pub mod serial_transmit;
 mod session_endpoints;
 pub mod session_minters;
+mod session_scratch;
 pub mod sessiond;
 pub mod setup_failure;
 pub mod shmem;

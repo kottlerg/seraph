@@ -175,13 +175,25 @@ service executes as built, since procmgr verified it.
   word count or capability count no row admits is refused with one reply, and its capabilities
   deleted, so a label of one endpoint sent on the other is refused as one it does not serve
   ([ipc-design.md](ipc-design.md) § Request Contract).
-- The view service checks every request on its two endpoints against one constant table,
-  `viewd_labels::TABLE`, through the same gate before any handler runs: the namespace endpoint
-  serves only the namespace protocol, and the request endpoint only `INIT`, on the badge of
-  sessiond's SEND, and `RESOLVE_COMMAND` and `RESOLVE_APP`, on a resolver's, so a request on the
-  wrong endpoint is refused `REQUEST_REFUSED`, and an `INIT` after one that succeeded is refused
+- The view service checks every request on its namespace and request endpoints against one
+  constant table, `viewd_labels::TABLE`, through the same gate before any handler runs: the
+  namespace endpoint serves only the namespace protocol, and the request endpoint only `INIT`, on
+  the badge of sessiond's SEND, and `RESOLVE_COMMAND` and `RESOLVE_APP`, on a resolver's, so a
+  request on the wrong endpoint is refused `REQUEST_REFUSED`, and an `INIT` after one that
+  succeeded is refused
   `ALREADY_INIT` ([services/viewd/docs/ipc-interface.md](../services/viewd/docs/ipc-interface.md);
   `services/viewd`).
+- The view service checks every request on its tmpfs endpoint, which serves the session's in-memory
+  trees, against the fs-driver protocol's constant table, `namespace_protocol::driver::TABLE`,
+  through the same gate before any handler runs: a label, badge kind, rights, word count or
+  capability count no row admits is refused `REQUEST_REFUSED` and its capabilities deleted, a mount
+  label is refused, since no copy of the endpoint is un-badged, and a node id that names no live
+  node of a tree, by its slot's generation, is refused `INVALID_BADGE`. It reads a client's page
+  for `FS_WRITE_MEMORY` once, through a read-only mapping, into its own memory before any byte is
+  written, and hands a client a copy of a file's page for `FS_READ_MEMORY`, never the page the
+  tree keeps, so no client changes a file through a page it was lent or was handed. Every page of
+  the trees is charged to a node of the session, so a client fills only its own session's quota
+  ([services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md); `services/viewd`).
 - sessiond answers the stop calls on a stop endpoint of its own, on which the only SENDs are those
   svcmgr's stop-source list hands a stop-authority holder, received by one thread that takes no
   lock but that of sessiond's tables, which no thread holds across a call, and calls only procmgr
@@ -307,18 +319,21 @@ service executes as built, since procmgr verified it.
 - The `proofs` module of `shared/hwrng-protocol/src/lib.rs` proves `requested_len` on every request
   and, by induction over a reply's words, `decode_reply` and `encode_reply`
   ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
-- `namespace-protocol` (`xtask/fuzz/targets/src/bin/namespace-protocol.rs`) drives
+- - `namespace-protocol` (`xtask/fuzz/targets/src/bin/namespace-protocol.rs`) drives
   `namespace_protocol::property::namespace_protocol_holds` over a server's rights gate (`gate`,
-  `gate_open`), its decode of an `NS_FORWARD` rights word (`forward_start`) and its build of a
+  `gate_open`), the request gate on the fs-driver table (`driver::TABLE`) and that table's decoders
+  (`decode_read`, `decode_read_memory`, `decode_write`, `decode_write_memory`, `decode_named`,
+  `decode_rename`), its decode of an `NS_FORWARD` rights word (`forward_start`) and its build of a
   relayed one (`relay_rights_word`), its decode of an `NS_LOOKUP` path (`validate_name` on each
   component), its answer to the reply of a forwarded walk (`ForwardedWalk`), and a client's decode
   of a lookup reply (`PathWalk::advance`), from the seeds in
   `shared/namespace-protocol/fuzz/namespace-protocol/seeds/`; CI's gating `fuzz` job runs it as it
   runs `hwrng-protocol`.
 - The `proofs` modules of `shared/namespace-protocol` prove the badge decode and the rights gate on
-  every badge and label, the `NS_FORWARD` rights word on every label, badge and word, the answer
-  to every upstream reply of a forwarded walk, the path's cut on every request, the name and path
-  checks by their steps (each character from any scan state, and every name and path to a short
+  every badge and label, the fs-driver table's reading of a badge and its decoders' bounds on every
+  request up to their bounds, the `NS_FORWARD` rights word on every label, badge and word, the
+  answer to every upstream reply of a forwarded walk, the path's cut on every request, the name and
+  path checks by their steps (each character from any scan state, and every name and path to a short
   bound), and a reply's count on every count and its kind on every kind
   ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
 - `ipc` (`xtask/fuzz/targets/src/bin/ipc.rs`) drives `ipc::property::ipc_holds` over a log record's

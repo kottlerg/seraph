@@ -6,10 +6,13 @@
 //! IPC labels for the view service (`viewd`), the per-session namespace
 //! server (`services/viewd/README.md`).
 //!
-//! The view service serves two endpoints, apart: the namespace endpoint, on
-//! which every node cap of the session's view is minted, and the request
+//! The view service serves three endpoints, apart: the namespace endpoint, on
+//! which every node cap of the session's view outside its in-memory trees
+//! is minted, the request
 //! endpoint, on which sessiond initialises the view ([`INIT`]) and a launcher
-//! resolves a command name ([`RESOLVE_COMMAND`]). Every request on either is
+//! resolves a command name ([`RESOLVE_COMMAND`]), and the tmpfs endpoint, on
+//! which a tmpfs thread serves the fs-driver protocol for the session's
+//! in-memory trees. Every request on the first two is
 //! checked against one request-gate table, [`TABLE`] (`crate::gate`), before
 //! a handler sees it, and an admitted request of the other endpoint's
 //! operations is refused there too ([`ViewOp::endpoint`]). Its badges are in
@@ -59,6 +62,10 @@ pub const REQUEST_NAME: &str = "viewd.request";
 /// The name under which sessiond gives the view service its namespace
 /// endpoint, on which it receives and from which it mints every node cap.
 pub const NAMESPACE_NAME: &str = "viewd.namespace";
+/// The name under which sessiond gives the view service its tmpfs endpoint,
+/// on which it receives the fs-driver protocol's requests for its in-memory
+/// trees and from which it mints their node, open and session caps.
+pub const TMPFS_NAME: &str = "viewd.tmpfs";
 /// The name under which a session's leader finds, in its named bootstrap
 /// rounds, a SEND of the [`RESOLVER`] kind on its view service's request
 /// endpoint.
@@ -66,11 +73,14 @@ pub const RESOLVER_NAME: &str = "viewd.resolver";
 
 /// Initialise the view, once, from sessiond's SEND ([`SESSIOND`]).
 ///
-/// Request: `data[0]` the view's flags ([`VIEW_SYSTEM`], [`VIEW_PROGRAMS`]);
-/// `data[1]` the count of the profile's sets, at most [`SETS_MAX`]; then one
-/// name block (`crate::with_name_block`) per set, in the profile's order, each
-/// a set's install path of 1 to [`SET_PATH_MAX`] bytes, and nothing after
-/// them. cap[0], when the session holds owner storage: its owner root. Reply
+/// Request: `data[0]` the view's flags ([`VIEW_FLAGS`]); `data[1]` the
+/// count of the profile's sets, at most [`SETS_MAX`]; then one name block
+/// (`crate::with_name_block`) per set, in the profile's order, each a set's
+/// install path of 1 to [`SET_PATH_MAX`] bytes, and nothing after them.
+/// cap[0] and cap[1]: charge-only handles to the session-scratch node and to
+/// the jobs node, which the view's in-memory trees are charged through
+/// ([`InitRequest::charges`]). cap[2], when the session holds owner storage:
+/// its owner root, never beside [`VIEW_OWNER_IN_MEMORY`]. Reply
 /// `SUCCESS` with the leader's root, the view's root node at every right, in
 /// cap[0], and the counts [`InitAnswer`] reads in its data words.
 /// `INVALID_ARGUMENT` for a request [`decode_init`] refuses or a set path
@@ -115,8 +125,13 @@ pub const VIEW_SYSTEM: u64 = 1 << 0;
 /// [`INIT`] flag: the view holds a read-only `/programs`, for a leader that
 /// is not an app.
 pub const VIEW_PROGRAMS: u64 = 1 << 1;
+/// [`INIT`] flag: the session's owner storage is in memory, ending with the
+/// session (a `persist = none` profile): the view serves `/files` and
+/// `/settings` from a tree of its own, and the request carries no owner
+/// root.
+pub const VIEW_OWNER_IN_MEMORY: u64 = 1 << 2;
 /// Every [`INIT`] flag; a request setting any other bit is refused.
-pub const VIEW_FLAGS: u64 = VIEW_SYSTEM | VIEW_PROGRAMS;
+pub const VIEW_FLAGS: u64 = VIEW_SYSTEM | VIEW_PROGRAMS | VIEW_OWNER_IN_MEMORY;
 
 /// The most sets one [`INIT`] names (`docs/limits.md`).
 pub const SETS_MAX: usize = 4;
@@ -247,7 +262,7 @@ const ROWS: [Row<ViewOp>; 7] = [
         kind: SESSIOND,
         rights: Need::Nothing,
         words: Count::between(2, INIT_MAX_WORDS as u8),
-        caps: Count::between(0, 1),
+        caps: Count::between(2, 3),
     },
     Row {
         op: ViewOp::Resolve,
@@ -320,6 +335,10 @@ pub struct InitRequest<'a>
 {
     /// The view's flags, of [`VIEW_FLAGS`].
     pub flags: u64,
+    /// Charge-only handles to the session-scratch node, which `/temp`,
+    /// `/runtime` and in-memory owner storage are charged to, and to the
+    /// jobs node, which the leader's `/scratch` is charged to.
+    pub charges: [u64; 2],
     /// The session's owner root, when it holds owner storage.
     pub owner_root: Option<u64>,
     sets: [&'a [u8]; SETS_MAX],
@@ -328,14 +347,22 @@ pub struct InitRequest<'a>
 
 impl<'a> InitRequest<'a>
 {
-    /// The request of `flags`, `sets` in the profile's order and
-    /// `owner_root`; `None` when a flag is not of [`VIEW_FLAGS`], there are
-    /// more than [`SETS_MAX`] sets, or a path is empty or longer than
-    /// [`SET_PATH_MAX`].
+    /// The request of `flags`, `sets` in the profile's order, the charge
+    /// handles `charges` and `owner_root`; `None` when a flag is not of
+    /// [`VIEW_FLAGS`], an owner root comes with [`VIEW_OWNER_IN_MEMORY`],
+    /// there are more than [`SETS_MAX`] sets, or a path is empty or longer
+    /// than [`SET_PATH_MAX`].
     #[must_use]
-    pub fn new(flags: u64, sets: &[&'a [u8]], owner_root: Option<u64>) -> Option<Self>
+    pub fn new(
+        flags: u64,
+        sets: &[&'a [u8]],
+        charges: [u64; 2],
+        owner_root: Option<u64>,
+    ) -> Option<Self>
     {
-        if flags & !VIEW_FLAGS != 0 || sets.len() > SETS_MAX
+        if flags & !VIEW_FLAGS != 0
+            || sets.len() > SETS_MAX
+            || (flags & VIEW_OWNER_IN_MEMORY != 0 && owner_root.is_some())
         {
             return None;
         }
@@ -350,6 +377,7 @@ impl<'a> InitRequest<'a>
         }
         Some(Self {
             flags,
+            charges,
             owner_root,
             sets: held,
             set_count: sets.len(),
@@ -367,22 +395,34 @@ impl<'a> InitRequest<'a>
 ///
 /// # Errors
 ///
-/// `viewd_errors::INVALID_ARGUMENT` for a flag outside [`VIEW_FLAGS`], a set
-/// count past [`SETS_MAX`], a set path that is not a name block of 1 to
-/// [`SET_PATH_MAX`] bytes, or a word after the last block. The caller deletes
-/// the request's cap on a refusal.
+/// `viewd_errors::INVALID_ARGUMENT` for a flag outside [`VIEW_FLAGS`], an
+/// owner root beside [`VIEW_OWNER_IN_MEMORY`], a set count past
+/// [`SETS_MAX`], a set path that is not a name block of 1 to
+/// [`SET_PATH_MAX`] bytes, or a word after the last block. The caller
+/// deletes the request's caps on a refusal.
 pub fn decode_init<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<InitRequest<'a>, u64>
 {
     let invalid = viewd_errors::INVALID_ARGUMENT;
     let flags = admitted.word(0);
     let count = usize::try_from(admitted.word(1)).map_err(|_| invalid)?;
-    if flags & !VIEW_FLAGS != 0 || count > SETS_MAX
+    let caps = admitted.caps();
+    // The gate admits two or three caps.
+    let (Some(&scratch), Some(&jobs)) = (caps.first(), caps.get(1))
+    else
+    {
+        return Err(invalid);
+    };
+    let owner_root = caps.get(2).copied();
+    if flags & !VIEW_FLAGS != 0
+        || count > SETS_MAX
+        || (flags & VIEW_OWNER_IN_MEMORY != 0 && owner_root.is_some())
     {
         return Err(invalid);
     }
     let mut request = InitRequest {
         flags,
-        owner_root: admitted.caps().first().copied(),
+        charges: [scratch, jobs],
+        owner_root,
         sets: [&[]; SETS_MAX],
         set_count: count,
     };
@@ -419,9 +459,11 @@ pub fn init_message(request: &InitRequest<'_>) -> IpcMessage
     let mut msg = IpcMessage::builder(INIT)
         .words(0, words.get(..at).unwrap_or_default())
         .build();
-    if let Some(root) = request.owner_root
+    let [scratch, jobs] = request.charges;
+    match request.owner_root
     {
-        msg.replace_caps(&[root]);
+        Some(root) => msg.replace_caps(&[scratch, jobs, root]),
+        None => msg.replace_caps(&[scratch, jobs]),
     }
     msg
 }
@@ -776,7 +818,7 @@ mod tests
         assert_eq!(admit(&walk, node_badge()), Ok(ViewOp::Lookup));
         assert_eq!(admit(&walk, SESSIOND_BADGE), Err(Refusal::WrongKind));
         assert_eq!(admit(&walk, RESOLVER_BADGE), Err(Refusal::WrongKind));
-        let init = init_message(&InitRequest::new(0, &[], None).unwrap());
+        let init = init_message(&InitRequest::new(0, &[], [5, 6], None).unwrap());
         assert_eq!(admit(&init, SESSIOND_BADGE), Ok(ViewOp::Init));
         assert_eq!(admit(&init, node_badge()), Err(Refusal::WrongKind));
         assert_eq!(admit(&init, RESOLVER_BADGE), Err(Refusal::WrongKind));
@@ -808,8 +850,12 @@ mod tests
         Some(decode_init(&admitted).map(read))
     }
 
+    /// The charge handles every INIT of the tests carries.
+    const CHARGES: [u64; 2] = [5, 6];
+
     // Defect caught: an INIT whose decode loses a set, reorders the sets,
-    // drops the owner root or reads a flag it does not define.
+    // drops a charge handle or the owner root, or reads a flag it does not
+    // define.
     #[test]
     fn an_init_reads_back_as_built()
     {
@@ -818,61 +864,72 @@ mod tests
             b"/system/tests/apps/fixtures.set",
             b"/system/tests/apps/composition.set",
         ];
-        for owner in [None, Some(41)]
+        for (flags, owner) in [
+            (VIEW_SYSTEM | VIEW_PROGRAMS, None),
+            (VIEW_SYSTEM | VIEW_PROGRAMS, Some(41)),
+            (VIEW_OWNER_IN_MEMORY, None),
+        ]
         {
-            let request = InitRequest::new(VIEW_SYSTEM | VIEW_PROGRAMS, &sets, owner).unwrap();
+            let request = InitRequest::new(flags, &sets, CHARGES, owner).unwrap();
             let read = decode(&init_message(&request), SESSIOND_BADGE, |read| {
-                read == request && read.sets().eq(sets.iter().copied()) && read.owner_root == owner
+                read == request
+                    && read.sets().eq(sets.iter().copied())
+                    && read.charges == CHARGES
+                    && read.owner_root == owner
             });
             assert_eq!(read, Some(Ok(true)));
         }
     }
 
+    /// An INIT of `words` carrying `caps`.
+    fn init_with(words: &[u64], caps: &[u64]) -> IpcMessage
+    {
+        let mut msg = IpcMessage::builder(INIT).words(0, words).build();
+        msg.replace_caps(caps);
+        msg
+    }
+
     // Defect caught: an INIT with an unknown flag, too many sets, a block
-    // past its words, a padding byte that is not zero or a word after the
-    // last block taken as a view.
+    // past its words, a padding byte that is not zero, a word after the last
+    // block, a charge handle missing, or an owner root beside in-memory owner
+    // storage taken as a view.
     #[test]
     fn an_ill_formed_init_is_refused()
     {
         let invalid = Some(Err(viewd_errors::INVALID_ARGUMENT));
         let decode = |msg: &IpcMessage| decode(msg, SESSIOND_BADGE, |_| ());
-        let flag = IpcMessage::builder(INIT).word(0, 4).word(1, 0).build();
-        assert_eq!(decode(&flag), invalid);
-        let many = IpcMessage::builder(INIT)
-            .word(0, 0)
-            .word(1, SETS_MAX as u64 + 1)
-            .build();
-        assert_eq!(decode(&many), invalid);
-        let short = IpcMessage::builder(INIT)
-            .word(0, 0)
-            .word(1, 1)
-            .word(2, 9)
-            .word(3, u64::from_le_bytes(*b"/system/"))
-            .build();
-        assert_eq!(decode(&short), invalid);
-        let long = IpcMessage::builder(INIT)
-            .word(0, 0)
-            .word(1, 1)
-            .word(2, SET_PATH_MAX as u64 + 1)
-            .build();
-        assert_eq!(decode(&long), invalid);
-        let request = InitRequest::new(0, &[b"/a.set"], None).unwrap();
+        assert_eq!(decode(&init_with(&[8, 0], &CHARGES)), invalid);
+        assert_eq!(
+            decode(&init_with(&[0, SETS_MAX as u64 + 1], &CHARGES)),
+            invalid
+        );
+        let short = [0, 1, 9, u64::from_le_bytes(*b"/system/")];
+        assert_eq!(decode(&init_with(&short, &CHARGES)), invalid);
+        assert_eq!(
+            decode(&init_with(&[0, 1, SET_PATH_MAX as u64 + 1], &CHARGES)),
+            invalid
+        );
+        let request = InitRequest::new(0, &[b"/a.set"], CHARGES, None).unwrap();
         let built = init_message(&request);
         assert_eq!(decode(&built), Some(Ok(())));
-        let trailing = IpcMessage::builder(INIT)
-            .words(0, built.words())
-            .word(built.word_count(), 0)
-            .build();
-        assert_eq!(decode(&trailing), invalid);
-        let padded = IpcMessage::builder(INIT)
-            .words(0, built.words())
-            .word(3, built.word(3) | (1 << 56))
-            .build();
-        assert_eq!(decode(&padded), invalid);
-        assert!(InitRequest::new(8, &[], None).is_none());
-        assert!(InitRequest::new(0, &[b""], None).is_none());
-        assert!(InitRequest::new(0, &[&[b'a'; SET_PATH_MAX + 1]], None).is_none());
-        assert!(InitRequest::new(0, &[b"/a.set".as_slice(); SETS_MAX + 1], None).is_none());
+        let mut trailing = built.words().to_vec();
+        trailing.push(0);
+        assert_eq!(decode(&init_with(&trailing, &CHARGES)), invalid);
+        let mut padded = built.words().to_vec();
+        padded[3] |= 1 << 56;
+        assert_eq!(decode(&init_with(&padded, &CHARGES)), invalid);
+        // One cap is no INIT: the gate refuses it by its count.
+        assert_eq!(decode(&init_with(built.words(), &[5])), None);
+        let in_memory = [VIEW_OWNER_IN_MEMORY, 0];
+        assert_eq!(decode(&init_with(&in_memory, &CHARGES)), Some(Ok(())));
+        assert_eq!(decode(&init_with(&in_memory, &[5, 6, 41])), invalid);
+        assert!(InitRequest::new(VIEW_OWNER_IN_MEMORY, &[], CHARGES, Some(41)).is_none());
+        assert!(InitRequest::new(8, &[], CHARGES, None).is_none());
+        assert!(InitRequest::new(0, &[b""], CHARGES, None).is_none());
+        assert!(InitRequest::new(0, &[&[b'a'; SET_PATH_MAX + 1]], CHARGES, None).is_none());
+        assert!(
+            InitRequest::new(0, &[b"/a.set".as_slice(); SETS_MAX + 1], CHARGES, None).is_none()
+        );
     }
 
     // Defect caught: a resolve whose name is read at another length, or one

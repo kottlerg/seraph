@@ -192,9 +192,10 @@ struct Sessiond
     loaded: profiles::Loaded,
     /// The sessions, the interfaces and each profile's restarts.
     tables: Mutex<Tables>,
-    /// Held by the service thread that took an owners notice from the time
-    /// it takes the notice until it has applied vfsd's state, so each state
-    /// is applied in the order it was read: a stale state applied after a
+    /// Held by the thread that reads vfsd's state of `/data/owners`, on an
+    /// owners notice or on an owner root refused `NO_MOUNT`, from the time
+    /// it takes the notice or reads the state until it has applied that
+    /// state, so each state is applied in the order it was read: a stale state applied after a
     /// newer one would leave the mount counted absent while it is there.
     /// Taken with no other lock held; the tables' lock is taken under it.
     owners: Mutex<()>,
@@ -652,6 +653,16 @@ impl Sessiond
     /// caps are deleted by the last pin's holder ([`finish`]).
     fn end_retired(&self, slot: usize, why: &str)
     {
+        let profile = self.close_retired(slot, why);
+        self.charge_restart(profile);
+        self.changed.notify_all();
+    }
+
+    /// Destroy the leader of the session in `slot`, retired and pinned for
+    /// the caller, give up the pin and log the end (`why`): the index of
+    /// the session's profile.
+    fn close_retired(&self, slot: usize, why: &str) -> usize
+    {
         let (handle, profile) = self
             .tables()
             .sessions
@@ -665,8 +676,7 @@ impl Sessiond
         }
         self.release_session(slot);
         std::os::seraph::log!("session {slot} ended: {why}");
-        self.charge_restart(profile);
-        self.changed.notify_all();
+        profile
     }
 
     /// End the session `key` names (`why`, for the log); `false` when no
@@ -677,5 +687,19 @@ impl Sessiond
         retired
             .inspect(|&slot| self.end_retired(slot, why))
             .is_some()
+    }
+
+    /// End the session `key` names (`why`, for the log) as
+    /// [`Self::end_session`] does, but charge none of its profile's
+    /// restarts: its open found `/data/owners` lost, and a boot start is
+    /// held for the mount's return instead (`Unmade::OwnersAbsent`).
+    fn end_held(&self, key: u64, why: &str)
+    {
+        let retired = self.tables().retire_session(key);
+        if let Some(slot) = retired
+        {
+            let _ = self.close_retired(slot, why);
+            self.changed.notify_all();
+        }
     }
 }

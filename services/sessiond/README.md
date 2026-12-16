@@ -94,8 +94,11 @@ receives by name in its rounds, as `sessiond_labels::VFSD_ROOT_NAME`, after sess
 entries. For a profile that uses owner storage it also has vfsd mint the root of the profile's
 owner's directory under `/data/owners` on the endpoint (`OWNER_ROOT`), which vfsd makes on the
 owner's first session; sessiond holds that root, which marks the session as one that holds owner
-storage, and gives it to no process. vfsd's `NO_MOUNT` there refuses the open `OWNERS_ABSENT`.
-Every capability vfsd mints for the session descends from the parent, so the revoke of the
+storage, and gives it to no process. vfsd's `NO_MOUNT` there refuses the open `OWNERS_ABSENT`, as
+does a loss of the mount that sessiond reads after the root is minted and before the session's
+entry holds it, since the loss's hangup may have passed the entry. A boot start refused so is held
+for the mount's return, its restart not charged, and sessiond reads vfsd's state of the mount at
+once. Every capability vfsd mints for the session descends from the parent, so the revoke of the
 parent at the session's end kills each of them wherever it went. sessiond opens no session that
 uses owner storage, which every profile does, while no mount is at `/data/owners`: it watches the
 mount on a Notification of its own (`WATCH_OWNERS`), reads vfsd's state of it (`OWNERS_STATE`) at

@@ -84,12 +84,27 @@ enum Unmade
     /// A step failed: the code `CREATE_FAILED` carries, memmgr's,
     /// procmgr's or vfsd's refusal, or 0 for a step of sessiond's own.
     Failed(u64),
-    /// The profile uses owner storage and vfsd reports no mount at
-    /// `/data/owners`: the open is refused `OWNERS_ABSENT`.
+    /// The profile uses owner storage, and vfsd reports no mount at
+    /// `/data/owners` or a loss of it was read while the session was
+    /// opened: the open is refused `OWNERS_ABSENT`, and a boot start is
+    /// held for the mount, its end charging no restart.
     OwnersAbsent,
     /// The session was retired meanwhile, by the shutdown step or its
     /// interface's end.
     Retired,
+}
+
+/// How [`Sessiond::fill`] found the session it filled in.
+enum Filled
+{
+    /// The entry holds what was made.
+    Done,
+    /// The session was retired meanwhile; its entry is gone.
+    Retired,
+    /// The entry holds what was made, an owner root among it, and a loss of
+    /// `/data/owners` was read since the root was minted: the session is
+    /// refused.
+    OwnersLost,
 }
 
 impl Sessiond
@@ -479,7 +494,10 @@ impl Sessiond
             }
             Err(Unmade::OwnersAbsent) =>
             {
-                std::os::seraph::log!(warn: "profile {name} not started: no mount is at /data/owners");
+                // vfsd's loss reached the open before sessiond read it: the
+                // start waits for the mount, as one held before its open does.
+                self.tables().hold_start(profile);
+                std::os::seraph::log!(warn: "profile {name} not started: it waits for /data/owners to be mounted");
                 return;
             }
             Err(Unmade::Retired) =>
@@ -656,6 +674,9 @@ impl Sessiond
                 return Err(Unmade::Failed(code));
             }
         };
+        // Read before the owner root is minted: a loss read after it refuses
+        // the session when its entry is filled in.
+        let losses = self.tables().owners_losses();
         let (vfsd, owner_root) = self.open_vfsd(key, slot, record, &nodes, (handle, thread))?;
         // Its badge names the session; 0 when it cannot be made, which
         // fails the install below.
@@ -691,12 +712,22 @@ impl Sessiond
             owner_root,
             ..Session::default()
         };
-        if !self.fill(key, &made)
+        match self.fill(key, &made, losses)
         {
-            calls::destroy_process(handle);
-            self.finish(&made);
-            self.release_session(slot);
-            return Err(Unmade::Retired);
+            Filled::Done => (),
+            Filled::Retired =>
+            {
+                calls::destroy_process(handle);
+                self.finish(&made);
+                self.release_session(slot);
+                return Err(Unmade::Retired);
+            }
+            Filled::OwnersLost =>
+            {
+                self.end_held(key, "/data/owners was lost while it was opened");
+                self.release_session(slot);
+                return Err(Unmade::OwnersAbsent);
+            }
         }
         if let Err(code) = marked
         {
@@ -733,8 +764,9 @@ impl Sessiond
     /// the leader is not given. When either fails, the leader made
     /// (`nodes`, and `leader`'s handle and main-thread cap) is destroyed,
     /// the session ended and its slot `slot` released: [`Unmade::OwnersAbsent`]
-    /// when vfsd reports no mount at `/data/owners` (`NO_MOUNT`), the code
-    /// to reply otherwise.
+    /// when vfsd reports no mount at `/data/owners` (`NO_MOUNT`), which
+    /// charges no restart and has sessiond read vfsd's state of the mount
+    /// at once ([`Self::owners_refresh`]), the code to reply otherwise.
     fn open_vfsd(
         &self,
         key: u64,
@@ -745,7 +777,7 @@ impl Sessiond
     ) -> Result<(crate::vfsd::Opened, u64), Unmade>
     {
         let (handle, thread) = leader;
-        let unmade = |why: &str| {
+        let unmade = |why: &str, held: bool| {
             calls::destroy_process(handle);
             self.finish(&Session {
                 node: nodes.session,
@@ -755,11 +787,18 @@ impl Sessiond
                 thread,
                 ..Session::default()
             });
-            self.end_session(key, why);
+            if held
+            {
+                self.end_held(key, why);
+            }
+            else
+            {
+                self.end_session(key, why);
+            }
             self.release_session(slot);
         };
         let opened = self.vfsd.open(nodes.services).map_err(|code| {
-            unmade("its vfsd endpoint was not opened");
+            unmade("its vfsd endpoint was not opened", false);
             Unmade::Failed(code)
         })?;
         if record.owner_storage == OwnerStorage::Unused
@@ -776,12 +815,13 @@ impl Sessiond
                 self.vfsd.close(&opened, &[opened.root]);
                 if code == vfsd_errors::NO_MOUNT
                 {
-                    unmade("no mount is at /data/owners");
+                    unmade("no mount is at /data/owners", true);
+                    self.owners_refresh();
                     Err(Unmade::OwnersAbsent)
                 }
                 else
                 {
-                    unmade("its owner's root was not made");
+                    unmade("its owner's root was not made", false);
                     Err(Unmade::Failed(code))
                 }
             }
@@ -816,11 +856,18 @@ impl Sessiond
         .inspect_err(|_| release_nodes(nodes))
     }
 
-    /// Fill the entry of the session `key` names with what `made` holds;
-    /// `false` when the session was retired meanwhile.
-    fn fill(&self, key: u64, made: &Session) -> bool
+    /// Fill the entry of the session `key` names with what `made` holds,
+    /// and say how it was found: retired meanwhile, or holding an owner root
+    /// with a loss of `/data/owners` read since vfsd's report that counted
+    /// `losses`, read before the root was minted (`Tables::owners_held`),
+    /// since that loss's hangup may have passed the entry. The check is made
+    /// under the lock the fill takes, so a loss read after it finds the
+    /// entry.
+    fn fill(&self, key: u64, made: &Session, losses: u64) -> Filled
     {
-        self.tables()
+        let mut tables = self.tables();
+        let held = made.owner_root == 0 || tables.owners_held(losses);
+        let filled = tables
             .sessions
             .get_mut(key)
             .map(|session| {
@@ -837,7 +884,14 @@ impl Sessiond
                 session.vfsd_root = made.vfsd_root;
                 session.owner_root = made.owner_root;
             })
-            .is_some()
+            .is_some();
+        drop(tables);
+        match (filled, held)
+        {
+            (false, _) => Filled::Retired,
+            (true, true) => Filled::Done,
+            (true, false) => Filled::OwnersLost,
+        }
     }
 
     /// Observe the leader through procmgr (`OBSERVE`), posting to a death
@@ -1132,6 +1186,28 @@ impl Sessiond
         {
             return;
         }
+        self.owners_apply();
+    }
+
+    /// vfsd refused an owner root `NO_MOUNT`, which a loss sessiond has not
+    /// read from its notice yet explains: read vfsd's state of
+    /// `/data/owners` now and apply it as a notice's is, so a start held
+    /// for the mount waits for its return rather than being taken again on
+    /// a stale report. The notice, still set, is read later and finds no
+    /// change.
+    fn owners_refresh(&self)
+    {
+        let _watch = self
+            .owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.owners_apply();
+    }
+
+    /// Read vfsd's state of `/data/owners` and apply it, the caller
+    /// holding [`Self::owners`] (`Self::owners_woke`).
+    fn owners_apply(&self)
+    {
         let Some(state) = self.vfsd.owners_state()
         else
         {

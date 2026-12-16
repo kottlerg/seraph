@@ -597,6 +597,25 @@ impl Tables
         self.owners_present
     }
 
+    /// The losses of `/data/owners` counted at vfsd's last report: read
+    /// before an owner root is minted, and given to [`Self::owners_held`]
+    /// when the session that holds the root is filled in.
+    #[must_use]
+    pub const fn owners_losses(&self) -> u64
+    {
+        self.owners_losses
+    }
+
+    /// Whether an owner root minted after a report that counted `losses`
+    /// stands: a mount is there at the last report and no loss was read
+    /// since. A session filled in after a loss it did not see is refused,
+    /// since the loss's hangup may have passed its entry.
+    #[must_use]
+    pub const fn owners_held(&self, losses: u64) -> bool
+    {
+        self.owners_present && self.owners_losses == losses
+    }
+
     /// Hang up the session `key` names: its end armed at `deadline_ms`
     /// (nonzero), when it is live and not hung up already; `false` when it
     /// is not armed.
@@ -1142,6 +1161,28 @@ mod tests
         // nothing it holds, and is a loss all the same.
         let (mut t, _, _) = tables(4);
         assert_eq!(t.owners_read(OwnersMount::Absent, 3), gone);
+    }
+
+    // Defect caught: a session whose owner root was minted before a loss,
+    // and filled in after the loss's hangup passed its entry, starting with
+    // that root on a lost mount and never hung up.
+    #[test]
+    fn an_owner_root_minted_before_a_loss_does_not_stand()
+    {
+        let (mut t, _, _) = tables(4);
+        let _ = t.owners_read(OwnersMount::Mounted, 0);
+        let losses = t.owners_losses();
+        assert!(t.owners_held(losses));
+        let _ = t.owners_read(OwnersMount::Absent, 1);
+        assert!(!t.owners_held(losses), "a loss read since");
+        let _ = t.owners_read(OwnersMount::Mounted, 1);
+        assert!(!t.owners_held(losses), "a loss and a return read since");
+        assert!(
+            t.owners_held(t.owners_losses()),
+            "a root minted after the return"
+        );
+        t.owners_unknown();
+        assert!(!t.owners_held(t.owners_losses()), "a report not read");
     }
 
     // Defect caught: a start held for owner storage taken while it is absent,

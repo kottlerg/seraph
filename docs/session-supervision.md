@@ -62,8 +62,9 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 
 ## Today
 
-The system runs with image profiles and image policy, each image profile's owner derived but no
-owner storage, and the terminal is the only interface through which a person starts a program:
+The system runs with image profiles and image policy, each image profile's owner derived and the
+root of its directory under `/data/owners` held by sessiond for each session, not yet given to the
+leader, and the terminal is the only interface through which a person starts a program:
 
 - sessiond reads the image profiles and image policy at start and starts each session as its
   profile names it ([services/sessiond/README.md](../services/sessiond/README.md)). The default
@@ -339,7 +340,9 @@ it wants one; the terminal does.
 - **Loss of owners' storage.** When vfsd reports that `/data/owners` was torn down, sessiond hangs
   up every session that holds owner storage, ends it after its `hangup_grace`, holds server restarts
   uncharged to their limits, and starts no profile that uses owner storage until vfsd reports the
-  partition mounted again; it never polls vfsd's mount state
+  partition mounted again. A session whose open spans the loss is refused, and a boot start
+  refused so waits for the mount, its restart not charged. sessiond never polls vfsd's mount state:
+  it reads it at each notice, and when vfsd refuses an owner's root for want of the mount
   ([Filesystem Layout](filesystem-layout.md) § Owners).
 - **Shutdown.** Before logd's flush on pwrmgr's shutdown, reboot and power button, pwrmgr asks
   sessiond to end every session (`END_SESSIONS`, through the `sessiond.shutdown` seed, which only

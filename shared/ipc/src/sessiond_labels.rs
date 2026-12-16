@@ -146,8 +146,8 @@ pub const REGISTER_INTERFACE: u64 = 1;
 /// image policy binds to the interface's id ([`interface_id`]) and that
 /// starts on an open; [`NOT_READY`] while a profile it `requires` has no
 /// session started; [`OWNERS_ABSENT`] while the profile uses owner storage
-/// and no mount is at `/data/owners`; [`MEMORY_CRITICAL`] while memmgr's pressure level reads
-/// `CRITICAL`; [`TABLE_FULL`] when the interface holds its quota of
+/// and no mount is at `/data/owners`, or when it is lost during the open;
+/// [`MEMORY_CRITICAL`] while memmgr's pressure level reads `CRITICAL`; [`TABLE_FULL`] when the interface holds its quota of
 /// sessions or no slot is free to it (the table cannot grow, or the free slots
 /// are the console's reserve); [`SHUTTING_DOWN`] from [`END_SESSIONS`] until
 /// a [`RESUME_SESSIONS`]; [`INVALID_ARGUMENT`] without a cap;

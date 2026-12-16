@@ -32,6 +32,8 @@ code reuse only.
 | `enrol::{EnrolledStore, TrustRequest, Lock, merge, apply, authorize, migrate}` | The trust store enrolled in firmware storage and the trust request that changes it ([docs/signing.md](../../docs/signing.md) § Trust Store): each type parses and encodes its format; `merge` writes the store a boot runs on from the built-in and the enrolled store (both stores' anchors, the enrolled pinned roots whose keys are held, both stores' revoked key ids, the built-in floor); `apply` writes the enrolled store a request gives, or reports that it changes nothing or passes the bound (`MAX_ANCHORS`, 16; `MAX_REVOKED`, 396; `MAX_KEYS`, 17; `MAX_STORE_LEN`, 8,105 bytes), and `authorize` names what may authorize it under the lock; an enrolled store and a request of version 2 carry the lock (`Lock`), and the store pins its roots, each key in a key file (`pin`, `key_file_key`) that a request of version 2 carries; `migrate` writes version 2 from version 1 under a `machine_id`. `REQUEST_NAME` is the name a request is signed under in the enrolment role |
 | `app::{Seal, Set, Listing, verify_seal}`, `app::tree`, `app::store` | An app's signed formats ([docs/signing.md](../../docs/signing.md) § Seals and Sets): `Seal::parse` and `Set::parse` check a root, `locate` finds a line, an entry's executable or a row in the root or names the sub-listing that holds it, and `Listing::open` takes a sub-listing only under its reference's length and SHA-512; `seal::encode_root`, `encode_listing` and `listing_fit`, and the set's, write them; `ident` judges the name forms; `tree::tree_root` computes a data file's hash tree root and `tree::Geometry` its shape; `store` names an app's directory in a store and the files it holds beside the app's own (the seal, its sub-listings, the manifest), and refuses a line path that would stand in for them ([docs/application-model.md](../../docs/application-model.md) § Stores and sets); `verify_seal` verifies a seal under the root pin and the identifier its caller expects, passing over a record of another root or whose chain's prefixes exclude the identifier or a group, and parses the root only once a record's signature has verified |
 | `index::{Index, Names, encode, encode_as}` | The signed index of a configuration or drivers directory ([docs/signing.md](../../docs/signing.md) § Configuration) and of the bootstrap bundle (§ Which Stage Verifies What): `Index::parse_as` checks the format (one line per file, `\n`-terminated: a name, a space and the lowercase hex SHA-512 of the file's body (`body_digest`); names strictly ascending byte for byte) under a names rule, `Names::Directory` (a canonical path component, never `index` itself; `Index::parse`) or `Names::Bundle` (`init` or a canonical install path); `Index::contains` and `names` give the set, `Index::matches_digest` compares a body's digest with its line, and `encode` and `encode_as` write it, refusing what the parser refuses |
+| `index::{Statement, encode_statement}` | The index of a machine's provisioning statement ([docs/signing.md](../../docs/signing.md) § Scopes): a first line `sequence <n>`, a `u64` in decimal with no leading zero, then an index under `Names::Statement`, whose names are relative paths, one or more canonical components separated by single `/` (`name_is_relative_path`), never `index` itself; `encode_statement` writes it |
+| `trust::{parse_trust_file, encode_trust_file, AnchorSet, Scoped, Anchors, root_usage, SET_MAX}` | A trust file and a process tree's anchor set (docs/signing.md § Scopes): `parse_trust_file` takes one anchor in the trust store's layout whose usage holds the app role and nothing but it and `CERTIFY`, whose flags are zero and whose label is a nonempty UTF-8 name; `AnchorSet::parse` takes at most a count, and at most `SET_MAX` (16), of such roots in strictly ascending key-id order, none sharing a key id with a root of the boot store (any `Anchors`) under another key; `Scoped` is the boot store with a set beside it, its anchors the store's first, a set root's usage held to the app role, the store's revocations and floor for both; `root_usage` is the usage a set of anchors gives a pinned root, which procmgr's seal cache compares |
 
 A `Refusal` is a parse error, `Untrusted` when no record names an anchor of the store (by
 `signer_key_id` without a certificate, by the first certificate's `issuer_key_id` with one), or the
@@ -45,20 +47,20 @@ The parsers read bytes before any signature over them is checked, so they carry 
 property and its three drivers ([docs/testing.md](../../docs/testing.md#fuzzing) § Fuzzing, §
 Bounded verification). The property, `property::objsig_holds`, holds `split`, `Attributes::parse`,
 `Certificate::parse`, `TrustStore::parse`, `EnrolledStore::parse`, `TrustRequest::parse`, and
-`Index::parse_as` under each names rule, to their documented contracts on any input; a second,
+`Index::parse_as` under each names rule, `Statement::parse`, `parse_trust_file` and
+`AnchorSet::parse` beside a store the input crafts, which may give a key id another key as no
+`TrustStore` can, to their documented contracts on any input; a second,
 `property::app_holds`, holds the app formats' parsers, the name forms, the hash tree and the prefix
 check to theirs. Its drivers are the fuzz target `objsig` (`xtask/fuzz/targets`), which starts from
 the seeds under `fuzz/objsig/seeds/`; the replay of those seeds and any `fuzz/objsig/regressions/`
 in the crate's tests; the fuzz target `objsig-app` and its seeds under `fuzz/objsig-app/seeds/`,
 replayed likewise; and the Kani proofs in `trailer.rs`, `attrs.rs`, `cert.rs`, `prefix.rs`,
-`store.rs`, `enrol.rs` and each file of `app/`, whose module comments state their bounds and how
-they compose into the property. The index's parse has no proof: a consumer parses only a body whose
-signature has verified, and one line is at least 131 bytes, so a proof would reach no input of more
-than a line or two; the fuzz target covers it.
-
-Design intent, not yet implemented ([docs/signing.md](../../docs/signing.md) § Implementation Status
-names each part's Issue): the trust file, the anchor set and the statement index's names rule
-(#2147).
+`store.rs`, `enrol.rs`, `trust.rs`, `name.rs` and each file of `app/`, whose module comments
+state their bounds and how they compose into the property; `trust.rs`'s prove a trust file's usage
+rule and a set's count, and `name.rs`'s the relative-path rule of a statement's names up to 4 bytes.
+The index's parse has no proof: a consumer parses only a body whose signature has verified, and one
+line is at least 131 bytes, so a proof would reach no input of more than a line or two; the fuzz
+target covers it.
 
 `MAX_RECORDS` (8), `MAX_CERTIFICATES` (2), `CERTIFICATE_CACHE_LEN` (8) and the enrolled store's
 `MAX_ANCHORS` (16), `MAX_REVOKED` (396) and `MAX_KEYS` (17) are the crate's bounds beside the
@@ -101,12 +103,17 @@ shared/objsig/
     ├── embed.rs                # Trust store embedded in a bootloader image: marker, find
     ├── enrol.rs                # Enrolled trust store, trust request, merge and apply;
     │                           #   the proofs of their parse
-    ├── index.rs                # Signed index of a configuration directory
+    ├── index.rs                # Signed index of a configuration directory, of the
+    │                           #   bundle, and of a provisioning statement
+    ├── name.rs                 # Name forms: a component, an install path, a relative
+    │                           #   path; the proofs of the relative path
     ├── prefix.rs               # Identifier prefix: its form, a name under it; the
     │                           #   proofs of both
     ├── property/               # The parsers' contract as properties, `app.rs` the app
     │                           #   formats' (host tests, proofs and fuzzing only)
     ├── store.rs                # Trust store; the proofs of its parse
+    ├── trust.rs                # Trust file, anchor set, scoped anchors; the proofs of
+    │                           #   their checks
     ├── trailer.rs              # Signed object: split, records, trailer encoder; the
     │                           #   proofs of its parse
     ├── verify.rs               # Verifier and its policy

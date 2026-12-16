@@ -52,6 +52,7 @@ pub mod prefix;
 pub mod property;
 pub mod store;
 pub mod trailer;
+pub mod trust;
 pub mod verify;
 
 mod wire;
@@ -61,10 +62,16 @@ mod testutil;
 
 pub use attrs::Attributes;
 pub use cert::{Certificate, CertificateBody};
-pub use index::{INDEX_NAME, Index, IndexError, Names};
-pub use name::{NAME_MAX, name_is_canonical, name_is_component, name_is_install_path};
+pub use index::{INDEX_NAME, Index, IndexError, Names, Statement};
+pub use name::{
+    NAME_MAX, name_is_canonical, name_is_component, name_is_install_path, name_is_relative_path,
+};
 pub use store::{Anchor, AnchorSpec, BuiltinLock, Enrolment, TrustStore};
 pub use trailer::{Chain, Record, RecordSpec, Records, Signed, encode_trailer, split, trailer_len};
+pub use trust::{
+    AnchorSet, Anchors, SET_MAX, Scoped, TrustError, encode_trust_file, parse_trust_file,
+    root_usage,
+};
 pub use verify::{
     CERTIFICATE_CACHE_LEN, CertificateCache, Expectation, RecordFailure, Refusal, Verified, verify,
     verify_cached,

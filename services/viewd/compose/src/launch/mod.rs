@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// services/viewd/compose/src/launch.rs
+// services/viewd/compose/src/launch/mod.rs
 
 //! What a launch view holds of the session namespace
 //! (`services/viewd/docs/launch.md`, docs/filesystem-layout.md § Launch view):
@@ -57,20 +57,21 @@ impl Entry
         Self::Runtime,
     ];
 
-    /// The entry's session path.
+    /// The entry's session path below the root: its path without the
+    /// leading `/`.
     #[must_use]
-    pub const fn path(self) -> &'static [u8]
+    pub const fn name(self) -> &'static [u8]
     {
         match self
         {
-            Self::Apps => b"/apps",
-            Self::Commands => b"/commands",
-            Self::Files => b"/files",
-            Self::SettingsCommon => b"/settings/common",
-            Self::System => b"/system",
-            Self::Programs => b"/programs",
-            Self::Temp => b"/temp",
-            Self::Runtime => b"/runtime",
+            Self::Apps => b"apps",
+            Self::Commands => b"commands",
+            Self::Files => b"files",
+            Self::SettingsCommon => b"settings/common",
+            Self::System => b"system",
+            Self::Programs => b"programs",
+            Self::Temp => b"temp",
+            Self::Runtime => b"runtime",
         }
     }
 
@@ -104,9 +105,10 @@ pub fn named(path: &[u8]) -> Option<Named>
     {
         return Some(Named::Root);
     }
+    let below = path.strip_prefix(ROOT_PATH)?;
     Entry::ALL
         .into_iter()
-        .find(|entry| entry.path() == path)
+        .find(|entry| entry.name() == below)
         .map(Named::Entry)
 }
 

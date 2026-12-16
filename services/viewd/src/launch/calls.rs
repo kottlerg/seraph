@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/viewd/src/launch/calls.rs
+
+//! The calls a launch makes: procmgr's record of the child's app
+//! (`QUERY_IDENTITY`), the app's manifest under its recorded seal
+//! (`READ_APP_FILE`), the install of the child's view (`INSTALL_VIEW`) and
+//! the observer of its end (`OBSERVE`). A call on the handle the launcher
+//! passed is bounded by [`CALL_TIMEOUT_MS`]: the handle is the caller's,
+//! and a cap that reaches no procmgr must not hold the request endpoint's
+//! one receiver.
+
+use ipc::{IpcMessage, procmgr_errors, procmgr_labels, viewd_errors};
+use objsig::app::store;
+use std::os::seraph::{root_dir_cap, startup_info};
+
+use crate::resolve::DIRECTORY_RIGHTS;
+use crate::walk::{self, CALL_TIMEOUT_MS};
+
+/// What procmgr recorded of the app a process was created from.
+pub(super) struct Identity
+{
+    /// The pin of the root its seal chains to.
+    pub(super) pin: [u8; 64],
+    /// The seal hash procmgr verified.
+    pub(super) seal_hash: [u8; 64],
+    /// The app's identifier.
+    pub(super) identifier: Vec<u8>,
+    /// The entry's name.
+    pub(super) entry: Vec<u8>,
+    /// The record's flags (`procmgr_labels::IDENTITY_FLAGS`).
+    pub(super) flags: u64,
+}
+
+/// Delete each of `caps`, a reply's, which no caller keeps.
+fn delete_all(caps: &[u64])
+{
+    for &cap in caps
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+}
+
+/// `QUERY_IDENTITY` of the record `of` (`procmgr_labels::IDENTITY_OF_APP`
+/// or `IDENTITY_OF_INTERPRETER`) on the handle `handle`: the record, or
+/// `None` when the process has none.
+///
+/// # Errors
+///
+/// `NOT_ADMITTED` when the call fails or is refused, as on a handle that
+/// names no live process or is no procmgr handle; `IO_ERROR` for a reply
+/// that does not decode.
+pub(super) fn identity(handle: u64, of: u64, ipc_buf: *mut u64) -> Result<Option<Identity>, u64>
+{
+    let msg = IpcMessage::builder(procmgr_labels::QUERY_IDENTITY)
+        .word(0, of)
+        .build();
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
+    let reply = unsafe { ipc::ipc_call_timeout(handle, &msg, ipc_buf, CALL_TIMEOUT_MS) }
+        .map_err(|_| viewd_errors::NOT_ADMITTED)?;
+    delete_all(reply.caps());
+    if reply.label != procmgr_errors::SUCCESS
+    {
+        return Err(viewd_errors::NOT_ADMITTED);
+    }
+    match procmgr_labels::IdentityAnswer::decode(&reply).ok_or(viewd_errors::IO_ERROR)?
+    {
+        procmgr_labels::IdentityAnswer::Unrecorded => Ok(None),
+        procmgr_labels::IdentityAnswer::Recorded(record) => Ok(Some(Identity {
+            pin: record.pin,
+            seal_hash: record.seal_hash,
+            identifier: record.identifier.to_vec(),
+            entry: record.entry.to_vec(),
+            flags: record.flags,
+        })),
+    }
+}
+
+/// The manifest of the app whose store directory is `directory`, read by
+/// procmgr under the seal `identity` records (`READ_APP_FILE`), so
+/// its bytes are those the verified seal commits.
+///
+/// # Errors
+///
+/// `MANIFEST_REFUSED` when procmgr refuses the read, its code logged, or
+/// the manifest is longer than `app_manifest::MANIFEST_MAX`; `IO_ERROR`
+/// when the directory is not reached, a call fails, or the run does not map.
+pub(super) fn read_manifest(
+    directory: &[u8],
+    identity: &Identity,
+    ipc_buf: *mut u64,
+) -> Result<Vec<u8>, u64>
+{
+    let cap = walk::directory(root_dir_cap(), directory, DIRECTORY_RIGHTS, ipc_buf)
+        .map_err(|_| viewd_errors::IO_ERROR)?;
+    let request = procmgr_labels::ReadAppFileRequest {
+        pin: identity.pin,
+        seal_hash: identity.seal_hash,
+        path: store::MANIFEST.as_bytes(),
+    };
+    let mut words = [0u64; procmgr_labels::READ_APP_FILE_MAX_WORDS];
+    let Some(count) = request.encode(&mut words)
+    else
+    {
+        let _ = syscall::cap_delete(cap);
+        return Err(viewd_errors::IO_ERROR);
+    };
+    let msg = IpcMessage::builder(procmgr_labels::READ_APP_FILE)
+        .words(0, words.get(..count).unwrap_or_default())
+        .cap(cap)
+        .build();
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
+    let reply = unsafe { ipc::ipc_call(startup_info().procmgr_endpoint, &msg, ipc_buf) };
+    // The directory cap is gone whatever the outcome: one the call moved has
+    // a stale handle, whose delete fails, and one a failed call left here is
+    // freed (docs/ipc-design.md § Message Format).
+    let _ = syscall::cap_delete(cap);
+    let reply = reply.map_err(|_| viewd_errors::IO_ERROR)?;
+    let answer = procmgr_labels::ReadVerifiedReply::decode(reply.words());
+    let (procmgr_errors::SUCCESS, Some(answer), &[run]) = (reply.label, answer, reply.caps())
+    else
+    {
+        delete_all(reply.caps());
+        std::os::seraph::log!(warn: "launch: the manifest's read was refused, code {:#x}", reply.label);
+        return Err(viewd_errors::MANIFEST_REFUSED);
+    };
+    let body = copy_run(run, &answer);
+    let _ = syscall::cap_delete(run);
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer; the run's
+    // cap is deleted above and nothing of it is mapped.
+    let released = unsafe {
+        fs_session::charged::release_regions(
+            startup_info().memmgr_endpoint,
+            &[answer.region],
+            ipc_buf,
+        )
+    };
+    if !released
+    {
+        std::os::seraph::log!(warn: "launch: a manifest's run was not given back");
+    }
+    body
+}
+
+/// The bytes of the run `run` a `READ_APP_FILE` reply `answer` describes,
+/// copied out of a read-only mapping of it.
+fn copy_run(run: u64, answer: &procmgr_labels::ReadVerifiedReply) -> Result<Vec<u8>, u64>
+{
+    let len = usize::try_from(answer.body_len).map_err(|_| viewd_errors::MANIFEST_REFUSED)?;
+    if len > app_manifest::MANIFEST_MAX
+    {
+        return Err(viewd_errors::MANIFEST_REFUSED);
+    }
+    let aspace = startup_info().self_aspace;
+    let pages = answer.pages;
+    let range = std::os::seraph::reserve_pages(pages).map_err(|_| viewd_errors::IO_ERROR)?;
+    let va = range.va_start();
+    // SAFETY: `range` is a fresh reservation owned here, VA no Rust object
+    // occupies.
+    let mapped =
+        unsafe { std::os::seraph::mem_map_funded(run, aspace, va, 0, pages, syscall::MAP_READ) };
+    let body = mapped.map_err(|_| viewd_errors::IO_ERROR).map(|()| {
+        // SAFETY: the run is mapped read-only at `va` for `pages` pages,
+        // which hold `body_len` bytes (procmgr's reply, and the mapping's
+        // success), and nothing writes it while the slice lives.
+        unsafe { core::slice::from_raw_parts(va as *const u8, len) }.to_vec()
+    });
+    if body.is_ok()
+    {
+        // SAFETY: as above; no reference into the span outlives the copy.
+        let _ = unsafe { syscall::mem_unmap(aspace, va, pages) };
+    }
+    std::os::seraph::unreserve_pages(range);
+    body
+}
+
+/// A copy of the handle or node cap `cap` for one request, which the request
+/// moves.
+fn copy(cap: u64) -> Result<u64, u64>
+{
+    syscall::cap_derive(cap, syscall::RIGHTS_EP_SEND).map_err(|_| viewd_errors::OUT_OF_MEMORY)
+}
+
+/// Call `ep` with `msg`, whose caps the call moves: those a failed call
+/// left here are deleted, as are those of the reply. procmgr's code when it
+/// refused, `IO_ERROR` when the call failed.
+fn call_moving(ep: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Result<(), u64>
+{
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
+    let reply = unsafe { ipc::ipc_call(ep, msg, ipc_buf) };
+    delete_all(msg.caps());
+    let reply = reply.map_err(|_| viewd_errors::IO_ERROR)?;
+    delete_all(reply.caps());
+    match reply.label
+    {
+        procmgr_errors::SUCCESS => Ok(()),
+        code => Err(code),
+    }
+}
+
+/// What an install stages for the child: its root, a node cap on the launch
+/// view's root, its bundle, the root of its own app tree, and its job badge,
+/// each moved by the install.
+#[derive(Clone, Copy)]
+pub(super) struct Staged
+{
+    /// The launch view's root.
+    pub(super) root: u64,
+    /// The app's bundle.
+    pub(super) bundle: u64,
+    /// The job badge, granted as `viewd_labels::JOB_NAME`.
+    pub(super) job: u64,
+}
+
+/// Install the view `staged` of the child `launcher` names on `installer`
+/// (`INSTALL_VIEW`), binding the observer `correlator` on the event queue
+/// `queue` before the commit, so no install is committed whose end goes
+/// unposted. Every cap of `staged` is gone afterwards.
+///
+/// # Errors
+///
+/// `INSTALL_REFUSED` when procmgr refuses a round or the observer, its code
+/// logged, after the install is aborted; `OUT_OF_MEMORY` when a copy of
+/// the launcher cannot be made.
+pub(super) fn install(
+    installer: u64,
+    launcher: u64,
+    staged: Staged,
+    (queue, correlator): (u64, u64),
+    ipc_buf: *mut u64,
+) -> Result<(), u64>
+{
+    let Staged { root, bundle, job } = staged;
+    let opened = copy(launcher).and_then(|child| {
+        let msg = procmgr_labels::install_open(child, Some(root), None, Some(bundle));
+        call_moving(installer, &msg, ipc_buf)
+    });
+    if let Err(code) = opened
+    {
+        delete_all(&[root, bundle, job]);
+        return Err(refused("the open", code));
+    }
+    let names: [&[u8]; 1] = [ipc::viewd_labels::JOB_NAME.as_bytes()];
+    let outcome = copy(launcher)
+        .and_then(|child| {
+            let msg = procmgr_labels::install_grants(child, &names, &[job]);
+            if msg.is_none()
+            {
+                delete_all(&[child, job]);
+            }
+            let msg = msg.ok_or(viewd_errors::OUT_OF_MEMORY)?;
+            call_moving(installer, &msg, ipc_buf).map_err(|code| refused("the grants", code))
+        })
+        .and_then(|()| observe(launcher, queue, correlator, ipc_buf))
+        .and_then(|()| {
+            let child = copy(launcher)?;
+            let msg = procmgr_labels::install_step(child, procmgr_labels::INSTALL_COMMIT);
+            call_moving(installer, &msg, ipc_buf).map_err(|code| refused("the commit", code))
+        });
+    if outcome.is_err()
+        && let Ok(child) = copy(launcher)
+    {
+        let msg = procmgr_labels::install_step(child, procmgr_labels::INSTALL_ABORT);
+        let _ = call_moving(installer, &msg, ipc_buf);
+    }
+    outcome
+}
+
+/// Log procmgr's refusal `code` of the install's step `what`, and return
+/// the code a launch answers it with.
+fn refused(what: &str, code: u64) -> u64
+{
+    if code == viewd_errors::OUT_OF_MEMORY || code == viewd_errors::IO_ERROR
+    {
+        return code;
+    }
+    std::os::seraph::log!(warn: "launch: procmgr refused {what} of an install, code {code:#x}");
+    viewd_errors::INSTALL_REFUSED
+}
+
+/// `OBSERVE` on the handle `handle`: procmgr posts the end of the process
+/// it names, or of the job when it names a job's first process, to the
+/// queue `queue`, tagged `correlator`.
+fn observe(handle: u64, queue: u64, correlator: u64, ipc_buf: *mut u64) -> Result<(), u64>
+{
+    let post = syscall::cap_derive(queue, syscall::RIGHTS_EQ_POST)
+        .map_err(|_| viewd_errors::OUT_OF_MEMORY)?;
+    let msg = IpcMessage::builder(procmgr_labels::OBSERVE)
+        .word(0, correlator)
+        .cap(post)
+        .build();
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
+    let reply = unsafe { ipc::ipc_call_timeout(handle, &msg, ipc_buf, CALL_TIMEOUT_MS) };
+    delete_all(&[post]);
+    let reply = reply.map_err(|_| refused("the observer", viewd_errors::INSTALL_REFUSED))?;
+    delete_all(reply.caps());
+    match reply.label
+    {
+        procmgr_errors::SUCCESS => Ok(()),
+        code => Err(refused("the observer", code)),
+    }
+}

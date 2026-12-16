@@ -1524,6 +1524,7 @@ dependencies = [
 name = "viewd"
 version = "0.1.6"
 dependencies = [
+ "app-manifest",
  "crypto",
  "fs-session",
  "ipc",
@@ -1553,6 +1554,7 @@ dependencies = [
 name = "viewd-compose"
 version = "0.1.6"
 dependencies = [
+ "app-manifest",
  "objsig",
 ]
 

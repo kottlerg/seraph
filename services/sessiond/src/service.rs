@@ -19,7 +19,7 @@ use std::time::Duration;
 use ipc::badge::Rights;
 use ipc::gate::Admitted;
 use ipc::procmgr_labels::{OBSERVE_CAUSE_EXITED, OBSERVE_EVENT_END, ObserverEvent};
-use ipc::procmgr_process_state::EXITED;
+use ipc::procmgr_process_state::has_ended;
 use ipc::{IpcMessage, procmgr_labels, sessiond_labels as sl, vfsd_errors};
 use sessiond_config::launch::{Budget, LeaderCreate};
 use sessiond_config::profile::Start;
@@ -756,7 +756,7 @@ impl Sessiond
         // view to hang up, and a full queue may have dropped one the resync,
         // which visits filled-in entries alone, could not find: ask procmgr.
         let view_exited =
-            calls::query_process(made.view.handle).is_some_and(|(state, _)| state == EXITED);
+            calls::query_process(made.view.handle).is_some_and(|(state, _)| has_ended(state));
         if let Err(code) = marked
         {
             self.end_session(key, "its leader's tree was not configured");
@@ -1507,7 +1507,7 @@ impl Sessiond
         }
     }
 
-    /// End every session whose leader procmgr reports exited, and hang up
+    /// End every session whose leader procmgr reports ended, and hang up
     /// every session whose view service it does: the deaths a full queue
     /// dropped.
     fn resync(&self)
@@ -1528,7 +1528,7 @@ impl Sessiond
                 .map_or((0, 0), |s| (s.handle, s.view.handle));
             let exited = |handle: u64| {
                 handle != 0
-                    && calls::query_process(handle).is_some_and(|(state, _)| state == EXITED)
+                    && calls::query_process(handle).is_some_and(|(state, _)| has_ended(state))
             };
             if exited(handle)
             {

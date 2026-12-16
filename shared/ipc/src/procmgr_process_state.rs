@@ -74,6 +74,16 @@ mod proofs
     }
 }
 
+/// Whether `state`, procmgr's `QUERY_PROCESS` answer on the handle of a
+/// process the caller started, says the process has ended: [`EXITED`], or
+/// [`UNKNOWN`], which that handle answers once procmgr no longer holds the
+/// reaped process's record.
+#[must_use]
+pub const fn has_ended(state: u64) -> bool
+{
+    core::matches!(state, EXITED | UNKNOWN)
+}
+
 #[cfg(test)]
 mod tests
 {
@@ -100,5 +110,14 @@ mod tests
             assert_eq!(process_reason(Some((state, FAULT)), 0), 0);
         }
         assert_eq!(process_reason(None, FAULT), FAULT);
+    }
+
+    // Defect caught: a process whose record procmgr no longer holds read as
+    // running, so the holder of its handle never learns that it ended.
+    #[test]
+    fn a_dropped_record_is_an_end()
+    {
+        assert!(has_ended(EXITED) && has_ended(UNKNOWN));
+        assert!(!has_ended(ALIVE) && !has_ended(CREATED));
     }
 }

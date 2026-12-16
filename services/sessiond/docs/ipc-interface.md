@@ -30,20 +30,22 @@ sessiond serves four endpoints, each with a gate table of its own:
 - **The bootstrap endpoint**, which sessiond creates at start and the service threads receive on
   through the same wait set as the service endpoint. Its only SENDs are the per-session ones
   sessiond derives, of the client kind with no right and the session's bootstrap identity
-  (`sessiond_table::bootstrap_identity`), and the copy of each that procmgr installs as the
-  session's leader's creator endpoint (`CONFIGURE_CREATOR`, protocol `CREATOR_ROUNDS_NAMED`).
-  On it the leader takes its named rounds (`ipc::bootstrap`, named rounds): each request is
+  (`sessiond_table::bootstrap_identity`), and the copy of each that procmgr installs as the creator
+  endpoint of the session's program leader (`CONFIGURE_CREATOR`, protocol `CREATOR_ROUNDS_NAMED`).
+  On it a program leader takes its named rounds (`ipc::bootstrap`, named rounds): each request is
   answered at once with the next window of up to `MSG_CAP_SLOTS_MAX` of sessiond's named entries,
   then the session's vfsd root (`VFSD_ROOT_NAME`, § Opening a session) and a SEND on its view
   service's request endpoint badged as a resolver (`viewd_labels::RESOLVER_NAME`), and, last, the
   session's capabilities on server-session endpoints: the receive side of each endpoint its profile
   declares, under `:<endpoint>`, then a SEND badged for the session on each endpoint its profile
   uses, under `<profile>:<endpoint>` (README.md § Server endpoints). Each cap is a derived copy, and
-  the last round is marked `DONE`. sessiond then revokes and deletes the
-  session's SEND, which removes the leader's copy. A request whose badge names no session with
-  rounds left is answered `bootstrap_errors::NO_CHILD`. A started leader whose rounds have not
-  ended by `LEADER_ROUND_DEADLINE_MS` is ended with its session. The endpoint does not persist
-  across a restart, which ends every session.
+  the last round is marked `DONE`. sessiond then revokes and deletes the session's SEND, which
+  removes the leader's copy. A request whose badge names no session with rounds left is answered
+  `bootstrap_errors::NO_CHILD`. A started leader whose rounds have not ended by
+  `LEADER_ROUND_DEADLINE_MS` is ended with its session. An app leader has no such SEND, takes no
+  rounds and is under no round deadline: it receives sessiond's named entries and the resolver by
+  name in the granted table of its view's install (§ Opening a session). The endpoint does not
+  persist across a restart, which ends every session.
 - **The view round endpoint**, which sessiond creates at start and the view round thread, its one
   receiver, serves. Its only SENDs are those sessiond derives for each session's view service, of
   the client kind with no right and the session's bootstrap identity, which procmgr installs as the
@@ -115,17 +117,23 @@ its operator SEND (`sessiond.operator`, or `sessiond.console` for the local cons
 
 1. `OPEN_SESSION` with its nonce, the name of the image profile it opens, and a POST cap on an
    event queue of its own, the leader's death relay. sessiond makes the session's budget nodes,
-   creates the leader the profile names, suspended, opens the session's vfsd endpoint and mints
-   its root of vfsd's tree at `/` on it ([vfsd IPC Interface](../../vfsd/docs/vfs-ipc-interface.md)
-   § Session minter), which the leader receives by name in its rounds, starts the session's view
-   service and composes its view (`INIT`, [viewd IPC Interface](../../viewd/docs/ipc-interface.md)),
+   opens the session's vfsd endpoint and mints its root of vfsd's tree at `/` on it
+   ([vfsd IPC Interface](../../vfsd/docs/vfs-ipc-interface.md) § Session minter), starts the
+   session's view service and composes its view (`INIT`,
+   [viewd IPC Interface](../../viewd/docs/ipc-interface.md)), then creates the leader the profile
+   names, suspended: a program by path, which receives the vfsd root by name in its rounds; or an
+   app's entry, which sessiond resolves on the view service (`RESOLVE_APP`), creates through
+   procmgr's `CREATE_FROM_APP` and installs the view of (`INSTALL_VIEW`), its root being its view
+   and no vfsd root given: an app leader takes no named rounds, and receives sessiond's named
+   entries and the resolver by name in the granted table `INSTALL_VIEW` gives it. sessiond then
    marks the leader a job root with procmgr's `CONFIGURE_TREE`, keeping the job root, and replies
    the key.
 2. `SESSION_STDIO` once per stream (stdin, stdout, stderr), with the key, the direction, the ring
    capacity and the ring's three caps, which sessiond installs on the leader with procmgr's
    `CONFIGURE_PIPE` ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md)).
-3. `START_SESSION` with the key: sessiond hands the leader the root of the session's view and
-   starts it.
+3. `START_SESSION` with the key: sessiond hands a program leader the root of the session's view
+   (`CONFIGURE_NAMESPACE`) and starts it, and starts an app leader, whose view it installed at its
+   create.
 
 The relay reports the leader's end: procmgr posts it once, after it has torn the leader down, with
 the leader's exit reason, its fault, or `EXIT_KILLED` for a destroy. sessiond ends the session

@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use objsig::app::{self, AppError, Contents, Line, Listing, Seal, Set, store};
 use svctest_fixtures::apps::{self as catalogue, AppDefect, TestSet};
+use svctest_fixtures::statements;
 
 use super::test_sets::{PLACES, Place};
 use super::{IMAGE_SET, IMAGE_STORE, app_directory};
@@ -360,6 +361,30 @@ pub fn check(volume: &Volume<'_>, holds: &dyn Fn(&str) -> bool, fixtures: Fixtur
         else if present
         {
             found.push(format!("{set}: a test set the image's kind does not hold"));
+        }
+    }
+    // The pack writes the test statement's machine set only when the
+    // identity holds the machine test root too (`super::statements`), so it
+    // is checked where it lies.
+    let machine_set = format!("{}/{}", statements::CONFIG_DIR, statements::SET_NAME);
+    let machine_store = statements::STORE_DIR;
+    if volume.files.contains_key(&machine_set) || volume.dirs.contains(machine_store)
+    {
+        if holds(&machine_set)
+        {
+            check_set(
+                volume,
+                &machine_set,
+                machine_store,
+                Fixtures::None,
+                &mut found,
+            );
+        }
+        else
+        {
+            found.push(format!(
+                "{machine_set}: a test statement the image's kind does not hold"
+            ));
         }
     }
     ensure!(

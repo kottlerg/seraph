@@ -530,6 +530,18 @@ pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
          services' state directories",
     ),
     (
+        "data/machine/config/",
+        Layer::Services,
+        Role::Test,
+        "the test statement, which svctest's procmgr_trust phase opens",
+    ),
+    (
+        "data/machine/apps/",
+        Layer::Services,
+        Role::Test,
+        "the machine store of the test statement's machine app",
+    ),
+    (
         "data/machine/state/crasher-boot/",
         Layer::Services,
         Role::Test,
@@ -585,6 +597,12 @@ pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
         Layer::Services,
         Role::Test,
         "the services layer's fixtures",
+    ),
+    (
+        "system/tests/statements/",
+        Layer::Services,
+        Role::Test,
+        "the statements procmgr refuses, which svctest's procmgr_trust phase opens",
     ),
     (
         "system/tests/drivers/",

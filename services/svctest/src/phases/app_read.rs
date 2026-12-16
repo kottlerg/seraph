@@ -62,12 +62,14 @@ pub fn phases() -> &'static [Phase]
     }]
 }
 
-/// The row of an app in the fixtures set, copied out.
+/// The row of an app in a set, copied out, and the store that holds it.
 #[derive(Clone, Copy)]
 pub(crate) struct App
 {
     pub(crate) pin: Pin,
     pub(crate) seal_hash: Digest,
+    /// The install path of the store the app's directory lies in.
+    pub(crate) store: &'static str,
 }
 
 /// The fixtures set's body, verified in the configuration role.
@@ -87,6 +89,7 @@ pub(crate) fn row(set: &Set<'_>, identifier: &str) -> Option<App>
     let copy = |row: Row<'_>| App {
         pin: *row.pin,
         seal_hash: *row.seal_hash,
+        store: TestSet::Fixtures.store_path(),
     };
     match set.locate(identifier.as_bytes())
     {
@@ -104,26 +107,27 @@ pub(crate) fn row(set: &Set<'_>, identifier: &str) -> Option<App>
     }
 }
 
-/// The install path of the store directory `app`'s seal hash names.
+/// The install path of the directory `app`'s seal hash names in its store.
 pub(crate) fn directory_path(app: &App) -> String
 {
     let name = store::directory_name(&app.seal_hash);
     let name = core::str::from_utf8(&name).expect("app read: a directory name is hex");
-    format!("{}/{name}", TestSet::Fixtures.store_path())
+    format!("{}/{name}", app.store)
 }
 
-/// A file procmgr read for this process, until it is released.
-struct AppFile
+/// A file procmgr read for this process, until it is released: the reply
+/// of a read that answers as `READ_VERIFIED` does, and the run's cap.
+pub(super) struct AppFile
 {
-    reply: procmgr_labels::ReadVerifiedReply,
-    cap: u64,
+    pub(super) reply: procmgr_labels::ReadVerifiedReply,
+    pub(super) cap: u64,
 }
 
 impl AppFile
 {
     /// The body procmgr returned, copied out of a read-only mapping of the
     /// run.
-    fn body(&self) -> Vec<u8>
+    pub(super) fn body(&self) -> Vec<u8>
     {
         let aspace = startup_info().self_aspace;
         let pages = self.reply.pages;

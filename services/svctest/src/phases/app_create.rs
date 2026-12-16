@@ -209,6 +209,12 @@ pub(super) struct Reply
 
 impl Reply
 {
+    /// procmgr's reply label.
+    pub(super) fn label(&self) -> u64
+    {
+        self.label
+    }
+
     /// The caps the reply carried.
     pub(super) fn caps(&self) -> &[u64]
     {
@@ -1502,30 +1508,7 @@ enum Loaded
 /// fixture that loads what `loaded` says. The number of seals the pass verified.
 fn launch_all(set: &Set<'_>, apps: &Apps, views: Views, loaded: Loaded) -> usize
 {
-    let launches = [
-        (apps.identity, IDENTITY_APP, IDENTITY_ENTRY),
-        (apps.second, SECOND_APP, SECOND_ENTRY),
-        (apps.hidden, HIDDEN_APP, SHOWN_ENTRY),
-    ];
-    let mut verified: usize = 0;
-    for (app, identifier, entry) in launches
-    {
-        let launch = Launch {
-            app,
-            identifier,
-            entry,
-        };
-        let reply = create_app(&app, &launch.target(), 0, None, &[]);
-        let handle = created(&reply, identifier);
-        expect_identity(
-            handle,
-            procmgr_labels::IDENTITY_OF_APP,
-            Some((&launch, procmgr_labels::IDENTITY_RECORDED)),
-            identifier,
-        );
-        discard(&reply, identifier);
-        verified = verified.saturating_add(1);
-    }
+    let mut verified = launch_signed(apps);
     let script = Launch {
         app: apps.script,
         identifier: SCRIPT_APP,
@@ -1586,6 +1569,38 @@ fn launch_all(set: &Set<'_>, apps: &Apps, views: Views, loaded: Loaded) -> usize
         {
             verified = verified.saturating_add(1);
         }
+    }
+    verified
+}
+
+/// The first part of [`launch_all`]: create the identity, second and hidden
+/// launch apps, assert each one's identity and destroy it. The number of seals
+/// the creates verified.
+fn launch_signed(apps: &Apps) -> usize
+{
+    let launches = [
+        (apps.identity, IDENTITY_APP, IDENTITY_ENTRY),
+        (apps.second, SECOND_APP, SECOND_ENTRY),
+        (apps.hidden, HIDDEN_APP, SHOWN_ENTRY),
+    ];
+    let mut verified: usize = 0;
+    for (app, identifier, entry) in launches
+    {
+        let launch = Launch {
+            app,
+            identifier,
+            entry,
+        };
+        let reply = create_app(&app, &launch.target(), 0, None, &[]);
+        let handle = created(&reply, identifier);
+        expect_identity(
+            handle,
+            procmgr_labels::IDENTITY_OF_APP,
+            Some((&launch, procmgr_labels::IDENTITY_RECORDED)),
+            identifier,
+        );
+        discard(&reply, identifier);
+        verified = verified.saturating_add(1);
     }
     verified
 }

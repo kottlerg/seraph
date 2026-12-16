@@ -1214,6 +1214,23 @@ its observer posted the job's end, and refuses the ended job's key and a key of 
 and that `DESTROY_PROCESS` on a handle naming the other job ends it; and the refusals of
 `CONFIGURE_TREE` after the commit, after a start, and on a process outside the session creator's
 tree.
+`procmgr_trust` (`OPEN_INDEX`, `READ_MEMBER`, `CLOSE_INDEX`, `TRUST_EXTEND` and
+`RELEASE_TREE_CREATOR`; § Label 54 to § Label 58 of procmgr's IPC interface) opens the test
+statement under `/data/machine/config/` (`svctest_fixtures::statements`;
+[xtask/README.md](../../xtask/README.md) § Apps and sets) under the build root's pin among another,
+checks the `sequence` and the pin the reply carries, reads the machine set back through the handle,
+and checks the refusals of a name the index does not hold (`NOT_IN_INDEX`), of the statement under
+another pin alone (`NOT_ADMITTED`), of the unsigned statement under `/system/tests/statements/`
+(`SIGNATURE_REFUSED`), and of a third handle (`LIMIT`). Through the fixture's relay, charged to a
+sub-node of svctest's, `TRUST_EXTEND` is refused `LIMIT` through a handle whose machine count is 0
+and `TRUST_REFUSED` on the statement whose trust file holds a root of the app and data roles, and
+through the test statement mints a tree creator over a set of one root, on which procmgr's request
+gate refuses `TRUST_EXTEND`. The machine app, sealed by that root alone, is refused
+`SIGNATURE_REFUSED` on svctest's own procmgr cap and on the fixture's session creator, and created
+on the tree creator, where its child creates it again and the grandchild reports its identity.
+Released, the tree creator is refused `INVALID_BADGE`, and so is a closed handle. An image without
+the test statement, whose identity holds no machine test root, skips the phase, and one without the
+fixture skips its relay checks.
 The sysroot placement of all of these is listed in [docs/testing.md § Sysroot
 layout](../../docs/testing.md#sysroot-layout).
 

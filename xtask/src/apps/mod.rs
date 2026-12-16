@@ -12,12 +12,14 @@
 //! Every pack writes the image store, `/system/apps/`, and the image set,
 //! `/system/config/apps.set` ([`pack_image`]), and the test sets under
 //! `/system/tests/apps/` with their stores and refusal fixtures
-//! ([`test_sets`]). A seal is signed in the app role under its identifier,
+//! ([`test_sets`]), and the test statement with the machine store and the
+//! refusal statements ([`statements`]). A seal is signed in the app role under its identifier,
 //! and a set in the configuration role under its install path
 //! (docs/signing.md § Signing).
 
 pub mod check;
 mod manifest;
+pub mod statements;
 pub mod test_sets;
 #[cfg(test)]
 mod tests;
@@ -50,20 +52,25 @@ pub const IMAGE_SET: &str = "system/config/apps.set";
 /// signing touches them.
 pub fn in_store(path: &Path) -> bool
 {
-    path.starts_with(IMAGE_STORE) || test_sets::in_test_store(path)
+    path.starts_with(IMAGE_STORE)
+        || test_sets::in_test_store(path)
+        || statements::in_machine_store(path)
 }
 
 /// Pack every app of a pack of `arch` into the sysroot at `sysroot`, signed
-/// by `signer`: the image store and set ([`pack_image`]) and the test sets
-/// ([`test_sets::pack_test_sets`]).
+/// by `signer`: the image store and set ([`pack_image`]), the test sets
+/// ([`test_sets::pack_test_sets`]) and the test statement
+/// ([`statements::write_statements`]).
 ///
 /// # Errors
 ///
-/// Those of [`pack_image`] and [`test_sets::pack_test_sets`].
+/// Those of [`pack_image`], [`test_sets::pack_test_sets`] and
+/// [`statements::write_statements`].
 pub fn pack_sysroot(signer: &Signer, sysroot: &Path, arch: crate::arch::Arch) -> Result<()>
 {
     pack_image(signer, sysroot)?;
     test_sets::pack_test_sets(signer, sysroot, arch)?;
+    statements::write_statements(signer, sysroot, arch)?;
     Ok(())
 }
 

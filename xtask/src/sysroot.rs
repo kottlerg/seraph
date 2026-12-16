@@ -544,6 +544,9 @@ pub fn install_rootfs(ctx: &BuildContext, arch: Arch) -> Result<()>
     keep.extend(crate::signing::signed_indexes(&ctx.sysroot));
     // The image set and its sub-listings, which every pack writes afresh.
     keep.extend(crate::apps::image_set_files(&ctx.sysroot));
+    // The test statement and the machine store, which every pack writes
+    // afresh.
+    keep.extend(crate::apps::statements::statement_files(&ctx.sysroot));
     for dir in EMPTY_DIRS
     {
         let dst = ctx.sysroot.join(dir);

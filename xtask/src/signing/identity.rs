@@ -22,7 +22,10 @@
 //!
 //! A generated identity's directory also holds `prefix-fixtures/`
 //! ([`FIXTURE_DIR`]): the seeds and chains of the two prefix fixture keys the
-//! test sets' refusal fixtures are signed with ([`FixtureKey`]).
+//! test sets' refusal fixtures are signed with ([`FixtureKey`]); and
+//! `machine-test-root/` ([`MACHINE_ROOT_DIR`]): the seed of the machine test
+//! root, which no store holds and which signs the test statement's machine app
+//! as the root of its trust file ([`MachineRoot`]).
 //!
 //! An absent or empty directory gets a local identity on first use
 //! ([`generate`]): a root and an intermediate generated on the build machine,
@@ -30,7 +33,7 @@
 //! and the root certifying the fixture intermediate, an app-only intermediate
 //! under the prefix `test.seraph.prefixed`, which certifies the two fixture
 //! keys; each seed discarded once it has certified, and a store listing that
-//! root with `LOCAL`.
+//! root with `LOCAL`; and beside them the machine test root.
 
 use std::fs;
 use std::io::Write;
@@ -60,6 +63,13 @@ pub const STORE_FILE: &str = "trust.store";
 
 /// The directory, inside the identity's, of the prefix fixture keys.
 pub const FIXTURE_DIR: &str = "prefix-fixtures";
+
+/// The directory, inside the identity's, of the machine test root's seed,
+/// [`MACHINE_ROOT_SEED`].
+pub const MACHINE_ROOT_DIR: &str = "machine-test-root";
+
+/// The machine test root's seed file in [`MACHINE_ROOT_DIR`].
+const MACHINE_ROOT_SEED: &str = "root.seed";
 
 /// The label of a generated local root's anchor.
 const LOCAL_LABEL: &str = "local build root";
@@ -207,6 +217,36 @@ impl FixtureSigner
     }
 }
 
+/// The machine test root: a key no store holds and no certificate names,
+/// which signs records directly as a root. The test statement's trust file
+/// holds it (`crate::apps::statements`), so it counts only in a process tree
+/// given that statement's roots (docs/signing.md § Scopes), and it seals the
+/// statement's machine app.
+pub struct MachineRoot
+{
+    seed: Seed,
+    public: Box<PublicKey>,
+}
+
+impl MachineRoot
+{
+    /// The root's public key.
+    pub fn public_key(&self) -> &PublicKey
+    {
+        &self.public
+    }
+
+    /// Its signature of `message`. The caller verifies it.
+    ///
+    /// # Errors
+    ///
+    /// When the signature cannot be made.
+    pub fn sign(&self, message: &[u8]) -> Result<Box<Signature>>
+    {
+        self.seed.sign(message).map(Box::new)
+    }
+}
+
 /// A loaded signing identity.
 pub struct Identity
 {
@@ -222,6 +262,9 @@ pub struct Identity
     /// directory holds them: always in an identity xtask generated, perhaps
     /// not in one a deployer provides.
     fixtures: Option<[FixtureSigner; 2]>,
+    /// The machine test root, when the directory holds it: always in an
+    /// identity xtask generated, perhaps not in one a deployer provides.
+    machine_root: Option<MachineRoot>,
 }
 
 impl std::fmt::Debug for Identity
@@ -315,6 +358,7 @@ impl Identity
             None => KeySource::Seed(load_seed(dir, work_tree, &public)?),
         };
         let fixtures = load_fixtures(dir, work_tree)?;
+        let machine_root = load_machine_root(dir, work_tree)?;
         Ok(Self {
             key,
             public,
@@ -322,7 +366,14 @@ impl Identity
             intermediate,
             store,
             fixtures,
+            machine_root,
         })
+    }
+
+    /// The machine test root; `None` when the directory holds none.
+    pub fn machine_root(&self) -> Option<&MachineRoot>
+    {
+        self.machine_root.as_ref()
     }
 
     /// The prefix fixture key `key`; `None` when the directory holds no
@@ -458,6 +509,26 @@ fn load_fixtures(dir: &Path, work_tree: &Path) -> Result<Option<[FixtureSigner; 
         load(FixtureKey::Inside)?,
         load(FixtureKey::Elsewhere)?,
     ]))
+}
+
+/// The machine test root in `dir`'s [`MACHINE_ROOT_DIR`]; `None` when the
+/// directory is absent.
+///
+/// # Errors
+///
+/// When the directory lies inside `work_tree`, or its seed is missing or
+/// does not hold 64 bytes.
+fn load_machine_root(dir: &Path, work_tree: &Path) -> Result<Option<MachineRoot>>
+{
+    let root = dir.join(MACHINE_ROOT_DIR);
+    if !root.exists()
+    {
+        return Ok(None);
+    }
+    refuse_inside(&root, work_tree)?;
+    let seed = Seed(*read_exact::<SEED_LEN>(&root.join(MACHINE_ROOT_SEED))?);
+    let public = Box::new(seed.public_key());
+    Ok(Some(MachineRoot { seed, public }))
 }
 
 /// Run the external signer `program` on `message`.
@@ -612,21 +683,23 @@ pub fn generate_chain(
 }
 
 /// The files of a local identity: the seed, the chain's certificates, the
-/// store, and the prefix fixture keys' seeds and chains, when the chain has
-/// them.
+/// store, and, when the chain has them, the prefix fixture keys' seeds and
+/// chains and the machine test root's seed.
 struct LocalFiles
 {
     seed: Seed,
     certificates: Vec<u8>,
     store: Vec<u8>,
     fixtures: Vec<(FixtureKey, Seed, Vec<u8>)>,
+    machine_root: Option<Seed>,
 }
 
 /// What the chain of a generated local identity grants: the roles of the
 /// root's anchor and of both certificates, the identifier prefix of the
 /// intermediate's certificate and of the signing key's (docs/signing.md
 /// § Certificate Format, Prefix), and whether the root also certifies the
-/// fixture intermediate and it the prefix fixture keys ([`FixtureKey`]).
+/// fixture intermediate and it the prefix fixture keys ([`FixtureKey`]),
+/// beside which the identity holds the machine test root ([`MachineRoot`]).
 #[derive(Clone, Copy, Debug)]
 pub struct ChainSpec<'a>
 {
@@ -636,14 +709,16 @@ pub struct ChainSpec<'a>
     pub intermediate_prefix: &'a [u8],
     /// The prefix of the signing key's certificate.
     pub signer_prefix: &'a [u8],
-    /// Whether the identity holds the prefix fixture keys.
+    /// Whether the identity holds the prefix fixture keys and the machine
+    /// test root.
     pub fixtures: bool,
 }
 
 impl ChainSpec<'static>
 {
     /// A build's identity: every role, no prefix, since a certificate whose
-    /// usage holds a role but app carries none, and the prefix fixture keys.
+    /// usage holds a role but app carries none, the prefix fixture keys and
+    /// the machine test root.
     pub const BUILD: Self = Self {
         roles: RoleSet::ALL,
         intermediate_prefix: b"",
@@ -684,8 +759,8 @@ impl<'a> ChainSpec<'a>
 /// asks for them, the root also certifies the fixture intermediate, for the
 /// app role alone under [`FixtureKey::Inside`]'s prefix, and it each
 /// [`FixtureKey`] for the app role alone under the key's prefix, from six
-/// seeds more. The seed of each key that certifies is dropped once it has
-/// certified.
+/// seeds more, and the machine test root is drawn from two seeds after them.
+/// The seed of each key that certifies is dropped once it has certified.
 ///
 /// # Errors
 ///
@@ -723,13 +798,16 @@ fn local_identity(spec: &ChainSpec<'_>, fill: &mut dyn FnMut(&mut [u8; 32])) -> 
     ]
     .concat();
     drop(intermediate);
-    let fixtures = if spec.fixtures
+    let (fixtures, machine_root) = if spec.fixtures
     {
-        fixture_keys(&root, &root_key, fill)?
+        (
+            fixture_keys(&root, &root_key, fill)?,
+            Some(Seed::drawn(fill)),
+        )
     }
     else
     {
-        Vec::new()
+        (Vec::new(), None)
     };
     drop(root);
     let anchor = AnchorSpec {
@@ -753,6 +831,7 @@ fn local_identity(spec: &ChainSpec<'_>, fill: &mut dyn FnMut(&mut [u8; 32])) -> 
         certificates,
         store,
         fixtures,
+        machine_root,
     })
 }
 
@@ -873,6 +952,12 @@ fn write_identity(staging: &Path, files: &LocalFiles) -> Result<()>
             write_new(&fixtures.join(format!("{}.seed", key.stem())), &seed.0)?;
             write_new(&fixtures.join(format!("{}.cert", key.stem())), certificates)?;
         }
+    }
+    if let Some(seed) = &files.machine_root
+    {
+        let root = staging.join(MACHINE_ROOT_DIR);
+        create_private_dir(&root)?;
+        write_new(&root.join(MACHINE_ROOT_SEED), &seed.0)?;
     }
     Ok(())
 }
@@ -1025,7 +1110,24 @@ mod tests
         let root = scratch("generate");
         let dir = root.join("keys");
         let first = Identity::load(&dir, None, &work_tree(), &mut counter(1)).unwrap();
-        assert_eq!(names(&dir), [FIXTURE_DIR, CERT_FILE, SEED_FILE, STORE_FILE]);
+        assert_eq!(
+            names(&dir),
+            [
+                MACHINE_ROOT_DIR,
+                FIXTURE_DIR,
+                CERT_FILE,
+                SEED_FILE,
+                STORE_FILE
+            ]
+        );
+        // The machine test root's seed, drawn after the fixture keys', and
+        // the store holds no anchor of its key.
+        let mut machine = [13u8; SEED_LEN];
+        machine[32..].fill(14);
+        assert_eq!(
+            fs::read(dir.join(MACHINE_ROOT_DIR).join(MACHINE_ROOT_SEED)).unwrap(),
+            machine
+        );
         // The fixture keys' seeds and chains, and not the fixture
         // intermediate's seed.
         assert_eq!(
@@ -1071,9 +1173,15 @@ mod tests
         drawn[32..].fill(6);
         assert_eq!(fs::read(dir.join(SEED_FILE)).unwrap(), drawn);
 
+        let machine_key = first.machine_root().unwrap().public_key();
+        assert!(store.anchor(&key_id(machine_key)).is_none());
+        let signature = first.machine_root().unwrap().sign(b"message").unwrap();
+        composite::verify(machine_key, b"message", &signature).unwrap();
+
         let again = Identity::load(&dir, None, &work_tree(), &mut no_draw).unwrap();
         assert_eq!(again.public_key(), first.public_key());
         assert_eq!(again.store(), first.store());
+        assert_eq!(again.machine_root().unwrap().public_key(), machine_key);
         let _ = fs::remove_dir_all(&root);
     }
 

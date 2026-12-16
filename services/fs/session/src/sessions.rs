@@ -449,6 +449,17 @@ impl<I: PageSource> Sessions<I>
         Some(self.sessions.id_of(session))
     }
 
+    /// The charge-only handle of the session `id` names, through which its
+    /// pages are charged: a driver charges what else a request of the session
+    /// costs it through the same handle (`charged::request_page`). The handle
+    /// stays the session's, deleted at its end; `None` when it is not live.
+    #[must_use]
+    pub fn charge_handle(&self, id: u64) -> Option<u64>
+    {
+        let l = self.session(id).ok()?;
+        Some(self.sessions.session_fields(l).charge_cap)
+    }
+
     /// Add `grant` to the session `id` names as another page.
     ///
     /// # Errors

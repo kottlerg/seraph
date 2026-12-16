@@ -6,13 +6,14 @@
 //! IPC labels for the view service (`viewd`), the per-session namespace
 //! server (`services/viewd/README.md`).
 //!
-//! The view service serves three endpoints, apart: the namespace endpoint, on
-//! which every node cap of the session's view outside its in-memory trees
-//! is minted, the request
+//! The view service serves four endpoints, apart: the namespace endpoint, on
+//! which every node cap of the session's view outside its in-memory and app
+//! trees is minted, the request
 //! endpoint, on which sessiond initialises the view ([`INIT`]) and a launcher
-//! resolves a command name ([`RESOLVE_COMMAND`]), and the tmpfs endpoint, on
+//! resolves a command name ([`RESOLVE_COMMAND`]), the tmpfs endpoint, on
 //! which a tmpfs thread serves the fs-driver protocol for the session's
-//! in-memory trees. Every request on the first two is
+//! in-memory trees, and the apps endpoint ([`APPS_NAME`]), on which a thread
+//! serves the view's app trees read-only. Every request on the first two is
 //! checked against one request-gate table, [`TABLE`] (`crate::gate`), before
 //! a handler sees it, and an admitted request of the other endpoint's
 //! operations is refused there too ([`ViewOp::endpoint`]). Its badges are in
@@ -66,6 +67,11 @@ pub const NAMESPACE_NAME: &str = "viewd.namespace";
 /// on which it receives the fs-driver protocol's requests for its in-memory
 /// trees and from which it mints their node, open and session caps.
 pub const TMPFS_NAME: &str = "viewd.tmpfs";
+/// The name under which sessiond gives the view service its apps endpoint,
+/// on which it receives the fs-driver protocol's requests for the view's app
+/// trees (`/apps/<identifier>`) and from which it mints their node, open
+/// and session caps.
+pub const APPS_NAME: &str = "viewd.apps";
 /// The name under which a session's leader finds, in its named bootstrap
 /// rounds, a SEND of the [`RESOLVER`] kind on its view service's request
 /// endpoint.

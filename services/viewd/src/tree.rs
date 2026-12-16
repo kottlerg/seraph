@@ -8,11 +8,12 @@
 //! entries' caps (services/viewd/docs/view.md).
 //!
 //! viewd's own nodes are the root, `/apps`, `/commands` with a file per
-//! name, and `/settings`. Every other entry is forwarded: an app's store
-//! directory and `/system` and `/programs` from the session's vfsd root,
-//! `/files` and the settings directories from the owner root, and `/temp`,
-//! `/runtime` and `/scratch` to the roots of the tmpfs trees
-//! (`crate::tmpfs`). An entry's
+//! name, and `/settings`. Every other entry is forwarded: `/system` and
+//! `/programs` from the session's vfsd root, `/files` and the settings
+//! directories from the owner root, `/temp`, `/runtime` and `/scratch` to
+//! the roots of the tmpfs trees (`crate::tmpfs`), and an app's entry to the
+//! root of its app tree, served from its store directory
+//! (`crate::apps`). An entry's
 //! cap is walked to when a walk first reaches it, outside every lock, and
 //! held until a forward to it fails as stale, when it is dropped and walked
 //! to again.
@@ -31,6 +32,7 @@ use namespace_protocol::{
 use syscall_abi::SyscallError;
 use viewd_compose::{SETTINGS_COMMON, View};
 
+use crate::apps::Apps;
 use crate::tmpfs::Tmpfs;
 use crate::tmpfs::pages::{RUNTIME, SCRATCH, TEMP};
 use crate::walk::{self, CALL_TIMEOUT_MS, Unreached};
@@ -126,6 +128,8 @@ pub(crate) struct Viewd
     /// The tmpfs backend, whose trees' roots `/temp`, `/runtime` and
     /// `/scratch` are.
     tmpfs: &'static Tmpfs,
+    /// The apps backend, whose trees' roots the `/apps/<identifier>` are.
+    apps: &'static Apps,
     /// The forwarded entries' caps walked to so far.
     forwards: Mutex<Vec<Arc<Held>>>,
 }
@@ -134,12 +138,12 @@ impl Viewd
 {
     /// The view `view` of sets whose store directories are `stores`, with
     /// `flags` and the owner root `owner`, served on `namespace`, its
-    /// in-memory trees `tmpfs`'s.
+    /// in-memory trees `tmpfs`'s and its app trees `apps`'s.
     pub(crate) const fn new(
         view: View,
         stores: Vec<Vec<u8>>,
         flags: u64,
-        (owner, tmpfs): (Option<u64>, &'static Tmpfs),
+        (owner, tmpfs, apps): (Option<u64>, &'static Tmpfs, &'static Apps),
         namespace: u64,
     ) -> Self
     {
@@ -150,6 +154,7 @@ impl Viewd
             owner,
             namespace,
             tmpfs,
+            apps,
             forwards: Mutex::new(Vec::new()),
         }
     }
@@ -224,7 +229,8 @@ impl Viewd
     }
 
     /// Walk to `target`'s directory: a tmpfs tree's is its root, a node cap
-    /// minted on the tmpfs endpoint.
+    /// minted on the tmpfs endpoint, and an app's the root of its app tree, a
+    /// node cap minted on the apps endpoint.
     fn walk_to(&self, target: Target, ipc_buf: *mut u64) -> Result<u64, Unreached>
     {
         let root = std::os::seraph::root_dir_cap();
@@ -234,11 +240,7 @@ impl Viewd
             Target::Temp => tree(TEMP),
             Target::Runtime => tree(RUNTIME),
             Target::Scratch => tree(SCRATCH),
-            Target::App(index) =>
-            {
-                let path = self.app_directory(index).ok_or(Unreached::Absent)?;
-                walk::directory(root, &path, READ_ONLY, ipc_buf)
-            }
+            Target::App(index) => self.apps.root(index, READ_ONLY).ok_or(Unreached::Absent),
             Target::System => walk::directory(root, SYSTEM_PATH, READ_ONLY, ipc_buf),
             Target::Programs => walk::directory(root, PROGRAMS_PATH, READ_ONLY, ipc_buf),
             Target::Files =>

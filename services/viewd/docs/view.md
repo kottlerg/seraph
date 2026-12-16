@@ -39,7 +39,7 @@ by the seal hash's 128 lowercase hex digits.
 |---|---|---|---|
 | `/` | the view's root | every right but `ADMIN` | the view |
 | `/apps` | the view's | read-only | the apps of the view, by identifier |
-| `/apps/<identifier>` | forwarded | read-only (`LOOKUP`, `READDIR`, `STAT`, `READ`, `EXEC`) | the app's store directory, from the session's vfsd root |
+| `/apps/<identifier>` | forwarded | read-only (`LOOKUP`, `READDIR`, `STAT`, `READ`, `EXEC`) | the app's tree, the files its seal lists, served from its store directory with every block checked against the seal ([apps.md](apps.md)) |
 | `/commands` | the view's | `LOOKUP`, `READDIR`, `STAT` | the names of the view |
 | `/commands/<name>` | the view's file, empty | `STAT` | the name; `RESOLVE_COMMAND` resolves it |
 | `/files` | forwarded | read and write (`LOOKUP`, `READDIR`, `STAT`, `READ`, `WRITE`, `MUTATE_DIR`) | `files/` of the owner root: the owner's directory on disk, or the owner tree in memory with `VIEW_OWNER_IN_MEMORY` |
@@ -85,7 +85,8 @@ reply is the holding server's.
   restarted or gone, drops the entry's cap and walks again once, walking to the entry anew from the
   same root; the vfsd root and the owner root are caps on the session's vfsd endpoint, which vfsd
   re-resolves across a driver's restart. A tmpfs tree's root is minted anew on the tmpfs endpoint,
-  which lives as long as the view service. A directory absent on that walk answers `NotFound`; a
+  which lives as long as the view service, and an app tree's root on the apps endpoint likewise. A
+  directory absent on that walk answers `NotFound`; a
   second stale forward answers `IoError`.
 - **No cap reused under a forward.** A forward holds the entry's cap for its call, so a cap dropped
   as stale meanwhile is deleted only once no forward holds it, and its slot is never reused under a
@@ -103,7 +104,9 @@ threads receive on the namespace endpoint, so one walk waiting on a forward leav
 serving. The view is read-only after `INIT` apart from the forwarded entries' caps, whose table is
 the one lock, held for a lookup or an insert and never across a call. One more thread receives on
 the tmpfs endpoint, under the tmpfs backend's own locks ([tmpfs.md](tmpfs.md) § Threads and
-locks); a namespace thread's walk to an in-memory tree is a call to it, never a lock it shares.
+locks), and one on the apps endpoint, under the apps backend's ([apps.md](apps.md) § Threads and
+locks); a namespace thread's walk to an in-memory tree or an app tree is a call to it, never a lock
+it shares.
 
 ---
 

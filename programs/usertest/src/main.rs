@@ -20,6 +20,7 @@
               the whole harness, so the suppression is crate-wide"
 )]
 
+use std::io::{Read, Write};
 use std::os::seraph::process::CommandExt;
 use std::os::seraph::startup_info;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -29,9 +30,9 @@ use std::time::{Duration, Instant};
 mod tmpfs;
 
 use usertest::{
-    APPS, Mismatch, PLAN_PATH, Plan, RunEnd, SETTINGS_COMMON, SeedPlan, Supervised,
-    TESTER_BOUND_MS, TESTER_RUN_BOUND_MS, TESTER_SEEDS, TESTERS, TesterList, apps, parse_bound,
-    supervise, tester_bound, view_listing,
+    APP_FILES, APPS, AppFile, Mismatch, PLAN_PATH, Plan, RunEnd, SETTINGS_COMMON, SeedPlan,
+    Supervised, TESTER_BOUND_MS, TESTER_RUN_BOUND_MS, TESTER_SEEDS, TESTERS, TesterList, app_files,
+    apps, parse_bound, pattern_byte, supervise, tester_bound, view_listing,
 };
 
 const TESTERS_DIR: &str = "/system/tests/programs";
@@ -54,6 +55,8 @@ struct Declarations
     run_bound: Duration,
     /// The apps of the test profile's sets, by identifier.
     apps: Vec<String>,
+    /// The files read under `/apps`, and what each read must find.
+    app_files: Vec<(String, AppFile)>,
 }
 
 fn main()
@@ -73,7 +76,7 @@ fn main()
         }
     };
 
-    let mut failed = check_view(&decl.apps);
+    let mut failed = check_view(&decl.apps).saturating_add(check_app_files(&decl.app_files));
     let reconciled = decl.testers.reconcile(&discover_testers());
     for mismatch in &reconciled.mismatches
     {
@@ -162,12 +165,15 @@ fn declarations() -> Result<Declarations, String>
     let run_bound_ms = file.get(TESTER_RUN_BOUND_MS);
     let run_bound = parse_bound(run_bound_ms)
         .ok_or_else(|| format!("{TESTER_RUN_BOUND_MS} refused: {run_bound_ms:?}"))?;
+    let app_files =
+        app_files(file.get(APP_FILES)).map_err(|e| format!("{APP_FILES} refused: {e:?}"))?;
     Ok(Declarations {
         plan,
         testers,
         bound,
         run_bound,
         apps: apps(file.get(APPS)),
+        app_files,
     })
 }
 
@@ -207,6 +213,190 @@ fn check_view(apps: &[String]) -> usize
         failed = failed.saturating_add(report(what, verdict));
     }
     failed
+}
+
+/// Bytes an inline read takes at a time: fewer than an inline `FS_READ`
+/// reply carries (`namespace_protocol::driver::READ_MAX`), and no divisor of
+/// a block, so the reads cross the blocks' bounds.
+const INLINE_READ: usize = 200;
+
+/// Read each file `files` names under `/apps`, the view's app trees, which
+/// the view service serves from the store, each block checked against the
+/// app's seal (services/viewd/docs/apps.md): a file to read reads whole as
+/// sealed, is listed in its directory, and it and its directory refuse every
+/// change; a file whose bytes do not check is named and refused; a file the
+/// seal does not name is absent. Each read logs its verdict; the count of
+/// failed reads is returned.
+fn check_app_files(files: &[(String, AppFile)]) -> usize
+{
+    files
+        .iter()
+        .map(|(path, file)| {
+            let path = format!("/apps/{path}");
+            let verdict = match *file
+            {
+                AppFile::Reads { len, seed } =>
+                {
+                    reads_as_sealed(&path, len, seed).and_then(|()| refuses_changes(&path))
+                }
+                AppFile::Timed { len, seed } => timed_read(&path, len, seed),
+                AppFile::Refused => refused(&path),
+                AppFile::BlockRefused { block } => block_refused(&path, block),
+                AppFile::Absent => absent(&path),
+            };
+            report(&format!("view {path}"), verdict)
+        })
+        .fold(0, usize::saturating_add)
+}
+
+/// Why `bytes`, read `how`, are not `len` bytes of the pattern of `seed`.
+fn as_sealed(bytes: &[u8], len: usize, seed: u8, how: &str) -> Result<(), String>
+{
+    if bytes.len() != len
+    {
+        return Err(format!("{how}: {} bytes, not {len}", bytes.len()));
+    }
+    match bytes
+        .iter()
+        .enumerate()
+        .find(|&(index, &byte)| byte != pattern_byte(index, seed))
+    {
+        Some((index, byte)) => Err(format!(
+            "{how}: byte {index} is {byte:#x}, not {:#x}",
+            pattern_byte(index, seed)
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Open the file at `path` and read it whole once, in one read, which takes
+/// it as pages (`FS_READ_MEMORY`), and log how long each took: the open
+/// checks the tree file's top node against the seal's root, and the read
+/// checks each block by its path (services/viewd/docs/apps.md § Block
+/// checks). docs/limits.md states the cost of a block-checked read from
+/// these lines.
+fn timed_read(path: &str, len: usize, seed: u8) -> Result<(), String>
+{
+    let start = Instant::now();
+    let mut file = std::fs::File::open(path).map_err(|e| format!("not opened: {e}"))?;
+    let opened = start.elapsed();
+    let mut whole = Vec::new();
+    file.read_to_end(&mut whole)
+        .map_err(|e| format!("not read: {e}"))?;
+    let read = start.elapsed().saturating_sub(opened);
+    as_sealed(&whole, len, seed, "read whole")?;
+    std::os::seraph::log!(
+        "view {path}: {len} bytes, opened in {} us, read in {} us",
+        opened.as_micros(),
+        read.as_micros()
+    );
+    Ok(())
+}
+
+/// Find the file at `path` listed in its directory, and read it whole
+/// twice: in one read, which takes a file of more than an inline reply's
+/// bytes as pages (`FS_READ_MEMORY`), and in reads of [`INLINE_READ`] bytes
+/// (`FS_READ`).
+fn reads_as_sealed(path: &str, len: usize, seed: u8) -> Result<(), String>
+{
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("/", path));
+    if !list(dir)?.iter().any(|listed| listed == name)
+    {
+        return Err(format!("not listed in {dir}"));
+    }
+    let whole = std::fs::read(path).map_err(|e| format!("not read: {e}"))?;
+    as_sealed(&whole, len, seed, "read whole")?;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("not opened: {e}"))?;
+    let mut inline = Vec::new();
+    let mut buf = [0u8; INLINE_READ];
+    loop
+    {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("not read inline: {e}"))?;
+        if n == 0
+        {
+            break;
+        }
+        inline.extend_from_slice(buf.get(..n).unwrap_or_default());
+    }
+    as_sealed(&inline, len, seed, "read inline")
+}
+
+/// Find that the file at `path` and its directory refuse every change: a
+/// write, a create, a mkdir, a rename and a remove.
+fn refuses_changes(path: &str) -> Result<(), String>
+{
+    let dir = path.rsplit_once('/').map_or("/", |(dir, _)| dir);
+    let new = format!("{dir}/usertest-new");
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(b"x"));
+    let changes = [
+        ("written", written.is_ok()),
+        ("made a file beside", std::fs::write(&new, b"x").is_ok()),
+        ("made a directory beside", std::fs::create_dir(&new).is_ok()),
+        ("renamed", std::fs::rename(path, &new).is_ok()),
+        ("removed", std::fs::remove_file(path).is_ok()),
+    ];
+    match changes.iter().find(|(_, done)| *done)
+    {
+        Some((change, _)) => Err(format!("{change}, where the app tree is read-only")),
+        None => Ok(()),
+    }
+}
+
+/// Find the file at `path` named and its read refused, as the view service
+/// refuses a file whose bytes do not check against its seal.
+fn refused(path: &str) -> Result<(), String>
+{
+    std::fs::metadata(path).map_err(|e| format!("not found where its seal names it: {e}"))?;
+    match std::fs::read(path)
+    {
+        Ok(bytes) => Err(format!(
+            "read {} bytes, where its check refuses it",
+            bytes.len()
+        )),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Open the file at `path`, read its block 0, and find the read of
+/// its block `block` refused: the view service checks each block alone, by
+/// its path in the file's tree, when it is read, so a file with one changed
+/// block opens and serves its other blocks (services/viewd/docs/apps.md
+/// § Block checks).
+fn block_refused(path: &str, block: u64) -> Result<(), String>
+{
+    use std::io::{Seek, SeekFrom};
+
+    let block_len = 4096;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("not opened: {e}"))?;
+    let mut first = vec![0u8; block_len];
+    file.read_exact(&mut first)
+        .map_err(|e| format!("block 0 not read: {e}"))?;
+    let offset = block.saturating_mul(4096);
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("no seek to block {block}: {e}"))?;
+    let mut changed = vec![0u8; block_len];
+    match file.read_exact(&mut changed)
+    {
+        Ok(()) => Err(format!("block {block} read, where its check refuses it")),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Find no file at `path`, which the app's seal does not name, though its
+/// store directory holds one.
+fn absent(path: &str) -> Result<(), String>
+{
+    match std::fs::metadata(path)
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("refused other than as absent: {e}")),
+        Ok(_) => Err("found, where its seal does not name it".to_string()),
+    }
 }
 
 /// Log `what`'s verdict, `PASS` or `FAIL` with the reason: 1 for a failure,

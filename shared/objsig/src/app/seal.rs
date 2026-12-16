@@ -7,7 +7,7 @@
 //! body of a signed object whose record holds the app role alone under the
 //! app's identifier.
 //!
-//! Seal root, at most [`ROOT_MAX`] bytes: the tag `seraph/seal/v1` (16
+//! Seal root, at most [`ROOT_MAX`] bytes: the tag `seraph/seal/v2` (16
 //! bytes, NUL-padded), `flags` (u8: bit 0 `library`), the identifier, the
 //! version, `group_count` (u8) and the groups, strictly ascending,
 //! `entry_count` (u8) and the entries, strictly ascending by name, then the
@@ -21,8 +21,8 @@
 //!
 //! Line: the relative path, the role (u8: the number of [`Role::Program`]
 //! or [`Role::Data`]), the length (u64), the file's SHA-512 (64 bytes), and
-//! for a data file over one block ([`tree::BLOCK_LEN`]) the root of its
-//! hash tree ([`tree`], 64 bytes). Lines are keyed by path.
+//! for a file over one block ([`tree::BLOCK_LEN`]), whatever its role, the
+//! root of its hash tree ([`tree`], 64 bytes). Lines are keyed by path.
 //!
 //! A sub-listing of lines begins with the tag `seraph/seal/lst`.
 
@@ -36,7 +36,7 @@ use crate::wire::{Reader, Writer};
 use crate::{EncodeError, Role};
 
 /// The domain tag of a seal root.
-pub const SEAL_TAG: [u8; TAG_LEN] = *b"seraph/seal/v1\0\0";
+pub const SEAL_TAG: [u8; TAG_LEN] = *b"seraph/seal/v2\0\0";
 
 /// The domain tag of a sub-listing of a seal's lines.
 pub const SEAL_LISTING_TAG: [u8; TAG_LEN] = *b"seraph/seal/lst\0";
@@ -117,12 +117,13 @@ pub struct Line<'a>
 
 impl<'a> Line<'a>
 {
-    /// Whether a line of `role` and `length` carries a hash tree: a data
-    /// file over one block.
+    /// Whether a line of a file of `length` bytes carries a hash tree: a
+    /// file over one block, whatever its role, so every reader of a longer
+    /// file checks each block alone.
     #[must_use]
-    pub const fn has_tree(role: LineRole, length: u64) -> bool
+    pub const fn has_tree(length: u64) -> bool
     {
-        matches!(role, LineRole::Data) && length > tree::BLOCK_LEN as u64
+        length > tree::BLOCK_LEN as u64
     }
 
     /// The line, when it may be an entry's executable: a program.
@@ -155,7 +156,7 @@ impl<'a> Line<'a>
         let role = LineRole::from_u8(role).ok_or(AppError::LineRole)?;
         let length = reader.u64().ok_or(AppError::Truncated)?;
         let digest = reader.array_ref().ok_or(AppError::Truncated)?;
-        let tree = if Self::has_tree(role, length)
+        let tree = if Self::has_tree(length)
         {
             Some(reader.array_ref().ok_or(AppError::Truncated)?)
         }
@@ -200,7 +201,7 @@ impl Put for Line<'_>
 {
     fn put(&self, writer: &mut Writer<'_>) -> Result<(), EncodeError>
     {
-        if self.tree.is_some() != Self::has_tree(self.role, self.length)
+        if self.tree.is_some() != Self::has_tree(self.length)
         {
             return Err(EncodeError::App);
         }
@@ -685,7 +686,7 @@ mod tests
             role,
             length,
             digest: &DIGEST,
-            tree: Line::has_tree(role, length).then_some(&DIGEST),
+            tree: Line::has_tree(length).then_some(&DIGEST),
         }
     }
 
@@ -886,24 +887,27 @@ mod tests
         );
     }
 
-    // Defect caught: a data file over one block listed without its tree, so
-    // a reader could not check a block alone, or a tree read for a file
-    // that carries none, which shifts every field after it.
+    // Defect caught: a file over one block, program or data, listed without
+    // its tree, so a reader could not check a block alone, or a tree read
+    // for a file that carries none, which shifts every field after it.
     #[test]
-    fn a_data_line_over_a_block_carries_its_tree()
+    fn a_line_over_a_block_carries_its_tree()
     {
-        assert!(Line::has_tree(LineRole::Data, 4097));
-        assert!(!Line::has_tree(LineRole::Data, 4096));
-        assert!(!Line::has_tree(LineRole::Program, 1 << 20));
-        let bare = [Line {
-            tree: None,
-            ..line(b"big.dat", LineRole::Data, 5000)
-        }];
-        let mut out = [0u8; 4096];
-        assert_eq!(
-            encode_root(&spec(&[], ContentsSpec::Inline(&bare)), &mut out),
-            Err(EncodeError::App)
-        );
+        assert!(Line::has_tree(4097));
+        assert!(Line::has_tree(1 << 20));
+        assert!(!Line::has_tree(4096));
+        for role in [LineRole::Data, LineRole::Program]
+        {
+            let bare = [Line {
+                tree: None,
+                ..line(b"big.dat", role, 5000)
+            }];
+            let mut out = [0u8; 4096];
+            assert_eq!(
+                encode_root(&spec(&[], ContentsSpec::Inline(&bare)), &mut out),
+                Err(EncodeError::App)
+            );
+        }
         let lines = lines();
         let bytes = encoded(&spec(&[], ContentsSpec::Inline(&lines)));
         Seal::parse(&bytes).unwrap();
@@ -911,6 +915,35 @@ mod tests
         // then read as the next line.
         let short = patched(&bytes, &5000u64.to_le_bytes(), &10u64.to_le_bytes());
         Seal::parse(&short).unwrap_err();
+    }
+
+    // Defect caught: a seal of the first form, whose program line over one
+    // block carries no tree root, read under the current layout, which would
+    // take the next line's bytes as the root: it is refused by its tag, and
+    // its lines do not read under the current tag either.
+    #[test]
+    fn a_seal_of_the_first_form_is_refused_by_its_tag()
+    {
+        let lines = [
+            line(b"bin/tool", LineRole::Program, 5000),
+            line(b"share/a.txt", LineRole::Data, 10),
+        ];
+        let bytes = encoded(&spec(&[], ContentsSpec::Inline(&lines)));
+        Seal::parse(&bytes).unwrap();
+        // The program line's head: its path, its role and its length; the
+        // first form wrote its digest and no root after it.
+        let head = [&[8u8][..], b"bin/tool", &[6], &5000u64.to_le_bytes()].concat();
+        let at = bytes
+            .windows(head.len())
+            .position(|window| window == head)
+            .unwrap();
+        let root_at = at + head.len() + 64;
+        let first_form = [&bytes[..root_at], &bytes[root_at + 64..]].concat();
+        assert_eq!(
+            Seal::parse(&patched(&first_form, b"seraph/seal/v2", b"seraph/seal/v1")),
+            Err(AppError::Tag)
+        );
+        Seal::parse(&first_form).unwrap_err();
     }
 
     // Defect caught: bytes past the root, a root past its bound, another
@@ -929,7 +962,7 @@ mod tests
             Err(AppError::RootLength)
         );
         assert_eq!(
-            Seal::parse(&patched(&bytes, b"seraph/seal/v1", b"seraph/seal/v2")),
+            Seal::parse(&patched(&bytes, b"seraph/seal/v2", b"seraph/seal/v3")),
             Err(AppError::Tag)
         );
         let mut flagged = bytes.clone();

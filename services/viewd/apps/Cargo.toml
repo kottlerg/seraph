@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+[package]
+name = "viewd-apps"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# no_std pure logic: the app trees of the view service, built from a verified
+# seal's lines; the checks of an app file's blocks against its line; and the
+# read-only answer to each request the fs-driver request gate admits on an app
+# tree. Host tests, a property its fuzz target drives, and Kani proofs cover it.
+[lib]
+test = true
+doctest = false
+
+[dependencies]
+# The SHA-512 of a file whose line carries no hash tree.
+crypto = { path = "../../../shared/crypto" }
+ipc = { path = "../../../shared/ipc" }
+# The fs-driver request gate's table and operations, the node id's width, and
+# the name form of an entry.
+namespace-protocol = { path = "../../../shared/namespace-protocol" }
+# The seal's line and the hash tree (`objsig::app`).
+objsig = { path = "../../../shared/objsig" }
+# The data words a message carries, which the property reads a request from.
+syscall-abi = { path = "../../../abi/syscall" }
+
+[lints]
+workspace = true

@@ -1116,6 +1116,27 @@ mod tests
         assert_eq!(named, held);
     }
 
+    // Defect caught: usertest's plan file reading other files under /apps
+    // than the programs layer's test set holds, or with another length or
+    // pattern, so its reads fail a view that serves the set's files as
+    // sealed, or leave a broken copy unread.
+    #[test]
+    fn the_usertest_plan_reads_the_files_of_the_programs_test_set()
+    {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../rootfs/system/tests/usertest.conf");
+        let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let named: Vec<&str> = text
+            .lines()
+            .find_map(|line| {
+                line.split_once('=')
+                    .filter(|(key, _)| key.trim() == "APP_FILES")
+                    .map(|(_, value)| value.trim().split(';').collect())
+            })
+            .unwrap_or_else(|| panic!("{} has no APP_FILES line", path.display()));
+        assert_eq!(named, crate::apps::test_sets::app_file_reads());
+    }
+
     // Defect caught: a set whose fixture recipe is renamed or gone staged
     // without it, so the boot runs with the fixture's phase reduced.
     #[test]

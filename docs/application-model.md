@@ -80,7 +80,11 @@ of the test apps in a services-layer image or a test image ([testing.md](testing
 layout), refusing an app whose manifest does not decode or disagrees with its seal. Each session's
 view service reads the sets its profile lists, the image set unless the profile names others, and
 composes the session's `/apps` and `/commands` from them (§ Discovery;
-[services/viewd/README.md](../services/viewd/README.md)). procmgr reads a file an app's seal lists,
+[services/viewd/README.md](../services/viewd/README.md)), and serves each app's tree under
+`/apps/<identifier>` read-only from the app's store directory, once procmgr has verified the
+seal, every block a reader reads checked against the seal's line first
+([services/viewd/docs/apps.md](../services/viewd/docs/apps.md)). procmgr reads a file an app's
+seal lists,
 for a process whose signature policy holds the app role, through `READ_APP_FILE`: it verifies the
 seal in the app role under the root pin and seal hash the reader passes, and checks the file against
 its line ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Label 38:
@@ -139,8 +143,8 @@ manifest (§ The manifest).
 
 **The seal** is the app's signed listing, signed in the app role. Its signed root names the app's
 identifier, its version, its `library` mark, its groups, its entry table, and one line per file: the
-file's relative path, its role (program or data), its length and SHA-512, and, for a data file over
-one page, the root of a hash tree over its 4 KiB blocks. An app whose lines exceed one verified read
+file's relative path, its role (program or data), its length and SHA-512, and, for a file over one
+page, the root of a hash tree over its 4 KiB blocks. An app whose lines exceed one verified read
 lists sub-listings by SHA-512. A file the seal does not name is not the app's. The formats are
 [Signing and Chain of Trust](signing.md)'s § Seals and Sets.
 
@@ -200,13 +204,17 @@ store `/data/machine/apps/` ([Filesystem Layout](filesystem-layout.md)), and an 
 with owner scope (#2172). An app's directory in a store is named by its seal hash in 128 lower-case
 hex digits, and holds the files its seal lists at their paths, the manifest among them at
 `manifest`, the signed seal at `seal`, and the seal's sub-listings at `seal.0` onwards, the 0-based
-position of each one's reference in the seal's root in decimal. A store holds no seal with a line
-whose path's first component is one of those seal names, compared with letters folded to lower case
-(`objsig::app::store::is_reserved`), so no file of an app stands in for its seal: the seal's parser
-accepts such a line, and the store's writer refuses it, as xtask's packer does. A set's sub-listings
+position of each one's reference in the seal's root in decimal; and in the directory `seal.tree`
+the tree file of each file over one page, the nodes of its hash tree, named by the tree root in hex
+([Signing and Chain of Trust](signing.md) § Seals and Sets, Tree file). A store holds no seal with a
+line whose path's first component is one of those names, compared with letters folded to lower case
+(`objsig::app::store::is_reserved`), so no file of an app stands in for its seal or a tree file, and
+no tree file is a file of the app: the seal's parser accepts such a line, and the store's writer
+refuses it, as xtask's packer does. A set's sub-listings
 lie beside it, at its name followed by `.0` onwards in the same way. The view service serves an
 app's tree from its own store directory by seal hash, never from a directory a caller named, and
-checks every block against the seal after a copy into pages it alone owns.
+checks every block, and every node of its tree file, against the seal after a copy into memory it
+alone maps.
 
 **A set** is a signed listing that maps each identifier to one (root pin, seal hash) with the
 app's listing: the command names of its unhidden `terminal` and `none` entries, and whether it

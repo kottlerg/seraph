@@ -32,14 +32,110 @@ pub const TESTER_SEEDS: &str = "TESTER_SEEDS";
 /// `common` ([`view_listing`]).
 pub const APPS: &str = "APPS";
 
+/// The plan key that names the files usertest reads under `/apps`, each as
+/// `<identifier>/<path>:<outcome>`, joined by `;` ([`app_files`]).
+pub const APP_FILES: &str = "APP_FILES";
+
 /// The keys a plan file may set.
-const PLAN_KEYS: [&str; 5] = [
+const PLAN_KEYS: [&str; 6] = [
     TESTERS,
     TESTER_BOUND_MS,
     TESTER_RUN_BOUND_MS,
     TESTER_SEEDS,
     APPS,
+    APP_FILES,
 ];
+
+/// What a read of a file under `/apps` must find.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppFile
+{
+    /// The file reads whole, `len` bytes of the pattern of `seed`
+    /// ([`pattern_byte`]), and refuses every change.
+    Reads
+    {
+        len: usize, seed: u8
+    },
+    /// The file reads whole once, `len` bytes of the pattern of `seed`,
+    /// its open and its read timed: the cost of an open and of a
+    /// block-checked read (docs/limits.md, the view service's `OPENS_MAX`).
+    Timed
+    {
+        len: usize, seed: u8
+    },
+    /// Its open is refused: its bytes, or its tree file, do not check
+    /// against its seal.
+    Refused,
+    /// It opens and its block 0 reads, and the read of its block `block` is
+    /// refused: that block alone does not check against its seal.
+    BlockRefused
+    {
+        block: u64
+    },
+    /// No such file: the seal does not name it.
+    Absent,
+}
+
+/// The files `value`, the value of [`APP_FILES`], names: each entry's path
+/// under `/apps` and what its read must find. Empty entries are skipped.
+///
+/// # Errors
+///
+/// The first entry with no outcome, or an outcome that is neither
+/// `refused`, `absent`, `block-refused:<block>` nor `<length>:<seed>`.
+pub fn app_files(value: &str) -> Result<Vec<(String, AppFile)>, String>
+{
+    value
+        .split(';')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let (path, outcome) = entry
+                .split_once(':')
+                .filter(|(path, _)| !path.is_empty())
+                .ok_or_else(|| entry.to_string())?;
+            let file = match outcome
+            {
+                "refused" => AppFile::Refused,
+                "absent" => AppFile::Absent,
+                reads if reads.starts_with("block-refused:") =>
+                {
+                    let block = reads.trim_start_matches("block-refused:");
+                    AppFile::BlockRefused {
+                        block: block.parse().map_err(|_| entry.to_string())?,
+                    }
+                }
+                reads =>
+                {
+                    let (timed, reads) = reads
+                        .strip_prefix("timed:")
+                        .map_or((false, reads), |rest| (true, rest));
+                    let (len, seed) = reads.split_once(':').ok_or_else(|| entry.to_string())?;
+                    let len = len.parse().map_err(|_| entry.to_string())?;
+                    let seed = seed.parse().map_err(|_| entry.to_string())?;
+                    if timed
+                    {
+                        AppFile::Timed { len, seed }
+                    }
+                    else
+                    {
+                        AppFile::Reads { len, seed }
+                    }
+                }
+            };
+            Ok((path.to_string(), file))
+        })
+        .collect()
+}
+
+/// Byte `index` of the pattern of `seed` the pack writes the library app's
+/// files with (`xtask/src/apps/test_sets.rs`, `pattern`): `index` mod 251,
+/// times 7, plus `seed`, mod 256, so every block of a file differs.
+#[must_use]
+pub fn pattern_byte(index: usize, seed: u8) -> u8
+{
+    let byte = u8::try_from(index.checked_rem(251).unwrap_or(0)).unwrap_or(0);
+    byte.wrapping_mul(7).wrapping_add(seed)
+}
 
 /// The entry `/settings` holds beside one per app: the ported tools'
 /// dotfiles and XDG configuration, never an identifier.
@@ -954,5 +1050,47 @@ mod tests
             ]
         );
         assert_eq!(view_listing(&[], &[]), Vec::new());
+    }
+
+    // The defect caught: a read of a file under /apps whose outcome is
+    // misread, so a refused file is read as one to read, or an entry with no
+    // outcome is skipped and the file it names goes unchecked.
+    #[test]
+    fn an_app_file_entry_reads_as_its_outcome()
+    {
+        assert_eq!(
+            app_files("a/s:100:1;b/l:refused;;c/u:absent;d/t:timed:4096:3;e/b:block-refused:2")
+                .unwrap(),
+            vec![
+                ("a/s".to_string(), AppFile::Reads { len: 100, seed: 1 }),
+                ("b/l".to_string(), AppFile::Refused),
+                ("c/u".to_string(), AppFile::Absent),
+                ("d/t".to_string(), AppFile::Timed { len: 4096, seed: 3 }),
+                ("e/b".to_string(), AppFile::BlockRefused { block: 2 }),
+            ]
+        );
+        assert_eq!(
+            app_files("e/b:block-refused:x").unwrap_err(),
+            "e/b:block-refused:x"
+        );
+        assert_eq!(app_files("a/s").unwrap_err(), "a/s");
+        assert_eq!(app_files("a/s:timed:100").unwrap_err(), "a/s:timed:100");
+        assert_eq!(app_files(":absent").unwrap_err(), ":absent");
+        assert_eq!(app_files("a/s:100").unwrap_err(), "a/s:100");
+        assert_eq!(app_files("a/s:100:256").unwrap_err(), "a/s:100:256");
+        assert_eq!(app_files("").unwrap(), Vec::new());
+    }
+
+    // The defect caught: a pattern other than the pack's, so every read of
+    // the library app's files fails, or a pattern whose blocks repeat, so a
+    // read of the wrong block passes.
+    #[test]
+    fn the_pattern_is_the_packs()
+    {
+        assert_eq!(pattern_byte(0, 2), 2);
+        assert_eq!(pattern_byte(1, 2), 9);
+        assert_eq!(pattern_byte(250, 0), 250u8.wrapping_mul(7));
+        assert_eq!(pattern_byte(251, 5), 5);
+        assert_ne!(pattern_byte(4096, 2), pattern_byte(0, 2));
     }
 }

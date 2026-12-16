@@ -379,7 +379,7 @@ impl<'a> Policy<'a>
 /// The part of `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` the shutdown step
 /// keeps after its grace, in milliseconds: the time to end each session
 /// still running, its leader and its view service destroyed through procmgr,
-/// its view service's three endpoints and its other parents revoked and its
+/// its view service's four endpoints and its other parents revoked and its
 /// nodes released, the session-scratch node among them, and to reply, before
 /// pwrmgr's deadline on `END_SESSIONS` passes; about 100 sessions
 /// (docs/limits.md, sessiond's `SHUTDOWN_DESTROY_MARGIN_MS`). The grace is clamped to the ceiling

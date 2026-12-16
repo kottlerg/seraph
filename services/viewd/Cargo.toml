@@ -30,6 +30,9 @@ syscall = { path = "../../shared/syscall" }
 syscall-abi = { path = "../../abi/syscall" }
 # The composition of the session's sets, host-tested.
 viewd-compose = { path = "compose" }
+# The app trees' index, their block checks and the decision of which
+# requests they serve, host-tested.
+viewd-apps = { path = "apps" }
 # The tmpfs backend's trees, host-tested.
 viewd-tmpfs = { path = "tmpfs" }
 

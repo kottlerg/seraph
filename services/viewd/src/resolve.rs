@@ -19,8 +19,8 @@ use crate::tree::Viewd;
 use crate::walk::{self, Unreached};
 
 /// The rights of a store directory a launcher is given: read and run, the
-/// rights `CREATE_FROM_APP` reads it with.
-const DIRECTORY_RIGHTS: namespace_protocol::NamespaceRights =
+/// rights `CREATE_FROM_APP` and `READ_APP_FILE` read it with.
+pub(crate) const DIRECTORY_RIGHTS: namespace_protocol::NamespaceRights =
     namespace_protocol::NamespaceRights::from_raw(
         namespace_protocol::rights::LOOKUP
             | namespace_protocol::rights::READDIR

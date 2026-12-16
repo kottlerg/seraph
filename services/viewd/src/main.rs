@@ -8,12 +8,14 @@
 //!
 //! sessiond creates one per session, in the session's services node, before
 //! the session's leader, with the session's vfsd root as its namespace root,
-//! and hands it its three endpoints in named bootstrap rounds:
+//! and hands it its four endpoints in named bootstrap rounds:
 //! [`REQUEST_NAME`], the RECV of the request endpoint, on which sessiond's
 //! `INIT` and the launchers' `RESOLVE_COMMAND` arrive,
 //! [`NAMESPACE_NAME`], the namespace endpoint, whose node caps viewd mints
-//! and serves, and [`TMPFS_NAME`], the tmpfs endpoint, on which the
-//! session's in-memory trees are served (`tmpfs`). `INIT` names the
+//! and serves, [`TMPFS_NAME`], the tmpfs endpoint, on which the
+//! session's in-memory trees are served (`tmpfs`), and [`APPS_NAME`], the
+//! apps endpoint, on which the view's app trees are served from the store,
+//! each block checked against the app's seal (`apps`). `INIT` names the
 //! session's sets, its view flags, the charge-only handles of the
 //! session-scratch node and the jobs node, and its owner root; viewd makes
 //! the in-memory trees, reads the sets through procmgr's verified read,
@@ -30,12 +32,13 @@
 //!
 //! The main thread is the request endpoint's one receiver. Once `INIT` has
 //! composed the view, [`NAMESPACE_THREADS`] threads receive on the
-//! namespace endpoint, and one on the tmpfs endpoint, whose locks are its
-//! own (`tmpfs`). The view is read-only after `INIT`; the one lock is
+//! namespace endpoint, one on the tmpfs endpoint and one on the apps
+//! endpoint, whose locks are their own (`tmpfs`, `apps`). The view is read-only after `INIT`; the one lock is
 //! the forwarded entries' table (`tree::Forwards`), held for a lookup or an
 //! insert in it and never across a call. Each thread calls on its own IPC
 //! buffer.
 
+mod apps;
 mod resolve;
 mod sets;
 mod tmpfs;
@@ -44,7 +47,9 @@ mod walk;
 
 use ipc::gate::{Admitted, REQUEST_REFUSED, Refusal, gate};
 use ipc::serve::{Reply, next_request};
-use ipc::viewd_labels::{self as vl, Endpoint, NAMESPACE_NAME, REQUEST_NAME, TMPFS_NAME, ViewOp};
+use ipc::viewd_labels::{
+    self as vl, APPS_NAME, Endpoint, NAMESPACE_NAME, REQUEST_NAME, TMPFS_NAME, ViewOp,
+};
 use ipc::{IpcMessage, viewd_errors};
 use namespace_protocol::{NamespaceRights, NodeId};
 
@@ -66,17 +71,27 @@ const _: () = assert!(vl::COMMAND_NAME_MAX == namespace_protocol::MAX_NAME_LEN);
 fn main() -> !
 {
     std::os::seraph::log::register_name(b"viewd");
-    let (Some(request), Some(namespace), Some(tmpfs)) = (
+    let (Some(request), Some(namespace), Some(tmpfs), Some(apps)) = (
         std::os::seraph::bootstrap_cap(REQUEST_NAME),
         std::os::seraph::bootstrap_cap(NAMESPACE_NAME),
         std::os::seraph::bootstrap_cap(TMPFS_NAME),
+        std::os::seraph::bootstrap_cap(APPS_NAME),
     )
     else
     {
-        std::os::seraph::log!(error: "no endpoint ({REQUEST_NAME}, {NAMESPACE_NAME}, {TMPFS_NAME})");
+        std::os::seraph::log!(
+            error: "no endpoint ({REQUEST_NAME}, {NAMESPACE_NAME}, {TMPFS_NAME}, {APPS_NAME})"
+        );
         syscall::thread_exit();
     };
-    serve_requests(request, Endpoints { namespace, tmpfs })
+    serve_requests(
+        request,
+        Endpoints {
+            namespace,
+            tmpfs,
+            apps,
+        },
+    )
 }
 
 /// The refusal of a request admitted on the endpoint its operation is not
@@ -97,13 +112,14 @@ fn delete_caps(caps: &[u64])
     }
 }
 
-/// The endpoints `INIT` starts serving: the namespace endpoint and the
-/// tmpfs endpoint.
+/// The endpoints `INIT` starts serving: the namespace endpoint, the tmpfs
+/// endpoint and the apps endpoint.
 #[derive(Clone, Copy)]
 struct Endpoints
 {
     namespace: u64,
     tmpfs: u64,
+    apps: u64,
 }
 
 /// Serve the request endpoint `request` for viewd's lifetime: `INIT`
@@ -218,7 +234,7 @@ fn resolve_into(
 }
 
 /// Compose the view `init` names, start its in-memory trees on the tmpfs
-/// endpoint, and mint the leader's root on the namespace endpoint: the view,
+/// endpoint and its app trees on the apps endpoint, and mint the leader's root on the namespace endpoint: the view,
 /// kept for viewd's lifetime, and the `INIT` reply; the error code
 /// otherwise. The view keeps `init`'s owner root, and the trees its charge
 /// handles.
@@ -279,7 +295,27 @@ fn init_view(
         answer.commands,
         answer.refused
     );
-    let viewd = Viewd::new(view, composed.stores, init.flags, (owner, tmpfs), namespace);
+    let places = view
+        .apps()
+        .iter()
+        .map(|app| apps::Place {
+            directory: composed.stores.get(app.set).map_or_else(Vec::new, |store| {
+                viewd_compose::store_dir(store, &app.seal_hash)
+            }),
+            pin: app.pin,
+            seal_hash: app.seal_hash,
+            identifier: app.identifier.clone(),
+        })
+        .collect();
+    let [scratch, _] = init.charges;
+    let apps = apps::Apps::start(endpoints.apps, scratch, places)?;
+    let viewd = Viewd::new(
+        view,
+        composed.stores,
+        init.flags,
+        (owner, tmpfs, apps),
+        namespace,
+    );
     Ok((Box::leak(Box::new(viewd)), answer.reply(root)))
 }
 

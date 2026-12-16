@@ -7,11 +7,11 @@
 //! services; services/viewd/README.md).
 //!
 //! sessiond creates it on the session creator, contained and charged to the
-//! session's services node, from [`VIEWD_PATH`]; makes its three endpoints
+//! session's services node, from [`VIEWD_PATH`]; makes its four endpoints
 //! and keeps their originals, so the session's end revokes every capability
 //! made from them; gives it the RECV of the request endpoint, the namespace
-//! endpoint and the tmpfs endpoint in the one named bootstrap round it serves
-//! it; installs the session's vfsd root as its root and starts it; makes the
+//! endpoint, the tmpfs endpoint and the apps endpoint in the one named
+//! bootstrap round it serves it; installs the session's vfsd root as its root and starts it; makes the
 //! session-scratch node (`crate::scratch`); and initialises the view
 //! (`INIT`) with the profile's sets and view flags, charge-only handles to
 //! the session-scratch node and the jobs node, and a copy of the owner root. The view's root node the reply carries is the leader's root, which
@@ -62,7 +62,7 @@ const RESOLVE_TIMEOUT_MS: u32 = 10_000;
 const RECV_RETRY_MS: u64 = 10;
 
 /// The view services' named rounds: the endpoint the view round thread
-/// receives them on, and the rounds owed, each a view service's three
+/// receives them on, and the rounds owed, each a view service's four
 /// endpoint copies under the bootstrap identity of its session, which its
 /// creator endpoint's badge carries. An opening thread enters its view
 /// service's round before the start and takes it out after `INIT`, so the
@@ -80,6 +80,7 @@ struct Owed
     request: u64,
     namespace: u64,
     tmpfs: u64,
+    apps: u64,
 }
 
 impl ViewRounds
@@ -108,7 +109,7 @@ impl ViewRounds
 
     /// Owe the round of the view service whose creator endpoint carries
     /// `identity`: copies of the RECV of `view`'s request endpoint and of its
-    /// namespace and tmpfs endpoints. The view service's creator endpoint, a
+    /// namespace, tmpfs and apps endpoints. The view service's creator endpoint, a
     /// SEND on the round endpoint badged with `identity`; `None`, nothing
     /// left made, when a copy, the badge or the table's room cannot be made.
     fn owe(&self, identity: u64, view: &ViewCaps) -> Option<u64>
@@ -118,20 +119,22 @@ impl ViewRounds
         let request = syscall::cap_derive(view.request, syscall::RIGHTS_EP_RECEIVE).ok();
         let namespace = syscall::cap_derive(view.namespace, syscall::RIGHTS_ALL).ok();
         let tmpfs = syscall::cap_derive(view.tmpfs, syscall::RIGHTS_ALL).ok();
+        let apps = syscall::cap_derive(view.apps, syscall::RIGHTS_ALL).ok();
         let mut owed = self.owed();
-        if let (Some(request), Some(namespace), Some(tmpfs), Ok(())) =
-            (request, namespace, tmpfs, owed.try_reserve(1))
+        if let (Some(request), Some(namespace), Some(tmpfs), Some(apps), Ok(())) =
+            (request, namespace, tmpfs, apps, owed.try_reserve(1))
         {
             owed.push(Owed {
                 identity,
                 request,
                 namespace,
                 tmpfs,
+                apps,
             });
             return Some(send);
         }
         drop(owed);
-        for cap in [Some(send), request, namespace, tmpfs]
+        for cap in [Some(send), request, namespace, tmpfs, apps]
             .into_iter()
             .flatten()
         {
@@ -155,7 +158,7 @@ impl ViewRounds
         };
         if let Some(left) = left
         {
-            for cap in [left.request, left.namespace, left.tmpfs]
+            for cap in [left.request, left.namespace, left.tmpfs, left.apps]
             {
                 let _ = syscall::cap_delete(cap);
             }
@@ -190,7 +193,7 @@ impl ViewRounds
     /// Answer one request on the round endpoint: the gate refuses what
     /// `BOOTSTRAP_TABLE` does not admit, with its caps deleted; an admitted
     /// request takes the one round owed under its badge's identity, whose
-    /// three copies the reply moves, and `NO_CHILD` when none is owed.
+    /// four copies the reply moves, and `NO_CHILD` when none is owed.
     fn answer(&self, msg: &IpcMessage) -> IpcMessage
     {
         let request = match gate(&sl::BOOTSTRAP_TABLE, msg)
@@ -209,11 +212,12 @@ impl ViewRounds
         {
             return IpcMessage::new(bootstrap_errors::NO_CHILD);
         };
-        let caps = [round.request, round.namespace, round.tmpfs];
+        let caps = [round.request, round.namespace, round.tmpfs, round.apps];
         let names = [
             vl::REQUEST_NAME.as_bytes(),
             vl::NAMESPACE_NAME.as_bytes(),
             vl::TMPFS_NAME.as_bytes(),
+            vl::APPS_NAME.as_bytes(),
         ];
         let Some(packed) = bootstrap::pack_named(&names, &caps)
         else
@@ -236,7 +240,7 @@ impl ViewRounds
 
 /// End what sessiond holds of a session's view service, `view`: destroy
 /// it, delete the leader's root and the resolver, revoke and delete its
-/// three endpoints' originals, so every capability made from them dies,
+/// four endpoints' originals, so every capability made from them dies,
 /// wherever it went, and release the session-scratch node, whose charges the
 /// view service's end gave back.
 pub fn end(view: &ViewCaps)
@@ -253,7 +257,7 @@ pub fn end(view: &ViewCaps)
             let _ = syscall::cap_delete(cap);
         }
     }
-    for endpoint in [view.request, view.namespace, view.tmpfs]
+    for endpoint in [view.request, view.namespace, view.tmpfs, view.apps]
     {
         if endpoint != 0
         {
@@ -315,6 +319,8 @@ impl Sessiond
             std::os::seraph::create_endpoint().ok_or_else(|| failed("its namespace endpoint"))?;
         view.tmpfs =
             std::os::seraph::create_endpoint().ok_or_else(|| failed("its tmpfs endpoint"))?;
+        view.apps =
+            std::os::seraph::create_endpoint().ok_or_else(|| failed("its apps endpoint"))?;
         view.scratch = scratch::make(jobs, record.budget.jobs)?;
         // Shared text, whatever the profile asks of its leader's tree: the
         // view service is sessiond's, not the session's program.

@@ -3396,8 +3396,8 @@ and a harness added to the crate joins a shard with no change to either table; a
 a `WEIGHTS` entry that names no harness of a split crate. Dealt by position instead, every n-th by
 path, a crate's slow harnesses fall together by chance: ipc's 96 harnesses, 4413 s in `build-test`
 run 49513072415, gave a largest shard of 406 s at 17 shards and 827 s at 18, and a few more
-harnesses could move either past 600 s. Dealt by weight, its 108 harnesses, 5851 s in `build-test`
-run 49778533428, take 287 to 449 s in 16 shards, which leaves about 1300 s of new harnesses before
+harnesses could move either past 600 s. Dealt by weight, its 109 harnesses, 6266 s in `build-test`
+run 49823436782, take 333 to 422 s in 17 shards, which leaves about 1400 s of new harnesses before
 its mean shard reaches 450 s. Every
 run closes with each harness's time and each crate's sum, a shard job's labelled with its shard
 (`<package> k/n`), so a split crate's sum is the total over its shard jobs, and names each harness
@@ -3493,20 +3493,18 @@ summing to 82 minutes. The slowest, devmgr-firmware's proof of the AML IRQ descr
 byte, took 306 s, and the next slowest 234 s. The small AML descriptors are proved one per harness,
 since all four in one CBMC problem took 29 minutes. The time limit of 10 minutes was about twice the
 slowest harness of that run: room for a slower runner, and a harness past it costs the run no more
-than the limit. The slowest harnesses of `build-test` run 49778533428, ipc's
-`sessiond_labels::proofs::every_open_is_read_exactly` at 448 s and objsig's
-`name::proofs::a_relative_path_is_slash_separated_components` at 436 s, leave it about a third,
-the runner's spread between runs. Split as `SHARDS` and `WEIGHTS` give, a `prove` job holds at most
-449 s of harnesses by the times the weights were taken from (`build-test` runs 49513072415,
-49258337369, 49716123804 and 49778533428): app-manifest's 1493 s in four shards of 349 to 417 s,
-boot-firmware's 1317 s in three of 437 to 441 s, devmgr-firmware's 1990 s in five of 368 to 409 s,
-elf's 801 s in two of 368 and 433 s, fatfs-parse's 1276 s in three of 403 to 441 s, ipc's 5851 s in
-sixteen of 287 to 449 s, objsig's 2245 s in six of 334 to 436 s, and sessiond-config's 1291 s in
-four of 256 to 410 s. Dealt by position at the counts they had before, app-manifest's and
-devmgr-firmware's largest shards took 636 and 721 s by the same times. Each job adds about 1.5
-minutes of setup and build. The whole set runs as 59 jobs side by side. In the matrix's measured run
-`build-test` 45811677579, its 19 jobs then took 22.5 minutes from the first start to the last end,
-as runners came free beside the rest of the run, which ended a minute later.
+than the limit. The slowest harnesses of `build-test` run 49823436782, devmgr-firmware's AML IRQ
+descriptor proof at 386 s and ipc's
+`procmgr_labels::proofs::every_open_index_request_shorter_than_one_pin_is_refused` at 346 s, leave
+it more than the runner's spread of a third between runs. Split as `SHARDS` and `WEIGHTS` give, a
+`prove` job holds at most 445 s of harnesses by the times the weights were taken from (`build-test`
+run 49823436782): app-manifest's 1441 s in four shards of 345 to 392 s, boot-firmware's 876 s in two
+of 435 and 442 s, devmgr-firmware's 1533 s in four of 344 to 433 s, elf's 911 s in three of 281 to
+325 s, fatfs-parse's 1241 s in three of 396 to 445 s, ipc's 6266 s in seventeen of 333 to 422 s,
+objsig's 2362 s in seven of 313 to 396 s, and sessiond-config's 1781 s in five of 294 to 444 s. Each
+job adds about 1.5 minutes of setup and build. The whole set runs as 61 jobs side by side. In the
+matrix's measured run `build-test` 45811677579, its 19 jobs then took 22.5 minutes from the first
+start to the last end, as runners came free beside the rest of the run, which ended a minute later.
 
 Kani verifies sequential code only: concurrency stays with the booted harnesses and the coverage
 tiers above. It compiles inline assembly to a failing check, so a harness fails only if it reaches

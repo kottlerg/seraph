@@ -1103,6 +1103,7 @@ impl Sessiond
                 session.handle = made.handle;
                 session.thread = made.thread;
                 session.bootstrap = made.bootstrap;
+                session.seeds = made.seeds;
                 session.jobs = made.jobs;
                 session.vfsd_endpoint = made.vfsd_endpoint;
                 session.vfsd_parent = made.vfsd_parent;

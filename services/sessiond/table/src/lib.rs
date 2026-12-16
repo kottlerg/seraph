@@ -23,6 +23,8 @@
 
 extern crate alloc;
 
+pub mod held;
+pub mod identity;
 pub mod slots;
 pub mod tables;
 

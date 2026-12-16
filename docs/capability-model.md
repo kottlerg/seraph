@@ -779,15 +779,17 @@ copies) and in the CSpaces of trusted minters. Today these are init, which
 procmgr reaps once both its threads have exited after init's
 [Handover stage](../services/init/docs/bootstrap.md#handover) (see
 [process-lifecycle.md § Init reap](process-lifecycle.md#init-reap)), plus
-procmgr, svcmgr, devmgr, and vfsd, which hold un-badged sources on other servers'
-endpoints for the system's lifetime to mint per-client badges: devmgr on the
+procmgr, svcmgr, devmgr, vfsd and sessiond, which hold un-badged sources on other servers'
+endpoints to mint per-client badges: devmgr on the
 driver service endpoints it creates, from which it mints the client SENDs its
-`QUERY_DEVICE` replies carry, and vfsd on the fs-driver endpoint it keeps for each
-terminal mount until its unmount.
+`QUERY_DEVICE` replies carry, vfsd on the fs-driver endpoint it keeps for each
+terminal mount until its unmount, and sessiond on each endpoint a server session's
+profile declares, whose client SENDs it mints for the sessions whose profiles use it.
 sessiond and vfsd are trusted minters of per-session endpoints (§ Per-session endpoint
 pattern, whose implementation status it states): sessiond holds the original of each
-server session's declared endpoints and of each session's vfsd and logd endpoints for the
-session's life, and vfsd the original of each fs driver's endpoint for a session. Every other
+server profile's declared endpoints across the profile's sessions, and of each session's
+vfsd and logd endpoints for the session's life, and vfsd the original of each fs driver's
+endpoint for a session. Every other
 client receives a badged cap whose badge value is chosen by the trusted minter —
 the client cannot subsequently re-badgeize it because of the set-once rule above.
 
@@ -873,6 +875,7 @@ number of rights it defines:
 | svcmgr | client (2: publish, handover); stop (0) | 2 | 2 |
 | sessiond service endpoint | client (4: operator, shutdown, console, remote) | 1 | 4 |
 | sessiond stop endpoint (a stop source) | client (0); stop (0) | 2 | 0 |
+| a server session's declared endpoint | client (up to 12: those its server's profile declares, `endpoints`) | 1 | 12 |
 | stopsrc (a stop source) | client (0); stop (0) | 2 | 0 |
 | logd master | client (4: query, flush, control, follow); session minter (0) | 2 | 4 |
 | vfsd | client (3: mount, seed, swap); session minter (0) | 2 | 3 |
@@ -881,18 +884,18 @@ number of rights it defines:
 | pwrmgr, acpid, crashd, swapd, framebuffer, input, rtc, hwrng | client (1) | 1 | 1 |
 | serial | client (2: write, read) | 1 | 2 |
 
-The widths hold the largest of each with room: 8 kinds of 16, and 11 rights of
-12. A badge whose meaning its endpoint fixes is a kind 0 badge with a reserved
-nonzero identity: logd's identities 1 to 4, vfsd's `DENY_BADGE` and svcmgr's
-`PUBLISHED_SEND_BADGE`; swapd admits its right over identity 0 alone
-(`REDIRECT_BADGE`); virtio-blk's sweeper holds a region badge of a reserved
-region identity. procmgr's hold-release authority is the release token kind. A
-name a provider publishes through svcmgr's `provides` selects a kind on the
-provider's endpoint and needs no row of its own. `ENDPOINT_KINDS` in
-`shared/ipc/src/badge.rs` holds a row per row of this table, built from an
-endpoint's own kind and rights constants where it defines them, and a build-time
-assertion checks that each defines kind 0 and no kind twice; every kind and
-right already fits its field by construction.
+The widths hold the largest of each with room: 8 kinds of 16, and 11 rights of 12 on an endpoint
+whose server defines its rights. A server session's declared endpoint is the exception: its profile
+names its rights as bits of the field, so it may take all 12, and sessiond mints only the ones the
+profile declares. A badge whose meaning its endpoint fixes is a kind 0 badge with a reserved nonzero
+identity: logd's identities 1 to 4, vfsd's `DENY_BADGE` and svcmgr's `PUBLISHED_SEND_BADGE`; swapd
+admits its right over identity 0 alone (`REDIRECT_BADGE`); virtio-blk's sweeper holds a region badge
+of a reserved region identity. procmgr's hold-release authority is the release token kind. A name a
+provider publishes through svcmgr's `provides` selects a kind on the provider's endpoint and needs
+no row of its own. `ENDPOINT_KINDS` in `shared/ipc/src/badge.rs` holds a row per row of this table,
+built from an endpoint's own kind and rights constants where it defines them, and a build-time
+assertion checks that each defines kind 0 and no kind twice; every kind and right already fits its
+field by construction.
 
 ---
 
@@ -994,9 +997,9 @@ session's start and revokes the parent at its end
 ([services/sessiond/README.md](../services/sessiond/README.md)). So are the view service's two
 endpoints, the namespace endpoint and the request endpoint, which sessiond creates for each session
 before its view service starts and whose originals it revokes at the session's end
-([services/viewd/README.md](../services/viewd/README.md)). The endpoints of logd and of
-server sessions are [#2159](https://github.com/kottlerg/seraph/issues/2159) and
-[#2137](https://github.com/kottlerg/seraph/issues/2137).
+([services/viewd/README.md](../services/viewd/README.md)). The endpoints of server sessions are
+built ([services/sessiond/README.md](../services/sessiond/README.md) § Server endpoints), and
+logd's is [#2159](https://github.com/kottlerg/seraph/issues/2159).
 
 A per-session service capability is one a server mints for one session on an endpoint made for that
 session alone, so that one revoke at the session's end withdraws every capability minted for it,
@@ -1027,6 +1030,13 @@ wherever the capability went:
   capability minted for the session fails closed, and makes a fresh endpoint for the new instance
   when the session next reaches it
   ([storage.md](storage.md) § Failure and Revocation Invariants).
+
+A server session's declared endpoint serves many client sessions, so its creator holds the original
+for the server's profile, across the profile's sessions, and splits it the other way: each server
+session's leader is handed a receive-only copy from a parent of that session, revoked at its end,
+and each client session a SEND badged for that client and that endpoint, from a `SEND|GRANT`
+parent of the client session, revoked at the client's end. The original is revoked when the
+profile's restart limit is spent, which ends every client's SEND at once.
 
 sessiond is the creator for the session's vfsd, logd and view service endpoints and for the
 endpoints a server session declares, and vfsd for each fs driver a session's walks reach

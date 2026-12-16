@@ -608,8 +608,24 @@ impl Sessiond
         drop(taken);
     }
 
+    /// Close the endpoints the profile `profile`, whose record is `record`,
+    /// declares, logged when it declares any.
+    fn close_endpoints(&self, profile: usize, record: &crate::profiles::Record)
+    {
+        if self.endpoints.close(profile)
+        {
+            std::os::seraph::log!(
+                "profile {} will not restart: its endpoints are closed",
+                record.name
+            );
+        }
+    }
+
     /// Charge the end of a session of the profile `profile` to its
-    /// restarts, logged when a restart is now due.
+    /// restarts, logged when a restart is now due. A profile that will not
+    /// restart again, having no restart left or the shutdown step begun, is
+    /// closed: its declared endpoints' originals are revoked
+    /// (`endpoints::Endpoints::close`).
     pub(crate) fn charge_restart(&self, profile: usize)
     {
         let Some(record) = self.loaded.records.get(profile)
@@ -620,15 +636,20 @@ impl Sessiond
         let Some(restart) = record.restart.filter(|_| record.start == Start::Boot)
         else
         {
+            self.close_endpoints(profile, record);
             return;
         };
         let now = crate::rounds::now_ms(self.epoch);
-        let left = {
+        let (left, spent) = {
             let mut tables = self.tables();
-            tables
-                .charge_restart(profile, now, restart.backoff_ms)
-                .then(|| tables.restarts.get(profile).map_or(0, |r| r.left))
+            let charged = tables.charge_restart(profile, now, restart.backoff_ms);
+            let left = charged.then(|| tables.restarts.get(profile).map_or(0, |r| r.left));
+            (left, !charged && tables.restarts_spent(profile))
         };
+        if spent
+        {
+            self.close_endpoints(profile, record);
+        }
         if let Some(left) = left
         {
             std::os::seraph::log!(
@@ -713,7 +734,11 @@ impl Sessiond
             ..Session::default()
         };
         let view = self.open_view(key, slot, record, &opened, relay)?;
-        let viewed = Session { view, ..opened };
+        let viewed = Session {
+            view,
+            held: self.endpoints.open(profile, record, slot),
+            ..opened
+        };
         let (handle, thread) =
             self.make_leader(record, &viewed, relay, options)
                 .map_err(|code| {
@@ -784,7 +809,7 @@ impl Sessiond
 
     /// The copy of sessiond's SEND on the bootstrap endpoint a program
     /// `leader` of the session `key` is given, badged with the session's
-    /// leader badge; 0 when it cannot be made, which fails
+    /// bootstrap identity (`crate::rounds::leader_send`); 0 when it cannot be made, which fails
     /// [`Self::install_creator`], and for an app leader, which takes its
     /// capabilities from the view installed at its create and serves no
     /// rounds.
@@ -792,11 +817,7 @@ impl Sessiond
     {
         match leader
         {
-            LeaderRecord::Program(_) => crate::rounds::leader_badge(key)
-                .and_then(|badge| {
-                    syscall::cap_derive_badge(self.bootstrap, syscall::RIGHTS_EP_SEND, badge).ok()
-                })
-                .unwrap_or(0),
+            LeaderRecord::Program(_) => crate::rounds::leader_send(self.bootstrap, key),
             LeaderRecord::App { .. } => 0,
         }
     }
@@ -1086,6 +1107,7 @@ impl Sessiond
                 session.vfsd_session = made.vfsd_session;
                 session.vfsd_root = made.vfsd_root;
                 session.owner_root = made.owner_root;
+                session.held = made.held;
                 session.view = made.view;
             })
             .is_some();

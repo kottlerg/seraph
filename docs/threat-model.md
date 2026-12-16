@@ -191,6 +191,15 @@ service executes as built, since procmgr verified it.
   console. A session ranks above every job (`stop_labels::rank_session`), so oomd stops no session
   while a job is listed ([session-supervision.md](session-supervision.md) § Stop Sources;
   `services/sessiond`, `shared/ipc/src/stop_labels.rs`).
+- A server session's declared endpoint is served by the server's leader, which receives its requests
+  with badges sessiond alone mints: each client session's SEND carries the client kind, the rights
+  its profile's `uses` entry names, within those the server's profile declares, and an identity
+  sessiond draws for that client and that endpoint. A session is handed such a SEND only when its
+  profile names the endpoint and the server's owner is its own or image policy admits it, never on a
+  request, and the un-badged original stays in sessiond, so no client reaches a server it was not
+  admitted to or carries a right it was not given. The server gates its labels on those rights
+  (`Badge::grants`) ([session-supervision.md](session-supervision.md) § Per-session endpoints;
+  `services/sessiond`).
 - procmgr's stop, continue, interrupt and observation of a process add no authority class: they are
   served on a process handle, whose holder can already destroy the process, which ends what a stop
   only pauses, on a launcher handle carrying their rights, and on a job-control handle narrowed
@@ -911,15 +920,16 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
 
 ## Sessions and Apps
 
-Implementation status: design intent; not yet implemented, and provisional until v0.13.0
-([#686](https://github.com/kottlerg/seraph/issues/686)), apart from procmgr's creation of a process
-from an app's entry and the identity it records. No session runs from a profile and no program of
-the image is an app: today's session is the operator session, whose leader receives sessiond's
-recipe namespace ([session-supervision.md](session-supervision.md) § Today), and sessiond's handlers
-are § IPC Handlers'. Each mitigation below is planned, under the Issue that builds it, but for the
-part of the first that procmgr builds. [application-model.md](application-model.md),
-[session-supervision.md](session-supervision.md) and [namespace-model.md](namespace-model.md) §
-Views are authoritative for the mechanisms it names.
+Implementation status: partly implemented, and provisional until v0.13.0
+([#686](https://github.com/kottlerg/seraph/issues/686)). Sessions run from image profiles, and each
+session's leader is a program of the image whose root is the session view its view service composes
+([session-supervision.md](session-supervision.md) § Today); no program of the image is an app, and
+sessiond's handlers are § IPC Handlers'. Built: procmgr's creation of a process from an app's entry
+and the identity it records, the view service and the session view, the per-session endpoints of
+vfsd, fatfs and the view service, and the budget split. Each mitigation below says which of its
+parts are built; the rest is planned, under the Issue that builds it.
+[application-model.md](application-model.md), [session-supervision.md](session-supervision.md) and
+[namespace-model.md](namespace-model.md) § Views are authoritative for the mechanisms it names.
 
 **Attacker.** An app a session runs, whose seal verifies under a root the session's `trust` admits,
 acting against the person, the owner or another app: it asks for more than it needs, launches other
@@ -936,7 +946,7 @@ every capability minted for it.
 [signing.md](signing.md) specifies (§ Boot-Chain Signatures). sessiond, the view service and the
 servers of a session's endpoints execute as built.
 
-**Mitigations.** Planned:
+**Mitigations.**
 
 - Identity from trust material: procmgr creates a process from an app's entry only when the seal
   verifies in the app role against the root the creator expects and the identifier and seal hash
@@ -978,13 +988,13 @@ servers of a session's endpoints execute as built.
   path ([application-model.md](application-model.md) § Grants; `services/sessiond`;
   [#2145](https://github.com/kottlerg/seraph/issues/2145),
   [#2155](https://github.com/kottlerg/seraph/issues/2155)).
-- Per-session revocation: vfsd, every fs driver, logd, the view service and each server session
-  serve a session on an endpoint made for it, whose original sessiond or vfsd revokes at the
-  session's end ([capability-model.md](capability-model.md) § Per-session endpoint pattern;
-  `services/sessiond`, `services/vfsd`, `services/fs/fat`, `services/logd`, `services/viewd`;
-  [#2137](https://github.com/kottlerg/seraph/issues/2137),
-  [#2159](https://github.com/kottlerg/seraph/issues/2159)). sessiond's endpoints to vfsd and to the
-  view service, and vfsd's to fatfs, are built
+- Per-session revocation: vfsd, every fs driver, logd and the view service serve a session on an
+  endpoint made for it, whose original sessiond or vfsd revokes at the session's end, and each
+  client of a server session holds a SEND from a parent sessiond revokes at the client's end, as
+  built for server sessions ([capability-model.md](capability-model.md) § Per-session endpoint
+  pattern; `services/sessiond`, `services/vfsd`, `services/fs/fat`, `services/logd`,
+  `services/viewd`; [#2159](https://github.com/kottlerg/seraph/issues/2159)). sessiond's endpoints
+  to vfsd and to the view service, and vfsd's to fatfs, are built
   ([services/sessiond/README.md](../services/sessiond/README.md);
   [namespace-composition.md](../services/vfsd/docs/namespace-composition.md) § Per-session driver
   endpoints).
@@ -1019,11 +1029,12 @@ servers of a session's endpoints execute as built.
   `sessiond_config::property::sessiond_config_holds` over an input read as an image profile, image
   policy and image grants, from the seeds in `services/sessiond/config/fuzz/sessiond-config/seeds/`:
   each decoder against the property's own reading of its grammar, each step of its decoder, each
-  value read as each field's, and `check_profile` and `shutdown_grace_ms` on a profile and a policy
-  both taken. The crate's `proofs` modules prove the decoders' steps by induction: each value
-  reader on its short values and its one step, each profile, policy and grants line from any state
-  on each outcome of its value, an ask after any ask, the leader's words, and the profile's end
-  check.
+  value read as each field's, each `endpoints` and `uses` entry, its rights and its list, image
+  policy's admission of clients, and `check_profile` and `shutdown_grace_ms` on a profile and a
+  policy both taken. The crate's `proofs` modules prove the decoders' steps by induction: each
+  value reader on its short values and its one step, each profile, policy and grants line from any
+  state on each outcome of its value, an ask after any ask, the leader's words, the `endpoints`
+  and `uses` entries, rights and lists on their short values, and the profile's end check.
 - Each other decoder the planned mitigations add (the new requests of procmgr, sessiond, vfsd
   and logd) lands with its property, seeds, fuzz target and proof harnesses in the Issue that
   builds it.
@@ -1080,10 +1091,10 @@ configuration role ([signing.md](signing.md)).
   [#2141](https://github.com/kottlerg/seraph/issues/2141),
   [#2156](https://github.com/kottlerg/seraph/issues/2156)).
 - A server session's endpoints serve only sessions of its own owner unless the image or a statement
-  admits another, and each client's badge identity is drawn per (client, endpoint) pair, so two
-  servers cannot correlate a client (`services/sessiond`;
-  [#2137](https://github.com/kottlerg/seraph/issues/2137),
-  [#2157](https://github.com/kottlerg/seraph/issues/2157)).
+  admits another, and each client's badge identity is drawn per (client, endpoint) pair under a key
+  only sessiond holds, so two servers cannot correlate a client, as built for the image's admission
+  (image policy's `clients.<profile>`; `services/sessiond`); a statement's admission is
+  [#2157](https://github.com/kottlerg/seraph/issues/2157).
 - A profile that sets `private_image` keeps its session's text out of the image shared across
   owners, so another owner cannot time its starts through that image, as built (`services/procmgr`,
   `services/sessiond`; [process-lifecycle.md](process-lifecycle.md) § Tree Attributes).

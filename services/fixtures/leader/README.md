@@ -18,7 +18,10 @@ the services layer has no `/programs/shell`. It installs at
 `/system/tests/fixtures/programs/leader`.
 
 A leader given no stdin, that of a session sessiond starts at boot, which no interface hands
-streams, parks for good: its session lasts until sessiond or a stop source ends it.
+streams, parks for good: its session lasts until sessiond or a stop source ends it. A leader whose
+named rounds gave it the receive side of an endpoint named `echo`, as the services layer's
+`echo-server` profile declares, serves it on a thread of its own, with stdin or without
+(§ Behaviour).
 
 ---
 
@@ -29,7 +32,8 @@ leader/
 ├── Cargo.toml
 ├── README.md
 └── src/
-    └── main.rs            # Reader thread, command loop, job runner, output pumps, `caps`
+    ├── main.rs            # Reader thread, command loop, job runner, output pumps, `caps`
+    └── endpoint.rs        # The `echo` endpoint it serves, `call`, `give` and `probe`
 ```
 
 ---
@@ -42,12 +46,20 @@ The leader prints the prompt `$ ` before each command and reads one line from st
 |---|---|
 | `echo <args>` | Prints the arguments, separated by single spaces, and a newline to stdout |
 | `caps <names>` | Prints `<name>=<kind>` for each name, the kind of the capability its named rounds gave under it, or else its granted table holds under it, as an app's process (`notification`, `event-queue`, `endpoint`, `other`, or `missing`), then `creator=held` or `creator=gone`, whether its creator endpoint's slot still names a capability |
+| `call <name>` | Calls the endpoint its named rounds gave a SEND on under `<name>` and prints `<name> identity=<hex> rights=<hex> kind=<n>`, the badge the server saw, or `<name> missing` when no SEND came under the name |
+| `give <name>` | Gives the server of that endpoint a copy of its SEND under `<name>`, which the server keeps, and prints `<name> kept=<index>`, its index among those the server kept |
+| `probe <name> <index>` | Asks the server of that endpoint whether the capability it kept at `<index>` still names an object, and prints `<name> kept <index> alive` or `... dead` |
 | `ls <dir>` | Prints `ls <dir>: ` and the names the directory lists, sorted and separated by single spaces, or the kind of the error that refused the read |
 | `look <path>` | Prints `look <path>: found`, or `look <path>: ` and the kind of the error a lookup of the path answered, such as `NotFound` |
 | `text` | Prints `text <address>`, the address in hex of a page of the leader's own text that it has run |
 | `exit` | Ends the leader with status `0` |
 | a word containing `/` | Starts the image at that path as a job, with the rest of the line as its arguments; its stdout and stderr are copied to the leader's, and each later line is forwarded to its stdin until it ends, after which the leader prompts again. A failed start prints `leader: <path>: <error>` to stderr |
 | anything else | Prints `leader: command not found: <cmd>` to stderr |
+
+The endpoint `echo` it serves under `:echo` answers three requests, which only this fixture speaks:
+label 1 replies the caller's badge, label 2 keeps the one capability the message carries and
+replies its index, and label 3 replies whether the capability kept at the index its word gives
+still names an object (`src/endpoint.rs`).
 
 End of input ends the leader; when it comes while a job runs, the job's stdin closes and the leader
 ends after the job. A reader thread owns the stdin lock and feeds the main loop over a channel, and
@@ -79,7 +91,12 @@ sessions through sessiond's operator interface and drives their leader. It asser
 - a job of a `no-opt-out` session (`/system/tests/fixtures/programs/crashme declare`) is refused
   both declarations, and one of an operator session is not;
 - a write to the page `text` names succeeds for the leader of a `private` session and for this
-  fixture started by it as a job, and is refused for an operator session's, which share their text.
+  fixture started by it as a job, and is refused for an operator session's, which share their text;
+- two `echo-client` sessions' `call echo-server:echo` print distinct identities with rights
+  `0x1` and kind `0`, which the `echo-server` session's leader replied; an operator session's
+  `caps` finds no SEND and no receive side; a copy one client `give`s is `alive` to the other's
+  `probe` and `dead` once the giver's session has ended; and once `echo-server` is stopped the
+  other client's SEND is gone (`services/svctest/src/phases/session_endpoints.rs`).
 
 The `oom_policy` phase (`oom.rs`) opens a session whose leader runs a job that oomd stops, and
 asserts that the leader does not exit cleanly while oomd stops programs. The `namespace` phase

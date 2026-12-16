@@ -33,10 +33,13 @@ sessiond serves four endpoints, each with a gate table of its own:
   (`sessiond_table::bootstrap_identity`), and the copy of each that procmgr installs as the
   session's leader's creator endpoint (`CONFIGURE_CREATOR`, protocol `CREATOR_ROUNDS_NAMED`).
   On it the leader takes its named rounds (`ipc::bootstrap`, named rounds): each request is
-  answered at once with the next window of up to `MSG_CAP_SLOTS_MAX` of sessiond's named entries
-  and, last, the session's vfsd root (`VFSD_ROOT_NAME`, § Opening a session) and a SEND on its
-  view service's request endpoint badged as a resolver (`viewd_labels::RESOLVER_NAME`), each cap a
-  derived copy, and the last is marked `DONE`. sessiond then revokes and deletes the
+  answered at once with the next window of up to `MSG_CAP_SLOTS_MAX` of sessiond's named entries,
+  then the session's vfsd root (`VFSD_ROOT_NAME`, § Opening a session) and a SEND on its view
+  service's request endpoint badged as a resolver (`viewd_labels::RESOLVER_NAME`), and, last, the
+  session's capabilities on server-session endpoints: the receive side of each endpoint its profile
+  declares, under `:<endpoint>`, then a SEND badged for the session on each endpoint its profile
+  uses, under `<profile>:<endpoint>` (README.md § Server endpoints). Each cap is a derived copy, and
+  the last round is marked `DONE`. sessiond then revokes and deletes the
   session's SEND, which removes the leader's copy. A request whose badge names no session with
   rounds left is answered `bootstrap_errors::NO_CHILD`. A started leader whose rounds have not
   ended by `LEADER_ROUND_DEADLINE_MS` is ended with its session. The endpoint does not persist
@@ -285,10 +288,13 @@ step's start (`sessiond_config::policy::shutdown_grace_ms`: `hangup_grace`, clam
 policy's `shutdown_grace_max` and to `SHUTDOWN_GRACE_CEILING_MS` less
 `policy::SHUTDOWN_DESTROY_MARGIN_MS`, the time kept for the destroys and the reply); then it ends
 every session left. To end a session it destroys the leader, procmgr destroys every process below it
-and posts the relay, and sessiond revokes every capability of the session's vfsd endpoint and
-releases the session's nodes. A session another thread is opening is ended by that thread when it
-finds the session gone. pwrmgr waits for the reply at most `SHUTDOWN_GRACE_CEILING_MS` and goes on
-with the shutdown whatever the answer ([services/pwrmgr/README.md](../../pwrmgr/README.md)).
+and posts the relay, and sessiond destroys the session's view service, revokes every capability of
+the view service's endpoints, of the session's vfsd endpoint and of its copies on server sessions'
+endpoints, and releases the session's nodes; a server profile that will not restart has its declared
+endpoints revoked too.
+A session another thread is opening is ended by that thread when it finds the session gone. pwrmgr
+waits for the reply at most `SHUTDOWN_GRACE_CEILING_MS` and goes on with the shutdown whatever the
+answer ([services/pwrmgr/README.md](../../pwrmgr/README.md)).
 
 | Reply | When |
 |---|---|

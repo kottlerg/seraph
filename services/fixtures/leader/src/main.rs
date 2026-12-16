@@ -15,7 +15,8 @@
 //! table, and whether it still holds its creator endpoint, `ls <dir>` prints
 //! the names the directory lists, `look <path>` how a lookup of the path
 //! answers, `text` prints the address of a page of its own text it has run,
-//! `exit` ends it with status 0, and a command
+//! `call`, `give` and `probe` speak to an endpoint its rounds gave it a
+//! SEND on (`endpoint`), `exit` ends it with status 0, and a command
 //! holding a `/` starts the image at that path as a job, with the rest of
 //! the line as its arguments: the job's stdout and stderr are copied to the
 //! leader's, and each later line is forwarded to the job's stdin until the
@@ -37,6 +38,8 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
+mod endpoint;
+
 /// The prompt printed before each command.
 const PROMPT: &[u8] = b"$ ";
 
@@ -51,6 +54,7 @@ enum Event
 
 fn main()
 {
+    endpoint::serve_if_given();
     if std::os::seraph::startup_info().stdin_memory_cap == 0
     {
         park();
@@ -141,6 +145,11 @@ fn serve(rx: &Receiver<Event>, tx: &Sender<Event>)
                 let _ = writeln!(out, "{}", look_line(args.first().copied().unwrap_or("/")));
                 let _ = out.flush();
             }
+            "call" | "give" | "probe" =>
+            {
+                let _ = writeln!(out, "{}", endpoint_line(command, &args));
+                let _ = out.flush();
+            }
             "text" =>
             {
                 let _ = writeln!(out, "text {:#x}", ran_page());
@@ -229,6 +238,22 @@ fn look_line(path: &str) -> String
     {
         Ok(_) => format!("look {path}: found"),
         Err(e) => format!("look {path}: {:?}", e.kind()),
+    }
+}
+
+/// The line of an endpoint command: `call <name>`, `give <name>` or
+/// `probe <name> <index>` (`endpoint`).
+fn endpoint_line(command: &str, args: &[&str]) -> String
+{
+    match (command, args)
+    {
+        ("call", [name]) => endpoint::call_line(name),
+        ("give", [name]) => endpoint::give_line(name),
+        ("probe", [name, index]) => endpoint::probe_line(name, index),
+        _ => format!(
+            "leader: usage: {command} <name>{}",
+            if command == "probe" { " <index>" } else { "" }
+        ),
     }
 }
 

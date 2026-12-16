@@ -13,5 +13,8 @@ publish.workspace = true
 test = true
 doctest = false
 
+[dependencies]
+crypto = { path = "../../../shared/crypto" }
+
 [lints]
 workspace = true

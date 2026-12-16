@@ -3,25 +3,31 @@
 
 // services/viewd/apps/src/check.rs
 
-//! The checks of an app file against its seal line (docs/signing.md § Seals
-//! and Sets, § Verifier Discipline): of the whole file as it is read once,
-//! block by block ([`FileCheck`]), which gives each block's leaf, and of one
-//! block against the leaf kept for it ([`check_block`]), the only way to a
-//! [`Checked`] block, the form in which the view service hands a block over.
+//! The check of an app file's blocks against its seal line (docs/signing.md
+//! § Seals and Sets, § Verifier Discipline): [`FileCheck`], the only way to
+//! a [`Checked`] block, the form in which the view service hands a block
+//! over.
 //!
-//! A line commits a data file over one block to its hash tree's root, and
-//! any other file to its SHA-512 and length. Either way the view service
-//! reads the file once when it is opened, computes the leaf of each block
-//! salted with the line's SHA-512 (`objsig::app::tree::leaf`), and checks
-//! the whole: the root over the leaves for a line that carries one, the
-//! SHA-512 of the bytes otherwise, the length in both. The leaves, once the
-//! whole has checked, stand for the line: each later read of a block checks
-//! the bytes it hands over against the block's leaf.
+//! A line commits a file over one block to its hash tree's root, and a file
+//! of one block or none to its SHA-512, its length in both. A block of a
+//! file with a tree is checked by its path alone: the nodes above it come
+//! from the file's tree file (`objsig::app::tree::stored`), which the store
+//! keeps beside the file and the seal does not name, so each node is
+//! trusted for nothing until it checks. A node is read into memory only the
+//! view service maps (the walk's scratch), hashed there, and compared with
+//! the hash its parent holds, or for the top node with the line's root over
+//! it; only then is it kept ([`NodeCache`]), and a block is checked against
+//! the leaf its kept level-0 node holds. [`FileCheck`] remembers which
+//! node of each level is kept, the path of the last block checked, so a
+//! read of the next block reads no node until it leaves that node.
+//!
+//! The hash ([`TreeHash`]) and the cache are parameters, so the proof
+//! checks the walk on a model hash.
 
 use alloc::vec::Vec;
 
-use crypto::Sha512;
-use objsig::app::tree::{self, FANOUT, Geometry};
+use objsig::app::Line;
+use objsig::app::tree::{self, Geometry, MAX_NODE_LEVELS, stored};
 
 use crate::Digest;
 use crate::index::FileLine;
@@ -32,11 +38,133 @@ pub enum Fault
 {
     /// A block, or the file, is not as long as the line gives it.
     Length,
-    /// A block's leaf, the root over the leaves, or the file's SHA-512 is
-    /// not the line's.
+    /// A block's leaf, or the SHA-512 of a file of one block, is not the
+    /// line's.
     Hash,
-    /// The heap could not hold a level of the tree over the leaves.
+    /// The tree file is not as long as the line's tree, or a node of it does
+    /// not hash to its parent's hash or, the top one, to the line's root;
+    /// or the line carries a tree where its length gives none, or none where
+    /// it gives one.
+    Tree,
+    /// The memory a node is kept in could not be had.
     Memory,
+}
+
+/// The hashes of a check.
+pub trait TreeHash
+{
+    /// The SHA-512 of a file of one block.
+    fn whole(&self, bytes: &[u8]) -> Digest;
+    /// The leaf of `block` salted with `salt` (`tree::leaf`).
+    fn leaf(&self, salt: &Digest, block: &[u8]) -> Digest;
+    /// The node over `hashes`, whole hashes in order, salted with `salt`
+    /// (`stored::node_over`).
+    fn node(&self, salt: &Digest, hashes: &[u8]) -> Digest;
+    /// The tree root of a file of `length` bytes whose top is `top`
+    /// (`tree::root`).
+    fn root(&self, length: u64, salt: &Digest, top: &Digest) -> Digest;
+}
+
+/// SHA-512, as `objsig::app::tree` hashes a tree.
+pub struct Sha512Tree;
+
+impl TreeHash for Sha512Tree
+{
+    fn whole(&self, bytes: &[u8]) -> Digest
+    {
+        crypto::sha512(bytes)
+    }
+
+    fn leaf(&self, salt: &Digest, block: &[u8]) -> Digest
+    {
+        tree::leaf(salt, block)
+    }
+
+    fn node(&self, salt: &Digest, hashes: &[u8]) -> Digest
+    {
+        // A node the walk reads is 1 to 64 whole hashes (`stored::place`);
+        // any other is no node, and its all-zero hash matches none.
+        stored::node_over(salt, hashes).unwrap_or([0; 64])
+    }
+
+    fn root(&self, length: u64, salt: &Digest, top: &Digest) -> Digest
+    {
+        tree::root(length, salt, top)
+    }
+}
+
+/// Where a check keeps the nodes it has checked: one node for each level,
+/// in memory only the view service maps.
+pub trait NodeCache
+{
+    /// Keep `node`, checked, for `level`, in place of the one kept there.
+    ///
+    /// # Errors
+    ///
+    /// [`Fault::Memory`] when it cannot be kept.
+    fn keep(&mut self, level: u32, node: &[u8]) -> Result<(), Fault>;
+
+    /// The hash at `slot` of the node kept for `level`.
+    fn hash(&self, level: u32, slot: usize) -> Option<Digest>;
+}
+
+/// A [`NodeCache`] on the heap: a check that keeps nothing past one
+/// request.
+#[derive(Default)]
+pub struct HeapCache
+{
+    nodes: Vec<Vec<u8>>,
+}
+
+impl NodeCache for HeapCache
+{
+    fn keep(&mut self, level: u32, node: &[u8]) -> Result<(), Fault>
+    {
+        let at = usize::try_from(level).map_err(|_| Fault::Memory)?;
+        if self.nodes.len() <= at
+        {
+            self.nodes
+                .try_reserve(at.saturating_add(1).saturating_sub(self.nodes.len()))
+                .map_err(|_| Fault::Memory)?;
+            self.nodes.resize_with(at.saturating_add(1), Vec::new);
+        }
+        let kept = self.nodes.get_mut(at).ok_or(Fault::Memory)?;
+        kept.clear();
+        kept.try_reserve_exact(node.len())
+            .map_err(|_| Fault::Memory)?;
+        kept.extend_from_slice(node);
+        Ok(())
+    }
+
+    fn hash(&self, level: u32, slot: usize) -> Option<Digest>
+    {
+        hash_at(self.nodes.get(usize::try_from(level).ok()?)?, slot)
+    }
+}
+
+/// The hash at `slot` of the node `node`.
+#[must_use]
+pub fn hash_at(node: &[u8], slot: usize) -> Option<Digest>
+{
+    let at = slot.checked_mul(stored::HASH_LEN)?;
+    node.get(at..at.checked_add(stored::HASH_LEN)?)?
+        .try_into()
+        .ok()
+}
+
+/// What a check reads and keeps nodes with: the hashes, the cache, the read
+/// of the tree file at an offset into a buffer, and the buffer a node is
+/// read into and checked in, at least a block long.
+pub struct Walk<'w, H, C, R>
+{
+    /// The hashes.
+    pub hash: &'w H,
+    /// The nodes kept.
+    pub cache: &'w mut C,
+    /// Read the tree file from an offset into the whole of a buffer.
+    pub read: R,
+    /// The buffer a node is read into and checked in.
+    pub scratch: &'w mut [u8],
 }
 
 /// What a line commits its file to beside its length.
@@ -45,16 +173,12 @@ enum Commit
 {
     /// The hash tree's root.
     Root(Digest),
-    /// The SHA-512 of the whole file.
+    /// The SHA-512 of a file of one block or none.
     Whole(Digest),
 }
 
-/// The check of one file against its line, fed the file's blocks in order.
-///
-/// It keeps the nodes of the tree's first level as the leaves come, one
-/// for each [`FANOUT`] leaves, and the leaves of the node in progress, so it
-/// holds a sixty-fourth of the leaves' bytes, on the heap; the caller keeps each leaf
-/// [`Self::take`] gives, which later reads of its block are checked against.
+/// The check of the blocks of one file against its line, and the nodes it
+/// has kept.
 pub struct FileCheck
 {
     /// The blocks of the file; `None` for an empty file, which has none.
@@ -62,31 +186,33 @@ pub struct FileCheck
     /// The line's SHA-512, which salts every leaf and node.
     salt: Digest,
     commit: Commit,
-    /// The number of the next block.
-    next: u64,
-    /// The SHA-512 of the blocks taken, for a [`Commit::Whole`] line.
-    whole: Sha512,
-    /// The leaves of the first-level node in progress.
-    chunk: Vec<Digest>,
-    /// The first-level nodes made, for a [`Commit::Root`] line.
-    level: Vec<Digest>,
+    /// The node of each level the cache holds, checked: the path of the last
+    /// block checked.
+    held: [Option<u64>; MAX_NODE_LEVELS],
 }
 
 impl FileCheck
 {
     /// The check of a file against `line`.
-    #[must_use]
-    pub fn new(line: &FileLine) -> Self
+    ///
+    /// # Errors
+    ///
+    /// [`Fault::Tree`] when the line carries a tree root and its length
+    /// gives none, or the other way round, which no parsed seal holds.
+    pub fn new(line: &FileLine) -> Result<Self, Fault>
     {
-        Self {
+        let commit = match (line.tree, Line::has_tree(line.length))
+        {
+            (Some(root), true) => Commit::Root(root),
+            (None, false) => Commit::Whole(line.digest),
+            _ => return Err(Fault::Tree),
+        };
+        Ok(Self {
             geometry: Geometry::new(line.length),
             salt: line.digest,
-            commit: line.tree.map_or(Commit::Whole(line.digest), Commit::Root),
-            next: 0,
-            whole: Sha512::new(),
-            chunk: Vec::new(),
-            level: Vec::new(),
-        }
+            commit,
+            held: [None; MAX_NODE_LEVELS],
+        })
     }
 
     /// The blocks of the file the line gives; `None` for an empty one.
@@ -96,111 +222,180 @@ impl FileCheck
         self.geometry
     }
 
-    /// The length of the next block the file must yield; `None` once every
-    /// block is taken.
+    /// The levels of nodes of the file's tree, the nodes a cache keeps at
+    /// most: 0 for a file of one block or none, which has no tree.
     #[must_use]
-    pub fn next_len(&self) -> Option<usize>
+    pub const fn levels(&self) -> u32
     {
-        self.geometry?.block_len(self.next)
+        match (self.commit, self.geometry)
+        {
+            (Commit::Root(_), Some(geometry)) => geometry.levels(),
+            _ => 0,
+        }
     }
 
-    /// Take the next block: its leaf.
+    /// The length the file's tree file must have; `None` for a file with
+    /// no tree, or one whose tree file a `u64` cannot measure.
+    #[must_use]
+    pub const fn tree_len(&self) -> Option<u64>
+    {
+        match (self.commit, self.geometry)
+        {
+            (Commit::Root(_), Some(geometry)) => stored::file_len(&geometry),
+            _ => None,
+        }
+    }
+
+    /// Check the tree file, `tree_size` bytes long, as an open does: its
+    /// length, and its top node against the line's root, which is then
+    /// kept. Nothing for a file with no tree.
     ///
     /// # Errors
     ///
-    /// [`Fault::Length`] when it is not as long as the line gives the next
-    /// block, or every block is taken; [`Fault::Memory`] when the heap
-    /// cannot hold another first-level node.
-    pub fn take(&mut self, block: &[u8]) -> Result<Digest, Fault>
+    /// [`Fault::Tree`] when the tree file is not as long as the line's tree
+    /// gives, or its top node does not hash to the root; the faults of the
+    /// read and of the cache.
+    pub fn open<H, C, R>(
+        &mut self,
+        walk: &mut Walk<'_, H, C, R>,
+        tree_size: u64,
+    ) -> Result<(), Fault>
+    where
+        H: TreeHash,
+        C: NodeCache,
+        R: FnMut(u64, &mut [u8]) -> Result<(), Fault>,
     {
-        if self.next_len() != Some(block.len())
+        if self.levels() == 0
         {
-            return Err(Fault::Length);
+            return Ok(());
         }
-        let leaf = tree::leaf(&self.salt, block);
-        match self.commit
+        if self.tree_len() != Some(tree_size)
         {
-            Commit::Whole(_) => self.whole.update(block),
-            Commit::Root(_) =>
-            {
-                self.chunk
-                    .try_reserve_exact(FANOUT.saturating_sub(self.chunk.len()))
-                    .map_err(|_| Fault::Memory)?;
-                self.chunk.push(leaf);
-                if self.chunk.len() == FANOUT
-                {
-                    self.level.try_reserve(1).map_err(|_| Fault::Memory)?;
-                    self.level.push(tree::node(&self.salt, &self.chunk));
-                    self.chunk.clear();
-                }
-            }
+            return Err(Fault::Tree);
         }
-        self.next = self.next.saturating_add(1);
-        Ok(leaf)
+        let top = self.levels().saturating_sub(1);
+        self.descend(walk, 0, top)
     }
 
-    /// Check the whole once every block is taken.
+    /// Check `block`, the bytes read for block `index`, against the line:
+    /// for a file with a tree, the nodes of its path not kept are read,
+    /// checked and kept, top down, and the block's leaf compared with the
+    /// one its level-0 node holds; for a file of one block, its SHA-512
+    /// compared with the line's.
     ///
     /// # Errors
     ///
-    /// [`Fault::Length`] when a block is still to be taken; [`Fault::Hash`]
-    /// when the root over the leaves, or the SHA-512 of the blocks, is not the
-    /// line's; [`Fault::Memory`] when the heap cannot hold a level of the
-    /// tree.
-    pub fn finish(self) -> Result<(), Fault>
+    /// [`Fault::Length`] when `block` is not as long as the block `index`
+    /// is, or the file has no such block; [`Fault::Hash`] when its leaf or
+    /// its SHA-512 is not the line's; [`Fault::Tree`] when a node of its path
+    /// does not check; the faults of the read and of the cache.
+    pub fn block<'b, H, C, R>(
+        &mut self,
+        walk: &mut Walk<'_, H, C, R>,
+        index: u64,
+        block: &'b [u8],
+    ) -> Result<Checked<'b>, Fault>
+    where
+        H: TreeHash,
+        C: NodeCache,
+        R: FnMut(u64, &mut [u8]) -> Result<(), Fault>,
     {
-        if self.next_len().is_some()
+        let geometry = self.geometry.ok_or(Fault::Length)?;
+        if geometry.block_len(index) != Some(block.len())
         {
             return Err(Fault::Length);
         }
         let held = match self.commit
         {
-            Commit::Whole(digest) => self.whole.finalize() == digest,
-            Commit::Root(root) =>
+            Commit::Whole(digest) => walk.hash.whole(block) == digest,
+            Commit::Root(_) =>
             {
-                let geometry = self.geometry.ok_or(Fault::Hash)?;
-                let top = top(&self.salt, self.level, &self.chunk)?;
-                tree::root(geometry.length(), &self.salt, &top) == root
+                self.descend(walk, index, 0)?;
+                let (node, slot) = stored::parent(index);
+                if self.held.first() != Some(&Some(node))
+                {
+                    return Err(Fault::Tree);
+                }
+                walk.cache.hash(0, slot) == Some(walk.hash.leaf(&self.salt, block))
             }
         };
-        if held { Ok(()) } else { Err(Fault::Hash) }
-    }
-}
-
-/// The top of the tree salted with `salt` whose first level is `level`,
-/// then the node over `rest`, the leaves past the last whole node: the one
-/// hash of the first level that holds one, each level cut into nodes of
-/// [`FANOUT`] hashes from its start (`objsig::app::tree`). A file of one
-/// block is its leaf; `Hash` for no leaf.
-fn top(salt: &Digest, mut level: Vec<Digest>, rest: &[Digest]) -> Result<Digest, Fault>
-{
-    if level.is_empty()
-    {
-        return match rest
+        if held
         {
-            [] => Err(Fault::Hash),
-            [leaf] => Ok(*leaf),
-            leaves => Ok(tree::node(salt, leaves)),
+            Ok(Checked { bytes: block })
+        }
+        else
+        {
+            Err(Fault::Hash)
+        }
+    }
+
+    /// Keep the nodes of block `index`'s path from the top down to
+    /// `lowest`, each read, checked against its parent kept, or the top
+    /// against the root, and kept; a node already kept is not read again.
+    fn descend<H, C, R>(
+        &mut self,
+        walk: &mut Walk<'_, H, C, R>,
+        index: u64,
+        lowest: u32,
+    ) -> Result<(), Fault>
+    where
+        H: TreeHash,
+        C: NodeCache,
+        R: FnMut(u64, &mut [u8]) -> Result<(), Fault>,
+    {
+        let geometry = self.geometry.ok_or(Fault::Length)?;
+        let Commit::Root(root) = self.commit
+        else
+        {
+            return Err(Fault::Tree);
         };
+        let levels = geometry.levels();
+        let mut level = levels;
+        // One pass a level, at most MAX_NODE_LEVELS: a bound a model checker
+        // sees.
+        for _ in 0..MAX_NODE_LEVELS
+        {
+            if level <= lowest
+            {
+                break;
+            }
+            level = level.saturating_sub(1);
+            let at = stored::path_node(index, level);
+            let slot = usize::try_from(level).map_err(|_| Fault::Tree)?;
+            if self.held.get(slot) == Some(&Some(at))
+            {
+                continue;
+            }
+            // Forgotten before the read: a node that fails leaves none kept.
+            *self.held.get_mut(slot).ok_or(Fault::Tree)? = None;
+            let (offset, len) = stored::place(&geometry, level, at).ok_or(Fault::Length)?;
+            let node = walk.scratch.get_mut(..len).ok_or(Fault::Memory)?;
+            (walk.read)(offset, node)?;
+            let node: &[u8] = node;
+            let hash = walk.hash.node(&self.salt, node);
+            let fits = if level.saturating_add(1) == levels
+            {
+                walk.hash.root(geometry.length(), &self.salt, &hash) == root
+            }
+            else
+            {
+                let (parent, in_parent) = stored::parent(at);
+                self.held.get(slot.saturating_add(1)) == Some(&Some(parent))
+                    && walk.cache.hash(level.saturating_add(1), in_parent) == Some(hash)
+            };
+            if !fits
+            {
+                return Err(Fault::Tree);
+            }
+            walk.cache.keep(level, node)?;
+            *self.held.get_mut(slot).ok_or(Fault::Tree)? = Some(at);
+        }
+        Ok(())
     }
-    if !rest.is_empty()
-    {
-        level.try_reserve(1).map_err(|_| Fault::Memory)?;
-        level.push(tree::node(salt, rest));
-    }
-    while level.len() > 1
-    {
-        let mut up = Vec::new();
-        up.try_reserve_exact(level.len().div_ceil(FANOUT))
-            .map_err(|_| Fault::Memory)?;
-        up.extend(level.chunks(FANOUT).map(|nodes| tree::node(salt, nodes)));
-        level = up;
-    }
-    level.first().copied().ok_or(Fault::Hash)
 }
 
-/// A block whose bytes checked against the leaf kept for it: what the view
-/// service hands over, and only a check makes one.
+/// A block whose bytes checked against its line: what the view service
+/// hands over, and only [`FileCheck::block`] makes one.
 #[derive(Debug)]
 pub struct Checked<'b>
 {
@@ -217,56 +412,11 @@ impl<'b> Checked<'b>
     }
 }
 
-/// Check `block`, the bytes read for block `index` of a file of
-/// `geometry`, against `kept`, the leaf its file's check gave for that
-/// block, `leaf_of` giving the leaf of the bytes.
-///
-/// # Errors
-///
-/// [`Fault::Length`] when `block` is not as long as the block `index`
-/// is, or the file has no such block; [`Fault::Hash`] when its leaf is not
-/// `kept`.
-pub fn check_block<'b>(
-    geometry: &Geometry,
-    index: u64,
-    kept: &Digest,
-    block: &'b [u8],
-    leaf_of: impl FnOnce(&[u8]) -> Digest,
-) -> Result<Checked<'b>, Fault>
-{
-    if geometry.block_len(index) != Some(block.len())
-    {
-        return Err(Fault::Length);
-    }
-    if leaf_of(block) != *kept
-    {
-        return Err(Fault::Hash);
-    }
-    Ok(Checked { bytes: block })
-}
-
-/// [`check_block`] with the leaf of the hash tree salted with `salt`, the
-/// line's SHA-512.
-///
-/// # Errors
-///
-/// As [`check_block`].
-pub fn leaf_check<'b>(
-    geometry: &Geometry,
-    index: u64,
-    kept: &Digest,
-    salt: &Digest,
-    block: &'b [u8],
-) -> Result<Checked<'b>, Fault>
-{
-    check_block(geometry, index, kept, block, |bytes| {
-        tree::leaf(salt, bytes)
-    })
-}
-
 #[cfg(test)]
 mod tests
 {
+    use core::cell::Cell;
+
     use objsig::app::LineRole;
     use objsig::app::tree::BLOCK_LEN;
 
@@ -284,8 +434,7 @@ mod tests
             .collect()
     }
 
-    /// The line a packer writes for `file`: a tree root when `role` and the
-    /// length carry one.
+    /// The line a packer writes for `file`.
     fn line_of(file: &[u8], role: LineRole) -> FileLine
     {
         let length = file.len() as u64;
@@ -294,35 +443,89 @@ mod tests
             role,
             length,
             digest: crypto::sha512(file),
-            tree: objsig::app::Line::has_tree(role, length).then(|| tree::tree_root(file).unwrap()),
+            tree: Line::has_tree(length).then(|| tree::tree_root(file).unwrap()),
         }
     }
 
-    /// Run `file` through a check against `line`: the leaves, or the fault.
-    fn check(line: &FileLine, file: &[u8]) -> Result<Vec<Digest>, Fault>
+    /// The tree file a packer writes for `file`.
+    fn tree_file(file: &[u8]) -> Vec<u8>
     {
-        let mut check = FileCheck::new(line);
-        let mut leaves = Vec::new();
-        let mut rest = file;
-        while let Some(len) = check.next_len()
+        let geometry = Geometry::new(file.len() as u64).unwrap();
+        let mut out =
+            alloc::vec![0; usize::try_from(stored::file_len(&geometry).unwrap()).unwrap()];
+        stored::write(file, &mut out).unwrap();
+        out
+    }
+
+    /// A store of one file and its tree file, counting the node reads.
+    struct Store
+    {
+        file: Vec<u8>,
+        tree: Vec<u8>,
+        reads: Cell<usize>,
+    }
+
+    impl Store
+    {
+        fn new(file: Vec<u8>) -> Self
         {
-            let (block, after) = rest.split_at(len.min(rest.len()));
-            leaves.push(check.take(block)?);
-            rest = after;
+            let tree = if Line::has_tree(file.len() as u64)
+            {
+                tree_file(&file)
+            }
+            else
+            {
+                Vec::new()
+            };
+            Self {
+                file,
+                tree,
+                reads: Cell::new(0),
+            }
         }
-        if !rest.is_empty()
+
+        fn read(&self) -> impl FnMut(u64, &mut [u8]) -> Result<(), Fault> + '_
         {
-            return Err(Fault::Length);
+            |offset, out| {
+                self.reads.set(self.reads.get() + 1);
+                let at = usize::try_from(offset).unwrap();
+                out.copy_from_slice(self.tree.get(at..at + out.len()).ok_or(Fault::Tree)?);
+                Ok(())
+            }
         }
-        check.finish()?;
-        Ok(leaves)
+
+        /// Open against `line`, then check every block in order: each
+        /// block's fault, or the open's.
+        fn run(&self, line: &FileLine) -> Result<Vec<Result<(), Fault>>, Fault>
+        {
+            let mut check = FileCheck::new(line)?;
+            let mut cache = HeapCache::default();
+            let mut scratch = [0u8; BLOCK_LEN];
+            let mut walk = Walk {
+                hash: &Sha512Tree,
+                cache: &mut cache,
+                read: self.read(),
+                scratch: &mut scratch,
+            };
+            check.open(&mut walk, self.tree.len() as u64)?;
+            Ok(self
+                .file
+                .chunks(BLOCK_LEN)
+                .enumerate()
+                .map(|(index, block)| {
+                    check
+                        .block(&mut walk, index as u64, block)
+                        .map(|checked| assert_eq!(checked.bytes(), block))
+                })
+                .collect())
+        }
     }
 
     // Defect caught: a file the packer sealed refused, at a size where the
-    // tree's shape changes (one block, a part block, one node, two levels),
-    // or a file whose line carries no tree checked against another digest.
+    // tree's shape changes (one block, a part block, one node, two levels,
+    // three), program or data.
     #[test]
-    fn a_file_as_sealed_checks_against_its_line()
+    fn every_block_of_a_file_as_sealed_checks()
     {
         for (len, role) in [
             (0, LineRole::Program),
@@ -332,122 +535,400 @@ mod tests
             (64 * BLOCK_LEN, LineRole::Data),
             (65 * BLOCK_LEN + 1, LineRole::Data),
             (3 * BLOCK_LEN + 100, LineRole::Program),
+            (64 * 64 * BLOCK_LEN + 1, LineRole::Data),
         ]
         {
-            let file = bytes(len, 3);
-            let leaves = check(&line_of(&file, role), &file).unwrap();
-            assert_eq!(leaves.len(), len.div_ceil(BLOCK_LEN));
+            let store = Store::new(bytes(len, 3));
+            let results = store.run(&line_of(&store.file, role)).unwrap();
+            assert_eq!(results.len(), len.div_ceil(BLOCK_LEN));
+            assert!(results.iter().all(Result::is_ok), "{len}");
         }
     }
 
-    // Defect caught: a file with one block changed after sealing, under a
-    // tree root or a SHA-512, admitted when it is opened.
+    // Defect caught: a block changed after sealing handed over, under a
+    // tree or a SHA-512, or its neighbours refused with it.
     #[test]
-    fn a_file_with_a_block_changed_does_not_check()
+    fn a_changed_block_alone_is_refused()
     {
-        for role in [LineRole::Data, LineRole::Program]
+        for len in [3 * BLOCK_LEN + 100, 1000]
         {
-            let file = bytes(3 * BLOCK_LEN + 100, 5);
-            let line = line_of(&file, role);
-            let mut changed = file.clone();
-            changed[2 * BLOCK_LEN + 7] ^= 1;
-            assert_eq!(check(&line, &changed), Err(Fault::Hash));
+            let mut store = Store::new(bytes(len, 5));
+            let line = line_of(&store.file, LineRole::Data);
+            let at = len - 7;
+            store.file[at] ^= 1;
+            let results = store.run(&line).unwrap();
+            for (index, result) in results.iter().enumerate()
+            {
+                let want = if index == at / BLOCK_LEN
+                {
+                    Err(Fault::Hash)
+                }
+                else
+                {
+                    Ok(())
+                };
+                assert_eq!(*result, want, "{len} {index}");
+            }
         }
     }
 
-    // Defect caught: a file shorter or longer than its line admitted, at a
-    // whole block or within the last one.
+    // Defect caught: a node of the tree file changed, at any level, used to
+    // check a block, or a tree file of another length opened.
     #[test]
-    fn a_file_of_another_length_does_not_check()
+    fn a_changed_node_or_tree_file_is_refused()
     {
-        let file = bytes(3 * BLOCK_LEN + 100, 9);
+        let file = bytes(65 * BLOCK_LEN + 1, 9);
         let line = line_of(&file, LineRole::Data);
-        for len in [file.len() - 1, 3 * BLOCK_LEN, 2 * BLOCK_LEN]
+        // The top node, at offset 0: the open refuses.
+        let mut store = Store::new(file.clone());
+        store.tree[5] ^= 1;
+        assert_eq!(store.run(&line).unwrap_err(), Fault::Tree);
+        // The second level-0 node: its blocks alone are refused.
+        let mut store = Store::new(file.clone());
+        store.tree[2 * BLOCK_LEN + 70] ^= 1;
+        let results = store.run(&line).unwrap();
+        assert!(results[..64].iter().all(Result::is_ok));
+        assert!(results[64..].iter().all(|r| *r == Err(Fault::Tree)));
+        // The padding of a short node is never read.
+        let mut store = Store::new(file.clone());
+        store.tree[2 * BLOCK_LEN + 200] ^= 1;
+        assert!(store.run(&line).unwrap().iter().all(Result::is_ok));
+        // A tree file one byte short, or one block long.
+        for cut in [1, BLOCK_LEN]
         {
-            assert_eq!(check(&line, &file[..len]), Err(Fault::Length));
+            let mut store = Store::new(file.clone());
+            store.tree.truncate(store.tree.len() - cut);
+            assert_eq!(store.run(&line).unwrap_err(), Fault::Tree);
         }
-        let mut longer = file.clone();
-        longer.push(0);
-        assert_eq!(check(&line, &longer), Err(Fault::Length));
-        let mut check = FileCheck::new(&line);
-        assert_eq!(check.take(&file[..BLOCK_LEN - 1]), Err(Fault::Length));
+        // Two level-0 nodes swapped: each in the other's place.
+        let mut store = Store::new(file.clone());
+        let (one, two) = store.tree.split_at_mut(2 * BLOCK_LEN);
+        one[BLOCK_LEN..].swap_with_slice(&mut two[..BLOCK_LEN]);
+        let results = store.run(&line).unwrap();
+        assert!(results.iter().all(|r| *r == Err(Fault::Tree)));
     }
 
-    // Defect caught: a block handed over whose bytes differ from those its
-    // file's check read, or one of another length.
+    // Defect caught: a node read again for every block, so a sequential read
+    // costs a node a block; or a node kept across a refusal.
     #[test]
-    fn a_block_checks_only_as_it_was_read()
+    fn a_kept_node_is_not_read_again()
     {
-        let file = bytes(2 * BLOCK_LEN + 10, 11);
-        let line = line_of(&file, LineRole::Data);
-        let leaves = check(&line, &file).unwrap();
-        let geometry = Geometry::new(line.length).unwrap();
-        let last = &file[2 * BLOCK_LEN..];
-        let checked = leaf_check(&geometry, 2, &leaves[2], &line.digest, last).unwrap();
-        assert_eq!(checked.bytes(), last);
-        let mut changed = last.to_vec();
-        changed[3] ^= 0x80;
+        let store = Store::new(bytes(130 * BLOCK_LEN, 1));
+        let results = store.run(&line_of(&store.file, LineRole::Data)).unwrap();
+        assert!(results.iter().all(Result::is_ok));
+        // The top at the open, then each of the three level-0 nodes once.
+        assert_eq!(store.reads.get(), 4);
+    }
+
+    // Defect caught: a block of another length than its place, or past the
+    // file's end, handed over; a line whose tree does not match its length
+    // admitted.
+    #[test]
+    fn a_block_of_another_length_or_line_is_refused()
+    {
+        let store = Store::new(bytes(2 * BLOCK_LEN + 10, 11));
+        let line = line_of(&store.file, LineRole::Data);
+        let mut check = FileCheck::new(&line).unwrap();
+        let mut cache = HeapCache::default();
+        let mut scratch = [0u8; BLOCK_LEN];
+        let mut walk = Walk {
+            hash: &Sha512Tree,
+            cache: &mut cache,
+            read: store.read(),
+            scratch: &mut scratch,
+        };
+        check.open(&mut walk, store.tree.len() as u64).unwrap();
+        let last = &store.file[2 * BLOCK_LEN..];
+        assert_eq!(check.block(&mut walk, 1, last).unwrap_err(), Fault::Length);
+        assert_eq!(check.block(&mut walk, 3, last).unwrap_err(), Fault::Length);
+        assert_eq!(check.block(&mut walk, 2, last).unwrap().bytes(), last);
+        let short = Store::new(bytes(100, 1));
+        let line = line_of(&short.file, LineRole::Data);
         assert_eq!(
-            leaf_check(&geometry, 2, &leaves[2], &line.digest, &changed).unwrap_err(),
-            Fault::Hash
+            FileCheck::new(&FileLine {
+                tree: Some([0; 64]),
+                ..line
+            })
+            .err(),
+            Some(Fault::Tree)
         );
+        let long = line_of(&store.file, LineRole::Program);
         assert_eq!(
-            leaf_check(&geometry, 1, &leaves[2], &line.digest, last).unwrap_err(),
-            Fault::Length
-        );
-        assert_eq!(
-            leaf_check(&geometry, 3, &leaves[2], &line.digest, last).unwrap_err(),
-            Fault::Length
+            FileCheck::new(&FileLine { tree: None, ..long }).err(),
+            Some(Fault::Tree)
         );
     }
 }
 
+/// The proofs of the walk, on a model hash, which no proof may take for
+/// SHA-512 (docs/coding-standards.md § Proof Harnesses): each model hash is
+/// a function of its input's first byte and length, so a proof checks the
+/// comparisons the walk makes, and the host tests and the property check
+/// the same walk on SHA-512.
 #[cfg(kani)]
 mod proofs
 {
+    use objsig::app::LineRole;
     use objsig::app::tree::BLOCK_LEN;
 
     use super::*;
 
-    /// A block is handed over only after its check: [`check_block`] gives a
-    /// [`Checked`], whose bytes are the block's, exactly when the block is
-    /// as long as its place in the file and its leaf is the one kept for it,
-    /// whatever the leaf function returns. The file's length and the block's
-    /// place are any, so every shape of tree and every block of it is
-    /// covered; the block's bytes are a run of one block's buffer, which the
-    /// check reads only through the leaf function. Unwind 65: the comparison
-    /// of two 64-byte digests is a `memcmp` of 64 passes, and once more to
-    /// leave it, more than `Geometry::new`'s loop takes, once per level of
-    /// nodes, at most `tree::MAX_NODE_LEVELS` (9) times for a 64-bit length.
-    #[kani::proof]
-    #[kani::unwind(65)]
-    fn a_block_is_handed_over_only_after_its_check()
+    /// A hash of `tag`, the first byte and the length of `bytes`.
+    fn model(tag: u8, bytes: &[u8]) -> Digest
     {
-        static BUFFER: [u8; BLOCK_LEN] = [0; BLOCK_LEN];
-        let length: u64 = kani::any();
+        let mut digest = [0u8; 64];
+        let len = bytes.len().to_le_bytes();
+        digest[0] = tag;
+        digest[1] = bytes.first().copied().unwrap_or(0);
+        digest[2] = len[0];
+        digest[3] = len[1];
+        digest
+    }
+
+    struct Model;
+
+    impl TreeHash for Model
+    {
+        fn whole(&self, bytes: &[u8]) -> Digest
+        {
+            model(1, bytes)
+        }
+
+        fn leaf(&self, _: &Digest, block: &[u8]) -> Digest
+        {
+            model(2, block)
+        }
+
+        fn node(&self, _: &Digest, hashes: &[u8]) -> Digest
+        {
+            model(3, hashes)
+        }
+
+        fn root(&self, length: u64, _: &Digest, top: &Digest) -> Digest
+        {
+            let mut root = *top;
+            root[4] = 4;
+            root[5] = length.to_le_bytes()[0];
+            root
+        }
+    }
+
+    /// The bytes a harness gives a node: room for the nodes of 8 hashes,
+    /// so a harness's tree reads only nodes that short, and a full node
+    /// fails its read (`Fault::Memory`) and serves nothing. A full node of
+    /// 4096 bytes, and a symbolic file length, take CBMC past CI's memory
+    /// (12 GiB); a node's check does not depend on its length, and the
+    /// geometry a length gives is objsig's, host-tested there
+    /// (`objsig::app::tree::stored`).
+    const NODE_ROOM: usize = 8 * stored::HASH_LEN;
+
+    /// Two levels of nodes kept in arrays.
+    struct Slots
+    {
+        nodes: [[u8; NODE_ROOM]; 2],
+        lens: [usize; 2],
+    }
+
+    impl NodeCache for Slots
+    {
+        fn keep(&mut self, level: u32, node: &[u8]) -> Result<(), Fault>
+        {
+            let at = level as usize;
+            self.nodes[at][..node.len()].copy_from_slice(node);
+            self.lens[at] = node.len();
+            Ok(())
+        }
+
+        fn hash(&self, level: u32, slot: usize) -> Option<Digest>
+        {
+            let at = level as usize;
+            hash_at(self.nodes.get(at)?.get(..self.lens[at])?, slot)
+        }
+    }
+
+    /// The nodes `slots` keeps for block `index` of a file of
+    /// `geometry` check up to `root`, and `block` against the leaf they
+    /// hold: the path a served block must have.
+    fn path_holds(slots: &Slots, geometry: &Geometry, index: u64, root: &Digest, block: &[u8])
+    {
+        let salt = [0u8; 64];
+        let levels = geometry.levels();
+        assert!(levels <= 2);
+        assert!(slots.hash(0, stored::parent(index).1) == Some(Model.leaf(&salt, block)));
+        for level in 0..2
+        {
+            if level >= levels
+            {
+                break;
+            }
+            let at = level as usize;
+            let hash = Model.node(&salt, &slots.nodes[at][..slots.lens[at]]);
+            if level + 1 == levels
+            {
+                assert!(Model.root(geometry.length(), &salt, &hash) == *root);
+            }
+            else
+            {
+                let slot = stored::parent(stored::path_node(index, level)).1;
+                assert!(slots.hash(level + 1, slot) == Some(hash));
+            }
+        }
+    }
+
+    /// A check of a file of `length` bytes under `root`, and its blocks.
+    fn setup(length: u64, root: &Digest) -> (Geometry, FileCheck)
+    {
+        let line = FileLine {
+            path: Vec::new(),
+            role: LineRole::Data,
+            length,
+            digest: [0; 64],
+            tree: Some(*root),
+        };
+        (
+            Geometry::new(length).unwrap(),
+            FileCheck::new(&line).unwrap(),
+        )
+    }
+
+    /// Any bytes for a node the walk reads: the tree file is the store's.
+    fn any_node(_: u64, out: &mut [u8]) -> Result<(), Fault>
+    {
+        let bytes: [u8; NODE_ROOM] = kani::any();
+        out.copy_from_slice(&bytes[..out.len()]);
+        Ok(())
+    }
+
+    /// Read any block of any length through `check`, and when it is served
+    /// show that it is the bytes read, at the length of its place, and that
+    /// its path in `slots` checks to `root`.
+    fn read_any(
+        check: &mut FileCheck,
+        walk: &mut Walk<'_, Model, Slots, fn(u64, &mut [u8]) -> Result<(), Fault>>,
+        geometry: &Geometry,
+        root: &Digest,
+    )
+    {
         let index: u64 = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= BLOCK_LEN);
-        let Some(geometry) = Geometry::new(length)
-        else
+        let bytes: [u8; BLOCK_LEN] = kani::any();
+        let block = &bytes[..len];
+        if let Ok(checked) = check.block(walk, index, block)
         {
-            return;
+            assert!(checked.bytes().as_ptr() == block.as_ptr() && checked.bytes().len() == len);
+            assert!(geometry.block_len(index) == Some(len));
+            path_holds(walk.cache, geometry, index, root, block);
+        }
+    }
+
+    /// A block is served only after its path checks to the root: whatever
+    /// the tree file holds and whatever bytes are read for a block, a
+    /// [`Checked`] block is those bytes at the length of its place, and the
+    /// node kept for it hashes to the line's root with the block's leaf in
+    /// its slot. The first read of a file of 8 blocks, the last short, one
+    /// level of nodes (`NODE_ROOM`), at any block. Unwind 65: the comparison of two 64-byte digests
+    /// is a `memcmp` of 64 passes, and once more to leave it, more than any
+    /// other loop (the levels' at most `tree::MAX_NODE_LEVELS`, 9).
+    #[kani::proof]
+    #[kani::unwind(65)]
+    #[kani::solver(cadical)]
+    fn a_block_is_served_only_after_its_path_checks_to_the_root()
+    {
+        let length: u64 = 8 * BLOCK_LEN as u64 - 100;
+        let root: Digest = kani::any();
+        let (geometry, mut check) = setup(length, &root);
+        let mut slots = Slots {
+            nodes: [[0; NODE_ROOM]; 2],
+            lens: [0; 2],
         };
-        let kept: Digest = kani::any();
-        let leaf: Digest = kani::any();
-        let block = &BUFFER[..len];
-        let fits = geometry.block_len(index) == Some(len);
-        match check_block(&geometry, index, &kept, block, |_| leaf)
+        let mut scratch = [0u8; NODE_ROOM];
+        let mut walk = Walk {
+            hash: &Model,
+            cache: &mut slots,
+            read: any_node as fn(u64, &mut [u8]) -> Result<(), Fault>,
+            scratch: &mut scratch,
+        };
+        read_any(&mut check, &mut walk, &geometry, &root);
+    }
+
+    /// A block a later read serves, with the nodes an earlier read kept, has
+    /// its own path checked to the root: each kept node is used only for a
+    /// block whose path it lies on, its parent kept, and a node off that
+    /// path, or one a failed read forgot, is read and checked again. A file
+    /// of 72 blocks, the last short, two levels of nodes, read at any block
+    /// and then at any block again: a block of the first level-0 node, which
+    /// is full, fails its node's read (`NODE_ROOM`) and leaves that level
+    /// kept by none, and one of the second, of 8 hashes, is served on the
+    /// top node kept or read again. Unwind 65, as above.
+    #[kani::proof]
+    #[kani::unwind(65)]
+    #[kani::solver(cadical)]
+    fn a_later_block_is_served_only_after_its_own_path_checks()
+    {
+        let length: u64 = 72 * BLOCK_LEN as u64 - 100;
+        let root: Digest = kani::any();
+        let (geometry, mut check) = setup(length, &root);
+        let mut slots = Slots {
+            nodes: [[0; NODE_ROOM]; 2],
+            lens: [0; 2],
+        };
+        let mut scratch = [0u8; NODE_ROOM];
+        let mut walk = Walk {
+            hash: &Model,
+            cache: &mut slots,
+            read: any_node as fn(u64, &mut [u8]) -> Result<(), Fault>,
+            scratch: &mut scratch,
+        };
+        let first: u64 = kani::any();
+        let bytes: [u8; BLOCK_LEN] = kani::any();
+        let _ = check.block(
+            &mut walk,
+            first,
+            &bytes[..geometry.block_len(first).unwrap_or(0)],
+        );
+        read_any(&mut check, &mut walk, &geometry, &root);
+    }
+
+    /// A file of one block is served only when its bytes hash to the line's
+    /// SHA-512 and are as long as the line, and no node is read for it.
+    #[kani::proof]
+    #[kani::unwind(65)]
+    #[kani::solver(cadical)]
+    fn a_one_block_file_is_served_only_after_its_hash()
+    {
+        let length: u64 = kani::any();
+        kani::assume(length <= BLOCK_LEN as u64);
+        let digest: Digest = kani::any();
+        let line = FileLine {
+            path: Vec::new(),
+            role: LineRole::Program,
+            length,
+            digest,
+            tree: None,
+        };
+        let mut check = FileCheck::new(&line).unwrap();
+        let mut slots = Slots {
+            nodes: [[0; NODE_ROOM]; 2],
+            lens: [0; 2],
+        };
+        let mut scratch = [0u8; NODE_ROOM];
+        let mut walk = Walk {
+            hash: &Model,
+            cache: &mut slots,
+            read: |_: u64, _: &mut [u8]| -> Result<(), Fault> { unreachable!() },
+            scratch: &mut scratch,
+        };
+        assert!(check.open(&mut walk, 0).is_ok());
+        let index: u64 = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= BLOCK_LEN);
+        let bytes: [u8; BLOCK_LEN] = kani::any();
+        let block = &bytes[..len];
+        if let Ok(checked) = check.block(&mut walk, index, block)
         {
-            Ok(checked) =>
-            {
-                assert!(fits && leaf == kept);
-                assert!(checked.bytes().as_ptr() == block.as_ptr() && checked.bytes().len() == len);
-            }
-            Err(Fault::Length) => assert!(!fits),
-            Err(Fault::Hash) => assert!(fits && leaf != kept),
-            // A block's check allocates nothing.
-            Err(Fault::Memory) => unreachable!(),
+            assert!(checked.bytes().len() == len && len as u64 == length && index == 0);
+            assert!(Model.whole(block) == digest);
         }
     }
 }

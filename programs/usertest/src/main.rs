@@ -262,8 +262,8 @@ fn as_sealed(bytes: &[u8], len: usize, seed: u8, how: &str) -> Result<(), String
 
 /// Open the file at `path` and read it whole once, in one read, which takes
 /// it as pages (`FS_READ_MEMORY`), and log how long each took: the open
-/// checks the whole file against its seal, and the read checks each block
-/// again (services/viewd/docs/apps.md § Block checks). docs/limits.md states
+/// checks the tree file's top node against the seal's root, and the read
+/// checks each block by its path (services/viewd/docs/apps.md § Block checks). docs/limits.md states
 /// the cost of a block-checked read from these lines.
 fn timed_read(path: &str, len: usize, seed: u8) -> Result<(), String>
 {

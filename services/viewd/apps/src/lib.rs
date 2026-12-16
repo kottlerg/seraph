@@ -13,10 +13,10 @@
 //! - [`Index`]: the tree an app's seal names, its directories and files,
 //!   built from the seal's lines once procmgr has verified the seal.
 //! - [`AppNode`]: the node id of a node of one app's tree.
-//! - [`FileCheck`] and [`check_block`]: the check of a whole file against
-//!   its line as it is read block by block, which gives each block's leaf,
-//!   and the check of one block against the leaf kept for it, the only way
-//!   to the [`Checked`] form a block is handed over in.
+//! - [`FileCheck`]: the check of a file's blocks against its line, each by
+//!   its path in the file's hash tree, whose nodes it reads from the tree
+//!   file beside the file and checks before it keeps them ([`NodeCache`]);
+//!   the only way to the [`Checked`] form a block is handed over in.
 //! - [`action`]: what the app-tree endpoint does with each request the
 //!   fs-driver request gate admits: every operation that would change a tree
 //!   is refused.
@@ -34,7 +34,9 @@ mod node;
 pub mod property;
 mod serve;
 
-pub use check::{Checked, Fault, FileCheck, check_block, leaf_check};
+pub use check::{
+    Checked, Fault, FileCheck, HeapCache, NodeCache, Sha512Tree, TreeHash, Walk, hash_at,
+};
 pub use index::{FileLine, Index, IndexError, Kind, LINES_MAX, Miss, NODES_MAX};
 pub use node::{APPS_LIMIT, AppNode, NODE_BITS};
 pub use serve::{Action, Held, action, mutates};

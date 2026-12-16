@@ -5,14 +5,18 @@
 
 //! The names of a store (docs/application-model.md § Stores and sets): an
 //! app's directory, named by its seal hash, and the files it holds beside the
-//! app's own, the signed seal, the seal's sub-listings and the manifest.
+//! app's own, the signed seal, the seal's sub-listings, the tree files and the
+//! manifest.
 //!
 //! An app's directory holds the files its seal lists at their paths, the
-//! signed seal at [`SEAL`], and the sub-listing a reference of the seal's
-//! root names under [`LISTING_PREFIX`] and the reference's 0-based position.
-//! No line of a seal a store holds names a path whose first component is one
-//! of these ([`is_reserved`]), so an app's file never stands in for its
-//! seal; the manifest is the data line at [`MANIFEST`].
+//! signed seal at [`SEAL`], the sub-listing a reference of the seal's root
+//! names under [`LISTING_PREFIX`] and the reference's 0-based position, and
+//! in the directory [`TREES`] the tree file of each line that carries a
+//! tree root, named by that root ([`tree_file_name`];
+//! [`super::tree::stored`]). No line of a seal a store holds names a path
+//! whose first component is one of these ([`is_reserved`]), so an app's file
+//! never stands in for its seal or a tree file, and no tree file is a file of
+//! the app; the manifest is the data line at [`MANIFEST`].
 
 use super::Digest;
 
@@ -30,10 +34,28 @@ pub const DIRECTORY_NAME_LEN: usize = 128;
 /// with no leading zero (`seal.0`, `seal.12`).
 pub const LISTING_PREFIX: &str = "seal.";
 
+/// The directory of an app's directory that holds its tree files.
+pub const TREES: &str = "seal.tree";
+
+/// The name of the tree file of a line whose tree root is `root`, in the
+/// directory [`TREES`]: the root in lower-case hex, 128 digits. Lines of
+/// one content share it.
+#[must_use]
+pub fn tree_file_name(root: &Digest) -> [u8; DIRECTORY_NAME_LEN]
+{
+    hex(root)
+}
+
 /// The name of an app's directory in a store: the SHA-512 of its seal's body,
 /// `hash`, in lower-case hex.
 #[must_use]
 pub fn directory_name(hash: &Digest) -> [u8; DIRECTORY_NAME_LEN]
+{
+    hex(hash)
+}
+
+/// `digest` in lower-case hex.
+fn hex(hash: &Digest) -> [u8; DIRECTORY_NAME_LEN]
 {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let digit = |nibble: u8| DIGITS.get(usize::from(nibble)).copied().unwrap_or(b'0');
@@ -48,8 +70,8 @@ pub fn directory_name(hash: &Digest) -> [u8; DIRECTORY_NAME_LEN]
 }
 
 /// Whether the first component of the seal path `path` is a name an app's
-/// directory holds beside its files: [`SEAL`], or `seal.` followed by one
-/// or more decimal digits, compared with ASCII letters folded to lower case,
+/// directory holds beside its files: [`SEAL`], [`TREES`], or `seal.`
+/// followed by one or more decimal digits, compared with ASCII letters folded to lower case,
 /// as a store that resolves names without regard to letter case compares
 /// them.
 #[must_use]
@@ -68,6 +90,7 @@ pub fn is_reserved(path: &[u8]) -> bool
     match rest
     {
         [] => true,
+        [b'.', rest @ ..] if rest.eq_ignore_ascii_case(b"tree") => true,
         [b'.', digits @ ..] => !digits.is_empty() && digits.iter().all(u8::is_ascii_digit),
         _ => false,
     }
@@ -89,6 +112,7 @@ mod tests
         let name = directory_name(&hash);
         assert_eq!(&name[..4], b"ab00");
         assert_eq!(&name[124..], b"000f");
+        assert_eq!(tree_file_name(&hash), name);
     }
 
     // Defect caught: a line that a case-insensitive store would resolve to
@@ -103,6 +127,8 @@ mod tests
             b"Seal.0",
             b"seal.12/x",
             b"seal/inner",
+            b"seal.tree",
+            b"SEAL.Tree/abc",
         ]
         {
             assert!(is_reserved(reserved), "{reserved:?}");
@@ -112,6 +138,7 @@ mod tests
             b"seal.",
             b"seal.x",
             b"seal.1a",
+            b"seal.trees",
             b"bin/seal",
             b"manifest",
         ]

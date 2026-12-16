@@ -258,7 +258,7 @@ fn line_of(file: &FileSpec) -> Result<OwnedLine>
         file.path
     );
     let length = u64::try_from(file.bytes.len()).context("a file longer than u64")?;
-    let tree = if Line::has_tree(role, length)
+    let tree = if Line::has_tree(length)
     {
         Some(
             app::tree::tree_root(&file.bytes)

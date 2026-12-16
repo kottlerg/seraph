@@ -1066,14 +1066,15 @@ servers of a session's endpoints execute as built.
   `viewd_apps::property::viewd_apps_holds` over an input read as a request on the apps endpoint, a
   node id, and a file's bytes against a line, from the seeds in
   `services/viewd/apps/fuzz/viewd-apps/seeds/`: the request gate on the fs-driver table and
-  `action`'s choice of a handler, `AppNode::unpack`, and `FileCheck` and `leaf_check` against
-  the property's own reading of a line, so no byte a check refuses is handed over and no change is
-  served. CI's `fuzz` job runs it as it runs `app-manifest`. The crate's `proofs` modules prove
-  that a block is handed over only after its leaf check, on any length, index and leaf, that every
-  change label is refused and every read takes its kind of cap, on every label and cap kind, and
-  that a node id reads back as its node, on every app, node and id
-  ([testing.md](testing.md) § Bounded verification). The reads of the store, the tree's build and
-  the hashes are left to the fuzz target and the host tests (`services/viewd/apps`).
+  `action`'s choice of a handler, `AppNode::unpack`, and `FileCheck` against the property's own
+  reading of a line and a tree file it writes and damages, so no byte a check refuses is handed over
+  and no change is served. CI's `fuzz` job runs it as it runs `app-manifest`. The crate's `proofs`
+  modules prove that a block is handed over only after its path checks to the line's root, at any
+  block of a tree of one level of nodes and any two blocks read in turn of a tree of two, and a file
+  of one block only after its hash, that every change label is refused and every read takes its kind
+  of cap, on every label and cap kind, and that a node id reads back as its node, on every app, node
+  and id ([testing.md](testing.md) § Bounded verification). The reads of the store, the tree's build
+  and the hashes are left to the fuzz target and the host tests (`services/viewd/apps`).
 - Each other decoder the planned mitigations add (the new requests of procmgr, sessiond, vfsd
   and logd) lands with its property, seeds, fuzz target and proof harnesses in the Issue that
   builds it.

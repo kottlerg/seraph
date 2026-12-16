@@ -32,8 +32,9 @@ end revokes every capability minted on them
   endpoint, each charged to a node of the session ([docs/tmpfs.md](docs/tmpfs.md)).
 - **The apps endpoint.** The view's app trees, `/apps/<identifier>`: each app's files as its seal
   lists them, served read-only from its store directory once procmgr has verified the seal, every
-  block a client reads checked against the seal's line first, the leaves and pages an open needs
-  charged to its client ([docs/apps.md](docs/apps.md)).
+  block a client reads checked against the seal's line first, by its path in the hash tree the store
+  keeps beside the file, the nodes and pages an open needs charged to its client
+  ([docs/apps.md](docs/apps.md)).
 
 Every request on the request and namespace endpoints passes the request gate on one table,
 `ipc::viewd_labels::TABLE`; a request whose operation the other endpoint serves is refused as of
@@ -60,7 +61,7 @@ viewd/
 │   ├── fuzz/viewd-apps/seeds/ # The fuzz target's seeds, replayed by a host test
 │   └── src/
 │       ├── lib.rs         # The re-exports, the seeds' replay
-│       ├── check.rs       # FileCheck, check_block, Checked: a file and a block against a line
+│       ├── check.rs       # FileCheck, Walk, Checked: a block by its path to a line's root
 │       ├── index.rs       # Index, FileLine: an app's tree from its seal's lines
 │       ├── node.rs        # AppNode: an app and a node of its tree in a node id
 │       ├── property.rs    # The fuzz target's property
@@ -126,13 +127,14 @@ hash refuses it, a shared command is listed only under qualified names, the boun
 mapping of `/settings/<identifier>`. `tmpfs/` is host-tested: a tree's operations, its bounds, its
 refusals that change nothing, and a random walk of operations against a model, with Kani proofs of
 the page map and the node references. `apps/` is host-tested: a tree built from a seal's lines and
-its refusals, a file checked whole against its line and each block against its leaf, a changed,
-short or long file refused, and the decision that refuses every change, with a property over a
-request and a tree, its fuzz target's seeds replayed, and Kani proofs that a block is handed over
-only after its check, that every change is refused, and that a node id reads back. The request
-decoders and the gate tables are `shared/ipc/src/viewd_labels.rs`'s and
-`shared/namespace-protocol/src/driver.rs`'s, with their properties, the fuzz targets' seeds, the
-replay tests and Kani proofs ([shared/ipc/README.md](../../shared/ipc/README.md),
+its refusals, each block checked by its path to its line's root and a file of one block by its hash,
+a changed, short or long file and a damaged, missing or short tree file refused, and the decision
+that refuses every change, with a property over a request and a tree, its fuzz target's seeds
+replayed, and Kani proofs that a block is handed over only after its path checks to the root, that
+every change is refused, and that a node id reads back. The request decoders and the gate tables are
+`shared/ipc/src/viewd_labels.rs`'s and `shared/namespace-protocol/src/driver.rs`'s, with their
+properties, the fuzz targets' seeds, the replay tests and Kani proofs
+([shared/ipc/README.md](../../shared/ipc/README.md),
 [shared/namespace-protocol/README.md](../../shared/namespace-protocol/README.md)). A boot exercises
 the service through sessiond, which creates it for every session; svctest's sessiond phase walks a
 session's `/temp`, `/runtime` and `/scratch`; usertest reads the library app's files under `/apps`,

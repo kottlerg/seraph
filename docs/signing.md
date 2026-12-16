@@ -411,9 +411,9 @@ bytes, ASCII then NUL bytes. A structure is refused with bytes after its end.
 
 | Structure | Layout |
 |---|---|
-| Seal root | tag `seraph/seal/v1`; flags `u8` (bit 0 `library`, the others 0); identifier; version; group count `u8`, groups; entry count `u8`, entries ascending by name; contents of lines |
+| Seal root | tag `seraph/seal/v2`; flags `u8` (bit 0 `library`, the others 0); identifier; version; group count `u8`, groups; entry count `u8`, entries ascending by name; contents of lines |
 | Entry | name; executable's path; `presents` `u8` (1 `terminal`, 2 `display`, 3 `none`); `callers` `u8` (1 `leader`, 2 `any`); flags `u8` (bit 0 `hidden`, bit 1 `runs-unsealed`, bit 2 `interpreter`, bit 3 interpreted, the others 0); for an interpreted entry its interpreter: root pin (64), identifier, entry name |
-| Line | path; role `u8` (6 program, 7 data, the role numbers of § Signed Attributes; any other refused); length `u64`; SHA-512 of the file (64); for a data file over 4,096 bytes, and no other, its tree root (64) |
+| Line | path; role `u8` (6 program, 7 data, the role numbers of § Signed Attributes; any other refused); length `u64`; SHA-512 of the file (64); for a file over 4,096 bytes, of either role, and no other, its tree root (64) |
 | Set root | tag `seraph/set/v1`; `sequence` `u64`; contents of rows |
 | Row | identifier; root pin (64); seal hash (64); flags `u8` (bit 0 `display`, the others 0); command count `u8`, command names ascending |
 | Contents | kind `u8`: 0, the items inline, a count `u16` then the items ascending by key; 1, sub-listings, a count `u8` of 1 to 255 then their references ascending by first key |
@@ -427,10 +427,14 @@ the whole listing and no key is listed twice. A lookup (a seal's by path or by e
 by identifier) walks the root's items, or its references to the one sub-listing whose range holds
 the key and then that sub-listing's items, and matches the key byte for byte.
 
-**Hash tree.** A data file over one block, 4,096 bytes, carries the root of a hash tree over its
-blocks, so a reader checks one block without the rest. The file is split into blocks of 4,096
-bytes, the last of 1 to 4,096 bytes and not padded. The salt is the file's SHA-512, the line's own
-digest, and enters every hash, so a subtree of one file never stands in another's tree:
+**Hash tree.** A file over one block, 4,096 bytes, carries the root of a hash tree over its blocks,
+so a reader checks one block without the rest. The rule follows the length alone, not the role: the
+view service serves every file of an app a block at a time, programs among them, and a file it could
+check only whole would cost each read the whole file's hashing. procmgr, which reads a program whole
+to create from it, checks the program's SHA-512 and length and takes no root. The file is split into
+blocks of 4,096 bytes, the last of 1 to 4,096 bytes and not padded. The salt is the file's SHA-512,
+the line's own digest, and enters every hash, so a subtree of one file never stands in another's
+tree:
 
 - a leaf is SHA-512(`seraph/tree/blk` tag (16) || salt (64) || the block's bytes);
 - a node is SHA-512(`seraph/tree/node` tag (16) || salt (64) || the hashes of 1 to 64 children, in
@@ -441,6 +445,17 @@ digest, and enters every hash, so a subtree of one file never stands in another'
 
 The descriptor holds the length, so a truncated or extended file never verifies against the root.
 A file of up to 2^64 − 1 bytes has at most nine levels of nodes.
+
+**Tree file.** A store keeps the nodes below the top of each tree a line carries in a tree file,
+named by the tree root in 128 lower-case hex digits in the directory `seal.tree` of the app's
+directory ([application-model.md](application-model.md) § Stores and sets;
+`objsig::app::tree::stored`). For L levels of nodes, it holds level L − 1's one node, then the
+nodes of each level below, down to the nodes over the leaves: a node over the hashes 64j to 64j + 63
+of its level, in order, each node filling a 4,096-byte block of the file from its start with zero
+bytes after it. A file of one block has no tree file. The seal does not list a tree file, and no
+reader trusts one: a reader hashes the first node to the top and checks the root over it, then
+checks each node it reads against the hash its parent holds, and each block against its leaf, so a
+damaged or missing tree file refuses the blocks whose paths need it and no more.
 
 **The seal** is an app's signed listing: a signed object whose record holds the app role alone,
 under the app's identifier as its name. Its body is the seal root. An entry's executable is a

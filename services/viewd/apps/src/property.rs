@@ -13,22 +13,26 @@
 //! A client's request reaches the app-tree endpoint through the fs-driver
 //! request gate (`namespace_protocol::driver::TABLE`) and [`action`]; its
 //! badge's node id through [`AppNode::unpack`]; and the bytes a read of the
-//! store gives, which a client of the store can have written, through
-//! [`FileCheck`] and [`leaf_check`]. Each check states the contract from
+//! store gives, a file's and its tree file's, which a client of the store
+//! can have written, through [`FileCheck`]. Each check states the contract from
 //! services/viewd/docs/apps.md by its own reading of the label, the badge
 //! and the bytes, never through the code it checks, save that a file's line
-//! is the one `objsig::app::tree::tree_root` and SHA-512 give it, as the
-//! packer writes it.
+//! is the one `objsig::app::tree::tree_root` and SHA-512 give it, and its
+//! tree file the one `objsig::app::tree::stored::write` gives, as the packer
+//! writes them.
 
 use alloc::vec::Vec;
 
 use ipc::{IpcMessage, fs_errors, fs_labels as fs, ns_labels as ns};
 use namespace_protocol::driver::TABLE;
-use objsig::app::tree::{self, BLOCK_LEN, Geometry};
+use objsig::app::tree::{self, BLOCK_LEN, Geometry, stored};
 use objsig::app::{Line, LineRole};
 use syscall_abi::MSG_DATA_WORDS_MAX;
 
-use crate::{Action, AppNode, Fault, FileCheck, FileLine, Held, NODE_BITS, action, leaf_check};
+use crate::{
+    Action, AppNode, Fault, FileCheck, FileLine, HeapCache, Held, NODE_BITS, Sha512Tree, Walk,
+    action,
+};
 
 /// The most words an input is read as: a label, a badge, and the data words
 /// a message carries.
@@ -167,10 +171,12 @@ fn node_holds(badge: u64)
 
 /// A file of the bytes of `input` repeated, 1 to 4 blocks long (1 to 66
 /// when `shape`'s top bit is set, a tree of two levels), data or program by
-/// `shape`'s bit 62: as sealed, it checks and gives one leaf a block, each
-/// block checks against its leaf; with the byte `at` picks changed, the
-/// file does not check and the changed block not against its leaf; a block
-/// short does not check.
+/// `shape`'s bit 62, with the tree file the packer writes for it: as
+/// sealed, every block checks; with the file's byte `at` picks changed, that
+/// block alone is refused `Hash`; with the tree file's byte `at` picks
+/// changed in a node, the blocks under that node are refused `Tree` (the
+/// open, for the top node) and the others check, and a change in a node's
+/// padding changes nothing; a tree file a byte short is refused at the open.
 fn file_holds(shape: u64, at: u64, input: &[u8])
 {
     let blocks: u64 = if shape >> 63 == 1 { 66 } else { 4 };
@@ -200,7 +206,7 @@ fn file_holds(shape: u64, at: u64, input: &[u8])
         role,
         length,
         digest: crypto::sha512(&file),
-        tree: Line::has_tree(role, length).then(|| tree::tree_root(&file).unwrap_or([0; 64])),
+        tree: Line::has_tree(length).then(|| tree::tree_root(&file).unwrap_or([0; 64])),
     };
     let geometry = Geometry::new(length);
     assert!(
@@ -212,48 +218,157 @@ fn file_holds(shape: u64, at: u64, input: &[u8])
     {
         return;
     };
-    let leaves = run(&line, &file);
-    assert!(leaves.is_ok(), "a sealed file refused: {leaves:?}");
-    let leaves = leaves.unwrap_or_default();
-    assert_eq!(leaves.len() as u64, geometry.blocks());
-    for (index, (block, leaf)) in file.chunks(BLOCK_LEN).zip(&leaves).enumerate()
-    {
-        let checked = leaf_check(&geometry, index as u64, leaf, &line.digest, block);
-        assert_eq!(checked.map(|c| c.bytes().as_ptr()), Ok(block.as_ptr()));
-    }
+    let tree = stored_tree(&file, &geometry);
+    let sealed = run(&line, &file, &tree);
+    assert!(
+        sealed.as_ref().is_ok_and(|r| r.iter().all(Result::is_ok)),
+        "a sealed file refused: {sealed:?}"
+    );
+    // A byte of the file changed: its block alone refused.
     let byte = usize::try_from(at.checked_rem(length).unwrap_or(0)).unwrap_or(0);
     let mut changed = file.clone();
     if let Some(b) = changed.get_mut(byte)
     {
         *b ^= 1;
     }
-    assert_eq!(run(&line, &changed), Err(Fault::Hash));
-    let index = byte / BLOCK_LEN;
-    let block = changed.chunks(BLOCK_LEN).nth(index).unwrap_or_default();
-    let kept = leaves.get(index).copied().unwrap_or([0; 64]);
-    assert_eq!(
-        leaf_check(&geometry, index as u64, &kept, &line.digest, block).map(|_| ()),
-        Err(Fault::Hash)
-    );
-    assert_eq!(
-        run(&line, file.get(..len.saturating_sub(1)).unwrap_or_default()),
-        Err(Fault::Length)
-    );
+    let results = run(&line, &changed, &tree).unwrap_or_default();
+    assert_eq!(results.len() as u64, geometry.blocks());
+    for (index, result) in results.iter().enumerate()
+    {
+        let want = if index == byte / BLOCK_LEN
+        {
+            Err(Fault::Hash)
+        }
+        else
+        {
+            Ok(())
+        };
+        assert_eq!(*result, want, "block {index} with byte {byte} changed");
+    }
+    if !tree.is_empty()
+    {
+        tree_damage_holds(&line, &file, &tree, &geometry, at);
+    }
 }
 
-/// The file `file` checked against `line` block by block, as the view
-/// service reads it: the leaves, or the fault.
-fn run(line: &FileLine, file: &[u8]) -> Result<Vec<[u8; 64]>, Fault>
+/// The checks of [`file_holds`] on `tree`, the tree file of `file` of
+/// `geometry` under `line`, with its byte `at` picks changed, and a byte
+/// short.
+fn tree_damage_holds(line: &FileLine, file: &[u8], tree: &[u8], geometry: &Geometry, at: u64)
 {
-    let mut check = FileCheck::new(line);
-    let mut leaves = Vec::new();
-    let mut rest = file;
-    while let Some(len) = check.next_len()
+    // A byte of the tree file changed: read by its reading of the layout,
+    // the top node first, each node a block, levels top down.
+    let tree_byte = usize::try_from(at.checked_rem(tree.len() as u64).unwrap_or(0)).unwrap_or(0);
+    let mut damaged = tree.to_vec();
+    if let Some(b) = damaged.get_mut(tree_byte)
     {
-        let (block, after) = rest.split_at(len.min(rest.len()));
-        leaves.push(check.take(block)?);
-        rest = after;
+        *b ^= 1;
     }
-    check.finish()?;
-    Ok(leaves)
+    let place = node_of(geometry, tree_byte);
+    assert!(place.is_some(), "byte {tree_byte} past the tree file");
+    let (level, node, used) = place.unwrap_or((0, 0, false));
+    match run(line, file, &damaged)
+    {
+        Err(fault) =>
+        {
+            assert!(
+                used && level.saturating_add(1) == geometry.levels(),
+                "the open refused {fault:?}"
+            );
+            assert_eq!(fault, Fault::Tree);
+        }
+        Ok(results) =>
+        {
+            for (index, result) in (0u64..).zip(&results)
+            {
+                let under = used && stored::path_node(index, level) == node;
+                let want = if under { Err(Fault::Tree) } else { Ok(()) };
+                assert_eq!(
+                    *result, want,
+                    "block {index}, tree byte {tree_byte} changed"
+                );
+            }
+        }
+    }
+    let short = tree.get(..tree.len().saturating_sub(1)).unwrap_or_default();
+    assert_eq!(run(line, file, short), Err(Fault::Tree));
+}
+
+/// The tree file of `file` of `geometry`, as the packer writes it; empty
+/// for a file of one block.
+fn stored_tree(file: &[u8], geometry: &Geometry) -> Vec<u8>
+{
+    let len = stored::file_len(geometry).unwrap_or(0);
+    let mut tree = alloc::vec![0; usize::try_from(len).unwrap_or(0)];
+    assert_eq!(stored::write(file, &mut tree), Ok(()));
+    tree
+}
+
+/// The level and the index of the node whose block of the tree file holds
+/// `byte`, and whether the byte is one of its hashes rather than its
+/// padding, by the layout's reading: the levels from the top down, each
+/// level's nodes in order, a block a node, a node of a level `k` holding
+/// 64 hashes of level `k` but the last, which holds what is left.
+fn node_of(geometry: &Geometry, byte: usize) -> Option<(u32, u64, bool)>
+{
+    let mut block = u64::try_from(byte / BLOCK_LEN).ok()?;
+    let mut level = geometry.levels();
+    while let Some(below) = level.checked_sub(1)
+    {
+        level = below;
+        let nodes = geometry.count(level.saturating_add(1));
+        if block < nodes
+        {
+            let hashes = geometry
+                .count(level)
+                .saturating_sub(block.saturating_mul(64))
+                .min(64);
+            let used = u64::try_from(byte % BLOCK_LEN).ok()? < hashes.saturating_mul(64);
+            return Some((level, block, used));
+        }
+        block = block.saturating_sub(nodes);
+    }
+    None
+}
+
+/// Open `file` against `line` with `tree` its tree file, then check each
+/// block in order, as the view service reads them: each block's fault, or
+/// the open's.
+fn run(line: &FileLine, file: &[u8], tree: &[u8]) -> Result<Vec<Result<(), Fault>>, Fault>
+{
+    let mut check = FileCheck::new(line)?;
+    let mut cache = HeapCache::default();
+    let mut scratch = [0u8; BLOCK_LEN];
+    let mut walk = Walk {
+        hash: &Sha512Tree,
+        cache: &mut cache,
+        read: |offset: u64, out: &mut [u8]| {
+            let at = usize::try_from(offset).map_err(|_| Fault::Tree)?;
+            let bytes = tree
+                .get(at..at.saturating_add(out.len()))
+                .ok_or(Fault::Tree)?;
+            out.copy_from_slice(bytes);
+            Ok(())
+        },
+        scratch: &mut scratch,
+    };
+    check.open(&mut walk, tree.len() as u64)?;
+    Ok((0u64..)
+        .zip(file.chunks(BLOCK_LEN))
+        .map(|(index, block)| {
+            // A checked block that is not the bytes read for it answers
+            // `Memory`, a fault no caller's check expects.
+            check.block(&mut walk, index, block).and_then(|checked| {
+                if checked.bytes().as_ptr() == block.as_ptr()
+                    && checked.bytes().len() == block.len()
+                {
+                    Ok(())
+                }
+                else
+                {
+                    Err(Fault::Memory)
+                }
+            })
+        })
+        .collect())
 }

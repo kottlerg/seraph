@@ -57,8 +57,8 @@ pub enum AppFile
         len: usize, seed: u8
     },
     /// The file reads whole once, `len` bytes of the pattern of `seed`,
-    /// its open and its read timed: the cost of a block-checked read
-    /// (docs/limits.md, the view service's `APP_FILE_MAX`).
+    /// its open and its read timed: the cost of an open and of a
+    /// block-checked read (docs/limits.md, the view service's `OPENS_MAX`).
     Timed
     {
         len: usize, seed: u8

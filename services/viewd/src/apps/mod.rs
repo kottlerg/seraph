@@ -19,10 +19,11 @@
 //! seal lists, so its `NOT_IN_SEAL` answers that the seal verified), and
 //! viewd reads the seal's body back from the store, checked against the row's seal hash, so
 //! its lines are those procmgr verified. A file is served only as the
-//! line it names commits it ([`files`]): `FS_OPEN` reads it whole,
-//! computes each block's leaf and checks the whole against the line, and
-//! each read reads its block again into a page viewd alone holds and hands
-//! it over only once its leaf is the one kept (`viewd_apps::check_block`).
+//! line it names commits it ([`files`]): each read reads its block into
+//! memory viewd alone maps and hands it over only once the block's path in
+//! the file's hash tree, the nodes of the tree file the store keeps beside
+//! it, checks up to the line's root (`viewd_apps::FileCheck`); `FS_OPEN`
+//! checks the tree file's length and top node.
 //!
 //! Every request passes the request gate on
 //! `namespace_protocol::driver::TABLE` before a handler sees it, then
@@ -30,7 +31,7 @@
 //! tree. The `NS_*` labels go to `namespace_protocol::dispatch_request`
 //! over the trees ([`backend`]); the `FS_*` labels to the handlers of
 //! [`files`]. The sessions, opens and held pages are `fs_session`'s: their
-//! records in pages each session's client pays for, and the leaves an open
+//! records in pages each session's client pays for, and the nodes an open
 //! keeps and the pages a read hands over charged through the same session's
 //! charge-only handle.
 //!
@@ -70,10 +71,13 @@ use crate::tmpfs::pages::Pages;
 /// (docs/limits.md).
 const SESSION_WINDOW_PAGES: u64 = 1 << 12;
 
-/// Pages the window of the opens' leaves reserves, with a page a read maps
-/// while it fills it: an open past it refused `TOO_MANY_OPEN`
-/// (docs/limits.md).
-const LEAF_WINDOW_PAGES: u64 = 1 << 16;
+/// Pages the window of the opens' nodes reserves, with a page a read maps
+/// while it fills it: room for every open's page of each level of a tree of
+/// the longest file, and the read's.
+const NODE_WINDOW_PAGES: u64 = 1 << 12;
+
+const _: () =
+    assert!(NODE_WINDOW_PAGES > (files::OPENS_MAX * objsig::app::tree::MAX_NODE_LEVELS) as u64);
 
 /// What a success reply left in the reply slot hands the client, undone when
 /// that reply is not delivered, since the client then holds no cap through
@@ -110,7 +114,7 @@ struct State
     trees: Trees,
     /// The live opens, at most [`files::OPENS_MAX`].
     opens: Vec<OpenFile>,
-    /// The window the opens' leaf pages, and a read's page while it is
+    /// The window the opens' node pages, and a read's page while it is
     /// filled, are mapped in.
     window: PageWindow,
 }
@@ -163,7 +167,7 @@ impl Apps
             state: Mutex::new(State {
                 trees: Trees::new(),
                 opens: Vec::new(),
-                window: window(LEAF_WINDOW_PAGES),
+                window: window(NODE_WINDOW_PAGES),
             }),
             handed: Mutex::new(Handed { grants: Vec::new() }),
         }));
@@ -387,7 +391,7 @@ impl Apps
 
     /// Drop the opens the sessions no longer hold (closed, or ended with
     /// their session by a close, an undo or a sweep), giving back the pages
-    /// of their leaves.
+    /// of their nodes.
     fn drop_ended_opens(&self)
     {
         let sessions = self.sessions();

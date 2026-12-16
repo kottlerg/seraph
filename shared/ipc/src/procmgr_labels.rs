@@ -1615,9 +1615,10 @@ pub fn read_verified_name(req: &crate::IpcMessage) -> Option<&[u8]>
 /// the app's directory in its store, which procmgr walks and deletes.
 ///
 /// procmgr verifies the directory's `seal` in the app role under the pin,
-/// under the identifier the seal's signed records name, and checks that its
-/// body's SHA-512 is the seal hash, or finds the seal in its seal cache under
-/// the pair; finds the path's line, in the seal's root or in the sub-listing
+/// against the boot store and the sender's set, under the identifier the
+/// seal's signed records name, and checks that its body's SHA-512 is the seal
+/// hash, or finds the seal in its seal cache under the pair and the usage the
+/// sender's anchors give the pin's root; finds the path's line, in the seal's root or in the sub-listing
 /// that holds it (read and checked against its reference); and reads the
 /// file once into one run of frames on the sender's memmgr account, checked
 /// against the line's length and SHA-512.

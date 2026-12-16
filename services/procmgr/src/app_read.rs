@@ -9,9 +9,10 @@
 //!
 //! The request names the app by the pin of the root its seal chains to and
 //! its seal hash, and passes the app's directory. procmgr finds the seal's
-//! root in its seal cache under that pair, or reads the directory's `seal`
-//! once into frames on the sender's account and verifies it there in the app
-//! role under each identifier its records name
+//! root in its seal cache under that pair and the usage the sender's anchors
+//! give the pin's root, or reads the directory's `seal` once into frames on
+//! the sender's account and verifies it there in the app role, against the
+//! boot store and the sender's set, under each identifier its records name
 //! (`process_table::app_read::seal_identifiers`); finds the file's line in
 //! the root, or in the sub-listing that holds it, read once and checked
 //! against its reference; and reads the file once into one run of frames on

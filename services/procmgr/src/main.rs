@@ -4130,8 +4130,9 @@ pub struct ProcmgrCtx
     /// copied out and back by each verification ([`image::verify`]).
     pub cert_cache: Mutex<objsig::CertificateCache>,
     /// The roots of the app seals procmgr verified last, under their seal
-    /// hash and root pin (`process_table::app_read::SealCache`), which
-    /// `READ_APP_FILE` reads before it reads a seal.
+    /// hash, root pin and the usage the verifying anchors gave that root
+    /// (`process_table::app_read::SealCache`), which `READ_APP_FILE` and
+    /// `CREATE_FROM_APP` read before they read a seal.
     pub seal_cache: Mutex<SealCache>,
     /// The requests waiting on servers their senders chose
     /// (`process_table::client_waits`, [`client_wait`]): file and app creates,

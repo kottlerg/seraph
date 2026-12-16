@@ -10,9 +10,11 @@
 //! A create from an app names the app by the pin of the root its seal chains
 //! to, its identifier and its seal hash, as the session's set gives them, and
 //! passes the app's directory. procmgr finds the seal's root in its seal cache
-//! under (seal hash, pin) when it names the identifier, or reads the
-//! directory's `seal` once on the child's account and verifies it in the app
-//! role under that identifier and pin (`objsig::app::verify_seal`); finds
+//! under (seal hash, pin, the usage the child's anchors give the pin's root)
+//! when it names the identifier, or reads the directory's `seal` once on the
+//! child's account and verifies it in the app role under that identifier and
+//! pin, against the boot store and the child's set
+//! (`objsig::app::verify_seal`); finds
 //! the entry, and for an interpreted entry the interpreter's seal in the
 //! interpreter's directory, verified under the triple the entry names, whose
 //! entry must be marked `interpreter`; reads the executable once, checked

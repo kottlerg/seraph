@@ -210,8 +210,8 @@ pub struct Profile<'a>
     /// `persist`, default `owner`.
     pub persist: Persist,
     /// `seeds`: the seeds of `sessiond_labels::TEST_SEEDS` the leader
-    /// receives by name, bit `i` for the seed at index `i`; 0 when the
-    /// key is absent.
+    /// receives by name, bit `i` for the seed at index `i`, never
+    /// `pwrmgr.shutdown`'s; 0 when the key is absent.
     pub seeds: u8,
     /// `on_exit`, default `end`.
     pub on_exit: OnExit,
@@ -560,12 +560,14 @@ fn sets(value: &str) -> Option<&str>
 }
 
 /// The `seeds` list `value` as a mask, bit `i` for
-/// `sessiond_labels::TEST_SEEDS[i]`: one or more of those names, strictly
-/// ascending.
+/// `sessiond_labels::TEST_SEEDS[i]`: one or more of those names but
+/// `pwrmgr.shutdown` (`TEST_SEED_SHUTDOWN`), which only sessiond itself
+/// holds (docs/session-supervision.md § Profiles), strictly ascending.
 ///
 /// # Errors
-/// [`ListFault::Form`] for an empty list or a name that is none of them,
-/// [`ListFault::Order`] for a name not after the one before it.
+/// [`ListFault::Form`] for an empty list, `pwrmgr.shutdown`, or a name
+/// that is none of them, [`ListFault::Order`] for a name not after the one
+/// before it.
 pub(crate) fn seeds(value: &str) -> Result<u8, ListFault>
 {
     let mut mask = 0u8;
@@ -575,6 +577,7 @@ pub(crate) fn seeds(value: &str) -> Result<u8, ListFault>
         let index = ipc::sessiond_labels::TEST_SEEDS
             .iter()
             .position(|&seed| seed == name)
+            .filter(|&index| index != ipc::sessiond_labels::TEST_SEED_SHUTDOWN)
             .ok_or(ListFault::Form)?;
         if last.is_some_and(|last| last >= name)
         {
@@ -888,8 +891,9 @@ mod tests
         assert!(profile.private_image);
     }
 
-    // Defect caught: a seed sessiond does not take given to a leader, a seed
-    // listed twice or out of order taken, seeds given to an app leader, which
+    // Defect caught: a seed sessiond does not take given to a leader, the
+    // power-off authority given to a leader, a seed listed twice or out of
+    // order taken, seeds given to an app leader, which
     // takes no named rounds, or a power-off read from another value.
     #[test]
     fn seeds_name_sessiond_test_seeds_for_a_program_leader()
@@ -918,6 +922,11 @@ on_exit = end
         for (value, kind) in [
             ("", ErrorKind::Value("seeds")),
             ("svcmgr.boot", ErrorKind::Value("seeds")),
+            ("pwrmgr.shutdown", ErrorKind::Value("seeds")),
+            (
+                "logd.query pwrmgr.deny pwrmgr.shutdown",
+                ErrorKind::Value("seeds"),
+            ),
             ("logd.query logd.control", ErrorKind::Order),
             ("logd.query logd.query", ErrorKind::Order),
             ("pwrmgr.deny Pwrmgr.shutdown", ErrorKind::Value("seeds")),

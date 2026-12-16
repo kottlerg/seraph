@@ -804,8 +804,8 @@ const ENDPOINTS_KEY: usize = 13;
 const SEEDS_KEY: usize = 16;
 
 /// The `seeds` list `value` by the formats document: one or more of the
-/// names of `sessiond_labels::TEST_SEEDS`, each after the one before it in
-/// byte order, as a mask with bit `i` for the name at index `i`; the
+/// names of `sessiond_labels::TEST_SEEDS` other than `pwrmgr.shutdown`,
+/// each after the one before it in byte order, as a mask with bit `i` for the name at index `i`; the
 /// form's refusal for an empty list or another name, the order's for a name
 /// not after the one before.
 fn seeds_reading(value: &str) -> Result<u8, ListFault>
@@ -819,7 +819,7 @@ fn seeds_reading(value: &str) -> Result<u8, ListFault>
         let mut found = 0u8;
         for seed in ipc::sessiond_labels::TEST_SEEDS
         {
-            if seed.as_bytes() == word
+            if seed.as_bytes() == word && word != b"pwrmgr.shutdown"
             {
                 found = bit;
             }

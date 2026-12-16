@@ -218,6 +218,19 @@ impl SeedPlan
     {
         self.entries.iter().map(|(t, _)| t.as_str())
     }
+
+    /// The first declared name, with its tester, for which `held` is false:
+    /// a capability usertest did not receive, which fails the run before any
+    /// tester starts. `None` when `held` holds for every name.
+    pub fn first_unheld(&self, held: impl Fn(&str) -> bool) -> Option<(&str, &str)>
+    {
+        self.entries.iter().find_map(|(tester, names)| {
+            names
+                .iter()
+                .find(|name| !held(name))
+                .map(|name| (tester.as_str(), name.as_str()))
+        })
+    }
 }
 
 /// The plan key that names the testers the image holds.
@@ -595,6 +608,26 @@ mod tests
                 Mismatch::Missing("stdiotest".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn a_declared_name_usertest_did_not_receive_is_found()
+    {
+        // Defect caught: a name usertest did not receive found only when its
+        // tester is spawned, after the testers before it ran, rather than
+        // before any tester starts.
+        let plan = SeedPlan::parse("hello:pwrmgr.deny;log:logd.query,logd.control").unwrap();
+        let held = |received: &'static [&'static str]| move |name: &str| received.contains(&name);
+        assert_eq!(
+            plan.first_unheld(held(&["pwrmgr.deny", "logd.query", "logd.control"])),
+            None
+        );
+        assert_eq!(
+            plan.first_unheld(held(&["pwrmgr.deny", "logd.query"])),
+            Some(("log", "logd.control"))
+        );
+        assert_eq!(plan.first_unheld(held(&[])), Some(("hello", "pwrmgr.deny")));
+        assert_eq!(SeedPlan::parse("").unwrap().first_unheld(held(&[])), None);
     }
 
     #[test]

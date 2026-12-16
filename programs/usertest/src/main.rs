@@ -147,6 +147,13 @@ fn declarations() -> Result<Declarations, String>
             "{TESTER_SEEDS} refused: {tester} is not named in {TESTERS}"
         ));
     }
+    if let Some((tester, name)) =
+        plan.first_unheld(|name| std::os::seraph::bootstrap_cap(name).is_some())
+    {
+        return Err(format!(
+            "{TESTER_SEEDS} refused: {tester}'s {name} is no capability usertest received"
+        ));
+    }
     let bound_ms = file.get(TESTER_BOUND_MS);
     let bound =
         parse_bound(bound_ms).ok_or_else(|| format!("{TESTER_BOUND_MS} refused: {bound_ms:?}"))?;
@@ -392,8 +399,9 @@ fn reader_input(stream: impl std::io::Read + Send + 'static) -> Box<dyn std::io:
 }
 
 /// A copy of each capability `names` names, found by name in the bootstrap
-/// rounds, for one tester. A name with no capability fails the run, and a
-/// failure releases the copies made before it.
+/// rounds, for one tester. A name with no capability, which [`declarations`]
+/// refuses before any tester starts, fails the tester, and a failure releases
+/// the copies made before it.
 fn copy_seeds(names: &[String]) -> Result<Vec<u64>, String>
 {
     let mut caps = Vec::new();

@@ -54,7 +54,8 @@
 //! immediate fault does not pass for the run limit.
 //!
 //! A boot passes when, after the kill, QEMU's `SHUTDOWN` event gives reason
-//! `guest-shutdown` and QEMU exits on its own. One boot per target; the
+//! `guest-shutdown` and QEMU exits on its own. A boot whose kill fails says
+//! what QEMU did ([`qemu_outcome`]). One boot per target; the
 //! stub's recipe is always removed again and the disk images repacked in the
 //! layout they had.
 //!
@@ -63,7 +64,7 @@
 
 use std::io::Write as _;
 use std::path::Path;
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -103,9 +104,10 @@ const BOOT_TIMEOUT: Duration = Duration::from_mins(5);
 /// Budget from the kill to QEMU's exit.
 const POWER_OFF_TIMEOUT: Duration = Duration::from_mins(2);
 
-/// How long the guest's serial lines are still shown after a stub request
-/// failed, for the stub's own lines on its refusal.
-const STUB_FAILURE_ECHO: Duration = Duration::from_secs(8);
+/// How long the guest's serial lines are still shown, and QEMU's end
+/// awaited, after the kill failed: for the stub's own lines on its refusal,
+/// and for what QEMU did when it ended under the kill.
+const FAILURE_ECHO: Duration = Duration::from_secs(8);
 
 /// Budget for QEMU's exit once its serial stream has ended.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -465,17 +467,7 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout, route: Route) -> Res
         (Route::Stub(name, point, contact), _, Some(port), stdin) =>
         {
             let _stdin = stdin;
-            let killed = kill_through_stub(&mut guest, args.arch, port, name, point, contact);
-            if killed.is_err()
-            {
-                // Give the stub's lines on a refusal time to reach the
-                // terminal before QEMU is killed; they reach the serial line
-                // when its log sink is not the target it holds. With
-                // logd held its lines are dropped, and the answer's `E`
-                // number carries the cause.
-                let _ = guest.wait_until_end(STUB_FAILURE_ECHO);
-            }
-            killed
+            kill_through_stub(&mut guest, args.arch, port, name, point, contact)
         }
         (Route::Hardware(bp), Some(function), _, Some(stdin)) => guest
             .collect_until(READY_MARKER, BOOT_TIMEOUT)
@@ -519,6 +511,7 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout, route: Route) -> Res
             }),
         _ => Err(crate::error::err!("the route's launch is incomplete")),
     };
+    let killed = killed.map_err(|e| with_qemu_outcome(e, &mut guest, &rx));
     let verdict = killed.and_then(|killed_at| {
         let ended_at = guest.wait_until_end(POWER_OFF_TIMEOUT).then(Instant::now);
         let (reason, shutdown_at) = rx
@@ -630,6 +623,56 @@ fn judge(
         );
     }
     Ok(())
+}
+
+/// `err`, the failure of a boot's kill, with what QEMU did added
+/// ([`qemu_outcome`]); `shutdown` receives the QMP watch's result.
+fn with_qemu_outcome(
+    err: crate::error::Error,
+    guest: &mut Guest,
+    shutdown: &mpsc::Receiver<(Result<String>, Instant)>,
+) -> crate::error::Error
+{
+    // Give the stub's lines on a refusal time to reach the terminal before
+    // QEMU is killed; they reach the serial line when its log sink is not the
+    // target it holds. With logd held its lines are dropped, and the answer's
+    // `E` number carries the cause. A QEMU that ended under the kill has
+    // ended its serial stream: what it did is given.
+    let ended = guest.wait_until_end(FAILURE_ECHO);
+    let grace = if ended { EXIT_TIMEOUT } else { Duration::ZERO };
+    let status = match guest.exit_within(grace)
+    {
+        Ok(status) => status,
+        Err(wait) => return err.context(format!("{wait:#}")),
+    };
+    let reason = shutdown
+        .recv_timeout(grace)
+        .ok()
+        .map(|(reason, _)| reason.map_err(|q| format!("{q:#}")));
+    err.context(qemu_outcome(status, reason))
+}
+
+/// What QEMU had done when its boot failed before the kill, [`FAILURE_ECHO`]
+/// later: `status`, its exit status when it had exited; `shutdown`, the
+/// `SHUTDOWN` event's reason, or why QMP gave none (`Err`), `None` when
+/// QMP's watch had not returned.
+fn qemu_outcome(status: Option<ExitStatus>, shutdown: Option<Result<String, String>>) -> String
+{
+    let qemu = match status
+    {
+        Some(status) => format!("QEMU exited ({status})"),
+        None => format!(
+            "QEMU still ran {}s after the failure",
+            FAILURE_ECHO.as_secs()
+        ),
+    };
+    let event = match shutdown
+    {
+        Some(Ok(reason)) => format!("QMP's SHUTDOWN event gave reason {reason:?}"),
+        Some(Err(why)) => format!("QMP gave no SHUTDOWN event ({why})"),
+        None => "QMP had given no SHUTDOWN event".to_owned(),
+    };
+    format!("{qemu}; {event}")
 }
 
 /// Once the GDB stub service has attached to `name`, connect to it over the
@@ -779,6 +822,38 @@ mod tests
         judge("guest-reset", later, killed, zero, Some(later)).unwrap_err();
         judge(POWER_OFF_REASON, killed, later, zero, Some(later)).unwrap_err();
         judge(POWER_OFF_REASON, later, killed, zero, None).unwrap_err();
+    }
+
+    // Defect caught: a boot that failed before its kill reported without
+    // what QEMU did: its exit status, or that it still ran, and the
+    // SHUTDOWN event's reason, or QMP's word that it gave none.
+    #[test]
+    fn a_failure_before_the_kill_says_what_qemu_did()
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        let exited = qemu_outcome(
+            Some(ExitStatus::from_raw(0)),
+            Some(Ok("guest-reset".to_owned())),
+        );
+        assert_eq!(
+            exited,
+            "QEMU exited (exit status: 0); QMP's SHUTDOWN event gave reason \"guest-reset\""
+        );
+        let killed = qemu_outcome(
+            Some(ExitStatus::from_raw(9)),
+            Some(Err("the connection closed".to_owned())),
+        );
+        assert!(killed.contains("signal: 9"), "{killed}");
+        assert!(
+            killed.ends_with("QMP gave no SHUTDOWN event (the connection closed)"),
+            "{killed}"
+        );
+        let running = qemu_outcome(None, None);
+        assert!(running.starts_with("QEMU still ran"), "{running}");
+        assert!(
+            running.ends_with("QMP had given no SHUTDOWN event"),
+            "{running}"
+        );
     }
 
     // Defect caught: a wedge whose power-off came at once, from a fault the

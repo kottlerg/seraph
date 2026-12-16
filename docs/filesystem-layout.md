@@ -69,9 +69,10 @@ cores under `/data/machine/crash`, and a service whose recipe sets `state = yes`
 in `/data/machine/state/<service>/`. A session's leader receives
 sessiond's recipe namespace, the system root in the default image
 ([Session Supervision](session-supervision.md) § Today). sessiond derives each image profile's owner
-and reads the owner registry at start, which no owner is recorded in yet; no owner's directory or
-view exists, and no app
-outside the test sets of a services-layer or test image ([Testing](testing.md) § Sysroot layout).
+and reads the owner registry at start, which no owner is recorded in yet. vfsd makes each such
+owner's directory, with `files/` and `settings/`, on the owner's first session, and sessiond holds
+its root without giving it to the leader (§ Owners); no view exists, and no app outside the test
+sets of a services-layer or test image ([Testing](testing.md) § Sysroot layout).
 
 | Today | Moves to | Issue |
 |---|---|---|

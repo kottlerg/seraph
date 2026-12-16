@@ -93,8 +93,8 @@ const SLOWEST: usize = 10;
 /// its shards by their [`WEIGHTS`].
 const SHARDS: &[(&str, usize)] = &[
     ("app-manifest", 4),
-    ("boot-firmware", 2),
-    ("devmgr-firmware", 4),
+    ("boot-firmware", 4),
+    ("devmgr-firmware", 6),
     ("elf", 3),
     ("fatfs-parse", 3),
     ("ipc", 17),
@@ -175,6 +175,11 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     ),
     (
         "boot-firmware",
+        "dtb::proofs::every_compatible_walk_step_records_its_compatible",
+        79,
+    ),
+    (
+        "boot-firmware",
         "dtb::proofs::every_compatible_walk_step_records_its_reg",
         95,
     ),
@@ -182,6 +187,11 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         "boot-firmware",
         "dtb::proofs::every_cpu_walk_step_records_its_compatible",
         63,
+    ),
+    (
+        "boot-firmware",
+        "dtb::proofs::every_imsic_node_places_its_files_a_page_apart",
+        90,
     ),
     (
         "boot-firmware",
@@ -200,8 +210,18 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     ),
     (
         "boot-firmware",
+        "dtb::proofs::every_memory_walk_step_nests_its_nodes",
+        118,
+    ),
+    (
+        "boot-firmware",
         "dtb::proofs::every_memory_walk_step_records_its_reg",
         109,
+    ),
+    (
+        "boot-firmware",
+        "numa::proofs::every_domain_add_keeps_the_set_ascending",
+        162,
     ),
     (
         "devmgr-firmware",
@@ -237,6 +257,11 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         "devmgr-firmware",
         "dtb::proofs::every_walk_step_takes_its_cells",
         125,
+    ),
+    (
+        "devmgr-firmware",
+        "root_routes::proofs::every_prt_entry_reads_as_its_fields",
+        273,
     ),
     ("elf", "proofs::every_load_segment_fits_or_is_refused", 87),
     (

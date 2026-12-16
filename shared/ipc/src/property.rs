@@ -2848,7 +2848,8 @@ pub(crate) fn viewd_requests_hold(msg: &IpcMessage, badge: u64)
                 && request.flags & !VIEW_FLAGS == 0
                 && count == sent.word(1)
                 && at == sent.word_count()
-                && Some(&request.charges[..]) == sent.caps().get(..2)
+                && sent.caps().first() == request.charges.first()
+                && sent.caps().get(1) == request.charges.get(1)
                 && request.owner_root == sent.caps().get(2).copied()
                 && !(request.flags & VIEW_OWNER_IN_MEMORY != 0 && request.owner_root.is_some())
         }),

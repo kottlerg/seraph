@@ -255,6 +255,30 @@ mod tests
         assert_eq!(tail, [9, 9, 9, 0, 0, 0, 0, 0]);
     }
 
+    // Defect caught: a copy that writes a byte outside its range, loses one
+    // at a word's edge, or writes past the page's end. Every offset and every
+    // length to past two words; the copy's path depends on neither byte value.
+    #[test]
+    fn a_copy_writes_its_bytes_and_no_other_at_every_offset()
+    {
+        let bytes: [u8; 17] = core::array::from_fn(|i| u8::try_from(i + 1).unwrap());
+        for at in 0..=PAGE_BYTES
+        {
+            for len in 0..=bytes.len()
+            {
+                let mut page = Page::zeroed();
+                copy_in(&mut page, at, &bytes[..len]);
+                let mut expected = Page::zeroed();
+                for (i, &b) in bytes[..len.min(PAGE_BYTES - at)].iter().enumerate()
+                {
+                    let pos = at + i;
+                    expected.0[pos / 8] |= u64::from(b) << ((pos % 8) * 8);
+                }
+                assert!(page.0 == expected.0, "at {at}, len {len}");
+            }
+        }
+    }
+
     #[test]
     fn zeroing_from_an_offset_clears_only_the_tail()
     {
@@ -342,34 +366,5 @@ mod proofs
         };
         assert_eq!(slot_page(slot_words(page)), Some(page));
         assert_eq!(slot_page([0, kani::any(), kani::any()]), None);
-    }
-
-    /// A copy of up to 16 bytes at any offset writes exactly the bytes within
-    /// the page: each reads back, and the bytes around them keep their
-    /// values. The unwind bound of 17 covers the 16-byte copy's loops of at
-    /// most 16 rounds and the check's.
-    #[kani::proof]
-    #[kani::unwind(17)]
-    fn a_copy_writes_its_bytes_and_no_other()
-    {
-        let mut page = Page::zeroed();
-        let at: usize = kani::any();
-        kani::assume(at <= PAGE_BYTES);
-        let len: usize = kani::any();
-        kani::assume(len <= 16);
-        let bytes: [u8; 16] = kani::any();
-        copy_in(&mut page, at, &bytes[..len]);
-        let fits = len.min(PAGE_BYTES - at);
-        let probe: usize = kani::any();
-        kani::assume(probe < PAGE_BYTES);
-        let expected = if probe >= at && probe < at + fits
-        {
-            bytes[probe - at]
-        }
-        else
-        {
-            0
-        };
-        assert_eq!(get_byte(&page, probe), expected);
     }
 }

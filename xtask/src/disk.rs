@@ -2227,8 +2227,28 @@ mod tests
         )
         .unwrap();
         assert_eq!(image_of(&sysroot, Harness::Init).unwrap(), Image::Default);
+        // The usertest image as `mkdisk --usertest` stages it: sessiond's
+        // usertest-image recipe, which seeds the deny twin, over the default
+        // one, and the test profile; each alone makes a test image.
+        let default_recipe = fs::read(services.join("sessiond.svc")).unwrap();
+        fs::write(
+            services.join("sessiond.svc"),
+            include_str!("../../rootfs/system/config/svcmgr/tests/usertest/sessiond.svc"),
+        )
+        .unwrap();
+        assert_eq!(image_of(&sysroot, Harness::Init).unwrap(), Image::Harness);
         let usertest = sysroot.join(ImageHarness::Usertest.staged().unwrap());
-        fs::write(&usertest, "leader = program /system/tests/usertest\n").unwrap();
+        fs::write(
+            &usertest,
+            include_str!("../../rootfs/system/config/sessiond/usertest/usertest.profile"),
+        )
+        .unwrap();
+        assert_eq!(image_of(&sysroot, Harness::Init).unwrap(), Image::Harness);
+        assert_eq!(
+            image_harnesses(&sysroot, Harness::Init, Image::Harness).unwrap(),
+            [ImageHarness::Usertest]
+        );
+        fs::write(services.join("sessiond.svc"), default_recipe).unwrap();
         assert_eq!(image_of(&sysroot, Harness::Init).unwrap(), Image::Harness);
         fs::write(
             services.join("svctest.svc"),

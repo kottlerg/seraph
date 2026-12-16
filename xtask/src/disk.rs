@@ -1172,8 +1172,9 @@ fn substitute(tree: &mut [fat::Entry], path: &Path, source: &Path) -> Result<()>
 /// own partitions, and so not root content. Entries other than files and
 /// directories are skipped. With `keep`, so is each file the image's kind does not hold, by
 /// its install path (its path relative to `sysroot_root` after `keep.prefix`), and each
-/// directory that holds none of its files; a directory empty on the host is kept when the
-/// image holds its own path.
+/// directory that holds none of its files; a directory empty on the host, or one the image
+/// holds empty ([`crate::sysroot::EMPTY_DIRS`]) whatever the host places in it, is kept when
+/// the image holds its own path.
 ///
 /// # Errors
 /// Fails when a directory cannot be read, a name is not UTF-8, or, with `keep`, a path no
@@ -1223,30 +1224,17 @@ fn host_tree(host_dir: &Path, sysroot_root: &Path, keep: Option<Keep>) -> Result
             continue;
         }
 
-        // The install path, and whether the image holds what installs there.
+        // The install path, with `keep`, and whether the image holds what installs there.
+        let install_path = || {
+            keep.map(|keep| install_path(&path, sysroot_root, keep.prefix))
+                .transpose()
+        };
         let holds = |read: &dyn Fn() -> Result<Vec<u8>>| -> Result<bool> {
-            let Some(keep) = keep
+            let (Some(keep), Some(install)) = (keep, install_path()?)
             else
             {
                 return Ok(true);
             };
-            let mut install = keep.prefix.to_owned();
-            let relative = path
-                .strip_prefix(sysroot_root)
-                .context("a volume's path lies under its root")?;
-            for (index, component) in relative.components().enumerate()
-            {
-                if index > 0
-                {
-                    install.push('/');
-                }
-                install.push_str(
-                    component
-                        .as_os_str()
-                        .to_str()
-                        .ok_or_else(|| err!("{} has a name that is not UTF-8", path.display()))?,
-                );
-            }
             Ok(keep.image.holds(layers::installed(&install, read)?))
         };
 
@@ -1258,11 +1246,17 @@ fn host_tree(host_dir: &Path, sysroot_root: &Path, keep: Option<Keep>) -> Result
             let children = host_tree(&path, sysroot_root, keep)?;
             if children.is_empty() && keep.is_some()
             {
-                let empty_on_host = fs::read_dir(&path)
+                // A directory the image holds empty stays when the omission empties it, so
+                // the default image holds `data/machine/state/` without the test fixtures'
+                // directories the sysroot puts there.
+                let held_empty = fs::read_dir(&path)
                     .with_context(|| format!("failed to read {}", path.display()))?
                     .next()
-                    .is_none();
-                if !empty_on_host || !holds(&|| Ok(Vec::new()))?
+                    .is_none()
+                    || install_path()?.is_some_and(|install| {
+                        crate::sysroot::EMPTY_DIRS.contains(&install.as_str())
+                    });
+                if !held_empty || !holds(&|| Ok(Vec::new()))?
                 {
                     continue;
                 }
@@ -1290,6 +1284,33 @@ fn host_tree(host_dir: &Path, sysroot_root: &Path, keep: Option<Keep>) -> Result
         tree.push(fat::Entry { name, kind });
     }
     Ok(tree)
+}
+
+/// The install path of `path`, a path under `sysroot_root`: its path relative to
+/// `sysroot_root`, after `prefix`.
+///
+/// # Errors
+/// When `path` does not lie under `sysroot_root`, or a name in it is not UTF-8.
+fn install_path(path: &Path, sysroot_root: &Path, prefix: &str) -> Result<String>
+{
+    let mut install = prefix.to_owned();
+    let relative = path
+        .strip_prefix(sysroot_root)
+        .context("a volume's path lies under its root")?;
+    for (index, component) in relative.components().enumerate()
+    {
+        if index > 0
+        {
+            install.push('/');
+        }
+        install.push_str(
+            component
+                .as_os_str()
+                .to_str()
+                .ok_or_else(|| err!("{} has a name that is not UTF-8", path.display()))?,
+        );
+    }
+    Ok(install)
 }
 
 /// The owners' tree, relative to the sysroot: the data partition's files,
@@ -1987,6 +2008,9 @@ mod tests
         "/data/machine",
         "/data/machine/crash",
         "/data/machine/log",
+        "/data/machine/state",
+        "/data/machine/state/crasher-boot",
+        "/data/machine/state/crasher-boot/die-early",
         "/data/owners",
         "/data/owners/notes",
         "/data/owners/notes/a.txt",
@@ -2004,7 +2028,8 @@ mod tests
     // the default image; any file on the kernel layer's root or data
     // partition), leaving out what its kind holds (a services-layer file whose
     // path shares a prefix with a programs-layer one, crashd's and logdisk's
-    // empty directories), keeping a directory the omission emptied, or the
+    // empty directories, svcmgr's state directory once the omission empties
+    // it), keeping any other directory the omission emptied, or the
     // decoy owners' tree on the root partition of an image that holds no test
     // feature, or missing from one that does.
     #[test]
@@ -2037,6 +2062,7 @@ mod tests
             ("system/tests/data/test.txt", "seraph"),
             ("data/owners/notes/a.txt", "a"),
             ("data/owners/svctest/large.bin", "large"),
+            ("data/machine/state/crasher-boot/die-early", "token"),
         ]
         {
             let full = sysroot.join(path);
@@ -2103,6 +2129,7 @@ mod tests
                 "/system/services/drivers",
                 "/system/config/svcmgr/tests",
                 "/system/config/sessiond",
+                "/data/machine/state/crasher-boot",
                 "/data/owners",
                 "[data]/svctest",
             ])

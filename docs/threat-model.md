@@ -1115,9 +1115,12 @@ configuration role ([signing.md](signing.md)).
 
 **Mitigations.** Planned:
 
-- An interface opens only the profiles image policy binds to it, so a person at a shared seat or a
-  remote peer cannot open another profile's owner, as built (`services/sessiond`;
-  [sessiond IPC interface](../services/sessiond/docs/ipc-interface.md) § Label 2).
+- An interface opens only the profiles image policy binds to it and, in place of one that uses owner
+  storage while no mount is at `/data/owners`, the recovery console its `recovery.<id>` line names,
+  which uses none, so a person at a shared seat or a remote peer cannot open another profile's
+  owner, as built (`services/sessiond`;
+  [sessiond IPC interface](../services/sessiond/docs/ipc-interface.md) § Label 2;
+  [sessiond configuration](../services/sessiond/docs/configuration.md) § Image policy).
 - A session's owner comes from its profile, never from a request: derived for an image profile,
   recorded for a machine profile, and never a profile field; vfsd mints on the session's endpoint
   only that owner's directory and the spaces granted to it (`services/sessiond`, `services/vfsd`;

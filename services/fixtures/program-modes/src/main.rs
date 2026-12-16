@@ -18,6 +18,7 @@ mod capexhaust;
 mod deadline;
 mod demandpaged;
 mod faultstorm;
+mod heldpanic;
 mod narrow;
 mod pipefault;
 mod pipestress;
@@ -47,6 +48,11 @@ fn main() -> ExitCode
         }
         Some("demandpaged") => demandpaged::main(),
         Some("faultstorm") => faultstorm::main(),
+        Some("heldpanic") =>
+        {
+            heldpanic::main();
+            ExitCode::SUCCESS
+        }
         Some("narrow") =>
         {
             narrow::main();

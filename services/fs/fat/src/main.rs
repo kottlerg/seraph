@@ -55,6 +55,13 @@
 //! service loop, which ends the driver under the lock once that reply is
 //! sent (`fs-driver-protocol.md` § Loss of the block device).
 //!
+//! fatfs makes no log call while it holds the driver lock: a log call can
+//! wait on logd for `LOG_CALL_TIMEOUT_MS` (5 s) while logd is not receiving,
+//! and every request would wait behind it. [`Shared::lock`] holds the thread's
+//! log lines with the lock (`std::os::seraph::log::hold`), and [`Turn`]
+//! releases the lock before it ends the hold, so a line logged under the lock,
+//! by fatfs or by a crate it calls, is sent once the lock is free.
+//!
 //! Memory pressure: a pressure thread waits for a change of memmgr's level
 //! (`std::os::seraph::wait_memory_pressure`). Each wake at which the level
 //! reads `Low` or `Critical` begins or continues a shortage, whatever the
@@ -589,10 +596,44 @@ struct Shared
 
 impl Shared
 {
-    /// Take the driver lock (module docs, Dispatch).
-    fn lock(&self) -> MutexGuard<'_, Box<Dispatch>>
+    /// Take the driver lock, with a hold of the thread's log lines that ends
+    /// once the lock is released (module docs, Dispatch).
+    fn lock(&self) -> Turn<'_>
     {
-        self.dispatch.lock().unwrap_or_else(PoisonError::into_inner)
+        let lines = std::os::seraph::log::hold();
+        Turn {
+            dispatch: self.dispatch.lock().unwrap_or_else(PoisonError::into_inner),
+            _lines: lines,
+        }
+    }
+}
+
+/// The driver lock, held by the dispatching thread, and the hold of its log
+/// lines (module docs, Dispatch).
+struct Turn<'a>
+{
+    /// Declared first, so dropped first: the lock is released before the
+    /// held lines are sent.
+    dispatch: MutexGuard<'a, Box<Dispatch>>,
+    /// The thread's log lines, held while the lock is.
+    _lines: std::os::seraph::log::LogHold,
+}
+
+impl core::ops::Deref for Turn<'_>
+{
+    type Target = Dispatch;
+
+    fn deref(&self) -> &Dispatch
+    {
+        &self.dispatch
+    }
+}
+
+impl core::ops::DerefMut for Turn<'_>
+{
+    fn deref_mut(&mut self) -> &mut Dispatch
+    {
+        &mut self.dispatch
     }
 }
 

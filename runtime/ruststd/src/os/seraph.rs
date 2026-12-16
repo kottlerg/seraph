@@ -741,6 +741,8 @@ pub extern "C" fn _start(info_ptr: u64) -> ! {
     ::log::install_badged_cap(info.log_send_cap);
     // Each log call is bounded by its thread's call deadline too.
     ::log::install_time_left(call_time_left);
+    // A thread that holds its log lines queues them (`log::hold`).
+    ::log::install_hold_source(crate::os::seraph::log::with_held);
     // The most verbose level `seraph::log!` sends: the one the process's
     // `SERAPH_LOG` environment entry names, read once here, else info.
     if let Some(level) = argv_env::env_value(env_blob, info.env_count as usize, ::log::LEVEL_ENV_KEY)
@@ -2419,6 +2421,111 @@ pub(crate) fn unregister_guarded_stack(stack: GuardedStack) {
 #[stable(feature = "seraph_ext", since = "1.0.0")]
 pub mod log {
     use super::current_ipc_buf;
+    use crate::boxed::Box;
+    use crate::cell::RefCell;
+    use crate::marker::PhantomData;
+
+    crate::thread_local! {
+        /// The calling thread's held queue ([`hold`]): allocated at the
+        /// thread's first hold and kept for its life. Dropped with the thread,
+        /// it counts any lines still queued as dropped (`::log::HeldQueue`).
+        // restore: none
+        static HELD: RefCell<Option<Box<::log::HeldQueue>>> = const { RefCell::new(None) };
+    }
+
+    /// The source of the calling thread's held queue that `_start` installs
+    /// (`::log::install_hold_source`): runs `f` on the queue while the thread
+    /// holds its lines. `false`, `f` not run, on a thread that holds none, and
+    /// on one already inside a use of its queue: a panic while the queue is
+    /// being sent then sends its own lines at once.
+    pub(crate) fn with_held(f: &mut dyn FnMut(&mut ::log::HeldQueue)) -> bool {
+        HELD.try_with(|held| {
+            let Ok(mut held) = held.try_borrow_mut() else {
+                return false;
+            };
+            match held.as_deref_mut() {
+                Some(queue) if queue.holding() => {
+                    f(queue);
+                    true
+                }
+                _ => false,
+            }
+        })
+        .unwrap_or(false)
+    }
+
+    /// The calling thread's hold of its log lines, from [`hold`] until it is
+    /// dropped.
+    #[stable(feature = "seraph_ext", since = "1.0.0")]
+    #[must_use = "the lines are held only until the hold is dropped"]
+    pub struct LogHold {
+        /// The hold was begun on the thread's queue, so its drop ends one.
+        began: bool,
+        /// A hold is the calling thread's: it is neither `Send` nor `Sync`.
+        _thread: PhantomData<*const ()>,
+    }
+
+    /// Hold the calling thread's log lines until the returned [`LogHold`] is
+    /// dropped: each `log!`, `emit_line` and `log!` with fields the thread
+    /// makes meanwhile is queued, in order, and the drop of the outermost hold
+    /// sends the queue, so the thread makes no log call, which may wait on the
+    /// log receiver for `::log::LOG_CALL_TIMEOUT_MS` when logd is not
+    /// receiving, until then.
+    ///
+    /// It serves the rule that a server makes no log call while it holds a
+    /// lock its request path needs: a server takes a hold with the lock and
+    /// drops it after the lock (`runtime/ruststd/README.md` § Held log
+    /// lines). Holds nest, and only the outermost's drop sends the queue. The
+    /// queue keeps `::log::HELD_BYTES` bytes of messages; a line that does
+    /// not fit is dropped and counted, and the process's next log call reports
+    /// the count, as it reports a line logd refused. A panic sends the queue
+    /// first, then its own message. A thread's first hold allocates its queue;
+    /// when that allocation fails, the hold holds nothing and the thread's
+    /// lines are sent as they are logged. A name registration
+    /// ([`register_name`]) is never held.
+    #[stable(feature = "seraph_ext", since = "1.0.0")]
+    pub fn hold() -> LogHold {
+        let began = HELD
+            .try_with(|held| {
+                let Ok(mut held) = held.try_borrow_mut() else {
+                    return false;
+                };
+                if held.is_none() {
+                    // SAFETY: all-zero bytes are an empty queue holding
+                    // nothing (`::log::HeldQueue`): every field is an
+                    // integer, a `bool` or a byte array. The queue is
+                    // allocated zeroed because it is too large to build on a
+                    // stack.
+                    *held = Box::<::log::HeldQueue>::try_new_zeroed()
+                        .ok()
+                        .map(|queue| unsafe { queue.assume_init() });
+                }
+                held.as_deref_mut().map(::log::HeldQueue::begin).is_some()
+            })
+            .unwrap_or(false);
+        LogHold { began, _thread: PhantomData }
+    }
+
+    #[stable(feature = "seraph_ext", since = "1.0.0")]
+    impl Drop for LogHold {
+        /// End the hold; the end of the outermost sends the thread's queue
+        /// (`::log::release_held`).
+        fn drop(&mut self) {
+            if !self.began {
+                return;
+            }
+            let _ = HELD.try_with(|held| {
+                if let Ok(mut held) = held.try_borrow_mut()
+                    && let Some(queue) = held.as_deref_mut()
+                {
+                    // SAFETY: `current_ipc_buf` is null or this thread's
+                    // registered IPC buffer page (`_start` and the spawn
+                    // trampoline set it after registering).
+                    unsafe { ::log::release_held(queue, current_ipc_buf()) };
+                }
+            });
+        }
+    }
 
     /// Return the cached badged SEND cap on the system log endpoint
     /// (pre-installed at `_start` from `ProcessInfo.log_send_cap`).

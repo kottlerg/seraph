@@ -51,6 +51,14 @@ the library did not send it again within the call's bound or deadline. A line re
 back to the caller uncounted, no part of the drop count, for a sender that owes a run of lines whole
 and sends it again: crashd, the one caller, for its report blocks
 ([crashd operation](../../services/crashd/docs/operation.md) § Bounds).
+A thread may hold its lines (`HeldQueue`): while it does, a message it logs on the process's
+installed log cap is queued, at most `HELD_BYTES` bytes of them, and sent in order when its
+outermost hold ends (`release_held`). A message that does not fit is dropped and counted as a
+refused one is. A panic's message (`write_bytes_once`) is never queued: the queue goes before it.
+std's `_start` installs the source of the calling thread's queue (`install_hold_source`), and
+`std::os::seraph::log::hold` takes a hold. A hold serves the rule that a server makes no log call
+while it holds a lock its request path needs
+([runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Held log lines).
 `receiver_restarted`, which std exposes as `std::os::seraph::log::receiver_restarted`, returns
 the process to the long bound when it knows a new receiver has started in place of one that
 stopped receiving: svcmgr calls it once it has restarted logd, before it writes the lines it held

@@ -5,7 +5,7 @@
 
 //! System log primitives for Seraph userspace.
 //!
-//! Three parts:
+//! Four parts:
 //!
 //! * **Wire-format helpers ([`write_bytes`], [`write_args`],
 //!   [`write_record`], [`register_name`]):** thin no-allocation wrappers
@@ -20,6 +20,11 @@
 //!   again when the receiver has lost it (`ipc::stream_labels::SENDER_NAMED`),
 //!   and the count of lines logd refused past the process's window that the
 //!   process dropped (`ipc::stream_labels::WINDOW_FULL`, [`set_no_wait`]).
+//! * **Held lines ([`HeldQueue`], [`install_hold_source`], [`release_held`]):**
+//!   the log messages a thread queues while it holds its lines, as a server
+//!   does for as long as it holds a lock its request path needs, sent in order
+//!   when the outermost hold ends; std's `std::os::seraph::log::hold` takes
+//!   one.
 //! * **Process-global level filter ([`set_max_level`], [`enabled`],
 //!   [`max_level`]):** the most verbose level [`emit`] sends, which std's
 //!   `_start` sets from the process's `SERAPH_LOG` environment entry
@@ -272,7 +277,8 @@ enum Pace
     /// message's bound has room ([`may_wait`]).
     Resend,
     /// Drop it at once: a process that must not wait on the log
-    /// ([`set_no_wait`]), and the panic path ([`write_bytes_once`]).
+    /// ([`set_no_wait`]), and the panic path ([`write_bytes_once`]), whose
+    /// messages are never queued in a held queue and go after it ([`log_call`]).
     Once,
 }
 
@@ -374,7 +380,61 @@ fn drop_notice(dropped: u64, named: u64) -> IpcMessage
         .build()
 }
 
-/// One log message, `msg`, delivered on `cap` ([`deliver`]) at `pace`:
+/// One log message, `msg`, on `cap` at `pace`: queued while the calling
+/// thread holds its lines and `cap` is the process's installed log cap
+/// ([`HeldQueue`]), a queued message reported answered and one that does not
+/// fit dropped and left to `owner` ([`settle`]); else delivered at once
+/// ([`send_message`]). A message sent once ([`Pace::Once`]), the panic path's,
+/// is never queued: the thread's queue is sent before it, so the panic's lines
+/// follow the lines the thread logged before them.
+///
+/// # Safety
+/// `ipc_buf` must be this thread's registered IPC buffer page (the contract
+/// of `ipc::ipc_call`).
+unsafe fn log_call(
+    cap: u64,
+    msg: &IpcMessage,
+    ipc_buf: *mut u64,
+    pace: Pace,
+    owner: Owner,
+) -> Outcome
+{
+    if cap == BADGEED_CAP.load(Ordering::Acquire)
+    {
+        match pace
+        {
+            Pace::Resend =>
+            {
+                let mut queued = false;
+                if with_held(&mut |queue| queued = queue.push(msg))
+                {
+                    let outcome = if queued
+                    {
+                        Outcome::Answered
+                    }
+                    else
+                    {
+                        Outcome::Dropped
+                    };
+                    settle(outcome, owner, msg, &DROPPED);
+                    return outcome;
+                }
+            }
+            // The panic path: what the thread queued goes first, in order,
+            // then the panic's own lines, each sent at once.
+            Pace::Once =>
+            {
+                // SAFETY: the caller's contract covers `ipc_buf`.
+                let _ = with_held(&mut |queue| unsafe { send_held(queue, ipc_buf, Pace::Once) });
+            }
+        }
+    }
+    // SAFETY: the caller's contract covers `ipc_buf`.
+    unsafe { send_message(cap, msg, ipc_buf, pace, owner) }
+}
+
+/// One log message, `msg`, delivered on `cap` ([`deliver`]) at `pace`, past the
+/// thread's held queue:
 /// each call bounded ([`bounded_call`]), the process's registered name
 /// ([`REGISTERED_NAME`]) sent again when the receiver answers that it has
 /// lost it, and a message refused [`WINDOW_FULL`] sent again after the
@@ -387,7 +447,7 @@ fn drop_notice(dropped: u64, named: u64) -> IpcMessage
 /// # Safety
 /// `ipc_buf` must be this thread's registered IPC buffer page (the contract
 /// of `ipc::ipc_call`).
-unsafe fn log_call(
+unsafe fn send_message(
     cap: u64,
     msg: &IpcMessage,
     ipc_buf: *mut u64,
@@ -615,6 +675,288 @@ fn deliver(
         }
         msg.label &= !SENDER_NAMED;
     }
+}
+
+// ── Held lines ──────────────────────────────────────────────────────────────
+
+/// Bytes of queued messages a [`HeldQueue`] keeps: eight messages of a full
+/// [`CHUNK_SIZE`] payload, and many more lines of a usual length.
+pub const HELD_BYTES: usize = 4096;
+
+/// Bytes of a queued message's header in a [`HeldQueue`]: its label, whose
+/// bits 16-31 give its payload's length.
+const HELD_HEADER: usize = 8;
+
+/// The log messages a thread queued while it held its lines (`hold` in std's
+/// `std::os::seraph::log`), to be sent once it ends the hold
+/// ([`release_held`]): a server takes a hold for as long as it holds a lock
+/// its request path needs, so that no log call, which may wait on the log
+/// receiver for [`LOG_CALL_TIMEOUT_MS`], is made under the lock.
+///
+/// Holds nest: [`Self::begin`] and [`Self::end`] count them, and only the
+/// end of the outermost sends the queue. The queue keeps at most
+/// [`HELD_BYTES`] bytes of messages, in order; a message that does not fit is
+/// dropped and counted as a message logd refused past the process's window is
+/// ([`DROPPED`]), so the next log call reports it. A text message dropped
+/// while the queued text has not ended its line cuts that line, which is ended
+/// before any more text is queued, or once the queue is sent. A queue dropped
+/// with messages in it, by the end of the thread that holds it, counts their
+/// lines as dropped.
+///
+/// All-zero bytes are an empty queue holding nothing, every field being an
+/// integer, a `bool` or a byte array; the queue is too large to build on a
+/// stack, so its owner allocates it zeroed (std's `hold` does).
+pub struct HeldQueue
+{
+    /// The holds begun and not yet ended.
+    depth: u32,
+    /// Bytes of `bytes` in use.
+    used: usize,
+    /// The last text message queued did not end with a newline.
+    open: bool,
+    /// The label of a text message dropped while the queued line was open,
+    /// whose line is ended, at that message's level, before more text; 0 when
+    /// no line is cut (a text message's label is never 0).
+    cut: u64,
+    /// The queued messages, each its label (little-endian) and then its
+    /// payload.
+    bytes: [u8; HELD_BYTES],
+}
+
+impl HeldQueue
+{
+    /// Begin a hold, nested inside any the thread already holds.
+    pub const fn begin(&mut self)
+    {
+        self.depth = self.depth.saturating_add(1);
+    }
+
+    /// End the innermost hold. `true` when it was the outermost, so the
+    /// queue is to be sent; `false` while an outer hold remains, and for an
+    /// end with no hold begun.
+    pub const fn end(&mut self) -> bool
+    {
+        if self.depth == 0
+        {
+            return false;
+        }
+        self.depth = self.depth.saturating_sub(1);
+        self.depth == 0
+    }
+
+    /// Whether a hold is begun and not ended.
+    #[must_use]
+    pub const fn holding(&self) -> bool
+    {
+        self.depth != 0
+    }
+
+    /// Queue `msg`, after a line end when a dropped message cut the queued
+    /// line. `false` when it does not fit, the queue left as it was but for
+    /// that line end; a text message dropped so cuts the line when it is open.
+    fn push(&mut self, msg: &IpcMessage) -> bool
+    {
+        let text = msg.label & 0xFFFF == STREAM_BYTES;
+        if text && self.cut != 0
+        {
+            if !self.append(&line_end(&IpcMessage::builder(self.cut).build()))
+            {
+                return false;
+            }
+            self.cut = 0;
+            self.open = false;
+        }
+        let queued = self.append(msg);
+        if text
+        {
+            if queued
+            {
+                self.open = !ends_line(msg);
+            }
+            else if self.open
+            {
+                self.cut = msg.label;
+            }
+        }
+        queued
+    }
+
+    /// Append `msg`'s header and payload; `false`, appending nothing, when
+    /// they do not fit.
+    fn append(&mut self, msg: &IpcMessage) -> bool
+    {
+        let payload = msg
+            .data_bytes()
+            .get(..payload_len(msg.label))
+            .unwrap_or_default();
+        let Some(end) = self
+            .used
+            .checked_add(HELD_HEADER)
+            .and_then(|n| n.checked_add(payload.len()))
+            .filter(|&end| end <= HELD_BYTES)
+        else
+        {
+            return false;
+        };
+        let Some((head, body)) = self
+            .bytes
+            .get_mut(self.used..end)
+            .map(|span| span.split_at_mut(HELD_HEADER))
+        else
+        {
+            return false;
+        };
+        head.copy_from_slice(&msg.label.to_le_bytes());
+        body.copy_from_slice(payload);
+        self.used = end;
+        true
+    }
+
+    /// The queued message at offset `*at`, `*at` moved past it; `None` at
+    /// the end of the queue.
+    fn take(&self, at: &mut usize) -> Option<IpcMessage>
+    {
+        let live = self.bytes.get(..self.used)?;
+        let body_at = at.checked_add(HELD_HEADER)?;
+        let label = u64::from_le_bytes(live.get(*at..body_at)?.try_into().ok()?);
+        let end = body_at.checked_add(payload_len(label))?;
+        let payload = live.get(body_at..end)?;
+        *at = end;
+        Some(IpcMessage::builder(label).bytes(0, payload).build())
+    }
+
+    /// The lines the queued messages carry, as [`DROPPED`] counts them.
+    fn queued_lines(&self) -> u64
+    {
+        let mut at = 0;
+        let mut lines = 0u64;
+        while let Some(msg) = self.take(&mut at)
+        {
+            lines = lines.saturating_add(lines_of(&msg));
+        }
+        lines
+    }
+
+    /// Empty the queue; the holds are left as they are.
+    const fn clear(&mut self)
+    {
+        self.used = 0;
+        self.open = false;
+        self.cut = 0;
+    }
+}
+
+impl Drop for HeldQueue
+{
+    /// The queue of a thread that ended with messages still queued: their
+    /// lines are counted as dropped ([`DROPPED`]).
+    fn drop(&mut self)
+    {
+        let lines = self.queued_lines();
+        if lines > 0
+        {
+            DROPPED.fetch_add(lines, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The length of the payload a message labelled `label` carries: bits 16-31
+/// of a stream message's label, at most [`CHUNK_SIZE`].
+fn payload_len(label: u64) -> usize
+{
+    usize::try_from((label >> 16) & 0xFFFF)
+        .unwrap_or(CHUNK_SIZE)
+        .min(CHUNK_SIZE)
+}
+
+/// The source of the calling thread's held queue: runs the function it is
+/// given on the queue while the thread holds its lines, and returns whether
+/// it did. std's `_start` installs `std::os::seraph::log`'s
+/// ([`install_hold_source`]).
+pub type HoldSource = fn(&mut dyn FnMut(&mut HeldQueue)) -> bool;
+
+/// The installed [`HoldSource`]: null until one is installed, else the
+/// function, stored as a pointer.
+// restore: none
+static HOLD_SOURCE: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Install `source` as the source of the calling thread's held queue: a
+/// message a thread logs on the process's installed log cap while it holds its
+/// lines is queued there ([`HeldQueue`]) and sent when its outermost hold
+/// ends ([`release_held`]). A process that installs none queues nothing.
+/// Last writer wins.
+pub fn install_hold_source(source: HoldSource)
+{
+    HOLD_SOURCE.store((source as *const ()).cast_mut(), Ordering::Release);
+}
+
+/// Run `f` on the calling thread's held queue through the installed
+/// [`HoldSource`]; `false`, `f` not run, when none is installed or the
+/// thread holds no lines.
+fn with_held(f: &mut dyn FnMut(&mut HeldQueue)) -> bool
+{
+    let raw = HOLD_SOURCE.load(Ordering::Acquire);
+    if raw.is_null()
+    {
+        return false;
+    }
+    // SAFETY: `install_hold_source` is the only writer of a non-null value,
+    // and it stores a `HoldSource`, never a dangling one; a data pointer and a
+    // fn pointer are the same width on every target, so the round-trip yields
+    // that live function.
+    let source = unsafe { core::mem::transmute::<*mut (), HoldSource>(raw) };
+    source(f)
+}
+
+/// End the innermost of the calling thread's holds on `queue`, its held
+/// queue; when it was the outermost, send the queued messages, in order, on
+/// the process's installed log cap, at the pace of any log call, and empty the
+/// queue. A queue that cannot be sent (no cap installed, a null `ipc_buf`) is
+/// emptied, its lines counted as dropped.
+///
+/// # Safety
+/// `ipc_buf` must be null or point to the calling thread's 4 KiB-aligned IPC
+/// buffer page as registered via `syscall::ipc_buffer_set` (the contract of
+/// `ipc::ipc_call`).
+pub unsafe fn release_held(queue: &mut HeldQueue, ipc_buf: *mut u64)
+{
+    if queue.end()
+    {
+        // SAFETY: the caller's contract covers `ipc_buf`.
+        unsafe { send_held(queue, ipc_buf, Pace::Resend) };
+    }
+}
+
+/// Send the messages `queue` holds, in order, on the process's installed log
+/// cap at `pace`, then a line end when a dropped message cut the queued
+/// line, and empty the queue; on a zero cap or a null `ipc_buf` count their
+/// lines as dropped instead. The holds are left as they are.
+///
+/// # Safety
+/// As for [`release_held`].
+unsafe fn send_held(queue: &mut HeldQueue, ipc_buf: *mut u64, pace: Pace)
+{
+    let cap = BADGEED_CAP.load(Ordering::Acquire);
+    if cap == 0 || ipc_buf.is_null()
+    {
+        DROPPED.fetch_add(queue.queued_lines(), Ordering::Relaxed);
+        queue.clear();
+        return;
+    }
+    let mut at = 0;
+    while let Some(msg) = queue.take(&mut at)
+    {
+        // SAFETY: ipc_buf is non-null (checked above), so the caller's
+        // contract makes it this thread's registered IPC buffer page.
+        let _ = unsafe { send_message(cap, &msg, ipc_buf, pace, Owner::Library) };
+    }
+    if queue.cut != 0
+    {
+        let end = line_end(&IpcMessage::builder(queue.cut).build());
+        // SAFETY: as above.
+        let _ = unsafe { send_message(cap, &end, ipc_buf, pace, Owner::Library) };
+    }
+    queue.clear();
 }
 
 // ── Process-global registered name ──────────────────────────────────────────
@@ -1991,5 +2333,128 @@ mod tests
         let long = "z".repeat(3 * STACK_BUF_LEN);
         let sent = chunks_of(format_args!("{long}"), Some(1));
         assert_eq!(sent.len(), 1);
+    }
+
+    /// A `STREAM_BYTES` message of `text` at the info level.
+    fn text(text: &[u8]) -> IpcMessage
+    {
+        IpcMessage::builder(stream_label(text.len(), LEVEL_INFO))
+            .bytes(0, text)
+            .build()
+    }
+
+    /// An empty queue, allocated zeroed as its owner allocates it.
+    fn empty() -> Box<HeldQueue>
+    {
+        // SAFETY: all-zero bytes are an empty queue (`HeldQueue`'s docs):
+        // every field is an integer, a `bool` or a byte array.
+        unsafe { Box::<HeldQueue>::new_zeroed().assume_init() }
+    }
+
+    /// The messages `queue` holds, as each one's label and payload.
+    fn queued(queue: &HeldQueue) -> Vec<(u64, Vec<u8>)>
+    {
+        let mut at = 0;
+        let mut out = Vec::new();
+        while let Some(msg) = queue.take(&mut at)
+        {
+            let len = payload_len(msg.label);
+            out.push((msg.label, msg.data_bytes()[..len].to_vec()));
+        }
+        out
+    }
+
+    // Defect caught: a line logged under a hold reordered or altered on its
+    // way through the queue.
+    #[test]
+    fn a_held_queue_gives_back_its_messages_in_order_as_queued()
+    {
+        let mut queue = empty();
+        let record = RecordWriter::new(format_args!("rec"));
+        let record = IpcMessage::builder(record_label(record.as_bytes().len(), LEVEL_WARN))
+            .bytes(0, record.as_bytes())
+            .build();
+        assert!(queue.push(&text(b"one\n")));
+        assert!(queue.push(&record));
+        assert!(queue.push(&text(b"two\n")));
+        let got = queued(&queue);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].1, b"one\n");
+        assert_eq!(got[1].0, record.label);
+        assert_eq!(got[2].1, b"two\n");
+        assert_eq!(queue.queued_lines(), 3);
+        queue.clear();
+        assert_eq!(queued(&queue).len(), 0);
+    }
+
+    // Defect caught: an inner hold's end sending the queue while an outer
+    // hold still holds the lock, or an unmatched end underflowing the count.
+    #[test]
+    fn only_the_outermost_end_of_nested_holds_releases_the_queue()
+    {
+        let mut queue = empty();
+        assert!(!queue.holding());
+        assert!(!queue.end(), "an end with no hold begun releases nothing");
+        queue.begin();
+        queue.begin();
+        assert!(queue.holding());
+        assert!(!queue.end(), "the inner end leaves the outer hold");
+        assert!(queue.holding());
+        assert!(queue.end(), "the outer end releases the queue");
+        assert!(!queue.holding());
+        assert!(!queue.end());
+    }
+
+    // Defect caught: a full queue overwriting what it holds, or text queued
+    // after a dropped message joining the line that message cut.
+    #[test]
+    fn a_message_that_does_not_fit_is_dropped_and_its_cut_line_ended_first()
+    {
+        let mut queue = empty();
+        let chunk = [b'x'; CHUNK_SIZE];
+        let mut fitted = 0;
+        while queue.push(&text(&chunk))
+        {
+            fitted += 1;
+        }
+        assert_eq!(fitted, HELD_BYTES / (HELD_HEADER + CHUNK_SIZE));
+        let before = queued(&queue);
+        assert_eq!(queue.cut, text(&chunk).label, "the open line is cut");
+        // A message that fits goes after a line end.
+        assert!(queue.push(&text(b"next\n")));
+        let after = queued(&queue);
+        assert_eq!(after.len(), before.len() + 2);
+        assert_eq!(after[before.len()].1, b"\n");
+        assert_eq!(after[before.len() + 1].1, b"next\n");
+        assert_eq!(queue.cut, 0);
+    }
+
+    // Defect caught: a message dropped from the queue on a closed line
+    // marking a cut, which would end a line nobody left open.
+    #[test]
+    fn a_dropped_message_on_an_ended_line_cuts_nothing()
+    {
+        let mut queue = empty();
+        let mut line = [b'y'; CHUNK_SIZE];
+        line[CHUNK_SIZE - 1] = b'\n';
+        while queue.push(&text(&line))
+        {}
+        assert_eq!(queue.cut, 0);
+        assert!(!queue.open);
+    }
+
+    // Defect caught: the lines of a thread that ended inside a hold lost
+    // without a count, so no notice says they were dropped.
+    #[test]
+    fn a_queue_dropped_with_messages_counts_their_lines_as_dropped()
+    {
+        let mut queue = empty();
+        queue.begin();
+        assert!(queue.push(&text(b"a\nb\n")));
+        assert!(queue.push(&text(b"c\n")));
+        let before = DROPPED.load(Ordering::Relaxed);
+        drop(queue);
+        assert!(DROPPED.load(Ordering::Relaxed) >= before + 3);
+        DROPPED.fetch_sub(3, Ordering::Relaxed);
     }
 }

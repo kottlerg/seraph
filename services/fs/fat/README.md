@@ -130,6 +130,13 @@ one request of a mount is served at a time, whichever endpoint it came in on. A 
 request found the block device gone wakes the service loop, which ends the driver once that reply is
 sent ([fs-driver-protocol.md](../docs/fs-driver-protocol.md) § Loss of the block device).
 
+fatfs makes no log call while it holds the driver lock. A log call can wait on logd for
+`LOG_CALL_TIMEOUT_MS` (5 s) while logd is not receiving, and every request queued behind the lock
+would wait as long. The driver lock is taken with a hold of the thread's log lines
+([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Held log lines). The lock is
+released before the hold ends, so a line logged under the lock, by fatfs or by a crate it calls, is
+sent once the lock is free.
+
 ---
 
 ## Slow requests

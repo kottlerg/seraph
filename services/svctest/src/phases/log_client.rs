@@ -16,6 +16,10 @@
 //! this binary's own copy of the `log` crate with the endpoint's cap passed
 //! explicitly, so svctest's real log stream (std's copy, on logd) is
 //! untouched.
+//!
+//! A hold of a thread's log lines (`std::os::seraph::log::hold`) queues them
+//! until its outermost hold ends, and a panic under a hold sends the queue
+//! before its own message (`log_hold`).
 
 use std::os::seraph::current_ipc_buf;
 use std::sync::mpsc;
@@ -32,10 +36,117 @@ const LATER_CALLS: u32 = 20;
 
 pub fn phases() -> &'static [Phase]
 {
-    &[Phase {
-        name: "log_wedged_receiver",
-        run: wedged_receiver_phase,
-    }]
+    &[
+        Phase {
+            name: "log_wedged_receiver",
+            run: wedged_receiver_phase,
+        },
+        Phase {
+            name: "log_hold",
+            run: log_hold_phase,
+        },
+    ]
+}
+
+/// The lines `log_hold` logs on svctest's own stream under nested holds.
+const OWN_HELD: &[u8] = b"log_hold: held line ";
+
+/// The lines `program-modes heldpanic` logs under its hold, and its panic.
+const CHILD_HELD: &[u8] = b"heldpanic: held line ";
+const CHILD_PANIC: &[u8] = b"heldpanic: panic under the hold";
+
+/// Whether `haystack` holds `needle`.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool
+{
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The number after `prefix` in a history entry's `bytes`, when it holds
+/// `prefix`.
+fn numbered(bytes: &[u8], prefix: &[u8]) -> Option<u32>
+{
+    let at = bytes.windows(prefix.len()).position(|w| w == prefix)?;
+    let rest = bytes.get(at.checked_add(prefix.len())?..)?;
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    std::str::from_utf8(rest.get(..digits)?).ok()?.parse().ok()
+}
+
+/// The numbers of the history's lines that hold `prefix`, oldest first, and
+/// each one's index in `history` (newest first).
+fn numbered_lines(history: &[(u8, Vec<u8>)], prefix: &[u8]) -> Vec<(usize, u32)>
+{
+    let mut lines: Vec<(usize, u32)> = history
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, bytes))| numbered(bytes, prefix).map(|n| (i, n)))
+        .collect();
+    lines.reverse();
+    lines
+}
+
+/// A hold of the thread's log lines (`std::os::seraph::log::hold`, which
+/// fatfs takes with its driver lock): lines logged under nested holds reach
+/// logd only once the outermost hold ends, in order; and a panic under a
+/// hold, in `program-modes heldpanic`, sends the queued lines, in order,
+/// before its own message.
+fn log_hold_phase(caps: &Caps)
+{
+    use std::process::Command;
+
+    assert_ne!(caps.logd_query, 0, "log_hold: no logd.query seed");
+    let query = caps.logd_query;
+
+    let outer = std::os::seraph::log::hold();
+    {
+        let _inner = std::os::seraph::log::hold();
+        std::os::seraph::log!("log_hold: held line 0");
+    }
+    std::os::seraph::log!("log_hold: held line 1");
+    let meanwhile = numbered_lines(&super::procmgr::logd_history(query, None), OWN_HELD);
+    drop(outer);
+    let after = numbered_lines(&super::procmgr::logd_history(query, None), OWN_HELD);
+    assert!(
+        meanwhile.is_empty(),
+        "log_hold: {} held lines reached logd before the outermost hold ended",
+        meanwhile.len()
+    );
+    let order: Vec<u32> = after.iter().map(|&(_, n)| n).collect();
+    assert_eq!(
+        order,
+        [0, 1],
+        "log_hold: the held lines reached logd as {order:?}, not once each in order"
+    );
+
+    let mut child = Command::new(super::PROGRAM_MODES_PATH)
+        .arg("heldpanic")
+        .spawn()
+        .expect("log_hold: spawn program-modes heldpanic");
+    let status = child.wait().expect("log_hold: heldpanic wait");
+    assert!(
+        !status.success(),
+        "log_hold: heldpanic exited cleanly ({status}), not by its panic"
+    );
+    let history = super::procmgr::logd_history(query, None);
+    let held = numbered_lines(&history, CHILD_HELD);
+    let order: Vec<u32> = held.iter().map(|&(_, n)| n).collect();
+    assert_eq!(
+        order,
+        [0, 1, 2],
+        "log_hold: heldpanic's held lines reached logd as {order:?}, not in order"
+    );
+    let panic_at = history
+        .iter()
+        .position(|(_, bytes)| contains(bytes, CHILD_PANIC))
+        .expect("log_hold: heldpanic's panic line is not in logd's history");
+    // Newest first: the panic line comes after the held lines when its index
+    // is below theirs.
+    assert!(
+        held.iter().all(|&(i, _)| panic_at < i),
+        "log_hold: heldpanic's panic line reached logd before its held lines"
+    );
+    std::os::seraph::log!(
+        "log_hold: held lines sent in order at the outermost end, and before a panic's"
+    );
 }
 
 fn wedged_receiver_phase(_: &Caps)

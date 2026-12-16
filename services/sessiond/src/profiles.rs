@@ -42,8 +42,8 @@ pub struct Record
     /// The owner of its sessions' persistent storage, derived from the
     /// profile (`OwnerId::of_image_profile`).
     pub owner: OwnerId,
-    /// The install path of its leader's program.
-    pub leader: String,
+    /// Its sessions' leader.
+    pub leader: LeaderRecord,
     /// When its sessions start.
     pub start: Start,
     /// The indices of the profiles it requires.
@@ -96,6 +96,22 @@ pub struct Use
     pub endpoint: usize,
     /// The rights its badge carries.
     pub rights: Rights,
+}
+
+/// What a session's leader is created from.
+pub enum LeaderRecord
+{
+    /// The program at an install path, created by procmgr's `CREATE_PROCESS`.
+    Program(String),
+    /// An app's entry, created by `CREATE_FROM_APP` from the row of the
+    /// session's sets naming the app.
+    App
+    {
+        /// The app's identifier.
+        identifier: String,
+        /// The entry's name.
+        entry: String,
+    },
 }
 
 impl Record
@@ -232,10 +248,10 @@ fn judge<'a>(
         return None;
     }
     if let Leader::App { identifier, entry } = profile.leader
+        && profile.sets().next().is_none()
     {
-        // An app leader is created through CREATE_FROM_APP from its session's
-        // set, which no profile gives yet, under the root the session's view
-        // service installs (#2141).
+        // An app leader is created from the row of its session's sets that
+        // names its app.
         std::os::seraph::log!(
             warn: "{PROFILES_DIR}/{name}{PROFILE_SUFFIX} refused: an app leader ({identifier} {entry}) has no set to start from"
         );
@@ -376,16 +392,34 @@ fn judge_set(taken: &[(Profile<'_>, OwnerId)], policy: &policy::Policy<'_>) -> L
 /// `requires` filled after.
 fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>) -> Record
 {
-    let leader = match profile.leader
+    let (leader, programs) = match profile.leader
     {
-        Leader::Program(path) => path,
-        // Refused at load (`judge`).
-        Leader::App { .. } => "",
+        // A program leader runs programs by path until they are apps (#2151).
+        Leader::Program(path) => (
+            LeaderRecord::Program(String::from(path)),
+            ipc::viewd_labels::VIEW_PROGRAMS,
+        ),
+        // An app runs apps alone: its view holds no `/programs`.
+        Leader::App { identifier, entry } => (
+            LeaderRecord::App {
+                identifier: String::from(identifier),
+                entry: String::from(entry),
+            },
+            0,
+        ),
+    };
+    let system = if profile.view_system
+    {
+        ipc::viewd_labels::VIEW_SYSTEM
+    }
+    else
+    {
+        0
     };
     Record {
         name: String::from(profile.name),
         owner,
-        leader: String::from(leader),
+        leader,
         start: profile.start,
         requires: Vec::new(),
         budget: launch::budget(profile.memory_max, profile.services_share),
@@ -401,15 +435,7 @@ fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>) ->
         debug_opt_out: profile.debug_opt_out,
         rank: policy.rank(profile.name),
         sets: profile.sets().map(String::from).collect(),
-        // A program leader runs programs by path until they are apps (#2151).
-        view_flags: if profile.view_system
-        {
-            ipc::viewd_labels::VIEW_SYSTEM | ipc::viewd_labels::VIEW_PROGRAMS
-        }
-        else
-        {
-            ipc::viewd_labels::VIEW_PROGRAMS
-        },
+        view_flags: system | programs,
         interfaces: policy
             .interfaces()
             .filter_map(|(id, mut profiles)| {

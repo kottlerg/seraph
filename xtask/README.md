@@ -327,10 +327,11 @@ set's rows.
 
 The image set, `/system/config/apps.set`, and the image store, `/system/apps/`, hold no app, since
 no program of the image is one yet. The test sets (`src/apps/test_sets.rs`) are written when the
-sysroot installs `/system/tests/fixtures/programs/program-modes`, whose body is each test app's
-program (its `app` mode is what svctest's procmgr phases run), and only at install paths whose
-install row carries the test role (`src/layers.rs`), so no image without the test features holds
-them ([docs/testing.md](../docs/testing.md) § Harnesses in sessions, § Sysroot layout):
+sysroot installs both `/system/tests/fixtures/programs/program-modes`, whose body is each test app's
+program (its `app` mode is what svctest's procmgr phases run), and
+`/system/tests/fixtures/programs/leader`, the leader app's executable, and only at install paths
+whose install row carries the test role (`src/layers.rs`), so no image without the test features
+holds them ([docs/testing.md](../docs/testing.md) § Harnesses in sessions, § Sysroot layout):
 
 | Set | Store | Layer | Apps |
 |---|---|---|---|
@@ -804,7 +805,8 @@ judged otherwise, with its judgement.
 
 It then reads the stores and sets on the root partition (`src/apps/check.rs`): the image set and the
 image store in every image that holds the services layer (the ktest image holds none of it), and
-each test set the image's kind holds, when the image installs `program-modes` or holds the set; a
+each test set the image's kind holds, when the image installs both `program-modes` and `leader`
+or holds the set; a
 test set in an image whose kind does not hold it fails the check. Each set must parse, its
 sub-listings open under its references, and each row's directory, named by its seal hash, agree with
 its seal: the seal parses, its body's SHA-512 is the row's seal hash and its identifier the row's,

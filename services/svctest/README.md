@@ -897,7 +897,13 @@ composition set's row of the identity app under a second root refused, read thro
 5 s; its `/commands` lists `test.seraph.identity:identity` and
 `test.seraph.composition.twin:identity` and not `identity`, and a lookup of
 `/apps/test.seraph.identity` asking `READ` and `EXEC` alone, and of `/settings/test.seraph.identity`
-asking `WRITE` alone, is answered. A session of the `jobs-max` profile, whose jobs node holds 16
+asking `WRITE` alone, is answered. A session of the `app-leader` profile is led by the hidden entry
+`leader` of the fixtures set's app `test.seraph.leader`, whose executable is the `leader`
+fixture's: its `ls /` lists `system` and no `programs`, its `look` of that directory answers
+`NotFound`, and its `caps` finds sessiond's two test capabilities and the resolver in its granted
+table, no vfsd root, and no creator endpoint; the session's resolver, which `HOLD_ROOTS`
+gives, answers `RESOLVE_APP` of that entry `SUCCESS` with one cap, and of an identifier or an entry
+no set names `NOT_FOUND`. A session of the `jobs-max` profile, whose jobs node holds 16
 MiB, runs `crashme oom-hold 8192`, which reaches the node's max and dies, and its leader still
 echoes and its view still serves. A leader of an interface registered under
 `sessiond_labels::SILENT_NONCE`, which takes no named rounds, echoes while another session runs and

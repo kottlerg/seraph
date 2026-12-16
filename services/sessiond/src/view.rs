@@ -52,6 +52,11 @@ const VIEWD_PATH: &str = "/system/services/viewd";
 /// service's start, its round included, in milliseconds (docs/limits.md).
 const INIT_TIMEOUT_MS: u32 = 10_000;
 
+/// How long an app leader's create waits for the view service's answer to
+/// its `RESOLVE_APP`, in milliseconds (docs/limits.md): the answer reads the
+/// app's seal from its store.
+const RESOLVE_TIMEOUT_MS: u32 = 10_000;
+
 /// How long the view round thread waits before it receives again after a
 /// receive that failed, in milliseconds.
 const RECV_RETRY_MS: u64 = 10;
@@ -357,6 +362,77 @@ fn failed(what: &str) -> u64
 {
     std::os::seraph::log!(warn: "a view service's start failed at {what}");
     0
+}
+
+/// What the view service answered an app leader's `RESOLVE_APP`: the reply,
+/// which holds the app block (`viewd_labels::ResolveAnswer`), and the store
+/// directories it carries, which the holder moves or deletes.
+pub struct Resolved
+{
+    /// The reply, which `ResolveAnswer::from_reply` reads.
+    pub reply: IpcMessage,
+    /// The app's store directory.
+    pub directory: u64,
+    /// The interpreter's store directory, for an interpreted entry.
+    pub interpreter: Option<u64>,
+}
+
+/// Resolve the entry `entry` of the app `identifier` on the view service's
+/// resolver `resolver` (`RESOLVE_APP`), bounded by [`RESOLVE_TIMEOUT_MS`]:
+/// what it answered, or the reply's label (0 when the call failed or ran
+/// out, or the answer did not read).
+#[inline(never)]
+pub fn resolve_app(resolver: u64, identifier: &str, entry: &str) -> Result<Resolved, u64>
+{
+    let Some(msg) = vl::resolve_app_message(identifier.as_bytes(), entry.as_bytes())
+    else
+    {
+        return Err(failed("its leader's RESOLVE_APP request"));
+    };
+    // SAFETY: current_ipc_buf is the calling thread's registered IPC buffer
+    // page (`calls::call`).
+    let reply = unsafe {
+        ipc::ipc_call_timeout(
+            resolver,
+            &msg,
+            std::os::seraph::current_ipc_buf(),
+            RESOLVE_TIMEOUT_MS,
+        )
+    };
+    let reply = match reply
+    {
+        Ok(reply) => reply,
+        Err(e) =>
+        {
+            std::os::seraph::log!(warn: "a view service's RESOLVE_APP not answered: {e:?}");
+            return Err(0);
+        }
+    };
+    // `from_reply` checks the caps against the flags.
+    match (
+        vl::ResolveAnswer::from_reply(&reply).is_some(),
+        reply.caps(),
+    )
+    {
+        (true, &[directory]) => Ok(Resolved {
+            reply,
+            directory,
+            interpreter: None,
+        }),
+        (true, &[directory, interpreter]) => Ok(Resolved {
+            reply,
+            directory,
+            interpreter: Some(interpreter),
+        }),
+        (_, caps) =>
+        {
+            for &cap in caps
+            {
+                let _ = syscall::cap_delete(cap);
+            }
+            Err(reply.label)
+        }
+    }
 }
 
 /// Send the view service `INIT` on a SEND of sessiond's kind on its request

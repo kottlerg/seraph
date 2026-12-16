@@ -513,7 +513,8 @@ fn memory(value: &[u8], bad: ErrorKind) -> Result<Option<u64>, ErrorKind>
 /// [`ErrorKind::ServerNotAtBoot`] at the later of the `preset` and
 /// `start` lines; [`ErrorKind::RestartNotServer`] at the earlier restart
 /// field's line; [`ErrorKind::EndpointsNotServer`] at the later of the
-/// `preset` and `endpoints` lines;
+/// `preset` and `endpoints` lines; [`ErrorKind::EndpointsAppLeader`] at the
+/// latest of the `leader`, `endpoints` and `uses` lines;
 /// [`ErrorKind::ShareNotBelowMax`] at the later of the two memory lines.
 pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Error>
 {
@@ -538,6 +539,14 @@ pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Err
     {
         let later = line(key::PRESET).max(line(key::ENDPOINTS));
         return Err(at(later)(ErrorKind::EndpointsNotServer));
+    }
+    if matches!(leader, Leader::App { .. })
+        && !(fields.endpoints.is_empty() && fields.uses.is_empty())
+    {
+        let later = line(key::LEADER)
+            .max(line(key::ENDPOINTS))
+            .max(line(key::USES));
+        return Err(at(later)(ErrorKind::EndpointsAppLeader));
     }
     if let (Some(max), Some(share)) = (fields.memory_max, fields.services_share)
         && share >= max
@@ -668,6 +677,16 @@ mod tests
         assert_eq!(
             refusal("leader = program /a\nuses = p:echo\n"),
             (2, ErrorKind::SelfUses)
+        );
+        assert_eq!(
+            refusal("uses = srv:echo\nleader = app test.seraph.a main\nsets = /x.set\n"),
+            (2, ErrorKind::EndpointsAppLeader)
+        );
+        assert_eq!(
+            refusal(
+                "leader = app test.seraph.a main\npreset = server\nstart = boot\nendpoints = echo\n"
+            ),
+            (4, ErrorKind::EndpointsAppLeader)
         );
         assert_eq!(
             refusal("leader = program /a\nuses = b:x a:x\n"),

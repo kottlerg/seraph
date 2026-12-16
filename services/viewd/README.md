@@ -21,7 +21,9 @@ end revokes every capability minted on them
   view service makes its in-memory trees, reads and composes the sets and answers with the leader's
   root, a node cap on the root of the view, which sessiond installs as the leader's namespace root.
   A launcher's `RESOLVE_COMMAND` resolves a name of `/commands` to the block `CREATE_FROM_APP`
-  takes and the app's store directory ([docs/ipc-interface.md](docs/ipc-interface.md)).
+  takes and the app's store directory, and `RESOLVE_APP` an app's identifier and an entry's name
+  to the same answer, which sessiond takes for an app leader
+  ([docs/ipc-interface.md](docs/ipc-interface.md)).
 - **The namespace endpoint.** Every node cap of the view is minted on it, and a walk that reaches
   an entry held in another server is forwarded there ([docs/view.md](docs/view.md)).
 - **The tmpfs endpoint.** The session's in-memory trees, `/temp`, `/runtime`, `/scratch` and the
@@ -53,12 +55,12 @@ viewd/
 │       ├── lib.rs         # Composer, View, the notices, the qualified names, the storage paths
 │       └── tests.rs       # The composition rules and the storage mapping
 ├── docs/
-│   ├── ipc-interface.md   # The endpoints, INIT, RESOLVE_COMMAND, the namespace labels, the replies
+│   ├── ipc-interface.md   # The endpoints, INIT, RESOLVE_COMMAND, RESOLVE_APP, the namespace labels
 │   ├── tmpfs.md           # The in-memory trees, their charging, bounds and requests
 │   └── view.md            # The composition, the tree, the storage mapping, forwarded walks
 ├── src/
 │   ├── main.rs            # Startup, the request endpoint's loop, INIT, the namespace threads
-│   ├── resolve.rs         # RESOLVE_COMMAND: the seal read and checked, the reply
+│   ├── resolve.rs         # RESOLVE_COMMAND, RESOLVE_APP: the seal read and checked, the reply
 │   ├── sets.rs            # The sets read through procmgr's verified read, the notices logged
 │   ├── tmpfs/             # The tmpfs backend: the tmpfs endpoint's loop and handlers
 │   │   ├── mod.rs         # Tmpfs, its start, the loop, the gate, the dispatch, the undo of a reply

@@ -3,10 +3,10 @@
 
 // services/viewd/src/resolve.rs
 
-//! `RESOLVE_COMMAND`: a name of `/commands` resolved to the
-//! `CREATE_FROM_APP` block of its app and entry, with the app's store
-//! directory and, for an interpreted entry, its interpreter's
-//! (services/viewd/docs/ipc-interface.md).
+//! `RESOLVE_COMMAND` and `RESOLVE_APP`: a name of `/commands`, or an app's
+//! identifier and an entry's name, resolved to the `CREATE_FROM_APP` block
+//! of the app and entry, with the app's store directory and, for an
+//! interpreted entry, its interpreter's (services/viewd/docs/ipc-interface.md).
 
 use ipc::viewd_labels::ResolveAnswer;
 use ipc::{IpcMessage, viewd_errors};
@@ -61,15 +61,52 @@ fn directory(viewd: &Viewd, index: usize, ipc_buf: *mut u64) -> Result<u64, u64>
 /// app block does not encode.
 pub(crate) fn resolve(viewd: &Viewd, name: &[u8], ipc_buf: *mut u64) -> Result<IpcMessage, u64>
 {
+    let command = viewd.view().command(name).ok_or(viewd_errors::NOT_FOUND)?;
+    resolve_entry(
+        viewd,
+        command.app,
+        &command.entry,
+        viewd_errors::SEAL_MISMATCH,
+        ipc_buf,
+    )
+}
+
+/// Resolve the entry `entry` of the app `identifier` of `viewd`'s view,
+/// hidden or not: the reply as [`resolve`]'s.
+///
+/// # Errors
+///
+/// `NOT_FOUND` when the view holds no app `identifier`, its seal no entry
+/// `entry`, or as [`resolve`]; `SEAL_MISMATCH` and `IO_ERROR` as
+/// [`resolve`].
+pub(crate) fn resolve_app(
+    viewd: &Viewd,
+    identifier: &[u8],
+    entry: &[u8],
+    ipc_buf: *mut u64,
+) -> Result<IpcMessage, u64>
+{
+    let (index, _) = viewd
+        .view()
+        .app(identifier)
+        .ok_or(viewd_errors::NOT_FOUND)?;
+    resolve_entry(viewd, index, entry, viewd_errors::NOT_FOUND, ipc_buf)
+}
+
+/// Resolve the entry `name` of the view's app at `index`, read from the
+/// app's seal once its hash is checked: the reply as [`resolve`]'s, and
+/// `absent` when the seal holds no entry `name`.
+fn resolve_entry(
+    viewd: &Viewd,
+    index: usize,
+    name: &[u8],
+    absent: u64,
+    ipc_buf: *mut u64,
+) -> Result<IpcMessage, u64>
+{
     let view = viewd.view();
-    let command = view.command(name).ok_or(viewd_errors::NOT_FOUND)?;
-    let app: &App = view
-        .apps()
-        .get(command.app)
-        .ok_or(viewd_errors::NOT_FOUND)?;
-    let path = viewd
-        .app_directory(command.app)
-        .ok_or(viewd_errors::NOT_FOUND)?;
+    let app: &App = view.apps().get(index).ok_or(viewd_errors::NOT_FOUND)?;
+    let path = viewd.app_directory(index).ok_or(viewd_errors::NOT_FOUND)?;
     let mut seal_path = path;
     seal_path.push(b'/');
     seal_path.extend_from_slice(store::SEAL.as_bytes());
@@ -81,9 +118,7 @@ pub(crate) fn resolve(viewd: &Viewd, name: &[u8], ipc_buf: *mut u64) -> Result<I
         return Err(viewd_errors::SEAL_MISMATCH);
     }
     let seal = Seal::parse(signed.body()).map_err(|_| viewd_errors::SEAL_MISMATCH)?;
-    let entry = seal
-        .entry(&command.entry)
-        .ok_or(viewd_errors::SEAL_MISMATCH)?;
+    let entry = seal.entry(name).ok_or(absent)?;
     let interpreter = match entry.interpreted
     {
         None => None,
@@ -103,7 +138,7 @@ pub(crate) fn resolve(viewd: &Viewd, name: &[u8], ipc_buf: *mut u64) -> Result<I
         identifier: &app.identifier,
         entry: entry.name,
     };
-    let directory_cap = directory(viewd, command.app, ipc_buf)?;
+    let directory_cap = directory(viewd, index, ipc_buf)?;
     let interpreter_cap = match interpreter.map(|index| directory(viewd, index, ipc_buf))
     {
         None => None,

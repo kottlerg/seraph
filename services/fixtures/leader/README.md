@@ -10,7 +10,9 @@ the shell on a services-layer image.
 sessiond starts a session's leader as its profile's `leader` line names it and passes it no
 argument. A services-layer image holds no program, so every profile of the services layer
 (`rootfs/system/config/sessiond/tests/`, which its staging puts over the image's) names this
-fixture as a program, `leader = program /system/tests/fixtures/programs/leader`, and it speaks the
+fixture as a program, `leader = program /system/tests/fixtures/programs/leader`, but
+`app-leader`, which names the hidden entry `leader` of the fixtures set's app `test.seraph.leader`,
+whose executable is this fixture's (`xtask/src/apps/test_sets.rs`); it speaks the
 protocol svctest's `sessiond_operator` and `oom_policy` phases drive. It is its own binary because
 the services layer has no `/programs/shell`. It installs at
 `/system/tests/fixtures/programs/leader`.
@@ -44,10 +46,11 @@ The leader prints the prompt `$ ` before each command and reads one line from st
 | Command | Effect |
 |---|---|
 | `echo <args>` | Prints the arguments, separated by single spaces, and a newline to stdout |
-| `caps <names>` | Prints `<name>=<kind>` for each name, the kind of the capability its named rounds gave under it (`notification`, `event-queue`, `endpoint`, `other`, or `missing`), then `creator=held` or `creator=gone`, whether its creator endpoint's slot still names a capability |
+| `caps <names>` | Prints `<name>=<kind>` for each name, the kind of the capability its named rounds gave under it, or else its granted table holds under it, as an app's process (`notification`, `event-queue`, `endpoint`, `other`, or `missing`), then `creator=held` or `creator=gone`, whether its creator endpoint's slot still names a capability |
 | `call <name>` | Calls the endpoint its named rounds gave a SEND on under `<name>` and prints `<name> identity=<hex> rights=<hex> kind=<n>`, the badge the server saw, or `<name> missing` when no SEND came under the name |
 | `give <name>` | Gives the server of that endpoint a copy of its SEND under `<name>`, which the server keeps, and prints `<name> kept=<index>`, its index among those the server kept |
 | `probe <name> <index>` | Asks the server of that endpoint whether the capability it kept at `<index>` still names an object, and prints `<name> kept <index> alive` or `... dead` |
+| `look <path>` | Prints `look <path>: found`, or `look <path>: ` and the kind of the error a lookup of the path answered, such as `NotFound` |
 | `text` | Prints `text <address>`, the address in hex of a page of the leader's own text that it has run |
 | `write <path> <text>` | Writes the rest of the line, its words separated by single spaces, as the whole of the file at `<path>` of its view, made when absent, and prints `wrote <path>` |
 | `read <path>` | Prints `read <path> <contents>`, the file's bytes, or `read <path> missing` when the view holds no such file |
@@ -83,6 +86,10 @@ sessions through sessiond's operator interface and drives their leader. It asser
 - `caps` finds the Notification and the `EventQueue` the services layer's sessiond serves every
   leader by name, and reports `creator=gone`: sessiond revoked its creator endpoint when its rounds
   ended;
+- a leader of an `app-leader` session, created from its app, lists `system` and no `programs` at
+  `/` (`ls`), finds `/programs` absent (`look`), and `caps` finds sessiond's two capabilities and
+  its view service's resolver in its granted table, no vfsd root, and `creator=gone`: its
+  `CREATE_FROM_APP` carries no creator endpoint, since an app leader takes no rounds;
 - a leader of the silent interface (`SILENT_NONCE`), which takes no named rounds, still echoes, and
   sessiond ends it once `LEADER_ROUND_DEADLINE_MS` has passed;
 - a job of a `no-opt-out` session (`/system/tests/fixtures/programs/crashme declare`) is refused

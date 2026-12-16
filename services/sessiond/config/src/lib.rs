@@ -122,6 +122,10 @@ pub enum ErrorKind
     /// `endpoints` on an interactive profile: only a server session serves
     /// declared endpoints.
     EndpointsNotServer,
+    /// `endpoints` or `uses` on a profile an app leads: an app takes its
+    /// capabilities from its view, and a session's endpoints reach a leader
+    /// only in its named rounds, which an app leader does not serve.
+    EndpointsAppLeader,
 }
 
 impl core::fmt::Display for Error
@@ -153,6 +157,10 @@ impl core::fmt::Display for Error
             ErrorKind::SelfUses => f.write_str("the profile uses its own endpoint"),
             ErrorKind::SelfClient => f.write_str("a profile admitted as its own client"),
             ErrorKind::EndpointsNotServer => f.write_str("endpoints on an interactive profile"),
+            ErrorKind::EndpointsAppLeader =>
+            {
+                f.write_str("endpoints or uses on a profile an app leads")
+            }
         }
     }
 }

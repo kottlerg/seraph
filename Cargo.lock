@@ -668,6 +668,7 @@ name = "leader"
 version = "0.1.6"
 dependencies = [
  "ipc",
+ "process-abi",
  "syscall",
  "syscall-abi",
 ]
@@ -1140,6 +1141,7 @@ dependencies = [
  "ipc",
  "objsig",
  "svc-grammar",
+ "syscall-abi",
 ]
 
 [[package]]

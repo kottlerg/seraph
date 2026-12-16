@@ -1,9 +1,9 @@
 # viewd IPC Interface
 
 IPC interface specification for the view service: its three endpoints, sessiond's `INIT`, a
-launcher's `RESOLVE_COMMAND`, the namespace labels its node caps serve, and the fs-driver labels of
-its tmpfs endpoint. The label values, the
-request decoders and the gate table are `shared/ipc/src/viewd_labels.rs`; the reply codes are
+launcher's `RESOLVE_COMMAND` and `RESOLVE_APP`, the namespace labels its node caps serve, and the
+fs-driver labels of its tmpfs endpoint. The label values, the request decoders and the gate table
+are `shared/ipc/src/viewd_labels.rs`; the reply codes are
 `shared/ipc/src/viewd_errors.rs`.
 
 ---
@@ -15,7 +15,8 @@ the session's life, and serves the view service a cap on each in its named round
 
 - **The request endpoint**, `viewd.request`, a RECV, whose one receiver is the view service's main
   thread. sessiond holds a SEND badged `SESSIOND_BADGE` (kind 1) for `INIT`; a launcher holds one
-  badged `RESOLVER_BADGE` (kind 2) for `RESOLVE_COMMAND`.
+  badged `RESOLVER_BADGE` (kind 2) for `RESOLVE_COMMAND` and `RESOLVE_APP`, and sessiond one for
+  an app leader's `RESOLVE_APP`.
 - **The namespace endpoint**, `viewd.namespace`, from which the view service mints every node cap
   of the view (namespace-protocol's badge: the node in bits 0 to 39, the rights from bit 40, of kind
   0) and on which its namespace threads receive.
@@ -25,11 +26,11 @@ the session's life, and serves the view service a cap on each in its named round
 
 The request and namespace endpoints check each request against one table, `viewd_labels::TABLE`,
 before a handler sees it; a refusal is `ipc::gate::REQUEST_REFUSED` with the refusal's code in
-`data[0]`. The table's node rows serve kind 0, `INIT`'s kind 1 and `RESOLVE_COMMAND`'s kind 2, so a
-request on a badge of the wrong kind is refused `WrongKind` by the gate. A request the gate admits
-on the endpoint that does not serve its operation (`ViewOp::endpoint`), such as a namespace label
-sent on the request endpoint by the endpoint's unbadged original, is refused `WrongKind` the same
-way.
+`data[0]`. The table's node rows serve kind 0, `INIT`'s kind 1 and `RESOLVE_COMMAND`'s and
+`RESOLVE_APP`'s kind 2, so a request on a badge of the wrong kind is refused `WrongKind` by the
+gate. A request the gate admits on the endpoint that does not serve its operation
+(`ViewOp::endpoint`), such as a namespace label sent on the request endpoint by the endpoint's
+unbadged original, is refused `WrongKind` the same way.
 
 | Row | Kind | Data words | Caps |
 |---|---|---|---|
@@ -39,6 +40,7 @@ way.
 | `NS_FORWARD` (path length in bits 16 to 31) | 0 | 1 to 64 | 0 |
 | `INIT` (1) | 1 | 2 to `INIT_MAX_WORDS` | 2 or 3 |
 | `RESOLVE_COMMAND` (2) | 2 | 2 to `RESOLVE_MAX_WORDS` | 0 |
+| `RESOLVE_APP` (3) | 2 | 4 to `RESOLVE_APP_MAX_WORDS` | 0 |
 
 The tmpfs endpoint checks each request against the fs-driver protocol's table,
 `namespace_protocol::driver::TABLE`, and answers a refusal `REQUEST_REFUSED` the same way
@@ -122,6 +124,35 @@ the seal's interpreter names, under that root.
 | `NOT_FOUND` | `/commands` holds no such name; the entry's interpreter is no app of the view under the seal's root; or a store directory is absent |
 | `SEAL_MISMATCH` | The seal's body's SHA-512 is not the row's seal hash, the seal does not parse, or it holds no entry of the command's name |
 | `IO_ERROR` | The seal cannot be read, a walk to a store directory fails or does not answer in time, or the app block does not encode |
+
+---
+
+## Label 3: `RESOLVE_APP`
+
+Resolve an entry of an app of the view, named by the app's identifier and the entry's name, for
+its creator to create it with `CREATE_FROM_APP`. sessiond resolves an app leader's entry with it
+before it creates the leader.
+
+| Word | Content |
+|---|---|
+| `data[0]` | The identifier's length, 1 to `CREATE_APP_IDENTIFIER_MAX` (255) bytes |
+| `data[1]` on | The identifier's bytes, zero-padded to a whole word |
+| Then | The entry name's length, 1 to `CREATE_APP_ENTRY_MAX` (64) bytes, then its bytes, zero-padded to a whole word; no word after them |
+
+The view service finds the app among the apps of the view, so an identifier the composition refused
+is not found, reads its seal as for `RESOLVE_COMMAND` and takes the named entry from it. A hidden
+entry is answered as any other: the answer grants no create, which procmgr decides on the creator's
+rights ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 39).
+
+Reply `SUCCESS` as `RESOLVE_COMMAND`'s.
+
+| Code | Meaning |
+|---|---|
+| `INVALID_ARGUMENT` | A name block does not read, or a word follows the entry's |
+| `NOT_INIT` | No `INIT` has composed the view |
+| `NOT_FOUND` | The view holds no app of the identifier; its seal holds no entry of the name; the entry's interpreter is no app of the view under the seal's root; or a store directory is absent |
+| `SEAL_MISMATCH` | The seal's body's SHA-512 is not the row's seal hash, or the seal does not parse |
+| `IO_ERROR` | As for `RESOLVE_COMMAND` |
 
 ---
 

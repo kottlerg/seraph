@@ -10,13 +10,14 @@
 //!
 //! It reads `\n`-terminated lines from stdin and prints the prompt
 //! [`PROMPT`] before each command. `echo <args...>` prints its arguments
-//! separated by single spaces, `caps <names...>` prints what the named
-//! rounds sessiond served it gave under each name, and whether it still holds
-//! its creator endpoint, `text` prints the address of a page of its own text
-//! it has run, `call`, `give` and `probe` speak to an endpoint its rounds
-//! gave it a SEND on (`endpoint`), `write`, `read`, `rm` and `ls` act on
-//! files of its own view through `std::fs` (`files`), `exit` ends it with
-//! status 0, and a command
+//! separated by single spaces, `caps <names...>` prints what sessiond gave it
+//! under each name, in its named rounds or, as an app leader, in its granted
+//! table, and whether it still holds its creator endpoint, `look <path>`
+//! prints how a lookup of the path answers, `text` prints the address of a
+//! page of its own text it has run, `call`, `give` and `probe` speak to an
+//! endpoint its rounds gave it a SEND on (`endpoint`), `write`, `read`,
+//! `rm` and `ls` act on files of its own view through `std::fs` (`files`),
+//! `exit` ends it with status 0, and a command
 //! holding a `/` starts the image at that path as a job, with the rest of
 //! the line as its arguments: the job's stdout and stderr are copied to the
 //! leader's, and each later line is forwarded to the job's stdin until the
@@ -136,6 +137,11 @@ fn serve(rx: &Receiver<Event>, tx: &Sender<Event>)
                 let _ = writeln!(out, "{}", caps_line(&args));
                 let _ = out.flush();
             }
+            "look" =>
+            {
+                let _ = writeln!(out, "{}", look_line(args.first().copied().unwrap_or("/")));
+                let _ = out.flush();
+            }
             "call" | "give" | "probe" =>
             {
                 let _ = writeln!(out, "{}", endpoint_line(command, &args));
@@ -164,9 +170,10 @@ fn serve(rx: &Receiver<Event>, tx: &Sender<Event>)
 }
 
 /// `<name>=<kind>` for each of `names`, the kind of the capability the
-/// named rounds gave under it (`notification`, `event-queue`, `endpoint`,
-/// `other`, or `missing`), then `creator=held` or `creator=gone`: whether the slot of
-/// the creator endpoint still names a capability.
+/// named rounds gave under it, or else the granted table holds under it
+/// (`notification`, `event-queue`, `endpoint`, `other`, or `missing`), then
+/// `creator=held` or `creator=gone`: whether the slot of the creator
+/// endpoint still names a capability.
 fn caps_line(names: &[&str]) -> String
 {
     let tag = |cap: u64| {
@@ -177,7 +184,8 @@ fn caps_line(names: &[&str]) -> String
     let mut line = String::new();
     for name in names
     {
-        let kind = match std::os::seraph::bootstrap_cap(name).and_then(tag)
+        let cap = std::os::seraph::bootstrap_cap(name).or_else(|| granted(name));
+        let kind = match cap.and_then(tag)
         {
             None => "missing",
             Some(syscall_abi::CAP_TAG_NOTIFICATION) => "notification",
@@ -191,6 +199,28 @@ fn caps_line(names: &[&str]) -> String
     let held = creator != 0 && tag(creator).is_some();
     line.push_str(if held { "creator=held" } else { "creator=gone" });
     line
+}
+
+/// The capability the granted table of an app's process holds under
+/// `name`, which its view's installer staged.
+fn granted(name: &str) -> Option<u64>
+{
+    // SAFETY: `process_info_va` is the address of this process's
+    // `ProcessInfo` page, mapped read-only for the process's lifetime once
+    // `_start` ran, which it has before `main`.
+    let info = unsafe { process_abi::process_info_ref(std::os::seraph::process_info_va()) };
+    info.granted_cap(name.as_bytes())
+}
+
+/// `look <path>: found`, or `look <path>: <error kind>` for a lookup of
+/// `path` that is refused or finds nothing.
+fn look_line(path: &str) -> String
+{
+    match std::fs::metadata(path)
+    {
+        Ok(_) => format!("look {path}: found"),
+        Err(e) => format!("look {path}: {:?}", e.kind()),
+    }
 }
 
 /// The line of an endpoint command: `call <name>`, `give <name>` or

@@ -28,5 +28,9 @@ objsig = { path = "../../../shared/objsig" }
 # The line grammar (`key = value`, `#` comments) every format reads through.
 svc-grammar = { path = "../../../shared/svc-grammar" }
 
+[dev-dependencies]
+# `MSG_CAP_SLOTS_MAX`, which bounds the caps an app leader's create carries.
+syscall-abi = { path = "../../../abi/syscall" }
+
 [lints]
 workspace = true

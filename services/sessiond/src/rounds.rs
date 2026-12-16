@@ -94,6 +94,20 @@ impl Named
         self.entries.len().saturating_add(2)
     }
 
+    /// The entries of an app leader's granted table, each name with the
+    /// original its copy is derived from: sessiond's, then the session's
+    /// launcher SEND on its view service's request endpoint, `resolver`, as
+    /// `viewd_labels::RESOLVER_NAME`. An app's root is its view, so the
+    /// session's vfsd root is not among them.
+    pub fn granted(&self, resolver: u64) -> Vec<(&'static str, u64)>
+    {
+        self.entries
+            .iter()
+            .copied()
+            .chain(core::iter::once((viewd_labels::RESOLVER_NAME, resolver)))
+            .collect()
+    }
+
     /// The named entry at `index` of those every leader's rounds carry, its
     /// name and the original its copy is derived from, `root` the session's
     /// vfsd root and `resolver` its launcher's SEND on its view service's

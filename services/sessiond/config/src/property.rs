@@ -1066,8 +1066,10 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
 /// neither (else the line of the one set); a server started at boot (else the
 /// later of the `preset` and `start` lines); a restart only on a server
 /// (else the earlier restart line); `endpoints` only on a server (else the
-/// later of the `preset` and `endpoints` lines); a services share below a
-/// finite max (else the later memory line).
+/// later of the `preset` and `endpoints` lines); neither `endpoints` nor
+/// `uses` on a profile an app leads (else the latest of the `leader`,
+/// `endpoints` and `uses` lines); a services share below a finite max (else
+/// the later memory line).
 pub(crate) fn profile_finish_reading<'a>(
     name: &'a str,
     fields: &Fields<'a>,
@@ -1101,6 +1103,14 @@ pub(crate) fn profile_finish_reading<'a>(
         return fail(
             line(1).max(line(ENDPOINTS_KEY)),
             ErrorKind::EndpointsNotServer,
+        );
+    }
+    if matches!(leader, Leader::App { .. })
+        && (!fields.endpoints.is_empty() || !fields.uses.is_empty())
+    {
+        return fail(
+            line(0).max(line(ENDPOINTS_KEY)).max(line(14)),
+            ErrorKind::EndpointsAppLeader,
         );
     }
     if let (Some(max), Some(share)) = (fields.memory_max, fields.services_share)

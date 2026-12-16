@@ -47,8 +47,8 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 
 | Part | Issue |
 |---|---|
-| The test profile, and the view service installing an app leader's root through procmgr's view installer (§ A session's services, § Profiles) | #2141 |
-| The view service installing each launched child's view (§ A session's services) | #2144 |
+| The test profile (§ Profiles) | #2141 |
+| The view service holding procmgr's view installer and installing each launched child's view (§ A session's services) | #2144 |
 | The recovery console (§ Profiles); `/runtime`'s sockets and FIFOs (§ A session's services) | #2142 |
 | The configuration reader and machine profiles, their owners in the owner registry, the reader as a stop candidate (§ The configuration reader, § Profiles, § Stop Sources) | #2156 |
 | Server sessions: an app or a hidden entry as a server's leader, revoke-and-re-resolve of its declared endpoints, the slots reserved for its restarts, and those restarts held uncharged while owners' storage is lost (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
@@ -274,11 +274,15 @@ services node, with the session's log source:
   storage of a `persist = none` profile, which `INIT` asks for with `VIEW_OWNER_IN_MEMORY`; each
   is charged to a node of the session (§ Attribution) and ends with the view service. It
   composes the session namespace from the owner's storage, the session's vfsd roots, its spaces and
-  the sets the profile lists, installs the leader's root, and installs every launched child's view
-  ([Namespace Model](namespace-model.md) § Views). While a leader is a program, sessiond installs
-  the root `INIT` replies as the leader's. sessiond observes the view service's handle; its death
-  hangs up the session, which ends after the profile's `hangup_grace`, and it is never restarted
-  alone.
+  the sets the profile lists, and installs every launched child's view
+  ([Namespace Model](namespace-model.md) § Views). sessiond installs the root `INIT` replies as the
+  leader's: a program leader's through procmgr's `CONFIGURE_NAMESPACE` at the session's start; an
+  app leader's at its create, which follows `INIT`. sessiond resolves the profile's app and entry on
+  the view service (`RESOLVE_APP`), creates the leader from the answer through `CREATE_FROM_APP`,
+  and installs its view through a view installer it mints over the leader (`INSTALL_VIEW`): the
+  root, the app's store directory as its bundle, and by name sessiond's named capabilities and the
+  view service's resolver. sessiond observes the view service's handle; its death hangs up the
+  session, which ends after the profile's `hangup_grace`, and it is never restarted alone.
 
 When the session ends, sessiond destroys its services with the leader's tree.
 

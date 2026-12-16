@@ -18,9 +18,10 @@ view service at the session's end. The trees are the host-tested `viewd-tmpfs` c
 | The owner tree | 4 | `/files`, `/settings` | the session-scratch node | `TREE_NODES` nodes; the session-scratch node's max |
 
 `TREE_NODES` is 4096 nodes a tree, its root and its held copies included, and `SCRATCH_PAGES` 4096
-pages (16 MiB), the record, index and data pages of `/scratch` together (`src/tmpfs/pages.rs`;
-[docs/limits.md](../../../docs/limits.md) § Other services). The owner tree is made only for a
-session whose `INIT` sets `VIEW_OWNER_IN_MEMORY`, with its `files` directory made; the view
+pages (16 MiB), the record, index, data and object pages of `/scratch` together
+(`src/tmpfs/pages.rs`; [docs/limits.md](../../../docs/limits.md) § Other services). The owner tree
+is made only for a session whose `INIT` sets `VIEW_OWNER_IN_MEMORY`, with its `files` directory
+made; the view
 forwards `/files` and `/settings` to it as it forwards them to an owner root on disk
 ([view.md](view.md) § The tree), and `/settings` makes its directories in it when first walked.
 
@@ -40,12 +41,17 @@ The rules a tree keeps (`services/viewd/tmpfs/src/lib.rs`):
 - **Files.** A file reads as the bytes written to it, and as zeros where no write reached below
   its size; no page is held past its end. A file holds at most `FILE_PAGES_MAX` pages.
 - **Rename.** An entry is renamed within its directory, onto a name the directory does not hold.
+- **Kinds.** A tree holds directories, files, sockets and FIFOs. A socket or a FIFO holds no
+  bytes: its record keeps the object its kernel objects are (§ Sockets and FIFOs), whose pages,
+  one for a socket and two for a FIFO, the tree counts against its page bound. A refused make
+  or renewal takes no page.
 
 ---
 
 ## Charging
 
-Every page a tree holds, its node records, its index pages and its file data, is a one-page grant
+Every page a tree holds, its node records, its index pages, its file data and its sockets' and
+FIFOs' pages, is a one-page grant
 from memmgr charged to the tree's node through a charge-only handle (`REQUEST_CHARGE_NODE`,
 `fs_session::charged::request_page`); the view service's own node pays for none of it. `INIT`
 carries the two handles ([ipc-interface.md](ipc-interface.md) § Label 1: `INIT`):
@@ -94,13 +100,16 @@ fs-driver protocol's
 - **Node caps.** `NS_LOOKUP`, `NS_STAT`, `NS_READDIR` through
   `namespace_protocol::dispatch_request`; `FS_SESSION`, `FS_OPEN`, `FS_CREATE` with its open
   flags, `FS_MKDIR`, `FS_REMOVE`, `FS_RENAME`, `FS_READ`, `FS_WRITE`, `FS_WRITE_MEMORY` and
-  `FS_TRUNCATE`. A file's cap carries at most `STAT`, `READ`, `WRITE` and `EXEC`.
+  `FS_TRUNCATE`; `FS_BIND`, `FS_CONNECT`, `FS_MKFIFO`, `FS_OPEN_FIFO_READ` and
+  `FS_OPEN_FIFO_WRITE` (§ Sockets and FIFOs). A file's cap carries at most `STAT`, `READ`,
+  `WRITE` and `EXEC`, a socket's `STAT` and `WRITE`, and a FIFO's `STAT`, `READ` and `WRITE`.
 - **Open caps.** `FS_READ`, `FS_WRITE`, `FS_WRITE_MEMORY`, `FS_TRUNCATE`, `FS_READ_MEMORY`,
   `FS_RELEASE_MEMORY` and `FS_CLOSE`.
 - **The un-badged kind.** `FS_MOUNT` and `FS_UNMOUNT` answer `UNKNOWN_OPCODE`: the tmpfs
   endpoint is no vfsd mount, and no copy of it is un-badged.
 
-A removal closes every open of the removed file, and its held copies go back to its tree.
+A removal closes every open of the removed file, and its held copies go back to its tree; a
+removed socket or FIFO takes its kernel objects with it (§ Sockets and FIFOs).
 
 - **`FS_WRITE_MEMORY`.** The client's page is mapped read-only through a map-only copy of its
   cap, its bytes read once into the view service's heap (docs/coding-standards.md § Peer-Writable
@@ -113,6 +122,38 @@ A removal closes every open of the removed file, and its held copies go back to 
   refused `TOO_MANY_OPEN`.
 - **An undelivered reply.** A reply that hands over an open, a session or a held copy and is not
   delivered is undone: the open closed, the session ended, the copy released.
+
+---
+
+## Sockets and FIFOs
+
+`/runtime` is where a session's programs meet, though every tree holds sockets and FIFOs alike.
+The labels are the fs-driver protocol's
+([fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md) § Sockets and FIFOs), served by
+`src/tmpfs/rendezvous.rs`; the objects are made and ended by the tree's page store
+(`src/tmpfs/pages.rs`), through the `viewd_tmpfs::Source` trait, so their pages are charged to
+the tree's node as its other pages are.
+
+- **A socket** is an endpoint the view service retypes from a page granted to it. `FS_BIND`
+  hands the binder the only receive cap on it; each `FS_CONNECT` hands out a send cap badged
+  with the socket's next connection number, which its record keeps and never repeats.
+- **A FIFO** is one pipe: a ring page, mapped in the view service's tree window, whose SPSC
+  header the view service writes when it makes the pipe, and the `data` and `space`
+  notifications, retyped from a second page. Each open hands out the ring page, the notification
+  its end waits on and the one it rings.
+- **A spent pipe.** An open reads the ring header's `closed` flag, which an end sets when it
+  closes, once, through an atomic load it only compares with zero, since the ends write that page
+  too (docs/coding-standards.md § Peer-Writable Memory). A set flag makes the FIFO a new pipe
+  before the open answers, and the spent one is ended.
+- **The end of an object.** Removing the node, or renewing its pipe, revokes every cap handed
+  out on its objects, deletes them and gives their pages back, so a removed name reaches nobody.
+  A ring page an end still maps stays granted, charged to the tree's node, until no address space
+  maps it (`CAP_INFO_MEMORY_MAPPINGS`), and goes back when the tree next makes or ends an object;
+  revoking a cap leaves its holder's mapping, so an end never faults on its ring.
+- **The session's end.** The view service's death deletes its own caps on the objects. A cap it
+  handed out on a socket's endpoint, a FIFO's notification or a ring page outlives it until its
+  holder deletes it, as the session's processes do as they end, and memmgr holds the page under
+  it until then ([memmgr's IPC interface](../../memmgr/docs/ipc-interface.md)).
 
 ---
 

@@ -24,6 +24,13 @@ pub(super) const FILE_CEILING: NamespaceRights =
 /// The rights a node cap on a directory carries at most.
 pub(super) const DIR_CEILING: NamespaceRights = NamespaceRights::ALL;
 
+/// The rights a node cap on a socket carries at most: `WRITE` connects.
+pub(super) const SOCKET_CEILING: NamespaceRights = NamespaceRights::from_raw(STAT | WRITE);
+
+/// The rights a node cap on a FIFO carries at most: `READ` opens its read
+/// end, `WRITE` its write end.
+pub(super) const FIFO_CEILING: NamespaceRights = NamespaceRights::from_raw(STAT | READ | WRITE);
+
 /// The ceiling of a node of `kind`.
 pub(super) const fn ceiling(kind: Kind) -> NamespaceRights
 {
@@ -31,6 +38,8 @@ pub(super) const fn ceiling(kind: Kind) -> NamespaceRights
     {
         Kind::Dir => DIR_CEILING,
         Kind::File => FILE_CEILING,
+        Kind::Socket => SOCKET_CEILING,
+        Kind::Fifo => FIFO_CEILING,
     }
 }
 
@@ -41,6 +50,8 @@ pub(super) const fn node_kind(kind: Kind) -> NodeKind
     {
         Kind::Dir => NodeKind::Dir,
         Kind::File => NodeKind::File,
+        Kind::Socket => NodeKind::Socket,
+        Kind::Fifo => NodeKind::Fifo,
     }
 }
 
@@ -65,6 +76,7 @@ const fn ns_error(e: Error) -> NsError
         Error::NotDir => NsError::NotADirectory,
         Error::IsDir => NsError::IsADirectory,
         Error::InvalidName => NsError::InvalidName,
+        Error::WrongKind => NsError::NotSupported,
         Error::Exists | Error::NotEmpty | Error::TooManyNodes | Error::NoSpace | Error::Refused =>
         {
             NsError::IoError

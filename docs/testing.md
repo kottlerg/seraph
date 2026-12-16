@@ -171,8 +171,11 @@ images and the layer rules above are unchanged.
   its testers, usertest checks the session view: `/apps` lists exactly the `APPS` of its plan file,
   the apps of the test profile's sets, `/settings` lists `common` and one entry per app, and a file
   is created, renamed, read and removed in `/files/usertest-view`, which crosses into the owner's
-  storage. No tester names `/data`, which the session's view does not hold: the command-line
-  testers make their fixture directories under `/files/usertest`, in the test session's owner
+  storage; `/temp` and `/scratch` keep their files apart, `/runtime` is no part of `/temp`, a socket
+  bound in `/runtime` takes a connection by its path and reaches nobody once removed, and a FIFO
+  made there carries bytes from its write end to its read end. No tester names `/data`, which the
+  session's view does not hold: the command-line testers make their fixture directories under
+  `/files/usertest`, in the test session's owner
   storage; from #2151 the directory is the `/scratch` of the tester's job. The `shell` tester's
   read-only fixture is `/system/tests/data/test.txt`, which it shares with svctest, reached
   through the test profile's read-only view of `/system`; from #2151 the `shell` tester

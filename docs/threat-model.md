@@ -191,9 +191,14 @@ service executes as built, since procmgr verified it.
   node of a tree, by its slot's generation, is refused `INVALID_BADGE`. It reads a client's page
   for `FS_WRITE_MEMORY` once, through a read-only mapping, into its own memory before any byte is
   written, and hands a client a copy of a file's page for `FS_READ_MEMORY`, never the page the
-  tree keeps, so no client changes a file through a page it was lent or was handed. Every page of
-  the trees is charged to a node of the session, so a client fills only its own session's quota
-  ([services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md); `services/viewd`).
+  tree keeps, so no client changes a file through a page it was lent or was handed. A socket's
+  receive cap goes to its binder alone, each connection's send cap carries a badge the socket
+  never repeats, and removing a socket or a FIFO revokes every cap handed out on its kernel
+  objects, so a removed name reaches nobody; a FIFO's ring header, which its ends write, is read
+  for its `closed` flag through one atomic load compared with zero. Every page of the trees, and
+  of their sockets' and FIFOs' objects, is charged to a node of the session, so a client fills
+  only its own session's quota ([services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md);
+  `services/viewd`).
 - sessiond answers the stop calls on a stop endpoint of its own, on which the only SENDs are those
   svcmgr's stop-source list hands a stop-authority holder, received by one thread that takes no
   lock but that of sessiond's tables, which no thread holds across a call, and calls only procmgr

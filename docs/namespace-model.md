@@ -37,13 +37,14 @@ a namespace rights mask (layout in
 [capability-model.md](capability-model.md) §"Badges" for the
 kernel-side derivation and set-once semantics that govern these caps.
 
-A node capability is one of two kinds, distinguished only by the rights
+A node capability is one of four kinds, distinguished only by the rights
 the server permits and the operations the server accepts on the
 addressed node:
 
 - **Directory capability** — references a directory node. Operations:
   `NS_LOOKUP`, `NS_READDIR`, `NS_STAT`, and the `MUTATE_DIR`-gated
-  `FS_CREATE`, `FS_REMOVE`, `FS_MKDIR`, `FS_RENAME`.
+  `FS_CREATE`, `FS_REMOVE`, `FS_MKDIR`, `FS_RENAME`, and, on a server
+  that keeps sockets and FIFOs, `FS_BIND` and `FS_MKFIFO`.
 - **File capability** — references a file node. Operations: `NS_STAT`,
   `FS_OPEN`, and the stateless file labels `FS_READ`, `FS_WRITE`,
   `FS_WRITE_MEMORY`, and `FS_TRUNCATE`; `namespace_protocol::gate` checks
@@ -53,7 +54,14 @@ addressed node:
   open's `FS_READ_MEMORY`, `FS_RELEASE_MEMORY`, and `FS_CLOSE` go to it
   ([services/fs/docs/fs-driver-protocol.md](../services/fs/docs/fs-driver-protocol.md)
   § Label 18).
-- Either kind also takes `NS_FORWARD`, which walks a path from the node
+- **Socket and FIFO capabilities** — reference a rendezvous node, which
+  only a server that keeps one in memory has (the view service's tmpfs
+  trees). Operations: `NS_STAT`, and `FS_CONNECT` on a socket,
+  `FS_OPEN_FIFO_READ` and `FS_OPEN_FIFO_WRITE` on a FIFO, which hand out
+  caps on the node's kernel objects
+  ([services/fs/docs/fs-driver-protocol.md](../services/fs/docs/fs-driver-protocol.md)
+  § Sockets and FIFOs).
+- Every kind also takes `NS_FORWARD`, which walks a path from the node
   within a bound on its rights, or with no path re-mints the node at
   fewer rights ([shared/namespace-protocol/README.md](../shared/namespace-protocol/README.md)
   § `NS_FORWARD`).

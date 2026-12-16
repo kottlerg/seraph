@@ -1,0 +1,370 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/viewd/src/tmpfs/rendezvous.rs
+
+//! The labels of the tmpfs backend that make and reach its rendezvous
+//! nodes, sockets and FIFOs: `FS_BIND`, `FS_CONNECT`, `FS_MKFIFO`,
+//! `FS_OPEN_FIFO_READ` and `FS_OPEN_FIFO_WRITE`
+//! (services/fs/docs/fs-driver-protocol.md, services/viewd/docs/tmpfs.md
+//! § Sockets and FIFOs).
+//!
+//! A socket is an endpoint viewd retypes from a page charged to the tree's
+//! node: its binder holds the only receive cap, and each connect hands out
+//! a send cap badged with a connection number the socket never repeats. A
+//! FIFO is one pipe, shmem's SPSC ring on a page charged to the tree's node
+//! and two notifications, data and space, retyped from a second page: each
+//! open hands out the ring page and the notification its end waits on and
+//! the one it rings. A pipe an end has closed is spent, and the next open
+//! makes the FIFO a new pipe first. Removing either node revokes every cap
+//! handed out on its objects, so a removed name reaches nobody.
+
+use fs_session::charged::Grant;
+use ipc::IpcMessage;
+use ipc::serve::Reply;
+use namespace_protocol::driver::{self, DriverOp};
+use shmem::SpscHeader;
+use viewd_tmpfs::{Error, Kind, OBJECT_WORDS, Object};
+
+use super::backend::{ceiling, node_kind, node_ref};
+use super::files::reply_keeping_none;
+use super::{Request, Tmpfs};
+
+/// The bytes of a FIFO's ring: the largest power of two its page holds
+/// after the ring's header.
+pub(crate) const RING_CAPACITY: u32 = 2048;
+
+const _: () = assert!(
+    SpscHeader::SIZE + RING_CAPACITY as usize <= 4096
+        && SpscHeader::SIZE + 2 * (RING_CAPACITY as usize) > 4096
+);
+
+/// A socket's object, as its record keeps it.
+#[derive(Clone, Copy)]
+pub(crate) struct SocketObject
+{
+    /// The page the endpoint is retyped from, never mapped.
+    pub(crate) page: Grant,
+    /// viewd's cap on the endpoint, with every right: the root of every cap
+    /// the socket hands out.
+    pub(crate) endpoint: u64,
+    /// The badge of the last connection handed out; `0` before the first.
+    pub(crate) connections: u64,
+}
+
+impl SocketObject
+{
+    /// The record's words of the socket.
+    pub(crate) const fn object(self) -> Object
+    {
+        let [cap, region] = self.page.words();
+        let mut words = [0; OBJECT_WORDS];
+        words[0] = cap;
+        words[1] = region;
+        words[2] = self.endpoint;
+        words[3] = self.connections;
+        Object { words }
+    }
+
+    /// The socket a record's words keep.
+    pub(crate) const fn of(object: Object) -> Self
+    {
+        let w = object.words;
+        Self {
+            page: Grant::from_words([w[0], w[1]]),
+            endpoint: w[2],
+            connections: w[3],
+        }
+    }
+}
+
+/// A FIFO's object, as its record keeps it.
+#[derive(Clone, Copy)]
+pub(crate) struct FifoObject
+{
+    /// The page the notifications are retyped from, never mapped.
+    pub(crate) page: Grant,
+    /// The notification a reader waits on and a writer rings: bytes came.
+    pub(crate) data: u64,
+    /// The notification a writer waits on and a reader rings: room came.
+    pub(crate) space: u64,
+    /// The ring page: the ring's header, then [`RING_CAPACITY`] bytes.
+    pub(crate) ring: Grant,
+    /// The page of viewd's tree window the ring page is mapped at.
+    pub(crate) ring_no: u32,
+}
+
+impl FifoObject
+{
+    /// The record's words of the FIFO.
+    pub(crate) const fn object(self) -> Object
+    {
+        let [cap, region] = self.page.words();
+        let [ring_cap, ring_region] = self.ring.words();
+        Object {
+            words: [
+                cap,
+                region,
+                self.data,
+                self.space,
+                ring_cap,
+                ring_region,
+                self.ring_no as u64,
+            ],
+        }
+    }
+
+    /// The FIFO a record's words keep.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "word 6 holds a window page number, which object() wrote from a u32"
+    )]
+    pub(crate) const fn of(object: Object) -> Self
+    {
+        let w = object.words;
+        Self {
+            page: Grant::from_words([w[0], w[1]]),
+            data: w[2],
+            space: w[3],
+            ring: Grant::from_words([w[4], w[5]]),
+            ring_no: w[6] as u32,
+        }
+    }
+}
+
+/// The end of a FIFO an open asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FifoEnd
+{
+    Read,
+    Write,
+}
+
+/// Delete each cap of `caps` that was made.
+fn delete_made(caps: &[Option<u64>])
+{
+    for cap in caps.iter().flatten()
+    {
+        let _ = syscall::cap_delete(*cap);
+    }
+}
+
+impl Tmpfs
+{
+    /// Answer a request of the rendezvous labels by its operation.
+    pub(super) fn rendezvous(&self, request: &Request<'_, '_>, reply: &mut Reply)
+    {
+        match request.admitted.op()
+        {
+            DriverOp::Bind => self.bind(request, reply),
+            DriverOp::Connect => self.connect(request, reply),
+            DriverOp::Mkfifo => self.mkfifo(request, reply),
+            DriverOp::OpenFifoRead => self.open_fifo(request, FifoEnd::Read, reply),
+            DriverOp::OpenFifoWrite => self.open_fifo(request, FifoEnd::Write, reply),
+            // `Tmpfs::dispatch` sends no other operation here.
+            DriverOp::Lookup
+            | DriverOp::Stat
+            | DriverOp::Readdir
+            | DriverOp::Forward
+            | DriverOp::Session
+            | DriverOp::Open
+            | DriverOp::Create
+            | DriverOp::Mkdir
+            | DriverOp::Remove
+            | DriverOp::Rename
+            | DriverOp::Read
+            | DriverOp::Write
+            | DriverOp::WriteMemory
+            | DriverOp::Truncate
+            | DriverOp::ReadMemory
+            | DriverOp::ReleaseMemory
+            | DriverOp::Close
+            | DriverOp::Mount
+            | DriverOp::Unmount =>
+            {
+                reply_keeping_none(request.admitted, ipc::fs_errors::UNKNOWN_OPCODE, reply);
+            }
+        }
+    }
+
+    /// `FS_BIND`: a new socket in the directory, its node cap and the
+    /// receive cap on its endpoint in the reply. A reply whose caps cannot be
+    /// made removes the socket again and answers `IO_ERROR`.
+    fn bind(&self, request: &Request<'_, '_>, reply: &mut Reply)
+    {
+        let name = match driver::decode_named(request.admitted)
+        {
+            Ok((name, _)) => name,
+            Err(code) =>
+            {
+                reply.set_status(code);
+                return;
+            }
+        };
+        let Some(dir) = node_ref(request.node)
+        else
+        {
+            reply.set_status(ipc::fs_errors::INVALID_BADGE);
+            return;
+        };
+        let made = self.trees().apply(dir.tree, |tree, src| {
+            let node = tree.create(src, dir, name, Kind::Socket)?;
+            let (_, object) = tree.object(src, node)?;
+            Ok((node, SocketObject::of(object)))
+        });
+        let (node, socket) = match made
+        {
+            Ok(made) => made,
+            Err(code) =>
+            {
+                reply.set_status(code);
+                return;
+            }
+        };
+        let cap = self.mint(node, request.rights.intersect(ceiling(Kind::Socket)));
+        let receive = syscall::cap_derive(socket.endpoint, syscall_abi::RIGHTS_EP_RECEIVE).ok();
+        if let (Some(cap), Some(receive)) = (cap, receive)
+        {
+            reply.set_or_delete_caps(
+                IpcMessage::builder(ipc::fs_errors::SUCCESS)
+                    .word(0, node_kind(Kind::Socket) as u64)
+                    .cap(cap)
+                    .cap(receive)
+                    .build(),
+            );
+            return;
+        }
+        delete_made(&[cap, receive]);
+        // Removing the socket revokes and deletes its endpoint.
+        let _ = self
+            .trees()
+            .apply(dir.tree, |tree, src| tree.remove(src, dir, name));
+        reply.set_status(ipc::fs_errors::IO_ERROR);
+    }
+
+    /// `FS_CONNECT` on a socket's node cap: a send cap on its endpoint,
+    /// badged with the socket's next connection number, in the reply.
+    fn connect(&self, request: &Request<'_, '_>, reply: &mut Reply)
+    {
+        let Some(node) = node_ref(request.node)
+        else
+        {
+            reply_keeping_none(request.admitted, ipc::fs_errors::INVALID_BADGE, reply);
+            return;
+        };
+        let next = self.trees().apply(node.tree, |tree, src| {
+            let (kind, object) = tree.object(src, node)?;
+            if kind != Kind::Socket
+            {
+                return Err(Error::WrongKind);
+            }
+            let mut socket = SocketObject::of(object);
+            // A number is used once, whether or not its cap is made.
+            socket.connections = socket.connections.checked_add(1).ok_or(Error::NoSpace)?;
+            tree.set_object(src, node, socket.object())?;
+            Ok(socket)
+        });
+        let socket = match next
+        {
+            Ok(socket) => socket,
+            Err(code) =>
+            {
+                reply_keeping_none(request.admitted, code, reply);
+                return;
+            }
+        };
+        match syscall::cap_derive_badge(
+            socket.endpoint,
+            syscall_abi::RIGHTS_EP_SEND_GRANT,
+            socket.connections,
+        )
+        {
+            Ok(send) => reply.set_or_delete_caps(
+                IpcMessage::builder(ipc::fs_errors::SUCCESS)
+                    .cap(send)
+                    .build(),
+            ),
+            Err(_) => reply.set_status(ipc::fs_errors::IO_ERROR),
+        }
+    }
+
+    /// `FS_MKFIFO`: a new FIFO in the directory, its node cap in the reply.
+    fn mkfifo(&self, request: &Request<'_, '_>, reply: &mut Reply)
+    {
+        let name = match driver::decode_named(request.admitted)
+        {
+            Ok((name, _)) => name,
+            Err(code) =>
+            {
+                reply.set_status(code);
+                return;
+            }
+        };
+        match self.make(request, name, Kind::Fifo)
+        {
+            Ok(node) => self.reply_entry(request, node, Kind::Fifo, reply),
+            Err(code) => reply.set_status(code),
+        }
+    }
+
+    /// `FS_OPEN_FIFO_READ` (`end` [`FifoEnd::Read`]) or `FS_OPEN_FIFO_WRITE` on a
+    /// FIFO's node cap: the ring's capacity in word 0, and the ring page, the
+    /// notification the end waits on and the one it rings in the reply. A
+    /// spent pipe, which an end has closed, is renewed first.
+    fn open_fifo(&self, request: &Request<'_, '_>, end: FifoEnd, reply: &mut Reply)
+    {
+        let Some(node) = node_ref(request.node)
+        else
+        {
+            reply_keeping_none(request.admitted, ipc::fs_errors::INVALID_BADGE, reply);
+            return;
+        };
+        let pipe = self.trees().apply(node.tree, |tree, src| {
+            let (kind, object) = tree.object(src, node)?;
+            if kind != Kind::Fifo
+            {
+                return Err(Error::WrongKind);
+            }
+            let fifo = FifoObject::of(object);
+            if src.ring_closed(&fifo)
+            {
+                return tree.renew(src, node).map(FifoObject::of);
+            }
+            Ok(fifo)
+        });
+        let fifo = match pipe
+        {
+            Ok(fifo) => fifo,
+            Err(code) =>
+            {
+                reply_keeping_none(request.admitted, code, reply);
+                return;
+            }
+        };
+        let (waits, rings) = if end == FifoEnd::Write
+        {
+            (fifo.space, fifo.data)
+        }
+        else
+        {
+            (fifo.data, fifo.space)
+        };
+        let ring = syscall::cap_derive(fifo.ring.cap, syscall_abi::RIGHTS_MEM_MAP_RW).ok();
+        let wait = syscall::cap_derive(waits, syscall_abi::RIGHTS_NTF_WAIT).ok();
+        let notify = syscall::cap_derive(rings, syscall_abi::RIGHTS_NTF_NOTIFY).ok();
+        if let (Some(ring), Some(wait), Some(notify)) = (ring, wait, notify)
+        {
+            reply.set_or_delete_caps(
+                IpcMessage::builder(ipc::fs_errors::SUCCESS)
+                    .word(0, u64::from(RING_CAPACITY))
+                    .cap(ring)
+                    .cap(wait)
+                    .cap(notify)
+                    .build(),
+            );
+            return;
+        }
+        delete_made(&[ring, wait, notify]);
+        reply.set_status(ipc::fs_errors::IO_ERROR);
+    }
+}

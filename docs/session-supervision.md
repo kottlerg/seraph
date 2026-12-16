@@ -49,7 +49,7 @@ part removes its row.
 | Part | Issue |
 |---|---|
 | The view service holding procmgr's view installer and installing each launched child's view (§ A session's services) | #2144 |
-| The recovery console (§ Profiles); `/runtime`'s sockets and FIFOs (§ A session's services) | #2142 |
+| The recovery console (§ Profiles) | #2142 |
 | The configuration reader and machine profiles, their owners in the owner registry, the reader as a stop candidate (§ The configuration reader, § Profiles, § Stop Sources) | #2156 |
 | Server sessions: an app or a hidden entry as a server's leader, revoke-and-re-resolve of its declared endpoints, the slots reserved for its restarts, and those restarts held uncharged while owners' storage is lost (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
 | The session's log endpoint and the per-tree log source (§ Per-session endpoints) | #2159 |

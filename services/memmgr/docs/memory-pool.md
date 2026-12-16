@@ -1911,7 +1911,7 @@ parent outside the reserve; procmgr relays the max the node took to the creator 
 usage with `QUERY_MEMORY_USAGE`.
 
 **Server-side charges.** Memory a server spends on a client's behalf is charged to the server's
-node, not to the client's. procmgr keeps, for each live process, its process-table entry (688
+node, not to the client's. procmgr keeps, for each live process, its process-table entry (704
 bytes), 6 to 13 capability slots in procmgr's `CSpace` (72 bytes each), two death-observer nodes
 (40 bytes each), up to 8 observers bound by procmgr's `OBSERVE` (a capability slot and 16 bytes
 each), for a process created from an app, its identity record (at most 894 bytes) and, for the
@@ -1927,7 +1927,10 @@ max and reserve**). vfsd's lookups keep no per-client state: the capability a lo
 with its reply. A server can charge such state to its client, with a grant charged to the node of a
 charge-only handle the client hands it (Node handles, below). vfsd does so for a session of its
 session minter ([services/vfsd/docs/vfs-ipc-interface.md](../../vfsd/docs/vfs-ipc-interface.md) §
-Session minter), and fatfs for a filesystem session
+Session minter), procmgr for the anchor set of a process tree
+([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 57), the
+set's roots held in pages charged to the node until its tree creator and the last process recorded
+with it have ended, and fatfs for a filesystem session
 ([services/fs/docs/fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md) § Label 23): the
 records of the session, of each open made in it (128 bytes) and of each page such an open holds
 mapped (64 bytes) live in pages charged to the session's node, the first held for the session's life

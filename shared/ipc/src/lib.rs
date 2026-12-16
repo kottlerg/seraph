@@ -156,7 +156,7 @@ pub fn name_block(req: &IpcMessage, at: usize, max: usize) -> Option<&[u8]>
 
 /// Wire-protocol version of [`procmgr_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const PROCMGR_LABELS_VERSION: u32 = 39;
+pub const PROCMGR_LABELS_VERSION: u32 = 40;
 pub mod procmgr_labels;
 
 pub mod procmgr_busy;
@@ -254,12 +254,12 @@ pub mod vfsd_bootstrap;
 
 /// Wire-protocol version of [`ns_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const NS_LABELS_VERSION: u32 = 3;
+pub const NS_LABELS_VERSION: u32 = 4;
 pub mod ns_labels;
 
 /// Wire-protocol version of [`fs_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const FS_LABELS_VERSION: u32 = 11;
+pub const FS_LABELS_VERSION: u32 = 12;
 pub mod fs_labels;
 
 /// Wire-protocol version of [`devmgr_labels`]; bumped as the block comment above

@@ -37,6 +37,7 @@ mod loader;
 mod process;
 mod restore;
 mod snapshot;
+mod trust;
 mod trust_store;
 mod view_install;
 
@@ -667,6 +668,46 @@ fn hold_cspace_headroom(self_cspace: u64) -> process_table::Headroom
     }
 }
 
+/// Whether procmgr's request gate refuses `req`, of label `label`, set
+/// in `reply` when it does.
+///
+/// A label is served only on a badge of a kind procmgr serves it on
+/// (`sender_refusal`): a process handle, a badge of kind `PROCESS_HANDLE`
+/// over its child's badge, is refused the labels that name their sender,
+/// so its holder can neither declare the child nor register a thread into
+/// the child's registry; the labels of a handle alone, such as
+/// `BIND_DEATH_OBSERVER`, are refused on any other badge, so only the
+/// creator chooses who observes the child; and a release token is served
+/// `RELEASE_HOLD` alone.
+///
+/// procmgr's app labels, every request on a launcher handle, a job-control
+/// handle or a session creator, and every `NARROW` are checked against
+/// their request-gate rows (`process_table::request_gate`) before anything
+/// reads them: their badge kind, rights, word count and cap count, so such a
+/// handle is served only the labels of `procmgr_labels::HANDLE_TABLE`, each
+/// with its right, and a session creator only the creates. A refused
+/// request's caps are deleted.
+fn gate_refused(label: u64, req: &IpcMessage, reply: &mut Reply) -> bool
+{
+    let refused = match process_table::request_gate(label, req.badge)
+    {
+        process_table::RequestGate::App => ipc::gate::gate(&procmgr_labels::APP_TABLE, req)
+            .err()
+            .map(|r| r.reply()),
+        process_table::RequestGate::Handle => ipc::gate::gate(&procmgr_labels::HANDLE_TABLE, req)
+            .err()
+            .map(|r| r.reply()),
+        process_table::RequestGate::Sender =>
+        {
+            process_table::sender_refusal(label & 0xFFFF, req.badge).map(|code| {
+                release_caps(req.caps());
+                IpcMessage::builder(code).build()
+            })
+        }
+    };
+    refused.map(|refusal| reply.set(refusal)).is_some()
+}
+
 /// Serve one request a worker received on the service endpoint, on that
 /// worker's IPC buffer `ipc_buf`. Each arm takes the table lock only for its
 /// own reads and writes of the table, and makes its IPC calls with no lock
@@ -685,47 +726,15 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
     reap_checks(ctx);
     let mut req = *req;
     let label = req.label;
-    // A label is served only on a badge of a kind procmgr serves it on
-    // (`sender_refusal`): a process handle, a badge of kind `PROCESS_HANDLE`
-    // over its child's badge, is refused the labels that name their sender,
-    // so its holder can neither declare the child nor register a thread into
-    // the child's registry; the labels of a handle alone, such as
-    // `BIND_DEATH_OBSERVER`, are refused on any other badge, so only the
-    // creator chooses who observes the child; and a release token is served
-    // `RELEASE_HOLD` alone.
-    // procmgr's app labels, every request on a launcher handle, a job-control
-    // handle or a session creator, and every `NARROW` are checked against
-    // their request-gate rows (`process_table::request_gate`) before anything
-    // reads them: their badge kind, rights, word count and cap count, so such a
-    // handle is served only the labels of `procmgr_labels::HANDLE_TABLE`, each
-    // with its right, and a session creator only the creates. A refused
-    // request's caps are deleted.
-    let refused = match process_table::request_gate(label, req.badge)
+    if gate_refused(label, &req, reply)
     {
-        process_table::RequestGate::App => ipc::gate::gate(&procmgr_labels::APP_TABLE, &req)
-            .err()
-            .map(|r| r.reply()),
-        process_table::RequestGate::Handle => ipc::gate::gate(&procmgr_labels::HANDLE_TABLE, &req)
-            .err()
-            .map(|r| r.reply()),
-        process_table::RequestGate::Sender =>
-        {
-            process_table::sender_refusal(label & 0xFFFF, req.badge).map(|code| {
-                release_caps(req.caps());
-                IpcMessage::builder(code).build()
-            })
-        }
-    };
-    if let Some(refusal) = refused
-    {
-        reply.set(refusal);
         return;
     }
     // The handle a `NARROW` is sent on, as received: its rights bound the
     // narrower handle's; the badge a create is sent on, whose kind and
     // rights may admit a hidden entry and make the child a session root; and
     // the kind that says whether a handle names a job.
-    let sender = req.badge;
+    let mut sender = req.badge;
     if headroom == process_table::Headroom::Short
         && let Some(code) = process_table::headroom_refusal(label & 0xFFFF)
     {
@@ -735,6 +744,21 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
     }
     let (badge, _) = process_table::request_badge(req.badge);
     req.badge = badge;
+    // A create on a tree creator is served as one on the session creator it
+    // was minted on, by that creator's holder, its child recorded with the
+    // tree creator's set (`trust::tree_create`); the gate served a tree
+    // creator its creates and `RELEASE_TREE_CREATOR` alone.
+    let given = match trust::serve_tree_creator(label & 0xFFFF, &mut sender, &mut req, ctx)
+    {
+        Ok(given) => given,
+        Err(code) =>
+        {
+            release_caps(req.caps());
+            reply.set_status(code);
+            return;
+        }
+    };
+    let badge = req.badge;
 
     // Every cap a request transfers has already moved into procmgr's
     // CSpace. Each arm releases the caps its wire layout does not name, and
@@ -745,7 +769,15 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
     {
         procmgr_labels::CREATE_PROCESS =>
         {
-            handle_create(&req, sender, ipc_buf, ctx, ObjectSource::Module, reply);
+            handle_create(
+                &req,
+                sender,
+                given,
+                ipc_buf,
+                ctx,
+                ObjectSource::Module,
+                reply,
+            );
         }
 
         procmgr_labels::START_PROCESS =>
@@ -876,7 +908,7 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
 
         procmgr_labels::CREATE_FROM_FILE =>
         {
-            handle_create(&req, sender, ipc_buf, ctx, ObjectSource::File, reply);
+            handle_create(&req, sender, given, ipc_buf, ctx, ObjectSource::File, reply);
         }
 
         procmgr_labels::READ_VERIFIED =>
@@ -891,7 +923,18 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
 
         procmgr_labels::CREATE_FROM_APP =>
         {
-            app_create::handle_create_from_app(&req, sender, ipc_buf, ctx, reply);
+            app_create::handle_create_from_app(&req, sender, given, ipc_buf, ctx, reply);
+        }
+
+        procmgr_labels::OPEN_INDEX
+        | procmgr_labels::READ_MEMBER
+        | procmgr_labels::CLOSE_INDEX
+        | procmgr_labels::TRUST_EXTEND
+        | procmgr_labels::RELEASE_TREE_CREATOR =>
+        {
+            // Admitted by `procmgr_labels::HANDLE_TABLE`, each on its badge
+            // kind and right, with its word and cap counts.
+            trust::dispatch(label & 0xFFFF, &req, sender, ipc_buf, ctx, reply);
         }
 
         procmgr_labels::MINT_VIEW_INSTALLER =>
@@ -2566,6 +2609,7 @@ fn resolve_create_sched(
         fatal,
         on: process_table::CreateOn::Other,
         private_image: label & procmgr_labels::CREATE_PRIVATE_IMAGE != 0,
+        trust_set: None,
     })
 }
 
@@ -2862,6 +2906,7 @@ enum ObjectSource
 fn handle_create(
     req: &IpcMessage,
     sender: u64,
+    given: Option<u64>,
     ipc_buf: *mut u64,
     ctx: &ProcmgrCtx,
     source: ObjectSource,
@@ -2910,6 +2955,7 @@ fn handle_create(
     release_caps(caps.extra);
     checked.sched.budget.charge = caps.charge;
     checked.sched.on = create_on(sender);
+    checked.sched.trust_set = given;
 
     let request = CreateRequest {
         label,
@@ -4084,8 +4130,9 @@ pub struct ProcmgrCtx
     /// copied out and back by each verification ([`image::verify`]).
     pub cert_cache: Mutex<objsig::CertificateCache>,
     /// The roots of the app seals procmgr verified last, under their seal
-    /// hash and root pin (`process_table::app_read::SealCache`), which
-    /// `READ_APP_FILE` reads before it reads a seal.
+    /// hash, root pin and the usage the verifying anchors gave that root
+    /// (`process_table::app_read::SealCache`), which `READ_APP_FILE` and
+    /// `CREATE_FROM_APP` read before they read a seal.
     pub seal_cache: Mutex<SealCache>,
     /// The requests waiting on servers their senders chose
     /// (`process_table::client_waits`, [`client_wait`]): file and app creates,

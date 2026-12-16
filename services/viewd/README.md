@@ -29,7 +29,8 @@ end revokes every capability minted on them
   an entry held in another server is forwarded there ([docs/view.md](docs/view.md)).
 - **The tmpfs endpoint.** The session's in-memory trees, `/temp`, `/runtime`, `/scratch` and the
   owner storage of a `persist = none` profile, served as a filesystem driver serves its namespace
-  endpoint, each charged to a node of the session ([docs/tmpfs.md](docs/tmpfs.md)).
+  endpoint, each charged to a node of the session, with the sockets and FIFOs made in them
+  ([docs/tmpfs.md](docs/tmpfs.md)).
 - **The apps endpoint.** The view's app trees, `/apps/<identifier>`: each app's files as its seal
   lists them, served read-only from its store directory once procmgr has verified the seal, every
   block a client reads checked against the seal's line first, by its path in the hash tree the store
@@ -90,17 +91,18 @@ viewd/
 │   │   ├── backend.rs     # The NS_* labels over the trees
 │   │   ├── entries.rs     # FS_SESSION, FS_OPEN, FS_CREATE, FS_MKDIR, FS_REMOVE, FS_RENAME
 │   │   ├── files.rs       # FS_READ, FS_WRITE, FS_WRITE_MEMORY, FS_TRUNCATE, FS_READ_MEMORY
-│   │   └── pages.rs       # The charged pages, the trees, their ids and bounds
+│   │   ├── pages.rs       # The charged pages, the trees, their ids and bounds, the objects made
+│   │   └── rendezvous.rs  # FS_BIND, FS_CONNECT, FS_MKFIFO, FS_OPEN_FIFO_READ, FS_OPEN_FIFO_WRITE
 │   ├── tree.rs            # The namespace backend, the forwarded entries' caps, the namespace loop
 │   └── walk.rs            # The bounded walks to forwarded directories, made when absent
 └── tmpfs/                 # The trees of the tmpfs backend (host-tested)
     ├── Cargo.toml
     └── src/
-        ├── lib.rs         # NodeRef, Bounds, Error, the Source of pages
+        ├── lib.rs         # NodeRef, Bounds, Error, Kind, the Source of pages and objects
         ├── data.rs        # A file's data pages and its map of them
         ├── node.rs        # The node records and their slots
         ├── test_source.rs # The host tests' page source
-        └── tree.rs        # Tree: the directory and file operations, the held copies
+        └── tree.rs        # Tree: the directory, file and rendezvous operations, the held copies
 ```
 
 ---
@@ -137,9 +139,10 @@ properties, the fuzz targets' seeds, the replay tests and Kani proofs
 ([shared/ipc/README.md](../../shared/ipc/README.md),
 [shared/namespace-protocol/README.md](../../shared/namespace-protocol/README.md)). A boot exercises
 the service through sessiond, which creates it for every session; svctest's sessiond phase walks a
-session's `/temp`, `/runtime` and `/scratch`; usertest reads the library app's files under `/apps`,
-and finds the file each broken copy of it breaks refused or absent
-([programs/usertest/README.md](../../programs/usertest/README.md)).
+session's `/temp`, `/runtime` and `/scratch`, and usertest, the leader of the test profile's
+session, keeps files apart in them and binds, connects and pipes through `/runtime`, reads the
+library app's files under `/apps`, and finds the file each broken copy of it breaks refused or
+absent ([programs/usertest/README.md](../../programs/usertest/README.md) § Session view).
 
 ---
 

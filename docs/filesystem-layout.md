@@ -40,7 +40,7 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | The machine store and the machine set (§ The machine's tree) | #2147 |
 | `/programs` removed (§ Today, § Session view) | #2151 |
 | Spaces, and machine-profile and space owners found and recorded in the owner registry (§ Owners) | #2156 |
-| `/runtime`'s sockets and FIFOs, the recovery console (§ Owners, § Session view) | #2142 |
+| The recovery console (§ Owners) | #2142 |
 | Launch views, `/self`, `/tmp`, a launched job's own `/scratch`, containers and groups (§ Session view, § Launch view) | #2144 |
 | `/volumes` (§ Session view) | #2145 |
 | The compatibility variables (§ Compatibility mapping) | #2152 |

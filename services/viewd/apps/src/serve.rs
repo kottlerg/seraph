@@ -66,8 +66,12 @@ pub enum Action
     Refuse(u64),
 }
 
-/// Whether `op` would change a tree or the mounts: a create, a directory
-/// made, a remove, a rename, a write, a truncate, a mount or an unmount.
+/// Whether `op` would change a tree or the mounts, or reach a socket or a
+/// FIFO: a create, a directory made, a remove, a rename, a write, a
+/// truncate, a mount or an unmount, a socket bound or connected to, a FIFO
+/// made or opened. An app tree holds no socket and no FIFO, and every
+/// operation on one needs the write right, which no cap of an app tree
+/// carries.
 #[must_use]
 pub const fn mutates(op: DriverOp) -> bool
 {
@@ -81,7 +85,12 @@ pub const fn mutates(op: DriverOp) -> bool
         | DriverOp::WriteMemory
         | DriverOp::Truncate
         | DriverOp::Mount
-        | DriverOp::Unmount => true,
+        | DriverOp::Unmount
+        | DriverOp::Bind
+        | DriverOp::Connect
+        | DriverOp::Mkfifo
+        | DriverOp::OpenFifoRead
+        | DriverOp::OpenFifoWrite => true,
         DriverOp::Lookup
         | DriverOp::Stat
         | DriverOp::Readdir
@@ -131,7 +140,12 @@ pub const fn action(op: DriverOp, held: Held) -> Action
             | DriverOp::WriteMemory
             | DriverOp::Truncate
             | DriverOp::Mount
-            | DriverOp::Unmount,
+            | DriverOp::Unmount
+            | DriverOp::Bind
+            | DriverOp::Connect
+            | DriverOp::Mkfifo
+            | DriverOp::OpenFifoRead
+            | DriverOp::OpenFifoWrite,
             _,
         ) => Action::Refuse(fs_errors::INVALID_BADGE),
     }
@@ -139,7 +153,7 @@ pub const fn action(op: DriverOp, held: Held) -> Action
 
 /// Every operation, for the tests and proofs that range over them.
 #[cfg(any(test, kani))]
-pub(crate) const OPS: [DriverOp; 19] = [
+pub(crate) const OPS: [DriverOp; 24] = [
     DriverOp::Lookup,
     DriverOp::Stat,
     DriverOp::Readdir,
@@ -159,6 +173,11 @@ pub(crate) const OPS: [DriverOp; 19] = [
     DriverOp::Remove,
     DriverOp::Mkdir,
     DriverOp::Rename,
+    DriverOp::Bind,
+    DriverOp::Connect,
+    DriverOp::Mkfifo,
+    DriverOp::OpenFifoRead,
+    DriverOp::OpenFifoWrite,
 ];
 
 #[cfg(test)]
@@ -166,8 +185,8 @@ mod tests
 {
     use super::*;
 
-    // Defect caught: a write, a create or a mount reaching a handler on any
-    // cap, so an app tree is changed or a store file written through it.
+    // Defect caught: a write, a create, a mount, or a socket or FIFO
+    // operation reaching a handler on any cap, so an app tree is changed or a store file written through it.
     #[test]
     fn every_change_is_refused_on_every_cap()
     {
@@ -182,7 +201,7 @@ mod tests
                 );
             }
         }
-        assert_eq!(OPS.into_iter().filter(|&op| mutates(op)).count(), 9);
+        assert_eq!(OPS.into_iter().filter(|&op| mutates(op)).count(), 14);
     }
 
     // Defect caught: a read served on the un-badged SEND, or an open's
@@ -226,10 +245,10 @@ mod proofs
     /// The read-only refusals: on every cap, an operation that changes a tree
     /// is refused `PERMISSION_DENIED`, and no operation is served on the
     /// un-badged SEND; an open's own operations are served only on an open
-    /// cap, and a session's or an open's start only on a node cap. Unwind 20:
-    /// the operations are picked from [`OPS`]'s 19.
+    /// cap, and a session's or an open's start only on a node cap. Unwind 25:
+    /// the operations are picked from [`OPS`]'s 24.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(25)]
     fn every_change_is_refused_and_every_read_takes_its_cap()
     {
         let at: usize = kani::any();

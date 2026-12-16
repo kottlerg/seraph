@@ -191,18 +191,23 @@ service executes as built, since procmgr verified it.
   node of a tree, by its slot's generation, is refused `INVALID_BADGE`. It reads a client's page
   for `FS_WRITE_MEMORY` once, through a read-only mapping, into its own memory before any byte is
   written, and hands a client a copy of a file's page for `FS_READ_MEMORY`, never the page the
-  tree keeps, so no client changes a file through a page it was lent or was handed. Every page of
-  the trees is charged to a node of the session, so a client fills only its own session's quota
-  ([services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md); `services/viewd`).
+  tree keeps, so no client changes a file through a page it was lent or was handed. A socket's
+  receive cap goes to its binder alone, each connection's send cap carries a badge the socket
+  never repeats, and removing a socket or a FIFO revokes every cap handed out on its kernel
+  objects, so a removed name reaches nobody; a FIFO's ring header, which its ends write, is read
+  for its `closed` flag through one atomic load compared with zero. Every page of the trees, and
+  of their sockets' and FIFOs' objects, is charged to a node of the session, so a client fills
+  only its own session's quota ([services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md);
+  `services/viewd`).
 - The view service checks every request on its apps endpoint, which serves the view's app trees,
-  against the same table through the same gate before any handler runs, and a node id that names
-  no app of the view or no node of its tree is refused `INVALID_BADGE`. It serves only reads,
-  refusing every change `PERMISSION_DENIED` and a mount label `UNKNOWN_OPCODE`, from a tree it
-  builds only from a seal procmgr verified under the row's pin and seal hash. Every byte it hands
-  over it read from the store itself and checked against the seal's line first, and a page it hands
-  for `FS_READ_MEMORY` is a copy only it wrote, so neither the store's server nor a changed file
-  in the store gives a reader a byte the seal does not commit. An open's leaves and pages are
-  charged to its client's node, so a client fills only its own quota
+  against the same table through the same gate before any handler runs, and a node id that names no
+  app of the view or no node of its tree is refused `INVALID_BADGE`. It serves only reads, refusing
+  every change `PERMISSION_DENIED` and a mount label `UNKNOWN_OPCODE`, from a tree it builds only
+  from a seal procmgr verified under the row's pin and seal hash. Every byte it hands over it read
+  from the store itself and checked against the seal's line first, and a page it hands for
+  `FS_READ_MEMORY` is a copy only it wrote, so neither the store's server nor a changed file in the
+  store gives a reader a byte the seal does not commit. An open's nodes and pages are charged to its
+  client's node, so a client fills only its own quota
   ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md); `services/viewd`).
 - sessiond answers the stop calls on a stop endpoint of its own, on which the only SENDs are those
   svcmgr's stop-source list hands a stop-authority holder, received by one thread that takes no
@@ -254,10 +259,10 @@ service executes as built, since procmgr verified it.
   creates them. svcmgr alone sets the flag, for a service whose svcmgr recipe asks for it (sessiond,
   and in the svctest boot a test fixture), and no create made on one can ask for another. Its
   request gate serves it the create labels, as the create of the process it names, the mint of a
-  view installer, and `CONFIGURE_TREE`, which configures only a process the same creator created,
-  before its start, so it carries no authority over that process's children beyond its holder's
-  own but one: a `CREATE_FROM_APP` on it with its hidden-entry right starts an app's hidden entry
-  whatever its holder's identity
+  view installer, `TRUST_EXTEND` (below), and `CONFIGURE_TREE`, which configures only a process the
+  same creator created, before its start, so it carries no authority over that process's children
+  beyond its holder's own but one: a `CREATE_FROM_APP` on it with its hidden-entry right starts an
+  app's hidden entry whatever its holder's identity
   ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Session
   creator; `procmgr_labels::SESSION_CREATOR`).
 - procmgr's job root adds no authority over a process its holder could not already end: only the
@@ -272,6 +277,17 @@ service executes as built, since procmgr verified it.
   ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 51,
   § Job root, § Jobs; `services/procmgr/src/job_tree.rs`,
   `services/procmgr/process-table/src/jobs.rs`).
+- procmgr's verified-index handle and tree creator add no trust a statement's signer did not give:
+  a handle is opened only on an index that verifies in the machine-configuration role under a root
+  among the opener's pins, each member it reads is verified the same way and checked against its
+  index line, and a process holds at most `INDEX_HANDLES_PER_PROCESS` of them, their indexes on its
+  own account. A set is built only on a session creator carrying `SESSION_RIGHT_TRUST_EXTEND`, from
+  trust files of the app role alone, at most the handle's count of them, none sharing a boot-store
+  root's key id under another key, and is charged to the node the sender names. The tree creator it
+  mints is served creates and its own release, and its gate refuses `TRUST_EXTEND`, so no holder of
+  it, and no process of its tree, mints or widens a set; every child inherits its creator's set
+  ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 54 to
+  § Label 58; `services/procmgr/src/trust.rs`, `services/procmgr/process-table/src/trust_sets.rs`).
 - A service's blocking receive loop routes its failures through `ipc::recv_guard::RecvGuard`, which
   backs off and ends the process when a failure persists, so a wedged receive cannot spin
   ([ipc-design.md](ipc-design.md) § Receive-Failure Policy; `shared/ipc/src/recv_guard.rs`).

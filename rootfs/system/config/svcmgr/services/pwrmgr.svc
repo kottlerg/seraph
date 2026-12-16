@@ -30,8 +30,13 @@
 #     END_SESSIONS through it, so every operator session ends, within
 #     SHUTDOWN_GRACE_CEILING_MS, before logd's flush (docs/session-supervision.md
 #     § Session end). svcmgr launches sessiond before pwrmgr because of this
-#     seed; an image without sessiond leaves the slot absent, and pwrmgr skips
-#     the step. pwrmgr is the only recipe seeding it.
+#     seed, except in the usertest image, whose sessiond recipe seeds
+#     pwrmgr.shutdown: there the two seed each other, so svcmgr launches pwrmgr
+#     first and resolves this seed to sessiond's endpoint, which it creates
+#     ahead of sessiond's launch (services/svcmgr/docs/service-definitions.md
+#     § Reconciliation). An image
+#     without sessiond leaves the slot absent, and pwrmgr skips the step.
+#     pwrmgr is the only recipe seeding it.
 # Each architecture deletes the one of devmgr.shutdown and acpid.power it does
 # not use. devmgr is the hardware
 # authority and acpid holds the ACPI registers; on x86-64 pwrmgr also holds a

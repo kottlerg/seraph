@@ -19,8 +19,8 @@
 //! Every request passes the request gate on
 //! `namespace_protocol::driver::TABLE` before a handler sees it. The
 //! `NS_*` labels go to `namespace_protocol::dispatch_request` over the
-//! trees ([`backend`]); the `FS_*` labels to the handlers of [`files`]
-//! and [`entries`]. The sessions, opens and held pages are
+//! trees ([`backend`]); the `FS_*` labels to the handlers of [`files`],
+//! [`entries`] and [`rendezvous`]. The sessions, opens and held pages are
 //! `fs_session`'s, as every driver keeps them: their records in pages each
 //! session's client pays for. An `FS_READ_MEMORY` hands the client a copy of
 //! the file's page, held until it is released, so a later write never
@@ -37,6 +37,7 @@ mod backend;
 mod entries;
 mod files;
 pub(crate) mod pages;
+mod rendezvous;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -347,6 +348,18 @@ impl Tmpfs
                 self.rename(request, reply);
                 None
             }
+            (
+                DriverOp::Bind
+                | DriverOp::Connect
+                | DriverOp::Mkfifo
+                | DriverOp::OpenFifoRead
+                | DriverOp::OpenFifoWrite,
+                None,
+            ) =>
+            {
+                self.rendezvous(request, reply);
+                None
+            }
             (DriverOp::Read, _) =>
             {
                 self.read(request, reply);
@@ -388,6 +401,11 @@ impl Tmpfs
                 | DriverOp::Mkdir
                 | DriverOp::Remove
                 | DriverOp::Rename
+                | DriverOp::Bind
+                | DriverOp::Connect
+                | DriverOp::Mkfifo
+                | DriverOp::OpenFifoRead
+                | DriverOp::OpenFifoWrite
                 | DriverOp::Mount
                 | DriverOp::Unmount,
                 _,

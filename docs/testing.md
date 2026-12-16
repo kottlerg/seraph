@@ -173,15 +173,18 @@ images and the layer rules above are unchanged.
   the test profile's sets, the library app's files read under `/apps` as sealed, and each broken
   copy's broken file refused or absent (`APP_FILES`), `/settings` lists `common` and one entry per
   app, and a file is created, renamed, read and removed in `/files/usertest-view`, which crosses
-  into the owner's storage. No tester names `/data`, which the session's view does not hold: the
-  command-line testers make their fixture directories under `/files/usertest`, in the test session's
-  owner storage; from #2151 the directory is the `/scratch` of the tester's job. The `shell`
-  tester's read-only fixture is `/system/tests/data/test.txt`, which it shares with svctest, reached
-  through the test profile's read-only view of `/system`; from #2151 the `shell` tester writes its
-  fixture into its job's `/scratch` instead. From #2151 usertest and every tester are apps: usertest
-  leads the session as one, and each tester runs in the launch view the view service composes for
-  it, with what its manifest asks and the test profile's image grants allow (#2155). usertest keeps
-  the reporting marker, and each tester the contract of § Per-program tester protocol.
+  into the owner's storage; `/temp` and `/scratch` keep their files apart, `/runtime` is no part of
+  `/temp`, a socket bound in `/runtime` takes a connection by its path and reaches nobody once
+  removed, and a FIFO made there carries bytes from its write end to its read end. No tester names
+  `/data`, which the session's view does not hold: the command-line testers make their fixture
+  directories under `/files/usertest`, in the test session's owner storage; from #2151 the directory
+  is the `/scratch` of the tester's job. The `shell` tester's read-only fixture is
+  `/system/tests/data/test.txt`, which it shares with svctest, reached through the test profile's
+  read-only view of `/system`; from #2151 the `shell` tester writes its fixture into its job's
+  `/scratch` instead. From #2151 usertest and every tester are apps: usertest leads the session as
+  one, and each tester runs in the launch view the view service composes for it, with what its
+  manifest asks and the test profile's image grants allow (#2155). usertest keeps the reporting
+  marker, and each tester the contract of § Per-program tester protocol.
 
 #### Test-image exception
 
@@ -379,6 +382,7 @@ sysroot/
 │       │   └── programs/
 │       │       ├── usertest.set  # the test apps usertest launches
 │       │       └── usertest/
+│       ├── statements/       # the provisioning statements procmgr refuses
 │       ├── drivers/          # test-only drivers bound only on demand
 │       │   └── test-fault    # fault-injection driver, bound by BIND_DRIVERS
 │       ├── fixtures/         # fixtures started as services
@@ -418,7 +422,9 @@ fixtures; those live under `/system/tests/`. Test features also install under
 `/system/config/bundle/` (the ktest bundle's list) and `/data/`, where the components under test
 look for them; the default image holds none of them, nor anything under `/system/tests/`
 ([Harnesses](#harnesses)), and the install rows of [`xtask/src/layers.rs`](../xtask/src/layers.rs)
-name each. Under `/system/services/drivers/` is
+name each. Under `/data/machine/config/` and `/data/machine/apps/` a test image holds the test
+statement and its machine store, which svctest's `procmgr_trust` phase opens
+([xtask/README.md](../xtask/README.md) § Apps and sets). Under `/system/services/drivers/` is
 [`test-dma`](../services/drivers/test-dma/README.md), the test-only driver of the `edu` DMA test
 device. Under `/system/tests/drivers/` is [`test-fault`](../services/drivers/test-fault/README.md),
 a test-only fault-injection driver that no drivers-directory pass at boot reads: devmgr binds it
@@ -3394,8 +3400,9 @@ and a harness added to the crate joins a shard with no change to either table; a
 a `WEIGHTS` entry that names no harness of a split crate. Dealt by position instead, every n-th by
 path, a crate's slow harnesses fall together by chance: ipc's 96 harnesses, 4413 s in `build-test`
 run 49513072415, gave a largest shard of 406 s at 17 shards and 827 s at 18, and a few more
-harnesses could move either past 600 s. Dealt by weight, its 12 shards take 301 to 438 s by that
-run's times, which leaves about 1000 s of new harnesses before its mean shard reaches 450 s. Every
+harnesses could move either past 600 s. Dealt by weight, its 109 harnesses, 6266 s in `build-test`
+run 49823436782, take 333 to 422 s in 17 shards, which leaves about 1400 s of new harnesses before
+its mean shard reaches 450 s. Every
 run closes with each harness's time and each crate's sum, a shard job's labelled with its shard
 (`<package> k/n`), so a split crate's sum is the total over its shard jobs, and names each harness
 of a split crate whose time lies past twice its weight or under half of it, by at least 30 s
@@ -3488,17 +3495,18 @@ whatever § Coverage tiers owes, since a harness change is inert there.
 Linux runner (4 vCPUs, 16 GB; `build-test` run 45738265526), the harnesses' own verification times
 summing to 82 minutes. The slowest, devmgr-firmware's proof of the AML IRQ descriptor with its flags
 byte, took 306 s, and the next slowest 234 s. The small AML descriptors are proved one per harness,
-since all four in one CBMC problem took 29 minutes. The time limit of 10 minutes is about twice the
-slowest harness: room for a slower runner, and a harness past it costs the run no more than the
-limit. Split as `SHARDS` and `WEIGHTS` give, a `prove` job holds at most 441 s of harnesses by the
-times the weights were taken from (`build-test` runs 49513072415, 49272043072, 49258337369 and
-49716123804): app-manifest's 1493 s in four shards of 349 to 417 s, boot-firmware's 1317 s in three
-of 437 to 441 s, devmgr-firmware's 1990 s in five of 368 to 409 s, elf's 801 s in two of 368 and 433
-s, fatfs-parse's 1276 s in three of 403 to 441 s, ipc's 4413 s in twelve of 301 to 438 s, objsig's
-1804 s in five of 335 to 384 s, and sessiond-config's 1291 s in four of 256 to 410 s. Dealt by
-position at the counts they had before, app-manifest's, devmgr-firmware's and objsig's largest
-shards took 636, 721 and 738 s by the same times. Each job adds about 1.5 minutes of setup and
-build. The whole set runs as 53 jobs side by side. In the
+since all four in one CBMC problem took 29 minutes. The time limit of 10 minutes was about twice the
+slowest harness of that run: room for a slower runner, and a harness past it costs the run no more
+than the limit. The slowest harnesses of `build-test` run 49823436782, devmgr-firmware's AML IRQ
+descriptor proof at 386 s and ipc's
+`procmgr_labels::proofs::every_open_index_request_shorter_than_one_pin_is_refused` at 346 s, leave
+it more than the runner's spread of a third between runs. Split as `SHARDS` and `WEIGHTS` give, a
+`prove` job holds at most 445 s of harnesses by the times the weights were taken from (`build-test`
+run 49823436782): app-manifest's 1441 s in four shards of 345 to 392 s, boot-firmware's 1380 s in
+four of 311 to 365 s, devmgr-firmware's 2021 s in six of 311 to 386 s, elf's 911 s in three of 281
+to 325 s, fatfs-parse's 1241 s in three of 396 to 445 s, ipc's 6266 s in seventeen of 333 to 422 s,
+objsig's 2362 s in seven of 313 to 396 s, and sessiond-config's 1781 s in five of 294 to 444 s. Each
+job adds about 1.5 minutes of setup and build. The whole set runs as 65 jobs side by side. In the
 matrix's measured run `build-test` 45811677579, its 19 jobs then took 22.5 minutes from the first
 start to the last end, as runners came free beside the rest of the run, which ended a minute later.
 

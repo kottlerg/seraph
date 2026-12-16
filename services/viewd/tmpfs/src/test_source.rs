@@ -6,7 +6,10 @@
 //! A host [`Source`] of boxed pages for the tests: record pages and data
 //! pages by number from one counter, each kind marked so that a page given
 //! back as the other kind, given twice, or whose source words a tree wrote, is
-//! caught; and a bound on the pages it holds at once, past which it refuses.
+//! caught; objects of rendezvous nodes, each holding its kind's pages and
+//! named by a number from the same counter, so that an object given back as
+//! another kind, twice, or changed is caught; and a bound on the pages it
+//! holds at once, past which it refuses.
 
 use std::boxed::Box;
 use std::collections::BTreeMap;
@@ -14,7 +17,7 @@ use std::collections::BTreeMap;
 use fs_session::page::{Page, PageStore};
 use fs_session::paged::{PageSource, SOURCE_WORDS};
 
-use crate::{DataPage, Source};
+use crate::{DataPage, Kind, OBJECT_WORDS, Object, Source};
 
 /// What a page was taken as.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -28,6 +31,10 @@ enum Held
 pub(crate) struct TestSource
 {
     pages: BTreeMap<u32, (Held, Box<Page>)>,
+    /// The objects held, by number, with their kind.
+    objects: BTreeMap<u64, Kind>,
+    /// Pages the objects held hold.
+    object_pages: usize,
     next: u32,
     /// Pages held at most; a take past it is refused.
     pub(crate) limit: usize,
@@ -40,15 +47,34 @@ impl TestSource
     {
         Self {
             pages: BTreeMap::new(),
+            objects: BTreeMap::new(),
+            object_pages: 0,
             next: 0,
             limit,
         }
     }
 
-    /// Pages held.
+    /// Pages held, the objects' included.
     pub(crate) fn held(&self) -> usize
     {
-        self.pages.len()
+        self.pages.len().saturating_add(self.object_pages)
+    }
+
+    /// Objects held.
+    pub(crate) fn objects_held(&self) -> usize
+    {
+        self.objects.len()
+    }
+
+    /// The words of object `no`: its number, then a pattern of it.
+    fn object_words(no: u64) -> [u64; OBJECT_WORDS]
+    {
+        let mut words = [0; OBJECT_WORDS];
+        for (i, w) in (0u32..).zip(words.iter_mut())
+        {
+            *w = no.rotate_left(i.saturating_mul(9)) ^ u64::from(i);
+        }
+        words
     }
 
     /// Data pages held.
@@ -72,7 +98,7 @@ impl TestSource
 
     fn admit(&mut self, kind: Held) -> Option<u32>
     {
-        if self.pages.len() >= self.limit
+        if self.held() >= self.limit
         {
             return None;
         }
@@ -161,5 +187,39 @@ impl Source for TestSource
             Self::data_words(page.no),
             "a data page's words changed"
         );
+    }
+
+    fn take_object(&mut self, kind: Kind) -> Option<Object>
+    {
+        let pages = usize::try_from(kind.object_pages()).ok()?;
+        assert!(pages != 0, "an object taken for a {kind:?}");
+        if self.held().saturating_add(pages) > self.limit
+        {
+            return None;
+        }
+        let no = u64::from(self.next);
+        self.next = self.next.checked_add(1)?;
+        self.objects.insert(no, kind);
+        self.object_pages = self.object_pages.saturating_add(pages);
+        Some(Object {
+            words: Self::object_words(no),
+        })
+    }
+
+    fn give_object(&mut self, kind: Kind, object: Object)
+    {
+        let [no, ..] = object.words;
+        assert_eq!(
+            object.words,
+            Self::object_words(no),
+            "an object's words changed"
+        );
+        assert_eq!(
+            self.objects.remove(&no),
+            Some(kind),
+            "object {no} given back, which the source does not hold as a {kind:?}"
+        );
+        let pages = usize::try_from(kind.object_pages()).unwrap_or(0);
+        self.object_pages = self.object_pages.saturating_sub(pages);
     }
 }

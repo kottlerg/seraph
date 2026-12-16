@@ -36,8 +36,9 @@ the session paths of the entries to grant. The view service, in order:
 
 1. **Checks the child.** On the installer, procmgr confirms that the launcher handle names a
    child its `CREATE_FROM_APP` made in the leader's tree that has not started: an `INSTALL_VIEW`
-   open that stages nothing, then its abort. Any other cap is refused `NOT_ADMITTED`, so every
-   later call on the handle reaches procmgr, and none waits on a server the caller chose.
+   open that stages nothing, then its abort. Any other cap, and a child whose view an install holds
+   or committed, is refused `NOT_ADMITTED`, so every later call on the handle reaches procmgr,
+   and none waits on a server the caller chose.
 2. **Reads the identity.** procmgr's `QUERY_IDENTITY` names the app and the entry the child was
    created from, by root pin, seal hash and identifier, and its interpreter for an interpreted
    entry. A set row of the session must map each, so the child is an app of the view; a child

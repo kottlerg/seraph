@@ -178,8 +178,8 @@ pub const JOB_BADGE: u64 = 4;
 /// `JOB_LAUNCHED` on the leader's job badge once its job's first process
 /// was launched,
 /// `NOT_ADMITTED` for a launcher handle procmgr does not confirm as an
-/// unstarted child of the leader's tree or an identity no set row of the
-/// session maps,
+/// unstarted child of the leader's tree whose view no install holds or an
+/// identity no set row of the session maps,
 /// `LEADER_ONLY` for an entry whose `callers` is `leader` on a badge without
 /// [`JOB_RIGHT_LEADER`], `MANIFEST_REFUSED` for a seal whose hash is not
 /// the set row's or a manifest that does not decode or disagrees with the

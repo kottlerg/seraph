@@ -51,26 +51,27 @@ fn delete_all(caps: &[u64])
 /// # Errors
 ///
 /// `NOT_ADMITTED` when procmgr refuses the open, its code logged, as for
-/// a cap that is no procmgr handle or a child that has started or that no
-/// app's entry made; `INSTALL_REFUSED` when it refuses the abort;
+/// a cap that is no procmgr handle, or a child that has started, that no
+/// app's entry made, or whose view an install holds or committed; `INSTALL_REFUSED` when it refuses the abort;
 /// `OUT_OF_MEMORY` when a copy of the launcher cannot be made; `IO_ERROR`
 /// when a call fails.
 pub(super) fn check_child(installer: u64, launcher: u64, ipc_buf: *mut u64) -> Result<(), u64>
 {
     copy(launcher).and_then(|child| {
         let msg = procmgr_labels::install_open(child, None, None, None);
-        call_moving(installer, &msg, ipc_buf).map_err(|code| {
-            if code == viewd_errors::OUT_OF_MEMORY || code == viewd_errors::IO_ERROR
+        call_moving(installer, &msg, ipc_buf).map_err(|failure| match failure
+        {
+            Failure::Refused(code) =>
             {
-                return code;
+                std::os::seraph::log!(warn: "launch: procmgr refused the launcher, code {code:#x}");
+                viewd_errors::NOT_ADMITTED
             }
-            std::os::seraph::log!(warn: "launch: procmgr refused the launcher, code {code:#x}");
-            viewd_errors::NOT_ADMITTED
+            Failure::Failed => viewd_errors::IO_ERROR,
         })
     })?;
     let child = copy(launcher)?;
     let msg = procmgr_labels::install_step(child, procmgr_labels::INSTALL_ABORT);
-    call_moving(installer, &msg, ipc_buf).map_err(|code| refused("the check's abort", code))
+    call_moving(installer, &msg, ipc_buf).map_err(|failure| refused("the check's abort", failure))
 }
 
 /// `QUERY_IDENTITY` of the record `of` (`procmgr_labels::IDENTITY_OF_APP`
@@ -212,20 +213,30 @@ fn copy(cap: u64) -> Result<u64, u64>
     syscall::cap_derive(cap, syscall::RIGHTS_EP_SEND).map_err(|_| viewd_errors::OUT_OF_MEMORY)
 }
 
+/// Why a call to procmgr did not succeed: procmgr's codes and the view
+/// service's share their values, so the two are kept apart.
+#[derive(Clone, Copy)]
+enum Failure
+{
+    /// procmgr refused it with this `procmgr_errors` code.
+    Refused(u64),
+    /// The call itself failed.
+    Failed,
+}
+
 /// Call `ep` with `msg`, whose caps the call moves: those a failed call
-/// left here are deleted, as are those of the reply. procmgr's code when it
-/// refused, `IO_ERROR` when the call failed.
-fn call_moving(ep: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Result<(), u64>
+/// left here are deleted, as are those of the reply.
+fn call_moving(ep: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Result<(), Failure>
 {
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
     let reply = unsafe { ipc::ipc_call(ep, msg, ipc_buf) };
     delete_all(msg.caps());
-    let reply = reply.map_err(|_| viewd_errors::IO_ERROR)?;
+    let reply = reply.map_err(|_| Failure::Failed)?;
     delete_all(reply.caps());
     match reply.label
     {
         procmgr_errors::SUCCESS => Ok(()),
-        code => Err(code),
+        code => Err(Failure::Refused(code)),
     }
 }
 
@@ -251,7 +262,7 @@ pub(super) struct Staged
 /// # Errors
 ///
 /// `INSTALL_REFUSED` when procmgr refuses a round or the observer, its code
-/// logged, after the install is aborted; `OUT_OF_MEMORY` when a copy of
+/// logged, and `IO_ERROR` when a call fails, after the install is aborted; `OUT_OF_MEMORY` when a copy of
 /// the launcher cannot be made.
 pub(super) fn install(
     installer: u64,
@@ -264,12 +275,12 @@ pub(super) fn install(
     let Staged { root, bundle, job } = staged;
     let opened = copy(launcher).and_then(|child| {
         let msg = procmgr_labels::install_open(child, Some(root), None, Some(bundle));
-        call_moving(installer, &msg, ipc_buf)
+        call_moving(installer, &msg, ipc_buf).map_err(|failure| refused("the open", failure))
     });
     if let Err(code) = opened
     {
         delete_all(&[root, bundle, job]);
-        return Err(refused("the open", code));
+        return Err(code);
     }
     let names: [&[u8]; 1] = [ipc::viewd_labels::JOB_NAME.as_bytes()];
     let outcome = copy(launcher)
@@ -280,13 +291,13 @@ pub(super) fn install(
                 delete_all(&[child, job]);
             }
             let msg = msg.ok_or(viewd_errors::OUT_OF_MEMORY)?;
-            call_moving(installer, &msg, ipc_buf).map_err(|code| refused("the grants", code))
+            call_moving(installer, &msg, ipc_buf).map_err(|failure| refused("the grants", failure))
         })
         .and_then(|()| observe(launcher, queue, correlator, ipc_buf))
         .and_then(|()| {
             let child = copy(launcher)?;
             let msg = procmgr_labels::install_step(child, procmgr_labels::INSTALL_COMMIT);
-            call_moving(installer, &msg, ipc_buf).map_err(|code| refused("the commit", code))
+            call_moving(installer, &msg, ipc_buf).map_err(|failure| refused("the commit", failure))
         });
     if outcome.is_err()
         && let Ok(child) = copy(launcher)
@@ -297,16 +308,20 @@ pub(super) fn install(
     outcome
 }
 
-/// Log procmgr's refusal `code` of the install's step `what`, and return
-/// the code a launch answers it with.
-fn refused(what: &str, code: u64) -> u64
+/// The code a launch answers `failure` of the install's step `what` with:
+/// `INSTALL_REFUSED` for procmgr's refusal, its code logged, and
+/// `IO_ERROR` for a call that failed.
+fn refused(what: &str, failure: Failure) -> u64
 {
-    if code == viewd_errors::OUT_OF_MEMORY || code == viewd_errors::IO_ERROR
+    match failure
     {
-        return code;
+        Failure::Refused(code) =>
+        {
+            std::os::seraph::log!(warn: "launch: procmgr refused {what} of an install, code {code:#x}");
+            viewd_errors::INSTALL_REFUSED
+        }
+        Failure::Failed => viewd_errors::IO_ERROR,
     }
-    std::os::seraph::log!(warn: "launch: procmgr refused {what} of an install, code {code:#x}");
-    viewd_errors::INSTALL_REFUSED
 }
 
 /// `OBSERVE` on the handle `handle`: procmgr posts the end of the process
@@ -323,11 +338,11 @@ fn observe(handle: u64, queue: u64, correlator: u64, ipc_buf: *mut u64) -> Resul
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
     let reply = unsafe { ipc::ipc_call_timeout(handle, &msg, ipc_buf, CALL_TIMEOUT_MS) };
     delete_all(&[post]);
-    let reply = reply.map_err(|_| refused("the observer", viewd_errors::INSTALL_REFUSED))?;
+    let reply = reply.map_err(|_| refused("the observer", Failure::Failed))?;
     delete_all(reply.caps());
     match reply.label
     {
         procmgr_errors::SUCCESS => Ok(()),
-        code => Err(refused("the observer", code)),
+        code => Err(refused("the observer", Failure::Refused(code))),
     }
 }

@@ -189,7 +189,9 @@ services/svctest/
         │                      #   refusals of a child at no point and of a pinned child
         ├── capture_bound.rs   # SNAPSHOT and CHECKPOINT held by accounts svctest serves: the
         │                      #   per-sender bound's and the tree's place's `BUSY`
-        │                      #   refusals, std's take sent again until admitted
+        │                      #   refusals, std's take sent again until admitted, a
+        │                      #   READ_MEMBER's and a TRUST_EXTEND's bad handle refused
+        │                      #   before admission
         ├── job_control.rs     # procmgr STOP, CONTINUE, STOP_SELF and OBSERVE: a call in
         │                      #   flight across a stop, a delegate's hold refused, a stop
         │                      #   of itself, a stopped process destroyed, captures of a

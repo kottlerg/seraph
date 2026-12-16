@@ -895,7 +895,7 @@ impl Sessiond
     /// Start the view service of the session `key` names, in `slot`, of the
     /// profile `record` (`Sessiond::start_view`), in the services node of
     /// `made`, what was made for the session so far, over its vfsd root and
-    /// owner root. When it fails, the leader `made` holds is destroyed, what
+    /// owner root, its session-scratch node under the jobs node of `made`. When it fails, the leader `made` holds is destroyed, what
     /// it holds deleted, the session ended and its slot released, and the
     /// code `CREATE_FAILED` carries returned.
     fn open_view(
@@ -907,7 +907,7 @@ impl Sessiond
     ) -> Result<sessiond_table::ViewCaps, Unmade>
     {
         let roots = (made.vfsd_root, made.owner_root);
-        self.start_view(key, record, made.services_node, roots)
+        self.start_view(key, record, (made.services_node, made.jobs_node), roots)
             .map_err(|code| {
                 calls::destroy_process(made.handle);
                 self.finish(made);

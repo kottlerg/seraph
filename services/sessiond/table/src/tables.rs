@@ -142,6 +142,13 @@ pub struct ViewCaps
     /// (`viewd_labels::RESOLVER`), a copy of which the leader's named rounds
     /// give it.
     pub resolver: u64,
+    /// The original of its tmpfs endpoint, which sessiond made: its revoke
+    /// ends every node, open and session capability of the view's in-memory
+    /// trees.
+    pub tmpfs: u64,
+    /// The session-scratch node, under the jobs node, which the view's
+    /// `/temp`, `/runtime` and in-memory owner storage are charged to.
+    pub scratch: u64,
 }
 
 /// A registered interface.

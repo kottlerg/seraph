@@ -37,7 +37,7 @@ pub const OWNER_KEY: &str = "owner";
 pub const IMAGE_SET: &str = "/system/config/apps.set";
 
 /// The profile's keys, in the order of [`Fields::lines`].
-pub const KEYS: [&str; 15] = [
+pub const KEYS: [&str; 16] = [
     "leader",
     "preset",
     "start",
@@ -53,6 +53,7 @@ pub const KEYS: [&str; 15] = [
     "view_system",
     crate::endpoints::ENDPOINTS_KEY,
     crate::endpoints::USES_KEY,
+    "persist",
 ];
 
 /// The index of each key in [`KEYS`].
@@ -73,6 +74,7 @@ mod key
     pub const VIEW_SYSTEM: usize = 12;
     pub const ENDPOINTS: usize = 13;
     pub const USES: usize = 14;
+    pub const PERSIST: usize = 15;
 }
 
 /// What a session of the profile runs as its leader.
@@ -116,6 +118,21 @@ pub enum Start
     Open,
     /// `boot`: sessiond starts it at boot, after the sessions it requires.
     Boot,
+}
+
+/// Where the profile's sessions keep their owner's storage
+/// (docs/session-supervision.md § Profiles).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Persist
+{
+    /// `owner`, the default: in the owner's directory under `/data/owners`,
+    /// so no session starts while no mount is there.
+    #[default]
+    Owner,
+    /// `none`: in memory, in the session's view, ending with the session;
+    /// the session holds nothing under `/data/owners` and starts while
+    /// nothing is mounted there.
+    None,
 }
 
 /// A restarting profile's limit and backoff: a profile restarts when it
@@ -172,6 +189,8 @@ pub struct Profile<'a>
     pub(crate) endpoints: &'a str,
     /// `uses`, the validated list; empty when the key is absent.
     pub(crate) uses: &'a str,
+    /// `persist`, default `owner`.
+    pub persist: Persist,
 }
 
 impl<'a> Profile<'a>
@@ -250,6 +269,8 @@ pub struct Fields<'a>
     pub endpoints: &'a str,
     /// `uses`, the validated list, or empty.
     pub uses: &'a str,
+    /// `persist`.
+    pub persist: Persist,
 }
 
 /// Decode the profile `name` (its file's stem) from its file's `bytes`.
@@ -429,6 +450,15 @@ fn take<'a>(
             crate::endpoints::check_uses(value, name)?;
             fields.uses = value;
         }
+        key::PERSIST =>
+        {
+            fields.persist = match value
+            {
+                "owner" => Persist::Owner,
+                "none" => Persist::None,
+                _ => return Err(bad),
+            };
+        }
         _ => return Err(ErrorKind::UnknownKey),
     }
     Ok(())
@@ -531,6 +561,7 @@ pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Err
         view_system: fields.view_system,
         endpoints: fields.endpoints,
         uses: fields.uses,
+        persist: fields.persist,
     })
 }
 
@@ -594,6 +625,7 @@ mod tests
                 view_system: false,
                 endpoints: "",
                 uses: "",
+                persist: Persist::Owner,
             }
         );
         assert_eq!(profile.requires().count(), 0);
@@ -695,9 +727,11 @@ mod tests
                     private_image = yes\n\
                     debug_opt_out = no\n\
                     sets = /system/tests/b.set /system/config/apps.set\n\
-                    view_system = yes\n";
+                    view_system = yes\n\
+                    persist = none\n";
         let profile = decode_str("server", text).unwrap();
         assert!(!profile.debug_opt_out);
+        assert_eq!(profile.persist, Persist::None);
         assert!(profile.view_system);
         assert_eq!(
             profile.sets().collect::<Vec<_>>(),
@@ -761,7 +795,7 @@ mod tests
     #[test]
     fn a_line_at_fault_refuses_the_profile_with_its_line()
     {
-        let cases: [(&str, usize, ErrorKind); 13] = [
+        let cases: [(&str, usize, ErrorKind); 14] = [
             ("leader = program /a\nmode = x\n", 2, ErrorKind::UnknownKey),
             (
                 "leader = program /a\nLeader = program /b\n",
@@ -788,6 +822,11 @@ mod tests
                 "leader = program /a\nstart = later\n",
                 2,
                 ErrorKind::Value("start"),
+            ),
+            (
+                "leader = program /a\npersist = disk\n",
+                2,
+                ErrorKind::Value("persist"),
             ),
             (
                 "leader = program /a\nmemory_max = 0M\n",
@@ -1164,7 +1203,8 @@ mod proofs
         step_from_any_state("restart_backoff", "x");
     }
 
-    /// [`step_from_any_state`] on the hangup grace and the private image.
+    /// [`step_from_any_state`] on the hangup grace, the private image and
+    /// the persistence.
     #[kani::proof]
     #[kani::unwind(17)]
     fn profile_step_holds_on_grace_and_image()
@@ -1174,6 +1214,9 @@ mod proofs
         step_from_any_state("private_image", "yes");
         step_from_any_state("private_image", "no");
         step_from_any_state("private_image", "x");
+        step_from_any_state("persist", "owner");
+        step_from_any_state("persist", "none");
+        step_from_any_state("persist", "x");
     }
 
     /// [`step_from_any_state`] on the debug and core opt-out.

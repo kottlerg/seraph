@@ -96,6 +96,7 @@ mod headroom;
 mod owners;
 mod profiles;
 mod rounds;
+mod scratch;
 mod service;
 mod stop;
 mod vfsd;

@@ -63,7 +63,8 @@ pub use wire::NsError;
 /// ([`client::PathWalk`]).
 pub const MAX_LOOKUP_PATH_LEN: usize = (syscall_abi::MSG_DATA_WORDS_MAX - 1) * 8;
 
-/// Whether a node is a directory or a regular file.
+/// What a node is: a directory, a regular file, or a rendezvous node (a
+/// socket or a FIFO) of a filesystem that holds them.
 ///
 /// The kernel layer holds no notion of directory or file; this
 /// distinction is server-private and surfaces to clients via
@@ -78,6 +79,30 @@ pub enum NodeKind
     /// A directory: `NS_LOOKUP`, `NS_READDIR`, `NS_STAT`, and the
     /// `MUTATE_DIR` labels.
     Dir = 1,
+    /// A socket: `NS_STAT` and `FS_CONNECT`.
+    Socket = 2,
+    /// A FIFO: `NS_STAT`, `FS_OPEN_FIFO_READ` and `FS_OPEN_FIFO_WRITE`.
+    Fifo = 3,
+}
+
+impl NodeKind
+{
+    /// Every kind, by its wire value.
+    pub const ALL: [Self; 4] = [Self::File, Self::Dir, Self::Socket, Self::Fifo];
+
+    /// The kind whose wire value is `word`; `None` for a value no kind has.
+    #[must_use]
+    pub const fn from_word(word: u64) -> Option<Self>
+    {
+        match word
+        {
+            0 => Some(Self::File),
+            1 => Some(Self::Dir),
+            2 => Some(Self::Socket),
+            3 => Some(Self::Fifo),
+            _ => None,
+        }
+    }
 }
 
 /// Attribute snapshot for a node, returned by `NS_STAT`.
@@ -2131,7 +2156,7 @@ mod tests
             ipc::IpcMessage::builder(0).word(2, 1).cap(5).cap(6).build(),
             ipc::IpcMessage::builder(0).word(2, 4).cap(5).build(),
             ipc::IpcMessage::builder(0)
-                .word(0, 2)
+                .word(0, NodeKind::ALL.len() as u64)
                 .word(2, 1)
                 .cap(5)
                 .build(),

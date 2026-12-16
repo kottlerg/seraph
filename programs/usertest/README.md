@@ -82,9 +82,16 @@ Before its testers, usertest checks the session view it leads. `/apps` lists exa
 plan file's key `APPS` names, the apps of the test profile's sets (`/system/config/apps.set` and the
 programs layer's test set `/system/tests/apps/programs/usertest.set`), `/settings` lists `common`
 and one entry per app, and a file is created, renamed, read and removed in
-`/files/usertest-view`, which crosses into the owner's storage. The view holds a read-only
-`/system` (`view_system = yes`) and, as a program leader's, a read-only `/programs`. The
-command-line testers make their fixture directories under `/files/usertest`.
+`/files/usertest-view`, which crosses into the owner's storage. The session's in-memory trees
+are checked too ([services/viewd/docs/tmpfs.md](../../services/viewd/docs/tmpfs.md)): a file made
+in `/temp` is absent from `/scratch` and one made in `/scratch` from `/temp`; `/temp` holds no
+`runtime`, and a file made in `/runtime` is absent from `/temp`; a socket bound in `/runtime`
+takes a connection by its path, answers a call on the binder's receive cap with the connection's
+nonzero badge, and reaches nobody once removed; and a FIFO made in `/runtime` carries bytes and a
+doorbell from its write end to its read end, and finds a new pipe at the open after an end
+closed it. The view holds a read-only `/system` (`view_system = yes`) and, as a program leader's,
+a read-only `/programs`. The command-line testers make their fixture directories under
+`/files/usertest`.
 
 ---
 
@@ -96,7 +103,8 @@ programs/usertest/
 ├── README.md
 └── src/
     ├── lib.rs    # plan file parsers, tester reconciliation, run bound (host-tested)
-    └── main.rs   # seed bootstrap + discovery + spawn loop + summary marker
+    ├── main.rs   # seed bootstrap + discovery + spawn loop + summary marker
+    └── tmpfs.rs  # the session's in-memory trees, sockets and FIFOs checked
 ```
 
 `usertest` ships no per-program testers itself. Each program under `programs/<name>/` may ship a

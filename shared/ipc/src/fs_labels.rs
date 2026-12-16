@@ -310,6 +310,63 @@ pub const FS_ADD_SESSION_ENDPOINT: u64 = 25;
 /// `FS_END_SESSION_ENDPOINT`.
 pub const FS_END_SESSION_ENDPOINT: u64 = 26;
 
+/// Make a socket node in a directory and bind its endpoint: the binder
+/// receives every connection made on the node.
+///
+/// Request: badge = parent-directory cap (must carry `MUTATE_DIR`),
+/// `label = FS_BIND | (name_len << 16)`, name bytes from word 0, as
+/// [`FS_MKDIR`] takes them. The driver makes the node and its endpoint,
+/// whose memory is charged with the directory's tree.
+///
+/// Reply (label `fs_errors::SUCCESS`): `data[0]` = entry kind (Socket),
+/// `caps[0]` = node cap on the socket, `caps[1]` = the endpoint's
+/// RECEIVE cap, which no other request hands out. The endpoint lives until
+/// the node is removed, which revokes every cap on it. Errors: as
+/// `services/fs/docs/fs-driver-protocol.md` § Label 27: `FS_BIND` lists
+/// them; a driver whose filesystem holds no socket answers
+/// `UNKNOWN_OPCODE`.
+pub const FS_BIND: u64 = 27;
+/// Connect to a socket: a SEND on the endpoint its binder receives on.
+///
+/// Request: badge = socket-node cap (must carry `WRITE`), empty body.
+/// Reply (label `fs_errors::SUCCESS`): `caps[0]` = a SEND with `GRANT`
+/// on the socket's endpoint, badged with a connection number the driver
+/// gives no other connection of the socket, never 0, so the binder tells
+/// its connections apart. Errors: as
+/// `services/fs/docs/fs-driver-protocol.md` § Label 28: `FS_CONNECT` lists
+/// them.
+pub const FS_CONNECT: u64 = 28;
+/// Make a FIFO node in a directory: a named pipe.
+///
+/// Request: identical shape to [`FS_MKDIR`]. Badge must carry
+/// `MUTATE_DIR`. The driver makes the node and its pipe, whose memory is
+/// charged with the directory's tree.
+///
+/// Reply: identical shape to [`FS_MKDIR`], `data[0]` = kind (Fifo).
+/// Errors: as `services/fs/docs/fs-driver-protocol.md` § Label 29:
+/// `FS_MKFIFO` lists them; a driver whose filesystem holds no FIFO answers
+/// `UNKNOWN_OPCODE`.
+pub const FS_MKFIFO: u64 = 29;
+/// Open a FIFO's read end: the caps of its pipe that a reader uses.
+///
+/// Request: badge = FIFO-node cap (must carry `READ`), empty body.
+/// Reply (label `fs_errors::SUCCESS`): `data[0]` = the ring's capacity in
+/// bytes, `caps[0]` = the ring page (`MAP` and `WRITE`), a
+/// `shmem::SpscHeader` and its ring, `caps[1]` = the data notification
+/// (`WAIT`), `caps[2]` = the space notification (`NOTIFY`), as
+/// `runtime/ruststd`'s pipes use them. An open that finds the pipe closed
+/// by either end makes the FIFO a new pipe first; the old one stays with
+/// the ends that hold it. Errors: as
+/// `services/fs/docs/fs-driver-protocol.md` § Label 30:
+/// `FS_OPEN_FIFO_READ` lists them.
+pub const FS_OPEN_FIFO_READ: u64 = 30;
+/// Open a FIFO's write end: as [`FS_OPEN_FIFO_READ`], with the badge
+/// carrying `WRITE`, and the reply's `caps[1]` the data notification
+/// (`NOTIFY`) and `caps[2]` the space notification (`WAIT`). Specified
+/// in `services/fs/docs/fs-driver-protocol.md` § Label 31:
+/// `FS_OPEN_FIFO_WRITE`.
+pub const FS_OPEN_FIFO_WRITE: u64 = 31;
+
 /// The operation of a per-session endpoint request, as [`ENDPOINT_TABLE`]
 /// admits it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

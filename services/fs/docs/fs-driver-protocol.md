@@ -29,6 +29,10 @@ this document covers the labels that remain fs-driver-specific:
 - `FS_REMOVE` — unlink a file or empty directory.
 - `FS_RENAME` — rename an entry within one directory.
 - `FS_TRUNCATE` — set a file's length.
+- `FS_BIND` / `FS_CONNECT` — make a socket in a directory, and connect
+  to one ([Sockets and FIFOs](#sockets-and-fifos)).
+- `FS_MKFIFO` / `FS_OPEN_FIFO_READ` / `FS_OPEN_FIFO_WRITE` — make a FIFO
+  in a directory, and open its read or write end.
 - `END_OF_DIR` — readdir terminator, reused by `NS_READDIR`.
 
 A driver runs as a separate process. After `FS_MOUNT` succeeds, the
@@ -43,7 +47,8 @@ driver dispatches incoming requests by their badge shape:
   [`shared/namespace-protocol/README.md`](../../../shared/namespace-protocol/README.md)
   § Badge shape). Per-node opcodes (`NS_*`, `FS_SESSION`, `FS_OPEN`, `FS_READ`,
   `FS_WRITE`, `FS_WRITE_MEMORY`, `FS_TRUNCATE`, `FS_CREATE`, `FS_REMOVE`,
-  `FS_MKDIR`, `FS_RENAME`) are dispatched by label.
+  `FS_MKDIR`, `FS_RENAME`, `FS_BIND`, `FS_CONNECT`, `FS_MKFIFO`,
+  `FS_OPEN_FIFO_READ`, `FS_OPEN_FIFO_WRITE`) are dispatched by label.
 - `badge != 0` with `OPEN_INSTANCE` set alone — open-cap request: the
   badge names one open the driver minted at [`FS_OPEN`](#label-18-fs_open),
   by a 54-bit id in bits 0..40 and 50..64.
@@ -1259,6 +1264,104 @@ empty and its old clusters are orphaned, as
 `new_len` until the v2 extend path lands), `OUT_OF_MEMORY` (the driver's
 heap cannot hold a buffer the directory-entry write or the chain's freeing
 needs).
+
+---
+
+## Sockets and FIFOs
+
+A socket and a FIFO are rendezvous nodes: they hold no bytes, and a
+directory lists them with their kinds, `NodeKind::Socket` and
+`NodeKind::Fifo`. Each holds kernel objects its server made for it: a
+socket an endpoint, a FIFO one pipe, a ring page that holds shmem's SPSC
+ring ([`shared/shmem/README.md`](../../../shared/shmem/README.md)) and two
+notifications, `data` (bytes came) and `space` (room came). The caps the
+labels below hand out are derived from those objects, and `FS_REMOVE` of
+the node revokes every one of them, so a removed name reaches nobody. A
+socket's cap carries at most `STAT` and `WRITE`, a FIFO's `STAT`,
+`READ` and `WRITE`; neither is a file, so `FS_OPEN`, `FS_READ`,
+`FS_WRITE` and the other file labels answer on them as on a directory.
+
+The view service's tmpfs backend serves these labels
+([services/viewd/docs/tmpfs.md](../../viewd/docs/tmpfs.md) § Sockets and
+FIFOs). A driver of an on-disk filesystem holds no rendezvous node and
+answers them `UNKNOWN_OPCODE`.
+
+---
+
+## Label 27: `FS_BIND`
+
+Make a socket. Badge = directory node cap with `MUTATE_DIR`.
+
+**Request**: as `FS_MKDIR`'s, `label` = `FS_BIND \| (name_len << 16)`
+and the name in `bytes(0, &name)`; it takes neither `FS_CREATE` flag.
+
+**Reply (success)**: `label = 0`, `data[0]` = `NodeKind` (= Socket),
+`caps[0]` = node cap for the socket, carrying the parent cap's rights
+narrowed to the socket's; `caps[1]` = a receive cap on the socket's
+endpoint. No other request hands out a receive cap on it: the binder
+alone answers the socket's connections.
+
+**Errors**: as `FS_MKDIR`'s, and `IO_ERROR` when the reply's caps cannot
+be made, the socket then removed again.
+
+---
+
+## Label 28: `FS_CONNECT`
+
+Connect to a socket. Badge = the socket's node cap with `WRITE`.
+
+**Request**: `label` = `FS_CONNECT` (28), no words, no caps.
+
+**Reply (success)**: `label = 0`, `caps[0]` = a send cap, with grant, on
+the socket's endpoint, badged with the connection's number. The number is
+not zero and the socket never repeats it, so the binder tells its
+connections apart by the badge its receive reports.
+
+**Errors**: `INVALID_ARGUMENT` (the node is not a socket),
+`INVALID_BADGE` (no live node), `NO_SPACE` (the socket's numbers are
+spent), `IO_ERROR` (the cap cannot be made; its number is spent).
+
+---
+
+## Label 29: `FS_MKFIFO`
+
+Make a FIFO, with its pipe. Same shape as `FS_MKDIR`.
+
+**Reply (success)**: `label = 0`, `data[0]` = `NodeKind` (= Fifo),
+`caps[0]` = node cap for the FIFO, carrying the parent cap's rights
+narrowed to the FIFO's.
+
+**Errors**: as `FS_MKDIR`'s.
+
+---
+
+## Label 30: `FS_OPEN_FIFO_READ` and Label 31: `FS_OPEN_FIFO_WRITE`
+
+Open the read or the write end of a FIFO's pipe. Badge = the FIFO's node
+cap with `READ` (label 30) or `WRITE` (label 31).
+
+**Request**: `label` = `FS_OPEN_FIFO_READ` (30) or
+`FS_OPEN_FIFO_WRITE` (31), no words, no caps.
+
+**Reply (success)**:
+
+| Field | Value |
+|---|---|
+| `data[0]` | The ring's capacity in bytes, a power of two |
+| `caps[0]` | The ring page, `MAP` and `WRITE`: an SPSC header, then the ring's bytes |
+| `caps[1]` | The notification this end waits on, `WAIT`: `data` for the read end, `space` for the write end |
+| `caps[2]` | The notification this end rings, `NOTIFY`: `space` for the read end, `data` for the write end |
+
+Every open of the pipe gets the same ring until an end sets its header's
+`closed` flag. The pipe is then spent: the next open of either end makes
+the FIFO a new pipe first, and revokes every cap of the spent one. An end
+that still maps the spent ring keeps its mapping, and its notifications
+answer no more.
+
+**Errors**: `INVALID_ARGUMENT` (the node is not a FIFO), `INVALID_BADGE`
+(no live node), the page refusals of [Refusals: memory, bounds, and
+failures](#refusals-memory-bounds-and-failures) for a new pipe's pages,
+`IO_ERROR` (the reply's caps cannot be made).
 
 ---
 

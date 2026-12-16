@@ -130,6 +130,16 @@ pub enum DriverOp
     Mkdir,
     /// `fs_labels::FS_RENAME`.
     Rename,
+    /// `fs_labels::FS_BIND`.
+    Bind,
+    /// `fs_labels::FS_CONNECT`.
+    Connect,
+    /// `fs_labels::FS_MKFIFO`.
+    Mkfifo,
+    /// `fs_labels::FS_OPEN_FIFO_READ`.
+    OpenFifoRead,
+    /// `fs_labels::FS_OPEN_FIFO_WRITE`.
+    OpenFifoWrite,
 }
 
 /// A namespace right as the gate's rights field holds it: the same bit.
@@ -199,7 +209,7 @@ const fn row(
 /// The stateless file labels are served on a node cap and on an open cap,
 /// with the rights the badge carries; `FS_CLOSE`, `FS_READ_MEMORY` and
 /// `FS_RELEASE_MEMORY` only on an open cap.
-const ROWS: [Row<DriverOp>; 23] = {
+const ROWS: [Row<DriverOp>; 28] = {
     use DriverOp as Op;
     let none = Count::exactly(0);
     let name = Count::between(0, NAME_WORDS);
@@ -416,6 +426,51 @@ const ROWS: [Row<DriverOp>; 23] = {
             Count::between(2, ALL_WORDS),
             none,
         ),
+        row(
+            Op::Bind,
+            fs_labels::FS_BIND,
+            LENGTH_MASK,
+            NODE,
+            mutate,
+            name,
+            none,
+        ),
+        row(
+            Op::Connect,
+            fs_labels::FS_CONNECT,
+            WHOLE_LABEL,
+            NODE,
+            write,
+            none,
+            none,
+        ),
+        row(
+            Op::Mkfifo,
+            fs_labels::FS_MKFIFO,
+            LENGTH_MASK,
+            NODE,
+            mutate,
+            name,
+            none,
+        ),
+        row(
+            Op::OpenFifoRead,
+            fs_labels::FS_OPEN_FIFO_READ,
+            WHOLE_LABEL,
+            NODE,
+            read,
+            none,
+            none,
+        ),
+        row(
+            Op::OpenFifoWrite,
+            fs_labels::FS_OPEN_FIFO_WRITE,
+            WHOLE_LABEL,
+            NODE,
+            write,
+            none,
+            none,
+        ),
     ]
 };
 
@@ -426,7 +481,7 @@ pub const TABLE: Table<DriverOp, DriverLayout> = Table::new(&ROWS);
 /// Every label [`TABLE`] serves: every request label a driver answers on
 /// its namespace endpoint. `FS_RELEASE_ACK` and `END_OF_DIR` are reply
 /// labels, never a driver's request.
-pub const LABELS: [u64; 19] = [
+pub const LABELS: [u64; 24] = [
     ns_labels::NS_LOOKUP,
     ns_labels::NS_STAT,
     ns_labels::NS_READDIR,
@@ -446,6 +501,11 @@ pub const LABELS: [u64; 19] = [
     fs_labels::FS_REMOVE,
     fs_labels::FS_MKDIR,
     fs_labels::FS_RENAME,
+    fs_labels::FS_BIND,
+    fs_labels::FS_CONNECT,
+    fs_labels::FS_MKFIFO,
+    fs_labels::FS_OPEN_FIFO_READ,
+    fs_labels::FS_OPEN_FIFO_WRITE,
 ];
 
 const _: () = core::assert!(
@@ -604,7 +664,8 @@ pub enum CreateOpen
     NewOrExisting,
 }
 
-/// The name of an `FS_CREATE`, `FS_REMOVE` or `FS_MKDIR`, the label's bits
+/// The name of an `FS_CREATE`, `FS_REMOVE`, `FS_MKDIR`, `FS_BIND` or
+/// `FS_MKFIFO`, the label's bits
 /// 16 to 31 bytes from byte 0, and how an `FS_CREATE` opens its file.
 ///
 /// # Errors
@@ -798,6 +859,66 @@ mod tests
         assert_eq!(
             admit(fs_labels::FS_RELEASE_ACK, open(rights::READ), 0, 0),
             Err(Refusal::UnknownLabel)
+        );
+    }
+
+    #[test]
+    fn rendezvous_labels_ask_their_rights_on_a_node_cap()
+    {
+        let bind = fs_labels::FS_BIND | (4 << 16);
+        assert_eq!(
+            admit(bind, node(rights::MUTATE_DIR), 1, 0),
+            Ok(DriverOp::Bind)
+        );
+        assert_eq!(
+            admit(bind, node(rights::WRITE), 1, 0),
+            Err(Refusal::MissingRight)
+        );
+        assert_eq!(
+            admit(
+                bind | fs_labels::CREATE_OPEN,
+                node(rights::MUTATE_DIR),
+                1,
+                0
+            ),
+            Err(Refusal::UnknownLabel)
+        );
+        let mkfifo = fs_labels::FS_MKFIFO | (4 << 16);
+        assert_eq!(
+            admit(mkfifo, node(rights::MUTATE_DIR), 1, 0),
+            Ok(DriverOp::Mkfifo)
+        );
+        assert_eq!(
+            admit(fs_labels::FS_CONNECT, node(rights::WRITE), 0, 0),
+            Ok(DriverOp::Connect)
+        );
+        assert_eq!(
+            admit(fs_labels::FS_CONNECT, node(rights::READ), 0, 0),
+            Err(Refusal::MissingRight)
+        );
+        assert_eq!(
+            admit(fs_labels::FS_CONNECT, open(rights::WRITE), 0, 0),
+            Err(Refusal::WrongKind)
+        );
+        assert_eq!(
+            admit(fs_labels::FS_OPEN_FIFO_READ, node(rights::READ), 0, 0),
+            Ok(DriverOp::OpenFifoRead)
+        );
+        assert_eq!(
+            admit(fs_labels::FS_OPEN_FIFO_READ, node(rights::WRITE), 0, 0),
+            Err(Refusal::MissingRight)
+        );
+        assert_eq!(
+            admit(fs_labels::FS_OPEN_FIFO_WRITE, node(rights::WRITE), 0, 0),
+            Ok(DriverOp::OpenFifoWrite)
+        );
+        assert_eq!(
+            admit(fs_labels::FS_OPEN_FIFO_WRITE, node(rights::WRITE), 1, 0),
+            Err(Refusal::WordCount)
+        );
+        assert_eq!(
+            named_of(DriverOp::Bind, bind, b"sock"),
+            Ok((&b"sock"[..], CreateOpen::No))
         );
     }
 

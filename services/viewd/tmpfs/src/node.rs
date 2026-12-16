@@ -10,20 +10,26 @@
 //! slot of its own in no directory: its header holds the kind `HOLD` and its
 //! generation, and words 5 to 7 its data page; its other words are 0.
 //!
-//! | Word | Live directory | Live file | Free slot |
-//! |---|---|---|---|
-//! | 0, the header | the kind (bits 0 to 7), the name's length (8 to 15), the generation (16 to 31), the parent's slot (32 to 47) | as a directory | the kind `FREE`, the generation its next node takes, bit 48 set when the slot is retired |
-//! | 1 | the entries it holds | the size in bytes | 0 |
-//! | 2, the links | the next and the previous sibling (bits 0 to 15, 16 to 31), the first and the last child (32 to 47, 48 to 63), each a slot plus one, 0 for none | the siblings | the next free slot plus one, in bits 0 to 15 |
-//! | 3 | the listing cursor: an index (bits 0 to 31) and the slot plus one it found (32 to 47) | the map's depth (bits 0 to 7) and its page (32 to 63) | 0 |
-//! | 4 | the name's hash | the name's hash | 0 |
-//! | 5 to 7 | 0 | at depth 1, the one data page (`data::slot_words`) | 0 |
-//! | 8 to 39 | the name, little-endian | the name | 0 |
+//! | Word | Live directory | Live file | Live socket or FIFO | Free slot |
+//! |---|---|---|---|---|
+//! | 0, the header | the kind (bits 0 to 7), the name's length (8 to 15), the generation (16 to 31), the parent's slot (32 to 47) | as a directory | as a directory | the kind `FREE`, the generation its next node takes, bit 48 set when the slot is retired |
+//! | 1 | the entries it holds | the size in bytes | the object's word 0 | 0 |
+//! | 2, the links | the next and the previous sibling (bits 0 to 15, 16 to 31), the first and the last child (32 to 47, 48 to 63), each a slot plus one, 0 for none | the siblings | the siblings | the next free slot plus one, in bits 0 to 15 |
+//! | 3 | the listing cursor: an index (bits 0 to 31) and the slot plus one it found (32 to 47) | the map's depth (bits 0 to 7) and its page (32 to 63) | the object's word 1 | 0 |
+//! | 4 | the name's hash | the name's hash | the name's hash | 0 |
+//! | 5 to 7 | 0 | at depth 1, the one data page (`data::slot_words`) | the object's words 2 to 4 | 0 |
+//! | 8 to 39 | the name, little-endian | the name | the name | 0 |
+//! | 40 and 41 | 0 | 0 | the object's words 5 and 6 | 0 |
+//!
+//! A socket or FIFO holds no entries, no data and no map, so its object
+//! (`crate::Object`) takes the words a directory or a file keeps those in,
+//! and the two words past the name.
 
-use crate::{Kind, NAME_MAX};
+use crate::{Kind, NAME_MAX, OBJECT_WORDS, Object};
 
-/// Words of one record.
-pub(crate) const NODE_WORDS: usize = 40;
+/// Words of one record: twelve fill a record page's 510 words, as forty
+/// would.
+pub(crate) const NODE_WORDS: usize = 42;
 
 const HEADER: usize = 0;
 const SIZE: usize = 1;
@@ -33,9 +39,24 @@ const HASH: usize = 4;
 /// The first of the three words of a depth-1 file's data page.
 pub(crate) const DIRECT: usize = 5;
 const NAME: usize = 8;
+/// The word past the name's.
+const NAME_END: usize = 40;
 
-// The name's words hold the longest name.
-const _: () = assert!((NODE_WORDS - NAME) * 8 >= NAME_MAX);
+/// The words of a rendezvous node's object, in order (the table above).
+const OBJECT_AT: [usize; OBJECT_WORDS] = [
+    SIZE,
+    AUX,
+    DIRECT,
+    DIRECT + 1,
+    DIRECT + 2,
+    NAME_END,
+    NAME_END + 1,
+];
+
+// The name's words hold the longest name, and the record holds the object's
+// last word.
+const _: () = assert!((NAME_END - NAME) * 8 >= NAME_MAX);
+const _: () = assert!(NAME_END + 2 == NODE_WORDS);
 
 /// The kind of a free or retired slot.
 const FREE: u64 = 0;
@@ -43,6 +64,8 @@ const DIR: u64 = 1;
 const FILE: u64 = 2;
 /// The kind of a hold: a copy of a file's page handed out, in no directory.
 const HOLD: u64 = 3;
+const SOCKET: u64 = 4;
+const FIFO: u64 = 5;
 /// The header bit of a retired slot: its generation is spent.
 const RETIRED: u64 = 1 << 48;
 
@@ -83,6 +106,8 @@ pub(crate) fn kind(rec: &[u64]) -> Option<Kind>
     {
         Some(DIR) => Some(Kind::Dir),
         Some(FILE) => Some(Kind::File),
+        Some(SOCKET) => Some(Kind::Socket),
+        Some(FIFO) => Some(Kind::Fifo),
         _ => None,
     }
 }
@@ -134,6 +159,8 @@ pub(crate) fn make(rec: &mut [u64], kind: Kind, name: &[u8], parent: u16, genera
     {
         Kind::Dir => DIR,
         Kind::File => FILE,
+        Kind::Socket => SOCKET,
+        Kind::Fifo => FIFO,
     };
     let header = with16(with16(kind, 16, generation), 32, parent);
     if let Some(w) = rec.get_mut(HEADER)
@@ -280,6 +307,28 @@ pub(crate) fn set_direct(rec: &mut [u64], words: [u64; 3])
     }
 }
 
+/// A rendezvous node's object.
+pub(crate) fn object(rec: &[u64]) -> Object
+{
+    let mut words = [0; OBJECT_WORDS];
+    for (word, &at) in words.iter_mut().zip(OBJECT_AT.iter())
+    {
+        *word = rec.get(at).copied().unwrap_or(0);
+    }
+    Object { words }
+}
+
+pub(crate) fn set_object(rec: &mut [u64], object: Object)
+{
+    for (&word, &at) in object.words.iter().zip(OBJECT_AT.iter())
+    {
+        if let Some(w) = rec.get_mut(at)
+        {
+            *w = word;
+        }
+    }
+}
+
 /// FNV-1a over `name`: the hash a lookup compares before the name.
 pub(crate) fn hash(name: &[u8]) -> u64
 {
@@ -333,7 +382,7 @@ pub(crate) fn named(rec: &[u64], name: &[u8], hash: u64) -> bool
 pub(crate) fn set_name(rec: &mut [u64], name: &[u8])
 {
     let name = name.get(..name.len().min(NAME_MAX)).unwrap_or_default();
-    if let Some(words) = rec.get_mut(NAME..)
+    if let Some(words) = rec.get_mut(NAME..NAME_END)
     {
         words.fill(0);
         for (word, chunk) in words.iter_mut().zip(name.chunks(8))
@@ -396,6 +445,31 @@ mod tests
         assert_eq!(out, name);
         assert_eq!(generation(&rec), 0);
         assert_eq!(kind(&rec), Some(Kind::Dir));
+    }
+
+    #[test]
+    fn a_rendezvous_object_keeps_apart_from_the_header_links_hash_and_name()
+    {
+        let mut rec = [0u64; NODE_WORDS];
+        let name = [b'n'; NAME_MAX];
+        make(&mut rec, Kind::Fifo, &name, 3, 5);
+        set_next(&mut rec, Some(1));
+        set_prev(&mut rec, Some(2));
+        let made = Object {
+            words: [!0, !1, !2, !3, !4, !5, !6],
+        };
+        set_object(&mut rec, made);
+        assert_eq!(object(&rec), made);
+        assert_eq!(kind(&rec), Some(Kind::Fifo));
+        assert_eq!((generation(&rec), parent(&rec)), (5, 3));
+        assert_eq!((next(&rec), prev(&rec)), (Some(1), Some(2)));
+        assert!(named(&rec, &name, hash(&name)));
+        // A rename rewrites the name's words alone.
+        set_name(&mut rec, b"m");
+        assert_eq!(object(&rec), made);
+        make(&mut rec, Kind::Socket, b"s", 0, 0);
+        assert_eq!(kind(&rec), Some(Kind::Socket));
+        assert_eq!(object(&rec).words, [0; OBJECT_WORDS]);
     }
 
     #[test]

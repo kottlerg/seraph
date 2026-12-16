@@ -38,8 +38,9 @@ use crate::{
 /// a message carries.
 const MAX_WORDS: usize = 2 + MSG_DATA_WORDS_MAX;
 
-/// The labels of the operations that change a tree or the mounts.
-const CHANGES: [u64; 9] = [
+/// The labels of the operations that change a tree or the mounts, and of
+/// the socket and FIFO operations, which need a right no app cap carries.
+const CHANGES: [u64; 14] = [
     fs::FS_CREATE,
     fs::FS_MKDIR,
     fs::FS_REMOVE,
@@ -49,6 +50,11 @@ const CHANGES: [u64; 9] = [
     fs::FS_TRUNCATE,
     fs::FS_MOUNT,
     fs::FS_UNMOUNT,
+    fs::FS_BIND,
+    fs::FS_CONNECT,
+    fs::FS_MKFIFO,
+    fs::FS_OPEN_FIFO_READ,
+    fs::FS_OPEN_FIFO_WRITE,
 ];
 
 /// Check the contract on `input`, read as up to [`MAX_WORDS`] little-endian

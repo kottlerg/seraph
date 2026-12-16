@@ -1031,10 +1031,11 @@ servers of a session's endpoints execute as built.
 ## Owners and Provisioning
 
 Implementation status: design intent; not yet implemented, and provisional until v0.13.0
-([#686](https://github.com/kottlerg/seraph/issues/686)). No owner holds storage today:
-sessiond derives each image profile's owner, but every session is an operator session with the
-system root. Each mitigation below is planned, under the Issue that builds
-it. [filesystem-layout.md](filesystem-layout.md) § Owners and
+([#686](https://github.com/kottlerg/seraph/issues/686)). Today sessiond derives each image profile's
+owner, vfsd makes that owner's directory under `/data/owners` on its first session, and sessiond
+holds the directory's root for each session without giving it to the leader; every session is still
+an operator session whose leader holds the system root. Each mitigation below is planned, under the
+Issue that builds it. [filesystem-layout.md](filesystem-layout.md) § Owners and
 [session-supervision.md](session-supervision.md) are authoritative for the mechanisms it names.
 
 **Attacker.** Another owner of the same machine: a session of one owner, its leader or any app it

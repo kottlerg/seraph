@@ -791,6 +791,11 @@ fn text_reading(bytes: &[u8]) -> Result<&str, Error>
     })
 }
 
+/// The index of the `endpoints` key, which [`profile_key`] gives and
+/// [`profile_finish_reading`] reads an interactive profile's refusal at;
+/// named so the model's refusal line follows the key order.
+const ENDPOINTS_KEY: usize = 13;
+
 /// The index in [`Fields::lines`] of the profile key `key`, in the
 /// README's order of the keys.
 fn profile_key(key: &str) -> Option<usize>
@@ -810,7 +815,7 @@ fn profile_key(key: &str) -> Option<usize>
         "debug_opt_out" => 10,
         "sets" => 11,
         "view_system" => 12,
-        "endpoints" => 13,
+        "endpoints" => ENDPOINTS_KEY,
         "uses" => 14,
         _ => return None,
     })
@@ -1085,7 +1090,10 @@ pub(crate) fn profile_finish_reading<'a>(
     }
     if !server && !fields.endpoints.is_empty()
     {
-        return fail(line(1).max(line(11)), ErrorKind::EndpointsNotServer);
+        return fail(
+            line(1).max(line(ENDPOINTS_KEY)),
+            ErrorKind::EndpointsNotServer,
+        );
     }
     if let (Some(max), Some(share)) = (fields.memory_max, fields.services_share)
         && max <= share

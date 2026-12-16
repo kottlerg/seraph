@@ -539,6 +539,11 @@ pub fn endpoint_reply(reply: &IpcMessage) -> Option<EndpointReply>
 #[cfg(test)]
 mod tests
 {
+    extern crate std;
+
+    use std::string::String;
+    use std::vec::Vec;
+
     use super::*;
     use crate::fs_errors;
     use crate::gate::Refusal;
@@ -619,6 +624,93 @@ mod tests
         assert_eq!(
             admit(&IpcMessage::new(FS_MOUNT), 0),
             Err(Refusal::UnknownLabel.code())
+        );
+    }
+
+    /// The per-session endpoint request seeds of the fuzz target `ipc`
+    /// (`fuzz/ipc/seeds/fs-endpoint-*` of a request label), each with its
+    /// file name, read as the target reads its input: the label, the caps
+    /// the shape word counts, and the data words.
+    fn endpoint_seeds() -> Vec<(String, IpcMessage)>
+    {
+        use crate::property::{MAX_INPUT, META_WORDS};
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/ipc/seeds");
+        let mut seeds = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap()
+        {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let bytes = std::fs::read(&path).unwrap();
+            let bytes = bytes.get(..MAX_INPUT).unwrap_or(&bytes);
+            let words: Vec<u64> = bytes
+                .chunks(8)
+                .map(|chunk| {
+                    let mut le = [0u8; 8];
+                    le.iter_mut().zip(chunk).for_each(|(dst, &src)| *dst = src);
+                    u64::from_le_bytes(le)
+                })
+                .collect();
+            let label = words.first().copied().unwrap_or(0);
+            if !name.starts_with("fs-endpoint-") || !ENDPOINT_LABELS.contains(&label)
+            {
+                continue;
+            }
+            let shape = words.get(1).copied().unwrap_or(0).to_le_bytes();
+            let caps = usize::from(shape[0]) % (crate::MSG_CAP_SLOTS_MAX + 1);
+            let mut msg =
+                IpcMessage::builder(label).words(0, words.get(META_WORDS..).unwrap_or_default());
+            for &cap in words.get(2..2 + caps).unwrap_or_default()
+            {
+                msg = msg.cap(cap);
+            }
+            seeds.push((name, msg.build()));
+        }
+        seeds
+    }
+
+    // Defect caught: a bump of `FS_LABELS_VERSION` that left a request
+    // seed on the old version, so the search started from the version
+    // refusal and never from the request paths the seed was written for.
+    // Each seed carries this build's version and passes the version check,
+    // apart from the one named `-old-version`, which carries the version
+    // before it and is refused for it.
+    #[test]
+    fn every_endpoint_request_seed_carries_this_version()
+    {
+        let seeds = endpoint_seeds();
+        let version = u64::from(crate::FS_LABELS_VERSION);
+        let mut decoded = [false; 2];
+        for (name, msg) in &seeds
+        {
+            let outcome = admit(msg, 0);
+            if name.ends_with("-old-version")
+            {
+                assert_eq!(msg.word(0), version - 1, "seed {name}");
+                assert_eq!(
+                    outcome,
+                    Err(fs_errors::LABEL_VERSION_MISMATCH),
+                    "seed {name}"
+                );
+                continue;
+            }
+            assert_eq!(msg.word(0), version, "seed {name} carries another version");
+            assert_ne!(
+                outcome,
+                Err(fs_errors::LABEL_VERSION_MISMATCH),
+                "seed {name}"
+            );
+            match outcome
+            {
+                Ok(EndpointRequest::Add { .. }) => decoded[0] = true,
+                Ok(EndpointRequest::End { .. }) => decoded[1] = true,
+                Err(_) =>
+                {}
+            }
+        }
+        assert_eq!(
+            decoded,
+            [true, true],
+            "no seed of an add or of an end decodes"
         );
     }
 

@@ -616,10 +616,12 @@ fn unmount_stale_mapping_phase(caps: &Caps)
 /// it ([`super::sessiond::assert_view_reresolved`]). The next death, within
 /// the budget's window, finds the budget spent: vfsd tears the mount down without the driver,
 /// [`OWNERS`] is its empty synthetic directory again, [`DATA_DIR`] is not
-/// found and none of [`DECOY_SPELLINGS`] resolves, sessiond refuses an open
-/// of a profile that uses owner storage, and a `MOUNT` at [`OWNERS`], which
+/// found and none of [`DECOY_SPELLINGS`] resolves, sessiond answers an open
+/// of a profile that uses owner storage with the `scratch` recovery console,
+/// its reply carrying `OPENED_RECOVERY`, and a `MOUNT` at [`OWNERS`], which
 /// vfsd refuses until the teardown ends, then succeeds on the same disk,
-/// which vfsd still holds, after which sessiond opens one again. svctest's
+/// which vfsd still holds, after which sessiond opens the operator profile
+/// again. svctest's
 /// cwd is set to [`OWNERS`] again.
 fn driver_death_phase(caps: &Caps)
 {

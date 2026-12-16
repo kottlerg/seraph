@@ -602,11 +602,12 @@ owns the wire shape. Once the forced unmount, and the teardown after the fs-driv
 spent restart budget, have removed the mount at `/data/owners`, sessiond must answer an
 `OPEN_SESSION` of the `operator` profile, which uses owner storage, within 10 s with a session of
 the services layer's recovery console, `scratch` (`recovery.remote`), its reply carrying
-`OPENED_RECOVERY`, whose leader echoes and writes and reads back a file of its in-memory `/files`;
-every other open of a named profile must reply `OPENED_ASKED`; a session of the operator profile
-opened before the forced unmount must be hung up, its relay giving an end its leader's `exit` did
-not; and once the data partition is mounted there again it must open one, whose leader echoes,
-within 10 s
+`OPENED_RECOVERY`, whose leader echoes and writes and reads back a file of its in-memory `/files`,
+and so must a second open beside it and an open of `needs-server`, whose required server uses owner
+storage too; every other open of a named profile must reply `OPENED_ASKED`; a session of the
+operator profile opened before the forced unmount must be hung up, its relay giving an end its
+leader's `exit` did not; and once the data partition is mounted there again it must open one, whose
+leader echoes, within 10 s
 ([sessiond](../sessiond/README.md)). `caps[14]` is a SEND on the same endpoint badged
 `SWAP_AUTHORITY`; the `vfsd_swap_partition` phase, which runs after the short-path phase, requires
 `UNAUTHORIZED` to `GET_SWAP_PARTITION` on `caps[4]` and `caps[5]`, and `LABEL_VERSION_MISMATCH` on

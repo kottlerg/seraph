@@ -31,6 +31,10 @@ use crate::runner::Phase;
 /// policy binds it to svctest's interface, with no rank.
 pub(super) const OPERATOR_PROFILE: &[u8] = b"operator";
 
+/// A profile image policy binds to svctest's interface that uses owner
+/// storage and requires the `required` server, which uses it too.
+const NEEDS_SERVER_PROFILE: &[u8] = b"needs-server";
+
 /// The private profile's rank `r` in the services layer's image policy; the
 /// operator profile takes none, so its sessions rank `RANK_SESSION` and their
 /// jobs `RANK_JOB`.
@@ -2038,7 +2042,8 @@ pub(super) fn assert_hung_up(session: Session, phase: &str)
 /// console, the services layer's `scratch` (image policy's
 /// `recovery.remote`), its reply saying so (`sl::OPENED_RECOVERY`): its
 /// leader runs and keeps a file of its owner's storage in memory, and a
-/// second open beside it is answered so too. A session
+/// second open beside it, and an open of `needs-server`, whose required
+/// server waits for the mount too, are answered so too. A session
 /// of the operator profile opened before the notice reached sessiond is ended
 /// by its leader's exit or by its hangup, and an `OWNERS_ABSENT` refusal is
 /// of an open the loss overtook.
@@ -2091,6 +2096,26 @@ pub(super) fn assert_recovery_console(caps: &Caps, phase: &str)
         "{phase}: an open without /data/owners started the operator profile"
     );
     again.close(phase);
+    // The owners' absence comes before a requirement: a profile whose
+    // required server waits for /data/owners too is answered with the
+    // recovery console, never refused NOT_READY.
+    let dependent = Session::try_open_under(
+        operator,
+        nonce(operator, phase),
+        NEEDS_SERVER_PROFILE,
+        phase,
+    )
+    .unwrap_or_else(|(label, code)| {
+        panic!(
+            "{phase}: OPEN_SESSION of needs-server without /data/owners replied {label:#x} ({code})"
+        )
+    });
+    assert_eq!(
+        dependent.opened,
+        sl::OPENED_RECOVERY,
+        "{phase}: an open of needs-server without /data/owners started needs-server"
+    );
+    dependent.close(phase);
     session.close(phase);
     std::os::seraph::log!("{phase}: sessiond opens the recovery console without /data/owners");
 }

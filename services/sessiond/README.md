@@ -50,10 +50,11 @@ until that profile's session has started. An interface opens a profile by name: 
 refused `PROFILE_REFUSED` when image policy binds no open profile of that name to the interface's id
 (`console` for the `sessiond.console` seed, `remote` for `sessiond.operator`), and `NOT_READY` while
 a profile it `requires` has no started session. A profile that uses owner storage, opened while no
-mount is at `/data/owners`, is answered with a session of the interface's recovery console, the
-profile image policy's `recovery.<id>` line names, and the reply's `data[1]` says so
-(`OPENED_RECOVERY`); sessiond logs `session <slot> of profile <recovery> opened as the recovery
-console in place of <profile>`, and each start `session <slot> of profile <name> started`.
+mount is at `/data/owners`, is answered, whatever its requirements, with a session of the
+interface's recovery console, the profile image policy's `recovery.<id>` line names, and the reply's
+`data[1]` says so (`OPENED_RECOVERY`); sessiond logs
+`session <slot> of profile <recovery> opened as the recovery console in place of <profile>`, and
+each start `session <slot> of profile <name> started`.
 
 The test recipe `rootfs/system/config/svcmgr/tests/sessiond.svc`, which `mkdisk --svctest` and
 `mkdisk --ubench` stage over this one with the services layer's profiles and image policy from

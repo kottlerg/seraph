@@ -435,8 +435,11 @@ impl Sessiond
     }
 
     /// What a session of the profile `profile` waits for before it starts:
-    /// `None` when each profile it requires has a started session and the
-    /// owner storage it uses is present.
+    /// `None` when the owner storage it uses is present and each profile it
+    /// requires has a started session. The owner storage is asked first, so
+    /// an open of a profile that uses it is answered with the recovery
+    /// console while no mount is at `/data/owners`, whatever its
+    /// requirements, which wait for the mount too when they use it.
     fn waits(&self, tables: &Tables, profile: usize) -> Option<Waits>
     {
         let Some(record) = self.loaded.records.get(profile)
@@ -444,13 +447,13 @@ impl Sessiond
         {
             return Some(Waits::Requirement);
         };
-        if !tables.may_start(&record.requires, OwnerStorage::Unused)
-        {
-            Some(Waits::Requirement)
-        }
-        else if !tables.may_start(&[], record.owner_storage)
+        if !tables.may_start(&[], record.owner_storage)
         {
             Some(Waits::OwnerStorage)
+        }
+        else if !tables.may_start(&record.requires, OwnerStorage::Unused)
+        {
+            Some(Waits::Requirement)
         }
         else
         {

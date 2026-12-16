@@ -228,11 +228,12 @@ profile to the authority its processes receive, stay in sessiond and out of ever
 - **Opening a session.** An interface asks sessiond to open a session of a profile and hands it
   the caps the leader's standard streams take (the terminal's pipe caps; later a PTY's subordinate
   end, or a compositor's client caps) and a POST cap on an event queue of the interface's own.
-  sessiond opens only a profile image policy binds to that interface, and refuses and logs any
-  other open. It opens no session while memmgr's pressure level reads `CRITICAL`: a session
-  opened then is a fresh candidate oomd stops before any service, so an interface that reopened
-  its stopped session would undo the stop. The interface waits for the level to change and asks
-  again. The exchange and its wire format are
+  sessiond opens only a profile image policy binds to that interface or, in such a profile's place
+  while no mount is at `/data/owners`, the interface's recovery console (§ Session end), and
+  refuses and logs any other open. It opens no session while memmgr's pressure level reads
+  `CRITICAL`: a session opened then is a fresh candidate oomd stops before any service, so an
+  interface that reopened its stopped session would undo the stop. The interface waits for the
+  level to change and asks again. The exchange and its wire format are
   [sessiond IPC Interface](../services/sessiond/docs/ipc-interface.md)'s.
 - **Who may open.** Opening a session is itself an authority: a seed-only name sessiond provides,
   which svcmgr seeds only to the interfaces whose recipes name it, the terminal in the default

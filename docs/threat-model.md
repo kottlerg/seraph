@@ -175,6 +175,13 @@ service executes as built, since procmgr verified it.
   word count or capability count no row admits is refused with one reply, and its capabilities
   deleted, so a label of one endpoint sent on the other is refused as one it does not serve
   ([ipc-design.md](ipc-design.md) § Request Contract).
+- The view service checks every request on its two endpoints against one constant table,
+  `viewd_labels::TABLE`, through the same gate before any handler runs: the namespace endpoint
+  serves only the namespace protocol, and the request endpoint only `INIT`, on the badge of
+  sessiond's SEND, and `RESOLVE_COMMAND`, on a resolver's, so a request on the wrong endpoint is
+  refused `REQUEST_REFUSED`, and an `INIT` after one that succeeded is refused `ALREADY_INIT`
+  ([services/viewd/docs/ipc-interface.md](../services/viewd/docs/ipc-interface.md);
+  `services/viewd`).
 - sessiond answers the stop calls on a stop endpoint of its own, on which the only SENDs are those
   svcmgr's stop-source list hands a stop-authority holder, received by one thread that takes no
   lock but that of sessiond's tables, which no thread holds across a call, and calls only procmgr
@@ -324,7 +331,9 @@ service executes as built, since procmgr verified it.
   device record, a stop source's candidates, procmgr's process and child list entries, a PCI
   function word, a `MINT_CLASS_SEND` request's class name, an input event word, the reason a
   `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's three tables, procmgr's
-  app and handle tables and a filesystem driver's `ENDPOINT_TABLE` (`shared/ipc/src/gate.rs`), a
+  app and handle tables, a filesystem driver's `ENDPOINT_TABLE` and the view service's
+  `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view service's decode of its `INIT` and
+  `RESOLVE_COMMAND` requests and sessiond's and a resolver's of their answers (`viewd_labels`), a
   filesystem driver's decode of `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT`
   (`fs_labels::decode_endpoint`) and vfsd's of their reply (`fs_labels::endpoint_reply`), and the
   decoders inside the syscall wrappers: a creator's bootstrap round, its positional slots, its named
@@ -953,7 +962,7 @@ servers of a session's endpoints execute as built.
   down a job, each accepted only as a node of the view service's own verified backend; `/temp` and
   `/runtime` never pass across an app boundary; a working directory passes only when its path is in
   the child's view, under `/scratch` only within the job, and never under `/self`
-  (`shared/namespace-protocol`, and the view service's component, which #2141 adds;
+  (`shared/namespace-protocol`, and `services/viewd`, which composes the session's view as built;
   [#2140](https://github.com/kottlerg/seraph/issues/2140),
   [#2141](https://github.com/kottlerg/seraph/issues/2141),
   [#2144](https://github.com/kottlerg/seraph/issues/2144)).
@@ -962,20 +971,22 @@ servers of a session's endpoints execute as built.
   path ([application-model.md](application-model.md) § Grants; `services/sessiond`;
   [#2145](https://github.com/kottlerg/seraph/issues/2145),
   [#2155](https://github.com/kottlerg/seraph/issues/2155)).
-- Per-session revocation: vfsd, every fs driver, logd and each server session serve a session on an
-  endpoint made for it, whose original sessiond or vfsd revokes at the session's end
-  ([capability-model.md](capability-model.md) § Per-session endpoint pattern; `services/sessiond`,
-  `services/vfsd`, `services/fs/fat`, `services/logd`;
+- Per-session revocation: vfsd, every fs driver, logd, the view service and each server session
+  serve a session on an endpoint made for it, whose original sessiond or vfsd revokes at the
+  session's end ([capability-model.md](capability-model.md) § Per-session endpoint pattern;
+  `services/sessiond`, `services/vfsd`, `services/fs/fat`, `services/logd`, `services/viewd`;
   [#2137](https://github.com/kottlerg/seraph/issues/2137),
-  [#2159](https://github.com/kottlerg/seraph/issues/2159)). sessiond's endpoints to vfsd and vfsd's
-  to fatfs are built ([services/sessiond/README.md](../services/sessiond/README.md);
+  [#2159](https://github.com/kottlerg/seraph/issues/2159)). sessiond's endpoints to vfsd and to the
+  view service, and vfsd's to fatfs, are built
+  ([services/sessiond/README.md](../services/sessiond/README.md);
   [namespace-composition.md](../services/vfsd/docs/namespace-composition.md) § Per-session driver
   endpoints).
 - The budget split: a session's services and the servers' records for it are charged to a services
   node whose share the jobs node cannot take, as built for the nodes, which sessiond makes from the
-  profile's `memory_max` and `services_share` (`services/sessiond`;
-  [services/sessiond/README.md](../services/sessiond/README.md)); planned, the session services
-  charged to it ([#2141](https://github.com/kottlerg/seraph/issues/2141)).
+  profile's `memory_max` and `services_share`, and for the view service, which sessiond creates in
+  the services node and refuses at load for a profile with no finite `memory_max` above its
+  `services_share` (`services/sessiond`;
+  [services/sessiond/README.md](../services/sessiond/README.md)).
 - Code no key signed runs only as an agent of an entry that declares `runs-unsealed`, in a process
   tree its profile flags, under its creator's view (`services/procmgr`;
   [#2158](https://github.com/kottlerg/seraph/issues/2158)).
@@ -1006,9 +1017,9 @@ servers of a session's endpoints execute as built.
   reader on its short values and its one step, each profile, policy and grants line from any state
   on each outcome of its value, an ask after any ask, the leader's words, and the profile's end
   check.
-- Each other decoder the planned mitigations add (the new requests of procmgr, sessiond, vfsd,
-  logd and the view service) lands with its property, seeds, fuzz target and proof harnesses in
-  the Issue that builds it.
+- Each other decoder the planned mitigations add (the new requests of procmgr, sessiond, vfsd
+  and logd) lands with its property, seeds, fuzz target and proof harnesses in the Issue that
+  builds it.
 
 **Gaps.**
 

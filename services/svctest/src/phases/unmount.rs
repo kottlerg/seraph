@@ -611,8 +611,8 @@ fn unmount_stale_mapping_phase(caps: &Caps)
 /// meanwhile, and the file open on the dead driver fails with
 /// `StaleNetworkFileHandle`. A session of the operator profile, opened before
 /// the first death, walks into its owner's storage through its view after
-/// it ([`super::sessiond::assert_view_reresolved`]). The next death, within the budget's window,
-/// finds the budget spent: vfsd tears the mount down without the driver,
+/// it ([`super::sessiond::assert_view_reresolved`]). The next death, within
+/// the budget's window, finds the budget spent: vfsd tears the mount down without the driver,
 /// [`OWNERS`] is its empty synthetic directory again, [`DATA_DIR`] is not
 /// found and none of [`DECOY_SPELLINGS`] resolves, sessiond refuses an open
 /// of a profile that uses owner storage, and a `MOUNT` at [`OWNERS`], which

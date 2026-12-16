@@ -45,7 +45,7 @@ use namespace_protocol::{NamespaceRights, NodeId};
 use crate::tree::Viewd;
 
 /// The threads that receive on the namespace endpoint: one walk may wait on
-/// a forward for up to [`tree::FORWARD_TIMEOUT_MS`] while the other serves.
+/// a forward for up to [`walk::CALL_TIMEOUT_MS`] while the other serves.
 const NAMESPACE_THREADS: usize = 2;
 
 /// The rights of the leader's root: every right a node of the view can

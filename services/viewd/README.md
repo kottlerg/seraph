@@ -11,7 +11,9 @@ command name to the app that exports it.
 sessiond creates one view service for each session, in the session's services node and before the
 session's leader, with the session's vfsd root as its namespace root
 ([Session Supervision](../../docs/session-supervision.md) § A session's services). It serves two
-endpoints, apart:
+endpoints, apart, which sessiond makes for it and whose originals sessiond keeps, so the session's
+end revokes every capability minted on them
+([Session Supervision](../../docs/session-supervision.md) § Per-session endpoints):
 
 - **The request endpoint.** sessiond's `INIT` names the session's sets, the profile's view flags
   and the owner root; the view service reads and composes the sets and answers with the leader's
@@ -25,9 +27,9 @@ Every request on either endpoint passes the request gate on one table,
 `ipc::viewd_labels::TABLE`; a request whose operation the other endpoint serves is refused as of
 the wrong kind.
 
-The view holds `/apps`, `/commands`, `/files` and `/settings`, with `/system` and `/programs` read-only
-for the profiles that set the operator option. The composition rules, the tree, its storage mapping
-and the forwarded walks are [docs/view.md](docs/view.md)'s.
+The view holds `/apps`, `/commands`, `/files` and `/settings`, with `/system` and `/programs`
+read-only for the profiles that set the operator option. The composition rules, the tree, its
+storage mapping and the forwarded walks are [docs/view.md](docs/view.md)'s.
 
 ---
 
@@ -40,7 +42,7 @@ viewd/
 ├── compose/               # The composition of a session's sets and its storage paths (host-tested)
 │   ├── Cargo.toml
 │   └── src/
-│       ├── lib.rs         # Composer, View, the notices, the qualified names, the store and settings paths
+│       ├── lib.rs         # Composer, View, the notices, the qualified names, the storage paths
 │       └── tests.rs       # The composition rules and the storage mapping
 ├── docs/
 │   ├── ipc-interface.md   # The endpoints, INIT, RESOLVE_COMMAND, the namespace labels, the replies
@@ -68,12 +70,12 @@ viewd/
 
 ## Testing
 
-`compose/` is host-tested: the composition rules (the first root owns an identifier, a second
-seal hash refuses it, a shared command is listed only under qualified names, the bounds) and the
-storage mapping of `/settings/<identifier>`. The request decoders and the gate table are
-`shared/ipc/src/viewd_labels.rs`'s, with their property, the fuzz target's seeds, the replay test and
-Kani proofs ([shared/ipc/README.md](../../shared/ipc/README.md)). A boot exercises the service through
-sessiond, which creates it for every session.
+`compose/` is host-tested: the composition rules (the first root owns an identifier, a second seal
+hash refuses it, a shared command is listed only under qualified names, the bounds) and the storage
+mapping of `/settings/<identifier>`. The request decoders and the gate table are
+`shared/ipc/src/viewd_labels.rs`'s, with their property, the fuzz target's seeds, the replay test
+and Kani proofs ([shared/ipc/README.md](../../shared/ipc/README.md)). A boot exercises the service
+through sessiond, which creates it for every session.
 
 ---
 

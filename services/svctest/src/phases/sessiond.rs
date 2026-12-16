@@ -660,13 +660,14 @@ impl Session
 ///   once, and each ends on its leader's exit.
 /// - A leader finds by name the two capabilities the services layer's
 ///   sessiond serves every leader in its named rounds, a Notification and an
-///   `EventQueue` (`HOLD_NOTIFICATION_NAME`, `HOLD_QUEUE_NAME`), and its
-///   session's vfsd root (`VFSD_ROOT_NAME`), and no longer holds its creator
+///   `EventQueue` (`HOLD_NOTIFICATION_NAME`, `HOLD_QUEUE_NAME`), its
+///   session's vfsd root (`VFSD_ROOT_NAME`) and its view service's resolver
+///   (`viewd_labels::RESOLVER_NAME`), and no longer holds its creator
 ///   endpoint once its rounds have ended.
 /// - A session sessiond opened has a vfsd endpoint of its own: a copy of
-///   its vfsd root (`HOLD_ROOTS`) serves vfsd's tree, and it, and a node
-///   reached through it, are dead once the session has ended
-///   ([`vfsd_roots`]).
+///   its vfsd root (`HOLD_ROOTS`) serves vfsd's tree, and it, a node
+///   reached through it, and the copies of its owner root, its view's root
+///   and its resolver are dead once the session has ended ([`vfsd_roots`]).
 /// - A session's view, as `HOLD_ROOTS` copies its root and its view
 ///   service's resolver, lists what its profile gives it, answers an entry
 ///   it does not hold not found, and refuses a request on the endpoint of

@@ -234,7 +234,6 @@ fn checkpoint_request(caps: &[u64]) -> IpcMessage
         .build()
 }
 
-/// The phase; see the module documentation.
 /// While the held captures keep the other senders' places, a request on a
 /// cap that is no verified-index handle gets its own refusal, never `BUSY`:
 /// procmgr checks the handle of `READ_MEMBER` and of `TRUST_EXTEND` before
@@ -309,6 +308,7 @@ fn refused_before_admission(handle: u64, views: Views)
     }
 }
 
+/// The phase; see the module documentation.
 fn capture_bound_phase(caps: &Caps)
 {
     let authority = caps.debug_authority;

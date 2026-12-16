@@ -121,9 +121,22 @@ storage:
 it posts `HANGUP_CODE` to the leader through procmgr's `INTERRUPT`, and ends the session once its
 profile's `hangup_grace` has passed.
 
+Where image policy admits provisioning statements (its `machine-config` line,
+[docs/configuration.md](docs/configuration.md) § Image policy), each session's open first opens
+the statement under `/data/machine/config` with procmgr's `OPEN_INDEX` and builds the session's
+process tree's anchor set from its machine trust directory with `TRUST_EXTEND`, charged to the
+session's node (`src/trust.rs`); the tree creator its reply carries is the creator of the session's
+view service and leader, and sessiond releases it at the session's end. It holds the statement open
+until the view service answers `INIT`, at most `INDEX_HANDLES_PER_PROCESS` (2) opens at once, a
+third waiting for one to close, and raises the machine-set mark to the `sequence` the answer
+carries. A refused statement or `TRUST_EXTEND` is logged, and the session runs on the session
+creator with the image's sets alone
+([docs/session-supervision.md](../../docs/session-supervision.md) § The machine scope).
+
 Each session has a view service of its own ([services/viewd/README.md](../viewd/README.md);
 [docs/session-supervision.md](../../docs/session-supervision.md) § A session's services), which
-sessiond creates on the session creator once the session's vfsd root is minted, contained, in the
+sessiond creates on the session's tree creator, or on the session creator for a session without
+the machine scope, once the session's vfsd root is minted, contained, in the
 session's services node and from `/system/services/viewd` (`src/view.rs`). sessiond creates its
 four endpoints, the request endpoint, the namespace endpoint, the tmpfs endpoint and the apps
 endpoint, and keeps their originals; gives it the request endpoint's RECV and the namespace, tmpfs
@@ -135,7 +148,9 @@ session-scratch node under the jobs node, with a max of `sessiond_config::launch
 of the jobs node's (`src/scratch.rs`), which it releases with the session's other nodes. The
 opening thread then sends `INIT`, with the profile's sets and view flags, charge-only handles of
 the session-scratch node and the jobs node, and a copy of the owner root, or, for a profile with
-`persist = none`, no owner root and `VIEW_OWNER_IN_MEMORY`, bounded by `INIT_TIMEOUT_MS`
+`persist = none`, no owner root and `VIEW_OWNER_IN_MEMORY`, and, when the session holds the machine
+scope, `VIEW_MACHINE_SET` with a copy of the statement's verified-index handle and the machine-set
+mark, bounded by `INIT_TIMEOUT_MS`
 from the view service's start: the root its answer carries is the leader's namespace root, and a
 SEND on the request endpoint, badged as a resolver, is the leader's `viewd.resolver`, which a
 program leader's rounds carry after its vfsd root. A view service not made or not answering refuses
@@ -283,7 +298,7 @@ sessiond/
 │       ├── lib.rs         # FILE_MAX, Error, the formats' alphabet
 │       ├── value.rs       # The value forms: name, list, decimal, size, time, yes or no
 │       ├── profile.rs     # The profile decoder: Profile, its line step and its end check
-│       ├── policy.rs      # The image policy decoder, check_profile, the shutdown grace clamp
+│       ├── policy.rs      # The image policy decoder, check_profile, grace clamp, machine-config
 │       ├── grants.rs      # The image grants decoder: Grants, its line step, an entry's grant
 │       ├── endpoints.rs   # The endpoints and uses fields: rights, declared and used entries
 │       ├── set.rs         # The rules over the set of profiles, the boot profiles' start order
@@ -312,6 +327,7 @@ sessiond/
 │   ├── scratch.rs         # The session-scratch node under the jobs node, its charge handles
 │   ├── service.rs         # The sessions' open, boot and restart paths, shutdown, deaths, owners
 │   ├── stop.rs            # The list and stop paths of the stop thread
+│   ├── trust.rs           # The machine scope: the statement's open, TRUST_EXTEND, the set's mark
 │   ├── vfsd.rs            # The session minter: each session's endpoint and root, its end, owners
 │   └── view.rs            # Each session's view service: endpoints, round, INIT, RESOLVE_APP, end
 └── table/                 # Slot tables, candidate keys, the paging of the list (host-tested)

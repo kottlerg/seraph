@@ -40,7 +40,8 @@ Elsewhere:
 
 § Today states the system as built. Elsewhere, what the code builds today is stated as fact (the
 procmgr mechanism of § procmgr Mechanism but the tree attributes of its last item other than the
-job-root mark, the no-opt-out mark and the private-image attribute, the attribution to a session's
+job-root mark, the no-opt-out mark, the anchor set and the private-image attribute, the machine
+scope of § The machine scope, the attribution to a session's
 nodes, the profiles and image policy sessiond reads, the sessions it starts as they name, each
 session's view service, the stop sources, oomd's order and the test profile), and the parts below
 state design intent, not yet implemented, each under the Issue that builds it; the PR that builds a
@@ -97,6 +98,9 @@ only interface through which a person starts a program:
   sessiond installs the view's root as the leader's before the start, and the leader receives the
   view service's resolver by name (`viewd.resolver`). The view service's death hangs up its
   session (§ Session end).
+- Where image policy admits provisioning statements, each session's process tree is given the
+  machine roots of the statement under `/data/machine/config/`, and its view service composes the
+  machine set after the profile's sets (§ The machine scope).
 - The shell starts each external command with std `Command`: a job of the session, whose process
   handle the shell holds as its creator ([programs/shell/README.md](../programs/shell/README.md)).
 - An interface's death ends its sessions at once (§ Session end). pwrmgr's shutdown step posts
@@ -322,6 +326,35 @@ session's end; no revoke waits on the server the endpoint reaches.
 - **At the session's end** sessiond revokes the originals it holds and tells vfsd and logd; vfsd
   revokes the fs-driver endpoints it created for the session; logd drains the session's endpoint
   before sessiond destroys it.
+
+---
+
+## The machine scope
+
+When image policy admits provisioning statements (`machine-config = admit`,
+[services/sessiond/docs/configuration.md](../services/sessiond/docs/configuration.md) § Image
+policy), sessiond gives each session's process tree the machine scope as the session opens
+([Signing](signing.md) § Scopes). It opens the statement under `/data/machine/config/` with
+procmgr's `OPEN_INDEX`, naming the admitted pins and image policy's two counts, and asks
+`TRUST_EXTEND` on its session creator for the tree's anchor set from the statement's machine trust
+directory, passing a copy of the verified-index handle and a charge-only handle to the session's
+node, to which the set is charged. sessiond creates the session's view service and its leader, a
+program or an app, on the tree creator `TRUST_EXTEND` replies, so each process of the tree verifies
+apps against the boot store with the set; the other session-creator requests (`CONFIGURE_TREE`, the
+view installer) stay on the session creator. It keeps the tree creator for the session's life and
+releases it (`RELEASE_TREE_CREATOR`) at the session's end. Every session is given the machine
+directory; the profile rule that withholds a scope is #2148's.
+
+sessiond passes the view service the handle in `INIT`, with the highest machine-set `sequence` a
+view service has reported this boot, and closes the handle once `INIT` is answered. The view
+service reads the machine set through the handle, refuses and logs a set below that mark,
+composing none of its apps, and replies the `sequence` it accepted, to which sessiond raises the
+mark ([services/viewd/docs/view.md](../services/viewd/docs/view.md)); sessiond compares a number and
+parses no trust material. A process holds at most `INDEX_HANDLES_PER_PROCESS` (2) verified-index
+handles ([limits.md](limits.md)), so a session's open holds one of two permits from `OPEN_INDEX` to
+`INIT`'s reply, and a third open waits for one. A statement procmgr refuses, or a refused
+`TRUST_EXTEND`, is logged, and the session runs on the boot store alone: its creates are made on the
+session creator and its view composes no machine set.
 
 ---
 

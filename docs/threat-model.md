@@ -846,36 +846,39 @@ binds the bootloader to the firmware's db ([signing.md](signing.md) § Secure Bo
 **Mitigations.** Every object carries a composite Ed25519 and ML-DSA-65 signature over its hash,
 roles, name, architecture and security version; the bootloader verifies the kernel and every bundle
 entry, and procmgr every image it creates and every file a reader asks it to, in the one role the
-reader names, each on a copy no other process can write, with one exit on failure and no
-fallback ([signing.md](signing.md) § Which Stage Verifies What, § Verification, § Verifier
-Discipline). A signing key may sign only what every link of its chain allows, a chain of at most
-three keys, a root, at most one intermediate and the signing key, each certificate's identifier
-prefix under its issuer's and a certificate with a prefix holding the app role alone, and a
-revoked key id at any link refuses the record ([signing.md](signing.md) § Certificate Format,
-Chains). An identifier prefix on an app-only certificate keeps the key to its party's identifiers in
-the seals it signs: `shared/objsig` passes over a record whose chain's prefixes exclude the seal's
-identifier or a group (`objsig::app::verify_seal`), and procmgr verifies seals so at a reader's
-request and at a create from an app ([signing.md](signing.md) § Seals and Sets). The machine's
-security floor is kept in firmware storage and raised, a bound on the running system only where the
-firmware confines that storage from it ([signing.md](signing.md) § Trust Store, The effective lock),
-and the enrolled trust store changes only by a request signed in the enrolment role or confirmed at
-the console ([signing.md](signing.md) § Rollback Floor, § Trust Store). The boot runs under the
-stricter of the lock in the enrolled store and the built-in store's, read once the floor check has
-passed and before any trust request, and the variable's lock loosens only under the store's
-`lock_root` for one `machine_id` and `generation`; the enrolled store holds root pins, each key in a
-key file on the ESP used only when its SHA-512 equals the pin, so a deleted key file denies its root
-and blocks no signed revocation ([signing.md](signing.md) § Trust Store). The code is
-`shared/objsig` (the formats and the verifier), `shared/crypto` (the primitives),
-`core/boot/src/main.rs`, `core/boot/src/rollback.rs`, `core/boot/src/enrolment.rs`,
-`core/boot/src/secure_boot.rs`, `services/procmgr/src/image.rs`, `services/procmgr/src/app_read.rs`
-and `services/procmgr/src/app_create.rs`.
+reader names, each on a copy no other process can write, with one exit on failure and no fallback
+([signing.md](signing.md) § Which Stage Verifies What, § Verification, § Verifier Discipline). A
+signing key may sign only what every link of its chain allows, a chain of at most three keys, a
+root, at most one intermediate and the signing key, each certificate's identifier prefix under its
+issuer's and a certificate with a prefix holding the app role alone, and a revoked key id at any
+link refuses the record ([signing.md](signing.md) § Certificate Format, Chains). An identifier
+prefix on an app-only certificate keeps the key to its party's identifiers in the seals it signs:
+`shared/objsig` passes over a record whose chain's prefixes exclude the seal's identifier or a group
+(`objsig::app::verify_seal`), and procmgr verifies seals so at a reader's request and at a create
+from an app ([signing.md](signing.md) § Seals and Sets). A machine root counts for the app role
+alone, and only in the process trees given it: procmgr builds a tree's anchor set once, on
+sessiond's `TRUST_EXTEND`, from trust files of a provisioning statement it verified in the
+machine-configuration role under an admitted pin, and every child inherits it
+([signing.md](signing.md) § Scopes; `services/procmgr/src/trust.rs`,
+`services/sessiond/src/trust.rs`). The machine's security floor is kept in firmware storage and
+raised, a bound on the running system only where the firmware confines that storage from it
+([signing.md](signing.md) § Trust Store, The effective lock), and the enrolled trust store changes
+only by a request signed in the enrolment role or confirmed at the console ([signing.md](signing.md)
+§ Rollback Floor, § Trust Store). The boot runs under the stricter of the lock in the enrolled store
+and the built-in store's, read once the floor check has passed and before any trust request, and the
+variable's lock loosens only under the store's `lock_root` for one `machine_id` and `generation`;
+the enrolled store holds root pins, each key in a key file on the ESP used only when its SHA-512
+equals the pin, so a deleted key file denies its root and blocks no signed revocation
+([signing.md](signing.md) § Trust Store). The code is `shared/objsig` (the formats and the
+verifier), `shared/crypto` (the primitives), `core/boot/src/main.rs`, `core/boot/src/rollback.rs`,
+`core/boot/src/enrolment.rs`, `core/boot/src/secure_boot.rs`, `services/procmgr/src/image.rs`,
+`services/procmgr/src/app_read.rs` and `services/procmgr/src/app_create.rs`.
 
 Planned mitigations, each design intent in [signing.md](signing.md) until its Issue builds it:
 
-- Tree sets: a machine or an owner root counts for the app role alone, and only in the process trees
-  given it, through an anchor set procmgr builds once per tree from a statement it verified
-  (`services/procmgr`; [#2147](https://github.com/kottlerg/seraph/issues/2147),
-  [#2172](https://github.com/kottlerg/seraph/issues/2172)).
+- Owner tree sets: an owner root counts for the app role alone, and only in its owner's process
+  trees, through the anchor set procmgr builds for a machine root
+  ([#2172](https://github.com/kottlerg/seraph/issues/2172)).
 - Unsealed agents: code no key signed runs only as an agent of an app entry that declares
   `runs-unsealed`, in a process tree its profile flags, under its creator's view
   (`services/procmgr`; [#2158](https://github.com/kottlerg/seraph/issues/2158)).
@@ -954,11 +957,10 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
   the store's flash refuses a direct write from the running system and no aperture covers it.
   Measured on QEMU with the EDK2 and OVMF builds the project runs; hardware firmware and other
   builds are unverified, an x86_64 firmware with SMM included.
-- Planned with the machine scope ([#2147](https://github.com/kottlerg/seraph/issues/2147)): an
-  older signed provisioning statement or set restored while the system is off is accepted: a set's
-  `sequence` holds within one boot, and a statement's, kept in machine state
-  ([#2156](https://github.com/kottlerg/seraph/issues/2156)), is restored with it by the same
-  writer; until the local signer's counter
+- An older signed provisioning statement or machine set restored while the system is off is
+  accepted: a machine set's `sequence` holds within one boot, and by design a statement's, kept in
+  machine state ([#2156](https://github.com/kottlerg/seraph/issues/2156)), is restored with it by
+  the same writer; until the local signer's counter
   ([#1416](https://github.com/kottlerg/seraph/issues/1416)).
 
 ---
@@ -1077,11 +1079,12 @@ servers of a session's endpoints execute as built.
   policy and image grants, from the seeds in `services/sessiond/config/fuzz/sessiond-config/seeds/`:
   each decoder against the property's own reading of its grammar, each step of its decoder, each
   value read as each field's, each `endpoints` and `uses` entry, its rights and its list, image
-  policy's admission of clients, and `check_profile` and `shutdown_grace_ms` on a profile and a
-  policy both taken. The crate's `proofs` modules prove the decoders' steps by induction: each
-  value reader on its short values and its one step, each profile, policy and grants line from any
-  state on each outcome of its value, an ask after any ask, the leader's words, the `endpoints`
-  and `uses` entries, rights and lists on their short values, and the profile's end check.
+  policy's admission of clients and of provisioning statements (`machine-config` and its two
+  counts), and `check_profile` and `shutdown_grace_ms` on a profile and a policy both taken. The
+  crate's `proofs` modules prove the decoders' steps by induction: each value reader on its short
+  values and its one step, each profile, policy and grants line from any state on each outcome of
+  its value, an ask after any ask, the leader's words, the `endpoints` and `uses` entries, rights
+  and lists on their short values, and the profile's end check.
 - `viewd-apps` (`xtask/fuzz/targets/src/bin/viewd-apps.rs`) drives
   `viewd_apps::property::viewd_apps_holds` over an input read as a request on the apps endpoint, a
   node id, and a file's bytes against a line, from the seeds in

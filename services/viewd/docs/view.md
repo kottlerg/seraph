@@ -31,6 +31,20 @@ A set's store is its install path less `.set` (`/system/config/apps.set`, the im
 exception: its store is `/system/apps`), and an app's store directory is the store's directory named
 by the seal hash's 128 lowercase hex digits.
 
+The machine set, when `INIT` carries it (`VIEW_MACHINE_SET`), is composed after the profile's sets,
+under the same rules, so an identifier an image set names keeps the image set's root. The view
+service reads the provisioning statement's `apps.set`, and each sub-listing at `apps.set.<index>`,
+through the verified-index handle `INIT` carries, with procmgr's `READ_MEMBER`, which verifies each
+in the machine-configuration role under a root image policy admits and checks it against the
+statement's index ([Signing and Chain of Trust](../../../docs/signing.md) § Scopes). It refuses the
+set when its `sequence` is below `INIT`'s mark, the highest machine-set `sequence` a view service
+reported this boot, and when the set or a sub-listing cannot be read, does not verify or does not
+parse; a refused machine set is logged, composes none of its rows, and fails nothing, so the
+session runs on its other sets. Its install path, as its notices name it, is
+`/data/machine/config/apps.set`, and its store `/data/machine/apps`. Its apps verify against the
+boot store with the machine roots of the session's process tree
+([Session Supervision](../../../docs/session-supervision.md) § The machine scope).
+
 ---
 
 ## The tree

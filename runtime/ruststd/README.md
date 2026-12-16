@@ -589,14 +589,25 @@ refusal maps to an `io::ErrorKind`: `InvalidData` for a file that does not verif
 interface](../../services/procmgr/docs/ipc-interface.md) § Label 31: `READ_VERIFIED`;
 [docs/signing.md](../../docs/signing.md) § Verifier Discipline).
 
+`std::os::seraph::read_member(handle, name)` reads the member `name` of a provisioning statement
+through a verified-index handle an `OPEN_INDEX` reply carried (`procmgr_labels::READ_MEMBER`):
+procmgr looks the file up under the statement's directory, verifies it in the
+machine-configuration role under a root among the handle's pins, checks its body against the
+index's line for `name`, and hands it back as `read_verified` does, in a `VerifiedData`. The call
+sends a copy of `handle`, which the caller keeps. A refusal maps as `read_verified`'s does, and
+`NotFound` for a name the index does not hold, `InvalidData` for a file that does not verify,
+verifies under a root no pin names or is not the body the index names, and `PermissionDenied` for
+a closed handle ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label
+55: `READ_MEMBER`).
+
 procmgr serves one request of a process at a time among those that wait on a server the process
 chose: its verified reads, its spawns (`CREATE_FROM_FILE`) and the checkpoints it takes
 (`CHECKPOINT`, counted under the process the handle names), so one process's concurrent reads and
 spawns are served one after another. procmgr refuses such a request `BUSY` while another of the
 process's, or of its process tree's, is in flight, or while as many as procmgr serves at once are
-(one fewer for a process that is not a fatal service: the last place is kept for the fatal
-services, and the free places go to the trees refused earlier, oldest first), and hands back its
-capabilities with the refusal. `read_verified`, `spawn` and `checkpoint::take` send the request
+(one fewer for a process that is not a fatal service: the last place is kept for the fatal services,
+and the free places go to the trees refused earlier, oldest first), and hands back its capabilities
+with the refusal. `read_verified`, `read_member`, `spawn` and `checkpoint::take` send the request
 again with them after a pause, `ipc::procmgr_busy`'s, until procmgr answers otherwise or the call
 deadline passes (`TimedOut`, § Call deadline) ([procmgr's IPC
 interface](../../services/procmgr/docs/ipc-interface.md) § Requests that wait on a sender's server).
@@ -1003,7 +1014,8 @@ trust to answer, as crashd bounds a fault's report and a core dump
   ([docs/ipc-design.md](../../docs/ipc-design.md)), and none is made once the deadline has passed:
   the calls of `std::fs` and of the `std::os::seraph` file and namespace functions,
   `std::process`'s spawn, `std::time::SystemTime::now`, `std::os::seraph::registry::lookup`,
-  `std::os::seraph::read_verified`, `std::os::seraph::checkpoint::take`, and the system log
+  `std::os::seraph::read_verified`, `std::os::seraph::read_member`,
+  `std::os::seraph::checkpoint::take`, and the system log
   (`log!`, stderr, a panic's message), whose own bound (`LOG_CALL_TIMEOUT_MS`) the time left
   shortens. A spawn, a verified read or a checkpoint that procmgr refuses `BUSY` is sent again
   after a pause (§ Verified data files), and not once the deadline has passed. A call that reaches

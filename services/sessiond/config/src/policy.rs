@@ -243,9 +243,11 @@ impl<'a> Policy<'a>
 }
 
 /// The part of `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` the shutdown step
-/// keeps after its grace, in milliseconds: the time to destroy each leader
-/// still running, one procmgr call each, and to reply, before pwrmgr's
-/// deadline on `END_SESSIONS` passes. The grace is clamped to the ceiling
+/// keeps after its grace, in milliseconds: the time to end each session
+/// still running, its leader and its view service destroyed through procmgr
+/// and its endpoints revoked, and to reply, before pwrmgr's deadline on
+/// `END_SESSIONS` passes; about 100 sessions (docs/limits.md, sessiond's
+/// `SHUTDOWN_DESTROY_MARGIN_MS`). The grace is clamped to the ceiling
 /// less this margin, and the step's deadline runs from its start
 /// (docs/session-supervision.md § Session end, Shutdown).
 pub const SHUTDOWN_DESTROY_MARGIN_MS: u64 = 500;

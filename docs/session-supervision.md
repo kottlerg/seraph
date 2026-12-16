@@ -63,8 +63,9 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 ## Today
 
 The system runs with image profiles and image policy, each image profile's owner derived and the
-root of its directory under `/data/owners` held for each session by sessiond and its view service,
-and the terminal is the only interface through which a person starts a program:
+root of its directory under `/data/owners` held for each session that uses owner storage (every
+profile but one with `persist = none`) by sessiond and its view service, and the terminal is the
+only interface through which a person starts a program:
 
 - sessiond reads the image profiles and image policy at start and starts each session as its
   profile names it ([services/sessiond/README.md](../services/sessiond/README.md)). The default
@@ -84,9 +85,10 @@ and the terminal is the only interface through which a person starts a program:
   uses owner storage, so sessiond opens none of their sessions while no mount is at `/data/owners`,
   and the loss of that mount hangs up every session that holds owner storage (§ Session end).
 - Each session has a view service, which sessiond creates in the session's services node before the
-  leader and initialises with the session's vfsd root, its owner's root, charge-only handles of the
-  session-scratch node and the jobs node, the profile's sets and its view settings
-  ([services/viewd/README.md](../services/viewd/README.md)). It composes the session view,
+  leader and initialises with the session's vfsd root, its owner's root when the session uses owner
+  storage (for a profile with `persist = none`, `VIEW_OWNER_IN_MEMORY` and no owner root),
+  charge-only handles of the session-scratch node and the jobs node, the profile's sets and its view
+  settings ([services/viewd/README.md](../services/viewd/README.md)). It composes the session view,
   `/apps`, `/commands`, `/files` and `/settings`, its in-memory `/temp`, `/runtime` and the
   leader's `/scratch`, a read-only `/programs` for a leader that is a program, and a read-only
   `/system` when the profile sets `view_system`;

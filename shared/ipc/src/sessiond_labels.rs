@@ -302,8 +302,9 @@ pub const TEST_SEEDS_ARG: &str = "test-seeds";
 
 /// The seeds sessiond takes under [`TEST_SEEDS_ARG`], by name, in the order
 /// its usertest-image recipe's `seed` key lists them after its two session
-/// minters. The first is the authority sessiond powers off with; a profile's
-/// `seeds` key names any of them for its leader's named rounds.
+/// minters. The first is the authority sessiond powers off with, which no
+/// leader receives; a profile's `seeds` key names any of the others for its
+/// leader's named rounds.
 pub const TEST_SEEDS: [&str; 4] = [
     "pwrmgr.shutdown",
     "pwrmgr.deny",

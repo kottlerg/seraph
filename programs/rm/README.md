@@ -29,7 +29,7 @@
 
 The `rm-tester` crate at `programs/rm/tester` installs at `/system/tests/programs/rm`, per the
 [per-program tester protocol](../../docs/testing.md#per-program-tester-protocol). It makes a fixture
-directory under `/data/owners/usertest/rm-t`, runs `/programs/rm` in it, and checks:
+directory under `/files/usertest/rm-t`, runs `/programs/rm` in it, and checks:
 
 - a file is removed;
 - a directory is refused without `-r` and removed with it, with its nested files;

@@ -711,7 +711,7 @@ passes it to the thread syscalls that inspect and modify the child
 bootstrap protocol (`ipc::bootstrap`), as svcmgr hands a service its recipe's seeds: a list of
 positional caps, `0` for an absent slot, whose ownership moves to the `Command`. The child takes
 them with `ipc::bootstrap::request_slots` on its `creator_endpoint`. usertest hands each tester
-the seeds its recipe declares for it this way
+the capabilities its plan file declares for it this way
 ([docs/testing.md](../../docs/testing.md) § Per-program tester protocol).
 
 `spawn` then creates an endpoint of its own and sends a badged SEND on it at cap[1] of

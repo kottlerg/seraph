@@ -1008,6 +1008,18 @@ args! {
         #[arg(long, conflicts_with = "svctest")]
         pub ubench: bool,
 
+        /// Stage the usertest boot: sessiond's usertest recipe (which seeds
+        /// it the test seeds), pwrmgr's and acpid's test recipes copied from
+        /// `system/config/svcmgr/tests/` over the default ones in
+        /// `system/config/svcmgr/services/`, the terminal's recipe removed,
+        /// and the test profile, whose session's leader is usertest, copied
+        /// from `system/config/sessiond/usertest/` into
+        /// `system/config/profiles/`. Refused when svctest's or ubench's
+        /// recipe is staged, which an earlier staging left and only the
+        /// re-mirror replaces.
+        #[arg(long, conflicts_with_all = ["svctest", "ubench"])]
+        pub usertest: bool,
+
         /// Stage a bootloader knob in `\EFI\seraph\`: `nokaslr` boots the
         /// kernel at its deterministic (un-randomized) layout, for GDB and
         /// symbolization; `mapredo` makes the bootloader redo the first

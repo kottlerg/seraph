@@ -614,9 +614,36 @@ struct Markers
 {
     pass: Regex,
     fail: Regex,
-    /// The service name of each harness of the image that svcmgr launches.
+    /// The service name of each harness of the image that svcmgr launches,
+    /// and sessiond's when a harness of the image leads a session.
     supervised: Vec<&'static str>,
+    /// Whether a harness of the image leads a session (usertest), so
+    /// sessiond's line for its session's end by its leader's end fails the
+    /// run before the pass marker ([`leader_ended`]).
+    session_led: bool,
 }
+
+/// The service names of [`Markers::supervised`] for an image that boots
+/// `harnesses`: each harness svcmgr launches, and sessiond, which svcmgr
+/// launches and which starts usertest as its test session's leader, when
+/// `harnesses` hold usertest. sessiond's death ends that session, and a
+/// restarted sessiond would start usertest again.
+fn supervised(harnesses: &[ImageHarness]) -> Vec<&'static str>
+{
+    harnesses
+        .iter()
+        .filter(|harness| harness.launched_by_svcmgr())
+        .map(|harness| harness.name())
+        .chain(
+            harnesses
+                .contains(&ImageHarness::Usertest)
+                .then_some(SESSIOND_SERVICE),
+        )
+        .collect()
+}
+
+/// sessiond's service name, the stem of its recipe.
+const SESSIOND_SERVICE: &str = "sessiond";
 
 impl Markers
 {
@@ -634,11 +661,8 @@ impl Markers
         Ok(Self {
             pass: Regex::new(&pass).with_context(|| format!("invalid --pass regex {pass:?}"))?,
             fail: fail_regex(&args.fail, args.fail_also.as_deref())?,
-            supervised: harnesses
-                .iter()
-                .filter(|harness| harness.recipe().is_some())
-                .map(|harness| harness.name())
-                .collect(),
+            supervised: supervised(harnesses),
+            session_led: harnesses.contains(&ImageHarness::Usertest),
         })
     }
 }
@@ -757,18 +781,30 @@ const DEATH_LINE: &str = "service died: ";
 /// runs. A test checks every such log call of svcmgr against it.
 const LAUNCH_FAILED_LINE: &str = "launch failed: ";
 
-/// How svcmgr reports that a harness it launches ended before its pass
-/// marker: its launch given up, or its death.
+/// The sender tag of sessiond's lines, as logd writes it after the level tag.
+const SESSIOND_SENDER: &str = "[sessiond] ";
+
+/// The text of sessiond's line for a session ended by its leader's end,
+/// `[<seconds>] INFO   [sessiond] session <slot> ended: its leader <how>`
+/// (`services/sessiond/src/main.rs` `close_retired`, with the reasons
+/// `services/sessiond/src/service.rs` `drain_deaths` and `resync` give),
+/// after `session <slot>`. A test checks sessiond's source against it.
+const LEADER_END_LINE: &str = " ended: its leader ";
+
+/// How a harness ended before its pass marker: svcmgr gave up its launch or
+/// reports its death, or sessiond reports the end of the session it leads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HarnessLoss
 {
     LaunchFailed,
     Died,
+    LeaderEnded,
 }
 
 impl HarnessLoss
 {
-    const ALL: [Self; 2] = [Self::LaunchFailed, Self::Died];
+    /// The losses svcmgr reports, on a line [`names_harness`] reads.
+    const SVCMGR: [Self; 2] = [Self::LaunchFailed, Self::Died];
 
     /// The text of svcmgr's line before the harness's name.
     fn line_text(self) -> &'static str
@@ -777,6 +813,7 @@ impl HarnessLoss
         {
             Self::LaunchFailed => LAUNCH_FAILED_LINE,
             Self::Died => DEATH_LINE,
+            Self::LeaderEnded => LEADER_END_LINE,
         }
     }
 
@@ -788,6 +825,7 @@ impl HarnessLoss
         {
             Self::LaunchFailed => "svcmgr gave up the harness's launch",
             Self::Died => "the harness died before its pass marker",
+            Self::LeaderEnded => "the session the harness leads ended before its pass marker",
         }
     }
 }
@@ -802,7 +840,7 @@ impl HarnessLoss
 /// fails nothing.
 fn harness_loss(log: &str, markers: &Markers) -> Option<(HarnessLoss, String)>
 {
-    if markers.supervised.is_empty()
+    if markers.supervised.is_empty() && !markers.session_led
     {
         return None;
     }
@@ -814,15 +852,33 @@ fn harness_loss(log: &str, markers: &Markers) -> Option<(HarnessLoss, String)>
         {
             return None;
         }
-        if let Some(loss) = HarnessLoss::ALL
+        if let Some(loss) = HarnessLoss::SVCMGR
             .into_iter()
             .find(|loss| names_harness(line, loss.line_text(), &markers.supervised))
+            .or_else(|| {
+                (markers.session_led && leader_ended(line)).then_some(HarnessLoss::LeaderEnded)
+            })
         {
             return Some((loss, line.trim_end_matches(['\r', '\n']).to_string()));
         }
         at = at.saturating_add(line.len());
     }
     None
+}
+
+/// Whether `line` is sessiond's line for a session ended by its leader's
+/// end: sessiond's log name, `session `, a slot number, then
+/// [`LEADER_END_LINE`].
+fn leader_ended(line: &str) -> bool
+{
+    line.split_once(SESSIOND_SENDER)
+        .and_then(|(_, rest)| rest.strip_prefix("session "))
+        .and_then(|rest| rest.split_once(' '))
+        .is_some_and(|(slot, rest)| {
+            !slot.is_empty()
+                && slot.bytes().all(|b| b.is_ascii_digit())
+                && rest.starts_with(LEADER_END_LINE.trim_start())
+        })
 }
 
 /// Whether `line` is svcmgr's line `text` for a service named in `names`:
@@ -1963,11 +2019,8 @@ mod tests
         Markers {
             pass: Regex::new("ALL TESTS PASSED").unwrap(),
             fail: Regex::new(DEFAULT_FAIL_REGEX).unwrap(),
-            supervised: harnesses
-                .iter()
-                .filter(|harness| harness.recipe().is_some())
-                .map(|harness| harness.name())
-                .collect(),
+            supervised: supervised(harnesses),
+            session_led: harnesses.contains(&ImageHarness::Usertest),
         }
     }
 
@@ -2505,8 +2558,9 @@ mod tests
     }
 
     // Defect caught: the death of another service read as the harness's (a
-    // fixture svctest kills, a service whose name the harness's begins), or
-    // a harness's death failing an image whose record does not name it.
+    // fixture svctest kills, a service whose name the harness's begins), a
+    // harness's death failing an image whose record does not name it, or a
+    // svcmgr death line read for usertest, which sessiond starts.
     #[test]
     fn only_the_death_of_a_harness_of_the_image_fails_the_run()
     {
@@ -2521,13 +2575,23 @@ mod tests
             .0,
             Status::Hang
         ));
-        let markers = markers(&[ImageHarness::Usertest]);
+        assert!(matches!(
+            classify(
+                0,
+                true,
+                "[9.2] INFO   [svcmgr] service died: usertest\n",
+                &markers(&[ImageHarness::Usertest])
+            )
+            .0,
+            Status::Hang
+        ));
+        let markers = markers(&[ImageHarness::Svctest]);
         for log in [
             "[9.2] INFO   [svcmgr] service died: logd\n",
-            "[9.2] INFO   [svcmgr] service died: usertest-fixture\n",
-            "[9.2] INFO   [svcmgr] service died: svctest\n",
-            "[9.2] INFO   [crasher] service died: usertest\n",
-            "[9.2] INFO   [svcmgr] restart of usertest; service died: usertest\n",
+            "[9.2] INFO   [svcmgr] service died: svctest-fixture\n",
+            "[9.2] INFO   [svcmgr] service died: usertest\n",
+            "[9.2] INFO   [crasher] service died: svctest\n",
+            "[9.2] INFO   [svcmgr] restart of svctest; service died: svctest\n",
         ]
         {
             assert!(
@@ -2539,12 +2603,95 @@ mod tests
             classify(
                 0,
                 true,
-                "[9.2] INFO   [svcmgr] service died: usertest\r\n",
+                "[9.2] INFO   [svcmgr] service died: svctest\r\n",
                 &markers
             )
             .0,
             Status::Fail
         ));
+    }
+
+    // Defect caught: a usertest whose session ended before its marker (its
+    // fault, or sessiond's death, which ends the session and would start it
+    // again) read as a hang at the budget, or a pass on a later instance's
+    // marker; a session's end after the marker, or another image's, failing
+    // the run.
+    #[test]
+    fn the_end_of_the_session_usertest_leads_before_its_marker_fails_the_run()
+    {
+        let usertest = markers(&[ImageHarness::Usertest]);
+        let marker = "[20.0] INFO   [usertest] ALL TESTS PASSED\n";
+        for line in [
+            "[9.2] INFO   [sessiond] session 0 ended: its leader exited\n",
+            "[9.2] INFO   [sessiond] session 12 ended: its leader ended abnormally\r\n",
+            "[9.2] INFO   [sessiond] session 3 ended: its leader ended\n",
+            "[9.2] INFO   [svcmgr] service died: sessiond\n",
+            "[9.2] ERROR  [svcmgr] launch failed: sessiond\n",
+        ]
+        {
+            for log in [line.to_string(), format!("{line}{marker}")]
+            {
+                let (status, reason) = classify(0, true, &log, &usertest);
+                assert!(matches!(status, Status::Fail), "{log}: {status:?}");
+                assert!(reason.unwrap().contains(line.trim_end()), "{log}");
+            }
+            assert!(
+                matches!(
+                    classify(0, true, &format!("{marker}{line}"), &usertest).0,
+                    Status::Pass
+                ),
+                "{line}"
+            );
+        }
+        for line in [
+            "[9.2] INFO   [sessiond] session 0 ended: hung up\n",
+            "[9.2] INFO   [sessiond] session x ended: its leader exited\n",
+            "[9.2] INFO   [logd] session 0 ended: its leader exited\n",
+            "[9.2] INFO   [svcmgr] service died: sessiond-x\n",
+        ]
+        {
+            assert!(
+                matches!(classify(0, true, line, &usertest).0, Status::Hang),
+                "{line}"
+            );
+        }
+        let svctest = markers(&[ImageHarness::Svctest]);
+        for line in [
+            "[9.2] INFO   [sessiond] session 0 ended: its leader exited\n",
+            "[9.2] INFO   [svcmgr] service died: sessiond\n",
+        ]
+        {
+            assert!(
+                matches!(classify(0, true, line, &svctest).0, Status::Hang),
+                "{line}"
+            );
+        }
+    }
+
+    // Defect caught: sessiond's line for a session its leader's end ended
+    // drifting from what `run` reads, so a usertest that dies before its
+    // marker is read as a hang.
+    #[test]
+    fn sessiond_logs_the_leader_end_line_run_reads()
+    {
+        let main = include_str!("../../../../services/sessiond/src/main.rs");
+        let service = include_str!("../../../../services/sessiond/src/service.rs");
+        // Assembled so no literal reads as a format string.
+        let call = ["log!(\"session ", "{", "slot} ended: ", "{", "why}\")"].concat();
+        assert!(main.contains(&call), "{call}");
+        for why in [
+            "\"its leader exited\"",
+            "\"its leader ended abnormally\"",
+            "\"its leader ended\"",
+        ]
+        {
+            assert!(service.contains(why), "{why}");
+            let why = why.trim_matches('"');
+            assert!(
+                format!(" ended: {why}").starts_with(LEADER_END_LINE),
+                "{why}"
+            );
+        }
     }
 
     // Defect caught: a guest reset under `-no-reboot`, which ends QEMU with

@@ -34,6 +34,16 @@
 //! removes logdisk's, whose writes would run beside the measurements, and
 //! every fixture's; it refuses a sysroot an earlier svctest staging left with
 //! crashd's or oomd's svctest recipe, which only a re-mirror replaces.
+//!
+//! The usertest boot (`cargo xtask mkdisk --usertest`, [`stage_usertest`])
+//! stages no services layer: usertest is the leader of a sessiond session of
+//! the test profile, not a service. It copies sessiond's usertest recipe, which
+//! seeds sessiond the test seeds, over the default one; pwrmgr's and acpid's
+//! test recipes, which publish `pwrmgr.deny` and `acpid.deny`, over the
+//! default ones; removes the terminal's recipe; and copies the test profile
+//! from `system/config/sessiond/usertest/` into `system/config/profiles/`,
+//! which sessiond starts at boot. It refuses a sysroot an earlier svctest or
+//! ubench staging left, which only a re-mirror restores.
 
 use std::fs;
 use std::path::Path;
@@ -101,6 +111,15 @@ const UBENCH_RECIPE: &str = "ubench.svc";
 /// sessiond's recipe's file name, the default's and the svctest one's, which
 /// alone publishes `sessiond.deny`.
 const SESSIOND_RECIPE: &str = "sessiond.svc";
+/// sessiond's recipe in the usertest image, relative to [`TESTS_DIR`], which
+/// seeds sessiond the test seeds: a directory of its own, since svcmgr names
+/// a recipe's service by its file stem.
+const SESSIOND_USERTEST_RECIPE: &str = "usertest/sessiond.svc";
+/// The sysroot-relative directory of the usertest image's test profile.
+const USERTEST_PROFILE_DIR: &str = "system/config/sessiond/usertest";
+/// The test profile's file name, in [`USERTEST_PROFILE_DIR`] and
+/// [`PROFILES_DIR`].
+const USERTEST_PROFILE: &str = "usertest.profile";
 /// The sysroot-relative directory of the image profiles sessiond reads.
 const PROFILES_DIR: &str = "system/config/profiles";
 /// The sysroot-relative directory of the services layer's image profiles and
@@ -132,19 +151,14 @@ const TERMINAL_RECIPE: &str = "terminal.svc";
 /// a sysroot's image a services-layer image.
 const SERVICES_LAYER_HARNESSES: [&str; 2] = [SVCTEST_RECIPE, UBENCH_RECIPE];
 
-/// How the recipe of `harness`, one svcmgr launches, comes to be staged.
+/// How the file that stages `harness` ([`ImageHarness::staged`]) comes to be there.
 fn staged_by(harness: ImageHarness) -> &'static str
 {
     match harness
     {
         ImageHarness::Svctest => "staged by `cargo xtask mkdisk --svctest <set>`",
         ImageHarness::Ubench => "staged by `cargo xtask mkdisk --ubench`",
-        ImageHarness::Usertest =>
-        {
-            "copied from system/config/svcmgr/tests/ into the default staging with pwrmgr's and \
-             acpid's test recipes, with terminal.svc removed, and packed by `cargo xtask mkdisk \
-             --repack-only` (docs/testing.md § Gating)"
-        }
+        ImageHarness::Usertest => "staged by `cargo xtask mkdisk --usertest`",
         // The ktest bundle's init has no recipe, so no staging holds it.
         ImageHarness::Ktest => "booted by `cargo xtask mkdisk --harness ktest`, with no recipe",
     }
@@ -162,16 +176,16 @@ fn staged_by(harness: ImageHarness) -> &'static str
 pub fn services_layer(sysroot: &Path) -> Result<bool>
 {
     let services = sysroot.join(SERVICES_DIR);
-    let staged: Vec<(String, ImageHarness)> = ImageHarness::SUPERVISED
+    let staged: Vec<(&'static str, ImageHarness)> = ImageHarness::SUPERVISED
         .into_iter()
-        .filter_map(|harness| harness.recipe().map(|recipe| (recipe, harness)))
-        .filter(|(recipe, _)| services.join(recipe).is_file())
+        .filter_map(|harness| harness.staged().map(|path| (path, harness)))
+        .filter(|(path, _)| sysroot.join(path).is_file())
         .collect();
     if staged.len() > 1
     {
         let named: Vec<String> = staged
             .iter()
-            .map(|(recipe, harness)| format!("{recipe} ({})", staged_by(*harness)))
+            .map(|(path, harness)| format!("{path} ({})", staged_by(*harness)))
             .collect();
         bail!(
             "{} holds the recipes of {} harnesses, and an image boots one: {}; restore the \
@@ -182,9 +196,58 @@ pub fn services_layer(sysroot: &Path) -> Result<bool>
             named.join(", ")
         );
     }
-    Ok(staged
-        .first()
-        .is_some_and(|(recipe, _)| SERVICES_LAYER_HARNESSES.contains(&recipe.as_str())))
+    Ok(staged.first().is_some_and(|(_, harness)| {
+        matches!(harness, ImageHarness::Svctest | ImageHarness::Ubench)
+    }))
+}
+
+/// Stage the usertest boot in `sysroot` (see the module documentation).
+///
+/// # Errors
+///
+/// When the services directory holds a services-layer harness's recipe
+/// (svctest's or ubench's) from an earlier staging, which only a plain
+/// `cargo xtask mkdisk --usertest`, mirroring `rootfs/` first, replaces;
+/// when a recipe or the profile it stages is missing; or on an I/O failure.
+pub fn stage_usertest(sysroot: &Path) -> Result<()>
+{
+    let services = sysroot.join(SERVICES_DIR);
+    for name in SERVICES_LAYER_HARNESSES
+    {
+        if services.join(name).is_file()
+        {
+            bail!(
+                "{} is a services-layer harness's recipe, left by an earlier staging, which \
+                 usertest's image does not hold and `--repack-only` cannot undo: stage usertest \
+                 with a plain `cargo xtask mkdisk --usertest`, which mirrors rootfs/ first",
+                services.join(name).display()
+            );
+        }
+    }
+    let tests = sysroot.join(TESTS_DIR);
+    let recipe = tests.join(SESSIOND_USERTEST_RECIPE);
+    if !recipe.is_file()
+    {
+        bail!("no test recipe at {}", recipe.display());
+    }
+    let profile = sysroot.join(USERTEST_PROFILE_DIR).join(USERTEST_PROFILE);
+    if !profile.is_file()
+    {
+        bail!("no test profile at {}", profile.display());
+    }
+    let to = services.join(SESSIOND_RECIPE);
+    fs::copy(&recipe, &to)
+        .with_context(|| format!("copying {} -> {}", recipe.display(), to.display()))?;
+    copy_recipe(sysroot, PWRMGR_RECIPE)?;
+    copy_recipe(sysroot, ACPID_RECIPE)?;
+    remove_recipe(sysroot, TERMINAL_RECIPE)?;
+    let profiles = sysroot.join(PROFILES_DIR);
+    fs::create_dir_all(&profiles).with_context(|| format!("creating {}", profiles.display()))?;
+    let to = profiles.join(USERTEST_PROFILE);
+    fs::copy(&profile, &to)
+        .with_context(|| format!("copying {} -> {}", profile.display(), to.display()))?;
+    step("usertest staged");
+    Ok(())
 }
 
 /// Stage the ubench boot in `sysroot` (see the module documentation).
@@ -588,6 +651,15 @@ mod tests
         fs::write(tests.join(UBENCH_RECIPE), "binary = /system/tests/ubench\n").unwrap();
         fs::write(tests.join(CRASHD_RECIPE), "test crashd").unwrap();
         fs::write(tests.join(SESSIOND_RECIPE), "test sessiond").unwrap();
+        fs::create_dir_all(tests.join("usertest")).unwrap();
+        fs::write(tests.join(SESSIOND_USERTEST_RECIPE), "usertest sessiond").unwrap();
+        let usertest = root.join(USERTEST_PROFILE_DIR);
+        fs::create_dir_all(&usertest).unwrap();
+        fs::write(
+            usertest.join(USERTEST_PROFILE),
+            "leader = program /system/tests/usertest\n",
+        )
+        .unwrap();
         fs::write(tests.join(OOMD_RECIPE), "test oomd").unwrap();
         fs::write(tests.join(LOGDISK_RECIPE), "test logdisk").unwrap();
         fs::write(tests.join(PWRMGR_RECIPE), "test pwrmgr").unwrap();
@@ -776,8 +848,8 @@ mod tests
                 },
             );
             fs::write(
-                root.join(SERVICES_DIR).join("usertest.svc"),
-                "binary = /system/tests/usertest\n",
+                root.join(ImageHarness::Usertest.staged().unwrap()),
+                "leader = program /system/tests/usertest\n",
             )
             .unwrap();
             fs::write(
@@ -799,8 +871,8 @@ mod tests
                 UBENCH_RECIPE
             };
             fs::write(root.join(SERVICES_DIR).join(earlier), "an earlier staging").unwrap();
-            // usertest's recipe and an earlier harness's: the staging below
-            // leaves one.
+            // usertest's profile and an earlier harness's recipe: the staging
+            // below leaves one.
             services_layer(&root).unwrap_err();
             if ubench
             {
@@ -811,7 +883,7 @@ mod tests
                 stage(&root, Set::Ci).unwrap();
             }
             assert_eq!(staged(&root, TERMINAL_RECIPE), None);
-            assert_eq!(staged(&root, "usertest.svc"), None);
+            assert!(!root.join(ImageHarness::Usertest.staged().unwrap()).exists());
             assert_eq!(staged(&root, "launcher.svc"), None);
             assert!(staged(&root, "near.svc").is_some());
             assert_eq!(
@@ -875,11 +947,11 @@ mod tests
         }
     }
 
-    // Defect caught: a hand-staged usertest recipe beside an earlier
+    // Defect caught: a hand-staged usertest profile beside an earlier
     // staging's svctest recipe packed a services-layer image without it, and
     // the boot ran svctest in its place.
     #[test]
-    fn a_staging_of_two_harnesses_recipes_is_refused_naming_both()
+    fn a_staging_of_two_harnesses_is_refused_naming_both()
     {
         for (i, pair) in [
             [ImageHarness::Svctest, ImageHarness::Usertest],
@@ -892,23 +964,156 @@ mod tests
             let root = sysroot(&format!("two-harnesses-{i}"));
             for harness in pair
             {
-                let recipe = harness.recipe().unwrap();
-                fs::write(root.join(SERVICES_DIR).join(recipe), "a harness").unwrap();
+                let path = root.join(harness.staged().unwrap());
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "a harness").unwrap();
             }
             let text = format!("{:#}", services_layer(&root).unwrap_err());
             for harness in pair
             {
-                let recipe = harness.recipe().unwrap();
+                let path = harness.staged().unwrap();
                 let how = staged_by(*harness);
-                assert!(text.contains(&format!("{recipe} ({how})")), "{text}");
+                assert!(text.contains(&format!("{path} ({how})")), "{text}");
             }
             fs::remove_dir_all(&root).unwrap();
         }
-        // usertest's recipe alone makes no services-layer image.
+        // usertest's profile alone makes no services-layer image.
         let root = sysroot("one-harness");
-        fs::write(root.join(SERVICES_DIR).join("usertest.svc"), "a harness").unwrap();
+        fs::write(
+            root.join(ImageHarness::Usertest.staged().unwrap()),
+            "a harness",
+        )
+        .unwrap();
         assert!(!services_layer(&root).unwrap());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    // Defect caught: a usertest staging that leaves the default sessiond (no
+    // test seeds), the default pwrmgr and acpid (no twins), the terminal (which
+    // would open sessions beside the leader), or no profile, so the boot runs
+    // no usertest.
+    #[test]
+    fn the_usertest_staging_stages_its_recipes_and_profile_and_drops_the_terminal()
+    {
+        let root = sysroot("usertest");
+        stage_usertest(&root).unwrap();
+        assert_eq!(
+            staged(&root, SESSIOND_RECIPE).as_deref(),
+            Some("usertest sessiond")
+        );
+        assert_eq!(staged(&root, PWRMGR_RECIPE).as_deref(), Some("test pwrmgr"));
+        assert_eq!(staged(&root, ACPID_RECIPE).as_deref(), Some("test acpid"));
+        assert_eq!(staged(&root, TERMINAL_RECIPE), None);
+        assert!(staged(&root, "timed.svc").is_some());
+        assert_eq!(
+            fs::read_to_string(root.join(ImageHarness::Usertest.staged().unwrap())).unwrap(),
+            "leader = program /system/tests/usertest\n"
+        );
+        assert_eq!(staged(&root, SVCTEST_RECIPE), None);
+        assert!(!services_layer(&root).unwrap());
+        fs::remove_dir_all(&root).unwrap();
+
+        let root = sysroot("usertest-missing");
+        fs::remove_file(root.join(TESTS_DIR).join(SESSIOND_USERTEST_RECIPE)).unwrap();
+        let error = format!("{:#}", stage_usertest(&root).unwrap_err());
+        assert!(error.contains(SESSIOND_USERTEST_RECIPE), "{error}");
+        fs::remove_dir_all(&root).unwrap();
+        let root = sysroot("usertest-no-profile");
+        fs::remove_file(root.join(USERTEST_PROFILE_DIR).join(USERTEST_PROFILE)).unwrap();
+        let error = format!("{:#}", stage_usertest(&root).unwrap_err());
+        assert!(error.contains(USERTEST_PROFILE), "{error}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    // Defect caught: a usertest staging over an earlier svctest or ubench
+    // staging, which would pack a services-layer image with no usertest.
+    #[test]
+    fn the_usertest_staging_refuses_an_earlier_services_layer_staging()
+    {
+        for name in SERVICES_LAYER_HARNESSES
+        {
+            let root = sysroot("usertest-over-layer");
+            fs::write(root.join(SERVICES_DIR).join(name), "an earlier staging").unwrap();
+            let refused = format!("{:#}", stage_usertest(&root).unwrap_err());
+            assert!(
+                refused.contains("plain `cargo xtask mkdisk --usertest`"),
+                "{refused}"
+            );
+            assert!(refused.contains(name), "{refused}");
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    // Defect caught: sessiond's usertest recipe drifting from the table of
+    // test seeds, which sessiond takes by position, so a seed reaches the
+    // wrong name.
+    #[test]
+    fn the_usertest_sessiond_recipe_seeds_the_test_seeds_in_order()
+    {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("rootfs")
+            .join(TESTS_DIR)
+            .join(SESSIOND_USERTEST_RECIPE);
+        let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let value = |key: &str| {
+            text.lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .find_map(|line| {
+                    line.split_once('=')
+                        .filter(|(k, _)| k.trim() == key)
+                        .map(|(_, v)| v.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+                })
+                .unwrap_or_else(|| panic!("{} has no {key} line", path.display()))
+        };
+        let mut want = vec!["vfsd.sessions".to_owned(), "logd.sessions".to_owned()];
+        want.extend(
+            ipc::sessiond_labels::TEST_SEEDS
+                .iter()
+                .map(|s| (*s).to_owned()),
+        );
+        assert_eq!(value("seed"), want);
+        assert!(
+            value("argv")
+                .iter()
+                .any(|word| word == ipc::sessiond_labels::TEST_SEEDS_ARG)
+        );
+        // Every other setting is the default recipe's, so the usertest image
+        // runs the sessiond the image ships.
+        let others = |settings: Vec<String>| -> Vec<String> {
+            settings
+                .into_iter()
+                .filter(|line| !line.starts_with("seed =") && !line.starts_with("argv ="))
+                .collect()
+        };
+        assert_eq!(
+            others(settings(TESTS_DIR, SESSIOND_USERTEST_RECIPE)),
+            others(settings(SERVICES_DIR, SESSIOND_RECIPE))
+        );
+    }
+
+    // Defect caught: usertest's plan file naming other apps than the
+    // programs layer's test set holds, so usertest's /apps and /settings
+    // checks fail a view that lists the test profile's sets as composed, or
+    // pass one that leaves an app out.
+    #[test]
+    fn the_usertest_plan_names_the_apps_of_the_programs_test_set()
+    {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../rootfs/system/tests/usertest.conf");
+        let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let mut named: Vec<&str> = text
+            .lines()
+            .find_map(|line| {
+                line.split_once('=')
+                    .filter(|(key, _)| key.trim() == "APPS")
+                    .map(|(_, value)| value.trim().split(';').collect())
+            })
+            .unwrap_or_else(|| panic!("{} has no APPS line", path.display()));
+        let mut held = crate::apps::test_sets::programs_identifiers();
+        named.sort_unstable();
+        held.sort_unstable();
+        assert_eq!(named, held);
     }
 
     // Defect caught: a set whose fixture recipe is renamed or gone staged
@@ -998,6 +1203,7 @@ mod tests
         for (dir, policy) in [
             (rootfs.join(PROFILES_DIR), rootfs.join(POLICY)),
             (tests.clone(), tests.join(POLICY_NAME)),
+            (rootfs.join(USERTEST_PROFILE_DIR), rootfs.join(POLICY)),
         ]
         {
             let bytes = fs::read(&policy).unwrap();

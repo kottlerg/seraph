@@ -579,7 +579,7 @@ mod tests
     fn shipped_recipes() -> Vec<(String, String)>
     {
         let mut recipes = Vec::new();
-        for dir in ["services", "tests", "debug"]
+        for dir in ["services", "tests", "tests/usertest", "debug"]
         {
             let at = tree().join("rootfs/system/config/svcmgr").join(dir);
             for entry in std::fs::read_dir(&at).unwrap()
@@ -616,7 +616,7 @@ mod tests
     }
 
     // Defect caught: a session minter seeded by a recipe other than
-    // sessiond's two and svctest's, so a service that is not the session
+    // sessiond's three and svctest's, so a service that is not the session
     // supervisor holds a minting capability; vfsd's test minter seeded by any
     // recipe but svctest's, so a default image's service could end or reset
     // sessions beside sessiond's; or one of those recipes missing its minter.
@@ -644,12 +644,21 @@ mod tests
         };
         assert_eq!(
             seeding(VFSD_SESSIONS),
-            ["services/sessiond", "tests/sessiond"]
+            [
+                "services/sessiond",
+                "tests/sessiond",
+                "tests/usertest/sessiond"
+            ]
         );
         assert_eq!(seeding(VFSD_SESSIONS_TEST), ["tests/svctest"]);
         assert_eq!(
             seeding(LOGD_SESSIONS),
-            ["services/sessiond", "tests/sessiond", "tests/svctest"]
+            [
+                "services/sessiond",
+                "tests/sessiond",
+                "tests/svctest",
+                "tests/usertest/sessiond"
+            ]
         );
     }
 }

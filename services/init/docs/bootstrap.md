@@ -483,9 +483,9 @@ memmgr is `no_std` and has no level.
   svcmgr passes nothing on: a service it launches takes its env from its
   `.svc` recipe alone.
 - **Check.** The usertest cell packs `services/init/log-levels-vfsd-debug.conf` (`cargo xtask mkdisk
-  --repack-only --log-levels`), boots the bundle with vfsd at debug and logd's serial sink at debug
-  ([logd sinks](../../logd/docs/sinks.md) § Settings), and checks that vfsd's and fatfs's debug
-  lines appear and devmgr's and procmgr's do not
+  --repack-only --usertest --log-levels`), boots the bundle with vfsd at debug and logd's serial
+  sink at debug ([logd sinks](../../logd/docs/sinks.md) § Settings), and checks that vfsd's and
+  fatfs's debug lines appear and devmgr's and procmgr's do not
   ([docs/testing.md](../../../docs/testing.md#log-levels-usertest-cell)).
 
 ---

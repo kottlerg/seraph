@@ -219,7 +219,7 @@ init-logd. After the handover reply (svcmgr replies immediately, then reads the 
 `/system/config/svcmgr/services/`, binds the endowed substrate bind-only, and
 launches every defined-but-unparked service — `logd`, the `timed` and
 `pwrmgr` providers, `entropyd`, and `terminal` on a normal boot, plus any staged test
-recipes such as `svctest.svc` / `usertest.svc` and the co-staged
+recipes such as `svctest.svc` and the co-staged
 `crasher.svc`, `crasher-worker.svc`, `crasher-boot.svc` and `crasher-once.svc` restart fixtures),
 init streams
 every reclaimable Memory cap it solely owns (ELF segments, user stack pages, `InitInfo` pages, the

@@ -2,7 +2,7 @@
 
 What the per-program testers of the command-line tools share, as a library
 ([docs/testing.md](../../docs/testing.md) § Per-program tester protocol). `Tester::new("<tool>")`
-makes an empty fixture directory `/data/owners/usertest/<tool>-t` (removing one a failed run left),
+makes an empty fixture directory `/files/usertest/<tool>-t` (removing one a failed run left),
 `write` puts fixture files in it, `run` starts `/programs/<tool>` with `Command::current_dir` naming
 it, so the tool's working directory is a walked one whose path `std::env::current_dir` reports and
 relative operands resolve in it, and returns the exit code and both streams. `check` prints

@@ -5,8 +5,8 @@
 
 //! Programs-surface test orchestrator.
 //!
-//! Compares the testers under `/system/tests/programs/` with those its recipe names,
-//! spawns each named one present as a child process under the recipe's
+//! Compares the testers under `/system/tests/programs/` with those its plan file names,
+//! spawns each named one present as a child process under the plan's
 //! bounds, and reports a pass/fail verdict from the child's exit status. Each
 //! child (per-program tester) drives its target `/programs/<name>` through
 //! that program's real I/O surface; see
@@ -27,17 +27,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use usertest::{
-    Mismatch, OWN_SLOT, RunEnd, SeedPlan, Supervised, TESTER_BOUND_MS, TESTER_RUN_BOUND_MS,
-    TESTER_SEEDS, TESTERS, TesterList, parse_bound, supervise, tester_bound,
+    APPS, Mismatch, PLAN_PATH, Plan, RunEnd, SETTINGS_COMMON, SeedPlan, Supervised,
+    TESTER_BOUND_MS, TESTER_RUN_BOUND_MS, TESTER_SEEDS, TESTERS, TesterList, apps, parse_bound,
+    supervise, tester_bound, view_listing,
 };
 
 const TESTERS_DIR: &str = "/system/tests/programs";
-
-/// The recipe seed slots usertest takes: its own `pwrmgr.shutdown` at
-/// [`OWN_SLOT`] and the authorities its testers are declared to take. A seed
-/// past them is released at bootstrap, and a declaration naming one is
-/// refused.
-const SEED_SLOTS: usize = 8;
 
 /// How often a running tester's exit and the close of its output are
 /// checked.
@@ -47,7 +42,7 @@ const POLL: Duration = Duration::from_millis(20);
 /// its output before the run goes on without them.
 const DRAIN: Duration = Duration::from_secs(5);
 
-/// The recipe's declarations: which seeds each tester takes, which testers
+/// The plan file's declarations: which capabilities each tester takes, which testers
 /// the image holds, the bound of each tester's run and that of the whole run.
 struct Declarations
 {
@@ -55,14 +50,13 @@ struct Declarations
     testers: TesterList,
     bound: Duration,
     run_bound: Duration,
+    /// The apps of the test profile's sets, by identifier.
+    apps: Vec<String>,
 }
 
 fn main()
 {
     std::os::seraph::log::register_name(b"usertest");
-
-    let seeds = bootstrap_seeds();
-    let pwrmgr_auth = seeds[OWN_SLOT];
 
     std::os::seraph::log!("starting");
 
@@ -73,13 +67,12 @@ fn main()
         {
             std::os::seraph::log!("{refusal}");
             std::os::seraph::log!("SOME TESTS FAILED");
-            shutdown(pwrmgr_auth);
             return;
         }
     };
 
+    let mut failed = check_view(&decl.apps);
     let reconciled = decl.testers.reconcile(&discover_testers());
-    let mut failed = 0usize;
     for mismatch in &reconciled.mismatches
     {
         match mismatch
@@ -111,7 +104,7 @@ fn main()
             continue;
         };
         std::os::seraph::log!("running {TESTERS_DIR}/{name}");
-        match run_one(name, &seeds, &decl.plan, bound)
+        match run_one(name, &decl.plan, bound)
         {
             Ok(()) =>
             {
@@ -135,44 +128,151 @@ fn main()
     {
         std::os::seraph::log!("SOME TESTS FAILED");
     }
-
-    shutdown(pwrmgr_auth);
 }
 
-/// Read the recipe's declarations from the env. A refusal, the log line
-/// that says why, fails the run before any tester starts.
+/// Read the declarations from the plan file [`PLAN_PATH`]. A refusal, the log
+/// line that says why, fails the run before any tester starts.
 fn declarations() -> Result<Declarations, String>
 {
-    let seeds = std::env::var(TESTER_SEEDS).unwrap_or_default();
-    let plan = SeedPlan::parse(&seeds, SEED_SLOTS)
+    let text =
+        std::fs::read_to_string(PLAN_PATH).map_err(|e| format!("{PLAN_PATH} not read: {e}"))?;
+    let file = Plan::parse(&text).map_err(|e| format!("{PLAN_PATH} refused: {e:?}"))?;
+    let plan = SeedPlan::parse(file.get(TESTER_SEEDS))
         .map_err(|e| format!("{TESTER_SEEDS} refused: {e:?}"))?;
-    let testers = TesterList::parse(&std::env::var(TESTERS).unwrap_or_default())
-        .map_err(|e| format!("{TESTERS} refused: {e:?}"))?;
+    let testers =
+        TesterList::parse(file.get(TESTERS)).map_err(|e| format!("{TESTERS} refused: {e:?}"))?;
     if let Some(tester) = testers.unlisted_seed_entry(&plan)
     {
         return Err(format!(
             "{TESTER_SEEDS} refused: {tester} is not named in {TESTERS}"
         ));
     }
-    let bound_ms = std::env::var(TESTER_BOUND_MS).unwrap_or_default();
+    let bound_ms = file.get(TESTER_BOUND_MS);
     let bound =
-        parse_bound(&bound_ms).ok_or_else(|| format!("{TESTER_BOUND_MS} refused: {bound_ms:?}"))?;
-    let run_bound_ms = std::env::var(TESTER_RUN_BOUND_MS).unwrap_or_default();
-    let run_bound = parse_bound(&run_bound_ms)
+        parse_bound(bound_ms).ok_or_else(|| format!("{TESTER_BOUND_MS} refused: {bound_ms:?}"))?;
+    let run_bound_ms = file.get(TESTER_RUN_BOUND_MS);
+    let run_bound = parse_bound(run_bound_ms)
         .ok_or_else(|| format!("{TESTER_RUN_BOUND_MS} refused: {run_bound_ms:?}"))?;
     Ok(Declarations {
         plan,
         testers,
         bound,
         run_bound,
+        apps: apps(file.get(APPS)),
     })
+}
+
+/// The directory under `/files` the storage check makes and removes.
+const STORAGE_DIR: &str = "/files/usertest-view";
+
+/// Check the session view usertest leads (docs/filesystem-layout.md § Session
+/// view): `/apps` lists exactly `apps`, the apps of the test profile's sets,
+/// `/settings` `common` and one entry per app, and a directory under
+/// `/files`, which crosses into the owner's storage, takes a create, a rename
+/// and a remove. Each check logs its verdict; the count of failed checks is
+/// returned.
+fn check_view(apps: &[String]) -> usize
+{
+    let mut settings = vec![SETTINGS_COMMON.to_string()];
+    settings.extend(apps.iter().cloned());
+    let mut failed = 0usize;
+    for (dir, expected) in [("/apps", apps.to_vec()), ("/settings", settings)]
+    {
+        let verdict = list(dir).and_then(|found| {
+            let mismatches = view_listing(&expected, &found);
+            if mismatches.is_empty()
+            {
+                Ok(())
+            }
+            else
+            {
+                Err(format!("listed {found:?}: {mismatches:?}"))
+            }
+        });
+        failed = failed.saturating_add(report(&format!("view {dir}"), verdict));
+    }
+    failed.saturating_add(report("view /files", storage_round_trip()))
+}
+
+/// Log `what`'s verdict, `PASS` or `FAIL` with the reason: 1 for a failure,
+/// 0 for a pass.
+fn report(what: &str, verdict: Result<(), String>) -> usize
+{
+    match verdict
+    {
+        Ok(()) =>
+        {
+            std::os::seraph::log!("{what}: PASS");
+            0
+        }
+        Err(reason) =>
+        {
+            std::os::seraph::log!("{what}: FAIL, {reason}");
+            1
+        }
+    }
+}
+
+/// The names `dir` lists, taken lossily.
+fn list(dir: &str) -> Result<Vec<String>, String>
+{
+    std::fs::read_dir(dir)
+        .map_err(|e| format!("{dir} not read: {e}"))?
+        .map(|entry| {
+            entry
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .map_err(|e| format!("{dir} not read: {e}"))
+        })
+        .collect()
+}
+
+/// Create a file in a new directory under `/files`, rename it, read it at
+/// its new name, remove it and the directory, checking after each step that
+/// the old name is gone. A directory an earlier run left is removed first.
+fn storage_round_trip() -> Result<(), String>
+{
+    const BYTES: &[u8] = b"session view";
+    let gone = |path: &str, what: &str| {
+        if std::fs::metadata(path).is_ok()
+        {
+            Err(format!("{path} still present after {what}"))
+        }
+        else
+        {
+            Ok(())
+        }
+    };
+    if std::fs::metadata(STORAGE_DIR).is_ok()
+    {
+        std::fs::remove_dir_all(STORAGE_DIR)
+            .map_err(|e| format!("{STORAGE_DIR} left by a run not removed: {e}"))?;
+    }
+    std::fs::create_dir(STORAGE_DIR).map_err(|e| format!("mkdir {STORAGE_DIR}: {e}"))?;
+    let from = format!("{STORAGE_DIR}/created");
+    let to = format!("{STORAGE_DIR}/renamed");
+    std::fs::write(&from, BYTES).map_err(|e| format!("create {from}: {e}"))?;
+    std::fs::rename(&from, &to).map_err(|e| format!("rename {from} to {to}: {e}"))?;
+    gone(&from, "the rename")?;
+    let read = std::fs::read(&to).map_err(|e| format!("read {to}: {e}"))?;
+    if read != BYTES
+    {
+        return Err(format!("{to} holds {read:?}, not what was written"));
+    }
+    std::fs::remove_file(&to).map_err(|e| format!("remove {to}: {e}"))?;
+    gone(&to, "the remove")?;
+    if !list(STORAGE_DIR)?.is_empty()
+    {
+        return Err(format!("{STORAGE_DIR} not empty after the remove"));
+    }
+    std::fs::remove_dir(STORAGE_DIR).map_err(|e| format!("rmdir {STORAGE_DIR}: {e}"))?;
+    gone(STORAGE_DIR, "the rmdir")
 }
 
 /// The names of the files under `/system/tests/programs/`, sorted for the same
 /// order on every boot. A directory that cannot be read is logged and holds
-/// none, so every tester the recipe names is reported missing and the run
+/// none, so every tester the plan file names is reported missing and the run
 /// fails; a name that is not UTF-8 is taken lossily, and fails the run as
-/// one the recipe does not name.
+/// one the plan file does not name.
 fn discover_testers() -> Vec<String>
 {
     let entries = match std::fs::read_dir(TESTERS_DIR)
@@ -193,19 +293,14 @@ fn discover_testers() -> Vec<String>
     out
 }
 
-/// Spawn the tester `name` with a copy of each seed `decl` declares for it
+/// Spawn the tester `name` with a copy of each capability `plan` declares for it
 /// as its bootstrap caps, forward its stdout and stderr to the boot log
 /// under a per-tester prefix, each on a thread of its own, and turn its exit
 /// status into a pass/fail. A tester with no declared seeds gets no creator
 /// endpoint. A run that outlives `bound` fails, its tester killed.
-fn run_one(
-    name: &str,
-    seeds: &[u64; SEED_SLOTS],
-    plan: &SeedPlan,
-    bound: Duration,
-) -> Result<(), String>
+fn run_one(name: &str, plan: &SeedPlan, bound: Duration) -> Result<(), String>
 {
-    let caps = copy_seeds(plan.slots_for(name), seeds)?;
+    let caps = copy_seeds(plan.names_for(name))?;
     let mut command = Command::new(format!("{TESTERS_DIR}/{name}"));
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     if !caps.is_empty()
@@ -296,15 +391,20 @@ fn reader_input(stream: impl std::io::Read + Send + 'static) -> Box<dyn std::io:
     Box::new(stream)
 }
 
-/// A copy of each seed of `slots` for one tester. A copy that fails
-/// releases the copies made before it. `SeedPlan::parse` kept every
-/// declared slot below `SEED_SLOTS`.
-fn copy_seeds(slots: &[usize], seeds: &[u64; SEED_SLOTS]) -> Result<Vec<u64>, String>
+/// A copy of each capability `names` names, found by name in the bootstrap
+/// rounds, for one tester. A name with no capability fails the run, and a
+/// failure releases the copies made before it.
+fn copy_seeds(names: &[String]) -> Result<Vec<u64>, String>
 {
     let mut caps = Vec::new();
-    for &slot in slots
+    for name in names
     {
-        match copy_seed(seeds.get(slot).copied().unwrap_or(0))
+        let copied = match std::os::seraph::bootstrap_cap(name)
+        {
+            Some(seed) => copy_seed(seed),
+            None => Err(format!("no capability named {name}")),
+        };
+        match copied
         {
             Ok(cap) => caps.push(cap),
             Err(e) =>
@@ -402,70 +502,13 @@ fn forward_lines<R: std::io::Read>(tester: &str, stream: &str, mut r: R)
     }
 }
 
-/// A copy of `seed` with its own rights, for one tester to take; `0` for an
-/// absent seed, which the tester's slot then shows absent.
+/// A copy of `seed` with its own rights, for one tester to take.
 fn copy_seed(seed: u64) -> Result<u64, String>
 {
-    if seed == 0
-    {
-        return Ok(0);
-    }
     let tag_rights = syscall::cap_info(seed, syscall_abi::CAP_INFO_TAG_RIGHTS)
         .map_err(|e| format!("seed rights: {e}"))?;
     // CAP_INFO_TAG_RIGHTS packs the tag above bit 32 and the rights below it.
     let rights = tag_rights & 0xFFFF_FFFF;
     syscall::cap_copy(seed, startup_info().self_cspace, rights)
         .map_err(|e| format!("seed copy: {e}"))
-}
-
-/// Bootstrap the recipe's seeds from the creator-endpoint rounds: pwrmgr's
-/// SHUTDOWN-badged SEND at [`OWN_SLOT`], which the recipe seeds first, then
-/// the authorities the testers are declared to take. Absent caps come back as
-/// zero; without the shutdown authority the shutdown step logs a skip instead
-/// of powering off (boot stays up for inspection).
-fn bootstrap_seeds() -> [u64; SEED_SLOTS]
-{
-    let info = startup_info();
-    if info.creator_endpoint == 0
-    {
-        return [0; SEED_SLOTS];
-    }
-    #[expect(
-        clippy::cast_ptr_alignment,
-        reason = "the IPC buffer page is 4 KiB-aligned, stricter than u64"
-    )]
-    let ipc_buf = info.ipc_buffer.cast::<u64>();
-    // SAFETY: IPC buffer is registered by `_start` and page-aligned by the
-    // boot protocol.
-    // Only the present caps ride, named by each round's presence word; an
-    // absent slot decodes as `0`. Seeds past `SEED_SLOTS` are released.
-    unsafe { ipc::bootstrap::request_slots::<SEED_SLOTS>(info.creator_endpoint, ipc_buf) }
-        .unwrap_or([0; SEED_SLOTS])
-}
-
-/// Terminal — pwrmgr powers off and QEMU exits. A reply arrives only on
-/// failure (cap missing the authority badge or pwrmgr cannot power off);
-/// in that case the log records the symptom and the process falls through
-/// to its normal exit, leaving the system idle.
-fn shutdown(pwrmgr_auth: u64)
-{
-    if pwrmgr_auth == 0
-    {
-        std::os::seraph::log!("shutdown not requested: no pwrmgr authority cap");
-        return;
-    }
-    let info = startup_info();
-    #[expect(
-        clippy::cast_ptr_alignment,
-        reason = "the IPC buffer page is 4 KiB-aligned, stricter than u64"
-    )]
-    let ipc_buf = info.ipc_buffer.cast::<u64>();
-    let msg = ipc::IpcMessage::new(ipc::pwrmgr_labels::SHUTDOWN);
-    // SAFETY: ipc_buf is the registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call(pwrmgr_auth, &msg, ipc_buf) };
-    match reply
-    {
-        Ok(r) => std::os::seraph::log!("pwrmgr SHUTDOWN answered, label={:#x}", r.label),
-        Err(e) => std::os::seraph::log!("pwrmgr SHUTDOWN failed, err={e}"),
-    }
 }

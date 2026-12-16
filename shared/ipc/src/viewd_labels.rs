@@ -254,102 +254,64 @@ const _: () = core::assert!(
     "a view-service label has no row, or a row no label"
 );
 
-/// Up to `N` bytes held in place, as a request carries them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Text<const N: usize>
+/// The name block at word `at` of `admitted`'s words, in place: its length
+/// word, 1 to `max`, then its bytes, packed little-endian and zero-padded to
+/// a whole word, and the word after it. `None` when the length is out of
+/// range, the words do not hold the bytes, or a padding byte is not zero, so
+/// a block read is the one `crate::with_name_block` builds of its bytes.
+fn block_at<'a>(
+    admitted: &'a Admitted<'_, ViewOp>,
+    at: usize,
+    max: usize,
+) -> Option<(&'a [u8], usize)>
 {
-    len: usize,
-    bytes: [u8; N],
+    let len = usize::try_from(*admitted.words().get(at)?).ok()?;
+    if len == 0 || len > max
+    {
+        return None;
+    }
+    let first = at.checked_add(1)?;
+    let next = first.checked_add(len.div_ceil(8))?;
+    let held = admitted
+        .data_bytes()
+        .get(first.checked_mul(8)?..next.checked_mul(8)?)?;
+    let (bytes, padding) = held.split_at_checked(len)?;
+    padding.iter().all(|&b| b == 0).then_some((bytes, next))
 }
 
-impl<const N: usize> Text<N>
-{
-    /// `bytes` held; `None` when it is empty or longer than `N`.
-    #[must_use]
-    pub fn new(bytes: &[u8]) -> Option<Self>
-    {
-        if bytes.is_empty() || bytes.len() > N
-        {
-            return None;
-        }
-        let mut held = [0u8; N];
-        held.get_mut(..bytes.len())?.copy_from_slice(bytes);
-        Some(Self {
-            len: bytes.len(),
-            bytes: held,
-        })
-    }
-
-    /// The bytes held.
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8]
-    {
-        // `len` is at most `N` by construction.
-        self.bytes.get(..self.len).unwrap_or_default()
-    }
-
-    /// The name block at word `at` of `words`: its length word, 1 to `N`,
-    /// then its bytes, packed little-endian, and the word after it. `None`
-    /// when the length is out of range, the words do not hold the bytes, or
-    /// a byte of the last word past the length is not zero.
-    fn read(words: &[u64], at: usize) -> Option<(Self, usize)>
-    {
-        let len = usize::try_from(*words.get(at)?).ok()?;
-        if len == 0 || len > N
-        {
-            return None;
-        }
-        let first = at.checked_add(1)?;
-        let next = first.checked_add(len.div_ceil(8))?;
-        let mut bytes = [0u8; N];
-        for (w, (chunk, word)) in bytes.chunks_mut(8).zip(words.get(first..next)?).enumerate()
-        {
-            let le = word.to_le_bytes();
-            // The bytes of the word past the name's length are zero, so the
-            // block is the one `crate::with_name_block` builds of the name.
-            let held = len.saturating_sub(w.saturating_mul(8)).min(8);
-            if le.get(held..)?.iter().any(|&b| b != 0)
-            {
-                return None;
-            }
-            chunk.copy_from_slice(le.get(..chunk.len())?);
-        }
-        Some((Self { len, bytes }, next))
-    }
-}
-
-/// An [`INIT`] request, as [`decode_init`] reads it.
+/// An [`INIT`] request, as [`decode_init`] reads it in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InitRequest
+pub struct InitRequest<'a>
 {
     /// The view's flags, of [`VIEW_FLAGS`].
     pub flags: u64,
     /// The session's owner root, when it holds owner storage.
     pub owner_root: Option<u64>,
-    sets: [Text<SET_PATH_MAX>; SETS_MAX],
+    sets: [&'a [u8]; SETS_MAX],
     set_count: usize,
 }
 
-impl InitRequest
+impl<'a> InitRequest<'a>
 {
     /// The request of `flags`, `sets` in the profile's order and
     /// `owner_root`; `None` when a flag is not of [`VIEW_FLAGS`], there are
     /// more than [`SETS_MAX`] sets, or a path is empty or longer than
     /// [`SET_PATH_MAX`].
     #[must_use]
-    pub fn new(flags: u64, sets: &[&[u8]], owner_root: Option<u64>) -> Option<Self>
+    pub fn new(flags: u64, sets: &[&'a [u8]], owner_root: Option<u64>) -> Option<Self>
     {
         if flags & !VIEW_FLAGS != 0 || sets.len() > SETS_MAX
         {
             return None;
         }
-        let mut held = [Text {
-            len: 0,
-            bytes: [0; SET_PATH_MAX],
-        }; SETS_MAX];
-        for (slot, path) in held.iter_mut().zip(sets)
+        let mut held: [&[u8]; SETS_MAX] = [&[]; SETS_MAX];
+        for (slot, &path) in held.iter_mut().zip(sets)
         {
-            *slot = Text::new(path)?;
+            if path.is_empty() || path.len() > SET_PATH_MAX
+            {
+                return None;
+            }
+            *slot = path;
         }
         Some(Self {
             flags,
@@ -360,23 +322,23 @@ impl InitRequest
     }
 
     /// The sets' install paths, in the profile's order.
-    pub fn sets(&self) -> impl Iterator<Item = &[u8]>
+    pub fn sets(&self) -> impl Iterator<Item = &'a [u8]>
     {
-        self.sets.iter().take(self.set_count).map(Text::as_bytes)
+        self.sets.into_iter().take(self.set_count)
     }
 }
 
-/// Read an [`INIT`] the gate admitted.
+/// Read an [`INIT`] the gate admitted, its set paths in place.
 ///
 /// # Errors
 ///
 /// `viewd_errors::INVALID_ARGUMENT` for a flag outside [`VIEW_FLAGS`], a set
-/// count past [`SETS_MAX`], a name block [`Text`] does not read, or a word
-/// after the last block. The caller deletes the request's cap on a refusal.
-pub fn decode_init(admitted: &Admitted<'_, ViewOp>) -> Result<InitRequest, u64>
+/// count past [`SETS_MAX`], a set path that is not a name block of 1 to
+/// [`SET_PATH_MAX`] bytes, or a word after the last block. The caller deletes
+/// the request's cap on a refusal.
+pub fn decode_init<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<InitRequest<'a>, u64>
 {
     let invalid = viewd_errors::INVALID_ARGUMENT;
-    let words = admitted.words();
     let flags = admitted.word(0);
     let count = usize::try_from(admitted.word(1)).map_err(|_| invalid)?;
     if flags & !VIEW_FLAGS != 0 || count > SETS_MAX
@@ -386,20 +348,17 @@ pub fn decode_init(admitted: &Admitted<'_, ViewOp>) -> Result<InitRequest, u64>
     let mut request = InitRequest {
         flags,
         owner_root: admitted.caps().first().copied(),
-        sets: [Text {
-            len: 0,
-            bytes: [0; SET_PATH_MAX],
-        }; SETS_MAX],
+        sets: [&[]; SETS_MAX],
         set_count: count,
     };
     let mut at = 2;
     for slot in request.sets.iter_mut().take(count)
     {
-        let (path, next) = Text::read(words, at).ok_or(invalid)?;
+        let (path, next) = block_at(admitted, at, SET_PATH_MAX).ok_or(invalid)?;
         *slot = path;
         at = next;
     }
-    if at != words.len()
+    if at != admitted.words().len()
     {
         return Err(invalid);
     }
@@ -409,7 +368,7 @@ pub fn decode_init(admitted: &Admitted<'_, ViewOp>) -> Result<InitRequest, u64>
 /// The message of `request`, as sessiond sends it: [`decode_init`] reads it
 /// back as `request`.
 #[must_use]
-pub fn init_message(request: &InitRequest) -> IpcMessage
+pub fn init_message(request: &InitRequest<'_>) -> IpcMessage
 {
     let mut words = [0u64; INIT_MAX_WORDS];
     words[0] = request.flags;
@@ -417,7 +376,7 @@ pub fn init_message(request: &InitRequest) -> IpcMessage
     let mut at = 2;
     for path in request.sets()
     {
-        // Each path is 1 to SET_PATH_MAX bytes (`Text::new`) and the words
+        // Each path is 1 to SET_PATH_MAX bytes (`InitRequest::new`) and the words
         // hold SETS_MAX blocks at their longest, so every block is written.
         at =
             crate::procmgr_labels::put_name_block(&mut words, at, path, SET_PATH_MAX).unwrap_or(at);
@@ -478,21 +437,17 @@ impl InitAnswer
     }
 }
 
-/// A [`RESOLVE_COMMAND`] request, as [`decode_resolve`] reads it: the name.
-pub type ResolveRequest = Text<COMMAND_NAME_MAX>;
-
-/// Read a [`RESOLVE_COMMAND`] the gate admitted.
+/// Read a [`RESOLVE_COMMAND`] the gate admitted: the name, in place.
 ///
 /// # Errors
 ///
-/// `viewd_errors::INVALID_ARGUMENT` for a name block [`Text`] does not read or
-/// a word after it.
-pub fn decode_resolve(admitted: &Admitted<'_, ViewOp>) -> Result<ResolveRequest, u64>
+/// `viewd_errors::INVALID_ARGUMENT` for a name that is not a name block of 1
+/// to [`COMMAND_NAME_MAX`] bytes, or a word after it.
+pub fn decode_resolve<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<&'a [u8], u64>
 {
-    let words = admitted.words();
-    match Text::read(words, 0)
+    match block_at(admitted, 0, COMMAND_NAME_MAX)
     {
-        Some((name, next)) if next == words.len() => Ok(name),
+        Some((name, next)) if next == admitted.words().len() => Ok(name),
         _ => Err(viewd_errors::INVALID_ARGUMENT),
     }
 }
@@ -612,21 +567,54 @@ impl<'a> ResolveAnswer<'a>
 mod proofs
 {
     //! The contract of the view service's gate and decoders
-    //! (`crate::property::viewd_requests_hold`) on every request of up to
-    //! twelve data words, on both request-endpoint kinds and a node cap.
+    //! (`crate::property::viewd_requests_hold`), of its replies' readers
+    //! (`crate::property::viewd_replies_hold`) and of a `RESOLVE_COMMAND`'s
+    //! round trip (`crate::property::viewd_resolve_round_trip_holds`), each
+    //! on every input up to the bounds its harness states. An `INIT`'s round
+    //! trip (`crate::property::viewd_init_round_trip_holds`) lies outside
+    //! them: a harness of two one-word set paths passes the 12 GiB memory
+    //! limit. The in-place harness proves every `INIT` the decoder reads, and
+    //! the property's fuzz target and the host tests check the round trip.
 
     use crate::property;
 
-    /// Any request of up to twelve words, on any badge, is decided by the
-    /// table's rows, admitted only on its endpoint's kind, and read back as
-    /// built or refused with `INVALID_ARGUMENT`. The longest loop is the
-    /// walk of a name block's words, so an unwind bound of 13 covers it.
+    /// Any request of up to eight words, on any label and badge, is decided
+    /// by the table's rows, admitted only on its endpoint's kind, and read in
+    /// place or refused with `INVALID_ARGUMENT`: eight words reach an `INIT`
+    /// of three one-word set paths, a name of up to 56 bytes, and every
+    /// refusal. The longest loop is the harness's fill of the 8 words, so an
+    /// unwind bound of 9 covers it.
     #[kani::proof]
-    #[kani::unwind(13)]
-    fn every_request_is_decided_and_read_exactly()
+    #[kani::unwind(9)]
+    fn every_request_is_decided_and_read_in_place()
     {
-        let msg = property::any_message::<12>();
+        let msg = property::any_message::<8>();
         property::viewd_requests_hold(&msg, kani::any());
+    }
+
+    /// Any `RESOLVE_COMMAND` name of up to 17 bytes is built exactly when it
+    /// is not empty, and read back as it was built: three words, so a longer
+    /// name repeats the two-word case. The longest loop is the builder's walk
+    /// of the name's up to 3 words or the comparison of a word's 8 bytes, so
+    /// an unwind bound of 10 covers it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_resolve_is_read_back_as_it_was_built()
+    {
+        let name: [u8; 17] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= name.len());
+        property::viewd_resolve_round_trip_holds(&name[..len]);
+    }
+
+    /// Any reply of up to eight words that an answer reads is the reply of
+    /// the answer it reads. The longest loop is the harness's fill of the 8
+    /// words, so an unwind bound of 9 covers it.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn every_reply_is_read_exactly()
+    {
+        property::viewd_replies_hold(&property::any_message::<8>());
     }
 }
 
@@ -678,11 +666,17 @@ mod tests
         }
     }
 
-    fn decode(msg: &IpcMessage, badge: u64) -> Option<Result<InitRequest, u64>>
+    /// `msg`'s decode on `badge`, when the gate admits it, with what `read`
+    /// makes of a request read: the request borrows the admitted message.
+    fn decode<T>(
+        msg: &IpcMessage,
+        badge: u64,
+        read: impl FnOnce(InitRequest<'_>) -> T,
+    ) -> Option<Result<T, u64>>
     {
         let msg = IpcMessage { badge, ..*msg };
         let admitted = crate::gate::gate_with(&TABLE, &msg, |_| {}).ok()?;
-        Some(decode_init(&admitted))
+        Some(decode_init(&admitted).map(read))
     }
 
     // Defect caught: an INIT whose decode loses a set, reorders the sets,
@@ -698,48 +692,54 @@ mod tests
         for owner in [None, Some(41)]
         {
             let request = InitRequest::new(VIEW_SYSTEM | VIEW_PROGRAMS, &sets, owner).unwrap();
-            let read = decode(&init_message(&request), SESSIOND_BADGE)
-                .unwrap()
-                .unwrap();
-            assert_eq!(read, request);
-            assert!(read.sets().eq(sets.iter().copied()));
-            assert_eq!(read.owner_root, owner);
+            let read = decode(&init_message(&request), SESSIOND_BADGE, |read| {
+                read == request && read.sets().eq(sets.iter().copied()) && read.owner_root == owner
+            });
+            assert_eq!(read, Some(Ok(true)));
         }
     }
 
     // Defect caught: an INIT with an unknown flag, too many sets, a block
-    // past its words or a word after the last block taken as a view.
+    // past its words, a padding byte that is not zero or a word after the
+    // last block taken as a view.
     #[test]
     fn an_ill_formed_init_is_refused()
     {
         let invalid = Some(Err(viewd_errors::INVALID_ARGUMENT));
+        let decode = |msg: &IpcMessage| decode(msg, SESSIOND_BADGE, |_| ());
         let flag = IpcMessage::builder(INIT).word(0, 4).word(1, 0).build();
-        assert_eq!(decode(&flag, SESSIOND_BADGE), invalid);
+        assert_eq!(decode(&flag), invalid);
         let many = IpcMessage::builder(INIT)
             .word(0, 0)
             .word(1, SETS_MAX as u64 + 1)
             .build();
-        assert_eq!(decode(&many, SESSIOND_BADGE), invalid);
+        assert_eq!(decode(&many), invalid);
         let short = IpcMessage::builder(INIT)
             .word(0, 0)
             .word(1, 1)
             .word(2, 9)
             .word(3, u64::from_le_bytes(*b"/system/"))
             .build();
-        assert_eq!(decode(&short, SESSIOND_BADGE), invalid);
+        assert_eq!(decode(&short), invalid);
         let long = IpcMessage::builder(INIT)
             .word(0, 0)
             .word(1, 1)
             .word(2, SET_PATH_MAX as u64 + 1)
             .build();
-        assert_eq!(decode(&long, SESSIOND_BADGE), invalid);
+        assert_eq!(decode(&long), invalid);
         let request = InitRequest::new(0, &[b"/a.set"], None).unwrap();
-        let mut trailing = init_message(&request);
-        trailing = IpcMessage::builder(INIT)
-            .words(0, trailing.words())
-            .word(trailing.word_count(), 0)
+        let built = init_message(&request);
+        assert_eq!(decode(&built), Some(Ok(())));
+        let trailing = IpcMessage::builder(INIT)
+            .words(0, built.words())
+            .word(built.word_count(), 0)
             .build();
-        assert_eq!(decode(&trailing, SESSIOND_BADGE), invalid);
+        assert_eq!(decode(&trailing), invalid);
+        let padded = IpcMessage::builder(INIT)
+            .words(0, built.words())
+            .word(3, built.word(3) | (1 << 56))
+            .build();
+        assert_eq!(decode(&padded), invalid);
         assert!(InitRequest::new(8, &[], None).is_none());
         assert!(InitRequest::new(0, &[b""], None).is_none());
         assert!(InitRequest::new(0, &[&[b'a'; SET_PATH_MAX + 1]], None).is_none());
@@ -757,7 +757,7 @@ mod tests
             ..resolve_message(name).unwrap()
         };
         let admitted = crate::gate::gate_with(&TABLE, &msg, |_| {}).unwrap();
-        assert_eq!(decode_resolve(&admitted).unwrap().as_bytes(), name);
+        assert_eq!(decode_resolve(&admitted), Ok(&name[..]));
         let trailing = IpcMessage::builder(RESOLVE_COMMAND)
             .words(0, msg.words())
             .word(msg.word_count(), 0)

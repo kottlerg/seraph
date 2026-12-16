@@ -183,8 +183,7 @@ fn resolve_into(
     reply: &mut Reply,
 )
 {
-    match vl::decode_resolve(admitted)
-        .and_then(|name| resolve::resolve(viewd, name.as_bytes(), ipc_buf))
+    match vl::decode_resolve(admitted).and_then(|name| resolve::resolve(viewd, name, ipc_buf))
     {
         Ok(answer) => reply.set_or_delete_caps(answer),
         Err(code) => reply.set_status(code),
@@ -194,7 +193,10 @@ fn resolve_into(
 /// Compose the view `init` names and mint the leader's root on
 /// `namespace`: the view, kept for viewd's lifetime, and the `INIT`
 /// reply; the error code otherwise. The view keeps `init`'s owner root.
-fn init_view(init: &vl::InitRequest, namespace: u64) -> Result<(&'static Viewd, IpcMessage), u64>
+fn init_view(
+    init: &vl::InitRequest<'_>,
+    namespace: u64,
+) -> Result<(&'static Viewd, IpcMessage), u64>
 {
     let composed = sets::compose(init.sets())?;
     let view = composed.view;

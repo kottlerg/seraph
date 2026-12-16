@@ -612,6 +612,15 @@ impl<Op: Copy> Admitted<'_, Op>
         self.msg.words()
     }
 
+    /// The bytes of the data words the request carries, as
+    /// [`IpcMessage::data_bytes`] views them, for a decoder that reads a
+    /// name in place.
+    #[must_use]
+    pub fn data_bytes(&self) -> &[u8]
+    {
+        self.msg.data_bytes()
+    }
+
     /// The capabilities the request delivered.
     #[must_use]
     pub fn caps(&self) -> &[u64]

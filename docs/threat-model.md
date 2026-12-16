@@ -932,15 +932,16 @@ Planned mitigations, each design intent in [signing.md](signing.md) until its Is
 
 ## Sessions and Apps
 
-Implementation status: design intent; not yet implemented, and provisional until v0.13.0
-([#686](https://github.com/kottlerg/seraph/issues/686)), apart from procmgr's creation of a process
-from an app's entry and the identity it records. No session runs from a profile and no program of
-the image is an app: today's session is the operator session, whose leader receives sessiond's
-recipe namespace ([session-supervision.md](session-supervision.md) § Today), and sessiond's handlers
-are § IPC Handlers'. Each mitigation below is planned, under the Issue that builds it, but for the
-part of the first that procmgr builds. [application-model.md](application-model.md),
-[session-supervision.md](session-supervision.md) and [namespace-model.md](namespace-model.md) §
-Views are authoritative for the mechanisms it names.
+Implementation status: partly implemented, and provisional until v0.13.0
+([#686](https://github.com/kottlerg/seraph/issues/686)). Sessions run from image profiles, and each
+session's leader is a program of the image whose root is the session view its view service composes
+([session-supervision.md](session-supervision.md) § Today); no program of the image is an app, and
+sessiond's handlers are § IPC Handlers'. Built: procmgr's creation of a process from an app's entry
+and the identity it records, the view service and the session view, the per-session endpoints of
+vfsd, fatfs and the view service, and the budget split. Each mitigation below says which of its
+parts are built; the rest is planned, under the Issue that builds it.
+[application-model.md](application-model.md), [session-supervision.md](session-supervision.md) and
+[namespace-model.md](namespace-model.md) § Views are authoritative for the mechanisms it names.
 
 **Attacker.** An app a session runs, whose seal verifies under a root the session's `trust` admits,
 acting against the person, the owner or another app: it asks for more than it needs, launches other
@@ -957,7 +958,7 @@ every capability minted for it.
 [signing.md](signing.md) specifies (§ Boot-Chain Signatures). sessiond, the view service and the
 servers of a session's endpoints execute as built.
 
-**Mitigations.** Planned:
+**Mitigations.**
 
 - Identity from trust material: procmgr creates a process from an app's entry only when the seal
   verifies in the app role against the root the creator expects and the identifier and seal hash

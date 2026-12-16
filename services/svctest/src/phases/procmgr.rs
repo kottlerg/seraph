@@ -309,19 +309,24 @@ pub(crate) fn try_logd_query_call(
     msg: &ipc::IpcMessage,
 ) -> Result<ipc::IpcMessage, String>
 {
-    logd_query_call_quiet(cap, msg).map_err(|failure| failure.to_string())
+    logd_query_call_quiet(cap, msg, logd_call_bound_ms()).map_err(|failure| failure.to_string())
 }
 
-/// [`try_logd_query_call`], with its failure as a [`QueryFailure`], so it
-/// allocates nothing.
-fn logd_query_call_quiet(cap: u64, msg: &ipc::IpcMessage) -> Result<ipc::IpcMessage, QueryFailure>
+/// [`try_logd_query_call`] bounded by `bound_ms`, with its failure as a
+/// [`QueryFailure`], so it allocates nothing.
+fn logd_query_call_quiet(
+    cap: u64,
+    msg: &ipc::IpcMessage,
+    bound_ms: u32,
+) -> Result<ipc::IpcMessage, QueryFailure>
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-    unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, logd_call_bound_ms()) }.map_err(|err| {
+    unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, bound_ms) }.map_err(|err| {
         QueryFailure::Call {
             label: msg.label,
             err,
+            bound_ms,
         }
     })
 }
@@ -334,13 +339,15 @@ fn logd_query_call_quiet(cap: u64, msg: &ipc::IpcMessage) -> Result<ipc::IpcMess
 pub(crate) enum QueryFailure
 {
     /// The call with `label` failed with `err`, `WouldBlock` when logd did
-    /// not answer it within [`LOGD_CALL_BOUND`].
+    /// not answer it within its bound, `bound_ms`.
     Call
     {
         /// The query's label.
         label: u64,
         /// The call's error.
         err: i64,
+        /// The call's bound in milliseconds.
+        bound_ms: u32,
     },
     /// logd refused `QUERY_HISTORY` with this reply label.
     Refused(u64),
@@ -356,15 +363,15 @@ impl core::fmt::Display for QueryFailure
     {
         match *self
         {
-            Self::Call { label, err } if err == SyscallError::WouldBlock as i64 =>
+            Self::Call {
+                label,
+                err,
+                bound_ms,
+            } if err == SyscallError::WouldBlock as i64 =>
             {
-                write!(
-                    f,
-                    "logd query {label:#x} not answered within {} ms",
-                    logd_call_bound_ms()
-                )
+                write!(f, "logd query {label:#x} not answered within {bound_ms} ms")
             }
-            Self::Call { label, err } => write!(f, "logd query {label:#x} failed, err={err}"),
+            Self::Call { label, err, .. } => write!(f, "logd query {label:#x} failed, err={err}"),
             Self::Refused(label) =>
             {
                 write!(f, "logd_death_forward: QUERY_HISTORY refused ({label:#x})")
@@ -614,25 +621,30 @@ fn walk_history(
     each: impl FnMut(&ipc::log_query::HistoryEntryView<'_>) -> bool,
 ) -> Result<(), String>
 {
-    walk_history_quiet(query, badge, serials, each).map_err(|failure| failure.to_string())
+    walk_history_quiet(query, badge, serials, logd_call_bound_ms(), each)
+        .map_err(|failure| failure.to_string())
 }
 
-/// [`try_logd_history_each`], with its failure as a [`QueryFailure`]: it
-/// allocates nothing, on a failure too, so a phase may poll a restarting logd
-/// with it while the pool stands at the growth floor.
+/// [`try_logd_history_each`], each call bounded by `bound_ms`, with its
+/// failure as a [`QueryFailure`]: it allocates nothing, on a failure too, so
+/// a phase may poll a restarting logd with it while the pool stands at the
+/// growth floor.
 pub(crate) fn logd_history_quiet(
     query: u64,
+    bound_ms: u32,
     each: impl FnMut(&ipc::log_query::HistoryEntryView<'_>) -> bool,
 ) -> Result<(), QueryFailure>
 {
-    walk_history_quiet(query, None, None, each)
+    walk_history_quiet(query, None, None, bound_ms, each)
 }
 
-/// [`walk_history`], with its failure as a [`QueryFailure`].
+/// [`walk_history`], each call bounded by `bound_ms`, with its failure as a
+/// [`QueryFailure`].
 fn walk_history_quiet(
     query: u64,
     badge: Option<u64>,
     serials: Option<[Option<u64>; 2]>,
+    bound_ms: u32,
     mut each: impl FnMut(&ipc::log_query::HistoryEntryView<'_>) -> bool,
 ) -> Result<(), QueryFailure>
 {
@@ -646,7 +658,7 @@ fn walk_history_quiet(
     };
     loop
     {
-        let reply = logd_query_call_quiet(query, &req.message())?;
+        let reply = logd_query_call_quiet(query, &req.message(), bound_ms)?;
         if reply_status(reply.label) != QUERY_OK
         {
             return Err(QueryFailure::Refused(reply.label));

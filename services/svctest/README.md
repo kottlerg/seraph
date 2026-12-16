@@ -685,7 +685,11 @@ act of oomd's off memhog; has memhog fill the pool; faults logd's main thread on
 `CRITICAL` and the cold walks of check 5 below are done; and waits, still in the window, until the
 new instance's history holds svcmgr's `service died: logd` and `service restarted: logd` lines
 stamped after the kill, which svcmgr writes once it reads the instance's gate bit, so the instance
-serves. That wait reads logd through `caps[6]` every 10 ms for up to 30 s, and allocates nothing.
+serves. That wait reads logd through `caps[6]` every 10 ms until 8 s after the kill, and allocates
+nothing: the log sink's memory wait, which a failed create of the next instance enters, counts its
+retries (one a second) at `CRITICAL` too and leaves logd down after 10
+([Restart Protocol](../svcmgr/docs/restart-protocol.md) § Decision tree), so the window ends with
+two of them left for a restart once the level has fallen.
 Only then does the window end: the phase withdraws the gate and oomd's next act stops memhog, or
 svctest stops it through `caps[30]` when no oomd stops it. The phase, not the timing, thus orders
 the restart before the stop. oomd's own stop, its grace after the level reads `CRITICAL`, would race

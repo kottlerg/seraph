@@ -76,14 +76,18 @@
 //! window ends only then (`super::oom::critical_window`): `stopsrc`'s gate
 //! holds every act of oomd's off the fixture until svctest withdraws it, and
 //! svctest stops the fixture itself when no oomd stops it. The restart thus
-//! comes before the stop within [`RESTART_TIMEOUT`], however long crashd's
-//! report of the fault takes, which logd's death reaches svcmgr only after
-//! (its `FAULT_BOUND`, 2 s, `services/crashd/docs/operation.md` § Bounds).
-//! oomd's own stop, its grace after the level reads `CRITICAL`, would race
-//! that report: svcmgr, serving a stop that came first while no logd
-//! received, waits out the stop line's log call and restarts logd only after
-//! the level has fallen. A wait that ends without the instance serving ends
-//! the window too, and the phase fails once the level has fallen.
+//! comes before the stop within [`SERVE_BOUND`] of the kill, however long
+//! crashd's report of the fault takes, which logd's death reaches svcmgr only
+//! after (its `FAULT_BOUND`, 2 s, `services/crashd/docs/operation.md`
+//! § Bounds). oomd's own stop, its grace after the level reads `CRITICAL`,
+//! would race that report: svcmgr, serving a stop that came first while no
+//! logd received, waits out the stop line's log call and restarts logd only
+//! after the level has fallen. A wait that ends without the instance serving
+//! ends the window too, and the phase fails once the level has fallen. The
+//! bound leaves the log sink's memory wait, which counts its retries at
+//! `CRITICAL` too and leaves logd down once they are spent
+//! (`svcmgr_defs::memory_wait::LOG_SINK_RETRY_LIMIT`), [`RETRIES_IN_HAND`]
+//! retries for a restart once the level has fallen.
 //!
 //! Once the level has fallen, the phase requires the new instance's history to
 //! hold svcmgr's line for its stop of the fixture, stamped after the kill.
@@ -184,6 +188,22 @@ const SVCMGR_LINES: [&[u8]; 2] = [b"service died: logd", b"service restarted: lo
 /// the fixture held (`services/svcmgr/src/stop.rs` `handle_stop_candidate`).
 const MEMHOG_STOP_LINE: &[u8] = b"stop memhog: stopped for a stop-authority holder";
 
+/// The timed retries of the log sink's memory wait
+/// (`svcmgr_defs::memory_wait::LOG_SINK_RETRY_LIMIT`) that the `logd_reserve`
+/// phase leaves in hand when its window ends: a restart of logd that has not
+/// served by then may be in that wait, which counts its retries at `CRITICAL`
+/// too and leaves logd down once they are spent, so the window ends while the
+/// wait can still restart logd once the level has fallen. A test wait bound.
+const RETRIES_IN_HAND: u32 = 2;
+
+/// How long after the kill the `logd_reserve` phase waits, inside its window,
+/// for logd's next instance to serve ([`serves_within`]): the log sink's
+/// memory wait begins no earlier than the kill and spends a retry every
+/// `svcmgr_defs::memory_wait::MEMORY_RETRY_MS`, so a wait that began when this
+/// bound began has [`RETRIES_IN_HAND`] retries left when it ends (8 s).
+const SERVE_BOUND: Duration = Duration::from_millis(svcmgr_defs::memory_wait::MEMORY_RETRY_MS)
+    .saturating_mul(svcmgr_defs::memory_wait::LOG_SINK_RETRY_LIMIT.saturating_sub(RETRIES_IN_HAND));
+
 /// How much later than `super::procmgr::LOGD_CALL_BOUND` the
 /// `logd_call_bound` phase lets its call return: the kernel's timeout tick and
 /// the phase's own scheduling. A test wait bound.
@@ -272,9 +292,9 @@ pub fn logd_reserve_phase(caps: &Caps)
     reject_waited_restart(caps.logd_query, killed_us, phase);
     assert!(
         served,
-        "{phase}: logd's next instance did not serve within {} s of the kill while memhog held \
+        "{phase}: logd's next instance did not serve within {} ms of the kill while memhog held \
          memory critical (the level read fallen by {fallen_us} us)",
-        RESTART_TIMEOUT.as_secs()
+        SERVE_BOUND.as_millis()
     );
     let restarted_us = await_line_after(caps.logd_query, SVCMGR_LINES[1], killed_us, phase);
     let created_us = await_open_line(caps.logd_query, restarted_us, phase);
@@ -696,23 +716,33 @@ fn fault_main(threads: &[u64], what: &str)
         .unwrap_or_else(|e| panic!("{what}: starting the main thread ({e})"));
 }
 
-/// Whether logd's history, read through `query` every [`POLL_INTERVAL`] for
-/// up to [`RESTART_TIMEOUT`], comes to hold every line of [`SVCMGR_LINES`]
-/// stamped at or after `after_us` by the instance that retained it
-/// (`ipc::log_query::ORIGIN_LIVE`): svcmgr writes them only once it has
-/// restarted logd and read the new instance's gate bit, so they show that
+/// Whether logd's history, read through `query` every [`POLL_INTERVAL`]
+/// until [`SERVE_BOUND`] after `killed_us`, comes to hold every line of
+/// [`SVCMGR_LINES`] stamped at or after `killed_us` by the instance that
+/// retained it (`ipc::log_query::ORIGIN_LIVE`): svcmgr writes them only once it
+/// has restarted logd and read the new instance's gate bit, so they show that
 /// instance serving. A failed read, one no instance answers within its bound
-/// included (`super::procmgr::LOGD_CALL_BOUND`), is read again. Allocates
-/// nothing and writes no log line, so the `logd_reserve` phase waits with it
-/// inside its critical window (`super::oom::critical_window`).
-fn serves_within(query: u64, after_us: u64) -> bool
+/// included (`super::procmgr::LOGD_CALL_BOUND`, cut to the time left), is read
+/// again. Allocates nothing and writes no log line, so the `logd_reserve`
+/// phase waits with it inside its critical window
+/// (`super::oom::critical_window`).
+fn serves_within(query: u64, killed_us: u64) -> bool
 {
-    let start = Instant::now();
+    let deadline_us =
+        killed_us.saturating_add(u64::try_from(SERVE_BOUND.as_micros()).unwrap_or(u64::MAX));
     loop
     {
+        let left_ms = deadline_us.saturating_sub(super::oom::elapsed_us()) / 1000;
+        if left_ms == 0
+        {
+            return false;
+        }
+        let bound_ms = u32::try_from(left_ms)
+            .unwrap_or(u32::MAX)
+            .min(super::procmgr::logd_call_bound_ms());
         let mut held = [false; SVCMGR_LINES.len()];
-        let read = super::procmgr::logd_history_quiet(query, |entry| {
-            if entry.us >= after_us && entry.origin == ipc::log_query::ORIGIN_LIVE
+        let read = super::procmgr::logd_history_quiet(query, bound_ms, |entry| {
+            if entry.us >= killed_us && entry.origin == ipc::log_query::ORIGIN_LIVE
             {
                 for (seen, line) in held.iter_mut().zip(SVCMGR_LINES)
                 {
@@ -724,10 +754,6 @@ fn serves_within(query: u64, after_us: u64) -> bool
         if read.is_ok() && held.iter().all(|&seen| seen)
         {
             return true;
-        }
-        if start.elapsed() >= RESTART_TIMEOUT
-        {
-            return false;
         }
         std::thread::sleep(POLL_INTERVAL);
     }

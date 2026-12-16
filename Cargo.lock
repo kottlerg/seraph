@@ -1511,6 +1511,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "viewd-compose"
+version = "0.1.6"
+dependencies = [
+ "objsig",
+]
+
+[[package]]
 name = "virtio-blk"
 version = "0.1.6"
 dependencies = [

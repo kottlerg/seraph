@@ -29,10 +29,7 @@ use core::prelude::rust_2024::*;
 
 use crate::badge::{Badge, Kind, Rights};
 use crate::gate::{Admitted, BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
-use crate::procmgr_labels::{
-    APP_DIGEST_WORDS, APP_TARGET_MAX_WORDS, AppTarget, CREATE_APP_ENTRY_MAX,
-    CREATE_APP_IDENTIFIER_MAX,
-};
+use crate::procmgr_labels::{APP_DIGEST_WORDS, APP_TARGET_MAX_WORDS, AppTarget};
 use crate::{IpcMessage, MSG_DATA_WORDS_MAX, ns_labels, viewd_errors};
 
 /// The kind of a node cap on the namespace endpoint: kind 0, which every
@@ -96,9 +93,10 @@ pub const VIEW_FLAGS: u64 = VIEW_SYSTEM | VIEW_PROGRAMS;
 pub const SETS_MAX: usize = 4;
 /// The longest install path of a set [`INIT`] names, in bytes.
 pub const SET_PATH_MAX: usize = 64;
-/// The longest command name [`RESOLVE_COMMAND`] takes: a qualified name,
-/// the identifier, `:` and the entry's name.
-pub const COMMAND_NAME_MAX: usize = CREATE_APP_IDENTIFIER_MAX + 1 + CREATE_APP_ENTRY_MAX;
+/// The longest command name [`RESOLVE_COMMAND`] takes: the longest name
+/// `/commands` lists, a namespace name's (`namespace_protocol::MAX_NAME_LEN`,
+/// which the view service asserts equal).
+pub const COMMAND_NAME_MAX: usize = 255;
 
 /// The most data words of an [`INIT`]: the flags, the count, and each set's
 /// name block at its longest.

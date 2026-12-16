@@ -241,7 +241,9 @@ profile to the authority its processes receive, stay in sessiond and out of ever
   creates the leader through the session-creator capability: contained, charged to the jobs node,
   marked a job root, keeping the job-root capability the mark returns, with the interface's queue
   as its death relay. It observes the leader's end through procmgr's observation of the handle the
-  create returns, delivers the leader's named capabilities in its bootstrap rounds, and starts it.
+  create returns, delivers the leader's named capabilities, a program leader's in its bootstrap
+  rounds and an app leader's in the granted table of its view's install at its create, and starts
+  it.
   A session starts only after the sessions and services its profile `requires`. sessiond hands a
   session no capability that svcmgr publishes seed-only, its own seeds included (the
   session-creator capability, vfsd's and logd's session-minter capabilities). The one exception is

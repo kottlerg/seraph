@@ -231,6 +231,7 @@ fn check_app_files(files: &[(String, AppFile)]) -> usize
                 {
                     reads_as_sealed(&path, len, seed).and_then(|()| refuses_changes(&path))
                 }
+                AppFile::Timed { len, seed } => timed_read(&path, len, seed),
                 AppFile::Refused => refused(&path),
                 AppFile::Absent => absent(&path),
             };
@@ -257,6 +258,29 @@ fn as_sealed(bytes: &[u8], len: usize, seed: u8, how: &str) -> Result<(), String
         )),
         None => Ok(()),
     }
+}
+
+/// Open the file at `path` and read it whole once, in one read, which takes
+/// it as pages (`FS_READ_MEMORY`), and log how long each took: the open
+/// checks the whole file against its seal, and the read checks each block
+/// again (services/viewd/docs/apps.md § Block checks). docs/limits.md states
+/// the cost of a block-checked read from these lines.
+fn timed_read(path: &str, len: usize, seed: u8) -> Result<(), String>
+{
+    let start = Instant::now();
+    let mut file = std::fs::File::open(path).map_err(|e| format!("not opened: {e}"))?;
+    let opened = start.elapsed();
+    let mut whole = Vec::new();
+    file.read_to_end(&mut whole)
+        .map_err(|e| format!("not read: {e}"))?;
+    let read = start.elapsed().saturating_sub(opened);
+    as_sealed(&whole, len, seed, "read whole")?;
+    std::os::seraph::log!(
+        "view {path}: {len} bytes, opened in {} us, read in {} us",
+        opened.as_micros(),
+        read.as_micros()
+    );
+    Ok(())
 }
 
 /// Find the file at `path` listed in its directory, and read it whole

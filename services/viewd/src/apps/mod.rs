@@ -15,8 +15,9 @@
 //! ([`Apps::root`]), which the namespace threads mint without a call.
 //!
 //! An app's tree is its seal's lines ([`trees`]): at its first reach procmgr
-//! verifies the seal (`READ_APP_FILE` of its manifest), and viewd reads the
-//! seal's body back from the store, checked against the row's seal hash, so
+//! verifies the seal (`READ_APP_FILE` of the reserved path `seal`, which no
+//! seal lists, so its `NOT_IN_SEAL` answers that the seal verified), and
+//! viewd reads the seal's body back from the store, checked against the row's seal hash, so
 //! its lines are those procmgr verified. A file is served only as the
 //! line it names commits it ([`files`]): `FS_OPEN` reads it whole,
 //! computes each block's leaf and checks the whole against the line, and

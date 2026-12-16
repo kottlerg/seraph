@@ -56,6 +56,13 @@ pub enum AppFile
     {
         len: usize, seed: u8
     },
+    /// The file reads whole once, `len` bytes of the pattern of `seed`,
+    /// its open and its read timed: the cost of a block-checked read
+    /// (docs/limits.md, the view service's `APP_FILE_MAX`).
+    Timed
+    {
+        len: usize, seed: u8
+    },
     /// Its open is refused: its bytes do not check against its seal.
     Refused,
     /// No such file: the seal does not name it.
@@ -85,10 +92,19 @@ pub fn app_files(value: &str) -> Result<Vec<(String, AppFile)>, String>
                 "absent" => AppFile::Absent,
                 reads =>
                 {
+                    let (timed, reads) = reads
+                        .strip_prefix("timed:")
+                        .map_or((false, reads), |rest| (true, rest));
                     let (len, seed) = reads.split_once(':').ok_or_else(|| entry.to_string())?;
-                    AppFile::Reads {
-                        len: len.parse().map_err(|_| entry.to_string())?,
-                        seed: seed.parse().map_err(|_| entry.to_string())?,
+                    let len = len.parse().map_err(|_| entry.to_string())?;
+                    let seed = seed.parse().map_err(|_| entry.to_string())?;
+                    if timed
+                    {
+                        AppFile::Timed { len, seed }
+                    }
+                    else
+                    {
+                        AppFile::Reads { len, seed }
                     }
                 }
             };
@@ -1029,14 +1045,16 @@ mod tests
     fn an_app_file_entry_reads_as_its_outcome()
     {
         assert_eq!(
-            app_files("a/s:100:1;b/l:refused;;c/u:absent").unwrap(),
+            app_files("a/s:100:1;b/l:refused;;c/u:absent;d/t:timed:4096:3").unwrap(),
             vec![
                 ("a/s".to_string(), AppFile::Reads { len: 100, seed: 1 }),
                 ("b/l".to_string(), AppFile::Refused),
                 ("c/u".to_string(), AppFile::Absent),
+                ("d/t".to_string(), AppFile::Timed { len: 4096, seed: 3 }),
             ]
         );
         assert_eq!(app_files("a/s").unwrap_err(), "a/s");
+        assert_eq!(app_files("a/s:timed:100").unwrap_err(), "a/s:timed:100");
         assert_eq!(app_files(":absent").unwrap_err(), ":absent");
         assert_eq!(app_files("a/s:100").unwrap_err(), "a/s:100");
         assert_eq!(app_files("a/s:100:256").unwrap_err(), "a/s:100:256");

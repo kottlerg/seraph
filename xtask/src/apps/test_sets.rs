@@ -106,6 +106,12 @@ const SMALL_LEN: usize = 100;
 /// break.
 pub const LARGE_FILE: &str = "share/large";
 
+/// The library app's data file of 1 MiB whose open and read usertest times,
+/// the cost of a block-checked read docs/limits.md states; its broken copies
+/// do not carry it.
+pub const TIMED_FILE: &str = "share/timed";
+const TIMED_LEN: usize = 1 << 20;
+
 /// The file a broken copy's directory holds and its seal does not name.
 pub const UNNAMED_FILE: &str = "share/unnamed";
 
@@ -738,8 +744,8 @@ fn broken_library(signing: &Signing<'_>, identifier: &str, broken: BrokenFile) -
     Ok(packed)
 }
 
-/// The programs set: the `library` app, with a data file of one block and
-/// one over it, its broken copies ([`BROKEN_LIBRARIES`]), and the apps
+/// The programs set: the `library` app, with a data file of less than a
+/// block, one of several and the 1 MiB file usertest times, its broken copies ([`BROKEN_LIBRARIES`]), and the apps
 /// usertest launches, each asking for or declaring one part of a launch view.
 ///
 /// # Errors
@@ -748,7 +754,9 @@ fn broken_library(signing: &Signing<'_>, identifier: &str, broken: BrokenFile) -
 fn programs_set(signing: &Signing<'_>, body: &[u8]) -> Result<PackedSet>
 {
     let mut set = PackedSet::new();
-    let (packed, _) = signing.pack_in(&library_app(LIBRARY_APP), &super::NoInterpreters)?;
+    let mut library = library_app(LIBRARY_APP);
+    library.files.push(data(TIMED_FILE, pattern(TIMED_LEN, 4)));
+    let (packed, _) = signing.pack_in(&library, &super::NoInterpreters)?;
     set.push(packed, signing.pin);
     for (identifier, broken) in BROKEN_LIBRARIES
     {
@@ -793,6 +801,7 @@ pub fn app_file_reads() -> Vec<String>
     let mut reads = vec![
         format!("{LIBRARY_APP}/{SMALL_FILE}:{SMALL_LEN}:1"),
         format!("{LIBRARY_APP}/{LARGE_FILE}:{LARGE_LEN}:2"),
+        format!("{LIBRARY_APP}/{TIMED_FILE}:timed:{TIMED_LEN}:4"),
     ];
     reads.extend(
         BROKEN_LIBRARIES

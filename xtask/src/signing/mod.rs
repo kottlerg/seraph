@@ -60,8 +60,8 @@ pub use store::StoreMode;
 pub const SECURITY_VERSION: u32 = 2;
 
 /// The directory of the signing identity; by default
-/// `seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures` in the user's data
-/// directory ([`default_dir`]).
+/// `seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures-machine-root` in the
+/// user's data directory ([`default_dir`]).
 pub const ENV_SIGNING_DIR: &str = "SERAPH_SIGNING_DIR";
 
 /// An external signer program, which holds the signing key in place of the
@@ -80,8 +80,8 @@ pub const ENV_TRUST_STORE_MODE: &str = "SERAPH_TRUST_STORE_MODE";
 /// algorithm of the identity it holds, the depth of its key's chain (a root,
 /// an intermediate and the signing key), the roles its key is certified for
 /// (1 to 13, [`Role::ALL`]), and that it holds the prefix fixture keys
-/// ([`FixtureKey`]).
-const IDENTITY_DIR: &str = "ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures";
+/// ([`FixtureKey`]) and the machine test root (`identity::MachineRoot`).
+const IDENTITY_DIR: &str = "ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures-machine-root";
 
 /// The first four bytes of an ELF image.
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
@@ -598,6 +598,47 @@ impl Signer
     pub fn sign_unverified(&self, object: &[u8], roles: RoleSet, name: &str) -> Result<Vec<u8>>
     {
         sign_unverified(&self.identity, object, roles, name, self.arch)
+    }
+
+    /// The machine test root's public key (`identity::MachineRoot`); `None`
+    /// when the identity holds no machine test root.
+    pub fn machine_root_key(&self) -> Option<&objsig::PublicKey>
+    {
+        self.identity
+            .machine_root()
+            .map(identity::MachineRoot::public_key)
+    }
+
+    /// `object` signed by the machine test root, as a root with no
+    /// certificate, in the app role under `name`, with nothing verified,
+    /// since no store holds the root; `None` when the identity holds no
+    /// machine test root. Only the test statement's writer signs so
+    /// (`crate::apps::statements`), and it verifies the result under the
+    /// scope the statement's trust file gives.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`sign_unverified`].
+    pub fn sign_with_machine_root(&self, object: &[u8], name: &str) -> Result<Option<Vec<u8>>>
+    {
+        let Some(root) = self.identity.machine_root()
+        else
+        {
+            return Ok(None);
+        };
+        sign_body(
+            body_of(object)?,
+            Claims {
+                roles: RoleSet::of(&[Role::App]),
+                name,
+                arch: self.arch,
+                security_version: SECURITY_VERSION,
+            },
+            objsig::key_id(root.public_key()),
+            &[],
+            &|signed| root.sign(signed),
+        )
+        .map(Some)
     }
 
     /// Whether the identity holds the prefix fixture keys
@@ -2922,7 +2963,7 @@ mod tests
         assert_eq!(
             home.dir,
             Path::new(
-                "/home/u/.local/share/seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures"
+                "/home/u/.local/share/seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures-machine-root"
             )
         );
         assert_eq!(
@@ -2932,7 +2973,9 @@ mod tests
         let xdg = config_of(&[("HOME", "/home/u"), ("XDG_DATA_HOME", "/x")]).unwrap();
         assert_eq!(
             xdg.dir,
-            Path::new("/x/seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures")
+            Path::new(
+                "/x/seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures-machine-root"
+            )
         );
         let named = config_of(&[("HOME", "/home/u"), ("SERAPH_SIGNING_DIR", "/k")]).unwrap();
         assert_eq!(named.dir, Path::new("/k"));

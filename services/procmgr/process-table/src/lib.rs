@@ -77,6 +77,7 @@ pub mod sign_policy;
 pub mod snapshot;
 pub mod teardowns;
 pub mod threads;
+pub mod trust_sets;
 pub mod view;
 
 pub use create_blobs::{ArgvEnvRefusal, ArgvEnvTally, checked_total, decode_header};
@@ -665,6 +666,10 @@ struct Pending
     attrs: jobs::TreeAttrs,
     /// The tree the child joins ([`jobs::TreePlace::id`]).
     tree: u64,
+    /// The anchor set the child is recorded with, held by the reservation
+    /// until the insert hands the hold to the entry
+    /// ([`jobs::TreePlace::trust_set`]).
+    trust_set: Option<u64>,
 }
 
 /// Why [`ProcessTable::arm_dma_hold`] armed nothing.
@@ -711,6 +716,9 @@ pub struct ProcessTable
     /// The id of the last tree drawn ([`jobs::TreePlace::id`]); ids count
     /// up from 1 and are never reused in a boot.
     last_tree: u64,
+    /// The verified-index handles, the anchor sets of process trees and
+    /// their tree creators ([`trust_sets`]).
+    trust: trust_sets::TrustSets,
 }
 
 impl ProcessTable
@@ -730,7 +738,44 @@ impl ProcessTable
             jobs: Vec::new(),
             last_job: 0,
             last_tree: 0,
+            trust: trust_sets::TrustSets::new(),
         }
+    }
+
+    /// The verified-index handles, the anchor sets and the tree creators.
+    #[must_use]
+    pub const fn trust(&self) -> &trust_sets::TrustSets
+    {
+        &self.trust
+    }
+
+    /// The verified-index handles, the anchor sets and the tree creators, to
+    /// change.
+    pub const fn trust_mut(&mut self) -> &mut trust_sets::TrustSets
+    {
+        &mut self.trust
+    }
+
+    /// The anchor set a create from `creator` verifies against and records
+    /// its child with: `given`, a tree creator's, when the create came on
+    /// one, else the creator's own (`jobs::TreePlace::trust_set`); `None`
+    /// for none.
+    #[must_use]
+    pub fn trust_set_for(&self, creator: u64, given: Option<u64>) -> Option<u64>
+    {
+        given.or_else(|| {
+            self.find_by_badge(creator)
+                .and_then(|entry| entry.tree.trust_set)
+        })
+    }
+
+    /// Settle the anchor-set records of `entry`, which its end took out of
+    /// the table ([`trust_sets::TrustSets::settle`]): its hold of its set
+    /// drops, the tree creators minted for it end, and its handles close,
+    /// their records returned for the caller to release.
+    pub fn settle_trust(&mut self, entry: &ProcessEntry) -> Vec<trust_sets::IndexRecord>
+    {
+        self.trust.settle(entry.badge, entry.tree.trust_set)
     }
 
     /// A fresh thread crash badge, which no process badge and no other
@@ -928,6 +973,26 @@ impl ProcessTable
         on: CreateOn,
     ) -> Result<(), InsertError>
     {
+        self.reserve_badge_with(badge, creator, on, None)
+    }
+
+    /// [`Self::reserve_badge`] for a create whose child is recorded with
+    /// the anchor set [`Self::trust_set_for`] gives for `creator` and
+    /// `given`, the set of the tree creator the create came on: the
+    /// reservation holds it, and the insert hands the hold to the entry.
+    ///
+    /// # Errors
+    /// As [`Self::reserve_badge`]'s; [`InsertError::CreatorEnded`] too when
+    /// the set has ended, its tree creator released and no process holding
+    /// it.
+    pub fn reserve_badge_with(
+        &mut self,
+        badge: u64,
+        creator: u64,
+        on: CreateOn,
+        given: Option<u64>,
+    ) -> Result<(), InsertError>
+    {
         if self.badge_in_use(badge)
         {
             return Err(InsertError::BadgeInUse);
@@ -942,7 +1007,24 @@ impl ProcessTable
         let attrs = self
             .find_by_badge(creator)
             .map_or_else(jobs::TreeAttrs::default, |c| c.tree.attrs);
-        let job = self.join_job(creator, badge)?;
+        let trust_set = self.trust_set_for(creator, given);
+        if let Some(set) = trust_set
+            && !self.trust.hold_set(set)
+        {
+            return Err(InsertError::CreatorEnded);
+        }
+        let job = match self.join_job(creator, badge)
+        {
+            Ok(job) => job,
+            Err(e) =>
+            {
+                if let Some(set) = trust_set
+                {
+                    self.trust.release_set(set);
+                }
+                return Err(e);
+            }
+        };
         let tree = self.tree_of_child(creator, on);
         self.pending.push(Pending {
             badge,
@@ -952,6 +1034,7 @@ impl ProcessTable
             session_root: on == CreateOn::SessionCreator,
             attrs,
             tree,
+            trust_set,
         });
         Ok(())
     }
@@ -983,8 +1066,12 @@ impl ProcessTable
     /// of are returned, for the post of the job's end.
     pub fn release_badge(&mut self, badge: u64) -> Vec<observers::Observer>
     {
-        let job = self.end_reservation(badge).map_or(0, |p| p.job);
-        self.leave_job(job)
+        let ended = self.end_reservation(badge);
+        if let Some(set) = ended.and_then(|p| p.trust_set)
+        {
+            self.trust.release_set(set);
+        }
+        self.leave_job(ended.map_or(0, |p| p.job))
     }
 
     /// Take the reservation of `badge` out of the creates in progress.
@@ -1060,6 +1147,7 @@ impl ProcessTable
                 no_opt_out: pending.attrs.no_opt_out,
             };
             entry.tree.id = pending.tree;
+            entry.tree.trust_set = pending.trust_set;
         }
         if !self.creates(entry.parent)
         {
@@ -1893,17 +1981,21 @@ pub enum AttachRefusal
 /// the request came on a handle: for a badge of kind
 /// `procmgr_labels::PROCESS_HANDLE`, `procmgr_labels::LAUNCHER_HANDLE`,
 /// `procmgr_labels::JOB_CONTROL_HANDLE`, `procmgr_labels::SESSION_CREATOR`,
-/// `procmgr_labels::VIEW_INSTALLER` or `procmgr_labels::JOB_ROOT`, its
+/// `procmgr_labels::VIEW_INSTALLER`, `procmgr_labels::JOB_ROOT`,
+/// `procmgr_labels::VERIFIED_INDEX` or `procmgr_labels::TREE_CREATOR`, its
 /// identity, the process badge of the child it names (for a session creator,
 /// its holder; for a view installer, its root; for a job root, the marked
-/// process), and `true`; for any other badge, the badge as received and
-/// `false`.
+/// process) or, for a verified-index handle or a tree creator, the id of its
+/// record ([`trust_sets`]), and `true`; for any other badge, the badge as
+/// received and `false`. The request gate serves a verified-index handle and
+/// a tree creator only the labels of their rows, whose handlers read the
+/// identity as a record id.
 #[must_use]
 pub fn request_badge(badge: u64) -> (u64, bool)
 {
     use ipc::procmgr_labels::{
         JOB_CONTROL_HANDLE, JOB_ROOT, LAUNCHER_HANDLE, PROCESS_HANDLE, SESSION_CREATOR,
-        VIEW_INSTALLER,
+        TREE_CREATOR, VERIFIED_INDEX, VIEW_INSTALLER,
     };
     let decoded = Badge::from_raw(badge);
     let kind = decoded.kind();
@@ -1913,6 +2005,8 @@ pub fn request_badge(badge: u64) -> (u64, bool)
         || kind == SESSION_CREATOR
         || kind == VIEW_INSTALLER
         || kind == JOB_ROOT
+        || kind == VERIFIED_INDEX
+        || kind == TREE_CREATOR
     {
         (decoded.identity(), true)
     }
@@ -1997,8 +2091,8 @@ pub enum RequestGate
     /// `procmgr_labels::APP_TABLE`: an app label, on a badge of any kind.
     App,
     /// `procmgr_labels::HANDLE_TABLE`: any other label on a launcher handle, a
-    /// job-control handle, a session creator, a view installer or a job root,
-    /// and a label of `procmgr_labels::HANDLE_GATED_LABELS` on a badge of any
+    /// job-control handle, a session creator, a view installer, a job root, a
+    /// verified-index handle or a tree creator, and a label of `procmgr_labels::HANDLE_GATED_LABELS` on a badge of any
     /// kind, so a badge of those kinds is served only the labels of that
     /// table's rows, each with the right of its row.
     Handle,
@@ -2013,7 +2107,7 @@ pub fn request_gate(label: u64, badge: u64) -> RequestGate
 {
     use ipc::procmgr_labels::{
         APP_LABELS, HANDLE_GATED_LABELS, JOB_CONTROL_HANDLE, JOB_ROOT, LAUNCHER_HANDLE,
-        SESSION_CREATOR, VIEW_INSTALLER,
+        SESSION_CREATOR, TREE_CREATOR, VERIFIED_INDEX, VIEW_INSTALLER,
     };
     let opcode = label & 0xFFFF;
     let kind = Badge::from_raw(badge).kind();
@@ -2027,6 +2121,8 @@ pub fn request_gate(label: u64, badge: u64) -> RequestGate
         || kind == SESSION_CREATOR
         || kind == VIEW_INSTALLER
         || kind == JOB_ROOT
+        || kind == VERIFIED_INDEX
+        || kind == TREE_CREATOR
     {
         RequestGate::Handle
     }
@@ -4444,7 +4540,7 @@ mod tests
     #[test]
     fn the_per_process_state_has_the_documented_size()
     {
-        assert_eq!(core::mem::size_of::<ProcessEntry>(), 688);
+        assert_eq!(core::mem::size_of::<ProcessEntry>(), 704);
         assert_eq!(core::mem::size_of::<threads::RegisteredThread>(), 24);
     }
 

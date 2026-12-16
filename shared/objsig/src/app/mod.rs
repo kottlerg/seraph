@@ -35,8 +35,8 @@ use core::marker::PhantomData;
 use crate::enrol::{self, Pin};
 use crate::prefix;
 use crate::store::Anchor;
-use crate::store::TrustStore;
 use crate::trailer::Chain;
+use crate::trust::Anchors;
 use crate::verify::{
     CertificateCache, Expectation, RecordFailure, Refusal, Skip, Stop, Verified, verify_with,
 };
@@ -392,7 +392,7 @@ pub enum SealRefusal
 /// not parse or names another identifier (`Name`).
 pub fn verify_seal<'a, 's>(
     object: &'a [u8],
-    store: &TrustStore<'s>,
+    store: &impl Anchors<'s>,
     root: &Pin,
     identifier: &[u8],
     arch: Arch,

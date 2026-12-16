@@ -126,7 +126,9 @@ Label 40: `QUERY_IDENTITY`, labels 41–44 and 46–48 in § Label 41: `STOP`, �
 § Label 43: `INTERRUPT`, § Label 44: `OBSERVE`, § Label 46: `STOP_SELF`, § Label 47: `TAKE_EVENTS`
 and § Label 48: `EXIT_AS`, labels 49 and 50 in § Label 49: `MINT_VIEW_INSTALLER` and § Label 50:
 `INSTALL_VIEW`, label 51 in § Label 51: `CONFIGURE_TREE`, labels 52 and 53 in § Label 52:
-`LIST_JOBS` and § Label 53: `DESTROY_JOB`, label 45 in § Label 45: `NARROW`, label 32 in §
+`LIST_JOBS` and § Label 53: `DESTROY_JOB`, labels 54–58 in § Label 54: `OPEN_INDEX`,
+§ Label 55: `READ_MEMBER`, § Label 56: `CLOSE_INDEX`, § Label 57: `TRUST_EXTEND` and
+§ Label 58: `RELEASE_TREE_CREATOR`, label 45 in § Label 45: `NARROW`, label 32 in §
 Label 32: `MAKE_PRIVATE`, label 33 in § Label 33: `SNAPSHOT`, label 34 in § Label 34: `QUIESCE`,
 label 35 in § Label 35: `CHECKPOINT`, and label 36 in § Label 36: `QUERY_RESIDENCY`. Labels 4–7 and
 10 are unassigned; procmgr replies `UNKNOWN_OPCODE` (`0xFFFF`) to them and to any other
@@ -158,8 +160,10 @@ request gate serves `CREATE_PROCESS` and `CREATE_FROM_FILE` on the kind against 
 (`procmgr_labels::HANDLE_TABLE`), each with no right, 1 to 64 data words and 1 to 4 caps,
 `MINT_VIEW_INSTALLER` against the same table, with `SESSION_RIGHT_VIEW_INSTALLER`, no data word and
 one cap (§ Label 49), `CONFIGURE_TREE` against it too, with `SESSION_RIGHT_CONFIGURE_TREE`, one
-data word and one cap (§ Label 51), and `CREATE_FROM_APP` against the app table
-(`procmgr_labels::APP_TABLE`), with no right, as on the process's own badge (§ Label 39, step 1). It
+data word and one cap (§ Label 51), `TRUST_EXTEND` against it too, with
+`SESSION_RIGHT_TRUST_EXTEND`, one data word and two caps (§ Label 57), and `CREATE_FROM_APP` against
+the app table (`procmgr_labels::APP_TABLE`), with no right, as on the process's own badge
+(§ Label 39, step 1). It
 refuses every other label on the kind with
 `ipc::gate::REQUEST_REFUSED`, deleting its caps: a label of a process handle, of a launcher or of a
 job-control handle is a wrong kind, and `NARROW` is served no session creator. A
@@ -172,7 +176,47 @@ on it may not ask for another session creator, since the process it names is not
 | `SESSION_RIGHT_VIEW_INSTALLER` | 0 | `MINT_VIEW_INSTALLER` (§ Label 49): no data word, one cap |
 | `SESSION_RIGHT_HIDDEN_ENTRY` | 1 | `CREATE_FROM_APP` of an app's hidden entry (§ Label 39, step 6) |
 | `SESSION_RIGHT_CONFIGURE_TREE` | 2 | `CONFIGURE_TREE` (§ Label 51) of a process created on it: one data word, one cap |
-| `SESSION_RIGHT_TRUST_EXTEND` | 3 | Extending the trust anchors of the processes it creates. Reserved |
+| `SESSION_RIGHT_TRUST_EXTEND` | 3 | `TRUST_EXTEND` (§ Label 57): building the anchor set of the process tree it creates and minting its tree creator: one data word, two caps |
+
+### Verified-index handle
+
+A **verified-index handle** is badged with a badge of kind `procmgr_labels::VERIFIED_INDEX` (kind 8)
+with no rights, whose identity names the handle's record in procmgr, never a process. An
+`OPEN_INDEX` reply (§ Label 54) carries one, a `SEND`, to the process that opened it. The record
+holds the statement's verified index, kept mapped in procmgr in frames on the opener's account, the
+statement's directory, the pins of the roots the handle admits and the counts of trust files the
+handle allows ([docs/signing.md](../../../docs/signing.md) § Scopes). A process reads a member
+through the handle by sending a copy of it as `caps[0]` of `READ_MEMBER` (§ Label 55) on its
+own procmgr cap, and a holder of a session creator carrying `SESSION_RIGHT_TRUST_EXTEND` builds an
+anchor set through it with `TRUST_EXTEND` (§ Label 57).
+
+Its request gate serves `CLOSE_INDEX` (§ Label 56) on the kind against the handle table
+(`procmgr_labels::HANDLE_TABLE`), with no right, no data word and no cap, and refuses every other
+label on it with `ipc::gate::REQUEST_REFUSED`. A process holds at most
+`procmgr_labels::INDEX_HANDLES_PER_PROCESS` (2) handles at once. A handle ends at `CLOSE_INDEX` or
+at the end of the process that opened it, and its index's frames return to the opener's account.
+
+### Tree creator
+
+A **tree creator** is badged with a badge of kind `procmgr_labels::TREE_CREATOR` (kind 9) whose
+identity names its record in procmgr: the anchor set it binds and the process that holds the session
+creator it was minted on. A `TRUST_EXTEND` reply (§ Label 57) carries one, a `SEND|GRANT`, with the
+rights of that session creator less `SESSION_RIGHT_TRUST_EXTEND`
+(`procmgr_labels::TREE_CREATOR_RIGHTS` at most). Of them a create reads
+`SESSION_RIGHT_HIDDEN_ENTRY` alone.
+
+procmgr serves a create on a tree creator as a create on that session creator (§ Session creator),
+and records each child it creates with the set. Its request gate serves `CREATE_PROCESS` and
+`CREATE_FROM_FILE` on the kind against the handle table, `CREATE_FROM_APP` against the app table
+(`procmgr_labels::APP_TABLE`), each with no right, and `RELEASE_TREE_CREATOR` (§ Label 58), and
+refuses every other label on it with `ipc::gate::REQUEST_REFUSED`, a wrong kind. `TRUST_EXTEND` is
+among them, so a tree creator never mints or widens a set. Every child of a process recorded with
+the set takes the same set, and no process changes its set.
+
+A tree creator ends at `RELEASE_TREE_CREATOR` or at the end of the process that holds the session
+creator it was minted on. The set is freed when the tree creator and the last process recorded with
+it have ended; its frames return to memmgr, which releases their charge to the budget node they were
+charged to.
 
 ### Image Verification
 
@@ -600,7 +644,7 @@ which the kernel forwards to the faulting thread's exception handler
 § Kernel-origin fault message).
 
 procmgr's own state for a child is charged to procmgr's node, not to the child's: its process-table
-entry (688 bytes), 6 to 13 capability slots in procmgr's `CSpace` (72 bytes each), two observer
+entry (704 bytes), 6 to 13 capability slots in procmgr's `CSpace` (72 bytes each), two observer
 nodes (40 bytes each), up to `OBSERVERS_MAX` (8) observers bound by `OBSERVE` (a capability slot
 and 16 bytes each), for a child created from an app, its identity record (at most 894 bytes) and,
 for the first process of a job, the job's record (144 bytes) and up to 8 observers of the job
@@ -2005,17 +2049,21 @@ procmgr serves it as follows:
    start) and by `FILE_CAP_CALL_TIMEOUT_MS` (10 s); one that fails or goes unanswered fails the
    request with `IO_ERROR`, and one the deadline leaves no time for is not made.
 5. **The seal.** procmgr looks for the seal's verified root in its seal cache under (seal hash,
-   pin). On a miss it walks the directory to `seal`, reads it once into frames on the sender's
-   account as `READ_VERIFIED` reads a file (§ Label 31, step 3), and refuses an object of zero
-   bytes or past `process_table::app_read::SEAL_OBJECT_MAX` (about 160 KiB) with
-   `SIGNATURE_REFUSED`. A body whose SHA-512 is not the seal hash is refused with
+   pin, usage), the usage being the one the sender's anchors (the boot store and the sender's set)
+   give the pin's root (`objsig::root_usage`). On a miss it walks the directory to `seal`, reads it
+   once into frames on the sender's account as `READ_VERIFIED` reads a file (§ Label 31, step 3),
+   and refuses an object of zero bytes or past `process_table::app_read::SEAL_OBJECT_MAX` (about
+   160 KiB) with `SIGNATURE_REFUSED`. A body whose SHA-512 is not the seal hash is refused with
    `SEAL_MISMATCH`, before any record is read. procmgr then verifies the object in the app role
    under the pin ([docs/signing.md](../../../docs/signing.md) § Signature Policy in procmgr) under
    each identifier the trailer's records name in the app role over that body
-   (`process_table::app_read::seal_identifiers`), until one admits it; none admits it:
-   `SIGNATURE_REFUSED`, one warning logged per identifier tried. The verified root goes into the
-   cache, replacing the least recently used of its `SEAL_CACHE_LEN` (8) entries. The trust store
-   does not change while procmgr runs, so a cached root needs no second verification.
+   (`process_table::app_read::seal_identifiers`), against the boot store and the sender's set,
+   until one admits it; none admits it: `SIGNATURE_REFUSED`, one warning logged per identifier
+   tried. The verified root goes into the cache under that triple, replacing the least recently
+   used of its `SEAL_CACHE_LEN` (8) entries. A cached root is reused only for a reader whose anchors
+   give the pin's root the usage it verified under ([docs/signing.md](../../../docs/signing.md)
+   § Scopes), and neither the boot store nor a set changes while procmgr runs, so it needs no second
+   verification.
 6. **The line.** procmgr finds the path's line in the root, or in the sub-listing whose range holds
    it: `seal.<i>`, read once from the directory and checked against the root's reference
    (`objsig::app::Listing::open`). A sub-listing that differs from its reference is refused with
@@ -2115,12 +2163,14 @@ procmgr serves it as follows:
 4. **The child.** procmgr registers the child with memmgr and builds it as for `CREATE_PROCESS`;
    every read below is made into frames on the child's account, as `CREATE_FROM_FILE` reads its
    object.
-5. **The seal.** procmgr takes the seal's verified root from its seal cache under (seal hash, pin)
-   when the cached root's identifier is the request's; a cached root of another identifier is
+5. **The seal.** procmgr takes the seal's verified root from its seal cache under (seal hash, pin,
+   usage), the usage the child's anchors (the boot store and the set the child takes) give the pin's
+   root, when the cached root's identifier is the request's; a cached root of another identifier is
    refused with `SIGNATURE_REFUSED`. On a miss it reads the directory's `seal` once, as
    `READ_APP_FILE` does (§ Label 38, step 5): a body whose SHA-512 is not the seal hash is refused
-   with `SEAL_MISMATCH`, and an object that does not verify in the app role under the pin and the
-   request's identifier alone with `SIGNATURE_REFUSED`; the verified root goes into the cache.
+   with `SEAL_MISMATCH`, and an object that does not verify in the app role, against the boot store
+   and the child's set, under the pin and the request's identifier alone with `SIGNATURE_REFUSED`;
+   the verified root goes into the cache.
 6. **The entry.** The seal's entry of the request's name, else `NOT_IN_SEAL`. A hidden entry is
    refused with `UNAUTHORIZED` unless the creator's recorded identity is the app's, the same root
    pin and identifier, or the request came on a session creator carrying
@@ -2808,6 +2858,208 @@ the verb reaches every member of that job and no other process; destroys it with
 its observer posted `OBSERVE_CAUSE_JOB_ENDED`; and is refused the ended job's key and a key of an
 earlier listing `INVALID_ARGUMENT`
 ([services/svctest/README.md](../../svctest/README.md)).
+
+### Label 54: `OPEN_INDEX`
+
+Open a verified-index handle on a machine's provisioning statement: procmgr reads the statement's
+`index` once, verifies it, and keeps it for the reads that name members of the statement
+([docs/signing.md](../../../docs/signing.md) § Scopes).
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::OPEN_INDEX` (54) |
+| caller's cap | The sender's own procmgr cap (kind 0), with any rights |
+| `data[0]` | The most trust files the machine's `trust/` directory may hold: 0 to `procmgr_labels::TRUST_COUNT_MAX` (16) |
+| `data[1]` | The most trust files an owner's trust directory may hold: 0 to `TRUST_COUNT_MAX` |
+| `data[2]` | The number of pins: 1 to `procmgr_labels::INDEX_ADMIT_MAX` (4) |
+| `data[3..]` | That many pins, the roots the statement may be signed under, eight words each, each word's bytes in little-endian order; no word after them (11 to 35 words in all, `procmgr_labels::OpenIndexRequest`) |
+| cap[0] | The statement's directory; procmgr deletes it whatever the outcome, but a `BUSY` refusal, which returns every cap |
+
+procmgr serves it as follows:
+
+1. **Checks.** `OpenIndexRequest::decode` reads the words. A request whose words it does not hold is
+   refused with `INVALID_ARGUMENT`, and one from a sender that holds
+   `procmgr_labels::INDEX_HANDLES_PER_PROCESS` (2) handles with `LIMIT`. A sender with no live
+   process entry is refused with `INVALID_BADGE`, and one with no memmgr SEND with
+   `OUT_OF_MEMORY`. Each of these refusals deletes every cap the request carried.
+2. **Admission.** The read is one of the requests that wait on a sender's server: admitted here, or
+   refused `BUSY` with its caps (§ Requests that wait on a sender's server).
+3. **One copy.** procmgr reads the directory's `index` once, 1 to
+   `procmgr_labels::STATEMENT_INDEX_MAX` (64 KiB) bytes, into one run of frames on the sender's
+   account, as `READ_VERIFIED` reads a file (§ Label 31, step 4).
+4. **Verify.** procmgr verifies the copy in the machine-configuration role under
+   `/data/machine/config/index`, refuses it unless the root that verified it is one of the pins,
+   and parses it as a statement index (`objsig::Statement`).
+5. **Record.** procmgr keeps the run mapped in its own address space, records the handle, and
+   replies with it.
+
+**Reply (success):** `data[0]` the index's `sequence`; `data[1..9]` the pin of the root that
+verified it, laid out as a pin is in § Label 31 (`procmgr_labels::OpenIndexReply`, 9 words,
+`OPEN_INDEX_REPLY_WORDS`); cap[0] the handle, a `SEND` of kind `VERIFIED_INDEX` (§ Verified-index
+handle).
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 2 | `OUT_OF_MEMORY` | The sender has no memmgr SEND, the run or the handle could not be had, or the handle could not be minted |
+| 4 | `INVALID_BADGE` | No live process carries the badge |
+| 7 | `INVALID_ARGUMENT` | Words an `OpenIndexRequest` does not hold, or an index of no bytes or past `STATEMENT_INDEX_MAX` |
+| 10 | `IO_ERROR` | As for `CREATE_FROM_FILE` (§ Label 13) |
+| 18 | `SIGNATURE_REFUSED` | The index does not verify, or does not parse |
+| 21 | `LIMIT` | The sender holds `INDEX_HANDLES_PER_PROCESS` handles, or the max of its budget node or of an ancestor refused the run |
+| 26 | `FILE_MISMATCH` | The directory holds no `index` file |
+| 29 | `BUSY` | As for `CREATE_FROM_FILE` (§ Label 13) |
+| 32 | `NOT_ADMITTED` | The root that verified the index is none of the pins |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: not a client badge, a word count outside 11 to 35, or not one cap |
+
+### Label 55: `READ_MEMBER`
+
+Read a member file of a statement through a verified-index handle and give the sender the verified
+body read-only: the member is named by a line of the handle's index, and its file verifies as the
+line says ([docs/signing.md](../../../docs/signing.md) § Scopes).
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::READ_MEMBER` (55) |
+| caller's cap | The sender's own procmgr cap (kind 0), with any rights |
+| `data[0..]` | The name block (§ Image Verification): the member's name, relative to the statement's directory, 1 to `procmgr_labels::READ_MEMBER_NAME_MAX` (256) bytes (`procmgr_labels::ReadMemberRequest`, 2 to 33 words) |
+| cap[0] | A copy of the handle the sender derived; procmgr deletes it whatever the outcome, but a `BUSY` refusal |
+
+procmgr serves it as follows:
+
+1. **Checks.** `ReadMemberRequest::decode` reads the name block. A request with no name block or a
+   name past the bound, or whose cap is no handle on procmgr's endpoint, is refused with
+   `INVALID_ARGUMENT`, and a handle of another kind or one closed with `INVALID_BADGE`. A sender
+   with no memmgr SEND is refused with `OUT_OF_MEMORY`.
+2. **Admission.** As for `OPEN_INDEX`, step 2.
+3. **The line.** procmgr finds the name's line in the handle's index; a name the index does not hold
+   is refused with `NOT_IN_INDEX`, with nothing read.
+4. **One copy.** procmgr opens the file under the statement's directory and reads it once into one
+   run of frames on the sender's account, as `READ_VERIFIED` does (§ Label 31, step 4), up to
+   `READ_VERIFIED_IMAGE_MAX`.
+5. **Verify.** procmgr verifies the copy in the machine-configuration role under
+   `/data/machine/config/<name>`, refuses it unless the root that verified it is one of the
+   handle's pins, and checks that the body's SHA-512 is the line's.
+6. **Hand over.** As for `READ_VERIFIED` (§ Label 31, step 6).
+
+**Reply (success):** as for `READ_VERIFIED` (§ Label 31): the 19 words of
+`procmgr_labels::ReadVerifiedReply` and cap[0] the map-only Memory cap.
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 2 | `OUT_OF_MEMORY` | As for `READ_VERIFIED` (§ Label 31) |
+| 4 | `INVALID_BADGE` | No live process carries the badge, or the handle is of another kind or closed |
+| 7 | `INVALID_ARGUMENT` | No name block, a name past `READ_MEMBER_NAME_MAX`, a name that is not a path relative to the directory, a cap that is no handle on procmgr's endpoint, or a file of no bytes or past `READ_VERIFIED_IMAGE_MAX` |
+| 10 | `IO_ERROR` | As for `CREATE_FROM_FILE` (§ Label 13) |
+| 11 | `MAP_FAILED` | As for `READ_VERIFIED` (§ Label 31) |
+| 18 | `SIGNATURE_REFUSED` | The file does not verify |
+| 21 | `LIMIT` | As for `READ_VERIFIED` (§ Label 31) |
+| 26 | `FILE_MISMATCH` | The file's body is not the line's |
+| 29 | `BUSY` | As for `CREATE_FROM_FILE` (§ Label 13) |
+| 32 | `NOT_ADMITTED` | The root that verified the file is none of the handle's pins |
+| 33 | `NOT_IN_INDEX` | The index holds no line of the name |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: not a client badge, a word count outside 2 to 33, or not one cap |
+
+### Label 56: `CLOSE_INDEX`
+
+Close a verified-index handle: its index's frames go back to its opener's account, and procmgr
+deletes its caps on the statement's directory and on the account.
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::CLOSE_INDEX` (56) |
+| caller's cap | The handle (§ Verified-index handle) |
+| data words | None |
+| caps | None |
+
+**Reply (success):** no data word, no cap.
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 4 | `INVALID_BADGE` | The handle is already closed |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: a data word or a cap |
+
+### Label 57: `TRUST_EXTEND`
+
+Build the anchor set of a process tree from the trust files of a statement's trust directories, and
+mint the tree creator of the tree ([docs/signing.md](../../../docs/signing.md) § Scopes).
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::TRUST_EXTEND` (57) |
+| caller's cap | A session creator carrying `SESSION_RIGHT_TRUST_EXTEND` (§ Session creator) |
+| `data[0]` | The statement's trust directories, a mask of `procmgr_labels::TRUST_DIR_MACHINE` (bit 0, the machine's `trust/` directory, read under the handle's `machine-config.trust` count): non-zero, no bit outside the mask (`procmgr_labels::trust_dirs`) |
+| cap[0] | A copy of a verified-index handle; procmgr deletes it whatever the outcome, but a `BUSY` refusal |
+| cap[1] | A charge-only handle to the budget node the set is charged to (`memmgr_labels::NODE_CHARGE_ONLY`); it goes to memmgr with the set's grant, or procmgr deletes it |
+
+procmgr serves it as follows:
+
+1. **Checks.** A `data[0]` that `trust_dirs` does not take, or a cap[0] that is no handle on
+   procmgr's endpoint, is refused with `INVALID_ARGUMENT`, and a handle of another kind or one
+   closed with `INVALID_BADGE`. The session creator's holder with no memmgr SEND is refused with
+   `OUT_OF_MEMORY`.
+2. **Admission.** As for `OPEN_INDEX`, step 2.
+3. **The trust files.** procmgr reads each trust file of each named directory through the handle as
+   `READ_MEMBER` does (§ Label 55), and takes the root each holds (`objsig::parse_trust_file`). A
+   directory of more trust files than the handle's count for it is refused with `LIMIT`, and so is
+   a set of more than `objsig::SET_MAX` (16) roots.
+4. **The set.** procmgr sorts the roots by key id and builds the set (`objsig::AnchorSet`). A trust
+   file that is no root of the app role, a file under a subdirectory of `trust/`, two roots of one
+   key id, or a root whose key id is a boot-store root's under another key is refused with
+   `TRUST_REFUSED`, with no set built.
+5. **The grant.** procmgr keeps the roots in one run of frames charged to the node of cap[1]
+   (`REQUEST_MEMORY_CAPS` with `REQUEST_CHARGE_NODE`), mapped in its own address space. A set of
+   no root takes no run, and procmgr deletes cap[1].
+6. **Record.** procmgr records the set and the tree creator, whose rights are the session creator's
+   less `SESSION_RIGHT_TRUST_EXTEND`, and replies with it.
+
+**Reply (success):** `data[0]` the number of roots in the set; cap[0] the tree creator, a
+`SEND|GRANT` of kind `TREE_CREATOR` (§ Tree creator).
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 2 | `OUT_OF_MEMORY` | The holder has no memmgr SEND, or a run, a record or a cap could not be had |
+| 4 | `INVALID_BADGE` | The handle is of another kind or closed, or the holder of the session creator no longer lives |
+| 7 | `INVALID_ARGUMENT` | A `data[0]` `trust_dirs` does not take, a cap that is no handle on procmgr's endpoint, or a node handle memmgr refuses |
+| 10 | `IO_ERROR` | As for `CREATE_FROM_FILE` (§ Label 13) |
+| 11 | `MAP_FAILED` | The set's run could not be mapped in procmgr |
+| 18 | `SIGNATURE_REFUSED` | A member read's code, as for `READ_MEMBER` (§ Label 55) |
+| 21 | `LIMIT` | A directory past its count, a set past `objsig::SET_MAX` roots, or memmgr refused the grant at the max of the node or of an ancestor |
+| 26 | `FILE_MISMATCH` | A member read's code, as for `READ_MEMBER` |
+| 29 | `BUSY` | As for `CREATE_FROM_FILE` (§ Label 13) |
+| 32 | `NOT_ADMITTED` | A member read's code, as for `READ_MEMBER` |
+| 33 | `NOT_IN_INDEX` | A member read's code, as for `READ_MEMBER` |
+| 34 | `TRUST_REFUSED` | A trust file is no root of the app role, or its root shares a boot-store root's key id under another key (§ step 4) |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: no session creator, no `SESSION_RIGHT_TRUST_EXTEND`, or not one data word and two caps; the kind a tree creator is, a wrong kind |
+
+### Label 58: `RELEASE_TREE_CREATOR`
+
+End a tree creator. The set it binds lives on while a process recorded with it does (§ Tree
+creator).
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::RELEASE_TREE_CREATOR` (58) |
+| caller's cap | The tree creator (§ Tree creator) |
+| data words | None |
+| caps | None |
+
+**Reply (success):** no data word, no cap. If the tree creator was the last holder of its set,
+procmgr returns the set's frames to memmgr.
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 4 | `INVALID_BADGE` | The tree creator has already ended |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: a data word or a cap |
 
 ### Label 32: `MAKE_PRIVATE`
 

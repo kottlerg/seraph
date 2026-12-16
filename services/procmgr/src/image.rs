@@ -76,6 +76,19 @@ pub struct ReadOnlyRun
     pub pages: u64,
 }
 
+/// One run of frames kept mapped writable in procmgr past the buffer that
+/// read it ([`ImageBuffer::keep`]): its reservation, mapped whole, procmgr's
+/// Memory cap on it, its region id on the account it was granted on, its
+/// pages, and the bytes of it the object holds.
+pub struct KeptRun
+{
+    pub range: ReservedRange,
+    pub cap: u64,
+    pub region: u64,
+    pub pages: u64,
+    pub len: usize,
+}
+
 /// The bytes of one object, in frames granted on a child's memmgr account and
 /// mapped writable in procmgr alone, at one contiguous range of procmgr's
 /// address space.
@@ -281,6 +294,34 @@ impl ImageBuffer
             cap: read_only,
             region,
             pages: self.pages,
+        })
+    }
+
+    /// Keep the buffer's one run mapped in procmgr past the buffer, for a
+    /// record that reads it for longer than a request
+    /// (`crate::trust`): its reservation, still mapped, its Memory cap and its
+    /// region id pass to the returned [`KeptRun`], whose holder unmaps and
+    /// returns them. Only a [`Shape::Contiguous`] buffer holds one run.
+    ///
+    /// # Errors
+    /// `OUT_OF_MEMORY` when the buffer is not one run; the buffer then drops,
+    /// returning the run.
+    pub fn keep(mut self) -> Result<KeptRun, u64>
+    {
+        let (&[cap], &[region]) = (self.caps.as_slice(), self.regions.as_slice())
+        else
+        {
+            return Err(procmgr_errors::OUT_OF_MEMORY);
+        };
+        let range = self.range.take().ok_or(procmgr_errors::OUT_OF_MEMORY)?;
+        self.caps.clear();
+        self.regions.clear();
+        Ok(KeptRun {
+            range,
+            cap,
+            region,
+            pages: self.pages,
+            len: self.len,
         })
     }
 

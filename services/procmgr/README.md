@@ -49,7 +49,9 @@ procmgr/
 │                                 and the jobs: job ids and records,
 │                                 the tree configuration's rounds,
 │                                 the listing keys and the verbs'
-│                                 serialisation
+│                                 serialisation, and the records of the
+│                                 verified-index handles, the anchor
+│                                 sets and the tree creators
 ├── src/
 │   ├── main.rs                 # main() (std runtime), request workers, reaper
 │   ├── crash.rs                # Crash endpoint, its decliner, the handover
@@ -73,6 +75,9 @@ procmgr/
 │   ├── job_tree.rs             # CONFIGURE_TREE, LIST_JOBS and DESTROY_JOB: the job
 │   │                           #   root's mint, a job's pages
 │   ├── trust_store.rs          # The trust store the bootloader hands forward
+│   ├── trust.rs                # OPEN_INDEX, READ_MEMBER, CLOSE_INDEX, TRUST_EXTEND
+│   │                           #   and RELEASE_TREE_CREATOR: a statement's index and
+│   │                           #   members, a tree's anchor set and its frames
 │   ├── loader.rs               # ELF load pipeline
 │   ├── process.rs              # Per-process state, kernel-object allocation
 │   ├── init_reap.rs            # Init-reap: reaps init after handover
@@ -106,6 +111,18 @@ procmgr/
   with the pin of the root that verified it, so it parses only a verified body
   no other process can write. See [docs/ipc-interface.md](docs/ipc-interface.md)
   § Label 31: `READ_VERIFIED`.
+- **Machine statements and anchor sets** — open a machine's provisioning
+  statement (`OPEN_INDEX`): verify its index in the machine-configuration
+  role under a root among the pins the opener names, and return a handle
+  through which each member is read verified (`READ_MEMBER`). Build a
+  process tree's anchor set from the statement's trust files for a session
+  creator's holder (`TRUST_EXTEND`), charged to the node it names, and mint
+  the tree creator on which the tree's first processes are created; every
+  process created there, and every child of one, verifies apps against the
+  boot store together with that set, and no request widens it. See
+  [docs/ipc-interface.md](docs/ipc-interface.md) § Verified-index handle,
+  § Tree creator and § Label 54 to § Label 58, and
+  [docs/signing.md](../../docs/signing.md) § Scopes.
 - **Apps** — read a file an app's seal lists for a process whose policy holds
   the app role (`READ_APP_FILE`), and create a process from an app's entry
   (`CREATE_FROM_APP`): verify the seal in the app role under the root pin,

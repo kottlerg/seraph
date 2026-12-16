@@ -143,5 +143,18 @@ pub const VIEW_PENDING: u64 = 30;
 /// `procmgr_labels::INSTALL_VIEW`: a round of an install already committed.
 /// A child's view is installed once; nothing changed.
 pub const COMMITTED: u64 = 31;
+/// `procmgr_labels::OPEN_INDEX` or `procmgr_labels::READ_MEMBER` refused:
+/// the root that verified the statement index, or the member file, is none
+/// of the roots the handle admits (image policy's `machine-config = admit`).
+/// Nothing was read or opened.
+pub const NOT_ADMITTED: u64 = 32;
+/// `procmgr_labels::READ_MEMBER` refused: the verified statement index
+/// holds no line of the name the request gives. Nothing was read.
+pub const NOT_IN_INDEX: u64 = 33;
+/// `procmgr_labels::TRUST_EXTEND` refused: a trust file of a directory it
+/// names is no root of the app role (its usage holds another role, or its
+/// flags or label break their rules), or its root has a boot-store root's key
+/// id under another key (docs/signing.md § Anchor Sets). No set was built.
+pub const TRUST_REFUSED: u64 = 34;
 /// Unknown opcode on procmgr endpoint.
 pub const UNKNOWN_OPCODE: u64 = 0xFFFF;

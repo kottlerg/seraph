@@ -89,6 +89,20 @@ impl<'a> Request<'a>
     }
 }
 
+/// The pin of the build's root, which the root pin file states, read through
+/// procmgr's verified read in the data role.
+///
+/// # Panics
+///
+/// When the file cannot be read or does not hold a pin.
+pub(super) fn build_root_pin() -> [u8; 64]
+{
+    let (cap, size) = lookup(ROOT_PIN_PATH);
+    let file = read_verified(cap, size, ROOT_PIN_PATH, VerifiedRole::Data)
+        .expect("verified read: the root pin file");
+    parse_pin(file.bytes())
+}
+
 /// The pin `text` states: 128 hex digits, then an optional newline.
 fn parse_pin(text: &[u8]) -> [u8; 64]
 {

@@ -285,6 +285,7 @@ sets). The directory holds:
 | `signer.cert` | The certificates of the signing key's chain in chain order, back to back: one or two, each of version 2 (5,409 bytes) or 3 (5,474 bytes), the intermediate's first when the chain has one; a generated identity's holds two of version 3. Or, for a key that is itself a root, `signer.pub`, its 1,984-byte composite public key; such a root signs only as an anchor of the build's trust store without `CERTIFY`, and an identity without a certificate whose key is an anchor holding `CERTIFY` is refused, since a root that certifies signs no record ([docs/signing.md](../docs/signing.md) § Certificate Format, Chains) |
 | `trust.store` | The trust store of the anchors the identity contributes |
 | `prefix-fixtures/` | `inside.seed` and `elsewhere.seed`, the fixture keys' secrets (mode `0600`), and `inside.cert` and `elsewhere.cert`, each the two version-3 certificates of its chain, the fixture intermediate's first. A generated identity always holds them; one `SERAPH_SIGNING_DIR` names may lack the directory, and then the pack writes no prefix refusal fixture and the image check requires none |
+| `machine-test-root/` | `root.seed`, the seed of the machine test root (mode `0600`), a root key outside the trust store that the pack writes the test statement's trust file with and signs the machine test app's seal under (§ Apps and sets). A generated identity always holds it; without it the pack writes no test statement |
 
 The build writes the trust store it signs under to `target/xtask/signing/trust-store`, before
 it builds the bootloader, and rewrites the file only when the store changes. It is the store the
@@ -292,7 +293,7 @@ bootloader embeds.
 
 | Variable | Default | Description |
 |---|---|---|
-| `SERAPH_SIGNING_DIR` | `seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures` in `XDG_DATA_HOME`, else in `$HOME/.local/share`, else in `LOCALAPPDATA` | The signing identity's directory; one that holds an identity of the earlier Ed25519 format is refused, and so is a signing key the build's trust store does not trust for every role, the error naming the roles it lacks, and an identity without a certificate whose key is an anchor of that store holding `CERTIFY`. CI sets it to `$RUNNER_TEMP/seraph-signing`, so each job that builds signs with keys it generates, which `build-test.yml`'s build job ships to the cells of its run ([docs/build-system.md](../docs/build-system.md#continuous-integration) § Continuous Integration) |
+| `SERAPH_SIGNING_DIR` | `seraph/signing/ed25519-ml-dsa-65-chain-3-roles-1-13-prefix-fixtures-machine-root` in `XDG_DATA_HOME`, else in `$HOME/.local/share`, else in `LOCALAPPDATA` | The signing identity's directory; one that holds an identity of the earlier Ed25519 format is refused, and so is a signing key the build's trust store does not trust for every role, the error naming the roles it lacks, and an identity without a certificate whose key is an anchor of that store holding `CERTIFY`. CI sets it to `$RUNNER_TEMP/seraph-signing`, so each job that builds signs with keys it generates, which `build-test.yml`'s build job ships to the cells of its run ([docs/build-system.md](../docs/build-system.md#continuous-integration) § Continuous Integration) |
 | `SERAPH_SIGNER` | (none) | An external signer program, which signs in place of `signer.seed`: it reads the encoded signed attributes on its standard input and writes the 3,373-byte composite signature to its standard output. The identity directory MUST already hold the certificate (or public key) and store |
 | `SERAPH_TRUST_STORE` | (none) | A deployer's trust store file, combined with the identity's |
 | `SERAPH_SECURE_BOOT_KEY` | (none) | The PEM private key of the db key `build` Authenticode-signs the installed bootloader, `/system/kernel/boot.efi`, with (`sbsign`, then `sbverify` against the certificate), so a firmware that enrols its certificate in db boots it under UEFI Secure Boot ([docs/signing.md](../docs/signing.md) § Secure Boot). Set together with `SERAPH_SECURE_BOOT_CERT`; with neither set the bootloader is not signed, and one alone is refused |
@@ -352,6 +353,19 @@ lies outside its chain's prefix, and a seal whose key's certificate carries a pr
 lie under its intermediate's. The prefix fixtures, and their control, `test.seraph.prefixed.ok`, a
 seal inside the prefix, are signed with the fixture keys of the signing identity (§ Signing); a pack
 under an identity without them prints that it writes the fixtures set without them.
+
+The test statement (`src/apps/statements.rs`, `svctest_fixtures::statements`) is written beside
+the test sets when the identity holds the machine test root (§ Signing): a provisioning statement
+under `/data/machine/config/` ([docs/signing.md](../docs/signing.md) § Scopes) whose index, of
+`sequence` 1, names `apps.set` and `trust/machine-test`, each file signed in the
+machine-configuration role under its install path; the trust file holds the machine test root,
+labelled `machine test root`, for the app role; the machine set holds one app,
+`test.seraph.machine`, whose seal the machine test root signs directly, in the machine store
+`/data/machine/apps/`, so procmgr creates it only in a tree whose anchor set holds the trust file.
+Under `/system/tests/statements/` the pack writes the statements procmgr refuses: `unsigned/`, an
+index with no signature, and `bad-usage/`, a statement whose trust file's root holds the data role
+beside the app role. svctest's `procmgr_trust` phase opens them
+([services/svctest/README.md](../services/svctest/README.md) § Fixtures).
 
 ---
 
@@ -819,6 +833,8 @@ show exactly the faults its defect gives (the changed, missing, length, sub-list
 seal-hash and identifier fixtures one each, the others, which a later reader refuses on the set or
 the chain, none), and every fixture must have its row: the prefix fixtures and their control only
 when the signing identity holds the fixture keys, as a generated one always does (§ Apps and sets).
+The test statement's machine set, `/data/machine/config/apps.set`, is checked against the machine
+store as a set without refusal fixtures, where the pack wrote it.
 It fails naming every set, row and file judged otherwise.
 
 It then makes the check every pack makes of the ESP it composes (`src/esp.rs`), of the image this

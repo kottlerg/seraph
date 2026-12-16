@@ -129,6 +129,11 @@ use crate::procmgr_labels::{
     ReadVerifiedRequest, TakenEvents, create_name, pack_child_entry, pack_list_entry,
     read_verified_name, unpack_child_entry, unpack_list_entry,
 };
+use crate::procmgr_labels::{
+    INDEX_ADMIT_MAX, OPEN_INDEX_MAX_WORDS, OPEN_INDEX_REPLY_WORDS, OpenIndexReply,
+    OpenIndexRequest, READ_MEMBER, READ_MEMBER_NAME_MAX, ReadMemberRequest, TRUST_COUNT_MAX,
+    TRUST_DIR_MACHINE, trust_dirs,
+};
 use crate::procmgr_process_state::{EXITED, process_reason};
 use crate::procmgr_snapshot::{
     CHECKPOINT_BYTES, Checkpoint, ENTRY_BYTES, HEADER_BYTES, Header, IMAGE_HASH_BYTES,
@@ -4035,12 +4040,207 @@ pub(crate) fn read_app_file_request_holds(req: &IpcMessage)
     );
 }
 
+/// [`OpenIndexRequest::decode`] takes a request exactly when its word count
+/// is 3 plus 8 for each pin, its word 2 (the number of pins) is 1 to
+/// [`INDEX_ADMIT_MAX`] and its words 0 and 1 (the counts) are each at most
+/// [`TRUST_COUNT_MAX`], and then reads the counts from words 0 and 1 and the
+/// pins from word 3 on, each word's bytes in little-endian order; what it
+/// reads, sent again as [`OpenIndexRequest::encode`] writes it, is read back
+/// the same and is the words read.
+pub(crate) fn open_index_request_holds(req: &IpcMessage)
+{
+    if let Some(read) = open_index_request_read_holds(req)
+    {
+        open_index_round_trip_holds(req, &read);
+        open_index_built_holds(read.machine_count, read.owner_count, read.pins());
+    }
+}
+
+/// The reading of [`open_index_request_holds`], without the write back:
+/// [`OpenIndexRequest::decode`] takes `req` exactly when the layout holds
+/// it and reads its counts and pins from their words; gives what it read.
+pub(crate) fn open_index_request_read_holds(req: &IpcMessage) -> Option<OpenIndexRequest>
+{
+    let pins = word_of(req, 2);
+    let layout = req.word_count() >= 3
+        && (1..=INDEX_ADMIT_MAX as u64).contains(&pins)
+        && req.word_count() as u64 == pins.saturating_mul(8).saturating_add(3)
+        && word_of(req, 0) <= TRUST_COUNT_MAX
+        && word_of(req, 1) <= TRUST_COUNT_MAX;
+    let decoded = OpenIndexRequest::decode(req);
+    assert_eq!(
+        decoded.is_some(),
+        layout,
+        "an OPEN_INDEX request was judged otherwise"
+    );
+    let read = decoded?;
+    assert!(
+        read.machine_count == word_of(req, 0)
+            && read.owner_count == word_of(req, 1)
+            && read.pins().len() as u64 == pins,
+        "an OPEN_INDEX request's counts were misread"
+    );
+    let mut at = 3;
+    for pin in read.pins()
+    {
+        assert!(
+            digest_is(pin, req, at),
+            "an OPEN_INDEX request's pin was misread"
+        );
+        at = at.saturating_add(8);
+    }
+    Some(read)
+}
+
+/// [`OpenIndexRequest::new`] builds a request exactly when each count is at
+/// most [`TRUST_COUNT_MAX`] and `pins` are 1 to [`INDEX_ADMIT_MAX`], and
+/// what it builds, written by [`OpenIndexRequest::encode`], is 3 words, the
+/// counts and the number of pins, and 8 words for each pin, each word's bytes
+/// in little-endian order, with the pins it was given. That a request so
+/// written is read back whole is [`open_index_request_read_holds`]'s.
+pub(crate) fn open_index_built_holds(machine_count: u64, owner_count: u64, pins: &[[u8; 64]])
+{
+    let built = OpenIndexRequest::new(machine_count, owner_count, pins);
+    let expected = machine_count <= TRUST_COUNT_MAX
+        && owner_count <= TRUST_COUNT_MAX
+        && (1..=INDEX_ADMIT_MAX).contains(&pins.len());
+    assert_eq!(
+        built.is_some(),
+        expected,
+        "an OPEN_INDEX request was built otherwise"
+    );
+    let Some(built) = built
+    else
+    {
+        return;
+    };
+    let mut words = [0u64; OPEN_INDEX_MAX_WORDS];
+    let count = built.encode(&mut words);
+    let word = |i: usize| words.get(i).copied();
+    assert!(
+        count == pins.len().saturating_mul(8).saturating_add(3)
+            && word(0) == Some(machine_count)
+            && word(1) == Some(owner_count)
+            && word(2) == Some(pins.len() as u64),
+        "an OPEN_INDEX request's counts were not written as they were built"
+    );
+    for (i, pin) in pins.iter().enumerate()
+    {
+        let first = i.saturating_mul(8).saturating_add(3);
+        assert!(
+            (0..8usize).all(|w| le64(pin, w.saturating_mul(WORD)) == word(first.saturating_add(w))),
+            "an OPEN_INDEX request's pin was not written as it was built"
+        );
+    }
+}
+
+/// What `req` was read as, `read`, written as [`OpenIndexRequest::encode`]
+/// does is the words of `req`, and read back is `read`.
+#[inline(never)]
+fn open_index_round_trip_holds(req: &IpcMessage, read: &OpenIndexRequest)
+{
+    let mut words = [0u64; OPEN_INDEX_MAX_WORDS];
+    let count = read.encode(&mut words);
+    assert!(
+        count == req.word_count() && words.get(..count) == Some(req.words()),
+        "an OPEN_INDEX request was not written as it was read"
+    );
+    let sent = IpcMessage::builder(req.label)
+        .words(0, words.get(..count).unwrap_or_default())
+        .build();
+    assert!(
+        OpenIndexRequest::decode(&sent) == Some(*read),
+        "an OPEN_INDEX request was not read back as it was built"
+    );
+}
+
+/// [`OpenIndexReply::decode`] takes a reply exactly when it carries at least
+/// [`OPEN_INDEX_REPLY_WORDS`] data words, and reads word 0 as the sequence
+/// and words 1 to 8 as the pin, each word's bytes in little-endian order;
+/// [`OpenIndexReply::words`] gives back the words read.
+pub(crate) fn open_index_reply_holds(reply: &IpcMessage)
+{
+    let decoded = OpenIndexReply::decode(reply);
+    assert_eq!(
+        decoded.is_some(),
+        reply.word_count() >= 9,
+        "an OPEN_INDEX reply was judged otherwise"
+    );
+    let Some(read) = decoded
+    else
+    {
+        return;
+    };
+    assert!(
+        read.sequence == word_of(reply, 0) && digest_is(&read.pin, reply, 1),
+        "an OPEN_INDEX reply's words were misread"
+    );
+    let words = read.words();
+    assert!(
+        words.len() == OPEN_INDEX_REPLY_WORDS
+            && (0..OPEN_INDEX_REPLY_WORDS).all(|i| words.get(i) == Some(&word_of(reply, i))),
+        "an OPEN_INDEX reply was not written as it was read"
+    );
+}
+
+/// [`ReadMemberRequest::decode`] takes a request exactly when its name block
+/// at word 0 is read (`name_block`, at most [`READ_MEMBER_NAME_MAX`] bytes),
+/// and then reads the block as the name; what it reads, sent again as
+/// [`ReadMemberRequest::builder`] builds it, is labelled [`READ_MEMBER`] and
+/// read back the same.
+pub(crate) fn read_member_request_holds(req: &IpcMessage)
+{
+    let name = name_block(req, 0, READ_MEMBER_NAME_MAX);
+    let decoded = ReadMemberRequest::decode(req);
+    assert_eq!(
+        decoded.is_some(),
+        name.is_some(),
+        "a READ_MEMBER request was judged otherwise"
+    );
+    let (Some(read), Some(name)) = (decoded, name)
+    else
+    {
+        return;
+    };
+    assert!(
+        core::ptr::eq(read.name, name),
+        "a READ_MEMBER request's name was misplaced"
+    );
+    let sent = read.builder().map(crate::IpcMessageBuilder::build);
+    assert!(
+        sent.as_ref().is_some_and(|sent| sent.label == READ_MEMBER
+            && sent.word_count() == name.len().div_ceil(WORD).saturating_add(1)
+            && ReadMemberRequest::decode(sent)
+                .is_some_and(|again| same_bytes(again.name, read.name))),
+        "a READ_MEMBER request was not read back as it was built"
+    );
+}
+
+/// [`trust_dirs`] takes a request exactly when it carries one data word and
+/// that word is [`TRUST_DIR_MACHINE`], the one directory procmgr serves, and
+/// gives that word.
+pub(crate) fn trust_dirs_holds(req: &IpcMessage)
+{
+    let expected = (req.word_count() == 1 && word_of(req, 0) == TRUST_DIR_MACHINE)
+        .then_some(TRUST_DIR_MACHINE);
+    assert!(
+        trust_dirs(req) == expected,
+        "a TRUST_EXTEND request's directories were judged otherwise"
+    );
+}
+
 /// The checks of procmgr's app and handle requests and replies:
 /// `CREATE_FROM_APP`'s app block, `QUERY_IDENTITY`'s answer, a launcher's
 /// `NARROW`, `INTERRUPT`, `EXIT_AS`, an `INSTALL_VIEW` round, a
-/// `CONFIGURE_TREE` round, `LIST_JOBS`, and `TAKE_EVENTS`'s reply.
+/// `CONFIGURE_TREE` round, `LIST_JOBS`, `TAKE_EVENTS`'s reply, an
+/// `OPEN_INDEX` request and reply, a `READ_MEMBER` request, and a
+/// `TRUST_EXTEND` request's directories.
 fn app_requests_hold(msg: &IpcMessage)
 {
+    open_index_request_holds(msg);
+    open_index_reply_holds(msg);
+    read_member_request_holds(msg);
+    trust_dirs_holds(msg);
     tree_round_holds(msg);
     list_jobs_request_holds(msg);
     create_from_app_request_holds(msg);
@@ -6027,6 +6227,81 @@ mod tests
             let mut name = [0u8; NAME_MAX];
             m.label == 0 && unpack_job_entry(m.words(), 0, &mut name).is_some()
         }));
+    }
+
+    // Defect caught: seeds that no longer reach the rows of OPEN_INDEX,
+    // READ_MEMBER, CLOSE_INDEX, TRUST_EXTEND and RELEASE_TREE_CREATOR past
+    // their kind and right, the tree creator's refusal of TRUST_EXTEND, nor
+    // the decoders behind them, so the search starts from no input they admit.
+    #[test]
+    fn the_seeds_reach_the_trust_rows_and_decoders()
+    {
+        use crate::gate::Refusal;
+        use crate::procmgr_labels::{
+            HANDLE_TABLE, HandleOp, OpenIndexReply, OpenIndexRequest, ReadMemberRequest,
+            TREE_CREATOR, TRUST_EXTEND, VERIFIED_INDEX,
+        };
+        let seeds: Vec<IpcMessage> = named_seeds()
+            .iter()
+            .map(|(_, bytes)| input_message(bytes))
+            .collect();
+        // `request_gates_hold` reads the badge from `data[0]`.
+        let badged = |m: &IpcMessage| IpcMessage {
+            badge: word_of(m, 0),
+            ..*m
+        };
+        for op in [
+            HandleOp::OpenIndex,
+            HandleOp::ReadMember,
+            HandleOp::TrustExtend,
+        ]
+        {
+            assert!(
+                seeds.iter().any(|m| {
+                    crate::gate::gate_with(&HANDLE_TABLE, &badged(m), |_| {})
+                        .is_ok_and(|admitted| admitted.op() == op)
+                }),
+                "no seed reaches {op:?}"
+            );
+        }
+        // CLOSE_INDEX and RELEASE_TREE_CREATOR carry no data word, so no
+        // seed's `data[0]` is the badge of a handle of their kind: each is
+        // admitted on the badge of its kind, as the table's rows say.
+        for (op, kind) in [
+            (HandleOp::CloseIndex, VERIFIED_INDEX),
+            (HandleOp::ReleaseTreeCreator, TREE_CREATOR),
+        ]
+        {
+            assert!(
+                seeds.iter().any(|m| {
+                    let m = IpcMessage {
+                        badge: (u64::from(kind.code()) << 60) | 5,
+                        ..*m
+                    };
+                    crate::gate::gate_with(&HANDLE_TABLE, &m, |_| {})
+                        .is_ok_and(|admitted| admitted.op() == op)
+                }),
+                "no seed reaches {op:?}"
+            );
+        }
+        // A tree creator is never served TRUST_EXTEND.
+        assert!(seeds.iter().any(|m| {
+            m.label == TRUST_EXTEND
+                && word_of(m, 0) >> 60 == u64::from(TREE_CREATOR.code())
+                && crate::gate::gate_with(&HANDLE_TABLE, &badged(m), |_| {})
+                    .is_err_and(|refused| refused.refusal() == Refusal::WrongKind)
+        }));
+        assert!(seeds.iter().any(|m| OpenIndexRequest::decode(m).is_some()));
+        assert!(
+            seeds
+                .iter()
+                .any(|m| m.label == 0 && OpenIndexReply::decode(m).is_some_and(|r| r.sequence != 0))
+        );
+        assert!(
+            seeds
+                .iter()
+                .any(|m| ReadMemberRequest::decode(m).is_some_and(|r| r.name.contains(&b'/')))
+        );
     }
 
     // Defect caught: seeds that no longer reach the view service's INIT,

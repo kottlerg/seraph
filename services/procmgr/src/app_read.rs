@@ -9,9 +9,10 @@
 //!
 //! The request names the app by the pin of the root its seal chains to and
 //! its seal hash, and passes the app's directory. procmgr finds the seal's
-//! root in its seal cache under that pair, or reads the directory's `seal`
-//! once into frames on the sender's account and verifies it there in the app
-//! role under each identifier its records name
+//! root in its seal cache under that pair and the usage the sender's anchors
+//! give the pin's root, or reads the directory's `seal` once into frames on
+//! the sender's account and verifies it there in the app role, against the
+//! boot store and the sender's set, under each identifier its records name
 //! (`process_table::app_read::seal_identifiers`); finds the file's line in
 //! the root, or in the sub-listing that holds it, read once and checked
 //! against its reference; and reads the file once into one run of frames on
@@ -35,6 +36,7 @@ use namespace_protocol::{NodeKind, rights};
 use objsig::app::listing::Location;
 use objsig::app::{Digest, Listing, Seal, store};
 use objsig::enrol::Pin;
+use objsig::{AnchorSet, Scoped, Usage};
 use process_table::app_read::{
     APP_REQUEST_DEADLINE_MS, Deadline, SEAL_OBJECT_MAX, is_line_file, is_seal_body,
     line_is_readable, listing_name, lookup_refusal, reads_apps, seal_hash_of, seal_identifiers,
@@ -97,17 +99,27 @@ pub fn handle_read_app_file(
     };
     let directory = CapGuard::new(caps.first().copied().unwrap_or(0));
     release_caps(caps.get(1..).unwrap_or(&[]));
-    let read = AppRead {
-        ctx,
-        directory: directory.cap(),
-        account: image::Account {
-            memmgr: memmgr.cap(),
-            reserve,
-        },
-        ipc_buf,
-        deadline: Deadline::after(crate::now_ns(), APP_REQUEST_DEADLINE_MS),
-    };
-    let result = read.read(&request.pin, &request.seal_hash, request.path);
+    // The sender's anchor set, held for the read, beside the store.
+    let hold = crate::trust::SetHold::of_process(ctx, req.badge, ipc_buf);
+    let result = hold
+        .as_ref()
+        .map(crate::trust::SetHold::set)
+        .transpose()
+        .and_then(|scope| {
+            let read = AppRead {
+                ctx,
+                directory: directory.cap(),
+                account: image::Account {
+                    memmgr: memmgr.cap(),
+                    reserve,
+                },
+                ipc_buf,
+                deadline: Deadline::after(crate::now_ns(), APP_REQUEST_DEADLINE_MS),
+                scope,
+            };
+            read.read(&request.pin, &request.seal_hash, request.path)
+        });
+    drop(hold);
     // The servers the sender chose are done with: the reply waits on none.
     drop(wait);
     drop(directory);
@@ -129,7 +141,8 @@ pub fn handle_read_app_file(
 }
 
 /// One app read: the app's directory, the account its copies are granted
-/// on, and the deadline of every call it makes.
+/// on, the deadline of every call it makes, and the anchor set its seals
+/// verify against beside procmgr's trust store.
 pub struct AppRead<'c>
 {
     pub ctx: &'c ProcmgrCtx,
@@ -138,6 +151,10 @@ pub struct AppRead<'c>
     pub account: image::Account,
     pub ipc_buf: *mut u64,
     pub deadline: Deadline,
+    /// The set of the process tree the read is made for
+    /// (`crate::trust::SetHold`), its roots trusted for the app role beside
+    /// the store (`objsig::Scoped`); `None` for the store alone.
+    pub scope: Option<AnchorSet<'c>>,
 }
 
 impl AppRead<'_>
@@ -257,9 +274,11 @@ impl AppRead<'_>
         Ok((self.keep(pin, &seal_hash, root)?, seal_hash))
     }
 
-    /// A copy of the root the seal cache holds under (`seal_hash`, `pin`),
-    /// or `None` when it holds none. With `identifier`, a cached root that
-    /// names another identifier is refused: it verified under that one.
+    /// A copy of the root the seal cache holds under (`seal_hash`, `pin`)
+    /// and the usage the read's anchors give the root `pin` pins
+    /// (`objsig::root_usage`), or `None` when it holds none or the anchors
+    /// hold no such root. With `identifier`, a cached root that names
+    /// another identifier is refused: it verified under that one.
     ///
     /// # Errors
     ///
@@ -272,13 +291,29 @@ impl AppRead<'_>
         identifier: Option<&[u8]>,
     ) -> Result<Option<Vec<u8>>, u64>
     {
+        let usage = match self.scope
+        {
+            Some(set) => objsig::root_usage(
+                &Scoped {
+                    store: self.ctx.trust_store,
+                    set,
+                },
+                pin,
+            ),
+            None => objsig::root_usage(&self.ctx.trust_store, pin),
+        };
+        let Some(usage) = usage
+        else
+        {
+            return Ok(None);
+        };
         let root = {
             let mut cache = self
                 .ctx
                 .seal_cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            cache.get(seal_hash, pin).map(owned).transpose()?
+            cache.get(seal_hash, pin, usage).map(owned).transpose()?
         };
         match (root, identifier)
         {
@@ -299,19 +334,25 @@ impl AppRead<'_>
         }
     }
 
-    /// Keep the verified `root` in the seal cache under (`seal_hash`,
-    /// `pin`), and return a copy of it.
+    /// Keep the `root` verified under the root `pin` pins of usage `usage`
+    /// in the seal cache under (`seal_hash`, `pin`, `usage`), and return a
+    /// copy of it.
     ///
     /// # Errors
     ///
     /// `OUT_OF_MEMORY` when the heap cannot hold the copy.
-    fn keep(&self, pin: &Pin, seal_hash: &Digest, root: &[u8]) -> Result<Vec<u8>, u64>
+    fn keep(
+        &self,
+        pin: &Pin,
+        seal_hash: &Digest,
+        (root, usage): (&[u8], Usage),
+    ) -> Result<Vec<u8>, u64>
     {
         self.ctx
             .seal_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(seal_hash, pin, root);
+            .insert(seal_hash, pin, usage, root);
         owned(root)
     }
 
@@ -335,23 +376,43 @@ impl AppRead<'_>
 
     /// The root of the seal `object` when it verifies in the app role
     /// under `identifier` and the root `pin` names
-    /// (`objsig::app::verify_seal`). The certificate cache is copied out and
-    /// back as [`image::verify`] does. A refusal is logged.
-    fn verify<'o>(&self, object: &'o [u8], pin: &Pin, identifier: &[u8]) -> Option<&'o [u8]>
+    /// (`objsig::app::verify_seal`), against the store and the read's set
+    /// ([`Self::scope`]), with the usage the root had. The certificate cache
+    /// is copied out and back as [`image::verify`] does. A refusal is logged.
+    fn verify<'o>(
+        &self,
+        object: &'o [u8],
+        pin: &Pin,
+        identifier: &[u8],
+    ) -> Option<(&'o [u8], Usage)>
     {
         let mut cache = *self
             .ctx
             .cert_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let admitted = objsig::app::verify_seal(
-            object,
-            &self.ctx.trust_store,
-            pin,
-            identifier,
-            crate::arch::current::SIGNED_ARCH,
-            &mut cache,
-        );
+        let arch = crate::arch::current::SIGNED_ARCH;
+        let admitted = match self.scope
+        {
+            Some(set) =>
+            {
+                let scoped = Scoped {
+                    store: self.ctx.trust_store,
+                    set,
+                };
+                objsig::app::verify_seal(object, &scoped, pin, identifier, arch, &mut cache)
+                    .map(|admitted| (admitted.verified.body, admitted.verified.anchor.usage))
+            }
+            None => objsig::app::verify_seal(
+                object,
+                &self.ctx.trust_store,
+                pin,
+                identifier,
+                arch,
+                &mut cache,
+            )
+            .map(|admitted| (admitted.verified.body, admitted.verified.anchor.usage)),
+        };
         *self
             .ctx
             .cert_cache
@@ -359,7 +420,7 @@ impl AppRead<'_>
             .unwrap_or_else(PoisonError::into_inner) = cache;
         match admitted
         {
-            Ok(admitted) => Some(admitted.verified.body),
+            Ok(admitted) => Some(admitted),
             Err(refusal) =>
             {
                 std::os::seraph::log!(
@@ -395,6 +456,29 @@ impl AppRead<'_>
             .get(path)
             .map(file_line)
             .ok_or(procmgr_errors::NOT_IN_SEAL)
+    }
+
+    /// Read the file at `path` of the directory, whatever its size, up to
+    /// `max` bytes, by the size its lookup reports.
+    ///
+    /// # Errors
+    ///
+    /// `INVALID_ARGUMENT` for a file of no bytes or past `max`; else
+    /// [`Self::lookup`]'s or [`Self::read_node`]'s.
+    pub fn read_sized(
+        &self,
+        path: &[u8],
+        max: u64,
+        shape: image::Shape,
+    ) -> Result<image::ImageBuffer, u64>
+    {
+        let (node, size) = self.lookup(path)?;
+        if size == 0 || size > max
+        {
+            let _ = syscall::cap_delete(node);
+            return Err(procmgr_errors::INVALID_ARGUMENT);
+        }
+        self.read_node(node, size, shape)
     }
 
     /// Read the file at `path` of the directory, which must be `length`

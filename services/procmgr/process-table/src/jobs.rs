@@ -138,6 +138,12 @@ pub struct TreePlace
     pub attrs: TreeAttrs,
     /// What the rounds of the process's tree configuration staged.
     pub config: TreeConfig,
+    /// The anchor set the process verifies apps against beside the boot
+    /// store, whose hold it keeps until its end (`crate::trust_sets`): its
+    /// creator's, or that of the tree creator its create came on; `None` for
+    /// none. [`ProcessTable::insert`] sets it from the create's reservation,
+    /// and no request changes it.
+    pub trust_set: Option<u64>,
 }
 
 impl TreePlace

@@ -9,8 +9,9 @@
 
 use crate::attrs::{Attributes, HASH_LEN};
 use crate::cert::Certificate;
-use crate::store::{Anchor, TrustStore};
+use crate::store::Anchor;
 use crate::trailer::{Chain, MAX_CERTIFICATES, Record, split};
+use crate::trust::Anchors;
 use crate::{Arch, KeyId, ParseError, PublicKey, RoleSet, composite, key_id, prefix};
 
 /// What the caller expects of the object it loads.
@@ -133,7 +134,7 @@ enum Miss
 /// chained to an anchor, or the failure of the first record that did.
 pub fn verify<'a, 's>(
     object: &'a [u8],
-    store: &TrustStore<'s>,
+    store: &impl Anchors<'s>,
     expect: &Expectation<'_>,
 ) -> Result<Verified<'a, 's>, Refusal>
 {
@@ -155,7 +156,7 @@ pub fn verify<'a, 's>(
 /// As [`verify`].
 pub fn verify_cached<'a, 's>(
     object: &'a [u8],
-    store: &TrustStore<'s>,
+    store: &impl Anchors<'s>,
     expect: &Expectation<'_>,
     cache: &mut CertificateCache,
 ) -> Result<Verified<'a, 's>, Refusal>
@@ -201,7 +202,7 @@ pub(crate) enum Skip<E>
 /// [`Skip::Object`].
 pub(crate) fn verify_with<'a, 's, T, E>(
     object: &'a [u8],
-    store: &TrustStore<'s>,
+    store: &impl Anchors<'s>,
     expect: &Expectation<'_>,
     cache: &mut CertificateCache,
     mut admit: impl FnMut(&'a [u8], &Anchor<'s>, &Chain<'a>) -> Result<T, Skip<E>>,
@@ -251,7 +252,7 @@ fn check<'s>(
     record: &Record<'_>,
     body: &[u8],
     hash: &[u8; HASH_LEN],
-    store: &TrustStore<'s>,
+    store: &impl Anchors<'s>,
     expect: &Expectation<'_>,
     cache: &mut CertificateCache,
 ) -> Result<Anchor<'s>, Miss>
@@ -336,7 +337,7 @@ fn check<'s>(
 ///
 /// `Untrusted` when no anchor has that key id; `SignerCertifies` or
 /// `IssuerCannotCertify` when the anchor's `CERTIFY` is not as above.
-fn anchor_of<'s>(record: &Record<'_>, store: &TrustStore<'s>) -> Result<Anchor<'s>, Miss>
+fn anchor_of<'s>(record: &Record<'_>, store: &impl Anchors<'s>) -> Result<Anchor<'s>, Miss>
 {
     match record.certificates.first()
     {
@@ -509,6 +510,7 @@ mod tests
 
     use super::*;
     use crate::cert::{self, CertificateBody, Version};
+    use crate::store::TrustStore;
     use crate::testutil::{
         Key, ROOT, SIGNING_ROOT, attrs, body, certify, certify_as, chain, issue, keys, leak,
         object, record, store,

@@ -24,7 +24,7 @@ use super::{Request, Tmpfs, Undo};
 impl Tmpfs
 {
     /// A node cap on `node` carrying `rights`, minted on the tmpfs endpoint.
-    fn mint(&self, node: NodeRef, rights: NamespaceRights) -> Option<u64>
+    pub(super) fn mint(&self, node: NodeRef, rights: NamespaceRights) -> Option<u64>
     {
         syscall::cap_derive_badge(
             self.endpoint,
@@ -158,7 +158,12 @@ impl Tmpfs
 
     /// Make the entry `name` of `kind` in the directory `request` names:
     /// the new node, or the `fs_errors` code.
-    fn make(&self, request: &Request<'_, '_>, name: &[u8], kind: Kind) -> Result<NodeRef, u64>
+    pub(super) fn make(
+        &self,
+        request: &Request<'_, '_>,
+        name: &[u8],
+        kind: Kind,
+    ) -> Result<NodeRef, u64>
     {
         let dir = node_ref(request.node).ok_or(ipc::fs_errors::INVALID_BADGE)?;
         self.trees()
@@ -169,7 +174,13 @@ impl Tmpfs
     /// the parent's rights narrowed to the kind's ceiling, and its kind in
     /// word 0. A cap that cannot be minted leaves the entry and answers
     /// `IO_ERROR`.
-    fn reply_entry(&self, request: &Request<'_, '_>, node: NodeRef, kind: Kind, reply: &mut Reply)
+    pub(super) fn reply_entry(
+        &self,
+        request: &Request<'_, '_>,
+        node: NodeRef,
+        kind: Kind,
+        reply: &mut Reply,
+    )
     {
         match self.mint(node, request.rights.intersect(ceiling(kind)))
         {
@@ -322,6 +333,8 @@ impl Tmpfs
             Some(_) if !request.rights.contains(LOOKUP) => Err(ipc::fs_errors::PERMISSION_DENIED),
             Some((_, Kind::Dir, _)) => Err(ipc::fs_errors::IS_A_DIRECTORY),
             Some((file, Kind::File, size)) => Ok((file, size)),
+            // A socket or a FIFO holds no bytes to open.
+            Some((_, Kind::Socket | Kind::Fifo, _)) => Err(ipc::fs_errors::INVALID_ARGUMENT),
             None => self.make(request, name, Kind::File).map(|file| (file, 0)),
         }
     }
@@ -345,8 +358,9 @@ impl Tmpfs
         }
     }
 
-    /// `FS_REMOVE`: the entry, a file or an empty directory, removed, and
-    /// every open of it closed.
+    /// `FS_REMOVE`: the entry, a file, a socket, a FIFO or an empty
+    /// directory, removed, and every open of it closed; a socket's or a
+    /// FIFO's objects go with it, every cap handed out on them revoked.
     pub(super) fn remove(&self, request: &Request<'_, '_>, reply: &mut Reply)
     {
         let removed = driver::decode_named(request.admitted).and_then(|(name, _)| {

@@ -137,7 +137,7 @@ A path of one component is a single name.
 | Field | Value |
 |---|---|
 | `label` | `0` |
-| `data[0]` | Kind of the last entry walked: `0 = File`, `1 = Dir` |
+| `data[0]` | Kind of the last entry walked: `0 = File`, `1 = Dir`, `2 = Socket`, `3 = Fifo` |
 | `data[1]` | Its cached size hint in bytes (zero for directories) |
 | `data[2]` | Components consumed, `1` up to the number the request carried |
 | `caps[0]` | Badged SEND on the owning server's namespace endpoint for the last entry walked (with GRANT, for a local entry and across a mount alike) |
@@ -278,7 +278,7 @@ Attribute snapshot for the node addressed by the caller's badge.
 | `label` | `0` |
 | `data[0]` | Size in bytes |
 | `data[1]` | `mtime_us` (best-effort; zero on backends that do not track) |
-| `data[2]` | Kind: `0 = File`, `1 = Dir` |
+| `data[2]` | Kind: `0 = File`, `1 = Dir`, `2 = Socket`, `3 = Fifo` |
 
 **Reply (error)** — label is the matching `NsError` code.
 
@@ -307,7 +307,7 @@ the index.
 | Field | Value |
 |---|---|
 | `label` | `0` |
-| `data[0]` | Kind: `0 = File`, `1 = Dir` |
+| `data[0]` | Kind: `0 = File`, `1 = Dir`, `2 = Socket`, `3 = Fifo` |
 | `data[1]` | Name length in bytes |
 | `data[2..]` | Name bytes packed little-endian |
 
@@ -358,10 +358,10 @@ flags (§ Badge shape), and fourteen are reserved.
 | 0 | `LOOKUP` | `NS_LOOKUP` into this directory, and an `NS_FORWARD` path from it (checked against the badge's rights within the bound) |
 | 1 | `READDIR` | `NS_READDIR` enumeration |
 | 2 | `STAT` | `NS_STAT` |
-| 3 | `READ` | `FS_READ` / `FS_READ_MEMORY` (file) |
-| 4 | `WRITE` | `FS_WRITE` / `FS_WRITE_MEMORY` / `FS_TRUNCATE` (file) |
+| 3 | `READ` | `FS_READ` / `FS_READ_MEMORY` (file); `FS_OPEN_FIFO_READ` (FIFO) |
+| 4 | `WRITE` | `FS_WRITE` / `FS_WRITE_MEMORY` / `FS_TRUNCATE` (file); `FS_CONNECT` (socket); `FS_OPEN_FIFO_WRITE` (FIFO) |
 | 5 | `EXEC` | File is executable (design intent; not yet implemented: no loader tests it) |
-| 6 | `MUTATE_DIR` | `FS_CREATE` / `FS_REMOVE` / `FS_MKDIR` / `FS_RENAME` (directory) |
+| 6 | `MUTATE_DIR` | `FS_CREATE` / `FS_REMOVE` / `FS_MKDIR` / `FS_RENAME` / `FS_BIND` / `FS_MKFIFO` (directory) |
 | 7 | `ADMIN` | Visibility-gating bit |
 | 8 | `OPEN_INSTANCE` | Not a right: marks an open cap's badge (§ Badge shape); never part of a `NamespaceRights` value |
 | 9 | `SESSION` | Not a right: marks a session cap's badge (§ Badge shape); a badge with both kind flags names nothing; never part of a `NamespaceRights` value |
@@ -517,7 +517,7 @@ the reply:
   added to the reply's. With no path forwarded, the reply's consumed count
   must be `0`, and the client gets the entry's own kind and size hint and
   the entry's component as the last consumed. Otherwise the reply's count
-  must be 1 up to the components forwarded and its kind `0` or `1`.
+  must be 1 up to the components forwarded and its kind one `NodeKind` has, `0` to `3`.
 - An error with no cap passes the error on, its index offset the same way.
   With no path forwarded, its index must be `0`, and the client gets the
   entry's component.

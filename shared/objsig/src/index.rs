@@ -20,8 +20,13 @@
 //! and names no file twice. A name is one its [`Names`] admits: in a
 //! directory's index, one path component in the canonical form
 //! ([`crate::name_is_component`]) and never [`INDEX_NAME`]; in the bundle's,
-//! `init` or an install path ([`crate::name_is_install_path`]). An index
-//! naming no file is empty.
+//! `init` or an install path ([`crate::name_is_install_path`]); in a
+//! provisioning statement's, a relative path ([`crate::name_is_relative_path`])
+//! never [`INDEX_NAME`]. An index naming no file is empty.
+//!
+//! A provisioning statement's index ([`Statement`], docs/signing.md § Scopes)
+//! begins with one more line, `sequence <n>`, the statement's `sequence` in
+//! decimal with no leading zero, before its lines of files.
 
 use crate::EncodeError;
 
@@ -57,6 +62,9 @@ pub enum IndexError
     /// A name does not follow the one before it in byte order: a duplicate,
     /// or names out of order.
     Order,
+    /// A statement's index does not begin with `sequence <n>\n`, `n` a
+    /// `u64` in decimal with no leading zero ([`Statement`]).
+    Sequence,
 }
 
 /// The names an index holds, by what it indexes.
@@ -71,6 +79,11 @@ pub enum Names
     /// loads by name, or an install path in the canonical form
     /// ([`crate::name_is_install_path`]).
     Bundle,
+    /// The files of a provisioning statement, under its directory: each a
+    /// relative path in the canonical form ([`crate::name_is_relative_path`]),
+    /// never [`INDEX_NAME`]. The lines after a statement's `sequence` line
+    /// ([`Statement`]).
+    Statement,
 }
 
 impl Names
@@ -81,12 +94,13 @@ impl Names
         match self
         {
             Self::Directory if !crate::name_is_component(name) => Err(IndexError::Name),
-            Self::Directory if name == INDEX_NAME => Err(IndexError::SelfNamed),
+            Self::Statement if !crate::name_is_relative_path(name) => Err(IndexError::Name),
+            Self::Directory | Self::Statement if name == INDEX_NAME => Err(IndexError::SelfNamed),
             Self::Bundle if name != b"init" && !crate::name_is_install_path(name) =>
             {
                 Err(IndexError::Name)
             }
-            Self::Directory | Self::Bundle => Ok(()),
+            Self::Directory | Self::Bundle | Self::Statement => Ok(()),
         }
     }
 }
@@ -202,6 +216,67 @@ impl<'a> Index<'a>
     }
 }
 
+/// The prefix of a statement index's first line, before its `sequence`.
+pub const SEQUENCE_PREFIX: &[u8] = b"sequence ";
+
+/// A parsed provisioning statement's index (docs/signing.md § Scopes): its
+/// `sequence` and its lines of files ([`Names::Statement`]), borrowed from
+/// the bytes it was parsed from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Statement<'a>
+{
+    /// The statement's `sequence`, from its first line.
+    pub sequence: u64,
+    /// Its files, each a relative path under the statement's directory.
+    pub index: Index<'a>,
+}
+
+impl<'a> Statement<'a>
+{
+    /// Parse `bytes`, a statement index's body, checking every rule of the
+    /// format.
+    ///
+    /// # Errors
+    ///
+    /// `Sequence` when the first line is not `sequence <n>`, `n` a `u64` in
+    /// decimal with no leading zero; then those of [`Index::parse_as`] under
+    /// [`Names::Statement`] on the lines after it.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, IndexError>
+    {
+        let at = bytes
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .ok_or(IndexError::Sequence)?;
+        let (first, rest) = bytes.split_at(at);
+        let sequence = first
+            .strip_prefix(SEQUENCE_PREFIX)
+            .and_then(decimal)
+            .ok_or(IndexError::Sequence)?;
+        // `rest` begins with the first line's `\n`.
+        let files = rest.get(1..).ok_or(IndexError::Sequence)?;
+        Ok(Self {
+            sequence,
+            index: Index::parse_as(files, Names::Statement)?,
+        })
+    }
+}
+
+/// The value of `digits`, a `u64` in decimal with no leading zero: `None`
+/// when it is empty, holds a byte but a digit, begins with `0` and is longer
+/// than one digit, or is above `u64::MAX`.
+fn decimal(digits: &[u8]) -> Option<u64>
+{
+    let (first, _) = digits.split_first()?;
+    if *first == b'0' && digits.len() > 1
+    {
+        return None;
+    }
+    digits.iter().try_fold(0u64, |value, &digit| {
+        let digit = digit.checked_sub(b'0').filter(|digit| *digit <= 9)?;
+        value.checked_mul(10)?.checked_add(u64::from(digit))
+    })
+}
+
 /// The lines of `bytes`, each without its `\n`; none for an empty index.
 fn lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]>
 {
@@ -302,6 +377,55 @@ pub fn encode_as(entries: &[Entry<'_>], out: &mut [u8], names: Names)
     let written = out.get(..len).ok_or(EncodeError::BufferTooSmall)?;
     Index::parse_as(written, names).map_err(|_| EncodeError::Index)?;
     Ok(len)
+}
+
+/// Write the statement index of `sequence` and `entries` ([`Statement`]),
+/// whose names are relative paths ([`Names::Statement`]) in the order the
+/// index holds them, into `out`; returns its length.
+///
+/// # Errors
+///
+/// `BufferTooSmall` when `out` cannot hold the `sequence` line or the
+/// lines after it; `TooLong` when the length overflows; `Index` as
+/// [`encode_as`] under [`Names::Statement`].
+pub fn encode_statement(
+    sequence: u64,
+    entries: &[Entry<'_>],
+    out: &mut [u8],
+) -> Result<usize, EncodeError>
+{
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut value = sequence;
+    loop
+    {
+        at = at.checked_sub(1).ok_or(EncodeError::TooLong)?;
+        let digit = usize::try_from(value % 10).map_err(|_| EncodeError::TooLong)?;
+        *digits.get_mut(at).ok_or(EncodeError::TooLong)? =
+            *b"0123456789".get(digit).ok_or(EncodeError::TooLong)?;
+        value /= 10;
+        if value == 0
+        {
+            break;
+        }
+    }
+    let number = digits.get(at..).ok_or(EncodeError::TooLong)?;
+    let head = SEQUENCE_PREFIX
+        .len()
+        .checked_add(number.len())
+        .and_then(|len| len.checked_add(1))
+        .ok_or(EncodeError::TooLong)?;
+    let (first, rest) = out
+        .split_at_mut_checked(head)
+        .ok_or(EncodeError::BufferTooSmall)?;
+    for (slot, byte) in first
+        .iter_mut()
+        .zip(SEQUENCE_PREFIX.iter().chain(number).chain(b"\n"))
+    {
+        *slot = *byte;
+    }
+    let len = encode_as(entries, rest, Names::Statement)?;
+    head.checked_add(len).ok_or(EncodeError::TooLong)
 }
 
 #[cfg(test)]
@@ -502,6 +626,106 @@ mod tests
         assert_eq!(
             encode(&[entry_of(b"a.svc")], &mut short),
             Err(EncodeError::BufferTooSmall)
+        );
+    }
+
+    // Defect caught: a statement index encoded and read back with another
+    // `sequence`, other names or digests, or a statement's names refused (a
+    // path under a subdirectory, `trust/index`, which is not the index).
+    #[test]
+    fn an_encoded_statement_index_parses_to_its_sequence_and_entries()
+    {
+        let names: [&[u8]; 3] = [b"apps.set", b"trust/build", b"trust/index"];
+        let entries: Vec<Entry<'_>> = names.iter().map(|name| entry_of(name)).collect();
+        for sequence in [0, 7, 10, u64::MAX]
+        {
+            let mut out = std::vec![0u8; 1024];
+            let len = encode_statement(sequence, &entries, &mut out).unwrap();
+            let text = std::format!("sequence {sequence}\n");
+            assert!(out[..len].starts_with(text.as_bytes()));
+            let statement = Statement::parse(&out[..len]).unwrap();
+            assert_eq!(statement.sequence, sequence);
+            assert!(statement.index.entries().eq(entries.iter().copied()));
+        }
+        let mut out = std::vec![0u8; 64];
+        let len = encode_statement(3, &[], &mut out).unwrap();
+        assert_eq!(&out[..len], b"sequence 3\n");
+        let empty = Statement::parse(b"sequence 3\n").unwrap();
+        assert!(empty.index.is_empty());
+        let mut short = [0u8; 10];
+        assert_eq!(
+            encode_statement(3, &[], &mut short),
+            Err(EncodeError::BufferTooSmall)
+        );
+        let mut out = std::vec![0u8; 1024];
+        assert_eq!(
+            encode_statement(3, &[entry_of(b"/a")], &mut out),
+            Err(EncodeError::Index)
+        );
+    }
+
+    // Defect caught: a statement index with a second encoding of its
+    // `sequence` (a leading zero, a sign, spaces), one past `u64::MAX` read
+    // wrapped, an index with no `sequence` line read as sequence 0, or a name
+    // outside the statement (absolute, `..`, an empty component) or the
+    // index itself accepted.
+    #[test]
+    fn a_statement_index_refuses_each_breach_of_its_sequence_and_names()
+    {
+        let files = line("apps.set", '0');
+        for first in [
+            "",
+            "sequence",
+            "sequence ",
+            "sequence 01",
+            "sequence +1",
+            "sequence -1",
+            "sequence  1",
+            "sequence 1 ",
+            "Sequence 1",
+            "sequence 18446744073709551616",
+            "sequence 1a",
+        ]
+        {
+            let bytes = std::format!("{first}\n{files}");
+            assert_eq!(
+                Statement::parse(bytes.as_bytes()),
+                Err(IndexError::Sequence),
+                "{first:?}"
+            );
+        }
+        assert_eq!(Statement::parse(b"sequence 1"), Err(IndexError::Sequence));
+        assert_eq!(Statement::parse(b""), Err(IndexError::Sequence));
+        // The lines of files alone are no statement index.
+        assert_eq!(
+            Statement::parse(files.as_bytes()),
+            Err(IndexError::Sequence)
+        );
+        for (name, error) in [
+            ("/apps.set", IndexError::Name),
+            ("trust//a", IndexError::Name),
+            ("trust/../a", IndexError::Name),
+            ("trust/", IndexError::Name),
+            ("index", IndexError::SelfNamed),
+        ]
+        {
+            let bytes = std::format!("sequence 1\n{}", line(name, '0'));
+            assert_eq!(Statement::parse(bytes.as_bytes()), Err(error), "{name:?}");
+        }
+        let unterminated = std::format!("sequence 1\n{}", files.trim_end());
+        assert_eq!(
+            Statement::parse(unterminated.as_bytes()),
+            Err(IndexError::Unterminated)
+        );
+        let order = std::format!(
+            "sequence 1\n{}{}",
+            line("trust/a", '0'),
+            line("apps.set", '0')
+        );
+        assert_eq!(Statement::parse(order.as_bytes()), Err(IndexError::Order));
+        assert_eq!(
+            Index::parse_as(line("trust/a", '0').as_bytes(), Names::Directory),
+            Err(IndexError::Name)
         );
     }
 }

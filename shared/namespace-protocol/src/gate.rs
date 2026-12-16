@@ -198,6 +198,26 @@ const RIGHTS_TABLE: &[(u64, RightsRequirement)] = &[
         ipc::fs_labels::FS_TRUNCATE,
         RightsRequirement::Bits(nz(rights::WRITE)),
     ),
+    (
+        ipc::fs_labels::FS_BIND,
+        RightsRequirement::Bits(nz(rights::MUTATE_DIR)),
+    ),
+    (
+        ipc::fs_labels::FS_CONNECT,
+        RightsRequirement::Bits(nz(rights::WRITE)),
+    ),
+    (
+        ipc::fs_labels::FS_MKFIFO,
+        RightsRequirement::Bits(nz(rights::MUTATE_DIR)),
+    ),
+    (
+        ipc::fs_labels::FS_OPEN_FIFO_READ,
+        RightsRequirement::Bits(nz(rights::READ)),
+    ),
+    (
+        ipc::fs_labels::FS_OPEN_FIFO_WRITE,
+        RightsRequirement::Bits(nz(rights::WRITE)),
+    ),
 ];
 
 fn required_rights_for(opcode: u64) -> Option<RightsRequirement>
@@ -506,13 +526,13 @@ mod proofs
     use crate::property;
 
     /// Every label and badge is gated as README § Rights gate says. The longest
-    /// loop is the search of the 17 rows of `RIGHTS_TABLE`, so an unwind bound
-    /// of 18 covers it.
+    /// loop is the search of the 22 rows of `RIGHTS_TABLE`, so an unwind bound
+    /// of 23 covers it.
     #[kani::proof]
-    #[kani::unwind(18)]
+    #[kani::unwind(23)]
     fn every_badged_request_is_gated_by_its_kind_label_and_rights()
     {
-        const _: () = assert!(super::RIGHTS_TABLE.len() < 18);
+        const _: () = assert!(super::RIGHTS_TABLE.len() < 23);
         property::gate_holds(kani::any(), kani::any());
     }
 }

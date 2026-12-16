@@ -19,8 +19,10 @@
 use core::ptr;
 
 pub(crate) mod app;
+pub(crate) mod trust;
 
 pub use app::app_holds;
+pub use trust::trust_holds;
 
 use crate::attrs::Attributes;
 use crate::cert::Certificate;
@@ -35,7 +37,8 @@ use crate::{KeyId, ParseError, StoreError, key_id};
 /// 5,474 bytes, as its tag names a version, or the whole input for any other
 /// tag), as a trust store, as an enrolled store, as a trust request, as a
 /// key file (the input past its first 64 bytes, under the pin those bytes
-/// give), and as an index of a directory and of the bundle.
+/// give), as an index of a directory and of the bundle, and as a trust file,
+/// an anchor set and a statement index ([`trust_holds`]).
 ///
 /// # Panics
 ///
@@ -58,6 +61,7 @@ pub fn objsig_holds(input: &[u8])
     );
     index_holds(input, Names::Directory);
     index_holds(input, Names::Bundle);
+    trust_holds(input);
 }
 
 // ── Readings ────────────────────────────────────────────────────────────────
@@ -1635,12 +1639,13 @@ fn index_name_reading(name: &[u8], names: Names) -> Option<IndexError>
     match names
     {
         Names::Directory if !crate::name_is_component(name) => Some(IndexError::Name),
-        Names::Directory if name == b"index" => Some(IndexError::SelfNamed),
+        Names::Statement if !crate::name_is_relative_path(name) => Some(IndexError::Name),
+        Names::Directory | Names::Statement if name == b"index" => Some(IndexError::SelfNamed),
         Names::Bundle if name != b"init" && !crate::name_is_install_path(name) =>
         {
             Some(IndexError::Name)
         }
-        Names::Directory | Names::Bundle => None,
+        Names::Directory | Names::Bundle | Names::Statement => None,
     }
 }
 

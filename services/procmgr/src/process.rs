@@ -61,17 +61,22 @@ use syscall_abi::{
 /// spawn rather than minting a weak badge, or when the heap cannot hold the
 /// reservation; `procmgr_errors::INVALID_ARGUMENT` when `creator` has ended
 /// or a destroy of it has begun since the request's checks, as for a create
-/// from a badge that names no live process.
+/// from a badge that names no live process, or the set `given` names, a tree
+/// creator's, has ended.
 fn next_process_badge(
     tables: &Tables,
     creator: u64,
     on: process_table::CreateOn,
+    given: Option<u64>,
 ) -> Result<BadgeReservation<'_>, u64>
 {
     let badge = draw_process_badge(
         || syscall::random_u64().map_err(|_| procmgr_errors::OUT_OF_MEMORY),
         |t| {
-            let reserved = tables.lock().table.reserve_badge(t, creator, on);
+            let reserved = tables
+                .lock()
+                .table
+                .reserve_badge_with(t, creator, on, given);
             match reserved
             {
                 Ok(()) => Ok(true),
@@ -111,6 +116,9 @@ impl Drop for BadgeReservation<'_>
 {
     fn drop(&mut self)
     {
+        // A set this reservation held last stays on the table's freed list,
+        // which the next teardown or release returns to memmgr: the drop has
+        // no IPC buffer to call it with.
         let ended = self.tables.lock().table.release_badge(self.badge);
         crate::job_control::post_job_end(&ended);
     }
@@ -727,6 +735,11 @@ pub struct ChildSched
     /// a session creator marks the tree the child roots
     /// (`process_table::jobs::TreeAttrs::private_image`).
     pub private_image: bool,
+    /// The set of the tree creator the create came on, which the child is
+    /// recorded with in place of its creator's
+    /// (`process_table::ProcessTable::reserve_badge_with`); `None` for a
+    /// create on any other badge.
+    pub trust_set: Option<u64>,
 }
 
 /// What memmgr's `REGISTER_PROCESS` reply gave procmgr for a child
@@ -1593,7 +1606,7 @@ unsafe fn populate_child_info(
     ipc_buf: *mut u64,
     stack_pages: u32,
     process_badge: u64,
-    sched: ChildSched,
+    sched: &ChildSched,
     layout: &ProcessLayout,
     restore_sp: u64,
 ) -> Result<ChildInfoCaps, u64>
@@ -3534,7 +3547,7 @@ pub fn create_process_from_bytes(
 
     let main_tls_memory = CapGuard::new(main_tls.memory_cap);
 
-    let reservation = next_process_badge(tables, sched.creator, sched.on)?;
+    let reservation = next_process_badge(tables, sched.creator, sched.on, sched.trust_set)?;
     let process_badge = reservation.badge();
     // SAFETY: `child_aspace` is the fresh address space
     // `create_child_kernel_objects` retyped for this child above.
@@ -3551,7 +3564,7 @@ pub fn create_process_from_bytes(
             ipc_buf,
             stack_pages,
             process_badge,
-            sched,
+            &sched,
             &layout,
             restore.map_or(0, |source| source.layout().checkpoint.restore_sp),
         )
@@ -4843,6 +4856,10 @@ pub fn teardown_entry(mut entry: ProcessEntry, end: End, state: &mut TableState)
     // `RELEASE_HOLD`.
     let parked = state.table.holds_mut().park(&entry);
     let job_observers = state.table.settle_jobs(&entry);
+    // The child's handles close, the tree creators minted for it end, and
+    // its hold of its set drops; what they held is returned after the lock.
+    let indexes = state.table.settle_trust(&entry);
+    let freed_sets = state.table.trust_mut().take_freed();
     TeardownTail {
         ticket: state.teardowns.begin(),
         badge: entry.badge,
@@ -4854,6 +4871,8 @@ pub fn teardown_entry(mut entry: ProcessEntry, end: End, state: &mut TableState)
         image_ref: entry.image_ref,
         observers: entry.observers.take(),
         job_observers,
+        indexes,
+        freed_sets,
     }
 }
 
@@ -4884,6 +4903,11 @@ pub struct TeardownTail
     /// (`process_table::ProcessTable::settle_jobs`), taken out with the job's
     /// record, posted the job's end after the child's.
     job_observers: Vec<Observer>,
+    /// The child's verified-index handles, closed at its end, whose runs lie
+    /// on its account (`process_table::ProcessTable::settle_trust`).
+    indexes: Vec<process_table::trust_sets::IndexRecord>,
+    /// The runs of the sets whose last holder the end was.
+    freed_sets: Vec<process_table::trust_sets::HeldRun>,
 }
 
 impl TeardownTail
@@ -4911,6 +4935,13 @@ impl TeardownTail
     /// waiting on it ([`Tables::end_teardown`]).
     pub fn finish(self, memmgr_ep: u64, ipc_buf: *mut u64, tables: &Tables)
     {
+        // The child's index runs come down from procmgr before memmgr
+        // reclaims its account, and the sets it held last go back.
+        for record in &self.indexes
+        {
+            crate::trust::release_index(record, ipc_buf);
+        }
+        crate::trust::release_sets(&self.freed_sets, memmgr_ep, ipc_buf);
         if let Some((memmgr_badge, memmgr_send_cap)) = self.reclaim
         {
             notify_memmgr_died(memmgr_ep, memmgr_badge, ipc_buf);

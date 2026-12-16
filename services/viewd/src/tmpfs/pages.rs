@@ -11,17 +11,24 @@
 //! A [`Pages`] maps its grants into a window of viewd's address space. A
 //! record or index page keeps its grant in its first two words
 //! (`fs_session::paged::PageSource`); a data page is a whole page, and the
-//! tree keeps its grant beside its number (`viewd_tmpfs::DataPage`). Every
-//! grant holds a capability slot of viewd's `CSpace` while it is held, so a
-//! page is taken only once the `CSpace` holds its headroom
-//! ([`CSPACE_LOW_WATER`]), topped up from viewd's own node.
+//! tree keeps its grant beside its number (`viewd_tmpfs::DataPage`). A
+//! socket's or a FIFO's object (`viewd_tmpfs::Object`) holds the grants of
+//! its pages and the caps of its kernel objects ([`super::rendezvous`]):
+//! the page its objects are retyped from, never mapped, and a FIFO's ring
+//! page, mapped here and in each end that maps it. Every grant holds a
+//! capability slot of viewd's `CSpace` while it is held, so a page is taken
+//! only once the `CSpace` holds its headroom ([`CSPACE_LOW_WATER`]), topped
+//! up from viewd's own node.
 
 use std::os::seraph::{CSpaceHeadroom, startup_info};
 
 use fs_session::charged::{Grant, PageWindow, release_page, request_page};
 use fs_session::page::{Page, PageStore};
 use fs_session::paged::{PageSource, SOURCE_WORDS};
-use viewd_tmpfs::{Bounds, DataPage, NodeRef, Source, Tree};
+use shmem::SpscHeader;
+use viewd_tmpfs::{Bounds, DataPage, Kind, NodeRef, Object, Source, Tree};
+
+use super::rendezvous::{FifoObject, RING_CAPACITY, SocketObject};
 
 /// General capability slots below which viewd tops its `CSpace` up before
 /// it takes a page: a request's pages (a write of a page's worth takes a data
@@ -94,6 +101,10 @@ pub(crate) struct Pages
     /// The `fs_errors` code of the last take refused since
     /// [`Self::take_refusal`] last read it.
     refusal: Option<u64>,
+    /// The ring pages of removed or renewed FIFOs that an end still mapped
+    /// when they were given back: held, and charged, until no address space
+    /// maps them, so an end cannot keep a page charged to no node.
+    draining: Vec<Grant>,
 }
 
 impl Pages
@@ -107,6 +118,7 @@ impl Pages
             handle,
             full,
             refusal: None,
+            draining: Vec::new(),
         }
     }
 
@@ -160,6 +172,226 @@ impl Pages
                 None
             }
         }
+    }
+
+    /// A page granted and not mapped, for kernel objects to be retyped from.
+    fn grant_unmapped(&mut self) -> Option<Grant>
+    {
+        if !hold_headroom()
+        {
+            self.refusal = Some(ipc::fs_errors::TOO_MANY_OPEN);
+            return None;
+        }
+        // SAFETY: as in `Self::grant`.
+        match unsafe { request_page(self.handle, std::os::seraph::current_ipc_buf()) }
+        {
+            Ok(grant) => Some(grant),
+            Err(code) =>
+            {
+                self.refusal = Some(code);
+                None
+            }
+        }
+    }
+
+    /// Record the refusal of a retype that failed with the syscall error
+    /// `e`.
+    fn refuse_retype(&mut self, e: i64)
+    {
+        self.refusal = Some(
+            if e == syscall_abi::SyscallError::OutOfMemory as i64
+            {
+                ipc::fs_errors::OUT_OF_MEMORY
+            }
+            else
+            {
+                ipc::fs_errors::IO_ERROR
+            },
+        );
+    }
+
+    /// A socket's object: its page and the endpoint retyped from it.
+    fn make_socket(&mut self) -> Option<Object>
+    {
+        let page = self.grant_unmapped()?;
+        match syscall::cap_create_endpoint(page.cap)
+        {
+            Ok(endpoint) => Some(
+                SocketObject {
+                    page,
+                    endpoint,
+                    connections: 0,
+                }
+                .object(),
+            ),
+            Err(e) =>
+            {
+                release_page(page);
+                self.refuse_retype(e);
+                None
+            }
+        }
+    }
+
+    /// A FIFO's object: its page, the data and space notifications retyped
+    /// from it, and its ring page, mapped, with the ring's header written.
+    fn make_fifo(&mut self) -> Option<Object>
+    {
+        self.sweep_rings();
+        let page = self.grant_unmapped()?;
+        let made = syscall::cap_create_notification(page.cap).and_then(|data| {
+            syscall::cap_create_notification(page.cap)
+                .inspect_err(|_| {
+                    let _ = syscall::cap_delete(data);
+                })
+                .map(|space| (data, space))
+        });
+        let (data, space) = match made
+        {
+            Ok(made) => made,
+            Err(e) =>
+            {
+                release_page(page);
+                self.refuse_retype(e);
+                return None;
+            }
+        };
+        let ring = self.grant().and_then(|(ring, ring_no)| {
+            let va = self.window.address(ring_no);
+            if va.is_none()
+            {
+                self.release(ring_no, ring);
+            }
+            va.map(|va| (ring, ring_no, va))
+        });
+        let Some((ring, ring_no, va)) = ring
+        else
+        {
+            let _ = syscall::cap_delete(data);
+            let _ = syscall::cap_delete(space);
+            release_page(page);
+            return None;
+        };
+        // SAFETY: `va` is the page-aligned VA of a page just mapped writable
+        // in the window, aligned for the header, and no other address space
+        // maps it yet, since no cap of it has been handed out: this is the
+        // header's only writer.
+        unsafe { SpscHeader::init(va as *mut SpscHeader, RING_CAPACITY) };
+        Some(
+            FifoObject {
+                page,
+                data,
+                space,
+                ring,
+                ring_no,
+            }
+            .object(),
+        )
+    }
+
+    /// Whether the ring of `fifo` is closed: an end of its pipe set the
+    /// header's `closed` flag.
+    pub(crate) fn ring_closed(&self, fifo: &FifoObject) -> bool
+    {
+        let Some(va) = self.window.address(fifo.ring_no)
+        else
+        {
+            return false;
+        };
+        // SAFETY: `va` is the page-aligned VA of the ring page, mapped while
+        // the FIFO holds it; the header's fields are atomics, so a shared
+        // reference admits the ends' concurrent stores, and the flag read is
+        // only compared with 0.
+        let header = unsafe { &*(va as *const SpscHeader) };
+        header.is_closed()
+    }
+
+    /// Revoke every cap derived from `cap` and delete it; a revoke the
+    /// kernel refuses leaves the derived caps live, logged.
+    fn end_object(cap: u64)
+    {
+        if syscall::cap_revoke_all(cap).is_err()
+        {
+            std::os::seraph::log!(warn: "tmpfs: a rendezvous cap was not revoked");
+        }
+        let _ = syscall::cap_delete(cap);
+    }
+
+    /// Give back the objects of a socket or a FIFO: every cap handed out on
+    /// them revoked, the objects deleted, their page given back, and a FIFO's
+    /// ring page unmapped and given back once no end maps it.
+    fn end_rendezvous(&mut self, kind: Kind, object: Object)
+    {
+        match kind
+        {
+            Kind::Socket =>
+            {
+                let socket = SocketObject::of(object);
+                Self::end_object(socket.endpoint);
+                release_page(socket.page);
+            }
+            Kind::Fifo =>
+            {
+                let fifo = FifoObject::of(object);
+                Self::end_object(fifo.data);
+                Self::end_object(fifo.space);
+                if syscall::cap_revoke_all(fifo.ring.cap).is_err()
+                {
+                    std::os::seraph::log!(warn: "tmpfs: a ring page's caps were not revoked");
+                }
+                release_page(fifo.page);
+                if self.window.unmap(fifo.ring_no)
+                {
+                    self.drain(fifo.ring);
+                }
+                else
+                {
+                    std::os::seraph::log!(warn: "tmpfs: a page could not be unmapped; it stays held");
+                }
+            }
+            Kind::Dir | Kind::File =>
+            {}
+        }
+        self.sweep_rings();
+    }
+
+    /// Give `ring`, unmapped here, back once no address space maps it; held
+    /// on [`Self::draining`] until then.
+    fn drain(&mut self, ring: Grant)
+    {
+        if !Self::still_mapped(ring)
+        {
+            release_page(ring);
+            return;
+        }
+        if self.draining.try_reserve(1).is_ok()
+        {
+            self.draining.push(ring);
+        }
+        else
+        {
+            std::os::seraph::log!(warn: "tmpfs: a mapped ring page stays held");
+        }
+    }
+
+    /// Whether an address space maps the page of `grant`; a query the kernel
+    /// refuses reads as mapped.
+    fn still_mapped(grant: Grant) -> bool
+    {
+        !syscall::cap_info_memory_mappings(grant.cap, 0, 1).is_ok_and(|n| n == 0)
+    }
+
+    /// Give back each draining ring page no address space maps any more.
+    fn sweep_rings(&mut self)
+    {
+        self.draining.retain(|&ring| {
+            if Self::still_mapped(ring)
+            {
+                return true;
+            }
+            release_page(ring);
+            false
+        });
     }
 
     /// Unmap page `no` and give `grant` back; a page that will not unmap
@@ -236,6 +468,21 @@ impl Source for Pages
     fn give_data(&mut self, page: DataPage)
     {
         self.release(page.no, Grant::from_words(page.words));
+    }
+
+    fn take_object(&mut self, kind: Kind) -> Option<Object>
+    {
+        match kind
+        {
+            Kind::Socket => self.make_socket(),
+            Kind::Fifo => self.make_fifo(),
+            Kind::Dir | Kind::File => None,
+        }
+    }
+
+    fn give_object(&mut self, kind: Kind, object: Object)
+    {
+        self.end_rendezvous(kind, object);
     }
 }
 
@@ -364,7 +611,7 @@ impl Trees
             Error::Exists => ipc::fs_errors::EXISTS,
             Error::IsDir => ipc::fs_errors::IS_A_DIRECTORY,
             Error::NotEmpty => ipc::fs_errors::NOT_EMPTY,
-            Error::InvalidName => ipc::fs_errors::INVALID_ARGUMENT,
+            Error::InvalidName | Error::WrongKind => ipc::fs_errors::INVALID_ARGUMENT,
             Error::TooManyNodes | Error::NoSpace => ipc::fs_errors::NO_SPACE,
             Error::Refused => self
                 .pages_of(id)

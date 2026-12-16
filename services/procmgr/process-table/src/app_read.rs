@@ -18,7 +18,7 @@ use objsig::app::MAX_LISTINGS;
 use objsig::app::store::LISTING_PREFIX;
 use objsig::app::{Digest, ROOT_MAX, ident};
 use objsig::enrol::Pin;
-use objsig::{Role, RoleSet, Signed, trailer};
+use objsig::{Role, RoleSet, Signed, Usage, trailer};
 
 // The wire bound on a `READ_APP_FILE` path is the seal format's: a longer
 // bound would admit paths no seal lists, a shorter one refuse paths a seal
@@ -296,25 +296,31 @@ impl ListingName
     }
 }
 
-/// A seal root procmgr verified, kept under its seal hash and the pin of the
-/// root it verified under.
+/// A seal root procmgr verified, kept under its seal hash, the pin of the
+/// root it verified under and the usage that root had.
 #[derive(Debug)]
 struct CachedSeal
 {
     seal_hash: Digest,
     pin: Pin,
+    usage: Usage,
     root: Vec<u8>,
     /// The value of the cache's clock at the entry's last use.
     used: u64,
 }
 
 /// The seal cache: the roots of the last [`SEAL_CACHE_LEN`] seals procmgr
-/// verified, each under the pair (seal hash, root pin), the least recently
-/// used replaced. A hit stands for the verification it skips: the trust
-/// store procmgr verifies against is fixed for its life, and the seal hash
-/// is the SHA-512 of the very body that was verified, so the same pair
-/// verifies the same bytes the same way. The identifier is the root's own,
-/// which a request that names one compares.
+/// verified, each under the triple (seal hash, root pin, the root's usage),
+/// the least recently used replaced. A hit stands for the verification it
+/// skips: the trust store procmgr verifies against is fixed for its life, the
+/// seal hash is the SHA-512 of the very body that was verified, and a
+/// verification reads of its root only its key, which the pin names, and its
+/// usage (`objsig::root_usage`), so the same triple verifies the same bytes
+/// the same way whatever anchor set beside the store gave the root. A reader
+/// looks up the usage its own anchors give the pin's root, so a seal verified
+/// under a root of one tree's set is no hit for a reader whose anchors lack
+/// that root. The identifier is the root's own, which a request that names
+/// one compares.
 #[derive(Debug, Default)]
 pub struct SealCache
 {
@@ -334,25 +340,25 @@ impl SealCache
         }
     }
 
-    /// The root cached under (`seal_hash`, `pin`), marked as the most
-    /// recently used.
-    pub fn get(&mut self, seal_hash: &Digest, pin: &Pin) -> Option<&[u8]>
+    /// The root cached under (`seal_hash`, `pin`, `usage`), marked as the
+    /// most recently used.
+    pub fn get(&mut self, seal_hash: &Digest, pin: &Pin, usage: Usage) -> Option<&[u8]>
     {
         let tick = self.tick();
         let slot = self
             .slots
             .iter_mut()
-            .find(|slot| slot.seal_hash == *seal_hash && slot.pin == *pin)?;
+            .find(|slot| slot.seal_hash == *seal_hash && slot.pin == *pin && slot.usage == usage)?;
         slot.used = tick;
         Some(&slot.root)
     }
 
-    /// Keep `root`, verified under `pin` with the seal hash `seal_hash`,
-    /// replacing the least recently used entry when the cache is full.
+    /// Keep `root`, verified under `pin` of usage `usage` with the seal hash
+    /// `seal_hash`, replacing the least recently used entry when the cache is full.
     /// Returns whether the root is kept: `false` for a root longer than
     /// [`ROOT_MAX`], which no verified seal has, or when procmgr's heap
     /// cannot hold the copy, so the next read verifies it again.
-    pub fn insert(&mut self, seal_hash: &Digest, pin: &Pin, root: &[u8]) -> bool
+    pub fn insert(&mut self, seal_hash: &Digest, pin: &Pin, usage: Usage, root: &[u8]) -> bool
     {
         if root.len() > ROOT_MAX
         {
@@ -368,10 +374,13 @@ impl SealCache
         let entry = CachedSeal {
             seal_hash: *seal_hash,
             pin: *pin,
+            usage,
             root: copy,
             used,
         };
-        let same = |slot: &CachedSeal| slot.seal_hash == *seal_hash && slot.pin == *pin;
+        let same = |slot: &CachedSeal| {
+            slot.seal_hash == *seal_hash && slot.pin == *pin && slot.usage == usage
+        };
         if let Some(slot) = self.slots.iter_mut().find(|slot| same(slot))
         {
             *slot = entry;
@@ -518,28 +527,39 @@ mod tests
     }
 
     // Defect caught: a hit under the seal hash alone, so a seal verified
-    // under one root answers a read under another; an entry kept past its
-    // turn while a newer one is dropped; or more entries than the bound.
+    // under one root answers a read under another, or under the root's pin
+    // alone, so a seal verified where the root may certify answers a reader
+    // whose anchors give it another usage; an entry kept past its turn while
+    // a newer one is dropped; or more entries than the bound.
     #[test]
-    fn the_seal_cache_keeps_the_last_used_roots_under_hash_and_pin()
+    fn the_seal_cache_keeps_the_last_used_roots_under_hash_pin_and_usage()
     {
+        let app = Usage {
+            roles: RoleSet::of(&[Role::App]),
+            certify: true,
+        };
+        let direct = Usage {
+            certify: false,
+            ..app
+        };
         let mut cache = SealCache::new();
         let key = |n: u8| ([n; 64], [n.wrapping_add(100); 64]);
         for n in 0..u8::try_from(SEAL_CACHE_LEN).unwrap()
         {
             let (hash, pin) = key(n);
-            assert!(cache.insert(&hash, &pin, &[n]));
+            assert!(cache.insert(&hash, &pin, app, &[n]));
         }
         let (hash0, pin0) = key(0);
-        assert_eq!(cache.get(&hash0, &pin0), Some(&[0u8][..]));
-        assert_eq!(cache.get(&hash0, &[7; 64]), None);
+        assert_eq!(cache.get(&hash0, &pin0, app), Some(&[0u8][..]));
+        assert_eq!(cache.get(&hash0, &pin0, direct), None);
+        assert_eq!(cache.get(&hash0, &[7; 64], app), None);
         let (hash9, pin9) = key(9);
-        assert!(cache.insert(&hash9, &pin9, &[9]));
+        assert!(cache.insert(&hash9, &pin9, app, &[9]));
         assert_eq!(cache.slots.len(), SEAL_CACHE_LEN);
         let (hash1, pin1) = key(1);
-        assert_eq!(cache.get(&hash1, &pin1), None);
-        assert_eq!(cache.get(&hash0, &pin0), Some(&[0u8][..]));
-        assert_eq!(cache.get(&hash9, &pin9), Some(&[9u8][..]));
-        assert!(!cache.insert(&hash1, &pin1, &vec![0u8; ROOT_MAX + 1]));
+        assert_eq!(cache.get(&hash1, &pin1, app), None);
+        assert_eq!(cache.get(&hash0, &pin0, app), Some(&[0u8][..]));
+        assert_eq!(cache.get(&hash9, &pin9, app), Some(&[9u8][..]));
+        assert!(!cache.insert(&hash1, &pin1, app, &vec![0u8; ROOT_MAX + 1]));
     }
 }

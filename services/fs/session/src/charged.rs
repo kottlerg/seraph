@@ -120,6 +120,19 @@ impl PageWindow
         self.base.checked_add(u64::from(no).checked_mul(PAGE_SIZE)?)
     }
 
+    /// The VA page `no` is mapped at, when it is mapped: for a page whose
+    /// bytes another address space writes too, which no `Page` reference
+    /// may name, read and written only through atomics at this address.
+    #[must_use]
+    pub fn address(&self, no: u32) -> Option<u64>
+    {
+        if !self.is_mapped(no)
+        {
+            return None;
+        }
+        self.va(no)
+    }
+
     /// The word of `mapped` and the bit in it of page `no`.
     fn bit(no: u32) -> (usize, u64)
     {

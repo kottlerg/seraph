@@ -10,9 +10,11 @@
 //! A create from an app names the app by the pin of the root its seal chains
 //! to, its identifier and its seal hash, as the session's set gives them, and
 //! passes the app's directory. procmgr finds the seal's root in its seal cache
-//! under (seal hash, pin) when it names the identifier, or reads the
-//! directory's `seal` once on the child's account and verifies it in the app
-//! role under that identifier and pin (`objsig::app::verify_seal`); finds
+//! under (seal hash, pin, the usage the child's anchors give the pin's root)
+//! when it names the identifier, or reads the directory's `seal` once on the
+//! child's account and verifies it in the app role under that identifier and
+//! pin, against the boot store and the child's set
+//! (`objsig::app::verify_seal`); finds
 //! the entry, and for an interpreted entry the interpreter's seal in the
 //! interpreter's directory, verified under the triple the entry names, whose
 //! entry must be marked `interpreter`; reads the executable once, checked
@@ -28,6 +30,7 @@
 use crate::app_read::{AppRead, FileLine};
 use crate::client_wait::ClientWait;
 use crate::process::CapGuard;
+use crate::trust::SetHold;
 use crate::{CreateRequest, Object, ProcmgrCtx, image, process, release_caps};
 use ipc::serve::Reply;
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
@@ -66,8 +69,9 @@ pub enum AppSource<'a>
 }
 
 /// What [`load`] reads an app's executable from: the request's app, its
-/// directory and the interpreter's, and the request's deadline. The guards
-/// delete the directories' caps when the object drops.
+/// directory and the interpreter's, the request's deadline, and the anchor
+/// set the child is recorded with, held for the load. The guards delete the
+/// directories' caps when the object drops.
 pub struct AppObject<'a>
 {
     pub source: AppSource<'a>,
@@ -75,6 +79,9 @@ pub struct AppObject<'a>
     /// The interpreter's app directory; `0` for a request that flags none.
     pub interpreter: CapGuard,
     pub deadline: Deadline,
+    /// The child's set (`process_table::ProcessTable::trust_set_for`), whose
+    /// roots the seals verify against beside the store; `None` for none.
+    pub set: Option<SetHold<'a>>,
 }
 
 /// An app's executable read on the child's account, with what the create
@@ -95,7 +102,9 @@ pub struct LoadedApp
 /// Handle `CREATE_FROM_APP` (wire layout:
 /// [`procmgr_labels::CREATE_FROM_APP`]), once procmgr's request gate admitted
 /// it, `req` carrying the badge it is served under
-/// (`process_table::request_badge`) and `sender` the badge as received.
+/// (`process_table::request_badge`), `sender` the badge as received, or the
+/// session creator's a tree creator stands for, and `given` that tree
+/// creator's set (`crate::trust::tree_create`).
 /// procmgr owns every transferred cap: the directories are deleted once
 /// the executable is read, and the rest as for `CREATE_FROM_FILE`
 /// (`crate::handle_create`); every cap of a refused request is deleted here,
@@ -104,6 +113,7 @@ pub struct LoadedApp
 pub fn handle_create_from_app(
     req: &IpcMessage,
     sender: u64,
+    given: Option<u64>,
     ipc_buf: *mut u64,
     ctx: &ProcmgrCtx,
     reply: &mut Reply,
@@ -126,7 +136,7 @@ pub fn handle_create_from_app(
         reply.set_status(procmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    let checked = match check(req, sender, caps.argv_env, ctx)
+    let checked = match check(req, sender, given, caps.argv_env, ctx)
     {
         Ok(checked) => checked,
         Err(code) =>
@@ -144,10 +154,24 @@ pub fn handle_create_from_app(
     {
         return;
     };
+    // The child's set, held for the load; a set that ended since the check
+    // refuses the create as its reservation would.
+    let Ok(set) = checked
+        .set
+        .map(|id| SetHold::take(ctx, id, ipc_buf))
+        .transpose()
+    else
+    {
+        drop(wait);
+        release_caps(all_caps);
+        reply.set_status(procmgr_errors::INVALID_ARGUMENT);
+        return;
+    };
     release_caps(caps.extra);
     let mut sched = checked.sched;
     sched.budget.charge = caps.charge;
     sched.on = crate::create_on(sender);
+    sched.trust_set = given;
     let request = CreateRequest {
         label,
         object: Object::App(AppObject {
@@ -155,6 +179,7 @@ pub fn handle_create_from_app(
             directory: CapGuard::new(caps.source),
             interpreter: CapGuard::new(interpreter),
             deadline: Deadline::after(crate::now_ns(), APP_REQUEST_DEADLINE_MS),
+            set,
         }),
         creator_ep: caps.creator,
         argv_env: checked.argv_env,
@@ -176,6 +201,9 @@ struct CheckedApp<'a>
     /// The checked argv/env request; `None` without `CREATE_ARGV_ENV`.
     argv_env: Option<process::ArgvEnvRequest>,
     source: AppSource<'a>,
+    /// The set the child is recorded with
+    /// (`process_table::ProcessTable::trust_set_for`).
+    set: Option<u64>,
 }
 
 /// The checks a `CREATE_FROM_APP` request passes before procmgr acquires
@@ -188,7 +216,8 @@ struct CheckedApp<'a>
 /// against the cap that holds it. The creator's recorded identity is read
 /// under the table lock once; `sender` is the request's badge as received,
 /// whose kind and rights decide with that identity whether a hidden entry may
-/// start ([`hidden_admitted`]).
+/// start ([`hidden_admitted`]); the child's set is the one `given` names, a
+/// tree creator's, or else the creator's own.
 ///
 /// # Errors
 ///
@@ -199,12 +228,13 @@ struct CheckedApp<'a>
 fn check<'a>(
     req: &'a IpcMessage,
     sender: u64,
+    given: Option<u64>,
     argv_env_cap: u64,
     ctx: &ProcmgrCtx,
 ) -> Result<CheckedApp<'a>, u64>
 {
     let target = procmgr_labels::AppTarget::decode(req).ok_or(procmgr_errors::INVALID_ARGUMENT)?;
-    let (sched, source) = {
+    let (sched, source, set) = {
         let tables = ctx.tables.lock();
         let table = &tables.table;
         let sched = crate::resolve_create_sched(
@@ -252,8 +282,9 @@ fn check<'a>(
                 AppSource::OwnProgram { path, identity }
             }
         };
+        let set = table.trust_set_for(req.badge, given);
         drop(tables);
-        (sched, source)
+        (sched, source, set)
     };
     let argv_env = if req.label & procmgr_labels::CREATE_ARGV_ENV == 0
     {
@@ -271,6 +302,7 @@ fn check<'a>(
         sched,
         argv_env,
         source,
+        set,
     })
 }
 
@@ -298,12 +330,14 @@ pub fn load(
     ipc_buf: *mut u64,
 ) -> Result<LoadedApp, u64>
 {
+    let scope = object.set.as_ref().map(SetHold::set).transpose()?;
     let read = AppRead {
         ctx,
         directory: object.directory.cap(),
         account,
         ipc_buf,
         deadline: object.deadline,
+        scope,
     };
     let (pin, seal_hash, identifier, entry, may_start_hidden) = match object.source
     {

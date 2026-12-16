@@ -19,6 +19,7 @@ test = false
 # host-tested library does not pull them into a host build.
 [target.'cfg(target_os = "seraph")'.dependencies]
 ipc = { path = "../../shared/ipc" }
+shmem = { path = "../../shared/shmem" }
 syscall = { path = "../../shared/syscall" }
 syscall-abi = { path = "../../abi/syscall" }
 

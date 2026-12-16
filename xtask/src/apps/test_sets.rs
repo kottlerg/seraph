@@ -255,7 +255,7 @@ fn data(path: &str, bytes: Vec<u8>) -> FileSpec
 
 /// An app of one entry, `name`, presenting `none`, whose executable
 /// `bin/<name>` is `program_bytes`.
-fn one_entry_app(identifier: &str, name: &str, program_bytes: &[u8]) -> AppSpec
+pub(super) fn one_entry_app(identifier: &str, name: &str, program_bytes: &[u8]) -> AppSpec
 {
     let exec = format!("bin/{name}");
     test_app(
@@ -429,7 +429,7 @@ pub fn pack_test_sets(signer: &Signer, sysroot: &Path, arch: Arch) -> Result<usi
 ///
 /// When no install row places `path`, or its row's role is not the test
 /// role.
-fn test_install(path: &str) -> Result<&str>
+pub(super) fn test_install(path: &str) -> Result<&str>
 {
     let relative = path.trim_start_matches('/');
     let row =

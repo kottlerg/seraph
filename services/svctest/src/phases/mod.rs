@@ -186,6 +186,7 @@ pub mod process_faults;
 pub mod process_kill;
 pub mod process_tree;
 pub mod procmgr;
+pub mod procmgr_trust;
 pub mod pstore_writer;
 pub mod pwrmgr;
 pub mod random;
@@ -328,6 +329,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(verified_read::phases());
     out.extend_from_slice(app_read::phases());
     out.extend_from_slice(app_create::phases());
+    out.extend_from_slice(procmgr_trust::phases());
     out.extend_from_slice(interrupt::phases());
     out.extend_from_slice(jobs::phases());
     out.extend_from_slice(namespace::late());

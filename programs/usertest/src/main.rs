@@ -26,6 +26,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+mod tmpfs;
+
 use usertest::{
     APPS, Mismatch, PLAN_PATH, Plan, RunEnd, SETTINGS_COMMON, SeedPlan, Supervised,
     TESTER_BOUND_MS, TESTER_RUN_BOUND_MS, TESTER_SEEDS, TESTERS, TesterList, apps, parse_bound,
@@ -176,8 +178,9 @@ const STORAGE_DIR: &str = "/files/usertest-view";
 /// view): `/apps` lists exactly `apps`, the apps of the test profile's sets,
 /// `/settings` `common` and one entry per app, and a directory under
 /// `/files`, which crosses into the owner's storage, takes a create, a rename
-/// and a remove. Each check logs its verdict; the count of failed checks is
-/// returned.
+/// and a remove; the in-memory trees hold apart and carry their sockets and
+/// FIFOs ([`tmpfs::checks`]). Each check logs its verdict; the count of
+/// failed checks is returned.
 fn check_view(apps: &[String]) -> usize
 {
     let mut settings = vec![SETTINGS_COMMON.to_string()];
@@ -198,7 +201,12 @@ fn check_view(apps: &[String]) -> usize
         });
         failed = failed.saturating_add(report(&format!("view {dir}"), verdict));
     }
-    failed.saturating_add(report("view /files", storage_round_trip()))
+    failed = failed.saturating_add(report("view /files", storage_round_trip()));
+    for (what, verdict) in tmpfs::checks()
+    {
+        failed = failed.saturating_add(report(what, verdict));
+    }
+    failed
 }
 
 /// Log `what`'s verdict, `PASS` or `FAIL` with the reason: 1 for a failure,

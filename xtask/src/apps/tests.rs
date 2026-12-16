@@ -164,6 +164,7 @@ fn the_packer_refuses_a_manifest_that_disagrees_with_the_seal()
 fn directory(packed: &Packed) -> BTreeMap<String, Vec<u8>>
 {
     let mut files: BTreeMap<String, Vec<u8>> = packed.files.iter().cloned().collect();
+    files.extend(packed.trees.iter().cloned());
     files.insert("seal".to_owned(), packed.seal.clone());
     for (index, listing) in packed.listings.iter().enumerate()
     {
@@ -184,7 +185,7 @@ fn faults_of(files: &BTreeMap<String, Vec<u8>>, packed: &Packed) -> Vec<Fault>
 
 // Defect caught: the image check passing an app directory that disagrees
 // with its seal (a file changed, a file its seal does not name), or refusing
-// one that agrees, its lines inline or in sub-listings, a data file over one
+// one that agrees, its lines inline or in sub-listings, a file over one
 // block with its hash tree's root.
 #[test]
 fn the_image_check_reads_an_app_directory_against_its_seal()
@@ -215,6 +216,69 @@ fn the_image_check_reads_an_app_directory_against_its_seal()
             [Fault::Changed("share/large".to_owned())]
         );
     }
+}
+
+// Defect caught: a store written without the tree file a reader checks a
+// block by, or with one that is not the nodes of the line's tree, passing the
+// image check; a tree file no line names (an orphan) passing it as a file of
+// the app; a tree file judged beside a file already refused, so a broken
+// copy shows two faults.
+#[test]
+fn the_image_check_reads_each_tree_file_against_its_file()
+{
+    let large: Vec<u8> = (0..9000u32).map(|i| (i % 251) as u8).collect();
+    let spec = app(vec![
+        file("bin/app", Role::Program, &large[..5000]),
+        file("share/large", Role::Data, &large),
+        file("share/copy", Role::Data, &large),
+        file("share/small", Role::Data, &large[..4096]),
+    ]);
+    let packed = pack(&spec, Layout::Fit, &NoInterpreters, &|root| {
+        Ok(root.to_vec())
+    })
+    .unwrap();
+    // One tree file for each root over a block, programs among them: the
+    // copy shares the large file's, and the file of one block has none.
+    assert_eq!(packed.trees.len(), 2);
+    let tree = super::tree_file_path(&large).unwrap().unwrap();
+    assert!(tree.starts_with("seal.tree/") && tree.len() == "seal.tree/".len() + 128);
+    let nodes = packed.trees.iter().find(|(path, _)| *path == tree).unwrap();
+    assert_eq!(nodes.1, super::tree_file(&large).unwrap());
+    assert_eq!(super::tree_file_path(&large[..4096]).unwrap(), None);
+    let mut files = directory(&packed);
+    assert_eq!(faults_of(&files, &packed), []);
+    let held = files.remove(&tree).unwrap();
+    assert_eq!(
+        faults_of(&files, &packed),
+        [
+            Fault::TreeFile("share/copy".to_owned()),
+            Fault::TreeFile("share/large".to_owned())
+        ]
+    );
+    let mut damaged = held.clone();
+    damaged[10] ^= 1;
+    files.insert(tree.clone(), damaged);
+    assert_eq!(faults_of(&files, &packed).len(), 2);
+    let mut short = held.clone();
+    short.pop();
+    files.insert(tree.clone(), short);
+    assert_eq!(faults_of(&files, &packed).len(), 2);
+    files.insert(tree.clone(), held);
+    files.insert("seal.tree/orphan".to_owned(), b"x".to_vec());
+    assert_eq!(
+        faults_of(&files, &packed),
+        [Fault::Unnamed("seal.tree/orphan".to_owned())]
+    );
+    files.remove("seal.tree/orphan");
+    files.get_mut("share/large").unwrap()[100] ^= 1;
+    files.remove(&tree);
+    assert_eq!(
+        faults_of(&files, &packed),
+        [
+            Fault::TreeFile("share/copy".to_owned()),
+            Fault::Changed("share/large".to_owned())
+        ]
+    );
 }
 
 // Defect caught: a set that loses its sequence, a row, or the order of its

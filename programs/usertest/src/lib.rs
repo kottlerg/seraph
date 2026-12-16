@@ -63,8 +63,15 @@ pub enum AppFile
     {
         len: usize, seed: u8
     },
-    /// Its open is refused: its bytes do not check against its seal.
+    /// Its open is refused: its bytes, or its tree file, do not check
+    /// against its seal.
     Refused,
+    /// It opens and its block 0 reads, and the read of its block `block` is
+    /// refused: that block alone does not check against its seal.
+    BlockRefused
+    {
+        block: u64
+    },
     /// No such file: the seal does not name it.
     Absent,
 }
@@ -75,7 +82,7 @@ pub enum AppFile
 /// # Errors
 ///
 /// The first entry with no outcome, or an outcome that is neither
-/// `refused`, `absent` nor `<length>:<seed>`.
+/// `refused`, `absent`, `block-refused:<block>` nor `<length>:<seed>`.
 pub fn app_files(value: &str) -> Result<Vec<(String, AppFile)>, String>
 {
     value
@@ -90,6 +97,13 @@ pub fn app_files(value: &str) -> Result<Vec<(String, AppFile)>, String>
             {
                 "refused" => AppFile::Refused,
                 "absent" => AppFile::Absent,
+                reads if reads.starts_with("block-refused:") =>
+                {
+                    let block = reads.trim_start_matches("block-refused:");
+                    AppFile::BlockRefused {
+                        block: block.parse().map_err(|_| entry.to_string())?,
+                    }
+                }
                 reads =>
                 {
                     let (timed, reads) = reads
@@ -1045,13 +1059,19 @@ mod tests
     fn an_app_file_entry_reads_as_its_outcome()
     {
         assert_eq!(
-            app_files("a/s:100:1;b/l:refused;;c/u:absent;d/t:timed:4096:3").unwrap(),
+            app_files("a/s:100:1;b/l:refused;;c/u:absent;d/t:timed:4096:3;e/b:block-refused:2")
+                .unwrap(),
             vec![
                 ("a/s".to_string(), AppFile::Reads { len: 100, seed: 1 }),
                 ("b/l".to_string(), AppFile::Refused),
                 ("c/u".to_string(), AppFile::Absent),
                 ("d/t".to_string(), AppFile::Timed { len: 4096, seed: 3 }),
+                ("e/b".to_string(), AppFile::BlockRefused { block: 2 }),
             ]
+        );
+        assert_eq!(
+            app_files("e/b:block-refused:x").unwrap_err(),
+            "e/b:block-refused:x"
         );
         assert_eq!(app_files("a/s").unwrap_err(), "a/s");
         assert_eq!(app_files("a/s:timed:100").unwrap_err(), "a/s:timed:100");

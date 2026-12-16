@@ -95,10 +95,12 @@ file the key `APP_FILES` names is read under `/apps`
 seed is read whole, through page reads (`FS_READ_MEMORY`) and through inline reads, and found to
 hold the pattern the pack writes with that seed, its directory lists it, and the file and its
 directory refuse every change; a file marked `refused`, the one a broken copy of the library app
-breaks, is found refused at its open; a file marked `absent`, one in a copy's store directory that
-its seal does not name, is not found. The view holds a read-only `/system` (`view_system = yes`)
-and, as a program leader's, a read-only `/programs`. The command-line testers make their fixture
-directories under `/files/usertest`.
+breaks or whose tree file it breaks, is found refused at its open; a file marked
+`block-refused:<n>`, the one the changed copy changes a block of, opens and serves its block 0, and
+its block n is found refused at its read, since each block is checked alone when it is read; a file
+marked `absent`, one in a copy's store directory that its seal does not name, is not found. The view
+holds a read-only `/system` (`view_system = yes`) and, as a program leader's, a read-only
+`/programs`. The command-line testers make their fixture directories under `/files/usertest`.
 
 ---
 

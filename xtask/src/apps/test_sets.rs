@@ -127,6 +127,10 @@ pub enum BrokenFile
     Long,
     /// The directory holds [`UNNAMED_FILE`] besides the seal's files.
     Unnamed,
+    /// A byte of [`LARGE_FILE`]'s tree file, in its top node, is changed.
+    Node,
+    /// [`LARGE_FILE`]'s tree file is absent.
+    NoTree,
 }
 
 /// The broken copies of the library app the programs set holds, each under
@@ -134,11 +138,13 @@ pub enum BrokenFile
 /// identifier: the view service refuses to serve the file each breaks
 /// (services/viewd/docs/apps.md), which usertest checks, and the image check
 /// finds exactly the fault each is broken with.
-pub const BROKEN_LIBRARIES: [(&str, BrokenFile); 4] = [
+pub const BROKEN_LIBRARIES: [(&str, BrokenFile); 6] = [
     ("test.seraph.library.changed", BrokenFile::Changed),
     ("test.seraph.library.short", BrokenFile::Short),
     ("test.seraph.library.long", BrokenFile::Long),
     ("test.seraph.library.unnamed", BrokenFile::Unnamed),
+    ("test.seraph.library.node", BrokenFile::Node),
+    ("test.seraph.library.notree", BrokenFile::NoTree),
 ];
 
 /// The test-sets directory, relative to the sysroot.
@@ -714,6 +720,22 @@ fn library_app(identifier: &str) -> AppSpec
     library
 }
 
+/// The path of [`LARGE_FILE`]'s tree file in `packed`'s directory.
+///
+/// # Errors
+///
+/// When `packed` lacks [`LARGE_FILE`], or it has no tree file.
+fn large_tree(packed: &Packed) -> Result<String>
+{
+    let bytes = packed
+        .files
+        .iter()
+        .find(|(path, _)| path == LARGE_FILE)
+        .map(|(_, bytes)| bytes)
+        .context("the large file")?;
+    super::tree_file_path(bytes)?.context("the large file has no tree")
+}
+
 /// The library app under `identifier`, packed, and its files broken as
 /// `broken` says.
 ///
@@ -740,6 +762,22 @@ fn broken_library(signing: &Signing<'_>, identifier: &str, broken: BrokenFile) -
         BrokenFile::Unnamed => packed
             .files
             .push((UNNAMED_FILE.to_owned(), pattern(SMALL_LEN, 3))),
+        BrokenFile::Node =>
+        {
+            let tree = large_tree(&packed)?;
+            let byte = packed
+                .trees
+                .iter_mut()
+                .find(|(path, _)| *path == tree)
+                .and_then(|(_, bytes)| bytes.get_mut(10))
+                .context("the large file's tree file")?;
+            *byte ^= 1;
+        }
+        BrokenFile::NoTree =>
+        {
+            let tree = large_tree(&packed)?;
+            packed.trees.retain(|(path, _)| *path != tree);
+        }
     }
     Ok(packed)
 }
@@ -809,7 +847,10 @@ pub fn app_file_reads() -> Vec<String>
             .map(|(identifier, broken)| match broken
             {
                 BrokenFile::Unnamed => format!("{identifier}/{UNNAMED_FILE}:absent"),
-                BrokenFile::Changed | BrokenFile::Short | BrokenFile::Long =>
+                // Its open checks only the tree file's top node, so the
+                // changed block alone is refused, at its read.
+                BrokenFile::Changed => format!("{identifier}/{LARGE_FILE}:block-refused:1"),
+                BrokenFile::Short | BrokenFile::Long | BrokenFile::Node | BrokenFile::NoTree =>
                 {
                     format!("{identifier}/{LARGE_FILE}:refused")
                 }

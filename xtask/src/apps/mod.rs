@@ -24,6 +24,7 @@ pub mod test_sets;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -184,6 +185,10 @@ pub struct Packed
     pub listings: Vec<Vec<u8>>,
     /// The files at their seal paths.
     pub files: Vec<(String, Vec<u8>)>,
+    /// The tree files of its files over one block, each at its path in the
+    /// app's directory, `seal.tree/<root>` (`objsig::app::store::TREES`),
+    /// one for each tree root, since files of one content share it.
+    pub trees: Vec<(String, Vec<u8>)>,
     /// The command names of its unhidden `terminal` and `none` entries.
     pub commands: Vec<Vec<u8>>,
     /// Whether it has an unhidden `display` entry.
@@ -227,7 +232,7 @@ impl OwnedLine
     }
 }
 
-/// The line of `file`, its length, SHA-512 and, for a data file over one
+/// The line of `file`, its length, SHA-512 and, for a file over one
 /// block, its hash tree's root computed from its bytes.
 ///
 /// # Errors
@@ -535,7 +540,76 @@ pub fn pack(
             .iter()
             .map(|file| (file.path.clone(), file.bytes.clone()))
             .collect(),
+        trees: tree_files(spec)
+            .with_context(|| format!("the tree files of {}", spec.identifier))?,
     })
+}
+
+/// The tree files of `spec`'s files over one block, by their paths in the
+/// app's directory (docs/signing.md § Seals and Sets, Tree file), one for
+/// each tree root.
+///
+/// # Errors
+///
+/// When a file's tree file does not fit the host's memory.
+pub fn tree_files(spec: &AppSpec) -> Result<Vec<(String, Vec<u8>)>>
+{
+    let mut trees: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for file in &spec.files
+    {
+        let Some(path) = tree_file_path(&file.bytes)?
+        else
+        {
+            continue;
+        };
+        if trees.contains_key(&path)
+        {
+            continue;
+        }
+        trees.insert(path, tree_file(&file.bytes)?);
+    }
+    Ok(trees.into_iter().collect())
+}
+
+/// The path, in the app's directory, of the tree file of `bytes`; `None`
+/// for a file of one block or none, which has none.
+///
+/// # Errors
+///
+/// When the file is longer than a `u64` holds.
+pub fn tree_file_path(bytes: &[u8]) -> Result<Option<String>>
+{
+    let length = u64::try_from(bytes.len()).context("a file longer than u64")?;
+    if !Line::has_tree(length)
+    {
+        return Ok(None);
+    }
+    let root = app::tree::tree_root(bytes).map_err(|e| err!("its tree root ({e:?})"))?;
+    let name = store::tree_file_name(&root);
+    Ok(Some(format!(
+        "{}/{}",
+        store::TREES,
+        String::from_utf8_lossy(&name)
+    )))
+}
+
+/// The tree file of `bytes`, a file over one block: the bytes
+/// `objsig::app::tree::stored::write` gives.
+///
+/// # Errors
+///
+/// When the file is of one block or none, or its tree file does not fit the
+/// host's memory.
+pub fn tree_file(bytes: &[u8]) -> Result<Vec<u8>>
+{
+    let length = u64::try_from(bytes.len()).context("a file longer than u64")?;
+    let geometry = app::tree::Geometry::new(length).context("an empty file has no tree file")?;
+    let len = app::tree::stored::file_len(&geometry)
+        .and_then(|len| usize::try_from(len).ok())
+        .context("a tree file longer than memory")?;
+    let mut out = vec![0; len];
+    app::tree::stored::write(bytes, &mut out).map_err(|e| err!("its tree file ({e:?})"))?;
+    Ok(out)
 }
 
 /// [`Signer::sign`] of a seal's root in the app role under `identifier`.
@@ -692,6 +766,12 @@ pub fn write_store(dir: &Path, apps: &[Packed]) -> Result<()>
             .map(|(path, bytes)| (path.clone(), bytes.as_slice()))
             .collect();
         files.push((store::SEAL.to_owned(), &packed.seal));
+        files.extend(
+            packed
+                .trees
+                .iter()
+                .map(|(path, bytes)| (path.clone(), bytes.as_slice())),
+        );
         files.extend(packed.listings.iter().enumerate().map(|(index, bytes)| {
             (
                 format!("{}{index}", store::LISTING_PREFIX),

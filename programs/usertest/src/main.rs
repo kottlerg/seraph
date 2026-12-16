@@ -241,6 +241,7 @@ fn check_app_files(files: &[(String, AppFile)]) -> usize
                 }
                 AppFile::Timed { len, seed } => timed_read(&path, len, seed),
                 AppFile::Refused => refused(&path),
+                AppFile::BlockRefused { block } => block_refused(&path, block),
                 AppFile::Absent => absent(&path),
             };
             report(&format!("view {path}"), verdict)
@@ -356,6 +357,31 @@ fn refused(path: &str) -> Result<(), String>
             "read {} bytes, where its check refuses it",
             bytes.len()
         )),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Open the file at `path`, read its block 0, and find the read of
+/// its block `block` refused: the view service checks each block alone, by
+/// its path in the file's tree, when it is read, so a file with one changed
+/// block opens and serves its other blocks (services/viewd/docs/apps.md
+/// § Block checks).
+fn block_refused(path: &str, block: u64) -> Result<(), String>
+{
+    use std::io::{Seek, SeekFrom};
+
+    let block_len = 4096;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("not opened: {e}"))?;
+    let mut first = vec![0u8; block_len];
+    file.read_exact(&mut first)
+        .map_err(|e| format!("block 0 not read: {e}"))?;
+    let offset = block.saturating_mul(4096);
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("no seek to block {block}: {e}"))?;
+    let mut changed = vec![0u8; block_len];
+    match file.read_exact(&mut changed)
+    {
+        Ok(()) => Err(format!("block {block} read, where its check refuses it")),
         Err(_) => Ok(()),
     }
 }

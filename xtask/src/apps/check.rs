@@ -41,8 +41,11 @@ pub enum Fault
     Length(String),
     /// A file's SHA-512 is not its line's.
     Changed(String),
-    /// A data file's hash tree's root is not its line's.
+    /// A file's hash tree's root is not its line's.
     Tree(String),
+    /// The tree file of a file that agrees with its line is absent, or is
+    /// not the nodes of the line's tree (`objsig::app::tree::stored`).
+    TreeFile(String),
     /// The directory holds a file its seal does not name: judged only when
     /// every sub-listing opens.
     Unnamed(String),
@@ -130,7 +133,25 @@ pub fn faults(files: &BTreeMap<&str, &[u8]>, identifier: &[u8], hash: &app::Dige
     {
         let path = String::from_utf8_lossy(line.path).into_owned();
         named.insert(path.clone());
-        found.extend(line_fault(files.get(path.as_str()).copied(), line, path));
+        let bytes = files.get(path.as_str()).copied();
+        let tree = line.tree.map(|root| {
+            format!(
+                "{}/{}",
+                store::TREES,
+                String::from_utf8_lossy(&store::tree_file_name(root))
+            )
+        });
+        if let Some(tree) = &tree
+        {
+            named.insert(tree.clone());
+        }
+        match line_fault(bytes, line, path.clone())
+        {
+            Some(fault) => found.push(fault),
+            // A tree file is judged only beside a file that agrees with its
+            // line, whose bytes give the nodes it must hold.
+            None => found.extend(tree_file_fault(bytes, tree.as_deref(), files, path)),
+        }
     }
     // A sub-listing that does not open hides the lines it lists, so the files
     // they name are not judged unnamed.
@@ -166,6 +187,22 @@ fn line_fault(bytes: Option<&[u8]>, line: &Line<'_>, path: String) -> Option<Fau
         .tree
         .map(|root| app::tree::tree_root(bytes).ok() != Some(*root));
     tree.unwrap_or(false).then_some(Fault::Tree(path))
+}
+
+/// The fault of the tree file at `tree`, if a line carries one, of the file
+/// `bytes` at `path`, which agrees with its line: absent, or not the bytes
+/// the packer writes for the file.
+fn tree_file_fault(
+    bytes: Option<&[u8]>,
+    tree: Option<&str>,
+    files: &BTreeMap<&str, &[u8]>,
+    path: String,
+) -> Option<Fault>
+{
+    let (bytes, tree) = (bytes?, tree?);
+    let held = files.get(tree).copied();
+    let want = super::tree_file(bytes).ok();
+    (held.is_none() || held != want.as_deref()).then_some(Fault::TreeFile(path))
 }
 
 /// The files of a volume, by path from its root with a leading `/`, and its
@@ -218,6 +255,7 @@ fn broken_library_faults(identifier: &str) -> Vec<Fault>
                 BrokenFile::Changed => Fault::Changed(LARGE_FILE.to_owned()),
                 BrokenFile::Short | BrokenFile::Long => Fault::Length(LARGE_FILE.to_owned()),
                 BrokenFile::Unnamed => Fault::Unnamed(UNNAMED_FILE.to_owned()),
+                BrokenFile::Node | BrokenFile::NoTree => Fault::TreeFile(LARGE_FILE.to_owned()),
             }]
         })
 }

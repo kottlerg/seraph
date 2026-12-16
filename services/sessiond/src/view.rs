@@ -7,13 +7,14 @@
 //! services; services/viewd/README.md).
 //!
 //! sessiond creates it on the session creator, contained and charged to the
-//! session's services node, from [`VIEWD_PATH`]; makes its two endpoints and
-//! keeps their originals, so the session's end revokes every capability made
-//! from them; gives it the RECV of the request endpoint and the namespace
-//! endpoint in the one named bootstrap round it serves it; installs the
-//! session's vfsd root as its root and starts it; and initialises the view
-//! (`INIT`) with the profile's sets and view flags and a copy of the owner
-//! root. The view's root node the reply carries is the leader's root, which
+//! session's services node, from [`VIEWD_PATH`]; makes its three endpoints
+//! and keeps their originals, so the session's end revokes every capability
+//! made from them; gives it the RECV of the request endpoint, the namespace
+//! endpoint and the tmpfs endpoint in the one named bootstrap round it serves
+//! it; installs the session's vfsd root as its root and starts it; makes the
+//! session-scratch node (`crate::scratch`); and initialises the view
+//! (`INIT`) with the profile's sets and view flags, charge-only handles to
+//! the session-scratch node and the jobs node, and a copy of the owner root. The view's root node the reply carries is the leader's root, which
 //! the leader's start installs (`Sessiond::start_claimed`), and a launcher's
 //! SEND on the request endpoint is the leader's `viewd.resolver`.
 //!
@@ -36,12 +37,13 @@ use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, bootstrap, bootstrap_errors, sessiond_labels as sl, viewd_labels as vl};
 use sessiond_config::launch::LeaderCreate;
-use sessiond_table::ViewCaps;
+use sessiond_table::{OwnerStorage, ViewCaps};
 use syscall_abi::SyscallError;
 
 use crate::Sessiond;
 use crate::calls;
 use crate::profiles::Record;
+use crate::scratch;
 
 /// The view service's install path.
 const VIEWD_PATH: &str = "/system/services/viewd";
@@ -55,7 +57,7 @@ const INIT_TIMEOUT_MS: u32 = 10_000;
 const RECV_RETRY_MS: u64 = 10;
 
 /// The view services' named rounds: the endpoint the view round thread
-/// receives them on, and the rounds owed, each a view service's two
+/// receives them on, and the rounds owed, each a view service's three
 /// endpoint copies under the bootstrap identity of its session, which its
 /// creator endpoint's badge carries. An opening thread enters its view
 /// service's round before the start and takes it out after `INIT`, so the
@@ -72,6 +74,7 @@ struct Owed
     identity: u64,
     request: u64,
     namespace: u64,
+    tmpfs: u64,
 }
 
 impl ViewRounds
@@ -99,28 +102,33 @@ impl ViewRounds
     }
 
     /// Owe the round of the view service whose creator endpoint carries
-    /// `identity`: copies of the RECV of `request` and of `namespace`. The
-    /// view service's creator endpoint, a SEND on the round endpoint badged
-    /// with `identity`; `None`, nothing left made, when a copy, the badge or
-    /// the table's room cannot be made.
-    fn owe(&self, identity: u64, request: u64, namespace: u64) -> Option<u64>
+    /// `identity`: copies of the RECV of `view`'s request endpoint and of its
+    /// namespace and tmpfs endpoints. The view service's creator endpoint, a
+    /// SEND on the round endpoint badged with `identity`; `None`, nothing
+    /// left made, when a copy, the badge or the table's room cannot be made.
+    fn owe(&self, identity: u64, view: &ViewCaps) -> Option<u64>
     {
         let badge = Badge::new(Kind::CLIENT, Rights::NONE, identity).map(Badge::raw)?;
         let send = syscall::cap_derive_badge(self.endpoint, syscall::RIGHTS_EP_SEND, badge).ok()?;
-        let request = syscall::cap_derive(request, syscall::RIGHTS_EP_RECEIVE).ok();
-        let namespace = syscall::cap_derive(namespace, syscall::RIGHTS_ALL).ok();
+        let request = syscall::cap_derive(view.request, syscall::RIGHTS_EP_RECEIVE).ok();
+        let namespace = syscall::cap_derive(view.namespace, syscall::RIGHTS_ALL).ok();
+        let tmpfs = syscall::cap_derive(view.tmpfs, syscall::RIGHTS_ALL).ok();
         let mut owed = self.owed();
-        if let (Some(request), Some(namespace), Ok(())) = (request, namespace, owed.try_reserve(1))
+        if let (Some(request), Some(namespace), Some(tmpfs), Ok(())) =
+            (request, namespace, tmpfs, owed.try_reserve(1))
         {
             owed.push(Owed {
                 identity,
                 request,
                 namespace,
+                tmpfs,
             });
             return Some(send);
         }
         drop(owed);
-        for cap in [Some(send), request, namespace].into_iter().flatten()
+        for cap in [Some(send), request, namespace, tmpfs]
+            .into_iter()
+            .flatten()
         {
             let _ = syscall::cap_delete(cap);
         }
@@ -142,8 +150,10 @@ impl ViewRounds
         };
         if let Some(left) = left
         {
-            let _ = syscall::cap_delete(left.request);
-            let _ = syscall::cap_delete(left.namespace);
+            for cap in [left.request, left.namespace, left.tmpfs]
+            {
+                let _ = syscall::cap_delete(cap);
+            }
         }
         let _ = syscall::cap_revoke_all(send);
         let _ = syscall::cap_delete(send);
@@ -175,7 +185,7 @@ impl ViewRounds
     /// Answer one request on the round endpoint: the gate refuses what
     /// `BOOTSTRAP_TABLE` does not admit, with its caps deleted; an admitted
     /// request takes the one round owed under its badge's identity, whose
-    /// two copies the reply moves, and `NO_CHILD` when none is owed.
+    /// three copies the reply moves, and `NO_CHILD` when none is owed.
     fn answer(&self, msg: &IpcMessage) -> IpcMessage
     {
         let request = match gate(&sl::BOOTSTRAP_TABLE, msg)
@@ -194,8 +204,12 @@ impl ViewRounds
         {
             return IpcMessage::new(bootstrap_errors::NO_CHILD);
         };
-        let caps = [round.request, round.namespace];
-        let names = [vl::REQUEST_NAME.as_bytes(), vl::NAMESPACE_NAME.as_bytes()];
+        let caps = [round.request, round.namespace, round.tmpfs];
+        let names = [
+            vl::REQUEST_NAME.as_bytes(),
+            vl::NAMESPACE_NAME.as_bytes(),
+            vl::TMPFS_NAME.as_bytes(),
+        ];
         let Some(packed) = bootstrap::pack_named(&names, &caps)
         else
         {
@@ -216,9 +230,10 @@ impl ViewRounds
 }
 
 /// End what sessiond holds of a session's view service, `view`: destroy
-/// it, delete the leader's root and the resolver, and revoke and delete both
-/// endpoints' originals, so every capability made from them dies, wherever
-/// it went.
+/// it, delete the leader's root and the resolver, revoke and delete its
+/// three endpoints' originals, so every capability made from them dies,
+/// wherever it went, and release the session-scratch node, whose charges the
+/// view service's end gave back.
 pub fn end(view: &ViewCaps)
 {
     if view.handle != 0
@@ -233,7 +248,7 @@ pub fn end(view: &ViewCaps)
             let _ = syscall::cap_delete(cap);
         }
     }
-    for endpoint in [view.request, view.namespace]
+    for endpoint in [view.request, view.namespace, view.tmpfs]
     {
         if endpoint != 0
         {
@@ -241,27 +256,35 @@ pub fn end(view: &ViewCaps)
             let _ = syscall::cap_delete(endpoint);
         }
     }
+    scratch::release(view.scratch);
 }
 
 impl Sessiond
 {
     /// Start the view service of the session `key` names, of the profile
-    /// `record`, charged to its services node `node`, its root a copy of
+    /// `record`, charged to its services node `services`, its root a copy of
     /// the session's vfsd root `vfsd_root`, and initialise its view with
-    /// the profile's sets and view flags and a copy of the owner root
-    /// `owner_root` (0 for none); observe its end. What sessiond holds of
-    /// it, or the code `CREATE_FAILED` carries (0 for a step of sessiond's
-    /// own, or a wait that ran out), nothing left made.
+    /// the profile's sets and view flags, charge handles to a session-scratch
+    /// node it makes under the jobs node `jobs` and to `jobs`, and a copy of
+    /// the owner root `owner_root` (0 for none); observe its end. What
+    /// sessiond holds of it, or the code `CREATE_FAILED` carries (0 for a
+    /// step of sessiond's own, or a wait that ran out), nothing left made.
     pub(crate) fn start_view(
         &self,
         key: u64,
         record: &Record,
-        node: u64,
+        (services, jobs): (u64, u64),
         (vfsd_root, owner_root): (u64, u64),
     ) -> Result<ViewCaps, u64>
     {
         let mut view = ViewCaps::default();
-        let started = self.make_view(key, record, node, (vfsd_root, owner_root), &mut view);
+        let started = self.make_view(
+            key,
+            record,
+            (services, jobs),
+            (vfsd_root, owner_root),
+            &mut view,
+        );
         if let Err(code) = started
         {
             std::os::seraph::log!(warn: "a view service was not started, code {code:#x}");
@@ -276,7 +299,7 @@ impl Sessiond
         &self,
         key: u64,
         record: &Record,
-        node: u64,
+        (node, jobs): (u64, u64),
         (vfsd_root, owner_root): (u64, u64),
         view: &mut ViewCaps,
     ) -> Result<(), u64>
@@ -285,6 +308,9 @@ impl Sessiond
             std::os::seraph::create_endpoint().ok_or_else(|| failed("its request endpoint"))?;
         view.namespace =
             std::os::seraph::create_endpoint().ok_or_else(|| failed("its namespace endpoint"))?;
+        view.tmpfs =
+            std::os::seraph::create_endpoint().ok_or_else(|| failed("its tmpfs endpoint"))?;
+        view.scratch = scratch::make(jobs, record.budget.jobs)?;
         // Shared text, whatever the profile asks of its leader's tree: the
         // view service is sessiond's, not the session's program.
         let options = LeaderCreate {
@@ -304,7 +330,7 @@ impl Sessiond
         observed.map_err(|_| failed("its observation"))?;
         let send = self
             .view_rounds
-            .owe(identity, view.request, view.namespace)
+            .owe(identity, view)
             .ok_or_else(|| failed("its round"))?;
         // procmgr takes a copy, which the call moves: `send` stays here, so
         // the revoke that settles the round ends the copy procmgr installed.
@@ -314,7 +340,8 @@ impl Sessiond
                 calls::configure_creator(handle, copy, process_abi::CREATOR_ROUNDS_NAMED)
             })
             .and_then(|()| calls::configure_and_start(handle, vfsd_root))
-            .and_then(|()| init(view.request, record, owner_root));
+            .and_then(|()| scratch::charges(view.scratch, jobs))
+            .and_then(|charges| init(view.request, record, charges, owner_root));
         self.view_rounds.settle(identity, send);
         view.root = initialised?;
         view.resolver =
@@ -333,24 +360,33 @@ fn failed(what: &str) -> u64
 }
 
 /// Send the view service `INIT` on a SEND of sessiond's kind on its request
-/// endpoint `request`: the sets and view flags of `record` and a copy of
-/// `owner_root` (0 for none). The leader's root the reply carries, or the
-/// reply's label (0 when the call failed or ran out, or the reply was not
-/// `INIT`'s).
-fn init(request: u64, record: &Record, owner_root: u64) -> Result<u64, u64>
+/// endpoint `request`: the sets and view flags of `record`, the charge-only
+/// handles `charges`, which the request moves, and a copy of `owner_root`
+/// (0 for none). A profile whose sessions keep no owner storage has the view
+/// keep it in memory (`viewd_labels::VIEW_OWNER_IN_MEMORY`). The leader's
+/// root the reply carries, or the reply's label (0 when the call failed or
+/// ran out, or the reply was not `INIT`'s).
+fn init(request: u64, record: &Record, charges: [u64; 2], owner_root: u64) -> Result<u64, u64>
 {
-    // GRANT: the request carries the owner root.
-    let send =
+    // GRANT: the request carries the charge handles and the owner root.
+    let Ok(send) =
         syscall::cap_derive_badge(request, syscall::RIGHTS_EP_SEND_GRANT, vl::SESSIOND_BADGE)
-            .map_err(|_| failed("its INIT send"))?;
-    let initialised = init_on(send, record, owner_root);
+    else
+    {
+        for handle in charges
+        {
+            let _ = syscall::cap_delete(handle);
+        }
+        return Err(failed("its INIT send"));
+    };
+    let initialised = init_on(send, record, charges, owner_root);
     let _ = syscall::cap_delete(send);
     initialised
 }
 
 /// [`init`] on sessiond's SEND `send`.
 #[inline(never)]
-fn init_on(send: u64, record: &Record, owner_root: u64) -> Result<u64, u64>
+fn init_on(send: u64, record: &Record, charges: [u64; 2], owner_root: u64) -> Result<u64, u64>
 {
     // The profile's decoder holds the list within SETS_MAX.
     let mut sets: [&[u8]; vl::SETS_MAX] = [&[]; vl::SETS_MAX];
@@ -368,16 +404,21 @@ fn init_on(send: u64, record: &Record, owner_root: u64) -> Result<u64, u64>
         ),
     };
     let delete_owner = || {
-        if let Some(copy) = owner
+        for cap in charges.into_iter().chain(owner)
         {
-            let _ = syscall::cap_delete(copy);
+            let _ = syscall::cap_delete(cap);
         }
     };
-    let Some(request) = vl::InitRequest::new(
-        record.view_flags,
-        sets.get(..count).unwrap_or_default(),
-        owner,
-    )
+    let flags = if record.owner_storage == OwnerStorage::Unused
+    {
+        record.view_flags | vl::VIEW_OWNER_IN_MEMORY
+    }
+    else
+    {
+        record.view_flags
+    };
+    let Some(request) =
+        vl::InitRequest::new(flags, sets.get(..count).unwrap_or_default(), charges, owner)
     else
     {
         delete_owner();
@@ -401,11 +442,13 @@ fn init_on(send: u64, record: &Record, owner_root: u64) -> Result<u64, u64>
         {
             std::os::seraph::log!(warn: "a view service's INIT not answered: {e:?}");
             // A call that ran out may have delivered the request, which
-            // moved the copy, and its slot may hold another thread's
-            // capability by now, so the copy is not deleted here. One the
-            // call left here descends from the session's owner root, which
-            // vfsd minted for the session, so the session's end, which this
-            // failure brings, revokes it.
+            // moved the copies, and their slots may hold another thread's
+            // capabilities by now, so the copies are not deleted here. An
+            // owner root the call left here descends from the session's
+            // owner root, which vfsd minted for the session, and a charge
+            // handle names a node of the session, which its end releases, so
+            // the session's end, which this failure brings, leaves neither
+            // able to reach anything.
             return Err(0);
         }
     };

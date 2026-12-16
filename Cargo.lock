@@ -1520,13 +1520,16 @@ name = "viewd"
 version = "0.1.6"
 dependencies = [
  "crypto",
+ "fs-session",
  "ipc",
  "namespace-protocol",
  "objsig",
  "recv-pool",
+ "shmem",
  "syscall",
  "syscall-abi",
  "viewd-compose",
+ "viewd-tmpfs",
 ]
 
 [[package]]
@@ -1534,6 +1537,14 @@ name = "viewd-compose"
 version = "0.1.6"
 dependencies = [
  "objsig",
+]
+
+[[package]]
+name = "viewd-tmpfs"
+version = "0.1.6"
+dependencies = [
+ "fs-session",
+ "namespace-protocol",
 ]
 
 [[package]]

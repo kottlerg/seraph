@@ -67,6 +67,7 @@ of a list entry that carries a prefix stays apart from a name, as an entry of `e
 | `view_system` | `yes` or `no` | `no` | whether the session's view holds a read-only `/system`, the operator option ([docs/filesystem-layout.md](../../../docs/filesystem-layout.md) § Session view) |
 | `endpoints` | one to `endpoints::ENDPOINTS_MAX` entries `<endpoint>` or `<endpoint>:<rights>`, strictly ascending by `<endpoint>`, a name | none | the endpoints the server's sessions serve, each with the rights a client's badge on it may carry |
 | `uses` | one to `endpoints::USES_MAX` entries `<profile>:<endpoint>` or `<profile>:<endpoint>:<rights>`, strictly ascending by `<profile>:<endpoint>`, each part a name | none | the endpoints the session is a client of, each with the rights its badge carries |
+| `persist` | `owner` or `none` | `owner` | where the session keeps its owner's storage: in the owner's directory under `/data/owners`, so the session waits for that mount, or in its view's memory (`viewd_labels::VIEW_OWNER_IN_MEMORY` in `INIT`), ending with the session and needing no mount ([docs/session-supervision.md](../../../docs/session-supervision.md) § Profiles) |
 
 A profile restarts when it states both `restart_limit` and `restart_backoff`, and not when it
 states neither. Beside the refusals of the format, a profile is refused:

@@ -2797,7 +2797,11 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
         paths
             .get(..usize::from(byte(shape, 0)) % 3)
             .unwrap_or_default(),
-        msg.caps().first().copied(),
+        [
+            msg.caps().first().copied().unwrap_or(0),
+            msg.caps().get(1).copied().unwrap_or(0),
+        ],
+        msg.caps().get(2).copied(),
     );
     rights_intersect_holds(
         u16::from_le_bytes([byte(shape, 2), byte(shape, 3)]),
@@ -2817,7 +2821,8 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
 pub(crate) fn viewd_requests_hold(msg: &IpcMessage, badge: u64)
 {
     use crate::viewd_labels::{
-        COMMAND_NAME_MAX, SET_PATH_MAX, TABLE, VIEW_FLAGS, ViewOp, decode_init, decode_resolve,
+        COMMAND_NAME_MAX, SET_PATH_MAX, TABLE, VIEW_FLAGS, VIEW_OWNER_IN_MEMORY, ViewOp,
+        decode_init, decode_resolve,
     };
     let sent = IpcMessage { badge, ..*msg };
     let Ok(admitted) = gate::gate_with(&TABLE, &sent, |_| {})
@@ -2843,7 +2848,10 @@ pub(crate) fn viewd_requests_hold(msg: &IpcMessage, badge: u64)
                 && request.flags & !VIEW_FLAGS == 0
                 && count == sent.word(1)
                 && at == sent.word_count()
-                && request.owner_root == sent.caps().first().copied()
+                && sent.caps().first() == request.charges.first()
+                && sent.caps().get(1) == request.charges.get(1)
+                && request.owner_root == sent.caps().get(2).copied()
+                && !(request.flags & VIEW_OWNER_IN_MEMORY != 0 && request.owner_root.is_some())
         }),
         ViewOp::Resolve => decode_resolve(&admitted).map(|name| {
             view_block_at(&sent, 0, COMMAND_NAME_MAX)
@@ -2875,13 +2883,18 @@ fn view_block_at(req: &IpcMessage, at: usize, max: usize) -> Option<(&[u8], usiz
     padding.iter().all(|&b| b == 0).then_some((name, next))
 }
 
-/// An `INIT` of `flags`, `sets` and `owner_root` that
+/// An `INIT` of `flags`, `sets`, `charges` and `owner_root` that
 /// `viewd_labels::InitRequest::new` takes is admitted on sessiond's badge
 /// and read back as it was built.
-pub(crate) fn viewd_init_round_trip_holds(flags: u64, sets: &[&[u8]], owner_root: Option<u64>)
+pub(crate) fn viewd_init_round_trip_holds(
+    flags: u64,
+    sets: &[&[u8]],
+    charges: [u64; 2],
+    owner_root: Option<u64>,
+)
 {
     use crate::viewd_labels::{InitRequest, SESSIOND_BADGE, TABLE, decode_init, init_message};
-    let Some(request) = InitRequest::new(flags, sets, owner_root)
+    let Some(request) = InitRequest::new(flags, sets, charges, owner_root)
     else
     {
         return;
@@ -2894,6 +2907,7 @@ pub(crate) fn viewd_init_round_trip_holds(flags: u64, sets: &[&[u8]], owner_root
         gate::gate_with(&TABLE, &msg, |_| {}).is_ok_and(|admitted| {
             decode_init(&admitted).is_ok_and(|read| {
                 read.flags == flags
+                    && read.charges == charges
                     && read.owner_root == owner_root
                     && read.sets().count() == sets.len()
                     && read

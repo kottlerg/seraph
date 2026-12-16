@@ -373,7 +373,7 @@ fn request(minter: u64, request: &MinterRequest, what: &str) -> Option<IpcMessag
 
 /// A charge-only handle to the node `node` names (memmgr's
 /// `NODE_CHARGE_HANDLE`), or memmgr's code (0 when the call failed).
-fn charge_handle(node: u64) -> Result<u64, u64>
+pub(crate) fn charge_handle(node: u64) -> Result<u64, u64>
 {
     let reply =
         call(node, &IpcMessage::new(memmgr_labels::NODE_CHARGE_HANDLE)).map_err(|_| 0u64)?;

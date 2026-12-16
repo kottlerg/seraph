@@ -40,9 +40,9 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | The machine store and the machine set (§ The machine's tree) | #2147 |
 | `/programs` removed (§ Today, § Session view) | #2151 |
 | Spaces, and machine-profile and space owners found and recorded in the owner registry (§ Owners) | #2156 |
-| `/scratch`, `/temp`, `/runtime`, the recovery console (§ Owners, § Session view) | #2142 |
+| `/runtime`'s sockets and FIFOs, the recovery console (§ Owners, § Session view) | #2142 |
 | App trees served from the store (§ Session view) | #2143 |
-| Launch views, `/self`, `/tmp`, containers and groups (§ Session view, § Launch view) | #2144 |
+| Launch views, `/self`, `/tmp`, a launched job's own `/scratch`, containers and groups (§ Session view, § Launch view) | #2144 |
 | `/volumes` (§ Session view) | #2145 |
 | The compatibility variables (§ Compatibility mapping) | #2152 |
 | `/unattended` (§ Owners, § Session view) | #2171 (v0.5.0) |
@@ -66,9 +66,13 @@ stages them ([Build System](build-system.md) § Build Output: the Sysroot). vfsd
 ([Storage](storage.md) § GPT Role-GUID Discovery). Logs are written under `/data/machine/log`,
 cores under `/data/machine/crash`, and a service whose recipe sets `state = yes` keeps its state
 in `/data/machine/state/<service>/`. A session's leader's root is its session view (§ Session view),
-which its view service composes: `/apps`, `/commands`, `/files` and `/settings`, a read-only
-`/programs` while the leader is a program, and a read-only `/system` for a profile that sets
-`view_system` ([Session Supervision](session-supervision.md) § Today). sessiond derives each image
+which its view service composes: `/apps`, `/commands`, `/files` and `/settings`, `/temp`,
+`/runtime` and the leader's `/scratch`, a read-only `/programs` while the leader is a program,
+and a read-only `/system` for a profile that sets `view_system`
+([Session Supervision](session-supervision.md) § Today). `/temp`, `/runtime` and `/scratch` are
+trees in the view service's memory, charged to the session's nodes, as is the owner storage of a
+profile with `persist = none` (§ Owners;
+[services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md)). sessiond derives each image
 profile's owner and reads the owner registry at start, which no owner is recorded in yet. vfsd makes
 each such owner's directory, with `files/` and `settings/`, on the owner's first session, and
 sessiond holds its root and gives a copy to the session's view service, never to the leader

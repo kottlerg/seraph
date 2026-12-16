@@ -31,7 +31,8 @@ leader/
 ├── README.md
 └── src/
     ├── main.rs            # Reader thread, command loop, job runner, output pumps, `caps`
-    └── endpoint.rs        # The `echo` endpoint it serves, `call`, `give` and `probe`
+    ├── endpoint.rs        # The `echo` endpoint it serves, `call`, `give` and `probe`
+    └── files.rs           # `write`, `read`, `rm` and `ls`, through `std::fs` on its view
 ```
 
 ---
@@ -48,6 +49,10 @@ The leader prints the prompt `$ ` before each command and reads one line from st
 | `give <name>` | Gives the server of that endpoint a copy of its SEND under `<name>`, which the server keeps, and prints `<name> kept=<index>`, its index among those the server kept |
 | `probe <name> <index>` | Asks the server of that endpoint whether the capability it kept at `<index>` still names an object, and prints `<name> kept <index> alive` or `... dead` |
 | `text` | Prints `text <address>`, the address in hex of a page of the leader's own text that it has run |
+| `write <path> <text>` | Writes the rest of the line, its words separated by single spaces, as the whole of the file at `<path>` of its view, made when absent, and prints `wrote <path>` |
+| `read <path>` | Prints `read <path> <contents>`, the file's bytes, or `read <path> missing` when the view holds no such file |
+| `rm <path>` | Removes the file at `<path>` and prints `removed <path>` |
+| `ls <dir>` | Prints `ls <dir>: <names>`, the names the directory lists, in name order, separated by single spaces |
 | `exit` | Ends the leader with status `0` |
 | a word containing `/` | Starts the image at that path as a job, with the rest of the line as its arguments; its stdout and stderr are copied to the leader's, and each later line is forwarded to its stdin until it ends, after which the leader prompts again. A failed start prints `leader: <path>: <error>` to stderr |
 | anything else | Prints `leader: command not found: <cmd>` to stderr |

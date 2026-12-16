@@ -8,11 +8,12 @@
 //! `namespace-protocol` (`xtask/fuzz/targets`) drives, the replay test of the
 //! checked-in inputs under `fuzz/namespace-protocol/` runs on every
 //! `cargo xtask test`, and the proofs of `badge.rs`, `gate.rs`, `name.rs`,
-//! `lib.rs`, `client.rs` and `forward.rs` check on every input up to their bounds
+//! `lib.rs`, `client.rs`, `forward.rs` and `driver.rs` check on every input up to their bounds
 //! (docs/testing.md § Fuzzing, § Bounded verification).
 //!
 //! A server decodes a client's request: the label and the kernel-delivered
-//! badge through [`gate`] and [`gate_open`], an `NS_FORWARD`'s rights word
+//! badge through [`gate`] and [`gate_open`], or through the driver table
+//! (`driver::TABLE`) and its decoders, an `NS_FORWARD`'s rights word
 //! through [`forward_start`], the rights word of a request it relays through
 //! [`relay_rights_word`], and its path through `lookup_path`, which checks
 //! each component with [`validate_name`]. A client decodes a server's
@@ -108,6 +109,155 @@ pub fn namespace_protocol_holds(input: &[u8])
     lookup_path_holds(label, data);
     name_holds(input);
     walk_holds(input, words);
+    driver_holds(label, badge, data);
+}
+
+/// The fs-driver request gate (`driver.rs`) on a request of `label`,
+/// `badge` and the data words `data`: the layout reads the kind README
+/// § Badge shape gives the badge, an admitted request's operation is its
+/// label's, and each decoder's answer is the one its label's section of the
+/// fs-driver protocol gives the words.
+#[expect(
+    clippy::large_stack_frames,
+    reason = "the request under test and its builder, a whole message each, on the stack of a \
+              host test or fuzz thread"
+)]
+fn driver_holds(label: u64, badge: u64, data: &[u64])
+{
+    use ipc::fs_labels as fs;
+
+    use crate::driver::{
+        DriverLayout, DriverOp, NAMELESS, NODE, OPEN, SERVICE, SESSION_CAP, TABLE, decode_read,
+        decode_read_memory, decode_rename, decode_write, decode_write_memory,
+    };
+    use ipc::gate::Layout;
+
+    let kind = match (badge, (badge >> 48) & 0b11)
+    {
+        (0, _) => SERVICE,
+        (_, 0) => NODE,
+        (_, 0b01) => OPEN,
+        (_, 0b10) => SESSION_CAP,
+        _ => NAMELESS,
+    };
+    assert_eq!(DriverLayout::decode(badge).kind, kind, "badge {badge:#x}");
+
+    let mut msg = IpcMessage::builder(label).words(0, data).build();
+    msg.badge = badge;
+    // No capability is carried, so the gate deletes none.
+    let Ok(admitted) = ipc::gate::gate(&TABLE, &msg)
+    else
+    {
+        return;
+    };
+    let opcode = label & 0xFFFF;
+    let length = usize::from(u16::try_from((label >> 16) & 0xFFFF).unwrap_or(u16::MAX));
+    let bytes = msg.data_bytes();
+    let word = |at: usize| data.get(at).copied().unwrap_or(0);
+    match admitted.op()
+    {
+        DriverOp::Read =>
+        {
+            assert_eq!(opcode, fs::FS_READ);
+            let (offset, asked) = decode_read(&admitted);
+            assert!(offset == word(0) && asked as u64 == word(1).min(504));
+        }
+        DriverOp::ReadMemory =>
+        {
+            assert_eq!(opcode, fs::FS_READ_MEMORY);
+            assert_eq!(decode_read_memory(&admitted).is_ok(), word(1) != 0);
+        }
+        DriverOp::Write =>
+        {
+            assert_eq!(opcode, fs::FS_WRITE);
+            let held = length <= 504 && 8 + length <= bytes.len();
+            match decode_write(&admitted)
+            {
+                Ok((offset, payload)) =>
+                {
+                    assert!(held && offset == word(0));
+                    assert_eq!(Some(payload), bytes.get(8..8 + length));
+                }
+                Err(_) => assert!(!held),
+            }
+        }
+        DriverOp::WriteMemory =>
+        {
+            assert_eq!(opcode, fs::FS_WRITE_MEMORY);
+            let fits =
+                word(1) >= 1 && word(2) <= 4096 && Some(word(1)) <= 4096u64.checked_sub(word(2));
+            assert_eq!(decode_write_memory(&admitted).is_ok(), fits);
+        }
+        op @ (DriverOp::Create | DriverOp::Remove | DriverOp::Mkdir) =>
+        {
+            named_holds(op, label, length, bytes, &admitted);
+        }
+        DriverOp::Rename =>
+        {
+            assert_eq!(opcode, fs::FS_RENAME);
+            if let Ok((from, to)) = decode_rename(&admitted)
+            {
+                assert!(from.len() as u64 == word(0) && to.len() as u64 == word(1));
+                assert!(from.len().saturating_add(to.len()) <= 496);
+                assert_eq!(Some(from), bytes.get(16..from.len().saturating_add(16)));
+                assert!(validate_name(from).is_ok() && validate_name(to).is_ok());
+            }
+        }
+        DriverOp::Lookup
+        | DriverOp::Stat
+        | DriverOp::Readdir
+        | DriverOp::Forward
+        | DriverOp::Mount
+        | DriverOp::Unmount
+        | DriverOp::Session
+        | DriverOp::Open
+        | DriverOp::Close
+        | DriverOp::ReleaseMemory
+        | DriverOp::Truncate =>
+        {}
+    }
+}
+
+/// [`driver_holds`] on an admitted `FS_CREATE`, `FS_REMOVE` or `FS_MKDIR`
+/// of `label`, whose name is `length` bytes of the data bytes `bytes`:
+/// only `FS_CREATE` takes a flag, `CREATE_OPEN_EXISTING` only beside
+/// `CREATE_OPEN`, and the name is one README § Names allows.
+fn named_holds(
+    op: crate::driver::DriverOp,
+    label: u64,
+    length: usize,
+    bytes: &[u8],
+    admitted: &ipc::gate::Admitted<'_, crate::driver::DriverOp>,
+)
+{
+    use crate::driver::{CreateOpen, DriverOp, decode_named};
+
+    let flags = (label >> 32) & 0b11;
+    let flags_held = if op == DriverOp::Create
+    {
+        flags != 0b10
+    }
+    else
+    {
+        flags == 0
+    };
+    let name = bytes.get(..length);
+    let held = flags_held && name.is_some_and(|name| validate_name(name).is_ok());
+    match decode_named(admitted)
+    {
+        Ok((got, open)) =>
+        {
+            assert!(held && Some(got) == name);
+            let want = match flags
+            {
+                0 => CreateOpen::No,
+                0b01 => CreateOpen::New,
+                _ => CreateOpen::NewOrExisting,
+            };
+            assert_eq!(open, want);
+        }
+        Err(_) => assert!(!held),
+    }
 }
 
 /// The width of the UTF-8 character `bytes` starts with, by core's UTF-8

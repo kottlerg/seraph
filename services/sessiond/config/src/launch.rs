@@ -62,6 +62,26 @@ pub const fn budget(memory_max: Option<u64>, services_share: Option<u64>) -> Bud
     }
 }
 
+/// The share of the jobs node's max the session-scratch node takes: its max
+/// is the jobs node's divided by this (docs/limits.md).
+pub const SCRATCH_SHARE: u64 = 4;
+
+/// The max, in pages, of the session-scratch node under a jobs node of max
+/// `jobs` pages: a [`SCRATCH_SHARE`]th of it, at least a page; [`NO_MAX`]
+/// under a jobs node with none. The view service charges the session's
+/// `/temp`, `/runtime` and in-memory owner storage to it, so they take at
+/// most that share of what the session's jobs may hold.
+#[must_use]
+pub const fn scratch_quota(jobs: u64) -> u64
+{
+    if jobs == NO_MAX
+    {
+        return NO_MAX;
+    }
+    let share = jobs / SCRATCH_SHARE;
+    if share == 0 { 1 } else { share }
+}
+
 /// Whether a profile of `memory_max` `memory_max` and `services_share`
 /// `services_share`, in bytes, bounds its session's view service
 /// (docs/session-supervision.md § Profiles, Validation at load): every
@@ -124,6 +144,17 @@ impl LeaderCreate
 mod tests
 {
     use super::*;
+
+    // Defect caught: a session-scratch node as large as the jobs node, so a
+    // session's scratch can take what its jobs need, or one of no page, so
+    // the view's first scratch page is refused.
+    #[test]
+    fn the_scratch_node_takes_a_share_of_the_jobs_node()
+    {
+        assert_eq!(scratch_quota(4096), 1024);
+        assert_eq!(scratch_quota(3), 1);
+        assert_eq!(scratch_quota(NO_MAX), NO_MAX);
+    }
 
     // Defect caught: the jobs node given the session's whole max beside the
     // services' share, so the two together overrun the session, or a size

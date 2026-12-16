@@ -113,12 +113,17 @@ Each session has a view service of its own ([services/viewd/README.md](../viewd/
 [docs/session-supervision.md](../../docs/session-supervision.md) § A session's services), which
 sessiond creates on the session creator once the session's vfsd root is minted, contained, in the
 session's services node and from `/system/services/viewd` (`src/view.rs`). sessiond creates its
-two endpoints, the request endpoint and the namespace endpoint, and keeps their originals; gives it
-the request endpoint's RECV and the namespace endpoint by name in one named round; installs the
+three endpoints, the request endpoint, the namespace endpoint and the tmpfs endpoint, and keeps
+their originals; gives it the request endpoint's RECV and the namespace and tmpfs endpoints by name
+in one named round; installs the
 session's vfsd root as its namespace root; and starts it. The round is served on an endpoint of its
 own, the view round endpoint, by a thread of its own, since the opening thread holds its caller's
-reply and a receive of its own would release that caller. The opening thread then sends `INIT`,
-with the profile's sets and view flags and a copy of the owner root, bounded by `INIT_TIMEOUT_MS`
+reply and a receive of its own would release that caller. Before it sends `INIT`, sessiond makes the
+session-scratch node under the jobs node, with a max of `sessiond_config::launch::scratch_quota`
+of the jobs node's (`src/scratch.rs`), which it releases with the session's other nodes. The
+opening thread then sends `INIT`, with the profile's sets and view flags, charge-only handles of
+the session-scratch node and the jobs node, and a copy of the owner root, or, for a profile with
+`persist = none`, no owner root and `VIEW_OWNER_IN_MEMORY`, bounded by `INIT_TIMEOUT_MS`
 from the view service's start: the root its answer carries is the leader's namespace root, and a
 SEND on the request endpoint, badged as a resolver, is the leader's `viewd.resolver`, which its
 rounds carry after its vfsd root. A view service not made or not answering refuses the open
@@ -145,19 +150,19 @@ or when pwrmgr ends every session before a power-off or reset (`END_SESSIONS`, t
 restarts no session, until pwrmgr finds the power-off or reset did not take effect
 (`RESUME_SESSIONS`). The shutdown step posts `TERMINATE_CODE` to each started leader through
 procmgr's `INTERRUPT`, which destroys a leader that takes no upcall, waits for the sessions to end
-up to the longest shutdown grace of their profiles from the step's start (`hangup_grace`, clamped
-to image policy's `shutdown_grace_max` and to the ceiling less `SHUTDOWN_DESTROY_MARGIN_MS`, the
-time kept for the destroys and the answer), and then ends every session left. sessiond observes the
+up to the longest shutdown grace of their profiles from the step's start (`hangup_grace`, clamped to
+image policy's `shutdown_grace_max` and to the ceiling less `SHUTDOWN_DESTROY_MARGIN_MS`, the time
+kept for the destroys and the answer), and then ends every session left. sessiond observes the
 leader's end through procmgr's `OBSERVE`, which posts it to a death queue with the session's key as
 the correlator; a stop or a continue of the leader ends nothing. It observes the interface's end
 through the end queue the interface registered on itself with procmgr and handed sessiond the
 receive right of. At the end it destroys the leader, which procmgr does with every process below it
 and then posts the leader's end to the relay, destroys the view service and revokes and deletes its
-two endpoints' originals, revokes the parent of the session's vfsd capabilities, and releases the
-session's nodes. The end thread then tells vfsd of the session's end
-(`END_SESSION`), which can wait on the session's open files, and deletes the endpoint's original,
-so no other thread waits on vfsd at a session's end. sessiond's own death
-ends every session, since svcmgr creates it contained.
+three endpoints' originals, releases the session-scratch node, revokes the parent of the session's
+vfsd capabilities, and releases the session's nodes. The end thread then tells vfsd of the session's
+end (`END_SESSION`), which can wait on the session's open files, and deletes the endpoint's
+original, so no other thread waits on vfsd at a session's end. sessiond's own death ends every
+session, since svcmgr creates it contained.
 
 sessiond is the stop source of the program class
 ([docs/session-supervision.md](../../docs/session-supervision.md) § Stop Sources). Through the
@@ -278,6 +283,7 @@ sessiond/
 │   ├── headroom.rs        # sessiond's CSpace held above its low-water mark of free slots
 │   ├── profiles.rs        # The read of the profiles, image policy and grants at start
 │   ├── rounds.rs          # The leaders' named rounds and their deadline
+│   ├── scratch.rs         # The session-scratch node under the jobs node, its charge handles
 │   ├── service.rs         # The sessions' open, boot and restart paths, shutdown, deaths, owners
 │   ├── stop.rs            # The list and stop paths of the stop thread
 │   ├── vfsd.rs            # The session minter: each session's endpoint and root, its end, owners

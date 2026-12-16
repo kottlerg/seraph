@@ -761,6 +761,7 @@ fn sessiond_phase(caps: &Caps)
     jobs_max(operator, phase);
     silent_leader(operator, send, phase);
     super::session_endpoints::server_endpoints(operator, send, phase);
+    super::session_scratch::scratch_trees(operator, phase);
     let _ = syscall::cap_delete(send);
 }
 
@@ -1630,17 +1631,17 @@ fn session_stop(operator: u64, send: u64, phase: &str)
 
 /// How long a step waits for a session's capabilities to die after its
 /// leader's end, which sessiond acts on once procmgr has posted it.
-const ROOT_DEATH_WAIT: Duration = Duration::from_secs(5);
+pub(super) const ROOT_DEATH_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a step waits for vfsd's owners notice to reach sessiond.
 const OWNERS_WAIT: Duration = Duration::from_secs(10);
 
 /// The interval at which a step looks again for what it waits for.
-const POLL: Duration = Duration::from_millis(10);
+pub(super) const POLL: Duration = Duration::from_millis(10);
 
 /// Whether `cap` is served: a call of `NS_STAT` on it is answered with a
 /// directory's attributes.
-fn serves_a_directory(cap: u64) -> bool
+pub(super) fn serves_a_directory(cap: u64) -> bool
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     crate::ipc_util::ns::ns_stat(cap, ipc_buf).is_ok_and(|(_, _, kind)| kind == 1)
@@ -1676,7 +1677,7 @@ pub(super) fn hold_roots(operator: u64, key: u64, phase: &str) -> [u64; 4]
 
 /// Whether `cap` is answered at all: a call of `NS_STAT` on it returns,
 /// whatever its reply.
-fn answers(cap: u64) -> bool
+pub(super) fn answers(cap: u64) -> bool
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: ipc_buf is the registered IPC buffer.
@@ -1761,13 +1762,16 @@ fn vfsd_roots(operator: u64, phase: &str)
 /// The names the root of an operator session's view lists, in order: the
 /// profile uses owner storage and sets `view_system`, and its leader is a
 /// program.
-const OPERATOR_VIEW_ROOT: [&[u8]; 6] = [
+const OPERATOR_VIEW_ROOT: [&[u8]; 9] = [
     b"apps",
     b"commands",
     b"files",
     b"settings",
     b"system",
     b"programs",
+    b"temp",
+    b"runtime",
+    b"scratch",
 ];
 
 /// The view of an operator session, of root `view`, and its view service's

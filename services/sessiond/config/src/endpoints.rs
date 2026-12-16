@@ -33,10 +33,10 @@ pub const RIGHT_MAX: u32 = ipc::badge::RIGHTS_BITS - 1;
 pub const ENDPOINT_NAME_MAX: usize = ipc::bootstrap::NAME_MAX;
 
 /// The byte between an entry's parts.
-pub const SEPARATOR: char = ':';
+pub const SEPARATOR: u8 = b':';
 
 /// The byte between the rights of an entry.
-pub const RIGHTS_SEPARATOR: char = '+';
+pub const RIGHTS_SEPARATOR: u8 = b'+';
 
 /// The key whose entries [`declared`] reads.
 pub const ENDPOINTS_KEY: &str = "endpoints";
@@ -71,27 +71,53 @@ pub struct Used<'a>
     pub rights: u16,
 }
 
-/// The rights `text` writes: one or more right numbers, each a decimal of
-/// at most [`RIGHT_MAX`], joined by `+` and strictly ascending; one bit
-/// per right.
+/// `text` split at its first `byte`: the part before it, and the part
+/// after it when there is one. Read byte by byte, so the split never
+/// searches for a character.
+fn split_at_byte(text: &str, byte: u8) -> (&str, Option<&str>)
+{
+    match text.as_bytes().iter().position(|&b| b == byte)
+    {
+        Some(at) => (
+            text.get(..at).unwrap_or_default(),
+            text.get(at.saturating_add(1)..),
+        ),
+        None => (text, None),
+    }
+}
+
+/// The rights `text` writes: one or more right numbers joined by `+`, each
+/// judged by [`right_step`] after the one before it; one bit per right.
 #[must_use]
 pub fn rights(text: &str) -> Option<u16>
 {
     let mut mask: u16 = 0;
     let mut last: Option<u32> = None;
-    for right in text.split(RIGHTS_SEPARATOR)
+    let mut rest = Some(text);
+    while let Some(part) = rest
     {
-        let right = value::decimal(right.as_bytes())
-            .and_then(|r| u32::try_from(r).ok())
-            .filter(|&r| r <= RIGHT_MAX)?;
-        if last.is_some_and(|last| last >= right)
-        {
-            return None;
-        }
-        last = Some(right);
+        let (right, after) = split_at_byte(part, RIGHTS_SEPARATOR);
+        let right = right_step(last, right)?;
         mask |= 1u16.checked_shl(right)?;
+        last = Some(right);
+        rest = after;
     }
     Some(mask)
+}
+
+/// The right `part` writes after the right `last` before it, if any: a
+/// decimal of at most [`RIGHT_MAX`], above `last`.
+#[must_use]
+pub fn right_step(last: Option<u32>, part: &str) -> Option<u32>
+{
+    let right = value::decimal(part.as_bytes())
+        .and_then(|r| u32::try_from(r).ok())
+        .filter(|&r| r <= RIGHT_MAX)?;
+    if last.is_some_and(|last| last >= right)
+    {
+        return None;
+    }
+    Some(right)
 }
 
 /// The rights after an entry's name, `rest` the text after its separator;
@@ -105,11 +131,7 @@ fn rights_part(rest: Option<&str>) -> Option<u16>
 #[must_use]
 pub fn declared(word: &str) -> Option<Declared<'_>>
 {
-    let (endpoint, rest) = match word.split_once(SEPARATOR)
-    {
-        Some((endpoint, rest)) => (endpoint, Some(rest)),
-        None => (word, None),
-    };
+    let (endpoint, rest) = split_at_byte(word, SEPARATOR);
     if !value::is_name(endpoint.as_bytes())
     {
         return None;
@@ -125,12 +147,8 @@ pub fn declared(word: &str) -> Option<Declared<'_>>
 #[must_use]
 pub fn used(word: &str) -> Option<Used<'_>>
 {
-    let (profile, rest) = word.split_once(SEPARATOR)?;
-    let (endpoint, rights) = match rest.split_once(SEPARATOR)
-    {
-        Some((endpoint, rights)) => (endpoint, Some(rights)),
-        None => (rest, None),
-    };
+    let (profile, rest) = split_at_byte(word, SEPARATOR);
+    let (endpoint, rights) = split_at_byte(rest?, SEPARATOR);
     if !value::is_name(profile.as_bytes()) || !value::is_name(endpoint.as_bytes())
     {
         return None;
@@ -148,76 +166,157 @@ pub fn used(word: &str) -> Option<Used<'_>>
     })
 }
 
-/// Check that `value` is the `endpoints` of the profile `profile`: one to
-/// [`ENDPOINTS_MAX`] entries ([`declared`]), strictly ascending by the
-/// endpoint's name, each short enough that `<profile>:<endpoint>` is at most
-/// [`ENDPOINT_NAME_MAX`] bytes.
-///
-/// # Errors
-/// [`ErrorKind::Value`] for an entry out of form or too long, no entry, or
-/// too many; [`ErrorKind::Order`] for an entry not above the one before.
-pub fn check_endpoints(value: &str, profile: &str) -> Result<(), ErrorKind>
+/// Why an entry of a profile's `endpoints` or `uses` is refused, read
+/// by [`endpoint_step`] and [`use_step`]; [`EntryFault::kind`] is the
+/// error of its line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryFault
 {
-    let bad = ErrorKind::Value(ENDPOINTS_KEY);
-    let mut last: Option<&str> = None;
-    let mut count = 0usize;
-    for word in tokens(value)
-    {
-        let entry = declared(word).ok_or(bad)?;
-        let len = profile
-            .len()
-            .saturating_add(1)
-            .saturating_add(entry.endpoint.len());
-        if len > ENDPOINT_NAME_MAX
-        {
-            return Err(bad);
-        }
-        if last.is_some_and(|last| last.as_bytes() >= entry.endpoint.as_bytes())
-        {
-            return Err(ErrorKind::Order);
-        }
-        count = count.saturating_add(1);
-        if count > ENDPOINTS_MAX
-        {
-            return Err(bad);
-        }
-        last = Some(entry.endpoint);
-    }
-    last.map(|_| ()).ok_or(bad)
+    /// The list holds no entry, an entry out of form or too long, or one
+    /// past the most it holds.
+    Form,
+    /// An entry is not above the one before it, byte for byte.
+    Order,
+    /// A `uses` entry names the profile itself.
+    SelfUses,
 }
 
-/// Check that `value` is the `uses` of the profile `profile`: one to
-/// [`USES_MAX`] entries ([`used`]), strictly ascending by their
-/// `<profile>:<endpoint>`, none naming `profile` itself.
+impl EntryFault
+{
+    /// The error of a line of the key `key` refused for this fault.
+    #[must_use]
+    pub fn kind(self, key: &'static str) -> ErrorKind
+    {
+        match self
+        {
+            Self::Form => ErrorKind::Value(key),
+            Self::Order => ErrorKind::Order,
+            Self::SelfUses => ErrorKind::SelfUses,
+        }
+    }
+}
+
+/// Check that `value` is the `endpoints` of the profile `profile`
+/// ([`endpoints_list`]).
 ///
 /// # Errors
-/// [`ErrorKind::Value`] for an entry out of form, no entry, or too many;
-/// [`ErrorKind::SelfUses`] for an entry naming `profile`;
-/// [`ErrorKind::Order`] for an entry not above the one before.
-pub fn check_uses(value: &str, profile: &str) -> Result<(), ErrorKind>
+/// The [`EntryFault::kind`] of the list's fault.
+pub fn check_endpoints(value: &str, profile: &str) -> Result<(), ErrorKind>
 {
-    let bad = ErrorKind::Value(USES_KEY);
+    endpoints_list(value, profile).map_err(|fault| fault.kind(ENDPOINTS_KEY))
+}
+
+/// Judge `value` as the `endpoints` of the profile `profile`: one or more
+/// entries, each judged by [`endpoint_step`] after the ones before it.
+///
+/// # Errors
+/// [`EntryFault::Form`] for no entry, and the first fault of
+/// [`endpoint_step`].
+pub fn endpoints_list(value: &str, profile: &str) -> Result<(), EntryFault>
+{
     let mut last: Option<&str> = None;
     let mut count = 0usize;
     for word in tokens(value)
     {
-        let entry = used(word).ok_or(bad)?;
-        if entry.profile == profile
-        {
-            return Err(ErrorKind::SelfUses);
-        }
-        if last.is_some_and(|last| last.as_bytes() >= entry.name.as_bytes())
-        {
-            return Err(ErrorKind::Order);
-        }
+        last = Some(endpoint_step(last, count, word, profile)?);
         count = count.saturating_add(1);
-        if count > USES_MAX
-        {
-            return Err(bad);
-        }
-        last = Some(entry.name);
     }
-    last.map(|_| ()).ok_or(bad)
+    last.map(|_| ()).ok_or(EntryFault::Form)
+}
+
+/// Judge the word `word` of the `endpoints` of the profile `profile`,
+/// after `count` entries whose last names the endpoint `last`: an entry
+/// ([`declared`]) short enough that `<profile>:<endpoint>` is at most
+/// [`ENDPOINT_NAME_MAX`] bytes, its endpoint above `last`, and one of at
+/// most [`ENDPOINTS_MAX`]; the endpoint it names.
+///
+/// # Errors
+/// [`EntryFault::Form`] for an entry out of form or too long, or one too
+/// many; [`EntryFault::Order`] for an entry not above the one before.
+pub fn endpoint_step<'a>(
+    last: Option<&str>,
+    count: usize,
+    word: &'a str,
+    profile: &str,
+) -> Result<&'a str, EntryFault>
+{
+    let entry = declared(word).ok_or(EntryFault::Form)?;
+    let len = profile
+        .len()
+        .saturating_add(1)
+        .saturating_add(entry.endpoint.len());
+    if len > ENDPOINT_NAME_MAX
+    {
+        return Err(EntryFault::Form);
+    }
+    if last.is_some_and(|last| last.as_bytes() >= entry.endpoint.as_bytes())
+    {
+        return Err(EntryFault::Order);
+    }
+    if count >= ENDPOINTS_MAX
+    {
+        return Err(EntryFault::Form);
+    }
+    Ok(entry.endpoint)
+}
+
+/// Check that `value` is the `uses` of the profile `profile`
+/// ([`uses_list`]).
+///
+/// # Errors
+/// The [`EntryFault::kind`] of the list's fault.
+pub fn check_uses(value: &str, profile: &str) -> Result<(), ErrorKind>
+{
+    uses_list(value, profile).map_err(|fault| fault.kind(USES_KEY))
+}
+
+/// Judge `value` as the `uses` of the profile `profile`: one or more
+/// entries, each judged by [`use_step`] after the ones before it.
+///
+/// # Errors
+/// [`EntryFault::Form`] for no entry, and the first fault of [`use_step`].
+pub fn uses_list(value: &str, profile: &str) -> Result<(), EntryFault>
+{
+    let mut last: Option<&str> = None;
+    let mut count = 0usize;
+    for word in tokens(value)
+    {
+        last = Some(use_step(last, count, word, profile)?);
+        count = count.saturating_add(1);
+    }
+    last.map(|_| ()).ok_or(EntryFault::Form)
+}
+
+/// Judge the word `word` of the `uses` of the profile `profile`, after
+/// `count` entries whose last is `last`, its `<profile>:<endpoint>`: an
+/// entry ([`used`]) naming a profile other than `profile`, above `last`,
+/// and one of at most [`USES_MAX`]; its `<profile>:<endpoint>`.
+///
+/// # Errors
+/// [`EntryFault::Form`] for an entry out of form or one too many;
+/// [`EntryFault::SelfUses`] for an entry naming `profile`;
+/// [`EntryFault::Order`] for an entry not above the one before.
+pub fn use_step<'a>(
+    last: Option<&str>,
+    count: usize,
+    word: &'a str,
+    profile: &str,
+) -> Result<&'a str, EntryFault>
+{
+    let entry = used(word).ok_or(EntryFault::Form)?;
+    if entry.profile == profile
+    {
+        return Err(EntryFault::SelfUses);
+    }
+    if last.is_some_and(|last| last.as_bytes() >= entry.name.as_bytes())
+    {
+        return Err(EntryFault::Order);
+    }
+    if count >= USES_MAX
+    {
+        return Err(EntryFault::Form);
+    }
+    Ok(entry.name)
 }
 
 /// The entries of a validated `endpoints` list, in its order.
@@ -236,18 +335,42 @@ pub fn used_entries(value: &str) -> impl Iterator<Item = Used<'_>>
 mod proofs
 {
     //! The readers of the entries of `endpoints` and `uses` and of their
-    //! lists proved on every value of a few bytes (docs/testing.md § Bounded
-    //! verification, Parser proofs): rights of none, one and two rights and
-    //! a separator alone; an entry with and without each separator; a list of
-    //! none, one and two entries. The walk of a value's words
-    //! (`crate::value::Tokens`) and the decimal reader are proved in
-    //! `crate::value`; the replay test and the fuzz target check the longer
-    //! values through the `property` checks on every line.
+    //! lists, proved in the induction form (docs/testing.md § Bounded
+    //! verification, Parser proofs): a right after any right, and an entry of
+    //! a list after any entries before it, each one step with no loop of its
+    //! list's own; and each reader on every value of a few bytes, which
+    //! reaches its every branch apart from those steps: rights of none, one
+    //! and two rights and a separator alone; an entry with and without each
+    //! separator; a list of none, of a separator alone and of one entry. The
+    //! loops over a rights text's rights (`rights`) and over a list's words
+    //! (`check_endpoints`, `check_uses`) drive the steps; the walk of a
+    //! value's words (`crate::value::Tokens`) and the decimal reader are
+    //! proved in `crate::value`, and the replay test and the fuzz target
+    //! check the drivers through the `property` checks on every line.
 
+    use super::{ENDPOINT_NAME_MAX, ENDPOINTS_KEY, EntryFault, USES_KEY};
     use crate::property;
     use crate::value::proofs::text;
 
-    /// Every rights text of up to 3 bytes.
+    /// A profile's name of [`ENDPOINT_NAME_MAX`] bytes, of which a harness
+    /// takes a prefix of any length.
+    const LONG: &str = "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp";
+
+    /// One right after any right or none: a part of up to 2 bytes, none, a
+    /// digit, a leading zero, and the decimals on each side of the highest
+    /// right, below, equal to and above the one before it.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn right_step_holds_from_any_right()
+    {
+        let bytes: [u8; 2] = kani::any();
+        let last = if kani::any() { Some(kani::any()) } else { None };
+        property::right_step_holds(last, text(&bytes));
+    }
+
+    /// Every rights text of up to 3 bytes: none, one right, two rights of a
+    /// byte each, and a separator alone and at either end; the step from one
+    /// right to the next is [`right_step_holds_from_any_right`]'s.
     #[kani::proof]
     #[kani::unwind(5)]
     fn rights_holds_on_every_value_of_up_to_3_bytes()
@@ -256,7 +379,8 @@ mod proofs
         property::rights_holds(text(&bytes));
     }
 
-    /// Every `endpoints` entry of up to 3 bytes.
+    /// Every `endpoints` entry of up to 3 bytes: a name with and without a
+    /// separator, and a right after it.
     #[kani::proof]
     #[kani::unwind(5)]
     fn declared_holds_on_every_word_of_up_to_3_bytes()
@@ -265,33 +389,85 @@ mod proofs
         property::declared_holds(text(&bytes));
     }
 
-    /// Every `uses` entry of up to 5 bytes: each separator, and the rights
-    /// after the second.
+    /// Every `uses` entry of up to 4 bytes: each separator, and a right
+    /// after the second; the rights after it are
+    /// [`rights_holds_on_every_value_of_up_to_3_bytes`]'s.
     #[kani::proof]
-    #[kani::unwind(7)]
-    fn used_holds_on_every_word_of_up_to_5_bytes()
+    #[kani::unwind(6)]
+    fn used_holds_on_every_word_of_up_to_4_bytes()
     {
-        let bytes: [u8; 5] = kani::any();
+        let bytes: [u8; 4] = kani::any();
         property::used_holds(text(&bytes));
     }
 
-    /// Every `endpoints` list of up to 3 bytes of the profile `p`: none, one
-    /// entry, and two of one byte each.
+    /// One `endpoints` word of up to 3 bytes after any count of entries,
+    /// the last naming any endpoint of up to 2 bytes or none, of a profile
+    /// of any length up to [`ENDPOINT_NAME_MAX`]: an entry in and out of
+    /// form, below, equal to and above the one before it, with its
+    /// `<profile>:<endpoint>` on each side of the longest, and one past the
+    /// most a profile declares.
     #[kani::proof]
     #[kani::unwind(5)]
-    fn endpoints_list_holds_on_every_value_of_up_to_3_bytes()
+    fn endpoint_step_holds_from_any_state()
     {
-        let bytes: [u8; 3] = kani::any();
+        let last: [u8; 2] = kani::any();
+        let word: [u8; 3] = kani::any();
+        let last = if kani::any() { Some(text(&last)) } else { None };
+        let len: usize = kani::any();
+        kani::assume(len <= ENDPOINT_NAME_MAX);
+        let profile = LONG.get(..len).unwrap_or_default();
+        property::endpoint_step_holds(last, kani::any(), text(&word), profile);
+    }
+
+    /// One `uses` word of up to 3 bytes after any count of entries, the
+    /// last any of up to 2 bytes or none, of the profile `p`: an entry in
+    /// and out of form, naming `p` and another profile, below, equal to and
+    /// above the one before it, and one past the most a profile uses.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn use_step_holds_from_any_state()
+    {
+        let last: [u8; 2] = kani::any();
+        let word: [u8; 3] = kani::any();
+        let last = if kani::any() { Some(text(&last)) } else { None };
+        property::use_step_holds(last, kani::any(), text(&word), "p");
+    }
+
+    /// Every `endpoints` list of up to 1 byte of the profile `p`: none, a
+    /// separator alone, and one entry; the step from one entry to the next is
+    /// [`endpoint_step_holds_from_any_state`]'s.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn endpoints_list_holds_on_every_value_of_up_to_1_byte()
+    {
+        let bytes: [u8; 1] = kani::any();
         property::endpoints_list_holds(text(&bytes), "p");
     }
 
-    /// Every `uses` list of up to 3 bytes of the profile `p`: none and one
-    /// entry, its own profile's among them.
+    /// Each fault's error, under either key: the bound covers the
+    /// comparison of the key `endpoints`, 9 bytes.
     #[kani::proof]
-    #[kani::unwind(5)]
-    fn uses_list_holds_on_every_value_of_up_to_3_bytes()
+    #[kani::unwind(10)]
+    fn entry_fault_kind_holds_on_each_fault()
     {
-        let bytes: [u8; 3] = kani::any();
+        let fault = match kani::any::<u8>()
+        {
+            0 => EntryFault::Form,
+            1 => EntryFault::Order,
+            _ => EntryFault::SelfUses,
+        };
+        let key = if kani::any() { ENDPOINTS_KEY } else { USES_KEY };
+        property::entry_fault_kind_holds(fault, key);
+    }
+
+    /// Every `uses` list of up to 1 byte of the profile `p`: none, a
+    /// separator alone, and an entry out of form; the step from one entry to
+    /// the next is [`use_step_holds_from_any_state`]'s.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn uses_list_holds_on_every_value_of_up_to_1_byte()
+    {
+        let bytes: [u8; 1] = kani::any();
         property::uses_list_holds(text(&bytes), "p");
     }
 }

@@ -24,7 +24,7 @@
 
 use svc_grammar::{Entry, MissingEquals};
 
-use crate::endpoints::{self, ENDPOINT_NAME_MAX, ENDPOINTS_MAX, USES_MAX};
+use crate::endpoints::{self, ENDPOINT_NAME_MAX, ENDPOINTS_MAX, EntryFault, USES_MAX};
 use crate::grants::{self, Grants};
 use crate::policy::{self, Conflict, Line, Policy, Seen};
 use crate::profile::{self, Fields, Leader, Preset, Profile, RESTART_LIMIT_MAX, Restart, Start};
@@ -94,6 +94,10 @@ fn values_hold(value: &[u8])
         used_holds(text);
         endpoints_list_holds(text, "p");
         uses_list_holds(text, "p");
+        checks_hold(text);
+        right_step_holds(Some(0), text);
+        endpoint_step_holds(Some("b"), 0, text, "p");
+        use_step_holds(Some("b:b"), 0, text, "p");
     }
 }
 
@@ -423,6 +427,30 @@ fn rights_reading(text: &[u8]) -> Option<u16>
     Some(mask)
 }
 
+/// The right `part` writes after the right `last` by the formats
+/// document: a decimal below `ipc::badge::RIGHTS_BITS` and above `last`.
+fn right_step_reading(last: Option<u32>, part: &[u8]) -> Option<u32>
+{
+    let right = decimal_reading(part)?;
+    if right >= u64::from(ipc::badge::RIGHTS_BITS)
+        || last.is_some_and(|last| right <= u64::from(last))
+    {
+        return None;
+    }
+    u32::try_from(right).ok()
+}
+
+/// [`endpoints::right_step`] reads `part` after `last` as
+/// [`right_step_reading`] does.
+pub(crate) fn right_step_holds(last: Option<u32>, part: &str)
+{
+    assert_eq!(
+        endpoints::right_step(last, part),
+        right_step_reading(last, part.as_bytes()),
+        "a right misread"
+    );
+}
+
 /// [`endpoints::rights`] reads `text` as [`rights_reading`] does.
 pub(crate) fn rights_holds(text: &str)
 {
@@ -524,90 +552,199 @@ pub(crate) fn used_holds(word: &str)
     );
 }
 
-/// The `endpoints` list `value` of the profile `profile` by the formats
-/// document: per word in order, the refusal of an entry out of form or whose
-/// `<profile>:<endpoint>` passes [`ENDPOINT_NAME_MAX`] bytes, of a name not
-/// above the one before, and of an entry past [`ENDPOINTS_MAX`]; then of a
-/// list of none.
-fn endpoints_list_reading(value: &str, profile: &str) -> Result<(), ErrorKind>
+/// The word `word` of the `endpoints` of the profile `profile` by the
+/// formats document, after `count` entries whose last names `last`: the
+/// refusal of an entry out of form or whose `<profile>:<endpoint>` passes
+/// [`ENDPOINT_NAME_MAX`] bytes, of a name not above `last`, and of an entry
+/// past [`ENDPOINTS_MAX`], in that order; else the endpoint it names.
+fn endpoint_step_reading<'a>(
+    last: Option<&[u8]>,
+    count: usize,
+    word: &'a [u8],
+    profile: &str,
+) -> Result<&'a [u8], EntryFault>
 {
-    let bad = ErrorKind::Value("endpoints");
+    let (endpoint, _) = declared_reading(word).ok_or(EntryFault::Form)?;
+    if profile
+        .len()
+        .saturating_add(1)
+        .saturating_add(endpoint.len())
+        > ENDPOINT_NAME_MAX
+    {
+        return Err(EntryFault::Form);
+    }
+    if last.is_some_and(|last| endpoint <= last)
+    {
+        return Err(EntryFault::Order);
+    }
+    if count >= ENDPOINTS_MAX
+    {
+        return Err(EntryFault::Form);
+    }
+    Ok(endpoint)
+}
+
+/// [`endpoints::endpoint_step`] judges `word` as [`endpoint_step_reading`]
+/// does.
+pub(crate) fn endpoint_step_holds(last: Option<&str>, count: usize, word: &str, profile: &str)
+{
+    assert_eq!(
+        endpoints::endpoint_step(last, count, word, profile).map(str::as_bytes),
+        endpoint_step_reading(last.map(str::as_bytes), count, word.as_bytes(), profile),
+        "an endpoints entry misjudged"
+    );
+}
+
+/// The `endpoints` list `value` of the profile `profile` by the formats
+/// document: each word judged by [`endpoint_step_reading`] after the ones
+/// before it, the first refusal in word order; then the refusal of a list of
+/// none.
+fn endpoints_list_reading(value: &str, profile: &str) -> Result<(), EntryFault>
+{
     let mut last: Option<&[u8]> = None;
     let mut count = 0usize;
     for word in words(value)
     {
-        let (endpoint, _) = declared_reading(word).ok_or(bad)?;
-        if profile
-            .len()
-            .saturating_add(1)
-            .saturating_add(endpoint.len())
-            > ENDPOINT_NAME_MAX
-        {
-            return Err(bad);
-        }
-        if last.is_some_and(|last| endpoint <= last)
-        {
-            return Err(ErrorKind::Order);
-        }
+        last = Some(endpoint_step_reading(last, count, word, profile)?);
         count = count.saturating_add(1);
-        if count > ENDPOINTS_MAX
-        {
-            return Err(bad);
-        }
-        last = Some(endpoint);
     }
-    if count == 0 { Err(bad) } else { Ok(()) }
+    if count == 0
+    {
+        Err(EntryFault::Form)
+    }
+    else
+    {
+        Ok(())
+    }
 }
 
-/// [`endpoints::check_endpoints`] judges `value` as
+/// [`endpoints::endpoints_list`] judges `value` as
 /// [`endpoints_list_reading`] does.
 pub(crate) fn endpoints_list_holds(value: &str, profile: &str)
 {
     assert_eq!(
-        endpoints::check_endpoints(value, profile),
+        endpoints::endpoints_list(value, profile),
         endpoints_list_reading(value, profile),
         "an endpoints list misjudged"
     );
 }
 
-/// The `uses` list `value` of the profile `profile` by the formats
-/// document: per word in order, the refusal of an entry out of form, of one
-/// naming `profile`, of a `<profile>:<endpoint>` not above the one before,
-/// and of an entry past [`USES_MAX`]; then of a list of none.
-fn uses_list_reading(value: &str, profile: &str) -> Result<(), ErrorKind>
+/// The word `word` of the `uses` of the profile `profile` by the formats
+/// document, after `count` entries whose last is `last`: the refusal of an
+/// entry out of form, of one naming `profile`, of a `<profile>:<endpoint>`
+/// not above `last`, and of an entry past [`USES_MAX`], in that order; else
+/// its `<profile>:<endpoint>`.
+fn use_step_reading<'a>(
+    last: Option<&[u8]>,
+    count: usize,
+    word: &'a [u8],
+    profile: &str,
+) -> Result<&'a [u8], EntryFault>
 {
-    let bad = ErrorKind::Value("uses");
+    let (name, server, _, _) = used_reading(word).ok_or(EntryFault::Form)?;
+    if server == profile.as_bytes()
+    {
+        return Err(EntryFault::SelfUses);
+    }
+    if last.is_some_and(|last| name <= last)
+    {
+        return Err(EntryFault::Order);
+    }
+    if count >= USES_MAX
+    {
+        return Err(EntryFault::Form);
+    }
+    Ok(name)
+}
+
+/// [`endpoints::use_step`] judges `word` as [`use_step_reading`] does.
+pub(crate) fn use_step_holds(last: Option<&str>, count: usize, word: &str, profile: &str)
+{
+    assert_eq!(
+        endpoints::use_step(last, count, word, profile).map(str::as_bytes),
+        use_step_reading(last.map(str::as_bytes), count, word.as_bytes(), profile),
+        "a uses entry misjudged"
+    );
+}
+
+/// The `uses` list `value` of the profile `profile` by the formats
+/// document: each word judged by [`use_step_reading`] after the ones before
+/// it, the first refusal in word order; then the refusal of a list of none.
+fn uses_list_reading(value: &str, profile: &str) -> Result<(), EntryFault>
+{
     let mut last: Option<&[u8]> = None;
     let mut count = 0usize;
     for word in words(value)
     {
-        let (name, server, _, _) = used_reading(word).ok_or(bad)?;
-        if server == profile.as_bytes()
-        {
-            return Err(ErrorKind::SelfUses);
-        }
-        if last.is_some_and(|last| name <= last)
-        {
-            return Err(ErrorKind::Order);
-        }
+        last = Some(use_step_reading(last, count, word, profile)?);
         count = count.saturating_add(1);
-        if count > USES_MAX
-        {
-            return Err(bad);
-        }
-        last = Some(name);
     }
-    if count == 0 { Err(bad) } else { Ok(()) }
+    if count == 0
+    {
+        Err(EntryFault::Form)
+    }
+    else
+    {
+        Ok(())
+    }
 }
 
-/// [`endpoints::check_uses`] judges `value` as [`uses_list_reading`] does.
+/// [`endpoints::uses_list`] judges `value` as [`uses_list_reading`] does.
 pub(crate) fn uses_list_holds(value: &str, profile: &str)
 {
     assert_eq!(
-        endpoints::check_uses(value, profile),
+        endpoints::uses_list(value, profile),
         uses_list_reading(value, profile),
         "a uses list misjudged"
     );
+}
+
+/// The error of a line of the key `key` refused for `fault` by the
+/// formats document: a value out of form for a list of none, an entry out of
+/// form or too long or past the most, the order's for an entry not above the
+/// one before, and the self-use's for a profile using its own endpoint.
+fn entry_fault_kind_reading(fault: EntryFault, key: &'static str) -> ErrorKind
+{
+    match fault
+    {
+        EntryFault::Form => ErrorKind::Value(key),
+        EntryFault::Order => ErrorKind::Order,
+        EntryFault::SelfUses => ErrorKind::SelfUses,
+    }
+}
+
+/// [`EntryFault::kind`] gives `fault`'s error as
+/// [`entry_fault_kind_reading`] does.
+pub(crate) fn entry_fault_kind_holds(fault: EntryFault, key: &'static str)
+{
+    assert_eq!(
+        fault.kind(key),
+        entry_fault_kind_reading(fault, key),
+        "an entry fault's error misread"
+    );
+}
+
+/// [`endpoints::check_endpoints`] and [`endpoints::check_uses`] give the
+/// error of their list's fault, `value` read as both lists of the profile
+/// `p`.
+fn checks_hold(value: &str)
+{
+    assert_eq!(
+        endpoints::check_endpoints(value, "p"),
+        endpoints_list_reading(value, "p")
+            .map_err(|fault| entry_fault_kind_reading(fault, "endpoints")),
+        "an endpoints list's error misread"
+    );
+    assert_eq!(
+        endpoints::check_uses(value, "p"),
+        uses_list_reading(value, "p").map_err(|fault| entry_fault_kind_reading(fault, "uses")),
+        "a uses list's error misread"
+    );
+    for fault in [EntryFault::Form, EntryFault::Order, EntryFault::SelfUses]
+    {
+        entry_fault_kind_holds(fault, "endpoints");
+        entry_fault_kind_holds(fault, "uses");
+    }
 }
 
 /// `bytes` as text by the formats document's alphabet: at most [`FILE_MAX`] bytes,
@@ -793,12 +930,14 @@ fn profile_value_reading<'a>(
         },
         "endpoints" =>
         {
-            endpoints_list_reading(value, name)?;
+            endpoints_list_reading(value, name)
+                .map_err(|fault| entry_fault_kind_reading(fault, "endpoints"))?;
             fields.endpoints = value;
         }
         "uses" =>
         {
-            uses_list_reading(value, name)?;
+            uses_list_reading(value, name)
+                .map_err(|fault| entry_fault_kind_reading(fault, "uses"))?;
             fields.uses = value;
         }
         _ => match yes_no(value)

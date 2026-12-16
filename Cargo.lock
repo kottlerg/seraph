@@ -1140,6 +1140,7 @@ dependencies = [
  "ipc",
  "objsig",
  "svc-grammar",
+ "syscall-abi",
 ]
 
 [[package]]

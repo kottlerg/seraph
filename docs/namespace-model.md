@@ -337,7 +337,10 @@ working directory, its own app tree in `ProcessInfo`'s `bundle` slot and
 a table of the capabilities granted to it by name from the session's
 view service, through procmgr's view installer (`INSTALL_VIEW`), never
 from its spawner: the handle its launcher holds carries no
-`CONFIGURE_NAMESPACE` ([Views](#views)). procmgr's view installer and
+`CONFIGURE_NAMESPACE` ([Views](#views)). A session's app leader is the exception until the view
+service holds the installer: sessiond, its spawner, installs the view the view service composed for
+it, through an installer it mints over the leader and deletes after the commit
+([Session Supervision](session-supervision.md) § A session's services). procmgr's view installer and
 `ProcessInfo`'s `bundle_cap` and granted table are implemented
 ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Label 50); the view
 service is design intent, not yet implemented:
@@ -370,19 +373,18 @@ There is no chroot syscall, no mount namespace, no per-process mount
 table, and no permission-check syscall. The capability delivered *is*
 the sandbox boundary.
 
-Outside a session's launches, the spawner is the cap-distribution
-authority: it delivers the child's root capability at process-creation
-time, and absent delivery the child has no namespace access. A process
-created from an app in a session is the exception: the session's view
-service installs its view, never its spawner, and procmgr refuses to
-start it before that view is committed, so a parent never holds what its
-child was granted ([Views](#views); procmgr's refusal and its view installer are implemented, the
-view service is design intent, not yet implemented:
-[#2144](https://github.com/kottlerg/seraph/issues/2144)). Procmgr holds no
-namespace cap of its own. For the wire mechanism see
-[`services/procmgr/README.md`](../services/procmgr/README.md); for the
-std bindings see
-[`runtime/ruststd/README.md`](../runtime/ruststd/README.md).
+Outside a session's launches, the spawner is the cap-distribution authority: it delivers the child's
+root capability at process-creation time, and absent delivery the child has no namespace access. A
+process created from an app in a session is the exception: the session's view service installs its
+view, never its spawner, and procmgr refuses to start it before that view is committed, so a parent
+never holds what its child was granted. A session's app leader is the exception until the view
+service holds the installer: sessiond, which creates it, installs its view and keeps the originals
+of what it grants it, its own named entries and the session's resolver ([Session
+Supervision](session-supervision.md) § A session's services; [Views](#views); procmgr's refusal and
+its view installer are implemented, the view service is design intent, not yet implemented:
+[#2144](https://github.com/kottlerg/seraph/issues/2144)). Procmgr holds no namespace cap of its own.
+For the wire mechanism see [`services/procmgr/README.md`](../services/procmgr/README.md); for the
+std bindings see [`runtime/ruststd/README.md`](../runtime/ruststd/README.md).
 
 ---
 

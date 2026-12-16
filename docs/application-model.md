@@ -120,7 +120,10 @@ the session-creator capability over a root its parent chain reaches, has committ
   unconfined.
 - **A parent never holds what its child was granted.** The session's view service installs a
   launched child's view, and the capabilities granted to the child reach it without passing its
-  parent.
+  parent. A session's app leader is the exception until the view service holds the installer
+  ([#2144](https://github.com/kottlerg/seraph/issues/2144)): sessiond, which creates it, installs
+  its view and holds the originals of what it grants it
+  ([Session Supervision](session-supervision.md) § A session's services).
 - **Discovery by construction.** A session finds only the apps its sets name and its profile's
   `trust` admits, and an entry a view does not hold is absent from it, so nothing beyond the
   grant can be enumerated.

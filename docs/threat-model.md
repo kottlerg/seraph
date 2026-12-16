@@ -210,11 +210,12 @@ service executes as built, since procmgr verified it.
   launcher carrying `LAUNCHER_RIGHT_DESTROY`, and it is served `INSTALL_VIEW` alone, for a process
   an app's entry made at or below that root and not yet started, and only until its view is
   committed. The view's caps are the installer's to give, so a child's parent never holds its
-  granted table. An install is continued only by an installer of the root that opened it, one root
-  holds at most `INSTALLS_OPEN_MAX` installs open, and a table at most `GRANTED_MAX` entries, so an
-  installer cannot grow procmgr's heap or `CSpace` past what its own subtree's processes bound
-  ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 49,
-  § Label 50; `services/procmgr/src/view_install.rs`, `services/procmgr/process-table/src/view.rs`).
+  granted table unless it holds the installer too, as sessiond does for a session's app leader. An
+  install is continued only by an installer of the root that opened it, one root holds at most
+  `INSTALLS_OPEN_MAX` installs open, and a table at most `GRANTED_MAX` entries, so an installer
+  cannot grow procmgr's heap or `CSpace` past what its own subtree's processes bound
+  ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 49, §
+  Label 50; `services/procmgr/src/view_install.rs`, `services/procmgr/process-table/src/view.rs`).
 - procmgr's session creator is minted only on a create flag from a fatal service or the un-badged
   creator: init, devmgr, vfsd and svcmgr. That set is already trusted, so the flag widens no
   attacker's reach: devmgr, vfsd and svcmgr are fatal services, whose death is system death and
@@ -955,8 +956,13 @@ servers of a session's endpoints execute as built.
   process outside that tree, as built
   ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 49,
   § Label 50); planned, the view service holds the installer scoped to the session's process tree
-  ([#2144](https://github.com/kottlerg/seraph/issues/2144)). Until then no service creates an app's
-  child; svctest does, through its `session-launcher` fixture, which installs each child's view.
+  ([#2144](https://github.com/kottlerg/seraph/issues/2144)). Until then sessiond creates a session's
+  app leader and installs its view itself, through an installer it mints over the leader on its
+  session creator and deletes after the commit, so it holds the originals of what it grants the
+  leader, its own named entries and the session's resolver
+  ([services/sessiond/README.md](../services/sessiond/README.md)); no service creates any other
+  app's child, and svctest does, through its `session-launcher` fixture, which installs each
+  child's view.
 - Views under the rules of [namespace-model.md](namespace-model.md) § Views: an entry not granted is
   absent and answers not found; the view service composes each granted entry from its own session
   namespace by path, never from a capability a caller hands it; only `/apps/<identifier>` trees pass

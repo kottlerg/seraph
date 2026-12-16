@@ -123,11 +123,16 @@ impl LeaderCreate
 
     /// The label of the `CREATE_FROM_APP` that creates an app leader from an
     /// entry that is not interpreted: [`Self::label`]'s flags under
-    /// `CREATE_FROM_APP`'s opcode.
+    /// `CREATE_FROM_APP`'s opcode, but `CREATE_ARGV_ENV`. An app leader
+    /// takes no argv: procmgr records its entry on it, which
+    /// `QUERY_IDENTITY` answers, and the create's caps, the app's
+    /// directory, an interpreted entry's interpreter's, the charge node's
+    /// handle and the relay, then fill a message's four slots.
     #[must_use]
     pub const fn app_label(self) -> u64
     {
-        (self.label() & !procmgr_labels::CREATE_APP_OPCODE_MASK) | procmgr_labels::CREATE_FROM_APP
+        (self.label() & !procmgr_labels::CREATE_APP_OPCODE_MASK & !procmgr_labels::CREATE_ARGV_ENV)
+            | procmgr_labels::CREATE_FROM_APP
     }
 
     /// The label of the `CREATE_FROM_APP` that creates an app leader from an
@@ -199,7 +204,9 @@ mod tests
     // flag on a boot session's create, which carries no relay cap; an app
     // leader's create under another opcode, without the program leader's
     // flags, with a flag CREATE_FROM_APP refuses, or with the interpreter
-    // flag its entry does not call for.
+    // flag its entry does not call for; an app leader's create asking more
+    // caps than a message carries, as an interpreted entry's with an argv
+    // and a relay does.
     #[test]
     fn the_leader_label_carries_what_the_profile_and_the_opener_ask()
     {
@@ -229,13 +236,36 @@ mod tests
         );
         assert_eq!(
             app & !procmgr_labels::CREATE_APP_OPCODE_MASK,
-            both.label() & !procmgr_labels::CREATE_APP_OPCODE_MASK
+            both.label()
+                & !procmgr_labels::CREATE_APP_OPCODE_MASK
+                & !procmgr_labels::CREATE_ARGV_ENV
         );
         assert_eq!(app & procmgr_labels::CREATE_APP_REFUSED, 0);
         assert_eq!(
             both.interpreted_app_label(),
             app | procmgr_labels::CREATE_APP_INTERPRETER
         );
+        // The caps the label's flags call for: the app's directory, then one
+        // for each flag that takes a cap of its own.
+        let caps = |label: u64| {
+            [
+                procmgr_labels::CREATE_APP_INTERPRETER,
+                procmgr_labels::CREATE_CHARGE_NODE,
+                procmgr_labels::CREATE_ARGV_ENV,
+                procmgr_labels::CREATE_DEATH_RELAY,
+            ]
+            .into_iter()
+            .filter(|&flag| label & flag != 0)
+            .count()
+            .saturating_add(1)
+        };
+        for options in [plain, both]
+        {
+            for label in [options.app_label(), options.interpreted_app_label()]
+            {
+                assert!(caps(label) <= syscall_abi::MSG_CAP_SLOTS_MAX);
+            }
+        }
         let lowest = LeaderCreate {
             priority: 0,
             ..plain

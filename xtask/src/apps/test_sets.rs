@@ -50,6 +50,10 @@ pub const PROGRAM_SOURCE: &str = "system/tests/fixtures/programs/program-modes";
 /// beside [`PROGRAM_SOURCE`].
 pub const LEADER_SOURCE: &str = "system/tests/fixtures/programs/leader";
 
+/// The installed programs the test apps copy, relative to the sysroot: the
+/// test sets are written only into a sysroot that installs every one.
+pub const SOURCES: [&str; 2] = [PROGRAM_SOURCE, LEADER_SOURCE];
+
 /// The version every test app's seal carries.
 const VERSION: &str = "1";
 
@@ -377,9 +381,9 @@ impl Signing<'_>
 }
 
 /// Write every test set into the sysroot at `sysroot`, signed by `signer`
-/// for `arch`; returns how many sets were written. With no installed
-/// `program-modes` (a build of some components alone) the test sets are
-/// removed and none is written.
+/// for `arch`; returns how many sets were written. Without every program of
+/// [`SOURCES`] installed (a build of some components alone) the test sets
+/// are removed and none is written.
 ///
 /// # Errors
 ///
@@ -387,8 +391,7 @@ impl Signing<'_>
 pub fn pack_test_sets(signer: &Signer, sysroot: &Path, arch: Arch) -> Result<usize>
 {
     let dir = sysroot.join(tests_dir());
-    let source = sysroot.join(PROGRAM_SOURCE);
-    if !source.is_file()
+    if !SOURCES.iter().all(|source| sysroot.join(source).is_file())
     {
         if dir.exists()
         {
@@ -396,6 +399,7 @@ pub fn pack_test_sets(signer: &Signer, sysroot: &Path, arch: Arch) -> Result<usi
         }
         return Ok(0);
     }
+    let source = sysroot.join(PROGRAM_SOURCE);
     let bytes = fs::read(&source).with_context(|| format!("reading {}", source.display()))?;
     let body = signing::body_of(&bytes)?.to_vec();
     let leader_source = sysroot.join(LEADER_SOURCE);

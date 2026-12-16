@@ -191,9 +191,9 @@ pub fn create_process(
 /// Create the app leader `answer` names, from its app's store directory
 /// `directory` and, for an interpreted entry, its interpreter's
 /// `interpreter`, on the session creator `creator` (`CREATE_FROM_APP`),
-/// suspended, contained and charged to `node`, its argv the entry's name,
-/// with the options `options` (`LeaderCreate::app_label`) and, when they ask
-/// for one, the death relay `relay`. Every cap given is moved to procmgr or
+/// suspended, contained and charged to `node`, with no argv, with the
+/// options `options` (`LeaderCreate::app_label`) and, when they ask for
+/// one, the death relay `relay`. Every cap given is moved to procmgr or
 /// deleted. Its launcher handle, or the code `CREATE_FAILED` carries.
 #[inline(never)]
 #[expect(
@@ -219,13 +219,6 @@ pub fn create_from_app(
         }
         code
     };
-    let mut blob = answer.entry.to_vec();
-    blob.push(0);
-    let Ok(Some(argv)) = std::os::seraph::process::ArgvEnvCap::new(&blob, 1, b"", 0)
-    else
-    {
-        return Err(unmade(0));
-    };
     let Ok(charge) = syscall::cap_derive(node, syscall::RIGHTS_ALL)
     else
     {
@@ -239,8 +232,8 @@ pub fn create_from_app(
     {
         options.app_label()
     };
-    let builder = IpcMessage::builder(label).words(0, &argv.header_words());
-    let Some(builder) = procmgr_labels::with_app_target(builder, label, &answer.target())
+    let Some(builder) =
+        procmgr_labels::with_app_target(IpcMessage::builder(label), label, &answer.target())
     else
     {
         let _ = syscall::cap_delete(charge);
@@ -248,14 +241,15 @@ pub fn create_from_app(
     };
     // The tail caps in the order procmgr reads them: the directory, the
     // interpreter's when the entry is interpreted, the charge node's handle,
-    // the argv/env cap, the relay last when there is one.
+    // the relay last when there is one; at most four, which a message
+    // carries (`LeaderCreate::app_label`).
     let builder = builder.cap(directory);
     let builder = match interpreter
     {
         Some(cap) => builder.cap(cap),
         None => builder,
     };
-    let builder = builder.cap(charge).cap(argv.cap());
+    let builder = builder.cap(charge);
     let mut req = if options.relay
     {
         builder.cap(relay)
@@ -276,7 +270,6 @@ pub fn create_from_app(
             || None,
         )
     };
-    argv.settle(reply.as_ref().map_or(0, |r| r.label));
     // The caps of the last attempt, as `create_process` says.
     for &cap in req.caps()
     {

@@ -309,6 +309,33 @@ fn packed_sysroot(dir: &Path, signer: &Signer) -> (BTreeMap<String, Vec<u8>>, BT
     volume_of(&sysroot)
 }
 
+// Defect caught: the pack failing, or writing test sets, on a sysroot that
+// installs one of the programs the test apps copy but not the other, as a
+// build of some components alone does; a test set kept there from an earlier
+// pack; or the image check asking for the sets the pack did not write.
+#[test]
+fn a_sysroot_without_every_test_program_holds_no_test_set()
+{
+    let dir = scratch("test-sets-partial");
+    let signer = signer(&dir.join("keys"), Arch::Riscv64);
+    let sysroot = dir.join("sysroot");
+    for source in test_sets::SOURCES
+    {
+        packed_sysroot(&dir, &signer);
+        fs::remove_file(sysroot.join(source)).unwrap();
+        assert_eq!(
+            test_sets::pack_test_sets(&signer, &sysroot, Arch::Riscv64).unwrap(),
+            0
+        );
+        let (files, dirs) = volume_of(&sysroot);
+        assert!(
+            !files.contains_key(TestSet::Fixtures.set_path()),
+            "a test set kept without {source}"
+        );
+        checked(&files, &dirs, Fixtures::All).unwrap();
+    }
+}
+
 /// The image check of `files` and `dirs` as an image holding every set.
 fn checked(
     files: &BTreeMap<String, Vec<u8>>,

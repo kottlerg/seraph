@@ -29,7 +29,10 @@ use core::prelude::rust_2024::*;
 
 use crate::badge::{Badge, Kind, Rights};
 use crate::gate::{Admitted, BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
-use crate::procmgr_labels::{APP_DIGEST_WORDS, APP_TARGET_MAX_WORDS, AppTarget};
+use crate::procmgr_labels::{
+    APP_DIGEST_WORDS, APP_TARGET_MAX_WORDS, AppTarget, CREATE_APP_ENTRY_MAX,
+    CREATE_APP_IDENTIFIER_MAX,
+};
 use crate::{IpcMessage, MSG_DATA_WORDS_MAX, ns_labels, viewd_errors};
 
 /// The kind of a node cap on the namespace endpoint: kind 0, which every
@@ -90,6 +93,21 @@ pub const INIT: u64 = 1;
 /// the one its set names, `IO_ERROR` when the store cannot be read. Specified
 /// in `services/viewd/docs/ipc-interface.md` § `RESOLVE_COMMAND`.
 pub const RESOLVE_COMMAND: u64 = 2;
+/// Resolve an entry of an app the session's sets hold, by the app's
+/// identifier and the entry's name, from a launcher's SEND ([`RESOLVER`]):
+/// how sessiond finds the row of an app leader.
+///
+/// Request: a name block (`crate::with_name_block`) holding the identifier,
+/// 1 to `procmgr_labels::CREATE_APP_IDENTIFIER_MAX` bytes, then one holding
+/// the entry's name, 1 to `procmgr_labels::CREATE_APP_ENTRY_MAX` bytes, and
+/// nothing after them. Reply as [`RESOLVE_COMMAND`]'s, a hidden entry
+/// answered as any other: the answer grants no create, which procmgr decides
+/// on the creator. `INVALID_ARGUMENT` for a request [`decode_resolve_app`]
+/// refuses, `NOT_INIT` before [`INIT`], `NOT_FOUND` for an identifier the
+/// view's apps do not hold or an entry its seal does not hold,
+/// `SEAL_MISMATCH` and `IO_ERROR` as for [`RESOLVE_COMMAND`]. Specified in
+/// `services/viewd/docs/ipc-interface.md` § `RESOLVE_APP`.
+pub const RESOLVE_APP: u64 = 3;
 
 /// [`INIT`] flag: the view holds a read-only `/system` (the operator option,
 /// `docs/filesystem-layout.md` § Session view).
@@ -114,6 +132,10 @@ pub const COMMAND_NAME_MAX: usize = 255;
 pub const INIT_MAX_WORDS: usize = 2 + SETS_MAX * (1 + SET_PATH_MAX.div_ceil(8));
 /// The most data words of a [`RESOLVE_COMMAND`].
 pub const RESOLVE_MAX_WORDS: usize = 1 + COMMAND_NAME_MAX.div_ceil(8);
+/// The most data words of a [`RESOLVE_APP`]: the identifier's and the
+/// entry's name blocks at their longest.
+pub const RESOLVE_APP_MAX_WORDS: usize =
+    2 + CREATE_APP_IDENTIFIER_MAX.div_ceil(8) + CREATE_APP_ENTRY_MAX.div_ceil(8);
 /// The data words of a [`RESOLVE_COMMAND`] reply at its longest: the flags
 /// and the app block.
 pub const RESOLVE_REPLY_MAX_WORDS: usize = 1 + APP_TARGET_MAX_WORDS;
@@ -121,6 +143,7 @@ pub const RESOLVE_REPLY_MAX_WORDS: usize = 1 + APP_TARGET_MAX_WORDS;
 const _: () = core::assert!(
     INIT_MAX_WORDS <= MSG_DATA_WORDS_MAX
         && RESOLVE_MAX_WORDS <= MSG_DATA_WORDS_MAX
+        && RESOLVE_APP_MAX_WORDS <= MSG_DATA_WORDS_MAX
         && RESOLVE_REPLY_MAX_WORDS <= MSG_DATA_WORDS_MAX
 );
 
@@ -154,6 +177,8 @@ pub enum ViewOp
     Init,
     /// [`RESOLVE_COMMAND`].
     Resolve,
+    /// [`RESOLVE_APP`].
+    ResolveApp,
 }
 
 impl ViewOp
@@ -166,7 +191,7 @@ impl ViewOp
         match self
         {
             Self::Lookup | Self::Stat | Self::Readdir | Self::Forward => Endpoint::Namespace,
-            Self::Init | Self::Resolve => Endpoint::Request,
+            Self::Init | Self::Resolve | Self::ResolveApp => Endpoint::Request,
         }
     }
 }
@@ -195,7 +220,7 @@ const fn node(op: ViewOp, opcode: u64, mask: u64, words: Count) -> Row<ViewOp>
 
 /// The rows of [`TABLE`]. A node cap's rights are the namespace protocol's,
 /// which `namespace_protocol` checks itself, so no row asks for a right.
-const ROWS: [Row<ViewOp>; 6] = [
+const ROWS: [Row<ViewOp>; 7] = [
     node(ViewOp::Lookup, ns_labels::NS_LOOKUP, WALK_MASK, WALK_WORDS),
     node(
         ViewOp::Stat,
@@ -233,6 +258,15 @@ const ROWS: [Row<ViewOp>; 6] = [
         words: Count::between(2, RESOLVE_MAX_WORDS as u8),
         caps: Count::exactly(0),
     },
+    Row {
+        op: ViewOp::ResolveApp,
+        opcode: RESOLVE_APP,
+        mask: WHOLE_LABEL,
+        kind: RESOLVER,
+        rights: Need::Nothing,
+        words: Count::between(4, RESOLVE_APP_MAX_WORDS as u8),
+        caps: Count::exactly(0),
+    },
 ];
 
 /// The table the view service checks every request on both its endpoints
@@ -240,13 +274,14 @@ const ROWS: [Row<ViewOp>; 6] = [
 pub const TABLE: Table<ViewOp, BadgeLayout> = Table::new(&ROWS);
 
 /// Every label of [`TABLE`].
-pub const LABELS: [u64; 6] = [
+pub const LABELS: [u64; 7] = [
     ns_labels::NS_LOOKUP,
     ns_labels::NS_STAT,
     ns_labels::NS_READDIR,
     ns_labels::NS_FORWARD,
     INIT,
     RESOLVE_COMMAND,
+    RESOLVE_APP,
 ];
 
 const _: () = core::assert!(
@@ -466,6 +501,58 @@ pub fn resolve_message(name: &[u8]) -> Option<IpcMessage>
     .map(crate::IpcMessageBuilder::build)
 }
 
+/// Read a [`RESOLVE_APP`] the gate admitted: the identifier and the
+/// entry's name, in place.
+///
+/// # Errors
+///
+/// `viewd_errors::INVALID_ARGUMENT` for an identifier that is not a name
+/// block of 1 to `CREATE_APP_IDENTIFIER_MAX` bytes, an entry name that is not
+/// one of 1 to `CREATE_APP_ENTRY_MAX` bytes after it, or a word after them.
+pub fn decode_resolve_app<'a>(
+    admitted: &'a Admitted<'_, ViewOp>,
+) -> Result<(&'a [u8], &'a [u8]), u64>
+{
+    let (identifier, next) =
+        block_at(admitted, 0, CREATE_APP_IDENTIFIER_MAX).ok_or(viewd_errors::INVALID_ARGUMENT)?;
+    match block_at(admitted, next, CREATE_APP_ENTRY_MAX)
+    {
+        Some((entry, end)) if end == admitted.words().len() => Ok((identifier, entry)),
+        _ => Err(viewd_errors::INVALID_ARGUMENT),
+    }
+}
+
+/// The message of a [`RESOLVE_APP`] of the entry `entry` of the app
+/// `identifier`; `None` when either is empty or longer than its bound.
+#[must_use]
+#[expect(
+    clippy::large_stack_frames,
+    reason = "the builder's moves between its steps hold several copies of the message (568 B \
+              each) at once; on its caller's stack, 32 KiB at the smallest (a std process's main \
+              thread)"
+)]
+pub fn resolve_app_message(identifier: &[u8], entry: &[u8]) -> Option<IpcMessage>
+{
+    if identifier.is_empty()
+        || identifier.len() > CREATE_APP_IDENTIFIER_MAX
+        || entry.is_empty()
+        || entry.len() > CREATE_APP_ENTRY_MAX
+    {
+        return None;
+    }
+    // The entry's block follows the identifier's length word and its bytes,
+    // the same layout `crate::with_name_block` writes.
+    let at = identifier.len().div_ceil(8).saturating_add(1);
+    Some(
+        IpcMessage::builder(RESOLVE_APP)
+            .word(0, identifier.len() as u64)
+            .bytes(1, identifier)
+            .word(at, entry.len() as u64)
+            .bytes(at.saturating_add(1), entry)
+            .build(),
+    )
+}
+
 /// The data words of a [`RESOLVE_COMMAND`] reply: whether the entry is
 /// interpreted, then the app block `CREATE_FROM_APP` takes for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -589,18 +676,21 @@ mod proofs
     //! (`crate::property::viewd_replies_hold`) and of a `RESOLVE_COMMAND`'s
     //! round trip (`crate::property::viewd_resolve_round_trip_holds`), each
     //! on every input up to the bounds its harness states. An `INIT`'s round
-    //! trip (`crate::property::viewd_init_round_trip_holds`) lies outside
-    //! them: a harness of two one-word set paths passes the 12 GiB memory
-    //! limit. The in-place harness proves every `INIT` the decoder reads, and
-    //! the property's fuzz target and the host tests check the round trip.
+    //! trip (`crate::property::viewd_init_round_trip_holds`) and a
+    //! `RESOLVE_APP`'s (`crate::property::viewd_resolve_app_round_trip_holds`)
+    //! lie outside them: a harness of two one-word set paths, or of an
+    //! identifier of up to two words and an entry name of one byte, passes
+    //! the 12 GiB memory limit. The in-place harness proves every `INIT` and
+    //! `RESOLVE_APP` the decoders read, and the properties' fuzz target and
+    //! the host tests check the round trips.
 
     use crate::property;
 
     /// Any request of up to eight words, on any label and badge, is decided
     /// by the table's rows, admitted only on its endpoint's kind, and read in
     /// place or refused with `INVALID_ARGUMENT`: eight words reach an `INIT`
-    /// of three one-word set paths, a name of up to 56 bytes, and every
-    /// refusal. The longest loop is the harness's fill of the 8 words, so an
+    /// of three one-word set paths, a name of up to 56 bytes, a `RESOLVE_APP`
+    /// of one-word names, and every refusal. The longest loop is the harness's fill of the 8 words, so an
     /// unwind bound of 9 covers it.
     #[kani::proof]
     #[kani::unwind(9)]
@@ -694,9 +784,13 @@ mod tests
         assert_eq!(admit(&resolve, RESOLVER_BADGE), Ok(ViewOp::Resolve));
         assert_eq!(admit(&resolve, node_badge()), Err(Refusal::WrongKind));
         assert_eq!(admit(&resolve, SESSIOND_BADGE), Err(Refusal::WrongKind));
+        let resolve_app = resolve_app_message(b"a.b", b"c").unwrap();
+        assert_eq!(admit(&resolve_app, RESOLVER_BADGE), Ok(ViewOp::ResolveApp));
+        assert_eq!(admit(&resolve_app, node_badge()), Err(Refusal::WrongKind));
+        assert_eq!(admit(&resolve_app, SESSIOND_BADGE), Err(Refusal::WrongKind));
         for op in ROWS.map(|row| row.op)
         {
-            let on_request = matches!(op, ViewOp::Init | ViewOp::Resolve);
+            let on_request = matches!(op, ViewOp::Init | ViewOp::Resolve | ViewOp::ResolveApp);
             assert_eq!(op.endpoint() == Endpoint::Request, on_request, "{op:?}");
         }
     }
@@ -809,6 +903,43 @@ mod tests
         assert!(resolve_message(b"").is_none());
         assert!(resolve_message(&[b'a'; COMMAND_NAME_MAX + 1]).is_none());
         assert!(resolve_message(&[b'a'; COMMAND_NAME_MAX]).is_some());
+    }
+
+    // Defect caught: a RESOLVE_APP whose decode swaps or truncates the
+    // identifier and the entry, takes a word after the entry, or whose
+    // builder takes a name out of range.
+    #[test]
+    fn a_resolve_app_reads_both_names_exactly()
+    {
+        let (identifier, entry) = (&b"test.seraph.hidden"[..], &b"secret"[..]);
+        let msg = IpcMessage {
+            badge: RESOLVER_BADGE,
+            ..resolve_app_message(identifier, entry).unwrap()
+        };
+        let admitted = crate::gate::gate_with(&TABLE, &msg, |_| {}).unwrap();
+        assert_eq!(decode_resolve_app(&admitted), Ok((identifier, entry)));
+        let mut trailing = IpcMessage::builder(RESOLVE_APP)
+            .words(0, msg.words())
+            .word(msg.word_count(), 0)
+            .build();
+        trailing.badge = RESOLVER_BADGE;
+        let admitted = crate::gate::gate_with(&TABLE, &trailing, |_| {}).unwrap();
+        assert_eq!(
+            decode_resolve_app(&admitted),
+            Err(viewd_errors::INVALID_ARGUMENT)
+        );
+        assert_eq!(admit(&msg, SESSIOND_BADGE), Err(Refusal::WrongKind));
+        assert!(resolve_app_message(b"", entry).is_none());
+        assert!(resolve_app_message(identifier, b"").is_none());
+        assert!(resolve_app_message(&[b'a'; CREATE_APP_IDENTIFIER_MAX + 1], entry).is_none());
+        assert!(resolve_app_message(identifier, &[b'a'; CREATE_APP_ENTRY_MAX + 1]).is_none());
+        assert!(
+            resolve_app_message(
+                &[b'a'; CREATE_APP_IDENTIFIER_MAX],
+                &[b'a'; CREATE_APP_ENTRY_MAX]
+            )
+            .is_some()
+        );
     }
 
     // Defect caught: a resolve answer whose app block a launcher cannot pass

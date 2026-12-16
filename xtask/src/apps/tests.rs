@@ -16,7 +16,7 @@ use objsig::{Certificate, RecordFailure, Refusal, Role, RoleSet, TrustStore, Usa
 use svctest_fixtures::apps::{self as catalogue, AppDefect, TestSet};
 
 use super::check::{Fault, Fixtures, Volume, check, faults};
-use super::test_sets::{self, PROGRAM_SOURCE};
+use super::test_sets::{self, LEADER_SOURCE, PROGRAM_SOURCE};
 use super::{
     AppSpec, EntrySpec, FileSpec, Layout, NoInterpreters, Packed, Row, Triple, app_directory,
     encode_set, pack, pack_image, seal,
@@ -286,7 +286,7 @@ fn volume_of(root: &Path) -> (BTreeMap<String, Vec<u8>>, BTreeSet<String>)
     (files, dirs)
 }
 
-/// A sysroot under `dir` with the program the test apps copy, packed with
+/// A sysroot under `dir` with the programs the test apps copy, packed with
 /// the image set and the test sets by `signer`.
 fn packed_sysroot(dir: &Path, signer: &Signer) -> (BTreeMap<String, Vec<u8>>, BTreeSet<String>)
 {
@@ -298,7 +298,9 @@ fn packed_sysroot(dir: &Path, signer: &Signer) -> (BTreeMap<String, Vec<u8>>, BT
         .copied()
         .chain((0..5000u32).map(|i| (i % 253) as u8))
         .collect();
-    fs::write(&program, body).unwrap();
+    fs::write(&program, &body).unwrap();
+    let leader: Vec<u8> = body.iter().copied().chain(*b"the leader").collect();
+    fs::write(sysroot.join(LEADER_SOURCE), leader).unwrap();
     pack_image(signer, &sysroot).unwrap();
     assert_eq!(
         test_sets::pack_test_sets(signer, &sysroot, Arch::Riscv64).unwrap(),

@@ -163,9 +163,12 @@ fn answer(
                 }
             }
         }
-        (ViewOp::Resolve, None) => reply.set_status(viewd_errors::NOT_INIT),
-        (ViewOp::Resolve, Some(viewd)) => resolve_into(admitted, viewd, ipc_buf, reply),
-        // `Endpoint::Request` holds only the two operations above.
+        (ViewOp::Resolve | ViewOp::ResolveApp, None) => reply.set_status(viewd_errors::NOT_INIT),
+        (ViewOp::Resolve | ViewOp::ResolveApp, Some(viewd)) =>
+        {
+            resolve_into(admitted, viewd, ipc_buf, reply);
+        }
+        // `Endpoint::Request` holds only the three operations above.
         (ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward, _) =>
         {
             reply.set(wrong_kind());
@@ -173,8 +176,8 @@ fn answer(
     }
 }
 
-/// Answer the `RESOLVE_COMMAND` `admitted` on `viewd`'s view into
-/// `reply`.
+/// Answer the `RESOLVE_COMMAND` or `RESOLVE_APP` `admitted` on `viewd`'s
+/// view into `reply`.
 #[inline(never)]
 fn resolve_into(
     admitted: &Admitted<'_, ViewOp>,
@@ -183,7 +186,16 @@ fn resolve_into(
     reply: &mut Reply,
 )
 {
-    match vl::decode_resolve(admitted).and_then(|name| resolve::resolve(viewd, name, ipc_buf))
+    let answer = if admitted.op() == ViewOp::ResolveApp
+    {
+        vl::decode_resolve_app(admitted)
+            .and_then(|(identifier, entry)| resolve::resolve_app(viewd, identifier, entry, ipc_buf))
+    }
+    else
+    {
+        vl::decode_resolve(admitted).and_then(|name| resolve::resolve(viewd, name, ipc_buf))
+    };
+    match answer
     {
         Ok(answer) => reply.set_or_delete_caps(answer),
         Err(code) => reply.set_status(code),

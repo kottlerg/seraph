@@ -8,6 +8,7 @@
 //! uses the calling thread's own IPC buffer ([`call`]), and none takes a lock.
 
 use ipc::procmgr_labels::{InterruptDefault, TreeRound};
+use ipc::viewd_labels::ResolveAnswer;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
 use sessiond_config::launch::{LeaderCreate, NO_MAX};
 use syscall_abi::SyscallError;
@@ -187,6 +188,306 @@ pub fn create_process(
     }
 }
 
+/// Create the app leader `answer` names, from its app's store directory
+/// `directory` and, for an interpreted entry, its interpreter's
+/// `interpreter`, on the session creator `creator` (`CREATE_FROM_APP`),
+/// suspended, contained and charged to `node`, its argv the entry's name,
+/// with the options `options` (`LeaderCreate::app_label`) and, when they ask
+/// for one, the death relay `relay`. Every cap given is moved to procmgr or
+/// deleted. Its launcher handle, or the code `CREATE_FAILED` carries.
+#[inline(never)]
+#[expect(
+    clippy::large_stack_frames,
+    reason = "clippy adds up each 576-byte message of the builder chains and calls without \
+              overlap; this is the open path, on a service thread, which runs only while memory \
+              is not critical"
+)]
+pub fn create_from_app(
+    creator: u64,
+    answer: &ResolveAnswer<'_>,
+    (directory, interpreter): (u64, Option<u64>),
+    node: u64,
+    relay: u64,
+    options: LeaderCreate,
+) -> Result<u64, u64>
+{
+    let given = [Some(directory), interpreter, (relay != 0).then_some(relay)];
+    let unmade = |code: u64| {
+        for cap in given.into_iter().flatten()
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+        code
+    };
+    let mut blob = answer.entry.to_vec();
+    blob.push(0);
+    let Ok(Some(argv)) = std::os::seraph::process::ArgvEnvCap::new(&blob, 1, b"", 0)
+    else
+    {
+        return Err(unmade(0));
+    };
+    let Ok(charge) = syscall::cap_derive(node, syscall::RIGHTS_ALL)
+    else
+    {
+        return Err(unmade(0));
+    };
+    let label = if answer.interpreted
+    {
+        options.interpreted_app_label()
+    }
+    else
+    {
+        options.app_label()
+    };
+    let builder = IpcMessage::builder(label).words(0, &argv.header_words());
+    let Some(builder) = procmgr_labels::with_app_target(builder, label, &answer.target())
+    else
+    {
+        let _ = syscall::cap_delete(charge);
+        return Err(unmade(0));
+    };
+    // The tail caps in the order procmgr reads them: the directory, the
+    // interpreter's when the entry is interpreted, the charge node's handle,
+    // the argv/env cap, the relay last when there is one.
+    let builder = builder.cap(directory);
+    let builder = match interpreter
+    {
+        Some(cap) => builder.cap(cap),
+        None => builder,
+    };
+    let builder = builder.cap(charge).cap(argv.cap());
+    let mut req = if options.relay
+    {
+        builder.cap(relay)
+    }
+    else
+    {
+        builder
+    }
+    .build();
+    // procmgr may refuse the create BUSY, as `create_process` says.
+    // SAFETY: current_ipc_buf is the calling thread's registered IPC buffer
+    // page (`call`).
+    let reply = unsafe {
+        ipc::procmgr_busy::call(
+            creator,
+            &mut req,
+            std::os::seraph::current_ipc_buf(),
+            || None,
+        )
+    };
+    argv.settle(reply.as_ref().map_or(0, |r| r.label));
+    // The caps of the last attempt, as `create_process` says.
+    for &cap in req.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    let Ok(reply) = reply
+    else
+    {
+        return Err(0);
+    };
+    match (reply.label, reply.caps())
+    {
+        (procmgr_errors::SUCCESS, &[handle]) => Ok(handle),
+        (code, caps) =>
+        {
+            for &cap in caps
+            {
+                let _ = syscall::cap_delete(cap);
+            }
+            Err(
+                if code == procmgr_errors::SUCCESS
+                {
+                    0
+                }
+                else
+                {
+                    code
+                },
+            )
+        }
+    }
+}
+
+/// Install the view of the app leader `handle` names, before its start,
+/// through a view installer minted over it on the session creator
+/// `creator` (`MINT_VIEW_INSTALLER`, `INSTALL_VIEW`): its root a copy of
+/// `root`, its bundle `bundle`, which the install moves, and its granted
+/// table `grants`, each name with a copy of its capability; then commit it.
+/// The installer is deleted after, and `bundle` is gone whatever the
+/// outcome. procmgr's code of the first step it refused, or 0 for a step of
+/// sessiond's own; the caller destroys the leader on an error, which deletes
+/// what the install staged.
+#[inline(never)]
+pub fn install_view(
+    creator: u64,
+    handle: u64,
+    (root, bundle): (u64, u64),
+    grants: &[(&str, u64)],
+) -> Result<(), u64>
+{
+    let minted = copy(handle).and_then(|child| {
+        let reply = call_moving(
+            creator,
+            &IpcMessage::builder(procmgr_labels::MINT_VIEW_INSTALLER)
+                .cap(child)
+                .build(),
+        )?;
+        match (reply.label, reply.caps())
+        {
+            (procmgr_errors::SUCCESS, &[installer]) => Ok(installer),
+            (code, caps) => Err(refused(code, caps)),
+        }
+    });
+    let installer = match minted
+    {
+        Ok(installer) => installer,
+        Err(code) =>
+        {
+            let _ = syscall::cap_delete(bundle);
+            return Err(code);
+        }
+    };
+    let outcome = install_rounds(installer, handle, (root, bundle), grants);
+    let _ = syscall::cap_delete(installer);
+    outcome
+}
+
+/// [`install_view`]'s rounds on the installer `installer`: the open, the
+/// grants in windows of `INSTALL_GRANTS_MAX`, and the commit.
+fn install_rounds(
+    installer: u64,
+    handle: u64,
+    (root, bundle): (u64, u64),
+    grants: &[(&str, u64)],
+) -> Result<(), u64>
+{
+    let opened = match (copy(handle), copy(root))
+    {
+        (Ok(child), Ok(root)) =>
+        {
+            procmgr_labels::install_open(child, Some(root), None, Some(bundle))
+        }
+        (child, root) =>
+        {
+            for cap in [child.ok(), root.ok(), Some(bundle)].into_iter().flatten()
+            {
+                let _ = syscall::cap_delete(cap);
+            }
+            return Err(0);
+        }
+    };
+    install_round(installer, &opened)?;
+    for window in grants.chunks(procmgr_labels::INSTALL_GRANTS_MAX)
+    {
+        let mut names: [&[u8]; procmgr_labels::INSTALL_GRANTS_MAX] =
+            [&[]; procmgr_labels::INSTALL_GRANTS_MAX];
+        let mut caps = [0u64; procmgr_labels::INSTALL_GRANTS_MAX];
+        let mut made = 0usize;
+        for ((name, original), (name_slot, cap_slot)) in
+            window.iter().zip(names.iter_mut().zip(caps.iter_mut()))
+        {
+            let Ok(copied) = syscall::cap_derive(*original, syscall::RIGHTS_ALL)
+            else
+            {
+                break;
+            };
+            *name_slot = name.as_bytes();
+            *cap_slot = copied;
+            made = made.saturating_add(1);
+        }
+        let caps = caps.get(..made).unwrap_or_default();
+        let msg = (made == window.len())
+            .then(|| copy(handle).ok())
+            .flatten()
+            .and_then(|child| {
+                let msg = procmgr_labels::install_grants(
+                    child,
+                    names.get(..made).unwrap_or_default(),
+                    caps,
+                );
+                if msg.is_none()
+                {
+                    let _ = syscall::cap_delete(child);
+                }
+                msg
+            });
+        let Some(msg) = msg
+        else
+        {
+            for &cap in caps
+            {
+                let _ = syscall::cap_delete(cap);
+            }
+            return Err(0);
+        };
+        install_round(installer, &msg)?;
+    }
+    let child = copy(handle)?;
+    install_round(
+        installer,
+        &procmgr_labels::install_step(child, procmgr_labels::INSTALL_COMMIT),
+    )
+}
+
+/// Send the `INSTALL_VIEW` round `msg` on `installer`, whose caps it moves;
+/// procmgr's code when it refused the round, or 0 when the call failed.
+fn install_round(installer: u64, msg: &IpcMessage) -> Result<(), u64>
+{
+    let reply = call_moving(installer, msg)?;
+    match (reply.label, reply.caps())
+    {
+        (procmgr_errors::SUCCESS, &[]) => Ok(()),
+        (code, caps) => Err(refused(code, caps)),
+    }
+}
+
+/// Call `ep` with `msg`, whose caps the call moves: those a call that failed
+/// left here are deleted, a moved cap's handle being stale, whose delete the
+/// kernel refuses, and none the reply carries. The reply, or 0 when the call
+/// failed.
+fn call_moving(ep: u64, msg: &IpcMessage) -> Result<IpcMessage, u64>
+{
+    let reply = call(ep, msg);
+    let kept = reply.as_ref().map_or(&[][..], IpcMessage::caps);
+    for &cap in msg.caps()
+    {
+        if !kept.contains(&cap)
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+    }
+    reply.map_err(|_| 0)
+}
+
+/// The code of a reply labelled `code` that did not carry what its request
+/// asks, its caps `caps` deleted: `code`, or 0 for a `SUCCESS` of the wrong
+/// shape.
+fn refused(code: u64, caps: &[u64]) -> u64
+{
+    for &cap in caps
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    if code == procmgr_errors::SUCCESS
+    {
+        0
+    }
+    else
+    {
+        code
+    }
+}
+
+/// A copy of the handle or node capability `cap` for one request, which the
+/// request moves; 0, the code of a step of sessiond's own, when it cannot be
+/// made.
+fn copy(cap: u64) -> Result<u64, u64>
+{
+    syscall::cap_derive(cap, syscall::RIGHTS_EP_SEND).map_err(|_| 0u64)
+}
+
 /// `OBSERVE` on the leader `handle` names: procmgr posts each stop,
 /// continue and the end of the leader to the queue `queue`, an
 /// `ObserverEvent` each, tagged `key`. A refusal is `InvalidArgument`,
@@ -277,11 +578,6 @@ pub fn configure_creator(handle: u64, endpoint: u64, rounds: u32) -> Result<(), 
 /// from `root`, so its revoke ends the copy, and no cwd, then
 /// `START_PROCESS`; the code `CREATE_FAILED` carries on a failure.
 #[inline(never)]
-#[expect(
-    clippy::large_stack_frames,
-    reason = "clippy adds up each 576-byte message of the builder chains and calls without \
-              overlap; this is the open path, on a service thread"
-)]
 pub fn configure_and_start(handle: u64, root: u64) -> Result<(), u64>
 {
     let root = syscall::cap_derive(root, syscall::RIGHTS_EP_SEND).map_err(|_| 0u64)?;
@@ -297,6 +593,14 @@ pub fn configure_and_start(handle: u64, root: u64) -> Result<(), u64>
     {
         return Err(reply.label);
     }
+    start(handle)
+}
+
+/// `START_PROCESS` on the leader `handle` names; the code `CREATE_FAILED`
+/// carries on a failure.
+#[inline(never)]
+pub fn start(handle: u64) -> Result<(), u64>
+{
     let reply = call(handle, &IpcMessage::new(procmgr_labels::START_PROCESS)).map_err(|_| 0u64)?;
     if reply.label != procmgr_errors::SUCCESS
     {

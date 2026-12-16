@@ -667,6 +667,7 @@ dependencies = [
 name = "leader"
 version = "0.1.6"
 dependencies = [
+ "process-abi",
  "syscall",
  "syscall-abi",
 ]

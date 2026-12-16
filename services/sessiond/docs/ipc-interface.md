@@ -187,7 +187,7 @@ argument the nonce is an ordinary one.
 | `MEMORY_CRITICAL` (3) | memmgr's pressure level reads `CRITICAL`; the interface waits for it to change and asks again |
 | `TABLE_FULL` (4) | The interface holds `SESSIONS_PER_INTERFACE` sessions, or no slot is free to it and the table did not grow: an interface without `CONSOLE_AUTHORITY` takes a slot only while the free slots after it cover the `CONSOLE_RESERVE` slots kept for local consoles that no console session holds, and the table grows on demand unless the heap cannot hold the larger table |
 | `SHUTTING_DOWN` (8) | `END_SESSIONS` was received and no `RESUME_SESSIONS` after it: sessiond opens no session until the power-off or reset is found not to have taken effect; also when the shutdown step or the interface's end ended the session while it was being opened |
-| `CREATE_FAILED` (6) | A budget node or the leader was not made, vfsd refused the session's endpoint, its root or its owner's root, the view service was not made or did not answer `INIT` within `INIT_TIMEOUT_MS`, or procmgr refused to mark the leader a job root; `data[0]` is memmgr's, vfsd's or procmgr's error, or 0 for a step of sessiond's own (the lookup of the leader's binary, a derivation, the leader's or the view service's observation, the view service's start, the funding of sessiond's `CSpace`) |
+| `CREATE_FAILED` (6) | A budget node or the leader was not made, vfsd refused the session's endpoint, its root or its owner's root, the view service was not made or did not answer `INIT` within `INIT_TIMEOUT_MS`, the view service refused an app leader's `RESOLVE_APP` or did not answer it within `RESOLVE_TIMEOUT_MS`, procmgr refused an app leader's view install (`MINT_VIEW_INSTALLER`, `INSTALL_VIEW`), or procmgr refused to mark the leader a job root; `data[0]` is memmgr's, vfsd's, the view service's or procmgr's error, or 0 for a step of sessiond's own (the lookup of the leader's binary, a derivation, the leader's or the view service's observation, the view service's start, the funding of sessiond's `CSpace`) |
 
 On every refusal no leader exists: the relay is deleted, or posted when a leader was made and
 destroyed again because its death could not be watched.
@@ -221,8 +221,9 @@ destroyed again because its death could not be watched.
 | `data[0]` | The interface's nonce |
 | `data[1]` | The session's key |
 
-sessiond sends the leader procmgr's `CONFIGURE_NAMESPACE` with the root of the session's view, which
-its view service's `INIT` answered, and no working directory, then `START_PROCESS`.
+sessiond sends a program leader procmgr's `CONFIGURE_NAMESPACE` with the root of the session's view,
+which its view service's `INIT` answered, and no working directory, then `START_PROCESS`. An app
+leader's view was installed at its create (`OPEN_SESSION`), so it is sent `START_PROCESS` alone.
 
 | Reply | When |
 |---|---|

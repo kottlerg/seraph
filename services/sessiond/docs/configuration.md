@@ -14,7 +14,7 @@ through procmgr's verified read, which hands it the body once the signature and 
 the crate decodes the body. Validation at load is the decoders' refusals below,
 `policy::check_profile`, the rule that spans a profile and image policy, and the rules that span
 the set of profiles (§ The set of profiles), with sessiond's own refusal of a profile whose leader
-is an app ([services/sessiond/README.md](../README.md) § Profiles).
+is an app but that names no set ([services/sessiond/README.md](../README.md) § Profiles).
 
 ---
 

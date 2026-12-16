@@ -78,8 +78,10 @@ pub const fn bounds_view(memory_max: Option<u64>, services_share: Option<u64>) -
     }
 }
 
-/// The options of the `CREATE_FROM_FILE` that creates a program leader, or
-/// a session's view service, on the session creator.
+/// The options of the create of a session's leader, or its view service, on
+/// the session creator: the `CREATE_FROM_FILE` of a program
+/// ([`Self::label`]) or the `CREATE_FROM_APP` of an app's entry
+/// ([`Self::app_label`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LeaderCreate
 {
@@ -117,6 +119,24 @@ impl LeaderCreate
             label |= procmgr_labels::CREATE_PRIVATE_IMAGE;
         }
         label
+    }
+
+    /// The label of the `CREATE_FROM_APP` that creates an app leader from an
+    /// entry that is not interpreted: [`Self::label`]'s flags under
+    /// `CREATE_FROM_APP`'s opcode.
+    #[must_use]
+    pub const fn app_label(self) -> u64
+    {
+        (self.label() & !procmgr_labels::CREATE_APP_OPCODE_MASK) | procmgr_labels::CREATE_FROM_APP
+    }
+
+    /// The label of the `CREATE_FROM_APP` that creates an app leader from an
+    /// interpreted entry: [`Self::app_label`]'s, with
+    /// `CREATE_APP_INTERPRETER`.
+    #[must_use]
+    pub const fn interpreted_app_label(self) -> u64
+    {
+        self.app_label() | procmgr_labels::CREATE_APP_INTERPRETER
     }
 }
 
@@ -176,7 +196,10 @@ mod tests
 
     // Defect caught: a private-image profile's leader created shared, so its
     // session's processes share text with every other instance; a relay
-    // flag on a boot session's create, which carries no relay cap.
+    // flag on a boot session's create, which carries no relay cap; an app
+    // leader's create under another opcode, without the program leader's
+    // flags, with a flag CREATE_FROM_APP refuses, or with the interpreter
+    // flag its entry does not call for.
     #[test]
     fn the_leader_label_carries_what_the_profile_and_the_opener_ask()
     {
@@ -198,6 +221,20 @@ mod tests
         assert_eq!(
             both.label(),
             base | procmgr_labels::CREATE_PRIVATE_IMAGE | procmgr_labels::CREATE_DEATH_RELAY
+        );
+        let app = both.app_label();
+        assert_eq!(
+            app & procmgr_labels::CREATE_APP_OPCODE_MASK,
+            procmgr_labels::CREATE_FROM_APP
+        );
+        assert_eq!(
+            app & !procmgr_labels::CREATE_APP_OPCODE_MASK,
+            both.label() & !procmgr_labels::CREATE_APP_OPCODE_MASK
+        );
+        assert_eq!(app & procmgr_labels::CREATE_APP_REFUSED, 0);
+        assert_eq!(
+            both.interpreted_app_label(),
+            app | procmgr_labels::CREATE_APP_INTERPRETER
         );
         let lowest = LeaderCreate {
             priority: 0,

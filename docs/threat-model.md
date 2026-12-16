@@ -178,9 +178,9 @@ service executes as built, since procmgr verified it.
 - The view service checks every request on its two endpoints against one constant table,
   `viewd_labels::TABLE`, through the same gate before any handler runs: the namespace endpoint
   serves only the namespace protocol, and the request endpoint only `INIT`, on the badge of
-  sessiond's SEND, and `RESOLVE_COMMAND`, on a resolver's, so a request on the wrong endpoint is
-  refused `REQUEST_REFUSED`, and an `INIT` after one that succeeded is refused `ALREADY_INIT`
-  ([services/viewd/docs/ipc-interface.md](../services/viewd/docs/ipc-interface.md);
+  sessiond's SEND, and `RESOLVE_COMMAND` and `RESOLVE_APP`, on a resolver's, so a request on the
+  wrong endpoint is refused `REQUEST_REFUSED`, and an `INIT` after one that succeeded is refused
+  `ALREADY_INIT` ([services/viewd/docs/ipc-interface.md](../services/viewd/docs/ipc-interface.md);
   `services/viewd`).
 - sessiond answers the stop calls on a stop endpoint of its own, on which the only SENDs are those
   svcmgr's stop-source list hands a stop-authority holder, received by one thread that takes no
@@ -332,10 +332,11 @@ service executes as built, since procmgr verified it.
   function word, a `MINT_CLASS_SEND` request's class name, an input event word, the reason a
   `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's three tables, procmgr's
   app and handle tables, a filesystem driver's `ENDPOINT_TABLE` and the view service's
-  `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view service's decode of its `INIT` and
-  `RESOLVE_COMMAND` requests and sessiond's and a resolver's of their answers (`viewd_labels`), a
-  filesystem driver's decode of `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT`
-  (`fs_labels::decode_endpoint`) and vfsd's of their reply (`fs_labels::endpoint_reply`), and the
+  `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view service's decode of its `INIT`,
+  `RESOLVE_COMMAND` and `RESOLVE_APP` requests and sessiond's and a resolver's of their answers
+  (`viewd_labels`), a filesystem driver's decode of `FS_ADD_SESSION_ENDPOINT` and
+  `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's of their reply
+  (`fs_labels::endpoint_reply`), and the
   decoders inside the syscall wrappers: a creator's bootstrap round, its positional slots, its named
   entries and a child's request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's
   ready, class and DMA calls (`shared/ipc/src/devmgr_client.rs`,

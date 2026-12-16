@@ -388,15 +388,13 @@ std bindings see
 
 ## Views
 
-Implementation status: the view service, the session view, the view rules as the session view
-meets them and the forwarded entry (§ Cross-server entries) are built
-([services/viewd/README.md](../services/viewd/README.md)); while a leader is a program, sessiond
-installs the root the view service's `INIT` replies as the leader's, and the view service's install
-of an app leader's root through the view installer is built by
-[#2141](https://github.com/kottlerg/seraph/issues/2141). Launch views, the trees passed down a
-job and the working directory's rule are design intent, built by
-[#2144](https://github.com/kottlerg/seraph/issues/2144).
-Designation stays design intent for [#153](https://github.com/kottlerg/seraph/issues/153) (v0.6.0).
+Implementation status: the view service, the session view, the view rules as the session view meets
+them and the forwarded entry (§ Cross-server entries) are built
+([services/viewd/README.md](../services/viewd/README.md)), as is sessiond's install of the root the
+view service's `INIT` replies as the leader's (§ The leader's root below). Launch views, the trees
+passed down a job and the working directory's rule are design intent, built by
+[#2144](https://github.com/kottlerg/seraph/issues/2144). Designation stays design intent for
+[#153](https://github.com/kottlerg/seraph/issues/153) (v0.6.0).
 
 Each session's namespace is composed by its view service, a namespace server sessiond starts for
 the session ([session-supervision.md](session-supervision.md) § A session's services). The names a
@@ -435,9 +433,12 @@ session namespace holds and where each lies in storage are
   `NoReceiver` re-walks the held ancestor's path through the session's vfsd root and replaces the
   entry's capability; an absent mount answers absent.
 - **The leader's root.** sessiond hands the view service the session's storage, its sets and the
-  profile's view settings, a view installer scoped to the session's process tree, and the leader's
-  handle; the view service composes the session namespace and installs the leader's root before the
-  leader starts.
+  profile's view settings (`INIT`); the view service composes the session namespace and answers
+  its root, which sessiond installs as the leader's before the leader starts. A program leader's
+  comes through procmgr's `CONFIGURE_NAMESPACE`. An app leader is created after `INIT`, from the
+  answer to sessiond's `RESOLVE_APP` of its app and entry, and its view is installed at its create
+  through a view installer sessiond mints over it (`INSTALL_VIEW`): the root, the app's own tree in
+  the `bundle` slot, and by name sessiond's named capabilities and the view service's resolver.
 - **A launch view.** For each child launched from an app, the view service composes the child's
   view and installs it through procmgr's view installer (`INSTALL_VIEW`): the root, the working
   directory, the app's own tree in the `bundle` slot, and the granted capabilities by name.

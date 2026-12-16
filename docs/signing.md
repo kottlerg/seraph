@@ -1186,7 +1186,9 @@ the machine or by the local signer (§ Configuration, Local signer). Every file 
 the machine-configuration role under its install path. Its index is a directory index (§
 Configuration, Directory index) that carries a `sequence` and whose names are relative paths: one
 or more components in the canonical form of § Signed Attributes separated by single `/`, strictly
-ascending byte for byte, none the index itself; the names rule is `shared/objsig`'s. Image policy
+ascending byte for byte, none the index itself; the names rule is `shared/objsig`'s. A name whose
+install path, the statement's directory, `/` and the name, is longer than a signed name's 256 bytes
+names a file no signature can name, which no read verifies. Image policy
 names the roots whose statements a machine accepts (`machine-config = admit <root pin> ...`, and
 `admit local` for the `MACHINE_LOCAL` anchor, #2156), and two counts: `machine-config.trust`,
 the roots a statement's trust directory may give, and `owner-trust.trust`, an owner's.

@@ -238,6 +238,20 @@ fn procmgr_trust_phase(caps: &Caps)
         Err(procmgr_errors::NOT_IN_INDEX),
         "{PHASE}: READ_MEMBER of a name the index does not hold"
     );
+    for malformed in [
+        "/apps.set",
+        "trust//machine-test",
+        "trust/../apps.set",
+        "trust/",
+    ]
+    {
+        let refused = read_member(handle, malformed).map(drop);
+        assert_eq!(
+            refused,
+            Err(procmgr_errors::INVALID_ARGUMENT),
+            "{PHASE}: READ_MEMBER of {malformed}, not a relative path"
+        );
+    }
     expect_refused(
         &open(fixture::CONFIG_DIR, 1, &[other], "under another pin"),
         procmgr_errors::NOT_ADMITTED,

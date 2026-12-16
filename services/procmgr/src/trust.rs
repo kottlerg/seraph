@@ -568,8 +568,8 @@ fn verify_index(
 fn handle_read_member(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let caps = req.caps();
-    let request =
-        procmgr_labels::ReadMemberRequest::decode(req).filter(|request| !request.name.is_empty());
+    let request = procmgr_labels::ReadMemberRequest::decode(req)
+        .filter(|request| objsig::name_is_relative_path(request.name));
     let Some(request) = request
     else
     {

@@ -2049,17 +2049,21 @@ procmgr serves it as follows:
    start) and by `FILE_CAP_CALL_TIMEOUT_MS` (10 s); one that fails or goes unanswered fails the
    request with `IO_ERROR`, and one the deadline leaves no time for is not made.
 5. **The seal.** procmgr looks for the seal's verified root in its seal cache under (seal hash,
-   pin). On a miss it walks the directory to `seal`, reads it once into frames on the sender's
-   account as `READ_VERIFIED` reads a file (§ Label 31, step 3), and refuses an object of zero
-   bytes or past `process_table::app_read::SEAL_OBJECT_MAX` (about 160 KiB) with
-   `SIGNATURE_REFUSED`. A body whose SHA-512 is not the seal hash is refused with
+   pin, usage), the usage being the one the sender's anchors (the boot store and the sender's set)
+   give the pin's root (`objsig::root_usage`). On a miss it walks the directory to `seal`, reads it
+   once into frames on the sender's account as `READ_VERIFIED` reads a file (§ Label 31, step 3),
+   and refuses an object of zero bytes or past `process_table::app_read::SEAL_OBJECT_MAX` (about
+   160 KiB) with `SIGNATURE_REFUSED`. A body whose SHA-512 is not the seal hash is refused with
    `SEAL_MISMATCH`, before any record is read. procmgr then verifies the object in the app role
    under the pin ([docs/signing.md](../../../docs/signing.md) § Signature Policy in procmgr) under
    each identifier the trailer's records name in the app role over that body
-   (`process_table::app_read::seal_identifiers`), until one admits it; none admits it:
-   `SIGNATURE_REFUSED`, one warning logged per identifier tried. The verified root goes into the
-   cache, replacing the least recently used of its `SEAL_CACHE_LEN` (8) entries. The trust store
-   does not change while procmgr runs, so a cached root needs no second verification.
+   (`process_table::app_read::seal_identifiers`), against the boot store and the sender's set,
+   until one admits it; none admits it: `SIGNATURE_REFUSED`, one warning logged per identifier
+   tried. The verified root goes into the cache under that triple, replacing the least recently
+   used of its `SEAL_CACHE_LEN` (8) entries. A cached root is reused only for a reader whose anchors
+   give the pin's root the usage it verified under ([docs/signing.md](../../../docs/signing.md)
+   § Scopes), and neither the boot store nor a set changes while procmgr runs, so it needs no second
+   verification.
 6. **The line.** procmgr finds the path's line in the root, or in the sub-listing whose range holds
    it: `seal.<i>`, read once from the directory and checked against the root's reference
    (`objsig::app::Listing::open`). A sub-listing that differs from its reference is refused with
@@ -2159,12 +2163,14 @@ procmgr serves it as follows:
 4. **The child.** procmgr registers the child with memmgr and builds it as for `CREATE_PROCESS`;
    every read below is made into frames on the child's account, as `CREATE_FROM_FILE` reads its
    object.
-5. **The seal.** procmgr takes the seal's verified root from its seal cache under (seal hash, pin)
-   when the cached root's identifier is the request's; a cached root of another identifier is
+5. **The seal.** procmgr takes the seal's verified root from its seal cache under (seal hash, pin,
+   usage), the usage the child's anchors (the boot store and the set the child takes) give the pin's
+   root, when the cached root's identifier is the request's; a cached root of another identifier is
    refused with `SIGNATURE_REFUSED`. On a miss it reads the directory's `seal` once, as
    `READ_APP_FILE` does (§ Label 38, step 5): a body whose SHA-512 is not the seal hash is refused
-   with `SEAL_MISMATCH`, and an object that does not verify in the app role under the pin and the
-   request's identifier alone with `SIGNATURE_REFUSED`; the verified root goes into the cache.
+   with `SEAL_MISMATCH`, and an object that does not verify in the app role, against the boot store
+   and the child's set, under the pin and the request's identifier alone with `SIGNATURE_REFUSED`;
+   the verified root goes into the cache.
 6. **The entry.** The seal's entry of the request's name, else `NOT_IN_SEAL`. A hidden entry is
    refused with `UNAUTHORIZED` unless the creator's recorded identity is the app's, the same root
    pin and identifier, or the request came on a session creator carrying

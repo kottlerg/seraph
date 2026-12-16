@@ -67,8 +67,9 @@ pub fn name_is_component(name: &[u8]) -> bool
 /// statement's index names its files (`crate::index::Names::Statement`): 1 to
 /// [`NAME_MAX`] bytes of UTF-8, one or more components of
 /// [`name_is_install_path`] separated by single `/`, with no leading or
-/// trailing `/`. Joined to its statement's directory with one `/`, it is an
-/// install path.
+/// trailing `/`. Joined to its statement's directory with one `/`, it is the
+/// member's install path, which a signature can name only when the join is at
+/// most [`NAME_MAX`] bytes: a longer name is a member no read verifies.
 #[must_use]
 pub fn name_is_relative_path(name: &[u8]) -> bool
 {

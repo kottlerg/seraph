@@ -1219,7 +1219,8 @@ tree.
 statement under `/data/machine/config/` (`svctest_fixtures::statements`;
 [xtask/README.md](../../xtask/README.md) § Apps and sets) under the build root's pin among another,
 checks the `sequence` and the pin the reply carries, reads the machine set back through the handle,
-and checks the refusals of a name the index does not hold (`NOT_IN_INDEX`), of the statement under
+and checks the refusals of a name the index does not hold (`NOT_IN_INDEX`), of a name that is not a
+relative path (`INVALID_ARGUMENT`), of the statement under
 another pin alone (`NOT_ADMITTED`), of the unsigned statement under `/system/tests/statements/`
 (`SIGNATURE_REFUSED`), and of a third handle (`LIMIT`). Through the fixture's relay, charged to a
 sub-node of svctest's, `TRUST_EXTEND` is refused `LIMIT` through a handle whose machine count is 0

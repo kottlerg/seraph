@@ -28,6 +28,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod endpoints;
 pub mod grants;
 pub mod launch;
 pub mod policy;
@@ -114,6 +115,13 @@ pub enum ErrorKind
     /// A restart field on an interactive profile: sessiond restarts only a
     /// server session.
     RestartNotServer,
+    /// The profile's `uses` names an endpoint of the profile itself.
+    SelfUses,
+    /// A `clients.<profile>` list names `<profile>` itself.
+    SelfClient,
+    /// `endpoints` on an interactive profile: only a server session serves
+    /// declared endpoints.
+    EndpointsNotServer,
 }
 
 impl core::fmt::Display for Error
@@ -142,6 +150,9 @@ impl core::fmt::Display for Error
             }
             ErrorKind::ServerNotAtBoot => f.write_str("a server profile not started at boot"),
             ErrorKind::RestartNotServer => f.write_str("restart on an interactive profile"),
+            ErrorKind::SelfUses => f.write_str("the profile uses its own endpoint"),
+            ErrorKind::SelfClient => f.write_str("a profile admitted as its own client"),
+            ErrorKind::EndpointsNotServer => f.write_str("endpoints on an interactive profile"),
         }
     }
 }

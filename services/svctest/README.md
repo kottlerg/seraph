@@ -901,7 +901,14 @@ MiB, runs `crashme oom-hold 8192`, which reaches the node's max and dies, and it
 echoes and its view still serves. A leader of an interface registered under
 `sessiond_labels::SILENT_NONCE`, which takes no named rounds, echoes while another session runs and
 ends beside it, and its relay gives `EXIT_KILLED` no sooner than `LEADER_ROUND_DEADLINE_MS` after
-its open, its key `NO_CANDIDATE` after.
+its open, its key `NO_CANDIDATE` after. Two sessions of `echo-client`, whose profile uses the
+endpoint `echo` that the boot server `echo-server` declares and image policy admits it to, each call
+it and are answered with a badge of the client kind, right 0 alone and an identity of each its own;
+an operator session holds no SEND on it and no receive side; a copy of a client's SEND that it gave
+the server is alive while the client runs and dead once its session has ended; and a stop of
+`echo-server`, which has no restart, closes the endpoint: the other client's SEND is gone, a client
+opened before and started after holds its vfsd root and no SEND, and a client opened after holds
+none ([sessiond](../sessiond/README.md) § Server endpoints; `src/phases/session_endpoints.rs`).
 
 The phase's sessions are of the services layer's profiles, which svctest's interface opens by name
 as the interface `remote` of its image policy, its sessions of the `operator` profile unless a step

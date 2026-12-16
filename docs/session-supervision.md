@@ -47,12 +47,11 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 
 | Part | Issue |
 |---|---|
-| Server-session endpoints (§ Per-session endpoints) | #2137 |
 | The test profile, and the view service installing an app leader's root through procmgr's view installer (§ A session's services, § Profiles) | #2141 |
 | The view service installing each launched child's view (§ A session's services) | #2144 |
 | The recovery console and `persist = none` (§ Profiles) | #2142 |
 | The configuration reader and machine profiles, their owners in the owner registry, the reader as a stop candidate (§ The configuration reader, § Profiles, § Stop Sources) | #2156 |
-| Server sessions: an app or a hidden entry as a server's leader, its declared endpoints kept across its restarts, the slots reserved for those restarts, and those restarts held uncharged while owners' storage is lost (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
+| Server sessions: an app or a hidden entry as a server's leader, revoke-and-re-resolve of its declared endpoints, the slots reserved for its restarts, and those restarts held uncharged while owners' storage is lost (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
 | The session's log endpoint and the per-tree log source (§ Per-session endpoints) | #2159 |
 | Every leader an app (§ Sessions) | #2151 |
 | The hangup on an interface's death, its grace and detach (§ Session end) | #1235 (v0.3.0) |
@@ -290,7 +289,7 @@ session's end; no revoke waits on the server the endpoint reaches.
 | vfsd | sessiond, over vfsd's seed-only session-minter capability; vfsd charges its records for the session to a charge-only handle of the session's services node | every node capability the session's walks reach in vfsd's root: the owner's directory, the stores the profile's sets name, each space granted to the owner, and what the operator option exposes |
 | Each fs driver the session's walks reach | vfsd, the first time a walk of the session reaches the driver; at the driver's restart vfsd revokes it, so every capability minted on it fails closed, and creates a fresh one for the new driver | every node, open and filesystem-session capability for the session |
 | logd | sessiond, over logd's seed-only session-minter capability, with the owner, the profile's name and the origin class; a restarted logd, which serves a fresh table, is handed each live session's receive side and record again, so the endpoint and every log capability minted from it persist | nothing: procmgr mints each of the session's processes' log capability from the session's source (§ procmgr Mechanism) |
-| A server session's declared endpoints | sessiond, from the profile's `endpoints` | a SEND for each client session whose profile names the endpoint in `uses` and which image policy admits, badged with an identity sessiond draws for that (client, endpoint) pair, never reused within a boot |
+| A server session's declared endpoints | sessiond, from the profile's `endpoints`, one for the profile, at sessiond's start | a SEND for each client session whose profile names the endpoint in `uses` and which image policy admits, badged with the client kind, the rights the `uses` entry names and an identity sessiond draws for that (client, endpoint) pair, never reused within a boot ([services/sessiond/README.md](../services/sessiond/README.md) § Server endpoints) |
 | The view service | sessiond, both of the view service's endpoints apart: the namespace endpoint and the request endpoint | on the namespace endpoint, every node capability of the session namespace and every view's root; on the request endpoint, nothing: sessiond mints the leader's SEND on it, which resolves command names |
 
 - **Server sessions.** sessiond holds a declared endpoint's original for the server's profile,

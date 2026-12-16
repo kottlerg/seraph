@@ -6,7 +6,9 @@
 //! The rules that span the set of profiles sessiond took
 //! (services/sessiond/docs/configuration.md § The set of profiles): each
 //! profile a `requires` names is one of the set that starts at boot, and the
-//! requirements form no cycle; and the order in which sessiond starts the boot
+//! requirements form no cycle; each endpoint a `uses` names is declared by a
+//! taken profile, with every right the entry asks, to a client its owner or
+//! image policy admits; and the order in which sessiond starts the boot
 //! profiles, each after the ones it requires.
 //!
 //! The rules judge profiles each decoder took alone, and refuse a profile
@@ -14,6 +16,8 @@
 //! Nothing here allocates: the caller hands the slices the judgement is
 //! written to.
 
+use crate::endpoints::{Used, declared_entries, used_entries};
+use crate::policy::Policy;
 use crate::profile::{Profile, Start};
 use crate::value::tokens;
 
@@ -27,22 +31,30 @@ pub struct Member<'a>
     pub start: Start,
     /// Its `requires`, a names list its decoder took.
     requires: &'a str,
+    /// Its owner's identifier, compared byte for byte.
+    owner: &'a [u8],
+    /// Its `endpoints`, a list its decoder took, or empty.
+    endpoints: &'a str,
+    /// Its `uses`, a list its decoder took, or empty.
+    uses: &'a str,
 }
 
-impl<'a> From<&Profile<'a>> for Member<'a>
+impl<'a> Member<'a>
 {
-    fn from(profile: &Profile<'a>) -> Self
+    /// The member of `profile`, whose owner's identifier is `owner`.
+    #[must_use]
+    pub fn new(profile: &Profile<'a>, owner: &'a [u8]) -> Self
     {
         Self {
             name: profile.name,
             start: profile.start,
             requires: profile.requires,
+            owner,
+            endpoints: profile.endpoints,
+            uses: profile.uses,
         }
     }
-}
 
-impl<'a> Member<'a>
-{
     /// The profiles it requires.
     pub fn requires(&self) -> impl Iterator<Item = &'a str>
     {
@@ -61,6 +73,10 @@ pub enum Fault<'a>
     /// Its requirements lead back to it, or to a cycle of others: no order
     /// starts it after every profile it requires.
     Cycle,
+    /// It uses the named endpoint (`<profile>:<endpoint>`), which no taken
+    /// profile declares with every right the entry asks, or whose server
+    /// neither shares its owner nor admits it in image policy.
+    Uses(&'a str),
 }
 
 /// Judge the set `members`, writing the refusal of each member to its entry
@@ -71,11 +87,14 @@ pub enum Fault<'a>
 /// writing nothing, when `faults` or `order` is shorter than `members`.
 ///
 /// A member is refused with [`Fault::Requires`] when one profile it requires
-/// is not a taken boot member, and with [`Fault::Cycle`] when it starts at
-/// boot and no order places it; the refusal of one member may refuse those
-/// that require it, so the rules are applied again until none refuses more.
+/// is not a taken boot member, with [`Fault::Uses`] when one endpoint it
+/// uses is not served to it ([`serves`]), and with [`Fault::Cycle`] when it
+/// starts at boot and no order places it; the refusal of one member may refuse
+/// those that require it or use its endpoints, so the rules are applied again
+/// until none refuses more.
 pub fn check<'a>(
     members: &[Member<'a>],
+    policy: &Policy<'_>,
     faults: &mut [Option<Fault<'a>>],
     order: &mut [usize],
 ) -> Option<usize>
@@ -89,7 +108,13 @@ pub fn check<'a>(
     faults.fill(None);
     loop
     {
-        let mut refused = refuse_missing(members, faults);
+        // A refusal of either rule can refuse more by the other: both are
+        // applied until neither does, before any member is judged a cycle.
+        let mut refused = false;
+        while refuse_missing(members, faults) | refuse_unserved(members, policy, faults)
+        {
+            refused = true;
+        }
         let placed = place(members, faults, order);
         let placed_order = order.get(..placed).unwrap_or_default();
         for (index, (member, fault)) in members.iter().zip(faults.iter_mut()).enumerate()
@@ -146,6 +171,63 @@ fn refuse_missing<'a>(members: &[Member<'a>], faults: &mut [Option<Fault<'a>>]) 
     }
 }
 
+/// Whether the taken member `server` serves `client` the endpoint `used`
+/// names: `server` is the profile `used` names, declares the endpoint with
+/// every right `used` asks, and is of `client`'s owner or admits `client`
+/// in `policy` ([`Policy::admits`]).
+#[must_use]
+pub fn serves(
+    server: &Member<'_>,
+    client: &Member<'_>,
+    used: &Used<'_>,
+    policy: &Policy<'_>,
+) -> bool
+{
+    server.name == used.profile
+        && declared_entries(server.endpoints).any(|declared| {
+            declared.endpoint == used.endpoint && declared.rights & used.rights == used.rights
+        })
+        && (server.owner == client.owner || policy.admits(server.name, client.name))
+}
+
+/// Refuse each taken member one of whose `uses` entries no taken member
+/// serves it ([`serves`]), until none is; whether one was refused.
+fn refuse_unserved<'a>(
+    members: &[Member<'a>],
+    policy: &Policy<'_>,
+    faults: &mut [Option<Fault<'a>>],
+) -> bool
+{
+    let mut refused = false;
+    loop
+    {
+        let mut changed = false;
+        for (index, client) in members.iter().enumerate()
+        {
+            if faults.get(index).is_none_or(Option::is_some)
+            {
+                continue;
+            }
+            let unserved = used_entries(client.uses).find(|used| {
+                !members
+                    .iter()
+                    .zip(faults.iter())
+                    .any(|(server, fault)| fault.is_none() && serves(server, client, used, policy))
+            });
+            if let (Some(used), Some(fault)) = (unserved, faults.get_mut(index))
+            {
+                *fault = Some(Fault::Uses(used.name));
+                changed = true;
+            }
+        }
+        if !changed
+        {
+            return refused;
+        }
+        refused = true;
+    }
+}
+
 /// Write the taken boot members to the front of `order` in start order, each
 /// once every member it requires is placed, the first such by index each
 /// time; how many it placed. A member in or behind a cycle is never placed.
@@ -184,14 +266,26 @@ mod tests
             name,
             start,
             requires,
+            owner: name.as_bytes(),
+            endpoints: "",
+            uses: "",
         }
     }
 
     fn judge<'a>(members: &[Member<'a>]) -> (Vec<Option<Fault<'a>>>, Vec<&'a str>)
     {
+        judge_with(members, b"")
+    }
+
+    fn judge_with<'a>(
+        members: &[Member<'a>],
+        policy: &[u8],
+    ) -> (Vec<Option<Fault<'a>>>, Vec<&'a str>)
+    {
+        let policy = crate::policy::decode(policy).unwrap();
         let mut faults = vec![None; members.len()];
         let mut order = vec![0; members.len()];
-        let placed = check(members, &mut faults, &mut order).unwrap();
+        let placed = check(members, &policy, &mut faults, &mut order).unwrap();
         let names = order[..placed].iter().map(|&i| members[i].name).collect();
         (faults, names)
     }
@@ -265,9 +359,10 @@ mod tests
     fn slices_shorter_than_the_set_are_refused()
     {
         let set = [member("a", Start::Boot, "")];
-        assert_eq!(check(&set, &mut [], &mut [0]), None);
-        assert_eq!(check(&set, &mut [None], &mut []), None);
-        assert_eq!(check(&[], &mut [], &mut []), Some(0));
+        let policy = crate::policy::decode(b"").unwrap();
+        assert_eq!(check(&set, &policy, &mut [], &mut [0]), None);
+        assert_eq!(check(&set, &policy, &mut [None], &mut []), None);
+        assert_eq!(check(&[], &policy, &mut [], &mut []), Some(0));
     }
 
     #[test]
@@ -275,12 +370,100 @@ mod tests
     {
         let profile = crate::profile::decode(
             b"web",
-            b"leader = program /a\nstart = boot\npreset = server\nrequires = db logs\n",
+            b"leader = program /a\nstart = boot\npreset = server\nrequires = db logs\nendpoints = http:0\nuses = db:sql\n",
         )
         .unwrap();
-        let member = Member::from(&profile);
+        let member = Member::new(&profile, b"owner");
         assert_eq!(member.name, "web");
         assert_eq!(member.start, Start::Boot);
         assert_eq!(member.requires().collect::<Vec<_>>(), ["db", "logs"]);
+        assert_eq!(
+            (member.owner, member.endpoints, member.uses),
+            (&b"owner"[..], "http:0", "db:sql")
+        );
+    }
+
+    fn server<'a>(name: &'a str, endpoints: &'a str) -> Member<'a>
+    {
+        Member {
+            endpoints,
+            ..member(name, Start::Boot, "")
+        }
+    }
+
+    fn client<'a>(name: &'a str, start: Start, uses: &'a str) -> Member<'a>
+    {
+        Member {
+            uses,
+            ..member(name, start, "")
+        }
+    }
+
+    // Defect caught: a session handed a SEND to an endpoint no taken profile
+    // declares, with a right its server does not grant, or by a server of
+    // another owner that image policy does not admit it to.
+    #[test]
+    fn a_use_is_taken_only_when_a_taken_server_serves_it_to_the_client()
+    {
+        let set = [
+            server("srv", "echo:0+1 log"),
+            client("a", Start::Open, "srv:echo:1"),
+            client("b", Start::Open, "srv:echo:2"),
+            client("c", Start::Open, "srv:gone"),
+            client("d", Start::Open, "none:echo"),
+            client("e", Start::Open, "srv:log"),
+        ];
+        let policy = b"clients.srv = a b c d\n";
+        let (faults, _) = judge_with(&set, policy);
+        assert_eq!(
+            faults,
+            [
+                None,
+                None,
+                Some(Fault::Uses("srv:echo")),
+                Some(Fault::Uses("srv:gone")),
+                Some(Fault::Uses("none:echo")),
+                Some(Fault::Uses("srv:log")),
+            ]
+        );
+    }
+
+    // Defect caught: the default that admits a server's own owner lost, so
+    // a server and its clients of one owner need a policy line.
+    #[test]
+    fn a_server_serves_the_sessions_of_its_own_owner_by_default()
+    {
+        let mut a = client("a", Start::Open, "srv:echo");
+        a.owner = b"srv";
+        let set = [server("srv", "echo"), a];
+        assert_eq!(judge(&set).0, [None, None]);
+    }
+
+    // Defect caught: a client of a refused server taken, or a client's
+    // refusal not passed on to the boot profiles that require it, so a
+    // session waits for an endpoint nothing serves.
+    #[test]
+    fn a_refusal_passes_from_a_server_to_its_clients_and_their_dependants()
+    {
+        let set = [
+            Member {
+                requires: "gone",
+                ..server("srv", "echo")
+            },
+            client("a", Start::Boot, "srv:echo"),
+            member("b", Start::Boot, "a"),
+            member("c", Start::Boot, ""),
+        ];
+        let (faults, order) = judge_with(&set, b"clients.srv = a\n");
+        assert_eq!(
+            faults,
+            [
+                Some(Fault::Requires("gone")),
+                Some(Fault::Uses("srv:echo")),
+                Some(Fault::Requires("a")),
+                None,
+            ]
+        );
+        assert_eq!(order, ["c"]);
     }
 }

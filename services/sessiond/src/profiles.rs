@@ -29,6 +29,7 @@ use sessiond_config::launch::{self, Budget};
 use sessiond_config::profile::{self, Leader, Profile, Restart, Start};
 use sessiond_config::{grants, policy, set};
 
+use ipc::badge::Rights;
 use sessiond_config::{GRANTS_DIR, GRANTS_SUFFIX, POLICY_PATH, PROFILE_SUFFIX, PROFILES_DIR};
 use sessiond_owners::{Label, OwnerId};
 use sessiond_table::OwnerStorage;
@@ -76,6 +77,25 @@ pub struct Record
     pub view_flags: u64,
     /// The ids of the interfaces image policy binds it to.
     pub interfaces: Vec<String>,
+    /// The names of the endpoints its sessions serve, in its `endpoints`
+    /// order.
+    pub endpoints: Vec<String>,
+    /// The endpoints its sessions are clients of, in its `uses` order;
+    /// filled after the records, as `requires` is.
+    pub uses: Vec<Use>,
+}
+
+/// An endpoint a profile uses.
+pub struct Use
+{
+    /// `<profile>:<endpoint>`, the name its SEND arrives under.
+    pub name: String,
+    /// The index of the record of the profile serving it.
+    pub server: usize,
+    /// The index of the endpoint in that record's `endpoints`.
+    pub endpoint: usize,
+    /// The rights its badge carries.
+    pub rights: Rights,
 }
 
 impl Record
@@ -251,10 +271,15 @@ fn owner(name: &str, data: &VerifiedData) -> Option<OwnerId>
 /// each profile it refuses, and keep a record of each other.
 fn judge_set(taken: &[(Profile<'_>, OwnerId)], policy: &policy::Policy<'_>) -> Loaded
 {
-    let members: Vec<set::Member<'_>> = taken.iter().map(|(p, _)| set::Member::from(p)).collect();
+    let owners: Vec<_> = taken.iter().map(|(_, owner)| owner.to_bytes()).collect();
+    let members: Vec<set::Member<'_>> = taken
+        .iter()
+        .zip(&owners)
+        .map(|((p, _), owner)| set::Member::new(p, owner))
+        .collect();
     let mut faults = vec![None; members.len()];
     let mut order = vec![0usize; members.len()];
-    let placed = set::check(&members, &mut faults, &mut order).unwrap_or(0);
+    let placed = set::check(&members, policy, &mut faults, &mut order).unwrap_or(0);
     // The index each taken profile's record has, `None` for one refused.
     let mut index = vec![None; taken.len()];
     let mut records = Vec::new();
@@ -266,6 +291,13 @@ fn judge_set(taken: &[(Profile<'_>, OwnerId)], policy: &policy::Policy<'_>) -> L
             {
                 std::os::seraph::log!(
                     warn: "{PROFILES_DIR}/{}{PROFILE_SUFFIX} refused: it requires {required}, which no boot profile taken is",
+                    profile.name
+                );
+            }
+            Some(set::Fault::Uses(endpoint)) =>
+            {
+                std::os::seraph::log!(
+                    warn: "{PROFILES_DIR}/{}{PROFILE_SUFFIX} refused: it uses {endpoint}, which no profile taken serves it",
                     profile.name
                 );
             }
@@ -299,6 +331,36 @@ fn judge_set(taken: &[(Profile<'_>, OwnerId)], policy: &policy::Policy<'_>) -> L
         if let Some(record) = records.get_mut(at)
         {
             record.requires = requires;
+        }
+    }
+    // Every use is served by a taken profile (`set::check`).
+    for ((profile, _), slot) in taken.iter().zip(&index)
+    {
+        let Some(at) = *slot
+        else
+        {
+            continue;
+        };
+        let uses = profile
+            .uses()
+            .filter_map(|used| {
+                let server = records.iter().position(|r| r.name == used.profile)?;
+                let endpoint = records
+                    .get(server)?
+                    .endpoints
+                    .iter()
+                    .position(|e| e == used.endpoint)?;
+                Some(Use {
+                    name: String::from(used.name),
+                    server,
+                    endpoint,
+                    rights: Rights::from_raw(used.rights)?,
+                })
+            })
+            .collect();
+        if let Some(record) = records.get_mut(at)
+        {
+            record.uses = uses;
         }
     }
     let order = order
@@ -352,6 +414,11 @@ fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>) ->
                     .then(|| String::from(id))
             })
             .collect(),
+        endpoints: profile
+            .endpoints()
+            .map(|declared| String::from(declared.endpoint))
+            .collect(),
+        uses: Vec::new(),
     }
 }
 

@@ -1,0 +1,3 @@
+leader = program /a
+endpoints = echo
+sets = /system/config/apps.set

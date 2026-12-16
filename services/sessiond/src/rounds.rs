@@ -21,8 +21,12 @@
 //! The rounds carry sessiond's named entries, then the session's own: its
 //! vfsd root, as `sessiond_labels::VFSD_ROOT_NAME`, and a launcher's SEND on
 //! its view service's request endpoint, as `viewd_labels::RESOLVER_NAME`,
-//! each a copy of what the session's entry holds, derived under a pin on the
-//! session's slot so no session's end deletes it meanwhile.
+//! then a copy of each capability its entry holds on a server-session
+//! endpoint, under the name `crate::endpoints` gives it, each a copy of what
+//! the session's entry holds, derived under a pin on the session's slot so no
+//! session's end deletes it meanwhile. A held capability whose copy cannot be
+//! derived, one its server profile's close has revoked, is left out of its
+//! round, which carries the rest.
 
 use std::time::Instant;
 
@@ -31,7 +35,7 @@ use ipc::gate::gate;
 use ipc::{IpcMessage, bootstrap, bootstrap_errors, sessiond_labels as sl, viewd_labels};
 use syscall_abi::MSG_CAP_SLOTS_MAX;
 
-use sessiond_table::{Expired, Round};
+use sessiond_table::{Expired, Round, Session};
 
 use crate::Sessiond;
 
@@ -90,9 +94,10 @@ impl Named
         self.entries.len().saturating_add(2)
     }
 
-    /// The named entry at `index`, its name and the original its copy is
-    /// derived from, `root` the session's vfsd root and `resolver` its
-    /// launcher's SEND on its view service's request endpoint.
+    /// The named entry at `index` of those every leader's rounds carry, its
+    /// name and the original its copy is derived from, `root` the session's
+    /// vfsd root and `resolver` its launcher's SEND on its view service's
+    /// request endpoint.
     fn entry(&self, index: usize, (root, resolver): (u64, u64)) -> Option<(&'static str, u64)>
     {
         match (
@@ -117,16 +122,20 @@ pub fn now_ms(epoch: Instant) -> u64
         .max(1)
 }
 
-/// The badge of a session's per-session SEND on the bootstrap endpoint: the
-/// client kind, no right, and the session's bootstrap identity.
-pub fn leader_badge(key: u64) -> Option<u64>
+/// A session's per-session SEND on the bootstrap endpoint `bootstrap`,
+/// badged with the client kind, no right, and the session's bootstrap
+/// identity; 0 when it cannot be made.
+pub fn leader_send(bootstrap: u64, key: u64) -> u64
 {
     Badge::new(
         Kind::CLIENT,
         Rights::NONE,
         sessiond_table::bootstrap_identity(key),
     )
-    .map(Badge::raw)
+    .and_then(|badge| {
+        syscall::cap_derive_badge(bootstrap, syscall::RIGHTS_EP_SEND, badge.raw()).ok()
+    })
+    .unwrap_or(0)
 }
 
 impl Sessiond
@@ -148,20 +157,21 @@ impl Sessiond
             .take_round(request.identity(), self.named.len(), MSG_CAP_SLOTS_MAX)
             .map(|round| {
                 let slot = tables.sessions.pin(round.key);
-                let own = slot
+                let session = slot
                     .and_then(|slot| tables.sessions.at(slot))
-                    .map_or((0, 0), |s| (s.vfsd_root, s.view.resolver));
-                (round, slot, own)
+                    .copied()
+                    .unwrap_or_default();
+                (round, slot, session)
             });
         drop(tables);
-        let Some((round, slot, own)) = taken
+        let Some((round, slot, session)) = taken
         else
         {
             return IpcMessage::new(bootstrap_errors::NO_CHILD);
         };
         let reply = if slot.is_some()
         {
-            self.named_round(&round, own)
+            self.named_round(&round, &session)
         }
         else
         {
@@ -183,25 +193,65 @@ impl Sessiond
         reply
     }
 
-    /// The reply carrying `round`'s window of the named entries, each cap a
-    /// copy derived from sessiond's original or the session's own `own`
-    /// (its vfsd root and its launcher's SEND); `INVALID` when a copy or the
-    /// packing fails, every copy made deleted.
-    fn named_round(&self, round: &Round, own: (u64, u64)) -> IpcMessage
+    /// The named entry at `index` of the session `session`'s rounds: one
+    /// every leader's rounds carry, or past them one its entry holds on a
+    /// server-session endpoint (`Held::nth`).
+    fn session_entry<'a>(&'a self, index: usize, session: &'a Session) -> Option<(&'a str, u64)>
     {
-        let window = (round.from..round.from.saturating_add(round.count))
-            .map_while(|index| self.named.entry(index, own));
+        let base = self.named.len();
+        if index < base
+        {
+            return self
+                .named
+                .entry(index, (session.vfsd_root, session.view.resolver));
+        }
+        let (side, cap) = session.held.nth(index.saturating_sub(base))?;
+        let record = self.loaded.records.get(session.profile)?;
+        let name = self.endpoints.name(session.profile, record, side)?;
+        Some((name, cap))
+    }
+
+    /// The reply carrying `round`'s window of the named entries of the
+    /// session `session`, each cap a copy derived from sessiond's original or
+    /// from what the session's entry holds. An entry the session's entry
+    /// holds whose copy is not derived is logged and left out: its parent is
+    /// one its server profile's close revoked, and the session runs without
+    /// it. `INVALID` when another entry's copy or the packing fails, every
+    /// copy made deleted.
+    fn named_round(&self, round: &Round, session: &Session) -> IpcMessage
+    {
+        let base = self.named.len();
         let mut names: [&[u8]; MSG_CAP_SLOTS_MAX] = [&[]; MSG_CAP_SLOTS_MAX];
         let mut caps = [0u64; MSG_CAP_SLOTS_MAX];
         let mut made = 0usize;
-        let mut wanted = 0usize;
-        for ((name, original), (name_slot, cap_slot)) in
-            window.zip(names.iter_mut().zip(caps.iter_mut()))
+        let mut whole = true;
+        for index in round.from..round.from.saturating_add(round.count)
         {
-            wanted = wanted.saturating_add(1);
-            let Ok(copy) = syscall::cap_derive(original, syscall::RIGHTS_ALL)
+            let Some((name, original)) = self.session_entry(index, session)
             else
             {
+                whole = false;
+                break;
+            };
+            let copy = match syscall::cap_derive(original, syscall::RIGHTS_ALL)
+            {
+                Ok(copy) => copy,
+                Err(_) if index >= base =>
+                {
+                    std::os::seraph::log!(warn: "a leader's {name} is left out of its rounds");
+                    continue;
+                }
+                Err(_) =>
+                {
+                    whole = false;
+                    break;
+                }
+            };
+            let (Some(name_slot), Some(cap_slot)) = (names.get_mut(made), caps.get_mut(made))
+            else
+            {
+                let _ = syscall::cap_delete(copy);
+                whole = false;
                 break;
             };
             *name_slot = name.as_bytes();
@@ -209,7 +259,7 @@ impl Sessiond
             made = made.saturating_add(1);
         }
         let caps = caps.get(..made).unwrap_or_default();
-        let packed = (made == wanted && wanted == round.count)
+        let packed = whole
             .then(|| bootstrap::pack_named(names.get(..made).unwrap_or_default(), caps))
             .flatten();
         let Some(packed) = packed

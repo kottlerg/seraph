@@ -131,8 +131,8 @@ from the label and the kind of cap alone, which handler serves it:
   `FS_OPEN_FIFO_WRITE`, which no app tree has a node for. None changes anything. The gate refuses,
   `REQUEST_REFUSED`, each that a cap's kind or rights do not admit: an app cap carries neither
   `WRITE` nor `MUTATE_DIR`, and the gate admits a mount label only on the un-badged SEND, of which
-  no copy exists. `viewd_apps::action` refuses each the gate admits, `FS_OPEN_FIFO_READ` on a cap
-  that carries `READ` among them, `PERMISSION_DENIED`, whatever rights the cap carries: an
+  no copy exists. `viewd_apps::action` refuses each the gate admits, `FS_OPEN_FIFO_READ` on a node
+  cap that carries `READ` among them, `PERMISSION_DENIED`, whatever rights the cap carries: an
   `FS_WRITE_MEMORY` source page goes back in the reply, every other cap the request carries is
   deleted.
 - **The un-badged SEND.** The gate admits only `FS_MOUNT` and `FS_UNMOUNT` on it, and refuses every

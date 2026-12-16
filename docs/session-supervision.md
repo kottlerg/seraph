@@ -48,11 +48,10 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 | Part | Issue |
 |---|---|
 | Server-session endpoints (§ Per-session endpoints) | #2137 |
-| The session's vfsd endpoint and the loss of owners' storage (§ Per-session endpoints, § Session end) | #2138 |
 | The view service and the test profile (§ A session's services, § Profiles) | #2141 |
 | The recovery console and `persist = none` (§ Profiles) | #2142 |
 | The configuration reader and machine profiles, their owners in the owner registry, the reader as a stop candidate (§ The configuration reader, § Profiles, § Stop Sources) | #2156 |
-| Server sessions: an app or a hidden entry as a server's leader, its declared endpoints kept across its restarts, and the slots reserved for those restarts (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
+| Server sessions: an app or a hidden entry as a server's leader, its declared endpoints kept across its restarts, the slots reserved for those restarts, and those restarts held uncharged while owners' storage is lost (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
 | The session's log endpoint and the per-tree log source (§ Per-session endpoints) | #2159 |
 | Every leader an app (§ Sessions) | #2151 |
 | The hangup on an interface's death, its grace and detach (§ Session end) | #1235 (v0.3.0) |
@@ -63,8 +62,9 @@ not yet implemented, each under the Issue that builds it; the PR that builds a p
 
 ## Today
 
-The system runs with image profiles and image policy, each image profile's owner derived but no
-owner storage, and the terminal is the only interface through which a person starts a program:
+The system runs with image profiles and image policy, each image profile's owner derived and the
+root of its directory under `/data/owners` held by sessiond for each session, not yet given to the
+leader, and the terminal is the only interface through which a person starts a program:
 
 - sessiond reads the image profiles and image policy at start and starts each session as its
   profile names it ([services/sessiond/README.md](../services/sessiond/README.md)). The default
@@ -75,6 +75,13 @@ owner storage, and the terminal is the only interface through which a person sta
   default image. The terminal holds no process handle and no namespace; svcmgr
   supervises it (`restart = on_failure`), and when the leader ends it opens a new session
   ([services/terminal/README.md](../services/terminal/README.md)).
+- Each session has a vfsd endpoint of its own, which sessiond opens on vfsd's session minter, and
+  its leader receives by name (`vfsd.root`) the session's root of vfsd's tree, minted on that
+  endpoint; sessiond holds the root of the profile's owner's directory under `/data/owners`, which
+  vfsd makes on the owner's first session; the session's end revokes every capability vfsd minted
+  for it (§ Per-session endpoints). Every profile uses owner storage, so sessiond opens no session
+  while no mount is at `/data/owners`, and the loss of that mount hangs up every session (§ Session
+  end).
 - The shell starts each external command with std `Command`: a job of the session, whose process
   handle the shell holds as its creator ([programs/shell/README.md](../programs/shell/README.md)).
 - An interface's death ends its sessions at once (§ Session end). pwrmgr's shutdown step posts
@@ -333,8 +340,11 @@ it wants one; the terminal does.
 - **Loss of owners' storage.** When vfsd reports that `/data/owners` was torn down, sessiond hangs
   up every session that holds owner storage, ends it after its `hangup_grace`, holds server restarts
   uncharged to their limits, and starts no profile that uses owner storage until vfsd reports the
-  partition mounted again; it never polls vfsd's mount state
-  ([Filesystem Layout](filesystem-layout.md) § Owners).
+  partition mounted again. A session whose open spans the loss is refused, and a boot start refused
+  so waits for the mount, its restart not charged; one refused while vfsd counts the mount there but
+  cannot serve it, as while its driver restarts, is charged as any other failed start. sessiond
+  never polls vfsd's mount state: it reads it at each notice, and when vfsd refuses an owner's root
+  for want of the mount ([Filesystem Layout](filesystem-layout.md) § Owners).
 - **Shutdown.** Before logd's flush on pwrmgr's shutdown, reboot and power button, pwrmgr asks
   sessiond to end every session (`END_SESSIONS`, through the `sessiond.shutdown` seed, which only
   pwrmgr's recipe names) and waits for the answer at most `SHUTDOWN_GRACE_CEILING_MS`

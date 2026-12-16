@@ -967,9 +967,9 @@ servers of a session's endpoints execute as built.
   ([capability-model.md](capability-model.md) § Per-session endpoint pattern; `services/sessiond`,
   `services/vfsd`, `services/fs/fat`, `services/logd`;
   [#2137](https://github.com/kottlerg/seraph/issues/2137),
-  [#2138](https://github.com/kottlerg/seraph/issues/2138),
-  [#2159](https://github.com/kottlerg/seraph/issues/2159)). vfsd's endpoints to fatfs are built
-  ([namespace-composition.md](../services/vfsd/docs/namespace-composition.md) § Per-session driver
+  [#2159](https://github.com/kottlerg/seraph/issues/2159)). sessiond's endpoints to vfsd and vfsd's
+  to fatfs are built ([services/sessiond/README.md](../services/sessiond/README.md);
+  [namespace-composition.md](../services/vfsd/docs/namespace-composition.md) § Per-session driver
   endpoints).
 - The budget split: a session's services and the servers' records for it are charged to a services
   node whose share the jobs node cannot take, as built for the nodes, which sessiond makes from the
@@ -1058,7 +1058,7 @@ configuration role ([signing.md](signing.md)).
 - A session's owner comes from its profile, never from a request: derived for an image profile,
   recorded for a machine profile, and never a profile field; vfsd mints on the session's endpoint
   only that owner's directory and the spaces granted to it (`services/sessiond`, `services/vfsd`;
-  [#2138](https://github.com/kottlerg/seraph/issues/2138),
+  [#2141](https://github.com/kottlerg/seraph/issues/2141),
   [#2156](https://github.com/kottlerg/seraph/issues/2156)).
 - A server session's endpoints serve only sessions of its own owner unless the image or a statement
   admits another, and each client's badge identity is drawn per (client, endpoint) pair, so two
@@ -1077,8 +1077,8 @@ configuration role ([signing.md](signing.md)).
   at most its own sessions; an index below the highest `sequence` applied is refused
   (`services/sessiond`; [#2156](https://github.com/kottlerg/seraph/issues/2156)).
 - Machine state lives apart from owners' storage, vfsd never serves a `/data/owners` path from the
-  root filesystem, and on the loss of owners' storage sessiond hangs up every session that holds it
-  (`services/vfsd`, `services/sessiond`; [#2138](https://github.com/kottlerg/seraph/issues/2138)).
+  root filesystem, and on the loss of owners' storage sessiond hangs up every session that holds it,
+  as built (`services/vfsd`, `services/sessiond`).
 
 **Fuzz targets and proof harnesses.**
 

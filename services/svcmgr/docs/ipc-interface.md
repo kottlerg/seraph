@@ -273,17 +273,17 @@ seed-only too: they are svctest's test twins, reached only through svctest's rec
 and `logd.sessions` are SENDs of the session-minter kind of vfsd and logd; sessiond's recipes seed
 both, and svctest's seeds `vfsd.sessions.test` and `logd.sessions`. vfsd serves the session-minter
 labels on its minter kind ([vfsd's IPC interface](../../vfsd/docs/vfs-ipc-interface.md) § Session
-minter), which sessiond does not yet use (#2138); logd serves no label on its minter kind, and its
-labels are design intent; not yet implemented. `svcmgr.grant` is a `SEND|GRANT` on svcmgr's own
-service endpoint under the published `svcmgr` badge, through which svctest sends requests that carry
-caps, which svcmgr deletes. A seed-only name reaches a process only through a recipe's `seed = ...`
-line, which svcmgr resolves itself, so its authority stays with the recipes that seed it
-([service-definitions.md § `seed`](service-definitions.md#seed)). A seed is `SEND` except
-`devmgr.bind`, `memmgr.swap`, `logd.query`, `logd.follow`, `svcmgr.grant` and each `:grant` entry
-(`sessiond.operator`, `sessiond.console`, `crashd.core`), which are `SEND|GRANT`: `BIND_DRIVERS`
-moves a directory cap and the kernel requires `GRANT` for that, the swap labels move caps to memmgr,
-`LOG_SUBSCRIBE` moves a signal to logd, and a `:grant` name's seeds move caps to its provider. The
-public names are `svcmgr`, `timed`, any name published through
+minter), on which sessiond opens every session's vfsd endpoint; logd serves no label on its minter
+kind, and its labels are design intent; not yet implemented. `svcmgr.grant` is a `SEND|GRANT` on
+svcmgr's own service endpoint under the published `svcmgr` badge, through which svctest sends
+requests that carry caps, which svcmgr deletes. A seed-only name reaches a process only through a
+recipe's `seed = ...` line, which svcmgr resolves itself, so its authority stays with the recipes
+that seed it ([service-definitions.md § `seed`](service-definitions.md#seed)). A seed is `SEND`
+except `devmgr.bind`, `memmgr.swap`, `logd.query`, `logd.follow`, `svcmgr.grant` and each `:grant`
+entry (`sessiond.operator`, `sessiond.console`, `crashd.core`), which are `SEND|GRANT`:
+`BIND_DRIVERS` moves a directory cap and the kernel requires `GRANT` for that, the swap labels move
+caps to memmgr, `LOG_SUBSCRIBE` moves a signal to logd, and a `:grant` name's seeds move caps to its
+provider. The public names are `svcmgr`, `timed`, any name published through
 [`PUBLISH_ENDPOINT`](#label-3-publish_endpoint), and, only in an image that stages pwrmgr's and
 acpid's test recipes (an svctest image or a test image), `pwrmgr.deny` and `acpid.deny`, and only in
 an image that stages sessiond's test recipe (an svctest or ubench image), `sessiond.deny`.

@@ -86,9 +86,10 @@ terminal/
   sessiond instance answers `UNKNOWN_INTERFACE`, waits for the pressure level
   to change while sessiond answers `MEMORY_CRITICAL`, logs
   `OPEN_SESSION refused, shutting down` once on a `SHUTTING_DOWN` refusal and asks again after its
-  retry wait, logs `OPEN_SESSION of the console profile refused` once on a `PROFILE_REFUSED` or
-  `NOT_READY` refusal (image policy binds no `console` profile to the console, or a profile it
-  requires has not started) and asks again after its retry wait, and asks again after a second on
+  retry wait, logs `OPEN_SESSION of the console profile refused` once on a `PROFILE_REFUSED`,
+  `NOT_READY` or `OWNERS_ABSENT` refusal (image policy binds no `console` profile to the console,
+  a profile it requires has not started, or no mount is at `/data/owners`) and asks again after its
+  retry wait, and asks again after a second on
   any other refusal.
 - **Supervision**: a non-bootstrap svcmgr service
   (`/system/config/svcmgr/services/terminal.svc`), `critical = no`,

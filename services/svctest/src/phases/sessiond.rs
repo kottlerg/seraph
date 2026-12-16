@@ -443,6 +443,30 @@ impl Session
     /// [`Self::open_profile`], for the interface registered under `nonce`.
     fn open_under(operator: u64, nonce: u64, profile: &[u8], phase: &str) -> Self
     {
+        Self::try_open_under(operator, nonce, profile, phase).unwrap_or_else(|(label, code)| {
+            panic!(
+                "{phase}: OPEN_SESSION of {:?} replied {label:#x} ({code})",
+                String::from_utf8_lossy(profile)
+            )
+        })
+    }
+
+    /// [`Self::open`], an `OPEN_SESSION` refusal returned: its label and
+    /// `data[0]`.
+    pub(super) fn try_open(operator: u64, phase: &str) -> Result<Self, (u64, u64)>
+    {
+        Self::try_open_under(operator, nonce(operator, phase), OPERATOR_PROFILE, phase)
+    }
+
+    /// [`Self::open_under`], an `OPEN_SESSION` refusal returned: its label
+    /// and `data[0]`. A refused open hands no stream over.
+    fn try_open_under(
+        operator: u64,
+        nonce: u64,
+        profile: &[u8],
+        phase: &str,
+    ) -> Result<Self, (u64, u64)>
+    {
         let mut streams =
             SessionStdio::new().unwrap_or_else(|e| panic!("{phase}: SessionStdio::new: {e}"));
         let relay = streams
@@ -455,12 +479,10 @@ impl Session
             &[relay],
             phase,
         );
-        assert_eq!(
-            label,
-            sl::SUCCESS,
-            "{phase}: OPEN_SESSION of {:?} replied {label:#x} ({key})",
-            String::from_utf8_lossy(profile)
-        );
+        if label != sl::SUCCESS
+        {
+            return Err((label, key));
+        }
         for direction in [
             procmgr_labels::PIPE_DIR_STDIN,
             procmgr_labels::PIPE_DIR_STDOUT,
@@ -487,14 +509,33 @@ impl Session
         let stdin = streams.take_stdin().expect("the leader's stdin end");
         let stdout = streams.take_stdout().expect("the leader's stdout end");
         let stderr = streams.take_stderr().expect("the leader's stderr end");
-        Self {
+        Ok(Self {
             key,
             streams,
             stdin,
             stdout,
             _stderr: stderr,
             seen: Vec::with_capacity(1024),
-        }
+        })
+    }
+
+    /// End the session by its leader's `exit`, which must give status 0.
+    pub(super) fn close(mut self, phase: &str)
+    {
+        self.send("exit", phase);
+        let status = self.wait(phase);
+        assert!(status.success(), "{phase}: the leader's exit gave {status}");
+    }
+
+    /// End the session by its leader's `exit`, or by whatever ended it
+    /// first: the status its relay gives.
+    pub(super) fn end(mut self, phase: &str) -> ExitStatus
+    {
+        let _ = self
+            .stdin
+            .write_all(b"exit\n")
+            .and_then(|()| self.stdin.flush());
+        self.wait(phase)
     }
 
     /// Write `line` and a newline to the leader's stdin.
@@ -614,8 +655,13 @@ impl Session
 ///   once, and each ends on its leader's exit.
 /// - A leader finds by name the two capabilities the services layer's
 ///   sessiond serves every leader in its named rounds, a Notification and an
-///   `EventQueue` (`HOLD_NOTIFICATION_NAME`, `HOLD_QUEUE_NAME`), and no
-///   longer holds its creator endpoint once its rounds have ended.
+///   `EventQueue` (`HOLD_NOTIFICATION_NAME`, `HOLD_QUEUE_NAME`), and its
+///   session's vfsd root (`VFSD_ROOT_NAME`), and no longer holds its creator
+///   endpoint once its rounds have ended.
+/// - A session sessiond opened has a vfsd endpoint of its own: a copy of
+///   its vfsd root (`HOLD_ROOTS`) serves vfsd's tree, and it, and a node
+///   reached through it, are dead once the session has ended
+///   ([`vfsd_roots`]).
 /// - A leader that never asks for its rounds, a session of an interface
 ///   registered under `SILENT_NONCE`, holds no sessiond thread: another
 ///   session runs and ends meanwhile. It is ended when
@@ -638,6 +684,7 @@ fn sessiond_phase(caps: &Caps)
     session_life(operator, send, phase);
     session_stop(operator, send, phase);
     named_caps(operator, phase);
+    vfsd_roots(operator, phase);
     silent_leader(operator, send, phase);
     let _ = syscall::cap_delete(send);
 }
@@ -977,6 +1024,7 @@ fn gates(operator: u64, send: u64, phase: &str)
         sl::START_SESSION,
         sl::END_SESSIONS,
         sl::RESUME_SESSIONS,
+        sl::HOLD_ROOTS,
     ]
     {
         expect_refused(
@@ -1265,24 +1313,27 @@ fn session_life(operator: u64, send: u64, phase: &str)
 }
 
 /// A leader finds the services layer's two named capabilities, each of its
-/// kind, and its creator endpoint is gone once its rounds have ended.
+/// kind, and its session's vfsd root, and its creator endpoint is gone once
+/// its rounds have ended.
 fn named_caps(operator: u64, phase: &str)
 {
     let mut session = Session::open(operator, phase);
     session.expect(PROMPT, phase);
     session.send(
         &format!(
-            "caps {} {}",
+            "caps {} {} {}",
             sl::HOLD_NOTIFICATION_NAME,
-            sl::HOLD_QUEUE_NAME
+            sl::HOLD_QUEUE_NAME,
+            sl::VFSD_ROOT_NAME
         ),
         phase,
     );
     session.expect(
         &format!(
-            "{}=notification {}=event-queue creator=gone",
+            "{}=notification {}=event-queue {}=endpoint creator=gone",
             sl::HOLD_NOTIFICATION_NAME,
-            sl::HOLD_QUEUE_NAME
+            sl::HOLD_QUEUE_NAME,
+            sl::VFSD_ROOT_NAME
         ),
         phase,
     );
@@ -1379,4 +1430,204 @@ fn session_stop(operator: u64, send: u64, phase: &str)
         Some(EXIT_KILLED),
         "{phase}: the stopped session's relay gave {status}"
     );
+}
+
+/// How long a step waits for a session's capabilities to die after its
+/// leader's end, which sessiond acts on once procmgr has posted it.
+const ROOT_DEATH_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a step waits for vfsd's owners notice to reach sessiond.
+const OWNERS_WAIT: Duration = Duration::from_secs(10);
+
+/// The interval at which a step looks again for what it waits for.
+const POLL: Duration = Duration::from_millis(10);
+
+/// Whether `cap` is served: a call of `NS_STAT` on it is answered with a
+/// directory's attributes.
+fn serves_a_directory(cap: u64) -> bool
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    crate::ipc_util::ns::ns_stat(cap, ipc_buf).is_ok_and(|(_, _, kind)| kind == 1)
+}
+
+/// A session sessiond opened has a vfsd endpoint of its own: `HOLD_ROOTS`
+/// copies the session's vfsd root, which serves vfsd's root directory and
+/// resolves `/system`, and the root of its owner's directory under
+/// `/data/owners`, which serves a directory that holds no `system`; once the leader's exit ends the session, the copy is
+/// dead (sessiond revoked the parent of every capability vfsd minted for the
+/// session), and `HOLD_ROOTS` of the ended key replies `NO_SESSION`.
+fn vfsd_roots(operator: u64, phase: &str)
+{
+    let nonce = nonce(operator, phase);
+    let session = Session::open(operator, phase);
+    let key = session.key;
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let msg = IpcMessage::builder(sl::HOLD_ROOTS)
+        .word(0, nonce)
+        .word(1, key)
+        .build();
+    // SAFETY: ipc_buf is the registered IPC buffer.
+    let reply = unsafe { ipc::ipc_call(operator, &msg, ipc_buf) }
+        .unwrap_or_else(|e| panic!("{phase}: HOLD_ROOTS failed: {e:?}"));
+    assert_eq!(
+        reply.label,
+        sl::SUCCESS,
+        "{phase}: HOLD_ROOTS replied {:#x}",
+        reply.label
+    );
+    let roots = reply.caps().to_vec();
+    let root = *roots
+        .first()
+        .unwrap_or_else(|| panic!("{phase}: HOLD_ROOTS carried no root"));
+    assert!(
+        serves_a_directory(root),
+        "{phase}: the session's vfsd root does not serve a directory"
+    );
+    let (system, kind, _) = crate::ipc_util::ns::ns_lookup(
+        root,
+        b"system",
+        u64::from(namespace_protocol::NamespaceRights::ALL.raw()),
+        ipc_buf,
+    )
+    .unwrap_or_else(|e| {
+        panic!("{phase}: NS_LOOKUP of system on the session's root replied {e:#x}")
+    });
+    assert_eq!(
+        kind, 1,
+        "{phase}: system on the session's root is no directory"
+    );
+    // The operator profile uses owner storage: the second root is its
+    // owner's directory under /data/owners, which vfsd made on the owner's
+    // first session and which holds no system directory.
+    let owner_root = *roots
+        .get(1)
+        .unwrap_or_else(|| panic!("{phase}: HOLD_ROOTS carried no owner root"));
+    assert!(
+        serves_a_directory(owner_root),
+        "{phase}: the session's owner root does not serve a directory"
+    );
+    assert!(
+        crate::ipc_util::ns::ns_lookup(
+            owner_root,
+            b"system",
+            u64::from(namespace_protocol::NamespaceRights::ALL.raw()),
+            ipc_buf,
+        )
+        .is_err(),
+        "{phase}: the session's owner root resolves system: it is not the owner's directory"
+    );
+    session.close(phase);
+    let start = std::time::Instant::now();
+    while roots
+        .iter()
+        .chain([&system])
+        .any(|&cap| serves_a_directory(cap))
+    {
+        assert!(
+            start.elapsed() < ROOT_DEATH_WAIT,
+            "{phase}: a capability of the ended session's vfsd endpoint still serves"
+        );
+        std::thread::sleep(POLL);
+    }
+    let (label, _) = call(operator, sl::HOLD_ROOTS, &[nonce, key], &[], phase);
+    assert_eq!(
+        label,
+        sl::NO_SESSION,
+        "{phase}: HOLD_ROOTS of the ended session replied {label:#x}"
+    );
+    for cap in roots.into_iter().chain([system])
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+}
+
+/// A session of the operator profile, which uses owner storage, opened and
+/// running before `/data/owners` is torn down, for [`assert_hung_up`].
+pub(super) fn open_owner_session(caps: &Caps, phase: &str) -> Session
+{
+    let mut session = Session::open(operator(caps, phase), phase);
+    session.send(&format!("echo {ECHO_MARKER}"), phase);
+    session.expect(ECHO_MARKER, phase);
+    session
+}
+
+/// Once `/data/owners` is torn down, sessiond hangs up `session`, which
+/// holds owner storage: it interrupts the leader with `HANGUP_CODE` and ends
+/// the session at its profile's `hangup_grace` at the latest, so its relay
+/// gives an end the leader's `exit` did not.
+pub(super) fn assert_hung_up(session: Session, phase: &str)
+{
+    let status = session.wait(phase);
+    assert!(
+        !status.success(),
+        "{phase}: the session that held owner storage ended by its own exit"
+    );
+    std::os::seraph::log!("{phase}: the loss of /data/owners hung up the session ({status})");
+}
+
+/// Once `/data/owners` is torn down, vfsd's notice reaches sessiond within
+/// [`OWNERS_WAIT`], and sessiond refuses an open of the operator profile,
+/// which uses owner storage, `OWNERS_ABSENT`; a session it opened before the
+/// notice reached it is ended by its leader's exit or by its hangup.
+pub(super) fn assert_owners_absent(caps: &Caps, phase: &str)
+{
+    let operator = operator(caps, phase);
+    let start = std::time::Instant::now();
+    loop
+    {
+        match Session::try_open(operator, phase)
+        {
+            Err((sl::OWNERS_ABSENT, _)) => break,
+            // A session opened before the notice reached sessiond may be
+            // hung up before its exit.
+            Ok(session) =>
+            {
+                let _ = session.end(phase);
+            }
+            Err((label, code)) =>
+            {
+                panic!("{phase}: OPEN_SESSION without /data/owners replied {label:#x} ({code})")
+            }
+        }
+        assert!(
+            start.elapsed() < OWNERS_WAIT,
+            "{phase}: sessiond still opens sessions without /data/owners"
+        );
+        std::thread::sleep(POLL);
+    }
+    std::os::seraph::log!("{phase}: sessiond refuses an open without /data/owners");
+}
+
+/// Once `/data/owners` is mounted again, vfsd's second notice reaches
+/// sessiond within [`OWNERS_WAIT`], and a session of the operator profile
+/// opens and runs again.
+pub(super) fn assert_owners_returned(caps: &Caps, phase: &str)
+{
+    let operator = operator(caps, phase);
+    let start = std::time::Instant::now();
+    let mut session = loop
+    {
+        match Session::try_open(operator, phase)
+        {
+            Ok(session) => break session,
+            Err((sl::OWNERS_ABSENT, _)) =>
+            {
+                assert!(
+                    start.elapsed() < OWNERS_WAIT,
+                    "{phase}: sessiond still refuses opens with /data/owners mounted"
+                );
+                std::thread::sleep(POLL);
+            }
+            Err((label, code)) =>
+            {
+                panic!(
+                    "{phase}: OPEN_SESSION with /data/owners mounted replied {label:#x} ({code})"
+                )
+            }
+        }
+    };
+    session.send(&format!("echo {ECHO_MARKER}"), phase);
+    session.expect(ECHO_MARKER, phase);
+    session.close(phase);
+    std::os::seraph::log!("{phase}: sessiond opens sessions with /data/owners mounted again");
 }

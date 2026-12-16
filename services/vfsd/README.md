@@ -95,7 +95,8 @@ vfsd/
   `vfsd-session` crate) and up to 4 watches of `/data/owners`, which it notifies `OWNERS_LOST` and
   `OWNERS_RETURNED` when the mount is removed and installed again. A session reaches each fs driver
   on an endpoint vfsd makes for that session and driver, so every capability of its walks dies with
-  it. sessiond does not yet use them (#2138). See
+  it. sessiond opens every session on them
+([services/sessiond/README.md](../sessiond/README.md)). See
   [`docs/vfs-ipc-interface.md`](docs/vfs-ipc-interface.md) § Session minter and
   [`docs/namespace-composition.md`](docs/namespace-composition.md) § Session endpoints and
   § Per-session driver endpoints.

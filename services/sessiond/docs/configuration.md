@@ -88,6 +88,10 @@ states neither. Beside the refusals of the format, a profile is refused:
   server;
 - for `endpoints` on an `interactive` profile, at the later of its `preset` and `endpoints`
   lines: only a server serves declared endpoints;
+- for `endpoints` or `uses` on a profile whose `leader` is an app, at the latest of its
+  `leader`, `endpoints` and `uses` lines: a session's endpoints reach a leader only in its
+  named rounds, which an app leader does not serve, and an app takes its capabilities from its
+  view;
 - for a `services_share` at or above a finite `memory_max`, at the later of the two lines, which
   would leave the session's jobs no memory.
 

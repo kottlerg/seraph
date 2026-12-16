@@ -84,8 +84,8 @@ sessions through sessiond's operator interface and drives their leader. It asser
   ended;
 - a leader of an `app-leader` session, created from its app, lists `system` and no `programs` at
   `/` (`ls`), finds `/programs` absent (`look`), and `caps` finds sessiond's two capabilities and
-  its view service's resolver in its granted table, no vfsd root, and `creator=held`: an app's
-  creator endpoint is procmgr's, which no rounds end;
+  its view service's resolver in its granted table, no vfsd root, and `creator=gone`: its
+  `CREATE_FROM_APP` carries no creator endpoint, since an app leader takes no rounds;
 - a leader of the silent interface (`SILENT_NONCE`), which takes no named rounds, still echoes, and
   sessiond ends it once `LEADER_ROUND_DEADLINE_MS` has passed;
 - a job of a `no-opt-out` session (`/system/tests/fixtures/programs/crashme declare`) is refused

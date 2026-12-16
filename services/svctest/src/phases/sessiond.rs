@@ -1538,15 +1538,18 @@ fn app_leader(operator: u64, phase: &str)
         ),
         phase,
     );
-    session.expect(
-        &format!(
-            "{}=notification {}=event-queue {}=missing {}=endpoint creator=held",
-            sl::HOLD_NOTIFICATION_NAME,
+    // Read the line and compare it, so a wrong line fails the phase where
+    // `expect` would wait on for text that never comes.
+    let caps = session.line_after(&format!("{}=", sl::HOLD_NOTIFICATION_NAME), phase);
+    assert_eq!(
+        caps,
+        format!(
+            "notification {}=event-queue {}=missing {}=endpoint creator=gone",
             sl::HOLD_QUEUE_NAME,
             sl::VFSD_ROOT_NAME,
             ipc::viewd_labels::RESOLVER_NAME
         ),
-        phase,
+        "{phase}: the app leader's caps"
     );
     let [_, _, view, resolver] = hold_roots(operator, session.key, phase);
     let _ = syscall::cap_delete(view);

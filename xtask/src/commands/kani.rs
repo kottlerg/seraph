@@ -97,8 +97,8 @@ const SHARDS: &[(&str, usize)] = &[
     ("devmgr-firmware", 5),
     ("elf", 2),
     ("fatfs-parse", 3),
-    ("ipc", 12),
-    ("objsig", 5),
+    ("ipc", 16),
+    ("objsig", 6),
     ("sessiond-config", 4),
 ];
 
@@ -110,10 +110,10 @@ const SHARDS: &[(&str, usize)] = &[
 /// newest run that verified the crate's every shard; a run flags a harness
 /// whose time has moved from its weight, or that has reached the threshold
 /// with no entry ([`weight_flags`]). A host test fails on an entry that names
-/// no harness of the tree. The times of app-manifest, devmgr-firmware,
-/// fatfs-parse and ipc are those of `build-test` run 49513072415, of objsig
-/// run 49272043072, of boot-firmware and elf run 49258337369, and of
-/// sessiond-config run 49716123804.
+/// no harness of the tree. The times of app-manifest, devmgr-firmware and
+/// fatfs-parse are those of `build-test` run 49513072415, of boot-firmware
+/// and elf run 49258337369, of sessiond-config run 49716123804, and of ipc
+/// and objsig run 49778533428.
 const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "app-manifest",
@@ -260,13 +260,11 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         "root_routes::proofs::every_prt_entry_reads_as_its_fields",
         231,
     ),
-    ("elf", "proofs::every_load_segment_fits_or_is_refused", 91),
     (
         "elf",
         "proofs::every_load_segment_has_its_headers_fields",
         85,
     ),
-    ("elf", "proofs::every_load_segment_is_its_header", 100),
     (
         "elf",
         "proofs::the_note_is_located_as_the_walk_finds_it",
@@ -322,133 +320,162 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         "proofs::every_short_long_name_is_matched",
         84,
     ),
-    ("fatfs-parse", "proofs::every_short_name_is_encoded", 77),
-    ("ipc", "bootstrap::proofs::every_round_is_read_exactly", 81),
+    ("ipc", "bootstrap::proofs::every_round_is_read_exactly", 61),
     (
         "ipc",
         "gate::proofs::every_minter_request_is_read_as_its_minters",
-        64,
+        62,
     ),
     (
         "ipc",
         "log_query::proofs::every_slot_entry_is_read_exactly",
-        166,
+        220,
     ),
     (
         "ipc",
         "log_query::proofs::every_slot_entry_round_trips",
-        298,
+        318,
     ),
     (
         "ipc",
         "log_record::proofs::every_short_record_is_decoded_whole",
-        230,
+        232,
     ),
     (
         "ipc",
         "memmgr_capture::proofs::every_destination_is_split_exactly",
-        148,
-    ),
-    (
-        "ipc",
-        "procmgr_labels::proofs::every_app_entry_is_read_back_as_it_was_built",
-        68,
-    ),
-    (
-        "ipc",
-        "procmgr_labels::proofs::every_child_entry_is_read_exactly",
-        105,
-    ),
-    (
-        "ipc",
-        "procmgr_labels::proofs::every_child_entry_round_trips",
-        122,
-    ),
-    (
-        "ipc",
-        "procmgr_labels::proofs::every_process_entry_is_read_exactly",
-        156,
-    ),
-    (
-        "ipc",
-        "procmgr_labels::proofs::every_process_entry_round_trips",
-        135,
-    ),
-    (
-        "ipc",
-        "procmgr_labels::proofs::every_read_app_file_request_is_decoded_in_place",
-        144,
-    ),
-    (
-        "ipc",
-        "procmgr_labels::proofs::every_read_verified_reply_is_decoded_exactly",
-        80,
-    ),
-    (
-        "ipc",
-        "procmgr_labels::proofs::every_take_events_reply_is_read_exactly",
-        94,
-    ),
-    (
-        "ipc",
-        "procmgr_snapshot::proofs::every_checkpoint_is_decoded_exactly",
-        244,
-    ),
-    (
-        "ipc",
-        "procmgr_snapshot::proofs::every_region_entry_is_decoded_exactly",
-        187,
-    ),
-    (
-        "ipc",
-        "procmgr_snapshot::proofs::every_run_entry_is_decoded_exactly",
-        133,
-    ),
-    (
-        "ipc",
-        "procmgr_snapshot::proofs::every_thread_record_round_trips",
-        69,
-    ),
-    (
-        "ipc",
-        "sessiond_labels::proofs::every_open_is_read_exactly",
-        375,
-    ),
-    (
-        "ipc",
-        "stop_labels::proofs::every_candidate_is_read_exactly",
         174,
     ),
     (
         "ipc",
+        "procmgr_labels::proofs::every_app_entry_is_read_back_as_it_was_built",
+        67,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_child_entry_is_read_exactly",
+        156,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_child_entry_round_trips",
+        170,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_install_round_is_decoded_exactly",
+        94,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_open_index_request_is_decoded_exactly",
+        328,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_process_entry_is_read_exactly",
+        125,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_process_entry_round_trips",
+        159,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_read_app_file_request_is_decoded_in_place",
+        118,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_read_member_request_is_decoded_in_place",
+        198,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_read_verified_reply_is_decoded_exactly",
+        107,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_take_events_reply_is_read_exactly",
+        100,
+    ),
+    (
+        "ipc",
+        "procmgr_snapshot::proofs::every_checkpoint_is_decoded_exactly",
+        270,
+    ),
+    (
+        "ipc",
+        "procmgr_snapshot::proofs::every_region_entry_is_decoded_exactly",
+        73,
+    ),
+    (
+        "ipc",
+        "procmgr_snapshot::proofs::every_run_entry_is_decoded_exactly",
+        136,
+    ),
+    (
+        "ipc",
+        "procmgr_snapshot::proofs::every_thread_record_round_trips",
+        73,
+    ),
+    (
+        "ipc",
+        "sessiond_labels::proofs::every_open_is_read_exactly",
+        448,
+    ),
+    (
+        "ipc",
+        "stop_labels::proofs::every_candidate_is_read_exactly",
+        142,
+    ),
+    (
+        "ipc",
         "stop_labels::proofs::every_candidate_round_trips",
-        122,
+        100,
     ),
     (
         "ipc",
         "svcmgr_labels::proofs::every_name_is_read_exactly",
-        65,
+        78,
     ),
-    ("ipc", "svcmgr_labels::proofs::every_name_round_trips", 140),
+    ("ipc", "svcmgr_labels::proofs::every_name_round_trips", 151),
     (
         "ipc",
         "svcmgr_labels::proofs::every_stop_source_is_read_exactly",
-        177,
+        155,
     ),
     (
         "ipc",
         "svcmgr_labels::proofs::every_stop_source_round_trips",
-        328,
+        253,
+    ),
+    (
+        "ipc",
+        "viewd_labels::proofs::every_reply_is_read_exactly",
+        83,
+    ),
+    (
+        "ipc",
+        "viewd_labels::proofs::every_resolve_answer_is_read_in_place",
+        67,
+    ),
+    (
+        "ipc",
+        "viewd_labels::proofs::every_resolve_is_read_back_as_it_was_built",
+        161,
     ),
     (
         "objsig",
         "enrol::proofs::every_key_id_is_found_revoked_exactly_when_listed",
-        246,
+        209,
     ),
     (
         "objsig",
         "enrol::proofs::every_request_of_version_2_lays_out_as_its_header_says",
-        139,
+        148,
     ),
     (
         "objsig",
@@ -458,7 +485,12 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "objsig",
         "enrol::proofs::every_store_of_version_2_lays_out_as_its_header_says",
-        84,
+        92,
+    ),
+    (
+        "objsig",
+        "name::proofs::a_relative_path_is_slash_separated_components",
+        436,
     ),
     (
         "objsig",
@@ -468,32 +500,32 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "objsig",
         "store::proofs::every_anchors_fields_are_checked_as_read",
-        92,
+        91,
     ),
     (
         "objsig",
         "trailer::proofs::a_block_of_certificates_cuts_into_its_record_fields",
-        87,
+        88,
     ),
     (
         "objsig",
         "trailer::proofs::a_certificate_of_another_length_is_refused",
-        94,
+        131,
     ),
     (
         "objsig",
         "trailer::proofs::a_record_with_a_version_2_length_certificate_decodes_its_fields",
-        118,
+        121,
     ),
     (
         "objsig",
         "trailer::proofs::a_record_with_a_version_3_length_certificate_decodes_its_fields",
-        139,
+        159,
     ),
     (
         "objsig",
         "trailer::proofs::a_record_with_two_certificates_decodes_its_fields",
-        108,
+        130,
     ),
     (
         "objsig",
@@ -503,7 +535,7 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "objsig",
         "trailer::proofs::every_block_cuts_into_its_record_fields",
-        139,
+        96,
     ),
     (
         "sessiond-config",

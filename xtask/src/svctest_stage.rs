@@ -52,7 +52,7 @@ use svctest_fixtures::{CRASHD_RECIPE, ENV, Fixture, NONE, PHASES_ENV, Set};
 
 use crate::error::{Context as _, Result, bail};
 use crate::layers::{self, Layer};
-use crate::signing::body_of;
+use crate::signing::{Signer, body_of};
 use crate::sysroot::ImageHarness;
 use crate::util::step;
 
@@ -411,6 +411,73 @@ fn stage_profiles(sysroot: &Path) -> Result<()>
     let dst = sysroot.join(POLICY);
     fs::copy(&policy, &dst)
         .with_context(|| format!("copying {} -> {}", policy.display(), dst.display()))?;
+    Ok(())
+}
+
+/// The count of trust files the services layer's image policy lets the
+/// test statement's `trust/` directory hold: the one it holds.
+const MACHINE_TRUST: u64 = 1;
+
+/// Whether `line` of image policy is one of the lines that admit
+/// provisioning statements, which [`write_machine_admit`] writes.
+fn is_admit_line(line: &str) -> bool
+{
+    use sessiond_config::policy::{MACHINE_CONFIG_KEY, MACHINE_TRUST_KEY, OWNER_TRUST_KEY};
+    line.split_once('=').is_some_and(|(key, _)| {
+        [MACHINE_CONFIG_KEY, MACHINE_TRUST_KEY, OWNER_TRUST_KEY].contains(&key.trim())
+    })
+}
+
+/// In a sysroot that stages the svctest boot, write into its image policy,
+/// the services layer's ([`stage_profiles`]), the lines that admit the test
+/// statement (`svctest_fixtures::statements`) when the pack writes it
+/// (`crate::apps::statements::writes_statements`): `machine-config = admit`
+/// the pin of the build's root (`Signer::root_pin`), which signs the
+/// statement, and `machine-config.trust` [`MACHINE_TRUST`]. Lines of those
+/// keys an earlier sign wrote are dropped first, so a sysroot whose pack
+/// writes no statement admits none. Called by the sign before it signs the
+/// configuration trees; a policy whose body already holds those lines is
+/// left as it is. The services layer's policy in the tree carries no such
+/// line, since the pin is the build identity's.
+///
+/// # Errors
+///
+/// Those of [`Signer::root_pin`]; when the policy cannot be read or
+/// written, or is not UTF-8.
+pub(crate) fn write_machine_admit(sysroot: &Path, signer: &Signer) -> Result<()>
+{
+    use std::fmt::Write as _;
+
+    use sessiond_config::policy::{ADMIT, MACHINE_CONFIG_KEY, MACHINE_TRUST_KEY};
+    let path = sysroot.join(POLICY);
+    let svctest = ImageHarness::Svctest
+        .staged()
+        .is_some_and(|recipe| sysroot.join(recipe).is_file());
+    if !svctest || !path.is_file()
+    {
+        return Ok(());
+    }
+    let object = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let body = body_of(&object)?;
+    let held =
+        std::str::from_utf8(body).with_context(|| format!("{} is not UTF-8", path.display()))?;
+    let mut text: String = held
+        .lines()
+        .filter(|line| !is_admit_line(line))
+        .flat_map(|line| [line, "\n"])
+        .collect();
+    if crate::apps::statements::writes_statements(signer, sysroot)
+    {
+        let pin = crate::signing::store::hex(&signer.root_pin()?);
+        let _ = write!(
+            text,
+            "{MACHINE_CONFIG_KEY} = {ADMIT} {pin}\n{MACHINE_TRUST_KEY} = {MACHINE_TRUST}\n"
+        );
+    }
+    if text.as_bytes() != body
+    {
+        fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    }
     Ok(())
 }
 
@@ -1384,9 +1451,59 @@ mod tests
         }
     }
 
+    // Defect caught: the svctest image's policy not admitting the root that signs the test
+    // statement, so no session's tree is given the machine root; an admit line left in a
+    // sysroot whose pack writes no statement, or written into the policy of an image that
+    // stages no svctest; or a line the policy decoder refuses.
+    #[test]
+    fn the_svctest_policy_admits_the_test_statement_when_the_pack_writes_it()
+    {
+        use crate::apps::test_sets::{LEADER_SOURCE, PROGRAM_SOURCE};
+
+        let root = scratch("machine-admit");
+        let signer =
+            crate::signing::testing::signer(&root.join("keys"), crate::arch::Arch::Riscv64);
+        let sysroot = root.join("sysroot");
+        let policy = sysroot.join(POLICY);
+        fs::create_dir_all(policy.parent().unwrap()).unwrap();
+        let read = || fs::read_to_string(&policy).unwrap();
+        let base = "interface.remote = operator\n";
+        fs::write(&policy, base).unwrap();
+        write_machine_admit(&sysroot, &signer).unwrap();
+        assert_eq!(read(), base, "a policy of an image that stages no svctest");
+        let recipe = sysroot.join(ImageHarness::Svctest.staged().unwrap());
+        fs::create_dir_all(recipe.parent().unwrap()).unwrap();
+        fs::write(&recipe, "").unwrap();
+        fs::write(&policy, format!("{base}machine-config = admit 00\n")).unwrap();
+        write_machine_admit(&sysroot, &signer).unwrap();
+        assert_eq!(read(), base, "a sysroot whose pack writes no statement");
+        for source in [PROGRAM_SOURCE, LEADER_SOURCE]
+        {
+            let path = sysroot.join(source);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"program").unwrap();
+        }
+        write_machine_admit(&sysroot, &signer).unwrap();
+        let pin = crate::signing::store::hex(&signer.root_pin().unwrap());
+        let admitted =
+            format!("{base}machine-config = admit {pin}\nmachine-config.trust = {MACHINE_TRUST}\n");
+        assert_eq!(read(), admitted);
+        let text = read();
+        let decoded = sessiond_config::policy::decode(text.as_bytes()).unwrap();
+        let machine = decoded.machine.expect("the policy admits a statement");
+        assert_eq!(machine.trust, MACHINE_TRUST);
+        let (pins, count) = machine.pins();
+        assert_eq!(count, 1);
+        assert_eq!(pins[0], signer.root_pin().unwrap());
+        write_machine_admit(&sysroot, &signer).unwrap();
+        assert_eq!(read(), admitted, "a second sign");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     // Defect caught: a profile of the services layer led by a program, which
     // its image does not hold, or by another binary than the leader fixture
-    // svctest drives or the test app that runs it; a services layer with no image policy of its own; or
+    // svctest drives or the test apps that run it (the fixtures set's leader app and the test
+    // statement's machine app); a services layer with no image policy of its own; or
     // either sessiond recipe naming a leader in its argv again, so the two
     // would lead sessions differently.
     #[test]
@@ -1418,8 +1535,15 @@ mod tests
                 svctest_fixtures::apps::LEADER_APP,
                 svctest_fixtures::apps::LEADER_ENTRY
             );
+            let machine = format!(
+                "app {} {}",
+                svctest_fixtures::statements::MACHINE_APP,
+                svctest_fixtures::statements::MACHINE_LEADER_ENTRY
+            );
             assert!(
-                leaders == ["program /system/tests/fixtures/programs/leader"] || leaders == [app],
+                leaders == ["program /system/tests/fixtures/programs/leader"]
+                    || leaders == [app]
+                    || leaders == [machine],
                 "{}: {leaders:?}",
                 path.display()
             );

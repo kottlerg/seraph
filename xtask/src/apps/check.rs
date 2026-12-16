@@ -444,6 +444,28 @@ pub fn check(volume: &Volume<'_>, holds: &dyn Fn(&str) -> bool, fixtures: Fixtur
             ));
         }
     }
+    // The image set of the machine set, written with the statement, lists the
+    // machine store's app too.
+    let machine_image_set = statements::IMAGE_SET;
+    if volume.files.contains_key(machine_image_set)
+    {
+        if holds(machine_image_set)
+        {
+            check_set(
+                volume,
+                machine_image_set,
+                machine_store,
+                Fixtures::None,
+                &mut found,
+            );
+        }
+        else
+        {
+            found.push(format!(
+                "{machine_image_set}: a test set the image's kind does not hold"
+            ));
+        }
+    }
     ensure!(
         found.is_empty(),
         "its stores and sets do not agree with their seals:\n  {}",

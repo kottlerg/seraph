@@ -741,11 +741,7 @@ impl Sessiond
         let view = self.open_view(key, slot, record, &opened)?;
         // Its badge names the session; 0 when it cannot be made, which
         // fails the install below.
-        let bootstrap = crate::rounds::leader_badge(key)
-            .and_then(|badge| {
-                syscall::cap_derive_badge(self.bootstrap, syscall::RIGHTS_EP_SEND, badge).ok()
-            })
-            .unwrap_or(0);
+        let bootstrap = crate::rounds::leader_send(self.bootstrap, key);
         // Each create of the leader starts a job of its own, which the
         // job-root capability lists and destroys (§ Stop Sources).
         let marked = calls::mark_job_root(self.session_creator, handle, record.opt_out());

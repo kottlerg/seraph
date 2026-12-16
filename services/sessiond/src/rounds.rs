@@ -122,16 +122,20 @@ pub fn now_ms(epoch: Instant) -> u64
         .max(1)
 }
 
-/// The badge of a session's per-session SEND on the bootstrap endpoint: the
-/// client kind, no right, and the session's bootstrap identity.
-pub fn leader_badge(key: u64) -> Option<u64>
+/// A session's per-session SEND on the bootstrap endpoint `bootstrap`,
+/// badged with the client kind, no right, and the session's bootstrap
+/// identity; 0 when it cannot be made.
+pub fn leader_send(bootstrap: u64, key: u64) -> u64
 {
     Badge::new(
         Kind::CLIENT,
         Rights::NONE,
         sessiond_table::bootstrap_identity(key),
     )
-    .map(Badge::raw)
+    .and_then(|badge| {
+        syscall::cap_derive_badge(bootstrap, syscall::RIGHTS_EP_SEND, badge.raw()).ok()
+    })
+    .unwrap_or(0)
 }
 
 impl Sessiond

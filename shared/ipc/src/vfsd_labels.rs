@@ -276,6 +276,12 @@ pub const MAX_ANCHORS: usize = 16;
 /// The most owners watches vfsd holds, across every minter.
 pub const MAX_OWNER_WATCHES: usize = 4;
 
+/// The most sessions vfsd holds open, across every minter: [`OPEN_SESSION`]
+/// refuses `TABLE_FULL` beyond it (docs/limits.md § vfsd and namespace). A
+/// minter that queues its ended sessions' [`END_SESSION`]s needs no more
+/// room than this.
+pub const MAX_SESSIONS: usize = 1024;
+
 /// The holder of a session-minter badge, named by the badge's identity: the
 /// set is closed, and [`decode_minter`] refuses any other identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

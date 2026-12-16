@@ -437,7 +437,7 @@ a mount is there and the losses since vfsd started.
 
 | Bound | Value | Refusal |
 |---|---|---|
-| Sessions, across minters | 1024 (`vfsd_session::MAX_SESSIONS`) | `TABLE_FULL` |
+| Sessions, across minters | 1024 (`vfsd_labels::MAX_SESSIONS`) | `TABLE_FULL` |
 | Anchors per session | 16 (`vfsd_labels::MAX_ANCHORS`) | `TABLE_FULL` |
 | Root path | 240 bytes (`vfsd_labels::MAX_ROOT_PATH`) | `INVALID_ARGUMENT` |
 | Owners watches, across minters | 4 (`vfsd_labels::MAX_OWNER_WATCHES`) | `TABLE_FULL` |

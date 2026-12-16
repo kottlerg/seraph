@@ -39,7 +39,7 @@ The leader prints the prompt `$ ` before each command and reads one line from st
 | Command | Effect |
 |---|---|
 | `echo <args>` | Prints the arguments, separated by single spaces, and a newline to stdout |
-| `caps <names>` | Prints `<name>=<kind>` for each name, the kind of the capability its named rounds gave under it (`notification`, `event-queue`, `other`, or `missing`), then `creator=held` or `creator=gone`, whether its creator endpoint's slot still names a capability |
+| `caps <names>` | Prints `<name>=<kind>` for each name, the kind of the capability its named rounds gave under it (`notification`, `event-queue`, `endpoint`, `other`, or `missing`), then `creator=held` or `creator=gone`, whether its creator endpoint's slot still names a capability |
 | `text` | Prints `text <address>`, the address in hex of a page of the leader's own text that it has run |
 | `exit` | Ends the leader with status `0` |
 | a word containing `/` | Starts the image at that path as a job, with the rest of the line as its arguments; its stdout and stderr are copied to the leader's, and each later line is forwarded to its stdin until it ends, after which the leader prompts again. A failed start prints `leader: <path>: <error>` to stderr |

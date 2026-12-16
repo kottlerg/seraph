@@ -16,6 +16,8 @@ test = false
 # The death queues and the wait set the service threads wait on.
 death-set = { path = "../../shared/death-set" }
 ipc = { path = "../../shared/ipc" }
+# The namespace rights of the root every leader receives by name.
+namespace-protocol = { path = "../../shared/namespace-protocol" }
 # The signed index of the profiles and grants directories (`objsig::index`).
 objsig = { path = "../../shared/objsig" }
 # The rounds protocol a leader's creator endpoint serves (CREATOR_ROUNDS_*).

@@ -20,10 +20,10 @@ use ipc::badge::Rights;
 use ipc::gate::Admitted;
 use ipc::procmgr_labels::{OBSERVE_CAUSE_EXITED, OBSERVE_EVENT_END, ObserverEvent};
 use ipc::procmgr_process_state::EXITED;
-use ipc::{IpcMessage, procmgr_labels, sessiond_labels as sl};
+use ipc::{IpcMessage, procmgr_labels, sessiond_labels as sl, vfsd_errors};
 use sessiond_config::launch::{Budget, LeaderCreate};
 use sessiond_config::profile::Start;
-use sessiond_table::{Interface, Refused, Storage, Tables};
+use sessiond_table::{Interface, OwnerStorage, Refused, Session, Storage, Tables};
 use syscall::DeathEvent;
 use syscall_abi::SyscallError;
 
@@ -46,6 +46,16 @@ enum Unopened
     NotReady,
 }
 
+/// What a session's start waits for, when it cannot start now.
+#[derive(Clone, Copy)]
+enum Waits
+{
+    /// A profile it requires has no started session.
+    Requirement,
+    /// It uses owner storage, and no mount is at `/data/owners`.
+    OwnerStorage,
+}
+
 /// The budget nodes of a session, made under sessiond's own node.
 #[derive(Clone, Copy)]
 struct Nodes
@@ -66,6 +76,42 @@ enum Settled
     Pending,
     /// `START_SESSION` started the leader.
     Started,
+}
+
+/// Why the leader of a session was not made; nothing is left made.
+enum Unmade
+{
+    /// A step failed: the code `CREATE_FAILED` carries, memmgr's,
+    /// procmgr's or vfsd's refusal, or 0 for a step of sessiond's own.
+    Failed(u64),
+    /// The profile uses owner storage, and a loss of `/data/owners`, or
+    /// no mount there, explains vfsd's refusal of the owner's root
+    /// (`NO_MOUNT`) or was read while the session was opened: the open is
+    /// refused `OWNERS_ABSENT`, and a boot start is held for the mount,
+    /// its end charging no restart.
+    OwnersAbsent,
+    /// vfsd refused the owner's root `NO_MOUNT` while its last report finds
+    /// the mount there with no loss since, as while the mount's driver
+    /// restarts: the open is refused `OWNERS_ABSENT` all the same, and a
+    /// boot start's end is charged to its restarts, so their limit and
+    /// backoff bound the retries.
+    OwnersBusy,
+    /// The session was retired meanwhile, by the shutdown step or its
+    /// interface's end.
+    Retired,
+}
+
+/// How [`Sessiond::fill`] found the session it filled in.
+enum Filled
+{
+    /// The entry holds what was made.
+    Done,
+    /// The session was retired meanwhile; its entry is gone.
+    Retired,
+    /// The entry holds what was made, an owner root among it, and a loss of
+    /// `/data/owners` was read since the root was minted: the session is
+    /// refused.
+    OwnersLost,
 }
 
 impl Sessiond
@@ -279,12 +325,13 @@ impl Sessiond
                 std::os::seraph::log!(debug: "session {slot} opened");
                 IpcMessage::builder(sl::SUCCESS).word(0, key).build()
             }
-            Err(Some(code)) =>
+            Err(Unmade::Failed(code)) =>
             {
                 std::os::seraph::log!(warn: "session not opened, code={code:#x}");
                 IpcMessage::builder(sl::CREATE_FAILED).word(0, code).build()
             }
-            Err(None) => IpcMessage::new(sl::SHUTTING_DOWN),
+            Err(Unmade::OwnersAbsent | Unmade::OwnersBusy) => IpcMessage::new(sl::OWNERS_ABSENT),
+            Err(Unmade::Retired) => IpcMessage::new(sl::SHUTTING_DOWN),
         }
     }
 
@@ -315,9 +362,11 @@ impl Sessiond
                 let id = tables.interfaces.get(interface).and_then(|i| i.id);
                 let profile = self.openable(id, name).ok_or(Unopened::Profile)?;
                 let rank = self.loaded.records.get(profile).map_or(0, |r| r.rank);
-                if !self.requirements_started(&tables, profile)
+                match self.waits(&tables, profile)
                 {
-                    return Err(Unopened::NotReady);
+                    Some(Waits::Requirement) => return Err(Unopened::NotReady),
+                    Some(Waits::OwnerStorage) => return Err(label(sl::OWNERS_ABSENT)),
+                    None => (),
                 }
                 match tables.open(interface, profile, rank)
                 {
@@ -340,14 +389,28 @@ impl Sessiond
         Err(label(sl::TABLE_FULL))
     }
 
-    /// Whether every profile the profile `profile` requires has a started
-    /// session.
-    fn requirements_started(&self, tables: &Tables, profile: usize) -> bool
+    /// What a session of the profile `profile` waits for before it starts:
+    /// `None` when each profile it requires has a started session and the
+    /// owner storage it uses is present.
+    fn waits(&self, tables: &Tables, profile: usize) -> Option<Waits>
     {
-        self.loaded
-            .records
-            .get(profile)
-            .is_some_and(|r| r.requires.iter().all(|&req| tables.has_started(req)))
+        let Some(record) = self.loaded.records.get(profile)
+        else
+        {
+            return Some(Waits::Requirement);
+        };
+        if !tables.may_start(&record.requires, OwnerStorage::Unused)
+        {
+            Some(Waits::Requirement)
+        }
+        else if !tables.may_start(&[], record.owner_storage)
+        {
+            Some(Waits::OwnerStorage)
+        }
+        else
+        {
+            None
+        }
     }
 
     /// Grow the session table to `wanted` slots: the room made outside the
@@ -364,8 +427,9 @@ impl Sessiond
     /// Take a session slot of the profile `profile`, which starts at boot,
     /// with no interface, growing the session table when it has no slot free:
     /// the key and the slot, pinned for the caller, or why none was taken. A
-    /// profile one of whose requirements has no started session takes none
-    /// and waits for it ([`Tables::wait_for_requirements`]).
+    /// profile one of whose requirements has no started session, or whose
+    /// owner storage is absent, takes none and waits for it
+    /// ([`Tables::hold_start`]).
     fn take_boot_slot(&self, profile: usize) -> Result<(u64, usize), &'static str>
     {
         let rank = self.loaded.records.get(profile).map_or(0, |r| r.rank);
@@ -373,10 +437,19 @@ impl Sessiond
         {
             let wanted = {
                 let mut tables = self.tables();
-                if !self.requirements_started(&tables, profile)
+                match self.waits(&tables, profile)
                 {
-                    tables.wait_for_requirements(profile);
-                    return Err("it waits for a profile it requires to start");
+                    Some(Waits::Requirement) =>
+                    {
+                        tables.hold_start(profile);
+                        return Err("it waits for a profile it requires to start");
+                    }
+                    Some(Waits::OwnerStorage) =>
+                    {
+                        tables.hold_start(profile);
+                        return Err("it waits for /data/owners to be mounted");
+                    }
+                    None => (),
                 }
                 match tables.open_boot(profile, rank)
                 {
@@ -418,14 +491,32 @@ impl Sessiond
                 return;
             }
         };
-        if let Err(code) =
-            self.create_leader(key, slot, profile, 0, process_abi::CREATOR_ROUNDS_NAMED)
+        match self.create_leader(key, slot, profile, 0, process_abi::CREATOR_ROUNDS_NAMED)
         {
-            std::os::seraph::log!(
-                warn: "profile {name} not started, code={:#x}",
-                code.unwrap_or(0)
-            );
-            return;
+            Ok(()) => (),
+            Err(Unmade::Failed(code)) =>
+            {
+                std::os::seraph::log!(warn: "profile {name} not started, code={code:#x}");
+                return;
+            }
+            Err(Unmade::OwnersAbsent) =>
+            {
+                // vfsd's loss reached the open before sessiond read it: the
+                // start waits for the mount, as one held before its open does.
+                self.tables().hold_start(profile);
+                std::os::seraph::log!(warn: "profile {name} not started: it waits for /data/owners to be mounted");
+                return;
+            }
+            Err(Unmade::OwnersBusy) =>
+            {
+                std::os::seraph::log!(warn: "profile {name} not started: vfsd cannot serve /data/owners yet");
+                return;
+            }
+            Err(Unmade::Retired) =>
+            {
+                std::os::seraph::log!(warn: "profile {name} not started: its session was retired");
+                return;
+            }
         }
         let Ok((handle, slot)) = self.claim(key, 0)
         else
@@ -469,8 +560,10 @@ impl Sessiond
 
     /// Wait until a boot profile's start is due, and take it: the index of
     /// its profile. A start that waits for a profile it requires is due once
-    /// each has a started session, which [`Self::settle`] notifies; a restart
-    /// once its backoff has passed.
+    /// each has a started session, which [`Self::settle`] notifies, and one
+    /// that waits for owner storage once vfsd reports `/data/owners` mounted
+    /// again, which [`Self::owners_woke`] notifies; a restart once its
+    /// backoff has passed.
     fn next_start(&self) -> usize
     {
         loop
@@ -482,7 +575,9 @@ impl Sessiond
                 self.loaded
                     .records
                     .get(profile)
-                    .map_or(&[][..], |r| r.requires.as_slice())
+                    .map_or((&[][..], OwnerStorage::Unused), |r| {
+                        (r.requires.as_slice(), r.owner_storage)
+                    })
             });
             if let Some(profile) = ready.or_else(|| tables.take_due_restart(now))
             {
@@ -545,16 +640,16 @@ impl Sessiond
 
     /// Make the budget nodes and the leader of the session `key` names, of
     /// the profile `profile`, in `slot`, busy and pinned for the caller,
-    /// with the death relay `relay` (0 for none), and the session's SEND on
-    /// the bootstrap endpoint; configure the leader's tree (a job root, and
+    /// with the death relay `relay` (0 for none), the session's vfsd
+    /// endpoint and root, its record charged to the services node
+    /// (`vfsd::Vfsd::open`), and the session's SEND on the bootstrap
+    /// endpoint; configure the leader's tree (a job root, and
     /// the no-opt-out mark when the profile denies the opt-out), fill its
     /// entry with what was made and the job-root capability, install a copy
     /// of the SEND as the leader's creator endpoint serving `rounds`, and
     /// observe the leader; the pin is given up whatever the outcome.
-    /// `Err(Some)` with the code `CREATE_FAILED` carries, nothing left made
-    /// and the relay deleted or posted; `Err(None)` when the session was
-    /// retired meanwhile, by the shutdown step or its interface's end, what
-    /// was made destroyed.
+    /// On an error nothing is left made, and the relay is deleted or posted
+    /// ([`Unmade`]).
     #[inline(never)]
     fn create_leader(
         &self,
@@ -563,7 +658,7 @@ impl Sessiond
         profile: usize,
         relay: u64,
         rounds: u32,
-    ) -> Result<(), Option<u64>>
+    ) -> Result<(), Unmade>
     {
         let Some(record) = self.loaded.records.get(profile)
         else
@@ -574,7 +669,7 @@ impl Sessiond
             }
             self.end_session(key, "its profile is gone");
             self.release_session(slot);
-            return Err(Some(0));
+            return Err(Unmade::Failed(0));
         };
         let options = LeaderCreate {
             private_image: record.private_image,
@@ -588,9 +683,14 @@ impl Sessiond
             {
                 self.end_session(key, "its leader was not made");
                 self.release_session(slot);
-                return Err(Some(code));
+                return Err(Unmade::Failed(code));
             }
         };
+        // Read before the owner root is minted: a loss read after it refuses
+        // the session when its entry is filled in.
+        let losses = self.tables().owners_losses();
+        let (vfsd, owner_root) =
+            self.open_vfsd(key, slot, record, &nodes, (handle, thread), losses)?;
         // Its badge names the session; 0 when it cannot be made, which
         // fails the install below.
         let bootstrap = crate::rounds::leader_badge(key)
@@ -610,7 +710,7 @@ impl Sessiond
         };
         let marked = calls::mark_job_root(self.session_creator, handle, opt_out);
         let jobs = *marked.as_ref().unwrap_or(&0);
-        let made = sessiond_table::Session {
+        let made = Session {
             node: nodes.session,
             services_node: nodes.services,
             jobs_node: nodes.jobs,
@@ -618,20 +718,35 @@ impl Sessiond
             thread,
             bootstrap,
             jobs,
-            ..sessiond_table::Session::default()
+            vfsd_endpoint: vfsd.endpoint,
+            vfsd_parent: vfsd.parent,
+            vfsd_session: vfsd.session,
+            vfsd_root: vfsd.root,
+            owner_root,
+            ..Session::default()
         };
-        if !self.fill(key, &made)
+        match self.fill(key, &made, losses)
         {
-            calls::destroy_process(handle);
-            crate::finish(&made);
-            self.release_session(slot);
-            return Err(None);
+            Filled::Done => (),
+            Filled::Retired =>
+            {
+                calls::destroy_process(handle);
+                self.finish(&made);
+                self.release_session(slot);
+                return Err(Unmade::Retired);
+            }
+            Filled::OwnersLost =>
+            {
+                self.end_held(key, "/data/owners was lost while it was opened");
+                self.release_session(slot);
+                return Err(Unmade::OwnersAbsent);
+            }
         }
         if let Err(code) = marked
         {
             self.end_session(key, "its leader's tree was not configured");
             self.release_session(slot);
-            return Err(Some(code));
+            return Err(Unmade::Failed(code));
         }
         // The leader's copy descends from the entry's SEND, so the revoke
         // that ends the rounds or the session removes it.
@@ -642,16 +757,102 @@ impl Sessiond
         {
             self.end_session(key, "its creator endpoint was not installed");
             self.release_session(slot);
-            return Err(Some(code));
+            return Err(Unmade::Failed(code));
         }
         if self.watch(key, handle).is_err()
         {
             self.end_session(key, "its leader could not be observed");
             self.release_session(slot);
-            return Err(Some(0));
+            return Err(Unmade::Failed(0));
         }
         self.settle(key, slot, Settled::Pending);
         Ok(())
+    }
+
+    /// Open the session `key`'s vfsd endpoint on its services node and,
+    /// when the profile `record` uses owner storage, have vfsd mint the
+    /// root of its owner's directory under `/data/owners` on it
+    /// (`OWNER_ROOT`), which vfsd makes on the owner's first session:
+    /// what was opened and that root (0 for none), which sessiond holds and
+    /// the leader is not given. When either fails, the leader made
+    /// (`nodes`, and `leader`'s handle and main-thread cap) is destroyed,
+    /// the session ended and its slot `slot` released. When vfsd reports
+    /// no mount at `/data/owners` (`NO_MOUNT`), sessiond reads vfsd's state
+    /// of the mount at once ([`Self::owners_refresh`]): a loss read since
+    /// the report that counted `losses`, or no mount, explains the refusal,
+    /// which is [`Unmade::OwnersAbsent`] and charges no restart; otherwise
+    /// it is [`Unmade::OwnersBusy`], charged. Any other refusal is the
+    /// code to reply.
+    fn open_vfsd(
+        &self,
+        key: u64,
+        slot: usize,
+        record: &crate::profiles::Record,
+        nodes: &Nodes,
+        leader: (u64, u64),
+        losses: u64,
+    ) -> Result<(crate::vfsd::Opened, u64), Unmade>
+    {
+        let (handle, thread) = leader;
+        let unmade = |why: &str, held: bool| {
+            calls::destroy_process(handle);
+            self.finish(&Session {
+                node: nodes.session,
+                services_node: nodes.services,
+                jobs_node: nodes.jobs,
+                handle,
+                thread,
+                ..Session::default()
+            });
+            if held
+            {
+                self.end_held(key, why);
+            }
+            else
+            {
+                self.end_session(key, why);
+            }
+            self.release_session(slot);
+        };
+        let opened = self.vfsd.open(nodes.services).map_err(|code| {
+            unmade("its vfsd endpoint was not opened", false);
+            Unmade::Failed(code)
+        })?;
+        if record.owner_storage == OwnerStorage::Unused
+        {
+            return Ok((opened, 0));
+        }
+        match self
+            .vfsd
+            .owner_root(opened.session, record.owner.to_bytes())
+        {
+            Ok(root) => Ok((opened, root)),
+            Err(code) =>
+            {
+                self.vfsd.close(&opened, &[opened.root]);
+                if code == vfsd_errors::NO_MOUNT
+                {
+                    if self.owners_refresh(losses)
+                    {
+                        unmade("no mount is at /data/owners", true);
+                        Err(Unmade::OwnersAbsent)
+                    }
+                    else
+                    {
+                        unmade(
+                            "vfsd refused its owner's root while the mount is there",
+                            false,
+                        );
+                        Err(Unmade::OwnersBusy)
+                    }
+                }
+                else
+                {
+                    unmade("its owner's root was not made", false);
+                    Err(Unmade::Failed(code))
+                }
+            }
+        }
     }
 
     /// Make the budget nodes `record` asks and the leader, charged to the
@@ -682,11 +883,18 @@ impl Sessiond
         .inspect_err(|_| release_nodes(nodes))
     }
 
-    /// Fill the entry of the session `key` names with what `made` holds;
-    /// `false` when the session was retired meanwhile.
-    fn fill(&self, key: u64, made: &sessiond_table::Session) -> bool
+    /// Fill the entry of the session `key` names with what `made` holds,
+    /// and say how it was found: retired meanwhile, or holding an owner root
+    /// with a loss of `/data/owners` read since vfsd's report that counted
+    /// `losses`, read before the root was minted (`Tables::owners_held`),
+    /// since that loss's hangup may have passed the entry. The check is made
+    /// under the lock the fill takes, so a loss read after it finds the
+    /// entry.
+    fn fill(&self, key: u64, made: &Session, losses: u64) -> Filled
     {
-        self.tables()
+        let mut tables = self.tables();
+        let held = made.owner_root == 0 || tables.owners_held(losses);
+        let filled = tables
             .sessions
             .get_mut(key)
             .map(|session| {
@@ -697,8 +905,20 @@ impl Sessiond
                 session.thread = made.thread;
                 session.bootstrap = made.bootstrap;
                 session.jobs = made.jobs;
+                session.vfsd_endpoint = made.vfsd_endpoint;
+                session.vfsd_parent = made.vfsd_parent;
+                session.vfsd_session = made.vfsd_session;
+                session.vfsd_root = made.vfsd_root;
+                session.owner_root = made.owner_root;
             })
-            .is_some()
+            .is_some();
+        drop(tables);
+        match (filled, held)
+        {
+            (false, _) => Filled::Retired,
+            (true, true) => Filled::Done,
+            (true, false) => Filled::OwnersLost,
+        }
     }
 
     /// Observe the leader through procmgr (`OBSERVE`), posting to a death
@@ -971,6 +1191,166 @@ impl Sessiond
         self.tables().reopen();
         std::os::seraph::log!(notice: "sessions open again: the machine did not go down");
         IpcMessage::new(sl::SUCCESS)
+    }
+
+    // ── Owner storage ────────────────────────────────────────────────────
+
+    /// vfsd set an owners notice: read its state of `/data/owners`, which
+    /// decides what changed, whatever bits the notice carried. A loss hangs
+    /// up every session that holds owner storage; a return notifies
+    /// [`Self::changed`], so the starts held for it are taken. A state that
+    /// cannot be read holds every start that uses owner storage, and hangs up
+    /// nothing, until a later notice's is. The service threads share the
+    /// notice, so one thread at a time takes it, reads the state and applies
+    /// it ([`Self::owners`]).
+    pub(crate) fn owners_woke(&self)
+    {
+        let _watch = self
+            .owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.vfsd.take_notice()
+        {
+            return;
+        }
+        self.owners_apply();
+    }
+
+    /// vfsd refused an owner root `NO_MOUNT`: read vfsd's state of
+    /// `/data/owners` now and apply it as a notice's is, and say whether it
+    /// explains the refusal: no mount, or a loss read since the report that
+    /// counted `losses`, which a notice not read yet may carry. A start held
+    /// for the mount then waits on a current report rather than being taken
+    /// again on a stale one; the notice, still set, is read later and finds
+    /// no change. A refusal the state does not explain comes from a mount
+    /// that vfsd counts as there but cannot serve, as while its driver
+    /// restarts.
+    fn owners_refresh(&self, losses: u64) -> bool
+    {
+        let _watch = self
+            .owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.owners_apply();
+        !self.tables().owners_held(losses)
+    }
+
+    /// Read vfsd's state of `/data/owners` and apply it, the caller
+    /// holding [`Self::owners`] (`Self::owners_woke`).
+    fn owners_apply(&self)
+    {
+        let Some(state) = self.vfsd.owners_state()
+        else
+        {
+            self.tables().owners_unknown();
+            std::os::seraph::log!(warn: "/data/owners counts as absent: its state was not read");
+            return;
+        };
+        let change = self
+            .tables()
+            .owners_read(crate::vfsd::mount_of(&state), state.losses);
+        if change.lost
+        {
+            let hung = self.hang_up_owner_sessions();
+            std::os::seraph::log!(
+                notice: "/data/owners was lost ({} losses): {hung} sessions hung up",
+                state.losses
+            );
+        }
+        if change.returned
+        {
+            std::os::seraph::log!(notice: "/data/owners is mounted again");
+            self.changed.notify_all();
+        }
+    }
+
+    /// Hang up every session that holds owner storage and is not hung up
+    /// already: post `HANGUP_CODE` to each started leader through
+    /// `INTERRUPT`, which destroys a leader that takes no upcall, and arm
+    /// its end at its profile's `hangup_grace` from now; how many were hung
+    /// up.
+    fn hang_up_owner_sessions(&self) -> u64
+    {
+        let mut hung: u64 = 0;
+        let mut from = 0;
+        loop
+        {
+            let next = self
+                .tables()
+                .sessions
+                .pin_next(from, |s| s.owner_root != 0 && s.hangup_ms == 0);
+            let Some((slot, key)) = next
+            else
+            {
+                break;
+            };
+            let session = self.tables().sessions.at(slot).copied().unwrap_or_default();
+            if session.started && session.handle != 0
+            {
+                let _ = calls::interrupt(session.handle, sl::HANGUP_CODE);
+            }
+            let grace = self
+                .loaded
+                .records
+                .get(session.profile)
+                .map_or(0, |r| r.hangup_ms);
+            // A deadline of 0 reads as no hangup, so the earliest is 1.
+            let deadline = crate::rounds::now_ms(self.epoch)
+                .saturating_add(grace)
+                .max(1);
+            if self.tables().hang_up(key, deadline)
+            {
+                hung = hung.saturating_add(1);
+            }
+            self.release_session(slot);
+            from = slot.saturating_add(1);
+        }
+        hung
+    }
+
+    /// `HOLD_ROOTS`: copies of the vfsd roots of the session `key` names,
+    /// of the interface registered under `nonce`, derived from sessiond's
+    /// under a pin on its slot; refused `INVALID_ARGUMENT` without the
+    /// services layer's test hooks.
+    #[inline(never)]
+    pub(crate) fn hold_roots(&self, nonce: u64, key: u64) -> IpcMessage
+    {
+        if !self.hold
+        {
+            return IpcMessage::new(sl::INVALID_ARGUMENT);
+        }
+        let mut tables = self.tables();
+        let Some(interface) = tables.interface_of(nonce)
+        else
+        {
+            return IpcMessage::new(sl::UNKNOWN_INTERFACE);
+        };
+        let theirs = tables
+            .sessions
+            .get(key)
+            .is_some_and(|s| s.interface == interface && s.vfsd_root != 0);
+        let pinned = theirs
+            .then(|| tables.sessions.pin(key))
+            .flatten()
+            .and_then(|slot| tables.sessions.at(slot).copied().map(|s| (slot, s)));
+        drop(tables);
+        let Some((slot, session)) = pinned
+        else
+        {
+            return IpcMessage::new(sl::NO_SESSION);
+        };
+        let mut builder = IpcMessage::builder(sl::SUCCESS);
+        for root in [session.vfsd_root, session.owner_root]
+        {
+            if let Some(copy) = (root != 0)
+                .then(|| syscall::cap_derive(root, syscall::RIGHTS_ALL).ok())
+                .flatten()
+            {
+                builder = builder.cap(copy);
+            }
+        }
+        self.release_session(slot);
+        builder.build()
     }
 
     // ── Deaths ───────────────────────────────────────────────────────────

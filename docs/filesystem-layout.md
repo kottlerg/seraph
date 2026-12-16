@@ -39,7 +39,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 |---|---|
 | The machine store and the machine set (§ The machine's tree) | #2147 |
 | `/programs` removed (§ Today, § Session view) | #2151 |
-| An owner's directory created on its first session; the loss of owners' storage (§ Owners) | #2138 |
 | Spaces, and machine-profile and space owners found and recorded in the owner registry (§ Owners) | #2156 |
 | The session view: `/apps`, `/commands`, `/files`, `/settings`, `/spaces`, the operator option (§ Session view) | #2141 |
 | `/scratch`, `/temp`, `/runtime`, the recovery console (§ Owners, § Session view) | #2142 |

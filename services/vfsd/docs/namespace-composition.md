@@ -525,7 +525,8 @@ IPC and never together with `root_backend`'s.
 vfsd tells each owners watch when the mount at `/data/owners` is removed, by an `UNMOUNT`, its
 driver's death with its restart budget spent, a restart that fails or its disk's loss (§ Unmount,
 § Driver death and device loss, § Driver restart), and when a mount is installed there again
-(`OWNERS_LOST`, `OWNERS_RETURNED`).
+(`OWNERS_LOST`, `OWNERS_RETURNED`). sessiond holds one watch, made at its start
+([services/sessiond/README.md](../../sessiond/README.md)).
 
 ---
 

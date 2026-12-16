@@ -147,8 +147,8 @@ fn serve(rx: &Receiver<Event>, tx: &Sender<Event>)
 }
 
 /// `<name>=<kind>` for each of `names`, the kind of the capability the
-/// named rounds gave under it (`notification`, `event-queue`, `other`, or
-/// `missing`), then `creator=held` or `creator=gone`: whether the slot of
+/// named rounds gave under it (`notification`, `event-queue`, `endpoint`,
+/// `other`, or `missing`), then `creator=held` or `creator=gone`: whether the slot of
 /// the creator endpoint still names a capability.
 fn caps_line(names: &[&str]) -> String
 {
@@ -165,6 +165,7 @@ fn caps_line(names: &[&str]) -> String
             None => "missing",
             Some(syscall_abi::CAP_TAG_NOTIFICATION) => "notification",
             Some(syscall_abi::CAP_TAG_EVENT_QUEUE) => "event-queue",
+            Some(syscall_abi::CAP_TAG_ENDPOINT) => "endpoint",
             Some(_) => "other",
         };
         let _ = write!(line, "{name}={kind} ");

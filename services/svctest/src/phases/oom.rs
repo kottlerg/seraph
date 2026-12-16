@@ -417,25 +417,7 @@ fn probe(fixture: u64, phase: &str, what: &str) -> (u64, u64)
     (reply.word(0), reply.word(1))
 }
 
-/// How [`critical_window`] ends.
-#[derive(Clone, Copy)]
-pub(super) enum WindowEnd
-{
-    /// With oomd's stop mode, at oomd's stop of the fixture, at least its
-    /// grace after the level reads `CRITICAL`, which nothing orders after
-    /// `during`; otherwise svctest stops the fixture this long after
-    /// `during` returns.
-    Hold(Duration),
-    /// Once `during` has returned. With oomd's stop mode, `stopsrc`'s gate
-    /// (`ipc::stopsrc_labels::GATE`), set before the fill, holds every act
-    /// of oomd's off the fixture, a service, until svctest withdraws it after
-    /// `during`, and oomd's next act then stops the fixture; otherwise svctest
-    /// stops it after `during`. The staged set must then declare `stopsrc`
-    /// when oomd stops ([`gate_staged`]).
-    Done,
-}
-
-/// Whether the staged set holds what a [`WindowEnd::Done`] window needs:
+/// Whether the staged set holds what a [`critical_window`] needs:
 /// `stopsrc`, whose gate holds oomd off the fixture, when oomd's recipe sets
 /// its stop mode. Logs the phase's skip, naming `stopsrc`, when it does not.
 pub(super) fn gate_staged(phase: &str) -> bool
@@ -452,11 +434,15 @@ pub(super) fn gate_staged(phase: &str) -> bool
 /// Hold the level at `CRITICAL` for `phase`, through the `memhog` fixture,
 /// which the staged set must declare ([`super::fixtures`]): wait for
 /// `NORMAL`, have the fixture fill the pool down to the growth floor, run
-/// `during` once the level reads `CRITICAL`, end the window as `end` says,
-/// and wait for the level to fall back to `NORMAL`. svctest stops the fixture
-/// itself, through its stop authority, when oomd's recipe does not set its
-/// stop mode. The fixture's next instance must then answer with a new nonce
-/// and no pages.
+/// `during` once the level reads `CRITICAL`, have the fixture stopped once
+/// `during` has returned, and wait for the level to fall back to `NORMAL`.
+/// With oomd's stop mode, `stopsrc`'s gate (`ipc::stopsrc_labels::GATE`), set
+/// before the fill, holds every act of oomd's off the fixture, a service,
+/// until svctest withdraws it after `during`, and oomd's next act then stops
+/// the fixture, so nothing `during` waits for races oomd's grace; the staged
+/// set must then declare `stopsrc` ([`gate_staged`]). Otherwise svctest stops
+/// the fixture itself after `during`, through its stop authority. The
+/// fixture's next instance must then answer with a new nonce and no pages.
 ///
 /// From the fill to the fixture's stop the fixture holds the pool at the growth
 /// floor, so a process outside the system reserve takes no free page, except
@@ -466,7 +452,7 @@ pub(super) fn gate_staged(phase: &str) -> bool
 /// within [`NORMAL_WAIT`]. `during`, the reads of the level and the stop must
 /// allocate nothing and write no log line; the stack they use is touched before
 /// the fill.
-pub(super) fn critical_window(caps: &Caps, phase: &str, end: WindowEnd, during: impl FnOnce())
+pub(super) fn critical_window(caps: &Caps, phase: &str, during: impl FnOnce())
 {
     let stops = oomd_config(phase).mode == oomd_policy::Mode::Stop;
     await_level(MemoryPressure::Normal, phase, "before the fill");
@@ -491,7 +477,7 @@ pub(super) fn critical_window(caps: &Caps, phase: &str, end: WindowEnd, during: 
             );
         (cap, key)
     });
-    let gate = (stops && matches!(end, WindowEnd::Done)).then(|| {
+    let gate = stops.then(|| {
         assert!(
             fixtures::staged(Fixture::Stopsrc),
             "{phase}: oomd stops memhog, and no stopsrc is staged to hold it off"
@@ -511,10 +497,6 @@ pub(super) fn critical_window(caps: &Caps, phase: &str, end: WindowEnd, during: 
     }
     if let Some((cap, key)) = own_stop
     {
-        if let WindowEnd::Hold(hold) = end
-        {
-            let _ = syscall::thread_sleep(u64::try_from(hold.as_millis()).unwrap_or(u64::MAX));
-        }
         let label = super::svcmgr::stop_candidate(cap, key);
         assert_eq!(
             label,

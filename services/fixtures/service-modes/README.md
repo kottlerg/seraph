@@ -231,7 +231,8 @@ and withdraw it to decide when oomd moves on to memhog: oomd stops the job befor
 fixture reports it stopped ([services/svctest/README.md](../../svctest/README.md)). Its
 `rtc_create_retry` phase sets the gate before memhog fills memory and withdraws it once devmgr's
 restart of the RTC driver has settled, so oomd stops memhog only after devmgr's create was made
-while memory was critical. A fixture that
+while memory was critical, and its `logd_reserve` phase sets it the same way and withdraws it once
+svcmgr's restart of logd serves, so oomd stops memhog only after that restart. A fixture that
 lacks its endpoint or nonce logs an error and exits.
 
 Source: `src/stopsrc.rs`.

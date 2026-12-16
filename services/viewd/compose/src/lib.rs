@@ -434,5 +434,7 @@ pub fn settings_path(pin: &Pin, identifier: &[u8]) -> Vec<u8>
     path
 }
 
+pub mod launch;
+
 #[cfg(test)]
 mod tests;

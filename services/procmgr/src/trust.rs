@@ -196,6 +196,28 @@ fn index_id(ctx: &ProcmgrCtx, cap: u64) -> Result<u64, u64>
     }
 }
 
+/// The record id of the open verified-index handle `cap` names, checked
+/// before the request that carries it is admitted
+/// (services/procmgr/docs/ipc-interface.md § Requests that wait on a sender's
+/// server, **Admission**), so a request on a bad or closed handle gets its
+/// own refusal and never `BUSY`. A handle closed after the check is refused
+/// `INVALID_BADGE` when the request reads its record.
+///
+/// # Errors
+/// [`index_id`]'s codes; `INVALID_BADGE` for a closed handle.
+fn open_index_id(ctx: &ProcmgrCtx, cap: u64) -> Result<u64, u64>
+{
+    let id = index_id(ctx, cap)?;
+    if ctx.tables.lock().table.trust().index(id).is_some()
+    {
+        Ok(id)
+    }
+    else
+    {
+        Err(procmgr_errors::INVALID_BADGE)
+    }
+}
+
 /// The parsed statement index a handle's run holds: its object's body.
 fn statement_of(record: &IndexRecord) -> Option<objsig::Statement<'_>>
 {
@@ -577,6 +599,16 @@ fn handle_read_member(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, rep
         reply.set_status(procmgr_errors::INVALID_ARGUMENT);
         return;
     };
+    let id = match open_index_id(ctx, caps.first().copied().unwrap_or(0))
+    {
+        Ok(id) => id,
+        Err(code) =>
+        {
+            release_caps(caps);
+            reply.set_status(code);
+            return;
+        }
+    };
     let (memmgr, reserve) = match crate::sender_account(req.badge, ctx, |_| true)
     {
         Ok(account) => account,
@@ -599,28 +631,25 @@ fn handle_read_member(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, rep
         reserve,
     };
     let deadline = Deadline::after(crate::now_ns(), APP_REQUEST_DEADLINE_MS);
-    let result = index_id(ctx, handle.cap())
-        .and_then(|id| {
-            members(ctx, id, |statement, _| {
-                let line = statement
-                    .index
-                    .find(request.name)
-                    .and_then(|entry| Line::of(&entry))
-                    .ok_or(procmgr_errors::NOT_IN_INDEX)?;
-                let mut one = Vec::new();
-                one.try_reserve_exact(1)
-                    .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
-                one.push(line);
-                Ok(one)
-            })
-        })
-        .and_then(|(mut found, _)| {
-            let (line, member) = found.pop().ok_or(procmgr_errors::NOT_IN_INDEX)?;
-            let (buffer, body_len, pin) =
-                read_member(ctx, &member, request.name, account, ipc_buf, deadline)?;
-            let run = buffer.into_read_only()?;
-            Ok((body_len, line.digest, pin, run))
-        });
+    let result = members(ctx, id, |statement, _| {
+        let line = statement
+            .index
+            .find(request.name)
+            .and_then(|entry| Line::of(&entry))
+            .ok_or(procmgr_errors::NOT_IN_INDEX)?;
+        let mut one = Vec::new();
+        one.try_reserve_exact(1)
+            .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+        one.push(line);
+        Ok(one)
+    })
+    .and_then(|(mut found, _)| {
+        let (line, member) = found.pop().ok_or(procmgr_errors::NOT_IN_INDEX)?;
+        let (buffer, body_len, pin) =
+            read_member(ctx, &member, request.name, account, ipc_buf, deadline)?;
+        let run = buffer.into_read_only()?;
+        Ok((body_len, line.digest, pin, run))
+    });
     drop(wait);
     drop(handle);
     match result
@@ -678,6 +707,16 @@ fn handle_trust_extend(
         reply.set_status(procmgr_errors::INVALID_ARGUMENT);
         return;
     }
+    let id = match open_index_id(ctx, caps.first().copied().unwrap_or(0))
+    {
+        Ok(id) => id,
+        Err(code) =>
+        {
+            release_caps(caps);
+            reply.set_status(code);
+            return;
+        }
+    };
     let minter = req.badge;
     let (memmgr, reserve) = match crate::sender_account(minter, ctx, |_| true)
     {
@@ -701,7 +740,7 @@ fn handle_trust_extend(
         memmgr: memmgr.cap(),
         reserve,
     };
-    let roots = index_id(ctx, handle.cap()).and_then(|id| set_roots(ctx, id, account, ipc_buf));
+    let roots = set_roots(ctx, id, account, ipc_buf);
     drop(wait);
     drop(handle);
     let roots = match roots

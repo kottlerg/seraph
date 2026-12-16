@@ -127,8 +127,9 @@ pub const NOT_IN_SEAL: u64 = 27;
 pub const INTERPRETER_REFUSED: u64 = 28;
 /// `procmgr_labels::CREATE_FROM_FILE`, `procmgr_labels::READ_VERIFIED`,
 /// `procmgr_labels::READ_APP_FILE`, `procmgr_labels::CREATE_FROM_APP`,
-/// `procmgr_labels::SNAPSHOT` or `procmgr_labels::CHECKPOINT` refused by
-/// procmgr's bound on the requests that wait on servers their
+/// `procmgr_labels::SNAPSHOT`, `procmgr_labels::CHECKPOINT`,
+/// `procmgr_labels::OPEN_INDEX`, `procmgr_labels::READ_MEMBER` or
+/// `procmgr_labels::TRUST_EXTEND` refused by procmgr's bound on the requests that wait on servers their
 /// senders chose: the sender has such a request in flight already, or the
 /// bound's total is in flight. Nothing was done; the reply carries back every
 /// capability the request delivered, in the order it carried them, and no

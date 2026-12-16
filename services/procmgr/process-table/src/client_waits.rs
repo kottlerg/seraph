@@ -7,8 +7,8 @@
 //! waits on a server a caller-supplied cap names, holding one of procmgr's
 //! request workers while it does (docs/supervision.md § Fatal Services,
 //! rule 3). These are `CREATE_FROM_FILE`, `READ_VERIFIED`, `READ_APP_FILE`,
-//! `CREATE_FROM_APP`, `SNAPSHOT` and `CHECKPOINT`, counted alike whatever
-//! their label. One is admitted
+//! `CREATE_FROM_APP`, `SNAPSHOT`, `CHECKPOINT`, `OPEN_INDEX`, `READ_MEMBER`
+//! and `TRUST_EXTEND`, counted alike whatever their label. One is admitted
 //! only while its sender has none in flight already, and while the requests
 //! in flight in all leave a worker that never waits on such a server; a
 //! request past either bound is refused `BUSY`, which its callers wait out

@@ -2742,7 +2742,8 @@ pub(crate) fn client_gates_hold(opcode: u64, raw: u64, more: u16)
 /// The request gate's checks on `msg`, badged `badge`: each table of
 /// sessiond's, its service endpoint's, its stop endpoint's and its bootstrap
 /// endpoint's, vfsd's session-minter table, procmgr's app table and its
-/// handle table, and an fs driver's per-session endpoint table, decides it
+/// handle table, an fs driver's per-session endpoint table, and the view
+/// service's table, decides it
 /// as [`request_gate_holds`] says, a badge holding `shape`'s bytes 6 and 7 as
 /// rights too admitted as one without them, and `shape`'s bytes 2 to 5 read as
 /// two rights sets intersect as [`rights_intersect_holds`] says.
@@ -2756,6 +2757,7 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
     request_gate_holds(&crate::procmgr_labels::APP_TABLE, msg, badge, more);
     request_gate_holds(&crate::procmgr_labels::HANDLE_TABLE, msg, badge, more);
     request_gate_holds(&fs_labels::ENDPOINT_TABLE, msg, badge, more);
+    request_gate_holds(&crate::viewd_labels::TABLE, msg, badge, more);
     minter_requests_hold(msg, badge);
     fs_endpoint_requests_hold(msg);
     // Four session-minter requests carry no data word, so no input whose
@@ -2768,10 +2770,88 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
     {
         minter_requests_hold(msg, minter);
     }
+    // A request-endpoint request carries no badge in its words either: each
+    // is also checked on both request-endpoint badges.
+    viewd_requests_hold(msg, badge);
+    for holder in [
+        crate::viewd_labels::SESSIOND_BADGE,
+        crate::viewd_labels::RESOLVER_BADGE,
+    ]
+    {
+        viewd_requests_hold(msg, holder);
+    }
     rights_intersect_holds(
         u16::from_le_bytes([byte(shape, 2), byte(shape, 3)]),
         u16::from_le_bytes([byte(shape, 4), byte(shape, 5)]),
     );
+}
+
+/// The view service's requests and replies
+/// (`services/viewd/docs/ipc-interface.md`), on `msg` badged `badge`: a
+/// request [`viewd_labels::TABLE`] admits is read by its operation's decoder
+/// or refused `INVALID_ARGUMENT`, and what it reads, built again, is the
+/// request itself; a namespace request is left to `namespace_protocol`; and
+/// a reply an answer reads is the reply of the answer it reads.
+pub(crate) fn viewd_requests_hold(msg: &IpcMessage, badge: u64)
+{
+    use crate::viewd_labels::{
+        TABLE, ViewOp, decode_init, decode_resolve, init_message, resolve_message,
+    };
+    let sent = IpcMessage { badge, ..*msg };
+    if let Ok(admitted) = gate::gate_with(&TABLE, &sent, |_| {})
+    {
+        let built = match admitted.op()
+        {
+            ViewOp::Init => decode_init(&admitted).map(|request| init_message(&request)),
+            ViewOp::Resolve => decode_resolve(&admitted).map(|name| {
+                // A name read is 1 to COMMAND_NAME_MAX bytes, which builds.
+                resolve_message(name.as_bytes()).unwrap_or(IpcMessage::new(0))
+            }),
+            ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward => Ok(sent),
+        };
+        match built
+        {
+            Ok(built) => assert!(
+                built.label == msg.label
+                    && built.words() == msg.words()
+                    && built.caps() == msg.caps(),
+                "a view-service request was not read back as it was built"
+            ),
+            Err(code) => assert!(
+                code == crate::viewd_errors::INVALID_ARGUMENT,
+                "a view-service request was refused with another code"
+            ),
+        }
+    }
+    viewd_replies_hold(msg);
+}
+
+/// [`viewd_requests_hold`]'s replies: a reply `viewd_labels::ResolveAnswer`
+/// or `viewd_labels::InitAnswer` reads is the reply of the answer it reads.
+fn viewd_replies_hold(msg: &IpcMessage)
+{
+    use crate::viewd_labels::{InitAnswer, ResolveAnswer};
+    if let Some(answer) = ResolveAnswer::from_reply(msg)
+    {
+        let caps = msg.caps();
+        let same = answer
+            .reply(caps.first().copied().unwrap_or(0), caps.get(1).copied())
+            .is_some_and(|reply| {
+                reply.label == msg.label && reply.words() == msg.words() && reply.caps() == caps
+            });
+        assert!(
+            same,
+            "a resolve answer was not the reply of the answer it read"
+        );
+    }
+    if let Some((answer, root)) = InitAnswer::from_reply(msg)
+    {
+        let reply = answer.reply(root);
+        assert!(
+            reply.words() == msg.words() && reply.caps() == msg.caps(),
+            "an init answer was not the reply of the answer it read"
+        );
+    }
 }
 
 /// vfsd's session-minter requests and replies

@@ -1957,7 +1957,7 @@ pub fn with_app_target(
 /// block directly after it, as an [`AppTarget::Entry`] and an
 /// [`IdentityRecord`] lay them out: `None` when either does not decode
 /// (`crate::name_block`).
-fn entry_names(msg: &crate::IpcMessage, at: usize) -> Option<(&[u8], &[u8])>
+pub(crate) fn entry_names(msg: &crate::IpcMessage, at: usize) -> Option<(&[u8], &[u8])>
 {
     let identifier = crate::name_block(msg, at, CREATE_APP_IDENTIFIER_MAX)?;
     let entry_at = at
@@ -2112,7 +2112,7 @@ impl<'a> IdentityAnswer<'a>
 /// `crate::with_name_block` lays it out, and return the word after it.
 /// `None` when `name` is empty or longer than `max`, or `out` cannot hold the
 /// block.
-fn put_name_block(out: &mut [u64], at: usize, name: &[u8], max: usize) -> Option<usize>
+pub(crate) fn put_name_block(out: &mut [u64], at: usize, name: &[u8], max: usize) -> Option<usize>
 {
     if name.is_empty() || name.len() > max
     {
@@ -2145,7 +2145,7 @@ fn put_digest(out: &mut [u64], at: usize, digest: &[u8; 64]) -> Option<()>
 /// The 64 bytes of [`APP_DIGEST_WORDS`] data words of `req` from word
 /// `first`, each word's bytes little-endian; a word the request does not
 /// deliver reads as zero (`crate::IpcMessage::word`).
-fn digest_at(req: &crate::IpcMessage, first: usize) -> [u8; 64]
+pub(crate) fn digest_at(req: &crate::IpcMessage, first: usize) -> [u8; 64]
 {
     let mut out = [0u8; 64];
     for (i, chunk) in out.as_chunks_mut::<8>().0.iter_mut().enumerate()

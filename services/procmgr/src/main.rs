@@ -3872,8 +3872,10 @@ impl Loader<'_>
             &self.ctx.deaths,
             self.relay,
             sched,
-            image_key,
-            exec,
+            &process::Image {
+                key: image_key,
+                exec,
+            },
             self.sharing,
             self.source,
             self.ipc_buf,

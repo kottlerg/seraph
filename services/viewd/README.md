@@ -72,6 +72,7 @@ viewd/
 │   ├── fuzz/viewd-apps/seeds/ # The fuzz target's seeds, replayed by a host test
 │   └── src/
 │       ├── lib.rs         # The re-exports, the seeds' replay
+│       ├── admit.rs       # verify_admitted: the seal's verification waits out procmgr's BUSY
 │       ├── check.rs       # FileCheck, Walk, Checked: a block by its path to a line's root
 │       ├── index.rs       # Index, FileLine: an app's tree from its seal's lines
 │       ├── node.rs        # AppNode: an app and a node of its tree in a node id

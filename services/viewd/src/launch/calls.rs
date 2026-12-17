@@ -128,7 +128,9 @@ pub(super) fn identity(handle: u64, of: u64, ipc_buf: *mut u64) -> Result<Option
 ///
 /// `MANIFEST_REFUSED` when procmgr refuses the read, its code logged, or
 /// the manifest is longer than `app_manifest::MANIFEST_MAX`; `IO_ERROR`
-/// when the directory is not reached, a call fails, or the run does not map.
+/// when the directory is not reached, a call fails, the thread's call
+/// deadline passes while procmgr refuses the read `BUSY`
+/// (`ipc::procmgr_busy`), or the run does not map.
 pub(super) fn read_manifest(
     directory: &[u8],
     identity: &Identity,
@@ -149,25 +151,30 @@ pub(super) fn read_manifest(
         let _ = syscall::cap_delete(cap);
         return Err(viewd_errors::IO_ERROR);
     };
-    let msg = IpcMessage::builder(procmgr_labels::READ_APP_FILE)
+    let mut msg = IpcMessage::builder(procmgr_labels::READ_APP_FILE)
         .words(0, words.get(..count).unwrap_or_default())
         .cap(cap)
         .build();
-    // procmgr bounds the read itself (`APP_REQUEST_DEADLINE_MS`); the call
-    // is bounded only by the thread's call deadline, when one is set.
+    // procmgr bounds the read itself (`APP_REQUEST_DEADLINE_MS`), and refuses
+    // it `BUSY` while the view service's process tree has no free place
+    // among the requests that wait on a sender's server: the request is then
+    // sent again after `ipc::procmgr_busy`'s pause, each attempt and pause
+    // bounded only by the thread's call deadline, when one is set.
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
     let reply = unsafe {
-        ipc::ipc_call_within(
+        ipc::procmgr_busy::call(
             startup_info().procmgr_endpoint,
-            &msg,
+            &mut msg,
             ipc_buf,
-            std::os::seraph::call_time_left(),
+            std::os::seraph::call_time_left,
         )
     };
-    // The directory cap is gone whatever the outcome: one the call moved has
-    // a stale handle, whose delete fails, and one a failed call left here is
-    // freed (docs/ipc-design.md § Message Format).
-    let _ = syscall::cap_delete(cap);
+    // The directory cap is gone whatever the outcome: the request's cap is
+    // the one the last attempt sent, or the one the last refusal carried
+    // back; one the call moved has a stale handle, whose delete fails, and
+    // one a failed call left here is freed (docs/ipc-design.md § Message
+    // Format).
+    delete_all(msg.caps());
     let reply = reply.map_err(|_| viewd_errors::IO_ERROR)?;
     let answer = procmgr_labels::ReadVerifiedReply::decode(reply.words());
     let (procmgr_errors::SUCCESS, Some(answer), &[run]) = (reply.label, answer, reply.caps())

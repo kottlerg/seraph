@@ -49,8 +49,14 @@ in order:
 3. **Reads the manifest.** The app's `manifest` is read through procmgr's `READ_APP_FILE` under
    the recorded pin and seal hash, so its bytes are those the verified seal commits, then decoded
    and checked against the app's seal, read from its store, whose hash must be the set row's
-   (`app_manifest::agree`). A seal that does not match, or a manifest that does not read, decode
-   or agree, or that states no such entry, is refused `MANIFEST_REFUSED` and logged. An entry
+   (`app_manifest::agree`). procmgr refuses the read `BUSY` while the view service's process
+   tree has no free place among the requests that wait on a sender's server
+   ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Requests that
+   wait on a sender's server); the view service sends it again after `ipc::procmgr_busy`'s pause
+   until procmgr admits it, or, for a leader's adoption, until `ADOPT_DEADLINE_MS` ends it, which
+   answers `IO_ERROR`. The main thread serves nothing meanwhile. A seal that does not match, or a
+   manifest that does not read, decode or agree, or that states no such entry, is refused
+   `MANIFEST_REFUSED` and logged. An entry
    whose `callers` is `leader` is launched only on a badge carrying `JOB_RIGHT_LEADER`.
 4. **Composes the grant** (§ The grant), and holds the app's groups when its entry declares
    `storage` (§ The launch view's tree).

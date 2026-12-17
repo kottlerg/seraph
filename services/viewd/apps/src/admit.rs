@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/viewd/apps/src/admit.rs
+
+//! The wait of the seal's verification on procmgr's admission
+//! (services/viewd/docs/apps.md § Trees).
+//!
+//! The verification at a tree's first reach is a `READ_APP_FILE`, one of
+//! the requests procmgr bounds as waiting on a server its sender chose, so
+//! it is refused `procmgr_errors::BUSY` while the view service's process
+//! tree holds no free place (services/procmgr/docs/ipc-interface.md
+//! § Requests that wait on a sender's server). [`verify_admitted`] sends it
+//! again after `ipc::procmgr_busy`'s pause, through that module's loop,
+//! for [`VERIFY_BUSY_WAIT_MS`] at most.
+
+use core::time::Duration;
+
+use ipc::{IpcMessage, procmgr_busy, procmgr_errors};
+use syscall_abi::SyscallError;
+
+/// How long the seal's verification goes on asking procmgr while it refuses
+/// the request `BUSY` (docs/limits.md): 5 s from the first attempt. procmgr's
+/// own call on the view service's tree, which makes the verification at its
+/// first reach when it reads an app from the tree, is bounded at
+/// `FILE_CAP_CALL_TIMEOUT_MS` (10 s), so the view service answers that call
+/// within its bound, the verification's read and the tree's store reads
+/// given the other half of it.
+pub const VERIFY_BUSY_WAIT_MS: u64 = 5_000;
+
+/// Why a verification's request to procmgr has no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unadmitted
+{
+    /// procmgr still refused it `BUSY` when [`VERIFY_BUSY_WAIT_MS`] had
+    /// passed.
+    Busy,
+    /// The call failed with this error, or a refusal carried back another
+    /// count of capabilities than the request sent (`InvalidState`, those
+    /// capabilities released).
+    Failed(i64),
+}
+
+/// Send `msg` to procmgr until it answers otherwise than `BUSY`, and return
+/// that answer, or why there is none once [`VERIFY_BUSY_WAIT_MS`] has passed
+/// since the first attempt.
+///
+/// `attempt` sends `msg` once and waits for the reply with no bound of its
+/// own: procmgr refuses a request past its bound at once, and bounds one it
+/// admits itself. `pause` waits the milliseconds it is given, `release`
+/// deletes the capabilities it is given, and `elapsed` reads the time since
+/// the first attempt. The loop is `ipc::procmgr_busy::retry`'s: each refusal
+/// carries back the request's capabilities, which the next attempt sends,
+/// after a pause that never runs past the bound. Once the function returns,
+/// `msg`'s capabilities are those the last attempt sent, or those the last
+/// refusal carried back, for the caller to delete.
+///
+/// # Errors
+/// [`Unadmitted::Busy`] when the last answer was `BUSY` and the bound has
+/// passed; [`Unadmitted::Failed`] when an attempt failed or a refusal
+/// carried back other capabilities than the request sent.
+pub fn verify_admitted(
+    msg: &mut IpcMessage,
+    mut attempt: impl FnMut(&IpcMessage) -> Result<IpcMessage, i64>,
+    pause: impl FnMut(u64),
+    release: impl FnMut(&[u64]),
+    mut elapsed: impl FnMut() -> Duration,
+) -> Result<IpcMessage, Unadmitted>
+{
+    let bound = Duration::from_millis(VERIFY_BUSY_WAIT_MS);
+    let mut refused = false;
+    let answer = procmgr_busy::retry(
+        msg,
+        |msg, _| {
+            let reply = attempt(msg);
+            refused = reply
+                .as_ref()
+                .is_ok_and(|reply| reply.label == procmgr_errors::BUSY);
+            reply
+        },
+        pause,
+        release,
+        || Some(bound.saturating_sub(elapsed())),
+    );
+    match answer
+    {
+        Ok(reply) => Ok(reply),
+        Err(code) if refused && code == SyscallError::WouldBlock as i64 => Err(Unadmitted::Busy),
+        Err(code) => Err(Unadmitted::Failed(code)),
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use core::cell::Cell;
+
+    use super::*;
+
+    /// What [`drive`] saw: the outcome's label or why there is none, the
+    /// attempts made, the caps each sent, and the clock when it ended.
+    struct Drove
+    {
+        outcome: Result<u64, Unadmitted>,
+        attempts: u64,
+        sent: Vec<u64>,
+        ended_ms: u64,
+    }
+
+    /// A `BUSY` refusal carrying back the cap `cap`.
+    fn busy(cap: u64) -> IpcMessage
+    {
+        IpcMessage::builder(procmgr_errors::BUSY).cap(cap).build()
+    }
+
+    /// An answer of the label `label`.
+    fn answer(label: u64) -> IpcMessage
+    {
+        IpcMessage::new(label)
+    }
+
+    /// Drive [`verify_admitted`] over a request carrying cap 1, the attempts
+    /// answered by `reply` (given the attempt's number), on a clock that each
+    /// pause advances by its length and each attempt by `attempt_ms`.
+    fn drive(reply: impl Fn(u64) -> Result<IpcMessage, i64>, attempt_ms: u64) -> Drove
+    {
+        let mut msg = IpcMessage::builder(7).cap(1).build();
+        let clock = Cell::new(0u64);
+        let mut attempts = 0;
+        let mut sent = Vec::new();
+        let outcome = verify_admitted(
+            &mut msg,
+            |msg| {
+                sent.extend_from_slice(msg.caps());
+                clock.set(clock.get() + attempt_ms);
+                attempts += 1;
+                reply(attempts)
+            },
+            |ms| clock.set(clock.get() + ms),
+            |_| (),
+            || Duration::from_millis(clock.get()),
+        );
+        Drove {
+            outcome: outcome.map(|reply| reply.label),
+            attempts,
+            sent,
+            ended_ms: clock.get(),
+        }
+    }
+
+    // The defect caught: a verification that takes procmgr's BUSY for a
+    // refusal of the seal, so a tree's first reach fails while two other
+    // process trees hold procmgr's places for the senders other than the
+    // fatal services, procmgr's own read of the tree among them.
+    #[test]
+    fn a_busy_refusal_is_sent_again_with_the_cap_it_carried_back()
+    {
+        let d = drive(
+            |n| {
+                if n < 4
+                {
+                    Ok(busy(10 + n))
+                }
+                else
+                {
+                    Ok(answer(procmgr_errors::NOT_IN_SEAL))
+                }
+            },
+            0,
+        );
+        assert_eq!(d.outcome, Ok(procmgr_errors::NOT_IN_SEAL));
+        assert_eq!(d.attempts, 4);
+        assert_eq!(d.sent, [1, 11, 12, 13]);
+        // procmgr_busy's pauses: 1, 2 and 4 ms.
+        assert_eq!(d.ended_ms, 7);
+    }
+
+    // The defect caught: a refusal of the seal, an answer, or a failed call
+    // taken for a refusal to wait out, so a seal procmgr will never verify
+    // holds the apps thread for the whole bound.
+    #[test]
+    fn every_other_answer_and_a_failed_call_end_at_the_first_attempt()
+    {
+        for label in [
+            procmgr_errors::SUCCESS,
+            procmgr_errors::NOT_IN_SEAL,
+            procmgr_errors::UNAUTHORIZED,
+            procmgr_errors::INVALID_ARGUMENT,
+            procmgr_errors::IO_ERROR,
+        ]
+        {
+            let d = drive(|_| Ok(answer(label)), 0);
+            assert_eq!(d.outcome, Ok(label), "label {label:#x}");
+            assert_eq!((d.attempts, d.ended_ms), (1, 0), "label {label:#x}");
+        }
+        let d = drive(|_| Err(-3), 0);
+        assert_eq!(d.outcome, Err(Unadmitted::Failed(-3)));
+        assert_eq!(d.attempts, 1);
+        let d = drive(|n| if n == 1 { Ok(busy(5)) } else { Err(-3) }, 0);
+        assert_eq!(d.outcome, Err(Unadmitted::Failed(-3)));
+        assert_eq!(d.attempts, 2);
+    }
+
+    // The defect caught: a wait with no bound, or one that ends before its
+    // bound, so the case that cannot succeed (both places held by requests
+    // that wait on this view service) holds the apps thread for good, or a
+    // reach that a short request holds off fails early; and an expiry
+    // reported as some other failure than BUSY.
+    #[test]
+    fn busy_past_the_bound_ends_at_the_bound_as_busy()
+    {
+        for attempt_ms in [0, 3]
+        {
+            let d = drive(|n| Ok(busy(n)), attempt_ms);
+            assert_eq!(d.outcome, Err(Unadmitted::Busy), "attempt_ms {attempt_ms}");
+            assert!(
+                d.ended_ms >= VERIFY_BUSY_WAIT_MS,
+                "ended at {} ms, before the bound",
+                d.ended_ms
+            );
+            assert!(
+                d.ended_ms <= VERIFY_BUSY_WAIT_MS + attempt_ms,
+                "ended at {} ms, past the bound and one attempt",
+                d.ended_ms
+            );
+            // The last pauses are procmgr_busy's longest, so the wait asks
+            // about once a pause until the bound.
+            let pauses = VERIFY_BUSY_WAIT_MS / (ipc::procmgr_busy::PAUSE_MAX_MS + attempt_ms);
+            assert!(d.attempts >= pauses, "{} attempts", d.attempts);
+        }
+    }
+
+    // The defect caught: a refusal that carried back another count of caps
+    // sent again with what it did carry, rather than failing the call.
+    #[test]
+    fn a_refusal_with_another_count_of_caps_fails_the_call()
+    {
+        let d = drive(
+            |_| {
+                Ok(IpcMessage::builder(procmgr_errors::BUSY)
+                    .cap(2)
+                    .cap(3)
+                    .build())
+            },
+            0,
+        );
+        assert_eq!(
+            d.outcome,
+            Err(Unadmitted::Failed(SyscallError::InvalidState as i64))
+        );
+        assert_eq!(d.attempts, 1);
+    }
+}

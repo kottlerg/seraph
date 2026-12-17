@@ -42,6 +42,9 @@ use ipc::{IpcMessage, procmgr_errors, procmgr_labels, viewd_errors, viewd_labels
 use objsig::app::{Set, store};
 use std::os::seraph::process::ArgvEnvCap;
 use std::os::seraph::{current_ipc_buf, namespace_lookup_dir, root_dir_cap, startup_info};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use svctest_fixtures::apps::{
     APP_FIXTURES, AppDefect, HIDDEN_APP, HIDDEN_ENTRY, IDENTITY_APP, IDENTITY_ENTRY,
     INTERPRETER_APP, INTERPRETER_ENTRY, PREFIXED_APP, PREFIXED_ENTRY, SCRIPT_APP, SCRIPT_ENTRY,
@@ -54,7 +57,7 @@ use super::app_read::{App, DIRECTORY_RIGHTS, directory_path, evict_seal_cache, f
 use super::app_view::{View, Views};
 use super::fixtures;
 use super::job_leader::{Host, JobLeader, LAUNCH_REFUSED};
-use super::procmgr::{SPAWN_TARGET_PATH, expect_create, spawn_target_file};
+use super::procmgr::{SPAWN_TARGET_PATH, SessionStall, expect_create, spawn_target_file};
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
 
@@ -907,6 +910,10 @@ impl Apps
 ///    entry start too from the apps' trees in the job leader's view, each
 ///    with the cache holding no root of their seals: procmgr reads the seal
 ///    from the tree. The second app's seal lists its files in sub-listings.
+///    The interpreted entry's create, of the session's tree, is made while
+///    svctest's tree holds the other place, so the view service's
+///    verification of each seal at its tree's first reach is refused `BUSY`
+///    until svctest's hold ends; the create succeeds, answered after it.
 /// 6. A hidden entry starts from a process of its own app and is refused from
 ///    svctest and from a process of another app.
 /// 7. The create flag that asks for a session creator is refused on
@@ -1288,7 +1295,9 @@ fn own_program(apps: &Apps, host: &Host)
     }
 }
 
-/// Step 5 of the phase, from the trees of the job leader's view.
+/// Step 5 of the phase, from the trees of the job leader's view: the
+/// interpreted entry's while svctest's own tree holds a place
+/// ([`SessionStall`]).
 fn view_tree_creates(apps: &Apps, leader: &JobLeader, host: &Host)
 {
     let second = Launch {
@@ -1317,14 +1326,33 @@ fn view_tree_creates(apps: &Apps, leader: &JobLeader, host: &Host)
         identifier: INTERPRETER_APP,
         entry: INTERPRETER_ENTRY,
     };
-    let what = "the interpreted entry from its trees";
+    let what = "the interpreted entry from its trees, beside svctest's held create";
     evict_seal_cache(&[&script.app, &interpreter.app], what);
+    let trees = (
+        leader.app_tree(SCRIPT_APP, PHASE),
+        Some(leader.app_tree(INTERPRETER_APP, PHASE)),
+    );
+    // svctest's tree holds one of procmgr's places for the senders other
+    // than the fatal services, and the host's create, of the session's tree,
+    // the other, so the view service's verification of each seal at its
+    // tree's first reach, made by its own process tree, is refused `BUSY`
+    // until the hold ends, and waits it out (`viewd_apps::verify_admitted`).
+    let stall = SessionStall::start(startup_info().procmgr_endpoint);
+    let released = Arc::new(AtomicBool::new(false));
+    let releaser = {
+        let released = Arc::clone(&released);
+        std::thread::Builder::new()
+            .name("tree-hold".into())
+            .spawn(move || {
+                std::thread::sleep(TREE_HOLD);
+                released.store(true, Ordering::Release);
+                stall.refuse();
+            })
+            .unwrap_or_else(|e| panic!("{PHASE}: {what}: the hold's thread spawn failed: {e}"))
+    };
     let reply = create_app_in(
         host.relay(),
-        (
-            leader.app_tree(SCRIPT_APP, PHASE),
-            Some(leader.app_tree(INTERPRETER_APP, PHASE)),
-        ),
+        trees,
         &script.target(),
         (procmgr_labels::CREATE_APP_INTERPRETER, None),
         &[
@@ -1336,8 +1364,26 @@ fn view_tree_creates(apps: &Apps, leader: &JobLeader, host: &Host)
             INTERPRETER_ENTRY,
         ],
     );
+    let answered_after_release = released.load(Ordering::Acquire);
+    releaser
+        .join()
+        .unwrap_or_else(|_| panic!("{PHASE}: {what}: the hold's thread panicked"));
+    // The create reads both seals from the trees, which no request reached
+    // before, so it cannot end while the hold lasts; one answered before the
+    // release never met the hold, and shows nothing.
+    assert!(
+        answered_after_release,
+        "{PHASE}: {what}: the create was answered while svctest's tree held its place"
+    );
     run(&reply, what);
 }
+
+/// How long svctest's tree holds its place in [`view_tree_creates`] while
+/// the host creates the interpreted entry from its trees: longer than the
+/// create takes to reach the view service's trees, and within the view
+/// service's wait on procmgr's admission (`viewd_apps::VERIFY_BUSY_WAIT_MS`,
+/// 5 s). A test bound: a longer one only slows the phase.
+const TREE_HOLD: Duration = Duration::from_secs(2);
 
 /// Step 6 of the phase.
 fn hidden_entry(apps: &Apps, host: &Host)

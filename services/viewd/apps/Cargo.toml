@@ -8,9 +8,10 @@ edition.workspace = true
 publish.workspace = true
 
 # no_std pure logic: the app trees of the view service, built from a verified
-# seal's lines; the checks of an app file's blocks against its line; and the
+# seal's lines; the checks of an app file's blocks against its line; the
 # read-only answer to each request the fs-driver request gate admits on an app
-# tree. Host tests, a property its fuzz target drives, and Kani proofs cover it.
+# tree; and the seal's verification sent to procmgr again while it is refused
+# BUSY. Host tests, a property its fuzz target drives, and Kani proofs cover it.
 [lib]
 test = true
 doctest = false

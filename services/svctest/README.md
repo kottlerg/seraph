@@ -1272,7 +1272,11 @@ has had procmgr verify other apps' seals until its seal cache holds no root of t
 (`app_read::evict_seal_cache`). The second app's entry, whose seal lists its files in
 sub-listings, and the interpreted entry are created too from the apps' trees in the session's view
 (`/apps/<identifier>`), with the cache cycled the same way, so that procmgr reads each seal from
-the view service's tree. `procmgr_app_create` then checks the view installer's refusals: a
+the view service's tree; the interpreted entry's create is made while svctest's own create holds
+the other of procmgr's places for the senders other than the fatal services (a file server of
+svctest's holding procmgr's `FS_SESSION` for 2 s), so the view service's verification of each
+seal at its tree's first reach is refused `BUSY` until the hold ends, and the create must succeed
+after it. `procmgr_app_create` then checks the view installer's refusals: a
 start before the commit is refused `VIEW_PENDING`; and, with the fixture staged, through an
 installer it mints over a child through the fixture's relay, a round on a started child is refused
 `ALREADY_STARTED`, one after the commit `COMMITTED`, one for a child outside the installer's tree

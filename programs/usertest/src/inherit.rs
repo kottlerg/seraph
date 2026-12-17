@@ -15,6 +15,7 @@ use ipc::viewd_labels;
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, viewd_errors};
 use std::os::seraph::current_ipc_buf;
 use std::time::{Duration, Instant};
+use syscall_abi::SyscallError;
 
 use crate::launch::{
     call, create_app_with, delete_caps, destroy, expect, ipc_call, job_badge, launch_view,
@@ -369,28 +370,49 @@ fn outlives_in(resolver: u64, job: u64) -> Result<(), String>
         destroy(launcher);
         return Err("the launcher passed no handle".to_string());
     };
-    if let Err(reason) = exited_clean(launcher)
+    // The launcher's handle is kept until the grandchild has run: a destroy
+    // marks the subtree of the process it names, which can still hold the
+    // grandchild until procmgr re-parents it at the launcher's teardown.
+    let verdict = match wait_exit(launcher)
     {
-        destroy(grandchild);
-        return Err(reason);
-    }
-    // The launcher is gone: its child starts through the handle it passed.
-    match call(grandchild, procmgr_labels::START_PROCESS, "START_PROCESS")
-    {
-        Ok(_) => exited_clean(grandchild),
+        Ok(0) => run_grandchild(grandchild),
+        Ok(reason) =>
+        {
+            destroy(grandchild);
+            Err(format!("the launcher exited with reason {reason:#x}"))
+        }
         Err(reason) =>
         {
             destroy(grandchild);
             Err(reason)
         }
+    };
+    destroy(launcher);
+    verdict
+}
+
+/// Start the grandchild `handle` names once its launcher has exited, and
+/// check it exits 0, destroying it.
+fn run_grandchild(handle: u64) -> Result<(), String>
+{
+    match call(handle, procmgr_labels::START_PROCESS, "START_PROCESS")
+    {
+        Ok(_) => exited_clean(handle),
+        Err(reason) =>
+        {
+            destroy(handle);
+            Err(reason)
+        }
     }
 }
 
-/// Send `LAUNCH_VIEW` on the leader badge `job` until the view service
-/// answers `STALE_JOB`: the job it names has ended. It answers
-/// `JOB_LAUNCHED` while the job lives; the wait is bounded by
-/// [`JOB_END_TIMEOUT`]. The launcher handle it names is an endpoint no
-/// server answers, which the view service reads only after the job.
+/// Send `LAUNCH_VIEW` on the leader badge `job` until the job it names has
+/// ended: the view service revokes a job's badges at its end, so the call
+/// fails `InvalidCapability`, or, in the window before the revoke, it
+/// answers `STALE_JOB`. It answers `JOB_LAUNCHED` while the job lives; the
+/// wait is bounded by [`JOB_END_TIMEOUT`]. The launcher handle each launch
+/// names is a copy of an endpoint no server answers, which the view service
+/// reads only after the job.
 fn await_job_end(job: u64) -> Result<(), String>
 {
     let endpoint =
@@ -400,19 +422,40 @@ fn await_job_end(job: u64) -> Result<(), String>
     verdict
 }
 
-/// The polling of [`await_job_end`], `endpoint` the cap each launch names.
+/// The polling of [`await_job_end`], `endpoint` the cap each launch names a
+/// copy of.
 fn poll_job_end(job: u64, endpoint: u64) -> Result<(), String>
 {
     let paths = paths_of(&[])?;
     let start = Instant::now();
     loop
     {
-        match launch_view(job, (&paths, None), endpoint)?
+        let copy = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND_GRANT)
+            .map_err(|e| format!("copying the endpoint failed ({e})"))?;
+        let Some(msg) = viewd_labels::launch_view_message(&paths, None, copy)
+        else
         {
-            viewd_errors::STALE_JOB => return Ok(()),
-            viewd_errors::JOB_LAUNCHED =>
-            {}
-            code => return Err(format!("the view service replied {code:#x}")),
+            let _ = syscall::cap_delete(copy);
+            return Err("LAUNCH_VIEW does not encode".to_string());
+        };
+        // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+        let answer = unsafe { ipc::ipc_call(job, &msg, current_ipc_buf()) };
+        let _ = syscall::cap_delete(copy);
+        match answer
+        {
+            Err(e) if e == SyscallError::InvalidCapability as i64 => return Ok(()),
+            Err(e) => return Err(format!("LAUNCH_VIEW failed ({e})")),
+            Ok(reply) =>
+            {
+                delete_caps(&reply);
+                match reply.label
+                {
+                    viewd_errors::STALE_JOB => return Ok(()),
+                    viewd_errors::JOB_LAUNCHED =>
+                    {}
+                    code => return Err(format!("the view service replied {code:#x}")),
+                }
+            }
         }
         if start.elapsed() > JOB_END_TIMEOUT
         {

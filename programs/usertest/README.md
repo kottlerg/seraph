@@ -188,9 +188,11 @@ the apps the case names, each from its own `RESOLVE_APP`. Each case has a job of
 - `inherit: a launch view outlives its launcher`: a child of `test.seraph.asks.files`, launched on
   a job whose ceiling is `/files`, creates its own program `bin/files`, has the view service
   install its own view for it (`INHERIT_VIEW`), and passes its launcher handle up without starting
-  it. Once the launcher has exited 0 and been destroyed, the grandchild starts through that handle
-  and exits 0, its view holding `/files` and the app's bundle. Then `LAUNCH_VIEW` on the leader's
-  badge is answered `STALE_JOB`, after `JOB_LAUNCHED` while the job lived, within 10 s.
+  it. Once the launcher has exited 0, the grandchild starts through that handle and exits 0, its
+  view holding `/files` and the app's bundle; usertest destroys the launcher only then, since a
+  destroy marks the subtree of the process it names. Within 10 s the job has ended: `LAUNCH_VIEW`
+  on the leader's badge, answered `JOB_LAUNCHED` while the job lived, fails on the revoked badge
+  (or is answered `STALE_JOB`).
 - `inherit refused: another app's child`: a child of `test.seraph.asks.none` creates the entry of
   `test.seraph.asks.files`, and `INHERIT_VIEW` of it is refused `NOT_INHERITABLE`.
 - `launch refused: a callers = leader entry on a job badge`: the same child launches that entry

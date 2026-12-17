@@ -275,7 +275,7 @@ input is the index or span, whose value the branch does not fix.
 | Leaf and directory pointers | handle index | a null leaf or directory dereferenced at an offset below one page | no pointer is null: unallocated entries name `SENTINEL_LEAF`, `SENTINEL_DIR`, `SENTINEL_DIR2`, or `SENTINEL_DIR3`, so the path has no null test |
 | `syscall::pin_checked` (`pin_slot`, `lookup_cap`) | handle | the handler's typed accesses of a slot's object | occupancy, generation, type, and the rights the lookup requires are computed as values from the header word the lookup entered on (or read under the `CSpace` lock) and folded into the object through `mask_if`, ahead of the branches that refuse them, the read-section entry's own among them: on a path past a failed check, the object is null |
 | `sys_cap_info`, `wait_set_source`, the `sys_wait_set_add` and `sys_wait_set_remove` source dispatch, `object_for_new_slot` | the slot's tag | a cast to the wrong object or state type | each tag arm casts the pointer selected by its own tag against the hidden tag (`PinnedCap::object_of`, `PinnedCap::tag_mask`, or `object_for_new_slot`'s `hidden_tag`) |
-| `sys_wait_set_add` member right | the source's rights | the source's state and header, locked and written | the member right's mask (`PinnedCap::rights_mask`) selects the source pointers; past a failed test they are null |
+| `sys_wait_set_add` member right | the source's rights | the source's state, locked and written | the member right's mask (`PinnedCap::rights_mask`) selects the source pointer; past a failed test it is null |
 | `sys_mem_map` and `sys_mem_protect` Write and Execute | the protection requested against the Memory cap's rights | the page-table walk of the map or protect loop | the requested rights' mask (`PinnedCap::rights_mask`) selects the address-space object the loop walks; past a failed test it is null |
 | `sys_cap_info`, `CAP_INFO_MEMORY_PHYS_BASE` | the queried cap's rights, or the credential handle | the Memory object's `base`, read from a cap held without `PHYS` | the queried cap's `PHYS` mask (`PinnedCap::rights_mask`), or the credential's resolution, whose lookup folds `PHYS` into its object, selects the queried object; past a failed test it is null |
 | `sys_mem_map` offset, each batch of `sys_memory_zero`, `sys_memory_write` and `sys_memory_copy` (`store_batch`), and the `sys_cap_info` `CAP_INFO_MEMORY_MAPPINGS` window | page offset and count | the frame-map counters of frames past the Memory object (`FramePins::pin` and the mapping loop; `frame_map::mappings_in`), and a batch's direct-map stores past it | the byte span is clamped to the object through `mask_span_u64`; a failed bound gives the empty span |
@@ -503,14 +503,12 @@ first run, having popped it, pushes it back beneath the objects its slots held, 
 which returns its pool, comes after their teardowns and every cascade they start ([§ Body
 Arena](#body-arena)). Every release a teardown makes pushes the object it orphans: an ancestor
 Memory object's retype lease, a donation's lease, the references a dying `CSpace`'s slots hold (a
-nested `CSpace` among them), a caller-sized wait set's member references, a thread's fault-handler
-binding and fault redirect, and the queue references of an owner's chain of death-observer nodes.
-The call pops and tears down the most recent object until the stack is empty, and no teardown calls
-`dealloc_object` itself, so a chain of `CSpace`s each holding the last reference to the next, or a
-`CSpace` releasing thousands of objects, is torn down iteratively with constant stack use, and no
-arm runs inside another's lock scope (a nested `CSpace`'s derivation drain takes the derivation
-lock after the outer arm has released it; a wait set's sources are torn down after
-`wait_set_drop` has released every source lock).
+nested `CSpace` among them), a thread's fault-handler binding and fault redirect, and the queue
+references of an owner's chain of death-observer nodes. The call pops and tears down the most recent
+object until the stack is empty, and no teardown calls `dealloc_object` itself, so a chain of
+`CSpace`s each holding the last reference to the next, or a `CSpace` releasing thousands of objects,
+is torn down iteratively with constant stack use, and no arm runs inside another's lock scope (a
+nested `CSpace`'s derivation drain takes the derivation lock after the outer arm has released it).
 
 The call takes the interrupts pending on its CPU between every two teardowns (`interrupt_window`),
 so a fan-out masks interrupts for one teardown at a time, and the teardowns whose own walks the
@@ -854,8 +852,9 @@ An Endpoint counts the slots that name it with the Receive right
 (`EndpointState::receivers`) through the same hooks: `CSpace::fill_slot` calls `note_slot_filled`,
 and `CSpace::free_slot` and a dying `CSpace`'s object drop call `note_slot_released`, each of which
 dispatches on the slot's tag and rights (a Memory slot to `slot_count`, an Endpoint slot with the
-Receive right to `receivers`). A slot without the Receive right, a wait-set membership, and a
-fault-handler binding are not counted. Where a release leaves the count at zero (`SYS_CAP_DELETE`,
+Receive right to `receivers`). A slot without the Receive right and a fault-handler binding are
+not counted, and a wait-set membership is no reference at all. Where a release leaves the count at
+zero (`SYS_CAP_DELETE`,
 a revoke's `dealloc_revoked`, `release_moved_object`, and a dying `CSpace`'s drop),
 `release_if_unreceivable` releases the endpoint's queued callers and parked receivers before the
 reference goes ([ipc-internals.md](ipc-internals.md) § Endpoint).
@@ -883,12 +882,12 @@ because each kind is bounded by an object count rather than by a request. Per th
 pins (a few), its fault-handler binding (one), its fault redirect (one), the lease of a retype it
 has in flight that passed `retype_allocate`'s check just before the count reached the limit (one),
 and the destinations of an IPC transfer it has in flight that passed the message check (at most
-`MSG_CAP_SLOTS_MAX`, four); fewer than 16 in all. Per other object: wait-set membership (one per
-source), SEED leases (the boot mints, bounded by the SEED reserve), and the destinations IPC
-transfers' abandoned moves leave live (a message check refuses once the count is at the limit and
-transfers run one at a time under the derivation lock, so these keep an object's slot references
-within `MSG_CAP_SLOTS_MAX - 1` of the limit). Exhausting the headroom would take some 2^26 threads,
-each with its own kernel stack and TCB (at least 1 TiB of kernel stacks).
+`MSG_CAP_SLOTS_MAX`, four); fewer than 16 in all. Per other object: SEED leases (the boot mints,
+bounded by the SEED reserve), and the destinations IPC transfers' abandoned moves leave live (a
+message check refuses once the count is at the limit and transfers run one at a time under the
+derivation lock, so these keep an object's slot references within `MSG_CAP_SLOTS_MAX - 1` of the
+limit). Exhausting the headroom would take some 2^26 threads, each with its own kernel stack and TCB
+(at least 1 TiB of kernel stacks).
 
 The principal kernel-internal owners:
 
@@ -974,13 +973,13 @@ The principal kernel-internal owners:
   cascade keeps its link outside the count ([§ Teardown](#teardown)). The reference is released
   through `release_ref` when the copy or the listing ends, before the syscall returns, as a
   syscall pin's is.
-- **Wait-set membership.** `sys_wait_set_add` `inc_ref`s the source's header under the
-  source's lock together with the back-pointer publication; `sys_wait_set_remove` and
-  `wait_set_drop` perform the matching `dec_ref`. The source's state therefore outlives
-  every wait-set member referencing it; the Endpoint/Notification/EventQueue dealloc arms
-  only `debug_assert` that `state.wait_set` is null on entry (the invariant follows from
-  the refcount). The membership protocol is in [ipc-internals.md](ipc-internals.md)
-  § Wait Set Add/Remove.
+- **Not a reference: wait-set membership.** A wait-set member holds no reference on its source,
+  and a source's back-pointer none on its set, so neither keeps the other, or the Memory
+  capability that funds it, allocated. Whichever is torn down first detaches the member under
+  both locks: the Endpoint, Notification and EventQueue dealloc arms call
+  `wait_set::detach_dying_source` before the free, and `wait_set_drop` detaches every member
+  that remains. The protocol, and the two invariants it keeps, are in
+  [ipc-internals.md](ipc-internals.md) § Wait Set Add/Remove (Member Lifetime).
 
 **Pin invariant.** A syscall pin may be taken only on an object whose count is not zero, so
 `pin_slot` takes it inside the slot's read section, entered on a header word that is occupied, of
@@ -1257,13 +1256,16 @@ semantics and [Move](#move) for how a large child list is migrated).
 `SYS_CAP_CREATE_ENDPOINT` and `SYS_CAP_CREATE_NOTIFICATION` take an optional anchor in arg1, an
 Endpoint capability of the caller, and create the new capability as a child of the anchor rather
 than as a root (`insert_created` in `syscall/cap.rs`), so whoever can revoke the anchor can end the
-object with every capability made from it. A server uses it to tie the objects it creates for a
-session to the revoke that ends the session
-([docs/capability-model.md](../../../docs/capability-model.md) § Per-session endpoint pattern).
-The new slot is the one node of the tree whose object differs from its parent's apart from the
-range copies and splits ([Copies and Lineages](#copies-and-lineages)); it holds its creation
-rights, which narrow nothing of the anchor's and are not narrowed by them, and its object is funded
-by the Memory capability the call retypes, as a root's is.
+object with every capability made from it. No kernel-internal reference outlives the revoke on
+another holder's behalf: a wait-set member holds none on its source, so an anchored object in a
+holder's wait set is freed by the revoke and leaves the set
+([ipc-internals.md](ipc-internals.md) § Wait Set Add/Remove). A server uses it to tie the objects it
+creates for a session to the revoke that ends the session
+([docs/capability-model.md](../../../docs/capability-model.md) § Per-session endpoint pattern). The
+new slot is the one node of the tree whose object differs from its parent's apart from the range
+copies and splits ([Copies and Lineages](#copies-and-lineages)); it holds its creation rights, which
+narrow nothing of the anchor's and are not narrowed by them, and its object is funded by the Memory
+capability the call retypes, as a root's is.
 
 The anchor is checked as `SYS_CAP_DERIVE` checks its source, and needs no more: no right, a live
 slot of the current generation, and, under the derivation lock, the same object and no pin. The call

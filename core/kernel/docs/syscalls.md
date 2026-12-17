@@ -1511,8 +1511,8 @@ A queried cap without the right and no credential (`0`), or a credential without
 `CAP_INFO_SOLE_REFERENCE` (13) returns, for a capability of any type, `1` when the queried slot is
 the only reference to the object it names and `0` otherwise. It reads the object's reference count,
 which holds every capability slot naming the object in every `CSpace` and every kernel-internal
-reference to it (a retype lease, a page-pool donation, a wait-set membership, a fault-handler or
-death-observer binding, a syscall in flight; see [capability-internals.md § Kernel Object Reference
+reference to it (a retype lease, a page-pool donation, a fault-handler or death-observer binding,
+a syscall in flight; see [capability-internals.md § Kernel Object Reference
 Counting](capability-internals.md#kernel-object-reference-counting)), and answers `1` when the count
 is the queried slot's reference plus the inquiry's own pin. The count is read under the caller's
 `CSpace` lock with the slot re-checked, so a delete or revoke of the queried slot racing the inquiry
@@ -1520,10 +1520,12 @@ answers `InvalidCapability`, never a false `1`. The derivations of a Memory capa
 object, so a Memory cap is sole only when no derivation of it, no object retyped from it, and no
 donation of it remains; a split child or a range-capability copy is an object of its own. Once `1`,
 the answer stays `1` until the caller itself takes a further reference through the slot (a
-derivation, copy, retype, donation, binding, wait-set add, or a syscall of its own in flight), since
-no other process holds a capability through which to add one. A user mapping is not a reference
-(`CAP_INFO_MEMORY_MAPPINGS` counts those). memmgr reads it before it returns a reclaimed frame to
-its pool ([memory-pool.md § Reclamation](../../../services/memmgr/docs/memory-pool.md#reclamation)).
+derivation, copy, retype, donation, binding, or a syscall of its own in flight), since no other
+process holds a capability through which to add one. A wait-set membership is no reference: a
+source added to a set reads as before, and the set does not keep it allocated. A user mapping is not
+a reference (`CAP_INFO_MEMORY_MAPPINGS` counts those). memmgr reads it before it returns a reclaimed
+frame to its pool
+([memory-pool.md § Reclamation](../../../services/memmgr/docs/memory-pool.md#reclamation)).
 
 `CAP_INFO_ASPACE_END` (14) returns, for an AddressSpace cap, `0` while the address space has not
 ended, and otherwise `ASPACE_ENDED` (bit 32) ORed with the retained reason of its first terminal
@@ -3291,6 +3293,12 @@ Add an IPC primitive to a wait set.
 The `badge` is chosen by the caller to identify the source in a subsequent
 `SYS_WAIT_SET_WAIT` result. The kernel does not interpret it.
 
+The member holds no reference on the source, so the set does not keep the source allocated: when
+the source's last capability goes, its teardown removes the member, with any readiness it had
+queued, and the member's slot takes a new add. When the set's last capability goes first, the
+source leaves it and can be added to another set (see [ipc-internals.md](ipc-internals.md)
+§ Wait Set Add/Remove).
+
 **Capability requirements:** `wait_set_cap` (Modify), `source_cap` (the receive-side
 right matching its type: Receive on an Endpoint, Wait on a Notification, Recv on an
 EventQueue).
@@ -3304,6 +3312,10 @@ occupied, or source already in a wait set).
 ### `SYS_WAIT_SET_REMOVE` (27)
 
 Remove a previously added source from a wait set.
+
+A member needs no removal for its source to be freed: when the source's last capability goes, its
+teardown removes the member (`SYS_WAIT_SET_ADD`). A removal names its source through a capability,
+which keeps that source allocated for the call, so it never reaches a freed one.
 
 **Arguments:**
 
@@ -3362,12 +3374,12 @@ Model, P1).
 The badge names a source that was ready when the wait returned, or when its readiness
 woke the caller; a source whose readiness lapsed before the call (an endpoint whose
 queued sender was stopped or destroyed, a notification a direct wait drained) is not
-returned for it. Readiness can still lapse between the return and the caller's receive
-on the source, so that receive can find nothing: the badge reserves nothing, and another
-thread waiting on the same set can take what made the source ready. A source stays queued on
-the set while it is ready, so a wait by another thread before the first one receives returns
-the same source (see [ipc-internals.md](ipc-internals.md) § Wait Path and § Wait Set
-Readiness Model, P2).
+returned for it, nor a source freed while it was a member, whose member went with it. Readiness can
+still lapse between the return and the caller's receive on the source, so that receive can find
+nothing: the badge reserves nothing, and another thread waiting on the same set can take what made
+the source ready. A source stays queued on the set while it is ready, so a wait by another thread
+before the first one receives returns the same source (see [ipc-internals.md](ipc-internals.md) §
+Wait Path and § Wait Set Readiness Model, P2).
 
 **Capability requirement:** `wait_set_cap` must have Wait rights.
 

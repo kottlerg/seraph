@@ -1024,8 +1024,9 @@ wherever the capability went:
   records of the session. No revoke waits on the server. The creator then deletes the original.
 - A kernel object the server creates for the session, such as an endpoint it serves the session on
   or a notification of a pipe, is in the same revoke's reach when the server creates it anchored
-  under the session's SEND (§ Object Creation); one it creates as a root outlives the session, with
-  every capability made from it.
+  under the session's SEND (§ Object Creation), its own wait set holding it or not, since a wait-set
+  member keeps no object alive; one it creates as a root outlives the session, with every capability
+  made from it.
 - A restarted server whose session capabilities name nothing its restart loses is handed its live
   sessions' receive sides again, each a fresh receive-only copy with a fresh SEND from the parent,
   and the capabilities clients hold outlive the restart: a server session that keeps its records

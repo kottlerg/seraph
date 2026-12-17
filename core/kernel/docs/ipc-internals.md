@@ -68,8 +68,8 @@ when one is freed or its dying CSpace releases it (`note_receiver_filled` and
 [capability-internals.md](capability-internals.md)). Increments and decrements are `AcqRel`, the
 read (`has_receiver`) `Acquire`. Zero is final: a slot with the Receive right is filled only from
 another one (a derive, copy, or move) or at creation, so once none is left no thread can receive on
-the endpoint again. A wait-set membership and a fault-handler binding hold references to the
-endpoint, not capability slots, and are not counted.
+the endpoint again. A fault-handler binding holds a reference to the endpoint, not a capability
+slot, and is not counted; a wait-set membership holds neither.
 The endpoint keeps no state field: the pseudo-code below tests the queues directly (a waiting
 receiver is a non-empty receive queue, a waiting sender a non-empty send queue).
 
@@ -1207,8 +1207,8 @@ Invariants.
 `SYS_WAIT_SET_ADD` holds the source object's lock across the whole registration.
 Under it, `waitset_add` takes the wait set lock (inner) and fills the first vacant
 `WaitSetMember` slot. The handler then registers the wait set back-pointer on the
-source object and `inc_ref`s the source's `KernelObjectHeader`: wait-set membership
-is a +1 cap-level reference on the source. Holding the source lock makes the
+source object. A member holds no reference on its source, and the back-pointer none on
+the set (§ Member Lifetime below). Holding the source lock makes the
 registration atomic from the source's side for every path that raises the level under
 that lock. A notification's bits rise outside it (§ Send Path step 1), so the Notification
 arm also stores `has_observer = 1` and runs a SeqCst fence before `waitset_add` reads the
@@ -1221,24 +1221,49 @@ member and wakes the longest-waiting thread, if any, immediately.
 
 `SYS_WAIT_SET_REMOVE` acquires both the wait set lock and the source object lock,
 removes the member and its ring entry, if it has one (so a member later added at the
-same index starts with none), clears the back-pointer, and `dec_ref`s the source's
-`KernelObjectHeader` to release the +1 held by membership. The lock pairing
+same index starts with none), and clears the back-pointer. The lock pairing
 prevents a concurrent notification from referencing a removed member. Both handlers
-resolve the source capability through `syscall::pin_slot`, which pins the source for
-the call (see
+resolve the source and the set capabilities through `syscall::pin_slot` and
+`lookup_cap`, which pin both objects for the call (see
 [capability-internals.md § Storage: Hybrid Radix Directory](capability-internals.md#storage-hybrid-radix-directory)),
-so a concurrent delete or ancestor revoke of that capability mid-call never makes the
-membership's `dec_ref` the last: the source is freed, if at all, when the handler drops
-its pin after releasing the locks.
+so neither teardown runs while a handler holds the locks.
 
-When the wait set itself is dropped (last cap released), `wait_set_drop`
-clears every member's back-pointer and `dec_ref`s each source's header; any
-source whose refcount reaches zero at that point is reclaimed via the
-standard `dealloc_object` cascade. The source's dealloc arm therefore never
-runs while a wait-set member references it; each source's dealloc arm
-carries a `debug_assert!(state.wait_set.is_null())` invariant check (refcount
-ownership per § Kernel Object Reference Counting in
-[capability-internals.md](capability-internals.md#kernel-object-reference-counting)).
+#### Member Lifetime
+
+A member holds no reference on its source, and a source's back-pointer none on its set: each
+object lives as long as its own capabilities and pins, and the set does not keep a source, or the
+Memory capability that funds it, allocated. Whichever of the two is torn down first detaches the
+member, under the source's lock and then the set's, the canonical order:
+
+- **The source first.** The source's dealloc arm (`wait_set::detach_dying_source`), before the
+  source's free, takes the source's lock and, when the back-pointer names a set, that set's lock
+  under it, removes the member with its ring entry, and clears the back-pointer. The member's slot
+  takes a new add. The Notification arm does so after `klog::forget_notification`.
+- **The set first.** `wait_set_drop` walks the members under the set's lock. For each occupied
+  member it takes a ticket on the source's lock (`Spinlock::take_ticket`, which never waits). A
+  ticket served at once holds both locks, and the member is removed and the back-pointer cleared.
+  A ticket queued behind another holder is waited for with the set's lock released, so a holder
+  ahead that wants it (a signaller's `waitset_notify`, the source's own detach) finishes; the set's
+  lock is then taken again under the source's lock, and the member is removed if it still names
+  the source, the source's own detach having removed it otherwise. The walk releases the set's lock
+  and opens an interrupt window after each batch of 16 members.
+
+Two invariants follow. **An occupied member, read under the set's lock, names a source not yet
+freed**: the source's arm removes it under that lock before the free, and the ticket the set's
+walk takes under that lock precedes the removal, so the source's free, which first waits out
+every ticket on its lock (`ipc::wait_out_bound_tickets`), waits for it. The lockless readiness
+reads of `waitset_wait` and `waitset_try_wait`, made under the set's lock, rely on it. **A
+back-pointer, read under the source's lock, names a set not yet freed**: the set's walk clears it
+under that lock before the set's free, and a source's detach that read it holds its turn on the
+set's lock before the walk passes its member, so the set's free, which waits out the tickets on
+its own lock, waits for it. A member and its back-pointer change together, under both locks.
+
+A waiter needs no readiness for a freed source: a member no capability reaches could never be
+consumed, since a waiter receives from the source through its own capability, which the source's
+teardown found gone. A set and a source in one dealloc cascade are torn down one after the other,
+and each finds the member as the other left it. An exhaustive host model of the two teardowns
+beside a signaller, a waiter, an add and a remove, on any CPUs and on one cascade,
+checks both invariants and the absence of a deadlock (`ipc::wait_set_member_model`).
 
 Every waiter parked on the dropped wait set is woken with its park stamped
 INTERRUPTED (§ Park Dispositions and Episodes), so its `SYS_WAIT_SET_WAIT`
@@ -1296,7 +1321,8 @@ at the head.
 | wait, step 3 | with the ring empty, the first ready Idle member is Queued at the tail and returned | `next_ready` |
 | park | with no member returned by steps 2 and 3, the thread joins the tail of `waiters` | `waitset_wait` |
 | remove | any state to Vacant, the member's entry leaving the ring | `remove_member` |
-| destroy | every parked thread is woken with `Interrupted` | `wait_set_drop` |
+| source freed | any state to Vacant, the member's entry leaving the ring, before the source's free | `detach_dying_source` |
+| destroy | every member to Vacant, then every parked thread is woken with `Interrupted` | `wait_set_drop` |
 | drain | outside the set: the level falls, and the member's state is unchanged | none |
 
 **Invariants.**

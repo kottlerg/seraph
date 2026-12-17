@@ -1860,6 +1860,39 @@ pub(super) fn serves_a_directory(cap: u64) -> bool
 /// resolver.
 pub(super) fn hold_roots(operator: u64, key: u64, phase: &str) -> [u64; 4]
 {
+    let held = held_roots(operator, key, phase);
+    <[u64; 4]>::try_from(held.as_slice()).unwrap_or_else(|_| {
+        panic!(
+            "{phase}: HOLD_ROOTS carried {} capabilities, not 4",
+            held.len()
+        )
+    })
+}
+
+/// The root of the view of the running session `key`, whose profile keeps
+/// its owner's storage in memory (`persist = none`): the second of the
+/// three capabilities `HOLD_ROOTS` copies of such a session, after its vfsd
+/// root and before its resolver, which are deleted.
+pub(super) fn view_root(operator: u64, key: u64, phase: &str) -> u64
+{
+    let held = held_roots(operator, key, phase);
+    let &[vfsd_root, view_root, resolver] = held.as_slice()
+    else
+    {
+        panic!(
+            "{phase}: HOLD_ROOTS of a session without owner storage carried {} capabilities, not 3",
+            held.len()
+        );
+    };
+    let _ = syscall::cap_delete(vfsd_root);
+    let _ = syscall::cap_delete(resolver);
+    view_root
+}
+
+/// The capabilities `HOLD_ROOTS` copies of the running session `key`, in
+/// order.
+fn held_roots(operator: u64, key: u64, phase: &str) -> Vec<u64>
+{
     let nonce = nonce(operator, phase);
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let msg = IpcMessage::builder(sl::HOLD_ROOTS)
@@ -1875,12 +1908,7 @@ pub(super) fn hold_roots(operator: u64, key: u64, phase: &str) -> [u64; 4]
         "{phase}: HOLD_ROOTS replied {:#x}",
         reply.label
     );
-    <[u64; 4]>::try_from(reply.caps()).unwrap_or_else(|_| {
-        panic!(
-            "{phase}: HOLD_ROOTS carried {} capabilities, not 4",
-            reply.caps().len()
-        )
-    })
+    reply.caps().to_vec()
 }
 
 /// Whether `cap` is answered at all: a call of `NS_STAT` on it returns,

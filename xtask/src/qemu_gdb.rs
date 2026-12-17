@@ -164,7 +164,7 @@ impl Stream
 }
 
 /// A gdbstub, in the protocol's acknowledged mode. Connecting to QEMU's
-/// stops the VM; detaching (`D`) resumes it.
+/// stops the VM; detaching ([`Stub::detach`]) resumes it.
 pub struct Stub
 {
     stream: Stream,
@@ -252,9 +252,43 @@ impl Stub
         Ok(packet)
     }
 
+    /// Detach (`D`), which resumes the VM, or the process the GDB stub
+    /// service holds.
+    ///
+    /// The detach is complete once its reply `OK` has arrived: the target
+    /// runs from then, and QEMU can run the guest to its power-off and exit,
+    /// closing its socket, before the reply's acknowledgement is written. An
+    /// acknowledgement that finds the socket closed by its peer is therefore
+    /// no error of the detach; a reply other than `OK`, no reply, or any
+    /// other failure is.
+    pub fn detach(&mut self) -> Result<()>
+    {
+        let packet = self.send(b"D")?;
+        let reply = self
+            .receive_closing(&packet, "D", Closing::Completes)?
+            .context("the gdbstub did not reply to `D` in time")?;
+        if reply != b"OK"
+        {
+            bail!("`D` answered {:?}, not OK", String::from_utf8_lossy(&reply));
+        }
+        Ok(())
+    }
+
     /// Read the reply to `packet`, sent for `what`, and acknowledge it;
     /// `None` when the read timeout passed first.
     fn receive(&mut self, packet: &[u8], what: &str) -> Result<Option<Vec<u8>>>
+    {
+        self.receive_closing(packet, what, Closing::Fails)
+    }
+
+    /// [`Stub::receive`], with `closing` saying whether a peer that closed
+    /// its socket before the reply's acknowledgement fails the request.
+    fn receive_closing(
+        &mut self,
+        packet: &[u8],
+        what: &str,
+        closing: Closing,
+    ) -> Result<Option<Vec<u8>>>
     {
         let mut byte = [0u8; 1];
         loop
@@ -295,13 +329,22 @@ impl Stub
                     let reply = reply.to_vec();
                     // A gdbstub that replies and then closes its socket, as
                     // QEMU's does as QEMU ends, fails this write: the error
-                    // names the reply.
-                    self.stream.write_all(b"+").with_context(|| {
-                        format!(
-                            "acknowledging the gdbstub's reply `{}` to `{what}`",
-                            String::from_utf8_lossy(&reply)
-                        )
-                    })?;
+                    // names the reply, unless the request completes by its
+                    // reply alone.
+                    match self.stream.write_all(b"+")
+                    {
+                        Ok(()) =>
+                        {}
+                        Err(e) if closing == Closing::Completes && peer_closed(&e) =>
+                        {}
+                        Err(e) =>
+                        {
+                            return Err(crate::error::Error::from(e).context(format!(
+                                "acknowledging the gdbstub's reply `{}` to `{what}`",
+                                String::from_utf8_lossy(&reply)
+                            )));
+                        }
+                    }
                     return Ok(Some(reply));
                 }
                 Some(other) => bail!("unexpected {other:?} replying to `{what}`"),
@@ -353,6 +396,26 @@ impl Stub
     {
         self.expect_ok(format!("M{addr:x},{:x}:{}", bytes.len(), bytes_hex(bytes)).as_bytes())
     }
+}
+
+/// Whether a request whose reply arrived fails when the peer closed its
+/// socket before the reply's acknowledgement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Closing
+{
+    /// It fails: the peer ended in the middle of the session.
+    Fails,
+    /// It is complete: the request ends the session, as a detach does.
+    Completes,
+}
+
+/// Whether `e`, a write's failure, says the peer had closed its socket.
+fn peer_closed(e: &std::io::Error) -> bool
+{
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+    )
 }
 
 /// `body` framed as a packet: `$`, the body escaped, `#` and its checksum.
@@ -482,6 +545,75 @@ mod tests
         assert!(
             report.contains("sending `c` again on the gdbstub's negative acknowledgement"),
             "{report}"
+        );
+    }
+
+    /// A stub over one end of a socket pair whose other end reads the
+    /// detach, shuts its own reading down, so the detach's acknowledgement
+    /// meets a closed socket as when QEMU has exited, sends `reply` (none
+    /// when `None`) and closes.
+    fn closing_on_detach(reply: Option<&'static [u8]>) -> (Stub, std::thread::JoinHandle<()>)
+    {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let peer = std::thread::spawn(move || {
+            let mut reader = PacketReader::<PACKET_SIZE>::new();
+            let mut byte = [0u8; 1];
+            loop
+            {
+                assert_eq!(theirs.read(&mut byte).unwrap(), 1);
+                if let Some(Event::Packet(body)) = reader.push(byte[0])
+                {
+                    assert_eq!(body, b"D");
+                    break;
+                }
+            }
+            theirs.shutdown(std::net::Shutdown::Read).unwrap();
+            if let Some(reply) = reply
+            {
+                theirs.write_all(b"+").unwrap();
+                theirs.write_all(&frame(reply).unwrap()).unwrap();
+            }
+        });
+        (
+            Stub::over_unix(ours, Duration::from_secs(10)).unwrap(),
+            peer,
+        )
+    }
+
+    // Defect caught: a detach whose reply `OK` arrived failed because QEMU,
+    // resumed by it, ran the guest to its power-off and exited before the
+    // reply's acknowledgement was written (the `shutdown` case's
+    // `procmgr-reaper` cause); and a detach that no `OK` answered passing.
+    #[test]
+    fn a_detach_is_complete_once_its_ok_arrives()
+    {
+        let (mut stub, peer) = closing_on_detach(Some(b"OK"));
+        stub.detach().unwrap();
+        peer.join().unwrap();
+
+        let (mut stub, peer) = closing_on_detach(Some(b"E01"));
+        let refused = stub.detach().unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("`D` answered \"E01\", not OK"),
+            "{refused:#}"
+        );
+        peer.join().unwrap();
+
+        let (mut stub, peer) = closing_on_detach(None);
+        let unanswered = stub.detach().unwrap_err();
+        assert!(
+            format!("{unanswered:#}").contains("closed the connection before replying to `D`"),
+            "{unanswered:#}"
+        );
+        peer.join().unwrap();
+
+        // Any other request whose acknowledgement finds the socket closed
+        // still fails, naming its reply.
+        let mut stub = closed_after(&frame(b"OK").unwrap());
+        let err = stub.receive(&frame(b"Hg1").unwrap(), "Hg1").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("acknowledging the gdbstub's reply `OK` to `Hg1`"),
+            "{err:#}"
         );
     }
 

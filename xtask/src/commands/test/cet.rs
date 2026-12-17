@@ -484,7 +484,7 @@ fn corrupt_one_return(sock: &Path, at: u64) -> Result<(u64, u64)>
     let from = stub.read_u64(rsp)?;
     stub.write_u64(rsp, corrupted(from))?;
     stub.expect_ok(format!("z1,{at:x},1").as_bytes())?;
-    stub.expect_ok(b"D")?;
+    stub.detach()?;
     Ok((thread, from))
 }
 

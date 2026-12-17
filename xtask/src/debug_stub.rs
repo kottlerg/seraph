@@ -254,7 +254,7 @@ pub fn kill_held(stub: &mut Stub, arch: Arch, name: &str) -> Result<u64>
     }
     stub.expect_ok(b"Hg1")?;
     let pc = move_held_register(stub, pc_reg, 0, IN_CALL_WAIT, IN_CALL_PAUSE)?;
-    stub.expect_ok(b"D")?;
+    stub.detach()?;
     Ok(pc)
 }
 /// Set register `regnum` of the selected thread to `value` and return the

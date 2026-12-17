@@ -1518,8 +1518,11 @@ until the call returns, for up to 60 s. A boot whose kill fails names the step i
 QEMU's gdbstub: the breakpoint, the continue to a numbered stop, the read of the stopped CPU, the
 act on it, the step past the breakpoint, its removal or the detach) and the packet it was sending,
 awaiting or acknowledging, and says what QEMU did 8 s later: its exit status, or that it still ran,
-and the reason QMP's `SHUTDOWN` event gave, or that QMP gave none. The QMP and gdbstub sockets are
-`core-death.qmp` and `core-death.gdb` in the case's socket directory ([§ Cases](#cases)).
+and the reason QMP's `SHUTDOWN` event gave, or that QMP gave none. A detach whose reply `OK` has
+arrived is complete: the VM runs from then, so an acknowledgement of that reply that finds the
+socket closed, by a QEMU the death powered off and ended at once, fails no boot. The QMP and
+gdbstub sockets are `core-death.qmp` and `core-death.gdb` in the case's socket directory
+([§ Cases](#cases)).
 
 **memmgr wedged** (`memmgr-loop`, `memmgr-deadlock`: a memmgr that is alive and serves nothing
 powers the system off once the run limit on its threads ends one). Each boot reaches memmgr as its

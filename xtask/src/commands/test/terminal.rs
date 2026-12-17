@@ -386,7 +386,7 @@ impl Test<'_>
         )?;
         stub.request(b"qSupported")?;
         stub.set_answer_timeout(ANSWER_TIMEOUT)?;
-        stub.expect_ok(b"D")?;
+        stub.detach()?;
         self.stub = Some(stub);
         Ok(())
     }

@@ -465,7 +465,7 @@ fn restart_round(
     }
     stub.expect_ok(b"Hg1")?;
     stub.read_register(debug_stub::rsp_arch(arch).pc_regnum())?;
-    stub.expect_ok(b"D")?;
+    stub.detach()?;
     Ok(())
 }
 

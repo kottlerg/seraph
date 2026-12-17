@@ -710,7 +710,7 @@ fn kill_through_stub(
         // The attach holds every thread of the target, and the boot waits on
         // devmgr and vfsd: released until the system is up, the target is
         // held again by the next `qSupported`, which finds the stub detached.
-        stub.expect_ok(b"D")?;
+        stub.detach()?;
         let awaited: Vec<&str> = [READY_MARKER, RECONCILED_MARKER]
             .into_iter()
             .filter(|m| !seen.iter().any(|l| l.contains(m)))

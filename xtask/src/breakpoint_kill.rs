@@ -253,8 +253,10 @@ pub fn act_at_breakpoint<T: Send + 'static>(
     };
     stub.expect_ok(format!("z1,{at:x},{kind:x}").as_bytes())
         .context("removing the breakpoint")?;
-    stub.expect_ok(b"D")
-        .context("detaching, which resumes the VM")?;
+    // The detach is complete once its `OK` arrives, whether or not QEMU,
+    // the VM resumed, has exited before the acknowledgement is written: the
+    // death the act causes can power the guest off at once.
+    stub.detach().context("detaching, which resumes the VM")?;
     let resumed = Instant::now();
     let triggered = trigger
         .join()

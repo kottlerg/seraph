@@ -3,9 +3,9 @@
 
 // services/procmgr/src/app_create.rs
 
-//! `CREATE_FROM_APP` and `QUERY_IDENTITY`
+//! `CREATE_FROM_APP`, `QUERY_IDENTITY` and `QUERY_ROOT`
 //! (services/procmgr/docs/ipc-interface.md § Label 39: `CREATE_FROM_APP`,
-//! § Label 40: `QUERY_IDENTITY`).
+//! § Label 40: `QUERY_IDENTITY`, § Label 59: `QUERY_ROOT`).
 //!
 //! A create from an app names the app by the pin of the root its seal chains
 //! to, its identifier and its seal hash, as the session's set gives them, and
@@ -20,7 +20,9 @@
 //! entry must be marked `interpreter`; reads the executable once, checked
 //! against its line in the seal; and loads it as `CREATE_FROM_FILE` loads a
 //! verified body. The child's identity is recorded on its entry, which
-//! `QUERY_IDENTITY` answers.
+//! `QUERY_IDENTITY` answers, with the scope the process's tree gives the
+//! record's root, read from the boot store and the tree's set as it answers;
+//! `QUERY_ROOT` answers that scope of any root for the sender's own tree.
 //!
 //! Every server the create calls is one its sender chose, as for
 //! `READ_APP_FILE` (`crate::app_read`): each call is bounded by what remains
@@ -36,7 +38,10 @@ use ipc::serve::Reply;
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use objsig::app::{Digest, Seal, ident};
 use objsig::enrol::Pin;
-use process_table::app_create::{AppIdentity, AppRecord, hidden_admitted, split_app_caps};
+use objsig::{AnchorSet, Scoped};
+use process_table::app_create::{
+    AppIdentity, AppRecord, hidden_admitted, root_scope, split_app_caps,
+};
 use process_table::app_read::{
     APP_REQUEST_DEADLINE_MS, Deadline, is_line_file, line_is_readable, reads_apps,
 };
@@ -480,41 +485,144 @@ fn executable(
     })
 }
 
+/// The anchor set `hold` keeps, the tree's whose process it was taken for;
+/// the set of no root for a tree given none, which verifies against the boot
+/// store alone.
+///
+/// # Errors
+/// `SIGNATURE_REFUSED` as [`SetHold::set`].
+fn held_set<'h>(hold: Option<&'h SetHold<'_>>) -> Result<AnchorSet<'h>, u64>
+{
+    Ok(hold
+        .map(SetHold::set)
+        .transpose()?
+        .unwrap_or(AnchorSet::EMPTY))
+}
+
 /// Handle `QUERY_IDENTITY` (wire layout: [`procmgr_labels::QUERY_IDENTITY`]),
 /// once procmgr's request gate admitted it, on `badge`, the sender's own or
 /// the child's a process handle names: the identity the process's entry
-/// records ([`process_table::app_create::answer`]). The un-badged creator,
+/// records ([`process_table::app_create::answer`]), its record's root given
+/// the scope the process's tree gives it ([`root_scope`]), read from the boot
+/// store and the tree's set, held for the answer. The un-badged creator,
 /// which no app started, has none. `INVALID_BADGE` when no live process has
 /// the badge, `INVALID_ARGUMENT` for an unknown selector.
-pub fn handle_query_identity(req: &IpcMessage, table: &process::ProcessTable, reply: &mut Reply)
+pub fn handle_query_identity(
+    req: &IpcMessage,
+    ipc_buf: *mut u64,
+    ctx: &ProcmgrCtx,
+    reply: &mut Reply,
+)
 {
+    let hold = SetHold::of_process(ctx, req.badge, ipc_buf);
+    let set = match held_set(hold.as_ref())
+    {
+        Ok(set) => set,
+        Err(code) =>
+        {
+            reply.set_status(code);
+            return;
+        }
+    };
+    let scoped = Scoped {
+        store: ctx.trust_store,
+        set,
+    };
+    let scope = |pin: &Pin| {
+        root_scope(objsig::root_holder(&scoped, pin).map(|(holder, anchor)| (holder, anchor.label)))
+    };
+    let mut words = [0u64; procmgr_labels::IDENTITY_REPLY_MAX_WORDS];
+    // The answer borrows the entry's record, so it is written under the lock.
+    let tables = ctx.tables.lock();
     let identity = if req.badge == 0
     {
         Some(None)
     }
     else
     {
-        table
+        tables
+            .table
             .find_by_badge(req.badge)
             .map(|entry| entry.app.as_ref())
     };
-    let Some(identity) = identity
-    else
-    {
-        reply.set_status(procmgr_errors::INVALID_BADGE);
-        return;
-    };
-    let mut words = [0u64; procmgr_labels::IDENTITY_REPLY_MAX_WORDS];
-    let count = process_table::app_create::answer(identity, req.word(0))
-        .and_then(|answer| answer.encode(&mut words))
-        .and_then(|count| words.get(..count));
+    let count = identity.map(|identity| {
+        process_table::app_create::answer(identity, req.word(0), scope)
+            .and_then(|answer| answer.encode(&mut words))
+    });
+    drop(tables);
     match count
     {
-        Some(words) => reply.set(
+        None => reply.set_status(procmgr_errors::INVALID_BADGE),
+        Some(Some(count)) => reply.set(
             IpcMessage::builder(procmgr_errors::SUCCESS)
-                .words(0, words)
+                .words(0, words.get(..count).unwrap_or_default())
                 .build(),
         ),
-        None => reply.set_status(procmgr_errors::INVALID_ARGUMENT),
+        Some(None) => reply.set_status(procmgr_errors::INVALID_ARGUMENT),
+    }
+    // The set's hold ends here, after the table's lock, which its drop takes.
+    drop(hold);
+}
+
+/// Handle `QUERY_ROOT` (wire layout: [`procmgr_labels::QUERY_ROOT`]), once
+/// procmgr's request gate admitted it on the sender's own cap: the scope the
+/// sender's own tree gives the root the request pins, and its label
+/// ([`root_scope`]), read from the boot store and the sender's tree's set. It
+/// reads no other tree's set and allocates nothing. `UNAUTHORIZED` when the
+/// sender's signature policy does not hold the app role ([`reads_apps`]),
+/// `INVALID_BADGE` when no live process has the badge.
+pub fn handle_query_root(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
+{
+    let Some(request) = procmgr_labels::QueryRootRequest::decode(req)
+    else
+    {
+        reply.set_status(procmgr_errors::INVALID_ARGUMENT);
+        return;
+    };
+    let policy = ctx
+        .tables
+        .lock()
+        .table
+        .find_by_badge(req.badge)
+        .map(|entry| entry.sign_roles);
+    match policy
+    {
+        None =>
+        {
+            reply.set_status(procmgr_errors::INVALID_BADGE);
+            return;
+        }
+        Some(policy) if !reads_apps(policy) =>
+        {
+            reply.set_status(procmgr_errors::UNAUTHORIZED);
+            return;
+        }
+        Some(_) =>
+        {}
+    }
+    let hold = SetHold::of_process(ctx, req.badge, ipc_buf);
+    let answer = held_set(hold.as_ref()).and_then(|set| {
+        let scoped = Scoped {
+            store: ctx.trust_store,
+            set,
+        };
+        let root = root_scope(
+            objsig::root_holder(&scoped, &request.pin)
+                .map(|(holder, anchor)| (holder, anchor.label)),
+        );
+        let mut words = [0u64; procmgr_labels::ROOT_SCOPE_WORDS];
+        root.encode(&mut words, 0)
+            .map(|_| words)
+            .ok_or(procmgr_errors::INVALID_ARGUMENT)
+    });
+    drop(hold);
+    match answer
+    {
+        Ok(words) => reply.set(
+            IpcMessage::builder(procmgr_errors::SUCCESS)
+                .words(0, &words)
+                .build(),
+        ),
+        Err(code) => reply.set_status(code),
     }
 }

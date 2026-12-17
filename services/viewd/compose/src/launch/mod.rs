@@ -8,9 +8,9 @@
 //! the entries a launch names by their session paths, each checked against
 //! the caller's view, the launched entry's asks and the job's ceiling.
 //!
-//! A view's [`Holdings`] are the root entries it holds, each read-write or
-//! read-only, and whether it holds the whole namespace (`/`, the
-//! `namespace` and `namespace:read` asks). [`ceiling`] reads a job's
+//! A view's [`Holdings`] are the root entries and the session's volumes it
+//! holds, each read-write or read-only, and whether it holds the whole
+//! namespace (`/`, the `namespace` and `namespace:read` asks). [`ceiling`] reads a job's
 //! ceiling from the paths the leader names when it starts the job, and
 //! [`grant`] the holdings of a launched child from the paths its launcher
 //! names: the entries, the `/apps/<identifier>` trees passed down the job,
@@ -113,6 +113,8 @@ pub enum Named<'a>
     /// `/settings/<identifier>` or `/containers/<identifier>`: an app's own
     /// storage, which only the app's own entries hold, by declaring it.
     Declared(Declaration, &'a [u8]),
+    /// `/volumes/<name>`: a volume of the session, by its name.
+    Volume(&'a [u8]),
 }
 
 /// The path `/`.
@@ -147,6 +149,7 @@ pub fn named(path: &[u8]) -> Option<Named<'_>>
         b"apps" => Some(Named::App(name)),
         b"settings" => Some(Named::Declared(Declaration::Settings, name)),
         b"containers" => Some(Named::Declared(Declaration::Storage, name)),
+        b"volumes" => Some(Named::Volume(name)),
         _ => None,
     }
 }
@@ -189,16 +192,19 @@ pub struct Launched<'s, 'a>
 }
 
 /// What a launch reads of its launcher: its session, its view's holdings,
-/// which apps' trees its view holds, and its job's ceiling.
+/// which apps' trees its view holds, the session's volumes, and its job's
+/// ceiling.
 #[derive(Clone, Copy)]
 pub struct Launcher<'c>
 {
     /// What the session holds.
     pub session: Session,
-    /// The root entries the launcher's view holds.
+    /// The root entries and the volumes the launcher's view holds.
     pub holdings: &'c Holdings,
     /// Whether the launcher's view holds `/apps/<identifier>`.
     pub holds_app: &'c dyn Fn(&[u8]) -> bool,
+    /// The index of the session's volume of a name, when one is placed.
+    pub volume: &'c dyn Fn(&[u8]) -> Option<usize>,
     /// The job's ceiling.
     pub ceiling: &'c Holdings,
 }
@@ -241,19 +247,68 @@ impl Own
     }
 }
 
-/// The root entries a view holds.
+/// The most volumes [`Holdings`] record: a volume is a bit of a word, by
+/// its index in the session's volumes.
+pub const VOLUMES_HELD_MAX: usize = u64::BITS as usize;
+
+/// A part of the session namespace that [`Holdings`] record: the whole
+/// namespace, a root entry, or a volume by its index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part
+{
+    /// `/`.
+    Root,
+    /// A root entry.
+    Entry(Entry),
+    /// `/volumes/<name>`, the session's volume at this index.
+    Volume(usize),
+}
+
+/// The part `what`, named by `path`, names; `None` for an app's tree or
+/// its own storage, which no holdings record.
+///
+/// # Errors
+///
+/// [`Refusal::NotInView`] for a volume the session has not placed.
+fn part_of<'a>(
+    what: Named<'_>,
+    path: &'a [u8],
+    volume: &dyn Fn(&[u8]) -> Option<usize>,
+) -> Result<Option<Part>, Refusal<'a>>
+{
+    Ok(match what
+    {
+        Named::Root => Some(Part::Root),
+        Named::Entry(entry) => Some(Part::Entry(entry)),
+        Named::Volume(name) =>
+        {
+            let index = volume(name)
+                .filter(|&index| index < VOLUMES_HELD_MAX)
+                .ok_or(Refusal::NotInView(path))?;
+            Some(Part::Volume(index))
+        }
+        Named::App(_) | Named::Declared(..) => None,
+    })
+}
+
+/// The root entries and the session's volumes a view holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Holdings
 {
     /// The whole namespace, `/`, when the view holds it.
     whole: Option<Access>,
     held: [Option<Access>; ENTRIES],
+    /// The volumes held read-write, bit `i` the session's volume at index
+    /// `i`.
+    volumes_read_write: u64,
+    /// The volumes held read-only; no bit is set in both masks.
+    volumes_read_only: u64,
 }
 
 impl Holdings
 {
-    /// The session view of `session`, the leader's: the whole namespace and
-    /// every entry the session holds, read-write.
+    /// The session view of `session`, the leader's: the whole namespace,
+    /// every entry the session holds and every volume it places, read-write.
     #[must_use]
     pub fn session(session: Session) -> Self
     {
@@ -265,6 +320,8 @@ impl Holdings
         let mut held = Self {
             whole: Some(Access::ReadWrite),
             held: [None; ENTRIES],
+            volumes_read_write: u64::MAX,
+            volumes_read_only: 0,
         };
         for entry in Entry::ALL
         {
@@ -290,6 +347,48 @@ impl Holdings
         self.held.get(entry.index()).copied().flatten()
     }
 
+    /// How the view holds the session's volume at `index`; `None` when it
+    /// is absent.
+    #[must_use]
+    pub const fn volume(&self, index: usize) -> Option<Access>
+    {
+        let Some(bit) = volume_bit(index)
+        else
+        {
+            return None;
+        };
+        if self.volumes_read_write & bit != 0
+        {
+            Some(Access::ReadWrite)
+        }
+        else if self.volumes_read_only & bit != 0
+        {
+            Some(Access::ReadOnly)
+        }
+        else
+        {
+            None
+        }
+    }
+
+    /// The volumes the view holds, read-write and read-only, bit `i` the
+    /// session's volume at index `i`; no bit is set in both.
+    #[must_use]
+    pub const fn volumes(&self) -> (u64, u64)
+    {
+        (self.volumes_read_write, self.volumes_read_only)
+    }
+
+    /// Whether the view holds nothing: no entry, no volume and not the whole
+    /// namespace.
+    #[must_use]
+    pub fn is_empty(&self) -> bool
+    {
+        self.whole.is_none()
+            && self.held.iter().all(Option::is_none)
+            && self.volumes_read_write | self.volumes_read_only == 0
+    }
+
     /// How the view holds the whole namespace; `None` when it does not.
     #[must_use]
     pub const fn whole(&self) -> Option<Access>
@@ -297,17 +396,14 @@ impl Holdings
         self.whole
     }
 
-    /// Whether the view holds the root entry or the whole namespace
-    /// `named` names; `false` for an app's tree or its own storage, which
-    /// no holdings record.
-    #[must_use]
-    pub fn holds(&self, named: Named<'_>) -> bool
+    /// How the view holds `part`; `None` when it does not.
+    fn access_of(&self, part: Part) -> Option<Access>
     {
-        match named
+        match part
         {
-            Named::Root => self.whole.is_some(),
-            Named::Entry(entry) => self.access(entry).is_some(),
-            Named::App(_) | Named::Declared(..) => false,
+            Part::Root => self.whole,
+            Part::Entry(entry) => self.access(entry),
+            Part::Volume(index) => self.volume(index),
         }
     }
 
@@ -318,6 +414,71 @@ impl Holdings
         {
             *slot = Some(slot.map_or(access, |held| held.max(access)));
         }
+    }
+
+    /// Hold the volumes `read_write` read-write and `read_only` read-only,
+    /// each at the wider of that and how it is held.
+    const fn set_volumes(&mut self, read_write: u64, read_only: u64)
+    {
+        self.volumes_read_write |= read_write;
+        self.volumes_read_only = (self.volumes_read_only | read_only) & !self.volumes_read_write;
+    }
+
+    /// Hold `part` at `access`, or at the wider of it and how it is held;
+    /// `/` holds the whole namespace alone, not its entries.
+    fn widen(&mut self, part: Part, access: Access)
+    {
+        match part
+        {
+            Part::Root => self.whole = self.whole.max(Some(access)),
+            Part::Entry(entry) => self.set(entry, access),
+            Part::Volume(index) =>
+            {
+                let bit = volume_bit(index).unwrap_or(0);
+                match access
+                {
+                    Access::ReadWrite => self.set_volumes(bit, 0),
+                    Access::ReadOnly => self.set_volumes(0, bit),
+                }
+            }
+        }
+    }
+
+    /// The volumes held that `bound` holds too, each at the narrowest of
+    /// how it is held, `ask` and how `bound` holds it: the read-write and
+    /// the read-only masks.
+    const fn volumes_within(&self, ask: Access, bound: &Self) -> (u64, u64)
+    {
+        let (read_write, read_only) = self.volumes_at_most(ask);
+        let writable = read_write & bound.volumes_read_write;
+        let held = (read_write | read_only) & (bound.volumes_read_write | bound.volumes_read_only);
+        (writable, held & !writable)
+    }
+
+    /// The volumes held, each at the narrower of how it is held and
+    /// `ask`: the read-write and the read-only masks.
+    const fn volumes_at_most(&self, ask: Access) -> (u64, u64)
+    {
+        let any = self.volumes_read_write | self.volumes_read_only;
+        match ask
+        {
+            Access::ReadWrite => (self.volumes_read_write, self.volumes_read_only),
+            Access::ReadOnly => (0, any),
+        }
+    }
+}
+
+/// The bit of the volume at `index` in a [`Holdings`]' masks; `None` past
+/// [`VOLUMES_HELD_MAX`].
+const fn volume_bit(index: usize) -> Option<u64>
+{
+    if index < VOLUMES_HELD_MAX
+    {
+        Some(1 << index)
+    }
+    else
+    {
+        None
     }
 }
 
@@ -331,18 +492,19 @@ pub enum Refusal<'a>
     NotInView(&'a [u8]),
     /// No ask of the launched entry covers the path.
     NotAsked(&'a [u8]),
-    /// The path lies beyond the job's ceiling.
-    BeyondCeiling(&'a [u8]),
     /// The path names an app's own storage the launched entry does not
     /// declare: another app's, or a declaration its manifest does not make.
     NotDeclared(&'a [u8]),
 }
 
 /// The ceiling of a job whose leader names `paths`, the leader's view being
-/// `leader`: each path named, at the access the leader holds it. A path that
-/// names no root entry, or one the leader does not hold, refuses the
-/// ceiling: an app's tree passes down a job whatever its ceiling, and an
-/// app's own storage is its entries' declaration, never a grant.
+/// `leader` and `volume` the index of the session's volume of a name: each
+/// path named, at the access the leader holds it, `/` taking every entry
+/// and volume the leader holds, those placed later included. A path that
+/// names no root entry or volume, a volume not placed, or one the leader
+/// does not hold, refuses the ceiling: an app's tree passes down a job
+/// whatever its ceiling, and an app's own storage is its entries'
+/// declaration, never a grant.
 ///
 /// # Errors
 ///
@@ -350,42 +512,26 @@ pub enum Refusal<'a>
 pub fn ceiling<'a>(
     paths: impl IntoIterator<Item = &'a [u8]>,
     leader: &Holdings,
+    volume: &dyn Fn(&[u8]) -> Option<usize>,
 ) -> Result<Holdings, Refusal<'a>>
 {
     let mut held = Holdings::default();
     for path in paths
     {
         let what = named(path).ok_or(Refusal::Unknown(path))?;
-        if matches!(what, Named::App(_) | Named::Declared(..))
+        let part = part_of(what, path, volume)?.ok_or(Refusal::Unknown(path))?;
+        let access = leader.access_of(part).ok_or(Refusal::NotInView(path))?;
+        held.widen(part, access);
+        if part == Part::Root
         {
-            return Err(Refusal::Unknown(path));
-        }
-        if !leader.holds(what)
-        {
-            return Err(Refusal::NotInView(path));
-        }
-        match what
-        {
-            Named::App(_) | Named::Declared(..) =>
-            {}
-            Named::Root =>
-            {
-                held.whole = leader.whole;
-                for entry in Entry::ALL
-                {
-                    if let Some(access) = leader.access(entry)
-                    {
-                        held.set(entry, access);
-                    }
-                }
-            }
-            Named::Entry(entry) =>
+            for entry in Entry::ALL
             {
                 if let Some(access) = leader.access(entry)
                 {
                     held.set(entry, access);
                 }
             }
+            held.set_volumes(leader.volumes_read_write, leader.volumes_read_only);
         }
     }
     Ok(held)
@@ -405,8 +551,9 @@ pub struct Grant
     pub own: Own,
 }
 
-/// A launch's grant, and the identifiers of the `/apps/<identifier>` trees
-/// its launcher passes, in the order it names them.
+/// A launch's grant, the identifiers of the `/apps/<identifier>` trees its
+/// launcher passes, in the order it names them, and the entries it refers to
+/// the leader.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Composed<'a>
 {
@@ -414,15 +561,21 @@ pub struct Composed<'a>
     pub grant: Grant,
     /// The apps whose trees the launcher passes.
     pub passed: Vec<&'a [u8]>,
+    /// The entries named beyond the job's ceiling, each at the narrower of
+    /// the caller's access and the ask's: the launch is referred to the
+    /// leader when any is (`services/viewd/docs/launch.md` § Referrals).
+    pub referred: Holdings,
 }
 
 /// The access the asks `asks` grant `named` at; `None` when none covers
-/// it. An entry's own ask grants it read-write; `namespace` covers `/`
-/// and every entry read-write, `namespace:read` read-only.
+/// it. An entry's own ask grants it read-write, as `volume:<name>` does
+/// `/volumes/<name>`; `namespace` covers `/`, every entry and every
+/// volume read-write, `namespace:read` read-only.
 fn asked(asks: &[Ask<'_>], named: Named<'_>) -> Option<Access>
 {
     let own = |ask: &Ask<'_>| match (ask, named)
     {
+        (Ask::Volume(asked), Named::Volume(name)) if *asked == name => Some(Access::ReadWrite),
         (Ask::Files, Named::Entry(Entry::Files))
         | (Ask::Commands, Named::Entry(Entry::Commands))
         | (Ask::Home, Named::Entry(Entry::SettingsCommon))
@@ -438,12 +591,16 @@ fn asked(asks: &[Ask<'_>], named: Named<'_>) -> Option<Access>
 /// The grant of a child whose entry is `launched`, launched by `from`
 /// naming the session paths `paths`.
 ///
-/// Each path of a root entry must name a grantable entry, lie in the
-/// caller's view, be covered by an ask, and lie within the ceiling; it is
-/// granted at the narrowest of the caller's access, the ask's and the
-/// ceiling's. `/` grants every entry the caller holds within the ceiling.
-/// Until the default rules are built (#2155), every named ask within the
-/// ceiling is granted: no rule withholds one, and none is referred. A
+/// Each path of a root entry or a volume must name a grantable entry or a
+/// placed volume, lie in the caller's view and be covered by an ask. Within
+/// the ceiling it is granted at the narrowest of the caller's access, the
+/// ask's and the ceiling's, and `/` grants every entry and volume the
+/// caller holds within the ceiling. Beyond the ceiling it is referred
+/// ([`Composed::referred`]) at the narrower of the caller's access and the
+/// ask's, `/` referring the whole namespace and every entry and volume the
+/// caller holds. Until the default rules are built (#2155),
+/// every named ask within the ceiling is granted: no rule withholds one, and
+/// none within it is referred. A
 /// `/apps/<identifier>` the caller's view holds is passed, read-only,
 /// whatever the ceiling. A path of an app's own storage is accepted only as
 /// the child's own, declared: the child holds it by the declaration, named
@@ -462,10 +619,12 @@ pub fn grant<'a>(
         session,
         holdings: caller,
         holds_app,
+        volume,
         ceiling,
     } = from;
     let own = Own::of(launched.declares, session);
     let mut held = Holdings::default();
+    let mut referred = Holdings::default();
     let mut passed = Vec::new();
     for path in paths
     {
@@ -484,37 +643,26 @@ pub fn grant<'a>(
                 continue;
             }
             Named::Declared(..) => return Err(Refusal::NotDeclared(path)),
-            Named::Root | Named::Entry(_) =>
+            Named::Root | Named::Entry(_) | Named::Volume(_) =>
             {}
         }
-        if !caller.holds(what)
+        let Some(part) = part_of(what, path, volume)?
+        else
         {
-            return Err(Refusal::NotInView(path));
-        }
+            continue;
+        };
+        let held_at = caller.access_of(part).ok_or(Refusal::NotInView(path))?;
         let ask = asked(launched.asks, what).ok_or(Refusal::NotAsked(path))?;
-        if !ceiling.holds(what)
+        let Some(within) = ceiling.access_of(part)
+        else
         {
-            return Err(Refusal::BeyondCeiling(path));
-        }
-        match what
+            refer(&mut referred, part, caller, ask);
+            continue;
+        };
+        held.widen(part, held_at.min(ask).min(within));
+        if part == Part::Root
         {
-            Named::App(_) | Named::Declared(..) =>
-            {}
-            Named::Root =>
-            {
-                let whole = narrowest([caller.whole, Some(ask), ceiling.whole]);
-                held.whole = held.whole.max(whole);
-                for entry in Entry::ALL
-                {
-                    let access =
-                        narrowest([caller.access(entry), Some(ask), ceiling.access(entry)]);
-                    if let Some(access) = access
-                    {
-                        held.set(entry, access);
-                    }
-                }
-            }
-            Named::Entry(entry) =>
+            for entry in Entry::ALL
             {
                 let access = narrowest([caller.access(entry), Some(ask), ceiling.access(entry)]);
                 if let Some(access) = access
@@ -522,6 +670,8 @@ pub fn grant<'a>(
                     held.set(entry, access);
                 }
             }
+            let (read_write, read_only) = caller.volumes_within(ask, ceiling);
+            held.set_volumes(read_write, read_only);
         }
     }
     Ok(Composed {
@@ -531,7 +681,31 @@ pub fn grant<'a>(
             own,
         },
         passed,
+        referred,
     })
+}
+
+/// Refer `part`, beyond the ceiling, into `referred` at the narrower of
+/// `caller`'s access and `ask`: `/` refers every entry and volume the
+/// caller holds with it.
+fn refer(referred: &mut Holdings, part: Part, caller: &Holdings, ask: Access)
+{
+    if let Some(access) = caller.access_of(part)
+    {
+        referred.widen(part, access.min(ask));
+    }
+    if part == Part::Root
+    {
+        for entry in Entry::ALL
+        {
+            if let Some(access) = caller.access(entry)
+            {
+                referred.set(entry, access.min(ask));
+            }
+        }
+        let (read_write, read_only) = caller.volumes_at_most(ask);
+        referred.set_volumes(read_write, read_only);
+    }
 }
 
 /// Why a launch's working directory is refused.

@@ -31,8 +31,8 @@ pub const IO_ERROR: u64 = 8;
 pub const NOT_IN_VIEW: u64 = 9;
 /// A `LAUNCH_VIEW` path no ask of the launched entry covers.
 pub const NOT_ASKED: u64 = 10;
-/// A `LAUNCH_VIEW` path beyond the job's ceiling.
-pub const BEYOND_CEILING: u64 = 11;
+// Code 11 is not used: a code a peer built earlier may read is never given
+// another meaning.
 /// A `LAUNCH_VIEW` child whose recorded identity no set row of the session
 /// maps, or none at all.
 pub const NOT_ADMITTED: u64 = 12;
@@ -67,6 +67,22 @@ pub const CWD_ABSENT: u64 = 22;
 /// A `LAUNCH_VIEW` whose working directory lies under `/self`, which names
 /// another tree in each process.
 pub const CWD_REFUSED: u64 = 23;
+/// A `LAUNCH_VIEW` whose paths lie beyond the job's ceiling was referred to
+/// the leader: `data[0]` is its ticket, which `TICKET` reads; the child's
+/// view is not installed. Also `TICKET`'s answer while the ticket is
+/// pending.
+pub const PENDING: u64 = 24;
+/// A `LAUNCH_VIEW` that would be referred while its job holds
+/// `REFERRALS_PER_JOB` tickets (`docs/limits.md`).
+pub const REFERRALS_FULL: u64 = 25;
+/// `TICKET`: the leader refused the referral.
+pub const REFERRAL_REFUSED: u64 = 26;
+/// `TICKET`: the referral was not answered within `REFERRAL_TIMEOUT_MS`
+/// (`docs/limits.md`).
+pub const REFERRAL_TIMED_OUT: u64 = 27;
+/// An `ADD_VOLUME` naming a volume the session holds: a name is placed
+/// once, for the session's life.
+pub const ALREADY_PLACED: u64 = 28;
 /// An `INHERIT_VIEW` on the leader's job badge, which names the session
 /// view, or of a child procmgr does not record as a program of the badge's
 /// view's own app.

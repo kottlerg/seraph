@@ -13,20 +13,26 @@
 //! pin and its body's SHA-512 is the row's seal hash
 //! (services/procmgr/docs/ipc-interface.md § `READ_APP_FILE`, steps 5 and
 //! 6), so its `NOT_IN_SEAL` answers that the seal verified, with no file
-//! read; every refusal before the lookup refuses the app. The verification
+//! read; every refusal before the lookup refuses the app. procmgr refuses
+//! the request `BUSY` while the view service's process tree has no free
+//! place among the requests that wait on a sender's server, and the request
+//! is sent again after `ipc::procmgr_busy`'s pause, for
+//! `viewd_apps::PROCMGR_BUSY_WAIT_MS` at most (`viewd_apps::wait_admitted`),
+//! the apps thread serving nothing meanwhile. The verification
 //! is kept for the view's life. viewd then reads the seal and
 //! its sub-listings from the store itself, the body checked against the
 //! seal hash and each sub-listing against its reference, so the lines it
 //! builds the tree from are those procmgr verified, and builds the tree
-//! (`viewd_apps::Index`). The last [`TREES_HELD`] trees reached are held;
+//! (`viewd_apps::Index`), the seal and its sub-listings among its files
+//! (`viewd_apps::SealFile`). The last [`TREES_HELD`] trees reached are held;
 //! another is built again from the store, to the same node numbers.
 
 use std::sync::Arc;
 
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
-use objsig::app::{Contents, Line, Listing, Seal, store};
+use objsig::app::{Contents, Line, Listing, SEAL_OBJECT_MAX, Seal, store};
 use std::os::seraph::{root_dir_cap, startup_info};
-use viewd_apps::{FileLine, Index};
+use viewd_apps::{FileLine, Index, SealFile};
 
 use super::{Apps, Place};
 use crate::walk;
@@ -110,7 +116,17 @@ impl Apps
         {
             if let Err(code) = verify(place)
             {
-                std::os::seraph::log!(warn: "apps: {ident}: the seal is refused, code {code:#x}");
+                if code == procmgr_errors::BUSY
+                {
+                    std::os::seraph::log!(
+                        warn: "apps: {ident}: the seal's verification was refused BUSY for {} ms",
+                        viewd_apps::PROCMGR_BUSY_WAIT_MS
+                    );
+                }
+                else
+                {
+                    std::os::seraph::log!(warn: "apps: {ident}: the seal is refused, code {code:#x}");
+                }
                 return None;
             }
             let mut state = self.state();
@@ -135,7 +151,9 @@ impl Apps
 /// Have procmgr verify `place`'s seal: `READ_APP_FILE` of the reserved
 /// path `seal`, which procmgr looks up only once the seal verifies, so its
 /// `NOT_IN_SEAL` answers that it did; a read it makes, of a seal that lists
-/// the name after all, is given back unread. procmgr's refusal code
+/// the name after all, is given back unread. A `BUSY` refusal is sent again
+/// for `viewd_apps::PROCMGR_BUSY_WAIT_MS` at most (`viewd_apps::wait_admitted`),
+/// and `BUSY` is the code once that has passed. procmgr's refusal code
 /// otherwise, or `IO_ERROR` when the store directory is not reached or a call
 /// fails.
 fn verify(place: &Place) -> Result<(), u64>
@@ -155,17 +173,42 @@ fn verify(place: &Place) -> Result<(), u64>
         let _ = syscall::cap_delete(directory);
         return Err(procmgr_errors::INVALID_ARGUMENT);
     };
-    let msg = IpcMessage::builder(procmgr_labels::READ_APP_FILE)
+    let mut msg = IpcMessage::builder(procmgr_labels::READ_APP_FILE)
         .words(0, words.get(..count).unwrap_or_default())
         .cap(directory)
         .build();
-    // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call(startup_info().procmgr_endpoint, &msg, ipc_buf) };
-    // The directory cap is gone whatever the outcome: one the call moved has
-    // a stale handle, whose delete fails, and one a failed call left here is
-    // freed (docs/ipc-design.md § Message Format).
-    let _ = syscall::cap_delete(directory);
-    let reply = reply.map_err(|_| procmgr_errors::IO_ERROR)?;
+    let procmgr = startup_info().procmgr_endpoint;
+    let start = std::time::Instant::now();
+    let reply = viewd_apps::wait_admitted(
+        &mut msg,
+        // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
+        |msg, _| unsafe { ipc::ipc_call(procmgr, msg, ipc_buf) },
+        |ms| {
+            let _ = syscall::thread_sleep(ms);
+        },
+        |caps| {
+            for &cap in caps
+            {
+                let _ = syscall::cap_delete(cap);
+            }
+        },
+        || start.elapsed(),
+        || None,
+    );
+    // The directory cap is gone whatever the outcome: the request's cap is
+    // the one the last attempt sent, or the one the last refusal carried
+    // back; one the call moved has a stale handle, whose delete fails, and
+    // one a failed call left here is freed (docs/ipc-design.md § Message
+    // Format).
+    for &cap in msg.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    let reply = reply.map_err(|why| match why
+    {
+        viewd_apps::Unadmitted::Busy => procmgr_errors::BUSY,
+        viewd_apps::Unadmitted::Failed(_) => procmgr_errors::IO_ERROR,
+    })?;
     for &cap in reply.caps()
     {
         let _ = syscall::cap_delete(cap);
@@ -196,19 +239,29 @@ fn verify(place: &Place) -> Result<(), u64>
     }
 }
 
-/// The bytes of the file `name` of the store directory `place` names.
-fn read_store_file(place: &Place, name: &str) -> Result<Vec<u8>, &'static str>
+/// The bytes of the file `name` of the store directory `place` names, a
+/// file of at most `max` bytes.
+fn read_store_file(place: &Place, name: &str, max: usize) -> Result<Vec<u8>, &'static str>
 {
     let directory = core::str::from_utf8(&place.directory).map_err(|_| "a directory path")?;
-    std::fs::read(format!("{directory}/{name}")).map_err(|_| "a seal file does not read")
+    let path = format!("{directory}/{name}");
+    let size = std::fs::metadata(&path)
+        .map_err(|_| "a seal file does not read")?
+        .len();
+    if usize::try_from(size).map_or(true, |size| size > max)
+    {
+        return Err("a seal file is longer than a seal's");
+    }
+    std::fs::read(path).map_err(|_| "a seal file does not read")
 }
 
 /// The tree of `place`'s seal, read from its store directory: the body
 /// checked against the row's seal hash, each sub-listing against its
-/// reference. Why it builds none otherwise.
+/// reference, and the seal and its sub-listings served beside the lines.
+/// Why it builds none otherwise.
 fn read_tree(place: &Place) -> Result<Index, &'static str>
 {
-    let object = read_store_file(place, store::SEAL)?;
+    let object = read_store_file(place, store::SEAL, SEAL_OBJECT_MAX)?;
     let signed = objsig::trailer::split(&object).map_err(|_| "the seal does not split")?;
     if crypto::sha512(signed.body()) != place.seal_hash
     {
@@ -221,6 +274,14 @@ fn read_tree(place: &Place) -> Result<Index, &'static str>
     {
         return Err("the seal is another app's");
     }
+    let mut seal_files = Vec::new();
+    seal_files
+        .try_reserve_exact(1)
+        .map_err(|_| "no memory for the seal's files")?;
+    seal_files.push(SealFile::Object {
+        length: object.len() as u64,
+        body: place.seal_hash,
+    });
     let mut lines = Vec::new();
     let mut take = |line: Line<'_>| -> Result<(), &'static str> {
         if lines.len() >= viewd_apps::LINES_MAX
@@ -238,17 +299,25 @@ fn read_tree(place: &Place) -> Result<Index, &'static str>
         Contents::Inline(items) => items.iter().try_for_each(&mut take)?,
         Contents::Listings(references) =>
         {
-            for index in 0..references.count()
+            seal_files
+                .try_reserve_exact(references.count())
+                .map_err(|_| "no memory for the seal's files")?;
+            for (index, reference) in references.iter().enumerate()
             {
                 let name = format!("{}{index}", store::LISTING_PREFIX);
-                let bytes = read_store_file(place, &name)?;
+                let bytes = read_store_file(place, &name, objsig::app::LISTING_MAX)?;
                 let listing = Listing::<Line<'_>>::open(&bytes, &seal.contents, index)
                     .map_err(|_| "a sub-listing is not its reference's")?;
                 listing.items().iter().try_for_each(&mut take)?;
+                seal_files.push(SealFile::Listing {
+                    index: u32::try_from(index).map_err(|_| "a sub-listing past a u32")?,
+                    length: u64::from(reference.len),
+                    digest: *reference.digest,
+                });
             }
         }
     }
-    Index::build(lines).map_err(|e| match e
+    Index::build(lines, seal_files).map_err(|e| match e
     {
         viewd_apps::IndexError::TooLarge => "the seal names more than a tree holds",
         viewd_apps::IndexError::Conflict => "the seal names a path twice",

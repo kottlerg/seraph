@@ -129,9 +129,7 @@ jobs:
         # stopsrc (stopsrc.svc), a stop source of the program class, whose job
         # oomd stops first and whose source svcmgr lists. It also co-stages
         # reserve-creator (reserve-creator.svc), svctest's fixture for a reserve
-        # creator's create while memory is critical. It also co-stages
-        # session-launcher (session-launcher.svc), which installs the view of
-        # each app child svctest's app phases start, so those phases run.
+        # creator's create while memory is critical.
         # Unlike build-test.yml's, the usertest and ktest images keep the
         # repository's log levels and stage no bootloader knob, so the boot
         # burned in is the default one.

@@ -119,6 +119,8 @@ pub fn check(
         .with_context(|| format!("the images of {} (a {})", main.display(), image.label()))?;
     check_apps(&volumes, image)
         .with_context(|| format!("the images of {} (a {})", main.display(), image.label()))?;
+    check_session_creators(&volumes.root)
+        .with_context(|| format!("the images of {} (a {})", main.display(), image.label()))?;
     match esp
     {
         EspCheck::Copies =>
@@ -127,16 +129,18 @@ pub fn check(
                 .with_context(|| format!("the ESP of {}", main.display()))?;
             step(&format!(
                 "Image check: fsck.fat passed {checked} FAT volumes; the partitions hold only what \
-                 their kind holds ({}), each binary declaring its release and each app agreeing \
-                 with its seal; every object on the ESP of {} is its installed file",
+                 their kind holds ({}), each binary declaring its release, each app agreeing \
+                 with its seal and no recipe but sessiond's a session creator; every object on \
+                 the ESP of {} is its installed file",
                 image.label(),
                 main.display()
             ));
         }
         EspCheck::Skipped => step(&format!(
             "Image check: fsck.fat passed {checked} FAT volumes; the partitions hold only what \
-             their kind holds ({}), each binary declaring its release and each app agreeing with \
-             its seal; the ESP holds substitutes, so it is not checked against the installed files",
+             their kind holds ({}), each binary declaring its release, each app agreeing with \
+             its seal and no recipe but sessiond's a session creator; the ESP holds substitutes, \
+             so it is not checked against the installed files",
             image.label()
         )),
     }
@@ -253,6 +257,49 @@ fn check_apps(volumes: &Volumes, image: Image) -> Result<()>
         dirs: &volumes.root_dirs,
     };
     apps::check::check(&volume, &holds, fixtures)
+}
+
+/// The binary of sessiond, the one service a recipe may create with a session
+/// creator.
+const SESSIOND_BINARY: &str = "/system/services/sessiond";
+
+/// Check that no service recipe among the root partition's `files` (a file
+/// named `*.svc`, wherever it lies, so a test recipe a staging copies into
+/// svcmgr's directory is checked too) creates its service with a session
+/// creator (`session_creator = yes`) unless its binary is sessiond's: sessiond
+/// is the one holder of the session-creator kind (docs/threat-model.md). Each
+/// recipe is read with svcmgr's own parser, so a recipe that parser refuses,
+/// which svcmgr never launches, carries no flag.
+///
+/// # Errors
+/// Naming every other recipe that sets the flag.
+fn check_session_creators(files: &BTreeMap<String, Vec<u8>>) -> Result<()>
+{
+    let faults: Vec<String> = files
+        .iter()
+        .filter_map(|(path, bytes)| {
+            let stem = path.rsplit('/').next()?.strip_suffix(".svc")?;
+            // svcmgr parses a recipe's body, its signature trailer stripped; a
+            // body that does not parse is no recipe svcmgr starts.
+            let body = match crate::signing::body_of(bytes)
+            {
+                Ok(body) => body,
+                Err(e) =>
+                {
+                    return Some(format!("{path}, a recipe whose trailer is not read: {e:#}"));
+                }
+            };
+            let def = svcmgr_defs::parse::parse(stem, std::str::from_utf8(body).ok()?).ok()?;
+            (def.session_creator && def.binary != SESSIOND_BINARY)
+                .then(|| format!("{path}, a session creator for {}", def.binary))
+        })
+        .collect();
+    ensure!(
+        faults.is_empty(),
+        "they hold recipes of a session creator other than sessiond:\n  {}",
+        faults.join("\n  ")
+    );
+    Ok(())
 }
 
 /// Check that every file of the root and data partitions of `volumes` is one an
@@ -1158,5 +1205,110 @@ mod tests
             let row = layers::install_row(&fixture.path[1..]).unwrap();
             assert!(!Image::Default.holds(row), "{}", fixture.path);
         }
+    }
+
+    // Defect caught: a recipe other than sessiond's created with a session
+    // creator passing the check, so an image holds a second holder of
+    // sessiond's authority; or sessiond's own recipe, or one that sets the
+    // flag to `no`, refused.
+    #[test]
+    fn no_recipe_but_sessiond_s_is_a_session_creator()
+    {
+        let sessiond = include_str!("../../rootfs/system/config/svcmgr/services/sessiond.svc");
+        assert!(
+            svcmgr_defs::parse::parse("sessiond", sessiond)
+                .unwrap()
+                .session_creator
+        );
+        let other = "binary = /system/tests/fixtures/service-modes\nrestart = on_failure\n\
+                     critical = no\nnamespace = none\nsession_creator = yes\n";
+        let unset = other.replace("session_creator = yes", "session_creator = no");
+        for recipe in [other, unset.as_str()]
+        {
+            svcmgr_defs::parse::parse("launcher", recipe).unwrap();
+        }
+        let mut files = BTreeMap::new();
+        files.insert(
+            "/system/config/svcmgr/services/sessiond.svc".to_owned(),
+            sessiond.as_bytes().to_vec(),
+        );
+        files.insert(
+            "/system/config/svcmgr/services/fixture.svc".to_owned(),
+            unset.as_bytes().to_vec(),
+        );
+        check_session_creators(&files).unwrap();
+        files.insert(
+            "/system/config/svcmgr/tests/launcher.svc".to_owned(),
+            other.as_bytes().to_vec(),
+        );
+        let error = format!("{:#}", check_session_creators(&files).unwrap_err());
+        assert!(
+            error.contains(
+                "/system/config/svcmgr/tests/launcher.svc, a session creator for \
+                 /system/tests/fixtures/service-modes"
+            ),
+            "{error}"
+        );
+        assert!(!error.contains("sessiond.svc"), "{error}");
+        assert!(!error.contains("fixture.svc"), "{error}");
+
+        // Signed as a pack signs the recipes svcmgr reads, each carries a
+        // binary trailer the check strips before it parses.
+        let dir = crate::signing::testing::scratch("session-creators");
+        let signer = crate::signing::testing::signer(&dir, crate::arch::Arch::X86_64);
+        let sign = |recipe: &str, name: &str| {
+            signer
+                .sign(
+                    recipe.as_bytes(),
+                    objsig::RoleSet::of(&[objsig::Role::Configuration]),
+                    name,
+                )
+                .unwrap()
+        };
+        let mut recipes = BTreeMap::new();
+        for (name, recipe) in [("sessiond", sessiond), ("fixture", unset.as_str())]
+        {
+            let path = format!("/system/config/svcmgr/services/{name}.svc");
+            let bytes = sign(recipe, &path);
+            assert!(std::str::from_utf8(&bytes).is_err(), "{path}");
+            recipes.insert(path, bytes);
+        }
+        check_session_creators(&recipes).unwrap();
+        let path = "/system/config/svcmgr/services/launcher.svc";
+        recipes.insert(path.to_owned(), sign(other, path));
+        let error = format!("{:#}", check_session_creators(&recipes).unwrap_err());
+        assert!(
+            error.contains(&format!("{path}, a session creator for")),
+            "{error}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Defect caught: a recipe in the tree other than sessiond's created with a
+    // session creator, which every image that stages it would fail on.
+    #[test]
+    fn the_tree_s_recipes_hold_no_other_session_creator()
+    {
+        fn walk(dir: &Path, root: &Path, files: &mut BTreeMap<String, Vec<u8>>)
+        {
+            for entry in fs::read_dir(dir).unwrap()
+            {
+                let path = entry.unwrap().path();
+                if path.is_dir()
+                {
+                    walk(&path, root, files);
+                }
+                else
+                {
+                    let rel = path.strip_prefix(root).unwrap().to_str().unwrap();
+                    files.insert(format!("/{rel}"), fs::read(&path).unwrap());
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rootfs");
+        let mut files = BTreeMap::new();
+        walk(&root.join("system/config/svcmgr"), &root, &mut files);
+        assert!(files.keys().any(|path| path.ends_with("/sessiond.svc")));
+        check_session_creators(&files).unwrap();
     }
 }

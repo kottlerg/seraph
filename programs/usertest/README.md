@@ -122,7 +122,10 @@ child, and finds it exits 0. Every child's `/` lists `self` last. The launches, 
   own app, `/self` lists `bundle`, the same directory as `/apps/test.seraph.asks.none`, and
   `/files`, `/tmp`, `/settings`, `/containers` and `/groups` are absent. A second child of the same
   entry launched on the same job badge after the first launch is refused `JOB_LAUNCHED`: a job badge
-  starts one job.
+  starts one job. The child's identity (`QUERY_IDENTITY` on its launcher handle,
+  [services/procmgr/docs/ipc-interface.md](../../services/procmgr/docs/ipc-interface.md) § Label 40:
+  `QUERY_IDENTITY`) names its app and the system scope with a nonempty label, since the build root
+  seals the programs set.
 - `test.seraph.asks.files`, `/files`: `/` lists `apps` and `files`, and `/files` takes a file.
 - `test.seraph.asks.namespace-read`, `/files` and `/temp`: `/` lists `apps`, `files` and `temp`, and
   both are read-only.
@@ -159,21 +162,62 @@ child, and finds it exits 0. Every child's `/` lists `self` last. The launches, 
 
 The refusals share one job whose ceiling is `/temp`, and each created child is destroyed unstarted.
 `LAUNCH_VIEW` of `test.seraph.asks.none` with `/files` is refused `NOT_ASKED`, since the caller's
-view, then the entry's asks, are checked before the ceiling; of `test.seraph.asks.files` with
-`/files`, `BEYOND_CEILING`; of `test.seraph.asks.temp` with `/nowhere`, `INVALID_ARGUMENT`; of
-`test.seraph.declares.storage` with `/settings/test.seraph.declares.settings`, another app's
-settings, and of `test.seraph.declares.settings` with its own `/containers/<id>`, which it does not
-declare, `NOT_DECLARED`; of `test.seraph.asks.none` with `/apps/test.seraph.absent`, a tree the
-caller's view does not hold, `NOT_IN_VIEW`; of `test.seraph.asks.temp` with `/temp` in the working
-directory `/files`, which its view does not hold, `CWD_ABSENT`, and in `/temp/../files`,
-`INVALID_ARGUMENT`; of `test.seraph.asks.none` in `/self/bundle`, `CWD_REFUSED`; of
-`test.seraph.disagrees`, whose manifest disagrees with the seal's entry table,
-`MANIFEST_REFUSED`; of `/programs/echo`, a program of no app, `NOT_ADMITTED`; of an endpoint
-usertest made and never answers, in place of a launcher handle, `NOT_ADMITTED` within 5 s, under
-the 10 s the view service's call on it would wait; of `test.seraph.asks.none` on a copy of its
-launcher handle with Send alone, `NOT_ADMITTED`. A `JOB_BADGE` of `/nowhere` is refused
-`INVALID_ARGUMENT` and mints no badge. A session with no `viewd.resolver` fails the one case
-`launch: no viewd.resolver`.
+view, then the entry's asks, are checked before the ceiling; of `test.seraph.asks.temp` with
+`/nowhere`, `INVALID_ARGUMENT`; of `test.seraph.declares.storage` with
+`/settings/test.seraph.declares.settings`, another app's settings, and of
+`test.seraph.declares.settings` with its own `/containers/<id>`, which it does not declare,
+`NOT_DECLARED`; of `test.seraph.asks.none` with `/apps/test.seraph.absent`, a tree the caller's view
+does not hold, `NOT_IN_VIEW`; of `test.seraph.asks.temp` with `/temp` in the working directory
+`/files`, which its view does not hold, `CWD_ABSENT`, and in `/temp/../files`, `INVALID_ARGUMENT`;
+of `test.seraph.asks.none` in `/self/bundle`, `CWD_REFUSED`; of `test.seraph.disagrees`, whose
+manifest disagrees with the seal's entry table, `MANIFEST_REFUSED`; of `/programs/echo`, a program
+of no app, `NOT_ADMITTED`; of an endpoint usertest made and never answers, in place of a launcher
+handle, `NOT_ADMITTED` within 5 s, under the 10 s the view service's call on it would wait; of
+`test.seraph.asks.none` on a copy of its launcher handle with Send alone, `NOT_ADMITTED`. A
+`JOB_BADGE` of `/nowhere` is refused `INVALID_ARGUMENT` and mints no badge. A session with no
+`viewd.resolver` fails the one case `launch: no viewd.resolver`.
+
+The referrals share a second job whose ceiling is `/temp`; usertest, the leader, answers them on its
+resolver, and each child it creates is destroyed unstarted at the end. It hands over its signal
+(`REFERRAL_WATCH`), then launches `test.seraph.asks.files` with `/files`, beyond the ceiling: the
+launch answers `PENDING` with a ticket, the leader's signal is sent, `REFERRAL_NEXT` reads the
+ticket with `/files` read-write, the app's identifier and its entry, and `TICKET` with the
+launcher's signal answers `PENDING`. The leader refuses it: the launcher's signal is sent, `TICKET`
+answers `REFERRAL_REFUSED`, then `NOT_FOUND`, and a second refusal `NOT_FOUND`. Then it queues four
+such launches, the job's quota, the first read pending with the launcher's signal: a fifth is
+refused `REFERRALS_FULL`, and a `TICKET` of the first on another job's badge `NOT_FOUND`. Left
+unanswered, the first answers `REFERRAL_TIMED_OUT` once usertest has waited `REFERRAL_TIMEOUT_MS` on
+its signal, which that read sends.
+
+Before the referrals, the leader sends on its resolver three requests, each carrying a copy of a new
+Notification that the view service does not keep: `REFERRAL_NEXT`, whose verb takes no cap, is
+refused `INVALID_ARGUMENT`; `RESOLVE_COMMAND`, whose row takes none, is refused by the gate
+(`REQUEST_REFUSED`); and `REFERRAL_WATCH` with a signal that also carries the wait right is refused
+`INVALID_ARGUMENT`. After each, the Notification's own cap is its sole reference
+(`CAP_INFO_SOLE_REFERENCE`): the view service deleted the copy.
+
+Then the volumes ([services/viewd/docs/view.md](../../services/viewd/docs/view.md) § Volumes).
+usertest mints a volume placer on its resolver (`VOLUME_PLACER`) and makes `/temp/usertest-volume`
+with the file `placed` in it, whose node cap is the root it places. `ADD_VOLUME` of that root is
+refused `INVALID_ARGUMENT` with an empty name, `.`, `..` and `media/card`, and with a
+Notification for a root; `VOLUME_PLACER` and `REFERRALS` sent on the placer are refused by the gate
+as of the wrong kind. `ADD_VOLUME` of `media` succeeds: the session view's `/volumes` lists
+`media`, and `/volumes/media/placed` reads back; a second `ADD_VOLUME` of `media` is refused
+`ALREADY_PLACED`. Then the launches:
+
+- `test.seraph.asks.volume`, which asks `volume:media`, `/volumes/media` within a ceiling of it:
+  `/` lists `apps`, `volumes` and `self`, `/volumes` lists `media` alone, which lists `placed`
+  and takes a file.
+- `test.seraph.asks.none`, no path: `/` lists `apps` and `self`, and a lookup of `/volumes` and of
+  `/volumes/media` answers not found (`program-modes view`'s `notfound` check).
+- `test.seraph.asks.namespace-read`, `/` within a ceiling of `/`: `/volumes` lists `media`,
+  read-only.
+
+On a job whose ceiling is `/temp`, `LAUNCH_VIEW` of `test.seraph.asks.volume` with
+`/volumes/absent`, a volume the session has not placed, is refused `NOT_IN_VIEW`, and of
+`test.seraph.asks.none` with `/volumes/media`, `NOT_ASKED`; of `test.seraph.asks.volume` with
+`/volumes/media`, beyond the ceiling, it answers `PENDING`, and `REFERRAL_NEXT` reads the ticket
+with the volume's bit read-write, index 0 as the session's first volume, which the leader refuses.
 
 The nested cases (`src/inherit.rs`) have a launch view's own process create children and ask the
 view service for their views, through the job badge in its granted table (`program-modes app`'s
@@ -213,7 +257,7 @@ programs/usertest/
 └── src/
     ├── lib.rs    # plan file parsers, tester reconciliation, run bound (host-tested)
     ├── inherit.rs # nested launches and INHERIT_VIEW, from a launch view's process
-    ├── launch.rs # launch apps started through LAUNCH_VIEW, and its refusals
+    ├── launch.rs # launch apps started through LAUNCH_VIEW, its refusals and its referrals
     ├── main.rs   # seed bootstrap + discovery + spawn loop + summary marker
     └── tmpfs.rs  # the session's in-memory trees, sockets and FIFOs checked
 ```

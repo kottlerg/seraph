@@ -113,7 +113,6 @@ builds each part. The PR that builds a part removes its row and its marks.
 
 | Part | Issue |
 |---|---|
-| The profile rule `trust =`, and scope and label in the identity reply (§ Showing scope) | #2148 |
 | `admit local`, and the statement's `sequence` against machine state (§ Scopes) | #2156 |
 | `CREATE_UNSEALED` and unsealed agents (§ Code with no signer, § Verifier Discipline, § Signature Policy in procmgr) | #2158 |
 | The local signer and its `MACHINE_LOCAL` root (§ Configuration) | #1416 (v0.5.0) |
@@ -139,7 +138,9 @@ are design intent, not yet implemented (§ Code with no signer, § Scopes).
   and parses only the body procmgr returns. Every other check a consumer makes is a hash check
   against a hash under a signature procmgr verified: svcmgr's and devmgr's of a file against its
   directory index's line (§ Configuration), and the view service's of each block of an app's tree
-  under `/apps/<identifier>` against the line of the seal procmgr verified (§ Seals and Sets;
+  under `/apps/<identifier>` against the line of the seal procmgr verified, and of the seal's own
+  files whole, the seal object's body against its seal hash and a sub-listing against its root
+  reference, the trailer left to procmgr (§ Seals and Sets;
   [services/viewd/docs/apps.md](../services/viewd/docs/apps.md)).
 - **The kernel verifies nothing.** The kernel provides mechanism only; it parses no signature and
   holds no key.
@@ -178,7 +179,7 @@ holds to code it runs (§ Code with no signer).
 | **TOCTOU.** Change the bytes between verification and use. | The verifier reads the object once into memory no other process can write, verifies that copy, and the loader parses and loads only from it. | None. |
 | **Trust-store substitution.** Replace the roots the system trusts. | The built-in trust store is built into the bootloader; replacing it means replacing the bootloader. The enrolled store lies in a variable boot services alone reach, which the running system cannot write where the firmware confines its variable store (§ Trust Store, The effective lock), and changes only by a trust request that a key the store trusts signed in the enrolment role, or that someone at the console confirms after seeing each change (§ Trust Store). The enrolled store holds root pins, and the bootloader uses a root's key file only when its SHA-512 equals the pin, so a changed key file makes no other key trusted. | Without Secure Boot, an attacker who can write the ESP replaces the bootloader and its roots: the chain is as strong as the ESP's integrity (§ Secure Boot). Someone at the console who confirms a request an attacker placed on the ESP enrols its roots. An attacker at the firmware's shell can delete the enrolled store, and its revocations with it; on riscv64 and on x86_64's OVMF built without SMM so can the running system, which can also enrol roots in it for the boots after it (§ Trust Store, The effective lock). An ESP writer who deletes or changes key files makes their roots unusable, a denial, and blocks no signed revocation. |
 | **Lock rollback.** Loosen the boot chain's lock (whether Secure Boot is required, who may enrol roots, whether the debug knobs apply) by putting back an older signed object. | The lock is in no signed object a storage writer can put back: it lives in the enrolled store and the built-in store, the boot runs under the stricter of the two, read once the floor check has passed and before any trust request, and the variable's lock loosens only by a request signed under its `lock_root` that names this machine's `machine_id` and `generation`, which the loosening raises, so no request replays (§ Trust Store). | An attacker at the firmware's shell who deletes the variable drops the lock to the built-in one. On riscv64 and on x86_64's OVMF built without SMM the running system can rewrite the variable, so the lock there is no boundary (§ Trust Store, The effective lock). |
-| **Scope widening.** A machine or an owner root signs software that runs outside its scope (a service, a driver, an app in another owner's session), or an app takes another party's identifier. | Built for the machine scope; design intent for the owner scope (#2172) and the scope shown (#2148): a machine or an owner root counts for the app role alone, only in the process trees sessiond gives it, and never under a boot-store root's key id with another pin (§ Scopes); an identifier lies under every prefix of the chain that signed its seal (§ Certificate Format); an identity shown to a person carries its root's scope and label from trust material (§ Showing scope). | Two roots of different scopes may sign one identifier; a session holds one of them, and a person tells them apart by scope and label. |
+| **Scope widening.** A machine or an owner root signs software that runs outside its scope (a service, a driver, an app in another owner's session), or an app takes another party's identifier. | Built for the machine scope and the identity reply's scope and label; design intent for the owner scope (#2172) and the places that show them (#2151, #2159): a machine or an owner root counts for the app role alone, only in the process trees sessiond gives it, and never under a boot-store root's key id with another pin (§ Scopes); an identifier lies under every prefix of the chain that signed its seal (§ Certificate Format); an identity shown to a person carries its root's scope and label from trust material (§ Showing scope). | Two roots of different scopes may sign one identifier; a session holds one of them, and a person tells them apart by scope and label. |
 | **Unverified code.** Run code no trusted key signed. | Design intent (#2158): only a process of an entry whose seal carries `runs-unsealed`, in a process tree its profile flags, creates unsealed code, which runs as an agent of its creator, under its creator's view and with nothing more (§ Code with no signer). | An agent holds everything its creator's view holds: a creator that runs code an attacker supplied hands it that view. |
 | **Configuration tampering.** Change a policy-bearing configuration file (`/system/config/svcmgr/services/*.svc`) so a verified binary runs under altered policy. | Each policy-bearing file is signed in the configuration role, which no binary is accepted in, and its consumer has procmgr verify it before it parses it (§ Configuration). | None within the chain. |
 | **Bundle entry removal, addition or mixing.** Drop an entry from the unsigned bundle container, add a signed boot module to it (a driver devmgr would run from the bundle), or put back an entry of another signed bundle. | The bundle's signed index names `init` and every other entry with the SHA-512 of its body; the bootloader verifies the index before it parses a byte of it, refuses a bundle whose entries are not exactly the ones the index names before it verifies any other entry, and refuses an entry whose body is not the one its line holds (§ Which Stage Verifies What). | A whole other bundle with its own index, all signed at a security version the machine's floor admits, verifies, as an older configuration directory does (Configuration removal, addition or mixing, below). |
@@ -1177,13 +1178,13 @@ emulator's: the code is the one the target's hardware runs, and no rule bounds t
 
 The system scope and the machine scope are built: procmgr serves the verified-index handle, the
 trust file, the anchor set and `TRUST_EXTEND`
-([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 54 to
-§ Label 58), sessiond gives each session's tree the machine scope
-([session-supervision.md](session-supervision.md) § The machine scope), and the view service
-composes the machine set it reads through the handle `INIT` carries. Design intent, not yet
-implemented: `admit local` and the statement's `sequence` against machine state (#2156), the
-profile rule `trust =` (#2148), and the owner scope (#2172, v0.5.0).
-[application-model.md](application-model.md) § Stores and sets summarizes this section.
+([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 54 to §
+Label 58), sessiond gives the machine scope to each session's tree whose profile's `trust` rule
+names it ([session-supervision.md](session-supervision.md) § The machine scope), and the view
+service composes the machine set it reads through the handle `INIT` carries. Design intent, not yet
+implemented: `admit local` and the statement's `sequence` against machine state (#2156), and the
+owner scope (#2172, v0.5.0). [application-model.md](application-model.md) § Stores and sets
+summarizes this section.
 
 Every root an app's seal chains to belongs to one trust scope, given by where the root is held:
 
@@ -1230,9 +1231,10 @@ key id the boot store revokes is revoked in every scope.
 with one anchor set, of at most 16 roots ([limits.md](limits.md)), fixed when its first process is
 created. sessiond asks procmgr for a tree's set with `TRUST_EXTEND`, a right of the session-creator
 kind, naming through the verified-index handle the trust directories of the scopes the profile's
-`trust` rule admits (§ Showing scope); until that rule (#2148), every session of a machine whose
-image policy admits a statement procmgr verified is given the machine directory, and a session whose
-statement procmgr refuses is given no set. procmgr builds the set from those trust files and mints a
+`trust` rule admits (§ Showing scope): the machine directory, for a session whose rule names the
+machine scope on a machine whose image policy admits a statement procmgr verified. A session whose
+rule excludes the machine scope opens no statement and is given no set, and so is one whose
+statement procmgr refuses. procmgr builds the set from those trust files and mints a
 tree creator, a kind served the session creator's creates and nothing that mints or widens a set;
 each process created on it is recorded with the set, and its image's seal verified against the boot
 store with it. sessiond creates the session's leader (`CREATE_FROM_APP`) and its view service on the
@@ -1259,21 +1261,33 @@ owner never verifies for another, and its roots count only in that owner's sessi
 
 ## Showing scope
 
-Design intent, not yet implemented (#2148). An app's identity is (root pin, identifier)
-([application-model.md](application-model.md) § Identity). Wherever the system shows an identity
-to a person (a launch listing, the log viewer, the attention screen, an agent's "agent of"), it
-shows the identifier with its root's scope and label, both taken from trust material and never from
-the app's own text: a system root's label from the boot store's anchor, a machine root's from its
-signed trust file (§ Scopes), and an owner root's from the owner's (#2172). procmgr's identity
-reply carries the scope and the label beside the root pin, the identifier and the entry, so every
-place that shows an identity reads one source. A label is signer-chosen text, shown escaped as the
-bootloader shows one (§ Trust Store, On every boot).
+An app's identity is (root pin, identifier) ([application-model.md](application-model.md)
+§ Identity). Wherever the system shows an identity to a person (a launch listing, the log viewer,
+the attention screen, an agent's "agent of"), it shows the identifier with its root's scope and
+label, both taken from trust material and never from the app's own text: a system root's label from
+the boot store's anchor, a machine root's from its signed trust file (§ Scopes), and an owner root's
+from the owner's (#2172). procmgr's identity reply carries the scope and the label beside the root
+pin, the identifier and the entry, so every place that shows an identity reads one source
+([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 40:
+`QUERY_IDENTITY`). procmgr reads both as it answers, from the boot store first and then from the
+anchor set of the process's tree, so a root the boot store holds is shown as a system root wherever
+else it is listed. A label is signer-chosen text, shown escaped as the bootloader shows one (§ Trust
+Store, On every boot). Design intent, not yet implemented: the places that show the reply's fields,
+the shell's launch listing (#2151), the `log` viewer (#2159), the attention screen (#2166, v0.3.0)
+and an agent's "agent of" (#2158).
 
 A profile's `trust` rule names the scopes its launches accept: `trust = system machine owner`, all
-three by default in an interactive profile, system and machine in a server profile. It is enforced
-twice: sessiond gives `TRUST_EXTEND` only the named scopes' directories, and the view service
-refuses a launch whose identity's scope the rule excludes and leaves such apps out of `/apps` and
-`/commands` (application-model.md § Discovery).
+three by default in an interactive profile, system and machine in a server profile. The rule names
+the system scope always: the boot store verifies every process of every tree, so no tree can be
+built without it, and a rule that left it out would be enforced by the view service alone. It is
+enforced twice: sessiond gives `TRUST_EXTEND` only the named scopes' directories, so a tree whose
+rule excludes the machine scope holds no machine root and procmgr verifies no app under one in it;
+and the view service asks procmgr the scope its own tree gives the root of each row it composes
+(`QUERY_ROOT`, [services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md)
+§ Label 59), and composes no row of a root the tree does not hold, so such apps are left out of
+`/apps` and `/commands`, a lookup of one finds nothing, and a launch of one is not resolved
+(application-model.md § Discovery). No owner's root is held by any tree yet (#2172), so a rule that
+names the owner scope gives nothing beyond the other two.
 
 ---
 

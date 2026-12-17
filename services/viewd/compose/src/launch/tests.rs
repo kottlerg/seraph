@@ -27,7 +27,15 @@ const OWNED: Session = Session {
 
 fn all(leader: &Holdings) -> Holdings
 {
-    ceiling([ROOT_PATH], leader).unwrap()
+    ceiling([ROOT_PATH], leader, &placed).unwrap()
+}
+
+/// The session's volumes: `media` at index 0 and `card` at index 1.
+fn placed(name: &[u8]) -> Option<usize>
+{
+    [b"media".as_slice(), b"card"]
+        .iter()
+        .position(|&volume| volume == name)
 }
 
 /// The identifier of the launched entry's app.
@@ -83,6 +91,7 @@ fn granted<'a>(
         session: OWNED,
         holdings: caller,
         holds_app: &holds_other,
+        volume: &placed,
         ceiling,
     };
     grant(entry(asks, tmp, NONE), paths, launcher).map(|composed| composed.grant)
@@ -161,14 +170,14 @@ fn a_ceiling_holds_only_what_the_leader_holds()
 {
     let leader = Holdings::session(Session::default());
     assert_eq!(
-        ceiling([&b"/temp"[..], b"/files"], &leader),
+        ceiling([&b"/temp"[..], b"/files"], &leader, &placed),
         Err(Refusal::NotInView(b"/files"))
     );
     assert_eq!(
-        ceiling([&b"/scratch"[..]], &leader),
+        ceiling([&b"/scratch"[..]], &leader, &placed),
         Err(Refusal::Unknown(b"/scratch"))
     );
-    let job = ceiling([&b"/temp"[..], b"/commands"], &leader).unwrap();
+    let job = ceiling([&b"/temp"[..], b"/commands"], &leader, &placed).unwrap();
     assert_eq!(job.whole(), None);
     assert_eq!(job.access(Entry::Temp), Some(Access::ReadWrite));
     assert_eq!(job.access(Entry::Runtime), None);
@@ -179,27 +188,27 @@ fn a_ceiling_holds_only_what_the_leader_holds()
 }
 
 // Defect caught: an entry granted with no ask that covers it, or granted
-// past the job's ceiling, or from a caller that does not hold it.
+// past the job's ceiling (it is referred, below), or from a caller that does
+// not hold it.
 #[test]
 fn each_path_is_in_the_callers_view_asked_and_within_the_ceiling()
 {
     let leader = leader();
-    let ceiling_temp = ceiling([&b"/temp"[..]], &leader).unwrap();
+    let ceiling_temp = ceiling([&b"/temp"[..]], &leader, &placed).unwrap();
     let whole = all(&leader);
     assert_eq!(
         granted(&[Ask::Temp], Tmp::No, [&b"/files"[..]], &leader, &whole),
         Err(Refusal::NotAsked(b"/files"))
     );
-    assert_eq!(
-        granted(
-            &[Ask::Files],
-            Tmp::No,
-            [&b"/files"[..]],
-            &leader,
-            &ceiling_temp
-        ),
-        Err(Refusal::BeyondCeiling(b"/files"))
-    );
+    let beyond = granted(
+        &[Ask::Files],
+        Tmp::No,
+        [&b"/files"[..]],
+        &leader,
+        &ceiling_temp,
+    )
+    .unwrap();
+    assert_eq!(beyond.holdings.access(Entry::Files), None);
     let caller = granted(&[Ask::Temp], Tmp::No, [&b"/temp"[..]], &leader, &whole)
         .unwrap()
         .holdings;
@@ -351,7 +360,10 @@ fn a_ceiling_names_root_entries_alone()
         b"/settings/org.example.app",
     ]
     {
-        assert_eq!(ceiling([path], &leader), Err(Refusal::Unknown(path)));
+        assert_eq!(
+            ceiling([path], &leader, &placed),
+            Err(Refusal::Unknown(path))
+        );
     }
 }
 
@@ -367,6 +379,7 @@ fn a_passed_tree_is_one_the_callers_view_holds()
         session: OWNED,
         holdings: &leader,
         holds_app: &holds_other,
+        volume: &placed,
         ceiling: &empty,
     };
     let composed = grant(
@@ -399,6 +412,7 @@ fn own_storage_is_held_by_declaration_alone()
         session: OWNED,
         holdings: &leader,
         holds_app: &holds_other,
+        volume: &placed,
         ceiling: &whole,
     };
     let both = Declarations {
@@ -583,4 +597,225 @@ fn an_inherited_childs_job_end_is_one_process_end()
     assert_eq!(view.ended(end), Freed::Nothing);
     assert_eq!(view.processes(), 1);
     assert_eq!(view.ended(Posted::JobEnded), Freed::Job);
+}
+
+/// The entries a launch of an entry asking `asks` refers, named `paths` by
+/// a caller of `caller` in a job of `ceiling`, with what it grants.
+fn referred<'a>(
+    asks: &[Ask<'_>],
+    paths: impl IntoIterator<Item = &'a [u8]>,
+    caller: &Holdings,
+    ceiling: &Holdings,
+) -> Result<(Grant, Holdings), Refusal<'a>>
+{
+    let launcher = Launcher {
+        session: OWNED,
+        holdings: caller,
+        holds_app: &holds_other,
+        volume: &placed,
+        ceiling,
+    };
+    grant(entry(asks, Tmp::No, NONE), paths, launcher)
+        .map(|composed| (composed.grant, composed.referred))
+}
+
+// Defect caught: a path beyond the job's ceiling refused, granted, or
+// referred wider than the caller holds it or the ask covers it; a path
+// within the ceiling referred; a refusal that should come first (not in the
+// caller's view, not asked) turned into a referral.
+#[test]
+fn a_path_beyond_the_ceiling_is_referred_at_the_narrower_access()
+{
+    let leader = leader();
+    let ceiling_temp = ceiling([&b"/temp"[..]], &leader, &placed).unwrap();
+    let (grant, refer) = referred(
+        &[Ask::Files, Ask::Temp],
+        [&b"/temp"[..], b"/files"],
+        &leader,
+        &ceiling_temp,
+    )
+    .unwrap();
+    assert_eq!(grant.holdings.access(Entry::Temp), Some(Access::ReadWrite));
+    assert_eq!(grant.holdings.access(Entry::Files), None);
+    assert_eq!(refer.access(Entry::Files), Some(Access::ReadWrite));
+    assert_eq!(refer.access(Entry::Temp), None);
+    assert_eq!(refer.whole(), None);
+    assert!(!refer.is_empty());
+    let (_, none) = referred(&[Ask::Temp], [&b"/temp"[..]], &leader, &ceiling_temp).unwrap();
+    assert!(none.is_empty());
+    let (_, read) = referred(&[Ask::NamespaceRead], [ROOT_PATH], &leader, &ceiling_temp).unwrap();
+    assert_eq!(read.whole(), Some(Access::ReadOnly));
+    assert_eq!(read.access(Entry::Files), Some(Access::ReadOnly));
+    assert_eq!(read.access(Entry::Programs), None);
+    let caller = granted(
+        &[Ask::NamespaceRead],
+        Tmp::No,
+        [ROOT_PATH],
+        &leader,
+        &all(&leader),
+    )
+    .unwrap()
+    .holdings;
+    let (_, narrow) = referred(&[Ask::Files], [&b"/files"[..]], &caller, &ceiling_temp).unwrap();
+    assert_eq!(narrow.access(Entry::Files), Some(Access::ReadOnly));
+    let temp_only = granted(
+        &[Ask::Temp],
+        Tmp::No,
+        [&b"/temp"[..]],
+        &leader,
+        &all(&leader),
+    )
+    .unwrap()
+    .holdings;
+    assert_eq!(
+        referred(&[Ask::Files], [&b"/files"[..]], &temp_only, &ceiling_temp),
+        Err(Refusal::NotInView(b"/files"))
+    );
+    assert_eq!(
+        referred(&[Ask::Temp], [&b"/files"[..]], &leader, &ceiling_temp),
+        Err(Refusal::NotAsked(b"/files"))
+    );
+}
+
+// Defect caught: `/volumes/<name>` read as no path or as a root entry, or a
+// path of more than one component below `/volumes`, or `/volumes` itself,
+// read as a volume.
+#[test]
+fn a_volume_is_named_by_its_session_path()
+{
+    assert_eq!(named(b"/volumes/media"), Some(Named::Volume(b"media")));
+    assert_eq!(named(b"/volumes"), None);
+    assert_eq!(named(b"/volumes/"), None);
+    assert_eq!(named(b"/volumes/media/photos"), None);
+}
+
+// Defect caught: a ceiling naming a volume the session has not placed, or
+// holding a volume it does not name; a `/` ceiling that misses a volume
+// the leader holds, those placed after the job started included.
+#[test]
+fn a_ceiling_holds_the_volumes_it_names()
+{
+    let leader = leader();
+    let job = ceiling([&b"/volumes/media"[..]], &leader, &placed).unwrap();
+    assert_eq!(job.volume(0), Some(Access::ReadWrite));
+    assert_eq!(job.volume(1), None);
+    assert_eq!(job.whole(), None);
+    assert!(!job.is_empty());
+    assert_eq!(
+        ceiling([&b"/volumes/absent"[..]], &leader, &placed),
+        Err(Refusal::NotInView(b"/volumes/absent"))
+    );
+    let whole = all(&leader);
+    assert_eq!(whole.volume(1), Some(Access::ReadWrite));
+    assert_eq!(whole.volume(VOLUMES_HELD_MAX - 1), Some(Access::ReadWrite));
+    assert_eq!(whole.volume(VOLUMES_HELD_MAX), None);
+    let one_volume = granted(
+        &[Ask::Volume(b"media")],
+        Tmp::No,
+        [&b"/volumes/media"[..]],
+        &leader,
+        &whole,
+    )
+    .unwrap()
+    .holdings;
+    assert_eq!(
+        ceiling([&b"/volumes/card"[..]], &one_volume, &placed),
+        Err(Refusal::NotInView(b"/volumes/card"))
+    );
+}
+
+// Defect caught: a volume granted without its own ask or `namespace`, by
+// the ask of another volume's name, wider than the caller or the ceiling
+// holds it, or past the ceiling instead of referred; a volume the session
+// has not placed accepted.
+#[test]
+fn a_volume_is_granted_by_its_ask_within_the_ceiling()
+{
+    let leader = leader();
+    let whole = all(&leader);
+    let media = [&b"/volumes/media"[..]];
+    let held = granted(&[Ask::Volume(b"media")], Tmp::No, media, &leader, &whole)
+        .unwrap()
+        .holdings;
+    assert_eq!(held.volume(0), Some(Access::ReadWrite));
+    assert_eq!(held.volume(1), None);
+    assert_eq!(held.whole(), None);
+    assert_eq!(
+        granted(&[Ask::Volume(b"card")], Tmp::No, media, &leader, &whole),
+        Err(Refusal::NotAsked(b"/volumes/media"))
+    );
+    assert_eq!(
+        granted(&[Ask::Files], Tmp::No, media, &leader, &whole),
+        Err(Refusal::NotAsked(b"/volumes/media"))
+    );
+    assert_eq!(
+        granted(
+            &[Ask::Volume(b"absent")],
+            Tmp::No,
+            [&b"/volumes/absent"[..]],
+            &leader,
+            &whole
+        ),
+        Err(Refusal::NotInView(b"/volumes/absent"))
+    );
+    let read = granted(&[Ask::NamespaceRead], Tmp::No, [ROOT_PATH], &leader, &whole)
+        .unwrap()
+        .holdings;
+    assert_eq!(read.volume(0), Some(Access::ReadOnly));
+    assert_eq!(read.volume(1), Some(Access::ReadOnly));
+    let narrowed = granted(&[Ask::Volume(b"media")], Tmp::No, media, &read, &whole)
+        .unwrap()
+        .holdings;
+    assert_eq!(narrowed.volume(0), Some(Access::ReadOnly));
+    let card_only = ceiling([&b"/volumes/card"[..]], &leader, &placed).unwrap();
+    let within = granted(&[Ask::Namespace], Tmp::No, [ROOT_PATH], &leader, &whole).unwrap();
+    assert_eq!(within.holdings.volume(0), Some(Access::ReadWrite));
+    let (bounded, refer) = referred(
+        &[Ask::Namespace],
+        [&b"/volumes/card"[..]],
+        &leader,
+        &card_only,
+    )
+    .unwrap();
+    assert_eq!(bounded.holdings.volume(1), Some(Access::ReadWrite));
+    assert!(refer.is_empty());
+}
+
+// Defect caught: a volume beyond the ceiling granted or refused instead of
+// referred, or referred wider than the caller holds it; a `/` beyond the
+// ceiling that refers no volume.
+#[test]
+fn a_volume_beyond_the_ceiling_is_referred()
+{
+    let leader = leader();
+    let ceiling_temp = ceiling([&b"/temp"[..]], &leader, &placed).unwrap();
+    let (grant, refer) = referred(
+        &[Ask::Volume(b"media")],
+        [&b"/volumes/media"[..]],
+        &leader,
+        &ceiling_temp,
+    )
+    .unwrap();
+    assert_eq!(grant.holdings.volume(0), None);
+    assert_eq!(refer.volume(0), Some(Access::ReadWrite));
+    assert_eq!(refer.volume(1), None);
+    let read = granted(
+        &[Ask::NamespaceRead],
+        Tmp::No,
+        [ROOT_PATH],
+        &leader,
+        &all(&leader),
+    )
+    .unwrap()
+    .holdings;
+    let (_, narrow) = referred(
+        &[Ask::Volume(b"media")],
+        [&b"/volumes/media"[..]],
+        &read,
+        &ceiling_temp,
+    )
+    .unwrap();
+    assert_eq!(narrow.volume(0), Some(Access::ReadOnly));
+    let (_, whole) = referred(&[Ask::NamespaceRead], [ROOT_PATH], &leader, &ceiling_temp).unwrap();
+    assert_eq!(whole.volume(1), Some(Access::ReadOnly));
 }

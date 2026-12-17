@@ -769,8 +769,8 @@ impl Session
 ///   service's resolver, lists what its profile gives it, answers an entry
 ///   it does not hold not found, and refuses a request on the endpoint of
 ///   the other kind ([`session_view`]); a session of the `composed`
-///   profile logs its sets' command-name clash and second root
-///   ([`composition`]); a job at its session's jobs-node max leaves the
+///   profile logs its sets' command-name clash and its refusal of the
+///   composition set's row under another root ([`composition`]); a job at its session's jobs-node max leaves the
 ///   view service serving ([`jobs_max`]).
 /// - A session of the `app-leader` profile is led by the fixtures set's
 ///   leader app, whose root is its view, which holds no `/programs`; the
@@ -1485,7 +1485,10 @@ const NOTICE_WAIT: Duration = Duration::from_secs(5);
 /// `identity`: the view service logs it and lists it at `/commands` only
 /// under the two qualified names. The composition set names the identity app
 /// under another root pin: the view service logs that row refused, and the
-/// fixtures set's root keeps the app. The view gives the app's store
+/// fixtures set's root keeps the app. With the test statement staged, that
+/// pin is the machine test root's, which the session's tree trusts, so the
+/// row is refused as a second root; without it, the root is one the tree
+/// does not trust, and the row is refused as untrusted. The view gives the app's store
 /// directory `READ` and `EXEC` and its settings directory `WRITE`
 /// ([`reached_with`]).
 fn composition(caps: &Caps, operator: u64, phase: &str)
@@ -1500,10 +1503,24 @@ fn composition(caps: &Caps, operator: u64, phase: &str)
             "command {IDENTITY_ENTRY} exported by two or more apps: listed only under their \
              qualified names"
         ),
-        format!(
-            "{}: {IDENTITY_APP} under a second root refused",
-            TestSet::Composition.set_path()
-        ),
+        if std::fs::metadata(format!(
+            "{}/index",
+            svctest_fixtures::statements::CONFIG_DIR
+        ))
+        .is_ok()
+        {
+            format!(
+                "{}: {IDENTITY_APP} under a second root refused",
+                TestSet::Composition.set_path()
+            )
+        }
+        else
+        {
+            format!(
+                "{}: {IDENTITY_APP} refused: this session does not trust its root",
+                TestSet::Composition.set_path()
+            )
+        },
     ];
     let started = std::time::Instant::now();
     while !notices.iter().all(|notice| {
@@ -1998,7 +2015,7 @@ fn vfsd_roots(operator: u64, phase: &str)
 /// The names the root of an operator session's view lists, in order: the
 /// profile uses owner storage and sets `view_system`, and its leader is a
 /// program.
-const OPERATOR_VIEW_ROOT: [&[u8]; 9] = [
+const OPERATOR_VIEW_ROOT: [&[u8]; 10] = [
     b"apps",
     b"commands",
     b"files",
@@ -2007,6 +2024,7 @@ const OPERATOR_VIEW_ROOT: [&[u8]; 9] = [
     b"programs",
     b"temp",
     b"runtime",
+    b"volumes",
     b"scratch",
 ];
 

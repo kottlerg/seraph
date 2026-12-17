@@ -25,6 +25,54 @@ fn ids(view: &View) -> Vec<&[u8]>
         .collect()
 }
 
+// Defect caught: a root asked about again for each row, or a second root
+// given the first one's answer; or a row of an untrusted root taking its
+// identifier, so a trusted root's row of it later is refused as a second
+// root.
+#[test]
+fn an_untrusted_roots_rows_take_no_part()
+{
+    let mut roots = Roots::new();
+    let mut asked = Vec::new();
+    let mut c = Composer::new();
+    for (set, identifier, pin) in [
+        (0, &b"org.example.app"[..], A),
+        (0, &b"org.example.other"[..], A),
+        (1, &b"org.example.app"[..], B),
+    ]
+    {
+        let trusted = roots.trusts(&pin, |pin| {
+            asked.push(*pin);
+            *pin == B
+        });
+        if trusted
+        {
+            c.row(set, identifier, &pin, &H1, [&b"app"[..]]);
+        }
+        else
+        {
+            c.untrusted(set, identifier);
+        }
+    }
+    assert_eq!(asked, [A, B]);
+    let view = c.finish();
+    assert_eq!(ids(&view), [&b"org.example.app"[..]]);
+    assert_eq!(view.apps()[0].pin, B);
+    assert_eq!(
+        view.notices(),
+        [
+            Notice::Untrusted {
+                identifier: b"org.example.app".to_vec(),
+                set: 0
+            },
+            Notice::Untrusted {
+                identifier: b"org.example.other".to_vec(),
+                set: 0
+            },
+        ]
+    );
+}
+
 // Defect caught: a second root taking an identifier the first root owns, so
 // a set signed under another root replaces an app the session already lists.
 #[test]

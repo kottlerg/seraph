@@ -46,7 +46,8 @@ one with `ipc::gate::REQUEST_REFUSED` (below). `READ_APP_FILE`, which names its 
 `CREATE_FROM_APP` are refused on a badge of any kind but the process's own, and `CREATE_FROM_APP`
 but on a session creator too (§ Session creator), by procmgr's request gate instead, with
 `ipc::gate::REQUEST_REFUSED` (§ Label 38, § Label 39); `QUERY_IDENTITY` is served on the process's
-own badge, on a process handle and on a launcher handle alone (§ Label 40). `MINT_VIEW_INSTALLER`
+own badge, on a process handle and on a launcher handle alone (§ Label 40), and `QUERY_ROOT` on the
+process's own badge alone (§ Label 59). `MINT_VIEW_INSTALLER`
 and `CONFIGURE_TREE` are served on a session creator alone, `INSTALL_VIEW` on a view installer
 alone, and `LIST_JOBS` and `DESTROY_JOB` on a job root alone, by the request gate too (§ Label 49,
 § Label 50, § Label 51, § Jobs).
@@ -56,18 +57,18 @@ a badge of kind `procmgr_labels::LAUNCHER_HANDLE` (kind 3) whose identity is the
 badge and whose rights are some of the eleven of `procmgr_labels::LAUNCHER_RIGHTS`, below. procmgr
 checks every request on a launcher handle, and every `NARROW` on a badge of any kind, against its
 request gate's handle table (`procmgr_labels::HANDLE_TABLE`) before it reads it, but
-`QUERY_IDENTITY`, which the app table checks (§ Label 40). The table serves a launcher each label
-of the table below whose right it carries, with that label's data words and caps, and refuses any
-other request with `ipc::gate::REQUEST_REFUSED`, deleting its caps, the reason in its data word 0
-([docs/ipc-design.md](../../../docs/ipc-design.md) § Refusal reply): an unknown label for a label it
-has no row for, the labels this section gives the process handle alone (`CONFIGURE_NAMESPACE`,
-`CONFIGURE_CREATOR`, `BIND_DEATH_OBSERVER`, `CHECKPOINT`), the debug labels (§ Crash Endpoint and
-Debug Authority) and an unassigned opcode among them, and a missing right for a label whose right
-it lacks. So a section below that refuses a sender of another kind, or one without some authority,
-with `UNAUTHORIZED` refuses a launcher with `ipc::gate::REQUEST_REFUSED` instead. A launcher
-names its child to each label it is served as a process handle does, and a section below that
-names the process handle as a label's sender names a launcher carrying the label's right too. No
-right of a launcher reaches the child's namespace, its memory or its debugging
+`QUERY_IDENTITY` and `QUERY_ROOT`, which the app table checks (§ Label 40, § Label 59). The table
+serves a launcher each label of the table below whose right it carries, with that label's data words
+and caps, and refuses any other request with `ipc::gate::REQUEST_REFUSED`, deleting its caps, the
+reason in its data word 0 ([docs/ipc-design.md](../../../docs/ipc-design.md) § Refusal reply): an
+unknown label for a label it has no row for, the labels this section gives the process handle alone
+(`CONFIGURE_NAMESPACE`, `CONFIGURE_CREATOR`, `BIND_DEATH_OBSERVER`, `CHECKPOINT`), the debug labels
+(§ Crash Endpoint and Debug Authority) and an unassigned opcode among them, and a missing right for
+a label whose right it lacks. So a section below that refuses a sender of another kind, or one
+without some authority, with `UNAUTHORIZED` refuses a launcher with `ipc::gate::REQUEST_REFUSED`
+instead. A launcher names its child to each label it is served as a process handle does, and a
+section below that names the process handle as a label's sender names a launcher carrying the
+label's right too. No right of a launcher reaches the child's namespace, its memory or its debugging
 ([docs/application-model.md](../../../docs/application-model.md) § Launching).
 
 | Right | Bit | Label it is served |
@@ -122,17 +123,17 @@ Labels 14–18 are specified in § `REGISTER_DEATH_EQ`, § `REGISTER_INIT_TEARDO
 in § Crash Endpoint and Debug Authority, label 25 in § Label 25: `BIND_DEATH_OBSERVER`, labels 27–29
 in § Process Tree, label 30 in § Label 30: `MAKE_RESIDENT`, label 31 in § Label 31: `READ_VERIFIED`,
 label 38 in § Label 38: `READ_APP_FILE`, label 39 in § Label 39: `CREATE_FROM_APP`, label 40 in §
-Label 40: `QUERY_IDENTITY`, labels 41–44 and 46–48 in § Label 41: `STOP`, § Label 42: `CONTINUE`,
-§ Label 43: `INTERRUPT`, § Label 44: `OBSERVE`, § Label 46: `STOP_SELF`, § Label 47: `TAKE_EVENTS`
-and § Label 48: `EXIT_AS`, labels 49 and 50 in § Label 49: `MINT_VIEW_INSTALLER` and § Label 50:
+Label 40: `QUERY_IDENTITY`, labels 41–44 and 46–48 in § Label 41: `STOP`, § Label 42: `CONTINUE`, §
+Label 43: `INTERRUPT`, § Label 44: `OBSERVE`, § Label 46: `STOP_SELF`, § Label 47: `TAKE_EVENTS` and
+§ Label 48: `EXIT_AS`, labels 49 and 50 in § Label 49: `MINT_VIEW_INSTALLER` and § Label 50:
 `INSTALL_VIEW`, label 51 in § Label 51: `CONFIGURE_TREE`, labels 52 and 53 in § Label 52:
-`LIST_JOBS` and § Label 53: `DESTROY_JOB`, labels 54–58 in § Label 54: `OPEN_INDEX`,
-§ Label 55: `READ_MEMBER`, § Label 56: `CLOSE_INDEX`, § Label 57: `TRUST_EXTEND` and
-§ Label 58: `RELEASE_TREE_CREATOR`, label 45 in § Label 45: `NARROW`, label 32 in §
-Label 32: `MAKE_PRIVATE`, label 33 in § Label 33: `SNAPSHOT`, label 34 in § Label 34: `QUIESCE`,
-label 35 in § Label 35: `CHECKPOINT`, and label 36 in § Label 36: `QUERY_RESIDENCY`. Labels 4–7 and
-10 are unassigned; procmgr replies `UNKNOWN_OPCODE` (`0xFFFF`) to them and to any other
-unknown opcode, and deletes the caps such a request carried (see § Capability Transfer); on a
+`LIST_JOBS` and § Label 53: `DESTROY_JOB`, labels 54–58 in § Label 54: `OPEN_INDEX`, § Label 55:
+`READ_MEMBER`, § Label 56: `CLOSE_INDEX`, § Label 57: `TRUST_EXTEND` and § Label 58:
+`RELEASE_TREE_CREATOR`, label 59 in § Label 59: `QUERY_ROOT`, label 45 in § Label 45: `NARROW`,
+label 32 in § Label 32: `MAKE_PRIVATE`, label 33 in § Label 33: `SNAPSHOT`, label 34 in § Label 34:
+`QUIESCE`, label 35 in § Label 35: `CHECKPOINT`, and label 36 in § Label 36: `QUERY_RESIDENCY`.
+Labels 4–7 and 10 are unassigned; procmgr replies `UNKNOWN_OPCODE` (`0xFFFF`) to them and to any
+other unknown opcode, and deletes the caps such a request carried (see § Capability Transfer); on a
 launcher handle its request gate refuses them first, as above.
 
 Memory-cap allocation is owned by memmgr, not procmgr, per
@@ -1033,7 +1034,7 @@ cap standing in for cap[0].
 charged to the opener's client ([fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md) § Label
 23), and procmgr starts one on the file cap for each read and ends it after the read. It makes a
 sub-node of the account the copy is granted on (`CREATE_SUB_NODE` on that account's memmgr SEND: the
-child's for a create), with a max of `READ_SESSION_MAX_PAGES` (one page,
+child's for a create), with a max of `READ_SESSION_MAX_PAGES` (11 pages,
 `process-table/src/fs_reads.rs`), in the system reserve (`SUB_NODE_RESERVE`) when the account's node
 is a reserve node, a child created with `CREATE_RESERVE` or a reserve sender of `READ_VERIFIED`, so
 the create of a reserve service is backed from the reserve while memory is critical, as its own
@@ -1046,10 +1047,16 @@ session cap. Once the copy is done it deletes the session's liveness cap and the
 open, the session's last, so the server ends the session before it replies (fs-driver-protocol.md §
 Label 3) and the charge is back on the account before procmgr answers the request; it then releases
 the sub-node (`NODE_RELEASE`) and deletes its handle, which ends the session at the server's next
-sweep when the close did not reach it. The max is one page by design: the node is not procmgr's own
-but the creator's, charged per read, and one page holds the session, its one open and the one page
-procmgr holds, while it bounds what a server procmgr does not trust can charge the account for a
-read, and so what one read can take of the reserve. A max refusal of the session, the open or a read
+sweep when the close did not reach it. The max is what one read costs on a file server that checks
+what it serves: on a driver, one page holds the session, its one open and the one page procmgr
+holds at a time; the view service, which checks each block of an app's file against its seal before
+it hands it over, also charges the open a page for each level of the file's hash tree (at most
+`objsig::app::tree::MAX_NODE_LEVELS`, 9) and the page each `FS_READ_MEMORY` copies a checked block
+into, of which procmgr holds one at a time
+([services/viewd/docs/apps.md](../../viewd/docs/apps.md) § Charging). procmgr sets the max because
+the node is not its own but the creator's, charged per read; it bounds what a server procmgr does
+not trust can charge the account for a read, and so what one read can take of the reserve, at most
+16 pages (a build-time assertion). A max refusal of the session, the open or a read
 (`fs_errors::LIMIT`) fails the create with `LIMIT`; a want of memory (`fs_errors::OUT_OF_MEMORY`:
 the session's page refused outside the reserve while memory is critical, or the server's own memory
 refused) fails it with `OUT_OF_MEMORY`, as a refusal of the copy's own pages would, so svcmgr's
@@ -2052,21 +2059,26 @@ procmgr serves it as follows:
    bounded by what remains of the request's deadline (`APP_REQUEST_DEADLINE_MS`, 30 s from its
    start) and by `FILE_CAP_CALL_TIMEOUT_MS` (10 s); one that fails or goes unanswered fails the
    request with `IO_ERROR`, and one the deadline leaves no time for is not made.
-5. **The seal.** procmgr looks for the seal's verified root in its seal cache under (seal hash,
-   pin, usage), the usage being the one the sender's anchors (the boot store and the sender's set)
-   give the pin's root (`objsig::root_usage`). On a miss it walks the directory to `seal`, reads it
+5. **The seal.** procmgr looks for the seal's verified root in its seal cache under (seal hash, pin,
+   usage), the usage being the one the sender's anchors (the boot store and the sender's set) give
+   the pin's root (`objsig::root_usage`). On a miss it walks the directory to `seal` (in a store
+   directory, or in the view service's tree of the app, which serves the seal's own files checked
+   against the seal, [services/viewd/docs/apps.md](../../viewd/docs/apps.md) § Seal files), reads it
    once into frames on the sender's account as `READ_VERIFIED` reads a file (§ Label 31, step 3),
-   and refuses an object of zero bytes or past `process_table::app_read::SEAL_OBJECT_MAX` (about
-   160 KiB) with `SIGNATURE_REFUSED`. A body whose SHA-512 is not the seal hash is refused with
+   and refuses an object of zero bytes or past `process_table::app_read::SEAL_OBJECT_MAX` (about 160
+   KiB) with `SIGNATURE_REFUSED`. A body whose SHA-512 is not the seal hash is refused with
    `SEAL_MISMATCH`, before any record is read. procmgr then verifies the object in the app role
    under the pin ([docs/signing.md](../../../docs/signing.md) § Signature Policy in procmgr) under
    each identifier the trailer's records name in the app role over that body
-   (`process_table::app_read::seal_identifiers`), against the boot store and the sender's set,
-   until one admits it; none admits it: `SIGNATURE_REFUSED`, one warning logged per identifier
-   tried. The verified root goes into the cache under that triple, replacing the least recently
-   used of its `SEAL_CACHE_LEN` (8) entries. A cached root is reused only for a reader whose anchors
-   give the pin's root the usage it verified under ([docs/signing.md](../../../docs/signing.md)
-   § Scopes), and neither the boot store nor a set changes while procmgr runs, so it needs no second
+   (`process_table::app_read::seal_identifiers`), against the boot store and the sender's set, until
+   one admits it; none admits it: `SIGNATURE_REFUSED`, one warning logged per identifier tried. The
+   directory's server chooses the trailer it returns, and the view service serves it unchecked, so
+   procmgr verifies a trailer's records only on this seal-cache miss, under the pin, the seal hash
+   and the identifier, and there a trailer with no record that passes refuses the read. The verified
+   root goes into the cache under that triple, replacing the least recently used of its
+   `SEAL_CACHE_LEN` (8) entries. A cached root is reused only for a reader whose anchors give the
+   pin's root the usage it verified under ([docs/signing.md](../../../docs/signing.md) § Scopes),
+   and neither the boot store nor a set changes while procmgr runs, so it needs no second
    verification.
 6. **The line.** procmgr finds the path's line in the root, or in the sub-listing whose range holds
    it: `seal.<i>`, read once from the directory and checked against the root's reference
@@ -2096,6 +2108,7 @@ map-only Memory cap. The sender maps it, reads it and releases it as a `READ_VER
 | 10 | `IO_ERROR` | A call on the directory or a cap its walks return failed, was refused for a reason other than an absent name, went unanswered within its bound, or the deadline left it no time; or a reply was malformed |
 | 11 | `MAP_FAILED` | As for `READ_VERIFIED` |
 | 13 | `UNAUTHORIZED` | The sender's signature policy does not hold the app role |
+| 18 | `SIGNATURE_REFUSED` | The tree's set no longer reads as one set, which a set `TRUST_EXTEND` built always does |
 | 18 | `SIGNATURE_REFUSED` | The seal object is empty or past `SEAL_OBJECT_MAX`, does not split into a body and a trailer, does not verify in the app role under the pin and an identifier its records name, or its root does not parse |
 | 21 | `LIMIT` | As for `READ_VERIFIED` |
 | 25 | `SEAL_MISMATCH` | The seal's body's SHA-512 is not the seal hash |
@@ -2171,10 +2184,11 @@ procmgr serves it as follows:
    usage), the usage the child's anchors (the boot store and the set the child takes) give the pin's
    root, when the cached root's identifier is the request's; a cached root of another identifier is
    refused with `SIGNATURE_REFUSED`. On a miss it reads the directory's `seal` once, as
-   `READ_APP_FILE` does (§ Label 38, step 5): a body whose SHA-512 is not the seal hash is refused
-   with `SEAL_MISMATCH`, and an object that does not verify in the app role, against the boot store
-   and the child's set, under the pin and the request's identifier alone with `SIGNATURE_REFUSED`;
-   the verified root goes into the cache.
+   `READ_APP_FILE` does (§ Label 38, step 5), from a store directory or the view service's tree of
+   the app alike, and verifies the trailer's records only there: a body whose SHA-512 is not the
+   seal hash is refused with `SEAL_MISMATCH`, and an object that does not verify in the app role,
+   against the boot store and the child's set, under the pin and the request's identifier alone with
+   `SIGNATURE_REFUSED`; the verified root goes into the cache.
 6. **The entry.** The seal's entry of the request's name, else `NOT_IN_SEAL`. A hidden entry is
    refused with `UNAUTHORIZED` unless the creator's recorded identity is the app's, the same root
    pin and identifier, or the request came on a session creator carrying
@@ -2254,12 +2268,11 @@ has a child start a program of its own app, and is refused one from svctest, whi
 and a path its seal does not list or lists as data; has a hidden entry started by a process of its
 app, and through a session creator (sessiond's, which starts it as a session's leader), and refused
 from svctest and from a process of another app; is refused the session-creator flag on
-`CREATE_FROM_APP`, and from svctest's badged creator on the other create labels, and `START_PROCESS`
-on a session creator; and creates each refusal fixture, answered as its defect says, and every app
-whose seal verifies, more
-seals than the cache holds, twice over. Each app child it starts is created through a session's
+`CREATE_FROM_APP`, and from svctest's badged creator on the other create labels; and creates each
+refusal fixture, answered as its defect says, and every app whose seal verifies, more seals than the
+cache holds, twice over. Each app child it starts is created through a session's
 leader, whose view service launches it, and a child that creates apps launches its own children
-through the job badge in its granted table; the phase's view refusals and its granted-table child
+through the job badge in its granted table; the phase's view refusal and its granted-table child
 are § Label 50's.
 Its `procmgr_image_sharing` phase runs an app's child created with `CREATE_PRIVATE_IMAGE` and one
 created without, each of which writes a page of its own text through its own `Thread` cap: the
@@ -2285,8 +2298,13 @@ no cap, and refuses any other with `ipc::gate::REQUEST_REFUSED`.
 **Reply (success):** `procmgr_labels::IdentityAnswer` in the data words. A process with no such
 record (one not created from an app, the un-badged creator among them, or the interpreter of an
 entry that is not interpreted) answers one word, zero. A record answers the flags word, then the
-pin, the seal hash and the identifier's and the entry's name blocks, laid out as `CREATE_FROM_APP`'s
-app block is, at most `IDENTITY_REPLY_MAX_WORDS` (59) words. The flags are `IDENTITY_RECORDED` (bit
+root scope of the record's root (`procmgr_labels::RootScope`, `ROOT_SCOPE_WORDS` (5) words, as
+§ Label 59 answers it for the process's tree), then the pin, the seal hash and the identifier's and
+the entry's name blocks, laid out as `CREATE_FROM_APP`'s app block is, at most
+`IDENTITY_REPLY_MAX_WORDS` (64) words: a record of the longest identifier and entry fills all 64
+data words of a message (`MSG_DATA_WORDS_MAX`), so the reply has no room for another field. procmgr
+reads the scope from the boot store and the process's tree's anchor set as it answers, holding the
+set for the answer. The flags are `IDENTITY_RECORDED` (bit
 0), set on every record; `IDENTITY_INTERPRETED` (bit 1), the entry is interpreted, so selector 1
 answers a record; and `IDENTITY_OWN_PROGRAM` (bit 2), the process runs a program of its creator's
 app under the creator's identity. The interpreter's record names the interpreter's root pin, the
@@ -2299,6 +2317,7 @@ hash of the seal procmgr verified, its identifier and its entry, and its flags a
 |---|---|---|
 | 4 | `INVALID_BADGE` | No live process carries the badge |
 | 7 | `INVALID_ARGUMENT` | An unknown selector |
+| 18 | `SIGNATURE_REFUSED` | The process's tree's set no longer reads as one set, which a set `TRUST_EXTEND` built always does |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
 
 ### Label 45: `NARROW`
@@ -2680,13 +2699,14 @@ staged caps and gives the opener's root back its open install.
 | 21 | `LIMIT` | An `OPEN` past `INSTALLS_OPEN_MAX` open installs of the root, or grants past `GRANTED_MAX` |
 | 2 | `OUT_OF_MEMORY` | procmgr's heap could not hold a new view |
 
-svctest's `procmgr_app_create` phase is refused a round on a started child `ALREADY_STARTED`, one
-after the commit `COMMITTED`, one for a child outside the installer's tree `UNAUTHORIZED`, a start
-before the commit `VIEW_PENDING`, and a table past `GRANTED_MAX` `LIMIT`; is refused
-`MINT_VIEW_INSTALLER` over a launcher without `LAUNCHER_RIGHT_DESTROY` and over a job-control handle
-`UNAUTHORIZED`; and runs a child that finds the job badge its launch view grants in its granted
-table by name, calls it, and reads a file of its app's bundle through `bundle_cap`
-([services/svctest/README.md](../../svctest/README.md)).
+svctest's `procmgr_app_create` phase is refused a start before the commit `VIEW_PENDING`, and runs a
+child that finds the job badge its launch view grants in its granted table by name, calls it, and
+reads a file of its app's bundle through `bundle_cap`
+([services/svctest/README.md](../../svctest/README.md)). The installer's refusals, of a round on a
+started child, one after the commit, one for a child outside the installer's tree, a table past
+`GRANTED_MAX`, and `MINT_VIEW_INSTALLER` over a launcher without `LAUNCHER_RIGHT_DESTROY` or over a
+job-control handle, are host tests of procmgr's process table (`process-table/src/view.rs`): the
+view service, the one installer of a boot, makes none of them.
 
 ### Label 51: `CONFIGURE_TREE`
 
@@ -2734,10 +2754,11 @@ staged, carries no cap.
 sessiond marks each session's leader a job root after its create and keeps the job root in the
 session, and marks it no-opt-out when its profile sets `debug_opt_out = no`
 ([services/sessiond/README.md](../../sessiond/README.md)); svctest's `sessiond_operator` phase
-shows a job of such a session refused both declarations. svctest's `procmgr_jobs` phase
-marks a leader it created on its own session creator, and is refused a round on a started leader
-`ALREADY_STARTED`, one after the commit `COMMITTED`, the mark staged twice `INVALID_ARGUMENT`,
-and a round on a process its creator did not create `UNAUTHORIZED`.
+shows a job of such a session refused both declarations. The refusals of a round on a started
+leader (`ALREADY_STARTED`), one after the commit (`COMMITTED`), the mark staged twice
+(`INVALID_ARGUMENT`) and a round on a process its creator did not create (`UNAUTHORIZED`) are host
+tests of procmgr's process table (`process-table/src/jobs.rs`): sessiond, the one holder of a
+session creator, makes none of them.
 
 ### Job root
 
@@ -3068,6 +3089,45 @@ procmgr returns the set's frames to memmgr.
 |---|---|---|
 | 4 | `INVALID_BADGE` | The tree creator has already ended |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: a data word or a cap |
+
+### Label 59: `QUERY_ROOT`
+
+Read the scope the sender's own process tree gives a root, and the root's label
+([docs/signing.md](../../../docs/signing.md) § Scopes). A view service asks it of the root of each
+row its sets list, and composes no row of a root its tree does not trust
+([services/viewd/docs/view.md](../../viewd/docs/view.md) § Composition).
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::QUERY_ROOT` (59) |
+| caller's cap | The sender's own procmgr cap |
+| `data[0..8]` | The root's pin (`procmgr_labels::QueryRootRequest`) |
+| caps | None |
+
+procmgr's request gate (`procmgr_labels::APP_TABLE`) admits it on a client badge (kind 0) with
+exactly `QUERY_ROOT_WORDS` (8) data words and no cap, and refuses any other with
+`ipc::gate::REQUEST_REFUSED`. procmgr then refuses a sender whose signature policy does not hold the
+app role with `UNAUTHORIZED`, as for `READ_APP_FILE` (§ Label 38), and answers from the boot store
+and the anchor set of the sender's own tree, which it holds for the answer. It reads no other tree's
+set, so the answer does not differ by whether another tree holds the root. Its work is bounded by
+`objsig::SET_MAX` (16): it reads the set's roots once, as `objsig::AnchorSet` takes them, then looks
+the pin up in the boot store and in the set, with no allocation and no call to another server.
+
+**Reply (success):** `procmgr_labels::RootScope` in `ROOT_SCOPE_WORDS` (5) data words: `data[0]`
+the scope, `TRUST_SCOPE_SYSTEM` (1) for a root of the boot store, whatever else holds it,
+`TRUST_SCOPE_MACHINE` (2) for a root of the tree's anchor set, from a trust file of the machine's
+statement (§ Label 57), or zero for a root neither holds; `data[1..5]` the root's label, at most
+`ROOT_LABEL_MAX` (32) bytes, NUL-padded, empty for no scope. No tree's set holds an owner's root, so
+no reply names `TRUST_SCOPE_OWNER` (4).
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 4 | `INVALID_BADGE` | No live process carries the badge |
+| 13 | `UNAUTHORIZED` | The sender's signature policy does not hold the app role |
+| 18 | `SIGNATURE_REFUSED` | The sender's tree's set no longer reads as one set, which a set `TRUST_EXTEND` built always does |
+| `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: another badge kind, not eight data words, or a cap |
 
 ### Label 32: `MAKE_PRIVATE`
 

@@ -29,6 +29,7 @@ use crate::grants::{self, Grants};
 use crate::policy::{self, Conflict, Line, Policy, Seen};
 use crate::profile::{
     self, Fields, Leader, OnExit, Persist, Preset, Profile, RESTART_LIMIT_MAX, Restart, Start,
+    Trust,
 };
 use crate::value::{self, ListFault, TIME_MAX_MS};
 use crate::{Error, ErrorKind, FILE_MAX};
@@ -102,6 +103,7 @@ fn values_hold(value: &[u8])
         endpoints_list_holds(text, "p");
         uses_list_holds(text, "p");
         seeds_holds(text);
+        trust_holds(text);
         checks_hold(text);
         right_step_holds(Some(0), text);
         endpoint_step_holds(Some("b"), 0, text, "p");
@@ -957,6 +959,52 @@ fn seeds_reading(value: &str) -> Result<u8, ListFault>
     Ok(mask)
 }
 
+/// The `trust` list `value` by the formats document: scope names, each
+/// later than the one before it in the order `system`, `machine`,
+/// `owner`, naming `system`; the form's refusal for a word that is no
+/// scope's name and the order's for a scope not later than the one before,
+/// whichever comes first, then the form's for a list without `system`.
+fn trust_reading(value: &str) -> Result<Trust, ListFault>
+{
+    let mut rank = 0u8;
+    let mut system = false;
+    let mut machine = false;
+    let mut owner = false;
+    for word in words(value)
+    {
+        let next = match word
+        {
+            b"system" => 1,
+            b"machine" => 2,
+            b"owner" => 3,
+            _ => return Err(ListFault::Form),
+        };
+        if next <= rank
+        {
+            return Err(ListFault::Order);
+        }
+        rank = next;
+        system |= next == 1;
+        machine |= next == 2;
+        owner |= next == 3;
+    }
+    if !system
+    {
+        return Err(ListFault::Form);
+    }
+    Ok(Trust { machine, owner })
+}
+
+/// [`profile::trust`] reads `value` as [`trust_reading`] does.
+pub(crate) fn trust_holds(value: &str)
+{
+    assert_eq!(
+        profile::trust(value),
+        trust_reading(value),
+        "a trust list misread"
+    );
+}
+
 /// [`profile::seeds`] reads `value` as [`seeds_reading`] does.
 pub(crate) fn seeds_holds(value: &str)
 {
@@ -991,6 +1039,7 @@ fn profile_key(key: &str) -> Option<usize>
         "persist" => 15,
         "seeds" => SEEDS_KEY,
         "on_exit" => 17,
+        "trust" => 18,
         _ => return None,
     })
 }
@@ -1159,6 +1208,12 @@ fn profile_value_reading<'a>(
         },
         "endpoints" | "uses" => profile_endpoints_value_reading(fields, name, key, value)?,
         "persist" | "seeds" | "on_exit" => profile_session_value_reading(fields, key, value)?,
+        "trust" => match trust_reading(value)
+        {
+            Ok(trust) => fields.trust = Some(trust),
+            Err(ListFault::Form) => return Err(ErrorKind::Value("trust")),
+            Err(ListFault::Order) => return Err(ErrorKind::Order),
+        },
         _ => match yes_no(value)
         {
             Some(opt_out) => fields.debug_opt_out = Some(opt_out),
@@ -1238,6 +1293,7 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         persist,
         seeds,
         on_exit,
+        trust,
     } = *a;
     lines.iter().eq(b.lines.iter())
         && leader == b.leader
@@ -1258,6 +1314,7 @@ fn same_fields(a: &Fields<'_>, b: &Fields<'_>) -> bool
         && persist == b.persist
         && seeds == b.seeds
         && on_exit == b.on_exit
+        && trust == b.trust
 }
 
 /// The profile `fields` state by the formats document's rules that span keys, in its
@@ -1341,6 +1398,17 @@ pub(crate) fn profile_finish_reading<'a>(
         persist: fields.persist,
         seeds: fields.seeds,
         on_exit: fields.on_exit,
+        trust: fields.trust.unwrap_or(match fields.preset
+        {
+            Preset::Interactive => Trust {
+                machine: true,
+                owner: true,
+            },
+            Preset::Server => Trust {
+                machine: true,
+                owner: false,
+            },
+        }),
     })
 }
 

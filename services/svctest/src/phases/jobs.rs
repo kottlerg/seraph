@@ -3,19 +3,17 @@
 
 // services/svctest/src/phases/jobs.rs
 
-//! procmgr's jobs (docs/process-lifecycle.md § Jobs and Job Control):
-//! `CONFIGURE_TREE`'s job-root mark, the job-root capability's `LIST_JOBS`,
-//! and the verbs on a handle naming a job
-//! (services/procmgr/docs/ipc-interface.md § Label 51: `CONFIGURE_TREE`,
-//! § Label 52: `LIST_JOBS`, § Label 53: `DESTROY_JOB`), and sessiond's
-//! listing and stop of a session's jobs (`ipc::stop_labels`).
+//! procmgr's jobs (docs/process-lifecycle.md § Jobs and Job Control): the
+//! verbs on a handle naming a job (services/procmgr/docs/ipc-interface.md
+//! § Label 53: `DESTROY_JOB`), and sessiond's listing and stop of a
+//! session's jobs (`ipc::stop_labels`).
 //!
-//! The mark is shown through the `session-launcher` fixture's relay on its
-//! session creator, which it needs, on the fixtures set's hidden entry; under
-//! a set that stages the fixture not, those checks are skipped by a line
-//! that names them. The jobs are a `job-leader` session's
-//! (`super::job_leader`): sessiond marks its leader a job root, and each
-//! create the leader relays starts a job of its own. Each job's first
+//! The jobs are a `job-leader` session's (`super::job_leader`): sessiond
+//! marks its leader a job root (`CONFIGURE_TREE`, § Label 51), and each
+//! create the leader relays starts a job of its own. The mark's refusals
+//! and the job root's `LIST_JOBS` (§ Label 52), which only the holder of
+//! the session creator reaches, are host tests of procmgr's job table
+//! (`process_table::jobs`). Each job's first
 //! process is the second app's entry running the `first` operation of
 //! program-modes' `app` mode (services/fixtures/program-modes/README.md
 //! § app): it creates a program of its own app and the identity app's
@@ -24,14 +22,6 @@
 //!
 //! The phase requires:
 //!
-//! - `CONFIGURE_TREE` marks a process before its start a job root, and its
-//!   commit replies the job-root capability, which lists no job; the mark
-//!   staged twice is refused `INVALID_ARGUMENT`, a round after the commit
-//!   `COMMITTED`, one on a started process `ALREADY_STARTED`, and one on a
-//!   process not created on the session creator by its holder (svctest's
-//!   own child, a job's first process the session's leader created)
-//!   `UNAUTHORIZED`; once the marked process has ended, its job-root
-//!   capability lists nothing (`INVALID_BADGE`);
 //! - each create of the session's leader starts a job of its own, which the
 //!   processes its first process creates, of its own app or another, join:
 //!   sessiond lists two jobs of the session under two keys below bit 47,
@@ -53,23 +43,20 @@ use ipc::gate::Refusal;
 use ipc::procmgr_labels::{
     self, JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS, OBSERVE_CAUSE_DESTROYED, OBSERVE_CAUSE_JOB_ENDED,
     OBSERVE_CAUSE_REQUESTED, OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_END, OBSERVE_EVENT_STOP,
-    ObserverEvent, TreeRound,
+    ObserverEvent,
 };
 use ipc::{IpcMessage, procmgr_errors, stop_labels};
 use objsig::app::Set;
 use std::os::seraph::current_ipc_buf;
-use svctest_fixtures::Fixture;
 use svctest_fixtures::apps::{
-    HIDDEN_APP, HIDDEN_ENTRY, IDENTITY_APP, IDENTITY_ENTRY, SECOND_APP, SECOND_ENTRY,
-    SECOND_PROGRAM,
+    IDENTITY_APP, IDENTITY_ENTRY, SECOND_APP, SECOND_ENTRY, SECOND_PROGRAM,
 };
 
 use super::app_create::{
-    Creator, Launch, Observer, answer_directories, create_app, create_app_at, created, exit_reason,
-    hex, narrowed_cap,
+    Creator, Launch, Observer, answer_directories, create_app_at, created, exit_reason, hex,
+    narrowed_cap,
 };
 use super::app_read::{App, fixtures_set, row};
-use super::app_view::{View, Views};
 use super::job_leader::JobLeader;
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
@@ -131,18 +118,15 @@ struct Job
 /// The apps the phase creates from.
 struct Apps
 {
-    hidden: App,
     second: App,
     identity: App,
 }
 
-/// 1. Through the fixture's relay: a process marked a job root, and the
-///    refusals of `CONFIGURE_TREE`; its job root once it has ended.
-/// 2. Two jobs of a `job-leader` session, listed; the verbs on one, also
+/// 1. Two jobs of a `job-leader` session, listed; the verbs on one, also
 ///    after its first process exits.
-/// 3. `STOP_CANDIDATE` of one job, and its refusals of an ended job's key
+/// 2. `STOP_CANDIDATE` of one job, and its refusals of an ended job's key
 ///    and of an earlier listing's.
-/// 4. `DESTROY_PROCESS` of the other job.
+/// 3. `DESTROY_PROCESS` of the other job.
 fn procmgr_jobs_phase(caps: &Caps)
 {
     let data = fixtures_set();
@@ -151,22 +135,13 @@ fn procmgr_jobs_phase(caps: &Caps)
         row(&set, identifier).unwrap_or_else(|| panic!("{PHASE}: no row of {identifier}"))
     };
     let apps = Apps {
-        hidden: get(HIDDEN_APP),
         second: get(SECOND_APP),
         identity: get(IDENTITY_APP),
     };
-    let views = Views::of(caps, PHASE);
-    let relay = views.launcher();
-    match relay
-    {
-        Some(relay) => marks(relay, views, &apps),
-        None => super::fixtures::skip(PHASE, Fixture::SessionLauncher),
-    }
-
     let leader = JobLeader::open(caps, PHASE);
     let stop = super::sessiond::stop_send(caps, PHASE);
-    let a = order_job(&leader, relay, &apps, "job A");
-    let b = order_job(&leader, relay, &apps, "job B");
+    let a = order_job(&leader, &apps, "job A");
+    let b = order_job(&leader, &apps, "job B");
     let first_listing = session_jobs(stop, &leader, "the first listing");
     let &[first_key, other_key] = first_listing.as_slice()
     else
@@ -188,106 +163,7 @@ fn procmgr_jobs_phase(caps: &Caps)
     leader.close(PHASE);
 }
 
-/// Step 1, through the fixture's relay `relay`: the hidden entry created
-/// there, marked a job root before its start, the mark staged twice, a
-/// round after the commit, after a start and outside the tree; the gate's
-/// refusal of `LIST_JOBS` on a launcher; and the job root's listing, of no
-/// job while the process lives and `INVALID_BADGE` once it has ended.
-#[inline(never)]
-fn marks(relay: u64, views: Views, apps: &Apps)
-{
-    let what = "the marked process";
-    let launch = Launch {
-        app: apps.hidden,
-        identifier: HIDDEN_APP,
-        entry: HIDDEN_ENTRY,
-    };
-    let reply = create_app_at(
-        relay,
-        &apps.hidden,
-        &launch.target(),
-        (0, None, None),
-        &["app", "identity", HIDDEN_APP, HIDDEN_ENTRY],
-    );
-    let launcher = created(&reply, what);
-    expect_round(
-        relay,
-        launcher,
-        TreeRound::JobRoot,
-        procmgr_errors::SUCCESS,
-        "the job-root mark",
-    );
-    expect_round(
-        relay,
-        launcher,
-        TreeRound::JobRoot,
-        procmgr_errors::INVALID_ARGUMENT,
-        "the job-root mark staged twice",
-    );
-    let root = commit(relay, launcher);
-    expect_round(
-        relay,
-        launcher,
-        TreeRound::JobRoot,
-        procmgr_errors::COMMITTED,
-        "a round after the commit",
-    );
-    outside_the_tree(relay, &apps.identity);
-    after_start(relay, views, &apps.hidden);
-    expect_refusal(
-        launcher,
-        &IpcMessage::builder(procmgr_labels::LIST_JOBS)
-            .word(0, 0)
-            .build(),
-        Refusal::WrongKind,
-        "LIST_JOBS on a launcher",
-    );
-    let before = list_jobs(root, "LIST_JOBS of the marked process's job root");
-    assert_eq!(
-        (before.label, before.word(0)),
-        (procmgr_errors::SUCCESS, 0),
-        "{PHASE}: LIST_JOBS of a job root that started no job replied {:#x} with {} jobs",
-        before.label,
-        before.word(0)
-    );
-    let installed = views.install(launcher, View::Empty, PHASE, what);
-    expect_label(
-        launcher,
-        procmgr_labels::START_PROCESS,
-        procmgr_errors::SUCCESS,
-        &format!("START_PROCESS of {what}"),
-    );
-    let reason = super::budget::finish(launcher, what);
-    assert_eq!(reason, 0, "{PHASE}: {what} exited with reason {reason:#x}");
-    let after = list_jobs(root, "LIST_JOBS after the marked process's end");
-    assert_eq!(
-        after.label,
-        procmgr_errors::INVALID_BADGE,
-        "{PHASE}: LIST_JOBS after the marked process's end replied {:#x}",
-        after.label
-    );
-    views.release(installed, PHASE, what);
-    let _ = syscall::cap_delete(root);
-    for &cap in reply.caps()
-    {
-        let _ = syscall::cap_delete(cap);
-    }
-}
-
-/// `LIST_JOBS` of the first page on the job root `root` (`what`):
-/// procmgr's reply.
-fn list_jobs(root: u64, what: &str) -> IpcMessage
-{
-    call(
-        root,
-        &IpcMessage::builder(procmgr_labels::LIST_JOBS)
-            .word(0, 0)
-            .build(),
-        what,
-    )
-}
-
-/// Step 3: sessiond's `STOP_CANDIDATE` of a job's key in a second listing
+/// Step 2: sessiond's `STOP_CANDIDATE` of a job's key in a second listing
 /// through its stop SEND `stop` ends the job it names, `a` or `b`, and
 /// nothing of the other, which is returned; the key, and a key of the first
 /// listing (`first`), are then answered `NO_CANDIDATE`.
@@ -345,7 +221,7 @@ fn stop_one<'a>(stop: u64, leader: &JobLeader, a: &'a Job, b: &'a Job, first: [u
     live
 }
 
-/// Step 4: `DESTROY_PROCESS` on the launcher of the `live` job's first
+/// Step 3: `DESTROY_PROCESS` on the launcher of the `live` job's first
 /// process ends that job.
 #[inline(never)]
 fn destroy_live(live: &Job)
@@ -367,10 +243,9 @@ fn destroy_live(live: &Job)
 }
 
 /// Have the session's leader create a job (`what`): the job's first process,
-/// started, and the two processes it created. Through the fixture's relay
-/// `relay`, when staged, the mark is refused on the first process, which no
-/// holder of the session creator created.
-fn order_job(leader: &JobLeader, relay: Option<u64>, apps: &Apps, what: &str) -> Job
+/// started, and the two processes it created. The request gate refuses
+/// `LIST_JOBS` on the first process's launcher.
+fn order_job(leader: &JobLeader, apps: &Apps, what: &str) -> Job
 {
     let (second, identity) = (&apps.second, &apps.identity);
     let (identity_pin, identity_seal) = (hex(&identity.pin), hex(&identity.seal_hash));
@@ -397,16 +272,14 @@ fn order_job(leader: &JobLeader, relay: Option<u64>, apps: &Apps, what: &str) ->
         &args,
     );
     let first = created(&reply, what);
-    if let Some(relay) = relay
-    {
-        expect_round(
-            relay,
-            first,
-            TreeRound::JobRoot,
-            procmgr_errors::UNAUTHORIZED,
-            "CONFIGURE_TREE on a job's first process the session's leader created",
-        );
-    }
+    expect_refusal(
+        first,
+        &IpcMessage::builder(procmgr_labels::LIST_JOBS)
+            .word(0, 0)
+            .build(),
+        Refusal::WrongKind,
+        "LIST_JOBS on a launcher",
+    );
     let control = narrowed_cap(first, JOB_CONTROL_HANDLE, JOB_CONTROL_RIGHTS, what);
     let observer = Observer::bind(control);
     expect_label(
@@ -444,7 +317,7 @@ fn order_job(leader: &JobLeader, relay: Option<u64>, apps: &Apps, what: &str) ->
     }
 }
 
-/// Step 2's verbs on job `a`: a `STOP` and a `CONTINUE` reach each of its
+/// Step 1's verbs on job `a`: a `STOP` and a `CONTINUE` reach each of its
 /// processes and none of `b`'s nor the session's leader (`leader`); its
 /// first process, answered while stopped, runs only once continued, and
 /// exits; then the verbs still reach the job's two other processes.
@@ -583,125 +456,6 @@ fn expect_stop(stop: u64, key: u64, want: u64, what: &str)
         label, want,
         "{PHASE}: {what}: sessiond replied {label:#x}, not {want:#x}"
     );
-}
-
-/// The `CONFIGURE_TREE` round `round` on the process `handle` names,
-/// through the fixture's relay `relay` (`what`); procmgr's reply.
-fn round(relay: u64, handle: u64, round: TreeRound, what: &str) -> IpcMessage
-{
-    let copy = syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND)
-        .unwrap_or_else(|e| panic!("{PHASE}: {what}: copying the handle failed ({e})"));
-    let reply = call(relay, &procmgr_labels::tree_round(copy, round), what);
-    // A moved cap's handle is stale, and one a refusal left here is freed.
-    let _ = syscall::cap_delete(copy);
-    reply
-}
-
-/// Send the round `round` as [`round`] does, and require `want` and no
-/// cap.
-fn expect_round(relay: u64, handle: u64, kind: TreeRound, want: u64, what: &str)
-{
-    let reply = round(relay, handle, kind, what);
-    for &cap in reply.caps()
-    {
-        let _ = syscall::cap_delete(cap);
-    }
-    assert!(
-        reply.label == want && reply.caps().is_empty(),
-        "{PHASE}: {what}: procmgr replied {:#x} with {} caps, not {want:#x}",
-        reply.label,
-        reply.caps().len()
-    );
-}
-
-/// Commit the configuration of the process `handle` names through `relay`:
-/// the job-root capability the commit replies.
-fn commit(relay: u64, handle: u64) -> u64
-{
-    let reply = round(relay, handle, TreeRound::Commit, "the commit");
-    match (reply.label, reply.caps())
-    {
-        (procmgr_errors::SUCCESS, &[root]) => root,
-        (label, caps) => panic!(
-            "{PHASE}: the commit replied {label:#x} with {} caps, not the job root",
-            caps.len()
-        ),
-    }
-}
-
-/// The mark refused `UNAUTHORIZED` on svctest's own child, which no session
-/// creator created.
-fn outside_the_tree(relay: u64, identity: &App)
-{
-    let launch = Launch {
-        app: *identity,
-        identifier: IDENTITY_APP,
-        entry: IDENTITY_ENTRY,
-    };
-    let reply = create_app(identity, &launch.target(), 0, None, &["app", "spin"]);
-    let child = created(&reply, "svctest's own child");
-    expect_round(
-        relay,
-        child,
-        TreeRound::JobRoot,
-        procmgr_errors::UNAUTHORIZED,
-        "CONFIGURE_TREE on svctest's own child",
-    );
-    expect_label(
-        child,
-        procmgr_labels::DESTROY_PROCESS,
-        procmgr_errors::SUCCESS,
-        "DESTROY_PROCESS of svctest's own child",
-    );
-    for &cap in reply.caps()
-    {
-        let _ = syscall::cap_delete(cap);
-    }
-}
-
-/// The mark refused `ALREADY_STARTED` on a started process the session
-/// creator created: the hidden entry, running `spin`.
-fn after_start(relay: u64, views: Views, hidden: &App)
-{
-    let what = "a started process of the session creator";
-    let launch = Launch {
-        app: *hidden,
-        identifier: HIDDEN_APP,
-        entry: HIDDEN_ENTRY,
-    };
-    let reply = create_app_at(
-        relay,
-        hidden,
-        &launch.target(),
-        (0, None, None),
-        &["app", "spin"],
-    );
-    let child = created(&reply, what);
-    let installed = views.install(child, View::Empty, PHASE, what);
-    expect_label(
-        child,
-        procmgr_labels::START_PROCESS,
-        procmgr_errors::SUCCESS,
-        &format!("START_PROCESS of {what}"),
-    );
-    expect_round(
-        relay,
-        child,
-        TreeRound::JobRoot,
-        procmgr_errors::ALREADY_STARTED,
-        "CONFIGURE_TREE after the start",
-    );
-    expect_label(
-        child,
-        procmgr_labels::DESTROY_PROCESS,
-        procmgr_errors::SUCCESS,
-        &format!("DESTROY_PROCESS of {what}"),
-    );
-    views.release(installed, PHASE, what);
-    for &cap in reply.caps()
-    {
-        let _ = syscall::cap_delete(cap);
-    }
 }
 
 /// Free what `job` holds, its processes ended.

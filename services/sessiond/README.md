@@ -123,15 +123,16 @@ it posts `HANGUP_CODE` to the leader through procmgr's `INTERRUPT`, and ends the
 profile's `hangup_grace` has passed.
 
 Where image policy admits provisioning statements (its `machine-config` line,
-[docs/configuration.md](docs/configuration.md) § Image policy), each session's open first opens
+[docs/configuration.md](docs/configuration.md) § Image policy), each session whose profile's
+`trust` rule names the machine scope (§ Image profiles of that document) first opens
 the statement under `/data/machine/config` with procmgr's `OPEN_INDEX` and builds the session's
 process tree's anchor set from its machine trust directory with `TRUST_EXTEND`, charged to the
 session's node (`src/trust.rs`); the tree creator its reply carries is the creator of the session's
 view service and leader, and sessiond releases it at the session's end. It holds the statement open
 until the view service answers `INIT`, at most `INDEX_HANDLES_PER_PROCESS` (2) opens at once, a
 third waiting for one to close, and raises the machine-set mark to the `sequence` the answer
-carries. A refused statement or `TRUST_EXTEND` is logged, and the session runs on the session
-creator with the image's sets alone
+carries. A session whose rule excludes the machine scope opens no statement. A refused statement or
+`TRUST_EXTEND` is logged, and the session runs on the session creator with the image's sets alone
 ([docs/session-supervision.md](../../docs/session-supervision.md) § The machine scope).
 
 Each session has a view service of its own ([services/viewd/README.md](../viewd/README.md);
@@ -153,12 +154,11 @@ the session-scratch node and the jobs node, and a copy of the owner root, or, fo
 scope, `VIEW_MACHINE_SET` with a copy of the statement's verified-index handle and the machine-set
 mark, bounded by `INIT_TIMEOUT_MS`
 from the view service's start: the root its answer carries is the leader's namespace root, and a
-SEND on the request endpoint, badged as a resolver (`LEADER_RESOLVER_BADGE`, carrying
-`RESOLVER_RIGHT_JOBS`), is the leader's `viewd.resolver`, which a
-program leader's rounds carry after its vfsd root. A view service not made or not answering refuses
-the open `CREATE_FAILED`, and is destroyed. sessiond observes it under the session's bootstrap
-identity, which no session key is, so its death queue tells its end from the leader's; its end hangs
-up the session.
+SEND with Grant on the request endpoint, badged as a resolver (`LEADER_RESOLVER_BADGE`, carrying
+`RESOLVER_RIGHT_JOBS`), is the leader's `viewd.resolver`, which a program leader's rounds carry
+after its vfsd root. A view service not made or not answering refuses the open `CREATE_FAILED`, and
+is destroyed. sessiond observes it under the session's bootstrap identity, which no session key is,
+so its death queue tells its end from the leader's; its end hangs up the session.
 
 An app leader is created once the view is composed, from the view's own answer. sessiond sends the
 view service `RESOLVE_APP` with the profile's identifier and entry on the resolver, bounded by

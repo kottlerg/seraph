@@ -454,11 +454,16 @@ struct Signing<'a>
 impl Signing<'_>
 {
     /// `spec` packed through the packer with the interpreters
-    /// `interpreters`, signed by the build's key; and its seal's root.
-    fn pack_in(&self, spec: &AppSpec, interpreters: &dyn Interpreters)
-    -> Result<(Packed, Vec<u8>)>
+    /// `interpreters`, its seal laid out as `layout` says, signed by the
+    /// build's key; and its seal's root.
+    fn pack_in(
+        &self,
+        spec: &AppSpec,
+        layout: Layout,
+        interpreters: &dyn Interpreters,
+    ) -> Result<(Packed, Vec<u8>)>
     {
-        let packed = pack(spec, Layout::Fit, interpreters, &|body| {
+        let packed = pack(spec, layout, interpreters, &|body| {
             sign_seal(self.signer, body, &spec.identifier)
         })?;
         let root = signing::body_of(&packed.seal)?.to_vec();
@@ -638,7 +643,17 @@ fn fixtures_set(signing: &Signing<'_>, body: &[u8], leader: &[u8]) -> Result<Pac
     ];
     for spec in &specs
     {
-        let (mut packed, root) = signing.pack_in(spec, &apps)?;
+        // The second app's seal lists its files in sub-listings, so a create
+        // of its programs reads a line from one.
+        let layout = if spec.identifier == catalogue::SECOND_APP
+        {
+            Layout::Listings
+        }
+        else
+        {
+            Layout::Fit
+        };
+        let (mut packed, root) = signing.pack_in(spec, layout, &apps)?;
         apps.add(&packed, &root);
         if spec.identifier == catalogue::LEADER_APP
         {
@@ -661,7 +676,10 @@ const SCRIPT: &[u8] = b"#!test.seraph.interp run\nexit 0\n";
 /// The composition set: an app exporting the command name the identity app
 /// exports in the fixtures set, and a row naming the identity app's
 /// identifier and seal under another root pin, with that seal's directory
-/// in this set's store.
+/// in this set's store. That pin is the machine test root's when the
+/// identity holds one, which a session given the test statement trusts, so
+/// the row reaches the first-root rule; otherwise [`other_pin`], whose row
+/// the view service refuses as of a root its tree does not trust.
 ///
 /// # Errors
 ///
@@ -670,7 +688,7 @@ fn composition_set(signing: &Signing<'_>, body: &[u8], fixtures: &PackedSet) -> 
 {
     let mut set = PackedSet::new();
     let twin = one_entry_app(catalogue::COMMAND_TWIN_APP, catalogue::IDENTITY_ENTRY, body);
-    let (packed, _) = signing.pack_in(&twin, &super::NoInterpreters)?;
+    let (packed, _) = signing.pack_in(&twin, Layout::Fit, &super::NoInterpreters)?;
     set.push(packed, signing.pin);
     let identity = fixtures
         .store
@@ -678,7 +696,11 @@ fn composition_set(signing: &Signing<'_>, body: &[u8], fixtures: &PackedSet) -> 
         .find(|packed| packed.identifier == catalogue::IDENTITY_APP)
         .context("the fixtures set holds the identity app")?
         .clone();
-    set.push(identity, other_pin());
+    let second = signing
+        .signer
+        .machine_root_key()
+        .map_or_else(other_pin, objsig::enrol::pin);
+    set.push(identity, second);
     Ok(set)
 }
 
@@ -719,7 +741,7 @@ const NESTED_APP: (&str, &str) = ("test.seraph.nested", "nested");
 /// The asks and declarations of the programs set's test apps: each app's
 /// identifier, its entry's name, and what the entry requests; an app that
 /// declares names [`SHARED_GROUP`].
-const REQUESTERS: [(&str, &str, Requests); 10] = [
+const REQUESTERS: [(&str, &str, Requests); 11] = [
     ("test.seraph.asks.none", "none", Requests::NONE),
     (
         "test.seraph.asks.files",
@@ -775,6 +797,14 @@ const REQUESTERS: [(&str, &str, Requests); 10] = [
         "commands",
         Requests {
             asks: Some("commands runtime"),
+            ..Requests::NONE
+        },
+    ),
+    (
+        "test.seraph.asks.volume",
+        "volume",
+        Requests {
+            asks: Some("volume:media"),
             ..Requests::NONE
         },
     ),
@@ -849,7 +879,11 @@ fn large_tree(packed: &Packed, file: &str) -> Result<String>
 /// Those of the packer; when the packed app lacks [`LARGE_FILE`].
 fn broken_library(signing: &Signing<'_>, identifier: &str, broken: BrokenFile) -> Result<Packed>
 {
-    let (mut packed, _) = signing.pack_in(&library_app(identifier), &super::NoInterpreters)?;
+    let (mut packed, _) = signing.pack_in(
+        &library_app(identifier),
+        Layout::Fit,
+        &super::NoInterpreters,
+    )?;
     break_file(&mut packed, LARGE_FILE, broken)?;
     Ok(packed)
 }
@@ -916,7 +950,7 @@ fn broken_app(signing: &Signing<'_>, body: &[u8]) -> Result<Packed>
             data(BROKEN_SHORT, pattern(LARGE_LEN, 3)),
         ],
     );
-    let (mut packed, _) = signing.pack_in(&spec, &super::NoInterpreters)?;
+    let (mut packed, _) = signing.pack_in(&spec, Layout::Fit, &super::NoInterpreters)?;
     break_file(&mut packed, BROKEN_CHANGED, BrokenFile::Changed)?;
     break_file(&mut packed, BROKEN_SHORT, BrokenFile::Short)?;
     break_file(&mut packed, UNNAMED_FILE, BrokenFile::Unnamed)?;
@@ -971,7 +1005,7 @@ fn programs_set(signing: &Signing<'_>, body: &[u8]) -> Result<PackedSet>
     let mut set = PackedSet::new();
     let mut library = library_app(LIBRARY_APP);
     library.files.push(data(TIMED_FILE, pattern(TIMED_LEN, 4)));
-    let (packed, _) = signing.pack_in(&library, &super::NoInterpreters)?;
+    let (packed, _) = signing.pack_in(&library, Layout::Fit, &super::NoInterpreters)?;
     set.push(packed, signing.pin);
     for (identifier, broken) in BROKEN_LIBRARIES
     {
@@ -994,14 +1028,14 @@ fn programs_set(signing: &Signing<'_>, body: &[u8]) -> Result<PackedSet>
             &[]
         };
         let spec = test_app(identifier, groups, &[requester], vec![program(&exec, body)]);
-        let (packed, _) = signing.pack_in(&spec, &super::NoInterpreters)?;
+        let (packed, _) = signing.pack_in(&spec, Layout::Fit, &super::NoInterpreters)?;
         set.push(packed, signing.pin);
     }
     let (identifier, name) = NESTED_APP;
     let exec = format!("bin/{name}");
     let nested = entry(name, &exec, Presents::Terminal);
     let spec = test_app(identifier, &[], &[nested], vec![program(&exec, body)]);
-    let (packed, _) = signing.pack_in(&spec, &super::NoInterpreters)?;
+    let (packed, _) = signing.pack_in(&spec, Layout::Fit, &super::NoInterpreters)?;
     set.push(packed, signing.pin);
     set.push(
         broken_app(signing, body).context("the broken-data app")?,

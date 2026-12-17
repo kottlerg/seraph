@@ -6,10 +6,14 @@
 //! The launch checks: usertest, the leader of its session, launches the
 //! programs set's launch apps (`test.seraph.asks.*`, `test.seraph.declares.*`)
 //! through the view service and checks each child's view, then the refusals
-//! of a launch and of a job.
+//! of a launch and of a job, then the referrals of a launch beyond its job's
+//! ceiling, which usertest answers as the leader, then the volume usertest
+//! places under `/volumes` and the launches that name it.
 //! The cases follow programs/usertest/README.md § Launch views.
 
-use ipc::viewd_labels::{self, Paths, ResolveAnswer};
+use ipc::viewd_labels::{
+    self, Paths, ReferralAnswer, ReferralsRequest, ResolveAnswer, TicketRequest,
+};
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, procmgr_process_state, viewd_errors};
 use std::os::seraph::process::{ArgvEnvCap, ChildExt};
 use std::os::seraph::{current_ipc_buf, startup_info};
@@ -237,20 +241,13 @@ struct Refusal
 const REFUSAL_CEILING: [&str; 1] = ["/temp"];
 
 /// The refusals of an app's launch, in order.
-const REFUSALS: [Refusal; 10] = [
+const REFUSALS: [Refusal; 9] = [
     Refusal {
         what: "launch refused: not asked",
         identifier: "test.seraph.asks.none",
         paths: &["/files"],
         cwd: None,
         code: viewd_errors::NOT_ASKED,
-    },
-    Refusal {
-        what: "launch refused: beyond the ceiling",
-        identifier: "test.seraph.asks.files",
-        paths: &["/files"],
-        cwd: None,
-        code: viewd_errors::BEYOND_CEILING,
     },
     Refusal {
         what: "launch refused: unknown path",
@@ -339,6 +336,8 @@ pub fn check() -> usize
     }
     failed
         .saturating_add(check_refusals(resolver))
+        .saturating_add(check_referrals(resolver))
+        .saturating_add(check_volumes(resolver))
         .saturating_add(crate::inherit::check(resolver))
 }
 
@@ -735,7 +734,46 @@ fn launch_and_run(
         let verdict = second_launch(resolver, job, launch);
         *failed = failed.saturating_add(report("launch: a job's second leader launch", verdict));
     }
+    if launch.identifier == SCOPED
+    {
+        let verdict = system_root(handle, launch.identifier);
+        *failed = failed.saturating_add(report("launch: a launched app's root scope", verdict));
+    }
     run(handle)
+}
+
+/// The launch whose child's identity [`system_root`] checks.
+const SCOPED: &str = "test.seraph.asks.none";
+
+/// `QUERY_IDENTITY` of the launched child `handle` names, created from the
+/// app `identifier` of the programs set, which the build root seals: procmgr
+/// answers its record with the system scope, the boot store's, and the
+/// root's label (services/procmgr/docs/ipc-interface.md § Label 40:
+/// `QUERY_IDENTITY`).
+fn system_root(handle: u64, identifier: &str) -> Result<(), String>
+{
+    let query = IpcMessage::builder(procmgr_labels::QUERY_IDENTITY)
+        .word(0, procmgr_labels::IDENTITY_OF_APP)
+        .build();
+    let reply = ipc_call(handle, &query, "QUERY_IDENTITY")?;
+    delete_caps(&reply);
+    if reply.label != procmgr_errors::SUCCESS
+    {
+        return Err(format!("QUERY_IDENTITY replied {:#x}", reply.label));
+    }
+    match procmgr_labels::IdentityAnswer::decode(&reply)
+    {
+        Some(procmgr_labels::IdentityAnswer::Recorded(record))
+            if record.identifier == identifier.as_bytes()
+                && record.root.scope == procmgr_labels::TRUST_SCOPE_SYSTEM
+                && !record.root.label.is_empty() =>
+        {
+            Ok(())
+        }
+        answer => Err(format!(
+            "QUERY_IDENTITY answered {answer:?}, not {identifier} under a system root"
+        )),
+    }
 }
 
 /// Create a second child of `launch`'s entry and launch it into `job`, whose
@@ -881,4 +919,665 @@ fn unknown_job_path(resolver: u64) -> Result<(), String>
             Err("a job badge was made".to_string())
         }
     }
+}
+
+/// The launch app the referral checks launch: its entry, `files`, asks
+/// `files`, which a job of the ceiling [`REFUSAL_CEILING`] does not hold.
+const REFERRED_APP: &str = "test.seraph.asks.files";
+
+/// How long a check waits for a signal the view service sends at once.
+const SIGNAL_WAIT_MS: u64 = 2000;
+
+/// The referrals: a job of the ceiling [`REFUSAL_CEILING`] launches
+/// [`REFERRED_APP`] naming `/files` again and again, and usertest, the
+/// leader, answers on its resolver.
+fn check_referrals(resolver: u64) -> usize
+{
+    let stray = report(
+        "referral: a stray cap, or a signal that can wait, is refused and deleted",
+        stray_caps(resolver),
+    );
+    let setup = paths_of(&REFUSAL_CEILING).and_then(|ceiling| {
+        let job = job_badge(resolver, &ceiling)?
+            .map_err(|code| format!("JOB_BADGE replied {code:#x}"))?;
+        match (notification(), notification())
+        {
+            (Some(leader), Some(launcher)) => Ok((job, leader, launcher)),
+            (leader, launcher) =>
+            {
+                for cap in [Some(job), leader, launcher].into_iter().flatten()
+                {
+                    let _ = syscall::cap_delete(cap);
+                }
+                Err("a Notification was not made".to_string())
+            }
+        }
+    });
+    let (job, leader, launcher) = match setup
+    {
+        Ok(setup) => setup,
+        Err(reason) =>
+        {
+            return stray.saturating_add(report("referral: the job and the signals", Err(reason)));
+        }
+    };
+    let mut children = Vec::new();
+    let mut failed = stray.saturating_add(report(
+        "referral: the leader reads and refuses a launch beyond the ceiling",
+        refused_referral(resolver, job, (leader, launcher), &mut children),
+    ));
+    let (quota, timeout) = queued_referrals(resolver, job, launcher, &mut children);
+    failed = failed
+        .saturating_add(report("referral: a job past its ticket quota", quota))
+        .saturating_add(report(
+            "referral: an unanswered referral times out",
+            timeout,
+        ));
+    for handle in children
+    {
+        destroy(handle);
+    }
+    for cap in [job, leader, launcher]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    failed
+}
+
+/// The requests [`stray_caps`] sends: each with the cap it carries, a copy
+/// of the Notification at its rights, the code the view service answers,
+/// and its name.
+const STRAY_CASES: [(u64, u64, &str); 3] = [
+    (
+        syscall::RIGHTS_NTF_NOTIFY,
+        viewd_errors::INVALID_ARGUMENT,
+        "REFERRAL_NEXT",
+    ),
+    (
+        syscall::RIGHTS_NTF_NOTIFY,
+        ipc::gate::REQUEST_REFUSED,
+        "RESOLVE_COMMAND",
+    ),
+    (
+        syscall::RIGHTS_NTF_NOTIFY | syscall::RIGHTS_NTF_WAIT,
+        viewd_errors::INVALID_ARGUMENT,
+        "REFERRAL_WATCH",
+    ),
+];
+
+/// The leader sends on `resolver` requests carrying a cap the view service
+/// does not keep, a copy of a new Notification: a `REFERRAL_NEXT`, whose
+/// verb takes none, which the decoder refuses; a `RESOLVE_COMMAND`, whose
+/// row takes none, which the gate refuses; and a `REFERRAL_WATCH` whose
+/// signal also carries the wait right. Each is refused, and the view service
+/// deleted the copy: the Notification's own cap is its sole reference again.
+fn stray_caps(resolver: u64) -> Result<(), String>
+{
+    let notification = notification().ok_or("a Notification was not made")?;
+    let mut outcome = Ok(());
+    for (rights, want, what) in STRAY_CASES
+    {
+        outcome = stray_cap(resolver, notification, rights, what)
+            .and_then(|code| expect(code, want))
+            .and_then(|()| {
+                (syscall::cap_info(notification, syscall::CAP_INFO_SOLE_REFERENCE) == Ok(1))
+                    .then_some(())
+                    .ok_or_else(|| "the view service kept the cap".to_string())
+            })
+            .map_err(|reason| format!("{what} with a stray cap: {reason}"));
+        if outcome.is_err()
+        {
+            break;
+        }
+    }
+    let _ = syscall::cap_delete(notification);
+    outcome
+}
+
+/// Send the request `what` of [`STRAY_CASES`] on `resolver`, carrying a
+/// copy of `notification` at `rights`: the code the view service answers.
+#[inline(never)]
+fn stray_cap(resolver: u64, notification: u64, rights: u64, what: &str) -> Result<u64, String>
+{
+    let mut msg = match what
+    {
+        "RESOLVE_COMMAND" => viewd_labels::resolve_message(b"stray")
+            .ok_or_else(|| "the request does not encode".to_string())?,
+        "REFERRAL_WATCH" => viewd_labels::referrals_message(ReferralsRequest::Watch { signal: 0 }),
+        _ => viewd_labels::referrals_message(ReferralsRequest::Next { after: 0 }),
+    };
+    let copy = syscall::cap_derive(notification, rights)
+        .map_err(|e| format!("copying the Notification failed ({e})"))?;
+    msg.replace_caps(&[copy]);
+    let reply = ipc_call(resolver, &msg, what)?;
+    delete_caps(&reply);
+    Ok(reply.label)
+}
+
+/// A new Notification, at every right.
+fn notification() -> Option<u64>
+{
+    std::os::seraph::object_slab_retype(std::os::seraph::NOTIFICATION_RETYPE_BYTES, |slab| {
+        syscall::cap_create_notification(slab).ok()
+    })
+}
+
+/// A copy of `notification` that signals it alone.
+fn signal_of(notification: u64) -> Result<u64, String>
+{
+    syscall::cap_derive(notification, syscall::RIGHTS_NTF_NOTIFY)
+        .map_err(|e| format!("copying a signal failed ({e})"))
+}
+
+/// Whether the view service signalled `notification` within
+/// [`SIGNAL_WAIT_MS`].
+fn signalled(notification: u64, whose: &str) -> Result<(), String>
+{
+    match syscall::notification_wait_timeout(notification, SIGNAL_WAIT_MS)
+    {
+        Ok(bits) if bits & viewd_labels::REFERRAL_SIGNALLED != 0 => Ok(()),
+        Ok(bits) => Err(format!("{whose}'s signal carried {bits:#x}")),
+        Err(e) => Err(format!("waiting on {whose}'s signal failed ({e})")),
+    }
+}
+
+/// Create a child of [`REFERRED_APP`], kept in `children`, and launch it
+/// into `job` naming `/files`: the ticket of the `PENDING` the view service
+/// answers.
+fn refer(resolver: u64, job: u64, children: &mut Vec<u64>) -> Result<u64, String>
+{
+    let paths = paths_of(&["/files"])?;
+    let handle = create_app(resolver, REFERRED_APP, &["view"])?;
+    children.push(handle);
+    let copy = syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND_GRANT)
+        .map_err(|e| format!("copying the launcher handle failed ({e})"))?;
+    let Some(msg) = viewd_labels::launch_view_message(&paths, None, copy)
+    else
+    {
+        let _ = syscall::cap_delete(copy);
+        return Err("the launch does not encode".to_string());
+    };
+    let reply = ipc_call(job, &msg, "LAUNCH_VIEW")?;
+    delete_caps(&reply);
+    viewd_labels::pending_ticket(&reply)
+        .ok_or_else(|| format!("LAUNCH_VIEW replied {:#x}, not a ticket", reply.label))
+}
+
+/// Send `REFERRALS` `request` on `resolver`: the code the view service
+/// answers.
+#[inline(never)]
+fn referrals(resolver: u64, request: ReferralsRequest) -> Result<u64, String>
+{
+    let reply = ipc_call(
+        resolver,
+        &viewd_labels::referrals_message(request),
+        "REFERRALS",
+    )?;
+    delete_caps(&reply);
+    Ok(reply.label)
+}
+
+/// Read the first pending referral on `resolver` (`REFERRAL_NEXT`): it is
+/// `ticket`'s, of [`REFERRED_APP`] asking `/files` read-write alone.
+#[inline(never)]
+fn next_is(resolver: u64, ticket: u64) -> Result<(), String>
+{
+    let next = ipc_call(
+        resolver,
+        &viewd_labels::referrals_message(ReferralsRequest::Next { after: 0 }),
+        "REFERRALS",
+    )?;
+    delete_caps(&next);
+    let read = ReferralAnswer::from_reply(&next).is_some_and(|answer| {
+        answer.ticket == ticket
+            && answer.read_write == viewd_labels::REFERRED_FILES
+            && answer.read_only == 0
+            && answer.identifier == REFERRED_APP.as_bytes()
+            && answer.entry == b"files"
+    });
+    if read
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(format!(
+            "REFERRALS NEXT replied {:#x}, not the referral of {ticket}",
+            next.label
+        ))
+    }
+}
+
+/// Send `TICKET` of `ticket` on `job`, with a signal of `notification`
+/// when it names one: the code the view service answers.
+fn ticket(job: u64, ticket: u64, notification: Option<u64>) -> Result<u64, String>
+{
+    let signal = notification.map(signal_of).transpose()?;
+    let reply = ipc_call(
+        job,
+        &viewd_labels::ticket_message(TicketRequest { ticket, signal }),
+        "TICKET",
+    )?;
+    delete_caps(&reply);
+    Ok(reply.label)
+}
+
+/// The leader watches its referrals with `leader`'s signal, is signalled
+/// for a launch beyond the ceiling, reads it, and refuses it; the launcher,
+/// which read its ticket pending with `launcher`'s signal, is signalled and
+/// reads the refusal once.
+fn refused_referral(
+    resolver: u64,
+    job: u64,
+    (leader, launcher): (u64, u64),
+    children: &mut Vec<u64>,
+) -> Result<(), String>
+{
+    let watch = ReferralsRequest::Watch {
+        signal: signal_of(leader)?,
+    };
+    expect(referrals(resolver, watch)?, viewd_errors::SUCCESS)?;
+    let referred = refer(resolver, job, children)?;
+    signalled(leader, "the leader")?;
+    next_is(resolver, referred)?;
+    expect(
+        ticket(job, referred, Some(launcher))?,
+        viewd_errors::PENDING,
+    )?;
+    let refuse = ReferralsRequest::Refuse { ticket: referred };
+    expect(referrals(resolver, refuse)?, viewd_errors::SUCCESS)?;
+    signalled(launcher, "the launcher")?;
+    expect(ticket(job, referred, None)?, viewd_errors::REFERRAL_REFUSED)?;
+    expect(ticket(job, referred, None)?, viewd_errors::NOT_FOUND)?;
+    expect(referrals(resolver, refuse)?, viewd_errors::NOT_FOUND)
+}
+
+/// Fill `job`'s quota of tickets, the first read pending with
+/// `launcher`'s signal: one more launch is refused `REFERRALS_FULL`, a
+/// ticket is not read on another job's badge, and the first, unanswered,
+/// ends timed out once its timeout has passed, signalling `launcher` as
+/// it is read. The quota's verdict, then the timeout's.
+fn queued_referrals(
+    resolver: u64,
+    job: u64,
+    launcher: u64,
+    children: &mut Vec<u64>,
+) -> (Result<(), String>, Result<(), String>)
+{
+    let first = match refer(resolver, job, children)
+    {
+        Ok(first) => first,
+        Err(reason) => return (Err(reason.clone()), Err(reason)),
+    };
+    let queued = Instant::now();
+    let quota = (|| {
+        expect(ticket(job, first, Some(launcher))?, viewd_errors::PENDING)?;
+        for _ in 1..viewd_labels::REFERRALS_PER_JOB
+        {
+            refer(resolver, job, children)?;
+        }
+        let paths = paths_of(&["/files"])?;
+        let handle = create_app(resolver, REFERRED_APP, &["view"])?;
+        children.push(handle);
+        expect(
+            launch_view(job, (&paths, None), handle)?,
+            viewd_errors::REFERRALS_FULL,
+        )?;
+        let other = job_badge(resolver, &paths_of(&REFUSAL_CEILING)?)?
+            .map_err(|code| format!("JOB_BADGE replied {code:#x}"))?;
+        let elsewhere = ticket(other, first, None);
+        let _ = syscall::cap_delete(other);
+        expect(elsewhere?, viewd_errors::NOT_FOUND)
+    })();
+    let timeout = (|| {
+        // The view service keeps no timer: the launcher waits out the
+        // timeout on its signal, then reads the end.
+        let bound = Duration::from_millis(viewd_labels::REFERRAL_TIMEOUT_MS);
+        while queued.elapsed() <= bound
+        {
+            let left = bound.saturating_sub(queued.elapsed());
+            let wait = u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1);
+            let _ = syscall::notification_wait_timeout(launcher, wait);
+        }
+        expect(ticket(job, first, None)?, viewd_errors::REFERRAL_TIMED_OUT)?;
+        signalled(launcher, "the launcher")
+    })();
+    (quota, timeout)
+}
+
+/// The name usertest places its volume at, which `test.seraph.asks.volume`
+/// asks (`volume:media`).
+const VOLUME: &str = "media";
+
+/// The directory usertest makes in `/temp` and places as its volume, by its
+/// path below the root.
+const VOLUME_DIR: &str = "temp/usertest-volume";
+
+/// The file usertest writes in its volume before placing it, and its bytes.
+const VOLUME_FILE: (&str, &[u8]) = ("placed", b"a placed volume");
+
+/// The launches that succeed once the volume is placed, in order.
+const VOLUME_LAUNCHES: [Launch; 3] = [
+    Launch {
+        identifier: "test.seraph.asks.volume",
+        ceiling: &["/volumes/media"],
+        paths: &["/volumes/media"],
+        cwd: None,
+        checks: &[
+            "lists:/:apps,volumes,self",
+            "lists:/volumes:media",
+            "lists:/volumes/media:placed",
+            "writable:/volumes/media",
+        ],
+        again: false,
+    },
+    Launch {
+        identifier: "test.seraph.asks.none",
+        ceiling: &[],
+        paths: &[],
+        cwd: None,
+        checks: &[
+            "lists:/:apps,self",
+            "notfound:/volumes",
+            "notfound:/volumes/media",
+        ],
+        again: false,
+    },
+    Launch {
+        identifier: "test.seraph.asks.namespace-read",
+        ceiling: &["/"],
+        paths: &["/"],
+        cwd: None,
+        checks: &["lists:/volumes:media", "readonly:/volumes/media"],
+        again: false,
+    },
+];
+
+/// The refusals of a launch naming a volume, on a job of the ceiling
+/// [`REFUSAL_CEILING`].
+const VOLUME_REFUSALS: [Refusal; 2] = [
+    Refusal {
+        what: "launch refused: a volume the session has not placed",
+        identifier: "test.seraph.asks.volume",
+        paths: &["/volumes/absent"],
+        cwd: None,
+        code: viewd_errors::NOT_IN_VIEW,
+    },
+    Refusal {
+        what: "launch refused: a volume not asked",
+        identifier: "test.seraph.asks.none",
+        paths: &["/volumes/media"],
+        cwd: None,
+        code: viewd_errors::NOT_ASKED,
+    },
+];
+
+/// The names `ADD_VOLUME` refuses `INVALID_ARGUMENT`, each with its case.
+const INVALID_VOLUME_NAMES: [(&str, &str); 4] = [
+    ("volume refused: an empty name", ""),
+    ("volume refused: the name .", "."),
+    ("volume refused: the name ..", ".."),
+    ("volume refused: a name holding a separator", "media/card"),
+];
+
+/// The volumes: usertest, the leader, mints a placer on its resolver and
+/// places a directory it made in `/temp` at `/volumes/media`, after the
+/// refusals of a name and a root; then launches name the volume.
+fn check_volumes(resolver: u64) -> usize
+{
+    let setup = volume_placer(resolver).and_then(|placer| match volume_dir()
+    {
+        Ok(dir) => Ok((placer, dir)),
+        Err(reason) =>
+        {
+            let _ = syscall::cap_delete(placer);
+            Err(reason)
+        }
+    });
+    let (placer, dir) = match setup
+    {
+        Ok(setup) => setup,
+        Err(reason) => return report("volume: the placer and the directory", Err(reason)),
+    };
+    let mut failed = 0usize;
+    for (what, name) in INVALID_VOLUME_NAMES
+    {
+        let verdict = add_volume(placer, name.as_bytes(), Some(dir))
+            .and_then(|code| expect(code, viewd_errors::INVALID_ARGUMENT));
+        failed = failed.saturating_add(report(what, verdict));
+    }
+    failed = failed
+        .saturating_add(report(
+            "volume refused: a root that is no endpoint",
+            not_an_endpoint(placer),
+        ))
+        .saturating_add(report(
+            "volume refused: a request but ADD_VOLUME on a placer",
+            wrong_label(placer),
+        ));
+    let added = add_volume(placer, VOLUME.as_bytes(), Some(dir))
+        .and_then(|code| expect(code, viewd_errors::SUCCESS))
+        .and_then(|()| session_volume());
+    let held = added.is_ok();
+    failed = failed.saturating_add(report("volume: ADD_VOLUME places a root", added));
+    if held
+    {
+        let again = add_volume(placer, VOLUME.as_bytes(), Some(dir))
+            .and_then(|code| expect(code, viewd_errors::ALREADY_PLACED));
+        failed = failed
+            .saturating_add(report("volume refused: a name already placed", again))
+            .saturating_add(volume_launches(resolver));
+    }
+    for cap in [placer, dir]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    failed
+}
+
+/// Mint a volume placer on `resolver`, the leader's (`VOLUME_PLACER`).
+fn volume_placer(resolver: u64) -> Result<u64, String>
+{
+    let reply = ipc_call(
+        resolver,
+        &IpcMessage::new(viewd_labels::VOLUME_PLACER),
+        "VOLUME_PLACER",
+    )?;
+    match (reply.label, reply.caps())
+    {
+        (viewd_errors::SUCCESS, &[placer]) => Ok(placer),
+        (label, caps) =>
+        {
+            delete_caps(&reply);
+            Err(format!(
+                "VOLUME_PLACER replied {label:#x} with {} caps",
+                caps.len()
+            ))
+        }
+    }
+}
+
+/// Make [`VOLUME_DIR`] with [`VOLUME_FILE`] in it: a node cap on it.
+fn volume_dir() -> Result<u64, String>
+{
+    let path = format!("/{VOLUME_DIR}");
+    std::fs::create_dir(&path).map_err(|e| format!("{path} not made: {e}"))?;
+    let (name, bytes) = VOLUME_FILE;
+    std::fs::write(format!("{path}/{name}"), bytes)
+        .map_err(|e| format!("{path}/{name} not written: {e}"))?;
+    std::os::seraph::namespace_lookup_dir(std::os::seraph::root_dir_cap(), VOLUME_DIR, 0xFFFF)
+        .map_err(|e| format!("{path} not walked to: {e}"))
+}
+
+/// Send `ADD_VOLUME` of `name` on `placer`, carrying a copy of `root`,
+/// or a Notification when `root` is `None`: the code the view service
+/// answers. An empty name is sent as a name block of length 0.
+#[inline(never)]
+fn add_volume(placer: u64, name: &[u8], root: Option<u64>) -> Result<u64, String>
+{
+    let cap = match root
+    {
+        Some(root) => syscall::cap_derive(root, syscall::RIGHTS_EP_SEND_GRANT)
+            .map_err(|e| format!("copying the root failed ({e})"))?,
+        None => notification().ok_or_else(|| "a Notification was not made".to_string())?,
+    };
+    let builder = IpcMessage::builder(viewd_labels::ADD_VOLUME).word(0, name.len() as u64);
+    let builder = if name.is_empty()
+    {
+        builder.word(1, 0)
+    }
+    else
+    {
+        builder.bytes(1, name)
+    };
+    let reply = ipc_call(placer, &builder.cap(cap).build(), "ADD_VOLUME")?;
+    delete_caps(&reply);
+    Ok(reply.label)
+}
+
+/// `ADD_VOLUME` with a Notification for its root is refused
+/// `INVALID_ARGUMENT`.
+fn not_an_endpoint(placer: u64) -> Result<(), String>
+{
+    expect(
+        add_volume(placer, b"notification", None)?,
+        viewd_errors::INVALID_ARGUMENT,
+    )
+}
+
+/// `VOLUME_PLACER` and `REFERRALS` sent on `placer` are refused by the
+/// request gate as of the wrong kind.
+fn wrong_label(placer: u64) -> Result<(), String>
+{
+    wrong_kind(placer, &IpcMessage::new(viewd_labels::VOLUME_PLACER))?;
+    wrong_kind(
+        placer,
+        &viewd_labels::referrals_message(ReferralsRequest::Next { after: 0 }),
+    )
+}
+
+/// `msg` sent on `placer` is refused by the request gate as of the wrong
+/// kind.
+#[inline(never)]
+fn wrong_kind(placer: u64, msg: &IpcMessage) -> Result<(), String>
+{
+    let reply = ipc_call(placer, msg, "a request on the placer")?;
+    delete_caps(&reply);
+    if reply.label == ipc::gate::REQUEST_REFUSED
+        && reply.word(0) == ipc::gate::Refusal::WrongKind.code()
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(format!(
+            "label {:#x} replied {:#x} {:#x}, not refused as of the wrong kind",
+            msg.label,
+            reply.label,
+            reply.word(0)
+        ))
+    }
+}
+
+/// The session view lists the volume, and reads [`VOLUME_FILE`] in it.
+fn session_volume() -> Result<(), String>
+{
+    let listed = std::fs::read_dir("/volumes")
+        .map_err(|e| format!("/volumes not read: {e}"))?
+        .any(|entry| entry.is_ok_and(|entry| entry.file_name() == VOLUME));
+    if !listed
+    {
+        return Err(format!("/volumes does not list {VOLUME}"));
+    }
+    let (name, bytes) = VOLUME_FILE;
+    let path = format!("/volumes/{VOLUME}/{name}");
+    match std::fs::read(&path)
+    {
+        Ok(read) if read == bytes => Ok(()),
+        Ok(read) => Err(format!("{path} reads {read:?}")),
+        Err(e) => Err(format!("{path} not read: {e}")),
+    }
+}
+
+/// The launches that name the placed volume: [`VOLUME_LAUNCHES`], then
+/// [`VOLUME_REFUSALS`] on one job of the ceiling [`REFUSAL_CEILING`], then
+/// the referral of the volume beyond that ceiling. The count of failed
+/// cases.
+fn volume_launches(resolver: u64) -> usize
+{
+    let mut failed = 0usize;
+    for launch in &VOLUME_LAUNCHES
+    {
+        let what = format!("launch {} {}", launch.identifier, launch.paths.join(","));
+        let verdict = succeeds(resolver, launch, &mut failed);
+        failed = failed.saturating_add(report(&what, verdict));
+    }
+    let job = paths_of(&REFUSAL_CEILING).and_then(|ceiling| {
+        job_badge(resolver, &ceiling)?.map_err(|code| format!("JOB_BADGE replied {code:#x}"))
+    });
+    let job = match job
+    {
+        Ok(job) => job,
+        Err(reason) =>
+        {
+            return failed.saturating_add(report("volume launches: the job", Err(reason)));
+        }
+    };
+    for refusal in &VOLUME_REFUSALS
+    {
+        failed = failed.saturating_add(report(refusal.what, refused(resolver, job, refusal)));
+    }
+    failed = failed.saturating_add(report(
+        "referral: a volume beyond the ceiling",
+        volume_referral(resolver, job),
+    ));
+    let _ = syscall::cap_delete(job);
+    failed
+}
+
+/// Launch `test.seraph.asks.volume` naming the volume into `job`, whose
+/// ceiling does not hold it: the launch answers `PENDING`, the leader reads
+/// the referral with the volume's bit read-write, its index 0 as the
+/// session's first volume, and refuses it.
+fn volume_referral(resolver: u64, job: u64) -> Result<(), String>
+{
+    let paths = paths_of(&["/volumes/media"])?;
+    let handle = create_app(resolver, "test.seraph.asks.volume", &["view"])?;
+    let verdict = (|| {
+        let copy = syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND_GRANT)
+            .map_err(|e| format!("copying the launcher handle failed ({e})"))?;
+        let Some(msg) = viewd_labels::launch_view_message(&paths, None, copy)
+        else
+        {
+            let _ = syscall::cap_delete(copy);
+            return Err("the launch does not encode".to_string());
+        };
+        let reply = ipc_call(job, &msg, "LAUNCH_VIEW")?;
+        delete_caps(&reply);
+        let referred = viewd_labels::pending_ticket(&reply)
+            .ok_or_else(|| format!("LAUNCH_VIEW replied {:#x}, not a ticket", reply.label))?;
+        let after = referred.saturating_sub(1);
+        let next = ipc_call(
+            resolver,
+            &viewd_labels::referrals_message(ReferralsRequest::Next { after }),
+            "REFERRALS",
+        )?;
+        delete_caps(&next);
+        let volume = 1 << viewd_labels::REFERRED_VOLUMES_SHIFT;
+        let read = ReferralAnswer::from_reply(&next).is_some_and(|answer| {
+            answer.ticket == referred && answer.read_write == volume && answer.read_only == 0
+        });
+        let refuse = ReferralsRequest::Refuse { ticket: referred };
+        let refused = referrals(resolver, refuse);
+        if !read
+        {
+            return Err(format!(
+                "REFERRALS NEXT replied {:#x}, not the volume's referral",
+                next.label
+            ));
+        }
+        expect(refused?, viewd_errors::SUCCESS)
+    })();
+    destroy(handle);
+    verdict
 }

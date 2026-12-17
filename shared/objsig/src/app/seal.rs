@@ -32,6 +32,7 @@ use super::{
     put_strings, read_strings, sealed, string, string_len, tree,
 };
 use crate::enrol::Pin;
+use crate::trailer;
 use crate::wire::{Reader, Writer};
 use crate::{EncodeError, Role};
 
@@ -40,6 +41,23 @@ pub const SEAL_TAG: [u8; TAG_LEN] = *b"seraph/seal/v2\0\0";
 
 /// The domain tag of a sub-listing of a seal's lines.
 pub const SEAL_LISTING_TAG: [u8; TAG_LEN] = *b"seraph/seal/lst\0";
+
+/// The longest record a seal's trailer holds: its header, signed attributes
+/// naming a name of at most [`crate::NAME_MAX`] bytes (an identifier is at
+/// most [`ident::IDENTIFIER_MAX`]), the longest chain of certificates, and
+/// the signature.
+const SEAL_RECORD_MAX: usize = trailer::RECORD_HEADER_LEN
+    + crate::attrs::FIXED_LEN
+    + crate::NAME_MAX
+    + trailer::MAX_CERTIFICATES * crate::cert::MAX_LEN
+    + trailer::SIGNATURE_LEN;
+
+/// The longest seal object, root and trailer: a root of [`ROOT_MAX`] bytes
+/// and a trailer of [`trailer::MAX_RECORDS`] records of at most
+/// [`SEAL_RECORD_MAX`] bytes each, about 160 KiB. A longer object is no seal
+/// a verifier admits, so a reader reads no more of one.
+pub const SEAL_OBJECT_MAX: usize =
+    ROOT_MAX + trailer::FOOTER_LEN + trailer::MAX_RECORDS as usize * SEAL_RECORD_MAX;
 
 /// The seal root's flag of a library.
 const LIBRARY: u8 = 1;

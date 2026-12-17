@@ -44,6 +44,17 @@
 //! installer that it names a child of the leader's tree that has not
 //! started, so no call waits on a server the caller chose.
 //!
+//! A launch whose paths lie beyond its job's ceiling is referred to the
+//! leader instead (services/viewd/docs/launch.md § Referrals): the view
+//! service records a ticket (`viewd_compose::referral`) and answers
+//! `PENDING` at once, holding no thread; the leader reads and refuses the
+//! referrals with `REFERRALS` on its resolver, and the launcher reads the
+//! end with `TICKET` on its job badge. A ticket's timeout is seen at the
+//! next touch of the tickets, at the time of [`now_ms`]. The signals the
+//! launchers and the leader hand over are sent and deleted only after the
+//! lock is dropped ([`settle`]), and those of a freed view's or job's
+//! tickets are deleted with them.
+//!
 //! # Locks
 //!
 //! The jobs and views sit under one lock, held for a lookup or a change and
@@ -54,6 +65,7 @@ mod calls;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Instant;
 
 use app_manifest::{Ask, Compat, Declarations, Manifest};
 use ipc::badge::Badge;
@@ -62,9 +74,10 @@ use ipc::viewd_labels::{self as vl, ViewOp};
 use ipc::{IpcMessage, procmgr_labels, viewd_errors};
 use objsig::app::seal::{Callers, Seal};
 use viewd_compose::launch::{
-    self as compose, CwdRefusal, Ends, Freed, Grant, Groups, Holdings, Joined, Launched, Launcher,
-    Lifetime, Own, Posted, Refusal,
+    self as compose, Access, CwdRefusal, Ends, Entry, Freed, Grant, Groups, Holdings, Joined,
+    Launched, Launcher, Lifetime, Own, Posted, Refusal,
 };
+use viewd_compose::referral::{self, Answer, End, Referrals, Released};
 
 use crate::tree::Viewd;
 
@@ -98,6 +111,14 @@ const _: () = assert!(PROCESSES_MAX >= LAUNCH_VIEWS_MAX);
 const EVENTS: u32 = 256;
 
 const _: () = assert!(EVENTS as usize > 2 * (PROCESSES_MAX + JOBS_MAX));
+
+// The tickets' bounds are the protocol's, and a session holds at most a
+// job's quota for each job it holds.
+const _: () = assert!(
+    referral::REFERRALS_PER_JOB == vl::REFERRALS_PER_JOB
+        && referral::REFERRAL_TIMEOUT_MS == vl::REFERRAL_TIMEOUT_MS
+        && referral::REFERRALS_PER_JOB * JOBS_MAX == 64
+);
 
 /// What a launch view holds, as the namespace threads read it.
 pub(crate) struct Served
@@ -166,6 +187,19 @@ struct State
     views: BTreeMap<u32, LaunchView>,
     next_job: u32,
     next_view: u32,
+    /// The launches referred to the leader.
+    referrals: Referrals,
+}
+
+impl State
+{
+    /// Whether the job `job` holds, and the view `view` of it is held:
+    /// the leader's, 0, or a live launch view of the job.
+    fn holds(&self, job: u32, view: u32) -> bool
+    {
+        self.jobs.contains_key(&job)
+            && (view == 0 || self.views.get(&view).is_some_and(|held| held.job == job))
+    }
 }
 
 /// The jobs and launch views of one session.
@@ -205,6 +239,7 @@ impl Launches
                 views: BTreeMap::new(),
                 next_job: 1,
                 next_view: 1,
+                referrals: Referrals::new(),
             }),
             events: OnceLock::new(),
             adopted: OnceLock::new(),
@@ -402,23 +437,61 @@ impl Launches
         }
     }
 
-    /// Free the launch view `serial`, its badge's copies revoked.
+    /// Free the launch view `serial`, its badge's copies revoked and its
+    /// tickets released.
     fn free_view(&self, serial: u32)
     {
-        let freed = self.state().views.remove(&serial);
+        let mut state = self.state();
+        let freed = state.views.remove(&serial);
+        let released = freed
+            .as_ref()
+            .map(|view| state.referrals.free_view(view.job, serial));
+        drop(state);
         if let Some(view) = freed
         {
             revoke(view.badge);
         }
+        settle(released.unwrap_or_default());
+    }
+
+    /// Refer the launch of `identity`'s entry on the badge of job and view
+    /// `badge`, of the entries `referred`: its ticket.
+    ///
+    /// # Errors
+    ///
+    /// `STALE_JOB` when the job or the view has ended since the launch read
+    /// its caller, and `REFERRALS_FULL` when the job holds its quota of
+    /// tickets.
+    fn refer(
+        &self,
+        badge: (u32, u32),
+        referred: Holdings,
+        identity: &calls::Identity,
+    ) -> Result<u64, u64>
+    {
+        let names = (identity.identifier.as_slice(), identity.entry.as_slice());
+        let mut state = self.state();
+        // The drain thread frees a job or a view, and its tickets, under
+        // this lock; one freed while the launch called procmgr gets none.
+        if !state.holds(badge.0, badge.1)
+        {
+            return Err(viewd_errors::STALE_JOB);
+        }
+        let (outcome, released) = state.referrals.refer(badge, referred, names, now_ms());
+        drop(state);
+        settle(released);
+        outcome.map_err(|referral::Full| viewd_errors::REFERRALS_FULL)
     }
 
     /// Free the job `serial` and every launch view in it, each badge's
-    /// copies revoked.
+    /// copies revoked, and its tickets released.
     fn free_job(&self, serial: u32)
     {
         let mut freed = Vec::new();
+        let released;
         {
             let mut state = self.state();
+            released = state.referrals.free_job(serial);
             if let Some(job) = state.jobs.remove(&serial)
             {
                 freed.push(job.badge);
@@ -436,6 +509,7 @@ impl Launches
         {
             revoke(badge);
         }
+        settle(released);
     }
 
     /// An observer of the launch view whose serial `tag` carries was posted
@@ -520,7 +594,6 @@ const fn refusal_code(refusal: &Refusal<'_>) -> u64
         Refusal::Unknown(_) => viewd_errors::INVALID_ARGUMENT,
         Refusal::NotInView(_) => viewd_errors::NOT_IN_VIEW,
         Refusal::NotAsked(_) => viewd_errors::NOT_ASKED,
-        Refusal::BeyondCeiling(_) => viewd_errors::BEYOND_CEILING,
         Refusal::NotDeclared(_) => viewd_errors::NOT_DECLARED,
     }
 }
@@ -538,8 +611,9 @@ pub(crate) fn job_badge(
 ) -> Result<IpcMessage, u64>
 {
     let paths = vl::decode_paths(admitted)?;
-    let ceiling =
-        compose::ceiling(paths.iter(), &viewd.session_holdings()).map_err(|r| refusal_code(&r))?;
+    let volume = |name: &[u8]| viewd.volume_index(name);
+    let ceiling = compose::ceiling(paths.iter(), &viewd.session_holdings(), &volume)
+        .map_err(|r| refusal_code(&r))?;
     let copy = viewd.launches().make_job(request, ceiling)?;
     Ok(IpcMessage::builder(viewd_errors::SUCCESS).cap(copy).build())
 }
@@ -637,9 +711,20 @@ fn owned(viewd: &Viewd, app: usize, declares: Declarations, groups: &[&[u8]])
     Ok(Owned { app, own, groups })
 }
 
+/// What a `LAUNCH_VIEW` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome
+{
+    /// The child's view is installed.
+    Installed,
+    /// The launch was referred to the leader under the ticket.
+    Referred(u64),
+}
+
 /// Answer the `LAUNCH_VIEW` `admitted` on `viewd`'s view: compose the
-/// child's launch view and install it, its job badge minted on `request`.
-/// The launcher handle the request carries is deleted.
+/// child's launch view and install it, its job badge minted on `request`,
+/// or refer the launch to the leader. The launcher handle the request
+/// carries is deleted.
 ///
 /// # Errors
 ///
@@ -649,7 +734,7 @@ pub(crate) fn launch_view(
     admitted: &Admitted<'_, ViewOp>,
     request: u64,
     ipc_buf: *mut u64,
-) -> Result<(), u64>
+) -> Result<Outcome, u64>
 {
     let launcher = admitted.caps().first().copied().unwrap_or(0);
     let outcome = launch(viewd, admitted, (request, launcher), ipc_buf);
@@ -839,6 +924,40 @@ struct Stated<'a>
     groups: Vec<&'a [u8]>,
 }
 
+/// The grant of a child whose app is `identifier` and whose entry states
+/// `stated`, launched by `caller` naming `paths`: kept out of [`launch`],
+/// whose frame would otherwise hold the composition's beside the install's.
+///
+/// # Errors
+///
+/// The code of the first path's `compose::Refusal`.
+#[inline(never)]
+fn composed<'a>(
+    viewd: &Viewd,
+    caller: &Caller,
+    stated: &Stated<'_>,
+    identifier: &[u8],
+    paths: &vl::Paths<'a>,
+) -> Result<compose::Composed<'a>, u64>
+{
+    let asked = Launched {
+        identifier,
+        asks: &stated.asks,
+        declares: stated.declares,
+        tmp: stated.tmp,
+    };
+    let holds_app = |identifier: &[u8]| caller.holds_app(viewd, identifier);
+    let volume = |name: &[u8]| viewd.volume_index(name);
+    let from = Launcher {
+        session: viewd.session(),
+        holdings: &caller.holdings,
+        holds_app: &holds_app,
+        volume: &volume,
+        ceiling: &caller.ceiling,
+    };
+    compose::grant(asked, paths.iter(), from).map_err(|r| refusal_code(&r))
+}
+
 /// The launch of `launcher`'s child on the job badge `admitted` carries,
 /// its badges minted on `request`.
 fn launch(
@@ -846,7 +965,7 @@ fn launch(
     admitted: &Admitted<'_, ViewOp>,
     (request, launcher): (u64, u64),
     ipc_buf: *mut u64,
-) -> Result<(), u64>
+) -> Result<Outcome, u64>
 {
     let request_read = vl::decode_launch(admitted)?;
     let cwd = request_read.cwd.map(launch_cwd).transpose()?;
@@ -873,21 +992,22 @@ fn launch(
     {
         return Err(viewd_errors::LEADER_ONLY);
     }
-    let asked = Launched {
-        identifier: &identity.identifier,
-        asks: &stated.asks,
-        declares: stated.declares,
-        tmp: stated.tmp,
-    };
-    let holds_app = |identifier: &[u8]| caller.holds_app(viewd, identifier);
-    let from = Launcher {
-        session: viewd.session(),
-        holdings: &caller.holdings,
-        holds_app: &holds_app,
-        ceiling: &caller.ceiling,
-    };
-    let composed =
-        compose::grant(asked, request_read.paths.iter(), from).map_err(|r| refusal_code(&r))?;
+    let composed = composed(
+        viewd,
+        &caller,
+        &stated,
+        &identity.identifier,
+        &request_read.paths,
+    )?;
+    // A launch naming an entry beyond the ceiling installs nothing and
+    // holds nothing of the caller's: the leader answers its ticket.
+    if !composed.referred.is_empty()
+    {
+        let badge = (caller.job, badge_names(admitted.identity()).1);
+        return records
+            .refer(badge, composed.referred, &identity)
+            .map(Outcome::Referred);
+    }
     let passed = composed
         .passed
         .iter()
@@ -937,14 +1057,200 @@ fn launch(
             {
                 job.launched = true;
             }
-            Ok(())
+            Ok(Outcome::Installed)
         }
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(Outcome::Installed),
         Err(failed) =>
         {
             records.free_view(serial);
             Err(failed.code)
         }
+    }
+}
+
+/// Answer the `REFERRALS` `admitted` on `viewd`'s view, from the leader:
+/// the reply.
+///
+/// # Errors
+///
+/// As `viewd_labels::REFERRALS` states; the request's cap is deleted on
+/// every path but a kept signal's.
+pub(crate) fn referrals(viewd: &Viewd, admitted: &Admitted<'_, ViewOp>) -> Result<IpcMessage, u64>
+{
+    let request = vl::decode_referrals(admitted).inspect_err(|_| {
+        for &cap in admitted.caps()
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+    })?;
+    let records = viewd.launches();
+    let success = || IpcMessage::builder(viewd_errors::SUCCESS).build();
+    match request
+    {
+        vl::ReferralsRequest::Next { after } =>
+        {
+            // Read before the launches' lock, never held with the volumes'.
+            let placed = viewd.volumes_placed();
+            let mut state = records.state();
+            let (found, released) = state.referrals.next(after, now_ms());
+            let reply = found.and_then(|ticket| {
+                let (read_write, read_only) = masks(&ticket.referred, placed);
+                vl::ReferralAnswer {
+                    ticket: ticket.serial,
+                    read_write,
+                    read_only,
+                    identifier: &ticket.identifier,
+                    entry: &ticket.entry,
+                }
+                .reply()
+            });
+            drop(state);
+            settle(released);
+            reply.ok_or(viewd_errors::NOT_FOUND)
+        }
+        vl::ReferralsRequest::Refuse { ticket } =>
+        {
+            let (refused, released) = records.state().referrals.refuse(ticket, now_ms());
+            settle(released);
+            refused.then(success).ok_or(viewd_errors::NOT_FOUND)
+        }
+        vl::ReferralsRequest::Watch { signal } =>
+        {
+            if !is_signal(signal)
+            {
+                let _ = syscall::cap_delete(signal);
+                return Err(viewd_errors::INVALID_ARGUMENT);
+            }
+            let released = records.state().referrals.watch(signal, now_ms());
+            settle(released);
+            Ok(success())
+        }
+    }
+}
+
+/// Answer the `TICKET` `admitted` on `viewd`'s view, from a launcher: the
+/// reply's code, as `viewd_labels::TICKET` states. The request's signal is
+/// kept while the ticket is pending and deleted on every other path.
+pub(crate) fn ticket(viewd: &Viewd, admitted: &Admitted<'_, ViewOp>) -> u64
+{
+    let request = vl::decode_ticket(admitted);
+    let drop_signal = || {
+        if let Some(signal) = request.signal
+        {
+            let _ = syscall::cap_delete(signal);
+        }
+    };
+    if request.signal.is_some_and(|signal| !is_signal(signal))
+    {
+        drop_signal();
+        return viewd_errors::INVALID_ARGUMENT;
+    }
+    let badge = badge_names(admitted.identity());
+    let mut state = viewd.launches().state();
+    if !state.holds(badge.0, badge.1)
+    {
+        drop(state);
+        drop_signal();
+        return viewd_errors::STALE_JOB;
+    }
+    let (answer, released) = state
+        .referrals
+        .read(badge, request.ticket, request.signal, now_ms());
+    drop(state);
+    settle(released);
+    match answer
+    {
+        None => viewd_errors::NOT_FOUND,
+        Some(Answer::Pending) => viewd_errors::PENDING,
+        Some(Answer::Ended(End::Refused)) => viewd_errors::REFERRAL_REFUSED,
+        Some(Answer::Ended(End::TimedOut)) => viewd_errors::REFERRAL_TIMED_OUT,
+    }
+}
+
+/// Milliseconds on the monotonic clock since the first call, the time the
+/// tickets' deadlines are kept in.
+fn now_ms() -> u64
+{
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let epoch = EPOCH.get_or_init(Instant::now);
+    u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Act on the signals the tickets let go of: send each ended ticket's
+/// launcher its bit and delete its signal, delete each signal no one keeps,
+/// and send the leader's its bit. Called with the state's lock dropped;
+/// each send is a non-blocking syscall, and a signal whose Notification is
+/// gone fails it, which changes nothing.
+fn settle(released: Released)
+{
+    for signal in released.signal
+    {
+        let _ = syscall::notification_send(signal, vl::REFERRAL_SIGNALLED);
+        let _ = syscall::cap_delete(signal);
+    }
+    for cap in released.delete
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    if let Some(leader) = released.leader
+    {
+        let _ = syscall::notification_send(leader, vl::REFERRAL_SIGNALLED);
+    }
+}
+
+/// Whether `cap` is a signal: a capability to a Notification carrying the
+/// notify right alone, so the view service holds no wait on a caller's
+/// Notification.
+fn is_signal(cap: u64) -> bool
+{
+    syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS).is_ok_and(|info| {
+        info >> 32 == u64::from(syscall::CAP_TAG_NOTIFICATION)
+            && info & u64::from(u32::MAX) == syscall::RIGHTS_NTF_NOTIFY
+    })
+}
+
+/// The read-write and read-only `REFERRED_*` masks of `referred`, of a
+/// session holding `placed` volumes: a volume's bit is
+/// `REFERRED_VOLUMES_SHIFT` above its index, set only for one placed.
+fn masks(referred: &Holdings, placed: usize) -> (u64, u64)
+{
+    let mut masks = (0, 0);
+    let mut put = |bit: u64, access: Option<Access>| match access
+    {
+        Some(Access::ReadWrite) => masks.0 |= bit,
+        Some(Access::ReadOnly) => masks.1 |= bit,
+        None =>
+        {}
+    };
+    put(vl::REFERRED_WHOLE, referred.whole());
+    for entry in Entry::ALL
+    {
+        put(referred_bit(entry), referred.access(entry));
+    }
+    let placed = placed.min(vl::VOLUMES_MAX);
+    let held = (1u64 << placed).wrapping_sub(1);
+    let (read_write, read_only) = referred.volumes();
+    masks.0 |= (read_write & held) << vl::REFERRED_VOLUMES_SHIFT;
+    masks.1 |= (read_only & held) << vl::REFERRED_VOLUMES_SHIFT;
+    masks
+}
+
+// A volume's `REFERRED_*` bit lies within the mask `Holdings` keeps it in.
+const _: () = assert!(vl::VOLUMES_MAX <= compose::VOLUMES_HELD_MAX);
+
+/// The `REFERRED_*` bit of `entry`.
+const fn referred_bit(entry: Entry) -> u64
+{
+    match entry
+    {
+        Entry::Apps => vl::REFERRED_APPS,
+        Entry::Commands => vl::REFERRED_COMMANDS,
+        Entry::Files => vl::REFERRED_FILES,
+        Entry::SettingsCommon => vl::REFERRED_SETTINGS_COMMON,
+        Entry::System => vl::REFERRED_SYSTEM,
+        Entry::Programs => vl::REFERRED_PROGRAMS,
+        Entry::Temp => vl::REFERRED_TEMP,
+        Entry::Runtime => vl::REFERRED_RUNTIME,
     }
 }
 

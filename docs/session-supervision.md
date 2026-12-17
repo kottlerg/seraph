@@ -93,10 +93,12 @@ only interface through which a person starts a program:
   charge-only handles of the session-scratch node and the jobs node, the profile's sets and its view
   settings ([services/viewd/README.md](../services/viewd/README.md)). It composes the session view,
   `/apps`, `/commands`, `/files` and `/settings`, its in-memory `/temp`, `/runtime` and the leader's
-  `/scratch`, a read-only `/programs` for a leader that is a program, and a read-only `/system` when
-  the profile sets `view_system`; sessiond installs the view's root as the leader's before the
-  start, and the leader receives the view service's resolver by name (`viewd.resolver`), which
-  carries the right to start jobs. The view service's death hangs up its session (§ Session end).
+  `/scratch`, `/volumes`, a read-only `/programs` for a leader that is a program, and a read-only
+  `/system` when the profile sets `view_system`; sessiond installs the view's root as the leader's
+  before the start, and the leader receives the view service's resolver by name (`viewd.resolver`),
+  which carries the right to start jobs, to read and refuse the launches they refer to it, and to
+  mint a volume placer, which places a root under `/volumes`. The view service's death hangs up its
+  session (§ Session end).
 - Where image policy admits provisioning statements, each session's process tree is given the
   machine roots of the statement under `/data/machine/config/`, and its view service composes the
   machine set after the profile's sets (§ The machine scope).
@@ -195,6 +197,14 @@ the authority for them, on `shared/svc-grammar`'s line grammar; each field's mea
   that hold test features only, the test profile, in test images, led by usertest, and the services
   layer's profiles, in services-layer images, led by the `leader` fixture
   ([Testing](testing.md#harnesses-in-sessions) § Harnesses in sessions).
+- **Trust.** A profile's `trust` rule names the trust scopes its launches accept
+  ([Signing](signing.md) § Showing scope): all three in an interactive profile by default, system
+  and machine in a server profile. The rule names the system scope always: the boot store verifies
+  every process of every tree, so no tree is built without it, and a rule that left it out could
+  be enforced by the view service alone. sessiond gives a session's tree the machine scope only
+  when the rule names it (§ The machine scope), and the session's view service composes no app
+  whose root the tree does not hold, so such an app is absent from `/apps` and `/commands` and is
+  not launched.
 
 ---
 
@@ -316,7 +326,7 @@ session's end; no revoke waits on the server the endpoint reaches.
 | Each fs driver the session's walks reach | vfsd, the first time a walk of the session reaches the driver; at the driver's restart vfsd revokes it, so every capability minted on it fails closed, and creates a fresh one for the new driver | every node, open and filesystem-session capability for the session |
 | logd | sessiond, over logd's seed-only session-minter capability, with the owner, the profile's name and the origin class; a restarted logd, which serves a fresh table, is handed each live session's receive side and record again, so the endpoint and every log capability minted from it persist | nothing: procmgr mints each of the session's processes' log capability from the session's source (§ procmgr Mechanism) |
 | A server session's declared endpoints | sessiond, from the profile's `endpoints`, one for the profile, at sessiond's start | a SEND for each client session whose profile names the endpoint in `uses` and which image policy admits, badged with the client kind, the rights the `uses` entry names and an identity sessiond draws for that (client, endpoint) pair, never reused within a boot ([services/sessiond/README.md](../services/sessiond/README.md) § Server endpoints) |
-| The view service | sessiond, the view service's four endpoints apart: the namespace endpoint, the request endpoint, the tmpfs endpoint and the apps endpoint | on the namespace endpoint, every node capability of the session namespace and every view's root; on the tmpfs endpoint, every node, open and filesystem-session capability of the session's in-memory trees, and every capability handed out on their sockets' and FIFOs' kernel objects, which the view service creates beneath its copy of it; on the apps endpoint, every node, open and session capability of the view's app trees, read-only; on the request endpoint, the job badges, each a SEND on it (the view service holds RECV, SEND and GRANT on it); sessiond mints the leader's SEND on it, which resolves command names and starts jobs |
+| The view service | sessiond, the view service's four endpoints apart: the namespace endpoint, the request endpoint, the tmpfs endpoint and the apps endpoint | on the namespace endpoint, every node capability of the session namespace and every view's root; on the tmpfs endpoint, every node, open and filesystem-session capability of the session's in-memory trees, and every capability handed out on their sockets' and FIFOs' kernel objects, which the view service creates beneath its copy of it; on the apps endpoint, every node, open and session capability of the view's app trees, read-only; on the request endpoint, the job badges, each a SEND on it (the view service holds RECV, SEND and GRANT on it); sessiond mints the leader's SEND with Grant on it, which resolves command names, starts jobs and answers their referrals, the Grant carrying the leader's signal |
 
 - **Server sessions.** sessiond holds a declared endpoint's original for the server's profile,
   across the profile's sessions, and hands each session's leader the receive side at its start, so
@@ -345,8 +355,10 @@ node, to which the set is charged. sessiond creates the session's view service a
 program or an app, on the tree creator `TRUST_EXTEND` replies, so each process of the tree verifies
 apps against the boot store with the set; the other session-creator requests (`CONFIGURE_TREE`, the
 view installer) stay on the session creator. It keeps the tree creator for the session's life and
-releases it (`RELEASE_TREE_CREATOR`) at the session's end. Every session is given the machine
-directory; the profile rule that withholds a scope is #2148's.
+releases it (`RELEASE_TREE_CREATOR`) at the session's end. A session whose profile's `trust` rule
+excludes the machine scope (§ Profiles) is given no machine directory: sessiond opens no statement
+for it, asks no `TRUST_EXTEND` and passes its view service no machine set, so its tree holds no
+machine root and reads nothing of the statement.
 
 sessiond passes the view service the handle in `INIT`, with the highest machine-set `sequence` a
 view service has reported this boot, and closes the handle once `INIT` is answered. The view

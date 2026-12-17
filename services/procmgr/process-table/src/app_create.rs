@@ -7,14 +7,17 @@
 //! (services/procmgr/docs/ipc-interface.md § Label 39: `CREATE_FROM_APP`,
 //! § Label 40: `QUERY_IDENTITY`): the label's refused and reserved flags, the
 //! split of its caps, the rule a hidden entry and a program of the creator's
-//! own app are held to, and the identity procmgr records on the child and
-//! answers `QUERY_IDENTITY` from.
+//! own app are held to, the identity procmgr records on the child and
+//! answers `QUERY_IDENTITY` from, and the scope a tree gives a root, which
+//! `QUERY_IDENTITY` and `QUERY_ROOT` (§ Label 59) answer.
 
 use alloc::vec::Vec;
 use ipc::procmgr_labels::{
     self, IDENTITY_INTERPRETED, IDENTITY_OF_APP, IDENTITY_OF_INTERPRETER, IDENTITY_OWN_PROGRAM,
-    IDENTITY_RECORDED, IdentityAnswer, IdentityRecord,
+    IDENTITY_RECORDED, IdentityAnswer, IdentityRecord, RootScope, TRUST_SCOPE_MACHINE,
+    TRUST_SCOPE_SYSTEM,
 };
+use objsig::Holder;
 use objsig::app::{Digest, ident};
 use objsig::enrol::Pin;
 
@@ -167,12 +170,18 @@ impl AppRecord
     }
 
     /// The record as a `QUERY_IDENTITY` answer with `flags`, which hold
-    /// `IDENTITY_RECORDED`.
-    fn answer(&self, flags: u64) -> IdentityAnswer<'_>
+    /// `IDENTITY_RECORDED`, and the scope `scope` gives its root.
+    fn answer<'a>(
+        &'a self,
+        flags: u64,
+        scope: impl FnOnce(&Pin) -> RootScope<'a>,
+    ) -> IdentityAnswer<'a>
     {
+        let pin = self.pin();
         IdentityAnswer::Recorded(IdentityRecord {
             flags,
-            pin: self.pin(),
+            root: scope(&pin),
+            pin,
             seal_hash: self.seal_hash(),
             identifier: self.identifier(),
             entry: self.entry(),
@@ -226,12 +235,17 @@ impl AppIdentity
 }
 
 /// The `QUERY_IDENTITY` answer for `selector` of a process whose recorded
-/// identity is `identity`: `IdentityAnswer::Unrecorded` when the process has
-/// no such record. `None` for a selector that is neither
-/// `IDENTITY_OF_APP` nor `IDENTITY_OF_INTERPRETER`, which procmgr refuses
-/// `INVALID_ARGUMENT`.
+/// identity is `identity`, its record's root given the scope `scope` reads
+/// from the process's tree ([`root_scope`]): `IdentityAnswer::Unrecorded`
+/// when the process has no such record. `None` for a selector that is
+/// neither `IDENTITY_OF_APP` nor `IDENTITY_OF_INTERPRETER`, which procmgr
+/// refuses `INVALID_ARGUMENT`.
 #[must_use]
-pub fn answer(identity: Option<&AppIdentity>, selector: u64) -> Option<IdentityAnswer<'_>>
+pub fn answer<'a>(
+    identity: Option<&'a AppIdentity>,
+    selector: u64,
+    scope: impl FnOnce(&Pin) -> RootScope<'a>,
+) -> Option<IdentityAnswer<'a>>
 {
     let interpreting = || identity.and_then(|identity| identity.interpreter.as_ref());
     match selector
@@ -246,15 +260,38 @@ pub fn answer(identity: Option<&AppIdentity>, selector: u64) -> Option<IdentityA
             {
                 flags |= IDENTITY_OWN_PROGRAM;
             }
-            identity.app.answer(flags)
+            identity.app.answer(flags, scope)
         })),
         IDENTITY_OF_INTERPRETER =>
         {
             Some(interpreting().map_or(IdentityAnswer::Unrecorded, |record| {
-                record.answer(IDENTITY_RECORDED)
+                record.answer(IDENTITY_RECORDED, scope)
             }))
         }
         _ => None,
+    }
+}
+
+/// The scope a tree gives a root and the root's label, from the holder of its
+/// anchor and that anchor's label (`objsig::root_holder`): the boot store
+/// makes it a system root, the tree's anchor set, built from the machine's
+/// trust files (`TRUST_EXTEND`), a machine root, and a root neither holds
+/// has none. An anchor's label is 1 to 32 bytes of UTF-8 with no NUL, as its
+/// parser takes it, so it fits the reply.
+#[must_use]
+pub fn root_scope(held: Option<(Holder, &str)>) -> RootScope<'_>
+{
+    match held
+    {
+        Some((Holder::Store, label)) => RootScope {
+            scope: TRUST_SCOPE_SYSTEM,
+            label: label.as_bytes(),
+        },
+        Some((Holder::Set, label)) => RootScope {
+            scope: TRUST_SCOPE_MACHINE,
+            label: label.as_bytes(),
+        },
+        None => RootScope::NONE,
     }
 }
 
@@ -295,6 +332,12 @@ mod tests
     fn record(identifier: &[u8], entry: &[u8]) -> AppRecord
     {
         AppRecord::new(&[1; 64], &[2; 64], identifier, entry).unwrap()
+    }
+
+    /// A tree that gives no root a scope.
+    fn unscoped<'a>(_: &Pin) -> RootScope<'a>
+    {
+        RootScope::NONE
     }
 
     // Defect caught: a create flag an app may not take, or a reserved bit,
@@ -428,7 +471,7 @@ mod tests
             record(b"test.seraph.script", b"run"),
             Some(record(b"test.seraph.interp", b"interp")),
         );
-        let Some(IdentityAnswer::Recorded(app)) = answer(Some(&script), IDENTITY_OF_APP)
+        let Some(IdentityAnswer::Recorded(app)) = answer(Some(&script), IDENTITY_OF_APP, unscoped)
         else
         {
             panic!("no record of the app");
@@ -438,7 +481,8 @@ mod tests
             (app.identifier, app.entry),
             (&b"test.seraph.script"[..], &b"run"[..])
         );
-        let Some(IdentityAnswer::Recorded(interp)) = answer(Some(&script), IDENTITY_OF_INTERPRETER)
+        let Some(IdentityAnswer::Recorded(interp)) =
+            answer(Some(&script), IDENTITY_OF_INTERPRETER, unscoped)
         else
         {
             panic!("no record of the interpreter");
@@ -448,7 +492,7 @@ mod tests
             (IDENTITY_RECORDED, &b"interp"[..])
         );
         let child = AppIdentity::own_program_of(&script).unwrap();
-        let Some(IdentityAnswer::Recorded(own)) = answer(Some(&child), IDENTITY_OF_APP)
+        let Some(IdentityAnswer::Recorded(own)) = answer(Some(&child), IDENTITY_OF_APP, unscoped)
         else
         {
             panic!("no record of the program's app");
@@ -459,14 +503,53 @@ mod tests
             (&b"test.seraph.script"[..], &b"run"[..])
         );
         assert_eq!(
-            answer(None, IDENTITY_OF_APP),
+            answer(None, IDENTITY_OF_APP, unscoped),
             Some(IdentityAnswer::Unrecorded)
         );
         let plain = AppIdentity::new(record(b"test.seraph.identity", b"report"), None);
         assert_eq!(
-            answer(Some(&plain), IDENTITY_OF_INTERPRETER),
+            answer(Some(&plain), IDENTITY_OF_INTERPRETER, unscoped),
             Some(IdentityAnswer::Unrecorded)
         );
-        assert_eq!(answer(Some(&plain), 2), None);
+        assert_eq!(answer(Some(&plain), 2, unscoped), None);
+    }
+
+    // Defect caught: a record answered with the scope of another root than
+    // its own (the app's for its interpreter's), a store root answered as a
+    // machine root, or a root no anchor holds answered with a scope.
+    #[test]
+    fn a_record_carries_the_scope_its_own_root_is_given()
+    {
+        let interpreter = AppRecord::new(&[9; 64], &[2; 64], b"test.seraph.interp", b"i").unwrap();
+        let script = AppIdentity::new(record(b"test.seraph.script", b"run"), Some(interpreter));
+        let scope = |pin: &Pin| {
+            root_scope(match pin[0]
+            {
+                1 => Some((Holder::Store, "local build root")),
+                9 => Some((Holder::Set, "Example machine")),
+                _ => None,
+            })
+        };
+        let roots = [IDENTITY_OF_APP, IDENTITY_OF_INTERPRETER].map(|selector| {
+            match answer(Some(&script), selector, scope)
+            {
+                Some(IdentityAnswer::Recorded(record)) => record.root,
+                other => panic!("{other:?}"),
+            }
+        });
+        assert_eq!(
+            roots,
+            [
+                RootScope {
+                    scope: TRUST_SCOPE_SYSTEM,
+                    label: b"local build root",
+                },
+                RootScope {
+                    scope: TRUST_SCOPE_MACHINE,
+                    label: b"Example machine",
+                },
+            ]
+        );
+        assert_eq!(root_scope(None), RootScope::NONE);
     }
 }

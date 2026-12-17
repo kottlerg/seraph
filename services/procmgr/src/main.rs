@@ -974,8 +974,12 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
 
         procmgr_labels::QUERY_IDENTITY =>
         {
-            // Answered from the table under its lock; no syscall.
-            app_create::handle_query_identity(&req, &ctx.tables.lock().table, reply);
+            app_create::handle_query_identity(&req, ipc_buf, ctx, reply);
+        }
+
+        procmgr_labels::QUERY_ROOT =>
+        {
+            app_create::handle_query_root(&req, ipc_buf, ctx, reply);
         }
 
         procmgr_labels::SNAPSHOT =>

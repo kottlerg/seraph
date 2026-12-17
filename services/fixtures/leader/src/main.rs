@@ -18,7 +18,9 @@
 //! endpoint its rounds gave it a SEND on (`endpoint`), `write`, `read`,
 //! `rm` and `ls` act on files of its own view through `std::fs` (`files`),
 //! `bundle` reads blocks of a file of an app leader's bundle (`bundle`),
-//! `exit` ends it with status 0, and a command
+//! `identity` prints the app procmgr records it was created from, with the
+//! scope its tree gives the app's root and the root's label, `exit` ends it
+//! with status 0, and a command
 //! holding a `/` starts the image at that path as a job, with the rest of
 //! the line as its arguments: the job's stdout and stderr are copied to the
 //! leader's, and each later line is forwarded to the job's stdin until the
@@ -154,6 +156,11 @@ fn serve(rx: &Receiver<Event>, tx: &Sender<Event>)
                 let _ = writeln!(out, "text {:#x}", ran_page());
                 let _ = out.flush();
             }
+            "identity" =>
+            {
+                let _ = writeln!(out, "{}", identity_line());
+                let _ = out.flush();
+            }
             "bundle" =>
             {
                 let _ = writeln!(out, "{}", bundle::line(&args));
@@ -217,6 +224,58 @@ fn granted(name: &str) -> Option<u64>
     // `_start` ran, which it has before `main`.
     let info = unsafe { process_abi::process_info_ref(std::os::seraph::process_info_va()) };
     info.granted_cap(name.as_bytes())
+}
+
+/// The name of the trust scope `scope` (`procmgr_labels::RootScope`).
+fn scope_name(scope: u64) -> &'static str
+{
+    use ipc::procmgr_labels::{TRUST_SCOPE_MACHINE, TRUST_SCOPE_OWNER, TRUST_SCOPE_SYSTEM};
+    match scope
+    {
+        TRUST_SCOPE_SYSTEM => "system",
+        TRUST_SCOPE_MACHINE => "machine",
+        TRUST_SCOPE_OWNER => "owner",
+        _ => "none",
+    }
+}
+
+/// `identity: <identifier> <entry> <scope> <label>`: procmgr's answer to
+/// `QUERY_IDENTITY` of the leader's own app on its own procmgr cap, the scope
+/// its tree gives the app's root and the root's label last, as it may hold
+/// spaces; `identity: none` for a leader created from no app, and
+/// `identity: refused <code>` or `identity: malformed` otherwise.
+fn identity_line() -> String
+{
+    use ipc::procmgr_labels::{IDENTITY_OF_APP, IdentityAnswer, QUERY_IDENTITY};
+    let query = ipc::IpcMessage::builder(QUERY_IDENTITY)
+        .word(0, IDENTITY_OF_APP)
+        .build();
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    let reply = unsafe {
+        ipc::ipc_call(
+            std::os::seraph::startup_info().procmgr_endpoint,
+            &query,
+            std::os::seraph::current_ipc_buf(),
+        )
+    };
+    let reply = match reply
+    {
+        Ok(reply) if reply.label == ipc::procmgr_errors::SUCCESS => reply,
+        Ok(reply) => return format!("identity: refused {}", reply.label),
+        Err(e) => return format!("identity: refused {e:?}"),
+    };
+    match IdentityAnswer::decode(&reply)
+    {
+        Some(IdentityAnswer::Recorded(record)) => format!(
+            "identity: {} {} {} {}",
+            String::from_utf8_lossy(record.identifier),
+            String::from_utf8_lossy(record.entry),
+            scope_name(record.root.scope),
+            String::from_utf8_lossy(record.root.label)
+        ),
+        Some(IdentityAnswer::Unrecorded) => String::from("identity: none"),
+        None => String::from("identity: malformed"),
+    }
 }
 
 /// `look <path>: found`, or `look <path>: <error kind>` for a lookup of

@@ -106,7 +106,6 @@ part makes so.
 
 | Part | Issue |
 |---|---|
-| The job-leader fixture app's session, and no fixture launcher | [#2146](https://github.com/kottlerg/seraph/issues/2146) |
 | usertest and its testers as apps, and the end of the interim views | [#2151](https://github.com/kottlerg/seraph/issues/2151) |
 | The test profile's image grants under the default ask rules | [#2155](https://github.com/kottlerg/seraph/issues/2155) |
 | svctest's server-session fixture app | [#2157](https://github.com/kottlerg/seraph/issues/2157) |
@@ -156,7 +155,8 @@ images and the layer rules above are unchanged.
   seeds, replay test, fuzz target and proof harnesses. The model adds no parser of its own.
 - **The services layer.** svctest and ubench stay services svcmgr launches from their recipes, never
   in a session. svctest's procmgr phases launch the services layer's fixture apps from its test sets
-  through `CREATE_FROM_APP`, the checks of procmgr's that need no view service. The svctest
+  through `CREATE_FROM_APP`, from their store directories, and from the view service's trees of a
+  session's view for the creates whose seal procmgr reads from such a tree. The svctest
   and ubench images' sessions are started by sessiond from the services layer's profiles and image
   policy, which their staging puts over the image's, and are led by the `leader` fixture.
   The job-leader fixture app, the fixtures set's hidden entry, leads a session of the services
@@ -165,8 +165,11 @@ images and the layer rules above are unchanged.
   view root (sessiond's `HOLD_ROOTS`), makes the procmgr requests svctest sends there as its own,
   and has the session's view service launch each child it creates (`JOB_BADGE`, `LAUNCH_VIEW`), or
   a job's first process it launched does so as a member of its job
-  ([services/svctest/README.md](../services/svctest/README.md) § Fixtures). The fixture launcher,
-  which holds a session creator of its own, goes with the checks only it reaches (#2146).
+  ([services/svctest/README.md](../services/svctest/README.md) § Fixtures). No fixture holds a
+  session creator: sessiond is the kind's one holder, which the image check holds every image to
+  ([xtask/README.md](../xtask/README.md#the-image-check) § The image check), and what only a
+  second holder would reach, procmgr's refusals on the kind, is a host test of procmgr's deciding
+  logic.
   svctest's server-session phases run a server fixture app of the services layer's test sets
   (#2157). Every file these sessions use is a test feature of the services layer.
 - **The programs layer.** usertest leads a session of the test profile, a profile only test
@@ -393,7 +396,7 @@ sysroot/
 │       ├── drivers/          # test-only drivers bound only on demand
 │       │   └── test-fault    # fault-injection driver, bound by BIND_DRIVERS
 │       ├── fixtures/         # fixtures started as services
-│       │   ├── service-modes # the service-role modes: crasher, memhog, stopsrc, session-launcher
+│       │   ├── service-modes # the service-role modes: crasher, memhog, stopsrc
 │       │   ├── debug-echo    # debug-port fixture (`debug-port` case)
 │       │   ├── hotplug-check # PCI Express hotplug fixture (`hotplug` case)
 │       │   ├── …
@@ -447,7 +450,7 @@ release fixtures the build derives from `spawn-target` (`release-absent`, `relea
 recipe starts as services, `debug-echo`, `hotplug-check`, and `service-modes`. `program-modes` is
 one image whose first argument names the mode, `capexhaust`, `deadline`, `demandpaged`,
 `faultstorm`, `narrow`, `pipefault`, `pipestress`, `relrofault`, `stackoverflow`, `threadchurn` or
-`threadstack`; `service-modes` likewise, `crasher`, `memhog`, `stopsrc` or `session-launcher`. Which
+`threadstack`; `service-modes` likewise, `crasher`, `memhog` or `stopsrc`. Which
 consumer spawns or drives each one is owned by [services/svctest/README.md §
 Fixtures](../services/svctest/README.md#fixtures) for `svctest` phases and by each fixture's README
 (`services/fixtures/<name>/README.md`, the modes of `program-modes` and `service-modes` each a
@@ -512,7 +515,6 @@ rootfs/system/config/svcmgr/
 │   ├── memhog.svc            # out-of-memory policy fixture; co-staged with svctest
 │   ├── reserve-creator.svc   # reserve-creator fixture; co-staged with svctest
 │   ├── stopsrc.svc           # stop-source fixture; co-staged with svctest
-│   ├── session-launcher.svc  # session-creator fixture; co-staged with svctest
 │   ├── crashd.svc            # crashd naming crashme; co-staged with svctest
 │   ├── oomd.svc              # oomd with a 1000 ms cooldown; co-staged with svctest
 │   ├── logdisk.svc           # logdisk with 32 KiB files; co-staged with svctest
@@ -585,9 +587,9 @@ recipe with the fixtures of one named set, removes every other fixture's recipe 
 
 | Set | Fixtures | Checks it skips | Used by |
 |---|---|---|---|
-| `ci` | `crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`, `session-launcher` | none | the canonical svctest cells, and the local host runs that stage svctest as they do |
-| `burn-in` | `memhog`, `reserve-creator`, `stopsrc`, `session-launcher` | those the four `crasher` fixtures drive | the burn-in svctest cell |
-| `none` | none | those any fixture drives, among them the checks of `procmgr_app_create`, `procmgr_jobs`, `procmgr_trust` and `procmgr_capture_bound` that go through `session-launcher`'s session creator | a boot of svctest alone |
+| `ci` | `crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc` | none | the canonical svctest cells, and the local host runs that stage svctest as they do |
+| `burn-in` | `memhog`, `reserve-creator`, `stopsrc` | those the four `crasher` fixtures drive | the burn-in svctest cell |
+| `none` | none | those any fixture drives | a boot of svctest alone |
 | `crash-endpoint` | none | every phase it does not select | the crash-endpoint boot: no crashd, and svctest runs only its startup phases, `svctest_fixtures` and `crash_endpoint` |
 
 svctest's `svctest_fixtures` phase, right after its startup phases, fails the run unless the image
@@ -2201,7 +2203,7 @@ to the tiers below.
 | Tier | Where | When | Coverage |
 |---|---|---|---|
 | Canonical | `build-test.yml` | every push / PR: the cells its change owes ([conventions.md § CI Gating](conventions.md#ci-gating)) | full arch × profile × harness at the fixed defaults, and the `bench` cell (Cells below) |
-| Burn-in | `burnin.yml` | tag push; manual dispatch on any ref | each canonical arch × profile × harness `run --runs` boot × 20 iterations, 2-way parallel (no `crasher` co-staging, `memhog`, `reserve-creator`, `session-launcher` and `stopsrc` co-staged in the svctest cell, the svctest boots headless in both profiles, no `cargo xtask test` case or cell boots), and every bounded proof whose pass no run of the repository stored at the same inputs (the `kani` jobs, [Bounded verification](#bounded-verification)) |
+| Burn-in | `burnin.yml` | tag push; manual dispatch on any ref | each canonical arch × profile × harness `run --runs` boot × 20 iterations, 2-way parallel (no `crasher` co-staging, `memhog`, `reserve-creator` and `stopsrc` co-staged in the svctest cell, the svctest boots headless in both profiles, no `cargo xtask test` case or cell boots), and every bounded proof whose pass no run of the repository stored at the same inputs (the `kani` jobs, [Bounded verification](#bounded-verification)) |
 | Local host runs | developer host, commands below | REQUIRED for a PR whose own diff changes the CPU-count surface, the memory surface, or a device surface, or that states a concurrency-fix purpose as Repeat count defines it and makes a non-inert change (see Boundary surface, Memory surface, Device surfaces, and Repeat count below; a stated concurrency-fix purpose owes the boundary set on its own), once per PR (see When the runs are owed below) | CPU-count and memory variations CI runners cannot reach, and the device cells CI does not boot |
 | Release host runs | local host, commands below | before each tag, on the commit to be tagged or an earlier one with the bump and a documentation- or comment-only change since | every boundary below (riscv64 16 and 128 harts; x86_64 16 and 128 vCPUs) once in the debug profile and once in the release profile, the userspace boundary boots once, and the memory variation, the large-memory cell, the one-CPU cell, and every device cell (the disk variations, the no-IOMMU variant, the framebuffer cell, the debug-port cell, the hotplug cell, the CET cell, and the TPM cell) once, the host-mode boots of Benchmarks on x86_64, 5 runs each, and every bounded proof, whatever the release's PRs touched, and the fuzz campaign, a manual dispatch of `fuzz.yml` (see Release host runs below) |
 
@@ -2216,7 +2218,7 @@ registry runs it on (its `md-test-cells` rule).
 
 | Cell | Tier | Architectures | Launch | Cases | Covers |
 |---|---|---|---|---|---|
-| `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`); svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`, `session-launcher`), crashd's test recipe, oomd's test recipe and logdisk's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | none | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), and the console's whole lines ([Console whole lines](#console-whole-lines)) |
+| `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`); svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`), crashd's test recipe, oomd's test recipe and logdisk's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | none | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), and the console's whole lines ([Console whole lines](#console-whole-lines)) |
 | `usertest` | Canonical | x86_64, riscv64; debug, release | the main set; usertest staged; vfsd at debug (`mkdisk --log-levels`) | `terminal`, `pstore-logd`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64), `storage-roles`, `blk-stall`, `launch-stall`, `shutdown` | the programs surface, a boot with no crash report ([Crash reports](#crash-reports)), the delivery of log levels ([Log levels](#log-levels-usertest-cell)), and what each case covers (Gating) |
 | `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 debug with `--idle-wait on`, and on x86_64 debug a second boot, of a focused ktest with `--idle-wait on` | `kaslr`, `pstore`, `varstore` | the kernel tests, the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, the persistent-store region across a warm reset ([Persistent store](#persistent-store-pstore-case)), and the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)) |
 | `bench` | Canonical | x86_64, riscv64; release | the bench-only ktest bundle, then the init image with ubench staged and a framebuffer, each under icount (`--icount`), at 1 CPU (three runs) and 4 CPUs (one) | none | each kernel and userspace benchmark's instruction count against its baseline ([Benchmarks](#benchmarks-bench-cell)), and ktest's Tier I counts, exact at 1 CPU ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--archrun_icount)) |
@@ -3513,12 +3515,12 @@ descriptor proof at 386 s and ipc's
 `procmgr_labels::proofs::every_open_index_request_shorter_than_one_pin_is_refused` at 346 s, leave
 it more than the runner's spread of a third between runs. Split as `SHARDS` and `WEIGHTS` give, a
 `prove` job holds at most 445 s of harnesses by the times the weights were taken from (`build-test`
-run 49823436782, and run 49828448140 for sessiond-config's two `policy` harnesses): app-manifest's
+run 49823436782, and run 50071300516 for sessiond-config): app-manifest's
 1441 s in four shards of 345 to 392 s, boot-firmware's 1380 s in four of 311 to 365 s,
 devmgr-firmware's 2021 s in six of 311 to 386 s, elf's 911 s in three of 281 to 325 s, fatfs-parse's
 1241 s in three of 396 to 445 s, ipc's 6266 s in seventeen of 333 to 422 s, objsig's 2362 s in seven
-of 313 to 396 s, and sessiond-config's 1872 s in five of 331 to 436 s. Each job adds about 1.5
-minutes of setup and build. The whole set runs as 65 jobs side by side. In the matrix's measured run
+of 313 to 396 s, and sessiond-config's 2725 s in eight of 303 to 371 s. Each job adds about 1.5
+minutes of setup and build. The whole set runs as 69 jobs side by side. In the matrix's measured run
 `build-test` 45811677579, its 19 jobs then took 22.5 minutes from the first start to the last end,
 as runners came free beside the rest of the run, which ended a minute later.
 

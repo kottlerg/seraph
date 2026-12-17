@@ -43,11 +43,9 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | Part | Issue |
 |---|---|
 | A launched job's own `/scratch` and a working directory under it, the service-thread shares and the forward limits (§ Base environment, § Launching) | #2144 |
-| Referred asks (§ Grants) | #2145 |
-| The profile rule `trust =` (§ Discovery) | #2148 |
 | Every program of a session an app (§ Principles) | #2151 |
 | Spawn by where a path lies (§ Launching) | #2152 |
-| The default rules of the asks, image grants and image policy's ceiling (§ Asks and declarations, § Grants) | #2155 |
+| The default rules of the asks, the leader's rule over a job's creation path, image grants and image policy's ceiling (§ Asks and declarations, § Grants) | #2155 |
 | Machine profiles and machine grants from a provisioning statement (§ Grants) | #2156 |
 | Server sessions (§ Server preset) | #2157 |
 | Unsealed agents and the runner entry (§ Unsealed agents) | #2158 |
@@ -85,7 +83,7 @@ each session's process tree verifying the machine set's apps against the boot st
 machine roots ([Signing and Chain of Trust](signing.md) § Scopes) (§ Discovery;
 [services/viewd/README.md](../services/viewd/README.md)), and serves each app's tree under
 `/apps/<identifier>` read-only from the app's store directory, once procmgr has verified the seal,
-every block a reader reads checked against the seal's line first
+every byte a reader reads checked against the seal first, but for a seal object's trailer
 ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md)). procmgr reads a file an app's seal
 lists, for a process whose signature policy holds the app role, through `READ_APP_FILE`: it verifies
 the seal in the app role under the root pin and seal hash the reader passes, and checks the file
@@ -94,7 +92,9 @@ against its line ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface
 `CREATE_FROM_APP`: it verifies the seal in the app role under the root pin, identifier and seal hash
 the creator passes, runs an interpreted entry's interpreter after verifying its seal under the
 triple the entry names, checks the executable against its line, and records the identity, the entry
-and the seal hash on the process, which `QUERY_IDENTITY` answers to the process and its creator; a
+and the seal hash on the process, which `QUERY_IDENTITY` answers to the process and its creator,
+with the scope the process's tree gives its root and the root's label, read from trust material as
+it answers ([Signing and Chain of Trust](signing.md) § Showing scope); a
 hidden entry starts only for a creator of the app's own identity, or on the session-creator
 capability with its hidden-entry right (§ Session creator), and a process of an app may start any
 program of its own seal (§ Label 39: `CREATE_FROM_APP`, § Label 40: `QUERY_IDENTITY`). Its reply is
@@ -113,7 +113,15 @@ it to the session's view service (`ADOPT_LEADER`), which installs the view of ea
 leader's jobs launch (`LAUNCH_VIEW`): it reads the child's identity and its manifest under the
 recorded seal, composes the view from the session view by path, within the job's ceiling and the
 launcher's view, and grants each named ask of the entry's manifest, since no rule withholds one
-until [#2155](https://github.com/kottlerg/seraph/issues/2155). An entry not granted is absent. The
+until [#2155](https://github.com/kottlerg/seraph/issues/2155). A launch naming an entry beyond the
+job's ceiling installs nothing: the view service answers it with a ticket and refers it to the
+leader, which reads and refuses its referrals, and the launcher reads the end, refused or timed out,
+a job holding a quota of tickets ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)
+§ Referrals). A volume reaches the session view at `/volumes/<name>` only through a volume placer
+the leader mints, a badge that places a root and does nothing else, and a launch holds it by its
+`volume:<name>` ask within the job's ceiling or by a whole-namespace grant
+([services/viewd/docs/view.md](../services/viewd/docs/view.md) § Volumes). An entry not granted is
+absent. The
 child holds its app's own storage as its entry declares it (§ Asks and declarations), `/self`, the
 `/apps` trees its launcher passes from its own view, and the working directory the launch names when
 its view holds it. A launched child receives a job badge as `viewd.job` to launch into its job, and
@@ -211,8 +219,9 @@ key the system holds for an app reads that record:
   via the interpreter.
 - An unsealed agent is recorded as an agent of its creator's identity (§ Unsealed agents).
 - An identity shown to a person carries its root's scope and label, taken from trust material,
-  never from the app's own text ([Signing and Chain of Trust](signing.md) § Showing scope, design
-  intent there; #2148).
+  never from the app's own text, which procmgr's identity reply carries
+  ([Signing and Chain of Trust](signing.md) § Showing scope; the places that show it are design
+  intent there).
 
 ---
 
@@ -233,7 +242,11 @@ refuses it, as xtask's packer does. A set's sub-listings
 lie beside it, at its name followed by `.0` onwards in the same way. The view service serves an
 app's tree from its own store directory by seal hash, never from a directory a caller named, and
 checks every block, and every node of its tree file, against the seal after a copy into memory it
-alone maps.
+alone maps. It serves the seal's own files too, each checked whole: the seal object's body against
+the seal hash and a sub-listing against its root reference. The seal object's trailer is not
+checked, whatever procmgr has verified: the store's server chooses the trailer each read returns,
+so its records mean something only to a verifier that checks those same bytes, and only for the
+record that passes.
 
 **A set** is a signed listing that maps each identifier to one (root pin, seal hash) with the
 app's listing: the command names of its unhidden `terminal` and `none` entries, and whether it
@@ -473,9 +486,11 @@ A session's sets are the image set, the machine set, and from owner scope an own
   between releases, so a set that names an older release never runs it under the app's identity.
   Sets that give one identity the same seal hash name one app.
 - `trust = system machine owner` names the scopes a session accepts: all three by default in an
-  interactive profile, system and machine in a server profile. sessiond gives the leader's process
-  tree only the named scopes' roots, and the view service refuses a launch from a scope the rule
-  excludes and leaves that scope's apps out of `/apps` and `/commands`.
+  interactive profile, system and machine in a server profile, and always the system scope, which
+  verifies every process of every tree. sessiond gives the leader's process tree only the named
+  scopes' roots, and the view service, which asks procmgr the scope its tree gives each row's root
+  (`QUERY_ROOT`), composes no row of a root the tree does not hold: it leaves that scope's apps out
+  of `/apps` and `/commands` and resolves no launch of one.
 - An app no set of the session names, or whose scope `trust` excludes, is absent from `/apps` and
   `/commands`: not listed, and a lookup of it answers not found.
 

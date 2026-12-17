@@ -1813,10 +1813,12 @@ pub(super) fn expect_busy_returns(
     }
 }
 
-/// A held create of [`procmgr_concurrent_spawn_phase`]: a `CREATE_FROM_FILE`
-/// whose file server holds procmgr's `FS_SESSION` unanswered until told to
-/// refuse it.
-struct SessionStall
+/// A held create of [`procmgr_concurrent_spawn_phase`], and of
+/// `super::app_create`'s view-tree creates: a `CREATE_FROM_FILE` whose file
+/// server holds procmgr's `FS_SESSION` unanswered until told to refuse it, so
+/// the sender's process tree holds one of procmgr's places for the requests
+/// that wait on a sender's server meanwhile.
+pub(super) struct SessionStall
 {
     endpoint: u64,
     refuse_tx: std::sync::mpsc::Sender<()>,
@@ -1830,15 +1832,15 @@ impl SessionStall
     /// endpoint, or a relay to it) and sent again while procmgr refuses it
     /// `BUSY`, and return once the server holds procmgr's `FS_SESSION`, so
     /// the create is admitted and in flight.
-    fn start(target: u64) -> Self
+    pub(super) fn start(target: u64) -> Self
     {
         use std::sync::mpsc;
 
-        let endpoint = std::os::seraph::create_endpoint()
-            .expect("procmgr_concurrent_spawn: endpoint creation failed");
+        let endpoint =
+            std::os::seraph::create_endpoint().expect("a stalled create: endpoint creation failed");
         // With Grant, as a node cap is: procmgr's FS_SESSION moves a cap on it.
         let file = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND_GRANT)
-            .expect("procmgr_concurrent_spawn: deriving the file cap failed");
+            .expect("a stalled create: deriving the file cap failed");
 
         let (opened_tx, opened_rx) = mpsc::channel::<u64>();
         let (refuse_tx, refuse_rx) = mpsc::channel::<()>();
@@ -1864,7 +1866,7 @@ impl SessionStall
                 unsafe { ipc::ipc_reply(&refusal, ipc_buf) }
                     .expect("stalled file server: refusal failed");
             })
-            .expect("procmgr_concurrent_spawn: server thread spawn failed");
+            .expect("a stalled create: server thread spawn failed");
 
         let create = std::thread::Builder::new()
             .name("stalled-create".into())
@@ -1879,11 +1881,11 @@ impl SessionStall
                 .expect("stalled CREATE_FROM_FILE call failed")
                 .label
             })
-            .expect("procmgr_concurrent_spawn: create thread spawn failed");
+            .expect("a stalled create: create thread spawn failed");
 
         let label = opened_rx
             .recv()
-            .expect("procmgr_concurrent_spawn: the stalled server never reported");
+            .expect("a stalled create: the stalled server never reported");
         assert_eq!(
             label,
             ipc::fs_labels::FS_SESSION,
@@ -1899,18 +1901,18 @@ impl SessionStall
 
     /// Refuse the held `FS_SESSION`, check that the create fails with
     /// `IO_ERROR`, join both threads, and delete the endpoint.
-    fn refuse(self)
+    pub(super) fn refuse(self)
     {
         self.refuse_tx
             .send(())
-            .expect("procmgr_concurrent_spawn: releasing the server failed");
+            .expect("a stalled create: releasing the server failed");
         self.server
             .join()
-            .expect("procmgr_concurrent_spawn: the stalled server panicked");
+            .expect("a stalled create: the stalled server panicked");
         let code = self
             .create
             .join()
-            .expect("procmgr_concurrent_spawn: the stalled create panicked");
+            .expect("a stalled create: the stalled create panicked");
         assert_eq!(
             code,
             ipc::procmgr_errors::IO_ERROR,

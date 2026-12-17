@@ -65,6 +65,24 @@ pub const MACHINE_PROFILE: &str = "machine-leader";
 /// tree that holds no machine root.
 pub const UNADMITTED_PROFILE: &str = "machine-unadmitted";
 
+/// The services layer's profile led by the machine app, which names
+/// [`IMAGE_SET`] and whose `trust` rule excludes the machine scope: its
+/// session reads none of the statement, so its tree holds no machine root,
+/// and its view refuses the machine app's row.
+pub const EXCLUDED_PROFILE: &str = "machine-excluded";
+
+/// The services layer's profile led by the leader fixture's app, which names
+/// the fixtures set and [`IMAGE_SET`] and whose `trust` rule names the
+/// system scope alone: its view lists the fixtures set's apps and not the
+/// machine app.
+pub const SYSTEM_TRUST_PROFILE: &str = "system-trust";
+
+/// The label of the root of a signing identity xtask generates, the boot
+/// store's anchor, which seals the fixtures set's apps. The test statement
+/// is written only under such an identity, so a phase that finds it may
+/// expect this label of an image app's root.
+pub const BUILD_ROOT_LABEL: &str = "local build root";
+
 /// The machine set's rows signed as an image set, in the configuration role
 /// under this install path, beside the machine store, which is its store.
 pub const IMAGE_SET: &str = "/data/machine/apps.set";
@@ -84,10 +102,8 @@ pub const OLDER: &str = "older";
 /// [`SEQUENCE`].
 pub const OLDER_SEQUENCE: u64 = 1;
 
-/// A statement, signed as the test statement is, whose one trust file
-/// [`BAD_USAGE_TRUST`] holds a root of the app and data roles, which no trust
-/// file may hold.
+/// A statement, signed as the test statement is, whose one file, its trust
+/// file [`TRUST_NAME`], holds the machine test root for the app and data
+/// roles, which no trust file may hold: procmgr opens its index and refuses
+/// `TRUST_EXTEND` through it `TRUST_REFUSED`.
 pub const BAD_USAGE: &str = "bad-usage";
-
-/// The trust file of [`BAD_USAGE`].
-pub const BAD_USAGE_TRUST: &str = "trust/data-root";

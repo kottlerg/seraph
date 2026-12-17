@@ -14,6 +14,15 @@ with its sub-listings, and takes its rows in order, set by set (`viewd_compose::
 names an identifier, the pin of the root its seal chains to, its seal hash and the commands it
 exports ([Application Model](../../../docs/application-model.md) § Stores and sets).
 
+- **Trusted roots only.** Before it takes a row, the view service asks procmgr the scope the
+  session's process tree gives the row's root (`QUERY_ROOT`,
+  [services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 59), once
+  for each root, and refuses and logs a row of a root the tree does not hold, which takes no part in
+  the rules below: a later row of its identifier under a trusted root takes it. The tree holds the
+  boot store's roots and the machine roots sessiond gave it, so an app of a scope the profile's
+  `trust` rule excludes ([Signing and Chain of Trust](../../../docs/signing.md) § Showing scope) is
+  absent from `/apps` and `/commands` and is not resolved. A refused row counts as one in
+  `INIT`'s reply.
 - **The first root owns an identifier.** The first row that names an identifier gives it its root.
   A later row naming it under another root is refused and logged, and the first root keeps it.
 - **One identity, one seal.** A later row naming the identifier under its root with another seal
@@ -40,11 +49,12 @@ in the machine-configuration role under a root image policy admits and checks it
 statement's index ([Signing and Chain of Trust](../../../docs/signing.md) § Scopes). It refuses the
 set when its `sequence` is below `INIT`'s mark, the highest machine-set `sequence` a view service
 reported this boot, and when the set or a sub-listing cannot be read, does not verify or does not
-parse; a refused machine set is logged, composes none of its rows, and fails nothing, so the
-session runs on its other sets. Its install path, as its notices name it, is
+parse; a refused machine set is logged, composes none of its rows, and fails nothing, so the session
+runs on its other sets. Its install path, as its notices name it, is
 `/data/machine/config/apps.set`, and its store `/data/machine/apps`. Its apps verify against the
-boot store with the machine roots of the session's process tree
-([Session Supervision](../../../docs/session-supervision.md) § The machine scope).
+boot store with the machine roots of the session's process tree ([Session
+Supervision](../../../docs/session-supervision.md) § The machine scope), and its rows, like any
+set's, are composed only under a root the tree holds.
 
 ---
 
@@ -54,7 +64,7 @@ boot store with the machine roots of the session's process tree
 |---|---|---|---|
 | `/` | the view's root | every right but `ADMIN` | the view |
 | `/apps` | the view's | read-only | the apps of the view, by identifier |
-| `/apps/<identifier>` | forwarded | read-only (`LOOKUP`, `READDIR`, `STAT`, `READ`, `EXEC`) | the app's tree, the files its seal lists, served from its store directory with every block checked against the seal ([apps.md](apps.md)) |
+| `/apps/<identifier>` | forwarded | read-only (`LOOKUP`, `READDIR`, `STAT`, `READ`, `EXEC`) | the app's tree, the files its seal lists and the seal's own, served from its store directory with every byte checked against the seal but a seal object's trailer ([apps.md](apps.md)) |
 | `/commands` | the view's | `LOOKUP`, `READDIR`, `STAT` | the names of the view |
 | `/commands/<name>` | the view's file, empty | `STAT` | the name; `RESOLVE_COMMAND` resolves it |
 | `/files` | forwarded | read and write (`LOOKUP`, `READDIR`, `STAT`, `READ`, `WRITE`, `MUTATE_DIR`) | `files/` of the owner root: the owner's directory on disk, or the owner tree in memory with `VIEW_OWNER_IN_MEMORY` |
@@ -69,17 +79,20 @@ boot store with the machine roots of the session's process tree
 | `/programs` | forwarded | read-only | `/programs` of the session's vfsd root, with `VIEW_PROGRAMS` |
 | `/temp` | forwarded | read and write | the session scratch, a tree of the tmpfs backend ([tmpfs.md](tmpfs.md)) |
 | `/runtime` | forwarded | read and write | the rendezvous tree, a tree of the tmpfs backend beside `/temp` |
+| `/volumes` | the view's | read and write | the session's volumes, in the order they were placed |
+| `/volumes/<name>` | forwarded | read and write | the root placed at the name (§ Volumes) |
 | `/scratch` | forwarded | read and write | the leader's job scratch, a tree of the tmpfs backend |
 | `/self` | the view's | read and write | the view's own app's entries at a second name |
 | `/self/bundle`, `/self/settings`, `/self/state`, `/self/cache` | forwarded | as at their session paths | `/apps/<own identifier>`, `/settings/<own identifier>`, and `/containers/<own identifier>/state` and `/cache`, on the same caps |
 
 The root lists `apps`, `commands`, then `files` and `settings` when the session holds owner storage,
 on disk or in memory, then `containers` and `groups` when the leader's entry declares `storage`,
-then `system` and `programs` when their flags are set, then `temp`, `runtime` and `scratch`, then
-`self` for an app leader. An entry the view does not hold is absent: not listed, and a lookup of it
-answers `NotFound`. No entry hides behind a right, so every directory lists exactly what it holds. A
-`/settings` directory, a container with its `state` and `cache`, and a group are made in the owner's
-storage, each component of its path, when a walk first reaches it and it is absent.
+then `system` and `programs` when their flags are set, then `temp`, `runtime`, `volumes`, listed
+whether or not a volume is placed, and `scratch`, then `self` for an app leader. An entry the view
+does not hold is absent: not listed, and a lookup of it answers `NotFound`. No entry hides behind a
+right, so every directory lists exactly what it holds. A `/settings` directory, a container with
+its `state` and `cache`, and a group are made in the owner's storage, each component of its path,
+when a walk first reaches it and it is absent.
 
 **The leader's own app.** A view's own app is the app its process runs: a launch view's, the
 launched child's ([launch.md](launch.md) § The launch view's tree), and the session view's, an app
@@ -118,7 +131,8 @@ the rights of its entries at most. The view's own nodes serve walks, stats and l
 request gate refuses every other label), so the rights past those reach nothing on them.
 
 The view's own nodes are numbered: the root 0, `/apps` 1, `/commands` 2, `/settings` 3,
-`/containers` 4, `/groups` 5, `/self` 6, and the name at index `j` of `/commands` `0x1000 + j`. A
+`/containers` 4, `/groups` 5, `/self` 6, `/volumes` 7, and the name at index `j` of `/commands`
+`0x1000 + j`. A
 node id holds the node in its low 16 bits and, above them, the serial of the view it is of: 0 for
 the session view, and a launch view's own otherwise ([launch.md](launch.md) § The launch view's
 tree).
@@ -149,9 +163,42 @@ reply is the holding server's.
   as stale meanwhile is deleted only once no forward holds it, and its slot is never reused under a
   call that still names it.
 
-The view service holds at most one cap per forwarded entry: `5 × APPS_MAX + GROUPS_HELD_MAX + 7`
-caps for a session at its bounds (an app's tree, settings, container, `state` and `cache`, each
-group, and the seven entries of their own).
+The view service holds at most one cap per forwarded entry: `5 × APPS_MAX + GROUPS_HELD_MAX + 7 +
+VOLUMES_MAX` caps for a session at its bounds (an app's tree, settings, container, `state` and
+`cache`, each group, the seven entries of their own, and each volume's root).
+
+---
+
+## Volumes
+
+`/volumes` holds the roots placed in the session: a removable medium's root and an unlocked volume's
+root reach a session's view this way alone. The leader mints a volume placer on its resolver
+(`VOLUME_PLACER`, [ipc-interface.md](ipc-interface.md) § Label 9), a badge that carries
+`ADD_VOLUME` and nothing else, and hands it to the program that mounts a medium or unlocks a volume.
+`ADD_VOLUME` ([ipc-interface.md](ipc-interface.md) § Label 10) places a root at `/volumes/<name>`,
+the name one component of the entry-name form, which the server that minted the root derived (from
+a medium's location or a statement line's path, never from an on-disk label). A session holds at
+most `VOLUMES_MAX` (16) volumes, and a name once.
+
+- **Held for the session's life.** The view service keeps each root from its placement until the
+  session ends, in a table of its own (`tree::Viewd`), each at the index its placement took. No
+  request removes a volume or replaces its root: until a request that does exists, a medium taken
+  out or a volume locked leaves its name in `/volumes`.
+- **A dead root.** A volume is not walked to, so a forward to a root whose server is gone is not
+  re-resolved: it fails as stale, is tried once more on the same root, and answers `IoError`. A root
+  whose endpoint is gone costs each walk that reaches it two calls that fail at once; one whose
+  server lives and does not answer costs `CALL_TIMEOUT_MS` (10 s), then `IoError`, as every
+  forward's.
+- **The root is the placer's word.** The view service checks that the root is an endpoint
+  capability with Send and Grant, and cannot tell which server's endpoint it is: no syscall compares
+  two capabilities' objects. A root on the view service's own namespace endpoint is served by its
+  other namespace thread, and a walk through it that needs more threads than the view service has
+  waits out `CALL_TIMEOUT_MS` and answers `IoError`. Only the leader mints a placer, and it hands
+  one only to a program it trusts with the session's media.
+
+The session view holds every volume read-write. A launch view holds the volumes its grant names,
+each by its `volume:<name>` ask or `namespace`, `namespace:read` read-only, and lists `/volumes`
+only when its grant holds one or the whole namespace ([launch.md](launch.md) § The grant).
 
 ---
 
@@ -161,9 +208,9 @@ The main thread is the request endpoint's one receiver. Once `INIT` has composed
 threads receive on the namespace endpoint, so one walk waiting on a forward leaves the other
 serving, and one more drains the ends of launched processes and jobs procmgr posts
 ([launch.md](launch.md) § Lifetimes). The view is read-only after `INIT` apart from the forwarded
-entries' caps, whose table is
-one lock, and the jobs and launch views, which are another; each is held for a lookup or a change
-and never across a call. One more thread receives on
+entries' caps, whose table is one lock, the volumes, which are another, and the jobs and launch
+views, which are a third; each is held for a lookup or a change, never across a call, and never
+with the volumes' lock. One more thread receives on
 the tmpfs endpoint, under the tmpfs backend's own locks ([tmpfs.md](tmpfs.md) § Threads and
 locks), and one on the apps endpoint, under the apps backend's ([apps.md](apps.md) § Threads and
 locks); a namespace thread's walk to an in-memory tree or an app tree is a call to it, never a lock

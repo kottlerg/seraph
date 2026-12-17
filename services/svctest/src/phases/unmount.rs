@@ -385,7 +385,12 @@ fn unmount_refusals_phase(caps: &Caps)
 }
 
 /// With files open on [`OWNERS`], an unforced `UNMOUNT` replies `BUSY`
-/// with the open count and keeps the mount; a forced one succeeds, after
+/// with the open count and keeps the mount. A session of the operator profile
+/// is opened once sessiond has read the mount
+/// ([`super::sessiond::assert_owners_returned`]): `vfsd_owners_watch` mounted
+/// it again, and sessiond decides an open from the state its watcher last read
+/// on vfsd's notice, which trails vfsd's `MOUNT` reply. A forced `UNMOUNT`
+/// then succeeds, after
 /// which sessiond hangs up the session that held owner storage and opens the
 /// recovery console in place of a profile that uses it, and
 /// every cap the unmount killed then fails in std with
@@ -422,6 +427,7 @@ fn unmount_busy_then_forced_phase(caps: &Caps)
         "the relative path {DATA_FILE_RELATIVE} no longer resolves after BUSY"
     );
 
+    super::sessiond::assert_owners_returned(caps, "vfsd_unmount_busy_then_forced");
     let owned = super::sessiond::open_owner_session(caps, "vfsd_unmount_busy_then_forced");
     std::os::seraph::log!("{UNMOUNT_MARK}");
     force_unmount_data(caps);
@@ -655,7 +661,11 @@ fn unmount_stale_mapping_phase(caps: &Caps)
 ///
 /// [`OWNERS`] is mounted again, which gives it a whole budget, and its
 /// driver is found by name (`LIST_PROCESSES`): the one process named
-/// `fatfs:/data/owners` not listed before. `RESTART_BURST` times, with a file open on the mount,
+/// `fatfs:/data/owners` not listed before. sessiond is waited on until it
+/// reads the mount ([`super::sessiond::assert_owners_returned`]) before the
+/// session below is opened: it decides an open from the state its watcher last
+/// read on vfsd's notice, which trails vfsd's `MOUNT` reply.
+/// `RESTART_BURST` times, with a file open on the mount,
 /// svctest kills the driver through an attach (`logd_restart::kill`), the
 /// first time by a worker thread's exit and then its main thread's, with
 /// another code (`thread_exits::end_two`), after which vfsd's line about the
@@ -684,6 +694,7 @@ fn driver_death_phase(caps: &Caps)
     mount_data(caps, OWNERS);
     let mut driver = new_data_driver(authority, &seen)
         .expect("vfsd_driver_death: LIST_PROCESSES lists no new fatfs after the MOUNT");
+    super::sessiond::assert_owners_returned(caps, "vfsd_driver_death");
     let (session, view) = super::sessiond::open_with_view(caps, "vfsd_driver_death");
     super::sessiond::assert_view_reresolved(view, "vfsd_driver_death");
     let mut session = Some(session);

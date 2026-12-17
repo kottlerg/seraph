@@ -2072,7 +2072,8 @@ const GRANT_REPLY_PAGES: u32 = memmgr_labels::GRANT_REPLY_PAGES;
 /// Run `f` with neither G nor the turn's stripe held, then take the stripe of
 /// `key` and G again, in that order (services/memmgr/docs/memory-pool.md
 /// § Concurrency), for a stretch whose length a caller's request sets, which
-/// no other thread then waits on: a grant's zero ([`zero_grant`]). The stripe
+/// no other thread then waits on: a grant's zero ([`zero_grant`]), or a
+/// `PROCESS_DIED` call's revokes ([`revoke_owed`]). The stripe
 /// taken is released once the reply is settled, as the turn's first would
 /// have been.
 fn release_turn_for<R>(held: &mut Held, answer: &mut Answer, key: u64, f: impl FnOnce() -> R) -> R

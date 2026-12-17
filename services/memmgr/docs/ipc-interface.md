@@ -2357,8 +2357,11 @@ each case.
 memmgr serves on one receive thread per CPU, under one ledger lock and a per-process stripe lock
 ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency); calls for one process do not run
 at once, apart from a grant's zero, which holds neither lock and reaches no state another call
-reads ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency, A grant's zero), so there is
-no ordering hazard between concurrent callers of it. Within a single caller,
+reads ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency, A grant's zero), and a
+`PROCESS_DIED` call's revokes, which hold neither lock either: another `PROCESS_DIED` call for the
+same process that reaches a grant being revoked does not take it back, and replies
+`TEARDOWN_WAIT` (§ Label 4). So there is no ordering hazard between concurrent callers of it.
+Within a single caller,
 the kernel guarantees that `REQUEST_MEMORY_CAPS` and `RELEASE_MEMORY_CAPS`
 execute in the order the caller issued them.
 

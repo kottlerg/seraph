@@ -875,7 +875,10 @@ badge names the faulting process.
 A thread takes its request's stripe before G and holds it until the request's reply is settled:
 delivered, or its undo run (§ Receive loop, A reply not delivered). A grant drops it, with G, for
 its zero, before the grant has any effect on a record, and takes it again after (A grant's zero,
-below). The order is stripe, then G; a
+below). A `PROCESS_DIED` call drops it, with G, for its revokes, once it has marked each grant it
+revokes as being revoked, takes it again after, and looks the dying record up again: another
+`PROCESS_DIED` call for the process may run meanwhile, revokes no marked grant again, takes none
+back, and answers `TEARDOWN_WAIT` (§ Reclamation). The order is stripe, then G; a
 thread holds at most one stripe and takes none while it holds G. So no other request acting for
 that process, a fault of another of its threads or procmgr's teardown of it, runs between a
 request's effect and its undo; requests for other processes, eviction and the disk tier's labels
@@ -888,9 +891,9 @@ which looks neither up again (§ Demand faults). A `SWAP_RESTORE` arrives on the
 stripe and acts on another process's chunk: once it has resolved the chunk under G, it releases G,
 drops the swap service's stripe, takes the chunk's process's, and holds that one until its reply is
 settled (§ Disk tier, Read-back). A thread takes a stripe only at its turn's start, at that switch,
-and after a grant's zero, each with G released and no stripe held (`switch_stripe` drops the
-stripe held before it takes the next, `release_turn_for` before the zero), so the order holds by
-construction.
+and after a grant's zero or a `PROCESS_DIED` call's revokes, each with G released and no stripe
+held (`switch_stripe` drops the stripe held before it takes the next, `release_turn_for` before
+the zero or the revokes), so the order holds by construction.
 
 memmgr holds G shared for one path alone, the common demand fault (§ Demand faults), and exclusively
 for everything else. A shared holder reads any ledger state and writes two kinds of it. The first is

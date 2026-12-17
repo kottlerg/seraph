@@ -370,9 +370,10 @@ fn outlives_in(resolver: u64, job: u64) -> Result<(), String>
         destroy(launcher);
         return Err("the launcher passed no handle".to_string());
     };
-    // The launcher's handle is kept until the grandchild has run: a destroy
-    // marks the subtree of the process it names, which can still hold the
-    // grandchild until procmgr re-parents it at the launcher's teardown.
+    // The launcher's handle is kept until the grandchild has run: the
+    // launcher is its job's first process, so its handle names the job while
+    // the grandchild lives, and a destroy on it destroys every member, the
+    // grandchild included.
     let verdict = match wait_exit(launcher)
     {
         Ok(0) => run_grandchild(grandchild),

@@ -56,7 +56,8 @@ pub enum Unadmitted
 /// attempt, and `deadline` the time left to the caller's deadline, `None`
 /// for a caller with none. The loop is `ipc::procmgr_busy::retry`'s: each
 /// refusal carries back the request's capabilities, which the next attempt
-/// sends, after a pause that never runs past the bound or the deadline. Once
+/// sends, after a pause that never runs past the bound or the deadline, and
+/// once the time is gone after a refusal no attempt is sent again. Once
 /// the function returns, `msg`'s capabilities are those the last attempt
 /// sent, or those the last refusal carried back, for the caller to delete.
 ///
@@ -77,7 +78,14 @@ pub fn wait_admitted(
     let mut refused = false;
     let answer = procmgr_busy::retry(
         msg,
-        |msg, _| {
+        |msg, left| {
+            // Once the time is gone after a refusal, the refusal stands: no
+            // attempt is sent, since one bounded by the caller's deadline
+            // would fail unsent and hide it.
+            if refused && left == Some(Duration::ZERO)
+            {
+                return Err(SyscallError::WouldBlock as i64);
+            }
             let reply = attempt(msg);
             refused = reply
                 .as_ref()
@@ -152,6 +160,12 @@ mod tests
         let outcome = wait_admitted(
             &mut msg,
             |msg| {
+                // An attempt honours the caller's deadline, as `attempt`
+                // must: past it, it fails unsent.
+                if deadline_ms.is_some_and(|end| clock.get() >= end)
+                {
+                    return Err(SyscallError::WouldBlock as i64);
+                }
                 sent.extend_from_slice(msg.caps());
                 clock.set(clock.get() + attempt_ms);
                 attempts += 1;

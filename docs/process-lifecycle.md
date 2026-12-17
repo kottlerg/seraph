@@ -668,9 +668,11 @@ Implementation status: the session-creator capability is implemented, served the
 hidden-entry right and its view-installer right, and so is the view installer it mints ([procmgr IPC
 interface](../services/procmgr/docs/ipc-interface.md) § Session creator, § Label 49:
 `MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`), and so are `CONFIGURE_TREE`'s rounds and commit
-with the job-root mark and the no-opt-out mark (§ Label 51: `CONFIGURE_TREE`), and the
-private-image attribute (`CREATE_PRIVATE_IMAGE`). Design intent, not yet implemented: the anchor
-set by [#2147](https://github.com/kottlerg/seraph/issues/2147), the session mark by
+with the job-root mark and the no-opt-out mark (§ Label 51: `CONFIGURE_TREE`), the
+private-image attribute (`CREATE_PRIVATE_IMAGE`), and the anchor set, which procmgr builds on
+`TRUST_EXTEND` and sessiond asks for each session's tree (§ Label 57: `TRUST_EXTEND`;
+[Session Supervision](session-supervision.md) § The machine scope). Design intent, not yet
+implemented: the session mark by
 [#2154](https://github.com/kottlerg/seraph/issues/2154), the unsealed flag by
 [#2158](https://github.com/kottlerg/seraph/issues/2158), the log source by
 [#2159](https://github.com/kottlerg/seraph/issues/2159) and the origin token by

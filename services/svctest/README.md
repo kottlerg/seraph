@@ -283,6 +283,9 @@ services/svctest/
         │                      #   interface: profile bindings, restarts, the opt-out, private
         │                      #   images, gate and registration refusals, a session's leader,
         │                      #   listed jobs, stopped whole
+        ├── session_trust.rs   # The machine scope of a session's tree: the machine set
+        │                      #   composed, an older one refused, an unsigned statement's
+        │                      #   session refused the machine app
         ├── oom.rs             # Out-of-memory policy: memhog filled until oomd stops it, a
         │                      #   stop source's job stopped first, a held write resumed
         ├── timed.rs           # `SystemTime::now()` through svcmgr and timed; a timed started
@@ -962,6 +965,21 @@ session. A job of a `no-opt-out` session, the crashme fixture's `declare` mode, 
 private copy of its image, while the same write on an operator session's leader and its job, which
 share the image object's text, is refused `InvalidState`; the private session lists at
 `rank_session(5)` and its job at `rank_job(5)`.
+
+The `session_trust` phase (`phases/session_trust.rs`, right after the sessiond phases) shows the
+machine scope of a session's tree ([docs/session-supervision.md](../../docs/session-supervision.md)
+§ The machine scope) under the admit line the staged image policy carries. A session of the
+`machine-leader` profile, led by the hidden `leader` entry of the machine app
+(`test.seraph.machine`, sealed by the machine test root alone), lists the machine app in `/apps`,
+its view's `RESOLVE_APP` of both entries succeeds, and the session's view service logs `machine set
+of sequence 2 composed`. With the older statement (`/system/tests/statements/older/`, `sequence` 1)
+written in place of the test statement, an `app-leader` session's view service logs `machine set
+refused: its sequence 1 is below 2` and its `/apps` lacks the machine app. With the unsigned
+statement in its place, an open of the `machine-unadmitted` profile, whose one set is the machine
+set signed as an image set (`/data/machine/apps.set`), replies `CREATE_FAILED` with procmgr's
+`SIGNATURE_REFUSED`, since its leader's seal verifies under no root of the session's tree, and
+sessiond logs `the machine's statement was refused`. Each step writes the test statement's files
+back when it ends, passed or failed. An image without the test statement skips it.
 
 ---
 

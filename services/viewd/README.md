@@ -18,9 +18,11 @@ end revokes every capability minted on them
 ([Session Supervision](../../docs/session-supervision.md) § Per-session endpoints):
 
 - **The request endpoint.** sessiond's `INIT` names the session's sets, the profile's view flags,
-  the charge-only handles of the session-scratch node and the jobs node, and the owner root; the
-  view service makes its in-memory trees, reads and composes the sets and answers with the leader's
-  root, a node cap on the root of the view, which sessiond installs as the leader's namespace root.
+  the charge-only handles of the session-scratch node and the jobs node, the owner root, and, where
+  image policy admits the machine's provisioning statement, a verified-index handle on it with the
+  machine-set mark; the view service makes its in-memory trees, reads and composes the sets, the
+  machine set last, and answers with the leader's root, a node cap on the root of the view, which
+  sessiond installs as the leader's namespace root, and the machine set's `sequence` it accepted.
   A launcher's `RESOLVE_COMMAND` resolves a name of `/commands` to the block `CREATE_FROM_APP`
   takes and the app's store directory, and `RESOLVE_APP` an app's identifier and an entry's name
   to the same answer, which sessiond takes for an app leader
@@ -95,6 +97,7 @@ viewd/
 │   │   ├── mod.rs         # Launches, the badges, the launch, the event queue's drain
 │   │   └── calls.rs       # QUERY_IDENTITY, the manifest's READ_APP_FILE, INSTALL_VIEW, OBSERVE
 │   ├── main.rs            # Startup, the request endpoint's loop, INIT, the namespace threads
+│   ├── machine.rs         # The machine set read through the statement's verified-index handle
 │   ├── resolve.rs         # RESOLVE_COMMAND, RESOLVE_APP: the seal read and checked, the reply
 │   ├── sets.rs            # The sets read through procmgr's verified read, the notices logged
 │   ├── tmpfs/             # The tmpfs backend: the tmpfs endpoint's loop and handlers

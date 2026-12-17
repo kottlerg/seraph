@@ -1439,6 +1439,64 @@ pub fn read_verified(
         let _ = syscall::cap_delete(cap);
     }
     let reply = reply.map_err(|e| call_failed(e, "seraph: verified read IPC failed"))?;
+    verified_data(&reply, "seraph: verified read refused")
+}
+
+/// Have procmgr read the member `name` of the machine's provisioning
+/// statement through the verified-index handle `handle`
+/// (`procmgr_labels::READ_MEMBER`), which an `OPEN_INDEX` reply carried:
+/// the file the index names under `name`, verified in the
+/// machine-configuration role under a root among the handle's pins, its body
+/// checked against the index's line, and mapped read-only as
+/// [`read_verified`] maps a file. The call sends a copy of `handle`, which
+/// the caller keeps.
+///
+/// The copy is charged to this process's memmgr account while the returned
+/// value lives.
+///
+/// # Errors
+/// `InvalidInput` for a name empty or past
+/// `procmgr_labels::READ_MEMBER_NAME_MAX`, or one procmgr does not take;
+/// `NotFound` for a name the index does not hold; `InvalidData` when the
+/// file does not verify, verifies under a root none of the pins names, or its
+/// body is not the one the index names; `PermissionDenied` for a handle that
+/// is closed or of another kind; `QuotaExceeded` and `OutOfMemory` as
+/// [`read_verified`]; `Other` for a failed read or IPC.
+#[stable(feature = "seraph_ext", since = "1.0.0")]
+pub fn read_member(handle: u64, name: &str) -> crate::io::Result<VerifiedData> {
+    use crate::io::{Error, ErrorKind};
+    let ipc_buf = current_ipc_buf();
+    let info = startup_info();
+    let request = ipc::procmgr_labels::ReadMemberRequest { name: name.as_bytes() };
+    let (Some(builder), false, true) =
+        (request.builder(), ipc_buf.is_null(), info.procmgr_endpoint != 0)
+    else {
+        return Err(Error::new(ErrorKind::InvalidInput, "seraph: member read not sendable"));
+    };
+    let Ok(copy) = syscall::cap_copy(handle, info.self_cspace, syscall::RIGHTS_EP_SEND) else {
+        return Err(Error::other("seraph: member read handle not copied"));
+    };
+    let mut msg = builder.cap(copy).build();
+    // SAFETY: ipc_buf is the calling thread's registered IPC buffer page.
+    let reply = unsafe { procmgr_busy_call(info.procmgr_endpoint, &mut msg, ipc_buf) };
+    // As in `read_verified`: the copy is gone whatever the outcome.
+    for &cap in msg.caps() {
+        let _ = syscall::cap_delete(cap);
+    }
+    let reply = reply.map_err(|e| call_failed(e, "seraph: member read IPC failed"))?;
+    verified_data(&reply, "seraph: member read refused")
+}
+
+/// The verified body a `READ_VERIFIED` or `READ_MEMBER` reply `reply`
+/// carries, mapped read-only; a refusal as the error kind its code maps to,
+/// with the message `refused`. Every cap the reply carries is the value's
+/// or deleted.
+fn verified_data(
+    reply: &ipc::IpcMessage,
+    refused: &'static str,
+) -> crate::io::Result<VerifiedData> {
+    use crate::io::{Error, ErrorKind};
+    let info = startup_info();
     let caps = reply.caps();
     if reply.label != ipc::procmgr_errors::SUCCESS {
         for &cap in caps {
@@ -1446,7 +1504,10 @@ pub fn read_verified(
         }
         let kind = match reply.label {
             ipc::procmgr_errors::INVALID_ARGUMENT => ErrorKind::InvalidInput,
-            ipc::procmgr_errors::SIGNATURE_REFUSED => ErrorKind::InvalidData,
+            ipc::procmgr_errors::NOT_IN_INDEX => ErrorKind::NotFound,
+            ipc::procmgr_errors::SIGNATURE_REFUSED
+            | ipc::procmgr_errors::NOT_ADMITTED
+            | ipc::procmgr_errors::FILE_MISMATCH => ErrorKind::InvalidData,
             ipc::procmgr_errors::OUT_OF_MEMORY | ipc::procmgr_errors::MAP_FAILED => {
                 ErrorKind::OutOfMemory
             }
@@ -1456,7 +1517,7 @@ pub fn read_verified(
             ipc::procmgr_errors::LIMIT => ErrorKind::QuotaExceeded,
             _ => ErrorKind::Other,
         };
-        return Err(Error::new(kind, "seraph: verified read refused"));
+        return Err(Error::new(kind, refused));
     }
     let answer = ipc::procmgr_labels::ReadVerifiedReply::decode(reply.words());
     let (Some(answer), [cap]) = (answer, caps) else {

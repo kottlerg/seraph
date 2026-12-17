@@ -30,7 +30,7 @@ svcmgr starts sessiond from `rootfs/system/config/svcmgr/services/sessiond.svc`:
 | `stop_source` | `program` | svcmgr lists sessiond to oomd as the source of the program class, and creates it contained |
 | `stop_endpoint` | `yes` | svcmgr creates sessiond a stop endpoint apart from its service endpoint, and hands a stop-authority holder its SEND on that one |
 | `reserve` | `yes` | sessiond lists and stops while the pool outside the system reserve is spent |
-| `session_creator` | `yes` | svcmgr delivers sessiond a session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, in the slot after its seeds; sessiond creates every leader on it, and logs `no session creator` and exits without it |
+| `session_creator` | `yes` | svcmgr delivers sessiond a session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, in the slot after its seeds; sessiond creates every leader and view service on it, or on a session's tree creator, which `TRUST_EXTEND` on it mints, when the session has one, and logs `no session creator` and exits without it |
 
 At start sessiond reads, through procmgr's verified read in the configuration role, the image
 profiles under `/system/config/profiles/`, image policy, `/system/config/sessiond/policy.conf`, and
@@ -74,7 +74,8 @@ For each session sessiond makes three budget nodes with memmgr's `CREATE_SUB_NOD
 system reserve: the session's node under its own, capped at the profile's `memory_max`, and under it
 the services node, capped at `services_share`, and the jobs node, capped at the rest
 (`sessiond_config::launch::budget`). It then opens the session's vfsd endpoint and starts its view
-service (below), and once the view is composed creates the leader on its session creator, as its
+service (below), and once the view is composed creates the leader on the session's tree creator, or
+on the session creator when the session has none (§ the machine scope below), as its
 profile's `leader` names it: a program from its path (`CREATE_FROM_FILE`), or an app's entry from
 the row of the session's sets that names the app (`CREATE_FROM_APP`, below). Either is created
 suspended, contained, charged to the jobs node, at priority 5 with a band ceiling of 5, with the
@@ -121,9 +122,22 @@ storage:
 it posts `HANGUP_CODE` to the leader through procmgr's `INTERRUPT`, and ends the session once its
 profile's `hangup_grace` has passed.
 
+Where image policy admits provisioning statements (its `machine-config` line,
+[docs/configuration.md](docs/configuration.md) § Image policy), each session's open first opens
+the statement under `/data/machine/config` with procmgr's `OPEN_INDEX` and builds the session's
+process tree's anchor set from its machine trust directory with `TRUST_EXTEND`, charged to the
+session's node (`src/trust.rs`); the tree creator its reply carries is the creator of the session's
+view service and leader, and sessiond releases it at the session's end. It holds the statement open
+until the view service answers `INIT`, at most `INDEX_HANDLES_PER_PROCESS` (2) opens at once, a
+third waiting for one to close, and raises the machine-set mark to the `sequence` the answer
+carries. A refused statement or `TRUST_EXTEND` is logged, and the session runs on the session
+creator with the image's sets alone
+([docs/session-supervision.md](../../docs/session-supervision.md) § The machine scope).
+
 Each session has a view service of its own ([services/viewd/README.md](../viewd/README.md);
 [docs/session-supervision.md](../../docs/session-supervision.md) § A session's services), which
-sessiond creates on the session creator once the session's vfsd root is minted, contained, in the
+sessiond creates on the session's tree creator, or on the session creator for a session without
+the machine scope, once the session's vfsd root is minted, contained, in the
 session's services node and from `/system/services/viewd` (`src/view.rs`). sessiond creates its
 four endpoints, the request endpoint, the namespace endpoint, the tmpfs endpoint and the apps
 endpoint, and keeps their originals; gives it the request endpoint's RECV and the namespace, tmpfs
@@ -135,7 +149,9 @@ session-scratch node under the jobs node, with a max of `sessiond_config::launch
 of the jobs node's (`src/scratch.rs`), which it releases with the session's other nodes. The
 opening thread then sends `INIT`, with the profile's sets and view flags, charge-only handles of
 the session-scratch node and the jobs node, and a copy of the owner root, or, for a profile with
-`persist = none`, no owner root and `VIEW_OWNER_IN_MEMORY`, bounded by `INIT_TIMEOUT_MS`
+`persist = none`, no owner root and `VIEW_OWNER_IN_MEMORY`, and, when the session holds the machine
+scope, `VIEW_MACHINE_SET` with a copy of the statement's verified-index handle and the machine-set
+mark, bounded by `INIT_TIMEOUT_MS`
 from the view service's start: the root its answer carries is the leader's namespace root, and a
 SEND on the request endpoint, badged as a resolver (`LEADER_RESOLVER_BADGE`, carrying
 `RESOLVER_RIGHT_JOBS`), is the leader's `viewd.resolver`, which a
@@ -148,17 +164,17 @@ An app leader is created once the view is composed, from the view's own answer. 
 view service `RESOLVE_APP` with the profile's identifier and entry on the resolver, bounded by
 `RESOLVE_TIMEOUT_MS`; the answer is the app block of the row of the session's sets that names the
 app, with its store directory and, for an interpreted entry, its interpreter's, which go to the
-create alone, since procmgr checks what it reads of them. sessiond creates the
-leader from it with `CREATE_FROM_APP` on the session creator, whose rights take a hidden entry
-(`HIDDEN_ENTRY`), with no argv, since procmgr records its entry on it (`QUERY_IDENTITY`) and an
-interpreted entry's create carries four caps without one, and at once installs its view: it mints a
-view installer over the leader (`MINT_VIEW_INSTALLER`), installs the view's root, the app's tree the
-view serves as `/apps/<identifier>` as its bundle, walked to on that root within
-`RESOLVE_TIMEOUT_MS`, and by name its own named entries and the session's resolver as
-its granted table (`INSTALL_VIEW`), commits the view and deletes the installer. procmgr serves an
-app's launcher handle no `CONFIGURE_CREATOR`, so an app leader takes no named rounds and holds no
-vfsd root: its root is its view. A leader not resolved, not made or whose view is not installed
-refuses the open `CREATE_FAILED`, and no leader is left.
+create alone, since procmgr checks what it reads of them. sessiond creates the leader from it with
+`CREATE_FROM_APP` on the session's tree creator or the session creator, whose rights take a hidden
+entry (`HIDDEN_ENTRY`), with no argv, since procmgr records its entry on it (`QUERY_IDENTITY`) and
+an interpreted entry's create carries four caps without one, and at once installs its view: it mints
+a view installer over the leader (`MINT_VIEW_INSTALLER`), installs the view's root, the app's tree
+the view serves as `/apps/<identifier>` as its bundle, walked to on that root within
+`RESOLVE_TIMEOUT_MS`, and by name its own named entries and the session's resolver as its granted
+table (`INSTALL_VIEW`), commits the view and deletes the installer. procmgr serves an app's launcher
+handle no `CONFIGURE_CREATOR`, so an app leader takes no named rounds and holds no vfsd root: its
+root is its view. A leader not resolved, not made or whose view is not installed refuses the open
+`CREATE_FAILED`, and no leader is left.
 
 Once the leader is made, sessiond mints a view installer over it on its session creator
 (`MINT_VIEW_INSTALLER`) and hands it to the view service (`ADOPT_LEADER`), bounded by
@@ -293,7 +309,7 @@ sessiond/
 │       ├── lib.rs         # FILE_MAX, Error, the formats' alphabet
 │       ├── value.rs       # The value forms: name, list, decimal, size, time, yes or no
 │       ├── profile.rs     # The profile decoder: Profile, its line step and its end check
-│       ├── policy.rs      # The image policy decoder, check_profile, the shutdown grace clamp
+│       ├── policy.rs      # The image policy decoder, check_profile, grace clamp, machine-config
 │       ├── grants.rs      # The image grants decoder: Grants, its line step, an entry's grant
 │       ├── endpoints.rs   # The endpoints and uses fields: rights, declared and used entries
 │       ├── set.rs         # The rules over the set of profiles, the boot profiles' start order
@@ -322,6 +338,7 @@ sessiond/
 │   ├── scratch.rs         # The session-scratch node under the jobs node, its charge handles
 │   ├── service.rs         # The sessions' open, boot and restart paths, shutdown, deaths, owners
 │   ├── stop.rs            # The list and stop paths of the stop thread
+│   ├── trust.rs           # The machine scope: the statement's open, TRUST_EXTEND, the set's mark
 │   ├── vfsd.rs            # The session minter: each session's endpoint and root, its end, owners
 │   └── view.rs            # Each session's view service: endpoints, round, INIT, RESOLVE_APP, end
 └── table/                 # Slot tables, candidate keys, the paging of the list (host-tested)
@@ -343,7 +360,7 @@ sessiond/
 | `caps[0]` | The service endpoint's RECV, which svcmgr delivers to the provider |
 | `caps[1]` | `vfsd.sessions`, vfsd's session-minter SEND |
 | `caps[2]` | `logd.sessions`, logd's session-minter SEND |
-| `caps[3]` | The session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, which svcmgr serves after the seeds (`session_creator = yes`); sessiond creates every leader on it |
+| `caps[3]` | The session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, which svcmgr serves after the seeds (`session_creator = yes`); sessiond creates every leader and view service on it, or on the session's tree creator `TRUST_EXTEND` on it mints |
 | `caps[4]` | The stop endpoint's RECV, which svcmgr serves after the session creator (`stop_endpoint = yes`) |
 
 In the usertest image, whose recipe (`tests/usertest/sessiond.svc`, `argv` `test-seeds`) seeds

@@ -1063,6 +1063,33 @@ const fn grants_of(request: &vl::LaunchRequest<'_>) -> compose::Grants
     }
 }
 
+/// The identity `launcher`'s child runs as, the index of its app in
+/// `viewd`'s view, and its interpreter's when the child is interpreted.
+///
+/// A helper of [`launch`], whose frame stays under the crate's
+/// `stack-size-threshold` with these records out of it.
+fn launched_app(
+    viewd: &Viewd,
+    launcher: u64,
+    ipc_buf: *mut u64,
+) -> Result<(calls::Identity, usize, Option<usize>), u64>
+{
+    let identity = calls::identity(launcher, procmgr_labels::IDENTITY_OF_APP, ipc_buf)?
+        .ok_or(viewd_errors::NOT_ADMITTED)?;
+    let own = admitted_app(viewd, &identity)?;
+    let interpreter = if identity.flags & procmgr_labels::IDENTITY_INTERPRETED == 0
+    {
+        None
+    }
+    else
+    {
+        let record = calls::identity(launcher, procmgr_labels::IDENTITY_OF_INTERPRETER, ipc_buf)?
+            .ok_or(viewd_errors::NOT_ADMITTED)?;
+        Some(admitted_app(viewd, &record)?)
+    };
+    Ok((identity, own, interpreter))
+}
+
 /// The launch of `launcher`'s child on the job badge `admitted` carries,
 /// its badges minted on `request`.
 fn launch(
@@ -1083,19 +1110,7 @@ fn launch(
     let installer = records.state().installer.ok_or(viewd_errors::NOT_ADOPTED)?;
     let caller = caller_of(viewd, admitted.identity(), admitted.rights())?;
     calls::check_child(installer, launcher, ipc_buf)?;
-    let identity = calls::identity(launcher, procmgr_labels::IDENTITY_OF_APP, ipc_buf)?
-        .ok_or(viewd_errors::NOT_ADMITTED)?;
-    let own = admitted_app(viewd, &identity)?;
-    let interpreter = if identity.flags & procmgr_labels::IDENTITY_INTERPRETED == 0
-    {
-        None
-    }
-    else
-    {
-        let record = calls::identity(launcher, procmgr_labels::IDENTITY_OF_INTERPRETER, ipc_buf)?
-            .ok_or(viewd_errors::NOT_ADMITTED)?;
-        Some(admitted_app(viewd, &record)?)
-    };
+    let (identity, own, interpreter) = launched_app(viewd, launcher, ipc_buf)?;
     let (manifest, object) = sealed(viewd, own, &identity, ipc_buf)?;
     let stated = stated(viewd, &manifest, &object, &identity.entry)?;
     if stated.callers == Callers::Leader && !caller.leader

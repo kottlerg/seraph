@@ -422,7 +422,7 @@ impl Test<'_>
                     .context("the GDB stub never attached to the input driver")?;
                 // The stub attaches again, holding the driver, for the kill.
                 stub.request(b"qSupported")?;
-                let pc = debug_stub::kill_held(stub, self.arch, INPUT_DRIVER)?;
+                let (pc, _) = debug_stub::kill_held(stub, self.arch, INPUT_DRIVER)?;
                 step(&format!(
                     "terminal interactive test: moved the input driver's main thread \
                      from {pc:#x} to 0"

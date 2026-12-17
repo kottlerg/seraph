@@ -127,8 +127,8 @@ pub struct Function
 }
 
 /// What [`act_at_breakpoint`] did: the program counter of the stop it acted
-/// on, the CPU whose it was (QEMU's index, from 0), the moment the VM
-/// resumed, and the trigger's result.
+/// on, the CPU whose it was (QEMU's index, from 0), the moment before the
+/// detach that resumed the VM, and the trigger's result.
 pub struct Killed<T>
 {
     pub pc: u64,
@@ -255,9 +255,11 @@ pub fn act_at_breakpoint<T: Send + 'static>(
         .context("removing the breakpoint")?;
     // The detach is complete once its `OK` arrives, whether or not QEMU,
     // the VM resumed, has exited before the acknowledgement is written: the
-    // death the act causes can power the guest off at once.
-    stub.detach().context("detaching, which resumes the VM")?;
+    // death the act causes can power the guest off at once. For the same
+    // reason the moment of the resume is taken before the detach is sent,
+    // which no power-off can precede.
     let resumed = Instant::now();
+    stub.detach().context("detaching, which resumes the VM")?;
     let triggered = trigger
         .join()
         .map_err(|_| crate::error::Error::msg("the trigger's thread panicked"))?;
@@ -465,6 +467,87 @@ mod tests
             "{report}"
         );
         assert!(report.contains("W00"), "{report}");
+        stub.join().unwrap();
+    }
+
+    /// A gdbstub on `listener` whose CPU 0 stops at 0x1000, on code of
+    /// zeros, and that, on the detach, sends the instant it read it on
+    /// `detached`, shuts its reading down, so the detach's acknowledgement
+    /// meets a closed socket, replies `OK` and closes: a QEMU that the
+    /// target's death powers off and ends as soon as the VM resumes.
+    fn ending_on_detach(
+        listener: std::os::unix::net::UnixListener,
+        detached: std::sync::mpsc::Sender<Instant>,
+    ) -> thread::JoinHandle<()>
+    {
+        use std::io::{Read as _, Write as _};
+        thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut reader = gdb_rsp::frame::PacketReader::<{ gdb_rsp::PACKET_SIZE }>::new();
+            let mut byte = [0u8; 1];
+            while s.read(&mut byte).unwrap() == 1
+            {
+                let Some(gdb_rsp::frame::Event::Packet(body)) = reader.push(byte[0])
+                else
+                {
+                    continue;
+                };
+                let reply = match body.first()
+                {
+                    Some(b'?') => "S05".to_owned(),
+                    Some(b'c') => "T05thread:01;".to_owned(),
+                    Some(b'g') => "00".to_owned(),
+                    Some(b'p') => le_hex(0x1000),
+                    Some(b'm') => "00".repeat(CODE_CHECK_BYTES),
+                    Some(b'D') =>
+                    {
+                        detached.send(Instant::now()).unwrap();
+                        s.shutdown(std::net::Shutdown::Read).unwrap();
+                        "OK".to_owned()
+                    }
+                    _ => "OK".to_owned(),
+                };
+                s.write_all(b"+").unwrap();
+                s.write_all(&crate::qemu_gdb::frame(reply.as_bytes()).unwrap())
+                    .unwrap();
+                if body.first() == Some(&b'D')
+                {
+                    return;
+                }
+            }
+        })
+    }
+
+    // Defect caught: a kill whose detach was answered `OK` failed because
+    // QEMU, ended by the death the resume caused, had closed its socket
+    // before the reply's acknowledgement (the `shutdown` case's
+    // `procmgr-reaper` cause); and the moment of the resume taken after the
+    // detach returned, later than a power-off the death caused, which the
+    // case judges a shutdown before the kill.
+    #[test]
+    fn a_kill_whose_vm_ends_at_the_detach_resumed_before_it()
+    {
+        let dir = crate::socket_dir::SocketDir::create().unwrap();
+        let sock = dir.socket("ending.gdb").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stub = ending_on_detach(std::os::unix::net::UnixListener::bind(&sock).unwrap(), tx);
+        let function = Function {
+            address: 0x1000,
+            code: vec![0; CODE_CHECK_BYTES],
+        };
+        let killed = act_at_breakpoint(
+            Arch::X86_64,
+            &sock,
+            0,
+            &function,
+            Take::Any,
+            Act::Kill,
+            || (),
+        )
+        .unwrap();
+        assert_eq!((killed.pc, killed.cpu), (0x1000, 0));
+        let detached = rx.recv().unwrap();
+        assert!(killed.resumed <= detached);
         stub.join().unwrap();
     }
 

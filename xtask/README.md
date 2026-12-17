@@ -1520,7 +1520,8 @@ act on it, the step past the breakpoint, its removal or the detach) and the pack
 awaiting or acknowledging, and says what QEMU did 8 s later: its exit status, or that it still ran,
 and the reason QMP's `SHUTDOWN` event gave, or that QMP gave none. A detach whose reply `OK` has
 arrived is complete: the VM runs from then, so an acknowledgement of that reply that finds the
-socket closed, by a QEMU the death powered off and ended at once, fails no boot. The QMP and
+socket closed, by a QEMU the death powered off and ended at once, fails no boot, and the kill's
+moment, which the power-off must follow, is taken before the detach is sent. The QMP and
 gdbstub sockets are `core-death.qmp` and `core-death.gdb` in the case's socket directory
 ([§ Cases](#cases)).
 

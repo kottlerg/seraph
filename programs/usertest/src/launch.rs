@@ -897,14 +897,49 @@ fn refer(resolver: u64, job: u64, children: &mut Vec<u64>) -> Result<u64, String
         .ok_or_else(|| format!("LAUNCH_VIEW replied {:#x}, not a ticket", reply.label))
 }
 
-/// Send `REFERRALS` `request` on `resolver`: the reply.
-fn referrals(resolver: u64, request: ReferralsRequest) -> Result<IpcMessage, String>
+/// Send `REFERRALS` `request` on `resolver`: the code the view service
+/// answers.
+#[inline(never)]
+fn referrals(resolver: u64, request: ReferralsRequest) -> Result<u64, String>
 {
-    ipc_call(
+    let reply = ipc_call(
         resolver,
         &viewd_labels::referrals_message(request),
         "REFERRALS",
-    )
+    )?;
+    delete_caps(&reply);
+    Ok(reply.label)
+}
+
+/// Read the first pending referral on `resolver` (`REFERRAL_NEXT`): it is
+/// `ticket`'s, of [`REFERRED_APP`] asking `/files` read-write alone.
+#[inline(never)]
+fn next_is(resolver: u64, ticket: u64) -> Result<(), String>
+{
+    let next = ipc_call(
+        resolver,
+        &viewd_labels::referrals_message(ReferralsRequest::Next { after: 0 }),
+        "REFERRALS",
+    )?;
+    delete_caps(&next);
+    let read = ReferralAnswer::from_reply(&next).is_some_and(|answer| {
+        answer.ticket == ticket
+            && answer.read_write == viewd_labels::REFERRED_FILES
+            && answer.read_only == 0
+            && answer.identifier == REFERRED_APP.as_bytes()
+            && answer.entry == b"files"
+    });
+    if read
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(format!(
+            "REFERRALS NEXT replied {:#x}, not the referral of {ticket}",
+            next.label
+        ))
+    }
 }
 
 /// Send `TICKET` of `ticket` on `job`, with a signal of `notification`
@@ -932,41 +967,23 @@ fn refused_referral(
     children: &mut Vec<u64>,
 ) -> Result<(), String>
 {
-    let watch = referrals(
-        resolver,
-        ReferralsRequest::Watch {
-            signal: signal_of(leader)?,
-        },
-    )?;
-    expect(watch.label, viewd_errors::SUCCESS)?;
+    let watch = ReferralsRequest::Watch {
+        signal: signal_of(leader)?,
+    };
+    expect(referrals(resolver, watch)?, viewd_errors::SUCCESS)?;
     let referred = refer(resolver, job, children)?;
     signalled(leader, "the leader")?;
-    let next = referrals(resolver, ReferralsRequest::Next { after: 0 })?;
-    let read = ReferralAnswer::from_reply(&next).is_some_and(|answer| {
-        answer.ticket == referred
-            && answer.read_write == viewd_labels::REFERRED_FILES
-            && answer.read_only == 0
-            && answer.identifier == REFERRED_APP.as_bytes()
-            && answer.entry == b"files"
-    });
-    if !read
-    {
-        return Err(format!(
-            "REFERRALS NEXT replied {:#x}, not the referral of {referred}",
-            next.label
-        ));
-    }
+    next_is(resolver, referred)?;
     expect(
         ticket(job, referred, Some(launcher))?,
         viewd_errors::PENDING,
     )?;
-    let refusal = referrals(resolver, ReferralsRequest::Refuse { ticket: referred })?;
-    expect(refusal.label, viewd_errors::SUCCESS)?;
+    let refuse = ReferralsRequest::Refuse { ticket: referred };
+    expect(referrals(resolver, refuse)?, viewd_errors::SUCCESS)?;
     signalled(launcher, "the launcher")?;
     expect(ticket(job, referred, None)?, viewd_errors::REFERRAL_REFUSED)?;
     expect(ticket(job, referred, None)?, viewd_errors::NOT_FOUND)?;
-    let again = referrals(resolver, ReferralsRequest::Refuse { ticket: referred })?;
-    expect(again.label, viewd_errors::NOT_FOUND)
+    expect(referrals(resolver, refuse)?, viewd_errors::NOT_FOUND)
 }
 
 /// Fill `job`'s quota of tickets, the first read pending with

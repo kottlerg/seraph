@@ -254,17 +254,26 @@ fn answer(
             let outcome = launch::adopt_leader(viewd, admitted, ipc_buf);
             reply.set_status(outcome.err().unwrap_or(viewd_errors::SUCCESS));
         }
-        (ViewOp::Referrals, Some(viewd)) => match launch::referrals(viewd, admitted)
-        {
-            Ok(answer) => reply.set(answer),
-            Err(code) => reply.set_status(code),
-        },
+        (ViewOp::Referrals, Some(viewd)) => referrals_into(admitted, viewd, reply),
         (ViewOp::Ticket, Some(viewd)) => reply.set_status(launch::ticket(viewd, admitted)),
         // `Endpoint::Request` holds only the operations above.
         (ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward, _) =>
         {
             reply.set(wrong_kind());
         }
+    }
+}
+
+/// Answer the `REFERRALS` `admitted` on `viewd`'s view into `reply`: kept
+/// out of [`answer`], whose frame would otherwise hold its answer's message
+/// beside the other arms'.
+#[inline(never)]
+fn referrals_into(admitted: &Admitted<'_, ViewOp>, viewd: &Viewd, reply: &mut Reply)
+{
+    match launch::referrals(viewd, admitted)
+    {
+        Ok(answer) => reply.set(answer),
+        Err(code) => reply.set_status(code),
     }
 }
 

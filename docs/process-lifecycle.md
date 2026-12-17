@@ -866,7 +866,9 @@ The death-notification flow:
 
 Memory caps the dead process held in its CSpace become unreachable when
 procmgr's teardown revokes and deletes the child's `CSpace`; a copy the
-process moved or derived into another `CSpace` outlives it. Memmgr's
+process moved or derived into another `CSpace` outlives it, except a copy of a
+grant the process took through a charge-only node handle, which memmgr revokes
+at the death. Memmgr's
 intermediary derivations (retained at allocation time
 per the derive-twice pattern) are unaffected and are what the
 reclamation step inserts back into the free pool.

@@ -52,7 +52,7 @@ pub use arena::{
     Arena, ArenaLayout, Attachment, BadgeLink, Commitment, DeferredRun, DiskNode, DiskState,
     FrameDesc, GrantLink, HolderLink, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle,
     NodeIdx, OBJECT_MAX_ATTACHMENTS, OWN_CAP, ProcessCaps, ProcessRecord, RegionIds, RegionNode,
-    SLOT_CACHE_LEVELS, SLOT_CACHE_MARK, SLOT_CACHE_SLOTS, SLOTS_PER_PAGE, Share, SlotCache,
+    Revoke, SLOT_CACHE_LEVELS, SLOT_CACHE_MARK, SLOT_CACHE_SLOTS, SLOTS_PER_PAGE, Share, SlotCache,
     SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
 };
 pub use budget::{
@@ -69,10 +69,10 @@ pub use disk::{
 pub use fill::{FILL_CHUNKS, FillChunk, FillPath, fill_chunks, fill_path};
 pub use index::{BUCKETS_PER_PAGE, ProcessIndex, WordStore, key_of};
 pub use ledger::{
-    BackError, ClockHand, Commit, Escalate, Finds, GRANT_RUN_SLOTS, HANDLE_SLOTS, Ledger,
-    Membership, NO_LEND_VISITS, NoLendStep, PROCESS_SLOTS, Promotable, RegionError, ResizeError,
-    SUB_NODE_SLOTS, SWEEP_SPAN_CHUNKS, SealError, SectionState, Superpages, SwapError, Teardown,
-    TeardownBudget, Victim, WindowCuts, region_slots,
+    BackError, ClockHand, Commit, Escalate, Finds, GRANT_RUN_SLOTS, GrantCharge, HANDLE_SLOTS,
+    Ledger, Membership, NO_LEND_VISITS, NoLendStep, PROCESS_SLOTS, Promotable, RegionError,
+    ResizeError, SUB_NODE_SLOTS, SWEEP_SPAN_CHUNKS, SealError, SectionState, Superpages, SwapError,
+    Teardown, TeardownBudget, Victim, WindowCuts, region_slots,
 };
 pub use pool::{
     CACHE_CHUNKS_MAX, CACHE_POOL_SHARE, CacheFill, Fit, FreePool, Grant, GrantEntry,

@@ -8,7 +8,8 @@ release-status codes, `MAX_RELEASE_DEFERRALS`, `RELEASE_RETRY_BUDGET_US`, and
 `HANDOVER_CALL_TIMEOUT_MS`; the sender's chunk encoders, its captured-history byte ring
 (`HistoryRing`, which packs entries, text lines and log
 records, by length and reads them back by absolute push sequence), and record of names to send
-again (`NameResend`), which init-logd
+again and of deferred releases (`NameResend`, which defers the release while a name or a history
+entry is unsent), which init-logd
 (`services/init/src/logging.rs`) drives; and the receiver's chunk decoder, time-bounded release
 retry (`retry_within`), release outcome (`release_outcome`) and pull-and-release rounds
 (`run_rounds`), which real-logd (`services/logd/src/handover.rs`) drives. It holds

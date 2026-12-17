@@ -160,6 +160,15 @@ impl<const BYTES: usize> HistoryRing<BYTES>
         self.total
     }
 
+    /// The live entries `cursor` has still to read: 0 once it has caught up
+    /// with the last push. An entry evicted before the cursor read it is not
+    /// counted, as [`Self::read_next`] skips it.
+    #[must_use]
+    pub fn unread(&self, cursor: &HistoryCursor) -> u64
+    {
+        self.total.saturating_sub(cursor.seq.max(self.first_seq))
+    }
+
     /// Append one text line at `level` (an `ipc::stream_labels::LEVEL_*`
     /// code; any other code is kept as `LEVEL_INFO`), evicting the oldest entries
     /// until it fits. An empty line is not recorded; a line longer than
@@ -525,5 +534,31 @@ mod tests
         let lines = read_all(&ring, &mut HistoryCursor::default());
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].2.len(), LINE_BUF_SIZE);
+    }
+
+    /// The count init-logd defers its release on while its drain has entries
+    /// still to send (#2460): every live entry past the cursor, none evicted.
+    #[test]
+    fn unread_counts_the_live_entries_past_the_cursor()
+    {
+        let mut ring = HistoryRing::<SMALL>::new();
+        let mut cursor = HistoryCursor::new();
+        assert_eq!(ring.unread(&cursor), 0);
+        ring.push(1, 1, INFO, &[b'a'; 160]);
+        ring.push(1, 2, INFO, &[b'b'; 160]);
+        assert_eq!(ring.unread(&cursor), 2);
+        let mut out = [0u8; ENTRY_MAX_BYTES];
+        assert!(ring.read_next(&mut cursor, &mut out).is_some());
+        assert_eq!(ring.unread(&cursor), 1);
+        // Three more 160-byte lines evict the two oldest: the one the cursor
+        // has still to read among them is no longer counted.
+        for us in 3..6
+        {
+            ring.push(1, us, INFO, &[b'c'; 160]);
+        }
+        assert_eq!(ring.unread(&cursor), 3);
+        while ring.read_next(&mut cursor, &mut out).is_some()
+        {}
+        assert_eq!(ring.unread(&cursor), 0);
     }
 }

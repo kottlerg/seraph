@@ -7,11 +7,14 @@
 //!
 //! Both ends build against these definitions: init-logd
 //! (`services/init/src/logging.rs`) packs replies with the `encode_*`
-//! functions and tracks the names it must send again ([`NameResend`]);
+//! functions, tracks the names it must send again and decides its release
+//! on them and on the history entries still unsent ([`NameResend`]);
 //! real-logd (`services/logd/src/handover.rs`) decodes replies with
 //! [`decode`] and retries its release with [`retry_within`]. The
 //! wire format is specified in
 //! [handover-protocol.md](../../docs/handover-protocol.md).
+
+use core::fmt::Write;
 
 use ipc::log_flush::{FLUSH_DENIED, FlushAnswer};
 use ipc::log_labels::{
@@ -23,6 +26,8 @@ use ipc::log_record::RECORD_MAX_BYTES;
 use ipc::stream_labels::{level_bits, level_of};
 use ipc::{IpcMessage, LOG_LABELS_VERSION};
 use syscall_abi::MSG_DATA_WORDS_MAX;
+
+use crate::{BoundedStr, LINE_BUF_SIZE};
 
 /// `HANDOVER_PULL` reply status: more chunks follow.
 pub const REPLY_MORE: u64 = 0;
@@ -177,7 +182,9 @@ fn query_refusal(label: u64, msg: &IpcMessage) -> IpcMessage
 /// `HANDOVER_RELEASE` reply status: released; init-logd exits.
 pub const RELEASE_ACK: u64 = 0;
 /// `HANDOVER_RELEASE` reply status: a display name changed after its slot was
-/// sent; init-logd keeps serving and real-logd pulls again before releasing.
+/// sent, or the history holds an entry the drain has not sent (one taken
+/// after the last `DONE`); init-logd keeps serving and real-logd pulls again
+/// before releasing.
 pub const RELEASE_PENDING: u64 = 1;
 
 /// `HANDOVER_PULL` and `HANDOVER_RELEASE` reply status: refused, to a sender
@@ -187,7 +194,7 @@ pub const HANDOVER_REFUSED: u64 = 2;
 
 /// Number of times init-logd answers `HANDOVER_RELEASE` with
 /// [`RELEASE_PENDING`] before it acknowledges regardless, so a sender that
-/// keeps registering names cannot hold the handover open. Real-logd issues at
+/// keeps registering names or logging cannot hold the handover open. Real-logd issues at
 /// most `MAX_RELEASE_DEFERRALS + 1` pull-and-release rounds, the last of which
 /// init-logd acknowledges.
 pub const MAX_RELEASE_DEFERRALS: u32 = 8;
@@ -532,7 +539,8 @@ pub enum Release
 {
     /// Init-logd acknowledged and exits.
     Acked,
-    /// Init-logd has names to send again and keeps serving; pull again.
+    /// Init-logd has names or history entries to send and keeps serving; pull
+    /// again.
     Pending,
     /// The last attempt ran out of [`HANDOVER_CALL_TIMEOUT_MS`]: init-logd
     /// may have taken it and answered after the expiry, either way, or not
@@ -600,12 +608,15 @@ fn inline_bytes(reply: &IpcMessage, start_word: usize, declared_len: u64) -> Opt
 }
 
 /// init-logd's record of slots whose display name changed after the handover
-/// began, which it must send again before it releases.
+/// began, which it must send again before it releases, and of the releases it
+/// has deferred.
 ///
 /// The handover sends every slot once, before the history entries; a sender that
 /// registers or changes its name after that (during the history drain, or
 /// between `DONE` and `HANDOVER_RELEASE`) would otherwise reach real-logd with
-/// no name. `N` is init-logd's slot-table size.
+/// no name. A line taken between `DONE` and `HANDOVER_RELEASE` is in the
+/// history but in no chunk sent, so the release is deferred for it too
+/// ([`Self::release_status`]). `N` is init-logd's slot-table size.
 pub struct NameResend<const N: usize>
 {
     started: bool,
@@ -652,12 +663,18 @@ impl<const N: usize> NameResend<N>
         Some(slot)
     }
 
-    /// The status to answer `HANDOVER_RELEASE` with: [`RELEASE_PENDING`] while
-    /// a slot is still to be sent and fewer than [`MAX_RELEASE_DEFERRALS`]
-    /// releases were deferred, else [`RELEASE_ACK`].
-    pub fn release_status(&mut self) -> u64
+    /// The status to answer `HANDOVER_RELEASE` with, `unsent_entries` being
+    /// the history entries the drain has still to send
+    /// (`HistoryRing::unread`): [`RELEASE_PENDING`] while a slot or an entry
+    /// is still to be sent and fewer than [`MAX_RELEASE_DEFERRALS`] releases
+    /// were deferred, else [`RELEASE_ACK`]. An acknowledgement with entries
+    /// unsent is the bound's: those lines were written to the console and
+    /// reach no history real-logd serves, and init-logd says so
+    /// ([`unsent_text`]).
+    pub fn release_status(&mut self, unsent_entries: u64) -> u64
     {
-        if self.pending.contains(&true) && self.deferrals < MAX_RELEASE_DEFERRALS
+        if (self.pending.contains(&true) || unsent_entries != 0)
+            && self.deferrals < MAX_RELEASE_DEFERRALS
         {
             // Below `MAX_RELEASE_DEFERRALS` here, so the count cannot wrap.
             self.deferrals = self.deferrals.saturating_add(1);
@@ -668,6 +685,21 @@ impl<const N: usize> NameResend<N>
             RELEASE_ACK
         }
     }
+}
+
+/// The text of init-logd's line saying that it acknowledged the release with
+/// `unsent` history entries its drain had not sent, its deferrals spent
+/// ([`NameResend::release_status`]).
+#[must_use]
+pub fn unsent_text(unsent: u64) -> BoundedStr<LINE_BUF_SIZE>
+{
+    let mut text = BoundedStr::new();
+    let _ = write!(
+        text,
+        "handover: {unsent} history entries not sent, the release acknowledged after \
+         {MAX_RELEASE_DEFERRALS} deferrals"
+    );
+    text
 }
 
 impl<const N: usize> Default for NameResend<N>
@@ -1372,9 +1404,9 @@ mod tests
         let mut resend = NameResend::<4>::new();
         resend.start();
         resend.note_name_change(0);
-        assert!(is_release_pending(resend.release_status()));
+        assert!(is_release_pending(resend.release_status(0)));
         assert_eq!(resend.take_next(), Some(0));
-        assert_eq!(resend.release_status(), RELEASE_ACK);
+        assert_eq!(resend.release_status(0), RELEASE_ACK);
     }
 
     #[test]
@@ -1385,10 +1417,10 @@ mod tests
         for _ in 0..MAX_RELEASE_DEFERRALS
         {
             resend.note_name_change(1);
-            assert_eq!(resend.release_status(), RELEASE_PENDING);
+            assert_eq!(resend.release_status(0), RELEASE_PENDING);
         }
         resend.note_name_change(1);
-        assert_eq!(resend.release_status(), RELEASE_ACK);
+        assert_eq!(resend.release_status(0), RELEASE_ACK);
     }
 
     #[test]
@@ -1398,5 +1430,55 @@ mod tests
         resend.start();
         resend.note_name_change(4);
         assert_eq!(resend.take_next(), None);
+    }
+
+    /// Defect caught: init-logd acknowledged a release while its history held
+    /// an entry taken after the drain's `DONE`, so the line was written to the
+    /// console and reached no history real-logd serves (#2460).
+    #[test]
+    fn release_is_deferred_while_a_history_entry_is_unsent()
+    {
+        use crate::history::{ENTRY_MAX_BYTES, HistoryCursor, HistoryRing};
+        use ipc::stream_labels::LEVEL_INFO;
+
+        let mut ring = HistoryRing::<1024>::new();
+        let mut cursor = HistoryCursor::new();
+        let mut out = [0u8; ENTRY_MAX_BYTES];
+        let mut resend = NameResend::<4>::new();
+        resend.start();
+        ring.push(7, 1, LEVEL_INFO, b"sent by the drain");
+        while ring.read_next(&mut cursor, &mut out).is_some()
+        {}
+        // The drain has caught up and answered `DONE`; a sender's line lands
+        // before real-logd's release.
+        ring.push(7, 2, LEVEL_INFO, b"taken after DONE");
+        assert_eq!(resend.release_status(ring.unread(&cursor)), RELEASE_PENDING);
+        // The further drain sends it, and the next release is acknowledged.
+        let entry = ring
+            .read_next(&mut cursor, &mut out)
+            .expect("the entry taken after DONE");
+        assert_eq!(out.get(..entry.len), Some(&b"taken after DONE"[..]));
+        assert_eq!(resend.release_status(ring.unread(&cursor)), RELEASE_ACK);
+    }
+
+    #[test]
+    fn release_deferrals_for_unsent_entries_are_bounded()
+    {
+        let mut resend = NameResend::<4>::new();
+        resend.start();
+        for _ in 0..MAX_RELEASE_DEFERRALS
+        {
+            assert_eq!(resend.release_status(1), RELEASE_PENDING);
+        }
+        assert_eq!(resend.release_status(1), RELEASE_ACK);
+    }
+
+    #[test]
+    fn unsent_text_names_the_entries_and_the_deferrals()
+    {
+        assert_eq!(
+            unsent_text(3).as_str(),
+            "handover: 3 history entries not sent, the release acknowledged after 8 deferrals"
+        );
     }
 }

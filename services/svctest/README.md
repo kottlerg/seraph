@@ -269,9 +269,10 @@ services/svctest/
         │                      #   a stopped process taken after its continue, the queue's
         │                      #   bound and drop count, a stated end; the refusals
         ├── jobs.rs            # procmgr's jobs: CONFIGURE_TREE's job-root mark and its
-        │                      #   refusals, LIST_JOBS, DESTROY_JOB and its refusals, STOP
-        │                      #   and CONTINUE on a job, also after its first process
-        │                      #   exits, and the job's end event
+        │                      #   refusals; a session's jobs listed and ended through
+        │                      #   sessiond's stop endpoint, STOP and CONTINUE on a job,
+        │                      #   also after its first process exits, and the job's end
+        │                      #   event
         ├── verified_read.rs   # procmgr's verified read of a data file: the body returned and
         │                      #   charged while held, the build's root pin reported; another
         │                      #   name, another role, a flipped byte, no signature, past the

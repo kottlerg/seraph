@@ -2858,11 +2858,13 @@ observers are posted its end after its last process's.
 | 7 | `INVALID_ARGUMENT` | No live job of the root carries the key: a job that has ended, a key of an earlier listing, or one the root never gave |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
 
-svctest's `procmgr_jobs` phase lists the two jobs of a leader it marked, stops and continues one
-through the launcher of its first process before and after that process's exit, and checks that
-the verb reaches every member of that job and no other process; destroys it with `DESTROY_JOB`,
-its observer posted `OBSERVE_CAUSE_JOB_ENDED`; and is refused the ended job's key and a key of an
-earlier listing `INVALID_ARGUMENT`
+svctest's `procmgr_jobs` phase reaches `LIST_JOBS` and `DESTROY_JOB` through sessiond's stop
+endpoint, on the jobs of a session's leader, which sessiond marks a job root: it lists the two jobs
+(`LIST_CANDIDATES`), stops and continues one through the launcher of its first process before and
+after that process's exit, and checks that the verb reaches every member of that job and no other
+process; ends it with `STOP_CANDIDATE`, which sessiond serves with `DESTROY_JOB`, its observer
+posted `OBSERVE_CAUSE_JOB_ENDED`; and is answered `NO_CANDIDATE` for the ended job's key and a key
+of an earlier listing, each of which every session's job root refused to sessiond's `DESTROY_JOB`
 ([services/svctest/README.md](../../svctest/README.md)).
 
 ### Label 54: `OPEN_INDEX`

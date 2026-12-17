@@ -118,4 +118,59 @@ mod tests
         assert!(Resolvable::SESSION.command());
         assert!(Resolvable::SESSION.app(0) && Resolvable::SESSION.app(255));
     }
+
+    // Defect caught: for some listing of a launch view's `/apps`, an app
+    // outside it resolved or one in it refused; for some seal, a path
+    // answered otherwise than by the count of entries that run it.
+    #[test]
+    fn every_listing_and_every_seal_resolve_exactly()
+    {
+        // Every listing of the apps 0 to 5, by a mask of its indices.
+        let lists = |mask: u32, index: usize| {
+            u32::try_from(index)
+                .ok()
+                .and_then(|index| mask.checked_shr(index))
+                .is_some_and(|bit| bit & 1 == 1)
+        };
+        for mask in 0..64
+        {
+            let listed: Vec<usize> = (0..6).filter(|&index| lists(mask, index)).collect();
+            let view = Resolvable {
+                commands: mask & 1 == 1,
+                apps: Some(&listed),
+            };
+            assert_eq!(view.command(), mask & 1 == 1);
+            for index in 0..8
+            {
+                assert_eq!(
+                    view.app(index),
+                    index < 6 && lists(mask, index),
+                    "{mask} {index}"
+                );
+            }
+        }
+        // Every seal of three entries over three executables.
+        let paths: [&[u8]; 3] = [b"bin/a", b"bin/b", b"bin/c"];
+        for first in paths
+        {
+            for second in paths
+            {
+                for third in paths
+                {
+                    let entries = [(&b"x"[..], first), (b"y", second), (b"z", third)];
+                    for path in paths
+                    {
+                        let mut running = entries.iter().filter(|&&(_, exec)| exec == path);
+                        let expected = match (running.next(), running.next())
+                        {
+                            (None, _) => Err(ByExec::Absent),
+                            (Some(&(name, _)), None) => Ok(name),
+                            (Some(_), Some(_)) => Err(ByExec::Ambiguous),
+                        };
+                        assert_eq!(by_exec(entries, path), expected);
+                    }
+                }
+            }
+        }
+    }
 }

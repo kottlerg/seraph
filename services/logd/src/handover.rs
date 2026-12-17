@@ -152,7 +152,8 @@ unsafe fn pull_all(handover_send_cap: u64, ipc_buf: *mut u64, table: &mut SlotTa
 /// Init-logd is alive until it acknowledges a release, so the first
 /// *delivered* call returns `Ok`: [`Release::Acked`], or
 /// [`Release::Pending`] when init-logd defers the release because a name
-/// changed after its slot was sent. The retry recovers a release whose
+/// changed after its slot was sent or its history holds an entry the drain
+/// has not sent. The retry recovers a release whose
 /// request was dropped (init-logd never saw it, so it is still serving).
 /// The time budget bounds the loop, whatever the system load does to the
 /// pace of attempts; a genuinely unreachable init-logd is left serving

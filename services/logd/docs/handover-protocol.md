@@ -35,7 +35,7 @@ lost there would reach real-logd only when real-logd refuses the sender's next
 line for it and the sender registers again
 ([`ipc-interface.md`](ipc-interface.md) § `stream_labels::STREAM_REGISTER_NAME`),
 which costs that sender two calls. Init-logd therefore sends such a slot again (see
-[Name changes during the drain](#name-changes-during-the-drain)).
+[Deferred releases](#deferred-releases)).
 
 On a logd **restart** (per
 [Restart Protocol](../../svcmgr/docs/restart-protocol.md#supervision-hierarchy))
@@ -127,7 +127,7 @@ clients). A signal never blocks, so logd waits on svcmgr at no step.
   `HANDOVER_COMPLETE` flag and self-terminates on its next receive-loop
   iteration — or `label = RELEASE_PENDING (1)`, by which init-logd defers
   the release and keeps serving (see
-  [Name changes during the drain](#name-changes-during-the-drain)).
+  [Deferred releases](#deferred-releases)).
   Real-logd retries a release whose call fails, for up to
   `RELEASE_RETRY_BUDGET_US` (1 s) of wall-clock time, until one is delivered
   (see [Termination](#termination)).
@@ -193,7 +193,7 @@ No inline bytes. No transferred caps.
 One entry from init-logd's per-sender slot table. Sent once per
 non-zero slot, in slot-index order, and again for each slot whose name
 changed after the slot pass began (see
-[Name changes during the drain](#name-changes-during-the-drain)).
+[Deferred releases](#deferred-releases)).
 
 | Word | Meaning |
 |---|---|
@@ -272,7 +272,7 @@ init-logd still holds; the counts carry those of the senders it evicted
 and of the names it renamed away from, so real-logd's next number of a
 name follows every number init-logd gave it. Sent once per counted name,
 in the order init-logd first counted each, after the history entries
-(see [Name changes during the drain](#name-changes-during-the-drain)).
+(see [Deferred releases](#deferred-releases)).
 
 | Word | Meaning |
 |---|---|
@@ -301,7 +301,7 @@ before it gave one. It follows the last `COUNT` chunk.
 Real-logd raises its own overflow counter to it
 ([`SlotTable::observe_overflow`](../slot-table/src/lib.rs)). No inline bytes.
 
-## Name changes during the drain
+## Deferred releases
 
 Init-logd sends the header, then every occupied slot, then the history
 lines, then the count of every name it numbered and its overflow counter
@@ -314,11 +314,21 @@ remaining history entries and before `DONE`. A name change that arrives
 after `DONE` and before `HANDOVER_RELEASE` is caught at the release:
 init-logd answers `RELEASE_PENDING`, keeps serving, and real-logd pulls
 again (receiving the recorded `SLOT` chunks, any history entries pushed
-since, the count pass, and `DONE`) before it repeats the release. Init-logd defers at most
-`MAX_RELEASE_DEFERRALS` (8) releases and acknowledges the next one
-whatever is pending, so a sender that keeps renaming itself cannot hold
-the handover open; real-logd makes at most `MAX_RELEASE_DEFERRALS + 1`
-pull-and-release rounds.
+since, the count pass, and `DONE`) before it repeats the release.
+
+Init-logd keeps taking the senders' lines between its `DONE` and the release, and a line it takes
+there is written to the console and pushed to the history ring after the drain has caught up, so
+no chunk of that drain carries it. The release is deferred for it the same way: while the ring holds
+an entry the drain has not sent (`HistoryRing::unread`), init-logd answers `RELEASE_PENDING`, and
+the further drain sends the entry before its `DONE`. Every line init-logd takes before the release
+it acknowledges is therefore in the history real-logd serves, short of the bound below.
+
+Init-logd defers at most `MAX_RELEASE_DEFERRALS` (8) releases, for names and entries together, and
+acknowledges the next one whatever is pending, so a sender that keeps renaming itself or logging
+cannot hold the handover open; real-logd makes at most `MAX_RELEASE_DEFERRALS + 1` pull-and-release
+rounds. An acknowledgement the bound forces with entries unsent leaves their lines on the console
+and in no history, and init-logd writes a `WARN` line counting them before its last line
+(`handover: <n> history entries not sent, the release acknowledged after 8 deferrals`).
 
 ## Termination
 
@@ -352,8 +362,10 @@ init-logd is the kernel log's first reader
 kernel's lines under `LOG_BADGE_KERNEL` (3), which the drain sends as any slot's lines. The first
 `HANDOVER_PULL` ends that reading: before init-logd builds the first chunk it reads what the
 kernel holds, writes and records it, acknowledges it with an empty read, and unbinds its
-notification; it reads no more. An acknowledged release with no pull before it (a pull the
-kernel dropped) ends the reading the same way before init-logd's last line. The history the
+notification; it reads no more. A release with no pull before it (a pull the kernel dropped) ends
+the reading the same way, before init-logd counts the entries its drain has not sent, so the
+kernel's last lines defer that release as any unsent entry does
+([Deferred releases](#deferred-releases)). The history the
 drain sends therefore holds every kernel line init-logd wrote, and no line is written twice.
 
 The records the kernel appends from then on wait in its ring. Once it holds the drained table,
@@ -370,11 +382,11 @@ cleared when its notification was freed, and the new one's bind replaces any bin
 
 | Symptom | Cause | Recovery |
 |---|---|---|
-| `HANDOVER_PULL` IPC returns error mid-drain | A kernel IPC rendezvous race on the shared endpoint, or an invalid `log_ep_handover_send` | The drain returns; logd still issues `HANDOVER_RELEASE`, so init-logd is released. At most some pre-handover history is lost. The names of slots not yet sent reach real-logd when each sender's next message is refused for its name and the sender registers again ([`ipc-interface.md`](ipc-interface.md) § `stream_labels::STREAM_REGISTER_NAME`). |
+| `HANDOVER_PULL` IPC returns error mid-drain | A kernel IPC rendezvous race on the shared endpoint, or an invalid `log_ep_handover_send` | The drain returns; logd still issues `HANDOVER_RELEASE`. Init-logd defers it while its history holds entries the drain has not sent ([Deferred releases](#deferred-releases)), so real-logd pulls again and the drain goes on where it stopped; the chunk the failed call carried, when init-logd built it, is lost. When the deferrals run out first, the names of slots not yet sent reach real-logd when each sender's next message is refused for its name and the sender registers again ([`ipc-interface.md`](ipc-interface.md) § `stream_labels::STREAM_REGISTER_NAME`). |
 | `HANDOVER_RELEASE` never delivered (logd never launches, or every instance dies before its release and svcmgr restarts none after the last) | No init-logd→logd channel exists | init-logd keeps serving and procmgr never reaps init; init's memory caps stay held until shutdown — a benign hold, not a wedge. procmgr does not force-stop init-logd (see [procmgr IPC interface](../../procmgr/docs/ipc-interface.md) § `INIT_TEARDOWN_DONE`). |
 | `HANDOVER_RELEASE` retries exhausted (`send_release` retries for `RELEASE_RETRY_BUDGET_US` (1 s), no attempt delivered, the last failing other than by running out) | init-logd unreachable on the handover SEND for every attempt | `send_release` returns without an ack and logd deletes `cap[1]` regardless; init-logd keeps serving and procmgr never reaps init, so init's memory caps stay held until shutdown (the same benign hold as the row above, unless a restart of logd releases it). |
 | Handover call runs out (`HANDOVER_CALL_TIMEOUT_MS`) | No init-logd receives (it exited after svcmgr minted the SEND, before procmgr's reap), or init-logd did not answer within the bound | The drain ends as on a failed call, and logd still issues the release, whose attempts are bounded the same way. A release that runs out (the first attempt's bound spends `RELEASE_RETRY_BUDGET_US`) may have been taken and answered after the expiry, so logd drains again and, when init-logd answers that drain, releases again, within the `MAX_RELEASE_DEFERRALS + 1` rounds. With no init-logd receiving, the transfer ends after one bound on the pull and one on the release, and an init-logd that exited on a release it answered late costs one bound more, on the next pull; logd then serves what it pulled. |
-| `HANDOVER_RELEASE` deferred `MAX_RELEASE_DEFERRALS` (8) times | Senders kept registering or changing names through every round | Init-logd acknowledges the next release whatever is pending and exits; a name first registered in that last window reaches real-logd when the sender's next message is refused for it and the sender registers again, and a name changed there reaches it only if its sender registers again. |
+| `HANDOVER_RELEASE` deferred `MAX_RELEASE_DEFERRALS` (8) times | Senders kept registering or changing names, or logging between each `DONE` and the release, through every round | Init-logd acknowledges the next release whatever is pending and exits; a name first registered in that last window reaches real-logd when the sender's next message is refused for it and the sender registers again, and a name changed there reaches it only if its sender registers again. A line taken in that last window is on the console and in no history, and init-logd's `WARN` line before its last line counts such lines. |
 | Reply with unknown `word(0)` kind | Wire-format drift; one side built against an out-of-sync `logd-codec` or `shared/ipc` revision | Real-logd skips the chunk and continues. A bounded iteration cap (`MAX_ITERS`) in `pull_all` guarantees termination on a malformed reply stream. |
 | `SLOT`, `LINE`, `RECORD`, or `COUNT` length word larger than the carried payload | A malformed or hostile reply | Real-logd takes the bytes the message carries and ignores the excess; the declared length cannot overflow its bounds arithmetic. |
 | `SLOT`, `COUNT`, or `OVERFLOW` number word past `u32::MAX` | A malformed or hostile reply; no encoder writes one | Real-logd skips the chunk and continues, so no number is cut short to one a later instance would take again. |
@@ -386,7 +398,7 @@ cleared when its notification was freed, and the new one's bind replaces any bin
 The wire contract — the reply, chunk-kind, release-status, and refusal codes, init-logd's answers
 before the release,
 `MAX_RELEASE_DEFERRALS`, `RELEASE_RETRY_BUDGET_US`, `HANDOVER_CALL_TIMEOUT_MS`, the sender's chunk
-encoders, history ring, and record of names to send again, and the
+encoders, history ring, and record of names to send again and of deferred releases, and the
 receiver's chunk decoder — is defined once, in
 [`services/logd/codec/src/handover.rs`](../codec/src/handover.rs), with the
 history ring in [`history.rs`](../codec/src/history.rs) beside it

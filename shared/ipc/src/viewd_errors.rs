@@ -27,3 +27,34 @@ pub const SEAL_MISMATCH: u64 = 6;
 pub const OUT_OF_MEMORY: u64 = 7;
 /// A call the request needs failed or did not answer in time.
 pub const IO_ERROR: u64 = 8;
+/// A `JOB_BADGE` or `LAUNCH_VIEW` path the caller's view does not hold.
+pub const NOT_IN_VIEW: u64 = 9;
+/// A `LAUNCH_VIEW` path no ask of the launched entry covers.
+pub const NOT_ASKED: u64 = 10;
+/// A `LAUNCH_VIEW` path beyond the job's ceiling.
+pub const BEYOND_CEILING: u64 = 11;
+/// A `LAUNCH_VIEW` child whose recorded identity no set row of the session
+/// maps, or none at all.
+pub const NOT_ADMITTED: u64 = 12;
+/// A `LAUNCH_VIEW` of an entry whose `callers` is `leader` on a badge
+/// without `viewd_labels::JOB_RIGHT_LEADER`.
+pub const LEADER_ONLY: u64 = 13;
+/// A `LAUNCH_VIEW` child whose manifest cannot be read, does not decode,
+/// disagrees with its seal, or has no entry of the child's.
+pub const MANIFEST_REFUSED: u64 = 14;
+/// A `LAUNCH_VIEW` on a job badge whose job or view has ended.
+pub const STALE_JOB: u64 = 15;
+/// A `JOB_BADGE` or `LAUNCH_VIEW` past the jobs or the launch views the view
+/// service holds (`docs/limits.md`).
+pub const LIMIT: u64 = 16;
+/// A `LAUNCH_VIEW` before `ADOPT_LEADER`: the view service holds no
+/// installer.
+pub const NOT_ADOPTED: u64 = 17;
+/// A second `ADOPT_LEADER`.
+pub const ALREADY_ADOPTED: u64 = 18;
+/// procmgr refused a `LAUNCH_VIEW`'s install or its observer: its code is
+/// logged.
+pub const INSTALL_REFUSED: u64 = 19;
+/// A `LAUNCH_VIEW` on the leader's job badge of a job whose first process
+/// it launched already: each job badge starts one job.
+pub const JOB_LAUNCHED: u64 = 20;

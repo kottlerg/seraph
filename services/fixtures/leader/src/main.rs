@@ -17,6 +17,7 @@
 //! page of its own text it has run, `call`, `give` and `probe` speak to an
 //! endpoint its rounds gave it a SEND on (`endpoint`), `write`, `read`,
 //! `rm` and `ls` act on files of its own view through `std::fs` (`files`),
+//! `bundle` reads blocks of a file of an app leader's bundle (`bundle`),
 //! `exit` ends it with status 0, and a command
 //! holding a `/` starts the image at that path as a job, with the rest of
 //! the line as its arguments: the job's stdout and stderr are copied to the
@@ -39,6 +40,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
+mod bundle;
 mod endpoint;
 mod files;
 
@@ -150,6 +152,11 @@ fn serve(rx: &Receiver<Event>, tx: &Sender<Event>)
             "text" =>
             {
                 let _ = writeln!(out, "text {:#x}", ran_page());
+                let _ = out.flush();
+            }
+            "bundle" =>
+            {
+                let _ = writeln!(out, "{}", bundle::line(&args));
                 let _ = out.flush();
             }
             "write" | "read" | "rm" | "ls" =>

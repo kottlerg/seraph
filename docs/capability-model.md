@@ -704,7 +704,8 @@ Capabilities may be derived: a new capability slot is created referencing the sa
 underlying object, with equal or fewer rights. The original is retained. Both slots
 now reference the object independently. An Mmio, IoPort, or Interrupt capability is the
 exception: its derivation or copy references a fresh object over the same range (see
-[Mmio](#mmio)).
+[Mmio](#mmio)). So is an endpoint or notification created with an anchor
+([Object Creation](#object-creation)): a child of the anchor that names a new object of its own.
 
 The kernel maintains a **derivation tree** tracking parent/child relationships between
 capability slots across all processes, enabling correct revocation.
@@ -1021,6 +1022,10 @@ wherever the capability went:
   capability minted from it in every CSpace (§ Revocation), and tells the server, which takes the
   receive side, outside the parent's subtree and so still live, out of its wait set and frees its
   records of the session. No revoke waits on the server. The creator then deletes the original.
+- A kernel object the server creates for the session, such as an endpoint it serves the session on
+  or a notification of a pipe, is in the same revoke's reach when the server creates it anchored
+  under the session's SEND (§ Object Creation); one it creates as a root outlives the session, with
+  every capability made from it.
 - A restarted server whose session capabilities name nothing its restart loses is handed its live
   sessions' receive sides again, each a fresh receive-only copy with a fresh SEND from the parent,
   and the capabilities clients hold outlive the restart: a server session that keeps its records
@@ -1054,8 +1059,8 @@ argument; the kernel constructs the new object inside that Memory's
 backing region, debiting bytes from the Memory's available-bytes ledger.
 
 ```
-SYS_CAP_CREATE_ENDPOINT(memory)               → endpoint_cap     (Send + Receive + Grant + Identify)
-SYS_CAP_CREATE_NOTIFICATION(memory)           → notification_cap (Notify + Wait)
+SYS_CAP_CREATE_ENDPOINT(memory, anchor)       → endpoint_cap     (Send + Receive + Grant + Identify)
+SYS_CAP_CREATE_NOTIFICATION(memory, anchor)   → notification_cap (Notify + Wait)
 SYS_CAP_CREATE_EVENT_Q(memory, capacity)      → queue_cap        (Post + Recv)
 SYS_CAP_CREATE_THREAD(memory, aspace, cspace, sched, priority)
                                               → thread_cap       (Control + Observe + Upcall)
@@ -1071,6 +1076,17 @@ CSpace. The caller receives the rights listed above: an address space carries
 the bracketed Read only when the Memory cap it is retyped from carries `Phys`
 (§ Address Space),
 and a freshly created CSpace capability carries no Revoke right.
+
+The new capability is a derivation root, except that the endpoint and notification creates take an
+optional anchor, an Endpoint capability of the caller: with one, the new capability is created as
+a child of the anchor, so a revoke of the anchor or of an ancestor of it frees the new object with
+every capability made from it (§ Revocation). The anchor needs no right, as a derivation's source
+needs none, and changes neither the object's funding nor the new capability's rights. A server
+uses it to tie an object it creates for a session to the session's revoke (§ Per-session endpoint
+pattern). The call, its refusals, and why only an Endpoint anchors are in
+[syscalls.md](../core/kernel/docs/syscalls.md#sys_cap_create_endpoint-7) and
+[capability-internals.md](../core/kernel/docs/capability-internals.md#anchored-creation)
+§ Anchored Creation.
 
 The kernel records capability lineage in the derivation tree and object lifetime in a
 per-object reference count over capabilities and kernel-internal references (see

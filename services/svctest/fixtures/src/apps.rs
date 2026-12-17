@@ -117,6 +117,16 @@ pub const LEADER_APP: &str = "test.seraph.leader";
 /// The hidden entry of [`LEADER_APP`].
 pub const LEADER_ENTRY: &str = "leader";
 
+/// The data file of [`LEADER_APP`] of three blocks whose store copy has a
+/// byte of block [`LEADER_CHANGED_BLOCK`] changed after the seal committed
+/// it: the app leader reads its block 0 through its bundle and is refused
+/// that block, which the view service checks against the seal (svctest's
+/// sessiond phase), and the image check finds it changed.
+pub const LEADER_CHANGED_FILE: &str = "share/changed";
+
+/// The block of [`LEADER_CHANGED_FILE`] its store copy changes.
+pub const LEADER_CHANGED_BLOCK: usize = 1;
+
 /// The app with a second program-role file: entry [`SECOND_ENTRY`], and
 /// [`SECOND_PROGRAM`], a program line no entry names.
 pub const SECOND_APP: &str = "test.seraph.second";

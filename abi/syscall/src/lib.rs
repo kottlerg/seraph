@@ -241,9 +241,13 @@ pub const SYS_EVENT_POST: u64 = 5;
 /// `EventQueue`: receive an entry (blocking, try-once, or with a timeout).
 /// See `core/kernel/docs/syscalls.md` § `SYS_EVENT_RECV` (6).
 pub const SYS_EVENT_RECV: u64 = 6;
-/// Capability: create an `Endpoint` object.
+/// Capability: create an `Endpoint` object, a derivation root or, with a
+/// non-zero anchor in arg1, a child of that Endpoint capability. See
+/// `core/kernel/docs/syscalls.md` § `SYS_CAP_CREATE_ENDPOINT` (7).
 pub const SYS_CAP_CREATE_ENDPOINT: u64 = 7;
-/// Capability: create a `Notification` object.
+/// Capability: create a `Notification` object, a derivation root or, with a
+/// non-zero anchor in arg1, a child of that Endpoint capability. See
+/// `core/kernel/docs/syscalls.md` § `SYS_CAP_CREATE_NOTIFICATION` (8).
 pub const SYS_CAP_CREATE_NOTIFICATION: u64 = 8;
 /// Capability: create an `EventQueue` object.
 pub const SYS_CAP_CREATE_EVENT_Q: u64 = 9;

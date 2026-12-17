@@ -18,6 +18,7 @@ mod capexhaust;
 mod deadline;
 mod demandpaged;
 mod faultstorm;
+mod heldpanic;
 mod narrow;
 mod pipefault;
 mod pipestress;
@@ -25,6 +26,7 @@ mod relrofault;
 mod stackoverflow;
 mod threadchurn;
 mod threadstack;
+mod view;
 
 /// Where the build installs this binary, which a mode that spawns itself
 /// starts.
@@ -47,6 +49,11 @@ fn main() -> ExitCode
         }
         Some("demandpaged") => demandpaged::main(),
         Some("faultstorm") => faultstorm::main(),
+        Some("heldpanic") =>
+        {
+            heldpanic::main();
+            ExitCode::SUCCESS
+        }
         Some("narrow") =>
         {
             narrow::main();
@@ -74,6 +81,7 @@ fn main() -> ExitCode
         }
         Some("threadchurn") => threadchurn::main(),
         Some("threadstack") => threadstack::main(),
+        Some("view") => view::main(),
         _ =>
         {
             eprintln!("program-modes: no mode {mode:?}");

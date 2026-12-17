@@ -26,9 +26,13 @@ end revokes every capability minted on them
   A launcher's `RESOLVE_COMMAND` resolves a name of `/commands` to the block `CREATE_FROM_APP`
   takes and the app's store directory, and `RESOLVE_APP` an app's identifier and an entry's name
   to the same answer, which sessiond takes for an app leader
-  ([docs/ipc-interface.md](docs/ipc-interface.md)).
-- **The namespace endpoint.** Every node cap of the view is minted on it, and a walk that reaches
-  an entry held in another server is forwarded there ([docs/view.md](docs/view.md)).
+  ([docs/ipc-interface.md](docs/ipc-interface.md)). The leader starts jobs on it (`JOB_BADGE`),
+  and a job badge composes and installs the launch view of a child `CREATE_FROM_APP` made
+  (`LAUNCH_VIEW`), with the view installer over the leader sessiond hands over (`ADOPT_LEADER`)
+  ([docs/launch.md](docs/launch.md)).
+- **The namespace endpoint.** Every node cap of the view, and of each launch view, is minted on it,
+  and a walk that reaches an entry held in another server is forwarded there
+  ([docs/view.md](docs/view.md)).
 - **The tmpfs endpoint.** The session's in-memory trees, `/temp`, `/runtime`, `/scratch` and the
   owner storage of a `persist = none` profile, served as a filesystem driver serves its namespace
   endpoint, each charged to a node of the session, with the sockets and FIFOs made in them
@@ -47,7 +51,9 @@ fs-driver protocol's table, `namespace_protocol::driver::TABLE`.
 The view holds `/apps`, `/commands`, `/files`, `/settings`, `/temp`, `/runtime` and `/scratch`,
 with `/system` and `/programs` read-only for the profiles that set the operator option. The
 composition rules, the tree, its storage mapping and the forwarded walks are
-[docs/view.md](docs/view.md)'s; the in-memory trees, their charging and their bounds are
+[docs/view.md](docs/view.md)'s; the jobs, the launch views composed from the view, their install
+and their lifetimes are [docs/launch.md](docs/launch.md)'s; the in-memory trees, their charging and
+their bounds are
 [docs/tmpfs.md](docs/tmpfs.md)'s; the app trees, their block checks and their bounds are
 [docs/apps.md](docs/apps.md)'s.
 
@@ -73,10 +79,12 @@ viewd/
 │   ├── Cargo.toml
 │   └── src/
 │       ├── lib.rs         # Composer, View, the notices, the qualified names, the storage paths
+│       ├── launch/        # A launch view's holdings: a job's ceiling and a launch's grant
 │       └── tests.rs       # The composition rules and the storage mapping
 ├── docs/
 │   ├── apps.md            # The app trees, their block checks, charging, bounds and requests
-│   ├── ipc-interface.md   # The endpoints, INIT, RESOLVE_COMMAND, RESOLVE_APP, the namespace labels
+│   ├── ipc-interface.md   # The endpoints, the request labels, the namespace labels
+│   ├── launch.md          # Jobs, launch views, their grant, install, tree and lifetimes
 │   ├── tmpfs.md           # The in-memory trees, their charging, bounds and requests
 │   └── view.md            # The composition, the tree, the storage mapping, forwarded walks
 ├── src/
@@ -85,6 +93,9 @@ viewd/
 │   │   ├── backend.rs     # The NS_* labels over the trees
 │   │   ├── files.rs       # FS_SESSION, FS_OPEN, FS_READ, FS_READ_MEMORY: the block checks
 │   │   └── trees.rs       # The seal verified by procmgr, read from the store, the trees held
+│   ├── launch/            # Jobs and launch views: JOB_BADGE, LAUNCH_VIEW, ADOPT_LEADER, the ends
+│   │   ├── mod.rs         # Launches, the badges, the launch, the event queue's drain
+│   │   └── calls.rs       # QUERY_IDENTITY, the manifest's READ_APP_FILE, INSTALL_VIEW, OBSERVE
 │   ├── main.rs            # Startup, the request endpoint's loop, INIT, the namespace threads
 │   ├── machine.rs         # The machine set read through the statement's verified-index handle
 │   ├── resolve.rs         # RESOLVE_COMMAND, RESOLVE_APP: the seal read and checked, the reply
@@ -96,7 +107,7 @@ viewd/
 │   │   ├── files.rs       # FS_READ, FS_WRITE, FS_WRITE_MEMORY, FS_TRUNCATE, FS_READ_MEMORY
 │   │   ├── pages.rs       # The charged pages, the trees, their ids and bounds, the objects made
 │   │   └── rendezvous.rs  # FS_BIND, FS_CONNECT, FS_MKFIFO, FS_OPEN_FIFO_READ, FS_OPEN_FIFO_WRITE
-│   ├── tree.rs            # The namespace backend, the forwarded entries' caps, the namespace loop
+│   ├── tree.rs            # The namespace backend of every view, the forwarded entries' caps
 │   └── walk.rs            # The bounded walks to forwarded directories, made when absent
 └── tmpfs/                 # The trees of the tmpfs backend (host-tested)
     ├── Cargo.toml
@@ -114,7 +125,7 @@ viewd/
 
 | Name | Cap |
 |---|---|
-| `viewd.request` | The request endpoint's RECV, from sessiond's named rounds |
+| `viewd.request` | The request endpoint's RECV, SEND and GRANT, from sessiond's named rounds: the job badges are minted on it |
 | `viewd.namespace` | The namespace endpoint, received on and minted from, from sessiond's named rounds |
 | `viewd.tmpfs` | The tmpfs endpoint, received on and minted from, from sessiond's named rounds |
 | `viewd.apps` | The apps endpoint, received on and minted from, from sessiond's named rounds |
@@ -122,6 +133,7 @@ viewd/
 | (`INIT` cap[0]) | A charge-only handle to the session-scratch node: `/temp`, `/runtime`, in-memory owner storage, the sessions' indexes |
 | (`INIT` cap[1]) | A charge-only handle to the jobs node: `/scratch` |
 | (`INIT` cap[2]) | The owner root, when the session holds owner storage on disk: `/files` and `/settings` |
+| (`ADOPT_LEADER` cap[0]) | The view installer over the leader: every launch view is installed through it |
 
 ---
 
@@ -129,7 +141,9 @@ viewd/
 
 `compose/` is host-tested: the composition rules (the first root owns an identifier, a second seal
 hash refuses it, a shared command is listed only under qualified names, the bounds) and the storage
-mapping of `/settings/<identifier>`. `tmpfs/` is host-tested: a tree's operations, its bounds, its
+mapping of `/settings/<identifier>`, and a launch's holdings (a job's ceiling, a launch's grant
+in its order of refusals, `/`, read-only asks and `/tmp`). `tmpfs/` is host-tested: a tree's
+operations, its bounds, its
 refusals that change nothing, and a random walk of operations against a model, with Kani proofs of
 the page map and the node references. `apps/` is host-tested: a tree built from a seal's lines and
 its refusals, each block checked by its path to its line's root and a file of one block by its hash,
@@ -145,7 +159,10 @@ the service through sessiond, which creates it for every session; svctest's sess
 session's `/temp`, `/runtime` and `/scratch`, and usertest, the leader of the test profile's
 session, keeps files apart in them and binds, connects and pipes through `/runtime`, reads the
 library app's files under `/apps`, and finds the file each broken copy of it breaks refused or
-absent ([programs/usertest/README.md](../../programs/usertest/README.md) § Session view).
+absent ([programs/usertest/README.md](../../programs/usertest/README.md) § Session view); it then
+launches each of the programs set's launch apps through a job badge, whose child checks what its
+launch view lists, absent and read-only, and finds each refusal a boot can reach
+(§ Launch views).
 
 ---
 
@@ -155,14 +172,15 @@ absent ([programs/usertest/README.md](../../programs/usertest/README.md) § Sess
 |---|---|
 | [docs/ipc-interface.md](docs/ipc-interface.md) | The endpoints, the labels, the replies |
 | [docs/view.md](docs/view.md) | The composition, the tree, the storage mapping, forwarded walks |
+| [docs/launch.md](docs/launch.md) | Jobs, launch views, their grant, install, tree and lifetimes |
 | [docs/tmpfs.md](docs/tmpfs.md) | The in-memory trees, their charging, bounds and requests |
 | [docs/apps.md](docs/apps.md) | The app trees, their block checks, charging, bounds and requests |
 | [services/fs/docs/fs-driver-protocol.md](../fs/docs/fs-driver-protocol.md) | The labels the tmpfs and apps endpoints serve |
 | [docs/namespace-model.md](../../docs/namespace-model.md) | § Views: the view rules; § Cross-server entries: forwarded entries |
-| [docs/filesystem-layout.md](../../docs/filesystem-layout.md) | § Session view: the names of the session namespace and their storage |
-| [docs/application-model.md](../../docs/application-model.md) | § Stores and sets, § Identity: sets, rows and roots |
+| [docs/filesystem-layout.md](../../docs/filesystem-layout.md) | § Session view: the names of the session namespace and their storage; § Launch view |
+| [docs/application-model.md](../../docs/application-model.md) | § Stores and sets, § Identity: sets, rows and roots; § Asks and declarations, § Launching |
 | [docs/session-supervision.md](../../docs/session-supervision.md) | § A session's services: the view service's creation and death |
-| [services/procmgr/docs/ipc-interface.md](../procmgr/docs/ipc-interface.md) | `READ_VERIFIED`, `READ_APP_FILE`, `CREATE_FROM_APP` |
+| [services/procmgr/docs/ipc-interface.md](../procmgr/docs/ipc-interface.md) | `READ_VERIFIED`, `READ_APP_FILE`, `CREATE_FROM_APP`, `QUERY_IDENTITY`, `INSTALL_VIEW`, `OBSERVE` |
 | [docs/signing.md](../../docs/signing.md) | § Seals and Sets, § Verifier Discipline: the lines a file is checked against |
 
 ---

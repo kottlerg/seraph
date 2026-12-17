@@ -153,7 +153,8 @@ the session-scratch node and the jobs node, and a copy of the owner root, or, fo
 scope, `VIEW_MACHINE_SET` with a copy of the statement's verified-index handle and the machine-set
 mark, bounded by `INIT_TIMEOUT_MS`
 from the view service's start: the root its answer carries is the leader's namespace root, and a
-SEND on the request endpoint, badged as a resolver, is the leader's `viewd.resolver`, which a
+SEND on the request endpoint, badged as a resolver (`LEADER_RESOLVER_BADGE`, carrying
+`RESOLVER_RIGHT_JOBS`), is the leader's `viewd.resolver`, which a
 program leader's rounds carry after its vfsd root. A view service not made or not answering refuses
 the open `CREATE_FAILED`, and is destroyed. sessiond observes it under the session's bootstrap
 identity, which no session key is, so its death queue tells its end from the leader's; its end hangs
@@ -162,17 +163,25 @@ up the session.
 An app leader is created once the view is composed, from the view's own answer. sessiond sends the
 view service `RESOLVE_APP` with the profile's identifier and entry on the resolver, bounded by
 `RESOLVE_TIMEOUT_MS`; the answer is the app block of the row of the session's sets that names the
-app, with its store directory and, for an interpreted entry, its interpreter's. sessiond creates the
-leader from it with `CREATE_FROM_APP` on the session's tree creator or the session creator, whose
-rights take a hidden entry
-(`HIDDEN_ENTRY`), with no argv, since procmgr records its entry on it (`QUERY_IDENTITY`) and an
-interpreted entry's create carries four caps without one, and at once installs its view: it mints a
-view installer over the leader (`MINT_VIEW_INSTALLER`), installs the view's root, a copy of the
-app's store directory as its bundle, and by name its own named entries and the session's resolver as
-its granted table (`INSTALL_VIEW`), commits the view and deletes the installer. procmgr serves an
-app's launcher handle no `CONFIGURE_CREATOR`, so an app leader takes no named rounds and holds no
-vfsd root: its root is its view. A leader not resolved, not made or whose view is not installed
-refuses the open `CREATE_FAILED`, and no leader is left.
+app, with its store directory and, for an interpreted entry, its interpreter's, which go to the
+create alone, since procmgr checks what it reads of them. sessiond creates the leader from it with
+`CREATE_FROM_APP` on the session's tree creator or the session creator, whose rights take a hidden
+entry (`HIDDEN_ENTRY`), with no argv, since procmgr records its entry on it (`QUERY_IDENTITY`) and
+an interpreted entry's create carries four caps without one, and at once installs its view: it mints
+a view installer over the leader (`MINT_VIEW_INSTALLER`), installs the view's root, the app's tree
+the view serves as `/apps/<identifier>` as its bundle, walked to on that root within
+`RESOLVE_TIMEOUT_MS`, and by name its own named entries and the session's resolver as its granted
+table (`INSTALL_VIEW`), commits the view and deletes the installer. procmgr serves an app's launcher
+handle no `CONFIGURE_CREATOR`, so an app leader takes no named rounds and holds no vfsd root: its
+root is its view. A leader not resolved, not made or whose view is not installed refuses the open
+`CREATE_FAILED`, and no leader is left.
+
+Once the leader is made, sessiond mints a view installer over it on its session creator
+(`MINT_VIEW_INSTALLER`) and hands it to the view service (`ADOPT_LEADER`), bounded by
+`ADOPT_TIMEOUT_MS`, which installs the view of each child the leader's jobs launch (`LAUNCH_VIEW`,
+[viewd Launch Views](../viewd/docs/launch.md)); a session whose view service does not adopt it ends.
+The leader's own view stays sessiond's install, since the leader is created before the view service
+holds an installer.
 
 The leader takes its named capabilities in bootstrap rounds (`ipc::bootstrap`, named rounds) on a
 third endpoint, the bootstrap endpoint, which sessiond creates at start. For each session sessiond

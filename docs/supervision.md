@@ -97,11 +97,12 @@ specified in [Process Lifecycle § Userspace Boot Order](process-lifecycle.md#us
 and [init Bootstrap Stages](../services/init/docs/bootstrap.md).
 
 The rule governs top-level services. sessiond creates a session's own services (the view service)
-and the configuration reader through its session-creator capability, with no svcmgr recipe: a
-session's profile names its services, each lives and dies with its session, and the reader lives
-for one read. sessiond supervises each, and its authority is what sessiond's create gives it
-([Session Supervision](session-supervision.md) § A session's services, § The configuration
-reader; the configuration reader is design intent, not yet implemented: #2156).
+and the configuration reader through its session-creator capability, or for a session with the
+machine scope the tree creator `TRUST_EXTEND` mints on it, with no svcmgr recipe: a session's
+profile names its services, each lives and dies with its session, and the reader lives for one read.
+sessiond supervises each, and its authority is what sessiond's create gives it ([Session
+Supervision](session-supervision.md) § A session's services, § The configuration reader; the
+configuration reader is design intent, not yet implemented: #2156).
 
 ---
 

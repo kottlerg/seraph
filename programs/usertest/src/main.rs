@@ -27,6 +27,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+mod launch;
 mod tmpfs;
 
 use usertest::{
@@ -76,7 +77,9 @@ fn main()
         }
     };
 
-    let mut failed = check_view(&decl.apps).saturating_add(check_app_files(&decl.app_files));
+    let mut failed = check_view(&decl.apps)
+        .saturating_add(check_app_files(&decl.app_files))
+        .saturating_add(launch::check());
     let reconciled = decl.testers.reconcile(&discover_testers());
     for mismatch in &reconciled.mismatches
     {

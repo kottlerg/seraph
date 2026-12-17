@@ -105,7 +105,6 @@ part makes so.
 
 | Part | Issue |
 |---|---|
-| usertest launching test apps through the view service | [#2144](https://github.com/kottlerg/seraph/issues/2144) |
 | The job-leader fixture app's session, and no fixture launcher | [#2146](https://github.com/kottlerg/seraph/issues/2146) |
 | usertest and its testers as apps, and the end of the interim views | [#2151](https://github.com/kottlerg/seraph/issues/2151) |
 | The test profile's image grants under the default ask rules | [#2155](https://github.com/kottlerg/seraph/issues/2155) |
@@ -123,7 +122,7 @@ images and the layer rules above are unchanged.
   `/system/tests/apps/fixtures.set` and `/system/tests/apps/composition.set`, hold its fixture apps
   (the apps svctest's phases launch, the refusal fixtures and the composition fixtures, and from
   #2151 the `leader` fixture, `stdiotest` and the `crashme` job), and the programs layer's,
-  `/system/tests/apps/programs/usertest.set`, the test apps usertest launches (#2144), the app
+  `/system/tests/apps/programs/usertest.set`, the test apps usertest launches, the app
   marked `library` and its broken copies, each with one file broken as a store could break it,
   and from #2151 usertest and the testers. The test sets and their stores are
   test features, so only an image that holds test features (a services-layer image or a test image)
@@ -146,7 +145,7 @@ images and the layer rules above are unchanged.
   sessiond's at profile validation and at an open, by svctest's `sessiond_profiles` and
   `sessiond_operator` phases on the services layer's profiles; the view service's composition and
   launch refusals, by svctest on a second test set and
-  by usertest on the test apps (#2144). A refusal no boot can reach is a host test, and the
+  by usertest on the test apps. A refusal no boot can reach is a host test, and the
   PR that adds it says so ([coding-standards.md](coding-standards.md#d-testing-invariants) § D).
 - **Parsers.** The image inputs the model stages, the services layer's profiles and image policy and
   the test profile with its image grants, are decoded by sessiond's image-profile, image-policy and
@@ -163,22 +162,23 @@ images and the layer rules above are unchanged.
   phases that launch apps inside a job launch them through it and the view service (#2146).
   svctest's server-session phases run a server fixture app of the services layer's test sets
   (#2157). Every file these sessions use is a test feature of the services layer.
-- **The programs layer.** usertest leads a session of the test profile, a profile only test images
-  carry: sessiond starts the session at boot and creates usertest as its leader, in place of
+- **The programs layer.** usertest leads a session of the test profile, a profile only test
+  images carry: sessiond starts the session at boot and creates usertest as its leader, in place of
   svcmgr's `usertest.svc`. The test profile is a test feature, so the image check refuses a default
   image that holds it, and xtask recognises the usertest image by sessiond's usertest-image recipe
   and the test profile. As the leader, usertest runs each tester as a program by path, and launches
-  test apps through its job badge, `CREATE_FROM_APP` and `LAUNCH_VIEW` (#2144). Before its testers,
-  usertest checks the session view: `/apps` lists exactly the `APPS` of its plan file, the apps of
-  the test profile's sets, the library app's files read under `/apps` as sealed, and each broken
-  copy's broken file refused or absent (`APP_FILES`), `/settings` lists `common` and one entry per
-  app, and a file is created, renamed, read and removed in `/files/usertest-view`, which crosses
-  into the owner's storage; `/temp` and `/scratch` keep their files apart, `/runtime` is no part of
-  `/temp`, a socket bound in `/runtime` takes a connection by its path and reaches nobody once
-  removed, and a FIFO made there carries bytes from its write end to its read end. No tester names
-  `/data`, which the session's view does not hold: the command-line testers make their fixture
-  directories under `/files/usertest`, in the test session's owner storage; from #2151 the directory
-  is the `/scratch` of the tester's job. The `shell` tester's read-only fixture is
+  test apps through its job badge, `CREATE_FROM_APP` and `LAUNCH_VIEW`, and checks the refusals a
+  boot reaches ([programs/usertest/README.md](../programs/usertest/README.md) § Launch views).
+  Before its testers, usertest checks the session view: `/apps` lists exactly the `APPS` of its plan
+  file, the apps of the test profile's sets, the library app's files read under `/apps` as sealed,
+  and each broken copy's broken file refused or absent (`APP_FILES`), `/settings` lists `common` and
+  one entry per app, and a file is created, renamed, read and removed in `/files/usertest-view`,
+  which crosses into the owner's storage; `/temp` and `/scratch` keep their files apart, `/runtime`
+  is no part of `/temp`, a socket bound in `/runtime` takes a connection by its path and reaches
+  nobody once removed, and a FIFO made there carries bytes from its write end to its read end. No
+  tester names `/data`, which the session's view does not hold: the command-line testers make their
+  fixture directories under `/files/usertest`, in the test session's owner storage; from #2151 the
+  directory is the `/scratch` of the tester's job. The `shell` tester's read-only fixture is
   `/system/tests/data/test.txt`, which it shares with svctest, reached through the test profile's
   read-only view of `/system`; from #2151 the `shell` tester writes its fixture into its job's
   `/scratch` instead. From #2151 usertest and every tester are apps: usertest leads the session as

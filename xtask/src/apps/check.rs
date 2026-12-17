@@ -7,8 +7,10 @@
 //! (`crate::image_check`): every app directory a set's row names agrees with
 //! its seal, file by file, unless it is a refusal fixture of the catalogue
 //! (`svctest_fixtures::apps::APP_FIXTURES`) broken exactly as its defect
-//! lists, or a broken copy of the library app
-//! (`test_sets::BROKEN_LIBRARIES`) broken exactly as it is made.
+//! lists, a broken copy of the library app
+//! (`test_sets::BROKEN_LIBRARIES`) broken exactly as it is made, or the
+//! leader app, whose `svctest_fixtures::apps::LEADER_CHANGED_FILE` is
+//! changed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -242,10 +244,15 @@ pub enum Fixtures
     All,
 }
 
-/// The faults the broken copy of the library app `identifier` shows,
-/// exactly; none for an identifier of no broken copy.
-fn broken_library_faults(identifier: &str) -> Vec<Fault>
+/// The faults the app `identifier` is built with, exactly: those of a broken
+/// copy of the library app, and the leader app's changed file; none for any
+/// other identifier.
+fn built_faults(identifier: &str) -> Vec<Fault>
 {
+    if identifier == catalogue::LEADER_APP
+    {
+        return vec![Fault::Changed(catalogue::LEADER_CHANGED_FILE.to_owned())];
+    }
     BROKEN_LIBRARIES
         .iter()
         .find(|(broken, _)| *broken == identifier)
@@ -333,7 +340,7 @@ fn check_set(
         let wanted = catalogue::app_fixture(&identifier)
             .filter(|_| fixtures != Fixtures::None)
             .map_or_else(
-                || broken_library_faults(&identifier),
+                || built_faults(&identifier),
                 |fixture| expected(fixture.defect, &format!("bin/{}", fixture.entry)),
             );
         if found != wanted

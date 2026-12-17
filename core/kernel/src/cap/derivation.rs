@@ -574,6 +574,38 @@ pub unsafe fn revoke_subtree_batch(
     root: SlotId,
 ) -> (&'static [Option<NonNull<KernelObjectHeader>>], BatchStatus)
 {
+    // SAFETY: the caller's contract is this function's.
+    unsafe { revoke_batch(root, MAX_REVOKE_EDITS) }
+}
+
+/// [`revoke_subtree_batch`] with an edit budget of `budget` (clamped to
+/// 1..=[`MAX_REVOKE_EDITS`]), so a host test can end a revoke's batches
+/// between any two edits.
+///
+/// # Safety
+///
+/// As [`revoke_subtree_batch`].
+#[cfg(test)]
+pub(crate) unsafe fn revoke_subtree_batch_with_budget(
+    root: SlotId,
+    budget: usize,
+) -> (&'static [Option<NonNull<KernelObjectHeader>>], BatchStatus)
+{
+    // SAFETY: the caller's contract is this function's.
+    unsafe { revoke_batch(root, budget.clamp(1, MAX_REVOKE_EDITS)) }
+}
+
+/// The body of [`revoke_subtree_batch`]: at most `max_edits` edits, which is
+/// at most [`MAX_REVOKE_EDITS`], the output buffer's length.
+///
+/// # Safety
+///
+/// As [`revoke_subtree_batch`].
+unsafe fn revoke_batch(
+    root: SlotId,
+    max_edits: usize,
+) -> (&'static [Option<NonNull<KernelObjectHeader>>], BatchStatus)
+{
     // SAFETY: DERIVATION_LOCK held → single-threaded access to the static
     // output buffer. Entries are written before `out_count` advances and
     // callers read only `..out_count`, so stale entries beyond the returned
@@ -629,7 +661,8 @@ pub unsafe fn revoke_subtree_batch(
             // Head is childless: unlink, free its slot, collect its object.
             // SAFETY: DERIVATION_LOCK held; head is a valid, live SlotId.
             // At most one object per step, and the batch ends before
-            // `MAX_REVOKE_EDITS` steps, so the buffer always has the entry.
+            // `max_edits` (at most `MAX_REVOKE_EDITS`) steps, so the buffer
+            // always has the entry.
             // Were it full, the object would keep the reference its slot
             // held: leaked, never freed while referenced.
             if let Some(ptr) = unsafe { unlink_free_collect(head) }
@@ -640,9 +673,9 @@ pub unsafe fn revoke_subtree_batch(
             }
         }
 
-        // Below `MAX_REVOKE_EDITS`, checked below: does not saturate.
+        // Below `max_edits`, checked below: does not saturate.
         steps = steps.saturating_add(1);
-        if steps >= MAX_REVOKE_EDITS
+        if steps >= max_edits
         {
             return (collected(out, out_count), BatchStatus::MoreWork);
         }

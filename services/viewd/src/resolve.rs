@@ -93,6 +93,34 @@ pub(crate) fn resolve_app(
     resolve_entry(viewd, index, entry, viewd_errors::NOT_FOUND, ipc_buf)
 }
 
+/// The signed seal of the view's app at `index`, read from its store
+/// directory, whose body's SHA-512 is the app's seal hash.
+///
+/// # Errors
+///
+/// `NOT_FOUND` when the view holds no such app; `IO_ERROR` when the seal
+/// cannot be read; `SEAL_MISMATCH` when it does not split or its body's
+/// hash is not the row's.
+pub(crate) fn seal_object(viewd: &Viewd, index: usize) -> Result<Vec<u8>, u64>
+{
+    let app: &App = viewd
+        .view()
+        .apps()
+        .get(index)
+        .ok_or(viewd_errors::NOT_FOUND)?;
+    let mut seal_path = viewd.app_directory(index).ok_or(viewd_errors::NOT_FOUND)?;
+    seal_path.push(b'/');
+    seal_path.extend_from_slice(store::SEAL.as_bytes());
+    let seal_path = String::from_utf8(seal_path).map_err(|_| viewd_errors::NOT_FOUND)?;
+    let object = std::fs::read(&seal_path).map_err(|_| viewd_errors::IO_ERROR)?;
+    let signed = objsig::trailer::split(&object).map_err(|_| viewd_errors::SEAL_MISMATCH)?;
+    if crypto::sha512(signed.body()) != app.seal_hash
+    {
+        return Err(viewd_errors::SEAL_MISMATCH);
+    }
+    Ok(object)
+}
+
 /// Resolve the entry `name` of the view's app at `index`, read from the
 /// app's seal once its hash is checked: the reply as [`resolve`]'s, and
 /// `absent` when the seal holds no entry `name`.
@@ -106,17 +134,8 @@ fn resolve_entry(
 {
     let view = viewd.view();
     let app: &App = view.apps().get(index).ok_or(viewd_errors::NOT_FOUND)?;
-    let path = viewd.app_directory(index).ok_or(viewd_errors::NOT_FOUND)?;
-    let mut seal_path = path;
-    seal_path.push(b'/');
-    seal_path.extend_from_slice(store::SEAL.as_bytes());
-    let seal_path = String::from_utf8(seal_path).map_err(|_| viewd_errors::NOT_FOUND)?;
-    let object = std::fs::read(&seal_path).map_err(|_| viewd_errors::IO_ERROR)?;
+    let object = seal_object(viewd, index)?;
     let signed = objsig::trailer::split(&object).map_err(|_| viewd_errors::SEAL_MISMATCH)?;
-    if crypto::sha512(signed.body()) != app.seal_hash
-    {
-        return Err(viewd_errors::SEAL_MISMATCH);
-    }
     let seal = Seal::parse(signed.body()).map_err(|_| viewd_errors::SEAL_MISMATCH)?;
     let entry = seal.entry(name).ok_or(absent)?;
     let interpreter = match entry.interpreted

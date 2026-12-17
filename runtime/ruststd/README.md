@@ -1065,6 +1065,53 @@ and the unbounded ones through three others, one for memmgr and the objects it s
 
 ---
 
+## Held log lines
+
+A server makes no log call while it holds a lock its request path needs. A log call waits on the
+log receiver for up to `LOG_CALL_TIMEOUT_MS` (5 s) when logd is not receiving, as while svcmgr
+restarts it ([shared/log/README.md](../../shared/log/README.md)), and every request that needs the
+lock waits as long behind it. Each such wait can make a client's bounded call to the server time
+out.
+
+`std::os::seraph::log::hold()` returns a `LogHold`. While it is alive, every log message the
+calling thread sends on the process's log cap is queued on that thread, in order: `log!`,
+`log!` with fields, and `emit_line`. When it is dropped, the queue is sent. A server takes the
+hold with its lock and drops it after the lock, so the lines it logs under the lock, from its own
+code or from a library it calls, are sent once the lock is free. fatfs's driver lock is taken this
+way ([services/fs/fat/README.md](../../services/fs/fat/README.md)).
+
+- **Nesting.** Holds nest on a thread, and only the drop of the outermost sends the queue.
+- **Bound.** A thread's queue keeps `log::HELD_BYTES` (4 KiB) of messages. A message that does
+  not fit is dropped, and its lines are counted with the lines logd refused past the process's
+  window. The process's next log call reports them in its `log: <n> lines dropped` notice. A text
+  message dropped this way cuts the line it would have continued. That line is ended before any
+  more text is queued, or else when the queue is sent.
+- **Allocation.** The queue is allocated, zeroed, at the thread's first hold and kept for the
+  thread's life. A hold whose allocation fails holds nothing, and its lines are sent as they are
+  logged.
+- **Panic.** A panic's message is never queued. The thread's queue is sent first, then the
+  message, so the panic's lines follow the lines that came before them. An abort
+  (`std::process::abort`) sends no message of its own, and the lines queued when it is called are
+  lost with the process.
+- **Thread end.** A thread that ends with lines still queued drops them, and they are counted as
+  dropped. That can happen only when the thread ends inside a hold, through a raw `thread_exit` or
+  the process's exit. A thread about to end so calls `std::os::seraph::log::send_held()` first,
+  which sends its queue without ending its holds.
+- **Cost.** The thread counts its holds, and marks a queued line, in a thread-local without a
+  destructor (`log::HoldState`). A hold whose thread queues nothing costs a few reads and writes of
+  it, and its end reads and sends no queue, so a server that takes a hold on every turn pays little
+  for it.
+- **No heap.** Only `hold` reads the thread's queue slot, whose first use allocates; a log call on
+  a thread that holds nothing reads a flag, so a log call before the heap exists, or after it has
+  failed, is sent as it always was.
+- **Not held.** A name registration (`register_name`) is sent at once.
+
+A hold keeps the lock's holders off the log, but not the thread itself. The thread still waits on a
+dead logd when it sends its queue, outside the lock. A single-threaded server that logs while it
+serves is therefore not helped by a hold.
+
+---
+
 ## Synchronization primitives
 
 `std::sync::{Mutex, Condvar, RwLock, Once}` and `std::thread::{park, park_timeout}` all block

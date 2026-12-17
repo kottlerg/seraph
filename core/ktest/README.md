@@ -380,10 +380,10 @@ the CI widths check are unchanged, and multiplied past it by the oversubscriptio
 width implies (CPUs / 16), by which each cross-CPU handoff slows, so the bound still separates a
 slow step from a stuck or wrong one. They are the report bound of `tally::await_report` and
 `tally::await_all` and the exit polls of `spawn::PeerWatch::finish`; the round bounds of
-`configure_start_race`, `stop_target_vanishes`,
-`thread_cap_delete_under_use`, `copy_source_delete`, `affinity_swap_handoff` and
-`stop_contended_source`, and the exit polls of `thread_cap_delete_under_use`, `copy_source_delete`
-and `stop_contended_source`; the progress bound of
+`configure_start_race`, `stop_target_vanishes`, `thread_cap_delete_under_use`,
+`copy_source_delete`, `anchored_create_pinned`, `affinity_swap_handoff` and
+`stop_contended_source`, and the exit polls of `thread_cap_delete_under_use`,
+`copy_source_delete`, `anchored_create_pinned` and `stop_contended_source`; the progress bound of
 `affinity_park_handoff`; the pinned-CPU report wait of `priority_dealloc_race`; the
 acknowledgement, result, approach, sync and entry bounds of `stop_claimed_delete`,
 `stop_park_race`, `stop_fault_sender` and `timed_wait_reuse`; the held-round delivery and
@@ -497,6 +497,7 @@ is not a stall to the all-idle detector.
 | `cspace_recycle.rs` | Repeated `CSpace` create+delete; `memory_base` ends with the retypable bytes it began with and `SYS_SYSTEM_INFO(LiveCSpaceCount)` with the id count (every teardown returns its pages and its id) | `ITERATIONS=10_000` |
 | `cspace_registry_arena.rs` | More than 4096 one-page `CSpace`s live at once (the RAM-sized registry arena), then all deleted, with every page back in `memory_base`; logs the bytes needed and available, and skip-passes when `memory_base` cannot cover them | `LIVE=4097` |
 | `copy_source_delete.rs` | Free an endpoint through its last capability — a delete of its original cap, then a revoke of the original that removes the caller's derived copy followed by the original's delete — while a caller on another CPU loops `SYS_CAP_COPY` (into its own `CSpace`), `SYS_CAP_DERIVE`, and `SYS_CAP_DERIVE_BADGE` through that handle, deleting each new capability at once, each free aimed in turn at one of the three calls; every call returns `Ok` (its new capability then deletes cleanly, as a no-op when the revoke already cleared it) or `InvalidCapability` once the handle is gone, the caller sees every round's handle go, each call returns `Ok` in some round, and some free is issued while the caller is inside a call (the call's source pin keeps the object live for its reference increment; the kernel's debug assertions are the tripwires for an increment landing on a freed object) (≥ 2 CPUs) | `CYCLES=300` per phase, `ROUND_WAIT_US=200_000` |
+| `anchored_create_pinned.rs` | Create endpoints and notifications anchored under an endpoint while a revoke of it runs more than two batches with it pinned: each round the controller derives `BALLAST` capabilities from a fresh anchor, lets a creator on another CPU loop anchored creates under it (deleting each new capability at once), and revokes it; every create returns `Ok` or `InvalidState` (the anchor pinned), both occur, and the Memory capability's available bytes and the `CSpace`'s used slots end as they began, so no refused create leaves an object, a debit or a slot (≥ 2 CPUs) | `ROUNDS=64`, `BALLAST=600`, `ROUND_WAIT_US=200_000`, `EXIT_POLLS=2000` |
 | `event_queue_fill_drain.rs` | Fill/drain cycles on a capacity-8 queue (ring buffer wrap-around) | `CAPACITY=8`, `CYCLES=2000` |
 | `idle_wake_race.rs` | Worker pinned to CPU 1 parks in `notification_wait`; `ITERATIONS` notification round trips from CPU 0 exercise the cross-CPU idle-wake / wake-IPI path (≥ 2 CPUs) | `ITERATIONS=50_000` |
 | `thread_churn.rs` | Rapid thread create/destroy cycles (TCB and CSpace cleanup) | `ITERATIONS=1000` |

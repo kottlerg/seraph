@@ -42,7 +42,7 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| Launch views, the base environment, the asks and declarations (§ Asks and declarations, § Base environment, § Launching) | #2144 |
+| The declarations, `/self`, containers and groups, a launched job's own `/scratch`, the working directory and passed trees, the service-thread shares and the forward limits (§ Asks and declarations, § Base environment, § Launching) | #2144 |
 | Referred asks (§ Grants) | #2145 |
 | The profile rule `trust =` (§ Discovery) | #2148 |
 | Every program of a session an app (§ Principles) | #2151 |
@@ -84,13 +84,12 @@ boot has seen (§ Stores and sets), and composes the session's `/apps` and `/com
 each session's process tree verifying the machine set's apps against the boot store with the
 machine roots ([Signing and Chain of Trust](signing.md) § Scopes) (§ Discovery;
 [services/viewd/README.md](../services/viewd/README.md)), and serves each app's tree under
-`/apps/<identifier>` read-only from the app's store directory, once procmgr has verified the
-seal, every block a reader reads checked against the seal's line first
-([services/viewd/docs/apps.md](../services/viewd/docs/apps.md)). procmgr reads a file an app's
-seal lists,
-for a process whose signature policy holds the app role, through `READ_APP_FILE`: it verifies the
-seal in the app role under the root pin and seal hash the reader passes, and checks the file against
-its line ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Label 38:
+`/apps/<identifier>` read-only from the app's store directory, once procmgr has verified the seal,
+every block a reader reads checked against the seal's line first
+([services/viewd/docs/apps.md](../services/viewd/docs/apps.md)). procmgr reads a file an app's seal
+lists, for a process whose signature policy holds the app role, through `READ_APP_FILE`: it verifies
+the seal in the app role under the root pin and seal hash the reader passes, and checks the file
+against its line ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Label 38:
 `READ_APP_FILE`). procmgr creates a process from an app's entry, for such a creator, through
 `CREATE_FROM_APP`: it verifies the seal in the app role under the root pin, identifier and seal hash
 the creator passes, runs an interpreted entry's interpreter after verifying its seal under the
@@ -107,7 +106,15 @@ stopping or ending a child whose main thread cannot take the upcall (§ Messages
 both rules hold for the code procmgr loaded; the child starts only once a view installer, minted on
 the session-creator capability over a root its parent chain reaches, has committed its view (§ Label
 49: `MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`). svctest creates the test apps so, its
-`session-launcher` fixture installing each child's view; no launcher does yet. No grant exists.
+`session-launcher` fixture installing each child's view, and usertest launches its test apps through
+a job badge. Once sessiond has made a session's leader, it mints a view installer over it and hands
+it to the session's view service (`ADOPT_LEADER`), which installs the view of each child the
+leader's jobs launch (`LAUNCH_VIEW`): it reads the child's identity and its manifest under the
+recorded seal, composes the view from the session view by path, within the job's ceiling and the
+launcher's view, and grants each named ask of the entry's manifest, since no rule withholds one
+until [#2155](https://github.com/kottlerg/seraph/issues/2155). An entry not granted is absent. A
+launched child receives a job badge as `viewd.job` to launch into its job
+([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)).
 
 ---
 
@@ -127,9 +134,8 @@ the session-creator capability over a root its parent chain reaches, has committ
   unconfined.
 - **A parent never holds what its child was granted.** The session's view service installs a
   launched child's view, and the capabilities granted to the child reach it without passing its
-  parent. A session's app leader is the exception until the view service holds the installer
-  ([#2144](https://github.com/kottlerg/seraph/issues/2144)): sessiond, which creates it, installs
-  its view and holds the originals of what it grants it
+  parent. A session's app leader is the exception: sessiond, which creates it before the view
+  service holds the installer, installs its view and holds the originals of what it grants it
   ([Session Supervision](session-supervision.md) § A session's services).
 - **Discovery by construction.** A session finds only the apps its sets name and its profile's
   `trust` admits, and an entry a view does not hold is absent from it, so nothing beyond the

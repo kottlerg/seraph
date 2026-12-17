@@ -13,6 +13,9 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+# A launched entry's manifest, decoded and checked against its seal
+# (`launch`).
+app-manifest = { path = "../../shared/app-manifest" }
 # The SHA-512 a seal's body is checked against its row's seal hash with.
 crypto = { path = "../../shared/crypto" }
 # The sessions, opens and held pages of the tmpfs backend, kept as every

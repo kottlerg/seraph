@@ -5,8 +5,9 @@
 
 //! vfsd's `UNMOUNT` (services/vfsd/docs/vfs-ipc-interface.md § Label 11) on
 //! the data partition: its refusals, `BUSY` with a file open and success with
-//! `FORCE`, the `StaleNetworkFileHandle` std reports on every cap the unmount
-//! killed, the fall-through to the root filesystem while unmounted, a remount,
+//! `FORCE` (the driver's unmount line, logged under its lock, reaching logd
+//! before it exits), the `StaleNetworkFileHandle` std reports on every cap
+//! the unmount killed, the fall-through to the root filesystem while unmounted, a remount,
 //! and what a client that mapped a cache page reads across a forced unmount;
 //! then vfsd's restart of the mount's fs driver when it dies, and the
 //! teardown of the mount once its restart budget is spent
@@ -212,6 +213,55 @@ fn mount_data_label(caps: &Caps, path: &str) -> u64
     reply.label
 }
 
+/// The line `vfsd_unmount_busy_then_forced` logs before its forced unmount,
+/// which fatfs's unmount line follows in logd's history.
+const UNMOUNT_MARK: &str = "vfsd_unmount_busy_then_forced: forcing the unmount";
+
+/// The start of the line fatfs logs under its driver lock when it unmounts,
+/// just before it exits.
+const UNMOUNTED_LINE: &[u8] = b"unmounted, ";
+
+/// How long the driver's unmount line may take to reach logd after the
+/// unmount's reply: the driver sends the lines it held under its lock after
+/// that reply, then exits.
+const UNMOUNT_LINE_BOUND: Duration = Duration::from_secs(5);
+
+/// Assert that fatfs's unmount line reaches logd after [`UNMOUNT_MARK`]: the
+/// driver exits holding its lock, and sends the lines it held under it
+/// first (services/fs/fat/README.md § Dispatch).
+fn assert_unmount_line(caps: &Caps)
+{
+    assert_ne!(
+        caps.logd_query, 0,
+        "vfsd_unmount_busy_then_forced: no logd.query seed"
+    );
+    let has = |needle: &[u8], bytes: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+    let start = Instant::now();
+    loop
+    {
+        let history = super::procmgr::logd_history(caps.logd_query, None);
+        let mark = history
+            .iter()
+            .position(|(_, bytes)| has(UNMOUNT_MARK.as_bytes(), bytes))
+            .expect("vfsd_unmount_busy_then_forced: the mark line is not in logd's history");
+        // Newest first: a line after the mark has a lower index.
+        let found = history.get(..mark).is_some_and(|newer| {
+            newer
+                .iter()
+                .any(|(_, bytes)| has(UNMOUNTED_LINE, bytes) && has(b"opens released", bytes))
+        });
+        if found
+        {
+            return;
+        }
+        assert!(
+            start.elapsed() < UNMOUNT_LINE_BOUND,
+            "vfsd_unmount_busy_then_forced: fatfs's unmount line did not reach logd within {UNMOUNT_LINE_BOUND:?} of the forced unmount"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Force-unmount [`OWNERS`], asserting `SUCCESS`.
 pub(super) fn force_unmount_data(caps: &Caps)
 {
@@ -373,7 +423,9 @@ fn unmount_busy_then_forced_phase(caps: &Caps)
     );
 
     let owned = super::sessiond::open_owner_session(caps, "vfsd_unmount_busy_then_forced");
+    std::os::seraph::log!("{UNMOUNT_MARK}");
     force_unmount_data(caps);
+    assert_unmount_line(caps);
     super::sessiond::assert_recovery_console(caps, "vfsd_unmount_busy_then_forced");
     super::sessiond::assert_hung_up(owned, "vfsd_unmount_busy_then_forced");
     small.seek(SeekFrom::Start(0)).expect("seek the data file");

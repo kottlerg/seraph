@@ -82,12 +82,20 @@ pub const IDENTITY_APP: &str = "test.seraph.identity";
 /// The entry of [`IDENTITY_APP`], also its command name.
 pub const IDENTITY_ENTRY: &str = "identity";
 
+/// The seal path of [`IDENTITY_ENTRY`]'s executable: an app of one entry
+/// runs `bin/<entry>`.
+pub const IDENTITY_EXEC: &str = "bin/identity";
+
 /// The interpreter app: entry [`INTERPRETER_ENTRY`], marked `interpreter`,
 /// and entry [`PLAIN_ENTRY`], not marked.
 pub const INTERPRETER_APP: &str = "test.seraph.interp";
 
 /// The entry of [`INTERPRETER_APP`] marked `interpreter`.
 pub const INTERPRETER_ENTRY: &str = "run";
+
+/// The seal path of [`INTERPRETER_ENTRY`]'s executable, which an entry of
+/// [`SCRIPT_APP`] runs.
+pub const INTERPRETER_EXEC: &str = "bin/interp";
 
 /// The entry of [`INTERPRETER_APP`] not marked `interpreter`.
 pub const PLAIN_ENTRY: &str = "plain";
@@ -108,6 +116,9 @@ pub const SHOWN_ENTRY: &str = "shown";
 
 /// The hidden entry of [`HIDDEN_APP`].
 pub const HIDDEN_ENTRY: &str = "secret";
+
+/// The seal path of [`HIDDEN_ENTRY`]'s executable.
+pub const HIDDEN_EXEC: &str = "bin/hidden";
 
 /// The app whose one entry, [`LEADER_ENTRY`], hidden, runs the `leader`
 /// fixture: the leader of the services layer's `app-leader` profile, which
@@ -140,6 +151,9 @@ pub const SECOND_APP: &str = "test.seraph.second";
 
 /// The entry of [`SECOND_APP`].
 pub const SECOND_ENTRY: &str = "main";
+
+/// The seal path of [`SECOND_ENTRY`]'s executable.
+pub const SECOND_EXEC: &str = "bin/main";
 
 /// The second program-role file of [`SECOND_APP`].
 pub const SECOND_PROGRAM: &str = "bin/helper";

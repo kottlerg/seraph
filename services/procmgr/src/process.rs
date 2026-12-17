@@ -668,6 +668,26 @@ fn copy_all_into_child<const N: usize>(child_cspace: u64, caps: [(u64, u64); N])
 
 // ── Result type ─────────────────────────────────────────────────────────────
 
+/// The executable a child an app's entry made runs, which its `ProcessInfo`
+/// names (`process_abi::ProcessInfo::exec_name`): the identifier of the app
+/// whose seal lists it and its seal path there
+/// (`crate::app_create::LoadedApp::exec_name`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ExecName<'a>
+{
+    pub identifier: &'a [u8],
+    pub path: &'a [u8],
+}
+
+impl ExecName<'_>
+{
+    /// No executable name: a child no app's entry made.
+    pub const NONE: Self = ExecName {
+        identifier: &[],
+        path: &[],
+    };
+}
+
 /// Result of a successful process creation call.
 pub struct CreateResult
 {
@@ -1554,7 +1574,8 @@ impl ChildInfoCaps
 }
 
 /// Populate a `ProcessInfo` page for a child process and map it read-only,
-/// with the argv/env region after it when `argv_env` carries any bytes.
+/// with the argv/env region after it when `argv_env` carries any bytes, and
+/// the executable name `exec` of a child an app's entry made.
 ///
 /// Installs the creator endpoint cap (if any) and the procmgr service
 /// endpoint into the child `CSpace` and records their slots in the child's
@@ -1569,6 +1590,9 @@ impl ChildInfoCaps
 /// # Errors
 /// `procmgr_errors::LIMIT` when the max of the child's budget node or of an
 /// ancestor refuses the page or the argv/env region's page tables;
+/// `procmgr_errors::INVALID_ARGUMENT` when `exec` names a half of the
+/// executable name and not the other, or one past `ProcessInfo`'s bounds,
+/// which no checked seal path or identifier is;
 /// `procmgr_errors::OUT_OF_MEMORY` when the page's allocation, its
 /// mapping, a capability derivation or copy into the child, or the
 /// argv/env region's funding or mapping fails otherwise: every create label
@@ -1609,6 +1633,7 @@ unsafe fn populate_child_info(
     sched: &ChildSched,
     layout: &ProcessLayout,
     restore_sp: u64,
+    exec: ExecName<'_>,
 ) -> Result<ChildInfoCaps, u64>
 {
     // Guarded from allocation: every early `Err` below deletes the slot.
@@ -1840,6 +1865,11 @@ unsafe fn populate_child_info(
     // stack pointer for a restored one, where its main thread starts
     // (docs/checkpoint-restore.md § Restore entry and handle rebinding).
     pi.restore_sp = restore_sp;
+    // The executable of a child an app's entry made; zero for any other.
+    if exec != ExecName::NONE && !pi.set_exec_name(exec.identifier, exec.path)
+    {
+        return Err(procmgr_errors::INVALID_ARGUMENT);
+    }
     // The pager fields stay zero here: `finalize_creation` writes them only
     // once the pager binding has taken effect (`advertise_pager`).
 
@@ -3201,7 +3231,8 @@ impl<'a> ServedBody<'a>
 /// Create a process from an in-memory ELF byte slice (suspended).
 ///
 /// `image_key` names the binary by its verified body, which the child's
-/// entry keeps. Under [`Sharing::Shared`], a demand-paged child attaches its segments
+/// entry keeps, and `exec` the executable of a child an app's entry made,
+/// which its `ProcessInfo` names. Under [`Sharing::Shared`], a demand-paged child attaches its segments
 /// that are not writable shared from the binary's image object
 /// ([`share_image`]), and has its writable segments loaded private; any
 /// other child, or one whose object cannot be had, has every segment loaded
@@ -3248,6 +3279,7 @@ pub fn create_process_from_bytes(
     parent_relay_cap: u64,
     sched: ChildSched,
     image_key: &ImageKey,
+    exec: ExecName<'_>,
     sharing: Sharing,
     restore: Option<&crate::restore::Source>,
     ipc_buf: *mut u64,
@@ -3567,6 +3599,7 @@ pub fn create_process_from_bytes(
             &sched,
             &layout,
             restore.map_or(0, |source| source.layout().checkpoint.restore_sp),
+            exec,
         )
     }?;
     // SAFETY: `child_aspace` is the fresh address space

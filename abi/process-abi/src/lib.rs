@@ -116,7 +116,21 @@ use core::prelude::rust_2024::*;
 ///      process an app's entry made (`procmgr_labels::INSTALL_VIEW`), are
 ///      appended after [`ProcessInfo::restore_sp`]; every other field offset
 ///      is unchanged.
-pub const PROCESS_ABI_VERSION: u32 = 28;
+/// v29: [`ProcessInfo::exec_identifier_len`], [`ProcessInfo::exec_path_len`],
+///      [`ProcessInfo::exec_identifier`] and [`ProcessInfo::exec_path`], the
+///      executable procmgr loaded for a process an app's entry made, are
+///      appended after [`ProcessInfo::granted`]; every other field offset is
+///      unchanged.
+pub const PROCESS_ABI_VERSION: u32 = 29;
+
+/// The longest [`ProcessInfo::exec_identifier`], in bytes: the bound of an
+/// app's identifier (`objsig::app::ident::IDENTIFIER_MAX`), which procmgr
+/// asserts equal.
+pub const EXEC_IDENTIFIER_MAX: usize = 255;
+
+/// The longest [`ProcessInfo::exec_path`], in bytes: the bound of a seal
+/// path (`objsig::app::ident::PATH_MAX`), which procmgr asserts equal.
+pub const EXEC_PATH_MAX: usize = 255;
 
 /// The entries of [`ProcessInfo::granted`]: the named capabilities a view
 /// installer grants one process at most.
@@ -928,10 +942,81 @@ pub struct ProcessInfo
     /// ([`Self::granted_cap`]) and which its parent never held. Empty in a
     /// process no app's entry made.
     pub granted: [GrantedCap; GRANTED_MAX],
+
+    /// The length of [`Self::exec_identifier`]'s name in bytes, at most
+    /// [`EXEC_IDENTIFIER_MAX`]; zero in a process no app's entry made.
+    pub exec_identifier_len: u32,
+
+    /// The length of [`Self::exec_path`]'s path in bytes, at most
+    /// [`EXEC_PATH_MAX`]; zero whenever [`Self::exec_identifier_len`] is.
+    pub exec_path_len: u32,
+
+    /// The identifier of the app whose seal lists the executable procmgr
+    /// loaded for the process (`procmgr_labels::CREATE_FROM_APP`), in its
+    /// first [`Self::exec_identifier_len`] bytes: the app's own, its
+    /// interpreter's for an interpreted entry, the creator's for a program
+    /// of the creator's own app. Zero past the length, and in a process no
+    /// app's entry made.
+    pub exec_identifier: [u8; EXEC_IDENTIFIER_MAX],
+
+    /// The seal path of that executable in that app, in its first
+    /// [`Self::exec_path_len`] bytes, zero past them: the file the process
+    /// runs, which the seal lists as a program line. Read together,
+    /// [`Self::exec_name`].
+    pub exec_path: [u8; EXEC_PATH_MAX],
 }
 
 impl ProcessInfo
 {
+    /// The executable procmgr loaded for the process, the identifier of the
+    /// app whose seal lists it and its seal path there
+    /// ([`Self::exec_identifier`], [`Self::exec_path`]); `None` in a process
+    /// no app's entry made, or when a length is past its bound.
+    #[must_use]
+    pub fn exec_name(&self) -> Option<(&[u8], &[u8])>
+    {
+        let identifier = self
+            .exec_identifier
+            .get(..usize::try_from(self.exec_identifier_len).ok()?)?;
+        let path = self
+            .exec_path
+            .get(..usize::try_from(self.exec_path_len).ok()?)?;
+        (!identifier.is_empty() && !path.is_empty()).then_some((identifier, path))
+    }
+
+    /// Record the executable `identifier` and `path` name as the process's
+    /// ([`Self::exec_name`]), each zero-padded to its bound. Returns
+    /// `false`, and writes nothing, when either is empty or past its bound.
+    pub fn set_exec_name(&mut self, identifier: &[u8], path: &[u8]) -> bool
+    {
+        let (Ok(identifier_len), Ok(path_len)) =
+            (u32::try_from(identifier.len()), u32::try_from(path.len()))
+        else
+        {
+            return false;
+        };
+        if identifier.is_empty()
+            || path.is_empty()
+            || identifier.len() > EXEC_IDENTIFIER_MAX
+            || path.len() > EXEC_PATH_MAX
+        {
+            return false;
+        }
+        self.exec_identifier = [0; EXEC_IDENTIFIER_MAX];
+        self.exec_path = [0; EXEC_PATH_MAX];
+        for (out, byte) in self.exec_identifier.iter_mut().zip(identifier)
+        {
+            *out = *byte;
+        }
+        for (out, byte) in self.exec_path.iter_mut().zip(path)
+        {
+            *out = *byte;
+        }
+        self.exec_identifier_len = identifier_len;
+        self.exec_path_len = path_len;
+        true
+    }
+
     /// The capability [`Self::granted`] names `name`, among its first
     /// [`Self::granted_count`] entries; `None` when no entry has that name.
     #[must_use]
@@ -1286,6 +1371,51 @@ mod tests
         assert_eq!(info.granted_cap(b""), None);
         info.granted_count = u32::MAX;
         assert_eq!(info.granted_cap(b"logs"), Some(12));
+    }
+
+    // Defect guarded: an executable name read past its lengths or with one of
+    // its halves missing; a longer name over a shorter one that keeps the
+    // shorter's tail; a name past a bound that is truncated instead of
+    // refused; or a v29 field placed over an earlier one, which moves a field
+    // a process of v28 reads.
+    #[test]
+    fn an_exec_name_is_whole_within_its_bounds_or_absent()
+    {
+        assert!(
+            core::mem::offset_of!(ProcessInfo, exec_identifier_len)
+                >= core::mem::offset_of!(ProcessInfo, granted)
+                    + core::mem::size_of::<[GrantedCap; GRANTED_MAX]>()
+        );
+        // SAFETY: every field of `ProcessInfo` is an integer or an array of
+        // them, for which all-zero bytes are a valid value.
+        let mut info: ProcessInfo = unsafe { core::mem::zeroed() };
+        assert_eq!(info.exec_name(), None);
+        assert!(info.set_exec_name(b"org.example.long", b"bin/long-name"));
+        assert!(info.set_exec_name(b"org.example.app", b"bin/app"));
+        assert_eq!(
+            info.exec_name(),
+            Some((&b"org.example.app"[..], &b"bin/app"[..]))
+        );
+        assert_eq!(info.exec_identifier[15..], [0; EXEC_IDENTIFIER_MAX - 15]);
+        assert_eq!(info.exec_path[7..], [0; EXEC_PATH_MAX - 7]);
+        let longest = [b'a'; EXEC_PATH_MAX];
+        assert!(info.set_exec_name(&longest, &longest));
+        assert_eq!(info.exec_name(), Some((&longest[..], &longest[..])));
+        let past = [b'a'; EXEC_PATH_MAX + 1];
+        for (identifier, path) in [
+            (&past[..], &b"bin/app"[..]),
+            (&b"org.example.app"[..], &past[..]),
+            (&b""[..], &b"bin/app"[..]),
+            (&b"org.example.app"[..], &b""[..]),
+        ]
+        {
+            assert!(!info.set_exec_name(identifier, path));
+            assert_eq!(info.exec_name(), Some((&longest[..], &longest[..])));
+        }
+        info.exec_path_len = 0;
+        assert_eq!(info.exec_name(), None);
+        info.exec_path_len = u32::try_from(EXEC_PATH_MAX + 1).unwrap();
+        assert_eq!(info.exec_name(), None);
     }
 
     // Defect guarded: a `PT_TLS` memsz near `u64::MAX` whose rounding wraps to

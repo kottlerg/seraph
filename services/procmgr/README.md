@@ -128,9 +128,10 @@ procmgr/
   the app role (`READ_APP_FILE`), and create a process from an app's entry
   (`CREATE_FROM_APP`): verify the seal in the app role under the root pin,
   identifier and seal hash the creator passes, check the entry's executable,
-  or its interpreter's, against its line, and record the app's identity on
-  the child, which `QUERY_IDENTITY` answers with the scope the child's tree
-  gives its root and the root's label; `QUERY_ROOT` answers that scope of
+  or its interpreter's, against its line, name that executable in the
+  child's `ProcessInfo`, and record the app's identity on the child,
+  which `QUERY_IDENTITY` answers with the scope the child's tree gives its
+  root and the root's label; `QUERY_ROOT` answers that scope of
   any root for the sender's own tree. The creator gets a launcher
   handle alone, which its own gate table serves and `NARROW` narrows, and
   which reaches neither the child's namespace, its memory nor its threads.

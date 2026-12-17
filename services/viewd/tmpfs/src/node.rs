@@ -144,7 +144,6 @@ pub(crate) fn parent(rec: &[u64]) -> u16
 }
 
 /// Whether the slot is retired: its generation is spent.
-#[cfg(test)]
 pub(crate) fn retired(rec: &[u64]) -> bool
 {
     rec.get(HEADER).is_some_and(|w| w & RETIRED != 0)

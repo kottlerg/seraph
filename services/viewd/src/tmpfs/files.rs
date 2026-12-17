@@ -270,6 +270,10 @@ impl Tmpfs
             reply.set_status(ipc::fs_errors::INVALID_BADGE);
             return None;
         };
+        // The sessions stay locked from the copy's make to its record, so
+        // the end of a job's tree, which closes its opens with the sessions
+        // locked, never finds a copy out that no open records.
+        let mut sessions = self.sessions();
         let copied = self
             .trees()
             .apply(file.tree, |tree, src| tree.hold_copy(src, file, offset));
@@ -315,12 +319,8 @@ impl Tmpfs
             ancestor_cap: ancestor,
             eviction_queued: false,
         };
-        let tracked = {
-            let mut sessions = self.sessions();
-            let state = sessions.state(open).unwrap_or_default();
-            sessions.track(open, entry, HOLDS_PER_OPEN, state)
-        };
-        if !tracked
+        let state = sessions.state(open).unwrap_or_default();
+        if !sessions.track(open, entry, HOLDS_PER_OPEN, state)
         {
             let _ = syscall::cap_delete(child);
             let _ = syscall::cap_delete(ancestor);
@@ -328,6 +328,7 @@ impl Tmpfs
             reply.set_status(ipc::fs_errors::TOO_MANY_OPEN);
             return None;
         }
+        drop(sessions);
         let answer = IpcMessage::builder(ipc::fs_errors::SUCCESS)
             .word(0, bytes_valid)
             .word(1, cookie)

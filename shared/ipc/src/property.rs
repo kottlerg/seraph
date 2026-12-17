@@ -3210,7 +3210,7 @@ pub(crate) fn viewd_paths_round_trip_holds(paths: &[&[u8]], cwd: Option<&[u8]>, 
                 .zip(paths)
                 .all(|(read, path)| same_bytes(read, path))
     };
-    let mut badge = job_badge_message(&built);
+    let mut badge = job_badge_message(&built, 1);
     badge.badge = LEADER_RESOLVER_BADGE;
     assert!(
         gate::gate_with(&TABLE, &badge, |_| {})

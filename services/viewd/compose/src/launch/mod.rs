@@ -124,6 +124,10 @@ pub const ROOT_PATH: &[u8] = b"/";
 /// second name.
 pub const SELF: &[u8] = b"self";
 
+/// The name of `/scratch` in a view's root: the leader's scratch in the
+/// session view, and its job's in a launch view.
+pub const SCRATCH: &[u8] = b"scratch";
+
 /// What the session path `path` names; `None` for a path that names no
 /// entry a launch can grant.
 #[must_use]
@@ -800,16 +804,30 @@ pub enum CwdRefusal
     /// The path lies under `/self`, which names another tree in each
     /// process: the runtime names it by its session path.
     UnderSelf,
+    /// The path lies under `/scratch` and the launcher is not in the child's
+    /// job: the launcher's `/scratch` names another tree than the child's.
+    OtherScratch,
 }
 
-/// The working directory `path` a launch names, below the root of the
-/// child's view: empty for `/`. Whether the child's view holds it is the
-/// walk's to find.
+/// Who launches a child, which decides whose `/scratch` the launcher
+/// holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchedBy
+{
+    /// A process of the child's job, whose `/scratch` is the child's.
+    Job,
+    /// The job's leader, whose `/scratch` is the session's own.
+    Leader,
+}
+
+/// The working directory `path` a launch by `by` names, below the
+/// root of the child's view: empty for `/`. Whether the child's view holds
+/// the path is the walk's to find.
 ///
 /// # Errors
 ///
 /// [`CwdRefusal`].
-pub fn cwd(path: &[u8]) -> Result<&[u8], CwdRefusal>
+pub fn cwd(path: &[u8], by: LaunchedBy) -> Result<&[u8], CwdRefusal>
 {
     let below = path.strip_prefix(ROOT_PATH).ok_or(CwdRefusal::Invalid)?;
     if below.is_empty()
@@ -817,9 +835,12 @@ pub fn cwd(path: &[u8]) -> Result<&[u8], CwdRefusal>
         return Ok(below);
     }
     let mut components = below.split(|&byte| byte == b'/');
-    if components.clone().next() == Some(SELF)
+    match components.clone().next()
     {
-        return Err(CwdRefusal::UnderSelf);
+        Some(SELF) => return Err(CwdRefusal::UnderSelf),
+        Some(SCRATCH) if by == LaunchedBy::Leader => return Err(CwdRefusal::OtherScratch),
+        _ =>
+        {}
     }
     let invalid = components.any(|component| {
         component.is_empty()

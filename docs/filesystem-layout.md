@@ -39,7 +39,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 |---|---|
 | `/programs` removed (§ Today, § Session view) | #2151 |
 | Spaces, and machine-profile and space owners found and recorded in the owner registry (§ Owners) | #2156 |
-| A launched job's own `/scratch` (§ Session view, § Launch view) | #2144 |
 | The compatibility variables (§ Compatibility mapping) | #2152 |
 | `/unattended` (§ Owners, § Session view) | #2171 (v0.5.0) |
 | Accounts as owners (§ Owners) | #2170 (v0.5.0) |
@@ -83,9 +82,9 @@ vfsd makes each such owner's directory, with `files/` and `settings/`, on the ow
 and sessiond holds its root and gives a copy to the session's view service, never to the leader (§
 Owners). A launch view (§ Launch view) is composed for each child a leader's jobs launch, with
 `/apps`, the entries granted, `/self`, the app's own settings, container and groups as its entry
-declares, the `/apps` trees its launcher passes, the working directory the launch names, and `/tmp`
-as `/temp` at a second name, and no `/scratch`; no app exists outside the test sets of a
-services-layer or test image ([Testing](testing.md) § Sysroot layout).
+declares, the `/apps` trees its launcher passes, the working directory the launch names, `/tmp` as
+`/temp` at a second name, and its job's own `/scratch`, ended with the job; no app exists outside
+the test sets of a services-layer or test image ([Testing](testing.md) § Sysroot layout).
 
 | Today | Moves to | Issue |
 |---|---|---|

@@ -42,10 +42,10 @@ end revokes every capability minted on them
 - **The namespace endpoint.** Every node cap of the view, and of each launch view, is minted on it,
   and a walk that reaches an entry held in another server is forwarded there
   ([docs/view.md](docs/view.md)).
-- **The tmpfs endpoint.** The session's in-memory trees, `/temp`, `/runtime`, `/scratch` and the
-  owner storage of a `persist = none` profile, served as a filesystem driver serves its namespace
-  endpoint, each charged to a node of the session, with the sockets and FIFOs made in them
-  ([docs/tmpfs.md](docs/tmpfs.md)).
+- **The tmpfs endpoint.** The session's in-memory trees, `/temp`, `/runtime`, the leader's
+  `/scratch` and each job's, and the owner storage of a `persist = none` profile, served as a
+  filesystem driver serves its namespace endpoint, each charged to a node of the session, with the
+  sockets and FIFOs made in them ([docs/tmpfs.md](docs/tmpfs.md)).
 - **The apps endpoint.** The view's app trees, `/apps/<identifier>`: each app's files as its seal
   lists them and the seal's own files, served read-only from its store directory once procmgr has
   verified the seal, every block a client reads checked against the seal first (a file's block by
@@ -146,7 +146,8 @@ viewd/
 | `viewd.apps` | The apps endpoint, received on and minted from, from sessiond's named rounds |
 | (namespace root) | The session's vfsd root: the sets, the stores, `/system` and `/programs` are walked from it |
 | (`INIT` cap[0]) | A charge-only handle to the session-scratch node: `/temp`, `/runtime`, in-memory owner storage, the sessions' indexes |
-| (`INIT` cap[1]) | A charge-only handle to the jobs node: `/scratch` |
+| (`INIT` cap[1]) | A charge-only handle to the jobs node: the leader's `/scratch` |
+| (`JOB_BADGE` cap[0]) | A charge-only handle to the node the leader charges a job to: the job's `/scratch`, held until the job ends |
 | (`INIT` cap[2]) | The owner root, when the session holds owner storage on disk: `/files`, `/settings`, the containers and the groups |
 | (`ADOPT_LEADER` cap[0]) | The view installer over the leader: every launch view is installed through it |
 | (`ADOPT_LEADER` cap[1]) | An app leader's launcher handle with `LAUNCHER_RIGHT_QUERY` alone: the leader's app is read on it once, and it is deleted |

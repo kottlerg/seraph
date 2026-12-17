@@ -292,9 +292,10 @@ the session's log source:
 - **The view service.** One per session, created before the leader on the four endpoints
   sessiond makes for it (§ Per-session endpoints), which it takes by name in one named round, and
   initialised by sessiond's `INIT` ([services/viewd/README.md](../services/viewd/README.md)). It
-  holds the session's in-memory trees, `/temp`, `/runtime`, the leader's `/scratch`, and the owner
-  storage of a `persist = none` profile, which `INIT` asks for with `VIEW_OWNER_IN_MEMORY`; each is
-  charged to a node of the session (§ Attribution) and ends with the view service. It composes the
+  holds the session's in-memory trees, `/temp`, `/runtime`, the leader's `/scratch` and each job's,
+  and the owner storage of a `persist = none` profile, which `INIT` asks for with
+  `VIEW_OWNER_IN_MEMORY`; each is charged to a node of the session (§ Attribution) and ends with the
+  view service, a job's with its job. It composes the
   session namespace from the owner's storage, the session's vfsd roots, its spaces and the sets the
   profile lists, and installs the view of each child the leader's jobs launch, through the view
   installer sessiond hands it (`ADOPT_LEADER`) once the leader is made ([Namespace
@@ -518,18 +519,18 @@ What procmgr records and guarantees. The labels and their wire format are
 ## Attribution
 
 sessiond makes each session's budget node with `CREATE_SUB_NODE` under its own node and holds the
-node's handle
-([memmgr IPC Interface § Node Handles](../services/memmgr/docs/ipc-interface.md#node-handles)).
-Under it, it makes two nodes: the services node, whose max is the profile's `services_share`, and
-the jobs node, whose max is `memory_max` less that share. The session's services, and every
-server's records for the session (vfsd's, the fs drivers', logd's), are charged to the services
-node; the leader is charged to the jobs node with `CREATE_CHARGE_NODE`, and every job within it.
-Under the jobs node sessiond makes the session-scratch node, whose max is the session-scratch quota,
-a quarter of the jobs node's max (`sessiond_config::launch::scratch_quota`); the view service
-charges `/temp`, `/runtime` and in-memory owner storage to it, and the leader's `/scratch` to the
-jobs node, through charge-only handles `INIT` carries. A job at the jobs node's max therefore
-leaves the session's services running, and a full `/temp` leaves the jobs three quarters of their
-node.
+node's handle ([memmgr IPC Interface § Node
+Handles](../services/memmgr/docs/ipc-interface.md#node-handles)). Under it, it makes two nodes: the
+services node, whose max is the profile's `services_share`, and the jobs node, whose max is
+`memory_max` less that share. The session's services, and every server's records for the session
+(vfsd's, the fs drivers', logd's), are charged to the services node; the leader is charged to the
+jobs node with `CREATE_CHARGE_NODE`, and every job within it. Under the jobs node sessiond makes the
+session-scratch node, whose max is the session-scratch quota, a quarter of the jobs node's max
+(`sessiond_config::launch::scratch_quota`); the view service charges `/temp`, `/runtime` and
+in-memory owner storage to it, and the leader's `/scratch` to the jobs node, through charge-only
+handles `INIT` carries, and each job's `/scratch` to the node the leader charges the job to, through
+the charge-only handle its `JOB_BADGE` carries. A job at the jobs node's max therefore leaves the
+session's services running, and a full `/temp` leaves the jobs three quarters of their node.
 
 Every process of the session is charged within the session node's subtree, so a program's pages
 count in its job, its session and sessiond, and never in an interface's subtree: svcmgr's stop list

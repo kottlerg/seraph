@@ -63,6 +63,8 @@ The second argument names the operation:
 | `job <cause> <code>` | Binds its main thread's upcall class to an endpoint a handler thread of its own receives on, and calls its creator over its creator endpoint (label 1), the creator interrupting it during the call; once the interrupt's upcall reaches the handler, which resumes the thread, it takes its queued events (`TAKE_EVENTS`, § Label 47), checks the upcall's code is the first, and passes them to its creator in a call (label 2, the words of the `TAKE_EVENTS` reply), twice; then it ends as `EXIT_AS` states `cause` and `code` (§ Label 48) |
 | `host` | Relays its creator's procmgr requests as a member of its job, launching each child its creates make into the job through its `viewd.job` (§ job leader): it passes its creator a SEND with GRANT on an endpoint of its own in a call (label 10), and relays what arrives there until ordered to exit |
 | `first <path> <pin> <seal hash> <identifier> <entry>` | The first process of a job the session's leader created: calls its creator for two store directories (label 9), of its own app and of the app the rest names, creates the program at `path` of its own app and the entry the rest names, each running `spin`, has the view service install a view on each through its `viewd.job`, its own on the program of its own app (`INHERIT_VIEW`) and a new one, granting no path, on the other entry (`LAUNCH_VIEW`), and starts it, passes both launcher handles to its creator in a call (label 7), and exits once its creator answers its next call (label 8) |
+| `scratch <pin> <seal hash> <identifier> <entry>` | The first process of a job usertest starts: calls its creator for one store directory (label 9), writes `/scratch/shared` and `/scratch/d/keep` in its job's own `/scratch` and binds the socket `sock` there (`FS_BIND`), creates the entry with `scratch-member` as its operation, launches it on its `viewd.job` with the working directory `/scratch/d` (`LAUNCH_VIEW`, answered `SUCCESS`), passes its creator a cap on `/scratch/d` in a call (label 12), which the creator answers `SUCCESS`, starts it, answers its one call on the socket with the word it sent plus one (waiting up to 30 s), and waits for its exit 0 |
+| `scratch-member` | The child of `scratch`: reads `/scratch/shared` back, writes `here` in its working directory `/scratch/d` and reads it back at `/scratch/d/here`, removes it, finds `viewd.job` in its granted table, which its creator never held for it, and connects to `scratch/sock` (`FS_CONNECT`) and calls it with the word 41, expecting 42 |
 | `text shared \| private` | Writes a page of its own text back to itself through its own `Thread` cap (`THREAD_MEM_TEXT`): the write must be refused `InvalidState` with `shared`, its text being the shared image's, and made with `private`; otherwise it exits with code 8 |
 
 Every cap a create sends is deleted after it, whatever the outcome. A launcher handle installs no
@@ -80,10 +82,10 @@ its other child through `LAUNCH_VIEW`.
 | `4` | The recorded identity, or the executable `ProcessInfo` names, is not the one the arguments name |
 | `5` | procmgr answered a create other than the code given, or a create's success reply carried other than one cap (`first`: a create it makes was refused) |
 | `6` | The created child exited with a nonzero reason or did not exit within 60 s |
-| `7` | A call to procmgr, to the view service or to its creator, or a lookup failed, no creator endpoint was given (`create`, `own`, `first`, `inherit`, `inherit-refused`, `launch`), its creator answered other than the store directories asked for, building the argv cap or a copy of a cap failed, the `text` operation could not read its text page, or procmgr refused `QUERY_IDENTITY`, `START_PROCESS`, `QUERY_PROCESS` or `DESTROY_PROCESS` |
+| `7` | A call to procmgr, to the view service or to its creator, or a lookup failed, no creator endpoint was given (`create`, `own`, `first`, `inherit`, `inherit-refused`, `launch`, `scratch`), its creator answered other than the store directories asked for, building the argv cap or a copy of a cap failed, the `text` operation could not read its text page, or procmgr refused `QUERY_IDENTITY`, `START_PROCESS`, `QUERY_PROCESS` or `DESTROY_PROCESS` |
 | `8` | A `text` write of its own text was answered other than its sharing expects |
 | `9` | The `job` operation's upcall did not arrive within 10 s, or its code is not the first event `TAKE_EVENTS` took |
-| `10` | Its view lacks what the operation needs, or the view service refused it: no `viewd.job` in its granted table (`create`, `own`, `first`, `inherit`, `inherit-refused`, `launch`), the view service answered `INHERIT_VIEW` or `LAUNCH_VIEW` other than the operation expects, no entry of the name given (`granted`), no bundle, or the bundle holds no file of the name given; the view service refused a child's launch, or answered the `granted` operation's launch other than `NOT_ADMITTED` |
+| `10` | Its view lacks what the operation needs, or the view service refused it: no `viewd.job` in its granted table (`create`, `own`, `first`, `inherit`, `inherit-refused`, `launch`, `scratch`, `scratch-member`), the view service answered `INHERIT_VIEW` or `LAUNCH_VIEW` other than the operation expects, a file of `/scratch` or the socket not as `scratch` and `scratch-member` expect, no entry of the name given (`granted`), no bundle, or the bundle holds no file of the name given; the view service refused a child's launch, or answered the `granted` operation's launch other than `NOT_ADMITTED` |
 | `11` | `host`: no creator endpoint, no `viewd.job`, or its endpoint or the call that passes it failed |
 | `12` | `host`: a receive on its endpoint failed |
 
@@ -101,7 +103,8 @@ refused to a child of another, a program of a child's own app started and a path
 list or lists as data refused. The `procmgr_interrupt` phase starts `spin` and `job` children
 through the host, and the `procmgr_jobs` phase has the session's leader create two jobs whose first
 processes run `first`. The `procmgr_image_sharing` phase creates two `text` children of one entry,
-one with `CREATE_PRIVATE_IMAGE`, each writing its own text.
+one with `CREATE_PRIVATE_IMAGE`, each writing its own text. usertest's `scratch: a job's processes
+share its /scratch` case (`programs/usertest/src/inherit.rs`) starts a child running `scratch`.
 
 ---
 

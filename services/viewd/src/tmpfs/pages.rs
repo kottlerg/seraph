@@ -26,7 +26,7 @@ use fs_session::charged::{Grant, PageWindow, release_page, request_page};
 use fs_session::page::{Page, PageStore};
 use fs_session::paged::{PageSource, SOURCE_WORDS};
 use shmem::SpscHeader;
-use viewd_tmpfs::{Bounds, DataPage, Kind, NodeRef, Object, Source, Tree};
+use viewd_tmpfs::{Bounds, DataPage, Error, Kind, NodeRef, Object, Source, Tree};
 
 use super::rendezvous::{FifoObject, RING_CAPACITY, SocketObject};
 
@@ -65,13 +65,35 @@ pub(crate) const RUNTIME: u8 = 2;
 pub(crate) const SCRATCH: u8 = 3;
 /// The owner storage of a session that keeps it in memory.
 pub(crate) const OWNER: u8 = 4;
+/// The first id of the job trees, a job's `/scratch` each: one id for each
+/// job the view service holds at once, reused by later jobs.
+pub(crate) const JOB_TREE_BASE: u8 = 5;
+
+/// The job trees' ids: one for each job the view service holds, one for a
+/// `JOB_BADGE` whose job is not yet held, which makes its tree first, and
+/// one for a job whose record is freed and whose tree is not yet ended: the
+/// request thread serves one `JOB_BADGE` at a time, and the drain thread
+/// frees one job at a time (`crate::launch`).
+const JOB_TREES: usize = crate::launch::JOBS_MAX + 2;
+
+/// A job's `/scratch`: its tree's id, and how many trees of that id came
+/// before it, so a name of an ended job's tree never reaches a later job's
+/// tree of the id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct JobScratch
+{
+    tree: u8,
+    epoch: u32,
+}
+
+const _: () = assert!(JOB_TREE_BASE as usize + JOB_TREES <= 1 << 8);
 
 /// Nodes one tree holds at most, its root and its held copies included
 /// (docs/limits.md).
 pub(crate) const TREE_NODES: u32 = 4096;
 
-/// Pages the leader's `/scratch` holds at most, 16 MiB (docs/limits.md); the
-/// jobs node it is charged to bounds it too.
+/// Pages the leader's `/scratch` and each job's hold at most, 16 MiB
+/// (docs/limits.md); the node each is charged to bounds it too.
 pub(crate) const SCRATCH_PAGES: u32 = 4096;
 
 /// The bounds of tree `id`: the trees charged to the session-scratch node
@@ -80,7 +102,7 @@ const fn bounds(id: u8) -> Bounds
 {
     Bounds {
         nodes: TREE_NODES,
-        pages: if id == SCRATCH
+        pages: if id == SCRATCH || id >= JOB_TREE_BASE
         {
             SCRATCH_PAGES
         }
@@ -90,6 +112,9 @@ const fn bounds(id: u8) -> Bounds
         },
     }
 }
+
+/// The generation [`Pages::firsts`] keeps for a spent slot.
+const SPENT: u16 = u16::MAX;
 
 /// Pages charged to the node of a charge-only handle, mapped into a window
 /// of viewd's address space.
@@ -113,6 +138,11 @@ pub(crate) struct Pages
     /// when they were given back: held, and charged, until no address space
     /// maps them, so an end cannot keep a page charged to no node.
     draining: Vec<Grant>,
+    /// The generation each slot of the next tree kept in these pages takes
+    /// first, by slot, [`SPENT`] for a slot it never takes: what the
+    /// ended trees of a job tree's id left ([`viewd_tmpfs::Tree::end`]).
+    /// Empty for every other tree, whose slots start at 0.
+    firsts: Vec<u16>,
 }
 
 impl Pages
@@ -129,6 +159,7 @@ impl Pages
             anchor: None,
             refusal: None,
             draining: Vec::new(),
+            firsts: Vec::new(),
         }
     }
 
@@ -172,8 +203,10 @@ impl Pages
         }
         // SAFETY: the IPC buffer is the calling thread's registered one, and
         // no other call of this thread uses it meanwhile: pages are taken by
-        // `INIT`'s thread before the tmpfs thread starts, and by the tmpfs
-        // thread after.
+        // `INIT`'s thread before the tmpfs thread starts, by the tmpfs thread
+        // after, and by the request thread for a `JOB_BADGE` it has read,
+        // each with the trees locked, and each request read before the take
+        // and its reply written after.
         let grant = match unsafe { request_page(self.handle, std::os::seraph::current_ipc_buf()) }
         {
             Ok(grant) => grant,
@@ -518,6 +551,100 @@ impl Source for Pages
     {
         self.end_rendezvous(kind, object);
     }
+
+    fn first_generation(&self, slot: u16) -> Option<u16>
+    {
+        match self.firsts.get(usize::from(slot))
+        {
+            None => Some(0),
+            Some(&SPENT) => None,
+            Some(&first) => Some(first),
+        }
+    }
+}
+
+/// End `tree`, kept in `pages`: its pages and objects given back, and the
+/// generation each of its slots' next node would take kept in `pages` for
+/// the next tree of its id, the generation before [`SPENT`] kept as spent.
+/// `false` when that could not be kept, the id then no longer safe to reuse.
+fn end_tree(tree: &mut Tree, pages: &mut Pages) -> bool
+{
+    let mut firsts = core::mem::take(&mut pages.firsts);
+    let mut kept = true;
+    tree.end(pages, |slot, next| {
+        let slot = usize::from(slot);
+        if slot >= firsts.len()
+        {
+            let more = slot.saturating_add(1).saturating_sub(firsts.len());
+            if firsts.try_reserve(more).is_err()
+            {
+                kept = false;
+                return;
+            }
+            firsts.resize(slot.saturating_add(1), 0);
+        }
+        if let Some(first) = firsts.get_mut(slot)
+        {
+            *first = next.filter(|&g| g != SPENT).unwrap_or(SPENT);
+        }
+    });
+    pages.firsts = firsts;
+    kept
+}
+
+/// The `fs_errors` code a tree's refusal `e` answers, `src` being the
+/// pages it is kept in: the source's own for a page it refused.
+fn refusal_code(e: Error, src: Option<&mut Pages>) -> u64
+{
+    match e
+    {
+        Error::Stale | Error::NotDir => ipc::fs_errors::INVALID_BADGE,
+        Error::NotFound => ipc::fs_errors::NOT_FOUND,
+        Error::Exists => ipc::fs_errors::EXISTS,
+        Error::IsDir => ipc::fs_errors::IS_A_DIRECTORY,
+        Error::NotEmpty => ipc::fs_errors::NOT_EMPTY,
+        Error::InvalidName | Error::WrongKind => ipc::fs_errors::INVALID_ARGUMENT,
+        Error::TooManyNodes | Error::NoSpace => ipc::fs_errors::NO_SPACE,
+        Error::Refused => src
+            .and_then(Pages::take_refusal)
+            .unwrap_or(ipc::fs_errors::OUT_OF_MEMORY),
+    }
+}
+
+/// One job tree id: the pages its trees are kept in, and the tree of the
+/// job that holds it.
+struct JobTree
+{
+    /// The pages, once a job took the id: its window, reserved then and kept
+    /// for viewd's life, and the charge-only handle of the node of the job
+    /// that holds it.
+    pages: Option<Pages>,
+    /// The `/scratch` of the job that holds the id, while one does.
+    tree: Option<Tree>,
+    /// Whether no job takes the id again: every slot of it is spent, or what
+    /// an ended tree of it left could not be kept.
+    spent: bool,
+    /// The trees of the id made so far.
+    epoch: u32,
+}
+
+impl JobTree
+{
+    const fn new() -> Self
+    {
+        Self {
+            pages: None,
+            tree: None,
+            spent: false,
+            epoch: 0,
+        }
+    }
+
+    /// The tree of `scratch`, while its job holds it.
+    fn of(&self, scratch: JobScratch) -> Option<&Tree>
+    {
+        self.tree.as_ref().filter(|_| self.epoch == scratch.epoch)
+    }
 }
 
 /// Where a session keeps its owner storage.
@@ -531,8 +658,9 @@ pub(crate) enum OwnerStorage
 }
 
 /// The trees of the session's in-memory storage and the pages they are kept
-/// in: `/scratch` charged to the jobs node, every other tree to the
-/// session-scratch node.
+/// in: the leader's `/scratch` charged to the jobs node, each job's
+/// `/scratch` to the job's node through the handle its `JOB_BADGE` handed
+/// over, every other tree to the session-scratch node.
 pub(crate) struct Trees
 {
     /// The trees, by id less one; `None` for the owner tree of a session
@@ -542,6 +670,8 @@ pub(crate) struct Trees
     scratch: Pages,
     /// Pages charged to the jobs node.
     jobs: Pages,
+    /// The jobs' trees, by id less [`JOB_TREE_BASE`]: [`JOB_TREES`] of them.
+    per_job: Vec<JobTree>,
 }
 
 impl Trees
@@ -557,6 +687,7 @@ impl Trees
             held: [None, None, None, None],
             scratch,
             jobs,
+            per_job: (0..JOB_TREES).map(|_| JobTree::new()).collect(),
         };
         for id in [TEMP, RUNTIME, SCRATCH, OWNER]
         {
@@ -565,7 +696,7 @@ impl Trees
                 continue;
             }
             let mut tree = Tree::new(id, bounds(id));
-            let src = trees.pages_of(id);
+            let src = trees.fixed_pages(id);
             let made = tree.init(src).and_then(|root| {
                 if id == OWNER
                 {
@@ -585,8 +716,19 @@ impl Trees
         Ok(trees)
     }
 
-    /// The pages tree `id` is charged to.
-    fn pages_of(&mut self, id: u8) -> &mut Pages
+    /// The pages tree `id` is charged to; `None` for a job tree's id no job
+    /// took yet.
+    fn pages_of(&mut self, id: u8) -> Option<&mut Pages>
+    {
+        match id.checked_sub(JOB_TREE_BASE)
+        {
+            Some(index) => self.per_job.get_mut(usize::from(index))?.pages.as_mut(),
+            None => Some(self.fixed_pages(id)),
+        }
+    }
+
+    /// The pages tree `id`, not a job tree, is charged to.
+    const fn fixed_pages(&mut self, id: u8) -> &mut Pages
     {
         if id == SCRATCH
         {
@@ -601,10 +743,16 @@ impl Trees
     /// Tree `id` and its pages; `None` for an id that names no tree held.
     pub(crate) fn tree(&mut self, id: u8) -> Option<(&mut Tree, &mut Pages)>
     {
+        if let Some(index) = id.checked_sub(JOB_TREE_BASE)
+        {
+            let JobTree { pages, tree, .. } = self.per_job.get_mut(usize::from(index))?;
+            return Some((tree.as_mut()?, pages.as_mut()?));
+        }
         let Self {
             held,
             scratch,
             jobs,
+            ..
         } = self;
         let tree = held.get_mut(usize::from(id.checked_sub(1)?))?.as_mut()?;
         Some((tree, if id == SCRATCH { jobs } else { scratch }))
@@ -613,8 +761,87 @@ impl Trees
     /// The root of tree `id`, when it is held.
     pub(crate) fn root(&self, id: u8) -> Option<NodeRef>
     {
-        let tree = self.held.get(usize::from(id.checked_sub(1)?))?.as_ref()?;
+        let tree = match id.checked_sub(JOB_TREE_BASE)
+        {
+            Some(index) => self.per_job.get(usize::from(index))?.tree.as_ref()?,
+            None => self.held.get(usize::from(id.checked_sub(1)?))?.as_ref()?,
+        };
         Some(tree.root())
+    }
+
+    /// Make the `/scratch` of a new job, charged through `handle`, the
+    /// charge-only handle of the job's node, on a job tree id no job holds,
+    /// its sockets' and FIFOs' objects made beneath `anchor`. On a refusal, `None` when no id is free and the `fs_errors` code
+    /// otherwise; the pages taken are given back, and the handle is the
+    /// caller's.
+    pub(crate) fn start_job(&mut self, handle: u64, anchor: u64)
+    -> Result<JobScratch, Option<u64>>
+    {
+        for (id, job) in (JOB_TREE_BASE..).zip(self.per_job.iter_mut())
+        {
+            if job.spent || job.tree.is_some()
+            {
+                continue;
+            }
+            let pages = job.pages.get_or_insert_with(|| {
+                let aspace = startup_info().self_aspace;
+                let window = PageWindow::reserve(u64::from(SCRATCH_PAGES), aspace);
+                Pages::new(window, handle, ipc::fs_errors::NO_SPACE).anchored(anchor)
+            });
+            pages.handle = handle;
+            pages.sweep_rings();
+            let mut tree = Tree::new(id, bounds(id));
+            match tree.init(pages)
+            {
+                Ok(_) =>
+                {
+                    job.tree = Some(tree);
+                    job.epoch = job.epoch.wrapping_add(1);
+                    return Ok(JobScratch {
+                        tree: id,
+                        epoch: job.epoch,
+                    });
+                }
+                Err(e) =>
+                {
+                    let code = refusal_code(e, Some(&mut *pages));
+                    if !end_tree(&mut tree, pages) || e == Error::TooManyNodes
+                    {
+                        job.spent = true;
+                    }
+                    if e != Error::TooManyNodes
+                    {
+                        return Err(Some(code));
+                    }
+                }
+            }
+        }
+        Err(None)
+    }
+
+    /// The root of the job's `/scratch` `scratch`, while the job holds it.
+    pub(crate) fn job_root(&self, scratch: JobScratch) -> Option<NodeRef>
+    {
+        let index = usize::from(scratch.tree.checked_sub(JOB_TREE_BASE)?);
+        Some(self.per_job.get(index)?.of(scratch)?.root())
+    }
+
+    /// End the job's `/scratch` `scratch`: every page and object of its
+    /// tree given back, and its id free for a later job, whose tree names no
+    /// node of this one. The charge-only handle the tree was charged through,
+    /// for the caller to delete; `None` when the job no longer holds it.
+    pub(crate) fn end_job(&mut self, scratch: JobScratch) -> Option<u64>
+    {
+        let index = usize::from(scratch.tree.checked_sub(JOB_TREE_BASE)?);
+        let job = self.per_job.get_mut(index)?;
+        job.of(scratch)?;
+        let mut tree = job.tree.take()?;
+        let pages = job.pages.as_mut()?;
+        if !end_tree(&mut tree, pages)
+        {
+            job.spent = true;
+        }
+        Some(core::mem::take(&mut pages.handle))
     }
 
     /// Run `op` on tree `id` and its pages: its value, or the `fs_errors`
@@ -635,23 +862,9 @@ impl Trees
 
     /// The `fs_errors` code tree `id`'s refusal `e` answers: the source's
     /// own for a page it refused.
-    pub(crate) fn code(&mut self, id: u8, e: viewd_tmpfs::Error) -> u64
+    pub(crate) fn code(&mut self, id: u8, e: Error) -> u64
     {
-        use viewd_tmpfs::Error;
-        match e
-        {
-            Error::Stale | Error::NotDir => ipc::fs_errors::INVALID_BADGE,
-            Error::NotFound => ipc::fs_errors::NOT_FOUND,
-            Error::Exists => ipc::fs_errors::EXISTS,
-            Error::IsDir => ipc::fs_errors::IS_A_DIRECTORY,
-            Error::NotEmpty => ipc::fs_errors::NOT_EMPTY,
-            Error::InvalidName | Error::WrongKind => ipc::fs_errors::INVALID_ARGUMENT,
-            Error::TooManyNodes | Error::NoSpace => ipc::fs_errors::NO_SPACE,
-            Error::Refused => self
-                .pages_of(id)
-                .take_refusal()
-                .unwrap_or(ipc::fs_errors::OUT_OF_MEMORY),
-        }
+        refusal_code(e, self.pages_of(id))
     }
 
     /// Give back the page and the slot of the hold `hold`, packed as a node

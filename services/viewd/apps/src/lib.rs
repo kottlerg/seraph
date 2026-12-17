@@ -20,6 +20,8 @@
 //! - [`action`]: what the app-tree endpoint does with each request the
 //!   fs-driver request gate admits: every operation that would change a tree
 //!   is refused.
+//! - [`wait_admitted`]: a request of the view service's sent to procmgr again
+//!   while procmgr refuses it `BUSY`, for [`PROCMGR_BUSY_WAIT_MS`] at most.
 //!
 //! Nothing here makes a syscall.
 
@@ -27,6 +29,7 @@
 
 extern crate alloc;
 
+mod admit;
 mod check;
 mod index;
 mod node;
@@ -34,6 +37,7 @@ mod node;
 pub mod property;
 mod serve;
 
+pub use admit::{PROCMGR_BUSY_WAIT_MS, Unadmitted, wait_admitted};
 pub use check::{
     Checked, Fault, FileCheck, HeapCache, NodeCache, Sha512Tree, TreeHash, Walk, hash_at,
 };

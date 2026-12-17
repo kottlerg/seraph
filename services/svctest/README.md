@@ -1270,9 +1270,13 @@ has had procmgr verify other apps' seals until its seal cache holds no root of t
 (`app_read::evict_seal_cache`). The second app's entry, whose seal lists its files in
 sub-listings, and the interpreted entry are created too from the apps' trees in the session's view
 (`/apps/<identifier>`), with the cache cycled the same way, so that procmgr reads each seal from
-the view service's tree. `procmgr_app_create` then checks that a start before the commit is
-refused `VIEW_PENDING`. The view service refuses the host's launch of svctest's own child, of a
-child launched already and of a started child `NOT_ADMITTED`. Last, a child run with `granted
+the view service's tree; the interpreted entry's create is made while svctest's own create holds
+the other of procmgr's places for the senders other than the fatal services (a file server of
+svctest's holding procmgr's `FS_SESSION` for 2 s), so the view service's verification of each
+seal at its tree's first reach is refused `BUSY` until the hold ends, and the create must succeed
+after it. `procmgr_app_create` then checks that a start before the commit is refused
+`VIEW_PENDING`. The view service refuses the host's launch of svctest's own child, of a child
+launched already and of a started child `NOT_ADMITTED`. Last, a child run with `granted
 viewd.job` finds its job badge in its own granted table, which svctest never held, has the view
 service answer it, and reads its app's manifest through its bundle.
 `procmgr_interrupt` (`INTERRUPT`, `TAKE_EVENTS` and `EXIT_AS`) creates the identity app with the

@@ -13,7 +13,12 @@
 //! pin and its body's SHA-512 is the row's seal hash
 //! (services/procmgr/docs/ipc-interface.md § `READ_APP_FILE`, steps 5 and
 //! 6), so its `NOT_IN_SEAL` answers that the seal verified, with no file
-//! read; every refusal before the lookup refuses the app. The verification
+//! read; every refusal before the lookup refuses the app. procmgr refuses
+//! the request `BUSY` while the view service's process tree has no free
+//! place among the requests that wait on a sender's server, and the request
+//! is sent again after `ipc::procmgr_busy`'s pause, for
+//! `viewd_apps::PROCMGR_BUSY_WAIT_MS` at most (`viewd_apps::wait_admitted`),
+//! the apps thread serving nothing meanwhile. The verification
 //! is kept for the view's life. viewd then reads the seal and
 //! its sub-listings from the store itself, the body checked against the
 //! seal hash and each sub-listing against its reference, so the lines it
@@ -111,7 +116,17 @@ impl Apps
         {
             if let Err(code) = verify(place)
             {
-                std::os::seraph::log!(warn: "apps: {ident}: the seal is refused, code {code:#x}");
+                if code == procmgr_errors::BUSY
+                {
+                    std::os::seraph::log!(
+                        warn: "apps: {ident}: the seal's verification was refused BUSY for {} ms",
+                        viewd_apps::PROCMGR_BUSY_WAIT_MS
+                    );
+                }
+                else
+                {
+                    std::os::seraph::log!(warn: "apps: {ident}: the seal is refused, code {code:#x}");
+                }
                 return None;
             }
             let mut state = self.state();
@@ -136,7 +151,9 @@ impl Apps
 /// Have procmgr verify `place`'s seal: `READ_APP_FILE` of the reserved
 /// path `seal`, which procmgr looks up only once the seal verifies, so its
 /// `NOT_IN_SEAL` answers that it did; a read it makes, of a seal that lists
-/// the name after all, is given back unread. procmgr's refusal code
+/// the name after all, is given back unread. A `BUSY` refusal is sent again
+/// for `viewd_apps::PROCMGR_BUSY_WAIT_MS` at most (`viewd_apps::wait_admitted`),
+/// and `BUSY` is the code once that has passed. procmgr's refusal code
 /// otherwise, or `IO_ERROR` when the store directory is not reached or a call
 /// fails.
 fn verify(place: &Place) -> Result<(), u64>
@@ -156,17 +173,42 @@ fn verify(place: &Place) -> Result<(), u64>
         let _ = syscall::cap_delete(directory);
         return Err(procmgr_errors::INVALID_ARGUMENT);
     };
-    let msg = IpcMessage::builder(procmgr_labels::READ_APP_FILE)
+    let mut msg = IpcMessage::builder(procmgr_labels::READ_APP_FILE)
         .words(0, words.get(..count).unwrap_or_default())
         .cap(directory)
         .build();
-    // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call(startup_info().procmgr_endpoint, &msg, ipc_buf) };
-    // The directory cap is gone whatever the outcome: one the call moved has
-    // a stale handle, whose delete fails, and one a failed call left here is
-    // freed (docs/ipc-design.md § Message Format).
-    let _ = syscall::cap_delete(directory);
-    let reply = reply.map_err(|_| procmgr_errors::IO_ERROR)?;
+    let procmgr = startup_info().procmgr_endpoint;
+    let start = std::time::Instant::now();
+    let reply = viewd_apps::wait_admitted(
+        &mut msg,
+        // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
+        |msg, _| unsafe { ipc::ipc_call(procmgr, msg, ipc_buf) },
+        |ms| {
+            let _ = syscall::thread_sleep(ms);
+        },
+        |caps| {
+            for &cap in caps
+            {
+                let _ = syscall::cap_delete(cap);
+            }
+        },
+        || start.elapsed(),
+        || None,
+    );
+    // The directory cap is gone whatever the outcome: the request's cap is
+    // the one the last attempt sent, or the one the last refusal carried
+    // back; one the call moved has a stale handle, whose delete fails, and
+    // one a failed call left here is freed (docs/ipc-design.md § Message
+    // Format).
+    for &cap in msg.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    let reply = reply.map_err(|why| match why
+    {
+        viewd_apps::Unadmitted::Busy => procmgr_errors::BUSY,
+        viewd_apps::Unadmitted::Failed(_) => procmgr_errors::IO_ERROR,
+    })?;
     for &cap in reply.caps()
     {
         let _ = syscall::cap_delete(cap);

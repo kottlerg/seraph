@@ -29,7 +29,17 @@ up in the seal only once the directory's seal verifies in the app role under the
 SHA-512 is the seal hash
 ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § `READ_APP_FILE`,
 steps 5 and 6), so its `NOT_IN_SEAL` answers that the seal verified, with no file read; any refusal
-before the lookup leaves the app with no tree. The verification is kept for the view's life. The
+before the lookup leaves the app with no tree. The request is one procmgr bounds among those that
+wait on a sender's server, made by the view service's own process tree, so procmgr refuses it
+`BUSY` while that tree has no free place
+([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Requests that wait
+on a sender's server). The view service then sends it again after `ipc::procmgr_busy`'s pause, for
+`PROCMGR_BUSY_WAIT_MS` (5 s) at most from the first attempt (`viewd_apps::wait_admitted`); a
+`BUSY` past it leaves the app with no tree for that request, logged with `BUSY` as the cause, and
+the next request on the app tries again. procmgr's own read of an app from the tree makes the
+verification at the tree's first reach while its request holds one of the places, and bounds its
+call on the tree at `FILE_CAP_CALL_TIMEOUT_MS` (10 s), so the wait ends within half of that call's
+bound. The verification is kept for the view's life. The
 view service then reads `seal` and its sub-listings from the store itself, checks the body's SHA-512
 against the seal hash, the identifier the seal states against the row's, and each sub-listing
 against its reference (`objsig::app::Listing::open`), so the lines it builds the tree from are those
@@ -196,7 +206,13 @@ ended, the page released.
 ## Threads and locks
 
 One thread receives on the apps endpoint, so the trees see one request at a time, and an app's store
-read never holds a walk of the view or a request on the tmpfs endpoint. No request reads more of the
+read never holds a walk of the view or a request on the tmpfs endpoint. That thread serves nothing
+while a seal's verification waits out procmgr's `BUSY` (§ Trees): every request on the apps
+endpoint waits behind it, up to `PROCMGR_BUSY_WAIT_MS`. The wait is no guarantee of admission. When
+both of procmgr's places for the senders other than the fatal services are held by requests that
+wait on this endpoint, the request the reach serves among them, neither ends while the thread waits,
+so the verification cannot be admitted: the wait ends at its bound, not earlier, and the app has no
+tree for that request. No request reads more of the
 store than two blocks and the nodes of their paths, one a level, or the whole of a seal file, at
 most `objsig::app::SEAL_OBJECT_MAX`, so a request holds the thread for a bounded number of store
 reads whatever the file's length ([docs/limits.md](../../../docs/limits.md)

@@ -2822,7 +2822,9 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
         paths
             .get(..usize::from(byte(shape, 1)) % 3)
             .unwrap_or_default(),
+        (byte(shape, 2) & 1 == 1).then_some(first),
     );
+    viewd_adopt_round_trip_holds(first);
     rights_intersect_holds(
         u16::from_le_bytes([byte(shape, 2), byte(shape, 3)]),
         u16::from_le_bytes([byte(shape, 4), byte(shape, 5)]),
@@ -2840,36 +2842,60 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
 /// [`viewd_replies_hold`]'s.
 pub(crate) fn viewd_requests_hold(msg: &IpcMessage, badge: u64)
 {
-    viewd_requests_hold_on(&crate::viewd_labels::TABLE, msg, badge);
+    viewd_requests_hold_on(&crate::viewd_labels::TABLE, msg, badge, VIEW_READS_ALL);
 }
+
+/// The requests [`viewd_requests_hold_on`] reads back: `INIT`,
+/// `RESOLVE_COMMAND` and `RESOLVE_APP`.
+pub(crate) const VIEW_READS_SESSION: u8 = 1;
+/// [`VIEW_READS_SESSION`] for `JOB_BADGE`.
+pub(crate) const VIEW_READS_JOB_BADGE: u8 = 2;
+/// [`VIEW_READS_SESSION`] for `LAUNCH_VIEW`.
+pub(crate) const VIEW_READS_LAUNCH: u8 = 4;
+/// [`VIEW_READS_SESSION`] for `ADOPT_LEADER`.
+pub(crate) const VIEW_READS_ADOPT: u8 = 8;
+/// Every request [`viewd_requests_hold_on`] can read back.
+pub(crate) const VIEW_READS_ALL: u8 =
+    VIEW_READS_SESSION | VIEW_READS_JOB_BADGE | VIEW_READS_LAUNCH | VIEW_READS_ADOPT;
 
 /// [`viewd_requests_hold`] for the requests `table`, a table of rows of
 /// [`viewd_labels::TABLE`], admits. Two rows of one kind never match one
 /// label (`gate::Table::new`), so a table of some of its rows admits a
 /// request exactly as [`viewd_labels::TABLE`] does when it holds the row
 /// the request is admitted on, and refuses it otherwise: the proofs split
-/// the rows across tables whose gate walks fewer of them.
+/// the rows across tables whose gate walks fewer of them. `reads` names the
+/// requests whose reading is checked, of the `VIEW_READS_*` sets, and a
+/// request `table` admits outside it fails the property as one not read in
+/// place: a proof passes the
+/// sets of its table's rows, a constant, so that the checks of the other
+/// rows are not part of its problem.
 pub(crate) fn viewd_requests_hold_on(
     table: &Table<crate::viewd_labels::ViewOp, BadgeLayout>,
     msg: &IpcMessage,
     badge: u64,
+    reads: u8,
 )
 {
     use crate::procmgr_labels::{CREATE_APP_ENTRY_MAX, CREATE_APP_IDENTIFIER_MAX};
     use crate::viewd_labels::{
-        COMMAND_NAME_MAX, SESSION_PATH_MAX, SET_PATH_MAX, VIEW_FLAGS, VIEW_MACHINE_SET,
-        VIEW_OWNER_IN_MEMORY, ViewOp, decode_init, decode_paths, decode_resolve,
-        decode_resolve_app,
+        COMMAND_NAME_MAX, INSTANCE_MAX, Paths, SET_PATH_MAX, VIEW_FLAGS, VIEW_MACHINE_SET,
+        VIEW_OWNER_IN_MEMORY, ViewOp, decode_adopt, decode_init, decode_launch, decode_paths,
+        decode_resolve, decode_resolve_app,
     };
     let sent = IpcMessage { badge, ..*msg };
+    let placed_paths = |paths: &Paths<'_>, count: u64| view_paths_placed(&sent, paths, count);
     let Ok(admitted) = gate::gate_with(table, &sent, |_| {})
     else
     {
         return;
     };
+    let session = reads & VIEW_READS_SESSION != 0;
+    let job_badge = reads & VIEW_READS_JOB_BADGE != 0;
+    let launch = reads & VIEW_READS_LAUNCH != 0;
+    let adopt = reads & VIEW_READS_ADOPT != 0;
     let read = match admitted.op()
     {
-        ViewOp::Init => decode_init(&admitted).map(|request| {
+        ViewOp::Init if session => decode_init(&admitted).map(|request| {
             // With the machine set, its mark is word 2 and its handle the
             // last cap; the owner root, if any, the cap before it.
             let machine_set = request.flags & VIEW_MACHINE_SET != 0;
@@ -2904,34 +2930,40 @@ pub(crate) fn viewd_requests_hold_on(
                 && (machine_set || caps.len() <= 3)
                 && !(request.flags & VIEW_OWNER_IN_MEMORY != 0 && request.owner_root.is_some())
         }),
-        ViewOp::Resolve => decode_resolve(&admitted).map(|name| {
+        ViewOp::Resolve if session => decode_resolve(&admitted).map(|name| {
             view_block_at(&sent, 0, COMMAND_NAME_MAX)
                 .is_some_and(|(block, next)| same(block, name) && next == sent.word_count())
         }),
-        ViewOp::ResolveApp => decode_resolve_app(&admitted).map(|(identifier, entry)| {
-            view_block_at(&sent, 0, CREATE_APP_IDENTIFIER_MAX).is_some_and(|(block, next)| {
-                same(block, identifier)
-                    && view_block_at(&sent, next, CREATE_APP_ENTRY_MAX)
-                        .is_some_and(|(block, end)| same(block, entry) && end == sent.word_count())
-            })
-        }),
-        ViewOp::JobBadge | ViewOp::LaunchView => decode_paths(&admitted).map(|paths| {
-            let mut at = 1;
-            let mut count = 0u64;
-            let mut placed = true;
-            for path in paths.iter()
-            {
-                let block = view_block_at(&sent, at, SESSION_PATH_MAX);
-                placed &= block.is_some_and(|(name, _)| same(name, path));
-                at = block.map_or(at, |(_, next)| next);
-                count = count.saturating_add(1);
-            }
-            placed && count == sent.word(0) && at == sent.word_count()
-        }),
-        ViewOp::AdoptLeader | ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward =>
+        ViewOp::ResolveApp if session =>
         {
-            Ok(true)
+            decode_resolve_app(&admitted).map(|(identifier, entry)| {
+                view_block_at(&sent, 0, CREATE_APP_IDENTIFIER_MAX).is_some_and(|(block, next)| {
+                    same(block, identifier)
+                        && view_block_at(&sent, next, CREATE_APP_ENTRY_MAX).is_some_and(
+                            |(block, end)| same(block, entry) && end == sent.word_count(),
+                        )
+                })
+            })
         }
+        ViewOp::JobBadge if job_badge => decode_paths(&admitted).map(|paths| {
+            let (placed, at) = placed_paths(&paths, sent.word(0));
+            placed && at == sent.word_count()
+        }),
+        ViewOp::LaunchView if launch =>
+        {
+            decode_launch(&admitted).map(|request| view_launch_placed(&sent, &request))
+        }
+        ViewOp::AdoptLeader if adopt => decode_adopt(&admitted).map(|instance| {
+            view_block_at(&sent, 0, INSTANCE_MAX)
+                .is_some_and(|(block, next)| same(block, instance) && next == sent.word_count())
+        }),
+        ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward => Ok(true),
+        ViewOp::Init
+        | ViewOp::Resolve
+        | ViewOp::ResolveApp
+        | ViewOp::JobBadge
+        | ViewOp::LaunchView
+        | ViewOp::AdoptLeader => Ok(false),
     };
     match read
     {
@@ -2941,6 +2973,45 @@ pub(crate) fn viewd_requests_hold_on(
             "a view-service request was refused with another code"
         ),
     }
+}
+
+/// Whether `paths`, `count` of them, are `sent`'s name blocks from
+/// `data[1]` on, each in place, with the word after the last.
+fn view_paths_placed(
+    sent: &IpcMessage,
+    paths: &crate::viewd_labels::Paths<'_>,
+    count: u64,
+) -> (bool, usize)
+{
+    let mut at = 1;
+    let mut read = 0u64;
+    let mut placed = true;
+    for path in paths.iter()
+    {
+        let block = view_block_at(sent, at, crate::viewd_labels::SESSION_PATH_MAX);
+        placed &= block.is_some_and(|(name, _)| same(name, path));
+        at = block.map_or(at, |(_, next)| next);
+        read = read.saturating_add(1);
+    }
+    (placed && read == count, at)
+}
+
+/// Whether the `LAUNCH_VIEW` `request` read from `sent` is its paths' name
+/// blocks from `data[1]` on, each in place, then its working directory's
+/// exactly when `data[0]` sets `LAUNCH_CWD`, with the word after the last.
+fn view_launch_placed(sent: &IpcMessage, request: &crate::viewd_labels::LaunchRequest<'_>) -> bool
+{
+    use crate::viewd_labels::{CWD_PATH_MAX, LAUNCH_CWD};
+    let head = sent.word(0);
+    let (placed, at) = view_paths_placed(sent, &request.paths, head & !LAUNCH_CWD);
+    let end = match request.cwd
+    {
+        None => (head & LAUNCH_CWD == 0).then_some(at),
+        Some(cwd) => view_block_at(sent, at, CWD_PATH_MAX)
+            .filter(|(block, _)| head & LAUNCH_CWD != 0 && same(block, cwd))
+            .map(|(_, next)| next),
+    };
+    placed && end == Some(sent.word_count())
 }
 
 /// A job badge of the view service's, as a [`viewd_labels::JOB_BADGE`]
@@ -2954,16 +3025,26 @@ fn viewd_job_badge() -> u64
 }
 
 /// A [`viewd_labels::JOB_BADGE`] and a [`viewd_labels::LAUNCH_VIEW`] of
-/// `paths` are built exactly when there are at most
-/// [`viewd_labels::PATHS_MAX`] paths, each 1 to
-/// [`viewd_labels::SESSION_PATH_MAX`] bytes, and one built is admitted on the
-/// leader's badge and on a job badge, and read back as it was built.
-pub(crate) fn viewd_paths_round_trip_holds(paths: &[&[u8]])
+/// `paths`, the latter naming the working directory `cwd`, are built
+/// exactly when there are at most [`viewd_labels::PATHS_MAX`] paths, each 1
+/// to [`viewd_labels::SESSION_PATH_MAX`] bytes, a `cwd` of 1 to
+/// [`viewd_labels::CWD_PATH_MAX`] bytes, and their blocks fit one message;
+/// and one built is admitted on the leader's badge and on a job badge, and
+/// read back as it was built.
+pub(crate) fn viewd_paths_round_trip_holds(paths: &[&[u8]], cwd: Option<&[u8]>)
 {
     use crate::viewd_labels::{
-        LEADER_RESOLVER_BADGE, PATHS_MAX, Paths, SESSION_PATH_MAX, TABLE, decode_paths,
-        job_badge_message, launch_view_message,
+        CWD_PATH_MAX, LEADER_RESOLVER_BADGE, PATHS_MAX, Paths, SESSION_PATH_MAX, TABLE,
+        decode_launch, decode_paths, job_badge_message, launch_view_message,
     };
+    let words = |names: &mut dyn Iterator<Item = &[u8]>| {
+        names.fold(1usize, |words, name| {
+            words
+                .saturating_add(1)
+                .saturating_add(name.len().div_ceil(8))
+        })
+    };
+    let paths_words = words(&mut paths.iter().copied());
     let Some(built) = Paths::new(paths)
     else
     {
@@ -2971,42 +3052,81 @@ pub(crate) fn viewd_paths_round_trip_holds(paths: &[&[u8]])
             paths.len() > PATHS_MAX
                 || paths
                     .iter()
-                    .any(|path| path.is_empty() || path.len() > SESSION_PATH_MAX),
+                    .any(|path| path.is_empty() || path.len() > SESSION_PATH_MAX)
+                || paths_words > MSG_DATA_WORDS_MAX,
             "the paths of a JOB_BADGE in range were not built"
         );
         return;
     };
-    for launch in [false, true]
+    let same_paths = |read: crate::viewd_labels::Paths<'_>| {
+        read.iter().count() == paths.len()
+            && read
+                .iter()
+                .zip(paths)
+                .all(|(read, path)| same_bytes(read, path))
+    };
+    let mut badge = job_badge_message(&built);
+    badge.badge = LEADER_RESOLVER_BADGE;
+    assert!(
+        gate::gate_with(&TABLE, &badge, |_| {})
+            .is_ok_and(|admitted| decode_paths(&admitted).is_ok_and(same_paths)),
+        "a JOB_BADGE was not read back as it was built"
+    );
+    let Some(mut launch) = launch_view_message(&built, cwd, 1)
+    else
     {
-        let mut msg = if launch
-        {
-            launch_view_message(&built, 1)
-        }
-        else
-        {
-            job_badge_message(&built)
-        };
-        msg.badge = if launch
-        {
-            viewd_job_badge()
-        }
-        else
-        {
-            LEADER_RESOLVER_BADGE
-        };
         assert!(
-            gate::gate_with(&TABLE, &msg, |_| {}).is_ok_and(|admitted| {
-                decode_paths(&admitted).is_ok_and(|read| {
-                    read.iter().count() == paths.len()
-                        && read
-                            .iter()
-                            .zip(paths)
-                            .all(|(read, path)| same_bytes(read, path))
-                })
+            cwd.is_some_and(|cwd| {
+                cwd.is_empty()
+                    || cwd.len() > CWD_PATH_MAX
+                    || words(&mut paths.iter().copied().chain([cwd])) > MSG_DATA_WORDS_MAX
             }),
-            "a JOB_BADGE or a LAUNCH_VIEW was not read back as it was built"
+            "a LAUNCH_VIEW in range was not built"
         );
-    }
+        return;
+    };
+    launch.badge = viewd_job_badge();
+    assert!(
+        gate::gate_with(&TABLE, &launch, |_| {}).is_ok_and(|admitted| {
+            decode_launch(&admitted).is_ok_and(|read| {
+                same_paths(read.paths)
+                    && match (read.cwd, cwd)
+                    {
+                        (None, None) => true,
+                        (Some(read), Some(cwd)) => same_bytes(read, cwd),
+                        _ => false,
+                    }
+            })
+        }),
+        "a LAUNCH_VIEW was not read back as it was built"
+    );
+}
+
+/// An [`viewd_labels::ADOPT_LEADER`] of `instance` is built exactly when
+/// the instance is 1 to [`viewd_labels::INSTANCE_MAX`] bytes, and one built
+/// is admitted on sessiond's badge and read back as it was built.
+pub(crate) fn viewd_adopt_round_trip_holds(instance: &[u8])
+{
+    use crate::viewd_labels::{
+        INSTANCE_MAX, SESSIOND_BADGE, TABLE, adopt_leader_message, decode_adopt,
+    };
+    let query = (instance.len() % 2 == 0).then_some(2);
+    let Some(mut built) = adopt_leader_message(instance, 1, query)
+    else
+    {
+        assert!(
+            instance.is_empty() || instance.len() > INSTANCE_MAX,
+            "an ADOPT_LEADER in range was not built"
+        );
+        return;
+    };
+    built.badge = SESSIOND_BADGE;
+    assert!(
+        gate::gate_with(&TABLE, &built, |_| {}).is_ok_and(|admitted| {
+            decode_adopt(&admitted).is_ok_and(|read| same_bytes(read, instance))
+        }),
+        "an ADOPT_LEADER was not read back as it was built"
+    );
 }
 
 /// The name block at word `at` of `req` as the view service reads one: the
@@ -6441,7 +6561,8 @@ mod tests
     {
         use crate::viewd_labels::{
             InitAnswer, LEADER_RESOLVER_BADGE, RESOLVER_BADGE, ResolveAnswer, SESSIOND_BADGE,
-            TABLE, ViewOp, decode_init, decode_paths, decode_resolve, decode_resolve_app,
+            TABLE, ViewOp, decode_adopt, decode_init, decode_launch, decode_paths, decode_resolve,
+            decode_resolve_app,
         };
         let seeds: Vec<IpcMessage> = named_seeds()
             .iter()
@@ -6456,12 +6577,10 @@ mod tests
                         ViewOp::Init => decode_init(&admitted).is_ok(),
                         ViewOp::Resolve => decode_resolve(&admitted).is_ok(),
                         ViewOp::ResolveApp => decode_resolve_app(&admitted).is_ok(),
-                        ViewOp::JobBadge | ViewOp::LaunchView => decode_paths(&admitted).is_ok(),
-                        ViewOp::AdoptLeader
-                        | ViewOp::Lookup
-                        | ViewOp::Stat
-                        | ViewOp::Readdir
-                        | ViewOp::Forward => true,
+                        ViewOp::JobBadge => decode_paths(&admitted).is_ok(),
+                        ViewOp::LaunchView => decode_launch(&admitted).is_ok(),
+                        ViewOp::AdoptLeader => decode_adopt(&admitted).is_ok(),
+                        ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward => true,
                     }
             })
         };
@@ -6490,6 +6609,17 @@ mod tests
             crate::property::viewd_job_badge(),
             ViewOp::LaunchView
         )));
+        // A launch naming a working directory.
+        assert!(seeds.iter().any(|m| {
+            let m = IpcMessage {
+                badge: crate::property::viewd_job_badge(),
+                ..*m
+            };
+            crate::gate::gate_with(&TABLE, &m, |_| {}).is_ok_and(|admitted| {
+                admitted.op() == ViewOp::LaunchView
+                    && decode_launch(&admitted).is_ok_and(|launch| launch.cwd.is_some())
+            })
+        }));
         assert!(
             seeds
                 .iter()

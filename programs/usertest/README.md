@@ -106,34 +106,60 @@ holds a read-only `/system` (`view_system = yes`) and, as a program leader's, a 
 
 ## Launch views
 
-After the session view, usertest launches the programs set's launch apps (`test.seraph.asks.*`,
-`xtask/src/apps/test_sets.rs` `REQUESTERS`) through the view service
-([services/viewd/docs/ipc-interface.md](../../services/viewd/docs/ipc-interface.md)
-§ `LAUNCH_VIEW`), and checks what each child's view holds. usertest holds the session leader's
-`viewd.resolver`. Each launch starts a job of its own (`JOB_BADGE`) whose ceiling is the paths the
-launch grants, resolves the app's entry (`RESOLVE_APP`), creates it through procmgr
+After the session view, usertest launches the programs set's launch apps (`test.seraph.asks.*` and
+`test.seraph.declares.*`, `xtask/src/apps/test_sets.rs` `REQUESTERS`) through the view service
+([services/viewd/docs/ipc-interface.md](../../services/viewd/docs/ipc-interface.md) §
+`LAUNCH_VIEW`), and checks what each child's view holds. usertest holds the session leader's
+`viewd.resolver`. Each launch starts a job of its own (`JOB_BADGE`) whose ceiling is the root
+entries the launch grants, resolves the app's entry (`RESOLVE_APP`), creates it through procmgr
 (`CREATE_FROM_APP`) with the checks of `program-modes view`
-([services/fixtures/program-modes/README.md](../../services/fixtures/program-modes/README.md)
-§ view) as its arguments, has the view service install the child's launch view on the job badge
+([services/fixtures/program-modes/README.md](../../services/fixtures/program-modes/README.md) §
+view) as its arguments, has the view service install the child's launch view on the job badge
 (`LAUNCH_VIEW`, a copy of the launcher handle with Send and Grant moved by the call), starts the
-child, and finds it exits 0. The launches, in order:
+child, and finds it exits 0. Every child's `/` lists `self` last. The launches, in order:
 
-- `test.seraph.asks.none`, no path: the child's `/` lists `apps`, `/apps` lists only its own app,
-  and `/files` and `/tmp` are absent. A second child of the same entry launched on the same job
-  badge after the first launch is refused `JOB_LAUNCHED`: a job badge starts one job.
+- `test.seraph.asks.none`, no path: the child's `/` lists `apps` and `self`, `/apps` lists only its
+  own app, `/self` lists `bundle`, the same directory as `/apps/test.seraph.asks.none`, and
+  `/files`, `/tmp`, `/settings`, `/containers` and `/groups` are absent. A second child of the same
+  entry launched on the same job badge after the first launch is refused `JOB_LAUNCHED`: a job badge
+  starts one job.
 - `test.seraph.asks.files`, `/files`: `/` lists `apps` and `files`, and `/files` takes a file.
 - `test.seraph.asks.namespace-read`, `/files` and `/temp`: `/` lists `apps`, `files` and `temp`, and
   both are read-only.
-- `test.seraph.asks.temp`, `/temp`: `/` lists `apps` and `temp`, `/temp` takes a file, and `/tmp` is
-  absent.
+- `test.seraph.asks.temp`, `/temp`, in the working directory `/temp`: `/` lists `apps` and `temp`,
+  `/temp` takes a file, `/tmp` is absent, and a file made in `/temp` reads back at its name alone.
 - `test.seraph.asks.temp-tmp`, `/temp`: `/` lists `apps`, `temp` and `tmp`, and `/tmp` and `/temp`
   take a file.
 - `test.seraph.asks.tmp-only`, no path: `/` lists `apps` and `/tmp` is absent.
+- `test.seraph.asks.home`, `/settings/common`: `/` lists `apps` and `settings`, `/settings` lists
+  `common` alone, which takes a file, and `/commands` and `/runtime` are absent.
+- `test.seraph.asks.commands`, which asks `commands` and `runtime`, `/commands` and `/runtime`: `/`
+  lists `apps`, `commands` and `runtime`, `/commands` takes no file, `/runtime` takes one, and
+  `/settings` is absent.
+- `test.seraph.asks.none`, `/apps/test.seraph.asks.files`, a tree passed down the job: `/apps` lists
+  its own app and the passed one, read-only.
+- `test.seraph.asks.none` in the working directory `/apps/test.seraph.asks.none`, a `/self/bundle`
+  named by its session path: each name that tree lists is reached from the working directory.
+- `test.seraph.declares.storage`, which declares `storage` and `settings` and whose app names the
+  group `test.seraph.declares.shared`, naming its own `/settings/<id>` and `/containers/<id>`:
+  `/` lists `apps`, `settings`, `containers`, `groups` and `self`; `/self` lists `bundle`,
+  `settings`, `state` and `cache`, each the same directory as its session path; `/settings`,
+  `/containers` and `/groups` list only its own; `/self/state` and the group take a file; and
+  `/settings/common` and `/files` are absent.
+- `test.seraph.declares.settings`, which declares `settings` alone, no path: `/` lists `apps`,
+  `settings` and `self`, `/self` lists `bundle` and `settings`, `/self/settings` takes a file, and
+  `/containers` and `/groups` are absent.
 
 The refusals share one job whose ceiling is `/temp`, and each created child is destroyed unstarted.
 `LAUNCH_VIEW` of `test.seraph.asks.none` with `/files` is refused `NOT_ASKED`, since the caller's
 view, then the entry's asks, are checked before the ceiling; of `test.seraph.asks.files` with
 `/files`, `BEYOND_CEILING`; of `test.seraph.asks.temp` with `/nowhere`, `INVALID_ARGUMENT`; of
+`test.seraph.declares.storage` with `/settings/test.seraph.declares.settings`, another app's
+settings, and of `test.seraph.declares.settings` with its own `/containers/<id>`, which it does not
+declare, `NOT_DECLARED`; of `test.seraph.asks.none` with `/apps/test.seraph.absent`, a tree the
+caller's view does not hold, `NOT_IN_VIEW`; of `test.seraph.asks.temp` with `/temp` in the working
+directory `/files`, which its view does not hold, `CWD_ABSENT`, and in `/temp/../files`,
+`INVALID_ARGUMENT`; of `test.seraph.asks.none` in `/self/bundle`, `CWD_REFUSED`; of
 `/programs/echo`, a program of no app, `NOT_ADMITTED`; of an endpoint usertest made and never
 answers, in place of a launcher handle, `NOT_ADMITTED` within 5 s, under the 10 s the view
 service's call on it would wait; of `test.seraph.asks.none` on a copy of its launcher handle with

@@ -14,6 +14,12 @@
 //! - `writable:<dir>`: a file made in `<dir>` takes 16 bytes, reads them back
 //!   and is removed.
 //! - `readonly:<dir>`: `<dir>` lists, and a file made in it is refused.
+//! - `same:<a>:<b>`: `<a>` and `<b>` list the same names, and a file made in
+//!   `<a>`, when one can be, reads back in `<b>`: one directory at two names.
+//! - `cwd:<dir>`: a file made in `<dir>` reads back at its name alone, from
+//!   the working directory.
+//! - `here:<dir>`: each name `<dir>` lists is reached at its name alone,
+//!   from the working directory, for one that takes no file.
 //!
 //! It runs every check, writes one line on stderr for each that fails, and
 //! exits 0 when all hold and with a code of its own when one does not.
@@ -73,12 +79,93 @@ fn check(arg: &str) -> Result<(), (u8, String)>
             };
             lists(dir, names)
         }
+        "same" =>
+        {
+            let Some((first, second)) = operand.split_once(':')
+            else
+            {
+                return Err((EXIT_USAGE, "same: no two directories".to_string()));
+            };
+            same(first, second)
+        }
+        "cwd" => cwd(operand),
+        "here" => here(operand),
         "absent" => absent(operand),
         "writable" => writable(operand),
         "readonly" => readonly(operand),
         _ => return Err((EXIT_USAGE, format!("no check {kind}"))),
     };
     held.map_err(|reason| (EXIT_CHECK, reason))
+}
+
+/// The names `dir` lists.
+fn listing(dir: &str) -> Result<BTreeSet<String>, String>
+{
+    let mut found = BTreeSet::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("{dir} not read: {e}"))?
+    {
+        let entry = entry.map_err(|e| format!("{dir} not read: {e}"))?;
+        found.insert(entry.file_name().to_string_lossy().into_owned());
+    }
+    Ok(found)
+}
+
+/// Check `first` and `second` list the same names, and a file made in
+/// `first`, when one can be, reads back in `second`.
+fn same(first: &str, second: &str) -> Result<(), String>
+{
+    let (one, other) = (listing(first)?, listing(second)?);
+    if one != other
+    {
+        return Err(format!("{first} lists {one:?}, {second} {other:?}"));
+    }
+    let path = probe_path(first);
+    if std::fs::write(&path, PROBE_BYTES).is_err()
+    {
+        return Ok(());
+    }
+    let read = std::fs::read(probe_path(second));
+    let _ = std::fs::remove_file(&path);
+    match read
+    {
+        Ok(read) if read == PROBE_BYTES => Ok(()),
+        Ok(read) => Err(format!("{second} reads the probe back as {read:?}")),
+        Err(e) => Err(format!(
+            "a probe made in {first} is not read in {second}: {e}"
+        )),
+    }
+}
+
+/// Check a file made in `dir` reads back at its name alone.
+fn cwd(dir: &str) -> Result<(), String>
+{
+    let path = probe_path(dir);
+    std::fs::write(&path, PROBE_BYTES).map_err(|e| format!("{path} not written: {e}"))?;
+    let read = std::fs::read(PROBE);
+    let _ = std::fs::remove_file(&path);
+    match read
+    {
+        Ok(read) if read == PROBE_BYTES => Ok(()),
+        Ok(read) => Err(format!("{PROBE} reads back {read:?}")),
+        Err(e) => Err(format!("{PROBE} not read from the working directory: {e}")),
+    }
+}
+
+/// Check each name `dir` lists is reached at its name alone, from the
+/// working directory.
+fn here(dir: &str) -> Result<(), String>
+{
+    let names = listing(dir)?;
+    if names.is_empty()
+    {
+        return Err(format!("{dir} lists nothing to reach"));
+    }
+    for name in names
+    {
+        std::fs::metadata(&name)
+            .map_err(|e| format!("{name} of {dir} not reached from the working directory: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Check `dir` lists exactly the comma-separated `names`.
@@ -89,12 +176,7 @@ fn lists(dir: &str, names: &str) -> Result<(), String>
         .filter(|name| !name.is_empty())
         .map(str::to_string)
         .collect();
-    let mut found = BTreeSet::new();
-    for entry in std::fs::read_dir(dir).map_err(|e| format!("{dir} not read: {e}"))?
-    {
-        let entry = entry.map_err(|e| format!("{dir} not read: {e}"))?;
-        found.insert(entry.file_name().to_string_lossy().into_owned());
-    }
+    let found = listing(dir)?;
     if found == want
     {
         Ok(())

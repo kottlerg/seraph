@@ -937,6 +937,9 @@ Each argument after `program-modes view` is one check:
 | `absent:<path>` | `metadata(<path>)` fails |
 | `writable:<dir>` | A file `<dir>/launch-probe` is created, takes 16 bytes, reads them back equal, and is removed |
 | `readonly:<dir>` | `read_dir(<dir>)` succeeds and creating `<dir>/launch-probe` fails |
+| `same:<a>:<b>` | `<a>` and `<b>` list the same names, and when `<a>/launch-probe` can be created, it reads back equal at `<b>/launch-probe` and is removed: one directory at two names |
+| `cwd:<dir>` | `<dir>/launch-probe` is created and reads back equal at `launch-probe`, a path relative to the working directory, then is removed |
+| `here:<dir>` | `read_dir(<dir>)` lists at least one name, and `metadata(<name>)` of each, a path relative to the working directory, succeeds: the working directory is `<dir>`, for one that takes no file |
 
 It runs every check and writes one line on stderr for each that fails, `program-modes view:
 <check>: <reason>`.

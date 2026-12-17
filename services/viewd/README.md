@@ -49,7 +49,8 @@ the wrong kind. Every request on the tmpfs and apps endpoints passes the request
 fs-driver protocol's table, `namespace_protocol::driver::TABLE`.
 
 The view holds `/apps`, `/commands`, `/files`, `/settings`, `/temp`, `/runtime` and `/scratch`,
-with `/system` and `/programs` read-only for the profiles that set the operator option. The
+with `/system` and `/programs` read-only for the profiles that set the operator option, and an
+app leader's `/self` and the container and groups its entry declares. The
 composition rules, the tree, its storage mapping and the forwarded walks are
 [docs/view.md](docs/view.md)'s; the jobs, the launch views composed from the view, their install
 and their lifetimes are [docs/launch.md](docs/launch.md)'s; the in-memory trees, their charging and
@@ -132,8 +133,9 @@ viewd/
 | (namespace root) | The session's vfsd root: the sets, the stores, `/system` and `/programs` are walked from it |
 | (`INIT` cap[0]) | A charge-only handle to the session-scratch node: `/temp`, `/runtime`, in-memory owner storage, the sessions' indexes |
 | (`INIT` cap[1]) | A charge-only handle to the jobs node: `/scratch` |
-| (`INIT` cap[2]) | The owner root, when the session holds owner storage on disk: `/files` and `/settings` |
+| (`INIT` cap[2]) | The owner root, when the session holds owner storage on disk: `/files`, `/settings`, the containers and the groups |
 | (`ADOPT_LEADER` cap[0]) | The view installer over the leader: every launch view is installed through it |
+| (`ADOPT_LEADER` cap[1]) | An app leader's launcher handle with `LAUNCHER_RIGHT_QUERY` alone: the leader's app is read on it once, and it is deleted |
 
 ---
 
@@ -141,19 +143,20 @@ viewd/
 
 `compose/` is host-tested: the composition rules (the first root owns an identifier, a second seal
 hash refuses it, a shared command is listed only under qualified names, the bounds) and the storage
-mapping of `/settings/<identifier>`, and a launch's holdings (a job's ceiling, a launch's grant
-in its order of refusals, `/`, read-only asks and `/tmp`). `tmpfs/` is host-tested: a tree's
-operations, its bounds, its
-refusals that change nothing, and a random walk of operations against a model, with Kani proofs of
-the page map and the node references. `apps/` is host-tested: a tree built from a seal's lines and
-its refusals, each block checked by its path to its line's root and a file of one block by its hash,
-a changed, short or long file and a damaged, missing or short tree file refused, and the decision
-that refuses every change, with a property over a request and a tree, its fuzz target's seeds
-replayed, and Kani proofs that a block is handed over only after its path checks to the root, that
-every change is refused, and that a node id reads back. The request decoders and the gate tables are
-`shared/ipc/src/viewd_labels.rs`'s and `shared/namespace-protocol/src/driver.rs`'s, with their
-properties, the fuzz targets' seeds, the replay tests and Kani proofs
-([shared/ipc/README.md](../../shared/ipc/README.md),
+mapping of `/settings/<identifier>`, a container and a group under the root pin and the instance,
+and a launch's holdings (a job's ceiling, a launch's grant in its order of refusals, `/`, read-only
+asks, `/tmp`, the trees passed down a job, the own storage its entry declares, the working
+directory's refusals, and the session's table of groups and its bound). `tmpfs/` is host-tested: a
+tree's operations, its bounds, its refusals that change nothing, and a random walk of operations
+against a model, with Kani proofs of the page map and the node references. `apps/` is host-tested: a
+tree built from a seal's lines and its refusals, each block checked by its path to its line's root
+and a file of one block by its hash, a changed, short or long file and a damaged, missing or short
+tree file refused, and the decision that refuses every change, with a property over a request and a
+tree, its fuzz target's seeds replayed, and Kani proofs that a block is handed over only after its
+path checks to the root, that every change is refused, and that a node id reads back. The request
+decoders and the gate tables are `shared/ipc/src/viewd_labels.rs`'s and
+`shared/namespace-protocol/src/driver.rs`'s, with their properties, the fuzz targets' seeds, the
+replay tests and Kani proofs ([shared/ipc/README.md](../../shared/ipc/README.md),
 [shared/namespace-protocol/README.md](../../shared/namespace-protocol/README.md)). A boot exercises
 the service through sessiond, which creates it for every session; svctest's sessiond phase walks a
 session's `/temp`, `/runtime` and `/scratch`, and usertest, the leader of the test profile's
@@ -161,8 +164,9 @@ session, keeps files apart in them and binds, connects and pipes through `/runti
 library app's files under `/apps`, and finds the file each broken copy of it breaks refused or
 absent ([programs/usertest/README.md](../../programs/usertest/README.md) § Session view); it then
 launches each of the programs set's launch apps through a job badge, whose child checks what its
-launch view lists, absent and read-only, and finds each refusal a boot can reach
-(§ Launch views).
+launch view lists, absent and read-only, its `/self`, its declared storage, a passed tree and its
+working directory, and finds each refusal a boot can reach (§ Launch views); svctest's sessiond
+phase finds an app leader's `/self`, container and group in the session view.
 
 ---
 

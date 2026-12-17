@@ -924,7 +924,10 @@ fixture's: its `ls /` lists `system` and no `programs`, its `look` of that direc
 table, no vfsd root, and no creator endpoint; its `bundle share/changed 1` reads block 0 of the
 leader app's file whose block 1 the app's store changes and is refused block 1 `IO_ERROR`, since its
 bundle is the view's `/apps/test.seraph.leader`, whose blocks the view service checks against the
-seal; the session's resolver, which `HOLD_ROOTS`
+seal; its entry declares `storage` and `settings`, so its `ls /self` lists `bundle cache settings
+state`, its `ls /containers/test.seraph.leader` lists `cache state`, its `ls /groups` the app's
+group `test.seraph.leader.shared`, and a file it writes through `/self/state` reads back through
+the container; the session's resolver, which `HOLD_ROOTS`
 gives, answers `RESOLVE_APP` of that entry `SUCCESS` with one cap, and of an identifier or an entry
 no set names `NOT_FOUND`. A session of the `jobs-max` profile, whose jobs node holds 16
 MiB, runs `crashme oom-hold 8192`, which reaches the node's max and dies, and its leader still

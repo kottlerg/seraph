@@ -514,8 +514,8 @@ creates it with `files/` and `settings/` first; a directory that lacks either is
 
 **Reply**: `SUCCESS` with `caps[0]` the root; `NO_SESSION`; `INVALID_ARGUMENT`; `NO_MOUNT` while
 no mount is at `/data/owners`; `TABLE_FULL`, as for `PATH_ROOT`; `IO_ERROR` when the session's
-endpoint to the driver cannot be made, or the driver refuses or does not answer a lookup or a
-creation within vfsd's bound.
+endpoint to the driver cannot be made, the driver refuses or does not answer a lookup or a
+creation within vfsd's bound, or the narrowing or the mint fails.
 
 ---
 

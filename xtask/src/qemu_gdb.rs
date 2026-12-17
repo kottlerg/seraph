@@ -245,16 +245,7 @@ impl Stub
     /// negative acknowledgement has sent again.
     fn send(&mut self, body: &[u8]) -> Result<Vec<u8>>
     {
-        let mut buf = vec![0u8; 2 * PACKET_SIZE];
-        let mut w = PacketWriter::new(&mut buf);
-        w.bytes(body);
-        let len = w
-            .finish()
-            .map_err(|e| crate::error::err!("packet past the buffer: {e:?}"))?;
-        let packet = buf
-            .get(..len)
-            .context("packet length past the buffer")?
-            .to_vec();
+        let packet = frame(body)?;
         self.stream
             .write_all(&packet)
             .with_context(|| format!("sending `{}`", String::from_utf8_lossy(body)))?;
@@ -293,11 +284,24 @@ impl Stub
             {
                 None | Some(Event::Ack) =>
                 {}
-                Some(Event::Nack) => self.stream.write_all(packet)?,
+                Some(Event::Nack) =>
+                {
+                    self.stream.write_all(packet).with_context(|| {
+                        format!("sending `{what}` again on the gdbstub's negative acknowledgement")
+                    })?;
+                }
                 Some(Event::Packet(reply)) =>
                 {
                     let reply = reply.to_vec();
-                    self.stream.write_all(b"+")?;
+                    // A gdbstub that replies and then closes its socket, as
+                    // QEMU's does as QEMU ends, fails this write: the error
+                    // names the reply.
+                    self.stream.write_all(b"+").with_context(|| {
+                        format!(
+                            "acknowledging the gdbstub's reply `{}` to `{what}`",
+                            String::from_utf8_lossy(&reply)
+                        )
+                    })?;
                     return Ok(Some(reply));
                 }
                 Some(other) => bail!("unexpected {other:?} replying to `{what}`"),
@@ -349,6 +353,21 @@ impl Stub
     {
         self.expect_ok(format!("M{addr:x},{:x}:{}", bytes.len(), bytes_hex(bytes)).as_bytes())
     }
+}
+
+/// `body` framed as a packet: `$`, the body escaped, `#` and its checksum.
+pub fn frame(body: &[u8]) -> Result<Vec<u8>>
+{
+    let mut buf = vec![0u8; 2 * PACKET_SIZE];
+    let mut w = PacketWriter::new(&mut buf);
+    w.bytes(body);
+    let len = w
+        .finish()
+        .map_err(|e| crate::error::err!("packet past the buffer: {e:?}"))?;
+    Ok(buf
+        .get(..len)
+        .context("packet length past the buffer")?
+        .to_vec())
 }
 
 /// A jump to itself, as it lies in memory: `jmp .` (`EB FE`) on x86-64, `j .`
@@ -425,6 +444,45 @@ mod tests
         assert_eq!(stop_thread(b"T05hwbreak:;thread:0a;"), Some(10));
         assert_eq!(stop_thread(b"S05"), None);
         assert_eq!(stop_thread(b"T05"), None);
+    }
+
+    /// A stub over one end of a socket pair whose other end has sent `sent`
+    /// and closed, as QEMU's gdbstub closes its socket as QEMU ends.
+    fn closed_after(sent: &[u8]) -> Stub
+    {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        theirs.write_all(sent).unwrap();
+        drop(theirs);
+        Stub::over_unix(ours, Duration::from_secs(10)).unwrap()
+    }
+
+    // Defect caught: a reply whose acknowledgement finds the socket closed
+    // reported as a bare `Broken pipe`, naming neither the request nor the
+    // reply that tell what the gdbstub's end did.
+    #[test]
+    fn a_failed_acknowledgement_names_the_request_and_the_reply()
+    {
+        let mut stub = closed_after(&frame(b"W00").unwrap());
+        let err = stub.receive(&frame(b"c").unwrap(), "c").unwrap_err();
+        let report = format!("{err:#}");
+        assert!(
+            report.contains("acknowledging the gdbstub's reply `W00` to `c`"),
+            "{report}"
+        );
+    }
+
+    // Defect caught: the resend a negative acknowledgement asks for failing
+    // with no word of the request it repeats.
+    #[test]
+    fn a_failed_resend_names_the_request()
+    {
+        let mut stub = closed_after(b"-");
+        let err = stub.receive(&frame(b"c").unwrap(), "c").unwrap_err();
+        let report = format!("{err:#}");
+        assert!(
+            report.contains("sending `c` again on the gdbstub's negative acknowledgement"),
+            "{report}"
+        );
     }
 
     #[test]

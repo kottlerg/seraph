@@ -15,7 +15,7 @@
 
 use std::collections::VecDeque;
 use std::io::BufReader;
-use std::process::Child;
+use std::process::{Child, ExitStatus};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -358,6 +358,22 @@ impl Guest
         }
     }
 
+    /// QEMU's exit status, once it has exited, waiting at most `timeout`;
+    /// `None` while it still runs.
+    pub fn exit_within(&mut self, timeout: Duration) -> Result<Option<ExitStatus>>
+    {
+        let start = Instant::now();
+        loop
+        {
+            let status = self.child.try_wait().context("waiting for QEMU's exit")?;
+            if status.is_some() || start.elapsed() >= timeout
+            {
+                return Ok(status);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Kill QEMU and reap it now rather than at the end of scope (the
     /// teardown is [`Guest::teardown`], which `Drop` runs).
     pub fn shutdown(self)
@@ -479,6 +495,19 @@ mod tests
         guest.child.kill().unwrap();
         guest.child.wait().unwrap();
         guest.wait_exit(Duration::ZERO).unwrap();
+    }
+
+    // Defect caught: a QEMU that has exited reported as running, or one
+    // that runs reported with an exit, when a harness says what QEMU did.
+    #[test]
+    fn the_exit_status_is_given_once_qemu_has_exited()
+    {
+        // The stand-in cannot exit while the test holds its stdin.
+        let mut guest = Guest::from_child(stand_in(Stdio::piped())).unwrap();
+        assert_eq!(guest.exit_within(Duration::ZERO).unwrap(), None);
+        let mut guest = exiting("exit 3");
+        let status = guest.exit_within(Duration::from_secs(30)).unwrap();
+        assert_eq!(status.and_then(|s| s.code()), Some(3));
     }
 
     #[test]

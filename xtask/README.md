@@ -1502,8 +1502,12 @@ after the kill, gives reason `guest-shutdown`, and QEMU exits on its own within 
 kill; [docs/testing.md](../docs/testing.md#core-death-shutdown-case) § Core death says when each
 target is killed and which path powers the system off. A main thread whose program-counter write the
 stub refuses as held in a call (`E06`) has its program counter read and written again every 100 ms
-until the call returns, for up to 60 s. The QMP and gdbstub sockets are `core-death.qmp` and
-`core-death.gdb` in the case's socket directory ([§ Cases](#cases)).
+until the call returns, for up to 60 s. A boot whose kill fails names the step it failed at (for
+QEMU's gdbstub: the breakpoint, the continue to a numbered stop, the read of the stopped CPU, the
+act on it, the step past the breakpoint, its removal or the detach) and the packet it was sending,
+awaiting or acknowledging, and says what QEMU did 8 s later: its exit status, or that it still ran,
+and the reason QMP's `SHUTDOWN` event gave, or that QMP gave none. The QMP and gdbstub sockets are
+`core-death.qmp` and `core-death.gdb` in the case's socket directory ([§ Cases](#cases)).
 
 **memmgr wedged** (`memmgr-loop`, `memmgr-deadlock`: a memmgr that is alive and serves nothing
 powers the system off once the run limit on its threads ends one). Each boot reaches memmgr as its

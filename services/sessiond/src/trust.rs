@@ -7,8 +7,9 @@
 //!
 //! When image policy admits a provisioning statement (its
 //! `machine-config = admit` line, `sessiond_config::policy::MachineConfig`),
-//! each session start opens the statement at [`STATEMENT_DIR`] under the
-//! admitted pins and counts (procmgr's `OPEN_INDEX`), and builds the
+//! the start of each session whose profile's `trust` rule names the machine
+//! scope opens the statement at [`STATEMENT_DIR`] under the admitted pins and
+//! counts (procmgr's `OPEN_INDEX`), and builds the
 //! session's tree's set of the roots in its `trust/` directory on the session
 //! creator (`TRUST_EXTEND` of `TRUST_DIR_MACHINE`), charged to the
 //! session's node: the tree creator the reply carries is the session's

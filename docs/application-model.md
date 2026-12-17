@@ -76,11 +76,12 @@ its seal (§ The manifest). xtask's packer writes every image's store, `/system/
 of the test apps in a services-layer image or a test image ([testing.md](testing.md) § Sysroot
 layout), refusing an app whose manifest does not decode or disagrees with its seal. Each session's
 view service reads the sets its profile lists, the image set unless the profile names others, and,
-where image policy admits a provisioning statement, the machine set through the statement's
-verified-index handle sessiond passes it, refusing one below the highest machine-set `sequence` this
-boot has seen (§ Stores and sets), and composes the session's `/apps` and `/commands` from them,
-each session's process tree verifying the machine set's apps against the boot store with the
-machine roots ([Signing and Chain of Trust](signing.md) § Scopes) (§ Discovery;
+where image policy admits a provisioning statement and the profile's `trust` rule names the machine
+scope, the machine set through the statement's verified-index handle sessiond passes it, refusing
+one below the highest machine-set `sequence` this boot has seen (§ Stores and sets), and composes
+the session's `/apps` and `/commands` from them, such a session's process tree verifying the
+machine set's apps against the boot store with the machine roots ([Signing and Chain of
+Trust](signing.md) § Scopes) (§ Discovery;
 [services/viewd/README.md](../services/viewd/README.md)), and serves each app's tree under
 `/apps/<identifier>` read-only from the app's store directory, once procmgr has verified the seal,
 every byte a reader reads checked against the seal first, but for a seal object's trailer

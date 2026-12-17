@@ -670,7 +670,8 @@ interface](../services/procmgr/docs/ipc-interface.md) § Session creator, § Lab
 `MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`), and so are `CONFIGURE_TREE`'s rounds and commit
 with the job-root mark and the no-opt-out mark (§ Label 51: `CONFIGURE_TREE`), the
 private-image attribute (`CREATE_PRIVATE_IMAGE`), and the anchor set, which procmgr builds on
-`TRUST_EXTEND` and sessiond asks for each session's tree (§ Label 57: `TRUST_EXTEND`;
+`TRUST_EXTEND` and sessiond asks for each session's tree whose profile's `trust` rule names the
+machine scope (§ Label 57: `TRUST_EXTEND`;
 [Session Supervision](session-supervision.md) § The machine scope). Design intent, not yet
 implemented: the session mark by
 [#2154](https://github.com/kottlerg/seraph/issues/2154), the unsealed flag by

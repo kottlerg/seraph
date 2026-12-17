@@ -461,7 +461,7 @@ zero.
 | `caps[25]` | `devmgr.class.block` | `blk_regions` phase: the `block` class SEND, on which `QUERY_DEVICE` answers with the first live device's `MOUNT_AUTHORITY`-badged whole-disk cap, to register a scratch partition in the GPT gap |
 | `caps[26]` | `vfsd.sessions.test` | `vfsd_session_minter` phase: every client label of vfsd's service endpoint through it replies `UNAUTHORIZED`; `vfsd_session_open_end`, `vfsd_session_roots`, `vfsd_session_reset` and `vfsd_owners_watch` phases: the session-minter labels; svcmgr seed-only check |
 | `caps[27]` | `logd.sessions` | `logd_session_minter` phase: logd's query, subscription, sink-control and flush labels through it are refused and a record is rejected; svcmgr seed-only check |
-| `caps[28]` | `session-launcher.ctl` (`SEND\|GRANT`) | `procmgr_app_create` phase: creates through the [`session-launcher`](../fixtures/service-modes/README.md#session-launcher) fixture's session creator, and mints a view installer through it for the view refusals; `procmgr_app_create`, `procmgr_image_sharing`, `procmgr_interrupt` and `procmgr_jobs` phases: the fixture installs each app child's view (`INSTALL`, `RELEASE`); `procmgr_jobs` phase: creates the job leader through the fixture's relay and marks it a job root (`CONFIGURE_TREE`); `procmgr_concurrent_spawn` phase: holds a create sent through the fixture's relay, a sender of another tree; zero in a boot that does not stage the fixture; svcmgr seed-only check |
+| `caps[28]` | `session-launcher.ctl` (`SEND\|GRANT`) | `procmgr_app_create` phase: sends `START_PROCESS` to the [`session-launcher`](../fixtures/service-modes/README.md#session-launcher) fixture's session creator, and mints a view installer through it for the view refusals; `procmgr_jobs` phase: creates a process through the fixture's relay and marks it a job root (`CONFIGURE_TREE`), and the fixture installs its view (`INSTALL`, `RELEASE`); `procmgr_trust` phase: `TRUST_EXTEND` and the machine app's creates through the fixture's relay, and the fixture installs the view of the machine app's child; `procmgr_capture_bound` phase: a `TRUST_EXTEND` through the fixture's relay; zero in a boot that does not stage the fixture; svcmgr seed-only check |
 | `caps[29]` | (`debug_authority`) | `crash_endpoint` phase; `logd_reserve` and `logd_restart` phases: find and attach to logd, and the `logd_reserve` phase to the `fatfs:/` and `fatfs:/data/owners` drivers; `logd_flush` phase: finds, attaches to, stops, and starts the serial driver; `logd_sinks` phase: finds, attaches to, stops, and kills the sink drivers, and finds, attaches to, and stops the restarted framebuffer driver; `serial_transmit` phase: finds and attaches to the serial driver, and stops and starts its transmitter thread; drivers hwrng restart phase: kills the virtio-rng driver; `rtc_create_retry` phase: finds devmgr and the RTC driver, attaches to devmgr, stops and starts its main thread, and kills the RTC driver; `timed_rtc_restart` phase: finds and kills the RTC driver and timed; `logdisk` phase: finds and kills logdisk; `vfsd_driver_death` phase: finds and kills the `/data/owners` fatfs driver, `RESTART_BURST` plus one times, the first time by pointing two of its threads at exit syscalls; `memmgr_swap` phase: finds the fixture child and attaches to it and to logd, reads their memory, and sends `MAKE_RESIDENT` for every process; `memmgr_node_reclaim` phase: sends `MAKE_RESIDENT` for every process; `memmgr_swap_client` phase: the same for its fixture child, and every other process's ranges; `memmgr_swap_raw` phase: the same, and `MAKE_RESIDENT` of one chunk of its fixture child, and `QUERY_RESIDENCY` of its main region, and for its badge once it has exited; `memmgr_superpage` phase: finds its fixture child, attaches to it and reads its memory, and sends `MAKE_RESIDENT` for every process; `swapd` phase: the same, and attaches to, stops, and reads the stacks of swapd, devmgr, virtio-blk, and the IOMMU driver, and kills swapd; `devmgr_iommu_restart` phase: finds and kills the IOMMU driver; `svcmgr_stop_service` phase: `LIST_PROCESSES` for `stopsrc`'s job; `memmgr_memory_object_text` phase: finds its child and svctest itself, and sends `MAKE_PRIVATE` for each; `procmgr_image_sharing` phase: finds its children, and sends `MAKE_RESIDENT` and `MAKE_PRIVATE` for them; `procmgr_snapshot` phase: finds its children and sends `SNAPSHOT` for them, and for the first one's badge once it has exited; `memmgr_swap` and `swapd` phases: send `SNAPSHOT` for the fixture child; `procmgr_capture_bound` phase: finds its child and sends `SNAPSHOT` for it; `memmgr_numa_refill` phase: finds its fixture child and sends `QUERY_RESIDENCY` of its regions by node; `sessiond_operator` phase: finds the leaders of a private and an operator session and their jobs, attaches to each and writes a page of its text; svctest declares itself undebuggable at startup |
 | `caps[30]` | (`stop_authority`) | `svcmgr_stop_service` phase: svcmgr's `STOP_CANDIDATE`, `LIST_CANDIDATES` and `LIST_STOP_SOURCES`; `sessiond_operator` and `oom_policy` phases: `LIST_STOP_SOURCES` for sessiond's stop SEND; `oom_policy`, `logd_reserve` and `rtc_create_retry` phases, no-stop case: `LIST_CANDIDATES` and `STOP_CANDIDATE` of memhog |
 | `caps[31]` | (`pmu_authority`) | `pmu_authority` phase: checks the copy carries `Configure` alone, refuses an event set a reading cannot hold, and, pinned, counts a loop's instructions and core cycles through `bench::EventCounters` where the CPU has counters (riscv64 under QEMU), or requires the open refused `NotSupported` where it has none (x86-64 under QEMU) |
@@ -1239,40 +1239,57 @@ the apps that chain signs, and the phases log each one skipped by name.
 `procmgr_app_create` also checks procmgr's session creator (§ Session creator of
 [procmgr's IPC interface](../procmgr/docs/ipc-interface.md)): `CREATE_FROM_APP` with the
 session-creator flag, and `CREATE_FROM_FILE` and `CREATE_PROCESS` with it from svctest, a badged
-creator, are refused `INVALID_ARGUMENT`; with the
-[`session-launcher`](../fixtures/service-modes/README.md#session-launcher) fixture staged, the
-hidden app's hidden entry, which procmgr refuses from svctest, starts through the fixture's session
-creator (`caps[28]`), and `START_PROCESS` sent to the fixture is refused by procmgr's request gate,
-the kind serving the creates alone.
+creator, are refused `INVALID_ARGUMENT`; the leader of a `job-leader` session, the hidden
+app's hidden entry, which procmgr refuses from svctest and sessiond starts on its session creator,
+reports that identity; and with the
+[`session-launcher`](../fixtures/service-modes/README.md#session-launcher) fixture staged,
+`START_PROCESS` sent to the fixture's session creator (`caps[28]`) is refused by procmgr's request
+gate, the kind serving the creates alone.
 A process an app's entry made starts only once its view is committed (§ Label 50 of procmgr's IPC
-interface), so each of the app phases has the fixture install the view of every app child it starts
-first: an empty view, or, for a child that creates apps, svctest's root, the app's store directory
-as its bundle, and a SEND on the fixture as the granted entry `view-installs`, through which the
-child has the fixture install its own children's views. With the fixture not staged, each check that
-starts an app child logs `phase=<phase> skipped: <check>: session-launcher.svc not staged` and is
-skipped. `procmgr_app_create` then checks the view installer's refusals: a start before the commit
-is refused `VIEW_PENDING`; and, through an installer it mints over a child through the fixture's
-relay, a round on a started child is refused `ALREADY_STARTED`, one after the commit `COMMITTED`,
-one for a child outside the installer's tree `UNAUTHORIZED`, and a table past `GRANTED_MAX`
-`LIMIT`; `MINT_VIEW_INSTALLER` over a launcher narrowed without `LAUNCHER_RIGHT_DESTROY` and over a
-job-control handle is refused `UNAUTHORIZED`. Last, a child run with `granted view-installs`
-finds the fixture's SEND in its own granted table, which svctest never held, has the fixture answer
-it, and reads its app's manifest through its bundle.
+interface), which only the session creator's holder reaches, so the app phases start every app child
+in a session, as an app starts (`src/phases/job_leader.rs`). Each opens a session of the services
+layer's `job-leader` profile (`rootfs/system/config/sessiond/tests/job-leader.profile`), whose
+leader, the fixtures set's hidden entry running program-modes with no argument
+([services/fixtures/program-modes/README.md](../fixtures/program-modes/README.md) § job leader),
+binds the socket `job-leader` in its view's `/runtime`. svctest takes the session's view root
+through sessiond's `HOLD_ROOTS`, connects to the socket, and sends its procmgr requests through it:
+the leader makes each as its own and has the session's view service launch the child of a create
+before it answers (`JOB_BADGE`, `LAUNCH_VIEW`;
+[services/viewd/docs/launch.md](../viewd/docs/launch.md)), so svctest starts the child through its
+launcher handle. Each create of the leader starts a job, sessiond marking the leader a job root; a
+child that is to be one process alone is created through
+a host, a job's first process the leader launched running the `app` mode's `host` operation,
+which relays in the same way and launches each child into its job. A child runs in its launch view:
+its app's tree as its bundle and its job badge as the granted entry `viewd.job`, through which a
+child that creates apps launches its own children; it calls svctest, its creator, for the store
+directories it creates from. `procmgr_app_create` then checks the view installer's refusals: a
+start before the commit is refused `VIEW_PENDING`; and, with the fixture staged, through an
+installer it mints over a child through the fixture's relay, a round on a started child is refused
+`ALREADY_STARTED`, one after the commit `COMMITTED`, one for a child outside the installer's tree
+`UNAUTHORIZED`, and a table past `GRANTED_MAX` `LIMIT`; `MINT_VIEW_INSTALLER` over a launcher
+narrowed without `LAUNCHER_RIGHT_DESTROY` and over a job-control handle is refused `UNAUTHORIZED`.
+The view service refuses the host's launch of svctest's own child, of a child launched already and
+of a started child `NOT_ADMITTED`. Last, a child run with `granted viewd.job` finds its job badge
+in its own granted table, which svctest never held, has the view service answer it, and reads its
+app's manifest through its bundle. With the fixture not staged, each check through it logs
+`phase=<phase> skipped: <check>: session-launcher.svc not staged` and is skipped.
 `procmgr_interrupt` (`INTERRUPT`, `TAKE_EVENTS` and `EXIT_AS`) creates the identity app with the
-`spin` and `job` operations of the same mode, through `procmgr_app_create`'s launcher and
-job-control handles, and checks each default on a process with no handler, a handler's upcall and
-its queued events, an interrupt across a stop, the queue's overrun, a stated end, and the gate's
-refusals.
-`procmgr_jobs` creates the hidden entry through the fixture's relay, running the `leader`
-operation of the same mode, and marks it a job root with `CONFIGURE_TREE` before its start; the
-leader creates two jobs, each a `first` operation that creates a program of its own app and the
-identity app's entry. The phase checks that `LIST_JOBS` lists the two jobs under two keys, that a
-`STOP` or a `CONTINUE` on one job reaches its processes and its observer and nothing of the other
-job or the leader, also once the job's first process has exited, that `DESTROY_JOB` ends a job,
-its observer posted the job's end, and refuses the ended job's key and a key of an earlier listing,
-and that `DESTROY_PROCESS` on a handle naming the other job ends it; and the refusals of
-`CONFIGURE_TREE` after the commit, after a start, and on a process outside the session creator's
-tree.
+`spin` and `job` operations of the same mode through a `job-leader` session's host, with
+`procmgr_app_create`'s launcher and job-control handles, and checks each default on a process with
+no handler, a handler's upcall and its queued events, an interrupt across a stop, the queue's
+overrun, a stated end, and the gate's refusals.
+`procmgr_jobs` checks `CONFIGURE_TREE` through the fixture's relay, when staged: it creates the
+hidden entry there and marks it a job root before its start, whose commit replies a job root that
+lists no job, and checks the refusals of the mark staged twice, after the commit, after a start,
+and on a process outside the session creator's tree, and that the job root lists nothing once its
+process has ended. It then has a `job-leader` session's leader create two jobs, each a `first`
+operation that creates a program of its own app and the identity app's entry, and checks that
+sessiond's stop endpoint lists the two jobs of the session under two keys (`LIST_CANDIDATES`),
+that a `STOP` or a `CONTINUE` on one job reaches its processes and its observer and nothing of the
+other job, the leader still answering, also once the job's first process has exited, that
+`STOP_CANDIDATE` ends a job, its observer posted the job's end, and answers the ended job's key and
+a key of an earlier listing `NO_CANDIDATE`, and that `DESTROY_PROCESS` on a handle naming the
+other job ends it.
 `procmgr_trust` (`OPEN_INDEX`, `READ_MEMBER`, `CLOSE_INDEX`, `TRUST_EXTEND` and
 `RELEASE_TREE_CREATOR`; § Label 54 to § Label 58 of procmgr's IPC interface) opens the test
 statement under `/data/machine/config/` (`svctest_fixtures::statements`;
@@ -1287,7 +1304,8 @@ and `TRUST_REFUSED` on the statement whose trust file holds a root of the app an
 through the test statement mints a tree creator over a set of one root, on which procmgr's request
 gate refuses `TRUST_EXTEND`. The machine app, sealed by that root alone, is refused
 `SIGNATURE_REFUSED` on svctest's own procmgr cap and on the fixture's session creator, and created
-on the tree creator, where its child creates it again and the grandchild reports its identity.
+on the tree creator, where its child, in a view the fixture installed, creates it again and the
+grandchild reports its identity.
 Released, the tree creator is refused `INVALID_BADGE`, and so is a closed handle. An image without
 the test statement, whose identity holds no machine test root, skips the phase, and one without the
 fixture skips its relay checks.

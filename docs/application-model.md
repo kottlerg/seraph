@@ -105,9 +105,10 @@ stopping or ending a child whose main thread cannot take the upcall (§ Messages
 § Label 43: `INTERRUPT`, § Label 44: `OBSERVE`, § Label 45: `NARROW`), so the recorded identity and
 both rules hold for the code procmgr loaded; the child starts only once a view installer, minted on
 the session-creator capability over a root its parent chain reaches, has committed its view (§ Label
-49: `MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`). svctest creates the test apps so, its
-`session-launcher` fixture installing each child's view, and usertest launches its test apps through
-a job badge. Once sessiond has made a session's leader, it mints a view installer over it and hands
+49: `MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`). svctest creates the test apps so, through
+the leader of a session of its own whose view service launches each child, and usertest launches its
+test apps through a job badge. Once sessiond has made a session's leader, it mints a view installer
+over it and hands
 it to the session's view service (`ADOPT_LEADER`), which installs the view of each child the
 leader's jobs launch (`LAUNCH_VIEW`): it reads the child's identity and its manifest under the
 recorded seal, composes the view from the session view by path, within the job's ceiling and the

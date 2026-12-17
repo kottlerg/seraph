@@ -1502,8 +1502,9 @@ mod tests
 
     // Defect caught: a profile of the services layer led by a program, which
     // its image does not hold, or by another binary than the leader fixture
-    // svctest drives or the test apps that run it (the fixtures set's leader app and the test
-    // statement's machine app); a services layer with no image policy of its own; or
+    // svctest drives or the test apps that run it (the fixtures set's leader app, the test
+    // statement's machine app, and the hidden app's hidden entry, which leads the job-leader
+    // session); a services layer with no image policy of its own; or
     // either sessiond recipe naming a leader in its argv again, so the two
     // would lead sessions differently.
     #[test]
@@ -1540,10 +1541,16 @@ mod tests
                 svctest_fixtures::statements::MACHINE_APP,
                 svctest_fixtures::statements::MACHINE_LEADER_ENTRY
             );
+            let job_leader = format!(
+                "app {} {}",
+                svctest_fixtures::apps::HIDDEN_APP,
+                svctest_fixtures::apps::HIDDEN_ENTRY
+            );
             assert!(
                 leaders == ["program /system/tests/fixtures/programs/leader"]
                     || leaders == [app]
-                    || leaders == [machine],
+                    || leaders == [machine]
+                    || leaders == [job_leader],
                 "{}: {leaders:?}",
                 path.display()
             );

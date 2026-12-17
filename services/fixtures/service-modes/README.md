@@ -267,10 +267,10 @@ part of the bootstrap round.
 Test-tier fixture that holds a session creator, procmgr's kind for the creates of a session's
 processes ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Session
 creator), so svctest can show what the kind admits without sessiond, whose session creator no test
-reaches, and installs the view of each app child svctest starts through the view installers it mints
-on it (§ Label 49 and § Label 50 there). It is gated and opt-in: its recipe,
-`rootfs/system/config/svcmgr/tests/session-launcher.svc`, is co-staged with svctest by the `ci`
-and `burn-in` fixture sets and never launched on a normal boot.
+reaches, and installs the view of each app child svctest's checks of the kind create through the
+view installers it mints on it (§ Label 49 and § Label 50 there). It is gated and opt-in: its
+recipe, `rootfs/system/config/svcmgr/tests/session-launcher.svc`, is co-staged with svctest by the
+`ci` and `burn-in` fixture sets and never launched on a normal boot.
 
 The recipe sets `argv = service-modes session-launcher`, `namespace = none`, `restart = on_failure`,
 `critical = no`, `provides = session-launcher.ctl:client:grant`, a seed-only name svctest seeds,
@@ -304,14 +304,14 @@ other label, so a granted SEND reaches no relay, and the session creator's autho
 the fixture. A release waits for an install through the same slot, which runs under the slots'
 lock.
 
-svctest's `procmgr_app_create` phase starts an app's hidden entry through it, which the session
-creator's hidden-entry right admits whatever the fixture's identity, and sends it `START_PROCESS`,
-which procmgr's request gate refuses on the kind; its `procmgr_jobs` phase creates a job leader
-through it and marks it a job root with `CONFIGURE_TREE`, which the fixture relays as any create;
-`procmgr_app_create`, `procmgr_image_sharing`, `procmgr_interrupt` and `procmgr_jobs` have the
-fixture install each app child's view before its start, and
-`procmgr_app_create`'s children that create apps have it install their own children's views through
-their granted SEND ([services/svctest/README.md](../../svctest/README.md)). Source:
+svctest's `procmgr_app_create` phase sends it `START_PROCESS`, which procmgr's request gate refuses
+on the kind, and mints a view installer through it for the installer's refusals; its `procmgr_jobs`
+phase creates the hidden entry through it, which the session creator's hidden-entry right admits
+whatever the fixture's identity, and marks it a job root with `CONFIGURE_TREE`, which the fixture
+relays as any create, and has the fixture install its view before its start; its `procmgr_trust`
+and `procmgr_capture_bound` phases send `TRUST_EXTEND` through it, and `procmgr_trust` has the
+fixture install the view of the machine app's child, which has it install its own child's view
+through its granted SEND ([services/svctest/README.md](../../svctest/README.md)). Source:
 `src/session_launcher.rs`.
 
 ---

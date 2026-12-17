@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use syscall_abi::SyscallError;
 
-use super::app_view::Views;
+use super::job_leader::JobLeader;
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
 
@@ -1445,10 +1445,10 @@ const ADMIT_WAIT: Duration = Duration::from_secs(5);
 ///   ([`busy_sibling_child_main`]), has a `CREATE_FROM_FILE` and a
 ///   `READ_VERIFIED` refused `BUSY` the same way: the tree holds every place
 ///   it may hold, whatever places are free;
-/// - a sender of another tree, the `session-launcher` fixture, whose tree
-///   svcmgr's create of it roots, has a `CREATE_FROM_FILE` that svctest sends
-///   through the fixture's relay on its session creator admitted, and holds
-///   it ([`SessionStall`] on the relay), so two trees hold a request each,
+/// - a sender of another tree, the leader of a `job-leader` session
+///   (`super::job_leader`), whose tree sessiond's create of it roots, has a
+///   `CREATE_FROM_FILE` that svctest sends through it admitted, and holds it
+///   ([`SessionStall`] on the relay), so two trees hold a request each,
 ///   as many as the bound admits from senders other than the fatal services;
 /// - the reserve-creator fixture, a sender of a third tree in the system
 ///   reserve that is not a fatal service, is then refused `BUSY` too: the
@@ -1485,7 +1485,9 @@ pub fn procmgr_concurrent_spawn_phase(caps: &Caps)
         .stdin(Stdio::piped())
         .spawn()
         .expect("procmgr_concurrent_spawn: spawning the second sender failed");
-    let views = Views::of(caps, "procmgr_concurrent_spawn");
+    // The session opens before svctest holds a request: sessiond's creates
+    // of its processes are senders of other trees too.
+    let leader = JobLeader::open(caps, "procmgr_concurrent_spawn");
 
     let held = SessionStall::start(startup_info().procmgr_endpoint);
     for _ in 0..REFUSAL_ROUNDS
@@ -1510,7 +1512,7 @@ pub fn procmgr_concurrent_spawn_phase(caps: &Caps)
     }
 
     same_tree_beside_held(sibling);
-    other_trees_beside_held(views);
+    other_trees_beside_held(&leader);
 
     held.refuse();
     expect_admitted(
@@ -1528,6 +1530,7 @@ pub fn procmgr_concurrent_spawn_phase(caps: &Caps)
         |node| verified_read_request(STALLED_FILE_SIZE, &[node]),
         "svctest's READ_VERIFIED after its held create ended",
     );
+    leader.close("procmgr_concurrent_spawn");
 
     let read_stall = ReadStall::start().await_stall();
     let spawners: Vec<_> = (0..CONCURRENT_SPAWNERS)
@@ -1585,24 +1588,15 @@ fn same_tree_beside_held(mut sibling: std::process::Child)
     );
 }
 
-/// The senders of other trees beside svctest's held create, when the fixture
-/// set stages the `session-launcher` fixture (`views`): hold a create sent
-/// through the fixture's relay on its session creator, which procmgr counts
-/// as the fixture's, a sender of another tree; check that the reserve-creator
-/// fixture, a sender of a third, is refused `BUSY` beside the two held
-/// requests; then refuse the relayed create.
-fn other_trees_beside_held(views: Views)
+/// The senders of other trees beside svctest's held create: hold a create
+/// sent through the relay of `leader`, the leader of a `job-leader`
+/// session (`super::job_leader`), which procmgr counts as the session's, a
+/// sender of another tree; check that the reserve-creator fixture, a sender
+/// of a third, is refused `BUSY` beside the two held requests; then refuse
+/// the relayed create.
+fn other_trees_beside_held(leader: &JobLeader)
 {
-    let Some(relay) = views.launcher()
-    else
-    {
-        Views::skip(
-            "procmgr_concurrent_spawn",
-            "a sender of another tree beside the held create",
-        );
-        return;
-    };
-    let other = SessionStall::start(relay);
+    let other = SessionStall::start(leader.relay());
     // Two trees of senders other than the fatal services now hold a request
     // each, as many as the bound admits from them: a system-reserve sender
     // of a third tree is one of them too, and is refused.

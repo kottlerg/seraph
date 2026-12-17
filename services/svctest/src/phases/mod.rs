@@ -160,6 +160,7 @@ pub mod heap_commit;
 pub mod image_sharing;
 pub mod interrupt;
 pub mod job_control;
+mod job_leader;
 pub mod jobs;
 pub mod layout;
 pub mod log_client;

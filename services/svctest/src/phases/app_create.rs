@@ -1336,10 +1336,10 @@ fn view_tree_creates(apps: &Apps, leader: &JobLeader, host: &Host)
     // than the fatal services, and the host's create, of the session's tree,
     // the other, so the view service's verification of each seal at its
     // tree's first reach, made by its own process tree, is refused `BUSY`
-    // until the hold ends, and waits it out (`viewd_apps::verify_admitted`).
+    // until the hold ends, and waits it out (`viewd_apps::wait_admitted`).
     let stall = SessionStall::start(startup_info().procmgr_endpoint);
     let released = Arc::new(AtomicBool::new(false));
-    let releaser = {
+    let hold = {
         let released = Arc::clone(&released);
         std::thread::Builder::new()
             .name("tree-hold".into())
@@ -1365,8 +1365,7 @@ fn view_tree_creates(apps: &Apps, leader: &JobLeader, host: &Host)
         ],
     );
     let answered_after_release = released.load(Ordering::Acquire);
-    releaser
-        .join()
+    hold.join()
         .unwrap_or_else(|_| panic!("{PHASE}: {what}: the hold's thread panicked"));
     // The create reads both seals from the trees, which no request reached
     // before, so it cannot end while the hold lasts; one answered before the
@@ -1381,7 +1380,7 @@ fn view_tree_creates(apps: &Apps, leader: &JobLeader, host: &Host)
 /// How long svctest's tree holds its place in [`view_tree_creates`] while
 /// the host creates the interpreted entry from its trees: longer than the
 /// create takes to reach the view service's trees, and within the view
-/// service's wait on procmgr's admission (`viewd_apps::VERIFY_BUSY_WAIT_MS`,
+/// service's wait on procmgr's admission (`viewd_apps::PROCMGR_BUSY_WAIT_MS`,
 /// 5 s). A test bound: a longer one only slows the phase.
 const TREE_HOLD: Duration = Duration::from_secs(2);
 

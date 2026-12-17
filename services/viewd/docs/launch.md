@@ -52,12 +52,14 @@ in order:
    (`app_manifest::agree`). procmgr refuses the read `BUSY` while the view service's process
    tree has no free place among the requests that wait on a sender's server
    ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Requests that
-   wait on a sender's server); the view service sends it again after `ipc::procmgr_busy`'s pause
-   until procmgr admits it, or, for a leader's adoption, until `ADOPT_DEADLINE_MS` ends it, which
-   answers `IO_ERROR`. The main thread serves nothing meanwhile. A seal that does not match, or a
-   manifest that does not read, decode or agree, or that states no such entry, is refused
-   `MANIFEST_REFUSED` and logged. An entry
-   whose `callers` is `leader` is launched only on a badge carrying `JOB_RIGHT_LEADER`.
+   wait on a sender's server); the view service sends it again after `ipc::procmgr_busy`'s pause,
+   for `PROCMGR_BUSY_WAIT_MS` (5 s) at most from the first attempt, or, for a leader's adoption,
+   until `ADOPT_DEADLINE_MS` ends it when that comes first (`viewd_apps::wait_admitted`). The main
+   thread serves nothing meanwhile, and the places the read waits for can be held by requests that
+   wait on this view service, so the wait is bounded, not a promise of admission. A `BUSY` still
+   standing then, a seal that does not match, or a manifest that does not read, decode or agree, or
+   that states no such entry, is refused `MANIFEST_REFUSED` and logged, a `BUSY` with that cause.
+   An entry whose `callers` is `leader` is launched only on a badge carrying `JOB_RIGHT_LEADER`.
 4. **Composes the grant** (§ The grant), and holds the app's groups when its entry declares
    `storage` (§ The launch view's tree).
 5. **Walks the working directory** a launch names in the child's composed view, from its root: a

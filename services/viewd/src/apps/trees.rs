@@ -17,7 +17,7 @@
 //! the request `BUSY` while the view service's process tree has no free
 //! place among the requests that wait on a sender's server, and the request
 //! is sent again after `ipc::procmgr_busy`'s pause, for
-//! `viewd_apps::VERIFY_BUSY_WAIT_MS` at most (`viewd_apps::verify_admitted`),
+//! `viewd_apps::PROCMGR_BUSY_WAIT_MS` at most (`viewd_apps::wait_admitted`),
 //! the apps thread serving nothing meanwhile. The verification
 //! is kept for the view's life. viewd then reads the seal and
 //! its sub-listings from the store itself, the body checked against the
@@ -120,7 +120,7 @@ impl Apps
                 {
                     std::os::seraph::log!(
                         warn: "apps: {ident}: the seal's verification was refused BUSY for {} ms",
-                        viewd_apps::VERIFY_BUSY_WAIT_MS
+                        viewd_apps::PROCMGR_BUSY_WAIT_MS
                     );
                 }
                 else
@@ -152,7 +152,7 @@ impl Apps
 /// path `seal`, which procmgr looks up only once the seal verifies, so its
 /// `NOT_IN_SEAL` answers that it did; a read it makes, of a seal that lists
 /// the name after all, is given back unread. A `BUSY` refusal is sent again
-/// for `viewd_apps::VERIFY_BUSY_WAIT_MS` at most (`viewd_apps::verify_admitted`),
+/// for `viewd_apps::PROCMGR_BUSY_WAIT_MS` at most (`viewd_apps::wait_admitted`),
 /// and `BUSY` is the code once that has passed. procmgr's refusal code
 /// otherwise, or `IO_ERROR` when the store directory is not reached or a call
 /// fails.
@@ -179,7 +179,7 @@ fn verify(place: &Place) -> Result<(), u64>
         .build();
     let procmgr = startup_info().procmgr_endpoint;
     let start = std::time::Instant::now();
-    let reply = viewd_apps::verify_admitted(
+    let reply = viewd_apps::wait_admitted(
         &mut msg,
         // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
         |msg| unsafe { ipc::ipc_call(procmgr, msg, ipc_buf) },
@@ -193,6 +193,7 @@ fn verify(place: &Place) -> Result<(), u64>
             }
         },
         || start.elapsed(),
+        || None,
     );
     // The directory cap is gone whatever the outcome: the request's cap is
     // the one the last attempt sent, or the one the last refusal carried

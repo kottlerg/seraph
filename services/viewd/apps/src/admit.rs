@@ -3,37 +3,39 @@
 
 // services/viewd/apps/src/admit.rs
 
-//! The wait of the seal's verification on procmgr's admission
-//! (services/viewd/docs/apps.md § Trees).
+//! The wait of the view service's requests to procmgr on procmgr's
+//! admission (services/viewd/docs/apps.md § Trees,
+//! services/viewd/docs/launch.md).
 //!
-//! The verification at a tree's first reach is a `READ_APP_FILE`, one of
-//! the requests procmgr bounds as waiting on a server its sender chose, so
-//! it is refused `procmgr_errors::BUSY` while the view service's process
+//! The view service makes two requests procmgr bounds as waiting on a
+//! server its sender chose, both a `READ_APP_FILE`: the seal's verification
+//! at an app tree's first reach, and a launch's manifest read. procmgr
+//! refuses either `procmgr_errors::BUSY` while the view service's process
 //! tree holds no free place (services/procmgr/docs/ipc-interface.md
-//! § Requests that wait on a sender's server). [`verify_admitted`] sends it
-//! again after `ipc::procmgr_busy`'s pause, through that module's loop,
-//! for [`VERIFY_BUSY_WAIT_MS`] at most.
+//! § Requests that wait on a sender's server). [`wait_admitted`] sends it
+//! again after `ipc::procmgr_busy`'s pause, through that module's loop, for
+//! [`PROCMGR_BUSY_WAIT_MS`] at most.
 
 use core::time::Duration;
 
 use ipc::{IpcMessage, procmgr_busy, procmgr_errors};
 use syscall_abi::SyscallError;
 
-/// How long the seal's verification goes on asking procmgr while it refuses
-/// the request `BUSY` (docs/limits.md): 5 s from the first attempt. procmgr's
-/// own call on the view service's tree, which makes the verification at its
-/// first reach when it reads an app from the tree, is bounded at
+/// How long the view service goes on asking procmgr while it refuses a
+/// request `BUSY` (docs/limits.md): 5 s from the first attempt. procmgr's own
+/// call on the view service's tree, which makes the seal's verification at
+/// the tree's first reach when it reads an app from the tree, is bounded at
 /// `FILE_CAP_CALL_TIMEOUT_MS` (10 s), so the view service answers that call
 /// within its bound, the verification's read and the tree's store reads
 /// given the other half of it.
-pub const VERIFY_BUSY_WAIT_MS: u64 = 5_000;
+pub const PROCMGR_BUSY_WAIT_MS: u64 = 5_000;
 
-/// Why a verification's request to procmgr has no answer.
+/// Why a request to procmgr has no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unadmitted
 {
-    /// procmgr still refused it `BUSY` when [`VERIFY_BUSY_WAIT_MS`] had
-    /// passed.
+    /// procmgr still refused it `BUSY` when [`PROCMGR_BUSY_WAIT_MS`], or
+    /// the caller's own deadline when it came first, had passed.
     Busy,
     /// The call failed with this error, or a refusal carried back another
     /// count of capabilities than the request sent (`InvalidState`, those
@@ -42,32 +44,36 @@ pub enum Unadmitted
 }
 
 /// Send `msg` to procmgr until it answers otherwise than `BUSY`, and return
-/// that answer, or why there is none once [`VERIFY_BUSY_WAIT_MS`] has passed
-/// since the first attempt.
+/// that answer, or why there is none once [`PROCMGR_BUSY_WAIT_MS`] has
+/// passed since the first attempt, or the caller's deadline, when it has one
+/// and it passes first.
 ///
-/// `attempt` sends `msg` once and waits for the reply with no bound of its
-/// own: procmgr refuses a request past its bound at once, and bounds one it
-/// admits itself. `pause` waits the milliseconds it is given, `release`
-/// deletes the capabilities it is given, and `elapsed` reads the time since
-/// the first attempt. The loop is `ipc::procmgr_busy::retry`'s: each refusal
-/// carries back the request's capabilities, which the next attempt sends,
-/// after a pause that never runs past the bound. Once the function returns,
-/// `msg`'s capabilities are those the last attempt sent, or those the last
-/// refusal carried back, for the caller to delete.
+/// `attempt` sends `msg` once and waits for the reply under the caller's
+/// deadline alone, never under [`PROCMGR_BUSY_WAIT_MS`]: procmgr refuses a
+/// request past its bound at once, and bounds one it admits itself.
+/// `pause` waits the milliseconds it is given, `release` deletes the
+/// capabilities it is given, `elapsed` reads the time since the first
+/// attempt, and `deadline` the time left to the caller's deadline, `None`
+/// for a caller with none. The loop is `ipc::procmgr_busy::retry`'s: each
+/// refusal carries back the request's capabilities, which the next attempt
+/// sends, after a pause that never runs past the bound or the deadline. Once
+/// the function returns, `msg`'s capabilities are those the last attempt
+/// sent, or those the last refusal carried back, for the caller to delete.
 ///
 /// # Errors
-/// [`Unadmitted::Busy`] when the last answer was `BUSY` and the bound has
-/// passed; [`Unadmitted::Failed`] when an attempt failed or a refusal
-/// carried back other capabilities than the request sent.
-pub fn verify_admitted(
+/// [`Unadmitted::Busy`] when the last answer was `BUSY` and the bound or
+/// the deadline has passed; [`Unadmitted::Failed`] when an attempt failed
+/// or a refusal carried back other capabilities than the request sent.
+pub fn wait_admitted(
     msg: &mut IpcMessage,
     mut attempt: impl FnMut(&IpcMessage) -> Result<IpcMessage, i64>,
     pause: impl FnMut(u64),
     release: impl FnMut(&[u64]),
     mut elapsed: impl FnMut() -> Duration,
+    mut deadline: impl FnMut() -> Option<Duration>,
 ) -> Result<IpcMessage, Unadmitted>
 {
-    let bound = Duration::from_millis(VERIFY_BUSY_WAIT_MS);
+    let bound = Duration::from_millis(PROCMGR_BUSY_WAIT_MS);
     let mut refused = false;
     let answer = procmgr_busy::retry(
         msg,
@@ -80,7 +86,10 @@ pub fn verify_admitted(
         },
         pause,
         release,
-        || Some(bound.saturating_sub(elapsed())),
+        || {
+            let left = bound.saturating_sub(elapsed());
+            Some(deadline().map_or(left, |deadline| deadline.min(left)))
+        },
     );
     match answer
     {
@@ -119,16 +128,28 @@ mod tests
         IpcMessage::new(label)
     }
 
-    /// Drive [`verify_admitted`] over a request carrying cap 1, the attempts
-    /// answered by `reply` (given the attempt's number), on a clock that each
-    /// pause advances by its length and each attempt by `attempt_ms`.
+    /// Drive [`wait_admitted`] over a request carrying cap 1 from a caller with
+    /// no deadline, the attempts answered by `reply` (given the attempt's
+    /// number), on a clock that each pause advances by its length and each
+    /// attempt by `attempt_ms`.
     fn drive(reply: impl Fn(u64) -> Result<IpcMessage, i64>, attempt_ms: u64) -> Drove
+    {
+        drive_until(reply, attempt_ms, None)
+    }
+
+    /// [`drive`], from a caller whose deadline is `deadline_ms` after the
+    /// first attempt, when it has one.
+    fn drive_until(
+        reply: impl Fn(u64) -> Result<IpcMessage, i64>,
+        attempt_ms: u64,
+        deadline_ms: Option<u64>,
+    ) -> Drove
     {
         let mut msg = IpcMessage::builder(7).cap(1).build();
         let clock = Cell::new(0u64);
         let mut attempts = 0;
         let mut sent = Vec::new();
-        let outcome = verify_admitted(
+        let outcome = wait_admitted(
             &mut msg,
             |msg| {
                 sent.extend_from_slice(msg.caps());
@@ -139,6 +160,7 @@ mod tests
             |ms| clock.set(clock.get() + ms),
             |_| (),
             || Duration::from_millis(clock.get()),
+            || deadline_ms.map(|end| Duration::from_millis(end.saturating_sub(clock.get()))),
         );
         Drove {
             outcome: outcome.map(|reply| reply.label),
@@ -149,7 +171,8 @@ mod tests
     }
 
     // The defect caught: a verification that takes procmgr's BUSY for a
-    // refusal of the seal, so a tree's first reach fails while two other
+    // refusal of the seal, or a launch that takes it for a refusal of the
+    // manifest, so a tree's first reach fails while two other
     // process trees hold procmgr's places for the senders other than the
     // fatal services, procmgr's own read of the tree among them.
     #[test]
@@ -214,20 +237,51 @@ mod tests
             let d = drive(|n| Ok(busy(n)), attempt_ms);
             assert_eq!(d.outcome, Err(Unadmitted::Busy), "attempt_ms {attempt_ms}");
             assert!(
-                d.ended_ms >= VERIFY_BUSY_WAIT_MS,
+                d.ended_ms >= PROCMGR_BUSY_WAIT_MS,
                 "ended at {} ms, before the bound",
                 d.ended_ms
             );
             assert!(
-                d.ended_ms <= VERIFY_BUSY_WAIT_MS + attempt_ms,
+                d.ended_ms <= PROCMGR_BUSY_WAIT_MS + attempt_ms,
                 "ended at {} ms, past the bound and one attempt",
                 d.ended_ms
             );
             // The last pauses are procmgr_busy's longest, so the wait asks
             // about once a pause until the bound.
-            let pauses = VERIFY_BUSY_WAIT_MS / (ipc::procmgr_busy::PAUSE_MAX_MS + attempt_ms);
+            let pauses = PROCMGR_BUSY_WAIT_MS / (ipc::procmgr_busy::PAUSE_MAX_MS + attempt_ms);
             assert!(d.attempts >= pauses, "{} attempts", d.attempts);
         }
+    }
+
+    // The defect caught: a launch whose manifest read waits on BUSY past the
+    // thread's call deadline (ADOPT_DEADLINE_MS for a leader's adoption), or
+    // ends at it as some other failure than BUSY; and a deadline later than
+    // the bound that lets the wait run past the bound.
+    #[test]
+    fn busy_past_the_callers_deadline_ends_at_the_earlier_of_it_and_the_bound_as_busy()
+    {
+        let d = drive_until(|n| Ok(busy(n)), 0, Some(700));
+        assert_eq!(d.outcome, Err(Unadmitted::Busy));
+        assert_eq!(d.ended_ms, 700);
+        let d = drive_until(|n| Ok(busy(n)), 0, Some(PROCMGR_BUSY_WAIT_MS * 10));
+        assert_eq!(d.outcome, Err(Unadmitted::Busy));
+        assert_eq!(d.ended_ms, PROCMGR_BUSY_WAIT_MS);
+        // An answer within the deadline is the answer.
+        let d = drive_until(
+            |n| {
+                if n < 3
+                {
+                    Ok(busy(n))
+                }
+                else
+                {
+                    Ok(answer(procmgr_errors::SUCCESS))
+                }
+            },
+            0,
+            Some(700),
+        );
+        assert_eq!(d.outcome, Ok(procmgr_errors::SUCCESS));
     }
 
     // The defect caught: a refusal that carried back another count of caps

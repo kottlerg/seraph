@@ -34,7 +34,7 @@ wait on a sender's server, made by the view service's own process tree, so procm
 `BUSY` while that tree has no free place
 ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Requests that wait
 on a sender's server). The view service then sends it again after `ipc::procmgr_busy`'s pause, for
-`VERIFY_BUSY_WAIT_MS` (5 s) at most from the first attempt (`viewd_apps::verify_admitted`); a
+`PROCMGR_BUSY_WAIT_MS` (5 s) at most from the first attempt (`viewd_apps::wait_admitted`); a
 `BUSY` past it leaves the app with no tree for that request, logged with `BUSY` as the cause, and
 the next request on the app tries again. procmgr's own read of an app from the tree makes the
 verification at the tree's first reach while its request holds one of the places, and bounds its
@@ -208,7 +208,7 @@ ended, the page released.
 One thread receives on the apps endpoint, so the trees see one request at a time, and an app's store
 read never holds a walk of the view or a request on the tmpfs endpoint. That thread serves nothing
 while a seal's verification waits out procmgr's `BUSY` (§ Trees): every request on the apps
-endpoint waits behind it, up to `VERIFY_BUSY_WAIT_MS`. The wait is no guarantee of admission. When
+endpoint waits behind it, up to `PROCMGR_BUSY_WAIT_MS`. The wait is no guarantee of admission. When
 both of procmgr's places for the senders other than the fatal services are held by requests that
 wait on this endpoint, the request the reach serves among them, neither ends while the thread waits,
 so the verification cannot be admitted: the wait ends at its bound, not earlier, and the app has no

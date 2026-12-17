@@ -31,7 +31,8 @@
 //! Each observer's posts carry its view's serial. The first process of a
 //! job is observed through the job, as procmgr binds an observer on a
 //! handle that names a job to the job, so its view lives until the job
-//! ends. Before any call on the launcher handle, procmgr confirms on the
+//! ends. The launcher handle must carry Send and Grant, as the observer's
+//! post cap moves through it. Before any call on it, procmgr confirms on the
 //! installer that it names a child of the leader's tree that has not
 //! started, so no call waits on a server the caller chose.
 //!

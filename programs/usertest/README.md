@@ -115,8 +115,8 @@ launch grants, resolves the app's entry (`RESOLVE_APP`), creates it through proc
 (`CREATE_FROM_APP`) with the checks of `program-modes view`
 ([services/fixtures/program-modes/README.md](../../services/fixtures/program-modes/README.md)
 § view) as its arguments, has the view service install the child's launch view on the job badge
-(`LAUNCH_VIEW`, a copy of the launcher handle moved by the call), starts the child, and finds it
-exits 0. The launches, in order:
+(`LAUNCH_VIEW`, a copy of the launcher handle with Send and Grant moved by the call), starts the
+child, and finds it exits 0. The launches, in order:
 
 - `test.seraph.asks.none`, no path: the child's `/` lists `apps`, `/apps` lists only its own app,
   and `/files` and `/tmp` are absent. A second child of the same entry launched on the same job
@@ -136,7 +136,8 @@ view, then the entry's asks, are checked before the ceiling; of `test.seraph.ask
 `/files`, `BEYOND_CEILING`; of `test.seraph.asks.temp` with `/nowhere`, `INVALID_ARGUMENT`; of
 `/programs/echo`, a program of no app, `NOT_ADMITTED`; of an endpoint usertest made and never
 answers, in place of a launcher handle, `NOT_ADMITTED` within 5 s, under the 10 s the view
-service's call on it would wait. A `JOB_BADGE` of `/nowhere` is refused
+service's call on it would wait; of `test.seraph.asks.none` on a copy of its launcher handle with
+Send alone, `NOT_ADMITTED`. A `JOB_BADGE` of `/nowhere` is refused
 `INVALID_ARGUMENT` and mints no badge. A session with no `viewd.resolver` fails the one case
 `launch: no viewd.resolver`.
 

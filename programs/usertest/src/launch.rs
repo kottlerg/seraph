@@ -356,11 +356,18 @@ fn destroy(handle: u64)
 }
 
 /// Launch the child `handle` names into `job` with `paths`: the code the
-/// view service answers. The call moves a copy of the launcher handle; the
-/// handle stays.
+/// view service answers. The call moves a copy of the launcher handle with
+/// the Send and Grant rights the view service asks of it; the handle stays.
 fn launch_view(job: u64, paths: &Paths<'_>, handle: u64) -> Result<u64, String>
 {
-    let copy = syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND)
+    launch_view_with(job, paths, handle, syscall::RIGHTS_EP_SEND_GRANT)
+}
+
+/// [`launch_view`] with a copy of the launcher handle that carries
+/// `rights`.
+fn launch_view_with(job: u64, paths: &Paths<'_>, handle: u64, rights: u64) -> Result<u64, String>
+{
+    let copy = syscall::cap_derive(handle, rights)
         .map_err(|e| format!("copying the launcher handle failed ({e})"))?;
     let reply = ipc_call(
         job,
@@ -506,6 +513,10 @@ fn check_refusals(resolver: u64) -> usize
         "launch refused: a launcher no server answers",
         unanswered(job),
     ));
+    failed = failed.saturating_add(report(
+        "launch refused: a launcher without Grant",
+        send_only(resolver, job),
+    ));
     let _ = syscall::cap_delete(job);
     failed.saturating_add(report(
         "job refused: unknown path",
@@ -570,6 +581,19 @@ fn unanswered(job: u64) -> Result<(), String>
     {
         Err(format!("the refusal took {} ms", took.as_millis()))
     }
+}
+
+/// Launch a launch app's child into `job` on a copy of its launcher handle
+/// that carries Send alone: the view service, which moves a cap through the
+/// handle to observe the child, refuses it `NOT_ADMITTED`.
+fn send_only(resolver: u64, job: u64) -> Result<(), String>
+{
+    let paths = paths_of(&[])?;
+    let handle = create_app(resolver, "test.seraph.asks.none", &["view"])?;
+    let verdict = launch_view_with(job, &paths, handle, syscall::RIGHTS_EP_SEND)
+        .and_then(|code| expect(code, viewd_errors::NOT_ADMITTED));
+    destroy(handle);
+    verdict
 }
 
 /// A job whose ceiling holds a path no entry names is refused

@@ -34,7 +34,9 @@ outlives what it names (§ Lifetimes).
 `LAUNCH_VIEW` carries the child's launcher handle, made by `CREATE_FROM_APP` and not started, and
 the session paths of the entries to grant. The view service, in order:
 
-1. **Checks the child.** On the installer, procmgr confirms that the launcher handle names a
+1. **Checks the child.** The launcher handle must carry the Send and Grant rights, since the
+   view service moves a cap through it to observe the child, and a handle without them is refused
+   `NOT_ADMITTED`. On the installer, procmgr confirms that the launcher handle names a
    child its `CREATE_FROM_APP` made in the leader's tree that has not started: an `INSTALL_VIEW`
    open that stages nothing, then its abort. Any other cap, and a child whose view an install holds
    or committed, is refused `NOT_ADMITTED`, so every later call on the handle reaches procmgr,

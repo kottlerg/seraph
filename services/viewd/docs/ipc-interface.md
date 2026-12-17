@@ -211,7 +211,7 @@ holds as `viewd.job`, which launches into the same job.
 | Word | Content |
 |---|---|
 | `data[0]` on | The session paths of the entries the launch grants, as `JOB_BADGE`'s |
-| cap[0] | The child's launcher handle, carrying `LAUNCHER_RIGHT_QUERY` and `LAUNCHER_RIGHT_OBSERVE`; the view service deletes it on every path |
+| cap[0] | The child's launcher handle, carrying `LAUNCHER_RIGHT_QUERY` and `LAUNCHER_RIGHT_OBSERVE`, with the Send and Grant rights, since `OBSERVE` moves a cap through it; the view service deletes it on every path |
 
 The view service has procmgr confirm on its installer that the launcher handle names a child
 `CREATE_FROM_APP` made in the leader's tree that has not started (an `INSTALL_VIEW` open that
@@ -234,7 +234,7 @@ Reply `SUCCESS` with no word and no cap: the view is installed, and the child ma
 | `NOT_ADOPTED` | sessiond has not handed the view service its installer (`ADOPT_LEADER`) |
 | `STALE_JOB` | The badge's job or launch view has ended |
 | `JOB_LAUNCHED` | The leader's badge, of a job whose first process was launched |
-| `NOT_ADMITTED` | procmgr does not confirm the launcher handle as a child `CREATE_FROM_APP` made in the leader's tree that has not started and whose view no install holds or committed, procmgr recorded no app identity for the child, or no set row of the session maps the app or its interpreter |
+| `NOT_ADMITTED` | The launcher handle lacks the Send or Grant right, procmgr does not confirm it as a child `CREATE_FROM_APP` made in the leader's tree that has not started and whose view no install holds or committed, procmgr recorded no app identity for the child, or no set row of the session maps the app or its interpreter |
 | `MANIFEST_REFUSED` | The app's seal in its store does not split or its hash is not the set row's, the manifest's read was refused, or it does not decode, disagrees with the seal, or states no such entry |
 | `LEADER_ONLY` | The entry's `callers` is `leader` and the badge lacks `JOB_RIGHT_LEADER` |
 | `NOT_IN_VIEW` | The launcher's view does not hold a path |

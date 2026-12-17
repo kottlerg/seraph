@@ -170,14 +170,15 @@ pub const JOB_BADGE: u64 = 4;
 /// Request: the session paths of the entries the launch grants, laid out as
 /// [`JOB_BADGE`]'s; cap[0] the child's launcher handle, carrying
 /// `procmgr_labels::LAUNCHER_RIGHT_QUERY` and
-/// `procmgr_labels::LAUNCHER_RIGHT_OBSERVE`, which the view service deletes
-/// on every path. Reply `SUCCESS` with no word and no cap: the child's view
+/// `procmgr_labels::LAUNCHER_RIGHT_OBSERVE` with the Send and Grant rights,
+/// which the view service deletes on every path. Reply `SUCCESS` with no word and no cap: the child's view
 /// is installed, and it may start. `INVALID_ARGUMENT` as for
 /// [`JOB_BADGE`], `NOT_INIT` before [`INIT`], `NOT_ADOPTED` before
 /// [`ADOPT_LEADER`], `STALE_JOB` for a badge whose job or view has ended,
 /// `JOB_LAUNCHED` on the leader's job badge once its job's first process
 /// was launched,
-/// `NOT_ADMITTED` for a launcher handle procmgr does not confirm as an
+/// `NOT_ADMITTED` for a launcher handle without Send or Grant, or one
+/// procmgr does not confirm as an
 /// unstarted child of the leader's tree whose view no install holds or an
 /// identity no set row of the session maps,
 /// `LEADER_ONLY` for an entry whose `callers` is `leader` on a badge without

@@ -42,21 +42,31 @@ fn delete_all(caps: &[u64])
     }
 }
 
-/// Check on `installer` that `launcher` names a child procmgr's
-/// `CREATE_FROM_APP` made in the installer's tree and has not started: an
-/// `INSTALL_VIEW` open that stages nothing, then its abort. procmgr checks
-/// the handle itself, so no call waits on a server the caller chose: every
-/// later call on `launcher` reaches procmgr.
+/// Check that `launcher` carries the Send and Grant rights `OBSERVE` moves
+/// a cap through it with, then on `installer` that it names a child
+/// procmgr's `CREATE_FROM_APP` made in the installer's tree and has not
+/// started: an `INSTALL_VIEW` open that stages nothing, then its abort.
+/// procmgr checks the handle itself, so no call waits on a server the
+/// caller chose: every later call on `launcher` reaches procmgr.
 ///
 /// # Errors
 ///
-/// `NOT_ADMITTED` when procmgr refuses the open, its code logged, as for
+/// `NOT_ADMITTED` when `launcher` lacks Send or Grant, logged, or when
+/// procmgr refuses the open, its code logged, as for
 /// a cap that is no procmgr handle, or a child that has started, that no
 /// app's entry made, or whose view an install holds or committed; `INSTALL_REFUSED` when it refuses the abort;
 /// `OUT_OF_MEMORY` when a copy of the launcher cannot be made; `IO_ERROR`
 /// when a call fails.
 pub(super) fn check_child(installer: u64, launcher: u64, ipc_buf: *mut u64) -> Result<(), u64>
 {
+    let rights = syscall::cap_info(launcher, syscall::CAP_INFO_TAG_RIGHTS)
+        .map_err(|_| viewd_errors::NOT_ADMITTED)?;
+    // The rights are the field's low 32 bits, the tag above them.
+    if rights & syscall::RIGHTS_EP_SEND_GRANT != syscall::RIGHTS_EP_SEND_GRANT
+    {
+        std::os::seraph::log!(warn: "launch: the launcher lacks Send or Grant");
+        return Err(viewd_errors::NOT_ADMITTED);
+    }
     copy(launcher).and_then(|child| {
         let msg = procmgr_labels::install_open(child, None, None, None);
         call_moving(installer, &msg, ipc_buf).map_err(|failure| match failure

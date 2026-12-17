@@ -317,8 +317,11 @@ directory holds beside its files (`seal`, `seal.<n>`, `seal.tree`; `objsig::app:
 of one path, no `manifest` file, an entry whose executable is no program-role file, an interpreted
 entry whose interpreter the set does not hold as an entry marked `interpreter`, a manifest that does
 not decode or disagrees with the seal (`src/apps/manifest.rs`, through `shared/app-manifest`), and
-every form the seal's encoder refuses. It signs the seal with the app role alone under the
-identifier, and writes the app's directory, named by the seal hash in hex, with the files, the
+every form the seal's encoder refuses. The one exception to the manifest's check is a test-set path
+no shipped app takes: the image builder seals the programs test set's `DISAGREEING_APP`, whose
+manifest disagrees with its seal on purpose, through `pack_unagreed`. It signs the seal with the app
+role alone under the identifier, and writes the app's directory, named by the seal hash in hex, with
+the files, the
 signed seal and its sub-listings. A set (`encode_set`) holds a row per app, the identifier, the pin
 of the root its seal's chain ends in, the seal hash, and the command names of its unhidden
 `terminal` and `none` entries, refuses two rows of one identifier, and carries the `sequence`

@@ -1471,8 +1471,8 @@ mod proofs
     /// [`leader_of_holds_on_every_word_form`]; these prove the step around
     /// them: its key lookup, its repeat check and its setting of one field.
     /// Each line is its own call on constant text, so the solver reads its
-    /// lengths and bytes as constants; the bound covers the longest key,
-    /// `restart_backoff`, 15 bytes, and the walk of [`KEYS`].
+    /// lengths and bytes as constants; the bound of 20 covers the longest
+    /// key, `restart_backoff`, 15 bytes, and the walk of [`KEYS`]'s 19 keys.
     fn step_from_any_state(key: &str, value: &str)
     {
         let fields = Fields {
@@ -1489,7 +1489,7 @@ mod proofs
 
     /// [`step_from_any_state`] on a leader taken.
     #[kani::proof]
-    #[kani::unwind(19)]
+    #[kani::unwind(20)]
     fn profile_step_holds_on_a_leader()
     {
         step_from_any_state("leader", "program /a");
@@ -1497,7 +1497,7 @@ mod proofs
 
     /// [`step_from_any_state`] on a leader refused.
     #[kani::proof]
-    #[kani::unwind(19)]
+    #[kani::unwind(20)]
     fn profile_step_holds_on_a_refused_leader()
     {
         step_from_any_state("leader", "a");
@@ -1505,7 +1505,7 @@ mod proofs
 
     /// [`step_from_any_state`] on `owner` and a key of none.
     #[kani::proof]
-    #[kani::unwind(19)]
+    #[kani::unwind(20)]
     fn profile_step_holds_on_owner_and_unknown_keys()
     {
         step_from_any_state(OWNER_KEY, "a");
@@ -1514,7 +1514,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the preset and the start.
     #[kani::proof]
-    #[kani::unwind(19)]
+    #[kani::unwind(20)]
     fn profile_step_holds_on_preset_and_start()
     {
         step_from_any_state("preset", "interactive");
@@ -1527,7 +1527,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the requirements.
     #[kani::proof]
-    #[kani::unwind(19)]
+    #[kani::unwind(20)]
     fn profile_step_holds_on_requires()
     {
         step_from_any_state("requires", "a b");
@@ -1538,7 +1538,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the memory bound and the services' share.
     #[kani::proof]
-    #[kani::unwind(19)]
+    #[kani::unwind(20)]
     fn profile_step_holds_on_memory()
     {
         step_from_any_state("memory_max", "none");
@@ -1551,7 +1551,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the restart limit and backoff.
     #[kani::proof]
-    #[kani::unwind(19)]
+    #[kani::unwind(20)]
     fn profile_step_holds_on_restart()
     {
         step_from_any_state("restart_limit", "1");
@@ -1566,7 +1566,7 @@ mod proofs
     /// [`step_from_any_state`] on the hangup grace, the private image and
     /// the persistence.
     #[kani::proof]
-    #[kani::unwind(19)]
+    #[kani::unwind(20)]
     fn profile_step_holds_on_grace_and_image()
     {
         step_from_any_state("hangup_grace", "1s");
@@ -1581,7 +1581,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the debug and core opt-out.
     #[kani::proof]
-    #[kani::unwind(19)]
+    #[kani::unwind(20)]
     fn profile_step_holds_on_debug_opt_out()
     {
         step_from_any_state("debug_opt_out", "yes");
@@ -1591,7 +1591,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the seeds and the leader's exit.
     #[kani::proof]
-    #[kani::unwind(19)]
+    #[kani::unwind(20)]
     fn profile_step_holds_on_seeds_and_on_exit()
     {
         step_from_any_state("seeds", "logd.query");
@@ -1616,7 +1616,7 @@ mod proofs
 
     /// [`step_from_any_state`] on the endpoints served and used.
     #[kani::proof]
-    #[kani::unwind(19)]
+    #[kani::unwind(20)]
     fn profile_step_holds_on_endpoints_and_uses()
     {
         step_from_any_state("endpoints", "a");

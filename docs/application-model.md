@@ -44,7 +44,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 |---|---|
 | A launched job's own `/scratch` and a working directory under it, same-app children under their creator's view, the service-thread shares and the forward limits (§ Base environment, § Launching) | #2144 |
 | Referred asks (§ Grants) | #2145 |
-| The profile rule `trust =` (§ Discovery) | #2148 |
 | Every program of a session an app (§ Principles) | #2151 |
 | Spawn by where a path lies (§ Launching) | #2152 |
 | The default rules of the asks, image grants and image policy's ceiling (§ Asks and declarations, § Grants) | #2155 |
@@ -94,7 +93,9 @@ against its line ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface
 `CREATE_FROM_APP`: it verifies the seal in the app role under the root pin, identifier and seal hash
 the creator passes, runs an interpreted entry's interpreter after verifying its seal under the
 triple the entry names, checks the executable against its line, and records the identity, the entry
-and the seal hash on the process, which `QUERY_IDENTITY` answers to the process and its creator; a
+and the seal hash on the process, which `QUERY_IDENTITY` answers to the process and its creator,
+with the scope the process's tree gives its root and the root's label, read from trust material as
+it answers ([Signing and Chain of Trust](signing.md) § Showing scope); a
 hidden entry starts only for a creator of the app's own identity, or on the session-creator
 capability with its hidden-entry right (§ Session creator), and a process of an app may start any
 program of its own seal (§ Label 39: `CREATE_FROM_APP`, § Label 40: `QUERY_IDENTITY`). Its reply is
@@ -207,8 +208,9 @@ key the system holds for an app reads that record:
   via the interpreter.
 - An unsealed agent is recorded as an agent of its creator's identity (§ Unsealed agents).
 - An identity shown to a person carries its root's scope and label, taken from trust material,
-  never from the app's own text ([Signing and Chain of Trust](signing.md) § Showing scope, design
-  intent there; #2148).
+  never from the app's own text, which procmgr's identity reply carries
+  ([Signing and Chain of Trust](signing.md) § Showing scope; the places that show it are design
+  intent there).
 
 ---
 
@@ -469,9 +471,11 @@ A session's sets are the image set, the machine set, and from owner scope an own
   between releases, so a set that names an older release never runs it under the app's identity.
   Sets that give one identity the same seal hash name one app.
 - `trust = system machine owner` names the scopes a session accepts: all three by default in an
-  interactive profile, system and machine in a server profile. sessiond gives the leader's process
-  tree only the named scopes' roots, and the view service refuses a launch from a scope the rule
-  excludes and leaves that scope's apps out of `/apps` and `/commands`.
+  interactive profile, system and machine in a server profile, and always the system scope, which
+  verifies every process of every tree. sessiond gives the leader's process tree only the named
+  scopes' roots, and the view service, which asks procmgr the scope its tree gives each row's root
+  (`QUERY_ROOT`), composes no row of a root the tree does not hold: it leaves that scope's apps out
+  of `/apps` and `/commands` and resolves no launch of one.
 - An app no set of the session names, or whose scope `trust` excludes, is absent from `/apps` and
   `/commands`: not listed, and a lookup of it answers not found.
 

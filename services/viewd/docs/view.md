@@ -14,6 +14,15 @@ with its sub-listings, and takes its rows in order, set by set (`viewd_compose::
 names an identifier, the pin of the root its seal chains to, its seal hash and the commands it
 exports ([Application Model](../../../docs/application-model.md) § Stores and sets).
 
+- **Trusted roots only.** Before it takes a row, the view service asks procmgr the scope the
+  session's process tree gives the row's root (`QUERY_ROOT`,
+  [services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 59), once
+  for each root, and refuses and logs a row of a root the tree does not hold, which takes no part in
+  the rules below: a later row of its identifier under a trusted root takes it. The tree holds the
+  boot store's roots and the machine roots sessiond gave it, so an app of a scope the profile's
+  `trust` rule excludes ([Signing and Chain of Trust](../../../docs/signing.md) § Showing scope) is
+  absent from `/apps` and `/commands` and is not resolved. A refused row counts as one in
+  `INIT`'s reply.
 - **The first root owns an identifier.** The first row that names an identifier gives it its root.
   A later row naming it under another root is refused and logged, and the first root keeps it.
 - **One identity, one seal.** A later row naming the identifier under its root with another seal
@@ -40,11 +49,12 @@ in the machine-configuration role under a root image policy admits and checks it
 statement's index ([Signing and Chain of Trust](../../../docs/signing.md) § Scopes). It refuses the
 set when its `sequence` is below `INIT`'s mark, the highest machine-set `sequence` a view service
 reported this boot, and when the set or a sub-listing cannot be read, does not verify or does not
-parse; a refused machine set is logged, composes none of its rows, and fails nothing, so the
-session runs on its other sets. Its install path, as its notices name it, is
+parse; a refused machine set is logged, composes none of its rows, and fails nothing, so the session
+runs on its other sets. Its install path, as its notices name it, is
 `/data/machine/config/apps.set`, and its store `/data/machine/apps`. Its apps verify against the
-boot store with the machine roots of the session's process tree
-([Session Supervision](../../../docs/session-supervision.md) § The machine scope).
+boot store with the machine roots of the session's process tree ([Session
+Supervision](../../../docs/session-supervision.md) § The machine scope), and its rows, like any
+set's, are composed only under a root the tree holds.
 
 ---
 

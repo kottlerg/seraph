@@ -285,7 +285,8 @@ services/svctest/
         │                      #   listed jobs, stopped whole
         ├── session_trust.rs   # The machine scope of a session's tree: the machine set
         │                      #   composed, an older one refused, an unsigned statement's
-        │                      #   session refused the machine app
+        │                      #   session and one whose trust rule excludes the machine
+        │                      #   scope refused the machine app, the identity's scope
         ├── oom.rs             # Out-of-memory policy: memhog filled until oomd stops it, a
         │                      #   stop source's job stopped first, a held write resumed
         ├── timed.rs           # `SystemTime::now()` through svcmgr and timed; a timed started
@@ -973,16 +974,26 @@ The `session_trust` phase (`phases/session_trust.rs`, right after the sessiond p
 machine scope of a session's tree ([docs/session-supervision.md](../../docs/session-supervision.md)
 § The machine scope) under the admit line the staged image policy carries. A session of the
 `machine-leader` profile, led by the hidden `leader` entry of the machine app
-(`test.seraph.machine`, sealed by the machine test root alone), lists the machine app in `/apps`,
-its view's `RESOLVE_APP` of both entries succeeds, and the session's view service logs `machine set
-of sequence 2 composed`. With the older statement (`/system/tests/statements/older/`, `sequence` 1)
-written in place of the test statement, an `app-leader` session's view service logs `machine set
-refused: its sequence 1 is below 2` and its `/apps` lacks the machine app. With the unsigned
-statement in its place, an open of the `machine-unadmitted` profile, whose one set is the machine
-set signed as an image set (`/data/machine/apps.set`), replies `CREATE_FAILED` with procmgr's
-`SIGNATURE_REFUSED`, since its leader's seal verifies under no root of the session's tree, and
-sessiond logs `the machine's statement was refused`. Each step writes the test statement's files
-back when it ends, passed or failed. An image without the test statement skips it.
+(`test.seraph.machine`, sealed by the machine test root alone), lists the machine app in `/apps` and
+its `machine` entry in `/commands`, answers `identity` with the machine scope and the trust file's
+label (`machine test root`), its view's `RESOLVE_APP` of both entries succeeds, and the session's
+view service logs `machine set of sequence 2 composed`. With the older statement
+(`/system/tests/statements/older/`, `sequence` 1) written in place of the test statement, an
+`app-leader` session's view service logs `machine set refused: its sequence 1 is below 2` and its
+`/apps` lacks the machine app. With the unsigned statement in its place, an open of the
+`machine-unadmitted` profile, whose one set is the machine set signed as an image set
+(`/data/machine/apps.set`), replies `CREATE_FAILED` with the view service's `NOT_FOUND`, since the
+session's tree holds no machine root, so its view service refuses the app's row and logs
+`/data/machine/apps.set: test.seraph.machine refused: this session does not trust its root`, and
+sessiond logs `the machine's statement was refused`. With the test statement admitted, an open of
+the `machine-excluded` profile, the same leader and set under `trust = system`, is refused the same
+way, with the same log line: its rule excludes the machine scope, so sessiond gives its tree none. A
+session of the `system-trust` profile (`trust = system`), led by the leader fixture's app and whose
+sets are the fixtures set and that machine set, lists the leader's app and not the machine app in
+`/apps`, lists no `machine` in `/commands`, answers a `look` of `/apps/test.seraph.machine`
+`NotFound` and `identity` with the system scope and the build root's label (`local build root`), and
+its view's `RESOLVE_APP` of the machine app is `NOT_FOUND`. Each step writes the test statement's
+files back when it ends, passed or failed. An image without the test statement skips it.
 
 ---
 
@@ -1238,7 +1249,9 @@ key's prefix outside the prefix of the intermediate that signed the seal, `SIGNA
 name and one naming an entry its seal does not mark `interpreter`, are refused
 `INTERPRETER_REFUSED` at the create, which reads the interpreter, and read back by
 `READ_APP_FILE`, which does not. A build identity without the fixture chain's keys packs none of
-the apps that chain signs, and the phases log each one skipped by name.
+the apps that chain signs, and the phases log each one skipped by name. Each record
+`QUERY_IDENTITY` answers in `procmgr_app_create` carries the system scope and a nonempty label, the
+boot store holding the fixtures set's root.
 `procmgr_app_create` also checks procmgr's session creator (§ Session creator of
 [procmgr's IPC interface](../procmgr/docs/ipc-interface.md)): `CREATE_FROM_APP` with the
 session-creator flag, and `CREATE_FROM_FILE` and `CREATE_PROCESS` with it from svctest, a badged

@@ -840,7 +840,8 @@ pub const PROCESS_HANDLE: Kind = Kind::new::<1>();
 /// [`LAUNCHER_RIGHTS`], whose identity is the child's process badge, and the
 /// SEND a [`NARROW`] reply carries, with the rights asked for. procmgr's
 /// request gate checks every request on a badge of this kind against
-/// [`HANDLE_TABLE`], and [`QUERY_IDENTITY`] against [`APP_TABLE`]: each
+/// [`HANDLE_TABLE`], and [`QUERY_IDENTITY`] and [`QUERY_ROOT`] against
+/// [`APP_TABLE`], which refuses the second on it: each
 /// label it serves needs the right of its row, and it serves no label that
 /// reaches the process's namespace, its memory or its debugging
 /// ([`CONFIGURE_NAMESPACE`], [`CHECKPOINT`], the [`DEBUG_AUTHORITY`] labels).
@@ -2017,7 +2018,8 @@ pub(crate) fn entry_names(msg: &crate::IpcMessage, at: usize) -> Option<(&[u8], 
 /// root and the root's label ([`RootScope`]), which procmgr reads from the
 /// boot store and the tree's anchor set as it answers. A record at its longest
 /// fills every data word of the reply ([`IDENTITY_REPLY_MAX_WORDS`]).
-/// `INVALID_BADGE` when no live process has the badge.
+/// `INVALID_BADGE` when no live process has the badge, `SIGNATURE_REFUSED`
+/// when the tree's set no longer reads as one set.
 /// Specified in `services/procmgr/docs/ipc-interface.md` § Label 40:
 /// `QUERY_IDENTITY`.
 pub const QUERY_IDENTITY: u64 = 40;
@@ -3270,10 +3272,11 @@ pub const RELEASE_TREE_CREATOR: u64 = 58;
 /// tree's anchor set a machine root, and no scope when neither holds it.
 /// procmgr reads the sender's own tree only, so the answer does not differ by
 /// whether another tree holds the root; it allocates nothing, and its work is
-/// a lookup in the store and one in the set, of at most `objsig::SET_MAX`
-/// roots. `UNAUTHORIZED` when the sender's signature policy does not hold
-/// the app role, as for [`READ_APP_FILE`]; `INVALID_BADGE` when no live
-/// process has the badge. Specified in
+/// bounded by `objsig::SET_MAX` roots: the set read once, then a lookup in
+/// the store and one in the set. `UNAUTHORIZED` when the sender's signature
+/// policy does not hold the app role, as for [`READ_APP_FILE`];
+/// `INVALID_BADGE` when no live process has the badge; `SIGNATURE_REFUSED`
+/// when the tree's set no longer reads as one set. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 59: `QUERY_ROOT`.
 pub const QUERY_ROOT: u64 = 59;
 

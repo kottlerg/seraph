@@ -21,7 +21,8 @@ end revokes every capability minted on them
   the charge-only handles of the session-scratch node and the jobs node, the owner root, and, where
   image policy admits the machine's provisioning statement, a verified-index handle on it with the
   machine-set mark; the view service makes its in-memory trees, reads and composes the sets, the
-  machine set last, and answers with the leader's root, a node cap on the root of the view, which
+  machine set last, each row only under a root the session's process tree holds (procmgr's
+  `QUERY_ROOT`), and answers with the leader's root, a node cap on the root of the view, which
   sessiond installs as the leader's namespace root, and the machine set's `sequence` it accepted.
   A launcher's `RESOLVE_COMMAND` resolves a name of `/commands` to the block `CREATE_FROM_APP`
   takes and the app's store directory, and `RESOLVE_APP` an app's identifier and an entry's name
@@ -141,8 +142,9 @@ viewd/
 
 ## Testing
 
-`compose/` is host-tested: the composition rules (the first root owns an identifier, a second seal
-hash refuses it, a shared command is listed only under qualified names, the bounds) and the storage
+`compose/` is host-tested: the composition rules (a row of a root the session's tree does not trust
+takes no part, each root asked about once, the first root owns an identifier, a second seal hash
+refuses it, a shared command is listed only under qualified names, the bounds) and the storage
 mapping of `/settings/<identifier>`, a container and a group under the root pin and the instance,
 and a launch's holdings (a job's ceiling, a launch's grant in its order of refusals, `/`, read-only
 asks, `/tmp`, the trees passed down a job, the own storage its entry declares, the working

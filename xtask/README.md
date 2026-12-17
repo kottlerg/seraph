@@ -366,7 +366,8 @@ labelled `machine test root`, for the app role; the machine set, of `sequence` 2
 `/data/machine/apps/`, so procmgr creates it only in a tree whose anchor set holds the trust file.
 The pack writes it only when the sysroot installs both programs. It writes the same machine set
 signed as an image set at `/data/machine/apps.set`, in the configuration role, which the
-`machine-unadmitted` profile names. Under `/system/tests/statements/` it writes the statements
+`machine-unadmitted`, `machine-excluded` and `system-trust` profiles name. Under
+`/system/tests/statements/` it writes the statements
 procmgr refuses, `unsigned/`, an index with no signature, and `bad-usage/`, a statement whose trust
 file's root holds the data role beside the app role, and `older/`, the test statement of
 `sequence` 1 with a machine set of `sequence` 1, its files signed under the install paths of

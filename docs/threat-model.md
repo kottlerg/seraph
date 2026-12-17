@@ -294,6 +294,13 @@ service executes as built, since procmgr verified it.
   it, and no process of its tree, mints or widens a set; every child inherits its creator's set
   ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 54 to
   § Label 58; `services/procmgr/src/trust.rs`, `services/procmgr/process-table/src/trust_sets.rs`).
+- procmgr's `QUERY_ROOT` tells its sender no more than its own tree already gives it: it is served
+  on the sender's own procmgr cap alone, to a sender whose signature policy holds the app role, and
+  answers the scope and label its own tree gives one root pin, read from the boot store and that
+  tree's set alone, so its answer does not differ by whether another tree holds the root. Its work
+  is bounded by `objsig::SET_MAX` roots, with no allocation and no call to another server
+  ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 59;
+  `services/procmgr/src/app_create.rs`).
 - A service's blocking receive loop routes its failures through `ipc::recv_guard::RecvGuard`, which
   backs off and ends the process when a failure persists, so a wedged receive cannot spin
   ([ipc-design.md](ipc-design.md) § Receive-Failure Policy; `shared/ipc/src/recv_guard.rs`).
@@ -379,29 +386,28 @@ service executes as built, since procmgr verified it.
   request and reply (`procmgr_labels::ReadVerifiedRequest::decode`, `ReadVerifiedReply::decode`),
   its `READ_APP_FILE` request (`ReadAppFileRequest::decode`), its `CREATE_FROM_APP` request's app
   block (`AppTarget::decode`), a creator's decode of its `QUERY_IDENTITY` answer
-  (`IdentityAnswer::decode`), its `NARROW` request (`NarrowRequest::decode`), its `INTERRUPT`
-  and `EXIT_AS` requests (`InterruptRequest::decode`, `ExitAsRequest::decode`), its `INSTALL_VIEW`
-  round (`InstallRound::decode`), its `CONFIGURE_TREE` round (`TreeRound::decode`) and `LIST_JOBS`
-  request (`list_jobs_after`), a job root holder's decode of a `LIST_JOBS` reply
-  (`unpack_job_entry`), a process's decode
-  of its `TAKE_EVENTS` reply (`TakenEvents::decode`), an observer's decode of its events
-  (`ObserverEvent::decode`), logd's sink control and flush requests and a client's
-  decode of their replies, memmgr's grant reply and label classes, a stream label, vfsd's boot
-  device record, a stop source's candidates, procmgr's process and child list entries, a PCI
-  function word, a `MINT_CLASS_SEND` request's class name, an input event word, the reason a
+  (`IdentityAnswer::decode`), its `QUERY_ROOT` request (`QueryRootRequest::decode`) and the root
+  scope both answers carry (`RootScope::decode`), its `NARROW` request (`NarrowRequest::decode`),
+  its `INTERRUPT` and `EXIT_AS` requests (`InterruptRequest::decode`, `ExitAsRequest::decode`), its
+  `INSTALL_VIEW` round (`InstallRound::decode`), its `CONFIGURE_TREE` round (`TreeRound::decode`)
+  and `LIST_JOBS` request (`list_jobs_after`), a job root holder's decode of a `LIST_JOBS` reply
+  (`unpack_job_entry`), a process's decode of its `TAKE_EVENTS` reply (`TakenEvents::decode`), an
+  observer's decode of its events (`ObserverEvent::decode`), logd's sink control and flush requests
+  and a client's decode of their replies, memmgr's grant reply and label classes, a stream label,
+  vfsd's boot device record, a stop source's candidates, procmgr's process and child list entries, a
+  PCI function word, a `MINT_CLASS_SEND` request's class name, an input event word, the reason a
   `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's three tables, procmgr's
   app and handle tables, a filesystem driver's `ENDPOINT_TABLE` and the view service's
   `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view service's decode of its `INIT`,
   `RESOLVE_COMMAND` and `RESOLVE_APP` requests and sessiond's and a resolver's of their answers
   (`viewd_labels`), a filesystem driver's decode of `FS_ADD_SESSION_ENDPOINT` and
   `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's of their reply
-  (`fs_labels::endpoint_reply`), and the
-  decoders inside the syscall wrappers: a creator's bootstrap round, its positional slots, its named
-  entries and a child's request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's
-  ready, class and DMA calls (`shared/ipc/src/devmgr_client.rs`,
-  `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's `MAKE_RESIDENT` and `MAKE_PRIVATE` replies
-  (`shared/ipc/src/procmgr_debug_client.rs`); CI's gating `fuzz` job runs it as it runs
-  `hwrng-protocol`.
+  (`fs_labels::endpoint_reply`), and the decoders inside the syscall wrappers: a creator's bootstrap
+  round, its positional slots, its named entries and a child's request
+  (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
+  (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's
+  `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); CI's gating
+  `fuzz` job runs it as it runs `hwrng-protocol`.
 - The `proofs` modules of `shared/ipc` prove the same decoders: a record and a history reply by
   their steps (each field at any offset of a payload past its longest key, and its length prefixes
   and each entry at any offset of any payload or reply) and whole to a short bound, each request,

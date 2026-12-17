@@ -1227,7 +1227,8 @@ minting CSpace's pool, so no capability can name an id a later mint reuses.
 ### Structure
 
 The derivation tree is a forest of trees — one tree per root capability, a slot with no
-derivation parent. `SYS_CAP_CREATE_*` and the boot population create roots, and a delete, a
+derivation parent. `SYS_CAP_CREATE_*` and the boot population create roots, except an endpoint or
+notification created with an anchor ([Anchored Creation](#anchored-creation)), and a delete, a
 split, or a `CSpace` teardown can leave a slot without a parent. The tree is stored
 intrinsically in the capability slots themselves (the `deriv_parent`, `deriv_first_child`,
 `deriv_next_sibling`, `deriv_prev_sibling` fields), so no external tree allocation is needed.
@@ -1251,19 +1252,58 @@ semantics and [Move](#move) for how a large child list is migrated).
 
 **Derivation** creates a new node as a child of the source slot in the tree.
 
+### Anchored Creation
+
+`SYS_CAP_CREATE_ENDPOINT` and `SYS_CAP_CREATE_NOTIFICATION` take an optional anchor in arg1, an
+Endpoint capability of the caller, and create the new capability as a child of the anchor rather
+than as a root (`insert_created` in `syscall/cap.rs`), so whoever can revoke the anchor can end the
+object with every capability made from it. A server uses it to tie the objects it creates for a
+session to the revoke that ends the session
+([docs/capability-model.md](../../../docs/capability-model.md) § Per-session endpoint pattern).
+The new slot is the one node of the tree whose object differs from its parent's apart from the
+range copies and splits ([Copies and Lineages](#copies-and-lineages)); it holds its creation
+rights, which narrow nothing of the anchor's and are not narrowed by them, and its object is funded
+by the Memory capability the call retypes, as a root's is.
+
+The anchor is checked as `SYS_CAP_DERIVE` checks its source, and needs no more: no right, a live
+slot of the current generation, and, under the derivation lock, the same object and no pin. The call
+resolves it before it carves anything, so a stale, null, or non-Endpoint anchor costs nothing; it
+then constructs the object, and in one write hold of the derivation lock revalidates the anchor,
+inserts the slot under the CSpace lock, and links it as the anchor's child, as derive does. A
+refusal in that hold (the anchor freed meanwhile, `InvalidCapability`; pinned by a revoke, move,
+IPC capability transfer, or range split in flight, `InvalidState`) and a full CSpace unwind the
+create whole: the object dropped, its bytes returned, the lease on the Memory object released. A
+slot inserted and not yet linked is never seen by another derivation-lock path, since the hold that
+inserts it links it. The slot is fresh and childless, so the link cannot close a cycle, and the hold
+does one constant-time edit.
+
+Only those two creates take an anchor, and only an Endpoint is one, so a lineage of Memory or of a
+range type never holds a capability to an object of another type, and no anchored capability is of
+those types. The memory merge and the Mmio merge read two operands of their type with one
+derivation parent as pieces of one object, a reading that an anchored capability never enters
+since none is a Memory or Mmio capability. memmgr revokes an intermediary Memory capability to end
+the grants it made from that Memory object
+([services/memmgr/docs/memory-pool.md](../../../services/memmgr/docs/memory-pool.md)
+§ Reclamation); an Endpoint or a Notification anchored under it, or under an Mmio, IoPort, or
+Interrupt capability, would be another holder's object freed by a revoke that holder does not make.
+An Endpoint is the anchor the per-session pattern needs, the SEND a server is handed for a session.
+The other objects stay roots: a Thread, address space, `CSpace`, event queue, or wait set under
+another holder's capability would put its teardown in that holder's revoke.
+
 ### Global Derivation Lock
 
 A single global reader-writer lock protects the derivation tree. Every path that
 links, moves, or frees an occupied slot holds it for writing: copy, derive, the
 splits, the memory merge, the Mmio merge, move and IPC transfer, delete, revoke, and object
-teardown. Inserts that create a derivation root (`SYS_CAP_CREATE_*`, the boot
-population) take only the CSpace spinlock — a root has no linkage to edit.
+teardown. Inserts that create a derivation root (`SYS_CAP_CREATE_*` without an anchor, the boot
+population) take only the CSpace spinlock — a root has no linkage to edit; an anchored create links
+its slot and holds the lock as derive does ([Anchored Creation](#anchored-creation)).
 Lock-free readers never traverse the tree; they resolve one slot by handle and
 rely on the tag and generation checks described above.
 
-The source of a copy or derive, the parent of a memory split, and both caps of
-a memory merge or an Mmio merge are looked up unlocked, so each of those paths revalidates them
-under the write lock — same tag-bearing occupancy, same generation, same
+The source of a copy or derive, the anchor of an anchored create, the parent of a memory split, and
+both caps of a memory merge or an Mmio merge are looked up unlocked, so each of those paths
+revalidates them under the write lock — same tag-bearing occupancy, same generation, same
 object, not pinned by an in-flight revoke, move, IPC capability transfer, or range split — before
 touching the object or editing the tree. Every occupied→free transition holds the lock, so a slot
 that revalidates stays live (and stays the link's parent) for the rest of the hold. A slot freed

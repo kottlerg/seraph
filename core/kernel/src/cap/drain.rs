@@ -87,6 +87,30 @@ impl Dying
     }
 }
 
+/// [`drain_dying_cspace_batch`] with a step budget of the caller's choosing,
+/// for the forest's property test, whose small budgets interleave the drain
+/// with other edits at many more points.
+///
+/// # Safety
+///
+/// As for [`drain_dying_cspace_batch`].
+#[cfg(test)]
+pub(crate) unsafe fn drain_batch_with_budget(
+    cs_ptr: *mut CSpace,
+    dying_id: CSpaceId,
+    dying_epoch: u32,
+    state: &mut DrainState,
+    budget: usize,
+) -> bool
+{
+    let dying = Dying {
+        id: dying_id,
+        epoch: dying_epoch,
+    };
+    // SAFETY: forwarded caller contract.
+    unsafe { drain_batch(cs_ptr, dying, state, budget) }
+}
+
 /// Drain one batch of a dying `CSpace`'s derivation state: at most
 /// [`MAX_DRAIN_EDITS`] steps.
 ///

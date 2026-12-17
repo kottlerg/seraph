@@ -12,6 +12,7 @@
 
 mod affinity_park_handoff;
 mod affinity_swap_handoff;
+mod anchored_create_pinned;
 mod aspace_harvest_race;
 mod cap_delete_reply_wake;
 mod cap_delete_running;
@@ -193,6 +194,10 @@ pub fn run_all(ctx: &TestContext)
         cspace_registry_arena::run(ctx)
     );
     run_integration_test!("stress::copy_source_delete", copy_source_delete::run(ctx));
+    run_integration_test!(
+        "stress::anchored_create_pinned",
+        anchored_create_pinned::run(ctx)
+    );
     run_integration_test!(
         "stress::event_queue_fill_drain",
         event_queue_fill_drain::run(ctx)

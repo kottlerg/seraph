@@ -49,6 +49,8 @@ pub mod arena;
 pub mod cspace;
 pub mod derivation;
 pub mod drain;
+#[cfg(test)]
+mod forest_property;
 pub mod ioport_bindings;
 #[cfg(test)]
 mod lookup_model;

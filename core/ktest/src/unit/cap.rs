@@ -5,7 +5,8 @@
 
 //! Tier 1 tests for capability syscalls.
 //!
-//! Covers: `SYS_CAP_CREATE_*`, `SYS_CAP_COPY` (both auto-allocate and
+//! Covers: `SYS_CAP_CREATE_*` (with the anchor of the endpoint and
+//! notification creates), `SYS_CAP_COPY` (both auto-allocate and
 //! explicit-slot paths), `SYS_CAP_MOVE`, `SYS_CAP_DERIVE`, `SYS_CAP_DERIVE_BADGE`,
 //! `SYS_ENDPOINT_BADGE`, `SYS_ENDPOINT_IDENTIFY`, `SYS_CAP_REVOKE`, `SYS_CAP_DELETE`, `CSpace`
 //! teardown (batched drain, bound-thread stop), and the bounds of handle resolution itself.
@@ -60,6 +61,122 @@ pub fn create_endpoint(ctx: &TestContext) -> TestResult
 {
     let slot = cap_create_endpoint(ctx.memory_base).map_err(|_| "cap_create_endpoint failed")?;
     cap_delete(slot).map_err(|_| "cap_delete after create_endpoint failed")?;
+    Ok(())
+}
+
+// ── Anchored SYS_CAP_CREATE_ENDPOINT and SYS_CAP_CREATE_NOTIFICATION ─────────
+
+/// The rights a capability carries, from `CAP_INFO_TAG_RIGHTS`.
+fn rights_of(cap: u64) -> Result<u64, i64>
+{
+    cap_info(cap, syscall_abi::CAP_INFO_TAG_RIGHTS).map(|v| v & u64::from(u32::MAX))
+}
+
+/// What a create debits and fills: ktest's Memory capability's available
+/// bytes and its own `CSpace`'s populated slots.
+fn create_footprint(ctx: &TestContext) -> Result<(u64, u64), &'static str>
+{
+    let available = cap_info(ctx.memory_base, syscall_abi::CAP_INFO_MEMORY_AVAILABLE)
+        .map_err(|_| "cap_info(MEMORY_AVAILABLE) failed")?;
+    let used = cap_info(ctx.cspace_cap, syscall_abi::CAP_INFO_CSPACE_USED)
+        .map_err(|_| "cap_info(CSPACE_USED) failed")?;
+    Ok((available, used))
+}
+
+const RIGHTS_EP_CREATED: u64 = syscall_abi::RIGHTS_EP_SEND
+    | syscall_abi::RIGHTS_EP_RECEIVE
+    | syscall_abi::RIGHTS_EP_GRANT
+    | syscall_abi::RIGHTS_EP_IDENTIFY;
+const RIGHTS_NTF_CREATED: u64 = syscall_abi::RIGHTS_NTF_NOTIFY | syscall_abi::RIGHTS_NTF_WAIT;
+
+/// An anchored endpoint and notification carry their full creation rights and
+/// are linked under the anchor: the revoke of the anchor's parent frees both,
+/// their copies in another `CSpace`, and their bytes, while a create with no
+/// anchor (arg1 = 0, as `cap_create_endpoint` passes) makes a root the revoke
+/// leaves alone, with the same rights as before.
+pub fn anchored_create_links_under_anchor(ctx: &TestContext) -> TestResult
+{
+    let root = cap_create_endpoint(ctx.memory_base).map_err(|_| "anchored: create root failed")?;
+    let anchor = cap_derive(root, syscall::RIGHTS_ALL).map_err(|_| "anchored: derive failed")?;
+    let plain =
+        cap_create_endpoint(ctx.memory_base).map_err(|_| "anchored: create plain failed")?;
+    let other = cap_create_cspace(ctx.memory_base, 0, 4).map_err(|_| "anchored: cspace failed")?;
+    let other_used = cap_info(other, syscall_abi::CAP_INFO_CSPACE_USED)
+        .map_err(|_| "anchored: cap_info(other used) failed")?;
+    let (available, _) = create_footprint(ctx)?;
+
+    let ep = syscall::cap_create_endpoint_anchored(ctx.memory_base, anchor)
+        .map_err(|_| "anchored: anchored endpoint create failed")?;
+    let ntf = syscall::cap_create_notification_anchored(ctx.memory_base, anchor)
+        .map_err(|_| "anchored: anchored notification create failed")?;
+    if rights_of(ep) != Ok(RIGHTS_EP_CREATED)
+        || rights_of(plain) != Ok(RIGHTS_EP_CREATED)
+        || rights_of(ntf) != Ok(RIGHTS_NTF_CREATED)
+    {
+        return Err("anchored: a created capability lacks its creation rights");
+    }
+    cap_copy(ep, other, syscall::RIGHTS_ALL).map_err(|_| "anchored: copy ep failed")?;
+    cap_copy(ntf, other, syscall::RIGHTS_ALL).map_err(|_| "anchored: copy ntf failed")?;
+    if cap_info(other, syscall_abi::CAP_INFO_CSPACE_USED) != Ok(other_used.saturating_add(2))
+    {
+        return Err("anchored: the copies did not land in the other CSpace");
+    }
+
+    cap_revoke(root).map_err(|_| "anchored: revoke root failed")?;
+
+    let gone = SyscallError::InvalidCapability as i64;
+    if rights_of(anchor) != Err(gone) || rights_of(ep) != Err(gone) || rights_of(ntf) != Err(gone)
+    {
+        return Err("anchored: the anchor's parent's revoke left an anchored capability");
+    }
+    if cap_info(other, syscall_abi::CAP_INFO_CSPACE_USED) != Ok(other_used)
+    {
+        return Err("anchored: the revoke left a copy in the other CSpace");
+    }
+    if create_footprint(ctx)?.0 != available
+    {
+        return Err("anchored: the revoke did not free the anchored objects' bytes");
+    }
+    if rights_of(plain) != Ok(RIGHTS_EP_CREATED)
+    {
+        return Err("anchored: the revoke reached a create with arg1 = 0");
+    }
+    cap_delete(plain).map_err(|_| "anchored: delete plain failed")?;
+    cap_delete(other).map_err(|_| "anchored: delete other CSpace failed")?;
+    cap_delete(root).map_err(|_| "anchored: delete root failed")?;
+    Ok(())
+}
+
+/// An anchor a derive refuses as its source (a stale handle) is refused the
+/// same way, and an anchor that is not an Endpoint (a notification) is refused
+/// too, by both creates, each leaving no object, no slot and no debit behind.
+pub fn anchored_create_refusals_leave_nothing(ctx: &TestContext) -> TestResult
+{
+    let stale =
+        cap_create_endpoint(ctx.memory_base).map_err(|_| "anchored: create stale failed")?;
+    cap_delete(stale).map_err(|_| "anchored: delete stale failed")?;
+    let ntf_anchor =
+        cap_create_notification(ctx.memory_base).map_err(|_| "anchored: create ntf failed")?;
+    let invalid = SyscallError::InvalidCapability as i64;
+    if cap_derive(stale, syscall::RIGHTS_ALL) != Err(invalid)
+    {
+        return Err("anchored: a derive from the stale handle was not refused");
+    }
+
+    let before = create_footprint(ctx)?;
+    for anchor in [stale, ntf_anchor]
+    {
+        if syscall::cap_create_endpoint_anchored(ctx.memory_base, anchor) != Err(invalid)
+            || syscall::cap_create_notification_anchored(ctx.memory_base, anchor) != Err(invalid)
+        {
+            return Err("anchored: a stale or non-Endpoint anchor was not refused");
+        }
+    }
+    if create_footprint(ctx)? != before
+    {
+        return Err("anchored: a refused create left a debit or a slot behind");
+    }
+    cap_delete(ntf_anchor).map_err(|_| "anchored: delete ntf failed")?;
     Ok(())
 }
 

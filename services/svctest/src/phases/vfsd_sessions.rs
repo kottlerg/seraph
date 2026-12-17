@@ -67,7 +67,10 @@
 //! - `vfsd_owners_watch`: a watch's Notification is set `OWNERS_LOST` when
 //!   `/data/owners` is force-unmounted and `OWNERS_RETURNED` when it is
 //!   mounted again; `OWNERS_STATE` reads the mount absent between, with the
-//!   losses counted one up, and `OWNER_ROOT` replies `NO_MOUNT` then.
+//!   losses counted one up, and `OWNER_ROOT` replies `NO_MOUNT` then. The
+//!   phase waits for sessiond to read the unmount before it mounts again,
+//!   and for it to read the mount before it ends
+//!   (`unmount::await_sessiond_unmount`, `unmount::await_sessiond_mount`).
 //!   `UNWATCH_OWNERS` ends the watch, and a second one replies
 //!   `NO_SESSION`.
 
@@ -86,7 +89,8 @@ use namespace_protocol::NamespaceRights;
 use super::fs_sessions::{charge_handle, sub_node};
 use super::node_handle::{expect, handle_of, node_usage, notification};
 use super::unmount::{
-    OWNERS, data_drivers, force_unmount_data, mount_data, new_data_driver, set_cwd_to_owners,
+    OWNERS, await_sessiond_mount, await_sessiond_unmount, data_drivers, force_unmount_data,
+    mount_data, new_data_driver, set_cwd_to_owners,
 };
 use crate::bootstrap::Caps;
 use crate::ipc_util::fs::{fs_open_in, fs_session};
@@ -881,6 +885,7 @@ fn owners_watch_phase(caps: &Caps)
         "{phase}: OWNERS_STATE after the unmount"
     );
     owner_root(minter, &session, OWNER, vfsd_errors::NO_MOUNT);
+    await_sessiond_unmount(caps, phase);
 
     mount_data(caps, OWNERS);
     set_cwd_to_owners();
@@ -889,6 +894,7 @@ fn owners_watch_phase(caps: &Caps)
         owners_state(minter).present,
         "{phase}: OWNERS_STATE reads {OWNERS} absent after the remount"
     );
+    await_sessiond_mount(caps, phase);
 
     end(minter, &session, phase);
     for want in [vfsd_errors::SUCCESS, vfsd_errors::NO_SESSION]

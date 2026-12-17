@@ -31,8 +31,9 @@ outlives what it names (§ Lifetimes).
 
 ## The launch
 
-`LAUNCH_VIEW` carries the child's launcher handle, made by `CREATE_FROM_APP` and not started, and
-the session paths of the entries to grant. The view service, in order:
+`LAUNCH_VIEW` carries the child's launcher handle, made by `CREATE_FROM_APP` and not started, the
+session paths of the entries to grant, and the child's working directory, if any. The view service,
+in order:
 
 1. **Checks the child.** The launcher handle must carry the Send and Grant rights, since the
    view service moves a cap through it to observe the child, and a handle without them is refused
@@ -51,12 +52,18 @@ the session paths of the entries to grant. The view service, in order:
    (`app_manifest::agree`). A seal that does not match, or a manifest that does not read, decode
    or agree, or that states no such entry, is refused `MANIFEST_REFUSED` and logged. An entry
    whose `callers` is `leader` is launched only on a badge carrying `JOB_RIGHT_LEADER`.
-4. **Composes the grant** (§ The grant).
-5. **Installs the view** through the view installer sessiond handed over with `ADOPT_LEADER`
-   (`INSTALL_VIEW`): the launch view's root, the tree of the child's own app as its bundle, and its
-   job badge as `viewd.job`. Before the commit it observes the child (`OBSERVE`), so no committed
-   view goes unfreed. A refused round or observer aborts the install, frees the view and answers
-   `INSTALL_REFUSED`.
+4. **Composes the grant** (§ The grant), and holds the app's groups when its entry declares
+   `storage` (§ The launch view's tree).
+5. **Walks the working directory** a launch names in the child's composed view, from its root: a
+   path the view does not hold is refused `CWD_ABSENT`. The path is session-shaped, absolute and of
+   plain components; one holding an empty, `.` or `..` component is refused `INVALID_ARGUMENT`,
+   and one under `/self`, which names another tree in each process, `CWD_REFUSED`, both before
+   anything else is read. A launch that names none gives the child none.
+6. **Installs the view** through the view installer sessiond handed over with `ADOPT_LEADER`
+   (`INSTALL_VIEW`): the launch view's root, the tree of the child's own app as its bundle, the
+   working directory, and its job badge as `viewd.job`. Before the commit it observes the child
+   (`OBSERVE`), so no committed view goes unfreed. A refused round or observer aborts the install,
+   frees the view and answers `INSTALL_REFUSED`.
 
 The launcher then starts the child, which runs in its launch view alone.
 
@@ -64,10 +71,10 @@ The launcher then starts the child, which runs in its launch view alone.
 
 ## The grant
 
-A path the launch names is granted when, checked in this order:
+A path the launch names is one of three kinds. `/` or a root entry of § Jobs and badges' list is
+granted when, checked in this order:
 
-- it names an entry a launch grants (`/` or a root entry of § Jobs and badges' list), or the
-  launch is refused `INVALID_ARGUMENT`;
+- it names an entry a launch grants, or the launch is refused `INVALID_ARGUMENT`;
 - the launcher's view holds it, or `NOT_IN_VIEW`;
 - an ask of the launched entry covers it, or `NOT_ASKED`: an entry's own ask (`files`,
   `commands`, `home` for `/settings/common`, `temp`, `runtime`) read-write, `namespace`
@@ -80,6 +87,16 @@ exist ([#2155](https://github.com/kottlerg/seraph/issues/2155)), every named ask
 ceiling is granted: no rule withholds one and none is referred. `/tmp` is held when `/temp` is
 granted and the entry's `compat` declares `tmp`. A launch view holds no `/scratch`.
 
+`/apps/<identifier>` passes that app's tree down the job, read-only, whatever the ceiling, when the
+launcher's view holds it, or the launch is refused `NOT_IN_VIEW`: the child's `/apps` then lists
+it beside its own apps. The view service serves its own node for it; it never takes a node from the
+caller, so a tree passes only as the session's verified one.
+
+`/settings/<identifier>` and `/containers/<identifier>` name an app's own storage, which no grant
+gives: the launched entry holds its own by declaring it (§ The launch view's tree). A path of it is
+accepted only as the child's own that its entry declares, and is otherwise refused `NOT_DECLARED`,
+another app's storage and a declaration the manifest does not make alike.
+
 ---
 
 ## The launch view's tree
@@ -89,13 +106,25 @@ its nodes are those of the session view at the same paths, under the view's seri
 ([view.md](view.md) § The tree).
 
 - **Only what is granted.** Its root lists, in the session view's order, `apps` and each entry
-  granted, then `tmp`. An entry it does not hold is absent: not listed, and a lookup of it answers
-  `NotFound`.
+  granted or declared, then `tmp`, then `self`. An entry it does not hold is absent: not listed, and
+  a lookup of it answers `NotFound`.
 - **Read-only where granted so.** An entry granted read-only carries the read-only rights at most.
 - **`/apps`.** It lists every app of the view when `/apps` is granted, and otherwise the child's
-  own app, its interpreter, and the apps its entry's `views` names that the view holds.
-- **`/settings`.** It lists `common` alone.
+  own app, its interpreter, the apps its entry's `views` names that the view holds, and the trees
+  the launch passed.
+- **`/settings`.** It lists `common` when granted, and the app's own identifier when its entry
+  declares `settings`.
+- **`/containers`.** It lists the app's own container, with its `state` and `cache`, when its
+  entry declares `storage`: the container of the session's instance ([view.md](view.md) § The tree).
+- **`/groups`.** It lists the groups the app names when its entry declares `storage`, and no other
+  app's.
+- **`/self`.** It lists `bundle`, the app's tree, then `settings`, `state` and `cache` as the
+  entry declares them: the same nodes as `/apps/<own id>`, `/settings/<own id>` and
+  `/containers/<own id>/state` and `/cache`.
 - **`/tmp`.** It is `/temp` at a second name.
+
+The declarations hold only in a session with owner storage; a session without it holds no
+`/settings`, `/containers` or `/groups` in any view.
 
 A node cap of a freed view names nothing: its serial is never reused in a session, and a lookup on
 it answers `NotFound`.
@@ -125,6 +154,7 @@ one lock, held for a lookup or a change and never across a call.
 |---|---|---|
 | `JOBS_MAX` | 16 jobs held at once | `JOB_BADGE` refused `LIMIT` |
 | `LAUNCH_VIEWS_MAX` | 64 launch views held at once | `LAUNCH_VIEW` refused `LIMIT` |
+| `GROUPS_HELD_MAX` | 256 groups in the session's table, never freed ([view.md](view.md) § The tree) | `LAUNCH_VIEW` and `ADOPT_LEADER` refused `LIMIT` |
 | Serials | 2^24 - 1 jobs and launch views each per session | refused `LIMIT` |
 | Event queue | 256 entries | a post the full queue refuses is dropped |
 

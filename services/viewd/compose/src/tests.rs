@@ -194,3 +194,47 @@ fn the_storage_paths_name_the_root_and_the_hash()
     assert_eq!(dir.len(), b"/system/apps/".len() + 128);
     assert!(dir.ends_with(b"1111"));
 }
+
+/// `<top>/` and pin `A`'s 128 hex digits.
+fn under_a(top: &[u8]) -> Vec<u8>
+{
+    let mut path = top.to_vec();
+    path.push(b'/');
+    path.extend(core::iter::repeat_n(&b"a0"[..], 64).flatten());
+    path
+}
+
+// Defect caught: two apps of one identifier under two roots sharing one
+// container, which a boot cannot show (a session's composition refuses one
+// identifier under two roots), two instances sharing one, or a container
+// or a group anywhere but where docs/filesystem-layout.md § Owners puts it.
+#[test]
+fn a_container_is_keyed_by_root_identifier_and_instance()
+{
+    let id = b"org.example.app";
+    let a = container_path(&A, id, b"console");
+    assert_ne!(a, container_path(&B, id, b"console"));
+    assert_ne!(a, container_path(&A, id, b"recovery"));
+    assert_ne!(a, container_path(&A, b"org.example.other", b"console"));
+    let mut want = under_a(b"containers");
+    want.extend_from_slice(b"/org.example.app/console");
+    assert_eq!(a, want);
+    let group = group_path(&A, b"org.example.shared");
+    assert_ne!(group, group_path(&B, b"org.example.shared"));
+    let mut want = under_a(b"groups");
+    want.extend_from_slice(b"/org.example.shared");
+    assert_eq!(group, want);
+}
+
+// Defect caught: an instance that is no single path component, or `.` or
+// `..`, so a container's path leaves its identifier's directory.
+#[test]
+fn an_instance_is_one_name()
+{
+    assert!(is_instance(b"console"));
+    assert!(is_instance(b"app-leader"));
+    for refused in [&b""[..], b".", b"..", b"a/b", b"/a", b"A"]
+    {
+        assert!(!is_instance(refused), "{refused:?}");
+    }
+}

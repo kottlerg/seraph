@@ -358,6 +358,28 @@ pub fn mint_view_installer(creator: u64, handle: u64) -> Result<u64, u64>
     })
 }
 
+/// A launcher handle carrying `LAUNCHER_RIGHT_QUERY` alone over the process
+/// the launcher handle `handle` names (`NARROW`): with it the view service
+/// asks procmgr which app the leader is, and nothing else. procmgr's code
+/// when it refused, or 0 for a call that failed or a reply of the wrong
+/// shape.
+pub fn query_handle(handle: u64) -> Result<u64, u64>
+{
+    let request = procmgr_labels::NarrowRequest {
+        kind: procmgr_labels::LAUNCHER_HANDLE,
+        rights: procmgr_labels::LAUNCHER_RIGHT_QUERY,
+    };
+    let msg = IpcMessage::builder(procmgr_labels::NARROW)
+        .words(0, &request.words())
+        .build();
+    let reply = call(handle, &msg).map_err(|_| 0u64)?;
+    match (reply.label, reply.caps())
+    {
+        (procmgr_errors::SUCCESS, &[narrowed]) => Ok(narrowed),
+        (code, caps) => Err(refused(code, caps)),
+    }
+}
+
 /// [`install_view`]'s rounds on the installer `installer`: the open, the
 /// grants in windows of `INSTALL_GRANTS_MAX`, and the commit.
 fn install_rounds(

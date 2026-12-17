@@ -180,6 +180,11 @@ Once the leader is made, sessiond mints a view installer over it on its session 
 (`MINT_VIEW_INSTALLER`) and hands it to the view service (`ADOPT_LEADER`), bounded by
 `ADOPT_TIMEOUT_MS`, which installs the view of each child the leader's jobs launch (`LAUNCH_VIEW`,
 [viewd Launch Views](../viewd/docs/launch.md)); a session whose view service does not adopt it ends.
+The request names the session's instance, the profile's name, which keys the containers of the
+session's apps, and for an app leader carries a copy of its launcher handle that sessiond narrows to
+`LAUNCHER_RIGHT_QUERY` alone (procmgr's `NARROW`), on which the view service reads procmgr's record
+of the leader's app to serve its own storage
+([viewd IPC Interface](../viewd/docs/ipc-interface.md) § Label 6).
 The leader's own view stays sessiond's install, since the leader is created before the view service
 holds an installer.
 

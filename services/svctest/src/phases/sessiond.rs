@@ -1557,7 +1557,8 @@ fn composition(caps: &Caps, operator: u64, phase: &str)
 /// the leader reads block 0 of the app's file whose block 1 the store
 /// changes, and is refused that block `IO_ERROR`. The session's resolver answers
 /// `RESOLVE_APP` of the leader app with its store directory, and an
-/// identifier or an entry no set names `NOT_FOUND`.
+/// identifier or an entry no set names `NOT_FOUND`. The session view serves
+/// the app leader the storage its entry declares ([`own_storage`]).
 fn app_leader(operator: u64, phase: &str)
 {
     use svctest_fixtures::apps::{LEADER_APP, LEADER_ENTRY};
@@ -1600,6 +1601,7 @@ fn app_leader(operator: u64, phase: &str)
         "{phase}: the app leader's caps"
     );
     bundle_reads(&mut session, phase);
+    own_storage(&mut session, phase);
     let [_, _, view, resolver] = hold_roots(operator, session.key, phase);
     let _ = syscall::cap_delete(view);
     for (identifier, entry, wanted) in [
@@ -1664,6 +1666,40 @@ fn bundle_reads(session: &mut Session, phase: &str)
         ),
         "{phase}: the app leader's reads through its bundle"
     );
+}
+
+/// The app leader of `session`, whose entry declares `storage` and
+/// `settings`, holds them in the session view: `/self` lists its bundle,
+/// settings, state and cache; `/containers/<identifier>` its state and
+/// cache, the same directories, so a file written through `/self/state`
+/// reads back through the container; and `/groups` the group its app names.
+/// Apart from [`app_leader`], whose frame it would widen past the
+/// stack-frame bound.
+#[inline(never)]
+fn own_storage(session: &mut Session, phase: &str)
+{
+    use svctest_fixtures::apps::{LEADER_APP, LEADER_GROUP};
+
+    let container = format!("/containers/{LEADER_APP}");
+    for (dir, wanted) in [
+        ("/self", "bundle cache settings state".to_string()),
+        (container.as_str(), "cache state".to_string()),
+        ("/groups", LEADER_GROUP.to_string()),
+    ]
+    {
+        session.send(&format!("ls {dir}"), phase);
+        let listed = session.line_after(&format!("ls {dir}: "), phase);
+        assert_eq!(listed, wanted, "{phase}: the app leader's {dir} lists");
+    }
+    let probe = "/self/state/probe";
+    let through = format!("{container}/state/probe");
+    session.send(&format!("write {probe} own"), phase);
+    session.expect(&format!("wrote {probe}"), phase);
+    session.send(&format!("read {through}"), phase);
+    let read = session.line_after(&format!("read {through} "), phase);
+    assert_eq!(read, "own", "{phase}: {through} reads the leader's {probe}");
+    session.send(&format!("rm {probe}"), phase);
+    session.expect(&format!("removed {probe}"), phase);
 }
 
 /// The view of root `view` gives `/<dir>/<name>` the rights `wanted`: a

@@ -1007,7 +1007,10 @@ servers of a session's endpoints execute as built.
   (`services/procmgr/src/app_create.rs`;
   [services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 39);
   the view service composes no launch view for a process whose record differs from the session's set
-  row, as built ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § The launch);
+  row, as built ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § The launch),
+  and serves an app leader its app's own storage only by procmgr's record of the leader, read on a
+  query-only launcher copy sessiond hands it, never by sessiond's word, as built
+  ([services/viewd/docs/ipc-interface.md](../services/viewd/docs/ipc-interface.md) § Label 6);
   planned, the creator takes them from the session's set
   ([#2144](https://github.com/kottlerg/seraph/issues/2144)).
 - A parent never holds what its child was granted: `CREATE_FROM_APP` answers its creator with a
@@ -1033,8 +1036,11 @@ servers of a session's endpoints execute as built.
 - Views under the rules of [namespace-model.md](namespace-model.md) § Views: an entry not granted is
   absent and answers not found; the view service composes each granted entry from its own session
   namespace by path, never from a capability a caller hands it; only `/apps/<identifier>` trees pass
-  down a job, each accepted only as a node of the view service's own verified backend; `/temp` and
-  `/runtime` never pass across an app boundary; a working directory passes only when its path is in
+  down a job, each named by its session path and accepted only when the launcher's view holds it,
+  the child receiving the view service's own node of the session's verified app; `/temp` and
+  `/runtime` never pass across an app boundary; an app's own settings, container and groups lie
+  under its root pin and are held only by its own entries' declarations, a launch naming another
+  app's refused; a working directory passes only when its path is in
   the child's view, under `/scratch` only within the job, and never under `/self`
   (`shared/namespace-protocol`, and `services/viewd`, which composes the session's view and each
   launch view as built; [#2140](https://github.com/kottlerg/seraph/issues/2140),

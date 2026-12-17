@@ -58,3 +58,12 @@ pub const INSTALL_REFUSED: u64 = 19;
 /// A `LAUNCH_VIEW` on the leader's job badge of a job whose first process
 /// it launched already: each job badge starts one job.
 pub const JOB_LAUNCHED: u64 = 20;
+/// A `LAUNCH_VIEW` naming a path of an app's own storage
+/// (`/settings/<identifier>`, `/containers/<identifier>`) that is not the
+/// child's own app's, or that its entry does not declare.
+pub const NOT_DECLARED: u64 = 21;
+/// A `LAUNCH_VIEW` whose working directory the child's view does not hold.
+pub const CWD_ABSENT: u64 = 22;
+/// A `LAUNCH_VIEW` whose working directory lies under `/self`, which names
+/// another tree in each process.
+pub const CWD_REFUSED: u64 = 23;

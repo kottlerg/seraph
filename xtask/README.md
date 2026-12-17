@@ -337,7 +337,7 @@ holds them ([docs/testing.md](../docs/testing.md) § Harnesses in sessions, § S
 
 | Set | Store | Layer | Apps |
 |---|---|---|---|
-| `/system/tests/apps/fixtures.set` | `/system/tests/apps/fixtures/` | services | The fixture apps svctest's procmgr phases launch: an app that reports its identity, an interpreter app and an app whose entry it interprets, an app with a hidden entry, the leader app sessiond runs as the `app-leader` profile's leader, whose data file `share/changed` (`LEADER_CHANGED_FILE`) its store copy changes a block of, an app with a second program-role file; then the refusal fixtures, below |
+| `/system/tests/apps/fixtures.set` | `/system/tests/apps/fixtures/` | services | The fixture apps svctest's procmgr phases launch: an app that reports its identity, an interpreter app and an app whose entry it interprets, an app with a hidden entry, the leader app sessiond runs as the `app-leader` profile's leader, whose entry declares `storage` and `settings` and whose app names the group `test.seraph.leader.shared` (`LEADER_GROUP`), whose data file `share/changed` (`LEADER_CHANGED_FILE`) its store copy changes a block of, an app with a second program-role file; then the refusal fixtures, below |
 | `/system/tests/apps/composition.set` | `/system/tests/apps/composition/` | services | An app exporting a command name the fixtures set's identity app exports, and a row naming that app's identifier and seal under another root pin |
 | `/system/tests/apps/programs/usertest.set` | `/system/tests/apps/programs/usertest/` | programs | The app marked `library`, with a data file of less than a block and one of several; its broken copies (`BROKEN_LIBRARIES`), each the library app under an identifier of its own with one file changed, one byte short, one byte long, a file its seal does not name beside its files, a node of the large file's tree file changed, or that tree file absent, which usertest reads under `/apps` and the image check finds broken as listed; and one app for each ask and declaration usertest's launches exercise |
 
@@ -1502,8 +1502,12 @@ after the kill, gives reason `guest-shutdown`, and QEMU exits on its own within 
 kill; [docs/testing.md](../docs/testing.md#core-death-shutdown-case) § Core death says when each
 target is killed and which path powers the system off. A main thread whose program-counter write the
 stub refuses as held in a call (`E06`) has its program counter read and written again every 100 ms
-until the call returns, for up to 60 s. The QMP and gdbstub sockets are `core-death.qmp` and
-`core-death.gdb` in the case's socket directory ([§ Cases](#cases)).
+until the call returns, for up to 60 s. A boot whose kill fails names the step it failed at (for
+QEMU's gdbstub: the breakpoint, the continue to a numbered stop, the read of the stopped CPU, the
+act on it, the step past the breakpoint, its removal or the detach) and the packet it was sending,
+awaiting or acknowledging, and says what QEMU did 8 s later: its exit status, or that it still ran,
+and the reason QMP's `SHUTDOWN` event gave, or that QMP gave none. The QMP and gdbstub sockets are
+`core-death.qmp` and `core-death.gdb` in the case's socket directory ([§ Cases](#cases)).
 
 **memmgr wedged** (`memmgr-loop`, `memmgr-deadlock`: a memmgr that is alive and serves nothing
 powers the system off once the run limit on its threads ends one). Each boot reaches memmgr as its

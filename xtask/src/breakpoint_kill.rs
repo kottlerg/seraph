@@ -197,50 +197,39 @@ pub fn act_at_breakpoint<T: Send + 'static>(
     let kind = breakpoint_kind(arch);
     // Connecting stops the VM.
     let mut stub = Stub::connect(sock, ANSWER_TIMEOUT)?;
-    stub.request(b"?")?;
-    stub.expect_ok(format!("Z1,{at:x},{kind:x}").as_bytes())?;
+    stub.request(b"?")
+        .context("asking the stopped VM's state")?;
+    stub.expect_ok(format!("Z1,{at:x},{kind:x}").as_bytes())
+        .with_context(|| format!("setting the breakpoint at {at:#x}"))?;
     // Run once the VM runs again, while the continue below waits.
     let trigger = thread::spawn(trigger);
     let mut foreign: u32 = 0;
     let mut passed: u32 = 0;
     let (moved, cpu) = loop
     {
+        let stop = foreign.saturating_add(passed).saturating_add(1);
         stub.set_answer_timeout(HIT_TIMEOUT)?;
-        let reply = stub.request(b"c")?;
+        let reply = stub
+            .request(b"c")
+            .with_context(|| format!("continuing the VM to stop {stop} at {at:#x}"))?;
         stub.set_answer_timeout(ANSWER_TIMEOUT)?;
         let thread = stop_thread(&reply).with_context(|| {
             format!(
-                "a stop reply naming no CPU: {}",
+                "continuing the VM to stop {stop} at {at:#x}: a reply naming no stopped CPU: {}",
                 String::from_utf8_lossy(&reply)
             )
         })?;
-        stub.expect_ok(format!("Hg{thread:x}").as_bytes())?;
-        // Reading the whole register block has QEMU fetch the CPU's state
-        // from the accelerator and write it back on resume (the `wedge` case).
-        stub.request(b"g")?;
-        let pc = stub.read_register(pc_reg)?;
-        let code = stub.read_memory(pc, CODE_CHECK_BYTES)?;
+        let (pc, code) = read_stop(&mut stub, thread, pc_reg)
+            .with_context(|| format!("reading stop {stop}'s CPU, thread {thread}"))?;
         if pc == at && code == function.code
         {
-            if take.take(stub.read_register(sp_reg)?)
+            if take.take(
+                stub.read_register(sp_reg)
+                    .with_context(|| format!("reading stop {stop}'s stack pointer"))?,
+            )
             {
-                match act
-                {
-                    Act::Kill =>
-                    {
-                        stub.expect_ok(format!("P{pc_reg:x}={}", le_hex(0)).as_bytes())?;
-                    }
-                    Act::Spin => stub.write_memory(pc, spin_instruction(arch))?,
-                    Act::DrawTicket { at } =>
-                    {
-                        let word: [u8; 4] = stub
-                            .read_memory(at, 4)?
-                            .try_into()
-                            .map_err(|_| crate::error::err!("a short read at {at:#x}"))?;
-                        let drawn = u32::from_le_bytes(word).wrapping_add(1);
-                        stub.write_memory(at, &drawn.to_le_bytes())?;
-                    }
-                }
+                act_on(&mut stub, arch, act, pc, pc_reg)
+                    .with_context(|| format!("acting ({act:?}) on stop {stop} at {pc:#x}"))?;
                 break (pc, thread.saturating_sub(FIRST_CPU_THREAD));
             }
             passed = passed.saturating_add(1);
@@ -259,10 +248,13 @@ pub fn act_at_breakpoint<T: Send + 'static>(
                 bail!("{FOREIGN_HITS_MAX} stops at {at:#x} ran other code than the target's");
             }
         }
-        step_over(&mut stub, thread, at, kind)?;
+        step_over(&mut stub, thread, at, kind)
+            .with_context(|| format!("stepping stop {stop}'s CPU past the breakpoint"))?;
     };
-    stub.expect_ok(format!("z1,{at:x},{kind:x}").as_bytes())?;
-    stub.expect_ok(b"D")?;
+    stub.expect_ok(format!("z1,{at:x},{kind:x}").as_bytes())
+        .context("removing the breakpoint")?;
+    stub.expect_ok(b"D")
+        .context("detaching, which resumes the VM")?;
     let resumed = Instant::now();
     let triggered = trigger
         .join()
@@ -273,6 +265,40 @@ pub fn act_at_breakpoint<T: Send + 'static>(
         resumed,
         triggered,
     })
+}
+
+/// Select gdbstub thread `thread`, a stopped CPU, and read its program
+/// counter, register `pc_reg`, and the [`CODE_CHECK_BYTES`] bytes of code
+/// there.
+fn read_stop(stub: &mut Stub, thread: u64, pc_reg: usize) -> Result<(u64, Vec<u8>)>
+{
+    stub.expect_ok(format!("Hg{thread:x}").as_bytes())?;
+    // Reading the whole register block has QEMU fetch the CPU's state
+    // from the accelerator and write it back on resume (the `wedge` case).
+    stub.request(b"g")?;
+    let pc = stub.read_register(pc_reg)?;
+    let code = stub.read_memory(pc, CODE_CHECK_BYTES)?;
+    Ok((pc, code))
+}
+
+/// Do `act` to the selected CPU, stopped at `pc`; `pc_reg` is the program
+/// counter's register number.
+fn act_on(stub: &mut Stub, arch: Arch, act: Act, pc: u64, pc_reg: usize) -> Result<()>
+{
+    match act
+    {
+        Act::Kill => stub.expect_ok(format!("P{pc_reg:x}={}", le_hex(0)).as_bytes()),
+        Act::Spin => stub.write_memory(pc, spin_instruction(arch)),
+        Act::DrawTicket { at } =>
+        {
+            let word: [u8; 4] = stub
+                .read_memory(at, 4)?
+                .try_into()
+                .map_err(|_| crate::error::err!("a short read at {at:#x}"))?;
+            let drawn = u32::from_le_bytes(word).wrapping_add(1);
+            stub.write_memory(at, &drawn.to_le_bytes())
+        }
+    }
 }
 
 /// Resume the CPU of gdbstub thread `thread`, stopped at the breakpoint at
@@ -369,6 +395,76 @@ fn symbol_address(file: &object::File<'_>, path: &str, kind: SymbolKind) -> Resu
 mod tests
 {
     use super::*;
+
+    /// A gdbstub on `listener` that answers the state query and the
+    /// breakpoint and then, to the continue, replies `W00` and closes its
+    /// socket: a QEMU that ends while the kill waits for its stop.
+    fn ending_stub(listener: std::os::unix::net::UnixListener) -> thread::JoinHandle<()>
+    {
+        use std::io::{Read as _, Write as _};
+        thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut reader = gdb_rsp::frame::PacketReader::<{ gdb_rsp::PACKET_SIZE }>::new();
+            let mut byte = [0u8; 1];
+            while s.read(&mut byte).unwrap() == 1
+            {
+                let Some(gdb_rsp::frame::Event::Packet(body)) = reader.push(byte[0])
+                else
+                {
+                    continue;
+                };
+                let reply: &[u8] = match body.first()
+                {
+                    Some(b'?') => b"S05",
+                    Some(b'Z') => b"OK",
+                    _ => b"W00",
+                };
+                s.write_all(b"+").unwrap();
+                s.write_all(&crate::qemu_gdb::frame(reply).unwrap())
+                    .unwrap();
+                if reply == b"W00"
+                {
+                    return;
+                }
+            }
+        })
+    }
+
+    // Defect caught: a VM that ends while the kill waits for the
+    // breakpoint's stop reported with no word of the step: the error names
+    // the continue and the gdbstub's last reply, whether the socket closed
+    // before the reply's acknowledgement or after it.
+    #[test]
+    fn a_vm_that_ends_before_the_stop_is_reported_at_the_continue()
+    {
+        let dir = crate::socket_dir::SocketDir::create().unwrap();
+        let sock = dir.socket("ending.gdb").unwrap();
+        let stub = ending_stub(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+        let function = Function {
+            address: 0x1000,
+            code: vec![0; CODE_CHECK_BYTES],
+        };
+        let Err(err) = act_at_breakpoint(
+            Arch::X86_64,
+            &sock,
+            0,
+            &function,
+            Take::Any,
+            Act::Kill,
+            || (),
+        )
+        else
+        {
+            panic!("the kill passed on a VM that ended");
+        };
+        let report = format!("{err:#}");
+        assert!(
+            report.starts_with("continuing the VM to stop 1 at 0x1000"),
+            "{report}"
+        );
+        assert!(report.contains("W00"), "{report}");
+        stub.join().unwrap();
+    }
 
     // Defect caught: a kill that must miss memmgr's main thread taking a
     // stop whose stack lies outside the receive threads' zone, or missing

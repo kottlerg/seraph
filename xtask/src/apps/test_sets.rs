@@ -561,6 +561,11 @@ fn fixtures_set(signing: &Signing<'_>, body: &[u8], leader: &[u8]) -> Result<Pac
     let leader_exec = format!("bin/{}", catalogue::LEADER_ENTRY);
     let mut leader_entry = entry(catalogue::LEADER_ENTRY, &leader_exec, Presents::None);
     leader_entry.entry.hidden = true;
+    leader_entry.requests = Requests {
+        storage: true,
+        settings: true,
+        ..Requests::NONE
+    };
     let second_exec = format!("bin/{}", catalogue::SECOND_ENTRY);
     // The interpreter precedes the app whose entry names it.
     let specs = [
@@ -591,7 +596,7 @@ fn fixtures_set(signing: &Signing<'_>, body: &[u8], leader: &[u8]) -> Result<Pac
         ),
         test_app(
             catalogue::LEADER_APP,
-            &[],
+            &[catalogue::LEADER_GROUP],
             &[leader_entry],
             vec![
                 program(&leader_exec, leader),
@@ -683,9 +688,14 @@ fn pattern(len: usize, seed: u8) -> Vec<u8>
         .collect()
 }
 
+/// The group the programs set's declaring apps name, which an entry holds
+/// only when it declares `storage`.
+const SHARED_GROUP: &str = "test.seraph.declares.shared";
+
 /// The asks and declarations of the programs set's test apps: each app's
-/// identifier, its entry's name, and what the entry requests.
-const REQUESTERS: [(&str, &str, Requests); 7] = [
+/// identifier, its entry's name, and what the entry requests; an app that
+/// declares names [`SHARED_GROUP`].
+const REQUESTERS: [(&str, &str, Requests); 10] = [
     ("test.seraph.asks.none", "none", Requests::NONE),
     (
         "test.seraph.asks.files",
@@ -729,10 +739,34 @@ const REQUESTERS: [(&str, &str, Requests); 7] = [
         },
     ),
     (
+        "test.seraph.asks.home",
+        "home",
+        Requests {
+            asks: Some("home"),
+            ..Requests::NONE
+        },
+    ),
+    (
+        "test.seraph.asks.commands",
+        "commands",
+        Requests {
+            asks: Some("commands runtime"),
+            ..Requests::NONE
+        },
+    ),
+    (
         "test.seraph.declares.storage",
         "storage",
         Requests {
             storage: true,
+            settings: true,
+            ..Requests::NONE
+        },
+    ),
+    (
+        "test.seraph.declares.settings",
+        "settings",
+        Requests {
             settings: true,
             ..Requests::NONE
         },
@@ -849,7 +883,15 @@ fn programs_set(signing: &Signing<'_>, body: &[u8]) -> Result<PackedSet>
         let mut requester = entry(name, &exec, Presents::Terminal);
         requester.entry.callers = Callers::Leader;
         requester.requests = requests;
-        let spec = test_app(identifier, &[], &[requester], vec![program(&exec, body)]);
+        let groups: &[&str] = if requests.storage || requests.settings
+        {
+            &[SHARED_GROUP]
+        }
+        else
+        {
+            &[]
+        };
+        let spec = test_app(identifier, groups, &[requester], vec![program(&exec, body)]);
         let (packed, _) = signing.pack_in(&spec, &super::NoInterpreters)?;
         set.push(packed, signing.pin);
     }

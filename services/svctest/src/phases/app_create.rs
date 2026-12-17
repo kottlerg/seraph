@@ -44,9 +44,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use svctest_fixtures::apps::{
-    APP_FIXTURES, AppDefect, HIDDEN_APP, HIDDEN_ENTRY, IDENTITY_APP, IDENTITY_ENTRY,
-    INTERPRETER_APP, INTERPRETER_ENTRY, PREFIXED_APP, PREFIXED_ENTRY, SCRIPT_APP, SCRIPT_ENTRY,
-    SECOND_APP, SECOND_ENTRY, SECOND_PROGRAM, SHOWN_ENTRY, needs_fixture_chain,
+    APP_FIXTURES, AppDefect, HIDDEN_APP, HIDDEN_ENTRY, HIDDEN_EXEC, IDENTITY_APP, IDENTITY_ENTRY,
+    IDENTITY_EXEC, INTERPRETER_APP, INTERPRETER_ENTRY, INTERPRETER_EXEC, PREFIXED_APP,
+    PREFIXED_ENTRY, SCRIPT_APP, SCRIPT_ENTRY, SECOND_APP, SECOND_ENTRY, SECOND_EXEC,
+    SECOND_PROGRAM, SHOWN_ENTRY, needs_fixture_chain,
 };
 
 use super::app_read::{App, DIRECTORY_RIGHTS, directory_path, evict_seal_cache, fixtures_set, row};
@@ -539,7 +540,13 @@ fn job_control_handle(apps: &Apps, host: &Host)
         &launch.app,
         &launch.target(),
         (0, None, None),
-        &["app", "identity", IDENTITY_APP, IDENTITY_ENTRY],
+        &[
+            "app",
+            "identity",
+            IDENTITY_APP,
+            IDENTITY_ENTRY,
+            IDENTITY_EXEC,
+        ],
     );
     let what = "the job-controlled identity app";
     let launcher = created(&reply, what);
@@ -953,7 +960,13 @@ fn identity_app(apps: &Apps, host: &Host)
         &launch.app,
         &launch.target(),
         (0, None, None),
-        &["app", "identity", IDENTITY_APP, IDENTITY_ENTRY],
+        &[
+            "app",
+            "identity",
+            IDENTITY_APP,
+            IDENTITY_ENTRY,
+            IDENTITY_EXEC,
+        ],
     );
     let handle = created(&reply, "the identity app");
     expect_identity(
@@ -1167,6 +1180,7 @@ fn interpreted_entry(apps: &Apps, host: &Host)
             "identity",
             SCRIPT_APP,
             SCRIPT_ENTRY,
+            INTERPRETER_EXEC,
             INTERPRETER_APP,
             INTERPRETER_ENTRY,
         ],
@@ -1239,7 +1253,14 @@ fn own_program(apps: &Apps, host: &Host)
         (
             SECOND_PROGRAM,
             &started,
-            &["app", "identity", SECOND_APP, SECOND_ENTRY, "own"][..],
+            &[
+                "app",
+                "identity",
+                SECOND_APP,
+                SECOND_ENTRY,
+                SECOND_PROGRAM,
+                "own",
+            ][..],
         ),
         (UNLISTED, &not_listed, &[][..]),
         (store::MANIFEST, &not_listed, &[][..]),
@@ -1281,7 +1302,7 @@ fn view_tree_creates(apps: &Apps, leader: &JobLeader, host: &Host)
         (leader.app_tree(SECOND_APP, PHASE), None),
         &second.target(),
         (0, None),
-        &["app", "identity", SECOND_APP, SECOND_ENTRY],
+        &["app", "identity", SECOND_APP, SECOND_ENTRY, SECOND_EXEC],
     );
     run(&reply, what);
 
@@ -1329,6 +1350,7 @@ fn view_tree_creates(apps: &Apps, leader: &JobLeader, host: &Host)
             "identity",
             SCRIPT_APP,
             SCRIPT_ENTRY,
+            INTERPRETER_EXEC,
             INTERPRETER_APP,
             INTERPRETER_ENTRY,
         ],
@@ -1380,7 +1402,7 @@ fn hidden_entry(apps: &Apps, host: &Host)
     ];
     let mut own_app = creates.to_vec();
     own_app.push(&started);
-    own_app.extend_from_slice(&["app", "identity", HIDDEN_APP, HIDDEN_ENTRY]);
+    own_app.extend_from_slice(&["app", "identity", HIDDEN_APP, HIDDEN_ENTRY, HIDDEN_EXEC]);
     let shown = Launch {
         entry: SHOWN_ENTRY,
         ..hidden
@@ -1717,7 +1739,16 @@ fn expect_fixture(
     {
         AppDefect::BelowFloor =>
         {
-            let args = ["app", "identity", launch.identifier, launch.entry];
+            // A refusal fixture's one entry runs `bin/<entry>` (xtask's
+            // `fixture_exec`).
+            let exec = format!("bin/{}", launch.entry);
+            let args = [
+                "app",
+                "identity",
+                launch.identifier,
+                launch.entry,
+                exec.as_str(),
+            ];
             match loaded
             {
                 Loaded::Run => run(

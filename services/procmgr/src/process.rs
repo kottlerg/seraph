@@ -668,6 +668,36 @@ fn copy_all_into_child<const N: usize>(child_cspace: u64, caps: [(u64, u64); N])
 
 // ── Result type ─────────────────────────────────────────────────────────────
 
+/// The executable a child an app's entry made runs, which its `ProcessInfo`
+/// names (`process_abi::ProcessInfo::exec_name`): the identifier of the app
+/// whose seal lists it and its seal path there
+/// (`crate::app_create::LoadedApp::exec_name`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ExecName<'a>
+{
+    pub identifier: &'a [u8],
+    pub path: &'a [u8],
+}
+
+impl ExecName<'_>
+{
+    /// No executable name: a child no app's entry made.
+    pub const NONE: Self = ExecName {
+        identifier: &[],
+        path: &[],
+    };
+}
+
+/// The binary a create loads (`create_process_from_bytes`): the key that
+/// names it by its verified body, which the child's entry keeps, and the
+/// executable its `ProcessInfo` names.
+#[derive(Clone, Copy)]
+pub struct Image<'a>
+{
+    pub key: &'a ImageKey,
+    pub exec: ExecName<'a>,
+}
+
 /// Result of a successful process creation call.
 pub struct CreateResult
 {
@@ -1554,7 +1584,8 @@ impl ChildInfoCaps
 }
 
 /// Populate a `ProcessInfo` page for a child process and map it read-only,
-/// with the argv/env region after it when `argv_env` carries any bytes.
+/// with the argv/env region after it when `argv_env` carries any bytes, and
+/// the executable name `exec` of a child an app's entry made.
 ///
 /// Installs the creator endpoint cap (if any) and the procmgr service
 /// endpoint into the child `CSpace` and records their slots in the child's
@@ -1569,6 +1600,9 @@ impl ChildInfoCaps
 /// # Errors
 /// `procmgr_errors::LIMIT` when the max of the child's budget node or of an
 /// ancestor refuses the page or the argv/env region's page tables;
+/// `procmgr_errors::INVALID_ARGUMENT` when `exec` names a half of the
+/// executable name and not the other, or one past `ProcessInfo`'s bounds,
+/// which no checked seal path or identifier is;
 /// `procmgr_errors::OUT_OF_MEMORY` when the page's allocation, its
 /// mapping, a capability derivation or copy into the child, or the
 /// argv/env region's funding or mapping fails otherwise: every create label
@@ -1609,6 +1643,7 @@ unsafe fn populate_child_info(
     sched: &ChildSched,
     layout: &ProcessLayout,
     restore_sp: u64,
+    exec: &ExecName<'_>,
 ) -> Result<ChildInfoCaps, u64>
 {
     // Guarded from allocation: every early `Err` below deletes the slot.
@@ -1840,6 +1875,11 @@ unsafe fn populate_child_info(
     // stack pointer for a restored one, where its main thread starts
     // (docs/checkpoint-restore.md § Restore entry and handle rebinding).
     pi.restore_sp = restore_sp;
+    // The executable of a child an app's entry made; zero for any other.
+    if *exec != ExecName::NONE && !pi.set_exec_name(exec.identifier, exec.path)
+    {
+        return Err(procmgr_errors::INVALID_ARGUMENT);
+    }
     // The pager fields stay zero here: `finalize_creation` writes them only
     // once the pager binding has taken effect (`advertise_pager`).
 
@@ -3198,10 +3238,96 @@ impl<'a> ServedBody<'a>
     }
 }
 
+/// Prepare the TLS block of a child's main thread: none for an image with
+/// no TLS template, the checkpoint's block for a restore from `restore`,
+/// and otherwise a copy of the template `tls_seg` places in `module_bytes`,
+/// with the `.tdata`-targeting relocations of `rela_bytes` re-applied to it
+/// at `bias`. Kept out of [`create_process_from_bytes`], whose frame would
+/// otherwise hold each branch's temporaries beside its own and pass the
+/// stack-size threshold.
+///
+/// # Errors
+/// `INVALID_ELF` for a template outside the file;
+/// [`prepare_main_tls_restored`]'s and [`prepare_main_tls_from_bytes`]'s
+/// codes.
+///
+/// # Safety
+/// As [`prepare_main_tls_from_bytes`]'s: `child_aspace`, the second of the
+/// pair, must name a child's address space, never procmgr's own.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is a distinct creation input one of the three branches reads, as \
+              prepare_main_tls_from_bytes's are"
+)]
+unsafe fn main_thread_tls(
+    (self_aspace, child_aspace): (u64, u64),
+    tls_template: &ChildTlsTemplate,
+    tls_seg: Option<elf::TlsSegment>,
+    (module_bytes, rela_bytes, bias): (&[u8], Option<&[u8]>, u64),
+    child_memmgr_send: u64,
+    ipc_buf: *mut u64,
+    layout: &ProcessLayout,
+    restore: Option<&crate::restore::Source>,
+) -> Result<MainTls, u64>
+{
+    let machine = crate::arch::current::EXPECTED_ELF_MACHINE;
+    if tls_template.memsz == 0
+    {
+        Ok(MainTls::default())
+    }
+    else if let Some(source) = restore
+    {
+        // SAFETY: the caller's contract covers `child_aspace`.
+        unsafe {
+            prepare_main_tls_restored(
+                self_aspace,
+                child_aspace,
+                tls_template,
+                child_memmgr_send,
+                ipc_buf,
+                layout,
+                |block| source.fill(layout.tls_base, block),
+            )
+        }
+    }
+    else if let Some(seg) = tls_seg
+        && let Some(tdata) = file_range(module_bytes, seg.offset, seg.filesz)
+    {
+        // SAFETY: the caller's contract covers `child_aspace`.
+        unsafe {
+            prepare_main_tls_from_bytes(
+                self_aspace,
+                child_aspace,
+                tls_template,
+                tdata,
+                child_memmgr_send,
+                ipc_buf,
+                layout,
+                |template| {
+                    // Re-apply the .tdata-targeting relocations to this
+                    // independent copy; the image copy was relocated (and
+                    // counted) during segment loading.
+                    if let Some(table) = rela_bytes
+                    {
+                        let _ =
+                            elf::apply_relative_relocs(table, machine, bias, seg.vaddr, template);
+                    }
+                },
+            )
+        }
+    }
+    else
+    {
+        // A TLS template outside the file.
+        Err(procmgr_errors::INVALID_ELF)
+    }
+}
+
 /// Create a process from an in-memory ELF byte slice (suspended).
 ///
-/// `image_key` names the binary by its verified body, which the child's
-/// entry keeps. Under [`Sharing::Shared`], a demand-paged child attaches its segments
+/// `binary` names the binary by its verified body, which the child's
+/// entry keeps, and the executable of a child an app's entry made, which
+/// its `ProcessInfo` names. Under [`Sharing::Shared`], a demand-paged child attaches its segments
 /// that are not writable shared from the binary's image object
 /// ([`share_image`]), and has its writable segments loaded private; any
 /// other child, or one whose object cannot be had, has every segment loaded
@@ -3247,7 +3373,7 @@ pub fn create_process_from_bytes(
     deaths: &Mutex<DeathSet>,
     parent_relay_cap: u64,
     sched: ChildSched,
-    image_key: &ImageKey,
+    binary: &Image<'_>,
     sharing: Sharing,
     restore: Option<&crate::restore::Source>,
     ipc_buf: *mut u64,
@@ -3328,7 +3454,7 @@ pub fn create_process_from_bytes(
         None => choose_child_layout(),
         Some(source) =>
         {
-            restored_layout(source.layout(), image_key, &segments, bias, &tls_template)?
+            restored_layout(source.layout(), binary.key, &segments, bias, &tls_template)?
         }
     };
 
@@ -3356,7 +3482,7 @@ pub fn create_process_from_bytes(
         &segments,
         module_bytes,
         bias,
-        (sharing == Sharing::Shared).then_some(image_key),
+        (sharing == Sharing::Shared).then_some(binary.key),
         universals.paging,
         ipc_buf,
     );
@@ -3491,58 +3617,21 @@ pub fn create_process_from_bytes(
         return Err(procmgr_errors::INVALID_ELF);
     }
 
-    // One `?` for every arm keeps this frame under the stack threshold.
-    let main_tls = if tls_template.memsz == 0
-    {
-        Ok(MainTls::default())
-    }
-    else if let Some(source) = restore
-    {
-        // SAFETY: `child_aspace` is the fresh address space
-        // `create_child_kernel_objects` retyped for this child above.
-        unsafe {
-            prepare_main_tls_restored(
-                self_aspace,
-                child_aspace,
-                &tls_template,
-                child_memmgr_send,
-                ipc_buf,
-                &layout,
-                |block| source.fill(layout.tls_base, block),
-            )
-        }
-    }
-    else if let Some(seg) = tls_seg
-        && let Some(tdata) = file_range(module_bytes, seg.offset, seg.filesz)
-    {
-        // SAFETY: `child_aspace` is the fresh address space
-        // `create_child_kernel_objects` retyped for this child above.
-        unsafe {
-            prepare_main_tls_from_bytes(
-                self_aspace,
-                child_aspace,
-                &tls_template,
-                tdata,
-                child_memmgr_send,
-                ipc_buf,
-                &layout,
-                |template| {
-                    // Re-apply the .tdata-targeting relocations to this
-                    // independent copy; the image copy was relocated (and
-                    // counted) during segment loading.
-                    if let Some(table) = rela_bytes
-                    {
-                        let _ =
-                            elf::apply_relative_relocs(table, machine, bias, seg.vaddr, template);
-                    }
-                },
-            )
-        }
-    }
-    else
-    {
-        // A TLS template outside the file.
-        Err(procmgr_errors::INVALID_ELF)
+    // The main thread's TLS is prepared in `main_thread_tls`, which keeps its
+    // branches' temporaries out of this frame.
+    // SAFETY: `child_aspace` is the fresh address space
+    // `create_child_kernel_objects` retyped for this child above.
+    let main_tls = unsafe {
+        main_thread_tls(
+            (self_aspace, child_aspace),
+            &tls_template,
+            tls_seg,
+            (module_bytes, rela_bytes, bias),
+            child_memmgr_send,
+            ipc_buf,
+            &layout,
+            restore,
+        )
     }?;
 
     let main_tls_memory = CapGuard::new(main_tls.memory_cap);
@@ -3567,6 +3656,7 @@ pub fn create_process_from_bytes(
             &sched,
             &layout,
             restore.map_or(0, |source| source.layout().checkpoint.restore_sp),
+            &binary.exec,
         )
     }?;
     // SAFETY: `child_aspace` is the fresh address space
@@ -3624,7 +3714,7 @@ pub fn create_process_from_bytes(
         sched,
         image,
         shared.as_ref().map_or(0, |s| s.object.id()),
-        *image_key,
+        *binary.key,
         ipc_buf,
         &layout,
         self_aspace,

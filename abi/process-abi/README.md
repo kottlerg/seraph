@@ -50,7 +50,7 @@ The struct MUST be `#[repr(C)]` with stable layout. The process MUST check
 The authoritative field list, with per-field doc comments and exact order, is
 [`src/lib.rs`](src/lib.rs) (`struct ProcessInfo`). This README summarises the
 field groups rather than mirroring every field, so the two cannot drift. As of
-`PROCESS_ABI_VERSION` 28 the groups are (every `*_cap` field a `u64` capability
+`PROCESS_ABI_VERSION` 29 the groups are (every `*_cap` field a `u64` capability
 handle):
 
 - **Process identity** — `version`, `self_thread_cap`, `self_aspace_cap`,
@@ -108,6 +108,13 @@ handle):
   entry by its whole name. The view's root and working directory arrive in the **Namespace**
   fields. Zero and empty in any other process
   ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 50).
+- **Executable name** (v29) — `exec_identifier_len`, `exec_path_len`, `exec_identifier`,
+  `exec_path`: in a process an app's entry made, the executable procmgr loaded, named by the
+  identifier of the app whose seal lists it (the interpreter's for an interpreted entry, the
+  creator's for a program of the creator's own app), up to `EXEC_IDENTIFIER_MAX` (255) bytes, and
+  its seal path there, up to `EXEC_PATH_MAX` (255) bytes, the seal format's bounds.
+  `ProcessInfo::exec_name` reads both; empty in any other process
+  ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 39).
 
 Every cap field names a `CSpace` slot (`0` = absent); `*_vaddr` / size / count
 fields are plain values.

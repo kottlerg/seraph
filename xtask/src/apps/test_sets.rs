@@ -31,7 +31,9 @@ use std::path::Path;
 use objsig::app::{Callers, Presents, Seal};
 use objsig::enrol::Pin;
 use objsig::{Role, RoleSet};
-use svctest_fixtures::apps::{self as catalogue, AppDefect, AppFixture, TestSet};
+use svctest_fixtures::apps::{
+    self as catalogue, AppDefect, AppFixture, HIDDEN_EXEC, INTERPRETER_EXEC, SECOND_EXEC, TestSet,
+};
 
 use super::{
     APP_SET_SEQUENCE, AppSpec, EntrySpec, FileSpec, Interpreters, Layout, Packed, Row, Triple,
@@ -573,7 +575,11 @@ fn fixtures_set(signing: &Signing<'_>, body: &[u8], leader: &[u8]) -> Result<Pac
         pin: signing.pin,
         apps: BTreeMap::new(),
     };
-    let mut interp_run = entry(catalogue::INTERPRETER_ENTRY, "bin/interp", Presents::None);
+    let mut interp_run = entry(
+        catalogue::INTERPRETER_ENTRY,
+        INTERPRETER_EXEC,
+        Presents::None,
+    );
     interp_run.entry.interpreter = true;
     let mut script = entry(catalogue::SCRIPT_ENTRY, "bin/script", Presents::None);
     script.entry.interpreted = Some(Triple {
@@ -581,7 +587,7 @@ fn fixtures_set(signing: &Signing<'_>, body: &[u8], leader: &[u8]) -> Result<Pac
         identifier: catalogue::INTERPRETER_APP.to_owned(),
         entry: catalogue::INTERPRETER_ENTRY.to_owned(),
     });
-    let mut hidden = entry(catalogue::HIDDEN_ENTRY, "bin/hidden", Presents::None);
+    let mut hidden = entry(catalogue::HIDDEN_ENTRY, HIDDEN_EXEC, Presents::None);
     hidden.entry.hidden = true;
     let leader_exec = format!("bin/{}", catalogue::LEADER_ENTRY);
     let mut leader_entry = entry(catalogue::LEADER_ENTRY, &leader_exec, Presents::None);
@@ -591,7 +597,6 @@ fn fixtures_set(signing: &Signing<'_>, body: &[u8], leader: &[u8]) -> Result<Pac
         settings: true,
         ..Requests::NONE
     };
-    let second_exec = format!("bin/{}", catalogue::SECOND_ENTRY);
     // The interpreter precedes the app whose entry names it.
     let specs = [
         one_entry_app(catalogue::IDENTITY_APP, catalogue::IDENTITY_ENTRY, body),
@@ -634,9 +639,9 @@ fn fixtures_set(signing: &Signing<'_>, body: &[u8], leader: &[u8]) -> Result<Pac
         test_app(
             catalogue::SECOND_APP,
             &[],
-            &[entry(catalogue::SECOND_ENTRY, &second_exec, Presents::None)],
+            &[entry(catalogue::SECOND_ENTRY, SECOND_EXEC, Presents::None)],
             vec![
-                program(&second_exec, body),
+                program(SECOND_EXEC, body),
                 program(catalogue::SECOND_PROGRAM, body),
             ],
         ),

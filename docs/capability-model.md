@@ -1079,14 +1079,14 @@ the bracketed Read only when the Memory cap it is retyped from carries `Phys`
 and a freshly created CSpace capability carries no Revoke right.
 
 The new capability is a derivation root, except that the endpoint and notification creates take an
-optional anchor, an Endpoint capability of the caller: with one, the new capability is created as
-a child of the anchor, so a revoke of the anchor or of an ancestor of it frees the new object with
-every capability made from it (§ Revocation), unless a wait set still holds it as a member
-(§ Per-session endpoint pattern). The anchor needs no right, as a derivation's source
-needs none, and changes neither the object's funding nor the new capability's rights. A server
-uses it to tie an object it creates for a session to the session's revoke (§ Per-session endpoint
-pattern). The call, its refusals, and why only an Endpoint anchors are in
-[syscalls.md](../core/kernel/docs/syscalls.md#sys_cap_create_endpoint-7) and
+optional anchor, an Endpoint capability of the caller: with one, the new capability is created as a
+child of the anchor, so a revoke of the anchor or of an ancestor of it frees the new object with
+every capability made from it (§ Revocation), and the object leaves any wait set it is a member of,
+since a member holds no reference on its source (§ Per-session endpoint pattern). The anchor needs
+no right, as a derivation's source needs none, and changes neither the object's funding nor the new
+capability's rights. A server uses it to tie an object it creates for a session to the session's
+revoke (§ Per-session endpoint pattern). The call, its refusals, and why only an Endpoint anchors
+are in [syscalls.md](../core/kernel/docs/syscalls.md#sys_cap_create_endpoint-7) and
 [capability-internals.md](../core/kernel/docs/capability-internals.md#anchored-creation)
 § Anchored Creation.
 

@@ -910,18 +910,17 @@ Structure). The kernel rounds it up to its size class: the 128-byte bin up to 22
 one. With a non-zero `anchor` it is created as a child of the anchor in the derivation tree, so a
 `SYS_CAP_REVOKE` of the anchor or of any ancestor of it frees the new capability, every copy and
 derivation of it in every CSpace, and the object, whose bytes `memory_cap` funds and gets back as
-without an anchor. A wait-set membership is not a capability: an object the revoke reaches while it
-is a member of a wait set is freed only once the member is removed, which takes a capability to it,
-or the wait set is freed (`SYS_WAIT_SET_REMOVE`). The anchor must be an Endpoint capability in the
-caller's CSpace and needs no right, as `SYS_CAP_DERIVE`'s source needs none; the new capability's
-rights are the creation rights above, not narrowed by the anchor's. The anchor is resolved before
-anything is carved, so a stale, null, or non-Endpoint anchor fails with `InvalidCapability` and
-debits nothing. It is revalidated under the derivation lock before the new slot is linked beneath
-it, as `SYS_CAP_DERIVE` revalidates its source: an anchor freed meanwhile fails with
-`InvalidCapability`, and one with a `SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, IPC capability transfer, or
-range split in flight with `InvalidState`. A refused call leaves no object, no slot, and no debit.
-Only this call and `SYS_CAP_CREATE_NOTIFICATION` take an anchor
-([capability-internals.md](capability-internals.md) § Anchored Creation).
+without an anchor. A wait-set membership holds no reference on its source, so an object the revoke
+frees while it is a member of a wait set leaves the set as it is freed (`SYS_WAIT_SET_ADD`). The
+anchor must be an Endpoint capability in the caller's CSpace and needs no right, as
+`SYS_CAP_DERIVE`'s source needs none; the new capability's rights are the creation rights above, not
+narrowed by the anchor's. The anchor is resolved before anything is carved, so a stale, null, or
+non-Endpoint anchor fails with `InvalidCapability` and debits nothing. It is revalidated under the
+derivation lock before the new slot is linked beneath it, as `SYS_CAP_DERIVE` revalidates its
+source: an anchor freed meanwhile fails with `InvalidCapability`, and one with a `SYS_CAP_REVOKE`,
+`SYS_CAP_MOVE`, IPC capability transfer, or range split in flight with `InvalidState`. A refused
+call leaves no object, no slot, and no debit. Only this call and `SYS_CAP_CREATE_NOTIFICATION` take
+an anchor ([capability-internals.md](capability-internals.md) § Anchored Creation).
 
 **Capability requirement:** `memory_cap` must have Retype rights; a non-zero `anchor` must be an
 Endpoint capability, of any rights.

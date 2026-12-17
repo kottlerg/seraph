@@ -10,7 +10,8 @@
 //! status, ingesting the (slot table, history ring) payload along the
 //! way into logd's [`SlotTable`], then releases init-logd with
 //! `log_labels::HANDOVER_RELEASE`. A release init-logd defers (a name
-//! changed after its slot was sent) sends logd back to pulling.
+//! changed after its slot was sent, or its history holds an entry the drain
+//! has not sent) sends logd back to pulling.
 //!
 //! The wire contract (reply, chunk-kind, and release-status codes, and
 //! the chunk decoder) lives in [`logd_codec::handover`], shared with

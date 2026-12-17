@@ -321,7 +321,9 @@ there is written to the console and pushed to the history ring after the drain h
 no chunk of that drain carries it. The release is deferred for it the same way: while the ring holds
 an entry the drain has not sent (`HistoryRing::unread`), init-logd answers `RELEASE_PENDING`, and
 the further drain sends the entry before its `DONE`. Every line init-logd takes before the release
-it acknowledges is therefore in the history real-logd serves, short of the bound below.
+it acknowledges is therefore in the history real-logd serves, except an entry the ring drops before
+the drain sends it (§ `LINE`), an entry whose chunk a failed pull carried (§ Failure modes), and
+the lines of a release the bound below forces.
 
 Init-logd defers at most `MAX_RELEASE_DEFERRALS` (8) releases, for names and entries together, and
 acknowledges the next one whatever is pending, so a sender that keeps renaming itself or logging

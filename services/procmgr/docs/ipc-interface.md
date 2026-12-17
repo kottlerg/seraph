@@ -3078,7 +3078,7 @@ procmgr returns the set's frames to memmgr.
 Read the scope the sender's own process tree gives a root, and the root's label
 ([docs/signing.md](../../../docs/signing.md) § Scopes). A view service asks it of the root of each
 row its sets list, and composes no row of a root its tree does not trust
-([services/viewd/docs/composition.md](../../viewd/docs/composition.md)).
+([services/viewd/docs/view.md](../../viewd/docs/view.md) § Composition).
 
 | Field | Meaning |
 |---|---|
@@ -3109,6 +3109,7 @@ no reply names `TRUST_SCOPE_OWNER` (4).
 |---|---|---|
 | 4 | `INVALID_BADGE` | No live process carries the badge |
 | 13 | `UNAUTHORIZED` | The sender's signature policy does not hold the app role |
+| 18 | `SIGNATURE_REFUSED` | The sender's tree's set no longer reads as one set, which a set `TRUST_EXTEND` built always does |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request: another badge kind, not eight data words, or a cap |
 
 ### Label 32: `MAKE_PRIVATE`

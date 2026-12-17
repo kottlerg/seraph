@@ -4,7 +4,7 @@
 // services/viewd/compose/src/lib.rs
 
 //! The view service's composition of a session's sets, as pure host-tested
-//! logic (`services/viewd/docs/composition.md`).
+//! logic (`services/viewd/docs/view.md` § Composition).
 //!
 //! A [`Composer`] takes the rows of the session's sets in the profile's
 //! order and [`Composer::finish`] makes the [`View`]: the apps `/apps` lists

@@ -641,7 +641,10 @@ const SCRIPT: &[u8] = b"#!test.seraph.interp run\nexit 0\n";
 /// The composition set: an app exporting the command name the identity app
 /// exports in the fixtures set, and a row naming the identity app's
 /// identifier and seal under another root pin, with that seal's directory
-/// in this set's store.
+/// in this set's store. That pin is the machine test root's when the
+/// identity holds one, which a session given the test statement trusts, so
+/// the row reaches the first-root rule; otherwise [`other_pin`], whose row
+/// the view service refuses as of a root its tree does not trust.
 ///
 /// # Errors
 ///
@@ -658,7 +661,11 @@ fn composition_set(signing: &Signing<'_>, body: &[u8], fixtures: &PackedSet) -> 
         .find(|packed| packed.identifier == catalogue::IDENTITY_APP)
         .context("the fixtures set holds the identity app")?
         .clone();
-    set.push(identity, other_pin());
+    let second = signing
+        .signer
+        .machine_root_key()
+        .map_or_else(other_pin, objsig::enrol::pin);
+    set.push(identity, second);
     Ok(set)
 }
 

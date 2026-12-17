@@ -914,8 +914,10 @@ node reached through the first answers `NS_STAT` within 5 s, and `HOLD_ROOTS` of
 replies `NO_SESSION`. A session of the `composed` profile, whose sets are the image set and both of
 the services layer's test sets, has the view service log the clash of the command name `identity`,
 which the fixtures set's identity app and the composition set's twin both export, and the
-composition set's row of the identity app under a second root refused, read through `caps[6]` within
-5 s; its `/commands` lists `test.seraph.identity:identity` and
+composition set's row of the identity app under another root refused, read through `caps[6]` within
+5 s: as a second root when the test statement is staged, since the row's pin is then the machine
+test root's, which the session's tree trusts, and as of a root the session does not trust
+otherwise; its `/commands` lists `test.seraph.identity:identity` and
 `test.seraph.composition.twin:identity` and not `identity`, and a lookup of
 `/apps/test.seraph.identity` asking `READ` and `EXEC` alone, and of `/settings/test.seraph.identity`
 asking `WRITE` alone, is answered. A session of the `app-leader` profile is led by the hidden entry

@@ -36,7 +36,8 @@ use objsig::store::ANCHOR_LEN;
 use objsig::{AnchorSet, Role, RoleSet};
 use process_table::app_read::{APP_REQUEST_DEADLINE_MS, Deadline};
 use process_table::trust_sets::{
-    HeldRun, IndexRecord, STATEMENT_PATH_MAX, TrustPlace, TrustRefusal, install_path, trust_place,
+    HeldRun, IndexRecord, STATEMENT_PATH_MAX, TrustRefusal, install_path, takes_trust_file,
+    trust_refusal,
 };
 use std::os::seraph::{ReservedRange, reserve_pages, unreserve_pages};
 use std::sync::{Mutex, PoisonError};
@@ -176,26 +177,6 @@ fn mint(ctx: &ProcmgrCtx, kind: Kind, rights: Rights, id: u64, cap_rights: u64)
         .map_err(|_| procmgr_errors::OUT_OF_MEMORY)
 }
 
-/// The record id of the verified-index handle `cap`, a cap a request
-/// carried.
-///
-/// # Errors
-/// `INVALID_ARGUMENT` for a cap that is no handle on procmgr's endpoint;
-/// `INVALID_BADGE` for a handle of another kind.
-fn index_id(ctx: &ProcmgrCtx, cap: u64) -> Result<u64, u64>
-{
-    let badge =
-        crate::view_install::handle_badge(ctx, cap).ok_or(procmgr_errors::INVALID_ARGUMENT)?;
-    if badge.kind() == procmgr_labels::VERIFIED_INDEX
-    {
-        Ok(badge.identity())
-    }
-    else
-    {
-        Err(procmgr_errors::INVALID_BADGE)
-    }
-}
-
 /// The record id of the open verified-index handle `cap` names, checked
 /// before the request that carries it is admitted
 /// (services/procmgr/docs/ipc-interface.md § Requests that wait on a sender's
@@ -204,18 +185,14 @@ fn index_id(ctx: &ProcmgrCtx, cap: u64) -> Result<u64, u64>
 /// `INVALID_BADGE` when the request reads its record.
 ///
 /// # Errors
-/// [`index_id`]'s codes; `INVALID_BADGE` for a closed handle.
+/// `INVALID_ARGUMENT` for a cap that is no handle on procmgr's endpoint;
+/// then the table's checks (`TrustSets::open_handle`): `INVALID_BADGE` for
+/// a handle of another kind or a closed one.
 fn open_index_id(ctx: &ProcmgrCtx, cap: u64) -> Result<u64, u64>
 {
-    let id = index_id(ctx, cap)?;
-    if ctx.tables.lock().table.trust().index(id).is_some()
-    {
-        Ok(id)
-    }
-    else
-    {
-        Err(procmgr_errors::INVALID_BADGE)
-    }
+    let badge =
+        crate::view_install::handle_badge(ctx, cap).ok_or(procmgr_errors::INVALID_ARGUMENT)?;
+    ctx.tables.lock().table.trust().open_handle(badge)
 }
 
 /// The parsed statement index a handle's run holds: its object's body.
@@ -842,10 +819,12 @@ fn record_set(
 }
 
 /// The roots of the set the handle `id`'s machine trust directory gives:
-/// each trust file `trust/<name>` its index names, read on `account` and
+/// each trust file `trust/<name>` its index names
+/// (`process_table::trust_sets::takes_trust_file`), read on `account` and
 /// verified as [`read_member`] does, its root taken
 /// (`objsig::parse_trust_file`), sorted by key id and checked as one set
-/// (`objsig::AnchorSet::parse`) against the handle's count.
+/// (`objsig::AnchorSet::parse`) against the handle's count, objsig's
+/// refusals answered as `process_table::trust_sets::trust_refusal` maps them.
 ///
 /// # Errors
 /// `LIMIT` for more trust files than the handle's count or
@@ -865,25 +844,13 @@ fn set_roots(
         let mut picked = Vec::new();
         for entry in statement.index.entries()
         {
-            match trust_place(entry.name)
+            if takes_trust_file(entry.name, picked.len(), record.machine_count)?
             {
-                TrustPlace::Outside =>
-                {}
-                TrustPlace::Deeper => return Err(procmgr_errors::TRUST_REFUSED),
-                TrustPlace::File =>
-                {
-                    let over = u64::try_from(picked.len())
-                        .map_or(true, |held| held >= record.machine_count);
-                    if over || picked.len() >= objsig::SET_MAX
-                    {
-                        return Err(procmgr_errors::LIMIT);
-                    }
-                    let line = Line::of(&entry).ok_or(procmgr_errors::TRUST_REFUSED)?;
-                    picked
-                        .try_reserve(1)
-                        .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
-                    picked.push(line);
-                }
+                let line = Line::of(&entry).ok_or(procmgr_errors::TRUST_REFUSED)?;
+                picked
+                    .try_reserve(1)
+                    .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
+                picked.push(line);
             }
         }
         Ok(picked)
@@ -903,23 +870,13 @@ fn set_roots(
             .get(..usize::try_from(body_len).unwrap_or(usize::MAX))
             .ok_or(procmgr_errors::TRUST_REFUSED)?;
         // A trust file's body is one root, `ANCHOR_LEN` bytes.
-        objsig::parse_trust_file(body).map_err(|_| procmgr_errors::TRUST_REFUSED)?;
+        objsig::parse_trust_file(body).map_err(trust_refusal)?;
         roots.extend_from_slice(body);
     }
     objsig::trust::sort_roots(roots.as_chunks_mut::<ANCHOR_LEN>().0);
     let count = usize::try_from(count).unwrap_or(usize::MAX);
-    AnchorSet::parse(roots.as_chunks::<ANCHOR_LEN>().0, &ctx.trust_store, count).map_err(
-        |refusal| match refusal
-        {
-            objsig::TrustError::Count => procmgr_errors::LIMIT,
-            objsig::TrustError::Length
-            | objsig::TrustError::Usage
-            | objsig::TrustError::Flags
-            | objsig::TrustError::Label
-            | objsig::TrustError::SystemKeyId
-            | objsig::TrustError::Order => procmgr_errors::TRUST_REFUSED,
-        },
-    )?;
+    AnchorSet::parse(roots.as_chunks::<ANCHOR_LEN>().0, &ctx.trust_store, count)
+        .map_err(trust_refusal)?;
     Ok(roots)
 }
 
@@ -1039,7 +996,7 @@ fn grant_set(
 /// record id its badge names.
 fn handle_release_tree_creator(id: u64, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
-    let released = ctx.tables.lock().table.trust_mut().release_creator(id);
+    let released = ctx.tables.lock().table.trust_mut().end_tree_creator(id);
     match released
     {
         Ok(()) =>
@@ -1047,7 +1004,7 @@ fn handle_release_tree_creator(id: u64, ipc_buf: *mut u64, ctx: &ProcmgrCtx, rep
             release_freed(ctx, ipc_buf);
             reply.set_status(procmgr_errors::SUCCESS);
         }
-        Err(_) => reply.set_status(procmgr_errors::INVALID_BADGE),
+        Err(code) => reply.set_status(code),
     }
 }
 
@@ -1138,11 +1095,7 @@ fn tree_create(sender: u64, ctx: &ProcmgrCtx) -> Result<Option<TreeCreate>, u64>
         return Ok(None);
     }
     let tables = ctx.tables.lock();
-    let creator = tables
-        .table
-        .trust()
-        .creator(badge.identity())
-        .ok_or(procmgr_errors::INVALID_BADGE)?;
+    let creator = tables.table.trust().tree_creator(badge.identity())?;
     let served = Badge::new(
         procmgr_labels::SESSION_CREATOR,
         creator.rights,

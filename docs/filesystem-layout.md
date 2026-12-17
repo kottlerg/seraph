@@ -74,13 +74,13 @@ and a read-only `/system` for a profile that sets `view_system`
 and its container and groups as its entry declares. `/temp`, `/runtime` and `/scratch` are
 trees in the view service's memory, charged to the session's nodes, as is the owner storage of a
 profile with `persist = none` (§ Owners;
-[services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md)). `/apps/<identifier>` is the
-app's tree, the files its seal lists, which the view service serves read-only from the app's store
-directory, every block a reader reads checked against the seal first
-([services/viewd/docs/apps.md](../services/viewd/docs/apps.md)). sessiond derives each image
-profile's owner and reads the owner registry at start, which no owner is recorded in yet. vfsd makes
-each such owner's directory, with `files/` and `settings/`, on the owner's first session, and
-sessiond holds its root and gives a copy to the session's view service, never to the leader (§
+[services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md)). `/apps/<identifier>` is the app's
+tree, the files its seal lists and the seal's own, which the view service serves read-only from the
+app's store directory, every byte a reader reads checked against the seal first, but for a seal
+object's trailer ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md)). sessiond derives
+each image profile's owner and reads the owner registry at start, which no owner is recorded in yet.
+vfsd makes each such owner's directory, with `files/` and `settings/`, on the owner's first session,
+and sessiond holds its root and gives a copy to the session's view service, never to the leader (§
 Owners). A launch view (§ Launch view) is composed for each child a leader's jobs launch, with
 `/apps`, the entries granted, `/self`, the app's own settings, container and groups as its entry
 declares, the `/apps` trees its launcher passes, the working directory the launch names, and `/tmp`

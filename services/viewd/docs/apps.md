@@ -1,9 +1,12 @@
 # viewd App Trees
 
 The view service's `/apps/<identifier>`: each app of the view a read-only tree of the files its seal
-lists, served from the app's directory in its store on the apps endpoint, as a filesystem driver
-serves its namespace endpoint. Every byte a client reads has been checked against the seal's line
-for its file first ([docs/signing.md](../../../docs/signing.md) § Principles). The trees,
+lists and of the seal itself, served from the app's directory in its store on the apps endpoint, as
+a filesystem driver serves its namespace endpoint. Every byte a client reads has been checked
+against the seal first ([docs/signing.md](../../../docs/signing.md) § Principles): a file's against
+its line, the seal's body against the row's seal hash, a sub-listing against the root's reference
+to it. The one exception is the seal's trailer, the signatures over its body, which only a verifier
+can judge (§ Seal files). The trees,
 their block checks and the decision of which requests they serve are the host-tested `viewd-apps`
 crate (`services/viewd/apps/`); the endpoint, the store reads, the sessions and the pages are
 `src/apps/`.
@@ -12,10 +15,12 @@ crate (`services/viewd/apps/`); the endpoint, the store reads, the sessions and 
 
 ## Trees
 
-An app's tree is its seal's lines: a directory for each directory a line's path names, a file for
-each line, of the line's length. Nothing else in the app's store directory is in it: the seal, its
-sub-listings, the tree files and any file no line names are absent from the tree, whatever the
-store holds.
+An app's tree is its seal's lines and the seal: a directory for each directory a line's path names,
+a file for each line, of the line's length, and in the app's directory the seal's own files,
+`seal` and `seal.<i>` for each of its sub-listings, at the names the store keeps them under, which
+no line can take (`objsig::app::store::is_reserved`; § Seal files). Nothing else in the app's store
+directory is in it: the tree files and any file no line names are absent from the tree, whatever
+the store holds.
 
 At a tree's first reach, by any request on a node of it, the view service has procmgr verify the
 seal: a `READ_APP_FILE` of the app's directory under the row's pin and seal hash for the path
@@ -28,7 +33,9 @@ before the lookup leaves the app with no tree. The verification is kept for the 
 view service then reads `seal` and its sub-listings from the store itself, checks the body's SHA-512
 against the seal hash, the identifier the seal states against the row's, and each sub-listing
 against its reference (`objsig::app::Listing::open`), so the lines it builds the tree from are those
-procmgr verified, and builds the tree (`viewd_apps::Index`).
+procmgr verified, and builds the tree (`viewd_apps::Index`). It refuses a seal object longer than
+`objsig::app::SEAL_OBJECT_MAX` (about 160 KiB), which no verifier admits, and a sub-listing longer
+than `objsig::app::LISTING_MAX` (64 KiB), before it reads them.
 
 A tree refuses a seal that lists more than `LINES_MAX` (1024) lines, or whose directories and
 files make more than `NODES_MAX` (4096) nodes, a seal whose paths put a file where a directory is,
@@ -78,7 +85,44 @@ root over it, before it is used, and a node that does not check refuses whatever
   blocks its range covers as an open's read does, with the nodes on the heap, and keeps nothing.
 
 A client never maps a page the store's server can write, and never reads a byte that has not been
-checked against the seal after the view service read it.
+checked against the seal after the view service read it, but for a seal object's trailer
+(§ Seal files).
+
+---
+
+## Seal files
+
+An app's directory serves the seal's own files, `seal` and `seal.<i>` (`viewd_apps::SealFile`), so
+that a client holding only the app's tree can have procmgr create from it: procmgr reads the seal
+from the directory a create names, and a line in a sub-listing from that sub-listing
+([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § `READ_APP_FILE`).
+They have no line and no hash tree. The seal's body is committed by its SHA-512, the row's seal
+hash, and a sub-listing by the length and SHA-512 the root's reference gives, each over the whole
+file, so the view service checks them whole:
+
+- **`FS_OPEN`.** The view service opens the store's file and refuses one whose size is not the
+  file's length in the tree (the seal object's when the tree was built, a sub-listing's
+  reference's), `IO_ERROR`, logged. It takes no page.
+- **`FS_READ` and `FS_READ_MEMORY`**, on an open cap or, for `FS_READ`, a node cap. Each read
+  reads the whole file into a buffer on the view service's heap, checks it
+  (`viewd_apps::SealFile::check`), copies out what the read asked for, as an app file's read does,
+  and frees the buffer before it replies. A seal object is checked by its body's SHA-512 against the
+  row's seal hash and a sub-listing by its length and SHA-512 against its reference. A file that
+  does not check answers `IO_ERROR`, logged, and nothing of it is handed over.
+
+A seal object's trailer is served unchecked, whatever procmgr has verified: its records and
+signatures mean nothing until a verifier checks them against the body, and the view service, which
+is no verifier, cannot judge them. The store's server chooses the trailer each read returns, so a
+reader holds its records as unchecked, and they mean something only to a verifier that checks those
+same bytes, and only for the record that passes. procmgr verifies a trailer's records only on a
+seal-cache miss, under the pin, the seal hash and the identifier, so there a trailer with no record
+that passes refuses the create. A cached root, which only a verification under the same pin and seal
+hash put there, is reused without verifying the trailer's records; procmgr's interface states what
+else of the seal object it reads and checks on a hit
+([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § `READ_APP_FILE`).
+No trailer makes procmgr admit a seal the pin does not sign. Each read checks the file it reads, so
+a store that changes between two reads of a file changes at most the trailer; the bytes of the body
+and of a sub-listing are fixed by their hashes.
 
 ---
 
@@ -96,6 +140,11 @@ page past the client's node's max answers `LIMIT`, and one memmgr refuses for wa
 sessions' index is ([tmpfs.md](tmpfs.md) § Charging). Only the view service maps the node pages,
 and a read's page while it fills it, in a window of its address space, `NODE_WINDOW_PAGES` (2^12
 pages), which holds every open's pages at once.
+
+An open of a seal file keeps no node and takes no page at `FS_OPEN`; its `FS_READ_MEMORY` hands over
+a page as any read does. The whole file a read of it checks is in a buffer on the view service's
+heap, at most `objsig::app::SEAL_OBJECT_MAX` (about 160 KiB), for that request alone, and one
+request is served at a time (§ Threads and locks).
 
 The bounds of the opens are the view service's ([docs/limits.md](../../../docs/limits.md) § Other
 services): `OPENS_MAX` (256) opens of every session at once, and `HOLDS_PER_OPEN` (16) pages one
@@ -148,8 +197,9 @@ ended, the page released.
 
 One thread receives on the apps endpoint, so the trees see one request at a time, and an app's store
 read never holds a walk of the view or a request on the tmpfs endpoint. No request reads more of the
-store than two blocks and the nodes of their paths, one a level, so a request holds the thread for a
-bounded number of store reads whatever the file's length ([docs/limits.md](../../../docs/limits.md)
+store than two blocks and the nodes of their paths, one a level, or the whole of a seal file, at
+most `objsig::app::SEAL_OBJECT_MAX`, so a request holds the thread for a bounded number of store
+reads whatever the file's length ([docs/limits.md](../../../docs/limits.md)
 § Other services gives the measured cost). The namespace threads only mint the roots of the trees,
 which reads no lock. The sessions, the trees and opens, and the handed-over pages each sit under a
 lock, taken sessions first: a released handed-over page goes back with the sessions locked

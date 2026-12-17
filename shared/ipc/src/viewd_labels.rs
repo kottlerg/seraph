@@ -228,8 +228,9 @@ pub const LAUNCH_VIEW: u64 = 5;
 /// it records an app of that no set row of the session maps, `LIMIT` for
 /// an app whose groups do not fit the session's table, and
 /// `MANIFEST_REFUSED` and `IO_ERROR` as for [`LAUNCH_VIEW`]'s manifest.
-/// The view service keeps the installer on `SUCCESS` and deletes every
-/// other cap on every path. Specified in
+/// The view service answers within [`ADOPT_DEADLINE_MS`], keeps the
+/// installer on `SUCCESS` and deletes every other cap on every path.
+/// Specified in
 /// `services/viewd/docs/ipc-interface.md` § `ADOPT_LEADER`.
 pub const ADOPT_LEADER: u64 = 6;
 /// Read and answer the launches referred to the leader, from the leader's
@@ -358,6 +359,13 @@ pub const CWD_PATH_MAX: usize = 8 * (MSG_DATA_WORDS_MAX - 2);
 /// The longest instance an [`ADOPT_LEADER`] names: a profile's name, of the
 /// entry-name form.
 pub const INSTANCE_MAX: usize = CREATE_APP_ENTRY_MAX;
+/// The longest the view service takes to answer an [`ADOPT_LEADER`], in
+/// milliseconds from the start of its answer (`docs/limits.md`): each call
+/// it makes for an app leader (procmgr's record, the walk to the app's
+/// store, the manifest's `READ_APP_FILE`, the seal's read) is bounded by
+/// what remains of it, and a call it ends fails the request. sessiond's
+/// wait for the answer lies above it.
+pub const ADOPT_DEADLINE_MS: u32 = 50_000;
 
 /// The most data words of an [`INIT`]: the flags, the count, the mark, and each set's
 /// name block at its longest.

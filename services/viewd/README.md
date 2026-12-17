@@ -40,9 +40,10 @@ end revokes every capability minted on them
   endpoint, each charged to a node of the session, with the sockets and FIFOs made in them
   ([docs/tmpfs.md](docs/tmpfs.md)).
 - **The apps endpoint.** The view's app trees, `/apps/<identifier>`: each app's files as its seal
-  lists them, served read-only from its store directory once procmgr has verified the seal, every
-  block a client reads checked against the seal's line first, by its path in the hash tree the store
-  keeps beside the file, the nodes and pages an open needs charged to its client
+  lists them and the seal's own files, served read-only from its store directory once procmgr has
+  verified the seal, every block a client reads checked against the seal first (a file's block by
+  its path in the hash tree the store keeps beside the file, a seal file whole), but for a seal
+  object's trailer, with the nodes and pages an open needs charged to its client
   ([docs/apps.md](docs/apps.md)).
 
 Every request on the request and namespace endpoints passes the request gate on one table,

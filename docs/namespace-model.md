@@ -126,7 +126,8 @@ root, outside any session, is minted on the driver's service endpoint and
 lives until the driver's teardown. The view service serves each
 session on four endpoints sessiond makes for it: it mints every node
 capability of the session's views on its namespace endpoint, apart from
-those of its in-memory trees, which it mints on its tmpfs endpoint, and
+those of its in-memory trees, which it mints on its tmpfs endpoint, beneath
+whose copy it also creates their sockets' and FIFOs' kernel objects, and
 those of its app trees, which it mints on its apps endpoint
 ([apps.md](../services/viewd/docs/apps.md)), and sessiond revokes the
 originals at the session's end

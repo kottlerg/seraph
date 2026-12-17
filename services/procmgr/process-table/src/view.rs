@@ -5,7 +5,8 @@
 
 //! The views view installers stage for the processes an app's entry made
 //! (`procmgr_labels::INSTALL_VIEW`; services/procmgr/docs/ipc-interface.md
-//! § Label 50): the root, cwd and bundle caps and the granted table of each,
+//! § Label 50), and the root an installer is minted over (§ Label 49): the
+//! root, cwd and bundle caps and the granted table of each view,
 //! the rounds that build one, the checks of each round and their order, and
 //! the parent walk that bounds an installer to its root and the processes
 //! below it. A view
@@ -14,9 +15,12 @@
 //! The caps are slot indices of procmgr's `CSpace`; procmgr deletes those a
 //! dropped view returns.
 
+use ipc::badge::Badge;
 use ipc::bootstrap::NamedWindow;
 use ipc::procmgr_errors;
-use ipc::procmgr_labels::INSTALLS_OPEN_MAX;
+use ipc::procmgr_labels::{
+    INSTALLS_OPEN_MAX, LAUNCHER_HANDLE, LAUNCHER_RIGHT_DESTROY, PROCESS_HANDLE,
+};
 use process_abi::{GRANTED_MAX, GRANTED_NAME_MAX, GrantedCap};
 
 use crate::ProcessTable;
@@ -154,6 +158,37 @@ pub enum Round<'a>
 
 impl ProcessTable
 {
+    /// The root of the view installer a `MINT_VIEW_INSTALLER` mints over
+    /// (services/procmgr/docs/ipc-interface.md § Label 49): the process the
+    /// handle of badge `handle` names, which the handle carries the
+    /// authority to destroy.
+    ///
+    /// # Errors
+    /// In this order: `UNAUTHORIZED` for a handle that is neither a process
+    /// handle nor a launcher handle with `LAUNCHER_RIGHT_DESTROY` (a narrowed
+    /// launcher, a job-control handle, a handle of another kind);
+    /// `INVALID_BADGE` when the process has ended or a destroy has begun on
+    /// it.
+    pub fn installer_root(&self, handle: Badge) -> Result<u64, u64>
+    {
+        let destroys = handle.kind() == PROCESS_HANDLE
+            || (handle.kind() == LAUNCHER_HANDLE
+                && handle.rights().contains(LAUNCHER_RIGHT_DESTROY));
+        if !destroys
+        {
+            return Err(procmgr_errors::UNAUTHORIZED);
+        }
+        let root = handle.identity();
+        if self.find_by_badge(root).is_some_and(|entry| !entry.doomed)
+        {
+            Ok(root)
+        }
+        else
+        {
+            Err(procmgr_errors::INVALID_BADGE)
+        }
+    }
+
     /// Apply `round` from the view installer of `root` to the view of
     /// `child`. On success the round's caps belong to the view, and the
     /// return is the caps of the view the round dropped, which the caller
@@ -405,10 +440,15 @@ fn stage_grants(view: &mut StagedView, window: &NamedWindow) -> Result<(), u64>
 #[cfg(test)]
 mod tests
 {
+    use ipc::badge::{Badge, Kind, Rights};
     use ipc::procmgr_errors::{
         ALREADY_STARTED, COMMITTED, INVALID_ARGUMENT, INVALID_BADGE, LIMIT, UNAUTHORIZED,
     };
-    use ipc::procmgr_labels::{INSTALLS_OPEN_MAX, InstallRound, install_grants};
+    use ipc::procmgr_labels::{
+        INSTALLS_OPEN_MAX, InstallRound, JOB_CONTROL_HANDLE, LAUNCHER_HANDLE,
+        LAUNCHER_RIGHT_DESTROY, LAUNCHER_RIGHTS, PROCESS_HANDLE, SESSION_CREATOR,
+        SESSION_CREATOR_RIGHTS, VIEW_INSTALLER, install_grants,
+    };
     use process_abi::GRANTED_MAX;
 
     use super::{DroppedCaps, Round};
@@ -463,6 +503,55 @@ mod tests
             Some(InstallRound::Grants(window)) => window,
             _ => panic!("no GRANTS round"),
         }
+    }
+
+    // Defect caught: an installer minted over a handle that cannot destroy
+    // the process it names (a launcher narrowed without its destroy right, a
+    // job-control handle, a handle of another kind), so a holder of a narrowed
+    // handle installs the views below a process it could not end; one minted
+    // over an ended process or one a destroy has begun on; the kind checked
+    // after the process, so a refusal names another cause.
+    #[test]
+    fn an_installer_is_minted_only_over_a_handle_that_destroys_a_live_root()
+    {
+        let mut table = tree();
+        let handle = |kind: Kind, rights: Rights, of: u64| Badge::new(kind, rights, of).unwrap();
+        assert_eq!(
+            table.installer_root(handle(PROCESS_HANDLE, Rights::NONE, ROOT)),
+            Ok(ROOT)
+        );
+        assert_eq!(
+            table.installer_root(handle(LAUNCHER_HANDLE, LAUNCHER_RIGHTS, CHILD)),
+            Ok(CHILD)
+        );
+        assert_eq!(
+            table.installer_root(handle(LAUNCHER_HANDLE, LAUNCHER_RIGHT_DESTROY, MID)),
+            Ok(MID)
+        );
+        // Every launcher right but the destroy, the destroy of its children
+        // among them.
+        let narrowed =
+            Rights::from_raw(LAUNCHER_RIGHTS.raw() & !LAUNCHER_RIGHT_DESTROY.raw()).unwrap();
+        for refused in [
+            handle(LAUNCHER_HANDLE, narrowed, ROOT),
+            handle(JOB_CONTROL_HANDLE, Rights::NONE, ROOT),
+            handle(SESSION_CREATOR, SESSION_CREATOR_RIGHTS, ROOT),
+            handle(VIEW_INSTALLER, Rights::NONE, ROOT),
+            // Refused for its kind before its process is looked up.
+            handle(JOB_CONTROL_HANDLE, Rights::NONE, 0x999),
+        ]
+        {
+            assert_eq!(table.installer_root(refused), Err(UNAUTHORIZED));
+        }
+        assert_eq!(
+            table.installer_root(handle(PROCESS_HANDLE, Rights::NONE, 0x999)),
+            Err(INVALID_BADGE)
+        );
+        table.find_mut_by_badge(MID).unwrap().doomed = true;
+        assert_eq!(
+            table.installer_root(handle(LAUNCHER_HANDLE, LAUNCHER_RIGHTS, MID)),
+            Err(INVALID_BADGE)
+        );
     }
 
     // Defect caught: a round served on a child no app's entry made, outside

@@ -13,7 +13,8 @@ first argument.
 
 | Mode | Argv | svctest phase |
 |---|---|---|
-| [`app`](#app) | `program-modes app <operation> ...` | `procmgr_app_create`, `procmgr_image_sharing`, `procmgr_interrupt`, `procmgr_jobs` |
+| [`app`](#app) | `program-modes app <operation> ...` | `procmgr_app_create`, `procmgr_image_sharing`, `procmgr_interrupt`, `procmgr_jobs`, `procmgr_trust` |
+| [job leader](#job-leader) | `program-modes`, with no argument | `procmgr_app_create`, `procmgr_concurrent_spawn`, `procmgr_image_sharing`, `procmgr_interrupt`, `procmgr_jobs` |
 | [`capexhaust`](#capexhaust) | `program-modes capexhaust` | `recv_wedge`, `console_whole_lines` |
 | [`deadline`](#deadline) | `program-modes deadline`; `program-modes deadline idle` for its idle child | `deadline` |
 | [`demandpaged`](#demandpaged) | `program-modes demandpaged [oor\|ptdrain\|teardown\|seqfill up\|seqfill down\|sparse\|streams]` | `demand_paging`, `demand_paging_segfault`, `demand_paging_pinned`, `demand_paging_pt_drain`, `demand_paging_teardown`, `demand_window_ascending`, `demand_window_descending`, `demand_window_sparse`, `demand_window_streams` |
@@ -28,9 +29,9 @@ first argument.
 | [`threadstack`](#threadstack) | `program-modes threadstack <mode>` | `threadstack` |
 | [`view`](#view) | `program-modes view <check> ...` | none; usertest's launch cases (`programs/usertest/src/launch.rs`) |
 
-Unknown mode: with no first argument or one that names no mode above, it prints
-`program-modes: no mode <argument>` on stderr, the argument in Rust's debug form (`Some("x")`, or
-`None` when there is none), and exits with code 2 (`src/main.rs`).
+No argument: the binary is the job leader (§ job leader). Unknown mode: with a first argument that
+names no mode above, it prints `program-modes: no mode <argument>` on stderr, the argument in Rust's
+debug form (`Some("x")`), and exits with code 2 (`src/main.rs`).
 
 ---
 
@@ -52,45 +53,54 @@ The second argument names the operation:
 | Argv after `program-modes app` | What it does |
 |---|---|
 | `identity <identifier> <entry> [own \| <interpreter> <interpreter entry>]` | Asks procmgr for its own identity on its own procmgr cap (`QUERY_IDENTITY`, § Label 40) and checks the record names the app and entry given; with `own`, that it is flagged as a program of its creator's app; with an interpreter, that the entry is flagged interpreted and the interpreter's record names the interpreter and its entry; without one, that it has no interpreter's record |
-| `create <directory> <pin> <seal hash> <identifier> <entry> <code> [argv]` | Looks the app's store directory up under the root its installed view gives it, creates the entry of the app the pin and seal hash (128 hex digits each) and the identifier name, and checks procmgr answers `code`; on `0` (`SUCCESS`) it checks the reply carries one cap, the launcher handle, has the child's view installed (an empty one) through the `session-launcher` fixture's SEND its granted table holds as `view-installs` (`session_launcher_labels::INSTALL_CHILD`), starts the child on it with `argv` after its `program-modes`, waits up to 60 s for its exit, destroys it, and checks it exited 0 |
-| `own <path> <code> [argv]` | The same for the program at `path` of its own app (`CREATE_APP_OWN_PROGRAM`), its app's store directory being its bundle (`ProcessInfo.bundle_cap`) |
-| `granted <name> <file>` | Finds the entry `name` in its own granted table (`process_abi::ProcessInfo::granted_cap`), which its creator never held, checks the `session-launcher` fixture answers it `session_launcher_labels::PROBE`, and looks `file` up in its bundle |
+| `create <pin> <seal hash> <identifier> <entry> <code> [argv]` | Calls its creator for the store directory to create from (label 9, the answer's one cap), creates the entry of the app the pin and seal hash (128 hex digits each) and the identifier name, and checks procmgr answers `code`; on `0` (`SUCCESS`) it checks the reply carries one cap, the launcher handle, launches the child into its own job through the job badge its granted table holds as `viewd.job` (`LAUNCH_VIEW` granting no path, [services/viewd/docs/launch.md](../../viewd/docs/launch.md)), starts the child on it with `argv` after its `program-modes`, waits up to 60 s for its exit, destroys it, and checks it exited 0 |
+| `own <path> <code> [argv]` | The same for the program at `path` of its own app (`CREATE_APP_OWN_PROGRAM`), from a copy of its bundle, the view service's tree of its own app in its launch view, once its creator answers its call of label 11, which it answers once it has had procmgr's seal cache refilled with other apps' seals |
+| `granted <name> <file>` | Finds the entry `name` in its own granted table (`process_abi::ProcessInfo::granted_cap`), which its creator never held, checks the view service answers it, refusing `NOT_ADMITTED` the `LAUNCH_VIEW` of an endpoint of its own, which is no launcher handle, and looks `file` up in its bundle |
 | `spin` | Computes without a syscall until it is ended, with no upcall class bound, so an `INTERRUPT` applies its default (§ Label 43: `INTERRUPT`) |
 | `job <cause> <code>` | Binds its main thread's upcall class to an endpoint a handler thread of its own receives on, and calls its creator over its creator endpoint (label 1), the creator interrupting it during the call; once the interrupt's upcall reaches the handler, which resumes the thread, it takes its queued events (`TAKE_EVENTS`, § Label 47), checks the upcall's code is the first, and passes them to its creator in a call (label 2, the words of the `TAKE_EVENTS` reply), twice; then it ends as `EXIT_AS` states `cause` and `code` (§ Label 48) |
-| `leader <directory> <pin> <seal hash> <identifier> <entry> [argv]` | The job-leader app of svctest's `procmgr_jobs` phase, which marks it a job root (`CONFIGURE_TREE`, § Label 51), so each process it creates starts a job. It calls its creator for an order (label 3): on label 4, whose one cap is a SEND for the child's creator endpoint, it creates the entry the arguments name, looked up under its root, with `argv` after its `program-modes`, passes the child's launcher handle to its creator in a call (label 6; procmgr's code in its one word when the create was refused), and calls for the next order; on label 5 it exits |
-| `first <path> <directory> <pin> <seal hash> <identifier> <entry>` | The first process of a job the leader created: creates the program at `path` of its own app and the entry the rest names, each running `spin`, has each child's view installed through the fixture's `view-installs` SEND and starts it, passes both launcher handles to its creator in a call (label 7), and exits once its creator answers its next call (label 8) |
+| `host` | Relays its creator's procmgr requests as a member of its job, launching each child its creates make into the job through its `viewd.job` (§ job leader): it passes its creator a SEND with GRANT on an endpoint of its own in a call (label 10), and relays what arrives there until ordered to exit |
+| `first <path> <pin> <seal hash> <identifier> <entry>` | The first process of a job the session's leader created: calls its creator for two store directories (label 9), of its own app and of the app the rest names, creates the program at `path` of its own app and the entry the rest names, each running `spin`, launches each into its job through its `viewd.job` and starts it, passes both launcher handles to its creator in a call (label 7), and exits once its creator answers its next call (label 8) |
 | `text shared \| private` | Writes a page of its own text back to itself through its own `Thread` cap (`THREAD_MEM_TEXT`): the write must be refused `InvalidState` with `shared`, its text being the shared image's, and made with `private`; otherwise it exits with code 8 |
 
 Every cap a create sends is deleted after it, whatever the outcome. A launcher handle installs no
-namespace: the process runs with the view svctest has the `session-launcher` fixture install for it
-before its start, an empty one, or, for `create`, `own`, `granted`, `leader` and `first`, a root,
-its app's store directory as its bundle and the fixture's SEND as the granted entry
-`view-installs`
+namespace: the process runs with the view the session's view service launches it with, its app's
+tree as its bundle and its job badge as the granted entry `viewd.job`
+([services/viewd/docs/launch.md](../../viewd/docs/launch.md)). In a view the `session-launcher`
+fixture installed, which holds no job badge, `create` and `first` have the fixture install each
+child's view, an empty one, through the fixture's SEND their granted table holds as `view-installs`
+(`session_launcher_labels::INSTALL_CHILD`)
 ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 50).
 
 | Exit | When |
 |---|---|
 | `0` | Every check held |
-| `3` | The arguments name no operation or do not parse, or the creator gave the `leader` operation no order it knows |
+| `3` | The arguments name no operation or do not parse |
 | `4` | The recorded identity is not the one the arguments name |
 | `5` | procmgr answered a create other than the code given, or a create's success reply carried other than one cap (`first`: a create it makes was refused) |
 | `6` | The created child exited with a nonzero reason or did not exit within 60 s |
-| `7` | A call to procmgr, to the fixture or to its creator, or a lookup failed, no creator endpoint was given (`leader`, `first`), building the argv cap or a copy of a cap failed, the `text` operation could not read its text page, or procmgr or the fixture refused `QUERY_IDENTITY`, `START_PROCESS`, `QUERY_PROCESS`, `DESTROY_PROCESS`, `INSTALL_CHILD` or `PROBE` |
+| `7` | A call to procmgr, to the view service, to the fixture or to its creator, or a lookup failed, no creator endpoint was given (`create`, `own`, `first`), its creator answered other than the store directories asked for, building the argv cap or a copy of a cap failed, the `text` operation could not read its text page, or procmgr or the fixture refused `QUERY_IDENTITY`, `START_PROCESS`, `QUERY_PROCESS`, `DESTROY_PROCESS` or `INSTALL_CHILD` |
 | `8` | A `text` write of its own text was answered other than its sharing expects |
 | `9` | The `job` operation's upcall did not arrive within 10 s, or its code is not the first event `TAKE_EVENTS` took |
-| `10` | Its view lacks what the operation needs: no `view-installs` entry in its granted table (`create`, `own`), no entry of the name given (`granted`), no bundle, or the bundle holds no file of the name given |
+| `10` | Its view lacks what the operation needs, or the view service refused it: neither `viewd.job` nor `view-installs` in its granted table (`create`, `own`, `first`), no entry of the name given (`granted`), no bundle, or the bundle holds no file of the name given; the view service refused a child's launch, or answered the `granted` operation's launch other than `NOT_ADMITTED` |
+| `11` | `host`: no creator endpoint, no `viewd.job`, or its endpoint or the call that passes it failed |
+| `12` | `host`: a receive on its endpoint failed |
 
-Each exit other than `0` follows a line on stderr that starts `program-modes app:`.
+Each exit other than `0`, `11` and `12` follows a line on stderr that starts `program-modes app:`;
+`11` and `12` follow one that starts `program-modes relay:`.
 
 ---
 
 ### Driven By
 
 svctest's `procmgr_app_create` phase (`services/svctest/src/phases/app_create.rs`) creates the test
-apps' entries and has their children run `identity`, `create` and `own`: a hidden entry created by
-a child of its own app and refused to a child of another, a program of a child's own app started
-and a path its seal does not list or lists as data refused. The `procmgr_image_sharing` phase
-creates two `text` children of one entry, one with `CREATE_PRIVATE_IMAGE`, each writing its own text
+apps' entries through the host of a `job-leader` session (§ job leader) and has their children run
+`identity`, `create`, `own` and `granted`: a hidden entry created by a child of its own app and
+refused to a child of another, a program of a child's own app started and a path its seal does not
+list or lists as data refused. The `procmgr_interrupt` phase starts `spin` and `job` children
+through the host, and the `procmgr_jobs` phase has the session's leader create two jobs whose first
+processes run `first`. The `procmgr_image_sharing` phase creates two `text` children of one entry,
+one with `CREATE_PRIVATE_IMAGE`, each writing its own text. svctest's `procmgr_trust` phase starts
+a `create` child in a view the `session-launcher` fixture installed
 ([services/svctest/README.md](../../svctest/README.md) § Fixtures).
 
 ---
@@ -101,7 +111,43 @@ creates two `text` children of one entry, one with `CREATE_PRIVATE_IMAGE`, each 
 |---|---|
 | [docs/application-model.md](../../../docs/application-model.md) | Apps, entries and the identity procmgr records |
 | [services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) | `CREATE_FROM_APP` and `QUERY_IDENTITY` |
+| [services/viewd/docs/launch.md](../../viewd/docs/launch.md) | `JOB_BADGE`, `LAUNCH_VIEW` and the job badge a launch view grants |
 | [services/svctest/README.md](../../svctest/README.md) | The phases that create the apps |
+
+---
+
+## job leader
+Run with no argument, the binary is the leader of the services layer's `job-leader` session
+(`rootfs/system/config/sessiond/tests/job-leader.profile`), whose leader is the fixtures set's
+hidden entry `test.seraph.hidden` `secret`: the relay through which svctest makes procmgr requests
+as a process of a session, so that the children they create start, launched by the session's view
+service (docs/testing.md § Harnesses in sessions). Source: `src/relay.rs`.
+
+It looks its view's `/runtime` up with `LOOKUP` and `MUTATE_DIR`, binds the socket `job-leader`
+there (`FS_BIND`), and serves what svctest sends through the SEND `FS_CONNECT` on
+`/runtime/job-leader` gives, which svctest reaches through the session's view root (sessiond's
+`HOLD_ROOTS`). The `app` mode's `host` operation relays in the same way, from the endpoint it
+passes its creator. Each request is one of:
+
+| Label | What the relay does |
+|---|---|
+| `0x1_0001` (`RELAY_LAUNCH`) | Launches the launcher handle the request carries, its one cap, into its job (`LAUNCH_VIEW` granting no path), and answers the view service's code |
+| `0x1_0002` (`RELAY_EXIT`) | Answers `0` and exits 0 |
+| any other | Sends it to procmgr on its own procmgr cap, with the words and caps it carries, and answers procmgr's reply, its caps included. When the request is a `CREATE_FROM_APP` that procmgr answers `SUCCESS` with one cap, it first launches the child: a launch the view service refuses destroys the child and is answered `0x1_0000` (`LAUNCH_REFUSED`), the view service's code in `data[0]` (`u64::MAX` when no launch was sent). A request it cannot send is answered `0x1_0003` (`RELAY_FAILED`) |
+
+The leader launches each child into a new job of the view service's, whose badge it takes from its
+resolver (`viewd.resolver`, `JOB_BADGE` with an empty ceiling): sessiond marks the leader a job
+root, so each create it relays starts a procmgr job too, of which the child is the first process.
+The host launches each child through the job badge its own launch view grants it (`viewd.job`),
+into its job, of which the child is a member.
+
+| Exit | When |
+|---|---|
+| `0` | Ordered to exit |
+| `11` | No `viewd.resolver`, or the lookup of `/runtime` or the bind failed |
+| `12` | A receive on the socket's endpoint failed |
+
+Each exit other than `0` follows a line on stderr that starts `program-modes relay:`.
 
 ---
 

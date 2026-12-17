@@ -2984,20 +2984,18 @@ pub fn sys_wait_set_add(tf: UserFrame) -> Result<u64, SyscallError>
     };
 
     // Look up source cap — accept Endpoint, Notification, or EventQueue — and
-    // pin it for the registration. Wait-set membership then owns its own +1
-    // reference on the source's header (the inc_ref below, matched by the
-    // dec_ref in `sys_wait_set_remove` and `wait_set_drop`), which keeps the
-    // source alive while any member references it.
+    // pin it for the registration. The member holds no reference on the
+    // source: the source's teardown detaches it
+    // (`ipc::wait_set::detach_dying_source`).
     // SAFETY: cspace_ptr is the running thread's bound CSpace; no lock held.
     let src = unsafe { super::pin_slot(cspace_ptr, src_handle) }?;
     // SAFETY: src pins the object it names.
-    let (source_ptr, source_tag, source_header, member_right) = unsafe { wait_set_source(&src) }?;
+    let (source_ptr, source_tag, member_right) = unsafe { wait_set_source(&src) }?;
     // The member right is folded into the source pointers as data, from the
     // rights hidden at resolution, so a path past a mispredicted refusal
     // reaches null.
     let held = src.rights_mask(member_right);
     let source_ptr = nospec::select_ptr(held, source_ptr, core::ptr::null_mut());
-    let source_header = nospec::select_ptr(held, source_header, core::ptr::null_mut());
     if !src.rights.contains(member_right)
     {
         return Err(SyscallError::InsufficientRights);
@@ -3005,9 +3003,8 @@ pub fn sys_wait_set_add(tf: UserFrame) -> Result<u64, SyscallError>
 
     // Hold source.lock outer for the entire registration sequence:
     // duplicate-registration check, waitset_add (which takes ws.lock
-    // INNER — see WaitSetState::lock for the ordering rationale), the
-    // back-pointer write, and the +1 inc_ref on the source's header must
-    // all be atomic from the source's perspective. Otherwise notification_send
+    // INNER — see WaitSetState::lock for the ordering rationale), and the
+    // back-pointer write must all be atomic from the source's perspective. Otherwise notification_send
     // / event_queue_post / endpoint_call could read a partially-installed
     // back-pointer and call into waitset_notify with an unregistered
     // member, or skip the notify when the source is in fact ready.
@@ -3059,11 +3056,6 @@ pub fn sys_wait_set_add(tf: UserFrame) -> Result<u64, SyscallError>
                             (*ep).wait_set = ws_state.cast::<u8>();
                             (*ep).wait_set_member_idx = idx;
                         }
-                        // +1 cap-level ref pins this source for as long
-                        // as the wait set holds the member.
-                        // SAFETY: source_header is the header of the source
-                        // `src` pins.
-                        unsafe { (*source_header).inc_ref() };
                         Ok(idx)
                     }
                     Err(()) => Err(SyscallError::InvalidArgument),
@@ -3126,9 +3118,6 @@ pub fn sys_wait_set_add(tf: UserFrame) -> Result<u64, SyscallError>
                         (*sig).wait_set = ws_state.cast::<u8>();
                         (*sig).wait_set_member_idx = idx;
                     }
-                    // SAFETY: source_header is the header of the source `src`
-                    // pins.
-                    unsafe { (*source_header).inc_ref() };
                     Ok(idx)
                 }
                 else
@@ -3190,9 +3179,6 @@ pub fn sys_wait_set_add(tf: UserFrame) -> Result<u64, SyscallError>
                             (*eq).wait_set = ws_state.cast::<u8>();
                             (*eq).wait_set_member_idx = idx;
                         }
-                        // SAFETY: source_header is the header of the source
-                        // `src` pins.
-                        unsafe { (*source_header).inc_ref() };
                         Ok(idx)
                     }
                     Err(()) => Err(SyscallError::InvalidArgument),
@@ -3215,9 +3201,8 @@ pub fn sys_wait_set_add(tf: UserFrame) -> Result<u64, SyscallError>
 }
 
 /// Resolve a pinned wait-set source capability (Endpoint, Notification, or
-/// `EventQueue`) to its state pointer, its source tag, its wrapper header
-/// (the header sits at offset 0 of each `#[repr(C)]` source wrapper), and the
-/// right a member registration requires on it (`RECEIVE`, `WAIT`, or `RECV`).
+/// `EventQueue`) to its state pointer, its source tag, and the right a member
+/// registration requires on it (`RECEIVE`, `WAIT`, or `RECV`).
 ///
 /// # Errors
 /// `InvalidCapability` for any other capability type.
@@ -3231,7 +3216,6 @@ unsafe fn wait_set_source(
     (
         *mut u8,
         crate::ipc::wait_set::WaitSetSourceTag,
-        *mut crate::cap::object::KernelObjectHeader,
         crate::cap::slot::Rights,
     ),
     SyscallError,
@@ -3246,7 +3230,7 @@ unsafe fn wait_set_source(
     // Each arm reads `src.object_of(<its tag>)`, the object selected by the
     // tag as data, so an arm a mispredicted tag match reaches reads through
     // null, never an object of another type.
-    let (state, tag, header, right) = match src.tag
+    let (state, tag, right) = match src.tag
     {
         CapTag::Endpoint =>
         {
@@ -3259,7 +3243,6 @@ unsafe fn wait_set_source(
                 unsafe { (*header.cast::<crate::cap::object::EndpointObject>()).state }
                     .cast::<u8>(),
                 WaitSetSourceTag::Endpoint,
-                header,
                 EpRights::RECEIVE.erase(),
             )
         }
@@ -3271,7 +3254,6 @@ unsafe fn wait_set_source(
                 unsafe { (*header.cast::<crate::cap::object::NotificationObject>()).state }
                     .cast::<u8>(),
                 WaitSetSourceTag::Notification,
-                header,
                 NtfRights::WAIT.erase(),
             )
         }
@@ -3283,7 +3265,6 @@ unsafe fn wait_set_source(
                 unsafe { (*header.cast::<crate::cap::object::EventQueueObject>()).state }
                     .cast::<u8>(),
                 WaitSetSourceTag::EventQueue,
-                header,
                 EqRights::RECV.erase(),
             )
         }
@@ -3302,7 +3283,7 @@ unsafe fn wait_set_source(
         | CapTag::KernelLog
         | CapTag::PmuControl => return Err(SyscallError::InvalidCapability),
     };
-    Ok((state, tag, header, right))
+    Ok((state, tag, right))
 }
 
 /// `SYS_WAIT_SET_REMOVE` (27): unregister a source from a wait set.
@@ -3347,21 +3328,17 @@ pub fn sys_wait_set_remove(tf: UserFrame) -> Result<u64, SyscallError>
         (*ws_obj).state
     };
 
-    // Look up source to get its raw state pointer and wrapper header, pinned
-    // for the call. The header is needed for the `-1 dec_ref` that pairs with
-    // `sys_wait_set_add`'s `inc_ref`; it is performed under source.lock
-    // together with the back-pointer clear so a single critical section
-    // detaches the member from every wait-set observation path.
+    // Look up source to get its raw state pointer, pinned for the call. The
+    // member is vacated and the back-pointer cleared in one critical section
+    // under source.lock, which detaches the member from every wait-set
+    // observation path.
     // SAFETY: cspace_ptr is the running thread's bound CSpace; no lock held.
     let src = unsafe { super::pin_slot(cspace_ptr, src_handle) }?;
     // SAFETY: src pins the object it names.
-    let (source_ptr, source_tag, source_header, _) = unsafe { wait_set_source(&src) }?;
+    let (source_ptr, source_tag, _) = unsafe { wait_set_source(&src) }?;
 
-    // Hold source.lock outer for waitset_remove (ws.lock INNER), the
-    // back-pointer clear, and the dec_ref of the wait-set's +1 reference,
-    // mirroring the lock order in sys_wait_set_add. `src` pins the source
-    // for the call, so the membership's reference is never the last one here:
-    // the source is freed, if at all, when the pin drops after the unlock.
+    // Hold source.lock outer for waitset_remove (ws.lock INNER) and the
+    // back-pointer clear, mirroring the lock order in sys_wait_set_add.
     //
     // Each arm casts `source_ptr` selected by its own tag, as in
     // `sys_wait_set_add`, so its state pointer is that of the source `src`
@@ -3399,12 +3376,6 @@ pub fn sys_wait_set_remove(tf: UserFrame) -> Result<u64, SyscallError>
                     (*ep).wait_set = core::ptr::null_mut();
                     (*ep).wait_set_member_idx = 0;
                 }
-                // SAFETY: source_header is the header of the source `src` pins.
-                let remaining = unsafe { (*source_header).dec_ref() };
-                debug_assert!(
-                    remaining > 0,
-                    "wait-set dec_ref drained source under the call's `src` pin"
-                );
             }
             // SAFETY: ep is live (as above).
             let lock = unsafe { &(*ep).lock };
@@ -3446,12 +3417,6 @@ pub fn sys_wait_set_remove(tf: UserFrame) -> Result<u64, SyscallError>
                     // Keep has_observer set only while a direct waiter is queued.
                     (*sig).refresh_observer();
                 }
-                // SAFETY: source_header is the header of the source `src` pins.
-                let remaining = unsafe { (*source_header).dec_ref() };
-                debug_assert!(
-                    remaining > 0,
-                    "wait-set dec_ref drained source under the call's `src` pin"
-                );
             }
             // SAFETY: sig is live (as above).
             let lock = unsafe { &(*sig).lock };
@@ -3490,12 +3455,6 @@ pub fn sys_wait_set_remove(tf: UserFrame) -> Result<u64, SyscallError>
                     (*eq).wait_set = core::ptr::null_mut();
                     (*eq).wait_set_member_idx = 0;
                 }
-                // SAFETY: source_header is the header of the source `src` pins.
-                let remaining = unsafe { (*source_header).dec_ref() };
-                debug_assert!(
-                    remaining > 0,
-                    "wait-set dec_ref drained source under the call's `src` pin"
-                );
             }
             // SAFETY: eq is live (as above).
             let lock = unsafe { &(*eq).lock };

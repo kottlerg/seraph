@@ -17,7 +17,10 @@
 //! open hands out the ring page and the notification its end waits on and
 //! the one it rings. A pipe an end has closed is spent, and the next open
 //! makes the FIFO a new pipe first. Removing either node revokes every cap
-//! handed out on its objects, so a removed name reaches nobody.
+//! handed out on its objects, so a removed name reaches nobody. The objects
+//! are created beneath viewd's copy of the tmpfs endpoint
+//! ([`super::pages::Pages`]), so the session's end, which revokes sessiond's
+//! original of that endpoint, ends them and those caps too.
 
 use fs_session::charged::Grant;
 use ipc::IpcMessage;

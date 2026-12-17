@@ -486,10 +486,11 @@ fn take(
 /// `None` when `id` names no open session of `minter`.
 ///
 /// The receive side leaves the set under the lock, before the set's receive
-/// thread can be handed the record, and so before any delete of it: the set
-/// holds a reference on the endpoint, which a member keeps alive, so a
-/// receive side deleted while a member would keep the endpoint and its
-/// queued callers, and its place in the set, until the set drops it.
+/// thread can be handed the record, and so before any delete of it: a
+/// member holds no reference on its endpoint, but the session's creator
+/// keeps the endpoint's original, so a receive side deleted while a member
+/// would leave the endpoint, its queued callers, and its place in the set
+/// until the creator's delete frees the endpoint.
 fn close(rt: &VfsdRuntime, minter: Minter, id: SessionId) -> Option<(Closed, Ended)>
 {
     let sessions = &rt.sessions;

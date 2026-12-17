@@ -84,7 +84,7 @@ each session's process tree verifying the machine set's apps against the boot st
 machine roots ([Signing and Chain of Trust](signing.md) § Scopes) (§ Discovery;
 [services/viewd/README.md](../services/viewd/README.md)), and serves each app's tree under
 `/apps/<identifier>` read-only from the app's store directory, once procmgr has verified the seal,
-every block a reader reads checked against the seal's line first
+every byte a reader reads checked against the seal first, but for a seal object's trailer
 ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md)). procmgr reads a file an app's seal
 lists, for a process whose signature policy holds the app role, through `READ_APP_FILE`: it verifies
 the seal in the app role under the root pin and seal hash the reader passes, and checks the file
@@ -104,9 +104,10 @@ stopping or ending a child whose main thread cannot take the upcall (§ Messages
 § Label 43: `INTERRUPT`, § Label 44: `OBSERVE`, § Label 45: `NARROW`), so the recorded identity and
 both rules hold for the code procmgr loaded; the child starts only once a view installer, minted on
 the session-creator capability over a root its parent chain reaches, has committed its view (§ Label
-49: `MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`). svctest creates the test apps so, its
-`session-launcher` fixture installing each child's view, and usertest launches its test apps through
-a job badge. Once sessiond has made a session's leader, it mints a view installer over it and hands
+49: `MINT_VIEW_INSTALLER`, § Label 50: `INSTALL_VIEW`). svctest creates the test apps so, through
+the leader of a session of its own whose view service launches each child, and usertest launches its
+test apps through a job badge. Once sessiond has made a session's leader, it mints a view installer
+over it and hands
 it to the session's view service (`ADOPT_LEADER`), which installs the view of each child the
 leader's jobs launch (`LAUNCH_VIEW`): it reads the child's identity and its manifest under the
 recorded seal, composes the view from the session view by path, within the job's ceiling and the
@@ -232,7 +233,11 @@ refuses it, as xtask's packer does. A set's sub-listings
 lie beside it, at its name followed by `.0` onwards in the same way. The view service serves an
 app's tree from its own store directory by seal hash, never from a directory a caller named, and
 checks every block, and every node of its tree file, against the seal after a copy into memory it
-alone maps.
+alone maps. It serves the seal's own files too, each checked whole: the seal object's body against
+the seal hash and a sub-listing against its root reference. The seal object's trailer is not
+checked, whatever procmgr has verified: the store's server chooses the trailer each read returns,
+so its records mean something only to a verifier that checks those same bytes, and only for the
+record that passes.
 
 **A set** is a signed listing that maps each identifier to one (root pin, seal hash) with the
 app's listing: the command names of its unhidden `terminal` and `none` entries, and whether it

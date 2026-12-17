@@ -22,15 +22,26 @@
 
 use core::ops::Range;
 
-/// The max of the sub-node a file read's session is charged to, in pages.
-/// The driver records the session, the read's one open and the one cache
-/// page procmgr holds at a time in the session's first page
-/// (services/fs/docs/fs-driver-protocol.md § Label 23), so one page is all
-/// a read needs; it also bounds what a file server, which procmgr does not
-/// trust, can charge the account per read. The node is not procmgr's own but
+/// The max of the sub-node a file read's session is charged to, in pages:
+/// 11, what one read costs on a file server that checks what it serves. A
+/// driver records the session, the read's one open and the one page procmgr
+/// holds at a time in the session's first page
+/// (services/fs/docs/fs-driver-protocol.md § Label 23). The view service,
+/// which checks each block of an app's file against its seal before it hands
+/// it over, also charges the open a page for each level of the file's hash
+/// tree, at most `objsig::app::tree::MAX_NODE_LEVELS`, and the page each
+/// `FS_READ_MEMORY` copies its checked block into, of which procmgr holds
+/// one at a time (services/viewd/docs/apps.md § Charging). The max also bounds
+/// what a file server, which procmgr does not trust, can charge the account
+/// per read, until the read's session ends. The node is not procmgr's own but
 /// the creator's or the sender's, so procmgr sets the bound rather than
 /// leaving it to that node.
-pub const READ_SESSION_MAX_PAGES: u64 = 1;
+pub const READ_SESSION_MAX_PAGES: u64 = 2 + objsig::app::tree::MAX_NODE_LEVELS as u64;
+
+// Budget: what one read of a reserve account can take of the system reserve
+// (services/memmgr/docs/memory-pool.md § Distribution policy) stays within
+// 16 pages.
+const _: () = assert!(READ_SESSION_MAX_PAGES <= 16);
 
 /// The procmgr error for an `FS_SESSION`, `FS_OPEN` or `FS_READ_MEMORY`
 /// refusal of the file server: `LIMIT` when the max of the session's node,

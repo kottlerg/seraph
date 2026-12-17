@@ -203,8 +203,10 @@ service executes as built, since procmgr verified it.
   tree keeps, so no client changes a file through a page it was lent or was handed. A socket's
   receive cap goes to its binder alone, each connection's send cap carries a badge the socket
   never repeats, and removing a socket or a FIFO revokes every cap handed out on its kernel
-  objects, so a removed name reaches nobody; a FIFO's ring header, which its ends write, is read
-  for its `closed` flag through one atomic load compared with zero. Every page of the trees, and
+  objects, so a removed name reaches nobody. The view service creates those objects beneath its
+  copy of the tmpfs endpoint, so the session's end revokes every cap handed out on them too. A
+  FIFO's ring header, which its ends write, is read for its `closed` flag through one atomic load
+  compared with zero. Every page of the trees, and
   of their sockets' and FIFOs' objects, is charged to a node of the session, so a client fills
   only its own session's quota ([services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md);
   `services/viewd`).
@@ -215,11 +217,14 @@ service executes as built, since procmgr verified it.
   every change: the gate refuses, `REQUEST_REFUSED`, each that an app cap's kind or rights do not
   admit, every mount label among them, and the service refuses the rest, `PERMISSION_DENIED`,
   whatever rights the cap carries. Every byte it hands over it read from the store itself and
-  checked against the seal's line first, and a page it hands for `FS_READ_MEMORY` is a copy only it
-  wrote, so neither the store's server nor a changed file in the store gives a reader a byte the
-  seal does not commit. An open's nodes and pages are charged to its client's node, so a client
-  fills only its own quota ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md);
-  `services/viewd`).
+  checked against the seal first, a file's against its line and the seal's own files whole, and a
+  page it hands for `FS_READ_MEMORY` is a copy only it wrote, so neither the store's server nor a
+  changed file in the store gives a reader a byte the seal does not commit, but for the seal
+  object's trailer: the view service does not check it, whatever procmgr has verified, so the
+  store's server chooses the trailer each read returns, and its records mean something only to a
+  verifier that checks those same bytes, and only for the record that passes. An open's nodes and
+  pages are charged to its client's node, so a client fills only its own quota
+  ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md); `services/viewd`).
 - sessiond answers the stop calls on a stop endpoint of its own, on which the only SENDs are those
   svcmgr's stop-source list hands a stop-authority holder, received by one thread that takes no
   lock but that of sessiond's tables, which no thread holds across a call, and calls only procmgr
@@ -1033,8 +1038,10 @@ servers of a session's endpoints execute as built.
   app leader and installs its view itself, through an installer it mints over the leader on its
   session creator and deletes after the commit, so it holds the originals of what it grants the
   leader, its own named entries and the session's resolver
-  ([services/sessiond/README.md](../services/sessiond/README.md)); svctest creates app children
-  through its `session-launcher` fixture, which installs each child's view.
+  ([services/sessiond/README.md](../services/sessiond/README.md)); svctest creates the app
+  children it starts through the leader of a session of its own, whose view service launches each,
+  and its `session-launcher` fixture, a holder of a session creator of its own, installs the views
+  of the few children its checks of that kind create.
 - Views under the rules of [namespace-model.md](namespace-model.md) § Views: an entry not granted is
   absent and answers not found; the view service composes each granted entry from its own session
   namespace by path, never from a capability a caller hands it; only `/apps/<identifier>` trees pass

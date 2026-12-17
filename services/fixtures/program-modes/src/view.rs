@@ -29,6 +29,9 @@
 //! - `reads:<file>`: `<file>` reads whole, and holds a byte.
 //! - `env:<key>=<value>`: the environment holds `<key>` at `<value>`;
 //!   `env:<key>`, with no `=`, that it does not hold `<key>`.
+//! - `late:<key>=<value>`: a read of the environment under a call deadline
+//!   that has passed does not hold `<key>`, and a read after it holds it at
+//!   `<value>`; the first check to read the environment.
 //! - `exe:<path>`: `std::env::current_exe` is `<path>`.
 //! - `pwd:<path>`: `std::env::current_dir` is `<path>`.
 //! - `spawn:<outcome>:<cwd>:<path>`, followed by the child's arguments up to
@@ -158,6 +161,7 @@ fn check(arg: &str) -> Result<(), (u8, String)>
         "cwd" => cwd(operand),
         "reads" => reads(operand),
         "env" => env(operand),
+        "late" => late(operand),
         "exe" => exe(operand),
         "pwd" => pwd(operand),
         "here" => here(operand),
@@ -311,6 +315,27 @@ fn env(operand: &str) -> Result<(), String>
     {
         Err(format!("{key} is {found:?}, not {want:?}"))
     }
+}
+
+/// Check, for an `operand` of `<key>=<value>`, that a read of the
+/// environment under a call deadline that has passed does not hold `<key>`
+/// and one after it holds `<key>` at `<value>`: the compatibility values an
+/// access cannot learn, a later one sets. Meaningful only as the first check
+/// to read the environment.
+fn late(operand: &str) -> Result<(), String>
+{
+    let Some((key, want)) = operand.split_once('=')
+    else
+    {
+        return Err(format!("{operand}: no value"));
+    };
+    let passed = std::time::Instant::now();
+    let early = std::os::seraph::with_call_deadline(passed, || std::env::var(key).ok());
+    if let Some(early) = early
+    {
+        return Err(format!("{key} is {early:?} under a passed deadline"));
+    }
+    env(operand).map_err(|reason| format!("after a passed deadline: {reason}, want {want}"))
 }
 
 /// Check `std::env::current_exe` is `path`.

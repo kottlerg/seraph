@@ -291,15 +291,16 @@ pub fn write_build_path<'a, W: fmt::Write>(
 }
 
 /// Whether a spawn across an app boundary drops an inherited environment
-/// entry from the child's environment: the runtime set the variable
-/// (`runtime_value`, the value it set) and the entry still holds that value
-/// (`child_value`). The child then computes its own from its own view. A
-/// value the program changed is the program's and passes; the caller asks
-/// only of entries the `Command` did not set, which pass as set.
+/// entry from the child's environment: the spawner's view gives the
+/// variable (`view_value`, the value it gives) and the entry still holds that
+/// value (`child_value`), whether the runtime set it or a same-app parent
+/// passed it. The child then computes its own from its own view. A value the
+/// program changed is the program's and passes; the caller asks only of
+/// entries the `Command` did not set, which pass as set.
 #[must_use]
-pub fn dropped_across_apps(runtime_value: Option<&[u8]>, child_value: Option<&[u8]>) -> bool
+pub fn dropped_across_apps(view_value: Option<&[u8]>, child_value: Option<&[u8]>) -> bool
 {
-    runtime_value.is_some() && child_value == runtime_value
+    view_value.is_some() && child_value == view_value
 }
 
 /// The directories a bare program name is searched in, from a `PATH` value:

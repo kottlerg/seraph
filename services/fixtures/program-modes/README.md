@@ -991,6 +991,7 @@ Each argument after `program-modes view` is one check:
 | `here:<dir>` | `read_dir(<dir>)` lists at least one name, and `metadata(<name>)` of each, a path relative to the working directory, succeeds: the working directory is `<dir>`, for one that takes no file |
 | `reads:<file>` | `read(<file>)` succeeds and returns at least one byte |
 | `env:<key>=<value>` | `std::env::var(<key>)` is `<value>`; `env:<key>`, with no `=`, that `<key>` is not set |
+| `late:<key>=<value>` | `std::env::var(<key>)` under a call deadline that has passed (`std::os::seraph::with_call_deadline`) is not set, and after it is `<value>`: the compatibility values an access cannot learn, a later one sets; the first check to read the environment |
 | `exe:<path>` | `std::env::current_exe()` is `<path>` |
 | `pwd:<path>` | `std::env::current_dir()` is `<path>` |
 | `spawn:<outcome>:<cwd>:<path>` | `std::process::Command::new(<path>)` with the arguments that follow up to a lone `;` or the last argument, in the working directory `<cwd>` (`-` names none, so the spawner's own passes), run to its exit: `ok` when the child exits 0, or `notfound`, `denied`, `unsupported` or `invalid` when the spawn fails with `NotFound`, `PermissionDenied`, `Unsupported` or `InvalidInput`. The child's arguments are not checks of this run; a `program-modes view` child runs its own |

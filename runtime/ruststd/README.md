@@ -769,14 +769,17 @@ entry; it is `Unsupported` in a process no app's entry made.
 
 ## Child process handles
 
-`std::os::seraph::process::ChildExt::process_handle` returns a spawned child's
-procmgr process-handle cap as the full `u64` capability handle, for the procmgr
-labels that take one. `Child::id` returns only the handle's slot index, since
-upstream fixes its width at `u32` and the handle's generation sits above that.
-`ChildExt::main_thread_cap` returns the child's main-thread capability, which
-the spawner keeps from procmgr's create reply until the `Child` drops; a debugger
-passes it to the thread syscalls that inspect and modify the child
-([docs/fault-handling.md](../../docs/fault-handling.md) § Debugging).
+`std::os::seraph::process::ChildExt::process_handle` returns a spawned child's procmgr handle as the
+full `u64` capability handle, for the procmgr labels that take one: the process handle for a child
+made from a file, and for an app's entry or program (§ Spawning) the launcher handle, which starts,
+queries, pipes and destroys the child and nothing else
+([procmgr IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 39). `Child::id`
+returns only the handle's slot index, since upstream fixes its width at `u32` and the handle's
+generation sits above that. `ChildExt::main_thread_cap` returns the child's main-thread capability,
+which the spawner keeps from procmgr's create reply until the `Child` drops; a debugger passes it to
+the thread syscalls that inspect and modify the child
+([docs/fault-handling.md](../../docs/fault-handling.md) § Debugging). It is zero for an app's entry
+or program, whose creator procmgr gives no thread cap.
 
 ---
 
@@ -895,10 +898,12 @@ region), confined to that region by `argv_env::blob_span`.
 
 ## Compatibility variables
 
-In a process an app's entry made, std sets the compatibility variables of
-[docs/filesystem-layout.md](../../docs/filesystem-layout.md) § Compatibility mapping when it first
-reads the environment, each only when the environment the spawner passed does not hold it, from
-what the process's view holds (`argv_env::app::fixed_value`):
+In a process that runs in a job's view (one that holds `viewd.job`: an app's entry or program a
+job's launch or spawn made), std sets the compatibility variables of
+[docs/filesystem-layout.md](../../docs/filesystem-layout.md) § Compatibility mapping at the first
+access to the environment that can learn them, each only when the environment the spawner passed
+does not hold it and the program has not set or removed it, from what the process's view holds
+(`argv_env::app::fixed_value`):
 
 | Variable | Value |
 |---|---|
@@ -911,14 +916,18 @@ what the process's view holds (`argv_env::app::fixed_value`):
 | `XDG_CACHE_HOME` | `/self/cache`, or `/scratch` with no container |
 | `PKG_CONFIG_PATH`, `CMAKE_PREFIX_PATH`, `CPATH`, `LIBRARY_PATH` | For each `/apps/<identifier>` tree the view holds other than its own, in the order `/apps` lists them, `/apps/<identifier>` and the subpath the mapping states, joined by `:`; unset when it holds none |
 
-A node is held when a walk from the process's root reaches it. A process no app's entry made (a
-service, a session's leader, a program) is given none, since the mapping describes an app's view.
+A node is held when a walk from the process's root reaches it, and not held when the walk answers
+not found. A process that holds no `viewd.job` (a service, a session's leader, an app leader among
+them, or a program made from a file) is given none, since the mapping describes a job's view. An
+access that cannot learn the values (the thread's call deadline passed, a walk or the identity query
+failed) sets none, and a later access asks again.
 
 A spawn across an app boundary (another app's entry, a command) drops from the child's environment
-each value std set that still holds the value it set and that the `Command` did not set, so the
-child computes its own from its own view (`argv_env::app::dropped_across_apps`); a value the program
-changed is the program's and passes. A same-app child shares the spawner's view and inherits the
-values as they are.
+each variable that still holds the value the spawner's view gives and that the `Command` did not
+set, whether std set it or a same-app parent passed it, so the child computes its own from its own
+view (`argv_env::app::dropped_across_apps`); a value the program changed is the program's and
+passes. Such a spawn fails with the error that leaves the spawner's values unknown. A same-app child
+shares the spawner's view and inherits the values as they are.
 
 ---
 

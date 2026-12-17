@@ -337,18 +337,25 @@ impl Command {
     /// std does not know that path, so an inherited one never names another
     /// directory. A `PWD` the caller set or removed itself is left as the
     /// caller left it. For a child launched `across_apps`, each
-    /// compatibility variable the runtime set and the program has not
-    /// changed is dropped, unless the caller set it on the `Command`, so the
-    /// child computes its own from its own view
-    /// (runtime/ruststd/README.md § Compatibility variables).
+    /// compatibility variable that still holds the value the spawner's view
+    /// gives is dropped, whether std set it or a same-app parent passed it,
+    /// unless the caller set it on the `Command`, so the child computes its
+    /// own from its own view (runtime/ruststd/README.md § Compatibility
+    /// variables).
+    ///
+    /// # Errors
+    ///
+    /// For a child launched `across_apps`, the error that leaves the
+    /// spawner's compatibility values unknown
+    /// (`sys::env::compatibility_values`).
     fn child_env(
         &self,
         working_dir: Option<OsString>,
         across_apps: bool,
-    ) -> crate::collections::BTreeMap<EnvKey, OsString> {
+    ) -> io::Result<crate::collections::BTreeMap<EnvKey, OsString>> {
         let mut env = self.env.capture();
         if across_apps {
-            for (key, value) in crate::sys::env::runtime_set() {
+            for (key, value) in crate::sys::env::compatibility_values()? {
                 let set_by_command = self.env.iter().any(|(k, _)| k == key.as_os_str());
                 if !set_by_command
                     && argv_env::app::dropped_across_apps(
@@ -362,7 +369,7 @@ impl Command {
         }
         let key = OsStr::new("PWD");
         if self.env.iter().any(|(k, _)| k == key) {
-            return env;
+            return Ok(env);
         }
         match working_dir {
             Some(path) => {
@@ -372,7 +379,7 @@ impl Command {
                 env.remove(key);
             }
         }
-        env
+        Ok(env)
     }
 
     /// The absolute path of the directory the child's cwd cap will address,
@@ -700,7 +707,7 @@ impl Command {
         // with the child's `PWD` entry, `Command::child_env`), UTF-8 like argv.
         let mut env_blob: Vec<u8> = Vec::new();
         let mut env_count: u64 = 0;
-        for (key, val) in self.child_env(working_dir, target.launches()) {
+        for (key, val) in self.child_env(working_dir, target.launches())? {
             let (Some(key_str), Some(val_str)) = (key.to_str(), val.to_str()) else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,

@@ -277,8 +277,8 @@ A language runtime sets each variable only when it is absent, from what the proc
 | `PKG_CONFIG_PATH`, `CMAKE_PREFIX_PATH`, `CPATH`, `LIBRARY_PATH` | for each `/apps/<identifier>` tree the process holds other than its own, `:`-joined: its `/lib/pkgconfig`, the tree itself, its `/include` and its `/lib`, in that order of the variables; unset when it holds none |
 
 The "else" values apply to an entry with no container (`/scratch`) or no settings declaration. At a
-spawn across an app boundary each value the runtime set and the program has not changed is dropped,
-so the child computes its own from its own view.
+spawn across an app boundary each variable that still holds the value the spawner's view gives is
+dropped, so the child computes its own from its own view.
 
 libc's compatibility work (design intent for #2177, v0.7.0) adds:
 

@@ -2311,7 +2311,11 @@ mod tests
             );
             let job = matches!(
                 op,
-                ViewOp::LaunchView | ViewOp::InheritView | ViewOp::Ticket
+                ViewOp::LaunchView
+                    | ViewOp::InheritView
+                    | ViewOp::Ticket
+                    | ViewOp::ResolveInJob
+                    | ViewOp::ResolveAppInJob
             );
             assert_eq!(op.served_on(Endpoint::Namespace), walk, "{op:?}");
             assert_eq!(op.served_on(Endpoint::Request), !walk, "{op:?}");

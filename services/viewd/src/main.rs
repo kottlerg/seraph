@@ -272,7 +272,8 @@ fn answer(
 }
 
 /// Answer the request `admitted` on a job badge into `reply`:
-/// `LAUNCH_VIEW`, `INHERIT_VIEW` and `TICKET`, the operations a job badge
+/// `LAUNCH_VIEW`, `INHERIT_VIEW`, `TICKET`, and `RESOLVE_COMMAND` and
+/// `RESOLVE_APP` in the view the badge names, the operations a job badge
 /// admits, on the request endpoint for the leader's badge and on the jobs
 /// endpoint for a launch view's; any other is refused as of the wrong kind.
 #[inline(never)]
@@ -298,6 +299,10 @@ fn answer_job(admitted: &Admitted<'_, ViewOp>, viewd: &Viewd, ipc_buf: *mut u64,
             reply.set_status(outcome.err().unwrap_or(viewd_errors::SUCCESS));
         }
         ViewOp::Ticket => reply.set_status(launch::ticket(viewd, admitted)),
+        ViewOp::ResolveInJob | ViewOp::ResolveAppInJob =>
+        {
+            resolve_into(admitted, viewd, ipc_buf, reply);
+        }
         ViewOp::Init
         | ViewOp::Resolve
         | ViewOp::ResolveApp

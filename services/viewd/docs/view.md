@@ -207,12 +207,12 @@ only when its grant holds one or the whole namespace ([launch.md](launch.md) § 
 The main thread is the request endpoint's one receiver, and serves sessiond and the leader alone:
 the leader's resolver and its job badges are minted on that endpoint. Every launch view's job badge
 is minted on the jobs endpoint, which the view service makes at `INIT` and on which three threads
-(`JOB_THREADS`) receive; they serve `LAUNCH_VIEW`, `INHERIT_VIEW` and `TICKET`, the operations a
-job badge admits, and refuse any other as of the wrong kind. The kernel gives a call's reply only to
-the thread that received it, so no request is handed to another thread: a job's request holds a
-jobs thread, never the leader's. Each of these four threads holds at most one install open over the
-leader's root at once, which procmgr's `INSTALLS_OPEN_MAX` (4) admits, as a compile-time assertion
-holds.
+(`JOB_THREADS`) receive; they serve `LAUNCH_VIEW`, `INHERIT_VIEW`, `TICKET`, `RESOLVE_COMMAND` and
+`RESOLVE_APP`, the operations a job badge admits, and refuse any other as of the wrong kind. The
+kernel gives a call's reply only to the thread that received it, so no request is handed to another
+thread: a job's request holds a jobs thread, never the leader's. Each of these four threads holds at
+most one install open over the leader's root at once, which procmgr's `INSTALLS_OPEN_MAX` (4)
+admits, as a compile-time assertion holds.
 
 Once `INIT` has composed the view, four threads (`NAMESPACE_THREADS`) receive on the namespace
 endpoint. A walk forwarded to an entry, or walking to it, waits on the entry's server for up to
@@ -226,17 +226,18 @@ the session view's are not counted. So one namespace thread is always free of th
 calls and serves the leader's walks, and one job's wedged server holds at most two threads.
 
 A jobs thread waits on a server only in the walk to a child's working directory: procmgr confirms
-the child on the installer before any call on the launcher's handle, and the manifest and the seal
-are read from the session's own stores. A walk to a working directory outside the tmpfs trees
-(`/temp`, `/tmp`, `/runtime`, `/scratch`) is made only once it is admitted too (`LaunchWalks`):
-while its job has no other in flight (`WALKS_PER_JOB`, 1) and the jobs threads fewer than two, the
-threads less one (`LAUNCH_WALKS_MAX`); otherwise the launch is refused `LIMIT` at once. So one jobs
-thread always serves the requests that wait on no server, whatever the jobs whose walks are held.
-What is promised is the leader's: its requests and its walks never wait behind a job's. Another
-job's launch is promised a thread, not a working directory: while two jobs' walks wait, a third
-job's launch that names a working directory outside the tmpfs trees is refused `LIMIT` until one
-ends, within `CALL_TIMEOUT_MS`, and its walks through the namespace threads may be answered
-`OutOfResources` while the launch views' three calls are held.
+the child on the installer before any call on the launcher's handle, the manifest and the seal are
+read from the session's own stores, and a resolve reads the app's seal from the session's own store
+and answers with the view service's own trees of the apps. A walk to a working directory outside the
+tmpfs trees (`/temp`, `/tmp`, `/runtime`, `/scratch`) is made only once it is admitted too
+(`LaunchWalks`): while its job has no other in flight (`WALKS_PER_JOB`, 1) and the jobs threads
+fewer than two, the threads less one (`LAUNCH_WALKS_MAX`); otherwise the launch is refused `LIMIT`
+at once. So one jobs thread always serves the requests that wait on no server, whatever the jobs
+whose walks are held. What is promised is the leader's: its requests and its walks never wait behind
+a job's. Another job's launch is promised a thread, not a working directory: while two jobs' walks
+wait, a third job's launch that names a working directory outside the tmpfs trees is refused `LIMIT`
+until one ends, within `CALL_TIMEOUT_MS`, and its walks through the namespace threads may be
+answered `OutOfResources` while the launch views' three calls are held.
 
 One more thread drains the ends of launched processes and jobs procmgr posts ([launch.md](launch.md)
 § Lifetimes). The view is read-only after `INIT` apart from the forwarded entries' caps, whose table

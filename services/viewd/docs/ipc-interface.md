@@ -1,12 +1,11 @@
 # viewd IPC Interface
 
-IPC interface specification for the view service: its four endpoints, sessiond's `INIT` and
-`ADOPT_LEADER`, a launcher's `RESOLVE_COMMAND` and `RESOLVE_APP`, on the leader's resolver or a
-job badge, the leader's `JOB_BADGE`,
-`REFERRALS` and `VOLUME_PLACER`, a job badge's `LAUNCH_VIEW` and `TICKET`, a volume placer's
-`ADD_VOLUME`, the namespace labels its node caps serve, and
-the fs-driver labels of its tmpfs and apps endpoints. The label values, the request decoders and the
-gate table are `shared/ipc/src/viewd_labels.rs`; the reply codes are
+IPC interface specification for the view service: its five endpoints, sessiond's `INIT` and
+`ADOPT_LEADER`, a launcher's `RESOLVE_COMMAND` and `RESOLVE_APP`, on the leader's resolver or a job
+badge, the leader's `JOB_BADGE`, `REFERRALS` and `VOLUME_PLACER`, a job badge's `LAUNCH_VIEW`,
+`INHERIT_VIEW` and `TICKET`, a volume placer's `ADD_VOLUME`, the namespace labels its node caps
+serve, and the fs-driver labels of its tmpfs and apps endpoints. The label values, the request
+decoders and the gate table are `shared/ipc/src/viewd_labels.rs`; the reply codes are
 `shared/ipc/src/viewd_errors.rs`.
 
 ---

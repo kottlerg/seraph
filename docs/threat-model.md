@@ -1047,8 +1047,10 @@ servers of a session's endpoints execute as built.
   and serves an app leader its app's own storage only by procmgr's record of the leader, read on a
   query-only launcher copy sessiond hands it, never by sessiond's word, as built
   ([services/viewd/docs/ipc-interface.md](../services/viewd/docs/ipc-interface.md) § Label 6);
-  planned, the creator takes them from the session's set
-  ([#2144](https://github.com/kottlerg/seraph/issues/2144)).
+  and a launcher takes them from the session's set, answered by the view service's
+  `RESOLVE_COMMAND` or `RESOLVE_APP` from the set row, as built
+  ([services/viewd/docs/ipc-interface.md](../services/viewd/docs/ipc-interface.md) § Label 2:
+  `RESOLVE_COMMAND`, § Label 3: `RESOLVE_APP`).
 - A parent never holds what its child was granted: `CREATE_FROM_APP` answers its creator with a
   launcher handle alone, which carries no `CONFIGURE_NAMESPACE`, `CHECKPOINT` or `DEBUG` and no
   capability of the child's threads, so the creator cannot replace the code procmgr loaded, and

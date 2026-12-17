@@ -9,12 +9,12 @@
 //! paths, each checked against its view (`viewd_compose::launch::ceiling`),
 //! and receives a job badge, a SEND of kind `viewd_labels::JOB` whose
 //! identity names the job and the view of its holder, the session view for
-//! the leader's. The leader's badges are minted on the request endpoint,
-//! whose one receiver serves sessiond and the leader alone; a launch view's
-//! on the jobs endpoint, which [`crate::JOB_THREADS`] threads of their own
-//! serve, so no job's request holds a thread the leader's needs. `LAUNCH_VIEW` on a job badge
-//! composes the view of a child `CREATE_FROM_APP` made: the child's app as
-//! procmgr recorded it, mapped by a set row of the session; its manifest,
+//! the leader's. The leader's badges are minted on the request endpoint, whose
+//! one receiver serves sessiond and the leader alone; a launch view's on the
+//! jobs endpoint, which [`crate::JOB_THREADS`] threads of their own serve, so
+//! no job's request holds a thread the leader's needs. `LAUNCH_VIEW` on a job
+//! badge composes the view of a child `CREATE_FROM_APP` made: the child's app
+//! as procmgr recorded it, mapped by a set row of the session; its manifest,
 //! read under the recorded seal and checked against it; and the session
 //! paths the launcher names, each held by the launcher's view, asked by the
 //! entry and within the job's ceiling, and with `viewd_labels::LAUNCH_ASKS`

@@ -2103,15 +2103,18 @@ impl<'a> RootScope<'a>
     #[must_use]
     pub fn is_valid(&self) -> bool
     {
-        if self.scope == 0
+        Self::shape_is_valid(self.scope, self.label.len()) && !self.label.contains(&0)
+    }
+
+    /// Whether `scope` with a label of `len` bytes, none of them NUL, makes
+    /// a valid scope ([`Self::is_valid`]).
+    fn shape_is_valid(scope: u64, len: usize) -> bool
+    {
+        if scope == 0
         {
-            return self.label.is_empty();
+            return len == 0;
         }
-        self.scope & !TRUST_SCOPES == 0
-            && self.scope.is_power_of_two()
-            && !self.label.is_empty()
-            && self.label.len() <= ROOT_LABEL_MAX
-            && !self.label.contains(&0)
+        scope & !TRUST_SCOPES == 0 && scope.is_power_of_two() && len != 0 && len <= ROOT_LABEL_MAX
     }
 
     /// The scope at data words `at` to `at + ROOT_SCOPE_WORDS - 1` of
@@ -2125,20 +2128,35 @@ impl<'a> RootScope<'a>
         {
             return None;
         }
-        let first = at.checked_add(1)?.checked_mul(8)?;
-        let bytes = msg
-            .data_bytes()
-            .get(first..first.checked_add(ROOT_LABEL_MAX)?)?;
+        // The label's bytes are judged in a copy read word by word, and the
+        // message's bytes are only borrowed for the label once its length is
+        // known: a search over the message's byte view costs a bounded
+        // verification far more than one over a local array.
+        let mut bytes = [0u8; ROOT_LABEL_MAX];
+        for (chunk, word) in bytes
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(at.checked_add(1)?..)
+        {
+            *chunk = msg.word(word).to_le_bytes();
+        }
         let len = bytes
             .iter()
             .position(|&byte| byte == 0)
             .unwrap_or(ROOT_LABEL_MAX);
-        let (label, padding) = bytes.split_at_checked(len)?;
-        let read = Self {
-            scope: msg.word(at),
-            label,
-        };
-        (padding.iter().all(|&byte| byte == 0) && read.is_valid()).then_some(read)
+        let padded = bytes
+            .iter()
+            .enumerate()
+            .all(|(index, &byte)| index < len || byte == 0);
+        let scope = msg.word(at);
+        if !padded || !Self::shape_is_valid(scope, len)
+        {
+            return None;
+        }
+        let first = at.checked_add(1)?.checked_mul(8)?;
+        let label = msg.data_bytes().get(first..first.checked_add(len)?)?;
+        Some(Self { scope, label })
     }
 
     /// Write the scope to `out` from word `at` and return the word after
@@ -4648,13 +4666,16 @@ mod proofs
 
     /// Every reply of up to 6 data words is decoded as a `QUERY_ROOT`
     /// answer exactly: 5 words reach the scope and every byte of the label,
-    /// and a sixth a word past it. The label's 32 bytes are the longest loop,
-    /// so an unwind bound of 33 covers it.
+    /// and a sixth a word past it. What it reads is a valid scope, whose
+    /// round trip [`every_root_scope_is_encoded_exactly`] proves for every
+    /// valid scope, so the two make [`property::root_scope_holds`]. The
+    /// label's 32 bytes are the longest loop, so an unwind bound of 33
+    /// covers it.
     #[kani::proof]
     #[kani::unwind(33)]
     fn every_root_scope_is_decoded_exactly()
     {
-        property::root_scope_holds(&property::any_message::<6>());
+        let _ = property::root_scope_decoded(&property::any_message::<6>());
     }
 
     /// Every root scope of any scope word and a label of up to 32 bytes of

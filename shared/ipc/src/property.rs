@@ -5243,7 +5243,7 @@ pub(crate) fn root_scope_read(msg: &IpcMessage, at: usize) -> Option<(u64, usize
     }
     let scope = word_of(msg, at);
     let len = (0..32).find(|&i| label_byte(msg, at, i) == 0).unwrap_or(32);
-    let padded = (len..32).all(|i| label_byte(msg, at, i) == 0);
+    let padded = (0..32).all(|i| i < len || label_byte(msg, at, i) == 0);
     let named = matches!(
         scope,
         TRUST_SCOPE_SYSTEM | TRUST_SCOPE_MACHINE | TRUST_SCOPE_OWNER
@@ -5252,17 +5252,17 @@ pub(crate) fn root_scope_read(msg: &IpcMessage, at: usize) -> Option<(u64, usize
 }
 
 /// Whether `read` is the root scope at word `at` of `msg`: its scope the
-/// scope word, its label the label's bytes before the first NUL.
+/// scope word, its label the message's own bytes of the label before the
+/// first NUL, borrowed in place.
 fn root_scope_is(read: &RootScope<'_>, msg: &IpcMessage, at: usize) -> bool
 {
     root_scope_read(msg, at).is_some_and(|(scope, len)| {
+        let first = at.saturating_add(1).saturating_mul(WORD);
         read.scope == scope
-            && read.label.len() == len
-            && read
-                .label
-                .iter()
-                .enumerate()
-                .all(|(i, &b)| b == label_byte(msg, at, i))
+            && msg
+                .data_bytes()
+                .get(first..first.saturating_add(len))
+                .is_some_and(|label| core::ptr::eq(read.label, label))
     })
 }
 
@@ -5271,6 +5271,18 @@ fn root_scope_is(read: &RootScope<'_>, msg: &IpcMessage, at: usize) -> bool
 /// [`RootScope::encode`], is read back the same.
 pub(crate) fn root_scope_holds(reply: &IpcMessage)
 {
+    if let Some(read) = root_scope_decoded(reply)
+    {
+        root_scope_round_trip_holds(reply.label, read);
+    }
+}
+
+/// The decode half of [`root_scope_holds`]: [`RootScope::decode`] reads
+/// `reply`'s words 0 to 4 exactly as [`root_scope_read`] does. Returns what
+/// was read, which is a valid scope ([`RootScope::is_valid`]), for the
+/// round trip.
+pub(crate) fn root_scope_decoded(reply: &IpcMessage) -> Option<RootScope<'_>>
+{
     let decoded = RootScope::decode(reply, 0);
     let expected = root_scope_read(reply, 0);
     assert!(
@@ -5278,10 +5290,7 @@ pub(crate) fn root_scope_holds(reply: &IpcMessage)
             && decoded.is_none_or(|read| root_scope_is(&read, reply, 0)),
         "a root scope was judged otherwise"
     );
-    if let Some(read) = decoded
-    {
-        root_scope_round_trip_holds(reply.label, read);
-    }
+    decoded
 }
 
 /// [`RootScope::encode`] of `read` in a reply labelled `label` writes it
@@ -5322,7 +5331,8 @@ pub(crate) fn query_root_request_holds(req: &IpcMessage)
             .words(0, &read.words())
             .build();
         assert!(
-            QueryRootRequest::decode(&again) == Some(read),
+            QueryRootRequest::decode(&again)
+                .is_some_and(|again| same_digest(&again.pin, &read.pin)),
             "a QUERY_ROOT request was not read back as it was built"
         );
     }

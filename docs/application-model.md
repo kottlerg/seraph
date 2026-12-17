@@ -85,7 +85,7 @@ each session's process tree verifying the machine set's apps against the boot st
 machine roots ([Signing and Chain of Trust](signing.md) § Scopes) (§ Discovery;
 [services/viewd/README.md](../services/viewd/README.md)), and serves each app's tree under
 `/apps/<identifier>` read-only from the app's store directory, once procmgr has verified the seal,
-every block a reader reads checked against the seal's line first
+every byte a reader reads checked against the seal first, but for a seal object's trailer
 ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md)). procmgr reads a file an app's seal
 lists, for a process whose signature policy holds the app role, through `READ_APP_FILE`: it verifies
 the seal in the app role under the root pin and seal hash the reader passes, and checks the file
@@ -230,7 +230,11 @@ refuses it, as xtask's packer does. A set's sub-listings
 lie beside it, at its name followed by `.0` onwards in the same way. The view service serves an
 app's tree from its own store directory by seal hash, never from a directory a caller named, and
 checks every block, and every node of its tree file, against the seal after a copy into memory it
-alone maps.
+alone maps. It serves the seal's own files too, each checked whole: the seal object's body against
+the seal hash and a sub-listing against its root reference. The seal object's trailer is not
+checked, whatever procmgr has verified: the store's server chooses the trailer each read returns,
+so its records mean something only to a verifier that checks those same bytes, and only for the
+record that passes.
 
 **A set** is a signed listing that maps each identifier to one (root pin, seal hash) with the
 app's listing: the command names of its unhidden `terminal` and `none` entries, and whether it

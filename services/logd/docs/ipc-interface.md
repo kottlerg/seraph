@@ -637,9 +637,9 @@ logd makes the token, rather than taking one from the subscriber, so no other
 reference to it exists: a capability a subscriber moved could share its object
 with the signal or with another subscription's token, which would hold logd at
 two references and the subscription past its subscriber. The token, not the
-signal's Notification, is observed because a wait on the Notification and its
-wait-set membership are references the kernel counts, so the Notification does
-not fall to one reference while its subscriber waits on it.
+signal's Notification, is observed because a wait on the Notification is a
+reference the kernel counts, so the Notification does not fall to one reference
+while its subscriber waits on it.
 
 **logd's end.** The subscriber can bind a sole-reference observer of its own on
 its token: when logd dies, or ends the subscription, the token falls to the

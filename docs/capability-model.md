@@ -1024,15 +1024,9 @@ wherever the capability went:
   records of the session. No revoke waits on the server. The creator then deletes the original.
 - A kernel object the server creates for the session, such as an endpoint it serves the session on
   or a notification of a pipe, is in the same revoke's reach when the server creates it anchored
-  under the session's SEND (§ Object Creation); one it creates as a root outlives the session, with
-  every capability made from it. The revoke ends every capability of an anchored object, but a
-  wait-set membership holds its own reference on its source and is removed only through a
-  capability to it, so an anchored object a process holds in a wait set is freed only once that
-  process removes it before the revoke, or its wait set is freed
-  ([ipc-internals.md](../core/kernel/docs/ipc-internals.md) § Wait Set Add/Remove). The server
-  is told of the end only after the revoke, so it receives on such an object directly and adds
-  none to a wait set: one it adds stays allocated, with its member slot, until its wait set is
-  freed.
+  under the session's SEND (§ Object Creation), its own wait set holding it or not, since a wait-set
+  member keeps no object alive; one it creates as a root outlives the session, with every capability
+  made from it.
 - A restarted server whose session capabilities name nothing its restart loses is handed its live
   sessions' receive sides again, each a fresh receive-only copy with a fresh SEND from the parent,
   and the capabilities clients hold outlive the restart: a server session that keeps its records
@@ -1085,14 +1079,14 @@ the bracketed Read only when the Memory cap it is retyped from carries `Phys`
 and a freshly created CSpace capability carries no Revoke right.
 
 The new capability is a derivation root, except that the endpoint and notification creates take an
-optional anchor, an Endpoint capability of the caller: with one, the new capability is created as
-a child of the anchor, so a revoke of the anchor or of an ancestor of it frees the new object with
-every capability made from it (§ Revocation), unless a wait set still holds it as a member
-(§ Per-session endpoint pattern). The anchor needs no right, as a derivation's source
-needs none, and changes neither the object's funding nor the new capability's rights. A server
-uses it to tie an object it creates for a session to the session's revoke (§ Per-session endpoint
-pattern). The call, its refusals, and why only an Endpoint anchors are in
-[syscalls.md](../core/kernel/docs/syscalls.md#sys_cap_create_endpoint-7) and
+optional anchor, an Endpoint capability of the caller: with one, the new capability is created as a
+child of the anchor, so a revoke of the anchor or of an ancestor of it frees the new object with
+every capability made from it (§ Revocation), and the object leaves any wait set it is a member of,
+since a member holds no reference on its source (§ Per-session endpoint pattern). The anchor needs
+no right, as a derivation's source needs none, and changes neither the object's funding nor the new
+capability's rights. A server uses it to tie an object it creates for a session to the session's
+revoke (§ Per-session endpoint pattern). The call, its refusals, and why only an Endpoint anchors
+are in [syscalls.md](../core/kernel/docs/syscalls.md#sys_cap_create_endpoint-7) and
 [capability-internals.md](../core/kernel/docs/capability-internals.md#anchored-creation)
 § Anchored Creation.
 
@@ -1159,8 +1153,8 @@ cascade: revoking a child's CSpace destroys all caps the child held,
 which deallocates every kernel object only the child referenced, which
 credits each object's bytes back to the Memory cap it was retyped from.
 An object the child created that another process still references (a
-capability to it, or a kernel-internal reference such as a wait-set
-membership or an interrupt binding) is not destroyed: it lives on until its last reference goes,
+capability to it, or a kernel-internal reference such as an interrupt
+binding) is not destroyed: it lives on until its last reference goes,
 its bytes stay debited from its source Memory object, and a capability to
 it keeps working as before. memmgr returns the child's frames to its pool
 when procmgr sends `PROCESS_DIED`, except a frame such an object still

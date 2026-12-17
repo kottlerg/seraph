@@ -675,9 +675,9 @@ impl Hold
     }
 
     /// Give `slot` a new endpoint in place of the one its undelivered fault
-    /// was redirected to. crashd's cap and the wait set's membership go, so
-    /// a late delivery's own reference is that endpoint's last, and the fault
-    /// is released unhandled when it parks there
+    /// was redirected to. The endpoint leaves the wait set and crashd's cap
+    /// goes, so a late delivery's own reference is that endpoint's last, and
+    /// the fault is released unhandled when it parks there
     /// (docs/fault-handling.md § Liveness, rule 1). With no new endpoint the
     /// slot is retired.
     fn replace(&mut self, slot: usize)

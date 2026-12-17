@@ -33,23 +33,10 @@ const _: () = assert!(ipc::procmgr_labels::READ_APP_FILE_PATH_MAX == ident::PATH
 /// most.
 pub const APP_REQUEST_DEADLINE_MS: u64 = 30_000;
 
-/// The longest record procmgr reads in a seal's trailer: its header, signed
-/// attributes naming a name of at most `objsig::NAME_MAX` bytes (an
-/// identifier is at most `ident::IDENTIFIER_MAX`), the longest chain of
-/// certificates, and the signature.
-const SEAL_RECORD_MAX: usize = trailer::RECORD_HEADER_LEN
-    + objsig::attrs::FIXED_LEN
-    + objsig::NAME_MAX
-    + trailer::MAX_CERTIFICATES * objsig::cert::MAX_LEN
-    + trailer::SIGNATURE_LEN;
-
-/// The longest seal object procmgr reads: a root of [`ROOT_MAX`] bytes and a
-/// trailer of `objsig::trailer::MAX_RECORDS` records of at most
-/// [`SEAL_RECORD_MAX`] bytes each. A longer object is not a seal procmgr
-/// verifies; one this long takes about 160 KiB of its sender's account for
-/// the read.
-pub const SEAL_OBJECT_MAX: u64 =
-    (ROOT_MAX + trailer::FOOTER_LEN + RECORDS_MAX * SEAL_RECORD_MAX) as u64;
+/// The longest seal object procmgr reads, `objsig::app::SEAL_OBJECT_MAX`
+/// (about 160 KiB). A longer object is not a seal procmgr verifies; one this
+/// long takes about 160 KiB of its sender's account for the read.
+pub const SEAL_OBJECT_MAX: u64 = objsig::app::SEAL_OBJECT_MAX as u64;
 
 // The bound stays within what one read asks of its sender's account: under
 // 256 KiB.

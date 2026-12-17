@@ -46,7 +46,7 @@ use svctest_fixtures::apps::{
     SECOND_APP, SECOND_ENTRY, SECOND_PROGRAM, SHOWN_ENTRY, needs_fixture_chain,
 };
 
-use super::app_read::{App, DIRECTORY_RIGHTS, directory_path, fixtures_set, row};
+use super::app_read::{App, DIRECTORY_RIGHTS, directory_path, evict_seal_cache, fixtures_set, row};
 use super::job_leader::{Host, JobLeader, LAUNCH_REFUSED};
 use super::procmgr::{SPAWN_TARGET_PATH, expect_create, spawn_target_file};
 use crate::bootstrap::Caps;
@@ -69,6 +69,11 @@ const CREATOR_BADGE: u64 = 0xA9;
 /// The label of a child's call for the store directories it creates from,
 /// which the answer carries in order (services/fixtures/program-modes/src/app.rs).
 pub(super) const DIRECTORIES: u64 = 9;
+
+/// The label of a child's call before it creates from its bundle, which the
+/// answer gives once procmgr's seal cache holds no root of its app's seal
+/// (services/fixtures/program-modes/src/app.rs).
+const BUNDLE_READY: u64 = 11;
 
 pub fn phases() -> &'static [Phase]
 {
@@ -150,8 +155,26 @@ pub(super) fn create_app_at(
         namespace_lookup_dir(root_dir_cap(), &path, DIRECTORY_RIGHTS)
             .unwrap_or_else(|e| panic!("{PHASE}: look up {path}: {e}"))
     };
-    let directory = lookup(app);
-    let interpreter = interpreter.map(lookup);
+    create_app_in(
+        endpoint,
+        (lookup(app), interpreter.map(lookup)),
+        target,
+        (flags, creator),
+        args,
+    )
+}
+
+/// [`create_app_at`], from the directory caps `directory` and
+/// `interpreter`, which it deletes: store directories, or the view
+/// service's trees of the apps.
+fn create_app_in(
+    endpoint: u64,
+    (directory, interpreter): (u64, Option<u64>),
+    target: &procmgr_labels::AppTarget<'_>,
+    (flags, creator): (u64, Option<&Creator>),
+    args: &[&str],
+) -> Reply
+{
     let mut blob = format!("{ARGV0}\0");
     for arg in args
     {
@@ -387,8 +410,28 @@ fn run_with_directories(reply: &Reply, what: &str, creator: &Creator, apps: &[&A
     run_serving(reply, what, Some((creator, apps)));
 }
 
+/// [`run`], for a child that creates from its bundle once started: its call
+/// on `creator` ([`BUNDLE_READY`]) is answered once procmgr's seal cache
+/// holds no root of the seal of `app`, its own app.
+fn run_from_bundle(reply: &Reply, what: &str, creator: &Creator, app: &App)
+{
+    run_answering(reply, what, || answer_bundle_ready(creator, app, what));
+}
+
 /// The body of [`run`] and [`run_with_directories`].
 fn run_serving(reply: &Reply, what: &str, directories: Option<(&Creator, &[&App])>)
+{
+    run_answering(reply, what, || {
+        if let Some((creator, apps)) = directories
+        {
+            answer_directories(creator, apps, what);
+        }
+    });
+}
+
+/// Start the child `reply` created, have `answer` answer its calls, run it
+/// to its exit, assert it exited 0, and delete the reply's caps.
+fn run_answering(reply: &Reply, what: &str, answer: impl FnOnce())
 {
     let handle = created(reply, what);
     super::budget::expect_reply(
@@ -397,10 +440,7 @@ fn run_serving(reply: &Reply, what: &str, directories: Option<(&Creator, &[&App]
         procmgr_errors::SUCCESS,
         &format!("START_PROCESS of {what}"),
     );
-    if let Some((creator, apps)) = directories
-    {
-        answer_directories(creator, apps, what);
-    }
+    answer();
     let reason = super::budget::finish(handle, what);
     assert_eq!(reason, 0, "{PHASE}: {what} exited with reason {reason:#x}");
     for &cap in reply.caps()
@@ -446,6 +486,29 @@ pub(super) fn answer_directories(creator: &Creator, apps: &[&App], what: &str)
         let _ = syscall::cap_delete(cap);
     }
     replied.unwrap_or_else(|e| panic!("{PHASE}: {what}: answering its call failed ({e})"));
+}
+
+/// Receive the call [`BUNDLE_READY`] the child `what` makes on `creator`,
+/// have procmgr verify other seals until its seal cache holds no root of the
+/// seal of `app` (`super::app_read::evict_seal_cache`), and answer it.
+fn answer_bundle_ready(creator: &Creator, app: &App, what: &str)
+{
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    let msg = unsafe { ipc::ipc_recv_timeout(creator.endpoint(), current_ipc_buf(), 10_000) }
+        .unwrap_or_else(|e| panic!("{PHASE}: {what}: the child never called ({e})"));
+    assert_eq!(
+        msg.label, BUNDLE_READY,
+        "{PHASE}: {what}: the child called with label {}, not before its create",
+        msg.label
+    );
+    for &cap in msg.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    evict_seal_cache(&[app], what);
+    // SAFETY: as above; the receive left a reply pending.
+    unsafe { ipc::ipc_reply(&IpcMessage::new(0), current_ipc_buf()) }
+        .unwrap_or_else(|e| panic!("{PHASE}: {what}: answering its call failed ({e})"));
 }
 
 /// Step 3 of the phase, for a job-control handle: the identity app's
@@ -806,8 +869,13 @@ impl Apps
 ///    script's app and the interpreter; a create whose interpreter flag
 ///    disagrees with the entry is refused `INTERPRETER_REFUSED`.
 /// 5. A program of the creator's own app starts from a process of that app,
-///    and is refused from svctest, which has no identity, and for a path the
-///    seal does not list or lists as data.
+///    created from its bundle, the view service's tree of the app, with
+///    procmgr's seal cache holding no root of the app's seal; it is refused
+///    from svctest, which has no identity, and for a path the seal does not
+///    list or lists as data. The second app's entry and the interpreted
+///    entry start too from the apps' trees in the job leader's view, each
+///    with the cache holding no root of their seals: procmgr reads the seal
+///    from the tree. The second app's seal lists its files in sub-listings.
 /// 6. A hidden entry starts from a process of its own app and is refused from
 ///    svctest and from a process of another app.
 /// 7. The create flag that asks for a session creator is refused on
@@ -843,6 +911,7 @@ fn procmgr_app_create_phase(caps: &Caps)
     job_control_handle(&apps, &host);
     interpreted_entry(&apps, &host);
     own_program(&apps, &host);
+    view_tree_creates(&apps, &leader, &host);
     hidden_entry(&apps, &host);
     session_creator(&apps, &leader);
     view_pending(&apps);
@@ -1167,7 +1236,7 @@ fn own_program(apps: &Apps, host: &Host)
         args.extend_from_slice(then);
         let what = format!("the second app creating its own {path}, answered {code}");
         let creator = Creator::granting();
-        run_with_directories(
+        run_from_bundle(
             &create_app_at(
                 host.relay(),
                 &second.app,
@@ -1177,9 +1246,60 @@ fn own_program(apps: &Apps, host: &Host)
             ),
             &what,
             &creator,
-            &[&second.app],
+            &second.app,
         );
     }
+}
+
+/// Step 5 of the phase, from the trees of the job leader's view.
+fn view_tree_creates(apps: &Apps, leader: &JobLeader, host: &Host)
+{
+    let second = Launch {
+        app: apps.second,
+        identifier: SECOND_APP,
+        entry: SECOND_ENTRY,
+    };
+    let what = "the second app's entry from its tree";
+    evict_seal_cache(&[&second.app], what);
+    let reply = create_app_in(
+        host.relay(),
+        (leader.app_tree(SECOND_APP, PHASE), None),
+        &second.target(),
+        (0, None),
+        &["app", "identity", SECOND_APP, SECOND_ENTRY],
+    );
+    run(&reply, what);
+
+    let script = Launch {
+        app: apps.script,
+        identifier: SCRIPT_APP,
+        entry: SCRIPT_ENTRY,
+    };
+    let interpreter = Launch {
+        app: apps.interpreter,
+        identifier: INTERPRETER_APP,
+        entry: INTERPRETER_ENTRY,
+    };
+    let what = "the interpreted entry from its trees";
+    evict_seal_cache(&[&script.app, &interpreter.app], what);
+    let reply = create_app_in(
+        host.relay(),
+        (
+            leader.app_tree(SCRIPT_APP, PHASE),
+            Some(leader.app_tree(INTERPRETER_APP, PHASE)),
+        ),
+        &script.target(),
+        (procmgr_labels::CREATE_APP_INTERPRETER, None),
+        &[
+            "app",
+            "identity",
+            SCRIPT_APP,
+            SCRIPT_ENTRY,
+            INTERPRETER_APP,
+            INTERPRETER_ENTRY,
+        ],
+    );
+    run(&reply, what);
 }
 
 /// Step 6 of the phase.

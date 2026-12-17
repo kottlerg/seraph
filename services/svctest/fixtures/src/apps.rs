@@ -134,7 +134,8 @@ pub const LEADER_CHANGED_FILE: &str = "share/changed";
 pub const LEADER_CHANGED_BLOCK: usize = 1;
 
 /// The app with a second program-role file: entry [`SECOND_ENTRY`], and
-/// [`SECOND_PROGRAM`], a program line no entry names.
+/// [`SECOND_PROGRAM`], a program line no entry names. Its seal lists its
+/// files in sub-listings, so a create of either reads its line from one.
 pub const SECOND_APP: &str = "test.seraph.second";
 
 /// The entry of [`SECOND_APP`].

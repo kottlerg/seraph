@@ -240,7 +240,14 @@ fn answer(
         }
         (ViewOp::AdoptLeader, Some(viewd)) =>
         {
-            let outcome = launch::adopt_leader(viewd, admitted, ipc_buf);
+            // The answer is due within `ADOPT_DEADLINE_MS`: every call the
+            // adopt makes is bounded by what remains of it.
+            let now = std::time::Instant::now();
+            let due = std::time::Duration::from_millis(u64::from(vl::ADOPT_DEADLINE_MS));
+            let outcome =
+                std::os::seraph::with_call_deadline(now.checked_add(due).unwrap_or(now), || {
+                    launch::adopt_leader(viewd, admitted, ipc_buf)
+                });
             reply.set_status(outcome.err().unwrap_or(viewd_errors::SUCCESS));
         }
         // `Endpoint::Request` holds only the operations above.

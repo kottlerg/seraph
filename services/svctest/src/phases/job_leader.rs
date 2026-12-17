@@ -32,11 +32,11 @@ use std::time::{Duration, Instant};
 
 use ipc::{IpcMessage, fs_errors, fs_labels, procmgr_errors, procmgr_labels};
 use objsig::app::Set;
-use std::os::seraph::{current_ipc_buf, namespace_lookup_file};
+use std::os::seraph::{current_ipc_buf, namespace_lookup_dir, namespace_lookup_file};
 use svctest_fixtures::apps::{IDENTITY_APP, IDENTITY_ENTRY};
 
 use super::app_create::{Creator, Launch, Reply, create_app_at, created};
-use super::app_read::{fixtures_set, row};
+use super::app_read::{DIRECTORY_RIGHTS, fixtures_set, row};
 use super::sessiond::Session;
 use crate::bootstrap::Caps;
 
@@ -64,11 +64,12 @@ const RELAY_EXIT: u64 = 0x1_0002;
 /// host's ready call.
 const WAIT: Duration = Duration::from_secs(10);
 
-/// An open session of the `job-leader` profile and the SEND svctest relays
-/// through its leader.
+/// An open session of the `job-leader` profile, the root of its view, and
+/// the SEND svctest relays through its leader.
 pub(super) struct JobLeader
 {
     session: Session,
+    root: u64,
     relay: u64,
 }
 
@@ -88,8 +89,22 @@ impl JobLeader
         let session = Session::open_profile(operator, PROFILE, phase);
         let root = super::sessiond::view_root(operator, session.key, phase);
         let relay = connect(root, phase);
-        let _ = syscall::cap_delete(root);
-        Self { session, relay }
+        Self {
+            session,
+            root,
+            relay,
+        }
+    }
+
+    /// The tree `/apps/<identifier>` of the session's view: the view
+    /// service's tree of the app, served from its store directory and
+    /// checked against its seal (services/viewd/docs/apps.md); the caller
+    /// deletes it.
+    pub(super) fn app_tree(&self, identifier: &str, phase: &str) -> u64
+    {
+        let path = format!("apps/{identifier}");
+        namespace_lookup_dir(self.root, &path, DIRECTORY_RIGHTS)
+            .unwrap_or_else(|e| panic!("{phase}: look up {path} in the job leader's view: {e}"))
     }
 
     /// The SEND svctest relays a request through, which the leader sends
@@ -120,6 +135,7 @@ impl JobLeader
     /// End the relay, and require the session's end to give status 0.
     pub(super) fn close(self, phase: &str)
     {
+        let _ = syscall::cap_delete(self.root);
         order_exit(self.relay, "the job leader", phase);
         let _ = syscall::cap_delete(self.relay);
         let status = self.session.wait(phase);

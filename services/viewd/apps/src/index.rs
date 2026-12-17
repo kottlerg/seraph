@@ -18,10 +18,17 @@
 //! paths, so a seal builds the same index each time and a node's number
 //! names the same node across a rebuild. A directory lists its entries in
 //! the byte order of their names.
+//!
+//! Beside the lines, the app's directory holds the seal's own files
+//! ([`SealFile`]): `seal`, the seal object, and `seal.<i>` for each of its
+//! sub-listings, at the names the store keeps them under
+//! (`objsig::app::store`), which no line's path can take
+//! (`objsig::app::store::is_reserved`).
 
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
+use objsig::app::store::{LISTING_PREFIX, SEAL};
 use objsig::app::{Line, LineRole};
 
 use crate::Digest;
@@ -64,6 +71,81 @@ impl FileLine
             digest: *line.digest,
             tree: line.tree.copied(),
         })
+    }
+}
+
+/// A file of the seal itself, which an app tree serves at the name the store
+/// keeps it under, checked whole against what commits it: the seal object
+/// against the seal hash of the view's row, a sub-listing against the root's
+/// reference to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SealFile
+{
+    /// The seal object, `seal`: `length` bytes, the body and the trailer,
+    /// whose body's SHA-512 is `body`.
+    Object
+    {
+        length: u64, body: Digest
+    },
+    /// The sub-listing at `index`, `seal.<index>`: `length` bytes whose
+    /// SHA-512 is `digest`.
+    Listing
+    {
+        index: u32,
+        length: u64,
+        digest: Digest,
+    },
+}
+
+impl SealFile
+{
+    /// The file's length in bytes.
+    #[must_use]
+    pub const fn length(&self) -> u64
+    {
+        match *self
+        {
+            Self::Object { length, .. } | Self::Listing { length, .. } => length,
+        }
+    }
+
+    /// The file's name in the app's directory; `None` when the heap cannot
+    /// hold it.
+    #[must_use]
+    pub fn name(&self) -> Option<Vec<u8>>
+    {
+        let mut name = Vec::new();
+        match *self
+        {
+            Self::Object { .. } =>
+            {
+                name.try_reserve_exact(SEAL.len()).ok()?;
+                name.extend_from_slice(SEAL.as_bytes());
+            }
+            Self::Listing { index, .. } =>
+            {
+                // A u32 has at most 10 decimal digits.
+                let mut digits = [0u8; 10];
+                let mut at = digits.len();
+                let mut rest = index;
+                loop
+                {
+                    at = at.checked_sub(1)?;
+                    *digits.get_mut(at)? = b'0'.saturating_add(u8::try_from(rest % 10).ok()?);
+                    rest /= 10;
+                    if rest == 0
+                    {
+                        break;
+                    }
+                }
+                let digits = digits.get(at..)?;
+                name.try_reserve_exact(LISTING_PREFIX.len().saturating_add(digits.len()))
+                    .ok()?;
+                name.extend_from_slice(LISTING_PREFIX.as_bytes());
+                name.extend_from_slice(digits);
+            }
+        }
+        Some(name)
     }
 }
 
@@ -111,6 +193,27 @@ enum What
     },
     /// A file: its line's place in [`Index::lines`].
     File(u32),
+    /// A file of the seal: its place in [`Index::seal_files`].
+    Seal(u32),
+}
+
+/// What a path of [`node_paths`] names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leaf
+{
+    Dir,
+    /// A line's file, by its place in the lines.
+    Line(u32),
+    /// A file of the seal, by its place in the seal's files.
+    Seal(u32),
+}
+
+impl Leaf
+{
+    const fn is_file(self) -> bool
+    {
+        !matches!(self, Self::Dir)
+    }
 }
 
 /// A node: where its name lies in [`Index::names`], and what it holds.
@@ -133,10 +236,12 @@ pub struct Index
     names: Vec<u8>,
     /// The seal's lines, in the byte order of their paths.
     lines: Vec<FileLine>,
+    /// The seal's own files, as given to [`Index::build`].
+    seal_files: Vec<SealFile>,
 }
 
-/// A node's path and, for a file, its line's place in the lines.
-type NodePath<'a> = (&'a [u8], Option<u32>);
+/// A node's path and what it names.
+type NodePath<'a> = (&'a [u8], Leaf);
 
 /// A vector of room for `len` items; `Memory` when the heap cannot hold it.
 fn with_room<T>(len: usize) -> Result<Vec<T>, IndexError>
@@ -147,9 +252,14 @@ fn with_room<T>(len: usize) -> Result<Vec<T>, IndexError>
     Ok(held)
 }
 
-/// The paths of the nodes of `lines`, sorted by path: each directory once,
-/// with `None`, and each line's file with its place in `lines`.
-fn node_paths(lines: &[FileLine]) -> Result<Vec<NodePath<'_>>, IndexError>
+/// The paths of the nodes of `lines` and of the seal's files named
+/// `seal_names`, sorted by path: each directory once, each line's file with
+/// its place in `lines`, and each seal file with its place in
+/// `seal_names`.
+fn node_paths<'a>(
+    lines: &'a [FileLine],
+    seal_names: &'a [Vec<u8>],
+) -> Result<Vec<NodePath<'a>>, IndexError>
 {
     let mut paths = with_room(NODES_MAX)?;
     let mut previous: &[u8] = &[];
@@ -167,28 +277,33 @@ fn node_paths(lines: &[FileLine]) -> Result<Vec<NodePath<'_>>, IndexError>
                 .is_some_and(|rest| rest.first() == Some(&b'/'));
             if !held
             {
-                push_path(&mut paths, dir, None)?;
+                push_path(&mut paths, dir, Leaf::Dir)?;
             }
         }
-        push_path(&mut paths, path, Some(place))?;
+        push_path(&mut paths, path, Leaf::Line(place))?;
         previous = path;
+    }
+    for (at, name) in seal_names.iter().enumerate()
+    {
+        let place = u32::try_from(at).map_err(|_| IndexError::TooLarge)?;
+        push_path(&mut paths, name, Leaf::Seal(place))?;
     }
     // A directory before a file of the same path, which the check below
     // finds as one path of two kinds.
-    paths.sort_unstable_by(|a, b| a.0.cmp(b.0).then(a.1.is_some().cmp(&b.1.is_some())));
+    paths.sort_unstable_by(|a, b| a.0.cmp(b.0).then(a.1.is_file().cmp(&b.1.is_file())));
     let mut unique: Vec<NodePath<'_>> = with_room(paths.len())?;
-    for (path, line) in paths
+    for (path, leaf) in paths
     {
         match unique.last()
         {
             Some(&(last, held)) if last == path =>
             {
-                if line.is_some() || held.is_some()
+                if leaf.is_file() || held.is_file()
                 {
                     return Err(IndexError::Conflict);
                 }
             }
-            _ => unique.push((path, line)),
+            _ => unique.push((path, leaf)),
         }
     }
     Ok(unique)
@@ -199,14 +314,14 @@ fn node_paths(lines: &[FileLine]) -> Result<Vec<NodePath<'_>>, IndexError>
 fn push_path<'a>(
     paths: &mut Vec<NodePath<'a>>,
     path: &'a [u8],
-    line: Option<u32>,
+    leaf: Leaf,
 ) -> Result<(), IndexError>
 {
     if paths.len() >= NODES_MAX.saturating_sub(1)
     {
         return Err(IndexError::TooLarge);
     }
-    paths.push((path, line));
+    paths.push((path, leaf));
     Ok(())
 }
 
@@ -226,19 +341,26 @@ fn split(path: &[u8]) -> (&[u8], &[u8])
 
 impl Index
 {
-    /// The index of a seal whose lines are `lines`, in any order.
+    /// The index of a seal whose lines are `lines`, in any order, and whose
+    /// own files are `seal_files`.
     ///
     /// # Errors
     ///
-    /// As [`IndexError`] says.
-    pub fn build(mut lines: Vec<FileLine>) -> Result<Self, IndexError>
+    /// As [`IndexError`] says; `Conflict` too for two seal files of one
+    /// name, or a line of a seal file's name, which no parsed seal holds.
+    pub fn build(mut lines: Vec<FileLine>, seal_files: Vec<SealFile>) -> Result<Self, IndexError>
     {
         if lines.len() > LINES_MAX
         {
             return Err(IndexError::TooLarge);
         }
         lines.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        let paths = node_paths(&lines)?;
+        let mut seal_names: Vec<Vec<u8>> = with_room(seal_files.len())?;
+        for file in &seal_files
+        {
+            seal_names.push(file.name().ok_or(IndexError::Memory)?);
+        }
+        let paths = node_paths(&lines, &seal_names)?;
         let total = paths.len().saturating_add(1);
         // The directory of each node but the app's, by number: node `n` is
         // `paths[n - 1]`, its directory 0 or one plus that directory's place.
@@ -250,7 +372,7 @@ impl Index
             name_len: 0,
             what: What::Dir { first: 0, count: 0 },
         });
-        for (at, &(path, line)) in paths.iter().enumerate()
+        for (at, &(path, leaf)) in paths.iter().enumerate()
         {
             let (name, dir) = split(path);
             if namespace_protocol::validate_name(name).is_err()
@@ -266,9 +388,9 @@ impl Index
                 // A directory sorts before a file of its path, and only one of
                 // the two is held.
                 let place = paths
-                    .binary_search_by(|(other, kind)| {
+                    .binary_search_by(|(other, leaf)| {
                         other.cmp(&dir).then(
-                            if kind.is_some()
+                            if leaf.is_file()
                             {
                                 Ordering::Greater
                             }
@@ -289,10 +411,11 @@ impl Index
             nodes.push(Node {
                 name_at,
                 name_len,
-                what: match line
+                what: match leaf
                 {
-                    Some(line) => What::File(line),
-                    None => What::Dir { first: 0, count: 0 },
+                    Leaf::Line(line) => What::File(line),
+                    Leaf::Seal(file) => What::Seal(file),
+                    Leaf::Dir => What::Dir { first: 0, count: 0 },
                 },
             });
         }
@@ -313,7 +436,7 @@ impl Index
                     first,
                     count: count.saturating_add(1),
                 },
-                What::File(_) => return Err(IndexError::Conflict),
+                What::File(_) | What::Seal(_) => return Err(IndexError::Conflict),
             };
             entries.push(number);
         }
@@ -322,6 +445,7 @@ impl Index
             entries,
             names,
             lines,
+            seal_files,
         })
     }
 
@@ -353,7 +477,7 @@ impl Index
                     .get(first..first.saturating_add(count))
                     .unwrap_or_default())
             }
-            What::File(_) => Err(Miss::NotDir),
+            What::File(_) | What::Seal(_) => Err(Miss::NotDir),
         }
     }
 
@@ -378,18 +502,30 @@ impl Index
         Some(match self.node(node)?.what
         {
             What::Dir { .. } => Kind::Dir,
-            What::File(_) => Kind::File,
+            What::File(_) | What::Seal(_) => Kind::File,
         })
     }
 
-    /// The line of the file `node`; `None` when it is no file.
+    /// The line of the file `node`; `None` when it is no file a line
+    /// names.
     #[must_use]
     pub fn line(&self, node: u32) -> Option<&FileLine>
     {
         match self.node(node)?.what
         {
             What::File(line) => self.lines.get(usize::try_from(line).ok()?),
-            What::Dir { .. } => None,
+            What::Dir { .. } | What::Seal(_) => None,
+        }
+    }
+
+    /// The seal file `node`; `None` when it is no file of the seal.
+    #[must_use]
+    pub fn seal_file(&self, node: u32) -> Option<SealFile>
+    {
+        match self.node(node)?.what
+        {
+            What::Seal(file) => self.seal_files.get(usize::try_from(file).ok()?).copied(),
+            What::Dir { .. } | What::File(_) => None,
         }
     }
 
@@ -398,10 +534,11 @@ impl Index
     #[must_use]
     pub fn size(&self, node: u32) -> Option<u64>
     {
-        match self.kind(node)?
+        match self.node(node)?.what
         {
-            Kind::Dir => Some(0),
-            Kind::File => self.line(node).map(|line| line.length),
+            What::Dir { .. } => Some(0),
+            What::File(_) => self.line(node).map(|line| line.length),
+            What::Seal(_) => self.seal_file(node).map(|file| file.length()),
         }
     }
 
@@ -450,6 +587,11 @@ mod tests
 {
     use super::*;
 
+    fn build(lines: Vec<FileLine>) -> Result<Index, IndexError>
+    {
+        Index::build(lines, Vec::new())
+    }
+
     fn line(path: &str, length: u64) -> FileLine
     {
         FileLine {
@@ -469,6 +611,11 @@ mod tests
             .collect()
     }
 
+    fn listing_of(index: &Index) -> Vec<(Vec<u8>, Kind)>
+    {
+        listing(index, 0)
+    }
+
     fn walk(index: &Index, path: &str) -> Result<(u32, Kind), Miss>
     {
         let mut at = (0, Kind::Dir);
@@ -484,7 +631,7 @@ mod tests
     #[test]
     fn a_seal_builds_a_directory_for_each_prefix_and_lists_entries_in_name_order()
     {
-        let index = Index::build(vec![
+        let index = build(vec![
             line("share/large", 12_388),
             line("manifest", 90),
             line("share/small", 100),
@@ -520,8 +667,8 @@ mod tests
     #[test]
     fn a_seal_builds_the_same_numbers_whatever_the_order_of_its_lines()
     {
-        let a = Index::build(vec![line("b/c", 1), line("a", 2), line("b/d", 3)]).unwrap();
-        let b = Index::build(vec![line("b/d", 3), line("b/c", 1), line("a", 2)]).unwrap();
+        let a = build(vec![line("b/c", 1), line("a", 2), line("b/d", 3)]).unwrap();
+        let b = build(vec![line("b/d", 3), line("b/c", 1), line("a", 2)]).unwrap();
         for path in ["a", "b", "b/c", "b/d"]
         {
             assert_eq!(walk(&a, path), walk(&b, path));
@@ -533,7 +680,7 @@ mod tests
     #[test]
     fn a_walk_finds_only_what_the_seal_names()
     {
-        let index = Index::build(vec![line("share/small", 100)]).unwrap();
+        let index = build(vec![line("share/small", 100)]).unwrap();
         assert_eq!(walk(&index, "share/extra"), Err(Miss::NotFound));
         assert_eq!(walk(&index, "shar"), Err(Miss::NotFound));
         assert_eq!(walk(&index, "share/small/x"), Err(Miss::NotDir));
@@ -555,7 +702,7 @@ mod tests
             vec![line("a", 1), line("a", 2)],
         ]
         {
-            assert_eq!(Index::build(lines).unwrap_err(), IndexError::Conflict);
+            assert_eq!(build(lines).unwrap_err(), IndexError::Conflict);
         }
     }
 
@@ -565,19 +712,19 @@ mod tests
     fn a_seal_past_the_bounds_or_with_a_name_the_protocol_refuses_builds_no_index()
     {
         assert_eq!(
-            Index::build(vec![line("a/../b", 1)]).unwrap_err(),
+            build(vec![line("a/../b", 1)]).unwrap_err(),
             IndexError::Name
         );
         let many = (0..=LINES_MAX).map(|n| line(&format!("f{n}"), 1)).collect();
-        assert_eq!(Index::build(many).unwrap_err(), IndexError::TooLarge);
+        assert_eq!(build(many).unwrap_err(), IndexError::TooLarge);
         let deep = (0..LINES_MAX)
             .map(|n| line(&format!("d{n}/e/f/g/h/x"), 1))
             .collect();
-        assert_eq!(Index::build(deep).unwrap_err(), IndexError::TooLarge);
+        assert_eq!(build(deep).unwrap_err(), IndexError::TooLarge);
         let fits = (0..LINES_MAX)
             .map(|n| line(&format!("d/f{n}"), 1))
             .collect();
-        assert_eq!(Index::build(fits).unwrap().len(), LINES_MAX + 2);
+        assert_eq!(build(fits).unwrap().len(), LINES_MAX + 2);
     }
 
     // Defect caught: an empty seal's directory refused, so an app of no file
@@ -585,9 +732,72 @@ mod tests
     #[test]
     fn a_seal_of_no_line_builds_an_empty_directory()
     {
-        let index = Index::build(Vec::new()).unwrap();
+        let index = build(Vec::new()).unwrap();
         assert!(index.is_empty());
         assert_eq!(index.entry(0, 0), Ok(None));
         assert_eq!(index.kind(0), Some(Kind::Dir));
+    }
+
+    // Defect caught: the seal's own files missing from the app's directory,
+    // so a create from a view tree finds no seal, or a sub-listing named
+    // other than the store names it, or served at another length.
+    #[test]
+    fn the_seal_and_its_sub_listings_are_files_of_the_apps_directory()
+    {
+        let object = SealFile::Object {
+            length: 900,
+            body: [1; 64],
+        };
+        let listing = SealFile::Listing {
+            index: 12,
+            length: 70,
+            digest: [2; 64],
+        };
+        let index = Index::build(
+            vec![line("bin/run", 5), line("manifest", 90)],
+            vec![object, listing],
+        )
+        .unwrap();
+        assert_eq!(
+            listing_of(&index),
+            [
+                (b"bin".to_vec(), Kind::Dir),
+                (b"manifest".to_vec(), Kind::File),
+                (b"seal".to_vec(), Kind::File),
+                (b"seal.12".to_vec(), Kind::File),
+            ]
+        );
+        let (seal, _) = walk(&index, "seal").unwrap();
+        assert_eq!(index.seal_file(seal), Some(object));
+        assert_eq!(index.line(seal), None);
+        assert_eq!(index.size(seal), Some(900));
+        let (sub, _) = walk(&index, "seal.12").unwrap();
+        assert_eq!(index.seal_file(sub), Some(listing));
+        assert_eq!(index.size(sub), Some(70));
+        let (run, _) = walk(&index, "bin/run").unwrap();
+        assert_eq!(index.seal_file(run), None);
+        assert_eq!(walk(&index, "seal/x"), Err(Miss::NotDir));
+    }
+
+    // Defect caught: a line at a seal file's name served in place of the
+    // seal, or beside it under one name.
+    #[test]
+    fn a_line_at_a_seal_files_name_builds_no_index()
+    {
+        let object = SealFile::Object {
+            length: 1,
+            body: [0; 64],
+        };
+        for lines in [vec![line("seal", 1)], vec![line("seal/x", 1)]]
+        {
+            assert_eq!(
+                Index::build(lines, vec![object]).unwrap_err(),
+                IndexError::Conflict
+            );
+        }
+        assert_eq!(
+            Index::build(Vec::new(), vec![object, object]).unwrap_err(),
+            IndexError::Conflict
+        );
     }
 }

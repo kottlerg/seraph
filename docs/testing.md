@@ -155,7 +155,8 @@ images and the layer rules above are unchanged.
   seeds, replay test, fuzz target and proof harnesses. The model adds no parser of its own.
 - **The services layer.** svctest and ubench stay services svcmgr launches from their recipes, never
   in a session. svctest's procmgr phases launch the services layer's fixture apps from its test sets
-  through `CREATE_FROM_APP`, the checks of procmgr's that need no view service. The svctest
+  through `CREATE_FROM_APP`, from their store directories, and from the view service's trees of a
+  session's view for the creates whose seal procmgr reads from such a tree. The svctest
   and ubench images' sessions are started by sessiond from the services layer's profiles and image
   policy, which their staging puts over the image's, and are led by the `leader` fixture.
   The job-leader fixture app, the fixtures set's hidden entry, leads a session of the services

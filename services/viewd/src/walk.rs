@@ -4,7 +4,10 @@
 // services/viewd/src/walk.rs
 
 //! Walks to the directories the view forwards to, each call bounded by
-//! [`CALL_TIMEOUT_MS`]: a lookup of a path, and the path made when absent.
+//! [`CALL_TIMEOUT_MS`] and by the calling thread's call deadline
+//! ([`call_left`]): a lookup of a path, and the path made when absent.
+
+use std::time::Duration;
 
 use ipc::{IpcMessage, fs_errors, fs_labels, ns_labels};
 use namespace_protocol::client::PathWalk;
@@ -13,6 +16,16 @@ use namespace_protocol::{NamespaceRights, NodeKind, NsError};
 /// The bound on each call a walk or a forward makes: a server that does not
 /// answer in it answers the walk with an error.
 pub(crate) const CALL_TIMEOUT_MS: u32 = 10_000;
+
+/// The time one call of a walk or a launch is given: [`CALL_TIMEOUT_MS`],
+/// or what remains of the calling thread's call deadline when that is less
+/// (`std::os::seraph::with_call_deadline`, which the answer to an
+/// `ADOPT_LEADER` sets), zero once it has passed, when no call is made.
+pub(crate) fn call_left() -> Duration
+{
+    let bound = Duration::from_millis(u64::from(CALL_TIMEOUT_MS));
+    std::os::seraph::call_time_left().map_or(bound, |left| left.min(bound))
+}
 
 /// Why a walk reached no directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,7 +93,7 @@ pub(crate) fn directory(
             .build();
         let at = held.unwrap_or(from);
         // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-        let Ok(reply) = (unsafe { ipc::ipc_call_timeout(at, &msg, ipc_buf, CALL_TIMEOUT_MS) })
+        let Ok(reply) = (unsafe { ipc::ipc_call_within(at, &msg, ipc_buf, Some(call_left())) })
         else
         {
             break Err(Unreached::Failed);
@@ -147,7 +160,7 @@ fn directory_in(parent: u64, name: &[u8], ipc_buf: *mut u64) -> Result<u64, Unre
     for (step, is_lookup) in [(&lookup, true), (&mkdir, false), (&lookup, true)]
     {
         // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-        let Ok(reply) = (unsafe { ipc::ipc_call_timeout(parent, step, ipc_buf, CALL_TIMEOUT_MS) })
+        let Ok(reply) = (unsafe { ipc::ipc_call_within(parent, step, ipc_buf, Some(call_left())) })
         else
         {
             return Err(Unreached::Failed);

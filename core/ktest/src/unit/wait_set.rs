@@ -16,15 +16,22 @@
 //! woken waiter leaves returned by a later wait. The remove test verifies
 //! that only the remaining member can wake the wait set after removal, and
 //! the stale-entry test that a member whose source stopped being ready after
-//! it was queued is not returned.
+//! it was queued is not returned. The member tests check that a member holds
+//! no reference on its source: a source is freed with its last capability
+//! while a set holds it (by delete, revoke, or one cascade with the set), the
+//! member's slot and ready-ring entry go with it, and a set deleted first
+//! leaves the source working.
 
 use syscall::{
-    RIGHTS_ALL, cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, event_post,
-    event_queue_create, event_recv, ipc_buffer_set, notification_send, notification_wait,
-    notification_wait_timeout, thread_exit, thread_sleep, thread_start, thread_stop, wait_set_add,
-    wait_set_create, wait_set_remove, wait_set_try_wait, wait_set_wait, wait_set_wait_timeout,
+    RIGHTS_ALL, cap_copy, cap_create_cspace, cap_create_endpoint, cap_create_notification,
+    cap_delete, cap_info, cap_revoke, event_post, event_queue_create, event_recv, ipc_buffer_set,
+    notification_send, notification_wait, notification_wait_timeout, thread_exit, thread_sleep,
+    thread_start, thread_stop, wait_set_add, wait_set_create, wait_set_remove, wait_set_try_wait,
+    wait_set_wait, wait_set_wait_timeout,
 };
-use syscall_abi::{RIGHTS_EP_SEND_GRANT, SyscallError};
+use syscall_abi::{
+    CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_SOLE_REFERENCE, RIGHTS_EP_SEND_GRANT, SyscallError,
+};
 
 use crate::{ChildStack, TestContext, TestResult};
 
@@ -1070,82 +1077,431 @@ pub fn remove(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-// ── Source pin via wait-set membership (refcount invariant) ──────────────────
+// ── Member holds no reference on its source ──────────────────────────────────
 
-/// Dropping the only user-held cap to a notification that is a wait-set member
-/// leaves it live: a later `wait_set_wait` returns the member's badge, and
-/// dropping the wait-set cap then reclaims the notification. The membership
-/// reference rule is in core/kernel/docs/ipc-internals.md § Wait Set Add/Remove.
-pub fn source_notification_pinned_by_member(ctx: &TestContext) -> TestResult
+/// The source kinds a member can be.
+#[derive(Clone, Copy)]
+enum Kind
 {
-    let ws = wait_set_create(ctx.memory_base, crate::WS_CAPACITY)
-        .map_err(|_| "wait_set_create failed")?;
-    let sig =
-        cap_create_notification(ctx.memory_base).map_err(|_| "cap_create_notification failed")?;
+    Notification,
+    EventQueue,
+    Endpoint,
+}
 
-    wait_set_add(ws, sig, 31).map_err(|_| "wait_set_add(sig) failed")?;
-    notification_send(sig, 0xCAFE).map_err(|_| "notification_send before drop failed")?;
+/// Which of a set and its member is copied into the cascade's `CSpace` first.
+#[derive(Clone, Copy)]
+enum Order
+{
+    SetFirst,
+    SourceFirst,
+}
 
-    // Drop the only user-held cap to the notification while it is a wait-set
-    // member (membership reference: core/kernel/docs/ipc-internals.md § Wait Set
-    // Add/Remove).
-    cap_delete(sig).map_err(|_| "cap_delete(sig) while member-bound failed")?;
+/// Every kind, for the tests that run each.
+const KINDS: [Kind; 3] = [Kind::Notification, Kind::EventQueue, Kind::Endpoint];
 
-    // `wait_set_wait` returns the member's badge, which the `notification_send`
-    // above queued on the wait set's ready ring.
-    let tok = wait_set_wait(ws).map_err(|_| "wait_set_wait after sig cap drop failed")?;
-    if tok != 31
+/// Badge of the source whose freeing a test checks.
+const FREED_BADGE: u64 = 41;
+/// Badge of the notification added after the source is gone.
+const LATER_BADGE: u64 = 42;
+
+/// Create a source of `kind` funded by the Memory cap `frame`.
+fn create_source(kind: Kind, frame: u64) -> Result<u64, &'static str>
+{
+    match kind
     {
-        return Err("wait_set_wait returned wrong badge after sig cap drop");
+        Kind::Notification => cap_create_notification(frame),
+        Kind::EventQueue => event_queue_create(frame, 4),
+        Kind::Endpoint => cap_create_endpoint(frame),
     }
+    .map_err(|_| "wait_set::source: creating the source failed")
+}
 
-    // Cascade-reclaims the notification state through wait_set_drop's dec_ref.
-    cap_delete(ws).map_err(|_| "cap_delete(ws) cascade-drop failed")?;
+/// Make `src` ready where its kind can be: a send, or a post; an endpoint has
+/// nothing to queue.
+fn signal_source(kind: Kind, src: u64) -> TestResult
+{
+    match kind
+    {
+        Kind::Notification =>
+        {
+            notification_send(src, 0x5).map_err(|_| "wait_set::source: notification_send failed")
+        }
+        Kind::EventQueue => event_post(src, 0x5).map_err(|_| "wait_set::source: event_post failed"),
+        Kind::Endpoint => Ok(()),
+    }
+}
+
+/// Delete every non-zero handle of `caps`, each attempt made.
+fn delete_held(caps: &[u64])
+{
+    for &cap in caps.iter().filter(|&&c| c != 0)
+    {
+        cap_delete(cap).ok();
+    }
+}
+
+/// `CAP_INFO_MEMORY_AVAILABLE` of `frame`.
+fn available_of(frame: u64) -> Result<u64, &'static str>
+{
+    cap_info(frame, CAP_INFO_MEMORY_AVAILABLE)
+        .map_err(|_| "wait_set::source: cap_info(MEMORY_AVAILABLE) failed")
+}
+
+/// Whether `frame` is back to what it was before a source was created from it:
+/// no lease on it, and its available bytes `avail0`.
+fn frame_restored(frame: u64, avail0: u64) -> Result<bool, &'static str>
+{
+    let sole = cap_info(frame, CAP_INFO_SOLE_REFERENCE)
+        .map_err(|_| "wait_set::source: cap_info(SOLE_REFERENCE) failed")?;
+    Ok(sole == 1 && available_of(frame)? == avail0)
+}
+
+/// Run `body` with a frame from the pool, and free the frame only when the
+/// kernel reports no other reference to it, as `cap_info::sole_reference` does.
+fn with_frame(body: impl FnOnce(u64) -> TestResult) -> TestResult
+{
+    let frame = crate::frame_pool::alloc().ok_or("wait_set::source: frame pool exhausted")?;
+    let result = body(frame);
+    if cap_info(frame, CAP_INFO_SOLE_REFERENCE) == Ok(1)
+    {
+        // SAFETY: the kernel reports no other reference to the frame's object,
+        // so no retyped object of the body survives, and it never mapped the
+        // frame.
+        unsafe { crate::frame_pool::free(frame) };
+    }
+    result
+}
+
+/// Deleting a notification's last capability while it is a wait-set member,
+/// holding a ready-ring entry, frees it at once: its funding frame is sole and
+/// has its bytes back while the set lives, the dead member's badge is not
+/// returned, and its slot takes a new add. Fails if the member held a
+/// reference that kept the source allocated, or left its ring entry behind.
+pub fn source_freed_with_its_last_capability_notification(ctx: &TestContext) -> TestResult
+{
+    source_freed(ctx, Kind::Notification)
+}
+
+/// Event-queue variant of
+/// [`source_freed_with_its_last_capability_notification`]: same defects.
+pub fn source_freed_with_its_last_capability_eventqueue(ctx: &TestContext) -> TestResult
+{
+    source_freed(ctx, Kind::EventQueue)
+}
+
+/// Endpoint variant of [`source_freed_with_its_last_capability_notification`]
+/// (the endpoint holds no ready-ring entry): same defects.
+pub fn source_freed_with_its_last_capability_endpoint(ctx: &TestContext) -> TestResult
+{
+    source_freed(ctx, Kind::Endpoint)
+}
+
+/// Run [`source_freed_run`] on a pool frame, then delete what it left.
+fn source_freed(ctx: &TestContext, kind: Kind) -> TestResult
+{
+    with_frame(|frame| {
+        // Handles: set, source, later notification.
+        let mut caps = [0u64; 3];
+        let result = source_freed_run(ctx, frame, kind, &mut caps);
+        delete_held(&caps);
+        result
+    })
+}
+
+/// Body of [`source_freed`]; records each handle it makes in `caps`.
+fn source_freed_run(ctx: &TestContext, frame: u64, kind: Kind, caps: &mut [u64; 3]) -> TestResult
+{
+    let avail0 = available_of(frame)?;
+    let ws = wait_set_create(ctx.memory_base, 1)
+        .map_err(|_| "wait_set::source_freed: wait_set_create failed")?;
+    caps[0] = ws;
+    let src = create_source(kind, frame)?;
+    caps[1] = src;
+    wait_set_add(ws, src, FREED_BADGE)
+        .map_err(|_| "wait_set::source_freed: wait_set_add(source) failed")?;
+    signal_source(kind, src)?;
+    if cap_info(src, CAP_INFO_SOLE_REFERENCE) != Ok(1)
+    {
+        return Err("wait_set::source_freed: membership counted as a reference on the source");
+    }
+    cap_delete(src).map_err(|_| "wait_set::source_freed: cap_delete(source) failed")?;
+    caps[1] = 0;
+    if !frame_restored(frame, avail0)?
+    {
+        return Err("wait_set::source_freed: the source outlived its last capability");
+    }
+    if wait_set_try_wait(ws) != Err(SyscallError::WouldBlock as i64)
+    {
+        return Err("wait_set::source_freed: the dead member's entry was still returned");
+    }
+    let sig2 = cap_create_notification(ctx.memory_base)
+        .map_err(|_| "wait_set::source_freed: cap_create_notification failed")?;
+    caps[2] = sig2;
+    wait_set_add(ws, sig2, LATER_BADGE)
+        .map_err(|_| "wait_set::source_freed: the dead member's slot was not vacated")?;
+    notification_send(sig2, 1).map_err(|_| "wait_set::source_freed: notification_send failed")?;
+    if wait_set_try_wait(ws) != Ok(LATER_BADGE)
+    {
+        return Err("wait_set::source_freed: the later member was not returned");
+    }
     Ok(())
 }
 
-/// Symmetric to `source_notification_pinned_by_member` for `EventQueue`: the
-/// `event_post` before the cap drop queues the member on the wait set's ready
-/// ring, so the post-drop `wait_set_wait` returns its badge.
-pub fn source_eventqueue_pinned_by_member(ctx: &TestContext) -> TestResult
+/// Deleting the set first leaves its members working and reusable: a
+/// notification and an event queue still send, post and receive, and the
+/// notification joins a second set. Fails if the source kept a back-pointer
+/// to the dead set.
+pub fn set_deleted_before_its_member(ctx: &TestContext) -> TestResult
 {
-    let ws = wait_set_create(ctx.memory_base, crate::WS_CAPACITY)
-        .map_err(|_| "wait_set_create failed")?;
-    let eq = event_queue_create(ctx.memory_base, 4).map_err(|_| "event_queue_create failed")?;
+    // Handles: set, notification, queue, second set.
+    let mut caps = [0u64; 4];
+    let result = set_deleted_run(ctx, &mut caps);
+    delete_held(&caps);
+    result
+}
 
-    wait_set_add(ws, eq, 73).map_err(|_| "wait_set_add(eq) failed")?;
-    event_post(eq, 0xABCD_EF01).map_err(|_| "event_post before drop failed")?;
+/// Body of [`set_deleted_before_its_member`].
+fn set_deleted_run(ctx: &TestContext, caps: &mut [u64; 4]) -> TestResult
+{
+    let ws1 = wait_set_create(ctx.memory_base, crate::WS_CAPACITY)
+        .map_err(|_| "wait_set::set_deleted_first: wait_set_create failed")?;
+    caps[0] = ws1;
+    let sig = cap_create_notification(ctx.memory_base)
+        .map_err(|_| "wait_set::set_deleted_first: cap_create_notification failed")?;
+    caps[1] = sig;
+    let eq = event_queue_create(ctx.memory_base, 4)
+        .map_err(|_| "wait_set::set_deleted_first: event_queue_create failed")?;
+    caps[2] = eq;
+    wait_set_add(ws1, sig, 1)
+        .map_err(|_| "wait_set::set_deleted_first: wait_set_add(sig) failed")?;
+    wait_set_add(ws1, eq, 2).map_err(|_| "wait_set::set_deleted_first: wait_set_add(eq) failed")?;
+    cap_delete(ws1).map_err(|_| "wait_set::set_deleted_first: cap_delete(ws) failed")?;
+    caps[0] = 0;
 
-    cap_delete(eq).map_err(|_| "cap_delete(eq) while member-bound failed")?;
-
-    let tok = wait_set_wait(ws).map_err(|_| "wait_set_wait after eq cap drop failed")?;
-    if tok != 73
+    notification_send(sig, 3)
+        .map_err(|_| "wait_set::set_deleted_first: notification_send failed")?;
+    if notification_wait(sig) != Ok(3)
     {
-        return Err("wait_set_wait returned wrong badge after eq cap drop");
+        return Err("wait_set::set_deleted_first: the notification lost its bits");
+    }
+    event_post(eq, 4).map_err(|_| "wait_set::set_deleted_first: event_post failed")?;
+    if event_recv(eq) != Ok(4)
+    {
+        return Err("wait_set::set_deleted_first: the queue lost its entry");
     }
 
-    cap_delete(ws).map_err(|_| "cap_delete(ws) cascade-drop failed")?;
+    let ws2 = wait_set_create(ctx.memory_base, crate::WS_CAPACITY)
+        .map_err(|_| "wait_set::set_deleted_first: wait_set_create(second) failed")?;
+    caps[3] = ws2;
+    wait_set_add(ws2, sig, 5)
+        .map_err(|_| "wait_set::set_deleted_first: the source kept its back-pointer")?;
+    notification_send(sig, 1)
+        .map_err(|_| "wait_set::set_deleted_first: notification_send(second) failed")?;
+    if wait_set_try_wait(ws2) != Ok(5)
+    {
+        return Err("wait_set::set_deleted_first: the second set did not return the member");
+    }
     Ok(())
 }
 
-/// Endpoint smoke variant. We can't easily make an endpoint "ready" without
-/// pre-queueing a sender, so this test only verifies that dropping the cap to
-/// a member-bound endpoint and then dropping the wait-set cap completes
-/// without UAF — the source is reclaimed via `wait_set_drop`'s cascade.
-pub fn source_endpoint_pinned_by_member(ctx: &TestContext) -> TestResult
+/// Bound on the wake wait of [`dead_member_leaves_the_others_waking`], in ms.
+const WAKE_TIMEOUT_MS: u64 = 5000;
+
+/// A member deleted while queued leaves the others waking: in a two-member set,
+/// a notification signalled and then deleted is not returned by a try-wait, and
+/// a delayed send to the other member wakes a blocked wait with its badge.
+/// Fails if the dead member's entry blocked the ring or returned a stale badge.
+pub fn dead_member_leaves_the_others_waking(ctx: &TestContext) -> TestResult
 {
-    let ws = wait_set_create(ctx.memory_base, crate::WS_CAPACITY)
-        .map_err(|_| "wait_set_create failed")?;
-    let ep = cap_create_endpoint(ctx.memory_base).map_err(|_| "cap_create_endpoint failed")?;
+    // Handles: set, a, b.
+    let mut caps = [0u64; 3];
+    let mut child = None;
+    let result = dead_member_run(ctx, &mut caps, &mut child);
+    // The child goes first, then the caps it may use.
+    if let Some(mut c) = child
+    {
+        c.delete_thread().ok();
+        delete_held(&caps);
+        c.delete_cspace().ok();
+    }
+    else
+    {
+        delete_held(&caps);
+    }
+    result
+}
 
-    wait_set_add(ws, ep, 19).map_err(|_| "wait_set_add(ep) failed")?;
+/// Body of [`dead_member_leaves_the_others_waking`]; `child` is set once the
+/// child exists, for the caller to delete on every path.
+fn dead_member_run(
+    ctx: &TestContext,
+    caps: &mut [u64; 3],
+    child: &mut Option<crate::spawn::SpawnedChild>,
+) -> TestResult
+{
+    let ws = wait_set_create(ctx.memory_base, 2)
+        .map_err(|_| "wait_set::dead_member: wait_set_create failed")?;
+    caps[0] = ws;
+    let a = cap_create_notification(ctx.memory_base)
+        .map_err(|_| "wait_set::dead_member: cap_create_notification(a) failed")?;
+    caps[1] = a;
+    let b = cap_create_notification(ctx.memory_base)
+        .map_err(|_| "wait_set::dead_member: cap_create_notification(b) failed")?;
+    caps[2] = b;
+    wait_set_add(ws, a, 1).map_err(|_| "wait_set::dead_member: wait_set_add(a) failed")?;
+    wait_set_add(ws, b, 2).map_err(|_| "wait_set::dead_member: wait_set_add(b) failed")?;
+    notification_send(a, 1).map_err(|_| "wait_set::dead_member: notification_send(a) failed")?;
+    cap_delete(a).map_err(|_| "wait_set::dead_member: cap_delete(a) failed")?;
+    caps[1] = 0;
+    if wait_set_try_wait(ws) != Err(SyscallError::WouldBlock as i64)
+    {
+        return Err("wait_set::dead_member: the dead member's badge was returned");
+    }
 
-    // Drop the only user-held cap to the endpoint while it is a wait-set member
-    // (membership reference: core/kernel/docs/ipc-internals.md § Wait Set Add/Remove).
-    cap_delete(ep).map_err(|_| "cap_delete(ep) while member-bound failed")?;
+    let child = child.insert(
+        crate::spawn::new_child(ctx)
+            .map_err(|_| "wait_set::dead_member: spawn::new_child failed")?,
+    );
+    let child_sig = cap_copy(b, child.cs, RIGHTS_NOTIFY)
+        .map_err(|_| "wait_set::dead_member: cap_copy(b) failed")?;
+    // SAFETY: `DELAYED_STACK` is a static stack, reached only through `addr_of!`.
+    let stack_top = unsafe { ChildStack::top(core::ptr::addr_of!(DELAYED_STACK)) };
+    // SAFETY: the stack is `DELAYED_STACK`, on which no other live thread runs:
+    // the tests run one at a time and `wait_timeout_woken_before_expiry`
+    // deletes its child on every path (`ChildStack`'s rule).
+    unsafe { crate::spawn::configure_and_start(child, delayed_sender_entry, stack_top, child_sig) }
+        .map_err(|_| "wait_set::dead_member: configure_and_start failed")?;
+    // Bounded, so a lost wake fails the test rather than hangs it.
+    if wait_set_wait_timeout(ws, WAKE_TIMEOUT_MS) != Ok(2)
+    {
+        return Err("wait_set::dead_member: the live member was not returned");
+    }
+    notification_wait(b).ok();
+    Ok(())
+}
 
-    // Cascade-reclaims the endpoint state through wait_set_drop's dec_ref.
-    cap_delete(ws).map_err(|_| "cap_delete(ws) cascade-drop failed")?;
+/// Revoking an anchor frees its anchored members at once: an anchored endpoint
+/// (receive right) and notification (wait right), both members of a set, one
+/// signalled, leave their funding frame sole with its bytes back, leave the
+/// set's try-wait at `WouldBlock`, and leave both slots for new members. Fails
+/// if the revoke left a member holding its source.
+pub fn anchored_members_freed_by_revoke(ctx: &TestContext) -> TestResult
+{
+    with_frame(|frame| {
+        // Handles: anchor, set, endpoint, notification, two new notifications.
+        let mut caps = [0u64; 6];
+        let result = anchored_run(ctx, frame, &mut caps);
+        delete_held(&caps);
+        result
+    })
+}
+
+/// Body of [`anchored_members_freed_by_revoke`].
+fn anchored_run(ctx: &TestContext, frame: u64, caps: &mut [u64; 6]) -> TestResult
+{
+    let avail0 = available_of(frame)?;
+    let anchor = cap_create_endpoint(ctx.memory_base)
+        .map_err(|_| "wait_set::anchored_revoke: create anchor failed")?;
+    caps[0] = anchor;
+    let ws = wait_set_create(ctx.memory_base, 2)
+        .map_err(|_| "wait_set::anchored_revoke: wait_set_create failed")?;
+    caps[1] = ws;
+    let ep = syscall::cap_create_endpoint_anchored(frame, anchor)
+        .map_err(|_| "wait_set::anchored_revoke: anchored endpoint create failed")?;
+    caps[2] = ep;
+    let ntf = syscall::cap_create_notification_anchored(frame, anchor)
+        .map_err(|_| "wait_set::anchored_revoke: anchored notification create failed")?;
+    caps[3] = ntf;
+    wait_set_add(ws, ep, 1)
+        .map_err(|_| "wait_set::anchored_revoke: wait_set_add(endpoint) failed")?;
+    wait_set_add(ws, ntf, 2)
+        .map_err(|_| "wait_set::anchored_revoke: wait_set_add(notification) failed")?;
+    notification_send(ntf, 1).map_err(|_| "wait_set::anchored_revoke: notification_send failed")?;
+    cap_revoke(anchor).map_err(|_| "wait_set::anchored_revoke: cap_revoke failed")?;
+    if !frame_restored(frame, avail0)?
+    {
+        return Err("wait_set::anchored_revoke: a revoked member outlived the revoke");
+    }
+    if wait_set_try_wait(ws) != Err(SyscallError::WouldBlock as i64)
+    {
+        return Err("wait_set::anchored_revoke: a dead member's entry was still returned");
+    }
+    for (n, slot) in [4usize, 5].into_iter().enumerate()
+    {
+        let sig = cap_create_notification(ctx.memory_base)
+            .map_err(|_| "wait_set::anchored_revoke: cap_create_notification failed")?;
+        if let Some(held) = caps.get_mut(slot)
+        {
+            *held = sig;
+        }
+        wait_set_add(ws, sig, 10u64.saturating_add(n as u64))
+            .map_err(|_| "wait_set::anchored_revoke: a vacated slot refused a new member")?;
+    }
+    Ok(())
+}
+
+/// A set and its member deleted in one cascade, in either slot order, for each
+/// kind: both are copied into a fresh `CSpace`, the originals deleted, then the
+/// `CSpace` deleted whole; the funding frame is then sole with its bytes back.
+/// Fails if the cascade leaked the source or faulted on the dead set.
+pub fn set_and_member_in_one_cascade(ctx: &TestContext) -> TestResult
+{
+    for kind in KINDS
+    {
+        for order in [Order::SetFirst, Order::SourceFirst]
+        {
+            with_frame(|frame| {
+                // Handles: set, source, the `CSpace`.
+                let mut caps = [0u64; 3];
+                let result = cascade_run(ctx, frame, kind, order, &mut caps);
+                delete_held(&caps);
+                result
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Body of [`set_and_member_in_one_cascade`] for one kind and order.
+fn cascade_run(
+    ctx: &TestContext,
+    frame: u64,
+    kind: Kind,
+    order: Order,
+    caps: &mut [u64; 3],
+) -> TestResult
+{
+    let avail0 = available_of(frame)?;
+    let cs = cap_create_cspace(ctx.memory_base, 0, 4)
+        .map_err(|_| "wait_set::cascade: cap_create_cspace failed")?;
+    caps[2] = cs;
+    let ws = wait_set_create(ctx.memory_base, 1)
+        .map_err(|_| "wait_set::cascade: wait_set_create failed")?;
+    caps[0] = ws;
+    let src = create_source(kind, frame)?;
+    caps[1] = src;
+    wait_set_add(ws, src, FREED_BADGE)
+        .map_err(|_| "wait_set::cascade: wait_set_add(source) failed")?;
+    signal_source(kind, src)?;
+    let copies = match order
+    {
+        Order::SetFirst => [ws, src],
+        Order::SourceFirst => [src, ws],
+    };
+    for cap in copies
+    {
+        cap_copy(cap, cs, RIGHTS_ALL).map_err(|_| "wait_set::cascade: cap_copy failed")?;
+    }
+    cap_delete(ws).map_err(|_| "wait_set::cascade: cap_delete(set) failed")?;
+    caps[0] = 0;
+    cap_delete(src).map_err(|_| "wait_set::cascade: cap_delete(source) failed")?;
+    caps[1] = 0;
+    cap_delete(cs).map_err(|_| "wait_set::cascade: cap_delete(CSpace) failed")?;
+    caps[2] = 0;
+    if !frame_restored(frame, avail0)?
+    {
+        return Err("wait_set::cascade: the cascade leaked the source");
+    }
     Ok(())
 }
 

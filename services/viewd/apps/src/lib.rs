@@ -37,7 +37,7 @@ mod serve;
 pub use check::{
     Checked, Fault, FileCheck, HeapCache, NodeCache, Sha512Tree, TreeHash, Walk, hash_at,
 };
-pub use index::{FileLine, Index, IndexError, Kind, LINES_MAX, Miss, NODES_MAX};
+pub use index::{FileLine, Index, IndexError, Kind, LINES_MAX, Miss, NODES_MAX, SealFile};
 pub use node::{APPS_LIMIT, AppNode, NODE_BITS};
 pub use serve::{Action, Held, action, mutates};
 

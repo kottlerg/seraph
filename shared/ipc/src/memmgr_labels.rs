@@ -934,7 +934,10 @@ pub const GRANT_REPLY_PAGES: u32 = 1 << 18;
 /// (`memmgr_errors::LIMIT` at a max), not to the caller's. The pages are the
 /// caller's to map and release as any grant's; the caller is counted a holder
 /// of the node, signalled by [`REGISTER_DONATION_END`] when the node's handle
-/// state ends. memmgr reads the handle's badge with `SYS_ENDPOINT_BADGE` and
+/// state ends. Through a charge-only handle the grant is taken on the node
+/// owner's behalf: at the caller's `PROCESS_DIED` memmgr revokes every
+/// derivation of it, each copy the caller handed out included, before it takes
+/// the grant back. memmgr reads the handle's badge with `SYS_ENDPOINT_BADGE` and
 /// deletes it, and refuses a cap that is not a SEND on its endpoint carrying
 /// a live node handle's key. Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 1.

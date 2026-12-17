@@ -160,9 +160,10 @@ charge node, so its holder can neither raise the node's max nor divide, watch,
 steer or release the node, nor charge a process to it. A client hands one to a
 server so that the memory the server spends on the client is charged to the
 client's node: the grant stays on the server's record, with its region id, its
-release and its reclaim at the server's death, as any other grant does; only
-its charge goes to the node, whose max, and its ancestors', refuse it with
-`LIMIT`.
+release and its reclaim at the server's death, as any other grant does, save
+that the reclaim first revokes every copy of it the server handed out
+(§ Label 4); only its charge goes to the node, whose max, and its ancestors',
+refuse it with `LIMIT`.
 
 A grant charged to a node keeps its charge there until its holder releases it
 or dies, whatever becomes of the node's handle state: the node lives on with
@@ -304,9 +305,12 @@ none, fails as exhaustion, with code 1 or 2.
 
 A grant charged to a handle's node is the caller's grant: it takes a region id of the caller's,
 `RELEASE_MEMORY_CAPS` and the caller's `PROCESS_DIED` return it, and each returns its charge to the
-node. `SEAL_OBJECT` refuses it (§ Label 27): an object outlives its sealer and could not return the
-charge. The charge stays on the node when the node's handle state goes
-(§ Node Handles).
+node. Charged through a charge-only handle, it is a page the caller took on the node owner's behalf:
+the caller's `PROCESS_DIED` revokes every derivation of it, each copy the caller handed out
+included, before it takes the grant back (§ Label 4). A grant charged through a full handle, as one
+on the caller's own account, is not revoked. `SEAL_OBJECT` refuses a grant charged to a node
+(§ Label 27): an object outlives its sealer and could not return the charge. The charge stays on
+the node when the node's handle state goes (§ Node Handles).
 
 **Reply (error):**
 
@@ -484,8 +488,11 @@ first call on, every other request naming the badge, or a node handle state
 the process owns, finds nothing, as once the entry is gone. A frame another process
 can still reach, through a capability to it, a kernel object retyped from it,
 or a user mapping of it, waits on memmgr's deferred list rather than joining
-the free pool, until a later recheck finds it unreachable. Privilege:
-procmgr-only.
+the free pool, until a later recheck finds it unreachable. A grant the process
+took through a charge-only node handle (§ Node Handles) first has every
+derivation of its capability revoked, each copy the process handed out
+included, so no copy another process holds reaches the frame after it
+(`memory-pool.md` § Reclamation). Privilege: procmgr-only.
 
 **Request:**
 
@@ -526,8 +533,10 @@ memmgr's ledger lock for at most one batch of `TEARDOWN_STEPS` steps and
 `TEARDOWN_WINDOWS` mapping-count windows
 ([docs/limits.md](../../../docs/limits.md) § memmgr), so a process however
 large is torn down over several calls, between which memmgr serves every
-other request. A grant of the process whose zero was running when it died
-holds the entry until that zero ends and the grant's runs are back in the
+other request. Before its batch, a call makes at most `TEARDOWN_STEPS`
+revokes of the process's charge-only grants, with the lock released. A grant
+of the process whose zero was running when it died holds the entry until that
+zero ends and the grant's runs are back in the
 pool, at most about a second (`GRANT_REPLY_PAGES`, § Label 1), with
 `TEARDOWN_WAIT` the reply meanwhile. procmgr repeats the call, and an
 interrupted one, until `data[0]` is `0`, at once after `TEARDOWN_MORE` and

@@ -71,7 +71,7 @@ use crate::arena::{
     Arena, Attachment, BadgeLink, Commitment, DeferredRun, DiskNode, DiskState, FrameDesc,
     GrantLink, HolderLink, LimitReg, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle, NodeIdx,
     OBJECT_MAX_ATTACHMENTS, OWN_CAP, OwnedLink, ProcessCaps, ProcessRecord, RegionIds, RegionNode,
-    ReserveNode, Share, Slot, SlotCache, SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
+    ReserveNode, Revoke, Share, Slot, SlotCache, SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
 };
 use crate::budget::{self, BudgetCells, BudgetNode, ChargeError, NodeError, NodeSpec};
 use crate::chunk::{self, ChunkEntry, ChunkError, ChunkState, RECLAIM_IDLE_SWEEPS, SealTag};
@@ -201,6 +201,21 @@ pub enum Teardown
     /// ([`Ledger::uncharge_in_flight`]) and the grant's runs are back in the
     /// pool, which the grant's own section does.
     Zeroing,
+}
+
+/// The account a grant is charged to ([`Ledger::push_grant`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantCharge
+{
+    /// The budget node of the holder's record.
+    Own,
+    /// A node with handle state, named through a full node handle: a node its
+    /// holder made, or was given whole.
+    Full(NodeIdx),
+    /// A node with handle state, named through a charge-only node handle: a
+    /// grant its holder took on the node owner's behalf, which owes a revoke
+    /// at its holder's teardown ([`Revoke::Owed`]).
+    ChargeOnly(NodeIdx),
 }
 
 /// Why [`Ledger::extend_region`], [`Ledger::shrink_region`] or
@@ -2484,7 +2499,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// out of the tree and freed with its commitment once its table is empty
     /// ([`Self::cut_dying_region`]); and last the record, unindexed and
     /// freed with its caps slot, and its reference on its budget node
-    /// dropped, once no grant of it is being zeroed. Every run taken back is
+    /// dropped, once no grant of it is being zeroed. A frame at the head of
+    /// the frame list that owes a revoke ([`Revoke::Owed`]) ends the batch
+    /// before its step: the caller revokes its derivations first
+    /// ([`Self::owed_revokes`]). Every run taken back is
     /// pooled or deferred as `quiescent` decides ([`retire`]). Between
     /// batches the record is a valid record holding less, whose pages stay
     /// charged to its node until a batch takes them back. Returns
@@ -2534,6 +2552,13 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             }
             else if let Node::Frame(f) = self.arena.get(r.frame_head).node
             {
+                if self.revoke_owed(&r, &f)
+                {
+                    // The revoke goes first: made after the take-back, it
+                    // could reach the cap once the run is pooled and granted
+                    // again, and cut its next grantee's grant.
+                    break;
+                }
                 steps = steps.saturating_sub(1);
                 self.return_first_frame(rec, &r, &f, &mut checked);
             }
@@ -2568,6 +2593,93 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             }
         }
         Teardown::More
+    }
+
+    /// The caps of the frames that owe a revoke ([`Revoke::Owed`]) among the
+    /// first `out.len()` frames of the frame list of the dying record keyed
+    /// by `badge`, written to `out` in list order: every frame a teardown
+    /// batch of at most `out.len()` steps can reach, since each frame it takes
+    /// back is a step and is the list's head. Returns how many it wrote, `0`
+    /// when no dying record has the badge. The caller revokes each cap's
+    /// derivations with no lock held, then marks the frames
+    /// ([`Self::revoked`]), before the batch.
+    pub fn owed_revokes(&self, badge: u64, out: &mut [u64]) -> usize
+    {
+        let Some(r) = self.find_dying(badge).and_then(|rec| self.record(rec))
+        else
+        {
+            return 0;
+        };
+        let mut n = 0;
+        let mut cur = r.frame_head;
+        for _ in 0..out.len()
+        {
+            let slot = self.arena.get(cur);
+            let Node::Frame(f) = slot.node
+            else
+            {
+                break;
+            };
+            if self.revoke_owed(&r, &f)
+                && let Some(o) = out.get_mut(n)
+            {
+                *o = f.cap_slot;
+                n = n.saturating_add(1);
+            }
+            cur = slot.next;
+        }
+        n
+    }
+
+    /// Whether the frame `f` of the frame list of the record `r` is a grant
+    /// that owes a revoke ([`Revoke::Owed`]).
+    fn revoke_owed(&self, r: &ProcessRecord, f: &FrameDesc) -> bool
+    {
+        self.grant_link(r, f.region_id)
+            .and_then(|link| self.link(link))
+            .is_some_and(|g| g.revoke == Revoke::Owed)
+    }
+
+    /// Mark made the owed revoke ([`Revoke::Done`]) of each frame among the
+    /// first `within` frames of the frame list of the dying record keyed by
+    /// `badge` whose cap is in `caps`: caps [`Self::owed_revokes`] gave,
+    /// whose derivations the caller has revoked. A revoke the kernel refused
+    /// is marked made too: the frame's quiescence check keeps it off the free
+    /// pool while a derivation still reaches it ([`retire`]), as every
+    /// frame's does.
+    pub fn revoked(&mut self, badge: u64, within: usize, caps: &[u64])
+    {
+        let Some(r) = self.find_dying(badge).and_then(|rec| self.record(rec))
+        else
+        {
+            return;
+        };
+        let mut cur = r.frame_head;
+        for _ in 0..within
+        {
+            let slot = self.arena.get(cur);
+            let Node::Frame(f) = slot.node
+            else
+            {
+                break;
+            };
+            if caps.contains(&f.cap_slot)
+                && let Some(link) = self.grant_link(&r, f.region_id)
+                && let Node::Grant(mut g) = self.arena.get(link).node
+                && g.revoke == Revoke::Owed
+            {
+                g.revoke = Revoke::Done;
+                let next = self.arena.get(link).next;
+                self.arena.set(
+                    link,
+                    Slot {
+                        node: Node::Grant(g),
+                        next,
+                    },
+                );
+            }
+            cur = slot.next;
+        }
     }
 
     /// Take the first frame of the frame list of `rec`, `f`, back, pooled or
@@ -3757,13 +3869,15 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// Account a caller-owned grant of `page_count` pages at `phys_base`,
     /// held by memmgr's `cap_slot`, to `rec`, marked with `va` (the
     /// service's caller-owned-mapping marker) and the record's next region
-    /// id, which it returns for the grant reply. The grant is charged to the
-    /// budget node `charge`, a node with handle state, in whose holder tree
-    /// `rec` is counted ([`HolderLink`]), or to the record's own node for
-    /// [`NODE_NULL`]. The grant takes two slots: its frame, and its link in the
-    /// record's grant tree ([`GrantLink`]). `None` when the arena has no two
-    /// free slots outside its reserve, `charge` is a node without handle
-    /// state, or the record's id sequence is spent; nothing changes then.
+    /// id, which it returns for the grant reply. The grant is charged as
+    /// `charge` says ([`GrantCharge`]): to the record's own node, or to a
+    /// node with handle state, in whose holder tree `rec` is counted
+    /// ([`HolderLink`]), and through a charge-only handle owing a revoke at
+    /// the record's teardown ([`Revoke::Owed`]). The grant takes two slots:
+    /// its frame, and its link in the record's grant tree ([`GrantLink`]).
+    /// `None` when the arena has no two free slots outside its reserve, the
+    /// charge's node is a node without handle state, or the record's id
+    /// sequence is spent; nothing changes then.
     pub fn push_grant(
         &mut self,
         rec: NodeIdx,
@@ -3771,9 +3885,15 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         page_count: u32,
         phys_base: u64,
         va: u64,
-        charge: NodeIdx,
+        charge: GrantCharge,
     ) -> Option<u64>
     {
+        let (charge, revoke) = match charge
+        {
+            GrantCharge::Own => (NODE_NULL, Revoke::None),
+            GrantCharge::Full(node) => (node, Revoke::None),
+            GrantCharge::ChargeOnly(node) => (node, Revoke::Owed),
+        };
         let mut r = self.record(rec)?;
         if !matches!(self.arena.get(r.caps).node, Node::Caps(_))
         {
@@ -3791,9 +3911,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             window: OWN_CAP,
         };
         let idx = self.arena.alloc(Node::Frame(frame), r.frame_head)?;
-        let Some(link) = self
-            .arena
-            .alloc(Node::Grant(GrantLink::new(region_id, idx)), NODE_NULL)
+        let Some(link) = self.arena.alloc(
+            Node::Grant(GrantLink::new(region_id, idx, revoke)),
+            NODE_NULL,
+        )
         else
         {
             self.arena.free(idx);
@@ -9501,7 +9622,7 @@ mod tests
         assert!(l.push_frame(rec, frame(1, 2, 0x1000, UNMAPPED)));
         assert!(l.push_frame(rec, frame(2, 3, 0x8000, UNMAPPED)));
         let id = l
-            .push_grant(rec, 3, 4, 0x20000, UNMAPPED, NODE_NULL)
+            .push_grant(rec, 3, 4, 0x20000, UNMAPPED, GrantCharge::Own)
             .unwrap();
         // A live process's release of a frame the check refuses leaves the
         // record and parks the frame, out of the pool.
@@ -9539,10 +9660,10 @@ mod tests
         let mut l = ledger();
         let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
         let first = l
-            .push_grant(rec, 1, 1, 0x1000, UNMAPPED, NODE_NULL)
+            .push_grant(rec, 1, 1, 0x1000, UNMAPPED, GrantCharge::Own)
             .unwrap();
         assert!(
-            l.push_grant(rec, 2, 1, 0x2000, UNMAPPED, NODE_NULL)
+            l.push_grant(rec, 2, 1, 0x2000, UNMAPPED, GrantCharge::Own)
                 .is_some()
         );
         assert_eq!(l.pop_frame(rec).map(|f| f.cap_slot), Some(2));
@@ -9557,12 +9678,12 @@ mod tests
         let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
         let other = l.insert_process(2, NodeSpec::TOP).unwrap();
         let id = l
-            .push_grant(rec, 1, 4, 0x8000, UNMAPPED, NODE_NULL)
+            .push_grant(rec, 1, 4, 0x8000, UNMAPPED, GrantCharge::Own)
             .unwrap();
         // Records number their grants independently: the same id names
         // another process's grant there.
         assert_eq!(
-            l.push_grant(other, 3, 8, 0xA000, UNMAPPED, NODE_NULL),
+            l.push_grant(other, 3, 8, 0xA000, UNMAPPED, GrantCharge::Own),
             Some(id)
         );
         assert!(l.push_frame(rec, frame(2, 16, 0x9000, 0x50_0000)));
@@ -9611,7 +9732,7 @@ mod tests
         for i in 0..n
         {
             ids.push(
-                l.push_grant(rec, i, 1, i * PAGE_SIZE, UNMAPPED, NODE_NULL)
+                l.push_grant(rec, i, 1, i * PAGE_SIZE, UNMAPPED, GrantCharge::Own)
                     .unwrap(),
             );
         }
@@ -9729,7 +9850,7 @@ mod tests
                             u32::try_from(pages).unwrap(),
                             cap << 20,
                             UNMAPPED,
-                            NODE_NULL,
+                            GrantCharge::Own,
                         )
                         .unwrap();
                     self.procs[p].grants.push((id, pages));
@@ -9743,7 +9864,7 @@ mod tests
                 {
                     // A grant undone at once, as a failed reply's undo does.
                     let id = l
-                        .push_grant(rec, cap, 1, cap << 20, UNMAPPED, NODE_NULL)
+                        .push_grant(rec, cap, 1, cap << 20, UNMAPPED, GrantCharge::Own)
                         .unwrap();
                     assert_eq!(l.pop_frame(rec).map(|f| f.region_id), Some(id));
                     assert_eq!(l.granted_frame(rec, id), None);
@@ -10110,7 +10231,7 @@ mod tests
         for _ in 0..6
         {
             let (cap, pages, phys) = take(&mut l, 2, crate::Fit::Contiguous);
-            l.push_grant(rec, cap, pages, phys, UNMAPPED, NODE_NULL)
+            l.push_grant(rec, cap, pages, phys, UNMAPPED, GrantCharge::Own)
                 .unwrap();
         }
         assert_eq!(
@@ -10239,7 +10360,9 @@ mod tests
                 let o = others[usize::try_from(rng.below(2)).unwrap()];
                 let want = u32::try_from(1 + rng.below(3)).unwrap();
                 let (cap, pages, phys) = take(&mut l, want, crate::Fit::Contiguous);
-                let id = l.push_grant(o, cap, pages, phys, UNMAPPED, node).unwrap();
+                let id = l
+                    .push_grant(o, cap, pages, phys, UNMAPPED, GrantCharge::Full(node))
+                    .unwrap();
                 held.push((o, id));
             }
             if rng.below(2) == 0
@@ -10257,7 +10380,7 @@ mod tests
                 .unwrap();
             let node = l.handle(h).unwrap().node;
             let (cap, pages, phys) = take(&mut l, 2, crate::Fit::Contiguous);
-            l.push_grant(victim, cap, pages, phys, UNMAPPED, node)
+            l.push_grant(victim, cap, pages, phys, UNMAPPED, GrantCharge::Full(node))
                 .unwrap();
             assert_eq!(l.set_limit(h, victim, 80 + i as u64, 2), Ok(0));
             foreign.push(h);
@@ -10268,7 +10391,7 @@ mod tests
             let want = u32::try_from(1 + rng.below(4)).unwrap();
             let (cap, pages, phys) = take(&mut l, want, crate::Fit::Contiguous);
             ids.push(
-                l.push_grant(victim, cap, pages, phys, UNMAPPED, NODE_NULL)
+                l.push_grant(victim, cap, pages, phys, UNMAPPED, GrantCharge::Own)
                     .unwrap(),
             );
         }
@@ -10595,7 +10718,7 @@ mod tests
                 let o = w.others[usize::try_from(rng.below(2)).unwrap()];
                 let (cap, pages, phys) = take(&mut w.l, 1, crate::Fit::Contiguous);
                 let id =
-                    w.l.push_grant(o, cap, pages, phys, UNMAPPED, NODE_NULL)
+                    w.l.push_grant(o, cap, pages, phys, UNMAPPED, GrantCharge::Own)
                         .unwrap();
                 assert!(w.l.release_frame_by_region(o, id, pool_all));
             }
@@ -10637,13 +10760,13 @@ mod tests
         let mut l = ledger();
         let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
         let first = l
-            .push_grant(rec, 1, 1, 0x1000, UNMAPPED, NODE_NULL)
+            .push_grant(rec, 1, 1, 0x1000, UNMAPPED, GrantCharge::Own)
             .unwrap();
         assert!(l.release_frame_by_region(rec, first, pool_all));
         // The same run granted again is a new grant with a new id, so a stale
         // release of the first id leaves it in place.
         let second = l
-            .push_grant(rec, 1, 1, 0x1000, UNMAPPED, NODE_NULL)
+            .push_grant(rec, 1, 1, 0x1000, UNMAPPED, GrantCharge::Own)
             .unwrap();
         assert_ne!(first, second);
         assert!(!l.release_frame_by_region(rec, first, pool_all));
@@ -10656,13 +10779,13 @@ mod tests
         let mut l = ledger();
         let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
         let first = l
-            .push_grant(rec, 1, 1, 0x1000, UNMAPPED, NODE_NULL)
+            .push_grant(rec, 1, 1, 0x1000, UNMAPPED, GrantCharge::Own)
             .unwrap();
         assert_eq!(l.mark_no_lend(rec, 0), Some(NoLendStep::Done));
         // A second mark finds it marked and its walk unlends nothing more.
         assert_eq!(l.mark_no_lend(rec, 0), Some(NoLendStep::Done));
         let second = l
-            .push_grant(rec, 1, 1, 0x1000, UNMAPPED, NODE_NULL)
+            .push_grant(rec, 1, 1, 0x1000, UNMAPPED, GrantCharge::Own)
             .unwrap();
         assert_eq!(second, first + 1);
         assert!(l.no_lend(rec));
@@ -10682,15 +10805,21 @@ mod tests
         let mut r = l.record(rec).unwrap();
         r.region_ids = RegionIds::SPENT;
         l.set_record(rec, r);
-        assert_eq!(l.push_grant(rec, 1, 1, 0x1000, UNMAPPED, NODE_NULL), None);
+        assert_eq!(
+            l.push_grant(rec, 1, 1, 0x1000, UNMAPPED, GrantCharge::Own),
+            None
+        );
         assert_eq!(l.record(rec), Some(r));
         r.region_ids = RegionIds::FIRST;
         l.set_record(rec, r);
         fill_arena(&mut l);
-        assert_eq!(l.push_grant(rec, 1, 1, 0x1000, UNMAPPED, NODE_NULL), None);
+        assert_eq!(
+            l.push_grant(rec, 1, 1, 0x1000, UNMAPPED, GrantCharge::Own),
+            None
+        );
         assert_eq!(l.record(rec), Some(r));
         assert_eq!(
-            l.push_grant(NODE_NULL, 1, 1, 0x1000, UNMAPPED, NODE_NULL),
+            l.push_grant(NODE_NULL, 1, 1, 0x1000, UNMAPPED, GrantCharge::Own),
             None
         );
     }
@@ -10747,7 +10876,7 @@ mod tests
         unsafe { l.arena.add_page() };
         let free = l.arena.free_count();
         let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
-        l.push_grant(rec, 9, 2, 0x9_0000, UNMAPPED, NODE_NULL)
+        l.push_grant(rec, 9, 2, 0x9_0000, UNMAPPED, GrantCharge::Own)
             .unwrap();
         l.add_region(rec, region(BASE, 64 * CHUNK), Commit::Uncommitted)
             .unwrap();
@@ -14569,7 +14698,7 @@ mod tests
         let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
         for i in 0..200
         {
-            l.push_grant(rec, i, 1, i * PAGE_SIZE, UNMAPPED, NODE_NULL)
+            l.push_grant(rec, i, 1, i * PAGE_SIZE, UNMAPPED, GrantCharge::Own)
                 .unwrap();
         }
         // A region of 2^14 chunks: a table of six directory levels.
@@ -14874,7 +15003,7 @@ mod tests
         assert!(l.push_frame(rec, frame(5, 4, 0x5_0000, UNMAPPED)));
         assert_eq!(usage(&l, rec), (25, 25));
         let id = l
-            .push_grant(rec, 6, 8, 0x6_0000, UNMAPPED, NODE_NULL)
+            .push_grant(rec, 6, 8, 0x6_0000, UNMAPPED, GrantCharge::Own)
             .unwrap();
         assert_eq!(usage(&l, rec), (33, 33));
         // Release of a grant, then unregister of the region.
@@ -14884,7 +15013,7 @@ mod tests
         assert_eq!(usage(&l, rec), (6, 6));
         // A run the check refuses stays charged until a recheck pools it.
         let id = l
-            .push_grant(rec, 7, 5, 0x7_0000, UNMAPPED, NODE_NULL)
+            .push_grant(rec, 7, 5, 0x7_0000, UNMAPPED, GrantCharge::Own)
             .unwrap();
         assert!(l.release_frame_by_region(rec, id, |_| false));
         assert_eq!(usage(&l, rec), (11, 11));
@@ -15098,7 +15227,7 @@ mod tests
             )
             .unwrap();
         assert!(
-            l.push_grant(child, 1, 6, 0x1000, UNMAPPED, NODE_NULL)
+            l.push_grant(child, 1, 6, 0x1000, UNMAPPED, GrantCharge::Own)
                 .is_some()
         );
         // The ancestor's max limits the child, which has none of its own.
@@ -15129,7 +15258,7 @@ mod tests
                 })
                 .unwrap();
             let (cap, pages, phys) = grant.entries[0];
-            l.push_grant(rec, cap, pages, phys, UNMAPPED, NODE_NULL)
+            l.push_grant(rec, cap, pages, phys, UNMAPPED, GrantCharge::Own)
                 .unwrap();
             Ok(())
         };
@@ -18901,7 +19030,7 @@ mod tests
                 let s = if seed % 4 == 1
                 {
                     let g = l
-                        .push_grant(rec, id, 1, id * PAGE_SIZE, UNMAPPED, NODE_NULL)
+                        .push_grant(rec, id, 1, id * PAGE_SIZE, UNMAPPED, GrantCharge::Own)
                         .unwrap();
                     id += 1;
                     l.seal_object(rec, &[g], key).unwrap()
@@ -19022,7 +19151,9 @@ mod tests
             .unwrap();
         let other = l.handle(other).unwrap().node;
 
-        let first = l.push_grant(server, 5, 3, 0x5000, UNMAPPED, sub).unwrap();
+        let first = l
+            .push_grant(server, 5, 3, 0x5000, UNMAPPED, GrantCharge::Full(sub))
+            .unwrap();
         assert_eq!(l.granted_frame(server, first).unwrap().1.charge, sub);
         // The charge is the node's and its chain's, never the holder's, and
         // leaves a sibling untouched.
@@ -19041,7 +19172,9 @@ mod tests
         assert_eq!(l.admit_node(sub, 1, 0, 64), Err(ChargeError::Reserve));
 
         // One link per holder, counting its frames.
-        let second = l.push_grant(server, 6, 2, 0x8000, UNMAPPED, sub).unwrap();
+        let second = l
+            .push_grant(server, 6, 2, 0x8000, UNMAPPED, GrantCharge::Full(sub))
+            .unwrap();
         assert_eq!(holders(&l, h), [(2, 2)]);
         assert_eq!(budget::counts(&l.arena, sub).own, 5);
 
@@ -19055,6 +19188,108 @@ mod tests
         assert_eq!(holders(&l, h), Vec::<(u64, u64)>::new());
     }
 
+    // The defect caught: a teardown that takes a grant charged through a
+    // charge-only node handle back before the revoke of its derivations, so
+    // the run waits deferred on the copies its holder lent out, or is pooled
+    // and granted again before the revoke, which then cuts its next grantee's
+    // grant; a revoke of a grant taken on the holder's own account; or a list
+    // of owed revokes that misses a frame the next batch reaches.
+    #[test]
+    fn a_teardown_takes_a_charge_only_grant_back_only_after_its_revoke()
+    {
+        const DEAD: u64 = 2;
+        let mut l = ledger_with_pool(64);
+        let client = l.insert_process(1, NodeSpec::TOP_RESERVE).unwrap();
+        let server = l.insert_process(DEAD, NodeSpec::TOP).unwrap();
+        let parent = l.record(client).unwrap().budget;
+        let h = l
+            .create_sub_node(client, parent, 16, KEY_A, Membership::Outside)
+            .unwrap();
+        let sub = l.handle(h).unwrap().node;
+        // A charge-only grant whose holder lent a copy out, one on the
+        // holder's own account it lent out too, and a charge-only grant with
+        // no derivation, pushed so the last is the frame list's head.
+        let (held, held_pages, held_phys) = take(&mut l, 2, crate::Fit::Contiguous);
+        l.push_grant(
+            server,
+            held,
+            held_pages,
+            held_phys,
+            UNMAPPED,
+            GrantCharge::ChargeOnly(sub),
+        )
+        .unwrap();
+        let (own, own_pages, own_phys) = take(&mut l, 4, crate::Fit::Contiguous);
+        l.push_grant(server, own, own_pages, own_phys, UNMAPPED, GrantCharge::Own)
+            .unwrap();
+        let (bare, bare_pages, bare_phys) = take(&mut l, 8, crate::Fit::Contiguous);
+        l.push_grant(
+            server,
+            bare,
+            bare_pages,
+            bare_phys,
+            UNMAPPED,
+            GrantCharge::ChargeOnly(sub),
+        )
+        .unwrap();
+        let free = l.pool.free_pages();
+        // The caps a derivation of which another process holds.
+        let derived = core::cell::RefCell::new(vec![held, own]);
+        let quiescent = |run: &FreeRun| !derived.borrow().contains(&run.cap_slot);
+
+        // A live record owes no revoke the teardown lists.
+        let mut out = [0u64; 3];
+        assert_eq!(l.owed_revokes(DEAD, &mut out), 0);
+        assert_eq!(l.begin_teardown(server), 0);
+        // Before the revoke the batch takes nothing back.
+        assert_eq!(
+            l.teardown(DEAD, TeardownBudget::UNBOUNDED, |_| 0, quiescent, |_| {}),
+            Teardown::More
+        );
+        assert_eq!((l.pool.free_pages(), l.deferred.pages()), (free, 0));
+        // The list covers the frames a batch of as many steps reaches, and
+        // names no grant on the holder's own account.
+        assert_eq!(l.owed_revokes(DEAD, &mut out[..1]), 1);
+        assert_eq!(out[0], bare);
+        assert_eq!(l.owed_revokes(DEAD, &mut out[..2]), 1);
+        assert_eq!(l.owed_revokes(DEAD, &mut out), 2);
+        assert_eq!(out[..2], [bare, held]);
+
+        // The teardown as memmgr runs it, a batch of one step at a time: the
+        // owed revokes of the frames the batch reaches, then the batch.
+        let one = TeardownBudget {
+            steps: 1,
+            cost: u64::MAX,
+        };
+        let mut revoked = Vec::new();
+        loop
+        {
+            let mut owed = [0u64; 1];
+            let n = l.owed_revokes(DEAD, &mut owed);
+            for &cap in &owed[..n]
+            {
+                derived.borrow_mut().retain(|&c| c != cap);
+                revoked.push(cap);
+            }
+            l.revoked(DEAD, owed.len(), &owed[..n]);
+            if l.teardown(DEAD, one, |_| 0, quiescent, |_| {}) == Teardown::Gone
+            {
+                break;
+            }
+        }
+        // Each charge-only grant was revoked once and pooled; the grant on
+        // the holder's own account was not revoked, and waits deferred on the
+        // copy it lent.
+        assert_eq!(revoked, [bare, held]);
+        assert_eq!(l.deferred.pages(), u64::from(own_pages));
+        assert_eq!(
+            l.pool.free_pages(),
+            free + u64::from(bare_pages + held_pages)
+        );
+        assert_eq!(budget::counts(&l.arena, sub).own, 0);
+        assert_eq!(holders(&l, h), Vec::<(u64, u64)>::new());
+    }
+
     #[test]
     fn push_grant_refuses_a_node_without_handle_state_unchanged()
     {
@@ -19064,7 +19299,10 @@ mod tests
         let r = l.record(rec).unwrap();
         let free = l.arena.free_count();
         // The record's node has no handle state until one is attached.
-        assert_eq!(l.push_grant(rec, 1, 1, 0x1000, UNMAPPED, node), None);
+        assert_eq!(
+            l.push_grant(rec, 1, 1, 0x1000, UNMAPPED, GrantCharge::Full(node)),
+            None
+        );
         assert_eq!(l.record(rec), Some(r));
         assert_eq!(l.arena.free_count(), free);
         assert_eq!(l.counts(rec).unwrap().own, 0);
@@ -19085,11 +19323,17 @@ mod tests
         let sub = l.handle(h).unwrap().node;
         assert_eq!(l.set_donation_end(a, 50, 4), Ok(0));
         assert_eq!(l.set_donation_end(b, 60, 8), Ok(0));
-        let a1 = l.push_grant(a, 1, 1, 0x1000, UNMAPPED, sub).unwrap();
-        let a2 = l.push_grant(a, 2, 1, 0x2000, UNMAPPED, sub).unwrap();
-        let b1 = l.push_grant(b, 3, 2, 0x3000, UNMAPPED, sub).unwrap();
+        let a1 = l
+            .push_grant(a, 1, 1, 0x1000, UNMAPPED, GrantCharge::Full(sub))
+            .unwrap();
+        let a2 = l
+            .push_grant(a, 2, 1, 0x2000, UNMAPPED, GrantCharge::Full(sub))
+            .unwrap();
+        let b1 = l
+            .push_grant(b, 3, 2, 0x3000, UNMAPPED, GrantCharge::Full(sub))
+            .unwrap();
         let u1 = l
-            .push_grant(unregistered, 4, 1, 0x5000, UNMAPPED, sub)
+            .push_grant(unregistered, 4, 1, 0x5000, UNMAPPED, GrantCharge::Full(sub))
             .unwrap();
 
         // The owner sheds nothing by releasing the node: the charge stays on
@@ -19137,8 +19381,9 @@ mod tests
             .unwrap();
         let sub = l.handle(h).unwrap().node;
         assert_eq!(l.set_donation_end(server, 50, 4), Ok(0));
-        l.push_grant(server, 1, 2, 0x1000, UNMAPPED, sub).unwrap();
-        l.push_grant(server, 2, 3, 0x4000, UNMAPPED, parent)
+        l.push_grant(server, 1, 2, 0x1000, UNMAPPED, GrantCharge::Full(sub))
+            .unwrap();
+        l.push_grant(server, 2, 3, 0x4000, UNMAPPED, GrantCharge::Full(parent))
             .unwrap();
         assert_eq!(holders(&l, own), [(2, 1)]);
         // Each holder of each node the owner's states name, once per state,
@@ -19211,9 +19456,11 @@ mod tests
             .create_sub_node(owner, parent, NO_MAX, KEY_A, Membership::Outside)
             .unwrap();
         let sub = l.handle(h).unwrap().node;
-        let charged = l.push_grant(rec, 1, 1, 0x1000, UNMAPPED, sub).unwrap();
+        let charged = l
+            .push_grant(rec, 1, 1, 0x1000, UNMAPPED, GrantCharge::Full(sub))
+            .unwrap();
         let plain = l
-            .push_grant(rec, 2, 1, 0x2000, UNMAPPED, NODE_NULL)
+            .push_grant(rec, 2, 1, 0x2000, UNMAPPED, GrantCharge::Own)
             .unwrap();
         assert_eq!(
             l.seal_object(rec, &[plain, charged], KEY_B),
@@ -19970,7 +20217,7 @@ mod tests
             .map(|_| {
                 let (cap, got, phys) = take(l, pages, crate::Fit::Contiguous);
                 assert_eq!(got, pages);
-                l.push_grant(rec, cap, pages, phys, UNMAPPED, NODE_NULL)
+                l.push_grant(rec, cap, pages, phys, UNMAPPED, GrantCharge::Own)
                     .unwrap()
             })
             .collect();

@@ -151,9 +151,11 @@ the tree's node as its other pages are.
   maps it (`CAP_INFO_MEMORY_MAPPINGS`), and goes back when the tree next makes or ends an object;
   revoking a cap leaves its holder's mapping, so an end never faults on its ring.
 - **The session's end.** The view service's death deletes its own caps on the objects. A cap it
-  handed out on a socket's endpoint, a FIFO's notification or a ring page outlives it until its
-  holder deletes it, as the session's processes do as they end, and memmgr holds the page under
-  it until then ([memmgr's IPC interface](../../memmgr/docs/ipc-interface.md)).
+  handed out on a socket's endpoint or a FIFO's notification outlives it until its holder deletes
+  it, as the session's processes do as they end. A ring page is a grant taken through a
+  charge-only handle, so memmgr revokes every copy handed out of it at the death, and the page
+  joins the free pool once no address space maps it; a mapping an end made earlier stays until the
+  end unmaps it ([memmgr's IPC interface](../../memmgr/docs/ipc-interface.md)).
 
 ---
 

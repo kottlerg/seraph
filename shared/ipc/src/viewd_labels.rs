@@ -1155,13 +1155,27 @@ mod proofs
     /// `INIT`, `RESOLVE_COMMAND` and `RESOLVE_APP`.
     const NODE_AND_SESSION: Table<ViewOp, BadgeLayout> = Table::new(ROWS.split_at(JOB_ROWS).0);
 
-    /// The job rows of [`super::TABLE`]: `JOB_BADGE`, `LAUNCH_VIEW` and
-    /// `ADOPT_LEADER`.
-    const JOBS: Table<ViewOp, BadgeLayout> = Table::new(ROWS.split_at(JOB_ROWS).1);
+    /// The `JOB_BADGE` row of [`super::TABLE`].
+    const JOB_BADGES: Table<ViewOp, BadgeLayout> =
+        Table::new(ROWS.split_at(JOB_ROWS).1.split_at(1).0);
+
+    /// The `LAUNCH_VIEW` row of [`super::TABLE`].
+    const LAUNCHES: Table<ViewOp, BadgeLayout> =
+        Table::new(ROWS.split_at(JOB_ROWS + 1).1.split_at(1).0);
+
+    /// The adopt row of [`super::TABLE`]: `ADOPT_LEADER`.
+    const ADOPT: Table<ViewOp, BadgeLayout> = Table::new(ROWS.split_at(ADOPT_ROW).1);
 
     /// The index of [`super::TABLE`]'s first job row.
     const JOB_ROWS: usize = 7;
     const _: () = assert!(ROWS[JOB_ROWS].opcode == super::JOB_BADGE);
+    const _: () = assert!(ROWS[JOB_ROWS + 1].opcode == super::LAUNCH_VIEW);
+    const _: () = assert!(JOB_ROWS + 2 == ADOPT_ROW);
+
+    /// The index of [`super::TABLE`]'s `ADOPT_LEADER` row, its last.
+    const ADOPT_ROW: usize = 9;
+    const _: () = assert!(ROWS[ADOPT_ROW].opcode == super::ADOPT_LEADER);
+    const _: () = assert!(ROWS.len() == ADOPT_ROW + 1);
 
     /// Every label, badge, capability set and request of up to 6 data words is
     /// decided by [`super::TABLE`]'s first check that fails, its badge
@@ -1195,23 +1209,59 @@ mod proofs
     fn every_request_is_decided_and_read_in_place()
     {
         let msg = property::any_message::<8>();
-        property::viewd_requests_hold_on(&NODE_AND_SESSION, &msg, kani::any());
+        property::viewd_requests_hold_on(
+            &NODE_AND_SESSION,
+            &msg,
+            kani::any(),
+            property::VIEW_READS_SESSION,
+        );
     }
 
     /// Any request of up to eight words, on any label and badge, that
-    /// [`JOBS`] admits, as [`super::TABLE`] does, is read in place or refused
-    /// with `INVALID_ARGUMENT`: eight words reach a count and three one-word
-    /// paths, a path past its count, a launch's two one-word paths and its
-    /// working directory, an adopt's instance of up to 56 bytes, and every
-    /// refusal. The longest loop is the paths' walk of up to `PATHS_MAX` (9)
-    /// paths, longer than the harness's fill of the 8 words, so an unwind
-    /// bound of 10 covers it.
+    /// [`JOB_BADGES`] admits, as [`super::TABLE`] does, is read in place or
+    /// refused with `INVALID_ARGUMENT`: eight words reach a count and three
+    /// one-word paths, a path past its count, and every refusal. The longest
+    /// loop is the paths' walk of up to `PATHS_MAX` (9) paths, longer than
+    /// the harness's fill of the 8 words, so an unwind bound of 10 covers it.
     #[kani::proof]
     #[kani::unwind(10)]
     fn every_job_request_is_read_in_place()
     {
         let msg = property::any_message::<8>();
-        property::viewd_requests_hold_on(&JOBS, &msg, kani::any());
+        property::viewd_requests_hold_on(
+            &JOB_BADGES,
+            &msg,
+            kani::any(),
+            property::VIEW_READS_JOB_BADGE,
+        );
+    }
+
+    /// Any request of up to eight words, on any label and badge, that
+    /// [`LAUNCHES`] admits, as [`super::TABLE`] does, is read in place or
+    /// refused with `INVALID_ARGUMENT`: eight words reach a count and two
+    /// one-word paths with a working directory, a path past its count, and
+    /// every refusal. The longest loop is the paths' walk of up to
+    /// `PATHS_MAX` (9) paths, longer than the harness's fill of the 8 words,
+    /// so an unwind bound of 10 covers it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_launch_request_is_read_in_place()
+    {
+        let msg = property::any_message::<8>();
+        property::viewd_requests_hold_on(&LAUNCHES, &msg, kani::any(), property::VIEW_READS_LAUNCH);
+    }
+
+    /// Any request of up to eight words, on any label and badge, that
+    /// [`ADOPT`] admits, as [`super::TABLE`] does, is read in place or
+    /// refused with `INVALID_ARGUMENT`: eight words reach an instance of up
+    /// to 56 bytes and every refusal. The longest loop is the harness's fill
+    /// of the 8 words, so an unwind bound of 10 covers it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_adopt_request_is_read_in_place()
+    {
+        let msg = property::any_message::<8>();
+        property::viewd_requests_hold_on(&ADOPT, &msg, kani::any(), property::VIEW_READS_ADOPT);
     }
 
     /// Any `RESOLVE_COMMAND` name of up to 17 bytes is built exactly when it

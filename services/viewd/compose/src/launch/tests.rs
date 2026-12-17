@@ -94,7 +94,7 @@ fn granted<'a>(
         volume: &placed,
         ceiling,
     };
-    grant(entry(asks, tmp, NONE), paths, launcher).map(|composed| composed.grant)
+    grant(entry(asks, tmp, NONE), paths, Grants::Named, launcher).map(|composed| composed.grant)
 }
 
 // Defect caught: a session view listing `/files` with no owner storage, or
@@ -385,6 +385,7 @@ fn a_passed_tree_is_one_the_callers_view_holds()
     let composed = grant(
         entry(&[], Tmp::No, NONE),
         [&b"/apps/org.example.other"[..]],
+        Grants::Named,
         launcher,
     )
     .unwrap();
@@ -394,6 +395,7 @@ fn a_passed_tree_is_one_the_callers_view_holds()
         grant(
             entry(&[], Tmp::No, NONE),
             [&b"/apps/org.example.third"[..]],
+            Grants::Named,
             launcher
         ),
         Err(Refusal::NotInView(b"/apps/org.example.third"))
@@ -419,7 +421,7 @@ fn own_storage_is_held_by_declaration_alone()
         storage: true,
         settings: true,
     };
-    let held = grant(entry(&[], Tmp::No, both), [], launcher).unwrap();
+    let held = grant(entry(&[], Tmp::No, both), [], Grants::Named, launcher).unwrap();
     assert_eq!(
         held.grant.own,
         Own {
@@ -431,18 +433,35 @@ fn own_storage_is_held_by_declaration_alone()
         session: Session::default(),
         ..launcher
     };
-    let unowned = grant(entry(&[], Tmp::No, both), [], unowned_session).unwrap();
+    let unowned = grant(
+        entry(&[], Tmp::No, both),
+        [],
+        Grants::Named,
+        unowned_session,
+    )
+    .unwrap();
     assert_eq!(unowned.grant.own, Own::default());
     let named_own = [
         &b"/settings/org.example.app"[..],
         b"/containers/org.example.app",
     ];
-    let named = grant(entry(&[], Tmp::No, both), named_own, launcher).unwrap();
+    let named = grant(
+        entry(&[], Tmp::No, both),
+        named_own,
+        Grants::Named,
+        launcher,
+    )
+    .unwrap();
     assert_eq!(named, held);
     for path in named_own
     {
         assert_eq!(
-            grant(entry(&[Ask::Namespace], Tmp::No, NONE), [path], launcher),
+            grant(
+                entry(&[Ask::Namespace], Tmp::No, NONE),
+                [path],
+                Grants::Named,
+                launcher
+            ),
             Err(Refusal::NotDeclared(path))
         );
     }
@@ -452,7 +471,12 @@ fn own_storage_is_held_by_declaration_alone()
     ]
     {
         assert_eq!(
-            grant(entry(&[Ask::Namespace], Tmp::No, both), [path], launcher),
+            grant(
+                entry(&[Ask::Namespace], Tmp::No, both),
+                [path],
+                Grants::Named,
+                launcher
+            ),
             Err(Refusal::NotDeclared(path))
         );
     }
@@ -615,7 +639,7 @@ fn referred<'a>(
         volume: &placed,
         ceiling,
     };
-    grant(entry(asks, Tmp::No, NONE), paths, launcher)
+    grant(entry(asks, Tmp::No, NONE), paths, Grants::Named, launcher)
         .map(|composed| (composed.grant, composed.referred))
 }
 
@@ -818,4 +842,150 @@ fn a_volume_beyond_the_ceiling_is_referred()
     assert_eq!(narrow.volume(0), Some(Access::ReadOnly));
     let (_, whole) = referred(&[Ask::NamespaceRead], [ROOT_PATH], &leader, &ceiling_temp).unwrap();
     assert_eq!(whole.volume(1), Some(Access::ReadOnly));
+}
+
+/// What a launch of an entry asking `asks`, naming `paths` with
+/// [`Grants::NamedAndAsks`], by a caller of `caller` in a job of `ceiling`,
+/// grants and refers.
+fn with_asks<'a>(
+    asks: &[Ask<'_>],
+    paths: impl IntoIterator<Item = &'a [u8]>,
+    caller: &Holdings,
+    ceiling: &Holdings,
+) -> Result<(Grant, Holdings), Refusal<'a>>
+{
+    let launcher = Launcher {
+        session: OWNED,
+        holdings: caller,
+        holds_app: &holds_other,
+        volume: &placed,
+        ceiling,
+    };
+    grant(
+        entry(asks, Tmp::No, NONE),
+        paths,
+        Grants::NamedAndAsks,
+        launcher,
+    )
+    .map(|composed| (composed.grant, composed.referred))
+}
+
+// Defect caught: an ask of the launched entry granted other than a path the
+// launch names for it would be (another entry, another access, a volume of
+// another index), an ask that names no part of the namespace (`designated`,
+// `pty`, a space, a named capability) granting one, or the asks granted
+// without the flag.
+#[test]
+fn an_entrys_asks_are_granted_as_the_paths_they_name()
+{
+    let leader = leader();
+    let whole = all(&leader);
+    let asks = [
+        Ask::Files,
+        Ask::Home,
+        Ask::Temp,
+        Ask::Volume(b"card"),
+        Ask::Designated,
+        Ask::Pty,
+        Ask::Space(b"shared"),
+        Ask::Capability(b"netd.socket"),
+    ];
+    let (by_asks, refer) = with_asks(&asks, [], &leader, &whole).unwrap();
+    assert!(refer.is_empty());
+    let by_paths = granted(
+        &asks,
+        Tmp::No,
+        [
+            &b"/files"[..],
+            b"/settings/common",
+            b"/temp",
+            b"/volumes/card",
+        ],
+        &leader,
+        &whole,
+    )
+    .unwrap();
+    assert_eq!(by_asks, by_paths);
+    assert_eq!(
+        by_asks.holdings.access(Entry::Files),
+        Some(Access::ReadWrite)
+    );
+    assert_eq!(
+        by_asks.holdings.access(Entry::SettingsCommon),
+        Some(Access::ReadWrite)
+    );
+    assert_eq!(by_asks.holdings.access(Entry::Commands), None);
+    assert_eq!(by_asks.holdings.volume(0), None);
+    assert_eq!(by_asks.holdings.volume(1), Some(Access::ReadWrite));
+    assert_eq!(by_asks.holdings.whole(), None);
+    let named_only = granted(&asks, Tmp::No, [], &leader, &whole).unwrap();
+    assert_eq!(named_only, Grant::default());
+    let (read, _) = with_asks(&[Ask::NamespaceRead], [], &leader, &whole).unwrap();
+    assert_eq!(
+        read,
+        granted(&[Ask::NamespaceRead], Tmp::No, [ROOT_PATH], &leader, &whole).unwrap()
+    );
+    assert_eq!(read.holdings.whole(), Some(Access::ReadOnly));
+}
+
+// Defect caught: an ask whose part the caller's view does not hold refused,
+// or granted wider than the caller holds it; an ask of a volume the session
+// has not placed refused or granted; an ask beyond the ceiling granted
+// instead of referred.
+#[test]
+fn an_ask_the_caller_does_not_hold_is_absent()
+{
+    let leader = leader();
+    let whole = all(&leader);
+    let temp_only = granted(&[Ask::Temp], Tmp::No, [&b"/temp"[..]], &leader, &whole)
+        .unwrap()
+        .holdings;
+    let asks = [Ask::Files, Ask::Temp, Ask::Volume(b"absent")];
+    let (held, refer) = with_asks(&asks, [], &temp_only, &whole).unwrap();
+    assert!(refer.is_empty());
+    assert_eq!(held.holdings.access(Entry::Files), None);
+    assert_eq!(held.holdings.access(Entry::Temp), Some(Access::ReadWrite));
+    assert!(held.holdings.volume(0).is_none() && held.holdings.volume(1).is_none());
+    let read = granted(&[Ask::NamespaceRead], Tmp::No, [ROOT_PATH], &leader, &whole)
+        .unwrap()
+        .holdings;
+    let (narrow, _) = with_asks(&[Ask::Files, Ask::Namespace], [], &read, &whole).unwrap();
+    assert_eq!(narrow.holdings.access(Entry::Files), Some(Access::ReadOnly));
+    assert_eq!(narrow.holdings.whole(), Some(Access::ReadOnly));
+    let ceiling_temp = ceiling([&b"/temp"[..]], &leader, &placed).unwrap();
+    let (bounded, refer) = with_asks(&[Ask::Files, Ask::Temp], [], &leader, &ceiling_temp).unwrap();
+    assert_eq!(
+        bounded.holdings.access(Entry::Temp),
+        Some(Access::ReadWrite)
+    );
+    assert_eq!(bounded.holdings.access(Entry::Files), None);
+    assert_eq!(refer.access(Entry::Files), Some(Access::ReadWrite));
+    assert_eq!(refer.access(Entry::Temp), None);
+}
+
+// Defect caught: a named path's refusal lifted by the asks, or the asks and
+// the named paths granted as other than their union.
+#[test]
+fn the_asks_join_the_named_paths_whose_refusals_stand()
+{
+    let leader = leader();
+    let whole = all(&leader);
+    assert_eq!(
+        with_asks(&[Ask::Temp], [&b"/files"[..]], &leader, &whole),
+        Err(Refusal::NotAsked(b"/files"))
+    );
+    assert_eq!(
+        with_asks(
+            &[Ask::Namespace],
+            [&b"/apps/org.example.third"[..]],
+            &leader,
+            &whole
+        ),
+        Err(Refusal::NotInView(b"/apps/org.example.third"))
+    );
+    let asks = [Ask::NamespaceRead, Ask::Files];
+    let (union, _) = with_asks(&asks, [&b"/files"[..]], &leader, &whole).unwrap();
+    assert_eq!(union.holdings.access(Entry::Files), Some(Access::ReadWrite));
+    assert_eq!(union.holdings.access(Entry::Temp), Some(Access::ReadOnly));
+    assert_eq!(union.holdings.whole(), Some(Access::ReadOnly));
 }

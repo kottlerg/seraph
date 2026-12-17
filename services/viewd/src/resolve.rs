@@ -4,16 +4,21 @@
 // services/viewd/src/resolve.rs
 
 //! `RESOLVE_COMMAND` and `RESOLVE_APP`: a name of `/commands`, or an app's
-//! identifier and an entry's name, resolved to the `CREATE_FROM_APP` block
-//! of the app and entry, with the app's store directory and, for an
-//! interpreted entry, its interpreter's (services/viewd/docs/ipc-interface.md).
+//! identifier and an entry's name or executable, resolved to the
+//! `CREATE_FROM_APP` block of the app and entry, with the app's directory
+//! and, for an interpreted entry, its interpreter's
+//! (services/viewd/docs/ipc-interface.md). The leader's resolver resolves in
+//! the session view and is answered the store directories; a job badge
+//! resolves in the view it names and is answered the view service's own
+//! read-only trees of the apps, so no launcher is handed a store directory.
 
-use ipc::viewd_labels::ResolveAnswer;
+use ipc::viewd_labels::{EntryBy, ResolveAnswer};
 use ipc::{IpcMessage, viewd_errors};
 use objsig::app::seal::Seal;
 use objsig::app::store;
 use std::os::seraph::root_dir_cap;
 use viewd_compose::App;
+use viewd_compose::resolve::{ByExec, Resolvable};
 
 use crate::tree::Viewd;
 use crate::walk::{self, Unreached};
@@ -39,58 +44,111 @@ const fn walk_error(unreached: Unreached) -> u64
     }
 }
 
-/// The store directory of the view's app at `index`, walked to from the
-/// session's vfsd root.
-fn directory(viewd: &Viewd, index: usize, ipc_buf: *mut u64) -> Result<u64, u64>
+/// Who asks a resolve, which decides what it answers from and with.
+pub(crate) enum Asker
 {
+    /// The leader's resolver: the session view, answered with store
+    /// directories.
+    Leader,
+    /// A job badge: the view it names, whether it holds `/commands` and the
+    /// apps its `/apps` lists (`None` for every app), answered with the
+    /// view service's trees of the apps.
+    Job
+    {
+        commands: bool,
+        apps: Option<Vec<usize>>,
+    },
+}
+
+impl Asker
+{
+    /// What the resolve answers from.
+    fn resolvable(&self) -> Resolvable<'_>
+    {
+        match self
+        {
+            Self::Leader => Resolvable::SESSION,
+            Self::Job { commands, apps } => Resolvable {
+                commands: *commands,
+                apps: apps.as_deref(),
+            },
+        }
+    }
+}
+
+/// The directory of the view's app at `index` that `asker` is answered:
+/// for the leader its store directory, walked to from the session's vfsd
+/// root; for a job badge the root of the view service's read-only tree of
+/// the app.
+fn directory(viewd: &Viewd, asker: &Asker, index: usize, ipc_buf: *mut u64) -> Result<u64, u64>
+{
+    if let Asker::Job { .. } = asker
+    {
+        return viewd.bundle(index).ok_or(viewd_errors::OUT_OF_MEMORY);
+    }
     let path = viewd.app_directory(index).ok_or(viewd_errors::NOT_FOUND)?;
     walk::directory(root_dir_cap(), &path, DIRECTORY_RIGHTS, ipc_buf).map_err(walk_error)
 }
 
-/// Resolve the command `name` of `viewd`'s view: the reply carrying its
-/// app's block and directory, and its interpreter's directory when the entry
-/// is interpreted.
+/// Resolve the command `name` for `asker`: the reply carrying its app's
+/// block and directory, and its interpreter's directory when the entry is
+/// interpreted.
 ///
 /// # Errors
 ///
-/// `NOT_FOUND` when `/commands` holds no such name, or the entry's
-/// interpreter is no app of the view, or a store directory is absent;
-/// `SEAL_MISMATCH` when the app's seal is not its row's (its body's SHA-512
-/// is not the seal hash), does not parse, or holds no entry of the command's
-/// name; `IO_ERROR` when the seal cannot be read, a walk fails, or the
-/// app block does not encode.
-pub(crate) fn resolve(viewd: &Viewd, name: &[u8], ipc_buf: *mut u64) -> Result<IpcMessage, u64>
+/// `NOT_FOUND` when the asker's view holds no `/commands`, `/commands`
+/// holds no such name, the entry's interpreter is no app of the session
+/// view, or a store directory is absent; `SEAL_MISMATCH` when the app's
+/// seal is not its row's (its body's SHA-512 is not the seal hash), does not
+/// parse, or holds no entry of the command's name; `IO_ERROR` when the seal
+/// cannot be read, a walk fails, or the app block does not encode;
+/// `OUT_OF_MEMORY` when a tree's root cannot be minted.
+pub(crate) fn resolve(
+    viewd: &Viewd,
+    asker: &Asker,
+    name: &[u8],
+    ipc_buf: *mut u64,
+) -> Result<IpcMessage, u64>
 {
+    if !asker.resolvable().command()
+    {
+        return Err(viewd_errors::NOT_FOUND);
+    }
     let command = viewd.view().command(name).ok_or(viewd_errors::NOT_FOUND)?;
     resolve_entry(
         viewd,
+        asker,
         command.app,
-        &command.entry,
-        viewd_errors::SEAL_MISMATCH,
+        (EntryBy::Name(&command.entry), viewd_errors::SEAL_MISMATCH),
         ipc_buf,
     )
 }
 
-/// Resolve the entry `entry` of the app `identifier` of `viewd`'s view,
+/// Resolve the entry `by` names of the app `identifier` for `asker`,
 /// hidden or not: the reply as [`resolve`]'s.
 ///
 /// # Errors
 ///
-/// `NOT_FOUND` when the view holds no app `identifier`, its seal no entry
-/// `entry`, or as [`resolve`]; `SEAL_MISMATCH` and `IO_ERROR` as
+/// `NOT_FOUND` when the asker's `/apps` does not list `identifier`, its
+/// seal holds no entry of the name or none that runs the executable, or as
+/// [`resolve`]; `EXEC_AMBIGUOUS` when two or more entries run the
+/// executable; `SEAL_MISMATCH`, `IO_ERROR` and `OUT_OF_MEMORY` as
 /// [`resolve`].
 pub(crate) fn resolve_app(
     viewd: &Viewd,
+    asker: &Asker,
     identifier: &[u8],
-    entry: &[u8],
+    by: EntryBy<'_>,
     ipc_buf: *mut u64,
 ) -> Result<IpcMessage, u64>
 {
-    let (index, _) = viewd
+    let index = viewd
         .view()
         .app(identifier)
+        .map(|(index, _)| index)
+        .filter(|&index| asker.resolvable().app(index))
         .ok_or(viewd_errors::NOT_FOUND)?;
-    resolve_entry(viewd, index, entry, viewd_errors::NOT_FOUND, ipc_buf)
+    resolve_entry(viewd, asker, index, (by, viewd_errors::NOT_FOUND), ipc_buf)
 }
 
 /// The signed seal of the view's app at `index`, read from its store
@@ -121,14 +179,14 @@ pub(crate) fn seal_object(viewd: &Viewd, index: usize) -> Result<Vec<u8>, u64>
     Ok(object)
 }
 
-/// Resolve the entry `name` of the view's app at `index`, read from the
-/// app's seal once its hash is checked: the reply as [`resolve`]'s, and
-/// `absent` when the seal holds no entry `name`.
+/// Resolve the entry `by` names of the view's app at `index` for
+/// `asker`, read from the app's seal once its hash is checked: the reply as
+/// [`resolve`]'s, and `absent` when the seal holds no entry of the name.
 fn resolve_entry(
     viewd: &Viewd,
+    asker: &Asker,
     index: usize,
-    name: &[u8],
-    absent: u64,
+    (by, absent): (EntryBy<'_>, u64),
     ipc_buf: *mut u64,
 ) -> Result<IpcMessage, u64>
 {
@@ -137,6 +195,20 @@ fn resolve_entry(
     let object = seal_object(viewd, index)?;
     let signed = objsig::trailer::split(&object).map_err(|_| viewd_errors::SEAL_MISMATCH)?;
     let seal = Seal::parse(signed.body()).map_err(|_| viewd_errors::SEAL_MISMATCH)?;
+    let name = match by
+    {
+        EntryBy::Name(name) => name,
+        EntryBy::Exec(exec) =>
+        {
+            let entries = seal.entries();
+            let running = entries.iter().map(|entry| (entry.name, entry.exec));
+            viewd_compose::resolve::by_exec(running, exec).map_err(|why| match why
+            {
+                ByExec::Absent => viewd_errors::NOT_FOUND,
+                ByExec::Ambiguous => viewd_errors::EXEC_AMBIGUOUS,
+            })?
+        }
+    };
     let entry = seal.entry(name).ok_or(absent)?;
     let interpreter = match entry.interpreted
     {
@@ -157,8 +229,8 @@ fn resolve_entry(
         identifier: &app.identifier,
         entry: entry.name,
     };
-    let directory_cap = directory(viewd, index, ipc_buf)?;
-    let interpreter_cap = match interpreter.map(|index| directory(viewd, index, ipc_buf))
+    let directory_cap = directory(viewd, asker, index, ipc_buf)?;
+    let interpreter_cap = match interpreter.map(|index| directory(viewd, asker, index, ipc_buf))
     {
         None => None,
         Some(Ok(cap)) => Some(cap),

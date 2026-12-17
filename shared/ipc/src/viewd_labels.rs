@@ -1144,9 +1144,11 @@ mod proofs
     //! the host tests check the round trips.
     //!
     //! The gate's decision on the whole table is
-    //! `crate::property::request_gate_holds`'s; the decoders are proven on two
+    //! `crate::property::request_gate_holds`'s; the decoders are proven on four
     //! tables of its rows, whose gates search fewer rows, as
-    //! `crate::property::viewd_requests_hold_on` states.
+    //! `crate::property::viewd_requests_hold_on` states: the namespace and
+    //! session rows, and one table for each job row, each proof checking the
+    //! reading of its own table's requests alone.
 
     use super::{BadgeLayout, ROWS, Table, ViewOp};
     use crate::property;

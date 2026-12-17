@@ -4,7 +4,7 @@
 // services/sessiond/config/src/value.rs
 
 //! The value forms the formats share: a name, a list of names, a decimal, a
-//! size, a time, and `yes` or `no`. Each reader takes the value
+//! size, a time, `yes` or `no`, and a list of pins. Each reader takes the value
 //! `svc-grammar` trimmed and answers `None` (or a [`ListFault`]) for a
 //! value outside its form; none allocates, and each reads its value once.
 
@@ -56,6 +56,16 @@ pub struct Tokens<'a>
     rest: &'a str,
 }
 
+impl<'a> Tokens<'a>
+{
+    /// The value after the words taken so far.
+    #[must_use]
+    pub fn rest(&self) -> &'a str
+    {
+        self.rest
+    }
+}
+
 /// The words of `value` ([`Tokens`]).
 #[must_use]
 pub fn tokens(value: &str) -> Tokens<'_>
@@ -87,13 +97,13 @@ impl<'a> Iterator for Tokens<'a>
     }
 }
 
-/// Why a list of names is refused.
+/// Why a list of names or of pins is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListFault
 {
-    /// The list holds no name, or a token that is not of the name form.
+    /// The list holds no word, or a word that is not of its form.
     Form,
-    /// A name is not above the one before it, byte for byte.
+    /// A word is not above the one before it, byte for byte.
     Order,
 }
 
@@ -207,6 +217,79 @@ pub fn time_ms(value: &[u8]) -> Option<u64>
 pub fn milliseconds(count: u64, unit_ms: u64) -> Option<u64>
 {
     count.checked_mul(unit_ms).filter(|&ms| ms <= TIME_MAX_MS)
+}
+
+/// The digits of the pin form: a root's 64-byte pin
+/// (docs/signing.md § Trust Store), two lowercase hexadecimal digits per
+/// byte, the first byte first, each byte's high digit first.
+pub const PIN_DIGITS: usize = 128;
+
+/// The value of the lowercase hexadecimal digit `byte`: `None` for a byte
+/// that is none, an uppercase letter among them, so a pin has one spelling.
+#[must_use]
+pub fn hex_digit(byte: u8) -> Option<u8>
+{
+    match byte
+    {
+        b'0'..=b'9' => byte.checked_sub(b'0'),
+        b'a'..=b'f' => byte.checked_sub(b'a')?.checked_add(10),
+        _ => None,
+    }
+}
+
+/// The pin `token` spells: exactly [`PIN_DIGITS`] digits of
+/// [`hex_digit`]; `None` for any other token.
+#[must_use]
+pub fn pin(token: &[u8]) -> Option<[u8; 64]>
+{
+    if token.len() != PIN_DIGITS
+    {
+        return None;
+    }
+    let mut pin = [0u8; 64];
+    for (byte, &[high, low]) in pin.iter_mut().zip(token.as_chunks::<2>().0)
+    {
+        *byte = hex_digit(high)?.checked_shl(4)? | hex_digit(low)?;
+    }
+    Some(pin)
+}
+
+/// Check that `value` is a list of pins: one or more tokens, each of the
+/// pin form ([`pin`]), strictly ascending byte for byte, so none repeats;
+/// each word judged by [`pin_step`]. Returns the number of pins.
+///
+/// # Errors
+/// The first [`ListFault`] of the list.
+pub fn pins(value: &str) -> Result<usize, ListFault>
+{
+    let mut last: Option<&str> = None;
+    let mut count = 0usize;
+    for token in tokens(value)
+    {
+        pin_step(last, token)?;
+        last = Some(token);
+        count = count.saturating_add(1);
+    }
+    last.map(|_| count).ok_or(ListFault::Form)
+}
+
+/// Judge the word `token` of a list of pins after the word `last` before
+/// it, if any: of the pin form, and above `last` byte for byte.
+///
+/// # Errors
+/// [`ListFault::Form`] for a word not of the pin form, else
+/// [`ListFault::Order`] for one not above `last`.
+pub fn pin_step(last: Option<&str>, token: &str) -> Result<(), ListFault>
+{
+    if pin(token.as_bytes()).is_none()
+    {
+        return Err(ListFault::Form);
+    }
+    if last.is_some_and(|last| last.as_bytes() >= token.as_bytes())
+    {
+        return Err(ListFault::Order);
+    }
+    Ok(())
 }
 
 /// Whether `value` says yes (`yes`) or no (`no`); `None` for any other.
@@ -405,6 +488,14 @@ pub(crate) mod proofs
                 .all(|&b| b == b'\t' || (b' '..=b'~').contains(&b)),
         );
         core::str::from_utf8(value).unwrap_or_default()
+    }
+
+    /// Any byte as a pin's digit: the step of a pin's loop, whose 128 digits
+    /// the policy line's harnesses read on constant pins.
+    #[kani::proof]
+    fn hex_digit_holds_from_any_byte()
+    {
+        property::hex_digit_holds(kani::any());
     }
 
     /// One word of a list after any word of up to 2 bytes or none: a word of

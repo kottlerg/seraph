@@ -115,6 +115,11 @@ pub struct Session
     /// The root of the session's owner directory: the session holds owner
     /// storage while it is not 0.
     pub owner_root: u64,
+    /// The session's tree creator (`procmgr_labels::TREE_CREATOR`), on
+    /// which its view service and its leader are created, each with the set
+    /// of the machine's statement; 0 when the session holds none, and its
+    /// processes are created on the session creator.
+    pub tree: u64,
     /// When a session hung up by the loss of owner storage is ended, in
     /// milliseconds of sessiond's monotonic clock; 0 while it is not hung up.
     pub hangup_ms: u64,

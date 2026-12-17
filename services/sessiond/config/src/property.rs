@@ -83,6 +83,10 @@ pub fn sessiond_config_holds(input: &[u8])
 /// Every value reader's check on `value`.
 fn values_hold(value: &[u8])
 {
+    for &byte in value
+    {
+        hex_digit_holds(byte);
+    }
     decimal_holds(value);
     size_holds(value);
     time_holds(value);
@@ -90,6 +94,7 @@ fn values_hold(value: &[u8])
     {
         tokens_holds(text);
         names_holds(text);
+        pins_holds(text);
         leader_holds(text);
         rights_holds(text);
         declared_holds(text);
@@ -331,6 +336,114 @@ pub(crate) fn names_holds(value: &str)
     {
         name_step_holds(last, token);
         if value::name_step(last, token).is_err()
+        {
+            break;
+        }
+    }
+}
+
+/// The pin the word `token` spells, by the formats document's pin form:
+/// 128 digits of `0` to `9` and `a` to `f`, each pair one byte, the high
+/// digit first.
+fn pin_reading(token: &[u8]) -> Option<[u8; 64]>
+{
+    let digit = |byte: u8| match byte
+    {
+        b'0'..=b'9' => Some(byte.wrapping_sub(b'0')),
+        b'a'..=b'f' => Some(byte.wrapping_sub(b'a').wrapping_add(10)),
+        _ => None,
+    };
+    if token.len() != 128
+    {
+        return None;
+    }
+    let mut pin = [0u8; 64];
+    for (i, byte) in pin.iter_mut().enumerate()
+    {
+        let high = digit(*token.get(i.wrapping_mul(2))?)?;
+        let low = digit(*token.get(i.wrapping_mul(2).wrapping_add(1))?)?;
+        *byte = high.wrapping_mul(16).wrapping_add(low);
+    }
+    Some(pin)
+}
+
+/// [`value::pin`] reads `token` as [`pin_reading`] does.
+pub(crate) fn pin_holds(token: &[u8])
+{
+    assert_eq!(value::pin(token), pin_reading(token), "a pin misread");
+}
+
+/// [`value::hex_digit`] reads `byte` as the pin form's digit: its value
+/// for `0` to `9` and `a` to `f`, none for any other byte.
+pub(crate) fn hex_digit_holds(byte: u8)
+{
+    let expected = b"0123456789abcdef"
+        .iter()
+        .position(|&digit| digit == byte)
+        .and_then(|value| u8::try_from(value).ok());
+    assert_eq!(value::hex_digit(byte), expected, "a hex digit misread");
+}
+
+/// How the word `token` of a list of pins reads after the word `last`: of
+/// the pin form, else a [`ListFault::Form`]; above `last`, else a
+/// [`ListFault::Order`].
+fn pin_step_reading(last: Option<&[u8]>, token: &[u8]) -> Result<(), ListFault>
+{
+    if pin_reading(token).is_none()
+    {
+        return Err(ListFault::Form);
+    }
+    match last
+    {
+        Some(last) if token <= last => Err(ListFault::Order),
+        Some(_) | None => Ok(()),
+    }
+}
+
+/// [`value::pin_step`] judges `token` after `last` as
+/// [`pin_step_reading`] does.
+pub(crate) fn pin_step_holds(last: Option<&str>, token: &str)
+{
+    assert_eq!(
+        value::pin_step(last, token),
+        pin_step_reading(last.map(str::as_bytes), token.as_bytes()),
+        "a list's pin misjudged"
+    );
+}
+
+/// How the list of pins `value` reads: one or more words, each judged by
+/// [`pin_step_reading`] after the word before it, the first fault in word
+/// order; else the number of words.
+fn pins_reading(value: &str) -> Result<usize, ListFault>
+{
+    let before = core::iter::once(None).chain(words(value).map(Some));
+    for (word, previous) in words(value).zip(before)
+    {
+        pin_step_reading(previous, word)?;
+    }
+    match words(value).count()
+    {
+        0 => Err(ListFault::Form),
+        count => Ok(count),
+    }
+}
+
+/// [`value::pins`] reads `value` as [`pins_reading`] does, each word as
+/// [`pin_holds`] states and after the one before it as [`pin_step_holds`]
+/// states.
+pub(crate) fn pins_holds(value: &str)
+{
+    assert_eq!(
+        value::pins(value),
+        pins_reading(value),
+        "a list of pins misread"
+    );
+    let before = core::iter::once(None).chain(value::tokens(value).map(Some));
+    for (token, last) in value::tokens(value).zip(before)
+    {
+        pin_holds(token.as_bytes());
+        pin_step_holds(last, token);
+        if value::pin_step(last, token).is_err()
         {
             break;
         }
@@ -1369,7 +1482,9 @@ pub(crate) fn profile_holds<'a>(name: &'a [u8], bytes: &'a [u8]) -> Option<Profi
 /// `interface.<id>` with a list of names, `rank.<profile>` with a decimal
 /// below 2^32, `clients.<profile>` with a list of names that does not name
 /// `<profile>`, `recovery.<id>` with one name, `shutdown_grace_max` with a
-/// time; the name after a prefix of the name form.
+/// time; the name after a prefix of the name form; `machine-config` with
+/// the word `admit` then 1 to 4 pins in a list, `machine-config.trust` and
+/// `owner-trust.trust` each with a decimal of at most 16.
 pub(crate) fn policy_line_reading<'a>(key: &'a str, value: &'a str) -> Result<Line<'a>, ErrorKind>
 {
     let named = |name: &str| {
@@ -1432,12 +1547,44 @@ pub(crate) fn policy_line_reading<'a>(key: &'a str, value: &'a str) -> Result<Li
             Ok(()) | Err(ListFault::Form | ListFault::Order) => Err(ErrorKind::Value("recovery")),
         };
     }
+    let count = |value: &str| decimal_reading(value.as_bytes()).filter(|&count| count <= 16);
     match key
     {
         "shutdown_grace_max" => time_reading(value.as_bytes())
             .map(Line::ShutdownGraceMax)
             .ok_or(ErrorKind::Value("shutdown_grace_max")),
+        "machine-config" => admit_reading(value).map(|()| Line::MachineConfig(value)),
+        "machine-config.trust" => count(value)
+            .map(Line::MachineTrust)
+            .ok_or(ErrorKind::Value("machine-config.trust")),
+        "owner-trust.trust" => count(value)
+            .map(Line::OwnerTrust)
+            .ok_or(ErrorKind::Value("owner-trust.trust")),
         _ => Err(ErrorKind::UnknownKey),
+    }
+}
+
+/// How a `machine-config` value reads: its first word `admit`, the rest of
+/// the value after that word a list of pins ([`pins_reading`]) of at most
+/// 4, a list out of order refused as the order fault, any other fault as the
+/// key's value.
+fn admit_reading(value: &str) -> Result<(), ErrorKind>
+{
+    let form = ErrorKind::Value("machine-config");
+    let start = value
+        .bytes()
+        .position(|b| b != b' ' && b != b'\t')
+        .unwrap_or(value.len());
+    let rest = value
+        .get(start..)
+        .and_then(|value| value.strip_prefix("admit"))
+        .filter(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+        .ok_or(form)?;
+    match pins_reading(rest)
+    {
+        Ok(1..=4) => Ok(()),
+        Ok(_) | Err(ListFault::Form) => Err(form),
+        Err(ListFault::Order) => Err(ErrorKind::Order),
     }
 }
 
@@ -1454,8 +1601,8 @@ pub(crate) fn policy_line_holds(key: &str, value: &str)
 /// What the policy line `entry` does to `seen`: [`policy_line_reading`]'s
 /// refusal; for an interface, a rank, a clients or a recovery line, the
 /// refusal of a name not above the last of its prefix, else that name made
-/// the last; for the clamp, the
-/// refusal of a second, else the clamp kept.
+/// the last; for the clamp, `machine-config` and each count, the refusal of
+/// a second, else the value kept.
 pub(crate) fn policy_step_reading<'a>(seen: &mut Seen<'a>, entry: Entry<'a>) -> Result<(), Error>
 {
     let fail = |kind| Error {
@@ -1484,6 +1631,21 @@ pub(crate) fn policy_step_reading<'a>(seen: &mut Seen<'a>, entry: Entry<'a>) -> 
             return Err(fail(ErrorKind::Repeated));
         }
         Line::ShutdownGraceMax(ms) => seen.shutdown_grace_max_ms = Some(ms),
+        Line::MachineConfig(_) if seen.machine_config.is_some() =>
+        {
+            return Err(fail(ErrorKind::Repeated));
+        }
+        Line::MachineConfig(admit) => seen.machine_config = Some(admit),
+        Line::MachineTrust(_) if seen.machine_trust.is_some() =>
+        {
+            return Err(fail(ErrorKind::Repeated));
+        }
+        Line::MachineTrust(count) => seen.machine_trust = Some(count),
+        Line::OwnerTrust(_) if seen.owner_trust.is_some() =>
+        {
+            return Err(fail(ErrorKind::Repeated));
+        }
+        Line::OwnerTrust(count) => seen.owner_trust = Some(count),
     }
     Ok(())
 }
@@ -1516,9 +1678,17 @@ fn policy_lines(text: &str) -> impl Iterator<Item = Line<'_>>
         .filter_map(|entry| policy_line_reading(entry.key, entry.value).ok())
 }
 
-/// The clamp image policy `bytes` states, by the formats document: the text of the
-/// alphabet, then each line read in order; the ceiling when no line sets it.
-fn policy_reading(bytes: &[u8]) -> Result<u64, Error>
+/// An admission of provisioning statements as the formats document states it:
+/// the `machine-config` value and the `machine-config.trust` and
+/// `owner-trust.trust` counts.
+type Admission<'a> = (&'a str, u64, u64);
+
+/// The clamp and the admission image policy `bytes` states, by the formats
+/// document: the text of the alphabet, then each line read in order; the
+/// ceiling when no line sets the clamp; with a `machine-config` line its
+/// value and the two counts, 0 where no line sets one; a count with no
+/// `machine-config` line refused at line 0.
+fn policy_reading(bytes: &[u8]) -> Result<(u64, Option<Admission<'_>>), Error>
 {
     let text = text_reading(bytes)?;
     let mut seen = Seen::default();
@@ -1530,9 +1700,50 @@ fn policy_reading(bytes: &[u8]) -> Result<u64, Error>
         })?;
         policy_step_reading(&mut seen, entry)?;
     }
-    Ok(seen
-        .shutdown_grace_max_ms
-        .unwrap_or(ipc::sessiond_labels::SHUTDOWN_GRACE_CEILING_MS))
+    let machine = match (seen.machine_config, seen.machine_trust, seen.owner_trust)
+    {
+        (Some(admit), trust, owner) => Some((admit, trust.unwrap_or(0), owner.unwrap_or(0))),
+        (None, None, None) => None,
+        (None, Some(_), _) | (None, _, Some(_)) =>
+        {
+            return Err(Error {
+                line: 0,
+                kind: ErrorKind::CountWithoutAdmit,
+            });
+        }
+    };
+    Ok((
+        seen.shutdown_grace_max_ms
+            .unwrap_or(ipc::sessiond_labels::SHUTDOWN_GRACE_CEILING_MS),
+        machine,
+    ))
+}
+
+/// `got`, [`policy::decode`] of image policy `bytes`, takes the policy
+/// as [`policy_reading`] reads it, and a taken admission's pins are those
+/// its `machine-config` line lists, in order.
+fn decoded_holds(bytes: &[u8], got: Result<Policy<'_>, Error>)
+{
+    assert_eq!(
+        got.map(|policy| (
+            policy.shutdown_grace_max_ms,
+            policy
+                .machine
+                .map(|machine| (machine.admit, machine.trust, machine.owner_trust))
+        )),
+        policy_reading(bytes),
+        "a policy misread"
+    );
+    if let Ok(Some(machine)) = got.map(|policy| policy.machine)
+    {
+        let (pins, count) = machine.pins();
+        let listed = words(machine.admit).skip(1).filter_map(pin_reading);
+        assert!(
+            pins.get(..count)
+                .is_some_and(|pins| pins.iter().copied().eq(listed)),
+            "the admitted pins misread"
+        );
+    }
 }
 
 /// The interfaces and ranks a policy's answers are checked over: the first
@@ -1548,11 +1759,7 @@ const ANSWERS_CHECKED: usize = 16;
 pub(crate) fn policy_holds(bytes: &[u8]) -> Option<Policy<'_>>
 {
     let got = policy::decode(bytes);
-    assert_eq!(
-        got.map(|policy| policy.shutdown_grace_max_ms),
-        policy_reading(bytes),
-        "a policy misread"
-    );
+    decoded_holds(bytes, got);
     let text = core::str::from_utf8(bytes).ok()?;
     let mut seen = Seen::default();
     for entry in svc_grammar::entries(text)
@@ -1577,7 +1784,10 @@ pub(crate) fn policy_holds(bytes: &[u8]) -> Option<Policy<'_>>
             Line::Rank { .. }
             | Line::ShutdownGraceMax(_)
             | Line::Clients { .. }
-            | Line::Recovery { .. } => None,
+            | Line::Recovery { .. }
+            | Line::MachineConfig(_)
+            | Line::MachineTrust(_)
+            | Line::OwnerTrust(_) => None,
         })
     };
     let mut answered = policy.interfaces();
@@ -1622,7 +1832,10 @@ pub(crate) fn policy_holds(bytes: &[u8]) -> Option<Policy<'_>>
                 | Line::Rank { .. }
                 | Line::ShutdownGraceMax(_)
                 | Line::Clients { .. }
-                | Line::Recovery { .. } => None,
+                | Line::Recovery { .. }
+                | Line::MachineConfig(_)
+                | Line::MachineTrust(_)
+                | Line::OwnerTrust(_) => None,
             })
             .unwrap_or(0)
     };
@@ -1632,7 +1845,10 @@ pub(crate) fn policy_holds(bytes: &[u8]) -> Option<Policy<'_>>
         Line::Interface { .. }
         | Line::ShutdownGraceMax(_)
         | Line::Clients { .. }
-        | Line::Recovery { .. } => None,
+        | Line::Recovery { .. }
+        | Line::MachineConfig(_)
+        | Line::MachineTrust(_)
+        | Line::OwnerTrust(_) => None,
     });
     for profile in listed().chain(rank_lines).take(ANSWERS_CHECKED)
     {
@@ -1656,7 +1872,10 @@ fn recovery_holds(policy: &Policy<'_>, text: &str)
             Line::Interface { .. }
             | Line::Rank { .. }
             | Line::ShutdownGraceMax(_)
-            | Line::Clients { .. } => None,
+            | Line::Clients { .. }
+            | Line::MachineConfig(_)
+            | Line::MachineTrust(_)
+            | Line::OwnerTrust(_) => None,
         })
     };
     let names = || {
@@ -1665,10 +1884,12 @@ fn recovery_holds(policy: &Policy<'_>, text: &str)
             {
                 Line::Recovery { id, profile } => [Some(id), Some(profile)],
                 Line::Interface { id, .. } => [Some(id), None],
-                Line::Rank { .. } | Line::ShutdownGraceMax(_) | Line::Clients { .. } =>
-                {
-                    [None, None]
-                }
+                Line::Rank { .. }
+                | Line::ShutdownGraceMax(_)
+                | Line::Clients { .. }
+                | Line::MachineConfig(_)
+                | Line::MachineTrust(_)
+                | Line::OwnerTrust(_) => [None, None],
             })
             .flatten()
             .take(ANSWERS_CHECKED)
@@ -1700,7 +1921,10 @@ fn admits_holds(policy: &Policy<'_>, text: &str)
             Line::Interface { .. }
             | Line::Rank { .. }
             | Line::ShutdownGraceMax(_)
-            | Line::Recovery { .. } => None,
+            | Line::Recovery { .. }
+            | Line::MachineConfig(_)
+            | Line::MachineTrust(_)
+            | Line::OwnerTrust(_) => None,
         })
     };
     let candidates = || {
@@ -1982,7 +2206,10 @@ fn check_profile_holds(profile: &Profile<'_>, policy: &Policy<'_>, policy_bytes:
         Line::Rank { .. }
         | Line::ShutdownGraceMax(_)
         | Line::Clients { .. }
-        | Line::Recovery { .. } => false,
+        | Line::Recovery { .. }
+        | Line::MachineConfig(_)
+        | Line::MachineTrust(_)
+        | Line::OwnerTrust(_) => false,
     });
     let recovery = policy_lines(text).any(|line| match line
     {
@@ -1992,7 +2219,10 @@ fn check_profile_holds(profile: &Profile<'_>, policy: &Policy<'_>, policy_bytes:
         Line::Interface { .. }
         | Line::Rank { .. }
         | Line::ShutdownGraceMax(_)
-        | Line::Clients { .. } => false,
+        | Line::Clients { .. }
+        | Line::MachineConfig(_)
+        | Line::MachineTrust(_)
+        | Line::OwnerTrust(_) => false,
     });
     assert_eq!(
         policy::check_profile(profile, policy),

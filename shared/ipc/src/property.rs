@@ -2800,8 +2800,9 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
     viewd_resolve_round_trip_holds(bytes);
     viewd_resolve_app_round_trip_holds(first, second);
     let paths = [first, second];
+    let flags = msg.word(0) & crate::viewd_labels::VIEW_FLAGS;
     viewd_init_round_trip_holds(
-        msg.word(0) & crate::viewd_labels::VIEW_FLAGS,
+        flags,
         paths
             .get(..usize::from(byte(shape, 0)) % 3)
             .unwrap_or_default(),
@@ -2810,6 +2811,12 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
             msg.caps().get(1).copied().unwrap_or(0),
         ],
         msg.caps().get(2).copied(),
+        (flags & crate::viewd_labels::VIEW_MACHINE_SET != 0).then(|| {
+            crate::viewd_labels::MachineSet {
+                handle: msg.caps().get(3).copied().unwrap_or(0),
+                mark: msg.word(1),
+            }
+        }),
     );
     viewd_paths_round_trip_holds(
         paths
@@ -2850,8 +2857,9 @@ pub(crate) fn viewd_requests_hold_on(
 {
     use crate::procmgr_labels::{CREATE_APP_ENTRY_MAX, CREATE_APP_IDENTIFIER_MAX};
     use crate::viewd_labels::{
-        COMMAND_NAME_MAX, SESSION_PATH_MAX, SET_PATH_MAX, VIEW_FLAGS, VIEW_OWNER_IN_MEMORY, ViewOp,
-        decode_init, decode_paths, decode_resolve, decode_resolve_app,
+        COMMAND_NAME_MAX, SESSION_PATH_MAX, SET_PATH_MAX, VIEW_FLAGS, VIEW_MACHINE_SET,
+        VIEW_OWNER_IN_MEMORY, ViewOp, decode_init, decode_paths, decode_resolve,
+        decode_resolve_app,
     };
     let sent = IpcMessage { badge, ..*msg };
     let Ok(admitted) = gate::gate_with(table, &sent, |_| {})
@@ -2862,7 +2870,19 @@ pub(crate) fn viewd_requests_hold_on(
     let read = match admitted.op()
     {
         ViewOp::Init => decode_init(&admitted).map(|request| {
-            let mut at = 2;
+            // With the machine set, its mark is word 2 and its handle the
+            // last cap; the owner root, if any, the cap before it.
+            let machine_set = request.flags & VIEW_MACHINE_SET != 0;
+            let caps = sent.caps();
+            let (owner, handle) = match (machine_set, caps.len())
+            {
+                (true, 4) => (caps.get(2).copied(), caps.get(3).copied()),
+                (true, _) => (None, caps.get(2).copied()),
+                (false, _) => (caps.get(2).copied(), None),
+            };
+            let machine_read = request.machine.map(|m| (m.handle, m.mark))
+                == handle.map(|handle| (handle, sent.word(2)));
+            let mut at = if machine_set { 3 } else { 2 };
             let mut count = 0u64;
             let mut placed = true;
             for set in request.sets()
@@ -2879,7 +2899,9 @@ pub(crate) fn viewd_requests_hold_on(
                 && at == sent.word_count()
                 && sent.caps().first() == request.charges.first()
                 && sent.caps().get(1) == request.charges.get(1)
-                && request.owner_root == sent.caps().get(2).copied()
+                && request.owner_root == owner
+                && machine_read
+                && (machine_set || caps.len() <= 3)
                 && !(request.flags & VIEW_OWNER_IN_MEMORY != 0 && request.owner_root.is_some())
         }),
         ViewOp::Resolve => decode_resolve(&admitted).map(|name| {
@@ -3001,18 +3023,19 @@ fn view_block_at(req: &IpcMessage, at: usize, max: usize) -> Option<(&[u8], usiz
     padding.iter().all(|&b| b == 0).then_some((name, next))
 }
 
-/// An `INIT` of `flags`, `sets`, `charges` and `owner_root` that
-/// `viewd_labels::InitRequest::new` takes is admitted on sessiond's badge
-/// and read back as it was built.
+/// An `INIT` of `flags`, `sets`, `charges`, `owner_root` and `machine`
+/// that `viewd_labels::InitRequest::new` takes is admitted on sessiond's
+/// badge and read back as it was built.
 pub(crate) fn viewd_init_round_trip_holds(
     flags: u64,
     sets: &[&[u8]],
     charges: [u64; 2],
     owner_root: Option<u64>,
+    machine: Option<crate::viewd_labels::MachineSet>,
 )
 {
     use crate::viewd_labels::{InitRequest, SESSIOND_BADGE, TABLE, decode_init, init_message};
-    let Some(request) = InitRequest::new(flags, sets, charges, owner_root)
+    let Some(request) = InitRequest::new(flags, sets, charges, owner_root, machine)
     else
     {
         return;
@@ -3027,6 +3050,7 @@ pub(crate) fn viewd_init_round_trip_holds(
                 read.flags == flags
                     && read.charges == charges
                     && read.owner_root == owner_root
+                    && read.machine == machine
                     && read.sets().count() == sets.len()
                     && read
                         .sets()

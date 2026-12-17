@@ -99,6 +99,7 @@ mod rounds;
 mod scratch;
 mod service;
 mod stop;
+mod trust;
 mod vfsd;
 mod view;
 
@@ -187,8 +188,10 @@ struct Sessiond
     /// The stop endpoint's RECV, which the stop thread alone receives on.
     stop: u64,
     /// The session creator, a SEND|GRANT on procmgr of the session-creator kind
-    /// (`procmgr_labels::SESSION_CREATOR`) over sessiond's own process: every
-    /// leader is created on it (`calls::create_process`).
+    /// (`procmgr_labels::SESSION_CREATOR`) over sessiond's own process: a
+    /// session's leader and view service are created on it
+    /// (`calls::create_process`), or on the session's tree creator
+    /// `TRUST_EXTEND` on it mints (`crate::trust`) when the session has one.
     session_creator: u64,
     /// The bootstrap endpoint, which sessiond creates: the service threads
     /// receive the leaders' rounds on it, and each session's entry holds a
@@ -232,6 +235,9 @@ struct Sessiond
     hold: bool,
     /// The view services' named rounds, which the view round thread serves.
     view_rounds: view::ViewRounds,
+    /// The machine's statement as image policy admits it, the permits of
+    /// its open handles, and the machine-set mark.
+    trust: trust::Trust,
 }
 
 /// The capabilities of sessiond's bootstrap slots, as [`Slots::read`] places
@@ -306,8 +312,8 @@ impl Slots
             );
             return false;
         }
-        // Every leader is created on the session creator; sessiond does not
-        // start without it.
+        // Every leader and view service is created on the session creator
+        // or on a tree creator it mints; sessiond does not start without it.
         if self.session_creator == 0
         {
             std::os::seraph::log!(error: "no session creator");
@@ -521,6 +527,7 @@ impl Sessiond
             std::os::seraph::log!(warn: "/data/owners is not mounted: no profile that uses owner storage starts");
         }
         let endpoints = endpoints::Endpoints::make(&loaded.records, endpoints::draw_key());
+        let trust = trust::Trust::new(loaded.machine.as_ref());
         Some(Self {
             service,
             stop,
@@ -537,6 +544,7 @@ impl Sessiond
             deaths: Mutex::new(deaths),
             hold: false,
             view_rounds,
+            trust,
         })
     }
 
@@ -715,6 +723,7 @@ impl Sessiond
     /// bootstrap endpoint, revoked first so the leader's copy goes with it,
     /// the parents of its copies on server-session endpoints, revoked so
     /// every capability derived from them goes with them,
+    /// its tree creator, released (`trust::release`),
     /// the leader's handle, main-thread cap and job-root capability, and its
     /// budget nodes, released, the sub-nodes first. vfsd's page of the
     /// session stays charged to the services node until vfsd frees it: a
@@ -737,6 +746,7 @@ impl Sessiond
             let _ = syscall::cap_delete(session.bootstrap);
         }
         endpoints::release_held(&session.held);
+        trust::release(session.tree);
         for cap in [session.handle, session.thread, session.jobs]
         {
             if cap != 0

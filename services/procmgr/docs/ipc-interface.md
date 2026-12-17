@@ -152,7 +152,8 @@ with every right, as its last cap when the create's label sets `CREATE_SESSION_C
 them. svcmgr asks for it for each service whose recipe sets `session_creator = yes` and delivers it
 in the service's bootstrap rounds
 ([services/svcmgr/docs/service-definitions.md](../../svcmgr/docs/service-definitions.md) §
-`session_creator`); sessiond's recipes set it, and sessiond creates each session's leader on it.
+`session_creator`); sessiond's recipes set it, and sessiond creates each session's leader on it, or
+on the tree creator `TRUST_EXTEND` mints on it (§ Tree creator).
 
 procmgr serves a create on a session creator under its identity, as the create of the process it
 names: the creator, its band ceiling, its node and its recorded identity are that process's. Its

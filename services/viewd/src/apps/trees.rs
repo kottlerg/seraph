@@ -18,15 +18,16 @@
 //! its sub-listings from the store itself, the body checked against the
 //! seal hash and each sub-listing against its reference, so the lines it
 //! builds the tree from are those procmgr verified, and builds the tree
-//! (`viewd_apps::Index`). The last [`TREES_HELD`] trees reached are held;
+//! (`viewd_apps::Index`), the seal and its sub-listings among its files
+//! (`viewd_apps::SealFile`). The last [`TREES_HELD`] trees reached are held;
 //! another is built again from the store, to the same node numbers.
 
 use std::sync::Arc;
 
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
-use objsig::app::{Contents, Line, Listing, Seal, store};
+use objsig::app::{Contents, Line, Listing, SEAL_OBJECT_MAX, Seal, store};
 use std::os::seraph::{root_dir_cap, startup_info};
-use viewd_apps::{FileLine, Index};
+use viewd_apps::{FileLine, Index, SealFile};
 
 use super::{Apps, Place};
 use crate::walk;
@@ -196,19 +197,29 @@ fn verify(place: &Place) -> Result<(), u64>
     }
 }
 
-/// The bytes of the file `name` of the store directory `place` names.
-fn read_store_file(place: &Place, name: &str) -> Result<Vec<u8>, &'static str>
+/// The bytes of the file `name` of the store directory `place` names, a
+/// file of at most `max` bytes.
+fn read_store_file(place: &Place, name: &str, max: usize) -> Result<Vec<u8>, &'static str>
 {
     let directory = core::str::from_utf8(&place.directory).map_err(|_| "a directory path")?;
-    std::fs::read(format!("{directory}/{name}")).map_err(|_| "a seal file does not read")
+    let path = format!("{directory}/{name}");
+    let size = std::fs::metadata(&path)
+        .map_err(|_| "a seal file does not read")?
+        .len();
+    if usize::try_from(size).map_or(true, |size| size > max)
+    {
+        return Err("a seal file is longer than a seal's");
+    }
+    std::fs::read(path).map_err(|_| "a seal file does not read")
 }
 
 /// The tree of `place`'s seal, read from its store directory: the body
 /// checked against the row's seal hash, each sub-listing against its
-/// reference. Why it builds none otherwise.
+/// reference, and the seal and its sub-listings served beside the lines.
+/// Why it builds none otherwise.
 fn read_tree(place: &Place) -> Result<Index, &'static str>
 {
-    let object = read_store_file(place, store::SEAL)?;
+    let object = read_store_file(place, store::SEAL, SEAL_OBJECT_MAX)?;
     let signed = objsig::trailer::split(&object).map_err(|_| "the seal does not split")?;
     if crypto::sha512(signed.body()) != place.seal_hash
     {
@@ -221,6 +232,14 @@ fn read_tree(place: &Place) -> Result<Index, &'static str>
     {
         return Err("the seal is another app's");
     }
+    let mut seal_files = Vec::new();
+    seal_files
+        .try_reserve_exact(1)
+        .map_err(|_| "no memory for the seal's files")?;
+    seal_files.push(SealFile::Object {
+        length: object.len() as u64,
+        body: place.seal_hash,
+    });
     let mut lines = Vec::new();
     let mut take = |line: Line<'_>| -> Result<(), &'static str> {
         if lines.len() >= viewd_apps::LINES_MAX
@@ -238,17 +257,25 @@ fn read_tree(place: &Place) -> Result<Index, &'static str>
         Contents::Inline(items) => items.iter().try_for_each(&mut take)?,
         Contents::Listings(references) =>
         {
-            for index in 0..references.count()
+            seal_files
+                .try_reserve_exact(references.count())
+                .map_err(|_| "no memory for the seal's files")?;
+            for (index, reference) in references.iter().enumerate()
             {
                 let name = format!("{}{index}", store::LISTING_PREFIX);
-                let bytes = read_store_file(place, &name)?;
+                let bytes = read_store_file(place, &name, objsig::app::LISTING_MAX)?;
                 let listing = Listing::<Line<'_>>::open(&bytes, &seal.contents, index)
                     .map_err(|_| "a sub-listing is not its reference's")?;
                 listing.items().iter().try_for_each(&mut take)?;
+                seal_files.push(SealFile::Listing {
+                    index: u32::try_from(index).map_err(|_| "a sub-listing past a u32")?,
+                    length: u64::from(reference.len),
+                    digest: *reference.digest,
+                });
             }
         }
     }
-    Index::build(lines).map_err(|e| match e
+    Index::build(lines, seal_files).map_err(|e| match e
     {
         viewd_apps::IndexError::TooLarge => "the seal names more than a tree holds",
         viewd_apps::IndexError::Conflict => "the seal names a path twice",

@@ -26,9 +26,8 @@
 //!   `viewd.job`, start it through the launcher handle the reply carries,
 //!   with `argv` after its `program-modes`, and check it exits 0.
 //! - `own <path> <code> [argv]`: the same for the program at `path` of this
-//!   process's own app (`CREATE_APP_OWN_PROGRAM`), whose store directory its
-//!   creator answers too: its bundle is the view service's tree of the app,
-//!   which holds the seal's files and not the seal procmgr verifies.
+//!   process's own app (`CREATE_APP_OWN_PROGRAM`), from its bundle, once its
+//!   creator answers [`BUNDLE_READY`].
 //! - `granted <name> <file>`: find the entry `name` in this process's own
 //!   granted table (`process_abi::ProcessInfo::granted_cap`), which its
 //!   creator never held, check the view service answers it, refusing
@@ -114,10 +113,16 @@ const FIRST_MEMBERS: u64 = 7;
 /// on.
 const FIRST_WAIT: u64 = 8;
 
-/// The label of the call of the `create`, `own` and `first` operations
+/// The label of the call of the `create` and `first` operations
 /// for the store directories they create from, which the answer carries in
 /// order.
 const DIRECTORIES: u64 = 9;
+
+/// The label of the call of the `own` operation before it creates from this
+/// process's bundle, which the creator answers once it has had procmgr's seal
+/// cache refilled with other apps' seals, so that the create reads the seal
+/// from the bundle.
+const BUNDLE_READY: u64 = 11;
 
 /// How long the `job` operation waits for its upcall.
 const UPCALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -272,12 +277,30 @@ fn own(operands: &[&str]) -> Result<(), u8>
     let target = procmgr_labels::AppTarget::OwnProgram {
         path: path.as_bytes(),
     };
-    let &[directory] = directories(1, "own")?.as_slice()
-    else
+    create_and_run(bundle_directory("own")?, &target, code, argv)
+}
+
+/// A copy of this process's bundle, the view service's tree of its own app
+/// in its launch view, to create from, once its creator has answered
+/// [`BUNDLE_READY`] (`what` naming the operation).
+fn bundle_directory(what: &str) -> Result<u64, u8>
+{
+    let bundle = process_info().bundle_cap;
+    if bundle == 0
     {
-        return Err(fail(EXIT_CALL, "own: not one directory"));
-    };
-    create_and_run(directory, &target, code, argv)
+        return Err(fail(EXIT_VIEW, &format!("{what}: no bundle")));
+    }
+    let answer = order(creator_endpoint(what)?, &IpcMessage::new(BUNDLE_READY))?;
+    for &cap in answer.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    syscall::cap_derive(bundle, syscall::RIGHTS_EP_SEND_GRANT).map_err(|e| {
+        fail(
+            EXIT_CALL,
+            &format!("{what}: copying the bundle failed ({e})"),
+        )
+    })
 }
 
 /// The `count` store directories the creator answers the call

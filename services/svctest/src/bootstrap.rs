@@ -145,7 +145,7 @@ fn request_round() -> Caps
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: IPC buffer is registered by `_start` and page-aligned by
     // the boot protocol.
-    // Twenty-nine seeds and the debug-, stop- and PMU-authority slots take eight rounds; an
+    // Twenty-eight seeds and the debug-, stop- and PMU-authority slots take eight rounds; an
     // absent slot decodes as `0`, and a round that does not decode leaves every slot `0`.
     let Ok(
         [

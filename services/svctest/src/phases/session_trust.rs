@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use ipc::{procmgr_errors, sessiond_labels as sl, viewd_errors};
 use svctest_fixtures::statements::{
-    self as fixture, IMAGE_SET, MACHINE_APP, MACHINE_ENTRY, MACHINE_LEADER_ENTRY, MACHINE_PROFILE,
-    OLDER, OLDER_SEQUENCE, SEQUENCE, UNADMITTED_PROFILE, UNSIGNED,
+    self as fixture, BAD_USAGE, IMAGE_SET, MACHINE_APP, MACHINE_ENTRY, MACHINE_LEADER_ENTRY,
+    MACHINE_PROFILE, OLDER, OLDER_SEQUENCE, SEQUENCE, UNADMITTED_PROFILE, UNSIGNED,
 };
 
 use super::sessiond::{PROMPT, Session, hold_roots, operator};
@@ -65,6 +65,11 @@ fn config_path(name: &str) -> String
 ///    the statement refused, and the leader of a `machine-unadmitted`
 ///    session, the same machine app, resolved from an image set, is refused
 ///    by procmgr: the tree holds no machine root.
+/// 4. With a trust file that holds the machine test root for the app and
+///    data roles in place of the test statement's, under a signed index that
+///    names it alone, procmgr refuses sessiond's `TRUST_EXTEND`
+///    `TRUST_REFUSED`, which sessiond logs, and the leader of a
+///    `machine-unadmitted` session is refused as in step 3.
 ///
 /// The test statement is put back after each step.
 fn session_trust_phase(caps: &Caps)
@@ -86,7 +91,25 @@ fn session_trust_phase(caps: &Caps)
     }
     {
         let _unsigned = Swapped::from(UNSIGNED, &["index"]);
-        unadmitted(operator, caps.logd_query);
+        unadmitted(
+            operator,
+            caps.logd_query,
+            "the machine's statement was refused",
+            "the unsigned index",
+        );
+    }
+    {
+        let _bad_usage = Swapped::from(BAD_USAGE, &["index", fixture::TRUST_NAME]);
+        let refused = format!(
+            "the machine's trust was not extended to a session, code {:#x}",
+            procmgr_errors::TRUST_REFUSED
+        );
+        unadmitted(
+            operator,
+            caps.logd_query,
+            &refused,
+            "the bad-usage trust file",
+        );
     }
 }
 
@@ -234,9 +257,10 @@ fn older_refused(operator: u64, query: u64)
     session.close(PHASE);
 }
 
-/// Step 3: the machine app, resolved from an image set, is refused as the
-/// leader of a session whose statement was refused.
-fn unadmitted(operator: u64, query: u64)
+/// Steps 3 and 4: the machine app, resolved from an image set, is refused as
+/// the leader of a session whose tree was given no machine root, and the log
+/// holds `line`, sessiond's account of why, under `what`.
+fn unadmitted(operator: u64, query: u64, line: &str, what: &str)
 {
     match Session::try_open_profile(operator, UNADMITTED_PROFILE.as_bytes(), PHASE)
     {
@@ -244,22 +268,18 @@ fn unadmitted(operator: u64, query: u64)
         {
             let status = session.end(PHASE);
             panic!(
-                "{PHASE}: a {UNADMITTED_PROFILE} session opened with its statement refused \
-                 (its leader ended {status}); its set is {IMAGE_SET}"
+                "{PHASE}: {what}: a {UNADMITTED_PROFILE} session opened (its leader ended \
+                 {status}); its set is {IMAGE_SET}"
             );
         }
         Err((label, code)) =>
         {
             assert!(
                 label == sl::CREATE_FAILED && code == procmgr_errors::SIGNATURE_REFUSED,
-                "{PHASE}: OPEN_SESSION of {UNADMITTED_PROFILE} with its statement refused \
-                 replied {label:#x} ({code:#x}), not CREATE_FAILED (SIGNATURE_REFUSED)"
+                "{PHASE}: {what}: OPEN_SESSION of {UNADMITTED_PROFILE} replied {label:#x} \
+                 ({code:#x}), not CREATE_FAILED (SIGNATURE_REFUSED)"
             );
         }
     }
-    logged(
-        query,
-        "the machine's statement was refused",
-        "the unsigned index",
-    );
+    logged(query, line, what);
 }

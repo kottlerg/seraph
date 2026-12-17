@@ -367,10 +367,12 @@ labelled `machine test root`, for the app role; the machine set, of `sequence` 2
 The pack writes it only when the sysroot installs both programs. It writes the same machine set
 signed as an image set at `/data/machine/apps.set`, in the configuration role, which the
 `machine-unadmitted` profile names. Under `/system/tests/statements/` it writes the statements
-procmgr refuses, `unsigned/`, an index with no signature, and `older/`, the test statement of
-`sequence` 1 with a machine set of `sequence` 1, its files signed under the install paths of
-`/data/machine/config/`. svctest's `procmgr_trust` phase opens `unsigned/`, and its
-`session_trust` phase puts `older/` and `unsigned/` in place of the test statement
+procmgr refuses, `unsigned/`, an index with no signature; `older/`, the test statement of
+`sequence` 1 with a machine set of `sequence` 1; and `bad-usage/`, whose one file is the trust
+file, holding the machine test root for the app and data roles, written past the encoder, which
+refuses that usage; their files signed under the install paths of `/data/machine/config/`.
+svctest's `procmgr_trust` phase opens `unsigned/`, and its `session_trust` phase puts `older/`,
+`unsigned/` and `bad-usage/` in place of the test statement
 ([services/svctest/README.md](../services/svctest/README.md) § Fixtures).
 
 ---

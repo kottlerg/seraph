@@ -83,3 +83,9 @@ pub const OLDER: &str = "older";
 /// The `sequence` of [`OLDER`], its index's and its machine set's: below
 /// [`SEQUENCE`].
 pub const OLDER_SEQUENCE: u64 = 1;
+
+/// A statement, signed as the test statement is, whose one file, its trust
+/// file [`TRUST_NAME`], holds the machine test root for the app and data
+/// roles, which no trust file may hold: procmgr opens its index and refuses
+/// `TRUST_EXTEND` through it `TRUST_REFUSED`.
+pub const BAD_USAGE: &str = "bad-usage";

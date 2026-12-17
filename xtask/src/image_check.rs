@@ -279,7 +279,17 @@ fn check_session_creators(files: &BTreeMap<String, Vec<u8>>) -> Result<()>
         .iter()
         .filter_map(|(path, bytes)| {
             let stem = path.rsplit('/').next()?.strip_suffix(".svc")?;
-            let def = svcmgr_defs::parse::parse(stem, std::str::from_utf8(bytes).ok()?).ok()?;
+            // svcmgr parses a recipe's body, its signature trailer stripped; a
+            // body that does not parse is no recipe svcmgr starts.
+            let body = match crate::signing::body_of(bytes)
+            {
+                Ok(body) => body,
+                Err(e) =>
+                {
+                    return Some(format!("{path}, a recipe whose trailer is not read: {e:#}"));
+                }
+            };
+            let def = svcmgr_defs::parse::parse(stem, std::str::from_utf8(body).ok()?).ok()?;
             (def.session_creator && def.binary != SESSIOND_BINARY)
                 .then(|| format!("{path}, a session creator for {}", def.binary))
         })
@@ -1224,7 +1234,7 @@ mod tests
         );
         files.insert(
             "/system/config/svcmgr/services/fixture.svc".to_owned(),
-            unset.into_bytes(),
+            unset.as_bytes().to_vec(),
         );
         check_session_creators(&files).unwrap();
         files.insert(
@@ -1241,6 +1251,37 @@ mod tests
         );
         assert!(!error.contains("sessiond.svc"), "{error}");
         assert!(!error.contains("fixture.svc"), "{error}");
+
+        // Signed as a pack signs the recipes svcmgr reads, each carries a
+        // binary trailer the check strips before it parses.
+        let dir = crate::signing::testing::scratch("session-creators");
+        let signer = crate::signing::testing::signer(&dir, crate::arch::Arch::X86_64);
+        let sign = |recipe: &str, name: &str| {
+            signer
+                .sign(
+                    recipe.as_bytes(),
+                    objsig::RoleSet::of(&[objsig::Role::Configuration]),
+                    name,
+                )
+                .unwrap()
+        };
+        let mut recipes = BTreeMap::new();
+        for (name, recipe) in [("sessiond", sessiond), ("fixture", unset.as_str())]
+        {
+            let path = format!("/system/config/svcmgr/services/{name}.svc");
+            let bytes = sign(recipe, &path);
+            assert!(std::str::from_utf8(&bytes).is_err(), "{path}");
+            recipes.insert(path, bytes);
+        }
+        check_session_creators(&recipes).unwrap();
+        let path = "/system/config/svcmgr/services/launcher.svc";
+        recipes.insert(path.to_owned(), sign(other, path));
+        let error = format!("{:#}", check_session_creators(&recipes).unwrap_err());
+        assert!(
+            error.contains(&format!("{path}, a session creator for")),
+            "{error}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // Defect caught: a recipe in the tree other than sessiond's created with a

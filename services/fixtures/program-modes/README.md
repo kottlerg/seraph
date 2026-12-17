@@ -13,7 +13,7 @@ first argument.
 
 | Mode | Argv | svctest phase |
 |---|---|---|
-| [`app`](#app) | `program-modes app <operation> ...` | `procmgr_app_create`, `procmgr_image_sharing`, `procmgr_interrupt`, `procmgr_jobs`, `procmgr_trust` |
+| [`app`](#app) | `program-modes app <operation> ...` | `procmgr_app_create`, `procmgr_image_sharing`, `procmgr_interrupt`, `procmgr_jobs` |
 | [job leader](#job-leader) | `program-modes`, with no argument | `procmgr_app_create`, `procmgr_concurrent_spawn`, `procmgr_image_sharing`, `procmgr_interrupt`, `procmgr_jobs` |
 | [`capexhaust`](#capexhaust) | `program-modes capexhaust` | `recv_wedge`, `console_whole_lines` |
 | [`deadline`](#deadline) | `program-modes deadline`; `program-modes deadline idle` for its idle child | `deadline` |

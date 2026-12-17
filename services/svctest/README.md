@@ -979,7 +979,11 @@ refused: its sequence 1 is below 2` and its `/apps` lacks the machine app. With 
 statement in its place, an open of the `machine-unadmitted` profile, whose one set is the machine
 set signed as an image set (`/data/machine/apps.set`), replies `CREATE_FAILED` with procmgr's
 `SIGNATURE_REFUSED`, since its leader's seal verifies under no root of the session's tree, and
-sessiond logs `the machine's statement was refused`. Each step writes the test statement's files
+sessiond logs `the machine's statement was refused`. With the bad-usage statement in its place,
+whose signed index names one trust file, the machine test root for the app and data roles, which no
+trust file may hold, procmgr refuses sessiond's `TRUST_EXTEND` `TRUST_REFUSED`, sessiond logs `the
+machine's trust was not extended to a session, code 0x22`, and the same open is refused as with the
+unsigned statement. Each step writes the test statement's files
 back when it ends, passed or failed. An image without the test statement skips it.
 
 ---

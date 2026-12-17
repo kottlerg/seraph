@@ -2833,13 +2833,28 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
 /// [`viewd_replies_hold`]'s.
 pub(crate) fn viewd_requests_hold(msg: &IpcMessage, badge: u64)
 {
+    viewd_requests_hold_on(&crate::viewd_labels::TABLE, msg, badge);
+}
+
+/// [`viewd_requests_hold`] for the requests `table`, a table of rows of
+/// [`viewd_labels::TABLE`], admits. Two rows of one kind never match one
+/// label (`gate::Table::new`), so a table of some of its rows admits a
+/// request exactly as [`viewd_labels::TABLE`] does when it holds the row
+/// the request is admitted on, and refuses it otherwise: the proofs split
+/// the rows across tables whose gate walks fewer of them.
+pub(crate) fn viewd_requests_hold_on(
+    table: &Table<crate::viewd_labels::ViewOp, BadgeLayout>,
+    msg: &IpcMessage,
+    badge: u64,
+)
+{
     use crate::procmgr_labels::{CREATE_APP_ENTRY_MAX, CREATE_APP_IDENTIFIER_MAX};
     use crate::viewd_labels::{
-        COMMAND_NAME_MAX, SESSION_PATH_MAX, SET_PATH_MAX, TABLE, VIEW_FLAGS, VIEW_OWNER_IN_MEMORY,
-        ViewOp, decode_init, decode_paths, decode_resolve, decode_resolve_app,
+        COMMAND_NAME_MAX, SESSION_PATH_MAX, SET_PATH_MAX, VIEW_FLAGS, VIEW_OWNER_IN_MEMORY, ViewOp,
+        decode_init, decode_paths, decode_resolve, decode_resolve_app,
     };
     let sent = IpcMessage { badge, ..*msg };
-    let Ok(admitted) = gate::gate_with(&TABLE, &sent, |_| {})
+    let Ok(admitted) = gate::gate_with(table, &sent, |_| {})
     else
     {
         return;

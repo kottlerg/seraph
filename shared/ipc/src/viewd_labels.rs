@@ -981,21 +981,74 @@ mod proofs
     //! the 12 GiB memory limit. The in-place harness proves every `INIT` and
     //! `RESOLVE_APP` the decoders read, and the properties' fuzz target and
     //! the host tests check the round trips.
+    //!
+    //! The gate's decision on the whole table is
+    //! `crate::property::request_gate_holds`'s; the decoders are proven on two
+    //! tables of its rows, whose gates search fewer rows, as
+    //! `crate::property::viewd_requests_hold_on` states.
 
+    use super::{BadgeLayout, ROWS, Table, ViewOp};
     use crate::property;
 
-    /// Any request of up to eight words, on any label and badge, is decided
-    /// by the table's rows, admitted only on its endpoint's kind, and read in
-    /// place or refused with `INVALID_ARGUMENT`: eight words reach an `INIT`
-    /// of three one-word set paths, a name of up to 56 bytes, a `RESOLVE_APP`
-    /// of one-word names, and every refusal. The longest loop is the harness's fill of the 8 words, so an
-    /// unwind bound of 9 covers it.
+    /// The rows of [`super::TABLE`] before its job rows: the namespace rows,
+    /// `INIT`, `RESOLVE_COMMAND` and `RESOLVE_APP`.
+    const NODE_AND_SESSION: Table<ViewOp, BadgeLayout> = Table::new(ROWS.split_at(JOB_ROWS).0);
+
+    /// The job rows of [`super::TABLE`]: `JOB_BADGE`, `LAUNCH_VIEW` and
+    /// `ADOPT_LEADER`.
+    const JOBS: Table<ViewOp, BadgeLayout> = Table::new(ROWS.split_at(JOB_ROWS).1);
+
+    /// The index of [`super::TABLE`]'s first job row.
+    const JOB_ROWS: usize = 7;
+    const _: () = assert!(ROWS[JOB_ROWS].opcode == super::JOB_BADGE);
+
+    /// Every label, badge, capability set and request of up to 6 data words is
+    /// decided by [`super::TABLE`]'s first check that fails, its badge
+    /// decoded at its bits, its capabilities deleted when it is refused, and
+    /// its reply the refusal's (`property::request_gate_holds`). The longest
+    /// loop is the byte compare of the admitted request's 6 data words with
+    /// the message's, 48 bytes, so an unwind bound of 50 covers it and the
+    /// search of the 10 rows and the walks of the capabilities.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &super::TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// Any request of up to eight words, on any label and badge, that
+    /// [`NODE_AND_SESSION`] admits, as [`super::TABLE`] does
+    /// (`property::viewd_requests_hold_on`), is read in place or refused with
+    /// `INVALID_ARGUMENT`: eight words reach an `INIT` of three one-word set
+    /// paths, a name of up to 56 bytes, a `RESOLVE_APP` of one-word names, and
+    /// every refusal. The longest loop is the harness's fill of the 8 words,
+    /// longer than the search of the 7 rows, so an unwind bound of 9 covers
+    /// it.
     #[kani::proof]
     #[kani::unwind(9)]
     fn every_request_is_decided_and_read_in_place()
     {
         let msg = property::any_message::<8>();
-        property::viewd_requests_hold(&msg, kani::any());
+        property::viewd_requests_hold_on(&NODE_AND_SESSION, &msg, kani::any());
+    }
+
+    /// Any request of up to eight words, on any label and badge, that
+    /// [`JOBS`] admits, as [`super::TABLE`] does, is read in place or refused
+    /// with `INVALID_ARGUMENT`: eight words reach a count and three one-word
+    /// paths, a path past its count, and every refusal. The longest loop is
+    /// `decode_paths`'s walk of up to `PATHS_MAX` (9) paths, longer than the
+    /// harness's fill of the 8 words, so an unwind bound of 10 covers it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_job_request_is_read_in_place()
+    {
+        let msg = property::any_message::<8>();
+        property::viewd_requests_hold_on(&JOBS, &msg, kani::any());
     }
 
     /// Any `RESOLVE_COMMAND` name of up to 17 bytes is built exactly when it

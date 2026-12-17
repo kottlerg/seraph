@@ -68,9 +68,12 @@ const INIT_TIMEOUT_MS: u32 = 10_000;
 const RESOLVE_TIMEOUT_MS: u32 = 10_000;
 
 /// How long a leader's create waits for the view service's answer to its
-/// `ADOPT_LEADER`, in milliseconds (docs/limits.md): the view service only
-/// keeps the installer.
-const ADOPT_TIMEOUT_MS: u32 = 10_000;
+/// `ADOPT_LEADER`, in milliseconds (docs/limits.md): the view service
+/// answers within `viewd_labels::ADOPT_DEADLINE_MS`, its calls for an app
+/// leader bounded by what remains of it, and the wait lies 10 s above that,
+/// for the answer's own steps once its calls are done and its delivery on a
+/// loaded machine.
+const ADOPT_TIMEOUT_MS: u32 = vl::ADOPT_DEADLINE_MS + 10_000;
 
 /// How long the view round thread waits before it receives again after a
 /// receive that failed, in milliseconds.
@@ -381,9 +384,12 @@ impl Sessiond
         let (root, sequence) = initialised?;
         self.trust.raise(sequence);
         view.root = root;
+        // Grant, since the leader hands the view service its signal on it
+        // (`REFERRALS` `REFERRAL_WATCH`); the gate refuses, and deletes,
+        // a cap on every other request it sends.
         view.resolver = syscall::cap_derive_badge(
             view.request,
-            syscall::RIGHTS_EP_SEND,
+            syscall::RIGHTS_EP_SEND_GRANT,
             vl::LEADER_RESOLVER_BADGE,
         )
         .map_err(|_| failed("its resolver"))?;

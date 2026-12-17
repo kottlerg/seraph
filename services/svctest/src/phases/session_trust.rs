@@ -24,12 +24,12 @@
 
 use std::time::{Duration, Instant};
 
-use ipc::{sessiond_labels as sl, viewd_errors};
+use ipc::{procmgr_errors, sessiond_labels as sl, viewd_errors};
 use svctest_fixtures::apps::LEADER_APP;
 use svctest_fixtures::statements::{
-    self as fixture, BUILD_ROOT_LABEL, EXCLUDED_PROFILE, IMAGE_SET, MACHINE_APP, MACHINE_ENTRY,
-    MACHINE_LEADER_ENTRY, MACHINE_PROFILE, OLDER, OLDER_SEQUENCE, SEQUENCE, SYSTEM_TRUST_PROFILE,
-    TRUST_LABEL, UNADMITTED_PROFILE, UNSIGNED,
+    self as fixture, BAD_USAGE, BUILD_ROOT_LABEL, EXCLUDED_PROFILE, IMAGE_SET, MACHINE_APP,
+    MACHINE_ENTRY, MACHINE_LEADER_ENTRY, MACHINE_PROFILE, OLDER, OLDER_SEQUENCE, SEQUENCE,
+    SYSTEM_TRUST_PROFILE, TRUST_LABEL, UNADMITTED_PROFILE, UNSIGNED,
 };
 
 use super::sessiond::{PROMPT, Session, hold_roots, operator};
@@ -75,10 +75,15 @@ fn config_path(name: &str) -> String
 ///    session, the same machine app, listed by an image set, is refused: the
 ///    tree holds no machine root, so the view refuses the app's row and does
 ///    not resolve it.
-/// 4. With the test statement admitted, the leader of a `machine-excluded`
+/// 4. With a trust file that holds the machine test root for the app and
+///    data roles in place of the test statement's, under a signed index that
+///    names it alone, procmgr refuses sessiond's `TRUST_EXTEND`
+///    `TRUST_REFUSED`, which sessiond logs, and the leader of a
+///    `machine-unadmitted` session is refused as in step 3.
+/// 5. With the test statement admitted, the leader of a `machine-excluded`
 ///    session is refused the same way: its profile's `trust` rule excludes
 ///    the machine scope, so its tree is given no machine root.
-/// 5. A `system-trust` session, whose sets list the leader fixture's app and
+/// 6. A `system-trust` session, whose sets list the leader fixture's app and
 ///    the machine app, lists the first and not the second in `/apps` and
 ///    `/commands`, a lookup of the machine app finds nothing, and its view
 ///    service does not resolve it. The leader's identity names the system
@@ -104,7 +109,25 @@ fn session_trust_phase(caps: &Caps)
     }
     {
         let _unsigned = Swapped::from(UNSIGNED, &["index"]);
-        unadmitted(operator, caps.logd_query);
+        unadmitted(
+            operator,
+            caps.logd_query,
+            "the machine's statement was refused",
+            "the unsigned index",
+        );
+    }
+    {
+        let _bad_usage = Swapped::from(BAD_USAGE, &["index", fixture::TRUST_NAME]);
+        let refused = format!(
+            "the machine's trust was not extended to a session, code {:#x}",
+            procmgr_errors::TRUST_REFUSED
+        );
+        unadmitted(
+            operator,
+            caps.logd_query,
+            &refused,
+            "the bad-usage trust file",
+        );
     }
     excluded(operator, caps.logd_query);
     system_trust(operator, caps.logd_query);
@@ -319,24 +342,16 @@ fn older_refused(operator: u64, query: u64)
     session.close(PHASE);
 }
 
-/// Step 3: the machine app, listed by an image set, is refused as the
-/// leader of a session whose statement was refused.
-fn unadmitted(operator: u64, query: u64)
+/// Steps 3 and 4: the machine app, listed by an image set, is refused as the
+/// leader of a session whose tree was given no machine root, and the log
+/// holds `line`, sessiond's account of why, under `what`.
+fn unadmitted(operator: u64, query: u64, line: &str, what: &str)
 {
-    refused_leader(
-        operator,
-        query,
-        UNADMITTED_PROFILE,
-        "with its statement refused",
-    );
-    logged(
-        query,
-        "the machine's statement was refused",
-        "the unsigned index",
-    );
+    refused_leader(operator, query, UNADMITTED_PROFILE, &format!("with {what}"));
+    logged(query, line, what);
 }
 
-/// Step 4: the machine app is refused as the leader of a session whose
+/// Step 5: the machine app is refused as the leader of a session whose
 /// `trust` rule excludes the machine scope, with the statement admitted.
 fn excluded(operator: u64, query: u64)
 {
@@ -348,7 +363,7 @@ fn excluded(operator: u64, query: u64)
     );
 }
 
-/// Step 5: a session that trusts the system scope alone lists none of the
+/// Step 6: a session that trusts the system scope alone lists none of the
 /// machine app, whose root only the machine scope gives.
 fn system_trust(operator: u64, query: u64)
 {

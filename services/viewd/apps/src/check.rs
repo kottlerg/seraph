@@ -30,7 +30,7 @@ use objsig::app::Line;
 use objsig::app::tree::{self, Geometry, MAX_NODE_LEVELS, stored};
 
 use crate::Digest;
-use crate::index::FileLine;
+use crate::index::{FileLine, SealFile};
 
 /// Why a file or a block does not check against its line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -394,8 +394,44 @@ impl FileCheck
     }
 }
 
-/// A block whose bytes checked against its line: what the view service
-/// hands over, and only [`FileCheck::block`] makes one.
+impl SealFile
+{
+    /// Check `bytes`, the whole of the store's file, against what commits
+    /// it: for the seal object, that its body's SHA-512 is the seal hash,
+    /// its trailer, the signatures over the body, left to the verifier that
+    /// reads it; for a sub-listing, that its SHA-512 is its reference's.
+    ///
+    /// # Errors
+    ///
+    /// [`Fault::Length`] when `bytes` is not as long as the file;
+    /// [`Fault::Hash`] when the object splits into no body and trailer, or
+    /// the hash is not the one that commits the file.
+    pub fn check<'b>(&self, bytes: &'b [u8]) -> Result<Checked<'b>, Fault>
+    {
+        if u64::try_from(bytes.len()).ok() != Some(self.length())
+        {
+            return Err(Fault::Length);
+        }
+        let held = match self
+        {
+            Self::Object { body, .. } => objsig::trailer::split(bytes)
+                .is_ok_and(|signed| crypto::sha512(signed.body()) == *body),
+            Self::Listing { digest, .. } => crypto::sha512(bytes) == *digest,
+        };
+        if held
+        {
+            Ok(Checked { bytes })
+        }
+        else
+        {
+            Err(Fault::Hash)
+        }
+    }
+}
+
+/// A block whose bytes checked against its line, or a seal file checked
+/// whole: what the view service hands over, and only [`FileCheck::block`]
+/// and [`SealFile::check`] make one.
 #[derive(Debug)]
 pub struct Checked<'b>
 {
@@ -657,6 +693,82 @@ mod tests
             FileCheck::new(&FileLine { tree: None, ..long }).err(),
             Some(Fault::Tree)
         );
+    }
+
+    /// A seal object: `body` and a trailer of one record over it, its
+    /// signature unchecked here.
+    fn seal_object(body: &[u8]) -> Vec<u8>
+    {
+        let signature = [0u8; objsig::trailer::SIGNATURE_LEN];
+        let records = [objsig::trailer::RecordSpec {
+            signer_key_id: [0; objsig::KEY_ID_LEN],
+            attrs: objsig::attrs::Attributes {
+                body_len: body.len() as u64,
+                security_version: 0,
+                roles: objsig::RoleSet::of(&[objsig::Role::App]),
+                arch: objsig::Arch::X86_64,
+                body_hash: crypto::sha512(body),
+                name: b"org.example.app",
+            },
+            certificates: &[],
+            signature: &signature,
+        }];
+        let mut object = alloc::vec![0u8; 64 * 1024];
+        object[..body.len()].copy_from_slice(body);
+        let len =
+            objsig::trailer::encode_trailer(body, &records, &mut object[body.len()..]).unwrap();
+        object.truncate(body.len() + len);
+        object
+    }
+
+    // Defect caught: a seal object whose body is not the row's served as
+    // the seal, one of another length served short or long, or a trailer
+    // that does not split taken as one; or a changed trailer refused, which
+    // the view service cannot judge and procmgr's verification does.
+    #[test]
+    fn a_seal_object_checks_by_its_bodys_hash_whatever_its_trailer()
+    {
+        let body = bytes(5000, 3);
+        let object = seal_object(&body);
+        let file = SealFile::Object {
+            length: object.len() as u64,
+            body: crypto::sha512(&body),
+        };
+        assert_eq!(file.check(&object).unwrap().bytes(), &object[..]);
+        let mut changed_body = object.clone();
+        changed_body[10] ^= 1;
+        assert_eq!(file.check(&changed_body).unwrap_err(), Fault::Hash);
+        let mut changed_trailer = object.clone();
+        let signature_at = object.len() - objsig::trailer::FOOTER_LEN - 1;
+        changed_trailer[signature_at] ^= 1;
+        assert_eq!(
+            file.check(&changed_trailer).unwrap().bytes(),
+            &changed_trailer[..]
+        );
+        assert_eq!(
+            file.check(&object[..object.len() - 1]).unwrap_err(),
+            Fault::Length
+        );
+        let unsplit = bytes(object.len(), 9);
+        assert_eq!(file.check(&unsplit).unwrap_err(), Fault::Hash);
+    }
+
+    // Defect caught: a sub-listing the store changed served as the one the
+    // root references, or one of another length served.
+    #[test]
+    fn a_sub_listing_checks_by_its_references_hash_and_length()
+    {
+        let listing = bytes(9000, 5);
+        let file = SealFile::Listing {
+            index: 0,
+            length: listing.len() as u64,
+            digest: crypto::sha512(&listing),
+        };
+        assert_eq!(file.check(&listing).unwrap().bytes(), &listing[..]);
+        let mut changed = listing.clone();
+        changed[8191] ^= 1;
+        assert_eq!(file.check(&changed).unwrap_err(), Fault::Hash);
+        assert_eq!(file.check(&listing[1..]).unwrap_err(), Fault::Length);
     }
 }
 

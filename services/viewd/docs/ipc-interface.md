@@ -1,9 +1,9 @@
 # viewd IPC Interface
 
 IPC interface specification for the view service: its four endpoints, sessiond's `INIT` and
-`ADOPT_LEADER`, a launcher's `RESOLVE_COMMAND` and `RESOLVE_APP`, the leader's `JOB_BADGE`, a
-job badge's `LAUNCH_VIEW`, the namespace labels its node caps serve, and the fs-driver labels of
-its tmpfs and apps endpoints. The label values, the request decoders and the
+`ADOPT_LEADER`, a launcher's `RESOLVE_COMMAND` and `RESOLVE_APP`, the leader's `JOB_BADGE` and
+`REFERRALS`, a job badge's `LAUNCH_VIEW` and `TICKET`, the namespace labels its node caps serve, and
+the fs-driver labels of its tmpfs and apps endpoints. The label values, the request decoders and the
 gate table are `shared/ipc/src/viewd_labels.rs`; the reply codes are
 `shared/ipc/src/viewd_errors.rs`.
 
@@ -17,9 +17,10 @@ the session's life, and serves the view service a cap on each in its named round
 - **The request endpoint**, `viewd.request`, whose one receiver is the view service's main
   thread; the view service holds RECV, SEND and GRANT on it, and mints its job badges on it.
   sessiond holds a SEND badged `SESSIOND_BADGE` (kind 1) for `INIT` and `ADOPT_LEADER`; the
-  leader holds one badged `LEADER_RESOLVER_BADGE` (kind 2 with `RESOLVER_RIGHT_JOBS`), its
-  `viewd.resolver`, for `RESOLVE_COMMAND`, `RESOLVE_APP` and `JOB_BADGE`, and sessiond a copy
-  of it for an app leader's `RESOLVE_APP`; a job badge (kind 3) serves `LAUNCH_VIEW`.
+  leader holds one with Grant, badged `LEADER_RESOLVER_BADGE` (kind 2 with `RESOLVER_RIGHT_JOBS`),
+  its `viewd.resolver`, for `RESOLVE_COMMAND`, `RESOLVE_APP`, `JOB_BADGE` and `REFERRALS`, and
+  sessiond a copy of it for an app leader's `RESOLVE_APP`; a job badge (kind 3) serves `LAUNCH_VIEW`
+  and `TICKET`.
 - **The namespace endpoint**, `viewd.namespace`, from which the view service mints every node cap
   of the view (namespace-protocol's badge: the node in bits 0 to 39, the rights from bit 40, of kind
   0) and on which its namespace threads receive.
@@ -33,10 +34,11 @@ the session's life, and serves the view service a cap on each in its named round
 The request and namespace endpoints check each request against one table, `viewd_labels::TABLE`,
 before a handler sees it; a refusal is `ipc::gate::REQUEST_REFUSED` with the refusal's code in
 `data[0]`. The table's node rows serve kind 0, `INIT`'s and `ADOPT_LEADER`'s kind 1,
-`RESOLVE_COMMAND`'s, `RESOLVE_APP`'s and `JOB_BADGE`'s kind 2, and `LAUNCH_VIEW`'s kind 3, so a
-request on a badge of the wrong kind is refused `WrongKind` by the gate, and a `JOB_BADGE` on a
-resolver without `RESOLVER_RIGHT_JOBS` or a `LAUNCH_VIEW` on a job badge without
-`JOB_RIGHT_LAUNCH` is refused `MissingRights`. A request the gate admits on the endpoint that does
+`RESOLVE_COMMAND`'s, `RESOLVE_APP`'s, `JOB_BADGE`'s and `REFERRALS`' kind 2, and `LAUNCH_VIEW`'s
+and `TICKET`'s kind 3, so a request on a badge of the wrong kind is refused `WrongKind` by the
+gate, and a `JOB_BADGE` or a `REFERRALS` on a resolver without `RESOLVER_RIGHT_JOBS`, or a
+`LAUNCH_VIEW` or a `TICKET` on a job badge without `JOB_RIGHT_LAUNCH`, is refused
+`MissingRights`. A request the gate admits on the endpoint that does
 not serve its operation
 (`ViewOp::endpoint`), such as a namespace label sent on the request endpoint by the endpoint's
 unbadged original, is refused `WrongKind` the same way.
@@ -53,6 +55,8 @@ unbadged original, is refused `WrongKind` the same way.
 | `JOB_BADGE` (4) | 2, `RESOLVER_RIGHT_JOBS` | 1 to `PATHS_MAX_WORDS` | 0 |
 | `LAUNCH_VIEW` (5) | 3, `JOB_RIGHT_LAUNCH` | 1 to `PATHS_MAX_WORDS` | 1 |
 | `ADOPT_LEADER` (6) | 1 | 2 to `ADOPT_MAX_WORDS` | 1 or 2 |
+| `REFERRALS` (7) | 2, `RESOLVER_RIGHT_JOBS` | 2 | 0 or 1 |
+| `TICKET` (8) | 3, `JOB_RIGHT_LAUNCH` | 1 | 0 or 1 |
 
 The tmpfs endpoint checks each request against the fs-driver protocol's table,
 `namespace_protocol::driver::TABLE`, and answers a refusal `REQUEST_REFUSED` the same way
@@ -232,7 +236,8 @@ nothing, then its abort), so no call on the handle waits on a server the caller 
 procmgr for the identity the child was created with (`QUERY_IDENTITY`), maps it to an app of the
 view, reads the app's manifest under the recorded seal (`READ_APP_FILE`) and checks it against the
 seal, and composes the grant: each root entry held by the launcher's view, asked by the launched
-entry, and within the job's ceiling; each `/apps/<identifier>` the launcher's view holds, passed
+entry, and within the job's ceiling, a launch naming one beyond the ceiling being referred to the
+leader instead (§ Label 7); each `/apps/<identifier>` the launcher's view holds, passed
 down the job; and the app's own storage its entry declares, which a path may name only as the
 child's own. It walks the working directory, when the launch names one, in the child's composed
 view. It installs the view on the child through the view installer sessiond handed it
@@ -242,6 +247,11 @@ observes the child, or for a job's first process its job, so the view, and at th
 badges, are freed.
 
 Reply `SUCCESS` with no word and no cap: the view is installed, and the child may start.
+
+Reply `PENDING` with `data[0]` the ticket and no cap when every path passes the checks above and
+some lie beyond the job's ceiling: the launch is referred to the leader, nothing is installed and
+nothing of the caller's is kept, and the child stays unstarted. `TICKET` on the same badge reads
+the referral's end (§ Label 8; [docs/launch.md](launch.md) § Referrals).
 
 | Code | Meaning |
 |---|---|
@@ -257,7 +267,7 @@ Reply `SUCCESS` with no word and no cap: the view is installed, and the child ma
 | `NOT_IN_VIEW` | The launcher's view does not hold a path, an `/apps/<identifier>` among them |
 | `NOT_DECLARED` | A path names `/settings/<identifier>` or `/containers/<identifier>` that is not the launched app's own storage its entry declares, or the session holds no owner storage |
 | `NOT_ASKED` | No ask of the launched entry covers a path |
-| `BEYOND_CEILING` | The job's ceiling does not hold a path |
+| `REFERRALS_FULL` | A path lies beyond the job's ceiling while the job holds `REFERRALS_PER_JOB` (4) tickets, or the session has spent its ticket serials |
 | `CWD_ABSENT` | The child's composed view does not hold the working directory |
 | `LIMIT` | The view service holds `LAUNCH_VIEWS_MAX` (64) launch views, the session has spent its view serials, or the groups of the launched app do not fit the session's `GROUPS_HELD_MAX` (256) |
 | `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |
@@ -284,6 +294,11 @@ sessiond's word, maps it to an app of the view as a launch does, and reads the e
 under the recorded seal: the session view then serves the leader its app's own storage as its entry
 declares it ([view.md](view.md) § The tree). A program leader holds none.
 
+The view service answers within `ADOPT_DEADLINE_MS` (50 s) of the start of its answer: each call
+it makes is bounded by what remains of it, and a call the deadline ends fails the request
+(`NOT_ADMITTED` for the query of procmgr's record, `IO_ERROR` otherwise). sessiond waits
+`ADOPT_TIMEOUT_MS` (60 s), above it.
+
 Reply `SUCCESS` with no word and no cap. cap[1] is deleted on every path.
 
 | Code | Meaning |
@@ -294,7 +309,65 @@ Reply `SUCCESS` with no word and no cap. cap[1] is deleted on every path.
 | `NOT_ADMITTED` | procmgr recorded no app identity for the leader, or no set row of the session maps it; the installer is deleted |
 | `MANIFEST_REFUSED` | As for `LAUNCH_VIEW`; the installer is deleted |
 | `LIMIT` | The groups of the leader's app do not fit the session's `GROUPS_HELD_MAX` (256); the installer is deleted |
-| `IO_ERROR` | A call to procmgr or a read failed; the installer is deleted |
+| `IO_ERROR` | A call to procmgr or a read failed or ran past the deadline; the installer is deleted |
+
+---
+
+## Label 7: `REFERRALS`
+
+Read and refuse the launches referred to the leader, and hand over the leader's signal
+([docs/launch.md](launch.md) § Referrals). Sent on the leader's `viewd.resolver`.
+
+| Word | Content |
+|---|---|
+| `data[0]` | The verb: `REFERRAL_NEXT` (0), `REFERRAL_REFUSE` (1) or `REFERRAL_WATCH` (2) |
+| `data[1]` | For `REFERRAL_NEXT`, a ticket, 0 for the first; for `REFERRAL_REFUSE`, the ticket refused; for `REFERRAL_WATCH`, 0 |
+| cap[0] | For `REFERRAL_WATCH` alone, and needed by it: the leader's signal, a capability with the notify right alone to a Notification of the leader's |
+
+Before the verb is answered, every pending ticket past its timeout ends timed out.
+
+- `REFERRAL_NEXT` replies `SUCCESS` with the first pending ticket after `data[1]`, in ticket
+  order (`ReferralAnswer`): `data[0]` the ticket, `data[1]` and `data[2]` the entries referred
+  read-write and read-only, as masks of the `REFERRED_*` bits (`/apps` to `/runtime` in bits 0 to
+  7 in the order of `JOB_BADGE`'s list, `/` bit 8), then the launched app's identifier and its
+  entry's name, one name block each.
+- `REFERRAL_REFUSE` ends the ticket refused and sends its launcher's signal, if one is kept; reply
+  `SUCCESS` with no word.
+- `REFERRAL_WATCH` keeps the signal for the session's life, in place of an earlier one, which is
+  deleted; the view service sends it bit 0 (`REFERRAL_SIGNALLED`) each time it queues a referral,
+  and at once when one is pending. Reply `SUCCESS` with no word.
+
+| Code | Meaning |
+|---|---|
+| `INVALID_ARGUMENT` | The verb is unknown, `data[1]` of `REFERRAL_WATCH` is not 0, a cap is sent with `REFERRAL_NEXT` or `REFERRAL_REFUSE` or none with `REFERRAL_WATCH`, or the signal is not a Notification capability with the notify right alone; any cap is deleted |
+| `NOT_INIT` | No `INIT` has composed the view; any cap is deleted |
+| `NOT_FOUND` | `REFERRAL_NEXT` found no pending ticket after `data[1]`, or the ticket `REFERRAL_REFUSE` names is not pending |
+
+---
+
+## Label 8: `TICKET`
+
+Read the end of a referred launch ([docs/launch.md](launch.md) § Referrals). Sent on a job badge of
+the job and the view whose `LAUNCH_VIEW` was referred: the leader's, or a launch view's
+`viewd.job`.
+
+| Word | Content |
+|---|---|
+| `data[0]` | The ticket the `LAUNCH_VIEW` answered `PENDING` with |
+| cap[0] | Optional: the launcher's signal, a capability with the notify right alone to a Notification of the launcher's |
+
+Reply `PENDING` with no word while the ticket is pending: the view service keeps the signal, in
+place of an earlier one, which is deleted, and sends it bit 0 (`REFERRAL_SIGNALLED`) when the
+ticket ends. Reply `REFERRAL_REFUSED` or `REFERRAL_TIMED_OUT` with no word once it has ended: the
+answer releases the ticket, so a second `TICKET` of it answers `NOT_FOUND`. The view service
+deletes the signal on every path but a pending ticket's.
+
+| Code | Meaning |
+|---|---|
+| `INVALID_ARGUMENT` | The signal is not a Notification capability with the notify right alone |
+| `NOT_INIT` | No `INIT` has composed the view |
+| `STALE_JOB` | The badge's job or launch view has ended, which released its tickets |
+| `NOT_FOUND` | The badge's job and view hold no such ticket |
 
 ---
 

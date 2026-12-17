@@ -337,7 +337,7 @@ holds them ([docs/testing.md](../docs/testing.md) § Harnesses in sessions, § S
 
 | Set | Store | Layer | Apps |
 |---|---|---|---|
-| `/system/tests/apps/fixtures.set` | `/system/tests/apps/fixtures/` | services | The fixture apps svctest's procmgr phases launch: an app that reports its identity, an interpreter app and an app whose entry it interprets, an app with a hidden entry, the leader app sessiond runs as the `app-leader` profile's leader, whose entry declares `storage` and `settings` and whose app names the group `test.seraph.leader.shared` (`LEADER_GROUP`), whose data file `share/changed` (`LEADER_CHANGED_FILE`) its store copy changes a block of, an app with a second program-role file; then the refusal fixtures, below |
+| `/system/tests/apps/fixtures.set` | `/system/tests/apps/fixtures/` | services | The fixture apps svctest's procmgr phases launch: an app that reports its identity, an interpreter app and an app whose entry it interprets, an app with a hidden entry, the leader app sessiond runs as the `app-leader` profile's leader, whose entry declares `storage` and `settings` and whose app names the group `test.seraph.leader.shared` (`LEADER_GROUP`), whose data file `share/changed` (`LEADER_CHANGED_FILE`) its store copy changes a block of, an app with a second program-role file, whose seal lists its files in sub-listings; then the refusal fixtures, below |
 | `/system/tests/apps/composition.set` | `/system/tests/apps/composition/` | services | An app exporting a command name the fixtures set's identity app exports, and a row naming that app's identifier and seal under another root pin: the machine test root's when the identity holds one, else a pin no store holds |
 | `/system/tests/apps/programs/usertest.set` | `/system/tests/apps/programs/usertest/` | programs | The app marked `library`, with a data file of less than a block and one of several; its broken copies (`BROKEN_LIBRARIES`), each the library app under an identifier of its own with one file changed, one byte short, one byte long, a file its seal does not name beside its files, a node of the large file's tree file changed, or that tree file absent, which usertest reads under `/apps` and the image check finds broken as listed; and one app for each ask and declaration usertest's launches exercise |
 
@@ -368,11 +368,12 @@ The pack writes it only when the sysroot installs both programs. It writes the s
 signed as an image set at `/data/machine/apps.set`, in the configuration role, which the
 `machine-unadmitted`, `machine-excluded` and `system-trust` profiles name. Under
 `/system/tests/statements/` it writes the statements
-procmgr refuses, `unsigned/`, an index with no signature, and `bad-usage/`, a statement whose trust
-file's root holds the data role beside the app role, and `older/`, the test statement of
-`sequence` 1 with a machine set of `sequence` 1, its files signed under the install paths of
-`/data/machine/config/`. svctest's `procmgr_trust` phase opens the refused statements, and its
-`session_trust` phase puts `older/` and `unsigned/` in place of the test statement
+procmgr refuses, `unsigned/`, an index with no signature; `older/`, the test statement of
+`sequence` 1 with a machine set of `sequence` 1; and `bad-usage/`, whose one file is the trust
+file, holding the machine test root for the app and data roles, written past the encoder, which
+refuses that usage; their files signed under the install paths of `/data/machine/config/`.
+svctest's `procmgr_trust` phase opens `unsigned/`, and its `session_trust` phase puts `older/`,
+`unsigned/` and `bad-usage/` in place of the test statement
 ([services/svctest/README.md](../services/svctest/README.md) § Fixtures).
 
 ---
@@ -851,6 +852,14 @@ seal does not name, and the node and no-tree copies a tree file. The test statem
 are each checked against the machine store as a set without refusal fixtures, where the pack wrote
 them. It fails naming every set, row and file judged otherwise.
 
+It then reads every service recipe on the root partition, each file named `*.svc` wherever it lies,
+so a test recipe a staging would copy into svcmgr's directory is read too, with svcmgr's own parser
+(`svcmgr_defs::parse`): no recipe but one whose binary is sessiond's
+(`/system/services/sessiond`) may set `session_creator = yes`, since sessiond is the one holder of
+procmgr's session-creator kind ([docs/threat-model.md](../docs/threat-model.md)). A recipe the
+parser refuses, which svcmgr never launches, carries no flag. It fails naming every other recipe
+that sets it, with its binary.
+
 It then makes the check every pack makes of the ESP it composes (`src/esp.rs`), of the image this
 time ([docs/boot-media.md](../docs/boot-media.md) § The ESP): the bootloader at both of its paths
 equals `/system/kernel/boot.efi`, the kernel `/system/kernel/kernel`, and each entry of the bundle
@@ -878,7 +887,7 @@ cargo xtask mkdisk [--arch x86_64|riscv64] [--repack-only] [--harness init|ktest
 | `--arch` | `x86_64` | Target architecture — must match the existing sysroot's arch tag |
 | `--repack-only` | `false` | Skip the `rootfs/` re-mirror and pack the sysroot as it stands, the repository's data files installed and its objects re-signed as every pack signs them — preserves a hand-staged service set the authoritative mirror would otherwise reconcile |
 | `--harness` | the recorded one | Record the harness whose bundle this and every later pack composes: `init` for the regular userspace init, `ktest` for the kernel-test harness |
-| `--svctest` | none | Stage the svctest boot with a fixture set, on the services layer (below): svctest's recipe, sessiond's test recipe and the set's fixture recipes copied from `system/config/svcmgr/tests/` into `system/config/svcmgr/services/`, every other fixture's recipe removed from it, oomd's and logdisk's test recipes copied over the default ones, crashd's test recipe copied over the default one (no crashd at all for `crash-endpoint`), the test class files of `system/config/devmgr/tests/` copied into `system/config/devmgr/classes/`, and the set's record written into the staged recipe's `env` line as `SVCTEST_FIXTURES` (with `SVCTEST_PHASES` for a set that selects phases); `ci` stages every fixture, as the canonical svctest cells do, `burn-in` `memhog`, `reserve-creator`, `session-launcher` and `stopsrc`, as the burn-in cell does, `none` no fixture, and `crash-endpoint` no fixture and no crashd, with svctest running only its startup phases, `svctest_fixtures` and `crash_endpoint`; refused when a recipe the set needs is missing ([docs/testing.md](../docs/testing.md#gating) § Gating, svctest fixture sets) |
+| `--svctest` | none | Stage the svctest boot with a fixture set, on the services layer (below): svctest's recipe, sessiond's test recipe and the set's fixture recipes copied from `system/config/svcmgr/tests/` into `system/config/svcmgr/services/`, every other fixture's recipe removed from it, oomd's and logdisk's test recipes copied over the default ones, crashd's test recipe copied over the default one (no crashd at all for `crash-endpoint`), the test class files of `system/config/devmgr/tests/` copied into `system/config/devmgr/classes/`, and the set's record written into the staged recipe's `env` line as `SVCTEST_FIXTURES` (with `SVCTEST_PHASES` for a set that selects phases); `ci` stages every fixture, as the canonical svctest cells do, `burn-in` `memhog`, `reserve-creator` and `stopsrc`, as the burn-in cell does, `none` no fixture, and `crash-endpoint` no fixture and no crashd, with svctest running only its startup phases, `svctest_fixtures` and `crash_endpoint`; refused when a recipe the set needs is missing ([docs/testing.md](../docs/testing.md#gating) § Gating, svctest fixture sets) |
 | `--ubench` | `false` | Stage the ubench boot on the services layer, as `--svctest` stages svctest's: ubench's recipe copied from `system/config/svcmgr/tests/` into `system/config/svcmgr/services/`, and logdisk's recipe and svctest's fixture recipes removed, whose work would run beside the measurements; refused when crashd's or oomd's staged recipe is svctest's test recipe, which an earlier svctest staging left and only the re-mirror replaces (a `--repack-only` pack); conflicts with `--svctest` |
 | `--usertest` | `false` | Stage the usertest boot, led by a session of the test profile: sessiond's usertest recipe, pwrmgr's and acpid's test recipes copied from `system/config/svcmgr/tests/` over the default ones in `system/config/svcmgr/services/`, the terminal's recipe removed, and the test profile copied from `system/config/sessiond/usertest/` into `system/config/profiles/`; refused when svctest's or ubench's recipe is staged, which an earlier staging left and only the re-mirror replaces, and under `--harness ktest`; conflicts with `--svctest` and `--ubench` |
 | `--knob` | none | Stage a presence-only bootloader knob in `\EFI\seraph\`, repeatable or comma-separated: `nokaslr` boots the kernel at its deterministic (un-randomized) layout ([core/boot/docs/boot-flow.md](../core/boot/docs/boot-flow.md) § Step 5d: Apply the KASLR Slide), for GDB / symbolization; `mapredo` makes the first attempt of the bootloader's steps 6 and 7 redo whatever its memory map's size ([core/boot/docs/memory-map.md](../core/boot/docs/memory-map.md) § Sizing the Entry Array); `nopstore` makes the bootloader reserve no persistent-store region. Every knob not named is removed |

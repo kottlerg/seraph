@@ -115,6 +115,49 @@ pub(crate) fn directory_path(app: &App) -> String
     format!("{}/{name}", app.store)
 }
 
+/// Have procmgr verify the seals of `process_table::app_read::SEAL_CACHE_LEN`
+/// apps of the fixtures set whose seals are none of `except`'s, each by a
+/// `READ_APP_FILE` of its manifest, so that its seal cache, which keeps the
+/// roots of the last seals it verified or reused, holds no root of a seal of
+/// `except` (`what`, for the messages).
+pub(super) fn evict_seal_cache(except: &[&App], what: &str)
+{
+    let data = fixtures_set();
+    let set = Set::parse(data.bytes()).expect("app read: the fixtures set parses");
+    let mut seen: Vec<Digest> = except.iter().map(|app| app.seal_hash).collect();
+    let mut evicting: usize = 0;
+    let identifiers = LAUNCH_APPS
+        .into_iter()
+        .chain([PREFIXED_APP])
+        .chain(APP_FIXTURES.iter().map(|fixture| fixture.identifier));
+    for identifier in identifiers
+    {
+        if evicting == process_table::app_read::SEAL_CACHE_LEN
+        {
+            break;
+        }
+        let Some(app) = row(&set, identifier)
+        else
+        {
+            continue;
+        };
+        if seen.contains(&app.seal_hash)
+        {
+            continue;
+        }
+        seen.push(app.seal_hash);
+        if read_app_file(&app, &directory_path(&app), store::MANIFEST).is_ok()
+        {
+            evicting = evicting.saturating_add(1);
+        }
+    }
+    assert_eq!(
+        evicting,
+        process_table::app_read::SEAL_CACHE_LEN,
+        "app read: {what}: too few other seals verify to evict the seal cache"
+    );
+}
+
 /// A file procmgr read for this process, until it is released: the reply
 /// of a read that answers as `READ_VERIFIED` does, and the run's cap.
 pub(super) struct AppFile

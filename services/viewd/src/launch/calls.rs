@@ -7,16 +7,18 @@
 //! (`QUERY_IDENTITY`), the app's manifest under its recorded seal
 //! (`READ_APP_FILE`), the install of the child's view (`INSTALL_VIEW`) and
 //! the observer of its end (`OBSERVE`). A call on the handle the launcher
-//! passed is bounded by [`CALL_TIMEOUT_MS`]: the handle is the caller's,
-//! and a cap that reaches no procmgr must not hold the request endpoint's
-//! one receiver.
+//! passed is bounded by `walk::CALL_TIMEOUT_MS` (`walk::call_left`): the
+//! handle is the caller's, and a cap that reaches no procmgr must not hold
+//! the request endpoint's one receiver. Under the call deadline of an
+//! `ADOPT_LEADER`'s answer every call of these is bounded by what remains
+//! of it as well.
 
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, viewd_errors};
 use objsig::app::store;
 use std::os::seraph::{root_dir_cap, startup_info};
 
 use crate::resolve::DIRECTORY_RIGHTS;
-use crate::walk::{self, CALL_TIMEOUT_MS};
+use crate::walk;
 
 /// What procmgr recorded of the app a process was created from.
 pub(super) struct Identity
@@ -98,7 +100,7 @@ pub(super) fn identity(handle: u64, of: u64, ipc_buf: *mut u64) -> Result<Option
         .word(0, of)
         .build();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call_timeout(handle, &msg, ipc_buf, CALL_TIMEOUT_MS) }
+    let reply = unsafe { ipc::ipc_call_within(handle, &msg, ipc_buf, Some(walk::call_left())) }
         .map_err(|_| viewd_errors::NOT_ADMITTED)?;
     delete_all(reply.caps());
     if reply.label != procmgr_errors::SUCCESS
@@ -126,7 +128,10 @@ pub(super) fn identity(handle: u64, of: u64, ipc_buf: *mut u64) -> Result<Option
 ///
 /// `MANIFEST_REFUSED` when procmgr refuses the read, its code logged, or
 /// the manifest is longer than `app_manifest::MANIFEST_MAX`; `IO_ERROR`
-/// when the directory is not reached, a call fails, or the run does not map.
+/// when the directory is not reached, a call fails, or the run does not
+/// map. A `BUSY` refusal is sent again for `viewd_apps::PROCMGR_BUSY_WAIT_MS`
+/// at most, or to the thread's call deadline when it comes first, and one
+/// still standing then is refused `MANIFEST_REFUSED`, logged as `BUSY`.
 pub(super) fn read_manifest(
     directory: &[u8],
     identity: &Identity,
@@ -147,17 +152,50 @@ pub(super) fn read_manifest(
         let _ = syscall::cap_delete(cap);
         return Err(viewd_errors::IO_ERROR);
     };
-    let msg = IpcMessage::builder(procmgr_labels::READ_APP_FILE)
+    let mut msg = IpcMessage::builder(procmgr_labels::READ_APP_FILE)
         .words(0, words.get(..count).unwrap_or_default())
         .cap(cap)
         .build();
-    // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call(startup_info().procmgr_endpoint, &msg, ipc_buf) };
-    // The directory cap is gone whatever the outcome: one the call moved has
-    // a stale handle, whose delete fails, and one a failed call left here is
-    // freed (docs/ipc-design.md § Message Format).
-    let _ = syscall::cap_delete(cap);
-    let reply = reply.map_err(|_| viewd_errors::IO_ERROR)?;
+    // procmgr bounds the read itself (`APP_REQUEST_DEADLINE_MS`), and refuses
+    // it `BUSY` while the view service's process tree has no free place
+    // among the requests that wait on a sender's server: the request is then
+    // sent again after `ipc::procmgr_busy`'s pause, for
+    // `viewd_apps::PROCMGR_BUSY_WAIT_MS` at most, or to the thread's call
+    // deadline when one is set and comes first (`viewd_apps::wait_admitted`).
+    // Each attempt is bounded by the call deadline alone, as read for it by
+    // `wait_admitted`.
+    let procmgr = startup_info().procmgr_endpoint;
+    let start = std::time::Instant::now();
+    let reply = viewd_apps::wait_admitted(
+        &mut msg,
+        // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
+        |msg, until| unsafe { ipc::ipc_call_within(procmgr, msg, ipc_buf, until) },
+        |ms| {
+            let _ = syscall::thread_sleep(ms);
+        },
+        delete_all,
+        || start.elapsed(),
+        std::os::seraph::call_time_left,
+    );
+    // The directory cap is gone whatever the outcome: the request's cap is
+    // the one the last attempt sent, or the one the last refusal carried
+    // back; one the call moved has a stale handle, whose delete fails, and
+    // one a failed call left here is freed (docs/ipc-design.md § Message
+    // Format).
+    delete_all(msg.caps());
+    let reply = match reply
+    {
+        Ok(reply) => reply,
+        Err(viewd_apps::Unadmitted::Busy) =>
+        {
+            std::os::seraph::log!(
+                warn: "launch: the manifest's read was refused BUSY for {} ms or to the call deadline",
+                viewd_apps::PROCMGR_BUSY_WAIT_MS
+            );
+            return Err(viewd_errors::MANIFEST_REFUSED);
+        }
+        Err(viewd_apps::Unadmitted::Failed(_)) => return Err(viewd_errors::IO_ERROR),
+    };
     let answer = procmgr_labels::ReadVerifiedReply::decode(reply.words());
     let (procmgr_errors::SUCCESS, Some(answer), &[run]) = (reply.label, answer, reply.caps())
     else
@@ -354,7 +392,7 @@ fn observe(handle: u64, queue: u64, correlator: u64, ipc_buf: *mut u64) -> Resul
         .cap(post)
         .build();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call_timeout(handle, &msg, ipc_buf, CALL_TIMEOUT_MS) };
+    let reply = unsafe { ipc::ipc_call_within(handle, &msg, ipc_buf, Some(walk::call_left())) };
     delete_all(&[post]);
     let reply = reply.map_err(|_| refused("the observer", Failure::Failed))?;
     delete_all(reply.caps());

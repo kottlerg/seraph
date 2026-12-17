@@ -155,20 +155,38 @@ child, and finds it exits 0. Every child's `/` lists `self` last. The launches, 
 
 The refusals share one job whose ceiling is `/temp`, and each created child is destroyed unstarted.
 `LAUNCH_VIEW` of `test.seraph.asks.none` with `/files` is refused `NOT_ASKED`, since the caller's
-view, then the entry's asks, are checked before the ceiling; of `test.seraph.asks.files` with
-`/files`, `BEYOND_CEILING`; of `test.seraph.asks.temp` with `/nowhere`, `INVALID_ARGUMENT`; of
-`test.seraph.declares.storage` with `/settings/test.seraph.declares.settings`, another app's
-settings, and of `test.seraph.declares.settings` with its own `/containers/<id>`, which it does not
-declare, `NOT_DECLARED`; of `test.seraph.asks.none` with `/apps/test.seraph.absent`, a tree the
-caller's view does not hold, `NOT_IN_VIEW`; of `test.seraph.asks.temp` with `/temp` in the working
-directory `/files`, which its view does not hold, `CWD_ABSENT`, and in `/temp/../files`,
-`INVALID_ARGUMENT`; of `test.seraph.asks.none` in `/self/bundle`, `CWD_REFUSED`; of
-`/programs/echo`, a program of no app, `NOT_ADMITTED`; of an endpoint usertest made and never
-answers, in place of a launcher handle, `NOT_ADMITTED` within 5 s, under the 10 s the view
-service's call on it would wait; of `test.seraph.asks.none` on a copy of its launcher handle with
-Send alone, `NOT_ADMITTED`. A `JOB_BADGE` of `/nowhere` is refused
-`INVALID_ARGUMENT` and mints no badge. A session with no `viewd.resolver` fails the one case
-`launch: no viewd.resolver`.
+view, then the entry's asks, are checked before the ceiling; of `test.seraph.asks.temp` with
+`/nowhere`, `INVALID_ARGUMENT`; of `test.seraph.declares.storage` with
+`/settings/test.seraph.declares.settings`, another app's settings, and of
+`test.seraph.declares.settings` with its own `/containers/<id>`, which it does not declare,
+`NOT_DECLARED`; of `test.seraph.asks.none` with `/apps/test.seraph.absent`, a tree the caller's view
+does not hold, `NOT_IN_VIEW`; of `test.seraph.asks.temp` with `/temp` in the working directory
+`/files`, which its view does not hold, `CWD_ABSENT`, and in `/temp/../files`, `INVALID_ARGUMENT`;
+of `test.seraph.asks.none` in `/self/bundle`, `CWD_REFUSED`; of `/programs/echo`, a program of no
+app, `NOT_ADMITTED`; of an endpoint usertest made and never answers, in place of a launcher handle,
+`NOT_ADMITTED` within 5 s, under the 10 s the view service's call on it would wait; of
+`test.seraph.asks.none` on a copy of its launcher handle with Send alone, `NOT_ADMITTED`. A
+`JOB_BADGE` of `/nowhere` is refused `INVALID_ARGUMENT` and mints no badge. A session with no
+`viewd.resolver` fails the one case `launch: no viewd.resolver`.
+
+The referrals share a second job whose ceiling is `/temp`; usertest, the leader, answers them on its
+resolver, and each child it creates is destroyed unstarted at the end. It hands over its signal
+(`REFERRAL_WATCH`), then launches `test.seraph.asks.files` with `/files`, beyond the ceiling: the
+launch answers `PENDING` with a ticket, the leader's signal is sent, `REFERRAL_NEXT` reads the
+ticket with `/files` read-write, the app's identifier and its entry, and `TICKET` with the
+launcher's signal answers `PENDING`. The leader refuses it: the launcher's signal is sent, `TICKET`
+answers `REFERRAL_REFUSED`, then `NOT_FOUND`, and a second refusal `NOT_FOUND`. Then it queues four
+such launches, the job's quota, the first read pending with the launcher's signal: a fifth is
+refused `REFERRALS_FULL`, and a `TICKET` of the first on another job's badge `NOT_FOUND`. Left
+unanswered, the first answers `REFERRAL_TIMED_OUT` once usertest has waited `REFERRAL_TIMEOUT_MS` on
+its signal, which that read sends.
+
+Before the referrals, the leader sends on its resolver three requests, each carrying a copy of a new
+Notification that the view service does not keep: `REFERRAL_NEXT`, whose verb takes no cap, is
+refused `INVALID_ARGUMENT`; `RESOLVE_COMMAND`, whose row takes none, is refused by the gate
+(`REQUEST_REFUSED`); and `REFERRAL_WATCH` with a signal that also carries the wait right is refused
+`INVALID_ARGUMENT`. After each, the Notification's own cap is its sole reference
+(`CAP_INFO_SOLE_REFERENCE`): the view service deleted the copy.
 
 ---
 
@@ -180,7 +198,7 @@ programs/usertest/
 ├── README.md
 └── src/
     ├── lib.rs    # plan file parsers, tester reconciliation, run bound (host-tested)
-    ├── launch.rs # launch apps started through LAUNCH_VIEW, and its refusals
+    ├── launch.rs # launch apps started through LAUNCH_VIEW, its refusals and its referrals
     ├── main.rs   # seed bootstrap + discovery + spawn loop + summary marker
     └── tmpfs.rs  # the session's in-memory trees, sockets and FIFOs checked
 ```

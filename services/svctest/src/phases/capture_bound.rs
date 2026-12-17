@@ -27,10 +27,10 @@
 //!   shows the other senders' places);
 //! - a `std::os::seraph::checkpoint::take` of the child, started on a thread
 //!   of its own, is refused `BUSY` and sends the request again;
-//! - a `READ_MEMBER`, and a `TRUST_EXTEND` through the `session-launcher`
-//!   fixture, on the child's process handle, which is no verified-index
-//!   handle, are refused `INVALID_BADGE`, never `BUSY`: procmgr checks the
-//!   handle before it admits either ([`refused_before_admission`]).
+//! - a `READ_MEMBER` on the child's process handle, which is no
+//!   verified-index handle, is refused `INVALID_BADGE`, never `BUSY`:
+//!   procmgr checks the handle before it admits the request
+//!   ([`refused_before_admission`]).
 //!
 //! The account of the held `CHECKPOINT` then refuses the call, and the
 //! `CHECKPOINT` fails `OUT_OF_MEMORY`; the `take` is admitted once the
@@ -49,13 +49,11 @@ use std::time::{Duration, Instant};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
 
 use crate::bootstrap::Caps;
-use crate::phases::app_view::Views;
 use crate::phases::checkpoint::Quiescer;
 use crate::phases::node_handle::handle_copy;
 use crate::phases::procmgr::{
     SPAWN_TARGET_PATH, STALLED_FILE_SIZE, create_request, expect_busy_returns,
 };
-use crate::phases::procmgr_trust::trust_extend;
 use crate::phases::snapshot::{account, snapshot};
 use crate::phases::swap::{listed_badges, spawned_badge};
 use crate::runner::Phase;
@@ -236,14 +234,11 @@ fn checkpoint_request(caps: &[u64]) -> IpcMessage
 
 /// While the held captures keep the other senders' places, a request on a
 /// cap that is no verified-index handle gets its own refusal, never `BUSY`:
-/// procmgr checks the handle of `READ_MEMBER` and of `TRUST_EXTEND` before
-/// it admits either (services/procmgr/docs/ipc-interface.md § Requests that
-/// wait on a sender's server, **Admission**). `handle` is the child's
-/// process handle, a procmgr cap of another kind. The `TRUST_EXTEND` goes
-/// through the `session-launcher` fixture, which sends a request refused
-/// `BUSY` again with no deadline, so it runs on a thread of its own and an
-/// answer missing after [`POINT_BOUND`] fails the phase.
-fn refused_before_admission(handle: u64, views: Views)
+/// procmgr checks the handle of `READ_MEMBER` before it admits the request
+/// (services/procmgr/docs/ipc-interface.md § Requests that wait on a
+/// sender's server, **Admission**). `handle` is the child's process handle,
+/// a procmgr cap of another kind.
+fn refused_before_admission(handle: u64)
 {
     let msg = procmgr_labels::ReadMemberRequest { name: b"apps.set" }
         .builder()
@@ -270,42 +265,6 @@ fn refused_before_admission(handle: u64, views: Views)
         "{PHASE}: READ_MEMBER on a process handle beside the held captures replied {label:?}, \
          not INVALID_BADGE"
     );
-
-    let Some(launcher) = views.launcher()
-    else
-    {
-        Views::skip(PHASE, "TRUST_EXTEND on a process handle");
-        return;
-    };
-    let (answer_tx, answer_rx) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("trust-extend".into())
-        .spawn(move || {
-            let reply = trust_extend(launcher, handle, handle);
-            for &cap in reply.caps()
-            {
-                let _ = syscall::cap_delete(cap);
-            }
-            let _ = answer_tx.send(reply.label);
-        })
-        .unwrap_or_else(|e| panic!("{PHASE}: TRUST_EXTEND thread spawn failed: {e}"));
-    match answer_rx.recv_timeout(POINT_BOUND)
-    {
-        Ok(label) => assert_eq!(
-            label,
-            procmgr_errors::INVALID_BADGE,
-            "{PHASE}: TRUST_EXTEND on a process handle beside the held captures replied {label}, \
-             not INVALID_BADGE"
-        ),
-        Err(mpsc::RecvTimeoutError::Timeout) => panic!(
-            "{PHASE}: TRUST_EXTEND on a process handle beside the held captures had no answer \
-             within {POINT_BOUND:?}: procmgr refused it BUSY, and the fixture sent it again"
-        ),
-        Err(mpsc::RecvTimeoutError::Disconnected) =>
-        {
-            panic!("{PHASE}: the TRUST_EXTEND thread ended with no answer")
-        }
-    }
 }
 
 /// The phase; see the module documentation.
@@ -353,7 +312,7 @@ fn capture_bound_phase(caps: &Caps)
         },
         "svctest's CREATE_FROM_FILE beside the held SNAPSHOT and CHECKPOINT",
     );
-    refused_before_admission(handle, Views::of(caps, PHASE));
+    refused_before_admission(handle);
 
     let take_thread = std::thread::Builder::new()
         .name("busy-take".into())

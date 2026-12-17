@@ -642,8 +642,12 @@ unsafe fn bound_source_lock(
 /// was taken before that binding's nulling, and every binding to the source
 /// is null by the time its teardown has drained it, so the one acquisition
 /// this makes after the drain is queued behind each of them, and they are
-/// served, and released, before it returns. The dealloc of every source kind
-/// calls it right before the source's storage is freed.
+/// served, and released, before it returns. A wait set's teardown takes such
+/// a ticket too, under the set's lock while its member names the source
+/// ([`wait_set::wait_set_drop`]), so before the source's teardown vacates
+/// that member, and this acquisition, after the vacating, queues behind it.
+/// The dealloc of every source kind, and of a wait set, calls it right before
+/// the storage is freed.
 ///
 /// # Safety
 /// `lock` is the lock of a source whose teardown has drained it, so no
@@ -800,6 +804,8 @@ pub mod notification;
 pub mod recv_park;
 pub mod upcall;
 pub mod wait_set;
+#[cfg(test)]
+mod wait_set_member_model;
 
 #[cfg(test)]
 mod tests

@@ -459,16 +459,17 @@ pub const CAP_INFO_MEMORY_MAPPINGS_MAX_PAGES: u64 = 512;
 ///
 /// "Only reference" counts every capability slot naming the object, in every
 /// `CSpace`, and every kernel-internal reference to it (a retype lease of an
-/// object retyped from a Memory object, a page-pool donation, a wait-set
-/// membership, a fault-handler or death-observer binding, a syscall in flight
-/// on it). The inquiry's own pin on the object is not counted. Derivations of
+/// object retyped from a Memory object, a page-pool donation, a fault-handler
+/// or death-observer binding, a syscall in flight on it). The inquiry's own pin
+/// on the object is not counted. A wait-set membership is no reference: a set
+/// does not keep its members' sources allocated. Derivations of
 /// a Memory capability name one object, so a Memory cap with a live
 /// derivation, a live retyped object, or a donation is never sole; a split
 /// child or a range-capability copy is an object of its own.
 ///
 /// Once `1`, the answer stays `1` until the caller itself takes a further
 /// reference through the slot (a derivation, copy, retype, page-pool
-/// donation, binding, wait-set add, or a syscall of its own in flight): no
+/// donation, binding, or a syscall of its own in flight): no
 /// other process holds a capability through which to add one. The count is
 /// read with the slot re-checked under its `CSpace` lock, so a concurrent
 /// delete or revoke of the queried slot answers `InvalidCapability`, never a

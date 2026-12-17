@@ -131,7 +131,6 @@ pub(crate) const PROGRAM_MODES_PATH: &str = "/system/tests/fixtures/programs/pro
 pub mod acpi;
 pub mod app_create;
 pub mod app_read;
-mod app_view;
 pub mod blk_regions;
 pub mod budget;
 pub mod capture_bound;

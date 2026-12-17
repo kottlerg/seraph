@@ -64,7 +64,7 @@ set's, are composed only under a root the tree holds.
 |---|---|---|---|
 | `/` | the view's root | every right but `ADMIN` | the view |
 | `/apps` | the view's | read-only | the apps of the view, by identifier |
-| `/apps/<identifier>` | forwarded | read-only (`LOOKUP`, `READDIR`, `STAT`, `READ`, `EXEC`) | the app's tree, the files its seal lists, served from its store directory with every block checked against the seal ([apps.md](apps.md)) |
+| `/apps/<identifier>` | forwarded | read-only (`LOOKUP`, `READDIR`, `STAT`, `READ`, `EXEC`) | the app's tree, the files its seal lists and the seal's own, served from its store directory with every byte checked against the seal but a seal object's trailer ([apps.md](apps.md)) |
 | `/commands` | the view's | `LOOKUP`, `READDIR`, `STAT` | the names of the view |
 | `/commands/<name>` | the view's file, empty | `STAT` | the name; `RESOLVE_COMMAND` resolves it |
 | `/files` | forwarded | read and write (`LOOKUP`, `READDIR`, `STAT`, `READ`, `WRITE`, `MUTATE_DIR`) | `files/` of the owner root: the owner's directory on disk, or the owner tree in memory with `VIEW_OWNER_IN_MEMORY` |

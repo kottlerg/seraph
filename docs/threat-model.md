@@ -179,12 +179,17 @@ service executes as built, since procmgr verified it.
   constant table, `viewd_labels::TABLE`, through the same gate before any handler runs: the
   namespace endpoint serves only the namespace protocol, and the request endpoint only `INIT` and
   `ADOPT_LEADER`, on the badge of sessiond's SEND, `RESOLVE_COMMAND` and `RESOLVE_APP`, on a
-  resolver's, `JOB_BADGE`, on a resolver's that carries `RESOLVER_RIGHT_JOBS`, and `LAUNCH_VIEW`, on
-  a job badge that carries `JOB_RIGHT_LAUNCH`, so a request on the wrong endpoint is refused
-  `REQUEST_REFUSED`, and an `INIT` after one that succeeded is refused `ALREADY_INIT`; a
-  `LAUNCH_VIEW` makes no call on its launcher handle before procmgr confirms it on the view
-  service's installer, so no request holds the request endpoint's thread on a server its caller
-  chose ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § The launch;
+  resolver's, `JOB_BADGE` and `REFERRALS`, on a resolver's that carries `RESOLVER_RIGHT_JOBS`, and
+  `LAUNCH_VIEW` and `TICKET`, on a job badge that carries `JOB_RIGHT_LAUNCH`, so a request on the
+  wrong endpoint is refused `REQUEST_REFUSED`, and an `INIT` after one that succeeded is refused
+  `ALREADY_INIT`; a `LAUNCH_VIEW` makes no call on its launcher handle before procmgr confirms it on
+  the view service's installer, so no request holds the request endpoint's thread on a server its
+  caller chose; a launch beyond its job's ceiling is referred to the leader without holding a
+  thread, a `TICKET` reads only its own job's and view's tickets, and a job holds
+  `REFERRALS_PER_JOB` (4) tickets at most, so no job fills the leader's queue, while the one
+  capability a referral keeps of its caller, a Notification's notify right alone, checked by
+  `cap_info`, is only sent to, without blocking
+  ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § The launch, § Referrals;
   [services/viewd/docs/ipc-interface.md](../services/viewd/docs/ipc-interface.md);
   `services/viewd`).
 - The view service checks every request on its tmpfs endpoint, which serves the session's in-memory
@@ -212,11 +217,14 @@ service executes as built, since procmgr verified it.
   every change: the gate refuses, `REQUEST_REFUSED`, each that an app cap's kind or rights do not
   admit, every mount label among them, and the service refuses the rest, `PERMISSION_DENIED`,
   whatever rights the cap carries. Every byte it hands over it read from the store itself and
-  checked against the seal's line first, and a page it hands for `FS_READ_MEMORY` is a copy only it
-  wrote, so neither the store's server nor a changed file in the store gives a reader a byte the
-  seal does not commit. An open's nodes and pages are charged to its client's node, so a client
-  fills only its own quota ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md);
-  `services/viewd`).
+  checked against the seal first, a file's against its line and the seal's own files whole, and a
+  page it hands for `FS_READ_MEMORY` is a copy only it wrote, so neither the store's server nor a
+  changed file in the store gives a reader a byte the seal does not commit, but for the seal
+  object's trailer: the view service does not check it, whatever procmgr has verified, so the
+  store's server chooses the trailer each read returns, and its records mean something only to a
+  verifier that checks those same bytes, and only for the record that passes. An open's nodes and
+  pages are charged to its client's node, so a client fills only its own quota
+  ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md); `services/viewd`).
 - sessiond answers the stop calls on a stop endpoint of its own, on which the only SENDs are those
   svcmgr's stop-source list hands a stop-authority holder, received by one thread that takes no
   lock but that of sessiond's tables, which no thread holds across a call, and calls only procmgr
@@ -264,8 +272,10 @@ service executes as built, since procmgr verified it.
   creator: init, devmgr, vfsd and svcmgr. That set is already trusted, so the flag widens no
   attacker's reach: devmgr, vfsd and svcmgr are fatal services, whose death is system death and
   which the system trusts as itself ([supervision.md](supervision.md) § Fatal Services), and init
-  creates them. svcmgr alone sets the flag, for a service whose svcmgr recipe asks for it (sessiond,
-  and in the svctest boot a test fixture), and no create made on one can ask for another. Its
+  creates them. svcmgr alone sets the flag, for a service whose svcmgr recipe asks for it, which in
+  every image is sessiond's alone (the image check,
+  [xtask/README.md](../xtask/README.md#the-image-check) § The image check), and no create made on
+  one can ask for another. Its
   request gate serves it the create labels, as the create of the process it names, the mint of a
   view installer, `TRUST_EXTEND` (below), and `CONFIGURE_TREE`, which configures only a process the
   same creator created, before its start, so it carries no authority over that process's children
@@ -401,11 +411,11 @@ service executes as built, since procmgr verified it.
   `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's three tables, procmgr's
   app and handle tables, a filesystem driver's `ENDPOINT_TABLE` and the view service's
   `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view service's decode of its `INIT`,
-  `RESOLVE_COMMAND` and `RESOLVE_APP` requests and sessiond's and a resolver's of their answers
-  (`viewd_labels`), a filesystem driver's decode of `FS_ADD_SESSION_ENDPOINT` and
-  `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's of their reply
-  (`fs_labels::endpoint_reply`), and the decoders inside the syscall wrappers: a creator's bootstrap
-  round, its positional slots, its named entries and a child's request
+  `RESOLVE_COMMAND`, `RESOLVE_APP`, `REFERRALS` and `TICKET` requests and sessiond's, a resolver's
+  and the leader's of their answers (`viewd_labels`), a filesystem driver's decode of
+  `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's
+  of their reply (`fs_labels::endpoint_reply`), and the decoders inside the syscall wrappers: a
+  creator's bootstrap round, its positional slots, its named entries and a child's request
   (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
   (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and procmgr's
   `MAKE_RESIDENT` and `MAKE_PRIVATE` replies (`shared/ipc/src/procmgr_debug_client.rs`); CI's gating
@@ -1038,9 +1048,10 @@ servers of a session's endpoints execute as built.
   session creator and deletes after the commit, so it holds the originals of what it grants the
   leader, its own named entries and the session's resolver
   ([services/sessiond/README.md](../services/sessiond/README.md)); svctest creates the app
-  children it starts through the leader of a session of its own, whose view service launches each,
-  and its `session-launcher` fixture, a holder of a session creator of its own, installs the views
-  of the few children its checks of that kind create.
+  children it starts through the leader of a session of its own, whose view service launches each.
+  sessiond is the one holder of a session creator: no other recipe in an image sets the flag that
+  asks for one, which every pack's image check holds
+  ([xtask/README.md](../xtask/README.md#the-image-check) § The image check).
 - Views under the rules of [namespace-model.md](namespace-model.md) § Views: an entry not granted is
   absent and answers not found; the view service composes each granted entry from its own session
   namespace by path, never from a capability a caller hands it; only `/apps/<identifier>` trees pass

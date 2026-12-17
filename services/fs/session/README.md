@@ -22,8 +22,11 @@ The crate owns:
   driver maps, a session's pages charged to its client's node; its id index lies in pages of a
   second source the driver gives it (`paged::PageSource`).
 - The charged pages: `charged::request_page` asks memmgr for a one-page grant charged through a
-  charge-only handle (`REQUEST_CHARGE_NODE`), `charged::PageWindow` maps it into a window of the
-  driver's address space, and `charged::release_page` gives it back (`RELEASE_MEMORY_CAPS`).
+  node handle (`REQUEST_CHARGE_NODE`): a session's client's charge-only handle for its records, or
+  the full handle of the driver's own node for the driver's tables, whose copies memmgr then leaves
+  to their holders at the driver's death rather than revoking them. `charged::PageWindow` maps it
+  into a window of the driver's address space, and `charged::release_page` gives it back
+  (`RELEASE_MEMORY_CAPS`).
 - The table: `sessions::Sessions` puts the pool behind the operations a driver calls under one
   lock, and makes the cap calls each takes (the liveness inquiry, the revocation of a held page's
   ancestor and of a session's liveness copies, the deletion of an open's release SEND).

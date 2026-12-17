@@ -4708,11 +4708,13 @@ pub fn query_residency(
 }
 
 /// The pause between two `PROCESS_DIED` calls of one teardown while memmgr
-/// replies `TEARDOWN_WAIT`: a grant of the dead process is being zeroed, which
-/// takes memmgr at most about a second (`GRANT_REPLY_PAGES`,
+/// replies `TEARDOWN_WAIT`: a grant of the dead process is being zeroed, or
+/// another call's revoke of a grant of it runs, as long as the grant's lendees
+/// made it (docs/limits.md § memmgr, `TEARDOWN_STEPS`). A zero takes memmgr
+/// at most about a second (`GRANT_REPLY_PAGES`,
 /// services/memmgr/docs/ipc-interface.md § Label 1), so the teardown asks
-/// again at most about a thousand times, each a short hold of memmgr's ledger
-/// lock, rather than holding it in a loop of back-to-back calls.
+/// again at most about a thousand times for it; each call is a short hold of
+/// memmgr's ledger lock, rather than a hold in a loop of back-to-back calls.
 const TEARDOWN_WAIT_PAUSE_MS: u64 = 1;
 
 /// Notify memmgr that a process died. Memmgr returns every memory cap attributed

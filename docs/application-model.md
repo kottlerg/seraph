@@ -44,7 +44,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 |---|---|
 | A launched job's own `/scratch` and a working directory under it, same-app children under their creator's view, the service-thread shares and the forward limits (§ Base environment, § Launching) | #2144 |
 | Referred asks (§ Grants) | #2145 |
-| The machine set (§ Stores and sets) | #2147 |
 | The profile rule `trust =` (§ Discovery) | #2148 |
 | Every program of a session an app (§ Principles) | #2151 |
 | Spawn by where a path lies (§ Launching) | #2152 |
@@ -78,8 +77,12 @@ its seal (§ The manifest). xtask's packer writes every image's store, `/system/
 `/system/config/apps.set`, both empty since no program of the image is an app yet, and the test sets
 of the test apps in a services-layer image or a test image ([testing.md](testing.md) § Sysroot
 layout), refusing an app whose manifest does not decode or disagrees with its seal. Each session's
-view service reads the sets its profile lists, the image set unless the profile names others, and
-composes the session's `/apps` and `/commands` from them (§ Discovery;
+view service reads the sets its profile lists, the image set unless the profile names others, and,
+where image policy admits a provisioning statement, the machine set through the statement's
+verified-index handle sessiond passes it, refusing one below the highest machine-set `sequence` this
+boot has seen (§ Stores and sets), and composes the session's `/apps` and `/commands` from them,
+each session's process tree verifying the machine set's apps against the boot store with the
+machine roots ([Signing and Chain of Trust](signing.md) § Scopes) (§ Discovery;
 [services/viewd/README.md](../services/viewd/README.md)), and serves each app's tree under
 `/apps/<identifier>` read-only from the app's store directory, once procmgr has verified the seal,
 every block a reader reads checked against the seal's line first
@@ -251,8 +254,8 @@ provisioning statement, which a root image policy admits signed; and owner, a ro
 the process trees given it: each process tree verifies apps against the boot store together with
 an anchor set that procmgr builds when the tree's first process is created, which every child
 inherits and no later request widens. [Signing and Chain of Trust](signing.md) § Scopes is
-authoritative for the scopes, where their roots are held and the anchor set (design intent there;
-#2147). A profile's `trust` rule names the scopes a session's launches accept (§ Discovery).
+authoritative for the scopes, where their roots are held and the anchor set. A profile's `trust`
+rule names the scopes a session's launches accept (§ Discovery).
 
 ---
 
@@ -480,7 +483,8 @@ A session of a server profile runs a server: it starts at boot, with no person a
 an app runs in it:
 
 - Its leader is an app, and may be a hidden entry, which sessiond starts through its
-  session-creator capability.
+  session-creator capability, or the session's tree creator minted on it
+  ([Session Supervision](session-supervision.md) § The machine scope).
 - The leader's view is the session namespace restricted by the profile ∩ the grant ceiling,
   composed as a launch view is; an entry outside it is absent.
 - Its grants come from the image or a provisioning statement alone (§ Grants), and `trust`

@@ -35,7 +35,6 @@
 //! lock is let go is ended by the parent's revoke, and its handle then fails
 //! closed.
 
-use std::sync::PoisonError;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ipc::fs_errors;
@@ -98,10 +97,19 @@ impl Driver
     /// The driver of `mount`, a record read under
     /// `VfsdRuntime::root_backend`; `None` when no SEND can be derived, as
     /// when a teardown has deleted the endpoint since the read, whose handle
-    /// then names nothing.
+    /// then names nothing, or vfsd's `CSpace` has no free slot. The failure
+    /// is logged here, with the syscall's error, so each caller's answer to
+    /// it is not mistaken for an absent mount.
     pub(super) fn of(mount: &Mount) -> Option<Self>
     {
-        let service = syscall::cap_derive(mount.endpoint, syscall::RIGHTS_EP_SEND_GRANT).ok()?;
+        let service = syscall::cap_derive(mount.endpoint, syscall::RIGHTS_EP_SEND_GRANT)
+            .inspect_err(|&e| {
+                std::os::seraph::log!(
+                    warn: "session: driver SEND not derived, instance={} err={e}",
+                    mount.instance
+                );
+            })
+            .ok()?;
         Some(Self {
             instance: mount.instance,
             service,
@@ -129,7 +137,9 @@ pub(super) enum Unreached
     /// or the driver holds as many endpoints as it serves, or has no room
     /// for one more, or vfsd's `CSpace` has none (`crate::headroom::hold`).
     Limit,
-    /// The session ended, or the endpoint was not made or not taken.
+    /// The session ended, the endpoint was not made or not taken, or the
+    /// mount's endpoint yielded no SEND to the driver or no badge to reach it
+    /// with.
     Failed,
 }
 
@@ -151,10 +161,7 @@ pub(super) fn reach(
 ) -> Result<(), Unreached>
 {
     let sessions = &rt.sessions;
-    let _making = sessions
-        .making
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _making = sessions.making.lock();
     let (making, charge) = {
         let mut state = sessions.lock();
         let charge = state

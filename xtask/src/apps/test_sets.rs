@@ -317,6 +317,30 @@ pub(super) fn one_entry_app(identifier: &str, name: &str, program_bytes: &[u8]) 
     )
 }
 
+/// An app of the entry `name`, as [`one_entry_app`]'s, and the hidden entry
+/// `leader`, presenting `none`, whose executable `bin/<leader>` is
+/// `leader_bytes`: an app that leads a session and launches `name`.
+pub(super) fn app_with_leader(
+    identifier: &str,
+    (name, program_bytes): (&str, &[u8]),
+    (leader, leader_bytes): (&str, &[u8]),
+) -> AppSpec
+{
+    let exec = format!("bin/{name}");
+    let leader_exec = format!("bin/{leader}");
+    let mut hidden = entry(leader, &leader_exec, Presents::None);
+    hidden.entry.hidden = true;
+    test_app(
+        identifier,
+        &[],
+        &[entry(name, &exec, Presents::None), hidden],
+        vec![
+            program(&exec, program_bytes),
+            program(&leader_exec, leader_bytes),
+        ],
+    )
+}
+
 /// The apps of a set being packed, by identifier, under the pin of their
 /// rows: what an interpreted entry's triple is checked against.
 struct SetApps

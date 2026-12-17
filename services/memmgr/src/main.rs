@@ -1229,7 +1229,9 @@ const DEFERRED_RECHECK_WINDOWS: u64 = 256;
 /// Notification. With [`TEARDOWN_WINDOWS`] it bounds a batch's hold of G
 /// whatever the process held (docs/limits.md § memmgr). A step that
 /// queues a memory object for retirement ends the batch, and the turn's
-/// retire step retires that one object whole ([`OBJECT_WHOLE`]). A tuning value that bounds no capacity:
+/// retire step retires that one object whole ([`OBJECT_WHOLE`]). It bounds
+/// as well the revokes a `PROCESS_DIED` call makes, with no lock held, before
+/// its batch ([`revoke_owed`]). A tuning value that bounds no capacity:
 /// each batch takes from the head of its lists, and the next goes on there.
 const TEARDOWN_STEPS: u64 = 64;
 
@@ -2070,7 +2072,8 @@ const GRANT_REPLY_PAGES: u32 = memmgr_labels::GRANT_REPLY_PAGES;
 /// Run `f` with neither G nor the turn's stripe held, then take the stripe of
 /// `key` and G again, in that order (services/memmgr/docs/memory-pool.md
 /// § Concurrency), for a stretch whose length a caller's request sets, which
-/// no other thread then waits on: a grant's zero ([`zero_grant`]). The stripe
+/// no other thread then waits on: a grant's zero ([`zero_grant`]), or a
+/// `PROCESS_DIED` call's revokes ([`revoke_owed`]). The stripe
 /// taken is released once the reply is settled, as the turn's first would
 /// have been.
 fn release_turn_for<R>(held: &mut Held, answer: &mut Answer, key: u64, f: impl FnOnce() -> R) -> R
@@ -2308,6 +2311,7 @@ fn handle_request_memory_caps(
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
+    let account = grant_charge(charge, charge_badge);
     // Every slot the grant's frame descriptors and their grant links take,
     // and a charged grant's holder link, before any run leaves the pool, so a
     // full arena fails the request whole.
@@ -2368,7 +2372,7 @@ fn handle_request_memory_caps(
     // The caller, or the node handle it charges, may have gone while the zero
     // ran, and other requests may have taken the slots ensured above: the runs
     // then go back to the pool, zero.
-    let Some((rec, charge)) =
+    let Some((rec, _)) =
         request_target(l, req.badge, flags, charge_badge).filter(|&(_, c)| c == charge)
     else
     {
@@ -2383,19 +2387,43 @@ fn handle_request_memory_caps(
         return;
     }
 
-    record_grant(l, req, rec, charge, grant, answer);
+    record_grant(l, req, rec, account, grant, answer);
+}
+
+/// The account of a grant charged to `charge` ([`NODE_NULL`] for the
+/// requester's own node) through the node handle whose badge is
+/// `charge_badge` ([`free_pool::GrantCharge`]). A handle with less than a full
+/// node handle's rights is a charge-only one, through which its holder takes a
+/// page on the node owner's behalf, so the grant owes a revoke at its holder's
+/// death; a full handle names a node its holder made or was given whole
+/// (services/memmgr/docs/memory-pool.md § Reclamation).
+fn grant_charge(charge: NodeIdx, charge_badge: Option<u64>) -> free_pool::GrantCharge
+{
+    let full = charge_badge
+        .is_some_and(|b| Badge::from_raw(b).rights() == memmgr_labels::NODE_HANDLE_RIGHTS);
+    if charge == NODE_NULL
+    {
+        free_pool::GrantCharge::Own
+    }
+    else if full
+    {
+        free_pool::GrantCharge::Full(charge)
+    }
+    else
+    {
+        free_pool::GrantCharge::ChargeOnly(charge)
+    }
 }
 
 /// Record the zeroed `grant` on the caller's record `rec`, charged to
-/// `charge` ([`NODE_NULL`] for the record's own node), each run under a
-/// fresh region id, derive the caller's copies, and set the reply with its
+/// `charge` ([`grant_charge`]), each run under a fresh region id, derive the caller's copies, and set the reply with its
 /// undo ([`handle_request_memory_caps`]). On any failure the whole grant
 /// goes back to the pool.
 fn record_grant(
     l: &mut MemLedger,
     req: &IpcMessage,
     rec: NodeIdx,
-    charge: NodeIdx,
+    charge: free_pool::GrantCharge,
     grant: Grant,
     answer: &mut Answer,
 )
@@ -2735,7 +2763,7 @@ fn record_handle(l: &mut MemLedger, rec: NodeIdx, service_ep: u64) -> Option<u64
     syscall::cap_derive_badge(service_ep, syscall::RIGHTS_EP_SEND_GRANT, key).ok()
 }
 
-fn handle_process_died(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, procmgr_badge: u64)
+fn handle_process_died(held: &mut Held, req: &IpcMessage, answer: &mut Answer, procmgr_badge: u64)
 {
     if req.badge != procmgr_badge
     {
@@ -2795,6 +2823,11 @@ fn handle_process_died(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer,
     // dead process owns is sent its donation-end Notification by the retire
     // step that frees the state's holder links ([`retire_step`]): their
     // charge stays on the nodes until each holder releases its grants.
+    //
+    // A grant the process took through a charge-only node handle, on the
+    // node owner's behalf, has the derivations of its cap revoked before the
+    // batch takes it back ([`revoke_owed`]), with no lock held.
+    let l: &mut MemLedger = held;
     if let Some(rec) = l.find(dead_badge)
     {
         let pressure = l.begin_teardown(rec);
@@ -2803,6 +2836,8 @@ fn handle_process_died(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer,
             let _ = syscall::cap_delete(pressure);
         }
     }
+    revoke_owed(held, answer, stripe_key(req, procmgr_badge), dead_badge);
+    let l: &mut MemLedger = held;
     recheck_deferred(l);
     // Idempotent: a badge that names no record, live or dying, is done.
     let left = match l.teardown(
@@ -2814,7 +2849,7 @@ fn handle_process_died(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer,
     )
     {
         Teardown::More => memmgr_labels::TEARDOWN_MORE,
-        Teardown::Zeroing => memmgr_labels::TEARDOWN_WAIT,
+        Teardown::Zeroing | Teardown::Revoking => memmgr_labels::TEARDOWN_WAIT,
         Teardown::Gone => 0,
     };
     answer.set(
@@ -2822,6 +2857,38 @@ fn handle_process_died(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer,
             .word(0, left)
             .build(),
     );
+}
+
+/// Revoke the derivations of each grant of the dying record of `badge` that
+/// owes a revoke ([`free_pool::Revoke::Owed`]) among the frames the turn's
+/// teardown batch can reach, at most [`TEARDOWN_STEPS`], then mark them
+/// revoked, so the batch takes them back (services/memmgr/docs/memory-pool.md
+/// § Reclamation). Each grant is marked as being revoked first
+/// ([`free_pool::Revoke::Revoking`]), so no other call revokes it again or
+/// takes it back meanwhile, a call that reaches it answering `TEARDOWN_WAIT`.
+/// The revokes then run with neither G nor the turn's stripe held
+/// ([`release_turn_for`], the stripe of `key` taken again after): each is
+/// linear in the derivations the grant's lendees made under its cap, which
+/// they, not memmgr, bound (docs/limits.md § memmgr), so no other turn waits
+/// on them.
+fn revoke_owed(held: &mut Held, answer: &mut Answer, key: u64, badge: u64)
+{
+    let mut caps = [0u64; TEARDOWN_STEPS as usize];
+    let n = held.begin_revokes(badge, &mut caps);
+    let owed = caps.get(..n).unwrap_or_default();
+    if owed.is_empty()
+    {
+        return;
+    }
+    release_turn_for(held, answer, key, || {
+        for &cap in owed
+        {
+            // A refused revoke leaves a derivation that keeps the run off
+            // the free pool, as the batch's quiescence check finds.
+            let _ = syscall::cap_revoke_all(cap);
+        }
+    });
+    held.revoked(badge, caps.len(), owed);
 }
 
 /// Procmgr-only: take permanent ownership of the Memory caps in `caps` (every

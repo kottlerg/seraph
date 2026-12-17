@@ -4,26 +4,29 @@
 // services/viewd/src/sets.rs
 
 //! The session's sets, read through procmgr's verified read in the
-//! configuration role, with their sub-listings, and composed
-//! (`viewd_compose`).
+//! configuration role, with their sub-listings, and the machine set after
+//! them (`crate::machine`), composed (`viewd_compose`).
 
 use ipc::viewd_errors;
+use ipc::viewd_labels::MachineSet;
 use objsig::app::listing::{Contents, Listing};
 use objsig::app::set::{Row, Set};
 use std::os::seraph::{VerifiedRole, namespace_lookup_file, read_verified, root_dir_cap};
 use viewd_compose::{Composer, Notice, View};
 
 /// The composition of a session's sets, with each set's install path and
-/// store directory, by the set's index.
+/// store directory, by the set's index, and the machine set's sequence the
+/// view accepted (`crate::machine::read`; 0 with no machine set).
 pub(crate) struct Composed
 {
     pub(crate) view: View,
     pub(crate) paths: Vec<Vec<u8>>,
     pub(crate) stores: Vec<Vec<u8>>,
+    pub(crate) sequence: u64,
 }
 
 /// Take `row` of set `set` into `composer`.
-fn take(composer: &mut Composer, set: usize, row: &Row<'_>)
+pub(crate) fn take(composer: &mut Composer, set: usize, row: &Row<'_>)
 {
     composer.row(
         set,
@@ -78,13 +81,19 @@ fn read_set(composer: &mut Composer, set: usize, path: &str) -> Result<(), u64>
     Ok(())
 }
 
-/// Read and compose the sets at `paths`, in the profile's order.
+/// Read and compose the sets at `paths`, in the profile's order, then the
+/// machine set `machine` names, when it names one: an app the image's sets
+/// hold already keeps their root (`Notice::SecondRoot`).
 ///
 /// # Errors
 ///
 /// `INVALID_ARGUMENT` for a path that is not a set's install path (an
 /// absolute path ending `.set`, in UTF-8); `SET_REFUSED` as [`read_set`].
-pub(crate) fn compose<'p>(paths: impl Iterator<Item = &'p [u8]>) -> Result<Composed, u64>
+/// A machine set refused fails nothing (`crate::machine::read`).
+pub(crate) fn compose<'p>(
+    paths: impl Iterator<Item = &'p [u8]>,
+    machine: Option<MachineSet>,
+) -> Result<Composed, u64>
 {
     let mut composer = Composer::new();
     let mut held = Vec::new();
@@ -97,10 +106,18 @@ pub(crate) fn compose<'p>(paths: impl Iterator<Item = &'p [u8]>) -> Result<Compo
         held.push(path.to_vec());
         stores.push(store.to_vec());
     }
+    let sequence = machine.map_or(0, |machine| {
+        let accepted =
+            crate::machine::read(&mut composer, held.len(), machine.handle, machine.mark);
+        held.push(crate::machine::SET_PATH.to_vec());
+        stores.push(crate::machine::STORE.to_vec());
+        accepted
+    });
     Ok(Composed {
         view: composer.finish(),
         paths: held,
         stores,
+        sequence,
     })
 }
 

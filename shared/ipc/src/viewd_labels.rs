@@ -104,15 +104,21 @@ pub const JOB_NAME: &str = "viewd.job";
 /// Initialise the view, once, from sessiond's SEND ([`SESSIOND`]).
 ///
 /// Request: `data[0]` the view's flags ([`VIEW_FLAGS`]); `data[1]` the
-/// count of the profile's sets, at most [`SETS_MAX`]; then one name block
-/// (`crate::with_name_block`) per set, in the profile's order, each a set's
-/// install path of 1 to [`SET_PATH_MAX`] bytes, and nothing after them.
-/// cap[0] and cap[1]: charge-only handles to the session-scratch node and to
-/// the jobs node, which the view's in-memory trees are charged through
-/// ([`InitRequest::charges`]). cap[2], when the session holds owner storage:
-/// its owner root, never beside [`VIEW_OWNER_IN_MEMORY`]. Reply
-/// `SUCCESS` with the leader's root, the view's root node at every right, in
-/// cap[0], and the counts [`InitAnswer`] reads in its data words.
+/// count of the profile's sets, at most [`SETS_MAX`]; with
+/// [`VIEW_MACHINE_SET`], `data[2]` the machine-set mark, the highest
+/// machine-set `sequence` a view service reported this boot; then one name
+/// block (`crate::with_name_block`) per set, in the profile's order, each a
+/// set's install path of 1 to [`SET_PATH_MAX`] bytes, and nothing after
+/// them. cap[0] and cap[1]: charge-only handles to the session-scratch node
+/// and to the jobs node, which the view's in-memory trees are charged through
+/// ([`InitRequest::charges`]). Then, when the session holds owner storage,
+/// its owner root, never beside [`VIEW_OWNER_IN_MEMORY`]; and with
+/// [`VIEW_MACHINE_SET`], last, a verified-index handle on the machine's
+/// provisioning statement (`procmgr_labels::VERIFIED_INDEX`), through
+/// which the view reads the machine set. Reply `SUCCESS` with the leader's
+/// root, the view's root node at every right, in cap[0], and the counts and
+/// the accepted machine-set `sequence` [`InitAnswer`] reads in its data
+/// words.
 /// `INVALID_ARGUMENT` for a request [`decode_init`] refuses or a set path
 /// that is not a set's install path, `ALREADY_INIT` for a second `INIT`,
 /// `SET_REFUSED` when a set cannot be read or does not verify, and
@@ -235,8 +241,13 @@ pub const VIEW_PROGRAMS: u64 = 1 << 1;
 /// `/settings` from a tree of its own, and the request carries no owner
 /// root.
 pub const VIEW_OWNER_IN_MEMORY: u64 = 1 << 2;
+/// [`INIT`] flag: the request carries the machine set, a verified-index
+/// handle as its last cap and the machine-set mark in `data[2]`
+/// ([`MachineSet`]); the view composes the statement's `apps.set` after
+/// the profile's sets.
+pub const VIEW_MACHINE_SET: u64 = 1 << 3;
 /// Every [`INIT`] flag; a request setting any other bit is refused.
-pub const VIEW_FLAGS: u64 = VIEW_SYSTEM | VIEW_PROGRAMS | VIEW_OWNER_IN_MEMORY;
+pub const VIEW_FLAGS: u64 = VIEW_SYSTEM | VIEW_PROGRAMS | VIEW_OWNER_IN_MEMORY | VIEW_MACHINE_SET;
 
 /// The most sets one [`INIT`] names (`docs/limits.md`).
 pub const SETS_MAX: usize = 4;
@@ -266,9 +277,9 @@ pub const CWD_PATH_MAX: usize = 8 * (MSG_DATA_WORDS_MAX - 2);
 /// entry-name form.
 pub const INSTANCE_MAX: usize = CREATE_APP_ENTRY_MAX;
 
-/// The most data words of an [`INIT`]: the flags, the count, and each set's
+/// The most data words of an [`INIT`]: the flags, the count, the mark, and each set's
 /// name block at its longest.
-pub const INIT_MAX_WORDS: usize = 2 + SETS_MAX * (1 + SET_PATH_MAX.div_ceil(8));
+pub const INIT_MAX_WORDS: usize = 3 + SETS_MAX * (1 + SET_PATH_MAX.div_ceil(8));
 /// The most data words of a [`JOB_BADGE`] or a [`LAUNCH_VIEW`]: a whole
 /// message's, which bounds the paths' blocks together ([`Paths::new`]).
 pub const PATHS_MAX_WORDS: usize = MSG_DATA_WORDS_MAX;
@@ -406,7 +417,7 @@ const ROWS: [Row<ViewOp>; 10] = [
         kind: SESSIOND,
         rights: Need::Nothing,
         words: Count::between(2, INIT_MAX_WORDS as u8),
-        caps: Count::between(2, 3),
+        caps: Count::between(2, 4),
     },
     Row {
         op: ViewOp::Resolve,
@@ -503,6 +514,18 @@ fn block_at<'a>(
     padding.iter().all(|&b| b == 0).then_some((bytes, next))
 }
 
+/// The machine set an [`INIT`] carries with [`VIEW_MACHINE_SET`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MachineSet
+{
+    /// The verified-index handle on the provisioning statement, the view's
+    /// to read `apps.set` through and to close.
+    pub handle: u64,
+    /// The highest machine-set `sequence` a view service reported this
+    /// boot: a set below it is refused.
+    pub mark: u64,
+}
+
 /// An [`INIT`] request, as [`decode_init`] reads it in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InitRequest<'a>
@@ -515,6 +538,8 @@ pub struct InitRequest<'a>
     pub charges: [u64; 2],
     /// The session's owner root, when it holds owner storage.
     pub owner_root: Option<u64>,
+    /// The machine set, with [`VIEW_MACHINE_SET`].
+    pub machine: Option<MachineSet>,
     sets: [&'a [u8]; SETS_MAX],
     set_count: usize,
 }
@@ -522,21 +547,24 @@ pub struct InitRequest<'a>
 impl<'a> InitRequest<'a>
 {
     /// The request of `flags`, `sets` in the profile's order, the charge
-    /// handles `charges` and `owner_root`; `None` when a flag is not of
-    /// [`VIEW_FLAGS`], an owner root comes with [`VIEW_OWNER_IN_MEMORY`],
-    /// there are more than [`SETS_MAX`] sets, or a path is empty or longer
-    /// than [`SET_PATH_MAX`].
+    /// handles `charges`, `owner_root` and `machine`; `None` when a flag is
+    /// not of [`VIEW_FLAGS`], an owner root comes with
+    /// [`VIEW_OWNER_IN_MEMORY`], [`VIEW_MACHINE_SET`] is set without a
+    /// machine set or a machine set comes without it, there are more than
+    /// [`SETS_MAX`] sets, or a path is empty or longer than [`SET_PATH_MAX`].
     #[must_use]
     pub fn new(
         flags: u64,
         sets: &[&'a [u8]],
         charges: [u64; 2],
         owner_root: Option<u64>,
+        machine: Option<MachineSet>,
     ) -> Option<Self>
     {
         if flags & !VIEW_FLAGS != 0
             || sets.len() > SETS_MAX
             || (flags & VIEW_OWNER_IN_MEMORY != 0 && owner_root.is_some())
+            || (flags & VIEW_MACHINE_SET != 0) != machine.is_some()
         {
             return None;
         }
@@ -553,6 +581,7 @@ impl<'a> InitRequest<'a>
             flags,
             charges,
             owner_root,
+            machine,
             sets: held,
             set_count: sets.len(),
         })
@@ -570,7 +599,8 @@ impl<'a> InitRequest<'a>
 /// # Errors
 ///
 /// `viewd_errors::INVALID_ARGUMENT` for a flag outside [`VIEW_FLAGS`], an
-/// owner root beside [`VIEW_OWNER_IN_MEMORY`], a set count past
+/// owner root beside [`VIEW_OWNER_IN_MEMORY`], [`VIEW_MACHINE_SET`]
+/// without a third cap or a fourth cap without it, a set count past
 /// [`SETS_MAX`], a set path that is not a name block of 1 to
 /// [`SET_PATH_MAX`] bytes, or a word after the last block. The caller
 /// deletes the request's caps on a refusal.
@@ -579,28 +609,43 @@ pub fn decode_init<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<InitRequest
     let invalid = viewd_errors::INVALID_ARGUMENT;
     let flags = admitted.word(0);
     let count = usize::try_from(admitted.word(1)).map_err(|_| invalid)?;
-    let caps = admitted.caps();
-    // The gate admits two or three caps.
-    let (Some(&scratch), Some(&jobs)) = (caps.first(), caps.get(1))
-    else
+    // The gate admits two to four caps: the charges, then the owner root
+    // and the handle, each when the request carries one.
+    let (&[scratch, jobs], rest) = admitted.caps().split_first_chunk().ok_or(invalid)?;
+    let machine_set = flags & VIEW_MACHINE_SET != 0;
+    let (owner_root, handle) = match (machine_set, rest)
     {
-        return Err(invalid);
+        (false, &[]) => (None, None),
+        (false, &[root]) => (Some(root), None),
+        (true, &[handle]) => (None, Some(handle)),
+        (true, &[root, handle]) => (Some(root), Some(handle)),
+        _ => return Err(invalid),
     };
-    let owner_root = caps.get(2).copied();
     if flags & !VIEW_FLAGS != 0
         || count > SETS_MAX
         || (flags & VIEW_OWNER_IN_MEMORY != 0 && owner_root.is_some())
     {
         return Err(invalid);
     }
+    let mut at = 2;
+    let machine = match handle
+    {
+        Some(handle) =>
+        {
+            let mark = *admitted.words().get(at).ok_or(invalid)?;
+            at = 3;
+            Some(MachineSet { handle, mark })
+        }
+        None => None,
+    };
     let mut request = InitRequest {
         flags,
         charges: [scratch, jobs],
         owner_root,
+        machine,
         sets: [&[]; SETS_MAX],
         set_count: count,
     };
-    let mut at = 2;
     for slot in request.sets.iter_mut().take(count)
     {
         let (path, next) = block_at(admitted, at, SET_PATH_MAX).ok_or(invalid)?;
@@ -623,6 +668,11 @@ pub fn init_message(request: &InitRequest<'_>) -> IpcMessage
     words[0] = request.flags;
     words[1] = request.set_count as u64;
     let mut at = 2;
+    if let Some(machine) = request.machine
+    {
+        words[2] = machine.mark;
+        at = 3;
+    }
     for path in request.sets()
     {
         // Each path is 1 to SET_PATH_MAX bytes (`InitRequest::new`) and the words
@@ -634,15 +684,20 @@ pub fn init_message(request: &InitRequest<'_>) -> IpcMessage
         .words(0, words.get(..at).unwrap_or_default())
         .build();
     let [scratch, jobs] = request.charges;
-    match request.owner_root
+    match (
+        request.owner_root,
+        request.machine.map(|machine| machine.handle),
+    )
     {
-        Some(root) => msg.replace_caps(&[scratch, jobs, root]),
-        None => msg.replace_caps(&[scratch, jobs]),
+        (Some(root), Some(handle)) => msg.replace_caps(&[scratch, jobs, root, handle]),
+        (Some(cap), None) | (None, Some(cap)) => msg.replace_caps(&[scratch, jobs, cap]),
+        (None, None) => msg.replace_caps(&[scratch, jobs]),
     }
     msg
 }
 
-/// The counts an [`INIT`] reply carries beside the leader's root.
+/// The counts and the machine-set `sequence` an [`INIT`] reply carries
+/// beside the leader's root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InitAnswer
 {
@@ -652,6 +707,10 @@ pub struct InitAnswer
     pub commands: u64,
     /// The set rows the composition refused, each logged.
     pub refused: u64,
+    /// The machine set's `sequence` the view accepted: the set's own when
+    /// the view composed it, the request's mark when it refused the set, and
+    /// 0 when the request carried none. sessiond raises its mark to it.
+    pub sequence: u64,
 }
 
 impl InitAnswer
@@ -664,22 +723,24 @@ impl InitAnswer
             .word(0, self.apps)
             .word(1, self.commands)
             .word(2, self.refused)
+            .word(3, self.sequence)
             .cap(root)
             .build()
     }
 
-    /// The answer of a reply to [`INIT`]: `SUCCESS` with three data words and
+    /// The answer of a reply to [`INIT`]: `SUCCESS` with four data words and
     /// one cap, the root; `None` for any other reply.
     #[must_use]
     pub fn from_reply(reply: &IpcMessage) -> Option<(Self, u64)>
     {
         match (reply.label, reply.words(), reply.caps())
         {
-            (viewd_errors::SUCCESS, &[apps, commands, refused], &[root]) => Some((
+            (viewd_errors::SUCCESS, &[apps, commands, refused, sequence], &[root]) => Some((
                 Self {
                     apps,
                     commands,
                     refused,
+                    sequence,
                 },
                 root,
             )),
@@ -1342,7 +1403,7 @@ mod tests
         assert_eq!(admit(&walk, node_badge()), Ok(ViewOp::Lookup));
         assert_eq!(admit(&walk, SESSIOND_BADGE), Err(Refusal::WrongKind));
         assert_eq!(admit(&walk, RESOLVER_BADGE), Err(Refusal::WrongKind));
-        let init = init_message(&InitRequest::new(0, &[], [5, 6], None).unwrap());
+        let init = init_message(&InitRequest::new(0, &[], [5, 6], None, None).unwrap());
         assert_eq!(admit(&init, SESSIOND_BADGE), Ok(ViewOp::Init));
         assert_eq!(admit(&init, node_badge()), Err(Refusal::WrongKind));
         assert_eq!(admit(&init, RESOLVER_BADGE), Err(Refusal::WrongKind));
@@ -1381,7 +1442,8 @@ mod tests
     const CHARGES: [u64; 2] = [5, 6];
 
     // Defect caught: an INIT whose decode loses a set, reorders the sets,
-    // drops a charge handle or the owner root, or reads a flag it does not
+    // drops a charge handle, the owner root, or the machine set's handle or
+    // mark, takes the handle for the owner root, or reads a flag it does not
     // define.
     #[test]
     fn an_init_reads_back_as_built()
@@ -1391,18 +1453,26 @@ mod tests
             b"/system/tests/apps/fixtures.set",
             b"/system/tests/apps/composition.set",
         ];
-        for (flags, owner) in [
-            (VIEW_SYSTEM | VIEW_PROGRAMS, None),
-            (VIEW_SYSTEM | VIEW_PROGRAMS, Some(41)),
-            (VIEW_OWNER_IN_MEMORY, None),
+        let machine = MachineSet {
+            handle: 43,
+            mark: 7,
+        };
+        for (flags, owner, machine) in [
+            (VIEW_SYSTEM | VIEW_PROGRAMS, None, None),
+            (VIEW_SYSTEM | VIEW_PROGRAMS, Some(41), None),
+            (VIEW_OWNER_IN_MEMORY, None, None),
+            (VIEW_MACHINE_SET, None, Some(machine)),
+            (VIEW_MACHINE_SET | VIEW_SYSTEM, Some(41), Some(machine)),
+            (VIEW_MACHINE_SET | VIEW_OWNER_IN_MEMORY, None, Some(machine)),
         ]
         {
-            let request = InitRequest::new(flags, &sets, CHARGES, owner).unwrap();
+            let request = InitRequest::new(flags, &sets, CHARGES, owner, machine).unwrap();
             let read = decode(&init_message(&request), SESSIOND_BADGE, |read| {
                 read == request
                     && read.sets().eq(sets.iter().copied())
                     && read.charges == CHARGES
                     && read.owner_root == owner
+                    && read.machine == machine
             });
             assert_eq!(read, Some(Ok(true)));
         }
@@ -1425,7 +1495,7 @@ mod tests
     {
         let invalid = Some(Err(viewd_errors::INVALID_ARGUMENT));
         let decode = |msg: &IpcMessage| decode(msg, SESSIOND_BADGE, |_| ());
-        assert_eq!(decode(&init_with(&[8, 0], &CHARGES)), invalid);
+        assert_eq!(decode(&init_with(&[16, 0], &CHARGES)), invalid);
         assert_eq!(
             decode(&init_with(&[0, SETS_MAX as u64 + 1], &CHARGES)),
             invalid
@@ -1436,7 +1506,7 @@ mod tests
             decode(&init_with(&[0, 1, SET_PATH_MAX as u64 + 1], &CHARGES)),
             invalid
         );
-        let request = InitRequest::new(0, &[b"/a.set"], CHARGES, None).unwrap();
+        let request = InitRequest::new(0, &[b"/a.set"], CHARGES, None, None).unwrap();
         let built = init_message(&request);
         assert_eq!(decode(&built), Some(Ok(())));
         let mut trailing = built.words().to_vec();
@@ -1450,12 +1520,44 @@ mod tests
         let in_memory = [VIEW_OWNER_IN_MEMORY, 0];
         assert_eq!(decode(&init_with(&in_memory, &CHARGES)), Some(Ok(())));
         assert_eq!(decode(&init_with(&in_memory, &[5, 6, 41])), invalid);
-        assert!(InitRequest::new(VIEW_OWNER_IN_MEMORY, &[], CHARGES, Some(41)).is_none());
-        assert!(InitRequest::new(8, &[], CHARGES, None).is_none());
-        assert!(InitRequest::new(0, &[b""], CHARGES, None).is_none());
-        assert!(InitRequest::new(0, &[&[b'a'; SET_PATH_MAX + 1]], CHARGES, None).is_none());
+        assert!(InitRequest::new(VIEW_OWNER_IN_MEMORY, &[], CHARGES, Some(41), None).is_none());
+        assert!(InitRequest::new(16, &[], CHARGES, None, None).is_none());
+        let machine = Some(MachineSet {
+            handle: 43,
+            mark: 7,
+        });
+        assert!(InitRequest::new(VIEW_MACHINE_SET, &[], CHARGES, None, None).is_none());
+        assert!(InitRequest::new(0, &[], CHARGES, None, machine).is_none());
+        // The machine set's mark is data[2]; its handle the last cap.
+        let flagged = [VIEW_MACHINE_SET, 0];
+        assert_eq!(decode(&init_with(&flagged, &CHARGES)), invalid);
+        assert_eq!(
+            decode(&init_with(&[VIEW_MACHINE_SET, 0, 7], &CHARGES)),
+            invalid
+        );
+        assert_eq!(
+            decode(&init_with(&[VIEW_MACHINE_SET, 0, 7], &[5, 6, 43])),
+            Some(Ok(()))
+        );
+        assert_eq!(decode(&init_with(&[0, 0], &[5, 6, 41, 43])), invalid);
+        assert_eq!(
+            decode(&init_with(
+                &[VIEW_MACHINE_SET | VIEW_OWNER_IN_MEMORY, 0, 7],
+                &[5, 6, 41, 43]
+            )),
+            invalid
+        );
+        assert!(InitRequest::new(0, &[b""], CHARGES, None, None).is_none());
+        assert!(InitRequest::new(0, &[&[b'a'; SET_PATH_MAX + 1]], CHARGES, None, None).is_none());
         assert!(
-            InitRequest::new(0, &[b"/a.set".as_slice(); SETS_MAX + 1], CHARGES, None).is_none()
+            InitRequest::new(
+                0,
+                &[b"/a.set".as_slice(); SETS_MAX + 1],
+                CHARGES,
+                None,
+                None
+            )
+            .is_none()
         );
     }
 
@@ -1766,7 +1868,8 @@ mod tests
         );
     }
 
-    // Defect caught: an INIT reply read with a missing root or count.
+    // Defect caught: an INIT reply read with a missing root, count or
+    // machine-set sequence.
     #[test]
     fn an_init_answer_reads_back()
     {
@@ -1774,6 +1877,7 @@ mod tests
             apps: 3,
             commands: 5,
             refused: 1,
+            sequence: 9,
         };
         assert_eq!(InitAnswer::from_reply(&answer.reply(9)), Some((answer, 9)));
         assert_eq!(

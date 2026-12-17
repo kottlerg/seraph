@@ -595,7 +595,17 @@ impl Session
     /// `data[0]`.
     pub(super) fn try_open(operator: u64, phase: &str) -> Result<Self, (u64, u64)>
     {
-        Self::try_open_under(operator, nonce(operator, phase), OPERATOR_PROFILE, phase)
+        Self::try_open_profile(operator, OPERATOR_PROFILE, phase)
+    }
+
+    /// [`Self::try_open`], of the profile `profile`.
+    pub(super) fn try_open_profile(
+        operator: u64,
+        profile: &[u8],
+        phase: &str,
+    ) -> Result<Self, (u64, u64)>
+    {
+        Self::try_open_under(operator, nonce(operator, phase), profile, phase)
     }
 
     /// [`Self::open_under`], an `OPEN_SESSION` refusal returned: its label

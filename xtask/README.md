@@ -358,14 +358,20 @@ under an identity without them prints that it writes the fixtures set without th
 The test statement (`src/apps/statements.rs`, `svctest_fixtures::statements`) is written beside
 the test sets when the identity holds the machine test root (§ Signing): a provisioning statement
 under `/data/machine/config/` ([docs/signing.md](../docs/signing.md) § Scopes) whose index, of
-`sequence` 1, names `apps.set` and `trust/machine-test`, each file signed in the
+`sequence` 2, names `apps.set` and `trust/machine-test`, each file signed in the
 machine-configuration role under its install path; the trust file holds the machine test root,
-labelled `machine test root`, for the app role; the machine set holds one app,
-`test.seraph.machine`, whose seal the machine test root signs directly, in the machine store
+labelled `machine test root`, for the app role; the machine set, of `sequence` 2, holds one app,
+`test.seraph.machine`, whose seal the machine test root signs directly, with an entry of the
+`program-modes` fixture and a hidden `leader` entry of the leader fixture, in the machine store
 `/data/machine/apps/`, so procmgr creates it only in a tree whose anchor set holds the trust file.
-Under `/system/tests/statements/` the pack writes the statements procmgr refuses: `unsigned/`, an
-index with no signature, and `bad-usage/`, a statement whose trust file's root holds the data role
-beside the app role. svctest's `procmgr_trust` phase opens them
+The pack writes it only when the sysroot installs both programs. It writes the same machine set
+signed as an image set at `/data/machine/apps.set`, in the configuration role, which the
+`machine-unadmitted` profile names. Under `/system/tests/statements/` it writes the statements
+procmgr refuses, `unsigned/`, an index with no signature, and `bad-usage/`, a statement whose trust
+file's root holds the data role beside the app role, and `older/`, the test statement of
+`sequence` 1 with a machine set of `sequence` 1, its files signed under the install paths of
+`/data/machine/config/`. svctest's `procmgr_trust` phase opens the refused statements, and its
+`session_trust` phase puts `older/` and `unsigned/` in place of the test statement
 ([services/svctest/README.md](../services/svctest/README.md) § Fixtures).
 
 ---
@@ -840,8 +846,9 @@ fixture keys, as a generated one always does (§ Apps and sets); and the leader 
 of the library app (`test_sets::BROKEN_LIBRARIES`) must show exactly the one fault it is made with:
 the changed copy a changed file, the short and the long copies a length, the unnamed copy a file its
 seal does not name, and the node and no-tree copies a tree file. The test statement's machine set,
-`/data/machine/config/apps.set`, is checked against the machine store as a set without refusal
-fixtures, where the pack wrote it. It fails naming every set, row and file judged otherwise.
+`/data/machine/config/apps.set`, and its copy signed as an image set, `/data/machine/apps.set`,
+are each checked against the machine store as a set without refusal fixtures, where the pack wrote
+them. It fails naming every set, row and file judged otherwise.
 
 It then makes the check every pack makes of the ESP it composes (`src/esp.rs`), of the image this
 time ([docs/boot-media.md](../docs/boot-media.md) § The ESP): the bootloader at both of its paths
@@ -910,7 +917,12 @@ and the autostarted terminal's `terminal.svc` by name, and stage sessiond's test
 and image policy (`system/config/sessiond/tests/`, whose profiles name the fixture
 `/system/tests/fixtures/programs/leader` as the session leader) over the image's, so a later
 `--repack-only` keeps the
-composition and the boot runs no program.
+composition and the boot runs no program. In a sysroot that stages the svctest boot, the sign
+writes into that image policy, before it signs the configuration trees, the lines that admit the
+test statement when the pack writes it (§ Apps and sets): `machine-config = admit` and the pin of
+the build's root, which signs the statement, and `machine-config.trust = 1`
+(`svctest_stage::write_machine_admit`); the policy in the tree carries neither, since the pin is the
+build identity's, and a sign whose pack writes no statement drops them.
 
 Example — stage `svctest` as the canonical cells do and run it (`--repack-only` keeps the staging;
 a plain repack would restore the removed recipes):

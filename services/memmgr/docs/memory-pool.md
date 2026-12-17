@@ -842,7 +842,9 @@ that ends the turn, § Receive loop), a demand fault's write and map of its run 
 takes a run back (§ Demand faults), a restore's fill and map of an evicted chunk's runs, for a
 fault, a `MAKE_RESIDENT` or a `SWAP_RESTORE` (§ Eviction, States), a `SWAP_RESTORE`'s move to the
 chunk's process's stripe and its open of the slot's bytes (§ Disk tier, Read-back), a grant's zero
-(A grant's zero, below), and a cache refill's split (§ Per-CPU caches); each retake of G starts a
+(A grant's zero, below), a cache refill's split (§ Per-CPU caches), and a `PROCESS_DIED` call's
+revokes of the grants its process took through a charge-only node handle (§ Reclamation); each
+retake of G starts a
 new section (§ Receive loop, Sections of G), and another thread's section can run between two of
 them. G is never held across a receive, a reply, a wait, a sleep or a yield. A Notification send,
 which never blocks, is made under G: a limit event, a pressure signal, the compression worker's
@@ -873,7 +875,10 @@ badge names the faulting process.
 A thread takes its request's stripe before G and holds it until the request's reply is settled:
 delivered, or its undo run (§ Receive loop, A reply not delivered). A grant drops it, with G, for
 its zero, before the grant has any effect on a record, and takes it again after (A grant's zero,
-below). The order is stripe, then G; a
+below). A `PROCESS_DIED` call drops it, with G, for its revokes, once it has marked each grant it
+revokes as being revoked, takes it again after, and looks the dying record up again: another
+`PROCESS_DIED` call for the process may run meanwhile, revokes no marked grant again, takes none
+back, and answers `TEARDOWN_WAIT` (§ Reclamation). The order is stripe, then G; a
 thread holds at most one stripe and takes none while it holds G. So no other request acting for
 that process, a fault of another of its threads or procmgr's teardown of it, runs between a
 request's effect and its undo; requests for other processes, eviction and the disk tier's labels
@@ -886,9 +891,9 @@ which looks neither up again (§ Demand faults). A `SWAP_RESTORE` arrives on the
 stripe and acts on another process's chunk: once it has resolved the chunk under G, it releases G,
 drops the swap service's stripe, takes the chunk's process's, and holds that one until its reply is
 settled (§ Disk tier, Read-back). A thread takes a stripe only at its turn's start, at that switch,
-and after a grant's zero, each with G released and no stripe held (`switch_stripe` drops the
-stripe held before it takes the next, `release_turn_for` before the zero), so the order holds by
-construction.
+and after a grant's zero or a `PROCESS_DIED` call's revokes, each with G released and no stripe
+held (`switch_stripe` drops the stripe held before it takes the next, `release_turn_for` before
+the zero or the revokes), so the order holds by construction.
 
 memmgr holds G shared for one path alone, the common demand fault (§ Demand faults), and exclusively
 for everything else. A shared holder reads any ledger state and writes two kinds of it. The first is
@@ -1421,7 +1426,8 @@ one receive's return to the next receive, in this order:
    releases G for its run's write and map (§ Demand faults), a restore of an evicted chunk, for a
    fault, a `MAKE_RESIDENT` or a `SWAP_RESTORE`, for its runs' fill and map (§ Eviction, States),
    and a `SWAP_RESTORE` for its move to the chunk's process's stripe and its open of the slot's
-   bytes (§ Disk tier, Read-back).
+   bytes (§ Disk tier, Read-back), and a `PROCESS_DIED` releases G and its stripe for its revokes
+   (§ Reclamation).
 2. **Retire.** The memory object the request queued, one at most, retires whole before the reply,
    with G held from the request's handling on: its frames retire (§ Memory objects, Release), at
    most `SEAL_OBJECT_MAX_GRANTS` (63) of them, so no later request finds them charged. An object a
@@ -1457,7 +1463,8 @@ releases G in the middle of it: to send a reply alone, for a grant's zero (§ Co
 zero), with its stripe, for a demand fault's write, map or unmap of its run (§ Demand faults), for
 a restore's fill and map of an evicted chunk's runs (§ Eviction, States), for a `SWAP_RESTORE`'s
 move to the chunk's process's stripe and its open of the slot's bytes (§ Disk tier, Read-back), or
-for a cache refill's split (§ Per-CPU caches). The limit event of
+for a cache refill's split (§ Per-CPU caches), or, with its stripe, for a `PROCESS_DIED` call's
+revokes (§ Reclamation). The limit event of
 each node a section's charges marked is sent at the end of that section, before G is released (§
 Distribution policy), so a charge's event goes out before another thread's section can run. A
 shared hold is no section: a fault served under one sends its chain's limit events under it. A
@@ -1626,7 +1633,8 @@ quiescent joins the free pool (and the failed selection runs once more), and eac
 to the back of the list, so successive rechecks visit every run. Only the first of these in a
 section of G rechecks; later ones in the same section find the recheck done. A section starts each
 time a receive thread takes G: for the message's handling, if any, again after each release of G
-within the turn (a reply sent alone, a demand fault's write, map or unmap, a cache refill's split),
+within the turn (a reply sent alone, a demand fault's write, map or unmap, a cache refill's split,
+a teardown's revokes),
 and for the `CSpace` top-up before the next receive (§ Receive loop, Sections of G). A handler's
 recheck at entry therefore always runs, and so does the top-up's before a failed receive's retry,
 which is what refills a spent receive reserve. One recheck checks at most `DEFERRED_RECHECK_BATCH`
@@ -1646,6 +1654,21 @@ the grantee made and handed out included, since the grantee's `CSpace` teardown 
 derivation under the intermediary, and among them a driver whose device may still write the frame.
 The frame waits instead, until its holder drops the capability.
 
+The one exception is a grant charged through a charge-only node handle (`REQUEST_CHARGE_NODE` with a
+handle of `NODE_CHARGE_ONLY` rights, [`ipc-interface.md`](ipc-interface.md#node-handles) § Node
+Handles). Its holder took the page on the node owner's behalf, as a session's server takes a page
+for the session, and a copy it handed out is authority that ends with the holder: the view
+service's ring page of a FIFO, lent to both of the FIFO's ends, is one. At the holder's death
+memmgr revokes the derivations of each such grant's intermediary before the teardown takes the
+grant back (step 3 below), so every copy dies with the holder, and the frame, once no mapping of it
+remains, joins the free pool rather than the deferred list. A mapping made before the revoke
+outlives it, as every mapping does, and keeps the frame deferred until it goes. A grant on the
+holder's own account, or
+charged through a full node handle, a node its holder made or was handed whole, is never revoked,
+so a driver's frames and a filesystem driver's cache slots wait for their holders as above. The
+revoke comes before the take-back: made after it, it could reach the run once pooled and granted
+again, and cut its next grantee's grant.
+
 On `PROCESS_DIED(badge)` from procmgr, which procmgr holds back for a started
 `CREATE_DMA_HOLD` process until its creator releases it, the frames staying on
 the record until then (see [`ipc-interface.md`](ipc-interface.md#label-4-process_died)
@@ -1656,14 +1679,24 @@ the record until then (see [`ipc-interface.md`](ipc-interface.md#label-4-process
    record's pressure registration and delete the cap it carried ([Memory
    pressure](#memory-pressure)). The cap keeps the process's Notification, and
    the frame it was retyped from, alive, so it goes before the reclaim: the
-   frame then passes the quiescence check of step 3 instead of waiting on the
+   frame then passes the quiescence check of step 4 instead of waiting on the
    deferred list. The mark is a bit of the record's region-id word; from then
    on no lookup but the teardown's finds the record, or a node handle state it
    owns, so a request naming the badge or such a state finds nothing, as once
    the record is gone, while the badge stays in the index, so no registration
    draws it again before the record is gone.
 2. Recheck the deferred list.
-3. Run one batch of at most `TEARDOWN_STEPS` (64) steps, beginning none once
+3. Revoke the derivations of each grant charged through a charge-only node handle among the first
+   `TEARDOWN_STEPS` (64) frames of the record's frame list, the frames the batch can reach, each
+   revoke made whole (`cap_revoke` repeated while it reports `Interrupted`), and then mark each
+   grant revoked; a revoke the kernel refuses is marked too, and the quiescence check keeps its
+   frame deferred while a derivation remains. Each grant is marked as being revoked under G first,
+   and the revokes run with neither G nor the dead process's stripe held, as a grant's zero does
+   (§ Concurrency): each lasts as long as the grant's lendees made its derivations, which they, not
+   memmgr, bound, so no other turn waits on it. Meanwhile no other call revokes a marked grant
+   again or takes it back: a call whose batch reaches it ends the batch and answers
+   `TEARDOWN_WAIT`.
+4. Run one batch of at most `TEARDOWN_STEPS` (64) steps, beginning none once
    the batch's quiescence checks have read `TEARDOWN_WINDOWS` (256)
    mapping-count windows; the step that reads the last is made whole. Each
    step takes the head of one of the record's lists, or the lowest-based
@@ -1675,7 +1708,9 @@ the record until then (see [`ipc-interface.md`](ipc-interface.md#label-4-process
      owns, released ([Memory objects](#memory-objects));
    - a limit registration it made, or its donation-end registration, with its
      cap deleted;
-   - a frame of its frame list, with its grant link;
+   - a frame of its frame list, with its grant link; a grant that owes a revoke not yet made, or
+     whose revoke another call is making, ends the batch before its step, so no grant is taken back
+     before its revoke;
    - a link left in its grant tree, of a grant sealed into an object that has
      not retired;
    - the highest leaf of its first region's chunk table, its chunk taken back
@@ -1699,8 +1734,9 @@ the record until then (see [`ipc-interface.md`](ipc-interface.md#label-4-process
    step retires that object whole ([Memory objects](#memory-objects)), so
    the frames of a process's objects are back by the reply that ends its
    teardown.
-4. Reply `TEARDOWN_MORE` while the record is left with more to take back,
-   `TEARDOWN_WAIT` while it is left holding nothing but grants being zeroed,
+5. Reply `TEARDOWN_MORE` while the record is left with more to take back,
+   `TEARDOWN_WAIT` while it is left holding nothing but grants being zeroed, or while another
+   call's revoke of the grant at the head of its frame list runs,
    and `0` once it is gone or when the badge names no record, live or dying:
    the death notification is idempotent. procmgr calls again until the reply
    is `0`, after a pause when it is `TEARDOWN_WAIT`.

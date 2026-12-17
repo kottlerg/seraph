@@ -37,7 +37,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| The machine store and the machine set (§ The machine's tree) | #2147 |
 | `/programs` removed (§ Today, § Session view) | #2151 |
 | Spaces, and machine-profile and space owners found and recorded in the owner registry (§ Owners) | #2156 |
 | A launched job's own `/scratch` (§ Session view, § Launch view) | #2144 |
@@ -55,23 +54,28 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 ## Today
 
-The root filesystem holds `/system`, with `kernel` (the kernel and the bootloader), `services` (with
-`drivers/` and `fs/`), `apps` (the image store, empty), `config` (with the image set, `apps.set`, of
-no app) and `tests`, `/programs`, and `/data/machine`, as the image stages them ([Build
-System](build-system.md) § Build Output: the Sysroot). vfsd mounts the ESP at `/esp` and the boot
-disk's `SERAPH_DATA` partition at `/data/owners`, each best-effort, and `/data/owners` is an empty
-directory, never the root filesystem's, when the partition is absent ([Storage](storage.md) § GPT
-Role-GUID Discovery). Logs are written under `/data/machine/log`, cores under `/data/machine/crash`,
-and a service whose recipe sets `state = yes` keeps its state in `/data/machine/state/<service>/`. A
-session's leader's root is its session view (§ Session view), which its view service composes:
-`/apps`, `/commands`, `/files` and `/settings`, `/temp`, `/runtime` and the leader's `/scratch`, a
-read-only `/programs` while the leader is a program, and a read-only `/system` for a profile that
-sets `view_system` ([Session Supervision](session-supervision.md) § Today); an app leader's holds
-its own `/self`, and its container and groups as its entry declares. `/temp`, `/runtime` and
-`/scratch` are trees in the view service's memory, charged to the session's nodes, as is the owner
-storage of a profile with `persist = none` (§ Owners;
-[services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md)). `/apps/<identifier>` is the app's
-tree, the files its seal lists, which the view service serves read-only from the app's store
+The root filesystem holds `/system`, with `kernel` (the kernel and the bootloader), `services`
+(with `drivers/` and `fs/`), `apps` (the image store, empty), `config` (with the image set,
+`apps.set`, of no app) and `tests`, `/programs`, and `/data/machine`, as the image
+stages them ([Build System](build-system.md) § Build Output: the Sysroot). vfsd mounts the ESP at
+`/esp` and the boot disk's `SERAPH_DATA` partition at `/data/owners`, each best-effort, and
+`/data/owners` is an empty directory, never the root filesystem's, when the partition is absent
+([Storage](storage.md) § GPT Role-GUID Discovery). Logs are written under `/data/machine/log`,
+cores under `/data/machine/crash`, and a service whose recipe sets `state = yes` keeps its state
+in `/data/machine/state/<service>/`. A provisioning statement, where a machine has one, lies in
+`/data/machine/config/`, and the machine store its machine set names in `/data/machine/apps/`; an
+image that holds the test features carries the test statement there, with the machine set signed as
+an image set at `/data/machine/apps.set`, which a services-layer profile names (§ The machine's
+tree). A session's leader's root is its session view (§ Session view),
+which its view service composes: `/apps`, `/commands`, `/files` and `/settings`, `/temp`,
+`/runtime` and the leader's `/scratch`, a read-only `/programs` while the leader is a program,
+and a read-only `/system` for a profile that sets `view_system`
+([Session Supervision](session-supervision.md) § Today); an app leader's holds its own `/self`,
+and its container and groups as its entry declares. `/temp`, `/runtime` and `/scratch` are
+trees in the view service's memory, charged to the session's nodes, as is the owner storage of a
+profile with `persist = none` (§ Owners;
+[services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md)). `/apps/<identifier>` is the
+app's tree, the files its seal lists, which the view service serves read-only from the app's store
 directory, every block a reader reads checked against the seal first
 ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md)). sessiond derives each image
 profile's owner and reads the owner registry at start, which no owner is recorded in yet. vfsd makes
@@ -125,6 +129,7 @@ vfsd's root, which no session's view holds whole:
 | `/system/tests/` | the harnesses, testers and fixtures, and, in an image that holds test features (a services-layer image or a test image), the test sets of its layer and the layers below, with their stores ([Testing](testing.md#harnesses-in-sessions) § Harnesses in sessions) | the updater |
 | `/data/machine/config/` | the provisioning statement: its index, `trust/`, machine profiles and grants, and the machine set (`apps.set`) | written off the machine, or (design intent, [#1416](https://github.com/kottlerg/seraph/issues/1416)) on it by its local signer, signed in the machine-configuration role |
 | `/data/machine/apps/` | the machine store | the updater |
+| `/data/machine/apps.set` | in an image that holds test features, the test statement's machine set signed as an image set, which a services-layer profile names ([Testing](testing.md#harnesses-in-sessions) § Harnesses in sessions) | the updater |
 | `/data/machine/state/<service>/` | a service's state, the directory its recipe's `state` field names | that service |
 | `/data/machine/log/` | persisted log records | logdisk |
 | `/data/machine/crash/` | cores (crash blocks go to the system log through logd) | crashd |

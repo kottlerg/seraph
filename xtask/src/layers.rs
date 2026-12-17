@@ -558,6 +558,13 @@ pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
         "the machine store of the test statement's machine app",
     ),
     (
+        "data/machine/apps.set",
+        Layer::Services,
+        Role::Test,
+        "the test statement's machine set signed as an image set, which a services-layer \
+         profile names",
+    ),
+    (
         "data/machine/state/crasher-boot/",
         Layer::Services,
         Role::Test,

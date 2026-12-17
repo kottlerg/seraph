@@ -25,6 +25,7 @@
 
 mod driver;
 mod headroom;
+mod lock;
 mod partition;
 mod restart;
 mod role_guids;
@@ -34,12 +35,13 @@ mod worker;
 mod worker_pool;
 
 use std::os::seraph::startup_info;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
 
 use ipc::serve::{Reply, next_request};
 use ipc::vfsd_labels::SessionId;
 use ipc::{IpcMessage, blk_labels, ns_labels};
+use lock::Locked;
 use namespace_protocol::{GateError, NsError, gate, relay_rights_word};
 use root_backend::{Mount, VfsdRootBackend};
 use worker_pool::WorkerPool;
@@ -448,15 +450,15 @@ fn main() -> !
     let boot_module_cap = caps.fatfs_module_cap;
     let runtime: &'static VfsdRuntime = Box::leak(Box::new(VfsdRuntime {
         caps,
-        discovery: Mutex::new(discovery),
-        disks: Mutex::new(disks),
+        discovery: Locked::new(discovery),
+        disks: Locked::new(disks),
         watch,
         pool,
-        boot_module_cap: Mutex::new(boot_module_cap),
+        boot_module_cap: Locked::new(boot_module_cap),
         namespace_ep,
         system_root_cap,
-        root_backend: Mutex::new(tree),
-        swap: Mutex::new(swap::SwapPartition::new()),
+        root_backend: Locked::new(tree),
+        swap: Locked::new(swap::SwapPartition::new()),
         boot_disk,
         statement: OnceLock::new(),
         sessions,
@@ -518,7 +520,7 @@ pub struct VfsdRuntime
     /// Disk discovery's state: the next ordinal to query and the GPT scratch
     /// page. Held across a whole discovery, so one runs at a time; taken
     /// before `disks`, never after it.
-    pub discovery: Mutex<partition::Discovery>,
+    pub discovery: Locked<partition::Discovery>,
     /// Every block device devmgr served vfsd, each with its whole-disk cap
     /// and its used GPT partition entries, in the order found: at startup,
     /// then by the discovery before each runtime role lookup (`find_partition`
@@ -526,13 +528,13 @@ pub struct VfsdRuntime
     /// withdrew stays, marked removed, so a mount record's disk index keeps
     /// naming it. Held only across reads and updates of the table, never
     /// across IPC, and never together with `root_backend`.
-    pub disks: Mutex<Vec<partition::Disk>>,
+    pub disks: Locked<Vec<partition::Disk>>,
     /// The wait set the watch thread waits on (`watch::WatchSet`).
     pub watch: watch::WatchSet,
     pub pool: WorkerPool,
     /// Boot-module fatfs cap consumed (and zeroed) by the very first MOUNT.
-    /// Mutex-guarded because that MOUNT may land on any handler thread.
-    pub boot_module_cap: Mutex<u64>,
+    /// Locked because that MOUNT may land on any handler thread.
+    pub boot_module_cap: Locked<u64>,
     /// Un-badged SEND on vfsd's own namespace endpoint. Source of every
     /// node cap minted on the synthetic root (the system-root cap and
     /// any descendants that resolve to vfsd-local nodes — currently
@@ -547,12 +549,12 @@ pub struct VfsdRuntime
     /// Synthetic system-root backend. Service handlers append entries
     /// on each successful MOUNT; the namespace dispatcher reads on each
     /// `NS_*` request.
-    pub root_backend: Mutex<VfsdRootBackend>,
+    pub root_backend: Locked<VfsdRootBackend>,
     /// The partition cap of the swap partition's current grant, which each
     /// `GET_SWAP_PARTITION` cuts off and registers anew. The lock is held
     /// across a whole hand-out, so one request's registration and another's
     /// cut-off never interleave.
-    pub swap: Mutex<swap::SwapPartition>,
+    pub swap: Locked<swap::SwapPartition>,
     /// The disk the firmware booted from, identified once at startup
     /// ([`identify_boot_disk`]); `None` when there is none, and then no
     /// role resolves on any disk. A disk index in `disks`, which keeps a
@@ -599,9 +601,9 @@ pub struct BootDisk
 /// successful root `MOUNT` then auto-mounts `/esp` and the data paths
 /// through `auto_mount_role` ([`after_root_mount`]); all of them reach `do_mount_internal`, which
 /// mutates shared runtime state under the `VfsdRuntime` mutexes:
-/// - `rt.boot_module_cap` — Mutex; swapped to zero by the first mount
+/// - `rt.boot_module_cap` — `Locked`; swapped to zero by the first mount
 ///   that reaches the driver spawn, whether or not it succeeds.
-/// - `rt.root_backend` — Mutex; the synthetic-root tree's only
+/// - `rt.root_backend` — `Locked`; the synthetic-root tree's only
 ///   mutator. `VfsdRootBackend::can_install` and
 ///   `VfsdRootBackend::install` reject an already-terminal entry, so
 ///   two concurrent MOUNTs targeting the same path serialise on the
@@ -617,16 +619,18 @@ pub struct BootDisk
 ///   remover or restarter takes the mount's death queue out of the watch set
 ///   in the hold that begins the removal or the restart (the claim rule of
 ///   `watch`).
-/// - `rt.discovery` — Mutex; held across a discovery of new disks, a
+/// - `rt.discovery` — `Locked`; held across a discovery of new disks, a
 ///   `MOUNT`'s or a `GET_SWAP_PARTITION`'s, so one runs at a time.
-/// - `rt.disks` — Mutex; held only across reads and updates of the disk
+/// - `rt.disks` — `Locked`; held only across reads and updates of the disk
 ///   table, taken after `rt.discovery` when both are, and never together
 ///   with `rt.root_backend`.
 ///
 /// No `do_mount`- or `do_unmount`-touched state is shared without one of
-/// these locks. `GET_SWAP_PARTITION` holds `rt.swap` across a hand-out;
-/// each runs a discovery while it holds it, taking `rt.discovery` and then
-/// `rt.disks`, and nothing takes `rt.swap` while it holds either.
+/// these locks. Each is taken with a hold of the thread's log lines, sent
+/// once the lock is released (`lock`). `GET_SWAP_PARTITION` holds
+/// `rt.swap` across a hand-out; each runs a discovery while it holds it,
+/// taking `rt.discovery` and then `rt.disks`, and nothing takes `rt.swap`
+/// while it holds either.
 fn service_loop(rt: &'static VfsdRuntime) -> !
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -842,10 +846,7 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
             continue;
         }
 
-        let mut backend = rt
-            .root_backend
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut backend = rt.root_backend.lock();
         // rt.namespace_ep is the un-badged source for child caps minted by
         // the protocol crate's `cap_derive_badge` calls.
         namespace_protocol::dispatch_request(&mut *backend, &recv, rt.namespace_ep, &mut reply);
@@ -935,10 +936,7 @@ fn try_forward_lookup_fallthrough(
     // driver answers it `InvalidName` as the local dispatch would.
     let first = path.split(|&b| b == b'/').next().unwrap_or(path);
 
-    let backend = rt
-        .root_backend
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let backend = rt.root_backend.lock();
     let Some(parent_idx) = backend.resolve(parent)
     else
     {
@@ -1083,10 +1081,7 @@ fn try_forward_readdir_fallthrough(
         return true;
     };
 
-    let backend = rt
-        .root_backend
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let backend = rt.root_backend.lock();
     let Some(parent_idx) = backend.resolve(dir)
     else
     {
@@ -1151,10 +1146,7 @@ fn try_forward_readdir_fallthrough(
             return true;
         };
         let shadowed = {
-            let backend = rt
-                .root_backend
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let backend = rt.root_backend.lock();
             backend.has_local_child(parent_idx, name) || backend.relay_refused(parent_idx, name)
         };
         if !shadowed
@@ -1190,12 +1182,7 @@ fn try_forward_readdir_fallthrough(
 /// receiving a system-root cap that resolves against an empty root.
 fn handle_get_system_root_cap(rt: &VfsdRuntime, reply: &mut Reply)
 {
-    if rt
-        .root_backend
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .root_mount_cap()
-        == 0
+    if rt.root_backend.lock().root_mount_cap() == 0
     {
         std::os::seraph::log!(warn: "GET_SYSTEM_ROOT_CAP rejected: root not mounted");
         reply.set_status(ipc::vfsd_errors::NO_MOUNT);
@@ -1295,11 +1282,7 @@ impl swap::SwapOps for SwapIo<'_>
 /// replies [`vfsd_errors::IO_ERROR`].
 fn handle_get_swap_partition(ipc_buf: *mut u64, rt: &VfsdRuntime, reply: &mut Reply)
 {
-    let handed = rt
-        .swap
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .hand_out(&mut SwapIo { rt, ipc_buf });
+    let handed = rt.swap.lock().hand_out(&mut SwapIo { rt, ipc_buf });
     let answer = match handed
     {
         Ok(cap) => IpcMessage::builder(ipc::vfsd_errors::SUCCESS)
@@ -1482,7 +1465,7 @@ fn resolve_role(
     let named = want
         .named(rt.statement())
         .map(|entry| (entry.disk, entry.guid));
-    let disks = rt.disks.lock().unwrap_or_else(PoisonError::into_inner);
+    let disks = rt.disks.lock();
     let on_boot = disks
         .get(boot.index)
         .map_or(&[][..], |d| d.partitions.as_slice());
@@ -1757,16 +1740,9 @@ fn decline_root_disk_restart(rt: &VfsdRuntime, ipc_buf: *mut u64)
     let disk = rt
         .root_backend
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
         .mounted(watch::ROOT_NODE)
         .map(|m| m.disk);
-    let ordinal = disk.and_then(|disk| {
-        rt.disks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(disk)
-            .map(|d| d.ordinal)
-    });
+    let ordinal = disk.and_then(|disk| rt.disks.lock().get(disk).map(|d| d.ordinal));
     let Some(ordinal) = ordinal
     else
     {
@@ -1963,10 +1939,7 @@ enum Force
 fn do_unmount(rt: &VfsdRuntime, ipc_buf: *mut u64, path: &[u8], force: Force) -> IpcMessage
 {
     let begun = {
-        let mut backend = rt
-            .root_backend
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut backend = rt.root_backend.lock();
         backend
             .find(path)
             .ok_or(root_backend::UnmountError::NotMounted)
@@ -1995,15 +1968,8 @@ fn do_unmount(rt: &VfsdRuntime, ipc_buf: *mut u64, path: &[u8], force: Force) ->
         {
             // Only this request began the node's unmount, and only it ends
             // the unmount, so the restore finds it under way.
-            let restored = watch::restore_claim(
-                rt,
-                &mut rt
-                    .root_backend
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner),
-                idx,
-                mount.death_queue,
-            );
+            let restored =
+                watch::restore_claim(rt, &mut rt.root_backend.lock(), idx, mount.death_queue);
             if !restored
             {
                 std::os::seraph::log!(error: "unmount: the refused unmount was not under way");
@@ -2062,10 +2028,7 @@ fn force_unmount(rt: &VfsdRuntime, idx: u32, mount: &Mount, ipc_buf: *mut u64)
 fn finish_unmount(rt: &VfsdRuntime, idx: u32, ipc_buf: *mut u64)
 {
     let needs_fallthrough = {
-        let mut backend = rt
-            .root_backend
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut backend = rt.root_backend.lock();
         if backend.remove_mount(idx).is_none()
         {
             std::os::seraph::log!(error: "unmount: the finished removal was not under way");
@@ -2299,7 +2262,6 @@ pub(crate) fn held_disk_cap(rt: &VfsdRuntime, disk: usize) -> Option<u64>
 {
     rt.disks
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
         .get(disk)
         .map(|d| d.blk_ep)
         .filter(|&ep| ep != 0)
@@ -2313,7 +2275,7 @@ fn discover_new_disks(rt: &VfsdRuntime, ipc_buf: *mut u64)
     // The discovery lock is held until the new disks are in the table, so a
     // concurrent MOUNT's discovery, which finds none of them, looks them up
     // after they are held.
-    let mut discovery = rt.discovery.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut discovery = rt.discovery.lock();
     let found = discovery.discover(ipc_buf);
     hold_new_disks(rt, discovery, found, ipc_buf);
 }
@@ -2325,7 +2287,7 @@ fn discover_new_disks(rt: &VfsdRuntime, ipc_buf: *mut u64)
 /// its next run.
 fn hold_new_disks(
     rt: &VfsdRuntime,
-    mut discovery: std::sync::MutexGuard<'_, partition::Discovery>,
+    mut discovery: lock::Held<'_, partition::Discovery>,
     found: Vec<partition::Disk>,
     ipc_buf: *mut u64,
 )
@@ -2335,7 +2297,7 @@ fn hold_new_disks(
     {
         return;
     };
-    let mut disks = rt.disks.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut disks = rt.disks.lock();
     let start = disks.len();
     if disks.try_reserve(found.len()).is_err()
     {
@@ -2395,10 +2357,7 @@ fn do_mount_internal(
     // cannot name), and a second mount of a partition a mount holds, before
     // registering a partition or spawning a driver for it.
     let (installable, held) = {
-        let backend = rt
-            .root_backend
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let backend = rt.root_backend.lock();
         (
             backend.can_install(path),
             backend.holds_partition(location.disk, partition_lba),
@@ -2440,10 +2399,7 @@ fn do_mount_internal(
     // only across the swap so other handlers can read it (and observe
     // 0) immediately.
     let module_cap_for_spawn = {
-        let mut bmc = rt
-            .boot_module_cap
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut bmc = rt.boot_module_cap.lock();
         let v = *bmc;
         *bmc = 0;
         v
@@ -2532,10 +2488,7 @@ fn do_mount_internal(
     // fall-through caps after releasing the lock (the walk needs IPC and we
     // must not block other namespace traffic on it).
     let install_result = {
-        let mut backend = rt
-            .root_backend
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut backend = rt.root_backend.lock();
         let mount = Mount {
             cap: install_cap,
             endpoint: fatfs.endpoint,
@@ -2704,10 +2657,7 @@ fn populate_fallthrough_caps(rt: &VfsdRuntime, ipc_buf: *mut u64, intermediates:
     for &node_idx in intermediates
     {
         let (path, root_mount_cap) = {
-            let backend = rt
-                .root_backend
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let backend = rt.root_backend.lock();
             (backend.path_of(node_idx), backend.root_mount_cap())
         };
         let Some(path) = path
@@ -2727,11 +2677,7 @@ fn populate_fallthrough_caps(rt: &VfsdRuntime, ipc_buf: *mut u64, intermediates:
         }
         if let Some(cap) = walk_root_mount_path(root_mount_cap, &path, ipc_buf)
         {
-            let stored = rt
-                .root_backend
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .set_fallthrough_cap(node_idx, cap);
+            let stored = rt.root_backend.lock().set_fallthrough_cap(node_idx, cap);
             if !stored
             {
                 std::os::seraph::log!(

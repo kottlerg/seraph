@@ -33,6 +33,7 @@ vfsd/
 │   │                        # UNMOUNT and GET_SWAP_PARTITION handlers
 │   ├── driver.rs            # Spawning fatfs driver instances
 │   ├── headroom.rs          # vfsd's own `CSpace` held above a low-water mark of slots
+│   ├── lock.rs              # vfsd's state locks, each taken with a hold of the log lines
 │   ├── partition.rs         # Disk and partition discovery: block I/O over the gpt crate
 │   ├── restart.rs           # Restart of a dead fs driver on its own thread
 │   ├── role_guids.rs        # Compile-time arch-conditional root, ESP, data and swap GUIDs
@@ -208,6 +209,16 @@ through partition-scoped block device IPC endpoints derived from the
 whole-disk endpoint of the virtio-blk instance that holds the
 partition. See
 [`docs/storage.md`](../../docs/storage.md).
+
+vfsd makes no log call while it holds a lock its request path needs. A log call can wait on logd for
+`LOG_CALL_TIMEOUT_MS` (5 s) while logd is not receiving, and every request that needs the lock
+would wait as long. Each of vfsd's state locks (the runtime's tree, disk, discovery, swap and
+boot-module locks, and the session locks) is taken with a hold of the thread's log lines
+([runtime/ruststd/README.md](../../runtime/ruststd/README.md#held-log-lines) § Held log lines), in
+`src/lock.rs`. The lock is released before the hold ends, so a line logged under the lock, by
+vfsd or by a crate it calls, is sent once the lock is free. A loss of the root filesystem, which
+ends vfsd under the tree's lock, sends the held lines before the exit. The worker pool's locks,
+each paired with a condition variable, are taken without a hold, and nothing logs under them.
 
 ---
 

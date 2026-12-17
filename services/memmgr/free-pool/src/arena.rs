@@ -578,6 +578,8 @@ pub struct GrantLink
     /// finds it, and an undone seal clears the mark
     /// ([`crate::Ledger::unseal_object`]).
     pub sealed: bool,
+    /// The revoke the grant owes at its holder's death ([`Revoke`]).
+    pub revoke: Revoke,
     /// The left child, [`NODE_NULL`] for none.
     left: NodeIdx,
     /// The node's level in the tree.
@@ -587,18 +589,43 @@ pub struct GrantLink
 impl GrantLink
 {
     /// An unsealed link to the grant `region_id` in the frame slot `frame`,
-    /// in no tree yet.
+    /// owing `revoke` at its holder's death, in no tree yet.
     #[must_use]
-    pub const fn new(region_id: u64, frame: NodeIdx) -> Self
+    pub const fn new(region_id: u64, frame: NodeIdx, revoke: Revoke) -> Self
     {
         Self {
             region_id,
             frame,
             sealed: false,
+            revoke,
             left: NODE_NULL,
             level: 0,
         }
     }
+}
+
+/// The revoke a grant owes at its holder's death ([`GrantLink::revoke`];
+/// `services/memmgr/docs/memory-pool.md` § Reclamation). A grant charged
+/// through a charge-only node handle is a page its holder took on the node
+/// owner's behalf and may have lent on: the derivations of its cap, every copy
+/// the holder handed out, are revoked before its holder's teardown takes it
+/// back ([`crate::Ledger::begin_revokes`]), and the teardown takes back no
+/// frame whose grant still owes one or is being revoked
+/// ([`crate::Ledger::teardown`]). Every other grant owes none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Revoke
+{
+    /// No revoke: a grant on the holder's own account, or charged through a
+    /// full node handle.
+    None,
+    /// A revoke owed at the holder's death and not yet made.
+    Owed,
+    /// The owed revoke is being made, with no lock held, by the
+    /// `PROCESS_DIED` call that marked it so ([`crate::Ledger::begin_revokes`]):
+    /// no other call makes it again or takes the grant back meanwhile.
+    Revoking,
+    /// The owed revoke was made.
+    Done,
 }
 
 impl AaNode for GrantLink

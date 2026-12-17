@@ -732,8 +732,8 @@ fn anchored_root(
 ///
 /// # Errors
 ///
-/// `Some` when the session's endpoint to the driver is not there, `None`
-/// when the walk or the narrowing fails.
+/// `Some` as [`enter`] answers it, `None` when the walk or the narrowing
+/// fails.
 fn anchor_cap(
     rt: &VfsdRuntime,
     id: SessionId,
@@ -758,8 +758,10 @@ fn anchor_cap(
 ///
 /// # Errors
 ///
-/// `Some` when the session's endpoint to the driver is not there, `None`
-/// when the tree has no filesystem at `path` or the walk fails.
+/// `Some` when the session's endpoint to the driver is not there, or the
+/// mount's endpoint yields no SEND or badge to reach it on
+/// ([`Unreached::Failed`], logged); `None` when the tree has no filesystem
+/// at `path` or the walk fails.
 fn enter(
     rt: &VfsdRuntime,
     id: SessionId,
@@ -785,9 +787,15 @@ fn enter(
     let badge = match fallthrough
     {
         None => namespace_protocol::pack(NodeId::ROOT, NamespaceRights::ALL),
-        Some(cap) => syscall::endpoint_badge(mount.endpoint, cap).map_err(|_| None)?,
+        Some(cap) => syscall::endpoint_badge(mount.endpoint, cap).map_err(|e| {
+            std::os::seraph::log!(
+                warn: "session: fall-through badge not read, instance={} err={e}",
+                mount.instance
+            );
+            Some(Unreached::Failed)
+        })?,
     };
-    let driver = Driver::of(&mount).ok_or(None)?;
+    let driver = Driver::of(&mount).ok_or(Some(Unreached::Failed))?;
     let start = driver_cap(rt, id, driver, badge, ipc_buf).map_err(Some)?;
     let mut rest = Vec::new();
     for component in path
@@ -841,8 +849,13 @@ pub(crate) fn fallthrough_cap(
     let root = rt.root_backend.lock().mounted(0).ok_or(NsError::IoError)?;
     // Read after the lock is let go: a cap a teardown deleted meanwhile names
     // nothing, and its use fails.
-    let badge =
-        syscall::endpoint_badge(root.endpoint, fallthrough).map_err(|_| NsError::IoError)?;
+    let badge = syscall::endpoint_badge(root.endpoint, fallthrough).map_err(|e| {
+        std::os::seraph::log!(
+            warn: "session: fall-through badge not read, instance={} err={e}",
+            root.instance
+        );
+        NsError::IoError
+    })?;
     let driver = Driver::of(&root).ok_or(NsError::IoError)?;
     driver_cap(rt, id, driver, badge, ipc_buf).map_err(ns_error)
 }

@@ -208,11 +208,10 @@ as of the wrong kind. `ADD_VOLUME` of `media` succeeds: the session view's `/vol
 `ALREADY_PLACED`. Then the launches:
 
 - `test.seraph.asks.volume`, which asks `volume:media` and `volume:wedged`, `/volumes/media`
-  within a ceiling of it:
-  `/` lists `apps`, `volumes` and `self`, `/volumes` lists `media` alone, which lists `placed`
-  and takes a file.
-- `test.seraph.asks.none`, no path: `/` lists `apps` and `self`, and a lookup of `/volumes` and of
-  `/volumes/media` answers not found (`program-modes view`'s `notfound` check).
+  within a ceiling of it: `/` lists `apps`, `volumes`, `scratch` and `self`, `/volumes` lists
+  `media` alone, which lists `placed` and takes a file.
+- `test.seraph.asks.none`, no path: `/` lists `apps`, `scratch` and `self`, and a lookup of
+  `/volumes` and of `/volumes/media` answers not found (`program-modes view`'s `notfound` check).
 - `test.seraph.asks.namespace-read`, `/` within a ceiling of `/`: `/volumes` lists `media`,
   read-only.
 
@@ -266,7 +265,7 @@ the apps the case names, each from its own `RESOLVE_APP`. Each case has a job of
   (`LAUNCH_VIEW`) on its job badge, and is refused `LEADER_ONLY`.
 - `launch: a nested launch`: a child of `test.seraph.asks.files`, launched with `/files`, creates
   the entry of `test.seraph.nested`, which any caller may launch, launches it on its job badge,
-  and the grandchild's `/` lists `apps` and `self`, with `/files` absent.
+  and the grandchild's `/` lists `apps`, `scratch` and `self`, with `/files` absent.
 - `scratch: a job's processes share its /scratch`: a child of `test.seraph.asks.none`, launched with
   no path, runs `program-modes app`'s `scratch`, naming `test.seraph.nested`'s entry. It writes
   `/scratch/shared` and `/scratch/d/keep` in its job's own `/scratch`, binds the socket `sock`

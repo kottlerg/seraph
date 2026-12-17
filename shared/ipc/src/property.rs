@@ -2782,6 +2782,7 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
         crate::viewd_labels::SESSIOND_BADGE,
         crate::viewd_labels::RESOLVER_BADGE,
         crate::viewd_labels::LEADER_RESOLVER_BADGE,
+        crate::viewd_labels::VOLUME_PLACER_BADGE,
         viewd_job_badge(),
     ]
     {
@@ -2826,6 +2827,7 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
         (byte(shape, 2) & 1 == 1).then_some(first),
     );
     viewd_adopt_round_trip_holds(first);
+    viewd_add_volume_round_trip_holds(first, msg.caps().first().copied().unwrap_or(0));
     viewd_referrals_round_trip_holds(msg.word(0), msg.caps().first().copied().unwrap_or(0));
     viewd_referral_answer_round_trip_holds(msg.word(0), (msg.word(1), msg.word(2)), first, second);
     rights_intersect_holds(
@@ -2859,12 +2861,15 @@ pub(crate) const VIEW_READS_LAUNCH: u8 = 4;
 pub(crate) const VIEW_READS_ADOPT: u8 = 8;
 /// [`VIEW_READS_SESSION`] for `REFERRALS` and `TICKET`.
 pub(crate) const VIEW_READS_REFERRALS: u8 = 16;
+/// [`VIEW_READS_SESSION`] for `VOLUME_PLACER` and `ADD_VOLUME`.
+pub(crate) const VIEW_READS_VOLUMES: u8 = 32;
 /// Every request [`viewd_requests_hold_on`] can read back.
 pub(crate) const VIEW_READS_ALL: u8 = VIEW_READS_SESSION
     | VIEW_READS_JOB_BADGE
     | VIEW_READS_LAUNCH
     | VIEW_READS_ADOPT
-    | VIEW_READS_REFERRALS;
+    | VIEW_READS_REFERRALS
+    | VIEW_READS_VOLUMES;
 
 /// [`viewd_requests_hold`] for the requests `table`, a table of rows of
 /// [`viewd_labels::TABLE`], admits. Two rows of one kind never match one
@@ -2886,8 +2891,9 @@ pub(crate) fn viewd_requests_hold_on(
 {
     use crate::procmgr_labels::{CREATE_APP_ENTRY_MAX, CREATE_APP_IDENTIFIER_MAX};
     use crate::viewd_labels::{
-        COMMAND_NAME_MAX, INSTANCE_MAX, Paths, ViewOp, decode_adopt, decode_init, decode_launch,
-        decode_paths, decode_referrals, decode_resolve, decode_resolve_app, decode_ticket,
+        COMMAND_NAME_MAX, INSTANCE_MAX, Paths, VOLUME_NAME_MAX, ViewOp, decode_add_volume,
+        decode_adopt, decode_init, decode_launch, decode_paths, decode_referrals, decode_resolve,
+        decode_resolve_app, decode_ticket,
     };
     let sent = IpcMessage { badge, ..*msg };
     let placed_paths = |paths: &Paths<'_>, count: u64| view_paths_placed(&sent, paths, count);
@@ -2901,6 +2907,7 @@ pub(crate) fn viewd_requests_hold_on(
     let launch = reads & VIEW_READS_LAUNCH != 0;
     let adopt = reads & VIEW_READS_ADOPT != 0;
     let referrals = reads & VIEW_READS_REFERRALS != 0;
+    let volumes = reads & VIEW_READS_VOLUMES != 0;
     let read = match admitted.op()
     {
         ViewOp::Init if session =>
@@ -2939,6 +2946,14 @@ pub(crate) fn viewd_requests_hold_on(
             decode_referrals(&admitted).map(|request| view_referrals_placed(&sent, request))
         }
         ViewOp::Ticket if referrals => Ok(view_ticket_placed(&sent, &decode_ticket(&admitted))),
+        // The placer's request is its label alone: the gate admits no word and
+        // no cap.
+        ViewOp::VolumePlacer if volumes => Ok(sent.word_count() == 0 && sent.caps().is_empty()),
+        ViewOp::AddVolume if volumes => decode_add_volume(&admitted).map(|(name, root)| {
+            view_block_at(&sent, 0, VOLUME_NAME_MAX).is_some_and(|(block, next)| {
+                same(block, name) && next == sent.word_count() && sent.caps() == [root].as_slice()
+            })
+        }),
         ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward => Ok(true),
         ViewOp::Init
         | ViewOp::Resolve
@@ -2947,7 +2962,9 @@ pub(crate) fn viewd_requests_hold_on(
         | ViewOp::LaunchView
         | ViewOp::AdoptLeader
         | ViewOp::Referrals
-        | ViewOp::Ticket => Ok(false),
+        | ViewOp::Ticket
+        | ViewOp::VolumePlacer
+        | ViewOp::AddVolume => Ok(false),
     };
     match read
     {
@@ -3182,6 +3199,33 @@ pub(crate) fn viewd_adopt_round_trip_holds(instance: &[u8])
             decode_adopt(&admitted).is_ok_and(|read| same_bytes(read, instance))
         }),
         "an ADOPT_LEADER was not read back as it was built"
+    );
+}
+
+/// An [`viewd_labels::ADD_VOLUME`] of `name` and `root` is built exactly
+/// when the name is 1 to [`viewd_labels::VOLUME_NAME_MAX`] bytes, and one
+/// built is admitted on a placer's badge and read back as it was built.
+pub(crate) fn viewd_add_volume_round_trip_holds(name: &[u8], root: u64)
+{
+    use crate::viewd_labels::{
+        TABLE, VOLUME_NAME_MAX, VOLUME_PLACER_BADGE, add_volume_message, decode_add_volume,
+    };
+    let Some(mut built) = add_volume_message(name, root)
+    else
+    {
+        assert!(
+            name.is_empty() || name.len() > VOLUME_NAME_MAX,
+            "an ADD_VOLUME in range was not built"
+        );
+        return;
+    };
+    built.badge = VOLUME_PLACER_BADGE;
+    assert!(
+        gate::gate_with(&TABLE, &built, |_| {}).is_ok_and(|admitted| {
+            decode_add_volume(&admitted)
+                .is_ok_and(|(read, cap)| same_bytes(read, name) && cap == root)
+        }),
+        "an ADD_VOLUME was not read back as it was built"
     );
 }
 
@@ -6735,8 +6779,9 @@ mod tests
     {
         use crate::viewd_labels::{
             InitAnswer, LEADER_RESOLVER_BADGE, RESOLVER_BADGE, ResolveAnswer, SESSIOND_BADGE,
-            TABLE, ViewOp, decode_adopt, decode_init, decode_launch, decode_paths,
-            decode_referrals, decode_resolve, decode_resolve_app, decode_ticket,
+            TABLE, VOLUME_PLACER_BADGE, ViewOp, decode_add_volume, decode_adopt, decode_init,
+            decode_launch, decode_paths, decode_referrals, decode_resolve, decode_resolve_app,
+            decode_ticket,
         };
         let seeds: Vec<IpcMessage> = named_seeds()
             .iter()
@@ -6756,7 +6801,12 @@ mod tests
                         ViewOp::AdoptLeader => decode_adopt(&admitted).is_ok(),
                         ViewOp::Referrals => decode_referrals(&admitted).is_ok(),
                         ViewOp::Ticket => decode_ticket(&admitted).signal.is_some(),
-                        ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward => true,
+                        ViewOp::AddVolume => decode_add_volume(&admitted).is_ok(),
+                        ViewOp::VolumePlacer
+                        | ViewOp::Lookup
+                        | ViewOp::Stat
+                        | ViewOp::Readdir
+                        | ViewOp::Forward => true,
                     }
             })
         };
@@ -6801,6 +6851,16 @@ mod tests
                 .iter()
                 .any(|m| admitted(m, SESSIOND_BADGE, ViewOp::AdoptLeader))
         );
+        assert!(
+            seeds
+                .iter()
+                .any(|m| admitted(m, LEADER_RESOLVER_BADGE, ViewOp::VolumePlacer))
+        );
+        assert!(
+            seeds
+                .iter()
+                .any(|m| admitted(m, VOLUME_PLACER_BADGE, ViewOp::AddVolume))
+        );
         // `request_gates_hold` reads the badge from `data[0]`.
         assert!(
             seeds
@@ -6830,6 +6890,20 @@ mod tests
         holds(1, (0, 0), b"app", b"e");
         holds(1, (files, files), b"app", b"e");
         holds(1, (files, 0), b"", b"e");
+    }
+
+    // Defect caught: an ADD_VOLUME round trip that compared the name it read
+    // back by address, or that built a message of an empty or overlong name.
+    #[test]
+    fn an_add_volume_round_trip_holds_on_valid_and_refused_names()
+    {
+        use super::viewd_add_volume_round_trip_holds as holds;
+        use crate::viewd_labels::VOLUME_NAME_MAX;
+        holds(b"m", 9);
+        holds(b"media-card", u64::MAX);
+        holds(&[b'v'; VOLUME_NAME_MAX], 0);
+        holds(b"", 9);
+        holds(&[b'v'; VOLUME_NAME_MAX + 1], 9);
     }
 
     // Defect caught: seeds that no longer reach the view service's REFERRALS

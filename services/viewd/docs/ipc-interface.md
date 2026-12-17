@@ -1,8 +1,9 @@
 # viewd IPC Interface
 
 IPC interface specification for the view service: its four endpoints, sessiond's `INIT` and
-`ADOPT_LEADER`, a launcher's `RESOLVE_COMMAND` and `RESOLVE_APP`, the leader's `JOB_BADGE` and
-`REFERRALS`, a job badge's `LAUNCH_VIEW` and `TICKET`, the namespace labels its node caps serve, and
+`ADOPT_LEADER`, a launcher's `RESOLVE_COMMAND` and `RESOLVE_APP`, the leader's `JOB_BADGE`,
+`REFERRALS` and `VOLUME_PLACER`, a job badge's `LAUNCH_VIEW` and `TICKET`, a volume placer's
+`ADD_VOLUME`, the namespace labels its node caps serve, and
 the fs-driver labels of its tmpfs and apps endpoints. The label values, the request decoders and the
 gate table are `shared/ipc/src/viewd_labels.rs`; the reply codes are
 `shared/ipc/src/viewd_errors.rs`.
@@ -18,9 +19,10 @@ the session's life, and serves the view service a cap on each in its named round
   thread; the view service holds RECV, SEND and GRANT on it, and mints its job badges on it.
   sessiond holds a SEND badged `SESSIOND_BADGE` (kind 1) for `INIT` and `ADOPT_LEADER`; the
   leader holds one with Grant, badged `LEADER_RESOLVER_BADGE` (kind 2 with `RESOLVER_RIGHT_JOBS`),
-  its `viewd.resolver`, for `RESOLVE_COMMAND`, `RESOLVE_APP`, `JOB_BADGE` and `REFERRALS`, and
-  sessiond a copy of it for an app leader's `RESOLVE_APP`; a job badge (kind 3) serves `LAUNCH_VIEW`
-  and `TICKET`.
+  its `viewd.resolver`, for `RESOLVE_COMMAND`, `RESOLVE_APP`, `JOB_BADGE`, `REFERRALS` and
+  `VOLUME_PLACER`, and sessiond a copy of it for an app leader's `RESOLVE_APP`; a job badge (kind 3)
+  serves `LAUNCH_VIEW` and `TICKET`, and a volume placer (kind 4, `VOLUME_PLACER_BADGE`)
+  `ADD_VOLUME` alone.
 - **The namespace endpoint**, `viewd.namespace`, from which the view service mints every node cap
   of the view (namespace-protocol's badge: the node in bits 0 to 39, the rights from bit 40, of kind
   0) and on which its namespace threads receive.
@@ -34,11 +36,12 @@ the session's life, and serves the view service a cap on each in its named round
 The request and namespace endpoints check each request against one table, `viewd_labels::TABLE`,
 before a handler sees it; a refusal is `ipc::gate::REQUEST_REFUSED` with the refusal's code in
 `data[0]`. The table's node rows serve kind 0, `INIT`'s and `ADOPT_LEADER`'s kind 1,
-`RESOLVE_COMMAND`'s, `RESOLVE_APP`'s, `JOB_BADGE`'s and `REFERRALS`' kind 2, and `LAUNCH_VIEW`'s
-and `TICKET`'s kind 3, so a request on a badge of the wrong kind is refused `WrongKind` by the
-gate, and a `JOB_BADGE` or a `REFERRALS` on a resolver without `RESOLVER_RIGHT_JOBS`, or a
-`LAUNCH_VIEW` or a `TICKET` on a job badge without `JOB_RIGHT_LAUNCH`, is refused
-`MissingRights`. A request the gate admits on the endpoint that does
+`RESOLVE_COMMAND`'s, `RESOLVE_APP`'s, `JOB_BADGE`'s, `REFERRALS`' and `VOLUME_PLACER`'s kind 2,
+`LAUNCH_VIEW`'s and `TICKET`'s kind 3, and `ADD_VOLUME`'s kind 4, so a request on a badge of the
+wrong kind is refused `WrongKind` by the gate, and a `JOB_BADGE`, a `REFERRALS` or a
+`VOLUME_PLACER` on a resolver without `RESOLVER_RIGHT_JOBS`, a `LAUNCH_VIEW` or a `TICKET` on a
+job badge without `JOB_RIGHT_LAUNCH`, or an `ADD_VOLUME` on a kind-4 badge without
+`VOLUME_RIGHT_ADD`, is refused `MissingRights`. A request the gate admits on the endpoint that does
 not serve its operation
 (`ViewOp::endpoint`), such as a namespace label sent on the request endpoint by the endpoint's
 unbadged original, is refused `WrongKind` the same way.
@@ -57,6 +60,8 @@ unbadged original, is refused `WrongKind` the same way.
 | `ADOPT_LEADER` (6) | 1 | 2 to `ADOPT_MAX_WORDS` | 1 or 2 |
 | `REFERRALS` (7) | 2, `RESOLVER_RIGHT_JOBS` | 2 | 0 or 1 |
 | `TICKET` (8) | 3, `JOB_RIGHT_LAUNCH` | 1 | 0 or 1 |
+| `VOLUME_PLACER` (9) | 2, `RESOLVER_RIGHT_JOBS` | 0 | 0 |
+| `ADD_VOLUME` (10) | 4, `VOLUME_RIGHT_ADD` | 2 to `ADD_VOLUME_MAX_WORDS` | 1 |
 
 The tmpfs endpoint checks each request against the fs-driver protocol's table,
 `namespace_protocol::driver::TABLE`, and answers a refusal `REQUEST_REFUSED` the same way
@@ -196,8 +201,9 @@ grant, and takes the job's badge, with which it launches the job's first process
 | `data[1]` on | One name block per path: its length, 1 to `SESSION_PATH_MAX` (261) bytes, then its bytes, zero-padded to a whole word; no word after the last. The blocks together fit the message (`PATHS_MAX_WORDS`) |
 
 A path is `/`, the whole view, or one of the root entries a launch grants: `/apps`,
-`/commands`, `/files`, `/settings/common`, `/system`, `/programs`, `/temp` and `/runtime`.
-Each must be held by the leader's view. An app's tree and an app's own storage are no part of a
+`/commands`, `/files`, `/settings/common`, `/system`, `/programs`, `/temp` and `/runtime`, or a
+volume, `/volumes/<name>` (`/volumes` alone is none). Each must be held by the leader's view, a
+volume by its placement. An app's tree and an app's own storage are no part of a
 ceiling: a tree passes down a job whatever its ceiling, and own storage is held by declaration.
 
 Reply `SUCCESS` with no word and cap[0] the job badge: a SEND on the request endpoint of kind
@@ -209,7 +215,7 @@ job ends.
 |---|---|
 | `INVALID_ARGUMENT` | The paths do not decode, or a path names no root entry a launch grants |
 | `NOT_INIT` | No `INIT` has composed the view |
-| `NOT_IN_VIEW` | The leader's view does not hold a path |
+| `NOT_IN_VIEW` | The leader's view does not hold a path, a volume the session has not placed among them |
 | `LIMIT` | The view service holds `JOBS_MAX` (16) jobs, or the session has spent its job serials |
 | `OUT_OF_MEMORY` | The badge could not be minted |
 
@@ -262,7 +268,7 @@ the referral's end (§ Label 8; [docs/launch.md](launch.md) § Referrals).
 | `NOT_ADMITTED` | The launcher handle lacks the Send or Grant right, procmgr does not confirm it as a child `CREATE_FROM_APP` made in the leader's tree that has not started and whose view no install holds or committed, procmgr recorded no app identity for the child, or no set row of the session maps the app or its interpreter |
 | `MANIFEST_REFUSED` | The app's seal in its store does not split or its hash is not the set row's, the manifest's read was refused, or it does not decode, disagrees with the seal, or states no such entry |
 | `LEADER_ONLY` | The entry's `callers` is `leader` and the badge lacks `JOB_RIGHT_LEADER` |
-| `NOT_IN_VIEW` | The launcher's view does not hold a path, an `/apps/<identifier>` among them |
+| `NOT_IN_VIEW` | The launcher's view does not hold a path, an `/apps/<identifier>` or a volume among them |
 | `NOT_DECLARED` | A path names `/settings/<identifier>` or `/containers/<identifier>` that is not the launched app's own storage its entry declares, or the session holds no owner storage |
 | `NOT_ASKED` | No ask of the launched entry covers a path |
 | `REFERRALS_FULL` | A path lies beyond the job's ceiling while the job holds `REFERRALS_PER_JOB` (4) tickets, or the session has spent its ticket serials |
@@ -327,8 +333,9 @@ Before the verb is answered, every pending ticket past its timeout ends timed ou
 - `REFERRAL_NEXT` replies `SUCCESS` with the first pending ticket after `data[1]`, in ticket
   order (`ReferralAnswer`): `data[0]` the ticket, `data[1]` and `data[2]` the entries referred
   read-write and read-only, as masks of the `REFERRED_*` bits (`/apps` to `/runtime` in bits 0 to
-  7 in the order of `JOB_BADGE`'s list, `/` bit 8), then the launched app's identifier and its
-  entry's name, one name block each.
+  7 in the order of `JOB_BADGE`'s list, `/` bit 8, and the session's volume at index `i`, in the
+  order the volumes were placed, bit `REFERRED_VOLUMES_SHIFT` (32) plus `i`), then the launched
+  app's identifier and its entry's name, one name block each.
 - `REFERRAL_REFUSE` ends the ticket refused and sends its launcher's signal, if one is kept; reply
   `SUCCESS` with no word.
 - `REFERRAL_WATCH` keeps the signal for the session's life, in place of an earlier one, which is
@@ -366,6 +373,52 @@ deletes the signal on every path but a pending ticket's.
 | `NOT_INIT` | No `INIT` has composed the view |
 | `STALE_JOB` | The badge's job or launch view has ended, which released its tickets |
 | `NOT_FOUND` | The badge's job and view hold no such ticket |
+
+---
+
+## Label 9: `VOLUME_PLACER`
+
+Mint a volume placer, the one authority that places a root under the session's `/volumes`
+([docs/view.md](view.md) § Volumes). Sent on the leader's `viewd.resolver`, with no word and no
+cap. The leader hands the placer on to the program that mounts a medium or unlocks a volume.
+
+Reply `SUCCESS` with cap[0] the placer: a SEND with Grant on the request endpoint, badged
+`VOLUME_PLACER_BADGE` (kind 4, `VOLUME_RIGHT_ADD` alone, identity 0). It carries `ADD_VOLUME`
+alone: the gate refuses every other label sent on it `WrongKind`. A placer is never revoked: it
+places roots for the session's life.
+
+| Code | Meaning |
+|---|---|
+| `NOT_INIT` | No `INIT` has composed the view |
+| `OUT_OF_MEMORY` | The placer could not be minted |
+
+---
+
+## Label 10: `ADD_VOLUME`
+
+Place a root at `/volumes/<name>` in the session view ([docs/view.md](view.md) § Volumes). Sent
+on a volume placer.
+
+| Word | Content |
+|---|---|
+| `data[0]` | The name's length, 1 to `VOLUME_NAME_MAX` (64) |
+| `data[1..]` | The name's bytes, packed, the bytes past it zero; no word after them |
+| cap[0] | The root: a node cap the server that minted it derived the name for, a SEND with Grant on an endpoint |
+
+The name is one path component of the entry-name form (`objsig::app::ident::is_entry_name`), the
+form of the `volume:<name>` ask, so an empty name, `.`, `..` and a name holding a separator are
+refused. The view service holds the root for the session's life at the index the placement takes,
+the session's next, and serves `/volumes/<name>` by forwarding to it.
+
+Reply `SUCCESS` with no word and no cap. The view service keeps the root on `SUCCESS` and deletes
+it on every other path.
+
+| Code | Meaning |
+|---|---|
+| `INVALID_ARGUMENT` | The name does not decode, a word follows it, it is not of the entry-name form, or the root is not an endpoint capability with Send and Grant |
+| `NOT_INIT` | No `INIT` has composed the view |
+| `ALREADY_PLACED` | The session holds a volume of that name |
+| `LIMIT` | The session holds `VOLUMES_MAX` (16) volumes |
 
 ---
 

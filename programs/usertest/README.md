@@ -185,6 +185,29 @@ refused `INVALID_ARGUMENT`; `RESOLVE_COMMAND`, whose row takes none, is refused 
 `INVALID_ARGUMENT`. After each, the Notification's own cap is its sole reference
 (`CAP_INFO_SOLE_REFERENCE`): the view service deleted the copy.
 
+Then the volumes ([services/viewd/docs/view.md](../../services/viewd/docs/view.md) § Volumes).
+usertest mints a volume placer on its resolver (`VOLUME_PLACER`) and makes `/temp/usertest-volume`
+with the file `placed` in it, whose node cap is the root it places. `ADD_VOLUME` of that root is
+refused `INVALID_ARGUMENT` with an empty name, `.`, `..` and `media/card`, and with a
+Notification for a root; `VOLUME_PLACER` and `REFERRALS` sent on the placer are refused by the gate
+as of the wrong kind. `ADD_VOLUME` of `media` succeeds: the session view's `/volumes` lists
+`media`, and `/volumes/media/placed` reads back; a second `ADD_VOLUME` of `media` is refused
+`ALREADY_PLACED`. Then the launches:
+
+- `test.seraph.asks.volume`, which asks `volume:media`, `/volumes/media` within a ceiling of it:
+  `/` lists `apps`, `volumes` and `self`, `/volumes` lists `media` alone, which lists `placed`
+  and takes a file.
+- `test.seraph.asks.none`, no path: `/` lists `apps` and `self`, and a lookup of `/volumes` and of
+  `/volumes/media` answers not found (`program-modes view`'s `notfound` check).
+- `test.seraph.asks.namespace-read`, `/` within a ceiling of `/`: `/volumes` lists `media`,
+  read-only.
+
+On a job whose ceiling is `/temp`, `LAUNCH_VIEW` of `test.seraph.asks.volume` with
+`/volumes/absent`, a volume the session has not placed, is refused `NOT_IN_VIEW`, and of
+`test.seraph.asks.none` with `/volumes/media`, `NOT_ASKED`; of `test.seraph.asks.volume` with
+`/volumes/media`, beyond the ceiling, it answers `PENDING`, and `REFERRAL_NEXT` reads the ticket
+with the volume's bit read-write, index 0 as the session's first volume, which the leader refuses.
+
 ---
 
 ## Source Layout

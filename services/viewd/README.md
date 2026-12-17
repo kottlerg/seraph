@@ -31,7 +31,9 @@ end revokes every capability minted on them
   (`LAUNCH_VIEW`), with the view installer over the leader sessiond hands over (`ADOPT_LEADER`);
   a launch naming a path beyond its job's ceiling is referred to the leader instead, which reads
   and refuses the referrals (`REFERRALS`), and its launcher reads the end on its job badge
-  (`TICKET`) ([docs/launch.md](docs/launch.md)).
+  (`TICKET`) ([docs/launch.md](docs/launch.md)). The leader mints a volume placer on it
+  (`VOLUME_PLACER`), a badge that only places a root under the session's `/volumes`
+  (`ADD_VOLUME`) ([docs/view.md](docs/view.md) § Volumes).
 - **The namespace endpoint.** Every node cap of the view, and of each launch view, is minted on it,
   and a walk that reaches an entry held in another server is forwarded there
   ([docs/view.md](docs/view.md)).
@@ -51,10 +53,10 @@ Every request on the request and namespace endpoints passes the request gate on 
 the wrong kind. Every request on the tmpfs and apps endpoints passes the request gate on the
 fs-driver protocol's table, `namespace_protocol::driver::TABLE`.
 
-The view holds `/apps`, `/commands`, `/files`, `/settings`, `/temp`, `/runtime` and `/scratch`,
-with `/system` and `/programs` read-only for the profiles that set the operator option, and an
-app leader's `/self` and the container and groups its entry declares. The
-composition rules, the tree, its storage mapping and the forwarded walks are
+The view holds `/apps`, `/commands`, `/files`, `/settings`, `/temp`, `/runtime`, `/volumes`, the
+roots placed in the session, and `/scratch`, with `/system` and `/programs` read-only for the
+profiles that set the operator option, and an app leader's `/self` and the container and groups
+its entry declares. The composition rules, the tree, its storage mapping and the forwarded walks are
 [docs/view.md](docs/view.md)'s; the jobs, the launch views composed from the view, their install,
 the referrals and their lifetimes are [docs/launch.md](docs/launch.md)'s; the in-memory trees, their
 charging and their bounds are [docs/tmpfs.md](docs/tmpfs.md)'s; the app trees, their block checks
@@ -91,7 +93,8 @@ viewd/
 │   ├── ipc-interface.md   # The endpoints, the request labels, the namespace labels
 │   ├── launch.md          # Jobs, launch views, their grant, referrals, install, tree and lifetimes
 │   ├── tmpfs.md           # The in-memory trees, their charging, bounds and requests
-│   └── view.md            # The composition, the tree, the storage mapping, forwarded walks
+│   └── view.md            # The composition, the tree, the storage mapping, forwarded walks,
+│                          # the volumes
 ├── src/
 │   ├── apps/              # The apps backend: the apps endpoint's loop and handlers
 │   │   ├── mod.rs         # Apps, its start, the loop, the gate, the dispatch, the undo of a reply
@@ -114,6 +117,7 @@ viewd/
 │   │   ├── pages.rs       # The charged pages, the trees, their ids and bounds, the objects made
 │   │   └── rendezvous.rs  # FS_BIND, FS_CONNECT, FS_MKFIFO, FS_OPEN_FIFO_READ, FS_OPEN_FIFO_WRITE
 │   ├── tree.rs            # The namespace backend of every view, the forwarded entries' caps
+│   ├── volumes.rs         # VOLUME_PLACER, ADD_VOLUME: the placer and the roots placed
 │   └── walk.rs            # The bounded walks to forwarded directories, made when absent
 └── tmpfs/                 # The trees of the tmpfs backend (host-tested)
     ├── Cargo.toml
@@ -143,6 +147,7 @@ viewd/
 | (`ADOPT_LEADER` cap[1]) | An app leader's launcher handle with `LAUNCHER_RIGHT_QUERY` alone: the leader's app is read on it once, and it is deleted |
 | (`REFERRALS` cap[0]) | The leader's signal, a Notification capability with the notify right alone: sent when a referral is queued, kept for the session's life |
 | (`TICKET` cap[0]) | A launcher's signal, a Notification capability with the notify right alone: sent and deleted when its ticket ends |
+| (`ADD_VOLUME` cap[0]) | A volume's root, an endpoint capability with Send and Grant: `/volumes/<name>` is forwarded to it, kept for the session's life |
 
 ---
 

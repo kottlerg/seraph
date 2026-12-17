@@ -7,7 +7,8 @@
 //! programs set's launch apps (`test.seraph.asks.*`, `test.seraph.declares.*`)
 //! through the view service and checks each child's view, then the refusals
 //! of a launch and of a job, then the referrals of a launch beyond its job's
-//! ceiling, which usertest answers as the leader.
+//! ceiling, which usertest answers as the leader, then the volume usertest
+//! places under `/volumes` and the launches that name it.
 //! The cases follow programs/usertest/README.md § Launch views.
 
 use ipc::viewd_labels::{
@@ -316,6 +317,7 @@ pub fn check() -> usize
     failed
         .saturating_add(check_refusals(resolver))
         .saturating_add(check_referrals(resolver))
+        .saturating_add(check_volumes(resolver))
 }
 
 /// The paths `names` spell, as `ipc` takes them.
@@ -1114,4 +1116,341 @@ fn queued_referrals(
         signalled(launcher, "the launcher")
     })();
     (quota, timeout)
+}
+
+/// The name usertest places its volume at, which `test.seraph.asks.volume`
+/// asks (`volume:media`).
+const VOLUME: &str = "media";
+
+/// The directory usertest makes in `/temp` and places as its volume, by its
+/// path below the root.
+const VOLUME_DIR: &str = "temp/usertest-volume";
+
+/// The file usertest writes in its volume before placing it, and its bytes.
+const VOLUME_FILE: (&str, &[u8]) = ("placed", b"a placed volume");
+
+/// The launches that succeed once the volume is placed, in order.
+const VOLUME_LAUNCHES: [Launch; 3] = [
+    Launch {
+        identifier: "test.seraph.asks.volume",
+        ceiling: &["/volumes/media"],
+        paths: &["/volumes/media"],
+        cwd: None,
+        checks: &[
+            "lists:/:apps,volumes,self",
+            "lists:/volumes:media",
+            "lists:/volumes/media:placed",
+            "writable:/volumes/media",
+        ],
+        again: false,
+    },
+    Launch {
+        identifier: "test.seraph.asks.none",
+        ceiling: &[],
+        paths: &[],
+        cwd: None,
+        checks: &[
+            "lists:/:apps,self",
+            "notfound:/volumes",
+            "notfound:/volumes/media",
+        ],
+        again: false,
+    },
+    Launch {
+        identifier: "test.seraph.asks.namespace-read",
+        ceiling: &["/"],
+        paths: &["/"],
+        cwd: None,
+        checks: &["lists:/volumes:media", "readonly:/volumes/media"],
+        again: false,
+    },
+];
+
+/// The refusals of a launch naming a volume, on a job of the ceiling
+/// [`REFUSAL_CEILING`].
+const VOLUME_REFUSALS: [Refusal; 2] = [
+    Refusal {
+        what: "launch refused: a volume the session has not placed",
+        identifier: "test.seraph.asks.volume",
+        paths: &["/volumes/absent"],
+        cwd: None,
+        code: viewd_errors::NOT_IN_VIEW,
+    },
+    Refusal {
+        what: "launch refused: a volume not asked",
+        identifier: "test.seraph.asks.none",
+        paths: &["/volumes/media"],
+        cwd: None,
+        code: viewd_errors::NOT_ASKED,
+    },
+];
+
+/// The names `ADD_VOLUME` refuses `INVALID_ARGUMENT`, each with its case.
+const INVALID_VOLUME_NAMES: [(&str, &str); 4] = [
+    ("volume refused: an empty name", ""),
+    ("volume refused: the name .", "."),
+    ("volume refused: the name ..", ".."),
+    ("volume refused: a name holding a separator", "media/card"),
+];
+
+/// The volumes: usertest, the leader, mints a placer on its resolver and
+/// places a directory it made in `/temp` at `/volumes/media`, after the
+/// refusals of a name and a root; then launches name the volume.
+fn check_volumes(resolver: u64) -> usize
+{
+    let setup = volume_placer(resolver).and_then(|placer| match volume_dir()
+    {
+        Ok(dir) => Ok((placer, dir)),
+        Err(reason) =>
+        {
+            let _ = syscall::cap_delete(placer);
+            Err(reason)
+        }
+    });
+    let (placer, dir) = match setup
+    {
+        Ok(setup) => setup,
+        Err(reason) => return report("volume: the placer and the directory", Err(reason)),
+    };
+    let mut failed = 0usize;
+    for (what, name) in INVALID_VOLUME_NAMES
+    {
+        let verdict = add_volume(placer, name.as_bytes(), Some(dir))
+            .and_then(|code| expect(code, viewd_errors::INVALID_ARGUMENT));
+        failed = failed.saturating_add(report(what, verdict));
+    }
+    failed = failed
+        .saturating_add(report(
+            "volume refused: a root that is no endpoint",
+            not_an_endpoint(placer),
+        ))
+        .saturating_add(report(
+            "volume refused: a request but ADD_VOLUME on a placer",
+            wrong_label(placer),
+        ));
+    let added = add_volume(placer, VOLUME.as_bytes(), Some(dir))
+        .and_then(|code| expect(code, viewd_errors::SUCCESS))
+        .and_then(|()| session_volume());
+    let held = added.is_ok();
+    failed = failed.saturating_add(report("volume: ADD_VOLUME places a root", added));
+    if held
+    {
+        let again = add_volume(placer, VOLUME.as_bytes(), Some(dir))
+            .and_then(|code| expect(code, viewd_errors::ALREADY_PLACED));
+        failed = failed
+            .saturating_add(report("volume refused: a name already placed", again))
+            .saturating_add(volume_launches(resolver));
+    }
+    for cap in [placer, dir]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    failed
+}
+
+/// Mint a volume placer on `resolver`, the leader's (`VOLUME_PLACER`).
+fn volume_placer(resolver: u64) -> Result<u64, String>
+{
+    let reply = ipc_call(
+        resolver,
+        &IpcMessage::new(viewd_labels::VOLUME_PLACER),
+        "VOLUME_PLACER",
+    )?;
+    match (reply.label, reply.caps())
+    {
+        (viewd_errors::SUCCESS, &[placer]) => Ok(placer),
+        (label, caps) =>
+        {
+            delete_caps(&reply);
+            Err(format!(
+                "VOLUME_PLACER replied {label:#x} with {} caps",
+                caps.len()
+            ))
+        }
+    }
+}
+
+/// Make [`VOLUME_DIR`] with [`VOLUME_FILE`] in it: a node cap on it.
+fn volume_dir() -> Result<u64, String>
+{
+    let path = format!("/{VOLUME_DIR}");
+    std::fs::create_dir(&path).map_err(|e| format!("{path} not made: {e}"))?;
+    let (name, bytes) = VOLUME_FILE;
+    std::fs::write(format!("{path}/{name}"), bytes)
+        .map_err(|e| format!("{path}/{name} not written: {e}"))?;
+    std::os::seraph::namespace_lookup_dir(std::os::seraph::root_dir_cap(), VOLUME_DIR, 0xFFFF)
+        .map_err(|e| format!("{path} not walked to: {e}"))
+}
+
+/// Send `ADD_VOLUME` of `name` on `placer`, carrying a copy of `root`,
+/// or a Notification when `root` is `None`: the code the view service
+/// answers. An empty name is sent as a name block of length 0.
+#[inline(never)]
+fn add_volume(placer: u64, name: &[u8], root: Option<u64>) -> Result<u64, String>
+{
+    let cap = match root
+    {
+        Some(root) => syscall::cap_derive(root, syscall::RIGHTS_EP_SEND_GRANT)
+            .map_err(|e| format!("copying the root failed ({e})"))?,
+        None => notification().ok_or_else(|| "a Notification was not made".to_string())?,
+    };
+    let builder = IpcMessage::builder(viewd_labels::ADD_VOLUME).word(0, name.len() as u64);
+    let builder = if name.is_empty()
+    {
+        builder.word(1, 0)
+    }
+    else
+    {
+        builder.bytes(1, name)
+    };
+    let reply = ipc_call(placer, &builder.cap(cap).build(), "ADD_VOLUME")?;
+    delete_caps(&reply);
+    Ok(reply.label)
+}
+
+/// `ADD_VOLUME` with a Notification for its root is refused
+/// `INVALID_ARGUMENT`.
+fn not_an_endpoint(placer: u64) -> Result<(), String>
+{
+    expect(
+        add_volume(placer, b"notification", None)?,
+        viewd_errors::INVALID_ARGUMENT,
+    )
+}
+
+/// `VOLUME_PLACER` and `REFERRALS` sent on `placer` are refused by the
+/// request gate as of the wrong kind.
+fn wrong_label(placer: u64) -> Result<(), String>
+{
+    wrong_kind(placer, &IpcMessage::new(viewd_labels::VOLUME_PLACER))?;
+    wrong_kind(
+        placer,
+        &viewd_labels::referrals_message(ReferralsRequest::Next { after: 0 }),
+    )
+}
+
+/// `msg` sent on `placer` is refused by the request gate as of the wrong
+/// kind.
+#[inline(never)]
+fn wrong_kind(placer: u64, msg: &IpcMessage) -> Result<(), String>
+{
+    let reply = ipc_call(placer, msg, "a request on the placer")?;
+    delete_caps(&reply);
+    if reply.label == ipc::gate::REQUEST_REFUSED
+        && reply.word(0) == ipc::gate::Refusal::WrongKind.code()
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(format!(
+            "label {:#x} replied {:#x} {:#x}, not refused as of the wrong kind",
+            msg.label,
+            reply.label,
+            reply.word(0)
+        ))
+    }
+}
+
+/// The session view lists the volume, and reads [`VOLUME_FILE`] in it.
+fn session_volume() -> Result<(), String>
+{
+    let listed = std::fs::read_dir("/volumes")
+        .map_err(|e| format!("/volumes not read: {e}"))?
+        .any(|entry| entry.is_ok_and(|entry| entry.file_name() == VOLUME));
+    if !listed
+    {
+        return Err(format!("/volumes does not list {VOLUME}"));
+    }
+    let (name, bytes) = VOLUME_FILE;
+    let path = format!("/volumes/{VOLUME}/{name}");
+    match std::fs::read(&path)
+    {
+        Ok(read) if read == bytes => Ok(()),
+        Ok(read) => Err(format!("{path} reads {read:?}")),
+        Err(e) => Err(format!("{path} not read: {e}")),
+    }
+}
+
+/// The launches that name the placed volume: [`VOLUME_LAUNCHES`], then
+/// [`VOLUME_REFUSALS`] on one job of the ceiling [`REFUSAL_CEILING`], then
+/// the referral of the volume beyond that ceiling. The count of failed
+/// cases.
+fn volume_launches(resolver: u64) -> usize
+{
+    let mut failed = 0usize;
+    for launch in &VOLUME_LAUNCHES
+    {
+        let what = format!("launch {} {}", launch.identifier, launch.paths.join(","));
+        let verdict = succeeds(resolver, launch, &mut failed);
+        failed = failed.saturating_add(report(&what, verdict));
+    }
+    let job = paths_of(&REFUSAL_CEILING).and_then(|ceiling| {
+        job_badge(resolver, &ceiling)?.map_err(|code| format!("JOB_BADGE replied {code:#x}"))
+    });
+    let job = match job
+    {
+        Ok(job) => job,
+        Err(reason) =>
+        {
+            return failed.saturating_add(report("volume launches: the job", Err(reason)));
+        }
+    };
+    for refusal in &VOLUME_REFUSALS
+    {
+        failed = failed.saturating_add(report(refusal.what, refused(resolver, job, refusal)));
+    }
+    failed = failed.saturating_add(report(
+        "referral: a volume beyond the ceiling",
+        volume_referral(resolver, job),
+    ));
+    let _ = syscall::cap_delete(job);
+    failed
+}
+
+/// Launch `test.seraph.asks.volume` naming the volume into `job`, whose
+/// ceiling does not hold it: the launch answers `PENDING`, the leader reads
+/// the referral with the volume's bit read-write, its index 0 as the
+/// session's first volume, and refuses it.
+fn volume_referral(resolver: u64, job: u64) -> Result<(), String>
+{
+    let paths = paths_of(&["/volumes/media"])?;
+    let handle = create_app(resolver, "test.seraph.asks.volume", &["view"])?;
+    let verdict = (|| {
+        let copy = syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND_GRANT)
+            .map_err(|e| format!("copying the launcher handle failed ({e})"))?;
+        let Some(msg) = viewd_labels::launch_view_message(&paths, None, copy)
+        else
+        {
+            let _ = syscall::cap_delete(copy);
+            return Err("the launch does not encode".to_string());
+        };
+        let reply = ipc_call(job, &msg, "LAUNCH_VIEW")?;
+        delete_caps(&reply);
+        let referred = viewd_labels::pending_ticket(&reply)
+            .ok_or_else(|| format!("LAUNCH_VIEW replied {:#x}, not a ticket", reply.label))?;
+        let after = referred.saturating_sub(1);
+        let next = ipc_call(
+            resolver,
+            &viewd_labels::referrals_message(ReferralsRequest::Next { after }),
+            "REFERRALS",
+        )?;
+        delete_caps(&next);
+        let volume = 1 << viewd_labels::REFERRED_VOLUMES_SHIFT;
+        let read = ReferralAnswer::from_reply(&next).is_some_and(|answer| {
+            answer.ticket == referred && answer.read_write == volume && answer.read_only == 0
+        });
+        let refuse = ReferralsRequest::Refuse { ticket: referred };
+        let refused = referrals(resolver, refuse);
+        if !read
+        {
+            return Err(format!(
+                "REFERRALS NEXT replied {:#x}, not the volume's referral",
+                next.label
+            ));
+        }
+        expect(refused?, viewd_errors::SUCCESS)
+    })();
+    destroy(handle);
+    verdict
 }

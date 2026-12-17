@@ -116,7 +116,11 @@ until [#2155](https://github.com/kottlerg/seraph/issues/2155). A launch naming a
 job's ceiling installs nothing: the view service answers it with a ticket and refers it to the
 leader, which reads and refuses its referrals, and the launcher reads the end, refused or timed out,
 a job holding a quota of tickets ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)
-§ Referrals). An entry not granted is absent. The
+§ Referrals). A volume reaches the session view at `/volumes/<name>` only through a volume placer
+the leader mints, a badge that places a root and does nothing else, and a launch holds it by its
+`volume:<name>` ask within the job's ceiling or by a whole-namespace grant
+([services/viewd/docs/view.md](../services/viewd/docs/view.md) § Volumes). An entry not granted is
+absent. The
 child holds its app's own storage as its entry declares it (§ Asks and declarations), `/self`, the
 `/apps` trees its launcher passes from its own view, and the working directory the launch names when
 its view holds it. A launched child receives a job badge as `viewd.job` to launch into its job

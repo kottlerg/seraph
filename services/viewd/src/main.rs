@@ -37,9 +37,10 @@
 //! composed the view, [`NAMESPACE_THREADS`] threads receive on the
 //! namespace endpoint, one on the tmpfs endpoint, one on the apps
 //! endpoint, and one drains the ends of launched processes and jobs, whose
-//! locks are their own (`tmpfs`, `apps`, `launch`). The view is read-only after `INIT`; the one lock is
-//! the forwarded entries' table (`tree::Forwards`), held for a lookup or an
-//! insert in it and never across a call. Each thread calls on its own IPC
+//! locks are their own (`tmpfs`, `apps`, `launch`). The view is read-only after `INIT`
+//! apart from two tables, each behind its own lock, held for a lookup or an
+//! insert in it, never across a call and never with the other: the
+//! forwarded entries' caps and the session's volumes (`tree::Viewd`). Each thread calls on its own IPC
 //! buffer.
 
 mod apps;
@@ -49,6 +50,7 @@ mod resolve;
 mod sets;
 mod tmpfs;
 mod tree;
+mod volumes;
 mod walk;
 
 use ipc::gate::{Admitted, REQUEST_REFUSED, Refusal, gate};
@@ -133,7 +135,7 @@ struct Endpoints
 
 /// Serve the request endpoint `request` for viewd's lifetime: `INIT`
 /// once, then `RESOLVE_COMMAND`, `RESOLVE_APP`, `ADOPT_LEADER`, `JOB_BADGE`,
-/// `LAUNCH_VIEW`, `REFERRALS` and `TICKET`. A receive that keeps failing exits viewd
+/// `LAUNCH_VIEW`, `REFERRALS`, `TICKET`, `VOLUME_PLACER` and `ADD_VOLUME`. A receive that keeps failing exits viewd
 /// (`ipc::recv_guard`), and sessiond ends the session.
 fn serve_requests(request: u64, endpoints: Endpoints) -> !
 {
@@ -225,7 +227,9 @@ fn answer(
             | ViewOp::LaunchView
             | ViewOp::AdoptLeader
             | ViewOp::Referrals
-            | ViewOp::Ticket,
+            | ViewOp::Ticket
+            | ViewOp::VolumePlacer
+            | ViewOp::AddVolume,
             None,
         ) =>
         {
@@ -263,6 +267,10 @@ fn answer(
         }
         (ViewOp::Referrals, Some(viewd)) => referrals_into(admitted, viewd, reply),
         (ViewOp::Ticket, Some(viewd)) => reply.set_status(launch::ticket(viewd, admitted)),
+        (ViewOp::VolumePlacer | ViewOp::AddVolume, Some(viewd)) =>
+        {
+            volumes_into(admitted, viewd, endpoints.request, reply);
+        }
         // `Endpoint::Request` holds only the operations above.
         (ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward, _) =>
         {
@@ -281,6 +289,27 @@ fn referrals_into(admitted: &Admitted<'_, ViewOp>, viewd: &Viewd, reply: &mut Re
     {
         Ok(answer) => reply.set(answer),
         Err(code) => reply.set_status(code),
+    }
+}
+
+/// Answer the `VOLUME_PLACER` or `ADD_VOLUME` `admitted` on `viewd`'s view
+/// into `reply`, a placer minted on `request`: kept out of [`answer`], as
+/// [`referrals_into`] is.
+#[inline(never)]
+fn volumes_into(admitted: &Admitted<'_, ViewOp>, viewd: &Viewd, request: u64, reply: &mut Reply)
+{
+    if admitted.op() == ViewOp::VolumePlacer
+    {
+        match volumes::volume_placer(request)
+        {
+            Ok(answer) => reply.set_or_delete_caps(answer),
+            Err(code) => reply.set_status(code),
+        }
+    }
+    else
+    {
+        let outcome = volumes::add_volume(viewd, admitted);
+        reply.set_status(outcome.err().unwrap_or(viewd_errors::SUCCESS));
     }
 }
 

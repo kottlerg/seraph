@@ -677,8 +677,9 @@ fn qemu_outcome(status: Option<ExitStatus>, shutdown: Option<Result<String, Stri
 
 /// Once the GDB stub service has attached to `name`, connect to it over the
 /// debug port on `port`, move the target's main thread to program counter 0
-/// at `point`, and detach. Returns the moment of the last detach, which
-/// resumes the thread.
+/// at `point`, and detach. Returns the moment before the last detach, which
+/// resumes the thread: the power-off its death causes can come before the
+/// detach returns.
 fn kill_through_stub(
     guest: &mut Guest,
     arch: Arch,
@@ -710,7 +711,7 @@ fn kill_through_stub(
         // The attach holds every thread of the target, and the boot waits on
         // devmgr and vfsd: released until the system is up, the target is
         // held again by the next `qSupported`, which finds the stub detached.
-        stub.expect_ok(b"D")?;
+        stub.detach()?;
         let awaited: Vec<&str> = [READY_MARKER, RECONCILED_MARKER]
             .into_iter()
             .filter(|m| !seen.iter().any(|l| l.contains(m)))
@@ -725,6 +726,7 @@ fn kill_through_stub(
         KillPoint::RestartsSpent => restart_budget::RESTART_BURST.saturating_add(1),
         KillPoint::Attach | KillPoint::SystemUp => 1,
     };
+    let mut resumed = None;
     for kill in 1..=kills
     {
         if kill > 1
@@ -769,8 +771,9 @@ fn kill_through_stub(
             }
             stub.request(b"qSupported")?;
         }
-        let pc = debug_stub::kill_held(&mut stub, arch, name)
+        let (pc, at) = debug_stub::kill_held(&mut stub, arch, name)
             .with_context(|| format!("kill {kill} of {kills}"))?;
+        resumed = Some(at);
         step(&format!(
             "core-death test: kill {kill} of {kills}: moved {name}'s main thread from {pc:#x} to 0"
         ));
@@ -779,7 +782,7 @@ fn kill_through_stub(
             thread::sleep(REAP_PAUSE);
         }
     }
-    Ok(Instant::now())
+    resumed.context("no kill was made")
 }
 
 /// Type [`SERIAL_INPUT`] `times` times, the first once the VM has had time

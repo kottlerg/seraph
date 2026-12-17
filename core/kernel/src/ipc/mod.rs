@@ -800,6 +800,8 @@ pub mod notification;
 pub mod recv_park;
 pub mod upcall;
 pub mod wait_set;
+#[cfg(test)]
+mod wait_set_member_model;
 
 #[cfg(test)]
 mod tests

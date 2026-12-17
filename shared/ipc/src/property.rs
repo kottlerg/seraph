@@ -30,7 +30,9 @@
 //! `READ_APP_FILE` request's ([`ReadAppFileRequest::decode`]) and a
 //! `CREATE_FROM_APP` request's app block ([`AppTarget::decode`]), and
 //! a `READ_VERIFIED` reader procmgr's reply ([`ReadVerifiedReply::decode`]),
-//! a launcher procmgr's `QUERY_IDENTITY` answer ([`IdentityAnswer::decode`]),
+//! a launcher procmgr's `QUERY_IDENTITY` answer ([`IdentityAnswer::decode`])
+//! and a view service its `QUERY_ROOT` answer ([`RootScope::decode`]),
+//! procmgr a `QUERY_ROOT` request's pin ([`QueryRootRequest::decode`]),
 //! argv/env header ([`ArgvEnvHeader::from_words`]), and its clients its list
 //! entries ([`unpack_list_entry`], [`unpack_child_entry`]); memmgr reads a
 //! request's destination ([`dest_spans`]) and classes its labels
@@ -122,12 +124,14 @@ use crate::procmgr_labels::{
     APP_TARGET_MAX_WORDS, ARGV_ENV_HEADER_WORDS, AppTarget, ArgvEnvHeader, CREATE_APP_ENTRY_MAX,
     CREATE_APP_IDENTIFIER_MAX, CREATE_APP_OWN_PROGRAM, CREATE_APP_PATH_MAX, CREATE_ARGV_ENV,
     CREATE_MEMORY_MAX, CREATE_NAME_MAX, EVENTS_MAX, EXIT_AS_WORDS, ExitAsRequest, IDENTITY_FLAGS,
-    IDENTITY_RECORDED, IDENTITY_REPLY_MAX_WORDS, INTERRUPT_WORDS, IdentityAnswer, InterruptRequest,
-    LIST_CHILDREN_WORDS_PER_ENTRY, LIST_PROCESSES_PAGE, LIST_PROCESSES_WORDS_PER_ENTRY,
-    NARROW_WORDS, NarrowRequest, READ_APP_FILE_MAX_WORDS, READ_APP_FILE_PATH_MAX,
-    READ_APP_FILE_PATH_WORD, READ_VERIFIED_REPLY_WORDS, ReadAppFileRequest, ReadVerifiedReply,
-    ReadVerifiedRequest, TakenEvents, create_name, pack_child_entry, pack_list_entry,
-    read_verified_name, unpack_child_entry, unpack_list_entry,
+    IDENTITY_RECORDED, IDENTITY_REPLY_MAX_WORDS, IDENTITY_TARGET_WORD, INTERRUPT_WORDS,
+    IdentityAnswer, InterruptRequest, LIST_CHILDREN_WORDS_PER_ENTRY, LIST_PROCESSES_PAGE,
+    LIST_PROCESSES_WORDS_PER_ENTRY, NARROW_WORDS, NarrowRequest, QUERY_ROOT_WORDS,
+    QueryRootRequest, READ_APP_FILE_MAX_WORDS, READ_APP_FILE_PATH_MAX, READ_APP_FILE_PATH_WORD,
+    READ_VERIFIED_REPLY_WORDS, ROOT_SCOPE_WORDS, ReadAppFileRequest, ReadVerifiedReply,
+    ReadVerifiedRequest, RootScope, TRUST_SCOPE_MACHINE, TRUST_SCOPE_OWNER, TRUST_SCOPE_SYSTEM,
+    TakenEvents, create_name, pack_child_entry, pack_list_entry, read_verified_name,
+    unpack_child_entry, unpack_list_entry,
 };
 use crate::procmgr_labels::{
     INDEX_ADMIT_MAX, OPEN_INDEX_MAX_WORDS, OPEN_INDEX_REPLY_WORDS, OpenIndexReply,
@@ -4481,8 +4485,9 @@ pub(crate) fn trust_dirs_holds(req: &IpcMessage)
 /// `CREATE_FROM_APP`'s app block, `QUERY_IDENTITY`'s answer, a launcher's
 /// `NARROW`, `INTERRUPT`, `EXIT_AS`, an `INSTALL_VIEW` round, a
 /// `CONFIGURE_TREE` round, `LIST_JOBS`, `TAKE_EVENTS`'s reply, an
-/// `OPEN_INDEX` request and reply, a `READ_MEMBER` request, and a
-/// `TRUST_EXTEND` request's directories.
+/// `OPEN_INDEX` request and reply, a `READ_MEMBER` request, a
+/// `TRUST_EXTEND` request's directories, and a `QUERY_ROOT` request and
+/// reply.
 fn app_requests_hold(msg: &IpcMessage)
 {
     open_index_request_holds(msg);
@@ -4493,6 +4498,8 @@ fn app_requests_hold(msg: &IpcMessage)
     list_jobs_request_holds(msg);
     create_from_app_request_holds(msg);
     identity_answer_holds(msg);
+    query_root_request_holds(msg);
+    root_scope_holds(msg);
     narrow_request_holds(msg);
     interrupt_request_holds(msg);
     exit_as_request_holds(msg);
@@ -5121,10 +5128,10 @@ pub(crate) fn app_target_round_trip_holds(label: u64, at: usize, read: AppTarget
 /// [`IdentityAnswer::decode`] reads a `QUERY_IDENTITY` reply's flags word 0:
 /// none when the reply delivers no word or the flags hold a bit outside the
 /// three; `Unrecorded` when they are zero; none when they are not zero but
-/// lack `IDENTITY_RECORDED`; and otherwise a record exactly when the
-/// identifier's and the entry's name blocks follow the pin at words 1 to 8
-/// and the hash at words 9 to 16, read as their words' bytes in
-/// little-endian order. What it reads, encoded by
+/// lack `IDENTITY_RECORDED`; and otherwise a record exactly when a root scope
+/// reads at words 1 to 5 ([`root_scope_read`]) and the identifier's and the
+/// entry's name blocks follow the pin at words 6 to 13 and the hash at words
+/// 14 to 21, read as their words' bytes in little-endian order. What it reads, encoded by
 /// [`IdentityAnswer::encode`], is read back the same.
 pub(crate) fn identity_answer_holds(reply: &IpcMessage)
 {
@@ -5155,7 +5162,9 @@ pub(crate) fn identity_answer_decoded(reply: &IpcMessage) -> Option<IdentityAnsw
     }
     else
     {
-        entry_blocks(reply, 17).map(|_| false)
+        root_scope_read(reply, 1)
+            .and(entry_blocks(reply, 22))
+            .map(|_| false)
     };
     let judged = matches!(
         (decoded, expected),
@@ -5166,11 +5175,12 @@ pub(crate) fn identity_answer_decoded(reply: &IpcMessage) -> Option<IdentityAnsw
     assert!(judged, "a QUERY_IDENTITY reply was judged otherwise");
     if let Some(IdentityAnswer::Recorded(record)) = decoded
     {
-        let names = entry_blocks(reply, 17);
+        let names = entry_blocks(reply, 22);
         assert!(
             record.flags == flags
-                && digest_is(&record.pin, reply, 1)
-                && digest_is(&record.seal_hash, reply, 9)
+                && root_scope_is(&record.root, reply, 1)
+                && digest_is(&record.pin, reply, IDENTITY_TARGET_WORD)
+                && digest_is(&record.seal_hash, reply, 14)
                 && names.is_some_and(|(id, name)| core::ptr::eq(record.identifier, id)
                     && core::ptr::eq(record.entry, name)),
             "a QUERY_IDENTITY record's words were misread"
@@ -5195,6 +5205,7 @@ pub(crate) fn identity_round_trip_holds(label: u64, read: IdentityAnswer<'_>)
         (Some(IdentityAnswer::Recorded(a)), IdentityAnswer::Recorded(b)) =>
         {
             a.flags == b.flags
+                && a.root == b.root
                 && same_digest(&a.pin, &b.pin)
                 && same_digest(&a.seal_hash, &b.seal_hash)
                 && a.identifier == b.identifier
@@ -5206,6 +5217,115 @@ pub(crate) fn identity_round_trip_holds(label: u64, read: IdentityAnswer<'_>)
         same,
         "a QUERY_IDENTITY reply was not read back as it was built"
     );
+}
+
+/// Byte `i` of the label of a root scope at word `at` of `msg`: byte
+/// `i % 8` of word `at + 1 + i / 8`.
+fn label_byte(msg: &IpcMessage, at: usize, i: usize) -> u8
+{
+    byte(
+        word_of(msg, at.saturating_add(1).saturating_add(i / WORD)),
+        i % WORD,
+    )
+}
+
+/// The expected read of a root scope at word `at` of `msg`
+/// (`procmgr_labels::RootScope`): the scope word and the label's length,
+/// the count of bytes before the first NUL of the label's 32, when `msg`
+/// delivers the 5 words, every byte after that NUL is NUL, and either the
+/// scope is 0 and the label empty or the scope is one of the three scope
+/// bits and the label is not empty.
+pub(crate) fn root_scope_read(msg: &IpcMessage, at: usize) -> Option<(u64, usize)>
+{
+    if at.saturating_add(5) > msg.word_count()
+    {
+        return None;
+    }
+    let scope = word_of(msg, at);
+    let len = (0..32).find(|&i| label_byte(msg, at, i) == 0).unwrap_or(32);
+    let padded = (len..32).all(|i| label_byte(msg, at, i) == 0);
+    let named = matches!(
+        scope,
+        TRUST_SCOPE_SYSTEM | TRUST_SCOPE_MACHINE | TRUST_SCOPE_OWNER
+    );
+    (padded && (scope == 0 && len == 0 || named && len > 0)).then_some((scope, len))
+}
+
+/// Whether `read` is the root scope at word `at` of `msg`: its scope the
+/// scope word, its label the label's bytes before the first NUL.
+fn root_scope_is(read: &RootScope<'_>, msg: &IpcMessage, at: usize) -> bool
+{
+    root_scope_read(msg, at).is_some_and(|(scope, len)| {
+        read.scope == scope
+            && read.label.len() == len
+            && read
+                .label
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| b == label_byte(msg, at, i))
+    })
+}
+
+/// [`RootScope::decode`] reads a `QUERY_ROOT` reply's words 0 to 4 exactly
+/// as [`root_scope_read`] does, and what it reads, encoded by
+/// [`RootScope::encode`], is read back the same.
+pub(crate) fn root_scope_holds(reply: &IpcMessage)
+{
+    let decoded = RootScope::decode(reply, 0);
+    let expected = root_scope_read(reply, 0);
+    assert!(
+        decoded.is_some() == expected.is_some()
+            && decoded.is_none_or(|read| root_scope_is(&read, reply, 0)),
+        "a root scope was judged otherwise"
+    );
+    if let Some(read) = decoded
+    {
+        root_scope_round_trip_holds(reply.label, read);
+    }
+}
+
+/// [`RootScope::encode`] of `read` in a reply labelled `label` writes it
+/// exactly when it is a valid scope ([`RootScope::is_valid`]), and what it
+/// writes [`RootScope::decode`] reads back as `read`.
+pub(crate) fn root_scope_round_trip_holds(label: u64, read: RootScope<'_>)
+{
+    let mut words = [0u64; ROOT_SCOPE_WORDS];
+    let encoded = read.encode(&mut words, 0);
+    assert!(
+        encoded.is_some() == read.is_valid(),
+        "a root scope was encoded otherwise"
+    );
+    if encoded.is_some()
+    {
+        let sent = IpcMessage::builder(label).words(0, &words).build();
+        assert!(
+            RootScope::decode(&sent, 0) == Some(read),
+            "a root scope was not read back as it was built"
+        );
+    }
+}
+
+/// [`QueryRootRequest::decode`] reads a request of exactly 8 data words as
+/// the pin those words hold, little-endian, and nothing else; what it reads
+/// is read back the same.
+pub(crate) fn query_root_request_holds(req: &IpcMessage)
+{
+    let decoded = QueryRootRequest::decode(req);
+    assert!(
+        decoded.is_some() == (req.word_count() == QUERY_ROOT_WORDS)
+            && decoded.is_none_or(|read| digest_is(&read.pin, req, 0)),
+        "a QUERY_ROOT request was judged otherwise"
+    );
+    if let Some(read) = decoded
+    {
+        let again = IpcMessage::builder(req.label)
+            .words(0, &read.words())
+            .build();
+        assert!(
+            QueryRootRequest::decode(&again) == Some(read),
+            "a QUERY_ROOT request was not read back as it was built"
+        );
+    }
 }
 
 /// The expected read of entry `index` of a list reply's `words` whose

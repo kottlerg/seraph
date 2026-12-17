@@ -2013,7 +2013,11 @@ pub(crate) fn entry_names(msg: &crate::IpcMessage, at: usize) -> Option<(&[u8], 
 /// [`IdentityAnswer`] in its data words: one word, zero, when the process has
 /// no such record (a process not created from an app, or the interpreter of
 /// an entry that is not interpreted); otherwise the record
-/// ([`IdentityRecord`]). `INVALID_BADGE` when no live process has the badge.
+/// ([`IdentityRecord`]), with the scope the process's tree gives the record's
+/// root and the root's label ([`RootScope`]), which procmgr reads from the
+/// boot store and the tree's anchor set as it answers. A record at its longest
+/// fills every data word of the reply ([`IDENTITY_REPLY_MAX_WORDS`]).
+/// `INVALID_BADGE` when no live process has the badge.
 /// Specified in `services/procmgr/docs/ipc-interface.md` § Label 40:
 /// `QUERY_IDENTITY`.
 pub const QUERY_IDENTITY: u64 = 40;
@@ -2040,12 +2044,141 @@ pub const IDENTITY_OWN_PROGRAM: u64 = 1 << 2;
 /// Every [`QUERY_IDENTITY`] reply flag.
 pub const IDENTITY_FLAGS: u64 = IDENTITY_RECORDED | IDENTITY_INTERPRETED | IDENTITY_OWN_PROGRAM;
 
-/// The most data words a [`QUERY_IDENTITY`] reply carries: the flags, the
-/// pin, the hash, and the identifier's and the entry's name blocks at their
-/// longest.
-pub const IDENTITY_REPLY_MAX_WORDS: usize = 1 + APP_TARGET_MAX_WORDS;
+/// A root's trust scope (bit 0): the boot store holds it, so it verifies
+/// every process of every tree (docs/signing.md § Scopes).
+pub const TRUST_SCOPE_SYSTEM: u64 = 1;
 
-const _: () = core::assert!(IDENTITY_REPLY_MAX_WORDS <= crate::MSG_DATA_WORDS_MAX);
+/// A root's trust scope (bit 1): the anchor set of the process's tree holds
+/// it, from a trust file of the machine's statement ([`TRUST_EXTEND`]).
+pub const TRUST_SCOPE_MACHINE: u64 = 1 << 1;
+
+/// A root's trust scope (bit 2): an owner's. No tree's anchor set holds an
+/// owner's root, so no reply names this scope.
+pub const TRUST_SCOPE_OWNER: u64 = 1 << 2;
+
+/// Every trust scope.
+pub const TRUST_SCOPES: u64 = TRUST_SCOPE_SYSTEM | TRUST_SCOPE_MACHINE | TRUST_SCOPE_OWNER;
+
+/// The longest root label a [`RootScope`] carries: an anchor's label at its
+/// longest (`objsig::LABEL_LEN`).
+pub const ROOT_LABEL_MAX: usize = 32;
+
+/// The data words of a [`RootScope`]: the scope, then the label's
+/// [`ROOT_LABEL_MAX`] bytes.
+pub const ROOT_SCOPE_WORDS: usize = 1 + ROOT_LABEL_MAX / 8;
+
+/// The scope a process's tree gives a root and the root's label, as
+/// [`QUERY_IDENTITY`] and [`QUERY_ROOT`] answer them: the boot store's
+/// anchor makes the root a system root, whatever else lists it, and the tree's
+/// anchor set a machine root; a root neither holds has no scope.
+///
+/// On the wire: one word, the scope, then the label in [`ROOT_LABEL_MAX`]
+/// bytes, NUL-padded, in little-endian words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootScope<'a>
+{
+    /// One bit of [`TRUST_SCOPES`], or 0 when the tree holds no such root.
+    pub scope: u64,
+    /// The root's label: the boot store anchor's for a system root, the
+    /// trust file's for a machine root; 1 to [`ROOT_LABEL_MAX`] bytes with
+    /// no NUL for a scope, empty for none. procmgr gives it as the anchor
+    /// holds it, whose parsers took UTF-8 only; a reader that shows it reads
+    /// it as text.
+    pub label: &'a [u8],
+}
+
+impl<'a> RootScope<'a>
+{
+    /// No scope: the tree holds no such root.
+    pub const NONE: RootScope<'static> = RootScope {
+        scope: 0,
+        label: &[],
+    };
+
+    /// Whether `scope` and `label` make a scope the wire carries: no scope
+    /// with no label, or one bit of [`TRUST_SCOPES`] with a label of 1 to
+    /// [`ROOT_LABEL_MAX`] bytes and no NUL.
+    #[must_use]
+    pub fn is_valid(&self) -> bool
+    {
+        if self.scope == 0
+        {
+            return self.label.is_empty();
+        }
+        self.scope & !TRUST_SCOPES == 0
+            && self.scope.is_power_of_two()
+            && !self.label.is_empty()
+            && self.label.len() <= ROOT_LABEL_MAX
+            && !self.label.contains(&0)
+    }
+
+    /// The scope at data words `at` to `at + ROOT_SCOPE_WORDS - 1` of
+    /// `msg`, the label its bytes up to the first NUL: `None` when `msg`
+    /// does not deliver those words, a byte after the label's first NUL is
+    /// not NUL, or what is read is no valid scope ([`Self::is_valid`]).
+    #[must_use]
+    pub fn decode(msg: &'a crate::IpcMessage, at: usize) -> Option<Self>
+    {
+        if at.checked_add(ROOT_SCOPE_WORDS)? > msg.word_count()
+        {
+            return None;
+        }
+        let first = at.checked_add(1)?.checked_mul(8)?;
+        let bytes = msg
+            .data_bytes()
+            .get(first..first.checked_add(ROOT_LABEL_MAX)?)?;
+        let len = bytes
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(ROOT_LABEL_MAX);
+        let (label, padding) = bytes.split_at_checked(len)?;
+        let read = Self {
+            scope: msg.word(at),
+            label,
+        };
+        (padding.iter().all(|&byte| byte == 0) && read.is_valid()).then_some(read)
+    }
+
+    /// Write the scope to `out` from word `at` and return the word after
+    /// it. `None` when it is no valid scope ([`Self::is_valid`]) or `out`
+    /// cannot hold it.
+    #[must_use]
+    pub fn encode(&self, out: &mut [u64], at: usize) -> Option<usize>
+    {
+        if !self.is_valid()
+        {
+            return None;
+        }
+        let end = at.checked_add(ROOT_SCOPE_WORDS)?;
+        let (scope, label) = out.get_mut(at..end)?.split_first_mut()?;
+        *scope = self.scope;
+        let mut bytes = [0u8; ROOT_LABEL_MAX];
+        bytes
+            .get_mut(..self.label.len())?
+            .copy_from_slice(self.label);
+        for (word, chunk) in label.iter_mut().zip(bytes.as_chunks::<8>().0)
+        {
+            *word = u64::from_le_bytes(*chunk);
+        }
+        Some(end)
+    }
+}
+
+/// The data word of a [`QUERY_IDENTITY`] record that starts its app block:
+/// past the flags and the root's scope.
+pub const IDENTITY_TARGET_WORD: usize = 1 + ROOT_SCOPE_WORDS;
+
+/// The most data words a [`QUERY_IDENTITY`] reply carries: the flags, the
+/// root's scope and label, the pin, the hash, and the identifier's and the
+/// entry's name blocks at their longest. That is every data word a message
+/// carries: a field added to the reply needs another layout.
+pub const IDENTITY_REPLY_MAX_WORDS: usize = IDENTITY_TARGET_WORD + APP_TARGET_MAX_WORDS;
+
+const _: () = core::assert!(
+    IDENTITY_REPLY_MAX_WORDS == crate::MSG_DATA_WORDS_MAX
+        && ROOT_SCOPE_WORDS == 5
+        && ROOT_LABEL_MAX % 8 == 0
+);
 
 /// A record procmgr keeps of an app a process was created from; for the
 /// interpreter's, `entry` is the interpreter's entry and `flags` hold
@@ -2055,6 +2188,8 @@ pub struct IdentityRecord<'a>
 {
     /// The reply's flags, [`IDENTITY_RECORDED`] among them.
     pub flags: u64,
+    /// The scope the process's tree gives the root `pin` pins, and its label.
+    pub root: RootScope<'a>,
     /// The pin of the root the app's seal chains to.
     pub pin: [u8; 64],
     /// The seal hash procmgr verified.
@@ -2071,7 +2206,8 @@ pub enum IdentityAnswer<'a>
 {
     /// The process has no such record: one word, zero.
     Unrecorded,
-    /// The record: the flags word, then the pin, the hash and the two name
+    /// The record: the flags word, the root's scope ([`RootScope`]), then
+    /// from [`IDENTITY_TARGET_WORD`] the pin, the hash and the two name
     /// blocks laid out as an [`AppTarget::Entry`] block.
     Recorded(IdentityRecord<'a>),
 }
@@ -2080,8 +2216,9 @@ impl<'a> IdentityAnswer<'a>
 {
     /// The answer the reply `reply` carries: `None` when it delivers no
     /// flags word, its flags hold a bit outside [`IDENTITY_FLAGS`] or are
-    /// not zero without [`IDENTITY_RECORDED`], or a record's name blocks do
-    /// not decode as [`AppTarget::decode`] reads them.
+    /// not zero without [`IDENTITY_RECORDED`], or a record's root scope does
+    /// not decode ([`RootScope::decode`]) or its name blocks do not decode as
+    /// [`AppTarget::decode`] reads them.
     #[must_use]
     pub fn decode(reply: &'a crate::IpcMessage) -> Option<Self>
     {
@@ -2098,11 +2235,13 @@ impl<'a> IdentityAnswer<'a>
         {
             return (flags == 0).then_some(Self::Unrecorded);
         }
-        let (identifier, entry) = entry_names(reply, 1 + 2 * APP_DIGEST_WORDS)?;
+        let root = RootScope::decode(reply, 1)?;
+        let (identifier, entry) = entry_names(reply, IDENTITY_TARGET_WORD + 2 * APP_DIGEST_WORDS)?;
         Some(Self::Recorded(IdentityRecord {
             flags,
-            pin: digest_at(reply, 1),
-            seal_hash: digest_at(reply, 1 + APP_DIGEST_WORDS),
+            root,
+            pin: digest_at(reply, IDENTITY_TARGET_WORD),
+            seal_hash: digest_at(reply, IDENTITY_TARGET_WORD + APP_DIGEST_WORDS),
             identifier,
             entry,
         }))
@@ -2110,7 +2249,8 @@ impl<'a> IdentityAnswer<'a>
 
     /// Write the answer's data words to `out` and return how many there are.
     /// `None` for a record whose flags lack [`IDENTITY_RECORDED`] or hold a
-    /// bit outside [`IDENTITY_FLAGS`], or whose names are empty or past their
+    /// bit outside [`IDENTITY_FLAGS`], whose root scope is not valid
+    /// ([`RootScope::is_valid`]), or whose names are empty or past their
     /// longest.
     #[must_use]
     pub fn encode(&self, out: &mut [u64; IDENTITY_REPLY_MAX_WORDS]) -> Option<usize>
@@ -2128,16 +2268,19 @@ impl<'a> IdentityAnswer<'a>
         {
             return None;
         }
-        let (flags, block) = out.split_first_mut()?;
-        *flags = record.flags;
-        let block: &mut [u64; APP_TARGET_MAX_WORDS] = block.try_into().ok()?;
+        *out.first_mut()? = record.flags;
+        record.root.encode(out, 1)?;
+        let block: &mut [u64; APP_TARGET_MAX_WORDS] =
+            out.get_mut(IDENTITY_TARGET_WORD..)?.try_into().ok()?;
         let target = AppTarget::Entry {
             pin: record.pin,
             seal_hash: record.seal_hash,
             identifier: record.identifier,
             entry: record.entry,
         };
-        target.encode(block).map(|count| count.saturating_add(1))
+        target
+            .encode(block)
+            .map(|count| count.saturating_add(IDENTITY_TARGET_WORD))
     }
 }
 
@@ -3114,6 +3257,61 @@ pub const TRUST_EXTEND: u64 = 57;
 /// `RELEASE_TREE_CREATOR`.
 pub const RELEASE_TREE_CREATOR: u64 = 58;
 
+/// Ask procmgr which scope the sender's own tree gives a root, and the root's
+/// label: sent on the sender's own procmgr cap, a client badge of kind 0,
+/// `data[0..8]` the root's pin ([`QueryRootRequest`]), no cap. procmgr's
+/// request gate ([`APP_TABLE`]) refuses any other badge, and a request of
+/// other than [`QUERY_ROOT_WORDS`] data words or with a cap, with
+/// `gate::REQUEST_REFUSED`. A view service asks it of each root its sets'
+/// rows name, and composes no row of a root its tree does not trust.
+///
+/// Replies `SUCCESS` with the [`RootScope`] in its [`ROOT_SCOPE_WORDS`]
+/// data words: the boot store's root a system root, a root of the sender's
+/// tree's anchor set a machine root, and no scope when neither holds it.
+/// procmgr reads the sender's own tree only, so the answer does not differ by
+/// whether another tree holds the root; it allocates nothing, and its work is
+/// a lookup in the store and one in the set, of at most `objsig::SET_MAX`
+/// roots. `UNAUTHORIZED` when the sender's signature policy does not hold
+/// the app role, as for [`READ_APP_FILE`]; `INVALID_BADGE` when no live
+/// process has the badge. Specified in
+/// `services/procmgr/docs/ipc-interface.md` § Label 59: `QUERY_ROOT`.
+pub const QUERY_ROOT: u64 = 59;
+
+/// The data words of a [`QUERY_ROOT`] request: the pin.
+pub const QUERY_ROOT_WORDS: usize = APP_DIGEST_WORDS;
+
+/// A [`QUERY_ROOT`] request's data words: the pin of the root asked about,
+/// in [`APP_DIGEST_WORDS`] words, little-endian.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueryRootRequest
+{
+    /// The root's pin.
+    pub pin: [u8; 64],
+}
+
+impl QueryRootRequest
+{
+    /// The request `req` carries: `None` unless it delivers exactly
+    /// [`QUERY_ROOT_WORDS`] data words.
+    #[must_use]
+    pub fn decode(req: &crate::IpcMessage) -> Option<Self>
+    {
+        (req.word_count() == QUERY_ROOT_WORDS).then(|| Self {
+            pin: digest_at(req, 0),
+        })
+    }
+
+    /// The request's data words.
+    #[must_use]
+    pub fn words(&self) -> [u64; QUERY_ROOT_WORDS]
+    {
+        let mut words = [0u64; QUERY_ROOT_WORDS];
+        // The array holds the digest's words, so the write always fits.
+        let _ = put_digest(&mut words, 0, &self.pin);
+        words
+    }
+}
+
 /// The most pins an [`OPEN_INDEX`] request names: image policy's
 /// `machine-config = admit` roots.
 pub const INDEX_ADMIT_MAX: usize = 4;
@@ -3532,6 +3730,8 @@ pub enum AppOp
     Create,
     /// [`QUERY_IDENTITY`], on the sender's own cap or on a process handle.
     QueryIdentity,
+    /// [`QUERY_ROOT`], on the sender's own cap.
+    QueryRoot,
 }
 
 /// The gate rows of procmgr's app labels. [`READ_APP_FILE`] and
@@ -3540,10 +3740,12 @@ pub enum AppOp
 /// [`DEBUG_AUTHORITY`], and [`CREATE_FROM_APP`] on a session creator and on
 /// a tree creator with any rights, its handler checking
 /// [`SESSION_RIGHT_HIDDEN_ENTRY`] for a hidden entry; [`QUERY_IDENTITY`] on a client badge, on a process
-/// handle, and on a launcher handle carrying [`LAUNCHER_RIGHT_QUERY`]. A row's
-/// counts are `u8`s, so the word counts are written as numbers, which the
-/// assert after [`APP_LABELS`] holds to the constants.
-const APP_ROWS: [crate::gate::Row<AppOp>; 7] = [
+/// handle, and on a launcher handle carrying [`LAUNCHER_RIGHT_QUERY`];
+/// [`QUERY_ROOT`] on a client badge with any rights, its handler checking the
+/// sender's signature policy. A row's counts are `u8`s, so the word counts
+/// are written as numbers, which the assert after [`APP_LABELS`] holds to the
+/// constants.
+const APP_ROWS: [crate::gate::Row<AppOp>; 8] = [
     crate::gate::Row {
         op: AppOp::ReadFile,
         opcode: READ_APP_FILE,
@@ -3607,6 +3809,15 @@ const APP_ROWS: [crate::gate::Row<AppOp>; 7] = [
         words: crate::gate::Count::exactly(1),
         caps: crate::gate::Count::exactly(0),
     },
+    crate::gate::Row {
+        op: AppOp::QueryRoot,
+        opcode: QUERY_ROOT,
+        mask: crate::gate::WHOLE_LABEL,
+        kind: Kind::CLIENT,
+        rights: crate::gate::Need::Nothing,
+        words: crate::gate::Count::exactly(8),
+        caps: crate::gate::Count::exactly(0),
+    },
 ];
 
 /// The table procmgr checks each request of an app label against
@@ -3617,7 +3828,7 @@ pub const APP_TABLE: crate::gate::Table<AppOp, crate::gate::BadgeLayout> =
     crate::gate::Table::new(&APP_ROWS);
 
 /// procmgr's app labels, which [`APP_TABLE`] serves.
-pub const APP_LABELS: [u64; 3] = [READ_APP_FILE, CREATE_FROM_APP, QUERY_IDENTITY];
+pub const APP_LABELS: [u64; 4] = [READ_APP_FILE, CREATE_FROM_APP, QUERY_IDENTITY, QUERY_ROOT];
 
 const _: () = core::assert!(
     APP_TABLE.serves_labels(&APP_LABELS)
@@ -3625,6 +3836,7 @@ const _: () = core::assert!(
         && READ_APP_FILE_MAX_WORDS == 49
         && CREATE_FROM_APP_MIN_WORDS == 2
         && CREATE_FROM_APP_MAX_WORDS == 63
+        && QUERY_ROOT_WORDS == 8
         && crate::MSG_CAP_SLOTS_MAX == 4
 );
 
@@ -4177,7 +4389,7 @@ mod proofs
     use super::{
         AppTarget, CREATE_APP_OWN_PROGRAM, CREATE_ARGV_ENV, CREATE_FROM_APP, CREATE_MEMORY_MAX,
         IDENTITY_FLAGS, IDENTITY_RECORDED, IdentityAnswer, IdentityRecord,
-        LIST_CHILDREN_WORDS_PER_ENTRY, create_app_word,
+        LIST_CHILDREN_WORDS_PER_ENTRY, ROOT_LABEL_MAX, RootScope, create_app_word,
     };
     use crate::property;
     use crate::svcmgr_labels::NAME_WORDS;
@@ -4374,34 +4586,45 @@ mod proofs
         );
     }
 
-    /// Every reply of up to 21 data words is decoded as a `QUERY_IDENTITY`
-    /// answer exactly: 21 words reach the flags, the pin, the hash and
-    /// one-word names, every refusal of the flags and of either name block.
-    /// The decoder reads no label, which the harness fixes. The round trip of
-    /// what it reads is [`every_identity_answer_is_read_back_as_it_was_built`]'s. The longest
-    /// loop is the harness's fill of the 21 words, so an unwind bound of 22
-    /// covers it.
+    /// Every reply of up to 26 data words is decoded as a `QUERY_IDENTITY`
+    /// answer exactly: 26 words reach the flags, the root's scope and label,
+    /// the pin, the hash and one-word names, every refusal of the flags, of
+    /// the scope and of either name block. The decoder reads no label, which
+    /// the harness fixes. The round trip of what it reads is
+    /// [`every_identity_answer_is_read_back_as_it_was_built`]'s. The longest
+    /// loops are the label's 32 bytes and the harness's fill of the 26 words,
+    /// so an unwind bound of 33 covers them.
     #[kani::proof]
-    #[kani::unwind(22)]
+    #[kani::unwind(33)]
     fn every_identity_answer_is_decoded_exactly()
     {
-        let mut reply = property::any_message::<21>();
+        let mut reply = property::any_message::<26>();
         reply.label = 0;
         let _ = property::identity_answer_decoded(&reply);
     }
 
     /// Every `QUERY_IDENTITY` answer, unrecorded or a record of any flags
-    /// `IDENTITY_RECORDED` is among and names of up to 9 bytes, encoded in a
-    /// reply of any label, is read back as it was built. Bounds as for
-    /// [`every_app_entry_is_read_back_as_it_was_built`].
+    /// `IDENTITY_RECORDED` is among, any valid root scope with a label of up
+    /// to 9 bytes, and names of up to 9 bytes, encoded in a reply of any
+    /// label, is read back as it was built. The label's 32 bytes are the
+    /// longest loop, so an unwind bound of 33 covers it; the names' bounds
+    /// are as for [`every_app_entry_is_read_back_as_it_was_built`].
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(33)]
     fn every_identity_answer_is_read_back_as_it_was_built()
     {
         let first: [u8; 9] = kani::any();
         let second: [u8; 9] = kani::any();
+        let label: [u8; 9] = kani::any();
         let flags: u64 = kani::any();
         kani::assume(flags & IDENTITY_RECORDED != 0 && flags & !IDENTITY_FLAGS == 0);
+        let len: usize = kani::any();
+        kani::assume(len <= 9);
+        let root = RootScope {
+            scope: kani::any(),
+            label: &label[..len],
+        };
+        kani::assume(root.is_valid());
         let read = if kani::any()
         {
             IdentityAnswer::Unrecorded
@@ -4410,6 +4633,7 @@ mod proofs
         {
             IdentityAnswer::Recorded(IdentityRecord {
                 flags,
+                root,
                 pin: kani::any(),
                 seal_hash: kani::any(),
                 identifier: property::any_name(&first),
@@ -4417,6 +4641,47 @@ mod proofs
             })
         };
         property::identity_round_trip_holds(kani::any(), read);
+    }
+
+    /// Every reply of up to 6 data words is decoded as a `QUERY_ROOT`
+    /// answer exactly: 5 words reach the scope and every byte of the label,
+    /// and a sixth a word past it. The label's 32 bytes are the longest loop,
+    /// so an unwind bound of 33 covers it.
+    #[kani::proof]
+    #[kani::unwind(33)]
+    fn every_root_scope_is_decoded_exactly()
+    {
+        property::root_scope_holds(&property::any_message::<6>());
+    }
+
+    /// Every root scope of any scope word and a label of up to 32 bytes of
+    /// any value is encoded exactly when it is valid, and read back as it was
+    /// built. Unwind bound as for [`every_root_scope_is_decoded_exactly`].
+    #[kani::proof]
+    #[kani::unwind(33)]
+    fn every_root_scope_is_encoded_exactly()
+    {
+        let label: [u8; ROOT_LABEL_MAX] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= ROOT_LABEL_MAX);
+        property::root_scope_round_trip_holds(
+            kani::any(),
+            RootScope {
+                scope: kani::any(),
+                label: &label[..len],
+            },
+        );
+    }
+
+    /// Every request of up to 9 data words is decoded as a `QUERY_ROOT`
+    /// exactly when it carries 8, and read back as it was built
+    /// (`property::query_root_request_holds`). The harness's fill of the 9
+    /// words is the longest loop, so an unwind bound of 10 covers it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_query_root_request_is_decoded_exactly()
+    {
+        property::query_root_request_holds(&property::any_message::<9>());
     }
 
     /// Every request of up to 3 data words is decoded as a `NARROW` exactly
@@ -6048,10 +6313,14 @@ mod tests
     {
         use procmgr_labels::{
             IDENTITY_INTERPRETED, IDENTITY_RECORDED, IDENTITY_REPLY_MAX_WORDS, IdentityAnswer,
-            IdentityRecord,
+            IdentityRecord, RootScope, TRUST_SCOPE_MACHINE, TRUST_SCOPE_SYSTEM,
         };
         let record = IdentityRecord {
             flags: IDENTITY_RECORDED | IDENTITY_INTERPRETED,
+            root: RootScope {
+                scope: TRUST_SCOPE_MACHINE,
+                label: b"machine root",
+            },
             pin: [3; 64],
             seal_hash: [4; 64],
             identifier: b"test.seraph.script",
@@ -6077,6 +6346,121 @@ mod tests
             ..record
         });
         assert!(unflagged.encode(&mut words).is_none());
+        let unscoped = IdentityAnswer::Recorded(IdentityRecord {
+            root: RootScope::NONE,
+            ..record
+        });
+        let count = unscoped.encode(&mut words).unwrap();
+        let msg = IpcMessage::builder(0).words(0, &words[..count]).build();
+        assert_eq!(IdentityAnswer::decode(&msg), Some(unscoped));
+        // A record at its longest fills every data word of a message.
+        let identifier = [b'a'; procmgr_labels::CREATE_APP_IDENTIFIER_MAX];
+        let entry = [b'b'; procmgr_labels::CREATE_APP_ENTRY_MAX];
+        let longest = IdentityAnswer::Recorded(IdentityRecord {
+            root: RootScope {
+                scope: TRUST_SCOPE_SYSTEM,
+                label: &[b'l'; procmgr_labels::ROOT_LABEL_MAX],
+            },
+            identifier: &identifier,
+            entry: &entry,
+            ..record
+        });
+        assert_eq!(longest.encode(&mut words), Some(crate::MSG_DATA_WORDS_MAX));
+        // A scope the record's words do not hold refuses the record.
+        let count = IdentityAnswer::Recorded(record).encode(&mut words).unwrap();
+        words[1] = TRUST_SCOPE_SYSTEM | TRUST_SCOPE_MACHINE;
+        let msg = IpcMessage::builder(0).words(0, &words[..count]).build();
+        assert_eq!(IdentityAnswer::decode(&msg), None);
+    }
+
+    // Defect caught: a view service and procmgr disagreeing on the root
+    // scope's layout, so a row of a root its tree does not trust is taken; a
+    // scope of two bits, an unnamed bit, a label with bytes after its NUL, or
+    // a scope without a label (or a label without one) read as one.
+    #[test]
+    fn a_root_scope_round_trips_and_refuses_what_it_cannot_be()
+    {
+        use procmgr_labels::{
+            QueryRootRequest, ROOT_LABEL_MAX, ROOT_SCOPE_WORDS, RootScope, TRUST_SCOPE_MACHINE,
+            TRUST_SCOPE_OWNER, TRUST_SCOPE_SYSTEM,
+        };
+        let mut words = [0u64; ROOT_SCOPE_WORDS];
+        let longest = [b'x'; ROOT_LABEL_MAX];
+        for root in [
+            RootScope::NONE,
+            RootScope {
+                scope: TRUST_SCOPE_SYSTEM,
+                label: b"local build root",
+            },
+            RootScope {
+                scope: TRUST_SCOPE_MACHINE,
+                label: &longest,
+            },
+            RootScope {
+                scope: TRUST_SCOPE_OWNER,
+                label: b"o",
+            },
+        ]
+        {
+            assert_eq!(root.encode(&mut words, 0), Some(ROOT_SCOPE_WORDS));
+            let msg = IpcMessage::builder(0).words(0, &words).build();
+            assert_eq!(RootScope::decode(&msg, 0), Some(root));
+            let short = IpcMessage::builder(0).words(0, &words[..4]).build();
+            assert_eq!(RootScope::decode(&short, 0), None);
+        }
+        let too_long = [b'x'; ROOT_LABEL_MAX + 1];
+        for invalid in [
+            RootScope {
+                scope: 0,
+                label: b"x",
+            },
+            RootScope {
+                scope: TRUST_SCOPE_SYSTEM,
+                label: b"",
+            },
+            RootScope {
+                scope: TRUST_SCOPE_SYSTEM | TRUST_SCOPE_OWNER,
+                label: b"x",
+            },
+            RootScope {
+                scope: 1 << 3,
+                label: b"x",
+            },
+            RootScope {
+                scope: TRUST_SCOPE_MACHINE,
+                label: b"a\0b",
+            },
+            RootScope {
+                scope: TRUST_SCOPE_MACHINE,
+                label: &too_long,
+            },
+        ]
+        {
+            assert_eq!(invalid.encode(&mut words, 0), None, "{invalid:?}");
+        }
+        let read = |scope: u64, label: [u8; 8], want: Option<(u64, &[u8])>| {
+            let msg = IpcMessage::builder(0)
+                .word(0, scope)
+                .word(1, u64::from_le_bytes(label))
+                .words(2, &[0, 0, 0])
+                .build();
+            let got = RootScope::decode(&msg, 0).map(|root| (root.scope, root.label));
+            assert_eq!(got, want, "{scope} {label:?}");
+        };
+        read(TRUST_SCOPE_SYSTEM, *b"ab\0\0\0\0\0\0", Some((1, b"ab")));
+        read(TRUST_SCOPE_SYSTEM, *b"ab\0c\0\0\0\0", None);
+        read(0, *b"\0\0\0\0\0\0\0\0", Some((0, b"")));
+        read(TRUST_SCOPE_MACHINE, *b"\0\0\0\0\0\0\0\0", None);
+        // The request is the pin alone.
+        let request = QueryRootRequest { pin: [7; 64] };
+        let msg = IpcMessage::builder(procmgr_labels::QUERY_ROOT)
+            .words(0, &request.words())
+            .build();
+        assert_eq!(QueryRootRequest::decode(&msg), Some(request));
+        let long = IpcMessage::builder(procmgr_labels::QUERY_ROOT)
+            .words(0, &[0; 9])
+            .build();
+        assert_eq!(QueryRootRequest::decode(&long), None);
     }
 
     // Defect caught: a request of no bytes, or with no name, decoded as one

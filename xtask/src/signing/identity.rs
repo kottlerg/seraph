@@ -1084,6 +1084,15 @@ mod tests
     use super::*;
     use crate::signing::testing::{counter, scratch, work_tree};
 
+    // Defect caught: the generated root's label changed without svctest's
+    // expectation of it, so the session_trust phase fails on a correct
+    // identity reply.
+    #[test]
+    fn the_generated_roots_label_is_the_one_svctest_expects()
+    {
+        assert_eq!(LOCAL_LABEL, svctest_fixtures::statements::BUILD_ROOT_LABEL);
+    }
+
     /// A seed source an existing identity never calls.
     fn no_draw(_: &mut [u8; 32])
     {

@@ -69,8 +69,8 @@ pub use name::{
 pub use store::{Anchor, AnchorSpec, BuiltinLock, Enrolment, TrustStore};
 pub use trailer::{Chain, Record, RecordSpec, Records, Signed, encode_trailer, split, trailer_len};
 pub use trust::{
-    AnchorSet, Anchors, SET_MAX, Scoped, TrustError, encode_trust_file, parse_trust_file,
-    root_usage,
+    AnchorSet, Anchors, Holder, SET_MAX, Scoped, TrustError, encode_trust_file, parse_trust_file,
+    root_holder, root_usage,
 };
 pub use verify::{
     CERTIFICATE_CACHE_LEN, CertificateCache, Expectation, RecordFailure, Refusal, Verified, verify,

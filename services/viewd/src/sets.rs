@@ -5,14 +5,22 @@
 
 //! The session's sets, read through procmgr's verified read in the
 //! configuration role, with their sub-listings, and the machine set after
-//! them (`crate::machine`), composed (`viewd_compose`).
+//! them (`crate::machine`), composed (`viewd_compose`). A row is taken only
+//! when the view service's own tree, the session's, trusts its root, which
+//! procmgr answers once for each root (`QUERY_ROOT`): a scope the profile's
+//! `trust` rule excludes gives its tree no root, so its apps are refused here
+//! and procmgr refuses a launch of them in any case.
 
 use ipc::viewd_errors;
 use ipc::viewd_labels::MachineSet;
+use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use objsig::app::listing::{Contents, Listing};
 use objsig::app::set::{Row, Set};
-use std::os::seraph::{VerifiedRole, namespace_lookup_file, read_verified, root_dir_cap};
-use viewd_compose::{Composer, Notice, View};
+use objsig::enrol::Pin;
+use std::os::seraph::{
+    VerifiedRole, namespace_lookup_file, read_verified, root_dir_cap, startup_info,
+};
+use viewd_compose::{Composer, Notice, Roots, View};
 
 /// The composition of a session's sets, with each set's install path and
 /// store directory, by the set's index, and the machine set's sequence the
@@ -25,26 +33,58 @@ pub(crate) struct Composed
     pub(crate) sequence: u64,
 }
 
-/// Take `row` of set `set` into `composer`.
-pub(crate) fn take(composer: &mut Composer, set: usize, row: &Row<'_>)
+/// Whether this view service's tree trusts the root `pin` pins: procmgr's
+/// `QUERY_ROOT` gives it a scope (services/procmgr/docs/ipc-interface.md
+/// § Label 59: `QUERY_ROOT`). A call that fails, or an answer that does not
+/// read, is logged and taken as no scope, so the row is refused.
+fn trusted(pin: &Pin) -> bool
 {
-    composer.row(
-        set,
-        row.identifier,
-        row.pin,
-        row.seal_hash,
-        row.commands.iter(),
-    );
+    let request = procmgr_labels::QueryRootRequest { pin: *pin };
+    let msg = IpcMessage::builder(procmgr_labels::QUERY_ROOT)
+        .words(0, &request.words())
+        .build();
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
+    let reply = unsafe { ipc::ipc_call(startup_info().procmgr_endpoint, &msg, ipc_buf) };
+    let scope = reply.ok().and_then(|reply| {
+        (reply.label == procmgr_errors::SUCCESS)
+            .then(|| procmgr_labels::RootScope::decode(&reply, 0).map(|root| root.scope))
+            .flatten()
+    });
+    scope.unwrap_or_else(|| {
+        std::os::seraph::log!(error: "procmgr did not answer the scope of a root");
+        0
+    }) != 0
+}
+
+/// Take `row` of set `set` into `composer` when the session's tree trusts
+/// its root, which `roots` keeps the answers for; refuse it otherwise.
+pub(crate) fn take(composer: &mut Composer, roots: &mut Roots, set: usize, row: &Row<'_>)
+{
+    if roots.trusts(row.pin, trusted)
+    {
+        composer.row(
+            set,
+            row.identifier,
+            row.pin,
+            row.seal_hash,
+            row.commands.iter(),
+        );
+    }
+    else
+    {
+        composer.untrusted(set, row.identifier);
+    }
 }
 
 /// Read the set at `path` and take its rows, those of its sub-listings
-/// included, into `composer` as set `set`.
+/// included, into `composer` as set `set`, each as [`take`] does.
 ///
 /// # Errors
 ///
 /// `SET_REFUSED`, logged, when the set or a sub-listing cannot be read, does
 /// not verify or does not parse.
-fn read_set(composer: &mut Composer, set: usize, path: &str) -> Result<(), u64>
+fn read_set(composer: &mut Composer, roots: &mut Roots, set: usize, path: &str) -> Result<(), u64>
 {
     let refused = |what: &dyn core::fmt::Display| {
         std::os::seraph::log!(error: "set {path} refused: {what}");
@@ -60,7 +100,7 @@ fn read_set(composer: &mut Composer, set: usize, path: &str) -> Result<(), u64>
         {
             for row in &rows
             {
-                take(composer, set, &row);
+                take(composer, roots, set, &row);
             }
         }
         Contents::Listings(references) =>
@@ -73,7 +113,7 @@ fn read_set(composer: &mut Composer, set: usize, path: &str) -> Result<(), u64>
                     .map_err(|e| refused(&format_args!("{listing_path}: {e:?}")))?;
                 for row in &listing.items()
                 {
-                    take(composer, set, &row);
+                    take(composer, roots, set, &row);
                 }
             }
         }
@@ -83,7 +123,8 @@ fn read_set(composer: &mut Composer, set: usize, path: &str) -> Result<(), u64>
 
 /// Read and compose the sets at `paths`, in the profile's order, then the
 /// machine set `machine` names, when it names one: an app the image's sets
-/// hold already keeps their root (`Notice::SecondRoot`).
+/// hold already keeps their root (`Notice::SecondRoot`). A row of a root the
+/// session's tree does not trust is refused (`Notice::Untrusted`).
 ///
 /// # Errors
 ///
@@ -96,19 +137,24 @@ pub(crate) fn compose<'p>(
 ) -> Result<Composed, u64>
 {
     let mut composer = Composer::new();
+    let mut roots = Roots::new();
     let mut held = Vec::new();
     let mut stores = Vec::new();
     for (set, path) in paths.enumerate()
     {
         let store = viewd_compose::store_of(path).ok_or(viewd_errors::INVALID_ARGUMENT)?;
         let text = core::str::from_utf8(path).map_err(|_| viewd_errors::INVALID_ARGUMENT)?;
-        read_set(&mut composer, set, text)?;
+        read_set(&mut composer, &mut roots, set, text)?;
         held.push(path.to_vec());
         stores.push(store.to_vec());
     }
     let sequence = machine.map_or(0, |machine| {
-        let accepted =
-            crate::machine::read(&mut composer, held.len(), machine.handle, machine.mark);
+        let accepted = crate::machine::read(
+            (&mut composer, &mut roots),
+            held.len(),
+            machine.handle,
+            machine.mark,
+        );
         held.push(crate::machine::SET_PATH.to_vec());
         stores.push(crate::machine::STORE.to_vec());
         accepted
@@ -126,7 +172,10 @@ pub(crate) const fn is_refused_row(notice: &Notice) -> bool
 {
     matches!(
         notice,
-        Notice::SecondRoot { .. } | Notice::TwoSeals { .. } | Notice::AppsFull { .. }
+        Notice::SecondRoot { .. }
+            | Notice::TwoSeals { .. }
+            | Notice::AppsFull { .. }
+            | Notice::Untrusted { .. }
     )
 }
 
@@ -183,6 +232,14 @@ pub(crate) fn log_notice(notice: &Notice, paths: &[Vec<u8>])
             warn: "command {} absent: /commands holds {} names",
             text(name),
             viewd_compose::COMMANDS_MAX
+        ),
+        Notice::Untrusted {
+            identifier,
+            set: index,
+        } => std::os::seraph::log!(
+            warn: "{}: {} refused: this session does not trust its root",
+            set(index),
+            text(identifier)
         ),
     }
 }

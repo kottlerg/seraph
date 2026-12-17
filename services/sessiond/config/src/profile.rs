@@ -36,8 +36,12 @@ pub const OWNER_KEY: &str = "owner";
 /// (docs/application-model.md § Discovery).
 pub const IMAGE_SET: &str = "/system/config/apps.set";
 
+/// The scope names a `trust` list takes, in the one order it takes them
+/// (docs/signing.md § Showing scope).
+pub const SCOPES: [&str; 3] = ["system", "machine", "owner"];
+
 /// The profile's keys, in the order of [`Fields::lines`].
-pub const KEYS: [&str; 18] = [
+pub const KEYS: [&str; 19] = [
     "leader",
     "preset",
     "start",
@@ -56,6 +60,7 @@ pub const KEYS: [&str; 18] = [
     "persist",
     "seeds",
     "on_exit",
+    "trust",
 ];
 
 /// The index of each key in [`KEYS`].
@@ -79,6 +84,7 @@ mod key
     pub const PERSIST: usize = 15;
     pub const SEEDS: usize = 16;
     pub const ON_EXIT: usize = 17;
+    pub const TRUST: usize = 18;
 }
 
 /// What a session of the profile runs as its leader.
@@ -153,6 +159,47 @@ pub enum OnExit
     Shutdown,
 }
 
+/// The trust scopes a profile's sessions accept, its `trust`
+/// (docs/signing.md § Showing scope): the system scope always, since the
+/// boot store verifies every process of every tree and no tree can be
+/// denied it, and the machine and owner scopes as the list names them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Trust
+{
+    /// The machine scope: the roots of the `trust/` directory of the
+    /// machine's provisioning statement.
+    pub machine: bool,
+    /// The owner scope: the roots of the session owner's `trust/`
+    /// directory, which no session is given yet (#2172).
+    pub owner: bool,
+}
+
+impl Trust
+{
+    /// An interactive profile's default: every scope.
+    pub const INTERACTIVE: Self = Self {
+        machine: true,
+        owner: true,
+    };
+    /// A server profile's default: the system and machine scopes.
+    pub const SERVER: Self = Self {
+        machine: true,
+        owner: false,
+    };
+
+    /// The default of a profile of the preset `preset` that sets no
+    /// `trust`.
+    #[must_use]
+    pub const fn of_preset(preset: Preset) -> Self
+    {
+        match preset
+        {
+            Preset::Interactive => Self::INTERACTIVE,
+            Preset::Server => Self::SERVER,
+        }
+    }
+}
+
 /// A restarting profile's limit and backoff: a profile restarts when it
 /// states both, `restart_limit` and `restart_backoff`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,6 +262,8 @@ pub struct Profile<'a>
     pub seeds: u8,
     /// `on_exit`, default `end`.
     pub on_exit: OnExit,
+    /// `trust`, by default the preset's ([`Trust::of_preset`]).
+    pub trust: Trust,
 }
 
 impl<'a> Profile<'a>
@@ -319,6 +368,8 @@ pub struct Fields<'a>
     pub seeds: u8,
     /// `on_exit`.
     pub on_exit: OnExit,
+    /// `trust`; `None` while no line has set it.
+    pub trust: Option<Trust>,
 }
 
 /// Decode the profile `name` (its file's stem) from its file's `bytes`.
@@ -424,6 +475,17 @@ pub fn step<'a>(fields: &mut Fields<'a>, name: &str, entry: Entry<'a>) -> Result
 }
 
 /// Read `value` as the key at `index` of [`KEYS`] into `fields`.
+/// The refusal of a list value: `bad` for a malformed list, `ErrorKind::Order`
+/// for one out of order or repeated.
+fn list_refusal(bad: ErrorKind) -> impl FnOnce(ListFault) -> ErrorKind
+{
+    move |fault| match fault
+    {
+        ListFault::Form => bad,
+        ListFault::Order => ErrorKind::Order,
+    }
+}
+
 fn take<'a>(
     fields: &mut Fields<'a>,
     index: usize,
@@ -457,11 +519,7 @@ fn take<'a>(
         }
         key::REQUIRES =>
         {
-            value::names(value).map_err(|fault| match fault
-            {
-                ListFault::Form => bad,
-                ListFault::Order => ErrorKind::Order,
-            })?;
+            value::names(value).map_err(list_refusal(bad))?;
             if tokens(value).any(|required| required == name)
             {
                 return Err(ErrorKind::SelfRequires);
@@ -509,11 +567,7 @@ fn take<'a>(
         }
         key::SEEDS =>
         {
-            fields.seeds = seeds(value).map_err(|fault| match fault
-            {
-                ListFault::Form => bad,
-                ListFault::Order => ErrorKind::Order,
-            })?;
+            fields.seeds = seeds(value).map_err(list_refusal(bad))?;
         }
         key::ON_EXIT =>
         {
@@ -524,6 +578,7 @@ fn take<'a>(
                 _ => return Err(bad),
             };
         }
+        key::TRUST => fields.trust = Some(trust(value).map_err(list_refusal(bad))?),
         _ => return Err(ErrorKind::UnknownKey),
     }
     Ok(())
@@ -593,6 +648,41 @@ pub(crate) fn seeds(value: &str) -> Result<u8, ListFault>
         return Err(ListFault::Form);
     }
     Ok(mask)
+}
+
+/// The `trust` list `value`: one or more of [`SCOPES`], each after the one
+/// before it in [`SCOPES`]' order, `system` among them.
+///
+/// # Errors
+/// The first fault in the list's order: [`ListFault::Form`] for a word
+/// that names no scope, [`ListFault::Order`] for a scope not after the one
+/// before it, a repeat among them; then [`ListFault::Form`] for a list
+/// that does not name `system`, an empty one among them.
+pub(crate) fn trust(value: &str) -> Result<Trust, ListFault>
+{
+    let mut named = [false; SCOPES.len()];
+    let mut last: Option<usize> = None;
+    for word in tokens(value)
+    {
+        let index = SCOPES
+            .iter()
+            .position(|&scope| scope == word)
+            .ok_or(ListFault::Form)?;
+        if last.is_some_and(|last| last >= index)
+        {
+            return Err(ListFault::Order);
+        }
+        last = Some(index);
+        if let Some(seen) = named.get_mut(index)
+        {
+            *seen = true;
+        }
+    }
+    match named
+    {
+        [true, machine, owner] => Ok(Trust { machine, owner }),
+        [false, ..] => Err(ListFault::Form),
+    }
 }
 
 /// A memory value: `none` (`None`) or a size in bytes; `bad` for any other.
@@ -681,6 +771,7 @@ pub fn finish<'a>(name: &'a str, fields: &Fields<'a>) -> Result<Profile<'a>, Err
         persist: fields.persist,
         seeds: fields.seeds,
         on_exit: fields.on_exit,
+        trust: fields.trust.unwrap_or(Trust::of_preset(fields.preset)),
     })
 }
 
@@ -747,6 +838,7 @@ mod tests
                 persist: Persist::Owner,
                 seeds: 0,
                 on_exit: OnExit::End,
+                trust: Trust::INTERACTIVE,
             }
         );
         assert_eq!(profile.requires().count(), 0);
@@ -755,6 +847,44 @@ mod tests
             (0, 0)
         );
         assert_eq!(profile.sets().collect::<Vec<_>>(), [IMAGE_SET]);
+    }
+
+    // Defect caught: a server given the owner scope by default, a list that
+    // omits system taken, a scope named out of order or twice taken, or a
+    // word that names no scope read as one.
+    #[test]
+    fn trust_names_the_scopes_a_session_accepts_system_always()
+    {
+        let server = "leader = program /a\npreset = server\nstart = boot\n";
+        assert_eq!(decode_str("s", server).unwrap().trust, Trust::SERVER);
+        for (list, machine, owner) in [
+            ("system", false, false),
+            ("system machine", true, false),
+            ("system\towner", false, true),
+            ("system machine owner", true, true),
+        ]
+        {
+            let text = format!("{server}trust = {list}\n");
+            assert_eq!(
+                decode_str("s", &text).unwrap().trust,
+                Trust { machine, owner },
+                "{list}"
+            );
+        }
+        for (list, kind) in [
+            ("machine", ErrorKind::Value("trust")),
+            ("machine owner", ErrorKind::Value("trust")),
+            ("system user", ErrorKind::Value("trust")),
+            ("System", ErrorKind::Value("trust")),
+            ("machine system", ErrorKind::Order),
+            ("system system", ErrorKind::Order),
+            ("system owner machine", ErrorKind::Order),
+            ("machine machine bogus", ErrorKind::Order),
+        ]
+        {
+            let text = format!("{CONSOLE}trust = {list}\n");
+            assert_eq!(refusal(&text), (2, kind), "{list}");
+        }
     }
 
     // Defect caught: endpoints or uses read from another line, an
@@ -1302,7 +1432,7 @@ mod proofs
 
     use svc_grammar::Entry;
 
-    use super::{Fields, Leader, OWNER_KEY, OnExit, Persist, Preset, Start};
+    use super::{Fields, Leader, OWNER_KEY, OnExit, Persist, Preset, Start, Trust};
     use crate::property;
 
     /// The leader of four words, each case of [`property::leader_of_holds`]'s
@@ -1471,6 +1601,19 @@ mod proofs
         step_from_any_state("on_exit", "x");
     }
 
+    /// [`step_from_any_state`] on the trust list: taken, out of order, a word
+    /// of no scope, and without `system`. The bound covers the longest value,
+    /// `system machine owner`, 20 bytes, besides the walk of [`KEYS`].
+    #[kani::proof]
+    #[kani::unwind(22)]
+    fn profile_step_holds_on_trust()
+    {
+        step_from_any_state("trust", "system machine owner");
+        step_from_any_state("trust", "machine system");
+        step_from_any_state("trust", "system x");
+        step_from_any_state("trust", "owner");
+    }
+
     /// [`step_from_any_state`] on the endpoints served and used.
     #[kani::proof]
     #[kani::unwind(19)]
@@ -1539,6 +1682,10 @@ mod proofs
             {
                 OnExit::End
             },
+            trust: kani::any::<bool>().then(|| Trust {
+                machine: kani::any(),
+                owner: kani::any(),
+            }),
         };
         property::profile_finish_holds("p", &fields);
     }

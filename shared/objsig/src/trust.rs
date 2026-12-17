@@ -297,6 +297,40 @@ pub fn root_usage<'s>(anchors: &impl Anchors<'s>, pin: &crate::enrol::Pin) -> Op
         .map(|anchor| anchor.usage)
 }
 
+/// The anchors of a tree that hold a root ([`root_holder`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holder
+{
+    /// The boot store: the root verifies every process of every tree.
+    Store,
+    /// The tree's anchor set alone.
+    Set,
+}
+
+/// The anchors of `scoped` that hold the root `pin` pins, and its anchor
+/// there: the boot store when it holds it, whatever the set lists, since a
+/// set root the store holds verifies as the store's ([`AnchorSet::parse`]);
+/// the tree's set when only the set holds it; `None` when neither holds an
+/// anchor of its key id whose key is the pinned one. The anchor's label is
+/// the one its holder keeps: the store's for a store root, the trust file's
+/// for a set root.
+#[must_use]
+pub fn root_holder<'s>(scoped: &Scoped<'s>, pin: &crate::enrol::Pin)
+-> Option<(Holder, Anchor<'s>)>
+{
+    let id = crate::enrol::pin_key_id(pin);
+    let pinned = |anchor: &Anchor<'s>| crate::enrol::pin(anchor.key) == *pin;
+    match scoped.store.anchor(&id)
+    {
+        Some(anchor) => pinned(&anchor).then_some((Holder::Store, anchor)),
+        None => scoped
+            .set
+            .anchor(&id)
+            .filter(pinned)
+            .map(|anchor| (Holder::Set, anchor)),
+    }
+}
+
 /// Proofs that the parsers' refusals and their reading agree on every input
 /// up to the bounds each states (docs/testing.md § Bounded verification).
 #[cfg(kani)]
@@ -589,5 +623,51 @@ mod tests
         let mut other = root;
         other[63] ^= 1;
         assert_eq!(root_usage(&scoped, &other), None);
+    }
+
+    // Defect caught: a boot-store root that a trust file lists too answered
+    // as the set's, so a system app is shown as the machine's; a set root
+    // answered as the store's; a root neither holds, or a pin whose key id
+    // is a held root's but whose key is not, answered at all; or a label
+    // taken from the other holder.
+    #[test]
+    fn a_root_is_held_by_the_store_first_and_then_by_the_set()
+    {
+        let store_bytes = store(0, &[(&keys().root, ROOT)], &[]);
+        let store = TrustStore::parse(&store_bytes).unwrap();
+        let mut held = std::vec![
+            file_of(&keys().root.public, "listed"),
+            file_of(&keys().stranger.public, "Example machine"),
+        ];
+        sort_roots(&mut held);
+        let set = AnchorSet::parse(&held, &store, 2).unwrap();
+        let scoped = Scoped { store, set };
+        let holder = |key: &PublicKey| {
+            root_holder(&scoped, &crate::enrol::pin(key))
+                .map(|(holder, anchor)| (holder, anchor.label))
+        };
+        assert_eq!(
+            holder(&keys().root.public),
+            Some((Holder::Store, "test root"))
+        );
+        assert_eq!(
+            holder(&keys().stranger.public),
+            Some((Holder::Set, "Example machine"))
+        );
+        assert_eq!(holder(&keys().signer.public), None);
+        for key in [&keys().root.public, &keys().stranger.public]
+        {
+            let mut other = crate::enrol::pin(key);
+            other[63] ^= 1;
+            assert_eq!(root_holder(&scoped, &other).map(|(holder, _)| holder), None);
+        }
+        let alone = Scoped {
+            store,
+            set: AnchorSet::EMPTY,
+        };
+        assert_eq!(
+            root_holder(&alone, &crate::enrol::pin(&keys().stranger.public)),
+            None
+        );
     }
 }

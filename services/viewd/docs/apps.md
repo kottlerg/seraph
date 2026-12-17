@@ -110,13 +110,15 @@ file, so the view service checks them whole:
   row's seal hash and a sub-listing by its length and SHA-512 against its reference. A file that
   does not check answers `IO_ERROR`, logged, and nothing of it is handed over.
 
-A seal object's trailer is served unchecked: its records and signatures mean nothing until a
-verifier checks them against the body, and the view service, which is no verifier, cannot judge
-them. procmgr verifies the seal object it reads under the pin, the seal hash and the identifier,
-whatever the trailer's server, so a changed trailer makes its create fail, as a changed file would,
-and never makes procmgr admit a seal. Each read checks the file it reads, so a store that changes
-between two reads of a file can at most mix two trailers, which the verification refuses; the bytes
-of the body and of a sub-listing are fixed by their hashes.
+A seal object's trailer is served unchecked, whatever procmgr has verified: its records and
+signatures mean nothing until a verifier checks them against the body, and the view service, which
+is no verifier, cannot judge them. The store's server chooses the trailer each read returns, so a
+reader holds its records as unchecked, and they mean something only to a verifier that checks those
+same bytes, and only for the record that passes. procmgr verifies the seal object it reads itself,
+under the pin, the seal hash and the identifier, so a trailer with no record that passes makes its
+create fail, as a changed file would, and no trailer makes procmgr admit a seal the pin does not
+sign. Each read checks the file it reads, so a store that changes between two reads of a file
+changes at most the trailer; the bytes of the body and of a sub-listing are fixed by their hashes.
 
 ---
 

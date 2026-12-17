@@ -230,8 +230,10 @@ lie beside it, at its name followed by `.0` onwards in the same way. The view se
 app's tree from its own store directory by seal hash, never from a directory a caller named, and
 checks every block, and every node of its tree file, against the seal after a copy into memory it
 alone maps. It serves the seal's own files too, each checked whole: the seal object's body against
-the seal hash and a sub-listing against its root reference; the seal object's trailer is not
-checked, and a reader trusts it only once procmgr has verified the seal.
+the seal hash and a sub-listing against its root reference. The seal object's trailer is not
+checked, whatever procmgr has verified: the store's server chooses the trailer each read returns,
+so its records mean something only to a verifier that checks those same bytes, and only for the
+record that passes.
 
 **A set** is a signed listing that maps each identifier to one (root pin, seal hash) with the
 app's listing: the command names of its unhidden `terminal` and `none` entries, and whether it

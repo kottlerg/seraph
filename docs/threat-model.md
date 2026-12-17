@@ -215,10 +215,10 @@ service executes as built, since procmgr verified it.
   checked against the seal first, a file's against its line and the seal's own files whole, and a
   page it hands for `FS_READ_MEMORY` is a copy only it wrote, so neither the store's server nor a
   changed file in the store gives a reader a byte the seal does not commit, but for the seal
-  object's trailer: the view service does not check it, so the store's server can choose its
-  bytes, and a reader trusts it only through procmgr's verification of the seal under the reader's
-  pin, which refuses a trailer that does not sign the body. An open's nodes and pages are charged
-  to its client's node, so a client fills only its own quota
+  object's trailer: the view service does not check it, whatever procmgr has verified, so the
+  store's server chooses the trailer each read returns, and its records mean something only to a
+  verifier that checks those same bytes, and only for the record that passes. An open's nodes and
+  pages are charged to its client's node, so a client fills only its own quota
   ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md); `services/viewd`).
 - sessiond answers the stop calls on a stop endpoint of its own, on which the only SENDs are those
   svcmgr's stop-source list hands a stop-authority holder, received by one thread that takes no

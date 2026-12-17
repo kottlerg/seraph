@@ -30,8 +30,6 @@
 //! to the root filesystem as after an unmount. The root mount is never
 //! restarted: its loss ends vfsd (`watch::root_lost`).
 
-use std::sync::PoisonError;
-
 use root_backend::Mount;
 
 use crate::VfsdRuntime;
@@ -128,11 +126,7 @@ fn start_driver(
         std::os::seraph::log!(warn: "restart: the disk was removed");
         return None;
     }
-    let path = rt
-        .root_backend
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .path_of(idx);
+    let path = rt.root_backend.lock().path_of(idx);
     let Some(path) = path
     else
     {
@@ -214,10 +208,7 @@ fn land(
         ..*dead
     };
     let landed = {
-        let mut backend = rt
-            .root_backend
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut backend = rt.root_backend.lock();
         let observed = rt.watch.add(&backend, mount.death_queue);
         let finished = observed && backend.finish_restart(idx, mount);
         if observed && !finished
@@ -274,10 +265,7 @@ fn abandon_without_walk(rt: &VfsdRuntime, idx: u32)
     {
         return;
     }
-    let mut backend = rt
-        .root_backend
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut backend = rt.root_backend.lock();
     let removed = backend.remove_mount(idx);
     crate::sessions::owners_follow(rt, &backend);
     drop(backend);
@@ -292,11 +280,7 @@ fn abandon_without_walk(rt: &VfsdRuntime, idx: u32)
 /// thread ends.
 fn take_abandoned(rt: &VfsdRuntime, idx: u32) -> bool
 {
-    let abandoned = rt
-        .root_backend
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .abandon_restart(idx);
+    let abandoned = rt.root_backend.lock().abandon_restart(idx);
     if abandoned.is_none()
     {
         std::os::seraph::log!(error: "restart: the abandoned restart was not under way");

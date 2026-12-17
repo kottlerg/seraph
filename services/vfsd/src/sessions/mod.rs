@@ -42,7 +42,6 @@
 //! another cap, under it.
 
 use std::os::seraph::{mem_map_funded, reserve_pages, startup_info};
-use std::sync::{Mutex, PoisonError};
 
 use ipc::serve::Reply;
 use ipc::vfsd_labels::{
@@ -62,6 +61,7 @@ use session::{
 };
 use syscall_abi::{MAP_WRITABLE, PAGE_SIZE, SyscallError};
 
+use crate::lock::{Held, Locked};
 use crate::{FALLTHROUGH_TIMEOUT_MS, OWNERS_PATH, VfsdRuntime};
 
 mod drivers;
@@ -103,13 +103,13 @@ struct State
 /// vfsd's session state ([`VfsdRuntime::sessions`]).
 pub struct Sessions
 {
-    state: Mutex<State>,
+    state: Locked<State>,
     /// Each session wait set's cap, zero until its first session opens.
-    sets: Mutex<[u64; MAX_SETS]>,
+    sets: Locked<[u64; MAX_SETS]>,
     /// Held while a session's endpoint to a driver is made
     /// (`drivers::reach`), so one is made at a time; taken inside neither
     /// `state` nor `VfsdRuntime::root_backend`.
-    making: Mutex<()>,
+    making: Locked<()>,
     /// First VA of the window that maps the record pages: slot `s`'s page
     /// lies at `window + s * PAGE_SIZE`. Reserved for the process's life.
     window: u64,
@@ -130,24 +130,24 @@ impl Sessions
         let drivers = Drivers::new()?;
         let window = reserve_pages(MAX_SESSIONS as u64).ok()?.va_start();
         Some(Self {
-            state: Mutex::new(State {
+            state: Locked::new(State {
                 table,
                 watches: Watches::default(),
                 owners: Owners::default(),
                 serving,
                 drivers,
             }),
-            sets: Mutex::new([0; MAX_SETS]),
-            making: Mutex::new(()),
+            sets: Locked::new([0; MAX_SETS]),
+            making: Locked::new(()),
             window,
             aspace,
             owners_node,
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, State>
+    fn lock(&self) -> Held<'_, State>
     {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock()
     }
 
     /// The VA of slot `slot`'s record page.
@@ -418,11 +418,7 @@ fn open(
 /// session; `None` when either cannot be made.
 fn session_set(rt: &'static VfsdRuntime, set: usize) -> Option<u64>
 {
-    let mut sets = rt
-        .sessions
-        .sets
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut sets = rt.sessions.sets.lock();
     let slot = sets.get_mut(set)?;
     if *slot != 0
     {
@@ -500,7 +496,6 @@ fn close(rt: &VfsdRuntime, minter: Minter, id: SessionId) -> Option<(Closed, End
     let set = sessions
         .sets
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
         .get(set_of(id.slot))
         .copied()
         .unwrap_or(0);
@@ -657,11 +652,7 @@ fn path_root(
 {
     let rights = rights_of(raw_rights)?;
     is_open(rt, minter, id)?;
-    let root = rt
-        .root_backend
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .session_root(path.as_bytes());
+    let root = rt.root_backend.lock().session_root(path.as_bytes());
     match root
     {
         SessionRoot::Invalid => Err(vfsd_errors::INVALID_ARGUMENT),
@@ -777,10 +768,7 @@ fn enter(
 ) -> Result<u64, Option<Unreached>>
 {
     let (start, consumed, fallthrough) = {
-        let backend = rt
-            .root_backend
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let backend = rt.root_backend.lock();
         let (start, consumed) = backend.walk_start(path).ok_or(None)?;
         let (node, fallthrough) = match start
         {
@@ -850,12 +838,7 @@ pub(crate) fn fallthrough_cap(
     ipc_buf: *mut u64,
 ) -> Result<u64, NsError>
 {
-    let root = rt
-        .root_backend
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .mounted(0)
-        .ok_or(NsError::IoError)?;
+    let root = rt.root_backend.lock().mounted(0).ok_or(NsError::IoError)?;
     // Read after the lock is let go: a cap a teardown deleted meanwhile names
     // nothing, and its use fails.
     let badge =
@@ -909,7 +892,6 @@ fn owner_root(
     let mounted = rt
         .root_backend
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
         .mounted(rt.sessions.owners_node)
         .is_some();
     if !mounted
@@ -1269,10 +1251,7 @@ fn serve_tree(
     for pass in 0..2
     {
         let wanted = {
-            let mut backend = rt
-                .root_backend
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut backend = rt.root_backend.lock();
             let state = rt.sessions.lock();
             let endpoint_to = |instance| state.drivers.live(id, instance).map(Endpoint::parent);
             let mut tree = SessionTree::new(&mut backend, &endpoint_to);

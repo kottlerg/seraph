@@ -35,8 +35,6 @@
 //! yields a death entry: a readiness taken before another thread claimed the
 //! mount finds nothing to act on.
 
-use std::sync::PoisonError;
-
 use root_backend::{MAX_MOUNTS, Mount, RestartError, VfsdRootBackend};
 use syscall_abi::WAIT_SET_MAX_MEMBERS;
 
@@ -190,11 +188,7 @@ fn class_changed(rt: &VfsdRuntime, ipc_buf: *mut u64)
     // Clear the bits before the probes, so a change during them signals
     // again.
     let _ = syscall::notification_try_wait(rt.watch.note);
-    let count = rt
-        .disks
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .len();
+    let count = rt.disks.lock().len();
     for disk in 0..count
     {
         probe_disk(rt, disk, ipc_buf);
@@ -218,7 +212,6 @@ fn held_ordinal(rt: &VfsdRuntime, disk: usize) -> Option<u64>
 {
     rt.disks
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
         .get(disk)
         .filter(|d| !d.removed)
         .map(|d| d.ordinal)
@@ -232,14 +225,7 @@ fn held_ordinal(rt: &VfsdRuntime, disk: usize) -> Option<u64>
 /// leads to the disk's loss. The root mount's death ends vfsd.
 fn driver_died(rt: &'static VfsdRuntime, queue: u64, ipc_buf: *mut u64)
 {
-    let taken = take_death(
-        rt,
-        &mut rt
-            .root_backend
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner),
-        queue,
-    );
+    let taken = take_death(rt, &mut rt.root_backend.lock(), queue);
     let Some((idx, mount, reason, after)) = taken
     else
     {
@@ -310,15 +296,10 @@ fn take_death(
 /// ([`crate::restart`]).
 fn disk_lost(rt: &VfsdRuntime, disk: usize, ipc_buf: *mut u64)
 {
-    let newly_removed = rt
-        .disks
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get_mut(disk)
-        .and_then(|held| {
-            let ordinal = held.ordinal;
-            held.remove().then_some(ordinal)
-        });
+    let newly_removed = rt.disks.lock().get_mut(disk).and_then(|held| {
+        let ordinal = held.ordinal;
+        held.remove().then_some(ordinal)
+    });
     let Some(ordinal) = newly_removed
     else
     {
@@ -363,11 +344,7 @@ pub fn unmount_if_removed(
 /// there).
 pub fn disk_removed(rt: &VfsdRuntime, disk: usize) -> bool
 {
-    rt.disks
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(disk)
-        .is_none_or(|d| d.removed)
+    rt.disks.lock().get(disk).is_none_or(|d| d.removed)
 }
 
 /// Claim the first mount lookups cross whose record `matches` ([`begin_claim`]
@@ -375,14 +352,7 @@ pub fn disk_removed(rt: &VfsdRuntime, disk: usize) -> bool
 /// left. The root mount is never claimed: its loss ends vfsd.
 pub fn claim(rt: &VfsdRuntime, matches: impl Fn(&Mount) -> bool) -> Option<(u32, Mount)>
 {
-    claim_in(
-        rt,
-        &mut rt
-            .root_backend
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner),
-        matches,
-    )
+    claim_in(rt, &mut rt.root_backend.lock(), matches)
 }
 
 /// [`claim`] in the hold `backend`.
@@ -439,9 +409,12 @@ pub fn restore_claim(
 ///
 /// `std::process::exit` is `sys_aspace_exit`, which ends the whole process
 /// whichever thread makes it (`docs/process-lifecycle.md` § Exit reason), so
-/// the end svcmgr observes carries this exit code.
+/// the end svcmgr observes carries this exit code. A claim reaches it in the
+/// hold of the `root_backend` lock, whose held log lines the exit would
+/// lose: they are sent first, the `FATAL:` line among them.
 fn root_lost(why: core::fmt::Arguments<'_>) -> !
 {
     std::os::seraph::log!(critical: "FATAL: root filesystem lost, {why}");
+    std::os::seraph::log::send_held();
     std::process::exit(EXIT_ROOT_LOST)
 }

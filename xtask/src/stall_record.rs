@@ -37,10 +37,15 @@ use std::thread::{self, JoinHandle};
 
 use crate::qmp;
 
-/// The driver's line for a request still in flight 5 s after its submission,
-/// with the sender's name its log sink adds. Kept in sync with
-/// `services/drivers/virtio/blk` (`log_in_flight`).
-pub const IN_FLIGHT_LINE: &str = "[virtio-blk] request in flight: ";
+/// The virtio-blk driver's label and the text of its line for a request
+/// still in flight 5 s after its submission, which [`is_in_flight_line`]
+/// matches under the label of any instance of the driver's name
+/// (`[virtio-blk]`, `[virtio-blk#2]`): a second disk's driver, or a
+/// restarted one, is a later instance (`services/logd/docs/sinks.md`
+/// § Display names). Kept in sync with `services/drivers/virtio/blk`
+/// (`log_in_flight`).
+const IN_FLIGHT_LABEL: &str = "[virtio-blk";
+const IN_FLIGHT_TEXT: &str = "] request in flight: ";
 
 /// The name QEMU's `x-query-virtio` gives a virtio-blk device.
 const VIRTIO_BLK: &str = "virtio-blk";
@@ -250,13 +255,18 @@ pub struct Probe
 /// Take the record of the stall the driver's line `line` reports.
 pub fn take(probe: &Probe, line: &str) -> Record
 {
+    // The host's state first: the QMP queries wait on QEMU's main loop,
+    // which may be the layer that stalls, and must not delay it.
+    let threads = qemu_threads(probe.qemu_pid);
+    let io_pressure = std::fs::read_to_string("/proc/pressure/io").ok();
+    let memory = std::fs::read_to_string("/proc/meminfo")
+        .map_or_else(|_| Vec::new(), |text| memory_lines(&text));
     Record {
         line: line.to_owned(),
         queues: queue_states(&probe.socket).map_err(|e| format!("{e:#}")),
-        threads: qemu_threads(probe.qemu_pid),
-        io_pressure: std::fs::read_to_string("/proc/pressure/io").ok(),
-        memory: std::fs::read_to_string("/proc/meminfo")
-            .map_or_else(|_| Vec::new(), |text| memory_lines(&text)),
+        threads,
+        io_pressure,
+        memory,
     }
 }
 
@@ -447,7 +457,30 @@ impl Watch
     }
 }
 
-/// The first complete line holding [`IN_FLIGHT_LINE`] in `carry` followed by
+/// Whether `line` is a virtio-blk driver's in-flight line, under the label
+/// of any instance of its name.
+fn is_in_flight_line(line: &str) -> bool
+{
+    line.match_indices(IN_FLIGHT_LABEL).any(|(at, _)| {
+        let rest = line
+            .get(at..)
+            .and_then(|from| from.strip_prefix(IN_FLIGHT_LABEL))
+            .unwrap_or_default();
+        let rest = match rest.strip_prefix('#')
+        {
+            // A number of at least one digit.
+            Some(n) if n.starts_with(|c: char| c.is_ascii_digit()) =>
+            {
+                n.trim_start_matches(|c: char| c.is_ascii_digit())
+            }
+            Some(_) => return false,
+            None => rest,
+        };
+        rest.starts_with(IN_FLIGHT_TEXT)
+    })
+}
+
+/// The first complete in-flight line ([`is_in_flight_line`]) in `carry` followed by
 /// `appended`. The unterminated last line stays in `carry` for the next
 /// call; every line before it is dropped.
 fn first_in_flight_line(carry: &mut Vec<u8>, appended: &[u8]) -> Option<String>
@@ -458,7 +491,7 @@ fn first_in_flight_line(carry: &mut Vec<u8>, appended: &[u8]) -> Option<String>
     let complete = std::mem::replace(carry, rest);
     String::from_utf8_lossy(&complete)
         .lines()
-        .find(|l| l.contains(IN_FLIGHT_LINE))
+        .find(|l| is_in_flight_line(l))
         .map(|l| l.trim_end_matches('\r').to_owned())
 }
 
@@ -577,6 +610,24 @@ mod tests
             memory_lines(meminfo),
             vec!["Dirty: 2048 kB", "Writeback: 16 kB"]
         );
+    }
+
+    #[test]
+    fn an_in_flight_line_matches_under_any_instance_label_of_the_driver()
+    {
+        assert!(is_in_flight_line(LINE));
+        assert!(is_in_flight_line(
+            &LINE.replace("[virtio-blk]", "[virtio-blk#2]")
+        ));
+        assert!(!is_in_flight_line(
+            &LINE.replace("[virtio-blk]", "[virtio-blk#]")
+        ));
+        assert!(!is_in_flight_line(
+            &LINE.replace("[virtio-blk]", "[virtio-blkx]")
+        ));
+        assert!(!is_in_flight_line(
+            "[   87.1] WARN   [virtio-blk] slow request: write blocks=2"
+        ));
     }
 
     #[test]

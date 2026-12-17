@@ -652,21 +652,22 @@ records an earlier one left under `target/xtask/run/`, so the preserved files ar
 on a socket of the run's private directory, beside the run's own, which the shutdown watcher holds
 from QEMU's start. QEMU does not wait for a client on it, and nothing queries it unless the record
 below is taken, so it changes neither the boot nor its verdict. The live log scan feeds a watch the
-bytes the log gained at each poll; at the virtio-blk driver's first `request in flight: ` line, a
-request the device has not completed 5 s after its submission
-([services/drivers/virtio/blk/README.md](../services/drivers/virtio/blk/README.md) § Slow
-requests), the watch takes the stall record on a thread of its own, so the scan never waits on it:
-the queue state of each virtio-blk device on that monitor (`x-query-virtio-queue-status`, then
-`x-query-virtio-queue-element` of queue 0 for the driver's available index as the device reads it),
-the name, state and wait channel of each thread of the QEMU process (`/proc/<pid>/task`), the
-host's `/proc/pressure/io`, and the `Dirty` and `Writeback` lines of `/proc/meminfo`. Its reading
-names the layer holding the request: `held` (`inuse` of 1 or more: the device took it, and QEMU's
-block layer is waiting on the host), `not taken` (the available index is past the device's
-`last-avail-idx`: the device missed its notification or read the ring wrong), `completed` (neither,
-and the used index has caught up: it completed after the driver's check), or `unknown`. The run
-prints a `note:` line with the reading, and writes the record as `<name>.stall.txt` beside each log
-it keeps, removing a stale one of a log without one. A query that fails is recorded as failed, and
-neither the record nor its failure changes the outcome.
+bytes the log gained at each poll. At the first `request in flight: ` line of a virtio-blk driver
+(of any instance, `[virtio-blk#2]` included), a request the device has not completed 5 s after its
+submission ([services/drivers/virtio/blk/README.md](../services/drivers/virtio/blk/README.md)
+§ Slow requests), the watch takes the stall record on a thread of its own, so the scan never waits
+on it. The record reads the host first: the name, state and wait channel of each thread of the
+QEMU process (`/proc/<pid>/task`), the host's `/proc/pressure/io`, and the `Dirty` and
+`Writeback` lines of `/proc/meminfo`. It then queries the queue state of each virtio-blk device
+on that monitor (`x-query-virtio-queue-status`, then `x-query-virtio-queue-element` of queue 0
+for the driver's available index as the device reads it), which waits on QEMU's main loop. Its
+reading names the layer holding the request: `held` (`inuse` of 1 or more: the device took it,
+and QEMU's block layer is waiting on the host), `not taken` (the available index is past the
+device's `last-avail-idx`: the device missed its notification or read the ring wrong),
+`completed` (neither, and the used index has caught up: it completed after the driver's check),
+or `unknown`. The run prints a `note:` line with the reading, and writes the record as
+`<name>.stall.txt` beside each log it keeps, removing a stale one of a log without one. A query
+that fails is recorded as failed, and neither the record nor its failure changes the outcome.
 
 **Outcome precedence**:
 1. `--fail` regex matches → `FAIL` (a live match also triggers early abort

@@ -48,9 +48,10 @@ pub enum Unadmitted
 /// passed since the first attempt, or the caller's deadline, when it has one
 /// and it passes first.
 ///
-/// `attempt` sends `msg` once and waits for the reply under the caller's
-/// deadline alone, never under [`PROCMGR_BUSY_WAIT_MS`]: procmgr refuses a
-/// request past its bound at once, and bounds one it admits itself.
+/// `attempt` sends `msg` once and waits for the reply under the time left
+/// to the caller's deadline it is given, read once for that attempt, never
+/// under [`PROCMGR_BUSY_WAIT_MS`]: procmgr refuses a request past its bound
+/// at once, and bounds one it admits itself.
 /// `pause` waits the milliseconds it is given, `release` deletes the
 /// capabilities it is given, `elapsed` reads the time since the first
 /// attempt, and `deadline` the time left to the caller's deadline, `None`
@@ -67,11 +68,11 @@ pub enum Unadmitted
 /// or a refusal carried back other capabilities than the request sent.
 pub fn wait_admitted(
     msg: &mut IpcMessage,
-    mut attempt: impl FnMut(&IpcMessage) -> Result<IpcMessage, i64>,
+    mut attempt: impl FnMut(&IpcMessage, Option<Duration>) -> Result<IpcMessage, i64>,
     pause: impl FnMut(u64),
     release: impl FnMut(&[u64]),
     mut elapsed: impl FnMut() -> Duration,
-    mut deadline: impl FnMut() -> Option<Duration>,
+    deadline: impl Fn() -> Option<Duration>,
 ) -> Result<IpcMessage, Unadmitted>
 {
     let bound = Duration::from_millis(PROCMGR_BUSY_WAIT_MS);
@@ -79,14 +80,18 @@ pub fn wait_admitted(
     let answer = procmgr_busy::retry(
         msg,
         |msg, left| {
-            // Once the time is gone after a refusal, the refusal stands: no
-            // attempt is sent, since one bounded by the caller's deadline
-            // would fail unsent and hide it.
-            if refused && left == Some(Duration::ZERO)
+            // The one reading of the caller's deadline both judges whether
+            // time is left and bounds the attempt, so an attempt is never
+            // found out of time after it was judged in time. Once the time is
+            // gone after a refusal, the refusal stands: no attempt is sent,
+            // since one bounded by the caller's deadline would fail unsent
+            // and hide it.
+            let until = deadline();
+            if refused && (left == Some(Duration::ZERO) || until == Some(Duration::ZERO))
             {
                 return Err(SyscallError::WouldBlock as i64);
             }
-            let reply = attempt(msg);
+            let reply = attempt(msg, until);
             refused = reply
                 .as_ref()
                 .is_ok_and(|reply| reply.label == procmgr_errors::BUSY);
@@ -159,10 +164,10 @@ mod tests
         let mut sent = Vec::new();
         let outcome = wait_admitted(
             &mut msg,
-            |msg| {
-                // An attempt honours the caller's deadline, as `attempt`
-                // must: past it, it fails unsent.
-                if deadline_ms.is_some_and(|end| clock.get() >= end)
+            |msg, until| {
+                // An attempt honours the time left it is given, as `attempt`
+                // must: with none, it fails unsent.
+                if until == Some(Duration::ZERO)
                 {
                     return Err(SyscallError::WouldBlock as i64);
                 }
@@ -296,6 +301,54 @@ mod tests
             Some(700),
         );
         assert_eq!(d.outcome, Ok(procmgr_errors::SUCCESS));
+    }
+
+    // The defect caught: an attempt that reads the caller's deadline again
+    // after the loop judged time left, so a deadline passing between the two
+    // reads fails it unsent and ends the wait as a failed call, not BUSY.
+    #[test]
+    fn each_attempt_is_bounded_by_the_reading_that_judged_it()
+    {
+        let mut msg = IpcMessage::builder(7).cap(1).build();
+        // Each read of the deadline finds 1 ms less left, from 6 ms.
+        let left = Cell::new(7u64);
+        let last = Cell::new(None);
+        let mut given = Vec::new();
+        let outcome = wait_admitted(
+            &mut msg,
+            |_, until| {
+                given.push((until, last.get()));
+                if until == Some(Duration::ZERO)
+                {
+                    return Err(SyscallError::WouldBlock as i64);
+                }
+                Ok(busy(1))
+            },
+            |_| (),
+            |_| (),
+            || Duration::ZERO,
+            || {
+                left.set(left.get().saturating_sub(1));
+                let reading = Some(Duration::from_millis(left.get()));
+                last.set(reading);
+                reading
+            },
+        );
+        assert_eq!(outcome.map(|reply| reply.label), Err(Unadmitted::Busy));
+        // Two attempts, at 5 ms and 2 ms left, before no time is left.
+        assert_eq!(given.len(), 2);
+        for (until, read) in given
+        {
+            assert_eq!(
+                until, read,
+                "an attempt was given another reading than the last"
+            );
+            assert_ne!(
+                until,
+                Some(Duration::ZERO),
+                "an attempt was sent with no time left"
+            );
+        }
     }
 
     // The defect caught: a refusal that carried back another count of caps

@@ -182,7 +182,7 @@ fn verify(place: &Place) -> Result<(), u64>
     let reply = viewd_apps::wait_admitted(
         &mut msg,
         // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
-        |msg| unsafe { ipc::ipc_call(procmgr, msg, ipc_buf) },
+        |msg, _| unsafe { ipc::ipc_call(procmgr, msg, ipc_buf) },
         |ms| {
             let _ = syscall::thread_sleep(ms);
         },

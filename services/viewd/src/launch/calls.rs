@@ -162,15 +162,14 @@ pub(super) fn read_manifest(
     // sent again after `ipc::procmgr_busy`'s pause, for
     // `viewd_apps::PROCMGR_BUSY_WAIT_MS` at most, or to the thread's call
     // deadline when one is set and comes first (`viewd_apps::wait_admitted`).
-    // Each attempt is bounded by the call deadline alone.
+    // Each attempt is bounded by the call deadline alone, as read for it by
+    // `wait_admitted`.
     let procmgr = startup_info().procmgr_endpoint;
     let start = std::time::Instant::now();
     let reply = viewd_apps::wait_admitted(
         &mut msg,
         // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
-        |msg| unsafe {
-            ipc::ipc_call_within(procmgr, msg, ipc_buf, std::os::seraph::call_time_left())
-        },
+        |msg, until| unsafe { ipc::ipc_call_within(procmgr, msg, ipc_buf, until) },
         |ms| {
             let _ = syscall::thread_sleep(ms);
         },

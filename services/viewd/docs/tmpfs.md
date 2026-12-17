@@ -134,13 +134,14 @@ The labels are the fs-driver protocol's
 (`src/tmpfs/pages.rs`), through the `viewd_tmpfs::Source` trait, so their pages are charged to
 the tree's node as its other pages are.
 
-- **A socket** is an endpoint the view service retypes from a page granted to it. `FS_BIND`
+- **A socket** is an endpoint the view service retypes from a page granted to it, created
+  anchored beneath its copy of the tmpfs endpoint (§ The session's end, below). `FS_BIND`
   hands the binder the only receive cap on it; each `FS_CONNECT` hands out a send cap badged
   with the socket's next connection number, which its record keeps and never repeats.
 - **A FIFO** is one pipe: a ring page, mapped in the view service's tree window, whose SPSC
   header the view service writes when it makes the pipe, and the `data` and `space`
-  notifications, retyped from a second page. Each open hands out the ring page, the notification
-  its end waits on and the one it rings.
+  notifications, retyped from a second page and created anchored as a socket's endpoint is. Each
+  open hands out the ring page, the notification its end waits on and the one it rings.
 - **A spent pipe.** An open reads the ring header's `closed` flag, which an end sets when it
   closes, once, through an atomic load it only compares with zero, since the ends write that page
   too (docs/coding-standards.md § Peer-Writable Memory). A set flag makes the FIFO a new pipe
@@ -150,12 +151,19 @@ the tree's node as its other pages are.
   A ring page an end still maps stays granted, charged to the tree's node, until no address space
   maps it (`CAP_INFO_MEMORY_MAPPINGS`), and goes back when the tree next makes or ends an object;
   revoking a cap leaves its holder's mapping, so an end never faults on its ring.
-- **The session's end.** The view service's death deletes its own caps on the objects. A cap it
-  handed out on a socket's endpoint or a FIFO's notification outlives it until its holder deletes
-  it, as the session's processes do as they end. A ring page is a grant taken through a
-  charge-only handle, so memmgr revokes every copy handed out of it at the death, and the page
-  joins the free pool once no address space maps it; a mapping an end made earlier stays until the
-  end unmaps it ([memmgr's IPC interface](../../memmgr/docs/ipc-interface.md)).
+- **The session's end.** The view service creates a socket's endpoint and a FIFO's notifications
+  as children of its copy of the tmpfs endpoint, which sessiond derives from the original it keeps
+  ([capability-model.md](../../../docs/capability-model.md) § Object Creation). At the session's
+  end sessiond revokes that original, which ends every cap handed out on the objects, wherever it
+  went, and the objects with them: a caller blocked on a socket returns `NoReceiver`, as its
+  endpoint has no receive cap left, and a thread waiting on a FIFO's notification returns
+  `Interrupted`. A wait-set membership holds its own reference on its source, so an object a
+  holder keeps in a wait set is freed only once the member is removed or the wait set is freed
+  ([ipc-internals.md](../../../core/kernel/docs/ipc-internals.md) § Wait Set Add/Remove). A ring
+  page is a grant taken through a charge-only handle, so memmgr revokes every copy handed out of
+  it at the view service's death, and the page joins the free pool once no address space maps it;
+  a mapping an end made earlier stays until the end unmaps it
+  ([memmgr's IPC interface](../../memmgr/docs/ipc-interface.md)).
 
 ---
 

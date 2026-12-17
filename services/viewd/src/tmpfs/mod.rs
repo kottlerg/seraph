@@ -113,8 +113,10 @@ impl Tmpfs
         let window = |pages| PageWindow::reserve(pages, aspace);
         let [scratch, jobs] = charges;
         let trees = Trees::new(
-            Pages::new(window(TREE_WINDOW_PAGES), scratch, ipc::fs_errors::NO_SPACE),
-            Pages::new(window(TREE_WINDOW_PAGES), jobs, ipc::fs_errors::NO_SPACE),
+            Pages::new(window(TREE_WINDOW_PAGES), scratch, ipc::fs_errors::NO_SPACE)
+                .anchored(endpoint),
+            Pages::new(window(TREE_WINDOW_PAGES), jobs, ipc::fs_errors::NO_SPACE)
+                .anchored(endpoint),
             owner,
         )
         .map_err(|code| {

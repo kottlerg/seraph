@@ -1025,7 +1025,13 @@ wherever the capability went:
 - A kernel object the server creates for the session, such as an endpoint it serves the session on
   or a notification of a pipe, is in the same revoke's reach when the server creates it anchored
   under the session's SEND (§ Object Creation); one it creates as a root outlives the session, with
-  every capability made from it.
+  every capability made from it. The revoke ends every capability of an anchored object, but a
+  wait-set membership holds its own reference on its source and is removed only through a
+  capability to it, so an anchored object a process holds in a wait set is freed only once that
+  process removes it before the revoke, or its wait set is freed
+  ([ipc-internals.md](../core/kernel/docs/ipc-internals.md) § Wait Set Add/Remove). A server
+  that receives on such an object through a wait set takes it out before it lets the session's
+  revoke run.
 - A restarted server whose session capabilities name nothing its restart loses is handed its live
   sessions' receive sides again, each a fresh receive-only copy with a fresh SEND from the parent,
   and the capabilities clients hold outlive the restart: a server session that keeps its records
@@ -1080,7 +1086,8 @@ and a freshly created CSpace capability carries no Revoke right.
 The new capability is a derivation root, except that the endpoint and notification creates take an
 optional anchor, an Endpoint capability of the caller: with one, the new capability is created as
 a child of the anchor, so a revoke of the anchor or of an ancestor of it frees the new object with
-every capability made from it (§ Revocation). The anchor needs no right, as a derivation's source
+every capability made from it (§ Revocation), unless a wait set still holds it as a member
+(§ Per-session endpoint pattern). The anchor needs no right, as a derivation's source
 needs none, and changes neither the object's funding nor the new capability's rights. A server
 uses it to tie an object it creates for a session to the session's revoke (§ Per-session endpoint
 pattern). The call, its refusals, and why only an Endpoint anchors are in

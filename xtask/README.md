@@ -339,7 +339,7 @@ holds them ([docs/testing.md](../docs/testing.md) § Harnesses in sessions, § S
 |---|---|---|---|
 | `/system/tests/apps/fixtures.set` | `/system/tests/apps/fixtures/` | services | The fixture apps svctest's procmgr phases launch: an app that reports its identity, an interpreter app and an app whose entry it interprets, an app with a hidden entry, the leader app sessiond runs as the `app-leader` profile's leader, whose entry declares `storage` and `settings` and whose app names the group `test.seraph.leader.shared` (`LEADER_GROUP`), whose data file `share/changed` (`LEADER_CHANGED_FILE`) its store copy changes a block of, an app with a second program-role file, whose seal lists its files in sub-listings; then the refusal fixtures, below |
 | `/system/tests/apps/composition.set` | `/system/tests/apps/composition/` | services | An app exporting a command name the fixtures set's identity app exports, and a row naming that app's identifier and seal under another root pin: the machine test root's when the identity holds one, else a pin no store holds |
-| `/system/tests/apps/programs/usertest.set` | `/system/tests/apps/programs/usertest/` | programs | The app marked `library`, with a data file of less than a block and one of several; its broken copies (`BROKEN_LIBRARIES`), each the library app under an identifier of its own with one file changed, one byte short, one byte long, a file its seal does not name beside its files, a node of the large file's tree file changed, or that tree file absent, which usertest reads under `/apps` and the image check finds broken as listed; and one app for each ask and declaration usertest's launches exercise |
+| `/system/tests/apps/programs/usertest.set` | `/system/tests/apps/programs/usertest/` | programs | The app marked `library`, with a data file of less than a block and one of several; its broken copies (`BROKEN_LIBRARIES`), each the library app under an identifier of its own with one file changed, one byte short, one byte long, a file its seal does not name beside its files, a node of the large file's tree file changed, or that tree file absent, which usertest reads under `/apps` and the image check finds broken as listed; the broken-data app (`BROKEN_APP`), whose bundle holds a file with a block changed, one a byte short and one its seal does not name, which usertest reads through `/self/bundle` and the image check finds broken as listed; the app whose manifest disagrees with its seal's entry table (`DISAGREEING_APP`), the one app the packer seals without checking the manifest, which the view service refuses at `LAUNCH_VIEW`; and one app for each ask and declaration usertest's launches exercise |
 
 The svctest fixtures crate holds the catalogue the boot and the image check share
 (`svctest_fixtures::apps`): the sets' paths, the fixture apps' identifiers and entries, and
@@ -847,7 +847,9 @@ fixture keys, as a generated one always does (§ Apps and sets); and the leader 
 `LEADER_CHANGED_FILE`. In the programs set, a broken copy
 of the library app (`test_sets::BROKEN_LIBRARIES`) must show exactly the one fault it is made with:
 the changed copy a changed file, the short and the long copies a length, the unnamed copy a file its
-seal does not name, and the node and no-tree copies a tree file. The test statement's machine set,
+seal does not name, and the node and no-tree copies a tree file; the broken-data app
+(`test_sets::BROKEN_APP`) must show exactly three, a changed file, a length and a file its seal does
+not name. The test statement's machine set,
 `/data/machine/config/apps.set`, and its copy signed as an image set, `/data/machine/apps.set`,
 are each checked against the machine store as a set without refusal fixtures, where the pack wrote
 them. It fails naming every set, row and file judged otherwise.

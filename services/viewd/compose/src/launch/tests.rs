@@ -524,6 +524,81 @@ fn a_groups_index_is_one_per_group_and_pin()
     );
 }
 
+// Defect caught: a launch view freed at its first process's end while a
+// same-app child it inherited still runs under it, or never freed once its
+// last process ended.
+#[test]
+fn a_view_of_a_process_lives_while_any_of_its_processes_runs()
+{
+    let mut view = Lifetime::launched(Ends::WithProcess);
+    view.inherit();
+    view.inherit();
+    assert_eq!(view.processes(), 3);
+    assert_eq!(view.ended(Posted::ProcessEnded), Freed::Nothing);
+    assert_eq!(view.ended(Posted::ProcessEnded), Freed::Nothing);
+    assert_eq!(view.ended(Posted::ProcessEnded), Freed::View);
+    assert_eq!(view.processes(), 0);
+}
+
+// Defect caught: an inherited child's end, or a child never observed, freeing
+// the view of a job's first process, whose own end procmgr posts only as the
+// job's.
+#[test]
+fn a_view_of_a_job_lives_until_its_job_ends()
+{
+    let mut view = Lifetime::launched(Ends::WithJob);
+    view.inherit();
+    assert_eq!(view.left(), Freed::Nothing);
+    view.inherit();
+    assert_eq!(view.ended(Posted::ProcessEnded), Freed::Nothing);
+    assert_eq!(view.ended(Posted::ProcessEnded), Freed::Nothing);
+    assert_eq!(view.ended(Posted::JobEnded), Freed::Job);
+}
+
+// Defect caught: a child held for the view whose install failed before its
+// observer was bound keeping the view alive, as no end is ever posted for it.
+#[test]
+fn a_child_never_observed_leaves_the_view()
+{
+    let mut view = Lifetime::launched(Ends::WithProcess);
+    view.inherit();
+    assert_eq!(view.ended(Posted::ProcessEnded), Freed::Nothing);
+    assert_eq!(view.left(), Freed::View);
+}
+
+// Defect caught: a job's end posted to a same-app child's observer, which
+// procmgr binds to the child's own job when the child is a job's first
+// process, read as the end of the view's job, freeing a job that still runs.
+#[test]
+fn an_inherited_childs_job_end_is_one_process_end()
+{
+    let launched = correlator(7, Joined::Launched);
+    let inherited = correlator(7, Joined::Inherited);
+    assert_eq!(launched, 7);
+    assert_ne!(inherited, launched);
+    assert_eq!(
+        posted(launched, Posted::JobEnded),
+        Some((7, Posted::JobEnded))
+    );
+    assert_eq!(
+        posted(launched, Posted::ProcessEnded),
+        Some((7, Posted::ProcessEnded))
+    );
+    assert_eq!(
+        posted(inherited, Posted::JobEnded),
+        Some((7, Posted::ProcessEnded))
+    );
+    assert_eq!(posted(1 << 40, Posted::JobEnded), None);
+    // The view of a job's first process, with one same-app child whose own
+    // job ends: the view and its job stay.
+    let mut view = Lifetime::launched(Ends::WithJob);
+    view.inherit();
+    let (_, end) = posted(inherited, Posted::JobEnded).unwrap();
+    assert_eq!(view.ended(end), Freed::Nothing);
+    assert_eq!(view.processes(), 1);
+    assert_eq!(view.ended(Posted::JobEnded), Freed::Job);
+}
+
 /// The entries a launch of an entry asking `asks` refers, named `paths` by
 /// a caller of `caller` in a job of `ceiling`, with what it grants.
 fn referred<'a>(

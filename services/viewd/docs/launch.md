@@ -2,9 +2,9 @@
 
 How the view service starts a session's jobs, composes the view of each process a job launches
 from the session's view, installs it, refers a launch beyond its job's ceiling to the leader, and
-frees each. The labels are [ipc-interface.md](ipc-interface.md)'s § Label 4 to § Label 8; the
-session view these views are taken from is [view.md](view.md)'s; the model is the [Application
-Model](../../../docs/application-model.md)'s § Launching and the [Filesystem
+frees each. The labels are [ipc-interface.md](ipc-interface.md)'s § Label 4 to § Label 8 and
+§ Label 11; the session view these views are taken from is [view.md](view.md)'s; the model is the
+[Application Model](../../../docs/application-model.md)'s § Launching and the [Filesystem
 Layout](../../../docs/filesystem-layout.md)'s § Launch view.
 
 ---
@@ -76,6 +76,25 @@ in order:
    frees the view and answers `INSTALL_REFUSED`.
 
 The launcher then starts the child, which runs in its launch view alone.
+
+---
+
+## Same-app children
+
+A process starts a program of its own app's seal as a same-app child (`CREATE_APP_OWN_PROGRAM`),
+which runs under its creator's view: `INHERIT_VIEW` on the creator's `viewd.job` installs the
+badge's launch view on it. The view service checks the child as a launch does (§ The launch,
+step 1), and admits it only when procmgr's record of it (`QUERY_IDENTITY`) is flagged
+`IDENTITY_OWN_PROGRAM` and names, through a set row of the session, the view's own app; any other
+child is refused `NOT_INHERITABLE`. One predicate over that record decides it, the place an
+unsealed agent's admission joins ([#2158](https://github.com/kottlerg/seraph/issues/2158)). The
+leader's badge names the session view, and is refused `NOT_INHERITABLE` too: a leader runs a
+program of its own app as a job, which gets a launch view.
+
+Nothing is composed: no manifest is read, and the child holds what the view holds. The working
+directory, when the request names one, is walked in the view as a launch's is (§ The launch,
+step 5), and the view is installed as a launch installs it (step 6), with a job badge naming the
+same view, so the child may launch, and start same-app children of its own, from it.
 
 ---
 
@@ -217,7 +236,16 @@ bind posts: a serial is never reused.
 
 - the first process of a job is observed through its job, as procmgr binds an observer on a handle
   that names a job's first process to the job, so its view lives until the job ends;
-- any other launched process is observed itself, and its end frees its view;
+- any other launched process is observed itself, and so is a same-app child, through its own job
+  when it is a job's first process; a same-app child's observer is tagged as one
+  (`viewd_compose::launch::correlator`), so every end posted to it, its job's included, is that
+  child's end alone, and only the observer of a view's own first process frees a job;
+- a view counts the processes it is installed on (`viewd_compose::launch::Lifetime`): a view other
+  than a job's first process's is freed by the end of its last, so it outlives its launcher while
+  a same-app child runs under it. A same-app child whose install failed before its observer could
+  be bound (procmgr refused `OBSERVE`, or the call was never made) leaves the count at once; one
+  whose `OBSERVE` call failed counts as observed, since procmgr may have bound it, and holds its
+  place until its end or its view's job's end;
 - a job's end frees the job and every view in it.
 
 A freed job's or view's tickets are released, their signals deleted unsent. Each freed job's and
@@ -233,6 +261,7 @@ one lock, held for a lookup or a change, never across a call, and never with the
 |---|---|---|
 | `JOBS_MAX` | 16 jobs held at once | `JOB_BADGE` refused `LIMIT` |
 | `LAUNCH_VIEWS_MAX` | 64 launch views held at once | `LAUNCH_VIEW` refused `LIMIT` |
+| `PROCESSES_MAX` | 96 processes observed at once, each launched or same-app child under a launch view | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `LIMIT` |
 | `GROUPS_HELD_MAX` | 256 groups in the session's table, never freed ([view.md](view.md) § The tree) | `LAUNCH_VIEW` and `ADOPT_LEADER` refused `LIMIT` |
 | Serials | 2^24 - 1 jobs and launch views each per session | refused `LIMIT` |
 | `REFERRALS_PER_JOB` | 4 tickets a job holds at once, pending or ended and unread; 64 a session (`JOBS_MAX` jobs) | `LAUNCH_VIEW` refused `REFERRALS_FULL` |
@@ -241,10 +270,11 @@ one lock, held for a lookup or a change, never across a call, and never with the
 | Event queue | 256 entries | a post the full queue refuses is dropped |
 
 A job whose first process was never launched is never observed, and holds its place until the
-session ends. The event queue holds twice the views and jobs held, but procmgr posts each launched
-process's stops and continues to it too, which no bound holds: a queue they fill drops the end
-posted next, and its view, or its job, then holds its place until the session ends
-([docs/threat-model.md](../../../docs/threat-model.md) § Sessions and Apps, Gaps).
+session ends. The event queue holds twice the ends of the processes observed and the jobs held,
+but procmgr posts each observed process's stops and continues to it too, which no bound holds: a
+queue they fill drops the end posted next. A view whose process's end is dropped then holds its
+place until its job ends, and a job whose end is dropped holds its place, with its views, until the
+session ends ([docs/threat-model.md](../../../docs/threat-model.md) § Sessions and Apps, Gaps).
 
 ---
 

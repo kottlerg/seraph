@@ -13,6 +13,10 @@
 //! - `absent:<path>`: `<path>` is not found.
 //! - `notfound:<path>`: a lookup of `<path>` answers not found, not a
 //!   refusal or another error.
+//! - `unreadable:<file>`: reading `<file>` whole fails, at its open or at a
+//!   read: the view service answers `IO_ERROR` to the open of a file whose
+//!   store copy is not as long as its seal's line, and to the read of a block
+//!   whose hash is not its line's (services/viewd/docs/apps.md § Block checks).
 //! - `writable:<dir>`: a file made in `<dir>` takes 16 bytes, reads them back
 //!   and is removed.
 //! - `readonly:<dir>`: `<dir>` lists, and a file made in it is refused.
@@ -94,6 +98,7 @@ fn check(arg: &str) -> Result<(), (u8, String)>
         "here" => here(operand),
         "absent" => absent(operand),
         "notfound" => not_found(operand),
+        "unreadable" => unreadable(operand),
         "writable" => writable(operand),
         "readonly" => readonly(operand),
         _ => return Err((EXIT_USAGE, format!("no check {kind}"))),
@@ -209,6 +214,16 @@ fn not_found(path: &str) -> Result<(), String>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("{path} answers {e}, not not found")),
         Ok(_) => Err(format!("{path} is found")),
+    }
+}
+
+/// Check reading `path` whole fails.
+fn unreadable(path: &str) -> Result<(), String>
+{
+    match std::fs::read(path)
+    {
+        Err(_) => Ok(()),
+        Ok(bytes) => Err(format!("{path} is read, {} bytes", bytes.len())),
     }
 }
 

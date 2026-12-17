@@ -290,6 +290,16 @@ fn line_of(file: &FileSpec) -> Result<OwnedLine>
     })
 }
 
+/// Whether the packer checks an app's manifest against its seal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManifestCheck
+{
+    /// The manifest must decode and agree with the seal.
+    Agree,
+    /// No check: the test-only path of the fixture whose manifest disagrees.
+    None,
+}
+
 /// Seal `spec` with its lines as `layout` says, refusing what no reader would
 /// admit: a line in a role other than program or data, a path not of the seal's
 /// form or reserved, two lines of one path under the key order, no manifest,
@@ -301,6 +311,22 @@ fn line_of(file: &FileSpec) -> Result<OwnedLine>
 ///
 /// Each of those refusals, and a root or sub-listing that does not encode.
 pub fn seal(spec: &AppSpec, layout: Layout, interpreters: &dyn Interpreters) -> Result<Sealed>
+{
+    seal_as(spec, layout, interpreters, ManifestCheck::Agree)
+}
+
+/// [`seal`], which checks the manifest against the seal only under [`ManifestCheck::Agree`]:
+/// the test-only path of a fixture whose manifest disagrees ([`pack_unagreed`]).
+///
+/// # Errors
+///
+/// Those of [`seal`], the manifest's decoding and agreement only under [`ManifestCheck::Agree`].
+fn seal_as(
+    spec: &AppSpec,
+    layout: Layout,
+    interpreters: &dyn Interpreters,
+    manifest_check: ManifestCheck,
+) -> Result<Sealed>
 {
     let id = &spec.identifier;
     let mut lines = spec
@@ -347,7 +373,10 @@ pub fn seal(spec: &AppSpec, layout: Layout, interpreters: &dyn Interpreters) -> 
     }
     let sealed = encode_seal(spec, &lines, layout).with_context(|| format!("sealing {id}"))?;
     let parsed = Seal::parse(&sealed.root).map_err(|e| err!("sealing {id}: the root ({e:?})"))?;
-    manifest::agree(&manifest.bytes, &parsed).with_context(|| format!("sealing {id}"))?;
+    if manifest_check == ManifestCheck::Agree
+    {
+        manifest::agree(&manifest.bytes, &parsed).with_context(|| format!("sealing {id}"))?;
+    }
     Ok(sealed)
 }
 
@@ -524,7 +553,43 @@ pub fn pack(
     sign: &dyn Fn(&[u8]) -> Result<Vec<u8>>,
 ) -> Result<Packed>
 {
-    let sealed = seal(spec, layout, interpreters)?;
+    pack_as(spec, layout, interpreters, sign, ManifestCheck::Agree)
+}
+
+/// [`pack`] with the seal's layout `Fit` and no check that the manifest
+/// decodes or agrees with the seal: the test-only path of the fixture whose
+/// manifest disagrees (`test_sets::DISAGREEING_APP`), which no other app takes.
+///
+/// # Errors
+///
+/// Those of [`pack`] but the manifest's.
+fn pack_unagreed(
+    spec: &AppSpec,
+    interpreters: &dyn Interpreters,
+    sign: &dyn Fn(&[u8]) -> Result<Vec<u8>>,
+) -> Result<Packed>
+{
+    pack_as(spec, Layout::Fit, interpreters, sign, ManifestCheck::None)
+}
+
+/// [`pack`], checking the manifest against the seal as `manifest_check` says.
+///
+/// # Errors
+///
+/// Those of [`pack`].
+fn pack_as(
+    spec: &AppSpec,
+    layout: Layout,
+    interpreters: &dyn Interpreters,
+    sign: &dyn Fn(&[u8]) -> Result<Vec<u8>>,
+    manifest_check: ManifestCheck,
+) -> Result<Packed>
+{
+    let sealed = match manifest_check
+    {
+        ManifestCheck::Agree => seal(spec, layout, interpreters)?,
+        ManifestCheck::None => seal_as(spec, layout, interpreters, ManifestCheck::None)?,
+    };
     let signed = sign(&sealed.root).with_context(|| format!("signing {}", spec.identifier))?;
     let parsed =
         Seal::parse(&sealed.root).map_err(|e| err!("{}: the root ({e:?})", spec.identifier))?;

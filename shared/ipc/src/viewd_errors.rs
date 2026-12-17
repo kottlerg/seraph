@@ -83,3 +83,7 @@ pub const REFERRAL_TIMED_OUT: u64 = 27;
 /// An `ADD_VOLUME` naming a volume the session holds: a name is placed
 /// once, for the session's life.
 pub const ALREADY_PLACED: u64 = 28;
+/// An `INHERIT_VIEW` on the leader's job badge, which names the session
+/// view, or of a child procmgr does not record as a program of the badge's
+/// view's own app.
+pub const NOT_INHERITABLE: u64 = 29;

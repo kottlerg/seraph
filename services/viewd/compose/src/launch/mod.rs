@@ -16,7 +16,8 @@
 //! names: the entries, the `/apps/<identifier>` trees passed down the job,
 //! and the child's own storage its entry declares ([`Own`]). [`cwd`] reads
 //! the working directory a launch names. An entry a view does not hold is
-//! absent from it. Nothing here makes a syscall.
+//! absent from it. [`Lifetime`] counts the processes a launch view is
+//! installed on and says what each end frees. Nothing here makes a syscall.
 
 use alloc::vec::Vec;
 
@@ -838,6 +839,149 @@ fn narrowest(accesses: [Option<Access>; 3]) -> Option<Access>
         .try_fold(Access::ReadWrite, |narrow, access| {
             access.map(|access| narrow.min(access))
         })
+}
+
+/// What ends a launch view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ends
+{
+    /// Its job's end: the view of a job's first process, which procmgr
+    /// observes through its job.
+    WithJob,
+    /// The end of its last process.
+    WithProcess,
+}
+
+/// The end procmgr posted to a launch view's observers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Posted
+{
+    /// A job's end (`OBSERVE_CAUSE_JOB_ENDED`), posted to the view of the
+    /// job's first process.
+    JobEnded,
+    /// One observed process's end.
+    ProcessEnded,
+}
+
+/// The bit of an observer's correlator, above every serial, that marks a
+/// same-app child's (`INHERIT_VIEW`): procmgr binds a child's observer to
+/// its job when the child is a job's first process, and that job is not
+/// necessarily its view's, so an end posted to it, a job's end included, is
+/// one process's ([`posted`]). Only the observer of a job's first process,
+/// which `LAUNCH_VIEW` binds, frees a job.
+pub const INHERITED: u64 = 1 << 32;
+
+/// The correlator of the observer of a child under the launch view
+/// `serial`: the serial, with [`INHERITED`] for a same-app child
+/// ([`Joined::Inherited`]).
+#[must_use]
+pub fn correlator(serial: u32, joined: Joined) -> u64
+{
+    match joined
+    {
+        Joined::Launched => u64::from(serial),
+        Joined::Inherited => u64::from(serial) | INHERITED,
+    }
+}
+
+/// How a child came under a launch view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Joined
+{
+    /// `LAUNCH_VIEW`, the view composed for it.
+    Launched,
+    /// `INHERIT_VIEW`, a same-app child under its creator's view.
+    Inherited,
+}
+
+/// The launch view a post tagged `tag` is for, and the end it is, of
+/// `cause` as procmgr's cause reads: an end posted to a same-app child's
+/// observer ([`INHERITED`]) is one process's. `None` for a tag no
+/// [`correlator`] makes.
+#[must_use]
+pub fn posted(tag: u64, cause: Posted) -> Option<(u32, Posted)>
+{
+    let serial = u32::try_from(tag & !INHERITED).ok()?;
+    if tag & INHERITED == 0
+    {
+        Some((serial, cause))
+    }
+    else
+    {
+        Some((serial, Posted::ProcessEnded))
+    }
+}
+
+/// What an end frees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Freed
+{
+    /// Nothing: the view still has a process, or it ends with its job.
+    Nothing,
+    /// The view.
+    View,
+    /// The view's job, and every view in it.
+    Job,
+}
+
+/// The processes a launch view is installed on and that have not ended,
+/// and what ends it: the process it was launched for, and each same-app
+/// child installed under it (`INHERIT_VIEW`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lifetime
+{
+    ends: Ends,
+    processes: u32,
+}
+
+impl Lifetime
+{
+    /// The view of one launched process, ended at `ends`.
+    #[must_use]
+    pub const fn launched(ends: Ends) -> Self
+    {
+        Self { ends, processes: 1 }
+    }
+
+    /// The processes the view is installed on, or held for, that have not
+    /// ended.
+    #[must_use]
+    pub const fn processes(&self) -> u32
+    {
+        self.processes
+    }
+
+    /// One more process is installed under the view.
+    pub const fn inherit(&mut self)
+    {
+        self.processes = self.processes.saturating_add(1);
+    }
+
+    /// A process of the view ended, or one held for it is known never to be
+    /// observed: the view of a job's first process lives on until its job
+    /// ends, and any other is freed with its last process.
+    pub const fn left(&mut self) -> Freed
+    {
+        self.processes = self.processes.saturating_sub(1);
+        match self.ends
+        {
+            Ends::WithProcess if self.processes == 0 => Freed::View,
+            Ends::WithProcess | Ends::WithJob => Freed::Nothing,
+        }
+    }
+
+    /// procmgr posted an end to the view's observers: the job's end, posted
+    /// to the view of the job's first process, frees the job, and any other
+    /// is one process's ([`Self::left`]).
+    pub const fn ended(&mut self, posted: Posted) -> Freed
+    {
+        match (self.ends, posted)
+        {
+            (Ends::WithJob, Posted::JobEnded) => Freed::Job,
+            (Ends::WithJob | Ends::WithProcess, Posted::ProcessEnded)
+            | (Ends::WithProcess, Posted::JobEnded) => self.left(),
+        }
+    }
 }
 
 #[cfg(test)]

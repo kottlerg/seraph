@@ -1,0 +1,501 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// programs/usertest/src/inherit.rs
+
+//! The nested-launch checks: a launch view's process creates children and has
+//! the view service install a view for them, through the job badge in its
+//! granted table (`program-modes app`'s `inherit`, `inherit-refused` and
+//! `launch` operations). usertest serves each child the calls it makes on its
+//! creator endpoint. The cases follow programs/usertest/README.md § Launch
+//! views.
+
+use core::fmt::Write as _;
+use ipc::viewd_labels;
+use ipc::{IpcMessage, procmgr_errors, procmgr_labels, viewd_errors};
+use std::os::seraph::current_ipc_buf;
+use std::time::{Duration, Instant};
+use syscall_abi::SyscallError;
+
+use crate::launch::{
+    call, create_app_with, delete_caps, destroy, expect, ipc_call, job_badge, launch_view,
+    paths_of, resolve_app, wait_exit,
+};
+use crate::report;
+
+/// The label of a child's call for the store directories it creates from;
+/// the answer carries them in order.
+const DIRECTORIES: u64 = 9;
+
+/// The label of a child's call that passes the launcher handle of a child it
+/// created and did not start.
+const INHERITED: u64 = 10;
+
+/// The badge of the SEND on the creator endpoint a child is given.
+const CREATOR_BADGE: u64 = 0xA9;
+
+/// How long a child may take to make its next call on its creator endpoint.
+const CALL_WAIT_MS: u64 = 30_000;
+
+/// How long a job may take to end once its members are destroyed.
+const JOB_END_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The app whose entry the launch cases create the children of.
+const FILES_APP: &str = "test.seraph.asks.files";
+
+/// An endpoint a child calls its creator on, which usertest serves.
+struct Creator
+{
+    endpoint: u64,
+}
+
+impl Creator
+{
+    fn new() -> Result<Self, String>
+    {
+        std::os::seraph::create_endpoint()
+            .map(|endpoint| Self { endpoint })
+            .ok_or_else(|| "a creator endpoint was not made".to_string())
+    }
+
+    /// A SEND with GRANT on the endpoint for one create, which the create
+    /// moves.
+    fn send(&self) -> Result<u64, String>
+    {
+        syscall::cap_derive_badge(self.endpoint, syscall::RIGHTS_EP_SEND_GRANT, CREATOR_BADGE)
+            .map_err(|e| format!("deriving a creator SEND failed ({e})"))
+    }
+}
+
+impl Drop for Creator
+{
+    fn drop(&mut self)
+    {
+        let _ = syscall::cap_delete(self.endpoint);
+    }
+}
+
+/// The 128 hex digits of `bytes`, as the `app` mode reads a pin or a seal
+/// hash.
+fn hex(bytes: &[u8; 64]) -> String
+{
+    bytes.iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
+}
+
+/// A nested case: a child of `launcher` that runs `operation` of the `app`
+/// mode on the entry of `target`.
+struct Nested
+{
+    /// The case's name.
+    what: &'static str,
+    /// The app whose entry runs the operation.
+    launcher: &'static str,
+    /// The ceiling of the job and the paths the launch grants.
+    paths: &'static [&'static str],
+    /// The operation, one of `inherit-refused` and `launch`.
+    operation: &'static str,
+    /// The app and the entry the operation creates.
+    target: (&'static str, &'static str),
+    /// The code `launch` expects of the view service, and the arguments
+    /// after it; none for `inherit-refused`.
+    launch: Option<(u64, &'static [&'static str])>,
+}
+
+/// The nested cases that start no grandchild of the launcher's own app.
+const NESTED: [Nested; 3] = [
+    Nested {
+        what: "inherit refused: another app's child",
+        launcher: "test.seraph.asks.none",
+        paths: &[],
+        operation: "inherit-refused",
+        target: (FILES_APP, "files"),
+        launch: None,
+    },
+    Nested {
+        what: "launch refused: a callers = leader entry on a job badge",
+        launcher: "test.seraph.asks.none",
+        paths: &[],
+        operation: "launch",
+        target: (FILES_APP, "files"),
+        launch: Some((viewd_errors::LEADER_ONLY, &[])),
+    },
+    Nested {
+        what: "launch: a nested launch",
+        launcher: FILES_APP,
+        paths: &["/files"],
+        operation: "launch",
+        target: ("test.seraph.nested", "nested"),
+        launch: Some((
+            viewd_errors::SUCCESS,
+            &["view", "lists:/:apps,self", "absent:/files"],
+        )),
+    },
+];
+
+/// Run the inherit and nested-launch cases and log each verdict; the count
+/// of failed cases is returned.
+pub fn check(resolver: u64) -> usize
+{
+    let mut failed = report(
+        "inherit refused: the leader's badge",
+        leader_refused(resolver),
+    );
+    failed = failed.saturating_add(report(
+        "inherit: a launch view outlives its launcher",
+        outlives(resolver),
+    ));
+    for case in &NESTED
+    {
+        failed = failed.saturating_add(report(case.what, nested(resolver, case)));
+    }
+    failed
+}
+
+/// A job of ceiling `ceiling`: its badge.
+fn job_of(resolver: u64, ceiling: &[&str]) -> Result<u64, String>
+{
+    let ceiling = paths_of(ceiling)?;
+    job_badge(resolver, &ceiling)?.map_err(|code| format!("JOB_BADGE replied {code:#x}"))
+}
+
+/// `INHERIT_VIEW` on the leader's badge, with a copy of the badge as the
+/// launcher: the view service refuses it `NOT_INHERITABLE`.
+fn leader_refused(resolver: u64) -> Result<(), String>
+{
+    let job = job_of(resolver, &[])?;
+    let verdict = inherit_on_leader(job);
+    let _ = syscall::cap_delete(job);
+    verdict
+}
+
+/// The part of [`leader_refused`] that holds `job`.
+fn inherit_on_leader(job: u64) -> Result<(), String>
+{
+    let copy = syscall::cap_derive(job, syscall::RIGHTS_EP_SEND_GRANT)
+        .map_err(|e| format!("copying the badge failed ({e})"))?;
+    let Some(msg) = viewd_labels::inherit_view_message(None, copy)
+    else
+    {
+        let _ = syscall::cap_delete(copy);
+        return Err("INHERIT_VIEW does not encode".to_string());
+    };
+    let reply = ipc_call(job, &msg, "INHERIT_VIEW")?;
+    delete_caps(&reply);
+    expect(reply.label, viewd_errors::NOT_INHERITABLE)
+}
+
+/// Answer the pending caller with `msg`; its caps are gone afterwards.
+fn answer(msg: &IpcMessage) -> Result<(), String>
+{
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    let sent = unsafe { ipc::ipc_reply(msg, current_ipc_buf()) };
+    // A cap the reply moved has a stale handle, whose delete fails.
+    for &cap in msg.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    sent.map_err(|e| format!("the answer to the child failed ({e})"))
+}
+
+/// The answer to the call [`DIRECTORIES`]: the store directory of each app
+/// of `apps`, in order, each from its own `RESOLVE_APP`.
+fn directories_answer(resolver: u64, apps: &[&str]) -> Result<IpcMessage, String>
+{
+    let mut caps = Vec::new();
+    for app in apps
+    {
+        match resolve_app(resolver, app)
+        {
+            Ok((directory, _, _)) => caps.push(directory),
+            Err(reason) =>
+            {
+                for cap in caps
+                {
+                    let _ = syscall::cap_delete(cap);
+                }
+                return Err(reason);
+            }
+        }
+    }
+    Ok(caps
+        .iter()
+        .fold(IpcMessage::builder(procmgr_errors::SUCCESS), |b, &cap| {
+            b.cap(cap)
+        })
+        .build())
+}
+
+/// Receive the calls of the child `creator` serves, up to the last one it
+/// makes: [`DIRECTORIES`], answered with the store directories of
+/// `directories`, and, when `kept` is given, [`INHERITED`], answered
+/// `SUCCESS`, whose cap is left in `kept`. Each wait is bounded by
+/// [`CALL_WAIT_MS`].
+fn serve(
+    creator: &Creator,
+    resolver: u64,
+    directories: &[&str],
+    mut kept: Option<&mut Option<u64>>,
+) -> Result<(), String>
+{
+    let mut answered = false;
+    let waiting = |kept: &Option<&mut Option<u64>>| kept.as_ref().is_some_and(|cap| cap.is_none());
+    while !answered || waiting(&kept)
+    {
+        // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+        let msg =
+            unsafe { ipc::ipc_recv_timeout(creator.endpoint, current_ipc_buf(), CALL_WAIT_MS) }
+                .map_err(|e| format!("the child made no call ({e})"))?;
+        match msg.label
+        {
+            DIRECTORIES if !answered =>
+            {
+                delete_caps(&msg);
+                match directories_answer(resolver, directories)
+                {
+                    Ok(reply) => answer(&reply)?,
+                    Err(reason) =>
+                    {
+                        let _ = answer(&IpcMessage::new(procmgr_errors::INVALID_ARGUMENT));
+                        return Err(reason);
+                    }
+                }
+                answered = true;
+            }
+            INHERITED if waiting(&kept) =>
+            {
+                if let (&[cap], Some(slot)) = (msg.caps(), kept.as_deref_mut())
+                {
+                    *slot = Some(cap);
+                    answer(&IpcMessage::new(procmgr_errors::SUCCESS))?;
+                }
+                else
+                {
+                    delete_caps(&msg);
+                    let _ = answer(&IpcMessage::new(procmgr_errors::INVALID_ARGUMENT));
+                    return Err(format!("INHERITED carried {} caps", msg.caps().len()));
+                }
+            }
+            label =>
+            {
+                delete_caps(&msg);
+                let _ = answer(&IpcMessage::new(procmgr_errors::INVALID_ARGUMENT));
+                return Err(format!("the child called with the label {label}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check the child `handle` names exited with reason 0, destroying it.
+fn exited_clean(handle: u64) -> Result<(), String>
+{
+    let reason = wait_exit(handle);
+    destroy(handle);
+    match reason?
+    {
+        0 => Ok(()),
+        reason => Err(format!("the child exited with reason {reason:#x}")),
+    }
+}
+
+/// Create the entry of `launcher` with `argv` and a creator endpoint,
+/// launch it on `job` with `paths`, and start it: its launcher handle.
+fn create_launch_start(
+    resolver: u64,
+    job: u64,
+    creator: &Creator,
+    (launcher, paths): (&str, &[&str]),
+    argv: &[&str],
+) -> Result<u64, String>
+{
+    let handle = create_app_with(resolver, launcher, argv, Some(creator.send()?))?;
+    let started = paths_of(paths)
+        .and_then(|paths| launch_view(job, (&paths, None), handle))
+        .and_then(|code| expect(code, viewd_errors::SUCCESS))
+        .and_then(|()| call(handle, procmgr_labels::START_PROCESS, "START_PROCESS").map(|_| ()));
+    match started
+    {
+        Ok(()) => Ok(handle),
+        Err(reason) =>
+        {
+            destroy(handle);
+            Err(reason)
+        }
+    }
+}
+
+/// A launch view outlives its launcher: a child of `test.seraph.asks.files`
+/// creates a program of its own app, has it inherit its view, and passes the
+/// handle up; once the launcher is gone, the grandchild starts and runs, and
+/// the job ends.
+fn outlives(resolver: u64) -> Result<(), String>
+{
+    let job = job_of(resolver, &["/files"])?;
+    let verdict = outlives_in(resolver, job).and_then(|()| await_job_end(job));
+    let _ = syscall::cap_delete(job);
+    verdict
+}
+
+/// The part of [`outlives`] that holds `job`.
+fn outlives_in(resolver: u64, job: u64) -> Result<(), String>
+{
+    let creator = Creator::new()?;
+    let argv = [
+        "app",
+        "inherit",
+        "bin/files",
+        "view",
+        "lists:/:apps,files,self",
+        "writable:/files",
+        "same:/self/bundle:/apps/test.seraph.asks.files",
+    ];
+    let launcher = create_launch_start(resolver, job, &creator, (FILES_APP, &["/files"]), &argv)?;
+    let mut kept = None;
+    if let Err(reason) = serve(&creator, resolver, &[FILES_APP], Some(&mut kept))
+    {
+        destroy(launcher);
+        if let Some(grandchild) = kept
+        {
+            destroy(grandchild);
+        }
+        return Err(reason);
+    }
+    // `serve` returns only once the launcher passed the handle.
+    let Some(grandchild) = kept
+    else
+    {
+        destroy(launcher);
+        return Err("the launcher passed no handle".to_string());
+    };
+    // The launcher's handle is kept until the grandchild has run: the
+    // launcher is its job's first process, so its handle names the job while
+    // the grandchild lives, and a destroy on it destroys every member, the
+    // grandchild included.
+    let verdict = match wait_exit(launcher)
+    {
+        Ok(0) => run_grandchild(grandchild),
+        Ok(reason) =>
+        {
+            destroy(grandchild);
+            Err(format!("the launcher exited with reason {reason:#x}"))
+        }
+        Err(reason) =>
+        {
+            destroy(grandchild);
+            Err(reason)
+        }
+    };
+    destroy(launcher);
+    verdict
+}
+
+/// Start the grandchild `handle` names once its launcher has exited, and
+/// check it exits 0, destroying it.
+fn run_grandchild(handle: u64) -> Result<(), String>
+{
+    match call(handle, procmgr_labels::START_PROCESS, "START_PROCESS")
+    {
+        Ok(_) => exited_clean(handle),
+        Err(reason) =>
+        {
+            destroy(handle);
+            Err(reason)
+        }
+    }
+}
+
+/// Send `LAUNCH_VIEW` on the leader badge `job` until the job it names has
+/// ended: the view service revokes a job's badges at its end, so the call
+/// fails `InvalidCapability`, or, in the window before the revoke, it
+/// answers `STALE_JOB`. It answers `JOB_LAUNCHED` while the job lives; the
+/// wait is bounded by [`JOB_END_TIMEOUT`]. The launcher handle each launch
+/// names is a copy of an endpoint no server answers, which the view service
+/// reads only after the job.
+fn await_job_end(job: u64) -> Result<(), String>
+{
+    let endpoint =
+        std::os::seraph::create_endpoint().ok_or_else(|| "an endpoint was not made".to_string())?;
+    let verdict = poll_job_end(job, endpoint);
+    let _ = syscall::cap_delete(endpoint);
+    verdict
+}
+
+/// The polling of [`await_job_end`], `endpoint` the cap each launch names a
+/// copy of.
+fn poll_job_end(job: u64, endpoint: u64) -> Result<(), String>
+{
+    let paths = paths_of(&[])?;
+    let start = Instant::now();
+    loop
+    {
+        let copy = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND_GRANT)
+            .map_err(|e| format!("copying the endpoint failed ({e})"))?;
+        let Some(msg) = viewd_labels::launch_view_message(&paths, None, copy)
+        else
+        {
+            let _ = syscall::cap_delete(copy);
+            return Err("LAUNCH_VIEW does not encode".to_string());
+        };
+        // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+        let answer = unsafe { ipc::ipc_call(job, &msg, current_ipc_buf()) };
+        let _ = syscall::cap_delete(copy);
+        match answer
+        {
+            Err(e) if e == SyscallError::InvalidCapability as i64 => return Ok(()),
+            Err(e) => return Err(format!("LAUNCH_VIEW failed ({e})")),
+            Ok(reply) =>
+            {
+                delete_caps(&reply);
+                match reply.label
+                {
+                    viewd_errors::STALE_JOB => return Ok(()),
+                    viewd_errors::JOB_LAUNCHED =>
+                    {}
+                    code => return Err(format!("the view service replied {code:#x}")),
+                }
+            }
+        }
+        if start.elapsed() > JOB_END_TIMEOUT
+        {
+            return Err("the job did not end".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Create the entry of `case.launcher` with the arguments of `case`,
+/// launch it, serve its calls, and check it exits 0.
+fn nested(resolver: u64, case: &Nested) -> Result<(), String>
+{
+    let job = job_of(resolver, case.paths)?;
+    let verdict = nested_in(resolver, job, case);
+    let _ = syscall::cap_delete(job);
+    verdict
+}
+
+/// The part of [`nested`] that holds `job`.
+fn nested_in(resolver: u64, job: u64, case: &Nested) -> Result<(), String>
+{
+    let (target, entry) = case.target;
+    let (directory, pin, seal_hash) = resolve_app(resolver, target)?;
+    let _ = syscall::cap_delete(directory);
+    let (pin, seal_hash) = (hex(&pin), hex(&seal_hash));
+    let code = case.launch.map(|(code, _)| code.to_string());
+    let mut argv = vec!["app", case.operation, &pin, &seal_hash, target, entry];
+    if let (Some((_, rest)), Some(code)) = (case.launch, &code)
+    {
+        argv.push(code);
+        argv.extend_from_slice(rest);
+    }
+    let creator = Creator::new()?;
+    let handle = create_launch_start(resolver, job, &creator, (case.launcher, case.paths), &argv)?;
+    if let Err(reason) = serve(&creator, resolver, &[target], None)
+    {
+        destroy(handle);
+        return Err(reason);
+    }
+    exited_clean(handle)
+}

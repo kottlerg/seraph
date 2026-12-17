@@ -8,7 +8,8 @@
 //! its seal, file by file, unless it is a refusal fixture of the catalogue
 //! (`svctest_fixtures::apps::APP_FIXTURES`) broken exactly as its defect
 //! lists, a broken copy of the library app
-//! (`test_sets::BROKEN_LIBRARIES`) broken exactly as it is made, or the
+//! (`test_sets::BROKEN_LIBRARIES`) or the broken-data app
+//! (`test_sets::BROKEN_APP`) broken exactly as it is made, or the
 //! leader app, whose `svctest_fixtures::apps::LEADER_CHANGED_FILE` is
 //! changed.
 
@@ -18,7 +19,10 @@ use objsig::app::{self, AppError, Contents, Line, Listing, Seal, Set, store};
 use svctest_fixtures::apps::{self as catalogue, AppDefect, TestSet};
 use svctest_fixtures::statements;
 
-use super::test_sets::{BROKEN_LIBRARIES, BrokenFile, LARGE_FILE, PLACES, Place, UNNAMED_FILE};
+use super::test_sets::{
+    BROKEN_APP, BROKEN_CHANGED, BROKEN_LIBRARIES, BROKEN_SHORT, BrokenFile, LARGE_FILE, PLACES,
+    Place, UNNAMED_FILE,
+};
 use super::{IMAGE_SET, IMAGE_STORE, app_directory};
 use crate::error::{Result, ensure};
 use crate::signing::body_of;
@@ -245,13 +249,21 @@ pub enum Fixtures
 }
 
 /// The faults the app `identifier` is built with, exactly: those of a broken
-/// copy of the library app, and the leader app's changed file; none for any
-/// other identifier.
+/// copy of the library app, the broken-data app's three files and the leader
+/// app's changed file; none for any other identifier.
 fn built_faults(identifier: &str) -> Vec<Fault>
 {
     if identifier == catalogue::LEADER_APP
     {
         return vec![Fault::Changed(catalogue::LEADER_CHANGED_FILE.to_owned())];
+    }
+    if identifier == BROKEN_APP
+    {
+        return vec![
+            Fault::Changed(BROKEN_CHANGED.to_owned()),
+            Fault::Length(BROKEN_SHORT.to_owned()),
+            Fault::Unnamed(UNNAMED_FILE.to_owned()),
+        ];
     }
     BROKEN_LIBRARIES
         .iter()

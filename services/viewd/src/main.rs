@@ -188,35 +188,7 @@ fn answer(
             delete_caps(admitted.caps());
             reply.set_status(viewd_errors::ALREADY_INIT);
         }
-        (ViewOp::Init, None) =>
-        {
-            let decoded = vl::decode_init(admitted);
-            match decoded.and_then(|init| init_view(&init, endpoints))
-            {
-                Ok((started, answer)) =>
-                {
-                    // The view keeps every cap of the request but the
-                    // handle, which the composition is done with.
-                    if let Ok(vl::InitRequest {
-                        machine: Some(machine),
-                        ..
-                    }) = decoded
-                    {
-                        let _ = syscall::cap_delete(machine.handle);
-                    }
-                    *viewd = Some(started);
-                    reply.set_or_delete_caps(answer);
-                    start_namespace_threads(started, endpoints.namespace);
-                    launch::start(started);
-                    std::os::seraph::log!("serving the view: {} pages charged", own_pages());
-                }
-                Err(code) =>
-                {
-                    delete_caps(admitted.caps());
-                    reply.set_status(code);
-                }
-            }
-        }
+        (ViewOp::Init, None) => init_into(admitted, viewd, endpoints, reply),
         (ViewOp::Resolve | ViewOp::ResolveApp, None) => reply.set_status(viewd_errors::NOT_INIT),
         (ViewOp::Resolve | ViewOp::ResolveApp, Some(viewd)) =>
         {
@@ -229,7 +201,8 @@ fn answer(
             | ViewOp::Referrals
             | ViewOp::Ticket
             | ViewOp::VolumePlacer
-            | ViewOp::AddVolume,
+            | ViewOp::AddVolume
+            | ViewOp::InheritView,
             None,
         ) =>
         {
@@ -253,6 +226,11 @@ fn answer(
                 Err(code) => reply.set_status(code),
             }
         }
+        (ViewOp::InheritView, Some(viewd)) =>
+        {
+            let outcome = launch::inherit_view(viewd, admitted, ipc_buf);
+            reply.set_status(outcome.err().unwrap_or(viewd_errors::SUCCESS));
+        }
         (ViewOp::AdoptLeader, Some(viewd)) =>
         {
             // The answer is due within `ADOPT_DEADLINE_MS`: every call the
@@ -275,6 +253,43 @@ fn answer(
         (ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward, _) =>
         {
             reply.set(wrong_kind());
+        }
+    }
+}
+
+/// Answer the first `INIT` `admitted` into `reply`: on success, set
+/// `viewd` and start the threads of `endpoints`.
+fn init_into(
+    admitted: &Admitted<'_, ViewOp>,
+    viewd: &mut Option<&'static Viewd>,
+    endpoints: Endpoints,
+    reply: &mut Reply,
+)
+{
+    let decoded = vl::decode_init(admitted);
+    match decoded.and_then(|init| init_view(&init, endpoints))
+    {
+        Ok((started, answer)) =>
+        {
+            // The view keeps every cap of the request but the
+            // handle, which the composition is done with.
+            if let Ok(vl::InitRequest {
+                machine: Some(machine),
+                ..
+            }) = decoded
+            {
+                let _ = syscall::cap_delete(machine.handle);
+            }
+            *viewd = Some(started);
+            reply.set_or_delete_caps(answer);
+            start_namespace_threads(started, endpoints.namespace);
+            launch::start(started);
+            std::os::seraph::log!("serving the view: {} pages charged", own_pages());
+        }
+        Err(code) =>
+        {
+            delete_caps(admitted.caps());
+            reply.set_status(code);
         }
     }
 }

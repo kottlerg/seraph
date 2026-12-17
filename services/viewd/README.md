@@ -30,7 +30,8 @@ end revokes every capability minted on them
   to the same answer, which sessiond takes for an app leader
   ([docs/ipc-interface.md](docs/ipc-interface.md)). The leader starts jobs on it (`JOB_BADGE`),
   and a job badge composes and installs the launch view of a child `CREATE_FROM_APP` made
-  (`LAUNCH_VIEW`), with the view installer over the leader sessiond hands over (`ADOPT_LEADER`);
+  (`LAUNCH_VIEW`), or installs its own launch view on a same-app child of its holder
+  (`INHERIT_VIEW`), with the view installer over the leader sessiond hands over (`ADOPT_LEADER`);
   a launch naming a path beyond its job's ceiling is referred to the leader instead, which reads
   and refuses the referrals (`REFERRALS`), and its launcher reads the end on its job badge
   (`TICKET`) ([docs/launch.md](docs/launch.md)). The leader mints a volume placer on it
@@ -104,7 +105,7 @@ viewd/
 │   │   ├── files.rs       # FS_SESSION, FS_OPEN, FS_READ, FS_READ_MEMORY: the block checks
 │   │   └── trees.rs       # The seal verified by procmgr, read from the store, the trees held
 │   ├── launch/            # Jobs and launch views: JOB_BADGE, LAUNCH_VIEW, ADOPT_LEADER,
-│   │   │                  # REFERRALS, TICKET, the ends
+│   │   │                  # REFERRALS, TICKET, INHERIT_VIEW, the ends
 │   │   ├── mod.rs         # Launches, the badges, the launch, the referrals, the event drain
 │   │   └── calls.rs       # QUERY_IDENTITY, the manifest's READ_APP_FILE, INSTALL_VIEW, OBSERVE
 │   ├── main.rs            # Startup, the request endpoint's loop, INIT, the namespace threads

@@ -475,7 +475,8 @@ A session of a server profile runs a server: it starts at boot, with no person a
 an app runs in it:
 
 - Its leader is an app, and may be a hidden entry, which sessiond starts through its
-  session-creator capability.
+  session-creator capability, or the session's tree creator minted on it
+  ([Session Supervision](session-supervision.md) § The machine scope).
 - The leader's view is the session namespace restricted by the profile ∩ the grant ceiling,
   composed as a launch view is; an entry outside it is absent.
 - Its grants come from the image or a provisioning statement alone (§ Grants), and `trust`

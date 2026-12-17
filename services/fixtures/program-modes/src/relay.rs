@@ -34,12 +34,14 @@
 //! with a code of its own after a line on stderr.
 
 use ipc::{
-    IpcMessage, fs_errors, fs_labels, procmgr_errors, procmgr_labels, viewd_errors, viewd_labels,
+    IpcMessage, fs_errors, fs_labels, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels,
+    viewd_errors, viewd_labels,
 };
 use std::os::seraph::{
     bootstrap_cap, current_ipc_buf, namespace_lookup_dir, root_dir_cap, startup_info,
 };
 use std::process::ExitCode;
+use std::sync::OnceLock;
 
 /// The name of the socket the job leader binds in its view's `/runtime`.
 pub const SOCKET: &str = "job-leader";
@@ -366,8 +368,52 @@ fn launch(badge: &mut Badge, launcher: u64) -> u64
     code
 }
 
-/// A new job's badge, with an empty ceiling, from the leader's resolver
-/// `resolver` (`JOB_BADGE`), or the view service's code.
+/// Call memmgr's `target` with `msg` for one cap: the cap of a `SUCCESS`
+/// reply, `None` otherwise, every other cap of the reply deleted.
+fn memmgr_cap(target: u64, msg: &IpcMessage) -> Option<u64>
+{
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    let reply = unsafe { ipc::ipc_call(target, msg, current_ipc_buf()) }.ok()?;
+    match (reply.label, reply.caps())
+    {
+        (memmgr_errors::SUCCESS, &[cap]) => Some(cap),
+        (_, caps) =>
+        {
+            for &cap in caps
+            {
+                let _ = syscall::cap_delete(cap);
+            }
+            None
+        }
+    }
+}
+
+/// A charge-only handle (`NODE_CHARGE_HANDLE`) of the node every job's
+/// `/scratch` is charged to: a sub-node of the relay's own with no max of
+/// its own (`CREATE_SUB_NODE`), made on first use, whose handle state lives
+/// as the relay does.
+fn job_charge() -> Option<u64>
+{
+    static NODE: OnceLock<u64> = OnceLock::new();
+    let node = if let Some(&node) = NODE.get()
+    {
+        node
+    }
+    else
+    {
+        let msg = IpcMessage::builder(memmgr_labels::CREATE_SUB_NODE)
+            .word(0, u64::MAX)
+            .word(1, 0)
+            .build();
+        let node = memmgr_cap(startup_info().memmgr_endpoint, &msg)?;
+        *NODE.get_or_init(|| node)
+    };
+    memmgr_cap(node, &IpcMessage::new(memmgr_labels::NODE_CHARGE_HANDLE))
+}
+
+/// A new job's badge, with an empty ceiling and its `/scratch` charged
+/// through [`job_charge`], from the leader's resolver `resolver`
+/// (`JOB_BADGE`), or the view service's code.
 fn job_badge(resolver: u64) -> Result<u64, u64>
 {
     let Some(paths) = viewd_labels::Paths::new(&[])
@@ -375,15 +421,19 @@ fn job_badge(resolver: u64) -> Result<u64, u64>
     {
         return Err(u64::MAX);
     };
+    let charge = job_charge().ok_or(u64::MAX)?;
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
     let reply = unsafe {
         ipc::ipc_call(
             resolver,
-            &viewd_labels::job_badge_message(&paths),
+            &viewd_labels::job_badge_message(&paths, charge),
             current_ipc_buf(),
         )
-    }
-    .map_err(|_| u64::MAX)?;
+    };
+    // A handle the call moved has a stale slot, whose delete is refused; one
+    // a failed call left here is freed.
+    let _ = syscall::cap_delete(charge);
+    let reply = reply.map_err(|_| u64::MAX)?;
     match (reply.label, reply.caps())
     {
         (viewd_errors::SUCCESS, &[job]) => Ok(job),

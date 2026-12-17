@@ -75,10 +75,11 @@ use ipc::{IpcMessage, procmgr_labels, viewd_errors};
 use objsig::app::seal::{Callers, Seal};
 use viewd_compose::launch::{
     self as compose, Access, CwdRefusal, Ends, Entry, Freed, Grant, Groups, Holdings, Joined,
-    Launched, Launcher, Lifetime, Own, Posted, Refusal,
+    Launched, LaunchedBy, Launcher, Lifetime, Own, Posted, Refusal,
 };
 use viewd_compose::referral::{self, Answer, End, Referrals, Released};
 
+use crate::tmpfs::pages::JobScratch;
 use crate::tree::Viewd;
 
 /// Launch views the view service holds at once; a `LAUNCH_VIEW` past it is
@@ -131,6 +132,8 @@ pub(crate) struct Served
     pub(crate) apps: Vec<usize>,
     /// The child's own app.
     pub(crate) owned: Owned,
+    /// Its job's `/scratch`.
+    pub(crate) scratch: JobScratch,
 }
 
 /// What a view holds of its own app: `/self`, and, as its entry declares,
@@ -177,6 +180,8 @@ struct Job
     badge: u64,
     /// Whether the job's first process was launched.
     launched: bool,
+    /// The job's `/scratch`, ended with the job.
+    scratch: JobScratch,
 }
 
 /// The jobs and launch views, and the installer.
@@ -320,9 +325,9 @@ impl Launches
         Ok(())
     }
 
-    /// Start a job of the ceiling `ceiling`: a copy of its leader's badge,
-    /// minted on `request`.
-    fn make_job(&self, request: u64, ceiling: Holdings) -> Result<u64, u64>
+    /// Start a job of the ceiling `ceiling` whose `/scratch` is `scratch`:
+    /// a copy of its leader's badge, minted on `request`.
+    fn make_job(&self, request: u64, ceiling: Holdings, scratch: JobScratch) -> Result<u64, u64>
     {
         let mut state = self.state();
         let serial = state.next_job;
@@ -339,10 +344,25 @@ impl Launches
                 ceiling,
                 badge,
                 launched: false,
+                scratch,
             },
         );
         drop(state);
         Ok(copy)
+    }
+
+    /// The `/scratch` of the job `job`.
+    ///
+    /// # Errors
+    ///
+    /// `STALE_JOB` when the job has ended.
+    fn scratch(&self, job: u32) -> Result<JobScratch, u64>
+    {
+        self.state()
+            .jobs
+            .get(&job)
+            .map(|job| job.scratch)
+            .ok_or(viewd_errors::STALE_JOB)
     }
 
     /// Hold the launch view `served` in the job `job`, freed at `ends`: its
@@ -484,17 +504,20 @@ impl Launches
     }
 
     /// Free the job `serial` and every launch view in it, each badge's
-    /// copies revoked, and its tickets released.
-    fn free_job(&self, serial: u32)
+    /// copies revoked, and its tickets released: the job's `/scratch`, for
+    /// the caller to end.
+    fn free_job(&self, serial: u32) -> Option<JobScratch>
     {
         let mut freed = Vec::new();
         let released;
+        let mut scratch = None;
         {
             let mut state = self.state();
             released = state.referrals.free_job(serial);
             if let Some(job) = state.jobs.remove(&serial)
             {
                 freed.push(job.badge);
+                scratch = Some(job.scratch);
             }
             state.views.retain(|_, view| {
                 let kept = view.job != serial;
@@ -510,18 +533,19 @@ impl Launches
             revoke(badge);
         }
         settle(released);
+        scratch
     }
 
     /// An observer of the launch view whose serial `tag` carries was posted
     /// an end of `cause`: a process's end frees its view once it was the
     /// view's last, and a job's end (`OBSERVE_CAUSE_JOB_ENDED`), posted to
     /// the view of the job's first process, frees the job and every view in
-    /// it. An end posted to a same-app child's observer
+    /// it: the job's `/scratch` then, for the caller to end. An end posted to a same-app child's observer
     /// (`compose::INHERITED`) is one process's, a job's included, since that
     /// child's job is not necessarily the view's. An end for a serial no live view holds, as
     /// from the observer of a launch refused after its bind, frees nothing:
     /// a serial is never reused.
-    fn ended(&self, tag: u64, cause: u8)
+    fn ended(&self, tag: u64, cause: u8) -> Option<JobScratch>
     {
         let cause = if cause == procmgr_labels::OBSERVE_CAUSE_JOB_ENDED
         {
@@ -531,11 +555,7 @@ impl Launches
         {
             Posted::ProcessEnded
         };
-        let Some((serial, posted)) = compose::posted(tag, cause)
-        else
-        {
-            return;
-        };
+        let (serial, posted) = compose::posted(tag, cause)?;
         let freed = self
             .state()
             .views
@@ -543,10 +563,13 @@ impl Launches
             .map(|view| (view.lifetime.ended(posted), view.job));
         match freed
         {
-            Some((Freed::View, _)) => self.free_view(serial),
+            Some((Freed::View, _)) =>
+            {
+                self.free_view(serial);
+                None
+            }
             Some((Freed::Job, job)) => self.free_job(job),
-            Some((Freed::Nothing, _)) | None =>
-            {}
+            Some((Freed::Nothing, _)) | None => None,
         }
     }
 }
@@ -599,7 +622,10 @@ const fn refusal_code(refusal: &Refusal<'_>) -> u64
 }
 
 /// Answer the `JOB_BADGE` `admitted` on `viewd`'s view: the reply carrying
-/// a copy of the new job's leader badge, minted on `request`.
+/// a copy of the new job's leader badge, minted on `request`. The job's
+/// `/scratch` is charged through the charge-only handle the request
+/// carries, which the view service holds until the job ends, and deletes
+/// on a refusal.
 ///
 /// # Errors
 ///
@@ -610,12 +636,35 @@ pub(crate) fn job_badge(
     request: u64,
 ) -> Result<IpcMessage, u64>
 {
+    let handle = admitted.caps().first().copied().unwrap_or(0);
+    let started = job_ceiling(viewd, admitted)
+        .and_then(|ceiling| Ok((ceiling, viewd.start_scratch(handle)?)));
+    let (ceiling, scratch) = match started
+    {
+        Ok(started) => started,
+        Err(code) =>
+        {
+            let _ = syscall::cap_delete(handle);
+            return Err(code);
+        }
+    };
+    match viewd.launches().make_job(request, ceiling, scratch)
+    {
+        Ok(copy) => Ok(IpcMessage::builder(viewd_errors::SUCCESS).cap(copy).build()),
+        Err(code) =>
+        {
+            viewd.end_scratch(scratch);
+            Err(code)
+        }
+    }
+}
+
+/// The ceiling the `JOB_BADGE` `admitted` names.
+fn job_ceiling(viewd: &Viewd, admitted: &Admitted<'_, ViewOp>) -> Result<Holdings, u64>
+{
     let paths = vl::decode_paths(admitted)?;
     let volume = |name: &[u8]| viewd.volume_index(name);
-    let ceiling = compose::ceiling(paths.iter(), &viewd.session_holdings(), &volume)
-        .map_err(|r| refusal_code(&r))?;
-    let copy = viewd.launches().make_job(request, ceiling)?;
-    Ok(IpcMessage::builder(viewd_errors::SUCCESS).cap(copy).build())
+    compose::ceiling(paths.iter(), &viewd.session_holdings(), &volume).map_err(|r| refusal_code(&r))
 }
 
 /// Answer the `ADOPT_LEADER` `admitted` on `viewd`'s view: keep its
@@ -770,7 +819,9 @@ fn inherit(
     ipc_buf: *mut u64,
 ) -> Result<(), u64>
 {
-    let cwd = vl::decode_inherit(admitted)?.map(launch_cwd).transpose()?;
+    let cwd = vl::decode_inherit(admitted)?
+        .map(|path| launch_cwd(path, LaunchedBy::Job))
+        .transpose()?;
     let records = viewd.launches();
     let installer = records.state().installer.ok_or(viewd_errors::NOT_ADOPTED)?;
     let (job, serial) = badge_names(admitted.identity());
@@ -968,7 +1019,12 @@ fn launch(
 ) -> Result<Outcome, u64>
 {
     let request_read = vl::decode_launch(admitted)?;
-    let cwd = request_read.cwd.map(launch_cwd).transpose()?;
+    // The leader's `/scratch` is not its job's: a working directory there
+    // names another tree in the child.
+    let cwd = request_read
+        .cwd
+        .map(|path| launch_cwd(path, launched_by(admitted)))
+        .transpose()?;
     let records = viewd.launches();
     let installer = records.state().installer.ok_or(viewd_errors::NOT_ADOPTED)?;
     let caller = caller_of(viewd, admitted.identity(), admitted.rights())?;
@@ -1035,6 +1091,7 @@ fn launch(
         grant: composed.grant,
         apps,
         owned,
+        scratch: records.scratch(caller.job)?,
     };
     let (serial, job_badge) = records.make_view(request, caller.job, served, ends)?;
     let outcome = install(
@@ -1260,13 +1317,14 @@ const fn referred_bit(entry: Entry) -> u64
 /// # Errors
 ///
 /// `INVALID_ARGUMENT` for a path that is not absolute or holds an empty,
-/// `.` or `..` component, and `CWD_REFUSED` for one under `/self`.
-fn launch_cwd(path: &[u8]) -> Result<&[u8], u64>
+/// `.` or `..` component, and `CWD_REFUSED` for one under `/self`, or
+/// under `/scratch` from the job's leader.
+fn launch_cwd(path: &[u8], by: LaunchedBy) -> Result<&[u8], u64>
 {
-    compose::cwd(path).map_err(|refusal| match refusal
+    compose::cwd(path, by).map_err(|refusal| match refusal
     {
         CwdRefusal::Invalid => viewd_errors::INVALID_ARGUMENT,
-        CwdRefusal::UnderSelf => viewd_errors::CWD_REFUSED,
+        CwdRefusal::UnderSelf | CwdRefusal::OtherScratch => viewd_errors::CWD_REFUSED,
     })
 }
 
@@ -1277,6 +1335,20 @@ fn listed(apps: impl Iterator<Item = usize>) -> Vec<usize>
     apps.sort_unstable();
     apps.dedup();
     apps
+}
+
+/// Who sent the `LAUNCH_VIEW` `admitted`: the job's leader on its job badge,
+/// or a process of the job on its launch view's.
+fn launched_by(admitted: &Admitted<'_, ViewOp>) -> LaunchedBy
+{
+    if admitted_is_leader(admitted)
+    {
+        LaunchedBy::Leader
+    }
+    else
+    {
+        LaunchedBy::Job
+    }
 }
 
 /// Whether `admitted` was sent on the leader's job badge, which names the
@@ -1497,6 +1569,11 @@ fn drain(viewd: &'static Viewd, queue: u64) -> !
         {
             continue;
         }
-        viewd.launches().ended(entry.tag, event.cause);
+        // The job's `/scratch` ends after its badges are revoked, so no new
+        // launch view of the job forwards to it meanwhile.
+        if let Some(scratch) = viewd.launches().ended(entry.tag, event.cause)
+        {
+            viewd.end_scratch(scratch);
+        }
     }
 }

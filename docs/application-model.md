@@ -42,7 +42,7 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| A launched job's own `/scratch` and a working directory under it, the service-thread shares and the forward limits (§ Base environment, § Launching) | #2144 |
+| The service-thread shares and the forward limits (§ Launching) | #2144 |
 | Every program of a session an app (§ Principles) | #2151 |
 | Spawn by where a path lies (§ Launching) | #2152 |
 | The default rules of the asks, the leader's rule over a job's creation path, image grants and image policy's ceiling (§ Asks and declarations, § Grants) | #2155 |
@@ -123,15 +123,16 @@ the leader mints, a badge that places a root and does nothing else, and a launch
 `volume:<name>` ask within the job's ceiling or by a whole-namespace grant
 ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § Volumes). An entry not granted is
 absent. The
-child holds its app's own storage as its entry declares it (§ Asks and declarations), `/self`, the
-`/apps` trees its launcher passes from its own view, and the working directory the launch names when
-its view holds it. A launched child receives a job badge as `viewd.job` to launch into its job, and
-to install its own view on a same-app child (`INHERIT_VIEW`), a program of its own app's seal,
-which then runs under that view; the view lives while any process it is installed on runs, and
-the view of a job's first process until the job ends
-([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)). An app leader holds its own
-storage, `/self` and groups in the session view, which the view service reads from procmgr's record
-of the leader ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § The tree).
+child holds its app's own storage as its entry declares it (§ Asks and declarations), `/self`, its
+job's `/scratch`, the `/apps` trees its launcher passes from its own view, and the working directory
+the launch names when its view holds it, one under `/scratch` only from within the job. A launched
+child receives a job badge as `viewd.job` to launch into its job, and to install its own view on a
+same-app child (`INHERIT_VIEW`), a program of its own app's seal, which then runs under that view;
+the view lives while any process it is installed on runs, and the view of a job's first process
+until the job ends ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)). An app
+leader holds its own storage, `/self` and groups in the session view, which the view service reads
+from procmgr's record of the leader ([services/viewd/docs/view.md](../services/viewd/docs/view.md)
+§ The tree).
 
 ---
 

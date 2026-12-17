@@ -54,7 +54,7 @@ request endpoint by the endpoint's unbadged original, is refused `WrongKind` the
 | `INIT` (1) | 1 | 2 to `INIT_MAX_WORDS` | 2 to 4 |
 | `RESOLVE_COMMAND` (2) | 2 | 2 to `RESOLVE_MAX_WORDS` | 0 |
 | `RESOLVE_APP` (3) | 2 | 4 to `RESOLVE_APP_MAX_WORDS` | 0 |
-| `JOB_BADGE` (4) | 2, `RESOLVER_RIGHT_JOBS` | 1 to `PATHS_MAX_WORDS` | 0 |
+| `JOB_BADGE` (4) | 2, `RESOLVER_RIGHT_JOBS` | 1 to `PATHS_MAX_WORDS` | 1 |
 | `LAUNCH_VIEW` (5) | 3, `JOB_RIGHT_LAUNCH` | 1 to `PATHS_MAX_WORDS` | 1 |
 | `ADOPT_LEADER` (6) | 1 | 2 to `ADOPT_MAX_WORDS` | 1 or 2 |
 | `REFERRALS` (7) | 2, `RESOLVER_RIGHT_JOBS` | 2 | 0 or 1 |
@@ -201,6 +201,7 @@ grant, and takes the job's badge, with which it launches the job's first process
 |---|---|
 | `data[0]` | The count of paths, 0 to `PATHS_MAX` (9) |
 | `data[1]` on | One name block per path: its length, 1 to `SESSION_PATH_MAX` (261) bytes, then its bytes, zero-padded to a whole word; no word after the last. The blocks together fit the message (`PATHS_MAX_WORDS`) |
+| `cap[0]` | A charge-only handle of the memory node the leader charges the job to (`NODE_CHARGE_HANDLE`), which the job's `/scratch` is charged to; the view service holds it until the job ends and deletes it then, and deletes it at once on a refusal |
 
 A path is `/`, the whole view, or one of the root entries a launch grants: `/apps`,
 `/commands`, `/files`, `/settings/common`, `/system`, `/programs`, `/temp` and `/runtime`, or a
@@ -211,15 +212,17 @@ ceiling: a tree passes down a job whatever its ceiling, and own storage is held 
 Reply `SUCCESS` with no word and cap[0] the job badge: a SEND on the request endpoint of kind
 `JOB` (3) carrying `JOB_RIGHT_LAUNCH` and `JOB_RIGHT_LEADER`, whose identity names the job and
 the leader's view. It is a copy of an original the view service keeps, which it revokes when the
-job ends.
+job ends. The job's `/scratch`, an empty tree charged through `cap[0]`, is made before the reply
+and ended with the job ([tmpfs.md](tmpfs.md) § A job's scratch).
 
 | Code | Meaning |
 |---|---|
-| `INVALID_ARGUMENT` | The paths do not decode, or a path names no root entry a launch grants |
+| `INVALID_ARGUMENT` | The paths do not decode, a path names no root entry a launch grants, or memmgr refuses `cap[0]` as a node handle |
 | `NOT_INIT` | No `INIT` has composed the view |
 | `NOT_IN_VIEW` | The leader's view does not hold a path, a volume the session has not placed among them |
-| `LIMIT` | The view service holds `JOBS_MAX` (16) jobs, or the session has spent its job serials |
-| `OUT_OF_MEMORY` | The badge could not be minted |
+| `LIMIT` | The view service holds `JOBS_MAX` (16) jobs, the session has spent its job serials, or no job tree id is free |
+| `IO_ERROR` | The call to memmgr for the `/scratch` root's page failed |
+| `OUT_OF_MEMORY` | The badge could not be minted, or the node gave no page for the `/scratch` root |
 
 ---
 
@@ -262,7 +265,7 @@ the referral's end (§ Label 8; [docs/launch.md](launch.md) § Referrals).
 | Code | Meaning |
 |---|---|
 | `INVALID_ARGUMENT` | The paths do not decode, a path names no entry a launch grants, or the working directory does not decode, is not absolute, or holds an empty, `.` or `..` component |
-| `CWD_REFUSED` | The working directory lies under `/self` |
+| `CWD_REFUSED` | The working directory lies under `/self`, or, on the leader's badge, under `/scratch`, the leader's and not the job's |
 | `NOT_INIT` | No `INIT` has composed the view |
 | `NOT_ADOPTED` | sessiond has not handed the view service its installer (`ADOPT_LEADER`) |
 | `STALE_JOB` | The badge's job or launch view has ended |

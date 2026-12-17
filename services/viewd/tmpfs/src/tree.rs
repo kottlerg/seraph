@@ -60,6 +60,8 @@ pub struct Tree
     /// Pages beside the record pages: the files' index, top and data pages,
     /// and the pages of the rendezvous nodes' objects.
     map_pages: u32,
+    /// The root, once [`Self::init`] made it.
+    root: NodeRef,
 }
 
 impl Tree
@@ -77,15 +79,22 @@ impl Tree
             free: None,
             nodes: 0,
             map_pages: 0,
+            root: NodeRef {
+                tree: id,
+                slot: 0,
+                generation: 0,
+            },
         }
     }
 
-    /// Make the tree's root, an empty directory, in slot 0; its reference.
+    /// Make the tree's root, an empty directory, in the first slot the
+    /// source does not answer spent; its reference.
     ///
     /// # Errors
     ///
     /// [`Error::NoSpace`] when the bounds hold no node or no page,
-    /// [`Error::Refused`] when the source refuses the first record page, and
+    /// [`Error::Refused`] when the source refuses the first record page,
+    /// [`Error::TooManyNodes`] when every slot is spent, and
     /// [`Error::Exists`] when the root is made already.
     pub fn init<S: Source>(&mut self, src: &mut S) -> Result<NodeRef, Error>
     {
@@ -98,20 +107,22 @@ impl Tree
             return Err(Error::NoSpace);
         }
         let slot = self.take_slot(src)?;
-        node::make(self.rec_mut(src, slot)?, Kind::Dir, b"", 0, 0);
+        let generation = node::generation(self.rec(src, slot)?);
+        node::make(self.rec_mut(src, slot)?, Kind::Dir, b"", slot, generation);
         self.nodes = 1;
-        Ok(self.root())
+        self.root = NodeRef {
+            tree: self.id,
+            slot,
+            generation,
+        };
+        Ok(self.root)
     }
 
     /// The reference of the tree's root.
     #[must_use]
     pub const fn root(&self) -> NodeRef
     {
-        NodeRef {
-            tree: self.id,
-            slot: 0,
-            generation: 0,
-        }
+        self.root
     }
 
     /// The tree's number.
@@ -572,6 +583,67 @@ impl Tree
         true
     }
 
+    /// End the tree: give back every page and object it holds, and call `next` with each slot it has
+    /// taken and the generation that slot's next node would take, `None` for
+    /// a spent slot: what [`Source::first_generation`] answers for a later
+    /// tree of the id, so that no reference to this tree names a node of
+    /// that one. The tree holds no node after, and serves no request.
+    pub fn end<S: Source>(&mut self, src: &mut S, mut next: impl FnMut(u16, Option<u16>))
+    {
+        for slot in 0..self.slots
+        {
+            let Ok(slot) = u16::try_from(slot)
+            else
+            {
+                break;
+            };
+            let Ok(rec) = self.rec(src, slot)
+            else
+            {
+                next(slot, None);
+                continue;
+            };
+            let generation = node::generation(rec);
+            let after = generation.checked_add(1);
+            let kind = node::kind(rec);
+            let next_generation = if node::is_hold(rec)
+            {
+                self.give_slot(src, node::direct(rec));
+                after
+            }
+            else
+            {
+                match kind
+                {
+                    None if node::retired(rec) => None,
+                    // A free slot's record holds the generation its next
+                    // node takes.
+                    None => Some(generation),
+                    Some(Kind::Dir) => after,
+                    Some(Kind::File) =>
+                    {
+                        // A file whose map cannot be read keeps its pages
+                        // until the source ends; its slot is spent the same.
+                        let _ = self.trim(src, slot, 0);
+                        after
+                    }
+                    Some(kind @ (Kind::Socket | Kind::Fifo)) =>
+                    {
+                        let object = node::object(rec);
+                        self.give_object(src, kind, object);
+                        after
+                    }
+                }
+            };
+            next(slot, next_generation);
+        }
+        self.records.shrink(src, 0);
+        self.slots = 0;
+        self.free = None;
+        self.nodes = 0;
+        self.bounds.nodes = 0;
+    }
+
     /// The kind and the object of the socket or FIFO `node`.
     ///
     /// # Errors
@@ -723,8 +795,10 @@ impl Tree
         Ok(None)
     }
 
-    /// A slot for a new node: the first free one, or a new one, taking a
-    /// record page when the records' pages are full.
+    /// A slot for a new node: the first free one, or a new one at the
+    /// generation the source names for it, taking a record page when the
+    /// records' pages are full. A new slot the source answers spent is
+    /// retired as it is taken, and the next one is tried.
     fn take_slot<S: Source>(&mut self, src: &mut S) -> Result<u16, Error>
     {
         if let Some(slot) = self.free
@@ -732,30 +806,38 @@ impl Tree
             self.free = node::next(self.rec(src, slot)?);
             return Ok(slot);
         }
-        if self.slots >= NODES_MAX
+        loop
         {
-            return Err(Error::TooManyNodes);
+            if self.slots >= NODES_MAX
+            {
+                return Err(Error::TooManyNodes);
+            }
+            let slot = u16::try_from(self.slots).map_err(|_| Error::TooManyNodes)?;
+            let want = usize::from(slot).saturating_add(1);
+            if self.records.capacity() < want
+            {
+                if self.pages_held() >= self.bounds.pages
+                {
+                    return Err(Error::NoSpace);
+                }
+                if !self.records.grow(src, want)
+                {
+                    return Err(Error::Refused);
+                }
+                if self.pages_held() > self.bounds.pages
+                {
+                    self.records.shrink(src, usize::from(slot));
+                    return Err(Error::NoSpace);
+                }
+            }
+            let first = src.first_generation(slot);
+            node::free(self.rec_mut(src, slot)?, first);
+            self.slots = self.slots.saturating_add(1);
+            if first.is_some()
+            {
+                return Ok(slot);
+            }
         }
-        let slot = u16::try_from(self.slots).map_err(|_| Error::TooManyNodes)?;
-        let want = usize::from(slot).saturating_add(1);
-        if self.records.capacity() < want
-        {
-            if self.pages_held() >= self.bounds.pages
-            {
-                return Err(Error::NoSpace);
-            }
-            if !self.records.grow(src, want)
-            {
-                return Err(Error::Refused);
-            }
-            if self.pages_held() > self.bounds.pages
-            {
-                self.records.shrink(src, usize::from(slot));
-                return Err(Error::NoSpace);
-            }
-        }
-        self.slots = self.slots.saturating_add(1);
-        Ok(slot)
     }
 
     /// Free `slot`, whose node had `generation`, for the next node, which
@@ -1885,5 +1967,93 @@ mod tests
                 "seed {seed}"
             );
         }
+    }
+
+    /// Every kind of node a tree holds, a removed one and a slot taken many
+    /// times: what an ended tree's references can name.
+    fn populated(tr: &mut Tree, src: &mut TestSource, root: NodeRef) -> Vec<NodeRef>
+    {
+        let mut refs = vec![root];
+        let f = tr.create(src, root, b"f", Kind::File).expect("f");
+        assert_eq!(tr.write(src, f, 0, &[7; PAGE_BYTES + 1]), Ok(()));
+        let d = tr.create(src, root, b"d", Kind::Dir).expect("d");
+        let s = tr.create(src, d, b"s", Kind::Socket).expect("s");
+        let q = tr.create(src, d, b"q", Kind::Fifo).expect("q");
+        let (hold, _, _) = tr.hold_copy(src, f, 0).expect("a hold").expect("a page");
+        refs.extend([f, d, s, q, hold]);
+        for _ in 0..5
+        {
+            refs.push(tr.create(src, root, b"churn", Kind::File).expect("churn"));
+            tr.remove(src, root, b"churn").expect("removed");
+        }
+        refs
+    }
+
+    #[test]
+    fn a_tree_of_a_reused_id_names_nothing_its_ended_tree_named()
+    {
+        let (mut old, mut src, root) = made(ROOMY, usize::MAX);
+        let refs = populated(&mut old, &mut src, root);
+        let mut next = BTreeMap::new();
+        old.end(&mut src, |slot, generation| {
+            assert!(
+                next.insert(slot, generation).is_none(),
+                "slot {slot} reported twice"
+            );
+        });
+        // Every page and object went back, the hold's copy among them.
+        assert_eq!((src.held(), src.objects_held()), (0, 0));
+        assert_eq!(old.stat(&src, root), Err(Error::Stale));
+        src.first = next;
+        let mut new = Tree::new(3, ROOMY);
+        let new_root = new.init(&mut src).expect("the root");
+        let mut made = vec![new_root];
+        let mut more = populated(&mut new, &mut src, new_root);
+        made.append(&mut more);
+        for i in 0..16
+        {
+            let name = [b'n', b'0' + i];
+            made.push(
+                new.create(&mut src, new_root, &name, Kind::Dir)
+                    .expect("a dir"),
+            );
+        }
+        for old_ref in &refs
+        {
+            assert_eq!(new.stat(&src, *old_ref), Err(Error::Stale), "{old_ref:?}");
+            for made_ref in made.iter().filter(|m| m.slot == old_ref.slot)
+            {
+                assert!(
+                    made_ref.generation > old_ref.generation,
+                    "{made_ref:?} {old_ref:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_spent_slot_is_never_taken()
+    {
+        let mut src = TestSource::with_limit(usize::MAX);
+        src.first = BTreeMap::from([(0, None), (1, Some(9)), (2, None)]);
+        let mut tr = Tree::new(3, ROOMY);
+        let root = tr.init(&mut src).expect("the root");
+        assert_eq!((root.slot, root.generation), (1, 9));
+        assert_eq!(tr.root(), root);
+        let a = tr.create(&mut src, root, b"a", Kind::File).expect("a");
+        assert_eq!((a.slot, a.generation), (3, 0));
+        // A slot whose last generation was the highest is spent once more.
+        src.first = BTreeMap::from([(0, Some(u16::MAX))]);
+        let mut last = Tree::new(4, ROOMY);
+        let root = last.init(&mut src).expect("the root");
+        assert_eq!((root.slot, root.generation), (0, u16::MAX));
+        let mut next = BTreeMap::new();
+        last.end(&mut src, |slot, generation| {
+            next.insert(slot, generation);
+        });
+        assert_eq!(next.get(&0), Some(&None));
+        src.first = next;
+        let mut after = Tree::new(4, ROOMY);
+        assert_eq!(after.init(&mut src).map(|r| r.slot), Ok(1));
     }
 }

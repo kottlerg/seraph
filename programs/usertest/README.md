@@ -116,7 +116,8 @@ entries the launch grants, resolves the app's entry (`RESOLVE_APP`), creates it 
 ([services/fixtures/program-modes/README.md](../../services/fixtures/program-modes/README.md) §
 view) as its arguments, has the view service install the child's launch view on the job badge
 (`LAUNCH_VIEW`, a copy of the launcher handle with Send and Grant moved by the call), starts the
-child, and finds it exits 0. Every child's `/` lists `self` last. The launches, in order:
+child, and finds it exits 0. Every child's `/` lists `scratch`, its job's own tree, then `self`
+last; the lists below name the entries before them. The launches, in order:
 
 - `test.seraph.asks.none`, no path: the child's `/` lists `apps` and `self`, `/apps` lists only its
   own app, `/self` lists `bundle`, the same directory as `/apps/test.seraph.asks.none`, and
@@ -169,7 +170,8 @@ view, then the entry's asks, are checked before the ceiling; of `test.seraph.ask
 `NOT_DECLARED`; of `test.seraph.asks.none` with `/apps/test.seraph.absent`, a tree the caller's view
 does not hold, `NOT_IN_VIEW`; of `test.seraph.asks.temp` with `/temp` in the working directory
 `/files`, which its view does not hold, `CWD_ABSENT`, and in `/temp/../files`, `INVALID_ARGUMENT`;
-of `test.seraph.asks.none` in `/self/bundle`, `CWD_REFUSED`; of `test.seraph.disagrees`, whose
+of `test.seraph.asks.none` in `/self/bundle`, and in `/scratch` and `/scratch/d` on the leader's
+badge, whose `/scratch` is not the job's, `CWD_REFUSED`; of `test.seraph.disagrees`, whose
 manifest disagrees with the seal's entry table, `MANIFEST_REFUSED`; of `/programs/echo`, a program
 of no app, `NOT_ADMITTED`; of an endpoint usertest made and never answers, in place of a launcher
 handle, `NOT_ADMITTED` within 5 s, under the 10 s the view service's call on it would wait; of
@@ -245,6 +247,17 @@ the apps the case names, each from its own `RESOLVE_APP`. Each case has a job of
 - `launch: a nested launch`: a child of `test.seraph.asks.files`, launched with `/files`, creates
   the entry of `test.seraph.nested`, which any caller may launch, launches it on its job badge,
   and the grandchild's `/` lists `apps` and `self`, with `/files` absent.
+- `scratch: a job's processes share its /scratch`: a child of `test.seraph.asks.none`, launched with
+  no path, runs `program-modes app`'s `scratch`, naming `test.seraph.nested`'s entry. It writes
+  `/scratch/shared` and `/scratch/d/keep` in its job's own `/scratch`, binds the socket `sock`
+  there, and launches a child of `test.seraph.nested` running `scratch-member` on its job badge with
+  the working directory `/scratch/d`, which the view service accepts on a launch view's badge. It
+  passes usertest a cap on `/scratch/d` in a call, which usertest holds while that process waits on
+  it: a lookup of `keep` in it succeeds, and a child of `test.seraph.asks.none` launched in a job of
+  its own sees `/scratch` empty and writable. Then the child starts, reads `/scratch/shared`, writes
+  and removes `here` in its working directory, finds `viewd.job` in its granted table, and calls the
+  socket. Once the job has ended, within 10 s a lookup of `keep` in the kept cap answers not found:
+  the job's tree ended with the job.
 
 ---
 

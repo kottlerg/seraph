@@ -30,7 +30,10 @@
 //!   generation. A removed node's slot takes the next generation, so a
 //!   reference to it resolves to nothing, and a slot whose generation is spent
 //!   is never used again: no reference ever names a node it did not name when
-//!   it was made.
+//!   it was made. A tree that takes the id of one that ended starts each slot
+//!   at the generation the ended tree's next node in it would have taken
+//!   ([`Tree::end`], [`Source::first_generation`]), so the rule holds
+//!   across the trees of one id.
 //! - **Bounds.** A tree holds at most [`Bounds::nodes`] nodes and
 //!   [`Bounds::pages`] pages, its record, index, data and object pages
 //!   together; a
@@ -269,6 +272,18 @@ pub trait Source: PageSource
     /// Give back `object`, which [`Self::take_object`] made for `kind`; the
     /// tree reaches it no more.
     fn give_object(&mut self, kind: Kind, object: Object);
+
+    /// The generation slot `slot` takes when the tree takes it first; `None`
+    /// for a spent slot, which the tree never uses. A tree whose id an
+    /// earlier tree had answers what [`Tree::end`] reported of that tree, so
+    /// each slot starts above every generation the earlier tree gave it and
+    /// no reference to the earlier tree names a node of this one. `Some(0)`
+    /// by default, for an id no earlier tree had.
+    fn first_generation(&self, slot: u16) -> Option<u16>
+    {
+        let _ = slot;
+        Some(0)
+    }
 }
 
 #[cfg(test)]

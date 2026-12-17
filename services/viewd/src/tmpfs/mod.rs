@@ -12,9 +12,10 @@
 //! `INIT` hands it the charge-only handles of the session-scratch node and
 //! the jobs node; viewd makes the trees ([`pages::Trees`]) and starts one
 //! thread that receives on the endpoint. The view's `/temp`, `/runtime`
-//! and `/scratch` entries are forwarded to the roots of their trees, and a
-//! session that keeps its owner storage in memory has its owner root on the
-//! owner tree's root ([`Tmpfs::root`]).
+//! and `/scratch` entries are forwarded to the roots of their trees, a
+//! launch view's `/scratch` to its job's, and a session that keeps its owner
+//! storage in memory has its owner root on the owner tree's root
+//! ([`Tmpfs::root`]).
 //!
 //! Every request passes the request gate on
 //! `namespace_protocol::driver::TABLE` before a handler sees it. The
@@ -31,7 +32,12 @@
 //! One thread serves the endpoint. The trees and the sessions each sit under
 //! a lock, taken sessions first: a released held page gives its copy back to
 //! its tree with the sessions locked (`fs_session::Driver::release_backing`),
-//! so no handler takes the sessions while it holds the trees.
+//! so no handler takes the sessions while it holds the trees. An
+//! `FS_READ_MEMORY` holds the sessions from the copy's make to its record,
+//! and the end of a job's `/scratch` from the close of its opens to the end
+//! of its tree ([`Tmpfs::end_job`]), so a tree never ends with a copy of
+//! its pages out that no open records. A `JOB_BADGE` makes a job's tree on
+//! the request thread, and the drain thread ends it (`crate::launch`).
 
 mod backend;
 mod entries;
@@ -49,8 +55,9 @@ use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use namespace_protocol::driver::{self, DriverOp, Holder};
 use namespace_protocol::{NamespaceRights, NodeId, OpenRef};
+use viewd_tmpfs::NodeRef;
 
-use self::pages::{OwnerStorage, Pages, Trees};
+use self::pages::{JobScratch, OwnerStorage, Pages, Trees};
 
 /// Pages each tree window of viewd's address space reserves: the pages
 /// its trees hold at once, the node's max binding first while it is below
@@ -148,12 +155,81 @@ impl Tmpfs
         Ok(tmpfs)
     }
 
+    /// Make the `/scratch` of a new job, charged through `handle`, the
+    /// charge-only handle of the job's node: its name. The handle is
+    /// the view service's from then on, deleted at [`Self::end_job`].
+    ///
+    /// # Errors
+    ///
+    /// The `viewd_errors` code, the handle then the caller's: `LIMIT` when
+    /// no job tree id is free, `INVALID_ARGUMENT` for a handle memmgr
+    /// refuses, `IO_ERROR` when the call for the root's page fails, and
+    /// `OUT_OF_MEMORY` when the node gives no page.
+    pub(crate) fn start_job(&self, handle: u64) -> Result<JobScratch, u64>
+    {
+        self.trees()
+            .start_job(handle, self.endpoint)
+            .map_err(|refusal| match refusal
+            {
+                None => ipc::viewd_errors::LIMIT,
+                Some(ipc::fs_errors::INVALID_ARGUMENT) => ipc::viewd_errors::INVALID_ARGUMENT,
+                Some(ipc::fs_errors::IO_ERROR) => ipc::viewd_errors::IO_ERROR,
+                Some(_) => ipc::viewd_errors::OUT_OF_MEMORY,
+            })
+    }
+
+    /// End the job's `/scratch` `scratch`: every open of its
+    /// nodes closed in every session, its held copies with them, then every
+    /// page and object of the tree given back and the handle it was charged
+    /// through deleted. The sessions stay locked throughout, so no copy of
+    /// one of its pages is handed out meanwhile ([`files`]); a node or open
+    /// cap on it names nothing from then on.
+    pub(crate) fn end_job(&self, scratch: JobScratch)
+    {
+        let Some(root) = self.trees().job_root(scratch)
+        else
+        {
+            return;
+        };
+        let mut sessions = self.sessions();
+        sessions.close_nodes_where(
+            |node| backend::node_ref(node).is_some_and(|node| node.tree == root.tree),
+            self,
+        );
+        let handle = self.trees().end_job(scratch);
+        drop(sessions);
+        if let Some(handle) = handle
+        {
+            let _ = syscall::cap_delete(handle);
+        }
+    }
+
+    /// Whether the job's `/scratch` `scratch` is not yet ended.
+    pub(crate) fn holds_job(&self, scratch: JobScratch) -> bool
+    {
+        self.trees().job_root(scratch).is_some()
+    }
+
+    /// A node cap on the root of the job's `/scratch` `scratch` carrying
+    /// `rights`, as [`Self::root`]; `None` once the job's tree is ended.
+    pub(crate) fn job_root(&self, scratch: JobScratch, rights: NamespaceRights) -> Option<u64>
+    {
+        let root = self.trees().job_root(scratch)?;
+        self.mint_root(root, rights)
+    }
+
     /// A node cap on the root of tree `id` carrying `rights`: a SEND on the
     /// tmpfs endpoint badged with the root's node id. `None` when the tree is
     /// not held or the cap cannot be made.
     pub(crate) fn root(&self, id: u8, rights: NamespaceRights) -> Option<u64>
     {
         let root = self.trees().root(id)?;
+        self.mint_root(root, rights)
+    }
+
+    /// A node cap on `root` carrying `rights`.
+    fn mint_root(&self, root: NodeRef, rights: NamespaceRights) -> Option<u64>
+    {
         syscall::cap_derive_badge(
             self.endpoint,
             syscall_abi::RIGHTS_EP_SEND_GRANT,

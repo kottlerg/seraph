@@ -1,10 +1,11 @@
 # viewd tmpfs Backend
 
-The view service's in-memory trees: `/temp`, `/runtime`, `/scratch`, and the owner storage of a
-session whose profile keeps none (`persist = none`). They are served on the tmpfs endpoint as a
-filesystem driver serves its namespace endpoint, charged to nodes of the session, and gone with the
-view service at the session's end. The trees are the host-tested `viewd-tmpfs` crate
-(`services/viewd/tmpfs/`); the endpoint, the sessions and the pages are `src/tmpfs/`.
+The view service's in-memory trees: `/temp`, `/runtime`, the leader's `/scratch` and each job's, and
+the owner storage of a session whose profile keeps none (`persist = none`). They are served on the
+tmpfs endpoint as a filesystem driver serves its namespace endpoint, charged to nodes of the
+session, and gone with the view service at the session's end, a job's tree with its job. The trees
+are the host-tested `viewd-tmpfs` crate (`services/viewd/tmpfs/`); the endpoint, the sessions and
+the pages are `src/tmpfs/`.
 
 ---
 
@@ -16,10 +17,12 @@ view service at the session's end. The trees are the host-tested `viewd-tmpfs` c
 | The rendezvous tree | 2 | `/runtime` | the session-scratch node | `TREE_NODES` nodes; the session-scratch node's max |
 | The leader's job scratch | 3 | `/scratch` | the jobs node | `TREE_NODES` nodes, `SCRATCH_PAGES` pages; the jobs node's max |
 | The owner tree | 4 | `/files`, `/settings` | the session-scratch node | `TREE_NODES` nodes; the session-scratch node's max |
+| A job's scratch | 5 to 22, one a job | a launch view's `/scratch` | the job's node | `TREE_NODES` nodes, `SCRATCH_PAGES` pages; the job's node's max |
 
 `TREE_NODES` is 4096 nodes a tree, its root and its held copies included, and `SCRATCH_PAGES` 4096
-pages (16 MiB), the record, index, data and object pages of `/scratch` together
-(`src/tmpfs/pages.rs`; [docs/limits.md](../../../docs/limits.md) § Other services). The owner tree
+pages (16 MiB), the record, index, data and object pages of a `/scratch` together
+(`src/tmpfs/pages.rs`; [docs/limits.md](../../../docs/limits.md) § Other services). A job's tree
+lives as its job does (§ A job's scratch). The owner tree
 is made only for a session whose `INIT` sets `VIEW_OWNER_IN_MEMORY`, with its `files` directory
 made; the view
 forwards `/files` and `/settings` to it as it forwards them to an owner root on disk
@@ -34,7 +37,10 @@ The rules a tree keeps (`services/viewd/tmpfs/src/lib.rs`):
   `NAME_MAX` bytes; a directory holds a name at most once.
 - **Ids.** A node is named by its tree (bits 32 to 39 of its node id), its slot (bits 0 to 15) and
   the slot's generation (bits 16 to 31). A removed node's slot takes the next generation, so a cap
-  on it names nothing, and a slot whose generation is spent is never used again.
+  on it names nothing, and a slot whose generation is spent is never used again. A tree that takes
+  the id of an ended tree starts each slot at the generation after the last one the ended tree's
+  slot took (`Tree::end`, `Source::first_generation`), so a cap on a node of the ended tree names
+  nothing in the later one.
 - **Bounds.** A create past the node bound is refused `NO_SPACE`, a page past the page bound or
   past its store's window `NO_SPACE`, and a page the node's max refuses `LIMIT`. A refused write
   or truncate leaves the file's bytes and size as they were.
@@ -60,14 +66,20 @@ carries the two handles ([ipc-interface.md](ipc-interface.md) § Label 1: `INIT`
   the session-scratch quota, a quarter of the jobs node's max
   ([Session Supervision](../../../docs/session-supervision.md) § A session's memory). `/temp`,
   `/runtime` and the owner tree are charged to it, and the index of the tmpfs sessions too.
-- **The jobs node**, to which the leader's job is charged: `/scratch` is the leader's, so it is
-  charged where the leader's own memory is.
+- **The jobs node**, to which the leader's job is charged: the session view's `/scratch` is the
+  leader's, so it is charged where the leader's own memory is.
+
+A job's `/scratch` is charged to the node whose charge-only handle the leader's `JOB_BADGE` carried
+([ipc-interface.md](ipc-interface.md) § Label 4: `JOB_BADGE`), the node the leader charges the
+job to; the view service holds the handle until the job's end and then deletes it.
 
 A tree page past a node's max is refused, and the request that needed it answers `LIMIT`, changing
 nothing. Each tree store maps its pages into a window of the view service's address space,
-`TREE_WINDOW_PAGES` (1 GiB): one for the trees charged to the session-scratch node, one for
-`/scratch`. A node whose max is above its window, or unset, is bound by the window instead, and a
-tree page past it answers `NO_SPACE`, as a tree's own bounds do
+`TREE_WINDOW_PAGES` (1 GiB): one for the trees charged to the session-scratch node, one for the
+leader's `/scratch`; and one of `SCRATCH_PAGES` for each job tree id, reserved when a job first
+takes the id and kept for the view service's life. A node whose max is above its window, or unset,
+is bound by the window instead, and a tree page past it answers `NO_SPACE`, as a tree's own bounds
+do
 ([docs/limits.md](../../../docs/limits.md) § Other services). A page memmgr refuses for want of
 memory answers `OUT_OF_MEMORY` (fs-driver-protocol.md § Refusals: memory, bounds, and failures). The
 tmpfs sessions and their opens are charged to each client's own node, through the charge-only handle
@@ -79,7 +91,8 @@ Each grant the view service holds takes a slot of its `CSpace`, so the tmpfs thr
 service's own node when it is short (`CSPACE_LOW_WATER`, `CSPACE_TOPUP_SLOTS`).
 
 The trees end with the view service: its death returns every grant, and the session's end
-destroys the session-scratch node with the session's other nodes.
+destroys the session-scratch node with the session's other nodes. A job's tree ends earlier, with
+its job (§ A job's scratch).
 
 ---
 
@@ -89,6 +102,7 @@ The tmpfs endpoint, `viewd.tmpfs`, is the third of the view service's endpoints
 ([ipc-interface.md](ipc-interface.md) § Endpoints). Every node, open and session cap of the trees
 is minted on it; sessiond keeps its original, so the session's end revokes them all. The view's
 `/temp`, `/runtime` and `/scratch` are forwarded entries whose caps are the roots of their trees,
+a launch view's `/scratch` its job's,
 minted with `LOOKUP`, `READDIR`, `STAT`, `READ`, `WRITE` and `MUTATE_DIR` ([view.md](view.md)
 § Forwarded walks).
 
@@ -167,13 +181,42 @@ the tree's node as its other pages are.
 
 ---
 
+## A job's scratch
+
+Each job the view service holds has a `/scratch` of its own, which every launch view of the job
+forwards its `/scratch` to, read and write ([launch.md](launch.md) § The launch view's tree):
+
+- **Its start.** A `JOB_BADGE` makes the job's tree, its root included, on a job tree id no
+  job holds, before it records the job; a refused `JOB_BADGE` ends the tree it made and deletes
+  the handle. A `JOB_BADGE` that finds no usable id is refused `LIMIT`. There are
+  `JOBS_MAX` + 2 ids: one for each job held, one for a `JOB_BADGE` whose job is not yet
+  recorded, and one for a job whose record is freed and whose tree the drain thread is ending.
+- **Its end.** At the job's end ([launch.md](launch.md) § Lifetimes) the view service revokes the
+  job's badges, then, with the tmpfs sessions locked, closes every open of the tree's nodes in
+  every session, its held copies with them, and ends the tree: its sockets' and FIFOs' objects
+  ended, its pages given back, and the generation each slot takes next kept for the id's next
+  tree (§ Trees, Ids). It then deletes the job's charge handle and drops the cap the view held
+  for the job's `/scratch`. A cap on a node of the tree answers not found from then on, in every
+  process that holds one, and a walk to the `/scratch` of a view of the job finds it absent.
+- **Its id.** A job tree id is reused by later jobs. Each id keeps the next generation of each
+  slot an ended tree of it took, at most `TREE_NODES` slots of two bytes in the view service's
+  heap; an id whose slots are all spent, or whose generations could not be kept, is not used
+  again.
+
+---
+
 ## Threads and locks
 
-One thread receives on the tmpfs endpoint, so the trees see one request at a time. The trees and
-the tmpfs sessions each sit under a lock, taken sessions first: a released held copy goes back to
-its tree with the sessions locked (`fs_session::Driver::release_backing`), so no handler takes
-the sessions' lock while it holds the trees'. A namespace thread's walk to an in-memory tree is a
-forwarded call to the tmpfs endpoint, never a lock it shares with the tmpfs thread.
+One thread receives on the tmpfs endpoint, so the trees see one request at a time; the view
+service's request thread makes a job's tree on a `JOB_BADGE`, and the launch drain thread ends it at
+the job's end, each with the trees locked. The trees and the tmpfs sessions each sit under a lock,
+taken sessions first: a released held copy goes back to its tree with the sessions locked
+(`fs_session::Driver::release_backing`), so no handler takes the sessions' lock while it holds the
+trees'. An `FS_READ_MEMORY` holds the sessions' lock from the copy's make to its record on the open,
+and a job tree's end holds it from the close of the tree's opens to the end of the tree, so a tree
+never ends with a copy of its pages out that no open records. A namespace thread's walk to an
+in-memory tree is a forwarded call to the tmpfs endpoint, never a lock it shares with the tmpfs
+thread.
 
 ---
 

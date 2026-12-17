@@ -170,14 +170,19 @@ pub const RESOLVE_APP: u64 = 3;
 /// Request: the job's ceiling, as session paths ([`Paths`]): `data[0]` the
 /// count of paths, at most [`PATHS_MAX`], then one name block
 /// (`crate::with_name_block`) per path of 1 to [`SESSION_PATH_MAX`] bytes,
-/// and nothing after them. No cap. Reply `SUCCESS` with the job badge in
+/// and nothing after them; cap[0] a charge-only handle of the memory node the
+/// job's `/scratch` is charged to, which the view service holds until the
+/// job ends and deletes on a refusal. Reply `SUCCESS` with the job badge in
 /// cap[0]: a SEND of kind [`JOB`] carrying [`JOB_RIGHT_LAUNCH`] and
 /// [`JOB_RIGHT_LEADER`], whose identity names the job and the leader's
-/// view. `INVALID_ARGUMENT` for a request [`decode_paths`] refuses or a
-/// path that names no entry a launch grants, `NOT_INIT` before [`INIT`],
-/// `NOT_IN_VIEW` for a path the leader's view does not hold, `LIMIT` past
-/// the jobs the view service holds, and `OUT_OF_MEMORY`. Specified in
-/// `services/viewd/docs/ipc-interface.md` § `JOB_BADGE`.
+/// view. `INVALID_ARGUMENT` for a request [`decode_paths`] refuses, a
+/// path that names no entry a launch grants, or a handle memmgr refuses,
+/// `NOT_INIT` before [`INIT`], `NOT_IN_VIEW` for a path the leader's view
+/// does not hold, `LIMIT` past the jobs or the job trees the view service
+/// holds,
+/// `IO_ERROR` when the call for the `/scratch` root's page fails, and
+/// `OUT_OF_MEMORY` when the node gives no page or a cap cannot be made.
+/// Specified in `services/viewd/docs/ipc-interface.md` § `JOB_BADGE`.
 pub const JOB_BADGE: u64 = 4;
 /// Compose and install the launch view of a child that `CREATE_FROM_APP`
 /// made and that has not started, from a job badge ([`JOB`] carrying
@@ -200,7 +205,8 @@ pub const JOB_BADGE: u64 = 4;
 /// `JOB_LAUNCHED` on the leader's job badge once its job's first process
 /// was launched, `NOT_DECLARED` for a path of an app's own storage that is
 /// not the child's own or that its entry does not declare, `CWD_REFUSED`
-/// for a working directory under `/self`, `CWD_ABSENT` for one the child's
+/// for a working directory under `/self`, or under `/scratch` on the
+/// leader's job badge, `CWD_ABSENT` for one the child's
 /// view does not hold,
 /// `NOT_ADMITTED` for a launcher handle without Send or Grant, or one
 /// procmgr does not confirm as an
@@ -327,8 +333,8 @@ pub const ADD_VOLUME: u64 = 10;
 /// view, and for a child procmgr does not record as a program of the
 /// badge's view's own app, `STALE_JOB` for a badge whose job or view has
 /// ended, `NOT_ADMITTED` for a launcher handle procmgr does not confirm as
-/// for [`LAUNCH_VIEW`], `CWD_REFUSED` and `CWD_ABSENT` for the working
-/// directory as for [`LAUNCH_VIEW`], `LIMIT` past the processes the view
+/// for [`LAUNCH_VIEW`], `CWD_REFUSED` for a working directory under `/self`
+/// and `CWD_ABSENT` as for [`LAUNCH_VIEW`], `LIMIT` past the processes the view
 /// service observes, `INSTALL_REFUSED`, `IO_ERROR` and `OUT_OF_MEMORY`.
 /// Specified in `services/viewd/docs/ipc-interface.md` § `INHERIT_VIEW`.
 pub const INHERIT_VIEW: u64 = 11;
@@ -635,7 +641,7 @@ const ROWS: [Row<ViewOp>; 15] = [
         kind: RESOLVER,
         rights: Need::Every(RESOLVER_RIGHT_JOBS),
         words: Count::between(1, PATHS_MAX_WORDS as u8),
-        caps: Count::exactly(0),
+        caps: Count::exactly(1),
     },
     Row {
         op: ViewOp::LaunchView,
@@ -1346,12 +1352,13 @@ pub fn decode_launch<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<LaunchReq
     Ok(LaunchRequest { paths, cwd })
 }
 
-/// The message of a [`JOB_BADGE`] of the ceiling `paths`: [`decode_paths`]
+/// The message of a [`JOB_BADGE`] of the ceiling `paths` whose `/scratch`
+/// is charged through the charge-only handle `charge`: [`decode_paths`]
 /// reads it back as `paths`.
 #[must_use]
-pub fn job_badge_message(paths: &Paths<'_>) -> IpcMessage
+pub fn job_badge_message(paths: &Paths<'_>, charge: u64) -> IpcMessage
 {
-    paths.message(JOB_BADGE, None, &[])
+    paths.message(JOB_BADGE, None, &[charge])
 }
 
 /// The message of a [`LAUNCH_VIEW`] naming `paths` and the working
@@ -2352,20 +2359,22 @@ mod tests
             Some(read.map(|read| read.iter().eq(want.iter().copied())))
         };
         let want: [&[u8]; 3] = [b"/", b"/settings/common", b"/temp"];
-        let badge = job_badge_message(&paths);
+        let badge = job_badge_message(&paths, 8);
+        assert_eq!(badge.caps(), &[8]);
         assert_eq!(read(&badge, LEADER_RESOLVER_BADGE, &want), Some(Ok(true)));
         let launch = launch_view_message(&paths, None, 9).unwrap();
         assert_eq!(launch.caps(), &[9]);
         assert_eq!(read(&launch, job, &want), Some(Ok(true)));
         let none = Paths::new(&[]).unwrap();
         assert_eq!(
-            read(&job_badge_message(&none), LEADER_RESOLVER_BADGE, &[]),
+            read(&job_badge_message(&none, 8), LEADER_RESOLVER_BADGE, &[]),
             Some(Ok(true))
         );
         let invalid = Some(Err(viewd_errors::INVALID_ARGUMENT));
         let mut trailing = IpcMessage::builder(JOB_BADGE)
             .words(0, badge.words())
             .word(badge.word_count(), 0)
+            .cap(8)
             .build();
         trailing.badge = LEADER_RESOLVER_BADGE;
         assert_eq!(read(&trailing, LEADER_RESOLVER_BADGE, &[]), invalid);
@@ -2373,15 +2382,18 @@ mod tests
         let padded = IpcMessage::builder(JOB_BADGE)
             .words(0, badge.words())
             .word(2, badge.word(2) | (1 << 8))
+            .cap(8)
             .build();
         assert_eq!(read(&padded, LEADER_RESOLVER_BADGE, &[]), invalid);
         let many = IpcMessage::builder(JOB_BADGE)
             .word(0, PATHS_MAX as u64 + 1)
+            .cap(8)
             .build();
         assert_eq!(read(&many, LEADER_RESOLVER_BADGE, &[]), invalid);
         let long = IpcMessage::builder(JOB_BADGE)
             .word(0, 1)
             .word(1, SESSION_PATH_MAX as u64 + 1)
+            .cap(8)
             .build();
         assert_eq!(read(&long, LEADER_RESOLVER_BADGE, &[]), invalid);
         assert!(Paths::new(&[b""]).is_none());
@@ -2392,7 +2404,7 @@ mod tests
         assert!(Paths::new(&[longest.as_slice(); 1]).is_some());
         // Two of the longest fill 68 words, past a message's.
         assert!(Paths::new(&[longest.as_slice(); 2]).is_none());
-        assert!(job_badge_message(&Paths::new(&[longest.as_slice()]).unwrap()).word_count() > 1);
+        assert!(job_badge_message(&Paths::new(&[longest.as_slice()]).unwrap(), 8).word_count() > 1);
     }
 
     // Defect caught: a LAUNCH_VIEW whose working directory is lost, read when
@@ -2558,8 +2570,15 @@ mod tests
     fn the_launch_rows_need_their_kinds_and_rights()
     {
         let paths = Paths::new(&[b"/temp"]).unwrap();
-        let badge = job_badge_message(&paths);
+        let badge = job_badge_message(&paths, 8);
         assert_eq!(admit(&badge, LEADER_RESOLVER_BADGE), Ok(ViewOp::JobBadge));
+        let uncharged = IpcMessage::builder(JOB_BADGE)
+            .words(0, badge.words())
+            .build();
+        assert_eq!(
+            admit(&uncharged, LEADER_RESOLVER_BADGE),
+            Err(Refusal::CapCount)
+        );
         assert_eq!(admit(&badge, RESOLVER_BADGE), Err(Refusal::MissingRight));
         assert_eq!(admit(&badge, SESSIOND_BADGE), Err(Refusal::WrongKind));
         let resolve = resolve_message(b"hello").unwrap();

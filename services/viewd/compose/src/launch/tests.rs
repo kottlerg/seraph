@@ -464,11 +464,17 @@ fn own_storage_is_held_by_declaration_alone()
 #[test]
 fn a_working_directory_is_a_session_path_outside_self()
 {
-    assert_eq!(cwd(b"/"), Ok(&b""[..]));
-    assert_eq!(cwd(b"/files/doc"), Ok(&b"files/doc"[..]));
-    assert_eq!(cwd(b"/selfish"), Ok(&b"selfish"[..]));
-    assert_eq!(cwd(b"/self"), Err(CwdRefusal::UnderSelf));
-    assert_eq!(cwd(b"/self/state"), Err(CwdRefusal::UnderSelf));
+    assert_eq!(cwd(b"/", LaunchedBy::Leader), Ok(&b""[..]));
+    assert_eq!(
+        cwd(b"/files/doc", LaunchedBy::Leader),
+        Ok(&b"files/doc"[..])
+    );
+    assert_eq!(cwd(b"/selfish", LaunchedBy::Leader), Ok(&b"selfish"[..]));
+    assert_eq!(cwd(b"/self", LaunchedBy::Job), Err(CwdRefusal::UnderSelf));
+    assert_eq!(
+        cwd(b"/self/state", LaunchedBy::Job),
+        Err(CwdRefusal::UnderSelf)
+    );
     let long = [b'a'; crate::NAME_MAX + 1];
     let mut too_long = b"/files/".to_vec();
     too_long.extend_from_slice(&long);
@@ -483,8 +489,34 @@ fn a_working_directory_is_a_session_path_outside_self()
         &too_long,
     ]
     {
-        assert_eq!(cwd(path), Err(CwdRefusal::Invalid), "{path:?}");
+        assert_eq!(
+            cwd(path, LaunchedBy::Job),
+            Err(CwdRefusal::Invalid),
+            "{path:?}"
+        );
     }
+}
+
+#[test]
+fn a_working_directory_under_scratch_is_the_job_s_own()
+{
+    assert_eq!(cwd(b"/scratch", LaunchedBy::Job), Ok(&b"scratch"[..]));
+    assert_eq!(
+        cwd(b"/scratch/run", LaunchedBy::Job),
+        Ok(&b"scratch/run"[..])
+    );
+    assert_eq!(
+        cwd(b"/scratch", LaunchedBy::Leader),
+        Err(CwdRefusal::OtherScratch)
+    );
+    assert_eq!(
+        cwd(b"/scratch/run", LaunchedBy::Leader),
+        Err(CwdRefusal::OtherScratch)
+    );
+    assert_eq!(
+        cwd(b"/scratchpad", LaunchedBy::Leader),
+        Ok(&b"scratchpad"[..])
+    );
 }
 
 // Defect caught: a group held twice in the table, one held under another

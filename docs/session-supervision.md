@@ -72,8 +72,9 @@ only interface through which a person starts a program:
   two profiles: `console`, which image policy binds to the console and whose leader is the shell by
   path, and `recovery`, the console's recovery console, led by the shell too, with `persist = none`
   (§ Session end). The terminal opens a session of it through its `sessiond.console` seed, and
-  sessiond creates the leader on its session-creator capability, contained and charged to the
-  session's jobs node. The leader's root is its session's view (below). The terminal holds no
+  sessiond creates the leader on its session-creator capability, or on the tree creator it mints for
+  a session with the machine scope (§ The machine scope), contained and charged to the session's
+  jobs node. The leader's root is its session's view (below). The terminal holds no
   process handle and no namespace; svcmgr supervises it (`restart = on_failure`), and when the
   leader ends it opens a new session
   ([services/terminal/README.md](../services/terminal/README.md)).
@@ -246,12 +247,12 @@ profile to the authority its processes receive, stay in sessiond and out of ever
 - **Starting a session.** For an opened session, or a server profile at boot, sessiond makes the
   session's budget nodes (§ Attribution), finds or records its owner, creates the endpoints the
   session is served on (§ Per-session endpoints), starts its services (§ A session's services), and
-  creates the leader through the session-creator capability: contained, charged to the jobs node,
-  marked a job root, keeping the job-root capability the mark returns, with the interface's queue
-  as its death relay. It observes the leader's end through procmgr's observation of the handle the
-  create returns, delivers the leader's named capabilities, a program leader's in its bootstrap
-  rounds and an app leader's in the granted table of its view's install at its create, and starts
-  it.
+  creates the leader through the session-creator capability, or the session's tree creator when it
+  has one (§ The machine scope): contained, charged to the jobs node, marked a job root, keeping the
+  job-root capability the mark returns, with the interface's queue as its death relay. It observes
+  the leader's end through procmgr's observation of the handle the create returns, delivers the
+  leader's named capabilities, a program leader's in its bootstrap rounds and an app leader's in the
+  granted table of its view's install at its create, and starts it.
   A session starts only after the sessions and services its profile `requires`. sessiond hands a
   session no capability that svcmgr publishes seed-only, its own seeds included (the
   session-creator capability, vfsd's and logd's session-minter capabilities). The one exception is
@@ -274,9 +275,10 @@ profile to the authority its processes receive, stay in sessiond and out of ever
 
 ## A session's services
 
-sessiond creates a session's own services through the session-creator capability, from the profile,
-with no svcmgr recipe ([Supervision](supervision.md) § Late-Launch Rule). Each runs in the session's
-services node, with the session's log source:
+sessiond creates a session's own services through the session-creator capability, or the session's
+tree creator when it has one (§ The machine scope), from the profile, with no svcmgr recipe
+([Supervision](supervision.md) § Late-Launch Rule). Each runs in the session's services node, with
+the session's log source:
 
 - **The view service.** One per session, created before the leader on the four endpoints sessiond
   makes for it (§ Per-session endpoints), which it takes by name in one named round, and

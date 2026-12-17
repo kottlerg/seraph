@@ -340,13 +340,13 @@ fn launch(badge: &mut Badge, launcher: u64) -> u64
             return code;
         }
     };
-    let Some(paths) = viewd_labels::Paths::new(&[])
+    let Some(msg) = viewd_labels::Paths::new(&[])
+        .and_then(|paths| viewd_labels::launch_view_message(&paths, None, launcher))
     else
     {
         let _ = syscall::cap_delete(launcher);
         return u64::MAX;
     };
-    let msg = viewd_labels::launch_view_message(&paths, launcher);
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
     let answer = unsafe { ipc::ipc_call(job, &msg, current_ipc_buf()) };
     // The view service deletes the handle on every path; one a failed call

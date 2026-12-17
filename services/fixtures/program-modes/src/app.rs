@@ -631,13 +631,13 @@ fn start(handle: u64) -> Result<(), u8>
 /// afterwards.
 fn launch_view(job: u64, launcher: u64, what: &str) -> Result<u64, u8>
 {
-    let Some(paths) = viewd_labels::Paths::new(&[])
+    let Some(msg) = viewd_labels::Paths::new(&[])
+        .and_then(|paths| viewd_labels::launch_view_message(&paths, None, launcher))
     else
     {
         let _ = syscall::cap_delete(launcher);
         return Err(fail(EXIT_CALL, &format!("{what}: no path does not encode")));
     };
-    let msg = viewd_labels::launch_view_message(&paths, launcher);
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
     let answer = unsafe { ipc::ipc_call(job, &msg, current_ipc_buf()) };
     // The view service deletes the handle on every path; one a failed call

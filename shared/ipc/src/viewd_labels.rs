@@ -205,8 +205,9 @@ pub const JOB_BADGE: u64 = 4;
 /// some lie beyond the job's ceiling: the launch is referred to the leader
 /// ([`REFERRALS`]), the view is not installed, and [`TICKET`] reads the
 /// referral's end; `REFERRALS_FULL` for such a launch while its job holds
-/// the most tickets, `LIMIT` past the launch views the view service holds, `INSTALL_REFUSED` when procmgr
-/// refuses the install or the observer, `IO_ERROR` and `OUT_OF_MEMORY`.
+/// the most tickets, `LIMIT` past the launch views the view service holds,
+/// `INSTALL_REFUSED` when procmgr refuses the install or the observer,
+/// `IO_ERROR` and `OUT_OF_MEMORY`.
 /// Specified in `services/viewd/docs/ipc-interface.md` § `LAUNCH_VIEW`.
 pub const LAUNCH_VIEW: u64 = 5;
 /// Hand the view service the view installer over the session's leader,
@@ -1536,7 +1537,8 @@ mod proofs
 {
     //! The contract of the view service's gate and decoders
     //! (`crate::property::viewd_requests_hold`), of its replies' readers
-    //! (`crate::property::viewd_replies_hold`) and of a `RESOLVE_COMMAND`'s
+    //! (`crate::property::viewd_replies_hold`,
+    //! `crate::property::viewd_referral_replies_hold`) and of a `RESOLVE_COMMAND`'s
     //! round trip (`crate::property::viewd_resolve_round_trip_holds`), each
     //! on every input up to the bounds its harness states. An `INIT`'s round
     //! trip (`crate::property::viewd_init_round_trip_holds`) and a
@@ -1549,9 +1551,9 @@ mod proofs
     //! (`crate::property::viewd_referral_answer_round_trip_holds`) lies
     //! outside them too: a harness of names of up to one word passes the
     //! memory limit, and one of fixed names over any ticket and masks takes
-    //! 10 GiB and five minutes. The replies' harness proves every reply of up
-    //! to eight words that `ReferralAnswer::from_reply` reads, and the fuzz
-    //! target and the host tests check the round trip.
+    //! 10 GiB and five minutes. The referral replies' harness proves every
+    //! reply of up to seven words that `ReferralAnswer::from_reply` reads,
+    //! and the fuzz target and the host tests check the round trip.
     //!
     //! The gate's decision on the whole table is
     //! `crate::property::request_gate_holds`'s; the decoders are proven on four
@@ -1745,6 +1747,19 @@ mod proofs
     fn every_reply_is_read_exactly()
     {
         property::viewd_replies_hold(&property::any_message::<8>());
+    }
+
+    /// Any reply of up to seven words that a `ReferralAnswer` or
+    /// `pending_ticket` reads is the reply of the answer or the ticket it
+    /// reads: seven words reach a referral answer of one-word names and the
+    /// pending reply. The longest loops are the harness's fill of the 7
+    /// words and the builder's of a name word's 8 bytes, so an unwind bound
+    /// of 10 covers them.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_referral_reply_is_read_exactly()
+    {
+        property::viewd_referral_replies_hold(&property::any_message::<7>());
     }
 }
 

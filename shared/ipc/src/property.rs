@@ -2788,6 +2788,7 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
         viewd_requests_hold(msg, holder);
     }
     viewd_replies_hold(msg);
+    viewd_referral_replies_hold(msg);
     viewd_resolve_answer_in_place_holds(msg);
     // The view service's requests built of the message's bytes: a name, and
     // up to two set paths split where the shape says.
@@ -2841,7 +2842,7 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
 /// the last block. A namespace request is left to `namespace_protocol`. That
 /// a request built is read back is [`viewd_init_round_trip_holds`]'s and
 /// [`viewd_resolve_round_trip_holds`]'s; the replies are
-/// [`viewd_replies_hold`]'s.
+/// [`viewd_replies_hold`]'s and [`viewd_referral_replies_hold`]'s.
 pub(crate) fn viewd_requests_hold(msg: &IpcMessage, badge: u64)
 {
     viewd_requests_hold_on(&crate::viewd_labels::TABLE, msg, badge, VIEW_READS_ALL);
@@ -3429,15 +3430,13 @@ pub(crate) fn viewd_referral_answer_round_trip_holds(
     }
 }
 
-/// The view service's replies: a reply `viewd_labels::ResolveAnswer`,
-/// `viewd_labels::InitAnswer` or `viewd_labels::ReferralAnswer` reads is
-/// the reply of the answer it reads, and a reply
-/// `viewd_labels::pending_ticket` reads the reply of its ticket.
-pub(crate) fn viewd_replies_hold(msg: &IpcMessage)
+/// The view service's referral replies: a reply
+/// `viewd_labels::ReferralAnswer` reads is the reply of the answer it
+/// reads, and a reply `viewd_labels::pending_ticket` reads the reply of its
+/// ticket.
+pub(crate) fn viewd_referral_replies_hold(msg: &IpcMessage)
 {
-    use crate::viewd_labels::{
-        InitAnswer, ReferralAnswer, ResolveAnswer, pending_reply, pending_ticket,
-    };
+    use crate::viewd_labels::{ReferralAnswer, pending_reply, pending_ticket};
     if let Some(answer) = ReferralAnswer::from_reply(msg)
     {
         let same = answer.reply().is_some_and(|reply| {
@@ -3458,6 +3457,13 @@ pub(crate) fn viewd_replies_hold(msg: &IpcMessage)
             "a pending reply was not the reply of the ticket it read"
         );
     }
+}
+
+/// The view service's replies: a reply `viewd_labels::ResolveAnswer` or
+/// `viewd_labels::InitAnswer` reads is the reply of the answer it reads.
+pub(crate) fn viewd_replies_hold(msg: &IpcMessage)
+{
+    use crate::viewd_labels::{InitAnswer, ResolveAnswer};
     if let Some(answer) = ResolveAnswer::from_reply(msg)
     {
         let caps = msg.caps();

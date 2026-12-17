@@ -1152,8 +1152,8 @@ cascade: revoking a child's CSpace destroys all caps the child held,
 which deallocates every kernel object only the child referenced, which
 credits each object's bytes back to the Memory cap it was retyped from.
 An object the child created that another process still references (a
-capability to it, or a kernel-internal reference such as a wait-set
-membership or an interrupt binding) is not destroyed: it lives on until its last reference goes,
+capability to it, or a kernel-internal reference such as an interrupt
+binding) is not destroyed: it lives on until its last reference goes,
 its bytes stay debited from its source Memory object, and a capability to
 it keeps working as before. memmgr returns the child's frames to its pool
 when procmgr sends `PROCESS_DIED`, except a frame such an object still

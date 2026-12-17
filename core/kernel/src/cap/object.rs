@@ -4228,16 +4228,16 @@ pub unsafe fn object_for_new_slot(
 ///
 /// Tearing an object down releases references it held: its ancestor
 /// `MemoryObject`'s retype lease, a pool donation's lease on its Memory
-/// object, the references a dying `CSpace`'s slots hold, a wait set's
-/// member references, a thread's fault-handler binding, death-observer
-/// nodes' queue references, an interrupt binding's Notification reference.
+/// object, the references a dying `CSpace`'s slots hold, a thread's
+/// fault-handler binding, death-observer nodes' queue references, an
+/// interrupt binding's Notification reference.
 /// Each object one of those releases leaves unreferenced is pushed onto a
 /// [`CascadeStack`] local to this call (and a `CSpace` wrapper's first run re-pushes the wrapper beneath its slots'
 /// objects, for the second run that returns its pool), linked through the
 /// objects themselves, and this function tears the stack down, most recent
 /// first, until it is empty. No arm recurses into `dealloc_object`, so the
-/// call's stack use is a constant whatever the fan-out (a caller-sized wait
-/// set, a chain of observer nodes, a `CSpace`'s slots) or the depth of the
+/// call's stack use is a constant whatever the fan-out (a chain of observer
+/// nodes, a `CSpace`'s slots) or the depth of the
 /// chain (a `CSpace` holding the last reference to another, a Memory object
 /// whose last child frees it), and no arm runs inside another's lock scope.
 /// The stack is unbounded and allocates nothing

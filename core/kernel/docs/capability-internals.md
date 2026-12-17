@@ -1256,10 +1256,12 @@ semantics and [Move](#move) for how a large child list is migrated).
 `SYS_CAP_CREATE_ENDPOINT` and `SYS_CAP_CREATE_NOTIFICATION` take an optional anchor in arg1, an
 Endpoint capability of the caller, and create the new capability as a child of the anchor rather
 than as a root (`insert_created` in `syscall/cap.rs`), so whoever can revoke the anchor can end the
-object with every capability made from it. No kernel-internal reference outlives the revoke on
-another holder's behalf: a wait-set member holds none on its source, so an anchored object in a
-holder's wait set is freed by the revoke and leaves the set
-([ipc-internals.md](ipc-internals.md) § Wait Set Add/Remove). A server uses it to tie the objects it
+object with every capability made from it. A wait-set membership does not keep the object past the
+revoke: a member holds no reference on its source, so an anchored object in a holder's wait set is
+freed by the revoke and leaves the set ([ipc-internals.md](ipc-internals.md) § Wait Set
+Add/Remove). A binding a holder makes with its capability does hold a reference, a thread's
+fault-handler binding of an anchored endpoint or an interrupt binding of an anchored notification,
+and keeps the object until it is unbound. A server uses it to tie the objects it
 creates for a session to the revoke that ends the session
 ([docs/capability-model.md](../../../docs/capability-model.md) § Per-session endpoint pattern). The
 new slot is the one node of the tree whose object differs from its parent's apart from the range

@@ -77,8 +77,9 @@ pub fn release_node(node: u64)
     let _ = syscall::cap_delete(node);
 }
 
-/// Create the leader `leader` names on the session creator `creator`
-/// (`procmgr_labels::SESSION_CREATOR`), suspended, contained and charged to
+/// Create the leader `leader` names on `creator`, the session creator
+/// (`procmgr_labels::SESSION_CREATOR`) or the session's tree creator
+/// (`procmgr_labels::TREE_CREATOR`), suspended, contained and charged to
 /// `node`, with the options `options` (`LeaderCreate::label`) and, when
 /// they ask for one, the death relay `relay` (moved to procmgr, or
 /// deleted): its process handle and main-thread cap, or the code
@@ -190,7 +191,8 @@ pub fn create_process(
 
 /// Create the app leader `answer` names, from its app's store directory
 /// `directory` and, for an interpreted entry, its interpreter's
-/// `interpreter`, on the session creator `creator` (`CREATE_FROM_APP`),
+/// `interpreter`, on `creator`, the session creator or the session's tree
+/// creator (`CREATE_FROM_APP`),
 /// suspended, contained and charged to `node`, with no argv, with the
 /// options `options` (`LeaderCreate::app_label`) and, when they ask for
 /// one, the death relay `relay`. Every cap given is moved to procmgr or

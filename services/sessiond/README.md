@@ -30,7 +30,7 @@ svcmgr starts sessiond from `rootfs/system/config/svcmgr/services/sessiond.svc`:
 | `stop_source` | `program` | svcmgr lists sessiond to oomd as the source of the program class, and creates it contained |
 | `stop_endpoint` | `yes` | svcmgr creates sessiond a stop endpoint apart from its service endpoint, and hands a stop-authority holder its SEND on that one |
 | `reserve` | `yes` | sessiond lists and stops while the pool outside the system reserve is spent |
-| `session_creator` | `yes` | svcmgr delivers sessiond a session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, in the slot after its seeds; sessiond creates every leader on it, and logs `no session creator` and exits without it |
+| `session_creator` | `yes` | svcmgr delivers sessiond a session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, in the slot after its seeds; sessiond creates every leader and view service on it, or on a session's tree creator, which `TRUST_EXTEND` on it mints, when the session has one, and logs `no session creator` and exits without it |
 
 At start sessiond reads, through procmgr's verified read in the configuration role, the image
 profiles under `/system/config/profiles/`, image policy, `/system/config/sessiond/policy.conf`, and
@@ -74,7 +74,8 @@ For each session sessiond makes three budget nodes with memmgr's `CREATE_SUB_NOD
 system reserve: the session's node under its own, capped at the profile's `memory_max`, and under it
 the services node, capped at `services_share`, and the jobs node, capped at the rest
 (`sessiond_config::launch::budget`). It then opens the session's vfsd endpoint and starts its view
-service (below), and once the view is composed creates the leader on its session creator, as its
+service (below), and once the view is composed creates the leader on the session's tree creator, or
+on the session creator when the session has none (§ the machine scope below), as its
 profile's `leader` names it: a program from its path (`CREATE_FROM_FILE`), or an app's entry from
 the row of the session's sets that names the app (`CREATE_FROM_APP`, below). Either is created
 suspended, contained, charged to the jobs node, at priority 5 with a band ceiling of 5, with the
@@ -162,7 +163,8 @@ An app leader is created once the view is composed, from the view's own answer. 
 view service `RESOLVE_APP` with the profile's identifier and entry on the resolver, bounded by
 `RESOLVE_TIMEOUT_MS`; the answer is the app block of the row of the session's sets that names the
 app, with its store directory and, for an interpreted entry, its interpreter's. sessiond creates the
-leader from it with `CREATE_FROM_APP` on the session creator, whose rights take a hidden entry
+leader from it with `CREATE_FROM_APP` on the session's tree creator or the session creator, whose
+rights take a hidden entry
 (`HIDDEN_ENTRY`), with no argv, since procmgr records its entry on it (`QUERY_IDENTITY`) and an
 interpreted entry's create carries four caps without one, and at once installs its view: it mints a
 view installer over the leader (`MINT_VIEW_INSTALLER`), installs the view's root, a copy of the
@@ -349,7 +351,7 @@ sessiond/
 | `caps[0]` | The service endpoint's RECV, which svcmgr delivers to the provider |
 | `caps[1]` | `vfsd.sessions`, vfsd's session-minter SEND |
 | `caps[2]` | `logd.sessions`, logd's session-minter SEND |
-| `caps[3]` | The session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, which svcmgr serves after the seeds (`session_creator = yes`); sessiond creates every leader on it |
+| `caps[3]` | The session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, which svcmgr serves after the seeds (`session_creator = yes`); sessiond creates every leader and view service on it, or on the session's tree creator `TRUST_EXTEND` on it mints |
 | `caps[4]` | The stop endpoint's RECV, which svcmgr serves after the session creator (`stop_endpoint = yes`) |
 
 In the usertest image, whose recipe (`tests/usertest/sessiond.svc`, `argv` `test-seeds`) seeds

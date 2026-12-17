@@ -1043,42 +1043,84 @@ mod proofs
         property::policy_line_holds("owner-trust.trust", "x");
     }
 
-    /// The pin forms of a `machine-config` line, whose pins of 128 digits
-    /// the key-form harness's bound does not reach: one pin, two ascending,
-    /// two descending, two equal, a pin a digit short and one with an
-    /// uppercase digit. The pins are constant text, so the solver reads them
-    /// as constants; the bound covers the longest value, 263 bytes.
+    /// Two valid pins, the first below the second, as text.
+    macro_rules! pin_a {
+        () => {
+            concat!(
+                "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+                "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
+            )
+        };
+    }
+    macro_rules! pin_b {
+        () => {
+            concat!(
+                "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+                "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"
+            )
+        };
+    }
+
+    /// The `machine-config` line of `value` against the property's reading.
+    /// The key-form harness's bound does not reach a pin's 128 digits, so
+    /// each pin form is a harness of its own below, bounded by its value's
+    /// length: one pin's value is 134 bytes or fewer, two pins' 263. The pins
+    /// are constant text, so the solver reads them as constants.
+    fn pin_line(value: &str)
+    {
+        property::policy_line_holds("machine-config", value);
+    }
+
+    /// One pin.
+    #[kani::proof]
+    #[kani::unwind(136)]
+    fn policy_line_holds_on_one_pin()
+    {
+        pin_line(concat!("admit ", pin_a!()));
+    }
+
+    /// Two pins in ascending order.
     #[kani::proof]
     #[kani::unwind(265)]
-    fn policy_line_holds_on_the_pin_forms()
+    fn policy_line_holds_on_two_ascending_pins()
     {
-        macro_rules! a {
-            () => {
-                concat!(
-                    "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
-                    "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
-                )
-            };
-        }
-        macro_rules! b {
-            () => {
-                concat!(
-                    "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
-                    "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"
-                )
-            };
-        }
-        let line = |value: &str| property::policy_line_holds("machine-config", value);
-        line(concat!("admit ", a!()));
-        line(concat!("admit ", a!(), " ", b!()));
-        line(concat!("admit ", b!(), " ", a!()));
-        line(concat!("admit ", a!(), " ", a!()));
-        line(concat!(
+        pin_line(concat!("admit ", pin_a!(), " ", pin_b!()));
+    }
+
+    /// Two pins in descending order, refused as the order fault.
+    #[kani::proof]
+    #[kani::unwind(265)]
+    fn policy_line_holds_on_two_descending_pins()
+    {
+        pin_line(concat!("admit ", pin_b!(), " ", pin_a!()));
+    }
+
+    /// Two equal pins, refused as the order fault.
+    #[kani::proof]
+    #[kani::unwind(265)]
+    fn policy_line_holds_on_two_equal_pins()
+    {
+        pin_line(concat!("admit ", pin_a!(), " ", pin_a!()));
+    }
+
+    /// A pin a digit short.
+    #[kani::proof]
+    #[kani::unwind(136)]
+    fn policy_line_holds_on_a_short_pin()
+    {
+        pin_line(concat!(
             "admit ",
             "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
             "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0"
         ));
-        line(concat!(
+    }
+
+    /// A pin with an uppercase digit.
+    #[kani::proof]
+    #[kani::unwind(136)]
+    fn policy_line_holds_on_an_uppercase_pin()
+    {
+        pin_line(concat!(
             "admit ",
             "B1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
             "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"

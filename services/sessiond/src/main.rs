@@ -188,8 +188,10 @@ struct Sessiond
     /// The stop endpoint's RECV, which the stop thread alone receives on.
     stop: u64,
     /// The session creator, a SEND|GRANT on procmgr of the session-creator kind
-    /// (`procmgr_labels::SESSION_CREATOR`) over sessiond's own process: every
-    /// leader is created on it (`calls::create_process`).
+    /// (`procmgr_labels::SESSION_CREATOR`) over sessiond's own process: a
+    /// session's leader and view service are created on it
+    /// (`calls::create_process`), or on the session's tree creator
+    /// `TRUST_EXTEND` on it mints (`crate::trust`) when the session has one.
     session_creator: u64,
     /// The bootstrap endpoint, which sessiond creates: the service threads
     /// receive the leaders' rounds on it, and each session's entry holds a
@@ -310,8 +312,8 @@ impl Slots
             );
             return false;
         }
-        // Every leader is created on the session creator; sessiond does not
-        // start without it.
+        // Every leader and view service is created on the session creator
+        // or on a tree creator it mints; sessiond does not start without it.
         if self.session_creator == 0
         {
             std::os::seraph::log!(error: "no session creator");

@@ -9,9 +9,9 @@
 //! the observer of its end (`OBSERVE`). A call on the handle the launcher
 //! passed is bounded by `walk::CALL_TIMEOUT_MS` (`walk::call_left`): the
 //! handle is the caller's, and a cap that reaches no procmgr must not hold
-//! the request endpoint's one receiver. Under the call deadline of an
-//! `ADOPT_LEADER`'s answer every call of these is bounded by what remains
-//! of it as well.
+//! the request endpoint's one receiver or a jobs thread. Under the call
+//! deadline of an `ADOPT_LEADER`'s answer every call of these is bounded by
+//! what remains of it as well.
 
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, viewd_errors};
 use objsig::app::store;

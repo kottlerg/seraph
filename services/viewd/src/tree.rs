@@ -1321,7 +1321,7 @@ pub(crate) fn serve_namespace(viewd: &'static Viewd, namespace: u64) -> !
         match gate(&vl::TABLE, &msg)
         {
             Err(refused) => reply.set(refused.reply()),
-            Ok(admitted) if admitted.op().endpoint() != Endpoint::Namespace =>
+            Ok(admitted) if !admitted.op().served_on(Endpoint::Namespace) =>
             {
                 crate::delete_caps(admitted.caps());
                 reply.set(crate::wrong_kind());

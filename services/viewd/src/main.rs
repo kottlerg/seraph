@@ -29,7 +29,7 @@
 //!
 //! Every request passes the request gate on `viewd_labels::TABLE` before a
 //! handler sees it; one admitted on the endpoint its operation is not served
-//! on (`ViewOp::endpoint`) is refused as of the wrong kind.
+//! on (`ViewOp::served_on`) is refused as of the wrong kind.
 //!
 //! # Threads and locks
 //!
@@ -194,7 +194,7 @@ fn answer(
     reply: &mut Reply,
 )
 {
-    if admitted.op().endpoint() != Endpoint::Request
+    if !admitted.op().served_on(Endpoint::Request)
     {
         delete_caps(admitted.caps());
         reply.set(wrong_kind());
@@ -278,6 +278,12 @@ fn answer(
 #[inline(never)]
 fn answer_job(admitted: &Admitted<'_, ViewOp>, viewd: &Viewd, ipc_buf: *mut u64, reply: &mut Reply)
 {
+    if !admitted.op().served_on(Endpoint::Jobs)
+    {
+        delete_caps(admitted.caps());
+        reply.set(wrong_kind());
+        return;
+    }
     match admitted.op()
     {
         ViewOp::LaunchView => match launch::launch_view(viewd, admitted, ipc_buf)

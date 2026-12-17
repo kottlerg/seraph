@@ -175,33 +175,36 @@ service executes as built, since procmgr verified it.
   word count or capability count no row admits is refused with one reply, and its capabilities
   deleted, so a label of one endpoint sent on the other is refused as one it does not serve
   ([ipc-design.md](ipc-design.md) § Request Contract).
-- The view service checks every request on its namespace and request endpoints against one
-  constant table, `viewd_labels::TABLE`, through the same gate before any handler runs: the
-  namespace endpoint serves only the namespace protocol, and the request endpoint only `INIT` and
+- The view service checks every request on its namespace and request endpoints against one constant
+  table, `viewd_labels::TABLE`, through the same gate before any handler runs: the namespace
+  endpoint serves only the namespace protocol, and the request endpoint only `INIT` and
   `ADOPT_LEADER`, on the badge of sessiond's SEND, `RESOLVE_COMMAND` and `RESOLVE_APP`, on a
   resolver's, `JOB_BADGE`, `REFERRALS` and `VOLUME_PLACER`, on a resolver's that carries
   `RESOLVER_RIGHT_JOBS`, `LAUNCH_VIEW`, `INHERIT_VIEW`, `TICKET`, and `RESOLVE_COMMAND` and
   `RESOLVE_APP` each on a row of its own, on a job badge that carries `JOB_RIGHT_LAUNCH`, and
-  `ADD_VOLUME`, on a volume placer that carries `VOLUME_RIGHT_ADD` and
-  nothing else, so a request on the wrong endpoint is refused `REQUEST_REFUSED`, and an `INIT` after
-  one that succeeded is refused `ALREADY_INIT`; a `LAUNCH_VIEW` makes no call on its launcher handle
-  before procmgr confirms it on the view service's installer, so no request holds the request
-  endpoint's thread on a server its caller chose; a launch beyond its job's ceiling is referred to
-  the leader without holding a thread, a `TICKET` reads only its own job's and view's tickets, and a
-  job holds `REFERRALS_PER_JOB` (4) tickets at most, so no job fills the leader's queue, while the
-  one capability a referral keeps of its caller, a Notification's notify right alone, checked by
+  `ADD_VOLUME`, on a volume placer that carries `VOLUME_RIGHT_ADD` and nothing else, so a request on
+  the wrong endpoint is refused `REQUEST_REFUSED`, and an `INIT` after one that succeeded is refused
+  `ALREADY_INIT`; a `LAUNCH_VIEW` makes no call on its launcher handle before procmgr confirms it on
+  the view service's installer, so no request holds the request endpoint's thread on a server its
+  caller chose; a launch beyond its job's ceiling is referred to the leader without holding a
+  thread, a `TICKET` reads only its own job's and view's tickets, and a job holds
+  `REFERRALS_PER_JOB` (4) tickets at most, so no job fills the leader's queue, while the one
+  capability a referral keeps of its caller, a Notification's notify right alone, checked by
   `cap_info`, is only sent to, without blocking; a volume's root, checked by `cap_info` as an
   endpoint with Send and Grant, is kept under a name of one path component the placer cannot make
   `.`, `..` or a path, a name placed once, at most `VOLUMES_MAX` (16) a session, and is only
-  forwarded to, each call bounded by `CALL_TIMEOUT_MS`; a resolve on a job badge answers only a
-  command or an app of the view the badge names, and with the view service's own read-only trees of
-  the apps, never a store directory, so a launched process learns and holds nothing of the session
-  its view does not; and a launch's `LAUNCH_ASKS` grants an ask of the launched entry only within
-  the launcher's own view, through the grant a named path takes, leaving out what that view does not
-  hold, so it widens no launch past its launcher
-  ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § The launch, § The grant,
-  § Referrals;
-  [services/viewd/docs/view.md](../services/viewd/docs/view.md) § Volumes;
+  forwarded to, each call bounded by `CALL_TIMEOUT_MS`; a resolve on a job badge resolves only a
+  command of the view the badge names, when that view holds `/commands`, or an app its `/apps`
+  lists, and answers with the view service's own read-only trees of the apps, never a store
+  directory or a node of the session's storage: the tree of a command's app, and of an interpreted
+  entry's interpreter, is answered whether or not the view's `/apps` lists that app, so the badge's
+  holder can create, as with a held `/apps` tree, any entry of a command's app or of an interpreter
+  that is not hidden, and launch it into its job within its own view; and a launch's `LAUNCH_ASKS`
+  grants an ask of the launched entry only within the launcher's own view, through the grant a named
+  path takes, leaving out what that view does not hold, and refers one beyond the job's ceiling to
+  the leader as a named path, so it widens no launch past its launcher or its ceiling
+  ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § The launch, § The grant, §
+  Referrals; [services/viewd/docs/view.md](../services/viewd/docs/view.md) § Volumes;
   [services/viewd/docs/ipc-interface.md](../services/viewd/docs/ipc-interface.md);
   `services/viewd`).
 - The view service checks every request on its tmpfs endpoint, which serves the session's in-memory
@@ -1068,11 +1071,14 @@ servers of a session's endpoints execute as built.
   absent and answers not found; the view service composes each granted entry from its own session
   namespace by path, never from a capability a caller hands it; only `/apps/<identifier>` trees pass
   down a job, each named by its session path and accepted only when the launcher's view holds it,
-  the child receiving the view service's own node of the session's verified app; `/temp` and
-  `/runtime` never pass across an app boundary; an app's own settings, container and groups lie
-  under its root pin and are held only by its own entries' declarations, a launch naming another
-  app's refused; a working directory passes only when its path is in
-  the child's view, under `/scratch` only within the job, and never under `/self`
+  the child receiving the view service's own node of the session's verified app, and a job badge's
+  resolve answers a process the trees of the apps of the commands its view holds and of their
+  interpreters, besides those its `/apps` lists
+  ([services/viewd/docs/ipc-interface.md](../services/viewd/docs/ipc-interface.md) § Resolving on a
+  job badge); `/temp` and `/runtime` never pass across an app boundary; an app's own settings,
+  container and groups lie under its root pin and are held only by its own entries' declarations, a
+  launch naming another app's refused; a working directory passes only when its path is in the
+  child's view, under `/scratch` only within the job, and never under `/self`
   (`shared/namespace-protocol`, and `services/viewd`, which composes the session's view and each
   launch view as built; [#2140](https://github.com/kottlerg/seraph/issues/2140),
   [#2141](https://github.com/kottlerg/seraph/issues/2141),

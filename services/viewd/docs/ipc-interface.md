@@ -172,22 +172,25 @@ On a job badge, `NOT_FOUND` also answers a view that holds no `/commands`.
 
 ### Resolving on a job badge
 
-A launched process holds no resolver: its `viewd.job` resolves `RESOLVE_COMMAND` and
-`RESOLVE_APP`, so it can create a command or an app its view holds and launch it into its job
-(`LAUNCH_VIEW`). The resolve is answered from the view the badge names, the session view for the
-leader's badge, whether or not the job's first process was launched, since a resolve launches
-nothing: a name resolves only when that view holds `/commands`, and an app only when its `/apps`
-lists it; anything else is answered `NOT_FOUND`, as an app the session does not hold.
+A launched process holds no resolver: its `viewd.job` resolves `RESOLVE_COMMAND` and `RESOLVE_APP`,
+so it can create a command or an app its view holds and launch it into its job (`LAUNCH_VIEW`). The
+resolve is answered from the view the badge names, the session view for the leader's badge, whether
+or not the job's first process was launched, since a resolve launches nothing: a name resolves only
+when that view holds `/commands`, and an app only when its `/apps` lists it; anything else is
+answered `NOT_FOUND`, as an app the session does not hold.
 
 The answer carries the view service's own read-only tree of the app, the root of its
-`/apps/<identifier>` on the apps endpoint ([apps.md](apps.md)), in place of the store directory,
-and the tree of the interpreter for an interpreted entry, which `CREATE_FROM_APP` walks as it
-walks a store directory
-([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 39). A job's
-process is so given only trees that hold the files the verified seal commits, never a store
-directory or a node of the session's storage. The interpreter's tree is answered whether or not the
-view lists the interpreter's app: an interpreted entry is created only with it, and it is a
-read-only tree of an app of the session's sets, verified as the entry's.
+`/apps/<identifier>` on the apps endpoint ([apps.md](apps.md)), in place of the store directory, and
+the tree of the interpreter for an interpreted entry, which `CREATE_FROM_APP` walks as it walks a
+store directory ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) §
+Label 39). A job's process is so given only trees that hold the files the verified seal commits,
+never a store directory or a node of the session's storage. The tree of a command's app is answered
+whether or not the view's `/apps` lists the app, since holding `/commands` is what lets a process
+run the session's commands, and the interpreter's tree whether or not it lists the interpreter's
+app, since an interpreted entry is created only with it. Either tree, as one the view's `/apps`
+lists, lets its holder create any entry of the app that is not hidden, and launch it within its own
+view: a job badge so reaches the apps of the commands its view holds and the interpreters of the
+entries it resolves, besides the apps its `/apps` lists.
 
 ---
 
@@ -296,9 +299,10 @@ badges, are freed.
 Reply `SUCCESS` with no word and no cap: the view is installed, and the child may start.
 
 Reply `PENDING` with `data[0]` the ticket and no cap when every path passes the checks above and
-some lie beyond the job's ceiling: the launch is referred to the leader, nothing is installed and
-nothing of the caller's is kept, and the child stays unstarted. `TICKET` on the same badge reads
-the referral's end (§ Label 8; [docs/launch.md](launch.md) § Referrals).
+some lie beyond the job's ceiling, or, with `LAUNCH_ASKS`, a part an ask places does: the launch is
+referred to the leader, nothing is installed and nothing of the caller's is kept, and the child
+stays unstarted. `TICKET` on the same badge reads the referral's end (§ Label 8;
+[docs/launch.md](launch.md) § Referrals).
 
 | Code | Meaning |
 |---|---|
@@ -314,7 +318,7 @@ the referral's end (§ Label 8; [docs/launch.md](launch.md) § Referrals).
 | `NOT_IN_VIEW` | The launcher's view does not hold a path, an `/apps/<identifier>` or a volume among them |
 | `NOT_DECLARED` | A path names `/settings/<identifier>` or `/containers/<identifier>` that is not the launched app's own storage its entry declares, or the session holds no owner storage |
 | `NOT_ASKED` | No ask of the launched entry covers a path the launch names |
-| `REFERRALS_FULL` | A path lies beyond the job's ceiling while the job holds `REFERRALS_PER_JOB` (4) tickets, or the session has spent its ticket serials |
+| `REFERRALS_FULL` | A path, or with `LAUNCH_ASKS` a part an ask places, lies beyond the job's ceiling while the job holds `REFERRALS_PER_JOB` (4) tickets, or the session has spent its ticket serials |
 | `CWD_ABSENT` | The child's composed view does not hold the working directory |
 | `LIMIT` | The view service holds `LAUNCH_VIEWS_MAX` (64) launch views or observes `PROCESSES_MAX` (96) processes, the session has spent its view serials, or the groups of the launched app do not fit the session's `GROUPS_HELD_MAX` (256) |
 | `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |

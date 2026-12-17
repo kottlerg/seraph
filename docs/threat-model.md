@@ -267,8 +267,10 @@ service executes as built, since procmgr verified it.
   creator: init, devmgr, vfsd and svcmgr. That set is already trusted, so the flag widens no
   attacker's reach: devmgr, vfsd and svcmgr are fatal services, whose death is system death and
   which the system trusts as itself ([supervision.md](supervision.md) § Fatal Services), and init
-  creates them. svcmgr alone sets the flag, for a service whose svcmgr recipe asks for it (sessiond,
-  and in the svctest boot a test fixture), and no create made on one can ask for another. Its
+  creates them. svcmgr alone sets the flag, for a service whose svcmgr recipe asks for it, which in
+  every image is sessiond's alone (the image check,
+  [xtask/README.md](../xtask/README.md#the-image-check) § The image check), and no create made on
+  one can ask for another. Its
   request gate serves it the create labels, as the create of the process it names, the mint of a
   view installer, `TRUST_EXTEND` (below), and `CONFIGURE_TREE`, which configures only a process the
   same creator created, before its start, so it carries no authority over that process's children
@@ -1035,9 +1037,10 @@ servers of a session's endpoints execute as built.
   session creator and deletes after the commit, so it holds the originals of what it grants the
   leader, its own named entries and the session's resolver
   ([services/sessiond/README.md](../services/sessiond/README.md)); svctest creates the app
-  children it starts through the leader of a session of its own, whose view service launches each,
-  and its `session-launcher` fixture, a holder of a session creator of its own, installs the views
-  of the few children its checks of that kind create.
+  children it starts through the leader of a session of its own, whose view service launches each.
+  sessiond is the one holder of a session creator: no other recipe in an image sets the flag that
+  asks for one, which every pack's image check holds
+  ([xtask/README.md](../xtask/README.md#the-image-check) § The image check).
 - Views under the rules of [namespace-model.md](namespace-model.md) § Views: an entry not granted is
   absent and answers not found; the view service composes each granted entry from its own session
   namespace by path, never from a capability a caller hands it; only `/apps/<identifier>` trees pass

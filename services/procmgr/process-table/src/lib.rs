@@ -5358,4 +5358,51 @@ mod tests
             );
         }
     }
+
+    // Defect caught: a child created in a tree that a tree creator rooted
+    // recorded with no set, or with another, so a process of the tree
+    // creates the apps of the tree's roots only on the tree creator itself,
+    // or one outside the tree creates them; or the set ending with its
+    // tree creator while a process of the tree still holds it.
+    #[test]
+    fn a_child_is_recorded_with_its_creator_s_set_unless_a_tree_creator_gives_one()
+    {
+        let mut table = ProcessTable::new();
+        assert_eq!(table.insert(entry_with_badge(0x10)), Ok(()));
+        let creator = table
+            .trust_mut()
+            .add_set(None, 0, 0x10, ipc::badge::Rights::NONE)
+            .expect("a set");
+        let set = table
+            .trust()
+            .creator(creator)
+            .map(|c| c.set)
+            .expect("a creator");
+        let create = |table: &mut ProcessTable, badge: u64, by: u64, given: Option<u64>| {
+            assert_eq!(
+                table.reserve_badge_with(badge, by, CreateOn::Other, given),
+                Ok(())
+            );
+            assert_eq!(table.insert(entry_with_badge(badge)), Ok(()));
+        };
+        let set_of =
+            |table: &ProcessTable, badge| table.find_by_badge(badge).and_then(|e| e.tree.trust_set);
+        // On the tree creator: the child holds its set; the child's own
+        // creates, and theirs, inherit it.
+        create(&mut table, 0x20, 0x10, Some(set));
+        create(&mut table, 0x21, 0x20, None);
+        create(&mut table, 0x22, 0x21, None);
+        // The minter's own create, not on the tree creator, takes none.
+        create(&mut table, 0x30, 0x10, None);
+        assert_eq!(
+            [0x20, 0x21, 0x22, 0x30].map(|badge| set_of(&table, badge)),
+            [Some(set), Some(set), Some(set), None]
+        );
+        // The tree creator released, the set lives while the tree holds it,
+        // and a create in the tree still inherits it.
+        assert_eq!(table.trust_mut().end_tree_creator(creator), Ok(()));
+        assert!(table.trust().set(set).is_some());
+        create(&mut table, 0x23, 0x22, None);
+        assert_eq!(set_of(&table, 0x23), Some(set));
+    }
 }

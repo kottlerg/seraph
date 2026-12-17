@@ -2266,12 +2266,11 @@ has a child start a program of its own app, and is refused one from svctest, whi
 and a path its seal does not list or lists as data; has a hidden entry started by a process of its
 app, and through a session creator (sessiond's, which starts it as a session's leader), and refused
 from svctest and from a process of another app; is refused the session-creator flag on
-`CREATE_FROM_APP`, and from svctest's badged creator on the other create labels, and `START_PROCESS`
-on a session creator; and creates each refusal fixture, answered as its defect says, and every app
-whose seal verifies, more
-seals than the cache holds, twice over. Each app child it starts is created through a session's
+`CREATE_FROM_APP`, and from svctest's badged creator on the other create labels; and creates each
+refusal fixture, answered as its defect says, and every app whose seal verifies, more seals than the
+cache holds, twice over. Each app child it starts is created through a session's
 leader, whose view service launches it, and a child that creates apps launches its own children
-through the job badge in its granted table; the phase's view refusals and its granted-table child
+through the job badge in its granted table; the phase's view refusal and its granted-table child
 are § Label 50's.
 Its `procmgr_image_sharing` phase runs an app's child created with `CREATE_PRIVATE_IMAGE` and one
 created without, each of which writes a page of its own text through its own `Thread` cap: the
@@ -2692,13 +2691,14 @@ staged caps and gives the opener's root back its open install.
 | 21 | `LIMIT` | An `OPEN` past `INSTALLS_OPEN_MAX` open installs of the root, or grants past `GRANTED_MAX` |
 | 2 | `OUT_OF_MEMORY` | procmgr's heap could not hold a new view |
 
-svctest's `procmgr_app_create` phase is refused a round on a started child `ALREADY_STARTED`, one
-after the commit `COMMITTED`, one for a child outside the installer's tree `UNAUTHORIZED`, a start
-before the commit `VIEW_PENDING`, and a table past `GRANTED_MAX` `LIMIT`; is refused
-`MINT_VIEW_INSTALLER` over a launcher without `LAUNCHER_RIGHT_DESTROY` and over a job-control handle
-`UNAUTHORIZED`; and runs a child that finds the job badge its launch view grants in its granted
-table by name, calls it, and reads a file of its app's bundle through `bundle_cap`
-([services/svctest/README.md](../../svctest/README.md)).
+svctest's `procmgr_app_create` phase is refused a start before the commit `VIEW_PENDING`, and runs a
+child that finds the job badge its launch view grants in its granted table by name, calls it, and
+reads a file of its app's bundle through `bundle_cap`
+([services/svctest/README.md](../../svctest/README.md)). The installer's refusals, of a round on a
+started child, one after the commit, one for a child outside the installer's tree, a table past
+`GRANTED_MAX`, and `MINT_VIEW_INSTALLER` over a launcher without `LAUNCHER_RIGHT_DESTROY` or over a
+job-control handle, are host tests of procmgr's process table (`process-table/src/view.rs`): the
+view service, the one installer of a boot, makes none of them.
 
 ### Label 51: `CONFIGURE_TREE`
 
@@ -2746,10 +2746,11 @@ staged, carries no cap.
 sessiond marks each session's leader a job root after its create and keeps the job root in the
 session, and marks it no-opt-out when its profile sets `debug_opt_out = no`
 ([services/sessiond/README.md](../../sessiond/README.md)); svctest's `sessiond_operator` phase
-shows a job of such a session refused both declarations. svctest's `procmgr_jobs` phase
-marks a leader it created on its own session creator, and is refused a round on a started leader
-`ALREADY_STARTED`, one after the commit `COMMITTED`, the mark staged twice `INVALID_ARGUMENT`,
-and a round on a process its creator did not create `UNAUTHORIZED`.
+shows a job of such a session refused both declarations. The refusals of a round on a started
+leader (`ALREADY_STARTED`), one after the commit (`COMMITTED`), the mark staged twice
+(`INVALID_ARGUMENT`) and a round on a process its creator did not create (`UNAUTHORIZED`) are host
+tests of procmgr's process table (`process-table/src/jobs.rs`): sessiond, the one holder of a
+session creator, makes none of them.
 
 ### Job root
 

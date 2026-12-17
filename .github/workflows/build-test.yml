@@ -479,11 +479,7 @@ jobs:
         # and stopsrc (stopsrc.svc), a stop source of the program class,
         # whose job oomd stops first and whose source svcmgr lists. It also
         # co-stages reserve-creator (reserve-creator.svc), svctest's fixture for
-        # a reserve creator's create while memory is critical. It also
-        # co-stages session-launcher (session-launcher.svc), a holder of
-        # procmgr's session-creator kind, through which svctest's
-        # procmgr_app_create phase starts an app's hidden entry and its app
-        # phases have each app child's view installed.
+        # a reserve creator's create while memory is critical.
         #
         # The usertest boot also drops the autostarted `terminal` (a
         # user-facing program, not part of the programs substrate under test)

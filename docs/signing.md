@@ -139,7 +139,9 @@ are design intent, not yet implemented (§ Code with no signer, § Scopes).
   and parses only the body procmgr returns. Every other check a consumer makes is a hash check
   against a hash under a signature procmgr verified: svcmgr's and devmgr's of a file against its
   directory index's line (§ Configuration), and the view service's of each block of an app's tree
-  under `/apps/<identifier>` against the line of the seal procmgr verified (§ Seals and Sets;
+  under `/apps/<identifier>` against the line of the seal procmgr verified, and of the seal's own
+  files whole, the seal object's body against its seal hash and a sub-listing against its root
+  reference, the trailer left to procmgr (§ Seals and Sets;
   [services/viewd/docs/apps.md](../services/viewd/docs/apps.md)).
 - **The kernel verifies nothing.** The kernel provides mechanism only; it parses no signature and
   holds no key.

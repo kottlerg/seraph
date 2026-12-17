@@ -212,11 +212,13 @@ service executes as built, since procmgr verified it.
   every change: the gate refuses, `REQUEST_REFUSED`, each that an app cap's kind or rights do not
   admit, every mount label among them, and the service refuses the rest, `PERMISSION_DENIED`,
   whatever rights the cap carries. Every byte it hands over it read from the store itself and
-  checked against the seal first, a file's against its line and the seal's own files whole, but for
-  a seal object's trailer, which only a verifier (procmgr) can judge, and a page it hands for
-  `FS_READ_MEMORY` is a copy only it wrote, so neither the store's server nor a changed file in the
-  store gives a reader a byte the seal does not commit. An open's nodes and pages are charged to its
-  client's node, so a client fills only its own quota
+  checked against the seal first, a file's against its line and the seal's own files whole, and a
+  page it hands for `FS_READ_MEMORY` is a copy only it wrote, so neither the store's server nor a
+  changed file in the store gives a reader a byte the seal does not commit, but for the seal
+  object's trailer: the view service does not check it, so the store's server can choose its
+  bytes, and a reader trusts it only through procmgr's verification of the seal under the reader's
+  pin, which refuses a trailer that does not sign the body. An open's nodes and pages are charged
+  to its client's node, so a client fills only its own quota
   ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md); `services/viewd`).
 - sessiond answers the stop calls on a stop endpoint of its own, on which the only SENDs are those
   svcmgr's stop-source list hands a stop-authority holder, received by one thread that takes no

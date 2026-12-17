@@ -229,7 +229,9 @@ refuses it, as xtask's packer does. A set's sub-listings
 lie beside it, at its name followed by `.0` onwards in the same way. The view service serves an
 app's tree from its own store directory by seal hash, never from a directory a caller named, and
 checks every block, and every node of its tree file, against the seal after a copy into memory it
-alone maps.
+alone maps. It serves the seal's own files too, each checked whole: the seal object's body against
+the seal hash and a sub-listing against its root reference; the seal object's trailer is not
+checked, and a reader trusts it only once procmgr has verified the seal.
 
 **A set** is a signed listing that maps each identifier to one (root pin, seal hash) with the
 app's listing: the command names of its unhidden `terminal` and `none` entries, and whether it

@@ -1906,7 +1906,8 @@ bounds what the sub-node's subtree can take of the reserve, and `NODE_SET_MAX` m
 never raise it, so what one sub-node's subtree can take of the reserve is at most the max its
 creator stated. A reserve sub-node may make reserve sub-nodes of its own on the same terms, each
 inside its max. The flag is a decision of the creator of each sub-node: procmgr sets it for the
-one-page node of a read session charged to a reserve account (the create of a reserve service, or a
+node of a read session charged to a reserve account, whose max is `READ_SESSION_MAX_PAGES` (11
+pages) (the create of a reserve service, or a
 `READ_VERIFIED` of a reserve sender), so a reserve service's restart is backed from the reserve as
 its own pages are ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) §
 Label 13, **Read session**); every other sub-node in the default image, sessiond's session nodes

@@ -199,10 +199,13 @@ pub const JOB_BADGE: u64 = 4;
 /// `LEADER_ONLY` for an entry whose `callers` is `leader` on a badge without
 /// [`JOB_RIGHT_LEADER`], `MANIFEST_REFUSED` for a seal whose hash is not
 /// the set row's or a manifest that does not decode or disagrees with the
-/// seal, `NOT_IN_VIEW`, `NOT_ASKED` and
-/// `BEYOND_CEILING` for a path the caller's view does not hold, no ask of
-/// the entry covers, or the job's ceiling does not hold, `LIMIT` past the
-/// launch views the view service holds, `INSTALL_REFUSED` when procmgr
+/// seal, `NOT_IN_VIEW` and `NOT_ASKED` for a path the caller's view does
+/// not hold or no ask of the entry covers, `PENDING` with the ticket in
+/// `data[0]` ([`pending_reply`]) when every path passes those checks and
+/// some lie beyond the job's ceiling: the launch is referred to the leader
+/// ([`REFERRALS`]), the view is not installed, and [`TICKET`] reads the
+/// referral's end; `REFERRALS_FULL` for such a launch while its job holds
+/// the most tickets, `LIMIT` past the launch views the view service holds, `INSTALL_REFUSED` when procmgr
 /// refuses the install or the observer, `IO_ERROR` and `OUT_OF_MEMORY`.
 /// Specified in `services/viewd/docs/ipc-interface.md` § `LAUNCH_VIEW`.
 pub const LAUNCH_VIEW: u64 = 5;
@@ -229,6 +232,85 @@ pub const LAUNCH_VIEW: u64 = 5;
 /// other cap on every path. Specified in
 /// `services/viewd/docs/ipc-interface.md` § `ADOPT_LEADER`.
 pub const ADOPT_LEADER: u64 = 6;
+/// Read and answer the launches referred to the leader, from the leader's
+/// SEND ([`RESOLVER`] carrying [`RESOLVER_RIGHT_JOBS`]).
+///
+/// Request ([`ReferralsRequest`]): `data[0]` the verb, `data[1]` its
+/// argument. [`REFERRAL_NEXT`], `data[1]` a ticket and no cap: reply
+/// `SUCCESS` with the [`ReferralAnswer`] of the first pending ticket after
+/// it, in ticket order, or `NOT_FOUND` when none is pending after it.
+/// [`REFERRAL_REFUSE`], `data[1]` a ticket and no cap: the referral ends
+/// refused and its launcher's signal is signalled; reply `SUCCESS`, or
+/// `NOT_FOUND` for a ticket that is not pending. [`REFERRAL_WATCH`],
+/// `data[1]` zero and cap[0] the leader's signal, a capability with the
+/// notify right to a Notification of the leader's: the view service keeps it
+/// for the session's life, in place of an earlier one, and signals it, bit 0,
+/// each time it queues a referral, and at once when one is pending; reply
+/// `SUCCESS`. Before the verb is answered, every pending ticket past its
+/// timeout ends timed out. `INVALID_ARGUMENT` for a request
+/// [`decode_referrals`] refuses or a signal that is not a Notification with
+/// the notify right, `NOT_INIT` before [`INIT`]. The view service deletes a
+/// signal it does not keep. Specified in
+/// `services/viewd/docs/ipc-interface.md` § `REFERRALS`.
+pub const REFERRALS: u64 = 7;
+/// Read the end of a referred launch, from a job badge ([`JOB`] carrying
+/// [`JOB_RIGHT_LAUNCH`]) of the job and the view whose launch was referred.
+///
+/// Request ([`TicketRequest`]): `data[0]` the ticket a [`LAUNCH_VIEW`]
+/// answered `PENDING` with; cap[0], when present, the launcher's signal, a
+/// capability with the notify right to a Notification of the launcher's.
+/// Reply `PENDING` while the ticket is pending, the signal kept in place of
+/// an earlier one and signalled, bit 0, when the ticket ends;
+/// `REFERRAL_REFUSED` or `REFERRAL_TIMED_OUT` once it ended, which releases
+/// the ticket. `INVALID_ARGUMENT` for a signal that is not a Notification
+/// with the notify right, `NOT_INIT` before [`INIT`], `STALE_JOB` for a
+/// badge whose job or view has ended, `NOT_FOUND` for a ticket the badge's
+/// job and view do not hold. The view service deletes the signal on every
+/// path but a pending ticket's. Specified in
+/// `services/viewd/docs/ipc-interface.md` § `TICKET`.
+pub const TICKET: u64 = 8;
+
+/// [`REFERRALS`] verb: read the first pending referral after a ticket.
+pub const REFERRAL_NEXT: u64 = 0;
+/// [`REFERRALS`] verb: refuse a pending referral.
+pub const REFERRAL_REFUSE: u64 = 1;
+/// [`REFERRALS`] verb: keep the leader's signal.
+pub const REFERRAL_WATCH: u64 = 2;
+
+/// [`ReferralAnswer`] entry bit: `/apps`.
+pub const REFERRED_APPS: u64 = 1 << 0;
+/// [`ReferralAnswer`] entry bit: `/commands`.
+pub const REFERRED_COMMANDS: u64 = 1 << 1;
+/// [`ReferralAnswer`] entry bit: `/files`.
+pub const REFERRED_FILES: u64 = 1 << 2;
+/// [`ReferralAnswer`] entry bit: `/settings/common`.
+pub const REFERRED_SETTINGS_COMMON: u64 = 1 << 3;
+/// [`ReferralAnswer`] entry bit: `/system`.
+pub const REFERRED_SYSTEM: u64 = 1 << 4;
+/// [`ReferralAnswer`] entry bit: `/programs`.
+pub const REFERRED_PROGRAMS: u64 = 1 << 5;
+/// [`ReferralAnswer`] entry bit: `/temp`.
+pub const REFERRED_TEMP: u64 = 1 << 6;
+/// [`ReferralAnswer`] entry bit: `/runtime`.
+pub const REFERRED_RUNTIME: u64 = 1 << 7;
+/// [`ReferralAnswer`] bit: `/`, the whole namespace.
+pub const REFERRED_WHOLE: u64 = 1 << 8;
+/// Every [`ReferralAnswer`] bit.
+pub const REFERRED_ALL: u64 = (1 << 9) - 1;
+
+/// The most tickets one job holds, pending or ended and unread: a
+/// [`LAUNCH_VIEW`] that would be referred past it is refused
+/// `REFERRALS_FULL` (`docs/limits.md`).
+pub const REFERRALS_PER_JOB: usize = 4;
+/// Milliseconds a referral stays pending before it ends timed out: a
+/// launcher waits on its signal ([`TICKET`]) at most this long after
+/// `PENDING`, then reads the end (`docs/limits.md`).
+pub const REFERRAL_TIMEOUT_MS: u64 = 5000;
+
+/// The bit the view service sends a launcher's signal ([`TICKET`]) when its
+/// ticket ends, and the leader's ([`REFERRAL_WATCH`]) when a referral is
+/// queued.
+pub const REFERRAL_SIGNALLED: u64 = 1 << 0;
 
 /// [`INIT`] flag: the view holds a read-only `/system` (the operator option,
 /// `docs/filesystem-layout.md` § Session view).
@@ -295,12 +377,17 @@ pub const RESOLVE_APP_MAX_WORDS: usize =
 /// The data words of a [`RESOLVE_COMMAND`] reply at its longest: the flags
 /// and the app block.
 pub const RESOLVE_REPLY_MAX_WORDS: usize = 1 + APP_TARGET_MAX_WORDS;
+/// The data words of a [`ReferralAnswer`] at its longest: the ticket, the
+/// two masks, and the identifier's and the entry's name blocks.
+pub const REFERRAL_REPLY_MAX_WORDS: usize =
+    5 + CREATE_APP_IDENTIFIER_MAX.div_ceil(8) + CREATE_APP_ENTRY_MAX.div_ceil(8);
 
 const _: () = core::assert!(
     INIT_MAX_WORDS <= MSG_DATA_WORDS_MAX
         && RESOLVE_MAX_WORDS <= MSG_DATA_WORDS_MAX
         && RESOLVE_APP_MAX_WORDS <= MSG_DATA_WORDS_MAX
         && RESOLVE_REPLY_MAX_WORDS <= MSG_DATA_WORDS_MAX
+        && REFERRAL_REPLY_MAX_WORDS <= MSG_DATA_WORDS_MAX
         && PATHS_MAX_WORDS <= MSG_DATA_WORDS_MAX
         && ADOPT_MAX_WORDS <= MSG_DATA_WORDS_MAX
         && CWD_PATH_MAX >= SESSION_PATH_MAX
@@ -344,6 +431,10 @@ pub enum ViewOp
     LaunchView,
     /// [`ADOPT_LEADER`].
     AdoptLeader,
+    /// [`REFERRALS`].
+    Referrals,
+    /// [`TICKET`].
+    Ticket,
 }
 
 impl ViewOp
@@ -361,7 +452,9 @@ impl ViewOp
             | Self::ResolveApp
             | Self::JobBadge
             | Self::LaunchView
-            | Self::AdoptLeader => Endpoint::Request,
+            | Self::AdoptLeader
+            | Self::Referrals
+            | Self::Ticket => Endpoint::Request,
         }
     }
 }
@@ -390,7 +483,7 @@ const fn node(op: ViewOp, opcode: u64, mask: u64, words: Count) -> Row<ViewOp>
 
 /// The rows of [`TABLE`]. A node cap's rights are the namespace protocol's,
 /// which `namespace_protocol` checks itself, so no row asks for a right.
-const ROWS: [Row<ViewOp>; 10] = [
+const ROWS: [Row<ViewOp>; 12] = [
     node(ViewOp::Lookup, ns_labels::NS_LOOKUP, WALK_MASK, WALK_WORDS),
     node(
         ViewOp::Stat,
@@ -464,6 +557,24 @@ const ROWS: [Row<ViewOp>; 10] = [
         words: Count::between(2, ADOPT_MAX_WORDS as u8),
         caps: Count::between(1, 2),
     },
+    Row {
+        op: ViewOp::Referrals,
+        opcode: REFERRALS,
+        mask: WHOLE_LABEL,
+        kind: RESOLVER,
+        rights: Need::Every(RESOLVER_RIGHT_JOBS),
+        words: Count::exactly(2),
+        caps: Count::between(0, 1),
+    },
+    Row {
+        op: ViewOp::Ticket,
+        opcode: TICKET,
+        mask: WHOLE_LABEL,
+        kind: JOB,
+        rights: Need::Every(JOB_RIGHT_LAUNCH),
+        words: Count::exactly(1),
+        caps: Count::between(0, 1),
+    },
 ];
 
 /// The table the view service checks every request on both its endpoints
@@ -471,7 +582,7 @@ const ROWS: [Row<ViewOp>; 10] = [
 pub const TABLE: Table<ViewOp, BadgeLayout> = Table::new(&ROWS);
 
 /// Every label of [`TABLE`].
-pub const LABELS: [u64; 10] = [
+pub const LABELS: [u64; 12] = [
     ns_labels::NS_LOOKUP,
     ns_labels::NS_STAT,
     ns_labels::NS_READDIR,
@@ -482,6 +593,8 @@ pub const LABELS: [u64; 10] = [
     JOB_BADGE,
     LAUNCH_VIEW,
     ADOPT_LEADER,
+    REFERRALS,
+    TICKET,
 ];
 
 const _: () = core::assert!(
@@ -1176,6 +1289,228 @@ pub fn adopt_leader_message(
     Some(msg)
 }
 
+/// A [`REFERRALS`] request, as [`decode_referrals`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReferralsRequest
+{
+    /// [`REFERRAL_NEXT`]: the first pending referral after the ticket
+    /// `after`.
+    Next
+    {
+        /// The ticket after which to read; 0 for the first.
+        after: u64,
+    },
+    /// [`REFERRAL_REFUSE`]: refuse the pending referral `ticket`.
+    Refuse
+    {
+        /// The ticket.
+        ticket: u64,
+    },
+    /// [`REFERRAL_WATCH`]: keep `signal`, the leader's.
+    Watch
+    {
+        /// The leader's signal, the request's cap[0].
+        signal: u64,
+    },
+}
+
+/// Read a [`REFERRALS`] request the gate admitted.
+///
+/// # Errors
+///
+/// `viewd_errors::INVALID_ARGUMENT` for an unknown verb, a cap on
+/// [`REFERRAL_NEXT`] or [`REFERRAL_REFUSE`], or a [`REFERRAL_WATCH`]
+/// without one or with a `data[1]` other than zero. The caller deletes the
+/// request's caps on a refusal.
+pub fn decode_referrals(admitted: &Admitted<'_, ViewOp>) -> Result<ReferralsRequest, u64>
+{
+    let argument = admitted.word(1);
+    match (admitted.word(0), admitted.caps())
+    {
+        (REFERRAL_NEXT, []) => Ok(ReferralsRequest::Next { after: argument }),
+        (REFERRAL_REFUSE, []) => Ok(ReferralsRequest::Refuse { ticket: argument }),
+        (REFERRAL_WATCH, &[signal]) if argument == 0 => Ok(ReferralsRequest::Watch { signal }),
+        _ => Err(viewd_errors::INVALID_ARGUMENT),
+    }
+}
+
+/// The message of the [`REFERRALS`] request `request`: [`decode_referrals`]
+/// reads it back as `request`.
+#[must_use]
+pub fn referrals_message(request: ReferralsRequest) -> IpcMessage
+{
+    let (verb, argument, signal) = match request
+    {
+        ReferralsRequest::Next { after } => (REFERRAL_NEXT, after, None),
+        ReferralsRequest::Refuse { ticket } => (REFERRAL_REFUSE, ticket, None),
+        ReferralsRequest::Watch { signal } => (REFERRAL_WATCH, 0, Some(signal)),
+    };
+    let mut msg = IpcMessage::builder(REFERRALS)
+        .word(0, verb)
+        .word(1, argument)
+        .build();
+    if let Some(signal) = signal
+    {
+        msg.replace_caps(&[signal]);
+    }
+    msg
+}
+
+/// A [`TICKET`] request, as [`decode_ticket`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TicketRequest
+{
+    /// The ticket.
+    pub ticket: u64,
+    /// The launcher's signal, the request's cap[0], when it carries one.
+    pub signal: Option<u64>,
+}
+
+/// Read a [`TICKET`] request the gate admitted: its one word and at most
+/// one cap, which the gate checked, are every request.
+#[must_use]
+pub fn decode_ticket(admitted: &Admitted<'_, ViewOp>) -> TicketRequest
+{
+    TicketRequest {
+        ticket: admitted.word(0),
+        signal: admitted.caps().first().copied(),
+    }
+}
+
+/// The message of the [`TICKET`] request `request`: [`decode_ticket`]
+/// reads it back as `request`.
+#[must_use]
+pub fn ticket_message(request: TicketRequest) -> IpcMessage
+{
+    let mut msg = IpcMessage::builder(TICKET).word(0, request.ticket).build();
+    if let Some(signal) = request.signal
+    {
+        msg.replace_caps(&[signal]);
+    }
+    msg
+}
+
+/// The `PENDING` reply of a [`LAUNCH_VIEW`] referred under `ticket`.
+#[must_use]
+pub fn pending_reply(ticket: u64) -> IpcMessage
+{
+    IpcMessage::builder(viewd_errors::PENDING)
+        .word(0, ticket)
+        .build()
+}
+
+/// The ticket of a [`LAUNCH_VIEW`] reply [`pending_reply`] builds:
+/// `PENDING`, one word, a ticket other than zero, and no cap; `None` for
+/// any other reply.
+#[must_use]
+pub fn pending_ticket(reply: &IpcMessage) -> Option<u64>
+{
+    let ticket = reply.word(0);
+    (reply.label == viewd_errors::PENDING
+        && reply.word_count() == 1
+        && reply.caps().is_empty()
+        && ticket != 0)
+        .then_some(ticket)
+}
+
+/// A referral, as a [`REFERRAL_NEXT`] reply carries it: its ticket, the
+/// entries referred at each access, as `REFERRED_*` bits, and the launched
+/// child's app and entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReferralAnswer<'a>
+{
+    /// The ticket, never zero.
+    pub ticket: u64,
+    /// The entries referred read-write.
+    pub read_write: u64,
+    /// The entries referred read-only, none of them in [`Self::read_write`].
+    pub read_only: u64,
+    /// The child's app's identifier.
+    pub identifier: &'a [u8],
+    /// The child's entry's name.
+    pub entry: &'a [u8],
+}
+
+impl<'a> ReferralAnswer<'a>
+{
+    /// Whether the answer is one a reply carries: a ticket other than zero,
+    /// masks of [`REFERRED_ALL`] bits that share none and are not both
+    /// empty, an identifier of 1 to `CREATE_APP_IDENTIFIER_MAX` bytes and an
+    /// entry name of 1 to `CREATE_APP_ENTRY_MAX`.
+    #[must_use]
+    pub fn is_valid(&self) -> bool
+    {
+        let held = self.read_write | self.read_only;
+        self.ticket != 0
+            && held != 0
+            && held & !REFERRED_ALL == 0
+            && self.read_write & self.read_only == 0
+            && !self.identifier.is_empty()
+            && self.identifier.len() <= CREATE_APP_IDENTIFIER_MAX
+            && !self.entry.is_empty()
+            && self.entry.len() <= CREATE_APP_ENTRY_MAX
+    }
+
+    /// The `SUCCESS` reply carrying the answer: `data[0]` the ticket,
+    /// `data[1]` and `data[2]` the read-write and read-only masks, then the
+    /// identifier's and the entry's name blocks, and no cap; `None` for an
+    /// answer that is not valid ([`Self::is_valid`]).
+    #[must_use]
+    #[expect(
+        clippy::large_stack_frames,
+        reason = "the builder's moves between its steps hold several copies of the message (568 B \
+                  each) at once; on the view service's request thread's stack or a host test's"
+    )]
+    pub fn reply(&self) -> Option<IpcMessage>
+    {
+        if !self.is_valid()
+        {
+            return None;
+        }
+        let at = 4usize.saturating_add(self.identifier.len().div_ceil(8));
+        Some(
+            IpcMessage::builder(viewd_errors::SUCCESS)
+                .word(0, self.ticket)
+                .word(1, self.read_write)
+                .word(2, self.read_only)
+                .word(3, self.identifier.len() as u64)
+                .bytes(4, self.identifier)
+                .word(at, self.entry.len() as u64)
+                .bytes(at.saturating_add(1), self.entry)
+                .build(),
+        )
+    }
+
+    /// The answer a [`REFERRAL_NEXT`] reply carries: `SUCCESS`, laid out as
+    /// [`Self::reply`] builds it, names zero-padded, nothing after the
+    /// entry's block, and no cap; `None` for any other reply.
+    #[must_use]
+    pub fn from_reply(reply: &'a IpcMessage) -> Option<Self>
+    {
+        if reply.label != viewd_errors::SUCCESS || !reply.caps().is_empty()
+        {
+            return None;
+        }
+        let (identifier, entry) = crate::procmgr_labels::entry_names(reply, 3)?;
+        let entry_at = 4usize.saturating_add(identifier.len().div_ceil(8));
+        let end = entry_at
+            .saturating_add(1)
+            .saturating_add(entry.len().div_ceil(8));
+        let answer = Self {
+            ticket: reply.word(0),
+            read_write: reply.word(1),
+            read_only: reply.word(2),
+            identifier,
+            entry,
+        };
+        (answer.is_valid()
+            && reply.word_count() == end
+            && padding_is_zero(reply, 3, identifier.len())
+            && padding_is_zero(reply, entry_at, entry.len()))
+        .then_some(answer)
+    }
+}
+
 /// Whether the name block of `len` bytes at word `at` of `msg` is zero
 /// from the end of the name to the end of its last word.
 fn padding_is_zero(msg: &IpcMessage, at: usize, len: usize) -> bool
@@ -1202,7 +1537,9 @@ mod proofs
     //! identifier of up to two words and an entry name of one byte, passes
     //! the 12 GiB memory limit. The in-place harness proves every `INIT` and
     //! `RESOLVE_APP` the decoders read, and the properties' fuzz target and
-    //! the host tests check the round trips.
+    //! the host tests check the round trips. A `ReferralAnswer`'s round trip
+    //! (`crate::property::viewd_referral_answer_round_trip_holds`) is proven
+    //! on names of one word.
     //!
     //! The gate's decision on the whole table is
     //! `crate::property::request_gate_holds`'s; the decoders are proven on four
@@ -1227,7 +1564,10 @@ mod proofs
         Table::new(ROWS.split_at(JOB_ROWS + 1).1.split_at(1).0);
 
     /// The adopt row of [`super::TABLE`]: `ADOPT_LEADER`.
-    const ADOPT: Table<ViewOp, BadgeLayout> = Table::new(ROWS.split_at(ADOPT_ROW).1);
+    const ADOPT: Table<ViewOp, BadgeLayout> = Table::new(ROWS.split_at(ADOPT_ROW).1.split_at(1).0);
+
+    /// The referral rows of [`super::TABLE`]: `REFERRALS` and `TICKET`.
+    const REFERRAL: Table<ViewOp, BadgeLayout> = Table::new(ROWS.split_at(REFERRAL_ROWS).1);
 
     /// The index of [`super::TABLE`]'s first job row.
     const JOB_ROWS: usize = 7;
@@ -1235,10 +1575,16 @@ mod proofs
     const _: () = assert!(ROWS[JOB_ROWS + 1].opcode == super::LAUNCH_VIEW);
     const _: () = assert!(JOB_ROWS + 2 == ADOPT_ROW);
 
-    /// The index of [`super::TABLE`]'s `ADOPT_LEADER` row, its last.
+    /// The index of [`super::TABLE`]'s `ADOPT_LEADER` row.
     const ADOPT_ROW: usize = 9;
     const _: () = assert!(ROWS[ADOPT_ROW].opcode == super::ADOPT_LEADER);
-    const _: () = assert!(ROWS.len() == ADOPT_ROW + 1);
+
+    /// The index of [`super::TABLE`]'s `REFERRALS` row; the `TICKET` row,
+    /// the last, follows it.
+    const REFERRAL_ROWS: usize = ADOPT_ROW + 1;
+    const _: () = assert!(ROWS[REFERRAL_ROWS].opcode == super::REFERRALS);
+    const _: () = assert!(ROWS[REFERRAL_ROWS + 1].opcode == super::TICKET);
+    const _: () = assert!(ROWS.len() == REFERRAL_ROWS + 2);
 
     /// Every label, badge, capability set and request of up to 6 data words is
     /// decided by [`super::TABLE`]'s first check that fails, its badge
@@ -1246,7 +1592,7 @@ mod proofs
     /// its reply the refusal's (`property::request_gate_holds`). The longest
     /// loop is the byte compare of the admitted request's 6 data words with
     /// the message's, 48 bytes, so an unwind bound of 50 covers it and the
-    /// search of the 10 rows and the walks of the capabilities.
+    /// search of the 12 rows and the walks of the capabilities.
     #[kani::proof]
     #[kani::unwind(50)]
     fn every_request_is_decided_by_the_first_failing_check()
@@ -1325,6 +1671,47 @@ mod proofs
     {
         let msg = property::any_message::<8>();
         property::viewd_requests_hold_on(&ADOPT, &msg, kani::any(), property::VIEW_READS_ADOPT);
+    }
+
+    /// Any request of up to two words, on any label and badge, that
+    /// [`REFERRAL`] admits, as [`super::TABLE`] does, is read in place or
+    /// refused with `INVALID_ARGUMENT`: two words are the most either row
+    /// admits, so they reach every verb, argument and cap count. The longest
+    /// loop is the harness's fill of the 2 words, so an unwind bound of 4
+    /// covers it and the search of the 2 rows.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn every_referral_request_is_read_in_place()
+    {
+        let msg = property::any_message::<2>();
+        property::viewd_requests_hold_on(
+            &REFERRAL,
+            &msg,
+            kani::any(),
+            property::VIEW_READS_REFERRALS,
+        );
+    }
+
+    /// Any [`super::ReferralAnswer`] of an identifier and an entry name of up
+    /// to 8 bytes each is built exactly when it is valid, and its reply read
+    /// back as it was built: one word a name, as the harnesses of `INIT` and
+    /// `RESOLVE_APP` stop short of two-word names past the memory limit; the
+    /// fuzz target and the host tests check longer names. The longest loop is
+    /// the comparison of a word's 8 bytes, so an unwind bound of 10 covers it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_referral_answer_is_read_back_as_it_was_built()
+    {
+        let identifier: [u8; 8] = kani::any();
+        let entry: [u8; 8] = kani::any();
+        let (id_len, entry_len): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(id_len <= identifier.len() && entry_len <= entry.len());
+        property::viewd_referral_answer_round_trip_holds(
+            kani::any(),
+            (kani::any(), kani::any()),
+            &identifier[..id_len],
+            &entry[..entry_len],
+        );
     }
 
     /// Any `RESOLVE_COMMAND` name of up to 17 bytes is built exactly when it
@@ -1884,5 +2271,191 @@ mod tests
             InitAnswer::from_reply(&IpcMessage::new(viewd_errors::SUCCESS)),
             None
         );
+    }
+
+    // Defect caught: REFERRALS served on a resolver without the jobs right (a
+    // launcher reading or refusing the leader's referrals) or on a job badge;
+    // TICKET served on a resolver or a badge without the right to launch; a
+    // request of either with words or caps past the row's.
+    #[test]
+    fn the_referral_rows_need_their_kinds_and_rights()
+    {
+        let next = referrals_message(ReferralsRequest::Next { after: 0 });
+        assert_eq!(admit(&next, LEADER_RESOLVER_BADGE), Ok(ViewOp::Referrals));
+        assert_eq!(admit(&next, RESOLVER_BADGE), Err(Refusal::MissingRight));
+        let launcher = |rights| crate::badge::Badge::with_identity_bits(JOB, rights, 7).raw();
+        assert_eq!(
+            admit(&next, launcher(JOB_RIGHT_LAUNCH)),
+            Err(Refusal::WrongKind)
+        );
+        let ticket = ticket_message(TicketRequest {
+            ticket: 3,
+            signal: Some(9),
+        });
+        assert_eq!(
+            admit(&ticket, launcher(JOB_RIGHT_LAUNCH)),
+            Ok(ViewOp::Ticket)
+        );
+        assert_eq!(
+            admit(&ticket, launcher(JOB_RIGHT_LEADER)),
+            Err(Refusal::MissingRight)
+        );
+        assert_eq!(
+            admit(&ticket, LEADER_RESOLVER_BADGE),
+            Err(Refusal::WrongKind)
+        );
+        let mut two_caps = ticket;
+        two_caps.replace_caps(&[9, 10]);
+        assert_eq!(
+            admit(&two_caps, launcher(JOB_RIGHT_LAUNCH)),
+            Err(Refusal::CapCount)
+        );
+        let long = IpcMessage::builder(TICKET).word(0, 3).word(1, 0).build();
+        assert_eq!(
+            admit(&long, launcher(JOB_RIGHT_LAUNCH)),
+            Err(Refusal::WordCount)
+        );
+        let short = IpcMessage::builder(REFERRALS)
+            .word(0, REFERRAL_NEXT)
+            .build();
+        assert_eq!(
+            admit(&short, LEADER_RESOLVER_BADGE),
+            Err(Refusal::WordCount)
+        );
+    }
+
+    /// The [`REFERRALS`] request `msg` reads on the leader's resolver.
+    fn referrals_read(msg: &IpcMessage) -> Result<ReferralsRequest, u64>
+    {
+        let msg = IpcMessage {
+            badge: LEADER_RESOLVER_BADGE,
+            ..*msg
+        };
+        let admitted = crate::gate::gate_with(&TABLE, &msg, |_| {}).unwrap();
+        decode_referrals(&admitted)
+    }
+
+    // Defect caught: a REFERRALS verb read as another, a WATCH that loses its
+    // signal or takes none, a NEXT or REFUSE that carries a cap the view
+    // service would never delete, or an unknown verb served.
+    #[test]
+    fn a_referrals_request_reads_back_as_built_and_refuses_the_rest()
+    {
+        for request in [
+            ReferralsRequest::Next { after: 0 },
+            ReferralsRequest::Next { after: u64::MAX },
+            ReferralsRequest::Refuse { ticket: 4 },
+            ReferralsRequest::Watch { signal: 9 },
+        ]
+        {
+            assert_eq!(referrals_read(&referrals_message(request)), Ok(request));
+        }
+        let refused = |verb: u64, argument: u64, caps: &[u64]| {
+            let mut msg = IpcMessage::builder(REFERRALS)
+                .word(0, verb)
+                .word(1, argument)
+                .build();
+            msg.replace_caps(caps);
+            referrals_read(&msg)
+        };
+        let invalid = Err(viewd_errors::INVALID_ARGUMENT);
+        assert_eq!(refused(REFERRAL_NEXT, 0, &[9]), invalid);
+        assert_eq!(refused(REFERRAL_REFUSE, 1, &[9]), invalid);
+        assert_eq!(refused(REFERRAL_WATCH, 0, &[]), invalid);
+        assert_eq!(refused(REFERRAL_WATCH, 1, &[9]), invalid);
+        assert_eq!(refused(3, 0, &[]), invalid);
+    }
+
+    // Defect caught: a TICKET whose ticket or signal is lost or invented.
+    #[test]
+    fn a_ticket_request_reads_back_as_built()
+    {
+        let launcher = crate::badge::Badge::with_identity_bits(JOB, JOB_RIGHT_LAUNCH, 7).raw();
+        for request in [
+            TicketRequest {
+                ticket: 1,
+                signal: None,
+            },
+            TicketRequest {
+                ticket: u64::MAX,
+                signal: Some(9),
+            },
+        ]
+        {
+            let msg = IpcMessage {
+                badge: launcher,
+                ..ticket_message(request)
+            };
+            let admitted = crate::gate::gate_with(&TABLE, &msg, |_| {}).unwrap();
+            assert_eq!(decode_ticket(&admitted), request);
+        }
+    }
+
+    // Defect caught: a referral answer read with its masks swapped or its
+    // names cut, one built with no entry, overlapping masks, an unknown bit
+    // or ticket zero, or a reply read with a cap, a word past the entry or a
+    // padding byte set; a pending reply read with another label or ticket 0.
+    #[test]
+    fn a_referral_answer_reads_back_and_refuses_the_rest()
+    {
+        let answer = ReferralAnswer {
+            ticket: 5,
+            read_write: REFERRED_FILES,
+            read_only: REFERRED_WHOLE | REFERRED_TEMP,
+            identifier: b"org.example.app",
+            entry: b"main",
+        };
+        let reply = answer.reply().unwrap();
+        assert_eq!(ReferralAnswer::from_reply(&reply), Some(answer));
+        for bad in [
+            ReferralAnswer {
+                ticket: 0,
+                ..answer
+            },
+            ReferralAnswer {
+                read_write: 0,
+                read_only: 0,
+                ..answer
+            },
+            ReferralAnswer {
+                read_only: REFERRED_FILES,
+                ..answer
+            },
+            ReferralAnswer {
+                read_write: REFERRED_ALL + 1,
+                ..answer
+            },
+            ReferralAnswer {
+                identifier: b"",
+                ..answer
+            },
+            ReferralAnswer {
+                entry: b"",
+                ..answer
+            },
+        ]
+        {
+            assert!(bad.reply().is_none(), "{bad:?}");
+        }
+        let mut with_cap = reply;
+        with_cap.replace_caps(&[3]);
+        assert_eq!(ReferralAnswer::from_reply(&with_cap), None);
+        let words = reply.words();
+        let longer = IpcMessage::builder(viewd_errors::SUCCESS)
+            .words(0, words)
+            .word(words.len(), 0)
+            .build();
+        assert_eq!(ReferralAnswer::from_reply(&longer), None);
+        let padded = IpcMessage::builder(viewd_errors::SUCCESS)
+            .words(0, words)
+            .word(5, words[5] | (1 << 56))
+            .build();
+        assert_eq!(ReferralAnswer::from_reply(&padded), None);
+        assert_eq!(pending_ticket(&pending_reply(7)), Some(7));
+        assert_eq!(pending_ticket(&pending_reply(0)), None);
+        let refused = IpcMessage::builder(viewd_errors::REFERRALS_FULL)
+            .word(0, 7)
+            .build();
+        assert_eq!(pending_ticket(&refused), None);
     }
 }

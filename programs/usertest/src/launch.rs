@@ -6,10 +6,13 @@
 //! The launch checks: usertest, the leader of its session, launches the
 //! programs set's launch apps (`test.seraph.asks.*`, `test.seraph.declares.*`)
 //! through the view service and checks each child's view, then the refusals
-//! of a launch and of a job.
+//! of a launch and of a job, then the referrals of a launch beyond its job's
+//! ceiling, which usertest answers as the leader.
 //! The cases follow programs/usertest/README.md § Launch views.
 
-use ipc::viewd_labels::{self, Paths, ResolveAnswer};
+use ipc::viewd_labels::{
+    self, Paths, ReferralAnswer, ReferralsRequest, ResolveAnswer, TicketRequest,
+};
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, procmgr_process_state, viewd_errors};
 use std::os::seraph::process::{ArgvEnvCap, ChildExt};
 use std::os::seraph::{current_ipc_buf, startup_info};
@@ -224,20 +227,13 @@ struct Refusal
 const REFUSAL_CEILING: [&str; 1] = ["/temp"];
 
 /// The refusals of an app's launch, in order.
-const REFUSALS: [Refusal; 9] = [
+const REFUSALS: [Refusal; 8] = [
     Refusal {
         what: "launch refused: not asked",
         identifier: "test.seraph.asks.none",
         paths: &["/files"],
         cwd: None,
         code: viewd_errors::NOT_ASKED,
-    },
-    Refusal {
-        what: "launch refused: beyond the ceiling",
-        identifier: "test.seraph.asks.files",
-        paths: &["/files"],
-        cwd: None,
-        code: viewd_errors::BEYOND_CEILING,
     },
     Refusal {
         what: "launch refused: unknown path",
@@ -317,7 +313,9 @@ pub fn check() -> usize
             .saturating_add(extra)
             .saturating_add(report(&what, verdict));
     }
-    failed.saturating_add(check_refusals(resolver))
+    failed
+        .saturating_add(check_refusals(resolver))
+        .saturating_add(check_referrals(resolver))
 }
 
 /// The paths `names` spell, as `ipc` takes them.
@@ -792,4 +790,234 @@ fn unknown_job_path(resolver: u64) -> Result<(), String>
             Err("a job badge was made".to_string())
         }
     }
+}
+
+/// The launch app the referral checks launch: its entry, `files`, asks
+/// `files`, which a job of the ceiling [`REFUSAL_CEILING`] does not hold.
+const REFERRED_APP: &str = "test.seraph.asks.files";
+
+/// How long a check waits for a signal the view service sends at once.
+const SIGNAL_WAIT_MS: u64 = 2000;
+
+/// The referrals: a job of the ceiling [`REFUSAL_CEILING`] launches
+/// [`REFERRED_APP`] naming `/files` again and again, and usertest, the
+/// leader, answers on its resolver.
+fn check_referrals(resolver: u64) -> usize
+{
+    let setup = paths_of(&REFUSAL_CEILING).and_then(|ceiling| {
+        let job = job_badge(resolver, &ceiling)?
+            .map_err(|code| format!("JOB_BADGE replied {code:#x}"))?;
+        match (notification(), notification())
+        {
+            (Some(leader), Some(launcher)) => Ok((job, leader, launcher)),
+            (leader, launcher) =>
+            {
+                for cap in [Some(job), leader, launcher].into_iter().flatten()
+                {
+                    let _ = syscall::cap_delete(cap);
+                }
+                Err("a Notification was not made".to_string())
+            }
+        }
+    });
+    let (job, leader, launcher) = match setup
+    {
+        Ok(setup) => setup,
+        Err(reason) => return report("referral: the job and the signals", Err(reason)),
+    };
+    let mut children = Vec::new();
+    let mut failed = report(
+        "referral: the leader reads and refuses a launch beyond the ceiling",
+        refused_referral(resolver, job, (leader, launcher), &mut children),
+    );
+    let (quota, timeout) = queued_referrals(resolver, job, launcher, &mut children);
+    failed = failed
+        .saturating_add(report("referral: a job past its ticket quota", quota))
+        .saturating_add(report(
+            "referral: an unanswered referral times out",
+            timeout,
+        ));
+    for handle in children
+    {
+        destroy(handle);
+    }
+    for cap in [job, leader, launcher]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    failed
+}
+
+/// A new Notification, at every right.
+fn notification() -> Option<u64>
+{
+    std::os::seraph::object_slab_retype(std::os::seraph::NOTIFICATION_RETYPE_BYTES, |slab| {
+        syscall::cap_create_notification(slab).ok()
+    })
+}
+
+/// A copy of `notification` that signals it alone.
+fn signal_of(notification: u64) -> Result<u64, String>
+{
+    syscall::cap_derive(notification, syscall::RIGHTS_NTF_NOTIFY)
+        .map_err(|e| format!("copying a signal failed ({e})"))
+}
+
+/// Whether the view service signalled `notification` within
+/// [`SIGNAL_WAIT_MS`].
+fn signalled(notification: u64, whose: &str) -> Result<(), String>
+{
+    match syscall::notification_wait_timeout(notification, SIGNAL_WAIT_MS)
+    {
+        Ok(bits) if bits & viewd_labels::REFERRAL_SIGNALLED != 0 => Ok(()),
+        Ok(bits) => Err(format!("{whose}'s signal carried {bits:#x}")),
+        Err(e) => Err(format!("waiting on {whose}'s signal failed ({e})")),
+    }
+}
+
+/// Create a child of [`REFERRED_APP`], kept in `children`, and launch it
+/// into `job` naming `/files`: the ticket of the `PENDING` the view service
+/// answers.
+fn refer(resolver: u64, job: u64, children: &mut Vec<u64>) -> Result<u64, String>
+{
+    let paths = paths_of(&["/files"])?;
+    let handle = create_app(resolver, REFERRED_APP, &["view"])?;
+    children.push(handle);
+    let copy = syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND_GRANT)
+        .map_err(|e| format!("copying the launcher handle failed ({e})"))?;
+    let Some(msg) = viewd_labels::launch_view_message(&paths, None, copy)
+    else
+    {
+        let _ = syscall::cap_delete(copy);
+        return Err("the launch does not encode".to_string());
+    };
+    let reply = ipc_call(job, &msg, "LAUNCH_VIEW")?;
+    delete_caps(&reply);
+    viewd_labels::pending_ticket(&reply)
+        .ok_or_else(|| format!("LAUNCH_VIEW replied {:#x}, not a ticket", reply.label))
+}
+
+/// Send `REFERRALS` `request` on `resolver`: the reply.
+fn referrals(resolver: u64, request: ReferralsRequest) -> Result<IpcMessage, String>
+{
+    ipc_call(
+        resolver,
+        &viewd_labels::referrals_message(request),
+        "REFERRALS",
+    )
+}
+
+/// Send `TICKET` of `ticket` on `job`, with a signal of `notification`
+/// when it names one: the code the view service answers.
+fn ticket(job: u64, ticket: u64, notification: Option<u64>) -> Result<u64, String>
+{
+    let signal = notification.map(signal_of).transpose()?;
+    let reply = ipc_call(
+        job,
+        &viewd_labels::ticket_message(TicketRequest { ticket, signal }),
+        "TICKET",
+    )?;
+    delete_caps(&reply);
+    Ok(reply.label)
+}
+
+/// The leader watches its referrals with `leader`'s signal, is signalled
+/// for a launch beyond the ceiling, reads it, and refuses it; the launcher,
+/// which read its ticket pending with `launcher`'s signal, is signalled and
+/// reads the refusal once.
+fn refused_referral(
+    resolver: u64,
+    job: u64,
+    (leader, launcher): (u64, u64),
+    children: &mut Vec<u64>,
+) -> Result<(), String>
+{
+    let watch = referrals(
+        resolver,
+        ReferralsRequest::Watch {
+            signal: signal_of(leader)?,
+        },
+    )?;
+    expect(watch.label, viewd_errors::SUCCESS)?;
+    let referred = refer(resolver, job, children)?;
+    signalled(leader, "the leader")?;
+    let next = referrals(resolver, ReferralsRequest::Next { after: 0 })?;
+    let read = ReferralAnswer::from_reply(&next).is_some_and(|answer| {
+        answer.ticket == referred
+            && answer.read_write == viewd_labels::REFERRED_FILES
+            && answer.read_only == 0
+            && answer.identifier == REFERRED_APP.as_bytes()
+            && answer.entry == b"files"
+    });
+    if !read
+    {
+        return Err(format!(
+            "REFERRALS NEXT replied {:#x}, not the referral of {referred}",
+            next.label
+        ));
+    }
+    expect(
+        ticket(job, referred, Some(launcher))?,
+        viewd_errors::PENDING,
+    )?;
+    let refusal = referrals(resolver, ReferralsRequest::Refuse { ticket: referred })?;
+    expect(refusal.label, viewd_errors::SUCCESS)?;
+    signalled(launcher, "the launcher")?;
+    expect(ticket(job, referred, None)?, viewd_errors::REFERRAL_REFUSED)?;
+    expect(ticket(job, referred, None)?, viewd_errors::NOT_FOUND)?;
+    let again = referrals(resolver, ReferralsRequest::Refuse { ticket: referred })?;
+    expect(again.label, viewd_errors::NOT_FOUND)
+}
+
+/// Fill `job`'s quota of tickets, the first read pending with
+/// `launcher`'s signal: one more launch is refused `REFERRALS_FULL`, a
+/// ticket is not read on another job's badge, and the first, unanswered,
+/// ends timed out once its timeout has passed, signalling `launcher` as
+/// it is read. The quota's verdict, then the timeout's.
+fn queued_referrals(
+    resolver: u64,
+    job: u64,
+    launcher: u64,
+    children: &mut Vec<u64>,
+) -> (Result<(), String>, Result<(), String>)
+{
+    let first = match refer(resolver, job, children)
+    {
+        Ok(first) => first,
+        Err(reason) => return (Err(reason.clone()), Err(reason)),
+    };
+    let queued = Instant::now();
+    let quota = (|| {
+        expect(ticket(job, first, Some(launcher))?, viewd_errors::PENDING)?;
+        for _ in 1..viewd_labels::REFERRALS_PER_JOB
+        {
+            refer(resolver, job, children)?;
+        }
+        let paths = paths_of(&["/files"])?;
+        let handle = create_app(resolver, REFERRED_APP, &["view"])?;
+        children.push(handle);
+        expect(
+            launch_view(job, (&paths, None), handle)?,
+            viewd_errors::REFERRALS_FULL,
+        )?;
+        let other = job_badge(resolver, &paths_of(&REFUSAL_CEILING)?)?
+            .map_err(|code| format!("JOB_BADGE replied {code:#x}"))?;
+        let elsewhere = ticket(other, first, None);
+        let _ = syscall::cap_delete(other);
+        expect(elsewhere?, viewd_errors::NOT_FOUND)
+    })();
+    let timeout = (|| {
+        // The view service keeps no timer: the launcher waits out the
+        // timeout on its signal, then reads the end.
+        let bound = Duration::from_millis(viewd_labels::REFERRAL_TIMEOUT_MS);
+        while queued.elapsed() <= bound
+        {
+            let left = bound.saturating_sub(queued.elapsed());
+            let wait = u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1);
+            let _ = syscall::notification_wait_timeout(launcher, wait);
+        }
+        expect(ticket(job, first, None)?, viewd_errors::REFERRAL_TIMED_OUT)?;
+        signalled(launcher, "the launcher")
+    })();
+    (quota, timeout)
 }

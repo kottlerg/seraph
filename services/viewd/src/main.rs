@@ -132,8 +132,8 @@ struct Endpoints
 }
 
 /// Serve the request endpoint `request` for viewd's lifetime: `INIT`
-/// once, then `RESOLVE_COMMAND`, `RESOLVE_APP`, `ADOPT_LEADER`, `JOB_BADGE`
-/// and `LAUNCH_VIEW`. A receive that keeps failing exits viewd
+/// once, then `RESOLVE_COMMAND`, `RESOLVE_APP`, `ADOPT_LEADER`, `JOB_BADGE`,
+/// `LAUNCH_VIEW`, `REFERRALS` and `TICKET`. A receive that keeps failing exits viewd
 /// (`ipc::recv_guard`), and sessiond ends the session.
 fn serve_requests(request: u64, endpoints: Endpoints) -> !
 {
@@ -220,7 +220,14 @@ fn answer(
         {
             resolve_into(admitted, viewd, ipc_buf, reply);
         }
-        (ViewOp::JobBadge | ViewOp::LaunchView | ViewOp::AdoptLeader, None) =>
+        (
+            ViewOp::JobBadge
+            | ViewOp::LaunchView
+            | ViewOp::AdoptLeader
+            | ViewOp::Referrals
+            | ViewOp::Ticket,
+            None,
+        ) =>
         {
             delete_caps(admitted.caps());
             reply.set_status(viewd_errors::NOT_INIT);
@@ -235,14 +242,24 @@ fn answer(
         }
         (ViewOp::LaunchView, Some(viewd)) =>
         {
-            let outcome = launch::launch_view(viewd, admitted, endpoints.request, ipc_buf);
-            reply.set_status(outcome.err().unwrap_or(viewd_errors::SUCCESS));
+            match launch::launch_view(viewd, admitted, endpoints.request, ipc_buf)
+            {
+                Ok(launch::Outcome::Installed) => reply.set_status(viewd_errors::SUCCESS),
+                Ok(launch::Outcome::Referred(ticket)) => reply.set(vl::pending_reply(ticket)),
+                Err(code) => reply.set_status(code),
+            }
         }
         (ViewOp::AdoptLeader, Some(viewd)) =>
         {
             let outcome = launch::adopt_leader(viewd, admitted, ipc_buf);
             reply.set_status(outcome.err().unwrap_or(viewd_errors::SUCCESS));
         }
+        (ViewOp::Referrals, Some(viewd)) => match launch::referrals(viewd, admitted)
+        {
+            Ok(answer) => reply.set(answer),
+            Err(code) => reply.set_status(code),
+        },
+        (ViewOp::Ticket, Some(viewd)) => reply.set_status(launch::ticket(viewd, admitted)),
         // `Endpoint::Request` holds only the operations above.
         (ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward, _) =>
         {

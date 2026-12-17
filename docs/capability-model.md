@@ -1029,9 +1029,10 @@ wherever the capability went:
   wait-set membership holds its own reference on its source and is removed only through a
   capability to it, so an anchored object a process holds in a wait set is freed only once that
   process removes it before the revoke, or its wait set is freed
-  ([ipc-internals.md](../core/kernel/docs/ipc-internals.md) § Wait Set Add/Remove). A server
-  that receives on such an object through a wait set takes it out before it lets the session's
-  revoke run.
+  ([ipc-internals.md](../core/kernel/docs/ipc-internals.md) § Wait Set Add/Remove). The server
+  is told of the end only after the revoke, so it receives on such an object directly and adds
+  none to a wait set: one it adds stays allocated, with its member slot, until its wait set is
+  freed.
 - A restarted server whose session capabilities name nothing its restart loses is handed its live
   sessions' receive sides again, each a fresh receive-only copy with a fresh SEND from the parent,
   and the capabilities clients hold outlive the restart: a server session that keeps its records

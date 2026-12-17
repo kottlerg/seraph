@@ -11,6 +11,10 @@
 //! - `lists:<dir>:<n1>,<n2>,...`: `<dir>` lists exactly the names given, in
 //!   any order; an empty list is an empty directory.
 //! - `absent:<path>`: `<path>` is not found.
+//! - `unreadable:<file>`: reading `<file>` whole fails, at its open or at a
+//!   read: the view service answers `IO_ERROR` to the open of a file whose
+//!   store copy is not as long as its seal's line, and to the read of a block
+//!   whose hash is not its line's (services/viewd/docs/apps.md § Block checks).
 //! - `writable:<dir>`: a file made in `<dir>` takes 16 bytes, reads them back
 //!   and is removed.
 //! - `readonly:<dir>`: `<dir>` lists, and a file made in it is refused.
@@ -91,6 +95,7 @@ fn check(arg: &str) -> Result<(), (u8, String)>
         "cwd" => cwd(operand),
         "here" => here(operand),
         "absent" => absent(operand),
+        "unreadable" => unreadable(operand),
         "writable" => writable(operand),
         "readonly" => readonly(operand),
         _ => return Err((EXIT_USAGE, format!("no check {kind}"))),
@@ -194,6 +199,16 @@ fn absent(path: &str) -> Result<(), String>
     {
         Err(_) => Ok(()),
         Ok(_) => Err(format!("{path} is found")),
+    }
+}
+
+/// Check reading `path` whole fails.
+fn unreadable(path: &str) -> Result<(), String>
+{
+    match std::fs::read(path)
+    {
+        Err(_) => Ok(()),
+        Ok(bytes) => Err(format!("{path} is read, {} bytes", bytes.len())),
     }
 }
 

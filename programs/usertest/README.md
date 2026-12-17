@@ -149,6 +149,13 @@ child, and finds it exits 0. Every child's `/` lists `self` last. The launches, 
 - `test.seraph.declares.settings`, which declares `settings` alone, no path: `/` lists `apps`,
   `settings` and `self`, `/self` lists `bundle` and `settings`, `/self/settings` takes a file, and
   `/containers` and `/groups` are absent.
+- `test.seraph.broken`, no path, whose bundle holds `share/block`, a file with a block changed, and
+  `share/short`, a file a byte short, and in whose store directory `share/unnamed` lies, which its
+  seal does not name: `/self` lists `bundle`, reading `/self/bundle/share/block` and
+  `/self/bundle/share/short` fails, the view service answering `IO_ERROR` for the block that does
+  not check and for the file that is not as long as its line
+  ([services/viewd/docs/apps.md](../../services/viewd/docs/apps.md) § Block checks), and
+  `/self/bundle/share/unnamed` is absent.
 
 The refusals share one job whose ceiling is `/temp`, and each created child is destroyed unstarted.
 `LAUNCH_VIEW` of `test.seraph.asks.none` with `/files` is refused `NOT_ASKED`, since the caller's
@@ -160,12 +167,37 @@ declare, `NOT_DECLARED`; of `test.seraph.asks.none` with `/apps/test.seraph.abse
 caller's view does not hold, `NOT_IN_VIEW`; of `test.seraph.asks.temp` with `/temp` in the working
 directory `/files`, which its view does not hold, `CWD_ABSENT`, and in `/temp/../files`,
 `INVALID_ARGUMENT`; of `test.seraph.asks.none` in `/self/bundle`, `CWD_REFUSED`; of
-`/programs/echo`, a program of no app, `NOT_ADMITTED`; of an endpoint usertest made and never
-answers, in place of a launcher handle, `NOT_ADMITTED` within 5 s, under the 10 s the view
-service's call on it would wait; of `test.seraph.asks.none` on a copy of its launcher handle with
-Send alone, `NOT_ADMITTED`. A `JOB_BADGE` of `/nowhere` is refused
+`test.seraph.disagrees`, whose manifest disagrees with the seal's entry table,
+`MANIFEST_REFUSED`; of `/programs/echo`, a program of no app, `NOT_ADMITTED`; of an endpoint
+usertest made and never answers, in place of a launcher handle, `NOT_ADMITTED` within 5 s, under
+the 10 s the view service's call on it would wait; of `test.seraph.asks.none` on a copy of its
+launcher handle with Send alone, `NOT_ADMITTED`. A `JOB_BADGE` of `/nowhere` is refused
 `INVALID_ARGUMENT` and mints no badge. A session with no `viewd.resolver` fails the one case
 `launch: no viewd.resolver`.
+
+The nested cases (`src/inherit.rs`) have a launch view's own process create children and ask the
+view service for their views, through the job badge in its granted table (`program-modes app`'s
+`inherit`, `inherit-refused` and `launch`,
+[services/fixtures/program-modes/README.md](../../services/fixtures/program-modes/README.md)
+§ app). usertest creates each launcher with a creator endpoint it serves, receives the child's
+calls with a bound of 30 s, and answers each call for store directories with the directories of
+the apps the case names, each from its own `RESOLVE_APP`. Each case has a job of its own:
+
+- `inherit refused: the leader's badge`: `INHERIT_VIEW` on the leader's badge, with a copy of the
+  badge as the launcher, is refused `NOT_INHERITABLE`.
+- `inherit: a launch view outlives its launcher`: a child of `test.seraph.asks.files`, launched on
+  a job whose ceiling is `/files`, creates its own program `bin/files`, has the view service
+  install its own view for it (`INHERIT_VIEW`), and passes its launcher handle up without starting
+  it. Once the launcher has exited 0 and been destroyed, the grandchild starts through that handle
+  and exits 0, its view holding `/files` and the app's bundle. Then `LAUNCH_VIEW` on the leader's
+  badge is answered `STALE_JOB`, after `JOB_LAUNCHED` while the job lived, within 10 s.
+- `inherit refused: another app's child`: a child of `test.seraph.asks.none` creates the entry of
+  `test.seraph.asks.files`, and `INHERIT_VIEW` of it is refused `NOT_INHERITABLE`.
+- `launch refused: a callers = leader entry on a job badge`: the same child launches that entry
+  (`LAUNCH_VIEW`) on its job badge, and is refused `LEADER_ONLY`.
+- `launch: a nested launch`: a child of `test.seraph.asks.files`, launched with `/files`, creates
+  the entry of `test.seraph.nested`, which any caller may launch, launches it on its job badge,
+  and the grandchild's `/` lists `apps` and `self`, with `/files` absent.
 
 ---
 
@@ -177,6 +209,7 @@ programs/usertest/
 ├── README.md
 └── src/
     ├── lib.rs    # plan file parsers, tester reconciliation, run bound (host-tested)
+    ├── inherit.rs # nested launches and INHERIT_VIEW, from a launch view's process
     ├── launch.rs # launch apps started through LAUNCH_VIEW, and its refusals
     ├── main.rs   # seed bootstrap + discovery + spawn loop + summary marker
     └── tmpfs.rs  # the session's in-memory trees, sockets and FIFOs checked

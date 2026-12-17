@@ -2824,6 +2824,7 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
             .unwrap_or_default(),
         (byte(shape, 2) & 1 == 1).then_some(first),
     );
+    viewd_inherit_round_trip_holds((byte(shape, 2) & 2 == 2).then_some(first));
     viewd_adopt_round_trip_holds(first);
     rights_intersect_holds(
         u16::from_le_bytes([byte(shape, 2), byte(shape, 3)]),
@@ -2854,9 +2855,14 @@ pub(crate) const VIEW_READS_JOB_BADGE: u8 = 2;
 pub(crate) const VIEW_READS_LAUNCH: u8 = 4;
 /// [`VIEW_READS_SESSION`] for `ADOPT_LEADER`.
 pub(crate) const VIEW_READS_ADOPT: u8 = 8;
+/// [`VIEW_READS_SESSION`] for `INHERIT_VIEW`.
+pub(crate) const VIEW_READS_INHERIT: u8 = 16;
 /// Every request [`viewd_requests_hold_on`] can read back.
-pub(crate) const VIEW_READS_ALL: u8 =
-    VIEW_READS_SESSION | VIEW_READS_JOB_BADGE | VIEW_READS_LAUNCH | VIEW_READS_ADOPT;
+pub(crate) const VIEW_READS_ALL: u8 = VIEW_READS_SESSION
+    | VIEW_READS_JOB_BADGE
+    | VIEW_READS_LAUNCH
+    | VIEW_READS_ADOPT
+    | VIEW_READS_INHERIT;
 
 /// [`viewd_requests_hold`] for the requests `table`, a table of rows of
 /// [`viewd_labels::TABLE`], admits. Two rows of one kind never match one
@@ -2878,9 +2884,8 @@ pub(crate) fn viewd_requests_hold_on(
 {
     use crate::procmgr_labels::{CREATE_APP_ENTRY_MAX, CREATE_APP_IDENTIFIER_MAX};
     use crate::viewd_labels::{
-        COMMAND_NAME_MAX, INSTANCE_MAX, Paths, SET_PATH_MAX, VIEW_FLAGS, VIEW_MACHINE_SET,
-        VIEW_OWNER_IN_MEMORY, ViewOp, decode_adopt, decode_init, decode_launch, decode_paths,
-        decode_resolve, decode_resolve_app,
+        COMMAND_NAME_MAX, INSTANCE_MAX, Paths, ViewOp, decode_adopt, decode_inherit, decode_init,
+        decode_launch, decode_paths, decode_resolve, decode_resolve_app,
     };
     let sent = IpcMessage { badge, ..*msg };
     let placed_paths = |paths: &Paths<'_>, count: u64| view_paths_placed(&sent, paths, count);
@@ -2893,43 +2898,13 @@ pub(crate) fn viewd_requests_hold_on(
     let job_badge = reads & VIEW_READS_JOB_BADGE != 0;
     let launch = reads & VIEW_READS_LAUNCH != 0;
     let adopt = reads & VIEW_READS_ADOPT != 0;
+    let inherit = reads & VIEW_READS_INHERIT != 0;
     let read = match admitted.op()
     {
-        ViewOp::Init if session => decode_init(&admitted).map(|request| {
-            // With the machine set, its mark is word 2 and its handle the
-            // last cap; the owner root, if any, the cap before it.
-            let machine_set = request.flags & VIEW_MACHINE_SET != 0;
-            let caps = sent.caps();
-            let (owner, handle) = match (machine_set, caps.len())
-            {
-                (true, 4) => (caps.get(2).copied(), caps.get(3).copied()),
-                (true, _) => (None, caps.get(2).copied()),
-                (false, _) => (caps.get(2).copied(), None),
-            };
-            let machine_read = request.machine.map(|m| (m.handle, m.mark))
-                == handle.map(|handle| (handle, sent.word(2)));
-            let mut at = if machine_set { 3 } else { 2 };
-            let mut count = 0u64;
-            let mut placed = true;
-            for set in request.sets()
-            {
-                let block = view_block_at(&sent, at, SET_PATH_MAX);
-                placed &= block.is_some_and(|(name, _)| same(name, set));
-                at = block.map_or(at, |(_, next)| next);
-                count = count.saturating_add(1);
-            }
-            placed
-                && request.flags == sent.word(0)
-                && request.flags & !VIEW_FLAGS == 0
-                && count == sent.word(1)
-                && at == sent.word_count()
-                && sent.caps().first() == request.charges.first()
-                && sent.caps().get(1) == request.charges.get(1)
-                && request.owner_root == owner
-                && machine_read
-                && (machine_set || caps.len() <= 3)
-                && !(request.flags & VIEW_OWNER_IN_MEMORY != 0 && request.owner_root.is_some())
-        }),
+        ViewOp::Init if session =>
+        {
+            decode_init(&admitted).map(|request| view_init_placed(&sent, &request))
+        }
         ViewOp::Resolve if session => decode_resolve(&admitted).map(|name| {
             view_block_at(&sent, 0, COMMAND_NAME_MAX)
                 .is_some_and(|(block, next)| same(block, name) && next == sent.word_count())
@@ -2957,13 +2932,18 @@ pub(crate) fn viewd_requests_hold_on(
             view_block_at(&sent, 0, INSTANCE_MAX)
                 .is_some_and(|(block, next)| same(block, instance) && next == sent.word_count())
         }),
+        ViewOp::InheritView if inherit =>
+        {
+            decode_inherit(&admitted).map(|cwd| view_inherit_placed(&sent, cwd))
+        }
         ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward => Ok(true),
         ViewOp::Init
         | ViewOp::Resolve
         | ViewOp::ResolveApp
         | ViewOp::JobBadge
         | ViewOp::LaunchView
-        | ViewOp::AdoptLeader => Ok(false),
+        | ViewOp::AdoptLeader
+        | ViewOp::InheritView => Ok(false),
     };
     match read
     {
@@ -2996,6 +2976,48 @@ fn view_paths_placed(
     (placed && read == count, at)
 }
 
+/// Whether the `INIT` `request` read from `sent` holds its flags, its
+/// charges, its owner root and its machine set's mark and handle where
+/// `sent` places them, and its sets' name blocks from the word after the
+/// mark on, each in place, with the word after the last.
+fn view_init_placed(sent: &IpcMessage, request: &crate::viewd_labels::InitRequest<'_>) -> bool
+{
+    use crate::viewd_labels::{SET_PATH_MAX, VIEW_FLAGS, VIEW_MACHINE_SET, VIEW_OWNER_IN_MEMORY};
+    // With the machine set, its mark is word 2 and its handle the
+    // last cap; the owner root, if any, the cap before it.
+    let machine_set = request.flags & VIEW_MACHINE_SET != 0;
+    let caps = sent.caps();
+    let (owner, handle) = match (machine_set, caps.len())
+    {
+        (true, 4) => (caps.get(2).copied(), caps.get(3).copied()),
+        (true, _) => (None, caps.get(2).copied()),
+        (false, _) => (caps.get(2).copied(), None),
+    };
+    let machine_read =
+        request.machine.map(|m| (m.handle, m.mark)) == handle.map(|handle| (handle, sent.word(2)));
+    let mut at = if machine_set { 3 } else { 2 };
+    let mut count = 0u64;
+    let mut placed = true;
+    for set in request.sets()
+    {
+        let block = view_block_at(sent, at, SET_PATH_MAX);
+        placed &= block.is_some_and(|(name, _)| same(name, set));
+        at = block.map_or(at, |(_, next)| next);
+        count = count.saturating_add(1);
+    }
+    placed
+        && request.flags == sent.word(0)
+        && request.flags & !VIEW_FLAGS == 0
+        && count == sent.word(1)
+        && at == sent.word_count()
+        && sent.caps().first() == request.charges.first()
+        && sent.caps().get(1) == request.charges.get(1)
+        && request.owner_root == owner
+        && machine_read
+        && (machine_set || caps.len() <= 3)
+        && !(request.flags & VIEW_OWNER_IN_MEMORY != 0 && request.owner_root.is_some())
+}
+
 /// Whether the `LAUNCH_VIEW` `request` read from `sent` is its paths' name
 /// blocks from `data[1]` on, each in place, then its working directory's
 /// exactly when `data[0]` sets `LAUNCH_CWD`, with the word after the last.
@@ -3012,6 +3034,23 @@ fn view_launch_placed(sent: &IpcMessage, request: &crate::viewd_labels::LaunchRe
             .map(|(_, next)| next),
     };
     placed && end == Some(sent.word_count())
+}
+
+/// Whether the `INHERIT_VIEW` working directory `cwd` read from `sent` is
+/// its name block from `data[1]`, in place, exactly when `data[0]` is
+/// `LAUNCH_CWD`, with the word after it the last.
+fn view_inherit_placed(sent: &IpcMessage, cwd: Option<&[u8]>) -> bool
+{
+    use crate::viewd_labels::{CWD_PATH_MAX, LAUNCH_CWD};
+    let head = sent.word(0);
+    let end = match cwd
+    {
+        None => (head == 0).then_some(1),
+        Some(cwd) => view_block_at(sent, 1, CWD_PATH_MAX)
+            .filter(|(block, _)| head == LAUNCH_CWD && same(block, cwd))
+            .map(|(_, next)| next),
+    };
+    end == Some(sent.word_count())
 }
 
 /// A job badge of the view service's, as a [`viewd_labels::JOB_BADGE`]
@@ -3099,6 +3138,37 @@ pub(crate) fn viewd_paths_round_trip_holds(paths: &[&[u8]], cwd: Option<&[u8]>)
             })
         }),
         "a LAUNCH_VIEW was not read back as it was built"
+    );
+}
+
+/// An [`viewd_labels::INHERIT_VIEW`] naming the working directory `cwd`, if
+/// any, is built exactly when `cwd` is none or 1 to
+/// [`viewd_labels::CWD_PATH_MAX`] bytes, and one built is admitted on a job
+/// badge and read back as it was built.
+pub(crate) fn viewd_inherit_round_trip_holds(cwd: Option<&[u8]>)
+{
+    use crate::viewd_labels::{CWD_PATH_MAX, TABLE, ViewOp, decode_inherit, inherit_view_message};
+    let Some(mut inherit) = inherit_view_message(cwd, 1)
+    else
+    {
+        assert!(
+            cwd.is_some_and(|cwd| cwd.is_empty() || cwd.len() > CWD_PATH_MAX),
+            "an INHERIT_VIEW in range was not built"
+        );
+        return;
+    };
+    inherit.badge = viewd_job_badge();
+    assert!(
+        gate::gate_with(&TABLE, &inherit, |_| {}).is_ok_and(|admitted| {
+            admitted.op() == ViewOp::InheritView
+                && decode_inherit(&admitted).is_ok_and(|read| match (read, cwd)
+                {
+                    (None, None) => true,
+                    (Some(read), Some(cwd)) => same_bytes(read, cwd),
+                    _ => false,
+                })
+        }),
+        "an INHERIT_VIEW was not read back as it was built"
     );
 }
 
@@ -6553,16 +6623,16 @@ mod tests
     }
 
     // Defect caught: seeds that no longer reach the view service's INIT,
-    // RESOLVE_COMMAND, RESOLVE_APP, JOB_BADGE, LAUNCH_VIEW and ADOPT_LEADER
-    // decoders on their kinds, a node cap's row, or its answers, so the
+    // RESOLVE_COMMAND, RESOLVE_APP, JOB_BADGE, LAUNCH_VIEW, ADOPT_LEADER and
+    // INHERIT_VIEW decoders on their kinds, a node cap's row, or its answers, so the
     // search starts from no input they read.
     #[test]
     fn the_seeds_reach_the_view_service_rows_and_decoders()
     {
         use crate::viewd_labels::{
             InitAnswer, LEADER_RESOLVER_BADGE, RESOLVER_BADGE, ResolveAnswer, SESSIOND_BADGE,
-            TABLE, ViewOp, decode_adopt, decode_init, decode_launch, decode_paths, decode_resolve,
-            decode_resolve_app,
+            TABLE, ViewOp, decode_adopt, decode_inherit, decode_init, decode_launch, decode_paths,
+            decode_resolve, decode_resolve_app,
         };
         let seeds: Vec<IpcMessage> = named_seeds()
             .iter()
@@ -6580,6 +6650,7 @@ mod tests
                         ViewOp::JobBadge => decode_paths(&admitted).is_ok(),
                         ViewOp::LaunchView => decode_launch(&admitted).is_ok(),
                         ViewOp::AdoptLeader => decode_adopt(&admitted).is_ok(),
+                        ViewOp::InheritView => decode_inherit(&admitted).is_ok(),
                         ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward => true,
                     }
             })
@@ -6625,6 +6696,22 @@ mod tests
                 .iter()
                 .any(|m| admitted(m, SESSIOND_BADGE, ViewOp::AdoptLeader))
         );
+        assert!(seeds.iter().any(|m| admitted(
+            m,
+            crate::property::viewd_job_badge(),
+            ViewOp::InheritView
+        )));
+        // An inherit naming a working directory.
+        assert!(seeds.iter().any(|m| {
+            let m = IpcMessage {
+                badge: crate::property::viewd_job_badge(),
+                ..*m
+            };
+            crate::gate::gate_with(&TABLE, &m, |_| {}).is_ok_and(|admitted| {
+                admitted.op() == ViewOp::InheritView
+                    && decode_inherit(&admitted).is_ok_and(|cwd| cwd.is_some())
+            })
+        }));
         // `request_gates_hold` reads the badge from `data[0]`.
         assert!(
             seeds

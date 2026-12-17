@@ -67,3 +67,7 @@ pub const CWD_ABSENT: u64 = 22;
 /// A `LAUNCH_VIEW` whose working directory lies under `/self`, which names
 /// another tree in each process.
 pub const CWD_REFUSED: u64 = 23;
+/// An `INHERIT_VIEW` on the leader's job badge, which names the session
+/// view, or of a child procmgr does not record as a program of the badge's
+/// view's own app.
+pub const NOT_INHERITABLE: u64 = 29;

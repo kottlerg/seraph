@@ -229,6 +229,30 @@ pub const LAUNCH_VIEW: u64 = 5;
 /// other cap on every path. Specified in
 /// `services/viewd/docs/ipc-interface.md` § `ADOPT_LEADER`.
 pub const ADOPT_LEADER: u64 = 6;
+/// Install a launch view on a same-app child of the caller: a child
+/// `CREATE_FROM_APP` made of a program of the caller's own app
+/// (`procmgr_labels::CREATE_APP_OWN_PROGRAM`), not yet started, which runs
+/// under the view the job badge names ([`JOB`] carrying
+/// [`JOB_RIGHT_LAUNCH`]).
+///
+/// Request: `data[0]` zero, or [`LAUNCH_CWD`] alone when a working
+/// directory follows, then, with [`LAUNCH_CWD`], the working directory's
+/// session path as one name block of 1 to [`CWD_PATH_MAX`] bytes, and
+/// nothing after ([`decode_inherit`]); cap[0] the child's launcher handle,
+/// as for [`LAUNCH_VIEW`], which the view service deletes on every path.
+/// Reply `SUCCESS` with no word and no cap: the badge's view is installed
+/// on the child, with a job badge naming it, and the child may start.
+/// `INVALID_ARGUMENT` for a request [`decode_inherit`] refuses,
+/// `NOT_INIT` before [`INIT`], `NOT_ADOPTED` before [`ADOPT_LEADER`],
+/// `NOT_INHERITABLE` on the leader's job badge, which names the session
+/// view, and for a child procmgr does not record as a program of the
+/// badge's view's own app, `STALE_JOB` for a badge whose job or view has
+/// ended, `NOT_ADMITTED` for a launcher handle procmgr does not confirm as
+/// for [`LAUNCH_VIEW`], `CWD_REFUSED` and `CWD_ABSENT` for the working
+/// directory as for [`LAUNCH_VIEW`], `LIMIT` past the processes the view
+/// service observes, `INSTALL_REFUSED`, `IO_ERROR` and `OUT_OF_MEMORY`.
+/// Specified in `services/viewd/docs/ipc-interface.md` § `INHERIT_VIEW`.
+pub const INHERIT_VIEW: u64 = 11;
 
 /// [`INIT`] flag: the view holds a read-only `/system` (the operator option,
 /// `docs/filesystem-layout.md` § Session view).
@@ -267,8 +291,9 @@ pub const SESSION_PATH_MAX: usize = b"/apps/".len() + CREATE_APP_IDENTIFIER_MAX;
 /// within it; the `/apps/<identifier>` trees and the own storage a launch
 /// names share the bound.
 pub const PATHS_MAX: usize = 9;
-/// [`LAUNCH_VIEW`] `data[0]` flag, above the count of paths: a working
-/// directory's name block follows the paths.
+/// [`LAUNCH_VIEW`] and [`INHERIT_VIEW`] `data[0]` flag, above a
+/// [`LAUNCH_VIEW`]'s count of paths: a working directory's name block
+/// follows the paths.
 pub const LAUNCH_CWD: u64 = 1 << 32;
 /// The longest working directory a [`LAUNCH_VIEW`] names: the name block
 /// that fills a message after `data[0]`.
@@ -344,6 +369,8 @@ pub enum ViewOp
     LaunchView,
     /// [`ADOPT_LEADER`].
     AdoptLeader,
+    /// [`INHERIT_VIEW`].
+    InheritView,
 }
 
 impl ViewOp
@@ -361,7 +388,8 @@ impl ViewOp
             | Self::ResolveApp
             | Self::JobBadge
             | Self::LaunchView
-            | Self::AdoptLeader => Endpoint::Request,
+            | Self::AdoptLeader
+            | Self::InheritView => Endpoint::Request,
         }
     }
 }
@@ -390,7 +418,7 @@ const fn node(op: ViewOp, opcode: u64, mask: u64, words: Count) -> Row<ViewOp>
 
 /// The rows of [`TABLE`]. A node cap's rights are the namespace protocol's,
 /// which `namespace_protocol` checks itself, so no row asks for a right.
-const ROWS: [Row<ViewOp>; 10] = [
+const ROWS: [Row<ViewOp>; 11] = [
     node(ViewOp::Lookup, ns_labels::NS_LOOKUP, WALK_MASK, WALK_WORDS),
     node(
         ViewOp::Stat,
@@ -464,6 +492,15 @@ const ROWS: [Row<ViewOp>; 10] = [
         words: Count::between(2, ADOPT_MAX_WORDS as u8),
         caps: Count::between(1, 2),
     },
+    Row {
+        op: ViewOp::InheritView,
+        opcode: INHERIT_VIEW,
+        mask: WHOLE_LABEL,
+        kind: JOB,
+        rights: Need::Every(JOB_RIGHT_LAUNCH),
+        words: Count::between(1, PATHS_MAX_WORDS as u8),
+        caps: Count::exactly(1),
+    },
 ];
 
 /// The table the view service checks every request on both its endpoints
@@ -471,7 +508,7 @@ const ROWS: [Row<ViewOp>; 10] = [
 pub const TABLE: Table<ViewOp, BadgeLayout> = Table::new(&ROWS);
 
 /// Every label of [`TABLE`].
-pub const LABELS: [u64; 10] = [
+pub const LABELS: [u64; 11] = [
     ns_labels::NS_LOOKUP,
     ns_labels::NS_STAT,
     ns_labels::NS_READDIR,
@@ -482,6 +519,7 @@ pub const LABELS: [u64; 10] = [
     JOB_BADGE,
     LAUNCH_VIEW,
     ADOPT_LEADER,
+    INHERIT_VIEW,
 ];
 
 const _: () = core::assert!(
@@ -1131,6 +1169,53 @@ pub fn launch_view_message(
     Some(paths.message(LAUNCH_VIEW, cwd, &[launcher]))
 }
 
+/// Read the working directory of an [`INHERIT_VIEW`] the gate admitted, in
+/// place: `None` when it names none.
+///
+/// # Errors
+///
+/// `viewd_errors::INVALID_ARGUMENT` for a `data[0]` with a bit set but
+/// [`LAUNCH_CWD`], a working directory that is not a name block of 1 to
+/// [`CWD_PATH_MAX`] bytes, or a word after it. The caller deletes the
+/// request's caps on a refusal.
+pub fn decode_inherit<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<Option<&'a [u8]>, u64>
+{
+    let invalid = viewd_errors::INVALID_ARGUMENT;
+    let (cwd, end) = match admitted.word(0)
+    {
+        0 => (None, 1),
+        LAUNCH_CWD =>
+        {
+            let (cwd, next) = block_at(admitted, 1, CWD_PATH_MAX).ok_or(invalid)?;
+            (Some(cwd), next)
+        }
+        _ => return Err(invalid),
+    };
+    if end != admitted.words().len()
+    {
+        return Err(invalid);
+    }
+    Ok(cwd)
+}
+
+/// The message of an [`INHERIT_VIEW`] naming the working directory `cwd`
+/// for the child of the launcher handle `launcher`: [`decode_inherit`]
+/// reads it back as built. `None` for a `cwd` that is empty or longer
+/// than [`CWD_PATH_MAX`].
+#[must_use]
+pub fn inherit_view_message(cwd: Option<&[u8]>, launcher: u64) -> Option<IpcMessage>
+{
+    let none = Paths {
+        paths: [&[]; PATHS_MAX],
+        count: 0,
+    };
+    if cwd.is_some_and(|cwd| !none.fits(cwd))
+    {
+        return None;
+    }
+    Some(none.message(INHERIT_VIEW, cwd, &[launcher]))
+}
+
 /// Read the instance of an [`ADOPT_LEADER`] the gate admitted, in place.
 ///
 /// # Errors
@@ -1205,7 +1290,7 @@ mod proofs
     //! the host tests check the round trips.
     //!
     //! The gate's decision on the whole table is
-    //! `crate::property::request_gate_holds`'s; the decoders are proven on four
+    //! `crate::property::request_gate_holds`'s; the decoders are proven on five
     //! tables of its rows, whose gates search fewer rows, as
     //! `crate::property::viewd_requests_hold_on` states: the namespace and
     //! session rows, and one table for each job row, each proof checking the
@@ -1227,7 +1312,10 @@ mod proofs
         Table::new(ROWS.split_at(JOB_ROWS + 1).1.split_at(1).0);
 
     /// The adopt row of [`super::TABLE`]: `ADOPT_LEADER`.
-    const ADOPT: Table<ViewOp, BadgeLayout> = Table::new(ROWS.split_at(ADOPT_ROW).1);
+    const ADOPT: Table<ViewOp, BadgeLayout> = Table::new(ROWS.split_at(ADOPT_ROW).1.split_at(1).0);
+
+    /// The `INHERIT_VIEW` row of [`super::TABLE`], its last.
+    const INHERITS: Table<ViewOp, BadgeLayout> = Table::new(ROWS.split_at(INHERIT_ROW).1);
 
     /// The index of [`super::TABLE`]'s first job row.
     const JOB_ROWS: usize = 7;
@@ -1235,10 +1323,14 @@ mod proofs
     const _: () = assert!(ROWS[JOB_ROWS + 1].opcode == super::LAUNCH_VIEW);
     const _: () = assert!(JOB_ROWS + 2 == ADOPT_ROW);
 
-    /// The index of [`super::TABLE`]'s `ADOPT_LEADER` row, its last.
+    /// The index of [`super::TABLE`]'s `ADOPT_LEADER` row.
     const ADOPT_ROW: usize = 9;
     const _: () = assert!(ROWS[ADOPT_ROW].opcode == super::ADOPT_LEADER);
-    const _: () = assert!(ROWS.len() == ADOPT_ROW + 1);
+
+    /// The index of [`super::TABLE`]'s `INHERIT_VIEW` row, its last.
+    const INHERIT_ROW: usize = 10;
+    const _: () = assert!(ROWS[INHERIT_ROW].opcode == super::INHERIT_VIEW);
+    const _: () = assert!(ROWS.len() == INHERIT_ROW + 1);
 
     /// Every label, badge, capability set and request of up to 6 data words is
     /// decided by [`super::TABLE`]'s first check that fails, its badge
@@ -1246,7 +1338,7 @@ mod proofs
     /// its reply the refusal's (`property::request_gate_holds`). The longest
     /// loop is the byte compare of the admitted request's 6 data words with
     /// the message's, 48 bytes, so an unwind bound of 50 covers it and the
-    /// search of the 10 rows and the walks of the capabilities.
+    /// search of the 11 rows and the walks of the capabilities.
     #[kani::proof]
     #[kani::unwind(50)]
     fn every_request_is_decided_by_the_first_failing_check()
@@ -1325,6 +1417,24 @@ mod proofs
     {
         let msg = property::any_message::<8>();
         property::viewd_requests_hold_on(&ADOPT, &msg, kani::any(), property::VIEW_READS_ADOPT);
+    }
+
+    /// Any request of up to eight words, on any label and badge, that
+    /// [`INHERITS`] admits, as [`super::TABLE`] does, is read in place or
+    /// refused with `INVALID_ARGUMENT`: eight words reach a working
+    /// directory of up to 48 bytes and every refusal. The longest loop is the
+    /// harness's fill of the 8 words, so an unwind bound of 10 covers it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_inherit_request_is_read_in_place()
+    {
+        let msg = property::any_message::<8>();
+        property::viewd_requests_hold_on(
+            &INHERITS,
+            &msg,
+            kani::any(),
+            property::VIEW_READS_INHERIT,
+        );
     }
 
     /// Any `RESOLVE_COMMAND` name of up to 17 bytes is built exactly when it
@@ -1415,6 +1525,12 @@ mod tests
         assert_eq!(admit(&resolve_app, RESOLVER_BADGE), Ok(ViewOp::ResolveApp));
         assert_eq!(admit(&resolve_app, node_badge()), Err(Refusal::WrongKind));
         assert_eq!(admit(&resolve_app, SESSIOND_BADGE), Err(Refusal::WrongKind));
+        let inherit = inherit_view_message(None, 9).unwrap();
+        let job = crate::badge::Badge::with_identity_bits(JOB, JOB_RIGHT_LAUNCH, 7).raw();
+        assert_eq!(admit(&inherit, job), Ok(ViewOp::InheritView));
+        assert_eq!(admit(&inherit, node_badge()), Err(Refusal::WrongKind));
+        assert_eq!(admit(&inherit, SESSIOND_BADGE), Err(Refusal::WrongKind));
+        assert_eq!(admit(&inherit, RESOLVER_BADGE), Err(Refusal::WrongKind));
         for op in ROWS.map(|row| row.op)
         {
             let on_request = !matches!(
@@ -1784,6 +1900,75 @@ mod tests
         assert_eq!(read(&full, &[], Some(&longest)), Some(Ok(true)));
         assert!(launch_view_message(&no_paths, Some(&[b'/'; CWD_PATH_MAX + 1]), 9).is_none());
         assert!(launch_view_message(&paths, Some(&longest), 9).is_none());
+    }
+
+    // Defect caught: an INHERIT_VIEW whose working directory is lost, read
+    // when its flag is clear, taken with a word after it or a bit beside the
+    // flag or a count, or built empty or past its bound.
+    #[test]
+    fn an_inherits_working_directory_reads_back_as_built()
+    {
+        let job = crate::badge::Badge::with_identity_bits(JOB, JOB_RIGHT_LAUNCH, 7).raw();
+        let read = |msg: &IpcMessage| {
+            let msg = IpcMessage { badge: job, ..*msg };
+            let admitted = crate::gate::gate_with(&TABLE, &msg, |_| {}).ok()?;
+            Some(decode_inherit(&admitted).map(|cwd| cwd.map(<[u8]>::to_vec)))
+        };
+        let inherit = inherit_view_message(Some(b"/files/doc"), 9).unwrap();
+        assert_eq!(inherit.caps(), &[9]);
+        assert_eq!(inherit.word(0), LAUNCH_CWD);
+        assert_eq!(read(&inherit), Some(Ok(Some(b"/files/doc".to_vec()))));
+        let bare = inherit_view_message(None, 9).unwrap();
+        assert_eq!(bare.word_count(), 1);
+        assert_eq!(read(&bare), Some(Ok(None)));
+        let invalid = Some(Err(viewd_errors::INVALID_ARGUMENT));
+        let counted = IpcMessage::builder(INHERIT_VIEW)
+            .words(0, inherit.words())
+            .word(0, 1 | LAUNCH_CWD)
+            .cap(9)
+            .build();
+        assert_eq!(read(&counted), invalid);
+        let count = IpcMessage::builder(INHERIT_VIEW)
+            .words(0, bare.words())
+            .word(0, 1)
+            .cap(9)
+            .build();
+        assert_eq!(read(&count), invalid);
+        let other_bit = IpcMessage::builder(INHERIT_VIEW)
+            .words(0, inherit.words())
+            .word(0, LAUNCH_CWD | (1 << 33))
+            .cap(9)
+            .build();
+        assert_eq!(read(&other_bit), invalid);
+        let trailing = IpcMessage::builder(INHERIT_VIEW)
+            .words(0, inherit.words())
+            .word(inherit.word_count(), 0)
+            .cap(9)
+            .build();
+        assert_eq!(read(&trailing), invalid);
+        let trailing_bare = IpcMessage::builder(INHERIT_VIEW)
+            .words(0, bare.words())
+            .word(1, 0)
+            .cap(9)
+            .build();
+        assert_eq!(read(&trailing_bare), invalid);
+        let empty = IpcMessage::builder(INHERIT_VIEW)
+            .word(0, LAUNCH_CWD)
+            .word(1, 0)
+            .cap(9)
+            .build();
+        assert_eq!(read(&empty), invalid);
+        let long = IpcMessage::builder(INHERIT_VIEW)
+            .word(0, LAUNCH_CWD)
+            .word(1, CWD_PATH_MAX as u64 + 1)
+            .cap(9)
+            .build();
+        assert_eq!(read(&long), invalid);
+        let longest = [b'/'; CWD_PATH_MAX];
+        let full = inherit_view_message(Some(&longest), 9).unwrap();
+        assert_eq!(read(&full), Some(Ok(Some(longest.to_vec()))));
+        assert!(inherit_view_message(Some(b""), 9).is_none());
+        assert!(inherit_view_message(Some(&[b'/'; CWD_PATH_MAX + 1]), 9).is_none());
     }
 
     // Defect caught: an ADOPT_LEADER whose instance is lost or truncated,

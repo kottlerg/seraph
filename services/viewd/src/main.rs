@@ -220,7 +220,10 @@ fn answer(
         {
             resolve_into(admitted, viewd, ipc_buf, reply);
         }
-        (ViewOp::JobBadge | ViewOp::LaunchView | ViewOp::AdoptLeader, None) =>
+        (
+            ViewOp::JobBadge | ViewOp::LaunchView | ViewOp::AdoptLeader | ViewOp::InheritView,
+            None,
+        ) =>
         {
             delete_caps(admitted.caps());
             reply.set_status(viewd_errors::NOT_INIT);
@@ -236,6 +239,11 @@ fn answer(
         (ViewOp::LaunchView, Some(viewd)) =>
         {
             let outcome = launch::launch_view(viewd, admitted, endpoints.request, ipc_buf);
+            reply.set_status(outcome.err().unwrap_or(viewd_errors::SUCCESS));
+        }
+        (ViewOp::InheritView, Some(viewd)) =>
+        {
+            let outcome = launch::inherit_view(viewd, admitted, ipc_buf);
             reply.set_status(outcome.err().unwrap_or(viewd_errors::SUCCESS));
         }
         (ViewOp::AdoptLeader, Some(viewd)) =>

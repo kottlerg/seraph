@@ -28,7 +28,21 @@
 //! - `own <path> <code> [argv]`: the same for the program at `path` of this
 //!   process's own app (`CREATE_APP_OWN_PROGRAM`), whose store directory its
 //!   creator answers too: its bundle is the view service's tree of the app,
-//!   which holds the seal's files and not the seal procmgr verifies.
+//!   which holds the seal's files and not the seal procmgr verifies. The
+//!   child runs under this process's view (`INHERIT_VIEW`).
+//! - `inherit <path> [argv]`: create the program at `path` of this process's
+//!   own app with `argv` after its `program-modes`, `INHERIT_VIEW` it on this
+//!   process's `viewd.job`, check the view service answers `SUCCESS`, pass the
+//!   child's launcher handle to its creator in one call ([`INHERITED`]),
+//!   and return without starting the child.
+//! - `inherit-refused <pin> <seal hash> <identifier> <entry>`: create that
+//!   entry, `INHERIT_VIEW` it on this process's `viewd.job`, check the view
+//!   service answers `NOT_INHERITABLE`, and destroy the child.
+//! - `launch <pin> <seal hash> <identifier> <entry> <code> [argv]`: create
+//!   that entry, `LAUNCH_VIEW` it, granting no path, on this process's
+//!   `viewd.job`, and check the view service answers `code`; on `0`
+//!   (`SUCCESS`), start the child with `argv` after its `program-modes`, wait
+//!   for its exit and check it exits 0; otherwise destroy it.
 //! - `granted <name> <file>`: find the entry `name` in this process's own
 //!   granted table (`process_abi::ProcessInfo::granted_cap`), which its
 //!   creator never held, check the view service answers it, refusing
@@ -53,8 +67,9 @@
 //!   of a job the session's leader created. From the two store directories
 //!   its creator answers it, of its own app and of the app the rest names, it
 //!   creates the program at `path` of its own app and the entry the rest
-//!   names, each running `spin`, launches each into its job through its
-//!   `viewd.job` and starts it, passes both launcher handles to its creator
+//!   names, each running `spin`, installs its own view on the first
+//!   (`INHERIT_VIEW`) and launches the second into its job through its
+//!   `viewd.job`, and starts each, passes both launcher handles to its creator
 //!   ([`FIRST_MEMBERS`]), and exits once its creator answers its next call
 //!   ([`FIRST_WAIT`]).
 //!
@@ -119,6 +134,10 @@ const FIRST_WAIT: u64 = 8;
 /// order.
 const DIRECTORIES: u64 = 9;
 
+/// The label of the `inherit` operation's call that carries the launcher
+/// handle of the child it created and did not start.
+const INHERITED: u64 = 10;
+
 /// How long the `job` operation waits for its upcall.
 const UPCALL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -144,6 +163,9 @@ pub fn main() -> ExitCode
         Some((&"identity", rest)) => identity(rest),
         Some((&"create", rest)) => create(rest),
         Some((&"own", rest)) => own(rest),
+        Some((&"inherit", rest)) => inherit(rest),
+        Some((&"inherit-refused", rest)) => inherit_refused(rest),
+        Some((&"launch", rest)) => launch(rest),
         Some((&"granted", rest)) => granted(rest),
         Some((&"text", [sharing])) => text(sharing),
         Some((&"spin", [])) => spin(),
@@ -280,6 +302,191 @@ fn own(operands: &[&str]) -> Result<(), u8>
     create_and_run(directory, &target, code, argv)
 }
 
+/// The job badge this process's granted table holds (`what` naming the
+/// operation).
+fn job_badge(what: &str) -> Result<u64, u8>
+{
+    granted_entry(viewd_labels::JOB_NAME)
+        .ok_or_else(|| fail(EXIT_VIEW, &format!("{what}: no viewd.job in the table")))
+}
+
+/// The one launcher handle of a create's reply (`label`, `caps`), which
+/// must be `SUCCESS`; the caps are deleted when it is not.
+fn created_handle(label: u64, caps: &[u64], what: &str) -> Result<u64, u8>
+{
+    if let (procmgr_errors::SUCCESS, &[handle]) = (label, caps)
+    {
+        return Ok(handle);
+    }
+    for &cap in caps
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    Err(fail(
+        EXIT_CREATE,
+        &format!(
+            "{what}: CREATE_FROM_APP replied {label} with {} caps",
+            caps.len()
+        ),
+    ))
+}
+
+/// Destroy the child whose launcher handle is `handle`, and delete the
+/// handle.
+fn discard(handle: u64)
+{
+    let _ = call(
+        handle,
+        procmgr_labels::DESTROY_PROCESS,
+        None,
+        "DESTROY_PROCESS",
+    );
+    let _ = syscall::cap_delete(handle);
+}
+
+/// A copy of `handle` with `rights`.
+fn copy_handle(handle: u64, rights: u64) -> Result<u64, u8>
+{
+    syscall::cap_derive(handle, rights).map_err(|e| {
+        fail(
+            EXIT_CALL,
+            &format!("copying the child's handle failed ({e})"),
+        )
+    })
+}
+
+/// The `inherit` operation; see the module documentation.
+fn inherit(operands: &[&str]) -> Result<(), u8>
+{
+    let [path, argv @ ..] = operands
+    else
+    {
+        return Err(fail(EXIT_USAGE, "inherit: no path"));
+    };
+    let job = job_badge("inherit")?;
+    let creator = creator_endpoint("inherit")?;
+    let target = procmgr_labels::AppTarget::OwnProgram {
+        path: path.as_bytes(),
+    };
+    let &[directory] = directories(1, "inherit")?.as_slice()
+    else
+    {
+        return Err(fail(EXIT_CALL, "inherit: not one directory"));
+    };
+    let (label, caps) = create_child(directory, &target, None, argv)?;
+    let handle = created_handle(label, &caps, "inherit")?;
+    let code = copy_handle(handle, syscall::RIGHTS_EP_SEND_GRANT)
+        .and_then(|launcher| inherit_view(job, launcher, "inherit"));
+    match code
+    {
+        Ok(viewd_errors::SUCCESS) =>
+        {}
+        Ok(code) =>
+        {
+            discard(handle);
+            return Err(fail(
+                EXIT_VIEW,
+                &format!("inherit: INHERIT_VIEW replied {code:#x}"),
+            ));
+        }
+        Err(code) =>
+        {
+            discard(handle);
+            return Err(code);
+        }
+    }
+    // The call moves the handle to the creator, which keeps the child.
+    creator_call(creator, &IpcMessage::builder(INHERITED).cap(handle).build())
+}
+
+/// The `inherit-refused` operation; see the module documentation.
+fn inherit_refused(operands: &[&str]) -> Result<(), u8>
+{
+    let &[pin, seal_hash, identifier, entry] = operands
+    else
+    {
+        return Err(fail(EXIT_USAGE, "inherit-refused: not an entry"));
+    };
+    let target = entry_target([pin, seal_hash, identifier, entry], "inherit-refused")?;
+    let job = job_badge("inherit-refused")?;
+    let &[directory] = directories(1, "inherit-refused")?.as_slice()
+    else
+    {
+        return Err(fail(EXIT_CALL, "inherit-refused: not one directory"));
+    };
+    let (label, caps) = create_child(directory, &target, None, &[])?;
+    let handle = created_handle(label, &caps, "inherit-refused")?;
+    let code = copy_handle(handle, syscall::RIGHTS_EP_SEND_GRANT)
+        .and_then(|launcher| inherit_view(job, launcher, "inherit-refused"));
+    discard(handle);
+    match code?
+    {
+        viewd_errors::NOT_INHERITABLE => Ok(()),
+        code => Err(fail(
+            EXIT_VIEW,
+            &format!("inherit-refused: INHERIT_VIEW replied {code:#x}"),
+        )),
+    }
+}
+
+/// The `launch` operation; see the module documentation.
+fn launch(operands: &[&str]) -> Result<(), u8>
+{
+    let &[pin, seal_hash, identifier, entry, code, ref argv @ ..] = operands
+    else
+    {
+        return Err(fail(EXIT_USAGE, "launch: too few arguments"));
+    };
+    let target = entry_target([pin, seal_hash, identifier, entry], "launch")?;
+    let want: u64 = code
+        .parse()
+        .map_err(|_| fail(EXIT_USAGE, &format!("the code {code} is not a number")))?;
+    let job = job_badge("launch")?;
+    let &[directory] = directories(1, "launch")?.as_slice()
+    else
+    {
+        return Err(fail(EXIT_CALL, "launch: not one directory"));
+    };
+    let (label, caps) = create_child(directory, &target, None, argv)?;
+    let handle = created_handle(label, &caps, "launch")?;
+    let answered = copy_handle(handle, syscall::RIGHTS_EP_SEND_GRANT)
+        .and_then(|launcher| launch_view(job, launcher, "launch"));
+    match answered
+    {
+        Ok(code) if code == want =>
+        {}
+        Ok(code) =>
+        {
+            discard(handle);
+            return Err(fail(
+                EXIT_VIEW,
+                &format!("launch: LAUNCH_VIEW replied {code:#x}, not {want:#x}"),
+            ));
+        }
+        Err(code) =>
+        {
+            discard(handle);
+            return Err(code);
+        }
+    }
+    if want != viewd_errors::SUCCESS
+    {
+        discard(handle);
+        return Ok(());
+    }
+    let outcome = call(handle, procmgr_labels::START_PROCESS, None, "START_PROCESS")
+        .and_then(|_| wait_exit(handle));
+    if outcome.is_err()
+    {
+        discard(handle);
+    }
+    else
+    {
+        let _ = syscall::cap_delete(handle);
+    }
+    outcome
+}
+
 /// The `count` store directories the creator answers the call
 /// [`DIRECTORIES`] with (`what` naming the operation), in order.
 fn directories(count: usize, what: &str) -> Result<Vec<u64>, u8>
@@ -407,7 +614,7 @@ fn create_and_run(
     }
     else if let &[handle] = caps.as_slice()
     {
-        run(handle)
+        run(handle, target)
     }
     else
     {
@@ -543,11 +750,25 @@ fn call(target: u64, label: u64, cap: Option<u64>, what: &str) -> Result<[u64; 2
     }
 }
 
-/// Start the child whose launcher handle is `handle` ([`start`]), wait
-/// for its exit, destroy it, and check it exited 0.
-fn run(handle: u64) -> Result<(), u8>
+/// Whether a child of `target` runs under its creator's view: a program
+/// of the creator's own app.
+const fn inherits(target: &procmgr_labels::AppTarget<'_>) -> bool
 {
-    start(handle)?;
+    matches!(target, procmgr_labels::AppTarget::OwnProgram { .. })
+}
+
+/// Start the child of `target` whose launcher handle is `handle`
+/// ([`start`]), wait for its exit, destroy it, and check it exited 0.
+fn run(handle: u64, target: &procmgr_labels::AppTarget<'_>) -> Result<(), u8>
+{
+    start(handle, target)?;
+    wait_exit(handle)
+}
+
+/// Wait for the started child whose launcher handle is `handle` to exit,
+/// destroy it, and check it exited 0.
+fn wait_exit(handle: u64) -> Result<(), u8>
+{
     let start = Instant::now();
     let reason = loop
     {
@@ -583,11 +804,13 @@ fn run(handle: u64) -> Result<(), u8>
 
 /// Launch the created child whose launcher handle is `handle` into this
 /// process's job, through the job badge its granted table holds under
-/// `viewd_labels::JOB_NAME` (`LAUNCH_VIEW` granting no path), or, in a view
-/// the `session-launcher` fixture installed, which holds no job badge, have
-/// the fixture install the child's view through the granted entry
-/// `session_launcher_labels::INSTALLS_NAME`; then start it through `handle`.
-fn start(handle: u64) -> Result<(), u8>
+/// `viewd_labels::JOB_NAME` (`LAUNCH_VIEW` granting no path, or, for a
+/// program of this process's own app (`target`, [`inherits`]),
+/// `INHERIT_VIEW`, the child running under this process's view), or, in a view the `session-launcher` fixture installed, which
+/// holds no job badge, have the fixture install the child's view through
+/// the granted entry `session_launcher_labels::INSTALLS_NAME`; then start
+/// it through `handle`.
+fn start(handle: u64, target: &procmgr_labels::AppTarget<'_>) -> Result<(), u8>
 {
     let copy = |rights| {
         syscall::cap_derive(handle, rights).map_err(|e| {
@@ -599,16 +822,26 @@ fn start(handle: u64) -> Result<(), u8>
     };
     if let Some(job) = granted_entry(viewd_labels::JOB_NAME)
     {
-        let code = launch_view(
-            job,
-            copy(syscall::RIGHTS_EP_SEND_GRANT)?,
-            "the child's launch",
-        )?;
+        let launcher = copy(syscall::RIGHTS_EP_SEND_GRANT)?;
+        let (code, what) = if inherits(target)
+        {
+            (
+                inherit_view(job, launcher, "the child's install")?,
+                "INHERIT_VIEW",
+            )
+        }
+        else
+        {
+            (
+                launch_view(job, launcher, "the child's launch")?,
+                "LAUNCH_VIEW",
+            )
+        };
         if code != viewd_errors::SUCCESS
         {
             return Err(fail(
                 EXIT_VIEW,
-                &format!("LAUNCH_VIEW of the child replied {code:#x}"),
+                &format!("{what} of the child replied {code:#x}"),
             ));
         }
     }
@@ -645,6 +878,34 @@ fn launch_view(job: u64, launcher: u64, what: &str) -> Result<u64, u8>
     let _ = syscall::cap_delete(launcher);
     let reply =
         answer.map_err(|e| fail(EXIT_CALL, &format!("{what}: LAUNCH_VIEW failed ({e})")))?;
+    for &cap in reply.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    Ok(reply.label)
+}
+
+/// `INHERIT_VIEW` of `launcher`, naming no working directory, on the job
+/// badge `job` (`what`, for the messages): the view service's code.
+/// `launcher` is gone afterwards.
+fn inherit_view(job: u64, launcher: u64, what: &str) -> Result<u64, u8>
+{
+    let Some(msg) = viewd_labels::inherit_view_message(None, launcher)
+    else
+    {
+        let _ = syscall::cap_delete(launcher);
+        return Err(fail(
+            EXIT_CALL,
+            &format!("{what}: the request does not encode"),
+        ));
+    };
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    let answer = unsafe { ipc::ipc_call(job, &msg, current_ipc_buf()) };
+    // The view service deletes the handle on every path; one a failed call
+    // left here is freed.
+    let _ = syscall::cap_delete(launcher);
+    let reply =
+        answer.map_err(|e| fail(EXIT_CALL, &format!("{what}: INHERIT_VIEW failed ({e})")))?;
     for &cap in reply.caps()
     {
         let _ = syscall::cap_delete(cap);
@@ -934,7 +1195,7 @@ fn first(args: &[&str]) -> Result<(), u8>
             ));
         };
         members.push(handle);
-        start(handle)?;
+        start(handle, target)?;
     }
     let msg = members
         .iter()

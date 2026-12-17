@@ -19,7 +19,8 @@ the session's life, and serves the view service a cap on each in its named round
   sessiond holds a SEND badged `SESSIOND_BADGE` (kind 1) for `INIT` and `ADOPT_LEADER`; the
   leader holds one badged `LEADER_RESOLVER_BADGE` (kind 2 with `RESOLVER_RIGHT_JOBS`), its
   `viewd.resolver`, for `RESOLVE_COMMAND`, `RESOLVE_APP` and `JOB_BADGE`, and sessiond a copy
-  of it for an app leader's `RESOLVE_APP`; a job badge (kind 3) serves `LAUNCH_VIEW`.
+  of it for an app leader's `RESOLVE_APP`; a job badge (kind 3) serves `LAUNCH_VIEW` and
+  `INHERIT_VIEW`.
 - **The namespace endpoint**, `viewd.namespace`, from which the view service mints every node cap
   of the view (namespace-protocol's badge: the node in bits 0 to 39, the rights from bit 40, of kind
   0) and on which its namespace threads receive.
@@ -33,13 +34,13 @@ the session's life, and serves the view service a cap on each in its named round
 The request and namespace endpoints check each request against one table, `viewd_labels::TABLE`,
 before a handler sees it; a refusal is `ipc::gate::REQUEST_REFUSED` with the refusal's code in
 `data[0]`. The table's node rows serve kind 0, `INIT`'s and `ADOPT_LEADER`'s kind 1,
-`RESOLVE_COMMAND`'s, `RESOLVE_APP`'s and `JOB_BADGE`'s kind 2, and `LAUNCH_VIEW`'s kind 3, so a
-request on a badge of the wrong kind is refused `WrongKind` by the gate, and a `JOB_BADGE` on a
-resolver without `RESOLVER_RIGHT_JOBS` or a `LAUNCH_VIEW` on a job badge without
-`JOB_RIGHT_LAUNCH` is refused `MissingRights`. A request the gate admits on the endpoint that does
-not serve its operation
-(`ViewOp::endpoint`), such as a namespace label sent on the request endpoint by the endpoint's
-unbadged original, is refused `WrongKind` the same way.
+`RESOLVE_COMMAND`'s, `RESOLVE_APP`'s and `JOB_BADGE`'s kind 2, and `LAUNCH_VIEW`'s and
+`INHERIT_VIEW`'s kind 3, so a request on a badge of the wrong kind is refused `WrongKind` by the
+gate, and a `JOB_BADGE` on a resolver without `RESOLVER_RIGHT_JOBS` or a `LAUNCH_VIEW` or an
+`INHERIT_VIEW` on a job badge without `JOB_RIGHT_LAUNCH` is refused `MissingRights`. A request the
+gate admits on the endpoint that does not serve its operation (`ViewOp::endpoint`), such as a
+namespace label sent on the request endpoint by the endpoint's unbadged original, is refused
+`WrongKind` the same way.
 
 | Row | Kind | Data words | Caps |
 |---|---|---|---|
@@ -53,6 +54,7 @@ unbadged original, is refused `WrongKind` the same way.
 | `JOB_BADGE` (4) | 2, `RESOLVER_RIGHT_JOBS` | 1 to `PATHS_MAX_WORDS` | 0 |
 | `LAUNCH_VIEW` (5) | 3, `JOB_RIGHT_LAUNCH` | 1 to `PATHS_MAX_WORDS` | 1 |
 | `ADOPT_LEADER` (6) | 1 | 2 to `ADOPT_MAX_WORDS` | 1 or 2 |
+| `INHERIT_VIEW` (11) | 3, `JOB_RIGHT_LAUNCH` | 1 to `PATHS_MAX_WORDS` | 1 |
 
 The tmpfs endpoint checks each request against the fs-driver protocol's table,
 `namespace_protocol::driver::TABLE`, and answers a refusal `REQUEST_REFUSED` the same way
@@ -257,7 +259,7 @@ Reply `SUCCESS` with no word and no cap: the view is installed, and the child ma
 | `NOT_ASKED` | No ask of the launched entry covers a path |
 | `BEYOND_CEILING` | The job's ceiling does not hold a path |
 | `CWD_ABSENT` | The child's composed view does not hold the working directory |
-| `LIMIT` | The view service holds `LAUNCH_VIEWS_MAX` (64) launch views, the session has spent its view serials, or the groups of the launched app do not fit the session's `GROUPS_HELD_MAX` (256) |
+| `LIMIT` | The view service holds `LAUNCH_VIEWS_MAX` (64) launch views or observes `PROCESSES_MAX` (96) processes, the session has spent its view serials, or the groups of the launched app do not fit the session's `GROUPS_HELD_MAX` (256) |
 | `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |
 | `IO_ERROR` | A call to procmgr or a read failed, or the walk to the working directory failed |
 | `OUT_OF_MEMORY` | A badge, a node cap or a copy could not be made, or the event queue was not made |
@@ -293,6 +295,48 @@ Reply `SUCCESS` with no word and no cap. cap[1] is deleted on every path.
 | `MANIFEST_REFUSED` | As for `LAUNCH_VIEW`; the installer is deleted |
 | `LIMIT` | The groups of the leader's app do not fit the session's `GROUPS_HELD_MAX` (256); the installer is deleted |
 | `IO_ERROR` | A call to procmgr or a read failed; the installer is deleted |
+
+---
+
+## Label 11: `INHERIT_VIEW`
+
+Install the launch view a job badge names on a same-app child of its holder: a child
+`CREATE_FROM_APP` made of a program of the app's own seal (`CREATE_APP_OWN_PROGRAM`) that has
+not started ([docs/launch.md](launch.md) § Same-app children). Sent on the job badge a launch view's
+process holds as `viewd.job`; the leader's badge names the session view, under which no child
+runs.
+
+| Word | Content |
+|---|---|
+| `data[0]` | 0, or `LAUNCH_CWD` (bit 32) alone when a working directory follows |
+| `data[1]` on | With `LAUNCH_CWD`, the working directory's name block, 1 to `CWD_PATH_MAX` (496) bytes |
+| cap[0] | The child's launcher handle, as for `LAUNCH_VIEW`; the view service deletes it on every path |
+
+The view service has procmgr confirm the launcher handle as for `LAUNCH_VIEW`, then asks procmgr
+for the child's identity (`QUERY_IDENTITY`): the child is admitted only when procmgr records it
+as a program of its creator's own app (`IDENTITY_OWN_PROGRAM`) and the app the record names, mapped
+by a set row of the session, is the badge's view's own. It reads no manifest and composes nothing:
+the child runs under the badge's view. It walks the working directory, when the request names one,
+in that view, and installs the view on the child as `LAUNCH_VIEW` does, with a job badge naming
+the same view as `viewd.job`, and observes the child, so the view lives while any process it is
+installed on runs.
+
+Reply `SUCCESS` with no word and no cap: the view is installed, and the child may start.
+
+| Code | Meaning |
+|---|---|
+| `INVALID_ARGUMENT` | `data[0]` sets a bit but `LAUNCH_CWD`, or the working directory does not decode, is not absolute, or holds an empty, `.` or `..` component |
+| `CWD_REFUSED` | The working directory lies under `/self` |
+| `NOT_INIT` | No `INIT` has composed the view |
+| `NOT_ADOPTED` | sessiond has not handed the view service its installer (`ADOPT_LEADER`) |
+| `NOT_INHERITABLE` | The badge is the leader's, or procmgr records no app identity for the child, or one that is not a program of the badge's view's own app |
+| `STALE_JOB` | The badge's job or launch view has ended |
+| `NOT_ADMITTED` | As for `LAUNCH_VIEW`, for the launcher handle |
+| `CWD_ABSENT` | The view does not hold the working directory |
+| `LIMIT` | The view service observes `PROCESSES_MAX` (96) processes |
+| `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |
+| `IO_ERROR` | A call to procmgr failed, or the walk to the working directory failed |
+| `OUT_OF_MEMORY` | A badge, a node cap or a copy could not be made, or the event queue was not made |
 
 ---
 

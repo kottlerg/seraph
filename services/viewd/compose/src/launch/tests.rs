@@ -509,3 +509,45 @@ fn a_groups_index_is_one_per_group_and_pin()
         None
     );
 }
+
+// Defect caught: a launch view freed at its first process's end while a
+// same-app child it inherited still runs under it, or never freed once its
+// last process ended.
+#[test]
+fn a_view_of_a_process_lives_while_any_of_its_processes_runs()
+{
+    let mut view = Lifetime::launched(Ends::WithProcess);
+    view.inherit();
+    view.inherit();
+    assert_eq!(view.processes(), 3);
+    assert_eq!(view.ended(Posted::ProcessEnded), Freed::Nothing);
+    assert_eq!(view.ended(Posted::ProcessEnded), Freed::Nothing);
+    assert_eq!(view.ended(Posted::ProcessEnded), Freed::View);
+    assert_eq!(view.processes(), 0);
+}
+
+// Defect caught: an inherited child's end, or a child never observed, freeing
+// the view of a job's first process, whose own end procmgr posts only as the
+// job's.
+#[test]
+fn a_view_of_a_job_lives_until_its_job_ends()
+{
+    let mut view = Lifetime::launched(Ends::WithJob);
+    view.inherit();
+    assert_eq!(view.left(), Freed::Nothing);
+    view.inherit();
+    assert_eq!(view.ended(Posted::ProcessEnded), Freed::Nothing);
+    assert_eq!(view.ended(Posted::ProcessEnded), Freed::Nothing);
+    assert_eq!(view.ended(Posted::JobEnded), Freed::Job);
+}
+
+// Defect caught: a child held for the view whose install failed before its
+// observer was bound keeping the view alive, as no end is ever posted for it.
+#[test]
+fn a_child_never_observed_leaves_the_view()
+{
+    let mut view = Lifetime::launched(Ends::WithProcess);
+    view.inherit();
+    assert_eq!(view.ended(Posted::ProcessEnded), Freed::Nothing);
+    assert_eq!(view.left(), Freed::View);
+}

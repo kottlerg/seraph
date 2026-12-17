@@ -179,12 +179,12 @@ service executes as built, since procmgr verified it.
   constant table, `viewd_labels::TABLE`, through the same gate before any handler runs: the
   namespace endpoint serves only the namespace protocol, and the request endpoint only `INIT` and
   `ADOPT_LEADER`, on the badge of sessiond's SEND, `RESOLVE_COMMAND` and `RESOLVE_APP`, on a
-  resolver's, `JOB_BADGE`, on a resolver's that carries `RESOLVER_RIGHT_JOBS`, and `LAUNCH_VIEW`, on
-  a job badge that carries `JOB_RIGHT_LAUNCH`, so a request on the wrong endpoint is refused
-  `REQUEST_REFUSED`, and an `INIT` after one that succeeded is refused `ALREADY_INIT`; a
-  `LAUNCH_VIEW` makes no call on its launcher handle before procmgr confirms it on the view
-  service's installer, so no request holds the request endpoint's thread on a server its caller
-  chose ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § The launch;
+  resolver's, `JOB_BADGE`, on a resolver's that carries `RESOLVER_RIGHT_JOBS`, and `LAUNCH_VIEW`
+  and `INHERIT_VIEW`, on a job badge that carries `JOB_RIGHT_LAUNCH`, so a request on the wrong
+  endpoint is refused `REQUEST_REFUSED`, and an `INIT` after one that succeeded is refused
+  `ALREADY_INIT`; a `LAUNCH_VIEW` makes no call on its launcher handle before procmgr confirms it
+  on the view service's installer, so no request holds the request endpoint's thread on a server
+  its caller chose ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § The launch;
   [services/viewd/docs/ipc-interface.md](../services/viewd/docs/ipc-interface.md);
   `services/viewd`).
 - The view service checks every request on its tmpfs endpoint, which serves the session's in-memory
@@ -1129,11 +1129,13 @@ servers of a session's endpoints execute as built.
   service grants every ask within the launching job's ceiling, the leader's own included.
 - Until the attention screen ([#2166](https://github.com/kottlerg/seraph/issues/2166), v0.3.0), no
   person consents: the leader refuses every referral.
-- procmgr posts a launched process's stops and continues to the view service's event queue beside
-  its end, and drops a post the full queue refuses, so a job that stops and continues its children
-  faster than the view service drains the queue can have an end dropped: the view, or the job,
-  then holds its place against `LAUNCH_VIEWS_MAX` or `JOBS_MAX` until the session ends, and the
-  session's later launches are refused `LIMIT` once every place is held
+- procmgr posts an observed process's stops and continues to the view service's event queue
+  beside its end, and drops a post the full queue refuses, so a job that stops and continues its
+  children faster than the view service drains the queue can have an end dropped: a view whose
+  process's end is dropped holds its place against `LAUNCH_VIEWS_MAX` and `PROCESSES_MAX` until
+  its job ends, and a job whose end is dropped holds its place against `JOBS_MAX`, with its views,
+  until the session ends, and the session's later launches are refused `LIMIT` once every place
+  is held
   ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § Bounds;
   [#2144](https://github.com/kottlerg/seraph/issues/2144)).
 - When sessiond stays down after svcmgr's restart budget is spent (its recipe is `critical = no`),

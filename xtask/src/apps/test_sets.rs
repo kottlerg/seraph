@@ -35,7 +35,7 @@ use svctest_fixtures::apps::{self as catalogue, AppDefect, AppFixture, TestSet};
 
 use super::{
     APP_SET_SEQUENCE, AppSpec, EntrySpec, FileSpec, Interpreters, Layout, Packed, Row, Triple,
-    encode_set, pack, sign_seal, write_set, write_store,
+    encode_set, pack, pack_unagreed, sign_seal, write_set, write_store,
 };
 use crate::arch::Arch;
 use crate::error::{Context, Result, bail, ensure, err};
@@ -148,6 +148,26 @@ pub const BROKEN_LIBRARIES: [(&str, BrokenFile); 6] = [
     ("test.seraph.library.node", BrokenFile::Node),
     ("test.seraph.library.notree", BrokenFile::NoTree),
 ];
+
+/// The broken-data app of [`PROGRAMS`], whose entry's name is the last
+/// component of its identifier: its seal names the files [`BROKEN_CHANGED`]
+/// and [`BROKEN_SHORT`], each the length of the library app's large file, and
+/// its directory breaks them and holds [`UNNAMED_FILE`] besides, which usertest
+/// reads through the app's bundle and finds refused.
+pub const BROKEN_APP: &str = "test.seraph.broken";
+
+/// The broken-data app's file whose second block is changed
+/// ([`BrokenFile::Changed`]).
+pub const BROKEN_CHANGED: &str = "share/block";
+
+/// The broken-data app's file that is one byte short ([`BrokenFile::Short`]).
+pub const BROKEN_SHORT: &str = "share/short";
+
+/// The app of [`PROGRAMS`] whose manifest disagrees with its seal's entry
+/// table, the view service refusing its launch `MANIFEST_REFUSED`; its
+/// manifest names another `exec` for its entry, and the packer seals it
+/// unchecked ([`pack_unagreed`]).
+pub const DISAGREEING_APP: &str = "test.seraph.disagrees";
 
 /// The test-sets directory, relative to the sysroot.
 fn tests_dir() -> &'static str
@@ -692,6 +712,10 @@ fn pattern(len: usize, seed: u8) -> Vec<u8>
 /// only when it declares `storage`.
 const SHARED_GROUP: &str = "test.seraph.declares.shared";
 
+/// The app of the programs set whose entry any caller may launch, with the
+/// entry's name: a launch view's process launches it from a job badge.
+const NESTED_APP: (&str, &str) = ("test.seraph.nested", "nested");
+
 /// The asks and declarations of the programs set's test apps: each app's
 /// identifier, its entry's name, and what the entry requests; an app that
 /// declares names [`SHARED_GROUP`].
@@ -801,17 +825,17 @@ fn library_app(identifier: &str) -> AppSpec
     library
 }
 
-/// The path of [`LARGE_FILE`]'s tree file in `packed`'s directory.
+/// The path of the tree file of `file` in `packed`'s directory.
 ///
 /// # Errors
 ///
-/// When `packed` lacks [`LARGE_FILE`], or it has no tree file.
-fn large_tree(packed: &Packed) -> Result<String>
+/// When `packed` lacks `file`, or it has no tree file.
+fn large_tree(packed: &Packed, file: &str) -> Result<String>
 {
     let bytes = packed
         .files
         .iter()
-        .find(|(path, _)| path == LARGE_FILE)
+        .find(|(path, _)| path == file)
         .map(|(_, bytes)| bytes)
         .context("the large file")?;
     super::tree_file_path(bytes)?.context("the large file has no tree")
@@ -826,20 +850,32 @@ fn large_tree(packed: &Packed) -> Result<String>
 fn broken_library(signing: &Signing<'_>, identifier: &str, broken: BrokenFile) -> Result<Packed>
 {
     let (mut packed, _) = signing.pack_in(&library_app(identifier), &super::NoInterpreters)?;
+    break_file(&mut packed, LARGE_FILE, broken)?;
+    Ok(packed)
+}
+
+/// `packed`, its seal committed, broken past it as `broken` says of `file`:
+/// for [`BrokenFile::Unnamed`], `file` is not used.
+///
+/// # Errors
+///
+/// When `packed` lacks `file`, or a block or tree file `broken` changes.
+fn break_file(packed: &mut Packed, file: &str, broken: BrokenFile) -> Result<()>
+{
     match broken
     {
-        BrokenFile::Changed => change_block(&mut packed, LARGE_FILE, 1)?,
+        BrokenFile::Changed => change_block(packed, file, 1)?,
         BrokenFile::Short =>
         {
-            file_mut(&mut packed, LARGE_FILE)?.pop();
+            file_mut(packed, file)?.pop();
         }
-        BrokenFile::Long => file_mut(&mut packed, LARGE_FILE)?.push(0),
+        BrokenFile::Long => file_mut(packed, file)?.push(0),
         BrokenFile::Unnamed => packed
             .files
             .push((UNNAMED_FILE.to_owned(), pattern(SMALL_LEN, 3))),
         BrokenFile::Node =>
         {
-            let tree = large_tree(&packed)?;
+            let tree = large_tree(packed, file)?;
             let byte = packed
                 .trees
                 .iter_mut()
@@ -850,11 +886,77 @@ fn broken_library(signing: &Signing<'_>, identifier: &str, broken: BrokenFile) -
         }
         BrokenFile::NoTree =>
         {
-            let tree = large_tree(&packed)?;
+            let tree = large_tree(packed, file)?;
             packed.trees.retain(|(path, _)| *path != tree);
         }
     }
+    Ok(())
+}
+
+/// The broken-data app ([`BROKEN_APP`]) packed, with a file whose second
+/// block is changed, one a byte short and one its seal does not name, each
+/// broken as the library app's copies are ([`break_file`]).
+///
+/// # Errors
+///
+/// Those of the packer and of [`break_file`].
+fn broken_app(signing: &Signing<'_>, body: &[u8]) -> Result<Packed>
+{
+    let name = BROKEN_APP.rsplit('.').next().unwrap_or(BROKEN_APP);
+    let exec = format!("bin/{name}");
+    let mut broken = entry(name, &exec, Presents::Terminal);
+    broken.entry.callers = Callers::Leader;
+    let spec = test_app(
+        BROKEN_APP,
+        &[],
+        &[broken],
+        vec![
+            program(&exec, body),
+            data(BROKEN_CHANGED, pattern(LARGE_LEN, 2)),
+            data(BROKEN_SHORT, pattern(LARGE_LEN, 3)),
+        ],
+    );
+    let (mut packed, _) = signing.pack_in(&spec, &super::NoInterpreters)?;
+    break_file(&mut packed, BROKEN_CHANGED, BrokenFile::Changed)?;
+    break_file(&mut packed, BROKEN_SHORT, BrokenFile::Short)?;
+    break_file(&mut packed, UNNAMED_FILE, BrokenFile::Unnamed)?;
     Ok(packed)
+}
+
+/// The app [`DISAGREEING_APP`] packed: its program verifies and its seal is
+/// signed by the build's key, but its manifest, sealed with it, names another
+/// `exec` for its entry than the seal's entry table does.
+///
+/// # Errors
+///
+/// Those of the packer; when the spec holds no manifest.
+fn disagreeing_app(signing: &Signing<'_>, body: &[u8]) -> Result<Packed>
+{
+    let name = DISAGREEING_APP
+        .rsplit('.')
+        .next()
+        .unwrap_or(DISAGREEING_APP);
+    let exec = format!("bin/{name}");
+    let mut disagrees = entry(name, &exec, Presents::Terminal);
+    disagrees.entry.callers = Callers::Leader;
+    let mut spec = test_app(
+        DISAGREEING_APP,
+        &[],
+        &[disagrees],
+        vec![program(&exec, body)],
+    );
+    let manifest = spec
+        .files
+        .iter_mut()
+        .find(|file| file.path == objsig::app::store::MANIFEST)
+        .context("the spec holds a manifest")?;
+    let text = String::from_utf8(std::mem::take(&mut manifest.bytes))
+        .context("the manifest is text")?
+        .replace(&exec, "bin/other");
+    manifest.bytes = text.into_bytes();
+    pack_unagreed(&spec, &super::NoInterpreters, &|body| {
+        sign_seal(signing.signer, body, &spec.identifier)
+    })
 }
 
 /// The programs set: the `library` app, with a data file of less than a
@@ -895,6 +997,20 @@ fn programs_set(signing: &Signing<'_>, body: &[u8]) -> Result<PackedSet>
         let (packed, _) = signing.pack_in(&spec, &super::NoInterpreters)?;
         set.push(packed, signing.pin);
     }
+    let (identifier, name) = NESTED_APP;
+    let exec = format!("bin/{name}");
+    let nested = entry(name, &exec, Presents::Terminal);
+    let spec = test_app(identifier, &[], &[nested], vec![program(&exec, body)]);
+    let (packed, _) = signing.pack_in(&spec, &super::NoInterpreters)?;
+    set.push(packed, signing.pin);
+    set.push(
+        broken_app(signing, body).context("the broken-data app")?,
+        signing.pin,
+    );
+    set.push(
+        disagreeing_app(signing, body).context("the disagreeing app")?,
+        signing.pin,
+    );
     Ok(set)
 }
 
@@ -908,6 +1024,7 @@ pub fn programs_identifiers() -> Vec<&'static str>
     std::iter::once(LIBRARY_APP)
         .chain(BROKEN_LIBRARIES.iter().map(|(identifier, _)| *identifier))
         .chain(REQUESTERS.iter().map(|(identifier, _, _)| *identifier))
+        .chain([NESTED_APP.0, BROKEN_APP, DISAGREEING_APP])
         .collect()
 }
 

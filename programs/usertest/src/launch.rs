@@ -43,7 +43,7 @@ struct Launch
 }
 
 /// The launches that succeed, in order.
-const LAUNCHES: [Launch; 12] = [
+const LAUNCHES: [Launch; 13] = [
     Launch {
         identifier: "test.seraph.asks.none",
         ceiling: &[],
@@ -203,6 +203,19 @@ const LAUNCHES: [Launch; 12] = [
         ],
         again: false,
     },
+    Launch {
+        identifier: "test.seraph.broken",
+        ceiling: &[],
+        paths: &[],
+        cwd: None,
+        checks: &[
+            "lists:/self:bundle",
+            "unreadable:/self/bundle/share/block",
+            "unreadable:/self/bundle/share/short",
+            "absent:/self/bundle/share/unnamed",
+        ],
+        again: false,
+    },
 ];
 
 /// A launch the checks make and expect the view service to refuse.
@@ -224,7 +237,7 @@ struct Refusal
 const REFUSAL_CEILING: [&str; 1] = ["/temp"];
 
 /// The refusals of an app's launch, in order.
-const REFUSALS: [Refusal; 9] = [
+const REFUSALS: [Refusal; 10] = [
     Refusal {
         what: "launch refused: not asked",
         identifier: "test.seraph.asks.none",
@@ -288,6 +301,13 @@ const REFUSALS: [Refusal; 9] = [
         cwd: Some("/temp/../files"),
         code: viewd_errors::INVALID_ARGUMENT,
     },
+    Refusal {
+        what: "launch refused: a manifest that disagrees with the seal",
+        identifier: "test.seraph.disagrees",
+        paths: &[],
+        cwd: None,
+        code: viewd_errors::MANIFEST_REFUSED,
+    },
 ];
 
 /// Run the launch cases and log each verdict; the count of failed cases is
@@ -317,11 +337,13 @@ pub fn check() -> usize
             .saturating_add(extra)
             .saturating_add(report(&what, verdict));
     }
-    failed.saturating_add(check_refusals(resolver))
+    failed
+        .saturating_add(check_refusals(resolver))
+        .saturating_add(crate::inherit::check(resolver))
 }
 
 /// The paths `names` spell, as `ipc` takes them.
-fn paths_of<'a>(names: &[&'a str]) -> Result<Paths<'a>, String>
+pub(crate) fn paths_of<'a>(names: &[&'a str]) -> Result<Paths<'a>, String>
 {
     let bytes: Vec<&[u8]> = names.iter().map(|name| name.as_bytes()).collect();
     Paths::new(&bytes).ok_or_else(|| format!("the paths {names:?} do not encode"))
@@ -331,7 +353,7 @@ fn paths_of<'a>(names: &[&'a str]) -> Result<Paths<'a>, String>
 /// `msg` carries are gone afterwards: one the call moved has a stale handle,
 /// whose delete fails, and one a failed call left here is freed
 /// (docs/ipc-design.md § Message Format).
-fn ipc_call(target: u64, msg: &IpcMessage, what: &str) -> Result<IpcMessage, String>
+pub(crate) fn ipc_call(target: u64, msg: &IpcMessage, what: &str) -> Result<IpcMessage, String>
 {
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
     let answer = unsafe { ipc::ipc_call(target, msg, current_ipc_buf()) };
@@ -343,7 +365,7 @@ fn ipc_call(target: u64, msg: &IpcMessage, what: &str) -> Result<IpcMessage, Str
 }
 
 /// Delete the caps of `reply`.
-fn delete_caps(reply: &IpcMessage)
+pub(crate) fn delete_caps(reply: &IpcMessage)
 {
     for &cap in reply.caps()
     {
@@ -353,7 +375,7 @@ fn delete_caps(reply: &IpcMessage)
 
 /// Start a job with the ceiling `paths`: the code the view service answers,
 /// and on `SUCCESS` the job badge.
-fn job_badge(resolver: u64, paths: &Paths<'_>) -> Result<Result<u64, u64>, String>
+pub(crate) fn job_badge(resolver: u64, paths: &Paths<'_>) -> Result<Result<u64, u64>, String>
 {
     let reply = ipc_call(
         resolver,
@@ -376,11 +398,21 @@ fn job_badge(resolver: u64, paths: &Paths<'_>) -> Result<Result<u64, u64>, Strin
     }
 }
 
-/// Create the entry of the app `identifier` with `argv` after [`ARGV0`]:
-/// the child's launcher handle.
-fn create_app(resolver: u64, identifier: &str, argv: &[&str]) -> Result<u64, String>
+/// The entry name of the app `identifier`: its last component.
+fn entry_of(identifier: &str) -> &str
 {
-    let entry = identifier.rsplit('.').next().unwrap_or(identifier);
+    identifier.rsplit('.').next().unwrap_or(identifier)
+}
+
+/// Resolve the entry of the app `identifier` (`RESOLVE_APP`): the app's
+/// directory, which the caller owns, and the pin and seal hash of its
+/// entry.
+pub(crate) fn resolve_app(
+    resolver: u64,
+    identifier: &str,
+) -> Result<(u64, [u8; 64], [u8; 64]), String>
+{
+    let entry = entry_of(identifier);
     let request = viewd_labels::resolve_app_message(identifier.as_bytes(), entry.as_bytes())
         .ok_or_else(|| format!("RESOLVE_APP of {identifier} {entry} does not encode"))?;
     let reply = ipc_call(resolver, &request, "RESOLVE_APP")?;
@@ -405,19 +437,65 @@ fn create_app(resolver: u64, identifier: &str, argv: &[&str]) -> Result<u64, Str
     {
         let _ = syscall::cap_delete(cap);
     }
-    // The create moves the directory, whatever its outcome.
-    create_child(directory, &answer.target(), argv)
+    Ok((directory, answer.pin, answer.seal_hash))
 }
 
-/// Send `CREATE_FROM_APP` of `target` with the app's directory `directory`
-/// and `argv` after [`ARGV0`]: the child's launcher handle. `directory` is
+/// Create the entry of the app `identifier` with `argv` after [`ARGV0`]:
+/// the child's launcher handle.
+fn create_app(resolver: u64, identifier: &str, argv: &[&str]) -> Result<u64, String>
+{
+    create_app_with(resolver, identifier, argv, None)
+}
+
+/// [`create_app`], with `creator`, when given, the child's creator
+/// endpoint, which is gone afterwards.
+pub(crate) fn create_app_with(
+    resolver: u64,
+    identifier: &str,
+    argv: &[&str],
+    creator: Option<u64>,
+) -> Result<u64, String>
+{
+    let (directory, pin, seal_hash) = match resolve_app(resolver, identifier)
+    {
+        Ok(found) => found,
+        Err(reason) =>
+        {
+            if let Some(creator) = creator
+            {
+                let _ = syscall::cap_delete(creator);
+            }
+            return Err(reason);
+        }
+    };
+    let target = procmgr_labels::AppTarget::Entry {
+        pin,
+        seal_hash,
+        identifier: identifier.as_bytes(),
+        entry: entry_of(identifier).as_bytes(),
+    };
+    // The create moves the directory, whatever its outcome.
+    create_child(directory, &target, creator, argv)
+}
+
+/// Send `CREATE_FROM_APP` of `target` with the app's directory `directory`,
+/// `creator`, when given, the child's creator endpoint, and `argv` after
+/// [`ARGV0`]: the child's launcher handle. `directory` and `creator` are
 /// gone afterwards.
 fn create_child(
     directory: u64,
     target: &procmgr_labels::AppTarget<'_>,
+    creator: Option<u64>,
     argv: &[&str],
 ) -> Result<u64, String>
 {
+    let gone = || {
+        let _ = syscall::cap_delete(directory);
+        if let Some(creator) = creator
+        {
+            let _ = syscall::cap_delete(creator);
+        }
+    };
     let mut blob = String::from(ARGV0);
     blob.push('\0');
     for arg in argv
@@ -431,17 +509,17 @@ fn create_child(
         Ok(Some(argv_env)) => argv_env,
         Ok(None) =>
         {
-            let _ = syscall::cap_delete(directory);
+            gone();
             return Err("a nonempty argv built no cap".to_string());
         }
         Err(e) =>
         {
-            let _ = syscall::cap_delete(directory);
+            gone();
             return Err(format!("building the argv cap: {e:?}"));
         }
     };
-    let answer = send_create(directory, &argv_env, target);
-    let _ = syscall::cap_delete(directory);
+    let answer = send_create(directory, creator, &argv_env, target);
+    gone();
     argv_env.settle(answer.as_ref().map_or(0, |(label, _)| *label));
     let (label, caps) = answer.map_err(|e| format!("CREATE_FROM_APP failed ({e})"))?;
     match (label, caps.as_slice())
@@ -461,11 +539,13 @@ fn create_child(
     }
 }
 
-/// The `CREATE_FROM_APP` call of [`create_child`]: procmgr's reply label
-/// and caps, or the call's error. `INVALID_ARGUMENT` with no call for a
+/// The `CREATE_FROM_APP` call of [`create_child`], with `creator` the
+/// child's creator endpoint when given: procmgr's reply label and caps, or
+/// the call's error. `INVALID_ARGUMENT` with no call for a
 /// target that does not encode.
 fn send_create(
     directory: u64,
+    creator: Option<u64>,
     argv_env: &ArgvEnvCap,
     target: &procmgr_labels::AppTarget<'_>,
 ) -> Result<(u64, Vec<u64>), i64>
@@ -477,7 +557,10 @@ fn send_create(
     {
         return Ok((procmgr_errors::INVALID_ARGUMENT, Vec::new()));
     };
-    let sent = [directory, argv_env.cap()];
+    let sent: Vec<u64> = [Some(directory), creator, Some(argv_env.cap())]
+        .into_iter()
+        .flatten()
+        .collect();
     let mut msg = sent.iter().fold(builder, |b, &cap| b.cap(cap)).build();
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
     let answer = unsafe {
@@ -502,7 +585,7 @@ fn send_create(
 
 /// Call the child `handle` names with a message labelled `label`: its first
 /// two data words, when procmgr replies `SUCCESS`.
-fn call(handle: u64, label: u64, what: &str) -> Result<[u64; 2], String>
+pub(crate) fn call(handle: u64, label: u64, what: &str) -> Result<[u64; 2], String>
 {
     let reply = ipc_call(handle, &IpcMessage::new(label), what)?;
     if reply.label == procmgr_errors::SUCCESS
@@ -516,7 +599,7 @@ fn call(handle: u64, label: u64, what: &str) -> Result<[u64; 2], String>
 }
 
 /// Destroy the child `handle` names and delete the handle.
-fn destroy(handle: u64)
+pub(crate) fn destroy(handle: u64)
 {
     let _ = call(handle, procmgr_labels::DESTROY_PROCESS, "DESTROY_PROCESS");
     let _ = syscall::cap_delete(handle);
@@ -526,7 +609,7 @@ fn destroy(handle: u64)
 /// directory `cwd`: the code the view service answers. The call moves a
 /// copy of the launcher handle with the Send and Grant rights the view
 /// service asks of it; the handle stays.
-fn launch_view(
+pub(crate) fn launch_view(
     job: u64,
     (paths, cwd): (&Paths<'_>, Option<&str>),
     handle: u64,
@@ -559,7 +642,7 @@ fn launch_view_with(
 
 /// Check the view service answered `want`, naming the code it answered
 /// otherwise.
-fn expect(found: u64, want: u64) -> Result<(), String>
+pub(crate) fn expect(found: u64, want: u64) -> Result<(), String>
 {
     if found == want
     {
@@ -591,6 +674,12 @@ fn run(handle: u64) -> Result<(), String>
 fn run_to_exit(handle: u64) -> Result<u64, String>
 {
     call(handle, procmgr_labels::START_PROCESS, "START_PROCESS")?;
+    wait_exit(handle)
+}
+
+/// Wait for the started child `handle` names to exit: its reason.
+pub(crate) fn wait_exit(handle: u64) -> Result<u64, String>
+{
     let start = Instant::now();
     loop
     {

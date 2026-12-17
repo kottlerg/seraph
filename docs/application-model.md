@@ -42,7 +42,7 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| A launched job's own `/scratch` and a working directory under it, same-app children under their creator's view, the service-thread shares and the forward limits (§ Base environment, § Launching) | #2144 |
+| A launched job's own `/scratch` and a working directory under it, the service-thread shares and the forward limits (§ Base environment, § Launching) | #2144 |
 | Referred asks (§ Grants) | #2145 |
 | The profile rule `trust =` (§ Discovery) | #2148 |
 | Every program of a session an app (§ Principles) | #2151 |
@@ -116,7 +116,10 @@ launcher's view, and grants each named ask of the entry's manifest, since no rul
 until [#2155](https://github.com/kottlerg/seraph/issues/2155). An entry not granted is absent. The
 child holds its app's own storage as its entry declares it (§ Asks and declarations), `/self`, the
 `/apps` trees its launcher passes from its own view, and the working directory the launch names when
-its view holds it. A launched child receives a job badge as `viewd.job` to launch into its job
+its view holds it. A launched child receives a job badge as `viewd.job` to launch into its job, and
+to install its own view on a same-app child (`INHERIT_VIEW`), a program of its own app's seal,
+which then runs under that view; the view lives while any process it is installed on runs, and
+the view of a job's first process until the job ends
 ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)). An app leader holds its own
 storage, `/self` and groups in the session view, which the view service reads from procmgr's record
 of the leader ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § The tree).

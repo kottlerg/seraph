@@ -28,7 +28,8 @@ end revokes every capability minted on them
   to the same answer, which sessiond takes for an app leader
   ([docs/ipc-interface.md](docs/ipc-interface.md)). The leader starts jobs on it (`JOB_BADGE`),
   and a job badge composes and installs the launch view of a child `CREATE_FROM_APP` made
-  (`LAUNCH_VIEW`), with the view installer over the leader sessiond hands over (`ADOPT_LEADER`)
+  (`LAUNCH_VIEW`), or installs its own launch view on a same-app child of its holder
+  (`INHERIT_VIEW`), with the view installer over the leader sessiond hands over (`ADOPT_LEADER`)
   ([docs/launch.md](docs/launch.md)).
 - **The namespace endpoint.** Every node cap of the view, and of each launch view, is minted on it,
   and a walk that reaches an entry held in another server is forwarded there
@@ -94,7 +95,7 @@ viewd/
 │   │   ├── backend.rs     # The NS_* labels over the trees
 │   │   ├── files.rs       # FS_SESSION, FS_OPEN, FS_READ, FS_READ_MEMORY: the block checks
 │   │   └── trees.rs       # The seal verified by procmgr, read from the store, the trees held
-│   ├── launch/            # Jobs and launch views: JOB_BADGE, LAUNCH_VIEW, ADOPT_LEADER, the ends
+│   ├── launch/            # Jobs and launch views: the badges, the views, adoption, the ends
 │   │   ├── mod.rs         # Launches, the badges, the launch, the event queue's drain
 │   │   └── calls.rs       # QUERY_IDENTITY, the manifest's READ_APP_FILE, INSTALL_VIEW, OBSERVE
 │   ├── main.rs            # Startup, the request endpoint's loop, INIT, the namespace threads

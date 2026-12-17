@@ -207,7 +207,8 @@ as of the wrong kind. `ADD_VOLUME` of `media` succeeds: the session view's `/vol
 `media`, and `/volumes/media/placed` reads back; a second `ADD_VOLUME` of `media` is refused
 `ALREADY_PLACED`. Then the launches:
 
-- `test.seraph.asks.volume`, which asks `volume:media`, `/volumes/media` within a ceiling of it:
+- `test.seraph.asks.volume`, which asks `volume:media` and `volume:wedged`, `/volumes/media`
+  within a ceiling of it:
   `/` lists `apps`, `volumes` and `self`, `/volumes` lists `media` alone, which lists `placed`
   and takes a file.
 - `test.seraph.asks.none`, no path: `/` lists `apps` and `self`, and a lookup of `/volumes` and of
@@ -220,6 +221,25 @@ On a job whose ceiling is `/temp`, `LAUNCH_VIEW` of `test.seraph.asks.volume` wi
 `test.seraph.asks.none` with `/volumes/media`, `NOT_ASKED`; of `test.seraph.asks.volume` with
 `/volumes/media`, beyond the ceiling, it answers `PENDING`, and `REFERRAL_NEXT` reads the ticket
 with the volume's bit read-write, index 0 as the session's first volume, which the leader refuses.
+
+`volume: a wedged server holds only its job's forwards` places an endpoint of usertest's own as the
+volume `wedged`, whose two receiver threads each take one forwarded call and hold it unanswered. A
+job of ceiling `/volumes/wedged` starts a child of `test.seraph.asks.volume` with that path, running
+`program-modes app`'s `wedged`, which has two calls on the volume in flight: a walk of
+`/volumes/wedged/a`, and a `LAUNCH_VIEW` of an entry of `test.seraph.nested` (which any caller may
+launch, and which asks `volume:wedged`) naming `/volumes/wedged` with the working directory
+`/volumes/wedged/b`. usertest answers the child's call once both receivers hold a call (within 20
+s). The child's further walk of the volume is answered `OutOfResources` and its further such
+`LAUNCH_VIEW` `LIMIT`, each within 5 s. While the forwards are still held, the leader walks `/temp`
+within 5 s and runs `launch: a nested launch` below in a job of its own, whose child's `LAUNCH_VIEW`
+a jobs thread serves beside the one the wedged walk holds. Then the receivers answer the held calls
+`NotFound`, the child finds its first walk not found and its first launch `CWD_ABSENT`, and it
+exits 0. The case reports the leader's two checks as lines of their own.
+
+`launch: the cost of a LAUNCH_VIEW` times 8 `LAUNCH_VIEW`s of the leader's, each of a child of
+`test.seraph.asks.none` created for it as the first process of a job of its own and destroyed
+unstarted, and logs their median and their longest, the figure `docs/limits.md` takes for the cost
+of a launch.
 
 The nested cases (`src/inherit.rs`) have a launch view's own process create children and ask the
 view service for their views, through the job badge in its granted table (`program-modes app`'s

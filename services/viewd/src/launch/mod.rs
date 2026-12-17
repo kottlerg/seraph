@@ -1552,9 +1552,10 @@ fn stated<'a>(
 /// tree of the app `own`, its working directory the directory at `cwd`
 /// below the view's root when it names one, and its end posted under
 /// `tag` (`compose::correlator`). A job's launch, `by_job` naming the job,
-/// walks to the working directory only once the jobs threads' walks admit
-/// it (`viewd_compose::forwards::LaunchWalks`); the leader's is not
-/// counted.
+/// walks to a working directory that may wait on a server outside the view
+/// service (`crate::tree::may_wait_outside`) only once the jobs threads'
+/// walks admit it (`viewd_compose::forwards::LaunchWalks`); the leader's,
+/// and one under a tmpfs tree's root, is not counted.
 ///
 /// # Errors
 ///
@@ -1607,9 +1608,10 @@ fn install(
             Some(cap) => Some(cap),
             None => return Err(fail(&staged, viewd_errors::OUT_OF_MEMORY)),
         },
-        Some(path) => match viewd.launches().walk_cwd(by_job, || {
-            crate::walk::directory(root, path, crate::LEADER_RIGHTS, ipc_buf)
-        })
+        Some(path) => match viewd.launches().walk_cwd(
+            by_job.filter(|_| crate::tree::may_wait_outside(path)),
+            || crate::walk::directory(root, path, crate::LEADER_RIGHTS, ipc_buf),
+        )
         {
             Some(Ok(cap)) => Some(cap),
             None => return Err(fail(&staged, viewd_errors::LIMIT)),

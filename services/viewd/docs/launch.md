@@ -302,7 +302,7 @@ one lock, held for a lookup or a change, never across a call, and never with the
 | Event queue | 256 entries | a post the full queue refuses is dropped |
 | `FORWARDS_PER_JOB` | 2 calls a job's launch views make through forwarded entries at once ([view.md](view.md) § Threads) | the walk answered `OutOfResources` |
 | Launch views' calls | 3 at once, `NAMESPACE_THREADS` (4) less `LEADER_SHARE` (1) | the walk answered `OutOfResources` |
-| Working-directory walks | 1 a job and 2 in all at once, `JOB_THREADS` (3) less one ([view.md](view.md) § Threads) | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `LIMIT` |
+| Working-directory walks outside the tmpfs trees | 1 a job and 2 in all at once, `JOB_THREADS` (3) less one ([view.md](view.md) § Threads) | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `LIMIT` |
 
 A job whose first process was never launched is never observed, and holds its place until the
 session ends. The event queue holds twice the ends of the processes observed and the jobs held, but

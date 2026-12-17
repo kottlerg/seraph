@@ -17,8 +17,8 @@
 //!   [`LAUNCH_FORWARDS_MAX`] in all, so [`LEADER_SHARE`] of the
 //!   [`NAMESPACE_THREADS`] never waits on a server a job reached. The
 //!   session view's walks are not counted.
-//! - [`LaunchWalks`], the walks to a child's working directory the jobs
-//!   threads make for a job's launch: [`WALKS_PER_JOB`] a job, and
+//! - [`LaunchWalks`], the walks to a child's working directory outside the
+//!   tmpfs trees the jobs threads make for a job's launch: [`WALKS_PER_JOB`] a job, and
 //!   [`LAUNCH_WALKS_MAX`] in all, one less than the [`JOB_THREADS`], so one
 //!   jobs thread never waits on a server and serves every request that
 //!   calls none.

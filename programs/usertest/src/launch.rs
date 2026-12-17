@@ -357,6 +357,49 @@ pub fn check() -> usize
         .saturating_add(check_referrals(resolver))
         .saturating_add(check_volumes(resolver))
         .saturating_add(crate::inherit::check(resolver))
+        .saturating_add(report(
+            "launch: the cost of a LAUNCH_VIEW",
+            launch_cost(resolver),
+        ))
+}
+
+/// The `LAUNCH_VIEW`s [`launch_cost`] times.
+const COST_LAUNCHES: usize = 8;
+
+/// Time [`COST_LAUNCHES`] `LAUNCH_VIEW`s of the leader's, each of a child
+/// of `test.seraph.asks.none` created for it, as the first process of a job
+/// of its own, and log their median and their longest: the cost of a launch
+/// in the view service, `docs/limits.md`'s figure. Each child is destroyed
+/// unstarted, which ends its job.
+fn launch_cost(resolver: u64) -> Result<(), String>
+{
+    let paths = paths_of(&[])?;
+    let mut taken = Vec::with_capacity(COST_LAUNCHES);
+    for _ in 0..COST_LAUNCHES
+    {
+        let job =
+            job_badge(resolver, &paths)?.map_err(|code| format!("JOB_BADGE refused {code:#x}"))?;
+        let created = create_app(resolver, "test.seraph.asks.none", &["spin"]);
+        let timed = created.and_then(|handle| {
+            let started = Instant::now();
+            let code = launch_view(job, (&paths, None), handle);
+            let elapsed = started.elapsed();
+            destroy(handle);
+            code.and_then(|code| expect(code, viewd_errors::SUCCESS))
+                .map(|()| elapsed)
+        });
+        let _ = syscall::cap_delete(job);
+        taken.push(timed?);
+    }
+    taken.sort_unstable();
+    let median = taken.get(COST_LAUNCHES / 2).copied().unwrap_or_default();
+    let longest = taken.last().copied().unwrap_or_default();
+    std::os::seraph::log!(
+        "launch cost: median {} us, longest {} us of {COST_LAUNCHES} LAUNCH_VIEWs",
+        median.as_micros(),
+        longest.as_micros()
+    );
+    Ok(())
 }
 
 /// The paths `names` spell, as `ipc` takes them.
@@ -1450,7 +1493,8 @@ fn check_volumes(resolver: u64) -> usize
             .and_then(|code| expect(code, viewd_errors::ALREADY_PLACED));
         failed = failed
             .saturating_add(report("volume refused: a name already placed", again))
-            .saturating_add(volume_launches(resolver));
+            .saturating_add(volume_launches(resolver))
+            .saturating_add(crate::inherit::wedged_forwards(resolver, placer));
     }
     for cap in [placer, dir]
     {
@@ -1460,7 +1504,7 @@ fn check_volumes(resolver: u64) -> usize
 }
 
 /// Mint a volume placer on `resolver`, the leader's (`VOLUME_PLACER`).
-fn volume_placer(resolver: u64) -> Result<u64, String>
+pub(crate) fn volume_placer(resolver: u64) -> Result<u64, String>
 {
     let reply = ipc_call(
         resolver,
@@ -1497,7 +1541,7 @@ fn volume_dir() -> Result<u64, String>
 /// or a Notification when `root` is `None`: the code the view service
 /// answers. An empty name is sent as a name block of length 0.
 #[inline(never)]
-fn add_volume(placer: u64, name: &[u8], root: Option<u64>) -> Result<u64, String>
+pub(crate) fn add_volume(placer: u64, name: &[u8], root: Option<u64>) -> Result<u64, String>
 {
     let cap = match root
     {

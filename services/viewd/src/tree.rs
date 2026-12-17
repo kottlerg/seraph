@@ -210,6 +210,23 @@ const ROOTS: [(&[u8], Root); 14] = [
     (b"self", Root::OwnSelf),
 ];
 
+/// Whether the walk to `path`, a launch's working directory, absolute and
+/// of plain components, may wait on a server the view service does not
+/// control: every path but one under a tmpfs tree's root (`/temp`, `/tmp`,
+/// `/runtime`, `/scratch`), whose walk its thread serves from memory
+/// ([`Target::waits_outside`]).
+pub(crate) fn may_wait_outside(path: &[u8]) -> bool
+{
+    let first = path
+        .split(|&byte| byte == b'/')
+        .find(|component| !component.is_empty());
+    let root = first.and_then(|name| ROOTS.iter().find(|&&(root, _)| root == name));
+    !matches!(
+        root,
+        Some((_, Root::Temp | Root::Tmp | Root::Runtime | Root::Scratch))
+    )
+}
+
 /// The names of `/self`, in the order it lists them.
 const SELF_NAMES: [&[u8]; 4] = [b"bundle", b"settings", b"state", b"cache"];
 

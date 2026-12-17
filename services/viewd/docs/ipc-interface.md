@@ -328,7 +328,7 @@ stays unstarted. `TICKET` on the same badge reads the referral's end (§ Label 8
 | `NOT_ASKED` | No ask of the launched entry covers a path the launch names |
 | `REFERRALS_FULL` | A path, or with `LAUNCH_ASKS` a part an ask places, lies beyond the job's ceiling while the job holds `REFERRALS_PER_JOB` (4) tickets, or the session has spent its ticket serials |
 | `CWD_ABSENT` | The child's composed view does not hold the working directory |
-| `LIMIT` | The view service holds `LAUNCH_VIEWS_MAX` (64) launch views or observes `PROCESSES_MAX` (96) processes, the session has spent its view serials, or the groups of the launched app do not fit the session's `GROUPS_HELD_MAX` (256), or the walk to a working directory through a forwarded entry is not admitted (`WALKS_PER_JOB` 1 a job, `LAUNCH_WALKS_MAX` 2 in all) |
+| `LIMIT` | The view service holds `LAUNCH_VIEWS_MAX` (64) launch views or observes `PROCESSES_MAX` (96) processes, the session has spent its view serials, or the groups of the launched app do not fit the session's `GROUPS_HELD_MAX` (256), or a job's walk to a working directory outside the tmpfs trees is not admitted (`WALKS_PER_JOB` 1 a job, `LAUNCH_WALKS_MAX` 2 in all) |
 | `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |
 | `IO_ERROR` | A call to procmgr or a read failed, or the walk to the working directory failed |
 | `OUT_OF_MEMORY` | A badge, a node cap or a copy could not be made, or the event queue was not made |
@@ -512,7 +512,7 @@ Reply `SUCCESS` with no word and no cap: the view is installed, and the child ma
 | `STALE_JOB` | The badge's job or launch view has ended |
 | `NOT_ADMITTED` | As for `LAUNCH_VIEW`, for the launcher handle |
 | `CWD_ABSENT` | The view does not hold the working directory |
-| `LIMIT` | The view service observes `PROCESSES_MAX` (96) processes, or the walk to a working directory through a forwarded entry is not admitted (`WALKS_PER_JOB` 1 a job, `LAUNCH_WALKS_MAX` 2 in all) |
+| `LIMIT` | The view service observes `PROCESSES_MAX` (96) processes, or a job's walk to a working directory outside the tmpfs trees is not admitted (`WALKS_PER_JOB` 1 a job, `LAUNCH_WALKS_MAX` 2 in all) |
 | `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |
 | `IO_ERROR` | A call to procmgr failed, or the walk to the working directory failed |
 | `OUT_OF_MEMORY` | A badge, a node cap or a copy could not be made, or the event queue was not made |

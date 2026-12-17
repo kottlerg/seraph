@@ -68,8 +68,10 @@ The second argument names the operation:
 Every cap a create sends is deleted after it, whatever the outcome. A launcher handle installs no
 namespace: the process runs with the view the session's view service launches it with, its app's
 tree as its bundle and its job badge as the granted entry `viewd.job`
-([services/viewd/docs/launch.md](../../viewd/docs/launch.md)); `create` and `first` launch every
-child they create through that badge (`LAUNCH_VIEW`).
+([services/viewd/docs/launch.md](../../viewd/docs/launch.md)); `create` launches every child it
+creates through that badge (`LAUNCH_VIEW`), `own` and `first` have the view service install the
+creator's own view on a program of their own app through it (`INHERIT_VIEW`), and `first` launches
+its other child through `LAUNCH_VIEW`.
 
 | Exit | When |
 |---|---|

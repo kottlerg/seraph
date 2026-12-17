@@ -289,6 +289,13 @@ impl Holdings
         self.held.get(entry.index()).copied().flatten()
     }
 
+    /// Whether the view holds nothing: no entry and not the whole namespace.
+    #[must_use]
+    pub fn is_empty(&self) -> bool
+    {
+        self.whole.is_none() && self.held.iter().all(Option::is_none)
+    }
+
     /// How the view holds the whole namespace; `None` when it does not.
     #[must_use]
     pub const fn whole(&self) -> Option<Access>
@@ -330,8 +337,6 @@ pub enum Refusal<'a>
     NotInView(&'a [u8]),
     /// No ask of the launched entry covers the path.
     NotAsked(&'a [u8]),
-    /// The path lies beyond the job's ceiling.
-    BeyondCeiling(&'a [u8]),
     /// The path names an app's own storage the launched entry does not
     /// declare: another app's, or a declaration its manifest does not make.
     NotDeclared(&'a [u8]),
@@ -404,8 +409,9 @@ pub struct Grant
     pub own: Own,
 }
 
-/// A launch's grant, and the identifiers of the `/apps/<identifier>` trees
-/// its launcher passes, in the order it names them.
+/// A launch's grant, the identifiers of the `/apps/<identifier>` trees its
+/// launcher passes, in the order it names them, and the entries it refers to
+/// the leader.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Composed<'a>
 {
@@ -413,6 +419,10 @@ pub struct Composed<'a>
     pub grant: Grant,
     /// The apps whose trees the launcher passes.
     pub passed: Vec<&'a [u8]>,
+    /// The entries named beyond the job's ceiling, each at the narrower of
+    /// the caller's access and the ask's: the launch is referred to the
+    /// leader when any is (`services/viewd/docs/launch.md` § Referrals).
+    pub referred: Holdings,
 }
 
 /// The access the asks `asks` grant `named` at; `None` when none covers
@@ -438,11 +448,14 @@ fn asked(asks: &[Ask<'_>], named: Named<'_>) -> Option<Access>
 /// naming the session paths `paths`.
 ///
 /// Each path of a root entry must name a grantable entry, lie in the
-/// caller's view, be covered by an ask, and lie within the ceiling; it is
-/// granted at the narrowest of the caller's access, the ask's and the
-/// ceiling's. `/` grants every entry the caller holds within the ceiling.
-/// Until the default rules are built (#2155), every named ask within the
-/// ceiling is granted: no rule withholds one, and none is referred. A
+/// caller's view and be covered by an ask. Within the ceiling it is granted
+/// at the narrowest of the caller's access, the ask's and the ceiling's,
+/// and `/` grants every entry the caller holds within the ceiling. Beyond
+/// the ceiling it is referred ([`Composed::referred`]) at the narrower of
+/// the caller's access and the ask's, `/` referring the whole namespace and
+/// every entry the caller holds. Until the default rules are built (#2155),
+/// every named ask within the ceiling is granted: no rule withholds one, and
+/// none within it is referred. A
 /// `/apps/<identifier>` the caller's view holds is passed, read-only,
 /// whatever the ceiling. A path of an app's own storage is accepted only as
 /// the child's own, declared: the child holds it by the declaration, named
@@ -465,6 +478,7 @@ pub fn grant<'a>(
     } = from;
     let own = Own::of(launched.declares, session);
     let mut held = Holdings::default();
+    let mut referred = Holdings::default();
     let mut passed = Vec::new();
     for path in paths
     {
@@ -493,7 +507,8 @@ pub fn grant<'a>(
         let ask = asked(launched.asks, what).ok_or(Refusal::NotAsked(path))?;
         if !ceiling.holds(what)
         {
-            return Err(Refusal::BeyondCeiling(path));
+            refer(&mut referred, what, caller, ask);
+            continue;
         }
         match what
         {
@@ -530,7 +545,31 @@ pub fn grant<'a>(
             own,
         },
         passed,
+        referred,
     })
+}
+
+/// Refer `what`, a root entry or `/` beyond the ceiling, into `referred`
+/// at the narrower of `caller`'s access and `ask`.
+fn refer(referred: &mut Holdings, what: Named<'_>, caller: &Holdings, ask: Access)
+{
+    let entries: &[Entry] = match &what
+    {
+        Named::App(_) | Named::Declared(..) => &[],
+        Named::Root =>
+        {
+            referred.whole = referred.whole.max(caller.whole.map(|whole| whole.min(ask)));
+            &Entry::ALL
+        }
+        Named::Entry(entry) => core::slice::from_ref(entry),
+    };
+    for &entry in entries
+    {
+        if let Some(access) = caller.access(entry)
+        {
+            referred.set(entry, access.min(ask));
+        }
+    }
 }
 
 /// Why a launch's working directory is refused.

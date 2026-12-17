@@ -179,7 +179,8 @@ fn a_ceiling_holds_only_what_the_leader_holds()
 }
 
 // Defect caught: an entry granted with no ask that covers it, or granted
-// past the job's ceiling, or from a caller that does not hold it.
+// past the job's ceiling (it is referred, below), or from a caller that does
+// not hold it.
 #[test]
 fn each_path_is_in_the_callers_view_asked_and_within_the_ceiling()
 {
@@ -190,16 +191,15 @@ fn each_path_is_in_the_callers_view_asked_and_within_the_ceiling()
         granted(&[Ask::Temp], Tmp::No, [&b"/files"[..]], &leader, &whole),
         Err(Refusal::NotAsked(b"/files"))
     );
-    assert_eq!(
-        granted(
-            &[Ask::Files],
-            Tmp::No,
-            [&b"/files"[..]],
-            &leader,
-            &ceiling_temp
-        ),
-        Err(Refusal::BeyondCeiling(b"/files"))
-    );
+    let beyond = granted(
+        &[Ask::Files],
+        Tmp::No,
+        [&b"/files"[..]],
+        &leader,
+        &ceiling_temp,
+    )
+    .unwrap();
+    assert_eq!(beyond.holdings.access(Entry::Files), None);
     let caller = granted(&[Ask::Temp], Tmp::No, [&b"/temp"[..]], &leader, &whole)
         .unwrap()
         .holdings;
@@ -507,5 +507,82 @@ fn a_groups_index_is_one_per_group_and_pin()
     assert_eq!(
         groups.hold(&pin_b, [b"org.example.new".as_slice()].into_iter()),
         None
+    );
+}
+
+/// The entries a launch of an entry asking `asks` refers, named `paths` by
+/// a caller of `caller` in a job of `ceiling`, with what it grants.
+fn referred<'a>(
+    asks: &[Ask<'_>],
+    paths: impl IntoIterator<Item = &'a [u8]>,
+    caller: &Holdings,
+    ceiling: &Holdings,
+) -> Result<(Grant, Holdings), Refusal<'a>>
+{
+    let launcher = Launcher {
+        session: OWNED,
+        holdings: caller,
+        holds_app: &holds_other,
+        ceiling,
+    };
+    grant(entry(asks, Tmp::No, NONE), paths, launcher)
+        .map(|composed| (composed.grant, composed.referred))
+}
+
+// Defect caught: a path beyond the job's ceiling refused, granted, or
+// referred wider than the caller holds it or the ask covers it; a path
+// within the ceiling referred; a refusal that should come first (not in the
+// caller's view, not asked) turned into a referral.
+#[test]
+fn a_path_beyond_the_ceiling_is_referred_at_the_narrower_access()
+{
+    let leader = leader();
+    let ceiling_temp = ceiling([&b"/temp"[..]], &leader).unwrap();
+    let (grant, refer) = referred(
+        &[Ask::Files, Ask::Temp],
+        [&b"/temp"[..], b"/files"],
+        &leader,
+        &ceiling_temp,
+    )
+    .unwrap();
+    assert_eq!(grant.holdings.access(Entry::Temp), Some(Access::ReadWrite));
+    assert_eq!(grant.holdings.access(Entry::Files), None);
+    assert_eq!(refer.access(Entry::Files), Some(Access::ReadWrite));
+    assert_eq!(refer.access(Entry::Temp), None);
+    assert_eq!(refer.whole(), None);
+    assert!(!refer.is_empty());
+    let (_, none) = referred(&[Ask::Temp], [&b"/temp"[..]], &leader, &ceiling_temp).unwrap();
+    assert!(none.is_empty());
+    let (_, read) = referred(&[Ask::NamespaceRead], [ROOT_PATH], &leader, &ceiling_temp).unwrap();
+    assert_eq!(read.whole(), Some(Access::ReadOnly));
+    assert_eq!(read.access(Entry::Files), Some(Access::ReadOnly));
+    assert_eq!(read.access(Entry::Programs), None);
+    let caller = granted(
+        &[Ask::NamespaceRead],
+        Tmp::No,
+        [ROOT_PATH],
+        &leader,
+        &all(&leader),
+    )
+    .unwrap()
+    .holdings;
+    let (_, narrow) = referred(&[Ask::Files], [&b"/files"[..]], &caller, &ceiling_temp).unwrap();
+    assert_eq!(narrow.access(Entry::Files), Some(Access::ReadOnly));
+    let temp_only = granted(
+        &[Ask::Temp],
+        Tmp::No,
+        [&b"/temp"[..]],
+        &leader,
+        &all(&leader),
+    )
+    .unwrap()
+    .holdings;
+    assert_eq!(
+        referred(&[Ask::Files], [&b"/files"[..]], &temp_only, &ceiling_temp),
+        Err(Refusal::NotInView(b"/files"))
+    );
+    assert_eq!(
+        referred(&[Ask::Temp], [&b"/files"[..]], &leader, &ceiling_temp),
+        Err(Refusal::NotAsked(b"/files"))
     );
 }

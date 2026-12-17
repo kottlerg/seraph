@@ -112,7 +112,9 @@ const SHARDS: &[(&str, usize)] = &[
 /// with no entry ([`weight_flags`]). A host test fails on an entry that names
 /// no harness of the tree. The times of every split crate are those of
 /// `build-test` run 49823436782, but for sessiond-config's two `policy`
-/// harnesses, whose times are those of run 49828448140.
+/// harnesses, whose times are those of run 49828448140, and ipc's
+/// `viewd_labels` launch-request and referral-reply harnesses, whose times
+/// are those of run 50049343854.
 const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "app-manifest",
@@ -463,6 +465,16 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         "ipc",
         "viewd_labels::proofs::every_job_request_is_read_in_place",
         85,
+    ),
+    (
+        "ipc",
+        "viewd_labels::proofs::every_launch_request_is_read_in_place",
+        151,
+    ),
+    (
+        "ipc",
+        "viewd_labels::proofs::every_referral_reply_is_read_exactly",
+        161,
     ),
     (
         "ipc",

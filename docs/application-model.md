@@ -43,11 +43,10 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | Part | Issue |
 |---|---|
 | A launched job's own `/scratch` and a working directory under it, same-app children under their creator's view, the service-thread shares and the forward limits (§ Base environment, § Launching) | #2144 |
-| Referred asks (§ Grants) | #2145 |
 | The profile rule `trust =` (§ Discovery) | #2148 |
 | Every program of a session an app (§ Principles) | #2151 |
 | Spawn by where a path lies (§ Launching) | #2152 |
-| The default rules of the asks, image grants and image policy's ceiling (§ Asks and declarations, § Grants) | #2155 |
+| The default rules of the asks, the leader's rule over a job's creation path, image grants and image policy's ceiling (§ Asks and declarations, § Grants) | #2155 |
 | Machine profiles and machine grants from a provisioning statement (§ Grants) | #2156 |
 | Server sessions (§ Server preset) | #2157 |
 | Unsealed agents and the runner entry (§ Unsealed agents) | #2158 |
@@ -113,7 +112,11 @@ it to the session's view service (`ADOPT_LEADER`), which installs the view of ea
 leader's jobs launch (`LAUNCH_VIEW`): it reads the child's identity and its manifest under the
 recorded seal, composes the view from the session view by path, within the job's ceiling and the
 launcher's view, and grants each named ask of the entry's manifest, since no rule withholds one
-until [#2155](https://github.com/kottlerg/seraph/issues/2155). An entry not granted is absent. The
+until [#2155](https://github.com/kottlerg/seraph/issues/2155). A launch naming an entry beyond the
+job's ceiling installs nothing: the view service answers it with a ticket and refers it to the
+leader, which reads and refuses its referrals, and the launcher reads the end, refused or timed out,
+a job holding a quota of tickets ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)
+§ Referrals). An entry not granted is absent. The
 child holds its app's own storage as its entry declares it (§ Asks and declarations), `/self`, the
 `/apps` trees its launcher passes from its own view, and the working directory the launch names when
 its view holds it. A launched child receives a job badge as `viewd.job` to launch into its job

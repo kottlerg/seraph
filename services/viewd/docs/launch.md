@@ -1,11 +1,11 @@
 # viewd Launch Views
 
 How the view service starts a session's jobs, composes the view of each process a job launches
-from the session's view, installs it, and frees it. The labels are
-[ipc-interface.md](ipc-interface.md)'s § Label 4 to § Label 6; the session view these views are
-taken from is [view.md](view.md)'s; the model is the
-[Application Model](../../../docs/application-model.md)'s § Launching and the
-[Filesystem Layout](../../../docs/filesystem-layout.md)'s § Launch view.
+from the session's view, installs it, refers a launch beyond its job's ceiling to the leader, and
+frees each. The labels are [ipc-interface.md](ipc-interface.md)'s § Label 4 to § Label 8; the
+session view these views are taken from is [view.md](view.md)'s; the model is the [Application
+Model](../../../docs/application-model.md)'s § Launching and the [Filesystem
+Layout](../../../docs/filesystem-layout.md)'s § Launch view.
 
 ---
 
@@ -61,7 +61,9 @@ in order:
    that states no such entry, is refused `MANIFEST_REFUSED` and logged, a `BUSY` with that cause.
    An entry whose `callers` is `leader` is launched only on a badge carrying `JOB_RIGHT_LEADER`.
 4. **Composes the grant** (§ The grant), and holds the app's groups when its entry declares
-   `storage` (§ The launch view's tree).
+   `storage` (§ The launch view's tree). A launch naming a path beyond the job's ceiling ends here:
+   it is referred to the leader and answered `PENDING` with a ticket, and nothing is installed
+   (§ Referrals).
 5. **Walks the working directory** a launch names in the child's composed view, from its root: a
    path the view does not hold is refused `CWD_ABSENT`. The path is session-shaped, absolute and of
    plain components; one holding an empty, `.` or `..` component is refused `INVALID_ARGUMENT`,
@@ -87,13 +89,16 @@ granted when, checked in this order:
 - an ask of the launched entry covers it, or `NOT_ASKED`: an entry's own ask (`files`,
   `commands`, `home` for `/settings/common`, `temp`, `runtime`) read-write, `namespace`
   every entry read-write, `namespace:read` every entry read-only;
-- the job's ceiling holds it, or `BEYOND_CEILING`.
+- the job's ceiling holds it, or it is referred to the leader (§ Referrals).
 
 Each entry is granted at the narrowest of the launcher's access, the ask's and the ceiling's, and
-`/` grants every entry the launcher holds within the ceiling. Until the session's default rules
-exist ([#2155](https://github.com/kottlerg/seraph/issues/2155)), every named ask within the
-ceiling is granted: no rule withholds one and none is referred. `/tmp` is held when `/temp` is
-granted and the entry's `compat` declares `tmp`. A launch view holds no `/scratch`.
+`/` grants every entry the launcher holds within the ceiling. An entry beyond the ceiling is
+referred at the narrower of the launcher's access and the ask's, and `/` beyond it refers the whole
+namespace and every entry the launcher holds. A refusal of any path the launch names comes before
+its referral, so a referred launch is one the leader's consent alone would let through. Until the
+session's default rules exist ([#2155](https://github.com/kottlerg/seraph/issues/2155)), every named
+ask within the ceiling is granted: no rule withholds one and none is referred. `/tmp` is held when
+`/temp` is granted and the entry's `compat` declares `tmp`. A launch view holds no `/scratch`.
 
 `/apps/<identifier>` passes that app's tree down the job, read-only, whatever the ceiling, when the
 launcher's view holds it, or the launch is refused `NOT_IN_VIEW`: the child's `/apps` then lists
@@ -104,6 +109,62 @@ caller, so a tree passes only as the session's verified one.
 gives: the launched entry holds its own by declaring it (§ The launch view's tree). A path of it is
 accepted only as the child's own that its entry declares, and is otherwise refused `NOT_DECLARED`,
 another app's storage and a declaration the manifest does not make alike.
+
+---
+
+## Referrals
+
+A launch whose paths pass every check of § The grant, some lying beyond the job's ceiling, is
+referred to the leader (`viewd_compose::referral`). The view service records a ticket, answers the
+`LAUNCH_VIEW` `PENDING` with it, and keeps nothing else of the launch: no view is made, the
+launcher handle is deleted as on every path, and the child stays unstarted, for its launcher to
+destroy. The ticket holds its serial, the job and the view of the badge the launch came on, the
+entries referred at the access § The grant gives them, and the launched app's identifier and
+entry. A serial is a session's 64-bit counter from 1, never reused.
+
+The ticket is pending until the leader refuses it (`REFERRALS` `REFERRAL_REFUSE`) or its
+timeout, `REFERRAL_TIMEOUT_MS` after it was made, passes; it ends refused or timed out, and stays
+until its launcher reads the end (`TICKET`), which releases it, or its view or its job ends. The
+view service never refuses a referred launch itself, and a job holding `REFERRALS_PER_JOB` tickets,
+pending or ended and unread, has its next referred launch refused `REFERRALS_FULL`, so no job fills
+the leader's queue. No referral is granted: granting one is the attention screen's
+([#2166](https://github.com/kottlerg/seraph/issues/2166)), and until it the leader refuses every
+referral. Which asks the session's rules refer, an `on-consent` ask among them, and the leader's
+rule over a job's creation path are the default rules'
+([#2155](https://github.com/kottlerg/seraph/issues/2155)).
+
+No thread keeps time. Each `LAUNCH_VIEW` that refers, `REFERRALS` and `TICKET` first ends every
+pending ticket past its deadline, read from the view service's monotonic clock, so a timeout is
+seen at the next of them.
+
+### How a launcher and the leader wait
+
+Each side waits on a Notification of its own and hands the view service a signal on it: a
+capability with the notify right alone, which the view service checks with `cap_info` and refuses
+`INVALID_ARGUMENT` otherwise.
+
+- **The launcher**, after `PENDING`, sends `TICKET` with its signal, which answers `PENDING` and
+  is kept; it waits on its Notification for `REFERRAL_TIMEOUT_MS` at most
+  (`notification_wait_timeout`), then sends `TICKET` again, which answers the end: the view
+  service sends the signal bit 0 (`REFERRAL_SIGNALLED`) when the leader refuses the ticket, and a
+  timeout the launcher waits out is seen by that `TICKET`.
+- **The leader** hands over its signal once with `REFERRAL_WATCH`, which the view service keeps for
+  the session's life and sends bit 0 each time it queues a referral, and at once when one is
+  pending; the leader then reads the pending tickets with `REFERRAL_NEXT`, in ticket order.
+
+The view service only sends a signal, a syscall that does not block, and a signal whose
+Notification is gone fails it, which changes nothing, so no capability a caller hands over can stall
+it. A ticket's signal is deleted when the ticket ends (sent first), when its launcher's next
+`TICKET` hands over another, and when its view or job ends (unsent); the leader's when a later
+`REFERRAL_WATCH` replaces it, and with the view service's own capabilities when the session ends.
+
+A `LAUNCH_VIEW` that waited for the leader's answer is not possible: the request endpoint has one
+receiver, the view service's main thread, and the kernel saves no reply capability for a later
+answer, so a waiting launch would hold every request of the session for as long as the leader
+takes, under the attention screen a person. Polling `TICKET` or `REFERRAL_NEXT` was not taken
+either: at a person's timescale a poll costs a call on each side every interval and adds half an
+interval to each answer, and the system's other waits on a server's event take a Notification
+instead, as logd's followers and a driver's binding do.
 
 ---
 
@@ -151,7 +212,8 @@ bind posts: a serial is never reused.
 - any other launched process is observed itself, and its end frees its view;
 - a job's end frees the job and every view in it.
 
-Each freed job's and view's badge original is revoked, then deleted. The jobs and views sit under
+A freed job's or view's tickets are released, their signals deleted unsent. Each freed job's and
+view's badge original is revoked, then deleted. The jobs and views sit under
 one lock, held for a lookup or a change and never across a call.
 
 ---
@@ -164,6 +226,9 @@ one lock, held for a lookup or a change and never across a call.
 | `LAUNCH_VIEWS_MAX` | 64 launch views held at once | `LAUNCH_VIEW` refused `LIMIT` |
 | `GROUPS_HELD_MAX` | 256 groups in the session's table, never freed ([view.md](view.md) § The tree) | `LAUNCH_VIEW` and `ADOPT_LEADER` refused `LIMIT` |
 | Serials | 2^24 - 1 jobs and launch views each per session | refused `LIMIT` |
+| `REFERRALS_PER_JOB` | 4 tickets a job holds at once, pending or ended and unread; 64 a session (`JOBS_MAX` jobs) | `LAUNCH_VIEW` refused `REFERRALS_FULL` |
+| `REFERRAL_TIMEOUT_MS` | 5000 ms a ticket stays pending | the ticket ends timed out |
+| Ticket serials | 2^64 - 1 per session | `LAUNCH_VIEW` refused `REFERRALS_FULL` |
 | Event queue | 256 entries | a post the full queue refuses is dropped |
 
 A job whose first process was never launched is never observed, and holds its place until the

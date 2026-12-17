@@ -2788,6 +2788,7 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
         viewd_requests_hold(msg, holder);
     }
     viewd_replies_hold(msg);
+    viewd_referral_replies_hold(msg);
     viewd_resolve_answer_in_place_holds(msg);
     // The view service's requests built of the message's bytes: a name, and
     // up to two set paths split where the shape says.
@@ -2825,6 +2826,8 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
         (byte(shape, 2) & 1 == 1).then_some(first),
     );
     viewd_adopt_round_trip_holds(first);
+    viewd_referrals_round_trip_holds(msg.word(0), msg.caps().first().copied().unwrap_or(0));
+    viewd_referral_answer_round_trip_holds(msg.word(0), (msg.word(1), msg.word(2)), first, second);
     rights_intersect_holds(
         u16::from_le_bytes([byte(shape, 2), byte(shape, 3)]),
         u16::from_le_bytes([byte(shape, 4), byte(shape, 5)]),
@@ -2839,7 +2842,7 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
 /// the last block. A namespace request is left to `namespace_protocol`. That
 /// a request built is read back is [`viewd_init_round_trip_holds`]'s and
 /// [`viewd_resolve_round_trip_holds`]'s; the replies are
-/// [`viewd_replies_hold`]'s.
+/// [`viewd_replies_hold`]'s and [`viewd_referral_replies_hold`]'s.
 pub(crate) fn viewd_requests_hold(msg: &IpcMessage, badge: u64)
 {
     viewd_requests_hold_on(&crate::viewd_labels::TABLE, msg, badge, VIEW_READS_ALL);
@@ -2854,9 +2857,14 @@ pub(crate) const VIEW_READS_JOB_BADGE: u8 = 2;
 pub(crate) const VIEW_READS_LAUNCH: u8 = 4;
 /// [`VIEW_READS_SESSION`] for `ADOPT_LEADER`.
 pub(crate) const VIEW_READS_ADOPT: u8 = 8;
+/// [`VIEW_READS_SESSION`] for `REFERRALS` and `TICKET`.
+pub(crate) const VIEW_READS_REFERRALS: u8 = 16;
 /// Every request [`viewd_requests_hold_on`] can read back.
-pub(crate) const VIEW_READS_ALL: u8 =
-    VIEW_READS_SESSION | VIEW_READS_JOB_BADGE | VIEW_READS_LAUNCH | VIEW_READS_ADOPT;
+pub(crate) const VIEW_READS_ALL: u8 = VIEW_READS_SESSION
+    | VIEW_READS_JOB_BADGE
+    | VIEW_READS_LAUNCH
+    | VIEW_READS_ADOPT
+    | VIEW_READS_REFERRALS;
 
 /// [`viewd_requests_hold`] for the requests `table`, a table of rows of
 /// [`viewd_labels::TABLE`], admits. Two rows of one kind never match one
@@ -2878,9 +2886,8 @@ pub(crate) fn viewd_requests_hold_on(
 {
     use crate::procmgr_labels::{CREATE_APP_ENTRY_MAX, CREATE_APP_IDENTIFIER_MAX};
     use crate::viewd_labels::{
-        COMMAND_NAME_MAX, INSTANCE_MAX, Paths, SET_PATH_MAX, VIEW_FLAGS, VIEW_MACHINE_SET,
-        VIEW_OWNER_IN_MEMORY, ViewOp, decode_adopt, decode_init, decode_launch, decode_paths,
-        decode_resolve, decode_resolve_app,
+        COMMAND_NAME_MAX, INSTANCE_MAX, Paths, ViewOp, decode_adopt, decode_init, decode_launch,
+        decode_paths, decode_referrals, decode_resolve, decode_resolve_app, decode_ticket,
     };
     let sent = IpcMessage { badge, ..*msg };
     let placed_paths = |paths: &Paths<'_>, count: u64| view_paths_placed(&sent, paths, count);
@@ -2893,43 +2900,13 @@ pub(crate) fn viewd_requests_hold_on(
     let job_badge = reads & VIEW_READS_JOB_BADGE != 0;
     let launch = reads & VIEW_READS_LAUNCH != 0;
     let adopt = reads & VIEW_READS_ADOPT != 0;
+    let referrals = reads & VIEW_READS_REFERRALS != 0;
     let read = match admitted.op()
     {
-        ViewOp::Init if session => decode_init(&admitted).map(|request| {
-            // With the machine set, its mark is word 2 and its handle the
-            // last cap; the owner root, if any, the cap before it.
-            let machine_set = request.flags & VIEW_MACHINE_SET != 0;
-            let caps = sent.caps();
-            let (owner, handle) = match (machine_set, caps.len())
-            {
-                (true, 4) => (caps.get(2).copied(), caps.get(3).copied()),
-                (true, _) => (None, caps.get(2).copied()),
-                (false, _) => (caps.get(2).copied(), None),
-            };
-            let machine_read = request.machine.map(|m| (m.handle, m.mark))
-                == handle.map(|handle| (handle, sent.word(2)));
-            let mut at = if machine_set { 3 } else { 2 };
-            let mut count = 0u64;
-            let mut placed = true;
-            for set in request.sets()
-            {
-                let block = view_block_at(&sent, at, SET_PATH_MAX);
-                placed &= block.is_some_and(|(name, _)| same(name, set));
-                at = block.map_or(at, |(_, next)| next);
-                count = count.saturating_add(1);
-            }
-            placed
-                && request.flags == sent.word(0)
-                && request.flags & !VIEW_FLAGS == 0
-                && count == sent.word(1)
-                && at == sent.word_count()
-                && sent.caps().first() == request.charges.first()
-                && sent.caps().get(1) == request.charges.get(1)
-                && request.owner_root == owner
-                && machine_read
-                && (machine_set || caps.len() <= 3)
-                && !(request.flags & VIEW_OWNER_IN_MEMORY != 0 && request.owner_root.is_some())
-        }),
+        ViewOp::Init if session =>
+        {
+            decode_init(&admitted).map(|request| view_init_placed(&sent, &request))
+        }
         ViewOp::Resolve if session => decode_resolve(&admitted).map(|name| {
             view_block_at(&sent, 0, COMMAND_NAME_MAX)
                 .is_some_and(|(block, next)| same(block, name) && next == sent.word_count())
@@ -2957,13 +2934,20 @@ pub(crate) fn viewd_requests_hold_on(
             view_block_at(&sent, 0, INSTANCE_MAX)
                 .is_some_and(|(block, next)| same(block, instance) && next == sent.word_count())
         }),
+        ViewOp::Referrals if referrals =>
+        {
+            decode_referrals(&admitted).map(|request| view_referrals_placed(&sent, request))
+        }
+        ViewOp::Ticket if referrals => Ok(view_ticket_placed(&sent, &decode_ticket(&admitted))),
         ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward => Ok(true),
         ViewOp::Init
         | ViewOp::Resolve
         | ViewOp::ResolveApp
         | ViewOp::JobBadge
         | ViewOp::LaunchView
-        | ViewOp::AdoptLeader => Ok(false),
+        | ViewOp::AdoptLeader
+        | ViewOp::Referrals
+        | ViewOp::Ticket => Ok(false),
     };
     match read
     {
@@ -2973,6 +2957,78 @@ pub(crate) fn viewd_requests_hold_on(
             "a view-service request was refused with another code"
         ),
     }
+}
+
+/// Whether `request`, an `INIT` the gate admitted, is `sent` read in place:
+/// its flags and set count in words 0 and 1, with the machine set its mark
+/// in word 2 and its handle the last cap, the owner root, if any, the cap
+/// before it, and its set names the blocks after.
+fn view_init_placed(sent: &IpcMessage, request: &crate::viewd_labels::InitRequest<'_>) -> bool
+{
+    use crate::viewd_labels::{SET_PATH_MAX, VIEW_FLAGS, VIEW_MACHINE_SET, VIEW_OWNER_IN_MEMORY};
+    // With the machine set, its mark is word 2 and its handle the
+    // last cap; the owner root, if any, the cap before it.
+    let machine_set = request.flags & VIEW_MACHINE_SET != 0;
+    let caps = sent.caps();
+    let (owner, handle) = match (machine_set, caps.len())
+    {
+        (true, 4) => (caps.get(2).copied(), caps.get(3).copied()),
+        (true, _) => (None, caps.get(2).copied()),
+        (false, _) => (caps.get(2).copied(), None),
+    };
+    let machine_read =
+        request.machine.map(|m| (m.handle, m.mark)) == handle.map(|handle| (handle, sent.word(2)));
+    let mut at = if machine_set { 3 } else { 2 };
+    let mut count = 0u64;
+    let mut placed = true;
+    for set in request.sets()
+    {
+        let block = view_block_at(sent, at, SET_PATH_MAX);
+        placed &= block.is_some_and(|(name, _)| same(name, set));
+        at = block.map_or(at, |(_, next)| next);
+        count = count.saturating_add(1);
+    }
+    placed
+        && request.flags == sent.word(0)
+        && request.flags & !VIEW_FLAGS == 0
+        && count == sent.word(1)
+        && at == sent.word_count()
+        && sent.caps().first() == request.charges.first()
+        && sent.caps().get(1) == request.charges.get(1)
+        && request.owner_root == owner
+        && machine_read
+        && (machine_set || caps.len() <= 3)
+        && !(request.flags & VIEW_OWNER_IN_MEMORY != 0 && request.owner_root.is_some())
+}
+
+/// Whether `request`, a `REFERRALS` the gate admitted, is `sent` read in
+/// place: its verb in word 0, its argument in word 1, and `WATCH`'s signal
+/// the one cap.
+fn view_referrals_placed(sent: &IpcMessage, request: crate::viewd_labels::ReferralsRequest)
+-> bool
+{
+    use crate::viewd_labels::{REFERRAL_NEXT, REFERRAL_REFUSE, REFERRAL_WATCH, ReferralsRequest};
+    let (verb, argument, signal) = match request
+    {
+        ReferralsRequest::Next { after } => (REFERRAL_NEXT, after, None),
+        ReferralsRequest::Refuse { ticket } => (REFERRAL_REFUSE, ticket, None),
+        ReferralsRequest::Watch { signal } => (REFERRAL_WATCH, 0, Some(signal)),
+    };
+    verb == sent.word(0)
+        && argument == sent.word(1)
+        && signal == sent.caps().first().copied()
+        && sent.caps().len() <= 1
+        && sent.word_count() == 2
+}
+
+/// Whether `request`, a `TICKET` the gate admitted, is `sent` read in
+/// place: its ticket in word 0 and its signal, if any, the one cap.
+fn view_ticket_placed(sent: &IpcMessage, request: &crate::viewd_labels::TicketRequest) -> bool
+{
+    request.ticket == sent.word(0)
+        && request.signal == sent.caps().first().copied()
+        && sent.caps().len() <= 1
+        && sent.word_count() == 1
 }
 
 /// Whether `paths`, `count` of them, are `sent`'s name blocks from
@@ -3283,6 +3339,124 @@ pub(crate) fn viewd_resolve_answer_in_place_holds(reply: &IpcMessage)
             && reply.caps().len() == caps,
         "a resolve answer was not read in place"
     );
+}
+
+/// A [`viewd_labels::REFERRALS`] of each verb and a [`viewd_labels::TICKET`]
+/// built of `word` and `signal` are admitted on the leader's resolver badge
+/// and on a job badge, read back as they were built, and refused on a
+/// resolver badge without `RESOLVER_RIGHT_JOBS`.
+pub(crate) fn viewd_referrals_round_trip_holds(word: u64, signal: u64)
+{
+    use crate::viewd_labels::{
+        LEADER_RESOLVER_BADGE, RESOLVER_BADGE, ReferralsRequest, TABLE, TicketRequest, ViewOp,
+        decode_referrals, decode_ticket, referrals_message, ticket_message,
+    };
+    for request in [
+        ReferralsRequest::Next { after: word },
+        ReferralsRequest::Refuse { ticket: word },
+        ReferralsRequest::Watch { signal },
+    ]
+    {
+        let msg = referrals_message(request);
+        let on_leader = IpcMessage {
+            badge: LEADER_RESOLVER_BADGE,
+            ..msg
+        };
+        let read = gate::gate_with(&TABLE, &on_leader, |_| {}).is_ok_and(|admitted| {
+            admitted.op() == ViewOp::Referrals && decode_referrals(&admitted) == Ok(request)
+        });
+        assert!(read, "a referrals request was not read back as built");
+        let on_resolver = IpcMessage {
+            badge: RESOLVER_BADGE,
+            ..msg
+        };
+        assert!(
+            gate::gate_with(&TABLE, &on_resolver, |_| {}).is_err(),
+            "a referrals request was admitted without the jobs right"
+        );
+    }
+    for signal in [None, Some(signal)]
+    {
+        let request = TicketRequest {
+            ticket: word,
+            signal,
+        };
+        let msg = IpcMessage {
+            badge: viewd_job_badge(),
+            ..ticket_message(request)
+        };
+        let read = gate::gate_with(&TABLE, &msg, |_| {}).is_ok_and(|admitted| {
+            admitted.op() == ViewOp::Ticket && decode_ticket(&admitted) == request
+        });
+        assert!(read, "a ticket request was not read back as built");
+    }
+}
+
+/// A [`viewd_labels::ReferralAnswer`] of the ticket `ticket`, the masks
+/// `masks` (read-write, read-only), the identifier `identifier` and the
+/// entry name `entry` is built exactly when it is valid, and its reply is
+/// read back as it was built.
+pub(crate) fn viewd_referral_answer_round_trip_holds(
+    ticket: u64,
+    masks: (u64, u64),
+    identifier: &[u8],
+    entry: &[u8],
+)
+{
+    use crate::viewd_labels::ReferralAnswer;
+    let answer = ReferralAnswer {
+        ticket,
+        read_write: masks.0,
+        read_only: masks.1,
+        identifier,
+        entry,
+    };
+    let reply = answer.reply();
+    assert!(
+        reply.is_some() == answer.is_valid(),
+        "a referral answer was built when it is not valid, or not when it is"
+    );
+    if let Some(reply) = reply
+    {
+        let read = ReferralAnswer::from_reply(&reply);
+        assert!(
+            read.is_some_and(|read| read.ticket == ticket
+                && read.read_write == masks.0
+                && read.read_only == masks.1
+                && same_bytes(read.identifier, identifier)
+                && same_bytes(read.entry, entry)),
+            "a referral answer was not read back as built"
+        );
+    }
+}
+
+/// The view service's referral replies: a reply
+/// `viewd_labels::ReferralAnswer` reads is the reply of the answer it
+/// reads, and a reply `viewd_labels::pending_ticket` reads the reply of its
+/// ticket.
+pub(crate) fn viewd_referral_replies_hold(msg: &IpcMessage)
+{
+    use crate::viewd_labels::{ReferralAnswer, pending_reply, pending_ticket};
+    if let Some(answer) = ReferralAnswer::from_reply(msg)
+    {
+        let same = answer.reply().is_some_and(|reply| {
+            reply.label == msg.label
+                && same_words(reply.words(), msg.words())
+                && reply.caps().is_empty()
+        });
+        assert!(
+            same,
+            "a referral answer was not the reply of the answer it read"
+        );
+    }
+    if let Some(ticket) = pending_ticket(msg)
+    {
+        let reply = pending_reply(ticket);
+        assert!(
+            reply.label == msg.label && same_words(reply.words(), msg.words()),
+            "a pending reply was not the reply of the ticket it read"
+        );
+    }
 }
 
 /// The view service's replies: a reply `viewd_labels::ResolveAnswer` or
@@ -6561,8 +6735,8 @@ mod tests
     {
         use crate::viewd_labels::{
             InitAnswer, LEADER_RESOLVER_BADGE, RESOLVER_BADGE, ResolveAnswer, SESSIOND_BADGE,
-            TABLE, ViewOp, decode_adopt, decode_init, decode_launch, decode_paths, decode_resolve,
-            decode_resolve_app,
+            TABLE, ViewOp, decode_adopt, decode_init, decode_launch, decode_paths,
+            decode_referrals, decode_resolve, decode_resolve_app, decode_ticket,
         };
         let seeds: Vec<IpcMessage> = named_seeds()
             .iter()
@@ -6580,6 +6754,8 @@ mod tests
                         ViewOp::JobBadge => decode_paths(&admitted).is_ok(),
                         ViewOp::LaunchView => decode_launch(&admitted).is_ok(),
                         ViewOp::AdoptLeader => decode_adopt(&admitted).is_ok(),
+                        ViewOp::Referrals => decode_referrals(&admitted).is_ok(),
+                        ViewOp::Ticket => decode_ticket(&admitted).signal.is_some(),
                         ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward => true,
                     }
             })
@@ -6637,6 +6813,82 @@ mod tests
                 .any(|m| ResolveAnswer::from_reply(m).is_some_and(|a| a.interpreted))
         );
         assert!(seeds.iter().any(|m| InitAnswer::from_reply(m).is_some()));
+    }
+
+    // Defect caught: a referral answer's round trip that compared the names
+    // it read back by address, which no valid answer passes.
+    #[test]
+    fn a_referral_answer_round_trip_holds_on_valid_and_refused_answers()
+    {
+        use super::viewd_referral_answer_round_trip_holds as holds;
+        use crate::viewd_labels::REFERRED_FILES;
+        let files = REFERRED_FILES;
+        holds(1, (files, 0), b"app", b"e");
+        holds(u64::MAX, (0, files), b"test.seraph.asks.files", b"files");
+        holds(7, (files, 0), b"a", b"two-words");
+        holds(0, (files, 0), b"app", b"e");
+        holds(1, (0, 0), b"app", b"e");
+        holds(1, (files, files), b"app", b"e");
+        holds(1, (files, 0), b"", b"e");
+    }
+
+    // Defect caught: seeds that no longer reach the view service's REFERRALS
+    // decoder on the verb that reads and the verb that takes a cap, its
+    // TICKET decoder with a signal, or the two replies of a referral, so the
+    // search starts from no input they read.
+    #[test]
+    fn the_seeds_reach_the_referral_rows_and_decoders()
+    {
+        use crate::viewd_labels::{
+            LEADER_RESOLVER_BADGE, ReferralAnswer, ReferralsRequest, TABLE, ViewOp,
+            decode_referrals, decode_ticket, pending_ticket,
+        };
+        let seeds: Vec<IpcMessage> = named_seeds()
+            .iter()
+            .map(|(_, bytes)| input_message(bytes))
+            .collect();
+        for verb in [
+            crate::viewd_labels::REFERRAL_NEXT,
+            crate::viewd_labels::REFERRAL_WATCH,
+        ]
+        {
+            assert!(seeds.iter().any(|m| {
+                let m = IpcMessage {
+                    badge: LEADER_RESOLVER_BADGE,
+                    ..*m
+                };
+                crate::gate::gate_with(&TABLE, &m, |_| {}).is_ok_and(|admitted| {
+                    admitted.op() == ViewOp::Referrals
+                        && decode_referrals(&admitted).is_ok_and(|request| {
+                            matches!(
+                                (request, verb),
+                                (
+                                    ReferralsRequest::Next { .. },
+                                    crate::viewd_labels::REFERRAL_NEXT
+                                ) | (
+                                    ReferralsRequest::Watch { .. },
+                                    crate::viewd_labels::REFERRAL_WATCH
+                                )
+                            )
+                        })
+                })
+            }));
+        }
+        assert!(seeds.iter().any(|m| {
+            let m = IpcMessage {
+                badge: crate::property::viewd_job_badge(),
+                ..*m
+            };
+            crate::gate::gate_with(&TABLE, &m, |_| {}).is_ok_and(|admitted| {
+                admitted.op() == ViewOp::Ticket && decode_ticket(&admitted).signal.is_some()
+            })
+        }));
+        assert!(
+            seeds
+                .iter()
+                .any(|m| ReferralAnswer::from_reply(m).is_some())
+        );
+        assert!(seeds.iter().any(|m| pending_ticket(m).is_some()));
     }
 
     /// The seeds of the fuzz target `ipc`, each with its file name.

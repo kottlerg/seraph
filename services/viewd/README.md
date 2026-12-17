@@ -28,8 +28,10 @@ end revokes every capability minted on them
   to the same answer, which sessiond takes for an app leader
   ([docs/ipc-interface.md](docs/ipc-interface.md)). The leader starts jobs on it (`JOB_BADGE`),
   and a job badge composes and installs the launch view of a child `CREATE_FROM_APP` made
-  (`LAUNCH_VIEW`), with the view installer over the leader sessiond hands over (`ADOPT_LEADER`)
-  ([docs/launch.md](docs/launch.md)).
+  (`LAUNCH_VIEW`), with the view installer over the leader sessiond hands over (`ADOPT_LEADER`);
+  a launch naming a path beyond its job's ceiling is referred to the leader instead, which reads
+  and refuses the referrals (`REFERRALS`), and its launcher reads the end on its job badge
+  (`TICKET`) ([docs/launch.md](docs/launch.md)).
 - **The namespace endpoint.** Every node cap of the view, and of each launch view, is minted on it,
   and a walk that reaches an entry held in another server is forwarded there
   ([docs/view.md](docs/view.md)).
@@ -53,11 +55,10 @@ The view holds `/apps`, `/commands`, `/files`, `/settings`, `/temp`, `/runtime` 
 with `/system` and `/programs` read-only for the profiles that set the operator option, and an
 app leader's `/self` and the container and groups its entry declares. The
 composition rules, the tree, its storage mapping and the forwarded walks are
-[docs/view.md](docs/view.md)'s; the jobs, the launch views composed from the view, their install
-and their lifetimes are [docs/launch.md](docs/launch.md)'s; the in-memory trees, their charging and
-their bounds are
-[docs/tmpfs.md](docs/tmpfs.md)'s; the app trees, their block checks and their bounds are
-[docs/apps.md](docs/apps.md)'s.
+[docs/view.md](docs/view.md)'s; the jobs, the launch views composed from the view, their install,
+the referrals and their lifetimes are [docs/launch.md](docs/launch.md)'s; the in-memory trees, their
+charging and their bounds are [docs/tmpfs.md](docs/tmpfs.md)'s; the app trees, their block checks
+and their bounds are [docs/apps.md](docs/apps.md)'s.
 
 ---
 
@@ -83,11 +84,12 @@ viewd/
 │   └── src/
 │       ├── lib.rs         # Composer, View, the notices, the qualified names, the storage paths
 │       ├── launch/        # A launch view's holdings: a job's ceiling and a launch's grant
+│       ├── referral/      # The tickets of the launches referred to the leader, their ends
 │       └── tests.rs       # The composition rules and the storage mapping
 ├── docs/
 │   ├── apps.md            # The app trees, their block checks, charging, bounds and requests
 │   ├── ipc-interface.md   # The endpoints, the request labels, the namespace labels
-│   ├── launch.md          # Jobs, launch views, their grant, install, tree and lifetimes
+│   ├── launch.md          # Jobs, launch views, their grant, referrals, install, tree and lifetimes
 │   ├── tmpfs.md           # The in-memory trees, their charging, bounds and requests
 │   └── view.md            # The composition, the tree, the storage mapping, forwarded walks
 ├── src/
@@ -96,8 +98,9 @@ viewd/
 │   │   ├── backend.rs     # The NS_* labels over the trees
 │   │   ├── files.rs       # FS_SESSION, FS_OPEN, FS_READ, FS_READ_MEMORY: the block checks
 │   │   └── trees.rs       # The seal verified by procmgr, read from the store, the trees held
-│   ├── launch/            # Jobs and launch views: JOB_BADGE, LAUNCH_VIEW, ADOPT_LEADER, the ends
-│   │   ├── mod.rs         # Launches, the badges, the launch, the event queue's drain
+│   ├── launch/            # Jobs and launch views: JOB_BADGE, LAUNCH_VIEW, ADOPT_LEADER,
+│   │   │                  # REFERRALS, TICKET, the ends
+│   │   ├── mod.rs         # Launches, the badges, the launch, the referrals, the event drain
 │   │   └── calls.rs       # QUERY_IDENTITY, the manifest's READ_APP_FILE, INSTALL_VIEW, OBSERVE
 │   ├── main.rs            # Startup, the request endpoint's loop, INIT, the namespace threads
 │   ├── machine.rs         # The machine set read through the statement's verified-index handle
@@ -138,6 +141,8 @@ viewd/
 | (`INIT` cap[2]) | The owner root, when the session holds owner storage on disk: `/files`, `/settings`, the containers and the groups |
 | (`ADOPT_LEADER` cap[0]) | The view installer over the leader: every launch view is installed through it |
 | (`ADOPT_LEADER` cap[1]) | An app leader's launcher handle with `LAUNCHER_RIGHT_QUERY` alone: the leader's app is read on it once, and it is deleted |
+| (`REFERRALS` cap[0]) | The leader's signal, a Notification capability with the notify right alone: sent when a referral is queued, kept for the session's life |
+| (`TICKET` cap[0]) | A launcher's signal, a Notification capability with the notify right alone: sent and deleted when its ticket ends |
 
 ---
 
@@ -148,7 +153,9 @@ hash refuses it, a shared command is listed only under qualified names, the boun
 mapping of `/settings/<identifier>`, a container and a group under the root pin and the instance,
 and a launch's holdings (a job's ceiling, a launch's grant in its order of refusals, `/`, read-only
 asks, `/tmp`, the trees passed down a job, the own storage its entry declares, the working
-directory's refusals, and the session's table of groups and its bound). `tmpfs/` is host-tested: a
+directory's refusals, the session's table of groups and its bound, and the entries a launch beyond
+the ceiling refers), and the referral tickets (the quota, the timeout seen without a thread, the
+ends, the release of a ticket and of its signal on every path). `tmpfs/` is host-tested: a
 tree's operations, its bounds, its refusals that change nothing, and a random walk of operations
 against a model, with Kani proofs of the page map and the node references. `apps/` is host-tested: a
 tree built from a seal's lines and its refusals, each block checked by its path to its line's root
@@ -167,7 +174,8 @@ library app's files under `/apps`, and finds the file each broken copy of it bre
 absent ([programs/usertest/README.md](../../programs/usertest/README.md) § Session view); it then
 launches each of the programs set's launch apps through a job badge, whose child checks what its
 launch view lists, absent and read-only, its `/self`, its declared storage, a passed tree and its
-working directory, and finds each refusal a boot can reach (§ Launch views); svctest's sessiond
+working directory, finds each refusal a boot can reach, and, as the leader, refuses a referred
+launch, lets a second time out and fills a job's ticket quota (§ Launch views); svctest's sessiond
 phase finds an app leader's `/self`, container and group in the session view.
 
 ---
@@ -178,7 +186,7 @@ phase finds an app leader's `/self`, container and group in the session view.
 |---|---|
 | [docs/ipc-interface.md](docs/ipc-interface.md) | The endpoints, the labels, the replies |
 | [docs/view.md](docs/view.md) | The composition, the tree, the storage mapping, forwarded walks |
-| [docs/launch.md](docs/launch.md) | Jobs, launch views, their grant, install, tree and lifetimes |
+| [docs/launch.md](docs/launch.md) | Jobs, launch views, their grant, referrals, install, tree and lifetimes |
 | [docs/tmpfs.md](docs/tmpfs.md) | The in-memory trees, their charging, bounds and requests |
 | [docs/apps.md](docs/apps.md) | The app trees, their block checks, charging, bounds and requests |
 | [services/fs/docs/fs-driver-protocol.md](../fs/docs/fs-driver-protocol.md) | The labels the tmpfs and apps endpoints serve |

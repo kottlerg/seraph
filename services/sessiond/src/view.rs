@@ -384,9 +384,12 @@ impl Sessiond
         let (root, sequence) = initialised?;
         self.trust.raise(sequence);
         view.root = root;
+        // Grant, since the leader hands the view service its signal on it
+        // (`REFERRALS` `REFERRAL_WATCH`); the gate refuses, and deletes,
+        // a cap on every other request it sends.
         view.resolver = syscall::cap_derive_badge(
             view.request,
-            syscall::RIGHTS_EP_SEND,
+            syscall::RIGHTS_EP_SEND_GRANT,
             vl::LEADER_RESOLVER_BADGE,
         )
         .map_err(|_| failed("its resolver"))?;

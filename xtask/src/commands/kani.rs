@@ -112,8 +112,10 @@ const SHARDS: &[(&str, usize)] = &[
 /// with no entry ([`weight_flags`]). A host test fails on an entry that names
 /// no harness of the tree. The times of every split crate are those of
 /// `build-test` run 49823436782, but for sessiond-config's, whose times are
-/// those of run 50071300516, and ipc's `viewd_labels` launch-request and
-/// referral-reply harnesses, whose times are those of run 50049343854.
+/// those of run 50071300516, ipc's `viewd_labels` launch-request and
+/// referral-reply harnesses and fatfs-parse's removal-scan-places step,
+/// whose times are those of run 50049343854, and ipc's `procmgr_labels`
+/// identity-answer harnesses, whose times are those of run 50105144222.
 const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "app-manifest",
@@ -294,6 +296,11 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     ),
     (
         "fatfs-parse",
+        "proofs::each_long_name_slot_steps_a_removal_scan_places",
+        63,
+    ),
+    (
+        "fatfs-parse",
         "proofs::each_long_name_slot_steps_its_run",
         78,
     ),
@@ -363,6 +370,16 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
         "ipc",
         "procmgr_labels::proofs::every_child_entry_round_trips",
         157,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_identity_answer_is_decoded_exactly",
+        77,
+    ),
+    (
+        "ipc",
+        "procmgr_labels::proofs::every_identity_answer_is_read_back_as_it_was_built",
+        257,
     ),
     (
         "ipc",

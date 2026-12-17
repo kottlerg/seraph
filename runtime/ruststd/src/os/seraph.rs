@@ -2486,6 +2486,9 @@ pub mod log {
     }
 
     /// Send the calling thread's queue, which holds lines (`::log::release_held`).
+    /// Kept out of line, as [`allocate_queue`] is.
+    #[cold]
+    #[inline(never)]
     fn release() {
         let _ = HELD.try_with(|held| {
             if let Ok(mut held) = held.try_borrow_mut()
@@ -2529,31 +2532,10 @@ pub mod log {
     /// lines are sent as they are logged. A name registration
     /// ([`register_name`]) is never held.
     #[stable(feature = "seraph_ext", since = "1.0.0")]
+    #[inline]
     pub fn hold() -> LogHold {
-        let not_held = LogHold { began: false, _thread: PhantomData };
-        if !HAS_QUEUE.get() {
-            let allocated = HELD
-                .try_with(|held| {
-                    let Ok(mut held) = held.try_borrow_mut() else {
-                        return false;
-                    };
-                    if held.is_none() {
-                        // SAFETY: all-zero bytes are an empty queue
-                        // (`::log::HeldQueue`): every field is an integer,
-                        // a `bool` or a byte array. The queue is allocated
-                        // zeroed because it is too large to build on a
-                        // stack.
-                        *held = Box::<::log::HeldQueue>::try_new_zeroed()
-                            .ok()
-                            .map(|queue| unsafe { queue.assume_init() });
-                    }
-                    held.is_some()
-                })
-                .unwrap_or(false);
-            if !allocated {
-                return not_held;
-            }
-            HAS_QUEUE.set(true);
+        if !HAS_QUEUE.get() && !allocate_queue() {
+            return LogHold { began: false, _thread: PhantomData };
         }
         let mut state = HOLD.get();
         state.begin();
@@ -2561,10 +2543,41 @@ pub mod log {
         LogHold { began: true, _thread: PhantomData }
     }
 
+    /// Allocate the calling thread's held queue, at its first hold; `false`
+    /// when it cannot be allocated, and the hold is then not begun. Kept out
+    /// of line, so [`hold`], inlined into a server's per-request lock, is a
+    /// few loads and stores.
+    #[cold]
+    #[inline(never)]
+    fn allocate_queue() -> bool {
+        let allocated = HELD
+            .try_with(|held| {
+                let Ok(mut held) = held.try_borrow_mut() else {
+                    return false;
+                };
+                if held.is_none() {
+                    // SAFETY: all-zero bytes are an empty queue
+                    // (`::log::HeldQueue`): every field is an integer, a
+                    // `bool` or a byte array. The queue is allocated zeroed
+                    // because it is too large to build on a stack.
+                    *held = Box::<::log::HeldQueue>::try_new_zeroed()
+                        .ok()
+                        .map(|queue| unsafe { queue.assume_init() });
+                }
+                held.is_some()
+            })
+            .unwrap_or(false);
+        if allocated {
+            HAS_QUEUE.set(true);
+        }
+        allocated
+    }
+
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     impl Drop for LogHold {
         /// End the hold; the end of the outermost sends the thread's queue
         /// when it holds lines (`::log::release_held`).
+        #[inline]
         fn drop(&mut self) {
             if !self.began {
                 return;

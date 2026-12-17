@@ -282,6 +282,11 @@ sessiond's word, maps it to an app of the view as a launch does, and reads the e
 under the recorded seal: the session view then serves the leader its app's own storage as its entry
 declares it ([view.md](view.md) § The tree). A program leader holds none.
 
+The view service answers within `ADOPT_DEADLINE_MS` (50 s) of the start of its answer: each call
+it makes is bounded by what remains of it, and a call the deadline ends fails the request
+(`NOT_ADMITTED` for the query of procmgr's record, `IO_ERROR` otherwise). sessiond waits
+`ADOPT_TIMEOUT_MS` (60 s), above it.
+
 Reply `SUCCESS` with no word and no cap. cap[1] is deleted on every path.
 
 | Code | Meaning |
@@ -292,7 +297,7 @@ Reply `SUCCESS` with no word and no cap. cap[1] is deleted on every path.
 | `NOT_ADMITTED` | procmgr recorded no app identity for the leader, or no set row of the session maps it; the installer is deleted |
 | `MANIFEST_REFUSED` | As for `LAUNCH_VIEW`; the installer is deleted |
 | `LIMIT` | The groups of the leader's app do not fit the session's `GROUPS_HELD_MAX` (256); the installer is deleted |
-| `IO_ERROR` | A call to procmgr or a read failed; the installer is deleted |
+| `IO_ERROR` | A call to procmgr or a read failed or ran past the deadline; the installer is deleted |
 
 ---
 

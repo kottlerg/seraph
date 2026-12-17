@@ -772,7 +772,8 @@ fn every_seeded_interleaving_of_forest_edits_keeps_the_forest_and_its_reach()
     assert!(
         hoisted > 100,
         "capabilities checked while hoisted past a model ancestor: {hoisted}"
-    );}
+    );
+}
 
 /// Occupy a slot of `cs` holding `object` (an address the tree code never
 /// dereferences) and return its stamped `SlotId`.

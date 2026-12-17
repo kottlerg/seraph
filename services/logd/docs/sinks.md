@@ -768,8 +768,8 @@ capability space.
   subscription's index and a generation. When the subscriber dies its slots go, the token falls to
   logd's one reference, and logd ends the subscription and deletes the signal, keeping the token for
   the index's next subscription. The token, not the Notification, is observed because the
-  subscriber's wait on the Notification, and its wait-set membership, are references the kernel
-  counts, so the Notification does not fall to one while the subscriber waits on it. Every holder of
+  subscriber's wait on the Notification is a reference the kernel counts, so the Notification does
+  not fall to one while the subscriber waits on it. Every holder of
   a name shares that name's one badge (`log_labels::LOG_QUERY_AUTHORITY`, `LOG_FOLLOW_AUTHORITY`),
   so a subscriber cannot be told apart by its badge, and the death cascade cannot end it. A
   subscriber ends its own subscription the same way, by deleting its token; logd ends it on the

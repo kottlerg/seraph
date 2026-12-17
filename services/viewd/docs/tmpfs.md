@@ -157,8 +157,8 @@ the tree's node as its other pages are.
   end sessiond revokes that original, which ends every cap handed out on the objects, wherever it
   went, and the objects with them: a caller blocked on a socket returns `NoReceiver`, as its
   endpoint has no receive cap left, and a thread waiting on a FIFO's notification returns
-  `Interrupted`. A wait-set membership holds its own reference on its source, so an object a
-  holder keeps in a wait set is freed only once the member is removed or the wait set is freed
+  `Interrupted`. A wait-set membership holds no reference on its source, so an object a holder
+  keeps in a wait set is freed with the others and leaves the set
   ([ipc-internals.md](../../../core/kernel/docs/ipc-internals.md) § Wait Set Add/Remove). A ring
   page is a grant taken through a charge-only handle, so memmgr revokes every copy handed out of
   it at the view service's death, and the page joins the free pool once no address space maps it;

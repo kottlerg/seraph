@@ -853,16 +853,32 @@ pub fn run_all(ctx: &TestContext)
     );
     run_test!("wait_set::remove", wait_set::remove(ctx));
     run_test!(
-        "wait_set::source_notification_pinned_by_member",
-        wait_set::source_notification_pinned_by_member(ctx)
+        "wait_set::source_freed_with_its_last_capability_notification",
+        wait_set::source_freed_with_its_last_capability_notification(ctx)
     );
     run_test!(
-        "wait_set::source_eventqueue_pinned_by_member",
-        wait_set::source_eventqueue_pinned_by_member(ctx)
+        "wait_set::source_freed_with_its_last_capability_eventqueue",
+        wait_set::source_freed_with_its_last_capability_eventqueue(ctx)
     );
     run_test!(
-        "wait_set::source_endpoint_pinned_by_member",
-        wait_set::source_endpoint_pinned_by_member(ctx)
+        "wait_set::source_freed_with_its_last_capability_endpoint",
+        wait_set::source_freed_with_its_last_capability_endpoint(ctx)
+    );
+    run_test!(
+        "wait_set::set_deleted_before_its_member",
+        wait_set::set_deleted_before_its_member(ctx)
+    );
+    run_test!(
+        "wait_set::dead_member_leaves_the_others_waking",
+        wait_set::dead_member_leaves_the_others_waking(ctx)
+    );
+    run_test!(
+        "wait_set::anchored_members_freed_by_revoke",
+        wait_set::anchored_members_freed_by_revoke(ctx)
+    );
+    run_test!(
+        "wait_set::set_and_member_in_one_cascade",
+        wait_set::set_and_member_in_one_cascade(ctx)
     );
 
     // ── IPC syscalls ──────────────────────────────────────────────────────────

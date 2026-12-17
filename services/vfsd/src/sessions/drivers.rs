@@ -420,8 +420,8 @@ fn forget(endpoint: &Endpoint)
 }
 
 /// Give a run back to memmgr, its cap deleted first. memmgr holds back a
-/// region an endpoint retyped from it still lives in (an endpoint a driver's
-/// wait set keeps) until the endpoint dies.
+/// region an endpoint retyped from it still lives in until the endpoint
+/// dies.
 fn give_back(run: &Run, ipc_buf: *mut u64)
 {
     let _ = syscall::cap_delete(run.cap);

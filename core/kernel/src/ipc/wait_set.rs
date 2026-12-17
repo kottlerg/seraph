@@ -32,11 +32,15 @@
 //! This is a design choice, not a capacity bound: each source carries one
 //! `wait_set` pointer and member index, a fixed cost per source.
 //!
-//! # Lifetime — wait-set membership refcount
-//! Each member holds a +1 reference on its source's `KernelObjectHeader`, per
-//! core/kernel/docs/capability-internals.md § Kernel Object Reference Counting
-//! and core/kernel/docs/ipc-internals.md § Wait Set Add/Remove. See
-//! [`source_header`] for the member-to-header mapping.
+//! # Lifetime — members hold no reference
+//! A member holds no reference on its source, and a source's back-pointer
+//! none on its set: each object lives as long as its own capabilities and
+//! pins. Whichever of the two is torn down first detaches the member, the
+//! source's teardown through [`detach_dying_source`] and the set's through
+//! [`wait_set_drop`], each under both locks, so an occupied member read under
+//! the set's lock names a source not yet freed, and a back-pointer read under
+//! the source's lock names a set not yet freed
+//! (core/kernel/docs/ipc-internals.md § Wait Set Add/Remove).
 //!
 //! # Thread safety
 //! Every operation serialises on the set's own `lock`; a notifying source's
@@ -71,57 +75,6 @@ pub enum WaitSetSourceTag
     Endpoint = 0,
     Notification = 1,
     EventQueue = 2,
-}
-
-// ── Source wrapper layout ─────────────────────────────────────────────────────
-
-/// Byte distance from the start of an Endpoint/Notification/EventQueue retype slot
-/// (where the wrapper carrying `KernelObjectHeader` lives) to the embedded
-/// state body. Equals `size_of::<EndpointObject>() == size_of::<NotificationObject>()
-/// == size_of::<EventQueueObject>() == 24` — see
-/// `cap::retype::EVENT_QUEUE_WRAPPER_BYTES` and the `dispatch_for` entries in
-/// `core/kernel/src/cap/retype.rs`. The wrapper structs themselves are defined
-/// in `core/kernel/src/cap/object.rs`.
-const SOURCE_WRAPPER_BYTES: usize = 24;
-
-// `source_header` subtracts SOURCE_WRAPPER_BYTES from a state pointer and then
-// `dec_ref`s through the result, and each construction site places the state at
-// `size_of::<Wrapper>()`; a wrapper that grew without this constant would land
-// the subtraction inside the wrapper. Anchor the constant to all three wrappers.
-const _: () = {
-    assert!(SOURCE_WRAPPER_BYTES == core::mem::size_of::<crate::cap::object::EndpointObject>());
-    assert!(SOURCE_WRAPPER_BYTES == core::mem::size_of::<crate::cap::object::NotificationObject>());
-    assert!(SOURCE_WRAPPER_BYTES == core::mem::size_of::<crate::cap::object::EventQueueObject>());
-};
-
-/// Derive the `KernelObjectHeader` pointer from a registered source state
-/// pointer.
-///
-/// Wait-set membership holds a +1 reference on this header (see
-/// [`waitset_add`] / [`waitset_remove`] / [`wait_set_drop`]).
-///
-/// # Safety
-/// `state_ptr` must be the state pointer registered by `waitset_add` and must
-/// point into a retype-backed source slot (Endpoint/Notification/EventQueue). The
-/// production paths in `sys_cap_create_*` always retype-back these objects,
-/// and the dealloc arms in `cap::object::dealloc_object_one` assert
-/// a non-null `ancestor`; there is no other construction path.
-unsafe fn source_header(state_ptr: *mut u8) -> *mut crate::cap::object::KernelObjectHeader
-{
-    #[expect(
-        clippy::cast_ptr_alignment,
-        reason = "the retype slot is allocated to the alignment of its wrapper (`EndpointObject` / \
-                  `NotificationObject` / `EventQueueObject`), each of which begins with a \
-                  `KernelObjectHeader` (8-byte aligned); the state body is 24 bytes past that \
-                  start so subtracting 24 lands on the wrapper start"
-    )]
-    // SAFETY: state_ptr is the inner-body pointer; the wrapper (with header at
-    // offset 0) precedes it by SOURCE_WRAPPER_BYTES inside the same retype slot.
-    unsafe {
-        state_ptr
-            .sub(SOURCE_WRAPPER_BYTES)
-            .cast::<crate::cap::object::KernelObjectHeader>()
-    }
 }
 
 // ── WaitSetMember ─────────────────────────────────────────────────────────────
@@ -200,13 +153,13 @@ pub struct WaitSetState
     ///
     /// Lock order: `<source>.lock` OUTER, `WaitSetState.lock` INNER, per
     /// core/kernel/docs/scheduling-internals.md § Lock Hierarchy rule 2;
-    /// `wait_set_drop` clears source back-pointers before taking this lock.
+    /// `wait_set_drop` takes only a ticket on a source's lock under this one,
+    /// and waits for a queued ticket with this lock released.
     ///
-    /// Source liveness during member dispatch is guaranteed by the
-    /// membership refcount (see module docs); the lock-order discipline
-    /// continues to govern back-pointer consistency and the side channels
-    /// between `notification_send`/`event_queue_post`/`endpoint_call` and
-    /// `waitset_notify`.
+    /// Under this lock an occupied member names a source not yet freed: the
+    /// source's teardown vacates the member under it before the free (module
+    /// docs). A member and its source's back-pointer change together, under
+    /// both locks.
     pub lock: crate::sync::Spinlock,
     /// Inline member array of `capacity` slots. A slot with
     /// `source_ptr.is_null()` is vacant. Fixed at construction.
@@ -744,10 +697,10 @@ unsafe fn next_ready_member(ws: &mut WaitSetState) -> Option<u64>
     // so a readiness that lapsed since the push is skipped, and the backstop
     // walk follows an empty ring; see core/kernel/docs/ipc-internals.md
     // § Wait Path (Wait Set) steps 2 and 3.
-    // SAFETY: an occupied member's source is pinned alive by the +1 reference
-    // the member holds on its header (module docs); the reads are lock-free
-    // atomic loads, with no source lock (which would invert the
-    // source.lock -> ws.lock order).
+    // SAFETY: ws.lock is held, under which an occupied member's source is not
+    // yet freed: its teardown vacates the member under this lock before the
+    // free (module docs). The reads are lock-free atomic loads, with no
+    // source lock (which would invert the source.lock -> ws.lock order).
     ws.next_ready(|m| unsafe { source_is_ready(m.source_ptr, m.source_tag) })
 }
 
@@ -861,96 +814,227 @@ pub unsafe fn waitset_remove(ws: *mut WaitSetState, source_ptr: *mut u8) -> Resu
     Ok(())
 }
 
-/// Free all resources of `ws` and wake every blocked waiter.
+/// Members [`wait_set_drop`] detaches between two interrupt windows: the
+/// set's lock is released and an
+/// [`interrupt_window`](crate::cap::object::interrupt_window) opened after
+/// each such batch, so the walk of a set sized to `WAIT_SET_MAX_MEMBERS`
+/// masks interrupts for one batch at a time.
+#[cfg(not(test))]
+const DETACH_BATCH_MEMBERS: u32 = 16;
+
+/// Tear down `ws`, whose last reference is gone: detach every member from
+/// its source, then wake every blocked waiter with its park stamped
+/// `PARK_DISPOSITION_INTERRUPTED`. The caller, the `WaitSet` arm of
+/// `cap::object::dealloc_object_one`, frees the set afterwards.
 ///
-/// Clears back-pointers on all registered sources so they stop notifying,
-/// then `dec_ref`s the +1 cap-level reference that wait-set membership held
-/// on each source, handing each source whose count reaches 0 (the member's
-/// +1 was the last cap-level reference) to `on_zero`. Finally wakes every
-/// blocked waiter with its park stamped `PARK_DISPOSITION_INTERRUPTED`.
+/// A member holds no reference on its source, so the source may be torn down
+/// at the same time; whichever teardown reaches the source's lock first
+/// detaches the member, under both locks (module docs). The members are
+/// walked under `ws.lock`, under which an occupied member names a source not
+/// yet freed. For each, a ticket is taken on the source's lock
+/// ([`Spinlock::take_ticket`], which never waits), which keeps the source
+/// allocated until its release: the source's teardown vacates the member
+/// under `ws.lock`, after this ticket, and waits out the tickets on its lock
+/// before the free (`ipc::wait_out_bound_tickets`). A ticket served at once
+/// holds both locks, and the member is detached. Otherwise `ws.lock` is
+/// released, interrupts staying disabled, the ticket is waited for with no
+/// other lock held, so a holder ahead of it that wants `ws.lock` (a
+/// signaller's `waitset_notify`, the source's own detach) finds it free, and
+/// `ws.lock` is taken again under the source's lock, in the canonical order;
+/// the member is detached if it still names the source, and the source's
+/// teardown has detached it otherwise. No new member arrives meanwhile: an add
+/// needs a reference to the set.
 ///
-/// The caller — the `WaitSet` arm of `cap::object::dealloc_object_one` —
-/// reclaims each source `on_zero` receives. `on_zero` runs with no lock held,
-/// once per zeroed source, in member order.
+/// [`Spinlock::take_ticket`]: crate::sync::Spinlock::take_ticket
 ///
 /// # Safety
-/// `ws` must be a valid pointer. After this call `ws` itself is NOT freed —
-/// the caller drops the outer `WaitSetObject` storage. No lock is held, and
-/// interrupts may be taken (the waiter drain opens interrupt windows).
-///
-/// Lock discipline: clears each source's back-pointer FIRST under the
-/// source's own lock — this is the inverse of the `notification_send →
-/// waitset_notify` direction (`source.lock` → `ws.lock`), and walking the
-/// members under `ws.lock` while taking source locks would invert that
-/// order. By clearing back-pointers first we guarantee no future
-/// `waitset_notify` call references this ws; we then take `ws.lock` only
-/// to wake the blocked waiters. The `dec_ref` calls, and `on_zero`, happen
-/// after `clear_source_backpointer` returns, so they hold no source IPC
-/// lock.
+/// `ws` must be a valid pointer to a set whose last reference is gone. After
+/// this call `ws` itself is NOT freed — the caller drops the outer
+/// `WaitSetObject` storage, after waiting out the tickets on `ws.lock`. No
+/// lock is held, and interrupts may be taken (the walk and the waiter drain
+/// open interrupt windows).
 #[cfg(not(test))]
-pub unsafe fn wait_set_drop(
-    ws: *mut WaitSetState,
-    mut on_zero: impl FnMut(core::ptr::NonNull<crate::cap::object::KernelObjectHeader>),
-)
+pub unsafe fn wait_set_drop(ws: *mut WaitSetState)
 {
     // SAFETY: ws valid for &mut access for the duration; the caller is
-    // dealloc_object on a refcount==0 cap, no other syscall path can hold
-    // ws_state at this point.
+    // dealloc_object on a refcount==0 cap, and every other path that reaches
+    // the state (a source's detach, a signaller's notify) takes ws.lock.
     let ws_ref = unsafe { &mut *ws };
 
-    // Walk the occupied members without ws.lock: the back-pointer clears
-    // below take each source's lock, and holding ws.lock across them would
-    // invert the source.lock → ws.lock order. Once cleared, no concurrent
-    // notification_send / event_queue_post / endpoint_call can reach
-    // waitset_notify for this wait set; nothing else writes the members of a
-    // set whose refcount is 0.
-    for slot in ws_ref.members()
+    // SAFETY: the returned flags are passed, through the walk and the drain,
+    // to the unlock_raw below; no lock is held (contract).
+    let mut saved = unsafe { ws_ref.lock.lock_raw() };
+    let mut in_batch = 0u32;
+    for idx in 0..usize::from(ws_ref.capacity)
     {
-        if !slot.is_occupied()
+        if in_batch == DETACH_BATCH_MEMBERS
+        {
+            in_batch = 0;
+            // SAFETY: ws.lock is held with flags `saved`, and no other lock.
+            unsafe { ws_ref.lock.unlock_raw(saved) };
+            crate::cap::object::interrupt_window();
+            // SAFETY: the set is live until the caller's free; paired with
+            // the next unlock_raw of `saved`.
+            saved = unsafe { ws_ref.lock.lock_raw() };
+        }
+        let Some((source_ptr, source_tag)) = ws_ref
+            .members()
+            .get(idx)
+            .filter(|m| m.is_occupied())
+            .map(|m| (m.source_ptr, m.source_tag))
+        else
         {
             continue;
-        }
-        let (source_ptr, source_tag) = (slot.source_ptr, slot.source_tag);
-        // SAFETY: source_ptr is a valid pointer to the source's state
-        // struct; clear_source_backpointer takes the source's own lock.
-        unsafe { clear_source_backpointer(source_ptr, source_tag) };
-
-        // Drop the +1 cap-level ref the membership held on its source. A
-        // source whose refcount reaches 0 here goes to `on_zero` (the wait set
-        // was its last referent).
-        // SAFETY: source is retype-backed (production invariant — see
-        // source_header docstring); header sits at `source_ptr - 24`.
-        let header_ptr = unsafe { source_header(source_ptr) };
-        // SAFETY: header_ptr points to the wrapper's KernelObjectHeader,
-        // pinned alive by the +1 ref we are now releasing.
-        if unsafe { (*header_ptr).dec_ref() } == 0
+        };
+        in_batch = in_batch.saturating_add(1);
+        // SAFETY: the member is occupied under the held ws.lock, so its source
+        // is not yet freed (module docs).
+        let source_lock = unsafe { member_source_lock(source_ptr, source_tag) };
+        // SAFETY: as above; the source stays allocated while this walk holds
+        // a ticket on its lock (see above), and the lock is not used after
+        // that ticket's release.
+        let source_lock = unsafe { &*source_lock };
+        // SAFETY: the ticket is waited for on both paths below and the lock
+        // released.
+        let ticket = unsafe { source_lock.take_ticket() };
+        if source_lock.ticket_served(&ticket)
         {
-            // SAFETY: header_ptr is non-null (computed from a non-null
-            // state_ptr); refcount reached 0.
-            on_zero(unsafe { core::ptr::NonNull::new_unchecked(header_ptr) });
+            // SAFETY: the ticket came from take_ticket on this lock, with
+            // interrupts disabled since, and is served, so this returns at
+            // once, with the disabled state it saved.
+            let source_saved = unsafe { source_lock.wait_ticket(ticket) };
+            // SAFETY: both locks are held, and the member names the source.
+            unsafe { detach_locked(ws_ref, idx, source_ptr, source_tag) };
+            // SAFETY: paired with the ticket above; its flags are the
+            // disabled state, so interrupts stay disabled under ws.lock.
+            unsafe { source_lock.unlock_raw(source_saved) };
+            continue;
         }
+        // Queued behind another holder: wait with ws.lock released, so a
+        // holder ahead that wants it can finish. Interrupts stay disabled, as
+        // the queued ticket needs; `saved` is restored by the last release.
+        // SAFETY: ws.lock is held; its flags, `saved`, are restored by a
+        // later unlock_raw.
+        unsafe { ws_ref.lock.release_lock_only() };
+        // SAFETY: the ticket came from take_ticket on this lock, interrupts
+        // have stayed disabled, and the source stays allocated until the
+        // ticket is served and released (see above). The flags it returns are
+        // the disabled state the ticket saved.
+        let source_saved = unsafe { source_lock.wait_ticket(ticket) };
+        // The canonical order, source -> ws. Its flags are the disabled state
+        // too: the caller's, `saved`, are restored by the last release.
+        // SAFETY: interrupts stay disabled until the release that restores
+        // `saved`.
+        let _ = unsafe { ws_ref.lock.lock_raw() };
+        // The member is read again: while the ticket waited, the source's
+        // teardown may have detached it.
+        let still = ws_ref
+            .members()
+            .get(idx)
+            .is_some_and(|m| m.is_occupied() && core::ptr::eq(m.source_ptr, source_ptr));
+        if still
+        {
+            // SAFETY: both locks are held, and the member names the source.
+            unsafe { detach_locked(ws_ref, idx, source_ptr, source_tag) };
+        }
+        // SAFETY: the ticket's hold, released with the disabled state it
+        // saved; ws.lock stays held. The source is still allocated: its free
+        // waits this hold out.
+        unsafe { source_lock.unlock_raw(source_saved) };
     }
+    debug_assert!(
+        ws_ref.member_count == 0 && !ws_ref.has_ready(),
+        "wait_set_drop: a member or a ready entry outlived the detach walk"
+    );
 
     // Under ws.lock, a batch at a time, claim and wake every blocked waiter
     // with its park stamped INTERRUPTED (the destroyed wait set cancels the
     // wait; `SYS_WAIT_SET_WAIT` returns Interrupted). No reference is left
     // to wait on the set through, so no waiter joins meanwhile.
-    // SAFETY: the returned flags are passed, through the drain, to the
-    // unlock_raw below.
-    let mut saved = unsafe { ws_ref.lock.lock_raw() };
     // SAFETY: ws.lock held with flags `saved`, and no other lock; the wait
     // set is live until the caller's free, and the caller may take
     // interrupts.
     unsafe {
         crate::ipc::interrupt_all_waiters(&raw mut ws_ref.waiters, &ws_ref.lock, &mut saved);
     }
-    for slot in ws_ref.members_mut()
-    {
-        *slot = WaitSetMember::vacant();
-    }
-    ws_ref.member_count = 0;
     // SAFETY: `saved` is the flags of the drain's last hold of this lock.
     unsafe { ws_ref.lock.unlock_raw(saved) };
+}
+
+/// Detach a source being torn down from the wait set its back-pointer names,
+/// if any: vacate its member and clear the back-pointer, under the source's
+/// lock and then the set's, the canonical order. The source's dealloc arm
+/// calls it before the source's free, so no member names a freed source; a
+/// concurrent [`wait_set_drop`] that reached the member first has cleared the
+/// back-pointer, and this finds it null.
+///
+/// The back-pointer, read under the source's lock, names a set not yet freed:
+/// the set's teardown clears it under that lock before the free, and waits
+/// out the tickets on its own lock, among them the one taken here, before
+/// the free.
+///
+/// # Safety
+/// `source_ptr` is the state of a source of kind `tag` whose last reference
+/// is gone, live until the caller's free. The caller holds no lock.
+#[cfg(not(test))]
+pub unsafe fn detach_dying_source(source_ptr: *mut u8, tag: WaitSetSourceTag)
+{
+    // SAFETY: the source is live (contract).
+    let source_lock = unsafe { member_source_lock(source_ptr, tag) };
+    // SAFETY: the source is live until the caller's free (contract).
+    let source_lock = unsafe { &*source_lock };
+    // SAFETY: the caller holds no lock (contract); paired with the
+    // unlock_raw below.
+    let saved = unsafe { source_lock.lock_raw() };
+    // SAFETY: the source is live, and its held lock serialises the
+    // back-pointer.
+    let (ws_opaque, idx) = unsafe { back_pointer(source_ptr, tag) };
+    if !ws_opaque.is_null()
+    {
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "WaitSetState lives 24 B (the WaitSetObject wrapper) past an 8-aligned \
+                      retype slot base, so it is 8-aligned"
+        )]
+        // SAFETY: a back-pointer read under the source's lock names a set not
+        // yet freed (see above).
+        let ws_ref = unsafe { &mut *ws_opaque.cast::<WaitSetState>() };
+        // SAFETY: the canonical order, source -> ws; paired with the
+        // unlock_raw below.
+        let ws_saved = unsafe { ws_ref.lock.lock_raw() };
+        debug_assert!(
+            ws_ref
+                .members()
+                .get(usize::from(idx))
+                .is_some_and(|m| m.is_occupied() && core::ptr::eq(m.source_ptr, source_ptr)),
+            "detach_dying_source: the back-pointer names no member of this source"
+        );
+        // SAFETY: both locks are held; the back-pointer names this member,
+        // which a member and its back-pointer, changed together, keep.
+        unsafe { detach_locked(ws_ref, usize::from(idx), source_ptr, tag) };
+        // SAFETY: paired with the lock_raw above.
+        unsafe { ws_ref.lock.unlock_raw(ws_saved) };
+    }
+    // SAFETY: paired with the lock_raw above.
+    unsafe { source_lock.unlock_raw(saved) };
+}
+
+/// Vacate member `idx` of `ws` and clear its source's back-pointer.
+///
+/// # Safety
+/// The caller holds `ws.lock` and the lock of the source `source_ptr` (of
+/// kind `tag`), which member `idx` names.
+#[cfg(not(test))]
+unsafe fn detach_locked(
+    ws: &mut WaitSetState,
+    idx: usize,
+    source_ptr: *mut u8,
+    tag: WaitSetSourceTag,
+)
+{
+    ws.remove_member(idx);
+    // SAFETY: the source is live and its lock held (contract).
+    unsafe { clear_back_pointer(source_ptr, tag) };
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
@@ -996,87 +1080,138 @@ unsafe fn source_is_ready(source_ptr: *mut u8, tag: WaitSetSourceTag) -> bool
     }
 }
 
-/// Clear the back-pointer on a source so it stops notifying this wait set.
-///
-/// Acquires the source's own lock to serialise against any concurrent
-/// `notification_send` / `event_queue_post` / `endpoint_call` that is reading
-/// `source.wait_set` to dispatch a notification. Without this lock the
-/// reader could see a non-null pointer, then release its read of the
-/// pointer's target after we've torn down the wait set — UAF.
+/// The lock of the source `source_ptr` of kind `tag`, which serialises its
+/// wait-set back-pointer.
 ///
 /// # Safety
-/// `source_ptr` must be a valid pointer to the appropriate state struct.
-unsafe fn clear_source_backpointer(source_ptr: *mut u8, tag: WaitSetSourceTag)
+/// `source_ptr` must be a valid pointer to the state struct `tag` names.
+#[cfg(not(test))]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "each source_ptr addresses a ConcreteType constructed 24 B (the wrapper size) past a \
+              size-class-aligned retype slot base, so it is 8-aligned, which covers \
+              align_of::<ConcreteType>(). The casts below restore that type"
+)]
+unsafe fn member_source_lock(
+    source_ptr: *mut u8,
+    tag: WaitSetSourceTag,
+) -> *const crate::sync::Spinlock
+{
+    match tag
+    {
+        WaitSetSourceTag::Endpoint =>
+        {
+            let ep = source_ptr.cast::<crate::ipc::endpoint::EndpointState>();
+            // SAFETY: ep is valid (contract).
+            unsafe { &raw const (*ep).lock }
+        }
+        WaitSetSourceTag::Notification =>
+        {
+            let sig = source_ptr.cast::<crate::ipc::notification::NotificationState>();
+            // SAFETY: sig is valid (contract).
+            unsafe { &raw const (*sig).lock }
+        }
+        WaitSetSourceTag::EventQueue =>
+        {
+            let eq = source_ptr.cast::<crate::ipc::event_queue::EventQueueState>();
+            // SAFETY: eq is valid (contract).
+            unsafe { &raw const (*eq).lock }
+        }
+    }
+}
+
+/// The wait set the source's back-pointer names (null for none) and its
+/// member index there.
+///
+/// # Safety
+/// `source_ptr` must be a valid pointer to the state struct `tag` names,
+/// whose lock the caller holds.
+#[cfg(not(test))]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "each source_ptr addresses a ConcreteType constructed 24 B (the wrapper size) past a \
+              size-class-aligned retype slot base, so it is 8-aligned, which covers \
+              align_of::<ConcreteType>(). The casts below restore that type"
+)]
+unsafe fn back_pointer(source_ptr: *mut u8, tag: WaitSetSourceTag) -> (*mut u8, u16)
 {
     #[expect(
-        clippy::cast_ptr_alignment,
-        reason = "each source_ptr addresses a ConcreteType constructed 24 B (the wrapper size) \
-                  past a size-class-aligned retype slot base, so it is 8-aligned, which covers \
-                  align_of::<ConcreteType>(). The casts below restore that type"
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "both reads are of back-pointer fields the held source lock serialises"
     )]
     match tag
     {
         WaitSetSourceTag::Endpoint =>
         {
             let ep = source_ptr.cast::<crate::ipc::endpoint::EndpointState>();
-            // SAFETY: ep is valid.
-            let lock = unsafe { &(*ep).lock };
-            // SAFETY: lock_raw paired with the unlock_raw below.
-            let saved = unsafe { lock.lock_raw() };
-            #[expect(
-                clippy::multiple_unsafe_ops_per_block,
-                reason = "every access writes a wait-set back-pointer field of the endpoint, which \
-                          the held endpoint lock serialises"
-            )]
-            // SAFETY: ep is valid; its lock is held for the back-pointer write.
-            unsafe {
-                (*ep).wait_set = core::ptr::null_mut();
-                (*ep).wait_set_member_idx = 0;
-            }
-            // SAFETY: paired with the lock_raw above.
-            unsafe { lock.unlock_raw(saved) };
+            // SAFETY: ep is valid and its lock held (contract).
+            unsafe { ((*ep).wait_set, (*ep).wait_set_member_idx) }
         }
         WaitSetSourceTag::Notification =>
         {
             let sig = source_ptr.cast::<crate::ipc::notification::NotificationState>();
-            // SAFETY: sig is valid.
-            let lock = unsafe { &(*sig).lock };
-            // SAFETY: lock_raw paired with the unlock_raw below.
-            let saved = unsafe { lock.lock_raw() };
-            #[expect(
-                clippy::multiple_unsafe_ops_per_block,
-                reason = "every access is to a field of the notification, which the held \
-                          notification lock serialises"
-            )]
-            // SAFETY: sig is valid; its lock is held for the back-pointer write.
+            // SAFETY: sig is valid and its lock held (contract).
+            unsafe { ((*sig).wait_set, (*sig).wait_set_member_idx) }
+        }
+        WaitSetSourceTag::EventQueue =>
+        {
+            let eq = source_ptr.cast::<crate::ipc::event_queue::EventQueueState>();
+            // SAFETY: eq is valid and its lock held (contract).
+            unsafe { ((*eq).wait_set, (*eq).wait_set_member_idx) }
+        }
+    }
+}
+
+/// Clear the source's back-pointer, so it stops notifying its wait set; a
+/// notification also drops its observer flag unless a direct waiter is
+/// still queued.
+///
+/// # Safety
+/// `source_ptr` must be a valid pointer to the state struct `tag` names,
+/// whose lock the caller holds.
+#[cfg(not(test))]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "each source_ptr addresses a ConcreteType constructed 24 B (the wrapper size) past a \
+              size-class-aligned retype slot base, so it is 8-aligned, which covers \
+              align_of::<ConcreteType>(). The casts below restore that type"
+)]
+unsafe fn clear_back_pointer(source_ptr: *mut u8, tag: WaitSetSourceTag)
+{
+    #[expect(
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "every access is to a field of the source the held source lock serialises"
+    )]
+    match tag
+    {
+        WaitSetSourceTag::Endpoint =>
+        {
+            let ep = source_ptr.cast::<crate::ipc::endpoint::EndpointState>();
+            // SAFETY: ep is valid and its lock held (contract).
+            unsafe {
+                (*ep).wait_set = core::ptr::null_mut();
+                (*ep).wait_set_member_idx = 0;
+            }
+        }
+        WaitSetSourceTag::Notification =>
+        {
+            let sig = source_ptr.cast::<crate::ipc::notification::NotificationState>();
+            // SAFETY: sig is valid and its lock held (contract).
             unsafe {
                 (*sig).wait_set = core::ptr::null_mut();
                 (*sig).wait_set_member_idx = 0;
                 // Keep has_observer set only while a waiter is still queued.
                 (*sig).refresh_observer();
             }
-            // SAFETY: paired with the lock_raw above.
-            unsafe { lock.unlock_raw(saved) };
         }
         WaitSetSourceTag::EventQueue =>
         {
             let eq = source_ptr.cast::<crate::ipc::event_queue::EventQueueState>();
-            // SAFETY: eq is valid.
-            let lock = unsafe { &(*eq).lock };
-            // SAFETY: lock_raw paired with the unlock_raw below.
-            let saved = unsafe { lock.lock_raw() };
-            #[expect(
-                clippy::multiple_unsafe_ops_per_block,
-                reason = "every access writes a wait-set back-pointer field of the event queue, \
-                          which the held event-queue lock serialises"
-            )]
-            // SAFETY: eq is valid; its lock is held for the back-pointer write.
+            // SAFETY: eq is valid and its lock held (contract).
             unsafe {
                 (*eq).wait_set = core::ptr::null_mut();
                 (*eq).wait_set_member_idx = 0;
             }
-            // SAFETY: paired with the lock_raw above.
-            unsafe { lock.unlock_raw(saved) };
         }
     }
 }

@@ -63,6 +63,7 @@ mod timed_expiry_contended;
 mod timed_wait_reuse;
 mod timed_wait_source_delete;
 mod timed_waiter_thread_delete;
+mod wait_set_member_teardown;
 
 use syscall::{system_info, thread_sleep};
 use syscall_abi::SystemInfoType;
@@ -257,6 +258,10 @@ pub fn run_all(ctx: &TestContext)
     run_integration_test!(
         "stress::timed_waiter_thread_delete",
         timed_waiter_thread_delete::run(ctx)
+    );
+    run_integration_test!(
+        "stress::wait_set_member_teardown",
+        wait_set_member_teardown::run(ctx)
     );
     run_integration_test!("stress::timed_wait_reuse", timed_wait_reuse::run(ctx));
     run_integration_test!(

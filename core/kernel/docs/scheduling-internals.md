@@ -93,10 +93,12 @@ skipping levels, risks deadlock.
    § Cross-CPU TCB Ownership.
 
 2. **At most one source IPC lock at a time.** A code path holding `sig.lock` MUST NOT acquire
-   `ep.lock`, `eq.lock`, or `ws.lock`. The exceptions are `waitset_notify`, `waitset_add`, and
-   `waitset_remove`, each invoked from within a source lock (the source notifying, registering
-   with, or leaving the wait set) and acquiring `ws.lock` as the inner lock — order
-   `source.lock → ws.lock` only.
+   `ep.lock`, `eq.lock`, or `ws.lock`. The exceptions are `waitset_notify`, `waitset_add`,
+   `waitset_remove`, and `detach_dying_source`, each invoked from within a source lock (the
+   source notifying, registering with, leaving, or, in its teardown, detaching from the wait set)
+   and acquiring `ws.lock` as the inner lock — order `source.lock → ws.lock` only. The one path
+   that reaches a source lock from `ws.lock`, `wait_set_drop`, takes only a ticket on it there and
+   waits for a queued ticket with `ws.lock` released (rule 7).
 
 3. **A sleep-list lock is leaf-only.** Each CPU's sleep list has its own lock, and an operation on
    a thread's entry takes the lock of the list its `sleep_cpu` names
@@ -235,10 +237,7 @@ skipping levels, risks deadlock.
    run-queue locks are themselves `try_lock_raw` (ascending order retained): the pull runs from
    every CPU's tick with interrupts disabled, and blocking there lets every idle CPU queue on one
    victim's lock — the FIFO ticket convoy that livelocked the guest system-wide under vCPU
-   oversubscription (#375). The wait-set cascade rule is unchanged in spirit: `wait_set_drop`
-   releases its source/ws locks before handing any zero-refcount source to the `WaitSet` arm,
-   which queues it on the dealloc cascade, so the source's own dealloc runs after every IPC
-   source/ws lock has been released.
+   oversubscription (#375).
 
 6. **Derivation tree lock is ordered after IPC object locks.** `SYS_CAP_REVOKE` MUST NOT acquire IPC
    object locks while holding the derivation tree write lock — see
@@ -353,6 +352,17 @@ skipping levels, risks deadlock.
    CAS win, before a second canceller can re-read it (the lemma's second premise, in the Reply slot
    row). Each reply-arm site holds exactly one TCB's `sched_lock` and runs a wait-free CAS on the
    other TCB, preserving the never-two-`sched_lock`s rule.
+
+   `wait_set_drop` reaches each member's source from `ws.lock`, which orders after the source lock
+   (rule 2), by the same shape: under `ws.lock` it takes a ticket on the source lock, a ticket
+   served at once holding both; otherwise it releases `ws.lock` with interrupts still masked,
+   waits for its turn with no other lock held, so a holder ahead that wants `ws.lock` (a
+   signaller's `waitset_notify`, the source's own `detach_dying_source`) finishes, takes `ws.lock`
+   under the source lock, and reads the member again. The member it read under `ws.lock` names a
+   source not yet freed, and its ticket keeps the source allocated: the source's teardown removes
+   the member under `ws.lock` after that ticket, and waits out the tickets on its lock before the
+   free (`ipc::wait_out_bound_tickets`)
+   ([ipc-internals.md](ipc-internals.md) § Wait Set Add/Remove, Member Lifetime).
 
 8. **Blocking commit MUST go through `commit_blocked_under_local_lock`.** A primitive that parks the
    calling thread (`notification_wait`, `event_queue_recv`, `endpoint_call`, `endpoint_recv`,
@@ -2444,9 +2454,9 @@ The kernel does not auto-cascade IPC unblock on process exit. The contract:
    - `event_queue_drop` (`core/kernel/src/ipc/event_queue.rs`): when the EQ refcount hits zero, any
      parked consumer is woken with its park stamped INTERRUPTED, so its `sys_event_recv` returns
      `Interrupted`.
-   - `wait_set_drop` (`core/kernel/src/ipc/wait_set.rs`): walks every member's source, clears the
-     back-pointer under the source's lock, then wakes every thread blocked on the wait set itself,
-     stamped INTERRUPTED.
+   - `wait_set_drop` (`core/kernel/src/ipc/wait_set.rs`): detaches every member from its source
+     under both locks, clearing the back-pointer, then wakes every thread blocked on the wait set
+     itself, stamped INTERRUPTED.
      See [ipc-internals.md](ipc-internals.md) § Wait Set Add/Remove.
    - `dealloc_object` Endpoint arm (`core/kernel/src/cap/object.rs`): under `ep.lock`, a batch at
      a time (rule 5), drains the send and receive queues and wakes every queued thread. Senders are
@@ -2462,19 +2472,14 @@ The kernel does not auto-cascade IPC unblock on process exit. The contract:
    These dispositions are listed in [ipc-internals.md](ipc-internals.md) § Park Dispositions and
    Episodes.
 
-3. **Wait-set member lifetime is refcounted.** `core/kernel/src/ipc/wait_set.rs` still holds raw
-   `source_ptr`s into endpoint/notification/EQ objects, but each `WaitSetMember` now also holds a +1
-   cap-level reference on the source's `KernelObjectHeader`. `sys_wait_set_add` performs the
-   `inc_ref` under the source's lock together with the back-pointer publication;
-   `sys_wait_set_remove` and `wait_set_drop` perform the matching `dec_ref`. A source whose
-   `dec_ref` drops to zero inside `wait_set_drop` is handed to the WaitSet arm of
-   `dealloc_object_one`, which queues it on the dealloc cascade — the source's own dealloc
-   therefore runs after every IPC source/ws lock has been released, satisfying rule 5 of the Lock
-   Hierarchy.
-   Sources can no longer be reclaimed while a member references them, so `waitset_wait` cannot
-   dereference a dangling `source_ptr`. The member structure and add/remove paths are in
-   [ipc-internals.md](ipc-internals.md) § Wait Set Add/Remove; the reference counting is in
-   [capability-internals.md](capability-internals.md) § Kernel Object Reference Counting.
+3. **A wait-set member holds no reference on its source.** `core/kernel/src/ipc/wait_set.rs`
+   holds raw `source_ptr`s into endpoint/notification/EQ objects, and a source's back-pointer names
+   its set, but neither keeps the other allocated. Whichever is torn down first detaches the member
+   under both locks: the source's dealloc arm through `detach_dying_source` before its free, the
+   set's through `wait_set_drop` (Lock Hierarchy rules 2 and 7). An occupied member read under
+   `ws.lock` therefore names a source not yet freed, so `waitset_wait`'s readiness reads cannot
+   dereference a dangling `source_ptr`. The protocol is in [ipc-internals.md](ipc-internals.md)
+   § Wait Set Add/Remove (Member Lifetime).
 
 4. **Thread death observers fire from the dying thread's exit path** (`post_death_notification`,
    `core/kernel/src/sched/mod.rs`). Each observer is a node of the observing queue's pool, holding

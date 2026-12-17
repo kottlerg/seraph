@@ -152,7 +152,7 @@ pub struct KernelObjectHeader
 /// that passed `retype_allocate`'s check before another took the count to the
 /// ceiling (one), and the destinations of an IPC transfer it has in flight that
 /// passed the message check (at most `MSG_CAP_SLOTS_MAX`, four); fewer than 16
-/// in all. Per other object: wait-set membership (one per source), SEED leases
+/// in all. Per other object: SEED leases
 /// (the boot mints, bounded by the SEED reserve), an arena page's chunk
 /// references (at most 31, its chunks), the leases of the arena pages a dead
 /// `CSpace` keeps (at most one per page of the donation each lies in), and the
@@ -4228,16 +4228,16 @@ pub unsafe fn object_for_new_slot(
 ///
 /// Tearing an object down releases references it held: its ancestor
 /// `MemoryObject`'s retype lease, a pool donation's lease on its Memory
-/// object, the references a dying `CSpace`'s slots hold, a wait set's
-/// member references, a thread's fault-handler binding, death-observer
-/// nodes' queue references, an interrupt binding's Notification reference.
+/// object, the references a dying `CSpace`'s slots hold, a thread's
+/// fault-handler binding, death-observer nodes' queue references, an
+/// interrupt binding's Notification reference.
 /// Each object one of those releases leaves unreferenced is pushed onto a
 /// [`CascadeStack`] local to this call (and a `CSpace` wrapper's first run re-pushes the wrapper beneath its slots'
 /// objects, for the second run that returns its pool), linked through the
 /// objects themselves, and this function tears the stack down, most recent
 /// first, until it is empty. No arm recurses into `dealloc_object`, so the
-/// call's stack use is a constant whatever the fan-out (a caller-sized wait
-/// set, a chain of observer nodes, a `CSpace`'s slots) or the depth of the
+/// call's stack use is a constant whatever the fan-out (a chain of observer
+/// nodes, a `CSpace`'s slots) or the depth of the
 /// chain (a `CSpace` holding the last reference to another, a Memory object
 /// whose last child frees it), and no arm runs inside another's lock scope.
 /// The stack is unbounded and allocates nothing
@@ -5025,18 +5025,17 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
 
             if !state.is_null()
             {
-                // Wait-set membership holds a +1 cap-level ref on the source
-                // (see `sys_wait_set_add` / `wait_set_drop`); when an
-                // Endpoint reaches dealloc, its refcount is zero, which
-                // implies no wait-set member references it, which implies
-                // `wait_set` is null. The contract is verified here.
-                // SAFETY: state validated non-null; EndpointState allocated at creation.
-                let wait_set_clear = unsafe { (*state).wait_set.is_null() };
-                debug_assert!(
-                    wait_set_clear,
-                    "Endpoint dealloc with live wait-set membership — \
-                     refcount invariant broken"
-                );
+                // A wait-set member holds no reference on its source: detach
+                // it, if the set has not, before the free below
+                // (ipc::wait_set::detach_dying_source).
+                // SAFETY: state validated non-null and live until its drop
+                // below; no lock held (dealloc_object's preconditions).
+                unsafe {
+                    crate::ipc::wait_set::detach_dying_source(
+                        state.cast::<u8>(),
+                        crate::ipc::wait_set::WaitSetSourceTag::Endpoint,
+                    );
+                }
 
                 // Release the threads still queued on it: no slot names it, so
                 // none with the Receive right does, and each queued call and
@@ -5091,6 +5090,10 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 // held; the drain above nulled every such binding, so this
                 // acquisition queues behind each such turn and returns once
                 // all are released (ipc::lock_bound_source).
+                // A wait set's teardown that took its turn here while its
+                // member named this source waits for it the same way; the
+                // detach above came after that turn, so this queues behind it
+                // too (ipc::wait_set::wait_set_drop).
                 // SAFETY: state is live until its drop below.
                 let lock = unsafe { &(*state).lock };
                 // SAFETY: the state is drained, so no binding names it;
@@ -5152,17 +5155,17 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 // the binding's lock only when the binding names this state.
                 crate::klog::forget_notification(state);
 
-                // Wait-set membership holds a +1 cap-level ref on the source
-                // (see `sys_wait_set_add` / `wait_set_drop`); reaching dealloc
-                // with `wait_set` still set means the refcount invariant is
-                // broken.
-                // SAFETY: state validated non-null; NotificationState live.
-                let wait_set_clear = unsafe { (*state).wait_set.is_null() };
-                debug_assert!(
-                    wait_set_clear,
-                    "Notification dealloc with live wait-set membership — \
-                     refcount invariant broken"
-                );
+                // A wait-set member holds no reference on its source: detach
+                // it, if the set has not, before the free below
+                // (ipc::wait_set::detach_dying_source).
+                // SAFETY: state validated non-null and live until its drop
+                // below; no lock held (dealloc_object's preconditions).
+                unsafe {
+                    crate::ipc::wait_set::detach_dying_source(
+                        state.cast::<u8>(),
+                        crate::ipc::wait_set::WaitSetSourceTag::Notification,
+                    );
+                }
 
                 // Wake every blocked waiter with its park stamped Interrupted.
                 // Each is claimed under sig.lock, as notification_send claims
@@ -5224,6 +5227,10 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 // a waiter its signal claimed, so this acquisition queues
                 // behind each such turn and returns once all are released
                 // (ipc::lock_bound_source).
+                // A wait set's teardown that took its turn here while its
+                // member named this source waits for it the same way; the
+                // detach above came after that turn, so this queues behind it
+                // too (ipc::wait_set::wait_set_drop).
                 // SAFETY: state is live until its drop below.
                 let lock = unsafe { &(*state).lock };
                 // SAFETY: the state is drained, so no binding names it;
@@ -5285,17 +5292,17 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
 
             if !state.is_null()
             {
-                // Wait-set membership holds a +1 cap-level ref on the source
-                // (see `sys_wait_set_add` / `wait_set_drop`); reaching dealloc
-                // with `wait_set` still set means the refcount invariant is
-                // broken.
-                // SAFETY: state non-null; EventQueueState live.
-                let wait_set_clear = unsafe { (*state).wait_set.is_null() };
-                debug_assert!(
-                    wait_set_clear,
-                    "EventQueue dealloc with live wait-set membership — \
-                     refcount invariant broken"
-                );
+                // A wait-set member holds no reference on its source: detach
+                // it, if the set has not, before the free below
+                // (ipc::wait_set::detach_dying_source).
+                // SAFETY: state non-null and live until its drop below; no
+                // lock held (dealloc_object's preconditions).
+                unsafe {
+                    crate::ipc::wait_set::detach_dying_source(
+                        state.cast::<u8>(),
+                        crate::ipc::wait_set::WaitSetSourceTag::EventQueue,
+                    );
+                }
 
                 // Wake every blocked waiter with its park stamped Interrupted.
                 // The inline ring is part of this slot and gets reclaimed
@@ -5325,6 +5332,10 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 // held; the drain above nulled every such binding, so this
                 // acquisition queues behind each such turn and returns once
                 // all are released (ipc::lock_bound_source).
+                // A wait set's teardown that took its turn here while its
+                // member named this source waits for it the same way; the
+                // detach above came after that turn, so this queues behind it
+                // too (ipc::wait_set::wait_set_drop).
                 // SAFETY: state is live until its drop below.
                 let lock = unsafe { &(*state).lock };
                 // SAFETY: the state is drained, so no binding names it;
@@ -5377,18 +5388,11 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
 
             if !state.is_null()
             {
-                // wait_set_drop wakes any blocked waiter, clears every source
-                // back-pointer, and drops the +1 cap-level ref each member
-                // held on its source. A source whose ref drops to zero is
-                // queued on the cascade stack, and so torn down only after
-                // `wait_set_drop` has returned and released every source/ws
-                // IPC lock (see scheduling-internals.md § Lock Hierarchy),
-                // however many members the caller-sized set held.
-                // SAFETY: each zeroed header has no capability or membership
-                // left, so it is unreferenced for the push.
-                let on_zero = |source| unsafe { stack.push(source) };
-                // SAFETY: state non-null and live.
-                unsafe { crate::ipc::wait_set::wait_set_drop(state, on_zero) };
+                // wait_set_drop detaches every member from its source, which
+                // it holds no reference on, and wakes any blocked waiter.
+                // SAFETY: state non-null and live until its drop below; no
+                // lock held (dealloc_object's preconditions).
+                unsafe { crate::ipc::wait_set::wait_set_drop(state) };
             }
 
             debug_assert!(
@@ -5411,6 +5415,11 @@ unsafe fn dealloc_object_one(ptr: core::ptr::NonNull<KernelObjectHeader>, stack:
                 // held; the drain above nulled every such binding, so this
                 // acquisition queues behind each such turn and returns once
                 // all are released (ipc::lock_bound_source).
+                // A source's teardown that took its turn here while its
+                // back-pointer named this set detaches its member in that
+                // turn, and the walk above passes a member only once it is
+                // detached, so this queues behind that turn too
+                // (ipc::wait_set::detach_dying_source).
                 // SAFETY: state is live until its drop below.
                 let lock = unsafe { &(*state).lock };
                 // SAFETY: the state is drained, so no binding names it;

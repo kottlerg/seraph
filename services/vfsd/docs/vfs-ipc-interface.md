@@ -497,8 +497,9 @@ reuses its anchor.
 **Reply**: `SUCCESS` with `caps[0]` the root; `NO_SESSION`; `INVALID_ARGUMENT` for rights
 outside the namespace rights, an empty path, one longer than 240 bytes or than its data words, or
 one that is not absolute or holds an invalid component; `UNAUTHORIZED` for `/data/owners` and
-below, which only `OWNER_ROOT` reaches; `NOT_FOUND` when no directory is at the path, or the
-session's endpoint to its driver cannot be made; `TABLE_FULL` when the session holds 16 anchors,
+below, which only `OWNER_ROOT` reaches; `NOT_FOUND` when no directory is at the path, the walk
+or the narrowing to the rights fails or goes unanswered within vfsd's bound, or the session's
+endpoint to its driver cannot be made; `TABLE_FULL` when the session holds 16 anchors,
 or reaches 8 drivers and the path needs another, or the driver serves its most per-session
 endpoints, or vfsd's `CSpace` cannot be topped up for the anchor; `IO_ERROR` when the mint fails.
 

@@ -32,13 +32,15 @@
 //!
 //! The main thread is the request endpoint's one receiver. Once `INIT` has
 //! composed the view, [`NAMESPACE_THREADS`] threads receive on the
-//! namespace endpoint, one on the tmpfs endpoint and one on the apps
-//! endpoint, whose locks are their own (`tmpfs`, `apps`). The view is read-only after `INIT`; the one lock is
+//! namespace endpoint, one on the tmpfs endpoint, one on the apps
+//! endpoint, and one drains the ends of launched processes and jobs, whose
+//! locks are their own (`tmpfs`, `apps`, `launch`). The view is read-only after `INIT`; the one lock is
 //! the forwarded entries' table (`tree::Forwards`), held for a lookup or an
 //! insert in it and never across a call. Each thread calls on its own IPC
 //! buffer.
 
 mod apps;
+mod launch;
 mod resolve;
 mod sets;
 mod tmpfs;
@@ -87,6 +89,7 @@ fn main() -> !
     serve_requests(
         request,
         Endpoints {
+            request,
             namespace,
             tmpfs,
             apps,
@@ -113,17 +116,20 @@ fn delete_caps(caps: &[u64])
 }
 
 /// The endpoints `INIT` starts serving: the namespace endpoint, the tmpfs
-/// endpoint and the apps endpoint.
+/// endpoint and the apps endpoint; and the request endpoint, which the job
+/// badges are minted on.
 #[derive(Clone, Copy)]
 struct Endpoints
 {
+    request: u64,
     namespace: u64,
     tmpfs: u64,
     apps: u64,
 }
 
 /// Serve the request endpoint `request` for viewd's lifetime: `INIT`
-/// once, then `RESOLVE_COMMAND`. A receive that keeps failing exits viewd
+/// once, then `RESOLVE_COMMAND`, `RESOLVE_APP`, `ADOPT_LEADER`, `JOB_BADGE`
+/// and `LAUNCH_VIEW`. A receive that keeps failing exits viewd
 /// (`ipc::recv_guard`), and sessiond ends the session.
 fn serve_requests(request: u64, endpoints: Endpoints) -> !
 {
@@ -185,6 +191,7 @@ fn answer(
                     *viewd = Some(started);
                     reply.set_or_delete_caps(answer);
                     start_namespace_threads(started, endpoints.namespace);
+                    launch::start(started);
                     std::os::seraph::log!("serving the view: {} pages charged", own_pages());
                 }
                 Err(code) =>
@@ -199,7 +206,30 @@ fn answer(
         {
             resolve_into(admitted, viewd, ipc_buf, reply);
         }
-        // `Endpoint::Request` holds only the three operations above.
+        (ViewOp::JobBadge | ViewOp::LaunchView | ViewOp::AdoptLeader, None) =>
+        {
+            delete_caps(admitted.caps());
+            reply.set_status(viewd_errors::NOT_INIT);
+        }
+        (ViewOp::JobBadge, Some(viewd)) =>
+        {
+            match launch::job_badge(viewd, admitted, endpoints.request)
+            {
+                Ok(answer) => reply.set_or_delete_caps(answer),
+                Err(code) => reply.set_status(code),
+            }
+        }
+        (ViewOp::LaunchView, Some(viewd)) =>
+        {
+            let outcome = launch::launch_view(viewd, admitted, endpoints.request, ipc_buf);
+            reply.set_status(outcome.err().unwrap_or(viewd_errors::SUCCESS));
+        }
+        (ViewOp::AdoptLeader, Some(viewd)) =>
+        {
+            let outcome = launch::adopt_leader(viewd, admitted);
+            reply.set_status(outcome.err().unwrap_or(viewd_errors::SUCCESS));
+        }
+        // `Endpoint::Request` holds only the operations above.
         (ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward, _) =>
         {
             reply.set(wrong_kind());

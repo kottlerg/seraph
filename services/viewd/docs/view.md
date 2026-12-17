@@ -1,7 +1,8 @@
 # viewd View
 
 How the view service composes a session's view from its sets and storage, the tree it serves, where
-each entry lies in storage, and how a walk crosses into the servers that hold it.
+each entry lies in storage, and how a walk crosses into the servers that hold it. The launch views
+it composes from this view for the processes a session launches are [launch.md](launch.md)'s.
 
 ---
 
@@ -64,7 +65,9 @@ the rights of its entries at most. The view's own nodes serve walks, stats and l
 request gate refuses every other label), so the rights past those reach nothing on them.
 
 The view's own nodes are numbered: the root 0, `/apps` 1, `/commands` 2, `/settings` 3, and the
-name at index `j` of `/commands` `0x1000 + j`.
+name at index `j` of `/commands` `0x1000 + j`. A node id holds the node in its low 16 bits and,
+above them, the serial of the view it is of: 0 for the session view, and a launch view's own
+otherwise ([launch.md](launch.md) § The launch view's tree).
 
 ---
 
@@ -101,8 +104,11 @@ its bounds.
 
 The main thread is the request endpoint's one receiver. Once `INIT` has composed the view, two
 threads receive on the namespace endpoint, so one walk waiting on a forward leaves the other
-serving. The view is read-only after `INIT` apart from the forwarded entries' caps, whose table is
-the one lock, held for a lookup or an insert and never across a call. One more thread receives on
+serving, and one more drains the ends of launched processes and jobs procmgr posts
+([launch.md](launch.md) § Lifetimes). The view is read-only after `INIT` apart from the forwarded
+entries' caps, whose table is
+one lock, and the jobs and launch views, which are another; each is held for a lookup or a change
+and never across a call. One more thread receives on
 the tmpfs endpoint, under the tmpfs backend's own locks ([tmpfs.md](tmpfs.md) § Threads and
 locks), and one on the apps endpoint, under the apps backend's ([apps.md](apps.md) § Threads and
 locks); a namespace thread's walk to an in-memory tree or an app tree is a call to it, never a lock

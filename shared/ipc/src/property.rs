@@ -2781,6 +2781,8 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
     for holder in [
         crate::viewd_labels::SESSIOND_BADGE,
         crate::viewd_labels::RESOLVER_BADGE,
+        crate::viewd_labels::LEADER_RESOLVER_BADGE,
+        viewd_job_badge(),
     ]
     {
         viewd_requests_hold(msg, holder);
@@ -2809,6 +2811,11 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
         ],
         msg.caps().get(2).copied(),
     );
+    viewd_paths_round_trip_holds(
+        paths
+            .get(..usize::from(byte(shape, 1)) % 3)
+            .unwrap_or_default(),
+    );
     rights_intersect_holds(
         u16::from_le_bytes([byte(shape, 2), byte(shape, 3)]),
         u16::from_le_bytes([byte(shape, 4), byte(shape, 5)]),
@@ -2826,13 +2833,28 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
 /// [`viewd_replies_hold`]'s.
 pub(crate) fn viewd_requests_hold(msg: &IpcMessage, badge: u64)
 {
+    viewd_requests_hold_on(&crate::viewd_labels::TABLE, msg, badge);
+}
+
+/// [`viewd_requests_hold`] for the requests `table`, a table of rows of
+/// [`viewd_labels::TABLE`], admits. Two rows of one kind never match one
+/// label (`gate::Table::new`), so a table of some of its rows admits a
+/// request exactly as [`viewd_labels::TABLE`] does when it holds the row
+/// the request is admitted on, and refuses it otherwise: the proofs split
+/// the rows across tables whose gate walks fewer of them.
+pub(crate) fn viewd_requests_hold_on(
+    table: &Table<crate::viewd_labels::ViewOp, BadgeLayout>,
+    msg: &IpcMessage,
+    badge: u64,
+)
+{
     use crate::procmgr_labels::{CREATE_APP_ENTRY_MAX, CREATE_APP_IDENTIFIER_MAX};
     use crate::viewd_labels::{
-        COMMAND_NAME_MAX, SET_PATH_MAX, TABLE, VIEW_FLAGS, VIEW_OWNER_IN_MEMORY, ViewOp,
-        decode_init, decode_resolve, decode_resolve_app,
+        COMMAND_NAME_MAX, SESSION_PATH_MAX, SET_PATH_MAX, VIEW_FLAGS, VIEW_OWNER_IN_MEMORY, ViewOp,
+        decode_init, decode_paths, decode_resolve, decode_resolve_app,
     };
     let sent = IpcMessage { badge, ..*msg };
-    let Ok(admitted) = gate::gate_with(&TABLE, &sent, |_| {})
+    let Ok(admitted) = gate::gate_with(table, &sent, |_| {})
     else
     {
         return;
@@ -2871,7 +2893,23 @@ pub(crate) fn viewd_requests_hold(msg: &IpcMessage, badge: u64)
                         .is_some_and(|(block, end)| same(block, entry) && end == sent.word_count())
             })
         }),
-        ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward => Ok(true),
+        ViewOp::JobBadge | ViewOp::LaunchView => decode_paths(&admitted).map(|paths| {
+            let mut at = 1;
+            let mut count = 0u64;
+            let mut placed = true;
+            for path in paths.iter()
+            {
+                let block = view_block_at(&sent, at, SESSION_PATH_MAX);
+                placed &= block.is_some_and(|(name, _)| same(name, path));
+                at = block.map_or(at, |(_, next)| next);
+                count = count.saturating_add(1);
+            }
+            placed && count == sent.word(0) && at == sent.word_count()
+        }),
+        ViewOp::AdoptLeader | ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward =>
+        {
+            Ok(true)
+        }
     };
     match read
     {
@@ -2880,6 +2918,72 @@ pub(crate) fn viewd_requests_hold(msg: &IpcMessage, badge: u64)
             code == crate::viewd_errors::INVALID_ARGUMENT,
             "a view-service request was refused with another code"
         ),
+    }
+}
+
+/// A job badge of the view service's, as a [`viewd_labels::JOB_BADGE`]
+/// reply hands the leader one: [`viewd_labels::JOB`] carrying both its
+/// rights, the job and the view in its identity.
+fn viewd_job_badge() -> u64
+{
+    use crate::viewd_labels::{JOB, JOB_RIGHT_LAUNCH, JOB_RIGHT_LEADER};
+    crate::badge::Badge::with_identity_bits(JOB, JOB_RIGHT_LAUNCH.union(JOB_RIGHT_LEADER), 1 << 24)
+        .raw()
+}
+
+/// A [`viewd_labels::JOB_BADGE`] and a [`viewd_labels::LAUNCH_VIEW`] of
+/// `paths` are built exactly when there are at most
+/// [`viewd_labels::PATHS_MAX`] paths, each 1 to
+/// [`viewd_labels::SESSION_PATH_MAX`] bytes, and one built is admitted on the
+/// leader's badge and on a job badge, and read back as it was built.
+pub(crate) fn viewd_paths_round_trip_holds(paths: &[&[u8]])
+{
+    use crate::viewd_labels::{
+        LEADER_RESOLVER_BADGE, PATHS_MAX, Paths, SESSION_PATH_MAX, TABLE, decode_paths,
+        job_badge_message, launch_view_message,
+    };
+    let Some(built) = Paths::new(paths)
+    else
+    {
+        assert!(
+            paths.len() > PATHS_MAX
+                || paths
+                    .iter()
+                    .any(|path| path.is_empty() || path.len() > SESSION_PATH_MAX),
+            "the paths of a JOB_BADGE in range were not built"
+        );
+        return;
+    };
+    for launch in [false, true]
+    {
+        let mut msg = if launch
+        {
+            launch_view_message(&built, 1)
+        }
+        else
+        {
+            job_badge_message(&built)
+        };
+        msg.badge = if launch
+        {
+            viewd_job_badge()
+        }
+        else
+        {
+            LEADER_RESOLVER_BADGE
+        };
+        assert!(
+            gate::gate_with(&TABLE, &msg, |_| {}).is_ok_and(|admitted| {
+                decode_paths(&admitted).is_ok_and(|read| {
+                    read.iter().count() == paths.len()
+                        && read
+                            .iter()
+                            .zip(paths)
+                            .all(|(read, path)| same_bytes(read, path))
+                })
+            }),
+            "a JOB_BADGE or a LAUNCH_VIEW was not read back as it was built"
+        );
     }
 }
 
@@ -6305,14 +6409,15 @@ mod tests
     }
 
     // Defect caught: seeds that no longer reach the view service's INIT,
-    // RESOLVE_COMMAND and RESOLVE_APP decoders on their kinds, a node cap's row, or its
-    // answers, so the search starts from no input they read.
+    // RESOLVE_COMMAND, RESOLVE_APP, JOB_BADGE, LAUNCH_VIEW and ADOPT_LEADER
+    // decoders on their kinds, a node cap's row, or its answers, so the
+    // search starts from no input they read.
     #[test]
     fn the_seeds_reach_the_view_service_rows_and_decoders()
     {
         use crate::viewd_labels::{
-            InitAnswer, RESOLVER_BADGE, ResolveAnswer, SESSIOND_BADGE, TABLE, ViewOp, decode_init,
-            decode_resolve, decode_resolve_app,
+            InitAnswer, LEADER_RESOLVER_BADGE, RESOLVER_BADGE, ResolveAnswer, SESSIOND_BADGE,
+            TABLE, ViewOp, decode_init, decode_paths, decode_resolve, decode_resolve_app,
         };
         let seeds: Vec<IpcMessage> = named_seeds()
             .iter()
@@ -6327,7 +6432,12 @@ mod tests
                         ViewOp::Init => decode_init(&admitted).is_ok(),
                         ViewOp::Resolve => decode_resolve(&admitted).is_ok(),
                         ViewOp::ResolveApp => decode_resolve_app(&admitted).is_ok(),
-                        ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward => true,
+                        ViewOp::JobBadge | ViewOp::LaunchView => decode_paths(&admitted).is_ok(),
+                        ViewOp::AdoptLeader
+                        | ViewOp::Lookup
+                        | ViewOp::Stat
+                        | ViewOp::Readdir
+                        | ViewOp::Forward => true,
                     }
             })
         };
@@ -6345,6 +6455,21 @@ mod tests
             seeds
                 .iter()
                 .any(|m| admitted(m, RESOLVER_BADGE, ViewOp::ResolveApp))
+        );
+        assert!(
+            seeds
+                .iter()
+                .any(|m| admitted(m, LEADER_RESOLVER_BADGE, ViewOp::JobBadge))
+        );
+        assert!(seeds.iter().any(|m| admitted(
+            m,
+            crate::property::viewd_job_badge(),
+            ViewOp::LaunchView
+        )));
+        assert!(
+            seeds
+                .iter()
+                .any(|m| admitted(m, SESSIOND_BADGE, ViewOp::AdoptLeader))
         );
         // `request_gates_hold` reads the badge from `data[0]`.
         assert!(

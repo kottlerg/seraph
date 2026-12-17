@@ -835,17 +835,11 @@ impl Sessiond
             self.release_session(slot);
             return Err(Unmade::Failed(code));
         }
-        if let Err(code) = Self::install_creator(&record.leader, handle, bootstrap, rounds)
+        if let Err((why, code)) = self.connect_leader(key, &record.leader, &made, rounds)
         {
-            self.end_session(key, "its creator endpoint was not installed");
+            self.end_session(key, why);
             self.release_session(slot);
             return Err(Unmade::Failed(code));
-        }
-        if self.watch(key, handle).is_err()
-        {
-            self.end_session(key, "its leader could not be observed");
-            self.release_session(slot);
-            return Err(Unmade::Failed(0));
         }
         if view_exited && self.hang_up(key, slot)
         {
@@ -853,6 +847,27 @@ impl Sessiond
         }
         self.settle(key, slot, Settled::Pending);
         Ok(())
+    }
+
+    /// Connect the leader `leader` of the session `key`, made as `made`
+    /// holds: install its creator endpoint serving `rounds`, observe it, and
+    /// hand the view service an installer over it, with which it installs
+    /// the views of the leader's children. Why it failed, as the session's
+    /// end states it, and the code its create carries otherwise.
+    fn connect_leader(
+        &self,
+        key: u64,
+        leader: &LeaderRecord,
+        made: &Session,
+        rounds: u32,
+    ) -> Result<(), (&'static str, u64)>
+    {
+        Self::install_creator(leader, made.handle, made.bootstrap, rounds)
+            .map_err(|code| ("its creator endpoint was not installed", code))?;
+        self.watch(key, made.handle)
+            .map_err(|_| ("its leader could not be observed", 0))?;
+        crate::view::adopt_leader(self.session_creator, made.view.request, made.handle)
+            .map_err(|code| ("its view service did not adopt its leader", code))
     }
 
     /// The copy of sessiond's SEND on the bootstrap endpoint a program

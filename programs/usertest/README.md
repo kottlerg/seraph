@@ -104,6 +104,45 @@ holds a read-only `/system` (`view_system = yes`) and, as a program leader's, a 
 
 ---
 
+## Launch views
+
+After the session view, usertest launches the programs set's launch apps (`test.seraph.asks.*`,
+`xtask/src/apps/test_sets.rs` `REQUESTERS`) through the view service
+([services/viewd/docs/ipc-interface.md](../../services/viewd/docs/ipc-interface.md)
+§ `LAUNCH_VIEW`), and checks what each child's view holds. usertest holds the session leader's
+`viewd.resolver`. Each launch starts a job of its own (`JOB_BADGE`) whose ceiling is the paths the
+launch grants, resolves the app's entry (`RESOLVE_APP`), creates it through procmgr
+(`CREATE_FROM_APP`) with the checks of `program-modes view`
+([services/fixtures/program-modes/README.md](../../services/fixtures/program-modes/README.md)
+§ view) as its arguments, has the view service install the child's launch view on the job badge
+(`LAUNCH_VIEW`, a copy of the launcher handle with Send and Grant moved by the call), starts the
+child, and finds it exits 0. The launches, in order:
+
+- `test.seraph.asks.none`, no path: the child's `/` lists `apps`, `/apps` lists only its own app,
+  and `/files` and `/tmp` are absent. A second child of the same entry launched on the same job
+  badge after the first launch is refused `JOB_LAUNCHED`: a job badge starts one job.
+- `test.seraph.asks.files`, `/files`: `/` lists `apps` and `files`, and `/files` takes a file.
+- `test.seraph.asks.namespace-read`, `/files` and `/temp`: `/` lists `apps`, `files` and `temp`, and
+  both are read-only.
+- `test.seraph.asks.temp`, `/temp`: `/` lists `apps` and `temp`, `/temp` takes a file, and `/tmp` is
+  absent.
+- `test.seraph.asks.temp-tmp`, `/temp`: `/` lists `apps`, `temp` and `tmp`, and `/tmp` and `/temp`
+  take a file.
+- `test.seraph.asks.tmp-only`, no path: `/` lists `apps` and `/tmp` is absent.
+
+The refusals share one job whose ceiling is `/temp`, and each created child is destroyed unstarted.
+`LAUNCH_VIEW` of `test.seraph.asks.none` with `/files` is refused `NOT_ASKED`, since the caller's
+view, then the entry's asks, are checked before the ceiling; of `test.seraph.asks.files` with
+`/files`, `BEYOND_CEILING`; of `test.seraph.asks.temp` with `/nowhere`, `INVALID_ARGUMENT`; of
+`/programs/echo`, a program of no app, `NOT_ADMITTED`; of an endpoint usertest made and never
+answers, in place of a launcher handle, `NOT_ADMITTED` within 5 s, under the 10 s the view
+service's call on it would wait; of `test.seraph.asks.none` on a copy of its launcher handle with
+Send alone, `NOT_ADMITTED`. A `JOB_BADGE` of `/nowhere` is refused
+`INVALID_ARGUMENT` and mints no badge. A session with no `viewd.resolver` fails the one case
+`launch: no viewd.resolver`.
+
+---
+
 ## Source Layout
 
 ```
@@ -112,6 +151,7 @@ programs/usertest/
 ├── README.md
 └── src/
     ├── lib.rs    # plan file parsers, tester reconciliation, run bound (host-tested)
+    ├── launch.rs # launch apps started through LAUNCH_VIEW, and its refusals
     ├── main.rs   # seed bootstrap + discovery + spawn loop + summary marker
     └── tmpfs.rs  # the session's in-memory trees, sockets and FIFOs checked
 ```

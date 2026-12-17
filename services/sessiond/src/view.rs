@@ -16,7 +16,11 @@
 //! (`INIT`) with the profile's sets and view flags, charge-only handles to
 //! the session-scratch node and the jobs node, and a copy of the owner root. The view's root node the reply carries is the leader's root, which
 //! the leader's start installs (`Sessiond::start_claimed`), and a launcher's
-//! SEND on the request endpoint is the leader's `viewd.resolver`.
+//! SEND on the request endpoint is the leader's `viewd.resolver`, which may
+//! start jobs (`viewd_labels::LEADER_RESOLVER_BADGE`). Once the leader is
+//! made, sessiond hands the view service a view installer over it
+//! ([`adopt_leader`]), with which the view service installs the views of
+//! the children the leader launches.
 //!
 //! The round is served by a thread of its own, the view round thread, on an
 //! endpoint of its own ([`ViewRounds`]): the opening thread holds its
@@ -57,6 +61,11 @@ const INIT_TIMEOUT_MS: u32 = 10_000;
 /// app's seal from its store. The walk to the leader's app tree
 /// ([`app_tree`]) has the same bound.
 const RESOLVE_TIMEOUT_MS: u32 = 10_000;
+
+/// How long a leader's create waits for the view service's answer to its
+/// `ADOPT_LEADER`, in milliseconds (docs/limits.md): the view service only
+/// keeps the installer.
+const ADOPT_TIMEOUT_MS: u32 = 10_000;
 
 /// How long the view round thread waits before it receives again after a
 /// receive that failed, in milliseconds.
@@ -117,7 +126,8 @@ impl ViewRounds
     {
         let badge = Badge::new(Kind::CLIENT, Rights::NONE, identity).map(Badge::raw)?;
         let send = syscall::cap_derive_badge(self.endpoint, syscall::RIGHTS_EP_SEND, badge).ok()?;
-        let request = syscall::cap_derive(view.request, syscall::RIGHTS_EP_RECEIVE).ok();
+        // SEND|GRANT too: the view service mints its job badges on it.
+        let request = syscall::cap_derive(view.request, syscall::RIGHTS_ALL).ok();
         let namespace = syscall::cap_derive(view.namespace, syscall::RIGHTS_ALL).ok();
         let tmpfs = syscall::cap_derive(view.tmpfs, syscall::RIGHTS_ALL).ok();
         let apps = syscall::cap_derive(view.apps, syscall::RIGHTS_ALL).ok();
@@ -356,9 +366,12 @@ impl Sessiond
             .and_then(|charges| init(view.request, record, charges, owner_root));
         self.view_rounds.settle(identity, send);
         view.root = initialised?;
-        view.resolver =
-            syscall::cap_derive_badge(view.request, syscall::RIGHTS_EP_SEND, vl::RESOLVER_BADGE)
-                .map_err(|_| failed("its resolver"))?;
+        view.resolver = syscall::cap_derive_badge(
+            view.request,
+            syscall::RIGHTS_EP_SEND,
+            vl::LEADER_RESOLVER_BADGE,
+        )
+        .map_err(|_| failed("its resolver"))?;
         Ok(())
     }
 }
@@ -438,6 +451,53 @@ pub fn resolve_app(resolver: u64, identifier: &str, entry: &str) -> Result<Resol
                 let _ = syscall::cap_delete(cap);
             }
             Err(reply.label)
+        }
+    }
+}
+
+/// Hand the view service on the request endpoint `request` a view installer
+/// over the leader `handle` names, minted on the session creator `creator`
+/// (`ADOPT_LEADER`), bounded by [`ADOPT_TIMEOUT_MS`]: the authority its
+/// `LAUNCH_VIEW` installs the views of the leader's children with. The
+/// view service's code when it refused, procmgr's when the mint was
+/// refused, or 0 for a step of sessiond's own or a call that failed or ran
+/// out.
+#[inline(never)]
+pub fn adopt_leader(creator: u64, request: u64, handle: u64) -> Result<(), u64>
+{
+    let installer = crate::calls::mint_view_installer(creator, handle)?;
+    // GRANT: the request carries the installer.
+    let Ok(send) =
+        syscall::cap_derive_badge(request, syscall::RIGHTS_EP_SEND_GRANT, vl::SESSIOND_BADGE)
+    else
+    {
+        let _ = syscall::cap_delete(installer);
+        return Err(failed("its ADOPT_LEADER send"));
+    };
+    let msg = vl::adopt_leader_message(installer);
+    // SAFETY: current_ipc_buf is the calling thread's registered IPC buffer
+    // page (`calls::call`).
+    let reply = unsafe {
+        ipc::ipc_call_timeout(
+            send,
+            &msg,
+            std::os::seraph::current_ipc_buf(),
+            ADOPT_TIMEOUT_MS,
+        )
+    };
+    let _ = syscall::cap_delete(send);
+    // The installer is gone whatever the outcome: one the call moved has a
+    // stale handle, whose delete fails, and one a failed call left here is
+    // freed (docs/ipc-design.md § Message Format).
+    let _ = syscall::cap_delete(installer);
+    match reply
+    {
+        Ok(reply) if reply.label == ipc::viewd_errors::SUCCESS => Ok(()),
+        Ok(reply) => Err(reply.label),
+        Err(e) =>
+        {
+            std::os::seraph::log!(warn: "a view service's ADOPT_LEADER not answered: {e:?}");
+            Err(0)
         }
     }
 }

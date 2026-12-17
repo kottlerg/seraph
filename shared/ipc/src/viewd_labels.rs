@@ -49,13 +49,31 @@ pub const SESSIOND: Kind = Kind::new::<1>();
 /// The kind of a launcher's SEND on the request endpoint, which
 /// [`RESOLVE_COMMAND`] needs.
 pub const RESOLVER: Kind = Kind::new::<2>();
+/// The kind of a job badge, a SEND on the request endpoint the view service
+/// mints for one job ([`JOB_BADGE`]), which [`LAUNCH_VIEW`] needs.
+pub const JOB: Kind = Kind::new::<3>();
+
+/// [`RESOLVER`] right: start jobs ([`JOB_BADGE`]). The leader's SEND
+/// carries it ([`LEADER_RESOLVER_BADGE`]).
+pub const RESOLVER_RIGHT_JOBS: Rights = Rights::bit::<0>();
+/// [`JOB`] right: launch a child into the job ([`LAUNCH_VIEW`]).
+pub const JOB_RIGHT_LAUNCH: Rights = Rights::bit::<0>();
+/// [`JOB`] right: launch an entry whose `callers` is `leader`. The badge a
+/// [`JOB_BADGE`] reply hands the leader carries it; the copy a launch view
+/// is granted does not.
+pub const JOB_RIGHT_LEADER: Rights = Rights::bit::<1>();
 
 /// The badge sessiond mints its SEND on a session's request endpoint with:
 /// [`SESSIOND`], no rights, identity 0.
 pub const SESSIOND_BADGE: u64 = Badge::with_identity_bits(SESSIOND, Rights::NONE, 0).raw();
-/// The badge sessiond mints a launcher's SEND on a session's request
-/// endpoint with: [`RESOLVER`], no rights, identity 0.
+/// The badge of a SEND of kind [`RESOLVER`] with no right, identity 0: it
+/// resolves names and starts no job.
 pub const RESOLVER_BADGE: u64 = Badge::with_identity_bits(RESOLVER, Rights::NONE, 0).raw();
+/// The badge sessiond mints its resolver on a session's request endpoint
+/// with, whose copy the leader's named rounds carry as [`RESOLVER_NAME`]:
+/// [`RESOLVER`], [`RESOLVER_RIGHT_JOBS`], identity 0.
+pub const LEADER_RESOLVER_BADGE: u64 =
+    Badge::with_identity_bits(RESOLVER, RESOLVER_RIGHT_JOBS, 0).raw();
 
 /// The name under which the view service's creator, sessiond, gives it the
 /// RECV of its request endpoint in its named bootstrap round.
@@ -76,6 +94,12 @@ pub const APPS_NAME: &str = "viewd.apps";
 /// rounds, a SEND of the [`RESOLVER`] kind on its view service's request
 /// endpoint.
 pub const RESOLVER_NAME: &str = "viewd.resolver";
+
+/// The name under which a launch view's process finds its job badge in its
+/// granted table: a SEND of kind [`JOB`] carrying [`JOB_RIGHT_LAUNCH`],
+/// whose identity names its job and its launch view, installed by the
+/// view service's [`LAUNCH_VIEW`].
+pub const JOB_NAME: &str = "viewd.job";
 
 /// Initialise the view, once, from sessiond's SEND ([`SESSIOND`]).
 ///
@@ -124,6 +148,59 @@ pub const RESOLVE_COMMAND: u64 = 2;
 /// `SEAL_MISMATCH` and `IO_ERROR` as for [`RESOLVE_COMMAND`]. Specified in
 /// `services/viewd/docs/ipc-interface.md` § `RESOLVE_APP`.
 pub const RESOLVE_APP: u64 = 3;
+/// Start a job: mint its job badge, from the leader's SEND ([`RESOLVER`]
+/// carrying [`RESOLVER_RIGHT_JOBS`]).
+///
+/// Request: the job's ceiling, as session paths ([`Paths`]): `data[0]` the
+/// count of paths, at most [`PATHS_MAX`], then one name block
+/// (`crate::with_name_block`) per path of 1 to [`SESSION_PATH_MAX`] bytes,
+/// and nothing after them. No cap. Reply `SUCCESS` with the job badge in
+/// cap[0]: a SEND of kind [`JOB`] carrying [`JOB_RIGHT_LAUNCH`] and
+/// [`JOB_RIGHT_LEADER`], whose identity names the job and the leader's
+/// view. `INVALID_ARGUMENT` for a request [`decode_paths`] refuses or a
+/// path that names no entry a launch grants, `NOT_INIT` before [`INIT`],
+/// `NOT_IN_VIEW` for a path the leader's view does not hold, `LIMIT` past
+/// the jobs the view service holds, and `OUT_OF_MEMORY`. Specified in
+/// `services/viewd/docs/ipc-interface.md` § `JOB_BADGE`.
+pub const JOB_BADGE: u64 = 4;
+/// Compose and install the launch view of a child that `CREATE_FROM_APP`
+/// made and that has not started, from a job badge ([`JOB`] carrying
+/// [`JOB_RIGHT_LAUNCH`]).
+///
+/// Request: the session paths of the entries the launch grants, laid out as
+/// [`JOB_BADGE`]'s; cap[0] the child's launcher handle, carrying
+/// `procmgr_labels::LAUNCHER_RIGHT_QUERY` and
+/// `procmgr_labels::LAUNCHER_RIGHT_OBSERVE` with the Send and Grant rights,
+/// which the view service deletes on every path. Reply `SUCCESS` with no word and no cap: the child's view
+/// is installed, and it may start. `INVALID_ARGUMENT` as for
+/// [`JOB_BADGE`], `NOT_INIT` before [`INIT`], `NOT_ADOPTED` before
+/// [`ADOPT_LEADER`], `STALE_JOB` for a badge whose job or view has ended,
+/// `JOB_LAUNCHED` on the leader's job badge once its job's first process
+/// was launched,
+/// `NOT_ADMITTED` for a launcher handle without Send or Grant, or one
+/// procmgr does not confirm as an
+/// unstarted child of the leader's tree whose view no install holds or an
+/// identity no set row of the session maps,
+/// `LEADER_ONLY` for an entry whose `callers` is `leader` on a badge without
+/// [`JOB_RIGHT_LEADER`], `MANIFEST_REFUSED` for a seal whose hash is not
+/// the set row's or a manifest that does not decode or disagrees with the
+/// seal, `NOT_IN_VIEW`, `NOT_ASKED` and
+/// `BEYOND_CEILING` for a path the caller's view does not hold, no ask of
+/// the entry covers, or the job's ceiling does not hold, `LIMIT` past the
+/// launch views the view service holds, `INSTALL_REFUSED` when procmgr
+/// refuses the install or the observer, `IO_ERROR` and `OUT_OF_MEMORY`.
+/// Specified in `services/viewd/docs/ipc-interface.md` § `LAUNCH_VIEW`.
+pub const LAUNCH_VIEW: u64 = 5;
+/// Hand the view service the view installer over the session's leader,
+/// once, from sessiond's SEND ([`SESSIOND`]): the authority every
+/// [`LAUNCH_VIEW`] installs with.
+///
+/// Request: no data word; cap[0] the installer
+/// (`procmgr_labels::VIEW_INSTALLER`) sessiond minted over the leader.
+/// Reply `SUCCESS` with no word and no cap. `NOT_INIT` before [`INIT`]
+/// and `ALREADY_ADOPTED` for a second, the cap deleted. Specified in
+/// `services/viewd/docs/ipc-interface.md` § `ADOPT_LEADER`.
+pub const ADOPT_LEADER: u64 = 6;
 
 /// [`INIT`] flag: the view holds a read-only `/system` (the operator option,
 /// `docs/filesystem-layout.md` § Session view).
@@ -148,9 +225,20 @@ pub const SET_PATH_MAX: usize = 64;
 /// which the view service asserts equal).
 pub const COMMAND_NAME_MAX: usize = 255;
 
+/// The longest session path [`JOB_BADGE`] and [`LAUNCH_VIEW`] name: the
+/// longest path a launch grants, `/settings/common`, has 16 bytes.
+pub const SESSION_PATH_MAX: usize = 32;
+/// The most paths a [`JOB_BADGE`] or a [`LAUNCH_VIEW`] names: `/` and each
+/// root entry a launch grants by its path, which the view service asserts
+/// within it.
+pub const PATHS_MAX: usize = 9;
+
 /// The most data words of an [`INIT`]: the flags, the count, and each set's
 /// name block at its longest.
 pub const INIT_MAX_WORDS: usize = 2 + SETS_MAX * (1 + SET_PATH_MAX.div_ceil(8));
+/// The most data words of a [`JOB_BADGE`] or a [`LAUNCH_VIEW`]: the count,
+/// and each path's name block at its longest.
+pub const PATHS_MAX_WORDS: usize = 1 + PATHS_MAX * (1 + SESSION_PATH_MAX.div_ceil(8));
 /// The most data words of a [`RESOLVE_COMMAND`].
 pub const RESOLVE_MAX_WORDS: usize = 1 + COMMAND_NAME_MAX.div_ceil(8);
 /// The most data words of a [`RESOLVE_APP`]: the identifier's and the
@@ -166,6 +254,7 @@ const _: () = core::assert!(
         && RESOLVE_MAX_WORDS <= MSG_DATA_WORDS_MAX
         && RESOLVE_APP_MAX_WORDS <= MSG_DATA_WORDS_MAX
         && RESOLVE_REPLY_MAX_WORDS <= MSG_DATA_WORDS_MAX
+        && PATHS_MAX_WORDS <= MSG_DATA_WORDS_MAX
 );
 
 /// [`ResolveAnswer`] flag: the entry is interpreted, and the reply's cap[1]
@@ -200,6 +289,12 @@ pub enum ViewOp
     Resolve,
     /// [`RESOLVE_APP`].
     ResolveApp,
+    /// [`JOB_BADGE`].
+    JobBadge,
+    /// [`LAUNCH_VIEW`].
+    LaunchView,
+    /// [`ADOPT_LEADER`].
+    AdoptLeader,
 }
 
 impl ViewOp
@@ -212,7 +307,12 @@ impl ViewOp
         match self
         {
             Self::Lookup | Self::Stat | Self::Readdir | Self::Forward => Endpoint::Namespace,
-            Self::Init | Self::Resolve | Self::ResolveApp => Endpoint::Request,
+            Self::Init
+            | Self::Resolve
+            | Self::ResolveApp
+            | Self::JobBadge
+            | Self::LaunchView
+            | Self::AdoptLeader => Endpoint::Request,
         }
     }
 }
@@ -241,7 +341,7 @@ const fn node(op: ViewOp, opcode: u64, mask: u64, words: Count) -> Row<ViewOp>
 
 /// The rows of [`TABLE`]. A node cap's rights are the namespace protocol's,
 /// which `namespace_protocol` checks itself, so no row asks for a right.
-const ROWS: [Row<ViewOp>; 7] = [
+const ROWS: [Row<ViewOp>; 10] = [
     node(ViewOp::Lookup, ns_labels::NS_LOOKUP, WALK_MASK, WALK_WORDS),
     node(
         ViewOp::Stat,
@@ -288,6 +388,33 @@ const ROWS: [Row<ViewOp>; 7] = [
         words: Count::between(4, RESOLVE_APP_MAX_WORDS as u8),
         caps: Count::exactly(0),
     },
+    Row {
+        op: ViewOp::JobBadge,
+        opcode: JOB_BADGE,
+        mask: WHOLE_LABEL,
+        kind: RESOLVER,
+        rights: Need::Every(RESOLVER_RIGHT_JOBS),
+        words: Count::between(1, PATHS_MAX_WORDS as u8),
+        caps: Count::exactly(0),
+    },
+    Row {
+        op: ViewOp::LaunchView,
+        opcode: LAUNCH_VIEW,
+        mask: WHOLE_LABEL,
+        kind: JOB,
+        rights: Need::Every(JOB_RIGHT_LAUNCH),
+        words: Count::between(1, PATHS_MAX_WORDS as u8),
+        caps: Count::exactly(1),
+    },
+    Row {
+        op: ViewOp::AdoptLeader,
+        opcode: ADOPT_LEADER,
+        mask: WHOLE_LABEL,
+        kind: SESSIOND,
+        rights: Need::Nothing,
+        words: Count::exactly(0),
+        caps: Count::exactly(1),
+    },
 ];
 
 /// The table the view service checks every request on both its endpoints
@@ -295,7 +422,7 @@ const ROWS: [Row<ViewOp>; 7] = [
 pub const TABLE: Table<ViewOp, BadgeLayout> = Table::new(&ROWS);
 
 /// Every label of [`TABLE`].
-pub const LABELS: [u64; 7] = [
+pub const LABELS: [u64; 10] = [
     ns_labels::NS_LOOKUP,
     ns_labels::NS_STAT,
     ns_labels::NS_READDIR,
@@ -303,6 +430,9 @@ pub const LABELS: [u64; 7] = [
     INIT,
     RESOLVE_COMMAND,
     RESOLVE_APP,
+    JOB_BADGE,
+    LAUNCH_VIEW,
+    ADOPT_LEADER,
 ];
 
 const _: () = core::assert!(
@@ -704,6 +834,126 @@ impl<'a> ResolveAnswer<'a>
     }
 }
 
+/// The session paths of a [`JOB_BADGE`] or a [`LAUNCH_VIEW`], as
+/// [`decode_paths`] reads them in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Paths<'a>
+{
+    paths: [&'a [u8]; PATHS_MAX],
+    count: usize,
+}
+
+impl<'a> Paths<'a>
+{
+    /// The paths `paths`, in order; `None` past [`PATHS_MAX`] paths, or for a
+    /// path that is empty or longer than [`SESSION_PATH_MAX`].
+    #[must_use]
+    pub fn new(paths: &[&'a [u8]]) -> Option<Self>
+    {
+        if paths.len() > PATHS_MAX
+        {
+            return None;
+        }
+        let mut held: [&[u8]; PATHS_MAX] = [&[]; PATHS_MAX];
+        for (slot, &path) in held.iter_mut().zip(paths)
+        {
+            if path.is_empty() || path.len() > SESSION_PATH_MAX
+            {
+                return None;
+            }
+            *slot = path;
+        }
+        Some(Self {
+            paths: held,
+            count: paths.len(),
+        })
+    }
+
+    /// The paths, in order.
+    pub fn iter(&self) -> impl Iterator<Item = &'a [u8]> + Clone + use<'a>
+    {
+        self.paths.into_iter().take(self.count)
+    }
+
+    /// The request of `label` carrying the paths and `caps`.
+    fn message(&self, label: u64, caps: &[u64]) -> IpcMessage
+    {
+        let mut words = [0u64; PATHS_MAX_WORDS];
+        words[0] = self.count as u64;
+        let mut at = 1;
+        for path in self.iter()
+        {
+            // Each path is 1 to SESSION_PATH_MAX bytes (`Self::new`) and the
+            // words hold PATHS_MAX blocks at their longest, so every block is
+            // written.
+            at = crate::procmgr_labels::put_name_block(&mut words, at, path, SESSION_PATH_MAX)
+                .unwrap_or(at);
+        }
+        let mut msg = IpcMessage::builder(label)
+            .words(0, words.get(..at).unwrap_or_default())
+            .build();
+        msg.replace_caps(caps);
+        msg
+    }
+}
+
+/// Read the session paths of a [`JOB_BADGE`] or a [`LAUNCH_VIEW`] the gate
+/// admitted, in place.
+///
+/// # Errors
+///
+/// `viewd_errors::INVALID_ARGUMENT` for a count past [`PATHS_MAX`], a path
+/// that is not a name block of 1 to [`SESSION_PATH_MAX`] bytes, or a word
+/// after the last block. The caller deletes the request's caps on a refusal.
+pub fn decode_paths<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<Paths<'a>, u64>
+{
+    let invalid = viewd_errors::INVALID_ARGUMENT;
+    let count = usize::try_from(admitted.word(0)).map_err(|_| invalid)?;
+    if count > PATHS_MAX
+    {
+        return Err(invalid);
+    }
+    let mut paths = Paths {
+        paths: [&[]; PATHS_MAX],
+        count,
+    };
+    let mut at = 1;
+    for slot in paths.paths.iter_mut().take(count)
+    {
+        let (path, next) = block_at(admitted, at, SESSION_PATH_MAX).ok_or(invalid)?;
+        *slot = path;
+        at = next;
+    }
+    if at != admitted.words().len()
+    {
+        return Err(invalid);
+    }
+    Ok(paths)
+}
+
+/// The message of a [`JOB_BADGE`] of the ceiling `paths`: [`decode_paths`]
+/// reads it back as `paths`.
+#[must_use]
+pub fn job_badge_message(paths: &Paths<'_>) -> IpcMessage
+{
+    paths.message(JOB_BADGE, &[])
+}
+
+/// The message of a [`LAUNCH_VIEW`] granting `paths` to the child of the
+/// launcher handle `launcher`: [`decode_paths`] reads it back as `paths`.
+#[must_use]
+pub fn launch_view_message(paths: &Paths<'_>, launcher: u64) -> IpcMessage
+{
+    paths.message(LAUNCH_VIEW, &[launcher])
+}
+
+/// The message of an [`ADOPT_LEADER`] handing over `installer`.
+#[must_use]
+pub fn adopt_leader_message(installer: u64) -> IpcMessage
+{
+    IpcMessage::builder(ADOPT_LEADER).cap(installer).build()
+}
+
 /// Whether the name block of `len` bytes at word `at` of `msg` is zero
 /// from the end of the name to the end of its last word.
 fn padding_is_zero(msg: &IpcMessage, at: usize, len: usize) -> bool
@@ -731,21 +981,74 @@ mod proofs
     //! the 12 GiB memory limit. The in-place harness proves every `INIT` and
     //! `RESOLVE_APP` the decoders read, and the properties' fuzz target and
     //! the host tests check the round trips.
+    //!
+    //! The gate's decision on the whole table is
+    //! `crate::property::request_gate_holds`'s; the decoders are proven on two
+    //! tables of its rows, whose gates search fewer rows, as
+    //! `crate::property::viewd_requests_hold_on` states.
 
+    use super::{BadgeLayout, ROWS, Table, ViewOp};
     use crate::property;
 
-    /// Any request of up to eight words, on any label and badge, is decided
-    /// by the table's rows, admitted only on its endpoint's kind, and read in
-    /// place or refused with `INVALID_ARGUMENT`: eight words reach an `INIT`
-    /// of three one-word set paths, a name of up to 56 bytes, a `RESOLVE_APP`
-    /// of one-word names, and every refusal. The longest loop is the harness's fill of the 8 words, so an
-    /// unwind bound of 9 covers it.
+    /// The rows of [`super::TABLE`] before its job rows: the namespace rows,
+    /// `INIT`, `RESOLVE_COMMAND` and `RESOLVE_APP`.
+    const NODE_AND_SESSION: Table<ViewOp, BadgeLayout> = Table::new(ROWS.split_at(JOB_ROWS).0);
+
+    /// The job rows of [`super::TABLE`]: `JOB_BADGE`, `LAUNCH_VIEW` and
+    /// `ADOPT_LEADER`.
+    const JOBS: Table<ViewOp, BadgeLayout> = Table::new(ROWS.split_at(JOB_ROWS).1);
+
+    /// The index of [`super::TABLE`]'s first job row.
+    const JOB_ROWS: usize = 7;
+    const _: () = assert!(ROWS[JOB_ROWS].opcode == super::JOB_BADGE);
+
+    /// Every label, badge, capability set and request of up to 6 data words is
+    /// decided by [`super::TABLE`]'s first check that fails, its badge
+    /// decoded at its bits, its capabilities deleted when it is refused, and
+    /// its reply the refusal's (`property::request_gate_holds`). The longest
+    /// loop is the byte compare of the admitted request's 6 data words with
+    /// the message's, 48 bytes, so an unwind bound of 50 covers it and the
+    /// search of the 10 rows and the walks of the capabilities.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_request_is_decided_by_the_first_failing_check()
+    {
+        property::request_gate_holds(
+            &super::TABLE,
+            &property::any_message::<6>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// Any request of up to eight words, on any label and badge, that
+    /// [`NODE_AND_SESSION`] admits, as [`super::TABLE`] does
+    /// (`property::viewd_requests_hold_on`), is read in place or refused with
+    /// `INVALID_ARGUMENT`: eight words reach an `INIT` of three one-word set
+    /// paths, a name of up to 56 bytes, a `RESOLVE_APP` of one-word names, and
+    /// every refusal. The longest loop is the harness's fill of the 8 words,
+    /// longer than the search of the 7 rows, so an unwind bound of 9 covers
+    /// it.
     #[kani::proof]
     #[kani::unwind(9)]
     fn every_request_is_decided_and_read_in_place()
     {
         let msg = property::any_message::<8>();
-        property::viewd_requests_hold(&msg, kani::any());
+        property::viewd_requests_hold_on(&NODE_AND_SESSION, &msg, kani::any());
+    }
+
+    /// Any request of up to eight words, on any label and badge, that
+    /// [`JOBS`] admits, as [`super::TABLE`] does, is read in place or refused
+    /// with `INVALID_ARGUMENT`: eight words reach a count and three one-word
+    /// paths, a path past its count, and every refusal. The longest loop is
+    /// `decode_paths`'s walk of up to `PATHS_MAX` (9) paths, longer than the
+    /// harness's fill of the 8 words, so an unwind bound of 10 covers it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_job_request_is_read_in_place()
+    {
+        let msg = property::any_message::<8>();
+        property::viewd_requests_hold_on(&JOBS, &msg, kani::any());
     }
 
     /// Any `RESOLVE_COMMAND` name of up to 17 bytes is built exactly when it
@@ -838,7 +1141,10 @@ mod tests
         assert_eq!(admit(&resolve_app, SESSIOND_BADGE), Err(Refusal::WrongKind));
         for op in ROWS.map(|row| row.op)
         {
-            let on_request = matches!(op, ViewOp::Init | ViewOp::Resolve | ViewOp::ResolveApp);
+            let on_request = !matches!(
+                op,
+                ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward
+            );
             assert_eq!(op.endpoint() == Endpoint::Request, on_request, "{op:?}");
         }
     }
@@ -1042,6 +1348,105 @@ mod tests
             .cap(1)
             .build();
         assert_eq!(ResolveAnswer::from_reply(&unknown), None);
+    }
+
+    // Defect caught: a JOB_BADGE or LAUNCH_VIEW whose decode loses, reorders
+    // or truncates a path, takes a word after the last block or a padding
+    // byte that is not zero, or whose builder takes a path out of range.
+    #[test]
+    fn a_paths_request_reads_back_as_built()
+    {
+        let job = crate::badge::Badge::with_identity_bits(JOB, JOB_RIGHT_LAUNCH, 7).raw();
+        let paths = Paths::new(&[b"/", b"/settings/common", b"/temp"]).unwrap();
+        // Whether `msg` on `badge` is admitted and reads back as `want`.
+        let read = |msg: &IpcMessage, badge: u64, want: &[&[u8]]| {
+            let msg = IpcMessage { badge, ..*msg };
+            let admitted = crate::gate::gate_with(&TABLE, &msg, |_| {}).ok()?;
+            Some(decode_paths(&admitted).map(|read| read.iter().eq(want.iter().copied())))
+        };
+        let want: [&[u8]; 3] = [b"/", b"/settings/common", b"/temp"];
+        let badge = job_badge_message(&paths);
+        assert_eq!(read(&badge, LEADER_RESOLVER_BADGE, &want), Some(Ok(true)));
+        let launch = launch_view_message(&paths, 9);
+        assert_eq!(launch.caps(), &[9]);
+        assert_eq!(read(&launch, job, &want), Some(Ok(true)));
+        let none = Paths::new(&[]).unwrap();
+        assert_eq!(
+            read(&job_badge_message(&none), LEADER_RESOLVER_BADGE, &[]),
+            Some(Ok(true))
+        );
+        let invalid = Some(Err(viewd_errors::INVALID_ARGUMENT));
+        let mut trailing = IpcMessage::builder(JOB_BADGE)
+            .words(0, badge.words())
+            .word(badge.word_count(), 0)
+            .build();
+        trailing.badge = LEADER_RESOLVER_BADGE;
+        assert_eq!(read(&trailing, LEADER_RESOLVER_BADGE, &[]), invalid);
+        // Word 2 holds the first path's one byte, then its padding.
+        let padded = IpcMessage::builder(JOB_BADGE)
+            .words(0, badge.words())
+            .word(2, badge.word(2) | (1 << 8))
+            .build();
+        assert_eq!(read(&padded, LEADER_RESOLVER_BADGE, &[]), invalid);
+        let many = IpcMessage::builder(JOB_BADGE)
+            .word(0, PATHS_MAX as u64 + 1)
+            .build();
+        assert_eq!(read(&many, LEADER_RESOLVER_BADGE, &[]), invalid);
+        let long = IpcMessage::builder(JOB_BADGE)
+            .word(0, 1)
+            .word(1, SESSION_PATH_MAX as u64 + 1)
+            .build();
+        assert_eq!(read(&long, LEADER_RESOLVER_BADGE, &[]), invalid);
+        assert!(Paths::new(&[b""]).is_none());
+        assert!(Paths::new(&[&[b'/'; SESSION_PATH_MAX + 1]]).is_none());
+        assert!(Paths::new(&[b"/".as_slice(); PATHS_MAX + 1]).is_none());
+        assert!(Paths::new(&[[b'/'; SESSION_PATH_MAX].as_slice(); PATHS_MAX]).is_some());
+    }
+
+    // Defect caught: a job started on sessiond's resolver or a launcher's,
+    // which carry no right to start one; a launch on a badge without the
+    // right to launch, or on the leader's resolver; an ADOPT_LEADER from
+    // anyone but sessiond.
+    #[test]
+    fn the_launch_rows_need_their_kinds_and_rights()
+    {
+        let paths = Paths::new(&[b"/temp"]).unwrap();
+        let badge = job_badge_message(&paths);
+        assert_eq!(admit(&badge, LEADER_RESOLVER_BADGE), Ok(ViewOp::JobBadge));
+        assert_eq!(admit(&badge, RESOLVER_BADGE), Err(Refusal::MissingRight));
+        assert_eq!(admit(&badge, SESSIOND_BADGE), Err(Refusal::WrongKind));
+        let resolve = resolve_message(b"hello").unwrap();
+        assert_eq!(admit(&resolve, LEADER_RESOLVER_BADGE), Ok(ViewOp::Resolve));
+        let launch = launch_view_message(&paths, 9);
+        let launcher = |rights| crate::badge::Badge::with_identity_bits(JOB, rights, 7).raw();
+        assert_eq!(
+            admit(&launch, launcher(JOB_RIGHT_LAUNCH)),
+            Ok(ViewOp::LaunchView)
+        );
+        assert_eq!(
+            admit(&launch, launcher(JOB_RIGHT_LEADER)),
+            Err(Refusal::MissingRight)
+        );
+        assert_eq!(
+            admit(&launch, LEADER_RESOLVER_BADGE),
+            Err(Refusal::WrongKind)
+        );
+        let mut bare = launch;
+        bare.replace_caps(&[]);
+        assert_eq!(
+            admit(&bare, launcher(JOB_RIGHT_LAUNCH)),
+            Err(Refusal::CapCount)
+        );
+        let adopt = adopt_leader_message(4);
+        assert_eq!(admit(&adopt, SESSIOND_BADGE), Ok(ViewOp::AdoptLeader));
+        assert_eq!(
+            admit(&adopt, LEADER_RESOLVER_BADGE),
+            Err(Refusal::WrongKind)
+        );
+        assert_eq!(
+            admit(&adopt, launcher(JOB_RIGHT_LAUNCH)),
+            Err(Refusal::WrongKind)
+        );
     }
 
     // Defect caught: an INIT reply read with a missing root or count.

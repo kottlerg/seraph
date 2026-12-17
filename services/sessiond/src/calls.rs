@@ -320,20 +320,7 @@ pub fn install_view(
     grants: &[(&str, u64)],
 ) -> Result<(), u64>
 {
-    let minted = copy(handle).and_then(|child| {
-        let reply = call_moving(
-            creator,
-            &IpcMessage::builder(procmgr_labels::MINT_VIEW_INSTALLER)
-                .cap(child)
-                .build(),
-        )?;
-        match (reply.label, reply.caps())
-        {
-            (procmgr_errors::SUCCESS, &[installer]) => Ok(installer),
-            (code, caps) => Err(refused(code, caps)),
-        }
-    });
-    let installer = match minted
+    let installer = match mint_view_installer(creator, handle)
     {
         Ok(installer) => installer,
         Err(code) =>
@@ -345,6 +332,28 @@ pub fn install_view(
     let outcome = install_rounds(installer, handle, (root, bundle), grants);
     let _ = syscall::cap_delete(installer);
     outcome
+}
+
+/// A view installer over the process `handle` names, minted on the session
+/// creator `creator` (`MINT_VIEW_INSTALLER`): it installs the view of
+/// every child `CREATE_FROM_APP` makes under that process. procmgr's code
+/// when it refused, or 0 for a step of sessiond's own.
+#[inline(never)]
+pub fn mint_view_installer(creator: u64, handle: u64) -> Result<u64, u64>
+{
+    copy(handle).and_then(|child| {
+        let reply = call_moving(
+            creator,
+            &IpcMessage::builder(procmgr_labels::MINT_VIEW_INSTALLER)
+                .cap(child)
+                .build(),
+        )?;
+        match (reply.label, reply.caps())
+        {
+            (procmgr_errors::SUCCESS, &[installer]) => Ok(installer),
+            (code, caps) => Err(refused(code, caps)),
+        }
+    })
 }
 
 /// [`install_view`]'s rounds on the installer `installer`: the open, the

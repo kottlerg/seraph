@@ -17,6 +17,16 @@
 //! cap is walked to when a walk first reaches it, outside every lock, and
 //! held until a forward to it fails as stale, when it is dropped and walked
 //! to again.
+//!
+//! A launch view (`crate::launch`) is served on the same endpoint: a node
+//! id is a view's serial, 0 for the session view, above the node in it
+//! ([`NODE_BITS`]). A launch view's root lists only what its grant holds,
+//! each entry at its session path and on the same node or forwarded cap as
+//! in the session view, its rights narrowed to read-only where the grant
+//! holds it so; `/apps` lists the child's own apps unless `/apps` is
+//! granted, `/settings` lists `common` alone, and `/tmp` is `/temp` at a
+//! second name. An entry it does not hold is absent: not listed, and a
+//! lookup of it answers `NotFound`. A node of a freed view names nothing.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -30,9 +40,11 @@ use namespace_protocol::{
     NodeKind, NodeStat, NsError,
 };
 use syscall_abi::SyscallError;
+use viewd_compose::launch::{Access, Entry, Holdings, Session};
 use viewd_compose::{SETTINGS_COMMON, View};
 
 use crate::apps::Apps;
+use crate::launch::{Launches, SERIAL_BITS, Served};
 use crate::tmpfs::Tmpfs;
 use crate::tmpfs::pages::{RUNTIME, SCRATCH, TEMP};
 use crate::walk::{self, CALL_TIMEOUT_MS, Unreached};
@@ -63,6 +75,16 @@ const SETTINGS: u64 = 3;
 /// `COMMAND_BASE + j`.
 const COMMAND_BASE: u64 = 0x1000;
 
+/// The bits of a node id that name the node in its view; the bits above
+/// them name the view, 0 the session view.
+const NODE_BITS: u32 = 16;
+
+/// The node bits of a node id.
+const NODE_MASK: u64 = (1 << NODE_BITS) - 1;
+
+const _: () = assert!(COMMAND_BASE + viewd_compose::COMMANDS_MAX as u64 <= NODE_MASK + 1);
+const _: () = assert!(NODE_BITS + SERIAL_BITS <= namespace_protocol::NODE_ID_BITS);
+
 /// The path of `/system` in the session's vfsd root.
 const SYSTEM_PATH: &[u8] = b"system";
 /// The path of `/programs` in the session's vfsd root.
@@ -92,6 +114,99 @@ enum Target
     Runtime,
     /// `/scratch`, the leader's job scratch.
     Scratch,
+}
+
+/// A name of a view's root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Root
+{
+    Apps,
+    Commands,
+    Files,
+    Settings,
+    System,
+    Programs,
+    Temp,
+    Runtime,
+    Scratch,
+    /// `/tmp`, `/temp` at a second name, in a launch view alone.
+    Tmp,
+}
+
+/// The names of a view's root, in the order it lists them.
+const ROOTS: [(&[u8], Root); 10] = [
+    (b"apps", Root::Apps),
+    (b"commands", Root::Commands),
+    (b"files", Root::Files),
+    (b"settings", Root::Settings),
+    (b"system", Root::System),
+    (b"programs", Root::Programs),
+    (b"temp", Root::Temp),
+    (b"runtime", Root::Runtime),
+    (b"scratch", Root::Scratch),
+    (b"tmp", Root::Tmp),
+];
+
+/// The view a node is of.
+enum Scope
+{
+    /// The session view, the leader's.
+    Session,
+    /// A launch view.
+    Launch(Arc<Served>),
+}
+
+impl Scope
+{
+    /// How the view holds the root entry `root`, which the session view
+    /// holds when it lists it; `None` when the launch view does not hold it.
+    fn access(&self, root: Root) -> Option<Access>
+    {
+        let Self::Launch(served) = self
+        else
+        {
+            return Some(Access::ReadWrite);
+        };
+        let holdings = &served.grant.holdings;
+        match root
+        {
+            Root::Apps => Some(Access::ReadOnly),
+            Root::Commands => holdings.access(Entry::Commands),
+            Root::Files => holdings.access(Entry::Files),
+            Root::Settings => holdings.access(Entry::SettingsCommon),
+            Root::System => holdings.access(Entry::System),
+            Root::Programs => holdings.access(Entry::Programs),
+            Root::Temp => holdings.access(Entry::Temp),
+            Root::Runtime => holdings.access(Entry::Runtime),
+            Root::Tmp if served.grant.tmp => holdings.access(Entry::Temp),
+            Root::Scratch | Root::Tmp => None,
+        }
+    }
+
+    /// The indexes in the session view of the apps `/apps` lists, in
+    /// order; `None` for every app of the session view.
+    fn apps(&self) -> Option<&[usize]>
+    {
+        match self
+        {
+            Self::Launch(served) if served.grant.holdings.access(Entry::Apps).is_none() =>
+            {
+                Some(&served.apps)
+            }
+            Self::Session | Self::Launch(_) => None,
+        }
+    }
+}
+
+/// `rights` as a view that holds an entry at `access` holds them: without
+/// a right past [`READ_ONLY`]'s for a read-only one.
+const fn narrowed(rights: NamespaceRights, access: Access) -> NamespaceRights
+{
+    match access
+    {
+        Access::ReadWrite => rights,
+        Access::ReadOnly => NamespaceRights::from_raw(rights.raw() & READ_ONLY.raw()),
+    }
 }
 
 /// A forwarded entry's cap, deleted when the last holder drops it: a walk
@@ -132,6 +247,8 @@ pub(crate) struct Viewd
     apps: &'static Apps,
     /// The forwarded entries' caps walked to so far.
     forwards: Mutex<Vec<Arc<Held>>>,
+    /// The jobs and launch views.
+    launches: Launches,
 }
 
 impl Viewd
@@ -156,7 +273,62 @@ impl Viewd
             tmpfs,
             apps,
             forwards: Mutex::new(Vec::new()),
+            launches: Launches::new(),
         }
+    }
+
+    /// The jobs and launch views.
+    pub(crate) const fn launches(&self) -> &Launches
+    {
+        &self.launches
+    }
+
+    /// The root entries the session view holds, the leader's.
+    pub(crate) fn session_holdings(&self) -> Holdings
+    {
+        Holdings::session(Session {
+            owner: self.owner.is_some(),
+            system: self.flags & vl::VIEW_SYSTEM != 0,
+            programs: self.flags & vl::VIEW_PROGRAMS != 0,
+        })
+    }
+
+    /// A node cap on the root of the launch view `serial`, minted on the
+    /// namespace endpoint with the leader's root's rights, which each entry
+    /// narrows; `None` when it cannot be made.
+    pub(crate) fn launch_root(&self, serial: u32) -> Option<u64>
+    {
+        let node = NodeId::new(u64::from(serial) << NODE_BITS)?;
+        syscall::cap_derive_badge(
+            self.namespace,
+            syscall_abi::RIGHTS_EP_SEND_GRANT,
+            namespace_protocol::pack(node, crate::LEADER_RIGHTS),
+        )
+        .ok()
+    }
+
+    /// A node cap on the root of the tree of the view's app at `index`, a
+    /// launched child's bundle; `None` when it cannot be made.
+    pub(crate) fn bundle(&self, index: usize) -> Option<u64>
+    {
+        self.apps.root(index, READ_ONLY)
+    }
+
+    /// The view the node `node` is of, and the node in it; `None` for a
+    /// launch view no longer held.
+    fn scope(&self, node: NodeId) -> Option<(Scope, u64)>
+    {
+        let raw = node.raw();
+        let serial = u32::try_from(raw >> NODE_BITS).ok()?;
+        let scope = if serial == 0
+        {
+            Scope::Session
+        }
+        else
+        {
+            Scope::Launch(self.launches.served(serial)?)
+        };
+        Some((scope, raw & NODE_MASK))
     }
 
     /// The composed view.
@@ -173,24 +345,27 @@ impl Viewd
         Some(viewd_compose::store_dir(store, &app.seal_hash))
     }
 
-    /// The names of the root, in order: those the view's flags and owner
-    /// storage give it.
-    fn root_names(&self) -> impl Iterator<Item = &'static [u8]> + '_
+    /// The names of the root of the view `scope`, in order, each with how
+    /// the view holds it: those the session view's flags and owner storage
+    /// give it, and those of them a launch view's grant holds.
+    fn root_names<'s>(
+        &'s self,
+        scope: &'s Scope,
+    ) -> impl Iterator<Item = (&'static [u8], Root, Access)> + 's
     {
         let owned = self.owner.is_some();
-        [
-            (&b"apps"[..], true),
-            (b"commands", true),
-            (b"files", owned),
-            (b"settings", owned),
-            (b"system", self.flags & vl::VIEW_SYSTEM != 0),
-            (b"programs", self.flags & vl::VIEW_PROGRAMS != 0),
-            (b"temp", true),
-            (b"runtime", true),
-            (b"scratch", true),
-        ]
-        .into_iter()
-        .filter_map(|(name, present)| present.then_some(name))
+        ROOTS.into_iter().filter_map(move |(name, root)| {
+            let in_session = match root
+            {
+                Root::Files | Root::Settings => owned,
+                Root::System => self.flags & vl::VIEW_SYSTEM != 0,
+                Root::Programs => self.flags & vl::VIEW_PROGRAMS != 0,
+                Root::Apps | Root::Commands | Root::Temp | Root::Runtime | Root::Scratch => true,
+                Root::Tmp => !matches!(scope, Scope::Session),
+            };
+            let access = scope.access(root).filter(|_| in_session)?;
+            Some((name, root, access))
+        })
     }
 
     /// The cap of `target` held, when one is.
@@ -354,11 +529,16 @@ impl Tree<'_>
         })
     }
 
-    /// One of viewd's own entries.
-    const fn local(node: u64, kind: NodeKind, rights: NamespaceRights)
-    -> Result<EntryView, NsError>
+    /// One of viewd's own entries, the node `node` of the view whose
+    /// serial is `view`.
+    const fn local(
+        view: u64,
+        node: u64,
+        kind: NodeKind,
+        rights: NamespaceRights,
+    ) -> Result<EntryView, NsError>
     {
-        match NodeId::new(node)
+        match NodeId::new((view << NODE_BITS) | node)
         {
             Some(node) => Ok(EntryView {
                 target: EntryTarget::Local(node),
@@ -369,6 +549,60 @@ impl Tree<'_>
             }),
             None => Err(NsError::IoError),
         }
+    }
+
+    /// Whether the view `scope` lists the app at `index` in `/apps`.
+    fn lists_app(scope: &Scope, index: usize) -> bool
+    {
+        scope
+            .apps()
+            .is_none_or(|apps| apps.binary_search(&index).is_ok())
+    }
+
+    /// The root entry `name` of the view `scope`, whose serial is `view`.
+    fn root_entry(&mut self, scope: &Scope, view: u64, name: &[u8]) -> Result<EntryView, NsError>
+    {
+        let Some((_, root, access)) = self
+            .viewd
+            .root_names(scope)
+            .find(|(present, _, _)| *present == name)
+        else
+        {
+            return Err(NsError::NotFound);
+        };
+        // A walk narrows each step by its parent's rights, so `/apps` and
+        // `/settings` carry their entries' rights. The request gate admits
+        // only walks, stats and listings, so the rights past those reach
+        // nothing on viewd's own nodes.
+        let rights = |base| narrowed(base, access);
+        match root
+        {
+            Root::Apps => Self::local(view, APPS, NodeKind::Dir, READ_ONLY),
+            Root::Commands => Self::local(view, COMMANDS, NodeKind::Dir, OWN_DIR),
+            Root::Settings => Self::local(view, SETTINGS, NodeKind::Dir, rights(READ_WRITE)),
+            Root::Files => self.forwarded(Target::Files, rights(READ_WRITE)),
+            Root::System => self.forwarded(Target::System, READ_ONLY),
+            Root::Programs => self.forwarded(Target::Programs, READ_ONLY),
+            Root::Temp | Root::Tmp => self.forwarded(Target::Temp, rights(READ_WRITE)),
+            Root::Runtime => self.forwarded(Target::Runtime, rights(READ_WRITE)),
+            Root::Scratch => self.forwarded(Target::Scratch, READ_WRITE),
+        }
+    }
+
+    /// Whether the view `scope` holds its own directory `node`: `/commands`
+    /// and `/settings` only when its root lists them.
+    fn holds_dir(&self, scope: &Scope, node: u64) -> bool
+    {
+        let root = match node
+        {
+            0 | APPS => return true,
+            COMMANDS => Root::Commands,
+            SETTINGS => Root::Settings,
+            _ => return false,
+        };
+        self.viewd
+            .root_names(scope)
+            .any(|(_, present, _)| present == root)
     }
 
     /// The index of the command node `node`, when it is one.
@@ -383,41 +617,43 @@ impl NamespaceBackend for Tree<'_>
 {
     fn lookup(&mut self, dir: NodeId, name: &[u8]) -> Result<EntryView, NsError>
     {
-        let view = &self.viewd.view;
-        match dir.raw()
+        let (scope, node) = self.viewd.scope(dir).ok_or(NsError::NotFound)?;
+        if !self.holds_dir(&scope, node)
         {
-            0 if self.viewd.root_names().any(|present| present == name) => match name
-            {
-                // A walk narrows each step by its parent's rights, so `/apps`
-                // and `/settings` carry their entries' rights. The request
-                // gate admits only walks, stats and listings, so the rights
-                // past those reach nothing on viewd's own nodes.
-                b"apps" => Self::local(APPS, NodeKind::Dir, READ_ONLY),
-                b"commands" => Self::local(COMMANDS, NodeKind::Dir, OWN_DIR),
-                b"settings" => Self::local(SETTINGS, NodeKind::Dir, READ_WRITE),
-                b"files" => self.forwarded(Target::Files, READ_WRITE),
-                b"system" => self.forwarded(Target::System, READ_ONLY),
-                b"programs" => self.forwarded(Target::Programs, READ_ONLY),
-                b"temp" => self.forwarded(Target::Temp, READ_WRITE),
-                b"runtime" => self.forwarded(Target::Runtime, READ_WRITE),
-                b"scratch" => self.forwarded(Target::Scratch, READ_WRITE),
-                _ => Err(NsError::NotFound),
-            },
+            return Err(NsError::NotFound);
+        }
+        let viewd = self.viewd;
+        let view = &viewd.view;
+        let serial = dir.raw() >> NODE_BITS;
+        let launched = matches!(scope, Scope::Launch(_));
+        match node
+        {
+            0 => self.root_entry(&scope, serial, name),
             APPS => match view.app(name)
             {
-                Some((index, _)) => self.forwarded(Target::App(index), READ_ONLY),
-                None => Err(NsError::NotFound),
+                Some((index, _)) if Self::lists_app(&scope, index) =>
+                {
+                    self.forwarded(Target::App(index), READ_ONLY)
+                }
+                _ => Err(NsError::NotFound),
             },
             COMMANDS => match view.commands().iter().position(|c| c.name == name)
             {
                 Some(index) => Self::local(
+                    serial,
                     COMMAND_BASE.saturating_add(index as u64),
                     NodeKind::File,
                     COMMAND_FILE,
                 ),
                 None => Err(NsError::NotFound),
             },
-            SETTINGS if name == b"common" => self.forwarded(Target::SettingsCommon, READ_WRITE),
+            SETTINGS if name == b"common" =>
+            {
+                let access = scope.access(Root::Settings).ok_or(NsError::NotFound)?;
+                self.forwarded(Target::SettingsCommon, narrowed(READ_WRITE, access))
+            }
+            // A launch view holds no app's own settings.
+            SETTINGS if launched => Err(NsError::NotFound),
             SETTINGS => match view.app(name)
             {
                 Some((index, _)) => self.forwarded(Target::Settings(index), READ_WRITE),
@@ -430,12 +666,28 @@ impl NamespaceBackend for Tree<'_>
     fn readdir_entry(&mut self, dir: NodeId, idx: u32) -> Result<Option<EntryName>, NsError>
     {
         let index = usize::try_from(idx).map_err(|_| NsError::InvalidOffset)?;
-        let view = &self.viewd.view;
-        let (name, kind): (Option<&[u8]>, NodeKind) = match dir.raw()
+        let (scope, node) = self.viewd.scope(dir).ok_or(NsError::NotFound)?;
+        if !self.holds_dir(&scope, node)
         {
-            0 => (self.viewd.root_names().nth(index), NodeKind::Dir),
+            return Err(NsError::NotFound);
+        }
+        let view = &self.viewd.view;
+        let app_name = |at: usize| view.apps().get(at).map(|app| app.identifier.as_slice());
+        let (name, kind): (Option<&[u8]>, NodeKind) = match node
+        {
+            0 => (
+                self.viewd
+                    .root_names(&scope)
+                    .nth(index)
+                    .map(|(name, _, _)| name),
+                NodeKind::Dir,
+            ),
             APPS => (
-                view.apps().get(index).map(|app| app.identifier.as_slice()),
+                match scope.apps()
+                {
+                    None => app_name(index),
+                    Some(apps) => apps.get(index).and_then(|&at| app_name(at)),
+                },
                 NodeKind::Dir,
             ),
             COMMANDS => (
@@ -443,10 +695,11 @@ impl NamespaceBackend for Tree<'_>
                 NodeKind::File,
             ),
             SETTINGS => (
-                match index.checked_sub(1)
+                match (index.checked_sub(1), &scope)
                 {
-                    None => Some(b"common".as_slice()),
-                    Some(app) => view.apps().get(app).map(|app| app.identifier.as_slice()),
+                    (None, _) => Some(b"common".as_slice()),
+                    (Some(_), Scope::Launch(_)) => None,
+                    (Some(app), Scope::Session) => app_name(app),
                 },
                 NodeKind::Dir,
             ),
@@ -468,10 +721,14 @@ impl NamespaceBackend for Tree<'_>
 
     fn stat(&mut self, node: NodeId) -> Result<NodeStat, NsError>
     {
-        let kind = match node.raw()
+        let (scope, node) = self.viewd.scope(node).ok_or(NsError::NotFound)?;
+        let kind = match node
         {
-            0 | APPS | COMMANDS | SETTINGS => NodeKind::Dir,
-            raw if self.command_of(raw).is_some() => NodeKind::File,
+            0 | APPS | COMMANDS | SETTINGS if self.holds_dir(&scope, node) => NodeKind::Dir,
+            raw if self.command_of(raw).is_some() && self.holds_dir(&scope, COMMANDS) =>
+            {
+                NodeKind::File
+            }
             _ => return Err(NsError::NotFound),
         };
         Ok(NodeStat {

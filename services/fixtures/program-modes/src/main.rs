@@ -26,6 +26,7 @@ mod relrofault;
 mod stackoverflow;
 mod threadchurn;
 mod threadstack;
+mod view;
 
 /// Where the build installs this binary, which a mode that spawns itself
 /// starts.
@@ -80,6 +81,7 @@ fn main() -> ExitCode
         }
         Some("threadchurn") => threadchurn::main(),
         Some("threadstack") => threadstack::main(),
+        Some("view") => view::main(),
         _ =>
         {
             eprintln!("program-modes: no mode {mode:?}");

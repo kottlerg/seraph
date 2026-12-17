@@ -113,7 +113,6 @@ builds each part. The PR that builds a part removes its row and its marks.
 
 | Part | Issue |
 |---|---|
-| Anchor sets per process tree, `TRUST_EXTEND`, the verified-index handle, the trust file and the machine set (§ Scopes, § Which Stage Verifies What) | #2147 |
 | The profile rule `trust =`, and scope and label in the identity reply (§ Showing scope) | #2148 |
 | `admit local`, and the statement's `sequence` against machine state (§ Scopes) | #2156 |
 | `CREATE_UNSEALED` and unsealed agents (§ Code with no signer, § Verifier Discipline, § Signature Policy in procmgr) | #2158 |
@@ -128,8 +127,8 @@ lists in configuration choose the bundle's entries.
 
 ## Principles
 
-Implemented, apart from the right in the third principle and the whole of the fourth, which are
-design intent, not yet implemented (§ Code with no signer, § Scopes).
+Implemented, apart from the right in the third principle and the owner scope of the fourth, which
+are design intent, not yet implemented (§ Code with no signer, § Scopes).
 
 - **Verify at the loader.** An object is verified by the stage that turns its bytes into running
   code or into input that code trusts: the bootloader for what it loads, procmgr for every image it
@@ -148,9 +147,9 @@ design intent, not yet implemented (§ Code with no signer, § Scopes).
   creator, never a flag a caller asserts ([capability-model.md](capability-model.md)). Design
   intent (#2158): the right is `CREATE_UNSEALED`, and what it creates runs as an agent of its
   creator, holding nothing its creator does not (§ Code with no signer).
-- **A root counts only in its scope.** Design intent (#2147, #2172): a root of the boot store is
-  trusted for the roles its usage holds; a machine or an owner root counts for the app role alone,
-  and only in the process trees given it (§ Scopes).
+- **A root counts only in its scope.** A root of the boot store is trusted for the roles its usage
+  holds; a machine root counts for the app role alone, and only in the process trees given it, and
+  by design intent so does an owner root (#2172) (§ Scopes).
 - **The deployer decides which roots a system trusts.** The project's root, when one exists, is one
   root among any number; a deployer may add roots beside it or replace it.
 - **No private key enters the work tree.**
@@ -179,7 +178,7 @@ holds to code it runs (§ Code with no signer).
 | **TOCTOU.** Change the bytes between verification and use. | The verifier reads the object once into memory no other process can write, verifies that copy, and the loader parses and loads only from it. | None. |
 | **Trust-store substitution.** Replace the roots the system trusts. | The built-in trust store is built into the bootloader; replacing it means replacing the bootloader. The enrolled store lies in a variable boot services alone reach, which the running system cannot write where the firmware confines its variable store (§ Trust Store, The effective lock), and changes only by a trust request that a key the store trusts signed in the enrolment role, or that someone at the console confirms after seeing each change (§ Trust Store). The enrolled store holds root pins, and the bootloader uses a root's key file only when its SHA-512 equals the pin, so a changed key file makes no other key trusted. | Without Secure Boot, an attacker who can write the ESP replaces the bootloader and its roots: the chain is as strong as the ESP's integrity (§ Secure Boot). Someone at the console who confirms a request an attacker placed on the ESP enrols its roots. An attacker at the firmware's shell can delete the enrolled store, and its revocations with it; on riscv64 and on x86_64's OVMF built without SMM so can the running system, which can also enrol roots in it for the boots after it (§ Trust Store, The effective lock). An ESP writer who deletes or changes key files makes their roots unusable, a denial, and blocks no signed revocation. |
 | **Lock rollback.** Loosen the boot chain's lock (whether Secure Boot is required, who may enrol roots, whether the debug knobs apply) by putting back an older signed object. | The lock is in no signed object a storage writer can put back: it lives in the enrolled store and the built-in store, the boot runs under the stricter of the two, read once the floor check has passed and before any trust request, and the variable's lock loosens only by a request signed under its `lock_root` that names this machine's `machine_id` and `generation`, which the loosening raises, so no request replays (§ Trust Store). | An attacker at the firmware's shell who deletes the variable drops the lock to the built-in one. On riscv64 and on x86_64's OVMF built without SMM the running system can rewrite the variable, so the lock there is no boundary (§ Trust Store, The effective lock). |
-| **Scope widening.** A machine or an owner root signs software that runs outside its scope (a service, a driver, an app in another owner's session), or an app takes another party's identifier. | Design intent (#2147, #2148, #2172): a machine or an owner root counts for the app role alone, only in the process trees sessiond gives it, and never under a boot-store root's key id with another pin (§ Scopes); an identifier lies under every prefix of the chain that signed its seal (§ Certificate Format); an identity shown to a person carries its root's scope and label from trust material (§ Showing scope). | Two roots of different scopes may sign one identifier; a session holds one of them, and a person tells them apart by scope and label. |
+| **Scope widening.** A machine or an owner root signs software that runs outside its scope (a service, a driver, an app in another owner's session), or an app takes another party's identifier. | Built for the machine scope; design intent for the owner scope (#2172) and the scope shown (#2148): a machine or an owner root counts for the app role alone, only in the process trees sessiond gives it, and never under a boot-store root's key id with another pin (§ Scopes); an identifier lies under every prefix of the chain that signed its seal (§ Certificate Format); an identity shown to a person carries its root's scope and label from trust material (§ Showing scope). | Two roots of different scopes may sign one identifier; a session holds one of them, and a person tells them apart by scope and label. |
 | **Unverified code.** Run code no trusted key signed. | Design intent (#2158): only a process of an entry whose seal carries `runs-unsealed`, in a process tree its profile flags, creates unsealed code, which runs as an agent of its creator, under its creator's view and with nothing more (§ Code with no signer). | An agent holds everything its creator's view holds: a creator that runs code an attacker supplied hands it that view. |
 | **Configuration tampering.** Change a policy-bearing configuration file (`/system/config/svcmgr/services/*.svc`) so a verified binary runs under altered policy. | Each policy-bearing file is signed in the configuration role, which no binary is accepted in, and its consumer has procmgr verify it before it parses it (§ Configuration). | None within the chain. |
 | **Bundle entry removal, addition or mixing.** Drop an entry from the unsigned bundle container, add a signed boot module to it (a driver devmgr would run from the bundle), or put back an entry of another signed bundle. | The bundle's signed index names `init` and every other entry with the SHA-512 of its body; the bootloader verifies the index before it parses a byte of it, refuses a bundle whose entries are not exactly the ones the index names before it verifies any other entry, and refuses an entry whose body is not the one its line holds (§ Which Stage Verifies What). | A whole other bundle with its own index, all signed at a security version the machine's floor admits, verifies, as an older configuration directory does (Configuration removal, addition or mixing, below). |
@@ -206,9 +205,9 @@ holds to code it runs (§ Code with no signer).
 | The index of a drivers directory (§ Configuration, Directory index) | procmgr, at devmgr's request (`procmgr_labels::READ_VERIFIED`) | The same store | configuration, `<directory>/index` |
 | A driver image the drivers directory's index names, whose declaration devmgr reads before it binds the driver ([driver-binding.md](driver-binding.md) § Driver Declarations) | procmgr, at devmgr's request (`procmgr_labels::READ_VERIFIED`), and again when devmgr creates the driver from that copy; devmgr compares the body's SHA-512, which the reply carries, with the index's | The same store | driver, its install path |
 | The bundle's boot policy and its index | Bootloader | The store the boot runs on | configuration or boot-configuration, its entry name |
-| An app's seal, at a reader's request (`procmgr_labels::READ_APP_FILE`), at `CREATE_FROM_APP`, and at the view service's, before it serves the app's tree | procmgr | The store the bootloader hands forward, together with the creator's process-tree anchor set, design intent (§ Scopes, #2147); the chain ends in the root pin the creator or the reader passes | app, the app's identifier |
+| An app's seal, at a reader's request (`procmgr_labels::READ_APP_FILE`), at `CREATE_FROM_APP`, and at the view service's, before it serves the app's tree | procmgr | The store the bootloader hands forward, together with the creator's process-tree anchor set (§ Scopes); the chain ends in the root pin the creator or the reader passes | app, the app's identifier |
 | A file of an app's tree | No signature: procmgr at a reader's request (`procmgr_labels::READ_APP_FILE`) and at create for an entry's executable (`CREATE_FROM_APP`), and the view service for each block it serves, check it against the seal procmgr verified | Its seal line's length and SHA-512, or the root of its hash tree (§ Seals and Sets) | Not applicable |
-| The provisioning statement's index and each file it names, the trust files and the machine set among them; design intent (#2147) | procmgr, through the verified-index handle (§ Scopes) | The store the bootloader hands forward; the root is one of the pins image policy admits | machine-configuration, its install path |
+| The provisioning statement's index and each file it names, the trust files and the machine set among them | procmgr, through the verified-index handle (§ Scopes) | The store the bootloader hands forward; the root is one of the pins image policy admits | machine-configuration, its install path |
 | Code `CREATE_UNSEALED` creates; design intent (#2158) | Nothing: procmgr loads it unverified as an agent of its creator (§ Code with no signer) | Not applicable | Not applicable |
 
 The bundle container itself is not signed; its set of entries is, by the bundle's index. The index
@@ -347,7 +346,7 @@ holds no other role, nor does a set that holds app, whose name is an identifier.
 | 8 | configuration | A policy-bearing configuration file, or a configuration directory's index, procmgr verifies for its consumer, or the bootloader as a bundle entry under `/system/config/` but a platform table (§ Configuration) |
 | 9 | enrolment | A trust request the bootloader applies to the enrolled trust store with no one present (§ Trust Store) |
 | 10 | app | The one role a certificate with a prefix holds (§ Certificate Format), and an app's seal (§ Seals and Sets) |
-| 11 | machine-configuration | Design intent (#2147): a file of a machine's provisioning statement, and its index (§ Scopes) |
+| 11 | machine-configuration | A file of a machine's provisioning statement, and its index (§ Scopes) |
 | 12 | owner-trust | Design intent (#2172): an owner's trust file, the index of its trust directory, and its set (§ Scopes) |
 | 13 | boot-configuration | The bundle's boot policy and its index (§ Configuration); design intent (#1416): as the machine's local signer signs them, and the per-machine storage statement |
 
@@ -473,13 +472,15 @@ passes.
 
 **A set** maps each identifier to one (root pin, seal hash) with the app's listing: the command
 names of its unhidden `terminal` and `none` entries, and whether it has an unhidden `display` entry.
-No identifier holds two rows. Design intent: the `sequence` is the rollback floor of the set's apps
-within one boot (application-model.md § Stores and sets; § Scopes, The machine set; #2141, #2147).
+No identifier holds two rows. The `sequence` is the rollback floor of the set's apps within one
+boot: the view service refuses a machine set below the highest this boot has seen (§ Scopes, The
+machine set), and by design intent an owner's set below the highest this boot has seen for that
+owner (application-model.md § Stores and sets; #2172).
 Every set the build signs carries the `sequence` 1 (`APP_SET_SEQUENCE` in
 `xtask/src/apps/mod.rs`): the image set and the test sets change only with the image, so a boot
 holds one of each and their `sequence` orders nothing, their rollback being the image's (§ Rollback
 Floor). The change that has the build sign a set a boot can accept in place of an earlier one of
-its scope, as it accepts a machine set (#2147), gives such a set a `sequence` that each later
+its scope, as a machine accepts a machine set, gives such a set a `sequence` that each later
 release of it raises, in place of the constant.
 A set's role and name follow its scope: the image set, `/system/config/apps.set`, is signed in the
 configuration role under its install path; the machine set is a file of the provisioning
@@ -974,10 +975,9 @@ Implemented by [`shared/objsig`](../shared/objsig/README.md), which xtask links 
 bootloader to verify.
 
 The verifier takes the object's bytes, the trust store, and what the caller expects: the set of
-roles it accepts, the name it is loading, and the architecture it runs. Design intent (#2147): for
-an app's seal, procmgr passes the boot store together with the creator's process-tree anchor set (§
-Scopes). It returns the body, with the attributes and the anchor of the record that passed, or one
-refusal.
+roles it accepts, the name it is loading, and the architecture it runs. For an app's seal, procmgr
+passes the boot store together with the creator's process-tree anchor set (§ Scopes). It returns
+the body, with the attributes and the anchor of the record that passed, or one refusal.
 
 1. **Footer.** The object is at least 16 bytes long; its footer's magic and version match;
    `record_count` is 1 to `MAX_RECORDS`; `records_len` is at most the object's length less 16.
@@ -1053,8 +1053,8 @@ capability that maps it read-only, keeping none of its own, with the pin of the 
 it, so the reader parses only the verified body, in bytes no process but memmgr can write
 ([procmgr IPC Interface](../services/procmgr/docs/ipc-interface.md) § Label 31: `READ_VERIFIED`).
 No reader names the app role: an app's seal is verified when procmgr creates from the app, against
-the boot store, together with, by design intent, the roots its creator's process tree admits
-(§ Scopes, #2147), which a
+the boot store, together with the roots its creator's process tree admits
+(§ Scopes), which a
 reader's request does not carry, so procmgr refuses a request in the app role before it reads the
 file. A reader whose policy holds the app role reads a file an app's seal lists through
 `READ_APP_FILE` instead, which verifies the seal in the app role under the root pin and seal hash
@@ -1135,7 +1135,7 @@ whatever name it gives.
 carries the app's directory, the entry, and the root pin, identifier and seal hash the session's set
 holds for it ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md)
 § Label 39: `CREATE_FROM_APP`). procmgr verifies the seal in the app role against the boot store,
-together with the creator's process-tree anchor set by design intent (§ Scopes, #2147), on a
+together with the creator's process-tree anchor set (§ Scopes), on a
 record whose chain ends in that root pin and whose prefixes hold the identifier and groups, passing
 over every other record (`objsig::app::verify_seal`; § Seals and Sets), and creates the process
 only when the seal's identifier and hash are the ones given; it
@@ -1175,12 +1175,14 @@ emulator's: the code is the one the target's hardware runs, and no rule bounds t
 
 ## Scopes
 
-The system scope is the boot store as built. procmgr serves the verified-index handle, the trust
-file, the anchor set and `TRUST_EXTEND`
+The system scope and the machine scope are built: procmgr serves the verified-index handle, the
+trust file, the anchor set and `TRUST_EXTEND`
 ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 54 to
-§ Label 58). Design intent, not yet implemented: sessiond's use of them and the machine set in
-`INIT` (#2147), `admit local` and the statement's `sequence` against machine state (#2156), and
-the owner scope (#2172, v0.5.0).
+§ Label 58), sessiond gives each session's tree the machine scope
+([session-supervision.md](session-supervision.md) § The machine scope), and the view service
+composes the machine set it reads through the handle `INIT` carries. Design intent, not yet
+implemented: `admit local` and the statement's `sequence` against machine state (#2156), the
+profile rule `trust =` (#2148), and the owner scope (#2172, v0.5.0).
 [application-model.md](application-model.md) § Stores and sets summarizes this section.
 
 Every root an app's seal chains to belongs to one trust scope, given by where the root is held:
@@ -1228,16 +1230,17 @@ key id the boot store revokes is revoked in every scope.
 with one anchor set, of at most 16 roots ([limits.md](limits.md)), fixed when its first process is
 created. sessiond asks procmgr for a tree's set with `TRUST_EXTEND`, a right of the session-creator
 kind, naming through the verified-index handle the trust directories of the scopes the profile's
-`trust` rule admits (§ Showing scope). procmgr builds the set from those trust files and mints a
+`trust` rule admits (§ Showing scope); until that rule (#2148), every session of a machine whose
+image policy admits a statement procmgr verified is given the machine directory, and a session whose
+statement procmgr refuses is given no set. procmgr builds the set from those trust files and mints a
 tree creator, a kind served the session creator's creates and nothing that mints or widens a set;
-each process created on it is recorded with the set, and its image's seal verified against the
-boot store with it. sessiond creates the session's leader (`CREATE_FROM_APP`) and its view service
-on the tree creator. Every child inherits its creator's set and cannot change it; no later request
-widens it, and `CONFIGURE_TREE` carries none. The set is charged to the session's node, through
-the charge-only handle sessiond passes with `TRUST_EXTEND`, shared by reference, and freed when
-the tree creator and the last process of the set have ended. procmgr reuses a cached verification
-of a seal only for a reader whose boot store or set gives the seal's root the usage it verified
-under.
+each process created on it is recorded with the set, and its image's seal verified against the boot
+store with it. sessiond creates the session's leader (`CREATE_FROM_APP`) and its view service on the
+tree creator. Every child inherits its creator's set and cannot change it; no later request widens
+it, and `CONFIGURE_TREE` carries none. The set is charged to the session's node, through the
+charge-only handle sessiond passes with `TRUST_EXTEND`, shared by reference, and freed when the tree
+creator and the last process of the set have ended. procmgr reuses a cached verification of a seal
+only for a reader whose boot store or set gives the seal's root the usage it verified under.
 
 **The machine set**, the statement's `apps.set`, is read by the session's view service through the
 same handle (`READ_MEMBER`), which sessiond passes it in `INIT`, and composed with the image's sets.
@@ -1321,7 +1324,7 @@ and acts on it with authority. Each is signed, and verified by its consumer befo
 | `/system/config/vfsd/storage.conf`, the storage statement | vfsd, through procmgr's verified read | configuration, under its install path; no index, since its removal withdraws the roles it gives and grants none ([storage.md](storage.md) § GPT Role-GUID Discovery) |
 | Image profiles, image grants and image policy (`/system/config/sessiond/policy.conf`) | sessiond, through procmgr's verified read | configuration; the profiles and grants with their directories' indexes, image policy alone |
 | The image set, `/system/config/apps.set` | The view service, through procmgr's verified read | configuration, under its install path (§ Seals and Sets) |
-| The provisioning statement under `/data/machine/config/`; its readers but procmgr are design intent (#2147, #2156) | sessiond's configuration reader, the view service, and procmgr for its trust files | machine-configuration, through the verified-index handle (§ Scopes); svctest's `procmgr_trust` phase opens the test statement a test image carries |
+| The provisioning statement under `/data/machine/config/`; its configuration reader is design intent (#2156) | sessiond's configuration reader, the view service for the machine set, and procmgr for its index and trust files | machine-configuration, through the verified-index handle (§ Scopes); svctest's `procmgr_trust` phase opens the test statement a test image carries |
 | The per-machine storage statement, `/data/machine/boot/storage.conf`; design intent (#1416) | vfsd, through procmgr's verified read | boot-configuration, under its install path; vfsd accepts the role for that path alone |
 | An owner's trust directory and set; design intent (#2172, v0.5.0) | procmgr, the view service | owner-trust (§ Scopes) |
 

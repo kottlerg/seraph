@@ -17,11 +17,14 @@
 //! apps endpoint, on which the view's app trees are served from the store,
 //! each block checked against the app's seal (`apps`). `INIT` names the
 //! session's sets, its view flags, the charge-only handles of the
-//! session-scratch node and the jobs node, and its owner root; viewd makes
-//! the in-memory trees, reads the sets through procmgr's verified read,
-//! composes them (`viewd_compose`), logs every row and name the
-//! composition refuses, and answers with the leader's root, a node cap on the
-//! root of the view (`tree`). A view whose flags keep the owner storage in
+//! session-scratch node and the jobs node, its owner root, and, when the
+//! session's tree holds the machine's statement, a verified-index handle on
+//! it and the machine-set mark; viewd makes the in-memory trees, reads the
+//! sets through procmgr's verified read and the machine set through the
+//! handle (`machine`), composes them (`viewd_compose`), logs every row and
+//! name the composition refuses, and answers with the leader's root, a node
+//! cap on the root of the view (`tree`), and the machine set's sequence it
+//! accepted. A view whose flags keep the owner storage in
 //! memory (`VIEW_OWNER_IN_MEMORY`) has its owner root on the owner tree.
 //!
 //! Every request passes the request gate on `viewd_labels::TABLE` before a
@@ -41,6 +44,7 @@
 
 mod apps;
 mod launch;
+mod machine;
 mod resolve;
 mod sets;
 mod tmpfs;
@@ -184,10 +188,20 @@ fn answer(
         }
         (ViewOp::Init, None) =>
         {
-            match vl::decode_init(admitted).and_then(|init| init_view(&init, endpoints))
+            let decoded = vl::decode_init(admitted);
+            match decoded.and_then(|init| init_view(&init, endpoints))
             {
                 Ok((started, answer)) =>
                 {
+                    // The view keeps every cap of the request but the
+                    // handle, which the composition is done with.
+                    if let Ok(vl::InitRequest {
+                        machine: Some(machine),
+                        ..
+                    }) = decoded
+                    {
+                        let _ = syscall::cap_delete(machine.handle);
+                    }
                     *viewd = Some(started);
                     reply.set_or_delete_caps(answer);
                     start_namespace_threads(started, endpoints.namespace);
@@ -226,7 +240,7 @@ fn answer(
         }
         (ViewOp::AdoptLeader, Some(viewd)) =>
         {
-            let outcome = launch::adopt_leader(viewd, admitted);
+            let outcome = launch::adopt_leader(viewd, admitted, ipc_buf);
             reply.set_status(outcome.err().unwrap_or(viewd_errors::SUCCESS));
         }
         // `Endpoint::Request` holds only the operations above.
@@ -267,14 +281,14 @@ fn resolve_into(
 /// endpoint and its app trees on the apps endpoint, and mint the leader's root on the namespace endpoint: the view,
 /// kept for viewd's lifetime, and the `INIT` reply; the error code
 /// otherwise. The view keeps `init`'s owner root, and the trees its charge
-/// handles.
+/// handles; the caller deletes its machine set's handle.
 fn init_view(
     init: &vl::InitRequest<'_>,
     endpoints: Endpoints,
 ) -> Result<(&'static Viewd, IpcMessage), u64>
 {
     let namespace = endpoints.namespace;
-    let composed = sets::compose(init.sets())?;
+    let composed = sets::compose(init.sets(), init.machine)?;
     let view = composed.view;
     for notice in view.notices()
     {
@@ -288,6 +302,7 @@ fn init_view(
             .iter()
             .filter(|n| sets::is_refused_row(n))
             .count() as u64,
+        sequence: composed.sequence,
     };
     let owner_storage = if init.flags & vl::VIEW_OWNER_IN_MEMORY == 0
     {

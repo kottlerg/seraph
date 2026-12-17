@@ -1076,6 +1076,7 @@ pub fn sign_sysroot(
     let image = crate::disk::image_of(&ctx.sysroot, harness)?;
     index_driver_trees(ctx, signer, image, &mut done, &mut count)?;
     crate::sysroot::write_svctest_root_pin(ctx, signer)?;
+    crate::svctest_stage::write_machine_admit(&ctx.sysroot, signer)?;
     for tree in DATA_TREES
     {
         for relative in tree_files(&ctx.sysroot, Path::new(tree), Files::All)?

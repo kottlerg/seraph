@@ -40,6 +40,7 @@ refused file is logged and changes nothing.
 | decimal | one or more digits, no leading zero but in `0` itself | `7` |
 | size | a decimal of at least 1, then `M` (2^20 bytes) or `G` (2^30 bytes), at most 2^64 - 1 bytes | `512M` |
 | time | a decimal then `ms`, or a decimal of seconds then `s`, at most `value::TIME_MAX_MS` (one hour) | `500ms`, `2s` |
+| pins | one or more pins separated by spaces or tabs, strictly ascending byte for byte, each a root's 64-byte pin ([docs/signing.md](../../../docs/signing.md#trust-store) § Trust Store) in 128 lowercase hexadecimal digits, the first byte first | a pin of 128 digits |
 | rights | one or more decimals, each below `ipc::badge::RIGHTS_BITS` (12) and above the one before, joined by `+`: the bits of a badge's rights field ([docs/capability-model.md](../../../docs/capability-model.md#badges) § Badges) | `0+1` |
 
 A profile's name and an interface's id are names. The name form holds no `:`, so a later form
@@ -147,13 +148,19 @@ started, and spends no restart of its own on the wait.
 | `clients.<profile>` | names, not naming `<profile>` | no line: only sessions of `<profile>`'s owner | the profiles of another owner whose sessions may be clients of the endpoints `<profile>` declares |
 | `recovery.<id>` | name | no line: the interface has no recovery console | the interface `<id>`'s recovery console: the profile sessiond opens in place of one that uses owner storage while no mount is at `/data/owners` |
 | `shutdown_grace_max` | time | `sessiond_labels::SHUTDOWN_GRACE_CEILING_MS` | the clamp on every profile's shutdown grace |
+| `machine-config` | `admit`, then pins, 1 to `procmgr_labels::INDEX_ADMIT_MAX` (4) | no line: sessiond opens no provisioning statement | the roots a provisioning statement may be signed under ([Session Supervision](../../../docs/session-supervision.md#the-machine-scope) § The machine scope) |
+| `machine-config.trust` | decimal, at most `procmgr_labels::TRUST_COUNT_MAX` (16) | `0` | the most trust files the statement's machine trust directory may hold |
+| `owner-trust.trust` | decimal, at most `procmgr_labels::TRUST_COUNT_MAX` (16) | `0` | the most trust files an owner's trust directory may hold, passed to procmgr with the statement ([Signing](../../../docs/signing.md#scopes) § Scopes) |
 
 The `<id>` of `interface.<id>` and `recovery.<id>` and the `<profile>` of `rank.<profile>` and
 `clients.<profile>` are names, refused at the line when they are not. The lines of each prefix are
 strictly ascending by that name, so a policy states each binding, rank and admission once, in one
 order: a line of a prefix whose name is not above the one before it of its prefix is refused at
-the line, and a second `shutdown_grace_max` is too. A `clients.<profile>` line that lists
-`<profile>` is refused at the line.
+the line, and a second `shutdown_grace_max`, `machine-config`, `machine-config.trust` or
+`owner-trust.trust` is too. `machine-config`'s pins are strictly ascending, so each is named once;
+a pin out of that order is refused at the line. A `machine-config.trust` or `owner-trust.trust`
+line with no `machine-config` line is refused at line 0, since it counts the trust files of no
+statement. A `clients.<profile>` line that lists `<profile>` is refused at the line.
 
 An image profile's owner is derived from the profile, so two image profiles never share one, and
 an image profile's endpoints serve a client of another image profile only when a

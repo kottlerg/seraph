@@ -6,15 +6,19 @@
 //! A session's view service (docs/session-supervision.md § A session's
 //! services; services/viewd/README.md).
 //!
-//! sessiond creates it on the session creator, contained and charged to the
-//! session's services node, from [`VIEWD_PATH`]; makes its four endpoints
+//! sessiond creates it on the session's tree creator when the session holds
+//! one (`crate::trust`), on the session creator otherwise, contained and
+//! charged to the session's services node, from [`VIEWD_PATH`]; makes its four endpoints
 //! and keeps their originals, so the session's end revokes every capability
 //! made from them; gives it the RECV of the request endpoint, the namespace
 //! endpoint, the tmpfs endpoint and the apps endpoint in the one named
 //! bootstrap round it serves it; installs the session's vfsd root as its root and starts it; makes the
 //! session-scratch node (`crate::scratch`); and initialises the view
 //! (`INIT`) with the profile's sets and view flags, charge-only handles to
-//! the session-scratch node and the jobs node, and a copy of the owner root. The view's root node the reply carries is the leader's root, which
+//! the session-scratch node and the jobs node, a copy of the owner root, and,
+//! when the session's tree holds the machine's statement, a copy of the
+//! statement's handle and the machine-set mark, which the reply's sequence
+//! raises (`trust::Trust::raise`). The view's root node the reply carries is the leader's root, which
 //! the leader's start installs (`Sessiond::start_claimed`), and a launcher's
 //! SEND on the request endpoint is the leader's `viewd.resolver`, which may
 //! start jobs (`viewd_labels::LEADER_RESOLVER_BADGE`). Once the leader is
@@ -48,6 +52,7 @@ use crate::Sessiond;
 use crate::calls;
 use crate::profiles::Record;
 use crate::scratch;
+use crate::trust::Opened;
 
 /// The view service's install path.
 const VIEWD_PATH: &str = "/system/services/viewd";
@@ -285,16 +290,20 @@ impl Sessiond
     /// `record`, charged to its services node `services`, its root a copy of
     /// the session's vfsd root `vfsd_root`, and initialise its view with
     /// the profile's sets and view flags, charge handles to a session-scratch
-    /// node it makes under the jobs node `jobs` and to `jobs`, and a copy of
-    /// the owner root `owner_root` (0 for none); observe its end. What
-    /// sessiond holds of it, or the code `CREATE_FAILED` carries (0 for a
-    /// step of sessiond's own, or a wait that ran out), nothing left made.
+    /// node it makes under the jobs node `jobs` and to `jobs`, a copy of
+    /// the owner root `owner_root` (0 for none), and the machine set of
+    /// `machine`, the statement open for the session's tree when it holds
+    /// one; create it on `creator`, the session's tree creator or the
+    /// session creator; observe its end. What sessiond holds of it, or the
+    /// code `CREATE_FAILED` carries (0 for a step of sessiond's own, or a
+    /// wait that ran out), nothing left made.
     pub(crate) fn start_view(
         &self,
         key: u64,
         record: &Record,
         (services, jobs): (u64, u64),
         (vfsd_root, owner_root): (u64, u64),
+        (creator, machine): (u64, Option<&Opened<'_>>),
     ) -> Result<ViewCaps, u64>
     {
         let mut view = ViewCaps::default();
@@ -303,6 +312,7 @@ impl Sessiond
             record,
             (services, jobs),
             (vfsd_root, owner_root),
+            (creator, machine),
             &mut view,
         );
         if let Err(code) = started
@@ -321,6 +331,7 @@ impl Sessiond
         record: &Record,
         (node, jobs): (u64, u64),
         (vfsd_root, owner_root): (u64, u64),
+        (creator, machine): (u64, Option<&Opened<'_>>),
         view: &mut ViewCaps,
     ) -> Result<(), u64>
     {
@@ -340,8 +351,7 @@ impl Sessiond
             relay: false,
             priority: calls::LEADER_PRIORITY,
         };
-        let (handle, thread) =
-            calls::create_process(self.session_creator, VIEWD_PATH, node, 0, options)?;
+        let (handle, thread) = calls::create_process(creator, VIEWD_PATH, node, 0, options)?;
         view.handle = handle;
         // Observed before it runs, so no end of it goes unposted.
         let identity = sessiond_table::bootstrap_identity(key);
@@ -363,9 +373,14 @@ impl Sessiond
             })
             .and_then(|()| calls::configure_and_start(handle, vfsd_root))
             .and_then(|()| scratch::charges(view.scratch, jobs))
-            .and_then(|charges| init(view.request, record, charges, owner_root));
+            .and_then(|charges| {
+                let machine = machine.map(|opened| (opened, self.trust.mark()));
+                init(view.request, record, charges, owner_root, machine)
+            });
         self.view_rounds.settle(identity, send);
-        view.root = initialised?;
+        let (root, sequence) = initialised?;
+        self.trust.raise(sequence);
+        view.root = root;
         view.resolver = syscall::cap_derive_badge(
             view.request,
             syscall::RIGHTS_EP_SEND,
@@ -458,23 +473,54 @@ pub fn resolve_app(resolver: u64, identifier: &str, entry: &str) -> Result<Resol
 /// Hand the view service on the request endpoint `request` a view installer
 /// over the leader `handle` names, minted on the session creator `creator`
 /// (`ADOPT_LEADER`), bounded by [`ADOPT_TIMEOUT_MS`]: the authority its
-/// `LAUNCH_VIEW` installs the views of the leader's children with. The
-/// view service's code when it refused, procmgr's when the mint was
-/// refused, or 0 for a step of sessiond's own or a call that failed or ran
-/// out.
+/// `LAUNCH_VIEW` installs the views of the leader's children with. With it
+/// go the session's instance `instance`, its profile's name, which keys
+/// the containers, and, for an app leader (`app`), a launcher handle over
+/// the leader carrying `LAUNCHER_RIGHT_QUERY` alone, with which the view
+/// service finds the leader's app as procmgr recorded it. The view
+/// service's code when it refused, procmgr's when the mint or the narrowing
+/// was refused, or 0 for a step of sessiond's own or a call that failed or
+/// ran out.
 #[inline(never)]
-pub fn adopt_leader(creator: u64, request: u64, handle: u64) -> Result<(), u64>
+pub fn adopt_leader(
+    creator: u64,
+    request: u64,
+    handle: u64,
+    (instance, app): (&str, bool),
+) -> Result<(), u64>
 {
-    let installer = crate::calls::mint_view_installer(creator, handle)?;
+    let query = if app
+    {
+        Some(crate::calls::query_handle(handle)?)
+    }
+    else
+    {
+        None
+    };
+    let unmade = |code: u64, caps: &[u64]| {
+        for &cap in caps.iter().chain(query.as_slice())
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+        code
+    };
+    let installer =
+        crate::calls::mint_view_installer(creator, handle).map_err(|code| unmade(code, &[]))?;
     // GRANT: the request carries the installer.
     let Ok(send) =
         syscall::cap_derive_badge(request, syscall::RIGHTS_EP_SEND_GRANT, vl::SESSIOND_BADGE)
     else
     {
-        let _ = syscall::cap_delete(installer);
-        return Err(failed("its ADOPT_LEADER send"));
+        return Err(unmade(failed("its ADOPT_LEADER send"), &[installer]));
     };
-    let msg = vl::adopt_leader_message(installer);
+    // A profile's name is of the entry-name form (`sessiond_config`), so
+    // the request is built.
+    let Some(msg) = vl::adopt_leader_message(instance.as_bytes(), installer, query)
+    else
+    {
+        let _ = syscall::cap_delete(send);
+        return Err(unmade(failed("its ADOPT_LEADER instance"), &[installer]));
+    };
     // SAFETY: current_ipc_buf is the calling thread's registered IPC buffer
     // page (`calls::call`).
     let reply = unsafe {
@@ -486,10 +532,10 @@ pub fn adopt_leader(creator: u64, request: u64, handle: u64) -> Result<(), u64>
         )
     };
     let _ = syscall::cap_delete(send);
-    // The installer is gone whatever the outcome: one the call moved has a
+    // The caps are gone whatever the outcome: one the call moved has a
     // stale handle, whose delete fails, and one a failed call left here is
     // freed (docs/ipc-design.md § Message Format).
-    let _ = syscall::cap_delete(installer);
+    let _ = unmade(0, &[installer]);
     match reply
     {
         Ok(reply) if reply.label == ipc::viewd_errors::SUCCESS => Ok(()),
@@ -525,14 +571,26 @@ pub fn app_tree(root: u64, identifier: &str) -> Result<u64, u64>
     })
 }
 
+/// The statement open for a session's tree and the machine-set mark, which an
+/// `INIT` carries as its machine set.
+type Machine<'a, 'b> = Option<(&'a Opened<'b>, u64)>;
+
 /// Send the view service `INIT` on a SEND of sessiond's kind on its request
 /// endpoint `request`: the sets and view flags of `record`, the charge-only
-/// handles `charges`, which the request moves, and a copy of `owner_root`
-/// (0 for none). A profile whose sessions keep no owner storage has the view
-/// keep it in memory (`viewd_labels::VIEW_OWNER_IN_MEMORY`). The leader's
-/// root the reply carries, or the reply's label (0 when the call failed or
-/// ran out, or the reply was not `INIT`'s).
-fn init(request: u64, record: &Record, charges: [u64; 2], owner_root: u64) -> Result<u64, u64>
+/// handles `charges`, which the request moves, a copy of `owner_root` (0 for
+/// none), and of `machine`, a copy of the statement's handle and the mark
+/// (`viewd_labels::VIEW_MACHINE_SET`). A profile whose sessions keep no owner
+/// storage has the view keep it in memory
+/// (`viewd_labels::VIEW_OWNER_IN_MEMORY`). The leader's root and the
+/// machine set's sequence the reply carries, or the reply's label (0 when the
+/// call failed or ran out, or the reply was not `INIT`'s).
+fn init(
+    request: u64,
+    record: &Record,
+    charges: [u64; 2],
+    owner_root: u64,
+    machine: Machine<'_, '_>,
+) -> Result<(u64, u64), u64>
 {
     // GRANT: the request carries the charge handles and the owner root.
     let Ok(send) =
@@ -545,14 +603,20 @@ fn init(request: u64, record: &Record, charges: [u64; 2], owner_root: u64) -> Re
         }
         return Err(failed("its INIT send"));
     };
-    let initialised = init_on(send, record, charges, owner_root);
+    let initialised = init_on(send, record, charges, owner_root, machine);
     let _ = syscall::cap_delete(send);
     initialised
 }
 
 /// [`init`] on sessiond's SEND `send`.
 #[inline(never)]
-fn init_on(send: u64, record: &Record, charges: [u64; 2], owner_root: u64) -> Result<u64, u64>
+fn init_on(
+    send: u64,
+    record: &Record,
+    charges: [u64; 2],
+    owner_root: u64,
+    machine: Machine<'_, '_>,
+) -> Result<(u64, u64), u64>
 {
     // The profile's decoder holds the list within SETS_MAX.
     let mut sets: [&[u8]; vl::SETS_MAX] = [&[]; vl::SETS_MAX];
@@ -569,13 +633,20 @@ fn init_on(send: u64, record: &Record, charges: [u64; 2], owner_root: u64) -> Re
             syscall::cap_derive(root, syscall::RIGHTS_ALL).map_err(|_| failed("its owner root"))?,
         ),
     };
-    let delete_owner = || {
-        for cap in charges.into_iter().chain(owner)
+    // A handle that cannot be copied leaves the view on the image's sets.
+    let machine = machine.and_then(|(opened, mark)| {
+        opened
+            .handle_copy()
+            .map(|handle| vl::MachineSet { handle, mark })
+    });
+    let delete_given = || {
+        let handle = machine.map(|machine| machine.handle);
+        for cap in charges.into_iter().chain(owner).chain(handle)
         {
             let _ = syscall::cap_delete(cap);
         }
     };
-    let flags = if record.owner_storage == OwnerStorage::Unused
+    let mut flags = if record.owner_storage == OwnerStorage::Unused
     {
         record.view_flags | vl::VIEW_OWNER_IN_MEMORY
     }
@@ -583,11 +654,20 @@ fn init_on(send: u64, record: &Record, charges: [u64; 2], owner_root: u64) -> Re
     {
         record.view_flags
     };
-    let Some(request) =
-        vl::InitRequest::new(flags, sets.get(..count).unwrap_or_default(), charges, owner)
+    if machine.is_some()
+    {
+        flags |= vl::VIEW_MACHINE_SET;
+    }
+    let Some(request) = vl::InitRequest::new(
+        flags,
+        sets.get(..count).unwrap_or_default(),
+        charges,
+        owner,
+        machine,
+    )
     else
     {
-        delete_owner();
+        delete_given();
         return Err(failed("its INIT request"));
     };
     let msg = vl::init_message(&request);
@@ -611,17 +691,18 @@ fn init_on(send: u64, record: &Record, charges: [u64; 2], owner_root: u64) -> Re
             // moved the copies, and their slots may hold another thread's
             // capabilities by now, so the copies are not deleted here. An
             // owner root the call left here descends from the session's
-            // owner root, which vfsd minted for the session, and a charge
-            // handle names a node of the session, which its end releases, so
-            // the session's end, which this failure brings, leaves neither
+            // owner root, which vfsd minted for the session, a charge
+            // handle names a node of the session, which its end releases,
+            // and the statement's handle is closed once this start is done,
+            // so the session's end, which this failure brings, leaves none
             // able to reach anything.
             return Err(0);
         }
     };
     // The view service logs what it composed.
-    if let Some((_, root)) = vl::InitAnswer::from_reply(&reply)
+    if let Some((answer, root)) = vl::InitAnswer::from_reply(&reply)
     {
-        return Ok(root);
+        return Ok((root, answer.sequence));
     }
     for &cap in reply.caps()
     {

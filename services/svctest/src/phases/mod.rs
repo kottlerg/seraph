@@ -197,6 +197,7 @@ pub mod serial_transmit;
 mod session_endpoints;
 pub mod session_minters;
 mod session_scratch;
+pub mod session_trust;
 pub mod sessiond;
 pub mod setup_failure;
 pub mod shmem;
@@ -340,6 +341,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(pwrmgr::deny_only());
     out.extend_from_slice(svcmgr::phases());
     out.extend_from_slice(sessiond::phases());
+    out.extend_from_slice(session_trust::phases());
     out.extend_from_slice(oom::phases());
     out.extend_from_slice(timed::phases());
     out.extend_from_slice(fair_load::phases());

@@ -337,7 +337,7 @@ holds them ([docs/testing.md](../docs/testing.md) § Harnesses in sessions, § S
 
 | Set | Store | Layer | Apps |
 |---|---|---|---|
-| `/system/tests/apps/fixtures.set` | `/system/tests/apps/fixtures/` | services | The fixture apps svctest's procmgr phases launch: an app that reports its identity, an interpreter app and an app whose entry it interprets, an app with a hidden entry, the leader app sessiond runs as the `app-leader` profile's leader, whose data file `share/changed` (`LEADER_CHANGED_FILE`) its store copy changes a block of, an app with a second program-role file; then the refusal fixtures, below |
+| `/system/tests/apps/fixtures.set` | `/system/tests/apps/fixtures/` | services | The fixture apps svctest's procmgr phases launch: an app that reports its identity, an interpreter app and an app whose entry it interprets, an app with a hidden entry, the leader app sessiond runs as the `app-leader` profile's leader, whose entry declares `storage` and `settings` and whose app names the group `test.seraph.leader.shared` (`LEADER_GROUP`), whose data file `share/changed` (`LEADER_CHANGED_FILE`) its store copy changes a block of, an app with a second program-role file; then the refusal fixtures, below |
 | `/system/tests/apps/composition.set` | `/system/tests/apps/composition/` | services | An app exporting a command name the fixtures set's identity app exports, and a row naming that app's identifier and seal under another root pin |
 | `/system/tests/apps/programs/usertest.set` | `/system/tests/apps/programs/usertest/` | programs | The app marked `library`, with a data file of less than a block and one of several; its broken copies (`BROKEN_LIBRARIES`), each the library app under an identifier of its own with one file changed, one byte short, one byte long, a file its seal does not name beside its files, a node of the large file's tree file changed, or that tree file absent, which usertest reads under `/apps` and the image check finds broken as listed; and one app for each ask and declaration usertest's launches exercise |
 
@@ -358,14 +358,20 @@ under an identity without them prints that it writes the fixtures set without th
 The test statement (`src/apps/statements.rs`, `svctest_fixtures::statements`) is written beside
 the test sets when the identity holds the machine test root (§ Signing): a provisioning statement
 under `/data/machine/config/` ([docs/signing.md](../docs/signing.md) § Scopes) whose index, of
-`sequence` 1, names `apps.set` and `trust/machine-test`, each file signed in the
+`sequence` 2, names `apps.set` and `trust/machine-test`, each file signed in the
 machine-configuration role under its install path; the trust file holds the machine test root,
-labelled `machine test root`, for the app role; the machine set holds one app,
-`test.seraph.machine`, whose seal the machine test root signs directly, in the machine store
+labelled `machine test root`, for the app role; the machine set, of `sequence` 2, holds one app,
+`test.seraph.machine`, whose seal the machine test root signs directly, with an entry of the
+`program-modes` fixture and a hidden `leader` entry of the leader fixture, in the machine store
 `/data/machine/apps/`, so procmgr creates it only in a tree whose anchor set holds the trust file.
-Under `/system/tests/statements/` the pack writes the statements procmgr refuses: `unsigned/`, an
-index with no signature, and `bad-usage/`, a statement whose trust file's root holds the data role
-beside the app role. svctest's `procmgr_trust` phase opens them
+The pack writes it only when the sysroot installs both programs. It writes the same machine set
+signed as an image set at `/data/machine/apps.set`, in the configuration role, which the
+`machine-unadmitted` profile names. Under `/system/tests/statements/` it writes the statements
+procmgr refuses, `unsigned/`, an index with no signature, and `bad-usage/`, a statement whose trust
+file's root holds the data role beside the app role, and `older/`, the test statement of
+`sequence` 1 with a machine set of `sequence` 1, its files signed under the install paths of
+`/data/machine/config/`. svctest's `procmgr_trust` phase opens the refused statements, and its
+`session_trust` phase puts `older/` and `unsigned/` in place of the test statement
 ([services/svctest/README.md](../services/svctest/README.md) § Fixtures).
 
 ---
@@ -840,8 +846,9 @@ fixture keys, as a generated one always does (§ Apps and sets); and the leader 
 of the library app (`test_sets::BROKEN_LIBRARIES`) must show exactly the one fault it is made with:
 the changed copy a changed file, the short and the long copies a length, the unnamed copy a file its
 seal does not name, and the node and no-tree copies a tree file. The test statement's machine set,
-`/data/machine/config/apps.set`, is checked against the machine store as a set without refusal
-fixtures, where the pack wrote it. It fails naming every set, row and file judged otherwise.
+`/data/machine/config/apps.set`, and its copy signed as an image set, `/data/machine/apps.set`,
+are each checked against the machine store as a set without refusal fixtures, where the pack wrote
+them. It fails naming every set, row and file judged otherwise.
 
 It then makes the check every pack makes of the ESP it composes (`src/esp.rs`), of the image this
 time ([docs/boot-media.md](../docs/boot-media.md) § The ESP): the bootloader at both of its paths
@@ -910,7 +917,12 @@ and the autostarted terminal's `terminal.svc` by name, and stage sessiond's test
 and image policy (`system/config/sessiond/tests/`, whose profiles name the fixture
 `/system/tests/fixtures/programs/leader` as the session leader) over the image's, so a later
 `--repack-only` keeps the
-composition and the boot runs no program.
+composition and the boot runs no program. In a sysroot that stages the svctest boot, the sign
+writes into that image policy, before it signs the configuration trees, the lines that admit the
+test statement when the pack writes it (§ Apps and sets): `machine-config = admit` and the pin of
+the build's root, which signs the statement, and `machine-config.trust = 1`
+(`svctest_stage::write_machine_admit`); the policy in the tree carries neither, since the pin is the
+build identity's, and a sign whose pack writes no statement drops them.
 
 Example — stage `svctest` as the canonical cells do and run it (`--repack-only` keeps the staging;
 a plain repack would restore the removed recipes):
@@ -1490,8 +1502,12 @@ after the kill, gives reason `guest-shutdown`, and QEMU exits on its own within 
 kill; [docs/testing.md](../docs/testing.md#core-death-shutdown-case) § Core death says when each
 target is killed and which path powers the system off. A main thread whose program-counter write the
 stub refuses as held in a call (`E06`) has its program counter read and written again every 100 ms
-until the call returns, for up to 60 s. The QMP and gdbstub sockets are `core-death.qmp` and
-`core-death.gdb` in the case's socket directory ([§ Cases](#cases)).
+until the call returns, for up to 60 s. A boot whose kill fails names the step it failed at (for
+QEMU's gdbstub: the breakpoint, the continue to a numbered stop, the read of the stopped CPU, the
+act on it, the step past the breakpoint, its removal or the detach) and the packet it was sending,
+awaiting or acknowledging, and says what QEMU did 8 s later: its exit status, or that it still ran,
+and the reason QMP's `SHUTDOWN` event gave, or that QMP gave none. The QMP and gdbstub sockets are
+`core-death.qmp` and `core-death.gdb` in the case's socket directory ([§ Cases](#cases)).
 
 **memmgr wedged** (`memmgr-loop`, `memmgr-deadlock`: a memmgr that is alive and serves nothing
 powers the system off once the run limit on its threads ends one). Each boot reaches memmgr as its

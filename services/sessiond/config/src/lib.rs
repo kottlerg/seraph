@@ -129,6 +129,9 @@ pub enum ErrorKind
     /// `seeds` on a profile an app leads: the seeds reach a leader only in
     /// its named rounds, which an app leader does not serve.
     SeedsAppLeader,
+    /// Image policy sets `machine-config.trust` or `owner-trust.trust`
+    /// with no `machine-config` line, which admits no statement to count.
+    CountWithoutAdmit,
 }
 
 impl core::fmt::Display for Error
@@ -165,6 +168,10 @@ impl core::fmt::Display for Error
                 f.write_str("endpoints or uses on a profile an app leads")
             }
             ErrorKind::SeedsAppLeader => f.write_str("seeds on a profile an app leads"),
+            ErrorKind::CountWithoutAdmit =>
+            {
+                f.write_str("a trust count with no machine-config line")
+            }
         }
     }
 }

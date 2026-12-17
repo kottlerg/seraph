@@ -77,8 +77,9 @@ pub fn release_node(node: u64)
     let _ = syscall::cap_delete(node);
 }
 
-/// Create the leader `leader` names on the session creator `creator`
-/// (`procmgr_labels::SESSION_CREATOR`), suspended, contained and charged to
+/// Create the leader `leader` names on `creator`, the session creator
+/// (`procmgr_labels::SESSION_CREATOR`) or the session's tree creator
+/// (`procmgr_labels::TREE_CREATOR`), suspended, contained and charged to
 /// `node`, with the options `options` (`LeaderCreate::label`) and, when
 /// they ask for one, the death relay `relay` (moved to procmgr, or
 /// deleted): its process handle and main-thread cap, or the code
@@ -190,7 +191,8 @@ pub fn create_process(
 
 /// Create the app leader `answer` names, from its app's store directory
 /// `directory` and, for an interpreted entry, its interpreter's
-/// `interpreter`, on the session creator `creator` (`CREATE_FROM_APP`),
+/// `interpreter`, on `creator`, the session creator or the session's tree
+/// creator (`CREATE_FROM_APP`),
 /// suspended, contained and charged to `node`, with no argv, with the
 /// options `options` (`LeaderCreate::app_label`) and, when they ask for
 /// one, the death relay `relay`. Every cap given is moved to procmgr or
@@ -354,6 +356,28 @@ pub fn mint_view_installer(creator: u64, handle: u64) -> Result<u64, u64>
             (code, caps) => Err(refused(code, caps)),
         }
     })
+}
+
+/// A launcher handle carrying `LAUNCHER_RIGHT_QUERY` alone over the process
+/// the launcher handle `handle` names (`NARROW`): with it the view service
+/// asks procmgr which app the leader is, and nothing else. procmgr's code
+/// when it refused, or 0 for a call that failed or a reply of the wrong
+/// shape.
+pub fn query_handle(handle: u64) -> Result<u64, u64>
+{
+    let request = procmgr_labels::NarrowRequest {
+        kind: procmgr_labels::LAUNCHER_HANDLE,
+        rights: procmgr_labels::LAUNCHER_RIGHT_QUERY,
+    };
+    let msg = IpcMessage::builder(procmgr_labels::NARROW)
+        .words(0, &request.words())
+        .build();
+    let reply = call(handle, &msg).map_err(|_| 0u64)?;
+    match (reply.label, reply.caps())
+    {
+        (procmgr_errors::SUCCESS, &[narrowed]) => Ok(narrowed),
+        (code, caps) => Err(refused(code, caps)),
+    }
 }
 
 /// [`install_view`]'s rounds on the installer `installer`: the open, the

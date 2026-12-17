@@ -251,13 +251,15 @@ fn call_moving(ep: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Result<(), Failu
 }
 
 /// What an install stages for the child: its root, a node cap on the launch
-/// view's root, its bundle, the root of its own app tree, and its job badge,
+/// view's root, its working directory when the launch names one, its bundle, the root of its own app tree, and its job badge,
 /// each moved by the install.
 #[derive(Clone, Copy)]
 pub(super) struct Staged
 {
     /// The launch view's root.
     pub(super) root: u64,
+    /// The working directory, when the launch names one.
+    pub(super) cwd: Option<u64>,
     /// The app's bundle.
     pub(super) bundle: u64,
     /// The job badge, granted as `viewd_labels::JOB_NAME`.
@@ -282,14 +284,20 @@ pub(super) fn install(
     ipc_buf: *mut u64,
 ) -> Result<(), u64>
 {
-    let Staged { root, bundle, job } = staged;
+    let Staged {
+        root,
+        cwd,
+        bundle,
+        job,
+    } = staged;
     let opened = copy(launcher).and_then(|child| {
-        let msg = procmgr_labels::install_open(child, Some(root), None, Some(bundle));
+        let msg = procmgr_labels::install_open(child, Some(root), cwd, Some(bundle));
         call_moving(installer, &msg, ipc_buf).map_err(|failure| refused("the open", failure))
     });
     if let Err(code) = opened
     {
         delete_all(&[root, bundle, job]);
+        delete_all(cwd.as_slice());
         return Err(code);
     }
     let names: [&[u8]; 1] = [ipc::viewd_labels::JOB_NAME.as_bytes()];

@@ -1,0 +1,4 @@
+Einterface.console = console
+machine-config = admit 0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001a ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+machine-config.trust = 1
+owner-trust.trust = 4

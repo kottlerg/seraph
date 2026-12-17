@@ -126,7 +126,8 @@ root, outside any session, is minted on the driver's service endpoint and
 lives until the driver's teardown. The view service serves each
 session on four endpoints sessiond makes for it: it mints every node
 capability of the session's views on its namespace endpoint, apart from
-those of its in-memory trees, which it mints on its tmpfs endpoint, and
+those of its in-memory trees, which it mints on its tmpfs endpoint, beneath
+whose copy it also creates their sockets' and FIFOs' kernel objects, and
 those of its app trees, which it mints on its apps endpoint
 ([apps.md](../services/viewd/docs/apps.md)), and sessiond revokes the
 originals at the session's end
@@ -402,9 +403,12 @@ Implementation status: the view service, the session view, the view rules as the
 them and the forwarded entry (§ Cross-server entries) are built
 ([services/viewd/README.md](../services/viewd/README.md)), as is sessiond's install of the root the
 view service's `INIT` replies as the leader's (§ The leader's root below). Launch views are built
-([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)); the trees passed down a job,
-the working directory's rule, `/self` and the declarations are design intent, built by
-[#2144](https://github.com/kottlerg/seraph/issues/2144). Designation stays design intent for
+([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)), with the trees passed down a
+job, `/self`, the declarations and the view service's working-directory rule; a working directory
+under `/scratch`, passed only within the job, is design intent, built by
+[#2144](https://github.com/kottlerg/seraph/issues/2144), as is the same-app child under its
+creator's view, and the runtime's canonicalisation of one under `/self` is built by
+[#2152](https://github.com/kottlerg/seraph/issues/2152). Designation stays design intent for
 [#153](https://github.com/kottlerg/seraph/issues/153) (v0.6.0).
 
 Each session's namespace is composed by its view service, a namespace server sessiond starts for
@@ -455,8 +459,9 @@ session namespace holds and where each lies in storage are
   ends.
 - **A launch view.** For each child launched from an app, the view service composes the child's
   view and installs it through the view installer it adopted from sessiond (`INSTALL_VIEW`): the
-  root, the app's own tree in the `bundle` slot, and its job badge by name (`viewd.job`); the
-  working directory and the other granted capabilities are design intent, not yet implemented.
+  root, the app's own tree in the `bundle` slot, the working directory the launch names, and its job
+  badge by name (`viewd.job`); the other granted capabilities are design intent, not yet
+  implemented.
   procmgr refuses to start such a child before the view is committed, and refuses an install outside
   the installer's tree or after the start. The child's parent never holds what the child was
   granted.
@@ -464,13 +469,14 @@ session namespace holds and where each lies in storage are
   session namespace, by path. A launcher names granted entries as session paths, and each is
   accepted only when it is present in the launcher's view; the view service never composes an entry
   from a capability a caller hands it.
-- **Trees passed down a job.** Only `/apps/<identifier>` trees pass from a parent to a child. A
-  passed tree is accepted only when it is a node of the view service's own verified backend for that
-  identifier's app in the session's sets, and refused otherwise; one equal to a tree the child
-  already holds (its own, its interpreter's, or one its manifest's `views` names) is the same node,
-  and merged. `/commands` is always composed by the view service, and `/temp` and `/runtime` never
-  pass across an app boundary: the view service composes them for the child from the child's own
-  asks.
+- **Trees passed down a job.** Only `/apps/<identifier>` trees pass from a parent to a child, named
+  by their session paths like every other entry: a passed tree is accepted only when the launcher's
+  view holds it, and refused otherwise, and the child receives the view service's own node of that
+  identifier's app in the session's sets, never a node the launcher hands over. One equal to a tree
+  the child already holds (its own, its interpreter's, or one its manifest's `views` names) is the
+  same node, and merged. `/commands` is always composed by the view service, and `/temp` and
+  `/runtime` never pass across an app boundary: the view service composes them for the child from
+  the child's own asks.
 - **Same-app children.** A same-app child and an unsealed agent run under their creator's view;
   the leader's own badge cannot ask for one.
 

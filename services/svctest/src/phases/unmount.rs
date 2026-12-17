@@ -603,7 +603,8 @@ pub(super) fn set_cwd_to_owners()
 /// mapping outlives the revoke of the cap it was made through
 /// (docs/capability-model.md § Revocation), so the child must read the same
 /// stale bytes and exit 0; a fault would kill it. [`OWNERS`] is mounted
-/// again afterwards.
+/// again afterwards, each step once sessiond has read the one before
+/// ([`await_sessiond_unmount`], [`await_sessiond_mount`]).
 fn unmount_stale_mapping_phase(caps: &Caps)
 {
     let mut child = Command::new("/system/tests/svctest")
@@ -645,8 +646,35 @@ fn unmount_stale_mapping_phase(caps: &Caps)
          ({status})"
     );
 
+    await_sessiond_unmount(caps, "vfsd_unmount_stale_mapping");
     mount_data(caps, OWNERS);
     set_cwd_to_owners();
+    await_sessiond_mount(caps, "vfsd_unmount_stale_mapping");
+}
+
+/// Return once sessiond has read the unmount of [`OWNERS`] that svctest made:
+/// it answers an open of the operator profile with the recovery console
+/// ([`super::sessiond::assert_recovery_console`]). sessiond decides an open
+/// of a profile that uses owner storage from the state of the mount its
+/// watcher last read on vfsd's notice, which trails vfsd's replies, and counts
+/// a loss it reads late as a loss even once the mount is back, hanging up the
+/// sessions that hold owner storage then. A phase that mounts [`OWNERS`] again
+/// waits for this first, so a session opened after the remount is not hung up
+/// by a late read of the unmount.
+pub(super) fn await_sessiond_unmount(caps: &Caps, phase: &str)
+{
+    super::sessiond::assert_recovery_console(caps, phase);
+}
+
+/// Return once sessiond has read the mount of [`OWNERS`] that svctest made
+/// again after [`await_sessiond_unmount`]: it opens a session of the operator
+/// profile ([`super::sessiond::assert_owners_returned`]). A phase that mounts
+/// [`OWNERS`] again waits for this before it opens a session of a profile that
+/// uses owner storage, or before it ends, so the phases after it find sessiond
+/// reading the mount.
+pub(super) fn await_sessiond_mount(caps: &Caps, phase: &str)
+{
+    super::sessiond::assert_owners_returned(caps, phase);
 }
 
 /// vfsd restarts the fs driver of a mount below `/` that dies, as long as
@@ -655,7 +683,10 @@ fn unmount_stale_mapping_phase(caps: &Caps)
 ///
 /// [`OWNERS`] is mounted again, which gives it a whole budget, and its
 /// driver is found by name (`LIST_PROCESSES`): the one process named
-/// `fatfs:/data/owners` not listed before. `RESTART_BURST` times, with a file open on the mount,
+/// `fatfs:/data/owners` not listed before. Each of the unmount and the mount
+/// is awaited until sessiond has read it ([`await_sessiond_unmount`],
+/// [`await_sessiond_mount`]) before the session below is opened.
+/// `RESTART_BURST` times, with a file open on the mount,
 /// svctest kills the driver through an attach (`logd_restart::kill`), the
 /// first time by a worker thread's exit and then its main thread's, with
 /// another code (`thread_exits::end_two`), after which vfsd's line about the
@@ -680,10 +711,12 @@ fn driver_death_phase(caps: &Caps)
     let authority = caps.debug_authority;
     assert_ne!(authority, 0, "vfsd_driver_death: no debug authority");
     force_unmount_data(caps);
+    await_sessiond_unmount(caps, "vfsd_driver_death");
     let mut seen = data_drivers(authority);
     mount_data(caps, OWNERS);
     let mut driver = new_data_driver(authority, &seen)
         .expect("vfsd_driver_death: LIST_PROCESSES lists no new fatfs after the MOUNT");
+    await_sessiond_mount(caps, "vfsd_driver_death");
     let (session, view) = super::sessiond::open_with_view(caps, "vfsd_driver_death");
     super::sessiond::assert_view_reresolved(view, "vfsd_driver_death");
     let mut session = Some(session);

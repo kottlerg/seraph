@@ -22,8 +22,9 @@
 //!   `<identifier>:<command>` ([`Notice::SharedCommand`]).
 //!
 //! The paths the view service serves entries from are here too:
-//! [`store_of`], [`store_dir`] and [`settings_path`]. Nothing here makes a
-//! syscall.
+//! [`store_of`], [`store_dir`], and the keys of an app's own storage in the
+//! owner's, [`settings_path`], [`container_path`] and [`group_path`].
+//! Nothing here makes a syscall.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -414,23 +415,62 @@ pub fn store_dir(store: &[u8], seal_hash: &Digest) -> Vec<u8>
 
 /// The path in the owner's storage of `/settings/<identifier>` of the app
 /// of `identifier` under the root `pin`: `settings/<pin>/<identifier>`, the
-/// pin in lower-case hex (`docs/filesystem-layout.md` § Owner storage).
+/// pin in lower-case hex (`docs/filesystem-layout.md` § Owners).
 #[must_use]
 pub fn settings_path(pin: &Pin, identifier: &[u8]) -> Vec<u8>
+{
+    keyed(b"settings", pin, &[identifier])
+}
+
+/// The path in the owner's storage of the container of the app of
+/// `identifier` under the root `pin` for the instance `instance`, which
+/// `/containers/<identifier>` names: `containers/<pin>/<identifier>/<instance>`,
+/// the pin in lower-case hex (`docs/filesystem-layout.md` § Owners). Two
+/// apps of one identifier under two roots, or one app under two instances,
+/// have two containers.
+#[must_use]
+pub fn container_path(pin: &Pin, identifier: &[u8], instance: &[u8]) -> Vec<u8>
+{
+    keyed(b"containers", pin, &[identifier, instance])
+}
+
+/// The path in the owner's storage of the group `group` of the apps under
+/// the root `pin`, which `/groups/<group>` names: `groups/<pin>/<group>`,
+/// the pin in lower-case hex (`docs/filesystem-layout.md` § Owners).
+#[must_use]
+pub fn group_path(pin: &Pin, group: &[u8]) -> Vec<u8>
+{
+    keyed(b"groups", pin, &[group])
+}
+
+/// Whether `instance` is a container's instance: a profile's name, of the
+/// entry-name form (`objsig::app::ident::is_entry_name`), so it is one path
+/// component and never `.` or `..`.
+#[must_use]
+pub fn is_instance(instance: &[u8]) -> bool
+{
+    objsig::app::ident::is_entry_name(instance)
+}
+
+/// `<top>/<pin>/` then `names` joined by `/`, the pin in lower-case hex.
+fn keyed(top: &[u8], pin: &Pin, names: &[&[u8]]) -> Vec<u8>
 {
     // A pin and a digest are each 64 bytes, and a store names an app's
     // directory by the same lower-case hex.
     let pin_hex = directory_name(pin);
-    let mut path = Vec::with_capacity(
-        9usize
-            .saturating_add(pin_hex.len())
-            .saturating_add(1)
-            .saturating_add(identifier.len()),
+    let len = names.iter().fold(
+        top.len().saturating_add(1).saturating_add(pin_hex.len()),
+        |len, name| len.saturating_add(1).saturating_add(name.len()),
     );
-    path.extend_from_slice(b"settings/");
-    path.extend_from_slice(&pin_hex);
+    let mut path = Vec::with_capacity(len);
+    path.extend_from_slice(top);
     path.push(b'/');
-    path.extend_from_slice(identifier);
+    path.extend_from_slice(&pin_hex);
+    for name in names
+    {
+        path.push(b'/');
+        path.extend_from_slice(name);
+    }
     path
 }
 

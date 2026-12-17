@@ -18,9 +18,74 @@ fn leader() -> Holdings
     })
 }
 
+/// The test profile's session: owner storage and `/system`.
+const OWNED: Session = Session {
+    owner: true,
+    system: true,
+    programs: false,
+};
+
 fn all(leader: &Holdings) -> Holdings
 {
     ceiling([ROOT_PATH], leader).unwrap()
+}
+
+/// The identifier of the launched entry's app.
+const OWN: &[u8] = b"org.example.app";
+
+/// An app another than the launched entry's.
+const OTHER: &[u8] = b"org.example.other";
+
+/// Whether a launcher's view holds `/apps/OTHER`: the leader's does.
+fn holds_other(identifier: &[u8]) -> bool
+{
+    identifier == OTHER
+}
+
+/// An entry of `OWN` asking `asks`, with `compat = tmp` when `tmp`, and
+/// declaring `declares`.
+fn entry<'s, 'a>(asks: &'s [Ask<'a>], tmp: Tmp, declares: Declarations) -> Launched<'s, 'a>
+{
+    Launched {
+        identifier: OWN,
+        asks,
+        declares,
+        tmp: tmp == Tmp::Declared,
+    }
+}
+
+/// Whether an entry's `compat` declares `tmp`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tmp
+{
+    Declared,
+    No,
+}
+
+/// No declaration.
+const NONE: Declarations = Declarations {
+    storage: false,
+    settings: false,
+};
+
+/// The grant of an entry asking `asks` and declaring nothing, launched by a
+/// caller of `caller` in a job of `ceiling` naming `paths`, in a session
+/// with owner storage.
+fn granted<'a>(
+    asks: &[Ask<'_>],
+    tmp: Tmp,
+    paths: impl IntoIterator<Item = &'a [u8]>,
+    caller: &Holdings,
+    ceiling: &Holdings,
+) -> Result<Grant, Refusal<'a>>
+{
+    let launcher = Launcher {
+        session: OWNED,
+        holdings: caller,
+        holds_app: &holds_other,
+        ceiling,
+    };
+    grant(entry(asks, tmp, NONE), paths, launcher).map(|composed| composed.grant)
 }
 
 // Defect caught: a session view listing `/files` with no owner storage, or
@@ -69,12 +134,24 @@ fn only_an_entrys_own_session_path_names_it()
         b"/settings",
         b"/scratch",
         b"/tmp",
-        b"/apps/org.example.app",
         b"/containers",
+        b"/apps/",
+        b"/apps/a/b",
+        b"/containers/a/state",
+        b"/self/state",
     ]
     {
         assert_eq!(named(path), None, "{path:?}");
     }
+    assert_eq!(named(b"/apps/org.example.app"), Some(Named::App(OWN)));
+    assert_eq!(
+        named(b"/settings/org.example.app"),
+        Some(Named::Declared(Declaration::Settings, OWN))
+    );
+    assert_eq!(
+        named(b"/containers/org.example.app"),
+        Some(Named::Declared(Declaration::Storage, OWN))
+    );
 }
 
 // Defect caught: a job's ceiling naming an entry the leader's view does not
@@ -110,74 +187,32 @@ fn each_path_is_in_the_callers_view_asked_and_within_the_ceiling()
     let ceiling_temp = ceiling([&b"/temp"[..]], &leader).unwrap();
     let whole = all(&leader);
     assert_eq!(
-        grant(
-            Launched {
-                asks: &[Ask::Temp],
-                tmp: false
-            },
-            [&b"/files"[..]],
-            &leader,
-            &whole
-        ),
+        granted(&[Ask::Temp], Tmp::No, [&b"/files"[..]], &leader, &whole),
         Err(Refusal::NotAsked(b"/files"))
     );
     assert_eq!(
-        grant(
-            Launched {
-                asks: &[Ask::Files],
-                tmp: false
-            },
+        granted(
+            &[Ask::Files],
+            Tmp::No,
             [&b"/files"[..]],
             &leader,
             &ceiling_temp
         ),
         Err(Refusal::BeyondCeiling(b"/files"))
     );
-    let caller = grant(
-        Launched {
-            asks: &[Ask::Temp],
-            tmp: false,
-        },
-        [&b"/temp"[..]],
-        &leader,
-        &whole,
-    )
-    .unwrap()
-    .holdings;
+    let caller = granted(&[Ask::Temp], Tmp::No, [&b"/temp"[..]], &leader, &whole)
+        .unwrap()
+        .holdings;
     assert_eq!(
-        grant(
-            Launched {
-                asks: &[Ask::Files],
-                tmp: false
-            },
-            [&b"/files"[..]],
-            &caller,
-            &whole
-        ),
+        granted(&[Ask::Files], Tmp::No, [&b"/files"[..]], &caller, &whole),
         Err(Refusal::NotInView(b"/files"))
     );
     assert_eq!(
-        grant(
-            Launched {
-                asks: &[Ask::Namespace],
-                tmp: false
-            },
-            [ROOT_PATH],
-            &caller,
-            &whole
-        ),
+        granted(&[Ask::Namespace], Tmp::No, [ROOT_PATH], &caller, &whole),
         Err(Refusal::NotInView(ROOT_PATH))
     );
     assert_eq!(
-        grant(
-            Launched {
-                asks: &[Ask::Temp],
-                tmp: false
-            },
-            [&b"/tmp"[..]],
-            &leader,
-            &whole
-        ),
+        granted(&[Ask::Temp], Tmp::No, [&b"/tmp"[..]], &leader, &whole),
         Err(Refusal::Unknown(b"/tmp"))
     );
 }
@@ -188,11 +223,9 @@ fn each_path_is_in_the_callers_view_asked_and_within_the_ceiling()
 fn an_entry_not_granted_is_absent()
 {
     let leader = leader();
-    let held = grant(
-        Launched {
-            asks: &[Ask::Temp, Ask::Files, Ask::Commands],
-            tmp: false,
-        },
+    let held = granted(
+        &[Ask::Temp, Ask::Files, Ask::Commands],
+        Tmp::No,
         [&b"/temp"[..]],
         &leader,
         &all(&leader),
@@ -205,16 +238,7 @@ fn an_entry_not_granted_is_absent()
     {
         assert_eq!(held.access(entry), None, "{entry:?}");
     }
-    let nothing = grant(
-        Launched {
-            asks: &[Ask::Temp],
-            tmp: false,
-        },
-        [],
-        &leader,
-        &all(&leader),
-    )
-    .unwrap();
+    let nothing = granted(&[Ask::Temp], Tmp::No, [], &leader, &all(&leader)).unwrap();
     assert_eq!(nothing, Grant::default());
 }
 
@@ -225,28 +249,18 @@ fn namespace_read_holds_every_entry_read_only()
 {
     let leader = leader();
     let whole = all(&leader);
-    let read = grant(
-        Launched {
-            asks: &[Ask::NamespaceRead],
-            tmp: false,
-        },
-        [ROOT_PATH],
-        &leader,
-        &whole,
-    )
-    .unwrap()
-    .holdings;
+    let read = granted(&[Ask::NamespaceRead], Tmp::No, [ROOT_PATH], &leader, &whole)
+        .unwrap()
+        .holdings;
     assert_eq!(read.whole(), Some(Access::ReadOnly));
     for entry in Entry::ALL
     {
         let want = leader.access(entry).map(|_| Access::ReadOnly);
         assert_eq!(read.access(entry), want, "{entry:?}");
     }
-    let written = grant(
-        Launched {
-            asks: &[Ask::NamespaceRead, Ask::Files],
-            tmp: false,
-        },
+    let written = granted(
+        &[Ask::NamespaceRead, Ask::Files],
+        Tmp::No,
         [ROOT_PATH, b"/files"],
         &leader,
         &whole,
@@ -255,17 +269,9 @@ fn namespace_read_holds_every_entry_read_only()
     .holdings;
     assert_eq!(written.access(Entry::Files), Some(Access::ReadWrite));
     assert_eq!(written.access(Entry::Temp), Some(Access::ReadOnly));
-    let rw = grant(
-        Launched {
-            asks: &[Ask::Namespace],
-            tmp: false,
-        },
-        [ROOT_PATH],
-        &leader,
-        &whole,
-    )
-    .unwrap()
-    .holdings;
+    let rw = granted(&[Ask::Namespace], Tmp::No, [ROOT_PATH], &leader, &whole)
+        .unwrap()
+        .holdings;
     assert_eq!(rw.access(Entry::Runtime), Some(Access::ReadWrite));
     assert_eq!(rw.access(Entry::Programs), None);
 }
@@ -277,22 +283,12 @@ fn a_grant_is_never_wider_than_the_callers_view()
 {
     let leader = leader();
     let whole = all(&leader);
-    let caller = grant(
-        Launched {
-            asks: &[Ask::NamespaceRead],
-            tmp: false,
-        },
-        [ROOT_PATH],
-        &leader,
-        &whole,
-    )
-    .unwrap()
-    .holdings;
-    let child = grant(
-        Launched {
-            asks: &[Ask::Files, Ask::Namespace],
-            tmp: false,
-        },
+    let caller = granted(&[Ask::NamespaceRead], Tmp::No, [ROOT_PATH], &leader, &whole)
+        .unwrap()
+        .holdings;
+    let child = granted(
+        &[Ask::Files, Ask::Namespace],
+        Tmp::No,
         [ROOT_PATH, b"/files"],
         &caller,
         &whole,
@@ -311,19 +307,14 @@ fn tmp_is_held_with_temp_and_the_compat_declaration()
     let leader = leader();
     let whole = all(&leader);
     let tmp = |asks: &[Ask<'_>], compat, paths: &[&[u8]]| {
-        grant(
-            Launched { asks, tmp: compat },
-            paths.iter().copied(),
-            &leader,
-            &whole,
-        )
-        .unwrap()
-        .tmp
+        granted(asks, compat, paths.iter().copied(), &leader, &whole)
+            .unwrap()
+            .tmp
     };
-    assert!(tmp(&[Ask::Temp], true, &[b"/temp"]));
-    assert!(!tmp(&[Ask::Temp], false, &[b"/temp"]));
-    assert!(!tmp(&[Ask::Temp, Ask::Files], true, &[b"/files"]));
-    assert!(tmp(&[Ask::Namespace], true, &[ROOT_PATH]));
+    assert!(tmp(&[Ask::Temp], Tmp::Declared, &[b"/temp"]));
+    assert!(!tmp(&[Ask::Temp], Tmp::No, &[b"/temp"]));
+    assert!(!tmp(&[Ask::Temp, Ask::Files], Tmp::Declared, &[b"/files"]));
+    assert!(tmp(&[Ask::Namespace], Tmp::Declared, &[ROOT_PATH]));
 }
 
 // Defect caught (interim, #2155 changes this test): an ask within the job's
@@ -335,11 +326,9 @@ fn every_named_ask_within_the_ceiling_is_granted_until_the_default_rules()
 {
     let leader = leader();
     let whole = all(&leader);
-    let held = grant(
-        Launched {
-            asks: &[Ask::Files, Ask::Home, Ask::Namespace],
-            tmp: false,
-        },
+    let held = granted(
+        &[Ask::Files, Ask::Home, Ask::Namespace],
+        Tmp::No,
         [&b"/files"[..], b"/settings/common", ROOT_PATH],
         &leader,
         &whole,
@@ -349,4 +338,174 @@ fn every_named_ask_within_the_ceiling_is_granted_until_the_default_rules()
     assert_eq!(held.access(Entry::Files), Some(Access::ReadWrite));
     assert_eq!(held.access(Entry::SettingsCommon), Some(Access::ReadWrite));
     assert_eq!(held.whole(), Some(Access::ReadWrite));
+}
+
+// Defect caught: a job's ceiling naming an app's tree or an app's own
+// storage, which pass by other rules than the ceiling's.
+#[test]
+fn a_ceiling_names_root_entries_alone()
+{
+    let leader = leader();
+    for path in [
+        &b"/apps/org.example.other"[..],
+        b"/settings/org.example.app",
+    ]
+    {
+        assert_eq!(ceiling([path], &leader), Err(Refusal::Unknown(path)));
+    }
+}
+
+// Defect caught: a passed `/apps/<identifier>` the caller's view does not
+// hold accepted, so a launcher hands on a tree it never had; or one it holds
+// refused, or bounded by the job's ceiling, which bounds asks alone.
+#[test]
+fn a_passed_tree_is_one_the_callers_view_holds()
+{
+    let leader = leader();
+    let empty = Holdings::default();
+    let launcher = Launcher {
+        session: OWNED,
+        holdings: &leader,
+        holds_app: &holds_other,
+        ceiling: &empty,
+    };
+    let composed = grant(
+        entry(&[], Tmp::No, NONE),
+        [&b"/apps/org.example.other"[..]],
+        launcher,
+    )
+    .unwrap();
+    assert_eq!(composed.passed, [OTHER]);
+    assert_eq!(composed.grant, Grant::default());
+    assert_eq!(
+        grant(
+            entry(&[], Tmp::No, NONE),
+            [&b"/apps/org.example.third"[..]],
+            launcher
+        ),
+        Err(Refusal::NotInView(b"/apps/org.example.third"))
+    );
+}
+
+// Defect caught: an app's own storage held without its declaration, held
+// with no owner storage in the session, or another app's settings or
+// container granted to the child by naming it.
+#[test]
+fn own_storage_is_held_by_declaration_alone()
+{
+    let leader = leader();
+    let whole = all(&leader);
+    let launcher = Launcher {
+        session: OWNED,
+        holdings: &leader,
+        holds_app: &holds_other,
+        ceiling: &whole,
+    };
+    let both = Declarations {
+        storage: true,
+        settings: true,
+    };
+    let held = grant(entry(&[], Tmp::No, both), [], launcher).unwrap();
+    assert_eq!(
+        held.grant.own,
+        Own {
+            settings: true,
+            storage: true
+        }
+    );
+    let unowned_session = Launcher {
+        session: Session::default(),
+        ..launcher
+    };
+    let unowned = grant(entry(&[], Tmp::No, both), [], unowned_session).unwrap();
+    assert_eq!(unowned.grant.own, Own::default());
+    let named_own = [
+        &b"/settings/org.example.app"[..],
+        b"/containers/org.example.app",
+    ];
+    let named = grant(entry(&[], Tmp::No, both), named_own, launcher).unwrap();
+    assert_eq!(named, held);
+    for path in named_own
+    {
+        assert_eq!(
+            grant(entry(&[Ask::Namespace], Tmp::No, NONE), [path], launcher),
+            Err(Refusal::NotDeclared(path))
+        );
+    }
+    for path in [
+        &b"/settings/org.example.other"[..],
+        b"/containers/org.example.other",
+    ]
+    {
+        assert_eq!(
+            grant(entry(&[Ask::Namespace], Tmp::No, both), [path], launcher),
+            Err(Refusal::NotDeclared(path))
+        );
+    }
+}
+
+// Defect caught: a working directory under `/self` accepted, which names
+// another tree in the child; or one with `..` or an empty component, which
+// a walk could read otherwise than the launcher meant.
+#[test]
+fn a_working_directory_is_a_session_path_outside_self()
+{
+    assert_eq!(cwd(b"/"), Ok(&b""[..]));
+    assert_eq!(cwd(b"/files/doc"), Ok(&b"files/doc"[..]));
+    assert_eq!(cwd(b"/selfish"), Ok(&b"selfish"[..]));
+    assert_eq!(cwd(b"/self"), Err(CwdRefusal::UnderSelf));
+    assert_eq!(cwd(b"/self/state"), Err(CwdRefusal::UnderSelf));
+    let long = [b'a'; crate::NAME_MAX + 1];
+    let mut too_long = b"/files/".to_vec();
+    too_long.extend_from_slice(&long);
+    for path in [
+        &b""[..],
+        b"files",
+        b"/files/",
+        b"//files",
+        b"/files/./doc",
+        b"/files/../settings",
+        b"/files/a\0b",
+        &too_long,
+    ]
+    {
+        assert_eq!(cwd(path), Err(CwdRefusal::Invalid), "{path:?}");
+    }
+}
+
+// Defect caught: a group held twice in the table, one held under another
+// app's root pin as the same group, the table grown past its bound, or a
+// launch whose groups do not fit leaving some of them added.
+#[test]
+fn a_groups_index_is_one_per_group_and_pin()
+{
+    let (pin_a, pin_b) = ([0xA0; 64], [0xB0; 64]);
+    let mut groups = Groups::new();
+    let names: [&[u8]; 2] = [b"org.example.shared", b"org.example.tools"];
+    assert_eq!(groups.hold(&pin_a, names.iter().copied()), Some(vec![0, 1]));
+    assert_eq!(
+        groups.hold(&pin_a, names.iter().rev().copied()),
+        Some(vec![1, 0])
+    );
+    assert_eq!(groups.hold(&pin_b, names.iter().copied()), Some(vec![2, 3]));
+    assert_eq!(groups.get(2), Some((&pin_b, names[0])));
+    assert_eq!(groups.get(4), None);
+    let many: Vec<Vec<u8>> = (0..GROUPS_HELD_MAX - 4)
+        .map(|n| format!("org.example.g{n}").into_bytes())
+        .collect();
+    assert!(
+        groups
+            .hold(&pin_a, many.iter().map(Vec::as_slice))
+            .is_some()
+    );
+    // The table is full: a group it holds is found, a new one refused, and
+    // a refused hold adds none of its groups.
+    assert_eq!(groups.hold(&pin_a, names.iter().copied()), Some(vec![0, 1]));
+    let over: [&[u8]; 2] = [names[0], b"org.example.new"];
+    assert_eq!(groups.hold(&pin_a, over.iter().copied()), None);
+    assert_eq!(groups.get(GROUPS_HELD_MAX), None);
+    assert_eq!(
+        groups.hold(&pin_b, [b"org.example.new".as_slice()].into_iter()),
+        None
+    );
 }

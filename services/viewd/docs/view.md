@@ -32,6 +32,20 @@ A set's store is its install path less `.set` (`/system/config/apps.set`, the im
 exception: its store is `/system/apps`), and an app's store directory is the store's directory named
 by the seal hash's 128 lowercase hex digits.
 
+The machine set, when `INIT` carries it (`VIEW_MACHINE_SET`), is composed after the profile's sets,
+under the same rules, so an identifier an image set names keeps the image set's root. The view
+service reads the provisioning statement's `apps.set`, and each sub-listing at `apps.set.<index>`,
+through the verified-index handle `INIT` carries, with procmgr's `READ_MEMBER`, which verifies each
+in the machine-configuration role under a root image policy admits and checks it against the
+statement's index ([Signing and Chain of Trust](../../../docs/signing.md) § Scopes). It refuses the
+set when its `sequence` is below `INIT`'s mark, the highest machine-set `sequence` a view service
+reported this boot, and when the set or a sub-listing cannot be read, does not verify or does not
+parse; a refused machine set is logged, composes none of its rows, and fails nothing, so the
+session runs on its other sets. Its install path, as its notices name it, is
+`/data/machine/config/apps.set`, and its store `/data/machine/apps`. Its apps verify against the
+boot store with the machine roots of the session's process tree
+([Session Supervision](../../../docs/session-supervision.md) § The machine scope).
+
 ---
 
 ## The tree
@@ -47,27 +61,67 @@ by the seal hash's 128 lowercase hex digits.
 | `/settings` | the view's | read and write | `common`, then the apps of the view |
 | `/settings/common` | forwarded | read and write | `settings/common/` of the owner root |
 | `/settings/<identifier>` | forwarded | read and write | `settings/<root pin>/<identifier>/` of the owner root, the root pin the app's |
+| `/containers` | the view's | read and write | the container of the view's own app, when its entry declares `storage` |
+| `/containers/<own identifier>` | forwarded | read and write | `containers/<root pin>/<identifier>/<instance>/` of the owner root, holding `state` and `cache` |
+| `/groups` | the view's | read and write | the groups the view's own app names, when its entry declares `storage` |
+| `/groups/<group>` | forwarded | read and write | `groups/<root pin>/<group>/` of the owner root, the root pin the app's |
 | `/system` | forwarded | read-only | `/system` of the session's vfsd root, with `VIEW_SYSTEM` |
 | `/programs` | forwarded | read-only | `/programs` of the session's vfsd root, with `VIEW_PROGRAMS` |
 | `/temp` | forwarded | read and write | the session scratch, a tree of the tmpfs backend ([tmpfs.md](tmpfs.md)) |
 | `/runtime` | forwarded | read and write | the rendezvous tree, a tree of the tmpfs backend beside `/temp` |
 | `/scratch` | forwarded | read and write | the leader's job scratch, a tree of the tmpfs backend |
+| `/self` | the view's | read and write | the view's own app's entries at a second name |
+| `/self/bundle`, `/self/settings`, `/self/state`, `/self/cache` | forwarded | as at their session paths | `/apps/<own identifier>`, `/settings/<own identifier>`, and `/containers/<own identifier>/state` and `/cache`, on the same caps |
 
 The root lists `apps`, `commands`, then `files` and `settings` when the session holds owner storage,
-on disk or in memory, then `system` and `programs` when their flags are set, then `temp`, `runtime`
-and `scratch`. An entry the view does not hold is absent:
-not listed, and a lookup of it answers `NotFound`. No entry hides behind a right, so every directory
-lists exactly what it holds. A `/settings` directory is made in the owner's storage, each component
-of its path, when a walk first reaches it and it is absent.
+on disk or in memory, then `containers` and `groups` when the leader's entry declares `storage`,
+then `system` and `programs` when their flags are set, then `temp`, `runtime` and `scratch`, then
+`self` for an app leader. An entry the view does not hold is absent: not listed, and a lookup of it
+answers `NotFound`. No entry hides behind a right, so every directory lists exactly what it holds. A
+`/settings` directory, a container with its `state` and `cache`, and a group are made in the owner's
+storage, each component of its path, when a walk first reaches it and it is absent.
+
+**The leader's own app.** A view's own app is the app its process runs: a launch view's, the
+launched child's ([launch.md](launch.md) § The launch view's tree), and the session view's, an app
+leader's, which the view service reads on the launcher copy `ADOPT_LEADER` carries, from procmgr's
+record and the entry's manifest, as a launch reads a child's ([ipc-interface.md](ipc-interface.md)
+§ Label 6). An entry that declares `settings` holds `/self/settings`; one that declares `storage`
+holds `/self/state`, `/self/cache`, the app's container alone in `/containers` and the groups
+its app names in `/groups`. A program leader has no own app: the session view then holds no
+`/self`, `/containers` or `/groups`, and neither does a session without owner storage hold the
+declared ones. `/self` names another tree in each process, so no launch names a path under it
+([launch.md](launch.md) § The launch).
+
+**Keys.** Each part of an app's own storage lies under the root pin of the app, so two apps of one
+identifier under two roots never share it: `settings/<root pin>/<identifier>/`, `containers/<root
+pin>/<identifier>/<instance>/` and `groups/<root pin>/<group>/`, the pin in lower-case hex
+(`viewd_compose::settings_path`, `container_path`, `group_path`). The instance is the session's
+profile's name, which sessiond sends in `ADOPT_LEADER`: one owner's sessions of two profiles hold
+two containers of an app, and its sessions of one profile, one after another or at once, hold the
+same one. Renaming a profile leaves its containers under the old name, unreached until a profile of
+that name runs again; nothing moves or frees them. Two profiles of one name cannot reach one owner's
+containers apart from being the same profile: an image profile's owner is derived from the root pin
+that verified it and its name, and a profile's name is its file's stem, so one image holds one
+profile of a name; a machine profile's owner is recorded under its name
+([#2156](https://github.com/kottlerg/seraph/issues/2156)), and sessiond refuses a machine profile
+named as an image profile ([docs/filesystem-layout.md](../../../docs/filesystem-layout.md) § Owners,
+[docs/session-supervision.md](../../../docs/session-supervision.md) § Profiles).
+
+**Groups.** A group is shared by the apps of one root pin that name it, each holding it by an entry
+that declares `storage`, and only its own app's groups: a view's `/groups/<group>` names one tree.
+The view service keeps one table of the groups its session's views hold, each by its root pin and
+name (`viewd_compose::launch::Groups`), at most `GROUPS_HELD_MAX` (256); an entry is never freed,
+and a launch or an adopt whose app's groups do not fit is refused `LIMIT`.
 
 A walk narrows each step's rights by its parent's, so each of the view's own directories carries
 the rights of its entries at most. The view's own nodes serve walks, stats and listings alone (the
 request gate refuses every other label), so the rights past those reach nothing on them.
 
-The view's own nodes are numbered: the root 0, `/apps` 1, `/commands` 2, `/settings` 3, and the
-name at index `j` of `/commands` `0x1000 + j`. A node id holds the node in its low 16 bits and,
-above them, the serial of the view it is of: 0 for the session view, and a launch view's own
-otherwise ([launch.md](launch.md) § The launch view's tree).
+The view's own nodes are numbered: the root 0, `/apps` 1, `/commands` 2, `/settings` 3,
+`/containers` 4, `/groups` 5, `/self` 6, and the name at index `j` of `/commands` `0x1000 + j`. A
+node id holds the node in its low 16 bits and, above them, the serial of the view it is of: 0 for
+the session view, and a launch view's own otherwise ([launch.md](launch.md) § The launch view's
+tree).
 
 ---
 
@@ -95,8 +149,9 @@ reply is the holding server's.
   as stale meanwhile is deleted only once no forward holds it, and its slot is never reused under a
   call that still names it.
 
-The view service holds at most one cap per forwarded entry: `2 × APPS_MAX + 7` caps for a view at
-its bounds.
+The view service holds at most one cap per forwarded entry: `5 × APPS_MAX + GROUPS_HELD_MAX + 7`
+caps for a session at its bounds (an app's tree, settings, container, `state` and `cache`, each
+group, and the seven entries of their own).
 
 ---
 

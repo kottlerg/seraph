@@ -114,8 +114,14 @@ pub const HIDDEN_ENTRY: &str = "secret";
 /// sessiond creates from the app's row of [`TestSet::Fixtures`].
 pub const LEADER_APP: &str = "test.seraph.leader";
 
-/// The hidden entry of [`LEADER_APP`].
+/// The hidden entry of [`LEADER_APP`], which declares `storage` and
+/// `settings`: the session view serves the app leader its `/self`, its
+/// container and its groups.
 pub const LEADER_ENTRY: &str = "leader";
+
+/// The group [`LEADER_APP`] names, which the session view serves its app
+/// leader at `/groups/<group>`.
+pub const LEADER_GROUP: &str = "test.seraph.leader.shared";
 
 /// The data file of [`LEADER_APP`] of three blocks whose store copy has a
 /// byte of block [`LEADER_CHANGED_BLOCK`] changed after the seal committed

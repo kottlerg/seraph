@@ -128,7 +128,8 @@ its operator SEND (`sessiond.operator`, or `sessiond.console` for the local cons
    entries and the resolver by name in the granted table `INSTALL_VIEW` gives it. sessiond then
    marks the leader a job root with procmgr's `CONFIGURE_TREE`, keeping the job root, mints a view
    installer over the leader and hands it to the view service (`ADOPT_LEADER`, bounded by
-   `ADOPT_TIMEOUT_MS`), and replies the key.
+   `ADOPT_TIMEOUT_MS`), with the profile's name as the session's instance and, for an app leader, a
+   copy of its launcher handle narrowed to `LAUNCHER_RIGHT_QUERY`, and replies the key.
 2. `SESSION_STDIO` once per stream (stdin, stdout, stderr), with the key, the direction, the ring
    capacity and the ring's three caps, which sessiond installs on the leader with procmgr's
    `CONFIGURE_PIPE` ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md)).

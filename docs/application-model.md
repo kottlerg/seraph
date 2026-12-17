@@ -42,9 +42,8 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| The declarations, `/self`, containers and groups, a launched job's own `/scratch`, the working directory and passed trees, the service-thread shares and the forward limits (§ Asks and declarations, § Base environment, § Launching) | #2144 |
+| A launched job's own `/scratch` and a working directory under it, same-app children under their creator's view, the service-thread shares and the forward limits (§ Base environment, § Launching) | #2144 |
 | Referred asks (§ Grants) | #2145 |
-| The machine set (§ Stores and sets) | #2147 |
 | The profile rule `trust =` (§ Discovery) | #2148 |
 | Every program of a session an app (§ Principles) | #2151 |
 | Spawn by where a path lies (§ Launching) | #2152 |
@@ -78,8 +77,12 @@ its seal (§ The manifest). xtask's packer writes every image's store, `/system/
 `/system/config/apps.set`, both empty since no program of the image is an app yet, and the test sets
 of the test apps in a services-layer image or a test image ([testing.md](testing.md) § Sysroot
 layout), refusing an app whose manifest does not decode or disagrees with its seal. Each session's
-view service reads the sets its profile lists, the image set unless the profile names others, and
-composes the session's `/apps` and `/commands` from them (§ Discovery;
+view service reads the sets its profile lists, the image set unless the profile names others, and,
+where image policy admits a provisioning statement, the machine set through the statement's
+verified-index handle sessiond passes it, refusing one below the highest machine-set `sequence` this
+boot has seen (§ Stores and sets), and composes the session's `/apps` and `/commands` from them,
+each session's process tree verifying the machine set's apps against the boot store with the
+machine roots ([Signing and Chain of Trust](signing.md) § Scopes) (§ Discovery;
 [services/viewd/README.md](../services/viewd/README.md)), and serves each app's tree under
 `/apps/<identifier>` read-only from the app's store directory, once procmgr has verified the seal,
 every block a reader reads checked against the seal's line first
@@ -109,9 +112,13 @@ it to the session's view service (`ADOPT_LEADER`), which installs the view of ea
 leader's jobs launch (`LAUNCH_VIEW`): it reads the child's identity and its manifest under the
 recorded seal, composes the view from the session view by path, within the job's ceiling and the
 launcher's view, and grants each named ask of the entry's manifest, since no rule withholds one
-until [#2155](https://github.com/kottlerg/seraph/issues/2155). An entry not granted is absent. A
-launched child receives a job badge as `viewd.job` to launch into its job
-([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)).
+until [#2155](https://github.com/kottlerg/seraph/issues/2155). An entry not granted is absent. The
+child holds its app's own storage as its entry declares it (§ Asks and declarations), `/self`, the
+`/apps` trees its launcher passes from its own view, and the working directory the launch names when
+its view holds it. A launched child receives a job badge as `viewd.job` to launch into its job
+([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)). An app leader holds its own
+storage, `/self` and groups in the session view, which the view service reads from procmgr's record
+of the leader ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § The tree).
 
 ---
 
@@ -178,7 +185,9 @@ its tree is served as every app's is. The mark is used for presentation only.
 **Groups.** A group is a name of at most 255 bytes that lies under the longest non-empty
 identifier prefix of the chain that signed the seal. The apps of one root pin that name a group
 share that group's storage (`/groups/<group name>`,
-[Filesystem Layout](filesystem-layout.md) § Session view).
+[Filesystem Layout](filesystem-layout.md) § Session view). A process holds the groups of its own app
+when its entry declares `storage`, the group's shared persistent storage beside its container, and
+never another app's groups.
 
 ---
 
@@ -245,8 +254,8 @@ provisioning statement, which a root image policy admits signed; and owner, a ro
 the process trees given it: each process tree verifies apps against the boot store together with
 an anchor set that procmgr builds when the tree's first process is created, which every child
 inherits and no later request widens. [Signing and Chain of Trust](signing.md) § Scopes is
-authoritative for the scopes, where their roots are held and the anchor set (design intent there;
-#2147). A profile's `trust` rule names the scopes a session's launches accept (§ Discovery).
+authoritative for the scopes, where their roots are held and the anchor set. A profile's `trust`
+rule names the scopes a session's launches accept (§ Discovery).
 
 ---
 
@@ -282,7 +291,9 @@ it verified. procmgr decodes no manifest.
 ever hold; no rule refuses them, and they are not asks:
 
 - `storage`: the app's container for the session's instance, `/containers/<own id>/state` and
-  `/cache`, at `/self/state` and `/self/cache` too.
+  `/cache`, at `/self/state` and `/self/cache` too, and the app's groups (§ Apps). The instance
+  is the session's profile's name, so an app has one container per profile of an owner
+  ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § The tree).
 - `settings`: the app's own settings, `/settings/<own id>`, at `/self/settings` too.
 
 **Asks** name entries of the session namespace
@@ -472,7 +483,8 @@ A session of a server profile runs a server: it starts at boot, with no person a
 an app runs in it:
 
 - Its leader is an app, and may be a hidden entry, which sessiond starts through its
-  session-creator capability.
+  session-creator capability, or the session's tree creator minted on it
+  ([Session Supervision](session-supervision.md) § The machine scope).
 - The leader's view is the session namespace restricted by the profile ∩ the grant ceiling,
   composed as a launch view is; an entry outside it is absent.
 - Its grants come from the image or a provisioning statement alone (§ Grants), and `trust`

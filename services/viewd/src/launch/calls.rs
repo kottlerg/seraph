@@ -267,14 +267,14 @@ pub(super) struct Staged
 }
 
 /// Why an install failed: the code a launch answers, and whether the
-/// observer of the child's end was bound before it, so procmgr posts the
-/// child's end.
+/// observer of the child's end was, or may have been, bound before it, so
+/// procmgr posts the child's end.
 #[derive(Clone, Copy)]
 pub(super) struct Failed
 {
     /// The code the launch answers.
     pub(super) code: u64,
-    /// Whether the observer was bound.
+    /// Whether the observer was bound, or may have been.
     pub(super) observed: bool,
 }
 
@@ -327,7 +327,12 @@ pub(super) fn install(
             let msg = msg.ok_or(viewd_errors::OUT_OF_MEMORY)?;
             call_moving(installer, &msg, ipc_buf).map_err(|failure| refused("the grants", failure))
         })
-        .and_then(|()| observe(launcher, queue, correlator, ipc_buf))
+        .and_then(|()| {
+            observe(launcher, queue, correlator, ipc_buf).map_err(|(code, bound)| {
+                observed = bound;
+                code
+            })
+        })
         .inspect(|()| observed = true)
         .and_then(|()| {
             let child = copy(launcher)?;
@@ -362,10 +367,17 @@ fn refused(what: &str, failure: Failure) -> u64
 /// `OBSERVE` on the handle `handle`: procmgr posts the end of the process
 /// it names, or of the job when it names a job's first process, to the
 /// queue `queue`, tagged `correlator`.
-fn observe(handle: u64, queue: u64, correlator: u64, ipc_buf: *mut u64) -> Result<(), u64>
+///
+/// # Errors
+///
+/// The code the launch answers, with whether the observer may be bound: a
+/// call that failed, as at its timeout, may have reached procmgr, which
+/// then posts the end, so it counts as bound; a refusal, or a failure
+/// before the call, does not.
+fn observe(handle: u64, queue: u64, correlator: u64, ipc_buf: *mut u64) -> Result<(), (u64, bool)>
 {
     let post = syscall::cap_derive(queue, syscall::RIGHTS_EQ_POST)
-        .map_err(|_| viewd_errors::OUT_OF_MEMORY)?;
+        .map_err(|_| (viewd_errors::OUT_OF_MEMORY, false))?;
     let msg = IpcMessage::builder(procmgr_labels::OBSERVE)
         .word(0, correlator)
         .cap(post)
@@ -373,11 +385,11 @@ fn observe(handle: u64, queue: u64, correlator: u64, ipc_buf: *mut u64) -> Resul
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
     let reply = unsafe { ipc::ipc_call_timeout(handle, &msg, ipc_buf, CALL_TIMEOUT_MS) };
     delete_all(&[post]);
-    let reply = reply.map_err(|_| refused("the observer", Failure::Failed))?;
+    let reply = reply.map_err(|_| (refused("the observer", Failure::Failed), true))?;
     delete_all(reply.caps());
     match reply.label
     {
         procmgr_errors::SUCCESS => Ok(()),
-        code => Err(refused("the observer", Failure::Refused(code))),
+        code => Err((refused("the observer", Failure::Refused(code)), false)),
     }
 }

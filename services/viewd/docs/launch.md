@@ -158,11 +158,16 @@ bind posts: a serial is never reused.
 
 - the first process of a job is observed through its job, as procmgr binds an observer on a handle
   that names a job's first process to the job, so its view lives until the job ends;
-- any other launched process, and every same-app child, is observed itself;
+- any other launched process is observed itself, and so is a same-app child, through its own job
+  when it is a job's first process; a same-app child's observer is tagged as one
+  (`viewd_compose::launch::correlator`), so every end posted to it, its job's included, is that
+  child's end alone, and only the observer of a view's own first process frees a job;
 - a view counts the processes it is installed on (`viewd_compose::launch::Lifetime`): a view other
   than a job's first process's is freed by the end of its last, so it outlives its launcher while
-  a same-app child runs under it, and a same-app child whose install failed before its observer
-  was bound leaves the count at once;
+  a same-app child runs under it. A same-app child whose install failed before its observer could
+  be bound (procmgr refused `OBSERVE`, or the call was never made) leaves the count at once; one
+  whose `OBSERVE` call failed counts as observed, since procmgr may have bound it, and holds its
+  place until its end or its view's job's end;
 - a job's end frees the job and every view in it.
 
 Each freed job's and view's badge original is revoked, then deleted. The jobs and views sit under

@@ -62,7 +62,7 @@ use ipc::viewd_labels::{self as vl, ViewOp};
 use ipc::{IpcMessage, procmgr_labels, viewd_errors};
 use objsig::app::seal::{Callers, Seal};
 use viewd_compose::launch::{
-    self as compose, CwdRefusal, Ends, Freed, Grant, Groups, Holdings, Launched, Launcher,
+    self as compose, CwdRefusal, Ends, Freed, Grant, Groups, Holdings, Joined, Launched, Launcher,
     Lifetime, Own, Posted, Refusal,
 };
 
@@ -80,7 +80,6 @@ pub(crate) const JOBS_MAX: usize = 16;
 /// the job's serial, then its view's, and a node id the view's serial, then
 /// its node (`crate::tree`).
 pub(crate) const SERIAL_BITS: u32 = 24;
-
 /// The first serial past those a session takes: a session that has made
 /// that many jobs, or launch views, makes no more.
 const SERIAL_END: u32 = 1 << SERIAL_BITS;
@@ -439,21 +438,29 @@ impl Launches
         }
     }
 
-    /// An observer of the launch view `serial` was posted an end of
-    /// `cause`: a process's end frees its view once it was the view's last,
-    /// and a job's end (`OBSERVE_CAUSE_JOB_ENDED`), posted to the view of
-    /// the job's first process, frees the job and every view in it. An end
-    /// for a serial no live view holds, as from the observer of a launch
-    /// refused after its bind, frees nothing: a serial is never reused.
-    fn ended(&self, serial: u32, cause: u8)
+    /// An observer of the launch view whose serial `tag` carries was posted
+    /// an end of `cause`: a process's end frees its view once it was the
+    /// view's last, and a job's end (`OBSERVE_CAUSE_JOB_ENDED`), posted to
+    /// the view of the job's first process, frees the job and every view in
+    /// it. An end posted to a same-app child's observer
+    /// (`compose::INHERITED`) is one process's, a job's included, since that
+    /// child's job is not necessarily the view's. An end for a serial no live view holds, as
+    /// from the observer of a launch refused after its bind, frees nothing:
+    /// a serial is never reused.
+    fn ended(&self, tag: u64, cause: u8)
     {
-        let posted = if cause == procmgr_labels::OBSERVE_CAUSE_JOB_ENDED
+        let cause = if cause == procmgr_labels::OBSERVE_CAUSE_JOB_ENDED
         {
             Posted::JobEnded
         }
         else
         {
             Posted::ProcessEnded
+        };
+        let Some((serial, posted)) = compose::posted(tag, cause)
+        else
+        {
+            return;
         };
         let freed = self
             .state()
@@ -700,13 +707,18 @@ fn inherit(
     install(
         viewd,
         (installer, launcher),
-        (serial, job_badge, app),
+        (
+            serial,
+            compose::correlator(serial, Joined::Inherited),
+            job_badge,
+            app,
+        ),
         cwd,
         ipc_buf,
     )
     .map_err(|failed| {
-        // An observer bound before the failure posts the child's end, which
-        // releases the view's hold of it then.
+        // An observer bound, or possibly bound, before the failure posts the
+        // child's end, which releases the view's hold of it then.
         if !failed.observed
         {
             records.left(serial);
@@ -908,7 +920,12 @@ fn launch(
     let outcome = install(
         viewd,
         (installer, launcher),
-        (serial, job_badge, own),
+        (
+            serial,
+            compose::correlator(serial, Joined::Launched),
+            job_badge,
+            own,
+        ),
         cwd,
         ipc_buf,
     );
@@ -1038,8 +1055,8 @@ fn stated<'a>(
 /// Install the launch view `serial` on the child `launcher` names, through
 /// `installer`, granting it `job_badge`: its root the view's, its bundle the
 /// tree of the app `own`, its working directory the directory at `cwd`
-/// below the view's root when it names one, and its end posted under the
-/// view's serial.
+/// below the view's root when it names one, and its end posted under
+/// `tag` (`compose::correlator`).
 ///
 /// # Errors
 ///
@@ -1049,7 +1066,7 @@ fn stated<'a>(
 fn install(
     viewd: &Viewd,
     (installer, launcher): (u64, u64),
-    (serial, job_badge, own): (u32, u64, usize),
+    (serial, tag, job_badge, own): (u32, u64, u64, usize),
     cwd: Option<&[u8]>,
     ipc_buf: *mut u64,
 ) -> Result<(), calls::Failed>
@@ -1114,7 +1131,7 @@ fn install(
             bundle,
             job: job_badge,
         },
-        (queue, u64::from(serial)),
+        (queue, tag),
         ipc_buf,
     )
 }
@@ -1174,7 +1191,6 @@ fn drain(viewd: &'static Viewd, queue: u64) -> !
         {
             continue;
         }
-        let serial = u32::try_from(entry.tag).unwrap_or(u32::MAX);
-        viewd.launches().ended(serial, event.cause);
+        viewd.launches().ended(entry.tag, event.cause);
     }
 }

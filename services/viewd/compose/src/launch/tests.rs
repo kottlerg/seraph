@@ -551,3 +551,36 @@ fn a_child_never_observed_leaves_the_view()
     assert_eq!(view.ended(Posted::ProcessEnded), Freed::Nothing);
     assert_eq!(view.left(), Freed::View);
 }
+
+// Defect caught: a job's end posted to a same-app child's observer, which
+// procmgr binds to the child's own job when the child is a job's first
+// process, read as the end of the view's job, freeing a job that still runs.
+#[test]
+fn an_inherited_childs_job_end_is_one_process_end()
+{
+    let launched = correlator(7, Joined::Launched);
+    let inherited = correlator(7, Joined::Inherited);
+    assert_eq!(launched, 7);
+    assert_ne!(inherited, launched);
+    assert_eq!(
+        posted(launched, Posted::JobEnded),
+        Some((7, Posted::JobEnded))
+    );
+    assert_eq!(
+        posted(launched, Posted::ProcessEnded),
+        Some((7, Posted::ProcessEnded))
+    );
+    assert_eq!(
+        posted(inherited, Posted::JobEnded),
+        Some((7, Posted::ProcessEnded))
+    );
+    assert_eq!(posted(1 << 40, Posted::JobEnded), None);
+    // The view of a job's first process, with one same-app child whose own
+    // job ends: the view and its job stay.
+    let mut view = Lifetime::launched(Ends::WithJob);
+    view.inherit();
+    let (_, end) = posted(inherited, Posted::JobEnded).unwrap();
+    assert_eq!(view.ended(end), Freed::Nothing);
+    assert_eq!(view.processes(), 1);
+    assert_eq!(view.ended(Posted::JobEnded), Freed::Job);
+}

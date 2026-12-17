@@ -53,6 +53,7 @@ use crate::qemu::{
 use crate::qmp;
 use crate::regex::Regex;
 use crate::socket_dir::SocketDir;
+use crate::stall_record::{self, Probe, Watch};
 use crate::sysroot::ImageHarness;
 use crate::term::filter::FilterWriter;
 use crate::util::{require_tool, step};
@@ -350,6 +351,9 @@ fn run_waves(
                 // whenever it comes; held until the QEMU has exited.
                 let sockets = SocketDir::create()?;
                 let qmp_socket = sockets.socket("run.qmp")?;
+                // The stall record's monitor, which the shutdown watcher's
+                // hold of the run's socket leaves free.
+                let probe_socket = sockets.socket("probe.qmp")?;
 
                 let spec = QemuLaunchSpec {
                     arch,
@@ -392,7 +396,8 @@ fn run_waves(
                     test_devices,
                     hotplug_port: None,
                 };
-                let qemu_args = build_qemu_argv_for(&spec, execution)?;
+                let mut qemu_args = build_qemu_argv_for(&spec, execution)?;
+                qemu_args.extend(crate::qemu::probe_monitor_args(&probe_socket));
 
                 // O_APPEND on the log fds so the kernel writes atomically
                 // at end-of-file. Both the per-slot stdout-forwarder thread
@@ -432,6 +437,14 @@ fn run_waves(
                     slot,
                 )?;
 
+                let mut stall = Watch::new(
+                    &log_path,
+                    Probe {
+                        qemu_pid: child.0.id(),
+                        socket: probe_socket,
+                    },
+                    format!("stall-{slot}"),
+                );
                 let (exit_rc, hung) = wait_with_timeout(
                     &mut child.0,
                     timeout,
@@ -439,6 +452,7 @@ fn run_waves(
                     &markers,
                     fail_grace,
                     on_hang,
+                    &mut stall,
                 )?;
                 // Drain the forwarder before reading the log so classify()
                 // sees the complete byte stream even when the watchdog
@@ -446,6 +460,14 @@ fn run_waves(
                 join_forwarder(forwarder, run_id);
                 let reason = join_shutdown_watcher(watcher, run_id);
                 let elapsed = started.elapsed();
+                let stall = stall.finish();
+                if let Some(record) = &stall
+                {
+                    eprintln!(
+                        "run={run_id}: note: virtio-blk request in flight past 5 s, {}",
+                        record.reading().describe()
+                    );
+                }
 
                 let log_text = read_log(&log_path).unwrap_or_default();
                 let (status, matched) = classify(exit_rc, hung, &log_text, &markers);
@@ -497,6 +519,7 @@ fn run_waves(
                     for log in &kept_logs
                     {
                         write_crash_report(log, run_id, crash_report.as_deref());
+                        write_stall_record(log, run_id, stall.as_ref());
                     }
                 }
                 println!("{}", format_outcome_line(&outcome));
@@ -1125,13 +1148,14 @@ fn is_run_log(name: &str) -> bool
 }
 
 /// Whether `name` is a file an earlier invocation left in the workdir: a run
-/// log, or the symbolized crash report beside one.
+/// log, or the symbolized crash report or the stall record beside one.
 fn is_purged(name: &str) -> bool
 {
     is_run_log(name)
-        || name
-            .strip_suffix(CRASH_REPORT_SUFFIX)
-            .is_some_and(|stem| is_run_log(&format!("{stem}.log")))
+        || [CRASH_REPORT_SUFFIX, stall_record::RECORD_SUFFIX]
+            .into_iter()
+            .filter_map(|suffix| name.strip_suffix(suffix))
+            .any(|stem| is_run_log(&format!("{stem}.log")))
 }
 
 /// Remove every run log an earlier invocation left in `workdir`, so the
@@ -1314,6 +1338,10 @@ enum OnHang
 /// call blocks until QEMU is terminated externally, preserving the wedged
 /// guest for a debugger. Grace-window kills (a crash already diagnosed in
 /// the log) are unaffected.
+///
+/// Each poll also feeds `stall` what the log gained, which starts the stall
+/// record at the driver's in-flight line (`crate::stall_record`) and changes
+/// neither deadline nor the verdict.
 fn wait_with_timeout(
     child: &mut Child,
     timeout: Duration,
@@ -1321,6 +1349,7 @@ fn wait_with_timeout(
     markers: &Markers,
     fail_grace: Duration,
     on_hang: OnHang,
+    stall: &mut Watch,
 ) -> Result<(i32, bool)>
 {
     let deadline = Instant::now()
@@ -1346,6 +1375,9 @@ fn wait_with_timeout(
                     .context("fail grace overflows Instant")?,
             );
         }
+        // Starts the stall record on a thread of its own, so it never holds
+        // up this loop.
+        stall.poll();
         let effective = grace_deadline.map_or(deadline, |g| g.min(deadline));
         if Instant::now() >= effective
         {
@@ -1735,6 +1767,32 @@ fn write_crash_report(log: &Path, run_id: u32, report: Option<&str>)
     {
         eprintln!(
             "run={run_id}: warning: crash report {}: {err}",
+            path.display()
+        );
+    }
+}
+
+/// Write run `run_id`'s stall record beside `log`, or, when the run took
+/// none, remove one an earlier run of the same name left there. Like the
+/// crash report, a failure is a warning, never the run's failure.
+fn write_stall_record(log: &Path, run_id: u32, record: Option<&stall_record::Record>)
+{
+    let path = stall_record::record_path(log);
+    let result = match record
+    {
+        Some(record) => std::fs::write(&path, record.render()).map(|()| {
+            println!("run={run_id}: stall record written to {}", path.display());
+        }),
+        None => match std::fs::remove_file(&path)
+        {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        },
+    };
+    if let Err(err) = result
+    {
+        eprintln!(
+            "run={run_id}: warning: stall record {}: {err}",
             path.display()
         );
     }
@@ -2928,6 +2986,9 @@ mod tests
             let report = crash_report_path(Path::new(&name));
             let report = report.to_str().unwrap();
             assert!(is_purged(report), "{report} is not purged");
+            let record = stall_record::record_path(Path::new(&name));
+            let record = record.to_str().unwrap();
+            assert!(is_purged(record), "{record} is not purged");
         }
     }
 

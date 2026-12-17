@@ -208,6 +208,7 @@ jobs:
           path: |
             target/xtask/run/**/*.log
             target/xtask/run/**/*.crash.txt
+            target/xtask/run/**/*.stall.txt
           if-no-files-found: ignore
 
   kani:

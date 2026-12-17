@@ -1085,6 +1085,10 @@ way ([services/fs/fat/README.md](../../services/fs/fat/README.md)).
   dropped. That can happen only when the thread ends inside a hold, through a raw `thread_exit` or
   the process's exit. A thread about to end so calls `std::os::seraph::log::send_held()` first,
   which sends its queue without ending its holds.
+- **Cost.** The thread counts its holds, and marks a queued line, in a thread-local without a
+  destructor (`log::HoldState`). A hold whose thread queues nothing costs a few reads and writes of
+  it, and its end reads and sends no queue, so a server that takes a hold on every turn pays little
+  for it.
 - **No heap.** Only `hold` reads the thread's queue slot, whose first use allocates; a log call on
   a thread that holds nothing reads a flag, so a log call before the heap exists, or after it has
   failed, is sent as it always was.

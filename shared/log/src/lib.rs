@@ -20,7 +20,8 @@
 //!   again when the receiver has lost it (`ipc::stream_labels::SENDER_NAMED`),
 //!   and the count of lines logd refused past the process's window that the
 //!   process dropped (`ipc::stream_labels::WINDOW_FULL`, [`set_no_wait`]).
-//! * **Held lines ([`HeldQueue`], [`install_hold_source`], [`release_held`]):**
+//! * **Held lines ([`HoldState`], [`HeldQueue`], [`install_hold_source`],
+//!   [`release_held`]):**
 //!   the log messages a thread queues while it holds its lines, as a server
 //!   does for as long as it holds a lock its request path needs, sent in order
 //!   when the outermost hold ends; std's `std::os::seraph::log::hold` takes
@@ -688,14 +689,87 @@ pub const HELD_BYTES: usize = 4096;
 /// bits 16-31 give its payload's length.
 const HELD_HEADER: usize = 8;
 
+/// Whether a thread holds its lines, and whether it has queued a message to
+/// send when it stops: the holds it has begun and not ended, and a mark set
+/// when a message reached its [`HeldQueue`]. Small and without a destructor,
+/// so a thread keeps it where every log call can read it at no cost (std
+/// keeps it in a `Cell` thread-local), and reads its queue only while it
+/// holds, or has queued, lines.
+///
+/// Holds nest: only the end of the outermost releases the queue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HoldState
+{
+    /// The holds begun and not yet ended.
+    depth: u32,
+    /// A message reached the queue since it was last sent.
+    pending: bool,
+}
+
+impl HoldState
+{
+    /// No hold and nothing queued.
+    #[must_use]
+    pub const fn new() -> Self
+    {
+        Self {
+            depth: 0,
+            pending: false,
+        }
+    }
+
+    /// Begin a hold, nested inside any the thread already holds.
+    pub const fn begin(&mut self)
+    {
+        self.depth = self.depth.saturating_add(1);
+    }
+
+    /// End the innermost hold. `true` when it was the outermost and the
+    /// queue holds messages, which are then to be sent (the mark is cleared);
+    /// `false` while an outer hold remains, when nothing was queued, and for
+    /// an end with no hold begun.
+    pub const fn end(&mut self) -> bool
+    {
+        if self.depth == 0
+        {
+            return false;
+        }
+        self.depth = self.depth.saturating_sub(1);
+        self.depth == 0 && self.take_pending()
+    }
+
+    /// Whether a hold is begun and not ended.
+    #[must_use]
+    pub const fn holding(&self) -> bool
+    {
+        self.depth != 0
+    }
+
+    /// Mark that the queue holds messages to send, after a use of it that
+    /// left it so.
+    pub const fn mark_queued(&mut self)
+    {
+        self.pending = true;
+    }
+
+    /// Whether the queue holds messages to send, clearing the mark: the
+    /// caller sends them.
+    pub const fn take_pending(&mut self) -> bool
+    {
+        let pending = self.pending;
+        self.pending = false;
+        pending
+    }
+}
+
 /// The log messages a thread queued while it held its lines (`hold` in std's
 /// `std::os::seraph::log`), to be sent once it ends the hold
 /// ([`release_held`]): a server takes a hold for as long as it holds a lock
 /// its request path needs, so that no log call, which may wait on the log
 /// receiver for [`LOG_CALL_TIMEOUT_MS`], is made under the lock.
 ///
-/// Holds nest: [`Self::begin`] and [`Self::end`] count them, and only the
-/// end of the outermost sends the queue. The queue keeps at most
+/// Holds nest, counted by the thread's [`HoldState`], and only the end of the
+/// outermost sends the queue. The queue keeps at most
 /// [`HELD_BYTES`] bytes of messages, in order; a message that does not fit is
 /// dropped and counted as a message logd refused past the process's window is
 /// ([`DROPPED`]), so the next log call reports it. A text message dropped
@@ -709,8 +783,6 @@ const HELD_HEADER: usize = 8;
 /// stack, so its owner allocates it zeroed (std's `hold` does).
 pub struct HeldQueue
 {
-    /// The holds begun and not yet ended.
-    depth: u32,
     /// Bytes of `bytes` in use.
     used: usize,
     /// The last text message queued did not end with a newline.
@@ -726,30 +798,12 @@ pub struct HeldQueue
 
 impl HeldQueue
 {
-    /// Begin a hold, nested inside any the thread already holds.
-    pub const fn begin(&mut self)
-    {
-        self.depth = self.depth.saturating_add(1);
-    }
-
-    /// End the innermost hold. `true` when it was the outermost, so the
-    /// queue is to be sent; `false` while an outer hold remains, and for an
-    /// end with no hold begun.
-    pub const fn end(&mut self) -> bool
-    {
-        if self.depth == 0
-        {
-            return false;
-        }
-        self.depth = self.depth.saturating_sub(1);
-        self.depth == 0
-    }
-
-    /// Whether a hold is begun and not ended.
+    /// Whether the queue holds nothing to send: no message, and no line a
+    /// dropped message cut.
     #[must_use]
-    pub const fn holding(&self) -> bool
+    pub const fn is_empty(&self) -> bool
     {
-        self.depth != 0
+        self.used == 0 && self.cut == 0
     }
 
     /// Queue `msg`, after a line end when a dropped message cut the queued
@@ -909,11 +963,11 @@ fn with_held(f: &mut dyn FnMut(&mut HeldQueue)) -> bool
     source(f)
 }
 
-/// End the innermost of the calling thread's holds on `queue`, its held
-/// queue; when it was the outermost, send the queued messages, in order, on
-/// the process's installed log cap, at the pace of any log call, and empty the
-/// queue. A queue that cannot be sent (no cap installed, a null `ipc_buf`) is
-/// emptied, its lines counted as dropped.
+/// Send the messages `queue`, the calling thread's held queue, holds, in
+/// order, on the process's installed log cap, at the pace of any log call, and
+/// empty it: when the thread's outermost hold ends, or when it is about to end
+/// inside one ([`HoldState`]). A queue that cannot be sent (no cap installed,
+/// a null `ipc_buf`) is emptied, its lines counted as dropped.
 ///
 /// # Safety
 /// `ipc_buf` must be null or point to the calling thread's 4 KiB-aligned IPC
@@ -921,34 +975,17 @@ fn with_held(f: &mut dyn FnMut(&mut HeldQueue)) -> bool
 /// `ipc::ipc_call`).
 pub unsafe fn release_held(queue: &mut HeldQueue, ipc_buf: *mut u64)
 {
-    if queue.end()
-    {
-        // SAFETY: the caller's contract covers `ipc_buf`.
-        unsafe { send_held(queue, ipc_buf, Pace::Resend) };
-    }
+    // SAFETY: the caller's contract covers `ipc_buf`.
+    unsafe { send_held(queue, ipc_buf, Pace::Resend) };
 }
 
 /// Send the messages `queue` holds, in order, on the process's installed log
 /// cap at `pace`, then a line end when a dropped message cut the queued
 /// line, and empty the queue; on a zero cap or a null `ipc_buf` count their
-/// lines as dropped instead. The holds are left as they are.
+/// lines as dropped instead.
 ///
 /// # Safety
 /// As for [`release_held`].
-/// Send `queue`'s messages now, in order, without ending its holds: for a
-/// thread about to end the process, or itself, inside a hold, whose queue
-/// would otherwise be lost (std's `std::os::seraph::log::send_held`).
-///
-/// # Safety
-///
-/// `ipc_buf` is null or the calling thread's registered IPC buffer page,
-/// as for [`release_held`].
-pub unsafe fn flush_held(queue: &mut HeldQueue, ipc_buf: *mut u64)
-{
-    // SAFETY: the caller's contract covers `ipc_buf`.
-    unsafe { send_held(queue, ipc_buf, Pace::Resend) };
-}
-
 unsafe fn send_held(queue: &mut HeldQueue, ipc_buf: *mut u64, pace: Pace)
 {
     let cap = BADGEED_CAP.load(Ordering::Acquire);
@@ -2407,17 +2444,37 @@ mod tests
     #[test]
     fn only_the_outermost_end_of_nested_holds_releases_the_queue()
     {
-        let mut queue = empty();
-        assert!(!queue.holding());
-        assert!(!queue.end(), "an end with no hold begun releases nothing");
-        queue.begin();
-        queue.begin();
-        assert!(queue.holding());
-        assert!(!queue.end(), "the inner end leaves the outer hold");
-        assert!(queue.holding());
-        assert!(queue.end(), "the outer end releases the queue");
-        assert!(!queue.holding());
-        assert!(!queue.end());
+        let mut state = HoldState::new();
+        assert!(!state.holding());
+        assert!(!state.end(), "an end with no hold begun releases nothing");
+        state.begin();
+        state.begin();
+        assert!(state.holding());
+        state.mark_queued();
+        assert!(!state.end(), "the inner end leaves the outer hold");
+        assert!(state.holding());
+        assert!(state.end(), "the outer end releases the queue");
+        assert!(!state.holding());
+        assert!(!state.end());
+        assert!(!state.take_pending(), "the release cleared the mark");
+    }
+
+    // Defect caught: every end of a hold that queued nothing reading and
+    // sending the empty queue, a cost on every turn of a server that takes a
+    // hold with its lock.
+    #[test]
+    fn an_outermost_end_with_nothing_queued_releases_nothing()
+    {
+        let mut state = HoldState::new();
+        state.begin();
+        assert!(!state.end());
+        state.begin();
+        state.mark_queued();
+        assert!(
+            state.take_pending(),
+            "a send inside the hold takes the mark"
+        );
+        assert!(!state.end(), "nothing is left to release");
     }
 
     // Defect caught: a full queue overwriting what it holds, or text queued
@@ -2464,8 +2521,9 @@ mod tests
     fn a_queue_dropped_with_messages_counts_their_lines_as_dropped()
     {
         let mut queue = empty();
-        queue.begin();
+        assert!(queue.is_empty());
         assert!(queue.push(&text(b"a\nb\n")));
+        assert!(!queue.is_empty());
         assert!(queue.push(&text(b"c\n")));
         let before = DROPPED.load(Ordering::Relaxed);
         drop(queue);

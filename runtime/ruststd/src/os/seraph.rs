@@ -2429,40 +2429,73 @@ pub mod log {
         /// The calling thread's held queue ([`hold`]): allocated at the
         /// thread's first hold and kept for its life. Dropped with the thread,
         /// it counts any lines still queued as dropped (`::log::HeldQueue`).
+        /// Its first read registers its destructor, which allocates, so only
+        /// [`hold`], and a log call while [`HOLD`] says the thread holds or
+        /// has queued lines, read it.
         // restore: none
         static HELD: RefCell<Option<Box<::log::HeldQueue>>> = const { RefCell::new(None) };
 
-        /// Whether the calling thread holds its lines: [`HELD`]'s queue is
-        /// read only when it does. `HELD`'s first read registers its
-        /// destructor, which allocates, so a log call on a thread that never
-        /// held, the heap's bootstrap failure and the allocation-failure
-        /// message included, must not reach it; this flag has no destructor.
+        /// The calling thread's holds, and whether its queue holds lines to
+        /// send (`::log::HoldState`). It has no destructor, so every log call
+        /// reads it at no cost, before the heap exists or after it failed
+        /// included.
         // restore: none
-        static HOLDING: Cell<bool> = const { Cell::new(false) };
+        static HOLD: Cell<::log::HoldState> = const { Cell::new(::log::HoldState::new()) };
+
+        /// Whether [`HELD`] holds the thread's queue: set by the first hold
+        /// whose allocation succeeded.
+        // restore: none
+        static HAS_QUEUE: Cell<bool> = const { Cell::new(false) };
     }
 
     /// The source of the calling thread's held queue that `_start` installs
     /// (`::log::install_hold_source`): runs `f` on the queue while the thread
-    /// holds its lines. `false`, `f` not run, on a thread that holds none, and
-    /// on one already inside a use of its queue: a panic while the queue is
-    /// being sent then sends its own lines at once.
+    /// holds its lines, and marks whether the queue holds lines to send after
+    /// it. `false`, `f` not run, on a thread that holds none, and on one
+    /// already inside a use of its queue: a panic while the queue is being
+    /// sent then sends its own lines at once.
     pub(crate) fn with_held(f: &mut dyn FnMut(&mut ::log::HeldQueue)) -> bool {
-        if !HOLDING.try_with(Cell::get).unwrap_or(false) {
+        let Ok(mut state) = HOLD.try_with(Cell::get) else {
+            return false;
+        };
+        if !state.holding() {
             return false;
         }
-        HELD.try_with(|held| {
-            let Ok(mut held) = held.try_borrow_mut() else {
-                return false;
-            };
-            match held.as_deref_mut() {
-                Some(queue) if queue.holding() => {
-                    f(queue);
-                    true
+        let used = HELD
+            .try_with(|held| {
+                let Ok(mut held) = held.try_borrow_mut() else {
+                    return false;
+                };
+                let Some(queue) = held.as_deref_mut() else {
+                    return false;
+                };
+                f(queue);
+                if queue.is_empty() {
+                    let _ = state.take_pending();
+                } else {
+                    state.mark_queued();
                 }
-                _ => false,
+                true
+            })
+            .unwrap_or(false);
+        if used {
+            let _ = HOLD.try_with(|hold| hold.set(state));
+        }
+        used
+    }
+
+    /// Send the calling thread's queue, which holds lines (`::log::release_held`).
+    fn release() {
+        let _ = HELD.try_with(|held| {
+            if let Ok(mut held) = held.try_borrow_mut()
+                && let Some(queue) = held.as_deref_mut()
+            {
+                // SAFETY: `current_ipc_buf` is null or this thread's
+                // registered IPC buffer page (`_start` and the spawn
+                // trampoline set it after registering).
+                unsafe { ::log::release_held(queue, current_ipc_buf()) };
             }
-        })
-        .unwrap_or(false)
+        });
     }
 
     /// The calling thread's hold of its log lines, from [`hold`] until it is
@@ -2470,7 +2503,7 @@ pub mod log {
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     #[must_use = "the lines are held only until the hold is dropped"]
     pub struct LogHold {
-        /// The hold was begun on the thread's queue, so its drop ends one.
+        /// The hold was begun, so its drop ends one.
         began: bool,
         /// A hold is the calling thread's: it is neither `Send` nor `Sync`.
         _thread: PhantomData<*const ()>,
@@ -2496,49 +2529,57 @@ pub mod log {
     /// ([`register_name`]) is never held.
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     pub fn hold() -> LogHold {
-        let began = HELD
-            .try_with(|held| {
-                let Ok(mut held) = held.try_borrow_mut() else {
-                    return false;
-                };
-                if held.is_none() {
-                    // SAFETY: all-zero bytes are an empty queue holding
-                    // nothing (`::log::HeldQueue`): every field is an
-                    // integer, a `bool` or a byte array. The queue is
-                    // allocated zeroed because it is too large to build on a
-                    // stack.
-                    *held = Box::<::log::HeldQueue>::try_new_zeroed()
-                        .ok()
-                        .map(|queue| unsafe { queue.assume_init() });
-                }
-                held.as_deref_mut().map(::log::HeldQueue::begin).is_some()
-            })
-            .unwrap_or(false);
-        if began {
-            let _ = HOLDING.try_with(|holding| holding.set(true));
+        let not_held = LogHold { began: false, _thread: PhantomData };
+        let Ok(mut state) = HOLD.try_with(Cell::get) else {
+            return not_held;
+        };
+        if !HAS_QUEUE.try_with(Cell::get).unwrap_or(false) {
+            let allocated = HELD
+                .try_with(|held| {
+                    let Ok(mut held) = held.try_borrow_mut() else {
+                        return false;
+                    };
+                    if held.is_none() {
+                        // SAFETY: all-zero bytes are an empty queue
+                        // (`::log::HeldQueue`): every field is an integer,
+                        // a `bool` or a byte array. The queue is allocated
+                        // zeroed because it is too large to build on a
+                        // stack.
+                        *held = Box::<::log::HeldQueue>::try_new_zeroed()
+                            .ok()
+                            .map(|queue| unsafe { queue.assume_init() });
+                    }
+                    held.is_some()
+                })
+                .unwrap_or(false);
+            if !allocated {
+                return not_held;
+            }
+            let _ = HAS_QUEUE.try_with(|has| has.set(true));
         }
-        LogHold { began, _thread: PhantomData }
+        state.begin();
+        let _ = HOLD.try_with(|hold| hold.set(state));
+        LogHold { began: true, _thread: PhantomData }
     }
 
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     impl Drop for LogHold {
         /// End the hold; the end of the outermost sends the thread's queue
-        /// (`::log::release_held`).
+        /// when it holds lines (`::log::release_held`).
         fn drop(&mut self) {
             if !self.began {
                 return;
             }
-            let _ = HELD.try_with(|held| {
-                if let Ok(mut held) = held.try_borrow_mut()
-                    && let Some(queue) = held.as_deref_mut()
-                {
-                    // SAFETY: `current_ipc_buf` is null or this thread's
-                    // registered IPC buffer page (`_start` and the spawn
-                    // trampoline set it after registering).
-                    unsafe { ::log::release_held(queue, current_ipc_buf()) };
-                    let _ = HOLDING.try_with(|holding| holding.set(queue.holding()));
-                }
-            });
+            let Ok(mut state) = HOLD.try_with(Cell::get) else {
+                return;
+            };
+            let send = state.end();
+            // The state is stored before the send: a log call the send makes
+            // is not held.
+            let _ = HOLD.try_with(|hold| hold.set(state));
+            if send {
+                release();
+            }
         }
     }
 
@@ -2550,19 +2591,14 @@ pub mod log {
     /// lines sends nothing.
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     pub fn send_held() {
-        if !HOLDING.try_with(Cell::get).unwrap_or(false) {
+        let Ok(mut state) = HOLD.try_with(Cell::get) else {
+            return;
+        };
+        if !state.take_pending() {
             return;
         }
-        let _ = HELD.try_with(|held| {
-            if let Ok(mut held) = held.try_borrow_mut()
-                && let Some(queue) = held.as_deref_mut()
-            {
-                // SAFETY: `current_ipc_buf` is null or this thread's
-                // registered IPC buffer page (`_start` and the spawn
-                // trampoline set it after registering).
-                unsafe { ::log::flush_held(queue, current_ipc_buf()) };
-            }
-        });
+        let _ = HOLD.try_with(|hold| hold.set(state));
+        release();
     }
 
     /// Return the cached badged SEND cap on the system log endpoint

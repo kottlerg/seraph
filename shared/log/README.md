@@ -53,7 +53,10 @@ and sends it again: crashd, the one caller, for its report blocks
 ([crashd operation](../../services/crashd/docs/operation.md) § Bounds).
 A thread may hold its lines (`HeldQueue`): while it does, a message it logs on the process's
 installed log cap is queued, at most `HELD_BYTES` bytes of them, and sent in order when its
-outermost hold ends (`release_held`). A message that does not fit is dropped and counted as a
+outermost hold ends (`release_held`). The thread counts its holds, and marks a queued message, in a
+small `HoldState` it keeps where every log call reads it at no cost, so a log call reads the queue
+only while the thread holds its lines, and the end of a hold that queued nothing sends nothing. A
+message that does not fit is dropped and counted as a
 refused one is. A panic's message (`write_bytes_once`) is never queued: the queue goes before it.
 std's `_start` installs the source of the calling thread's queue (`install_hold_source`), and
 `std::os::seraph::log::hold` takes a hold. A hold serves the rule that a server makes no log call

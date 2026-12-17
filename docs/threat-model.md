@@ -1072,8 +1072,8 @@ servers of a session's endpoints execute as built.
   namespace by path, never from a capability a caller hands it; only `/apps/<identifier>` trees pass
   down a job, each named by its session path and accepted only when the launcher's view holds it,
   the child receiving the view service's own node of the session's verified app, and a job badge's
-  resolve answers a process the trees of the apps of the commands its view holds and of their
-  interpreters, besides those its `/apps` lists
+  resolve answers a process the trees of the apps of the commands its view holds and of the
+  interpreters of the entries it resolves, besides those its `/apps` lists
   ([services/viewd/docs/ipc-interface.md](../services/viewd/docs/ipc-interface.md) § Resolving on a
   job badge); `/temp` and `/runtime` never pass across an app boundary; an app's own settings,
   container and groups lie under its root pin and are held only by its own entries' declarations, a

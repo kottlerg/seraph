@@ -8,15 +8,14 @@
 //! view of a process an app's entry made below that root
 //! (`procmgr_labels::INSTALL_VIEW`;
 //! services/procmgr/docs/ipc-interface.md § Label 49 and § Label 50). The
-//! rounds' state and checks are `process_table::view`'s; this module reads
-//! the handles the requests carry and moves their caps.
+//! mint's checks and the rounds' state and checks are `process_table::view`'s;
+//! this module reads the handles the requests carry and moves their caps.
 
 use crate::ProcmgrCtx;
 use crate::process::CapGuard;
 use ipc::badge::{Badge, Rights};
 use ipc::procmgr_labels::{
-    InstallRound, JOB_CONTROL_HANDLE, LAUNCHER_HANDLE, LAUNCHER_RIGHT_DESTROY, PROCESS_HANDLE,
-    VIEW_INSTALLER,
+    InstallRound, JOB_CONTROL_HANDLE, LAUNCHER_HANDLE, PROCESS_HANDLE, VIEW_INSTALLER,
 };
 use ipc::serve::Reply;
 use ipc::{IpcMessage, procmgr_errors};
@@ -39,10 +38,10 @@ pub(crate) fn handle_badge(ctx: &ProcmgrCtx, cap: u64) -> Option<Badge>
 /// root. cap[0] is deleted whatever the outcome.
 ///
 /// Refusals: `INVALID_ARGUMENT` for a cap that is no handle on procmgr's
-/// endpoint; `UNAUTHORIZED` for a handle of another kind, or a launcher
-/// without `LAUNCHER_RIGHT_DESTROY`; `INVALID_BADGE` for a root that has
-/// ended or that a destroy has begun on; `OUT_OF_MEMORY` when the derive
-/// fails.
+/// endpoint; then the table's checks (`ProcessTable::installer_root`):
+/// `UNAUTHORIZED` for a handle of another kind, or a launcher without
+/// `LAUNCHER_RIGHT_DESTROY`, `INVALID_BADGE` for a root that has ended or
+/// that a destroy has begun on; `OUT_OF_MEMORY` when the derive fails.
 pub fn handle_mint_view_installer(req: &IpcMessage, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let handle = CapGuard::new(req.caps().first().copied().unwrap_or(0));
@@ -63,23 +62,7 @@ pub fn handle_mint_view_installer(req: &IpcMessage, ctx: &ProcmgrCtx, reply: &mu
 fn mint(ctx: &ProcmgrCtx, handle: u64) -> Result<u64, u64>
 {
     let badge = handle_badge(ctx, handle).ok_or(procmgr_errors::INVALID_ARGUMENT)?;
-    let destroys = badge.kind() == PROCESS_HANDLE
-        || (badge.kind() == LAUNCHER_HANDLE && badge.rights().contains(LAUNCHER_RIGHT_DESTROY));
-    if !destroys
-    {
-        return Err(procmgr_errors::UNAUTHORIZED);
-    }
-    let root = badge.identity();
-    let live = ctx
-        .tables
-        .lock()
-        .table
-        .find_by_badge(root)
-        .is_some_and(|entry| !entry.doomed);
-    if !live
-    {
-        return Err(procmgr_errors::INVALID_BADGE);
-    }
+    let root = ctx.tables.lock().table.installer_root(badge)?;
     let installer =
         Badge::new(VIEW_INSTALLER, Rights::NONE, root).ok_or(procmgr_errors::INVALID_BADGE)?;
     syscall::cap_derive_badge(

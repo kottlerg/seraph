@@ -198,10 +198,11 @@ forwards its `/scratch` to, read and write ([launch.md](launch.md) § The launch
   tree (§ Trees, Ids). It then deletes the job's charge handle and drops the cap the view held
   for the job's `/scratch`. A cap on a node of the tree answers not found from then on, in every
   process that holds one, and a walk to the `/scratch` of a view of the job finds it absent.
-- **Its id.** A job tree id is reused by later jobs. Each id keeps the next generation of each
-  slot an ended tree of it took, at most `TREE_NODES` slots of two bytes in the view service's
-  heap; an id whose slots are all spent, or whose generations could not be kept, is not used
-  again.
+- **Its id.** A job tree id is reused by later jobs. Each id keeps the next generation of each slot
+  an ended tree of it took, two bytes a slot in the view service's heap, charged to the session's
+  services node: at most `viewd_tmpfs::NODES_MAX` (65536) slots, 128 KiB an id, since a tree holds
+  `TREE_NODES` nodes at once but never takes again a slot whose generations it spent. An id whose
+  slots are all spent, or whose generations could not be kept, is not used again.
 
 ---
 

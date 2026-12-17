@@ -967,7 +967,8 @@ After the eleven runs the phase returns, and svctest's runner logs `phase=thread
 ## view
 
 The program of the programs set's launch apps (`test.seraph.asks.*`, `xtask/src/apps/test_sets.rs`
-`REQUESTERS`), which usertest launches through the view service's `LAUNCH_VIEW`
+`REQUESTERS`, and the apps any caller may launch, `test.seraph.nested` and
+`test.seraph.nested.files`), which usertest launches through the view service's `LAUNCH_VIEW`
 ([services/viewd/docs/ipc-interface.md](../../viewd/docs/ipc-interface.md) § `LAUNCH_VIEW`). The
 child runs with the launch view the service installed, and checks that view. Source: `src/view.rs`.
 
@@ -988,6 +989,11 @@ Each argument after `program-modes view` is one check:
 | `same:<a>:<b>` | `<a>` and `<b>` list the same names, and when `<a>/launch-probe` can be created, it reads back equal at `<b>/launch-probe` and is removed: one directory at two names |
 | `cwd:<dir>` | `<dir>/launch-probe` is created and reads back equal at `launch-probe`, a path relative to the working directory, then is removed |
 | `here:<dir>` | `read_dir(<dir>)` lists at least one name, and `metadata(<name>)` of each, a path relative to the working directory, succeeds: the working directory is `<dir>`, for one that takes no file |
+| `reads:<file>` | `read(<file>)` succeeds and returns at least one byte |
+| `env:<key>=<value>` | `std::env::var(<key>)` is `<value>`; `env:<key>`, with no `=`, that `<key>` is not set |
+| `exe:<path>` | `std::env::current_exe()` is `<path>` |
+| `pwd:<path>` | `std::env::current_dir()` is `<path>` |
+| `spawn:<outcome>:<cwd>:<path>` | `std::process::Command::new(<path>)` with the arguments that follow up to a lone `;` or the last argument, in the working directory `<cwd>` (`-` names none, so the spawner's own passes), run to its exit: `ok` when the child exits 0, or `notfound`, `denied`, `unsupported` or `invalid` when the spawn fails with `NotFound`, `PermissionDenied`, `Unsupported` or `InvalidInput`. The child's arguments are not checks of this run; a `program-modes view` child runs its own |
 
 It runs every check and writes one line on stderr for each that fails, `program-modes view:
 <check>: <reason>`.
@@ -1002,9 +1008,10 @@ It runs every check and writes one line on stderr for each that fails, `program-
 
 ### Driven By
 
-usertest's launch checks (`programs/usertest/src/launch.rs`), which create each launch app's entry
-with its checks as the arguments, have the view service install the child's launch view, and start
-it ([programs/usertest/README.md](../../../programs/usertest/README.md) § Launch views).
+usertest's launch and spawn checks (`programs/usertest/src/launch.rs`, `src/spawn.rs`), which create
+each launch app's entry with its checks as the arguments, have the view service install the child's
+launch view, and start it ([programs/usertest/README.md](../../../programs/usertest/README.md)
+§ Launch views, § Spawns).
 
 ---
 

@@ -40,7 +40,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | `/programs` removed (§ Today, § Session view) | #2151 |
 | Spaces, and machine-profile and space owners found and recorded in the owner registry (§ Owners) | #2156 |
 | A launched job's own `/scratch` (§ Session view, § Launch view) | #2144 |
-| The compatibility variables (§ Compatibility mapping) | #2152 |
 | `/unattended` (§ Owners, § Session view) | #2171 (v0.5.0) |
 | Accounts as owners (§ Owners) | #2170 (v0.5.0) |
 | An owner's `trust/`, store and set (§ Owners) | #2172 (v0.5.0) |
@@ -85,7 +84,8 @@ Owners). A launch view (§ Launch view) is composed for each child a leader's jo
 `/apps`, the entries granted, `/self`, the app's own settings, container and groups as its entry
 declares, the `/apps` trees its launcher passes, the working directory the launch names, and `/tmp`
 as `/temp` at a second name, and no `/scratch`; no app exists outside the test sets of a
-services-layer or test image ([Testing](testing.md) § Sysroot layout).
+services-layer or test image ([Testing](testing.md) § Sysroot layout). ruststd sets the
+compatibility variables in an app's process (§ Compatibility mapping).
 
 | Today | Moves to | Issue |
 |---|---|---|
@@ -263,7 +263,7 @@ intent for #153, v0.6.0).
 ## Compatibility mapping
 
 A language runtime sets each variable only when it is absent, from what the process's view holds
-([runtime/ruststd/README.md](../runtime/ruststd/README.md)):
+([runtime/ruststd/README.md](../runtime/ruststd/README.md) § Compatibility variables):
 
 | Variable | Value |
 |---|---|
@@ -274,10 +274,11 @@ A language runtime sets each variable only when it is absent, from what the proc
 | `XDG_CONFIG_HOME` | `/settings/common` for a process that holds it; else `/self/settings` when the manifest declares `settings`; else `/self/state/config`; else `/scratch/config` |
 | `XDG_DATA_HOME` | `/self/state`; else `/scratch` |
 | `XDG_CACHE_HOME` | `/self/cache`; else `/scratch` |
-| `PKG_CONFIG_PATH`, `CMAKE_PREFIX_PATH`, `CPATH`, `LIBRARY_PATH` | computed from the `/apps/<identifier>` trees the process holds other than its own |
+| `PKG_CONFIG_PATH`, `CMAKE_PREFIX_PATH`, `CPATH`, `LIBRARY_PATH` | for each `/apps/<identifier>` tree the process holds other than its own, `:`-joined: its `/lib/pkgconfig`, the tree itself, its `/include` and its `/lib`, in that order of the variables; unset when it holds none |
 
-The "else" values apply to an entry with no container (`/scratch`) or no settings declaration. The
-computed values are dropped at a spawn across an app boundary.
+The "else" values apply to an entry with no container (`/scratch`) or no settings declaration. At a
+spawn across an app boundary each value the runtime set and the program has not changed is dropped,
+so the child computes its own from its own view.
 
 libc's compatibility work (design intent for #2177, v0.7.0) adds:
 

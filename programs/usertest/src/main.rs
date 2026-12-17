@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 mod inherit;
 mod launch;
+mod spawn;
 mod tmpfs;
 
 use usertest::{

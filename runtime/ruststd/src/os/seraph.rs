@@ -959,16 +959,78 @@ fn take_named_rounds(creator: u64) {
     }
 }
 
-/// The capability the creator gave this process under `name` in its named
-/// rounds, which `_start` takes before `main`
+/// The capability this process was given under `name`: by its creator in
+/// its named rounds, which `_start` takes before `main`, or else by the
+/// view installer in its granted table, which `ProcessInfo` holds
 /// (runtime/ruststd/README.md § Bootstrap caps). The capability stays the
 /// runtime's entry: a caller that deletes it, or moves it away, leaves the
-/// name naming an empty slot. `None` when no round named it, the process's
-/// creator serves no named rounds, or the rounds failed.
+/// name naming an empty slot. `None` when neither names it: no round named
+/// it, the process's creator serves no named rounds or the rounds failed, and
+/// no view installer granted it. Nothing of either reaches a child the
+/// process spawns unless the process passes it.
 #[must_use]
 #[stable(feature = "seraph_ext", since = "1.0.0")]
 pub fn bootstrap_cap(name: &str) -> Option<u64> {
-    BOOTSTRAP_NAMES.lock().unwrap_or_else(|p| p.into_inner()).get(name.as_bytes())
+    let named = BOOTSTRAP_NAMES.lock().unwrap_or_else(|p| p.into_inner()).get(name.as_bytes());
+    named.or_else(|| process_info()?.granted_cap(name.as_bytes()))
+}
+
+/// This process's `ProcessInfo` page, once `_start` has recorded its address
+/// ([`process_info_va`]); `None` before.
+pub(crate) fn process_info() -> Option<&'static process_abi::ProcessInfo> {
+    let va = process_info_va();
+    // SAFETY: a non-zero `PROCESS_INFO_VA` is the address of this process's
+    // `ProcessInfo` page, which `_start` (or a restore's entry) recorded and
+    // which stays mapped read-only for the process's lifetime.
+    (va != 0).then(|| unsafe { process_info_ref(va) })
+}
+
+/// The identifier of the app whose entry made this process, as procmgr
+/// recorded it (`QUERY_IDENTITY`, `IDENTITY_OF_APP`), once an answer was
+/// definite: `Some(None)` in a process no app's entry made.
+// restore: none
+static OWN_APP: crate::sync::OnceLock<Option<String>> = crate::sync::OnceLock::new();
+
+/// The identifier of the app whose entry made this process, the name of its
+/// tree at `/apps/<identifier>` in its view; `None` in a process no app's
+/// entry made, which holds no bundle, or while procmgr does not answer, which
+/// the next call asks again. A program of the process's own app (an own
+/// program) is recorded under the app's identifier too.
+pub(crate) fn own_app_identifier() -> Option<&'static str> {
+    if let Some(known) = OWN_APP.get() {
+        return known.as_deref();
+    }
+    let answer = (|| -> Result<Option<String>, ()> {
+        if process_info().ok_or(())?.bundle_cap == 0 {
+            return Ok(None);
+        }
+        let procmgr = try_startup_info().ok_or(())?.procmgr_endpoint;
+        let ipc_buf = current_ipc_buf();
+        if procmgr == 0 || ipc_buf.is_null() {
+            return Err(());
+        }
+        let query = ::ipc::IpcMessage::builder(::ipc::procmgr_labels::QUERY_IDENTITY)
+            .word(0, ::ipc::procmgr_labels::IDENTITY_OF_APP)
+            .build();
+        // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+        let reply = unsafe { deadline_call(procmgr, &query, ipc_buf) }.map_err(|_| ())?;
+        for &cap in reply.caps() {
+            let _ = syscall::cap_delete(cap);
+        }
+        if reply.label != ::ipc::procmgr_errors::SUCCESS {
+            return Err(());
+        }
+        match ::ipc::procmgr_labels::IdentityAnswer::decode(&reply).ok_or(())? {
+            ::ipc::procmgr_labels::IdentityAnswer::Recorded(record) => {
+                String::from_utf8(record.identifier.to_vec()).map(Some).map_err(|_| ())
+            }
+            ::ipc::procmgr_labels::IdentityAnswer::Unrecorded => Ok(None),
+        }
+    })();
+    match answer {
+        Ok(known) => OWN_APP.get_or_init(|| known).as_deref(),
+        Err(()) => None,
+    }
 }
 
 // Force the linker to keep `_start` in the final binary even when the std

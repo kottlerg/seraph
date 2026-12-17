@@ -407,9 +407,9 @@ view service's `INIT` replies as the leader's (§ The leader's root below). Laun
 job, `/self`, the declarations and the view service's working-directory rule; a working directory
 under `/scratch`, passed only within the job, is design intent, built by
 [#2144](https://github.com/kottlerg/seraph/issues/2144); the same-app child under its creator's
-view is built (`INHERIT_VIEW`), and the runtime's canonicalisation of one under `/self` is built by
-[#2152](https://github.com/kottlerg/seraph/issues/2152). Designation stays design intent for
-[#153](https://github.com/kottlerg/seraph/issues/153) (v0.6.0).
+view is built (`INHERIT_VIEW`), as is the runtime's canonicalisation of one under `/self`
+([runtime/ruststd/README.md](../runtime/ruststd/README.md) § Working directory). Designation stays
+design intent for [#153](https://github.com/kottlerg/seraph/issues/153) (v0.6.0).
 
 Each session's namespace is composed by its view service, a namespace server sessiond starts for
 the session ([session-supervision.md](session-supervision.md) § A session's services). The names a

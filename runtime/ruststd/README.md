@@ -27,7 +27,9 @@ rather than `restricted_std`-gated. Downstream seraph bins therefore consume
 ruststd/
 ├── README.md
 ├── argv-env/                   # `ruststd-argv-env` crate: pure, host-tested argv/env
-│   └── src/lib.rs              #   blob parsers and the spawner's window fill; also a
+│   └── src/                    #   blob parsers and the spawner's window fill (lib.rs), and
+│                               #   an app's spawn routes, working-directory names and
+│                               #   compatibility variables (app.rs); also a
 │                               #   rustc-dep-of-std dep of overlaid std
 ├── death-queues/               # `ruststd-death-queues` crate: pure, host-tested death-queue
 │   └── src/                    #   growth policy and thread-reaper slot registry; a
@@ -601,9 +603,9 @@ a closed handle ([procmgr's IPC interface](../../services/procmgr/docs/ipc-inter
 55: `READ_MEMBER`).
 
 procmgr serves one request of a process at a time among those that wait on a server the process
-chose: its verified reads, its spawns (`CREATE_FROM_FILE`) and the checkpoints it takes
-(`CHECKPOINT`, counted under the process the handle names), so one process's concurrent reads and
-spawns are served one after another. procmgr refuses such a request `BUSY` while another of the
+chose: its verified reads, its spawns (`CREATE_FROM_FILE`, `CREATE_FROM_APP`) and the checkpoints it
+takes (`CHECKPOINT`, counted under the process the handle names), so one process's concurrent reads
+and spawns are served one after another. procmgr refuses such a request `BUSY` while another of the
 process's, or of its process tree's, is in flight, or while as many as procmgr serves at once are
 (one fewer for a process that is not a fatal service: the last place is kept for the fatal services,
 and the free places go to the trees refused earlier, oldest first), and hands back its capabilities
@@ -703,6 +705,68 @@ frame-write phases assert on it.
 
 ---
 
+## Spawning
+
+`Command::spawn` creates its child by where the program's path lies
+(`argv_env::app::classify`), for a spawner whose own app is the one procmgr recorded for it
+(`QUERY_IDENTITY`, `IDENTITY_OF_APP`, asked once and kept), none in a process no app's entry
+made:
+
+| Path | Created by | The child's view |
+|---|---|---|
+| `/apps/<own id>/<p>`, or its alias `/self/bundle/<p>` | `CREATE_FROM_APP` with `CREATE_APP_OWN_PROGRAM`, from a copy of the spawner's bundle | The spawner's own, by `INHERIT_VIEW` on its job badge |
+| `/apps/<identifier>/<exec>` of another app | `CREATE_FROM_APP` of the entry whose executable `<exec>` is, which the job badge resolves within its view (`RESOLVE_APP` by executable path) | A launch into the job, `LAUNCH_VIEW` naming no path and granting the entry's own path asks (`LAUNCH_ASKS`) from what the spawner's view holds |
+| `/commands/<name>` | `CREATE_FROM_APP` of the entry `RESOLVE_COMMAND` names on the job badge | As for another app's entry |
+| Any other path | `CREATE_FROM_FILE` of the file walked from the spawner's root (§ Namespace capabilities) | The spawner's namespace (`CONFIGURE_NAMESPACE`) |
+
+The job badge is the `viewd.job` capability of the process's granted table (§ Bootstrap caps), which
+the view service gives each process it installs a view for
+([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md)). A spawner that holds none (a
+session's leader, a service) is refused `Unsupported` for an `/apps` or a `/commands` path: a
+leader chooses each job's ceiling, so it launches through the view service itself. A bare name with
+no `/` is looked up in each absolute directory of `PATH`, the `Command`'s when it sets one,
+otherwise the process's, in order; the first that does not answer `NotFound` is the one spawned.
+A path under `/apps` or `/commands` with an empty, `.` or `..` component takes the file route.
+
+A launch the view service refers to the job's leader, a path or an ask beyond the job's ceiling,
+installs nothing; std hands the view service a signal with `TICKET`, waits for the ticket's end for
+twice `REFERRAL_TIMEOUT_MS` at most, reads it, and fails the spawn with `PermissionDenied`, since a
+referral ends refused or timed out
+([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § Referrals).
+
+An app's child takes no capability the spawner did not grant: `CommandExt::namespace_cap`,
+`cwd_dir_cap`, `bootstrap_caps`, a restore and a pinned child are refused `InvalidInput` on an
+app's route before anything is created, since the view service builds the child's namespace and its
+creator rounds are its own. The view service's refusals map to `io::ErrorKind`: `NOT_FOUND` and
+`CWD_ABSENT` to `NotFound`; `NOT_ASKED`, `NOT_IN_VIEW`, `NOT_DECLARED`, `NOT_ADMITTED`,
+`LEADER_ONLY`, `NOT_INHERITABLE` and a referral's end to `PermissionDenied`; `LIMIT` and
+`REFERRALS_FULL` to `QuotaExceeded`; `INVALID_ARGUMENT`, `CWD_REFUSED` and `EXEC_AMBIGUOUS` to
+`InvalidInput`; `MANIFEST_REFUSED` to `InvalidData`; `OUT_OF_MEMORY` to `OutOfMemory`. A refusal
+after the create destroys the created child, which never starts.
+
+### Working directory
+
+Every spawn of an app's child names its working directory to the view service by its path in the
+session namespace: the `Command::cwd` path, else the spawner's recorded one
+(`std::env::current_dir`) when it is absolute. One under `/self` is named by its session name first
+(`argv_env::app::write_canonical_cwd`), since the view service refuses a path under `/self`:
+`/self/bundle` is `/apps/<own id>`, `/self/settings` `/settings/<own id>`, `/self/state` and
+`/self/cache` `/containers/<own id>/state` and `/containers/<own id>/cache`. The view service walks
+the path in the child's view: a path the view holds is the child's working directory, and one it
+does not is refused `CWD_ABSENT`, `NotFound` here, with nothing started. std never substitutes
+another directory. The child's `PWD` is the path named, so its `std::env::current_dir` answers it. A
+spawner with no recorded path names none, and the child has no working directory.
+
+### The own app's files
+
+An app's process reads its own app's files at `/apps/<own id>`, the one name of its tree in the
+session, and at the alias `/self/bundle`, where the view service places procmgr's `bundle` slot.
+`std::env::current_exe` is `/apps/<identifier>/<path>`, the app and seal path procmgr records in
+`ProcessInfo` for the executable it loaded (`exec_name`), the interpreter's for an interpreted
+entry; it is `Unsupported` in a process no app's entry made.
+
+---
+
 ## Child process handles
 
 `std::os::seraph::process::ChildExt::process_handle` returns a spawned child's
@@ -748,11 +812,14 @@ finds by name rather than by position, as sessiond serves each session's leader.
 cap[1] serves `CREATOR_ROUNDS_OWN`, the program's own rounds, which std leaves to the program.
 `_start` drains the named rounds before `main`, with `ipc::bootstrap::request_named`, into a table
 of `BOOTSTRAP_NAMES_MAX` entries in std's data, so they are found from `main`'s first line with
-`std::os::seraph::bootstrap_cap(name)`. An entry past the table's room, or under a name it holds
-already, is deleted on arrival. A failed round deletes every cap the rounds gave, and is logged;
-`main` runs without them. The capabilities stay the table's: a caller that deletes or moves one
-leaves its name naming an empty slot. The restore entry clears the table, since its slots are the
-captured process's and a restore takes no rounds.
+`std::os::seraph::bootstrap_cap(name)`. A name no round gave is looked up in the granted table
+the view service's `INSTALL_VIEW` wrote to `ProcessInfo` (`ProcessInfo::granted_cap`), where an
+app's process finds `viewd.job` (§ Spawning); no capability is inherited from a leader by default.
+An entry past the table's room, or under a name it holds already, is deleted on arrival. A failed
+round deletes every cap the rounds gave, and is logged; `main` runs without them. The capabilities
+stay the table's: a caller that deletes or moves one leaves its name naming an empty slot. The
+restore entry clears the table, since its slots are the captured process's and a restore takes no
+rounds.
 
 ### Serving from a spawn
 
@@ -810,7 +877,7 @@ with neither, the grants stay charged to the interface until it exits.
 ## argv and env
 
 `Command::spawn` packs the child's argv and env into a Memory cap the spawner funds and
-`CREATE_FROM_FILE` transfers with `CREATE_ARGV_ENV`
+`CREATE_FROM_FILE` or `CREATE_FROM_APP` (§ Spawning) transfers with `CREATE_ARGV_ENV`
 ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md#label-1-create_process)
 § Label 1, **argv and env**). `std::os::seraph::process::ArgvEnvCap` builds that cap and its
 header for any sender of a raw create request (svcmgr's launch and restart, sessiond's leaders,
@@ -823,6 +890,35 @@ and env together exceed `process_abi::ARGV_ENV_MAX_BYTES` or memmgr refuses the 
 they fill. In the child, `_start` reads both blobs from the argv/env region after the
 `ProcessInfo` page ([abi/process-abi/README.md](../../abi/process-abi/README.md) § argv / env
 region), confined to that region by `argv_env::blob_span`.
+
+---
+
+## Compatibility variables
+
+In a process an app's entry made, std sets the compatibility variables of
+[docs/filesystem-layout.md](../../docs/filesystem-layout.md) § Compatibility mapping when it first
+reads the environment, each only when the environment the spawner passed does not hold it, from
+what the process's view holds (`argv_env::app::fixed_value`):
+
+| Variable | Value |
+|---|---|
+| `PATH` | `/commands` |
+| `TMPDIR` | `/scratch` |
+| `HOME` | `/files` when the view holds `/files` (granted by `files` or `namespace`); else `/self/state`, or `/scratch` for an entry with no container |
+| `XDG_RUNTIME_DIR` | `/runtime` when the view holds it (`runtime` or `namespace`); unset otherwise |
+| `XDG_CONFIG_HOME` | `/settings/common` when the view holds it (`home` or `namespace`); else `/self/settings` when the manifest declares `settings`; else `/self/state/config`, or `/scratch/config` with no container |
+| `XDG_DATA_HOME` | `/self/state`, or `/scratch` with no container |
+| `XDG_CACHE_HOME` | `/self/cache`, or `/scratch` with no container |
+| `PKG_CONFIG_PATH`, `CMAKE_PREFIX_PATH`, `CPATH`, `LIBRARY_PATH` | For each `/apps/<identifier>` tree the view holds other than its own, in the order `/apps` lists them, `/apps/<identifier>` and the subpath the mapping states, joined by `:`; unset when it holds none |
+
+A node is held when a walk from the process's root reaches it. A process no app's entry made (a
+service, a session's leader, a program) is given none, since the mapping describes an app's view.
+
+A spawn across an app boundary (another app's entry, a command) drops from the child's environment
+each value std set that still holds the value it set and that the `Command` did not set, so the
+child computes its own from its own view (`argv_env::app::dropped_across_apps`); a value the program
+changed is the program's and passes. A same-app child shares the spawner's view and inherits the
+values as they are.
 
 ---
 
@@ -1288,7 +1384,9 @@ primitives.
 | [docs/fault-handling.md](../../docs/fault-handling.md) | Pager fault reply: `FAULT_REPLY_FORWARD` declines an unregistered guard-page fault, which the exception handler declines in turn, killing the faulting thread as an unhandled fault |
 | [docs/capability-model.md](../../docs/capability-model.md) | "Kill process" pattern: a terminal fault on any thread tears down the whole process |
 | [services/memmgr/docs/ipc-interface.md](../../services/memmgr/docs/ipc-interface.md) | Wire shape of `REQUEST_MEMORY_CAPS`/`RELEASE_MEMORY_CAPS`, `REGISTER_REGION`/`UNREGISTER_REGION` |
-| [services/procmgr/docs/ipc-interface.md](../../services/procmgr/docs/ipc-interface.md) | `REGISTER_THREAD`, which each spawned thread sends, and the `CREATE_FROM_FILE` a spawn sends |
+| [services/procmgr/docs/ipc-interface.md](../../services/procmgr/docs/ipc-interface.md) | `REGISTER_THREAD`, which each spawned thread sends, and the `CREATE_FROM_FILE` and `CREATE_FROM_APP` a spawn sends |
+| [services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) | The job badge's resolves, `LAUNCH_VIEW` and `INHERIT_VIEW` an app's spawn sends, and referrals |
+| [docs/filesystem-layout.md](../../docs/filesystem-layout.md) | The compatibility mapping std's compatibility variables follow |
 | [abi/process-abi/README.md](../../abi/process-abi/README.md) | `ProcessInfo` layout and version gating |
 | [shared/process-layout/README.md](../../shared/process-layout/README.md) | The stack reservation below every main-thread stack top; `main_stack_growth` |
 

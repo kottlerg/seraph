@@ -1,0 +1,4 @@
+Cleader = program /a
+preset = server
+start = boot
+trust = machine system

@@ -123,15 +123,16 @@ it posts `HANGUP_CODE` to the leader through procmgr's `INTERRUPT`, and ends the
 profile's `hangup_grace` has passed.
 
 Where image policy admits provisioning statements (its `machine-config` line,
-[docs/configuration.md](docs/configuration.md) § Image policy), each session's open first opens
+[docs/configuration.md](docs/configuration.md) § Image policy), each session whose profile's
+`trust` rule names the machine scope (§ Image profiles of that document) first opens
 the statement under `/data/machine/config` with procmgr's `OPEN_INDEX` and builds the session's
 process tree's anchor set from its machine trust directory with `TRUST_EXTEND`, charged to the
 session's node (`src/trust.rs`); the tree creator its reply carries is the creator of the session's
 view service and leader, and sessiond releases it at the session's end. It holds the statement open
 until the view service answers `INIT`, at most `INDEX_HANDLES_PER_PROCESS` (2) opens at once, a
 third waiting for one to close, and raises the machine-set mark to the `sequence` the answer
-carries. A refused statement or `TRUST_EXTEND` is logged, and the session runs on the session
-creator with the image's sets alone
+carries. A session whose rule excludes the machine scope opens no statement. A refused statement or
+`TRUST_EXTEND` is logged, and the session runs on the session creator with the image's sets alone
 ([docs/session-supervision.md](../../docs/session-supervision.md) § The machine scope).
 
 Each session has a view service of its own ([services/viewd/README.md](../viewd/README.md);

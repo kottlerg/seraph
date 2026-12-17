@@ -197,6 +197,14 @@ the authority for them, on `shared/svc-grammar`'s line grammar; each field's mea
   that hold test features only, the test profile, in test images, led by usertest, and the services
   layer's profiles, in services-layer images, led by the `leader` fixture
   ([Testing](testing.md#harnesses-in-sessions) § Harnesses in sessions).
+- **Trust.** A profile's `trust` rule names the trust scopes its launches accept
+  ([Signing](signing.md) § Showing scope): all three in an interactive profile by default, system
+  and machine in a server profile. The rule names the system scope always: the boot store verifies
+  every process of every tree, so no tree is built without it, and a rule that left it out could
+  be enforced by the view service alone. sessiond gives a session's tree the machine scope only
+  when the rule names it (§ The machine scope), and the session's view service composes no app
+  whose root the tree does not hold, so such an app is absent from `/apps` and `/commands` and is
+  not launched.
 
 ---
 
@@ -347,8 +355,10 @@ node, to which the set is charged. sessiond creates the session's view service a
 program or an app, on the tree creator `TRUST_EXTEND` replies, so each process of the tree verifies
 apps against the boot store with the set; the other session-creator requests (`CONFIGURE_TREE`, the
 view installer) stay on the session creator. It keeps the tree creator for the session's life and
-releases it (`RELEASE_TREE_CREATOR`) at the session's end. Every session is given the machine
-directory; the profile rule that withholds a scope is #2148's.
+releases it (`RELEASE_TREE_CREATOR`) at the session's end. A session whose profile's `trust` rule
+excludes the machine scope (§ Profiles) is given no machine directory: sessiond opens no statement
+for it, asks no `TRUST_EXTEND` and passes its view service no machine set, so its tree holds no
+machine root and reads nothing of the statement.
 
 sessiond passes the view service the handle in `INIT`, with the highest machine-set `sequence` a
 view service has reported this boot, and closes the handle once `INIT` is answered. The view

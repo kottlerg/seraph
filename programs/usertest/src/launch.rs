@@ -646,7 +646,46 @@ fn launch_and_run(
         let verdict = second_launch(resolver, job, launch);
         *failed = failed.saturating_add(report("launch: a job's second leader launch", verdict));
     }
+    if launch.identifier == SCOPED
+    {
+        let verdict = system_root(handle, launch.identifier);
+        *failed = failed.saturating_add(report("launch: a launched app's root scope", verdict));
+    }
     run(handle)
+}
+
+/// The launch whose child's identity [`system_root`] checks.
+const SCOPED: &str = "test.seraph.asks.none";
+
+/// `QUERY_IDENTITY` of the launched child `handle` names, created from the
+/// app `identifier` of the programs set, which the build root seals: procmgr
+/// answers its record with the system scope, the boot store's, and the
+/// root's label (services/procmgr/docs/ipc-interface.md § Label 40:
+/// `QUERY_IDENTITY`).
+fn system_root(handle: u64, identifier: &str) -> Result<(), String>
+{
+    let query = IpcMessage::builder(procmgr_labels::QUERY_IDENTITY)
+        .word(0, procmgr_labels::IDENTITY_OF_APP)
+        .build();
+    let reply = ipc_call(handle, &query, "QUERY_IDENTITY")?;
+    delete_caps(&reply);
+    if reply.label != procmgr_errors::SUCCESS
+    {
+        return Err(format!("QUERY_IDENTITY replied {:#x}", reply.label));
+    }
+    match procmgr_labels::IdentityAnswer::decode(&reply)
+    {
+        Some(procmgr_labels::IdentityAnswer::Recorded(record))
+            if record.identifier == identifier.as_bytes()
+                && record.root.scope == procmgr_labels::TRUST_SCOPE_SYSTEM
+                && !record.root.label.is_empty() =>
+        {
+            Ok(())
+        }
+        answer => Err(format!(
+            "QUERY_IDENTITY answered {answer:?}, not {identifier} under a system root"
+        )),
+    }
 }
 
 /// Create a second child of `launch`'s entry and launch it into `job`, whose

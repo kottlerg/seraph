@@ -62,8 +62,9 @@ procmgr/
 │   ├── image_cache.rs          # The shared image objects, the image store, attachment
 │   ├── app_read.rs             # READ_APP_FILE: an app's seal and a file it lists, read
 │   │                           #   from the directory the sender passes, the seal cache
-│   ├── app_create.rs           # CREATE_FROM_APP and QUERY_IDENTITY: an entry's
-│   │                           #   executable read through its seal, the interpreter
+│   ├── app_create.rs           # CREATE_FROM_APP, QUERY_IDENTITY and QUERY_ROOT: an
+│   │                           #   entry's executable read through its seal, the
+│   │                           #   interpreter, a root's scope in the sender's tree
 │   ├── snapshot.rs             # SNAPSHOT: the held capture, the image it names, the
 │   │                           #   account's grants, the seal
 │   ├── job_control.rs          # STOP, CONTINUE, STOP_SELF, OBSERVE, INTERRUPT,
@@ -128,14 +129,17 @@ procmgr/
   (`CREATE_FROM_APP`): verify the seal in the app role under the root pin,
   identifier and seal hash the creator passes, check the entry's executable,
   or its interpreter's, against its line, and record the app's identity on
-  the child, which `QUERY_IDENTITY` answers. The creator gets a launcher
+  the child, which `QUERY_IDENTITY` answers with the scope the child's tree
+  gives its root and the root's label; `QUERY_ROOT` answers that scope of
+  any root for the sender's own tree. The creator gets a launcher
   handle alone, which its own gate table serves and `NARROW` narrows, and
   which reaches neither the child's namespace, its memory nor its threads.
   The child starts only with the view a view installer committed for it
   (`MINT_VIEW_INSTALLER`, `INSTALL_VIEW`): its root, cwd and bundle caps
   and its granted table, which its creator never holds.
   See [docs/ipc-interface.md](docs/ipc-interface.md) § Messages, § Label 38,
-  § Label 39, § Label 40, § Label 45, § Label 49 and § Label 50, and
+  § Label 39, § Label 40, § Label 45, § Label 49, § Label 50 and § Label 59,
+  and
   [docs/application-model.md](../../docs/application-model.md).
 - **ELF loading** — parse the verified ELF image,
   request memory caps from memmgr, map LOAD segments with correct

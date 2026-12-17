@@ -26,7 +26,7 @@ use std::os::seraph::{VerifiedData, VerifiedRole, namespace_lookup_file, read_ve
 
 use objsig::{INDEX_NAME, Index};
 use sessiond_config::launch::{self, Budget};
-use sessiond_config::profile::{self, Leader, OnExit, Persist, Profile, Restart, Start};
+use sessiond_config::profile::{self, Leader, OnExit, Persist, Profile, Restart, Start, Trust};
 use sessiond_config::{grants, policy, set};
 
 use ipc::badge::Rights;
@@ -89,6 +89,10 @@ pub struct Record
     pub seeds: u8,
     /// What sessiond does when its leader ends: its `on_exit`.
     pub on_exit: OnExit,
+    /// The trust scopes its sessions accept: its `trust`. A session's tree
+    /// is given the machine scope only when it names that scope
+    /// (`crate::trust`).
+    pub trust: Trust,
     /// The endpoints its sessions are clients of, in its `uses` order;
     /// filled after the records, as `requires` is.
     pub uses: Vec<Use>,
@@ -507,6 +511,7 @@ fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>) ->
         uses: Vec::new(),
         seeds: profile.seeds,
         on_exit: profile.on_exit,
+        trust: profile.trust,
     }
 }
 

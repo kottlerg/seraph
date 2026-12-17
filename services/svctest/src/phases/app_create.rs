@@ -773,7 +773,9 @@ impl Drop for Observer
 
 /// `QUERY_IDENTITY` of `selector` over `target` (a launcher handle, or
 /// svctest's own procmgr cap), and assert procmgr answers the record of
-/// `want` (the app, its identifier, its entry and the flags), or none.
+/// `want` (the app, its identifier, its entry and the flags, under the
+/// system scope the build root's store gives the fixtures set's apps), or
+/// none.
 fn expect_identity(target: u64, selector: u64, want: Option<(&Launch<'_>, u64)>, what: &str)
 {
     let query = IpcMessage::builder(procmgr_labels::QUERY_IDENTITY)
@@ -800,12 +802,16 @@ fn expect_identity(target: u64, selector: u64, want: Option<(&Launch<'_>, u64)>,
                     && record.seal_hash == launch.app.seal_hash
                     && record.identifier == launch.identifier.as_bytes()
                     && record.entry == launch.entry.as_bytes()
-                    && record.flags == flags,
-                "{PHASE}: QUERY_IDENTITY {selector} of {what} answered {}/{} flags {:#x}, not \
-                 {}/{} flags {flags:#x} under the row's pin and seal hash",
+                    && record.flags == flags
+                    && record.root.scope == procmgr_labels::TRUST_SCOPE_SYSTEM
+                    && !record.root.label.is_empty(),
+                "{PHASE}: QUERY_IDENTITY {selector} of {what} answered {}/{} flags {:#x} scope \
+                 {}, not {}/{} flags {flags:#x} under the row's pin and seal hash and a system \
+                 root",
                 String::from_utf8_lossy(record.identifier),
                 String::from_utf8_lossy(record.entry),
                 record.flags,
+                record.root.scope,
                 launch.identifier,
                 launch.entry
             );

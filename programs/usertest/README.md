@@ -122,7 +122,10 @@ child, and finds it exits 0. Every child's `/` lists `self` last. The launches, 
   own app, `/self` lists `bundle`, the same directory as `/apps/test.seraph.asks.none`, and
   `/files`, `/tmp`, `/settings`, `/containers` and `/groups` are absent. A second child of the same
   entry launched on the same job badge after the first launch is refused `JOB_LAUNCHED`: a job badge
-  starts one job.
+  starts one job. The child's identity (`QUERY_IDENTITY` on its launcher handle,
+  [services/procmgr/docs/ipc-interface.md](../../services/procmgr/docs/ipc-interface.md) § Label 40:
+  `QUERY_IDENTITY`) names its app and the system scope with a nonempty label, since the build root
+  seals the programs set.
 - `test.seraph.asks.files`, `/files`: `/` lists `apps` and `files`, and `/files` takes a file.
 - `test.seraph.asks.namespace-read`, `/files` and `/temp`: `/` lists `apps`, `files` and `temp`, and
   both are read-only.

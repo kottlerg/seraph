@@ -17,7 +17,7 @@
 use objsig::app::listing::{Contents, Listing};
 use objsig::app::set::Set;
 use std::os::seraph::read_member;
-use viewd_compose::Composer;
+use viewd_compose::{Composer, Roots};
 
 use crate::sets;
 
@@ -31,15 +31,21 @@ pub(crate) const SET_PATH: &[u8] = b"/data/machine/config/apps.set";
 pub(crate) const STORE: &[u8] = b"/data/machine/apps";
 
 /// Read the machine set through the verified-index handle `handle` and take
-/// its rows, those of its sub-listings included, into `composer` as set
-/// `set`, unless its `sequence` is below `mark`: the sequence the view
+/// its rows, those of its sub-listings included, into the composer of
+/// `composing` as set `set`, each as `sets::take` does with its roots,
+/// unless its `sequence` is below `mark`: the sequence the view
 /// accepted, the set's own when it took the rows and `mark` when it refused
 /// the set. A set that cannot be read, does not verify or does not parse is
 /// refused, logged, as one below the mark is, and composes no row: the
 /// session runs on the image's sets.
-pub(crate) fn read(composer: &mut Composer, set: usize, handle: u64, mark: u64) -> u64
+pub(crate) fn read(
+    composing: (&mut Composer, &mut Roots),
+    set: usize,
+    handle: u64,
+    mark: u64,
+) -> u64
 {
-    match take(composer, set, handle, mark)
+    match take(composing, set, handle, mark)
     {
         Ok(sequence) =>
         {
@@ -55,7 +61,12 @@ pub(crate) fn read(composer: &mut Composer, set: usize, handle: u64, mark: u64) 
 }
 
 /// [`read`]'s steps: the accepted sequence, or why the set was refused.
-fn take(composer: &mut Composer, set: usize, handle: u64, mark: u64) -> Result<u64, String>
+fn take(
+    (composer, roots): (&mut Composer, &mut Roots),
+    set: usize,
+    handle: u64,
+    mark: u64,
+) -> Result<u64, String>
 {
     let data = read_member(handle, SET_NAME).map_err(|e| format!("{SET_NAME}: {e}"))?;
     let parsed = Set::parse(data.bytes()).map_err(|e| format!("{SET_NAME}: {e:?}"))?;
@@ -84,7 +95,7 @@ fn take(composer: &mut Composer, set: usize, handle: u64, mark: u64) -> Result<u
         {
             for row in rows
             {
-                sets::take(composer, set, &row);
+                sets::take(composer, roots, set, &row);
             }
         }
         Contents::Listings(_) =>
@@ -100,7 +111,7 @@ fn take(composer: &mut Composer, set: usize, handle: u64, mark: u64) -> Result<u
             {
                 for row in &listing.items()
                 {
-                    sets::take(composer, set, &row);
+                    sets::take(composer, roots, set, &row);
                 }
             }
         }

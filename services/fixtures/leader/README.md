@@ -56,6 +56,7 @@ The leader prints the prompt `$ ` before each command and reads one line from st
 | `give <name>` | Gives the server of that endpoint a copy of its SEND under `<name>`, which the server keeps, and prints `<name> kept=<index>`, its index among those the server kept |
 | `probe <name> <index>` | Asks the server of that endpoint whether the capability it kept at `<index>` still names an object, and prints `<name> kept <index> alive` or `... dead` |
 | `look <path>` | Prints `look <path>: found`, or `look <path>: ` and the kind of the error a lookup of the path answered, such as `NotFound` |
+| `identity` | Asks procmgr its own identity (`QUERY_IDENTITY` on its procmgr cap, [services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 40) and prints `identity: <identifier> <entry> <scope> <label>`, the scope `system`, `machine`, `owner` or `none`; or `identity: none` for a leader created from no app, `identity: refused <code>`, or `identity: malformed` |
 | `text` | Prints `text <address>`, the address in hex of a page of the leader's own text that it has run |
 | `write <path> <text>` | Writes the rest of the line, its words separated by single spaces, as the whole of the file at `<path>` of its view, made when absent, and prints `wrote <path>` |
 | `read <path>` | Prints `read <path> <contents>`, the file's bytes, or `read <path> missing` when the view holds no such file |
@@ -109,6 +110,10 @@ sessions through sessiond's operator interface and drives their leader. It asser
   `caps` finds no SEND and no receive side; a copy one client `give`s is `alive` to the other's
   `probe` and `dead` once the giver's session has ended; and once `echo-server` is stopped the
   other client's SEND is gone (`services/svctest/src/phases/session_endpoints.rs`).
+
+The `session_trust` phase (`session_trust.rs`) opens sessions led by an app and asserts the scope
+and label the leader's `identity` prints: the machine scope and the trust file's label for the
+machine app, the system scope and the build root's label for the fixtures set's leader app.
 
 The `oom_policy` phase (`oom.rs`) opens a session whose leader runs a job that oomd stops, and
 asserts that the leader does not exit cleanly while oomd stops programs. The `namespace` phase

@@ -1001,8 +1001,9 @@ impl Sessiond
     }
 
     /// Give the session `key` names, in `slot`, of the profile `record`, its
-    /// tree creator, when image policy admits the machine's statement and
-    /// procmgr takes it (`crate::trust`), and start its view service
+    /// tree creator, when the profile's `trust` names the machine scope,
+    /// image policy admits the machine's statement and procmgr takes it
+    /// (`crate::trust`), and start its view service
     /// ([`Self::open_view`]), with the machine set when its tree holds the
     /// statement: `opened`, what was made for the session so far, with the
     /// two. The statement is open, and its permit taken, until the view
@@ -1016,7 +1017,16 @@ impl Sessiond
         relay: u64,
     ) -> Result<Session, Unmade>
     {
-        let statement = self.trust.open();
+        // A session whose profile excludes the machine scope reads nothing
+        // of the statement: no set, and no machine set in its view.
+        let statement = if record.trust.machine
+        {
+            self.trust.open()
+        }
+        else
+        {
+            None
+        };
         let tree = statement
             .as_ref()
             .and_then(|statement| statement.extend(self.session_creator, opened.node))

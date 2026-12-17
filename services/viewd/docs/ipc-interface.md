@@ -102,7 +102,9 @@ refused, below the mark or one that cannot be read, does not verify or does not 
 fails nothing ([docs/view.md](view.md) § Composition).
 
 Reply `SUCCESS`: `data[0]` the apps `/apps` lists, `data[1]` the names `/commands` lists, `data[2]`
-the set rows the composition refused, each logged; `data[3]` the machine set's `sequence` the view
+the set rows the composition refused, those of a root the session's process tree does not hold
+among them (procmgr's `QUERY_ROOT`, [docs/view.md](view.md) § Composition), each logged;
+`data[3]` the machine set's `sequence` the view
 accepted: the set's own when it composed it, the mark when it refused it, and 0 with no
 `VIEW_MACHINE_SET`; `caps[0]` the leader's root, a SEND|GRANT node
 cap on the root of the view with every namespace right but `ADMIN`. The view service keeps the

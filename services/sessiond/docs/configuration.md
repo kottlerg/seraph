@@ -71,11 +71,14 @@ of a list entry that carries a prefix stays apart from a name, as an entry of `e
 | `persist` | `owner` or `none` | `owner` | where the session keeps its owner's storage: in the owner's directory under `/data/owners`, so the session waits for that mount, or in its view's memory (`viewd_labels::VIEW_OWNER_IN_MEMORY` in `INIT`), ending with the session and needing no mount ([docs/session-supervision.md](../../../docs/session-supervision.md) § Profiles) |
 | `seeds` | one or more names among `sessiond_labels::TEST_SEEDS` but `pwrmgr.shutdown` (`pwrmgr.deny`, `logd.query`, `logd.control`), separated by spaces or tabs, strictly ascending | none | the test seeds the leader receives, each by name in its named rounds, after the session's own entries (vfsd's root, the resolver) and before the server-session endpoints; the usertest image's test profile alone sets it ([docs/testing.md](../../../docs/testing.md) § Test-image exception) |
 | `on_exit` | `end` or `shutdown` | `end` | what sessiond does when the leader exits: the session ends, or sessiond also calls pwrmgr `SHUTDOWN` with its `pwrmgr.shutdown` seed |
+| `trust` | one or more of `system`, `machine` and `owner`, separated by spaces or tabs, in that order, none twice, `system` first and always | `system machine owner` for `interactive`, `system machine` for `server` | the trust scopes the session's launches accept ([docs/signing.md](../../../docs/signing.md) § Showing scope): sessiond gives the session's tree the machine scope only when it is named ([docs/session-supervision.md](../../../docs/session-supervision.md) § The machine scope), and the view composes no app of a root the tree does not hold. The system scope cannot be left out: the boot store verifies every process of every tree, so a rule without it would be enforced by the view service alone. No tree holds an owner's root yet (#2172) |
 
 A profile restarts when it states both `restart_limit` and `restart_backoff`, and not when it
 states neither. Beside the refusals of the format, a profile is refused:
 
 - when its name is not a name, at line 0;
+- when its `trust` does not name `system`, at that line (`ErrorKind::Value`), and when it names a
+  scope out of order or twice, at that line (`ErrorKind::Order`);
 - when it sets `owner`, at that line: an image profile's owner is derived from the profile, never
   stated by it;
 - when its `requires` is out of order, or names the profile itself, at that line;

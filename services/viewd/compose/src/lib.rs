@@ -4,13 +4,17 @@
 // services/viewd/compose/src/lib.rs
 
 //! The view service's composition of a session's sets, as pure host-tested
-//! logic (`services/viewd/docs/composition.md`).
+//! logic (`services/viewd/docs/view.md` § Composition).
 //!
 //! A [`Composer`] takes the rows of the session's sets in the profile's
 //! order and [`Composer::finish`] makes the [`View`]: the apps `/apps` lists
 //! and the names `/commands` lists, with a [`Notice`] for each row or name
 //! the composition refused, which the view service logs. The rules:
 //!
+//! - A row of a root the session's tree does not trust is refused before
+//!   anything else is read of it ([`Notice::Untrusted`]): the view service
+//!   asks procmgr once for each root ([`Roots`]), so the scopes a profile's
+//!   `trust` rule excludes list no app.
 //! - The first row of an identifier names the root that owns it; a row of
 //!   the identifier under another root is refused ([`Notice::SecondRoot`]).
 //! - A row of the owning root with another seal hash refuses the identifier
@@ -146,6 +150,46 @@ pub enum Notice
         /// The name.
         name: Vec<u8>,
     },
+    /// A row of set `set` names `identifier` under a root the session's
+    /// tree does not trust.
+    Untrusted
+    {
+        /// The identifier.
+        identifier: Vec<u8>,
+        /// The set of the refused row.
+        set: usize,
+    },
+}
+
+/// The roots asked about while a view is composed, each with whether the
+/// session's tree trusts it, so each root is asked about once.
+#[derive(Clone, Debug, Default)]
+pub struct Roots
+{
+    asked: Vec<(Pin, bool)>,
+}
+
+impl Roots
+{
+    /// No root asked about.
+    #[must_use]
+    pub const fn new() -> Self
+    {
+        Self { asked: Vec::new() }
+    }
+
+    /// Whether the session's tree trusts the root `pin` pins: the answer
+    /// given before for that root, or `ask`'s, kept.
+    pub fn trusts(&mut self, pin: &Pin, ask: impl FnOnce(&Pin) -> bool) -> bool
+    {
+        if let Some(&(_, trusted)) = self.asked.iter().find(|(asked, _)| asked == pin)
+        {
+            return trusted;
+        }
+        let trusted = ask(pin);
+        self.asked.push((*pin, trusted));
+        trusted
+    }
 }
 
 /// An identifier's standing while the rows are read.
@@ -242,6 +286,17 @@ impl Composer
                 },
             ),
         }
+    }
+
+    /// Refuse the row of set `set` that names `identifier` under a root the
+    /// session's tree does not trust ([`Notice::Untrusted`]): the row takes
+    /// no part in the composition.
+    pub fn untrusted(&mut self, set: usize, identifier: &[u8])
+    {
+        self.notices.push(Notice::Untrusted {
+            identifier: identifier.to_vec(),
+            set,
+        });
     }
 
     /// The view the rows taken compose.

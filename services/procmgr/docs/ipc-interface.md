@@ -1033,7 +1033,7 @@ cap standing in for cap[0].
 charged to the opener's client ([fs-driver-protocol.md](../../fs/docs/fs-driver-protocol.md) § Label
 23), and procmgr starts one on the file cap for each read and ends it after the read. It makes a
 sub-node of the account the copy is granted on (`CREATE_SUB_NODE` on that account's memmgr SEND: the
-child's for a create), with a max of `READ_SESSION_MAX_PAGES` (one page,
+child's for a create), with a max of `READ_SESSION_MAX_PAGES` (11 pages,
 `process-table/src/fs_reads.rs`), in the system reserve (`SUB_NODE_RESERVE`) when the account's node
 is a reserve node, a child created with `CREATE_RESERVE` or a reserve sender of `READ_VERIFIED`, so
 the create of a reserve service is backed from the reserve while memory is critical, as its own
@@ -1046,10 +1046,16 @@ session cap. Once the copy is done it deletes the session's liveness cap and the
 open, the session's last, so the server ends the session before it replies (fs-driver-protocol.md §
 Label 3) and the charge is back on the account before procmgr answers the request; it then releases
 the sub-node (`NODE_RELEASE`) and deletes its handle, which ends the session at the server's next
-sweep when the close did not reach it. The max is one page by design: the node is not procmgr's own
-but the creator's, charged per read, and one page holds the session, its one open and the one page
-procmgr holds, while it bounds what a server procmgr does not trust can charge the account for a
-read, and so what one read can take of the reserve. A max refusal of the session, the open or a read
+sweep when the close did not reach it. The max is what one read costs on a file server that checks
+what it serves: on a driver, one page holds the session, its one open and the one page procmgr
+holds at a time; the view service, which checks each block of an app's file against its seal before
+it hands it over, also charges the open a page for each level of the file's hash tree (at most
+`objsig::app::tree::MAX_NODE_LEVELS`, 9) and the page each `FS_READ_MEMORY` copies a checked block
+into, of which procmgr holds one at a time
+([services/viewd/docs/apps.md](../../viewd/docs/apps.md) § Charging). procmgr sets the max because
+the node is not its own but the creator's, charged per read; it bounds what a server procmgr does
+not trust can charge the account for a read, and so what one read can take of the reserve, at most
+16 pages (a build-time assertion). A max refusal of the session, the open or a read
 (`fs_errors::LIMIT`) fails the create with `LIMIT`; a want of memory (`fs_errors::OUT_OF_MEMORY`:
 the session's page refused outside the reserve while memory is critical, or the server's own memory
 refused) fails it with `OUT_OF_MEMORY`, as a refusal of the copy's own pages would, so svcmgr's
@@ -2052,21 +2058,26 @@ procmgr serves it as follows:
    bounded by what remains of the request's deadline (`APP_REQUEST_DEADLINE_MS`, 30 s from its
    start) and by `FILE_CAP_CALL_TIMEOUT_MS` (10 s); one that fails or goes unanswered fails the
    request with `IO_ERROR`, and one the deadline leaves no time for is not made.
-5. **The seal.** procmgr looks for the seal's verified root in its seal cache under (seal hash,
-   pin, usage), the usage being the one the sender's anchors (the boot store and the sender's set)
-   give the pin's root (`objsig::root_usage`). On a miss it walks the directory to `seal`, reads it
+5. **The seal.** procmgr looks for the seal's verified root in its seal cache under (seal hash, pin,
+   usage), the usage being the one the sender's anchors (the boot store and the sender's set) give
+   the pin's root (`objsig::root_usage`). On a miss it walks the directory to `seal` (in a store
+   directory, or in the view service's tree of the app, which serves the seal's own files checked
+   against the seal, [services/viewd/docs/apps.md](../../viewd/docs/apps.md) § Seal files), reads it
    once into frames on the sender's account as `READ_VERIFIED` reads a file (§ Label 31, step 3),
-   and refuses an object of zero bytes or past `process_table::app_read::SEAL_OBJECT_MAX` (about
-   160 KiB) with `SIGNATURE_REFUSED`. A body whose SHA-512 is not the seal hash is refused with
+   and refuses an object of zero bytes or past `process_table::app_read::SEAL_OBJECT_MAX` (about 160
+   KiB) with `SIGNATURE_REFUSED`. A body whose SHA-512 is not the seal hash is refused with
    `SEAL_MISMATCH`, before any record is read. procmgr then verifies the object in the app role
    under the pin ([docs/signing.md](../../../docs/signing.md) § Signature Policy in procmgr) under
    each identifier the trailer's records name in the app role over that body
-   (`process_table::app_read::seal_identifiers`), against the boot store and the sender's set,
-   until one admits it; none admits it: `SIGNATURE_REFUSED`, one warning logged per identifier
-   tried. The verified root goes into the cache under that triple, replacing the least recently
-   used of its `SEAL_CACHE_LEN` (8) entries. A cached root is reused only for a reader whose anchors
-   give the pin's root the usage it verified under ([docs/signing.md](../../../docs/signing.md)
-   § Scopes), and neither the boot store nor a set changes while procmgr runs, so it needs no second
+   (`process_table::app_read::seal_identifiers`), against the boot store and the sender's set, until
+   one admits it; none admits it: `SIGNATURE_REFUSED`, one warning logged per identifier tried. The
+   directory's server chooses the trailer it returns, and the view service serves it unchecked, so
+   procmgr verifies a trailer's records only on this seal-cache miss, under the pin, the seal hash
+   and the identifier, and there a trailer with no record that passes refuses the read. The verified
+   root goes into the cache under that triple, replacing the least recently used of its
+   `SEAL_CACHE_LEN` (8) entries. A cached root is reused only for a reader whose anchors give the
+   pin's root the usage it verified under ([docs/signing.md](../../../docs/signing.md) § Scopes),
+   and neither the boot store nor a set changes while procmgr runs, so it needs no second
    verification.
 6. **The line.** procmgr finds the path's line in the root, or in the sub-listing whose range holds
    it: `seal.<i>`, read once from the directory and checked against the root's reference
@@ -2171,10 +2182,11 @@ procmgr serves it as follows:
    usage), the usage the child's anchors (the boot store and the set the child takes) give the pin's
    root, when the cached root's identifier is the request's; a cached root of another identifier is
    refused with `SIGNATURE_REFUSED`. On a miss it reads the directory's `seal` once, as
-   `READ_APP_FILE` does (§ Label 38, step 5): a body whose SHA-512 is not the seal hash is refused
-   with `SEAL_MISMATCH`, and an object that does not verify in the app role, against the boot store
-   and the child's set, under the pin and the request's identifier alone with `SIGNATURE_REFUSED`;
-   the verified root goes into the cache.
+   `READ_APP_FILE` does (§ Label 38, step 5), from a store directory or the view service's tree of
+   the app alike, and verifies the trailer's records only there: a body whose SHA-512 is not the
+   seal hash is refused with `SEAL_MISMATCH`, and an object that does not verify in the app role,
+   against the boot store and the child's set, under the pin and the request's identifier alone with
+   `SIGNATURE_REFUSED`; the verified root goes into the cache.
 6. **The entry.** The seal's entry of the request's name, else `NOT_IN_SEAL`. A hidden entry is
    refused with `UNAUTHORIZED` unless the creator's recorded identity is the app's, the same root
    pin and identifier, or the request came on a session creator carrying

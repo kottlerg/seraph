@@ -93,8 +93,9 @@ pub(super) struct OpenFile
 /// What an open reads.
 enum Opened
 {
-    /// A file a line names.
-    Line(LineOpen),
+    /// A file a line names, boxed, as its check and node pages outweigh a
+    /// seal file's open many times over.
+    Line(Box<LineOpen>),
     /// A file of the seal, read whole and checked at each read.
     Seal(SealFile),
 }
@@ -597,7 +598,9 @@ impl Apps
         };
         let opened = match served
         {
-            Served::Line(line) => self.open_line(app, line, handle).map(Opened::Line),
+            Served::Line(line) => self
+                .open_line(app, line, handle)
+                .map(|line| Opened::Line(Box::new(line))),
             Served::Seal(seal) => self.seal_store_file(app, &seal).map(|_| Opened::Seal(seal)),
         }
         .map_err(|code| open.refuse(code))?;
@@ -959,30 +962,27 @@ impl Apps
         let (grant, len) = {
             let mut state = self.state();
             let State { opens, window, .. } = &mut *state;
-            let block = match &sealed
+            let block = if let Some(checked) = &sealed
             {
-                Some(checked) =>
+                let from = usize::try_from(index.saturating_mul(BLOCK))
+                    .map_err(|_| ipc::fs_errors::IO_ERROR)?;
+                let bytes = checked.bytes().get(from..).unwrap_or_default();
+                bytes.get(..BLOCK_LEN).unwrap_or(bytes)
+            }
+            else
+            {
+                let file = opens
+                    .iter_mut()
+                    .find(|file| file.open == open)
+                    .ok_or(ipc::fs_errors::INVALID_BADGE)?;
+                let app = file.app;
+                let Opened::Line(file) = &mut file.opened
+                else
                 {
-                    let from = usize::try_from(index.saturating_mul(BLOCK))
-                        .map_err(|_| ipc::fs_errors::IO_ERROR)?;
-                    let bytes = checked.bytes().get(from..).unwrap_or_default();
-                    bytes.get(..BLOCK_LEN).unwrap_or(bytes)
-                }
-                None =>
-                {
-                    let file = opens
-                        .iter_mut()
-                        .find(|file| file.open == open)
-                        .ok_or(ipc::fs_errors::INVALID_BADGE)?;
-                    let app = file.app;
-                    let Opened::Line(file) = &mut file.opened
-                    else
-                    {
-                        return Err(ipc::fs_errors::INVALID_BADGE);
-                    };
-                    file.checked_block(window, index, &mut buffer, self, app)?
-                        .bytes()
-                }
+                    return Err(ipc::fs_errors::INVALID_BADGE);
+                };
+                file.checked_block(window, index, &mut buffer, self, app)?
+                    .bytes()
             };
             let (grant, no) = take_page(window, handle)?;
             let filled = window.page_mut(no).map(|page| fill(page, block));

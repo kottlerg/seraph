@@ -260,7 +260,8 @@ services/svctest/
         │                      #   the seal cache holds each read twice
         ├── app_create.rs      # procmgr's create from an app's entry and the identity it
         │                      #   records: identity, interpreted, own-program and hidden
-        │                      #   entries, the launcher handle and its refusals, NARROW,
+        │                      #   entries, creates from a view's trees with the seal
+        │                      #   cache cycled, the launcher handle and its refusals, NARROW,
         │                      #   a job-control handle's stop, continue and observer,
         │                      #   each refusal fixture answered as its defect says,
         │                      #   more seals than the seal cache holds each created twice
@@ -1266,7 +1267,12 @@ a host, a job's first process the leader launched running the `app` mode's `host
 which relays in the same way and launches each child into its job. A child runs in its launch view:
 its app's tree as its bundle and its job badge as the granted entry `viewd.job`, through which a
 child that creates apps launches its own children; it calls svctest, its creator, for the store
-directories it creates from. `procmgr_app_create` then checks the view installer's refusals: a
+directories it creates from, and creates a program of its own app from its bundle, once svctest
+has had procmgr verify other apps' seals until its seal cache holds no root of the app's seal
+(`app_read::evict_seal_cache`). The second app's entry, whose seal lists its files in
+sub-listings, and the interpreted entry are created too from the apps' trees in the session's view
+(`/apps/<identifier>`), with the cache cycled the same way, so that procmgr reads each seal from
+the view service's tree. `procmgr_app_create` then checks the view installer's refusals: a
 start before the commit is refused `VIEW_PENDING`; and, with the fixture staged, through an
 installer it mints over a child through the fixture's relay, a round on a started child is refused
 `ALREADY_STARTED`, one after the commit `COMMITTED`, one for a child outside the installer's tree

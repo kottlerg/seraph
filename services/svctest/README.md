@@ -903,9 +903,10 @@ view service's resolver (`viewd_labels::RESOLVER_NAME`) endpoints, and reports i
 gone. A copy of a session's vfsd root that sessiond's `HOLD_ROOTS` gives serves vfsd's root
 directory, and `system` resolves on it; the copy of its owner root it gives beside it serves a
 directory on which `system` does not resolve. The copy of the session's view root it gives third
-lists `apps`, `commands`, `files`, `settings`, `system`, `programs`, `temp`, `runtime` and
-`scratch`, the operator profile's view; `files` on it is the owner's directory, and `data`, which
-the session does not hold, is not found; a namespace request on the copy of the resolver it gives
+lists `apps`, `commands`, `files`, `settings`, `system`, `programs`, `temp`, `runtime`,
+`volumes` and `scratch`, the operator profile's view; `files` on it is the owner's directory, and
+`data`, which the session does not hold, is not found; a namespace request on the copy of the
+resolver it gives
 fourth, and `RESOLVE_COMMAND` on the view's root, are each refused `REQUEST_REFUSED` with
 `Refusal::WrongKind`. Once the leader's exit has ended the session, none of the four copies nor the
 node reached through the first answers `NS_STAT` within 5 s, and `HOLD_ROOTS` of the ended key

@@ -302,8 +302,8 @@ pub const VOLUME_PLACER: u64 = 9;
 /// the root is `/volumes/<name>` in the session view for the session's
 /// life. `INVALID_ARGUMENT` for a request [`decode_add_volume`] refuses, a
 /// name not of the entry-name form (so empty, `.`, `..` and a name holding
-/// a separator), or a root that is not an endpoint capability with the send
-/// right; `ALREADY_PLACED` for a name the session holds; `LIMIT` past
+/// a separator), or a root that is not an endpoint capability with the Send
+/// and Grant rights; `ALREADY_PLACED` for a name the session holds; `LIMIT` past
 /// [`VOLUMES_MAX`]; `NOT_INIT` before [`INIT`]. The view service keeps
 /// the root on `SUCCESS` and deletes it on every other path. Specified in
 /// `services/viewd/docs/ipc-interface.md` § `ADD_VOLUME`.

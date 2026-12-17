@@ -194,8 +194,10 @@ its nodes are those of the session view at the same paths, under the view's seri
 - **`/self`.** It lists `bundle`, the app's tree, then `settings`, `state` and `cache` as the
   entry declares them: the same nodes as `/apps/<own id>`, `/settings/<own id>` and
   `/containers/<own id>/state` and `/cache`.
-- **`/volumes`.** It lists the volumes granted, by `volume:<name>` or a whole-namespace grant, in
-  the session view's order, and is absent when none is.
+- **`/volumes`.** It is held when the grant holds a volume, by `volume:<name>`, or the whole
+  namespace, and lists the volumes granted in the session view's order: a whole-namespace grant
+  holds every volume the session places, and lists `/volumes` empty until one is placed. It is
+  absent otherwise.
 - **`/tmp`.** It is `/temp` at a second name.
 
 The declarations hold only in a session with owner storage; a session without it holds no

@@ -53,10 +53,10 @@ Every request on the request and namespace endpoints passes the request gate on 
 the wrong kind. Every request on the tmpfs and apps endpoints passes the request gate on the
 fs-driver protocol's table, `namespace_protocol::driver::TABLE`.
 
-The view holds `/apps`, `/commands`, `/files`, `/settings`, `/temp`, `/runtime` and `/scratch`,
-with `/system` and `/programs` read-only for the profiles that set the operator option, and an
-app leader's `/self` and the container and groups its entry declares. The
-composition rules, the tree, its storage mapping and the forwarded walks are
+The view holds `/apps`, `/commands`, `/files`, `/settings`, `/temp`, `/runtime`, `/volumes`, the
+roots placed in the session, and `/scratch`, with `/system` and `/programs` read-only for the
+profiles that set the operator option, and an app leader's `/self` and the container and groups
+its entry declares. The composition rules, the tree, its storage mapping and the forwarded walks are
 [docs/view.md](docs/view.md)'s; the jobs, the launch views composed from the view, their install,
 the referrals and their lifetimes are [docs/launch.md](docs/launch.md)'s; the in-memory trees, their
 charging and their bounds are [docs/tmpfs.md](docs/tmpfs.md)'s; the app trees, their block checks

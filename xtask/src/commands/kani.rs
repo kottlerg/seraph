@@ -99,7 +99,7 @@ const SHARDS: &[(&str, usize)] = &[
     ("fatfs-parse", 3),
     ("ipc", 17),
     ("objsig", 7),
-    ("sessiond-config", 5),
+    ("sessiond-config", 8),
 ];
 
 /// The verification time, in whole seconds on CI's runner, of each harness
@@ -111,10 +111,9 @@ const SHARDS: &[(&str, usize)] = &[
 /// whose time has moved from its weight, or that has reached the threshold
 /// with no entry ([`weight_flags`]). A host test fails on an entry that names
 /// no harness of the tree. The times of every split crate are those of
-/// `build-test` run 49823436782, but for sessiond-config's two `policy`
-/// harnesses, whose times are those of run 49828448140, and ipc's
-/// `viewd_labels` launch-request and referral-reply harnesses, whose times
-/// are those of run 50049343854.
+/// `build-test` run 49823436782, but for sessiond-config's, whose times are
+/// those of run 50071300516, and ipc's `viewd_labels` launch-request and
+/// referral-reply harnesses, whose times are those of run 50049343854.
 const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "app-manifest",
@@ -584,72 +583,107 @@ const WEIGHTS: &[(&str, &str, u32)] = &[
     (
         "sessiond-config",
         "endpoints::proofs::declared_holds_on_every_word_of_up_to_3_bytes",
-        79,
+        75,
     ),
     (
         "sessiond-config",
         "endpoints::proofs::endpoint_step_holds_from_any_state",
-        151,
+        131,
     ),
     (
         "sessiond-config",
         "endpoints::proofs::endpoints_list_holds_on_every_value_of_up_to_1_byte",
-        91,
+        81,
     ),
     (
         "sessiond-config",
         "endpoints::proofs::rights_holds_on_every_value_of_up_to_3_bytes",
-        61,
+        63,
     ),
     (
         "sessiond-config",
         "endpoints::proofs::use_step_holds_from_any_state",
-        150,
+        186,
     ),
     (
         "sessiond-config",
         "endpoints::proofs::used_holds_on_an_entry_with_a_right_of_1_byte",
-        85,
+        62,
     ),
     (
         "sessiond-config",
         "endpoints::proofs::used_holds_on_every_word_of_up_to_4_bytes",
-        132,
+        177,
     ),
     (
         "sessiond-config",
         "endpoints::proofs::uses_list_holds_on_every_value_of_up_to_1_byte",
-        92,
+        122,
     ),
     (
         "sessiond-config",
         "grants::proofs::grant_line_holds_on_every_line_form",
-        172,
+        187,
     ),
     (
         "sessiond-config",
         "grants::proofs::grants_step_holds_from_any_state",
-        67,
+        62,
     ),
     (
         "sessiond-config",
         "policy::proofs::policy_line_holds_on_every_key_form",
-        65,
+        142,
+    ),
+    (
+        "sessiond-config",
+        "policy::proofs::policy_line_holds_on_one_pin",
+        71,
+    ),
+    (
+        "sessiond-config",
+        "policy::proofs::policy_line_holds_on_two_ascending_pins",
+        142,
+    ),
+    (
+        "sessiond-config",
+        "policy::proofs::policy_line_holds_on_two_descending_pins",
+        139,
+    ),
+    (
+        "sessiond-config",
+        "policy::proofs::policy_line_holds_on_two_equal_pins",
+        100,
     ),
     (
         "sessiond-config",
         "policy::proofs::policy_step_holds_from_any_state",
-        215,
+        278,
+    ),
+    (
+        "sessiond-config",
+        "profile::proofs::profile_step_holds_on_endpoints_and_uses",
+        63,
     ),
     (
         "sessiond-config",
         "profile::proofs::profile_step_holds_on_grace_and_image",
-        72,
+        60,
     ),
     (
         "sessiond-config",
         "profile::proofs::profile_step_holds_on_restart",
-        68,
+        73,
+    ),
+    (
+        "sessiond-config",
+        "profile::proofs::profile_step_holds_on_trust",
+        64,
+    ),
+    (
+        "sessiond-config",
+        "value::proofs::name_step_holds_from_any_word",
+        81,
     ),
 ];
 

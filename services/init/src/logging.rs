@@ -577,23 +577,10 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
         else if label_id == HANDOVER_RELEASE && handover::drives_handover(recv.badge)
         {
             // Real-logd's terminal release: the sole init-logd exit trigger,
-            // independent of the data drain's progress. A name that changed
-            // after its slot was sent defers it (a bounded number of times):
-            // real-logd pulls again and the drain sends that slot. Otherwise
-            // ack and set the flag; the next loop iteration self-terminates
-            // the thread. The last line goes out before the ack: real-logd
-            // writes its held self-log lines once acked
-            // (`services/logd/docs/handover-protocol.md` § Startup ordering),
-            // and a line of each written at once would interleave on the UART.
+            // independent of the data drain's progress (`release_status`). On
+            // an ack the next loop iteration self-terminates the thread.
             drain_begun = true;
-            let status = drain.name_resend.release_status();
-            if status == handover::RELEASE_ACK
-            {
-                // A release with no pull before it (a pull the kernel
-                // dropped) still ends the kernel log reading first.
-                kernel.stop(history);
-                flush_synthetic_logd_line(b"handover complete; init-logd thread exiting");
-            }
+            let status = release_status(&mut drain, &mut kernel, history);
             reply.set_status(status);
             if status == handover::RELEASE_ACK
             {
@@ -616,6 +603,41 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
         }
         delete_moved_caps(&recv);
     }
+}
+
+/// The status to answer real-logd's `HANDOVER_RELEASE` with. A name that
+/// changed after its slot was sent, or a history entry the drain has not sent
+/// (a line taken after the last `DONE`), defers the release (a bounded number
+/// of times): real-logd pulls again and the drain sends it. Otherwise the
+/// release is acknowledged, and init-logd's last line goes out first:
+/// real-logd writes its held self-log lines once acked
+/// (`services/logd/docs/handover-protocol.md` § Startup ordering), and a line
+/// of each written at once would interleave on the UART. An ack the bound
+/// forces with entries unsent is counted in a line before the last.
+fn release_status(
+    drain: &mut HandoverDrain,
+    kernel: &mut KernelReader,
+    history: &mut HistoryRing<HISTORY_RING_BYTES>,
+) -> u64
+{
+    // A release with no pull before it (a pull the kernel dropped) ends the
+    // kernel log reading too, before the unsent entries are counted, so the
+    // kernel's last lines are among them.
+    kernel.stop(history);
+    let unsent = history.unread(&drain.history);
+    let status = drain.name_resend.release_status(unsent);
+    if status == handover::RELEASE_ACK
+    {
+        if unsent != 0
+        {
+            write_init_logd_line(
+                LEVEL_WARN,
+                handover::unsent_text(unsent).as_str().as_bytes(),
+            );
+        }
+        flush_synthetic_logd_line(b"handover complete; init-logd thread exiting");
+    }
+    status
 }
 
 /// Delete every capability `recv` moved into init's `CSpace`. init-logd keeps
@@ -945,7 +967,7 @@ impl HandoverDrain
 
         // History, by absolute push sequence: an entry evicted before it was
         // sent is skipped, and entries pushed after the drain caught up are
-        // sent by a later pull (a deferred release's further drain).
+        // sent by a later pull, the further drain of the release they defer.
         let mut bytes = [0u8; ENTRY_MAX_BYTES];
         if let Some(entry) = history.read_next(&mut self.history, &mut bytes)
         {

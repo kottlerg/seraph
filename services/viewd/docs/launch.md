@@ -3,8 +3,9 @@
 How the view service starts a session's jobs, composes the view of each process a job launches
 from the session's view, installs it, refers a launch beyond its job's ceiling to the leader, and
 frees each. The labels are [ipc-interface.md](ipc-interface.md)'s § Label 4 to § Label 8 and
-§ Label 11; the session view these views are taken from is [view.md](view.md)'s; the model is the
-[Application Model](../../../docs/application-model.md)'s § Launching and the [Filesystem
+§ Label 11, and a job badge's resolves of § Label 2 and § Label 3; the session view these views
+are taken from is [view.md](view.md)'s; the model is the [Application
+Model](../../../docs/application-model.md)'s § Launching and the [Filesystem
 Layout](../../../docs/filesystem-layout.md)'s § Launch view.
 
 ---
@@ -23,7 +24,10 @@ A job badge launches into its job (`LAUNCH_VIEW`). The leader's launches the job
 once: a second launch on it is refused `JOB_LAUNCHED`, so no two procmgr jobs share one of the
 view service's. Each launched process is granted a job badge of its own as `viewd.job`, carrying
 `JOB_RIGHT_LAUNCH` alone and naming its job and its launch view, with which it launches into the
-same job from its own view.
+same job from its own view. A job badge also resolves a command or an app of the view it names
+(`RESOLVE_COMMAND`, `RESOLVE_APP`), answered with the view service's own trees of the apps, so a
+launched process creates what it launches without a resolver
+([ipc-interface.md](ipc-interface.md) § Resolving on a job badge).
 
 Every badge the view service hands out is a copy of an original it keeps: one per job, the
 leader's, and one per launch view. Freeing a job or a view revokes its original, so no copy
@@ -34,8 +38,8 @@ outlives what it names (§ Lifetimes).
 ## The launch
 
 `LAUNCH_VIEW` carries the child's launcher handle, made by `CREATE_FROM_APP` and not started, the
-session paths of the entries to grant, and the child's working directory, if any. The view service,
-in order:
+session paths of the entries to grant, whether to grant the launched entry's own path asks too
+(`LAUNCH_ASKS`), and the child's working directory, if any. The view service, in order:
 
 1. **Checks the child.** The launcher handle must carry the Send and Grant rights, since the
    view service moves a cap through it to observe the child, and a handle without them is refused
@@ -128,6 +132,20 @@ leader's consent alone would let through. Until the session's default rules exis
 granted: no rule withholds one and none is referred. `/tmp` is held when
 `/temp` is granted and the entry's `compat` declares `tmp`. Every launch view holds its job's
 `/scratch`, read and write, which no ask names and no grant withholds.
+
+A launch with `LAUNCH_ASKS` grants, beside the paths it names, each part of the namespace that an
+ask of the launched entry names: `files`, `commands`, `home`, `temp`, `runtime` and
+`volume:<name>` their entries, `namespace` the whole namespace read-write and `namespace:read`
+read-only (`viewd_compose::launch::Grants`). A launcher that does not read the launched app's
+manifest so gives the child the view its entry asks for, as far as the launcher's own view reaches.
+Each part the launcher's view holds is placed as a named path of it is: within the ceiling at the
+narrowest of the three accesses, beyond it referred to the leader. A part the launcher's view does
+not hold, and a volume the session has not placed, is left out of the grant: neither refused nor
+granted from anywhere else, so the flag never widens a launch past its launcher's view. The named
+paths keep every check above, and a refusal of one refuses the launch whatever the asks would
+grant; with the asks, a named path adds only what it names beyond them, which the holdings take
+at the wider of the two accesses. Asks for no part of the namespace (`designated`, `pty`, a space,
+a named capability) grant nothing here.
 
 `/apps/<identifier>` passes that app's tree down the job, read-only, whatever the ceiling, when the
 launcher's view holds it, or the launch is refused `NOT_IN_VIEW`: the child's `/apps` then lists

@@ -743,9 +743,11 @@ jobs:
           path: |
             target/xtask/run/**/*.log
             target/xtask/run/**/*.crash.txt
+            target/xtask/run/**/*.stall.txt
             target/xtask/test/*/*/*.log
             target/xtask/lanes/**/*.log
             target/xtask/lanes/**/*.crash.txt
+            target/xtask/lanes/**/*.stall.txt
           if-no-files-found: ignore
 
       - name: Upload saved run logs
@@ -759,10 +761,13 @@ jobs:
           path: |
             target/xtask/run-saved/*.log
             target/xtask/run-saved/*.crash.txt
+            target/xtask/run-saved/*.stall.txt
             target/xtask/run-saved/crash-endpoint/*.log
             target/xtask/run-saved/crash-endpoint/*.crash.txt
+            target/xtask/run-saved/crash-endpoint/*.stall.txt
             target/xtask/run-saved/idle-wait/*.log
             target/xtask/run-saved/idle-wait/*.crash.txt
+            target/xtask/run-saved/idle-wait/*.stall.txt
           if-no-files-found: ignore
           retention-days: 14
 

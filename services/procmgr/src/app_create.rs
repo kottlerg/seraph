@@ -47,6 +47,11 @@ use process_table::app_read::{
 };
 use process_table::image_share::ImageKey;
 
+// The child's `ProcessInfo` names its executable by every identifier and
+// seal path the seal format allows (`LoadedApp::exec_name`).
+const _: () = assert!(process_abi::EXEC_IDENTIFIER_MAX == ident::IDENTIFIER_MAX);
+const _: () = assert!(process_abi::EXEC_PATH_MAX == ident::PATH_MAX);
+
 /// The app a checked `CREATE_FROM_APP` request creates from.
 pub enum AppSource<'a>
 {
@@ -100,8 +105,28 @@ pub struct LoadedApp
     /// The identity the child's entry records.
     pub identity: AppIdentity,
     /// The executable's path in its app, which a refused release check
-    /// names.
+    /// names, and the child's `ProcessInfo` with it ([`Self::exec_name`]).
     pub exec: Vec<u8>,
+}
+
+impl LoadedApp
+{
+    /// The executable's name the child's `ProcessInfo` carries: the
+    /// identifier of the app whose seal lists it, the interpreter's for an
+    /// interpreted entry and the app's own otherwise, a program of the
+    /// creator's own app among them, and its seal path there.
+    pub fn exec_name(&self) -> process::ExecName<'_>
+    {
+        let app = self
+            .identity
+            .interpreter
+            .as_ref()
+            .unwrap_or(&self.identity.app);
+        process::ExecName {
+            identifier: app.identifier(),
+            path: &self.exec,
+        }
+    }
 }
 
 /// Handle `CREATE_FROM_APP` (wire layout:

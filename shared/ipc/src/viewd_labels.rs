@@ -35,7 +35,7 @@ use crate::badge::{Badge, Kind, Rights};
 use crate::gate::{Admitted, BadgeLayout, Count, Need, Row, Table, WHOLE_LABEL};
 use crate::procmgr_labels::{
     APP_DIGEST_WORDS, APP_TARGET_MAX_WORDS, AppTarget, CREATE_APP_ENTRY_MAX,
-    CREATE_APP_IDENTIFIER_MAX,
+    CREATE_APP_IDENTIFIER_MAX, CREATE_APP_PATH_MAX,
 };
 use crate::{IpcMessage, MSG_DATA_WORDS_MAX, ns_labels, viewd_errors};
 
@@ -135,34 +135,44 @@ pub const JOB_NAME: &str = "viewd.job";
 /// `OUT_OF_MEMORY`. Specified in `services/viewd/docs/ipc-interface.md`
 /// § `INIT`.
 pub const INIT: u64 = 1;
-/// Resolve a command name of `/commands` to the app that exports it, from a
-/// launcher's SEND ([`RESOLVER`]).
+/// Resolve a command name of `/commands` to the app that exports it, from
+/// the leader's SEND ([`RESOLVER`]), in the session view, or from a job
+/// badge ([`JOB`] carrying [`JOB_RIGHT_LAUNCH`]), in the view it names.
 ///
 /// Request: `data[0]` the name's length, 1 to [`COMMAND_NAME_MAX`] bytes,
 /// then its bytes, and nothing after them. Reply `SUCCESS` with the app's
-/// directory in its store, read-only, in cap[0], and for an interpreted
-/// entry its interpreter's directory in cap[1]; its data words are the
-/// [`ResolveAnswer`]: the flags, then the app block `CREATE_FROM_APP` takes
-/// (`procmgr_labels::AppTarget`). `INVALID_ARGUMENT` for a request
-/// [`decode_resolve`] refuses, `NOT_INIT` before [`INIT`], `NOT_FOUND` for a
-/// name `/commands` does not hold, `SEAL_MISMATCH` when the app's seal is not
-/// the one its set names, `IO_ERROR` when the store cannot be read. Specified
-/// in `services/viewd/docs/ipc-interface.md` § `RESOLVE_COMMAND`.
+/// directory read-only in cap[0], and for an interpreted entry its
+/// interpreter's in cap[1]: on [`RESOLVER`] its directory in its store, on
+/// a job badge its tree on the apps endpoint ([`APPS_NAME`]); its data words
+/// are the [`ResolveAnswer`]: the flags, then the app block
+/// `CREATE_FROM_APP` takes (`procmgr_labels::AppTarget`).
+/// `INVALID_ARGUMENT` for a request [`decode_resolve`] refuses, `NOT_INIT`
+/// before [`INIT`], `STALE_JOB` for a job badge whose job or view has
+/// ended, `NOT_FOUND` for a name `/commands` does not hold or a view
+/// without `/commands`, `SEAL_MISMATCH` when the app's seal is not the one
+/// its set names, `IO_ERROR` when the store cannot be read. Specified in
+/// `services/viewd/docs/ipc-interface.md` § `RESOLVE_COMMAND`.
 pub const RESOLVE_COMMAND: u64 = 2;
-/// Resolve an entry of an app the session's sets hold, by the app's
-/// identifier and the entry's name, from a launcher's SEND ([`RESOLVER`]):
-/// how sessiond finds the row of an app leader.
+/// Resolve an entry of an app by the app's identifier and the entry's name
+/// or its executable's seal path, from the leader's SEND ([`RESOLVER`]), in
+/// the session view (how sessiond finds the row of an app leader), or from a
+/// job badge ([`JOB`] carrying [`JOB_RIGHT_LAUNCH`]), in the view it names.
 ///
 /// Request: a name block (`crate::with_name_block`) holding the identifier,
-/// 1 to `procmgr_labels::CREATE_APP_IDENTIFIER_MAX` bytes, then one holding
-/// the entry's name, 1 to `procmgr_labels::CREATE_APP_ENTRY_MAX` bytes, and
-/// nothing after them. Reply as [`RESOLVE_COMMAND`]'s, a hidden entry
-/// answered as any other: the answer grants no create, which procmgr decides
-/// on the creator. `INVALID_ARGUMENT` for a request [`decode_resolve_app`]
-/// refuses, `NOT_INIT` before [`INIT`], `NOT_FOUND` for an identifier the
-/// view's apps do not hold or an entry its seal does not hold,
-/// `SEAL_MISMATCH` and `IO_ERROR` as for [`RESOLVE_COMMAND`]. Specified in
-/// `services/viewd/docs/ipc-interface.md` § `RESOLVE_APP`.
+/// 1 to `procmgr_labels::CREATE_APP_IDENTIFIER_MAX` bytes, its length word
+/// carrying [`RESOLVE_BY_EXEC`] or not, then one holding the entry's name,
+/// 1 to `procmgr_labels::CREATE_APP_ENTRY_MAX` bytes, or with
+/// [`RESOLVE_BY_EXEC`] the executable's path, 1 to [`RESOLVE_EXEC_MAX`]
+/// bytes, and nothing after them. Reply as [`RESOLVE_COMMAND`]'s, a hidden
+/// entry answered as any other: the answer grants no create, which procmgr
+/// decides on the creator. `INVALID_ARGUMENT` for a request
+/// [`decode_resolve_app`] refuses, `NOT_INIT` before [`INIT`], `STALE_JOB`
+/// as for [`RESOLVE_COMMAND`], `NOT_FOUND` for an identifier the view's
+/// `/apps` does not list or an entry its seal does not hold (by
+/// [`RESOLVE_BY_EXEC`], no entry runs the path), `EXEC_AMBIGUOUS` for a
+/// path two or more entries run, `SEAL_MISMATCH` and `IO_ERROR` as for
+/// [`RESOLVE_COMMAND`]. Specified in `services/viewd/docs/ipc-interface.md`
+/// § `RESOLVE_APP`.
 pub const RESOLVE_APP: u64 = 3;
 /// Start a job: mint its job badge, from the leader's SEND ([`RESOLVER`]
 /// carrying [`RESOLVER_RIGHT_JOBS`]).
@@ -192,7 +202,8 @@ pub const JOB_BADGE: u64 = 4;
 /// `/apps/<identifier>` trees it passes and the child's own storage it
 /// names ([`LaunchRequest`]): `data[0]` the count of paths, at most
 /// [`PATHS_MAX`], with [`LAUNCH_CWD`] set when a working directory follows
-/// them, then the paths laid out as [`JOB_BADGE`]'s, then, with
+/// them and [`LAUNCH_ASKS`] when the launch grants the entry's own path
+/// asks too, then the paths laid out as [`JOB_BADGE`]'s, then, with
 /// [`LAUNCH_CWD`], the working directory's session path as one name block of
 /// 1 to [`CWD_PATH_MAX`] bytes, and nothing after; cap[0] the child's
 /// launcher handle, carrying
@@ -463,10 +474,10 @@ pub const ADOPT_MAX_WORDS: usize = 1 + INSTANCE_MAX.div_ceil(8);
 pub const ADD_VOLUME_MAX_WORDS: usize = 1 + VOLUME_NAME_MAX.div_ceil(8);
 /// The most data words of a [`RESOLVE_COMMAND`].
 pub const RESOLVE_MAX_WORDS: usize = 1 + COMMAND_NAME_MAX.div_ceil(8);
-/// The most data words of a [`RESOLVE_APP`]: the identifier's and the
-/// entry's name blocks at their longest.
-pub const RESOLVE_APP_MAX_WORDS: usize =
-    2 + CREATE_APP_IDENTIFIER_MAX.div_ceil(8) + CREATE_APP_ENTRY_MAX.div_ceil(8);
+/// The most data words of a [`RESOLVE_APP`]: a whole message's, which
+/// bounds the identifier's block and an executable path's together
+/// ([`resolve_exec_message`]).
+pub const RESOLVE_APP_MAX_WORDS: usize = MSG_DATA_WORDS_MAX;
 /// The data words of a [`RESOLVE_COMMAND`] reply at its longest: the flags
 /// and the app block.
 pub const RESOLVE_REPLY_MAX_WORDS: usize = 1 + APP_TARGET_MAX_WORDS;
@@ -486,11 +497,27 @@ const _: () = core::assert!(
         && ADD_VOLUME_MAX_WORDS <= MSG_DATA_WORDS_MAX
         && VOLUMES_MAX + REFERRED_VOLUMES_SHIFT as usize <= 64
         && CWD_PATH_MAX >= SESSION_PATH_MAX
+        && 2 + CREATE_APP_IDENTIFIER_MAX.div_ceil(8) + CREATE_APP_ENTRY_MAX.div_ceil(8)
+            <= MSG_DATA_WORDS_MAX
 );
 
 /// [`ResolveAnswer`] flag: the entry is interpreted, and the reply's cap[1]
 /// is its interpreter's directory.
 pub const RESOLVED_INTERPRETED: u64 = 1 << 0;
+
+/// [`RESOLVE_APP`] flag in `data[0]`, the identifier's length word: the
+/// second block holds the seal path of an entry's executable, 1 to
+/// [`RESOLVE_EXEC_MAX`] bytes, in place of the entry's name, and names the
+/// one entry that runs it.
+pub const RESOLVE_BY_EXEC: u64 = 1 << 32;
+/// The longest executable path a [`RESOLVE_APP`] with [`RESOLVE_BY_EXEC`]
+/// names: a seal path's (`objsig::app::ident::PATH_MAX`).
+pub const RESOLVE_EXEC_MAX: usize = CREATE_APP_PATH_MAX;
+/// [`LAUNCH_VIEW`] flag in `data[0]`: beside the paths it names, the launch
+/// grants each of the launched entry's own path asks whose part of the
+/// namespace the caller's view holds (`services/viewd/docs/launch.md`
+/// § The grant).
+pub const LAUNCH_ASKS: u64 = 1 << 33;
 
 /// The endpoint an operation is served on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -536,6 +563,10 @@ pub enum ViewOp
     AddVolume,
     /// [`INHERIT_VIEW`].
     InheritView,
+    /// [`RESOLVE_COMMAND`] on a job badge, in the view it names.
+    ResolveInJob,
+    /// [`RESOLVE_APP`] on a job badge, in the view it names.
+    ResolveAppInJob,
 }
 
 impl ViewOp
@@ -558,7 +589,9 @@ impl ViewOp
             | Self::Ticket
             | Self::VolumePlacer
             | Self::AddVolume
-            | Self::InheritView => Endpoint::Request,
+            | Self::InheritView
+            | Self::ResolveInJob
+            | Self::ResolveAppInJob => Endpoint::Request,
         }
     }
 }
@@ -587,7 +620,10 @@ const fn node(op: ViewOp, opcode: u64, mask: u64, words: Count) -> Row<ViewOp>
 
 /// The rows of [`TABLE`]. A node cap's rights are the namespace protocol's,
 /// which `namespace_protocol` checks itself, so no row asks for a right.
-const ROWS: [Row<ViewOp>; 15] = [
+/// [`RESOLVE_COMMAND`] and [`RESOLVE_APP`] have a row for each of two
+/// kinds: the leader's resolver's, in the session view, and a job badge's,
+/// in the view the badge names.
+const ROWS: [Row<ViewOp>; 17] = [
     node(ViewOp::Lookup, ns_labels::NS_LOOKUP, WALK_MASK, WALK_WORDS),
     node(
         ViewOp::Stat,
@@ -706,6 +742,24 @@ const ROWS: [Row<ViewOp>; 15] = [
         words: Count::between(1, PATHS_MAX_WORDS as u8),
         caps: Count::exactly(1),
     },
+    Row {
+        op: ViewOp::ResolveInJob,
+        opcode: RESOLVE_COMMAND,
+        mask: WHOLE_LABEL,
+        kind: JOB,
+        rights: Need::Every(JOB_RIGHT_LAUNCH),
+        words: Count::between(2, RESOLVE_MAX_WORDS as u8),
+        caps: Count::exactly(0),
+    },
+    Row {
+        op: ViewOp::ResolveAppInJob,
+        opcode: RESOLVE_APP,
+        mask: WHOLE_LABEL,
+        kind: JOB,
+        rights: Need::Every(JOB_RIGHT_LAUNCH),
+        words: Count::between(4, RESOLVE_APP_MAX_WORDS as u8),
+        caps: Count::exactly(0),
+    },
 ];
 
 /// The table the view service checks every request on both its endpoints
@@ -747,7 +801,20 @@ fn block_at<'a>(
     max: usize,
 ) -> Option<(&'a [u8], usize)>
 {
-    let len = usize::try_from(*admitted.words().get(at)?).ok()?;
+    block_of(admitted, at, *admitted.words().get(at)?, max)
+}
+
+/// The name block at word `at` of `admitted`'s words as [`block_at`] reads
+/// it, its length `len` read by the caller from its length word, which also
+/// carries flags.
+fn block_of<'a>(
+    admitted: &'a Admitted<'_, ViewOp>,
+    at: usize,
+    len: u64,
+    max: usize,
+) -> Option<(&'a [u8], usize)>
+{
+    let len = usize::try_from(len).ok()?;
     if len == 0 || len > max
     {
         return None;
@@ -1025,54 +1092,124 @@ pub fn resolve_message(name: &[u8]) -> Option<IpcMessage>
     .map(crate::IpcMessageBuilder::build)
 }
 
-/// Read a [`RESOLVE_APP`] the gate admitted: the identifier and the
-/// entry's name, in place.
+/// How a [`RESOLVE_APP`] names the entry it resolves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryBy<'a>
+{
+    /// By the entry's name.
+    Name(&'a [u8]),
+    /// By the seal path of the entry's executable ([`RESOLVE_BY_EXEC`]).
+    Exec(&'a [u8]),
+}
+
+/// Read a [`RESOLVE_APP`] the gate admitted: the identifier and how the
+/// entry is named, in place.
 ///
 /// # Errors
 ///
 /// `viewd_errors::INVALID_ARGUMENT` for an identifier that is not a name
-/// block of 1 to `CREATE_APP_IDENTIFIER_MAX` bytes, an entry name that is not
-/// one of 1 to `CREATE_APP_ENTRY_MAX` bytes after it, or a word after them.
+/// block of 1 to `CREATE_APP_IDENTIFIER_MAX` bytes, its length word holding a
+/// bit set past the length but [`RESOLVE_BY_EXEC`], an entry name that is
+/// not one of 1 to `CREATE_APP_ENTRY_MAX` bytes after it, or with
+/// [`RESOLVE_BY_EXEC`] an executable path that is not one of 1 to
+/// [`RESOLVE_EXEC_MAX`] bytes, or a word after them.
 pub fn decode_resolve_app<'a>(
     admitted: &'a Admitted<'_, ViewOp>,
-) -> Result<(&'a [u8], &'a [u8]), u64>
+) -> Result<(&'a [u8], EntryBy<'a>), u64>
 {
-    let (identifier, next) =
-        block_at(admitted, 0, CREATE_APP_IDENTIFIER_MAX).ok_or(viewd_errors::INVALID_ARGUMENT)?;
-    match block_at(admitted, next, CREATE_APP_ENTRY_MAX)
+    let invalid = viewd_errors::INVALID_ARGUMENT;
+    let head = admitted.word(0);
+    let by_exec = head & RESOLVE_BY_EXEC != 0;
+    let (identifier, next) = block_of(
+        admitted,
+        0,
+        head & !RESOLVE_BY_EXEC,
+        CREATE_APP_IDENTIFIER_MAX,
+    )
+    .ok_or(invalid)?;
+    let max = if by_exec
     {
-        Some((entry, end)) if end == admitted.words().len() => Ok((identifier, entry)),
-        _ => Err(viewd_errors::INVALID_ARGUMENT),
+        RESOLVE_EXEC_MAX
+    }
+    else
+    {
+        CREATE_APP_ENTRY_MAX
+    };
+    match block_at(admitted, next, max)
+    {
+        Some((name, end)) if end == admitted.words().len() =>
+        {
+            let by = if by_exec
+            {
+                EntryBy::Exec(name)
+            }
+            else
+            {
+                EntryBy::Name(name)
+            };
+            Ok((identifier, by))
+        }
+        _ => Err(invalid),
     }
 }
 
 /// The message of a [`RESOLVE_APP`] of the entry `entry` of the app
 /// `identifier`; `None` when either is empty or longer than its bound.
 #[must_use]
+pub fn resolve_app_message(identifier: &[u8], entry: &[u8]) -> Option<IpcMessage>
+{
+    if entry.len() > CREATE_APP_ENTRY_MAX
+    {
+        return None;
+    }
+    app_message(identifier, 0, entry)
+}
+
+/// The message of a [`RESOLVE_APP`] of the entry of the app `identifier`
+/// that runs the executable `exec` ([`RESOLVE_BY_EXEC`]); `None` when
+/// either is empty or longer than its bound, or their blocks do not fit
+/// one message.
+#[must_use]
+pub fn resolve_exec_message(identifier: &[u8], exec: &[u8]) -> Option<IpcMessage>
+{
+    if exec.len() > RESOLVE_EXEC_MAX
+    {
+        return None;
+    }
+    app_message(identifier, RESOLVE_BY_EXEC, exec)
+}
+
+/// The message of a [`RESOLVE_APP`] of the identifier `identifier`, whose
+/// length word carries `flags`, then the block of `second`; `None` when
+/// either is empty, the identifier longer than its bound, or the blocks do
+/// not fit one message. The caller has bounded `second`.
 #[expect(
     clippy::large_stack_frames,
     reason = "the builder's moves between its steps hold several copies of the message (568 B \
               each) at once; on its caller's stack, 32 KiB at the smallest (a std process's main \
               thread)"
 )]
-pub fn resolve_app_message(identifier: &[u8], entry: &[u8]) -> Option<IpcMessage>
+fn app_message(identifier: &[u8], flags: u64, second: &[u8]) -> Option<IpcMessage>
 {
+    // The second block follows the identifier's length word and its bytes,
+    // the same layout `crate::with_name_block` writes.
+    let at = identifier.len().div_ceil(8).saturating_add(1);
+    let end = at
+        .saturating_add(1)
+        .saturating_add(second.len().div_ceil(8));
     if identifier.is_empty()
         || identifier.len() > CREATE_APP_IDENTIFIER_MAX
-        || entry.is_empty()
-        || entry.len() > CREATE_APP_ENTRY_MAX
+        || second.is_empty()
+        || end > MSG_DATA_WORDS_MAX
     {
         return None;
     }
-    // The entry's block follows the identifier's length word and its bytes,
-    // the same layout `crate::with_name_block` writes.
-    let at = identifier.len().div_ceil(8).saturating_add(1);
     Some(
         IpcMessage::builder(RESOLVE_APP)
-            .word(0, identifier.len() as u64)
+            .word(0, identifier.len() as u64 | flags)
             .bytes(1, identifier)
-            .word(at, entry.len() as u64)
-            .bytes(at.saturating_add(1), entry)
+            .word(at, second.len() as u64)
+            .bytes(at.saturating_add(1), second)
             .build(),
     )
 }
@@ -1232,13 +1369,13 @@ impl<'a> Paths<'a>
         self.paths.into_iter().take(self.count)
     }
 
-    /// The request of `label` carrying the paths, the working directory
-    /// `cwd` when there is one, and `caps`; the caller has checked that
-    /// `cwd` fits ([`Self::fits`]).
-    fn message(&self, label: u64, cwd: Option<&[u8]>, caps: &[u64]) -> IpcMessage
+    /// The request of `label` carrying the paths, the flags `flags` in
+    /// `data[0]`, the working directory `cwd` when there is one, and `caps`;
+    /// the caller has checked that `cwd` fits ([`Self::fits`]).
+    fn message(&self, label: u64, (flags, cwd): (u64, Option<&[u8]>), caps: &[u64]) -> IpcMessage
     {
         let mut words = [0u64; MSG_DATA_WORDS_MAX];
-        words[0] = self.count as u64 | cwd.map_or(0, |_| LAUNCH_CWD);
+        words[0] = self.count as u64 | flags | cwd.map_or(0, |_| LAUNCH_CWD);
         let mut at = 1;
         // Each path is 1 to SESSION_PATH_MAX bytes and their blocks fit after
         // data[0] (`Self::new`), and the caller checked the working
@@ -1320,6 +1457,30 @@ pub struct LaunchRequest<'a>
     pub paths: Paths<'a>,
     /// The working directory's session path, when the launch names one.
     pub cwd: Option<&'a [u8]>,
+    /// Whether the launch grants the entry's own path asks too
+    /// ([`LAUNCH_ASKS`]).
+    pub asks: bool,
+}
+
+impl LaunchRequest<'_>
+{
+    /// The message of the [`LAUNCH_VIEW`] for the child of the launcher
+    /// handle `launcher`: [`decode_launch`] reads it back as `self`. `None`
+    /// for a working directory that is empty, longer than [`CWD_PATH_MAX`]
+    /// or past the message's words.
+    #[must_use]
+    pub fn message(&self, launcher: u64) -> Option<IpcMessage>
+    {
+        if self.cwd.is_some_and(|cwd| !self.paths.fits(cwd))
+        {
+            return None;
+        }
+        let flags = if self.asks { LAUNCH_ASKS } else { 0 };
+        Some(
+            self.paths
+                .message(LAUNCH_VIEW, (flags, self.cwd), &[launcher]),
+        )
+    }
 }
 
 /// Read a [`LAUNCH_VIEW`] the gate admitted, in place.
@@ -1327,7 +1488,7 @@ pub struct LaunchRequest<'a>
 /// # Errors
 ///
 /// `viewd_errors::INVALID_ARGUMENT` for a `data[0]` with a bit set past the
-/// count but [`LAUNCH_CWD`], a count past [`PATHS_MAX`], a path that is not
+/// count but [`LAUNCH_CWD`] and [`LAUNCH_ASKS`], a count past [`PATHS_MAX`], a path that is not
 /// a name block of 1 to [`SESSION_PATH_MAX`] bytes, a working directory that
 /// is not one of 1 to [`CWD_PATH_MAX`] bytes, or a word after the last
 /// block. The caller deletes the request's caps on a refusal.
@@ -1335,7 +1496,7 @@ pub fn decode_launch<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<LaunchReq
 {
     let invalid = viewd_errors::INVALID_ARGUMENT;
     let head = admitted.word(0);
-    let (paths, at) = paths_at(admitted, head & !LAUNCH_CWD)?;
+    let (paths, at) = paths_at(admitted, head & !(LAUNCH_CWD | LAUNCH_ASKS))?;
     let (cwd, end) = if head & LAUNCH_CWD == 0
     {
         (None, at)
@@ -1349,7 +1510,11 @@ pub fn decode_launch<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<LaunchReq
     {
         return Err(invalid);
     }
-    Ok(LaunchRequest { paths, cwd })
+    Ok(LaunchRequest {
+        paths,
+        cwd,
+        asks: head & LAUNCH_ASKS != 0,
+    })
 }
 
 /// The message of a [`JOB_BADGE`] of the ceiling `paths` whose `/scratch`
@@ -1358,7 +1523,7 @@ pub fn decode_launch<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<LaunchReq
 #[must_use]
 pub fn job_badge_message(paths: &Paths<'_>, charge: u64) -> IpcMessage
 {
-    paths.message(JOB_BADGE, None, &[charge])
+    paths.message(JOB_BADGE, (0, None), &[charge])
 }
 
 /// The message of a [`LAUNCH_VIEW`] naming `paths` and the working
@@ -1372,11 +1537,12 @@ pub fn launch_view_message(
     launcher: u64,
 ) -> Option<IpcMessage>
 {
-    if cwd.is_some_and(|cwd| !paths.fits(cwd))
-    {
-        return None;
+    LaunchRequest {
+        paths: *paths,
+        cwd,
+        asks: false,
     }
-    Some(paths.message(LAUNCH_VIEW, cwd, &[launcher]))
+    .message(launcher)
 }
 
 /// Read the working directory of an [`INHERIT_VIEW`] the gate admitted, in
@@ -1423,7 +1589,7 @@ pub fn inherit_view_message(cwd: Option<&[u8]>, launcher: u64) -> Option<IpcMess
     {
         return None;
     }
-    Some(none.message(INHERIT_VIEW, cwd, &[launcher]))
+    Some(none.message(INHERIT_VIEW, (0, cwd), &[launcher]))
 }
 
 /// Read the instance of an [`ADOPT_LEADER`] the gate admitted, in place.
@@ -1773,11 +1939,12 @@ mod proofs
     //! and the fuzz target and the host tests check the round trip.
     //!
     //! The gate's decision on the whole table is
-    //! `crate::property::request_gate_holds`'s; the decoders are proven on five
+    //! `crate::property::request_gate_holds`'s; the decoders are proven on
     //! tables of its rows, whose gates search fewer rows, as
     //! `crate::property::viewd_requests_hold_on` states: the namespace and
-    //! session rows, and one table for each job row, each proof checking the
-    //! reading of its own table's requests alone.
+    //! session rows, one table for each job row or pair of rows, and the
+    //! adopt and volume rows, each proof checking the reading of its own
+    //! table's requests alone.
 
     use super::{BadgeLayout, ROWS, Table, ViewOp};
     use crate::property;
@@ -1806,8 +1973,13 @@ mod proofs
     const VOLUMES: Table<ViewOp, BadgeLayout> =
         Table::new(ROWS.split_at(VOLUME_ROWS).1.split_at(2).0);
 
-    /// The `INHERIT_VIEW` row of [`super::TABLE`], its last.
-    const INHERITS: Table<ViewOp, BadgeLayout> = Table::new(ROWS.split_at(INHERIT_ROW).1);
+    /// The `INHERIT_VIEW` row of [`super::TABLE`].
+    const INHERITS: Table<ViewOp, BadgeLayout> =
+        Table::new(ROWS.split_at(INHERIT_ROW).1.split_at(1).0);
+
+    /// The job badge's resolve rows of [`super::TABLE`], its last two:
+    /// `RESOLVE_COMMAND` and `RESOLVE_APP`.
+    const JOB_RESOLVES: Table<ViewOp, BadgeLayout> = Table::new(ROWS.split_at(JOB_RESOLVE_ROWS).1);
 
     /// The index of [`super::TABLE`]'s first job row.
     const JOB_ROWS: usize = 7;
@@ -1831,10 +2003,22 @@ mod proofs
     const _: () = assert!(ROWS[VOLUME_ROWS].opcode == super::VOLUME_PLACER);
     const _: () = assert!(ROWS[VOLUME_ROWS + 1].opcode == super::ADD_VOLUME);
 
-    /// The index of [`super::TABLE`]'s `INHERIT_VIEW` row, its last.
+    /// The index of [`super::TABLE`]'s `INHERIT_VIEW` row.
     const INHERIT_ROW: usize = VOLUME_ROWS + 2;
     const _: () = assert!(ROWS[INHERIT_ROW].opcode == super::INHERIT_VIEW);
-    const _: () = assert!(ROWS.len() == INHERIT_ROW + 1);
+
+    /// The index of [`super::TABLE`]'s job badge `RESOLVE_COMMAND` row; its
+    /// `RESOLVE_APP` row follows it, the table's last.
+    const JOB_RESOLVE_ROWS: usize = INHERIT_ROW + 1;
+    const _: () = assert!(
+        ROWS[JOB_RESOLVE_ROWS].opcode == super::RESOLVE_COMMAND
+            && ROWS[JOB_RESOLVE_ROWS].kind.code() == super::JOB.code()
+    );
+    const _: () = assert!(
+        ROWS[JOB_RESOLVE_ROWS + 1].opcode == super::RESOLVE_APP
+            && ROWS[JOB_RESOLVE_ROWS + 1].kind.code() == super::JOB.code()
+    );
+    const _: () = assert!(ROWS.len() == JOB_RESOLVE_ROWS + 2);
 
     /// Every label, badge, capability set and request of up to 6 data words is
     /// decided by [`super::TABLE`]'s first check that fails, its badge
@@ -1842,7 +2026,7 @@ mod proofs
     /// its reply the refusal's (`property::request_gate_holds`). The longest
     /// loop is the byte compare of the admitted request's 6 data words with
     /// the message's, 48 bytes, so an unwind bound of 50 covers it and the
-    /// search of the 15 rows and the walks of the capabilities.
+    /// search of the 17 rows and the walks of the capabilities.
     #[kani::proof]
     #[kani::unwind(50)]
     fn every_request_is_decided_by_the_first_failing_check()
@@ -1859,8 +2043,8 @@ mod proofs
     /// [`NODE_AND_SESSION`] admits, as [`super::TABLE`] does
     /// (`property::viewd_requests_hold_on`), is read in place or refused with
     /// `INVALID_ARGUMENT`: eight words reach an `INIT` of three one-word set
-    /// paths, a name of up to 56 bytes, a `RESOLVE_APP` of one-word names, and
-    /// every refusal. The longest loop is the harness's fill of the 8 words,
+    /// paths, a name of up to 56 bytes, a `RESOLVE_APP` of one-word names, by
+    /// an entry's name or an executable's path, and every refusal. The longest loop is the harness's fill of the 8 words,
     /// longer than the search of the 7 rows, so an unwind bound of 9 covers
     /// it.
     #[kani::proof]
@@ -1977,6 +2161,26 @@ mod proofs
         );
     }
 
+    /// Any request of up to eight words, on any label and badge, that
+    /// [`JOB_RESOLVES`] admits, as [`super::TABLE`] does, is read in place or
+    /// refused with `INVALID_ARGUMENT`: eight words reach a name of up to 56
+    /// bytes, a `RESOLVE_APP` of one-word names, by an entry's name or an
+    /// executable's path, and every refusal. The longest loop is the
+    /// harness's fill of the 8 words, longer than the search of the 2 rows,
+    /// so an unwind bound of 9 covers it.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn every_job_resolve_is_read_in_place()
+    {
+        let msg = property::any_message::<8>();
+        property::viewd_requests_hold_on(
+            &JOB_RESOLVES,
+            &msg,
+            kani::any(),
+            property::VIEW_READS_JOB_RESOLVE,
+        );
+    }
+
     /// Any `RESOLVE_COMMAND` name of up to 17 bytes is built exactly when it
     /// is not empty, and read back as it was built: three words, so a longer
     /// name repeats the two-word case. The longest loop is the builder's walk
@@ -2078,6 +2282,10 @@ mod tests
         assert_eq!(admit(&resolve_app, RESOLVER_BADGE), Ok(ViewOp::ResolveApp));
         assert_eq!(admit(&resolve_app, node_badge()), Err(Refusal::WrongKind));
         assert_eq!(admit(&resolve_app, SESSIOND_BADGE), Err(Refusal::WrongKind));
+        assert_eq!(
+            admit(&resolve_app, VOLUME_PLACER_BADGE),
+            Err(Refusal::WrongKind)
+        );
         let inherit = inherit_view_message(None, 9).unwrap();
         let job = crate::badge::Badge::with_identity_bits(JOB, JOB_RIGHT_LAUNCH, 7).raw();
         assert_eq!(admit(&inherit, job), Ok(ViewOp::InheritView));
@@ -2272,7 +2480,10 @@ mod tests
             ..resolve_app_message(identifier, entry).unwrap()
         };
         let admitted = crate::gate::gate_with(&TABLE, &msg, |_| {}).unwrap();
-        assert_eq!(decode_resolve_app(&admitted), Ok((identifier, entry)));
+        assert_eq!(
+            decode_resolve_app(&admitted),
+            Ok((identifier, EntryBy::Name(entry)))
+        );
         let mut trailing = IpcMessage::builder(RESOLVE_APP)
             .words(0, msg.words())
             .word(msg.word_count(), 0)
@@ -2295,6 +2506,115 @@ mod tests
             )
             .is_some()
         );
+    }
+
+    // Defect caught: a RESOLVE_APP by executable read as one by name, or by
+    // name as one by executable; a path read at the entry name's bound, or
+    // one whose blocks pass the message built; a flag past RESOLVE_BY_EXEC
+    // in the length word taken.
+    #[test]
+    fn a_resolve_by_executable_reads_its_path_exactly()
+    {
+        let (identifier, exec) = (&b"test.seraph.hidden"[..], &b"bin/hidden"[..]);
+        let msg = IpcMessage {
+            badge: RESOLVER_BADGE,
+            ..resolve_exec_message(identifier, exec).unwrap()
+        };
+        assert_eq!(msg.word(0), identifier.len() as u64 | RESOLVE_BY_EXEC);
+        let admitted = crate::gate::gate_with(&TABLE, &msg, |_| {}).unwrap();
+        assert_eq!(
+            decode_resolve_app(&admitted),
+            Ok((identifier, EntryBy::Exec(exec)))
+        );
+        let long = [b'p'; RESOLVE_EXEC_MAX];
+        let read = |msg: &IpcMessage| {
+            let msg = IpcMessage {
+                badge: RESOLVER_BADGE,
+                ..*msg
+            };
+            let admitted = crate::gate::gate_with(&TABLE, &msg, |_| {}).unwrap();
+            decode_resolve_app(&admitted).map(|(_, by)| by == EntryBy::Exec(&long))
+        };
+        assert_eq!(
+            read(&resolve_exec_message(identifier, &long).unwrap()),
+            Ok(true)
+        );
+        assert!(resolve_exec_message(identifier, &[b'p'; RESOLVE_EXEC_MAX + 1]).is_none());
+        assert!(resolve_exec_message(identifier, b"").is_none());
+        assert!(resolve_exec_message(&[b'a'; CREATE_APP_IDENTIFIER_MAX], &long).is_none());
+        let with_head = |msg: &IpcMessage, head: u64| {
+            IpcMessage::builder(RESOLVE_APP)
+                .words(0, msg.words())
+                .word(0, head)
+                .build()
+        };
+        // A path past the entry name's bound, without the flag, is refused.
+        let by_name = with_head(
+            &resolve_exec_message(identifier, &long).unwrap(),
+            identifier.len() as u64,
+        );
+        assert_eq!(read(&by_name), Err(viewd_errors::INVALID_ARGUMENT));
+        let flagged = with_head(&msg, msg.word(0) | (1 << 40));
+        assert_eq!(read(&flagged), Err(viewd_errors::INVALID_ARGUMENT));
+    }
+
+    // Defect caught: a resolve on a job badge served on the leader's
+    // resolver's row, so read in the session view, or a job badge without
+    // the right to launch admitted to resolve.
+    #[test]
+    fn a_job_badge_resolves_on_its_own_rows()
+    {
+        let launcher = |rights| crate::badge::Badge::with_identity_bits(JOB, rights, 7).raw();
+        let resolve = resolve_message(b"hello").unwrap();
+        let resolve_app = resolve_app_message(b"a.b", b"c").unwrap();
+        let by_exec = resolve_exec_message(b"a.b", b"bin/c").unwrap();
+        assert_eq!(
+            admit(&resolve, launcher(JOB_RIGHT_LAUNCH)),
+            Ok(ViewOp::ResolveInJob)
+        );
+        for msg in [resolve_app, by_exec]
+        {
+            assert_eq!(
+                admit(&msg, launcher(JOB_RIGHT_LAUNCH)),
+                Ok(ViewOp::ResolveAppInJob)
+            );
+            assert_eq!(admit(&msg, RESOLVER_BADGE), Ok(ViewOp::ResolveApp));
+            assert_eq!(
+                admit(&msg, launcher(JOB_RIGHT_LEADER)),
+                Err(Refusal::MissingRight)
+            );
+        }
+        assert_eq!(
+            admit(&resolve, launcher(JOB_RIGHT_LAUNCH.union(JOB_RIGHT_LEADER))),
+            Ok(ViewOp::ResolveInJob)
+        );
+        assert_eq!(
+            admit(&resolve, launcher(JOB_RIGHT_LEADER)),
+            Err(Refusal::MissingRight)
+        );
+    }
+
+    // Defect caught: a launch's LAUNCH_ASKS flag lost by the builder or the
+    // decoder, read as part of the path count, or a launch built without it
+    // read as granting the asks.
+    #[test]
+    fn a_launchs_asks_flag_reads_back_as_built()
+    {
+        let paths = Paths::new(&[b"/temp"]).unwrap();
+        let job = crate::badge::Badge::with_identity_bits(JOB, JOB_RIGHT_LAUNCH, 7).raw();
+        for (asks, cwd) in [(false, None), (true, None), (true, Some(&b"/temp"[..]))]
+        {
+            let request = LaunchRequest { paths, cwd, asks };
+            let msg = IpcMessage {
+                badge: job,
+                ..request.message(9).unwrap()
+            };
+            assert_eq!(msg.word(0) & LAUNCH_ASKS != 0, asks);
+            let admitted = crate::gate::gate_with(&TABLE, &msg, |_| {}).unwrap();
+            assert_eq!(decode_launch(&admitted), Ok(request));
+        }
+        let plain = launch_view_message(&paths, None, 9).unwrap();
+        assert_eq!(plain.word(0), 1);
     }
 
     // Defect caught: a resolve answer whose app block a launcher cannot pass
@@ -2446,7 +2766,7 @@ mod tests
         assert_eq!(read(&unflagged, &files, None), invalid);
         let other_bit = IpcMessage::builder(LAUNCH_VIEW)
             .words(0, launch.words())
-            .word(0, launch.word(0) | (1 << 33))
+            .word(0, launch.word(0) | (1 << 34))
             .cap(9)
             .build();
         assert_eq!(read(&other_bit, &files, None), invalid);

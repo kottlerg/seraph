@@ -1,7 +1,8 @@
 # viewd IPC Interface
 
 IPC interface specification for the view service: its four endpoints, sessiond's `INIT` and
-`ADOPT_LEADER`, a launcher's `RESOLVE_COMMAND` and `RESOLVE_APP`, the leader's `JOB_BADGE`,
+`ADOPT_LEADER`, a launcher's `RESOLVE_COMMAND` and `RESOLVE_APP`, on the leader's resolver or a
+job badge, the leader's `JOB_BADGE`,
 `REFERRALS` and `VOLUME_PLACER`, a job badge's `LAUNCH_VIEW` and `TICKET`, a volume placer's
 `ADD_VOLUME`, the namespace labels its node caps serve, and
 the fs-driver labels of its tmpfs and apps endpoints. The label values, the request decoders and the
@@ -21,8 +22,8 @@ the session's life, and serves the view service a cap on each in its named round
   leader holds one with Grant, badged `LEADER_RESOLVER_BADGE` (kind 2 with `RESOLVER_RIGHT_JOBS`),
   its `viewd.resolver`, for `RESOLVE_COMMAND`, `RESOLVE_APP`, `JOB_BADGE`, `REFERRALS` and
   `VOLUME_PLACER`, and sessiond a copy of it for an app leader's `RESOLVE_APP`; a job badge (kind 3)
-  serves `LAUNCH_VIEW`, `TICKET` and `INHERIT_VIEW`, and a volume placer (kind 4,
-  `VOLUME_PLACER_BADGE`) `ADD_VOLUME` alone.
+  serves `LAUNCH_VIEW`, `TICKET`, `INHERIT_VIEW`, and `RESOLVE_COMMAND` and `RESOLVE_APP` within
+  the view it names, and a volume placer (kind 4, `VOLUME_PLACER_BADGE`) `ADD_VOLUME` alone.
 - **The namespace endpoint**, `viewd.namespace`, from which the view service mints every node cap
   of the view (namespace-protocol's badge: the node in bits 0 to 39, the rights from bit 40, of kind
   0) and on which its namespace threads receive.
@@ -37,10 +38,12 @@ The request and namespace endpoints check each request against one table, `viewd
 before a handler sees it; a refusal is `ipc::gate::REQUEST_REFUSED` with the refusal's code in
 `data[0]`. The table's node rows serve kind 0, `INIT`'s and `ADOPT_LEADER`'s kind 1,
 `RESOLVE_COMMAND`'s, `RESOLVE_APP`'s, `JOB_BADGE`'s, `REFERRALS`' and `VOLUME_PLACER`'s kind 2,
-`LAUNCH_VIEW`'s, `TICKET`'s and `INHERIT_VIEW`'s kind 3, and `ADD_VOLUME`'s kind 4, so a request on
-a badge of the wrong kind is refused `WrongKind` by the gate, and a `JOB_BADGE`, a `REFERRALS` or a
-`VOLUME_PLACER` on a resolver without `RESOLVER_RIGHT_JOBS`, a `LAUNCH_VIEW`, a `TICKET` or an
-`INHERIT_VIEW` on a job badge without `JOB_RIGHT_LAUNCH`, or an `ADD_VOLUME` on a kind-4 badge
+`LAUNCH_VIEW`'s, `TICKET`'s and `INHERIT_VIEW`'s kind 3, a second row of each of `RESOLVE_COMMAND`
+and `RESOLVE_APP` kind 3, and `ADD_VOLUME`'s kind 4, so a request on a badge of the wrong kind is
+refused `WrongKind` by the gate, and a `JOB_BADGE`, a `REFERRALS` or a `VOLUME_PLACER` on a
+resolver without `RESOLVER_RIGHT_JOBS`, a `LAUNCH_VIEW`, a `TICKET`, an `INHERIT_VIEW`, a
+`RESOLVE_COMMAND` or a `RESOLVE_APP` on a job badge without `JOB_RIGHT_LAUNCH`, or an
+`ADD_VOLUME` on a kind-4 badge
 without `VOLUME_RIGHT_ADD`, is refused `MissingRights`. A request the gate admits on the endpoint
 that does not serve its operation (`ViewOp::endpoint`), such as a namespace label sent on the
 request endpoint by the endpoint's unbadged original, is refused `WrongKind` the same way.
@@ -62,6 +65,8 @@ request endpoint by the endpoint's unbadged original, is refused `WrongKind` the
 | `VOLUME_PLACER` (9) | 2, `RESOLVER_RIGHT_JOBS` | 0 | 0 |
 | `ADD_VOLUME` (10) | 4, `VOLUME_RIGHT_ADD` | 2 to `ADD_VOLUME_MAX_WORDS` | 1 |
 | `INHERIT_VIEW` (11) | 3, `JOB_RIGHT_LAUNCH` | 1 to `PATHS_MAX_WORDS` | 1 |
+| `RESOLVE_COMMAND` (2) | 3, `JOB_RIGHT_LAUNCH` | 2 to `RESOLVE_MAX_WORDS` | 0 |
+| `RESOLVE_APP` (3) | 3, `JOB_RIGHT_LAUNCH` | 4 to `RESOLVE_APP_MAX_WORDS` | 0 |
 
 The tmpfs endpoint checks each request against the fs-driver protocol's table,
 `namespace_protocol::driver::TABLE`, and answers a refusal `REQUEST_REFUSED` the same way
@@ -126,7 +131,8 @@ A refused `INIT`'s caps are deleted.
 
 Resolve a name of `/commands` to its app and entry, for a launcher to create it with
 `CREATE_FROM_APP` ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md)
-§ Label 39).
+§ Label 39). On the leader's resolver it resolves in the session view; on a job badge, in the view
+the badge names (§ Resolving on a job badge).
 
 | Word | Content |
 |---|---|
@@ -159,23 +165,54 @@ the seal's interpreter names, under that root.
 | `NOT_FOUND` | `/commands` holds no such name; the entry's interpreter is no app of the view under the seal's root; or a store directory is absent |
 | `SEAL_MISMATCH` | The seal's body's SHA-512 is not the row's seal hash, the seal does not parse, or it holds no entry of the command's name |
 | `IO_ERROR` | The seal cannot be read, a walk to a store directory fails or does not answer in time, or the app block does not encode |
+| `STALE_JOB` | On a job badge: the badge's job or launch view has ended |
+| `OUT_OF_MEMORY` | On a job badge: the root of a tree of an app could not be minted |
+
+On a job badge, `NOT_FOUND` also answers a view that holds no `/commands`.
+
+### Resolving on a job badge
+
+A launched process holds no resolver: its `viewd.job` resolves `RESOLVE_COMMAND` and `RESOLVE_APP`,
+so it can create a command or an app its view holds and launch it into its job (`LAUNCH_VIEW`). The
+resolve is answered from the view the badge names, the session view for the leader's badge, whether
+or not the job's first process was launched, since a resolve launches nothing: a name resolves only
+when that view holds `/commands`, and an app only when its `/apps` lists it; anything else is
+answered `NOT_FOUND`, as an app the session does not hold.
+
+The answer carries the view service's own read-only tree of the app, the root of its
+`/apps/<identifier>` on the apps endpoint ([apps.md](apps.md)), in place of the store directory, and
+the tree of the interpreter for an interpreted entry, which `CREATE_FROM_APP` walks as it walks a
+store directory ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) §
+Label 39). A job's process is so given only trees that hold the files the verified seal commits,
+never a store directory or a node of the session's storage. The tree of a command's app is answered
+whether or not the view's `/apps` lists the app, since holding `/commands` is what lets a process
+run the session's commands, and the interpreter's tree whether or not it lists the interpreter's
+app, since an interpreted entry is created only with it. Either tree, as one the view's `/apps`
+lists, lets its holder create any entry of the app that is not hidden, and launch it within its own
+view: a job badge so reaches the apps of the commands its view holds and the interpreters of the
+entries it resolves, besides the apps its `/apps` lists.
 
 ---
 
 ## Label 3: `RESOLVE_APP`
 
-Resolve an entry of an app of the view, named by the app's identifier and the entry's name, for
-its creator to create it with `CREATE_FROM_APP`. sessiond resolves an app leader's entry with it
-before it creates the leader.
+Resolve an entry of an app of the view, named by the app's identifier and the entry's name or the
+path of the executable it runs, for its creator to create it with `CREATE_FROM_APP`. sessiond
+resolves an app leader's entry with it before it creates the leader. On the leader's resolver it
+resolves in the session view; on a job badge, in the view the badge names, as `RESOLVE_COMMAND`
+does (§ Resolving on a job badge).
 
 | Word | Content |
 |---|---|
-| `data[0]` | The identifier's length, 1 to `CREATE_APP_IDENTIFIER_MAX` (255) bytes |
+| `data[0]` | The identifier's length, 1 to `CREATE_APP_IDENTIFIER_MAX` (255) bytes, in bits 0 to 31; `RESOLVE_BY_EXEC` (bit 32) names the entry by its executable |
 | `data[1]` on | The identifier's bytes, zero-padded to a whole word |
-| Then | The entry name's length, 1 to `CREATE_APP_ENTRY_MAX` (64) bytes, then its bytes, zero-padded to a whole word; no word after them |
+| Then | The entry name's length, 1 to `CREATE_APP_ENTRY_MAX` (64) bytes, or with `RESOLVE_BY_EXEC` the executable's path, 1 to `RESOLVE_EXEC_MAX` (255) bytes, then its bytes, zero-padded to a whole word; no word after them. The blocks together fit the message (`RESOLVE_APP_MAX_WORDS`, 64) |
 
 The view service finds the app among the apps of the view, so an identifier the composition refused
-is not found, reads its seal as for `RESOLVE_COMMAND` and takes the named entry from it. A hidden
+is not found, and reads its seal as for `RESOLVE_COMMAND`. It takes the named entry from the seal,
+or with `RESOLVE_BY_EXEC` the one entry whose executable, its seal line's path relative to the
+app's tree, is the path: the seal names its entries by name alone, so two entries may run one
+executable, and such a path is refused `EXEC_AMBIGUOUS` rather than answered with either. A hidden
 entry is answered as any other: the answer grants no create, which procmgr decides on the creator's
 rights ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 39).
 
@@ -183,11 +220,13 @@ Reply `SUCCESS` as `RESOLVE_COMMAND`'s.
 
 | Code | Meaning |
 |---|---|
-| `INVALID_ARGUMENT` | A name block does not read, or a word follows the entry's |
+| `INVALID_ARGUMENT` | A name block does not read, a bit of `data[0]` beside the length and `RESOLVE_BY_EXEC` is set, or a word follows the entry's |
 | `NOT_INIT` | No `INIT` has composed the view |
-| `NOT_FOUND` | The view holds no app of the identifier; its seal holds no entry of the name; the entry's interpreter is no app of the view under the seal's root; or a store directory is absent |
+| `NOT_FOUND` | The view holds no app of the identifier; its seal holds no entry of the name, or none that runs the executable; the entry's interpreter is no app of the view under the seal's root; or a store directory is absent |
+| `EXEC_AMBIGUOUS` | With `RESOLVE_BY_EXEC`: two or more entries of the seal run the executable |
 | `SEAL_MISMATCH` | The seal's body's SHA-512 is not the row's seal hash, or the seal does not parse |
 | `IO_ERROR` | As for `RESOLVE_COMMAND` |
+| `STALE_JOB`, `OUT_OF_MEMORY` | On a job badge, as for `RESOLVE_COMMAND` |
 
 ---
 
@@ -235,7 +274,7 @@ holds as `viewd.job`, which launches into the same job.
 
 | Word | Content |
 |---|---|
-| `data[0]` | The count of paths, 0 to `PATHS_MAX` (9), as `JOB_BADGE`'s; with `LAUNCH_CWD` (bit 32) set, a working directory follows the paths |
+| `data[0]` | The count of paths, 0 to `PATHS_MAX` (9), as `JOB_BADGE`'s; with `LAUNCH_CWD` (bit 32) set, a working directory follows the paths; with `LAUNCH_ASKS` (bit 33) set, the launched entry's own path asks are granted beside the paths |
 | `data[1]` on | One name block per path, as `JOB_BADGE`'s; then, with `LAUNCH_CWD`, the working directory's name block, 1 to `CWD_PATH_MAX` (496) bytes |
 | cap[0] | The child's launcher handle, carrying `LAUNCHER_RIGHT_QUERY` and `LAUNCHER_RIGHT_OBSERVE`, with the Send and Grant rights, since `OBSERVE` moves a cap through it; the view service deletes it on every path |
 
@@ -246,7 +285,12 @@ procmgr for the identity the child was created with (`QUERY_IDENTITY`), maps it 
 view, reads the app's manifest under the recorded seal (`READ_APP_FILE`) and checks it against the
 seal, and composes the grant: each root entry held by the launcher's view, asked by the launched
 entry, and within the job's ceiling, a launch naming one beyond the ceiling being referred to the
-leader instead (§ Label 7); each `/apps/<identifier>` the launcher's view holds, passed
+leader instead (§ Label 7); with `LAUNCH_ASKS`, each part of the namespace the entry's own path
+asks name (`files`, `commands`, `home`, `temp`, `runtime`, `namespace`, `namespace:read`,
+`volume:<name>`) that the launcher's view holds, granted or referred as a named path of it is, and
+none the launcher's view does not hold, which is left out of the view rather than refused, beside
+the named paths, whose checks and refusals stand ([docs/launch.md](launch.md) § The grant); each
+`/apps/<identifier>` the launcher's view holds, passed
 down the job; and the app's own storage its entry declares, which a path may name only as the
 child's own. It walks the working directory, when the launch names one, in the child's composed
 view. It installs the view on the child through the view installer sessiond handed it
@@ -258,9 +302,10 @@ badges, are freed.
 Reply `SUCCESS` with no word and no cap: the view is installed, and the child may start.
 
 Reply `PENDING` with `data[0]` the ticket and no cap when every path passes the checks above and
-some lie beyond the job's ceiling: the launch is referred to the leader, nothing is installed and
-nothing of the caller's is kept, and the child stays unstarted. `TICKET` on the same badge reads
-the referral's end (§ Label 8; [docs/launch.md](launch.md) § Referrals).
+some lie beyond the job's ceiling, or, with `LAUNCH_ASKS`, a part an ask places does: the launch is
+referred to the leader, nothing is installed and nothing of the caller's is kept, and the child
+stays unstarted. `TICKET` on the same badge reads the referral's end (§ Label 8;
+[docs/launch.md](launch.md) § Referrals).
 
 | Code | Meaning |
 |---|---|
@@ -275,8 +320,8 @@ the referral's end (§ Label 8; [docs/launch.md](launch.md) § Referrals).
 | `LEADER_ONLY` | The entry's `callers` is `leader` and the badge lacks `JOB_RIGHT_LEADER` |
 | `NOT_IN_VIEW` | The launcher's view does not hold a path, an `/apps/<identifier>` or a volume among them |
 | `NOT_DECLARED` | A path names `/settings/<identifier>` or `/containers/<identifier>` that is not the launched app's own storage its entry declares, or the session holds no owner storage |
-| `NOT_ASKED` | No ask of the launched entry covers a path |
-| `REFERRALS_FULL` | A path lies beyond the job's ceiling while the job holds `REFERRALS_PER_JOB` (4) tickets, or the session has spent its ticket serials |
+| `NOT_ASKED` | No ask of the launched entry covers a path the launch names |
+| `REFERRALS_FULL` | A path, or with `LAUNCH_ASKS` a part an ask places, lies beyond the job's ceiling while the job holds `REFERRALS_PER_JOB` (4) tickets, or the session has spent its ticket serials |
 | `CWD_ABSENT` | The child's composed view does not hold the working directory |
 | `LIMIT` | The view service holds `LAUNCH_VIEWS_MAX` (64) launch views or observes `PROCESSES_MAX` (96) processes, the session has spent its view serials, or the groups of the launched app do not fit the session's `GROUPS_HELD_MAX` (256) |
 | `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |

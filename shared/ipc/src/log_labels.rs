@@ -72,13 +72,13 @@ pub const HANDOVER_PULL: u64 = 13;
 /// * `RELEASE_ACK` (0) — it sets its handover-complete flag and
 ///   `sys_thread_exit`s on its next loop iteration.
 /// * `RELEASE_PENDING` (1) — a display name changed after its slot was
-///   sent; init-logd keeps serving, and real-logd drains again with
-///   [`HANDOVER_PULL`] before it repeats the release. Init-logd defers
-///   a bounded number of times (`MAX_RELEASE_DEFERRALS`) and then
-///   acknowledges.
+///   sent, or the history holds an entry the drain has not sent (a line
+///   taken after the last `DONE`); init-logd keeps serving, and real-logd
+///   drains again with [`HANDOVER_PULL`] before it repeats the release.
+///   Init-logd defers a bounded number of times (`MAX_RELEASE_DEFERRALS`)
+///   and then acknowledges.
 ///
-/// See `services/logd/docs/handover-protocol.md` § Name changes during
-/// the drain.
+/// See `services/logd/docs/handover-protocol.md` § Deferred releases.
 ///
 /// Decoupling termination from the multi-chunk data drain keeps a
 /// dropped data chunk (a kernel IPC rendezvous race on the shared,

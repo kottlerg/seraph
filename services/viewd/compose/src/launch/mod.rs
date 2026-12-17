@@ -571,6 +571,43 @@ pub struct Composed<'a>
     pub referred: Holdings,
 }
 
+/// What a launch grants beside the paths it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grants
+{
+    /// The paths it names alone.
+    Named,
+    /// The paths it names, and each of the launched entry's own path asks
+    /// whose part the caller's view holds (`viewd_labels::LAUNCH_ASKS`).
+    NamedAndAsks,
+}
+
+/// The part of the session namespace the ask `ask` names, and the access
+/// it asks for there: `namespace` the whole namespace read-write,
+/// `namespace:read` read-only, and an entry's own ask, as
+/// `volume:<name>` its volume, read-write, as [`asked`] grants them.
+/// `None` for an ask that names no part a launch grants (`designated`,
+/// `pty`, a space, a named capability) and for a volume the session has
+/// not placed.
+fn ask_part(ask: &Ask<'_>, volume: &dyn Fn(&[u8]) -> Option<usize>) -> Option<(Part, Access)>
+{
+    let entry = |entry| Some((Part::Entry(entry), Access::ReadWrite));
+    match *ask
+    {
+        Ask::Files => entry(Entry::Files),
+        Ask::Commands => entry(Entry::Commands),
+        Ask::Home => entry(Entry::SettingsCommon),
+        Ask::Temp => entry(Entry::Temp),
+        Ask::Runtime => entry(Entry::Runtime),
+        Ask::Namespace => Some((Part::Root, Access::ReadWrite)),
+        Ask::NamespaceRead => Some((Part::Root, Access::ReadOnly)),
+        Ask::Volume(name) => volume(name)
+            .filter(|&index| index < VOLUMES_HELD_MAX)
+            .map(|index| (Part::Volume(index), Access::ReadWrite)),
+        Ask::Designated | Ask::Pty | Ask::Space(_) | Ask::Capability(_) => None,
+    }
+}
+
 /// The access the asks `asks` grant `named` at; `None` when none covers
 /// it. An entry's own ask grants it read-write, as `volume:<name>` does
 /// `/volumes/<name>`; `namespace` covers `/`, every entry and every
@@ -593,7 +630,8 @@ fn asked(asks: &[Ask<'_>], named: Named<'_>) -> Option<Access>
 }
 
 /// The grant of a child whose entry is `launched`, launched by `from`
-/// naming the session paths `paths`.
+/// naming the session paths `paths`, and with [`Grants::NamedAndAsks`]
+/// the entry's own path asks too.
 ///
 /// Each path of a root entry or a volume must name a grantable entry or a
 /// placed volume, lie in the caller's view and be covered by an ask. Within
@@ -610,12 +648,21 @@ fn asked(asks: &[Ask<'_>], named: Named<'_>) -> Option<Access>
 /// the child's own, declared: the child holds it by the declaration, named
 /// or not.
 ///
+/// With [`Grants::NamedAndAsks`], each of the entry's own asks that names a
+/// part of the namespace ([`ask_part`]) is then placed as a named path of
+/// that part is, at the ask's access, within the ceiling or referred beyond
+/// it, when the caller's view holds the part; one the caller's view does
+/// not hold is absent from the grant, never refused and never widened. A
+/// path the launch names keeps its checks and refusals.
+///
 /// # Errors
 ///
-/// The first path's [`Refusal`], in the order of the checks above.
+/// The first named path's [`Refusal`], in the order of the checks above;
+/// an ask never refuses.
 pub fn grant<'a>(
     launched: Launched<'_, '_>,
     paths: impl IntoIterator<Item = &'a [u8]>,
+    grants: Grants,
     from: Launcher<'_>,
 ) -> Result<Composed<'a>, Refusal<'a>>
 {
@@ -657,25 +704,27 @@ pub fn grant<'a>(
         };
         let held_at = caller.access_of(part).ok_or(Refusal::NotInView(path))?;
         let ask = asked(launched.asks, what).ok_or(Refusal::NotAsked(path))?;
-        let Some(within) = ceiling.access_of(part)
-        else
+        place(
+            part,
+            (held_at, ask),
+            (caller, ceiling),
+            (&mut held, &mut referred),
+        );
+    }
+    if grants == Grants::NamedAndAsks
+    {
+        for (part, ask) in launched.asks.iter().filter_map(|ask| ask_part(ask, volume))
         {
-            refer(&mut referred, part, caller, ask);
-            continue;
-        };
-        held.widen(part, held_at.min(ask).min(within));
-        if part == Part::Root
-        {
-            for entry in Entry::ALL
+            // An ask whose part the caller's view does not hold is absent.
+            if let Some(held_at) = caller.access_of(part)
             {
-                let access = narrowest([caller.access(entry), Some(ask), ceiling.access(entry)]);
-                if let Some(access) = access
-                {
-                    held.set(entry, access);
-                }
+                place(
+                    part,
+                    (held_at, ask),
+                    (caller, ceiling),
+                    (&mut held, &mut referred),
+                );
             }
-            let (read_write, read_only) = caller.volumes_within(ask, ceiling);
-            held.set_volumes(read_write, read_only);
         }
     }
     Ok(Composed {
@@ -687,6 +736,39 @@ pub fn grant<'a>(
         passed,
         referred,
     })
+}
+
+/// Place `part`, which the caller holds at `held_at` and an ask covers at
+/// `ask`: within `ceiling` into `held` at the narrowest of the three, `/`
+/// with every entry and volume the caller holds within the ceiling; beyond
+/// it into `referred` ([`refer`]).
+fn place(
+    part: Part,
+    (held_at, ask): (Access, Access),
+    (caller, ceiling): (&Holdings, &Holdings),
+    (held, referred): (&mut Holdings, &mut Holdings),
+)
+{
+    let Some(within) = ceiling.access_of(part)
+    else
+    {
+        refer(referred, part, caller, ask);
+        return;
+    };
+    held.widen(part, held_at.min(ask).min(within));
+    if part == Part::Root
+    {
+        for entry in Entry::ALL
+        {
+            let access = narrowest([caller.access(entry), Some(ask), ceiling.access(entry)]);
+            if let Some(access) = access
+            {
+                held.set(entry, access);
+            }
+        }
+        let (read_write, read_only) = caller.volumes_within(ask, ceiling);
+        held.set_volumes(read_write, read_only);
+    }
 }
 
 /// Refer `part`, beyond the ceiling, into `referred` at the narrower of

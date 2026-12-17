@@ -74,8 +74,11 @@ and Chain of Trust](signing.md) § Seals and Sets), and
 its seal (§ The manifest). xtask's packer writes every image's store, `/system/apps/`, and its set,
 `/system/config/apps.set`, both empty since no program of the image is an app yet, and the test sets
 of the test apps in a services-layer image or a test image ([testing.md](testing.md) § Sysroot
-layout), refusing an app whose manifest does not decode or disagrees with its seal. Each session's
-view service reads the sets its profile lists, the image set unless the profile names others, and,
+layout), refusing an app whose manifest does not decode or disagrees with its seal; the one
+exception is a test-set path no shipped app takes, through which the image builder seals the test
+app whose manifest disagrees on purpose, so that the view service's refusal of it at its launch is
+tested ([xtask/README.md](../xtask/README.md)). Each session's view service reads the sets its
+profile lists, the image set unless the profile names others, and,
 where image policy admits a provisioning statement and the profile's `trust` rule names the machine
 scope, the machine set through the statement's verified-index handle sessiond passes it, refusing
 one below the highest machine-set `sequence` this boot has seen (§ Stores and sets), and composes

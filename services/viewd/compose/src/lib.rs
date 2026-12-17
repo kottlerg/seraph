@@ -531,6 +531,7 @@ fn keyed(top: &[u8], pin: &Pin, names: &[&[u8]]) -> Vec<u8>
 
 pub mod launch;
 pub mod referral;
+pub mod resolve;
 
 #[cfg(test)]
 mod tests;

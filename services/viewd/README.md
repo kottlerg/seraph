@@ -27,7 +27,9 @@ end revokes every capability minted on them
   sessiond installs as the leader's namespace root, and the machine set's `sequence` it accepted.
   A launcher's `RESOLVE_COMMAND` resolves a name of `/commands` to the block `CREATE_FROM_APP`
   takes and the app's store directory, and `RESOLVE_APP` an app's identifier and an entry's name
-  to the same answer, which sessiond takes for an app leader
+  or executable to the same answer, which sessiond takes for an app leader; on a job badge, each
+  resolves only within the view the badge names, answered with the view service's own trees of
+  the apps
   ([docs/ipc-interface.md](docs/ipc-interface.md)). The leader starts jobs on it (`JOB_BADGE`),
   and a job badge composes and installs the launch view of a child `CREATE_FROM_APP` made
   (`LAUNCH_VIEW`), or installs its own launch view on a same-app child of its holder

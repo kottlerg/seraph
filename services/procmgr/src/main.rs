@@ -3850,13 +3850,14 @@ struct Loader<'r>
 impl Loader<'_>
 {
     /// Load `body`, the binary `image_key` names, as the child placed by
-    /// `sched`. The binary is named by its body, which the child's entry
-    /// keeps; a creator's private image shares nothing
-    /// (services/procmgr/README.md § Image Sharing).
+    /// `sched`, whose `ProcessInfo` names `exec`. The binary is named by
+    /// its body, which the child's entry keeps; a creator's private image
+    /// shares nothing (services/procmgr/README.md § Image Sharing).
     fn load(
         self,
         body: process::ServedBody<'_>,
         image_key: &process_table::image_share::ImageKey,
+        exec: process::ExecName<'_>,
         sched: process::ChildSched,
     ) -> Result<process::CreateResult, u64>
     {
@@ -3871,7 +3872,10 @@ impl Loader<'_>
             &self.ctx.deaths,
             self.relay,
             sched,
-            image_key,
+            &process::Image {
+                key: image_key,
+                exec,
+            },
             self.sharing,
             self.source,
             self.ipc_buf,
@@ -3921,16 +3925,17 @@ fn create_signed(
         hash: verified.attrs.body_hash,
         len: verified.attrs.body_len,
     };
-    loader.load(body, &image_key, *sched)
+    loader.load(body, &image_key, process::ExecName::NONE, *sched)
 }
 
 /// Create the child of an app: read its executable through the app's
 /// verified seal on the child's `account` ([`app_create::load`]), which
 /// carries no signature of its own, give the child the app role alone as its
 /// policy (`process_table::sign_policy::app_child_roles`), check that the
-/// image serves the body's release, load it, and record the app's identity
-/// on its entry (`process_table::ProcessTable::record_app`). The buffer goes
-/// back to memmgr on return.
+/// image serves the body's release, load it, naming its executable in its
+/// `ProcessInfo` (`app_create::LoadedApp::exec_name`), and record the app's
+/// identity on its entry (`process_table::ProcessTable::record_app`). The
+/// buffer goes back to memmgr on return.
 ///
 /// # Errors
 /// [`app_create::load`]'s codes; `INVALID_ELF` or `RELEASE_NOT_SERVED` when
@@ -3946,7 +3951,7 @@ fn create_app(
     let app = app_create::load(ctx, app, account, ipc_buf)?;
     sched.sign_roles = process_table::sign_policy::app_child_roles(sched.sign_roles);
     let body = process::ServedBody::check(app.buffer.bytes(), &app.exec)?;
-    let created = loader.load(body, &app.key, *sched)?;
+    let created = loader.load(body, &app.key, app.exec_name(), *sched)?;
     // The child is suspended and its handle is only in the reply the create
     // has not made, so no request reads its identity before it is recorded.
     ctx.tables

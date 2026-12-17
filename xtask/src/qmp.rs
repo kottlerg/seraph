@@ -12,7 +12,9 @@
 //! test), and
 //! `block_set_io_throttle` and `query-pci` (the `blk-stall` case),
 //! `system_powerdown` (the power-button test), `system_reset` (the persistent-store
-//! test); and waits for the
+//! test), and `x-query-virtio`, `x-query-virtio-queue-status` and
+//! `x-query-virtio-queue-element` (the stall record, `crate::stall_record`); and
+//! waits for the
 //! `SHUTDOWN` event (the reboot and power-button tests, and the classified
 //! run, `commands/run/classified.rs`) and the
 //! `DEVICE_DELETED` event (the hotplug test).
@@ -308,7 +310,7 @@ fn shutdown_reason(line: &str) -> Option<&str>
 /// The string value of the first `"key"` of the QMP line `line`, read up to
 /// its closing quote (the values read hold no escaped quote); `None` when
 /// it has none.
-fn string_field<'a>(line: &'a str, key: &str) -> Option<&'a str>
+pub(crate) fn string_field<'a>(line: &'a str, key: &str) -> Option<&'a str>
 {
     let (_, rest) = line.split_once(&format!("\"{key}\""))?;
     let rest = rest
@@ -317,6 +319,57 @@ fn string_field<'a>(line: &'a str, key: &str) -> Option<&'a str>
         .trim_start()
         .strip_prefix('"')?;
     rest.split_once('"').map(|(v, _)| v)
+}
+
+/// The unsigned integer value of the first `"key"` of the QMP text `text`;
+/// `None` when it has none or its value is not one.
+pub(crate) fn number_field(text: &str, key: &str) -> Option<u64>
+{
+    let (_, rest) = text.split_once(&format!("\"{key}\""))?;
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest.get(..end)?.parse().ok()
+}
+
+/// The reply line of `x-query-virtio`: the QOM path and name of each virtio
+/// device of the machine.
+pub fn x_query_virtio(socket: &Path) -> Result<String>
+{
+    let mut client = Client::connect(socket)?;
+    client.send(r#"{"execute":"x-query-virtio"}"#)?;
+    client.read_result().context("x-query-virtio")
+}
+
+/// The reply lines of `x-query-virtio-queue-status` and then
+/// `x-query-virtio-queue-element` (the element at the device's next
+/// available index, with the driver's available index as the device reads
+/// it) of queue `queue` of the virtio device at QOM path `path`, on one
+/// connection. The status is queried first: reading the element refreshes
+/// the device's shadow of the available index. Fails when the connection or
+/// the status query fails; a failed element query is its own error.
+pub fn x_query_virtio_queue(
+    socket: &Path,
+    path: &str,
+    queue: u16,
+) -> Result<(String, Result<String>)>
+{
+    let mut client = Client::connect(socket)?;
+    let arguments = format!(r#"{{"path":{},"queue":{queue}}}"#, json_string(path));
+    client.send(&format!(
+        r#"{{"execute":"x-query-virtio-queue-status","arguments":{arguments}}}"#
+    ))?;
+    let status = client
+        .read_result()
+        .with_context(|| format!("x-query-virtio-queue-status {path} queue {queue}"))?;
+    client.send(&format!(
+        r#"{{"execute":"x-query-virtio-queue-element","arguments":{arguments}}}"#
+    ))?;
+    let element = client
+        .read_result()
+        .with_context(|| format!("x-query-virtio-queue-element {path} queue {queue}"));
+    Ok((status, element))
 }
 
 /// Hot-add the device `driver`, its id `id`, on the bus `bus` (a port's id),
@@ -729,6 +782,16 @@ mod tests
             cmd,
             r#"{"execute":"pmemsave","arguments":{"val":2147483648,"size":536870912,"filename":"/w/\"m\".bin"}}"#
         );
+    }
+
+    #[test]
+    fn number_field_reads_the_first_key_and_refuses_a_value_that_is_no_number()
+    {
+        let status = r#"{"return": {"inuse": 1, "last-avail-idx": 12, "used-idx":11, "name": "virtio-blk"}}"#;
+        assert_eq!(number_field(status, "inuse"), Some(1));
+        assert_eq!(number_field(status, "used-idx"), Some(11));
+        assert_eq!(number_field(status, "name"), None);
+        assert_eq!(number_field(status, "shadow-avail-idx"), None);
     }
 
     #[test]

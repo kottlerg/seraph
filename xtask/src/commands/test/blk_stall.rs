@@ -18,7 +18,9 @@
 //! 1. **Device round**: a device that completes late. QMP
 //!    `block_set_io_throttle` limits the boot disk to one byte a second, so a
 //!    read of the binary stalls in QEMU. The driver must log the request as in
-//!    flight ([`IN_FLIGHT`]); once the host lifts the limit, it must log the
+//!    flight ([`IN_FLIGHT`]), and the stall record the host takes then
+//!    (`crate::stall_record`) must read the request as held in QEMU's block
+//!    layer, where the throttle holds it; once the host lifts the limit, it must log the
 //!    request as slow, with cause `device` and a time of at least
 //!    [`STALLED_MS`].
 //! 2. **Interrupt round**: an interrupt that does not arrive. The host masks
@@ -52,6 +54,7 @@ use crate::qemu::{
 use crate::qemu_gdb::Stub;
 use crate::qmp;
 use crate::socket_dir::SocketDir;
+use crate::stall_record::{self, Probe, Reading};
 use crate::util::{require_tool, step};
 
 /// Marker the guest `terminal` prints once it holds every driver cap. Kept in
@@ -216,7 +219,11 @@ fn boot(ctx: &Context, args: &CaseArgs) -> Result<()>
     // commands here.
     let qemu_stdin = child.stdin.take().context("QEMU stdin unavailable")?;
     let (mut serial, reader) = shell_serial::start(stdout, qemu_stdin, "block-stall", &[]);
-    let driven = drive(&mut serial, &qmp_path, &gdb_path)
+    let probe = Probe {
+        qemu_pid: child.id(),
+        socket: qmp_path.clone(),
+    };
+    let driven = drive(&mut serial, &probe, &gdb_path)
         .map_err(|e| explain_exit(e, &mut child, stderr.as_mut()));
 
     let _ = child.kill();
@@ -229,8 +236,9 @@ fn boot(ctx: &Context, args: &CaseArgs) -> Result<()>
 }
 
 /// Run the boot's rounds on the guest whose serial stream is `serial`.
-fn drive(serial: &mut Serial, qmp_path: &Path, gdb_path: &Path) -> Result<()>
+fn drive(serial: &mut Serial, probe: &Probe, gdb_path: &Path) -> Result<()>
 {
+    let qmp_path = probe.socket.as_path();
     let mut ready = false;
     let mut prompt = false;
     serial
@@ -249,9 +257,15 @@ fn drive(serial: &mut Serial, qmp_path: &Path, gdb_path: &Path) -> Result<()>
     // Round 1: a device that completes late.
     qmp::block_set_io_throttle(qmp_path, DRIVE, STALL_BPS).context("throttling the boot disk")?;
     serial.type_line(DEVICE_COMMAND)?;
+    let mut in_flight = String::new();
     serial
         .wait(IN_FLIGHT_TIMEOUT, |text, complete| {
-            complete && text.contains(IN_FLIGHT)
+            let found = complete && text.contains(IN_FLIGHT);
+            if found
+            {
+                text.clone_into(&mut in_flight);
+            }
+            found
         })
         .with_context(|| {
             format!(
@@ -259,7 +273,17 @@ fn drive(serial: &mut Serial, qmp_path: &Path, gdb_path: &Path) -> Result<()>
                  to {STALL_BPS} byte/s"
             )
         })?;
+    // Taken while the throttle still holds the request, as at a real stall.
+    let record = stall_record::take(probe, &in_flight);
     qmp::block_set_io_throttle(qmp_path, DRIVE, NO_LIMIT).context("lifting the disk's throttle")?;
+    if record.reading() != Reading::Held
+    {
+        bail!(
+            "the stall record of the throttled request does not read it as held:\n{}",
+            record.render()
+        );
+    }
+    step("block-stall test: the stall record read the throttled request as held");
     let mut seen = Vec::new();
     serial
         .wait(DEVICE_SLOW_TIMEOUT, |text, complete| {
@@ -331,7 +355,7 @@ fn set_vector_mask(gdb_path: &Path, table: u64, value: [u8; 4]) -> Result<()>
     stub.request(b"?")?;
     stub.expect_ok(b"Qqemu.PhyMemMode:1")?;
     stub.write_memory(table.saturating_add(VECTOR_CONTROL), &value)?;
-    stub.expect_ok(b"D")
+    stub.detach()
 }
 
 /// The value of the field `key` of the driver's line `line`, which writes

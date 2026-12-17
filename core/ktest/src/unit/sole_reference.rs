@@ -18,11 +18,15 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use syscall::{
     RIGHTS_ALL, RIGHTS_EQ_RECV, cap_bind_sole_reference, cap_copy, cap_create_cspace,
     cap_create_notification, cap_delete, cap_derive, cap_info, cap_move,
-    event_queue_create_observed, event_recv_entry, system_info, thread_exit, thread_set_affinity,
-    thread_yield,
+    event_queue_create_observed, event_recv_entry, fair_ticks, late_ticks, system_info,
+    thread_exit, thread_set_affinity, thread_yield,
 };
-use syscall_abi::{CAP_INFO_MEMORY_AVAILABLE, SyscallError, SystemInfoType};
+use syscall_abi::{
+    CAP_INFO_MEMORY_AVAILABLE, LATE_TICKS_LOST, LATE_TICKS_NEXT, LATE_TICKS_SPAN, SyscallError,
+    SystemInfoType,
+};
 
+use super::sysinfo::{LATE_TICKS_DRAIN, TICK_PERIOD_US};
 use crate::{ChildStack, TestContext, TestResult};
 
 /// Correlator of the first binding of a case; a case's other bindings set a
@@ -614,20 +618,26 @@ const OBSERVER_CPU: u32 = BUSY_CASE_CPU + 1;
 const STAY_SPINNERS: usize = 2;
 
 /// Length, in milliseconds, of the observer's window with no syscall: several
-/// timer ticks of 1 ms.
+/// timer ticks of 1 ms, and more than two, so that a window its CPU took no
+/// tick in leaves a late-tick record ([`window_tick`]).
 const STAY_WINDOW_MS: u64 = 3;
 
-/// Running time, in milliseconds, the observer's window must hold for a poll
-/// that finds no post to count against the kernel: two ticks, so that its CPU
-/// ran user code across a tick. A gap in its spin longer than
-/// [`STAY_OFF_GAP_US`] is time its CPU was off the host, which does not count.
-const STAY_RAN_MS: u64 = 2;
+/// Microseconds the observer widens its window by on each side, beyond what
+/// its two clock readings can be off by, before it compares the window with
+/// its CPU's late-tick records ([`window_tick`]): the truncation of each clock
+/// to whole microseconds.
+const STAY_TICK_SLACK_US: u64 = 100;
 
-/// Shortest gap, in microseconds, between two reads of the observer's cycle
-/// counter that the case takes for its CPU off the host: far longer than one
-/// turn of its loop or an interrupt it takes (a tick and the pass its return
-/// makes), and shorter than a host's time slice.
-const STAY_OFF_GAP_US: u64 = 100;
+/// Microseconds the observer waits after its poll for a tick of its CPU, so
+/// that the late-tick record holds the tick that ended its window
+/// ([`window_tick`]); a wait that ends first leaves the attempt inconclusive.
+/// Shorter than the case's wait for the observer to finish ([`POST_WAIT_MS`]).
+const STAY_TICK_WAIT_US: u64 = 1_000_000;
+
+const _: () = assert!(
+    STAY_TICK_WAIT_US < POST_WAIT_MS * 1000,
+    "the observer's wait for a tick ends before the case's wait for the observer"
+);
 
 /// Pages of the probe pool ([`stay_probe`]) whose delete measures how fast the
 /// case's CPU clears a pool; the first attempt's pool is sized from that rate,
@@ -656,24 +666,14 @@ const STAY_ATTEMPTS: u32 = 8;
 /// any CPU's pass.
 const STAY_POSTED: u32 = 3;
 
-/// Polls inside a delete that find no post and fail
+/// Polls inside a delete that find no post after a window in which the
+/// observer's CPU took a timer tick ([`StayPoll::Empty`]), and fail
 /// [`leftover_posts_while_their_cpu_stays_in_the_kernel`]. More than one,
-/// since a correct kernel leaves one empty now and then: the platform can hold
-/// every CPU's timer tick off while the observer runs (a loaded host held
-/// QEMU's TCG timers off for 10 ms), and a CPU whose pass claimed the
-/// leftovers can be descheduled before it posts them, neither of which the
-/// case can see.
+/// since a correct kernel leaves one empty now and then: a CPU whose pass
+/// claimed the leftovers can be held off by the host before it posts them,
+/// which the case cannot see. A window the observer's CPU took no tick in is
+/// not counted ([`StayPoll::Unticked`]).
 const STAY_EMPTY: u32 = 2;
-
-/// Polls inside a delete that find no post after a window the host held the
-/// observer off for too long to run for [`STAY_RAN_MS`] ([`StayPoll::Held`]),
-/// and fail [`leftover_posts_while_their_cpu_stays_in_the_kernel`]. More than
-/// [`STAY_EMPTY`], since such a poll is weaker evidence: the host that held
-/// the observer off may have held every other CPU off with it, and a loaded
-/// host does so for several attempts in a row. A kernel whose leftovers wait
-/// leaves such polls empty as it does the others, so on a host that holds the
-/// observer off in most windows this count fails it.
-const STAY_HELD: u32 = 3;
 
 /// Microseconds the observer's poll must precede the end of the case's delete
 /// by to count: more than the delete's own return drain and the reading after
@@ -705,27 +705,34 @@ static OBSERVER_POLLED_US: AtomicU64 = AtomicU64::new(u64::MAX);
 static OBSERVER_TAG: AtomicU64 = AtomicU64::new(NO_ENTRY);
 static OBSERVER_PAYLOAD: AtomicU64 = AtomicU64::new(0);
 
-/// Cycles of the observer's window, and of the shortest gap it takes for its
-/// CPU off the host ([`STAY_OFF_GAP_US`]), set before it starts.
+/// Cycles of the observer's window, set before it starts.
 static OBSERVER_WINDOW: AtomicU64 = AtomicU64::new(0);
-static OBSERVER_OFF_GAP: AtomicU64 = AtomicU64::new(0);
 
-/// What the observer's spin saw, in cycles: the time it ran, the time its CPU
-/// was off the host, and its largest gap.
-static OBSERVER_RAN: AtomicU64 = AtomicU64::new(0);
-static OBSERVER_OFF: AtomicU64 = AtomicU64::new(0);
-static OBSERVER_MAX_GAP: AtomicU64 = AtomicU64::new(0);
+/// What the observer's CPU's late-tick record says of its window
+/// ([`WindowTick`] as a `u32`), the window's length on the kernel's
+/// elapsed-microseconds clock, and the `LATE_TICKS_SPAN` word of the record
+/// whose lateness covered it (0 for none): the attempt's log line.
+static OBSERVER_TICK: AtomicU32 = AtomicU32::new(WindowTick::Unknown as u32);
+static OBSERVER_WINDOW_US: AtomicU64 = AtomicU64::new(0);
+static OBSERVER_COVER: AtomicU64 = AtomicU64::new(0);
 
 /// [`OBSERVER_TAG`] when the observer received nothing.
 const NO_ENTRY: u64 = u64::MAX;
 
-/// Wait in user mode, with no syscall, until the case's CPU has entered the
-/// kernel for its long delete, spin for the window ([`observer_spin`]), then
-/// poll `queue` once and record the entry and the kernel's elapsed time
-/// after the poll; then exit.
+/// Set this thread's late-tick cursor on its CPU and read the clocks, then wait
+/// in user mode, with no syscall, until the case's CPU has entered the kernel
+/// for its long delete; spin for the window ([`observer_spin`]), poll `queue`
+/// once and read the clocks again; record the entry, the kernel's elapsed time
+/// after the poll, and whether the CPU took a tick in the window
+/// ([`window_tick`]); then exit. The syscalls before it is ready come before
+/// the fall, so their returns find nothing of the case's to drain.
 extern "C" fn stay_observer_entry(queue: u64) -> !
 {
     clear_return_work();
+    // The thread's first call on its CPU sets the cursor and answers
+    // InvalidState.
+    let _ = late_ticks(LATE_TICKS_NEXT);
+    let first = ClockReading::take();
     OBSERVER_READY.store(true, Ordering::Release);
     let mut stopped = false;
     while !DELETE_ENTERED.load(Ordering::Acquire)
@@ -739,54 +746,242 @@ extern "C" fn stay_observer_entry(queue: u64) -> !
     }
     if !stopped
     {
-        observer_spin();
-        // The observer's first syscall since its start: a drain at its
-        // return would come too late for this receive.
+        let (start, end) = observer_spin();
+        // The observer's first syscall since the fall: a drain at its return
+        // would come too late for this receive.
         let entry = event_recv_entry(queue, TRY_ONCE);
-        let polled = system_info(SystemInfoType::ElapsedUs as u64).unwrap_or(u64::MAX);
-        OBSERVER_POLLED_US.store(polled, Ordering::Relaxed);
+        let last = ClockReading::take();
+        OBSERVER_POLLED_US.store(
+            last.map_or(u64::MAX, |reading| reading.us),
+            Ordering::Relaxed,
+        );
         if let Ok(entry) = entry
         {
             OBSERVER_TAG.store(entry.tag, Ordering::Relaxed);
             OBSERVER_PAYLOAD.store(entry.payload, Ordering::Relaxed);
         }
+        let tick = first
+            .zip(last)
+            .map_or(WindowTick::Unknown, |(first, last)| {
+                window_tick(first, last, start, end)
+            });
+        OBSERVER_TICK.store(tick as u32, Ordering::Relaxed);
     }
     OBSERVER_DONE.store(true, Ordering::Release);
     thread_exit()
 }
 
 /// The observer's spin, with no syscall: for [`OBSERVER_WINDOW`] cycles, or
-/// until [`DELETE_RETURNED`] or [`SPIN_STOP`] is set. Records the time it
-/// ran, the time its CPU was off the host (each gap between two reads of the
-/// cycle counter longer than [`OBSERVER_OFF_GAP`]) and its largest gap: a CPU
-/// the host holds off takes no tick the guest can act on until it runs again.
-fn observer_spin()
+/// until [`DELETE_RETURNED`] or [`SPIN_STOP`] is set. Returns the cycle
+/// counter at its start and at its end.
+fn observer_spin() -> (u64, u64)
 {
     let window = OBSERVER_WINDOW.load(Ordering::Relaxed);
-    let off_gap = OBSERVER_OFF_GAP.load(Ordering::Relaxed);
     let start = cycles();
-    let (mut last, mut ran, mut off, mut max_gap) = (start, 0u64, 0u64, 0u64);
-    while last.wrapping_sub(start) < window
+    let mut now = start;
+    while now.wrapping_sub(start) < window
         && !DELETE_RETURNED.load(Ordering::Acquire)
         && !SPIN_STOP.load(Ordering::Acquire)
     {
         core::hint::spin_loop();
-        let now = cycles();
-        let gap = now.wrapping_sub(last);
-        last = now;
-        max_gap = max_gap.max(gap);
-        if gap > off_gap
+        now = cycles();
+    }
+    (start, now)
+}
+
+/// One reading of the kernel's elapsed-microseconds clock, with the cycle
+/// counter read on each side of it.
+#[derive(Clone, Copy)]
+struct ClockReading
+{
+    /// The cycle counter before the reading.
+    before: u64,
+    /// The kernel's elapsed microseconds.
+    us: u64,
+    /// The cycle counter after the reading.
+    after: u64,
+}
+
+impl ClockReading
+{
+    /// Read the clock; `None` when `system_info(ElapsedUs)` fails.
+    fn take() -> Option<Self>
+    {
+        let before = cycles();
+        let us = system_info(SystemInfoType::ElapsedUs as u64).ok()?;
+        let after = cycles();
+        Some(Self { before, us, after })
+    }
+
+    /// The cycle count halfway between the two counter reads, and half the
+    /// cycles between them: how far the clock's own reading can lie from the
+    /// halfway count.
+    fn mid(self) -> (u64, u64)
+    {
+        let half = self.after.wrapping_sub(self.before) / 2;
+        (self.before.wrapping_add(half), half)
+    }
+}
+
+/// The cycle counts `start` and `end` on the kernel's elapsed-microseconds
+/// clock, interpolated between the readings `first`, taken before `start`,
+/// and `last`, taken after `end`; and how far each can be off, in
+/// microseconds: the larger half of a reading's counter reads, rounded up.
+/// `None` when the readings do not enclose the counts.
+fn window_us(
+    first: ClockReading,
+    last: ClockReading,
+    start: u64,
+    end: u64,
+) -> Option<(u64, u64, u64)>
+{
+    let (first_mid, first_half) = first.mid();
+    let (last_mid, last_half) = last.mid();
+    let cycles = u128::from(last_mid.checked_sub(first_mid).filter(|&c| c > 0)?);
+    let us = u128::from(last.us.checked_sub(first.us)?);
+    let scale = |c: u64| {
+        u128::from(c)
+            .checked_mul(us)
+            .and_then(|scaled| scaled.checked_div(cycles))
+            .and_then(|scaled| u64::try_from(scaled).ok())
+    };
+    let at = |c: u64| {
+        c.checked_sub(first_mid)
+            .and_then(scale)
+            .and_then(|since| first.us.checked_add(since))
+    };
+    let error = scale(first_half.max(last_half))?.saturating_add(1);
+    Some((at(start)?, at(end)?, error))
+}
+
+/// What the observer's CPU's late-tick record says of its window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowTick
+{
+    /// The record cannot tell ([`window_tick`]).
+    Unknown = 0,
+    /// The CPU took a timer tick inside the window.
+    Took = 1,
+    /// The CPU took no timer tick inside the window: one tick's lateness
+    /// spanned it.
+    Missed = 2,
+}
+
+impl WindowTick
+{
+    /// The value [`OBSERVER_TICK`] holds.
+    fn of(word: u32) -> Self
+    {
+        match word
         {
-            off = off.saturating_add(gap);
-        }
-        else
-        {
-            ran = ran.saturating_add(gap);
+            1 => Self::Took,
+            2 => Self::Missed,
+            _ => Self::Unknown,
         }
     }
-    OBSERVER_RAN.store(ran, Ordering::Relaxed);
-    OBSERVER_OFF.store(off, Ordering::Relaxed);
-    OBSERVER_MAX_GAP.store(max_gap, Ordering::Relaxed);
+}
+
+/// Whether the observer's CPU took a timer tick inside its window, the cycle
+/// counts `start` to `end` placed between the clock readings `first` and
+/// `last` ([`window_us`]), judged from that CPU's late-tick record once a
+/// tick has followed the poll ([`tick_after_poll`]).
+///
+/// Each tick arms the next one a period ([`TICK_PERIOD_US`]) from its own
+/// entry, so a record due at `due` and `late` microseconds late closes a
+/// span from `due` less a period to `due + late` with no tick in it, and a
+/// span longer than two periods with no tick ends with a tick a period or more
+/// late, which the record holds. So a window longer than two periods took no
+/// tick exactly when one record's span covers it. The judgement is
+/// [`WindowTick::Missed`] when a record's span covers the window narrowed by
+/// its placement's error and [`STAY_TICK_SLACK_US`] at each end, and
+/// [`WindowTick::Took`] when none does, the window less that margin at each
+/// end is longer than two periods, every record since the cursor was set has
+/// been read and none was lost; otherwise [`WindowTick::Unknown`].
+fn window_tick(first: ClockReading, last: ClockReading, start: u64, end: u64) -> WindowTick
+{
+    let Some((from, to, error)) = window_us(first, last, start, end)
+    else
+    {
+        return WindowTick::Unknown;
+    };
+    OBSERVER_WINDOW_US.store(to.saturating_sub(from), Ordering::Relaxed);
+    if !tick_after_poll()
+    {
+        return WindowTick::Unknown;
+    }
+    let margin = error.saturating_add(STAY_TICK_SLACK_US);
+    let (inner_from, inner_to) = (from.saturating_add(margin), to.saturating_sub(margin));
+    let mut covered = false;
+    let mut read_all = false;
+    for _ in 0..LATE_TICKS_DRAIN
+    {
+        let Ok(due) = late_ticks(LATE_TICKS_NEXT)
+        else
+        {
+            return WindowTick::Unknown;
+        };
+        if due == 0
+        {
+            read_all = true;
+            break;
+        }
+        let Ok(span) = late_ticks(LATE_TICKS_SPAN)
+        else
+        {
+            return WindowTick::Unknown;
+        };
+        if due.saturating_sub(TICK_PERIOD_US) <= inner_from
+            && due.saturating_add(span >> 32) >= inner_to
+        {
+            covered = true;
+            OBSERVER_COVER.store(span, Ordering::Relaxed);
+        }
+    }
+    if covered
+    {
+        return WindowTick::Missed;
+    }
+    let long = inner_to.saturating_sub(inner_from) > TICK_PERIOD_US.saturating_mul(2);
+    if read_all && long && late_ticks(LATE_TICKS_LOST) == Ok(0)
+    {
+        WindowTick::Took
+    }
+    else
+    {
+        WindowTick::Unknown
+    }
+}
+
+/// Wait, making syscalls, for a tick of this CPU's timer that finds this
+/// thread running (`system_info(FairTicks)`), for at most
+/// [`STAY_TICK_WAIT_US`]; whether one came. The tick that ended the
+/// observer's window has then entered, and the late-tick record holds it if it
+/// was late.
+fn tick_after_poll() -> bool
+{
+    // The thread's first call on its CPU marks it and answers InvalidState.
+    let _ = fair_ticks();
+    let Ok(start) = system_info(SystemInfoType::ElapsedUs as u64)
+    else
+    {
+        return false;
+    };
+    loop
+    {
+        match fair_ticks()
+        {
+            Ok(0) =>
+            {}
+            Ok(_) => return true,
+            Err(_) => return false,
+        }
+        match system_info(SystemInfoType::ElapsedUs as u64)
+        {
+            Ok(now) if now.saturating_sub(start) <= STAY_TICK_WAIT_US =>
+            {}
+            _ => return false,
+        }
+    }
 }
 
 /// The leftovers of a drain pass reach their queue while the CPU that left
@@ -803,18 +998,17 @@ fn observer_spin()
 /// first is retried with a pool sized from the rate it measured. The case
 /// passes once [`STAY_POSTED`] observers polled inside a delete and found a
 /// leftover posted, and fails once [`STAY_EMPTY`] found none after a window
-/// in which the observer ran user code for [`STAY_RAN_MS`]: a correct kernel
-/// leaves such a poll empty only now and then, when the platform held every
-/// CPU's timer tick off or a CPU stalled between its pass and its posts, and
-/// the defect leaves it posted only now and then. An empty poll after a window
-/// the host held the observer off for longer is weaker evidence, since its CPU
-/// need have taken no tick while it ran and the host may have held the other
-/// CPUs off too: the case fails once [`STAY_HELD`] such polls found none.
-/// Memory that cannot fund that pool fails the case, as do [`STAY_ATTEMPTS`]
-/// attempts that reach no count. The case logs each attempt's outcome and what
-/// its observer's spin saw, and the attempt that concluded with how many polls
-/// inside a delete found no post. Fails if the leftovers wait for the CPU that
-/// left them, or for an idle CPU.
+/// in which the observer's CPU took a timer tick, as that CPU's late-tick
+/// record shows ([`window_tick`]): a correct kernel leaves such a poll empty
+/// only now and then, when a CPU stalled between its pass and its posts, and
+/// the defect leaves it posted only now and then. A poll that finds none after
+/// a window its CPU took no tick in, which a loaded host makes by holding the
+/// vCPU's timer interrupt while the vCPU runs, or whose record cannot tell, is
+/// inconclusive. Memory that cannot fund that pool fails the case, as do
+/// [`STAY_ATTEMPTS`] attempts that reach no count. The case logs each
+/// attempt's outcome, its window and what the record showed of it, and the
+/// attempt that concluded with how many polls inside a delete found no post.
+/// Fails if the leftovers wait for the CPU that left them, or for an idle CPU.
 pub fn leftover_posts_while_their_cpu_stays_in_the_kernel(ctx: &TestContext) -> TestResult
 {
     let cpus = system_info(SystemInfoType::CpuCount as u64)
@@ -858,7 +1052,6 @@ fn stay_attempts(ctx: &TestContext, first: u64, rest: u64, spinners: usize) -> T
     reach_case_cpu()?;
     let per_ms = cycles_per_ms()?;
     OBSERVER_WINDOW.store(per_ms.saturating_mul(STAY_WINDOW_MS), Ordering::Relaxed);
-    OBSERVER_OFF_GAP.store(cycles_of_us(per_ms, STAY_OFF_GAP_US), Ordering::Relaxed);
     let target = per_ms.saturating_mul(STAY_TARGET_MS);
     let available = cap_info(ctx.memory_base, CAP_INFO_MEMORY_AVAILABLE)
         .map_err(|_| "stay: cap_info(available) failed")?;
@@ -871,11 +1064,11 @@ fn stay_attempts(ctx: &TestContext, first: u64, rest: u64, spinners: usize) -> T
     let probe = STAY_PROBE_PAGES.min(fundable);
     let took = stay_probe(ctx, probe)?;
     let mut pages = next_stay_pages(probe, took, target, 1).min(fundable);
-    let (mut posted, mut empty, mut held) = (0u32, 0u32, 0u32);
+    let (mut posted, mut empty, mut unticked) = (0u32, 0u32, 0u32);
     for attempt in 1..=STAY_ATTEMPTS
     {
         let (outcome, took) = stay_attempt(ctx, (first, rest), spinners, per_ms, pages)?;
-        log_stay_attempt(attempt, outcome, pages, per_ms);
+        log_stay_attempt(attempt, outcome, pages);
         match outcome
         {
             StayPoll::Posted =>
@@ -884,7 +1077,7 @@ fn stay_attempts(ctx: &TestContext, first: u64, rest: u64, spinners: usize) -> T
                 if posted >= STAY_POSTED
                 {
                     crate::log_args(format_args!(
-                        "sole_reference::leftover_posts_while_their_cpu_stays_in_the_kernel conclusive at attempt {attempt} of {STAY_ATTEMPTS} ({pages} pages, {empty} empty, {held} held)"
+                        "sole_reference::leftover_posts_while_their_cpu_stays_in_the_kernel conclusive at attempt {attempt} of {STAY_ATTEMPTS} ({pages} pages, {empty} empty, {unticked} unticked)"
                     ));
                     return Ok(());
                 }
@@ -899,14 +1092,7 @@ fn stay_attempts(ctx: &TestContext, first: u64, rest: u64, spinners: usize) -> T
                 }
             }
             // As for Empty, the delete outlasted the poll.
-            StayPoll::Held =>
-            {
-                held = held.saturating_add(1);
-                if held >= STAY_HELD
-                {
-                    return Err(STAY_HELD_NO_POST);
-                }
-            }
+            StayPoll::Unticked => unticked = unticked.saturating_add(1),
             StayPoll::Late =>
             {
                 let next = next_stay_pages(pages, took, target, 2);
@@ -930,65 +1116,56 @@ enum StayPoll
     /// Inside the case's delete, with a leftover posted: the case's subject.
     Posted,
     /// Inside the case's delete, with no post, after a window in which the
-    /// observer ran for [`STAY_RAN_MS`]: the defect's sign, which a correct
+    /// observer's CPU took a timer tick: the defect's sign, which a correct
     /// kernel shows only now and then ([`STAY_EMPTY`]).
     Empty,
-    /// Inside the case's delete, with no post, after a window the host held
-    /// the observer off for too long to run for [`STAY_RAN_MS`]: weaker
-    /// evidence of the defect ([`STAY_HELD`]).
-    Held,
+    /// Inside the case's delete, with no post, after a window in which the
+    /// observer's CPU took no timer tick, or whose late-tick record cannot
+    /// tell ([`WindowTick`]): inconclusive, since no CPU passes without a
+    /// tick while it runs user code.
+    Unticked,
     /// After the case's delete returned: inconclusive.
     Late,
 }
 
 /// The failure of [`leftover_posts_while_their_cpu_stays_in_the_kernel`] when
-/// [`STAY_EMPTY`] polls inside a delete found no leftover posted.
-const STAY_NO_POST: &str =
-    "stay: no leftover posted while their CPU stayed in the kernel, in two attempts";
-
-/// The failure of [`leftover_posts_while_their_cpu_stays_in_the_kernel`] when
-/// [`STAY_HELD`] polls inside a delete, each after a window the host held the
-/// observer off in, found no leftover posted.
-const STAY_HELD_NO_POST: &str = "stay: no leftover posted while their CPU stayed in the kernel, in three attempts \
-     whose observer the host held off";
+/// [`STAY_EMPTY`] polls inside a delete, each after a window in which the
+/// observer's CPU took a tick, found no leftover posted.
+const STAY_NO_POST: &str = "stay: no leftover posted while their CPU stayed in the kernel, in two attempts \
+     whose observer's CPU took a tick";
 
 /// The failure of [`leftover_posts_while_their_cpu_stays_in_the_kernel`] when
 /// its [`STAY_ATTEMPTS`] attempts ended before [`STAY_POSTED`] polls inside
-/// a delete found a post, or [`STAY_EMPTY`] or [`STAY_HELD`] found none: the
-/// case did not reach its subject often enough to judge it.
+/// a delete found a post, or [`STAY_EMPTY`] found none: the case did not
+/// reach its subject often enough to judge it.
 const STAY_INCONCLUSIVE: &str =
     "stay: inconclusive after every attempt (too few observer polls inside a delete)";
 
-/// Cycles of `us` microseconds at `per_ms` cycles a millisecond.
-fn cycles_of_us(per_ms: u64, us: u64) -> u64
-{
-    per_ms.saturating_mul(us) / 1000
-}
-
 /// Log one attempt of [`leftover_posts_while_their_cpu_stays_in_the_kernel`]:
-/// its outcome and pool, and, in microseconds at `per_ms` cycles a
-/// millisecond, the time its observer ran and was off the host during its
-/// spin, and the spin's largest gap.
-fn log_stay_attempt(attempt: u32, outcome: StayPoll, pages: u64, per_ms: u64)
+/// its outcome and pool, its observer's window in microseconds, what the late-
+/// tick record of the observer's CPU showed of the window ([`WindowTick`]),
+/// and the lateness and host part of the record that covered it (0 for none).
+fn log_stay_attempt(attempt: u32, outcome: StayPoll, pages: u64)
 {
-    let us = |word: &AtomicU64| {
-        word.load(Ordering::Relaxed)
-            .saturating_mul(1000)
-            .checked_div(per_ms)
-            .unwrap_or(0)
-    };
     let outcome = match outcome
     {
         StayPoll::Posted => "posted",
         StayPoll::Empty => "empty",
-        StayPoll::Held => "held",
+        StayPoll::Unticked => "unticked",
         StayPoll::Late => "late",
     };
+    let tick = match WindowTick::of(OBSERVER_TICK.load(Ordering::Relaxed))
+    {
+        WindowTick::Took => "took",
+        WindowTick::Missed => "missed",
+        WindowTick::Unknown => "unknown",
+    };
+    let cover = OBSERVER_COVER.load(Ordering::Relaxed);
     crate::log_args(format_args!(
-        "stay attempt {attempt}: {outcome} ({pages} pages, ran_us={}, off_us={}, max_gap_us={})",
-        us(&OBSERVER_RAN),
-        us(&OBSERVER_OFF),
-        us(&OBSERVER_MAX_GAP),
+        "stay attempt {attempt}: {outcome} ({pages} pages, window_us={}, tick={tick}, late_us={}, host_us={})",
+        OBSERVER_WINDOW_US.load(Ordering::Relaxed),
+        cover >> 32,
+        cover & u64::from(u32::MAX),
     ));
 }
 
@@ -1065,10 +1242,9 @@ fn stay_attempt(
     OBSERVER_POLLED_US.store(u64::MAX, Ordering::Relaxed);
     OBSERVER_TAG.store(NO_ENTRY, Ordering::Relaxed);
     OBSERVER_PAYLOAD.store(0, Ordering::Relaxed);
-    for word in [&OBSERVER_RAN, &OBSERVER_OFF, &OBSERVER_MAX_GAP]
-    {
-        word.store(0, Ordering::Relaxed);
-    }
+    OBSERVER_TICK.store(WindowTick::Unknown as u32, Ordering::Relaxed);
+    OBSERVER_WINDOW_US.store(0, Ordering::Relaxed);
+    OBSERVER_COVER.store(0, Ordering::Relaxed);
     let result = stay_window(
         ctx,
         queues,
@@ -1080,8 +1256,7 @@ fn stay_attempt(
         pages,
     )
     .and_then(|(returned_us, took)| {
-        stay_collect(queues, returned_us, per_ms.saturating_mul(STAY_RAN_MS))
-            .map(|outcome| (outcome, took))
+        stay_collect(queues, returned_us).map(|outcome| (outcome, took))
     });
     SPIN_STOP.store(true, Ordering::Release);
     for child in children.iter_mut().flatten()
@@ -1234,15 +1409,11 @@ fn start_stay_children(
 
 /// Receive every post of [`stay_attempt`]'s bindings on the queues
 /// `(first, rest)`, the observer's included, each once; then where the
-/// observer's poll fell, what it found, and whether its window held
-/// `ran_least` cycles of its running time. The delete's own return drains
+/// observer's poll fell, what it found, and whether its CPU took a tick in its
+/// window ([`OBSERVER_TICK`]). The delete's own return drains
 /// before `returned_us` is read, so a poll is inside the delete only when its
 /// reading comes [`STAY_MARGIN_US`] before that one.
-fn stay_collect(
-    (first, rest): (u64, u64),
-    returned_us: u64,
-    ran_least: u64,
-) -> Result<StayPoll, &'static str>
+fn stay_collect((first, rest): (u64, u64), returned_us: u64) -> Result<StayPoll, &'static str>
 {
     let tag = OBSERVER_TAG.load(Ordering::Relaxed);
     let mut seen_rest = [false; LEFTOVER_NODES as usize];
@@ -1279,12 +1450,12 @@ fn stay_collect(
     let inside = polled_us
         .checked_add(STAY_MARGIN_US)
         .is_some_and(|bound| bound < returned_us);
-    let ran = OBSERVER_RAN.load(Ordering::Relaxed) >= ran_least;
-    Ok(match (inside, tag != NO_ENTRY, ran)
+    let ticked = WindowTick::of(OBSERVER_TICK.load(Ordering::Relaxed)) == WindowTick::Took;
+    Ok(match (inside, tag != NO_ENTRY, ticked)
     {
         (true, true, _) => StayPoll::Posted,
         (true, false, true) => StayPoll::Empty,
-        (true, false, false) => StayPoll::Held,
+        (true, false, false) => StayPoll::Unticked,
         (false, ..) => StayPoll::Late,
     })
 }

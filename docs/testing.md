@@ -1907,7 +1907,8 @@ once and, in each of two rounds, types at the shell the name of a program every 
 boot runs, so procmgr's reads of its binary reach the disk:
 
 1. Limit the boot disk to one byte a second (QMP `block_set_io_throttle`), a device that completes
-   late: the driver logs `request in flight: `. Lifting the limit restarts the read, and the
+   late: the driver logs `request in flight: `, and the stall record the host takes then reads
+   the request as `held` in QEMU's block layer. Lifting the limit restarts the read, and the
    driver logs `slow request: ` with `cause=device` and a time of at least 5000 ms.
 2. Mask vector 0 of the disk's MSI-X table through QEMU's gdbstub, an interrupt that does not
    arrive: the driver finds the completion by its check of the used ring and logs `slow request: `
@@ -3413,8 +3414,8 @@ and a harness added to the crate joins a shard with no change to either table; a
 a `WEIGHTS` entry that names no harness of a split crate. Dealt by position instead, every n-th by
 path, a crate's slow harnesses fall together by chance: ipc's 96 harnesses, 4413 s in `build-test`
 run 49513072415, gave a largest shard of 406 s at 17 shards and 827 s at 18, and a few more
-harnesses could move either past 600 s. Dealt by weight, its 109 harnesses, 6266 s in `build-test`
-run 49823436782, take 333 to 422 s in 17 shards, which leaves about 1400 s of new harnesses before
+harnesses could move either past 600 s. Dealt by weight, its 120 harnesses, 6495 s in `build-test`
+run 50116663585, take 312 to 400 s in 18 shards, which leaves about 1600 s of new harnesses before
 its mean shard reaches 450 s. Every
 run closes with each harness's time and each crate's sum, a shard job's labelled with its shard
 (`<package> k/n`), so a split crate's sum is the total over its shard jobs, and names each harness
@@ -3514,13 +3515,14 @@ than the limit. The slowest harnesses of `build-test` run 49823436782, devmgr-fi
 descriptor proof at 386 s and ipc's
 `procmgr_labels::proofs::every_open_index_request_shorter_than_one_pin_is_refused` at 346 s, leave
 it more than the runner's spread of a third between runs. Split as `SHARDS` and `WEIGHTS` give, a
-`prove` job holds at most 445 s of harnesses by the times the weights were taken from (`build-test`
-run 49823436782, and run 50071300516 for sessiond-config): app-manifest's
-1441 s in four shards of 345 to 392 s, boot-firmware's 1380 s in four of 311 to 365 s,
-devmgr-firmware's 2021 s in six of 311 to 386 s, elf's 911 s in three of 281 to 325 s, fatfs-parse's
-1241 s in three of 396 to 445 s, ipc's 6266 s in seventeen of 333 to 422 s, objsig's 2362 s in seven
-of 313 to 396 s, and sessiond-config's 2725 s in eight of 303 to 371 s. Each job adds about 1.5
-minutes of setup and build. The whole set runs as 69 jobs side by side. In the matrix's measured run
+`prove` job holds at most 417 s of harnesses by the times the weights were taken from (`build-test`
+run 49823436782, run 50071300516 for sessiond-config, and run 50116663585 for devmgr-firmware,
+fatfs-parse and ipc): app-manifest's 1441 s in four shards of 345 to 392 s, boot-firmware's 1380 s
+in four of 311 to 365 s, devmgr-firmware's 1988 s in five of 379 to 417 s, elf's 911 s in three of
+281 to 325 s, fatfs-parse's 1176 s in three of 384 to 406 s, ipc's 6495 s in eighteen of 312 to
+400 s, objsig's 2362 s in seven of 313 to 396 s, and sessiond-config's 2725 s in eight of 303 to
+371 s. Each job adds about 1.5 minutes of setup and build. The whole set runs as 69 jobs side by
+side. In the matrix's measured run
 `build-test` 45811677579, its 19 jobs then took 22.5 minutes from the first start to the last end,
 as runners came free beside the rest of the run, which ended a minute later.
 
@@ -3612,6 +3614,16 @@ CI run builds the PR's merge commit with `master` (`refs/pull/<N>/merge` at the 
 names), not the PR head, so a local reproduction builds that commit. A local binary still differs
 from CI's in the rust-src paths of its panic-location strings, which name the runner's toolchain
 directory, so a static placed after those strings sits at an offset from CI's address.
+
+**Stalled disk requests.** The virtio-blk driver's `request in flight: ` line says only that the
+device had completed nothing 5 s after the request's submission: the driver checks the used ring
+every second, so the request is QEMU's, and a guest cannot see further. `cargo xtask run --runs`
+takes the stall record at that line and keeps it as `<name>.stall.txt` beside the run's kept log
+([xtask/README.md](../xtask/README.md#cargo-xtask-run) § Stall record). Its reading names the
+layer: `held`, the device took the request and QEMU's block layer waits on the host, which the
+record's thread waits and host I/O lines then place; `not taken`, the ring holds a request the
+device never took, a missed notification or a stale view of the ring; `completed`, it completed
+after the driver's check.
 
 **Userspace faults.** With crashd staged, the default, a fault that kills a process procmgr
 created leaves a crash report: a marked block in the system log carrying the registers, the bytes

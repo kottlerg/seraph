@@ -88,3 +88,6 @@ pub const ALREADY_PLACED: u64 = 28;
 /// view, or of a child procmgr does not record as a program of the badge's
 /// view's own app.
 pub const NOT_INHERITABLE: u64 = 29;
+/// A `RESOLVE_APP` with `RESOLVE_BY_EXEC` naming an executable two or more
+/// of the app's entries run: the path names no one entry.
+pub const EXEC_AMBIGUOUS: u64 = 32;

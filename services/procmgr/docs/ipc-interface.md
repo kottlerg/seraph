@@ -2211,15 +2211,19 @@ procmgr serves it as follows:
    gives the child its creator's policy narrowed to the app role
    (`process_table::sign_policy::app_child_roles`), and loads it as `CREATE_FROM_FILE` does, its
    read-only segments shared with the other instances of the same executable, which the line's
-   SHA-512 and length name, unless `CREATE_PRIVATE_IMAGE` is set. It records the identity on the
-   child's entry before it replies (§ Label 40), so no request reads the child before it is
-   recorded.
+   SHA-512 and length name, unless `CREATE_PRIVATE_IMAGE` is set. The child's `ProcessInfo` names
+   the executable it runs (`ProcessInfo::exec_name`;
+   [abi/process-abi/README.md](../../../abi/process-abi/README.md) § ProcessInfo): the identifier of
+   the app whose seal lists it, the interpreter's for an interpreted entry, and its seal path there.
+   procmgr records the identity on the child's entry before it replies (§ Label 40), so no request
+   reads the child before it is recorded.
 
 **Own program.** With `CREATE_APP_OWN_PROGRAM`, procmgr takes the root pin, identifier and seal hash
 from the creator's recorded identity, finds the seal as in step 5, and reads the program at the
 path's line as in step 8, cap[0] being the creator's app directory. The child's identity is the
 creator's app and entry, flagged `IDENTITY_OWN_PROGRAM`, with no interpreter: the program is the
-app's own code, run under its identity.
+app's own code, run under its identity. Its `ProcessInfo` names the program as the creator's app's,
+at the request's path.
 
 procmgr deletes every cap a refused request carried; of an admitted one, the directories once the
 executable is read, and the rest as for `CREATE_FROM_FILE` (§ Label 13).
@@ -2259,23 +2263,23 @@ creator endpoint the create carries, when it carries one, is the child's way to 
 
 svctest's `procmgr_app_create` phase creates apps of the test set from their entries, checks that
 each reply carries the launcher handle alone, reads each child's identity on it and has the child
-read it on its own cap, an interpreted entry's with its interpreter's; is refused
-`CONFIGURE_NAMESPACE`, `CHECKPOINT`, `CONFIGURE_CREATOR`, `BIND_DEATH_OBSERVER` and the debug labels
-on a launcher, `START_PROCESS` and `DESTROY_PROCESS` on a launcher narrowed to query, a `NARROW`
-past the sender's rights or to another kind, and a `NARROW` on its own procmgr cap; is refused an
-interpreted entry sent without its interpreter and an interpreter sent for an entry that names none;
-has a child start a program of its own app, and is refused one from svctest, which has no identity,
-and a path its seal does not list or lists as data; has a hidden entry started by a process of its
-app, and through a session creator (sessiond's, which starts it as a session's leader), and refused
-from svctest and from a process of another app; is refused the session-creator flag on
-`CREATE_FROM_APP`, and from svctest's badged creator on the other create labels; and creates each
-refusal fixture, answered as its defect says, and every app whose seal verifies, more seals than the
-cache holds, twice over. Each app child it starts is created through a session's
-leader, whose view service launches it, and a child that creates apps launches its own children
-through the job badge in its granted table; the phase's view refusal and its granted-table child
-are § Label 50's.
-Its `procmgr_image_sharing` phase runs an app's child created with `CREATE_PRIVATE_IMAGE` and one
-created without, each of which writes a page of its own text through its own `Thread` cap: the
+read it on its own cap, an interpreted entry's with its interpreter's, and the executable its
+`ProcessInfo` names, an interpreted entry's its interpreter's and an own program's its path; is
+refused `CONFIGURE_NAMESPACE`, `CHECKPOINT`, `CONFIGURE_CREATOR`, `BIND_DEATH_OBSERVER` and the
+debug labels on a launcher, `START_PROCESS` and `DESTROY_PROCESS` on a launcher narrowed to query, a
+`NARROW` past the sender's rights or to another kind, and a `NARROW` on its own procmgr cap; is
+refused an interpreted entry sent without its interpreter and an interpreter sent for an entry that
+names none; has a child start a program of its own app, and is refused one from svctest, which has
+no identity, and a path its seal does not list or lists as data; has a hidden entry started by a
+process of its app, and through a session creator (sessiond's, which starts it as a session's
+leader), and refused from svctest and from a process of another app; is refused the session-creator
+flag on `CREATE_FROM_APP`, and from svctest's badged creator on the other create labels; and creates
+each refusal fixture, answered as its defect says, and every app whose seal verifies, more seals
+than the cache holds, twice over. Each app child it starts is created through a session's leader,
+whose view service launches it, and a child that creates apps launches its own children through the
+job badge in its granted table; the phase's view refusal and its granted-table child are § Label
+50's. Its `procmgr_image_sharing` phase runs an app's child created with `CREATE_PRIVATE_IMAGE` and
+one created without, each of which writes a page of its own text through its own `Thread` cap: the
 shared one's write is refused, since its text is the image object's, and the private one's is made
 ([services/svctest/README.md](../../svctest/README.md)).
 

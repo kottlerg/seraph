@@ -14,10 +14,13 @@
 //! bundle and the job badge `viewd.job` in its granted table
 //! (services/viewd/docs/launch.md). Its operation is the second argument:
 //!
-//! - `identity <identifier> <entry> [own | <interpreter> <interpreter entry>]`:
+//! - `identity <identifier> <entry> <exec> [own | <interpreter> <interpreter entry>]`:
 //!   ask procmgr for this process's own identity (`QUERY_IDENTITY`, § Label 40)
 //!   and check it names the app and entry given, interpreted by the
-//!   interpreter given, or run as a program of its creator's app (`own`).
+//!   interpreter given, or run as a program of its creator's app (`own`);
+//!   and check its `ProcessInfo` names the executable it runs
+//!   (`process_abi::ProcessInfo::exec_name`) as the seal path `exec` of the
+//!   interpreter given, or else of the app given.
 //! - `create <pin> <seal hash> <identifier> <entry> <code> [argv]`: create the
 //!   entry of the app named by the pin and seal hash in hex and the
 //!   identifier, from the store directory its creator answers it
@@ -219,10 +222,10 @@ fn fail(code: u8, what: &str) -> u8
 /// Check this process's own identity against `args`.
 fn identity(args: &[&str]) -> Result<(), u8>
 {
-    let (identifier, entry, rest) = match args
+    let (identifier, entry, exec, rest) = match args
     {
-        [identifier, entry, rest @ ..] => (*identifier, *entry, rest),
-        _ => return Err(fail(EXIT_USAGE, "identity: no identifier and entry")),
+        [identifier, entry, exec, rest @ ..] => (*identifier, *entry, *exec, rest),
+        _ => return Err(fail(EXIT_USAGE, "identity: no identifier, entry and exec")),
     };
     let (flags, interpreter) = match rest
     {
@@ -235,8 +238,23 @@ fn identity(args: &[&str]) -> Result<(), u8>
             procmgr_labels::IDENTITY_RECORDED | procmgr_labels::IDENTITY_INTERPRETED,
             Some((*interpreter, *interpreter_entry)),
         ),
-        _ => return Err(fail(EXIT_USAGE, "identity: the arguments after the entry")),
+        _ => return Err(fail(EXIT_USAGE, "identity: the arguments after the exec")),
     };
+    let exec_app = interpreter.map_or(identifier, |(interpreter, _)| interpreter);
+    let named = process_info().exec_name();
+    if named != Some((exec_app.as_bytes(), exec.as_bytes()))
+    {
+        return Err(fail(
+            EXIT_IDENTITY,
+            &format!(
+                "identity: ProcessInfo names the executable {:?}, not {exec_app} {exec}",
+                named.map(|(app, path)| (
+                    app.escape_ascii().to_string(),
+                    path.escape_ascii().to_string()
+                ))
+            ),
+        ));
+    }
     let endpoint = startup_info().procmgr_endpoint;
     expect_record(
         endpoint,

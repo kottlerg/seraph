@@ -278,7 +278,7 @@ impl TreeNode
 /// Mutated by service-loop threads when a `MOUNT` request lands; read
 /// by the namespace-loop thread on each `NS_*` request. Concurrency
 /// is supplied by the caller (`VfsdRuntime` wraps this backend in a
-/// `Mutex`).
+/// lock, `lock::Locked`).
 pub struct VfsdRootBackend
 {
     /// The synthetic root, pool index 0. Held apart from `nodes` so an

@@ -35,7 +35,6 @@
 //! lock is let go is ended by the parent's revoke, and its handle then fails
 //! closed.
 
-use std::sync::PoisonError;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ipc::fs_errors;
@@ -151,10 +150,7 @@ pub(super) fn reach(
 ) -> Result<(), Unreached>
 {
     let sessions = &rt.sessions;
-    let _making = sessions
-        .making
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _making = sessions.making.lock();
     let (making, charge) = {
         let mut state = sessions.lock();
         let charge = state

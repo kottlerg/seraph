@@ -68,9 +68,12 @@ const INIT_TIMEOUT_MS: u32 = 10_000;
 const RESOLVE_TIMEOUT_MS: u32 = 10_000;
 
 /// How long a leader's create waits for the view service's answer to its
-/// `ADOPT_LEADER`, in milliseconds (docs/limits.md): the view service only
-/// keeps the installer.
-const ADOPT_TIMEOUT_MS: u32 = 10_000;
+/// `ADOPT_LEADER`, in milliseconds (docs/limits.md): the view service
+/// answers within `viewd_labels::ADOPT_DEADLINE_MS`, its calls for an app
+/// leader bounded by what remains of it, and the wait lies 10 s above that,
+/// for the answer's own steps once its calls are done and its delivery on a
+/// loaded machine.
+const ADOPT_TIMEOUT_MS: u32 = vl::ADOPT_DEADLINE_MS + 10_000;
 
 /// How long the view round thread waits before it receives again after a
 /// receive that failed, in milliseconds.

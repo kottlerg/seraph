@@ -7,16 +7,18 @@
 //! (`QUERY_IDENTITY`), the app's manifest under its recorded seal
 //! (`READ_APP_FILE`), the install of the child's view (`INSTALL_VIEW`) and
 //! the observer of its end (`OBSERVE`). A call on the handle the launcher
-//! passed is bounded by [`CALL_TIMEOUT_MS`]: the handle is the caller's,
-//! and a cap that reaches no procmgr must not hold the request endpoint's
-//! one receiver.
+//! passed is bounded by `walk::CALL_TIMEOUT_MS` (`walk::call_left`): the
+//! handle is the caller's, and a cap that reaches no procmgr must not hold
+//! the request endpoint's one receiver. Under the call deadline of an
+//! `ADOPT_LEADER`'s answer every call of these is bounded by what remains
+//! of it as well.
 
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, viewd_errors};
 use objsig::app::store;
 use std::os::seraph::{root_dir_cap, startup_info};
 
 use crate::resolve::DIRECTORY_RIGHTS;
-use crate::walk::{self, CALL_TIMEOUT_MS};
+use crate::walk;
 
 /// What procmgr recorded of the app a process was created from.
 pub(super) struct Identity
@@ -98,7 +100,7 @@ pub(super) fn identity(handle: u64, of: u64, ipc_buf: *mut u64) -> Result<Option
         .word(0, of)
         .build();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call_timeout(handle, &msg, ipc_buf, CALL_TIMEOUT_MS) }
+    let reply = unsafe { ipc::ipc_call_within(handle, &msg, ipc_buf, Some(walk::call_left())) }
         .map_err(|_| viewd_errors::NOT_ADMITTED)?;
     delete_all(reply.caps());
     if reply.label != procmgr_errors::SUCCESS
@@ -151,8 +153,17 @@ pub(super) fn read_manifest(
         .words(0, words.get(..count).unwrap_or_default())
         .cap(cap)
         .build();
+    // procmgr bounds the read itself (`APP_REQUEST_DEADLINE_MS`); the call
+    // is bounded only by the thread's call deadline, when one is set.
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call(startup_info().procmgr_endpoint, &msg, ipc_buf) };
+    let reply = unsafe {
+        ipc::ipc_call_within(
+            startup_info().procmgr_endpoint,
+            &msg,
+            ipc_buf,
+            std::os::seraph::call_time_left(),
+        )
+    };
     // The directory cap is gone whatever the outcome: one the call moved has
     // a stale handle, whose delete fails, and one a failed call left here is
     // freed (docs/ipc-design.md § Message Format).
@@ -354,7 +365,7 @@ fn observe(handle: u64, queue: u64, correlator: u64, ipc_buf: *mut u64) -> Resul
         .cap(post)
         .build();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call_timeout(handle, &msg, ipc_buf, CALL_TIMEOUT_MS) };
+    let reply = unsafe { ipc::ipc_call_within(handle, &msg, ipc_buf, Some(walk::call_left())) };
     delete_all(&[post]);
     let reply = reply.map_err(|_| refused("the observer", Failure::Failed))?;
     delete_all(reply.caps());

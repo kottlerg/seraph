@@ -10,9 +10,9 @@
 //! operations of program-modes' `app` mode
 //! (services/fixtures/program-modes/README.md § app). The launcher and
 //! job-control handles and the observer are `procmgr_app_create`'s
-//! (`super::app_create`). The `session-launcher` fixture installs each
-//! started child's view before its start (`super::app_view`); under a set
-//! that stages the fixture not, the checks that start a child are skipped.
+//! (`super::app_create`). Each child the phase starts is created through the
+//! host of a `job-leader` session (`super::job_leader`), which launches it
+//! into its job as a member, so a handle on it acts on the child alone.
 //!
 //! The phase requires:
 //!
@@ -48,10 +48,10 @@ use std::os::seraph::{current_ipc_buf, startup_info};
 use svctest_fixtures::apps::{IDENTITY_APP, IDENTITY_ENTRY};
 
 use super::app_create::{
-    Creator, Launch, Observer, create_app, create_app_with, created, exit_reason, narrowed_cap,
+    Creator, Launch, Observer, create_app, create_app_at, created, exit_reason, narrowed_cap,
 };
 use super::app_read::{fixtures_set, row};
-use super::app_view::{Installed, View, Views};
+use super::job_leader::{Host, JobLeader};
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
 
@@ -105,17 +105,12 @@ fn procmgr_interrupt_phase(caps: &Caps)
         identifier: IDENTITY_APP,
         entry: IDENTITY_ENTRY,
     };
-    let views = Views::of(caps, PHASE);
-    if views.launcher().is_some()
-    {
-        defaults(&launch, views);
-        handled(&launch, views);
-    }
-    else
-    {
-        Views::skip(PHASE, "the spinning app");
-        Views::skip(PHASE, "the handling app");
-    }
+    let leader = JobLeader::open(caps, PHASE);
+    let host = Host::start(&leader, PHASE);
+    defaults(&launch, &host);
+    handled(&launch, &host);
+    host.close(PHASE);
+    leader.close(PHASE);
     refusals(&launch);
 }
 
@@ -165,16 +160,22 @@ fn event(event: u8, cause: u8, code: u32) -> ObserverEvent
     }
 }
 
-/// The spinning app, its view installed and started, a job-control handle
-/// on it, and an observer bound on that: the create's reply, its launcher,
-/// the handle, the observer and the view's install.
+/// The spinning app, created through `host` and started, a job-control
+/// handle on it, and an observer bound on that: the create's reply, its
+/// launcher, the handle and the observer.
 fn spinning(
     launch: &Launch<'_>,
-    views: Views,
+    host: &Host,
     what: &str,
-) -> (super::app_create::Reply, u64, u64, Observer, Installed)
+) -> (super::app_create::Reply, u64, u64, Observer)
 {
-    let reply = create_app(&launch.app, &launch.target(), 0, None, &["app", "spin"]);
+    let reply = create_app_at(
+        host.relay(),
+        &launch.app,
+        &launch.target(),
+        (0, None, None),
+        &["app", "spin"],
+    );
     let launcher = created(&reply, what);
     let job = narrowed_cap(
         launcher,
@@ -183,22 +184,21 @@ fn spinning(
         "a job-control handle",
     );
     let observer = Observer::bind(job);
-    let installed = views.install(launcher, View::Empty, PHASE, what);
     expect_label(
         launcher,
         procmgr_labels::START_PROCESS,
         procmgr_errors::SUCCESS,
         &format!("START_PROCESS of {what}"),
     );
-    (reply, launcher, job, observer, installed)
+    (reply, launcher, job, observer)
 }
 
 /// Step 1: the spinning app binds no upcall class, so each `INTERRUPT`
 /// applies its default.
-fn defaults(launch: &Launch<'_>, views: Views)
+fn defaults(launch: &Launch<'_>, host: &Host)
 {
     let what = "the spinning app";
-    let (reply, launcher, job, observer, installed) = spinning(launch, views, what);
+    let (reply, launcher, job, observer) = spinning(launch, host, what);
 
     interrupt(
         job,
@@ -254,7 +254,6 @@ fn defaults(launch: &Launch<'_>, views: Views)
         procmgr_errors::INVALID_BADGE,
         "STOP of the interrupted app",
     );
-    views.release(installed, PHASE, what);
     let _ = syscall::cap_delete(job);
     for &cap in reply.caps()
     {
@@ -295,18 +294,17 @@ fn answer(what: &str)
 /// Step 2: the `job` child binds its handler, and is interrupted while it
 /// is stopped in a call, then past its queue's bound, then ends as
 /// `EXIT_AS` states.
-fn handled(launch: &Launch<'_>, views: Views)
+fn handled(launch: &Launch<'_>, host: &Host)
 {
     let what = "the handling app";
     let creator = Creator::new();
     let cause = procmgr_labels::OBSERVE_CAUSE_INTERRUPTED.to_string();
     let stated = STATED_CODE.to_string();
-    let reply = create_app_with(
+    let reply = create_app_at(
+        host.relay(),
         &launch.app,
         &launch.target(),
-        0,
-        None,
-        Some(&creator),
+        (0, None, Some(&creator)),
         &["app", "job", &cause, &stated],
     );
     let launcher = created(&reply, what);
@@ -317,7 +315,6 @@ fn handled(launch: &Launch<'_>, views: Views)
         "a job-control handle",
     );
     let observer = Observer::bind(job);
-    let installed = views.install(launcher, View::Empty, PHASE, what);
     expect_label(
         launcher,
         procmgr_labels::START_PROCESS,
@@ -344,7 +341,6 @@ fn handled(launch: &Launch<'_>, views: Views)
         syscall_abi::EXIT_KILLED,
         "{PHASE}: {what} ended by EXIT_AS with reason {reason:#x}"
     );
-    views.release(installed, PHASE, what);
     let _ = syscall::cap_delete(job);
     for &cap in reply.caps()
     {

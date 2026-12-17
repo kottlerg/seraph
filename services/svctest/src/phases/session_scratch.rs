@@ -8,6 +8,9 @@
 //! `/scratch`, which every session's view holds, and the owner storage of a
 //! profile with `persist = none`, which its view keeps in memory.
 //!
+//! A socket and a FIFO bound in a session's `/runtime` die with the session
+//! ([`rendezvous_end`]).
+//!
 //! The leader fixture, as the session's leader, acts on them through
 //! `std::fs` on its own namespace root, its session's view
 //! (services/fixtures/leader/README.md § Behaviour); svctest holds the view's
@@ -25,10 +28,11 @@ const IN_MEMORY_PROFILE: &[u8] = b"scratch";
 /// lists them.
 const TREES: [&[u8]; 3] = [b"temp", b"runtime", b"scratch"];
 
-/// The step: [`trees_apart`], then [`owner_in_memory`].
+/// The step: [`trees_apart`], then [`rendezvous_end`], then [`owner_in_memory`].
 pub(super) fn scratch_trees(operator: u64, phase: &str)
 {
     trees_apart(operator, phase);
+    rendezvous_end(operator, phase);
     owner_in_memory(operator, phase);
 }
 
@@ -143,6 +147,375 @@ fn trees_apart(operator: u64, phase: &str)
     {
         let _ = syscall::cap_delete(cap);
     }
+}
+
+/// One request of the filesystem protocol on `cap`, with `name` as its
+/// bytes when it is not empty, which `what` asserts replies `SUCCESS`: the
+/// reply's first `N` caps and its word 0.
+fn fs_caps<const N: usize>(
+    cap: u64,
+    label: u64,
+    name: &[u8],
+    what: &str,
+    phase: &str,
+) -> ([u64; N], u64)
+{
+    let msg = if name.is_empty()
+    {
+        ipc::IpcMessage::new(label)
+    }
+    else
+    {
+        ipc::IpcMessage::builder(label | ((name.len() as u64) << 16))
+            .bytes(0, name)
+            .build()
+    };
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
+    let reply = unsafe { ipc::ipc_call(cap, &msg, std::os::seraph::current_ipc_buf()) }
+        .unwrap_or_else(|e| panic!("{phase}: {what} call failed, {e}"));
+    assert_eq!(
+        reply.label,
+        ipc::fs_errors::SUCCESS,
+        "{phase}: {what} did not reply SUCCESS"
+    );
+    let caps = reply.caps();
+    let held = core::array::from_fn(|i| {
+        *caps
+            .get(i)
+            .unwrap_or_else(|| panic!("{phase}: {what} reply carries no cap {i}"))
+    });
+    (held, reply.word(0))
+}
+
+/// Whether `cap` is refused `InvalidCapability` by a rights query, the
+/// probe `SYS_CAP_INFO` answers for a slot that holds nothing.
+fn is_gone(cap: u64) -> bool
+{
+    syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS)
+        == Err(syscall_abi::SyscallError::InvalidCapability as i64)
+}
+
+/// A thread running `body`, whose thread cap it publishes first, and the
+/// handle to join; returns once the thread is parked in syscall `nr` with
+/// first argument `arg0`, within [`ROOT_DEATH_WAIT`].
+fn spawn_parked<T: Send + 'static>(
+    nr: u64,
+    arg0: u64,
+    what: &str,
+    phase: &str,
+    body: impl FnOnce() -> T + Send + 'static,
+) -> std::thread::JoinHandle<T>
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        tx.send(std::os::seraph::thread::current_thread_cap())
+            .expect("publishing the thread's cap");
+        body()
+    });
+    let thread = rx.recv().expect("the thread's cap");
+    let start = Instant::now();
+    while !crate::thread_util::parked_in_syscall(thread, nr, arg0)
+    {
+        assert!(
+            !handle.is_finished(),
+            "{phase}: {what} returned before the session ended"
+        );
+        assert!(
+            start.elapsed() < ROOT_DEATH_WAIT,
+            "{phase}: {what} was never parked in its syscall"
+        );
+        std::thread::sleep(POLL);
+    }
+    handle
+}
+
+/// The caps svctest holds on a socket and a FIFO it made in a session's
+/// `/runtime`.
+struct Rendezvous
+{
+    /// The socket's node cap.
+    socket: u64,
+    /// The FIFO's node cap.
+    fifo: u64,
+    /// The socket's send cap (`FS_CONNECT`) and receive cap (`FS_BIND`),
+    /// then the read end's ring, wait and notify caps and the write end's.
+    held: [(&'static str, u64); 8],
+    /// The ring's capacity, as `FS_OPEN_FIFO_READ` replied it.
+    capacity: u64,
+}
+
+impl Rendezvous
+{
+    /// A socket and a FIFO made on `runtime`, connected to and opened at
+    /// both ends.
+    fn make(runtime: u64, phase: &str) -> Self
+    {
+        use ipc::fs_labels::{
+            FS_BIND, FS_CONNECT, FS_MKFIFO, FS_OPEN_FIFO_READ, FS_OPEN_FIFO_WRITE,
+        };
+        let ([socket, receive], _) = fs_caps(runtime, FS_BIND, b"meet-socket", "FS_BIND", phase);
+        let ([send], _) = fs_caps(socket, FS_CONNECT, b"", "FS_CONNECT", phase);
+        let ([fifo], _) = fs_caps(runtime, FS_MKFIFO, b"meet-fifo", "FS_MKFIFO", phase);
+        let ([ring, wait, notify], capacity) =
+            fs_caps(fifo, FS_OPEN_FIFO_READ, b"", "FS_OPEN_FIFO_READ", phase);
+        let ([w_ring, w_wait, w_notify], _) =
+            fs_caps(fifo, FS_OPEN_FIFO_WRITE, b"", "FS_OPEN_FIFO_WRITE", phase);
+        Self {
+            socket,
+            fifo,
+            held: [
+                ("the socket's send cap", send),
+                ("the socket's receive cap", receive),
+                ("the read end's ring cap", ring),
+                ("the read end's wait cap", wait),
+                ("the read end's notify cap", notify),
+                ("the write end's ring cap", w_ring),
+                ("the write end's wait cap", w_wait),
+                ("the write end's notify cap", w_notify),
+            ],
+            capacity,
+        }
+    }
+
+    const fn send(&self) -> u64
+    {
+        self.held[0].1
+    }
+
+    const fn read_ring(&self) -> u64
+    {
+        self.held[2].1
+    }
+
+    const fn read_wait(&self) -> u64
+    {
+        self.held[3].1
+    }
+
+    /// Wait, within [`ROOT_DEATH_WAIT`], until every held cap is refused
+    /// `InvalidCapability`: the ring caps die at the view service's death,
+    /// when memmgr revokes them, the others at the session's revoke.
+    fn await_gone(&self, phase: &str)
+    {
+        let start = Instant::now();
+        loop
+        {
+            let alive: Vec<&str> = self
+                .held
+                .iter()
+                .filter(|&&(_, cap)| !is_gone(cap))
+                .map(|&(name, _)| name)
+                .collect();
+            if alive.is_empty()
+            {
+                return;
+            }
+            assert!(
+                start.elapsed() < ROOT_DEATH_WAIT,
+                "{phase}: after the session ended, still held: {alive:?}"
+            );
+            std::thread::sleep(POLL);
+        }
+    }
+
+    /// Delete every cap held.
+    fn delete(self)
+    {
+        for (_, cap) in self.held
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+        for cap in [self.socket, self.fifo]
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+    }
+}
+
+/// A ring page mapped into svctest's address space.
+struct RingMapping
+{
+    range: std::os::seraph::ReservedRange,
+    va: u64,
+}
+
+impl RingMapping
+{
+    /// Map `ring`, writable, at a page reserved for it.
+    fn map(ring: u64, phase: &str) -> Self
+    {
+        let range = std::os::seraph::reserve_pages(1)
+            .unwrap_or_else(|_| panic!("{phase}: no VA for the read end's ring"));
+        let va = range.va_start();
+        // SAFETY: `va` is a page reserved here that maps nothing else; no
+        // Rust object or IPC buffer lies in it.
+        unsafe {
+            syscall::mem_map(
+                ring,
+                std::os::seraph::startup_info().self_aspace,
+                va,
+                0,
+                1,
+                syscall_abi::MAP_WRITABLE,
+            )
+        }
+        .unwrap_or_else(|e| panic!("{phase}: the read end's ring was not mapped, {e}"));
+        Self { range, va }
+    }
+
+    /// The capacity the ring's header holds.
+    fn capacity(&self) -> u64
+    {
+        // SAFETY: `va` maps the ring page until `Self::unmap`, aligned for
+        // the header, whose fields are atomics, so a shared reference admits
+        // the ends' concurrent stores.
+        let header = unsafe { &*(self.va as *const shmem::SpscHeader) };
+        u64::from(header.capacity.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Unmap the ring and give its page back.
+    fn unmap(self)
+    {
+        // SAFETY: the mapping of `va` is this one's, and no reference into
+        // it outlives `Self::capacity`.
+        let _ =
+            unsafe { syscall::mem_unmap(std::os::seraph::startup_info().self_aspace, self.va, 1) };
+        std::os::seraph::unreserve_pages(self.range);
+    }
+}
+
+/// Whether `ring` maps again, at a page reserved for the attempt.
+fn maps_again(ring: u64, phase: &str) -> bool
+{
+    let again = std::os::seraph::reserve_pages(1)
+        .unwrap_or_else(|_| panic!("{phase}: no VA for the second map of the ring"));
+    // SAFETY: the page is reserved here and holds nothing else.
+    let mapped = unsafe {
+        syscall::mem_map(
+            ring,
+            std::os::seraph::startup_info().self_aspace,
+            again.va_start(),
+            0,
+            1,
+            syscall_abi::MAP_WRITABLE,
+        )
+    };
+    if mapped.is_ok()
+    {
+        // SAFETY: the mapping just made is this function's.
+        let _ = unsafe {
+            syscall::mem_unmap(
+                std::os::seraph::startup_info().self_aspace,
+                again.va_start(),
+                1,
+            )
+        };
+    }
+    std::os::seraph::unreserve_pages(again);
+    mapped.is_ok()
+}
+
+/// The root of `/runtime` of the session `key` names, walked to from its
+/// view, every other root `HOLD_ROOTS` hands over deleted.
+fn runtime_root(operator: u64, key: u64, phase: &str) -> u64
+{
+    let [root, owner_root, view, resolver] = hold_roots(operator, key, phase);
+    for cap in [root, owner_root, resolver]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    let rights = u64::from(namespace_protocol::NamespaceRights::ALL.raw());
+    let looked = crate::ipc_util::ns::ns_lookup(
+        view,
+        b"runtime",
+        rights,
+        std::os::seraph::current_ipc_buf(),
+    );
+    let _ = syscall::cap_delete(view);
+    let (runtime, kind, _) = looked
+        .unwrap_or_else(|e| panic!("{phase}: NS_LOOKUP of runtime on the view replied {e:#x}"));
+    assert_eq!(kind, 1, "{phase}: runtime on the view is no directory");
+    runtime
+}
+
+/// A socket and a FIFO svctest makes in a session's `/runtime` end with the
+/// session, from outside the session's tree:
+///
+/// - the socket's endpoint and the FIFO's two notifications are created
+///   beneath the view service's copy of the tmpfs endpoint, so the revoke at
+///   the session's end ends every cap handed out on them, and memmgr revokes
+///   the FIFO's ring page at the view service's death: every held cap (the
+///   socket's send and receive, both ends' ring, wait and notify) is refused
+///   `InvalidCapability` once the session has ended;
+/// - a call on the socket's send cap, which no receiver takes, and a wait on
+///   the read end's data notification, both parked when the session ends,
+///   return `NoReceiver` and `Interrupted` (docs/ipc-design.md,
+///   core/kernel/docs/ipc-internals.md on a Notification's teardown);
+/// - the read end's ring cap, mapped before the end, cannot be mapped again,
+///   and the earlier mapping still reads the capacity in the ring's header.
+fn rendezvous_end(operator: u64, phase: &str)
+{
+    use syscall_abi::SyscallError;
+
+    let session = Session::open(operator, phase);
+    let runtime = runtime_root(operator, session.key, phase);
+    let made = Rendezvous::make(runtime, phase);
+    let _ = syscall::cap_delete(runtime);
+    let ring = RingMapping::map(made.read_ring(), phase);
+    assert_eq!(
+        ring.capacity(),
+        made.capacity,
+        "{phase}: the ring header's capacity differs from the one FS_OPEN_FIFO_READ replied"
+    );
+    let send = made.send();
+    let caller = spawn_parked(
+        syscall_abi::SYS_IPC_CALL,
+        send,
+        "the call on the socket",
+        phase,
+        move || {
+            // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
+            unsafe {
+                ipc::ipc_call(
+                    send,
+                    &ipc::IpcMessage::new(0),
+                    std::os::seraph::current_ipc_buf(),
+                )
+            }
+            .map(|_| ())
+        },
+    );
+    let wait = made.read_wait();
+    let waiter = spawn_parked(
+        syscall_abi::SYS_NOTIFICATION_WAIT,
+        wait,
+        "the wait on the read end",
+        phase,
+        move || syscall::notification_wait(wait),
+    );
+    session.close(phase);
+    made.await_gone(phase);
+    assert_eq!(
+        caller.join().expect("the caller thread panicked"),
+        Err(SyscallError::NoReceiver as i64),
+        "{phase}: the parked call on the socket did not return NoReceiver"
+    );
+    assert_eq!(
+        waiter.join().expect("the waiter thread panicked"),
+        Err(SyscallError::Interrupted as i64),
+        "{phase}: the parked wait on the read end did not return Interrupted"
+    );
+    assert!(
+        !maps_again(made.read_ring(), phase),
+        "{phase}: the read end's ring cap mapped after the session ended"
+    );
+    assert_eq!(
+        ring.capacity(),
+        made.capacity,
+        "{phase}: the earlier mapping of the ring no longer reads its capacity"
+    );
+    ring.unmap();
+    made.delete();
 }
 
 /// Two sessions of the `scratch` profile, `persist = none`, one after the

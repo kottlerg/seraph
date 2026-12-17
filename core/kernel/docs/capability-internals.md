@@ -1260,6 +1260,9 @@ than as a root (`insert_created` in `syscall/cap.rs`), so whoever can revoke the
 object with every capability made from it. A server uses it to tie the objects it creates for a
 session to the revoke that ends the session
 ([docs/capability-model.md](../../../docs/capability-model.md) § Per-session endpoint pattern).
+The revoke ends capabilities, not the references kernel structures hold: a wait-set membership
+keeps its source, anchored or not, until the member is removed through a capability to it or the
+wait set is freed ([ipc-internals.md](ipc-internals.md) § Wait Set Add/Remove).
 The new slot is the one node of the tree whose object differs from its parent's apart from the
 range copies and splits ([Copies and Lineages](#copies-and-lineages)); it holds its creation
 rights, which narrow nothing of the anchor's and are not narrowed by them, and its object is funded

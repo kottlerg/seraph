@@ -10,12 +10,16 @@ the shell on a services-layer image.
 sessiond starts a session's leader as its profile's `leader` line names it and passes it no
 argument. A services-layer image holds no program, so every profile of the services layer
 (`rootfs/system/config/sessiond/tests/`, which its staging puts over the image's) names this fixture
-as a program, `leader = program /system/tests/fixtures/programs/leader`, but `app-leader`, which
-names the hidden entry `leader` of the fixtures set's app `test.seraph.leader`, whose executable is
-this fixture's (`xtask/src/apps/test_sets.rs`) and whose entry declares `storage` and `settings`, so
-its session view holds its `/self`, its container and its group; it speaks the protocol svctest's
-`sessiond_operator` and `oom_policy` phases drive. It is its own binary because the services layer
-has no `/programs/shell`. It installs at `/system/tests/fixtures/programs/leader`.
+as a program, `leader = program /system/tests/fixtures/programs/leader`, but `app-leader` and the
+two `machine-` profiles, which name a hidden entry `leader` whose executable is this fixture's (the
+fixtures set's app `test.seraph.leader`, `xtask/src/apps/test_sets.rs`, whose entry declares
+`storage` and `settings`, so its session view holds its `/self`, its container and its group; and
+the test statement's app `test.seraph.machine`), and `job-leader`, which names the hidden entry of
+the fixtures set's app `test.seraph.hidden`, a program-modes binary
+([services/fixtures/program-modes/README.md](../program-modes/README.md) § job leader); it speaks
+the protocol svctest's `sessiond_operator` and `oom_policy` phases drive. It is its own binary
+because the services layer has no `/programs/shell`. It installs at
+`/system/tests/fixtures/programs/leader`.
 
 A leader given no stdin, that of a session sessiond starts at boot, which no interface hands
 streams, parks for good: its session lasts until sessiond or a stop source ends it. A leader whose

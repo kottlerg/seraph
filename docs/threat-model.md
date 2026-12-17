@@ -198,8 +198,10 @@ service executes as built, since procmgr verified it.
   tree keeps, so no client changes a file through a page it was lent or was handed. A socket's
   receive cap goes to its binder alone, each connection's send cap carries a badge the socket
   never repeats, and removing a socket or a FIFO revokes every cap handed out on its kernel
-  objects, so a removed name reaches nobody; a FIFO's ring header, which its ends write, is read
-  for its `closed` flag through one atomic load compared with zero. Every page of the trees, and
+  objects, so a removed name reaches nobody. The view service creates those objects beneath its
+  copy of the tmpfs endpoint, so the session's end revokes every cap handed out on them too. A
+  FIFO's ring header, which its ends write, is read for its `closed` flag through one atomic load
+  compared with zero. Every page of the trees, and
   of their sockets' and FIFOs' objects, is charged to a node of the session, so a client fills
   only its own session's quota ([services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md);
   `services/viewd`).
@@ -1035,8 +1037,10 @@ servers of a session's endpoints execute as built.
   app leader and installs its view itself, through an installer it mints over the leader on its
   session creator and deletes after the commit, so it holds the originals of what it grants the
   leader, its own named entries and the session's resolver
-  ([services/sessiond/README.md](../services/sessiond/README.md)); svctest creates app children
-  through its `session-launcher` fixture, which installs each child's view.
+  ([services/sessiond/README.md](../services/sessiond/README.md)); svctest creates the app
+  children it starts through the leader of a session of its own, whose view service launches each,
+  and its `session-launcher` fixture, a holder of a session creator of its own, installs the views
+  of the few children its checks of that kind create.
 - Views under the rules of [namespace-model.md](namespace-model.md) § Views: an entry not granted is
   absent and answers not found; the view service composes each granted entry from its own session
   namespace by path, never from a capability a caller hands it; only `/apps/<identifier>` trees pass

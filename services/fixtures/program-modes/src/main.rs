@@ -9,7 +9,9 @@
 //! (services/fixtures/program-modes/README.md).
 //! A mode's further arguments follow its name. Each mode is a module with
 //! its own `main`, which runs from this binary's `main` before anything
-//! else, so it starts in the state a binary of its own would.
+//! else, so it starts in the state a binary of its own would. Run with no
+//! argument, as sessiond starts an app session's leader, it is the job
+//! leader of the services layer's `job-leader` session (`relay`).
 
 use std::process::ExitCode;
 
@@ -22,6 +24,7 @@ mod heldpanic;
 mod narrow;
 mod pipefault;
 mod pipestress;
+mod relay;
 mod relrofault;
 mod stackoverflow;
 mod threadchurn;
@@ -82,7 +85,8 @@ fn main() -> ExitCode
         Some("threadchurn") => threadchurn::main(),
         Some("threadstack") => threadstack::main(),
         Some("view") => view::main(),
-        _ =>
+        None => relay::leader(),
+        Some(_) =>
         {
             eprintln!("program-modes: no mode {mode:?}");
             ExitCode::from(EXIT_NO_MODE)

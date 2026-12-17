@@ -360,9 +360,9 @@ bounds these requests per client and per process tree as well
 svctest's `procmgr_concurrent_spawn` phase holds one of its own file creates on a stalled server;
 while it is held, svctest's further file creates and verified reads are refused `BUSY`, each
 refusal carrying back the request's caps and leaving procmgr no copy, and so are those of a child of
-svctest, another sender of svctest's tree. A create svctest sends through the `session-launcher`
-fixture's relay on its session creator, counted as the fixture's, a sender of another tree, is
-admitted and held too, so two trees fill the other senders' places, and the reserve-creator
+svctest, another sender of svctest's tree. A create svctest sends through the leader of a
+`job-leader` session, counted as the session's, a sender of another tree, is admitted and held
+too, so two trees fill the other senders' places, and the reserve-creator
 fixture, a system-reserve sender of a third tree that is not a fatal service, is refused `BUSY`:
 the kept place is the fatal services' alone. The host tests of `process_table::client_waits` show
 a fatal service admitted beside full places, the queued trees taking freed places oldest first, and,
@@ -2254,13 +2254,15 @@ past the sender's rights or to another kind, and a `NARROW` on its own procmgr c
 interpreted entry sent without its interpreter and an interpreter sent for an entry that names none;
 has a child start a program of its own app, and is refused one from svctest, which has no identity,
 and a path its seal does not list or lists as data; has a hidden entry started by a process of its
-app, and through a session creator (the `session-launcher` fixture's), and refused from svctest and
-from a process of another app; is refused the session-creator flag on `CREATE_FROM_APP`, and from
-svctest's badged creator on the other create labels, and `START_PROCESS` on a session creator; and
-creates each refusal fixture, answered as its defect says, and every app whose seal verifies, more
-seals than the cache holds, twice over. Each app child it starts has its view installed by the
-fixture first, and a child that creates apps installs its own children's views through the fixture's
-SEND in its granted table; the phase's view refusals and its granted-table child are § Label 50's.
+app, and through a session creator (sessiond's, which starts it as a session's leader), and refused
+from svctest and from a process of another app; is refused the session-creator flag on
+`CREATE_FROM_APP`, and from svctest's badged creator on the other create labels, and `START_PROCESS`
+on a session creator; and creates each refusal fixture, answered as its defect says, and every app
+whose seal verifies, more
+seals than the cache holds, twice over. Each app child it starts is created through a session's
+leader, whose view service launches it, and a child that creates apps launches its own children
+through the job badge in its granted table; the phase's view refusals and its granted-table child
+are § Label 50's.
 Its `procmgr_image_sharing` phase runs an app's child created with `CREATE_PRIVATE_IMAGE` and one
 created without, each of which writes a page of its own text through its own `Thread` cap: the
 shared one's write is refused, since its text is the image object's, and the private one's is made
@@ -2690,7 +2692,7 @@ svctest's `procmgr_app_create` phase is refused a round on a started child `ALRE
 after the commit `COMMITTED`, one for a child outside the installer's tree `UNAUTHORIZED`, a start
 before the commit `VIEW_PENDING`, and a table past `GRANTED_MAX` `LIMIT`; is refused
 `MINT_VIEW_INSTALLER` over a launcher without `LAUNCHER_RIGHT_DESTROY` and over a job-control handle
-`UNAUTHORIZED`; and runs a child that finds the `session-launcher` fixture's SEND in its granted
+`UNAUTHORIZED`; and runs a child that finds the job badge its launch view grants in its granted
 table by name, calls it, and reads a file of its app's bundle through `bundle_cap`
 ([services/svctest/README.md](../../svctest/README.md)).
 
@@ -2864,11 +2866,13 @@ observers are posted its end after its last process's.
 | 7 | `INVALID_ARGUMENT` | No live job of the root carries the key: a job that has ended, a key of an earlier listing, or one the root never gave |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
 
-svctest's `procmgr_jobs` phase lists the two jobs of a leader it marked, stops and continues one
-through the launcher of its first process before and after that process's exit, and checks that
-the verb reaches every member of that job and no other process; destroys it with `DESTROY_JOB`,
-its observer posted `OBSERVE_CAUSE_JOB_ENDED`; and is refused the ended job's key and a key of an
-earlier listing `INVALID_ARGUMENT`
+svctest's `procmgr_jobs` phase reaches `LIST_JOBS` and `DESTROY_JOB` through sessiond's stop
+endpoint, on the jobs of a session's leader, which sessiond marks a job root: it lists the two jobs
+(`LIST_CANDIDATES`), stops and continues one through the launcher of its first process before and
+after that process's exit, and checks that the verb reaches every member of that job and no other
+process; ends it with `STOP_CANDIDATE`, which sessiond serves with `DESTROY_JOB`, its observer
+posted `OBSERVE_CAUSE_JOB_ENDED`; and is answered `NO_CANDIDATE` for the ended job's key and a key
+of an earlier listing, each of which every session's job root refused to sessiond's `DESTROY_JOB`
 ([services/svctest/README.md](../../svctest/README.md)).
 
 ### Label 54: `OPEN_INDEX`

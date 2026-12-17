@@ -32,8 +32,11 @@
 
 use alloc::vec::Vec;
 
-use ipc::badge::Rights;
-use ipc::procmgr_labels::{INDEX_ADMIT_MAX, INDEX_HANDLES_PER_PROCESS};
+use ipc::badge::{Badge, Rights};
+use ipc::procmgr_errors;
+use ipc::procmgr_labels::{
+    INDEX_ADMIT_MAX, INDEX_HANDLES_PER_PROCESS, READ_MEMBER_NAME_MAX, VERIFIED_INDEX,
+};
 
 /// Bits of an id holding the slot: the rest of a badge's 48 identity bits
 /// hold the slot's generation.
@@ -91,6 +94,61 @@ pub fn trust_place(name: &[u8]) -> TrustPlace
         None => TrustPlace::Outside,
         Some(rest) if rest.contains(&b'/') => TrustPlace::Deeper,
         Some(_) => TrustPlace::File,
+    }
+}
+
+/// Whether `TRUST_EXTEND` takes a root from the statement's member `name`,
+/// with `picked` trust files taken before it in the index's order, on a
+/// handle whose count of machine trust files is `machine_count`
+/// (services/procmgr/docs/ipc-interface.md § Label 57): `true` for a trust
+/// file, `false` for a member outside `trust/`.
+///
+/// # Errors
+/// In this order: `TRUST_REFUSED` for a member under a subdirectory of
+/// `trust/`; `LIMIT` for a trust file past `machine_count` trust files or
+/// `objsig::SET_MAX`; `TRUST_REFUSED` for a trust file whose name is
+/// longer than `READ_MEMBER_NAME_MAX`, which no member read names.
+pub fn takes_trust_file(name: &[u8], picked: usize, machine_count: u64) -> Result<bool, u64>
+{
+    match trust_place(name)
+    {
+        TrustPlace::Outside => Ok(false),
+        TrustPlace::Deeper => Err(procmgr_errors::TRUST_REFUSED),
+        TrustPlace::File =>
+        {
+            let over = u64::try_from(picked).map_or(true, |held| held >= machine_count);
+            if over || picked >= objsig::SET_MAX
+            {
+                Err(procmgr_errors::LIMIT)
+            }
+            else if name.len() > READ_MEMBER_NAME_MAX
+            {
+                Err(procmgr_errors::TRUST_REFUSED)
+            }
+            else
+            {
+                Ok(true)
+            }
+        }
+    }
+}
+
+/// The code `TRUST_EXTEND` is refused when objsig refuses a trust file's
+/// body (`objsig::parse_trust_file`) or the set of their roots
+/// (`objsig::AnchorSet::parse`): `LIMIT` for more roots than the handle's
+/// count or `objsig::SET_MAX`, `TRUST_REFUSED` for every other refusal.
+#[must_use]
+pub const fn trust_refusal(refusal: objsig::TrustError) -> u64
+{
+    match refusal
+    {
+        objsig::TrustError::Count => procmgr_errors::LIMIT,
+        objsig::TrustError::Length
+        | objsig::TrustError::Usage
+        | objsig::TrustError::Flags
+        | objsig::TrustError::Label
+        | objsig::TrustError::SystemKeyId
+        | objsig::TrustError::Order => procmgr_errors::TRUST_REFUSED,
     }
 }
 
@@ -357,6 +415,27 @@ impl TrustSets
         self.indexes.get(id)
     }
 
+    /// The id of the open verified-index handle a request carries, of badge
+    /// `handle`: checked before the request is admitted, so a request on a
+    /// handle of another kind or a closed one gets its own refusal and never
+    /// `BUSY` (services/procmgr/docs/ipc-interface.md § Requests that wait
+    /// on a sender's server, **Admission**).
+    ///
+    /// # Errors
+    /// `INVALID_BADGE` for a handle of another kind than `VERIFIED_INDEX`,
+    /// or one whose record is closed.
+    pub fn open_handle(&self, handle: Badge) -> Result<u64, u64>
+    {
+        if handle.kind() != VERIFIED_INDEX
+        {
+            return Err(procmgr_errors::INVALID_BADGE);
+        }
+        let id = handle.identity();
+        self.index(id)
+            .map(|_| id)
+            .ok_or(procmgr_errors::INVALID_BADGE)
+    }
+
     /// Close the handle `id` names and return its record, whose run and
     /// directory the caller releases.
     pub fn close_index(&mut self, id: u64) -> Option<IndexRecord>
@@ -425,6 +504,17 @@ impl TrustSets
         self.creators.get(id)
     }
 
+    /// The tree creator a request sent on it is served under, `id` the
+    /// identity of its badge.
+    ///
+    /// # Errors
+    /// `INVALID_BADGE` for a tree creator that has ended: released, or its
+    /// minter ended.
+    pub fn tree_creator(&self, id: u64) -> Result<&CreatorRecord, u64>
+    {
+        self.creator(id).ok_or(procmgr_errors::INVALID_BADGE)
+    }
+
     /// Take one more hold of the set `id`: a process recorded with it, or
     /// a create's reservation. `false`, with nothing held, when no live set
     /// has the id.
@@ -471,6 +561,17 @@ impl TrustSets
         let creator = self.creators.remove(id).ok_or(TrustRefusal::NotFound)?;
         self.release_set(creator.set);
         Ok(())
+    }
+
+    /// Serve `RELEASE_TREE_CREATOR` on the tree creator `id`
+    /// ([`Self::release_creator`]).
+    ///
+    /// # Errors
+    /// `INVALID_BADGE` for a tree creator that has ended.
+    pub fn end_tree_creator(&mut self, id: u64) -> Result<(), u64>
+    {
+        self.release_creator(id)
+            .map_err(|_| procmgr_errors::INVALID_BADGE)
     }
 
     /// Settle what the ended process `badge` held: end the tree creators
@@ -621,6 +722,109 @@ mod tests
         assert_eq!(trust_place(b"trust/a/vendor"), TrustPlace::Deeper);
         assert_eq!(trust_place(b"apps.set"), TrustPlace::Outside);
         assert_eq!(trust_place(b"trusted/vendor"), TrustPlace::Outside);
+    }
+
+    // Defect caught: a member under a subdirectory of `trust/` taken as a
+    // root, or one outside it refused; a trust file past the handle's machine
+    // count or the set's bound taken, so a statement widens a tree's set past
+    // what its opener allowed; the count checked after the name, so a refusal
+    // names another cause.
+    #[test]
+    fn a_trust_extend_takes_the_top_level_trust_files_up_to_its_count()
+    {
+        use ipc::procmgr_errors::{LIMIT, TRUST_REFUSED};
+        assert_eq!(takes_trust_file(b"apps.set", 0, 0), Ok(false));
+        assert_eq!(takes_trust_file(b"trusted/vendor", 5, 1), Ok(false));
+        assert_eq!(takes_trust_file(b"trust/vendor", 0, 1), Ok(true));
+        assert_eq!(
+            takes_trust_file(b"trust/a/vendor", 0, 1),
+            Err(TRUST_REFUSED)
+        );
+        // A count of zero takes no trust file.
+        assert_eq!(takes_trust_file(b"trust/vendor", 0, 0), Err(LIMIT));
+        assert_eq!(takes_trust_file(b"trust/vendor", 1, 1), Err(LIMIT));
+        assert_eq!(
+            takes_trust_file(b"trust/vendor", objsig::SET_MAX - 1, u64::MAX),
+            Ok(true)
+        );
+        assert_eq!(
+            takes_trust_file(b"trust/vendor", objsig::SET_MAX, u64::MAX),
+            Err(LIMIT)
+        );
+        let mut long = alloc::vec::Vec::from(MACHINE_TRUST_PREFIX);
+        long.resize(READ_MEMBER_NAME_MAX, b'a');
+        assert_eq!(takes_trust_file(&long, 0, 1), Ok(true));
+        long.push(b'a');
+        assert_eq!(takes_trust_file(&long, 0, 1), Err(TRUST_REFUSED));
+        // Past the count before the name's length.
+        assert_eq!(takes_trust_file(&long, 1, 1), Err(LIMIT));
+    }
+
+    // Defect caught: a trust file of a role but app, or a set past its
+    // count, answered a code that does not say why, or admitted.
+    #[test]
+    fn objsig_refusals_are_answered_limit_for_the_count_and_trust_refused_otherwise()
+    {
+        use ipc::procmgr_errors::{LIMIT, TRUST_REFUSED};
+        use objsig::TrustError;
+        assert_eq!(trust_refusal(TrustError::Count), LIMIT);
+        for refusal in [
+            TrustError::Length,
+            TrustError::Usage,
+            TrustError::Flags,
+            TrustError::Label,
+            TrustError::SystemKeyId,
+            TrustError::Order,
+        ]
+        {
+            assert_eq!(trust_refusal(refusal), TRUST_REFUSED);
+        }
+    }
+
+    // Defect caught: a request on a handle of another kind (a process
+    // handle, a tree creator) or a closed handle read as a verified index,
+    // or admitted, where it would wait behind the bound and be refused BUSY.
+    #[test]
+    fn only_an_open_verified_index_handle_names_a_handle()
+    {
+        use ipc::badge::Kind;
+        use ipc::procmgr_errors::INVALID_BADGE;
+        use ipc::procmgr_labels::{PROCESS_HANDLE, TREE_CREATOR};
+        let mut sets = TrustSets::default();
+        let id = sets.open_index(index(5)).unwrap();
+        let handle = |kind: Kind, of: u64| Badge::new(kind, Rights::NONE, of).unwrap();
+        assert_eq!(sets.open_handle(handle(VERIFIED_INDEX, id)), Ok(id));
+        assert_eq!(
+            sets.open_handle(handle(PROCESS_HANDLE, id)),
+            Err(INVALID_BADGE)
+        );
+        assert_eq!(
+            sets.open_handle(handle(TREE_CREATOR, id)),
+            Err(INVALID_BADGE)
+        );
+        assert!(sets.close_index(id).is_some());
+        assert_eq!(
+            sets.open_handle(handle(VERIFIED_INDEX, id)),
+            Err(INVALID_BADGE)
+        );
+    }
+
+    // Defect caught: a released tree creator, or one whose minter ended,
+    // still serving creates under its set or released again.
+    #[test]
+    fn an_ended_tree_creator_is_refused_invalid_badge()
+    {
+        use ipc::procmgr_errors::INVALID_BADGE;
+        let mut sets = TrustSets::default();
+        let released = sets.add_set(Some(run(9)), 1, 40, Rights::NONE).unwrap();
+        let minted = sets.add_set(None, 0, 50, Rights::NONE).unwrap();
+        assert_eq!(sets.tree_creator(released).map(|c| c.minter), Ok(40));
+        assert_eq!(sets.end_tree_creator(released), Ok(()));
+        assert_eq!(sets.tree_creator(released).err(), Some(INVALID_BADGE));
+        assert_eq!(sets.end_tree_creator(released), Err(INVALID_BADGE));
+        let _ = sets.settle(50, None);
+        assert_eq!(sets.tree_creator(minted).err(), Some(INVALID_BADGE));
+        assert_eq!(sets.end_tree_creator(minted), Err(INVALID_BADGE));
     }
 
     // Defect caught: the minter's end leaving its tree creators live, its

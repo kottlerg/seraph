@@ -95,9 +95,10 @@ tests: it logs result lines, and passes when every benchmark ran
 ### Harnesses in sessions
 
 Implementation status: design intent; not yet implemented, apart from the test apps and test sets,
-which the pack writes, svctest's procmgr phases on the fixture apps, and usertest leading the
-test-profile session, with the test-image exception and the interim views. This subsection states
-how the harnesses test a system whose programs are apps ([Application Model](application-model.md)),
+which the pack writes, svctest's procmgr phases on the fixture apps, the job-leader fixture app's
+session, and usertest leading the test-profile session, with the test-image exception and the
+interim views. This subsection states how the harnesses test a system whose programs are apps
+([Application Model](application-model.md)),
 each part under the Issue that builds it. The PR that builds a part removes its row and its marks,
 here and in § Reporting marker, § Per-program tester protocol, § Sysroot layout, § One
 shutdown-invoking harness per boot and § Cross-harness conventions, and states as fact what its
@@ -158,8 +159,14 @@ images and the layer rules above are unchanged.
   through `CREATE_FROM_APP`, the checks of procmgr's that need no view service. The svctest
   and ubench images' sessions are started by sessiond from the services layer's profiles and image
   policy, which their staging puts over the image's, and are led by the `leader` fixture.
-  The job-leader fixture app leads a session of a services-layer profile of its own, and svctest's
-  phases that launch apps inside a job launch them through it and the view service (#2146).
+  The job-leader fixture app, the fixtures set's hidden entry, leads a session of the services
+  layer's `job-leader` profile, and svctest's phases that start an app child start it through it:
+  the leader binds a socket in its view's `/runtime`, which svctest reaches through the session's
+  view root (sessiond's `HOLD_ROOTS`), makes the procmgr requests svctest sends there as its own,
+  and has the session's view service launch each child it creates (`JOB_BADGE`, `LAUNCH_VIEW`), or
+  a job's first process it launched does so as a member of its job
+  ([services/svctest/README.md](../services/svctest/README.md) § Fixtures). The fixture launcher,
+  which holds a session creator of its own, goes with the checks only it reaches (#2146).
   svctest's server-session phases run a server fixture app of the services layer's test sets
   (#2157). Every file these sessions use is a test feature of the services layer.
 - **The programs layer.** usertest leads a session of the test profile, a profile only test
@@ -580,7 +587,7 @@ recipe with the fixtures of one named set, removes every other fixture's recipe 
 |---|---|---|---|
 | `ci` | `crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`, `session-launcher` | none | the canonical svctest cells, and the local host runs that stage svctest as they do |
 | `burn-in` | `memhog`, `reserve-creator`, `stopsrc`, `session-launcher` | those the four `crasher` fixtures drive | the burn-in svctest cell |
-| `none` | none | those any fixture drives, every check that starts an app child among them (`procmgr_app_create`, `procmgr_interrupt`, `image_sharing`, `procmgr_jobs`), since only `session-launcher` installs the view such a child starts with | a boot of svctest alone |
+| `none` | none | those any fixture drives, among them the checks of `procmgr_app_create`, `procmgr_jobs`, `procmgr_trust` and `procmgr_capture_bound` that go through `session-launcher`'s session creator | a boot of svctest alone |
 | `crash-endpoint` | none | every phase it does not select | the crash-endpoint boot: no crashd, and svctest runs only its startup phases, `svctest_fixtures` and `crash_endpoint` |
 
 svctest's `svctest_fixtures` phase, right after its startup phases, fails the run unless the image

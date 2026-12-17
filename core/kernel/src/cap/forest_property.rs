@@ -26,7 +26,11 @@
 //! - no chain of parent links closes a cycle;
 //! - each capability outside a dying `CSpace` has as real ancestors, the
 //!   dying `CSpace`'s left out, its model ancestors: an ancestor that stays
-//!   live keeps every descendant until it revokes;
+//!   live keeps every descendant until it, or an ancestor of it, revokes.
+//!   Between two batches of a revoke, which hoists a descendant of its root
+//!   past the ancestors it has inside the subtree, a capability of the
+//!   subtree keeps the root and every ancestor of the root, and gains no
+//!   ancestor the model does not give it;
 //! - a revoke batch frees only descendants of its root and returns exactly the
 //!   object of each capability it freed, an anchored capability's distinct
 //!   object among them, and a revoke that reports its subtree cleared leaves no
@@ -42,8 +46,9 @@ use core::ptr::NonNull;
 use crate::cap::cspace::CSpace;
 use crate::cap::derivation::harness::mk_registered_cspace;
 use crate::cap::derivation::{
-    BatchStatus, DERIVATION_LOCK, MAX_REPARENT_EDITS, link_child, reparent_children, resolve_slot,
-    revoke_subtree_batch, unlink_node,
+    BatchStatus, DERIVATION_LOCK, MAX_REPARENT_EDITS, MAX_REVOKE_EDITS, link_child,
+    reparent_children, resolve_slot, revoke_subtree_batch, revoke_subtree_batch_with_budget,
+    unlink_node,
 };
 use crate::cap::drain::{DrainState, drain_batch_with_budget};
 use crate::cap::object::KernelObjectHeader;
@@ -140,12 +145,16 @@ struct World
     revoking: Option<SlotId>,
     /// The `CSpace` being drained, and the drain's position.
     draining: Option<(CSpaceId, DrainState)>,
-    /// Anchored capabilities created, revoke batches run, drains finished, and
-    /// capabilities a revoke freed with an object other than its root's.
+    /// Anchored capabilities created, revoke batches run, drains finished,
+    /// capabilities a revoke freed with an object other than its root's, and
+    /// checks made between two batches of one revoke, and capabilities such a
+    /// check found hoisted past a model ancestor.
     anchored: usize,
     revoke_batches: usize,
     drains: usize,
     distinct_freed: usize,
+    mid_revoke_checks: usize,
+    hoisted: usize,
 }
 
 fn object_ptr(object: usize) -> NonNull<KernelObjectHeader>
@@ -172,6 +181,8 @@ impl World
             revoke_batches: 0,
             drains: 0,
             distinct_freed: 0,
+            mid_revoke_checks: 0,
+            hoisted: 0,
         };
         for _ in 0..SPACES
         {
@@ -386,7 +397,9 @@ impl World
         r
     }
 
-    /// One revoke batch, starting a revoke when none is in flight.
+    /// One revoke batch, starting a revoke when none is in flight: half of
+    /// them the syscall's full batch, half a budget of 1 to 24 edits, so a
+    /// revoke's batches end between any two of its edits.
     fn revoke_step(&mut self, rng: &mut Rng)
     {
         if self.revoking.is_none()
@@ -398,9 +411,17 @@ impl World
         {
             return;
         };
+        let budget = if rng.below(2) == 0
+        {
+            MAX_REVOKE_EDITS
+        }
+        else
+        {
+            1 + rng.below(24)
+        };
         DERIVATION_LOCK.write_lock();
         // SAFETY: DERIVATION_LOCK held; root is live.
-        let (objects, status) = unsafe { revoke_subtree_batch(root) };
+        let (objects, status) = unsafe { revoke_subtree_batch_with_budget(root, budget) };
         let mut collected: Vec<usize> = objects
             .iter()
             .map(|o| o.expect("a freed slot's object").as_ptr() as usize / 64 - 1)
@@ -507,10 +528,29 @@ impl World
         self.add_space();
     }
 
+    /// While a revoke is in flight, its root and the root's model ancestors
+    /// outside the dying `CSpace` `dying_id`: what every capability of its
+    /// subtree keeps through a hoist.
+    fn revoke_kept(&self, dying_id: Option<CSpaceId>) -> Option<(Key, BTreeSet<Key>)>
+    {
+        self.revoking.map(|r| {
+            let mut set = self.above[&key(r)].clone();
+            set.insert(key(r));
+            set.retain(|k| Some(k.0) != dying_id);
+            (key(r), set)
+        })
+    }
+
     /// Every invariant the module rustdoc lists, over every live capability.
-    fn check(&self)
+    fn check(&mut self)
     {
         let dying_id = self.draining.as_ref().map(|(d, _)| *d);
+        let kept = self.revoke_kept(dying_id);
+        if kept.is_some()
+        {
+            self.mid_revoke_checks += 1;
+        }
+        let mut hoists_seen = 0;
         let bound = self.live.len() + 1;
         DERIVATION_LOCK.write_lock();
         let mut failures: Vec<String> = Vec::new();
@@ -586,12 +626,21 @@ impl World
                 .collect();
             // A dying capability leaves the forest as the drain reaches it;
             // what the drain keeps is the reach over the capabilities outside.
-            if real != model && Some(s.cspace_id) != dying_id
+            if Some(s.cspace_id) == dying_id
+            {
+                continue;
+            }
+            if real != model
+            {
+                hoists_seen += 1;
+            }
+            if !reach_holds(&self.above[&key(s)], &real, &model, kept.as_ref())
             {
                 failures.push(format!("{s:?}: ancestors {real:?}, model {model:?}"));
             }
         }
         DERIVATION_LOCK.write_unlock();
+        self.hoisted += hoists_seen;
         assert!(
             failures.is_empty(),
             "{} violations, first: {}",
@@ -606,6 +655,26 @@ impl World
         {
             crate::cap::unregister_cspace(sp.id);
         }
+    }
+}
+
+/// Whether a capability's real ancestors `real` agree with its model
+/// ancestors `model` (both without the dying `CSpace`'s), `above` being its
+/// whole model set and `kept` the root of a revoke in flight with the set the
+/// root's subtree keeps. Outside such a subtree they are equal. Inside it a
+/// hoist moves the capability up to the root: it may lose ancestors inside the
+/// subtree, never the root or one above it, and gains none.
+fn reach_holds(
+    above: &BTreeSet<Key>,
+    real: &BTreeSet<Key>,
+    model: &BTreeSet<Key>,
+    kept: Option<&(Key, BTreeSet<Key>)>,
+) -> bool
+{
+    match kept
+    {
+        Some((root, set)) if above.contains(root) => real.is_subset(model) && set.is_subset(real),
+        _ => real == model,
     }
 }
 
@@ -645,7 +714,7 @@ fn run(seed_index: usize, seed: u64) -> World
             87..=99 => w.drain_step(&mut rng),
             _ => w.delete(&mut rng),
         }
-        if step % CHECK_EVERY == 0 || (w.revoking.is_none() && roll >= 75)
+        if step % CHECK_EVERY == 0 || roll >= 75
         {
             w.check();
         }
@@ -675,6 +744,8 @@ fn every_seeded_interleaving_of_forest_edits_keeps_the_forest_and_its_reach()
     let mut batches = 0;
     let mut drains = 0;
     let mut distinct = 0;
+    let mut mid_revoke = 0;
+    let mut hoisted = 0;
     for (i, &seed) in SEEDS.iter().enumerate()
     {
         let w = run(i, seed);
@@ -682,6 +753,8 @@ fn every_seeded_interleaving_of_forest_edits_keeps_the_forest_and_its_reach()
         batches += w.revoke_batches;
         drains += w.drains;
         distinct += w.distinct_freed;
+        mid_revoke += w.mid_revoke_checks;
+        hoisted += w.hoisted;
         w.finish();
     }
     // The run must have exercised what it claims to check.
@@ -692,7 +765,14 @@ fn every_seeded_interleaving_of_forest_edits_keeps_the_forest_and_its_reach()
         distinct > 100,
         "anchored objects freed by a revoke: {distinct}"
     );
-}
+    assert!(
+        mid_revoke > 200,
+        "checks between two batches of one revoke: {mid_revoke}"
+    );
+    assert!(
+        hoisted > 100,
+        "capabilities checked while hoisted past a model ancestor: {hoisted}"
+    );}
 
 /// Occupy a slot of `cs` holding `object` (an address the tree code never
 /// dereferences) and return its stamped `SlotId`.

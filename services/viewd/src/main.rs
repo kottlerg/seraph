@@ -33,11 +33,16 @@
 //!
 //! # Threads and locks
 //!
-//! The main thread is the request endpoint's one receiver. Once `INIT` has
-//! composed the view, [`NAMESPACE_THREADS`] threads receive on the
-//! namespace endpoint, one on the tmpfs endpoint, one on the apps
-//! endpoint, and one drains the ends of launched processes and jobs, whose
-//! locks are their own (`tmpfs`, `apps`, `launch`). The view is read-only after `INIT`
+//! The main thread is the request endpoint's one receiver, which serves
+//! sessiond and the leader alone. Once `INIT` has composed the view,
+//! [`NAMESPACE_THREADS`] threads receive on the namespace endpoint, a
+//! launch view's calls through a forwarded entry admitted so that
+//! `viewd_compose::forwards::LEADER_SHARE` of them always serves the
+//! leader; [`JOB_THREADS`] on the jobs endpoint, which the view service
+//! makes and mints every launch view's job badge on; one on the tmpfs
+//! endpoint, one on the apps endpoint, and one drains the ends of launched
+//! processes and jobs, whose locks are their own (`tmpfs`, `apps`,
+//! `launch`). The view is read-only after `INIT`
 //! apart from two tables, each behind its own lock, held for a lookup or an
 //! insert in it, never across a call and never with the other: the
 //! forwarded entries' caps and the session's volumes (`tree::Viewd`). Each thread calls on its own IPC
@@ -63,9 +68,23 @@ use namespace_protocol::{NamespaceRights, NodeId};
 
 use crate::tree::Viewd;
 
-/// The threads that receive on the namespace endpoint: one walk may wait on
-/// a forward for up to [`walk::CALL_TIMEOUT_MS`] while the other serves.
-const NAMESPACE_THREADS: usize = 2;
+/// The threads that receive on the namespace endpoint: a walk may wait on a
+/// forward for up to [`walk::CALL_TIMEOUT_MS`], and a launch view's are
+/// admitted so that one job holds at most
+/// `viewd_compose::forwards::FORWARDS_PER_JOB` of them and the leader's
+/// walks always find one.
+const NAMESPACE_THREADS: usize = viewd_compose::forwards::NAMESPACE_THREADS;
+
+/// The threads that receive on the jobs endpoint, which every launch
+/// view's job badge is minted on. A job's request waits on a server only in
+/// the walk to its child's working directory, and those walks are admitted
+/// to one less than these (`viewd_compose::forwards::LAUNCH_WALKS_MAX`), so
+/// one thread always serves the requests that wait on none.
+pub(crate) const JOB_THREADS: usize = viewd_compose::forwards::JOB_THREADS;
+
+// Every thread that installs a view may hold an install open over the
+// leader's root at once: the main thread and the jobs threads.
+const _: () = assert!(JOB_THREADS < ipc::procmgr_labels::INSTALLS_OPEN_MAX as usize);
 
 /// The rights of the leader's root: every right a node of the view can
 /// carry; each entry's own ceiling narrows them.
@@ -223,19 +242,9 @@ fn answer(
                 Err(code) => reply.set_status(code),
             }
         }
-        (ViewOp::LaunchView, Some(viewd)) =>
+        (ViewOp::LaunchView | ViewOp::InheritView | ViewOp::Ticket, Some(viewd)) =>
         {
-            match launch::launch_view(viewd, admitted, endpoints.request, ipc_buf)
-            {
-                Ok(launch::Outcome::Installed) => reply.set_status(viewd_errors::SUCCESS),
-                Ok(launch::Outcome::Referred(ticket)) => reply.set(vl::pending_reply(ticket)),
-                Err(code) => reply.set_status(code),
-            }
-        }
-        (ViewOp::InheritView, Some(viewd)) =>
-        {
-            let outcome = launch::inherit_view(viewd, admitted, ipc_buf);
-            reply.set_status(outcome.err().unwrap_or(viewd_errors::SUCCESS));
+            answer_job(admitted, viewd, ipc_buf, reply);
         }
         (ViewOp::AdoptLeader, Some(viewd)) =>
         {
@@ -250,7 +259,6 @@ fn answer(
             reply.set_status(outcome.err().unwrap_or(viewd_errors::SUCCESS));
         }
         (ViewOp::Referrals, Some(viewd)) => referrals_into(admitted, viewd, reply),
-        (ViewOp::Ticket, Some(viewd)) => reply.set_status(launch::ticket(viewd, admitted)),
         (ViewOp::VolumePlacer | ViewOp::AddVolume, Some(viewd)) =>
         {
             volumes_into(admitted, viewd, endpoints.request, reply);
@@ -258,6 +266,46 @@ fn answer(
         // `Endpoint::Request` holds only the operations above.
         (ViewOp::Lookup | ViewOp::Stat | ViewOp::Readdir | ViewOp::Forward, _) =>
         {
+            reply.set(wrong_kind());
+        }
+    }
+}
+
+/// Answer the request `admitted` on a job badge into `reply`:
+/// `LAUNCH_VIEW`, `INHERIT_VIEW` and `TICKET`, the operations a job badge
+/// admits, on the request endpoint for the leader's badge and on the jobs
+/// endpoint for a launch view's; any other is refused as of the wrong kind.
+#[inline(never)]
+fn answer_job(admitted: &Admitted<'_, ViewOp>, viewd: &Viewd, ipc_buf: *mut u64, reply: &mut Reply)
+{
+    match admitted.op()
+    {
+        ViewOp::LaunchView => match launch::launch_view(viewd, admitted, ipc_buf)
+        {
+            Ok(launch::Outcome::Installed) => reply.set_status(viewd_errors::SUCCESS),
+            Ok(launch::Outcome::Referred(ticket)) => reply.set(vl::pending_reply(ticket)),
+            Err(code) => reply.set_status(code),
+        },
+        ViewOp::InheritView =>
+        {
+            let outcome = launch::inherit_view(viewd, admitted, ipc_buf);
+            reply.set_status(outcome.err().unwrap_or(viewd_errors::SUCCESS));
+        }
+        ViewOp::Ticket => reply.set_status(launch::ticket(viewd, admitted)),
+        ViewOp::Init
+        | ViewOp::Resolve
+        | ViewOp::ResolveApp
+        | ViewOp::JobBadge
+        | ViewOp::AdoptLeader
+        | ViewOp::Referrals
+        | ViewOp::VolumePlacer
+        | ViewOp::AddVolume
+        | ViewOp::Lookup
+        | ViewOp::Stat
+        | ViewOp::Readdir
+        | ViewOp::Forward =>
+        {
+            delete_caps(admitted.caps());
             reply.set(wrong_kind());
         }
     }
@@ -290,6 +338,7 @@ fn init_into(
             reply.set_or_delete_caps(answer);
             start_namespace_threads(started, endpoints.namespace);
             launch::start(started);
+            start_job_threads(started);
             std::os::seraph::log!("serving the view: {} pages charged", own_pages());
         }
         Err(code) =>
@@ -479,6 +528,65 @@ fn own_pages() -> u64
     {
         Ok(reply) if reply.label == ipc::memmgr_errors::SUCCESS => reply.word(0),
         _ => 0,
+    }
+}
+
+/// Make the jobs endpoint and start its receivers on `viewd`'s view, then
+/// mint every launch view's job badge on it. An endpoint that cannot be
+/// made, or no thread started, is logged, and every `LAUNCH_VIEW` is then
+/// refused `OUT_OF_MEMORY`; a thread that cannot be made is logged, and
+/// the rest serve.
+fn start_job_threads(viewd: &'static Viewd)
+{
+    let Some(jobs) = std::os::seraph::create_endpoint()
+    else
+    {
+        std::os::seraph::log!(error: "no jobs endpoint: no launch view is installed");
+        return;
+    };
+    let started = (0..JOB_THREADS)
+        .filter(|_| {
+            std::thread::Builder::new()
+                .spawn(move || serve_jobs(viewd, jobs))
+                .inspect_err(|e| std::os::seraph::log!(error: "jobs thread not started: {e}"))
+                .is_ok()
+        })
+        .count();
+    if started == 0
+    {
+        std::os::seraph::log!(error: "no jobs thread started: no launch view is installed");
+        return;
+    }
+    viewd.launches().serve_jobs_on(jobs);
+}
+
+/// Serve the jobs endpoint `jobs` on `viewd`'s view for viewd's lifetime,
+/// beside the other receivers. A receive that keeps failing exits viewd
+/// (`ipc::recv_guard`), and sessiond ends the session.
+fn serve_jobs(viewd: &'static Viewd, jobs: u64) -> !
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
+    // The other receivers (`JOB_THREADS`) receive on it too.
+    let mut reply = Reply::pooled();
+    loop
+    {
+        // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
+        let msg = match unsafe { next_request(jobs, &mut reply, ipc_buf) }
+        {
+            Ok(msg) => msg,
+            Err(e) =>
+            {
+                guard.on_failure(e);
+                continue;
+            }
+        };
+        guard.on_success();
+        match gate(&vl::TABLE, &msg)
+        {
+            Ok(admitted) => answer_job(&admitted, viewd, ipc_buf, &mut reply),
+            Err(refused) => reply.set(refused.reply()),
+        }
     }
 }
 

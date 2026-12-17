@@ -54,6 +54,7 @@ use namespace_protocol::{
     NodeKind, NodeStat, NsError,
 };
 use syscall_abi::SyscallError;
+use viewd_compose::forwards::{self, Forwards};
 use viewd_compose::launch::{Access, Entry, Holdings, Session};
 use viewd_compose::{SETTINGS_COMMON, View};
 
@@ -151,6 +152,21 @@ enum Target
     /// `/volumes/<name>` of the session's volume at this index, whose root
     /// the session's table of volumes holds.
     Volume(usize),
+}
+
+impl Target
+{
+    /// Whether a walk to the entry, or a forward to it, may wait on a
+    /// server the namespace thread does not control: every entry but the
+    /// tmpfs trees', whose thread serves from memory and calls no server
+    /// a client reaches.
+    const fn waits_outside(self) -> bool
+    {
+        !matches!(
+            self,
+            Self::Temp | Self::Runtime | Self::Scratch | Self::JobScratch(_)
+        )
+    }
 }
 
 /// A name of a view's root.
@@ -375,6 +391,10 @@ pub(crate) struct Viewd
     apps: &'static Apps,
     /// The forwarded entries' caps walked to so far.
     forwards: Mutex<Vec<Arc<Held>>>,
+    /// The launch views' calls in flight (`viewd_compose::forwards`). Its
+    /// own lock, held for an admission or a release and never across a
+    /// call, and never with another.
+    admissions: Mutex<Forwards>,
     /// The session's volumes, in the order they were placed, each at its
     /// index for the session's life; at most `viewd_labels::VOLUMES_MAX`.
     volumes: Mutex<Vec<Volume>>,
@@ -404,6 +424,7 @@ impl Viewd
             tmpfs,
             apps,
             forwards: Mutex::new(Vec::new()),
+            admissions: Mutex::new(Forwards::new()),
             volumes: Mutex::new(Vec::new()),
             launches: Launches::new(),
         }
@@ -760,6 +781,8 @@ impl Viewd
                 viewd: self,
                 ipc_buf,
                 forwarded: None,
+                job: None,
+                admission: None,
             };
             let Some(walk) = namespace_protocol::dispatch_request_or_forward(
                 &mut tree,
@@ -808,6 +831,33 @@ struct Tree<'v>
     viewd: &'v Viewd,
     ipc_buf: *mut u64,
     forwarded: Option<Arc<Held>>,
+    /// The job of the launch view the request's node is of; `None` for
+    /// the session view's.
+    job: Option<u32>,
+    /// The admission of the request's call, held until the forward ends.
+    admission: Option<Admission<'v>>,
+}
+
+/// One admitted call of a launch view's, released when dropped.
+struct Admission<'v>
+{
+    viewd: &'v Viewd,
+    admitted: Option<forwards::Admitted>,
+}
+
+impl Drop for Admission<'_>
+{
+    fn drop(&mut self)
+    {
+        if let Some(admitted) = self.admitted.take()
+        {
+            self.viewd
+                .admissions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .release(admitted);
+        }
+    }
 }
 
 impl Tree<'_>
@@ -816,6 +866,7 @@ impl Tree<'_>
     /// it; a volume's, its placed root.
     fn forwarded(&mut self, target: Target, rights: NamespaceRights) -> Result<EntryView, NsError>
     {
+        self.admit(target)?;
         let held = if let Target::Volume(index) = target
         {
             self.viewd.volume_root(index).ok_or(NsError::NotFound)?
@@ -841,6 +892,40 @@ impl Tree<'_>
             max_rights: rights,
             visible_requires: NamespaceRights::NONE,
         })
+    }
+
+    /// Admit the call a launch view's request makes to `target`, a walk
+    /// to it or a forward, before it is made: held until the request ends.
+    /// A session view's request, and one to an entry whose server is the
+    /// view service's own tmpfs, takes none.
+    ///
+    /// # Errors
+    ///
+    /// `OutOfResources` when the job's calls, or every launch view's, are at
+    /// their bound (`viewd_compose::forwards`): the walk is answered at once.
+    fn admit(&mut self, target: Target) -> Result<(), NsError>
+    {
+        let Some(job) = self.job
+        else
+        {
+            return Ok(());
+        };
+        if self.admission.is_some() || !target.waits_outside()
+        {
+            return Ok(());
+        }
+        let admitted = self
+            .viewd
+            .admissions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .admit(job)
+            .map_err(|_| NsError::OutOfResources)?;
+        self.admission = Some(Admission {
+            viewd: self.viewd,
+            admitted: Some(admitted),
+        });
+        Ok(())
     }
 
     /// One of viewd's own entries, the node `node` of the view whose
@@ -979,6 +1064,11 @@ impl NamespaceBackend for Tree<'_>
         {
             return Err(NsError::NotFound);
         }
+        self.job = match &scope
+        {
+            Scope::Session(_) => None,
+            Scope::Launch(served) => Some(served.job),
+        };
         let viewd = self.viewd;
         let view = &viewd.view;
         let serial = dir.raw() >> NODE_BITS;

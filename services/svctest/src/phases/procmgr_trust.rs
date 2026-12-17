@@ -11,34 +11,29 @@
 //!
 //! The phase opens the test statement under the build root's pin, reads the
 //! machine set through the handle, and shows the opens and reads procmgr
-//! refuses. Through the `session-launcher` fixture, which relays each request
-//! to procmgr on its session creator (`ipc::session_launcher_labels`), it
-//! builds the set of the statement's one trust file, whose root seals the
-//! machine app: the app is refused to svctest and on the session creator,
-//! which hold no set, and created on the tree creator, whose child creates it
-//! again, its tree holding the set. Under a set that does not stage the
-//! fixture, those checks are skipped; an image whose build identity held no
+//! refuses, and the statement's machine app refused to svctest, whose tree
+//! holds no set. `TRUST_EXTEND`, which builds a tree's set from the
+//! statement, is sessiond's alone, on its session creator: the
+//! `session_trust` phase shows a session's tree given the set and its leader
+//! created from the machine app, and the decisions only another holder of the
+//! session creator would reach are host tests of procmgr's trust table
+//! (`process_table::trust_sets`). An image whose build identity held no
 //! machine test root carries no test statement, and the phase is skipped.
 
-use ipc::gate::Refusal;
-use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
+use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use objsig::app::Set;
 use objsig::app::listing::Location;
 use std::os::seraph::{namespace_lookup_dir, root_dir_cap, startup_info};
 use svctest_fixtures::statements::{self as fixture, MACHINE_APP, MACHINE_ENTRY};
 
-use super::app_create::{Creator, Launch, Reply, create_app_at, hex, run_in_view};
+use super::app_create::{Launch, Reply, create_app_at};
 use super::app_read::{App, AppFile, DIRECTORY_RIGHTS};
-use super::app_view::{View, Views};
-use super::node_handle::{call, expect, handle_copy, handle_of, release_refused};
+use super::node_handle::{call, handle_copy};
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
 
 /// The phase's name, in its messages and skip lines.
 const PHASE: &str = "procmgr_trust";
-
-/// The max of the sub-node the phase charges the set to, in pages.
-const SET_NODE_MAX: u64 = 16;
 
 pub fn phases() -> &'static [Phase]
 {
@@ -202,9 +197,10 @@ fn machine_app(handle: u64, root_pin: &[u8; 64]) -> App
 ///    `NOT_IN_INDEX`.
 /// 2. The opens procmgr refuses: under no pin of its root `NOT_ADMITTED`,
 ///    an unsigned index `SIGNATURE_REFUSED`, and a third handle `LIMIT`.
-/// 3. The tree's set, through the fixture ([`extend`]).
+/// 3. The statement's machine app is refused `SIGNATURE_REFUSED` on
+///    svctest's own procmgr cap: svctest's tree holds no set.
 /// 4. Once closed, the handle is refused `INVALID_BADGE`.
-fn procmgr_trust_phase(caps: &Caps)
+fn procmgr_trust_phase(_: &Caps)
 {
     let index = format!("{}/index", fixture::CONFIG_DIR);
     if std::fs::metadata(&index).is_err()
@@ -278,7 +274,12 @@ fn procmgr_trust_phase(caps: &Caps)
         procmgr_errors::LIMIT,
         "OPEN_INDEX of a third handle",
     );
-    extend(Views::of(caps, PHASE), handle, zero, &machine, &root_pin);
+    close(zero, "the handle under a count of 0");
+    expect_create_refused(
+        &create_machine(startup_info().procmgr_endpoint, &machine),
+        procmgr_errors::SIGNATURE_REFUSED,
+        "the machine app on svctest's own procmgr cap",
+    );
     let copy = handle_copy(handle);
     close(handle, "the test statement's handle");
     let closed = read_member(copy, fixture::SET_NAME).map(drop);
@@ -290,46 +291,15 @@ fn procmgr_trust_phase(caps: &Caps)
     );
 }
 
-/// `TRUST_EXTEND` of the machine directory through `handle` and the
-/// charge-only handle `charge`, sent on `target`: procmgr's reply.
-pub(super) fn trust_extend(target: u64, handle: u64, charge: u64) -> IpcMessage
-{
-    let msg = IpcMessage::builder(procmgr_labels::TRUST_EXTEND)
-        .word(0, procmgr_labels::TRUST_DIR_MACHINE)
-        .cap(handle_copy(handle))
-        .cap(handle_copy(charge))
-        .build();
-    send(target, &msg, "TRUST_EXTEND")
-}
-
-/// `CREATE_FROM_APP` of the machine app on `endpoint`, the child's argv
-/// `args`.
-fn create_machine(endpoint: u64, machine: &App, args: &[&str]) -> Reply
-{
-    create_machine_with(endpoint, machine, None, args)
-}
-
-/// [`create_machine`], with `creator`, when given, the child's creator
-/// endpoint.
-fn create_machine_with(
-    endpoint: u64,
-    machine: &App,
-    creator: Option<&Creator>,
-    args: &[&str],
-) -> Reply
+/// `CREATE_FROM_APP` of the machine app on `endpoint`.
+fn create_machine(endpoint: u64, machine: &App) -> Reply
 {
     let launch = Launch {
         app: *machine,
         identifier: MACHINE_APP,
         entry: MACHINE_ENTRY,
     };
-    create_app_at(
-        endpoint,
-        machine,
-        &launch.target(),
-        (0, None, creator),
-        args,
-    )
+    create_app_at(endpoint, machine, &launch.target(), (0, None, None), &[])
 }
 
 /// Assert the create `reply` (`what`) was refused `want`.
@@ -339,168 +309,5 @@ fn expect_create_refused(reply: &Reply, want: u64, what: &str)
         reply.label() == want && reply.caps().is_empty(),
         "{PHASE}: {what}: procmgr replied {}, not {want}",
         reply.label()
-    );
-}
-
-/// Through the fixture's session creator, charged to a sub-node of svctest's:
-///
-/// 1. `TRUST_EXTEND` through `zero`, a handle whose machine count is 0, is
-///    refused `LIMIT`, and `zero` is closed; through a handle on a statement whose trust file
-///    holds a root of the app and data roles `TRUST_REFUSED`.
-/// 2. Through `handle`, it answers a tree creator and the set's one root;
-///    the tree creator's gate refuses `TRUST_EXTEND`, so it widens no set.
-/// 3. The machine app is refused `SIGNATURE_REFUSED` to svctest's own
-///    procmgr cap and on the session creator, neither of which holds a set,
-///    and created on the tree creator; its child, in the tree, creates it
-///    again, and the grandchild reports its identity.
-/// 4. Once released, the tree creator is refused `INVALID_BADGE`.
-fn extend(views: Views, handle: u64, zero: u64, machine: &App, root_pin: &[u8; 64])
-{
-    let Some(launcher) = views.launcher()
-    else
-    {
-        Views::skip(PHASE, "TRUST_EXTEND");
-        close(zero, "the handle under a count of 0");
-        return;
-    };
-    let node = handle_of(
-        &expect(
-            startup_info().memmgr_endpoint,
-            memmgr_labels::CREATE_SUB_NODE,
-            &[SET_NODE_MAX],
-            memmgr_errors::SUCCESS,
-            "CREATE_SUB_NODE for the set",
-        ),
-        "CREATE_SUB_NODE for the set",
-    );
-    let charge = handle_of(
-        &expect(
-            node,
-            memmgr_labels::NODE_CHARGE_HANDLE,
-            &[],
-            memmgr_errors::SUCCESS,
-            "NODE_CHARGE_HANDLE for the set",
-        ),
-        "NODE_CHARGE_HANDLE for the set",
-    );
-    expect_refused(
-        &trust_extend(launcher, zero, charge),
-        procmgr_errors::LIMIT,
-        "TRUST_EXTEND past the machine count",
-    );
-    // The process holds two handles at most, so `zero` is closed before the
-    // open of the bad statement.
-    close(zero, "the handle under a count of 0");
-    let (bad, _) = opened(
-        &refusal_dir(fixture::BAD_USAGE),
-        1,
-        &[*root_pin],
-        "a statement of a data-role trust file",
-    );
-    expect_refused(
-        &trust_extend(launcher, bad, charge),
-        procmgr_errors::TRUST_REFUSED,
-        "TRUST_EXTEND of a data-role trust file",
-    );
-    close(bad, "the handle on the data-role trust file");
-    let reply = trust_extend(launcher, handle, charge);
-    let &[tree] = reply.caps()
-    else
-    {
-        panic!(
-            "{PHASE}: TRUST_EXTEND: procmgr replied {} with {} caps",
-            reply.label,
-            reply.caps().len()
-        );
-    };
-    assert!(
-        reply.label == procmgr_errors::SUCCESS && reply.word(0) == 1,
-        "{PHASE}: TRUST_EXTEND replied {} with {} roots, not one",
-        reply.label,
-        reply.word(0)
-    );
-    let widened = call(
-        tree,
-        &IpcMessage::builder(procmgr_labels::TRUST_EXTEND)
-            .word(0, procmgr_labels::TRUST_DIR_MACHINE)
-            .build(),
-        "TRUST_EXTEND on a tree creator",
-    );
-    assert_eq!(
-        ipc::gate::refusal_of(&widened),
-        Some(Refusal::WrongKind),
-        "{PHASE}: TRUST_EXTEND on a tree creator was answered {}",
-        widened.label
-    );
-    create_in_tree(views, launcher, tree, machine);
-    release_tree(tree, machine);
-    let _ = syscall::cap_delete(charge);
-    release_refused(node, "the set's sub-node");
-}
-
-/// Step 4 of [`extend`]: `tree` released, then refused `INVALID_BADGE`, to a
-/// second release and to a create of the machine app.
-fn release_tree(tree: u64, machine: &App)
-{
-    for want in [procmgr_errors::SUCCESS, procmgr_errors::INVALID_BADGE]
-    {
-        let released = call(
-            tree,
-            &IpcMessage::new(procmgr_labels::RELEASE_TREE_CREATOR),
-            "RELEASE_TREE_CREATOR",
-        );
-        assert_eq!(
-            released.label, want,
-            "{PHASE}: RELEASE_TREE_CREATOR answered {}, not {want}",
-            released.label
-        );
-    }
-    expect_create_refused(
-        &create_machine(tree, machine, &[]),
-        procmgr_errors::INVALID_BADGE,
-        "the machine app on a released tree creator",
-    );
-    let _ = syscall::cap_delete(tree);
-}
-
-/// Step 3 of [`extend`]: the machine app refused outside the tree and
-/// created in it, on `tree`, by the phase and by its child.
-fn create_in_tree(views: Views, launcher: u64, tree: u64, machine: &App)
-{
-    let own = startup_info().procmgr_endpoint;
-    for (endpoint, what) in [
-        (own, "the machine app on svctest's own procmgr cap"),
-        (launcher, "the machine app on a session creator"),
-    ]
-    {
-        expect_create_refused(
-            &create_machine(endpoint, machine, &[]),
-            procmgr_errors::SIGNATURE_REFUSED,
-            what,
-        );
-    }
-    let pin = hex(&machine.pin);
-    let seal_hash = hex(&machine.seal_hash);
-    let started = procmgr_errors::SUCCESS.to_string();
-    let args = [
-        "app",
-        "create",
-        pin.as_str(),
-        seal_hash.as_str(),
-        MACHINE_APP,
-        MACHINE_ENTRY,
-        started.as_str(),
-        "app",
-        "identity",
-        MACHINE_APP,
-        MACHINE_ENTRY,
-    ];
-    let creator = Creator::granting();
-    run_in_view(
-        views,
-        &create_machine_with(tree, machine, Some(&creator), &args),
-        "the machine app created on a tree creator, creating it again",
-        View::Creating(machine),
-        Some((&creator, &[machine])),
     );
 }

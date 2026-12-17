@@ -315,10 +315,8 @@ impl Statement
 }
 
 /// Write the refusal statements under [`fixture::REFUSALS_DIR`]:
-/// [`fixture::UNSIGNED`], whose index carries no signature;
-/// [`fixture::BAD_USAGE`], whose one trust file holds the root `root` for
-/// the app and data roles, written past the encoder, which refuses that usage;
-/// and [`fixture::OLDER`], the test statement of
+/// [`fixture::UNSIGNED`], whose index carries no signature, and
+/// [`fixture::OLDER`], the test statement of
 /// [`fixture::OLDER_SEQUENCE`], whose machine set is `older_set`.
 fn write_refusals(
     signer: &Signer,
@@ -350,25 +348,5 @@ fn write_refusals(
         signer,
         sysroot,
         &format!("{}/{}", fixture::REFUSALS_DIR, fixture::UNSIGNED),
-    )?;
-    let mut bad = trust;
-    let usage = RoleSet::of(&[Role::App, Role::Data]).bits().to_le_bytes();
-    bad.get_mut(objsig::composite::PUBLIC_KEY_LEN..)
-        .and_then(|rest| rest.first_chunk_mut::<4>())
-        .context("an anchor holds its usage after its key")?
-        .copy_from_slice(&usage);
-    ensure!(
-        objsig::parse_trust_file(&bad) == Err(objsig::TrustError::Usage),
-        "the bad-usage trust file is not refused for its usage"
-    );
-    let bad_usage = Statement {
-        files: vec![(fixture::BAD_USAGE_TRUST, bad.to_vec())],
-        index: IndexSignature::Signed,
-        sequence: fixture::SEQUENCE,
-    };
-    bad_usage.write(
-        signer,
-        sysroot,
-        &format!("{}/{}", fixture::REFUSALS_DIR, fixture::BAD_USAGE),
     )
 }

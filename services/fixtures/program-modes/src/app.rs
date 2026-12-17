@@ -62,8 +62,7 @@
 //! line on stderr, when one does not.
 
 use ipc::{
-    IpcMessage, procmgr_errors, procmgr_labels, procmgr_process_state, session_launcher_labels,
-    viewd_errors, viewd_labels,
+    IpcMessage, procmgr_errors, procmgr_labels, procmgr_process_state, viewd_errors, viewd_labels,
 };
 use std::os::seraph::process::ArgvEnvCap;
 use std::os::seraph::{current_ipc_buf, namespace_lookup_file, process_info_va, startup_info};
@@ -583,10 +582,8 @@ fn run(handle: u64) -> Result<(), u8>
 
 /// Launch the created child whose launcher handle is `handle` into this
 /// process's job, through the job badge its granted table holds under
-/// `viewd_labels::JOB_NAME` (`LAUNCH_VIEW` granting no path), or, in a view
-/// the `session-launcher` fixture installed, which holds no job badge, have
-/// the fixture install the child's view through the granted entry
-/// `session_launcher_labels::INSTALLS_NAME`; then start it through `handle`.
+/// `viewd_labels::JOB_NAME` (`LAUNCH_VIEW` granting no path); then start it
+/// through `handle`.
 fn start(handle: u64) -> Result<(), u8>
 {
     let copy = |rights| {
@@ -597,31 +594,19 @@ fn start(handle: u64) -> Result<(), u8>
             )
         })
     };
-    if let Some(job) = granted_entry(viewd_labels::JOB_NAME)
+    let job = granted_entry(viewd_labels::JOB_NAME)
+        .ok_or_else(|| fail(EXIT_VIEW, "no viewd.job granted"))?;
+    let code = launch_view(
+        job,
+        copy(syscall::RIGHTS_EP_SEND_GRANT)?,
+        "the child's launch",
+    )?;
+    if code != viewd_errors::SUCCESS
     {
-        let code = launch_view(
-            job,
-            copy(syscall::RIGHTS_EP_SEND_GRANT)?,
-            "the child's launch",
-        )?;
-        if code != viewd_errors::SUCCESS
-        {
-            return Err(fail(
-                EXIT_VIEW,
-                &format!("LAUNCH_VIEW of the child replied {code:#x}"),
-            ));
-        }
-    }
-    else
-    {
-        let installs = granted_entry(session_launcher_labels::INSTALLS_NAME)
-            .ok_or_else(|| fail(EXIT_VIEW, "neither viewd.job nor view installs granted"))?;
-        call(
-            installs,
-            session_launcher_labels::INSTALL_CHILD,
-            Some(copy(syscall::RIGHTS_EP_SEND)?),
-            "INSTALL_CHILD",
-        )?;
+        return Err(fail(
+            EXIT_VIEW,
+            &format!("LAUNCH_VIEW of the child replied {code:#x}"),
+        ));
     }
     call(handle, procmgr_labels::START_PROCESS, None, "START_PROCESS").map(|_| ())
 }

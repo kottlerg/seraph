@@ -83,11 +83,3 @@ pub const OLDER: &str = "older";
 /// The `sequence` of [`OLDER`], its index's and its machine set's: below
 /// [`SEQUENCE`].
 pub const OLDER_SEQUENCE: u64 = 1;
-
-/// A statement, signed as the test statement is, whose one trust file
-/// [`BAD_USAGE_TRUST`] holds a root of the app and data roles, which no trust
-/// file may hold.
-pub const BAD_USAGE: &str = "bad-usage";
-
-/// The trust file of [`BAD_USAGE`].
-pub const BAD_USAGE_TRUST: &str = "trust/data-root";

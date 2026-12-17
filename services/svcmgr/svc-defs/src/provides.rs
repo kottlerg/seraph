@@ -93,10 +93,6 @@ pub const PROVIDERS: &[Provider] = &[
         }])],
     },
     Provider {
-        service: "session-launcher",
-        kinds: CLIENT_ONLY,
-    },
-    Provider {
         service: "pwrmgr",
         kinds: &[client(&[NamedRight {
             name: "shutdown",
@@ -490,11 +486,6 @@ mod tests
         );
         assert_eq!(
             read("sessiond", "s.x:client:grant").map(|e| (e.badge, e.grant)),
-            Ok((client, true))
-        );
-        assert_eq!(
-            read("session-launcher", "session-launcher.ctl:client:grant")
-                .map(|e| (e.badge, e.grant)),
             Ok((client, true))
         );
         assert!(!badge_is_authority(client));

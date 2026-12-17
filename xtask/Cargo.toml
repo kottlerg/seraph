@@ -85,14 +85,16 @@ process-abi = { path = "../abi/process-abi" }
 # `test-fault` fixture's role BAR lengths, which they check the test launch's
 # `pci-testdev` functions against.
 ipc = { path = "../shared/ipc" }
+# svcmgr's recipe parser: every pack's image check reads each service recipe
+# with it, so a recipe svcmgr would create with a session creator is found as
+# svcmgr reads it; and svcmgr's configuration directories (`SERVICES_DIR`,
+# `class::CLASSES_DIR`), which the classifier's test ties its copies of the
+# paths to.
+svcmgr-defs = { path = "../services/svcmgr/svc-defs" }
 
 [dev-dependencies]
 # The normalized exception codes crash_check's tests build reports with.
 syscall-abi = { path = "../abi/syscall" }
-# svcmgr's configuration directories (`SERVICES_DIR`, `class::CLASSES_DIR`),
-# which the classifier's test ties its copies of the paths to; a test-only
-# dependency, so the xtask binary is not rebuilt when the crate changes.
-svcmgr-defs = { path = "../services/svcmgr/svc-defs" }
 
 [lints]
 workspace = true

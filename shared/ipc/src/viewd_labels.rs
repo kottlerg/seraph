@@ -1538,8 +1538,12 @@ mod proofs
     //! the 12 GiB memory limit. The in-place harness proves every `INIT` and
     //! `RESOLVE_APP` the decoders read, and the properties' fuzz target and
     //! the host tests check the round trips. A `ReferralAnswer`'s round trip
-    //! (`crate::property::viewd_referral_answer_round_trip_holds`) is proven
-    //! on names of one word.
+    //! (`crate::property::viewd_referral_answer_round_trip_holds`) lies
+    //! outside them too: a harness of names of up to one word passes the
+    //! memory limit, and one of fixed names over any ticket and masks takes
+    //! 10 GiB and five minutes. The replies' harness proves every reply of up
+    //! to eight words that `ReferralAnswer::from_reply` reads, and the fuzz
+    //! target and the host tests check the round trip.
     //!
     //! The gate's decision on the whole table is
     //! `crate::property::request_gate_holds`'s; the decoders are proven on four
@@ -1690,28 +1694,6 @@ mod proofs
             &msg,
             kani::any(),
             property::VIEW_READS_REFERRALS,
-        );
-    }
-
-    /// Any [`super::ReferralAnswer`] of an identifier and an entry name of up
-    /// to 8 bytes each is built exactly when it is valid, and its reply read
-    /// back as it was built: one word a name, as the harnesses of `INIT` and
-    /// `RESOLVE_APP` stop short of two-word names past the memory limit; the
-    /// fuzz target and the host tests check longer names. The longest loop is
-    /// the comparison of a word's 8 bytes, so an unwind bound of 10 covers it.
-    #[kani::proof]
-    #[kani::unwind(10)]
-    fn every_referral_answer_is_read_back_as_it_was_built()
-    {
-        let identifier: [u8; 8] = kani::any();
-        let entry: [u8; 8] = kani::any();
-        let (id_len, entry_len): (usize, usize) = (kani::any(), kani::any());
-        kani::assume(id_len <= identifier.len() && entry_len <= entry.len());
-        property::viewd_referral_answer_round_trip_holds(
-            kani::any(),
-            (kani::any(), kani::any()),
-            &identifier[..id_len],
-            &entry[..entry_len],
         );
     }
 

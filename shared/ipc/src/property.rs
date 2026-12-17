@@ -6809,6 +6809,23 @@ mod tests
         assert!(seeds.iter().any(|m| InitAnswer::from_reply(m).is_some()));
     }
 
+    // Defect caught: a referral answer's round trip that compared the names
+    // it read back by address, which no valid answer passes.
+    #[test]
+    fn a_referral_answer_round_trip_holds_on_valid_and_refused_answers()
+    {
+        use super::viewd_referral_answer_round_trip_holds as holds;
+        use crate::viewd_labels::REFERRED_FILES;
+        let files = REFERRED_FILES;
+        holds(1, (files, 0), b"app", b"e");
+        holds(u64::MAX, (0, files), b"test.seraph.asks.files", b"files");
+        holds(7, (files, 0), b"a", b"two-words");
+        holds(0, (files, 0), b"app", b"e");
+        holds(1, (0, 0), b"app", b"e");
+        holds(1, (files, files), b"app", b"e");
+        holds(1, (files, 0), b"", b"e");
+    }
+
     // Defect caught: seeds that no longer reach the view service's REFERRALS
     // decoder on the verb that reads and the verb that takes a cap, its
     // TICKET decoder with a signal, or the two replies of a referral, so the

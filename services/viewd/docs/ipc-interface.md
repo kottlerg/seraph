@@ -17,10 +17,10 @@ the session's life, and serves the view service a cap on each in its named round
 - **The request endpoint**, `viewd.request`, whose one receiver is the view service's main
   thread; the view service holds RECV, SEND and GRANT on it, and mints its job badges on it.
   sessiond holds a SEND badged `SESSIOND_BADGE` (kind 1) for `INIT` and `ADOPT_LEADER`; the
-  leader holds one badged `LEADER_RESOLVER_BADGE` (kind 2 with `RESOLVER_RIGHT_JOBS`), its
-  `viewd.resolver`, for `RESOLVE_COMMAND`, `RESOLVE_APP`, `JOB_BADGE` and `REFERRALS`, and
-  sessiond a copy of it for an app leader's `RESOLVE_APP`; a job badge (kind 3) serves
-  `LAUNCH_VIEW` and `TICKET`.
+  leader holds one with Grant, badged `LEADER_RESOLVER_BADGE` (kind 2 with `RESOLVER_RIGHT_JOBS`),
+  its `viewd.resolver`, for `RESOLVE_COMMAND`, `RESOLVE_APP`, `JOB_BADGE` and `REFERRALS`, and
+  sessiond a copy of it for an app leader's `RESOLVE_APP`; a job badge (kind 3) serves `LAUNCH_VIEW`
+  and `TICKET`.
 - **The namespace endpoint**, `viewd.namespace`, from which the view service mints every node cap
   of the view (namespace-protocol's badge: the node in bits 0 to 39, the rights from bit 40, of kind
   0) and on which its namespace threads receive.
@@ -315,7 +315,7 @@ Read and refuse the launches referred to the leader, and hand over the leader's 
 |---|---|
 | `data[0]` | The verb: `REFERRAL_NEXT` (0), `REFERRAL_REFUSE` (1) or `REFERRAL_WATCH` (2) |
 | `data[1]` | For `REFERRAL_NEXT`, a ticket, 0 for the first; for `REFERRAL_REFUSE`, the ticket refused; for `REFERRAL_WATCH`, 0 |
-| cap[0] | For `REFERRAL_WATCH` alone, and needed by it: the leader's signal, a capability with the notify right to a Notification of the leader's |
+| cap[0] | For `REFERRAL_WATCH` alone, and needed by it: the leader's signal, a capability with the notify right alone to a Notification of the leader's |
 
 Before the verb is answered, every pending ticket past its timeout ends timed out.
 
@@ -332,7 +332,7 @@ Before the verb is answered, every pending ticket past its timeout ends timed ou
 
 | Code | Meaning |
 |---|---|
-| `INVALID_ARGUMENT` | The verb is unknown, `data[1]` of `REFERRAL_WATCH` is not 0, a cap is sent with `REFERRAL_NEXT` or `REFERRAL_REFUSE` or none with `REFERRAL_WATCH`, or the signal is not a Notification capability with the notify right; any cap is deleted |
+| `INVALID_ARGUMENT` | The verb is unknown, `data[1]` of `REFERRAL_WATCH` is not 0, a cap is sent with `REFERRAL_NEXT` or `REFERRAL_REFUSE` or none with `REFERRAL_WATCH`, or the signal is not a Notification capability with the notify right alone; any cap is deleted |
 | `NOT_INIT` | No `INIT` has composed the view; any cap is deleted |
 | `NOT_FOUND` | `REFERRAL_NEXT` found no pending ticket after `data[1]`, or the ticket `REFERRAL_REFUSE` names is not pending |
 
@@ -347,7 +347,7 @@ the job and the view whose `LAUNCH_VIEW` was referred: the leader's, or a launch
 | Word | Content |
 |---|---|
 | `data[0]` | The ticket the `LAUNCH_VIEW` answered `PENDING` with |
-| cap[0] | Optional: the launcher's signal, a capability with the notify right to a Notification of the launcher's |
+| cap[0] | Optional: the launcher's signal, a capability with the notify right alone to a Notification of the launcher's |
 
 Reply `PENDING` with no word while the ticket is pending: the view service keeps the signal, in
 place of an earlier one, which is deleted, and sends it bit 0 (`REFERRAL_SIGNALLED`) when the
@@ -357,7 +357,7 @@ deletes the signal on every path but a pending ticket's.
 
 | Code | Meaning |
 |---|---|
-| `INVALID_ARGUMENT` | The signal is not a Notification capability with the notify right |
+| `INVALID_ARGUMENT` | The signal is not a Notification capability with the notify right alone |
 | `NOT_INIT` | No `INIT` has composed the view |
 | `STALE_JOB` | The badge's job or launch view has ended, which released its tickets |
 | `NOT_FOUND` | The badge's job and view hold no such ticket |

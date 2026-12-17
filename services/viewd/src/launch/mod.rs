@@ -384,7 +384,9 @@ impl Launches
     ///
     /// # Errors
     ///
-    /// `REFERRALS_FULL` when the job holds its quota of tickets.
+    /// `STALE_JOB` when the job or the view has ended since the launch read
+    /// its caller, and `REFERRALS_FULL` when the job holds its quota of
+    /// tickets.
     fn refer(
         &self,
         badge: (u32, u32),
@@ -393,10 +395,15 @@ impl Launches
     ) -> Result<u64, u64>
     {
         let names = (identity.identifier.as_slice(), identity.entry.as_slice());
-        let (outcome, released) = self
-            .state()
-            .referrals
-            .refer(badge, referred, names, now_ms());
+        let mut state = self.state();
+        // The drain thread frees a job or a view, and its tickets, under
+        // this lock; one freed while the launch called procmgr gets none.
+        if !state.holds(badge.0, badge.1)
+        {
+            return Err(viewd_errors::STALE_JOB);
+        }
+        let (outcome, released) = state.referrals.refer(badge, referred, names, now_ms());
+        drop(state);
         settle(released);
         outcome.map_err(|referral::Full| viewd_errors::REFERRALS_FULL)
     }
@@ -990,12 +997,13 @@ fn settle(released: Released)
 }
 
 /// Whether `cap` is a signal: a capability to a Notification carrying the
-/// notify right.
+/// notify right alone, so the view service holds no wait on a caller's
+/// Notification.
 fn is_signal(cap: u64) -> bool
 {
     syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS).is_ok_and(|info| {
         info >> 32 == u64::from(syscall::CAP_TAG_NOTIFICATION)
-            && info & syscall::RIGHTS_NTF_NOTIFY == syscall::RIGHTS_NTF_NOTIFY
+            && info & u64::from(u32::MAX) == syscall::RIGHTS_NTF_NOTIFY
     })
 }
 

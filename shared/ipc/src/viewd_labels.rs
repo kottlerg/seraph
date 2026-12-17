@@ -243,13 +243,13 @@ pub const ADOPT_LEADER: u64 = 6;
 /// refused and its launcher's signal is signalled; reply `SUCCESS`, or
 /// `NOT_FOUND` for a ticket that is not pending. [`REFERRAL_WATCH`],
 /// `data[1]` zero and cap[0] the leader's signal, a capability with the
-/// notify right to a Notification of the leader's: the view service keeps it
+/// notify right alone to a Notification of the leader's: the view service keeps it
 /// for the session's life, in place of an earlier one, and signals it, bit 0,
 /// each time it queues a referral, and at once when one is pending; reply
 /// `SUCCESS`. Before the verb is answered, every pending ticket past its
 /// timeout ends timed out. `INVALID_ARGUMENT` for a request
 /// [`decode_referrals`] refuses or a signal that is not a Notification with
-/// the notify right, `NOT_INIT` before [`INIT`]. The view service deletes a
+/// the notify right alone, `NOT_INIT` before [`INIT`]. The view service deletes a
 /// signal it does not keep. Specified in
 /// `services/viewd/docs/ipc-interface.md` § `REFERRALS`.
 pub const REFERRALS: u64 = 7;
@@ -258,12 +258,12 @@ pub const REFERRALS: u64 = 7;
 ///
 /// Request ([`TicketRequest`]): `data[0]` the ticket a [`LAUNCH_VIEW`]
 /// answered `PENDING` with; cap[0], when present, the launcher's signal, a
-/// capability with the notify right to a Notification of the launcher's.
+/// capability with the notify right alone to a Notification of the launcher's.
 /// Reply `PENDING` while the ticket is pending, the signal kept in place of
 /// an earlier one and signalled, bit 0, when the ticket ends;
 /// `REFERRAL_REFUSED` or `REFERRAL_TIMED_OUT` once it ended, which releases
 /// the ticket. `INVALID_ARGUMENT` for a signal that is not a Notification
-/// with the notify right, `NOT_INIT` before [`INIT`], `STALE_JOB` for a
+/// with the notify right alone, `NOT_INIT` before [`INIT`], `STALE_JOB` for a
 /// badge whose job or view has ended, `NOT_FOUND` for a ticket the badge's
 /// job and view do not hold. The view service deletes the signal on every
 /// path but a pending ticket's. Specified in
@@ -1677,10 +1677,11 @@ mod proofs
     /// [`REFERRAL`] admits, as [`super::TABLE`] does, is read in place or
     /// refused with `INVALID_ARGUMENT`: two words are the most either row
     /// admits, so they reach every verb, argument and cap count. The longest
-    /// loop is the harness's fill of the 2 words, so an unwind bound of 4
-    /// covers it and the search of the 2 rows.
+    /// loop is the gate's deletion of a refused request's up to
+    /// `MSG_CAP_SLOTS_MAX` (4) caps, so an unwind bound of 5 covers it, the
+    /// harness's fill of the 2 words and the search of the 2 rows.
     #[kani::proof]
-    #[kani::unwind(4)]
+    #[kani::unwind(5)]
     fn every_referral_request_is_read_in_place()
     {
         let msg = property::any_message::<2>();

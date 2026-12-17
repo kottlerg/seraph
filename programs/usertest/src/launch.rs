@@ -804,6 +804,10 @@ const SIGNAL_WAIT_MS: u64 = 2000;
 /// leader, answers on its resolver.
 fn check_referrals(resolver: u64) -> usize
 {
+    let stray = report(
+        "referral: a stray cap, or a signal that can wait, is refused and deleted",
+        stray_caps(resolver),
+    );
     let setup = paths_of(&REFUSAL_CEILING).and_then(|ceiling| {
         let job = job_badge(resolver, &ceiling)?
             .map_err(|code| format!("JOB_BADGE replied {code:#x}"))?;
@@ -823,13 +827,16 @@ fn check_referrals(resolver: u64) -> usize
     let (job, leader, launcher) = match setup
     {
         Ok(setup) => setup,
-        Err(reason) => return report("referral: the job and the signals", Err(reason)),
+        Err(reason) =>
+        {
+            return stray.saturating_add(report("referral: the job and the signals", Err(reason)));
+        }
     };
     let mut children = Vec::new();
-    let mut failed = report(
+    let mut failed = stray.saturating_add(report(
         "referral: the leader reads and refuses a launch beyond the ceiling",
         refused_referral(resolver, job, (leader, launcher), &mut children),
-    );
+    ));
     let (quota, timeout) = queued_referrals(resolver, job, launcher, &mut children);
     failed = failed
         .saturating_add(report("referral: a job past its ticket quota", quota))
@@ -846,6 +853,76 @@ fn check_referrals(resolver: u64) -> usize
         let _ = syscall::cap_delete(cap);
     }
     failed
+}
+
+/// The requests [`stray_caps`] sends: each with the cap it carries, a copy
+/// of the Notification at its rights, the code the view service answers,
+/// and its name.
+const STRAY_CASES: [(u64, u64, &str); 3] = [
+    (
+        syscall::RIGHTS_NTF_NOTIFY,
+        viewd_errors::INVALID_ARGUMENT,
+        "REFERRAL_NEXT",
+    ),
+    (
+        syscall::RIGHTS_NTF_NOTIFY,
+        ipc::gate::REQUEST_REFUSED,
+        "RESOLVE_COMMAND",
+    ),
+    (
+        syscall::RIGHTS_NTF_NOTIFY | syscall::RIGHTS_NTF_WAIT,
+        viewd_errors::INVALID_ARGUMENT,
+        "REFERRAL_WATCH",
+    ),
+];
+
+/// The leader sends on `resolver` requests carrying a cap the view service
+/// does not keep, a copy of a new Notification: a `REFERRAL_NEXT`, whose
+/// verb takes none, which the decoder refuses; a `RESOLVE_COMMAND`, whose
+/// row takes none, which the gate refuses; and a `REFERRAL_WATCH` whose
+/// signal also carries the wait right. Each is refused, and the view service
+/// deleted the copy: the Notification's own cap is its sole reference again.
+fn stray_caps(resolver: u64) -> Result<(), String>
+{
+    let notification = notification().ok_or("a Notification was not made")?;
+    let mut outcome = Ok(());
+    for (rights, want, what) in STRAY_CASES
+    {
+        outcome = stray_cap(resolver, notification, rights, what)
+            .and_then(|code| expect(code, want))
+            .and_then(|()| {
+                (syscall::cap_info(notification, syscall::CAP_INFO_SOLE_REFERENCE) == Ok(1))
+                    .then_some(())
+                    .ok_or_else(|| "the view service kept the cap".to_string())
+            })
+            .map_err(|reason| format!("{what} with a stray cap: {reason}"));
+        if outcome.is_err()
+        {
+            break;
+        }
+    }
+    let _ = syscall::cap_delete(notification);
+    outcome
+}
+
+/// Send the request `what` of [`STRAY_CASES`] on `resolver`, carrying a
+/// copy of `notification` at `rights`: the code the view service answers.
+#[inline(never)]
+fn stray_cap(resolver: u64, notification: u64, rights: u64, what: &str) -> Result<u64, String>
+{
+    let mut msg = match what
+    {
+        "RESOLVE_COMMAND" => viewd_labels::resolve_message(b"stray")
+            .ok_or_else(|| "the request does not encode".to_string())?,
+        "REFERRAL_WATCH" => viewd_labels::referrals_message(ReferralsRequest::Watch { signal: 0 }),
+        _ => viewd_labels::referrals_message(ReferralsRequest::Next { after: 0 }),
+    };
+    let copy = syscall::cap_derive(notification, rights)
+        .map_err(|e| format!("copying the Notification failed ({e})"))?;
+    msg.replace_caps(&[copy]);
+    let reply = ipc_call(resolver, &msg, what)?;
+    delete_caps(&reply);
+    Ok(reply.label)
 }
 
 /// A new Notification, at every right.

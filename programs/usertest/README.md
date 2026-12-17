@@ -178,6 +178,13 @@ refused `REFERRALS_FULL`, and a `TICKET` of the first on another job's badge `NO
 unanswered, the first answers `REFERRAL_TIMED_OUT` once usertest has waited `REFERRAL_TIMEOUT_MS` on
 its signal, which that read sends.
 
+Before the referrals, the leader sends on its resolver three requests, each carrying a copy of a new
+Notification that the view service does not keep: `REFERRAL_NEXT`, whose verb takes no cap, is
+refused `INVALID_ARGUMENT`; `RESOLVE_COMMAND`, whose row takes none, is refused by the gate
+(`REQUEST_REFUSED`); and `REFERRAL_WATCH` with a signal that also carries the wait right is refused
+`INVALID_ARGUMENT`. After each, the Notification's own cap is its sole reference
+(`CAP_INFO_SOLE_REFERENCE`): the view service deleted the copy.
+
 ---
 
 ## Source Layout

@@ -3422,8 +3422,8 @@ pub(crate) fn viewd_referral_answer_round_trip_holds(
             read.is_some_and(|read| read.ticket == ticket
                 && read.read_write == masks.0
                 && read.read_only == masks.1
-                && same(read.identifier, identifier)
-                && same(read.entry, entry)),
+                && same_bytes(read.identifier, identifier)
+                && same_bytes(read.entry, entry)),
             "a referral answer was not read back as built"
         );
     }

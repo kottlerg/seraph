@@ -187,9 +187,9 @@ service executes as built, since procmgr verified it.
   caller chose; a launch beyond its job's ceiling is referred to the leader without holding a
   thread, a `TICKET` reads only its own job's and view's tickets, and a job holds
   `REFERRALS_PER_JOB` (4) tickets at most, so no job fills the leader's queue, while the one
-  capability a referral keeps of its caller, a Notification's notify right checked by `cap_info`, is
-  only sent to, without blocking ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)
-  § The launch, § Referrals;
+  capability a referral keeps of its caller, a Notification's notify right alone, checked by
+  `cap_info`, is only sent to, without blocking
+  ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § The launch, § Referrals;
   [services/viewd/docs/ipc-interface.md](../services/viewd/docs/ipc-interface.md);
   `services/viewd`).
 - The view service checks every request on its tmpfs endpoint, which serves the session's in-memory

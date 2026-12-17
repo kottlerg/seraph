@@ -153,12 +153,11 @@ the session-scratch node and the jobs node, and a copy of the owner root, or, fo
 scope, `VIEW_MACHINE_SET` with a copy of the statement's verified-index handle and the machine-set
 mark, bounded by `INIT_TIMEOUT_MS`
 from the view service's start: the root its answer carries is the leader's namespace root, and a
-SEND on the request endpoint, badged as a resolver (`LEADER_RESOLVER_BADGE`, carrying
-`RESOLVER_RIGHT_JOBS`), is the leader's `viewd.resolver`, which a
-program leader's rounds carry after its vfsd root. A view service not made or not answering refuses
-the open `CREATE_FAILED`, and is destroyed. sessiond observes it under the session's bootstrap
-identity, which no session key is, so its death queue tells its end from the leader's; its end hangs
-up the session.
+SEND with Grant on the request endpoint, badged as a resolver (`LEADER_RESOLVER_BADGE`, carrying
+`RESOLVER_RIGHT_JOBS`), is the leader's `viewd.resolver`, which a program leader's rounds carry
+after its vfsd root. A view service not made or not answering refuses the open `CREATE_FAILED`, and
+is destroyed. sessiond observes it under the session's bootstrap identity, which no session key is,
+so its death queue tells its end from the leader's; its end hangs up the session.
 
 An app leader is created once the view is composed, from the view's own answer. sessiond sends the
 view service `RESOLVE_APP` with the profile's identifier and entry on the resolver, bounded by

@@ -50,6 +50,17 @@
 //!   creator never held, check the view service answers it, refusing
 //!   `NOT_ADMITTED` the `LAUNCH_VIEW` of an endpoint that is no launcher
 //!   handle, and look `file` up in this process's bundle.
+//! - `scratch <pin> <seal hash> <identifier> <entry>`: the first process of a
+//!   job usertest starts. Write files and a directory in the job's own
+//!   `/scratch` and bind a socket there, create the entry (running
+//!   `scratch-member`), launch it into the job with `/scratch/d` as its
+//!   working directory, pass its creator a directory cap on `/scratch/d`
+//!   ([`SCRATCH_HELD`]), start the child, answer its call on the socket, and
+//!   check it exits 0.
+//! - `scratch-member`: the child of `scratch`. Read back the file the first
+//!   process wrote in `/scratch`, write in its working directory
+//!   `/scratch/d`, check its granted table holds `viewd.job`, and call the
+//!   socket in `/scratch`.
 //! - `text shared | private`: write a page of this program's text back
 //!   unchanged through its own Thread cap (`THREAD_MEM_TEXT`), and check the
 //!   write is refused `InvalidState` in an instance whose text is the shared
@@ -79,10 +90,14 @@
 //! line on stderr, when one does not.
 
 use ipc::{
-    IpcMessage, procmgr_errors, procmgr_labels, procmgr_process_state, viewd_errors, viewd_labels,
+    IpcMessage, fs_errors, fs_labels, procmgr_errors, procmgr_labels, procmgr_process_state,
+    viewd_errors, viewd_labels,
 };
 use std::os::seraph::process::ArgvEnvCap;
-use std::os::seraph::{current_ipc_buf, namespace_lookup_file, process_info_va, startup_info};
+use std::os::seraph::{
+    current_ipc_buf, namespace_lookup_dir, namespace_lookup_file, process_info_va, root_dir_cap,
+    startup_info,
+};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -145,6 +160,17 @@ const INHERITED: u64 = 10;
 /// from the bundle.
 const BUNDLE_READY: u64 = 11;
 
+/// The label of the `scratch` operation's call that carries a directory cap
+/// on its job's `/scratch/d`, answered `SUCCESS` once its creator has
+/// checked it, before the operation starts its child.
+const SCRATCH_HELD: u64 = 12;
+
+/// The bytes the `scratch` operation and its child write and read back.
+const SCRATCH_BYTES: [u8; 16] = *b"seraph-job-share";
+
+/// How long the `scratch` operation waits for its child's call on the socket.
+const SOCKET_WAIT_MS: u64 = 30_000;
+
 /// How long the `job` operation waits for its upcall.
 const UPCALL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -174,6 +200,8 @@ pub fn main() -> ExitCode
         Some((&"inherit-refused", rest)) => inherit_refused(rest),
         Some((&"launch", rest)) => launch(rest),
         Some((&"granted", rest)) => granted(rest),
+        Some((&"scratch", rest)) => scratch(rest),
+        Some((&"scratch-member", [])) => scratch_member(),
         Some((&"text", [sharing])) => text(sharing),
         Some((&"spin", [])) => spin(),
         Some((&"job", rest)) => job(rest),
@@ -490,7 +518,7 @@ fn launch(operands: &[&str]) -> Result<(), u8>
     let (label, caps) = create_child(directory, &target, None, argv)?;
     let handle = created_handle(label, &caps, "launch")?;
     let answered = copy_handle(handle, syscall::RIGHTS_EP_SEND_GRANT)
-        .and_then(|launcher| launch_view(job, launcher, "launch"));
+        .and_then(|launcher| launch_view(job, launcher, None, "launch"));
     match answered
     {
         Ok(code) if code == want =>
@@ -581,7 +609,7 @@ fn granted(args: &[&str]) -> Result<(), u8>
         .ok_or_else(|| fail(EXIT_VIEW, &format!("granted: no entry {name} in the table")))?;
     let endpoint = std::os::seraph::create_endpoint()
         .ok_or_else(|| fail(EXIT_CALL, "granted: creating an endpoint failed"))?;
-    let refused = launch_view(cap, endpoint, "granted");
+    let refused = launch_view(cap, endpoint, None, "granted");
     let _ = syscall::cap_delete(endpoint);
     match refused?
     {
@@ -607,6 +635,225 @@ fn granted(args: &[&str]) -> Result<(), u8>
     })?;
     let _ = syscall::cap_delete(file_cap);
     Ok(())
+}
+
+/// The `scratch` operation; see the module documentation.
+fn scratch(operands: &[&str]) -> Result<(), u8>
+{
+    let &[pin, seal_hash, identifier, entry] = operands
+    else
+    {
+        return Err(fail(EXIT_USAGE, "scratch: not an entry"));
+    };
+    let target = entry_target([pin, seal_hash, identifier, entry], "scratch")?;
+    let job = job_badge("scratch")?;
+    let &[directory] = directories(1, "scratch")?.as_slice()
+    else
+    {
+        return Err(fail(EXIT_CALL, "scratch: not one directory"));
+    };
+    let receive = fill_scratch()?;
+    let outcome = scratch_child(job, directory, &target, receive);
+    let _ = syscall::cap_delete(receive);
+    outcome
+}
+
+/// Write the files and the directory of the `scratch` operation in `/scratch`
+/// and bind the socket `sock` there: the socket's receive cap.
+fn fill_scratch() -> Result<u64, u8>
+{
+    let write = |path: &str| {
+        std::fs::write(path, SCRATCH_BYTES)
+            .map_err(|e| fail(EXIT_VIEW, &format!("scratch: writing {path}: {e}")))
+    };
+    write("/scratch/shared")?;
+    std::fs::create_dir("/scratch/d")
+        .map_err(|e| fail(EXIT_VIEW, &format!("scratch: creating /scratch/d: {e}")))?;
+    write("/scratch/d/keep")?;
+    let dir = namespace_lookup_dir(root_dir_cap(), "scratch", 0xFFFF)
+        .map_err(|e| fail(EXIT_VIEW, &format!("scratch: looking up /scratch: {e}")))?;
+    let name: &[u8] = b"sock";
+    let msg = IpcMessage::builder(fs_labels::FS_BIND | ((name.len() as u64) << 16))
+        .bytes(0, name)
+        .build();
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    let reply = unsafe { ipc::ipc_call(dir, &msg, current_ipc_buf()) };
+    let _ = syscall::cap_delete(dir);
+    let reply = reply.map_err(|e| fail(EXIT_CALL, &format!("scratch: FS_BIND failed ({e})")))?;
+    let receive = reply.caps().get(1).copied();
+    for &cap in reply.caps()
+    {
+        if Some(cap) != receive
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+    }
+    match (reply.label, receive)
+    {
+        (fs_errors::SUCCESS, Some(receive)) => Ok(receive),
+        (label, receive) =>
+        {
+            if let Some(receive) = receive
+            {
+                let _ = syscall::cap_delete(receive);
+            }
+            Err(fail(
+                EXIT_CALL,
+                &format!("scratch: FS_BIND replied {label:#x}"),
+            ))
+        }
+    }
+}
+
+/// Create the child of the `scratch` operation from `directory`, run it as
+/// that operation describes with `receive` the socket's receive cap, and
+/// discard it on a failure.
+fn scratch_child(
+    job: u64,
+    directory: u64,
+    target: &procmgr_labels::AppTarget<'_>,
+    receive: u64,
+) -> Result<(), u8>
+{
+    let (label, caps) = create_child(directory, target, None, &["app", "scratch-member"])?;
+    let handle = created_handle(label, &caps, "scratch")?;
+    let outcome = scratch_run(job, handle, receive);
+    if outcome.is_err()
+    {
+        discard(handle);
+    }
+    else
+    {
+        let _ = syscall::cap_delete(handle);
+    }
+    outcome
+}
+
+/// Launch the created child `handle` names into the job with `/scratch/d` as
+/// its working directory, hand its creator a cap on that directory, start
+/// the child, answer its call on `receive`, and wait for its exit.
+fn scratch_run(job: u64, handle: u64, receive: u64) -> Result<(), u8>
+{
+    let launcher = copy_handle(handle, syscall::RIGHTS_EP_SEND_GRANT)?;
+    match launch_view(job, launcher, Some(b"/scratch/d"), "scratch")?
+    {
+        viewd_errors::SUCCESS =>
+        {}
+        code =>
+        {
+            return Err(fail(
+                EXIT_VIEW,
+                &format!("scratch: LAUNCH_VIEW replied {code:#x}"),
+            ));
+        }
+    }
+    let held = namespace_lookup_dir(root_dir_cap(), "scratch/d", 0xFFFF)
+        .map_err(|e| fail(EXIT_VIEW, &format!("scratch: looking up scratch/d: {e}")))?;
+    let answer = order(
+        creator_endpoint("scratch")?,
+        &IpcMessage::builder(SCRATCH_HELD).cap(held).build(),
+    )?;
+    for &cap in answer.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    if answer.label != procmgr_errors::SUCCESS
+    {
+        return Err(fail(
+            EXIT_CALL,
+            &format!("scratch: SCRATCH_HELD answered {}", answer.label),
+        ));
+    }
+    call(handle, procmgr_labels::START_PROCESS, None, "START_PROCESS")?;
+    answer_socket(receive)?;
+    wait_exit(handle)
+}
+
+/// Receive the child's one call on the socket's receive cap `receive` and
+/// answer it with its word 0 plus one.
+fn answer_socket(receive: u64) -> Result<(), u8>
+{
+    let buf = current_ipc_buf();
+    // SAFETY: `buf` is this thread's registered IPC buffer page.
+    let msg = unsafe { ipc::ipc_recv_timeout(receive, buf, SOCKET_WAIT_MS) }
+        .map_err(|e| fail(EXIT_CALL, &format!("scratch: no call on the socket ({e})")))?;
+    for &cap in msg.caps()
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    let reply = IpcMessage::builder(fs_errors::SUCCESS)
+        .word(0, msg.word(0).wrapping_add(1))
+        .build();
+    // SAFETY: as above; the receive left a reply pending.
+    unsafe { ipc::ipc_reply(&reply, buf) }
+        .map_err(|e| fail(EXIT_CALL, &format!("scratch: answering the socket ({e})")))
+}
+
+/// The `scratch-member` operation; see the module documentation.
+fn scratch_member() -> Result<(), u8>
+{
+    let view = |what: String| fail(EXIT_VIEW, &format!("scratch-member: {what}"));
+    let shared = std::fs::read("/scratch/shared")
+        .map_err(|e| view(format!("reading /scratch/shared: {e}")))?;
+    if shared != SCRATCH_BYTES
+    {
+        return Err(view(format!("/scratch/shared holds {shared:?}")));
+    }
+    std::fs::write("here", SCRATCH_BYTES)
+        .map_err(|e| view(format!("writing here in the working directory: {e}")))?;
+    let here = std::fs::read("/scratch/d/here")
+        .map_err(|e| view(format!("reading /scratch/d/here: {e}")))?;
+    if here != SCRATCH_BYTES
+    {
+        return Err(view(format!("/scratch/d/here holds {here:?}")));
+    }
+    std::fs::remove_file("/scratch/d/here")
+        .map_err(|e| view(format!("removing /scratch/d/here: {e}")))?;
+    if granted_entry(viewd_labels::JOB_NAME).is_none()
+    {
+        return Err(view("no viewd.job in the granted table".to_string()));
+    }
+    call_socket().map_err(view)
+}
+
+/// Connect to the socket `sock` in `/scratch` and call it with word 41: its
+/// answer's word 0 must be 42.
+fn call_socket() -> Result<(), String>
+{
+    let (node, _) = namespace_lookup_file(root_dir_cap(), "scratch/sock")
+        .map_err(|e| format!("looking up scratch/sock: {e}"))?;
+    let connect = IpcMessage::new(fs_labels::FS_CONNECT);
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    let connected = unsafe { ipc::ipc_call(node, &connect, current_ipc_buf()) };
+    let _ = syscall::cap_delete(node);
+    let connected = connected.map_err(|e| format!("FS_CONNECT failed ({e})"))?;
+    let send = connected.caps().first().copied();
+    for &cap in connected.caps().iter().skip(1)
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    let Some(send) = send.filter(|_| connected.label == fs_errors::SUCCESS)
+    else
+    {
+        return Err(format!("FS_CONNECT replied {:#x}", connected.label));
+    };
+    let answered = call_word(send);
+    let _ = syscall::cap_delete(send);
+    match answered
+    {
+        Ok((fs_errors::SUCCESS, 42)) => Ok(()),
+        Ok((label, word)) => Err(format!("the socket answered {label:#x}, word 0 {word}")),
+        Err(e) => Err(format!("the call on the socket failed ({e})")),
+    }
+}
+
+/// Call `send` with the word 41: the answer's label and word 0.
+fn call_word(send: u64) -> Result<(u64, u64), i64>
+{
+    let msg = IpcMessage::builder(0).word(0, 41).build();
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    unsafe { ipc::ipc_call(send, &msg, current_ipc_buf()) }
+        .map(|reply| (reply.label, reply.word(0)))
 }
 
 /// The 64 bytes `hex` spells in 128 hex digits.
@@ -871,7 +1118,7 @@ fn start(handle: u64, target: &procmgr_labels::AppTarget<'_>) -> Result<(), u8>
     else
     {
         (
-            launch_view(job, launcher, "the child's launch")?,
+            launch_view(job, launcher, None, "the child's launch")?,
             "LAUNCH_VIEW",
         )
     };
@@ -885,13 +1132,14 @@ fn start(handle: u64, target: &procmgr_labels::AppTarget<'_>) -> Result<(), u8>
     call(handle, procmgr_labels::START_PROCESS, None, "START_PROCESS").map(|_| ())
 }
 
-/// `LAUNCH_VIEW` of `launcher`, granting no path, on the job badge `job`
-/// (`what`, for the messages): the view service's code. `launcher` is gone
+/// `LAUNCH_VIEW` of `launcher`, granting no path and naming the working
+/// directory `cwd` when given, on the job badge `job` (`what`, for the
+/// messages): the view service's code. `launcher` is gone
 /// afterwards.
-fn launch_view(job: u64, launcher: u64, what: &str) -> Result<u64, u8>
+fn launch_view(job: u64, launcher: u64, cwd: Option<&[u8]>, what: &str) -> Result<u64, u8>
 {
     let Some(msg) = viewd_labels::Paths::new(&[])
-        .and_then(|paths| viewd_labels::launch_view_message(&paths, None, launcher))
+        .and_then(|paths| viewd_labels::launch_view_message(&paths, cwd, launcher))
     else
     {
         let _ = syscall::cap_delete(launcher);

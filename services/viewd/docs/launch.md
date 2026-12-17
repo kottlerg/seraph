@@ -16,7 +16,9 @@ The leader's `viewd.resolver` carries `RESOLVER_RIGHT_JOBS`. With it the leader 
 (`JOB_BADGE`), naming the job's ceiling as session paths, each held by its own view
 (`viewd_compose::launch::ceiling`), and takes the job's badge: a SEND on the request endpoint of
 kind `JOB` with `JOB_RIGHT_LAUNCH` and `JOB_RIGHT_LEADER`, whose identity is the job's serial
-above the serial of the launcher's view, 0 for the leader's.
+above the serial of the launcher's view, 0 for the leader's. The request carries a charge-only
+handle of the node the leader charges the job to, and the view service makes the job's `/scratch`
+on it before it records the job ([tmpfs.md](tmpfs.md) § A job's scratch).
 
 A job badge launches into its job (`LAUNCH_VIEW`). The leader's launches the job's first process,
 once: a second launch on it is refused `JOB_LAUNCHED`, so no two procmgr jobs share one of the
@@ -70,9 +72,12 @@ session paths of the entries to grant, whether to grant the launched entry's own
    (§ Referrals).
 5. **Walks the working directory** a launch names in the child's composed view, from its root: a
    path the view does not hold is refused `CWD_ABSENT`. The path is session-shaped, absolute and of
-   plain components; one holding an empty, `.` or `..` component is refused `INVALID_ARGUMENT`,
-   and one under `/self`, which names another tree in each process, `CWD_REFUSED`, both before
-   anything else is read. A launch that names none gives the child none.
+   plain components; one holding an empty, `.` or `..` component is refused `INVALID_ARGUMENT`, and
+   one under `/self`, which names another tree in each process, `CWD_REFUSED`, both before anything
+   else is read. One under `/scratch` on the leader's badge is refused `CWD_REFUSED` too: the
+   leader's `/scratch` is not the job's, so the path names another tree in the child. On a launch
+   view's badge, as in an `INHERIT_VIEW`, the launcher is in the job and the path passes. A launch
+   that names none gives the child none.
 6. **Installs the view** through the view installer sessiond handed over with `ADOPT_LEADER`
    (`INSTALL_VIEW`): the launch view's root, the tree of the child's own app as its bundle, the
    working directory, and its job badge as `viewd.job`. Before the commit it observes the child
@@ -125,7 +130,8 @@ A refusal of any path the launch names comes before its referral, so a referred 
 leader's consent alone would let through. Until the session's default rules exist
 ([#2155](https://github.com/kottlerg/seraph/issues/2155)), every named ask within the ceiling is
 granted: no rule withholds one and none is referred. `/tmp` is held when
-`/temp` is granted and the entry's `compat` declares `tmp`. A launch view holds no `/scratch`.
+`/temp` is granted and the entry's `compat` declares `tmp`. Every launch view holds its job's
+`/scratch`, read and write, which no ask names and no grant withholds.
 
 A launch with `LAUNCH_ASKS` grants, beside the paths it names, each part of the namespace that an
 ask of the launched entry names: `files`, `commands`, `home`, `temp`, `runtime` and
@@ -216,8 +222,8 @@ its nodes are those of the session view at the same paths, under the view's seri
 ([view.md](view.md) § The tree).
 
 - **Only what is granted.** Its root lists, in the session view's order, `apps` and each entry
-  granted or declared, then `tmp`, then `self`. An entry it does not hold is absent: not listed, and
-  a lookup of it answers `NotFound`.
+  granted or declared, then `scratch`, `tmp` and `self`. An entry it does not hold is absent: not
+  listed, and a lookup of it answers `NotFound`.
 - **Read-only where granted so.** An entry granted read-only carries the read-only rights at most.
 - **`/apps`.** It lists every app of the view when `/apps` is granted, and otherwise the child's
   own app, its interpreter, the apps its entry's `views` names that the view holds, and the trees
@@ -236,6 +242,9 @@ its nodes are those of the session view at the same paths, under the view's seri
   holds every volume the session places, and lists `/volumes` empty until one is placed. It is
   absent otherwise.
 - **`/tmp`.** It is `/temp` at a second name.
+- **`/scratch`.** It is its job's, shared by every process of the job, empty when the job starts
+  and ended with the job ([tmpfs.md](tmpfs.md) § A job's scratch). Once the job's tree has ended, a
+  view of the job left holds no `/scratch`.
 
 The declarations hold only in a session with owner storage; a session without it holds no
 `/settings`, `/containers` or `/groups` in any view.
@@ -264,7 +273,8 @@ bind posts: a serial is never reused.
   be bound (procmgr refused `OBSERVE`, or the call was never made) leaves the count at once; one
   whose `OBSERVE` call failed counts as observed, since procmgr may have bound it, and holds its
   place until its end or its view's job's end;
-- a job's end frees the job and every view in it.
+- a job's end frees the job and every view in it, then ends the job's `/scratch`
+  ([tmpfs.md](tmpfs.md) § A job's scratch).
 
 A freed job's or view's tickets are released, their signals deleted unsent. Each freed job's and
 view's badge original is revoked, then deleted. The jobs and views sit under
@@ -278,6 +288,7 @@ one lock, held for a lookup or a change, never across a call, and never with the
 | Bound | Value | Past it |
 |---|---|---|
 | `JOBS_MAX` | 16 jobs held at once | `JOB_BADGE` refused `LIMIT` |
+| Job tree ids | `JOBS_MAX` + 2, each reused until its generations are spent ([tmpfs.md](tmpfs.md) § A job's scratch) | `JOB_BADGE` refused `LIMIT` |
 | `LAUNCH_VIEWS_MAX` | 64 launch views held at once | `LAUNCH_VIEW` refused `LIMIT` |
 | `PROCESSES_MAX` | 96 processes observed at once, each launched or same-app child under a launch view | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `LIMIT` |
 | `GROUPS_HELD_MAX` | 256 groups in the session's table, never freed ([view.md](view.md) § The tree) | `LAUNCH_VIEW` and `ADOPT_LEADER` refused `LIMIT` |
@@ -288,11 +299,12 @@ one lock, held for a lookup or a change, never across a call, and never with the
 | Event queue | 256 entries | a post the full queue refuses is dropped |
 
 A job whose first process was never launched is never observed, and holds its place until the
-session ends. The event queue holds twice the ends of the processes observed and the jobs held,
-but procmgr posts each observed process's stops and continues to it too, which no bound holds: a
-queue they fill drops the end posted next. A view whose process's end is dropped then holds its
-place until its job ends, and a job whose end is dropped holds its place, with its views, until the
-session ends ([docs/threat-model.md](../../../docs/threat-model.md) § Sessions and Apps, Gaps).
+session ends. The event queue holds twice the ends of the processes observed and the jobs held, but
+procmgr posts each observed process's stops and continues to it too, which no bound holds: a queue
+they fill drops the end posted next. A view whose process's end is dropped then holds its place
+until its job ends, and a job whose end is dropped holds its place, with its views and its
+`/scratch`, until the session ends ([docs/threat-model.md](../../../docs/threat-model.md) § Sessions
+and Apps, Gaps).
 
 ---
 

@@ -19,7 +19,7 @@ use syscall_abi::SyscallError;
 
 use crate::launch::{
     call, create_app_with, delete_caps, destroy, expect, ipc_call, job_badge, launch_view,
-    paths_of, resolve_app, wait_exit,
+    other_job_scratch, paths_of, resolve_app, wait_exit,
 };
 use crate::report;
 
@@ -30,6 +30,10 @@ const DIRECTORIES: u64 = 9;
 /// The label of a child's call that passes the launcher handle of a child it
 /// created and did not start.
 const INHERITED: u64 = 10;
+
+/// The label of a child's call that carries a directory cap on its job's
+/// `/scratch/d`, answered once it has been checked.
+const SCRATCH_HELD: u64 = 12;
 
 /// The badge of the SEND on the creator endpoint a child is given.
 const CREATOR_BADGE: u64 = 0xA9;
@@ -130,7 +134,7 @@ const NESTED: [Nested; 3] = [
         target: ("test.seraph.nested", "nested"),
         launch: Some((
             viewd_errors::SUCCESS,
-            &["view", "lists:/:apps,self", "absent:/files"],
+            &["view", "lists:/:apps,scratch,self", "absent:/files"],
         )),
     },
 ];
@@ -151,7 +155,10 @@ pub fn check(resolver: u64) -> usize
     {
         failed = failed.saturating_add(report(case.what, nested(resolver, case)));
     }
-    failed
+    failed.saturating_add(report(
+        "scratch: a job's processes share its /scratch",
+        job_scratch(resolver),
+    ))
 }
 
 /// A job of ceiling `ceiling`: its badge.
@@ -348,7 +355,7 @@ fn outlives_in(resolver: u64, job: u64) -> Result<(), String>
         "inherit",
         "bin/files",
         "view",
-        "lists:/:apps,files,self",
+        "lists:/:apps,files,scratch,self",
         "writable:/files",
         "same:/self/bundle:/apps/test.seraph.asks.files",
     ];
@@ -498,4 +505,141 @@ fn nested_in(resolver: u64, job: u64, case: &Nested) -> Result<(), String>
         return Err(reason);
     }
     exited_clean(handle)
+}
+
+/// Receive the calls of the `scratch` child `creator` serves: [`DIRECTORIES`],
+/// answered with the store directory of `test.seraph.nested`, and
+/// [`SCRATCH_HELD`], whose cap is left in `kept`; while the child waits for
+/// the answer, the cap holds the job's `keep` and a job of its own has an
+/// empty `/scratch`, and then the call is answered `SUCCESS`. Each wait is
+/// bounded by [`CALL_WAIT_MS`].
+fn serve_scratch(creator: &Creator, resolver: u64, kept: &mut Option<u64>) -> Result<(), String>
+{
+    let mut directories = false;
+    while kept.is_none()
+    {
+        // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+        let msg =
+            unsafe { ipc::ipc_recv_timeout(creator.endpoint, current_ipc_buf(), CALL_WAIT_MS) }
+                .map_err(|e| format!("the child made no call ({e})"))?;
+        match msg.label
+        {
+            DIRECTORIES if !directories =>
+            {
+                delete_caps(&msg);
+                match directories_answer(resolver, &["test.seraph.nested"])
+                {
+                    Ok(reply) => answer(&reply)?,
+                    Err(reason) =>
+                    {
+                        let _ = answer(&IpcMessage::new(procmgr_errors::INVALID_ARGUMENT));
+                        return Err(reason);
+                    }
+                }
+                directories = true;
+            }
+            SCRATCH_HELD if directories =>
+            {
+                let &[cap] = msg.caps()
+                else
+                {
+                    delete_caps(&msg);
+                    let _ = answer(&IpcMessage::new(procmgr_errors::INVALID_ARGUMENT));
+                    return Err(format!("SCRATCH_HELD carried {} caps", msg.caps().len()));
+                };
+                *kept = Some(cap);
+                let checked = holds_keep(cap).and_then(|()| other_job_scratch(resolver));
+                let code = if checked.is_ok()
+                {
+                    procmgr_errors::SUCCESS
+                }
+                else
+                {
+                    procmgr_errors::INVALID_ARGUMENT
+                };
+                answer(&IpcMessage::new(code))?;
+                checked?;
+            }
+            label =>
+            {
+                delete_caps(&msg);
+                let _ = answer(&IpcMessage::new(procmgr_errors::INVALID_ARGUMENT));
+                return Err(format!("the child called with the label {label}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check `directory` holds the file `keep`.
+fn holds_keep(directory: u64) -> Result<(), String>
+{
+    let (file, _) = std::os::seraph::namespace_lookup_file(directory, "keep")
+        .map_err(|e| format!("keep not in the job's /scratch/d: {e}"))?;
+    let _ = syscall::cap_delete(file);
+    Ok(())
+}
+
+/// A job's processes share its `/scratch`: the first process of a job of
+/// `test.seraph.nested` writes files there, binds a socket and launches a
+/// child with `/scratch/d` as its working directory; the child reads what
+/// the first process wrote and calls the socket. While the child waits, a job
+/// of its own has an empty `/scratch`; once the job has ended, a cap on the
+/// job's `/scratch/d` answers not found.
+fn job_scratch(resolver: u64) -> Result<(), String>
+{
+    let job = job_of(resolver, &[])?;
+    let mut kept = None;
+    let verdict = job_scratch_in(resolver, job, &mut kept);
+    let _ = syscall::cap_delete(job);
+    if let Some(cap) = kept
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    verdict
+}
+
+/// The part of [`job_scratch`] that holds `job`; the directory cap the
+/// first process passes is left in `kept`.
+fn job_scratch_in(resolver: u64, job: u64, kept: &mut Option<u64>) -> Result<(), String>
+{
+    let target = "test.seraph.nested";
+    let (directory, pin, seal_hash) = resolve_app(resolver, target)?;
+    let _ = syscall::cap_delete(directory);
+    let (pin, seal_hash) = (hex(&pin), hex(&seal_hash));
+    let argv = ["app", "scratch", &pin, &seal_hash, target, "nested"];
+    let creator = Creator::new()?;
+    let handle = create_launch_start(
+        resolver,
+        job,
+        &creator,
+        ("test.seraph.asks.none", &[]),
+        &argv,
+    )?;
+    if let Err(reason) = serve_scratch(&creator, resolver, kept)
+    {
+        destroy(handle);
+        return Err(reason);
+    }
+    exited_clean(handle)?;
+    await_job_end(job)?;
+    let cap = (*kept).ok_or_else(|| "the first process passed no directory".to_string())?;
+    let start = Instant::now();
+    loop
+    {
+        match std::os::seraph::namespace_lookup_file(cap, "keep")
+        {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("keep in the ended job's tree: {e}")),
+            Ok((file, _)) =>
+            {
+                let _ = syscall::cap_delete(file);
+            }
+        }
+        if start.elapsed() > JOB_END_TIMEOUT
+        {
+            return Err("the job's /scratch/d answered after the job's end".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

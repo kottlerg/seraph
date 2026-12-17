@@ -60,7 +60,7 @@ use viewd_compose::{SETTINGS_COMMON, View};
 use crate::apps::Apps;
 use crate::launch::{Launches, Owned, SERIAL_BITS, Served};
 use crate::tmpfs::Tmpfs;
-use crate::tmpfs::pages::{RUNTIME, SCRATCH, TEMP};
+use crate::tmpfs::pages::{JobScratch, RUNTIME, SCRATCH, TEMP};
 use crate::walk::{self, CALL_TIMEOUT_MS, Unreached};
 
 /// The rights of `/commands`, whose entries are viewd's own: walked and
@@ -136,6 +136,8 @@ enum Target
     Runtime,
     /// `/scratch`, the leader's job scratch.
     Scratch,
+    /// `/scratch` of a launch view, its job's.
+    JobScratch(JobScratch),
     /// `/containers/<identifier>` of the view's app at this index, for the
     /// session's instance.
     Container(usize),
@@ -264,6 +266,7 @@ impl Scope<'_>
                     Root::Programs => holdings.access(Entry::Programs),
                     Root::Temp => holdings.access(Entry::Temp),
                     Root::Runtime => holdings.access(Entry::Runtime),
+                    Root::Scratch => Some(Access::ReadWrite),
                     Root::Tmp if served.grant.tmp => holdings.access(Entry::Temp),
                     Root::Volumes => match holdings.volumes()
                     {
@@ -271,10 +274,7 @@ impl Scope<'_>
                         (0, _) => Some(Access::ReadOnly),
                         _ => Some(Access::ReadWrite),
                     },
-                    Root::Scratch | Root::Tmp | Root::Containers | Root::Groups | Root::OwnSelf =>
-                    {
-                        None
-                    }
+                    Root::Tmp | Root::Containers | Root::Groups | Root::OwnSelf => None,
                 }
             }
         }
@@ -413,6 +413,26 @@ impl Viewd
     pub(crate) const fn launches(&self) -> &Launches
     {
         &self.launches
+    }
+
+    /// Make the `/scratch` of a new job, charged through `handle`, as
+    /// [`Tmpfs::start_job`].
+    pub(crate) fn start_scratch(&self, handle: u64) -> Result<JobScratch, u64>
+    {
+        self.tmpfs.start_job(handle)
+    }
+
+    /// End the job's `/scratch` `scratch`, as [`Tmpfs::end_job`], and drop
+    /// the cap held for it, which names nothing from then on; a walk to it
+    /// meanwhile holds none ([`Self::hold`]).
+    pub(crate) fn end_scratch(&self, scratch: JobScratch)
+    {
+        self.tmpfs.end_job(scratch);
+        let target = Target::JobScratch(scratch);
+        self.forwards
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|held| held.target != target);
     }
 
     /// What the session holds beyond what every session holds.
@@ -612,6 +632,13 @@ impl Viewd
         {
             return Arc::clone(held);
         }
+        // A job's `/scratch` ended since the walk is not held: [`Self::end_scratch`]
+        // ends it before it takes this lock, so the cap is never left held.
+        if let Target::JobScratch(scratch) = target
+            && !self.tmpfs.holds_job(scratch)
+        {
+            return fresh;
+        }
         forwards.push(Arc::clone(&fresh));
         fresh
     }
@@ -640,6 +667,12 @@ impl Viewd
             Target::Temp => tree(TEMP),
             Target::Runtime => tree(RUNTIME),
             Target::Scratch => tree(SCRATCH),
+            // A job's tree ends with the job, after which its `/scratch` is
+            // absent from the views left of it.
+            Target::JobScratch(scratch) => self
+                .tmpfs
+                .job_root(scratch, READ_WRITE)
+                .ok_or(Unreached::Absent),
             Target::App(index) => self.apps.root(index, READ_ONLY).ok_or(Unreached::Absent),
             Target::Volume(_) => Err(Unreached::Absent),
             Target::System => walk::directory(root, SYSTEM_PATH, READ_ONLY, ipc_buf),
@@ -876,7 +909,14 @@ impl Tree<'_>
             Root::Temp | Root::Tmp => self.forwarded(Target::Temp, rights(READ_WRITE)),
             Root::Runtime => self.forwarded(Target::Runtime, rights(READ_WRITE)),
             Root::Volumes => Self::local(view, VOLUMES, NodeKind::Dir, rights(READ_WRITE)),
-            Root::Scratch => self.forwarded(Target::Scratch, READ_WRITE),
+            Root::Scratch => match scope
+            {
+                Scope::Session(_) => self.forwarded(Target::Scratch, READ_WRITE),
+                Scope::Launch(served) =>
+                {
+                    self.forwarded(Target::JobScratch(served.scratch), READ_WRITE)
+                }
+            },
         }
     }
 

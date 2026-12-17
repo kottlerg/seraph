@@ -44,8 +44,8 @@ pub const LEADER_ONLY: u64 = 13;
 pub const MANIFEST_REFUSED: u64 = 14;
 /// A `LAUNCH_VIEW` on a job badge whose job or view has ended.
 pub const STALE_JOB: u64 = 15;
-/// A `JOB_BADGE` or `LAUNCH_VIEW` past the jobs or the launch views the view
-/// service holds (`docs/limits.md`).
+/// A `JOB_BADGE` or `LAUNCH_VIEW` past the jobs, the job trees or the launch
+/// views the view service holds (`docs/limits.md`).
 pub const LIMIT: u64 = 16;
 /// A `LAUNCH_VIEW` before `ADOPT_LEADER`: the view service holds no
 /// installer.
@@ -65,7 +65,8 @@ pub const NOT_DECLARED: u64 = 21;
 /// A `LAUNCH_VIEW` whose working directory the child's view does not hold.
 pub const CWD_ABSENT: u64 = 22;
 /// A `LAUNCH_VIEW` whose working directory lies under `/self`, which names
-/// another tree in each process.
+/// another tree in each process, or, on the leader's job badge, under
+/// `/scratch`, which names the leader's and not the job's.
 pub const CWD_REFUSED: u64 = 23;
 /// A `LAUNCH_VIEW` whose paths lie beyond the job's ceiling was referred to
 /// the leader: `data[0]` is its ticket, which `TICKET` reads; the child's

@@ -996,9 +996,9 @@ pub fn late_ticks_mark_per_thread_and_cpu(ctx: &TestContext) -> TestResult
     mark_per_thread_and_cpu(ctx, SystemInfoType::LateTicks)
 }
 
-/// Records `late_ticks_words` reads before it stops looking for the end:
-/// one more than the ring holds.
-const LATE_TICKS_DRAIN: u32 = 33;
+/// Records a reader of `system_info(LateTicks)` reads before it stops looking
+/// for the end: one more than the ring holds.
+pub(super) const LATE_TICKS_DRAIN: u32 = 33;
 
 /// The words of `system_info(LateTicks)` on the cursor's CPU:
 /// `LATE_TICKS_NEXT` reaches 0 once the records written since the cursor was
@@ -1067,7 +1067,7 @@ fn late_tick_span() -> Result<(u64, u64), &'static str>
 }
 
 /// The tick period, in microseconds: the kernel's 1 ms tick.
-const TICK_PERIOD_US: u64 = 1000;
+pub(super) const TICK_PERIOD_US: u64 = 1000;
 
 /// Check the record `LATE_TICKS_NEXT` last returned: a period or more late,
 /// with a host part no larger than its lateness.

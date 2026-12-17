@@ -81,7 +81,7 @@ set's, are composed only under a root the tree holds.
 | `/runtime` | forwarded | read and write | the rendezvous tree, a tree of the tmpfs backend beside `/temp` |
 | `/volumes` | the view's | read and write | the session's volumes, in the order they were placed |
 | `/volumes/<name>` | forwarded | read and write | the root placed at the name (§ Volumes) |
-| `/scratch` | forwarded | read and write | the leader's job scratch, a tree of the tmpfs backend |
+| `/scratch` | forwarded | read and write | the leader's job scratch, a tree of the tmpfs backend; a launch view's is its job's ([tmpfs.md](tmpfs.md) § A job's scratch) |
 | `/self` | the view's | read and write | the view's own app's entries at a second name |
 | `/self/bundle`, `/self/settings`, `/self/state`, `/self/cache` | forwarded | as at their session paths | `/apps/<own identifier>`, `/settings/<own identifier>`, and `/containers/<own identifier>/state` and `/cache`, on the same caps |
 

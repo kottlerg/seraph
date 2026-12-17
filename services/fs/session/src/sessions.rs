@@ -293,6 +293,20 @@ impl<I: PageSource> Sessions<I>
         self.release_freed();
     }
 
+    /// Close every open, in every session, of a node `ended` answers `true`
+    /// for: as [`Self::close_node`] for each such node, in one pass, for a
+    /// driver that ends many nodes at once. Takes no memory, so none is
+    /// missed.
+    pub fn close_nodes_where(&mut self, ended: impl Fn(NodeId) -> bool, driver: &impl Driver)
+    {
+        self.sessions.remove_opens_where(
+            |fields| ended(NodeId::from_raw_truncated(fields.node)),
+            |page| release_held(page, driver),
+            release_open_fields,
+        );
+        self.release_freed();
+    }
+
     /// End every session whose client holds no copy of its liveness cap any
     /// more, with every open made in it, and give its pages back. Returns the
     /// sessions left. One `CAP_INFO_SOLE_REFERENCE` per live session.

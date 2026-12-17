@@ -404,9 +404,8 @@ them and the forwarded entry (§ Cross-server entries) are built
 ([services/viewd/README.md](../services/viewd/README.md)), as is sessiond's install of the root the
 view service's `INIT` replies as the leader's (§ The leader's root below). Launch views are built
 ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)), with the trees passed down a
-job, `/self`, the declarations and the view service's working-directory rule; a working directory
-under `/scratch`, passed only within the job, is design intent, built by
-[#2144](https://github.com/kottlerg/seraph/issues/2144); the same-app child under its creator's
+job, `/self`, the declarations, each job's own `/scratch` and the view service's working-directory
+rule, one under `/scratch` passed only within the job; the same-app child under its creator's
 view is built (`INHERIT_VIEW`), as is the runtime's canonicalisation of one under `/self`
 ([runtime/ruststd/README.md](../runtime/ruststd/README.md) § Working directory). Designation stays
 design intent for [#153](https://github.com/kottlerg/seraph/issues/153) (v0.6.0).

@@ -38,6 +38,9 @@ pub(crate) struct TestSource
     next: u32,
     /// Pages held at most; a take past it is refused.
     pub(crate) limit: usize,
+    /// The generation each slot takes first, by slot; `Some(0)` for one
+    /// not named.
+    pub(crate) first: BTreeMap<u16, Option<u16>>,
 }
 
 impl TestSource
@@ -51,6 +54,7 @@ impl TestSource
             object_pages: 0,
             next: 0,
             limit,
+            first: BTreeMap::new(),
         }
     }
 
@@ -221,5 +225,10 @@ impl Source for TestSource
         );
         let pages = usize::try_from(kind.object_pages()).unwrap_or(0);
         self.object_pages = self.object_pages.saturating_sub(pages);
+    }
+
+    fn first_generation(&self, slot: u16) -> Option<u16>
+    {
+        self.first.get(&slot).copied().unwrap_or(Some(0))
     }
 }

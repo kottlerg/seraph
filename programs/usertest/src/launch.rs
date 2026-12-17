@@ -14,10 +14,14 @@
 use ipc::viewd_labels::{
     self, Paths, ReferralAnswer, ReferralsRequest, ResolveAnswer, TicketRequest,
 };
-use ipc::{IpcMessage, procmgr_errors, procmgr_labels, procmgr_process_state, viewd_errors};
+use ipc::{
+    IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels,
+    procmgr_process_state, viewd_errors,
+};
 use std::os::seraph::process::{ArgvEnvCap, ChildExt};
 use std::os::seraph::{current_ipc_buf, startup_info};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::report;
@@ -54,7 +58,7 @@ const LAUNCHES: [Launch; 13] = [
         paths: &[],
         cwd: None,
         checks: &[
-            "lists:/:apps,self",
+            "lists:/:apps,scratch,self",
             "lists:/apps:test.seraph.asks.none",
             "lists:/self:bundle",
             "same:/self/bundle:/apps/test.seraph.asks.none",
@@ -71,7 +75,7 @@ const LAUNCHES: [Launch; 13] = [
         ceiling: &["/files"],
         paths: &["/files"],
         cwd: None,
-        checks: &["lists:/:apps,files,self", "writable:/files"],
+        checks: &["lists:/:apps,files,scratch,self", "writable:/files"],
         again: false,
     },
     Launch {
@@ -80,7 +84,7 @@ const LAUNCHES: [Launch; 13] = [
         paths: &["/files", "/temp"],
         cwd: None,
         checks: &[
-            "lists:/:apps,files,temp,self",
+            "lists:/:apps,files,temp,scratch,self",
             "readonly:/files",
             "readonly:/temp",
         ],
@@ -92,7 +96,7 @@ const LAUNCHES: [Launch; 13] = [
         paths: &["/temp"],
         cwd: Some("/temp"),
         checks: &[
-            "lists:/:apps,temp,self",
+            "lists:/:apps,temp,scratch,self",
             "writable:/temp",
             "absent:/tmp",
             "cwd:/temp",
@@ -105,7 +109,7 @@ const LAUNCHES: [Launch; 13] = [
         paths: &["/temp"],
         cwd: None,
         checks: &[
-            "lists:/:apps,temp,tmp,self",
+            "lists:/:apps,temp,tmp,scratch,self",
             "writable:/tmp",
             "writable:/temp",
         ],
@@ -116,7 +120,7 @@ const LAUNCHES: [Launch; 13] = [
         ceiling: &[],
         paths: &[],
         cwd: None,
-        checks: &["lists:/:apps,self", "absent:/tmp"],
+        checks: &["lists:/:apps,scratch,self", "absent:/tmp"],
         again: false,
     },
     Launch {
@@ -125,7 +129,7 @@ const LAUNCHES: [Launch; 13] = [
         paths: &["/settings/common"],
         cwd: None,
         checks: &[
-            "lists:/:apps,settings,self",
+            "lists:/:apps,settings,scratch,self",
             "lists:/settings:common",
             "writable:/settings/common",
             "absent:/commands",
@@ -139,7 +143,7 @@ const LAUNCHES: [Launch; 13] = [
         paths: &["/commands", "/runtime"],
         cwd: None,
         checks: &[
-            "lists:/:apps,commands,runtime,self",
+            "lists:/:apps,commands,runtime,scratch,self",
             "readonly:/commands",
             "writable:/runtime",
             "absent:/settings",
@@ -174,7 +178,7 @@ const LAUNCHES: [Launch; 13] = [
         ],
         cwd: None,
         checks: &[
-            "lists:/:apps,settings,containers,groups,self",
+            "lists:/:apps,settings,containers,groups,scratch,self",
             "lists:/self:bundle,settings,state,cache",
             "lists:/settings:test.seraph.declares.storage",
             "lists:/containers:test.seraph.declares.storage",
@@ -197,7 +201,7 @@ const LAUNCHES: [Launch; 13] = [
         paths: &[],
         cwd: None,
         checks: &[
-            "lists:/:apps,settings,self",
+            "lists:/:apps,settings,scratch,self",
             "lists:/self:bundle,settings",
             "lists:/settings:test.seraph.declares.settings",
             "same:/self/settings:/settings/test.seraph.declares.settings",
@@ -241,7 +245,7 @@ struct Refusal
 const REFUSAL_CEILING: [&str; 1] = ["/temp"];
 
 /// The refusals of an app's launch, in order.
-const REFUSALS: [Refusal; 9] = [
+const REFUSALS: [Refusal; 11] = [
     Refusal {
         what: "launch refused: not asked",
         identifier: "test.seraph.asks.none",
@@ -289,6 +293,20 @@ const REFUSALS: [Refusal; 9] = [
         identifier: "test.seraph.asks.none",
         paths: &[],
         cwd: Some("/self/bundle"),
+        code: viewd_errors::CWD_REFUSED,
+    },
+    Refusal {
+        what: "launch refused: a working directory under the leader's /scratch",
+        identifier: "test.seraph.asks.none",
+        paths: &[],
+        cwd: Some("/scratch"),
+        code: viewd_errors::CWD_REFUSED,
+    },
+    Refusal {
+        what: "launch refused: a working directory under /scratch, below it",
+        identifier: "test.seraph.asks.none",
+        paths: &[],
+        cwd: Some("/scratch/d"),
         code: viewd_errors::CWD_REFUSED,
     },
     Refusal {
@@ -373,13 +391,60 @@ pub(crate) fn delete_caps(reply: &IpcMessage)
     }
 }
 
-/// Start a job with the ceiling `paths`: the code the view service answers,
-/// and on `SUCCESS` the job badge.
+/// The node every job's `/scratch` is charged to: a sub-node of
+/// usertest's own with no max of its own (`CREATE_SUB_NODE`), made on first
+/// use, whose handle state lives as usertest does.
+fn jobs_node() -> Result<u64, String>
+{
+    static NODE: OnceLock<u64> = OnceLock::new();
+    if let Some(&node) = NODE.get()
+    {
+        return Ok(node);
+    }
+    let msg = IpcMessage::builder(memmgr_labels::CREATE_SUB_NODE)
+        .word(0, u64::MAX)
+        .word(1, 0)
+        .build();
+    let reply = ipc_call(startup_info().memmgr_endpoint, &msg, "CREATE_SUB_NODE")?;
+    match (reply.label, reply.caps())
+    {
+        (memmgr_errors::SUCCESS, &[node]) => Ok(*NODE.get_or_init(|| node)),
+        (label, _) =>
+        {
+            delete_caps(&reply);
+            Err(format!("CREATE_SUB_NODE replied {label:#x}"))
+        }
+    }
+}
+
+/// A charge-only handle of [`jobs_node`] (`NODE_CHARGE_HANDLE`), for a
+/// `JOB_BADGE` to hand the view service.
+fn job_charge() -> Result<u64, String>
+{
+    let reply = ipc_call(
+        jobs_node()?,
+        &IpcMessage::new(memmgr_labels::NODE_CHARGE_HANDLE),
+        "NODE_CHARGE_HANDLE",
+    )?;
+    match (reply.label, reply.caps())
+    {
+        (memmgr_errors::SUCCESS, &[charge]) => Ok(charge),
+        (label, _) =>
+        {
+            delete_caps(&reply);
+            Err(format!("NODE_CHARGE_HANDLE replied {label:#x}"))
+        }
+    }
+}
+
+/// Start a job with the ceiling `paths`, its `/scratch` charged to
+/// [`jobs_node`]: the code the view service answers, and on `SUCCESS` the
+/// job badge.
 pub(crate) fn job_badge(resolver: u64, paths: &Paths<'_>) -> Result<Result<u64, u64>, String>
 {
     let reply = ipc_call(
         resolver,
-        &viewd_labels::job_badge_message(paths),
+        &viewd_labels::job_badge_message(paths, job_charge()?),
         "JOB_BADGE",
     )?;
     if reply.label != viewd_errors::SUCCESS
@@ -709,6 +774,25 @@ pub(crate) fn succeeds(resolver: u64, launch: &Launch, failed: &mut usize) -> Re
         .and_then(|paths| launch_and_run(resolver, job, launch, &paths, failed));
     let _ = syscall::cap_delete(job);
     outcome
+}
+
+/// The launch [`other_job_scratch`] makes: a job of its own, whose
+/// `/scratch` is empty and writable.
+const OTHER_JOB_SCRATCH: Launch = Launch {
+    identifier: "test.seraph.asks.none",
+    ceiling: &[],
+    paths: &[],
+    cwd: None,
+    checks: &["lists:/scratch:", "writable:/scratch"],
+    again: false,
+};
+
+/// Launch a child in a job of its own, whose `/scratch` is empty and
+/// takes a write, and check it runs to a clean exit.
+pub(crate) fn other_job_scratch(resolver: u64) -> Result<(), String>
+{
+    let mut extra = 0usize;
+    succeeds(resolver, &OTHER_JOB_SCRATCH, &mut extra)
 }
 
 /// The part of [`succeeds`] that holds `job`.
@@ -1265,7 +1349,7 @@ const VOLUME_LAUNCHES: [Launch; 3] = [
         paths: &["/volumes/media"],
         cwd: None,
         checks: &[
-            "lists:/:apps,volumes,self",
+            "lists:/:apps,volumes,scratch,self",
             "lists:/volumes:media",
             "lists:/volumes/media:placed",
             "writable:/volumes/media",
@@ -1278,7 +1362,7 @@ const VOLUME_LAUNCHES: [Launch; 3] = [
         paths: &[],
         cwd: None,
         checks: &[
-            "lists:/:apps,self",
+            "lists:/:apps,scratch,self",
             "notfound:/volumes",
             "notfound:/volumes/media",
         ],

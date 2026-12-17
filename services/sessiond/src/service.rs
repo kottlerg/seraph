@@ -725,8 +725,9 @@ impl Sessiond
     /// in `slot`, busy and pinned for the caller, in this order: its budget
     /// nodes; its vfsd endpoint and root, its record charged to the services
     /// node (`vfsd::Vfsd::open`), and its owner root ([`Self::open_vfsd`]);
-    /// its tree creator, when image policy admits the machine's statement and
-    /// procmgr takes it (`crate::trust`); its view service, started and its
+    /// its tree creator, when the profile's `trust` rule names the machine
+    /// scope, image policy admits the machine's statement and procmgr takes it
+    /// (`crate::trust`); its view service, started and its
     /// view composed, with the machine set when the tree holds the statement
     /// (`Sessiond::start_view`); and its leader, with the death relay `relay`
     /// (0 for none), charged to the jobs node ([`Self::make_leader`]); the

@@ -99,9 +99,10 @@ only interface through which a person starts a program:
   which carries the right to start jobs, to read and refuse the launches they refer to it, and to
   mint a volume placer, which places a root under `/volumes`. The view service's death hangs up its
   session (§ Session end).
-- Where image policy admits provisioning statements, each session's process tree is given the
-  machine roots of the statement under `/data/machine/config/`, and its view service composes the
-  machine set after the profile's sets (§ The machine scope).
+- Where image policy admits provisioning statements, each session's process tree whose profile's
+  `trust` rule names the machine scope is given the machine roots of the statement under
+  `/data/machine/config/`, and its view service composes the machine set after the profile's sets
+  (§ The machine scope).
 - The shell starts each external command with std `Command`: a job of the session, whose process
   handle the shell holds as its creator ([programs/shell/README.md](../programs/shell/README.md)).
 - An interface's death ends its sessions at once (§ Session end). pwrmgr's shutdown step posts

@@ -117,10 +117,8 @@ reader holds its records as unchecked, and they mean something only to a verifie
 same bytes, and only for the record that passes. procmgr verifies a trailer's records only on a
 seal-cache miss, under the pin, the seal hash and the identifier, so there a trailer with no record
 that passes refuses the create. A cached root, which only a verification under the same pin and seal
-hash put there, is reused without verifying the trailer's records: a create that names the seal hash
-then reads no `seal`, whatever trailer the store serves, and an interpreted entry's create, which
-reads its interpreter's `seal` on every create to take its hash, is then refused by a trailer that
-does not parse and by no other
+hash put there, is reused without verifying the trailer's records; procmgr's interface states what else of the
+seal object it reads and checks on a hit
 ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § `READ_APP_FILE`).
 No trailer makes procmgr admit a seal the pin does not sign. Each read checks the file it reads, so
 a store that changes between two reads of a file changes at most the trailer; the bytes of the body

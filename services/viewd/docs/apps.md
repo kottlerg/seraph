@@ -114,11 +114,13 @@ A seal object's trailer is served unchecked, whatever procmgr has verified: its 
 signatures mean nothing until a verifier checks them against the body, and the view service, which
 is no verifier, cannot judge them. The store's server chooses the trailer each read returns, so a
 reader holds its records as unchecked, and they mean something only to a verifier that checks those
-same bytes, and only for the record that passes. procmgr verifies the seal object it reads itself,
-under the pin, the seal hash and the identifier, so a trailer with no record that passes makes its
-create fail, as a changed file would, and no trailer makes procmgr admit a seal the pin does not
-sign. Each read checks the file it reads, so a store that changes between two reads of a file
-changes at most the trailer; the bytes of the body and of a sub-listing are fixed by their hashes.
+same bytes, and only for the record that passes. On a seal-cache miss procmgr verifies the seal
+object it reads itself, under the pin, the seal hash and the identifier, so a trailer with no record
+that passes makes that create fail; a cached root, which only a verification put there, is reused
+without reading the trailer, so a create then succeeds whatever trailer the store serves. No trailer
+makes procmgr admit a seal the pin does not sign. Each read checks the file it reads, so a store
+that changes between two reads of a file changes at most the trailer; the bytes of the body and of
+a sub-listing are fixed by their hashes.
 
 ---
 

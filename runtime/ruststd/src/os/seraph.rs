@@ -2434,19 +2434,22 @@ pub mod log {
         /// has queued lines, read it.
         // restore: none
         static HELD: RefCell<Option<Box<::log::HeldQueue>>> = const { RefCell::new(None) };
-
-        /// The calling thread's holds, and whether its queue holds lines to
-        /// send (`::log::HoldState`). It has no destructor, so every log call
-        /// reads it at no cost, before the heap exists or after it failed
-        /// included.
-        // restore: none
-        static HOLD: Cell<::log::HoldState> = const { Cell::new(::log::HoldState::new()) };
-
-        /// Whether [`HELD`] holds the thread's queue: set by the first hold
-        /// whose allocation succeeded.
-        // restore: none
-        static HAS_QUEUE: Cell<bool> = const { Cell::new(false) };
     }
+
+    /// The calling thread's holds, and whether its queue holds lines to send
+    /// (`::log::HoldState`). A native thread-local without a destructor, so
+    /// every log call, and every hold a server takes on each turn, reads it
+    /// at the cost of a load, before the heap exists or after it failed
+    /// included.
+    #[thread_local]
+    // restore: none
+    static HOLD: Cell<::log::HoldState> = Cell::new(::log::HoldState::new());
+
+    /// Whether [`HELD`] holds the thread's queue: set by the first hold whose
+    /// allocation succeeded.
+    #[thread_local]
+    // restore: none
+    static HAS_QUEUE: Cell<bool> = Cell::new(false);
 
     /// The source of the calling thread's held queue that `_start` installs
     /// (`::log::install_hold_source`): runs `f` on the queue while the thread
@@ -2455,9 +2458,7 @@ pub mod log {
     /// already inside a use of its queue: a panic while the queue is being
     /// sent then sends its own lines at once.
     pub(crate) fn with_held(f: &mut dyn FnMut(&mut ::log::HeldQueue)) -> bool {
-        let Ok(mut state) = HOLD.try_with(Cell::get) else {
-            return false;
-        };
+        let mut state = HOLD.get();
         if !state.holding() {
             return false;
         }
@@ -2479,7 +2480,7 @@ pub mod log {
             })
             .unwrap_or(false);
         if used {
-            let _ = HOLD.try_with(|hold| hold.set(state));
+            HOLD.set(state);
         }
         used
     }
@@ -2530,10 +2531,7 @@ pub mod log {
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     pub fn hold() -> LogHold {
         let not_held = LogHold { began: false, _thread: PhantomData };
-        let Ok(mut state) = HOLD.try_with(Cell::get) else {
-            return not_held;
-        };
-        if !HAS_QUEUE.try_with(Cell::get).unwrap_or(false) {
+        if !HAS_QUEUE.get() {
             let allocated = HELD
                 .try_with(|held| {
                     let Ok(mut held) = held.try_borrow_mut() else {
@@ -2555,10 +2553,11 @@ pub mod log {
             if !allocated {
                 return not_held;
             }
-            let _ = HAS_QUEUE.try_with(|has| has.set(true));
+            HAS_QUEUE.set(true);
         }
+        let mut state = HOLD.get();
         state.begin();
-        let _ = HOLD.try_with(|hold| hold.set(state));
+        HOLD.set(state);
         LogHold { began: true, _thread: PhantomData }
     }
 
@@ -2570,13 +2569,11 @@ pub mod log {
             if !self.began {
                 return;
             }
-            let Ok(mut state) = HOLD.try_with(Cell::get) else {
-                return;
-            };
+            let mut state = HOLD.get();
             let send = state.end();
             // The state is stored before the send: a log call the send makes
             // is not held.
-            let _ = HOLD.try_with(|hold| hold.set(state));
+            HOLD.set(state);
             if send {
                 release();
             }
@@ -2591,13 +2588,11 @@ pub mod log {
     /// lines sends nothing.
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     pub fn send_held() {
-        let Ok(mut state) = HOLD.try_with(Cell::get) else {
-            return;
-        };
+        let mut state = HOLD.get();
         if !state.take_pending() {
             return;
         }
-        let _ = HOLD.try_with(|hold| hold.set(state));
+        HOLD.set(state);
         release();
     }
 

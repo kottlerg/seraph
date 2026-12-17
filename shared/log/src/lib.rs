@@ -710,6 +710,7 @@ impl HoldState
 {
     /// No hold and nothing queued.
     #[must_use]
+    #[inline]
     pub const fn new() -> Self
     {
         Self {
@@ -719,6 +720,7 @@ impl HoldState
     }
 
     /// Begin a hold, nested inside any the thread already holds.
+    #[inline]
     pub const fn begin(&mut self)
     {
         self.depth = self.depth.saturating_add(1);
@@ -728,6 +730,7 @@ impl HoldState
     /// queue holds messages, which are then to be sent (the mark is cleared);
     /// `false` while an outer hold remains, when nothing was queued, and for
     /// an end with no hold begun.
+    #[inline]
     pub const fn end(&mut self) -> bool
     {
         if self.depth == 0
@@ -740,6 +743,7 @@ impl HoldState
 
     /// Whether a hold is begun and not ended.
     #[must_use]
+    #[inline]
     pub const fn holding(&self) -> bool
     {
         self.depth != 0
@@ -747,6 +751,7 @@ impl HoldState
 
     /// Mark that the queue holds messages to send, after a use of it that
     /// left it so.
+    #[inline]
     pub const fn mark_queued(&mut self)
     {
         self.pending = true;
@@ -754,6 +759,7 @@ impl HoldState
 
     /// Whether the queue holds messages to send, clearing the mark: the
     /// caller sends them.
+    #[inline]
     pub const fn take_pending(&mut self) -> bool
     {
         let pending = self.pending;

@@ -18,6 +18,7 @@ first argument.
 | [`deadline`](#deadline) | `program-modes deadline`; `program-modes deadline idle` for its idle child | `deadline` |
 | [`demandpaged`](#demandpaged) | `program-modes demandpaged [oor\|ptdrain\|teardown\|seqfill up\|seqfill down\|sparse\|streams]` | `demand_paging`, `demand_paging_segfault`, `demand_paging_pinned`, `demand_paging_pt_drain`, `demand_paging_teardown`, `demand_window_ascending`, `demand_window_descending`, `demand_window_sparse`, `demand_window_streams` |
 | [`faultstorm`](#faultstorm) | `program-modes faultstorm <cpu> <chunks> <threads> <touch\|verify> [packed\|paired]` | `demand_fault_concurrent`; also ubench's `fault_rate` |
+| [`heldpanic`](#heldpanic) | `program-modes heldpanic` | `log_hold` |
 | [`narrow`](#narrow) | `program-modes narrow` | `procmgr_program_narrowing` |
 | [`pipefault`](#pipefault) | `program-modes pipefault` | `pipe_fault_eof` |
 | [`pipestress`](#pipestress) | `program-modes pipestress <token>`; `program-modes pipestress sink` | `pipestress` |
@@ -420,6 +421,24 @@ finished, the main thread reads every tag of the region back before it answers.
 | [memmgr Memory Pool](../../memmgr/docs/memory-pool.md) | Demand faults and the receive loop that serves them |
 | [memmgr IPC Interface](../../memmgr/docs/ipc-interface.md) | `REGISTER_REGION`, `UNREGISTER_REGION` and the fault arm |
 | [services/ubench/README.md](../../ubench/README.md) | `fault_rate` |
+
+---
+
+## heldpanic
+
+A panic under a hold of the thread's log lines
+([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Held log lines). The mode
+takes `std::os::seraph::log::hold()`, logs `heldpanic: held line 0` to `heldpanic: held line 2`,
+which the hold queues, and then panics with `heldpanic: panic under the hold` while the hold is
+still taken. The panic path sends the thread's queue first and then the panic's message, so the
+three lines reach logd in order and before the panic line. The process then dies with the panic.
+Source: `src/heldpanic.rs`.
+
+### Driven By
+
+svctest's `log_hold` phase (`services/svctest/src/phases/log_client.rs`) spawns the mode and
+waits for it to exit. The exit must not be clean. The phase then reads logd's history and checks
+that the three lines are there in order, and that the panic line comes after them.
 
 ---
 

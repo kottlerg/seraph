@@ -741,6 +741,8 @@ pub extern "C" fn _start(info_ptr: u64) -> ! {
     ::log::install_badged_cap(info.log_send_cap);
     // Each log call is bounded by its thread's call deadline too.
     ::log::install_time_left(call_time_left);
+    // A thread that holds its log lines queues them (`log::hold`).
+    ::log::install_hold_source(crate::os::seraph::log::with_held);
     // The most verbose level `seraph::log!` sends: the one the process's
     // `SERAPH_LOG` environment entry names, read once here, else info.
     if let Some(level) = argv_env::env_value(env_blob, info.env_count as usize, ::log::LEVEL_ENV_KEY)
@@ -2419,6 +2421,193 @@ pub(crate) fn unregister_guarded_stack(stack: GuardedStack) {
 #[stable(feature = "seraph_ext", since = "1.0.0")]
 pub mod log {
     use super::current_ipc_buf;
+    use crate::boxed::Box;
+    use crate::cell::{Cell, RefCell};
+    use crate::marker::PhantomData;
+
+    crate::thread_local! {
+        /// The calling thread's held queue ([`hold`]): allocated at the
+        /// thread's first hold and kept for its life. Dropped with the thread,
+        /// it counts any lines still queued as dropped (`::log::HeldQueue`).
+        /// Its first read registers its destructor, which allocates, so only
+        /// [`hold`], and a log call while [`HOLD`] says the thread holds or
+        /// has queued lines, read it.
+        // restore: none
+        static HELD: RefCell<Option<Box<::log::HeldQueue>>> = const { RefCell::new(None) };
+    }
+
+    /// The calling thread's holds, and whether its queue holds lines to send
+    /// (`::log::HoldState`). A native thread-local without a destructor, so
+    /// every log call, and every hold a server takes on each turn, reads it
+    /// at the cost of a load, before the heap exists or after it failed
+    /// included.
+    #[thread_local]
+    // restore: none
+    static HOLD: Cell<::log::HoldState> = Cell::new(::log::HoldState::new());
+
+    /// Whether [`HELD`] holds the thread's queue: set by the first hold whose
+    /// allocation succeeded.
+    #[thread_local]
+    // restore: none
+    static HAS_QUEUE: Cell<bool> = Cell::new(false);
+
+    /// The source of the calling thread's held queue that `_start` installs
+    /// (`::log::install_hold_source`): runs `f` on the queue while the thread
+    /// holds its lines, and marks whether the queue holds lines to send after
+    /// it. `false`, `f` not run, on a thread that holds none, and on one
+    /// already inside a use of its queue: a panic while the queue is being
+    /// sent then sends its own lines at once.
+    pub(crate) fn with_held(f: &mut dyn FnMut(&mut ::log::HeldQueue)) -> bool {
+        let mut state = HOLD.get();
+        if !state.holding() {
+            return false;
+        }
+        let used = HELD
+            .try_with(|held| {
+                let Ok(mut held) = held.try_borrow_mut() else {
+                    return false;
+                };
+                let Some(queue) = held.as_deref_mut() else {
+                    return false;
+                };
+                f(queue);
+                if queue.is_empty() {
+                    let _ = state.take_pending();
+                } else {
+                    state.mark_queued();
+                }
+                true
+            })
+            .unwrap_or(false);
+        if used {
+            HOLD.set(state);
+        }
+        used
+    }
+
+    /// Send the calling thread's queue, which holds lines (`::log::release_held`).
+    /// Kept out of line, as [`allocate_queue`] is.
+    #[cold]
+    #[inline(never)]
+    fn release() {
+        let _ = HELD.try_with(|held| {
+            if let Ok(mut held) = held.try_borrow_mut()
+                && let Some(queue) = held.as_deref_mut()
+            {
+                // SAFETY: `current_ipc_buf` is null or this thread's
+                // registered IPC buffer page (`_start` and the spawn
+                // trampoline set it after registering).
+                unsafe { ::log::release_held(queue, current_ipc_buf()) };
+            }
+        });
+    }
+
+    /// The calling thread's hold of its log lines, from [`hold`] until it is
+    /// dropped.
+    #[stable(feature = "seraph_ext", since = "1.0.0")]
+    #[must_use = "the lines are held only until the hold is dropped"]
+    pub struct LogHold {
+        /// The hold was begun, so its drop ends one.
+        began: bool,
+        /// A hold is the calling thread's: it is neither `Send` nor `Sync`.
+        _thread: PhantomData<*const ()>,
+    }
+
+    /// Hold the calling thread's log lines until the returned [`LogHold`] is
+    /// dropped: each `log!`, `emit_line` and `log!` with fields the thread
+    /// makes meanwhile is queued, in order, and the drop of the outermost hold
+    /// sends the queue, so the thread makes no log call, which may wait on the
+    /// log receiver for `::log::LOG_CALL_TIMEOUT_MS` when logd is not
+    /// receiving, until then.
+    ///
+    /// It serves the rule that a server makes no log call while it holds a
+    /// lock its request path needs: a server takes a hold with the lock and
+    /// drops it after the lock (`runtime/ruststd/README.md` § Held log
+    /// lines). Holds nest, and only the outermost's drop sends the queue. The
+    /// queue keeps `::log::HELD_BYTES` bytes of messages; a line that does
+    /// not fit is dropped and counted, and the process's next log call reports
+    /// the count, as it reports a line logd refused. A panic sends the queue
+    /// first, then its own message. A thread's first hold allocates its queue;
+    /// when that allocation fails, the hold holds nothing and the thread's
+    /// lines are sent as they are logged. A name registration
+    /// ([`register_name`]) is never held.
+    #[stable(feature = "seraph_ext", since = "1.0.0")]
+    #[inline]
+    pub fn hold() -> LogHold {
+        if !HAS_QUEUE.get() && !allocate_queue() {
+            return LogHold { began: false, _thread: PhantomData };
+        }
+        let mut state = HOLD.get();
+        state.begin();
+        HOLD.set(state);
+        LogHold { began: true, _thread: PhantomData }
+    }
+
+    /// Allocate the calling thread's held queue, at its first hold; `false`
+    /// when it cannot be allocated, and the hold is then not begun. Kept out
+    /// of line, so [`hold`], inlined into a server's per-request lock, is a
+    /// few loads and stores.
+    #[cold]
+    #[inline(never)]
+    fn allocate_queue() -> bool {
+        let allocated = HELD
+            .try_with(|held| {
+                let Ok(mut held) = held.try_borrow_mut() else {
+                    return false;
+                };
+                if held.is_none() {
+                    // SAFETY: all-zero bytes are an empty queue
+                    // (`::log::HeldQueue`): every field is an integer, a
+                    // `bool` or a byte array. The queue is allocated zeroed
+                    // because it is too large to build on a stack.
+                    *held = Box::<::log::HeldQueue>::try_new_zeroed()
+                        .ok()
+                        .map(|queue| unsafe { queue.assume_init() });
+                }
+                held.is_some()
+            })
+            .unwrap_or(false);
+        if allocated {
+            HAS_QUEUE.set(true);
+        }
+        allocated
+    }
+
+    #[stable(feature = "seraph_ext", since = "1.0.0")]
+    impl Drop for LogHold {
+        /// End the hold; the end of the outermost sends the thread's queue
+        /// when it holds lines (`::log::release_held`).
+        #[inline]
+        fn drop(&mut self) {
+            if !self.began {
+                return;
+            }
+            let mut state = HOLD.get();
+            let send = state.end();
+            // The state is stored before the send: a log call the send makes
+            // is not held.
+            HOLD.set(state);
+            if send {
+                release();
+            }
+        }
+    }
+
+    /// Send the calling thread's held lines now, in order, without ending its
+    /// holds: for a thread about to end the process (`std::process::exit`) or
+    /// itself inside a hold, whose queued lines would otherwise be lost. It
+    /// makes the log calls a hold defers, so a server calls it under its lock
+    /// only on a path that serves no further request. A thread that holds no
+    /// lines sends nothing.
+    #[stable(feature = "seraph_ext", since = "1.0.0")]
+    pub fn send_held() {
+        let mut state = HOLD.get();
+        if !state.take_pending() {
+            return;
+        }
+        HOLD.set(state);
+        release();
+    }
 
     /// Return the cached badged SEND cap on the system log endpoint
     /// (pre-installed at `_start` from `ProcessInfo.log_send_cap`).

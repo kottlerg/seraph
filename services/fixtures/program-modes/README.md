@@ -13,7 +13,7 @@ first argument.
 
 | Mode | Argv | svctest phase |
 |---|---|---|
-| [`app`](#app) | `program-modes app <operation> ...` | `procmgr_app_create`, `procmgr_image_sharing`, `procmgr_interrupt`, `procmgr_jobs`, `procmgr_trust` |
+| [`app`](#app) | `program-modes app <operation> ...` | `procmgr_app_create`, `procmgr_image_sharing`, `procmgr_interrupt`, `procmgr_jobs` |
 | [job leader](#job-leader) | `program-modes`, with no argument | `procmgr_app_create`, `procmgr_concurrent_spawn`, `procmgr_image_sharing`, `procmgr_interrupt`, `procmgr_jobs` |
 | [`capexhaust`](#capexhaust) | `program-modes capexhaust` | `recv_wedge`, `console_whole_lines` |
 | [`deadline`](#deadline) | `program-modes deadline`; `program-modes deadline idle` for its idle child | `deadline` |
@@ -65,11 +65,8 @@ The second argument names the operation:
 Every cap a create sends is deleted after it, whatever the outcome. A launcher handle installs no
 namespace: the process runs with the view the session's view service launches it with, its app's
 tree as its bundle and its job badge as the granted entry `viewd.job`
-([services/viewd/docs/launch.md](../../viewd/docs/launch.md)). In a view the `session-launcher`
-fixture installed, which holds no job badge, `create` and `first` have the fixture install each
-child's view, an empty one, through the fixture's SEND their granted table holds as `view-installs`
-(`session_launcher_labels::INSTALL_CHILD`)
-([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 50).
+([services/viewd/docs/launch.md](../../viewd/docs/launch.md)); `create` and `first` launch every
+child they create through that badge (`LAUNCH_VIEW`).
 
 | Exit | When |
 |---|---|
@@ -78,10 +75,10 @@ child's view, an empty one, through the fixture's SEND their granted table holds
 | `4` | The recorded identity is not the one the arguments name |
 | `5` | procmgr answered a create other than the code given, or a create's success reply carried other than one cap (`first`: a create it makes was refused) |
 | `6` | The created child exited with a nonzero reason or did not exit within 60 s |
-| `7` | A call to procmgr, to the view service, to the fixture or to its creator, or a lookup failed, no creator endpoint was given (`create`, `own`, `first`), its creator answered other than the store directories asked for, building the argv cap or a copy of a cap failed, the `text` operation could not read its text page, or procmgr or the fixture refused `QUERY_IDENTITY`, `START_PROCESS`, `QUERY_PROCESS`, `DESTROY_PROCESS` or `INSTALL_CHILD` |
+| `7` | A call to procmgr, to the view service or to its creator, or a lookup failed, no creator endpoint was given (`create`, `own`, `first`), its creator answered other than the store directories asked for, building the argv cap or a copy of a cap failed, the `text` operation could not read its text page, or procmgr refused `QUERY_IDENTITY`, `START_PROCESS`, `QUERY_PROCESS` or `DESTROY_PROCESS` |
 | `8` | A `text` write of its own text was answered other than its sharing expects |
 | `9` | The `job` operation's upcall did not arrive within 10 s, or its code is not the first event `TAKE_EVENTS` took |
-| `10` | Its view lacks what the operation needs, or the view service refused it: neither `viewd.job` nor `view-installs` in its granted table (`create`, `own`, `first`), no entry of the name given (`granted`), no bundle, or the bundle holds no file of the name given; the view service refused a child's launch, or answered the `granted` operation's launch other than `NOT_ADMITTED` |
+| `10` | Its view lacks what the operation needs, or the view service refused it: no `viewd.job` in its granted table (`create`, `own`, `first`), no entry of the name given (`granted`), no bundle, or the bundle holds no file of the name given; the view service refused a child's launch, or answered the `granted` operation's launch other than `NOT_ADMITTED` |
 | `11` | `host`: no creator endpoint, no `viewd.job`, or its endpoint or the call that passes it failed |
 | `12` | `host`: a receive on its endpoint failed |
 
@@ -99,9 +96,7 @@ refused to a child of another, a program of a child's own app started and a path
 list or lists as data refused. The `procmgr_interrupt` phase starts `spin` and `job` children
 through the host, and the `procmgr_jobs` phase has the session's leader create two jobs whose first
 processes run `first`. The `procmgr_image_sharing` phase creates two `text` children of one entry,
-one with `CREATE_PRIVATE_IMAGE`, each writing its own text. svctest's `procmgr_trust` phase starts
-a `create` child in a view the `session-launcher` fixture installed
-([services/svctest/README.md](../../svctest/README.md) § Fixtures).
+one with `CREATE_PRIVATE_IMAGE`, each writing its own text.
 
 ---
 

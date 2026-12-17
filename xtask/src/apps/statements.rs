@@ -316,10 +316,11 @@ impl Statement
 
 /// Write the refusal statements under [`fixture::REFUSALS_DIR`]:
 /// [`fixture::UNSIGNED`], whose index carries no signature;
-/// [`fixture::BAD_USAGE`], whose one trust file holds the root `root` for
-/// the app and data roles, written past the encoder, which refuses that usage;
-/// and [`fixture::OLDER`], the test statement of
-/// [`fixture::OLDER_SEQUENCE`], whose machine set is `older_set`.
+/// [`fixture::OLDER`], the test statement of
+/// [`fixture::OLDER_SEQUENCE`], whose machine set is `older_set`; and
+/// [`fixture::BAD_USAGE`], whose one file, its trust file, holds the root
+/// `root` for the app and data roles, written past the encoder, which
+/// refuses that usage.
 fn write_refusals(
     signer: &Signer,
     sysroot: &Path,
@@ -362,7 +363,7 @@ fn write_refusals(
         "the bad-usage trust file is not refused for its usage"
     );
     let bad_usage = Statement {
-        files: vec![(fixture::BAD_USAGE_TRUST, bad.to_vec())],
+        files: vec![(fixture::TRUST_NAME, bad.to_vec())],
         index: IndexSignature::Signed,
         sequence: fixture::SEQUENCE,
     };

@@ -328,12 +328,12 @@ and rights of the provider's endpoint, which reads its badges in the kind and ri
 | `<kind>[+<right>]...[:grant]` | the kind and rights over identity `1` (`PROVIDED_IDENTITY`) | A kind and rights, each by the name the provider's row of svc-defs `PROVIDERS` gives it. `:grant` publishes the SEND with `GRANT`, so each recipe seeding the name receives `SEND\|GRANT`. e.g. `pwrmgr.shutdown:client+shutdown`, `sessiond.operator:client+operator:grant`. |
 
 `PROVIDERS` has a row for acpid (`client`, right `power`), crashd (`client`, right `live-core`),
-pwrmgr (`client`, right `shutdown`), sessiond (`client`, right `operator`), session-launcher
-(`client`, no named right), stopsrc (`client`, no named right) and swapd (`client`, right
-`redirect`). `<name>:client` mints badge `1`: the client kind, no rights, identity `1`, which no
-gated label is served on. The parser refuses an entry that names a number (a raw bit position), the
-stop kind (`stop`, which svcmgr alone mints), a kind or right the provider does not define (a
-provider with no row defines none), a right repeated, or an empty piece.
+pwrmgr (`client`, right `shutdown`), sessiond (`client`, right `operator`), stopsrc (`client`, no
+named right) and swapd (`client`, right `redirect`). `<name>:client` mints badge `1`: the client
+kind, no rights, identity `1`, which no gated label is served on. The parser refuses an entry that
+names a number (a raw bit position), the stop kind (`stop`, which svcmgr alone mints), a kind or
+right the provider does not define (a provider with no row defines none), a right repeated, or an
+empty piece.
 
 A provided name is published seed-only ([ipc-interface.md § Label
 4](ipc-interface.md#label-4-query_endpoint)) when its badge has any kind or rights bit (bits 48 to
@@ -594,8 +594,7 @@ a restart's create mints the next instance its own, and the old one names a proc
 minted from the log-sink sources and has no slot for it. The key is not a core role: a holder is
 stopped as the [`oom_stop`](#oom_stop) rule allows, and the authority dies with it. sessiond's
 recipes set it, since sessiond creates each session's leader on it
-([services/sessiond/README.md](../../sessiond/README.md)), as does svctest's `session-launcher`
-fixture, which relays svctest's creates to it.
+([services/sessiond/README.md](../../sessiond/README.md)).
 
 ```
 provides        = sessiond.operator:client+operator:grant

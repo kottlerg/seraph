@@ -609,9 +609,9 @@ impl GrantLink
 /// through a charge-only node handle is a page its holder took on the node
 /// owner's behalf and may have lent on: the derivations of its cap, every copy
 /// the holder handed out, are revoked before its holder's teardown takes it
-/// back ([`crate::Ledger::owed_revokes`]), and the teardown takes back no
-/// frame whose grant still owes one ([`crate::Ledger::teardown`]). Every
-/// other grant owes none.
+/// back ([`crate::Ledger::begin_revokes`]), and the teardown takes back no
+/// frame whose grant still owes one or is being revoked
+/// ([`crate::Ledger::teardown`]). Every other grant owes none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Revoke
 {
@@ -620,6 +620,10 @@ pub enum Revoke
     None,
     /// A revoke owed at the holder's death and not yet made.
     Owed,
+    /// The owed revoke is being made, with no lock held, by the
+    /// `PROCESS_DIED` call that marked it so ([`crate::Ledger::begin_revokes`]):
+    /// no other call makes it again or takes the grant back meanwhile.
+    Revoking,
     /// The owed revoke was made.
     Done,
 }

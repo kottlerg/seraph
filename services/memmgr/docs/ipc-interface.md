@@ -513,7 +513,7 @@ IPC. Idempotent on stale badges (already-reaped or never-registered).
 | Field | Value |
 |---|---|
 | label | 0 (success) |
-| data[0] | `TEARDOWN_MORE` (1) while the entry is left with more to take back, the next call going on with it; `TEARDOWN_WAIT` (2) while it is left holding nothing but grants whose zero runs (§ Label 1), the next call to follow a pause; `0` once it is gone and its memory is back |
+| data[0] | `TEARDOWN_MORE` (1) while the entry is left with more to take back, the next call going on with it; `TEARDOWN_WAIT` (2) while it is left holding nothing but grants whose zero runs (§ Label 1), or while another call's revoke of one of its charge-only grants runs, the next call to follow a pause; `0` once it is gone and its memory is back |
 
 **Reply (error):**
 
@@ -534,7 +534,8 @@ memmgr's ledger lock for at most one batch of `TEARDOWN_STEPS` steps and
 ([docs/limits.md](../../../docs/limits.md) § memmgr), so a process however
 large is torn down over several calls, between which memmgr serves every
 other request. Before its batch, a call makes at most `TEARDOWN_STEPS`
-revokes of the process's charge-only grants, with the lock released. A grant
+revokes of the process's charge-only grants, with no lock held; a call that
+reaches a grant another call is revoking replies `TEARDOWN_WAIT`. A grant
 of the process whose zero was running when it died holds the entry until that
 zero ends and the grant's runs are back in the
 pool, at most about a second (`GRANT_REPLY_PAGES`, § Label 1), with

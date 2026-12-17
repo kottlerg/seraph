@@ -185,8 +185,9 @@ pub const OBJECT_HANDLE: Kind = Kind::new::<2>();
 /// it joins the pool, and clears the
 /// per-process record, one bounded batch per call: the reply's `data[0]` is
 /// [`TEARDOWN_MORE`] while the record is left with more to take back,
-/// [`TEARDOWN_WAIT`] while it is left until a grant of it being zeroed has
-/// ended, and procmgr calls again until it is `0`, every page of the process
+/// [`TEARDOWN_WAIT`] while it is left until a grant of it being zeroed, or
+/// another call's revoke of a grant of it, has ended, and procmgr calls again
+/// until it is `0`, every page of the process
 /// then back. From the first call no other request finds the record.
 /// Idempotent on unknown badges. Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 4: `PROCESS_DIED`.
@@ -195,8 +196,9 @@ pub const PROCESS_DIED: u64 = 4;
 /// the teardown goes on at the next call.
 pub const TEARDOWN_MORE: u64 = 1;
 /// `PROCESS_DIED`'s reply word while the dead process's record is left
-/// holding nothing but grants whose zero runs, which end without the caller:
-/// the next call, after a pause, finds the teardown further on.
+/// holding nothing but grants whose zero runs, or while another call's revoke
+/// of a grant of it runs, which end without the caller: the next call, after
+/// a pause, finds the teardown further on.
 pub const TEARDOWN_WAIT: u64 = 2;
 /// Procmgr-only: permanently transfer a batch of Memory caps into
 /// memmgr's pool; the caller is procmgr's init reap (donated set:

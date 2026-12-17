@@ -1230,7 +1230,7 @@ const DEFERRED_RECHECK_WINDOWS: u64 = 256;
 /// whatever the process held (docs/limits.md § memmgr). A step that
 /// queues a memory object for retirement ends the batch, and the turn's
 /// retire step retires that one object whole ([`OBJECT_WHOLE`]). It bounds
-/// as well the revokes a `PROCESS_DIED` call makes, with G released, before
+/// as well the revokes a `PROCESS_DIED` call makes, with no lock held, before
 /// its batch ([`revoke_owed`]). A tuning value that bounds no capacity:
 /// each batch takes from the head of its lists, and the next goes on there.
 const TEARDOWN_STEPS: u64 = 64;
@@ -2825,7 +2825,7 @@ fn handle_process_died(held: &mut Held, req: &IpcMessage, answer: &mut Answer, p
     //
     // A grant the process took through a charge-only node handle, on the
     // node owner's behalf, has the derivations of its cap revoked before the
-    // batch takes it back ([`revoke_owed`]), with G released.
+    // batch takes it back ([`revoke_owed`]), with no lock held.
     let l: &mut MemLedger = held;
     if let Some(rec) = l.find(dead_badge)
     {
@@ -2835,7 +2835,7 @@ fn handle_process_died(held: &mut Held, req: &IpcMessage, answer: &mut Answer, p
             let _ = syscall::cap_delete(pressure);
         }
     }
-    revoke_owed(held, dead_badge);
+    revoke_owed(held, answer, stripe_key(req, procmgr_badge), dead_badge);
     let l: &mut MemLedger = held;
     recheck_deferred(l);
     // Idempotent: a badge that names no record, live or dying, is done.
@@ -2848,7 +2848,7 @@ fn handle_process_died(held: &mut Held, req: &IpcMessage, answer: &mut Answer, p
     )
     {
         Teardown::More => memmgr_labels::TEARDOWN_MORE,
-        Teardown::Zeroing => memmgr_labels::TEARDOWN_WAIT,
+        Teardown::Zeroing | Teardown::Revoking => memmgr_labels::TEARDOWN_WAIT,
         Teardown::Gone => 0,
     };
     answer.set(
@@ -2860,22 +2860,26 @@ fn handle_process_died(held: &mut Held, req: &IpcMessage, answer: &mut Answer, p
 
 /// Revoke the derivations of each grant of the dying record of `badge` that
 /// owes a revoke ([`free_pool::Revoke::Owed`]) among the frames the turn's
-/// teardown batch can reach, at most [`TEARDOWN_STEPS`], and mark them
+/// teardown batch can reach, at most [`TEARDOWN_STEPS`], then mark them
 /// revoked, so the batch takes them back (services/memmgr/docs/memory-pool.md
-/// § Reclamation). The revokes run with G released ([`release_for`]): each is
+/// § Reclamation). Each grant is marked as being revoked first
+/// ([`free_pool::Revoke::Revoking`]), so no other call revokes it again or
+/// takes it back meanwhile, a call that reaches it answering `TEARDOWN_WAIT`.
+/// The revokes then run with neither G nor the turn's stripe held
+/// ([`release_turn_for`], the stripe of `key` taken again after): each is
 /// linear in the derivations the grant's lendees made under its cap, which
-/// they, not memmgr, bound (docs/limits.md § memmgr). The dead process's
-/// stripe stays held, so no other turn takes its record's frames meanwhile.
-fn revoke_owed(held: &mut Held, badge: u64)
+/// they, not memmgr, bound (docs/limits.md § memmgr), so no other turn waits
+/// on them.
+fn revoke_owed(held: &mut Held, answer: &mut Answer, key: u64, badge: u64)
 {
     let mut caps = [0u64; TEARDOWN_STEPS as usize];
-    let n = held.owed_revokes(badge, &mut caps);
+    let n = held.begin_revokes(badge, &mut caps);
     let owed = caps.get(..n).unwrap_or_default();
     if owed.is_empty()
     {
         return;
     }
-    release_for(held, || {
+    release_turn_for(held, answer, key, || {
         for &cap in owed
         {
             // A refused revoke leaves a derivation that keeps the run off

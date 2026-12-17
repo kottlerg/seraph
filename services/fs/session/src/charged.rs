@@ -6,12 +6,17 @@
 //! Pages charged to a memmgr node, and the window of the driver's address
 //! space that maps them (services/fs/docs/fs-driver-protocol.md § Label 23).
 //!
-//! A session keeps its records in pages charged to its client's node, and a
-//! driver charges the tables that grow with what its clients do to a node of
-//! its own. Each page is a one-page grant the driver asks memmgr for with
-//! `REQUEST_CHARGE_NODE` and a copy of a charge-only handle to the node
-//! ([`request_page`]), maps writable into a window of its own address space
-//! ([`PageWindow`]), and gives back with `RELEASE_MEMORY_CAPS` when it no
+//! A session keeps its records in pages charged to its client's node, through
+//! the client's charge-only handle to it, and a driver charges the tables that
+//! grow with what its clients do to a node of its own, through that node's full
+//! handle. Each page is a one-page grant the driver asks memmgr for with
+//! `REQUEST_CHARGE_NODE` and a copy of the handle ([`request_page`]). The
+//! handle's rights decide what the driver's death does to the page's copies:
+//! memmgr revokes those of a page charged through a charge-only handle, and
+//! leaves those of a page charged through a full one to their holders
+//! (services/memmgr/docs/memory-pool.md § Reclamation). The driver maps a page
+//! writable into a window of its own address space
+//! ([`PageWindow`]), and gives it back with `RELEASE_MEMORY_CAPS` when it no
 //! longer needs it ([`release_page`]), so the charge returns to the node with
 //! it. A window is reserved once, at start, for as many pages as the machine
 //! has RAM (at most [`crate::pool::MAX_PAGES`]), and holds no page until one
@@ -269,9 +274,12 @@ impl PageStore for PageWindow
     }
 }
 
-/// Ask memmgr for one page charged to the node of `handle`, a charge-only
-/// handle (`REQUEST_MEMORY_CAPS` with `REQUEST_CHARGE_NODE` and a copy of
-/// the handle).
+/// Ask memmgr for one page charged to the node of `handle`, a session
+/// client's charge-only handle or the full handle of the driver's own node
+/// (`REQUEST_MEMORY_CAPS` with `REQUEST_CHARGE_NODE` and a copy of the
+/// handle); at the driver's death memmgr revokes the copies of a page charged
+/// through a charge-only handle (services/memmgr/docs/memory-pool.md
+/// § Reclamation).
 ///
 /// # Safety
 ///

@@ -201,6 +201,11 @@ pub enum Teardown
     /// ([`Ledger::uncharge_in_flight`]) and the grant's runs are back in the
     /// pool, which the grant's own section does.
     Zeroing,
+    /// The head of the dying record's frame list is a grant whose owed revoke
+    /// another call is making with no lock held ([`Revoke::Revoking`]): the
+    /// record is left until that call marks the revoke made
+    /// ([`Ledger::revoked`]).
+    Revoking,
 }
 
 /// The account a grant is charged to ([`Ledger::push_grant`]).
@@ -2502,7 +2507,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// dropped, once no grant of it is being zeroed. A frame at the head of
     /// the frame list that owes a revoke ([`Revoke::Owed`]) ends the batch
     /// before its step: the caller revokes its derivations first
-    /// ([`Self::owed_revokes`]). Every run taken back is
+    /// ([`Self::begin_revokes`]); one whose revoke another call is making
+    /// ([`Revoke::Revoking`]) ends it with [`Teardown::Revoking`]. Every
+    /// run taken back is
     /// pooled or deferred as `quiescent` decides ([`retire`]). Between
     /// batches the record is a valid record holding less, whose pages stay
     /// charged to its node until a batch takes them back. Returns
@@ -2552,12 +2559,15 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             }
             else if let Node::Frame(f) = self.arena.get(r.frame_head).node
             {
-                if self.revoke_owed(&r, &f)
+                match self.frame_revoke(&r, &f)
                 {
                     // The revoke goes first: made after the take-back, it
                     // could reach the cap once the run is pooled and granted
                     // again, and cut its next grantee's grant.
-                    break;
+                    Revoke::Owed => break,
+                    Revoke::Revoking => return Teardown::Revoking,
+                    Revoke::None | Revoke::Done =>
+                    {}
                 }
                 steps = steps.saturating_sub(1);
                 self.return_first_frame(rec, &r, &f, &mut checked);
@@ -2597,13 +2607,15 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
 
     /// The caps of the frames that owe a revoke ([`Revoke::Owed`]) among the
     /// first `out.len()` frames of the frame list of the dying record keyed
-    /// by `badge`, written to `out` in list order: every frame a teardown
-    /// batch of at most `out.len()` steps can reach, since each frame it takes
-    /// back is a step and is the list's head. Returns how many it wrote, `0`
-    /// when no dying record has the badge. The caller revokes each cap's
-    /// derivations with no lock held, then marks the frames
+    /// by `badge`, written to `out` in list order, each grant marked as
+    /// being revoked ([`Revoke::Revoking`]), so no other call names it again
+    /// and no batch takes it back meanwhile ([`Self::teardown`]): every frame
+    /// a teardown batch of at most `out.len()` steps can reach, since each
+    /// frame it takes back is a step and is the list's head. Returns how many
+    /// it wrote, `0` when no dying record has the badge. The caller revokes
+    /// each cap's derivations with no lock held, then marks the revokes made
     /// ([`Self::revoked`]), before the batch.
-    pub fn owed_revokes(&self, badge: u64, out: &mut [u64]) -> usize
+    pub fn begin_revokes(&mut self, badge: u64, out: &mut [u64]) -> usize
     {
         let Some(r) = self.find_dying(badge).and_then(|rec| self.record(rec))
         else
@@ -2620,8 +2632,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             {
                 break;
             };
-            if self.revoke_owed(&r, &f)
-                && let Some(o) = out.get_mut(n)
+            if let Some(o) = out.get_mut(n)
+                && let Some(link) = self.grant_link(&r, f.region_id)
+                && self.set_revoke(link, Revoke::Owed, Revoke::Revoking)
             {
                 *o = f.cap_slot;
                 n = n.saturating_add(1);
@@ -2631,18 +2644,43 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         n
     }
 
-    /// Whether the frame `f` of the frame list of the record `r` is a grant
-    /// that owes a revoke ([`Revoke::Owed`]).
-    fn revoke_owed(&self, r: &ProcessRecord, f: &FrameDesc) -> bool
+    /// The revoke the grant of the frame `f` of the frame list of the record
+    /// `r` owes, [`Revoke::None`] for a frame of no grant.
+    fn frame_revoke(&self, r: &ProcessRecord, f: &FrameDesc) -> Revoke
     {
         self.grant_link(r, f.region_id)
             .and_then(|link| self.link(link))
-            .is_some_and(|g| g.revoke == Revoke::Owed)
+            .map_or(Revoke::None, |g| g.revoke)
+    }
+
+    /// Set the revoke of the grant link `link` to `to` when it is `from`;
+    /// returns whether it was.
+    fn set_revoke(&mut self, link: NodeIdx, from: Revoke, to: Revoke) -> bool
+    {
+        let slot = self.arena.get(link);
+        let Node::Grant(mut g) = slot.node
+        else
+        {
+            return false;
+        };
+        if g.revoke != from
+        {
+            return false;
+        }
+        g.revoke = to;
+        self.arena.set(
+            link,
+            Slot {
+                node: Node::Grant(g),
+                next: slot.next,
+            },
+        );
+        true
     }
 
     /// Mark made the owed revoke ([`Revoke::Done`]) of each frame among the
     /// first `within` frames of the frame list of the dying record keyed by
-    /// `badge` whose cap is in `caps`: caps [`Self::owed_revokes`] gave,
+    /// `badge` whose cap is in `caps`: caps [`Self::begin_revokes`] gave,
     /// whose derivations the caller has revoked. A revoke the kernel refused
     /// is marked made too: the frame's quiescence check keeps it off the free
     /// pool while a derivation still reaches it ([`retire`]), as every
@@ -2665,18 +2703,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             };
             if caps.contains(&f.cap_slot)
                 && let Some(link) = self.grant_link(&r, f.region_id)
-                && let Node::Grant(mut g) = self.arena.get(link).node
-                && g.revoke == Revoke::Owed
             {
-                g.revoke = Revoke::Done;
-                let next = self.arena.get(link).next;
-                self.arena.set(
-                    link,
-                    Slot {
-                        node: Node::Grant(g),
-                        next,
-                    },
-                );
+                self.set_revoke(link, Revoke::Revoking, Revoke::Done);
             }
             cur = slot.next;
         }
@@ -19192,8 +19220,10 @@ mod tests
     // charge-only node handle back before the revoke of its derivations, so
     // the run waits deferred on the copies its holder lent out, or is pooled
     // and granted again before the revoke, which then cuts its next grantee's
-    // grant; a revoke of a grant taken on the holder's own account; or a list
-    // of owed revokes that misses a frame the next batch reaches.
+    // grant; a revoke of a grant taken on the holder's own account; a list of
+    // owed revokes that misses a frame the next batch reaches; or, while one
+    // call's revoke runs with no lock held, another call that revokes the
+    // grant again or takes it back.
     #[test]
     fn a_teardown_takes_a_charge_only_grant_back_only_after_its_revoke()
     {
@@ -19239,7 +19269,7 @@ mod tests
 
         // A live record owes no revoke the teardown lists.
         let mut out = [0u64; 3];
-        assert_eq!(l.owed_revokes(DEAD, &mut out), 0);
+        assert_eq!(l.begin_revokes(DEAD, &mut out), 0);
         assert_eq!(l.begin_teardown(server), 0);
         // Before the revoke the batch takes nothing back.
         assert_eq!(
@@ -19247,13 +19277,25 @@ mod tests
             Teardown::More
         );
         assert_eq!((l.pool.free_pages(), l.deferred.pages()), (free, 0));
-        // The list covers the frames a batch of as many steps reaches, and
-        // names no grant on the holder's own account.
-        assert_eq!(l.owed_revokes(DEAD, &mut out[..1]), 1);
+        // The list covers the frames a batch of as many steps reaches, names
+        // no grant on the holder's own account, and no grant a call is
+        // revoking already.
+        assert_eq!(l.begin_revokes(DEAD, &mut out[..1]), 1);
         assert_eq!(out[0], bare);
-        assert_eq!(l.owed_revokes(DEAD, &mut out[..2]), 1);
-        assert_eq!(l.owed_revokes(DEAD, &mut out), 2);
-        assert_eq!(out[..2], [bare, held]);
+        assert_eq!(l.begin_revokes(DEAD, &mut out[..2]), 0);
+        // While that revoke runs, another call's batch takes nothing back and
+        // answers that its caller waits; a mark of a revoke not begun changes
+        // nothing.
+        assert_eq!(
+            l.teardown(DEAD, TeardownBudget::UNBOUNDED, |_| 0, quiescent, |_| {}),
+            Teardown::Revoking
+        );
+        l.revoked(DEAD, out.len(), &[held]);
+        assert_eq!((l.pool.free_pages(), l.deferred.pages()), (free, 0));
+        // The revoke made and marked, the next call goes on.
+        derived.borrow_mut().retain(|&c| c != bare);
+        l.revoked(DEAD, out.len(), &[bare]);
+        let mut revoked = vec![bare];
 
         // The teardown as memmgr runs it, a batch of one step at a time: the
         // owed revokes of the frames the batch reaches, then the batch.
@@ -19261,11 +19303,10 @@ mod tests
             steps: 1,
             cost: u64::MAX,
         };
-        let mut revoked = Vec::new();
         loop
         {
             let mut owed = [0u64; 1];
-            let n = l.owed_revokes(DEAD, &mut owed);
+            let n = l.begin_revokes(DEAD, &mut owed);
             for &cap in &owed[..n]
             {
                 derived.borrow_mut().retain(|&c| c != cap);

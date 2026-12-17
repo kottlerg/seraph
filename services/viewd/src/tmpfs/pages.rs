@@ -100,6 +100,12 @@ pub(crate) struct Pages
     handle: u64,
     /// The `fs_errors` code a take answers when the window is full.
     full: u64,
+    /// The cap a socket's or a FIFO's kernel objects are created beneath:
+    /// viewd's copy of the tmpfs endpoint, which sessiond derives from its
+    /// original, so the revoke of that original at the session's end frees
+    /// them and every cap handed out on them. `None` for pages that hold no
+    /// tree, which make no such object.
+    anchor: Option<u64>,
     /// The `fs_errors` code of the last take refused since
     /// [`Self::take_refusal`] last read it.
     refusal: Option<u64>,
@@ -112,13 +118,15 @@ pub(crate) struct Pages
 impl Pages
 {
     /// Pages charged through `handle`, mapped into `window`; a take past
-    /// the window is refused `full`.
+    /// the window is refused `full`. They make no socket or FIFO until
+    /// [`Self::anchored`] names the cap to create them beneath.
     pub(crate) const fn new(window: PageWindow, handle: u64, full: u64) -> Self
     {
         Self {
             window,
             handle,
             full,
+            anchor: None,
             refusal: None,
             draining: Vec::new(),
         }
@@ -132,6 +140,26 @@ impl Pages
     pub(crate) fn take_refusal(&mut self) -> Option<u64>
     {
         self.refusal.take()
+    }
+
+    /// These pages, their sockets' and FIFOs' kernel objects created beneath
+    /// `anchor`.
+    pub(crate) const fn anchored(mut self, anchor: u64) -> Self
+    {
+        self.anchor = Some(anchor);
+        self
+    }
+
+    /// The cap to create a socket's or a FIFO's kernel objects beneath;
+    /// `None`, the take refused `IO_ERROR`, for pages that name none, so no
+    /// such object is ever made a derivation root.
+    fn anchor(&mut self) -> Option<u64>
+    {
+        if self.anchor.is_none()
+        {
+            self.refusal = Some(ipc::fs_errors::IO_ERROR);
+        }
+        self.anchor
     }
 
     /// A page granted and mapped: its grant and its number in the window.
@@ -212,11 +240,13 @@ impl Pages
         );
     }
 
-    /// A socket's object: its page and the endpoint retyped from it.
+    /// A socket's object: its page and the endpoint retyped from it, beneath
+    /// the anchor.
     fn make_socket(&mut self) -> Option<Object>
     {
+        let anchor = self.anchor()?;
         let page = self.grant_unmapped()?;
-        match syscall::cap_create_endpoint(page.cap)
+        match syscall::cap_create_endpoint_anchored(page.cap, anchor)
         {
             Ok(endpoint) => Some(
                 SocketObject {
@@ -236,13 +266,15 @@ impl Pages
     }
 
     /// A FIFO's object: its page, the data and space notifications retyped
-    /// from it, and its ring page, mapped, with the ring's header written.
+    /// from it beneath the anchor, and its ring page, mapped, with the ring's
+    /// header written.
     fn make_fifo(&mut self) -> Option<Object>
     {
         self.sweep_rings();
+        let anchor = self.anchor()?;
         let page = self.grant_unmapped()?;
-        let made = syscall::cap_create_notification(page.cap).and_then(|data| {
-            syscall::cap_create_notification(page.cap)
+        let made = syscall::cap_create_notification_anchored(page.cap, anchor).and_then(|data| {
+            syscall::cap_create_notification_anchored(page.cap, anchor)
                 .inspect_err(|_| {
                     let _ = syscall::cap_delete(data);
                 })

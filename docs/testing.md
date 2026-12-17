@@ -1907,7 +1907,8 @@ once and, in each of two rounds, types at the shell the name of a program every 
 boot runs, so procmgr's reads of its binary reach the disk:
 
 1. Limit the boot disk to one byte a second (QMP `block_set_io_throttle`), a device that completes
-   late: the driver logs `request in flight: `. Lifting the limit restarts the read, and the
+   late: the driver logs `request in flight: `, and the stall record the host takes then reads
+   the request as `held` in QEMU's block layer. Lifting the limit restarts the read, and the
    driver logs `slow request: ` with `cause=device` and a time of at least 5000 ms.
 2. Mask vector 0 of the disk's MSI-X table through QEMU's gdbstub, an interrupt that does not
    arrive: the driver finds the completion by its check of the used ring and logs `slow request: `
@@ -3612,6 +3613,16 @@ CI run builds the PR's merge commit with `master` (`refs/pull/<N>/merge` at the 
 names), not the PR head, so a local reproduction builds that commit. A local binary still differs
 from CI's in the rust-src paths of its panic-location strings, which name the runner's toolchain
 directory, so a static placed after those strings sits at an offset from CI's address.
+
+**Stalled disk requests.** The virtio-blk driver's `request in flight: ` line says only that the
+device had completed nothing 5 s after the request's submission: the driver checks the used ring
+every second, so the request is QEMU's, and a guest cannot see further. `cargo xtask run --runs`
+takes the stall record at that line and keeps it as `<name>.stall.txt` beside the run's kept log
+([xtask/README.md](../xtask/README.md#cargo-xtask-run) § Stall record). Its reading names the
+layer: `held`, the device took the request and QEMU's block layer waits on the host, which the
+record's thread waits and host I/O lines then place; `not taken`, the ring holds a request the
+device never took, a missed notification or a stale view of the ring; `completed`, it completed
+after the driver's check.
 
 **Userspace faults.** With crashd staged, the default, a fault that kills a process procmgr
 created leaves a crash report: a marked block in the system log carrying the registers, the bytes

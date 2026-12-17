@@ -66,6 +66,8 @@ xtask/
 │   │                           #   store (§ Signing); trust requests (request.rs)
 │   ├── socket_dir.rs           # Private short directory for the unix sockets QEMU and swtpm serve
 │   ├── stack_sizes.rs          # The riscv64 kernel frame check over `.stack_sizes`
+│   ├── stall_record.rs         # The stall record of a virtio-blk request in flight (run --runs,
+│   │                           #   the blk-stall case)
 │   ├── symbolize/              # ELF address resolution: DWARF, symbol-table fallback; the
 │   │                           #   symbols store (store.rs: build ids, the manifest); the
 │   │                           #   tests' ELF and DWARF fixture writer (fixture.rs)
@@ -643,8 +645,28 @@ log it keeps, in either place, whose log holds a crash-report block, a run write
 symbolized report, `cargo xtask symbolize --log`'s output against the current sysroot and symbols
 store, as `<name>.crash.txt` for `<name>.log`, and removes a stale `<name>.crash.txt` of a log
 without one; it symbolizes only for a run that keeps its log, and a failure writing the report is a
-warning that changes no outcome. Each invocation first removes the run logs and crash reports an
-earlier one left under `target/xtask/run/`, so the preserved files are its own.
+warning that changes no outcome. Each invocation first removes the run logs, crash reports and stall
+records an earlier one left under `target/xtask/run/`, so the preserved files are its own.
+
+**Stall record**: each boot carries a second QMP monitor, `-qmp unix:<socket>,server=on,wait=off`
+on a socket of the run's private directory, beside the run's own, which the shutdown watcher holds
+from QEMU's start. QEMU does not wait for a client on it, and nothing queries it unless the record
+below is taken, so it changes neither the boot nor its verdict. The live log scan feeds a watch the
+bytes the log gained at each poll; at the virtio-blk driver's first `request in flight: ` line, a
+request the device has not completed 5 s after its submission
+([services/drivers/virtio/blk/README.md](../services/drivers/virtio/blk/README.md) § Slow
+requests), the watch takes the stall record on a thread of its own, so the scan never waits on it:
+the queue state of each virtio-blk device on that monitor (`x-query-virtio-queue-status`, then
+`x-query-virtio-queue-element` of queue 0 for the driver's available index as the device reads it),
+the name, state and wait channel of each thread of the QEMU process (`/proc/<pid>/task`), the
+host's `/proc/pressure/io`, and the `Dirty` and `Writeback` lines of `/proc/meminfo`. Its reading
+names the layer holding the request: `held` (`inuse` of 1 or more: the device took it, and QEMU's
+block layer is waiting on the host), `not taken` (the available index is past the device's
+`last-avail-idx`: the device missed its notification or read the ring wrong), `completed` (neither,
+and the used index has caught up: it completed after the driver's check), or `unknown`. The run
+prints a `note:` line with the reading, and writes the record as `<name>.stall.txt` beside each log
+it keeps, removing a stale one of a log without one. A query that fails is recorded as failed, and
+neither the record nor its failure changes the outcome.
 
 **Outcome precedence**:
 1. `--fail` regex matches → `FAIL` (a live match also triggers early abort
@@ -1964,7 +1986,9 @@ share its one page with a file read before it, so that its read reached no disk:
    byte a second, so a read of the binary stalls in QEMU. The driver must log `request in flight: `
    within a minute. The host then lifts the limit, which restarts the held read, and the driver
    must log `slow request: ` with `cause=device` and `time=` of at least 5000 within 30 seconds,
-   and the shell must show its prompt again;
+   and the shell must show its prompt again. Before it lifts the limit, the host takes the stall
+   record of [`cargo xtask run`](#cargo-xtask-run) (§ Stall record) over the case's QMP socket,
+   which must read the request as `held`, the layer the throttle holds it in;
 2. an interrupt that does not arrive: the host reads the virtio-blk function's BAR 1 address from
    QMP `query-pci` (QEMU's modern virtio-pci puts the MSI-X table at its start, one 16-byte entry
    per vector, and the driver uses vector 0), and sets the mask bit of vector 0 through the

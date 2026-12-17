@@ -480,6 +480,12 @@ follows it:
 request in flight: write blocks=1 sector=136304 badge=0x4000000000000003 time=5000 ms
 ```
 
+The line says the device had not completed the request: the request is in QEMU, which the guest
+cannot see into. A boot under `cargo xtask run --runs` keeps the host's view of it, the stall
+record, which says whether the device took the request and what QEMU's threads and the host's I/O
+were waiting on
+([xtask § Stall record](../../../../xtask/README.md#cargo-xtask-run)).
+
 A request lost after 50 seconds logs the slow-request line besides its own. A request takes
 milliseconds otherwise; the one-second bound is a fifth of vfsd's bound on a filesystem driver's
 answer to `FS_UNMOUNT` (`FS_UNMOUNT_TIMEOUT_MS`, 5 s, [docs/limits.md](../../../../docs/limits.md)),

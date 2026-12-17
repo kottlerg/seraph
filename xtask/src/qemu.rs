@@ -1241,6 +1241,19 @@ fn qmp_args(spec: &QemuLaunchSpec) -> Vec<String>
     vec!["-qmp".into(), format!("unix:{},{server}", sock.display())]
 }
 
+/// The `-qmp` arguments of a second QMP monitor at `socket`, which QEMU does
+/// not wait on: a client that queries the machine while another holds the
+/// launch's own socket (`crate::stall_record`). An idle monitor adds a
+/// listening socket and nothing to the guest's run.
+#[must_use]
+pub fn probe_monitor_args(socket: &Path) -> Vec<String>
+{
+    vec![
+        "-qmp".into(),
+        format!("unix:{},server=on,wait=off", socket.display()),
+    ]
+}
+
 /// The argv of a launch: `spec`'s machine, `tpm` attached when it is set, run
 /// as `execution` says.
 fn build_argv(

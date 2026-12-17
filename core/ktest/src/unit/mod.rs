@@ -96,6 +96,14 @@ pub fn run_all(ctx: &TestContext)
     // ── Capability syscalls ───────────────────────────────────────────────────
     run_test!("cap::create_notification", cap::create_notification(ctx));
     run_test!("cap::create_endpoint", cap::create_endpoint(ctx));
+    run_test!(
+        "cap::anchored_create_links_under_anchor",
+        cap::anchored_create_links_under_anchor(ctx)
+    );
+    run_test!(
+        "cap::anchored_create_refusals_leave_nothing",
+        cap::anchored_create_refusals_leave_nothing(ctx)
+    );
     run_test!("cap::create_event_q", cap::create_event_q(ctx));
     run_test!("cap::create_cspace", cap::create_cspace(ctx));
     run_test!("cap::create_aspace", cap::create_aspace(ctx));

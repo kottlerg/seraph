@@ -672,6 +672,62 @@ pub fn cap_create_notification(memory_cap: u64) -> Result<u64, i64>
     if ret < 0 { Err(ret) } else { Ok(ret as u64) }
 }
 
+/// Retype a Memory cap into a new Endpoint whose capability is linked under
+/// `anchor` in the derivation tree. Returns the new capability handle (slot
+/// index plus generation).
+///
+/// As [`cap_create_endpoint`], except that the new capability is not a
+/// derivation root: it is the child of `anchor`, an Endpoint capability handle
+/// in the caller's `CSpace` (no right required), so a revoke of `anchor` or of
+/// any ancestor of it frees the new Endpoint and every capability derived from
+/// it, wherever they went. See `core/kernel/docs/syscalls.md`
+/// § `SYS_CAP_CREATE_ENDPOINT` (7).
+///
+/// # Errors
+/// As [`cap_create_endpoint`], and `InvalidCapability` if `anchor` is not a
+/// live Endpoint capability, or `InvalidState` if a revoke, move, IPC
+/// capability transfer, or range split is in flight on it. A refused call
+/// carves nothing and inserts nothing.
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "ret is a non-negative cap handle; the kernel keeps bit 63 of every handle clear \
+              (syscall_abi::CAP_GEN_BITS)"
+)]
+#[inline]
+pub fn cap_create_endpoint_anchored(memory_cap: u64, anchor: u64) -> Result<u64, i64>
+{
+    // SAFETY: syscall2 issues raw syscall instruction; no pointer arguments;
+    // kernel retypes the Memory-cap region and returns the new capability handle (slot index
+    // plus generation).
+    let ret = unsafe { syscall2(SYS_CAP_CREATE_ENDPOINT, memory_cap, anchor) };
+    if ret < 0 { Err(ret) } else { Ok(ret as u64) }
+}
+
+/// Retype a Memory cap into a new Notification whose capability is linked
+/// under `anchor` in the derivation tree. Returns the new capability handle
+/// (slot index plus generation).
+///
+/// As [`cap_create_notification`], with `anchor` as for
+/// [`cap_create_endpoint_anchored`]. See `core/kernel/docs/syscalls.md`
+/// § `SYS_CAP_CREATE_NOTIFICATION` (8).
+///
+/// # Errors
+/// As [`cap_create_endpoint_anchored`].
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "ret is a non-negative cap handle; the kernel keeps bit 63 of every handle clear \
+              (syscall_abi::CAP_GEN_BITS)"
+)]
+#[inline]
+pub fn cap_create_notification_anchored(memory_cap: u64, anchor: u64) -> Result<u64, i64>
+{
+    // SAFETY: syscall2 issues raw syscall instruction; no pointer arguments;
+    // kernel retypes the Memory-cap region and returns the new capability handle (slot index
+    // plus generation).
+    let ret = unsafe { syscall2(SYS_CAP_CREATE_NOTIFICATION, memory_cap, anchor) };
+    if ret < 0 { Err(ret) } else { Ok(ret as u64) }
+}
+
 /// Retype a Memory cap into a new `AddressSpace`, or augment an existing
 /// one's PT growth budget.
 ///

@@ -61,7 +61,9 @@ services/svctest/
         │                      # zeroed at hand-out
         ├── layout.rs          # Growth zones, one large alloc, reserve holes, wide TLS,
         │                      # spawned IPC buffers in the arena; stack note parse
-        ├── log_client.rs      # Log-call bounds against a log receiver that never answers
+        ├── log_client.rs      # Log-call bounds against a log receiver that never answers; held
+        │                      #   log lines sent in order at the outermost hold's end and
+        │                      #   before a panic's (program-modes heldpanic)
         ├── logd_restart.rs    # logd killed through an attach and restarted: svcmgr's lines,
         │                      #   names restored by refusal, the new instance's wall clock notice,
         │                      #   a death forward on the new instance; and restarted while memory

@@ -26,6 +26,7 @@ first argument.
 | [`stackoverflow`](#stackoverflow) | `program-modes stackoverflow` | `stack_overflow` |
 | [`threadchurn`](#threadchurn) | `program-modes threadchurn` | `threadchurn` |
 | [`threadstack`](#threadstack) | `program-modes threadstack <mode>` | `threadstack` |
+| [`view`](#view) | `program-modes view <check> ...` | none; usertest's launch cases (`programs/usertest/src/launch.rs`) |
 
 Unknown mode: with no first argument or one that names no mode above, it prints
 `program-modes: no mode <argument>` on stderr, the argument in Rust's debug form (`Some("x")`, or

@@ -47,7 +47,9 @@ pub use listing::{
     Contents, ContentsSpec, Item, Items, LISTING_MAX, Listing, Location, MAX_LISTINGS, ROOT_MAX,
     Reference, References,
 };
-pub use seal::{Callers, Entries, Entry, Interpreter, Line, LineRole, Presents, Seal, SealSpec};
+pub use seal::{
+    Callers, Entries, Entry, Interpreter, Line, LineRole, Presents, SEAL_OBJECT_MAX, Seal, SealSpec,
+};
 pub use set::{Row, RowSpec, Set, SetSpec};
 
 /// The length of every domain tag.

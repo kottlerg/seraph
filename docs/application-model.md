@@ -85,7 +85,7 @@ each session's process tree verifying the machine set's apps against the boot st
 machine roots ([Signing and Chain of Trust](signing.md) § Scopes) (§ Discovery;
 [services/viewd/README.md](../services/viewd/README.md)), and serves each app's tree under
 `/apps/<identifier>` read-only from the app's store directory, once procmgr has verified the seal,
-every block a reader reads checked against the seal's line first
+every byte a reader reads checked against the seal first, but for a seal object's trailer
 ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md)). procmgr reads a file an app's seal
 lists, for a process whose signature policy holds the app role, through `READ_APP_FILE`: it verifies
 the seal in the app role under the root pin and seal hash the reader passes, and checks the file

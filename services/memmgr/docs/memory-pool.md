@@ -1992,9 +1992,10 @@ own node with no max of its own, a design decision: the process's node bounds wh
 charge, and a fixed max would cap the files the process can hold open whatever memory its creator
 granted it ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Filesystem sessions).
 procmgr makes one session for each image or `READ_VERIFIED` read, charged to a sub-node of the
-account the read's buffer is granted on with a max of one page, a design decision too: that node is
-not procmgr's own but the creator's, charged once per read, and one page holds the session, its one
-open and the one page procmgr holds at a time
+account the read's buffer is granted on with a max of 11 pages, a design decision too: that node is
+not procmgr's own but the creator's, charged once per read, and the pages are the session's record,
+one for each level of the file's hash tree in which the view service keeps an open's checked nodes
+(at most 9), and the one page procmgr holds at a time
 ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 13, **Read
 session**).
 

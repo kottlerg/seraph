@@ -16,8 +16,9 @@
 //!    bytes with `retype_allocate` (`dispatch_for` gives the size).
 //! 2. Construct the wrapper, and any inline state, in place at the carved
 //!    offset with `KernelObjectHeader::with_ancestor`.
-//! 3. Insert with `insert_cap_handle_typed` under the `CSpace` lock, rolling
-//!    the carve back (`retype_free`) on failure.
+//! 3. Insert with `insert_cap_handle_typed` under the `CSpace` lock (or
+//!    `insert_created`, for a create that takes an anchor), rolling the carve
+//!    back (`retype_free`) on failure.
 //! 4. Return the handle as `u64`.
 
 #![cfg_attr(
@@ -126,6 +127,147 @@ unsafe fn release_src_ref(object: core::ptr::NonNull<crate::cap::object::KernelO
     unsafe { crate::cap::object::release_ref(object) };
 }
 
+/// The anchor of an anchored create: the caller's Endpoint capability that
+/// `SYS_CAP_CREATE_ENDPOINT` and `SYS_CAP_CREATE_NOTIFICATION` link the new
+/// capability under, and the pin that keeps its object live for the call.
+#[cfg(not(test))]
+struct Anchor
+{
+    handle: u64,
+    object: core::ptr::NonNull<crate::cap::object::KernelObjectHeader>,
+    _pin: super::PinnedCap,
+}
+
+/// Resolve the anchor argument of `SYS_CAP_CREATE_ENDPOINT` and
+/// `SYS_CAP_CREATE_NOTIFICATION`: `0` names none, and the new capability is a
+/// derivation root; any other value must name an Endpoint capability in the
+/// caller's `CSpace`. The anchor needs no right, as a `SYS_CAP_DERIVE` source
+/// needs none, and an anchor that a derive would refuse as its source is
+/// refused the same way, before any byte is carved: a null, stale, or empty
+/// slot with `InvalidCapability`. A capability of any other type is refused with
+/// `InvalidCapability` too, so an anchored object never enters a Memory or
+/// range lineage (core/kernel/docs/capability-internals.md § Derivation Tree).
+/// The pinned check is the revalidation's under `DERIVATION_LOCK`
+/// ([`insert_created`]), as derive's is.
+///
+/// # Errors
+/// `InvalidCapability` as above.
+///
+/// # Safety
+/// As for `super::lookup_cap`: `cspace` is the running thread's bound
+/// `CSpace`, and no lock is held.
+#[cfg(not(test))]
+unsafe fn resolve_anchor(
+    cspace: *mut crate::cap::cspace::CSpace,
+    handle: u64,
+) -> Result<Option<Anchor>, SyscallError>
+{
+    if handle == 0
+    {
+        return Ok(None);
+    }
+    // SAFETY: forwarded caller contract.
+    let pin = unsafe { super::lookup_cap(cspace, handle, crate::cap::slot::EpRights::NONE) }?;
+    let object = pin.object.ok_or(SyscallError::InvalidCapability)?;
+    Ok(Some(Anchor {
+        handle,
+        object,
+        _pin: pin,
+    }))
+}
+
+/// Insert the capability to a just-created `object` into `cspace` with the
+/// creation `rights` and no badge, and return its handle.
+///
+/// With no anchor the capability is a derivation root, inserted under the
+/// `CSpace` lock alone. With one it is inserted and linked as the anchor's
+/// child in one `DERIVATION_LOCK` hold after the anchor revalidates, the
+/// sequence `SYS_CAP_DERIVE` uses for its source and for the same reasons
+/// (`sys_cap_derive`): a link under a slot freed meanwhile would be dropped,
+/// and a capability visible in the `CSpace` before its link could be moved out
+/// of the anchor's reach. The slot is fresh and childless, so the link cannot
+/// close a cycle.
+///
+/// On an error nothing was inserted: the caller still owns `object` and rolls
+/// its creation back.
+///
+/// # Errors
+/// `InvalidCapability` when the anchor's slot no longer holds the resolved
+/// capability, `InvalidState` when it is pinned by an in-flight revoke, move,
+/// IPC capability transfer, or range split (as `revalidate_src_under_lock`),
+/// and the insert's `OutOfMemory` and `QuotaExceeded`.
+///
+/// # Safety
+/// `cspace` is the running thread's bound `CSpace`, validated non-null; the
+/// caller is in syscall context and holds no lock; `object` is a constructed
+/// object of `K`'s type that nothing else has observed.
+#[cfg(not(test))]
+unsafe fn insert_created<K: crate::cap::slot::CapKind>(
+    cspace: *mut crate::cap::cspace::CSpace,
+    anchor: Option<&Anchor>,
+    rights: crate::cap::slot::TypedRights<K>,
+    object: core::ptr::NonNull<crate::cap::object::KernelObjectHeader>,
+) -> Result<u64, SyscallError>
+{
+    let Some(anchor) = anchor
+    else
+    {
+        // SAFETY: cspace is the running thread's bound CSpace (caller
+        // contract).
+        let lock = unsafe { &(*cspace).lock };
+        // SAFETY: lock_raw pairs with the unlock_raw below.
+        let saved = unsafe { lock.lock_raw() };
+        // SAFETY: cspace is live (as above), and its held lock serialises the
+        // insert.
+        let res = unsafe { (*cspace).insert_cap_handle_typed(rights, object) };
+        // SAFETY: cspace is live (as above).
+        let lock = unsafe { &(*cspace).lock };
+        // SAFETY: paired with the lock_raw above.
+        unsafe { lock.unlock_raw(saved) };
+        return res.map_err(SyscallError::from);
+    };
+    let anchor_idx = core::num::NonZeroU32::new(syscall::cap_handle_index(anchor.handle))
+        .ok_or(SyscallError::InvalidCapability)?;
+    // SAFETY: cspace is live (caller contract).
+    let cspace_id = unsafe { (*cspace).id() };
+    crate::cap::DERIVATION_LOCK.write_lock();
+    // SAFETY: cspace is live (caller contract); DERIVATION_LOCK held.
+    if let Err(e) = unsafe { revalidate_src_under_lock(cspace, anchor.handle, anchor.object) }
+    {
+        crate::cap::DERIVATION_LOCK.write_unlock();
+        return Err(e);
+    }
+    // SAFETY: cspace is live (caller contract).
+    let lock = unsafe { &(*cspace).lock };
+    // SAFETY: lock_raw pairs with the unlock_raw below.
+    let saved = unsafe { lock.lock_raw() };
+    // SAFETY: cspace is live (as above), and its held lock serialises the
+    // insert and the handle read.
+    let insert_res =
+        unsafe { (*cspace).insert_cap_slot_and_handle(K::TAG, rights.erase(), object) };
+    // SAFETY: cspace is live (as above).
+    let lock = unsafe { &(*cspace).lock };
+    // SAFETY: paired with the lock_raw above.
+    unsafe { lock.unlock_raw(saved) };
+    let (new_idx, new_handle) = match insert_res
+    {
+        Ok(v) => v,
+        Err(e) =>
+        {
+            crate::cap::DERIVATION_LOCK.write_unlock();
+            return Err(SyscallError::from(e));
+        }
+    };
+    let parent = crate::cap::slot::SlotId::current(cspace_id, anchor_idx);
+    let child = crate::cap::slot::SlotId::current(cspace_id, new_idx);
+    // SAFETY: DERIVATION_LOCK held; the anchor revalidated and the child was
+    // inserted under this hold, so both ends resolve.
+    let linked = unsafe { crate::cap::derivation::link_child(parent, child) };
+    debug_assert!(linked, "anchored create link dropped under DERIVATION_LOCK");
+    crate::cap::DERIVATION_LOCK.write_unlock();
+    Ok(new_handle)
+}
+
 /// Physical address of byte `offset` of `memory`'s region.
 ///
 /// `offset` lies inside the region (a `retype_allocate` return, or a window
@@ -156,6 +298,12 @@ fn slot_field<T>(block_virt: u64, offset: u64) -> *mut T
 /// wrapper + 48 `EndpointState` + the slot hints, two bits per CPU of the
 /// boot; the `BIN_128` class up to 224 CPUs) of `available_bytes`.
 ///
+/// arg1 = anchor: `0` for none, or an Endpoint capability handle in the
+/// caller's `CSpace` (generation-checked; no right required) under which the
+/// new cap is linked in the derivation tree, so a revoke of the anchor or of
+/// any ancestor of it frees the new endpoint ([`resolve_anchor`],
+/// [`insert_created`]).
+///
 /// On success, the wrapper + `EndpointState` are constructed in place inside
 /// the source Memory cap's region, followed by the zeroed slot hints; a cap with `SEND | RECEIVE | GRANT |
 /// IDENTIFY` rights is inserted into the caller's `CSpace`; returns the new cap
@@ -173,6 +321,7 @@ pub fn sys_cap_create_endpoint(tf: UserFrame) -> Result<u64, SyscallError>
     use core::ptr::NonNull;
 
     let memory_slot = tf.arg(0);
+    let anchor_handle = tf.arg(1);
 
     // SAFETY: syscall entry ensures current_tcb() returns the active thread's TCB.
     let tcb = unsafe { current_tcb() };
@@ -196,6 +345,11 @@ pub fn sys_cap_create_endpoint(tf: UserFrame) -> Result<u64, SyscallError>
     // SAFETY: lookup_cap returned a live Memory slot whose object pointer is
     // valid for the lifetime of the slot.
     let memory = unsafe { &*memory_obj_nn.as_ptr().cast::<MemoryObject>() };
+
+    // Resolve the anchor before anything is carved, so a refused one debits
+    // nothing.
+    // SAFETY: cspace validated non-null above; no lock held.
+    let anchor = unsafe { resolve_anchor(cspace, anchor_handle)? };
 
     let entry = dispatch_for(ObjectType::Endpoint, 0).ok_or(SyscallError::InvalidArgument)?;
 
@@ -250,35 +404,29 @@ pub fn sys_cap_create_endpoint(tf: UserFrame) -> Result<u64, SyscallError>
     // offset 0 makes the cast safe.
     let nonnull = unsafe { NonNull::new_unchecked(ep_obj_ptr.cast::<KernelObjectHeader>()) };
 
-    // Insert into the caller's CSpace under the cspace lock so the freelist
-    // and tag invariant cannot tear against a concurrent mutator on another
-    // CPU (parent inserting caps via SYS_CAP_COPY, sibling thread also
-    // creating caps, etc.).
+    // Insert into the caller's CSpace under the cspace lock, and under the
+    // anchor when one is given, so the freelist and tag invariant cannot tear
+    // against a concurrent mutator on another CPU (parent inserting caps via
+    // SYS_CAP_COPY, sibling thread also creating caps, etc.).
     // SAFETY: cspace is the running thread's bound CSpace, validated non-null
-    // above.
-    let lock = unsafe { &(*cspace).lock };
-    // SAFETY: lock_raw pairs with the unlock_raw below.
-    let saved = unsafe { lock.lock_raw() };
-    // SAFETY: cspace is live (as above), and its held lock serialises the
-    // insert.
+    // above; no lock is held; nonnull is the endpoint constructed above, which
+    // nothing else has observed.
     let idx_res = unsafe {
-        (*cspace).insert_cap_handle_typed(
+        insert_created(
+            cspace,
+            anchor.as_ref(),
             EpRights::SEND | EpRights::RECEIVE | EpRights::GRANT | EpRights::IDENTIFY,
             nonnull,
         )
     };
-    // SAFETY: cspace is live (as above).
-    let lock = unsafe { &(*cspace).lock };
-    // SAFETY: paired with the lock_raw above.
-    unsafe { lock.unlock_raw(saved) };
 
     match idx_res
     {
         Ok(idx) => Ok(idx),
         Err(e) =>
         {
-            // CSpace slot allocation failed; roll back. Drop in place,
-            // return the bytes, drop the lease.
+            // The anchor's revalidation or the CSpace slot allocation failed;
+            // roll back. Drop in place, return the bytes, drop the lease.
             // SAFETY: we just constructed the EndpointObject in place above;
             // nothing else has observed it.
             unsafe { core::ptr::drop_in_place(ep_obj_ptr) };
@@ -291,7 +439,7 @@ pub fn sys_cap_create_endpoint(tf: UserFrame) -> Result<u64, SyscallError>
             unsafe { retype_free(memory, offset, entry.raw_bytes) };
             // SAFETY: matches the inc_ref above.
             unsafe { ancestor.as_ref().dec_ref() };
-            Err(e.into())
+            Err(e)
         }
     }
 }
@@ -302,6 +450,8 @@ pub fn sys_cap_create_endpoint(tf: UserFrame) -> Result<u64, SyscallError>
 /// Memory cap MUST carry `MemRights::RETYPE` and have at least the size class
 /// of `dispatch_for(Notification, 0).raw_bytes` (debited as the 128 B
 /// `BIN_128` class) of `available_bytes`.
+///
+/// arg1 = anchor, as for `SYS_CAP_CREATE_ENDPOINT` (`sys_cap_create_endpoint`).
 ///
 /// On success, the wrapper + `NotificationState` are constructed in place inside
 /// the source Memory cap's region; a cap with `NOTIFY | WAIT` rights is
@@ -319,6 +469,7 @@ pub fn sys_cap_create_notification(tf: UserFrame) -> Result<u64, SyscallError>
     use core::ptr::NonNull;
 
     let memory_slot = tf.arg(0);
+    let anchor_handle = tf.arg(1);
 
     // SAFETY: syscall entry ensures current_tcb() returns active thread's TCB.
     let tcb = unsafe { current_tcb() };
@@ -340,6 +491,9 @@ pub fn sys_cap_create_notification(tf: UserFrame) -> Result<u64, SyscallError>
         .ok_or(SyscallError::InvalidCapability)?;
     // SAFETY: lookup_cap returned a live Memory slot.
     let memory = unsafe { &*memory_obj_nn.as_ptr().cast::<MemoryObject>() };
+
+    // SAFETY: cspace validated non-null above; no lock held.
+    let anchor = unsafe { resolve_anchor(cspace, anchor_handle)? };
 
     let entry = dispatch_for(ObjectType::Notification, 0).ok_or(SyscallError::InvalidArgument)?;
 
@@ -378,26 +532,25 @@ pub fn sys_cap_create_notification(tf: UserFrame) -> Result<u64, SyscallError>
     // SAFETY: header at offset 0 of NotificationObject.
     let nonnull = unsafe { NonNull::new_unchecked(sig_obj_ptr.cast::<KernelObjectHeader>()) };
 
-    // SAFETY: cspace is the running thread's bound CSpace, validated non-null.
-    let lock = unsafe { &(*cspace).lock };
-    // SAFETY: lock_raw pairs with the unlock_raw below.
-    let saved = unsafe { lock.lock_raw() };
-    // SAFETY: cspace is live (as above), and its held lock serialises the
-    // insert.
-    let idx_res =
-        unsafe { (*cspace).insert_cap_handle_typed(NtfRights::NOTIFY | NtfRights::WAIT, nonnull) };
-    // SAFETY: cspace is live (as above).
-    let lock = unsafe { &(*cspace).lock };
-    // SAFETY: paired with the lock_raw above.
-    unsafe { lock.unlock_raw(saved) };
+    // SAFETY: cspace is the running thread's bound CSpace, validated non-null;
+    // no lock is held; nonnull is the notification constructed above, which
+    // nothing else has observed.
+    let idx_res = unsafe {
+        insert_created(
+            cspace,
+            anchor.as_ref(),
+            NtfRights::NOTIFY | NtfRights::WAIT,
+            nonnull,
+        )
+    };
 
     match idx_res
     {
         Ok(idx) => Ok(idx),
         Err(e) =>
         {
-            // CSpace slot allocation failed: roll back the in-place
-            // construction.
+            // The anchor's revalidation or the CSpace slot allocation failed:
+            // roll back the in-place construction.
             // SAFETY: the NotificationObject was constructed in place above
             // and nothing else has observed it.
             unsafe { core::ptr::drop_in_place(sig_obj_ptr) };
@@ -410,7 +563,7 @@ pub fn sys_cap_create_notification(tf: UserFrame) -> Result<u64, SyscallError>
             unsafe { retype_free(memory, offset, entry.raw_bytes) };
             // SAFETY: matches the inc_ref above.
             unsafe { ancestor.as_ref().dec_ref() };
-            Err(e.into())
+            Err(e)
         }
     }
 }

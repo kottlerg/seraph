@@ -894,6 +894,7 @@ Send + Receive + Grant + Identify rights.
 | # | Name | Description |
 |---|---|---|
 | 0 | `memory_cap` | Memory capability (Retype rights) the endpoint object is carved from |
+| 1 | `anchor` | Endpoint capability the new capability is created beneath in the derivation tree, or 0 for a derivation root |
 
 The retype debit is `SYS_SYSTEM_INFO(EndpointRetypeBytes)`, fixed for a boot: the 24-byte object
 wrapper, the 48-byte endpoint state, and the slot hints of the CPUs' parked-receiver tables, two
@@ -905,12 +906,30 @@ Structure). The kernel rounds it up to its size class: the 128-byte bin up to 22
 
 - `rax`/`a0`: new capability descriptor on success (positive); `SyscallError` on failure
 
-**Capability requirement:** `memory_cap` must have Retype rights.
+**Anchor.** With `anchor` 0 the new capability is a derivation root, as every other create makes
+one. With a non-zero `anchor` it is created as a child of the anchor in the derivation tree, so a
+`SYS_CAP_REVOKE` of the anchor or of any ancestor of it frees the new capability, every copy and
+derivation of it in every CSpace, and the object, whose bytes `memory_cap` funds and gets back as
+without an anchor. The anchor must be an Endpoint capability in the caller's CSpace and needs no
+right, as `SYS_CAP_DERIVE`'s source needs none; the new capability's rights are the creation rights
+above, not narrowed by the anchor's. The anchor is resolved before anything is carved, so a stale,
+null, or non-Endpoint anchor fails with `InvalidCapability` and debits nothing. It is revalidated
+under the derivation lock before the new slot is linked beneath it, as `SYS_CAP_DERIVE` revalidates
+its source: an anchor freed meanwhile fails with `InvalidCapability`, and one with a
+`SYS_CAP_REVOKE`, `SYS_CAP_MOVE`, IPC capability transfer, or range split in flight with
+`InvalidState`. A refused call leaves no object, no slot, and no debit. Only this call and
+`SYS_CAP_CREATE_NOTIFICATION` take an anchor ([capability-internals.md](capability-internals.md)
+§ Anchored Creation).
 
-**Errors:** `InvalidCapability`, `InsufficientRights` (source Memory cap lacks Retype),
-`OutOfMemory` (Memory cap region or slot-page pool exhausted), `QuotaExceeded`
-(caller's CSpace directory structurally full, or the Memory object's reference count is at
-its 2^30 ceiling).
+**Capability requirement:** `memory_cap` must have Retype rights; a non-zero `anchor` must be an
+Endpoint capability, of any rights.
+
+**Errors:** `InvalidCapability` (`memory_cap` invalid, or a non-zero `anchor` stale, null, not an
+Endpoint, or freed meanwhile), `InvalidState` (a `SYS_CAP_REVOKE`, a `SYS_CAP_MOVE`, an IPC
+capability transfer, or a range split is in flight on the anchor), `InsufficientRights` (source
+Memory cap lacks Retype), `OutOfMemory` (Memory cap region or slot-page pool exhausted),
+`QuotaExceeded` (caller's CSpace directory structurally full, or the Memory object's reference
+count is at its 2^30 ceiling).
 
 ---
 
@@ -924,15 +943,23 @@ Notify + Wait rights.
 | # | Name | Description |
 |---|---|---|
 | 0 | `memory_cap` | Memory capability (Retype rights) the notification object is carved from |
+| 1 | `anchor` | Endpoint capability the new capability is created beneath in the derivation tree, or 0 for a derivation root |
 
 **Return:** `rax`/`a0`: new capability descriptor on success; `SyscallError` on failure.
 
-**Capability requirement:** `memory_cap` must have Retype rights.
+The anchor is as for [`SYS_CAP_CREATE_ENDPOINT`](#sys_cap_create_endpoint-7): an Endpoint
+capability of any rights, under which the new capability is created so that the anchor's revoke
+reaches it, refused as that call refuses it, with nothing left behind.
 
-**Errors:** `InvalidCapability`, `InsufficientRights` (source Memory cap lacks Retype),
-`OutOfMemory` (Memory cap region or slot-page pool exhausted), `QuotaExceeded`
-(caller's CSpace directory structurally full, or the Memory object's reference count is at
-its 2^30 ceiling).
+**Capability requirement:** `memory_cap` must have Retype rights; a non-zero `anchor` must be an
+Endpoint capability, of any rights.
+
+**Errors:** `InvalidCapability` (`memory_cap` invalid, or a non-zero `anchor` stale, null, not an
+Endpoint, or freed meanwhile), `InvalidState` (a `SYS_CAP_REVOKE`, a `SYS_CAP_MOVE`, an IPC
+capability transfer, or a range split is in flight on the anchor), `InsufficientRights` (source
+Memory cap lacks Retype), `OutOfMemory` (Memory cap region or slot-page pool exhausted),
+`QuotaExceeded` (caller's CSpace directory structurally full, or the Memory object's reference
+count is at its 2^30 ceiling).
 
 ---
 

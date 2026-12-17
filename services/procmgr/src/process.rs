@@ -3617,7 +3617,8 @@ pub fn create_process_from_bytes(
         return Err(procmgr_errors::INVALID_ELF);
     }
 
-    // One `?` for every arm keeps this frame under the stack threshold.
+    // The main thread's TLS is prepared in `main_thread_tls`, which keeps its
+    // branches' temporaries out of this frame.
     // SAFETY: `child_aspace` is the fresh address space
     // `create_child_kernel_objects` retyped for this child above.
     let main_tls = unsafe {

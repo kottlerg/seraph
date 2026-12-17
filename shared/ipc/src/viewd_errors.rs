@@ -80,3 +80,6 @@ pub const REFERRAL_REFUSED: u64 = 26;
 /// `TICKET`: the referral was not answered within `REFERRAL_TIMEOUT_MS`
 /// (`docs/limits.md`).
 pub const REFERRAL_TIMED_OUT: u64 = 27;
+/// An `ADD_VOLUME` naming a volume the session holds: a name is placed
+/// once, for the session's life.
+pub const ALREADY_PLACED: u64 = 28;

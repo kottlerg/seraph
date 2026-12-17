@@ -179,8 +179,10 @@ service executes as built, since procmgr verified it.
   constant table, `viewd_labels::TABLE`, through the same gate before any handler runs: the
   namespace endpoint serves only the namespace protocol, and the request endpoint only `INIT` and
   `ADOPT_LEADER`, on the badge of sessiond's SEND, `RESOLVE_COMMAND` and `RESOLVE_APP`, on a
-  resolver's, `JOB_BADGE` and `REFERRALS`, on a resolver's that carries `RESOLVER_RIGHT_JOBS`, and
-  `LAUNCH_VIEW` and `TICKET`, on a job badge that carries `JOB_RIGHT_LAUNCH`, so a request on the
+  resolver's, `JOB_BADGE`, `REFERRALS` and `VOLUME_PLACER`, on a resolver's that carries
+  `RESOLVER_RIGHT_JOBS`, `LAUNCH_VIEW` and `TICKET`, on a job badge that carries
+  `JOB_RIGHT_LAUNCH`, and `ADD_VOLUME`, on a volume placer that carries `VOLUME_RIGHT_ADD` and
+  nothing else, so a request on the
   wrong endpoint is refused `REQUEST_REFUSED`, and an `INIT` after one that succeeded is refused
   `ALREADY_INIT`; a `LAUNCH_VIEW` makes no call on its launcher handle before procmgr confirms it on
   the view service's installer, so no request holds the request endpoint's thread on a server its
@@ -188,8 +190,12 @@ service executes as built, since procmgr verified it.
   thread, a `TICKET` reads only its own job's and view's tickets, and a job holds
   `REFERRALS_PER_JOB` (4) tickets at most, so no job fills the leader's queue, while the one
   capability a referral keeps of its caller, a Notification's notify right alone, checked by
-  `cap_info`, is only sent to, without blocking
+  `cap_info`, is only sent to, without blocking; a volume's root, checked by `cap_info` as an
+  endpoint with Send and Grant, is kept under a name of one path component the placer cannot make
+  `.`, `..` or a path, a name placed once, at most `VOLUMES_MAX` (16) a session, and is only
+  forwarded to, each call bounded by `CALL_TIMEOUT_MS`
   ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § The launch, § Referrals;
+  [services/viewd/docs/view.md](../services/viewd/docs/view.md) § Volumes;
   [services/viewd/docs/ipc-interface.md](../services/viewd/docs/ipc-interface.md);
   `services/viewd`).
 - The view service checks every request on its tmpfs endpoint, which serves the session's in-memory
@@ -404,8 +410,8 @@ service executes as built, since procmgr verified it.
   `QUERY_PROCESS` answer gives, the request gate's decision on sessiond's three tables, procmgr's
   app and handle tables, a filesystem driver's `ENDPOINT_TABLE` and the view service's
   `viewd_labels::TABLE` (`shared/ipc/src/gate.rs`), the view service's decode of its `INIT`,
-  `RESOLVE_COMMAND`, `RESOLVE_APP`, `REFERRALS` and `TICKET` requests and sessiond's, a resolver's
-  and the leader's of their answers (`viewd_labels`), a filesystem driver's decode of
+  `RESOLVE_COMMAND`, `RESOLVE_APP`, `REFERRALS`, `TICKET` and `ADD_VOLUME` requests and sessiond's,
+  a resolver's and the leader's of their answers (`viewd_labels`), a filesystem driver's decode of
   `FS_ADD_SESSION_ENDPOINT` and `FS_END_SESSION_ENDPOINT` (`fs_labels::decode_endpoint`) and vfsd's
   of their reply (`fs_labels::endpoint_reply`), and the decoders inside the syscall wrappers: a
   creator's bootstrap round, its positional slots, its named entries and a child's request

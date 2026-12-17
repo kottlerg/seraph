@@ -976,6 +976,7 @@ Each argument after `program-modes view` is one check:
 |---|---|
 | `lists:<dir>:<n1>,<n2>,...` | `read_dir(<dir>)` succeeds and lists exactly the names given, in any order; an empty list after the second colon is an empty directory. `<dir>` may be `/` |
 | `absent:<path>` | `metadata(<path>)` fails |
+| `notfound:<path>` | `metadata(<path>)` fails with `NotFound`, the error of a lookup the namespace answers not found, not of a refusal |
 | `writable:<dir>` | A file `<dir>/launch-probe` is created, takes 16 bytes, reads them back equal, and is removed |
 | `readonly:<dir>` | `read_dir(<dir>)` succeeds and creating `<dir>/launch-probe` fails |
 | `same:<a>:<b>` | `<a>` and `<b>` list the same names, and when `<a>/launch-probe` can be created, it reads back equal at `<b>/launch-probe` and is removed: one directory at two names |

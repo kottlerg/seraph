@@ -40,7 +40,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | `/programs` removed (§ Today, § Session view) | #2151 |
 | Spaces, and machine-profile and space owners found and recorded in the owner registry (§ Owners) | #2156 |
 | A launched job's own `/scratch` (§ Session view, § Launch view) | #2144 |
-| `/volumes` (§ Session view) | #2145 |
 | The compatibility variables (§ Compatibility mapping) | #2152 |
 | `/unattended` (§ Owners, § Session view) | #2171 (v0.5.0) |
 | Accounts as owners (§ Owners) | #2170 (v0.5.0) |
@@ -68,7 +67,8 @@ image that holds the test features carries the test statement there, with the ma
 an image set at `/data/machine/apps.set`, which a services-layer profile names (§ The machine's
 tree). A session's leader's root is its session view (§ Session view),
 which its view service composes: `/apps`, `/commands`, `/files` and `/settings`, `/temp`,
-`/runtime` and the leader's `/scratch`, a read-only `/programs` while the leader is a program,
+`/runtime`, `/volumes`, which holds the roots placed in the session, and the leader's `/scratch`, a
+read-only `/programs` while the leader is a program,
 and a read-only `/system` for a profile that sets `view_system`
 ([Session Supervision](session-supervision.md) § Today); an app leader's holds its own `/self`,
 and its container and groups as its entry declares. `/temp`, `/runtime` and `/scratch` are
@@ -228,7 +228,9 @@ is absent from it: not listed, and a lookup of it answers not found
   ([Application Model](application-model.md) § Apps).
 - **`/tmp`** is only a compatibility alias of `/temp` (§ Launch view).
 - **`/volumes/<name>`.** `<name>` is one path component, derived by the server that minted the
-  root from a medium's location or a statement line's path, never from an on-disk label.
+  root from a medium's location or a statement line's path, never from an on-disk label. The root
+  is placed by `ADD_VOLUME` on a volume placer the leader mints, and held for the session's life
+  ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § Volumes).
 - **The operator option.** A profile may add a read-only view of `/system`; the test profile and
   the services layer's profiles add it. Until the base programs are apps (#2151), a profile whose
   leader is not an app also adds a read-only view of `/programs`, and both views end then.

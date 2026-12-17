@@ -52,6 +52,10 @@ pub const RESOLVER: Kind = Kind::new::<2>();
 /// The kind of a job badge, a SEND on the request endpoint the view service
 /// mints for one job ([`JOB_BADGE`]), which [`LAUNCH_VIEW`] needs.
 pub const JOB: Kind = Kind::new::<3>();
+/// The kind of a volume placer, a SEND on the request endpoint the view
+/// service mints for the leader ([`VOLUME_PLACER`]), which [`ADD_VOLUME`]
+/// needs.
+pub const VOLUME: Kind = Kind::new::<4>();
 
 /// [`RESOLVER`] right: start jobs ([`JOB_BADGE`]). The leader's SEND
 /// carries it ([`LEADER_RESOLVER_BADGE`]).
@@ -62,6 +66,9 @@ pub const JOB_RIGHT_LAUNCH: Rights = Rights::bit::<0>();
 /// [`JOB_BADGE`] reply hands the leader carries it; the copy a launch view
 /// is granted does not.
 pub const JOB_RIGHT_LEADER: Rights = Rights::bit::<1>();
+/// [`VOLUME`] right: place a root under the session's `/volumes`
+/// ([`ADD_VOLUME`]), the one right a placer carries.
+pub const VOLUME_RIGHT_ADD: Rights = Rights::bit::<0>();
 
 /// The badge sessiond mints its SEND on a session's request endpoint with:
 /// [`SESSIOND`], no rights, identity 0.
@@ -74,6 +81,9 @@ pub const RESOLVER_BADGE: u64 = Badge::with_identity_bits(RESOLVER, Rights::NONE
 /// [`RESOLVER`], [`RESOLVER_RIGHT_JOBS`], identity 0.
 pub const LEADER_RESOLVER_BADGE: u64 =
     Badge::with_identity_bits(RESOLVER, RESOLVER_RIGHT_JOBS, 0).raw();
+/// The badge of every volume placer a [`VOLUME_PLACER`] reply hands out:
+/// [`VOLUME`], [`VOLUME_RIGHT_ADD`] alone, identity 0.
+pub const VOLUME_PLACER_BADGE: u64 = Badge::with_identity_bits(VOLUME, VOLUME_RIGHT_ADD, 0).raw();
 
 /// The name under which the view service's creator, sessiond, gives it the
 /// RECV of its request endpoint in its named bootstrap round.
@@ -271,6 +281,33 @@ pub const REFERRALS: u64 = 7;
 /// path but a pending ticket's. Specified in
 /// `services/viewd/docs/ipc-interface.md` § `TICKET`.
 pub const TICKET: u64 = 8;
+/// Mint a volume placer, from the leader's SEND ([`RESOLVER`] carrying
+/// [`RESOLVER_RIGHT_JOBS`]): the one authority that places a root under
+/// the session's `/volumes`, which the leader hands on to the program that
+/// mounts a medium or unlocks a volume.
+///
+/// Request: no word and no cap. Reply `SUCCESS` with cap[0] a SEND on the
+/// request endpoint badged [`VOLUME_PLACER_BADGE`], which carries
+/// [`ADD_VOLUME`] alone: the request gate refuses every other label sent on
+/// it. `NOT_INIT` before [`INIT`], `OUT_OF_MEMORY`. Specified in
+/// `services/viewd/docs/ipc-interface.md` § `VOLUME_PLACER`.
+pub const VOLUME_PLACER: u64 = 9;
+/// Place a root under the session's `/volumes`, from a volume placer
+/// ([`VOLUME`] carrying [`VOLUME_RIGHT_ADD`]).
+///
+/// Request: one name block (`crate::with_name_block`) holding the volume's
+/// name, of 1 to [`VOLUME_NAME_MAX`] bytes, and nothing after it
+/// ([`decode_add_volume`]); cap[0] the root, a node cap the server that
+/// minted it derived the name for. Reply `SUCCESS` with no word and no cap:
+/// the root is `/volumes/<name>` in the session view for the session's
+/// life. `INVALID_ARGUMENT` for a request [`decode_add_volume`] refuses, a
+/// name not of the entry-name form (so empty, `.`, `..` and a name holding
+/// a separator), or a root that is not an endpoint capability with the send
+/// right; `ALREADY_PLACED` for a name the session holds; `LIMIT` past
+/// [`VOLUMES_MAX`]; `NOT_INIT` before [`INIT`]. The view service keeps
+/// the root on `SUCCESS` and deletes it on every other path. Specified in
+/// `services/viewd/docs/ipc-interface.md` § `ADD_VOLUME`.
+pub const ADD_VOLUME: u64 = 10;
 
 /// [`REFERRALS`] verb: read the first pending referral after a ticket.
 pub const REFERRAL_NEXT: u64 = 0;
@@ -297,8 +334,21 @@ pub const REFERRED_TEMP: u64 = 1 << 6;
 pub const REFERRED_RUNTIME: u64 = 1 << 7;
 /// [`ReferralAnswer`] bit: `/`, the whole namespace.
 pub const REFERRED_WHOLE: u64 = 1 << 8;
+/// The [`ReferralAnswer`] bit of `/volumes/<name>` at index `i` of the
+/// session's volumes, in the order they were placed, is this many bits
+/// above bit `i`.
+pub const REFERRED_VOLUMES_SHIFT: u32 = 32;
+/// Every [`ReferralAnswer`] volume bit.
+pub const REFERRED_VOLUMES: u64 = ((1 << VOLUMES_MAX) - 1) << REFERRED_VOLUMES_SHIFT;
 /// Every [`ReferralAnswer`] bit.
-pub const REFERRED_ALL: u64 = (1 << 9) - 1;
+pub const REFERRED_ALL: u64 = ((1 << 9) - 1) | REFERRED_VOLUMES;
+
+/// The most volumes a session holds: an [`ADD_VOLUME`] past it is refused
+/// `LIMIT` (`docs/limits.md`).
+pub const VOLUMES_MAX: usize = 16;
+/// The longest volume name an [`ADD_VOLUME`] names: an entry name's, the
+/// form of the `volume:<name>` ask.
+pub const VOLUME_NAME_MAX: usize = CREATE_APP_ENTRY_MAX;
 
 /// The most tickets one job holds, pending or ended and unread: a
 /// [`LAUNCH_VIEW`] that would be referred past it is refused
@@ -377,6 +427,9 @@ pub const PATHS_MAX_WORDS: usize = MSG_DATA_WORDS_MAX;
 /// The most data words of an [`ADOPT_LEADER`]: the instance's name block at
 /// its longest.
 pub const ADOPT_MAX_WORDS: usize = 1 + INSTANCE_MAX.div_ceil(8);
+/// The most data words of an [`ADD_VOLUME`]: the name's block at its
+/// longest.
+pub const ADD_VOLUME_MAX_WORDS: usize = 1 + VOLUME_NAME_MAX.div_ceil(8);
 /// The most data words of a [`RESOLVE_COMMAND`].
 pub const RESOLVE_MAX_WORDS: usize = 1 + COMMAND_NAME_MAX.div_ceil(8);
 /// The most data words of a [`RESOLVE_APP`]: the identifier's and the
@@ -399,6 +452,8 @@ const _: () = core::assert!(
         && REFERRAL_REPLY_MAX_WORDS <= MSG_DATA_WORDS_MAX
         && PATHS_MAX_WORDS <= MSG_DATA_WORDS_MAX
         && ADOPT_MAX_WORDS <= MSG_DATA_WORDS_MAX
+        && ADD_VOLUME_MAX_WORDS <= MSG_DATA_WORDS_MAX
+        && VOLUMES_MAX + REFERRED_VOLUMES_SHIFT as usize <= 64
         && CWD_PATH_MAX >= SESSION_PATH_MAX
 );
 
@@ -444,6 +499,10 @@ pub enum ViewOp
     Referrals,
     /// [`TICKET`].
     Ticket,
+    /// [`VOLUME_PLACER`].
+    VolumePlacer,
+    /// [`ADD_VOLUME`].
+    AddVolume,
 }
 
 impl ViewOp
@@ -463,7 +522,9 @@ impl ViewOp
             | Self::LaunchView
             | Self::AdoptLeader
             | Self::Referrals
-            | Self::Ticket => Endpoint::Request,
+            | Self::Ticket
+            | Self::VolumePlacer
+            | Self::AddVolume => Endpoint::Request,
         }
     }
 }
@@ -492,7 +553,7 @@ const fn node(op: ViewOp, opcode: u64, mask: u64, words: Count) -> Row<ViewOp>
 
 /// The rows of [`TABLE`]. A node cap's rights are the namespace protocol's,
 /// which `namespace_protocol` checks itself, so no row asks for a right.
-const ROWS: [Row<ViewOp>; 12] = [
+const ROWS: [Row<ViewOp>; 14] = [
     node(ViewOp::Lookup, ns_labels::NS_LOOKUP, WALK_MASK, WALK_WORDS),
     node(
         ViewOp::Stat,
@@ -584,6 +645,24 @@ const ROWS: [Row<ViewOp>; 12] = [
         words: Count::exactly(1),
         caps: Count::between(0, 1),
     },
+    Row {
+        op: ViewOp::VolumePlacer,
+        opcode: VOLUME_PLACER,
+        mask: WHOLE_LABEL,
+        kind: RESOLVER,
+        rights: Need::Every(RESOLVER_RIGHT_JOBS),
+        words: Count::exactly(0),
+        caps: Count::exactly(0),
+    },
+    Row {
+        op: ViewOp::AddVolume,
+        opcode: ADD_VOLUME,
+        mask: WHOLE_LABEL,
+        kind: VOLUME,
+        rights: Need::Every(VOLUME_RIGHT_ADD),
+        words: Count::between(2, ADD_VOLUME_MAX_WORDS as u8),
+        caps: Count::exactly(1),
+    },
 ];
 
 /// The table the view service checks every request on both its endpoints
@@ -591,7 +670,7 @@ const ROWS: [Row<ViewOp>; 12] = [
 pub const TABLE: Table<ViewOp, BadgeLayout> = Table::new(&ROWS);
 
 /// Every label of [`TABLE`].
-pub const LABELS: [u64; 12] = [
+pub const LABELS: [u64; 14] = [
     ns_labels::NS_LOOKUP,
     ns_labels::NS_STAT,
     ns_labels::NS_READDIR,
@@ -604,6 +683,8 @@ pub const LABELS: [u64; 12] = [
     ADOPT_LEADER,
     REFERRALS,
     TICKET,
+    VOLUME_PLACER,
+    ADD_VOLUME,
 ];
 
 const _: () = core::assert!(
@@ -1298,6 +1379,50 @@ pub fn adopt_leader_message(
     Some(msg)
 }
 
+/// Read the name and the root of an [`ADD_VOLUME`] the gate admitted, in
+/// place: the name's block and the request's one cap.
+///
+/// # Errors
+///
+/// `viewd_errors::INVALID_ARGUMENT` for a name that is not a name block of
+/// 1 to [`VOLUME_NAME_MAX`] bytes, or a word after it. Whether the name is
+/// of the entry-name form is the view service's to check. The caller deletes
+/// the request's cap on a refusal.
+pub fn decode_add_volume<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<(&'a [u8], u64), u64>
+{
+    let invalid = viewd_errors::INVALID_ARGUMENT;
+    let (name, end) = block_at(admitted, 0, VOLUME_NAME_MAX).ok_or(invalid)?;
+    let &[root] = admitted.caps()
+    else
+    {
+        return Err(invalid);
+    };
+    if end != admitted.words().len()
+    {
+        return Err(invalid);
+    }
+    Ok((name, root))
+}
+
+/// The message of an [`ADD_VOLUME`] placing `root` at `name`:
+/// [`decode_add_volume`] reads it back as `(name, root)`. `None` for a
+/// name that is empty or longer than [`VOLUME_NAME_MAX`].
+#[must_use]
+pub fn add_volume_message(name: &[u8], root: u64) -> Option<IpcMessage>
+{
+    if name.is_empty() || name.len() > VOLUME_NAME_MAX
+    {
+        return None;
+    }
+    Some(
+        IpcMessage::builder(ADD_VOLUME)
+            .word(0, name.len() as u64)
+            .bytes(1, name)
+            .cap(root)
+            .build(),
+    )
+}
+
 /// A [`REFERRALS`] request, as [`decode_referrals`] reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReferralsRequest
@@ -1581,7 +1706,12 @@ mod proofs
     const ADOPT: Table<ViewOp, BadgeLayout> = Table::new(ROWS.split_at(ADOPT_ROW).1.split_at(1).0);
 
     /// The referral rows of [`super::TABLE`]: `REFERRALS` and `TICKET`.
-    const REFERRAL: Table<ViewOp, BadgeLayout> = Table::new(ROWS.split_at(REFERRAL_ROWS).1);
+    const REFERRAL: Table<ViewOp, BadgeLayout> =
+        Table::new(ROWS.split_at(REFERRAL_ROWS).1.split_at(2).0);
+
+    /// The volume rows of [`super::TABLE`]: `VOLUME_PLACER` and
+    /// `ADD_VOLUME`.
+    const VOLUMES: Table<ViewOp, BadgeLayout> = Table::new(ROWS.split_at(VOLUME_ROWS).1);
 
     /// The index of [`super::TABLE`]'s first job row.
     const JOB_ROWS: usize = 7;
@@ -1593,12 +1723,18 @@ mod proofs
     const ADOPT_ROW: usize = 9;
     const _: () = assert!(ROWS[ADOPT_ROW].opcode == super::ADOPT_LEADER);
 
-    /// The index of [`super::TABLE`]'s `REFERRALS` row; the `TICKET` row,
-    /// the last, follows it.
+    /// The index of [`super::TABLE`]'s `REFERRALS` row; the `TICKET` row
+    /// follows it.
     const REFERRAL_ROWS: usize = ADOPT_ROW + 1;
     const _: () = assert!(ROWS[REFERRAL_ROWS].opcode == super::REFERRALS);
     const _: () = assert!(ROWS[REFERRAL_ROWS + 1].opcode == super::TICKET);
-    const _: () = assert!(ROWS.len() == REFERRAL_ROWS + 2);
+
+    /// The index of [`super::TABLE`]'s `VOLUME_PLACER` row; the
+    /// `ADD_VOLUME` row, the last, follows it.
+    const VOLUME_ROWS: usize = REFERRAL_ROWS + 2;
+    const _: () = assert!(ROWS[VOLUME_ROWS].opcode == super::VOLUME_PLACER);
+    const _: () = assert!(ROWS[VOLUME_ROWS + 1].opcode == super::ADD_VOLUME);
+    const _: () = assert!(ROWS.len() == VOLUME_ROWS + 2);
 
     /// Every label, badge, capability set and request of up to 6 data words is
     /// decided by [`super::TABLE`]'s first check that fails, its badge
@@ -1606,7 +1742,7 @@ mod proofs
     /// its reply the refusal's (`property::request_gate_holds`). The longest
     /// loop is the byte compare of the admitted request's 6 data words with
     /// the message's, 48 bytes, so an unwind bound of 50 covers it and the
-    /// search of the 12 rows and the walks of the capabilities.
+    /// search of the 14 rows and the walks of the capabilities.
     #[kani::proof]
     #[kani::unwind(50)]
     fn every_request_is_decided_by_the_first_failing_check()
@@ -1705,6 +1841,22 @@ mod proofs
             kani::any(),
             property::VIEW_READS_REFERRALS,
         );
+    }
+
+    /// Any request of up to nine words, on any label and badge, that
+    /// [`VOLUMES`] admits, as [`super::TABLE`] does, is read in place or
+    /// refused with `INVALID_ARGUMENT`: nine words are the most
+    /// `ADD_VOLUME` admits, a name of up to `VOLUME_NAME_MAX` (64) bytes, so
+    /// they reach every name, its padding, a word past it, and the placer's
+    /// empty request. The longest loop is the harness's fill of the 9 words,
+    /// longer than a block's padding check and the search of the 2 rows, so
+    /// an unwind bound of 10 covers it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_volume_request_is_read_in_place()
+    {
+        let msg = property::any_message::<9>();
+        property::viewd_requests_hold_on(&VOLUMES, &msg, kani::any(), property::VIEW_READS_VOLUMES);
     }
 
     /// Any `RESOLVE_COMMAND` name of up to 17 bytes is built exactly when it
@@ -2330,6 +2482,100 @@ mod tests
         );
     }
 
+    // Defect caught: VOLUME_PLACER served on a resolver without the jobs right
+    // (a launcher minting a placer) or with a word or a cap; ADD_VOLUME served
+    // on anything but a placer, on a placer badge without the right, or with
+    // no root or two; any other label served on a placer.
+    #[test]
+    fn the_volume_rows_need_their_kinds_and_rights()
+    {
+        let placer = IpcMessage::builder(VOLUME_PLACER).build();
+        assert_eq!(
+            admit(&placer, LEADER_RESOLVER_BADGE),
+            Ok(ViewOp::VolumePlacer)
+        );
+        assert_eq!(admit(&placer, RESOLVER_BADGE), Err(Refusal::MissingRight));
+        let worded = IpcMessage::builder(VOLUME_PLACER).word(0, 0).build();
+        assert_eq!(
+            admit(&worded, LEADER_RESOLVER_BADGE),
+            Err(Refusal::WordCount)
+        );
+        let mut capped = placer;
+        capped.replace_caps(&[9]);
+        assert_eq!(
+            admit(&capped, LEADER_RESOLVER_BADGE),
+            Err(Refusal::CapCount)
+        );
+        let add = add_volume_message(b"media", 9).unwrap();
+        assert_eq!(admit(&add, VOLUME_PLACER_BADGE), Ok(ViewOp::AddVolume));
+        assert_eq!(admit(&add, LEADER_RESOLVER_BADGE), Err(Refusal::WrongKind));
+        let launcher = crate::badge::Badge::with_identity_bits(JOB, JOB_RIGHT_LAUNCH, 7).raw();
+        assert_eq!(admit(&add, launcher), Err(Refusal::WrongKind));
+        let bare =
+            crate::badge::Badge::with_identity_bits(VOLUME, crate::badge::Rights::NONE, 0).raw();
+        assert_eq!(admit(&add, bare), Err(Refusal::MissingRight));
+        let mut rootless = add;
+        rootless.replace_caps(&[]);
+        assert_eq!(
+            admit(&rootless, VOLUME_PLACER_BADGE),
+            Err(Refusal::CapCount)
+        );
+        let mut two = add;
+        two.replace_caps(&[9, 10]);
+        assert_eq!(admit(&two, VOLUME_PLACER_BADGE), Err(Refusal::CapCount));
+        for other in [
+            referrals_message(ReferralsRequest::Next { after: 0 }),
+            placer,
+            ticket_message(TicketRequest {
+                ticket: 1,
+                signal: None,
+            }),
+        ]
+        {
+            assert_eq!(admit(&other, VOLUME_PLACER_BADGE), Err(Refusal::WrongKind));
+        }
+    }
+
+    /// Whether the [`ADD_VOLUME`] `msg` reads on a placer as `want`.
+    fn add_volume_reads(msg: &IpcMessage, want: Result<(&[u8], u64), u64>) -> bool
+    {
+        let admitted = crate::gate::gate_with(&TABLE, msg, |_| {}).unwrap();
+        decode_add_volume(&admitted) == want
+    }
+
+    // Defect caught: an ADD_VOLUME whose name is cut, read past its block,
+    // read with a padding byte set or a word after it, or whose root is lost;
+    // one built of an empty name or one past VOLUME_NAME_MAX.
+    #[test]
+    fn an_add_volume_reads_back_as_built_and_refuses_the_rest()
+    {
+        let longest = [b'a'; VOLUME_NAME_MAX];
+        for name in [b"m".as_slice(), b"media", &longest]
+        {
+            let msg = IpcMessage {
+                badge: VOLUME_PLACER_BADGE,
+                ..add_volume_message(name, 9).unwrap()
+            };
+            assert!(add_volume_reads(&msg, Ok((name, 9))));
+        }
+        assert!(add_volume_message(b"", 9).is_none());
+        assert!(add_volume_message(&[b'a'; VOLUME_NAME_MAX + 1], 9).is_none());
+        let built = add_volume_message(b"media", 9).unwrap();
+        let invalid = Err(viewd_errors::INVALID_ARGUMENT);
+        let refused = |words: &[u64]| {
+            let mut msg = IpcMessage::builder(ADD_VOLUME).words(0, words).build();
+            msg.replace_caps(&[9]);
+            msg.badge = VOLUME_PLACER_BADGE;
+            add_volume_reads(&msg, invalid)
+        };
+        let words = built.words();
+        assert!(refused(&[words[0], words[1], 0]));
+        assert!(refused(&[words[0], words[1] | (1 << 56)]));
+        assert!(refused(&[9, words[1]]));
+        assert!(refused(&[0, words[1]]));
+        assert!(refused(&[VOLUME_NAME_MAX as u64 + 1, words[1]]));
+    }
+
     /// The [`REFERRALS`] request `msg` reads on the leader's resolver.
     fn referrals_read(msg: &IpcMessage) -> Result<ReferralsRequest, u64>
     {
@@ -2406,8 +2652,8 @@ mod tests
     {
         let answer = ReferralAnswer {
             ticket: 5,
-            read_write: REFERRED_FILES,
-            read_only: REFERRED_WHOLE | REFERRED_TEMP,
+            read_write: REFERRED_FILES | (1 << (REFERRED_VOLUMES_SHIFT + 2)),
+            read_only: REFERRED_WHOLE | REFERRED_TEMP | (1 << REFERRED_VOLUMES_SHIFT),
             identifier: b"org.example.app",
             entry: b"main",
         };
@@ -2429,6 +2675,10 @@ mod tests
             },
             ReferralAnswer {
                 read_write: REFERRED_ALL + 1,
+                ..answer
+            },
+            ReferralAnswer {
+                read_only: 1 << (REFERRED_VOLUMES_SHIFT as usize + VOLUMES_MAX),
                 ..answer
             },
             ReferralAnswer {

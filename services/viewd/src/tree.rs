@@ -14,19 +14,22 @@
 //! `state` and `cache`, and the groups from the owner root, each made on
 //! first use (`viewd_compose::container_path`, `group_path`), `/temp`,
 //! `/runtime` and `/scratch` to the roots of the tmpfs trees
-//! (`crate::tmpfs`), and an app's entry to the root of its app tree, served
-//! from its store directory (`crate::apps`). An entry's
-//! cap is walked to when a walk first reaches it, outside every lock, and
-//! held until a forward to it fails as stale, when it is dropped and walked
-//! to again.
+//! (`crate::tmpfs`), an app's entry to the root of its app tree, served
+//! from its store directory (`crate::apps`), and a volume of `/volumes` to
+//! the root placed for it (`crate::volumes`). An entry's cap is walked to
+//! when a walk first reaches it, outside every lock, and held until a
+//! forward to it fails as stale, when it is dropped and walked to again. A
+//! volume's root is held from its placement for the session's life: no walk
+//! reaches it again, so a forward to it that fails as stale fails the walk.
 //!
 //! A launch view (`crate::launch`) is served on the same endpoint: a node
 //! id is a view's serial, 0 for the session view, above the node in it
 //! ([`NODE_BITS`]). A launch view's root lists only what its grant holds,
 //! each entry at its session path and on the same node or forwarded cap as
 //! in the session view, its rights narrowed to read-only where the grant
-//! holds it so; `/apps` lists the child's own apps unless `/apps` is
-//! granted, `/settings` lists `common` when granted and the app's own when
+//! holds it so; `/volumes` is listed when the grant holds a volume, and
+//! lists those it holds; `/apps` lists the child's own apps unless `/apps`
+//! is granted, `/settings` lists `common` when granted and the app's own when
 //! its entry declares `settings`, and `/tmp` is `/temp` at a second name.
 //! A view's own app (`crate::launch::Owned`, the leader's in the session
 //! view) gives it `/self`, whose `bundle`, `settings`, `state` and `cache`
@@ -41,10 +44,10 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ipc::IpcMessage;
 use ipc::gate::gate;
 use ipc::serve::{Reply, next_request};
 use ipc::viewd_labels::{self as vl, Endpoint};
+use ipc::{IpcMessage, viewd_errors};
 use namespace_protocol::rights::{EXEC, LOOKUP, MUTATE_DIR, READ, READDIR, STAT, WRITE};
 use namespace_protocol::{
     EntryName, EntryTarget, EntryView, MemoryReply, NamespaceBackend, NamespaceRights, NodeId,
@@ -88,6 +91,8 @@ const CONTAINERS: u64 = 4;
 const GROUPS: u64 = 5;
 /// The node of `/self`.
 const SELF: u64 = 6;
+/// The node of `/volumes`.
+const VOLUMES: u64 = 7;
 /// The node of the first name of `/commands`; name `j` is node
 /// `COMMAND_BASE + j`.
 const COMMAND_BASE: u64 = 0x1000;
@@ -141,6 +146,9 @@ enum Target
     /// `/groups/<group>` of the group at this index in the session's
     /// table.
     Group(usize),
+    /// `/volumes/<name>` of the session's volume at this index, whose root
+    /// the session's table of volumes holds.
+    Volume(usize),
 }
 
 /// A name of a view's root.
@@ -155,6 +163,8 @@ enum Root
     Programs,
     Temp,
     Runtime,
+    /// `/volumes`, the session's volumes.
+    Volumes,
     Scratch,
     /// `/tmp`, `/temp` at a second name, in a launch view alone.
     Tmp,
@@ -165,7 +175,7 @@ enum Root
 }
 
 /// The names of a view's root, in the order it lists them.
-const ROOTS: [(&[u8], Root); 13] = [
+const ROOTS: [(&[u8], Root); 14] = [
     (b"apps", Root::Apps),
     (b"commands", Root::Commands),
     (b"files", Root::Files),
@@ -176,6 +186,7 @@ const ROOTS: [(&[u8], Root); 13] = [
     (b"programs", Root::Programs),
     (b"temp", Root::Temp),
     (b"runtime", Root::Runtime),
+    (b"volumes", Root::Volumes),
     (b"scratch", Root::Scratch),
     (b"tmp", Root::Tmp),
     (b"self", Root::OwnSelf),
@@ -254,12 +265,29 @@ impl Scope<'_>
                     Root::Temp => holdings.access(Entry::Temp),
                     Root::Runtime => holdings.access(Entry::Runtime),
                     Root::Tmp if served.grant.tmp => holdings.access(Entry::Temp),
+                    Root::Volumes => match holdings.volumes()
+                    {
+                        (0, 0) => None,
+                        (0, _) => Some(Access::ReadOnly),
+                        _ => Some(Access::ReadWrite),
+                    },
                     Root::Scratch | Root::Tmp | Root::Containers | Root::Groups | Root::OwnSelf =>
                     {
                         None
                     }
                 }
             }
+        }
+    }
+
+    /// How the view holds the session's volume at `index`: the session
+    /// view holds every volume, read-write.
+    fn volume(&self, index: usize) -> Option<Access>
+    {
+        match self
+        {
+            Self::Session(_) => Some(Access::ReadWrite),
+            Self::Launch(served) => served.grant.holdings.volume(index),
         }
     }
 
@@ -319,8 +347,16 @@ impl Drop for Held
     }
 }
 
+/// A volume of the session: its name under `/volumes` and its root, held
+/// for the session's life.
+struct Volume
+{
+    name: Vec<u8>,
+    root: Arc<Held>,
+}
+
 /// The view of one session, read-only after `INIT` apart from the
-/// forwarded entries' caps.
+/// forwarded entries' caps and the volumes placed.
 pub(crate) struct Viewd
 {
     view: View,
@@ -339,6 +375,9 @@ pub(crate) struct Viewd
     apps: &'static Apps,
     /// The forwarded entries' caps walked to so far.
     forwards: Mutex<Vec<Arc<Held>>>,
+    /// The session's volumes, in the order they were placed, each at its
+    /// index for the session's life; at most `viewd_labels::VOLUMES_MAX`.
+    volumes: Mutex<Vec<Volume>>,
     /// The jobs and launch views.
     launches: Launches,
 }
@@ -365,6 +404,7 @@ impl Viewd
             tmpfs,
             apps,
             forwards: Mutex::new(Vec::new()),
+            volumes: Mutex::new(Vec::new()),
             launches: Launches::new(),
         }
     }
@@ -389,6 +429,83 @@ impl Viewd
     pub(crate) fn session_holdings(&self) -> Holdings
     {
         Holdings::session(self.session())
+    }
+
+    /// The index of the session's volume `name`, when one is placed.
+    pub(crate) fn volume_index(&self, name: &[u8]) -> Option<usize>
+    {
+        self.volumes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .position(|volume| volume.name == name)
+    }
+
+    /// How many volumes the session holds.
+    pub(crate) fn volumes_placed(&self) -> usize
+    {
+        self.volumes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Place `root` as the session's volume `name`, for the session's life.
+    ///
+    /// # Errors
+    ///
+    /// `ALREADY_PLACED` for a name the session holds and `LIMIT` past
+    /// `VOLUMES_MAX`; `root` is deleted on both.
+    pub(crate) fn place_volume(&self, name: &[u8], root: u64) -> Result<(), u64>
+    {
+        let mut volumes = self.volumes.lock().unwrap_or_else(PoisonError::into_inner);
+        let placed = if volumes.iter().any(|volume| volume.name == name)
+        {
+            Err(viewd_errors::ALREADY_PLACED)
+        }
+        else if volumes.len() >= vl::VOLUMES_MAX
+        {
+            Err(viewd_errors::LIMIT)
+        }
+        else
+        {
+            let target = Target::Volume(volumes.len());
+            volumes.push(Volume {
+                name: name.to_vec(),
+                root: Arc::new(Held { target, cap: root }),
+            });
+            Ok(())
+        };
+        drop(volumes);
+        if placed.is_err()
+        {
+            let _ = syscall::cap_delete(root);
+        }
+        placed
+    }
+
+    /// The root of the session's volume at `index`, when one is placed.
+    fn volume_root(&self, index: usize) -> Option<Arc<Held>>
+    {
+        self.volumes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(index)
+            .map(|volume| Arc::clone(&volume.root))
+    }
+
+    /// The name of the `nth` volume the view `scope` holds, in the order
+    /// they were placed.
+    fn volume_listed(&self, scope: &Scope<'_>, nth: usize) -> Option<Vec<u8>>
+    {
+        self.volumes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .enumerate()
+            .filter(|&(index, _)| scope.volume(index).is_some())
+            .nth(nth)
+            .map(|(_, volume)| volume.name.clone())
     }
 
     /// A node cap on the root of the launch view `serial`, minted on the
@@ -462,6 +579,7 @@ impl Viewd
                 | Root::Commands
                 | Root::Temp
                 | Root::Runtime
+                | Root::Volumes
                 | Root::Scratch
                 | Root::Containers
                 | Root::Groups
@@ -499,7 +617,8 @@ impl Viewd
     }
 
     /// Drop the held cap `cap` from the table: the next walk that reaches its
-    /// entry walks to it again.
+    /// entry walks to it again. A volume's root is not in the table, and
+    /// stays.
     fn forget(&self, cap: u64)
     {
         self.forwards
@@ -510,7 +629,8 @@ impl Viewd
 
     /// Walk to `target`'s directory: a tmpfs tree's is its root, a node cap
     /// minted on the tmpfs endpoint, and an app's the root of its app tree, a
-    /// node cap minted on the apps endpoint.
+    /// node cap minted on the apps endpoint. A volume is not walked to: its
+    /// root is the one placed ([`Tree::forwarded`]).
     fn walk_to(&self, target: Target, ipc_buf: *mut u64) -> Result<u64, Unreached>
     {
         let root = std::os::seraph::root_dir_cap();
@@ -521,6 +641,7 @@ impl Viewd
             Target::Runtime => tree(RUNTIME),
             Target::Scratch => tree(SCRATCH),
             Target::App(index) => self.apps.root(index, READ_ONLY).ok_or(Unreached::Absent),
+            Target::Volume(_) => Err(Unreached::Absent),
             Target::System => walk::directory(root, SYSTEM_PATH, READ_ONLY, ipc_buf),
             Target::Programs => walk::directory(root, PROGRAMS_PATH, READ_ONLY, ipc_buf),
             Target::Files =>
@@ -659,10 +780,14 @@ struct Tree<'v>
 impl Tree<'_>
 {
     /// The forwarded entry of `target`, walked to when no cap is held for
-    /// it.
+    /// it; a volume's, its placed root.
     fn forwarded(&mut self, target: Target, rights: NamespaceRights) -> Result<EntryView, NsError>
     {
-        let held = if let Some(held) = self.viewd.held(target)
+        let held = if let Target::Volume(index) = target
+        {
+            self.viewd.volume_root(index).ok_or(NsError::NotFound)?
+        }
+        else if let Some(held) = self.viewd.held(target)
         {
             held
         }
@@ -732,8 +857,8 @@ impl Tree<'_>
             return Err(NsError::NotFound);
         };
         // A walk narrows each step by its parent's rights, so `/apps`,
-        // `/settings`, `/containers`, `/groups` and `/self` carry their
-        // entries' rights. The request gate admits
+        // `/settings`, `/containers`, `/groups`, `/self` and `/volumes`
+        // carry their entries' rights. The request gate admits
         // only walks, stats and listings, so the rights past those reach
         // nothing on viewd's own nodes.
         let rights = |base| narrowed(base, access);
@@ -750,6 +875,7 @@ impl Tree<'_>
             Root::Programs => self.forwarded(Target::Programs, READ_ONLY),
             Root::Temp | Root::Tmp => self.forwarded(Target::Temp, rights(READ_WRITE)),
             Root::Runtime => self.forwarded(Target::Runtime, rights(READ_WRITE)),
+            Root::Volumes => Self::local(view, VOLUMES, NodeKind::Dir, rights(READ_WRITE)),
             Root::Scratch => self.forwarded(Target::Scratch, READ_WRITE),
         }
     }
@@ -766,6 +892,7 @@ impl Tree<'_>
             CONTAINERS => Root::Containers,
             GROUPS => Root::Groups,
             SELF => Root::OwnSelf,
+            VOLUMES => Root::Volumes,
             _ => return false,
         };
         self.viewd
@@ -871,6 +998,12 @@ impl NamespaceBackend for Tree<'_>
                 Some(group) => self.forwarded(Target::Group(group), READ_WRITE),
                 None => Err(NsError::NotFound),
             },
+            VOLUMES =>
+            {
+                let index = viewd.volume_index(name).ok_or(NsError::NotFound)?;
+                let access = scope.volume(index).ok_or(NsError::NotFound)?;
+                self.forwarded(Target::Volume(index), narrowed(READ_WRITE, access))
+            }
             SELF =>
             {
                 let app = scope.owned().ok_or(NsError::NotFound)?.app;
@@ -964,6 +1097,10 @@ impl NamespaceBackend for Tree<'_>
                 scope.self_names().nth(index).map(Cow::Borrowed),
                 NodeKind::Dir,
             ),
+            VOLUMES => (
+                viewd.volume_listed(&scope, index).map(Cow::Owned),
+                NodeKind::Dir,
+            ),
             _ => return Err(NsError::NotADirectory),
         };
         match name
@@ -985,7 +1122,7 @@ impl NamespaceBackend for Tree<'_>
         let (scope, node) = self.viewd.scope(node).ok_or(NsError::NotFound)?;
         let kind = match node
         {
-            0 | APPS | COMMANDS | SETTINGS | CONTAINERS | GROUPS | SELF
+            0 | APPS | COMMANDS | SETTINGS | CONTAINERS | GROUPS | SELF | VOLUMES
                 if self.holds_dir(&scope, node) =>
             {
                 NodeKind::Dir

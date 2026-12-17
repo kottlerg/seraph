@@ -93,11 +93,12 @@ only interface through which a person starts a program:
   charge-only handles of the session-scratch node and the jobs node, the profile's sets and its view
   settings ([services/viewd/README.md](../services/viewd/README.md)). It composes the session view,
   `/apps`, `/commands`, `/files` and `/settings`, its in-memory `/temp`, `/runtime` and the leader's
-  `/scratch`, a read-only `/programs` for a leader that is a program, and a read-only `/system` when
-  the profile sets `view_system`; sessiond installs the view's root as the leader's before the
-  start, and the leader receives the view service's resolver by name (`viewd.resolver`), which
-  carries the right to start jobs and to read and refuse the launches they refer to it. The view
-  service's death hangs up its session (§ Session end).
+  `/scratch`, `/volumes`, a read-only `/programs` for a leader that is a program, and a read-only
+  `/system` when the profile sets `view_system`; sessiond installs the view's root as the leader's
+  before the start, and the leader receives the view service's resolver by name (`viewd.resolver`),
+  which carries the right to start jobs, to read and refuse the launches they refer to it, and to
+  mint a volume placer, which places a root under `/volumes`. The view service's death hangs up its
+  session (§ Session end).
 - Where image policy admits provisioning statements, each session's process tree is given the
   machine roots of the statement under `/data/machine/config/`, and its view service composes the
   machine set after the profile's sets (§ The machine scope).

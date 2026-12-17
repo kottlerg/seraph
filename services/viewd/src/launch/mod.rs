@@ -523,8 +523,9 @@ pub(crate) fn job_badge(
 ) -> Result<IpcMessage, u64>
 {
     let paths = vl::decode_paths(admitted)?;
-    let ceiling =
-        compose::ceiling(paths.iter(), &viewd.session_holdings()).map_err(|r| refusal_code(&r))?;
+    let volume = |name: &[u8]| viewd.volume_index(name);
+    let ceiling = compose::ceiling(paths.iter(), &viewd.session_holdings(), &volume)
+        .map_err(|r| refusal_code(&r))?;
     let copy = viewd.launches().make_job(request, ceiling)?;
     Ok(IpcMessage::builder(viewd_errors::SUCCESS).cap(copy).build())
 }
@@ -755,6 +756,40 @@ struct Stated<'a>
     groups: Vec<&'a [u8]>,
 }
 
+/// The grant of a child whose app is `identifier` and whose entry states
+/// `stated`, launched by `caller` naming `paths`: kept out of [`launch`],
+/// whose frame would otherwise hold the composition's beside the install's.
+///
+/// # Errors
+///
+/// The code of the first path's `compose::Refusal`.
+#[inline(never)]
+fn composed<'a>(
+    viewd: &Viewd,
+    caller: &Caller,
+    stated: &Stated<'_>,
+    identifier: &[u8],
+    paths: &vl::Paths<'a>,
+) -> Result<compose::Composed<'a>, u64>
+{
+    let asked = Launched {
+        identifier,
+        asks: &stated.asks,
+        declares: stated.declares,
+        tmp: stated.tmp,
+    };
+    let holds_app = |identifier: &[u8]| caller.holds_app(viewd, identifier);
+    let volume = |name: &[u8]| viewd.volume_index(name);
+    let from = Launcher {
+        session: viewd.session(),
+        holdings: &caller.holdings,
+        holds_app: &holds_app,
+        volume: &volume,
+        ceiling: &caller.ceiling,
+    };
+    compose::grant(asked, paths.iter(), from).map_err(|r| refusal_code(&r))
+}
+
 /// The launch of `launcher`'s child on the job badge `admitted` carries,
 /// its badges minted on `request`.
 fn launch(
@@ -789,21 +824,13 @@ fn launch(
     {
         return Err(viewd_errors::LEADER_ONLY);
     }
-    let asked = Launched {
-        identifier: &identity.identifier,
-        asks: &stated.asks,
-        declares: stated.declares,
-        tmp: stated.tmp,
-    };
-    let holds_app = |identifier: &[u8]| caller.holds_app(viewd, identifier);
-    let from = Launcher {
-        session: viewd.session(),
-        holdings: &caller.holdings,
-        holds_app: &holds_app,
-        ceiling: &caller.ceiling,
-    };
-    let composed =
-        compose::grant(asked, request_read.paths.iter(), from).map_err(|r| refusal_code(&r))?;
+    let composed = composed(
+        viewd,
+        &caller,
+        &stated,
+        &identity.identifier,
+        &request_read.paths,
+    )?;
     // A launch naming an entry beyond the ceiling installs nothing and
     // holds nothing of the caller's: the leader answers its ticket.
     if !composed.referred.is_empty()
@@ -889,10 +916,12 @@ pub(crate) fn referrals(viewd: &Viewd, admitted: &Admitted<'_, ViewOp>) -> Resul
     {
         vl::ReferralsRequest::Next { after } =>
         {
+            // Read before the launches' lock, never held with the volumes'.
+            let placed = viewd.volumes_placed();
             let mut state = records.state();
             let (found, released) = state.referrals.next(after, now_ms());
             let reply = found.and_then(|ticket| {
-                let (read_write, read_only) = masks(&ticket.referred);
+                let (read_write, read_only) = masks(&ticket.referred, placed);
                 vl::ReferralAnswer {
                     ticket: ticket.serial,
                     read_write,
@@ -1007,8 +1036,10 @@ fn is_signal(cap: u64) -> bool
     })
 }
 
-/// The read-write and read-only `REFERRED_*` masks of `referred`.
-fn masks(referred: &Holdings) -> (u64, u64)
+/// The read-write and read-only `REFERRED_*` masks of `referred`, of a
+/// session holding `placed` volumes: a volume's bit is
+/// `REFERRED_VOLUMES_SHIFT` above its index, set only for one placed.
+fn masks(referred: &Holdings, placed: usize) -> (u64, u64)
 {
     let mut masks = (0, 0);
     let mut put = |bit: u64, access: Option<Access>| match access
@@ -1023,8 +1054,16 @@ fn masks(referred: &Holdings) -> (u64, u64)
     {
         put(referred_bit(entry), referred.access(entry));
     }
+    let placed = placed.min(vl::VOLUMES_MAX);
+    let held = (1u64 << placed).wrapping_sub(1);
+    let (read_write, read_only) = referred.volumes();
+    masks.0 |= (read_write & held) << vl::REFERRED_VOLUMES_SHIFT;
+    masks.1 |= (read_only & held) << vl::REFERRED_VOLUMES_SHIFT;
     masks
 }
+
+// A volume's `REFERRED_*` bit lies within the mask `Holdings` keeps it in.
+const _: () = assert!(vl::VOLUMES_MAX <= compose::VOLUMES_HELD_MAX);
 
 /// The `REFERRED_*` bit of `entry`.
 const fn referred_bit(entry: Entry) -> u64

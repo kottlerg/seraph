@@ -87,17 +87,21 @@ granted when, checked in this order:
 - it names an entry a launch grants, or the launch is refused `INVALID_ARGUMENT`;
 - the launcher's view holds it, or `NOT_IN_VIEW`;
 - an ask of the launched entry covers it, or `NOT_ASKED`: an entry's own ask (`files`,
-  `commands`, `home` for `/settings/common`, `temp`, `runtime`) read-write, `namespace`
-  every entry read-write, `namespace:read` every entry read-only;
+  `commands`, `home` for `/settings/common`, `temp`, `runtime`, `volume:<name>` for
+  `/volumes/<name>`) read-write, `namespace` every entry read-write, `namespace:read` every
+  entry read-only;
 - the job's ceiling holds it, or it is referred to the leader (§ Referrals).
 
 Each entry is granted at the narrowest of the launcher's access, the ask's and the ceiling's, and
 `/` grants every entry the launcher holds within the ceiling. An entry beyond the ceiling is
 referred at the narrower of the launcher's access and the ask's, and `/` beyond it refers the whole
-namespace and every entry the launcher holds. A refusal of any path the launch names comes before
-its referral, so a referred launch is one the leader's consent alone would let through. Until the
-session's default rules exist ([#2155](https://github.com/kottlerg/seraph/issues/2155)), every named
-ask within the ceiling is granted: no rule withholds one and none is referred. `/tmp` is held when
+namespace and every entry the launcher holds. A volume is held by its placement index: a ceiling and
+a grant hold each of the session's volumes apart, `/` all of them, and a referral names each by
+its bit (`REFERRED_VOLUMES_SHIFT` plus its index, [ipc-interface.md](ipc-interface.md) § Label 7).
+A refusal of any path the launch names comes before its referral, so a referred launch is one the
+leader's consent alone would let through. Until the session's default rules exist
+([#2155](https://github.com/kottlerg/seraph/issues/2155)), every named ask within the ceiling is
+granted: no rule withholds one and none is referred. `/tmp` is held when
 `/temp` is granted and the entry's `compat` declares `tmp`. A launch view holds no `/scratch`.
 
 `/apps/<identifier>` passes that app's tree down the job, read-only, whatever the ceiling, when the
@@ -190,6 +194,8 @@ its nodes are those of the session view at the same paths, under the view's seri
 - **`/self`.** It lists `bundle`, the app's tree, then `settings`, `state` and `cache` as the
   entry declares them: the same nodes as `/apps/<own id>`, `/settings/<own id>` and
   `/containers/<own id>/state` and `/cache`.
+- **`/volumes`.** It lists the volumes granted, by `volume:<name>` or a whole-namespace grant, in
+  the session view's order, and is absent when none is.
 - **`/tmp`.** It is `/temp` at a second name.
 
 The declarations hold only in a session with owner storage; a session without it holds no
@@ -214,7 +220,8 @@ bind posts: a serial is never reused.
 
 A freed job's or view's tickets are released, their signals deleted unsent. Each freed job's and
 view's badge original is revoked, then deleted. The jobs and views sit under
-one lock, held for a lookup or a change and never across a call.
+one lock, held for a lookup or a change, never across a call, and never with the volumes' lock
+([view.md](view.md) § Threads).
 
 ---
 

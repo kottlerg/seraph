@@ -27,8 +27,8 @@ use objsig::app::listing::Location;
 use std::os::seraph::{namespace_lookup_dir, root_dir_cap, startup_info};
 use svctest_fixtures::statements::{self as fixture, MACHINE_APP, MACHINE_ENTRY};
 
-use super::app_create::{Launch, Reply, create_app_at, hex, run};
-use super::app_read::{App, AppFile, DIRECTORY_RIGHTS, directory_path};
+use super::app_create::{Creator, Launch, Reply, create_app_at, hex, run_in_view};
+use super::app_read::{App, AppFile, DIRECTORY_RIGHTS};
 use super::app_view::{View, Views};
 use super::node_handle::{call, expect, handle_copy, handle_of, release_refused};
 use crate::bootstrap::Caps;
@@ -306,12 +306,30 @@ pub(super) fn trust_extend(target: u64, handle: u64, charge: u64) -> IpcMessage
 /// `args`.
 fn create_machine(endpoint: u64, machine: &App, args: &[&str]) -> Reply
 {
+    create_machine_with(endpoint, machine, None, args)
+}
+
+/// [`create_machine`], with `creator`, when given, the child's creator
+/// endpoint.
+fn create_machine_with(
+    endpoint: u64,
+    machine: &App,
+    creator: Option<&Creator>,
+    args: &[&str],
+) -> Reply
+{
     let launch = Launch {
         app: *machine,
         identifier: MACHINE_APP,
         entry: MACHINE_ENTRY,
     };
-    create_app_at(endpoint, machine, &launch.target(), (0, None, None), args)
+    create_app_at(
+        endpoint,
+        machine,
+        &launch.target(),
+        (0, None, creator),
+        args,
+    )
 }
 
 /// Assert the create `reply` (`what`) was refused `want`.
@@ -461,14 +479,12 @@ fn create_in_tree(views: Views, launcher: u64, tree: u64, machine: &App)
             what,
         );
     }
-    let directory = directory_path(machine);
     let pin = hex(&machine.pin);
     let seal_hash = hex(&machine.seal_hash);
     let started = procmgr_errors::SUCCESS.to_string();
     let args = [
         "app",
         "create",
-        directory.as_str(),
         pin.as_str(),
         seal_hash.as_str(),
         MACHINE_APP,
@@ -479,10 +495,12 @@ fn create_in_tree(views: Views, launcher: u64, tree: u64, machine: &App)
         MACHINE_APP,
         MACHINE_ENTRY,
     ];
-    run(
+    let creator = Creator::granting();
+    run_in_view(
         views,
-        &create_machine(tree, machine, &args),
+        &create_machine_with(tree, machine, Some(&creator), &args),
         "the machine app created on a tree creator, creating it again",
         View::Creating(machine),
+        Some((&creator, &[machine])),
     );
 }

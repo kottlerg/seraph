@@ -1031,8 +1031,10 @@ servers of a session's endpoints execute as built.
   app leader and installs its view itself, through an installer it mints over the leader on its
   session creator and deletes after the commit, so it holds the originals of what it grants the
   leader, its own named entries and the session's resolver
-  ([services/sessiond/README.md](../services/sessiond/README.md)); svctest creates app children
-  through its `session-launcher` fixture, which installs each child's view.
+  ([services/sessiond/README.md](../services/sessiond/README.md)); svctest creates the app
+  children it starts through the leader of a session of its own, whose view service launches each,
+  and its `session-launcher` fixture, a holder of a session creator of its own, installs the views
+  of the few children its checks of that kind create.
 - Views under the rules of [namespace-model.md](namespace-model.md) § Views: an entry not granted is
   absent and answers not found; the view service composes each granted entry from its own session
   namespace by path, never from a capability a caller hands it; only `/apps/<identifier>` trees pass

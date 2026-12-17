@@ -9,13 +9,13 @@ the shell on a services-layer image.
 
 sessiond starts a session's leader as its profile's `leader` line names it and passes it no
 argument. A services-layer image holds no program, so every profile of the services layer
-(`rootfs/system/config/sessiond/tests/`, which its staging puts over the image's) names this
-fixture as a program, `leader = program /system/tests/fixtures/programs/leader`, but
-`app-leader`, which names the hidden entry `leader` of the fixtures set's app `test.seraph.leader`,
-whose executable is this fixture's (`xtask/src/apps/test_sets.rs`); it speaks the
-protocol svctest's `sessiond_operator` and `oom_policy` phases drive. It is its own binary because
-the services layer has no `/programs/shell`. It installs at
-`/system/tests/fixtures/programs/leader`.
+(`rootfs/system/config/sessiond/tests/`, which its staging puts over the image's) names this fixture
+as a program, `leader = program /system/tests/fixtures/programs/leader`, but `app-leader`, which
+names the hidden entry `leader` of the fixtures set's app `test.seraph.leader`, whose executable is
+this fixture's (`xtask/src/apps/test_sets.rs`) and whose entry declares `storage` and `settings`, so
+its session view holds its `/self`, its container and its group; it speaks the protocol svctest's
+`sessiond_operator` and `oom_policy` phases drive. It is its own binary because the services layer
+has no `/programs/shell`. It installs at `/system/tests/fixtures/programs/leader`.
 
 A leader given no stdin, that of a session sessiond starts at boot, which no interface hands
 streams, parks for good: its session lasts until sessiond or a stop source ends it. A leader whose

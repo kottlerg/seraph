@@ -42,7 +42,7 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 | Part | Issue |
 |---|---|
-| The declarations, `/self`, containers and groups, a launched job's own `/scratch`, the working directory and passed trees, the service-thread shares and the forward limits (§ Asks and declarations, § Base environment, § Launching) | #2144 |
+| A launched job's own `/scratch` and a working directory under it, same-app children under their creator's view, the service-thread shares and the forward limits (§ Base environment, § Launching) | #2144 |
 | Referred asks (§ Grants) | #2145 |
 | The machine set (§ Stores and sets) | #2147 |
 | The profile rule `trust =` (§ Discovery) | #2148 |
@@ -109,9 +109,13 @@ it to the session's view service (`ADOPT_LEADER`), which installs the view of ea
 leader's jobs launch (`LAUNCH_VIEW`): it reads the child's identity and its manifest under the
 recorded seal, composes the view from the session view by path, within the job's ceiling and the
 launcher's view, and grants each named ask of the entry's manifest, since no rule withholds one
-until [#2155](https://github.com/kottlerg/seraph/issues/2155). An entry not granted is absent. A
-launched child receives a job badge as `viewd.job` to launch into its job
-([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)).
+until [#2155](https://github.com/kottlerg/seraph/issues/2155). An entry not granted is absent. The
+child holds its app's own storage as its entry declares it (§ Asks and declarations), `/self`, the
+`/apps` trees its launcher passes from its own view, and the working directory the launch names when
+its view holds it. A launched child receives a job badge as `viewd.job` to launch into its job
+([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)). An app leader holds its own
+storage, `/self` and groups in the session view, which the view service reads from procmgr's record
+of the leader ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § The tree).
 
 ---
 
@@ -178,7 +182,9 @@ its tree is served as every app's is. The mark is used for presentation only.
 **Groups.** A group is a name of at most 255 bytes that lies under the longest non-empty
 identifier prefix of the chain that signed the seal. The apps of one root pin that name a group
 share that group's storage (`/groups/<group name>`,
-[Filesystem Layout](filesystem-layout.md) § Session view).
+[Filesystem Layout](filesystem-layout.md) § Session view). A process holds the groups of its own app
+when its entry declares `storage`, the group's shared persistent storage beside its container, and
+never another app's groups.
 
 ---
 
@@ -282,7 +288,9 @@ it verified. procmgr decodes no manifest.
 ever hold; no rule refuses them, and they are not asks:
 
 - `storage`: the app's container for the session's instance, `/containers/<own id>/state` and
-  `/cache`, at `/self/state` and `/self/cache` too.
+  `/cache`, at `/self/state` and `/self/cache` too, and the app's groups (§ Apps). The instance
+  is the session's profile's name, so an app has one container per profile of an owner
+  ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § The tree).
 - `settings`: the app's own settings, `/settings/<own id>`, at `/self/settings` too.
 
 **Asks** name entries of the session namespace

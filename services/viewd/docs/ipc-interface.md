@@ -52,7 +52,7 @@ unbadged original, is refused `WrongKind` the same way.
 | `RESOLVE_APP` (3) | 2 | 4 to `RESOLVE_APP_MAX_WORDS` | 0 |
 | `JOB_BADGE` (4) | 2, `RESOLVER_RIGHT_JOBS` | 1 to `PATHS_MAX_WORDS` | 0 |
 | `LAUNCH_VIEW` (5) | 3, `JOB_RIGHT_LAUNCH` | 1 to `PATHS_MAX_WORDS` | 1 |
-| `ADOPT_LEADER` (6) | 1 | 0 | 1 |
+| `ADOPT_LEADER` (6) | 1 | 2 to `ADOPT_MAX_WORDS` | 1 or 2 |
 
 The tmpfs endpoint checks each request against the fs-driver protocol's table,
 `namespace_protocol::driver::TABLE`, and answers a refusal `REQUEST_REFUSED` the same way
@@ -180,11 +180,12 @@ grant, and takes the job's badge, with which it launches the job's first process
 | Word | Content |
 |---|---|
 | `data[0]` | The count of paths, 0 to `PATHS_MAX` (9) |
-| `data[1]` on | One name block per path: its length, 1 to `SESSION_PATH_MAX` (32) bytes, then its bytes, zero-padded to a whole word; no word after the last |
+| `data[1]` on | One name block per path: its length, 1 to `SESSION_PATH_MAX` (261) bytes, then its bytes, zero-padded to a whole word; no word after the last. The blocks together fit the message (`PATHS_MAX_WORDS`) |
 
-A path is `/`, the whole view, or one of the session paths a launch grants: `/apps`,
+A path is `/`, the whole view, or one of the root entries a launch grants: `/apps`,
 `/commands`, `/files`, `/settings/common`, `/system`, `/programs`, `/temp` and `/runtime`.
-Each must be held by the leader's view.
+Each must be held by the leader's view. An app's tree and an app's own storage are no part of a
+ceiling: a tree passes down a job whatever its ceiling, and own storage is held by declaration.
 
 Reply `SUCCESS` with no word and cap[0] the job badge: a SEND on the request endpoint of kind
 `JOB` (3) carrying `JOB_RIGHT_LAUNCH` and `JOB_RIGHT_LEADER`, whose identity names the job and
@@ -193,7 +194,7 @@ job ends.
 
 | Code | Meaning |
 |---|---|
-| `INVALID_ARGUMENT` | The paths do not decode, or a path names no entry a launch grants |
+| `INVALID_ARGUMENT` | The paths do not decode, or a path names no root entry a launch grants |
 | `NOT_INIT` | No `INIT` has composed the view |
 | `NOT_IN_VIEW` | The leader's view does not hold a path |
 | `LIMIT` | The view service holds `JOBS_MAX` (16) jobs, or the session has spent its job serials |
@@ -210,26 +211,31 @@ holds as `viewd.job`, which launches into the same job.
 
 | Word | Content |
 |---|---|
-| `data[0]` on | The session paths of the entries the launch grants, as `JOB_BADGE`'s |
+| `data[0]` | The count of paths, 0 to `PATHS_MAX` (9), as `JOB_BADGE`'s; with `LAUNCH_CWD` (bit 32) set, a working directory follows the paths |
+| `data[1]` on | One name block per path, as `JOB_BADGE`'s; then, with `LAUNCH_CWD`, the working directory's name block, 1 to `CWD_PATH_MAX` (496) bytes |
 | cap[0] | The child's launcher handle, carrying `LAUNCHER_RIGHT_QUERY` and `LAUNCHER_RIGHT_OBSERVE`, with the Send and Grant rights, since `OBSERVE` moves a cap through it; the view service deletes it on every path |
 
 The view service has procmgr confirm on its installer that the launcher handle names a child
-`CREATE_FROM_APP` made in the leader's tree that has not started (an `INSTALL_VIEW` open that
-stages nothing, then its abort), so no call on the handle waits on a server the caller chose. It
-asks procmgr for the identity the child was created with (`QUERY_IDENTITY`), maps
-it to an app of the view, reads the app's manifest under the recorded seal (`READ_APP_FILE`) and
-checks it against the seal, and composes the grant: each path held by the launcher's view, asked
-by the launched entry, and within the job's ceiling. It installs the view on the child through the
-view installer sessiond handed it (`INSTALL_VIEW`): the launch view's root, the app's tree as the
-bundle, and a job badge naming the new view, without `JOB_RIGHT_LEADER`, as the granted entry
-`viewd.job`; and it observes the child, or for a job's first process its job, so the view, and at
-the job's end its badges, are freed.
+`CREATE_FROM_APP` made in the leader's tree that has not started (an `INSTALL_VIEW` open that stages
+nothing, then its abort), so no call on the handle waits on a server the caller chose. It asks
+procmgr for the identity the child was created with (`QUERY_IDENTITY`), maps it to an app of the
+view, reads the app's manifest under the recorded seal (`READ_APP_FILE`) and checks it against the
+seal, and composes the grant: each root entry held by the launcher's view, asked by the launched
+entry, and within the job's ceiling; each `/apps/<identifier>` the launcher's view holds, passed
+down the job; and the app's own storage its entry declares, which a path may name only as the
+child's own. It walks the working directory, when the launch names one, in the child's composed
+view. It installs the view on the child through the view installer sessiond handed it
+(`INSTALL_VIEW`): the launch view's root, the app's tree as the bundle, the working directory, and a
+job badge naming the new view, without `JOB_RIGHT_LEADER`, as the granted entry `viewd.job`; and it
+observes the child, or for a job's first process its job, so the view, and at the job's end its
+badges, are freed.
 
 Reply `SUCCESS` with no word and no cap: the view is installed, and the child may start.
 
 | Code | Meaning |
 |---|---|
-| `INVALID_ARGUMENT` | As for `JOB_BADGE` |
+| `INVALID_ARGUMENT` | The paths do not decode, a path names no entry a launch grants, or the working directory does not decode, is not absolute, or holds an empty, `.` or `..` component |
+| `CWD_REFUSED` | The working directory lies under `/self` |
 | `NOT_INIT` | No `INIT` has composed the view |
 | `NOT_ADOPTED` | sessiond has not handed the view service its installer (`ADOPT_LEADER`) |
 | `STALE_JOB` | The badge's job or launch view has ended |
@@ -237,12 +243,14 @@ Reply `SUCCESS` with no word and no cap: the view is installed, and the child ma
 | `NOT_ADMITTED` | The launcher handle lacks the Send or Grant right, procmgr does not confirm it as a child `CREATE_FROM_APP` made in the leader's tree that has not started and whose view no install holds or committed, procmgr recorded no app identity for the child, or no set row of the session maps the app or its interpreter |
 | `MANIFEST_REFUSED` | The app's seal in its store does not split or its hash is not the set row's, the manifest's read was refused, or it does not decode, disagrees with the seal, or states no such entry |
 | `LEADER_ONLY` | The entry's `callers` is `leader` and the badge lacks `JOB_RIGHT_LEADER` |
-| `NOT_IN_VIEW` | The launcher's view does not hold a path |
+| `NOT_IN_VIEW` | The launcher's view does not hold a path, an `/apps/<identifier>` among them |
+| `NOT_DECLARED` | A path names `/settings/<identifier>` or `/containers/<identifier>` that is not the launched app's own storage its entry declares, or the session holds no owner storage |
 | `NOT_ASKED` | No ask of the launched entry covers a path |
 | `BEYOND_CEILING` | The job's ceiling does not hold a path |
-| `LIMIT` | The view service holds `LAUNCH_VIEWS_MAX` (64) launch views, or the session has spent its view serials |
+| `CWD_ABSENT` | The child's composed view does not hold the working directory |
+| `LIMIT` | The view service holds `LAUNCH_VIEWS_MAX` (64) launch views, the session has spent its view serials, or the groups of the launched app do not fit the session's `GROUPS_HELD_MAX` (256) |
 | `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |
-| `IO_ERROR` | A call to procmgr or a read failed |
+| `IO_ERROR` | A call to procmgr or a read failed, or the walk to the working directory failed |
 | `OUT_OF_MEMORY` | A badge, a node cap or a copy could not be made, or the event queue was not made |
 
 ---
@@ -250,20 +258,32 @@ Reply `SUCCESS` with no word and no cap: the view is installed, and the child ma
 ## Label 6: `ADOPT_LEADER`
 
 Hand the view service the view installer over the session's leader, once: the authority with which
-`LAUNCH_VIEW` installs the views of the leader's descendants. sessiond mints it on its session
-creator (`MINT_VIEW_INSTALLER`) once the leader is made, and sends it on its SEND.
+`LAUNCH_VIEW` installs the views of the leader's descendants, with the session's instance and,
+for an app leader, the means to read its app. sessiond mints the installer on its session creator
+(`MINT_VIEW_INSTALLER`) once the leader is made, and sends it on its SEND.
 
 | Word | Content |
 |---|---|
-| — | No data word |
+| `data[0]` on | The instance: one name block, its length, 1 to `INSTANCE_MAX` (64) bytes, then its bytes; the profile's name ([view.md](view.md) § The tree) |
 | cap[0] | The view installer (`procmgr_labels::VIEW_INSTALLER`) |
+| cap[1] | An app leader's launcher handle, narrowed to `LAUNCHER_RIGHT_QUERY` alone; absent for a program leader |
 
-Reply `SUCCESS` with no word and no cap.
+With cap[1] the view service reads procmgr's record of the leader's app (`QUERY_IDENTITY`), never
+sessiond's word, maps it to an app of the view as a launch does, and reads the entry's manifest
+under the recorded seal: the session view then serves the leader its app's own storage as its entry
+declares it ([view.md](view.md) § The tree). A program leader holds none.
+
+Reply `SUCCESS` with no word and no cap. cap[1] is deleted on every path.
 
 | Code | Meaning |
 |---|---|
-| `NOT_INIT` | No `INIT` has composed the view; the cap is deleted |
-| `ALREADY_ADOPTED` | An installer was adopted already; the cap is deleted |
+| `INVALID_ARGUMENT` | The instance does not decode or is not of the entry-name form; the installer is deleted |
+| `NOT_INIT` | No `INIT` has composed the view; the installer is deleted |
+| `ALREADY_ADOPTED` | An installer was adopted already; the installer is deleted |
+| `NOT_ADMITTED` | procmgr recorded no app identity for the leader, or no set row of the session maps it; the installer is deleted |
+| `MANIFEST_REFUSED` | As for `LAUNCH_VIEW`; the installer is deleted |
+| `LIMIT` | The groups of the leader's app do not fit the session's `GROUPS_HELD_MAX` (256); the installer is deleted |
+| `IO_ERROR` | A call to procmgr or a read failed; the installer is deleted |
 
 ---
 

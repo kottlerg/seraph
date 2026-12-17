@@ -40,7 +40,7 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | The machine store and the machine set (§ The machine's tree) | #2147 |
 | `/programs` removed (§ Today, § Session view) | #2151 |
 | Spaces, and machine-profile and space owners found and recorded in the owner registry (§ Owners) | #2156 |
-| `/self`, a launched job's own `/scratch`, containers and groups (§ Session view, § Launch view) | #2144 |
+| A launched job's own `/scratch` (§ Session view, § Launch view) | #2144 |
 | `/volumes` (§ Session view) | #2145 |
 | The compatibility variables (§ Compatibility mapping) | #2152 |
 | `/unattended` (§ Owners, § Session view) | #2171 (v0.5.0) |
@@ -55,32 +55,33 @@ the table names the Issue that builds each part, and the PR that builds it remov
 
 ## Today
 
-The root filesystem holds `/system`, with `kernel` (the kernel and the bootloader), `services`
-(with `drivers/` and `fs/`), `apps` (the image store, empty), `config` (with the image set,
-`apps.set`, of no app) and `tests`, `/programs`, and `/data/machine`, as the image
-stages them ([Build System](build-system.md) § Build Output: the Sysroot). vfsd mounts the ESP at
-`/esp` and the boot disk's `SERAPH_DATA` partition at `/data/owners`, each best-effort, and
-`/data/owners` is an empty directory, never the root filesystem's, when the partition is absent
-([Storage](storage.md) § GPT Role-GUID Discovery). Logs are written under `/data/machine/log`,
-cores under `/data/machine/crash`, and a service whose recipe sets `state = yes` keeps its state
-in `/data/machine/state/<service>/`. A session's leader's root is its session view (§ Session view),
-which its view service composes: `/apps`, `/commands`, `/files` and `/settings`, `/temp`,
-`/runtime` and the leader's `/scratch`, a read-only `/programs` while the leader is a program,
-and a read-only `/system` for a profile that sets `view_system`
-([Session Supervision](session-supervision.md) § Today). `/temp`, `/runtime` and `/scratch` are
-trees in the view service's memory, charged to the session's nodes, as is the owner storage of a
-profile with `persist = none` (§ Owners;
-[services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md)). `/apps/<identifier>` is the
-app's tree, the files its seal lists, which the view service serves read-only from the app's store
+The root filesystem holds `/system`, with `kernel` (the kernel and the bootloader), `services` (with
+`drivers/` and `fs/`), `apps` (the image store, empty), `config` (with the image set, `apps.set`, of
+no app) and `tests`, `/programs`, and `/data/machine`, as the image stages them ([Build
+System](build-system.md) § Build Output: the Sysroot). vfsd mounts the ESP at `/esp` and the boot
+disk's `SERAPH_DATA` partition at `/data/owners`, each best-effort, and `/data/owners` is an empty
+directory, never the root filesystem's, when the partition is absent ([Storage](storage.md) § GPT
+Role-GUID Discovery). Logs are written under `/data/machine/log`, cores under `/data/machine/crash`,
+and a service whose recipe sets `state = yes` keeps its state in `/data/machine/state/<service>/`. A
+session's leader's root is its session view (§ Session view), which its view service composes:
+`/apps`, `/commands`, `/files` and `/settings`, `/temp`, `/runtime` and the leader's `/scratch`, a
+read-only `/programs` while the leader is a program, and a read-only `/system` for a profile that
+sets `view_system` ([Session Supervision](session-supervision.md) § Today); an app leader's holds
+its own `/self`, and its container and groups as its entry declares. `/temp`, `/runtime` and
+`/scratch` are trees in the view service's memory, charged to the session's nodes, as is the owner
+storage of a profile with `persist = none` (§ Owners;
+[services/viewd/docs/tmpfs.md](../services/viewd/docs/tmpfs.md)). `/apps/<identifier>` is the app's
+tree, the files its seal lists, which the view service serves read-only from the app's store
 directory, every block a reader reads checked against the seal first
 ([services/viewd/docs/apps.md](../services/viewd/docs/apps.md)). sessiond derives each image
 profile's owner and reads the owner registry at start, which no owner is recorded in yet. vfsd makes
 each such owner's directory, with `files/` and `settings/`, on the owner's first session, and
-sessiond holds its root and gives a copy to the session's view service, never to the leader
-(§ Owners). A launch view (§ Launch view) is composed for each child a leader's jobs launch, with
-`/apps`, `/settings` listing `common` alone, and `/tmp` as `/temp` at a second name, and no
-`/scratch`; no app exists outside the test sets of a services-layer or test image
-([Testing](testing.md) § Sysroot layout).
+sessiond holds its root and gives a copy to the session's view service, never to the leader (§
+Owners). A launch view (§ Launch view) is composed for each child a leader's jobs launch, with
+`/apps`, the entries granted, `/self`, the app's own settings, container and groups as its entry
+declares, the `/apps` trees its launcher passes, the working directory the launch names, and `/tmp`
+as `/temp` at a second name, and no `/scratch`; no app exists outside the test sets of a
+services-layer or test image ([Testing](testing.md) § Sysroot layout).
 
 | Today | Moves to | Issue |
 |---|---|---|
@@ -206,7 +207,7 @@ is absent from it: not listed, and a lookup of it answers not found
 | `/settings/<identifier>/` | an app's own settings | `settings/<root pin>/<identifier>/` |
 | `/settings/common/` | ported tools' dotfiles and XDG configuration | `settings/common/` |
 | `/containers/<identifier>/state/`, `/cache/` | an app's container for the session's instance | `containers/<root pin>/<identifier>/<instance>/` |
-| `/groups/<group name>/` | a group's shared storage | `groups/<root pin>/<group name>/` |
+| `/groups/<group name>/` | a group's shared storage, held by each process of an app of the root pin that names the group whose entry declares `storage`, and by no other | `groups/<root pin>/<group name>/` |
 | `/scratch` | the job's scratch, its own for each job | memory, charged to the job's node |
 | `/temp` | the session's scratch | memory, charged to the session-scratch node under the jobs node |
 | `/runtime` | rendezvous nodes: sockets and FIFOs; its own tree, beside `/temp` | memory, charged to the session-scratch node |

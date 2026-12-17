@@ -458,23 +458,54 @@ pub fn resolve_app(resolver: u64, identifier: &str, entry: &str) -> Result<Resol
 /// Hand the view service on the request endpoint `request` a view installer
 /// over the leader `handle` names, minted on the session creator `creator`
 /// (`ADOPT_LEADER`), bounded by [`ADOPT_TIMEOUT_MS`]: the authority its
-/// `LAUNCH_VIEW` installs the views of the leader's children with. The
-/// view service's code when it refused, procmgr's when the mint was
-/// refused, or 0 for a step of sessiond's own or a call that failed or ran
-/// out.
+/// `LAUNCH_VIEW` installs the views of the leader's children with. With it
+/// go the session's instance `instance`, its profile's name, which keys
+/// the containers, and, for an app leader (`app`), a launcher handle over
+/// the leader carrying `LAUNCHER_RIGHT_QUERY` alone, with which the view
+/// service finds the leader's app as procmgr recorded it. The view
+/// service's code when it refused, procmgr's when the mint or the narrowing
+/// was refused, or 0 for a step of sessiond's own or a call that failed or
+/// ran out.
 #[inline(never)]
-pub fn adopt_leader(creator: u64, request: u64, handle: u64) -> Result<(), u64>
+pub fn adopt_leader(
+    creator: u64,
+    request: u64,
+    handle: u64,
+    (instance, app): (&str, bool),
+) -> Result<(), u64>
 {
-    let installer = crate::calls::mint_view_installer(creator, handle)?;
+    let query = if app
+    {
+        Some(crate::calls::query_handle(handle)?)
+    }
+    else
+    {
+        None
+    };
+    let unmade = |code: u64, caps: &[u64]| {
+        for &cap in caps.iter().chain(query.as_slice())
+        {
+            let _ = syscall::cap_delete(cap);
+        }
+        code
+    };
+    let installer =
+        crate::calls::mint_view_installer(creator, handle).map_err(|code| unmade(code, &[]))?;
     // GRANT: the request carries the installer.
     let Ok(send) =
         syscall::cap_derive_badge(request, syscall::RIGHTS_EP_SEND_GRANT, vl::SESSIOND_BADGE)
     else
     {
-        let _ = syscall::cap_delete(installer);
-        return Err(failed("its ADOPT_LEADER send"));
+        return Err(unmade(failed("its ADOPT_LEADER send"), &[installer]));
     };
-    let msg = vl::adopt_leader_message(installer);
+    // A profile's name is of the entry-name form (`sessiond_config`), so
+    // the request is built.
+    let Some(msg) = vl::adopt_leader_message(instance.as_bytes(), installer, query)
+    else
+    {
+        let _ = syscall::cap_delete(send);
+        return Err(unmade(failed("its ADOPT_LEADER instance"), &[installer]));
+    };
     // SAFETY: current_ipc_buf is the calling thread's registered IPC buffer
     // page (`calls::call`).
     let reply = unsafe {
@@ -486,10 +517,10 @@ pub fn adopt_leader(creator: u64, request: u64, handle: u64) -> Result<(), u64>
         )
     };
     let _ = syscall::cap_delete(send);
-    // The installer is gone whatever the outcome: one the call moved has a
+    // The caps are gone whatever the outcome: one the call moved has a
     // stale handle, whose delete fails, and one a failed call left here is
     // freed (docs/ipc-design.md § Message Format).
-    let _ = syscall::cap_delete(installer);
+    let _ = unmade(0, &[installer]);
     match reply
     {
         Ok(reply) if reply.label == ipc::viewd_errors::SUCCESS => Ok(()),

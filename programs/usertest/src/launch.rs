@@ -4,8 +4,9 @@
 // programs/usertest/src/launch.rs
 
 //! The launch checks: usertest, the leader of its session, launches the
-//! programs set's launch apps (`test.seraph.asks.*`) through the view service
-//! and checks each child's view, then the refusals of a launch and of a job.
+//! programs set's launch apps (`test.seraph.asks.*`, `test.seraph.declares.*`)
+//! through the view service and checks each child's view, then the refusals
+//! of a launch and of a job.
 //! The cases follow programs/usertest/README.md § Launch views.
 
 use ipc::viewd_labels::{self, Paths, ResolveAnswer};
@@ -23,16 +24,18 @@ const CHILD_EXIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// The argument a child's argv starts with, before its mode.
 const ARGV0: &str = "program-modes";
 
-/// The start of every launch app's identifier; the rest is its entry's name.
-const IDENTIFIER_PREFIX: &str = "test.seraph.asks.";
-
 /// A launch the checks make and expect to succeed.
 struct Launch
 {
-    /// The identifier of the launch app.
+    /// The identifier of the launch app; its last component is its entry's
+    /// name.
     identifier: &'static str,
-    /// The paths the job's ceiling and the launch grant.
+    /// The job's ceiling.
+    ceiling: &'static [&'static str],
+    /// The paths the launch names.
     paths: &'static [&'static str],
+    /// The working directory the launch names, if any.
+    cwd: Option<&'static str>,
     /// The checks the child runs on its view.
     checks: &'static [&'static str],
     /// Whether a second launch on the job badge is tried and refused too.
@@ -40,29 +43,40 @@ struct Launch
 }
 
 /// The launches that succeed, in order.
-const LAUNCHES: [Launch; 6] = [
+const LAUNCHES: [Launch; 12] = [
     Launch {
         identifier: "test.seraph.asks.none",
+        ceiling: &[],
         paths: &[],
+        cwd: None,
         checks: &[
-            "lists:/:apps",
+            "lists:/:apps,self",
             "lists:/apps:test.seraph.asks.none",
+            "lists:/self:bundle",
+            "same:/self/bundle:/apps/test.seraph.asks.none",
             "absent:/files",
             "absent:/tmp",
+            "absent:/settings",
+            "absent:/containers",
+            "absent:/groups",
         ],
         again: true,
     },
     Launch {
         identifier: "test.seraph.asks.files",
+        ceiling: &["/files"],
         paths: &["/files"],
-        checks: &["lists:/:apps,files", "writable:/files"],
+        cwd: None,
+        checks: &["lists:/:apps,files,self", "writable:/files"],
         again: false,
     },
     Launch {
         identifier: "test.seraph.asks.namespace-read",
+        ceiling: &["/files", "/temp"],
         paths: &["/files", "/temp"],
+        cwd: None,
         checks: &[
-            "lists:/:apps,files,temp",
+            "lists:/:apps,files,temp,self",
             "readonly:/files",
             "readonly:/temp",
         ],
@@ -70,20 +84,123 @@ const LAUNCHES: [Launch; 6] = [
     },
     Launch {
         identifier: "test.seraph.asks.temp",
+        ceiling: &["/temp"],
         paths: &["/temp"],
-        checks: &["lists:/:apps,temp", "writable:/temp", "absent:/tmp"],
+        cwd: Some("/temp"),
+        checks: &[
+            "lists:/:apps,temp,self",
+            "writable:/temp",
+            "absent:/tmp",
+            "cwd:/temp",
+        ],
         again: false,
     },
     Launch {
         identifier: "test.seraph.asks.temp-tmp",
+        ceiling: &["/temp"],
         paths: &["/temp"],
-        checks: &["lists:/:apps,temp,tmp", "writable:/tmp", "writable:/temp"],
+        cwd: None,
+        checks: &[
+            "lists:/:apps,temp,tmp,self",
+            "writable:/tmp",
+            "writable:/temp",
+        ],
         again: false,
     },
     Launch {
         identifier: "test.seraph.asks.tmp-only",
+        ceiling: &[],
         paths: &[],
-        checks: &["lists:/:apps", "absent:/tmp"],
+        cwd: None,
+        checks: &["lists:/:apps,self", "absent:/tmp"],
+        again: false,
+    },
+    Launch {
+        identifier: "test.seraph.asks.home",
+        ceiling: &["/settings/common"],
+        paths: &["/settings/common"],
+        cwd: None,
+        checks: &[
+            "lists:/:apps,settings,self",
+            "lists:/settings:common",
+            "writable:/settings/common",
+            "absent:/commands",
+            "absent:/runtime",
+        ],
+        again: false,
+    },
+    Launch {
+        identifier: "test.seraph.asks.commands",
+        ceiling: &["/commands", "/runtime"],
+        paths: &["/commands", "/runtime"],
+        cwd: None,
+        checks: &[
+            "lists:/:apps,commands,runtime,self",
+            "readonly:/commands",
+            "writable:/runtime",
+            "absent:/settings",
+        ],
+        again: false,
+    },
+    Launch {
+        identifier: "test.seraph.asks.none",
+        ceiling: &[],
+        paths: &["/apps/test.seraph.asks.files"],
+        cwd: None,
+        checks: &[
+            "lists:/apps:test.seraph.asks.none,test.seraph.asks.files",
+            "readonly:/apps/test.seraph.asks.files",
+        ],
+        again: false,
+    },
+    Launch {
+        identifier: "test.seraph.asks.none",
+        ceiling: &[],
+        paths: &[],
+        cwd: Some("/apps/test.seraph.asks.none"),
+        checks: &["here:/apps/test.seraph.asks.none"],
+        again: false,
+    },
+    Launch {
+        identifier: "test.seraph.declares.storage",
+        ceiling: &[],
+        paths: &[
+            "/settings/test.seraph.declares.storage",
+            "/containers/test.seraph.declares.storage",
+        ],
+        cwd: None,
+        checks: &[
+            "lists:/:apps,settings,containers,groups,self",
+            "lists:/self:bundle,settings,state,cache",
+            "lists:/settings:test.seraph.declares.storage",
+            "lists:/containers:test.seraph.declares.storage",
+            "lists:/containers/test.seraph.declares.storage:state,cache",
+            "lists:/groups:test.seraph.declares.shared",
+            "same:/self/bundle:/apps/test.seraph.declares.storage",
+            "same:/self/settings:/settings/test.seraph.declares.storage",
+            "same:/self/state:/containers/test.seraph.declares.storage/state",
+            "same:/self/cache:/containers/test.seraph.declares.storage/cache",
+            "writable:/self/state",
+            "writable:/groups/test.seraph.declares.shared",
+            "absent:/settings/common",
+            "absent:/files",
+        ],
+        again: false,
+    },
+    Launch {
+        identifier: "test.seraph.declares.settings",
+        ceiling: &[],
+        paths: &[],
+        cwd: None,
+        checks: &[
+            "lists:/:apps,settings,self",
+            "lists:/self:bundle,settings",
+            "lists:/settings:test.seraph.declares.settings",
+            "same:/self/settings:/settings/test.seraph.declares.settings",
+            "writable:/self/settings",
+            "absent:/containers",
+            "absent:/groups",
+        ],
         again: false,
     },
 ];
@@ -95,8 +212,10 @@ struct Refusal
     what: &'static str,
     /// The identifier of the launch app.
     identifier: &'static str,
-    /// The paths the launch asks.
+    /// The paths the launch names.
     paths: &'static [&'static str],
+    /// The working directory the launch names, if any.
+    cwd: Option<&'static str>,
     /// The code the view service answers.
     code: u64,
 }
@@ -105,23 +224,68 @@ struct Refusal
 const REFUSAL_CEILING: [&str; 1] = ["/temp"];
 
 /// The refusals of an app's launch, in order.
-const REFUSALS: [Refusal; 3] = [
+const REFUSALS: [Refusal; 9] = [
     Refusal {
         what: "launch refused: not asked",
         identifier: "test.seraph.asks.none",
         paths: &["/files"],
+        cwd: None,
         code: viewd_errors::NOT_ASKED,
     },
     Refusal {
         what: "launch refused: beyond the ceiling",
         identifier: "test.seraph.asks.files",
         paths: &["/files"],
+        cwd: None,
         code: viewd_errors::BEYOND_CEILING,
     },
     Refusal {
         what: "launch refused: unknown path",
         identifier: "test.seraph.asks.temp",
         paths: &["/nowhere"],
+        cwd: None,
+        code: viewd_errors::INVALID_ARGUMENT,
+    },
+    Refusal {
+        what: "launch refused: another app's settings",
+        identifier: "test.seraph.declares.storage",
+        paths: &["/settings/test.seraph.declares.settings"],
+        cwd: None,
+        code: viewd_errors::NOT_DECLARED,
+    },
+    Refusal {
+        what: "launch refused: a container not declared",
+        identifier: "test.seraph.declares.settings",
+        paths: &["/containers/test.seraph.declares.settings"],
+        cwd: None,
+        code: viewd_errors::NOT_DECLARED,
+    },
+    Refusal {
+        what: "launch refused: a tree the caller's view does not hold",
+        identifier: "test.seraph.asks.none",
+        paths: &["/apps/test.seraph.absent"],
+        cwd: None,
+        code: viewd_errors::NOT_IN_VIEW,
+    },
+    Refusal {
+        what: "launch refused: a working directory the child's view does not hold",
+        identifier: "test.seraph.asks.temp",
+        paths: &["/temp"],
+        cwd: Some("/files"),
+        code: viewd_errors::CWD_ABSENT,
+    },
+    Refusal {
+        what: "launch refused: a working directory under /self",
+        identifier: "test.seraph.asks.none",
+        paths: &[],
+        cwd: Some("/self/bundle"),
+        code: viewd_errors::CWD_REFUSED,
+    },
+    Refusal {
+        what: "launch refused: a working directory with ..",
+        identifier: "test.seraph.asks.temp",
+        paths: &["/temp"],
+        cwd: Some("/temp/../files"),
         code: viewd_errors::INVALID_ARGUMENT,
     },
 ];
@@ -141,7 +305,12 @@ pub fn check() -> usize
     let mut failed = 0usize;
     for launch in &LAUNCHES
     {
-        let what = format!("launch {} {}", launch.identifier, launch.paths.join(","));
+        let what = format!(
+            "launch {} {}{}",
+            launch.identifier,
+            launch.paths.join(","),
+            launch.cwd.map_or_default(|cwd| format!(" in {cwd}"))
+        );
         let mut extra = 0usize;
         let verdict = succeeds(resolver, launch, &mut extra);
         failed = failed
@@ -211,9 +380,7 @@ fn job_badge(resolver: u64, paths: &Paths<'_>) -> Result<Result<u64, u64>, Strin
 /// the child's launcher handle.
 fn create_app(resolver: u64, identifier: &str, argv: &[&str]) -> Result<u64, String>
 {
-    let entry = identifier
-        .strip_prefix(IDENTIFIER_PREFIX)
-        .unwrap_or(identifier);
+    let entry = identifier.rsplit('.').next().unwrap_or(identifier);
     let request = viewd_labels::resolve_app_message(identifier.as_bytes(), entry.as_bytes())
         .ok_or_else(|| format!("RESOLVE_APP of {identifier} {entry} does not encode"))?;
     let reply = ipc_call(resolver, &request, "RESOLVE_APP")?;
@@ -355,25 +522,37 @@ fn destroy(handle: u64)
     let _ = syscall::cap_delete(handle);
 }
 
-/// Launch the child `handle` names into `job` with `paths`: the code the
-/// view service answers. The call moves a copy of the launcher handle with
-/// the Send and Grant rights the view service asks of it; the handle stays.
-fn launch_view(job: u64, paths: &Paths<'_>, handle: u64) -> Result<u64, String>
+/// Launch the child `handle` names into `job` with `paths` and the working
+/// directory `cwd`: the code the view service answers. The call moves a
+/// copy of the launcher handle with the Send and Grant rights the view
+/// service asks of it; the handle stays.
+fn launch_view(
+    job: u64,
+    (paths, cwd): (&Paths<'_>, Option<&str>),
+    handle: u64,
+) -> Result<u64, String>
 {
-    launch_view_with(job, paths, handle, syscall::RIGHTS_EP_SEND_GRANT)
+    launch_view_with(job, (paths, cwd), handle, syscall::RIGHTS_EP_SEND_GRANT)
 }
 
 /// [`launch_view`] with a copy of the launcher handle that carries
 /// `rights`.
-fn launch_view_with(job: u64, paths: &Paths<'_>, handle: u64, rights: u64) -> Result<u64, String>
+fn launch_view_with(
+    job: u64,
+    (paths, cwd): (&Paths<'_>, Option<&str>),
+    handle: u64,
+    rights: u64,
+) -> Result<u64, String>
 {
     let copy = syscall::cap_derive(handle, rights)
         .map_err(|e| format!("copying the launcher handle failed ({e})"))?;
-    let reply = ipc_call(
-        job,
-        &viewd_labels::launch_view_message(paths, copy),
-        "LAUNCH_VIEW",
-    )?;
+    let Some(msg) = viewd_labels::launch_view_message(paths, cwd.map(str::as_bytes), copy)
+    else
+    {
+        let _ = syscall::cap_delete(copy);
+        return Err(format!("the working directory {cwd:?} does not encode"));
+    };
+    let reply = ipc_call(job, &msg, "LAUNCH_VIEW")?;
     delete_caps(&reply);
     Ok(reply.label)
 }
@@ -434,10 +613,11 @@ fn run_to_exit(handle: u64) -> Result<u64, String>
 /// own, added to `failed`.
 fn succeeds(resolver: u64, launch: &Launch, failed: &mut usize) -> Result<(), String>
 {
-    let paths = paths_of(launch.paths)?;
+    let ceiling = paths_of(launch.ceiling)?;
     let job =
-        job_badge(resolver, &paths)?.map_err(|code| format!("JOB_BADGE replied {code:#x}"))?;
-    let outcome = launch_and_run(resolver, job, launch, &paths, failed);
+        job_badge(resolver, &ceiling)?.map_err(|code| format!("JOB_BADGE replied {code:#x}"))?;
+    let outcome = paths_of(launch.paths)
+        .and_then(|paths| launch_and_run(resolver, job, launch, &paths, failed));
     let _ = syscall::cap_delete(job);
     outcome
 }
@@ -454,8 +634,8 @@ fn launch_and_run(
     let mut argv = vec!["view"];
     argv.extend_from_slice(launch.checks);
     let handle = create_app(resolver, launch.identifier, &argv)?;
-    let launched =
-        launch_view(job, paths, handle).and_then(|code| expect(code, viewd_errors::SUCCESS));
+    let launched = launch_view(job, (paths, launch.cwd), handle)
+        .and_then(|code| expect(code, viewd_errors::SUCCESS));
     if let Err(reason) = launched
     {
         destroy(handle);
@@ -475,8 +655,8 @@ fn second_launch(resolver: u64, job: u64, launch: &Launch) -> Result<(), String>
 {
     let paths = paths_of(launch.paths)?;
     let handle = create_app(resolver, launch.identifier, &["view"])?;
-    let verdict =
-        launch_view(job, &paths, handle).and_then(|code| expect(code, viewd_errors::JOB_LAUNCHED));
+    let verdict = launch_view(job, (&paths, None), handle)
+        .and_then(|code| expect(code, viewd_errors::JOB_LAUNCHED));
     destroy(handle);
     verdict
 }
@@ -530,7 +710,8 @@ fn refused(resolver: u64, job: u64, refusal: &Refusal) -> Result<(), String>
 {
     let paths = paths_of(refusal.paths)?;
     let handle = create_app(resolver, refusal.identifier, &["view"])?;
-    let verdict = launch_view(job, &paths, handle).and_then(|code| expect(code, refusal.code));
+    let verdict =
+        launch_view(job, (&paths, refusal.cwd), handle).and_then(|code| expect(code, refusal.code));
     destroy(handle);
     verdict
 }
@@ -545,7 +726,7 @@ fn not_an_app(job: u64) -> Result<(), String>
         .spawn()
         .map_err(|e| format!("/programs/echo not spawned: {e}"))?;
     let verdict = paths_of(&[]).and_then(|paths| {
-        launch_view(job, &paths, child.process_handle())
+        launch_view(job, (&paths, None), child.process_handle())
             .and_then(|code| expect(code, viewd_errors::NOT_ADMITTED))
     });
     child
@@ -568,7 +749,8 @@ fn unanswered(job: u64) -> Result<(), String>
         std::os::seraph::create_endpoint().ok_or_else(|| "an endpoint was not made".to_string())?;
     let started = Instant::now();
     let verdict = paths_of(&[]).and_then(|paths| {
-        launch_view(job, &paths, endpoint).and_then(|code| expect(code, viewd_errors::NOT_ADMITTED))
+        launch_view(job, (&paths, None), endpoint)
+            .and_then(|code| expect(code, viewd_errors::NOT_ADMITTED))
     });
     let took = started.elapsed();
     let _ = syscall::cap_delete(endpoint);
@@ -590,7 +772,7 @@ fn send_only(resolver: u64, job: u64) -> Result<(), String>
 {
     let paths = paths_of(&[])?;
     let handle = create_app(resolver, "test.seraph.asks.none", &["view"])?;
-    let verdict = launch_view_with(job, &paths, handle, syscall::RIGHTS_EP_SEND)
+    let verdict = launch_view_with(job, (&paths, None), handle, syscall::RIGHTS_EP_SEND)
         .and_then(|code| expect(code, viewd_errors::NOT_ADMITTED));
     destroy(handle);
     verdict

@@ -167,8 +167,14 @@ pub const JOB_BADGE: u64 = 4;
 /// made and that has not started, from a job badge ([`JOB`] carrying
 /// [`JOB_RIGHT_LAUNCH`]).
 ///
-/// Request: the session paths of the entries the launch grants, laid out as
-/// [`JOB_BADGE`]'s; cap[0] the child's launcher handle, carrying
+/// Request: the session paths of the entries the launch grants, the
+/// `/apps/<identifier>` trees it passes and the child's own storage it
+/// names ([`LaunchRequest`]): `data[0]` the count of paths, at most
+/// [`PATHS_MAX`], with [`LAUNCH_CWD`] set when a working directory follows
+/// them, then the paths laid out as [`JOB_BADGE`]'s, then, with
+/// [`LAUNCH_CWD`], the working directory's session path as one name block of
+/// 1 to [`CWD_PATH_MAX`] bytes, and nothing after; cap[0] the child's
+/// launcher handle, carrying
 /// `procmgr_labels::LAUNCHER_RIGHT_QUERY` and
 /// `procmgr_labels::LAUNCHER_RIGHT_OBSERVE` with the Send and Grant rights,
 /// which the view service deletes on every path. Reply `SUCCESS` with no word and no cap: the child's view
@@ -176,7 +182,10 @@ pub const JOB_BADGE: u64 = 4;
 /// [`JOB_BADGE`], `NOT_INIT` before [`INIT`], `NOT_ADOPTED` before
 /// [`ADOPT_LEADER`], `STALE_JOB` for a badge whose job or view has ended,
 /// `JOB_LAUNCHED` on the leader's job badge once its job's first process
-/// was launched,
+/// was launched, `NOT_DECLARED` for a path of an app's own storage that is
+/// not the child's own or that its entry does not declare, `CWD_REFUSED`
+/// for a working directory under `/self`, `CWD_ABSENT` for one the child's
+/// view does not hold,
 /// `NOT_ADMITTED` for a launcher handle without Send or Grant, or one
 /// procmgr does not confirm as an
 /// unstarted child of the leader's tree whose view no install holds or an
@@ -193,12 +202,25 @@ pub const JOB_BADGE: u64 = 4;
 pub const LAUNCH_VIEW: u64 = 5;
 /// Hand the view service the view installer over the session's leader,
 /// once, from sessiond's SEND ([`SESSIOND`]): the authority every
-/// [`LAUNCH_VIEW`] installs with.
+/// [`LAUNCH_VIEW`] installs with, the session's instance, and the leader's
+/// app.
 ///
-/// Request: no data word; cap[0] the installer
-/// (`procmgr_labels::VIEW_INSTALLER`) sessiond minted over the leader.
-/// Reply `SUCCESS` with no word and no cap. `NOT_INIT` before [`INIT`]
-/// and `ALREADY_ADOPTED` for a second, the cap deleted. Specified in
+/// Request: one name block (`crate::with_name_block`) holding the session's
+/// instance, its profile's name, of 1 to [`INSTANCE_MAX`] bytes, and
+/// nothing after it ([`decode_adopt`]); cap[0] the installer
+/// (`procmgr_labels::VIEW_INSTALLER`) sessiond minted over the leader,
+/// and, when the leader is an app, cap[1] a launcher handle over the leader
+/// carrying `procmgr_labels::LAUNCHER_RIGHT_QUERY` alone, on which the view
+/// service asks procmgr for the leader's app (`QUERY_IDENTITY`). Reply
+/// `SUCCESS` with no word and no cap. `INVALID_ARGUMENT` for a request
+/// [`decode_adopt`] refuses or an instance that is not of the entry-name
+/// form, `NOT_INIT` before [`INIT`], `ALREADY_ADOPTED` for a second,
+/// `NOT_ADMITTED` for a handle procmgr does not answer on or for a leader
+/// it records an app of that no set row of the session maps, `LIMIT` for
+/// an app whose groups do not fit the session's table, and
+/// `MANIFEST_REFUSED` and `IO_ERROR` as for [`LAUNCH_VIEW`]'s manifest.
+/// The view service keeps the installer on `SUCCESS` and deletes every
+/// other cap on every path. Specified in
 /// `services/viewd/docs/ipc-interface.md` § `ADOPT_LEADER`.
 pub const ADOPT_LEADER: u64 = 6;
 
@@ -226,19 +248,33 @@ pub const SET_PATH_MAX: usize = 64;
 pub const COMMAND_NAME_MAX: usize = 255;
 
 /// The longest session path [`JOB_BADGE`] and [`LAUNCH_VIEW`] name: the
-/// longest path a launch grants, `/settings/common`, has 16 bytes.
-pub const SESSION_PATH_MAX: usize = 32;
+/// longest a launch names, `/apps/` and an identifier of
+/// [`CREATE_APP_IDENTIFIER_MAX`] bytes.
+pub const SESSION_PATH_MAX: usize = b"/apps/".len() + CREATE_APP_IDENTIFIER_MAX;
 /// The most paths a [`JOB_BADGE`] or a [`LAUNCH_VIEW`] names: `/` and each
 /// root entry a launch grants by its path, which the view service asserts
-/// within it.
+/// within it; the `/apps/<identifier>` trees and the own storage a launch
+/// names share the bound.
 pub const PATHS_MAX: usize = 9;
+/// [`LAUNCH_VIEW`] `data[0]` flag, above the count of paths: a working
+/// directory's name block follows the paths.
+pub const LAUNCH_CWD: u64 = 1 << 32;
+/// The longest working directory a [`LAUNCH_VIEW`] names: the name block
+/// that fills a message after `data[0]`.
+pub const CWD_PATH_MAX: usize = 8 * (MSG_DATA_WORDS_MAX - 2);
+/// The longest instance an [`ADOPT_LEADER`] names: a profile's name, of the
+/// entry-name form.
+pub const INSTANCE_MAX: usize = CREATE_APP_ENTRY_MAX;
 
 /// The most data words of an [`INIT`]: the flags, the count, and each set's
 /// name block at its longest.
 pub const INIT_MAX_WORDS: usize = 2 + SETS_MAX * (1 + SET_PATH_MAX.div_ceil(8));
-/// The most data words of a [`JOB_BADGE`] or a [`LAUNCH_VIEW`]: the count,
-/// and each path's name block at its longest.
-pub const PATHS_MAX_WORDS: usize = 1 + PATHS_MAX * (1 + SESSION_PATH_MAX.div_ceil(8));
+/// The most data words of a [`JOB_BADGE`] or a [`LAUNCH_VIEW`]: a whole
+/// message's, which bounds the paths' blocks together ([`Paths::new`]).
+pub const PATHS_MAX_WORDS: usize = MSG_DATA_WORDS_MAX;
+/// The most data words of an [`ADOPT_LEADER`]: the instance's name block at
+/// its longest.
+pub const ADOPT_MAX_WORDS: usize = 1 + INSTANCE_MAX.div_ceil(8);
 /// The most data words of a [`RESOLVE_COMMAND`].
 pub const RESOLVE_MAX_WORDS: usize = 1 + COMMAND_NAME_MAX.div_ceil(8);
 /// The most data words of a [`RESOLVE_APP`]: the identifier's and the
@@ -255,6 +291,8 @@ const _: () = core::assert!(
         && RESOLVE_APP_MAX_WORDS <= MSG_DATA_WORDS_MAX
         && RESOLVE_REPLY_MAX_WORDS <= MSG_DATA_WORDS_MAX
         && PATHS_MAX_WORDS <= MSG_DATA_WORDS_MAX
+        && ADOPT_MAX_WORDS <= MSG_DATA_WORDS_MAX
+        && CWD_PATH_MAX >= SESSION_PATH_MAX
 );
 
 /// [`ResolveAnswer`] flag: the entry is interpreted, and the reply's cap[1]
@@ -412,8 +450,8 @@ const ROWS: [Row<ViewOp>; 10] = [
         mask: WHOLE_LABEL,
         kind: SESSIOND,
         rights: Need::Nothing,
-        words: Count::exactly(0),
-        caps: Count::exactly(1),
+        words: Count::between(2, ADOPT_MAX_WORDS as u8),
+        caps: Count::between(1, 2),
     },
 ];
 
@@ -835,7 +873,7 @@ impl<'a> ResolveAnswer<'a>
 }
 
 /// The session paths of a [`JOB_BADGE`] or a [`LAUNCH_VIEW`], as
-/// [`decode_paths`] reads them in place.
+/// [`decode_paths`] and [`decode_launch`] read them in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Paths<'a>
 {
@@ -843,14 +881,25 @@ pub struct Paths<'a>
     count: usize,
 }
 
+/// The data words of `paths`' name blocks after `data[0]`.
+fn blocks_words(paths: &[&[u8]]) -> usize
+{
+    paths.iter().fold(0usize, |words, path| {
+        words
+            .saturating_add(1)
+            .saturating_add(path.len().div_ceil(8))
+    })
+}
+
 impl<'a> Paths<'a>
 {
-    /// The paths `paths`, in order; `None` past [`PATHS_MAX`] paths, or for a
-    /// path that is empty or longer than [`SESSION_PATH_MAX`].
+    /// The paths `paths`, in order; `None` past [`PATHS_MAX`] paths, for a
+    /// path that is empty or longer than [`SESSION_PATH_MAX`], or for paths
+    /// whose blocks do not fit one message after `data[0]`.
     #[must_use]
     pub fn new(paths: &[&'a [u8]]) -> Option<Self>
     {
-        if paths.len() > PATHS_MAX
+        if paths.len() > PATHS_MAX || blocks_words(paths) >= MSG_DATA_WORDS_MAX
         {
             return None;
         }
@@ -875,18 +924,25 @@ impl<'a> Paths<'a>
         self.paths.into_iter().take(self.count)
     }
 
-    /// The request of `label` carrying the paths and `caps`.
-    fn message(&self, label: u64, caps: &[u64]) -> IpcMessage
+    /// The request of `label` carrying the paths, the working directory
+    /// `cwd` when there is one, and `caps`; the caller has checked that
+    /// `cwd` fits ([`Self::fits`]).
+    fn message(&self, label: u64, cwd: Option<&[u8]>, caps: &[u64]) -> IpcMessage
     {
-        let mut words = [0u64; PATHS_MAX_WORDS];
-        words[0] = self.count as u64;
+        let mut words = [0u64; MSG_DATA_WORDS_MAX];
+        words[0] = self.count as u64 | cwd.map_or(0, |_| LAUNCH_CWD);
         let mut at = 1;
+        // Each path is 1 to SESSION_PATH_MAX bytes and their blocks fit after
+        // data[0] (`Self::new`), and the caller checked the working
+        // directory's, so every block is written.
         for path in self.iter()
         {
-            // Each path is 1 to SESSION_PATH_MAX bytes (`Self::new`) and the
-            // words hold PATHS_MAX blocks at their longest, so every block is
-            // written.
             at = crate::procmgr_labels::put_name_block(&mut words, at, path, SESSION_PATH_MAX)
+                .unwrap_or(at);
+        }
+        if let Some(cwd) = cwd
+        {
+            at = crate::procmgr_labels::put_name_block(&mut words, at, cwd, CWD_PATH_MAX)
                 .unwrap_or(at);
         }
         let mut msg = IpcMessage::builder(label)
@@ -895,20 +951,24 @@ impl<'a> Paths<'a>
         msg.replace_caps(caps);
         msg
     }
+
+    /// Whether the working directory `cwd` fits a request with the paths:
+    /// 1 to [`CWD_PATH_MAX`] bytes, its block within the message's words.
+    fn fits(&self, cwd: &[u8]) -> bool
+    {
+        let words = blocks_words(&[cwd]).saturating_add(blocks_words(
+            self.paths.get(..self.count).unwrap_or_default(),
+        ));
+        !cwd.is_empty() && cwd.len() <= CWD_PATH_MAX && words < MSG_DATA_WORDS_MAX
+    }
 }
 
-/// Read the session paths of a [`JOB_BADGE`] or a [`LAUNCH_VIEW`] the gate
-/// admitted, in place.
-///
-/// # Errors
-///
-/// `viewd_errors::INVALID_ARGUMENT` for a count past [`PATHS_MAX`], a path
-/// that is not a name block of 1 to [`SESSION_PATH_MAX`] bytes, or a word
-/// after the last block. The caller deletes the request's caps on a refusal.
-pub fn decode_paths<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<Paths<'a>, u64>
+/// The `count` paths at `data[1]` on of `admitted`, in place, and the word
+/// after the last.
+fn paths_at<'a>(admitted: &'a Admitted<'_, ViewOp>, count: u64) -> Result<(Paths<'a>, usize), u64>
 {
     let invalid = viewd_errors::INVALID_ARGUMENT;
-    let count = usize::try_from(admitted.word(0)).map_err(|_| invalid)?;
+    let count = usize::try_from(count).map_err(|_| invalid)?;
     if count > PATHS_MAX
     {
         return Err(invalid);
@@ -924,11 +984,64 @@ pub fn decode_paths<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<Paths<'a>,
         *slot = path;
         at = next;
     }
+    Ok((paths, at))
+}
+
+/// Read the session paths of a [`JOB_BADGE`] the gate admitted, in place.
+///
+/// # Errors
+///
+/// `viewd_errors::INVALID_ARGUMENT` for a count past [`PATHS_MAX`], a path
+/// that is not a name block of 1 to [`SESSION_PATH_MAX`] bytes, or a word
+/// after the last block. The caller deletes the request's caps on a refusal.
+pub fn decode_paths<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<Paths<'a>, u64>
+{
+    let (paths, at) = paths_at(admitted, admitted.word(0))?;
     if at != admitted.words().len()
+    {
+        return Err(viewd_errors::INVALID_ARGUMENT);
+    }
+    Ok(paths)
+}
+
+/// A [`LAUNCH_VIEW`] request, as [`decode_launch`] reads it in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaunchRequest<'a>
+{
+    /// The session paths the launch names.
+    pub paths: Paths<'a>,
+    /// The working directory's session path, when the launch names one.
+    pub cwd: Option<&'a [u8]>,
+}
+
+/// Read a [`LAUNCH_VIEW`] the gate admitted, in place.
+///
+/// # Errors
+///
+/// `viewd_errors::INVALID_ARGUMENT` for a `data[0]` with a bit set past the
+/// count but [`LAUNCH_CWD`], a count past [`PATHS_MAX`], a path that is not
+/// a name block of 1 to [`SESSION_PATH_MAX`] bytes, a working directory that
+/// is not one of 1 to [`CWD_PATH_MAX`] bytes, or a word after the last
+/// block. The caller deletes the request's caps on a refusal.
+pub fn decode_launch<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<LaunchRequest<'a>, u64>
+{
+    let invalid = viewd_errors::INVALID_ARGUMENT;
+    let head = admitted.word(0);
+    let (paths, at) = paths_at(admitted, head & !LAUNCH_CWD)?;
+    let (cwd, end) = if head & LAUNCH_CWD == 0
+    {
+        (None, at)
+    }
+    else
+    {
+        let (cwd, next) = block_at(admitted, at, CWD_PATH_MAX).ok_or(invalid)?;
+        (Some(cwd), next)
+    };
+    if end != admitted.words().len()
     {
         return Err(invalid);
     }
-    Ok(paths)
+    Ok(LaunchRequest { paths, cwd })
 }
 
 /// The message of a [`JOB_BADGE`] of the ceiling `paths`: [`decode_paths`]
@@ -936,22 +1049,70 @@ pub fn decode_paths<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<Paths<'a>,
 #[must_use]
 pub fn job_badge_message(paths: &Paths<'_>) -> IpcMessage
 {
-    paths.message(JOB_BADGE, &[])
+    paths.message(JOB_BADGE, None, &[])
 }
 
-/// The message of a [`LAUNCH_VIEW`] granting `paths` to the child of the
-/// launcher handle `launcher`: [`decode_paths`] reads it back as `paths`.
+/// The message of a [`LAUNCH_VIEW`] naming `paths` and the working
+/// directory `cwd` for the child of the launcher handle `launcher`:
+/// [`decode_launch`] reads it back as built. `None` for a `cwd` that is
+/// empty, longer than [`CWD_PATH_MAX`] or past the message's words.
 #[must_use]
-pub fn launch_view_message(paths: &Paths<'_>, launcher: u64) -> IpcMessage
+pub fn launch_view_message(
+    paths: &Paths<'_>,
+    cwd: Option<&[u8]>,
+    launcher: u64,
+) -> Option<IpcMessage>
 {
-    paths.message(LAUNCH_VIEW, &[launcher])
+    if cwd.is_some_and(|cwd| !paths.fits(cwd))
+    {
+        return None;
+    }
+    Some(paths.message(LAUNCH_VIEW, cwd, &[launcher]))
 }
 
-/// The message of an [`ADOPT_LEADER`] handing over `installer`.
-#[must_use]
-pub fn adopt_leader_message(installer: u64) -> IpcMessage
+/// Read the instance of an [`ADOPT_LEADER`] the gate admitted, in place.
+///
+/// # Errors
+///
+/// `viewd_errors::INVALID_ARGUMENT` for an instance that is not a name block
+/// of 1 to [`INSTANCE_MAX`] bytes, or a word after it. The caller deletes
+/// the request's caps on a refusal.
+pub fn decode_adopt<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<&'a [u8], u64>
 {
-    IpcMessage::builder(ADOPT_LEADER).cap(installer).build()
+    let invalid = viewd_errors::INVALID_ARGUMENT;
+    let (instance, end) = block_at(admitted, 0, INSTANCE_MAX).ok_or(invalid)?;
+    if end != admitted.words().len()
+    {
+        return Err(invalid);
+    }
+    Ok(instance)
+}
+
+/// The message of an [`ADOPT_LEADER`] naming the instance `instance` and
+/// handing over `installer` and, for an app leader, the launcher handle
+/// `query`: [`decode_adopt`] reads it back as `instance`. `None` for an
+/// instance that is empty or longer than [`INSTANCE_MAX`].
+#[must_use]
+pub fn adopt_leader_message(
+    instance: &[u8],
+    installer: u64,
+    query: Option<u64>,
+) -> Option<IpcMessage>
+{
+    if instance.is_empty() || instance.len() > INSTANCE_MAX
+    {
+        return None;
+    }
+    let mut msg = IpcMessage::builder(ADOPT_LEADER)
+        .word(0, instance.len() as u64)
+        .bytes(1, instance)
+        .build();
+    match query
+    {
+        Some(query) => msg.replace_caps(&[installer, query]),
+        None => msg.replace_caps(&[installer]),
+    }
+    Some(msg)
 }
 
 /// Whether the name block of `len` bytes at word `at` of `msg` is zero
@@ -1040,9 +1201,11 @@ mod proofs
     /// Any request of up to eight words, on any label and badge, that
     /// [`JOBS`] admits, as [`super::TABLE`] does, is read in place or refused
     /// with `INVALID_ARGUMENT`: eight words reach a count and three one-word
-    /// paths, a path past its count, and every refusal. The longest loop is
-    /// `decode_paths`'s walk of up to `PATHS_MAX` (9) paths, longer than the
-    /// harness's fill of the 8 words, so an unwind bound of 10 covers it.
+    /// paths, a path past its count, a launch's two one-word paths and its
+    /// working directory, an adopt's instance of up to 56 bytes, and every
+    /// refusal. The longest loop is the paths' walk of up to `PATHS_MAX` (9)
+    /// paths, longer than the harness's fill of the 8 words, so an unwind
+    /// bound of 10 covers it.
     #[kani::proof]
     #[kani::unwind(10)]
     fn every_job_request_is_read_in_place()
@@ -1362,12 +1525,20 @@ mod tests
         let read = |msg: &IpcMessage, badge: u64, want: &[&[u8]]| {
             let msg = IpcMessage { badge, ..*msg };
             let admitted = crate::gate::gate_with(&TABLE, &msg, |_| {}).ok()?;
-            Some(decode_paths(&admitted).map(|read| read.iter().eq(want.iter().copied())))
+            let read = if admitted.op() == ViewOp::LaunchView
+            {
+                decode_launch(&admitted).map(|launch| launch.paths)
+            }
+            else
+            {
+                decode_paths(&admitted)
+            };
+            Some(read.map(|read| read.iter().eq(want.iter().copied())))
         };
         let want: [&[u8]; 3] = [b"/", b"/settings/common", b"/temp"];
         let badge = job_badge_message(&paths);
         assert_eq!(read(&badge, LEADER_RESOLVER_BADGE, &want), Some(Ok(true)));
-        let launch = launch_view_message(&paths, 9);
+        let launch = launch_view_message(&paths, None, 9).unwrap();
         assert_eq!(launch.caps(), &[9]);
         assert_eq!(read(&launch, job, &want), Some(Ok(true)));
         let none = Paths::new(&[]).unwrap();
@@ -1400,7 +1571,98 @@ mod tests
         assert!(Paths::new(&[b""]).is_none());
         assert!(Paths::new(&[&[b'/'; SESSION_PATH_MAX + 1]]).is_none());
         assert!(Paths::new(&[b"/".as_slice(); PATHS_MAX + 1]).is_none());
-        assert!(Paths::new(&[[b'/'; SESSION_PATH_MAX].as_slice(); PATHS_MAX]).is_some());
+        assert!(Paths::new(&[[b'/'; 16].as_slice(); PATHS_MAX]).is_some());
+        let longest = [b'/'; SESSION_PATH_MAX];
+        assert!(Paths::new(&[longest.as_slice(); 1]).is_some());
+        // Two of the longest fill 68 words, past a message's.
+        assert!(Paths::new(&[longest.as_slice(); 2]).is_none());
+        assert!(job_badge_message(&Paths::new(&[longest.as_slice()]).unwrap()).word_count() > 1);
+    }
+
+    // Defect caught: a LAUNCH_VIEW whose working directory is lost, read when
+    // its flag is clear, taken with a word after it or a bit beside the flag,
+    // or built past the message's words.
+    #[test]
+    fn a_launchs_working_directory_reads_back_as_built()
+    {
+        let job = crate::badge::Badge::with_identity_bits(JOB, JOB_RIGHT_LAUNCH, 7).raw();
+        // Whether `msg` reads back as the paths `paths` and the working
+        // directory `cwd`.
+        let read =
+            |msg: &IpcMessage, paths: &[&[u8]], cwd: Option<&[u8]>| {
+                let msg = IpcMessage { badge: job, ..*msg };
+                let admitted = crate::gate::gate_with(&TABLE, &msg, |_| {}).ok()?;
+                Some(decode_launch(&admitted).map(|launch| {
+                    launch.paths.iter().eq(paths.iter().copied()) && launch.cwd == cwd
+                }))
+            };
+        let files: [&[u8]; 1] = [b"/files"];
+        let paths = Paths::new(&files).unwrap();
+        let launch = launch_view_message(&paths, Some(b"/files/doc"), 9).unwrap();
+        assert_eq!(launch.word(0), 1 | LAUNCH_CWD);
+        assert_eq!(read(&launch, &files, Some(b"/files/doc")), Some(Ok(true)));
+        let bare = launch_view_message(&paths, None, 9).unwrap();
+        assert_eq!(read(&bare, &files, None), Some(Ok(true)));
+        let invalid = Some(Err(viewd_errors::INVALID_ARGUMENT));
+        let flagged = IpcMessage::builder(LAUNCH_VIEW)
+            .words(0, bare.words())
+            .word(0, bare.word(0) | LAUNCH_CWD)
+            .cap(9)
+            .build();
+        assert_eq!(read(&flagged, &files, None), invalid);
+        let unflagged = IpcMessage::builder(LAUNCH_VIEW)
+            .words(0, launch.words())
+            .word(0, 1)
+            .cap(9)
+            .build();
+        assert_eq!(read(&unflagged, &files, None), invalid);
+        let other_bit = IpcMessage::builder(LAUNCH_VIEW)
+            .words(0, launch.words())
+            .word(0, launch.word(0) | (1 << 33))
+            .cap(9)
+            .build();
+        assert_eq!(read(&other_bit, &files, None), invalid);
+        assert!(launch_view_message(&paths, Some(b""), 9).is_none());
+        let longest = [b'/'; CWD_PATH_MAX];
+        let no_paths = Paths::new(&[]).unwrap();
+        let full = launch_view_message(&no_paths, Some(&longest), 9).unwrap();
+        assert_eq!(full.word_count(), MSG_DATA_WORDS_MAX);
+        assert_eq!(read(&full, &[], Some(&longest)), Some(Ok(true)));
+        assert!(launch_view_message(&no_paths, Some(&[b'/'; CWD_PATH_MAX + 1]), 9).is_none());
+        assert!(launch_view_message(&paths, Some(&longest), 9).is_none());
+    }
+
+    // Defect caught: an ADOPT_LEADER whose instance is lost or truncated,
+    // taken with a word after it, or built empty or past its bound.
+    #[test]
+    fn an_adopt_reads_back_as_built()
+    {
+        let read = |msg: &IpcMessage| {
+            let msg = IpcMessage {
+                badge: SESSIOND_BADGE,
+                ..*msg
+            };
+            let admitted = crate::gate::gate_with(&TABLE, &msg, |_| {}).ok()?;
+            Some(decode_adopt(&admitted).map(<[u8]>::len))
+        };
+        let adopt = adopt_leader_message(b"app-leader", 4, Some(5)).unwrap();
+        assert_eq!(adopt.caps(), &[4, 5]);
+        assert_eq!(read(&adopt), Some(Ok(10)));
+        let program = adopt_leader_message(b"console", 4, None).unwrap();
+        assert_eq!(program.caps(), &[4]);
+        assert_eq!(read(&program), Some(Ok(7)));
+        let longest = [b'a'; INSTANCE_MAX];
+        let built = adopt_leader_message(&longest, 4, None).unwrap();
+        assert_eq!(read(&built), Some(Ok(INSTANCE_MAX)));
+        assert!(adopt_leader_message(b"", 4, None).is_none());
+        assert!(adopt_leader_message(&[b'a'; INSTANCE_MAX + 1], 4, None).is_none());
+        let trailing = IpcMessage::builder(ADOPT_LEADER)
+            .words(0, adopt.words())
+            .word(adopt.word_count(), 0)
+            .cap(4)
+            .cap(5)
+            .build();
+        assert_eq!(read(&trailing), Some(Err(viewd_errors::INVALID_ARGUMENT)));
     }
 
     // Defect caught: a job started on sessiond's resolver or a launcher's,
@@ -1417,7 +1679,7 @@ mod tests
         assert_eq!(admit(&badge, SESSIOND_BADGE), Err(Refusal::WrongKind));
         let resolve = resolve_message(b"hello").unwrap();
         assert_eq!(admit(&resolve, LEADER_RESOLVER_BADGE), Ok(ViewOp::Resolve));
-        let launch = launch_view_message(&paths, 9);
+        let launch = launch_view_message(&paths, None, 9).unwrap();
         let launcher = |rights| crate::badge::Badge::with_identity_bits(JOB, rights, 7).raw();
         assert_eq!(
             admit(&launch, launcher(JOB_RIGHT_LAUNCH)),
@@ -1437,8 +1699,11 @@ mod tests
             admit(&bare, launcher(JOB_RIGHT_LAUNCH)),
             Err(Refusal::CapCount)
         );
-        let adopt = adopt_leader_message(4);
+        let adopt = adopt_leader_message(b"console", 4, Some(5)).unwrap();
         assert_eq!(admit(&adopt, SESSIOND_BADGE), Ok(ViewOp::AdoptLeader));
+        let mut no_cap = adopt;
+        no_cap.replace_caps(&[]);
+        assert_eq!(admit(&no_cap, SESSIOND_BADGE), Err(Refusal::CapCount));
         assert_eq!(
             admit(&adopt, LEADER_RESOLVER_BADGE),
             Err(Refusal::WrongKind)

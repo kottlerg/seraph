@@ -226,7 +226,7 @@ fn answer(
         }
         (ViewOp::AdoptLeader, Some(viewd)) =>
         {
-            let outcome = launch::adopt_leader(viewd, admitted);
+            let outcome = launch::adopt_leader(viewd, admitted, ipc_buf);
             reply.set_status(outcome.err().unwrap_or(viewd_errors::SUCCESS));
         }
         // `Endpoint::Request` holds only the operations above.

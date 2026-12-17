@@ -47,13 +47,15 @@ mod calls;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use app_manifest::{Ask, Compat, Manifest};
+use app_manifest::{Ask, Compat, Declarations, Manifest};
 use ipc::badge::Badge;
 use ipc::gate::Admitted;
 use ipc::viewd_labels::{self as vl, ViewOp};
 use ipc::{IpcMessage, procmgr_labels, viewd_errors};
 use objsig::app::seal::{Callers, Seal};
-use viewd_compose::launch::{self as compose, Grant, Holdings, Launched, Refusal};
+use viewd_compose::launch::{
+    self as compose, CwdRefusal, Grant, Groups, Holdings, Launched, Launcher, Own, Refusal,
+};
 
 use crate::tree::Viewd;
 
@@ -85,12 +87,37 @@ const _: () = assert!(EVENTS as usize > 2 * (LAUNCH_VIEWS_MAX + JOBS_MAX));
 /// What a launch view holds, as the namespace threads read it.
 pub(crate) struct Served
 {
-    /// The entries granted, and `/tmp`.
+    /// The entries granted, `/tmp`, and the app's own storage.
     pub(crate) grant: Grant,
     /// The apps `/apps` lists when the grant holds no `/apps`: the child's
-    /// own, its interpreter's and those its entry's `views` names, by their
-    /// index in the session view, ascending.
+    /// own, its interpreter's, those its entry's `views` names and those
+    /// its launcher passed, by their index in the session view, ascending.
     pub(crate) apps: Vec<usize>,
+    /// The child's own app.
+    pub(crate) owned: Owned,
+}
+
+/// What a view holds of its own app: `/self`, and, as its entry declares,
+/// the app's settings, its container and its groups.
+pub(crate) struct Owned
+{
+    /// The app's index in the session view.
+    pub(crate) app: usize,
+    /// What its entry's declarations hold.
+    pub(crate) own: Own,
+    /// The app's groups, by their index in the session's table, held when
+    /// it declares `storage`; in the manifest's order.
+    pub(crate) groups: Vec<usize>,
+}
+
+/// What `ADOPT_LEADER` handed over beside the installer.
+struct Adopted
+{
+    /// The session's instance, its profile's name, which keys its
+    /// containers.
+    instance: Vec<u8>,
+    /// The leader's own app, when the leader is an app.
+    leader: Option<Owned>,
 }
 
 /// A launch view the view service holds.
@@ -143,6 +170,11 @@ pub(crate) struct Launches
     state: Mutex<State>,
     /// The event queue procmgr posts the ends to, once [`start`] made it.
     events: OnceLock<u64>,
+    /// What `ADOPT_LEADER` handed over, once it did.
+    adopted: OnceLock<Adopted>,
+    /// The groups the session's views hold. Its own lock, held for a lookup
+    /// or a change and never across a call, and never with the other.
+    groups: Mutex<Groups>,
 }
 
 impl Launches
@@ -159,7 +191,42 @@ impl Launches
                 next_view: 1,
             }),
             events: OnceLock::new(),
+            adopted: OnceLock::new(),
+            groups: Mutex::new(Groups::new()),
         }
+    }
+
+    /// The session's instance, once `ADOPT_LEADER` named it.
+    pub(crate) fn instance(&self) -> Option<&[u8]>
+    {
+        self.adopted
+            .get()
+            .map(|adopted| adopted.instance.as_slice())
+    }
+
+    /// The leader's own app, once `ADOPT_LEADER` found the leader an app.
+    pub(crate) fn leader(&self) -> Option<&Owned>
+    {
+        self.adopted
+            .get()
+            .and_then(|adopted| adopted.leader.as_ref())
+    }
+
+    /// The root pin and the name of the group at `index` in the session's
+    /// table.
+    pub(crate) fn group(&self, index: usize) -> Option<(objsig::enrol::Pin, Vec<u8>)>
+    {
+        self.groups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(index)
+            .map(|(pin, group)| (*pin, group.to_vec()))
+    }
+
+    /// Run `f` on the session's table of groups.
+    fn with_groups<T>(&self, f: impl FnOnce(&mut Groups) -> T) -> T
+    {
+        f(&mut self.groups.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     fn state(&self) -> MutexGuard<'_, State>
@@ -177,15 +244,23 @@ impl Launches
             .map(|view| Arc::clone(&view.served))
     }
 
-    /// Keep `installer`, the view installer over the leader.
+    /// Whether `ADOPT_LEADER` was answered already.
+    fn adopted(&self) -> bool
+    {
+        self.state().installer.is_some()
+    }
+
+    /// Keep `installer`, the view installer over the leader, and what
+    /// `adopted` states.
     ///
     /// # Errors
     ///
-    /// `ALREADY_ADOPTED` when one is kept already; the caller deletes it.
-    pub(crate) fn adopt(&self, installer: u64) -> Result<(), u64>
+    /// `ALREADY_ADOPTED` when an installer is kept already; the caller
+    /// deletes it.
+    fn adopt(&self, installer: u64, adopted: Adopted) -> Result<(), u64>
     {
         let mut state = self.state();
-        if state.installer.is_some()
+        if state.installer.is_some() || self.adopted.set(adopted).is_err()
         {
             return Err(viewd_errors::ALREADY_ADOPTED);
         }
@@ -357,6 +432,7 @@ const fn refusal_code(refusal: &Refusal<'_>) -> u64
         Refusal::NotInView(_) => viewd_errors::NOT_IN_VIEW,
         Refusal::NotAsked(_) => viewd_errors::NOT_ASKED,
         Refusal::BeyondCeiling(_) => viewd_errors::BEYOND_CEILING,
+        Refusal::NotDeclared(_) => viewd_errors::NOT_DECLARED,
     }
 }
 
@@ -380,17 +456,96 @@ pub(crate) fn job_badge(
 }
 
 /// Answer the `ADOPT_LEADER` `admitted` on `viewd`'s view: keep its
-/// installer.
+/// installer and its instance, and find the leader's own app on its
+/// launcher copy, as a launch finds a child's.
 ///
 /// # Errors
 ///
-/// As `viewd_labels::ADOPT_LEADER` states; the cap is deleted.
-pub(crate) fn adopt_leader(viewd: &Viewd, admitted: &Admitted<'_, ViewOp>) -> Result<(), u64>
+/// As `viewd_labels::ADOPT_LEADER` states; the installer is deleted, and
+/// the launcher handle on every path.
+pub(crate) fn adopt_leader(
+    viewd: &Viewd,
+    admitted: &Admitted<'_, ViewOp>,
+    ipc_buf: *mut u64,
+) -> Result<(), u64>
 {
     let installer = admitted.caps().first().copied().unwrap_or(0);
-    viewd.launches().adopt(installer).inspect_err(|_| {
+    let query = admitted.caps().get(1).copied();
+    let outcome = adopted(viewd, admitted, query, ipc_buf)
+        .and_then(|adopted| viewd.launches().adopt(installer, adopted));
+    if let Some(query) = query
+    {
+        let _ = syscall::cap_delete(query);
+    }
+    if outcome.is_err()
+    {
         let _ = syscall::cap_delete(installer);
+    }
+    outcome
+}
+
+/// What the `ADOPT_LEADER` `admitted` hands over beside its installer:
+/// its instance, and the own app of an app leader, read on the launcher
+/// handle `query` its request carries.
+fn adopted(
+    viewd: &Viewd,
+    admitted: &Admitted<'_, ViewOp>,
+    query: Option<u64>,
+    ipc_buf: *mut u64,
+) -> Result<Adopted, u64>
+{
+    let instance = vl::decode_adopt(admitted)?;
+    if !viewd_compose::is_instance(instance)
+    {
+        return Err(viewd_errors::INVALID_ARGUMENT);
+    }
+    if viewd.launches().adopted()
+    {
+        return Err(viewd_errors::ALREADY_ADOPTED);
+    }
+    // A program leader holds no app's own storage. An app leader's app is
+    // procmgr's record, never sessiond's word: an unrecorded one is
+    // refused.
+    let leader = match query
+    {
+        None => None,
+        Some(query) =>
+        {
+            let identity = calls::identity(query, procmgr_labels::IDENTITY_OF_APP, ipc_buf)?
+                .ok_or(viewd_errors::NOT_ADMITTED)?;
+            let app = admitted_app(viewd, &identity)?;
+            let (manifest, object) = sealed(viewd, app, &identity, ipc_buf)?;
+            let stated = stated(viewd, &manifest, &object, &identity.entry)?;
+            Some(owned(viewd, app, stated.declares, &stated.groups)?)
+        }
+    };
+    Ok(Adopted {
+        instance: instance.to_vec(),
+        leader,
     })
+}
+
+/// What a view of the app at `app`, whose entry declares `declares`,
+/// holds of its own app: its groups `groups` held when it holds
+/// `storage`.
+///
+/// # Errors
+///
+/// `LIMIT` when the groups do not fit the session's table.
+fn owned(viewd: &Viewd, app: usize, declares: Declarations, groups: &[&[u8]])
+-> Result<Owned, u64>
+{
+    let own = Own::of(declares, viewd.session());
+    let pin = viewd.view().apps().get(app).map(|held| held.pin);
+    let groups = match pin
+    {
+        Some(pin) if own.storage => viewd
+            .launches()
+            .with_groups(|table| table.hold(&pin, groups.iter().copied()))
+            .ok_or(viewd_errors::LIMIT)?,
+        _ => Vec::new(),
+    };
+    Ok(Owned { app, own, groups })
 }
 
 /// Answer the `LAUNCH_VIEW` `admitted` on `viewd`'s view: compose the
@@ -420,7 +575,23 @@ struct Caller
     job: u32,
     ceiling: Holdings,
     holdings: Holdings,
+    /// The apps the launcher's `/apps` lists, by their index in the
+    /// session view, ascending; `None` for every app of the session view.
+    apps: Option<Vec<usize>>,
     leader: bool,
+}
+
+impl Caller
+{
+    /// Whether the launcher's view holds `/apps/<identifier>`.
+    fn holds_app(&self, viewd: &Viewd, identifier: &[u8]) -> bool
+    {
+        viewd.view().app(identifier).is_some_and(|(index, _)| {
+            self.apps
+                .as_ref()
+                .is_none_or(|apps| apps.binary_search(&index).is_ok())
+        })
+    }
 }
 
 /// The caller a job badge of `identity` and `rights` names.
@@ -437,13 +608,13 @@ fn caller_of(viewd: &Viewd, identity: u64, rights: ipc::badge::Rights) -> Result
     let state = viewd.launches().state();
     let held = state.jobs.get(&job).ok_or(viewd_errors::STALE_JOB)?;
     let ceiling = held.ceiling;
-    let holdings = if view == 0
+    let (holdings, apps) = if view == 0
     {
         if held.launched
         {
             return Err(viewd_errors::JOB_LAUNCHED);
         }
-        viewd.session_holdings()
+        (viewd.session_holdings(), None)
     }
     else
     {
@@ -452,13 +623,20 @@ fn caller_of(viewd: &Viewd, identity: u64, rights: ipc::badge::Rights) -> Result
             .get(&view)
             .filter(|launched| launched.job == job)
             .ok_or(viewd_errors::STALE_JOB)?;
-        launched.served.grant.holdings
+        let served = &launched.served;
+        let holdings = served.grant.holdings;
+        let apps = holdings
+            .access(compose::Entry::Apps)
+            .is_none()
+            .then(|| served.apps.clone());
+        (holdings, apps)
     };
     drop(state);
     Ok(Caller {
         job,
         ceiling,
         holdings,
+        apps,
         leader,
     })
 }
@@ -480,14 +658,16 @@ fn admitted_app(viewd: &Viewd, identity: &calls::Identity) -> Result<usize, u64>
 }
 
 /// What the launched entry's manifest states for its launch: its asks, its
-/// `compat = tmp`, its callers and the indexes of the apps its `views`
-/// names that the session view holds.
+/// declarations, its `compat = tmp`, its callers, the indexes of the apps
+/// its `views` names that the session view holds, and its app's groups.
 struct Stated<'a>
 {
     asks: Vec<Ask<'a>>,
+    declares: Declarations,
     tmp: bool,
     callers: Callers,
     views: Vec<usize>,
+    groups: Vec<&'a [u8]>,
 }
 
 /// The launch of `launcher`'s child on the job badge `admitted` carries,
@@ -499,7 +679,8 @@ fn launch(
     ipc_buf: *mut u64,
 ) -> Result<(), u64>
 {
-    let paths = vl::decode_paths(admitted)?;
+    let request_read = vl::decode_launch(admitted)?;
+    let cwd = request_read.cwd.map(launch_cwd).transpose()?;
     let records = viewd.launches();
     let installer = records.state().installer.ok_or(viewd_errors::NOT_ADOPTED)?;
     let caller = caller_of(viewd, admitted.identity(), admitted.rights())?;
@@ -517,39 +698,39 @@ fn launch(
             .ok_or(viewd_errors::NOT_ADMITTED)?;
         Some(admitted_app(viewd, &record)?)
     };
-    let directory = viewd.app_directory(own).ok_or(viewd_errors::NOT_ADMITTED)?;
-    let manifest = calls::read_manifest(&directory, &identity, ipc_buf)?;
-    let object = crate::resolve::seal_object(viewd, own).map_err(|code| {
-        std::os::seraph::log!(warn: "launch: the app's seal is refused, code {code:#x}");
-        if code == viewd_errors::IO_ERROR
-        {
-            code
-        }
-        else
-        {
-            viewd_errors::MANIFEST_REFUSED
-        }
-    })?;
-    let signed = objsig::trailer::split(&object).map_err(|_| viewd_errors::MANIFEST_REFUSED)?;
-    let seal = Seal::parse(signed.body()).map_err(|_| viewd_errors::MANIFEST_REFUSED)?;
-    let stated = stated(viewd, &manifest, &seal, &identity.entry)?;
+    let (manifest, object) = sealed(viewd, own, &identity, ipc_buf)?;
+    let stated = stated(viewd, &manifest, &object, &identity.entry)?;
     if stated.callers == Callers::Leader && !caller.leader
     {
         return Err(viewd_errors::LEADER_ONLY);
     }
     let asked = Launched {
+        identifier: &identity.identifier,
         asks: &stated.asks,
+        declares: stated.declares,
         tmp: stated.tmp,
     };
-    let grant = compose::grant(asked, paths.iter(), &caller.holdings, &caller.ceiling)
-        .map_err(|r| refusal_code(&r))?;
-    let mut apps: Vec<usize> = [Some(own), interpreter]
-        .into_iter()
-        .flatten()
-        .chain(stated.views.iter().copied())
-        .collect();
-    apps.sort_unstable();
-    apps.dedup();
+    let holds_app = |identifier: &[u8]| caller.holds_app(viewd, identifier);
+    let from = Launcher {
+        session: viewd.session(),
+        holdings: &caller.holdings,
+        holds_app: &holds_app,
+        ceiling: &caller.ceiling,
+    };
+    let composed =
+        compose::grant(asked, request_read.paths.iter(), from).map_err(|r| refusal_code(&r))?;
+    let passed = composed
+        .passed
+        .iter()
+        .filter_map(|identifier| viewd.view().app(identifier).map(|(index, _)| index));
+    let apps = listed(
+        [Some(own), interpreter]
+            .into_iter()
+            .flatten()
+            .chain(stated.views.iter().copied())
+            .chain(passed),
+    );
+    let owned = owned(viewd, own, stated.declares, &stated.groups)?;
     // The leader's launch is its job's first process, observed through the
     // job; any other is observed itself.
     let first = admitted_is_leader(admitted);
@@ -561,12 +742,17 @@ fn launch(
     {
         Ends::WithProcess
     };
-    let (serial, job_badge) =
-        records.make_view(request, caller.job, Served { grant, apps }, ends)?;
+    let served = Served {
+        grant: composed.grant,
+        apps,
+        owned,
+    };
+    let (serial, job_badge) = records.make_view(request, caller.job, served, ends)?;
     let outcome = install(
         viewd,
         (installer, launcher),
         (serial, job_badge, own),
+        cwd,
         ipc_buf,
     );
     match outcome
@@ -588,6 +774,31 @@ fn launch(
     }
 }
 
+/// The working directory `path` a launch names, below the root of the
+/// child's view.
+///
+/// # Errors
+///
+/// `INVALID_ARGUMENT` for a path that is not absolute or holds an empty,
+/// `.` or `..` component, and `CWD_REFUSED` for one under `/self`.
+fn launch_cwd(path: &[u8]) -> Result<&[u8], u64>
+{
+    compose::cwd(path).map_err(|refusal| match refusal
+    {
+        CwdRefusal::Invalid => viewd_errors::INVALID_ARGUMENT,
+        CwdRefusal::UnderSelf => viewd_errors::CWD_REFUSED,
+    })
+}
+
+/// The apps of `apps` a launch view's `/apps` lists: ascending, each once.
+fn listed(apps: impl Iterator<Item = usize>) -> Vec<usize>
+{
+    let mut apps: Vec<usize> = apps.collect();
+    apps.sort_unstable();
+    apps.dedup();
+    apps
+}
+
 /// Whether `admitted` was sent on the leader's job badge, which names the
 /// session view.
 fn admitted_is_leader(admitted: &Admitted<'_, ViewOp>) -> bool
@@ -595,16 +806,49 @@ fn admitted_is_leader(admitted: &Admitted<'_, ViewOp>) -> bool
     badge_names(admitted.identity()).1 == 0
 }
 
-/// What `manifest`, read under `seal`, states for the entry `entry`.
+/// The manifest of the app at `app` that `identity` records, read from its
+/// store directory, and its seal object.
 ///
 /// # Errors
 ///
-/// `MANIFEST_REFUSED` when the manifest does not decode, disagrees with the
-/// seal, or states no such entry; each logged.
+/// `NOT_ADMITTED` for an app the view holds no directory of, `IO_ERROR`
+/// when either cannot be read, and `MANIFEST_REFUSED` for a seal refused;
+/// each logged.
+fn sealed(
+    viewd: &Viewd,
+    app: usize,
+    identity: &calls::Identity,
+    ipc_buf: *mut u64,
+) -> Result<(Vec<u8>, Vec<u8>), u64>
+{
+    let directory = viewd.app_directory(app).ok_or(viewd_errors::NOT_ADMITTED)?;
+    let manifest = calls::read_manifest(&directory, identity, ipc_buf)?;
+    let object = crate::resolve::seal_object(viewd, app).map_err(|code| {
+        std::os::seraph::log!(warn: "launch: the app's seal is refused, code {code:#x}");
+        if code == viewd_errors::IO_ERROR
+        {
+            code
+        }
+        else
+        {
+            viewd_errors::MANIFEST_REFUSED
+        }
+    })?;
+    Ok((manifest, object))
+}
+
+/// What `manifest`, read under the seal `object` holds, states for the
+/// entry `entry`.
+///
+/// # Errors
+///
+/// `MANIFEST_REFUSED` when the seal or the manifest does not decode, the
+/// manifest disagrees with the seal, or it states no such entry; each
+/// logged.
 fn stated<'a>(
     viewd: &Viewd,
     manifest: &'a [u8],
-    seal: &Seal<'_>,
+    object: &[u8],
     entry: &[u8],
 ) -> Result<Stated<'a>, u64>
 {
@@ -612,8 +856,10 @@ fn stated<'a>(
         std::os::seraph::log!(warn: "launch: the manifest is refused: {why}");
         viewd_errors::MANIFEST_REFUSED
     };
+    let signed = objsig::trailer::split(object).map_err(|_| refused("the seal does not split"))?;
+    let seal = Seal::parse(signed.body()).map_err(|_| refused("the seal does not decode"))?;
     let manifest = Manifest::decode(manifest).map_err(|_| refused("it does not decode"))?;
-    app_manifest::agree(&manifest, seal).map_err(|_| refused("it disagrees with the seal"))?;
+    app_manifest::agree(&manifest, &seal).map_err(|_| refused("it disagrees with the seal"))?;
     let entry = manifest
         .entry(entry)
         .ok_or_else(|| refused("it states no such entry"))?;
@@ -624,45 +870,86 @@ fn stated<'a>(
         .collect();
     Ok(Stated {
         asks: entry.asks().collect(),
+        declares: entry.declares,
         tmp: entry.compat().any(|compat| compat == Compat::Tmp),
         callers: entry.callers,
         views: apps,
+        groups: manifest.groups().iter().collect(),
     })
 }
 
 /// Install the launch view `serial` on the child `launcher` names, through
 /// `installer`, granting it `job_badge`: its root the view's, its bundle the
-/// tree of the app `own`, and its end posted under the view's serial.
+/// tree of the app `own`, its working directory the directory at `cwd`
+/// below the view's root when it names one, and its end posted under the
+/// view's serial.
+///
+/// # Errors
+///
+/// `CWD_ABSENT` for a working directory the view does not hold, `IO_ERROR`
+/// when its walk fails, and those of `calls::install`.
 fn install(
     viewd: &Viewd,
     (installer, launcher): (u64, u64),
     (serial, job_badge, own): (u32, u64, usize),
+    cwd: Option<&[u8]>,
     ipc_buf: *mut u64,
 ) -> Result<(), u64>
 {
-    let fail = |code| {
-        let _ = syscall::cap_delete(job_badge);
+    let mut staged: Vec<u64> = vec![job_badge];
+    let fail = |staged: &[u64], code| {
+        for &cap in staged
+        {
+            let _ = syscall::cap_delete(cap);
+        }
         code
     };
-    let queue = *viewd
-        .launches()
-        .events
-        .get()
-        .ok_or_else(|| fail(viewd_errors::OUT_OF_MEMORY))?;
-    let root = viewd
-        .launch_root(serial)
-        .ok_or_else(|| fail(viewd_errors::OUT_OF_MEMORY))?;
+    let Some(&queue) = viewd.launches().events.get()
+    else
+    {
+        return Err(fail(&staged, viewd_errors::OUT_OF_MEMORY));
+    };
+    let Some(root) = viewd.launch_root(serial)
+    else
+    {
+        return Err(fail(&staged, viewd_errors::OUT_OF_MEMORY));
+    };
+    staged.push(root);
     let Some(bundle) = viewd.bundle(own)
     else
     {
-        let _ = syscall::cap_delete(root);
-        return Err(fail(viewd_errors::OUT_OF_MEMORY));
+        return Err(fail(&staged, viewd_errors::OUT_OF_MEMORY));
+    };
+    staged.push(bundle);
+    // The working directory is walked in the child's own view, so a path
+    // it does not hold is absent, whatever the launcher's view holds.
+    let cwd = match cwd
+    {
+        None => None,
+        Some([]) => match viewd.launch_root(serial)
+        {
+            Some(cap) => Some(cap),
+            None => return Err(fail(&staged, viewd_errors::OUT_OF_MEMORY)),
+        },
+        Some(path) => match crate::walk::directory(root, path, crate::LEADER_RIGHTS, ipc_buf)
+        {
+            Ok(cap) => Some(cap),
+            Err(crate::walk::Unreached::Absent) =>
+            {
+                return Err(fail(&staged, viewd_errors::CWD_ABSENT));
+            }
+            Err(crate::walk::Unreached::Failed) =>
+            {
+                return Err(fail(&staged, viewd_errors::IO_ERROR));
+            }
+        },
     };
     calls::install(
         installer,
         launcher,
         calls::Staged {
             root,
+            cwd,
             bundle,
             job: job_badge,
         },

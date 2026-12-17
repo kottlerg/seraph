@@ -180,8 +180,9 @@ service executes as built, since procmgr verified it.
   namespace endpoint serves only the namespace protocol, and the request endpoint only `INIT` and
   `ADOPT_LEADER`, on the badge of sessiond's SEND, `RESOLVE_COMMAND` and `RESOLVE_APP`, on a
   resolver's, `JOB_BADGE`, `REFERRALS` and `VOLUME_PLACER`, on a resolver's that carries
-  `RESOLVER_RIGHT_JOBS`, `LAUNCH_VIEW`, `INHERIT_VIEW` and `TICKET`, on a job badge that carries
-  `JOB_RIGHT_LAUNCH`, and `ADD_VOLUME`, on a volume placer that carries `VOLUME_RIGHT_ADD` and
+  `RESOLVER_RIGHT_JOBS`, `LAUNCH_VIEW`, `INHERIT_VIEW`, `TICKET`, and `RESOLVE_COMMAND` and
+  `RESOLVE_APP` each on a row of its own, on a job badge that carries `JOB_RIGHT_LAUNCH`, and
+  `ADD_VOLUME`, on a volume placer that carries `VOLUME_RIGHT_ADD` and
   nothing else, so a request on the wrong endpoint is refused `REQUEST_REFUSED`, and an `INIT` after
   one that succeeded is refused `ALREADY_INIT`; a `LAUNCH_VIEW` makes no call on its launcher handle
   before procmgr confirms it on the view service's installer, so no request holds the request
@@ -192,8 +193,14 @@ service executes as built, since procmgr verified it.
   `cap_info`, is only sent to, without blocking; a volume's root, checked by `cap_info` as an
   endpoint with Send and Grant, is kept under a name of one path component the placer cannot make
   `.`, `..` or a path, a name placed once, at most `VOLUMES_MAX` (16) a session, and is only
-  forwarded to, each call bounded by `CALL_TIMEOUT_MS`
-  ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § The launch, § Referrals;
+  forwarded to, each call bounded by `CALL_TIMEOUT_MS`; a resolve on a job badge answers only a
+  command or an app of the view the badge names, and with the view service's own read-only trees of
+  the apps, never a store directory, so a launched process learns and holds nothing of the session
+  its view does not; and a launch's `LAUNCH_ASKS` grants an ask of the launched entry only within
+  the launcher's own view, through the grant a named path takes, leaving out what that view does not
+  hold, so it widens no launch past its launcher
+  ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § The launch, § The grant,
+  § Referrals;
   [services/viewd/docs/view.md](../services/viewd/docs/view.md) § Volumes;
   [services/viewd/docs/ipc-interface.md](../services/viewd/docs/ipc-interface.md);
   `services/viewd`).

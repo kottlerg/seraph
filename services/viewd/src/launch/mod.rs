@@ -14,7 +14,10 @@
 //! procmgr recorded it, mapped by a set row of the session; its manifest,
 //! read under the recorded seal and checked against it; and the session
 //! paths the launcher names, each held by the launcher's view, asked by the
-//! entry and within the job's ceiling (`viewd_compose::launch::grant`). The
+//! entry and within the job's ceiling, and with `viewd_labels::LAUNCH_ASKS`
+//! each of the entry's own path asks the launcher's view holds
+//! (`viewd_compose::launch::grant`). A resolve on a job badge reads the
+//! view the badge names ([`resolvable`]). The
 //! launch view is a record the namespace threads read (`crate::tree`), its
 //! nodes those of the session view at the same paths, and the view service
 //! installs it on the child itself (`INSTALL_VIEW`, through the installer
@@ -861,30 +864,12 @@ fn caller_of(viewd: &Viewd, identity: u64, rights: ipc::badge::Rights) -> Result
     let leader = rights.contains(vl::JOB_RIGHT_LEADER);
     let state = viewd.launches().state();
     let held = state.jobs.get(&job).ok_or(viewd_errors::STALE_JOB)?;
-    let ceiling = held.ceiling;
-    let (holdings, apps) = if view == 0
+    if view == 0 && held.launched
     {
-        if held.launched
-        {
-            return Err(viewd_errors::JOB_LAUNCHED);
-        }
-        (viewd.session_holdings(), None)
+        return Err(viewd_errors::JOB_LAUNCHED);
     }
-    else
-    {
-        let launched = state
-            .views
-            .get(&view)
-            .filter(|launched| launched.job == job)
-            .ok_or(viewd_errors::STALE_JOB)?;
-        let served = &launched.served;
-        let holdings = served.grant.holdings;
-        let apps = holdings
-            .access(compose::Entry::Apps)
-            .is_none()
-            .then(|| served.apps.clone());
-        (holdings, apps)
-    };
+    let ceiling = held.ceiling;
+    let (holdings, apps) = view_in(viewd, &state, job, view)?;
     drop(state);
     Ok(Caller {
         job,
@@ -893,6 +878,61 @@ fn caller_of(viewd: &Viewd, identity: u64, rights: ipc::badge::Rights) -> Result
         apps,
         leader,
     })
+}
+
+/// The holdings of the view `view` of the job `job`, the session view for
+/// view 0, and the apps its `/apps` lists, by their index in the session
+/// view, ascending; `None` for every app of the session view.
+///
+/// # Errors
+///
+/// `STALE_JOB` when `state` holds no such view of the job.
+fn view_in(
+    viewd: &Viewd,
+    state: &State,
+    job: u32,
+    view: u32,
+) -> Result<(Holdings, Option<Vec<usize>>), u64>
+{
+    if view == 0
+    {
+        return Ok((viewd.session_holdings(), None));
+    }
+    let launched = state
+        .views
+        .get(&view)
+        .filter(|launched| launched.job == job)
+        .ok_or(viewd_errors::STALE_JOB)?;
+    let served = &launched.served;
+    let holdings = served.grant.holdings;
+    let apps = holdings
+        .access(compose::Entry::Apps)
+        .is_none()
+        .then(|| served.apps.clone());
+    Ok((holdings, apps))
+}
+
+/// What a resolve on the job badge of `identity` answers from: whether the
+/// view the badge names holds `/commands`, and the apps its `/apps` lists
+/// as [`view_in`] gives them. A resolve launches nothing, so the leader's
+/// badge resolves in the session view after its job's first launch too.
+///
+/// # Errors
+///
+/// `STALE_JOB` when the badge's job or view has ended, or the view is not
+/// of the job.
+pub(crate) fn resolvable(viewd: &Viewd, identity: u64) -> Result<(bool, Option<Vec<usize>>), u64>
+{
+    let (job, view) = badge_names(identity);
+    let state = viewd.launches().state();
+    if !state.jobs.contains_key(&job)
+    {
+        return Err(viewd_errors::STALE_JOB);
+    }
+    let held = view_in(viewd, &state, job, view);
+    drop(state);
+    let (holdings, apps) = held?;
+    Ok((holdings.access(compose::Entry::Commands).is_some(), apps))
 }
 
 /// The index in the session view of the app `identity` names: a set row of
@@ -925,7 +965,8 @@ struct Stated<'a>
 }
 
 /// The grant of a child whose app is `identifier` and whose entry states
-/// `stated`, launched by `caller` naming `paths`: kept out of [`launch`],
+/// `stated`, launched by `caller` naming `paths` and granting `grants`:
+/// kept out of [`launch`],
 /// whose frame would otherwise hold the composition's beside the install's.
 ///
 /// # Errors
@@ -937,7 +978,7 @@ fn composed<'a>(
     caller: &Caller,
     stated: &Stated<'_>,
     identifier: &[u8],
-    paths: &vl::Paths<'a>,
+    (paths, grants): (&vl::Paths<'a>, compose::Grants),
 ) -> Result<compose::Composed<'a>, u64>
 {
     let asked = Launched {
@@ -955,7 +996,20 @@ fn composed<'a>(
         volume: &volume,
         ceiling: &caller.ceiling,
     };
-    compose::grant(asked, paths.iter(), from).map_err(|r| refusal_code(&r))
+    compose::grant(asked, paths.iter(), grants, from).map_err(|r| refusal_code(&r))
+}
+
+/// What a launch of `request` grants beside the paths it names.
+const fn grants_of(request: &vl::LaunchRequest<'_>) -> compose::Grants
+{
+    if request.asks
+    {
+        compose::Grants::NamedAndAsks
+    }
+    else
+    {
+        compose::Grants::Named
+    }
 }
 
 /// The launch of `launcher`'s child on the job badge `admitted` carries,
@@ -997,7 +1051,7 @@ fn launch(
         &caller,
         &stated,
         &identity.identifier,
-        &request_read.paths,
+        (&request_read.paths, grants_of(&request_read)),
     )?;
     // A launch naming an entry beyond the ceiling installs nothing and
     // holds nothing of the caller's: the leader answers its ticket.

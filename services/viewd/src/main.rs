@@ -189,8 +189,14 @@ fn answer(
             reply.set_status(viewd_errors::ALREADY_INIT);
         }
         (ViewOp::Init, None) => init_into(admitted, viewd, endpoints, reply),
-        (ViewOp::Resolve | ViewOp::ResolveApp, None) => reply.set_status(viewd_errors::NOT_INIT),
-        (ViewOp::Resolve | ViewOp::ResolveApp, Some(viewd)) =>
+        (
+            ViewOp::Resolve | ViewOp::ResolveApp | ViewOp::ResolveInJob | ViewOp::ResolveAppInJob,
+            None,
+        ) => reply.set_status(viewd_errors::NOT_INIT),
+        (
+            ViewOp::Resolve | ViewOp::ResolveApp | ViewOp::ResolveInJob | ViewOp::ResolveAppInJob,
+            Some(viewd),
+        ) =>
         {
             resolve_into(admitted, viewd, ipc_buf, reply);
         }
@@ -329,7 +335,8 @@ fn volumes_into(admitted: &Admitted<'_, ViewOp>, viewd: &Viewd, request: u64, re
 }
 
 /// Answer the `RESOLVE_COMMAND` or `RESOLVE_APP` `admitted` on `viewd`'s
-/// view into `reply`.
+/// view into `reply`: on the leader's resolver in the session view, on a
+/// job badge in the view it names.
 #[inline(never)]
 fn resolve_into(
     admitted: &Admitted<'_, ViewOp>,
@@ -338,15 +345,29 @@ fn resolve_into(
     reply: &mut Reply,
 )
 {
-    let answer = if admitted.op() == ViewOp::ResolveApp
+    let op = admitted.op();
+    let asker = if matches!(op, ViewOp::ResolveInJob | ViewOp::ResolveAppInJob)
     {
-        vl::decode_resolve_app(admitted)
-            .and_then(|(identifier, entry)| resolve::resolve_app(viewd, identifier, entry, ipc_buf))
+        launch::resolvable(viewd, admitted.identity())
+            .map(|(commands, apps)| resolve::Asker::Job { commands, apps })
     }
     else
     {
-        vl::decode_resolve(admitted).and_then(|name| resolve::resolve(viewd, name, ipc_buf))
+        Ok(resolve::Asker::Leader)
     };
+    let answer = asker.and_then(|asker| {
+        if matches!(op, ViewOp::ResolveApp | ViewOp::ResolveAppInJob)
+        {
+            vl::decode_resolve_app(admitted).and_then(|(identifier, by)| {
+                resolve::resolve_app(viewd, &asker, identifier, by, ipc_buf)
+            })
+        }
+        else
+        {
+            vl::decode_resolve(admitted)
+                .and_then(|name| resolve::resolve(viewd, &asker, name, ipc_buf))
+        }
+    });
     match answer
     {
         Ok(answer) => reply.set_or_delete_caps(answer),

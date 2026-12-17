@@ -2829,6 +2829,7 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
             .get(..usize::from(byte(shape, 1)) % 3)
             .unwrap_or_default(),
         (byte(shape, 2) & 1 == 1).then_some(first),
+        byte(shape, 2) & 4 == 4,
     );
     viewd_inherit_round_trip_holds((byte(shape, 2) & 2 == 2).then_some(first));
     viewd_adopt_round_trip_holds(first);
@@ -2870,6 +2871,9 @@ pub(crate) const VIEW_READS_REFERRALS: u8 = 16;
 pub(crate) const VIEW_READS_VOLUMES: u8 = 32;
 /// [`VIEW_READS_SESSION`] for `INHERIT_VIEW`.
 pub(crate) const VIEW_READS_INHERIT: u8 = 64;
+/// [`VIEW_READS_SESSION`] for `RESOLVE_COMMAND` and `RESOLVE_APP` on a job
+/// badge.
+pub(crate) const VIEW_READS_JOB_RESOLVE: u8 = 128;
 /// Every request [`viewd_requests_hold_on`] can read back.
 pub(crate) const VIEW_READS_ALL: u8 = VIEW_READS_SESSION
     | VIEW_READS_JOB_BADGE
@@ -2877,7 +2881,8 @@ pub(crate) const VIEW_READS_ALL: u8 = VIEW_READS_SESSION
     | VIEW_READS_ADOPT
     | VIEW_READS_REFERRALS
     | VIEW_READS_VOLUMES
-    | VIEW_READS_INHERIT;
+    | VIEW_READS_INHERIT
+    | VIEW_READS_JOB_RESOLVE;
 
 /// [`viewd_requests_hold`] for the requests `table`, a table of rows of
 /// [`viewd_labels::TABLE`], admits. Two rows of one kind never match one
@@ -2897,7 +2902,6 @@ pub(crate) fn viewd_requests_hold_on(
     reads: u8,
 )
 {
-    use crate::procmgr_labels::{CREATE_APP_ENTRY_MAX, CREATE_APP_IDENTIFIER_MAX};
     use crate::viewd_labels::{
         COMMAND_NAME_MAX, INSTANCE_MAX, Paths, VOLUME_NAME_MAX, ViewOp, decode_add_volume,
         decode_adopt, decode_inherit, decode_init, decode_launch, decode_paths, decode_referrals,
@@ -2917,27 +2921,23 @@ pub(crate) fn viewd_requests_hold_on(
     let referrals = reads & VIEW_READS_REFERRALS != 0;
     let volumes = reads & VIEW_READS_VOLUMES != 0;
     let inherit = reads & VIEW_READS_INHERIT != 0;
+    let job_resolve = reads & VIEW_READS_JOB_RESOLVE != 0;
+    let resolve_placed = |name: &[u8]| {
+        view_block_at(&sent, 0, COMMAND_NAME_MAX)
+            .is_some_and(|(block, next)| same(block, name) && next == sent.word_count())
+    };
     let read = match admitted.op()
     {
         ViewOp::Init if session =>
         {
             decode_init(&admitted).map(|request| view_init_placed(&sent, &request))
         }
-        ViewOp::Resolve if session => decode_resolve(&admitted).map(|name| {
-            view_block_at(&sent, 0, COMMAND_NAME_MAX)
-                .is_some_and(|(block, next)| same(block, name) && next == sent.word_count())
-        }),
-        ViewOp::ResolveApp if session =>
-        {
-            decode_resolve_app(&admitted).map(|(identifier, entry)| {
-                view_block_at(&sent, 0, CREATE_APP_IDENTIFIER_MAX).is_some_and(|(block, next)| {
-                    same(block, identifier)
-                        && view_block_at(&sent, next, CREATE_APP_ENTRY_MAX).is_some_and(
-                            |(block, end)| same(block, entry) && end == sent.word_count(),
-                        )
-                })
-            })
-        }
+        ViewOp::Resolve if session => decode_resolve(&admitted).map(resolve_placed),
+        ViewOp::ResolveInJob if job_resolve => decode_resolve(&admitted).map(resolve_placed),
+        ViewOp::ResolveApp if session => decode_resolve_app(&admitted)
+            .map(|(identifier, by)| view_resolve_app_placed(&sent, identifier, by)),
+        ViewOp::ResolveAppInJob if job_resolve => decode_resolve_app(&admitted)
+            .map(|(identifier, by)| view_resolve_app_placed(&sent, identifier, by)),
         ViewOp::JobBadge if job_badge => decode_paths(&admitted).map(|paths| {
             let (placed, at) = placed_paths(&paths, sent.word(0));
             placed && at == sent.word_count()
@@ -2978,7 +2978,9 @@ pub(crate) fn viewd_requests_hold_on(
         | ViewOp::Ticket
         | ViewOp::VolumePlacer
         | ViewOp::AddVolume
-        | ViewOp::InheritView => Ok(false),
+        | ViewOp::InheritView
+        | ViewOp::ResolveInJob
+        | ViewOp::ResolveAppInJob => Ok(false),
     };
     match read
     {
@@ -3083,14 +3085,48 @@ fn view_paths_placed(
     (placed && read == count, at)
 }
 
+/// Whether the `RESOLVE_APP` of `identifier` and `by` read from `sent` is
+/// the identifier's name block at `data[0]`, its length the word's bits
+/// below `RESOLVE_BY_EXEC`, then the entry name's block, or the executable
+/// path's exactly when `data[0]` sets `RESOLVE_BY_EXEC`, each in place, with
+/// the word after the last.
+fn view_resolve_app_placed(
+    sent: &IpcMessage,
+    identifier: &[u8],
+    by: crate::viewd_labels::EntryBy<'_>,
+) -> bool
+{
+    use crate::procmgr_labels::{CREATE_APP_ENTRY_MAX, CREATE_APP_IDENTIFIER_MAX};
+    use crate::viewd_labels::{EntryBy, RESOLVE_BY_EXEC, RESOLVE_EXEC_MAX};
+    let head = sent.word(0);
+    let (second, max, by_exec) = match by
+    {
+        EntryBy::Name(name) => (name, CREATE_APP_ENTRY_MAX, false),
+        EntryBy::Exec(path) => (path, RESOLVE_EXEC_MAX, true),
+    };
+    (head & RESOLVE_BY_EXEC != 0) == by_exec
+        && view_block_of(sent, 0, head & !RESOLVE_BY_EXEC, CREATE_APP_IDENTIFIER_MAX).is_some_and(
+            |(block, next)| {
+                same(block, identifier)
+                    && view_block_at(sent, next, max)
+                        .is_some_and(|(block, end)| same(block, second) && end == sent.word_count())
+            },
+        )
+}
+
 /// Whether the `LAUNCH_VIEW` `request` read from `sent` is its paths' name
 /// blocks from `data[1]` on, each in place, then its working directory's
-/// exactly when `data[0]` sets `LAUNCH_CWD`, with the word after the last.
+/// exactly when `data[0]` sets `LAUNCH_CWD`, with the word after the last,
+/// and grants the entry's asks exactly when `data[0]` sets `LAUNCH_ASKS`.
 fn view_launch_placed(sent: &IpcMessage, request: &crate::viewd_labels::LaunchRequest<'_>) -> bool
 {
-    use crate::viewd_labels::{CWD_PATH_MAX, LAUNCH_CWD};
+    use crate::viewd_labels::{CWD_PATH_MAX, LAUNCH_ASKS, LAUNCH_CWD};
     let head = sent.word(0);
-    let (placed, at) = view_paths_placed(sent, &request.paths, head & !LAUNCH_CWD);
+    if request.asks != (head & LAUNCH_ASKS != 0)
+    {
+        return false;
+    }
+    let (placed, at) = view_paths_placed(sent, &request.paths, head & !(LAUNCH_CWD | LAUNCH_ASKS));
     let end = match request.cwd
     {
         None => (head & LAUNCH_CWD == 0).then_some(at),
@@ -3129,17 +3165,22 @@ fn viewd_job_badge() -> u64
 }
 
 /// A [`viewd_labels::JOB_BADGE`] and a [`viewd_labels::LAUNCH_VIEW`] of
-/// `paths`, the latter naming the working directory `cwd`, are built
+/// `paths`, the latter naming the working directory `cwd` and granting the
+/// entry's asks or not as `asks` says, are built
 /// exactly when there are at most [`viewd_labels::PATHS_MAX`] paths, each 1
 /// to [`viewd_labels::SESSION_PATH_MAX`] bytes, a `cwd` of 1 to
 /// [`viewd_labels::CWD_PATH_MAX`] bytes, and their blocks fit one message;
 /// and one built is admitted on the leader's badge and on a job badge, and
 /// read back as it was built.
-pub(crate) fn viewd_paths_round_trip_holds(paths: &[&[u8]], cwd: Option<&[u8]>)
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "`asks` is the launch's `LAUNCH_ASKS` flag, encoded in bit 33 of `data[0]`"
+)]
+pub(crate) fn viewd_paths_round_trip_holds(paths: &[&[u8]], cwd: Option<&[u8]>, asks: bool)
 {
     use crate::viewd_labels::{
-        CWD_PATH_MAX, LEADER_RESOLVER_BADGE, PATHS_MAX, Paths, SESSION_PATH_MAX, TABLE,
-        decode_launch, decode_paths, job_badge_message, launch_view_message,
+        CWD_PATH_MAX, LEADER_RESOLVER_BADGE, LaunchRequest, PATHS_MAX, Paths, SESSION_PATH_MAX,
+        TABLE, decode_launch, decode_paths, job_badge_message,
     };
     let words = |names: &mut dyn Iterator<Item = &[u8]>| {
         names.fold(1usize, |words, name| {
@@ -3176,7 +3217,12 @@ pub(crate) fn viewd_paths_round_trip_holds(paths: &[&[u8]], cwd: Option<&[u8]>)
             .is_ok_and(|admitted| decode_paths(&admitted).is_ok_and(same_paths)),
         "a JOB_BADGE was not read back as it was built"
     );
-    let Some(mut launch) = launch_view_message(&built, cwd, 1)
+    let request = LaunchRequest {
+        paths: built,
+        cwd,
+        asks,
+    };
+    let Some(mut launch) = request.message(1)
     else
     {
         assert!(
@@ -3194,6 +3240,7 @@ pub(crate) fn viewd_paths_round_trip_holds(paths: &[&[u8]], cwd: Option<&[u8]>)
         gate::gate_with(&TABLE, &launch, |_| {}).is_ok_and(|admitted| {
             decode_launch(&admitted).is_ok_and(|read| {
                 same_paths(read.paths)
+                    && read.asks == asks
                     && match (read.cwd, cwd)
                     {
                         (None, None) => true,
@@ -3305,6 +3352,26 @@ fn view_block_at(req: &IpcMessage, at: usize, max: usize) -> Option<(&[u8], usiz
     padding.iter().all(|&b| b == 0).then_some((name, next))
 }
 
+/// The name block at word `at` of `req` as [`view_block_at`] states it, its
+/// length `len` given in place of word `at`'s, which carries flags beside it.
+fn view_block_of(req: &IpcMessage, at: usize, len: u64, max: usize) -> Option<(&[u8], usize)>
+{
+    let len = usize::try_from(len)
+        .ok()
+        .filter(|&len| len != 0 && len <= max)?;
+    if at >= req.words().len()
+    {
+        return None;
+    }
+    let first = at.saturating_add(1).saturating_mul(WORD);
+    let name = req.data_bytes().get(first..)?.get(..len)?;
+    let next = at.saturating_add(1).saturating_add(len.div_ceil(WORD));
+    let padding = req
+        .data_bytes()
+        .get(first.saturating_add(len)..next.saturating_mul(WORD))?;
+    padding.iter().all(|&b| b == 0).then_some((name, next))
+}
+
 /// An `INIT` of `flags`, `sets`, `charges`, `owner_root` and `machine`
 /// that `viewd_labels::InitRequest::new` takes is admitted on sessiond's
 /// badge and read back as it was built.
@@ -3373,36 +3440,69 @@ pub(crate) fn viewd_resolve_round_trip_holds(name: &[u8])
     );
 }
 
-/// A `RESOLVE_APP` of `identifier` and `entry` is built exactly when both
-/// are in range, admitted on a launcher's badge and read back as it was
-/// built.
-pub(crate) fn viewd_resolve_app_round_trip_holds(identifier: &[u8], entry: &[u8])
+/// A `RESOLVE_APP` of `identifier` and the entry name `second`, and one of
+/// `identifier` and the executable path `second`, are each built exactly
+/// when both are in range and, for the path, their blocks fit one message;
+/// and one built is admitted on the leader's resolver and on a job badge,
+/// each as its row's, and read back as it was built.
+pub(crate) fn viewd_resolve_app_round_trip_holds(identifier: &[u8], second: &[u8])
 {
     use crate::procmgr_labels::{CREATE_APP_ENTRY_MAX, CREATE_APP_IDENTIFIER_MAX};
-    use crate::viewd_labels::{RESOLVER_BADGE, TABLE, decode_resolve_app, resolve_app_message};
+    use crate::viewd_labels::{
+        EntryBy, RESOLVE_EXEC_MAX, RESOLVER_BADGE, TABLE, ViewOp, decode_resolve_app,
+        resolve_app_message, resolve_exec_message,
+    };
     let in_range = |name: &[u8], max: usize| !name.is_empty() && name.len() <= max;
-    let Some(msg) = resolve_app_message(identifier, entry)
-    else
-    {
-        assert!(
-            !in_range(identifier, CREATE_APP_IDENTIFIER_MAX)
-                || !in_range(entry, CREATE_APP_ENTRY_MAX),
-            "a RESOLVE_APP of names in range was not built"
-        );
-        return;
-    };
-    let msg = IpcMessage {
-        badge: RESOLVER_BADGE,
-        ..msg
-    };
-    assert!(
-        gate::gate_with(&TABLE, &msg, |_| {}).is_ok_and(|admitted| {
-            decode_resolve_app(&admitted).is_ok_and(|(read_identifier, read_entry)| {
-                same_bytes(read_identifier, identifier) && same_bytes(read_entry, entry)
+    let blocks = |name: &[u8]| name.len().div_ceil(WORD).saturating_add(1);
+    let fits = blocks(identifier).saturating_add(blocks(second)) <= MSG_DATA_WORDS_MAX;
+    let id_in_range = in_range(identifier, CREATE_APP_IDENTIFIER_MAX);
+    let read_back = |msg: &IpcMessage, by: EntryBy<'_>| {
+        [
+            (RESOLVER_BADGE, ViewOp::ResolveApp),
+            (viewd_job_badge(), ViewOp::ResolveAppInJob),
+        ]
+        .into_iter()
+        .all(|(badge, op)| {
+            let msg = IpcMessage { badge, ..*msg };
+            gate::gate_with(&TABLE, &msg, |_| {}).is_ok_and(|admitted| {
+                admitted.op() == op
+                    && decode_resolve_app(&admitted).is_ok_and(|(read_identifier, read_by)| {
+                        same_bytes(read_identifier, identifier)
+                            && match (read_by, by)
+                            {
+                                (EntryBy::Name(read), EntryBy::Name(built))
+                                | (EntryBy::Exec(read), EntryBy::Exec(built)) =>
+                                {
+                                    same_bytes(read, built)
+                                }
+                                _ => false,
+                            }
+                    })
             })
-        }),
-        "a RESOLVE_APP was not read back as it was built"
-    );
+        })
+    };
+    match resolve_app_message(identifier, second)
+    {
+        Some(msg) => assert!(
+            read_back(&msg, EntryBy::Name(second)),
+            "a RESOLVE_APP was not read back as it was built"
+        ),
+        None => assert!(
+            !id_in_range || !in_range(second, CREATE_APP_ENTRY_MAX),
+            "a RESOLVE_APP of names in range was not built"
+        ),
+    }
+    match resolve_exec_message(identifier, second)
+    {
+        Some(msg) => assert!(
+            read_back(&msg, EntryBy::Exec(second)),
+            "a RESOLVE_APP by executable was not read back as it was built"
+        ),
+        None => assert!(
+            !id_in_range || !in_range(second, RESOLVE_EXEC_MAX) || !fits,
+            "a RESOLVE_APP of an identifier and a path in range was not built"
+        ),
+    }
 }
 
 /// A reply `viewd_labels::ResolveAnswer::from_reply` reads is read in place:
@@ -7007,8 +7107,11 @@ mod tests
                     && match op
                     {
                         ViewOp::Init => decode_init(&admitted).is_ok(),
-                        ViewOp::Resolve => decode_resolve(&admitted).is_ok(),
-                        ViewOp::ResolveApp => decode_resolve_app(&admitted).is_ok(),
+                        ViewOp::Resolve | ViewOp::ResolveInJob => decode_resolve(&admitted).is_ok(),
+                        ViewOp::ResolveApp | ViewOp::ResolveAppInJob =>
+                        {
+                            decode_resolve_app(&admitted).is_ok()
+                        }
                         ViewOp::JobBadge => decode_paths(&admitted).is_ok(),
                         ViewOp::LaunchView => decode_launch(&admitted).is_ok(),
                         ViewOp::AdoptLeader => decode_adopt(&admitted).is_ok(),
@@ -7087,6 +7190,44 @@ mod tests
                 .any(|m| ResolveAnswer::from_reply(m).is_some_and(|a| a.interpreted))
         );
         assert!(seeds.iter().any(|m| InitAnswer::from_reply(m).is_some()));
+    }
+
+    // Defect caught: seeds that no longer reach a resolve on a job badge's
+    // rows, a RESOLVE_APP naming an entry by its executable, or a
+    // LAUNCH_VIEW granting the entry's asks, so the search starts from no
+    // input that reads them.
+    #[test]
+    fn the_seeds_reach_the_job_resolves_and_the_launch_asks()
+    {
+        use crate::viewd_labels::{
+            EntryBy, RESOLVER_BADGE, TABLE, ViewOp, decode_launch, decode_resolve,
+            decode_resolve_app,
+        };
+        let seeds: Vec<IpcMessage> = named_seeds()
+            .iter()
+            .map(|(_, bytes)| input_message(bytes))
+            .collect();
+        let reads = |badge: u64, read: &dyn Fn(&crate::gate::Admitted<'_, ViewOp>) -> bool| {
+            seeds.iter().any(|m| {
+                let m = IpcMessage { badge, ..*m };
+                crate::gate::gate_with(&TABLE, &m, |_| {}).is_ok_and(|admitted| read(&admitted))
+            })
+        };
+        let job = crate::property::viewd_job_badge();
+        assert!(reads(job, &|admitted| admitted.op()
+            == ViewOp::ResolveInJob
+            && decode_resolve(admitted).is_ok()));
+        assert!(reads(job, &|admitted| admitted.op()
+            == ViewOp::ResolveAppInJob
+            && decode_resolve_app(admitted).is_ok()));
+        assert!(reads(RESOLVER_BADGE, &|admitted| {
+            admitted.op() == ViewOp::ResolveApp
+                && matches!(decode_resolve_app(admitted), Ok((_, EntryBy::Exec(_))))
+        }));
+        assert!(reads(job, &|admitted| {
+            admitted.op() == ViewOp::LaunchView
+                && decode_launch(admitted).is_ok_and(|launch| launch.asks)
+        }));
     }
 
     // Defect caught: a referral answer's round trip that compared the names

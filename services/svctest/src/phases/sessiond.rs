@@ -2015,7 +2015,7 @@ fn vfsd_roots(operator: u64, phase: &str)
 /// The names the root of an operator session's view lists, in order: the
 /// profile uses owner storage and sets `view_system`, and its leader is a
 /// program.
-const OPERATOR_VIEW_ROOT: [&[u8]; 9] = [
+const OPERATOR_VIEW_ROOT: [&[u8]; 10] = [
     b"apps",
     b"commands",
     b"files",
@@ -2024,6 +2024,7 @@ const OPERATOR_VIEW_ROOT: [&[u8]; 9] = [
     b"programs",
     b"temp",
     b"runtime",
+    b"volumes",
     b"scratch",
 ];
 

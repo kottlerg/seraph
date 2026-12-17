@@ -717,7 +717,7 @@ const SHARED_GROUP: &str = "test.seraph.declares.shared";
 /// The asks and declarations of the programs set's test apps: each app's
 /// identifier, its entry's name, and what the entry requests; an app that
 /// declares names [`SHARED_GROUP`].
-const REQUESTERS: [(&str, &str, Requests); 10] = [
+const REQUESTERS: [(&str, &str, Requests); 11] = [
     ("test.seraph.asks.none", "none", Requests::NONE),
     (
         "test.seraph.asks.files",
@@ -773,6 +773,14 @@ const REQUESTERS: [(&str, &str, Requests); 10] = [
         "commands",
         Requests {
             asks: Some("commands runtime"),
+            ..Requests::NONE
+        },
+    ),
+    (
+        "test.seraph.asks.volume",
+        "volume",
+        Requests {
+            asks: Some("volume:media"),
             ..Requests::NONE
         },
     ),

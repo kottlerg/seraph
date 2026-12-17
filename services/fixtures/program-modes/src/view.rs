@@ -11,6 +11,8 @@
 //! - `lists:<dir>:<n1>,<n2>,...`: `<dir>` lists exactly the names given, in
 //!   any order; an empty list is an empty directory.
 //! - `absent:<path>`: `<path>` is not found.
+//! - `notfound:<path>`: a lookup of `<path>` answers not found, not a
+//!   refusal or another error.
 //! - `writable:<dir>`: a file made in `<dir>` takes 16 bytes, reads them back
 //!   and is removed.
 //! - `readonly:<dir>`: `<dir>` lists, and a file made in it is refused.
@@ -91,6 +93,7 @@ fn check(arg: &str) -> Result<(), (u8, String)>
         "cwd" => cwd(operand),
         "here" => here(operand),
         "absent" => absent(operand),
+        "notfound" => not_found(operand),
         "writable" => writable(operand),
         "readonly" => readonly(operand),
         _ => return Err((EXIT_USAGE, format!("no check {kind}"))),
@@ -193,6 +196,18 @@ fn absent(path: &str) -> Result<(), String>
     match std::fs::metadata(path)
     {
         Err(_) => Ok(()),
+        Ok(_) => Err(format!("{path} is found")),
+    }
+}
+
+/// Check a lookup of `path` answers not found, not a refusal or another
+/// error.
+fn not_found(path: &str) -> Result<(), String>
+{
+    match std::fs::metadata(path)
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{path} answers {e}, not not found")),
         Ok(_) => Err(format!("{path} is found")),
     }
 }

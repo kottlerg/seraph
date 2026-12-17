@@ -319,8 +319,11 @@ directory holds beside its files (`seal`, `seal.<n>`, `seal.tree`; `objsig::app:
 of one path, no `manifest` file, an entry whose executable is no program-role file, an interpreted
 entry whose interpreter the set does not hold as an entry marked `interpreter`, a manifest that does
 not decode or disagrees with the seal (`src/apps/manifest.rs`, through `shared/app-manifest`), and
-every form the seal's encoder refuses. It signs the seal with the app role alone under the
-identifier, and writes the app's directory, named by the seal hash in hex, with the files, the
+every form the seal's encoder refuses. The one exception to the manifest's check is a test-set path
+no shipped app takes: the image builder seals the programs test set's `DISAGREEING_APP`, whose
+manifest disagrees with its seal on purpose, through `pack_unagreed`. It signs the seal with the app
+role alone under the identifier, and writes the app's directory, named by the seal hash in hex, with
+the files, the
 signed seal and its sub-listings. A set (`encode_set`) holds a row per app, the identifier, the pin
 of the root its seal's chain ends in, the seal hash, and the command names of its unhidden
 `terminal` and `none` entries, refuses two rows of one identifier, and carries the `sequence`
@@ -1541,8 +1544,12 @@ until the call returns, for up to 60 s. A boot whose kill fails names the step i
 QEMU's gdbstub: the breakpoint, the continue to a numbered stop, the read of the stopped CPU, the
 act on it, the step past the breakpoint, its removal or the detach) and the packet it was sending,
 awaiting or acknowledging, and says what QEMU did 8 s later: its exit status, or that it still ran,
-and the reason QMP's `SHUTDOWN` event gave, or that QMP gave none. The QMP and gdbstub sockets are
-`core-death.qmp` and `core-death.gdb` in the case's socket directory ([§ Cases](#cases)).
+and the reason QMP's `SHUTDOWN` event gave, or that QMP gave none. A detach whose reply `OK` has
+arrived is complete: the VM runs from then, so an acknowledgement of that reply that finds the
+socket closed, by a QEMU the death powered off and ended at once, fails no boot, and the kill's
+moment, which the power-off must follow, is taken before the detach is sent. The QMP and
+gdbstub sockets are `core-death.qmp` and `core-death.gdb` in the case's socket directory
+([§ Cases](#cases)).
 
 **memmgr wedged** (`memmgr-loop`, `memmgr-deadlock`: a memmgr that is alive and serves nothing
 powers the system off once the run limit on its threads ends one). Each boot reaches memmgr as its

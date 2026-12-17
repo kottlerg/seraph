@@ -544,7 +544,7 @@ fn wedge_every(
         let mut stub = Stub::connect(sock, ANSWER_TIMEOUT)?;
         stub.request(b"?")?;
         let moved = wedge_every_in_stop(&mut stub, arch, cpus, image, slide)?;
-        stub.expect_ok(b"D")?;
+        stub.detach()?;
         if moved
         {
             return Ok(());
@@ -694,10 +694,10 @@ pub(super) fn move_idle_cpu(
         if let Some(pc) = idle_halt_pc(&mut stub, pc_reg, hw_id, image, slide, halt)?
         {
             stub.expect_ok(format!("P{pc_reg:x}={}", le_hex(to)).as_bytes())?;
-            stub.expect_ok(b"D")?;
+            stub.detach()?;
             return Ok(pc);
         }
-        stub.expect_ok(b"D")?;
+        stub.detach()?;
         drop(stub);
         thread::sleep(MOVE_RETRY);
     }
@@ -1213,7 +1213,7 @@ terminal: READY for injection";
             .collect();
         let (mut stub, server) = scripted_stub(cpus);
         let moved = wedge_every_in_stop(&mut stub, Arch::Riscv64, &hw, &image(), SLIDE);
-        stub.expect_ok(b"D").unwrap();
+        stub.detach().unwrap();
         drop(stub);
         (moved, server.join().unwrap())
     }
@@ -1277,14 +1277,14 @@ terminal: READY for injection";
         let halt = halt_instruction(Arch::Riscv64);
         let (mut stub, server) = scripted_stub(vec![(Mode::User, 0x40_0000)]);
         let pc = idle_halt_pc(&mut stub, 32, 0, &image(), SLIDE, halt).unwrap();
-        stub.expect_ok(b"D").unwrap();
+        stub.detach().unwrap();
         drop(stub);
         assert_eq!(pc, None);
         assert!(!server.join().unwrap().iter().any(|r| r.starts_with('m')));
 
         let (mut stub, server) = scripted_stub(vec![(Mode::Kernel, IDLE_PC)]);
         let pc = idle_halt_pc(&mut stub, 32, 0, &image(), SLIDE, halt).unwrap();
-        stub.expect_ok(b"D").unwrap();
+        stub.detach().unwrap();
         drop(stub);
         assert_eq!(pc, Some(IDLE_PC));
         assert_eq!(

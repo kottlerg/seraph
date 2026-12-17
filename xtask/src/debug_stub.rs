@@ -237,11 +237,12 @@ pub fn rsp_arch(arch: Arch) -> gdb_rsp::target::Arch
 /// made from outside the guest: move its main thread, the first of the
 /// stub's list, to program counter 0, an address no process maps, and
 /// detach, which resumes it there. Returns the program counter it moved the
-/// thread from. A stub that holds no process (it exited, or the stub's walk
+/// thread from and the moment before the detach, which no death the resume
+/// causes can precede. A stub that holds no process (it exited, or the stub's walk
 /// found none) answers `?` as exited, which fails the kill. A main thread
 /// held in a call is read and written again until the call returns
 /// ([`move_held_register`]).
-pub fn kill_held(stub: &mut Stub, arch: Arch, name: &str) -> Result<u64>
+pub fn kill_held(stub: &mut Stub, arch: Arch, name: &str) -> Result<(u64, Instant)>
 {
     let pc_reg = rsp_arch(arch).pc_regnum();
     let halt = stub.request(b"?")?;
@@ -254,8 +255,9 @@ pub fn kill_held(stub: &mut Stub, arch: Arch, name: &str) -> Result<u64>
     }
     stub.expect_ok(b"Hg1")?;
     let pc = move_held_register(stub, pc_reg, 0, IN_CALL_WAIT, IN_CALL_PAUSE)?;
-    stub.expect_ok(b"D")?;
-    Ok(pc)
+    let resumed = Instant::now();
+    stub.detach()?;
+    Ok((pc, resumed))
 }
 /// Set register `regnum` of the selected thread to `value` and return the
 /// value it held: read it, then write it, both again every `pause` for up to

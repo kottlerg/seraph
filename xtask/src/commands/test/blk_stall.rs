@@ -355,7 +355,7 @@ fn set_vector_mask(gdb_path: &Path, table: u64, value: [u8; 4]) -> Result<()>
     stub.request(b"?")?;
     stub.expect_ok(b"Qqemu.PhyMemMode:1")?;
     stub.write_memory(table.saturating_add(VECTOR_CONTROL), &value)?;
-    stub.expect_ok(b"D")
+    stub.detach()
 }
 
 /// The value of the field `key` of the driver's line `line`, which writes

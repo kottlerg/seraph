@@ -297,7 +297,7 @@ fn drive(serial: &mut Serial, args: &CaseArgs, qmp_path: &Path, port: u16) -> Re
     let mut stub = Stub::connect_tcp(&format!("127.0.0.1:{port}"), FIRST_ANSWER_TIMEOUT)?;
     stub.request(b"qSupported")?;
     stub.set_answer_timeout(ANSWER_TIMEOUT)?;
-    stub.expect_ok(b"D")?;
+    stub.detach()?;
     let awaited = [Mark::Ready, Mark::Reconciled, Mark::Prompt];
     serial
         .wait(BOOT_TIMEOUT, |text, complete| {
@@ -355,7 +355,7 @@ fn drive(serial: &mut Serial, args: &CaseArgs, qmp_path: &Path, port: u16) -> Re
 fn kill_and_retry(serial: &mut Serial, stub: &mut Stub, args: &CaseArgs) -> Result<()>
 {
     stub.request(b"qSupported")?;
-    let pc = debug_stub::kill_held(stub, args.arch, TARGET)
+    let (pc, _) = debug_stub::kill_held(stub, args.arch, TARGET)
         .with_context(|| format!("killing {TARGET}"))?;
     step(&format!(
         "launch-stall test: moved {TARGET}'s main thread from {pc:#x} to 0"

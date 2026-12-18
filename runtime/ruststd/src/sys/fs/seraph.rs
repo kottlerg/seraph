@@ -6,7 +6,9 @@
 //! `std::fs::File`, `OpenOptions`, `read_dir`, `metadata`, and the
 //! mutating free functions (`write`, `create_dir`, `remove_file`,
 //! `remove_dir`, `remove_dir_all`, `rename`) backed by vfsd /
-//! fs-driver IPC.
+//! fs-driver IPC. `/dev/stdin`, `/dev/stdout`, `/dev/stderr` and
+//! `/dev/fd/<n>` are answered from the runtime instead
+//! (runtime/ruststd/README.md § Descriptors).
 //!
 //! The choice between the inline `FS_READ` / `FS_WRITE` labels and the
 //! memory-cap `FS_READ_MEMORY` / `FS_WRITE_MEMORY` labels is the client

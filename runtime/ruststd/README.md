@@ -735,15 +735,16 @@ referral ends refused or timed out
 ([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § Referrals).
 
 An app's child takes no capability the spawner did not grant: `CommandExt::namespace_cap`,
-`cwd_dir_cap`, `bootstrap_caps`, a restore and a pinned child are refused `InvalidInput` on an
-app's route before anything is created, since the view service builds the child's namespace and its
+`cwd_dir_cap`, `bootstrap_caps`, a restore and a pinned child are refused `InvalidInput` on an app's
+route before anything is created, since the view service builds the child's namespace and its
 creator rounds are its own; descriptors are refused the same way for another app's entry and a
-command, and a program of the spawner's own app takes them (§ Descriptors). The view service's refusals map to `io::ErrorKind`: `NOT_FOUND` and
-`CWD_ABSENT` to `NotFound`; `NOT_ASKED`, `NOT_IN_VIEW`, `NOT_DECLARED`, `NOT_ADMITTED`,
-`LEADER_ONLY`, `NOT_INHERITABLE` and a referral's end to `PermissionDenied`; `LIMIT` and
-`REFERRALS_FULL` to `QuotaExceeded`; `INVALID_ARGUMENT`, `CWD_REFUSED` and `EXEC_AMBIGUOUS` to
-`InvalidInput`; `MANIFEST_REFUSED` to `InvalidData`; `OUT_OF_MEMORY` to `OutOfMemory`. A refusal
-after the create destroys the created child, which never starts.
+command, and a program of the spawner's own app takes them (§ Descriptors). The view service's
+refusals map to `io::ErrorKind`: `NOT_FOUND` and `CWD_ABSENT` to `NotFound`; `NOT_ASKED`,
+`NOT_IN_VIEW`, `NOT_DECLARED`, `NOT_ADMITTED`, `LEADER_ONLY`, `NOT_INHERITABLE` and a referral's end
+to `PermissionDenied`; `LIMIT` and `REFERRALS_FULL` to `QuotaExceeded`; `INVALID_ARGUMENT`,
+`CWD_REFUSED` and `EXEC_AMBIGUOUS` to `InvalidInput`; `MANIFEST_REFUSED` to `InvalidData`;
+`OUT_OF_MEMORY` to `OutOfMemory`. A refusal after the create destroys the created child, which never
+starts.
 
 ### Working directory
 
@@ -773,11 +774,11 @@ entry; it is `Unsupported` in a process no app's entry made.
 `std::os::seraph::process::ChildExt::process_handle` returns a spawned child's procmgr handle as the
 full `u64` capability handle, for the procmgr labels that take one: the process handle for a child
 made from a file, and for an app's entry or program (§ Spawning) the launcher handle, which starts,
-queries, pipes and destroys the child and nothing else
-([procmgr IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 39). `Child::id`
-returns the child's number (§ Process numbers), never the handle. `ChildExt::main_thread_cap` returns the child's main-thread capability,
-which the spawner keeps from procmgr's create reply until the `Child` drops; a debugger passes it to
-the thread syscalls that inspect and modify the child
+queries, pipes and destroys the child and nothing else ([procmgr IPC
+interface](../../services/procmgr/docs/ipc-interface.md) § Label 39). `Child::id` returns the
+child's number (§ Process numbers), never the handle. `ChildExt::main_thread_cap` returns the
+child's main-thread capability, which the spawner keeps from procmgr's create reply until the
+`Child` drops; a debugger passes it to the thread syscalls that inspect and modify the child
 ([docs/fault-handling.md](../../docs/fault-handling.md) § Debugging). It is zero for an app's entry
 or program, whose creator procmgr gives no thread cap.
 
@@ -796,10 +797,10 @@ own, and `std::os::seraph::process::parent_id` its spawner's, each read from the
 at the call.
 
 A number is the spawner's word about its child, for programs that expect one, and grants nothing:
-procmgr checks only its form, no service reads it, and holding a process's number reaches nothing
-of that process. Two spawners' children can hold the same number. A process whose creator sent no
-numbers reads 0 for both. The numbers are `u32`, upstream's width: a spawner's `u32::MAX`th spawn takes the last,
-and a spawn after it is refused `QuotaExceeded` with nothing created
+procmgr checks only its form, no service reads it, and holding a process's number reaches nothing of
+that process. Two spawners' children can hold the same number. A process whose creator sent no
+numbers reads 0 for both. The numbers are `u32`, upstream's width: a spawner's `u32::MAX`th spawn
+takes the last, and a spawn after it is refused `QuotaExceeded` with nothing created
 ([docs/limits.md](../../docs/limits.md)).
 
 ---

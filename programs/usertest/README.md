@@ -282,10 +282,10 @@ variables). `test.seraph.nested.files` is the programs set's app any caller may 
   grandchild, under the same view, starts at `/apps/test.seraph.asks.none`; a spawn of it in
   `/files`, which the view does not hold, fails `NotFound` and starts nothing. A last spawn of it
   runs the `descriptor` check: the grandchild, numbered by its spawner, spawns its own program twice
-  with descriptor 3 naming that program's file, and each child reports the number `Child::id`
-  names, the grandchild's as its parent's, and the length and hash of the bytes it read at
-  `/dev/fd/3`, on `/dev/stdout` ([runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Process numbers,
-  § Descriptors).
+  with descriptor 3 naming that program's file, and each child reports the number `Child::id` names,
+  the grandchild's as its parent's, and the length and hash of the bytes it read at `/dev/fd/3`, on
+  `/dev/stdout` ([runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Process numbers, §
+  Descriptors).
 - `test.seraph.asks.files`, `/files` and `/apps/test.seraph.nested.files`: `HOME` is `/files`, and
   the build-path variables name the passed tree (`/apps/test.seraph.nested.files/lib/pkgconfig`, the
   tree, `/include`, `/lib`). It spawns the entry `/apps/test.seraph.nested.files/bin/nested-files`,

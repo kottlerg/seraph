@@ -119,9 +119,10 @@ its version gating are defined in [abi/process-abi/README.md](../../abi/process-
 process an app's entry made ([procmgr IPC interface](../../services/procmgr/docs/ipc-interface.md)
 § Label 50). The function is stable: the address, and the page's layout at the version `_start`
 checked. It gives no authority the page's capabilities do not. The runtime reads the granted table
-by name through `bootstrap_cap` (§ Bootstrap caps) and uses its `viewd.job` entry for an app spawn
-(§ Spawning) and for the compatibility variables (§ Compatibility variables); the entry stays the
-table's, so a program that moves or deletes it leaves both without the job badge.
+by name through `bootstrap_cap` (§ Bootstrap caps): it calls through the `viewd.job` entry for an
+app spawn (§ Spawning), and sets the compatibility variables only where the table names `viewd.job`
+(§ Compatibility variables). The name stays in the read-only table, so a program that moves or
+deletes the entry leaves its app spawns without the job badge and its variables as they are.
 
 ---
 

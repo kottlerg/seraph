@@ -19,7 +19,9 @@
 //! body whose digest is the one sessiond accepted. Nothing here makes a
 //! syscall.
 
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 
 use app_manifest::Ask;
 use objsig::enrol::Pin;
@@ -248,6 +250,62 @@ impl Default for Rules
     {
         Self::defaults()
     }
+}
+
+/// An ask as a manifest's `asks` writes it, for a log line.
+pub struct AskText<'s, 'a>(pub &'s Ask<'a>);
+
+impl fmt::Display for AskText<'_, '_>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
+    {
+        fn text(name: &[u8]) -> &str
+        {
+            core::str::from_utf8(name).unwrap_or("?")
+        }
+        match *self.0
+        {
+            Ask::Designated => f.write_str("designated"),
+            Ask::Files => f.write_str("files"),
+            Ask::Namespace => f.write_str("namespace"),
+            Ask::NamespaceRead => f.write_str("namespace:read"),
+            Ask::Home => f.write_str("home"),
+            Ask::Commands => f.write_str("commands"),
+            Ask::Temp => f.write_str("temp"),
+            Ask::Runtime => f.write_str("runtime"),
+            Ask::Pty => f.write_str("pty"),
+            Ask::Volume(name) => write!(f, "volume:{}", text(name)),
+            Ask::Space(name) => write!(f, "space:{}", text(name)),
+            Ask::Capability(name) => f.write_str(text(name)),
+        }
+    }
+}
+
+/// The install path of the grants file of the profile `profile`
+/// (`sessiond_config::GRANTS_DIR`); `None` for a name that is not a label
+/// of 1 or more bytes of `a` to `z`, `0` to `9`, `.`, `_`, `+` and `-`,
+/// which no profile sessiond takes has.
+#[must_use]
+pub fn grants_path(profile: &[u8]) -> Option<String>
+{
+    let label = |b: &u8| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'+' | b'-');
+    let name = core::str::from_utf8(profile)
+        .ok()
+        .filter(|name| !name.is_empty() && name.as_bytes().iter().all(label))?;
+    let dir = sessiond_config::GRANTS_DIR;
+    let suffix = sessiond_config::GRANTS_SUFFIX;
+    let mut path = String::new();
+    let len = dir
+        .len()
+        .saturating_add(1)
+        .saturating_add(name.len())
+        .saturating_add(suffix.len());
+    path.try_reserve_exact(len).ok()?;
+    path.push_str(dir);
+    path.push('/');
+    path.push_str(name);
+    path.push_str(suffix);
+    Some(path)
 }
 
 /// The SHA-512 of a body, as the grants file's index line and procmgr's

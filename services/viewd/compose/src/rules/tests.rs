@@ -138,8 +138,8 @@ fn launched(asks: &[Ask<'_>], rules: &Rules) -> (Holdings, Holdings)
     (composed.grant.holdings, composed.referred)
 }
 
-// Defect caught: an ask left to consent granted within the job's ceiling (the
-// interim rule), a granted ask referred, or a withheld ask referred instead of
+// Defect caught: an ask left to consent granted within the job's ceiling, a
+// granted ask referred, or a withheld ask referred instead of
 // absent.
 #[test]
 fn within_the_ceiling_a_grant_is_held_a_consent_referred_and_a_withheld_ask_absent()
@@ -235,4 +235,25 @@ fn a_grant_reaches_only_its_entry_under_the_pin_that_verified_it()
     {
         assert_eq!(rules_of(grants, pin, identifier, entry), Rules::defaults());
     }
+}
+
+// Defect caught: a grants path built from a profile name that leaves the
+// grants directory or names another file, or an ask logged in another form
+// than the manifest writes it.
+#[test]
+fn a_grants_path_takes_a_label_and_an_ask_reads_as_written()
+{
+    assert_eq!(
+        grants_path(b"usertest").as_deref(),
+        Some("/system/config/grants/usertest.grants")
+    );
+    for name in [&b""[..], b"../x", b"a/b", b"Upper", b"a\0"]
+    {
+        assert_eq!(grants_path(name), None);
+    }
+    let text = |ask| alloc::format!("{}", AskText(&ask));
+    assert_eq!(text(Ask::NamespaceRead), "namespace:read");
+    assert_eq!(text(Ask::Volume(b"media")), "volume:media");
+    assert_eq!(text(Ask::Space(b"org.example")), "space:org.example");
+    assert_eq!(text(Ask::Capability(b"netd.socket")), "netd.socket");
 }

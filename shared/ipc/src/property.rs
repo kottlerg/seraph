@@ -2823,6 +2823,12 @@ fn request_gates_hold(msg: &IpcMessage, badge: u64, shape: u64)
                 mark: msg.word(1),
             }
         }),
+        (flags & crate::viewd_labels::VIEW_GRANTS != 0).then(|| crate::viewd_labels::ImageGrants {
+            profile: second,
+            digest: bytes
+                .first_chunk()
+                .unwrap_or(&[0; 8 * crate::viewd_labels::GRANTS_DIGEST_WORDS]),
+        }),
     );
     viewd_paths_round_trip_holds(
         paths
@@ -2995,10 +3001,15 @@ pub(crate) fn viewd_requests_hold_on(
 /// Whether `request`, an `INIT` the gate admitted, is `sent` read in place:
 /// its flags and set count in words 0 and 1, with the machine set its mark
 /// in word 2 and its handle the last cap, the owner root, if any, the cap
-/// before it, and its set names the blocks after.
+/// before it, its set names the blocks after, and with the grants their
+/// profile name the block after the sets' and their digest the words after
+/// it.
 fn view_init_placed(sent: &IpcMessage, request: &crate::viewd_labels::InitRequest<'_>) -> bool
 {
-    use crate::viewd_labels::{SET_PATH_MAX, VIEW_FLAGS, VIEW_MACHINE_SET, VIEW_OWNER_IN_MEMORY};
+    use crate::viewd_labels::{
+        GRANTS_DIGEST_WORDS, PROFILE_NAME_MAX, SET_PATH_MAX, VIEW_FLAGS, VIEW_GRANTS,
+        VIEW_MACHINE_SET, VIEW_OWNER_IN_MEMORY,
+    };
     // With the machine set, its mark is word 2 and its handle the
     // last cap; the owner root, if any, the cap before it.
     let machine_set = request.flags & VIEW_MACHINE_SET != 0;
@@ -3021,7 +3032,27 @@ fn view_init_placed(sent: &IpcMessage, request: &crate::viewd_labels::InitReques
         at = block.map_or(at, |(_, next)| next);
         count = count.saturating_add(1);
     }
+    // With the grants, the profile's name block after the sets' and the
+    // digest's words after it.
+    let grants_read = match request.grants
+    {
+        Some(grants) =>
+        {
+            let block = view_block_at(sent, at, PROFILE_NAME_MAX);
+            let named = block.is_some_and(|(name, _)| same(name, grants.profile));
+            at = block.map_or(at, |(_, next)| next);
+            let end = at.saturating_add(GRANTS_DIGEST_WORDS);
+            let digest = sent
+                .data_bytes()
+                .get(at.saturating_mul(WORD)..end.saturating_mul(WORD));
+            at = end;
+            named && digest.is_some_and(|digest| same(digest, grants.digest))
+        }
+        None => true,
+    };
     placed
+        && grants_read
+        && (request.flags & VIEW_GRANTS != 0) == request.grants.is_some()
         && request.flags == sent.word(0)
         && request.flags & !VIEW_FLAGS == 0
         && count == sent.word(1)
@@ -3372,19 +3403,20 @@ fn view_block_of(req: &IpcMessage, at: usize, len: u64, max: usize) -> Option<(&
     padding.iter().all(|&b| b == 0).then_some((name, next))
 }
 
-/// An `INIT` of `flags`, `sets`, `charges`, `owner_root` and `machine`
-/// that `viewd_labels::InitRequest::new` takes is admitted on sessiond's
-/// badge and read back as it was built.
+/// An `INIT` of `flags`, `sets`, `charges`, `owner_root`, `machine` and
+/// `grants` that `viewd_labels::InitRequest::new` takes is admitted on
+/// sessiond's badge and read back as it was built.
 pub(crate) fn viewd_init_round_trip_holds(
     flags: u64,
     sets: &[&[u8]],
     charges: [u64; 2],
     owner_root: Option<u64>,
     machine: Option<crate::viewd_labels::MachineSet>,
+    grants: Option<crate::viewd_labels::ImageGrants<'_>>,
 )
 {
     use crate::viewd_labels::{InitRequest, SESSIOND_BADGE, TABLE, decode_init, init_message};
-    let Some(request) = InitRequest::new(flags, sets, charges, owner_root, machine)
+    let Some(request) = InitRequest::new(flags, sets, charges, owner_root, machine, grants)
     else
     {
         return;
@@ -3400,6 +3432,8 @@ pub(crate) fn viewd_init_round_trip_holds(
                     && read.charges == charges
                     && read.owner_root == owner_root
                     && read.machine == machine
+                    && read.grants.map(|g| (g.profile, *g.digest))
+                        == grants.map(|g| (g.profile, *g.digest))
                     && read.sets().count() == sets.len()
                     && read
                         .sets()
@@ -7132,6 +7166,16 @@ mod tests
                 .iter()
                 .any(|m| admitted(m, SESSIOND_BADGE, ViewOp::Init))
         );
+        // An INIT naming the session's image grants.
+        assert!(seeds.iter().any(|m| {
+            let m = IpcMessage {
+                badge: SESSIOND_BADGE,
+                ..*m
+            };
+            crate::gate::gate_with(&TABLE, &m, |_| {}).is_ok_and(|admitted| {
+                decode_init(&admitted).is_ok_and(|request| request.grants.is_some())
+            })
+        }));
         assert!(
             seeds
                 .iter()

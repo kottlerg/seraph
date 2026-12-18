@@ -328,12 +328,11 @@ fn tmp_is_held_with_temp_and_the_compat_declaration()
     assert!(tmp(&[Ask::Namespace], Tmp::Declared, &[ROOT_PATH]));
 }
 
-// Defect caught (interim, #2155 changes this test): an ask within the job's
-// ceiling withheld or referred before the default rules exist. `files` is
-// on consent in both default rule sets, yet is granted while no rule is
-// built.
+// Defect caught: an ask the rules grant withheld or referred within the
+// job's ceiling, so an image grant of `files`, `home` or `namespace` holds
+// nothing.
 #[test]
-fn every_named_ask_within_the_ceiling_is_granted_until_the_default_rules()
+fn every_granted_ask_within_the_ceiling_is_held()
 {
     let leader = leader();
     let whole = all(&leader);

@@ -2328,7 +2328,7 @@ pub(crate) fn put_name_block(out: &mut [u64], at: usize, name: &[u8], max: usize
 
 /// Write `digest` to the [`APP_DIGEST_WORDS`] words of `out` from word `at`,
 /// each word's bytes little-endian. `None` when `out` cannot hold them.
-fn put_digest(out: &mut [u64], at: usize, digest: &[u8; 64]) -> Option<()>
+pub(crate) fn put_digest(out: &mut [u64], at: usize, digest: &[u8; 64]) -> Option<()>
 {
     let words = out.get_mut(at..at.checked_add(APP_DIGEST_WORDS)?)?;
     for (word, chunk) in words.iter_mut().zip(digest.as_chunks::<8>().0)

@@ -119,10 +119,12 @@ pub const JOB_NAME: &str = "viewd.job";
 /// [`VIEW_MACHINE_SET`], `data[2]` the machine-set mark, the highest
 /// machine-set `sequence` a view service reported this boot; then one name
 /// block (`crate::with_name_block`) per set, in the profile's order, each a
-/// set's install path of 1 to [`SET_PATH_MAX`] bytes, and nothing after
-/// them. cap[0] and cap[1]: charge-only handles to the session-scratch node
-/// and to the jobs node, which the view's in-memory trees are charged through
-/// ([`InitRequest::charges`]). Then, when the session holds owner storage,
+/// set's install path of 1 to [`SET_PATH_MAX`] bytes; with [`VIEW_GRANTS`],
+/// the profile's name block of 1 to [`PROFILE_NAME_MAX`] bytes and the
+/// [`GRANTS_DIGEST_WORDS`] words of its grants' digest ([`ImageGrants`]);
+/// and nothing after them. cap[0] and cap[1]: charge-only handles to the
+/// session-scratch node and to the jobs node, which the view's in-memory
+/// trees are charged through ([`InitRequest::charges`]). Then, when the session holds owner storage,
 /// its owner root, never beside [`VIEW_OWNER_IN_MEMORY`]; and with
 /// [`VIEW_MACHINE_SET`], last, a verified-index handle on the machine's
 /// provisioning statement (`procmgr_labels::VERIFIED_INDEX`), through
@@ -422,13 +424,28 @@ pub const VIEW_OWNER_IN_MEMORY: u64 = 1 << 2;
 /// ([`MachineSet`]); the view composes the statement's `apps.set` after
 /// the profile's sets.
 pub const VIEW_MACHINE_SET: u64 = 1 << 3;
+/// [`INIT`] flag: the request names the profile's image grants
+/// ([`ImageGrants`]), its name block after the sets' and the SHA-512 of the
+/// grants file's body that sessiond accepted in the
+/// [`GRANTS_DIGEST_WORDS`] words after it; the view reads
+/// `/system/config/grants/<profile>.grants` and takes only that body.
+pub const VIEW_GRANTS: u64 = 1 << 4;
 /// Every [`INIT`] flag; a request setting any other bit is refused.
-pub const VIEW_FLAGS: u64 = VIEW_SYSTEM | VIEW_PROGRAMS | VIEW_OWNER_IN_MEMORY | VIEW_MACHINE_SET;
+pub const VIEW_FLAGS: u64 =
+    VIEW_SYSTEM | VIEW_PROGRAMS | VIEW_OWNER_IN_MEMORY | VIEW_MACHINE_SET | VIEW_GRANTS;
 
 /// The most sets one [`INIT`] names (`docs/limits.md`).
 pub const SETS_MAX: usize = 4;
 /// The longest install path of a set [`INIT`] names, in bytes.
 pub const SET_PATH_MAX: usize = 64;
+/// The longest profile name an [`INIT`] with [`VIEW_GRANTS`] carries, in
+/// bytes: a profile's name is a label of sessiond's owners, which sessiond
+/// asserts no longer.
+pub const PROFILE_NAME_MAX: usize = 64;
+/// The data words of the grants digest an [`INIT`] with [`VIEW_GRANTS`]
+/// carries: a SHA-512, its bytes in order, as an app digest's
+/// (`procmgr_labels::APP_DIGEST_WORDS`).
+pub const GRANTS_DIGEST_WORDS: usize = crate::procmgr_labels::APP_DIGEST_WORDS;
 /// The longest command name [`RESOLVE_COMMAND`] takes: the longest name
 /// `/commands` lists, a namespace name's (`namespace_protocol::MAX_NAME_LEN`,
 /// which the view service asserts equal).
@@ -461,9 +478,14 @@ pub const INSTANCE_MAX: usize = CREATE_APP_ENTRY_MAX;
 /// wait for the answer lies above it.
 pub const ADOPT_DEADLINE_MS: u32 = 50_000;
 
-/// The most data words of an [`INIT`]: the flags, the count, the mark, and each set's
-/// name block at its longest.
-pub const INIT_MAX_WORDS: usize = 3 + SETS_MAX * (1 + SET_PATH_MAX.div_ceil(8));
+/// The most data words of an [`INIT`]: the flags, the count, the mark, each set's
+/// name block at its longest, and the grants' profile name block at its longest and
+/// digest.
+pub const INIT_MAX_WORDS: usize = 3
+    + SETS_MAX * (1 + SET_PATH_MAX.div_ceil(8))
+    + 1
+    + PROFILE_NAME_MAX.div_ceil(8)
+    + GRANTS_DIGEST_WORDS;
 /// The most data words of a [`JOB_BADGE`] or a [`LAUNCH_VIEW`]: a whole
 /// message's, which bounds the paths' blocks together ([`Paths::new`]).
 pub const PATHS_MAX_WORDS: usize = MSG_DATA_WORDS_MAX;
@@ -851,6 +873,17 @@ pub struct MachineSet
     pub mark: u64,
 }
 
+/// The image grants an [`INIT`] names with [`VIEW_GRANTS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageGrants<'a>
+{
+    /// The profile's name, whose grants file the view reads.
+    pub profile: &'a [u8],
+    /// The SHA-512 of the grants file's body that sessiond accepted under
+    /// the directory's signed index: the view takes no other body.
+    pub digest: &'a [u8; 8 * GRANTS_DIGEST_WORDS],
+}
+
 /// An [`INIT`] request, as [`decode_init`] reads it in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InitRequest<'a>
@@ -865,6 +898,8 @@ pub struct InitRequest<'a>
     pub owner_root: Option<u64>,
     /// The machine set, with [`VIEW_MACHINE_SET`].
     pub machine: Option<MachineSet>,
+    /// The profile's image grants, with [`VIEW_GRANTS`].
+    pub grants: Option<ImageGrants<'a>>,
     sets: [&'a [u8]; SETS_MAX],
     set_count: usize,
 }
@@ -872,11 +907,13 @@ pub struct InitRequest<'a>
 impl<'a> InitRequest<'a>
 {
     /// The request of `flags`, `sets` in the profile's order, the charge
-    /// handles `charges`, `owner_root` and `machine`; `None` when a flag is
-    /// not of [`VIEW_FLAGS`], an owner root comes with
+    /// handles `charges`, `owner_root`, `machine` and `grants`; `None` when a
+    /// flag is not of [`VIEW_FLAGS`], an owner root comes with
     /// [`VIEW_OWNER_IN_MEMORY`], [`VIEW_MACHINE_SET`] is set without a
-    /// machine set or a machine set comes without it, there are more than
-    /// [`SETS_MAX`] sets, or a path is empty or longer than [`SET_PATH_MAX`].
+    /// machine set or a machine set comes without it, [`VIEW_GRANTS`] is set
+    /// without grants or grants come without it, there are more than
+    /// [`SETS_MAX`] sets, a path is empty or longer than [`SET_PATH_MAX`], or
+    /// the grants' profile name is empty or longer than [`PROFILE_NAME_MAX`].
     #[must_use]
     pub fn new(
         flags: u64,
@@ -884,12 +921,15 @@ impl<'a> InitRequest<'a>
         charges: [u64; 2],
         owner_root: Option<u64>,
         machine: Option<MachineSet>,
+        grants: Option<ImageGrants<'a>>,
     ) -> Option<Self>
     {
         if flags & !VIEW_FLAGS != 0
             || sets.len() > SETS_MAX
             || (flags & VIEW_OWNER_IN_MEMORY != 0 && owner_root.is_some())
             || (flags & VIEW_MACHINE_SET != 0) != machine.is_some()
+            || (flags & VIEW_GRANTS != 0) != grants.is_some()
+            || grants.is_some_and(|g| g.profile.is_empty() || g.profile.len() > PROFILE_NAME_MAX)
         {
             return None;
         }
@@ -907,6 +947,7 @@ impl<'a> InitRequest<'a>
             charges,
             owner_root,
             machine,
+            grants,
             sets: held,
             set_count: sets.len(),
         })
@@ -927,8 +968,10 @@ impl<'a> InitRequest<'a>
 /// owner root beside [`VIEW_OWNER_IN_MEMORY`], [`VIEW_MACHINE_SET`]
 /// without a third cap or a fourth cap without it, a set count past
 /// [`SETS_MAX`], a set path that is not a name block of 1 to
-/// [`SET_PATH_MAX`] bytes, or a word after the last block. The caller
-/// deletes the request's caps on a refusal.
+/// [`SET_PATH_MAX`] bytes, with [`VIEW_GRANTS`] a profile name that is not a
+/// name block of 1 to [`PROFILE_NAME_MAX`] bytes or a digest past the words,
+/// or a word after the last block. The caller deletes the request's caps on
+/// a refusal.
 pub fn decode_init<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<InitRequest<'a>, u64>
 {
     let invalid = viewd_errors::INVALID_ARGUMENT;
@@ -968,6 +1011,7 @@ pub fn decode_init<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<InitRequest
         charges: [scratch, jobs],
         owner_root,
         machine,
+        grants: None,
         sets: [&[]; SETS_MAX],
         set_count: count,
     };
@@ -976,6 +1020,18 @@ pub fn decode_init<'a>(admitted: &'a Admitted<'_, ViewOp>) -> Result<InitRequest
         let (path, next) = block_at(admitted, at, SET_PATH_MAX).ok_or(invalid)?;
         *slot = path;
         at = next;
+    }
+    if flags & VIEW_GRANTS != 0
+    {
+        let (profile, next) = block_at(admitted, at, PROFILE_NAME_MAX).ok_or(invalid)?;
+        let end = next.checked_add(GRANTS_DIGEST_WORDS).ok_or(invalid)?;
+        let digest = admitted
+            .data_bytes()
+            .get(next.checked_mul(8).ok_or(invalid)?..end.checked_mul(8).ok_or(invalid)?)
+            .and_then(|bytes| <&[u8; 8 * GRANTS_DIGEST_WORDS]>::try_from(bytes).ok())
+            .ok_or(invalid)?;
+        request.grants = Some(ImageGrants { profile, digest });
+        at = end;
     }
     if at != admitted.words().len()
     {
@@ -1004,6 +1060,18 @@ pub fn init_message(request: &InitRequest<'_>) -> IpcMessage
         // hold SETS_MAX blocks at their longest, so every block is written.
         at =
             crate::procmgr_labels::put_name_block(&mut words, at, path, SET_PATH_MAX).unwrap_or(at);
+    }
+    if let Some(grants) = request.grants
+    {
+        // The name is 1 to PROFILE_NAME_MAX bytes (`InitRequest::new`) and the
+        // words hold its block and the digest after the sets' at their longest.
+        at =
+            crate::procmgr_labels::put_name_block(&mut words, at, grants.profile, PROFILE_NAME_MAX)
+                .unwrap_or(at);
+        if crate::procmgr_labels::put_digest(&mut words, at, grants.digest).is_some()
+        {
+            at = at.saturating_add(GRANTS_DIGEST_WORDS);
+        }
     }
     let mut msg = IpcMessage::builder(INIT)
         .words(0, words.get(..at).unwrap_or_default())
@@ -2071,6 +2139,35 @@ mod proofs
         );
     }
 
+    /// Any `INIT` of up to twelve words on sessiond's badge that sets
+    /// [`super::VIEW_GRANTS`] and names no set, with any other flags and
+    /// caps, is read in place or refused with `INVALID_ARGUMENT`
+    /// (`property::viewd_requests_hold_on`): twelve words reach the
+    /// profile's name block of up to one word and the digest's eight words,
+    /// a block or a digest past the words, and a word after the digest,
+    /// which the eight-word harness above cannot. The longest loop is the
+    /// harness's fill of the 12 words, so an unwind bound of 13 covers it.
+    #[kani::proof]
+    #[kani::unwind(13)]
+    fn every_grants_init_is_read_in_place()
+    {
+        let mut words: [u64; 12] = kani::any();
+        words[0] |= super::VIEW_GRANTS;
+        words[1] = 0;
+        let len: usize = kani::any();
+        kani::assume((2..=12).contains(&len));
+        let caps: [u64; crate::MSG_CAP_SLOTS_MAX] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= crate::MSG_CAP_SLOTS_MAX);
+        let msg = property::message(super::INIT, &caps[..count], &words[..len]);
+        property::viewd_requests_hold_on(
+            &NODE_AND_SESSION,
+            &msg,
+            super::SESSIOND_BADGE,
+            property::VIEW_READS_SESSION,
+        );
+    }
+
     /// Any request of up to eight words, on any label and badge, that
     /// [`JOB_BADGES`] admits, as [`super::TABLE`] does, is read in place or
     /// refused with `INVALID_ARGUMENT`: eight words reach a count and three
@@ -2281,7 +2378,7 @@ mod tests
         assert_eq!(admit(&walk, node_badge()), Ok(ViewOp::Lookup));
         assert_eq!(admit(&walk, SESSIOND_BADGE), Err(Refusal::WrongKind));
         assert_eq!(admit(&walk, RESOLVER_BADGE), Err(Refusal::WrongKind));
-        let init = init_message(&InitRequest::new(0, &[], [5, 6], None, None).unwrap());
+        let init = init_message(&InitRequest::new(0, &[], [5, 6], None, None, None).unwrap());
         assert_eq!(admit(&init, SESSIOND_BADGE), Ok(ViewOp::Init));
         assert_eq!(admit(&init, node_badge()), Err(Refusal::WrongKind));
         assert_eq!(admit(&init, RESOLVER_BADGE), Err(Refusal::WrongKind));
@@ -2355,22 +2452,45 @@ mod tests
             handle: 43,
             mark: 7,
         };
-        for (flags, owner, machine) in [
-            (VIEW_SYSTEM | VIEW_PROGRAMS, None, None),
-            (VIEW_SYSTEM | VIEW_PROGRAMS, Some(41), None),
-            (VIEW_OWNER_IN_MEMORY, None, None),
-            (VIEW_MACHINE_SET, None, Some(machine)),
-            (VIEW_MACHINE_SET | VIEW_SYSTEM, Some(41), Some(machine)),
-            (VIEW_MACHINE_SET | VIEW_OWNER_IN_MEMORY, None, Some(machine)),
+        let digest: [u8; 8 * GRANTS_DIGEST_WORDS] = core::array::from_fn(|i| i as u8);
+        let grants = ImageGrants {
+            profile: &[b'p'; PROFILE_NAME_MAX],
+            digest: &digest,
+        };
+        for (flags, owner, machine, grants) in [
+            (VIEW_SYSTEM | VIEW_PROGRAMS, None, None, None),
+            (VIEW_SYSTEM | VIEW_PROGRAMS, Some(41), None, None),
+            (VIEW_OWNER_IN_MEMORY, None, None, None),
+            (VIEW_MACHINE_SET, None, Some(machine), None),
+            (
+                VIEW_MACHINE_SET | VIEW_SYSTEM,
+                Some(41),
+                Some(machine),
+                None,
+            ),
+            (
+                VIEW_MACHINE_SET | VIEW_OWNER_IN_MEMORY,
+                None,
+                Some(machine),
+                None,
+            ),
+            (VIEW_GRANTS, None, None, Some(grants)),
+            (
+                VIEW_GRANTS | VIEW_MACHINE_SET,
+                Some(41),
+                Some(machine),
+                Some(grants),
+            ),
         ]
         {
-            let request = InitRequest::new(flags, &sets, CHARGES, owner, machine).unwrap();
+            let request = InitRequest::new(flags, &sets, CHARGES, owner, machine, grants).unwrap();
             let read = decode(&init_message(&request), SESSIOND_BADGE, |read| {
                 read == request
                     && read.sets().eq(sets.iter().copied())
                     && read.charges == CHARGES
                     && read.owner_root == owner
                     && read.machine == machine
+                    && read.grants == grants
             });
             assert_eq!(read, Some(Ok(true)));
         }
@@ -2386,14 +2506,15 @@ mod tests
 
     // Defect caught: an INIT with an unknown flag, too many sets, a block
     // past its words, a padding byte that is not zero, a word after the last
-    // block, a charge handle missing, or an owner root beside in-memory owner
-    // storage taken as a view.
+    // block, a charge handle missing, an owner root beside in-memory owner
+    // storage, or grants without their profile name or whole digest taken as
+    // a view.
     #[test]
     fn an_ill_formed_init_is_refused()
     {
         let invalid = Some(Err(viewd_errors::INVALID_ARGUMENT));
         let decode = |msg: &IpcMessage| decode(msg, SESSIOND_BADGE, |_| ());
-        assert_eq!(decode(&init_with(&[16, 0], &CHARGES)), invalid);
+        assert_eq!(decode(&init_with(&[1 << 5, 0], &CHARGES)), invalid);
         assert_eq!(
             decode(&init_with(&[0, SETS_MAX as u64 + 1], &CHARGES)),
             invalid
@@ -2404,7 +2525,7 @@ mod tests
             decode(&init_with(&[0, 1, SET_PATH_MAX as u64 + 1], &CHARGES)),
             invalid
         );
-        let request = InitRequest::new(0, &[b"/a.set"], CHARGES, None, None).unwrap();
+        let request = InitRequest::new(0, &[b"/a.set"], CHARGES, None, None, None).unwrap();
         let built = init_message(&request);
         assert_eq!(decode(&built), Some(Ok(())));
         let mut trailing = built.words().to_vec();
@@ -2418,14 +2539,16 @@ mod tests
         let in_memory = [VIEW_OWNER_IN_MEMORY, 0];
         assert_eq!(decode(&init_with(&in_memory, &CHARGES)), Some(Ok(())));
         assert_eq!(decode(&init_with(&in_memory, &[5, 6, 41])), invalid);
-        assert!(InitRequest::new(VIEW_OWNER_IN_MEMORY, &[], CHARGES, Some(41), None).is_none());
-        assert!(InitRequest::new(16, &[], CHARGES, None, None).is_none());
+        assert!(
+            InitRequest::new(VIEW_OWNER_IN_MEMORY, &[], CHARGES, Some(41), None, None).is_none()
+        );
+        assert!(InitRequest::new(1 << 5, &[], CHARGES, None, None, None).is_none());
         let machine = Some(MachineSet {
             handle: 43,
             mark: 7,
         });
-        assert!(InitRequest::new(VIEW_MACHINE_SET, &[], CHARGES, None, None).is_none());
-        assert!(InitRequest::new(0, &[], CHARGES, None, machine).is_none());
+        assert!(InitRequest::new(VIEW_MACHINE_SET, &[], CHARGES, None, None, None).is_none());
+        assert!(InitRequest::new(0, &[], CHARGES, None, machine, None).is_none());
         // The machine set's mark is data[2]; its handle the last cap.
         let flagged = [VIEW_MACHINE_SET, 0];
         assert_eq!(decode(&init_with(&flagged, &CHARGES)), invalid);
@@ -2445,18 +2568,50 @@ mod tests
             )),
             invalid
         );
-        assert!(InitRequest::new(0, &[b""], CHARGES, None, None).is_none());
-        assert!(InitRequest::new(0, &[&[b'a'; SET_PATH_MAX + 1]], CHARGES, None, None).is_none());
+        assert!(InitRequest::new(0, &[b""], CHARGES, None, None, None).is_none());
+        assert!(
+            InitRequest::new(0, &[&[b'a'; SET_PATH_MAX + 1]], CHARGES, None, None, None).is_none()
+        );
         assert!(
             InitRequest::new(
                 0,
                 &[b"/a.set".as_slice(); SETS_MAX + 1],
                 CHARGES,
                 None,
+                None,
                 None
             )
             .is_none()
         );
+        // The grants' name block follows the sets', its digest the block.
+        let digest = [7u8; 8 * GRANTS_DIGEST_WORDS];
+        let grants = |profile| {
+            Some(ImageGrants {
+                profile,
+                digest: &digest,
+            })
+        };
+        assert!(InitRequest::new(VIEW_GRANTS, &[], CHARGES, None, None, None).is_none());
+        assert!(InitRequest::new(0, &[], CHARGES, None, None, grants(b"p")).is_none());
+        assert!(InitRequest::new(VIEW_GRANTS, &[], CHARGES, None, None, grants(b"")).is_none());
+        let long = [b'p'; PROFILE_NAME_MAX + 1];
+        assert!(InitRequest::new(VIEW_GRANTS, &[], CHARGES, None, None, grants(&long)).is_none());
+        let request =
+            InitRequest::new(VIEW_GRANTS, &[b"/a.set"], CHARGES, None, None, grants(b"p")).unwrap();
+        let built = init_message(&request);
+        assert_eq!(decode(&built), Some(Ok(())));
+        let words = built.words();
+        assert_eq!(
+            decode(&init_with(&words[..words.len() - 1], &CHARGES)),
+            invalid
+        );
+        let mut trailing = words.to_vec();
+        trailing.push(0);
+        assert_eq!(decode(&init_with(&trailing, &CHARGES)), invalid);
+        assert_eq!(decode(&init_with(&[VIEW_GRANTS, 0], &CHARGES)), invalid);
+        let mut long_name = words.to_vec();
+        long_name[4] = PROFILE_NAME_MAX as u64 + 1;
+        assert_eq!(decode(&init_with(&long_name, &CHARGES)), invalid);
     }
 
     // Defect caught: a resolve whose name is read at another length, or one

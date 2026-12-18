@@ -75,6 +75,11 @@ pub struct Record
     /// The view flags its sessions' `INIT` carries
     /// (`viewd_labels::VIEW_SYSTEM`, `VIEW_PROGRAMS`).
     pub view_flags: u64,
+    /// The SHA-512 of its image grants' body, when the signed index of
+    /// [`GRANTS_DIR`] names its grants file and that file decoded: its
+    /// sessions' `INIT` names it (`viewd_labels::VIEW_GRANTS`), and the
+    /// view service takes no other body.
+    pub grants: Option<[u8; 64]>,
     /// The ids of the interfaces image policy binds it to.
     pub interfaces: Vec<String>,
     /// The ids of the interfaces whose recovery console image policy names
@@ -232,11 +237,11 @@ pub fn load(held: u8) -> Loaded
         }
         taken.push((profile, owner));
     }
-    let loaded = Loaded {
+    let mut loaded = Loaded {
         machine: policy.machine.as_ref().map(crate::trust::Admission::of),
         ..judge_set(&taken, &policy)
     };
-    read_grants(&loaded);
+    read_grants(&mut loaded);
     loaded
 }
 
@@ -479,6 +484,7 @@ fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>) ->
         rank: policy.rank(profile.name),
         sets: profile.sets().map(String::from).collect(),
         view_flags: system | programs,
+        grants: None,
         interfaces: policy
             .interfaces()
             .filter_map(|(id, mut profiles)| {
@@ -545,9 +551,10 @@ fn read_profiles() -> Vec<(String, VerifiedData)>
 
 /// Read and decode the image grants the signed index of [`GRANTS_DIR`]
 /// names, refusing, logged, a file that does not decode or whose profile was
-/// not taken. A directory the image lacks holds no grants. Applying them is
-/// #2155's.
-fn read_grants(loaded: &Loaded)
+/// not taken, and keeping for its profile the digest of each body that
+/// decoded, which the profile's sessions' view service takes the grants at
+/// (`crate::view`). A directory the image lacks holds no grants.
+fn read_grants(loaded: &mut Loaded)
 {
     let Some(dir) = IndexedDir::open(GRANTS_DIR)
     else
@@ -575,12 +582,16 @@ fn read_grants(loaded: &Loaded)
                 e.line,
                 e.kind
             ),
-            Ok(_) if loaded.find(name.as_bytes()).is_none() =>
+            Ok(_) => match loaded
+                .find(name.as_bytes())
+                .and_then(|i| loaded.records.get_mut(i))
             {
-                std::os::seraph::log!(warn: "{GRANTS_DIR}/{file} refused: no profile {name} was taken");
-            }
-            Ok(_) =>
-            {}
+                Some(record) => record.grants = Some(*data.body_digest()),
+                None =>
+                {
+                    std::os::seraph::log!(warn: "{GRANTS_DIR}/{file} refused: no profile {name} was taken");
+                }
+            },
         }
     }
 }

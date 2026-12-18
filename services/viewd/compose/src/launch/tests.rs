@@ -7,6 +7,7 @@
 //! caller's view, the entry's asks and the job's ceiling.
 
 use super::*;
+use crate::rules::Rules;
 
 /// A session with owner storage and `/system`, as the test profile's.
 fn leader() -> Holdings
@@ -93,6 +94,7 @@ fn granted<'a>(
         holds_app: &holds_other,
         volume: &placed,
         ceiling,
+        rules: &Rules::granting(asks.iter().copied()),
     };
     grant(entry(asks, tmp, NONE), paths, Grants::Named, launcher).map(|composed| composed.grant)
 }
@@ -381,6 +383,7 @@ fn a_passed_tree_is_one_the_callers_view_holds()
         holds_app: &holds_other,
         volume: &placed,
         ceiling: &empty,
+        rules: &Rules::defaults(),
     };
     let composed = grant(
         entry(&[], Tmp::No, NONE),
@@ -416,6 +419,7 @@ fn own_storage_is_held_by_declaration_alone()
         holds_app: &holds_other,
         volume: &placed,
         ceiling: &whole,
+        rules: &Rules::defaults(),
     };
     let both = Declarations {
         storage: true,
@@ -670,6 +674,7 @@ fn referred<'a>(
         holds_app: &holds_other,
         volume: &placed,
         ceiling,
+        rules: &Rules::granting(asks.iter().copied()),
     };
     grant(entry(asks, Tmp::No, NONE), paths, Grants::Named, launcher)
         .map(|composed| (composed.grant, composed.referred))
@@ -892,6 +897,7 @@ fn with_asks<'a>(
         holds_app: &holds_other,
         volume: &placed,
         ceiling,
+        rules: &Rules::granting(asks.iter().copied()),
     };
     grant(
         entry(asks, Tmp::No, NONE),

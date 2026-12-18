@@ -19,6 +19,9 @@ doctest = false
 app-manifest = { path = "../../../shared/app-manifest" }
 # The name of an app's directory in its store (`objsig::app::store`).
 objsig = { path = "../../../shared/objsig" }
+# The image grants' decoder (`sessiond_config::grants`), through which a
+# session's grants are taken and read (`rules`).
+sessiond-config = { path = "../../sessiond/config" }
 
 [lints]
 workspace = true

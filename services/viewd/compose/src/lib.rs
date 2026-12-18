@@ -533,6 +533,7 @@ pub mod forwards;
 pub mod launch;
 pub mod referral;
 pub mod resolve;
+pub mod rules;
 
 #[cfg(test)]
 mod tests;

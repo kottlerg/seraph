@@ -321,13 +321,16 @@ service executes as built, since procmgr verified it.
   a handle is opened only on an index that verifies in the machine-configuration role under a root
   among the opener's pins, each member it reads is verified the same way and checked against its
   index line, and a process holds at most `INDEX_HANDLES_PER_PROCESS` of them, their indexes on its
-  own account. A set is built only on a session creator carrying `SESSION_RIGHT_TRUST_EXTEND`, from
+  own account. Any holder of a handle may read its index (`READ_INDEX`): the index names only the
+  statement's members and their digests, which no holder is denied since it reads each member
+  through the same handle, and the copy is bounded by `STATEMENT_INDEX_MAX` and charged to the
+  sender, as a `READ_VERIFIED` copy is. A set is built only on a session creator carrying `SESSION_RIGHT_TRUST_EXTEND`, from
   trust files of the app role alone, at most the handle's count of them, none sharing a boot-store
   root's key id under another key, and is charged to the node the sender names. The tree creator it
   mints is served creates and its own release, and its gate refuses `TRUST_EXTEND`, so no holder of
   it, and no process of its tree, mints or widens a set; every child inherits its creator's set
   ([services/procmgr/docs/ipc-interface.md](../services/procmgr/docs/ipc-interface.md) § Label 54 to
-  § Label 58; `services/procmgr/src/trust.rs`, `services/procmgr/process-table/src/trust_sets.rs`).
+  § Label 58, § Label 60; `services/procmgr/src/trust.rs`, `services/procmgr/process-table/src/trust_sets.rs`).
 - procmgr's `QUERY_ROOT` tells its sender no more than its own tree already gives it: it is served
   on the sender's own procmgr cap alone, to a sender whose signature policy holds the app role, and
   answers the scope and label its own tree gives one root pin, read from the boot store and that

@@ -934,6 +934,7 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
 
         procmgr_labels::OPEN_INDEX
         | procmgr_labels::READ_MEMBER
+        | procmgr_labels::READ_INDEX
         | procmgr_labels::CLOSE_INDEX
         | procmgr_labels::TRUST_EXTEND
         | procmgr_labels::RELEASE_TREE_CREATOR =>

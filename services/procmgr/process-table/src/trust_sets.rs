@@ -199,6 +199,10 @@ pub struct IndexRecord
     pub owner_count: u64,
     /// The index's `sequence`.
     pub sequence: u64,
+    /// The pin of the root that verified the index.
+    pub verifier: [u8; 64],
+    /// The SHA-512 of the index's body, as its verified signature states it.
+    pub digest: [u8; 64],
 }
 
 impl IndexRecord
@@ -643,6 +647,8 @@ mod tests
             machine_count: 1,
             owner_count: 0,
             sequence: 3,
+            verifier: [7; 64],
+            digest: [9; 64],
         }
     }
 

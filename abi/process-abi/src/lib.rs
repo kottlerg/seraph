@@ -121,7 +121,11 @@ use core::prelude::rust_2024::*;
 ///      executable procmgr loaded for a process an app's entry made, are
 ///      appended after [`ProcessInfo::granted`]; every other field offset is
 ///      unchanged.
-pub const PROCESS_ABI_VERSION: u32 = 29;
+/// v30: [`ProcessInfo::number`] and [`ProcessInfo::parent_number`], the
+///      numbers the spawner gave the process and itself
+///      (`procmgr_labels::START_PROCESS`), are appended after
+///      [`ProcessInfo::exec_path`]; every other field offset is unchanged.
+pub const PROCESS_ABI_VERSION: u32 = 30;
 
 /// The longest [`ProcessInfo::exec_identifier`], in bytes: the bound of an
 /// app's identifier (`objsig::app::ident::IDENTIFIER_MAX`), which procmgr
@@ -182,9 +186,11 @@ pub const CREATOR_ROUNDS_OWN: u32 = 0;
 
 /// [`ProcessInfo::creator_rounds`]: the creator serves named rounds
 /// (`ipc::bootstrap`, named rounds), which the runtime takes before `main`
-/// into its table of capabilities found by name. procmgr writes it only when
-/// the creator installs its endpoint with `procmgr_labels::CONFIGURE_CREATOR`
-/// naming it; a create's cap[1] serves [`CREATOR_ROUNDS_OWN`].
+/// into its table of capabilities found by name. procmgr writes it when the
+/// creator installs its endpoint with `procmgr_labels::CONFIGURE_CREATOR`
+/// naming it, or when a create sets `procmgr_labels::CREATE_CREATOR_NAMED`
+/// beside its cap[1]; otherwise a create's cap[1] serves
+/// [`CREATOR_ROUNDS_OWN`].
 pub const CREATOR_ROUNDS_NAMED: u32 = 1;
 
 // ── Address space constants ──────────────────────────────────────────────────
@@ -964,6 +970,18 @@ pub struct ProcessInfo
     /// runs, which the seal lists as a program line. Read together,
     /// [`Self::exec_name`].
     pub exec_path: [u8; EXEC_PATH_MAX],
+
+    /// The number the process's spawner gave it, which `START_PROCESS`
+    /// carried (`procmgr_labels::START_PROCESS`): the spawner's word about
+    /// its child, unique among the spawner's children for the spawner's
+    /// life, which names the process to its spawner and grants nothing. Zero
+    /// when the creator numbered none.
+    pub number: u32,
+
+    /// The number the spawner gave itself in the same start: what its own
+    /// `ProcessInfo::number` reads. Zero when the creator numbered none,
+    /// and in a child of an unnumbered spawner.
+    pub parent_number: u32,
 }
 
 impl ProcessInfo
@@ -1371,6 +1389,21 @@ mod tests
         assert_eq!(info.granted_cap(b""), None);
         info.granted_count = u32::MAX;
         assert_eq!(info.granted_cap(b"logs"), Some(12));
+    }
+
+    // Defect guarded: a v30 field placed over an earlier one, which moves a
+    // field a process of v29 reads, or the two numbers over each other.
+    #[test]
+    fn the_numbers_follow_the_exec_name()
+    {
+        assert!(
+            core::mem::offset_of!(ProcessInfo, number)
+                >= core::mem::offset_of!(ProcessInfo, exec_path) + EXEC_PATH_MAX
+        );
+        assert_eq!(
+            core::mem::offset_of!(ProcessInfo, parent_number),
+            core::mem::offset_of!(ProcessInfo, number) + 4
+        );
     }
 
     // Defect guarded: an executable name read past its lengths or with one of

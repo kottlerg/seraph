@@ -305,7 +305,12 @@ variables). `test.seraph.nested.files` is the programs set's app any caller may 
   `/scratch/config`, and `XDG_RUNTIME_DIR` and the four build-path variables are unset. It spawns
   its own program `/self/bundle/bin/none` in the working directory `/self/bundle`, and the
   grandchild, under the same view, starts at `/apps/test.seraph.asks.none`; a spawn of it in
-  `/files`, which the view does not hold, fails `NotFound` and starts nothing.
+  `/files`, which the view does not hold, fails `NotFound` and starts nothing. A last spawn of it
+  runs the `descriptor` check: the grandchild, numbered by its spawner, spawns its own program twice
+  with descriptor 3 naming that program's file, and each child reports the number `Child::id` names,
+  the grandchild's as its parent's, and the length and hash of the bytes it read at `/dev/fd/3`, on
+  `/dev/stdout` ([runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Process numbers, §
+  Descriptors).
 - `test.seraph.asks.files`, `/files` and `/apps/test.seraph.nested.files`: `HOME` is `/files`, and
   the build-path variables name the passed tree (`/apps/test.seraph.nested.files/lib/pkgconfig`, the
   tree, `/include`, `/lib`). It spawns the entry `/apps/test.seraph.nested.files/bin/nested-files`,
@@ -338,8 +343,11 @@ variables). `test.seraph.nested.files` is the programs set's app any caller may 
 - `test.seraph.declares.settings`, no path: `XDG_CONFIG_HOME` is `/self/settings`, and with no
   container `HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME` are `/scratch`.
 
-usertest, a leader that holds no job badge, then spawns `/apps/test.seraph.nested/bin/nested` and
-`/commands/nested` itself, each refused `Unsupported`. Its testers, programs under
+usertest then spawns the file `/system/tests/fixtures/programs/program-modes` with the same
+`descriptor` check on the file's route: the child, numbered by usertest, spawns the file twice with
+descriptor 3 naming it, and checks each child's report as above. usertest, a leader that holds no
+job badge, then spawns `/apps/test.seraph.nested/bin/nested` and `/commands/nested` itself, each
+refused `Unsupported`. Its testers, programs under
 `/system/tests/programs`, spawn by path from their files as before (§ Testers).
 
 ---

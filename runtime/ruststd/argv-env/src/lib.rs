@@ -49,6 +49,7 @@ const _: &str = core::env!("SERAPH_STD_DEPS_DIGEST");
 use core::prelude::rust_2024::*;
 
 pub mod app;
+pub mod dev;
 
 /// Where a blob lies, from its `ProcessInfo` offset, length and count:
 /// `(offset, len)` in bytes from the `ProcessInfo` page base, or `None` when

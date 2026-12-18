@@ -50,7 +50,7 @@ The struct MUST be `#[repr(C)]` with stable layout. The process MUST check
 The authoritative field list, with per-field doc comments and exact order, is
 [`src/lib.rs`](src/lib.rs) (`struct ProcessInfo`). This README summarises the
 field groups rather than mirroring every field, so the two cannot drift. As of
-`PROCESS_ABI_VERSION` 29 the groups are (every `*_cap` field a `u64` capability
+`PROCESS_ABI_VERSION` 30 the groups are (every `*_cap` field a `u64` capability
 handle):
 
 - **Process identity** — `version`, `self_thread_cap`, `self_aspace_cap`,
@@ -115,6 +115,12 @@ handle):
   its seal path there, up to `EXEC_PATH_MAX` (255) bytes, the seal format's bounds.
   `ProcessInfo::exec_name` reads both; empty in any other process
   ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 39).
+- **Process numbers** (v30) — `number` and `parent_number`, `u32` each: the number the creator
+  gave this process and the creator's own, which procmgr writes from the creator's
+  `START_PROCESS` ([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md)
+  § Label 2). A number is the spawner's word about its child, a name that grants nothing, which
+  no service reads; both are 0 when the creator numbered none
+  ([runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Process numbers).
 
 Every cap field names a `CSpace` slot (`0` = absent); `*_vaddr` / size / count
 fields are plain values.

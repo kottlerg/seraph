@@ -24,11 +24,12 @@ the session's life, and serves the view service a cap on each in its named round
   `VOLUME_PLACER`, and sessiond a copy of it for an app leader's `RESOLVE_APP`; a job badge (kind 3)
   serves `LAUNCH_VIEW`, `TICKET`, `INHERIT_VIEW`, and `RESOLVE_COMMAND` and `RESOLVE_APP` within
   the view it names, and a volume placer (kind 4, `VOLUME_PLACER_BADGE`) `ADD_VOLUME` alone.
-- **The jobs endpoint**, which the view service makes at `INIT` and sessiond never holds, on which
-  `JOB_THREADS` (3) threads receive and every launch view's job badge (kind 3) is minted. It
-  serves `LAUNCH_VIEW`, `INHERIT_VIEW`, `TICKET`, `RESOLVE_COMMAND` and `RESOLVE_APP`; any other
-  operation sent on it is refused `WrongKind` ([view.md](view.md) § Threads, [launch.md](launch.md)
-  § Jobs and badges).
+- **The jobs endpoint**, which the view service creates at `INIT` beneath its copy of the request
+  endpoint and sessiond never holds, so sessiond's revoke of the request endpoint's original at the
+  session's end frees it and every badge minted on it; on it `JOB_THREADS` (3) threads receive and
+  every launch view's job badge (kind 3) is minted. It serves `LAUNCH_VIEW`, `INHERIT_VIEW`,
+  `TICKET`, `RESOLVE_COMMAND` and `RESOLVE_APP`; any other operation sent on it is refused
+  `WrongKind` ([view.md](view.md) § Threads, [launch.md](launch.md) § Jobs and badges).
 - **The namespace endpoint**, `viewd.namespace`, from which the view service mints every node cap
   of the view (namespace-protocol's badge: the node in bits 0 to 39, the rights from bit 40, of kind
   0) and on which its namespace threads receive.

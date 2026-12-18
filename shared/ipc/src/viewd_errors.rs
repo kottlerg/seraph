@@ -96,8 +96,9 @@ pub const EXEC_AMBIGUOUS: u64 = 32;
 /// outside the tmpfs trees was not admitted, while other walks of its job or
 /// of the session's jobs wait on servers (`docs/limits.md`): nothing was
 /// installed, and the request may be sent again, which
-/// `viewd_labels::CWD_BUSY_WAIT_MS` bounds. It is checked before any other
-/// refusal and a referral, which a request sent again once a walk ends then
-/// meets. Not `LIMIT`, which no repeat of the request passes while the view
+/// `viewd_labels::CWD_BUSY_WAIT_MS` bounds. It is checked once the request
+/// decodes and its badge resolves, before any refusal or referral that needs
+/// procmgr or the composition, which a request sent again once a walk ends
+/// then meets. Not `LIMIT`, which no repeat of the request passes while the view
 /// service holds what it holds.
 pub const CWD_BUSY: u64 = 33;

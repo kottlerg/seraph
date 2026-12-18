@@ -221,8 +221,9 @@ pub const JOB_BADGE: u64 = 4;
 /// `CWD_REFUSED` for a working directory under `/self`, or under `/scratch` on
 /// the leader's job badge, `CWD_ABSENT` for one the child's view does not hold,
 /// `CWD_BUSY` for one outside the tmpfs trees whose walk the view service
-/// does not admit while other walks wait on servers, checked before any
-/// other refusal and a referral, which may be sent again for
+/// does not admit while other walks wait on servers, checked once the
+/// request decodes and its badge resolves, before any refusal or referral
+/// that needs procmgr or the composition, which may be sent again for
 /// [`CWD_BUSY_WAIT_MS`],
 /// `NOT_ADMITTED` for a launcher handle without Send or Grant, or one procmgr
 /// does not confirm as an unstarted child of the leader's tree whose view no

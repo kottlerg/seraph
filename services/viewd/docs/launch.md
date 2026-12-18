@@ -88,8 +88,9 @@ session paths of the entries to grant, whether to grant the launched entry's own
    that names none gives the child none. A path outside the tmpfs trees on a launch view's badge is
    walked only once the jobs threads admit the walk, and is refused `CWD_BUSY` otherwise, the
    launcher sending it again ([view.md](view.md) § Threads); whether it would be admitted is
-   checked first, before step 1 and every other check, so such a launch is answered `CWD_BUSY`
-   before any refusal or referral of the steps above.
+   checked before step 1, once the request decodes and its badge resolves, so such a launch is
+   answered `CWD_BUSY` after the refusals of its decoding and its badge, and before any refusal or
+   referral of the steps above.
 6. **Installs the view** through the view installer sessiond handed over with `ADOPT_LEADER`
    (`INSTALL_VIEW`): the launch view's root, the tree of the child's own app as its bundle, the
    working directory, and its job badge as `viewd.job`. Before the commit it observes the child

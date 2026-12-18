@@ -30,7 +30,9 @@ use sessiond_config::profile::{self, Leader, OnExit, Persist, Profile, Restart, 
 use sessiond_config::{grants, policy, set};
 
 use ipc::badge::Rights;
-use sessiond_config::{GRANTS_DIR, GRANTS_SUFFIX, POLICY_PATH, PROFILE_SUFFIX, PROFILES_DIR};
+use sessiond_config::{
+    GRANTS_DIR, GRANTS_SUFFIX, MACHINE_GRANTS_PATH, POLICY_PATH, PROFILE_SUFFIX, PROFILES_DIR,
+};
 use sessiond_owners::{Label, OwnerId};
 use sessiond_table::OwnerStorage;
 
@@ -242,6 +244,7 @@ pub fn load(held: u8) -> Loaded
         ..judge_set(&taken, &policy)
     };
     read_grants(&mut loaded);
+    read_machine_grants();
     loaded
 }
 
@@ -507,7 +510,8 @@ fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>) ->
                 | policy::Line::Clients { .. }
                 | policy::Line::MachineConfig(_)
                 | policy::Line::MachineTrust(_)
-                | policy::Line::OwnerTrust(_) => None,
+                | policy::Line::OwnerTrust(_)
+                | policy::Line::Ceiling { .. } => None,
             })
             .collect(),
         endpoints: profile
@@ -593,6 +597,35 @@ fn read_grants(loaded: &mut Loaded)
                 }
             },
         }
+    }
+}
+
+/// Read and decode image policy's grants ceiling, [`MACHINE_GRANTS_PATH`],
+/// through procmgr's verified read alone, as image policy is read: a file
+/// that does not decode is refused, logged. An image with no such file has
+/// an empty ceiling, under which a machine grant gives no ask. The machine
+/// statement's grants, which the ceiling bounds, are applied by #2156.
+fn read_machine_grants()
+{
+    match read(MACHINE_GRANTS_PATH)
+    {
+        Ok(data) =>
+        {
+            if let Err(e) = grants::decode(b"machine", data.bytes())
+            {
+                std::os::seraph::log!(
+                    warn: "{MACHINE_GRANTS_PATH} refused at line {}, no machine grant gives an ask: {:?}",
+                    e.line,
+                    e.kind
+                );
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound =>
+        {}
+        Err(e) => std::os::seraph::log!(
+            warn: "{MACHINE_GRANTS_PATH} not read, no machine grant gives an ask: {:?}",
+            e.kind()
+        ),
     }
 }
 

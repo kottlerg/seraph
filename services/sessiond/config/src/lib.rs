@@ -48,6 +48,12 @@ pub const PROFILE_SUFFIX: &str = ".profile";
 /// Image policy's install path: one file, read alone, with no index.
 pub const POLICY_PATH: &str = "/system/config/sessiond/policy.conf";
 
+/// The install path of image policy's grants ceiling: the asks a machine
+/// grant may give each identity and entry, in the image grants' format
+/// (`grants`); one file, read alone, with no index. With no file a machine
+/// grant gives no ask.
+pub const MACHINE_GRANTS_PATH: &str = "/system/config/sessiond/machine.grants";
+
 /// The directory of the image grants, under its signed index: one file per
 /// profile, its name the profile's then [`GRANTS_SUFFIX`].
 pub const GRANTS_DIR: &str = "/system/config/grants";
@@ -129,9 +135,10 @@ pub enum ErrorKind
     /// `seeds` on a profile an app leads: the seeds reach a leader only in
     /// its named rounds, which an app leader does not serve.
     SeedsAppLeader,
-    /// Image policy sets `machine-config.trust` or `owner-trust.trust`
-    /// with no `machine-config` line, which admits no statement to count.
-    CountWithoutAdmit,
+    /// Image policy sets `machine-config.trust`, `owner-trust.trust`,
+    /// `machine-config.sections` or `machine-config.profile-fields` with no
+    /// `machine-config` line, which admits no statement to count or bound.
+    WithoutAdmit,
 }
 
 impl core::fmt::Display for Error
@@ -168,9 +175,9 @@ impl core::fmt::Display for Error
                 f.write_str("endpoints or uses on a profile an app leads")
             }
             ErrorKind::SeedsAppLeader => f.write_str("seeds on a profile an app leads"),
-            ErrorKind::CountWithoutAdmit =>
+            ErrorKind::WithoutAdmit =>
             {
-                f.write_str("a trust count with no machine-config line")
+                f.write_str("a trust count or a ceiling with no machine-config line")
             }
         }
     }

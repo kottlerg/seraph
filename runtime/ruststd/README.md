@@ -737,7 +737,8 @@ referral ends refused or timed out
 An app's child takes no capability the spawner did not grant: `CommandExt::namespace_cap`,
 `cwd_dir_cap`, `bootstrap_caps`, a restore and a pinned child are refused `InvalidInput` on an
 app's route before anything is created, since the view service builds the child's namespace and its
-creator rounds are its own. The view service's refusals map to `io::ErrorKind`: `NOT_FOUND` and
+creator rounds are its own; descriptors are refused the same way for another app's entry and a
+command, and a program of the spawner's own app takes them (§ Descriptors). The view service's refusals map to `io::ErrorKind`: `NOT_FOUND` and
 `CWD_ABSENT` to `NotFound`; `NOT_ASKED`, `NOT_IN_VIEW`, `NOT_DECLARED`, `NOT_ADMITTED`,
 `LEADER_ONLY`, `NOT_INHERITABLE` and a referral's end to `PermissionDenied`; `LIMIT` and
 `REFERRALS_FULL` to `QuotaExceeded`; `INVALID_ARGUMENT`, `CWD_REFUSED` and `EXEC_AMBIGUOUS` to
@@ -774,12 +775,32 @@ full `u64` capability handle, for the procmgr labels that take one: the process 
 made from a file, and for an app's entry or program (§ Spawning) the launcher handle, which starts,
 queries, pipes and destroys the child and nothing else
 ([procmgr IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 39). `Child::id`
-returns only the handle's slot index, since upstream fixes its width at `u32` and the handle's
-generation sits above that. `ChildExt::main_thread_cap` returns the child's main-thread capability,
+returns the child's number (§ Process numbers), never the handle. `ChildExt::main_thread_cap` returns the child's main-thread capability,
 which the spawner keeps from procmgr's create reply until the `Child` drops; a debugger passes it to
 the thread syscalls that inspect and modify the child
 ([docs/fault-handling.md](../../docs/fault-handling.md) § Debugging). It is zero for an app's entry
 or program, whose creator procmgr gives no thread cap.
+
+---
+
+## Process numbers
+
+A process numbers the children it spawns, from 1, in the order of their spawns: `Command::spawn`
+takes the next number before it creates the child, never takes one twice in the spawner's life, and
+sends it with the spawner's own number in `START_PROCESS`
+([procmgr IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 2), which writes
+both into the child's `ProcessInfo` (`number`, `parent_number`;
+[abi/process-abi](../../abi/process-abi/README.md)). A spawn that fails after taking its number
+leaves the number unused. `Child::id` returns the child's number, `std::process::id` the process's
+own, and `std::os::seraph::process::parent_id` its spawner's, each read from the `ProcessInfo` page
+at the call.
+
+A number is the spawner's word about its child, for programs that expect one, and grants nothing:
+procmgr checks only its form, no service reads it, and holding a process's number reaches nothing
+of that process. Two spawners' children can hold the same number. A process whose creator sent no
+numbers reads 0 for both. The numbers are `u32`, upstream's width: a spawner's `u32::MAX`th spawn takes the last,
+and a spawn after it is refused `QuotaExceeded` with nothing created
+([docs/limits.md](../../docs/limits.md)).
 
 ---
 
@@ -811,8 +832,10 @@ A creator may serve named rounds instead (`ipc::bootstrap`, named rounds): capab
 finds by name rather than by position, as sessiond serves each session's leader. procmgr writes
 `ProcessInfo.creator_rounds` `CREATOR_ROUNDS_NAMED` when the creator installs its endpoint with
 `CONFIGURE_CREATOR` naming that protocol
-([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 37); a create's
-cap[1] serves `CREATOR_ROUNDS_OWN`, the program's own rounds, which std leaves to the program.
+([procmgr's IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 37), or a create
+sets `CREATE_CREATOR_NAMED` beside its cap[1] (§ Label 1), as std's spawn with descriptors does
+(§ Descriptors); otherwise a create's cap[1] serves `CREATOR_ROUNDS_OWN`, the program's own rounds,
+which std leaves to the program.
 `_start` drains the named rounds before `main`, with `ipc::bootstrap::request_named`, into a table
 of `BOOTSTRAP_NAMES_MAX` entries in std's data, so they are found from `main`'s first line with
 `std::os::seraph::bootstrap_cap(name)`. A name no round gave is looked up in the granted table
@@ -828,8 +851,44 @@ rounds.
 
 The serve is a receive on the calling thread, which releases any reply that thread still owes
 ([docs/ipc-design.md](../../docs/ipc-design.md) § The Call/Reply Model), so a server thread replies
-to its caller before it spawns a child with bootstrap caps; a spawn without them only calls. A
-receive an upcall or a thread stop cancels took no request, and is received again.
+to its caller before it spawns a child with bootstrap caps or descriptors; a spawn without them
+only calls. A receive an upcall or a thread stop cancels took no request, and is received again.
+
+---
+
+## Descriptors
+
+`std::os::seraph::process::CommandExt::descriptor(n, cap)` passes the child `cap`, a file's node
+cap, as its descriptor `n`; the cap's ownership moves to the `Command`, and a later call for the
+same `n` deletes the earlier cap. The child finds it among its named caps (§ Named rounds) under
+`fd.<n>`, `n` in decimal, and `std::fs` opens it at `/dev/fd/<n>`. `spawn` refuses with
+`InvalidInput`, before anything is created, a number below 3, the stdio streams' (§ Pipes); more
+than `BOOTSTRAP_NAMES_MAX` descriptors, what the child's table holds; and descriptors beside
+`bootstrap_caps` or a restore, since one creator endpoint serves one protocol. It carries its
+creator endpoint in the create with `CREATE_CREATOR_NAMED`
+([procmgr IPC interface](../../services/procmgr/docs/ipc-interface.md) § Label 1), so procmgr writes
+the child's `creator_rounds` `CREATOR_ROUNDS_NAMED`, and once the child has started serves the
+descriptors in named rounds (`ipc::bootstrap::pack_named`) as § Bootstrap caps serves positional
+ones, under the same call deadline and death watch; the caps no round moved are deleted.
+
+A file's child and a program of the spawner's own app take descriptors: the own program runs in its
+spawner's view (§ Spawning), so a descriptor stays in the sandbox it came from. Another app's entry
+and a command are refused `InvalidInput` with nothing created. Their view is built from what the
+job holds and never from their spawner's
+([docs/application-model.md](../../docs/application-model.md) § Principles), and every capability
+such a child holds is one the view service chose; a descriptor would carry the spawner's capability
+across the app boundary past that choice.
+
+`std::fs` answers four forms of absolute path from the runtime, never the namespace
+(`argv_env::dev::dev_path`): `/dev/stdin`, `/dev/stdout`, `/dev/stderr` and `/dev/fd/<c>`.
+`/dev/fd/0` to `/dev/fd/2` and the three names open the stdio stream itself, a `File` that reads
+standard input or writes standard output or error as `std::io` does: it opens in its stream's
+direction only (`PermissionDenied` otherwise), never with `create_new` (`AlreadyExists`), and is
+not seekable (`NotSeekable`); `create` and `truncate` change nothing, and its metadata is a FIFO of
+size 0. Any other `<c>` opens the node cap named `fd.<c>`, the component's bytes as written, with no
+number parsed: a session open as of a walked file (§ Filesystem sessions), `NS_STAT` giving its
+size, and the cap staying in the table for the next open. A name the table does not hold is
+`NotFound`. Any other path under `/dev` goes to the namespace.
 
 ---
 

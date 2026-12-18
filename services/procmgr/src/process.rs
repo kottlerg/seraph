@@ -13,9 +13,7 @@ use crate::image_cache::{self, Executable, ImageGuard};
 use crate::loader::{self, ScratchMapping};
 use death_set::DeathSet;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors};
-use process_abi::{
-    CREATOR_ROUNDS_OWN, PROCESS_ABI_VERSION, PROCESS_MAIN_TLS_MAX_PAGES, resolve_stack_pages,
-};
+use process_abi::{PROCESS_ABI_VERSION, PROCESS_MAIN_TLS_MAX_PAGES, resolve_stack_pages};
 use process_layout::{ProcessLayout, choose_process_layout};
 use process_table::ends::End;
 use process_table::image_share::{self, ImageKey, SegmentSpan, ShareLayout};
@@ -686,6 +684,17 @@ impl ExecName<'_>
         identifier: &[],
         path: &[],
     };
+}
+
+/// The creator endpoint a create carries (its cap[1], `0` for none) and the
+/// rounds protocol it serves there
+/// (`process_table::creator::create_rounds`), which [`populate_child_info`]
+/// installs in the child.
+#[derive(Clone, Copy)]
+pub struct CreatorEndpoint
+{
+    pub cap: u64,
+    pub rounds: u32,
 }
 
 /// The binary a create loads (`create_process_from_bytes`): the key that
@@ -1589,7 +1598,7 @@ impl ChildInfoCaps
 ///
 /// Installs the creator endpoint cap (if any) and the procmgr service
 /// endpoint into the child `CSpace` and records their slots in the child's
-/// `ProcessInfo`. Stdio pipe slots (memory cap + two notification caps per
+/// `ProcessInfo`, with the creator endpoint's rounds protocol. Stdio pipe slots (memory cap + two notification caps per
 /// direction) are left zero here and are populated afterwards by
 /// [`ProcessTable::configure_pipe`], which remaps the same `pi_memory`
 /// writable, installs caller-supplied caps via `cap_copy` into the
@@ -1633,7 +1642,7 @@ unsafe fn populate_child_info(
     child_aspace: u64,
     child_cspace: u64,
     child_thread: u64,
-    creator_endpoint: u64,
+    creator: CreatorEndpoint,
     universals: &UniversalCaps,
     tls: &ChildTlsTemplate,
     argv_env: ChildArgvEnv,
@@ -1669,13 +1678,13 @@ unsafe fn populate_child_info(
         syscall::cap_copy(child_cspace, child_cspace, syscall::RIGHTS_CS_ALL)
             .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?;
 
-    let creator_ep_in_child = if creator_endpoint != 0
+    let creator_ep_in_child = if creator.cap != 0
     {
         // Preserve source rights: try ALL first (for services where
         // creator_endpoint doubles as a recv endpoint, e.g. fatfs service ep);
         // fall back to SEND for badged send caps used by the bootstrap protocol.
-        syscall::cap_copy(creator_endpoint, child_cspace, syscall::RIGHTS_ALL)
-            .or_else(|_| syscall::cap_copy(creator_endpoint, child_cspace, syscall::RIGHTS_EP_SEND))
+        syscall::cap_copy(creator.cap, child_cspace, syscall::RIGHTS_ALL)
+            .or_else(|_| syscall::cap_copy(creator.cap, child_cspace, syscall::RIGHTS_EP_SEND))
             .map_err(|_| procmgr_errors::OUT_OF_MEMORY)?
     }
     else
@@ -1811,9 +1820,10 @@ unsafe fn populate_child_info(
     pi.initial_priority = sched.priority;
     pi.ipc_buffer_vaddr = layout.ipc_buffer_va;
     pi.creator_endpoint_cap = creator_ep_in_child;
-    // A create's cap[1] serves the creator's own rounds; a named creator
+    // A create's cap[1] serves the creator's own rounds, or named ones under
+    // `CREATE_CREATOR_NAMED`; a creator whose create has no room for cap[1]
     // installs its endpoint with `CONFIGURE_CREATOR` instead.
-    pi.creator_rounds = CREATOR_ROUNDS_OWN;
+    pi.creator_rounds = creator.rounds;
     pi.procmgr_endpoint_cap = procmgr_ep_in_child;
     pi.memmgr_endpoint_cap = if universals.memmgr_endpoint != 0
     {
@@ -3367,7 +3377,7 @@ pub fn create_process_from_bytes(
     self_aspace: u64,
     tables: &Tables,
     self_endpoint: u64,
-    creator_endpoint: u64,
+    creator: CreatorEndpoint,
     universals: &UniversalCaps,
     argv_env: ChildArgvEnv,
     deaths: &Mutex<DeathSet>,
@@ -3646,7 +3656,7 @@ pub fn create_process_from_bytes(
             child_aspace,
             child_cspace,
             child_thread,
-            creator_endpoint,
+            creator,
             universals,
             &tls_template,
             argv_env,
@@ -5073,7 +5083,9 @@ impl TeardownTail
 /// Patches the child's `ProcessInfo.system_root_cap` slot from the
 /// per-process namespace cap installed via `CONFIGURE_NAMESPACE`. If
 /// no cap was installed, the slot stays zero — the child runs without
-/// namespace authority. `finalize_creation` already bound the child's
+/// namespace authority. Writes `numbers`, the start's number of the child
+/// and of its spawner, into `ProcessInfo.number` and `parent_number`,
+/// unchecked and kept nowhere else; a start without them leaves both zero. `finalize_creation` already bound the child's
 /// main thread to one of procmgr's death queues, so this just configures
 /// the thread and kicks it.
 ///
@@ -5084,15 +5096,20 @@ impl TeardownTail
 ///   `badge`, or a destroy of it has begun.
 /// - `procmgr_errors::ALREADY_STARTED` (5) — the process was started before.
 /// - `procmgr_errors::OUT_OF_MEMORY` (2) — a namespace or cwd override is
-///   pending and either the scratch mapping of the child's `ProcessInfo`
-///   page or the `cap_copy` of an override cap into the child's `CSpace`
-///   failed.
+///   pending or the start carries numbers, and either the scratch mapping of
+///   the child's `ProcessInfo` page or the `cap_copy` of an override cap
+///   into the child's `CSpace` failed.
 /// - `procmgr_errors::THREAD_CONFIGURE_FAILED` (3) —
 ///   `thread_configure_with_tls` of the child's main thread failed.
 /// - `procmgr_errors::THREAD_START_FAILED` (6) — `thread_start` of the
 ///   child's main thread failed with an error other than `Interrupted`,
 ///   which is retried.
-pub fn start_process(badge: u64, table: &mut ProcessTable, self_aspace: u64) -> Result<(), u64>
+pub fn start_process(
+    badge: u64,
+    numbers: Option<(u32, u32)>,
+    table: &mut ProcessTable,
+    self_aspace: u64,
+) -> Result<(), u64>
 {
     let view_ready = table.view_ready(badge);
     let entry = table
@@ -5112,7 +5129,7 @@ pub fn start_process(badge: u64, table: &mut ProcessTable, self_aspace: u64) -> 
         return Err(procmgr_errors::VIEW_PENDING);
     }
 
-    if entry.namespace_override != 0 || entry.cwd_override != 0
+    if numbers.is_some() || entry.namespace_override != 0 || entry.cwd_override != 0
     {
         let pi_memory = entry.pi_memory_cap;
         let child_cspace = entry.cspace_cap;
@@ -5122,6 +5139,11 @@ pub fn start_process(badge: u64, table: &mut ProcessTable, self_aspace: u64) -> 
         // SAFETY: scratch_va is page-aligned and mapped writable; PI struct
         // lives at offset 0 per the ABI.
         let pi = unsafe { process_abi::process_info_mut(scratch_va) };
+        if let Some((number, parent_number)) = numbers
+        {
+            pi.number = number;
+            pi.parent_number = parent_number;
+        }
         // The copies keep the endpoint rights of the caps the spawner
         // installed, `RIGHTS_EP_GRANT` among them when they carry it: a
         // create in an anchor moves the child's session cap through it

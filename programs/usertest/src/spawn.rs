@@ -7,8 +7,9 @@
 //! `std::process::Command`, which picks the route by where the path lies
 //! (runtime/ruststd/README.md § Spawning), and checks its compatibility
 //! variables (§ Compatibility variables), its own files and `current_exe`;
-//! then the leader's own spawns of an app path, which it holds no job badge
-//! for. The cases follow programs/usertest/README.md § Spawns.
+//! then a file's child that spawns from its file with a descriptor, and the
+//! leader's own spawns of an app path, which it holds no job badge for. The
+//! cases follow programs/usertest/README.md § Spawns.
 
 use crate::launch::{Launch, succeeds};
 use crate::report;
@@ -48,6 +49,10 @@ const SPAWNS: [Launch; 9] = [
             ";",
             "spawn:notfound:/files:/apps/test.seraph.asks.none/bin/none",
             "view",
+            ";",
+            "spawn:ok:-:/self/bundle/bin/none",
+            "view",
+            "descriptor:/self/bundle/bin/none:/self/bundle/bin/none",
         ],
         again: false,
     },
@@ -224,6 +229,10 @@ pub fn check(resolver: u64) -> usize
             .saturating_add(extra)
             .saturating_add(report(&what, verdict));
     }
+    failed = failed.saturating_add(report(
+        "spawn: a file's child numbered, with descriptor 3",
+        file_descriptor(),
+    ));
     for path in [
         format!("/apps/{NESTED}/bin/nested"),
         "/commands/nested".to_string(),
@@ -248,5 +257,31 @@ fn leader_unsupported(path: &str) -> Result<(), String>
         Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Ok(()),
         Err(e) => Err(format!("refused {e}, not Unsupported")),
         Ok(status) => Err(format!("ran ({status})")),
+    }
+}
+
+/// The `program-modes` fixture, a file of no app.
+const PROGRAM_MODES: &str = "/system/tests/fixtures/programs/program-modes";
+
+/// Spawn the `program-modes` file, which usertest numbers, to run its
+/// `descriptor` check on the file route: its children, created from the
+/// same file, each report the number their spawner gave them, its number as
+/// their parent's, and the file's bytes read at `/dev/fd/3`.
+fn file_descriptor() -> Result<(), String>
+{
+    let status = std::process::Command::new(PROGRAM_MODES)
+        .args([
+            "view",
+            &format!("descriptor:{PROGRAM_MODES}:{PROGRAM_MODES}"),
+        ])
+        .status()
+        .map_err(|e| format!("{PROGRAM_MODES} not spawned: {e}"))?;
+    if status.success()
+    {
+        Ok(())
+    }
+    else
+    {
+        Err(format!("{PROGRAM_MODES} exited {status}"))
     }
 }

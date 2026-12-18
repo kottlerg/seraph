@@ -102,6 +102,9 @@ use crate::sys::time::SystemTime;
 use crate::sys::{unsupported, unsupported_err};
 
 use crate::os::seraph::deadline_call;
+use crate::string::String;
+use crate::sys::stdio::seraph::{Stderr, Stdin, Stdout};
+use argv_env::dev::{DESCRIPTOR_PREFIX, DevPath, Stream, dev_path};
 use ipc::{IpcMessage, fs_errors, fs_labels, ns_labels};
 use namespace_protocol::client::{PathWalk, StepError};
 use namespace_protocol::{NodeKind, NsError, validate_name};
@@ -1533,9 +1536,298 @@ fn open_existing(path: &Path, ipc_buf: *mut u64, release_send: u64) -> io::Resul
     Ok((opened?, walked.size))
 }
 
+/// Open the file the node cap `node_cap` names, a descriptor this process
+/// holds, as [`open_existing`] opens a walked node: `NS_STAT` for its size
+/// and kind, then `FS_OPEN` in this process's session with its driver. The
+/// node cap stays this process's. `create_new` is `AlreadyExists`, since
+/// the file exists, and a directory is `IsADirectory`.
+fn open_descriptor(
+    node_cap: u64,
+    opts: &OpenOptions,
+    ipc_buf: *mut u64,
+    release_send: u64,
+) -> io::Result<(u64, u64)>
+{
+    if opts.create_new
+    {
+        return Err(io::const_error!(
+            io::ErrorKind::AlreadyExists,
+            "seraph fs: a descriptor names an existing file",
+        ));
+    }
+    let attr = node_stat(node_cap, ipc_buf)?;
+    if matches!(attr.kind, NodeKind::Dir)
+    {
+        return Err(io::const_error!(
+            io::ErrorKind::IsADirectory,
+            "seraph fs: the descriptor names a directory",
+        ));
+    }
+    let session = session_copy(node_cap, ipc_buf)?;
+    let opened = file_open(node_cap, session, release_send, ipc_buf);
+    // As in `create_and_open_in`: an unmoved cap is still ours.
+    let _ = syscall::cap_delete(session);
+    Ok((opened?, attr.size))
+}
+
 // ── File ──────────────────────────────────────────────────────────────────
 
-pub struct File
+/// A `std::fs::File`: an open of a file node, or one of this process's
+/// stdio streams opened by its name under `/dev`, which the runtime
+/// answers from its own tables, never the namespace
+/// (runtime/ruststd/README.md § Descriptors).
+pub struct File(FileKind);
+
+enum FileKind
+{
+    /// An open of a file node, walked to or passed as a descriptor.
+    Node(NodeFile),
+    /// A stdio stream; it reads or writes as `std::io::stdin`,
+    /// `stdout` or `stderr` does, and holds nothing of its own.
+    Stream(Stream),
+}
+
+/// The node cap of this process's descriptor `name`, its named cap
+/// [`DESCRIPTOR_PREFIX`] then `name`, or `NotFound` when its spawner passed
+/// none. The cap stays in the table: each open takes its own open of the node.
+fn descriptor_cap(name: &str) -> io::Result<u64>
+{
+    let mut key = String::from(DESCRIPTOR_PREFIX);
+    key.push_str(name);
+    crate::os::seraph::bootstrap_cap(&key).ok_or_else(|| {
+        io::const_error!(io::ErrorKind::NotFound, "seraph fs: no such descriptor")
+    })
+}
+
+/// Refuse an `OpenOptions` no open admits: no access mode, append with
+/// truncate, or a truncate or create without write.
+fn check_open_options(opts: &OpenOptions) -> io::Result<()>
+{
+    if !opts.read && !opts.write && !opts.append
+    {
+        return Err(io::const_error!(
+            io::ErrorKind::InvalidInput,
+            "seraph fs: open with no access mode",
+        ));
+    }
+    if opts.append && opts.truncate
+    {
+        return Err(io::const_error!(
+            io::ErrorKind::InvalidInput,
+            "seraph fs: append and truncate are mutually exclusive",
+        ));
+    }
+    if opts.truncate && !(opts.write || opts.append)
+    {
+        return Err(io::const_error!(
+            io::ErrorKind::InvalidInput,
+            "seraph fs: truncate requires write",
+        ));
+    }
+    if opts.create && !(opts.write || opts.append)
+    {
+        return Err(io::const_error!(
+            io::ErrorKind::InvalidInput,
+            "seraph fs: create requires write",
+        ));
+    }
+    if opts.create_new && !(opts.write || opts.append)
+    {
+        return Err(io::const_error!(
+            io::ErrorKind::InvalidInput,
+            "seraph fs: create_new requires write",
+        ));
+    }
+    Ok(())
+}
+
+/// The stream `stream` opened with `opts`: in its own direction only (read
+/// for standard input, write or append for the others), and never
+/// `create_new`, since the name exists. `create` and `truncate` change
+/// nothing on a stream.
+fn open_stream(stream: Stream, opts: &OpenOptions) -> io::Result<Stream>
+{
+    check_open_options(opts)?;
+    if opts.create_new
+    {
+        return Err(io::const_error!(
+            io::ErrorKind::AlreadyExists,
+            "seraph fs: a stdio stream exists",
+        ));
+    }
+    let reads = stream == Stream::Stdin;
+    if (reads && (opts.write || opts.append)) || (!reads && opts.read)
+    {
+        return Err(io::const_error!(
+            io::ErrorKind::PermissionDenied,
+            "seraph fs: a stdio stream opens in its own direction only",
+        ));
+    }
+    Ok(stream)
+}
+
+fn stream_wrong_direction() -> io::Error
+{
+    io::const_error!(
+        io::ErrorKind::PermissionDenied,
+        "seraph fs: a stdio stream opens in its own direction only",
+    )
+}
+
+fn stream_not_seekable() -> io::Error
+{
+    io::const_error!(io::ErrorKind::NotSeekable, "seraph fs: a stdio stream is not seekable")
+}
+
+/// A stream's attributes: a FIFO of no size.
+const STREAM_ATTR: FileAttr = FileAttr { size: 0, kind: NodeKind::Fifo, mtime_us: 0 };
+
+impl File
+{
+    pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<File>
+    {
+        let kind = match path.to_str().and_then(dev_path)
+        {
+            Some(DevPath::Stream(stream)) => FileKind::Stream(open_stream(stream, opts)?),
+            Some(DevPath::Descriptor(name)) =>
+            {
+                check_open_options(opts)?;
+                FileKind::Node(NodeFile::open(path, opts, Some(descriptor_cap(name)?))?)
+            }
+            None => FileKind::Node(NodeFile::open(path, opts, None)?),
+        };
+        Ok(File(kind))
+    }
+
+    pub fn file_attr(&self) -> io::Result<FileAttr>
+    {
+        match &self.0
+        {
+            FileKind::Node(f) => f.file_attr(),
+            FileKind::Stream(_) => Ok(STREAM_ATTR),
+        }
+    }
+    pub fn fsync(&self) -> io::Result<()> { Ok(()) }
+    pub fn datasync(&self) -> io::Result<()> { Ok(()) }
+    pub fn lock(&self) -> io::Result<()> { unsupported() }
+    pub fn lock_shared(&self) -> io::Result<()> { unsupported() }
+    pub fn try_lock(&self) -> Result<(), TryLockError>
+    {
+        Err(TryLockError::Error(unsupported_err()))
+    }
+    pub fn try_lock_shared(&self) -> Result<(), TryLockError>
+    {
+        Err(TryLockError::Error(unsupported_err()))
+    }
+    pub fn unlock(&self) -> io::Result<()> { unsupported() }
+
+    pub fn truncate(&self, new_len: u64) -> io::Result<()>
+    {
+        match &self.0
+        {
+            FileKind::Node(f) => f.truncate(new_len),
+            FileKind::Stream(_) => Err(io::const_error!(
+                io::ErrorKind::InvalidInput,
+                "seraph fs: a stdio stream has no length to set",
+            )),
+        }
+    }
+
+    pub fn read(&self, buf: &mut [u8]) -> io::Result<usize>
+    {
+        match &self.0
+        {
+            FileKind::Node(f) => f.read(buf),
+            FileKind::Stream(Stream::Stdin) => io::Read::read(&mut Stdin::new(), buf),
+            FileKind::Stream(_) => Err(stream_wrong_direction()),
+        }
+    }
+    pub fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize>
+    {
+        match &self.0
+        {
+            FileKind::Node(f) => f.read_vectored(bufs),
+            FileKind::Stream(Stream::Stdin) => io::Read::read_vectored(&mut Stdin::new(), bufs),
+            FileKind::Stream(_) => Err(stream_wrong_direction()),
+        }
+    }
+    pub fn is_read_vectored(&self) -> bool { false }
+    pub fn read_buf(&self, cursor: BorrowedCursor<'_, u8>) -> io::Result<()>
+    {
+        match &self.0
+        {
+            FileKind::Node(f) => f.read_buf(cursor),
+            FileKind::Stream(Stream::Stdin) => io::Read::read_buf(&mut Stdin::new(), cursor),
+            FileKind::Stream(_) => Err(stream_wrong_direction()),
+        }
+    }
+
+    pub fn write(&self, buf: &[u8]) -> io::Result<usize>
+    {
+        match &self.0
+        {
+            FileKind::Node(f) => f.write(buf),
+            FileKind::Stream(Stream::Stdout) => io::Write::write(&mut Stdout::new(), buf),
+            FileKind::Stream(Stream::Stderr) => io::Write::write(&mut Stderr::new(), buf),
+            FileKind::Stream(Stream::Stdin) => Err(stream_wrong_direction()),
+        }
+    }
+    pub fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize>
+    {
+        match &self.0
+        {
+            FileKind::Node(f) => f.write_vectored(bufs),
+            FileKind::Stream(Stream::Stdout) => io::Write::write_vectored(&mut Stdout::new(), bufs),
+            FileKind::Stream(Stream::Stderr) => io::Write::write_vectored(&mut Stderr::new(), bufs),
+            FileKind::Stream(Stream::Stdin) => Err(stream_wrong_direction()),
+        }
+    }
+    pub fn is_write_vectored(&self) -> bool { matches!(self.0, FileKind::Stream(_)) }
+    pub fn flush(&self) -> io::Result<()> { Ok(()) }
+
+    pub fn seek(&self, pos: SeekFrom) -> io::Result<u64>
+    {
+        match &self.0
+        {
+            FileKind::Node(f) => f.seek(pos),
+            FileKind::Stream(_) => Err(stream_not_seekable()),
+        }
+    }
+    pub fn size(&self) -> Option<io::Result<u64>>
+    {
+        match &self.0
+        {
+            FileKind::Node(f) => f.size(),
+            FileKind::Stream(_) => None,
+        }
+    }
+    pub fn tell(&self) -> io::Result<u64>
+    {
+        match &self.0
+        {
+            FileKind::Node(f) => f.tell(),
+            FileKind::Stream(_) => Err(stream_not_seekable()),
+        }
+    }
+    pub fn duplicate(&self) -> io::Result<File> { unsupported() }
+    pub fn set_permissions(&self, _: FilePermissions) -> io::Result<()> { unsupported() }
+    pub fn set_times(&self, _: FileTimes) -> io::Result<()> { unsupported() }
+}
+
+impl fmt::Debug for File
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
+    {
+        match &self.0
+        {
+            FileKind::Node(node) => node.fmt(f),
+            FileKind::Stream(stream) => f.debug_tuple("File").field(stream).finish(),
+        }
+    }
+}
+
+/// An open of a file node.
+struct NodeFile
 {
     /// The open cap [`fs_labels::FS_OPEN`] minted for this `File`.
     /// Receives every file-scoped op (FS_READ, FS_READ_MEMORY, FS_WRITE,
@@ -1579,46 +1871,13 @@ pub struct File
     _held: crate::os::seraph::checkpoint::Held<{ crate::os::seraph::checkpoint::FILE }>,
 }
 
-impl File
+impl NodeFile
 {
-    pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<File>
+    /// Open the file at `path`, or, when `descriptor` is a node cap, the
+    /// file that cap names (a descriptor's, [`open_descriptor`]). The caller
+    /// has checked `opts` ([`check_open_options`]).
+    fn open(path: &Path, opts: &OpenOptions, descriptor: Option<u64>) -> io::Result<NodeFile>
     {
-        // ── Flag-combination validation ──────────────────────────────
-        if !opts.read && !opts.write && !opts.append
-        {
-            return Err(io::const_error!(
-                io::ErrorKind::InvalidInput,
-                "seraph fs: open with no access mode",
-            ));
-        }
-        if opts.append && opts.truncate
-        {
-            return Err(io::const_error!(
-                io::ErrorKind::InvalidInput,
-                "seraph fs: append and truncate are mutually exclusive",
-            ));
-        }
-        if opts.truncate && !(opts.write || opts.append)
-        {
-            return Err(io::const_error!(
-                io::ErrorKind::InvalidInput,
-                "seraph fs: truncate requires write",
-            ));
-        }
-        if opts.create && !(opts.write || opts.append)
-        {
-            return Err(io::const_error!(
-                io::ErrorKind::InvalidInput,
-                "seraph fs: create requires write",
-            ));
-        }
-        if opts.create_new && !(opts.write || opts.append)
-        {
-            return Err(io::const_error!(
-                io::ErrorKind::InvalidInput,
-                "seraph fs: create_new requires write",
-            ));
-        }
 
         let writable = opts.write || opts.append;
 
@@ -1661,7 +1920,11 @@ impl File
         //
         // A create opens the file in the same request, so an open this
         // process's node refuses creates nothing (`create_and_open_at`).
-        let opened = if opts.create_new || opts.create
+        let opened = if let Some(node_cap) = descriptor
+        {
+            open_descriptor(node_cap, opts, ipc_buf, release_send)
+        }
+        else if opts.create_new || opts.create
         {
             // `create_new` fails if the leaf already exists; `create` opens
             // it then.
@@ -1698,7 +1961,7 @@ impl File
         // ── Initial position: EOF for append, 0 otherwise ────────────
         let initial_pos = if opts.append { size } else { 0 };
 
-        Ok(File {
+        Ok(NodeFile {
             file_cap,
             badge,
             aspace: info.self_aspace,
@@ -1723,19 +1986,6 @@ impl File
             mtime_us: 0,
         })
     }
-    pub fn fsync(&self) -> io::Result<()> { Ok(()) }
-    pub fn datasync(&self) -> io::Result<()> { Ok(()) }
-    pub fn lock(&self) -> io::Result<()> { unsupported() }
-    pub fn lock_shared(&self) -> io::Result<()> { unsupported() }
-    pub fn try_lock(&self) -> Result<(), TryLockError>
-    {
-        Err(TryLockError::Error(unsupported_err()))
-    }
-    pub fn try_lock_shared(&self) -> Result<(), TryLockError>
-    {
-        Err(TryLockError::Error(unsupported_err()))
-    }
-    pub fn unlock(&self) -> io::Result<()> { unsupported() }
 
     pub fn truncate(&self, new_len: u64) -> io::Result<()>
     {
@@ -2022,7 +2272,6 @@ impl File
         }
         Ok(0)
     }
-    pub fn is_read_vectored(&self) -> bool { false }
     pub fn read_buf(&self, mut cursor: BorrowedCursor<'_, u8>) -> io::Result<()>
     {
         let mut tmp = [0u8; PAGE_SIZE_USIZE];
@@ -2101,8 +2350,6 @@ impl File
         }
         Ok(0)
     }
-    pub fn is_write_vectored(&self) -> bool { false }
-    pub fn flush(&self) -> io::Result<()> { Ok(()) }
 
     pub fn seek(&self, pos: SeekFrom) -> io::Result<u64>
     {
@@ -2128,12 +2375,9 @@ impl File
         Some(Ok(self.size.load(Ordering::Relaxed)))
     }
     pub fn tell(&self) -> io::Result<u64> { Ok(self.pos.load(Ordering::Relaxed)) }
-    pub fn duplicate(&self) -> io::Result<File> { unsupported() }
-    pub fn set_permissions(&self, _: FilePermissions) -> io::Result<()> { unsupported() }
-    pub fn set_times(&self, _: FileTimes) -> io::Result<()> { unsupported() }
 }
 
-impl fmt::Debug for File
+impl fmt::Debug for NodeFile
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
     {
@@ -2145,7 +2389,7 @@ impl fmt::Debug for File
     }
 }
 
-impl Drop for File
+impl Drop for NodeFile
 {
     fn drop(&mut self)
     {
@@ -2794,6 +3038,12 @@ pub fn stat(path: &Path) -> io::Result<FileAttr>
     {
         return Err(io::Error::other("seraph fs: IPC buffer not registered"));
     }
+    match dev_path(path_str)
+    {
+        Some(DevPath::Stream(_)) => return Ok(STREAM_ATTR),
+        Some(DevPath::Descriptor(name)) => return node_stat(descriptor_cap(name)?, ipc_buf),
+        None => {}
+    }
     let anchor_cap = if path_str.starts_with('/')
     {
         crate::os::seraph::root_dir_cap()
@@ -2810,13 +3060,18 @@ pub fn stat(path: &Path) -> io::Result<FileAttr>
         ));
     }
     let walked = walk_components(anchor_cap, path_str, 0xFFFF, ipc_buf, ExpectKind::Any)?;
-    // NS_STAT against the walked node cap.
+    let attr = node_stat(walked.cap, ipc_buf);
+    let _ = syscall::cap_delete(walked.cap);
+    attr
+}
+
+/// `NS_STAT` against the node cap `node_cap`: its size, kind and mtime.
+fn node_stat(node_cap: u64, ipc_buf: *mut u64) -> io::Result<FileAttr>
+{
     let msg = IpcMessage::new(ns_labels::NS_STAT);
     // SAFETY: ipc_buf is the registered IPC buffer.
-    let reply = unsafe { deadline_call(walked.cap, &msg, ipc_buf) }
-        .map_err(|e| call_error(walked.cap, e, "seraph fs: NS_STAT ipc_call failed"));
-    let _ = syscall::cap_delete(walked.cap);
-    let reply = reply?;
+    let reply = unsafe { deadline_call(node_cap, &msg, ipc_buf) }
+        .map_err(|e| call_error(node_cap, e, "seraph fs: NS_STAT ipc_call failed"))?;
     if reply.label != 0
     {
         return Err(ns_error_to_io(reply.label));

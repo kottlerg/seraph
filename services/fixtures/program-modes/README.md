@@ -998,6 +998,8 @@ Each argument after `program-modes view` is one check:
 | `exe:<path>` | `std::env::current_exe()` is `<path>` |
 | `pwd:<path>` | `std::env::current_dir()` is `<path>` |
 | `spawn:<outcome>:<cwd>:<path>` | `std::process::Command::new(<path>)` with the arguments that follow up to a lone `;` or the last argument, in the working directory `<cwd>` (`-` names none, so the spawner's own passes), run to its exit: `ok` when the child exits 0, or `notfound`, `denied`, `unsupported` or `invalid` when the spawn fails with `NotFound`, `PermissionDenied`, `Unsupported` or `InvalidInput`. The child's arguments are not checks of this run; a `program-modes view` child runs its own |
+| `descriptor:<path>:<file>` | `std::process::id()` is not 0, and two children of `<path>`, spawned with the arguments `view report:3`, a node cap of `<file>` as descriptor 3 (`CommandExt::descriptor`) and a piped standard output, each exit 0 having written the line `report:3` writes, with the number `Child::id` returns, this process's number as its parent's, and `<file>`'s length and hash; the two numbers differ ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Process numbers, § Descriptors) |
+| `report:<n>` | `read("/dev/fd/<n>")` succeeds, and one line is written on `/dev/stdout`, opened as a file: `std::process::id()`, `std::os::seraph::process::parent_id()`, the byte count, and the bytes' FNV-1a hash in 16 hex digits, separated by spaces |
 
 It runs every check and writes one line on stderr for each that fails, `program-modes view:
 <check>: <reason>`.
@@ -1014,7 +1016,8 @@ It runs every check and writes one line on stderr for each that fails, `program-
 
 usertest's launch and spawn checks (`programs/usertest/src/launch.rs`, `src/spawn.rs`), which create
 each launch app's entry with its checks as the arguments, have the view service install the child's
-launch view, and start it ([programs/usertest/README.md](../../../programs/usertest/README.md)
+launch view, and start it; and usertest's spawn of this file with a `descriptor` check, the file's
+route ([programs/usertest/README.md](../../../programs/usertest/README.md)
 § Launch views, § Spawns).
 
 ---

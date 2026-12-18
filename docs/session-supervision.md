@@ -426,18 +426,18 @@ attach a registry record for a name not yet recorded (**Owners** below).
 
 **Owners.** At a read, sessiond finds each machine profile's owner in the owner registry by its key
 (machine profile, its name, origin machine, the statement's verifying pin), or attaches one with a
-new random identifier and writes it to the registry file, replacing the file through `.new`. With a
+new random identifier and writes it to the registry file, after the records the file holds. With a
 damaged record in the registry, every new key is refused and that profile with it; a recorded key
 still finds its owner ([sessiond Owner Registry](../services/sessiond/docs/owner-registry.md)).
 
 **The sequence floor.** sessiond records the highest statement `sequence` it has applied in
-`/data/machine/state/sessiond/statement` (a 32-byte record with a checksum, replaced through
-`statement.new`), and every `OPEN_INDEX` it makes, the reader's and each session's machine scope,
-compares the reply's `sequence` with it: an index below it is refused as no machine configuration
-and logged. After an apply, the statement's `sequence` is written when above the floor. An absent
-record is no floor, a machine's first statement; a damaged one refuses every statement until the
-statement's writer, off the machine, rewrites or removes it with the statement
-([signing.md](signing.md) § Scopes). sessiond compares a number procmgr verified and parses no
+`/data/machine/state/sessiond/statement` (a 32-byte record with a checksum, written in place),
+and every `OPEN_INDEX` it makes, the reader's and each session's machine scope, compares the
+reply's `sequence` with it: an index below it is refused as no machine configuration and logged.
+After an apply, the statement's `sequence` is written when above the floor. An absent record is no
+floor, a machine's first statement; a damaged one refuses every statement until the statement's
+writer, off the machine, rewrites or removes it with the statement ([signing.md](signing.md)
+§ Scopes). sessiond compares a number procmgr verified and parses no
 trust material; its recipes set `state = yes`, so svcmgr makes the directory.
 
 **oomd.** The reader is a candidate on sessiond's stop endpoint while it runs, listed first at

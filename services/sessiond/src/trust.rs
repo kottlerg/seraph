@@ -119,6 +119,8 @@ impl Floor
         match crate::state::read(PATH, SIZE)
         {
             Ok(None) => Self::Absent,
+            // Created, and ended before its first write.
+            Ok(Some(bytes)) if bytes.is_empty() => Self::Absent,
             Ok(Some(bytes)) => match decode(&bytes)
             {
                 Ok(sequence) => Self::At(sequence),
@@ -203,7 +205,7 @@ impl Trust
         {
             return;
         }
-        match crate::state::replace(PATH, &encode(sequence))
+        match crate::state::write(PATH, &encode(sequence))
         {
             Ok(()) => *floor = Floor::At(sequence),
             Err(e) => std::os::seraph::log!(

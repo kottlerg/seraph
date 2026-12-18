@@ -120,9 +120,11 @@ pub enum Refusal
     Index(u64),
     /// The index's `sequence`, this one, is below the floor.
     Sequence(u64),
-    /// The reader ended with this exit reason, other than an exit of 0.
+    /// The reader ended other than by an exit of 0 (a fault, an interrupt or
+    /// a destroy, a stop by oomd included): the
+    /// `procmgr_labels::ObserverEvent` word of its end.
     Reader(u64),
-    /// The reader outlived its deadline, or was stopped.
+    /// The reader outlived its deadline.
     Deadline,
     /// The records did not decode (`crate::machine::Unjudged`).
     Records,

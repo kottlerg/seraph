@@ -237,7 +237,7 @@ impl Judge<'_>
             return None;
         };
         match registry.attach(key, fresh, |file| {
-            crate::state::replace(sessiond_owners::PATH, file)
+            crate::state::write(sessiond_owners::PATH, file)
         })
         {
             Ok(Attached::Recorded(owner)) => Some((profile, owner)),

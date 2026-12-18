@@ -19,7 +19,7 @@
 //! services/sessiond/docs/owner-registry.md's.
 //!
 //! The crate performs no I/O: sessiond hands [`Registry::read`] the file's
-//! bytes and [`Registry::attach`] a closure that replaces the file, so the
+//! bytes and [`Registry::attach`] a closure that writes the file, so the
 //! rules stay host-testable
 //! ([coding-standards.md](../../../../docs/coding-standards.md#d-testing-invariants)).
 

@@ -145,19 +145,14 @@ fn machine_config_phase(caps: &Caps)
         );
     }
     read(operator, 0);
-    for path in [
-        sessiond_owners::sequence::PATH.to_owned(),
-        format!("{}.new", sessiond_owners::sequence::PATH),
-    ]
+    let path = sessiond_owners::sequence::PATH;
+    match std::fs::remove_file(path)
     {
-        match std::fs::remove_file(&path)
-        {
-            Ok(()) =>
-            {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
-            {}
-            Err(e) => panic!("{PHASE}: removing {path}: {e}"),
-        }
+        Ok(()) =>
+        {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
+        {}
+        Err(e) => panic!("{PHASE}: removing {path}: {e}"),
     }
 }
 

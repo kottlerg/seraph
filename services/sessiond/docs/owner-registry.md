@@ -13,10 +13,10 @@ reads the registry once at start and logs each damaged record. When it applies a
 statement it finds or makes the owner of each machine profile by the key of the machine profile's
 name, the origin of a provisioning statement and the pin of the root that verified the statement:
 a recorded key gives its recorded owner, and a key with none is given a new identifier drawn at
-random, which sessiond records by replacing the registry's file through `owners.new`
-(`machine.rs`, § Rules). With a damaged record in the registry every new key is refused and its
-machine profile with it, and a recorded key still finds its owner. sessiond loads no space yet, so
-it finds and makes no owner of a space (design intent; not yet implemented,
+random, which sessiond records by writing the registry's file again with the new record after
+the others (`machine.rs`, § Rules). With a damaged record in the registry every new key is
+refused and its machine profile with it, and a recorded key still finds its owner. sessiond loads
+no space yet, so it finds and makes no owner of a space (design intent; not yet implemented,
 [#2156](https://github.com/kottlerg/seraph/issues/2156)). Each sessiond recipe carries
 `state = yes`, so svcmgr makes `/data/machine/state/sessiond`, which holds the registry and the
 sequence record (§ The sequence record).
@@ -117,7 +117,7 @@ holds another record's identifier, or an image profile's owner, is refused for i
 - **Make** (`Registry::attach`). A key that has no owner is given a new one, its identifier drawn at
   random by sessiond: refused when the registry holds `RECORDS_MAX` records, or when the drawn
   identifier is a record's or an image profile's. sessiond writes the whole new file, every record
-  in file order then the new one, and replaces the registry's file with it; the owner is given only
+  in file order then the new one, over the registry's file in place; the owner is given only
   when the write succeeds, and a failed write leaves the registry as it was. A conflict on one key
   does not refuse a new owner for another; only damage does.
 - **Image-profile names** (`admit_machine_profile`). A machine profile never takes the name of an
@@ -168,13 +168,29 @@ statement, as the writer that restores machine state restores both together
 Every open of the statement's verified index that sessiond makes, the configuration reader's and
 each session's machine scope, compares the `sequence` procmgr verified with the floor, and refuses
 an index below it as no machine configuration, logged. After sessiond applies a statement it writes
-the statement's `sequence` when it is above the floor: the whole record is written and synced
-under `statement.tmp`, which no read takes, renamed to `statement.new`, the file is removed, and
-`statement.new` is renamed to its name. A read takes the file, or `statement.new` when the file
-is absent, which is whole at every step since it exists only by the rename of synced bytes, and a
-replacement renames such a file to its name before it removes it. A write that fails is logged,
-and the floor stays where it was. The registry is replaced the same way, through `owners.tmp` and
-`owners.new`.
+the statement's `sequence` when it is above the floor. A write that fails is logged, and the floor
+stays where it was.
+
+## Writing the machine state
+
+sessiond writes each file whole, from offset 0 over the old one, and syncs it (`state.rs`). It
+renames and removes nothing: an interrupted fatfs rename can leave two names on one cluster chain,
+and a remove of either frees the chain the other still holds
+([fatfs crash safety](../../fs/fat/docs/crash-safety.md#write-ordering) § Write ordering). Each
+write is shaped so that an end at any point leaves the old file or the new one under fatfs's write
+ordering:
+
+- The registry's new file is its old file with one record after it, written only when no record is
+  damaged, so every byte below the old size is written with itself, and the file's size, set after
+  the data, takes the new record whole or not at all. Records are 256 bytes and the runtime writes
+  in page-sized requests from offset 0, so the new record lies within the one request that extends
+  the file. A write that fails part way can leave the new record cut short, which the reader takes
+  as damage: the recorded owners still stand, and no new owner is made until the file is restored.
+- The sequence record is 32 bytes in the file's first sector, which holds its old bytes or its new
+  ones, never a mix.
+
+A file created and ended before its first write is empty, which reads as no record: no owner for
+the registry, no floor for the sequence record.
 
 ---
 

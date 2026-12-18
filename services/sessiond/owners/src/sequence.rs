@@ -6,7 +6,7 @@
 //! The record of the highest provisioning-statement `sequence` sessiond has
 //! applied (docs/session-supervision.md § The configuration reader): one
 //! [`SIZE`]-byte record at [`PATH`], in sessiond's machine state beside the
-//! owner registry, read once at start and replaced after each apply. sessiond
+//! owner registry, read once at start and rewritten after each apply. sessiond
 //! refuses a statement whose `sequence` is below the recorded one. An absent
 //! record is no floor, a machine's first statement; a damaged one refuses
 //! every statement until the statement's writer rewrites or removes it with

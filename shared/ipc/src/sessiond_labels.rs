@@ -368,7 +368,8 @@ pub const HOLD_ROOTS: u64 = 9;
 /// applied the statement; [`STATEMENT_REFUSED`] with `data[0]` the cause
 /// ([`REFUSED_POLICY`] and the others) and `data[1]` its code (procmgr's
 /// for [`REFUSED_INDEX`], the index's `sequence` for
-/// [`REFUSED_SEQUENCE`], the reader's exit reason for [`REFUSED_READER`],
+/// [`REFUSED_SEQUENCE`], the `procmgr_labels::ObserverEvent` word of the
+/// reader's end for [`REFUSED_READER`] (0 only for its deadline),
 /// the failed call's code for [`REFUSED_UNMADE`], else 0). Without the
 /// argument every request is refused [`INVALID_ARGUMENT`], and so is a
 /// mode word that names no mode.
@@ -401,7 +402,8 @@ pub const REFUSED_INDEX: u64 = 2;
 /// sessiond recorded, or the record of it is damaged.
 pub const REFUSED_SEQUENCE: u64 = 3;
 /// [`STATEMENT_REFUSED`]'s cause: the reader crashed, exited other than 0,
-/// outlived its deadline or was stopped.
+/// was interrupted or destroyed (a stop by oomd included), or outlived its
+/// deadline.
 pub const REFUSED_READER: u64 = 4;
 /// [`STATEMENT_REFUSED`]'s cause: the reader's records did not decode.
 pub const REFUSED_RECORDS: u64 = 5;

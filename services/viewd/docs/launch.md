@@ -276,9 +276,10 @@ launch refused after its bind posts: a serial is never reused.
 - a view counts the processes it is installed on (`viewd_compose::launch::Lifetime`): a view other
   than a job's first process's is freed by the end of its last, so it outlives its launcher while
   a same-app child runs under it. A same-app child whose install failed before its observer could
-  be bound (procmgr refused `OBSERVE`, or the call was never made) leaves the count at once; one
-  whose `OBSERVE` call failed counts as observed, since procmgr may have bound it, and holds its
-  place until its end or its view's job's end;
+  be bound (procmgr refused `OBSERVE`, the kernel refused the call before delivering it
+  (`ipc::call_may_have_reached`), or the call was never made) leaves the count at once; one whose
+  `OBSERVE` call failed after it may have reached procmgr counts as observed, since procmgr may
+  have bound it, and holds its place until its end or its view's job's end;
 - a job's end frees the job and every view in it, then ends the job's `/scratch`
   ([tmpfs.md](tmpfs.md) § A job's scratch).
 

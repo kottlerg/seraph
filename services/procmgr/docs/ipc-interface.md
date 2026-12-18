@@ -2196,9 +2196,9 @@ procmgr serves it as follows:
    decode, an identifier, entry name or path not in the seal format's form
    (`objsig::app::ident`), or `CREATE_APP_INTERPRETER` with `CREATE_APP_OWN_PROGRAM`, is
    refused with `INVALID_ARGUMENT`. The creator, the scheduling fields, the memory max, the
-   argv and env and `CREATE_CREATOR_NAMED` are checked as for `CREATE_PROCESS` (§ Label 1). A creator whose signature policy
-   does not hold the app role is refused with `UNAUTHORIZED`, and so is a request for its own
-   program from a creator with no recorded identity.
+   argv and env and `CREATE_CREATOR_NAMED` are checked as for `CREATE_PROCESS` (§ Label 1). A
+   creator whose signature policy does not hold the app role is refused with `UNAUTHORIZED`,
+   and so is a request for its own program from a creator with no recorded identity.
 3. **Admission, and the deadline.** The create is one of the requests that wait on a sender's
    server: admitted after the checks above, or refused `BUSY` with its caps (§ Requests that wait
    on a sender's server). Every call it makes on a directory, and on each cap its walks return, is

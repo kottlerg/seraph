@@ -186,9 +186,11 @@ pub const CREATOR_ROUNDS_OWN: u32 = 0;
 
 /// [`ProcessInfo::creator_rounds`]: the creator serves named rounds
 /// (`ipc::bootstrap`, named rounds), which the runtime takes before `main`
-/// into its table of capabilities found by name. procmgr writes it only when
-/// the creator installs its endpoint with `procmgr_labels::CONFIGURE_CREATOR`
-/// naming it; a create's cap[1] serves [`CREATOR_ROUNDS_OWN`].
+/// into its table of capabilities found by name. procmgr writes it when the
+/// creator installs its endpoint with `procmgr_labels::CONFIGURE_CREATOR`
+/// naming it, or when a create sets `procmgr_labels::CREATE_CREATOR_NAMED`
+/// beside its cap[1]; otherwise a create's cap[1] serves
+/// [`CREATOR_ROUNDS_OWN`].
 pub const CREATOR_ROUNDS_NAMED: u32 = 1;
 
 // ── Address space constants ──────────────────────────────────────────────────

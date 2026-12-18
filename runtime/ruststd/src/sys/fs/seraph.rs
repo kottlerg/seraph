@@ -1643,13 +1643,12 @@ fn check_open_options(opts: &OpenOptions) -> io::Result<()>
     Ok(())
 }
 
-/// The stream `stream` opened with `opts`: in its own direction only (read
-/// for standard input, write or append for the others), and never
-/// `create_new`, since the name exists. `create` and `truncate` change
-/// nothing on a stream.
+/// The stream `stream` opened with `opts`, which the caller has checked: in
+/// its own direction only (read for standard input, write or append for the
+/// others), and never `create_new`, since the name exists. `create` and
+/// `truncate` change nothing on a stream.
 fn open_stream(stream: Stream, opts: &OpenOptions) -> io::Result<Stream>
 {
-    check_open_options(opts)?;
     if opts.create_new
     {
         return Err(io::const_error!(
@@ -1688,12 +1687,12 @@ impl File
 {
     pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<File>
     {
+        check_open_options(opts)?;
         let kind = match path.to_str().and_then(dev_path)
         {
             Some(DevPath::Stream(stream)) => FileKind::Stream(open_stream(stream, opts)?),
             Some(DevPath::Descriptor(name)) =>
             {
-                check_open_options(opts)?;
                 FileKind::Node(NodeFile::open(path, opts, Some(descriptor_cap(name)?))?)
             }
             None => FileKind::Node(NodeFile::open(path, opts, None)?),

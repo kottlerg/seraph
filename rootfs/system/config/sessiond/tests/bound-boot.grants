@@ -1,0 +1,3 @@
+# bound-boot: image grants of a profile sessiond refuses at load, which it
+# refuses in turn, logged: no profile bound-boot was taken.
+grant = test.seraph.fixture leader files

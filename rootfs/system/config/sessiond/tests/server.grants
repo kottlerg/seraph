@@ -1,0 +1,4 @@
+# server: image grants whose lines are out of order, which sessiond
+# refuses at line 5, logged, though it takes profile server.
+grant = test.seraph.fixture leader home
+grant = test.seraph.fixture leader files

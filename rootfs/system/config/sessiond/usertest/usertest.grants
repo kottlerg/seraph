@@ -1,0 +1,18 @@
+# usertest: the test profile's image grants, which only the usertest image
+# carries (services/sessiond/docs/configuration.md, section Image grants;
+# docs/application-model.md, section Grants).
+#
+# `cargo xtask mkdisk --usertest` stages it into
+# /system/config/grants/ beside the test profile. It grants each test app of
+# the programs layer's test set that asks what the default rules leave to
+# consent the asks its usertest checks launch it with, so those launches are
+# granted, not referred. test.seraph.asks.beyond is granted fewer asks than
+# its manifest asks, so its excess ask is withheld; test.seraph.asks.consent,
+# which asks files, is granted nothing, so its ask is referred.
+grant = test.seraph.asks.beyond beyond files
+grant = test.seraph.asks.files files files
+grant = test.seraph.asks.home home home
+grant = test.seraph.asks.namespace-read namespace-read namespace:read
+grant = test.seraph.asks.volume volume volume:media volume:wedged
+grant = test.seraph.nested nested volume:wedged
+grant = test.seraph.nested.files nested-files files

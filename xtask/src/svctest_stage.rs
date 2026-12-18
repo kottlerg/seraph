@@ -10,8 +10,8 @@
 //! that names a file of the programs layer (`crate::layers::recipe`) or
 //! another services-layer harness is removed, and the terminal's with them;
 //! sessiond's svctest recipe is staged over the default one, and the services
-//! layer's image profiles and image policy, from `system/config/sessiond/tests/`,
-//! over the image's ([`stage_profiles`]): each of their sessions is led by
+//! layer's image profiles, image grants and image policy, from
+//! `system/config/sessiond/tests/`, over the image's ([`stage_profiles`]): each of their sessions is led by
 //! the fixture `/system/tests/fixtures/programs/leader`, or by the test app
 //! whose executable is that fixture's. A pack of a sysroot
 //! so staged writes a services-layer image ([`services_layer`], `crate::layers::Image`), which
@@ -42,7 +42,8 @@
 //! test recipes, which publish `pwrmgr.deny` and `acpid.deny`, over the
 //! default ones; removes the terminal's recipe; and copies the test profile
 //! from `system/config/sessiond/usertest/` into `system/config/profiles/`,
-//! which sessiond starts at boot. It refuses a sysroot an earlier svctest or
+//! which sessiond starts at boot, and its image grants from there into
+//! `system/config/grants/`. It refuses a sysroot an earlier svctest or
 //! ubench staging left, which only a re-mirror restores.
 
 use std::fs;
@@ -120,6 +121,13 @@ const USERTEST_PROFILE_DIR: &str = "system/config/sessiond/usertest";
 /// The test profile's file name, in [`USERTEST_PROFILE_DIR`] and
 /// [`PROFILES_DIR`].
 const USERTEST_PROFILE: &str = "usertest.profile";
+/// The test profile's image grants' file name, in [`USERTEST_PROFILE_DIR`]
+/// and [`GRANTS_DIR`].
+const USERTEST_GRANTS: &str = "usertest.grants";
+/// The sysroot-relative directory of the image grants sessiond reads.
+const GRANTS_DIR: &str = "system/config/grants";
+/// The suffix of an image grants file's name.
+const GRANTS_SUFFIX: &str = ".grants";
 /// The sysroot-relative directory of the image profiles sessiond reads.
 const PROFILES_DIR: &str = "system/config/profiles";
 /// The sysroot-relative directory of the services layer's image profiles and
@@ -208,7 +216,8 @@ pub fn services_layer(sysroot: &Path) -> Result<bool>
 /// When the services directory holds a services-layer harness's recipe
 /// (svctest's or ubench's) from an earlier staging, which only a plain
 /// `cargo xtask mkdisk --usertest`, mirroring `rootfs/` first, replaces;
-/// when a recipe or the profile it stages is missing; or on an I/O failure.
+/// when a recipe, the profile or its image grants it stages is missing; or
+/// on an I/O failure.
 pub fn stage_usertest(sysroot: &Path) -> Result<()>
 {
     let services = sysroot.join(SERVICES_DIR);
@@ -235,6 +244,11 @@ pub fn stage_usertest(sysroot: &Path) -> Result<()>
     {
         bail!("no test profile at {}", profile.display());
     }
+    let grants = sysroot.join(USERTEST_PROFILE_DIR).join(USERTEST_GRANTS);
+    if !grants.is_file()
+    {
+        bail!("no test profile's image grants at {}", grants.display());
+    }
     let to = services.join(SESSIOND_RECIPE);
     fs::copy(&recipe, &to)
         .with_context(|| format!("copying {} -> {}", recipe.display(), to.display()))?;
@@ -246,6 +260,11 @@ pub fn stage_usertest(sysroot: &Path) -> Result<()>
     let to = profiles.join(USERTEST_PROFILE);
     fs::copy(&profile, &to)
         .with_context(|| format!("copying {} -> {}", profile.display(), to.display()))?;
+    let granted = sysroot.join(GRANTS_DIR);
+    fs::create_dir_all(&granted).with_context(|| format!("creating {}", granted.display()))?;
+    let to = granted.join(USERTEST_GRANTS);
+    fs::copy(&grants, &to)
+        .with_context(|| format!("copying {} -> {}", grants.display(), to.display()))?;
     step("usertest staged");
     Ok(())
 }
@@ -351,10 +370,11 @@ fn stage_services_layer(sysroot: &Path) -> Result<()>
     stage_profiles(sysroot)
 }
 
-/// Stage the services layer's image profiles and image policy, from
-/// [`TEST_SESSIOND_DIR`], over the image's: every file of [`PROFILES_DIR`]
-/// is removed, its index with them, which the sign before every pack writes
-/// again, each profile of the services layer is copied in, and its image
+/// Stage the services layer's image profiles, image grants and image
+/// policy, from [`TEST_SESSIOND_DIR`], over the image's: every file of
+/// [`PROFILES_DIR`] and of [`GRANTS_DIR`] is removed, their indexes with
+/// them, which the sign before every pack writes again, each profile and each
+/// image grants file of the services layer is copied in, and its image
 /// policy is copied over [`POLICY`]. The image's profiles name its programs
 /// as leaders, which a services-layer image does not hold.
 ///
@@ -371,17 +391,20 @@ fn stage_profiles(sysroot: &Path) -> Result<()>
         bail!("no services-layer image policy at {}", policy.display());
     }
     let profiles = sysroot.join(PROFILES_DIR);
-    fs::create_dir_all(&profiles).with_context(|| format!("creating {}", profiles.display()))?;
-    let staged =
-        fs::read_dir(&profiles).with_context(|| format!("reading {}", profiles.display()))?;
-    for entry in staged
+    let granted = sysroot.join(GRANTS_DIR);
+    for dir in [&profiles, &granted]
     {
-        let path = entry
-            .with_context(|| format!("reading {}", profiles.display()))?
-            .path();
-        if path.is_file()
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        let staged = fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
+        for entry in staged
         {
-            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+            let path = entry
+                .with_context(|| format!("reading {}", dir.display()))?
+                .path();
+            if path.is_file()
+            {
+                fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+            }
         }
     }
     let mut copied = 0usize;
@@ -391,17 +414,23 @@ fn stage_profiles(sysroot: &Path) -> Result<()>
         let path = entry
             .with_context(|| format!("reading {}", source.display()))?
             .path();
-        let is_profile = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.ends_with(PROFILE_SUFFIX));
-        if is_profile && path.is_file()
+        let name = path.file_name().and_then(|name| name.to_str());
+        let into = match name
+        {
+            Some(name) if name.ends_with(PROFILE_SUFFIX) => &profiles,
+            Some(name) if name.ends_with(GRANTS_SUFFIX) => &granted,
+            _ => continue,
+        };
+        if path.is_file()
         {
             let name = path.file_name().context("a profile has a name")?;
-            let dst = profiles.join(name);
+            let dst = into.join(name);
             fs::copy(&path, &dst)
                 .with_context(|| format!("copying {} -> {}", path.display(), dst.display()))?;
-            copied = copied.saturating_add(1);
+            if *into == profiles
+            {
+                copied = copied.saturating_add(1);
+            }
         }
     }
     if copied == 0
@@ -727,6 +756,7 @@ mod tests
             "leader = program /system/tests/usertest\n",
         )
         .unwrap();
+        fs::write(usertest.join(USERTEST_GRANTS), "grant = a.b c files\n").unwrap();
         fs::write(tests.join(OOMD_RECIPE), "test oomd").unwrap();
         fs::write(tests.join(LOGDISK_RECIPE), "test logdisk").unwrap();
         fs::write(tests.join(PWRMGR_RECIPE), "test pwrmgr").unwrap();
@@ -778,10 +808,13 @@ mod tests
         fs::create_dir_all(&test_sessiond).unwrap();
         fs::write(root.join(POLICY), "interface.console = console\n").unwrap();
         fs::write(test_sessiond.join(POLICY_NAME), "test policy").unwrap();
-        for name in ["operator.profile", "server.profile"]
+        for name in ["operator.profile", "server.profile", "server.grants"]
         {
             fs::write(test_sessiond.join(name), name).unwrap();
         }
+        let granted = root.join(GRANTS_DIR);
+        fs::create_dir_all(&granted).unwrap();
+        fs::write(granted.join("console.grants"), "grant = a.b c files\n").unwrap();
         root
     }
 
@@ -894,7 +927,8 @@ mod tests
     // Defect caught: a services-layer boot that still starts a program (a
     // hand-staged usertest, a service handed a program in its argv) or the
     // terminal, keeps the image's profiles, whose leaders are programs, or
-    // its image policy, or the profiles index of an earlier staging, or keeps the other
+    // their image grants, or its image policy, or the profiles index of an
+    // earlier staging, or stages no image grants of its own, or keeps the other
     // services-layer harness of an earlier staging; a ubench boot that keeps
     // logdisk writing beside its measurements; a service removed because
     // its path shares a prefix with the programs layer's; or a sysroot so
@@ -965,6 +999,11 @@ mod tests
                 fs::read_to_string(root.join(PROFILES_DIR).join("server.profile")).unwrap(),
                 "server.profile"
             );
+            let granted: Vec<_> = fs::read_dir(root.join(GRANTS_DIR))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(granted, ["server.grants"]);
             assert_eq!(
                 fs::read_to_string(root.join(POLICY)).unwrap(),
                 "test policy"
@@ -1058,7 +1097,8 @@ mod tests
     // Defect caught: a usertest staging that leaves the default sessiond (no
     // test seeds), the default pwrmgr and acpid (no twins), the terminal (which
     // would open sessions beside the leader), or no profile, so the boot runs
-    // no usertest.
+    // no usertest, or no image grants, so its checks of granted asks are
+    // referred.
     #[test]
     fn the_usertest_staging_stages_its_recipes_and_profile_and_drops_the_terminal()
     {
@@ -1076,6 +1116,10 @@ mod tests
             fs::read_to_string(root.join(ImageHarness::Usertest.staged().unwrap())).unwrap(),
             "leader = program /system/tests/usertest\n"
         );
+        assert_eq!(
+            fs::read_to_string(root.join(GRANTS_DIR).join(USERTEST_GRANTS)).unwrap(),
+            "grant = a.b c files\n"
+        );
         assert_eq!(staged(&root, SVCTEST_RECIPE), None);
         assert!(!services_layer(&root).unwrap());
         fs::remove_dir_all(&root).unwrap();
@@ -1089,6 +1133,11 @@ mod tests
         fs::remove_file(root.join(USERTEST_PROFILE_DIR).join(USERTEST_PROFILE)).unwrap();
         let error = format!("{:#}", stage_usertest(&root).unwrap_err());
         assert!(error.contains(USERTEST_PROFILE), "{error}");
+        fs::remove_dir_all(&root).unwrap();
+        let root = sysroot("usertest-no-grants");
+        fs::remove_file(root.join(USERTEST_PROFILE_DIR).join(USERTEST_GRANTS)).unwrap();
+        let error = format!("{:#}", stage_usertest(&root).unwrap_err());
+        assert!(error.contains(USERTEST_GRANTS), "{error}");
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1280,7 +1329,10 @@ mod tests
     // written for; or one of the services layer's profiles that svctest's
     // sessiond_profiles phase reads sessiond refusing, read otherwise; or a
     // profile whose view service no finite memory_max bounds taken, or
-    // memory-unbounded, which the phase reads refused, taken.
+    // memory-unbounded, which the phase reads refused, taken; or image grants
+    // beside them that sessiond refuses, but the services layer's two that the
+    // phase reads refused (server's, which does not decode, and bound-boot's,
+    // of a profile refused), or one of no profile beside it.
     #[test]
     fn the_repository_s_profiles_and_policies_decode_as_sessiond_reads_them()
     {
@@ -1336,7 +1388,38 @@ mod tests
                 );
             }
             assert!(read > 0, "{} holds no profile", dir.display());
+            for entry in fs::read_dir(&dir).unwrap()
+            {
+                let path = entry.unwrap().path();
+                let Some(name) = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_suffix(GRANTS_SUFFIX))
+                else
+                {
+                    continue;
+                };
+                assert!(
+                    dir.join(format!("{name}{PROFILE_SUFFIX}")).is_file(),
+                    "{}: no profile {name} beside it",
+                    path.display()
+                );
+                let bytes = fs::read(&path).unwrap();
+                let decoded = sessiond_config::grants::decode(name.as_bytes(), &bytes);
+                assert_eq!(
+                    decoded.is_err(),
+                    name == "server",
+                    "{}: {decoded:?}",
+                    path.display()
+                );
+            }
         }
+        assert!(
+            rootfs
+                .join(USERTEST_PROFILE_DIR)
+                .join(USERTEST_GRANTS)
+                .is_file()
+        );
     }
 
     // Defect caught: a set naming a fixture whose recipe the repository does

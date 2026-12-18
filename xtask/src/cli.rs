@@ -1012,9 +1012,10 @@ args! {
         /// it the test seeds), pwrmgr's and acpid's test recipes copied from
         /// `system/config/svcmgr/tests/` over the default ones in
         /// `system/config/svcmgr/services/`, the terminal's recipe removed,
-        /// and the test profile, whose session's leader is usertest, copied
+        /// the test profile, whose session's leader is usertest, copied
         /// from `system/config/sessiond/usertest/` into
-        /// `system/config/profiles/`. Refused when svctest's or ubench's
+        /// `system/config/profiles/`, and its image grants into
+        /// `system/config/grants/`. Refused when svctest's or ubench's
         /// recipe is staged, which an earlier staging left and only the
         /// re-mirror replaces.
         #[arg(long, conflicts_with_all = ["svctest", "ubench"])]

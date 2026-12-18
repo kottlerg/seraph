@@ -115,6 +115,10 @@ pub fn profile_phases() -> &'static [Phase]
     }]
 }
 
+/// What the view service of profile `required`'s session logs once it has
+/// taken the profile's image grants.
+const REQUIRED_GRANTS_TAKEN: &str = "image grants /system/config/grants/required.grants taken";
+
 /// How long the profiles phase waits for sessiond to have started its boot
 /// sessions.
 const BOOT_WAIT: Duration = Duration::from_secs(30);
@@ -134,6 +138,10 @@ fn holds(bytes: &[u8], text: &str) -> bool
 /// - the refusal of `memory-unbounded` at load: a `services_share` with no
 ///   finite `memory_max` above it, which leaves the session's view service
 ///   bounded by nothing below the session's own;
+/// - the refusals of two image grants files: `server`'s, whose lines are
+///   out of order, and `bound-boot`'s, of a profile sessiond did not take;
+/// - `required`'s image grants, which sessiond took, taken by its session's
+///   view service at the digest sessiond passed it;
 /// - `required` started at boot before `dependent`, which requires it,
 ///   though its name sorts after and so its file is read after;
 /// - the owner of `operator` derived with no owner registry present
@@ -146,15 +154,15 @@ fn profiles_phase(caps: &Caps)
     let history = loop
     {
         let history = super::procmgr::logd_history(caps.logd_query, None);
-        if history
-            .iter()
-            .any(|(_, bytes)| holds(bytes, "of profile dependent started at boot"))
+        let seen = |text: &str| history.iter().any(|(_, bytes)| holds(bytes, text));
+        if seen("of profile dependent started at boot") && seen(REQUIRED_GRANTS_TAKEN)
         {
             break history;
         }
         assert!(
             started.elapsed() < BOOT_WAIT,
-            "{phase}: sessiond started no session of profile dependent in {BOOT_WAIT:?}"
+            "{phase}: sessiond started no session of profile dependent, or required's view \
+             service took no image grants, in {BOOT_WAIT:?}"
         );
         std::thread::sleep(Duration::from_millis(100));
     };
@@ -164,6 +172,8 @@ fn profiles_phase(caps: &Caps)
         "/system/config/profiles/restart-unbounded.profile refused at line",
         "/system/config/profiles/memory-unbounded.profile refused: its view service needs a \
          finite memory_max",
+        "/system/config/grants/server.grants refused at line 5",
+        "/system/config/grants/bound-boot.grants refused: no profile bound-boot was taken",
     ]
     {
         assert!(

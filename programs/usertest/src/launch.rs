@@ -7,12 +7,14 @@
 //! programs set's launch apps (`test.seraph.asks.*`, `test.seraph.declares.*`)
 //! through the view service and checks each child's view, then the refusals
 //! of a launch and of a job, then the referrals of a launch beyond its job's
-//! ceiling, which usertest answers as the leader, then the volume usertest
-//! places under `/volumes` and the launches that name it.
+//! ceiling, and of an ask the default rules leave to consent, which usertest
+//! answers as the leader, then what the test profile's image grants grant and
+//! withhold, then the volume usertest places under `/volumes` and the
+//! launches that name it.
 //! The cases follow programs/usertest/README.md § Launch views.
 
 use ipc::viewd_labels::{
-    self, Paths, ReferralAnswer, ReferralsRequest, ResolveAnswer, TicketRequest,
+    self, LaunchRequest, Paths, ReferralAnswer, ReferralsRequest, ResolveAnswer, TicketRequest,
 };
 use ipc::{
     IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels,
@@ -245,7 +247,7 @@ struct Refusal
 const REFUSAL_CEILING: [&str; 1] = ["/temp"];
 
 /// The refusals of an app's launch, in order.
-const REFUSALS: [Refusal; 11] = [
+const REFUSALS: [Refusal; 12] = [
     Refusal {
         what: "launch refused: not asked",
         identifier: "test.seraph.asks.none",
@@ -317,6 +319,13 @@ const REFUSALS: [Refusal; 11] = [
         code: viewd_errors::INVALID_ARGUMENT,
     },
     Refusal {
+        what: "launch refused: an ask beyond the image grant, not asked",
+        identifier: BEYOND_APP,
+        paths: &["/settings/common"],
+        cwd: None,
+        code: viewd_errors::NOT_ASKED,
+    },
+    Refusal {
         what: "launch refused: a manifest that disagrees with the seal",
         identifier: "test.seraph.disagrees",
         paths: &[],
@@ -354,6 +363,7 @@ pub fn check() -> usize
     }
     failed
         .saturating_add(check_refusals(resolver))
+        .saturating_add(check_rules(resolver))
         .saturating_add(check_referrals(resolver))
         .saturating_add(check_volumes(resolver))
         .saturating_add(crate::inherit::check(resolver))
@@ -1231,6 +1241,182 @@ fn refer(resolver: u64, job: u64, children: &mut Vec<u64>) -> Result<u64, String
         .ok_or_else(|| format!("LAUNCH_VIEW replied {:#x}, not a ticket", reply.label))
 }
 
+/// The app the test profile's image grants grant fewer asks than its
+/// entry, `beyond`, asks: it asks `files home` and is granted `files`.
+const BEYOND_APP: &str = "test.seraph.asks.beyond";
+
+/// The app whose entry, `consent`, asks `files`, which no image grant
+/// names, so the default rules leave the ask to consent.
+const CONSENT_APP: &str = "test.seraph.asks.consent";
+
+/// How long a check waits for a line the view service logs to reach logd's
+/// history.
+const LOG_WAIT: Duration = Duration::from_secs(5);
+
+/// The default rules and the test profile's image grants
+/// (docs/application-model.md § Asks and declarations, § Grants): an image
+/// grant's asks granted and the ask beyond it withheld, logged; an ask the
+/// rules leave to consent referred, the leader's refusal leaving it absent.
+/// The count of failed cases.
+fn check_rules(resolver: u64) -> usize
+{
+    report(
+        "rules: an image grant's ask granted, the ask beyond it withheld and logged",
+        beyond_grant(resolver),
+    )
+    .saturating_add(report(
+        "rules: an ask left to consent is referred, and refused it is absent",
+        consent_refused(resolver),
+    ))
+}
+
+/// Launch [`BEYOND_APP`] with its own asks into a job whose ceiling holds
+/// `/files` and `/settings/common`: the child holds `/files` and no
+/// `/settings`, the launch is not referred, and the view service logged
+/// the withheld `home`.
+fn beyond_grant(resolver: u64) -> Result<(), String>
+{
+    let ceiling = paths_of(&["/files", "/settings/common"])?;
+    let job =
+        job_badge(resolver, &ceiling)?.map_err(|code| format!("JOB_BADGE replied {code:#x}"))?;
+    let outcome = (|| {
+        let checks = [
+            "view",
+            "lists:/:apps,files,scratch,self",
+            "writable:/files",
+            "absent:/settings",
+        ];
+        let handle = create_app(resolver, BEYOND_APP, &checks)?;
+        let launched =
+            launch_asks(job, handle).and_then(|reply| expect(reply.label, viewd_errors::SUCCESS));
+        if let Err(reason) = launched
+        {
+            destroy(handle);
+            return Err(reason);
+        }
+        run(handle)?;
+        logged(&format!(
+            "{BEYOND_APP} beyond: ask home beyond its image grant, withheld"
+        ))
+    })();
+    let _ = syscall::cap_delete(job);
+    outcome
+}
+
+/// Launch [`CONSENT_APP`] with its own asks into a job whose ceiling holds
+/// `/files`: the launch is referred, the leader reads the referral and
+/// refuses it, and the launcher reads the refusal; launched again naming
+/// nothing, the child holds no `/files`.
+fn consent_refused(resolver: u64) -> Result<(), String>
+{
+    let job = job_badge(resolver, &paths_of(&["/files"])?)?
+        .map_err(|code| format!("JOB_BADGE replied {code:#x}"))?;
+    let outcome = (|| {
+        let handle = create_app(resolver, CONSENT_APP, &["view"])?;
+        // A referred launch leaves its child unstarted, for its launcher to
+        // destroy.
+        let reply = launch_asks(job, handle);
+        destroy(handle);
+        let reply = reply?;
+        let referred = viewd_labels::pending_ticket(&reply)
+            .ok_or_else(|| format!("LAUNCH_VIEW replied {:#x}, not a ticket", reply.label))?;
+        next_is(resolver, referred, CONSENT_APP)?;
+        let refuse = ReferralsRequest::Refuse { ticket: referred };
+        expect(referrals(resolver, refuse)?, viewd_errors::SUCCESS)?;
+        expect(ticket(job, referred, None)?, viewd_errors::REFERRAL_REFUSED)?;
+        let checks = ["view", "lists:/:apps,scratch,self", "absent:/files"];
+        let handle = create_app(resolver, CONSENT_APP, &checks)?;
+        let launched = paths_of(&[])
+            .and_then(|paths| launch_view(job, (&paths, None), handle))
+            .and_then(|code| expect(code, viewd_errors::SUCCESS));
+        if let Err(reason) = launched
+        {
+            destroy(handle);
+            return Err(reason);
+        }
+        run(handle)
+    })();
+    let _ = syscall::cap_delete(job);
+    outcome
+}
+
+/// Launch the child `handle` names into `job`, naming no path, with its
+/// entry's own path asks (`viewd_labels::LAUNCH_ASKS`): the view service's
+/// reply, whose caps are deleted.
+fn launch_asks(job: u64, handle: u64) -> Result<IpcMessage, String>
+{
+    let paths = paths_of(&[])?;
+    let copy = syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND_GRANT)
+        .map_err(|e| format!("copying the launcher handle failed ({e})"))?;
+    let request = LaunchRequest {
+        paths,
+        cwd: None,
+        asks: true,
+    };
+    let Some(msg) = request.message(copy)
+    else
+    {
+        let _ = syscall::cap_delete(copy);
+        return Err("the launch does not encode".to_string());
+    };
+    let reply = ipc_call(job, &msg, "LAUNCH_VIEW")?;
+    delete_caps(&reply);
+    Ok(reply)
+}
+
+/// Whether logd's history holds an entry holding `text`, read newest first
+/// on the `logd.query` seed usertest holds, within [`LOG_WAIT`].
+fn logged(text: &str) -> Result<(), String>
+{
+    use ipc::log_query::{
+        HistoryEntries, HistoryRequest, QUERY_OK, Walk, reply_more, reply_status,
+    };
+
+    let query = std::os::seraph::bootstrap_cap("logd.query")
+        .ok_or_else(|| "usertest holds no logd.query".to_string())?;
+    let started = Instant::now();
+    loop
+    {
+        let mut request = HistoryRequest::default();
+        let found = 'walk: loop
+        {
+            let reply = ipc_call(query, &request.message(), "QUERY_HISTORY")?;
+            if reply_status(reply.label) != QUERY_OK
+            {
+                return Err(format!("QUERY_HISTORY replied {:#x}", reply.label));
+            }
+            let mut read = false;
+            for entry in HistoryEntries::new(&reply)
+            {
+                if entry
+                    .bytes
+                    .windows(text.len())
+                    .any(|w| w == text.as_bytes())
+                {
+                    break 'walk true;
+                }
+                read = true;
+                request.walk = Walk::Down {
+                    before: Some(entry.seq),
+                };
+            }
+            if !reply_more(reply.label) || !read
+            {
+                break false;
+            }
+        };
+        if found
+        {
+            return Ok(());
+        }
+        if started.elapsed() > LOG_WAIT
+        {
+            return Err(format!("logd's history holds no {text:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Send `REFERRALS` `request` on `resolver`: the code the view service
 /// answers.
 #[inline(never)]
@@ -1246,9 +1432,10 @@ fn referrals(resolver: u64, request: ReferralsRequest) -> Result<u64, String>
 }
 
 /// Read the first pending referral on `resolver` (`REFERRAL_NEXT`): it is
-/// `ticket`'s, of [`REFERRED_APP`] asking `/files` read-write alone.
+/// `ticket`'s, of the app `identifier`'s entry asking `/files` read-write
+/// alone.
 #[inline(never)]
-fn next_is(resolver: u64, ticket: u64) -> Result<(), String>
+fn next_is(resolver: u64, ticket: u64, identifier: &str) -> Result<(), String>
 {
     let next = ipc_call(
         resolver,
@@ -1260,8 +1447,8 @@ fn next_is(resolver: u64, ticket: u64) -> Result<(), String>
         answer.ticket == ticket
             && answer.read_write == viewd_labels::REFERRED_FILES
             && answer.read_only == 0
-            && answer.identifier == REFERRED_APP.as_bytes()
-            && answer.entry == b"files"
+            && answer.identifier == identifier.as_bytes()
+            && answer.entry == entry_of(identifier).as_bytes()
     });
     if read
     {
@@ -1307,7 +1494,7 @@ fn refused_referral(
     expect(referrals(resolver, watch)?, viewd_errors::SUCCESS)?;
     let referred = refer(resolver, job, children)?;
     signalled(leader, "the leader")?;
-    next_is(resolver, referred)?;
+    next_is(resolver, referred, REFERRED_APP)?;
     expect(
         ticket(job, referred, Some(launcher))?,
         viewd_errors::PENDING,

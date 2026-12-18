@@ -43,7 +43,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | Part | Issue |
 |---|---|
 | Every program of a session an app (§ Principles) | #2151 |
-| Spawn by where a path lies (§ Launching) | #2152 |
 | The default rules of the asks, the leader's rule over a job's creation path, image grants and image policy's ceiling (§ Asks and declarations, § Grants) | #2155 |
 | Machine profiles and machine grants from a provisioning statement (§ Grants) | #2156 |
 | Server sessions (§ Server preset) | #2157 |
@@ -131,10 +130,16 @@ the launch names when its view holds it, one under `/scratch` only from within t
 child receives a job badge as `viewd.job` to launch into its job, and to install its own view on a
 same-app child (`INHERIT_VIEW`), a program of its own app's seal, which then runs under that view;
 the view lives while any process it is installed on runs, and the view of a job's first process
-until the job ends ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)). An app
-leader holds its own storage, `/self` and groups in the session view, which the view service reads
-from procmgr's record of the leader ([services/viewd/docs/view.md](../services/viewd/docs/view.md)
-§ The tree).
+until the job ends ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)). An app's
+process spawns through ruststd's `Command` by where the path lies: a program of its own seal as a
+same-app child under its view, another app's entry or a command resolved and launched on its job
+badge with the entry's own asks granted from what its view holds, and any other path from its file
+as before; ruststd names the child's working directory, one under `/self` by its session name, and
+sets the compatibility variables ([runtime/ruststd/README.md](../runtime/ruststd/README.md)
+§ Spawning, § Compatibility variables; [Filesystem Layout](filesystem-layout.md) § Compatibility
+mapping). An app leader holds its own storage, `/self` and groups in the session view, which the
+view service reads from procmgr's record of the leader
+([services/viewd/docs/view.md](../services/viewd/docs/view.md) § The tree).
 
 ---
 

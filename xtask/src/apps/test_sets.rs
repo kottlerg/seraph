@@ -743,6 +743,11 @@ const SHARED_GROUP: &str = "test.seraph.declares.shared";
 /// entry's name: a launch view's process launches it from a job badge.
 const NESTED_APP: (&str, &str) = ("test.seraph.nested", "nested");
 
+/// The app of the programs set whose entry any caller may launch and asks
+/// `files`, with the entry's name: a launch view's process spawns it, and the
+/// view service grants the ask from what that process holds.
+const NESTED_FILES_APP: (&str, &str) = ("test.seraph.nested.files", "nested-files");
+
 /// The asks and declarations of the programs set's test apps: each app's
 /// identifier, its entry's name, and what the entry requests; an app that
 /// declares names [`SHARED_GROUP`].
@@ -1048,6 +1053,16 @@ fn programs_set(signing: &Signing<'_>, body: &[u8]) -> Result<PackedSet>
     let spec = test_app(identifier, &[], &[nested], vec![program(&exec, body)]);
     let (packed, _) = signing.pack_in(&spec, Layout::Fit, &super::NoInterpreters)?;
     set.push(packed, signing.pin);
+    let (identifier, name) = NESTED_FILES_APP;
+    let exec = format!("bin/{name}");
+    let mut nested = entry(name, &exec, Presents::Terminal);
+    nested.requests = Requests {
+        asks: Some("files"),
+        ..Requests::NONE
+    };
+    let spec = test_app(identifier, &[], &[nested], vec![program(&exec, body)]);
+    let (packed, _) = signing.pack_in(&spec, Layout::Fit, &super::NoInterpreters)?;
+    set.push(packed, signing.pin);
     set.push(
         broken_app(signing, body).context("the broken-data app")?,
         signing.pin,
@@ -1069,7 +1084,12 @@ pub fn programs_identifiers() -> Vec<&'static str>
     std::iter::once(LIBRARY_APP)
         .chain(BROKEN_LIBRARIES.iter().map(|(identifier, _)| *identifier))
         .chain(REQUESTERS.iter().map(|(identifier, _, _)| *identifier))
-        .chain([NESTED_APP.0, BROKEN_APP, DISAGREEING_APP])
+        .chain([
+            NESTED_APP.0,
+            NESTED_FILES_APP.0,
+            BROKEN_APP,
+            DISAGREEING_APP,
+        ])
         .collect()
 }
 

@@ -286,6 +286,63 @@ the apps the case names, each from its own `RESOLVE_APP`. Each case has a job of
 
 ---
 
+## Spawns
+
+After the launch views, usertest launches test apps as § Launch views does, each on a job of its own
+(`src/spawn.rs`), whose child checks its own compatibility variables and spawns through
+`std::process::Command` with `program-modes view`'s `env`, `exe`, `reads`, `pwd` and `spawn` checks
+([services/fixtures/program-modes/README.md](../../services/fixtures/program-modes/README.md)
+§ view), each grandchild running checks of its own
+([runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Spawning, § Compatibility
+variables). `test.seraph.nested.files` is the programs set's app any caller may launch that asks
+`files`. The cases, in order:
+
+- `test.seraph.asks.none`, no path: a first read of its environment under a call deadline that has
+  passed holds no `PATH`, and the next read holds it at `/commands`. It reads its own executable at
+  `/apps/test.seraph.asks.none/bin/none` and at `/self/bundle/bin/none`, its `current_exe` is
+  `/apps/test.seraph.asks.none/bin/none`, `PATH` is `/commands` and `TMPDIR` `/scratch`, with no
+  container `HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME` are `/scratch` and `XDG_CONFIG_HOME`
+  `/scratch/config`, and `XDG_RUNTIME_DIR` and the four build-path variables are unset. It spawns
+  its own program `/self/bundle/bin/none` in the working directory `/self/bundle`, and the
+  grandchild, under the same view, starts at `/apps/test.seraph.asks.none`; a spawn of it in
+  `/files`, which the view does not hold, fails `NotFound` and starts nothing.
+- `test.seraph.asks.files`, `/files` and `/apps/test.seraph.nested.files`: `HOME` is `/files`, and
+  the build-path variables name the passed tree (`/apps/test.seraph.nested.files/lib/pkgconfig`, the
+  tree, `/include`, `/lib`). It spawns the entry `/apps/test.seraph.nested.files/bin/nested-files`,
+  whose launch view holds `/files`, writable, from what the spawner holds, `/apps` listing only its
+  own app, `HOME` `/files`, no build-path variable, and `current_exe` its executable; spawned in the
+  working directory `/apps/test.seraph.nested.files`, which its view holds, it starts there.
+- `test.seraph.asks.files`, `/files` and `/apps/test.seraph.nested`: it spawns
+  `/apps/test.seraph.nested/bin/nested`, whose view holds no `/files`, since the entry asks for
+  nothing, and whose `HOME` is `/scratch` and `CPATH` unset: the spawner's values were dropped at
+  the app boundary and the grandchild computed its own. A spawn of it in `/files`, which the
+  spawner holds and the grandchild's view does not, fails `NotFound` and starts nothing. Its own
+  program `/self/bundle/bin/files`, which inherits the spawner's `HOME` and `CPATH` as they are,
+  spawns the same entry, whose `HOME` is `/scratch` and `CPATH` unset: values a same-app parent
+  passed are dropped at the boundary as the runtime's own are.
+- `test.seraph.asks.none`, `/apps/test.seraph.nested.files`: the spawn of that entry gets no
+  `/files`, which the spawner does not hold.
+- `test.seraph.asks.commands`, `/commands` and `/runtime`: `XDG_RUNTIME_DIR` is `/runtime`. It
+  spawns `/commands/nested`, whose grandchild has no `/runtime` and no `XDG_RUNTIME_DIR`, and the
+  bare name `nested` through `PATH`, whose `current_exe` is `/apps/test.seraph.nested/bin/nested`;
+  `/commands/files`, a `callers = leader` entry, is refused `PermissionDenied`, and a name no
+  directory of `PATH` holds `NotFound`.
+- `test.seraph.asks.home`, `/settings/common`: `XDG_CONFIG_HOME` is `/settings/common`, `HOME`
+  `/scratch`, and `XDG_RUNTIME_DIR` unset.
+- `test.seraph.asks.namespace-read`, `/files`, `/runtime` and `/settings/common`: `HOME` is
+  `/files`, `XDG_RUNTIME_DIR` `/runtime` and `XDG_CONFIG_HOME` `/settings/common`.
+- `test.seraph.declares.storage`, its settings and container: `HOME` and `XDG_DATA_HOME` are
+  `/self/state`, `XDG_CACHE_HOME` `/self/cache`, and `XDG_CONFIG_HOME` `/self/settings`; its own
+  program spawned in `/self/state` starts at `/containers/test.seraph.declares.storage/state`.
+- `test.seraph.declares.settings`, no path: `XDG_CONFIG_HOME` is `/self/settings`, and with no
+  container `HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME` are `/scratch`.
+
+usertest, a leader that holds no job badge, then spawns `/apps/test.seraph.nested/bin/nested` and
+`/commands/nested` itself, each refused `Unsupported`. Its testers, programs under
+`/system/tests/programs`, spawn by path from their files as before (§ Testers).
+
+---
+
 ## Source Layout
 
 ```
@@ -297,6 +354,7 @@ programs/usertest/
     ├── inherit.rs # nested launches and INHERIT_VIEW, from a launch view's process
     ├── launch.rs # launch apps started through LAUNCH_VIEW, its refusals and its referrals
     ├── main.rs   # seed bootstrap + discovery + spawn loop + summary marker
+    ├── spawn.rs  # spawns from a launch view's process and the compatibility variables
     └── tmpfs.rs  # the session's in-memory trees, sockets and FIFOs checked
 ```
 

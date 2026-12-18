@@ -959,16 +959,87 @@ fn take_named_rounds(creator: u64) {
     }
 }
 
-/// The capability the creator gave this process under `name` in its named
-/// rounds, which `_start` takes before `main`
+/// The capability this process was given under `name`: by its creator in
+/// its named rounds, which `_start` takes before `main`, or else by the
+/// view installer in its granted table, which `ProcessInfo` holds
 /// (runtime/ruststd/README.md § Bootstrap caps). The capability stays the
 /// runtime's entry: a caller that deletes it, or moves it away, leaves the
-/// name naming an empty slot. `None` when no round named it, the process's
-/// creator serves no named rounds, or the rounds failed.
+/// name naming an empty slot. `None` when neither names it: no round named
+/// it, the process's creator serves no named rounds or the rounds failed, and
+/// no view installer granted it. Nothing of either reaches a child the
+/// process spawns unless the process passes it.
 #[must_use]
 #[stable(feature = "seraph_ext", since = "1.0.0")]
 pub fn bootstrap_cap(name: &str) -> Option<u64> {
-    BOOTSTRAP_NAMES.lock().unwrap_or_else(|p| p.into_inner()).get(name.as_bytes())
+    let named = BOOTSTRAP_NAMES.lock().unwrap_or_else(|p| p.into_inner()).get(name.as_bytes());
+    named.or_else(|| process_info()?.granted_cap(name.as_bytes()))
+}
+
+/// This process's `ProcessInfo` page, once `_start` has recorded its address
+/// ([`process_info_va`]); `None` before.
+pub(crate) fn process_info() -> Option<&'static process_abi::ProcessInfo> {
+    let va = process_info_va();
+    // SAFETY: a non-zero `PROCESS_INFO_VA` is the address of this process's
+    // `ProcessInfo` page, which `_start` (or a restore's entry) recorded and
+    // which stays mapped read-only for the process's lifetime.
+    (va != 0).then(|| unsafe { process_info_ref(va) })
+}
+
+/// The identifier of the app whose entry made this process, as procmgr
+/// recorded it (`QUERY_IDENTITY`, `IDENTITY_OF_APP`), once an answer was
+/// definite: `Some(None)` in a process no app's entry made.
+// restore: none
+static OWN_APP: crate::sync::OnceLock<Option<String>> = crate::sync::OnceLock::new();
+
+/// The identifier of the app whose entry made this process, the name of its
+/// tree at `/apps/<identifier>` in its view; `None` in a process no app's
+/// entry made, which holds no bundle, or while procmgr does not answer, which
+/// the next call asks again ([`own_app`]).
+pub(crate) fn own_app_identifier() -> Option<&'static str> {
+    own_app().ok().flatten()
+}
+
+/// The identifier of the app whose entry made this process, as
+/// [`own_app_identifier`], with the failure that left it unknown. A program
+/// of the process's own app (an own program) is recorded under the app's
+/// identifier too.
+///
+/// # Errors
+///
+/// The `QUERY_IDENTITY` call's failure (`call_failed`), or `Other` for an
+/// answer that is not one; the next call asks again.
+pub(crate) fn own_app() -> crate::io::Result<Option<&'static str>> {
+    if let Some(known) = OWN_APP.get() {
+        return Ok(known.as_deref());
+    }
+    let unanswered = || crate::io::Error::other("std::os::seraph: procmgr gave no identity answer");
+    if process_info().ok_or_else(unanswered)?.bundle_cap == 0 {
+        return Ok(OWN_APP.get_or_init(|| None).as_deref());
+    }
+    let procmgr = try_startup_info().ok_or_else(unanswered)?.procmgr_endpoint;
+    let ipc_buf = current_ipc_buf();
+    if procmgr == 0 || ipc_buf.is_null() {
+        return Err(unanswered());
+    }
+    let query = ::ipc::IpcMessage::builder(::ipc::procmgr_labels::QUERY_IDENTITY)
+        .word(0, ::ipc::procmgr_labels::IDENTITY_OF_APP)
+        .build();
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+    let reply = unsafe { deadline_call(procmgr, &query, ipc_buf) }
+        .map_err(|code| call_failed(code, "std::os::seraph: QUERY_IDENTITY failed"))?;
+    for &cap in reply.caps() {
+        let _ = syscall::cap_delete(cap);
+    }
+    if reply.label != ::ipc::procmgr_errors::SUCCESS {
+        return Err(unanswered());
+    }
+    let known = match ::ipc::procmgr_labels::IdentityAnswer::decode(&reply).ok_or_else(unanswered)? {
+        ::ipc::procmgr_labels::IdentityAnswer::Recorded(record) => {
+            Some(String::from_utf8(record.identifier.to_vec()).map_err(|_| unanswered())?)
+        }
+        ::ipc::procmgr_labels::IdentityAnswer::Unrecorded => None,
+    };
+    Ok(OWN_APP.get_or_init(|| known).as_deref())
 }
 
 // Force the linker to keep `_start` in the final binary even when the std
@@ -4331,10 +4402,14 @@ pub mod process {
     /// Seraph-specific extensions to [`Child`].
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     pub trait ChildExt {
-        /// The child's procmgr process-handle cap: the full capability handle
-        /// (slot index and generation) in this process's `CSpace`, for the
-        /// procmgr labels that take one (`QUERY_PROCESS`, a `cap_derive` to
-        /// delegate it). [`Child::id`] returns only its slot index, which fits
+        /// The child's procmgr handle: the full capability handle (slot index
+        /// and generation) in this process's `CSpace`, for the procmgr labels
+        /// that take one (`QUERY_PROCESS`, a `cap_derive` to delegate it).
+        /// For a child made from a file it is the process handle; for an
+        /// app's entry or program (`/apps`, `/self/bundle`, `/commands`) it is
+        /// the launcher handle, which starts, queries, pipes and destroys the
+        /// child and nothing else (services/procmgr/docs/ipc-interface.md
+        /// § Label 39). [`Child::id`] returns only its slot index, which fits
         /// upstream's `u32` and so cannot carry the generation.
         #[stable(feature = "seraph_ext", since = "1.0.0")]
         fn process_handle(&self) -> u64;
@@ -4345,7 +4420,9 @@ pub mod process {
         /// register and memory access of `SYS_THREAD_READ_MEM` and
         /// `SYS_THREAD_WRITE_MEM` among them (docs/fault-handling.md
         /// § Debugging). Valid until the [`Child`] drops, or until procmgr
-        /// reaps the child, whose teardown revokes it.
+        /// reaps the child, whose teardown revokes it. Zero for an app's entry
+        /// or program, whose creator procmgr gives no thread cap
+        /// (services/procmgr/docs/ipc-interface.md § Label 39).
         #[stable(feature = "seraph_ext", since = "1.0.0")]
         fn main_thread_cap(&self) -> u64;
     }

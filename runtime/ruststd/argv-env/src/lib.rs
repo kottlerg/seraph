@@ -48,6 +48,8 @@ const _: &str = core::env!("SERAPH_STD_DEPS_DIGEST");
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
+pub mod app;
+
 /// Where a blob lies, from its `ProcessInfo` offset, length and count:
 /// `(offset, len)` in bytes from the `ProcessInfo` page base, or `None` when
 /// the fields describe no blob or one the argv/env region cannot hold.

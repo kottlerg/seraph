@@ -313,13 +313,14 @@ variables). `test.seraph.nested.files` is the programs set's app any caller may 
   own app, `HOME` `/files`, no build-path variable, and `current_exe` its executable; spawned in the
   working directory `/apps/test.seraph.nested.files`, which its view holds, it starts there.
 - `test.seraph.asks.files`, `/files` and `/apps/test.seraph.nested`: it spawns
-  `/apps/test.seraph.nested/bin/nested`, whose view holds no `/files`, since the entry asks for
-  nothing, and whose `HOME` is `/scratch` and `CPATH` unset: the spawner's values were dropped at
-  the app boundary and the grandchild computed its own. A spawn of it in `/files`, which the
-  spawner holds and the grandchild's view does not, fails `NotFound` and starts nothing. Its own
-  program `/self/bundle/bin/files`, which inherits the spawner's `HOME` and `CPATH` as they are,
-  spawns the same entry, whose `HOME` is `/scratch` and `CPATH` unset: values a same-app parent
-  passed are dropped at the boundary as the runtime's own are.
+  `/apps/test.seraph.nested/bin/nested`, whose view holds no `/files`, since the entry asks only
+  `volume:wedged`, which the spawner does not hold, and whose `HOME` is `/scratch` and `CPATH`
+  unset: the spawner's values were dropped at the app boundary and the grandchild computed its own.
+  A spawn of it in `/files`, which the spawner holds and the grandchild's view does not, fails
+  `NotFound` and starts nothing. Its own program `/self/bundle/bin/files`, which inherits the
+  spawner's `HOME` and `CPATH` as they are, spawns the same entry, whose `HOME` is `/scratch` and
+  `CPATH` unset: values a same-app parent passed are dropped at the boundary as the runtime's own
+  are.
 - `test.seraph.asks.none`, `/apps/test.seraph.nested.files`: the spawn of that entry gets no
   `/files`, which the spawner does not hold.
 - `test.seraph.asks.commands`, `/commands` and `/runtime`: `XDG_RUNTIME_DIR` is `/runtime`. It

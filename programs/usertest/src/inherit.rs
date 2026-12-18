@@ -665,25 +665,6 @@ fn leader_checks(resolver: u64) -> (Result<(), String>, Result<(), String>)
     (walk, launch)
 }
 
-/// The leader's last check while the wedged forwards are held: once a third
-/// job's walk holds the last forward launch views share (`third_hold`), a
-/// `LAUNCH_VIEW` naming `/files` as the working directory, whose walk is
-/// the view service's own and is not counted; the third job's child seen
-/// to exit 0 once the forwards are answered, after `release` is cleared.
-fn leader_cwd_check(
-    resolver: u64,
-    held: &mpsc::Receiver<Instant>,
-    release: &mut Vec<mpsc::Sender<()>>,
-) -> Result<(), String>
-{
-    let third = third_hold(resolver, held)?;
-    let launched = leader_bounded("the launch with its working directory on /files", || {
-        leader_cwd_launch(resolver)
-    });
-    release.clear();
-    launched.and(exited_clean(third))
-}
-
 /// Hold the last of the forwards launch views share: start, as the first
 /// process of a job of its own granted `/volumes/wedged`, a child of
 /// `test.seraph.asks.volume` that walks `/volumes/wedged/z`, and wait until
@@ -831,9 +812,25 @@ fn held_checks(
     let (walk, launch) = std::thread::spawn(move || leader_checks(resolver))
         .join()
         .map_err(|_| "the leader's checks panicked".to_string())?;
-    let cwd = leader_cwd_check(resolver, held, release);
+    // Once a third job's walk holds the last forward launch views share, the
+    // leader's launch naming `/files` as its working directory, whose walk is
+    // the view service's own and is not counted.
+    let third = third_hold(resolver, held);
+    let cwd = match &third
+    {
+        Ok(_) => leader_bounded("the launch with its working directory on /files", || {
+            leader_cwd_launch(resolver)
+        }),
+        Err(reason) => Err(reason.clone()),
+    };
     let ended = first_held.map(|first| first.elapsed());
     release.clear();
+    // The third job's child finds its walk not found once it is answered.
+    let cwd = match third
+    {
+        Ok(handle) => cwd.and(exited_clean(handle)),
+        Err(_) => cwd,
+    };
     if let Some(ended) = ended.filter(|&ended| ended >= VIEWD_CALL_TIMEOUT)
     {
         return Err(format!(

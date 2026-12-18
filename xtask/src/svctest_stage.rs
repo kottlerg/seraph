@@ -32,7 +32,9 @@
 //! staged recipe's `env` line, which svctest checks the image against
 //! (docs/testing.md § Gating). The ubench boot stages ubench's recipe and
 //! removes logdisk's, whose writes would run beside the measurements, and
-//! every fixture's; it refuses a sysroot an earlier svctest staging left with
+//! every fixture's, and each staged profile that starts its session at boot,
+//! with its image grants, whose session would run beside them
+//! ([`drop_boot_sessions`]); it refuses a sysroot an earlier svctest staging left with
 //! crashd's or oomd's svctest recipe, which only a re-mirror replaces.
 //!
 //! The usertest boot (`cargo xtask mkdisk --usertest`, [`stage_usertest`])
@@ -285,8 +287,63 @@ pub fn stage_ubench(sysroot: &Path) -> Result<()>
         remove_recipe(sysroot, fixture.recipe())?;
     }
     remove_recipe(sysroot, LOGDISK_RECIPE)?;
+    drop_boot_sessions(sysroot)?;
     copy_recipe(sysroot, UBENCH_RECIPE)?;
     step("ubench staged on the services layer");
+    Ok(())
+}
+
+/// Remove from the staged image profiles each one that starts its session at
+/// boot, with its image grants file, whose name is the profile's: sessiond
+/// starts such a session after it serves, with a view service and a leader
+/// of its own, and their work would run beside the measurements, whose first
+/// windows it reaches when sessiond serves late. A profile that does not
+/// decode stays: sessiond refuses it and starts no session of it.
+///
+/// # Errors
+///
+/// On an I/O failure.
+fn drop_boot_sessions(sysroot: &Path) -> Result<()>
+{
+    use sessiond_config::profile::{Start, decode};
+    let profiles = sysroot.join(PROFILES_DIR);
+    let entries =
+        fs::read_dir(&profiles).with_context(|| format!("reading {}", profiles.display()))?;
+    for entry in entries
+    {
+        let path = entry
+            .with_context(|| format!("reading {}", profiles.display()))?
+            .path();
+        let Some(name) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(PROFILE_SUFFIX))
+        else
+        {
+            continue;
+        };
+        if !path.is_file()
+        {
+            continue;
+        }
+        let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        if !decode(name.as_bytes(), &bytes).is_ok_and(|profile| profile.start == Start::Boot)
+        {
+            continue;
+        }
+        fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        let grants = sysroot
+            .join(GRANTS_DIR)
+            .join(format!("{name}{GRANTS_SUFFIX}"));
+        match fs::remove_file(&grants)
+        {
+            Ok(()) =>
+            {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
+            {}
+            Err(e) => return Err(e).with_context(|| format!("removing {}", grants.display())),
+        }
+    }
     Ok(())
 }
 
@@ -1051,6 +1108,41 @@ mod tests
             );
             fs::remove_dir_all(&root).unwrap();
         }
+    }
+
+    // Defect caught: a ubench image starting the services layer's boot
+    // sessions, whose view services and leaders ran inside the first
+    // measurement windows.
+    #[test]
+    fn a_ubench_staging_drops_the_boot_sessions_and_their_grants()
+    {
+        let root = sysroot("ubench-boot-sessions");
+        let tests = root.join(TEST_SESSIOND_DIR);
+        let profile = |start: &str| {
+            format!("leader = program /system/tests/fixtures/programs/leader\nstart = {start}\n")
+        };
+        fs::write(tests.join("booted.profile"), profile("boot")).unwrap();
+        fs::write(tests.join("booted.grants"), "grants").unwrap();
+        fs::write(tests.join("asked.profile"), profile("open")).unwrap();
+        fs::write(tests.join("asked.grants"), "grants").unwrap();
+        stage_ubench(&root).unwrap();
+        let profiles = staged_profiles(&root);
+        assert!(
+            !profiles.contains(&"booted.profile".to_string()),
+            "{profiles:?}"
+        );
+        assert!(
+            profiles.contains(&"asked.profile".to_string()),
+            "{profiles:?}"
+        );
+        // A profile that does not decode starts no session, so it stays.
+        assert!(
+            profiles.contains(&"server.profile".to_string()),
+            "{profiles:?}"
+        );
+        assert!(!root.join(GRANTS_DIR).join("booted.grants").exists());
+        assert!(root.join(GRANTS_DIR).join("asked.grants").exists());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     // Defect caught: a hand-staged usertest profile beside an earlier

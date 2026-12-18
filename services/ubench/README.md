@@ -15,10 +15,11 @@ svcmgr spawns ubench from
 which svcmgr does not scan. To run it, stage it with `mkdisk --ubench`, which copies the recipe into
 `/system/config/svcmgr/services/`, removes every recipe that starts a program and the terminal's
 recipe by name (so that the terminal adds no output of its own to the framebuffer `console_write`
-measures), and stages
-sessiond's test recipe over its default ([docs/testing.md § Gating](../../docs/testing.md#gating));
-logd's framebuffer sink, at its default level of critical, draws no line of a run that fails
-nothing:
+measures), and stages sessiond's test recipe over its default
+([docs/testing.md § Gating](../../docs/testing.md#gating)) and the services layer's image profiles,
+less each that starts its session at boot, whose view service and leader would run beside the
+measurements; logd's framebuffer sink, at its default level of critical, draws no line of a run
+that fails nothing:
 
 ```sh
 cargo xtask build --arch x86_64 --release

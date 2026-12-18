@@ -1000,8 +1000,10 @@ args! {
         /// `system/config/svcmgr/tests/` into `system/config/svcmgr/services/` on the
         /// services layer, as `--svctest` stages svctest's: every recipe that
         /// starts a program, or another services-layer harness, removed,
-        /// logdisk's recipe removed, svctest's fixture recipes removed, and
-        /// sessiond's test recipe staged over its default. Refused when
+        /// logdisk's recipe removed, svctest's fixture recipes removed, each
+        /// staged profile that starts its session at boot removed with its
+        /// image grants, and sessiond's test recipe staged over its default.
+        /// Refused when
         /// crashd's or oomd's staged recipe is svctest's test recipe, which
         /// an earlier svctest staging left and only the re-mirror replaces.
         /// The pack then leaves the programs layer out of the image.

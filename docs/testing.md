@@ -158,7 +158,8 @@ images and the layer rules above are unchanged.
   through `CREATE_FROM_APP`, from their store directories, and from the view service's trees of a
   session's view for the creates whose seal procmgr reads from such a tree. The svctest
   and ubench images' sessions are started by sessiond from the services layer's profiles and image
-  policy, which their staging puts over the image's, and are led by the `leader` fixture.
+  policy, which their staging puts over the image's, and are led by the `leader` fixture; the
+  ubench staging drops each profile that starts its session at boot, with its image grants.
   The job-leader fixture app, the fixtures set's hidden entry, leads a session of the services
   layer's `job-leader` profile, and svctest's phases that start an app child start it through it:
   the leader binds a socket in its view's `/runtime`, which svctest reaches through the session's
@@ -610,7 +611,8 @@ unchanged. Every set also stages logdisk's test recipe, `tests/logdisk.svc`, ove
 the same service with `LOGDISK_FILE_BYTES=32768` and `LOGDISK_FILES=64` in place of the default's
 1048576 and 4, so svctest's `logdisk` phase sees a rotation within the lines it logs and its restart
 of logdisk leaves the earlier file in place. The ubench staging removes logdisk's recipe, whose
-writes would run beside the measurements. The `ci`, `burn-in` and `none` sets stage crashd's test
+writes would run beside the measurements, and each profile that starts its session at boot, whose
+view service and leader would too. The `ci`, `burn-in` and `none` sets stage crashd's test
 recipe, `tests/crashd.svc`, over the default one: the same service with `CORE_DUMP=crashme`, so
 crashd writes a core of each `crashme` death, and `CRASHD_OOM_STALL_MS=5000`, which svctest's
 `crashd_oom_hold` phase reads as the least time a fault memmgr declined for want of memory is held

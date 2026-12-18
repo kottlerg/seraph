@@ -55,7 +55,7 @@ use ipc::log_record::{RECORD_MAX_BYTES, Record};
 use ipc::serve::{Reply, next_request};
 use ipc::stream_labels::{
     LEVEL_CRITICAL, LEVEL_EMERGENCY, LEVEL_INFO, LEVEL_WARN, RECORD_ACCEPTED, RECORD_REJECTED,
-    STREAM_BYTES, STREAM_RECORD, level_bits, level_of,
+    STREAM_BYTES, STREAM_RECORD, age_of, level_bits, level_of,
 };
 use logd_codec::LINE_BUF_SIZE;
 use logd_codec::handover::{self, NameResend};
@@ -433,12 +433,23 @@ static mut HISTORY: HistoryRing<HISTORY_RING_BYTES> = HistoryRing::new();
 static HANDOVER_COMPLETE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// Record a completed line in the history ring. Called from `consume_bytes`
-/// for every newline-terminated or buffer-full payload.
-fn history_push(history: &mut HistoryRing<HISTORY_RING_BYTES>, slot: &SenderSlot)
+/// Record a completed line, stamped `us`, in the history ring. Called from
+/// `consume_bytes` for every newline-terminated or buffer-full payload.
+fn history_push(history: &mut HistoryRing<HISTORY_RING_BYTES>, slot: &SenderSlot, us: u64)
 {
-    let us = syscall::system_info(syscall_abi::SystemInfoType::ElapsedUs as u64).unwrap_or(0);
     history.push(slot.badge(), us, slot.level(), slot.line());
+}
+
+/// When the message labelled `label` was emitted, in microseconds since
+/// boot, the time its line or record is stamped with: now, less the age its
+/// sender gave it (`ipc::stream_labels::age_of`), which a message sent from a
+/// queue carries (shared/log's `MessageQueue`) and any other carries as 0.
+fn emitted_at(label: u64) -> u64
+{
+    // Source: `SYS_SYSTEM_INFO(ElapsedUs)` — kernel handler returns
+    // `unwrap_or(0)` and never errors.
+    let now = syscall::system_info(syscall_abi::SystemInfoType::ElapsedUs as u64).unwrap_or(0);
+    now.saturating_sub(age_of(label))
 }
 
 /// `RecvGuard` diagnostic hook. Init's serial sink is direct, so emit
@@ -1188,6 +1199,7 @@ fn consume_bytes(
     let copied = bytes.get(..copy_len).unwrap_or_default();
 
     let level = level_of(msg.label);
+    let us = emitted_at(msg.label);
     let slot_idx = senders.find_or_alloc(badge);
     let Some(slot) = senders.slot_mut(slot_idx)
     else
@@ -1201,8 +1213,8 @@ fn consume_bytes(
         // prefix visible.
         if b == b'\n' || slot.push_byte(b)
         {
-            history_push(history, slot);
-            flush_line(slot);
+            history_push(history, slot, us);
+            flush_line(slot, us);
             slot.clear_line();
         }
     }
@@ -1237,27 +1249,27 @@ fn consume_record(
         return RECORD_REJECTED;
     };
     let level = level_of(msg.label);
-    let us = syscall::system_info(syscall_abi::SystemInfoType::ElapsedUs as u64).unwrap_or(0);
+    let us = emitted_at(msg.label);
     history.push_record(badge, us, level, record.payload());
     let slot_idx = senders.find_or_alloc(badge);
     let (name, instance) = senders
         .slots()
         .get(slot_idx)
         .map_or((&[][..], 0), |slot| (slot.name(), slot.instance()));
-    write_line_prefix(name, instance, level);
+    write_line_prefix_at(name, instance, level, us);
     logd_codec::record::render(&record, arch::current::serial_write_byte);
     arch::current::serial_write_byte(b'\r');
     arch::current::serial_write_byte(b'\n');
     RECORD_ACCEPTED
 }
 
-/// Emit the line's prefix (`write_line_prefix`), its buffered bytes and
-/// `\r\n` to the serial port. `[label]` is the label of the display name
+/// Emit the line's prefix, stamped `us` (`write_line_prefix_at`), its
+/// buffered bytes and `\r\n` to the serial port. `[label]` is the label of the display name
 /// registered via `STREAM_REGISTER_NAME` with its instance number; senders
 /// that have not registered yet render as `[?]`.
-fn flush_line(slot: &SenderSlot)
+fn flush_line(slot: &SenderSlot, us: u64)
 {
-    write_line_prefix(slot.name(), slot.instance(), slot.level());
+    write_line_prefix_at(slot.name(), slot.instance(), slot.level(), us);
     for &b in slot.line()
     {
         if b == b'\n'
@@ -1270,19 +1282,11 @@ fn flush_line(slot: &SenderSlot)
     arch::current::serial_write_byte(b'\n');
 }
 
-/// Emit a line's prefix to the serial port, stamped now: `[sec.usfrac] `,
+/// Emit a line's prefix to the serial port, stamped `us` microseconds since
+/// boot, the time its message was emitted ([`emitted_at`]): `[sec.usfrac] `,
 /// the level's tag padded to six columns, and `[label] `, the label of the
 /// instance `instance` of `name`, `[?]` for a sender with no registered
 /// `name` (`logd_codec::prefix::write`).
-fn write_line_prefix(name: &[u8], instance: u32, level: u64)
-{
-    // Source: `SYS_SYSTEM_INFO(ElapsedUs)` — kernel handler returns
-    // `unwrap_or(0)` and never errors.
-    let us = syscall::system_info(syscall_abi::SystemInfoType::ElapsedUs as u64).unwrap_or(0);
-    write_line_prefix_at(name, instance, level, us);
-}
-
-/// [`write_line_prefix`], stamped `us` microseconds since boot.
 fn write_line_prefix_at(name: &[u8], instance: u32, level: u64, us: u64)
 {
     logd_codec::prefix::write(us, level, name, instance, arch::current::serial_write_byte);

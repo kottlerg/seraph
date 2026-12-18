@@ -73,7 +73,7 @@ logd's history entry is the record. Every sink renders from it, and the query in
 | Field | Content |
 |---|---|
 | `seq` | logd-wide sequence, dense: one counter across every slot, taken when the entry is retained |
-| `us` | the monotonic time the entry was retained (a kernel record's own time), microseconds since boot |
+| `us` | the monotonic time its message was emitted, microseconds since boot: the time logd received it less the age its label carries ([ipc-interface.md](ipc-interface.md) § `stream_labels::STREAM_BYTES`), so a line its sender queued is stamped before entries retained ahead of it; a kernel record's own time |
 | `badge` | the sender's badge |
 | `slot` | the slot serial of the sender's slot (below) |
 | `level` | the severity, 0 to 7 ([ipc-interface.md](ipc-interface.md) § Levels) |

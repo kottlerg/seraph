@@ -228,7 +228,7 @@ including by a further drain after a deferred release.
 |---|---|
 | 0 | `LINE` |
 | 1 | sender badge at receipt time |
-| 2 | receipt timestamp in microseconds since boot |
+| 2 | the line's stamp in microseconds since boot: its receipt time less the age its message carried ([ipc-interface.md](ipc-interface.md) § `stream_labels::STREAM_BYTES`) |
 | 3 | line byte length |
 | 4..  | line bytes (packed via `.bytes(4, ...)`, offset 32 in `data_bytes`) |
 
@@ -253,7 +253,7 @@ in the ring's push order with the `LINE` chunks.
 |---|---|
 | 0 | `RECORD` |
 | 1 | sender badge at receipt time |
-| 2 | receipt timestamp in microseconds since boot |
+| 2 | the record's stamp in microseconds since boot, as for `LINE` |
 | 3 | record byte length |
 | 4..  | the record's payload as it arrived (packed via `.bytes(4, ...)`, offset 32 in `data_bytes`) |
 

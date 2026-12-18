@@ -9,28 +9,39 @@
 //! replaced whole.
 //!
 //! A rename onto a name that exists is refused (`FS_RENAME`'s `EXISTS`), so
-//! a file is replaced in three steps: the new bytes are written under the
-//! file's name with [`NEW_SUFFIX`], the file is removed, and the new one is
-//! renamed to its name. A read takes the file, or the new one when the file is
-//! absent: an end between the remove and the rename leaves the new one whole,
-//! since it was written before the remove. A replacement first renames such a
-//! new one to its name, so no step of it leaves neither file.
+//! a file is replaced in steps: the new bytes are written and synced under
+//! the file's name with [`TMP_SUFFIX`], renamed to the name with
+//! [`NEW_SUFFIX`], the file is removed, and the new one is renamed to its
+//! name. A read takes the file, or the new one when the file is absent, and
+//! never the one being written: a new one exists only by the rename of bytes
+//! already synced, so an end at any step leaves it whole. A replacement first
+//! renames such a new one to its name, so no step of it leaves neither file.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 
-/// The suffix of a file's replacement while it is written.
+/// The suffix of a file's replacement once it is written whole.
 const NEW_SUFFIX: &str = ".new";
+
+/// The suffix of a file's replacement while it is written, which no read
+/// takes.
+const TMP_SUFFIX: &str = ".tmp";
 
 /// The name of the replacement of the file at `path`.
 fn new_path(path: &str) -> io::Result<String>
 {
-    let mut new = String::new();
-    new.try_reserve_exact(path.len().saturating_add(NEW_SUFFIX.len()))
+    suffixed(path, NEW_SUFFIX)
+}
+
+/// `path` with `suffix` after it.
+fn suffixed(path: &str, suffix: &str) -> io::Result<String>
+{
+    let mut name = String::new();
+    name.try_reserve_exact(path.len().saturating_add(suffix.len()))
         .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-    new.push_str(path);
-    new.push_str(NEW_SUFFIX);
-    Ok(new)
+    name.push_str(path);
+    name.push_str(suffix);
+    Ok(name)
 }
 
 /// The bytes of the file at `path`, or of its replacement when the file is
@@ -69,6 +80,15 @@ fn read_one(path: &str, max: usize) -> io::Result<Option<Vec<u8>>>
 pub fn replace(path: &str, bytes: &[u8]) -> io::Result<()>
 {
     let new = new_path(path)?;
+    let tmp = suffixed(path, TMP_SUFFIX)?;
+    // Written whole and synced before any name a read takes changes; one an
+    // earlier end left is never read, and is written over.
+    remove(&tmp)?;
+    {
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
     // A replacement an earlier end left alone is the file: give it its name
     // first, so the remove below never leaves neither.
     if !exists(path)? && exists(&new)?
@@ -76,11 +96,7 @@ pub fn replace(path: &str, bytes: &[u8]) -> io::Result<()>
         fs::rename(&new, path)?;
     }
     remove(&new)?;
-    {
-        let mut file = File::create(&new)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
+    fs::rename(&tmp, &new)?;
     remove(path)?;
     fs::rename(&new, path)
 }

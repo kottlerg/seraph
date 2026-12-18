@@ -168,12 +168,13 @@ statement, as the writer that restores machine state restores both together
 Every open of the statement's verified index that sessiond makes, the configuration reader's and
 each session's machine scope, compares the `sequence` procmgr verified with the floor, and refuses
 an index below it as no machine configuration, logged. After sessiond applies a statement it writes
-the statement's `sequence` when it is above the floor: the whole record is written under
-`statement.new`, the file is removed, and the new file is renamed to its name. A read takes the
-file, or `statement.new` when the file is absent, which a replacement ended between the remove
-and the rename leaves whole, and a replacement renames such a file to its name before it begins.
-A write that fails is logged, and the floor stays where it was. The registry is replaced the same
-way, through `owners.new`.
+the statement's `sequence` when it is above the floor: the whole record is written and synced
+under `statement.tmp`, which no read takes, renamed to `statement.new`, the file is removed, and
+`statement.new` is renamed to its name. A read takes the file, or `statement.new` when the file
+is absent, which is whole at every step since it exists only by the rename of synced bytes, and a
+replacement renames such a file to its name before it removes it. A write that fails is logged,
+and the floor stays where it was. The registry is replaced the same way, through `owners.tmp` and
+`owners.new`.
 
 ---
 

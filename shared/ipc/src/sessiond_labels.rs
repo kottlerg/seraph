@@ -9,7 +9,7 @@
 //! and a stop-authority holder lists and stops the programs of those sessions
 //! (docs/session-supervision.md).
 //!
-//! sessiond serves three endpoints, each through the request gate
+//! sessiond serves five endpoints, each through the request gate
 //! ([`crate::gate`]) and a table of its own. Its service endpoint, the one its
 //! recipe provides, serves the interface labels, [`END_SESSIONS`] and
 //! [`RESUME_SESSIONS`] on client badges, and [`HOLD_ROOTS`] and
@@ -25,7 +25,10 @@
 //! a client badge with no right, by [`BOOTSTRAP_TABLE`]: each session's
 //! leader holds a SEND on it whose badge's identity names its session, and
 //! asks it for its named rounds ([`crate::bootstrap::pack_named`]) until
-//! the rounds end or [`LEADER_ROUND_DEADLINE_MS`] passes. Each gate refuses
+//! the rounds end or [`LEADER_ROUND_DEADLINE_MS`] passes. Its two other
+//! round endpoints, which it also creates, serve the same request by the
+//! same table: the view services' and the configuration reader's, whose
+//! one process asks it for its named rounds. Each gate refuses
 //! every request its table has no row for, the other endpoint's labels among
 //! them, with [`crate::gate::REQUEST_REFUSED`], and deletes its capabilities;
 //! the reply codes below answer the refusals the handlers make on a request's
@@ -364,9 +367,11 @@ pub const HOLD_ROOTS: u64 = 9;
 /// `data[2]` those refused, each logged, and `data[3]` 1 when the read
 /// applied the statement; [`STATEMENT_REFUSED`] with `data[0]` the cause
 /// ([`REFUSED_POLICY`] and the others) and `data[1]` its code (procmgr's
-/// for [`REFUSED_INDEX`], the reader's exit reason for
-/// [`REFUSED_READER`], else 0). Without the argument every request is
-/// refused [`INVALID_ARGUMENT`].
+/// for [`REFUSED_INDEX`], the index's `sequence` for
+/// [`REFUSED_SEQUENCE`], the reader's exit reason for [`REFUSED_READER`],
+/// the failed call's code for [`REFUSED_UNMADE`], else 0). Without the
+/// argument every request is refused [`INVALID_ARGUMENT`], and so is a
+/// mode word that names no mode.
 pub const READ_STATEMENT: u64 = 10;
 
 /// [`READ_STATEMENT`]'s mode: a read as sessiond's boot read makes it.

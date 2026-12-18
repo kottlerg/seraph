@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// services/sessiond/config/src/property.rs
+// services/sessiond/config/src/property/mod.rs
 
 //! The contract of sessiond's decoders of its image inputs as one property
 //! over any input, [`sessiond_config_holds`], which the fuzz target
@@ -23,6 +23,9 @@
 //! crate.
 
 use svc_grammar::{Entry, MissingEquals};
+
+pub(crate) mod records;
+pub use records::sessiond_records_holds;
 
 use crate::endpoints::{self, ENDPOINT_NAME_MAX, ENDPOINTS_MAX, EntryFault, USES_MAX};
 use crate::grants::{self, Grants};
@@ -455,7 +458,7 @@ pub(crate) fn pins_holds(value: &str)
 /// The leader four words name: exactly `program <path>`, the path an
 /// install path of at most `CREATE_NAME_MAX` bytes, or `app <identifier>
 /// <entry>`.
-fn leader_of_reading(words: [Option<&str>; 4]) -> Option<Leader<'_>>
+pub(crate) fn leader_of_reading(words: [Option<&str>; 4]) -> Option<Leader<'_>>
 {
     let [first, second, third, fourth] = words;
     if fourth.is_some()

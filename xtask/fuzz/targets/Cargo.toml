@@ -31,6 +31,7 @@ bin = [
     { name = "pstore", path = "src/bin/pstore.rs", test = false },
     { name = "sessiond-config", path = "src/bin/sessiond-config.rs", test = false },
     { name = "sessiond-owners", path = "src/bin/sessiond-owners.rs", test = false },
+    { name = "sessiond-records", path = "src/bin/sessiond-records.rs", test = false },
     { name = "storage-statement", path = "src/bin/storage-statement.rs", test = false },
     { name = "svcmgr-defs", path = "src/bin/svcmgr-defs.rs", test = false },
     { name = "viewd-apps", path = "src/bin/viewd-apps.rs", test = false },

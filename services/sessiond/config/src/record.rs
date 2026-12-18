@@ -467,6 +467,41 @@ fn encode_list(
 /// [`LIST_FIELDS`], then the rules that span keys.
 pub fn decode(record: &[u8; RECORD_SIZE]) -> Result<Decoded<'_>, Fault>
 {
+    let (name, fields, keys) = decode_fields(record)?;
+    let profile = profile::finish(name, &fields).map_err(|error| Fault::Profile(error.kind))?;
+    Ok(Decoded { profile, keys })
+}
+
+/// The record's name, the fields its keys set, each set key's line taken as
+/// 1, and its key mask: [`decode`] before the rules that span keys.
+///
+/// # Errors
+/// As [`decode`], but for [`Fault::Profile`] of a rule that spans keys.
+pub(crate) fn decode_fields(record: &[u8; RECORD_SIZE]) -> Result<(&str, Fields<'_>, u32), Fault>
+{
+    let (keys, name) = decode_head(record)?;
+    let mut fields = Fields::default();
+    for (index, line) in fields.lines.iter_mut().enumerate()
+    {
+        *line = usize::from(holds(keys, index));
+    }
+    decode_scalars(record, keys, &mut fields)?;
+    decode_leader(record, keys, &mut fields)?;
+    for (index, &key) in LIST_KEYS.iter().enumerate()
+    {
+        decode_list(record, keys, index, key, name, &mut fields)?;
+    }
+    Ok((name, fields, keys))
+}
+
+/// The record's key mask and name: its magic, its version, its mask, its
+/// name, and the bytes held at zero between the fields, in that order.
+///
+/// # Errors
+/// [`Fault::Magic`], [`Fault::Version`], [`Fault::Keys`], [`Fault::Name`],
+/// [`Fault::Reserved`].
+pub(crate) fn decode_head(record: &[u8; RECORD_SIZE]) -> Result<(u32, &str), Fault>
+{
     if record.get(at::MAGIC) != Some(&PROFILE_MAGIC[..])
     {
         return Err(Fault::Magic);
@@ -485,19 +520,7 @@ pub fn decode(record: &[u8; RECORD_SIZE]) -> Result<Decoded<'_>, Fault>
     {
         return Err(Fault::Reserved);
     }
-    let mut fields = Fields::default();
-    for (index, line) in fields.lines.iter_mut().enumerate()
-    {
-        *line = usize::from(holds(keys, index));
-    }
-    decode_scalars(record, keys, &mut fields)?;
-    decode_leader(record, keys, &mut fields)?;
-    for (index, &key) in LIST_KEYS.iter().enumerate()
-    {
-        decode_list(record, keys, index, key, name, &mut fields)?;
-    }
-    let profile = profile::finish(name, &fields).map_err(|error| Fault::Profile(error.kind))?;
-    Ok(Decoded { profile, keys })
+    Ok((keys, name))
 }
 
 /// The record's name, of the name form.
@@ -543,7 +566,7 @@ fn byte(
 
 /// Read the scalars of the keys `keys` sets into `fields`, checking that
 /// every other scalar's field is zero.
-fn decode_scalars(
+pub(crate) fn decode_scalars(
     record: &[u8; RECORD_SIZE],
     keys: u32,
     fields: &mut Fields<'_>,
@@ -625,7 +648,7 @@ fn size(keys: u32, index: usize, value: u64) -> Result<Option<u64>, Fault>
 
 /// Read the leader into `fields` when `keys` sets it, by
 /// `profile::leader_of`; check its fields zero otherwise.
-fn decode_leader<'a>(
+pub(crate) fn decode_leader<'a>(
     record: &'a [u8; RECORD_SIZE],
     keys: u32,
     fields: &mut Fields<'a>,
@@ -669,7 +692,7 @@ fn decode_leader<'a>(
 /// Read the list at `index` of [`LIST_FIELDS`], of the key `key`, into
 /// `fields` when `keys` sets it, through the reader its line takes
 /// (`profile::take`); check its field zero otherwise.
-fn decode_list<'a>(
+pub(crate) fn decode_list<'a>(
     record: &'a [u8; RECORD_SIZE],
     keys: u32,
     index: usize,
@@ -795,6 +818,160 @@ fn put(out: &mut [u8], range: Range<usize>, value: &[u8])
         && slot.len() == value.len()
     {
         slot.copy_from_slice(value);
+    }
+}
+
+/// The record decoder proved in the induction form (docs/testing.md
+/// § Bounded verification, Parser proofs). [`decode`] is [`decode_fields`]
+/// then `profile::finish`, proved in `crate::profile`; [`decode_fields`] is
+/// the head ([`decode_head`]), the scalars ([`decode_scalars`]), the leader
+/// ([`decode_leader`]), then the loop over [`LIST_KEYS`] that drives
+/// [`decode_list`], each proved below against its reading in
+/// `property::records`; [`decode_header`] is proved whole. Each harness
+/// leaves the bytes of the structure it proves to `kani::any` and every
+/// other byte zero, so a byte outside the structure, which the structure's
+/// own check never reads, does not widen the search. The loops left to the
+/// replay test and the fuzz target, which run `property::sessiond_records_holds`
+/// over whole records, are the list loop, the walk of a list's text by
+/// [`joined_step`] (proved as one step), and the reads that feed the
+/// harnesses: [`zero`] over a field's tail and [`text_of`] over a field's
+/// text, past the bytes a harness leaves free.
+#[cfg(kani)]
+mod proofs
+{
+    use super::{RECORD_SIZE, joined_step};
+    use crate::property;
+
+    /// A record of zeros but the `N` bytes from `start`, which are any.
+    fn window<const N: usize>(start: usize) -> [u8; RECORD_SIZE]
+    {
+        let mut bytes = [0u8; RECORD_SIZE];
+        let free: [u8; N] = kani::any();
+        bytes[start..start + N].copy_from_slice(&free);
+        bytes
+    }
+
+    /// Every header is judged as its layout reads: the magic, the version
+    /// and the count any, and one byte past the count, at any offset, any,
+    /// so the check of the bytes held at zero is proved on each of them. Its
+    /// walks cover the 4084 bytes past the count.
+    #[kani::proof]
+    #[kani::unwind(4097)]
+    fn every_header_is_judged()
+    {
+        let mut bytes = window::<12>(0);
+        let at: usize = kani::any();
+        kani::assume((12..RECORD_SIZE).contains(&at));
+        bytes[at] = kani::any();
+        property::records::header_holds(&bytes);
+    }
+
+    /// Every record's head is judged as its layout reads: its first 16
+    /// bytes (magic, version, name length, the byte after it, mask) any,
+    /// the name's first 4 bytes any, and one byte at any offset of the
+    /// name's room past them or of the bytes held at zero any. A name of up
+    /// to 4 bytes reaches every branch of the length check and of the name
+    /// form's first byte and later bytes; the form itself is `objsig`'s,
+    /// proved there. The walks cover the name's room of 64 bytes and the 724
+    /// bytes held at zero past the lists.
+    #[kani::proof]
+    #[kani::unwind(725)]
+    fn every_record_head_is_judged()
+    {
+        let mut bytes = window::<20>(0);
+        let at: usize = kani::any();
+        kani::assume(
+            (20..80).contains(&at) || (92..96).contains(&at) || (3372..RECORD_SIZE).contains(&at),
+        );
+        bytes[at] = kani::any();
+        property::records::head_holds(&bytes);
+    }
+
+    /// Every record's scalars, bytes 80 to 127, any, under any mask, are
+    /// read as the layout reads them. No loop but the fixed copies of the
+    /// words, of at most 8 bytes, and the comparison of the two readings,
+    /// whose `lines` array is 152 bytes.
+    #[kani::proof]
+    #[kani::unwind(153)]
+    fn every_record_scalar_is_judged()
+    {
+        let bytes = window::<48>(80);
+        property::records::scalars_holds(&bytes, kani::any());
+    }
+
+    /// Every record's leader is read as the layout reads it: the kind and
+    /// both lengths any, the first 6 bytes of the path or identifier and of
+    /// the entry any, under any mask. Six bytes reach both forms (`/a`,
+    /// `a.b` with `a`), a word too long for either field, and a byte out
+    /// of the alphabet; the forms are `objsig`'s, proved there. The walks
+    /// cover the leader's 256 bytes.
+    #[kani::proof]
+    #[kani::unwind(257)]
+    fn every_record_leader_is_judged()
+    {
+        let mut bytes = window::<10>(128);
+        let entry: [u8; 6] = kani::any();
+        bytes[388..394].copy_from_slice(&entry);
+        property::records::leader_holds(&bytes, kani::any());
+    }
+
+    /// Every record's list at `slot` is read as the layout reads it: its
+    /// length and the first 4 bytes of its field any, under any mask, for a
+    /// profile named `p`. Four bytes reach one word, two joined by a space,
+    /// a doubled or leading or trailing space, a tab, the profile's own name
+    /// and a byte out of the alphabet; the value readers are proved in
+    /// `crate::value`. The walks cover the longest field, 1280 bytes.
+    fn list_is_judged(slot: usize, length: usize, field: usize)
+    {
+        let mut bytes = window::<2>(length);
+        let text: [u8; 4] = kani::any();
+        bytes[field..field + 4].copy_from_slice(&text);
+        property::records::list_holds(&bytes, kani::any(), slot, "p");
+    }
+
+    /// [`list_is_judged`] on `requires`.
+    #[kani::proof]
+    #[kani::unwind(1281)]
+    fn every_record_requires_is_judged()
+    {
+        list_is_judged(0, 452, 460);
+    }
+
+    /// [`list_is_judged`] on `sets`.
+    #[kani::proof]
+    #[kani::unwind(1281)]
+    fn every_record_sets_is_judged()
+    {
+        list_is_judged(1, 454, 1036);
+    }
+
+    /// [`list_is_judged`] on `endpoints`.
+    #[kani::proof]
+    #[kani::unwind(1281)]
+    fn every_record_endpoints_is_judged()
+    {
+        list_is_judged(2, 456, 1324);
+    }
+
+    /// [`list_is_judged`] on `uses`.
+    #[kani::proof]
+    #[kani::unwind(1281)]
+    fn every_record_uses_is_judged()
+    {
+        list_is_judged(3, 458, 2092);
+    }
+
+    /// One step of the joined-words walk, from any byte to any byte: a tab
+    /// is refused, and a space after a space; any other byte is taken.
+    #[kani::proof]
+    fn each_joined_step_is_judged()
+    {
+        let previous: u8 = kani::any();
+        let byte: u8 = kani::any();
+        assert_eq!(
+            joined_step(previous, byte),
+            byte != b'\t' && !(previous == b' ' && byte == b' ')
+        );
     }
 }
 

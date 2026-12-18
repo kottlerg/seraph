@@ -100,6 +100,17 @@ pub fn decode(bytes: &[u8]) -> Result<u64, Damage>
     {
         return Err(Damage::Checksum);
     }
+    decode_fields(record)
+}
+
+/// The sequence `record` holds once its checksum has matched: its magic,
+/// its version and the bytes held at zero, in that order.
+///
+/// # Errors
+///
+/// [`Damage::Magic`], [`Damage::Version`], [`Damage::Padding`].
+pub(crate) fn decode_fields(record: &[u8; SIZE]) -> Result<u64, Damage>
+{
     if field::<8>(record, 0) != MAGIC
     {
         return Err(Damage::Magic);
@@ -121,6 +132,33 @@ pub fn decode(bytes: &[u8]) -> Result<u64, Damage>
         return Err(Damage::Padding);
     }
     Ok(u64::from_le_bytes(field(record, SEQUENCE_AT)))
+}
+
+/// The sequence decoder, proved over every input. [`decode`] is the size
+/// check, the CRC-32C of the record's first 24 bytes compared with the stored
+/// one, then [`decode_fields`], which
+/// `every_sequence_record_is_judged_by_its_fields` proves over every 32
+/// bytes. The CRC-32C is the registry's fold of `crc32c_update`, proved by
+/// its step in the crate root's proofs; the fold and the compare are the loop
+/// and the read the replay test and the fuzz target check, as the property
+/// compares each record's checksum with one computed bit by bit.
+#[cfg(kani)]
+mod proofs
+{
+    use super::SIZE;
+    use crate::property;
+
+    /// Every record's 32 bytes are judged by their fields: the magic, the
+    /// version, the bytes held at zero, and the sequence read from its
+    /// place. The longest walk is the 6 bytes held at zero after the
+    /// version.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn every_sequence_record_is_judged_by_its_fields()
+    {
+        let bytes: [u8; SIZE] = kani::any();
+        property::sequence_fields_hold(&bytes);
+    }
 }
 
 #[cfg(test)]

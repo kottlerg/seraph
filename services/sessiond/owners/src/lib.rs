@@ -727,6 +727,19 @@ mod tests
             assert!(run.is_ok(), "{name} breaks the contract");
         }
     }
+
+    // Defect caught: no seed that is a sequence record the decoder takes, so
+    // the fuzz target starts the sequence record's reading from refusals
+    // alone.
+    #[test]
+    fn a_seed_is_a_taken_sequence_record()
+    {
+        assert!(
+            fuzz_inputs(&["seeds"])
+                .iter()
+                .any(|(_, input)| crate::sequence::decode(input).is_ok())
+        );
+    }
 }
 
 /// The record decoder, proved over every input. [`decode`] is the CRC-32C of

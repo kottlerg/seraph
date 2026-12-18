@@ -82,6 +82,7 @@ codes of each label below answer the refusals sessiond makes on a request's cont
 | Service | `END_SESSIONS` (7) | Client kind with `SHUTDOWN_AUTHORITY` (right 1) | 0 | 0 |
 | Service | `RESUME_SESSIONS` (8) | Client kind with `SHUTDOWN_AUTHORITY` | 0 | 0 |
 | Service | `HOLD_ROOTS` (9) | Client kind with `OPERATOR_AUTHORITY` | 2 | 0 |
+| Service | `READ_STATEMENT` (10) | Client kind with `OPERATOR_AUTHORITY` | 1 | 0 |
 | Stop | `STOP_CANDIDATE` (5) | The stop kind (`stop_labels::STOP_AUTHORITY`) | 1 | 0 |
 | Stop | `LIST_CANDIDATES` (6) | The stop kind | 1 | 0 |
 | Bootstrap | `ipc::bootstrap::REQUEST` (1) | Client kind, no right | 0 | 0 |
@@ -353,6 +354,29 @@ capability of an ended session dead with them. Without the argument every reques
 | `SUCCESS` (0) | Copies, in order, of the session's vfsd root, its owner root, the root of its view and its resolver, each when sessiond holds it; a session that uses owner storage holds all four, and one whose profile has `persist = none` holds no owner root |
 | `UNKNOWN_INTERFACE` (2) | No interface holds the nonce |
 | `NO_SESSION` (7) | The key names no live session of the interface with a vfsd root |
+| `INVALID_ARGUMENT` (5) | sessiond runs without `HOLD_ARG` |
+
+---
+
+## Label 10: `READ_STATEMENT`
+
+A test hook of the services layer. Under `sessiond_labels::HOLD_ARG`, where sessiond makes no read
+of its own at boot, one read of the machine's provisioning statement is made as the boot read is
+([docs/session-supervision.md](../../../docs/session-supervision.md#the-configuration-reader) § The
+configuration reader), and sessiond answers with its outcome. The first read sessiond accepts
+applies the statement's machine profiles; a later one judges the statement and applies nothing.
+sessiond runs the read on a thread of its own, since it receives on its reader's rounds endpoint
+while the service thread holds the pending reply. Without the argument every request is refused
+`INVALID_ARGUMENT`.
+
+| Field | Value |
+|---|---|
+| `data[0]` | The mode: `READ_PLAIN` (0), a read as the boot read makes it; `READ_FAULT` (1), the crash fixture `/system/tests/fixtures/programs/crashme` created in the reader's place with the reader's node, rounds and deadline, which dies of a fault before it writes a record; `READ_AS_REFUSE` (2), the statement judged as image policy admitting no statement judges it |
+
+| Reply | When |
+|---|---|
+| `SUCCESS` (0) | The statement was read: `data[0]` its `sequence`, `data[1]` the machine profiles taken, `data[2]` those refused, each logged, and `data[3]` 1 when this read applied the statement, else 0 |
+| `STATEMENT_REFUSED` (12) | The statement was refused as a whole, logged: `data[0]` the cause and `data[1]` its code. Causes: `REFUSED_POLICY` (1), image policy admits no statement; `REFUSED_INDEX` (2), procmgr refused the statement's index, or none is at `/data/machine/config`, the code procmgr's; `REFUSED_SEQUENCE` (3), the index's `sequence` is below the one sessiond recorded, or the record of it is damaged; `REFUSED_READER` (4), the reader crashed, exited other than 0, outlived its deadline or was stopped, the code its exit reason; `REFUSED_RECORDS` (5), the reader's records did not decode; `REFUSED_UNMADE` (6), sessiond could not make the reader, its node, its buffer or its rounds. The code is 0 but for `REFUSED_INDEX` and `REFUSED_READER` |
 | `INVALID_ARGUMENT` (5) | sessiond runs without `HOLD_ARG` |
 
 ---

@@ -43,7 +43,7 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | Part | Issue |
 |---|---|
 | Every program of a session an app (§ Principles) | #2151 |
-| Machine profiles and machine grants from a provisioning statement (§ Grants) | #2156 |
+| Machine grants from a provisioning statement (§ Grants) | #2156 |
 | Server sessions (§ Server preset) | #2157 |
 | Unsealed agents and the runner entry (§ Unsealed agents) | #2158 |
 | Consent on the attention screen (§ Grants) | #2166 (v0.3.0) |
@@ -474,11 +474,12 @@ ceiling.
   fields a provisioning statement may set, and `/system/config/sessiond/machine.grants`, in the
   image grants format, the most a machine grant may give an identity and entry
   ([sessiond Configuration Formats](../services/sessiond/docs/configuration.md#image-policy)
-  § Image policy). sessiond decodes them and logs a refusal; applying them to machine grants is
-  #2156's.
+  § Image policy). sessiond decodes them and logs a refusal. The sections and profile fields bound
+  the machine profiles a statement sets; applying the grants ceiling to machine grants
+  is #2156's.
 - Machine grants are kept in the machine's configuration under `/data/machine/config/`: from a
-  provisioning statement (#2156), and from on-box administration on the attention screen (#2173,
-  v0.5.0).
+  provisioning statement (design intent, #2156), and from on-box administration on the attention
+  screen (#2173, v0.5.0).
 - Owner grants are kept in usermgr's account record, approved on the attention screen while the
   owner is logged in, and apply to the account's sessions (#2170, v0.5.0).
 - A consent given on the attention screen (#2166, v0.3.0) answers the one ask it was shown for.

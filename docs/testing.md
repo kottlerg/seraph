@@ -142,17 +142,21 @@ images and the layer rules above are unchanged.
   procmgr's at `READ_APP_FILE` and `CREATE_FROM_APP`, by svctest's procmgr phases on the refusal
   fixtures ([services/svctest/README.md](../services/svctest/README.md) § Fixtures);
   sessiond's at profile validation and at an open, by svctest's `sessiond_profiles` and
-  `sessiond_operator` phases on the services layer's profiles; the view service's composition and
-  launch refusals, by svctest on a second test set and
+  `sessiond_operator` phases on the services layer's profiles, and its refusals of a provisioning
+  statement and of a machine profile, by svctest's `machine_config` phase; the view service's
+  composition and launch refusals, by svctest on a second test set and
   by usertest on the test apps. A refusal no boot can reach is a host test, and the
   PR that adds it says so ([coding-standards.md](coding-standards.md#d-testing-invariants) § D).
 - **Parsers.** The image inputs the model stages, the services layer's profiles, image grants and
   image policy and the test profile with its image grants, are decoded by sessiond's image-profile,
   image-policy and image-grants decoders, `services/sessiond/config`, which meet the parser rule (§
-  Fuzzing) with the `sessiond-config` fuzz target. The test profile's `seeds` and `on_exit` keys (§
-  Test-image exception below) are part of the image-profile grammar, covered by that decoder's
-  property, seeds, replay test, fuzz target and proof harnesses. The model adds no parser of its
-  own.
+  Fuzzing) with the `sessiond-config` fuzz target; the fixed-form records of a statement's machine
+  profiles, which sessiond decodes from the configuration reader's output, meet it with the
+  `sessiond-records` fuzz target, and the record of the highest statement `sequence` applied
+  (`services/sessiond/owners`) with the `sessiond-owners` fuzz target. The test profile's `seeds`
+  and `on_exit` keys (§ Test-image exception below) are part of the image-profile grammar, covered
+  by that decoder's property, seeds, replay test, fuzz target and proof harnesses. The model adds
+  no parser of its own.
 - **The services layer.** svctest and ubench stay services svcmgr launches from their recipes, never
   in a session. svctest's procmgr phases launch the services layer's fixture apps from its test sets
   through `CREATE_FROM_APP`, from their store directories, and from the view service's trees of a
@@ -436,7 +440,8 @@ fixtures; those live under `/system/tests/`. Test features also install under
 look for them; the default image holds none of them, nor anything under `/system/tests/`
 ([Harnesses](#harnesses)), and the install rows of [`xtask/src/layers.rs`](../xtask/src/layers.rs)
 name each. Under `/data/machine/config/` and `/data/machine/apps/` a test image holds the test
-statement and its machine store, which svctest's `procmgr_trust` phase opens
+statement and its machine store, which svctest's `procmgr_trust` phase opens and its
+`machine_config` phase has sessiond's configuration reader read
 ([xtask/README.md](../xtask/README.md) § Apps and sets). Under `/system/services/drivers/` is
 [`test-dma`](../services/drivers/test-dma/README.md), the test-only driver of the `edu` DMA test
 device. Under `/system/tests/drivers/` is [`test-fault`](../services/drivers/test-fault/README.md),

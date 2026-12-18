@@ -43,13 +43,14 @@ procmgr mechanism of § procmgr Mechanism but the tree attributes of its last it
 job-root mark, the no-opt-out mark, the anchor set and the private-image attribute, the machine
 scope of § The machine scope, the attribution to a session's
 nodes, the profiles and image policy sessiond reads, the sessions it starts as they name, each
-session's view service, the stop sources, oomd's order and the test profile), and the parts below
+session's view service, the stop sources, oomd's order, the test profile, the configuration
+reader, machine profiles and their owners, and the reader as a stop candidate), and the parts below
 state design intent, not yet implemented, each under the Issue that builds it; the PR that builds a
 part removes its row.
 
 | Part | Issue |
 |---|---|
-| The configuration reader and machine profiles, their owners in the owner registry, the reader as a stop candidate (§ The configuration reader, § Profiles, § Stop Sources) | #2156 |
+| Machine grants, spaces, and the owners of spaces in the owner registry (§ The configuration reader, § Profiles) | #2156 |
 | Server sessions: an app or a hidden entry as a server's leader, revoke-and-re-resolve of its declared endpoints, the slots reserved for its restarts, and those restarts held uncharged while owners' storage is lost (§ Sessions, § sessiond, § Per-session endpoints, § Session end) | #2157 |
 | The session's log endpoint and the per-tree log source (§ Per-session endpoints) | #2159 |
 | Every leader an app (§ Sessions) | #2151 |
@@ -378,18 +379,81 @@ session creator and its view composes no machine set.
 ## The configuration reader
 
 A provisioning statement is signed in the machine-configuration role, off the machine or by its
-local signer (#1416), and sessiond never decodes it. A short-lived
-configuration reader does: a service-role process sessiond creates through the session-creator
-capability, one at a time, in a budget node with a fixed max, under a deadline after which sessiond
-destroys it, and listed to oomd as a candidate. It reads only through procmgr's verified-index
-handle and returns fixed-form records, which sessiond decodes under the parser rule. Its crash, its
-refusal or its deadline refuses that input, which is logged, and no session that does not depend on
-the statement is affected. The image's console profile starts before any reader runs.
+local signer (#1416), and sessiond never decodes it. A short-lived configuration reader does
+(`services/sessiond/reader`, installed as `/system/services/sessiond-reader`): a service-role
+process sessiond creates through the session-creator capability, suspended and contained, one at a
+time (a lock serializes reads), in a budget node with a fixed max, under a deadline after which
+sessiond destroys it, and listed to oomd as a candidate. It reads only through procmgr's
+verified-index handle and returns fixed-form records, which sessiond decodes under the parser rule.
+Its crash, its refusal or its deadline refuses that input, which is logged, and no session that does
+not depend on the statement is affected. The image's console profile starts before any reader runs:
+sessiond's read at boot runs on a thread of its own after the image's boot profiles start, and not
+at all under the services-layer hold, so the console never waits for it.
 
-sessiond records the highest statement `sequence` it has applied in its machine state and refuses
-an index below it as no machine configuration; it compares a number procmgr verified and parses no
-trust material. Machine profiles and grants beyond image policy's ceiling are refused and logged
-([Application Model](application-model.md) § Grants).
+**Lifecycle and budget.** sessiond makes a node of `READER_PAGES_MAX` (1024) pages under its own
+and creates the reader on the session-creator capability, charged to that node ([Limits](limits.md)
+states how the bound is sized). sessiond opens the statement's verified index (`OPEN_INDEX`) and
+allocates the record buffer, `BUFFER_SIZE` bytes (a header page and one page for each of up to
+`PROFILES_MAX` (16) profiles), charged to the reader's node. It hands the reader two caps on two
+named rounds of a round endpoint of the reader's run: a copy of the verified-index handle
+(`READER_INDEX_NAME`) and the buffer's cap with map and write rights (`READER_RECORDS_NAME`). The
+reader exits 0 once its header is written; any other exit, a crash, the deadline
+`READER_DEADLINE_MS` (10000 ms) or oomd's stop refuses the statement, logged. On every outcome
+sessiond deletes its buffer cap and releases the reader's node.
+
+**Caps and output.** The reader reads the index (procmgr's `READ_INDEX`), then each file the index
+lists under `profiles/` with the suffix `.profile`, in index order, up to `PROFILES_MAX`, through
+`READ_MEMBER` of the same handle. It decodes each by every rule an image profile's file is decoded
+by and writes it as one fixed-form record of 4096 bytes (`sessiond_config::record`); a file that
+does not decode, or that no record holds, is logged and skipped. The header, with the count, is
+written last.
+
+**No writer at decode.** The buffer's writable cap is held only by the reader, whose CSpace dies
+with it. sessiond keeps the allocation cap, revokes every cap derived from it
+(`cap_revoke_all`) once it has observed the reader's exit of 0, maps the buffer read-only only
+then, and copies it once into its own memory before it decodes, so no process can write what
+sessiond reads and a reader that is killed mid-write leaves no header to accept.
+
+**Judging and applying.** sessiond decodes the copy under the parser rule
+(`sessiond_config::record::decode`), then judges each profile as an image profile is judged, and by
+image policy's ceiling: `machine-config.sections` must name `profiles`, every key the record sets
+must be among `machine-config.profile-fields`, and a name an image profile has is refused. A
+profile refused is logged and left out, and the statement's other profiles are taken. The first
+accepted read of a sessiond start applies: sessiond enters the machine profiles' restarts in its
+tables, makes their endpoints, records the statement as loaded and the machine trust, then starts
+each boot profile among them. A later read judges and replies and applies nothing; it can still
+attach a registry record for a name not yet recorded (**Owners** below).
+
+**Owners.** At a read, sessiond finds each machine profile's owner in the owner registry by its key
+(machine profile, its name, origin machine, the statement's verifying pin), or attaches one with a
+new random identifier and writes it to the registry file, replacing the file through `.new`. With a
+damaged record in the registry, every new key is refused and that profile with it; a recorded key
+still finds its owner ([sessiond Owner Registry](../services/sessiond/docs/owner-registry.md)).
+
+**The sequence floor.** sessiond records the highest statement `sequence` it has applied in
+`/data/machine/state/sessiond/statement` (a 32-byte record with a checksum, replaced through
+`statement.new`), and every `OPEN_INDEX` it makes, the reader's and each session's machine scope,
+compares the reply's `sequence` with it: an index below it is refused as no machine configuration
+and logged. After an apply, the statement's `sequence` is written when above the floor. An absent
+record is no floor, a machine's first statement; a damaged one refuses every statement until the
+statement's writer, off the machine, rewrites or removes it with the statement
+([signing.md](signing.md) § Scopes). sessiond compares a number procmgr verified and parses no
+trust material; its recipes set `state = yes`, so svcmgr makes the directory.
+
+**oomd.** The reader is a candidate on sessiond's stop endpoint while it runs, listed first at
+`RANK_JOB` under its own key (§ Stop Sources). oomd's stop of it destroys the reader, and the read,
+which ends on the reader's observed end, refuses the statement.
+
+**The services-layer hook.** Under the services-layer hold, `READ_STATEMENT` on sessiond's service
+endpoint makes one read on request, and only then: sessiond refuses it `INVALID_ARGUMENT` in any
+other image. Its mode word chooses a plain read, one with sessiond's crash fixture in the reader's
+place, or one judged as image policy admitting no statement; the reply carries the `sequence`, the
+profiles taken and refused and whether the read applied, or the cause of the refusal. sessiond runs
+the read on a thread of its own, since the read receives on its rounds endpoint and the service
+thread holds the hook's pending reply.
+
+Machine grants, which image policy's ceiling bounds, are design intent (#2156; [Application
+Model](application-model.md) § Grants).
 
 ---
 
@@ -588,7 +652,8 @@ the one class, and sessiond its one source.
   and stops one through the leader's job-root capability ([Process Lifecycle](process-lifecycle.md)
   § Jobs and Job Control, **Jobs below a root**). The stop of a job destroys every process of the
   job, and the job's starter sees the job end through its observation. The stop of a session
-  destroys the leader, which ends the session. The reader as a candidate is design intent (#2156).
+  destroys the leader, which ends the session. The reader is a candidate while it runs, ranked
+  `RANK_JOB` and listed first.
 - **Rank encoding.** A job of a session ranks `r` and the session `2^32 + r`, where `r < 2^32` is
   the rank image policy gives the session's profile, so no session ranks below any job
   (`stop_labels::rank_job`, `rank_session`). A profile image policy gives no rank has `r` 0: its

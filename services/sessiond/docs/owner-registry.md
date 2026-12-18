@@ -9,13 +9,17 @@ by which sessiond finds, makes and refuses the owner of a machine profile or a s
 ## Implementation Status
 
 The crate implements every rule below. sessiond derives each image profile's owner at load, and
-reads the registry once at start and logs each damaged record. It loads no machine profile and no
-space yet, so it reserves no owner, finds and makes none, and writes no record (design intent; not
-yet implemented, [#2156](https://github.com/kottlerg/seraph/issues/2156)). No sessiond recipe asks
-for its state directory yet, so `/data/machine/state/sessiond` is absent and the read finds no
-file, the registry of no owner; the first write makes the directory, through the recipe's
-`state = yes` (design intent; not yet implemented,
-[#2156](https://github.com/kottlerg/seraph/issues/2156)).
+reads the registry once at start and logs each damaged record. When it applies a provisioning
+statement it finds or makes the owner of each machine profile by the key of the machine profile's
+name, the origin of a provisioning statement and the pin of the root that verified the statement:
+a recorded key gives its recorded owner, and a key with none is given a new identifier drawn at
+random, which sessiond records by replacing the registry's file through `owners.new`
+(`machine.rs`, § Rules). With a damaged record in the registry every new key is refused and its
+machine profile with it, and a recorded key still finds its owner. sessiond loads no space yet, so
+it finds and makes no owner of a space (design intent; not yet implemented,
+[#2156](https://github.com/kottlerg/seraph/issues/2156)). Each sessiond recipe carries
+`state = yes`, so svcmgr makes `/data/machine/state/sessiond`, which holds the registry and the
+sequence record (§ The sequence record).
 
 ---
 
@@ -42,9 +46,9 @@ name, or one name defined under two roots, are different owners.
 ## File Format
 
 The registry is the file `/data/machine/state/sessiond/owners` (`PATH`), in sessiond's state
-directory, which no recipe makes yet (§ Implementation Status). It holds records only, with no
-header, so no damaged byte refuses more than the owner of the record it lies in. An empty file, or
-no file, is a registry with no owner.
+directory, which svcmgr makes for each sessiond recipe's `state = yes`. It holds records only, with
+no header, so no damaged byte refuses more than the owner of the record it lies in. An empty file,
+or no file, is a registry with no owner.
 
 Each record is `RECORD_SIZE` (256) bytes, so every record lies within one 512-byte sector and a
 damaged sector damages whole records. The file holds at most `RECORDS_MAX` (1024) records. Integers
@@ -124,23 +128,81 @@ it with the registry's damage (`Registry::damage`), each damaged record by its i
 
 ---
 
+## The sequence record
+
+sessiond holds a floor beneath which it applies no provisioning statement: the highest `sequence`
+of a statement it has applied, in the file `/data/machine/state/sessiond/statement`
+(`sequence::PATH`), beside the registry. The record is `sequence::SIZE` (32) bytes, and its integers
+are little-endian.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | Magic, the bytes `SRPHSSEQ` |
+| 8 | 2 | Version, 1 |
+| 10 | 6 | Zero |
+| 16 | 8 | The sequence, a `u64` |
+| 24 | 4 | CRC-32C of bytes 0 to 23, the checksum of § File Format |
+| 28 | 4 | Zero |
+
+### Reading
+
+`sequence::decode` reads the whole file, and judges it for the first of these that holds:
+
+1. The file is not 32 bytes (`Damage::Size`).
+2. Its checksum is not the CRC-32C of its first 24 bytes (`Damage::Checksum`).
+3. Its magic is not `SRPHSSEQ` (`Damage::Magic`).
+4. Its version is not 1 (`Damage::Version`).
+5. A byte the format holds at zero is not zero (`Damage::Padding`).
+
+A record decodes exactly when `sequence::encode` writes its bytes.
+
+### The floor
+
+sessiond reads the record once at start. An absent record is no floor, a machine's first statement,
+which any `sequence` passes; a record of `s` is a floor that passes a statement of `sequence` of at
+least `s`. A damaged record, or a file sessiond cannot read, refuses every statement, whatever its
+`sequence`, until the statement's writer, off the machine, rewrites or removes it with the
+statement, as the writer that restores machine state restores both together
+([docs/signing.md](../../../docs/signing.md#scopes) § Scopes).
+
+Every open of the statement's verified index that sessiond makes, the configuration reader's and
+each session's machine scope, compares the `sequence` procmgr verified with the floor, and refuses
+an index below it as no machine configuration, logged. After sessiond applies a statement it writes
+the statement's `sequence` when it is above the floor: the whole record is written under
+`statement.new`, the file is removed, and the new file is renamed to its name. A read takes the
+file, or `statement.new` when the file is absent, which a replacement ended between the remove
+and the rename leaves whole, and a replacement renames such a file to its name before it begins.
+A write that fails is logged, and the floor stays where it was. The registry is replaced the same
+way, through `owners.new`.
+
+---
+
 ## Testing
 
 The crate's host tests cover the CRC-32C and owner-identifier known answers, the label form, the
 round trip of a record and the reading of records the Python encoder that wrote the seeds made,
 each field out of its form, the walk and its bound, and each rule: a damaged record that refuses
 its own owner and blocks new owners, a conflict on one key that leaves new owners for another, two
-keys that share one identifier, a failed write, and a drawn identifier already in use.
+keys that share one identifier, a failed write, and a drawn identifier already in use. The sequence
+record's tests cover its read back as written, the refusal of every single-bit flip of a record and
+of a file of another size.
 
 The property `owner_registry_holds` (`src/property.rs`) checks every record against a reading of the
 format written apart from the decoder, with a CRC-32C computed bit by bit, and the whole input as a
-registry file against each record read alone and the rules stated above. The replay test runs it
-over the inputs under `owners/fuzz/sessiond-owners/` on every `cargo xtask test`, and the fuzz
+registry file against each record read alone and the rules stated above. It also runs
+`sequence_holds` on the whole input as a sequence file and on each 32 bytes of it: a file of another
+size is refused, a record is read through the checksum compared with one computed bit by bit and
+then field by field, and a record that decodes is the one `sequence::encode` writes for its
+sequence. The replay test runs it
+over the inputs under `owners/fuzz/sessiond-owners/seeds/`, which include `sequence-record` and
+`sequence-version-2`, on every `cargo xtask test`, and the fuzz
 target `sessiond-owners` (`xtask/fuzz/targets`) drives it
 ([docs/testing.md](../../../docs/testing.md) § Fuzzing). The Kani proofs
 ([docs/testing.md](../../../docs/testing.md) § Bounded verification) prove the field reading over
 every record, the CRC-32C step, the walk at a bound of two records, and the rule of `Registry::find`
-over every registry of up to three records; the `proofs` modules of `src/lib.rs` and
+over every registry of up to three records, and, in `src/sequence.rs`,
+`every_sequence_record_is_judged_by_its_fields`, which proves the sequence record's magic, version,
+bytes held at zero and sequence over every 32 bytes; the `proofs` modules of `src/lib.rs` and
 `src/registry.rs` state how they compose.
 
 ---

@@ -193,8 +193,9 @@ Image policy's grants ceiling is `/system/config/sessiond/machine.grants`
 (`sessiond_config::MACHINE_GRANTS_PATH`), one file in the format of § Image grants: the most a
 machine grant may give each app and entry. sessiond reads it as it reads image policy, through
 procmgr's verified read alone, and refuses, and logs, one that does not decode; an image with no
-such file has an empty ceiling, so a machine grant gives no ask. Applying the ceiling, the
-sections and the profile fields to a provisioning statement is design intent (#2156).
+such file has an empty ceiling, so a machine grant gives no ask. The sections and the profile fields
+bound a provisioning statement's machine profiles (§ Machine profiles); applying the grants ceiling
+to a statement's machine grants is design intent (#2156).
 
 ### Image grants
 
@@ -227,6 +228,94 @@ not take. For each profile it took one of, sessiond keeps the SHA-512 of the bod
 the directory's index, and passes the profile's name and that digest to the view service of each of
 the profile's sessions (`INIT`'s `VIEW_GRANTS`), which reads the file again and applies it only at
 that digest ([viewd Launch](../../viewd/docs/launch.md#the-grant) § The grant).
+
+### Machine profiles
+
+A machine profile is a file `profiles/<name>.profile` of the provisioning statement
+([docs/session-supervision.md](../../../docs/session-supervision.md#the-configuration-reader)
+§ The configuration reader), in the grammar of § Image profiles, its name the file's stem. Image
+policy's `machine-config.sections` must name `profiles`, or sessiond refuses every machine profile
+of the statement; every key a machine profile sets must be one `machine-config.profile-fields`
+names, or sessiond refuses the profile, and `seeds` is never one. A machine profile is also
+refused when its name is an image profile's or another machine profile's of the statement, when
+image policy's rules over a profile refuse it, as they do an image profile, and when sessiond's own
+refusals of an image profile at load (a view service bounded by nothing, an app leader with no set)
+refuse it. The rules that span the set (§ The set of profiles) judge the machine profiles together
+with the image profiles taken, so a machine profile may require an image profile and use its
+endpoints. A file that does not decode as an image profile's does, or that no record holds, is
+logged and skipped by the reader, and a statement holds at most `record::PROFILES_MAX` (16) machine
+profiles.
+
+sessiond decodes no text of the statement. The configuration reader decodes each profile file and
+writes it as a fixed-form record into a buffer; sessiond decodes the records alone, under the
+parser rule ([docs/testing.md](../../../docs/testing.md) § Fuzzing), trusting no count, length or
+mask the reader wrote. The decoder reads each scalar from its offset, each leader and list as the
+words its key takes joined by one space, and judges them by the value readers of `profile`, as it
+judges a line of an image profile. The layout below is the authority for the record
+(`sessiond_config::record`); integers are little-endian.
+
+The buffer is `record::BUFFER_SIZE` (17 pages, 69632 bytes): a header page, then up to
+`PROFILES_MAX` record pages, a record each `record::RECORD_SIZE` (4096) bytes. The reader writes the
+header last.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | Magic, the bytes `SRPHSTMT` |
+| 8 | 2 | Version, 1 |
+| 10 | 2 | The count of records, 0 to 16 |
+| 12 | 4084 | Zero |
+
+A record is one page:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | Magic, the bytes `SRPHMPRF` |
+| 8 | 2 | Version, 1 |
+| 10 | 1 | The name's length, 1 to 64 |
+| 11 | 1 | Zero |
+| 12 | 4 | The key mask: bit `i` is set when the profile sets the key `i` of `profile::KEYS`, in the order `leader`, `preset`, `start`, `requires`, `memory_max`, `services_share`, `restart_limit`, `restart_backoff`, `hangup_grace`, `private_image`, `debug_opt_out`, `sets`, `view_system`, `endpoints`, `uses`, `persist`, `seeds`, `on_exit`, `trust`; a bit past the last key, or the bit of `seeds`, is refused |
+| 16 | 64 | The name, zero past its length |
+| 80 | 1 | `preset`: 1 `interactive`, 2 `server` |
+| 81 | 1 | `start`: 1 `open`, 2 `boot` |
+| 82 | 1 | `persist`: 1 `owner`, 2 `none` |
+| 83 | 1 | `on_exit`: 1 `end`, 2 `shutdown` |
+| 84 | 1 | `private_image`: 0 `no`, 1 `yes` |
+| 85 | 1 | `debug_opt_out`: 0 `no`, 1 `yes` |
+| 86 | 1 | `view_system`: 0 `no`, 1 `yes` |
+| 87 | 1 | `trust`: bit 0 `machine`, bit 1 `owner`; `system` is always held and is not stored |
+| 88 | 4 | `restart_limit`, a `u32`, 1 to `profile::RESTART_LIMIT_MAX` |
+| 92 | 4 | Zero |
+| 96 | 8 | `memory_max`, a `u64` in bytes, a whole number of MiB, 0 for `none` |
+| 104 | 8 | `services_share`, as `memory_max` |
+| 112 | 8 | `restart_backoff`, a `u64` in milliseconds, 1 to `value::TIME_MAX_MS` |
+| 120 | 8 | `hangup_grace`, a `u64` in milliseconds, 0 to `value::TIME_MAX_MS` |
+| 128 | 1 | The leader's kind: 1 `program`, 2 `app` |
+| 129 | 1 | The entry's length, 0 for a program, else 1 to 64 |
+| 130 | 2 | The leader text's length, a `u16`, 1 to 256 |
+| 132 | 256 | The leader text, a program's path or an app's identifier, zero past its length |
+| 388 | 64 | The app leader's entry name, zero past its length |
+| 452 | 2 | The length of `requires`, a `u16` |
+| 454 | 2 | The length of `sets` |
+| 456 | 2 | The length of `endpoints` |
+| 458 | 2 | The length of `uses` |
+| 460 | 576 | `requires`, its names joined by one space |
+| 1036 | 288 | `sets`, its paths joined by one space |
+| 1324 | 768 | `endpoints`, its entries joined by one space |
+| 2092 | 1280 | `uses`, its entries joined by one space |
+| 3372 | 724 | Zero |
+
+A scalar's field holds a value only when the key mask sets the key; a scalar whose key is not set is
+zero, and so are an unset list's length and field and, for an unset `leader`, its kind, lengths,
+text and entry. A set enumeration or flag holds one of the values above, a set size or time one its
+form takes, and a set list a non-empty text of at most its field, with a single space between words
+and none at either end, whose words the list's reader takes in the strict order of its key.
+
+The form is canonical: every byte the format holds at zero is zero, a key not set has its field
+zero, and a list's words are joined by one space, so an accepted record is the one encoding of its
+profile, and no two records of the same profile differ. sessiond refuses a record whose magic,
+version, key mask, name, bytes held at zero, a field, or a rule that spans keys
+(`profile::finish`) is out of its form, logs it by its index, and goes on to the next; a header out
+of its form refuses every record.
 
 ---
 

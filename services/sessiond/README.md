@@ -139,6 +139,32 @@ carries. A session whose rule excludes the machine scope opens no statement. A r
 `TRUST_EXTEND` is logged, and the session runs on the session creator with the image's sets alone
 ([docs/session-supervision.md](../../docs/session-supervision.md) § The machine scope).
 
+Where image policy admits provisioning statements, sessiond also reads the statement's machine
+profiles, `profiles/<name>.profile`, through its configuration reader, the service-role binary
+`/system/services/sessiond-reader` (`reader/`;
+[docs/session-supervision.md](../../docs/session-supervision.md) § The configuration reader). The
+read runs on a thread of its own at boot, after the image's boot profiles start, and not at all
+under the services layer's `HOLD_ARG`, where `READ_STATEMENT` makes it; one reader runs at a time
+(`src/statement.rs`). sessiond creates the reader on the session creator, suspended and contained,
+in a budget node of `READER_PAGES_MAX` (1024) pages under its own, with a buffer of
+`record::BUFFER_SIZE` (17 pages) charged to that node. The reader's named rounds give it a copy of
+the index handle sessiond opened (`READER_INDEX_NAME`; `src/trust.rs` refuses an index below the
+sequence floor) and the buffer's capability with map and write rights (`READER_RECORDS_NAME`). It
+reads the index and each file under `profiles/` with the suffix `.profile`, in index order, decodes
+each as an image profile's file is decoded, writes it as a fixed-form record, and exits 0 once the
+header is written. A crash, another exit code, `READER_DEADLINE_MS` (10000) past, or a stop by oomd
+(the reader is a stop candidate under `READER_KEY`, at the job rank, listed first) destroys the
+reader and refuses the statement, logged. Only after the reader's exit of 0 does sessiond revoke
+every capability derived from its allocation, map the buffer read-only, copy it once into its own
+memory and decode the records under the parser rule (`record::decode`), so no writer lives at
+decode. It then judges each machine profile as an image profile is judged and within image policy's
+ceiling ([docs/configuration.md](docs/configuration.md) § Machine profiles). The first accepted read
+of a sessiond's start applies the machine profiles: it enters their restarts in the tables, makes
+their endpoints, records the statement as loaded and its machine trust, writes the statement's
+`sequence` as the floor when it is above it, and starts each boot profile among them; a later read
+judges and replies and applies nothing. The floor is
+[docs/owner-registry.md](docs/owner-registry.md) § The sequence record's.
+
 Each session has a view service of its own ([services/viewd/README.md](../viewd/README.md);
 [docs/session-supervision.md](../../docs/session-supervision.md) § A session's services), which
 sessiond creates on the session's tree creator, or on the session creator for a session without
@@ -261,8 +287,9 @@ Each profile sessiond takes is given its owner, derived from the pin of the root
 profile's file and the profile's name
 ([docs/filesystem-layout.md](../../docs/filesystem-layout.md) § Owners), and sessiond logs it. At
 start it reads the owner registry, which the `owners/` crate decodes, and logs each damaged record;
-an absent registry is one with no owner. It finds and makes no recorded owner until it loads machine
-profiles and spaces (design intent; not yet implemented,
+an absent registry is one with no owner. When it applies a provisioning statement it finds or makes
+the owner of each machine profile in the registry (`src/machine.rs`); it loads no space, so it
+finds and makes no owner of one (design intent; not yet implemented,
 [#2156](https://github.com/kottlerg/seraph/issues/2156)). The registry's format and rules are
 [docs/owner-registry.md](docs/owner-registry.md)'s.
 
@@ -311,9 +338,11 @@ reach its next session.
 sessiond/
 ├── Cargo.toml
 ├── README.md
-├── config/                # The decoders of image profiles, policy and grants (host-tested)
+├── config/                # The decoders of the image's inputs and the records (host-tested)
 │   ├── Cargo.toml
-│   ├── fuzz/sessiond-config/seeds/  # The fuzz target's checked-in inputs
+│   ├── fuzz/
+│   │   ├── sessiond-config/seeds/   # The fuzz target's checked-in inputs
+│   │   └── sessiond-records/seeds/  # The records target's checked-in inputs
 │   └── src/
 │       ├── lib.rs         # FILE_MAX, Error, the formats' alphabet
 │       ├── value.rs       # The value forms: name, list, decimal, size, time, yes or no
@@ -323,7 +352,10 @@ sessiond/
 │       ├── endpoints.rs   # The endpoints and uses fields: rights, declared and used entries
 │       ├── set.rs         # The rules over the set of profiles, the boot profiles' start order
 │       ├── launch.rs      # A session's budget nodes and its leader's create options
-│       └── property.rs    # The decoders' property (test, kani and fuzzing builds only)
+│       ├── record.rs      # The fixed-form records of machine profiles
+│       └── property/      # The decoders' properties (test, kani and fuzzing builds only)
+│           ├── mod.rs     # The decoders' property
+│           └── records.rs # The records codec's property, sessiond_records_holds
 ├── docs/
 │   ├── configuration.md   # The formats of image profiles, image policy and image grants
 │   ├── ipc-interface.md   # The service and stop labels, the open sequence, the replies
@@ -335,18 +367,26 @@ sessiond/
 │   └── src/
 │       ├── lib.rs         # Owner identifiers, labels, keys, the record's encoder and decoder
 │       ├── property.rs    # The property the fuzz target and the replay test drive
-│       └── registry.rs    # The registry's walk and its rules
+│       ├── registry.rs    # The registry's walk and its rules
+│       └── sequence.rs    # The sequence record: the statement sequence floor's format
+├── reader/                # The configuration reader: a short-lived service-role process
+│   ├── Cargo.toml
+│   └── src/
+│       └── main.rs        # The statement's profiles, read through the index handle, as records
 ├── src/
 │   ├── main.rs            # Startup, the threads and their locks, the dispatch of each endpoint
 │   ├── owners.rs          # The report of the profiles' owners and the owner registry at start
 │   ├── calls.rs           # The calls to procmgr and memmgr, on the calling thread's IPC buffer
 │   ├── endpoints.rs       # Server-session endpoints: their originals, each session's parents
 │   ├── headroom.rs        # sessiond's CSpace held above its low-water mark of free slots
+│   ├── machine.rs         # The machine profiles: the records judged and their owners found or made
 │   ├── profiles.rs        # The read of the profiles, image policy and grants at start
 │   ├── rounds.rs          # The leaders' named rounds and their deadline
 │   ├── scratch.rs         # The session-scratch node under the jobs node, its charge handles
 │   ├── service.rs         # The sessions' open, boot and restart paths, shutdown, deaths, owners
-│   ├── stop.rs            # The list and stop paths of the stop thread
+│   ├── state.rs           # The machine state: the registry and the sequence record
+│   ├── statement.rs       # The configuration reader's run: its node, buffer, rounds and deadline
+│   ├── stop.rs            # The list and stop paths of the stop thread, the reader as a candidate
 │   ├── trust.rs           # The machine scope: the statement's open, TRUST_EXTEND, the set's mark
 │   ├── vfsd.rs            # The session minter: each session's endpoint and root, its end, owners
 │   └── view.rs            # Each session's view service: endpoints, round, INIT, RESOLVE_APP, end
@@ -406,7 +446,13 @@ that uses owner storage, the clamp of the shutdown grace, each refusal of image 
 of an entry, the rules over the set of profiles (a `uses` entry served by no admitting server among
 them) and the start order, the budget split and the leader's create options; the crate is `no_std`
 with no allocation, its property is fuzzed by the `sessiond-config` target and proved by the Kani
-harnesses of each module's `proofs` ([docs/testing.md](../../docs/testing.md#fuzzing) § Fuzzing, §
+harnesses of each module's `proofs`; the records codec of machine profiles (`record.rs`) meets the
+parser rule with the property `sessiond_records_holds` (`src/property/records.rs`), which reads each
+byte of a header and a record by the layout of
+[docs/configuration.md](docs/configuration.md) § Machine profiles apart from the decoder, the
+replay of the seeds under `config/fuzz/sessiond-records/seeds/` on every `cargo xtask test`, the
+`sessiond-records` fuzz target (`xtask/fuzz/targets`) and the Kani harnesses of `record.rs`'s
+`proofs` ([docs/testing.md](../../docs/testing.md#fuzzing) § Fuzzing, §
 Bounded verification). xtask's host tests decode every profile and image policy the repository ships
 as sessiond does. svctest's `sessiond_profiles` phase reads from sessiond's log that it refused the
 services layer's three profiles validation refuses and started `required` at boot before
@@ -444,8 +490,10 @@ without the data partition shows the terminal's session opened as the recovery c
 reboot and power-button boots show the shutdown step ([xtask/README.md](../../xtask/README.md)).
 
 `owners/`'s host tests, the replay of its checked-in fuzz inputs, the fuzz target `sessiond-owners`
-and its Kani proofs cover the owner registry's format and rules
-([docs/owner-registry.md](docs/owner-registry.md) § Testing).
+and its Kani proofs cover the owner registry's and the sequence record's formats and rules
+([docs/owner-registry.md](docs/owner-registry.md) § Testing). svctest's `machine_config` phase
+drives the configuration reader through `READ_STATEMENT`
+([services/svctest/README.md](../svctest/README.md)).
 
 ---
 

@@ -34,7 +34,9 @@ leader's thread ([view.md](view.md) § Threads).
 
 Every badge the view service hands out is a copy of an original it keeps: one per job, the
 leader's, and one per launch view. Freeing a job or a view revokes its original, so no copy
-outlives what it names (§ Lifetimes).
+outlives what it names (§ Lifetimes). The session's end revokes them all: the leader's are minted
+on the request endpoint, whose original sessiond keeps, and the jobs endpoint is created beneath
+the view service's copy of it ([ipc-interface.md](ipc-interface.md)).
 
 ---
 

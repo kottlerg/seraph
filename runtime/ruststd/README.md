@@ -118,8 +118,10 @@ its version gating are defined in [abi/process-abi/README.md](../../abi/process-
 `StartupInfo` does not carry: the bundle cap and the granted table a view installer committed for a
 process an app's entry made ([procmgr IPC interface](../../services/procmgr/docs/ipc-interface.md)
 § Label 50). The function is stable: the address, and the page's layout at the version `_start`
-checked. It gives no authority the page's capabilities do not; the runtime takes no entry of the
-granted table itself.
+checked. It gives no authority the page's capabilities do not. The runtime reads the granted table
+by name through `bootstrap_cap` (§ Bootstrap caps) and uses its `viewd.job` entry for an app spawn
+(§ Spawning) and for the compatibility variables (§ Compatibility variables); the entry stays the
+table's, so a program that moves or deletes it leaves both without the job badge.
 
 ---
 

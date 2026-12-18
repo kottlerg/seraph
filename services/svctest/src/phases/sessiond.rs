@@ -172,7 +172,7 @@ fn profiles_phase(caps: &Caps)
         "/system/config/profiles/restart-unbounded.profile refused at line",
         "/system/config/profiles/memory-unbounded.profile refused: its view service needs a \
          finite memory_max",
-        "/system/config/grants/server.grants refused at line 5",
+        "/system/config/grants/server.grants refused at line 4",
         "/system/config/grants/bound-boot.grants refused: no profile bound-boot was taken",
     ]
     {

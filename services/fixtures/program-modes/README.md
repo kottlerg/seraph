@@ -24,6 +24,7 @@ first argument.
 | [`pipefault`](#pipefault) | `program-modes pipefault` | `pipe_fault_eof` |
 | [`pipestress`](#pipestress) | `program-modes pipestress <token>`; `program-modes pipestress sink` | `pipestress` |
 | [`relrofault`](#relrofault) | `program-modes relrofault` | `relro_write`, `console_whole_lines` |
+| [`senderpanic`](#senderpanic) | `program-modes senderpanic` | `log_sender` |
 | [`stackoverflow`](#stackoverflow) | `program-modes stackoverflow` | `stack_overflow` |
 | [`threadchurn`](#threadchurn) | `program-modes threadchurn` | `threadchurn` |
 | [`threadstack`](#threadstack) | `program-modes threadstack <mode>` | `threadstack` |
@@ -690,6 +691,26 @@ the fault range `EXIT_FAULT_BASE..EXIT_KILLED` (`0x1000..0x2000`), as defined in
 | [docs/process-lifecycle.md](../../../docs/process-lifecycle.md) | Exit-reason ranges the harness checks |
 | [docs/fault-handling.md](../../../docs/fault-handling.md) | How a userspace fault is handled or ends the thread |
 | [docs/testing.md](../../../docs/testing.md) | How harnesses and fixtures are staged |
+
+---
+
+## senderpanic
+
+A panic in a process whose log sender sends its lines
+([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Held log lines). The mode
+starts the sender with `std::os::seraph::log::send_from_thread()`, logs `senderpanic: line 0` to
+`senderpanic: line 23`, which the sender's queue takes, takes `std::os::seraph::log::hold()`, logs
+`senderpanic: line 24` to `senderpanic: line 26` under it, and panics with `senderpanic: panic
+after the sender's lines`. The panic path moves the held lines to the sender's queue, gives the
+sender a log call's bound to send it, and sends what is left itself before the panic's message, so
+the 27 lines reach logd once each, in order, and before the panic line. Source:
+`src/senderpanic.rs`.
+
+### Driven By
+
+svctest's `log_sender` phase (`services/svctest/src/phases/log_client.rs`) spawns the mode and
+waits for it to exit. The exit must not be clean. The phase then reads logd's history and checks
+that the 27 lines are there once each, in order, and that the panic line comes after them.
 
 ---
 

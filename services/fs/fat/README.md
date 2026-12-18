@@ -137,7 +137,11 @@ would wait as long. The driver lock is taken with a hold of the thread's log lin
 released before the hold ends, so a line logged under the lock, by fatfs or by a crate it calls, is
 sent once the lock is free. A path that ends the driver under the lock (an unmount, the block
 device's loss) sends the held lines first (`std::os::seraph::log::send_held`), since it serves no
-further request.
+further request. fatfs starts its log sender at its start
+(`std::os::seraph::log::send_from_thread`,
+[runtime/ruststd/README.md](../../../runtime/ruststd/README.md#log-sender) § Log sender), so
+neither a hold's end nor a line logged before a reply (the slow-request line among them) waits on
+the log receiver.
 
 ---
 

@@ -343,6 +343,12 @@ service executes as built, since procmgr verified it.
   `shared/ipc/src/log_control.rs`, `shared/ipc/src/procmgr_snapshot.rs`,
   `shared/ipc/src/memmgr_capture.rs` and the label modules), `shared/namespace-protocol` and
   `shared/hwrng-protocol`.
+- A log sender chooses the stamp of its lines only within a bound: logd and init-logd stamp a line
+  with its receipt less the age the sender's label carries, which saturates at `AGE_MASK` (about
+  134 s), so a line is backdated by at most that and is never stamped after its receipt; logd's
+  history keeps entries in receipt order, which no sender chooses, and every sink and query reads
+  them in that order ([services/logd/docs/sinks.md](../services/logd/docs/sinks.md) § The record;
+  `emitted_at` in `services/logd/src/main.rs`, `ipc::stream_labels::age_of`).
 - A fatal service's inputs follow the four rules of [supervision.md](supervision.md) § Fatal
   Services, against this attacker as client and as server. (1) Each decoder of less-trusted input
   carries a property, a fuzz target and proofs: the request decoders of `shared/ipc` and
@@ -394,7 +400,7 @@ service executes as built, since procmgr verified it.
 - The `proofs` module of `shared/hwrng-protocol/src/lib.rs` proves `requested_len` on every request
   and, by induction over a reply's words, `decode_reply` and `encode_reply`
   ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
-- - `namespace-protocol` (`xtask/fuzz/targets/src/bin/namespace-protocol.rs`) drives
+- `namespace-protocol` (`xtask/fuzz/targets/src/bin/namespace-protocol.rs`) drives
   `namespace_protocol::property::namespace_protocol_holds` over a server's rights gate (`gate`,
   `gate_open`), the request gate on the fs-driver table (`driver::TABLE`) and that table's decoders
   (`decode_read`, `decode_read_memory`, `decode_write`, `decode_write_memory`, `decode_named`,

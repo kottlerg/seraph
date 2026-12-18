@@ -112,8 +112,15 @@ of the label's kind that carries the label's rights (`log_labels::served_on`).
 
 Per-line byte stream. Sender packs the chunk byte length into bits
 16-31 of the label (`label | (len << 16)`), the chunk's log level into
-bits 32-35 (§ Levels), and, once it has registered a display name, bit 36
-(`SENDER_NAMED`, § `stream_labels::STREAM_REGISTER_NAME`). Inline bytes
+bits 32-35 (§ Levels), once it has registered a display name, bit 36
+(`SENDER_NAMED`, § `stream_labels::STREAM_REGISTER_NAME`), and in bits 37-63
+the message's age (`stream_labels::age_bits`): the microseconds from its emit
+to its send, saturating at `AGE_MASK` (about 134 s), nonzero only for a message
+its sender queued before it sent it (shared/log's held lines and log sender).
+logd stamps the line a message completes with the time it receives the
+message less that age, so a queued line keeps the time it was emitted. The sender sets the age at
+each call of the message, so the age leaves out only the time that call waits for logd to receive
+it, and the stamp is at most the call's bound after the emit. Inline bytes
 arrive in the IPC message's data words, packed at word 0. logd
 appends the bytes to the slot keyed by the kernel-delivered
 `msg.badge`; every `\n` flushes the slot's partial buffer as one
@@ -246,7 +253,8 @@ that sets no level logs at info.
 One log record per message: a message text and a list of fields, each a key
 and a value, delimited by lengths rather than by text, so no value or
 message byte can read as a key. Bits 16-31 of the label carry the record's
-byte length and bits 32-35 its level (§ Levels); the record's bytes are
+byte length, bits 32-35 its level (§ Levels) and bits 37-63 its age, which
+dates the record as it dates a line (§ `stream_labels::STREAM_BYTES`); the record's bytes are
 packed into the data words from word 0. `ipc::log_record` defines the
 layout and its encoder and decoder:
 
@@ -390,7 +398,7 @@ The stored form `log_labels::QUERY_HISTORY` reads (§ Queries). Each entry of lo
 |---|---|
 | `seq` | logd-wide arrival sequence: one counter across every slot, taken when the entry is retained, so a larger `seq` is a later entry whatever its sender; entries installed from the handover take theirs in install order, oldest first |
 | `badge` | the sender's badge |
-| `us` | receipt time, microseconds since boot |
+| `us` | the stamp, microseconds since boot. A sender's line is stamped with its receipt time less the age the sender's label carried (§ `stream_labels::STREAM_BYTES`), so at most `AGE_MASK` before the receipt and never after it; a kernel line with its own time ([sinks.md](sinks.md) § The kernel's lines); an `ORIGIN_PREVIOUS` entry carries the previous boot's clock (§ `log_labels::QUERY_HISTORY`). Stamps need not rise with `seq` ([sinks.md](sinks.md) § The record) |
 | `level` | an `ipc::stream_labels::LEVEL_*` code (§ Levels) |
 | `kind` | `Text`, a `STREAM_BYTES` line, or `Record`, a `STREAM_RECORD` record with its field table |
 | `bytes` | a text line's bytes without its newline (at most `LINE_BUF_SIZE`, 256), or a record's payload as it arrived (at most `RECORD_MAX_BYTES`, 480) |

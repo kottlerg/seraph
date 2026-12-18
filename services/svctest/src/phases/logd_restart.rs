@@ -845,10 +845,12 @@ fn oldest_after<T>(
     let start = Instant::now();
     loop
     {
-        // Newest first: the last match read is the oldest.
-        let mut oldest = None;
+        // The history is in receipt order, not stamp order (a queued line
+        // is stamped when it was emitted), so the least stamp is kept.
+        let mut oldest: Option<(u64, T)> = None;
         let read = super::procmgr::try_logd_history_of(query, None, |entry| {
             if entry.us >= after_us
+                && oldest.as_ref().is_none_or(|&(us, _)| entry.us <= us)
                 && let Some(value) = matches(entry.bytes)
             {
                 oldest = Some((entry.us, value));
@@ -877,7 +879,7 @@ fn oldest_after<T>(
 /// to svcmgr's read of its gate bit. svcmgr logs the line once it reads that
 /// bit, so the line proves that the bit reached svcmgr, which ends its watch
 /// of the instance (`services/svcmgr/docs/restart-protocol.md` § Log sink
-/// start and emergency print). The stamp is the line's receipt, after svcmgr's
+/// start and emergency print). The stamp is the line's emit, after svcmgr's
 /// read, so the time returned is no earlier than the creation but for the gate
 /// time's rounding up to the millisecond; it dates the restart for the
 /// phase's report alone. `phase` names the phase in a failure.
@@ -927,14 +929,15 @@ fn line_after(query: u64, line: &[u8], after_us: u64) -> Result<u64, Option<Stri
     let mut last = None;
     loop
     {
-        // Newest first: the last match read is the oldest.
-        let mut oldest = None;
+        // The history is in receipt order, not stamp order (a queued line
+        // is stamped when it was emitted), so the least stamp is kept.
+        let mut oldest: Option<u64> = None;
         match super::procmgr::try_logd_history_of(query, None, |entry| {
             if entry.us >= after_us
                 && entry.origin == ipc::log_query::ORIGIN_LIVE
                 && contains(entry.bytes, line)
             {
-                oldest = Some(entry.us);
+                oldest = Some(oldest.map_or(entry.us, |us| us.min(entry.us)));
             }
             true
         })

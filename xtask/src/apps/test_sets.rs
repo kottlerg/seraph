@@ -814,7 +814,7 @@ const REQUESTERS: [(&str, &str, Requests); 11] = [
         "test.seraph.asks.volume",
         "volume",
         Requests {
-            asks: Some("volume:media"),
+            asks: Some("volume:media volume:wedged"),
             ..Requests::NONE
         },
     ),
@@ -1043,7 +1043,13 @@ fn programs_set(signing: &Signing<'_>, body: &[u8]) -> Result<PackedSet>
     }
     let (identifier, name) = NESTED_APP;
     let exec = format!("bin/{name}");
-    let nested = entry(name, &exec, Presents::Terminal);
+    let mut nested = entry(name, &exec, Presents::Terminal);
+    // usertest's wedged-volume case launches it from a job, naming the volume
+    // `wedged` as its working directory's tree.
+    nested.requests = Requests {
+        asks: Some("volume:wedged"),
+        ..Requests::NONE
+    };
     let spec = test_app(identifier, &[], &[nested], vec![program(&exec, body)]);
     let (packed, _) = signing.pack_in(&spec, Layout::Fit, &super::NoInterpreters)?;
     set.push(packed, signing.pin);

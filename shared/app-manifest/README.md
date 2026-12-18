@@ -114,7 +114,7 @@ entry's interpreter.
 
 | Consumer | Use |
 |---|---|
-| The view service | Decodes the manifest procmgr returns under the seal it verified, checks it against that seal, and reads the launched entry's asks, views and compatibility names; it reads the declarations once [#2144](https://github.com/kottlerg/seraph/issues/2144) builds them |
+| The view service | Decodes the manifest procmgr returns under the seal it verified, checks it against that seal, and reads the launched entry's asks, views, compatibility names and declarations |
 | xtask's packer (#2130) | Decodes an app's manifest and checks that it agrees with the seal the packer encodes, before it signs; the one exception is the programs test set's `DISAGREEING_APP`, whose manifest disagrees with its seal on purpose and which the image builder seals through `pack_unagreed`, a test-set path no shipped app takes |
 
 ---

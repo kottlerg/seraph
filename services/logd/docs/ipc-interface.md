@@ -398,7 +398,7 @@ The stored form `log_labels::QUERY_HISTORY` reads (§ Queries). Each entry of lo
 |---|---|
 | `seq` | logd-wide arrival sequence: one counter across every slot, taken when the entry is retained, so a larger `seq` is a later entry whatever its sender; entries installed from the handover take theirs in install order, oldest first |
 | `badge` | the sender's badge |
-| `us` | receipt time, microseconds since boot |
+| `us` | the stamp, microseconds since boot: the receipt time less the age the sender's label carried (§ `stream_labels::STREAM_BYTES`), so at most `AGE_MASK` before the receipt and never after it; stamps need not rise with `seq` ([sinks.md](sinks.md) § The record) |
 | `level` | an `ipc::stream_labels::LEVEL_*` code (§ Levels) |
 | `kind` | `Text`, a `STREAM_BYTES` line, or `Record`, a `STREAM_RECORD` record with its field table |
 | `bytes` | a text line's bytes without its newline (at most `LINE_BUF_SIZE`, 256), or a record's payload as it arrived (at most `RECORD_MAX_BYTES`, 480) |

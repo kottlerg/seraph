@@ -62,6 +62,14 @@ std's `_start` installs the source of the calling thread's queue (`install_hold_
 `std::os::seraph::log::hold` takes a hold. A hold serves the rule that a server makes no log call
 while it holds a lock its request path needs
 ([runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Held log lines).
+A process may have its log sender send its lines (`SenderQueue`, `install_sender`): from then on a
+message any of its threads logs on the installed log cap is queued, at most `SENDER_BYTES` bytes,
+and a held thread's queue joins it when its hold ends; the sender sends them one at a time
+(`send_next`), so no thread of the process waits on the receiver. A panic, and an exit
+(`flush_sender`), give the sender `LOG_CALL_TIMEOUT_MS` to send what it holds and send the rest
+themselves. Every queued message, held or the sender's, keeps the time it was emitted and goes out
+with its age in its label (`ipc::stream_labels::age_bits`), so the receiver stamps it with that
+time. std's `std::os::seraph::log::send_from_thread` starts the sender and installs its source.
 `receiver_restarted`, which std exposes as `std::os::seraph::log::receiver_restarted`, returns
 the process to the long bound when it knows a new receiver has started in place of one that
 stopped receiving: svcmgr calls it once it has restarted logd, before it writes the lines it held

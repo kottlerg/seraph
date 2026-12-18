@@ -66,10 +66,14 @@
 //!   answers, and destroy the child. Once its creator answers
 //!   ([`WEDGED_READY`]) that the server holds both forwards, check that a walk
 //!   to `/volumes/wedged/c` answers `OutOfResources` and that a second
-//!   `LAUNCH_VIEW` of the entry with that working directory answers `LIMIT`,
-//!   each within 5 s; pass its creator the call [`WEDGED_CHECKED`], which it
-//!   answers once its own checks ran and the server answered the held
-//!   forwards; check the first walk answers not found.
+//!   `LAUNCH_VIEW` of the entry with that working directory answers
+//!   `CWD_BUSY`, each within 5 s, and spawn this program with
+//!   `std::process::Command` on another thread, its working directory its
+//!   own app's tree, whose walk the held one keeps from being admitted; pass
+//!   its creator the call [`WEDGED_CHECKED`], which it answers once its own
+//!   checks ran and the server answered the held forwards; check the first
+//!   walk answers not found and the spawn's child exits 0, std having sent
+//!   its refused `INHERIT_VIEW` again until the held walk ended.
 //! - `scratch-member`: the child of `scratch`. Read back the file the first
 //!   process wrote in `/scratch`, write in its working directory
 //!   `/scratch/d`, check its granted table holds `viewd.job`, and call the
@@ -791,21 +795,29 @@ fn wedged_checks(job: u64, directory: u64, target: &procmgr_labels::AppTarget<'_
         )),
     };
     let walk = walk.and_then(|()| within(started, "the walk beyond the bound"));
-    let started = Instant::now();
-    let launch = wedged_launch(job, directory, target).and_then(|code| {
-        if code == viewd_errors::LIMIT
-        {
-            within(started, "the launch beyond the bound")
-        }
-        else
-        {
-            Err(fail(
-                EXIT_VIEW,
-                &format!("wedged: the launch beyond the bound replied {code:#x}, not LIMIT"),
-            ))
-        }
+    let (launch, spawned, done) = std::thread::scope(|scope| {
+        let spawned = scope.spawn(waiting_spawn);
+        let started = Instant::now();
+        let launch = wedged_launch(job, directory, target).and_then(|code| {
+            if code == viewd_errors::CWD_BUSY
+            {
+                within(started, "the launch beyond the bound")
+            }
+            else
+            {
+                Err(fail(
+                    EXIT_VIEW,
+                    &format!("wedged: the launch beyond the bound replied {code:#x}, not CWD_BUSY"),
+                ))
+            }
+        });
+        let done = order(creator, &IpcMessage::new(WEDGED_CHECKED));
+        (launch, spawned.join(), done)
     });
-    let done = order(creator, &IpcMessage::new(WEDGED_CHECKED))?;
+    let done = done?;
+    let spawned = spawned
+        .map_err(|_| fail(EXIT_CALL, "wedged: the spawning thread panicked"))
+        .and_then(|spawned| spawned);
     for &cap in done.caps()
     {
         let _ = syscall::cap_delete(cap);
@@ -824,7 +836,37 @@ fn wedged_checks(job: u64, directory: u64, target: &procmgr_labels::AppTarget<'_
             &format!("wedged: WEDGED_READY answered {}", ready.label),
         ));
     }
-    walk.and(launch)
+    walk.and(launch).and(spawned)
+}
+
+/// Spawn this process's own program with `std::process::Command`, running
+/// `view pwd:<tree>` with its own app's tree as its working directory, a
+/// walk outside the tmpfs trees, which the view service does not admit while
+/// the job's walk is held: std sends the refused `INHERIT_VIEW` again until
+/// that walk ends, and the child exits 0.
+fn waiting_spawn() -> Result<(), u8>
+{
+    let exe = std::env::current_exe()
+        .map_err(|e| fail(EXIT_CALL, &format!("wedged: current_exe failed: {e}")))?;
+    // `/apps/<identifier>/<path>`: the root, `apps` and the identifier.
+    let tree: std::path::PathBuf = exe.components().take(3).collect();
+    let status = std::process::Command::new(&exe)
+        .arg("view")
+        .arg(format!("pwd:{}", tree.display()))
+        .current_dir(&tree)
+        .status();
+    match status
+    {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(fail(
+            EXIT_VIEW,
+            &format!("wedged: the spawn in {} exited {status}", tree.display()),
+        )),
+        Err(e) => Err(fail(
+            EXIT_VIEW,
+            &format!("wedged: the spawn in {} failed: {e}", tree.display()),
+        )),
+    }
 }
 
 /// Check that what started at `started` was refused within

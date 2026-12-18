@@ -246,19 +246,21 @@ job of ceiling `/volumes/wedged` starts a child of `test.seraph.asks.volume` wit
 `program-modes app`'s `wedged`, which has two calls on the volume in flight: a walk of
 `/volumes/wedged/a`, and a `LAUNCH_VIEW` of an entry of `test.seraph.nested` (which any caller may
 launch, and which asks `volume:wedged`) naming `/volumes/wedged` with the working directory
-`/volumes/wedged/b`. usertest answers the child's call once two receivers hold a call (within 3
-s). The child's further walk of the volume is answered `OutOfResources` and its further such
-`LAUNCH_VIEW` `LIMIT`, each within 5 s. While the forwards are still held, the leader walks `/temp`
-within 5 s and runs `launch: a nested launch` below in a job of its own, whose child's `LAUNCH_VIEW`
-a jobs thread serves beside the one the wedged walk holds. A child of `test.seraph.asks.volume`,
-the first process of a third job granted `/volumes/wedged`, then walks `/volumes/wedged/z`, which
-the third receiver holds, so the launch views' three forwards are all held, and the leader's
-`LAUNCH_VIEW` of a child of `test.seraph.asks.files` with `/files` its working directory answers
-`SUCCESS` within 5 s: the walk to it is the view service's own. Every check ends within the view
-service's 10 s wait on the first held forward, or the case fails. Then the receivers answer the held
-calls `NotFound`, the child finds its first walk not found and its first launch `CWD_ABSENT`, and
-it and the third job's child exit 0. The case reports the leader's three checks as lines of their
-own.
+`/volumes/wedged/b`. usertest answers the child's call once two receivers hold a call (within 3 s).
+The child's further walk of the volume is answered `OutOfResources` and its further such
+`LAUNCH_VIEW` `CWD_BUSY`, each within 5 s, and its `std::process::Command` spawn of its own program
+in `/apps/test.seraph.asks.volume`, refused `CWD_BUSY` while the job's walk is held and sent again
+by std, starts once the receivers answer and exits 0. While the forwards are still held, the leader
+walks `/temp` within 5 s and runs `launch: a nested launch` below in a job of its own, whose child's
+`LAUNCH_VIEW` a jobs thread serves beside the one the wedged walk holds. A child of
+`test.seraph.asks.volume`, the first process of a third job granted `/volumes/wedged`, then walks
+`/volumes/wedged/z`, which the third receiver holds, so the launch views' three forwards are all
+held, and the leader's `LAUNCH_VIEW` of a child of `test.seraph.asks.files` with `/files` its
+working directory answers `SUCCESS` within 5 s: the walk to it is the view service's own. Every
+check ends within the view service's 10 s wait on the first held forward, or the case fails. Then
+the receivers answer the held calls `NotFound`, the child finds its first walk not found and its
+first launch `CWD_ABSENT`, and it and the third job's child exit 0. The case reports the leader's
+three checks as lines of their own.
 
 `launch: the cost of a LAUNCH_VIEW` times 8 `LAUNCH_VIEW`s of the leader's, each of a child of
 `test.seraph.asks.none` created for it as the first process of a job of its own and destroyed
@@ -335,7 +337,9 @@ variables). `test.seraph.nested.files` is the programs set's app any caller may 
   tree, `/include`, `/lib`). It spawns the entry `/apps/test.seraph.nested.files/bin/nested-files`,
   whose launch view holds `/files`, writable, from what the spawner holds, `/apps` listing only its
   own app, `HOME` `/files`, no build-path variable, and `current_exe` its executable; spawned in the
-  working directory `/apps/test.seraph.nested.files`, which its view holds, it starts there.
+  working directory `/apps/test.seraph.nested.files`, which its view holds, it starts there. Two
+  such spawns started at once from two threads both start there and exit 0: the view service walks
+  one job's working directories one at a time, and std sends the one refused `CWD_BUSY` again.
 - `test.seraph.asks.files`, `/files` and `/apps/test.seraph.nested`: it spawns
   `/apps/test.seraph.nested/bin/nested`, whose view holds no `/files`, since the entry asks only
   `volume:wedged`, which the spawner does not hold, and whose `HOME` is `/scratch` and `CPATH`

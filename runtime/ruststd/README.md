@@ -744,10 +744,11 @@ creator rounds are its own; descriptors are refused the same way for another app
 command, and a program of the spawner's own app takes them (§ Descriptors). The view service's
 refusals map to `io::ErrorKind`: `NOT_FOUND` and `CWD_ABSENT` to `NotFound`; `NOT_ASKED`,
 `NOT_IN_VIEW`, `NOT_DECLARED`, `NOT_ADMITTED`, `LEADER_ONLY`, `NOT_INHERITABLE` and a referral's end
-to `PermissionDenied`; `LIMIT` and `REFERRALS_FULL` to `QuotaExceeded`; `INVALID_ARGUMENT`,
-`CWD_REFUSED` and `EXEC_AMBIGUOUS` to `InvalidInput`; `MANIFEST_REFUSED` to `InvalidData`;
-`OUT_OF_MEMORY` to `OutOfMemory`. A refusal after the create destroys the created child, which never
-starts.
+to `PermissionDenied`; `LIMIT` and `REFERRALS_FULL` to `QuotaExceeded`; `CWD_BUSY`, once std has
+sent the request again for as long as it may (§ Working directory), to `ResourceBusy`;
+`INVALID_ARGUMENT`, `CWD_REFUSED` and `EXEC_AMBIGUOUS` to `InvalidInput`; `MANIFEST_REFUSED` to
+`InvalidData`; `OUT_OF_MEMORY` to `OutOfMemory`. A refusal after the create destroys the created
+child, which never starts.
 
 ### Working directory
 
@@ -759,8 +760,16 @@ session namespace: the `Command::cwd` path, else the spawner's recorded one
 `/self/cache` `/containers/<own id>/state` and `/containers/<own id>/cache`. The view service walks
 the path in the child's view: a path the view holds is the child's working directory, and one it
 does not is refused `CWD_ABSENT`, `NotFound` here, with nothing started. std never substitutes
-another directory. The child's `PWD` is the path named, so its `std::env::current_dir` answers it. A
-spawner with no recorded path names none, and the child has no working directory.
+another directory. A path outside the tmpfs trees is walked only while the view service's jobs
+threads have a walk to spare, one a job and two a session at once, and is refused `CWD_BUSY`
+otherwise (services/viewd/docs/view.md § Threads): std sends the request again, pausing 2 ms and
+then twice as long each time, at most 64 ms, for `viewd_labels::CWD_BUSY_WAIT_MS` (20 s) at most,
+and stops early when the next pause would reach the thread's call deadline (§ Call deadline); either
+way the spawn then fails `ResourceBusy`. A request sent again that the deadline ends fails
+`TimedOut`, as any call does. A walk a stalled server holds ends within the wait, but a freed place
+goes to whichever spawn asks first, so a spawn can wait the whole bound and still fail. The child's
+`PWD` is the path named, so its `std::env::current_dir` answers it. A spawner with no recorded path
+names none, and the child has no working directory.
 
 ### The own app's files
 

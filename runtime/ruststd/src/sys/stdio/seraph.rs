@@ -324,7 +324,8 @@ pub fn is_ebadf(_err: &io::Error) -> bool {
 /// _start`) so the close protocol fires (header `closed = 1` + notification
 /// kick) before the kernel destroys this aspace and the parent's
 /// blocking read/write would otherwise hang. Idempotent — second call
-/// is a no-op.
+/// is a no-op. First it sends what the process's log sender has not sent
+/// (`os::seraph::log::flush_at_exit`), which every call does.
 ///
 /// Other threads may still hold a `&'static Pipe` from `pipe_for` and be
 /// inside a read or write, so the ends are only closed ([`Pipe::close`]),
@@ -333,6 +334,8 @@ pub fn is_ebadf(_err: &io::Error) -> bool {
 /// closed flag; a later stdio call finds `STDIO_READY` clear and takes the
 /// no-pipe path.
 pub fn close_all() {
+    // The lines the log sender has not sent go out before the process ends.
+    crate::os::seraph::log::flush_at_exit();
     if !STDIO_READY.swap(false, Ordering::AcqRel) {
         return;
     }

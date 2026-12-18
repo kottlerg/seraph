@@ -7,7 +7,7 @@
 //! records, packed variable-length into a fixed byte buffer, read back in
 //! push order by the handover drain.
 //!
-//! Each ring record is a header (sender badge, receipt microseconds, entry
+//! Each ring record is a header (sender badge, stamp microseconds, entry
 //! length, level, kind) followed by the entry's bytes: a text line's bytes,
 //! or a log record's payload (`ipc::log_record`), whose length prefixes are
 //! its field table. A ring record may wrap around the end of the buffer. A
@@ -22,7 +22,7 @@ use crate::LINE_BUF_SIZE;
 use ipc::log_record::RECORD_MAX_BYTES;
 use ipc::stream_labels::level_or_info;
 
-/// Bytes of a ring record's header: badge (8), receipt microseconds (8),
+/// Bytes of a ring record's header: badge (8), stamp microseconds (8),
 /// entry length (2; an entry is at most [`ENTRY_MAX_BYTES`] bytes, which a
 /// `u16` holds), level (1; an `ipc::stream_labels::LEVEL_*` code, the RFC 5424
 /// severity), and kind
@@ -80,7 +80,10 @@ pub struct HistoryEntry
     pub seq: u64,
     /// Sender badge at receipt time.
     pub badge: u64,
-    /// Receipt time in microseconds since boot.
+    /// The stamp, microseconds since boot: for a sender's line, the time it
+    /// was emitted, its receipt less the age its sender claimed
+    /// (`ipc::stream_labels::age_of`); for a kernel line, the kernel's own
+    /// time; for a previous boot's entry, that boot's clock.
     pub us: u64,
     /// The entry's level, an `ipc::stream_labels::LEVEL_*` code: its RFC 5424
     /// severity, 0 to 7.

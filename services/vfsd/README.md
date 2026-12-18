@@ -219,6 +219,10 @@ boot-module locks, and the session locks) is taken with a hold of the thread's l
 vfsd or by a crate it calls, is sent once the lock is free. A loss of the root filesystem, which
 ends vfsd under the tree's lock, sends the held lines before the exit. The worker pool's locks,
 each paired with a condition variable, are taken without a hold, and nothing logs under them.
+vfsd starts its log sender at its start (`std::os::seraph::log::send_from_thread`,
+[runtime/ruststd/README.md](../../runtime/ruststd/README.md#log-sender) § Log sender), so neither a
+hold's end nor a line logged before a reply (a fall-through's warning among them) waits on the log
+receiver.
 
 ---
 

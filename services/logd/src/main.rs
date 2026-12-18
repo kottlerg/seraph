@@ -51,8 +51,8 @@ use ipc::recv_guard::RecvGuard;
 use ipc::serve::{Reply, next_request};
 use ipc::stream_labels::{
     LEVEL_EMERGENCY, LEVEL_INFO, LEVEL_NOTICE, LEVEL_WARN, NAME_UNKNOWN, RECORD_ACCEPTED,
-    RECORD_REJECTED, STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME, WINDOW_FULL, level_of,
-    level_or_info, sender_named,
+    RECORD_REJECTED, STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME, WINDOW_FULL, age_of,
+    level_of, level_or_info, sender_named,
 };
 use ipc::{IpcMessage, memmgr_labels, procmgr_errors, procmgr_labels};
 use logd_codec::history::ENTRY_MAX_BYTES;
@@ -2068,6 +2068,7 @@ fn consume_bytes(st: &mut LogdState, badge: u64, msg: &IpcMessage, byte_len: usi
     let bytes = msg.data_bytes();
     let n = byte_len.min(bytes.len()).min(STREAM_CHUNK_SIZE);
     let level = level_of(msg.label);
+    let emitted_us = emitted_at(msg.label);
     let text = bytes.get(..n).unwrap_or_default();
     let before = st.table.history().next_seq();
     {
@@ -2092,14 +2093,14 @@ fn consume_bytes(st: &mut LogdState, badge: u64, msg: &IpcMessage, byte_len: usi
             slot.begin_byte(level);
             if b == b'\n'
             {
-                flush_partial(slot, history, badge);
+                flush_partial(slot, history, badge, emitted_us);
             }
             else if slot.partial.len() < LINE_BUF_SIZE
             {
                 slot.partial.push(b);
                 if slot.partial.len() == LINE_BUF_SIZE
                 {
-                    flush_partial(slot, history, badge);
+                    flush_partial(slot, history, badge, emitted_us);
                 }
             }
         }
@@ -2149,19 +2150,28 @@ fn consume_record(st: &mut LogdState, badge: u64, msg: &IpcMessage, byte_len: us
             // and answered as consumed, since nothing is wrong with it.
             return Consumed::Status(RECORD_ACCEPTED);
         };
-        let _ = history.push_record(slot, badge, elapsed_us(), level, &record);
+        let _ = history.push_record(slot, badge, emitted_at(msg.label), level, &record);
     }
     st.retained();
     Consumed::Status(RECORD_ACCEPTED)
 }
 
 /// Retain the in-progress line of `slot`, the slot of sender `badge`, in
-/// `history`, and clear the partial buffer.
-fn flush_partial(slot: &mut Slot, history: &mut History, badge: u64)
+/// `history`, stamped `us`, and clear the partial buffer.
+fn flush_partial(slot: &mut Slot, history: &mut History, badge: u64, us: u64)
 {
     let line = std::mem::take(&mut slot.partial);
     let level = slot.partial_level;
-    let _ = history.push_text(slot, badge, elapsed_us(), level, &line);
+    let _ = history.push_text(slot, badge, us, level, &line);
+}
+
+/// When the message labelled `label` was emitted, in microseconds since
+/// boot, the time its line or record is stamped with: now, less the age its
+/// sender gave it (`ipc::stream_labels::age_of`), which a message sent from a
+/// queue carries (shared/log's `MessageQueue`) and any other carries as 0.
+fn emitted_at(label: u64) -> u64
+{
+    elapsed_us().saturating_sub(age_of(label))
 }
 
 /// Bytes of one kernel log read: several records of the longest line, within

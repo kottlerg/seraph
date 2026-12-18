@@ -1144,25 +1144,27 @@ file cap passes (`FILE_CAP_CALL_TIMEOUT_MS`, 10 s), which fails the create, or t
 
 ## Runtime threads
 
-The runtime starts two threads of its own. `Command::spawn` starts a child's death bridge for a
-child with any piped standard stream (`bridge_main` in `src/sys/process/seraph.rs`): it waits on
-the child's end, then marks the pipes' peer dead, rings their notifications, and completes
-`Child::wait` (§ Pipes). The process's first `std::fs::File` open starts the fs release handler,
-which serves the filesystem drivers' `FS_RELEASE_MEMORY` (`src/sys/fs/release_handler.rs`). Both
-are spawned through `thread::runtime_spawn` (`src/os/seraph.rs`), which leaves them out of the
-application's thread count (§ Checkpoint) and returns only once the new thread is at its wait: the
-thread's main signals its spawner right before its first blocking wait, and runs nothing between
-the signal and the wait but the signal's own store and wake.
+The runtime starts three threads of its own. `std::os::seraph::log::send_from_thread` starts the
+process's log sender (§ Held log lines), which waits for messages to send. `Command::spawn` starts a
+child's death bridge for a child with any piped standard stream (`bridge_main` in
+`src/sys/process/seraph.rs`): it waits on the child's end, then marks the pipes' peer dead, rings
+their notifications, and completes `Child::wait` (§ Pipes). The process's first `std::fs::File` open
+starts the fs release handler, which serves the filesystem drivers' `FS_RELEASE_MEMORY`
+(`src/sys/fs/release_handler.rs`). All three are spawned through `thread::runtime_spawn`
+(`src/os/seraph.rs`), which leaves them out of the application's thread count (§ Checkpoint) and
+returns only once the new thread is at its wait: the thread's main signals its spawner right before
+its first blocking wait, and runs nothing between the signal and the wait but the signal's own store
+and wake.
 
 Every page a runtime thread touches on its way to its wait is therefore charged to the process
-before `Command::spawn`, or the first open, returns: its demand stack's top chunk above all, the
-`DEMAND_CHUNK_PAGES` (16) pages its first instruction faults in (§ Spawned-thread stacks;
-[memmgr's Memory Pool](../../services/memmgr/docs/memory-pool.md) § Demand faults). At its wait it
-touches nothing; it runs again only when it wakes, the death bridge on the child's end and the
-release handler on a driver's release. A process that reads its own account (`QUERY_MEMORY_USAGE`)
-after a spawn returns thus finds the spawn's whole charge, which svctest's `crashd_live_core` phase
-checks with the death bridge kept off every CPU until the spawner blocks
-([services/fixtures/crashme/README.md](../../services/fixtures/crashme/README.md)).
+before `Command::spawn`, the first open, or `send_from_thread` returns: its demand stack's top chunk
+above all, the `DEMAND_CHUNK_PAGES` (16) pages its first instruction faults in (§ Spawned-thread
+stacks; [memmgr's Memory Pool](../../services/memmgr/docs/memory-pool.md) § Demand faults). At its
+wait it touches nothing; it runs again only when it wakes, the death bridge on the child's end, the
+release handler on a driver's release, and the log sender on a queued message. A process that reads
+its own account (`QUERY_MEMORY_USAGE`) after a spawn returns thus finds the spawn's whole charge,
+which svctest's `crashd_live_core` phase checks with the death bridge kept off every CPU until the
+spawner blocks ([services/fixtures/crashme/README.md](../../services/fixtures/crashme/README.md)).
 
 The wait covers the thread's registration with procmgr (§ Thread registration), which the thread
 makes under its spawner's call deadline, if any (§ Call deadline), so a deadline that bounds the
@@ -1245,15 +1247,29 @@ and the unbounded ones through three others, one for memmgr and the objects it s
 
 ## Held log lines
 
-A server makes no log call while it holds a lock its request path needs. A log call waits on the
-log receiver for up to `LOG_CALL_TIMEOUT_MS` (5 s) when logd is not receiving, as while svcmgr
-restarts it ([shared/log/README.md](../../shared/log/README.md)), and every request that needs the
-lock waits as long behind it. Each such wait can make a client's bounded call to the server time
-out.
+A log call waits on the log receiver for up to `LOG_CALL_TIMEOUT_MS` (5 s) when logd is not
+receiving, as while svcmgr restarts it ([shared/log/README.md](../../shared/log/README.md)). The
+rule: **a server makes no log call that can wait on the receiver while a request waits on it**,
+under a lock its request path needs or on a request's path before its reply. Such a wait adds to
+the request's time, and with every server on a chain of calls adding its own, a client's bounded
+call times out: a create of logd's next instance whose binary is read through vfsd, fatfs and
+virtio-blk while logd is down failed so. A hold keeps a lock's holders off the log; the log sender
+(below) keeps a whole process off it. Who must use which:
+
+- **A server that logs under a lock its request path needs** takes a hold with the lock: fatfs's
+  driver lock and vfsd's `Locked`.
+- **A server that a restart of logd waits on through a bounded call, and that logs before a
+  reply,** opts in to the log sender at its start: virtio-blk, fatfs and vfsd, whose callers on
+  the path bound their calls (procmgr's file reads, svcmgr's walk). procmgr logs before a reply on
+  that path too, but svcmgr's create call to it has no bound, so its wait delays the restart and
+  cannot fail it; memmgr logs nothing; devmgr is not on the path
+  ([svcmgr restart protocol](../../services/svcmgr/docs/restart-protocol.md)).
+- **Any other process** sends its lines as it logs them.
 
 `std::os::seraph::log::hold()` returns a `LogHold`. While it is alive, every log message the
-calling thread sends on the process's log cap is queued on that thread, in order: `log!`,
-`log!` with fields, and `emit_line`. When it is dropped, the queue is sent. A server takes the
+calling thread sends on the process's log cap is queued on that thread, in order: `log!` and
+`log!` with fields. `emit_line` is sent at once, past the hold and the log sender, since its caller
+is told whether logd took the line. When the hold is dropped, the queue is sent. A server takes the
 hold with its lock and drops it after the lock, so the lines it logs under the lock, from its own
 code or from a library it calls, are sent once the lock is free. fatfs's driver lock is taken this
 way ([services/fs/fat/README.md](../../services/fs/fat/README.md)).
@@ -1285,8 +1301,39 @@ way ([services/fs/fat/README.md](../../services/fs/fat/README.md)).
 - **Not held.** A name registration (`register_name`) is sent at once.
 
 A hold keeps the lock's holders off the log, but not the thread itself. The thread still waits on a
-dead logd when it sends its queue, outside the lock. A single-threaded server that logs while it
-serves is therefore not helped by a hold.
+dead logd when it sends its queue, outside the lock, unless its process sends its lines from its log
+sender, which then takes the queue.
+
+### Log sender
+
+`std::os::seraph::log::send_from_thread()` starts the process's log sender, a runtime thread
+(§ Runtime threads) that sends every log message the process's threads log, so no thread of the
+process waits on the log receiver. It is called once, at the start; there is no way back.
+
+- **Queue.** Each message is queued, with the time it was emitted, on one process-wide queue of
+  `log::SENDER_BYTES` (16 KiB), in the order the threads log them, and the sender sends them in
+  that order, one at a time. A held thread's lines join it, in order, when its outermost hold ends.
+- **Time.** A message goes out with its age, the time from its emit to its send, in its label, and
+  logd stamps its line with the time it receives it less that age, so a line the sender sent late
+  keeps the time it was logged ([logd IPC interface](../../services/logd/docs/ipc-interface.md)
+  § `stream_labels::STREAM_BYTES`). The age is set at each call, so only the time that call waits
+  for logd to receive the message, at most the call's bound, is left out of it.
+- **Bound and loss.** A message that does not fit the queue is dropped, and its lines are counted
+  with the lines logd refused; the process's next notice reports them. A log call never waits for
+  room. A message whose call logd leaves unanswered is kept, and the sender calls again every
+  40 ms (`SENDER_RETRY_MS`) until a call is answered, so the lines logged while logd is down wait in
+  the queue for the next logd. A call that ended unanswered after logd took its message sends that
+  line twice. A process killed without its exit or a panic, while logd is not receiving, loses
+  what the queue holds, at most `log::SENDER_BYTES`.
+- **Panic and exit.** A panic, and the process's exit (`main`'s return or `std::process::exit`),
+  move the thread's held lines to the queue, give the sender up to `LOG_CALL_TIMEOUT_MS` to send
+  what it holds, and send the rest from the calling thread; then the panic's message follows. Only
+  the message the sender is sending when that bound ends, which the receiver has left unanswered
+  that long, can arrive after them.
+- **Cost.** One runtime thread, with its IPC buffer page and a spawned thread's stack
+  (§ Spawned-thread stacks), and the queue, allocated at the call; nothing in a process that does
+  not call it. A process whose sender cannot be started sends its lines as it logs them, and logs
+  that once.
 
 ---
 

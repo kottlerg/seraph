@@ -899,6 +899,7 @@ fn restore_entry(info: &process_abi::ProcessInfo, startup: StartupInfo) -> ! {
     crate::sys::fs::rebind_fs_sessions();
     crate::sys::time::rebind_timed();
     ::log::rebind_log(info.log_send_cap);
+    log::rebind_log_sender();
     ::registry_client::install_registry_cap(info.service_registry_cap);
     PROCESS_INFO_VA.store(core::ptr::from_ref(info).addr() as u64, Ordering::Release);
     ROOT_DIR_CAP.store(info.system_root_cap, Ordering::Release);
@@ -2741,6 +2742,221 @@ pub mod log {
         release();
     }
 
+    /// The process's log sender ([`send_from_thread`]): the queue of every
+    /// thread's log messages, which its thread sends.
+    struct Sender {
+        state: crate::sync::Mutex<SenderState>,
+        /// Signalled when a message is queued; the sender waits on it.
+        more: crate::sync::Condvar,
+        /// Signalled when the sender has sent all it held; a drain
+        /// ([`sender_drain`]) waits on it.
+        idle: crate::sync::Condvar,
+    }
+
+    /// What [`Sender`]'s lock guards.
+    struct SenderState {
+        queue: Box<::log::SenderQueue>,
+        /// The sender has taken a message off the queue and may still be
+        /// sending it.
+        sending: bool,
+    }
+
+    /// The process's log sender, leaked once it runs; null before
+    /// [`send_from_thread`] starts it, and in a process a restore created,
+    /// whose captured sender thread is not in it ([`rebind_log_sender`]).
+    // restore: rebound
+    static SENDER: crate::sync::atomic::AtomicPtr<Sender> =
+        crate::sync::atomic::AtomicPtr::new(crate::ptr::null_mut());
+
+    /// The calling thread is inside a use of the sender's queue: a log call a
+    /// panic there makes is sent from the thread rather than queued, and a
+    /// drain does not wait, since the thread holds the queue's lock.
+    #[thread_local]
+    // restore: none
+    static IN_SENDER_QUEUE: Cell<bool> = Cell::new(false);
+
+    /// The calling thread is the log sender, which never waits for itself.
+    #[thread_local]
+    // restore: none
+    static IS_SENDER: Cell<bool> = Cell::new(false);
+
+    /// The running log sender, if any.
+    fn sender() -> Option<&'static Sender> {
+        let raw = SENDER.load(crate::sync::atomic::Ordering::Acquire);
+        // SAFETY: a non-null `SENDER` came from `Box::into_raw` in
+        // `send_from_thread` and is never freed.
+        (!raw.is_null()).then(|| unsafe { &*raw })
+    }
+
+    /// The source of the sender's queue that [`send_from_thread`] installs
+    /// (`::log::install_sender`): runs `f` on the queue under its lock and
+    /// wakes the sender when `f` left messages queued. `false`, `f` not
+    /// run, with no sender, and on a thread already inside a use of the queue.
+    fn sender_source(f: &mut dyn FnMut(&mut ::log::SenderQueue)) -> bool {
+        let Some(sender) = sender() else {
+            return false;
+        };
+        if IN_SENDER_QUEUE.get() {
+            return false;
+        }
+        IN_SENDER_QUEUE.set(true);
+        let mut state = sender.state.lock().unwrap_or_else(crate::sync::PoisonError::into_inner);
+        f(&mut state.queue);
+        let queued = !state.queue.is_empty();
+        drop(state);
+        IN_SENDER_QUEUE.set(false);
+        if queued {
+            sender.more.notify_one();
+        }
+        true
+    }
+
+    /// Wait, for at most `bound_ms`, until the sender has sent every queued
+    /// message and is sending none (`::log::SenderDrain`); return at once on
+    /// the sender's thread and on one inside a use of the queue.
+    fn sender_drain(bound_ms: u32) {
+        let Some(sender) = sender() else {
+            return;
+        };
+        if IS_SENDER.get() || IN_SENDER_QUEUE.get() {
+            return;
+        }
+        let end = crate::time::Instant::now()
+            + crate::time::Duration::from_millis(u64::from(bound_ms));
+        let mut state = sender.state.lock().unwrap_or_else(crate::sync::PoisonError::into_inner);
+        while !state.queue.is_empty() || state.sending {
+            let Some(left) = end.checked_duration_since(crate::time::Instant::now()) else {
+                return;
+            };
+            state = sender
+                .idle
+                .wait_timeout(state, left)
+                .unwrap_or_else(crate::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// The log sender's thread: wait for a queued message, send it
+    /// (`::log::send_next`), and again. It signals its spawner right before
+    /// its first wait, with the queue empty, since nothing queues on it until
+    /// the spawn has returned and the source is installed.
+    fn sender_main(sender: &'static Sender, started: crate::os::seraph::thread::StartSignal) {
+        IS_SENDER.set(true);
+        let ipc_buf = current_ipc_buf();
+        if ipc_buf.is_null() {
+            // No IPC buffer, so the thread cannot send; it ends without
+            // signalling, which fails the spawn.
+            drop(started);
+            return;
+        }
+        let mut started = Some(started);
+        loop {
+            let mut state =
+                sender.state.lock().unwrap_or_else(crate::sync::PoisonError::into_inner);
+            while state.queue.is_empty() {
+                if state.sending {
+                    state.sending = false;
+                    sender.idle.notify_all();
+                }
+                if let Some(started) = started.take() {
+                    started.send();
+                }
+                state = sender.more.wait(state).unwrap_or_else(crate::sync::PoisonError::into_inner);
+            }
+            state.sending = true;
+            drop(state);
+            // SAFETY: `ipc_buf` is this thread's registered IPC buffer page
+            // (the spawn trampoline set it after registering; checked
+            // non-null above).
+            let _ = unsafe { ::log::send_next(ipc_buf) };
+        }
+    }
+
+    /// Have the process's log sender, a runtime thread, send every log
+    /// message the process's threads log from now on, so no thread of the
+    /// process waits on the log receiver (`runtime/ruststd/README.md` § Held
+    /// log lines): each message is queued, with the time it was emitted, on
+    /// one queue of `::log::SENDER_BYTES`, and goes out with its age, so logd
+    /// stamps it when it was emitted. A message that does not fit is dropped
+    /// and counted. A panic, and the process's exit, give the sender
+    /// `::log::LOG_CALL_TIMEOUT_MS` to send what it holds and send the rest
+    /// from the calling thread. For a server a restart of logd waits on
+    /// through bounded calls, which calls it once at its start; there is no
+    /// way back, and a second call does nothing. When the sender cannot be
+    /// started, the process sends its lines as it logs them, and says so in
+    /// one line.
+    #[stable(feature = "seraph_ext", since = "1.0.0")]
+    pub fn send_from_thread() {
+        if sender().is_some() {
+            return;
+        }
+        // SAFETY: all-zero bytes are an empty queue (`::log::MessageQueue`):
+        // every field is an integer, a `bool` or a byte array. It is
+        // allocated zeroed because it is too large to build on a stack.
+        let Ok(queue) = Box::<::log::SenderQueue>::try_new_zeroed()
+            .map(|queue| unsafe { queue.assume_init() })
+        else {
+            not_started(format_args!("no memory for its queue"));
+            return;
+        };
+        let raw = Box::into_raw(Box::new(Sender {
+            state: crate::sync::Mutex::new(SenderState { queue, sending: false }),
+            more: crate::sync::Condvar::new(),
+            idle: crate::sync::Condvar::new(),
+        }));
+        let addr = raw.addr();
+        let spawned = crate::os::seraph::thread::runtime_spawn("seraph-log-sender", move |started| {
+            // SAFETY: `addr` is `raw`, a live `Sender` that is freed only
+            // when this spawn fails, after this thread has ended.
+            let sender: &'static Sender = unsafe { &*crate::ptr::with_exposed_provenance(addr) };
+            sender_main(sender, started);
+        });
+        match spawned {
+            Ok(_detached) => {
+                SENDER.store(raw, crate::sync::atomic::Ordering::Release);
+                ::log::install_sender(sender_source, sender_drain);
+            }
+            Err(err) => {
+                // SAFETY: `raw` came from `Box::into_raw` above, and the
+                // spawn's failure means the thread never ran or has ended, so
+                // nothing else refers to it.
+                drop(unsafe { Box::from_raw(raw) });
+                not_started(format_args!("{err}"));
+            }
+        }
+    }
+
+    /// Log, once per failed [`send_from_thread`], that the process's log
+    /// sender was not started and why.
+    #[cold]
+    fn not_started(why: core::fmt::Arguments<'_>) {
+        __emit_at(
+            ::ipc::stream_labels::LEVEL_WARN,
+            format_args!("log sender not started ({why}); lines are sent as they are logged"),
+        );
+    }
+
+    /// Send what the process's log sender has not sent, after the calling
+    /// thread's held lines, before the process exits (`::log::flush_sender`):
+    /// the exit paths call it, `_start`'s after `main` and
+    /// `std::process::exit`'s, through `sys::stdio::close_all`.
+    pub(crate) fn flush_at_exit() {
+        // SAFETY: `current_ipc_buf` is null or this thread's registered IPC
+        // buffer page (`_start` and the spawn trampoline set it after
+        // registering).
+        unsafe { ::log::flush_sender(current_ipc_buf()) };
+    }
+
+    /// Forget the log sender in a process a restore created
+    /// (docs/checkpoint-restore.md § Restore entry and handle rebinding): its
+    /// thread is not in the new process. The captured sender is left unfreed
+    /// and unused, and `::log::rebind_log` uninstalls its source; a later
+    /// [`send_from_thread`] starts another.
+    // restore: reset
+    pub(crate) fn rebind_log_sender() {
+        SENDER.store(crate::ptr::null_mut(), crate::sync::atomic::Ordering::Release);
+    }
+
     /// Return the cached badged SEND cap on the system log endpoint
     /// (pre-installed at `_start` from `ProcessInfo.log_send_cap`).
     /// Returns `0` when no log cap was seeded for this process (init,
@@ -2820,7 +3036,9 @@ pub mod log {
     /// send again. `true` when the call was answered, and when nothing is
     /// owed: no log cap is installed, or the process does not log at `level`.
     /// A line longer than one message, 512 bytes with its newline, is cut to
-    /// fit it.
+    /// fit it. The line is sent at once, past the thread's `hold` and the
+    /// process's log sender (`send_from_thread`), so it can reach logd before
+    /// lines logged ahead of it.
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     #[must_use]
     pub fn emit_line(level: u64, line: &str) -> bool {

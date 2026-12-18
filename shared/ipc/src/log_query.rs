@@ -646,7 +646,11 @@ pub struct HistoryEntryView<'a>
 {
     /// logd-wide arrival sequence; the resume point after this entry.
     pub seq: u64,
-    /// Receipt time, microseconds since boot.
+    /// The stamp, microseconds since boot: for a sender's line, the time it
+    /// was emitted, as its sender claimed it within `stream_labels::AGE_MASK`
+    /// before its receipt; for a kernel line, the kernel's own time; for an
+    /// [`ORIGIN_PREVIOUS`] entry, the previous boot's clock. History order is
+    /// receipt order, so stamps need not ascend with `seq`.
     pub us: u64,
     /// The serial of the sender's slot, which the slot's [`QUERY_SLOTS`] row
     /// carries with its badge and name.

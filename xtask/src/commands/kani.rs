@@ -752,6 +752,10 @@ pub fn run(ctx: &BuildContext, args: &KaniArgs) -> Result<()>
     {
         return Ok(());
     }
+    // Every process of the run is held to MEMORY_LIMIT_GIB, and the host
+    // admits the run while the limits of the kani runs it holds fit its RAM
+    // (xtask/README.md § Host launch rules).
+    let _host = crate::host_lock::admit_kani(ctx, &args.host, MEMORY_LIMIT_GIB)?;
     let kani_version = check_version(&ctx.root)?;
     let shard = args.shard.as_deref().map(Shard::parse).transpose()?;
     // The key is taken before Kani runs, so it names the inputs verified.

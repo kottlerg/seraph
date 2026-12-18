@@ -2388,8 +2388,10 @@ permissions `.claude/settings.json` grants) and does not run `cargo kani` itself
 sized there, under the limit the command sets, before CI runs it
 ([docs/testing.md](../docs/testing.md#bounded-verification) § Bounded verification).
 
-The command is admitted as a build under the [Host launch rules](#host-launch-rules), `--pin`
-aside, and takes their `--wait-host`, `--host-override` and `--grant` options.
+A run that starts `cargo kani` is admitted as a kani run under the [Host launch
+rules](#host-launch-rules), which bound the kani runs side by side by the host's RAM, and takes
+their `--wait-host`, `--host-override` and `--grant` options. A run refused while another holds the
+host fails at once naming it, or with `--wait-host` waits for it, printing what it waits for.
 
 ---
 
@@ -3444,7 +3446,8 @@ cargo xtask host status
 ```
 
 It prints the lock directory, the 1-minute load average beside each limit, the exclusive grant's
-holder and whether it is a timing grant, each live holder (its pid; a build, or a boot's QEMU
+holder and whether it is a timing grant, the host's RAM and the memory limits the kani runs hold,
+each live holder (its pid; a build, a kani run and its limit, or a boot's QEMU
 count and vCPUs and whether it runs alone or measures timing; the grant it passed; its checkout
 and command line), and the vCPU count of each QEMU running. It changes
 nothing and removes no record.
@@ -3537,15 +3540,25 @@ the boot-option wait, 120 s for `pmemsave`, and 30 s for QEMU to quit.
 
 The worktrees of one checkout share one host. The commands that load it apply its launch rules
 themselves, from `src/host_lock.rs`, before they start: `build`, `clean`, `crypto-vectors`, `fuzz`
-(but `--list`), `kani` (but `--pin` and `--list`), `compare-images` and `test` without a case or a
-cell (the unit tests) as builds (`CliCommand::build_host` in `src/cli.rs` names them); `run`,
-`capture-acpi`, `path-account trace` (but `--reuse`), and `test` with a case or a cell as boots,
-each boot admitted as above (the `shutdown` case admits once for its boots, which it runs one at a
-time). The `signing` case, which compiles its revoking, role-scoped and chain bootloaders before it
-boots, and `path-account trace`, which compiles its plugin, are admitted as a build for each compile
-and then each boot as a boot. A cell's lanes (`test --cell T --lanes N`) start up to N cases side by
-side, each admitting its own boots, so each is a small boot counted with the others, and
-`--wait-host` lets a lane's boot wait for another lane's to end rather than fail.
+(but `--list`), `compare-images` and `test` without a case or a cell (the unit tests) as builds
+(`CliCommand::build_host` in `src/cli.rs` names them); `run`, `capture-acpi`, `path-account trace`
+(but `--reuse`), and `test` with a case or a cell as boots, each boot admitted as above (the
+`shutdown` case admits once for its boots, which it runs one at a time). The `signing` case, which
+compiles its revoking, role-scoped and chain bootloaders before it boots, and `path-account trace`,
+which compiles its plugin, are admitted as a build for each compile and then each boot as a boot. A
+cell's lanes (`test --cell T --lanes N`) start up to N cases side by side, each admitting its own
+boots, so each is a small boot counted with the others, and `--wait-host` lets a lane's boot wait
+for another lane's to end rather than fail. `kani` is admitted as a kani run before it starts `cargo
+kani` (`--pin`, `--plan`, `--list` and an empty selection start none, and are not admitted).
+
+A kani run is a build that holds memory: each of its processes is held to `MEMORY_LIMIT_GIB` (12
+GiB) of address space (§ `cargo xtask kani`). Beside the build rules, it is admitted only while the
+limits of the kani runs that hold the host, with its own, are at most the host's RAM, as the
+`MemTotal` line of `/proc/meminfo` states it; swap is not counted. One kani run is admitted when
+none holds the host, whatever its RAM, and a host that reports no RAM runs one at a time. The bound
+counts each run's limit, the most it can hold, not what it uses, and it bounds kani runs against
+each other only: a boot or a build beside them is neither counted nor refused by them. On a host of
+23 GiB of RAM that is one run at a time; on one of 48 GiB, four.
 
 A boot is small when each QEMU it starts has at most 4 vCPUs and it starts at most 3 side by
 side (`run --runs` starts `min(--parallel, --runs)` per wave). Any other boot needs the host
@@ -3554,6 +3567,7 @@ to itself, and so does a boot started with `--alone` or `--timing`.
 | Command | Admitted when | Load limit (1-minute average, below) |
 |---|---|---|
 | Build | No `--timing` boot runs, and no timing grant is outstanding that it is not under (below) | 32 (`BUILD_LOAD_MAX`) |
+| Kani run | As a build, and the kani runs' `MEMORY_LIMIT_GIB` with its own fit the host's RAM (above) | 32 (`BUILD_LOAD_MAX`) |
 | Small boot | No boot that needs the host to itself runs, no QEMU of more than 4 vCPUs runs, and the QEMUs running plus its own are at most 3 (`SMALL_BOOTS_MAX`) | 16 (`SMALL_BOOT_LOAD_MAX`) |
 | Small boot, `--alone` | No QEMU runs | 16 (`SMALL_BOOT_LOAD_MAX`) |
 | More than 4 vCPUs (`SMALL_BOOT_VCPUS_MAX`), more than 3 QEMUs, or `--timing` | No QEMU runs; for `--timing`, the host keeps time on `tsc` (below) | 10 (`LARGE_BOOT_LOAD_MAX`) |
@@ -3577,9 +3591,11 @@ shares (in `target/xtask/host/` outside a git checkout):
   moment decide one after the other, and the second sees the first's record.
 - `holders/<pid>-<nanos>.json`: one record per admitted command, held under a file lock: a
   build's by the command for as long as it runs, a boot's by the command and by every QEMU it
-  starts, which inherits the descriptor. A build's record counts no QEMU. A record whose lock can
-  be taken belongs to no live process, and the next admission removes it, so a killed command
-  leaves nothing to clean up, and its QEMUs keep the host held while they run.
+  starts, which inherits the descriptor, and a kani run's by the command and by every process it
+  starts, whose CBMC holds memory while it runs. A build's record counts no QEMU, and a kani run's
+  is a build's that states its limit (`kani`). A record whose lock can be taken belongs to no live
+  process, and the next admission removes it, so a killed command leaves nothing to clean up, and
+  its QEMUs, or a kani run's CBMC, keep the host held while they run.
 - `grant.json`: the exclusive grant. `cargo xtask orch grant set` writes it, `orch grant clear`
   (whatever the batch state records) and `orch end` remove it. While it exists, a boot is refused
   unless it passes `--grant <holder>` naming its holder, and the holder's boots still meet the rules

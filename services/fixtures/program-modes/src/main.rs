@@ -26,6 +26,7 @@ mod pipefault;
 mod pipestress;
 mod relay;
 mod relrofault;
+mod senderpanic;
 mod stackoverflow;
 mod threadchurn;
 mod threadstack;
@@ -55,6 +56,11 @@ fn main() -> ExitCode
         Some("heldpanic") =>
         {
             heldpanic::main();
+            ExitCode::SUCCESS
+        }
+        Some("senderpanic") =>
+        {
+            senderpanic::main();
             ExitCode::SUCCESS
         }
         Some("narrow") =>

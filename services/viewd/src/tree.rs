@@ -1081,10 +1081,16 @@ impl NamespaceBackend for Tree<'_>
         {
             return Err(NsError::NotFound);
         }
+        // A call in a launch view is counted against its job once the job
+        // has a process; the walk of the leader's launch to its child's
+        // working directory comes before (`Launches::counts`).
         self.job = match &scope
         {
             Scope::Session(_) => None,
-            Scope::Launch(served) => Some(served.job),
+            Scope::Launch(served) =>
+            {
+                Some(served.job).filter(|&job| self.viewd.launches.counts(job))
+            }
         };
         let viewd = self.viewd;
         let view = &viewd.view;

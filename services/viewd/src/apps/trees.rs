@@ -178,11 +178,15 @@ fn verify(place: &Place) -> Result<(), u64>
         .cap(directory)
         .build();
     let procmgr = startup_info().procmgr_endpoint;
+    // A verification goes first: the jobs threads' manifest reads wait for
+    // it (`crate::PROCMGR_ORDER`).
+    let first = crate::PROCMGR_ORDER.first();
     let start = std::time::Instant::now();
     let reply = viewd_apps::wait_admitted(
         &mut msg,
         // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
         |msg, _| unsafe { ipc::ipc_call(procmgr, msg, ipc_buf) },
+        || false,
         |ms| {
             let _ = syscall::thread_sleep(ms);
         },
@@ -195,6 +199,7 @@ fn verify(place: &Place) -> Result<(), u64>
         || start.elapsed(),
         || None,
     );
+    drop(first);
     // The directory cap is gone whatever the outcome: the request's cap is
     // the one the last attempt sent, or the one the last refusal carried
     // back; one the call moved has a stale handle, whose delete fails, and

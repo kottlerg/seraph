@@ -55,20 +55,23 @@ session paths of the entries to grant, whether to grant the launched entry's own
    created from, by root pin, seal hash and identifier, and its interpreter for an interpreted
    entry. A set row of the session must map each, so the child is an app of the view; a child
    procmgr recorded no identity for is refused `NOT_ADMITTED`.
-3. **Reads the manifest.** The app's `manifest` is read through procmgr's `READ_APP_FILE` under
-   the recorded pin and seal hash, so its bytes are those the verified seal commits, then decoded
-   and checked against the app's seal, read from its store, whose hash must be the set row's
-   (`app_manifest::agree`). procmgr refuses the read `BUSY` while the view service's process
-   tree has no free place among the requests that wait on a sender's server
+3. **Reads the manifest.** The app's `manifest` is read through procmgr's `READ_APP_FILE` under the
+   recorded pin and seal hash, so its bytes are those the verified seal commits, then decoded and
+   checked against the app's seal, read from its store, whose hash must be the set row's
+   (`app_manifest::agree`). procmgr refuses the read `BUSY` while the view service's process tree
+   has no free place among the requests that wait on a sender's server
    ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Requests that
    wait on a sender's server); the view service sends it again after `ipc::procmgr_busy`'s pause,
    for `PROCMGR_BUSY_WAIT_MS` (5 s) at most from the first attempt, or, for a leader's adoption,
-   until `ADOPT_DEADLINE_MS` ends it when that comes first (`viewd_apps::wait_admitted`). The main
-   thread serves nothing meanwhile, and the places the read waits for can be held by requests that
-   wait on this view service, so the wait is bounded, not a promise of admission. A `BUSY` still
-   standing then, a seal that does not match, or a manifest that does not read, decode or agree, or
-   that states no such entry, is refused `MANIFEST_REFUSED` and logged, a `BUSY` with that cause.
-   An entry whose `callers` is `leader` is launched only on a badge carrying `JOB_RIGHT_LEADER`.
+   until `ADOPT_DEADLINE_MS` ends it when that comes first (`viewd_apps::wait_admitted`). The thread
+   serves nothing meanwhile. procmgr serves these requests of the view service one at a time,
+   so a jobs thread's read yields to the others: it is held back, as if refused `BUSY`, while the
+   main thread's read or a seal's verification waits (`viewd_apps::Precedence`). The places the read
+   waits for can be held by requests that wait on this view service, so the wait is bounded, not a
+   promise of admission. A `BUSY` still standing then, a seal that does not match, or a manifest
+   that does not read, decode or agree, or that states no such entry, is refused `MANIFEST_REFUSED`
+   and logged, a `BUSY` with that cause. An entry whose `callers` is `leader` is launched only on a
+   badge carrying `JOB_RIGHT_LEADER`.
 4. **Composes the grant** (§ The grant), and holds the app's groups when its entry declares
    `storage` (§ The launch view's tree). A launch naming a path beyond the job's ceiling ends here:
    it is referred to the leader and answered `PENDING` with a ticket, and nothing is installed

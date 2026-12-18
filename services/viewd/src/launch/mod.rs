@@ -320,6 +320,17 @@ impl Launches
             .map(|view| Arc::clone(&view.served))
     }
 
+    /// Whether the calls in the views of the job `job` are counted against
+    /// it (`viewd_compose::forwards`): once its first process was launched.
+    /// Before, the job holds no process, its first one not yet started
+    /// (`calls::check_child`), so the only call in its view is the view
+    /// service's own walk to that process's working directory, the leader's
+    /// launch's, which is not counted.
+    pub(crate) fn counts(&self, job: u32) -> bool
+    {
+        self.state().jobs.get(&job).is_some_and(|job| job.launched)
+    }
+
     /// Whether `ADOPT_LEADER` was answered already.
     fn adopted(&self) -> bool
     {
@@ -778,7 +789,7 @@ fn adopted(
             let identity = calls::identity(query, procmgr_labels::IDENTITY_OF_APP, ipc_buf)?
                 .ok_or(viewd_errors::NOT_ADMITTED)?;
             let app = admitted_app(viewd, &identity)?;
-            let (manifest, object) = sealed(viewd, app, &identity, ipc_buf)?;
+            let (manifest, object) = sealed(viewd, app, &identity, false, ipc_buf)?;
             let stated = stated(viewd, &manifest, &object, &identity.entry)?;
             Some(owned(viewd, app, stated.declares, &stated.groups)?)
         }
@@ -1158,7 +1169,9 @@ fn launch(
     let caller = caller_of(viewd, admitted.identity(), admitted.rights())?;
     calls::check_child(installer, launcher, ipc_buf)?;
     let (identity, own, interpreter) = launched_app(viewd, launcher, ipc_buf)?;
-    let (manifest, object) = sealed(viewd, own, &identity, ipc_buf)?;
+    // A job's launch is served on a jobs thread, whose read yields to the
+    // leader's and sessiond's on the main thread.
+    let (manifest, object) = sealed(viewd, own, &identity, !caller.leader, ipc_buf)?;
     let stated = stated(viewd, &manifest, &object, &identity.entry)?;
     if stated.callers == Callers::Leader && !caller.leader
     {
@@ -1476,7 +1489,8 @@ fn admitted_is_leader(admitted: &Admitted<'_, ViewOp>) -> bool
 }
 
 /// The manifest of the app at `app` that `identity` records, read from its
-/// store directory, and its seal object.
+/// store directory, a jobs thread's read yielding when `yields`
+/// (`calls::read_manifest`), and its seal object.
 ///
 /// # Errors
 ///
@@ -1487,11 +1501,12 @@ fn sealed(
     viewd: &Viewd,
     app: usize,
     identity: &calls::Identity,
+    yields: bool,
     ipc_buf: *mut u64,
 ) -> Result<(Vec<u8>, Vec<u8>), u64>
 {
     let directory = viewd.app_directory(app).ok_or(viewd_errors::NOT_ADMITTED)?;
-    let manifest = calls::read_manifest(&directory, identity, ipc_buf)?;
+    let manifest = calls::read_manifest(&directory, identity, yields, ipc_buf)?;
     let object = crate::resolve::seal_object(viewd, app).map_err(|code| {
         std::os::seraph::log!(warn: "launch: the app's seal is refused, code {code:#x}");
         if code == viewd_errors::IO_ERROR
@@ -1554,8 +1569,11 @@ fn stated<'a>(
 /// `tag` (`compose::correlator`). A job's launch, `by_job` naming the job,
 /// walks to a working directory that may wait on a server outside the view
 /// service (`crate::tree::may_wait_outside`) only once the jobs threads'
-/// walks admit it (`viewd_compose::forwards::LaunchWalks`); the leader's,
-/// and one under a tmpfs tree's root, is not counted.
+/// walks admit it (`viewd_compose::forwards::LaunchWalks`), and its calls
+/// through forwarded entries are counted against the job; the leader's,
+/// made before the job has a process, is counted in neither
+/// (`Launches::counts`), and one under a tmpfs tree's root waits on no server
+/// outside.
 ///
 /// # Errors
 ///

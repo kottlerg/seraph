@@ -45,8 +45,15 @@ const WEDGED_CHECKED: u64 = 14;
 /// (usertest does not depend on `namespace-protocol`).
 const NS_NOT_FOUND: u64 = 1;
 
-/// How long the wedged volume's server may take to receive both forwards.
-const WEDGED_HELD_WAIT: Duration = Duration::from_secs(20);
+/// How long the wedged volume's server may take to receive both forwards of
+/// the job's first process, and the third, of another job's.
+const WEDGED_HELD_WAIT: Duration = Duration::from_secs(3);
+
+/// How long the view service waits on a forward (`viewd`'s
+/// `CALL_TIMEOUT_MS`): every check made while the forwards are held ends
+/// within it of the first, or the forwards no longer hold what the case
+/// claims.
+const VIEWD_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a leader check made while the forwards are held may take.
 const LEADER_CHECK_LIMIT: Duration = Duration::from_secs(5);
@@ -596,11 +603,11 @@ fn holds_keep(directory: u64) -> Result<(), String>
     Ok(())
 }
 
-/// Receive one call on `receive`, tell `held` it holds it unanswered, and
-/// once `go` is signalled or dropped answer it `NotFound`.
+/// Receive one call on `receive`, tell `held` when it began to hold it
+/// unanswered, and once `go` is signalled or dropped answer it `NotFound`.
 fn hold_forward(
     receive: u64,
-    held: &mpsc::Sender<()>,
+    held: &mpsc::Sender<Instant>,
     go: &mpsc::Receiver<()>,
 ) -> Result<(), String>
 {
@@ -608,7 +615,7 @@ fn hold_forward(
     let msg = unsafe { ipc::ipc_recv_timeout(receive, current_ipc_buf(), CALL_WAIT_MS) }
         .map_err(|e| format!("the wedged server received no forward ({e})"))?;
     delete_caps(&msg);
-    let _ = held.send(());
+    let _ = held.send(Instant::now());
     let _ = go.recv_timeout(Duration::from_secs(60));
     answer(&IpcMessage::new(NS_NOT_FOUND))
 }
@@ -625,13 +632,14 @@ fn leader_bounded(what: &str, check: impl FnOnce() -> Result<(), String>) -> Res
     Ok(())
 }
 
-/// The verdicts of the leader's walk of `/temp` and of its launch of a child
-/// of another job.
-type LeaderChecks = (Result<(), String>, Result<(), String>);
+/// The verdicts of the leader's walk of `/temp`, of its launch of a child
+/// of another job, and of its launch with a working directory on a
+/// forwarded entry once every launch view's forward is held.
+type LeaderChecks = (Result<(), String>, Result<(), String>, Result<(), String>);
 
-/// The leader's checks while the wedged forwards are held: a walk of `/temp`
-/// and the launch of a child of another job run to its exit.
-fn leader_checks(resolver: u64) -> LeaderChecks
+/// The leader's first checks while the wedged forwards are held: a walk of
+/// `/temp` and the launch of a child of another job run to its exit.
+fn leader_checks(resolver: u64) -> (Result<(), String>, Result<(), String>)
 {
     let walk = leader_bounded("the walk of /temp", || {
         namespace_lookup_dir(root_dir_cap(), "temp", 0xFFFF)
@@ -657,16 +665,91 @@ fn leader_checks(resolver: u64) -> LeaderChecks
     (walk, launch)
 }
 
+/// The leader's last check while the wedged forwards are held: once a third
+/// job's walk holds the last forward launch views share (`third_hold`), a
+/// `LAUNCH_VIEW` naming `/files` as the working directory, whose walk is
+/// the view service's own and is not counted; the third job's child seen
+/// to exit 0 once the forwards are answered, after `release` is cleared.
+fn leader_cwd_check(
+    resolver: u64,
+    held: &mpsc::Receiver<Instant>,
+    release: &mut Vec<mpsc::Sender<()>>,
+) -> Result<(), String>
+{
+    let third = third_hold(resolver, held)?;
+    let launched = leader_bounded("the launch with its working directory on /files", || {
+        leader_cwd_launch(resolver)
+    });
+    release.clear();
+    launched.and(exited_clean(third))
+}
+
+/// Hold the last of the forwards launch views share: start, as the first
+/// process of a job of its own granted `/volumes/wedged`, a child of
+/// `test.seraph.asks.volume` that walks `/volumes/wedged/z`, and wait until
+/// the wedged server holds its walk. The child's handle, for the caller to
+/// see exit once the forwards are answered.
+fn third_hold(resolver: u64, held: &mpsc::Receiver<Instant>) -> Result<u64, String>
+{
+    let job = job_of(resolver, &["/volumes/wedged"])?;
+    let started = (|| {
+        let handle = create_app_with(
+            resolver,
+            "test.seraph.asks.volume",
+            &["view", "notfound:/volumes/wedged/z"],
+            None,
+        )?;
+        let launched = paths_of(&["/volumes/wedged"])
+            .and_then(|paths| launch_view(job, (&paths, None), handle))
+            .and_then(|code| expect(code, viewd_errors::SUCCESS))
+            .and_then(|()| call(handle, procmgr_labels::START_PROCESS, "START_PROCESS").map(|_| ()))
+            .and_then(|()| {
+                held.recv_timeout(WEDGED_HELD_WAIT)
+                    .map(|_| ())
+                    .map_err(|_| "the wedged server held no third job's walk".to_string())
+            });
+        match launched
+        {
+            Ok(()) => Ok(handle),
+            Err(reason) =>
+            {
+                destroy(handle);
+                Err(reason)
+            }
+        }
+    })();
+    let _ = syscall::cap_delete(job);
+    started
+}
+
+/// The leader's `LAUNCH_VIEW` of a child of `test.seraph.asks.files`,
+/// granted `/files` with `/files` its working directory, as the first
+/// process of a job of its own, destroyed unstarted: answered `SUCCESS`.
+fn leader_cwd_launch(resolver: u64) -> Result<(), String>
+{
+    let job = job_of(resolver, &["/files"])?;
+    let verdict = create_app_with(resolver, FILES_APP, &["view"], None).and_then(|handle| {
+        let launched = paths_of(&["/files"])
+            .and_then(|paths| launch_view(job, (&paths, Some("/files")), handle))
+            .and_then(|code| expect(code, viewd_errors::SUCCESS));
+        destroy(handle);
+        launched
+    });
+    let _ = syscall::cap_delete(job);
+    verdict
+}
+
 /// Serve the calls of the wedged volume's first process `creator`, until
 /// [`WEDGED_CHECKED`] is answered: the leader's checks' verdicts.
 fn serve_wedged(
     creator: &Creator,
     resolver: u64,
-    held: &mpsc::Receiver<()>,
+    held: &mpsc::Receiver<Instant>,
     release: &mut Vec<mpsc::Sender<()>>,
 ) -> Result<LeaderChecks, String>
 {
     let mut directories = false;
+    let mut first_held = None;
     loop
     {
         // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
@@ -694,8 +777,13 @@ fn serve_wedged(
             {
                 let started = Instant::now();
                 let both = (0..2).try_for_each(|count| {
-                    held.recv_timeout(WEDGED_HELD_WAIT.saturating_sub(started.elapsed()))
-                        .map_err(|_| format!("the wedged server held {count} of the two forwards"))
+                    let at = held
+                        .recv_timeout(WEDGED_HELD_WAIT.saturating_sub(started.elapsed()))
+                        .map_err(|_| {
+                            format!("the wedged server held {count} of the two forwards")
+                        })?;
+                    first_held = Some(first_held.map_or(at, |first: Instant| first.min(at)));
+                    Ok::<(), String>(())
                 });
                 let code = if both.is_ok()
                 {
@@ -713,12 +801,22 @@ fn serve_wedged(
                 // On a thread of their own: a call this thread received is
                 // answered only by this thread, and only while it receives no
                 // other, and the launch the checks make serves its child's.
-                let checks = std::thread::spawn(move || leader_checks(resolver))
+                let (walk, launch) = std::thread::spawn(move || leader_checks(resolver))
                     .join()
                     .map_err(|_| "the leader's checks panicked".to_string())?;
+                let cwd = leader_cwd_check(resolver, held, release);
+                let ended = first_held.map(|first| first.elapsed());
                 release.clear();
                 answer(&IpcMessage::new(procmgr_errors::SUCCESS))?;
-                return Ok(checks);
+                if let Some(ended) = ended.filter(|&ended| ended >= VIEWD_CALL_TIMEOUT)
+                {
+                    return Err(format!(
+                        "the checks ended {ended:?} after the first forward was held, past the \
+                         view service's {VIEWD_CALL_TIMEOUT:?} wait on it: the forwards were no \
+                         longer held"
+                    ));
+                }
+                return Ok((walk, launch, cwd));
             }
             label =>
             {
@@ -730,11 +828,14 @@ fn serve_wedged(
 }
 
 /// A wedged volume's server holds only its job's forwards: the volume
-/// `wedged` is an endpoint whose two receiver threads hold the forwards they
-/// receive unanswered, and the first process of a job granted it
+/// `wedged` is an endpoint whose three receiver threads hold the forwards
+/// they receive unanswered, and the first process of a job granted it
 /// (`program-modes app`'s `wedged`) checks its further walk and launch are
 /// refused. While the forwards are held, the leader's walk of `/temp` and
-/// its launch of a child of another job answer. The count of failed cases.
+/// its launch of a child of another job answer, and, once a third job's walk
+/// holds the last forward launch views share, so does its launch with its
+/// working directory on `/files`; all within the view service's wait on the
+/// first forward. The count of failed cases.
 pub(crate) fn wedged_forwards(resolver: u64, placer: u64) -> usize
 {
     let Some(receive) = std::os::seraph::create_endpoint()
@@ -748,13 +849,17 @@ pub(crate) fn wedged_forwards(resolver: u64, placer: u64) -> usize
     let mut failed = 0usize;
     let (verdict, checks) = wedged_run(resolver, placer, receive);
     let _ = syscall::cap_delete(receive);
-    if let Some((walk, launch)) = checks
+    if let Some((walk, launch, cwd)) = checks
     {
         failed = failed
             .saturating_add(report("volume wedged: the leader walks /temp", walk))
             .saturating_add(report(
                 "volume wedged: the leader launches a child of another job",
                 launch,
+            ))
+            .saturating_add(report(
+                "volume wedged: the leader launches into /files with the forwards all held",
+                cwd,
             ));
     }
     failed.saturating_add(report(
@@ -780,7 +885,8 @@ fn wedged_run(
     let (held_tx, held_rx) = mpsc::channel();
     let mut release = Vec::new();
     let mut threads = Vec::new();
-    for _ in 0..2
+    // The job's first process's two forwards, and the third job's walk.
+    for _ in 0..3
     {
         let (go_tx, go_rx) = mpsc::channel();
         release.push(go_tx);
@@ -810,7 +916,7 @@ fn wedged_run(
 /// and check it exits 0.
 fn wedged_child(
     resolver: u64,
-    held: &mpsc::Receiver<()>,
+    held: &mpsc::Receiver<Instant>,
     release: &mut Vec<mpsc::Sender<()>>,
     checks: &mut Option<LeaderChecks>,
 ) -> Result<(), String>

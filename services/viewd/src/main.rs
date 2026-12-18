@@ -86,6 +86,11 @@ pub(crate) const JOB_THREADS: usize = viewd_compose::forwards::JOB_THREADS;
 // leader's root at once: the main thread and the jobs threads.
 const _: () = assert!(JOB_THREADS < ipc::procmgr_labels::INSTALLS_OPEN_MAX as usize);
 
+/// The order of the view service's requests to procmgr, which serves them
+/// one at a time: a jobs thread's manifest read yields to every other
+/// (`viewd_apps::Precedence`).
+static PROCMGR_ORDER: viewd_apps::Precedence = viewd_apps::Precedence::new();
+
 /// The rights of the leader's root: every right a node of the view can
 /// carry; each entry's own ceiling narrows them.
 const LEADER_RIGHTS: NamespaceRights = NamespaceRights::from_raw(

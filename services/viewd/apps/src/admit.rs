@@ -15,7 +15,15 @@
 //! § Requests that wait on a sender's server). [`wait_admitted`] sends it
 //! again after `ipc::procmgr_busy`'s pause, through that module's loop, for
 //! [`PROCMGR_BUSY_WAIT_MS`] at most.
+//!
+//! procmgr serves the requests of one process tree one at a time, and takes
+//! the view service's threads' in no order of its own, so a [`Precedence`]
+//! orders them: a jobs thread's manifest read is held back, not sent, while
+//! any other of the view service's requests waits (services/viewd/docs/view.md
+//! § Threads). The leader's launch so waits behind the jobs' reads already
+//! in flight, never behind one sent after it.
 
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 
 use ipc::{IpcMessage, procmgr_busy, procmgr_errors};
@@ -29,6 +37,60 @@ use syscall_abi::SyscallError;
 /// within its bound, the verification's read and the tree's store reads
 /// given the other half of it.
 pub const PROCMGR_BUSY_WAIT_MS: u64 = 5_000;
+
+/// The order of the view service's own requests to procmgr: while a request
+/// that goes first waits (a [`First`] is held), every request that yields
+/// is held back.
+#[derive(Debug, Default)]
+pub struct Precedence
+{
+    /// The requests that go first and have not ended.
+    waiting: AtomicUsize,
+}
+
+impl Precedence
+{
+    /// No request waiting.
+    #[must_use]
+    pub const fn new() -> Self
+    {
+        Self {
+            waiting: AtomicUsize::new(0),
+        }
+    }
+
+    /// Hold back the requests that yield until the returned guard drops:
+    /// taken for a request that goes first, for its whole wait.
+    #[must_use]
+    pub fn first(&self) -> First<'_>
+    {
+        self.waiting.fetch_add(1, Ordering::AcqRel);
+        First { order: self }
+    }
+
+    /// Whether a request that yields is held back now.
+    #[must_use]
+    pub fn holds_back(&self) -> bool
+    {
+        self.waiting.load(Ordering::Acquire) != 0
+    }
+}
+
+/// A request that goes first, waiting: [`Precedence::first`].
+#[derive(Debug)]
+pub struct First<'a>
+{
+    /// The order it holds a place in.
+    order: &'a Precedence,
+}
+
+impl Drop for First<'_>
+{
+    fn drop(&mut self)
+    {
+        self.order.waiting.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Why a request to procmgr has no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +114,9 @@ pub enum Unadmitted
 /// to the caller's deadline it is given, read once for that attempt, never
 /// under [`PROCMGR_BUSY_WAIT_MS`]: procmgr refuses a request past its bound
 /// at once, and bounds one it admits itself.
+/// `held_back` says whether the next attempt is held back (a request that
+/// yields, [`Precedence::holds_back`]): one held back is not sent and counts
+/// as a `BUSY` refusal, `msg`'s capabilities kept.
 /// `pause` waits the milliseconds it is given, `release` deletes the
 /// capabilities it is given, `elapsed` reads the time since the first
 /// attempt, and `deadline` the time left to the caller's deadline, `None`
@@ -69,6 +134,7 @@ pub enum Unadmitted
 pub fn wait_admitted(
     msg: &mut IpcMessage,
     mut attempt: impl FnMut(&IpcMessage, Option<Duration>) -> Result<IpcMessage, i64>,
+    held_back: impl Fn() -> bool,
     pause: impl FnMut(u64),
     release: impl FnMut(&[u64]),
     mut elapsed: impl FnMut() -> Duration,
@@ -90,6 +156,19 @@ pub fn wait_admitted(
             if refused && (left == Some(Duration::ZERO) || until == Some(Duration::ZERO))
             {
                 return Err(SyscallError::WouldBlock as i64);
+            }
+            if held_back()
+            {
+                // Not sent: a refusal that carries back the request's own
+                // capabilities, waited out as procmgr's.
+                refused = true;
+                return Ok(msg
+                    .caps()
+                    .iter()
+                    .fold(IpcMessage::builder(procmgr_errors::BUSY), |reply, &cap| {
+                        reply.cap(cap)
+                    })
+                    .build());
             }
             let reply = attempt(msg, until);
             refused = reply
@@ -150,12 +229,24 @@ mod tests
         drive_until(reply, attempt_ms, None)
     }
 
-    /// [`drive`], from a caller whose deadline is `deadline_ms` after the
-    /// first attempt, when it has one.
+    /// [`drive_held`] with no attempt held back.
     fn drive_until(
         reply: impl Fn(u64) -> Result<IpcMessage, i64>,
         attempt_ms: u64,
         deadline_ms: Option<u64>,
+    ) -> Drove
+    {
+        drive_held(reply, attempt_ms, deadline_ms, |_| false)
+    }
+
+    /// [`drive`], from a caller whose deadline is `deadline_ms` after the
+    /// first attempt, when it has one, each attempt held back while `held`
+    /// says so on the clock's milliseconds.
+    fn drive_held(
+        reply: impl Fn(u64) -> Result<IpcMessage, i64>,
+        attempt_ms: u64,
+        deadline_ms: Option<u64>,
+        held: impl Fn(u64) -> bool,
     ) -> Drove
     {
         let mut msg = IpcMessage::builder(7).cap(1).build();
@@ -176,6 +267,7 @@ mod tests
                 attempts += 1;
                 reply(attempts)
             },
+            || held(clock.get()),
             |ms| clock.set(clock.get() + ms),
             |_| (),
             || Duration::from_millis(clock.get()),
@@ -324,6 +416,7 @@ mod tests
                 }
                 Ok(busy(1))
             },
+            || false,
             |_| (),
             |_| (),
             || Duration::ZERO,
@@ -370,5 +463,55 @@ mod tests
             Err(Unadmitted::Failed(SyscallError::InvalidState as i64))
         );
         assert_eq!(d.attempts, 1);
+    }
+
+    // The defect caught: a jobs thread's read sent while the leader's waits,
+    // so the leader's launch is refused MANIFEST_REFUSED behind jobs that
+    // keep procmgr's one place of the view service's tree busy; and a held
+    // back attempt that moves or drops the request's capabilities.
+    #[test]
+    fn a_held_back_attempt_is_not_sent_and_waits_as_busy()
+    {
+        let d = drive_held(
+            |_| Ok(answer(procmgr_errors::SUCCESS)),
+            0,
+            None,
+            |ms| ms < 30,
+        );
+        assert_eq!(d.outcome, Ok(procmgr_errors::SUCCESS));
+        assert_eq!(d.attempts, 1, "a held back attempt was sent");
+        assert_eq!(d.sent, [1]);
+        assert!(
+            d.ended_ms >= 30,
+            "sent at {} ms, while held back",
+            d.ended_ms
+        );
+        let d = drive_held(|_| Ok(answer(procmgr_errors::SUCCESS)), 0, None, |_| true);
+        assert_eq!(d.outcome, Err(Unadmitted::Busy));
+        assert_eq!(d.attempts, 0);
+        assert_eq!(d.ended_ms, PROCMGR_BUSY_WAIT_MS);
+        let d = drive_held(
+            |_| Ok(answer(procmgr_errors::SUCCESS)),
+            0,
+            Some(700),
+            |_| true,
+        );
+        assert_eq!((d.outcome, d.ended_ms), (Err(Unadmitted::Busy), 700));
+    }
+
+    // The defect caught: a request that goes first ending, or a second one
+    // starting, that lets the yielding requests go while one still waits.
+    #[test]
+    fn requests_yield_while_any_first_one_waits()
+    {
+        let order = Precedence::new();
+        assert!(!order.holds_back());
+        let one = order.first();
+        let two = order.first();
+        assert!(order.holds_back());
+        drop(one);
+        assert!(order.holds_back(), "one of two first requests ended");
+        drop(two);
+        assert!(!order.holds_back());
     }
 }

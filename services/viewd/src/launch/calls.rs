@@ -132,9 +132,13 @@ pub(super) fn identity(handle: u64, of: u64, ipc_buf: *mut u64) -> Result<Option
 /// map. A `BUSY` refusal is sent again for `viewd_apps::PROCMGR_BUSY_WAIT_MS`
 /// at most, or to the thread's call deadline when it comes first, and one
 /// still standing then is refused `MANIFEST_REFUSED`, logged as `BUSY`.
+/// A read that `yields`, a jobs thread's, is held back while any other of
+/// the view service's requests to procmgr waits (`crate::PROCMGR_ORDER`);
+/// any other read holds those back for its whole wait.
 pub(super) fn read_manifest(
     directory: &[u8],
     identity: &Identity,
+    yields: bool,
     ipc_buf: *mut u64,
 ) -> Result<Vec<u8>, u64>
 {
@@ -165,11 +169,14 @@ pub(super) fn read_manifest(
     // Each attempt is bounded by the call deadline alone, as read for it by
     // `wait_admitted`.
     let procmgr = startup_info().procmgr_endpoint;
+    let order = &crate::PROCMGR_ORDER;
+    let first = (!yields).then(|| order.first());
     let start = std::time::Instant::now();
     let reply = viewd_apps::wait_admitted(
         &mut msg,
         // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
         |msg, until| unsafe { ipc::ipc_call_within(procmgr, msg, ipc_buf, until) },
+        || yields && order.holds_back(),
         |ms| {
             let _ = syscall::thread_sleep(ms);
         },
@@ -182,6 +189,7 @@ pub(super) fn read_manifest(
     // back; one the call moved has a stale handle, whose delete fails, and
     // one a failed call left here is freed (docs/ipc-design.md § Message
     // Format).
+    drop(first);
     delete_all(msg.caps());
     let reply = match reply
     {

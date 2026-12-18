@@ -27,7 +27,10 @@ view service's. Each launched process is granted a job badge of its own as `view
 same job from its own view. A job badge also resolves a command or an app of the view it names
 (`RESOLVE_COMMAND`, `RESOLVE_APP`), answered with the view service's own trees of the apps, so a
 launched process creates what it launches without a resolver
-([ipc-interface.md](ipc-interface.md) § Resolving on a job badge).
+([ipc-interface.md](ipc-interface.md) § Resolving on a job badge). The leader's badges are minted
+on the request endpoint, whose one receiver serves sessiond and the leader alone, and a launch
+view's on the jobs endpoint, which threads of their own serve, so no job's request holds the
+leader's thread ([view.md](view.md) § Threads).
 
 Every badge the view service hands out is a copy of an original it keeps: one per job, the
 leader's, and one per launch view. Freeing a job or a view revokes its original, so no copy
@@ -52,20 +55,23 @@ session paths of the entries to grant, whether to grant the launched entry's own
    created from, by root pin, seal hash and identifier, and its interpreter for an interpreted
    entry. A set row of the session must map each, so the child is an app of the view; a child
    procmgr recorded no identity for is refused `NOT_ADMITTED`.
-3. **Reads the manifest.** The app's `manifest` is read through procmgr's `READ_APP_FILE` under
-   the recorded pin and seal hash, so its bytes are those the verified seal commits, then decoded
-   and checked against the app's seal, read from its store, whose hash must be the set row's
-   (`app_manifest::agree`). procmgr refuses the read `BUSY` while the view service's process
-   tree has no free place among the requests that wait on a sender's server
+3. **Reads the manifest.** The app's `manifest` is read through procmgr's `READ_APP_FILE` under the
+   recorded pin and seal hash, so its bytes are those the verified seal commits, then decoded and
+   checked against the app's seal, read from its store, whose hash must be the set row's
+   (`app_manifest::agree`). procmgr refuses the read `BUSY` while the view service's process tree
+   has no free place among the requests that wait on a sender's server
    ([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Requests that
    wait on a sender's server); the view service sends it again after `ipc::procmgr_busy`'s pause,
    for `PROCMGR_BUSY_WAIT_MS` (5 s) at most from the first attempt, or, for a leader's adoption,
-   until `ADOPT_DEADLINE_MS` ends it when that comes first (`viewd_apps::wait_admitted`). The main
-   thread serves nothing meanwhile, and the places the read waits for can be held by requests that
-   wait on this view service, so the wait is bounded, not a promise of admission. A `BUSY` still
-   standing then, a seal that does not match, or a manifest that does not read, decode or agree, or
-   that states no such entry, is refused `MANIFEST_REFUSED` and logged, a `BUSY` with that cause.
-   An entry whose `callers` is `leader` is launched only on a badge carrying `JOB_RIGHT_LEADER`.
+   until `ADOPT_DEADLINE_MS` ends it when that comes first (`viewd_apps::wait_admitted`). The thread
+   serves nothing meanwhile. procmgr serves these requests of the view service one at a time,
+   so a jobs thread's read yields to the others: it is held back, as if refused `BUSY`, while the
+   main thread's read or a seal's verification waits (`viewd_apps::Precedence`). The places the read
+   waits for can be held by requests that wait on this view service, so the wait is bounded, not a
+   promise of admission. A `BUSY` still standing then, a seal that does not match, or a manifest
+   that does not read, decode or agree, or that states no such entry, is refused `MANIFEST_REFUSED`
+   and logged, a `BUSY` with that cause. An entry whose `callers` is `leader` is launched only on a
+   badge carrying `JOB_RIGHT_LEADER`.
 4. **Composes the grant** (§ The grant), and holds the app's groups when its entry declares
    `storage` (§ The launch view's tree). A launch naming a path beyond the job's ceiling ends here:
    it is referred to the leader and answered `PENDING` with a ticket, and nothing is installed
@@ -205,9 +211,9 @@ it. A ticket's signal is deleted when the ticket ends (sent first), when its lau
 `TICKET` hands over another, and when its view or job ends (unsent); the leader's when a later
 `REFERRAL_WATCH` replaces it, and with the view service's own capabilities when the session ends.
 
-A `LAUNCH_VIEW` that waited for the leader's answer is not possible: the request endpoint has one
-receiver, the view service's main thread, and the kernel saves no reply capability for a later
-answer, so a waiting launch would hold every request of the session for as long as the leader
+A `LAUNCH_VIEW` that waited for the leader's answer is not possible: the kernel saves no reply
+capability for a later answer, so a waiting launch would hold the thread that received it, one of
+the three that serve every job's requests ([view.md](view.md) § Threads), for as long as the leader
 takes, under the attention screen a person. Polling `TICKET` or `REFERRAL_NEXT` was not taken
 either: at a person's timescale a poll costs a call on each side every interval and adds half an
 interval to each answer, and the system's other waits on a server's event take a Notification
@@ -297,6 +303,9 @@ one lock, held for a lookup or a change, never across a call, and never with the
 | `REFERRAL_TIMEOUT_MS` | 5000 ms a ticket stays pending | the ticket ends timed out |
 | Ticket serials | 2^64 - 1 per session | `LAUNCH_VIEW` refused `REFERRALS_FULL` |
 | Event queue | 256 entries | a post the full queue refuses is dropped |
+| `FORWARDS_PER_JOB` | 2 calls a job's launch views make through forwarded entries at once ([view.md](view.md) § Threads) | the walk answered `OutOfResources` |
+| Launch views' calls | 3 at once, `NAMESPACE_THREADS` (4) less `LEADER_SHARE` (1) | the walk answered `OutOfResources` |
+| Working-directory walks outside the tmpfs trees | 1 a job and 2 in all at once, `JOB_THREADS` (3) less one ([view.md](view.md) § Threads) | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `LIMIT` |
 
 A job whose first process was never launched is never observed, and holds its place until the
 session ends. The event queue holds twice the ends of the processes observed and the jobs held, but

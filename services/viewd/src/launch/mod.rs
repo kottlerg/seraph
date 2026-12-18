@@ -7,11 +7,14 @@
 //!
 //! `JOB_BADGE` starts a job: the leader names the job's ceiling as session
 //! paths, each checked against its view (`viewd_compose::launch::ceiling`),
-//! and receives a job badge, a SEND on the request endpoint of kind
-//! `viewd_labels::JOB` whose identity names the job and the view of its
-//! holder, the session view for the leader's. `LAUNCH_VIEW` on a job badge
-//! composes the view of a child `CREATE_FROM_APP` made: the child's app as
-//! procmgr recorded it, mapped by a set row of the session; its manifest,
+//! and receives a job badge, a SEND of kind `viewd_labels::JOB` whose
+//! identity names the job and the view of its holder, the session view for
+//! the leader's. The leader's badges are minted on the request endpoint, whose
+//! one receiver serves sessiond and the leader alone; a launch view's on the
+//! jobs endpoint, which [`crate::JOB_THREADS`] threads of their own serve, so
+//! no job's request holds a thread the leader's needs. `LAUNCH_VIEW` on a job
+//! badge composes the view of a child `CREATE_FROM_APP` made: the child's app
+//! as procmgr recorded it, mapped by a set row of the session; its manifest,
 //! read under the recorded seal and checked against it; and the session
 //! paths the launcher names, each held by the launcher's view, asked by the
 //! entry and within the job's ceiling, and with `viewd_labels::LAUNCH_ASKS`
@@ -76,6 +79,7 @@ use ipc::gate::Admitted;
 use ipc::viewd_labels::{self as vl, ViewOp};
 use ipc::{IpcMessage, procmgr_labels, viewd_errors};
 use objsig::app::seal::{Callers, Seal};
+use viewd_compose::forwards::LaunchWalks;
 use viewd_compose::launch::{
     self as compose, Access, CwdRefusal, Ends, Entry, Freed, Grant, Groups, Holdings, Joined,
     Launched, LaunchedBy, Launcher, Lifetime, Own, Posted, Refusal,
@@ -137,6 +141,9 @@ pub(crate) struct Served
     pub(crate) owned: Owned,
     /// Its job's `/scratch`.
     pub(crate) scratch: JobScratch,
+    /// Its job's serial, which its calls through forwarded entries are
+    /// counted against (`viewd_compose::forwards`).
+    pub(crate) job: u32,
 }
 
 /// What a view holds of its own app: `/self`, and, as its entry declares,
@@ -218,6 +225,14 @@ pub(crate) struct Launches
     events: OnceLock<u64>,
     /// What `ADOPT_LEADER` handed over, once it did.
     adopted: OnceLock<Adopted>,
+    /// The jobs endpoint a launch view's job badge is minted on, once its
+    /// threads serve it.
+    jobs: OnceLock<u64>,
+    /// The jobs threads' walks to a child's working directory in flight
+    /// (`viewd_compose::forwards::LaunchWalks`). Its own lock, held for an
+    /// admission or a release and never across a call, and never with the
+    /// other.
+    walks: Mutex<LaunchWalks>,
     /// The groups the session's views hold. Its own lock, held for a lookup
     /// or a change and never across a call, and never with the other.
     groups: Mutex<Groups>,
@@ -251,6 +266,8 @@ impl Launches
             }),
             events: OnceLock::new(),
             adopted: OnceLock::new(),
+            jobs: OnceLock::new(),
+            walks: Mutex::new(LaunchWalks::new()),
             groups: Mutex::new(Groups::new()),
         }
     }
@@ -301,6 +318,17 @@ impl Launches
             .views
             .get(&serial)
             .map(|view| Arc::clone(&view.served))
+    }
+
+    /// Whether the calls in the views of the job `job` are counted against
+    /// it (`viewd_compose::forwards`): once its first process was launched.
+    /// Before, the job holds no process, its first one not yet started
+    /// (`calls::check_child`), so the only call in its view is the view
+    /// service's own walk to that process's working directory, the leader's
+    /// launch's, which is not counted.
+    pub(crate) fn counts(&self, job: u32) -> bool
+    {
+        self.state().jobs.get(&job).is_some_and(|job| job.launched)
     }
 
     /// Whether `ADOPT_LEADER` was answered already.
@@ -368,17 +396,49 @@ impl Launches
             .ok_or(viewd_errors::STALE_JOB)
     }
 
+    /// Run `walk`, the walk to a child's working directory, for a launch of
+    /// the job `by_job` names once the jobs threads' walks admit it, or for
+    /// the leader's, `None`, at once: its outcome, or `None` when it was not
+    /// admitted and not run.
+    fn walk_cwd<T>(&self, by_job: Option<u32>, walk: impl FnOnce() -> T) -> Option<T>
+    {
+        let Some(job) = by_job
+        else
+        {
+            return Some(walk());
+        };
+        let admitted = self
+            .walks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .admit(job)
+            .ok()?;
+        let walked = walk();
+        self.walks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .release(admitted);
+        Some(walked)
+    }
+
+    /// Mint every later launch view's job badge on `jobs`, the jobs
+    /// endpoint, whose threads serve it.
+    pub(crate) fn serve_jobs_on(&self, jobs: u64)
+    {
+        let _ = self.jobs.set(jobs);
+    }
+
     /// Hold the launch view `served` in the job `job`, freed at `ends`: its
     /// serial and a copy of the job badge its process is granted, minted on
-    /// `request`.
-    fn make_view(
-        &self,
-        request: u64,
-        job: u32,
-        served: Served,
-        ends: Ends,
-    ) -> Result<(u32, u64), u64>
+    /// the jobs endpoint.
+    ///
+    /// # Errors
+    ///
+    /// `LIMIT` past a bound, and `OUT_OF_MEMORY` when the badge cannot be
+    /// minted or no jobs endpoint is served.
+    fn make_view(&self, job: u32, served: Served, ends: Ends) -> Result<(u32, u64), u64>
     {
+        let jobs = *self.jobs.get().ok_or(viewd_errors::OUT_OF_MEMORY)?;
         let mut state = self.state();
         let serial = state.next_view;
         if state.views.len() >= LAUNCH_VIEWS_MAX
@@ -387,7 +447,7 @@ impl Launches
         {
             return Err(viewd_errors::LIMIT);
         }
-        let (badge, copy) = mint(request, vl::JOB_RIGHT_LAUNCH, job, serial)?;
+        let (badge, copy) = mint(jobs, vl::JOB_RIGHT_LAUNCH, job, serial)?;
         state.next_view = serial.saturating_add(1);
         state.views.insert(
             serial,
@@ -578,12 +638,12 @@ impl Launches
 }
 
 /// Mint an original of the job badge of `rights` naming the job `job` and
-/// the view `view` on `request`, and a copy of it to hand out.
-fn mint(request: u64, rights: ipc::badge::Rights, job: u32, view: u32) -> Result<(u64, u64), u64>
+/// the view `view` on `endpoint`, and a copy of it to hand out.
+fn mint(endpoint: u64, rights: ipc::badge::Rights, job: u32, view: u32) -> Result<(u64, u64), u64>
 {
     let identity = (u64::from(job) << SERIAL_BITS) | u64::from(view);
     let badge = Badge::new(vl::JOB, rights, identity).ok_or(viewd_errors::LIMIT)?;
-    let original = syscall::cap_derive_badge(request, syscall::RIGHTS_EP_SEND_GRANT, badge.raw())
+    let original = syscall::cap_derive_badge(endpoint, syscall::RIGHTS_EP_SEND_GRANT, badge.raw())
         .map_err(|_| viewd_errors::OUT_OF_MEMORY)?;
     let Ok(copy) = syscall::cap_derive(original, syscall::RIGHTS_EP_SEND_GRANT)
     else
@@ -729,7 +789,7 @@ fn adopted(
             let identity = calls::identity(query, procmgr_labels::IDENTITY_OF_APP, ipc_buf)?
                 .ok_or(viewd_errors::NOT_ADMITTED)?;
             let app = admitted_app(viewd, &identity)?;
-            let (manifest, object) = sealed(viewd, app, &identity, ipc_buf)?;
+            let (manifest, object) = sealed(viewd, app, &identity, calls::Order::First, ipc_buf)?;
             let stated = stated(viewd, &manifest, &object, &identity.entry)?;
             Some(owned(viewd, app, stated.declares, &stated.groups)?)
         }
@@ -774,9 +834,9 @@ pub(crate) enum Outcome
 }
 
 /// Answer the `LAUNCH_VIEW` `admitted` on `viewd`'s view: compose the
-/// child's launch view and install it, its job badge minted on `request`,
-/// or refer the launch to the leader. The launcher handle the request
-/// carries is deleted.
+/// child's launch view and install it, its job badge minted on the jobs
+/// endpoint, or refer the launch to the leader. The launcher handle the
+/// request carries is deleted.
 ///
 /// # Errors
 ///
@@ -784,12 +844,11 @@ pub(crate) enum Outcome
 pub(crate) fn launch_view(
     viewd: &Viewd,
     admitted: &Admitted<'_, ViewOp>,
-    request: u64,
     ipc_buf: *mut u64,
 ) -> Result<Outcome, u64>
 {
     let launcher = admitted.caps().first().copied().unwrap_or(0);
-    let outcome = launch(viewd, admitted, (request, launcher), ipc_buf);
+    let outcome = launch(viewd, admitted, launcher, ipc_buf);
     let _ = syscall::cap_delete(launcher);
     outcome
 }
@@ -852,7 +911,7 @@ fn inherit(
             job_badge,
             app,
         ),
-        cwd,
+        (cwd, Some(job)),
         ipc_buf,
     )
     .map_err(|failed| {
@@ -1090,12 +1149,11 @@ fn launched_app(
     Ok((identity, own, interpreter))
 }
 
-/// The launch of `launcher`'s child on the job badge `admitted` carries,
-/// its badges minted on `request`.
+/// The launch of `launcher`'s child on the job badge `admitted` carries.
 fn launch(
     viewd: &Viewd,
     admitted: &Admitted<'_, ViewOp>,
-    (request, launcher): (u64, u64),
+    launcher: u64,
     ipc_buf: *mut u64,
 ) -> Result<Outcome, u64>
 {
@@ -1111,7 +1169,17 @@ fn launch(
     let caller = caller_of(viewd, admitted.identity(), admitted.rights())?;
     calls::check_child(installer, launcher, ipc_buf)?;
     let (identity, own, interpreter) = launched_app(viewd, launcher, ipc_buf)?;
-    let (manifest, object) = sealed(viewd, own, &identity, ipc_buf)?;
+    // A job's launch is served on a jobs thread, whose read yields to the
+    // leader's and sessiond's on the main thread.
+    let order = if caller.leader
+    {
+        calls::Order::First
+    }
+    else
+    {
+        calls::Order::Yields
+    };
+    let (manifest, object) = sealed(viewd, own, &identity, order, ipc_buf)?;
     let stated = stated(viewd, &manifest, &object, &identity.entry)?;
     if stated.callers == Callers::Leader && !caller.leader
     {
@@ -1161,8 +1229,9 @@ fn launch(
         apps,
         owned,
         scratch: records.scratch(caller.job)?,
+        job: caller.job,
     };
-    let (serial, job_badge) = records.make_view(request, caller.job, served, ends)?;
+    let (serial, job_badge) = records.make_view(caller.job, served, ends)?;
     let outcome = install(
         viewd,
         (installer, launcher),
@@ -1172,7 +1241,7 @@ fn launch(
             job_badge,
             own,
         ),
-        cwd,
+        (cwd, (!first).then_some(caller.job)),
         ipc_buf,
     );
     match outcome
@@ -1428,7 +1497,8 @@ fn admitted_is_leader(admitted: &Admitted<'_, ViewOp>) -> bool
 }
 
 /// The manifest of the app at `app` that `identity` records, read from its
-/// store directory, and its seal object.
+/// store directory in the order `order` (`calls::read_manifest`), and its
+/// seal object.
 ///
 /// # Errors
 ///
@@ -1439,11 +1509,12 @@ fn sealed(
     viewd: &Viewd,
     app: usize,
     identity: &calls::Identity,
+    order: calls::Order,
     ipc_buf: *mut u64,
 ) -> Result<(Vec<u8>, Vec<u8>), u64>
 {
     let directory = viewd.app_directory(app).ok_or(viewd_errors::NOT_ADMITTED)?;
-    let manifest = calls::read_manifest(&directory, identity, ipc_buf)?;
+    let manifest = calls::read_manifest(&directory, identity, order, ipc_buf)?;
     let object = crate::resolve::seal_object(viewd, app).map_err(|code| {
         std::os::seraph::log!(warn: "launch: the app's seal is refused, code {code:#x}");
         if code == viewd_errors::IO_ERROR
@@ -1503,18 +1574,25 @@ fn stated<'a>(
 /// `installer`, granting it `job_badge`: its root the view's, its bundle the
 /// tree of the app `own`, its working directory the directory at `cwd`
 /// below the view's root when it names one, and its end posted under
-/// `tag` (`compose::correlator`).
+/// `tag` (`compose::correlator`). A job's launch, `by_job` naming the job,
+/// walks to a working directory that may wait on a server outside the view
+/// service (`crate::tree::may_wait_outside`) only once the jobs threads'
+/// walks admit it (`viewd_compose::forwards::LaunchWalks`), and its calls
+/// through forwarded entries are counted against the job; the leader's,
+/// made before the job has a process, is counted in neither
+/// (`Launches::counts`), and one under a tmpfs tree's root waits on no server
+/// outside.
 ///
 /// # Errors
 ///
-/// `CWD_ABSENT` for a working directory the view does not hold, `IO_ERROR`
-/// when its walk fails, and those of `calls::install`, each with whether
-/// the child's observer was bound.
+/// `CWD_ABSENT` for a working directory the view does not hold, `LIMIT`
+/// when its walk is not admitted, `IO_ERROR` when it fails, and those of
+/// `calls::install`, each with whether the child's observer was bound.
 fn install(
     viewd: &Viewd,
     (installer, launcher): (u64, u64),
     (serial, tag, job_badge, own): (u32, u64, u64, usize),
-    cwd: Option<&[u8]>,
+    (cwd, by_job): (Option<&[u8]>, Option<u32>),
     ipc_buf: *mut u64,
 ) -> Result<(), calls::Failed>
 {
@@ -1556,14 +1634,18 @@ fn install(
             Some(cap) => Some(cap),
             None => return Err(fail(&staged, viewd_errors::OUT_OF_MEMORY)),
         },
-        Some(path) => match crate::walk::directory(root, path, crate::LEADER_RIGHTS, ipc_buf)
+        Some(path) => match viewd.launches().walk_cwd(
+            by_job.filter(|_| crate::tree::may_wait_outside(path)),
+            || crate::walk::directory(root, path, crate::LEADER_RIGHTS, ipc_buf),
+        )
         {
-            Ok(cap) => Some(cap),
-            Err(crate::walk::Unreached::Absent) =>
+            Some(Ok(cap)) => Some(cap),
+            None => return Err(fail(&staged, viewd_errors::LIMIT)),
+            Some(Err(crate::walk::Unreached::Absent)) =>
             {
                 return Err(fail(&staged, viewd_errors::CWD_ABSENT));
             }
-            Err(crate::walk::Unreached::Failed) =>
+            Some(Err(crate::walk::Unreached::Failed)) =>
             {
                 return Err(fail(&staged, viewd_errors::IO_ERROR));
             }

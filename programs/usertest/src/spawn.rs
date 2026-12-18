@@ -13,7 +13,8 @@
 use crate::launch::{Launch, succeeds};
 use crate::report;
 
-/// The app any caller may launch, which asks nothing.
+/// The app any caller may launch, which asks only `volume:wedged`, a
+/// volume no spawner here holds.
 const NESTED: &str = "test.seraph.nested";
 
 /// The launches whose child checks its variables and spawns, in order.

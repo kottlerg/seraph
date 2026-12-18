@@ -224,21 +224,21 @@ composes the ktest harness's bundle), every regular file under a data tree (`DAT
 pack first writes `root.pin`, the pin of the root its signing key chains to), under its install
 path with the data role, which procmgr's verified read accepts, and the role of its bundle
 entry when a bundle list names it, every regular file of a configuration directory (`CONFIG_TREES`
-in `src/signing/mod.rs`: `system/config/svcmgr/services/`, whose files are `.svc` recipes, and
-`system/config/devmgr/classes/`, whose files are `.class` files) under its install path in the
-configuration role, the directory's `index`, which the pack writes from the files the directory
+in `src/signing/mod.rs`: `system/config/svcmgr/services/`, whose files are `.svc` recipes,
+`system/config/devmgr/classes/`, whose files are `.class` files, `system/config/profiles/` and
+`system/config/grants/`, whose files are `.profile` and `.grants` files) under its install path in
+the configuration role, the directory's `index`, which the pack writes from the files the directory
 holds and signs in the configuration role under `<dir>/index` (a subdirectory or a file of another
 suffix in those directories fails the pack), the drivers directories' index (`DRIVER_TREES` in
 `src/signing/mod.rs`: `system/services/drivers/` and `system/tests/drivers/`), which the pack writes
 from the driver images the directory holds that the image it composes holds (`test-dma` and
 `system/tests/drivers/` only in a services-layer image or a test image), naming each with the
 SHA-512 of its signed body, and signs in the configuration role under `<dir>/index` (a subdirectory
-or a file that is not an ELF
-image fails the pack), and every other file a bundle list names, the configuration files installed
-under `/system/config/` (the configuration role, in which the bootloader verifies a bundle entry
-under `/system/config/`, a platform table excepted, and the boot-time policy in boot-configuration
-too). A pack refuses a bundle whose list does not
-name the boot-time policy `/system/config/boot/policy.conf`, or whose policy
+or a file that is not an ELF image fails the pack), and every other file a bundle list names, the
+configuration files installed under `/system/config/` (the configuration role, in which the
+bootloader verifies a bundle entry under `/system/config/`, a platform table excepted, and the
+boot-time policy in boot-configuration too). A pack refuses a bundle whose list does not name the
+boot-time policy `/system/config/boot/policy.conf`, or whose policy
 [`shared/boot-policy`](../shared/boot-policy/README.md) refuses. A pack signs for the harness
 recorded in `sysroot/.harness` ([docs/build-system.md](../docs/build-system.md) § Build Output: the
 Sysroot), then composes the ESP (`src/esp.rs`): it copies the installed bootloader and kernel to the

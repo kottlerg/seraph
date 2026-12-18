@@ -20,7 +20,9 @@ end revokes every capability minted on them
 - **The request endpoint.** sessiond's `INIT` names the session's sets, the profile's view flags,
   the charge-only handles of the session-scratch node and the jobs node, the owner root, and, where
   image policy admits the machine's provisioning statement and the profile's `trust` rule names the
-  machine scope, a verified-index handle on it with the machine-set mark; the view service makes its
+  machine scope, a verified-index handle on it with the machine-set mark, and the profile's name and
+  the digest of its image grants sessiond took; the view service reads and takes those grants
+  ([docs/launch.md](docs/launch.md#the-rules) § The rules), makes its
   in-memory trees, reads and composes the sets, the machine set last, each row only under a root the
   session's process tree holds (procmgr's
   `QUERY_ROOT`), and answers with the leader's root, a node cap on the root of the view, which

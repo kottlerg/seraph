@@ -107,7 +107,6 @@ part makes so.
 | Part | Issue |
 |---|---|
 | usertest and its testers as apps, and the end of the interim views | [#2151](https://github.com/kottlerg/seraph/issues/2151) |
-| The test profile's image grants under the default ask rules | [#2155](https://github.com/kottlerg/seraph/issues/2155) |
 | svctest's server-session fixture app | [#2157](https://github.com/kottlerg/seraph/issues/2157) |
 
 A harness reaches an app the way the system runs one: created from a set through
@@ -147,12 +146,13 @@ images and the layer rules above are unchanged.
   launch refusals, by svctest on a second test set and
   by usertest on the test apps. A refusal no boot can reach is a host test, and the
   PR that adds it says so ([coding-standards.md](coding-standards.md#d-testing-invariants) § D).
-- **Parsers.** The image inputs the model stages, the services layer's profiles and image policy and
-  the test profile with its image grants, are decoded by sessiond's image-profile, image-policy and
-  image-grants decoders, `services/sessiond/config`, which meet the parser rule (§ Fuzzing) with
-  the `sessiond-config` fuzz target. The test profile's `seeds` and `on_exit` keys (§ Test-image
-  exception below) are part of the image-profile grammar, covered by that decoder's property,
-  seeds, replay test, fuzz target and proof harnesses. The model adds no parser of its own.
+- **Parsers.** The image inputs the model stages, the services layer's profiles, image grants and
+  image policy and the test profile with its image grants, are decoded by sessiond's image-profile,
+  image-policy and image-grants decoders, `services/sessiond/config`, which meet the parser rule (§
+  Fuzzing) with the `sessiond-config` fuzz target. The test profile's `seeds` and `on_exit` keys (§
+  Test-image exception below) are part of the image-profile grammar, covered by that decoder's
+  property, seeds, replay test, fuzz target and proof harnesses. The model adds no parser of its
+  own.
 - **The services layer.** svctest and ubench stay services svcmgr launches from their recipes, never
   in a session. svctest's procmgr phases launch the services layer's fixture apps from its test sets
   through `CREATE_FROM_APP`, from their store directories, and from the view service's trees of a
@@ -178,7 +178,9 @@ images and the layer rules above are unchanged.
   image that holds it, and xtask recognises the usertest image by sessiond's usertest-image recipe
   and the test profile. As the leader, usertest runs each tester as a program by path, and launches
   test apps through its job badge, `CREATE_FROM_APP` and `LAUNCH_VIEW`, and checks the refusals a
-  boot reaches ([programs/usertest/README.md](../programs/usertest/README.md) § Launch views).
+  boot reaches ([programs/usertest/README.md](../programs/usertest/README.md) § Launch views). The
+  test profile's image grants grant the test apps whose checks name an ask the default rules leave
+  to consent, so those launches are granted, not referred.
   Before its testers, usertest checks the session view: `/apps` lists exactly the `APPS` of its plan
   file, the apps of the test profile's sets, the library app's files read under `/apps` as sealed,
   and each broken copy's broken file refused or absent (`APP_FILES`), `/settings` lists `common` and
@@ -193,7 +195,7 @@ images and the layer rules above are unchanged.
   read-only view of `/system`; from #2151 the `shell` tester writes its fixture into its job's
   `/scratch` instead. From #2151 usertest and every tester are apps: usertest leads the session as
   one, and each tester runs in the launch view the view service composes for it, with what its
-  manifest asks and the test profile's image grants allow (#2155). usertest keeps the reporting
+  manifest asks and the test profile's image grants allow. usertest keeps the reporting
   marker, and each tester the contract of § Per-program tester protocol.
 
 #### Test-image exception
@@ -471,12 +473,13 @@ Under `/system/tests/apps/` are the test sets and their stores, each store a dir
 set named as the set without `.set`: the services layer's `fixtures.set` and `composition.set`,
 and under `/system/tests/apps/programs/` the programs layer's `usertest.set`
 (§ Harnesses in sessions). usertest's plan file is
-`/system/tests/usertest.conf`. The services layer's profiles and image policy, kept under
-`system/config/sessiond/tests/` and staged over the image's, are test features, present only in the
-image their harness stages. The test profile (`system/config/sessiond/usertest/usertest.profile`,
-staged into `/system/config/profiles/`) and sessiond's usertest-image recipe
-(`tests/usertest/sessiond.svc`) are test features too, each present only in the image its harness
-stages. `test.txt`, the fixture svctest and the `shell` tester share, is
+`/system/tests/usertest.conf`. The services layer's profiles, image grants and image policy, kept
+under `system/config/sessiond/tests/` and staged over the image's, are test features, present only
+in the image their harness stages. The test profile
+(`system/config/sessiond/usertest/usertest.profile`, staged into `/system/config/profiles/`), its
+image grants (`usertest.grants` beside it, staged into `/system/config/grants/`) and sessiond's
+usertest-image recipe (`tests/usertest/sessiond.svc`) are test features too, each present only in
+the image its harness stages. `test.txt`, the fixture svctest and the `shell` tester share, is
 `/system/tests/data/test.txt`. No tester names `/data`: the command-line testers make their fixture
 directories under `/files/usertest`, in the test session's owner storage. From #2151 usertest and
 the testers are test apps of the programs layer's test sets; the `leader` fixture, `stdiotest` and
@@ -622,7 +625,8 @@ The usertest boot stages no crashd test recipe and runs no faulting fixture. Its
 under `/system/tests/programs/`, `hello`, `shell`, `log` and one per command-line tool
 ([programs/README.md](../programs/README.md)); `mkdisk --usertest` stages it (sessiond's
 usertest-image recipe over `services/sessiond.svc`, pwrmgr's and acpid's test recipes, the
-terminal's recipe removed, and the test profile into `/system/config/profiles/`), and it is booted
+terminal's recipe removed, the test profile into `/system/config/profiles/` and its image grants
+into `/system/config/grants/`), and it is booted
 with `--crash-reports none`:
 
 ```sh

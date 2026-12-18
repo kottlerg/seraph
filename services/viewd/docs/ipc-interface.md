@@ -92,10 +92,11 @@ succeeded is refused `ALREADY_INIT`; one that failed leaves the view service uni
 
 | Word | Content |
 |---|---|
-| `data[0]` | The view flags: `VIEW_SYSTEM` (bit 0) adds a read-only `/system`, `VIEW_PROGRAMS` (bit 1) a read-only `/programs`, `VIEW_OWNER_IN_MEMORY` (bit 2) keeps the owner storage in memory, in the view's owner tree, `VIEW_MACHINE_SET` (bit 3) carries the machine set |
+| `data[0]` | The view flags: `VIEW_SYSTEM` (bit 0) adds a read-only `/system`, `VIEW_PROGRAMS` (bit 1) a read-only `/programs`, `VIEW_OWNER_IN_MEMORY` (bit 2) keeps the owner storage in memory, in the view's owner tree, `VIEW_MACHINE_SET` (bit 3) carries the machine set, `VIEW_GRANTS` (bit 4) names the session's image grants |
 | `data[1]` | The number of sets, at most `SETS_MAX` (4) |
 | `data[2]` | With `VIEW_MACHINE_SET` only: the machine-set mark, the highest machine-set `sequence` a view service reported this boot |
 | next words | One name block per set, in the profile's order: a word holding the path's length, 1 to `SET_PATH_MAX` (64) bytes, then the path's bytes, zero-padded to a whole word |
+| next words | With `VIEW_GRANTS` only: a name block of the session's profile's name, 1 to `PROFILE_NAME_MAX` (64) bytes, then `GRANTS_DIGEST_WORDS` (8) words, the SHA-512 of the body of the profile's image grants that sessiond accepted under the grants directory's index |
 | `caps[0]` | A charge-only handle to the session-scratch node, which `/temp`, `/runtime` and in-memory owner storage are charged to |
 | `caps[1]` | A charge-only handle to the jobs node, which `/scratch` is charged to |
 | `caps[2]` | The owner root, when the session holds owner storage on disk; none otherwise, and none with `VIEW_OWNER_IN_MEMORY` |
@@ -110,6 +111,13 @@ composes the set after the profile's sets unless its `sequence` is below the mar
 refused, below the mark or one that cannot be read, does not verify or does not parse, is logged and
 fails nothing ([docs/view.md](view.md) § Composition).
 
+With `VIEW_GRANTS`, the view service reads `/system/config/grants/<profile>.grants` through
+procmgr's `READ_VERIFIED` in the configuration role, and takes it for the session's launches only
+when its body's SHA-512 is the one `INIT` names and it decodes; a file refused so, or a name that is
+no label, is logged and fails nothing, and the session's launches apply the default rules alone
+([launch.md](launch.md#the-rules) § The rules). The view service trusts sessiond for the name and
+the digest alone: the file is read, verified and decoded here.
+
 Reply `SUCCESS`: `data[0]` the apps `/apps` lists, `data[1]` the names `/commands` lists, `data[2]`
 the set rows the composition refused, those of a root the session's process tree does not hold
 among them (procmgr's `QUERY_ROOT`, [docs/view.md](view.md) § Composition), each logged;
@@ -122,7 +130,7 @@ has composed the view.
 
 | Code | Meaning |
 |---|---|
-| `INVALID_ARGUMENT` | A flag outside `VIEW_FLAGS`, an owner root with `VIEW_OWNER_IN_MEMORY`, fewer than two caps, `VIEW_MACHINE_SET` without a handle or a fourth cap without it, `VIEW_MACHINE_SET` without `data[2]`, more than `SETS_MAX` sets, a name block that does not read, a word after the last block, or a path that is not a set's install path |
+| `INVALID_ARGUMENT` | A flag outside `VIEW_FLAGS`, an owner root with `VIEW_OWNER_IN_MEMORY`, fewer than two caps, `VIEW_MACHINE_SET` without a handle or a fourth cap without it, `VIEW_MACHINE_SET` without `data[2]`, more than `SETS_MAX` sets, a name block that does not read, `VIEW_GRANTS` without the profile's name block and its digest, a word after the last block or the digest, or a path that is not a set's install path |
 | `ALREADY_INIT` | The view is composed already |
 | `SET_REFUSED` | A set, or one of its sub-listings, cannot be read, does not verify or does not parse; logged |
 | `OUT_OF_MEMORY` | The in-memory trees cannot be made, their thread started, or the leader's root or the in-memory owner root minted |

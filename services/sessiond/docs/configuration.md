@@ -154,16 +154,22 @@ started, and spends no restart of its own on the wait.
 | `machine-config` | `admit`, then pins, 1 to `procmgr_labels::INDEX_ADMIT_MAX` (4) | no line: sessiond opens no provisioning statement | the roots a provisioning statement may be signed under ([Session Supervision](../../../docs/session-supervision.md#the-machine-scope) § The machine scope) |
 | `machine-config.trust` | decimal, at most `procmgr_labels::TRUST_COUNT_MAX` (16) | `0` | the most trust files the statement's machine trust directory may hold |
 | `owner-trust.trust` | decimal, at most `procmgr_labels::TRUST_COUNT_MAX` (16) | `0` | the most trust files an owner's trust directory may hold, passed to procmgr with the statement ([Signing](../../../docs/signing.md#scopes) § Scopes) |
+| `machine-config.sections` | names among `grants`, `profiles` and `spaces` | no line: none | the sections of its own a provisioning statement may set, beside its trust directory and set, which `machine-config` and the counts bound |
+| `machine-config.profile-fields` | names among the keys of § Image profiles but `seeds` | no line: none | the keys a machine profile of a provisioning statement may set |
 
 The `<id>` of `interface.<id>` and `recovery.<id>` and the `<profile>` of `rank.<profile>` and
 `clients.<profile>` are names, refused at the line when they are not. The lines of each prefix are
 strictly ascending by that name, so a policy states each binding, rank and admission once, in one
 order: a line of a prefix whose name is not above the one before it of its prefix is refused at
-the line, and a second `shutdown_grace_max`, `machine-config`, `machine-config.trust` or
-`owner-trust.trust` is too. `machine-config`'s pins are strictly ascending, so each is named once;
-a pin out of that order is refused at the line. A `machine-config.trust` or `owner-trust.trust`
-line with no `machine-config` line is refused at line 0, since it counts the trust files of no
-statement. A `clients.<profile>` line that lists `<profile>` is refused at the line.
+the line, and a second `shutdown_grace_max`, `machine-config`, `machine-config.trust`,
+`owner-trust.trust`, `machine-config.sections` or `machine-config.profile-fields` is too.
+`machine-config`'s pins, and the names of each `machine-config.` list, are strictly ascending, so
+each is named once; one out of that order is refused at the line, and so is a list naming none or
+a name it does not admit. `seeds` is a test image's key, never a machine profile's. A
+`machine-config.trust`, `owner-trust.trust`, `machine-config.sections` or
+`machine-config.profile-fields` line with no `machine-config` line is refused at line 0
+(`WithoutAdmit`), since it bounds no statement. A `clients.<profile>` line that lists `<profile>` is
+refused at the line.
 
 An image profile's owner is derived from the profile, so two image profiles never share one, and
 an image profile's endpoints serve a client of another image profile only when a
@@ -182,6 +188,13 @@ counts. It refuses a profile that a `recovery.<id>` line names and that uses own
 (`persist = owner`, the default): sessiond opens a recovery console only while no mount is at
 `/data/owners`, when such a session cannot start. A recovery console need not be bound by an
 `interface.<id>` line: the interface opens it only in another profile's place.
+
+Image policy's grants ceiling is `/system/config/sessiond/machine.grants`
+(`sessiond_config::MACHINE_GRANTS_PATH`), one file in the format of § Image grants: the most a
+machine grant may give each app and entry. sessiond reads it as it reads image policy, through
+procmgr's verified read alone, and refuses, and logs, one that does not decode; an image with no
+such file has an empty ceiling, so a machine grant gives no ask. Applying the ceiling, the
+sections and the profile fields to a provisioning statement is design intent (#2156).
 
 ### Image grants
 
@@ -210,7 +223,10 @@ once, in one order. Beside the refusals of the format, image grants are refused:
 - for a line whose identifier and entry are not above the line's before it, at that line.
 
 The decoder judges the file alone; sessiond refuses, and logs, a grants file whose profile it did
-not take. sessiond's granting of the asks to the identity a line names is design intent (#2155).
+not take. For each profile it took one of, sessiond keeps the SHA-512 of the body it accepted under
+the directory's index, and passes the profile's name and that digest to the view service of each of
+the profile's sessions (`INIT`'s `VIEW_GRANTS`), which reads the file again and applies it only at
+that digest ([viewd Launch](../../viewd/docs/launch.md#the-grant) § The grant).
 
 ---
 

@@ -185,10 +185,14 @@ service executes as built, since procmgr verified it.
   leader's on the request endpoint, a launch view's on the jobs endpoint), and `ADD_VOLUME`, on a
   volume placer that carries `VOLUME_RIGHT_ADD` and nothing else, so a request on the wrong
   endpoint is refused `REQUEST_REFUSED`, and an `INIT` after one that succeeded is refused
-  `ALREADY_INIT`; a `LAUNCH_VIEW` makes no call on its launcher handle before procmgr confirms it on
-  the view service's installer, so no request holds the request endpoint's thread on a server its
-  caller chose, and a launch view's calls through a forwarded entry and walks are admitted by job
-  and in all, so no job holds the leader's thread
+  `ALREADY_INIT`; an `INIT` names the session's image grants by the profile's name and the
+  SHA-512 of the body sessiond accepted (`VIEW_GRANTS`), which is all the view service takes from
+  sessiond of them: it reads the file through procmgr's verified read, takes it only at that digest,
+  and decodes it itself, so a wrong name or digest leaves the session with the defaults alone; a
+  `LAUNCH_VIEW` makes no call on its launcher handle before procmgr confirms it on the view
+  service's installer, so no request holds the request endpoint's thread on a server its caller
+  chose, and a launch view's calls through a forwarded entry and walks are admitted by job and in
+  all, so no job holds the leader's thread
   ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § Threads); a launch beyond its
   job's ceiling is referred to the leader without holding a thread, a `TICKET` reads only its own
   job's and view's tickets, and a job holds `REFERRALS_PER_JOB` (4) tickets at most, so no job fills
@@ -203,8 +207,8 @@ service executes as built, since procmgr verified it.
   interpreted entry's interpreter, is answered whether or not the view's `/apps` lists that app, so
   the badge's holder can create, as with a held `/apps` tree, any entry of a command's app or of an
   interpreter that is not hidden, and launch it into its job within its own view; and a launch's
-  `LAUNCH_ASKS` grants an ask of the launched entry only within the launcher's own view, through
-  the grant a named path takes, leaving out what that view does not hold, and refers one beyond the
+  `LAUNCH_ASKS` grants an ask of the launched entry only within the launcher's own view, through the
+  grant a named path takes, leaving out what that view does not hold, and refers one beyond the
   job's ceiling to the leader as a named path, so it widens no launch past its launcher or its
   ceiling ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § The launch, § The
   grant, § Referrals; [services/viewd/docs/view.md](../services/viewd/docs/view.md) § Volumes;
@@ -1088,9 +1092,14 @@ servers of a session's endpoints execute as built.
   launch view as built; [#2140](https://github.com/kottlerg/seraph/issues/2140),
   [#2141](https://github.com/kottlerg/seraph/issues/2141),
   [#2144](https://github.com/kottlerg/seraph/issues/2144)).
-- Grants are ceilings: a manifest requests and never grants, and an ask beyond the launching job's
-  ceiling is referred to the leader under the stricter rule of every identity on the job's creation
-  path ([application-model.md](application-model.md) § Grants; `services/sessiond`;
+- Grants are ceilings: a manifest requests and never grants. The view service grants an ask only
+  under the default rules or an image grant of the session's profile, whose line is its identity's
+  ceiling, an ask beyond it withheld and logged; it refers an ask beyond the launching job's
+  ceiling, and one the rules leave to consent, to the leader, under the stricter rule of every
+  identity on the job's creation path, so no child turns a refusal of its job's own app into
+  consent ([application-model.md](application-model.md) § Grants;
+  [services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § The rules;
+  `services/sessiond`, `services/viewd`;
   [#2145](https://github.com/kottlerg/seraph/issues/2145),
   [#2155](https://github.com/kottlerg/seraph/issues/2155)).
 - Per-session revocation: vfsd, every fs driver, logd and the view service serve a session on an
@@ -1165,8 +1174,6 @@ servers of a session's endpoints execute as built.
   granted tool could plant input for code that runs while no one is logged in, is undecided; a
   security review decides it ([#2181](https://github.com/kottlerg/seraph/issues/2181), v0.5.0).
   Until it decides, `namespace` includes neither.
-- Until the default rules ([#2155](https://github.com/kottlerg/seraph/issues/2155)), the view
-  service grants every ask within the launching job's ceiling, the leader's own included.
 - Until the attention screen ([#2166](https://github.com/kottlerg/seraph/issues/2166), v0.3.0), no
   person consents: the leader refuses every referral.
 - procmgr posts an observed process's stops and continues to the view service's event queue beside

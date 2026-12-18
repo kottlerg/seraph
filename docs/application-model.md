@@ -43,7 +43,6 @@ the table names the Issue that builds each part, and the PR that builds it remov
 | Part | Issue |
 |---|---|
 | Every program of a session an app (§ Principles) | #2151 |
-| The default rules of the asks, the leader's rule over a job's creation path, image grants and image policy's ceiling (§ Asks and declarations, § Grants) | #2155 |
 | Machine profiles and machine grants from a provisioning statement (§ Grants) | #2156 |
 | Server sessions (§ Server preset) | #2157 |
 | Unsealed agents and the runner entry (§ Unsealed agents) | #2158 |
@@ -114,32 +113,32 @@ over it and hands
 it to the session's view service (`ADOPT_LEADER`), which installs the view of each child the
 leader's jobs launch (`LAUNCH_VIEW`): it reads the child's identity and its manifest under the
 recorded seal, composes the view from the session view by path, within the job's ceiling and the
-launcher's view, and grants each named ask of the entry's manifest, since no rule withholds one
-until [#2155](https://github.com/kottlerg/seraph/issues/2155). A launch naming an entry beyond the
-job's ceiling installs nothing: the view service answers it with a ticket and refers it to the
-leader, which reads and refuses its referrals, and the launcher reads the end, refused or timed out,
-a job holding a quota of tickets ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)
-§ Referrals). A volume reaches the session view at `/volumes/<name>` only through a volume placer
-the leader mints, a badge that places a root and does nothing else, and a launch holds it by its
-`volume:<name>` ask within the job's ceiling or by a whole-namespace grant
+launcher's view, and grants each named ask of the entry's manifest that the default rules, or the
+image grants of the session's profile, grant (§ Asks and declarations, § Grants). A launch naming
+an entry beyond the job's ceiling, or one an ask the rules leave to consent covers, installs
+nothing: the view service answers it with a ticket and refers it to the leader, which reads and
+refuses its referrals, and the launcher reads the end, refused or timed out, a job holding a quota
+of tickets ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § Referrals). A volume
+reaches the session view at `/volumes/<name>` only through a volume placer the leader mints, a badge
+that places a root and does nothing else, and a launch holds it by its `volume:<name>` ask within
+the job's ceiling or by a whole-namespace grant
 ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § Volumes). An entry not granted is
-absent. The
-child holds its app's own storage as its entry declares it (§ Asks and declarations), `/self`, its
-job's `/scratch`, the `/apps` trees its launcher passes from its own view, and the working directory
-the launch names when its view holds it, one under `/scratch` only from within the job. A launched
-child receives a job badge as `viewd.job` to launch into its job, and to install its own view on a
-same-app child (`INHERIT_VIEW`), a program of its own app's seal, which then runs under that view;
-the view lives while any process it is installed on runs, and the view of a job's first process
-until the job ends ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)). An app's
-process spawns through ruststd's `Command` by where the path lies: a program of its own seal as a
-same-app child under its view, another app's entry or a command resolved and launched on its job
-badge with the entry's own asks granted from what its view holds, and any other path from its file
-as before; ruststd names the child's working directory, one under `/self` by its session name, and
-sets the compatibility variables ([runtime/ruststd/README.md](../runtime/ruststd/README.md)
-§ Spawning, § Compatibility variables; [Filesystem Layout](filesystem-layout.md) § Compatibility
-mapping). An app leader holds its own storage, `/self` and groups in the session view, which the
-view service reads from procmgr's record of the leader
-([services/viewd/docs/view.md](../services/viewd/docs/view.md) § The tree).
+absent. The child holds its app's own storage as its entry declares it (§ Asks and declarations),
+`/self`, its job's `/scratch`, the `/apps` trees its launcher passes from its own view, and the
+working directory the launch names when its view holds it, one under `/scratch` only from within the
+job. A launched child receives a job badge as `viewd.job` to launch into its job, and to install its
+own view on a same-app child (`INHERIT_VIEW`), a program of its own app's seal, which then runs
+under that view; the view lives while any process it is installed on runs, and the view of a job's
+first process until the job ends
+([services/viewd/docs/launch.md](../services/viewd/docs/launch.md)). An app's process spawns through
+ruststd's `Command` by where the path lies: a program of its own seal as a same-app child under its
+view, another app's entry or a command resolved and launched on its job badge with the entry's own
+asks granted from what its view holds, and any other path from its file as before; ruststd names the
+child's working directory, one under `/self` by its session name, and sets the compatibility
+variables ([runtime/ruststd/README.md](../runtime/ruststd/README.md) § Spawning, § Compatibility
+variables; [Filesystem Layout](filesystem-layout.md) § Compatibility mapping). An app leader holds
+its own storage, `/self` and groups in the session view, which the view service reads from procmgr's
+record of the leader ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § The tree).
 
 ---
 
@@ -339,20 +338,24 @@ they name none of their own:
 | `temp` | `/temp`, and `/tmp` for an entry whose `compat` declares `tmp` | granted | granted |
 | `runtime` | `/runtime` | granted | granted |
 | `pty` | a pseudo-terminal pair of the session's PTY service | granted | granted |
-| `volume:<name>` | `/volumes/<name>` | decided by #2155 | decided by #2155 |
-| `space:<name>` | `/spaces/<name>` | decided by #2155 | decided by #2155 |
-| `<service>.<name>` | the named capability `<name>` of the service `<service>` | decided by #2155 | decided by #2155 |
+| `volume:<name>` | `/volumes/<name>` | on consent | on consent |
+| `space:<name>` | `/spaces/<name>` | on consent | on consent |
+| `<service>.<name>` | the named capability `<name>` of the service `<service>` | on consent | on consent |
 
 - On consent, an ask is referred to the leader (§ Grants). The asks that reach the owner's
   persistent data wait for consent in both kinds of session: running a command does not consent to
   handing it the owner's files. The image's own programs receive them from image grants that name
   their identities and entries (§ Grants). Asks that reach only the session's scratch, its
-  rendezvous tree, its command index or a PTY are granted in both.
+  rendezvous tree, its command index or a PTY are granted in both. A volume, a space and a named
+  capability each reach beyond those, so each waits for consent too.
 - A named-capability ask, `<service>.<name>`, names a capability of svcmgr's registry
   (`logd.query`, `pwrmgr.deny`); an ask under `devmgr.` is refused at decode, since a device
   class is never the manifest's to ask for.
-- Until the default rules are built (#2155), the view service grants every ask within the
-  launching job's ceiling, which the leader sets when it starts the job.
+- The view service applies the rules at `LAUNCH_VIEW`, within the launching job's ceiling, which
+  the leader sets when it starts the job
+  ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § The grant, § The rules). No
+  profile names rules of its own: every profile applies the defaults, and its image grants over them
+  for the identities they name (§ Grants).
 - `namespace` reaches neither other apps' settings nor `/unattended` until the security review
   of #2181 decides; other apps' containers it never reaches.
 - **Designation** (design intent for #153, v0.6.0): a designated item is a file or directory a
@@ -460,7 +463,17 @@ ceiling.
 - Image grants are kept in the signed image configuration, `/system/config/grants/`, and change
   only with the image. Their format is sessiond's
   ([sessiond Configuration Formats](../services/sessiond/docs/configuration.md#image-grants)
-  § Image grants); sessiond's applying them is #2155's.
+  § Image grants). sessiond takes a profile's file under the directory's signed index and passes
+  its digest to the view service of each of the profile's sessions, which reads the file again and
+  applies it only at that digest; one it does not take leaves the session with the defaults alone.
+  A grant line is its identity's ceiling: the asks it names are granted, and every other ask the
+  defaults leave to consent is withheld, logged, never referred.
+- Image policy bounds machine grants: its `machine-config` lines name the sections and the profile
+  fields a provisioning statement may set, and `/system/config/sessiond/machine.grants`, in the
+  image grants format, the most a machine grant may give an identity and entry
+  ([sessiond Configuration Formats](../services/sessiond/docs/configuration.md#image-policy)
+  § Image policy). sessiond decodes them and logs a refusal; applying them to machine grants is
+  #2156's.
 - Machine grants are kept in the machine's configuration under `/data/machine/config/`: from a
   provisioning statement (#2156), and from on-box administration on the attention screen (#2173,
   v0.5.0).
@@ -473,8 +486,9 @@ ceiling.
 **A session with no person** runs its leader with profile ∩ (image grants ∪ (machine grants ∩
 image policy's ceiling)) for the leader's verified identity.
 
-**Referral.** In a session with a person, an ask within the launching job's ceiling is granted,
-and an ask beyond it is referred to the leader. The leader's rule is the stricter of the child's
+**Referral.** In a session with a person, an ask a rule or a grant grants is granted within the
+launching job's ceiling, and referred to the leader beyond it; an ask the rules leave to consent is
+referred within the ceiling too. The leader's rule is the stricter of the child's
 and that of every identity on the job's creation path, so a refusal a job's own app holds is never
 turned into consent by a child it starts. The view service never refuses a referred ask itself:
 the ask ends with the leader's verdict, its timeout, or the full ticket quota of its job. Until the

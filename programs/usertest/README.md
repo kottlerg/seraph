@@ -117,7 +117,13 @@ entries the launch grants, resolves the app's entry (`RESOLVE_APP`), creates it 
 view) as its arguments, has the view service install the child's launch view on the job badge
 (`LAUNCH_VIEW`, a copy of the launcher handle with Send and Grant moved by the call), starts the
 child, and finds it exits 0. Every child's `/` lists `scratch`, its job's own tree, then `self`
-last; the lists below name the entries before them. The launches, in order:
+last; the lists below name the entries before them. The test profile's image grants
+(`rootfs/system/config/sessiond/usertest/usertest.grants`) grant the asks the default rules leave
+to consent of `test.seraph.asks.files`, `namespace-read`, `home` and `volume`, and of
+`test.seraph.nested` and `test.seraph.nested.files`, so their launches are granted, not
+referred; `temp`, `commands` and `runtime` are granted by the defaults, which no grant names
+([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § The rules). The launches, in
+order:
 
 - `test.seraph.asks.none`, no path: the child's `/` lists `apps` and `self`, `/apps` lists only its
   own app, `/self` lists `bundle`, the same directory as `/apps/test.seraph.asks.none`, and
@@ -170,6 +176,8 @@ view, then the entry's asks, are checked before the ceiling; of `test.seraph.ask
 `NOT_DECLARED`; of `test.seraph.asks.none` with `/apps/test.seraph.absent`, a tree the caller's view
 does not hold, `NOT_IN_VIEW`; of `test.seraph.asks.temp` with `/temp` in the working directory
 `/files`, which its view does not hold, `CWD_ABSENT`, and in `/temp/../files`, `INVALID_ARGUMENT`;
+of `test.seraph.asks.beyond` with `/settings/common`, whose `home` ask its image grant withholds,
+`NOT_ASKED`;
 of `test.seraph.asks.none` in `/self/bundle`, and in `/scratch` and `/scratch/d` on the leader's
 badge, whose `/scratch` is not the job's, `CWD_REFUSED`; of `test.seraph.disagrees`, whose
 manifest disagrees with the seal's entry table, `MANIFEST_REFUSED`; of `/programs/echo`, a program
@@ -178,6 +186,17 @@ handle, `NOT_ADMITTED` within 5 s, under the 10 s the view service's call on it 
 `test.seraph.asks.none` on a copy of its launcher handle with Send alone, `NOT_ADMITTED`. A
 `JOB_BADGE` of `/nowhere` is refused `INVALID_ARGUMENT` and mints no badge. A session with no
 `viewd.resolver` fails the one case `launch: no viewd.resolver`.
+
+Then the rules. `test.seraph.asks.beyond` asks `files` and `home`, and the test profile's image
+grants grant it `files` alone: launched with its own asks (`LAUNCH_ASKS`), naming no path, in a job
+whose ceiling is `/files` and `/settings/common`, it is not referred, its `/` lists `apps` and
+`files`, `/files` takes a file and `/settings` is absent, and logd's history, read on usertest's
+`logd.query`, holds the view service's line that its `home` ask is withheld beyond its image grant.
+`test.seraph.asks.consent` asks `files`, which no grant names: launched with its own asks in a job
+whose ceiling is `/files`, the launch answers `PENDING` with a ticket though the ceiling holds
+`/files`, `REFERRAL_NEXT` reads it with `/files` read-write, the app's identifier and its entry,
+the leader refuses it and `TICKET` answers `REFERRAL_REFUSED`; launched again naming no path, its
+`/` lists `apps` alone and `/files` is absent.
 
 The referrals share a second job whose ceiling is `/temp`; usertest, the leader, answers them on its
 resolver, and each child it creates is destroyed unstarted at the end. It hands over its signal
@@ -353,7 +372,7 @@ programs/usertest/
 └── src/
     ├── lib.rs    # plan file parsers, tester reconciliation, run bound (host-tested)
     ├── inherit.rs # nested launches and INHERIT_VIEW, from a launch view's process
-    ├── launch.rs # launch apps started through LAUNCH_VIEW, its refusals and its referrals
+    ├── launch.rs # launch apps started through LAUNCH_VIEW, its refusals, referrals and rules
     ├── main.rs   # seed bootstrap + discovery + spawn loop + summary marker
     ├── spawn.rs  # spawns from a launch view's process and the compatibility variables
     └── tmpfs.rs  # the session's in-memory trees, sockets and FIFOs checked

@@ -2468,11 +2468,11 @@ returns.
 
 **Reply (success):** `SUCCESS`, `data[0]` `INTERRUPT_POSTED` (0) when the upcall was posted or
 one was pending, or `INTERRUPT_DEFAULT_APPLIED` (1) when the default was applied. A stop the stop
-default made is posted to the process's observers (§ Label 44) as a stop with
-`OBSERVE_CAUSE_INTERRUPTED` and the code, before the reply; a stop default of a stopped process
-leaves it as it is and posts nothing. The end the destroy default made is posted as an end with
-`OBSERVE_CAUSE_INTERRUPTED` and the code, its exit reason `EXIT_KILLED`, and the reply follows the
-teardowns it waited for, as a `DESTROY_PROCESS` reply does.
+default made is posted to the process's observers that asked for stops and continues (§ Label 44)
+as a stop with `OBSERVE_CAUSE_INTERRUPTED` and the code, before the reply; a stop default of a
+stopped process leaves it as it is and posts nothing. The end the destroy default made is posted as
+an end with `OBSERVE_CAUSE_INTERRUPTED` and the code, its exit reason `EXIT_KILLED`, and the reply
+follows the teardowns it waited for, as a `DESTROY_PROCESS` reply does.
 
 **Error codes:**
 

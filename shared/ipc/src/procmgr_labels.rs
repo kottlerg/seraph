@@ -2471,8 +2471,9 @@ pub fn launcher_rights_for(kind: Kind, rights: Rights) -> Option<Rights>
 /// request with `gate::REQUEST_REFUSED`.
 ///
 /// Replies `SUCCESS` once the space is held, and posts a stop
-/// ([`OBSERVE_CAUSE_REQUESTED`]) to the process's observers ([`OBSERVE`]);
-/// a process already stopped is answered `SUCCESS` with nothing posted.
+/// ([`OBSERVE_CAUSE_REQUESTED`]) to the process's observers that asked for
+/// stops and continues ([`OBSERVE`], [`OBSERVE_TRANSITIONS`]); a process
+/// already stopped is answered `SUCCESS` with nothing posted.
 /// Refusals: `INVALID_BADGE` when the handle names no live process, or the
 /// process ended during the stop; `SPACE_HELD` when a hold procmgr did not
 /// take holds the space; `OUT_OF_MEMORY` when procmgr's `CSpace` refused
@@ -2487,8 +2488,9 @@ pub const STOP: u64 = 41;
 /// [`JOB_RIGHT_CONTINUE`], or on a process handle.
 ///
 /// Replies `SUCCESS`, and posts a continue ([`OBSERVE_CAUSE_REQUESTED`]) to
-/// the process's observers; a process not stopped is answered `SUCCESS` with
-/// nothing posted; a release the kernel refuses, of a space whose teardown
+/// the process's observers that asked for stops and continues
+/// ([`OBSERVE_TRANSITIONS`]); a process not stopped is answered `SUCCESS`
+/// with nothing posted; a release the kernel refuses, of a space whose teardown
 /// began, commits as made. `INVALID_BADGE` when the handle names no live
 /// process; `OUT_OF_MEMORY` when procmgr's `CSpace` refused the copy of the
 /// space's cap the release names, the process staying stopped. Specified in
@@ -2525,8 +2527,9 @@ pub const OBSERVE: u64 = 44;
 /// § Stop and Capture Holds).
 ///
 /// Replies `SUCCESS`, and posts a stop ([`OBSERVE_CAUSE_SELF`]) to the
-/// sender's observers; a sender already stopped is answered `SUCCESS` with
-/// nothing posted. `INVALID_BADGE` when the badge names no live process;
+/// sender's observers that asked for stops and continues
+/// ([`OBSERVE_TRANSITIONS`]); a sender already stopped is answered `SUCCESS`
+/// with nothing posted. `INVALID_BADGE` when the badge names no live process;
 /// `SPACE_HELD` and `OUT_OF_MEMORY` as for [`STOP`]. Specified in
 /// `services/procmgr/docs/ipc-interface.md` § Label 46: `STOP_SELF`.
 pub const STOP_SELF: u64 = 46;

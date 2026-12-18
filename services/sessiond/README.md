@@ -211,15 +211,15 @@ up to the longest shutdown grace of their profiles from the step's start (`hangu
 image policy's `shutdown_grace_max` and to the ceiling less `SHUTDOWN_DESTROY_MARGIN_MS`, the time
 kept for the destroys and the answer), and then ends every session left. sessiond observes the
 leader's end through procmgr's `OBSERVE`, which posts it to a death queue with the session's key as
-the correlator; a stop or a continue of the leader ends nothing. It observes the interface's end
-through the end queue the interface registered on itself with procmgr and handed sessiond the
-receive right of. At the end it destroys the leader, which procmgr does with every process below it
-and then posts the leader's end to the relay, destroys the view service and revokes and deletes its
-four endpoints' originals, releases the session-scratch node, revokes the parent of the session's
-vfsd capabilities, and releases the session's nodes. The end thread then tells vfsd of the session's
-end (`END_SESSION`), which can wait on the session's open files, and deletes the endpoint's
-original, so no other thread waits on vfsd at a session's end. sessiond's own death ends every
-session, since svcmgr creates it contained.
+the correlator, and no stop or continue of the leader, since the request asks for none. It observes
+the interface's end through the end queue the interface registered on itself with procmgr and handed
+sessiond the receive right of. At the end it destroys the leader, which procmgr does with every
+process below it and then posts the leader's end to the relay, destroys the view service and revokes
+and deletes its four endpoints' originals, releases the session-scratch node, revokes the parent of
+the session's vfsd capabilities, and releases the session's nodes. The end thread then tells vfsd of
+the session's end (`END_SESSION`), which can wait on the session's open files, and deletes the
+endpoint's original, so no other thread waits on vfsd at a session's end. sessiond's own death ends
+every session, since svcmgr creates it contained.
 
 sessiond is the stop source of the program class
 ([docs/session-supervision.md](../../docs/session-supervision.md) § Stop Sources). Through the

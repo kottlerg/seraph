@@ -263,7 +263,7 @@ const TEMP_COMMAND: &str = "/commands/temp";
 
 /// Start a job whose ceiling is `ceiling`, its `/scratch` charged to
 /// usertest's jobs node: the job badge, which the caller deletes.
-fn job(resolver: u64, ceiling: &[&str]) -> Result<u64, String>
+fn job(resolver: u64, ceiling: &[&[u8]]) -> Result<u64, String>
 {
     let paths = ipc::viewd_labels::Paths::new(ceiling)
         .ok_or_else(|| format!("the ceiling {ceiling:?} does not encode"))?;
@@ -296,7 +296,7 @@ fn spawn_on(
 /// the entry does not ask, nor `/commands`.
 fn leader_on_badge(resolver: u64) -> Result<(), String>
 {
-    let badge = job(resolver, &["/files", "/temp"])?;
+    let badge = job(resolver, &[b"/files", b"/temp"])?;
     let outcome = spawn_on(
         badge,
         None,
@@ -324,7 +324,7 @@ fn leader_on_badge(resolver: u64) -> Result<(), String>
 /// created.
 fn leader_badge_once(resolver: u64) -> Result<(), String>
 {
-    let badge = job(resolver, &["/temp"])?;
+    let badge = job(resolver, &[b"/temp"])?;
     let outcome = badge_once(badge);
     let _ = syscall::cap_delete(badge);
     outcome

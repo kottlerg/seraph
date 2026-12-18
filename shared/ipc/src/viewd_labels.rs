@@ -202,43 +202,41 @@ pub const JOB_BADGE: u64 = 4;
 /// [`JOB_RIGHT_LAUNCH`]).
 ///
 /// Request: the session paths of the entries the launch grants, the
-/// `/apps/<identifier>` trees it passes and the child's own storage it
-/// names ([`LaunchRequest`]): `data[0]` the count of paths, at most
-/// [`PATHS_MAX`], with [`LAUNCH_CWD`] set when a working directory follows
-/// them and [`LAUNCH_ASKS`] when the launch grants the entry's own path
-/// asks too, then the paths laid out as [`JOB_BADGE`]'s, then, with
-/// [`LAUNCH_CWD`], the working directory's session path as one name block of
-/// 1 to [`CWD_PATH_MAX`] bytes, and nothing after; cap[0] the child's
-/// launcher handle, carrying
+/// `/apps/<identifier>` trees it passes and the child's own storage it names
+/// ([`LaunchRequest`]): `data[0]` the count of paths, at most [`PATHS_MAX`],
+/// with [`LAUNCH_CWD`] set when a working directory follows them and
+/// [`LAUNCH_ASKS`] when the launch grants the entry's own path asks too, then
+/// the paths laid out as [`JOB_BADGE`]'s, then, with [`LAUNCH_CWD`], the
+/// working directory's session path as one name block of 1 to [`CWD_PATH_MAX`]
+/// bytes, and nothing after; cap[0] the child's launcher handle, carrying
 /// `procmgr_labels::LAUNCHER_RIGHT_QUERY` and
 /// `procmgr_labels::LAUNCHER_RIGHT_OBSERVE` with the Send and Grant rights,
-/// which the view service deletes on every path. Reply `SUCCESS` with no word and no cap: the child's view
-/// is installed, and it may start. `INVALID_ARGUMENT` as for
-/// [`JOB_BADGE`], `NOT_INIT` before [`INIT`], `NOT_ADOPTED` before
-/// [`ADOPT_LEADER`], `STALE_JOB` for a badge whose job or view has ended,
-/// `JOB_LAUNCHED` on the leader's job badge once its job's first process
-/// was launched, `NOT_DECLARED` for a path of an app's own storage that is
-/// not the child's own or that its entry does not declare, `CWD_REFUSED`
-/// for a working directory under `/self`, or under `/scratch` on the
-/// leader's job badge, `CWD_ABSENT` for one the child's
-/// view does not hold,
-/// `NOT_ADMITTED` for a launcher handle without Send or Grant, or one
-/// procmgr does not confirm as an
-/// unstarted child of the leader's tree whose view no install holds or an
-/// identity no set row of the session maps,
-/// `LEADER_ONLY` for an entry whose `callers` is `leader` on a badge without
-/// [`JOB_RIGHT_LEADER`], `MANIFEST_REFUSED` for a seal whose hash is not
-/// the set row's or a manifest that does not decode or disagrees with the
-/// seal, `NOT_IN_VIEW` and `NOT_ASKED` for a path the caller's view does
-/// not hold or no ask of the entry covers, `PENDING` with the ticket in
-/// `data[0]` ([`pending_reply`]) when every path passes those checks and
-/// some lie beyond the job's ceiling: the launch is referred to the leader
+/// which the view service deletes on every path. Reply `SUCCESS` with no word
+/// and no cap: the child's view is installed, and it may start.
+/// `INVALID_ARGUMENT` as for [`JOB_BADGE`], `NOT_INIT` before [`INIT`],
+/// `NOT_ADOPTED` before [`ADOPT_LEADER`], `STALE_JOB` for a badge whose job or
+/// view has ended, `JOB_LAUNCHED` on the leader's job badge once its job's
+/// first process was launched, `NOT_DECLARED` for a path of an app's own
+/// storage that is not the child's own or that its entry does not declare,
+/// `CWD_REFUSED` for a working directory under `/self`, or under `/scratch` on
+/// the leader's job badge, `CWD_ABSENT` for one the child's view does not hold,
+/// `NOT_ADMITTED` for a launcher handle without Send or Grant, or one procmgr
+/// does not confirm as an unstarted child of the leader's tree whose view no
+/// install holds or an identity no set row of the session maps, `LEADER_ONLY`
+/// for an entry whose `callers` is `leader` on a badge without
+/// [`JOB_RIGHT_LEADER`], `MANIFEST_REFUSED` for a seal whose hash is not the
+/// set row's or a manifest that does not decode or disagrees with the seal,
+/// `NOT_IN_VIEW` and `NOT_ASKED` for a path the caller's view does not hold or
+/// no ask of the entry covers but one the rules withhold, `PENDING` with the
+/// ticket in `data[0]` ([`pending_reply`]) when every path passes those checks
+/// and some lie beyond the job's ceiling or are covered only by an ask the
+/// rules leave to consent: the launch is referred to the leader
 /// ([`REFERRALS`]), the view is not installed, and [`TICKET`] reads the
-/// referral's end; `REFERRALS_FULL` for such a launch while its job holds
-/// the most tickets, `LIMIT` past the launch views the view service holds,
+/// referral's end; `REFERRALS_FULL` for such a launch while its job holds the
+/// most tickets, `LIMIT` past the launch views the view service holds,
 /// `INSTALL_REFUSED` when procmgr refuses the install or the observer,
-/// `IO_ERROR` and `OUT_OF_MEMORY`.
-/// Specified in `services/viewd/docs/ipc-interface.md` § `LAUNCH_VIEW`.
+/// `IO_ERROR` and `OUT_OF_MEMORY`. Specified in
+/// `services/viewd/docs/ipc-interface.md` § `LAUNCH_VIEW`.
 pub const LAUNCH_VIEW: u64 = 5;
 /// Hand the view service the view installer over the session's leader,
 /// once, from sessiond's SEND ([`SESSIOND`]): the authority every

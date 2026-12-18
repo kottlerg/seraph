@@ -120,8 +120,8 @@ nothing: the view service answers it with a ticket and refers it to the leader, 
 refuses its referrals, and the launcher reads the end, refused or timed out, a job holding a quota
 of tickets ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § Referrals). A volume
 reaches the session view at `/volumes/<name>` only through a volume placer the leader mints, a badge
-that places a root and does nothing else, and a launch holds it by its `volume:<name>` ask within
-the job's ceiling or by a whole-namespace grant
+that places a root and does nothing else, and a launch holds it by its `volume:<name>` ask, granted
+within the job's ceiling, or by a whole-namespace grant
 ([services/viewd/docs/view.md](../services/viewd/docs/view.md) § Volumes). An entry not granted is
 absent. The child holds its app's own storage as its entry declares it (§ Asks and declarations),
 `/self`, its job's `/scratch`, the `/apps` trees its launcher passes from its own view, and the
@@ -400,8 +400,10 @@ A process is created from an app inside a job of its session:
 3. **The launch view.** The view service composes the child's view: it refuses a child whose
    recorded root pin, identifier and seal hash differ from the one row the session's sets agree on
    for that identifier (§ Discovery), and a `callers = leader` entry launched by a job; reads the
-   manifest under the seal procmgr recorded; grants the asks within the job's ceiling and refers the
-   others to the leader (§ Grants); and installs the view and the granted capabilities in the child.
+   manifest under the seal procmgr recorded; grants the asks the rules grant within the job's
+   ceiling, refers to the leader those beyond it and those the rules leave to consent, and withholds
+   those the rules withhold (§ Grants); and installs the view and the granted capabilities in the
+   child.
 4. **Start.** The launcher starts the child.
 
 - **Jobs.** The leader starts each job with a job badge whose ceiling is what the job was granted.

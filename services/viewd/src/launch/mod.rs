@@ -6,26 +6,26 @@
 //! Jobs and launch views (services/viewd/docs/launch.md).
 //!
 //! `JOB_BADGE` starts a job: the leader names the job's ceiling as session
-//! paths, each checked against its view (`viewd_compose::launch::ceiling`),
-//! and receives a job badge, a SEND of kind `viewd_labels::JOB` whose
-//! identity names the job and the view of its holder, the session view for
-//! the leader's. The leader's badges are minted on the request endpoint, whose
-//! one receiver serves sessiond and the leader alone; a launch view's on the
-//! jobs endpoint, which [`crate::JOB_THREADS`] threads of their own serve, so
-//! no job's request holds a thread the leader's needs. `LAUNCH_VIEW` on a job
-//! badge composes the view of a child `CREATE_FROM_APP` made: the child's app
-//! as procmgr recorded it, mapped by a set row of the session; its manifest,
-//! read under the recorded seal and checked against it; and the session
-//! paths the launcher names, each held by the launcher's view, asked by the
-//! entry and within the job's ceiling, and with `viewd_labels::LAUNCH_ASKS`
-//! each of the entry's own path asks the launcher's view holds
-//! (`viewd_compose::launch::grant`). A resolve on a job badge reads the
-//! view the badge names ([`resolvable`]). The
-//! launch view is a record the namespace threads read (`crate::tree`), its
-//! nodes those of the session view at the same paths, and the view service
-//! installs it on the child itself (`INSTALL_VIEW`, through the installer
-//! sessiond hands over in `ADOPT_LEADER`), with a job badge naming the new
-//! view in the child's granted table (`viewd_labels::JOB_NAME`).
+//! paths, each checked against its view (`viewd_compose::launch::ceiling`), and
+//! receives a job badge, a SEND of kind `viewd_labels::JOB` whose identity
+//! names the job and the view of its holder, the session view for the leader's.
+//! The leader's badges are minted on the request endpoint, whose one receiver
+//! serves sessiond and the leader alone; a launch view's on the jobs endpoint,
+//! which [`crate::JOB_THREADS`] threads of their own serve, so no job's request
+//! holds a thread the leader's needs. `LAUNCH_VIEW` on a job badge composes the
+//! view of a child `CREATE_FROM_APP` made: the child's app as procmgr recorded
+//! it, mapped by a set row of the session; its manifest, read under the
+//! recorded seal and checked against it; and the session paths the launcher
+//! names, each held by the launcher's view, asked by the entry under an ask the
+//! rules grant and within the job's ceiling, and with
+//! `viewd_labels::LAUNCH_ASKS` each of the entry's own path asks the launcher's
+//! view holds (`viewd_compose::launch::grant`). A resolve on a job badge reads
+//! the view the badge names ([`resolvable`]). The launch view is a record the
+//! namespace threads read (`crate::tree`), its nodes those of the session view
+//! at the same paths, and the view service installs it on the child itself
+//! (`INSTALL_VIEW`, through the installer sessiond hands over in
+//! `ADOPT_LEADER`), with a job badge naming the new view in the child's granted
+//! table (`viewd_labels::JOB_NAME`).
 //!
 //! Every badge the view service hands out is a copy of an original it keeps:
 //! the leader's of each job, and one per launch view. procmgr posts the end
@@ -50,16 +50,16 @@
 //! installer that it names a child of the leader's tree that has not
 //! started, so no call waits on a server the caller chose.
 //!
-//! A launch whose paths lie beyond its job's ceiling is referred to the
-//! leader instead (services/viewd/docs/launch.md § Referrals): the view
-//! service records a ticket (`viewd_compose::referral`) and answers
-//! `PENDING` at once, holding no thread; the leader reads and refuses the
-//! referrals with `REFERRALS` on its resolver, and the launcher reads the
-//! end with `TICKET` on its job badge. A ticket's timeout is seen at the
-//! next touch of the tickets, at the time of [`now_ms`]. The signals the
-//! launchers and the leader hand over are sent and deleted only after the
-//! lock is dropped ([`settle`]), and those of a freed view's or job's
-//! tickets are deleted with them.
+//! A launch whose paths lie beyond its job's ceiling, or are covered only by an
+//! ask the rules leave to consent, is referred to the leader instead
+//! (services/viewd/docs/launch.md § Referrals): the view service records a
+//! ticket (`viewd_compose::referral`) and answers `PENDING` at once, holding no
+//! thread; the leader reads and refuses the referrals with `REFERRALS` on its
+//! resolver, and the launcher reads the end with `TICKET` on its job badge. A
+//! ticket's timeout is seen at the next touch of the tickets, at the time of
+//! [`now_ms`]. The signals the launchers and the leader hand over are sent and
+//! deleted only after the lock is dropped ([`settle`]), and those of a freed
+//! view's or job's tickets are deleted with them.
 //!
 //! # Locks
 //!
@@ -1243,8 +1243,8 @@ fn launch(
         (&identity.identifier, &rules),
         (&request_read.paths, grants_of(&request_read)),
     )?;
-    // A launch naming an entry beyond the ceiling installs nothing and
-    // holds nothing of the caller's: the leader answers its ticket.
+    // A launch naming an entry beyond the ceiling, or on consent, installs
+    // nothing and holds nothing of the caller's: the leader answers its ticket.
     if !composed.referred.is_empty()
     {
         let badge = (caller.job, badge_names(admitted.identity()).1);

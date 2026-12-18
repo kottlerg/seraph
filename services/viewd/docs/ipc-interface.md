@@ -296,25 +296,27 @@ nothing, then its abort), so no call on the handle waits on a server the caller 
 procmgr for the identity the child was created with (`QUERY_IDENTITY`), maps it to an app of the
 view, reads the app's manifest under the recorded seal (`READ_APP_FILE`) and checks it against the
 seal, and composes the grant: each root entry held by the launcher's view, asked by the launched
-entry, and within the job's ceiling, a launch naming one beyond the ceiling being referred to the
-leader instead (§ Label 7); with `LAUNCH_ASKS`, each part of the namespace the entry's own path
-asks name (`files`, `commands`, `home`, `temp`, `runtime`, `namespace`, `namespace:read`,
-`volume:<name>`) that the launcher's view holds, granted or referred as a named path of it is, and
-none the launcher's view does not hold, which is left out of the view rather than refused, beside
-the named paths, whose checks and refusals stand ([docs/launch.md](launch.md) § The grant); each
-`/apps/<identifier>` the launcher's view holds, passed
-down the job; and the app's own storage its entry declares, which a path may name only as the
-child's own. It walks the working directory, when the launch names one, in the child's composed
-view. It installs the view on the child through the view installer sessiond handed it
-(`INSTALL_VIEW`): the launch view's root, the app's tree as the bundle, the working directory, and a
-job badge naming the new view, minted on the jobs endpoint and without `JOB_RIGHT_LEADER`, as the
-granted entry `viewd.job`; and it observes the child, or for a job's first process its job, so the
-view, and at the job's end its badges, are freed.
+entry under an ask the rules grant, and within the job's ceiling, a launch naming one beyond the
+ceiling, or one only an ask the rules leave to consent covers, being referred to the leader instead
+(§ Label 7), and an ask the rules withhold counting as not asked ([docs/launch.md](launch.md) § The
+rules); with `LAUNCH_ASKS`, each part of the namespace the entry's own path asks name (`files`,
+`commands`, `home`, `temp`, `runtime`, `namespace`, `namespace:read`, `volume:<name>`) that the
+launcher's view holds, granted or referred as a named path of it is, and none the launcher's view
+does not hold, which is left out of the view rather than refused, beside the named paths, whose
+checks and refusals stand ([docs/launch.md](launch.md) § The grant); each `/apps/<identifier>` the
+launcher's view holds, passed down the job; and the app's own storage its entry declares, which a
+path may name only as the child's own. It walks the working directory, when the launch names one, in
+the child's composed view. It installs the view on the child through the view installer sessiond
+handed it (`INSTALL_VIEW`): the launch view's root, the app's tree as the bundle, the working
+directory, and a job badge naming the new view, minted on the jobs endpoint and without
+`JOB_RIGHT_LEADER`, as the granted entry `viewd.job`; and it observes the child, or for a job's
+first process its job, so the view, and at the job's end its badges, are freed.
 
 Reply `SUCCESS` with no word and no cap: the view is installed, and the child may start.
 
 Reply `PENDING` with `data[0]` the ticket and no cap when every path passes the checks above and
-some lie beyond the job's ceiling, or, with `LAUNCH_ASKS`, a part an ask places does: the launch is
+some lie beyond the job's ceiling or are covered only by an ask the rules leave to consent, or, with
+`LAUNCH_ASKS`, a part an ask places is: the launch is
 referred to the leader, nothing is installed and nothing of the caller's is kept, and the child
 stays unstarted. `TICKET` on the same badge reads the referral's end (§ Label 8;
 [docs/launch.md](launch.md) § Referrals).
@@ -332,8 +334,8 @@ stays unstarted. `TICKET` on the same badge reads the referral's end (§ Label 8
 | `LEADER_ONLY` | The entry's `callers` is `leader` and the badge lacks `JOB_RIGHT_LEADER` |
 | `NOT_IN_VIEW` | The launcher's view does not hold a path, an `/apps/<identifier>` or a volume among them |
 | `NOT_DECLARED` | A path names `/settings/<identifier>` or `/containers/<identifier>` that is not the launched app's own storage its entry declares, or the session holds no owner storage |
-| `NOT_ASKED` | No ask of the launched entry covers a path the launch names |
-| `REFERRALS_FULL` | A path, or with `LAUNCH_ASKS` a part an ask places, lies beyond the job's ceiling while the job holds `REFERRALS_PER_JOB` (4) tickets, or the session has spent its ticket serials |
+| `NOT_ASKED` | No ask of the launched entry covers a path the launch names, or only an ask the rules withhold does |
+| `REFERRALS_FULL` | A path, or with `LAUNCH_ASKS` a part an ask places, lies beyond the job's ceiling or is covered only by an ask on consent while the job holds `REFERRALS_PER_JOB` (4) tickets, or the session has spent its ticket serials |
 | `CWD_ABSENT` | The child's composed view does not hold the working directory |
 | `LIMIT` | The view service holds `LAUNCH_VIEWS_MAX` (64) launch views or observes `PROCESSES_MAX` (96) processes, the session has spent its view serials, or the groups of the launched app do not fit the session's `GROUPS_HELD_MAX` (256), or a job's walk to a working directory outside the tmpfs trees is not admitted (`WALKS_PER_JOB` 1 a job, `LAUNCH_WALKS_MAX` 2 in all) |
 | `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |

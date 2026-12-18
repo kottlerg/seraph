@@ -731,10 +731,10 @@ no `/` is looked up in each absolute directory of `PATH`, the `Command`'s when i
 otherwise the process's, in order; the first that does not answer `NotFound` is the one spawned.
 A path under `/apps` or `/commands` with an empty, `.` or `..` component takes the file route.
 
-A launch the view service refers to the job's leader, a path or an ask beyond the job's ceiling,
-installs nothing; std hands the view service a signal with `TICKET`, waits for the ticket's end for
-twice `REFERRAL_TIMEOUT_MS` at most, reads it, and fails the spawn with `PermissionDenied`, since a
-referral ends refused or timed out
+A launch the view service refers to the job's leader, a path or an ask beyond the job's ceiling or
+one the rules leave to consent, installs nothing; std hands the view service a signal with `TICKET`,
+waits for the ticket's end for twice `REFERRAL_TIMEOUT_MS` at most, reads it, and fails the spawn
+with `PermissionDenied`, since a referral ends refused or timed out
 ([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § Referrals).
 
 An app's child takes no capability the spawner did not grant: `CommandExt::namespace_cap`,

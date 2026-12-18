@@ -1,9 +1,9 @@
 # viewd Launch Views
 
-How the view service starts a session's jobs, composes the view of each process a job launches
-from the session's view, installs it, refers a launch beyond its job's ceiling to the leader, and
-frees each. The labels are [ipc-interface.md](ipc-interface.md)'s § Label 4 to § Label 8 and
-§ Label 11, and a job badge's resolves of § Label 2 and § Label 3; the session view these views
+How the view service starts a session's jobs, composes the view of each process a job launches from
+the session's view, installs it, refers a launch beyond its job's ceiling or on consent to the
+leader, and frees each. The labels are [ipc-interface.md](ipc-interface.md)'s § Label 4 to § Label 8
+and § Label 11, and a job badge's resolves of § Label 2 and § Label 3; the session view these views
 are taken from is [view.md](view.md)'s; the model is the [Application
 Model](../../../docs/application-model.md)'s § Launching and the [Filesystem
 Layout](../../../docs/filesystem-layout.md)'s § Launch view.
@@ -73,9 +73,9 @@ session paths of the entries to grant, whether to grant the launched entry's own
    and logged, a `BUSY` with that cause. An entry whose `callers` is `leader` is launched only on a
    badge carrying `JOB_RIGHT_LEADER`.
 4. **Composes the grant** (§ The grant), and holds the app's groups when its entry declares
-   `storage` (§ The launch view's tree). A launch naming a path beyond the job's ceiling ends here:
-   it is referred to the leader and answered `PENDING` with a ticket, and nothing is installed
-   (§ Referrals).
+   `storage` (§ The launch view's tree). A launch naming a path beyond the job's ceiling, or one
+   covered only by an ask on consent (§ The rules), ends here: it is referred to the leader and
+   answered `PENDING` with a ticket, and nothing is installed (§ Referrals).
 5. **Walks the working directory** a launch names in the child's composed view, from its root: a
    path the view does not hold is refused `CWD_ABSENT`. The path is session-shaped, absolute and of
    plain components; one holding an empty, `.` or `..` component is refused `INVALID_ARGUMENT`, and

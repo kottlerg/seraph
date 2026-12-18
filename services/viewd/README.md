@@ -38,7 +38,8 @@ end revokes every capability minted on them
   served by its own threads) composes and installs the launch view of a child `CREATE_FROM_APP` made
   (`LAUNCH_VIEW`), or installs its own launch view on a same-app child of its holder
   (`INHERIT_VIEW`), with the view installer over the leader sessiond hands over (`ADOPT_LEADER`);
-  a launch naming a path beyond its job's ceiling is referred to the leader instead, which reads
+  a launch naming a path beyond its job's ceiling, or one only an ask the rules leave to consent
+  covers, is referred to the leader instead, which reads
   and refuses the referrals (`REFERRALS`), and its launcher reads the end on its job badge
   (`TICKET`) ([docs/launch.md](docs/launch.md)). The leader mints a volume placer on it
   (`VOLUME_PLACER`), a badge that only places a root under the session's `/volumes`

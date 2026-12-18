@@ -807,9 +807,9 @@ fn place(
     }
 }
 
-/// Refer `part`, beyond the ceiling, into `referred` at the narrower of
-/// `caller`'s access and `ask`: `/` refers every entry and volume the
-/// caller holds with it.
+/// Refer `part`, beyond the ceiling or under an ask on consent, into `referred`
+/// at the narrower of `caller`'s access and `ask`: `/` refers every entry and
+/// volume the caller holds with it.
 fn refer(referred: &mut Holdings, part: Part, caller: &Holdings, ask: Access)
 {
     if let Some(access) = caller.access_of(part)

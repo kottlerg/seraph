@@ -51,7 +51,7 @@ pub const GET_LOG_CAP: u64 = 12;
 ///   slot whose name changed after the table was sent.
 /// * The captured-history ring — the complete text lines and records
 ///   init-logd still holds, oldest first, attributed by badge and
-///   timestamped at the original receipt instant.
+///   stamped as init-logd stamped them.
 ///
 /// Wire encoding is documented in
 /// `services/logd/docs/handover-protocol.md` and defined in
@@ -112,7 +112,7 @@ pub const QUERY_SLOTS: u64 = 16;
 /// Read logd's history, newest first or oldest first from a `seq`: every
 /// slot's entries or one badge's, at every level or at a level and the more
 /// severe, as many whole entries per call as one reply holds, each its
-/// sequence, receipt time, slot serial, level, kind, origin, name generation,
+/// sequence, stamp, slot serial, level, kind, origin, name generation,
 /// and bytes. Served only on a badge carrying [`LOG_QUERY_AUTHORITY`] or
 /// [`LOG_FOLLOW_AUTHORITY`]. Wire format: [`crate::log_query`]; specified in
 /// `services/logd/docs/ipc-interface.md` § Queries.

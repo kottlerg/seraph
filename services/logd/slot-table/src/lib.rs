@@ -189,8 +189,9 @@ pub struct HistoryEntry
 {
     /// The sender's badge.
     pub badge: u64,
-    /// Receipt microseconds since boot
-    /// (`system_info(ElapsedUs)`-derived).
+    /// The stamp, microseconds since boot: the time the line was emitted,
+    /// its receipt (`system_info(ElapsedUs)`) less the age its sender
+    /// claimed.
     pub us: u64,
     /// The serial of the sender's slot when the entry was retained
     /// ([`Slot::serial`]); set by [`History`] as it retains the entry.

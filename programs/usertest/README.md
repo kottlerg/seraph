@@ -365,9 +365,17 @@ variables). `test.seraph.nested.files` is the programs set's app any caller may 
 usertest then spawns the file `/system/tests/fixtures/programs/program-modes` with the same
 `descriptor` check on the file's route: the child, numbered by usertest, spawns the file twice with
 descriptor 3 naming it, and checks each child's report as above. usertest, a leader that holds no
-job badge, then spawns `/apps/test.seraph.nested/bin/nested` and `/commands/nested` itself, each
-refused `Unsupported`. Its testers, programs under
-`/system/tests/programs`, spawn by path from their files as before (§ Testers).
+`viewd.job`, then spawns `/apps/test.seraph.nested/bin/nested` and `/commands/nested` itself, naming
+no job badge, each refused `Unsupported`. It then starts a job whose ceiling holds `/files` and
+`/temp` and spawns `/commands/temp`, the command of `test.seraph.asks.temp`, naming that job's badge
+(`CommandExt::job_badge`, [runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Spawning):
+the child's view lists `apps`, `temp`, `scratch` and `self`, `/temp` writable, and holds neither
+`/files`, which the ceiling holds and the entry does not ask, nor `/commands`. On a second job,
+whose ceiling is `/temp`, a spawn of the command in `/files`, which the child's view does not hold,
+fails `NotFound` and starts nothing, the next spawn on the same badge launches the job's first
+process, a third is refused, and a spawn of the `program-modes` file on the badge is refused
+`InvalidInput`, since a job launches no file. Its testers, programs under `/system/tests/programs`,
+spawn by path from their files as before (§ Testers).
 
 ---
 

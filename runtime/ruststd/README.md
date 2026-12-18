@@ -724,11 +724,20 @@ made:
 
 The job badge is the `viewd.job` capability of the process's granted table (§ Bootstrap caps), which
 the view service gives each process it installs a view for
-([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md)). A spawner that holds none (a
-session's leader, a service) is refused `Unsupported` for an `/apps` or a `/commands` path: a
-leader chooses each job's ceiling, so it launches through the view service itself. A bare name with
-no `/` is looked up in each absolute directory of `PATH`, the `Command`'s when it sets one,
-otherwise the process's, in order; the first that does not answer `NotFound` is the one spawned.
+([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md)), or the badge the `Command`
+names (`CommandExt::job_badge`). A session's leader holds no `viewd.job`: it chooses each job's
+ceiling, so it starts a job itself (`JOB_BADGE` on its `viewd.resolver`, launch.md § Jobs and
+badges) and names the job's badge, which stays the caller's, to the spawn. On a named badge a
+program of the spawner's own app is launched as that app's entry (`argv_env::app::on_job_badge`),
+since a leader runs its own app as a job and its badge installs no same-app child, and a path
+outside the apps and `/commands` is refused `InvalidInput`, since a job launches no file. A spawner
+that holds no `viewd.job` and names no badge (a leader, a service) is refused `Unsupported` for an
+`/apps` or a `/commands` path, and nothing is created. The leader's badge launches its job's first
+process once; a launch the view service refuses or refers leaves the job unlaunched, so the next
+spawn on the same badge may launch it. A bare name with no `/` is looked up in each absolute
+directory of `PATH`, the `Command`'s when it sets one, otherwise the process's, in order, passing
+over a directory outside the apps and `/commands` on a named badge; the first that does not answer
+`NotFound` is the one spawned.
 A path under `/apps` or `/commands` with an empty, `.` or `..` component takes the file route.
 
 A launch the view service refers to the job's leader, a path or an ask beyond the job's ceiling or

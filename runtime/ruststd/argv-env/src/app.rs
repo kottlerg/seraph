@@ -5,7 +5,7 @@
 
 //! The pure rules an app's process applies when it spawns and when its runtime
 //! starts (runtime/ruststd/README.md § Spawning, § Compatibility variables):
-//! where a spawned path lies ([`classify`]), the name of a working directory
+//! where a spawned path lies ([`classify`], [`on_job_badge`]), the name of a working directory
 //! under `/self` in the session namespace ([`write_canonical_cwd`]), the
 //! compatibility variables a view's holdings give ([`fixed_value`],
 //! [`write_build_path`]), which of them a spawn across an app boundary drops
@@ -82,6 +82,22 @@ pub fn classify<'a>(path: &'a str, own: Option<&str>) -> SpawnPath<'a>
         },
         ("commands", Some(name)) if component(name) => SpawnPath::Command(name),
         _ => SpawnPath::File,
+    }
+}
+
+/// Where `kind`, a path [`classify`] placed for a spawner whose own app is
+/// `own`, lies when the spawn names a job badge its leader made: a program
+/// of the spawner's own app is the entry of that app that runs it
+/// ([`SpawnPath::AppEntry`]), since a leader runs a program of its own app
+/// as a job, which gets a launch view, and never as a same-app child under
+/// its own view; every other kind is unchanged.
+#[must_use]
+pub fn on_job_badge<'a>(kind: SpawnPath<'a>, own: Option<&'a str>) -> SpawnPath<'a>
+{
+    match (kind, own)
+    {
+        (SpawnPath::OwnProgram(exec), Some(identifier)) => SpawnPath::AppEntry { identifier, exec },
+        (other, _) => other,
     }
 }
 
@@ -355,6 +371,39 @@ mod tests
             }
         );
         assert_eq!(classify("/self/bundle/bin/tool", None), SpawnPath::File);
+    }
+
+    // Defect guarded: a leader's spawn on a job badge it made that takes a
+    // program of its own app as a same-app child, which its badge refuses
+    // (`NOT_INHERITABLE`), so the leader could not run its own app as a job;
+    // or that moves any other kind.
+    #[test]
+    fn on_a_job_badge_an_own_program_is_launched_as_an_entry()
+    {
+        let own = Some("org.example.own");
+        for path in ["/apps/org.example.own/bin/tool", "/self/bundle/bin/tool"]
+        {
+            assert_eq!(
+                on_job_badge(classify(path, own), own),
+                SpawnPath::AppEntry {
+                    identifier: "org.example.own",
+                    exec: "bin/tool"
+                },
+                "{path}"
+            );
+        }
+        for kind in [
+            SpawnPath::Command("ls"),
+            SpawnPath::AppEntry {
+                identifier: "org.example.other",
+                exec: "bin/tool",
+            },
+            SpawnPath::File,
+        ]
+        {
+            assert_eq!(on_job_badge(kind, own), kind);
+            assert_eq!(on_job_badge(kind, None), kind);
+        }
     }
 
     // Defect guarded: a malformed path taken into a tree or /commands, where

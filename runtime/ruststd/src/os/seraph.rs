@@ -4376,6 +4376,29 @@ pub mod process {
         /// view, take them.
         #[stable(feature = "seraph_ext", since = "1.0.0")]
         fn descriptor(&mut self, number: u32, cap: u64) -> &mut Self;
+
+        /// Resolve and launch an app's entry or a command on the job badge
+        /// `badge` (runtime/ruststd/README.md § Spawning): a badge of the kind
+        /// `JOB` that a session's leader made with `JOB_BADGE` on its
+        /// `viewd.resolver`, naming the ceiling it chose for the job
+        /// (services/viewd/docs/launch.md § Jobs and badges). The badge stays
+        /// the caller's: the spawn sends calls on it and deletes nothing, as
+        /// [`Self::restore`]'s handle does. With one, a leader's spawn of a
+        /// `/commands` or `/apps` path launches as a job's process's spawn
+        /// does on its `viewd.job`, its own app's programs as entries, since
+        /// a leader runs its own app as a job; without one, the default `0`,
+        /// the spawn takes the process's own `viewd.job`, and a leader's,
+        /// which holds none, is refused `Unsupported`. A path outside the
+        /// apps and `/commands` is refused `InvalidInput` on a badge, which
+        /// launches no file, and a bare name's `PATH` search passes over the
+        /// directories outside them.
+        ///
+        /// The leader's badge launches its job's first process once: a launch
+        /// it installs a view for marks the job launched, and a later launch on
+        /// it is refused; one the view service refuses or refers leaves it
+        /// unlaunched for the next.
+        #[stable(feature = "seraph_ext", since = "1.0.0")]
+        fn job_badge(&mut self, badge: u64) -> &mut Self;
     }
 
     #[stable(feature = "seraph_ext", since = "1.0.0")]
@@ -4422,6 +4445,11 @@ pub mod process {
 
         fn descriptor(&mut self, number: u32, cap: u64) -> &mut Command {
             self.as_inner_mut().set_descriptor(number, cap);
+            self
+        }
+
+        fn job_badge(&mut self, badge: u64) -> &mut Command {
+            self.as_inner_mut().set_job_badge(badge);
             self
         }
     }

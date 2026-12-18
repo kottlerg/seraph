@@ -1244,13 +1244,14 @@ fn apply_env_overlay(rust_src: &Path, overlay_root: &Path) -> Result<()>
     )
 }
 
-/// Route `std::env::current_dir` / `std::env::set_current_dir` through
-/// the seraph env-imp module on seraph. Upstream dispatches both to
-/// `sys::paths::{getcwd, chdir}`, whose fallback arm returns `Unsupported`.
-/// A seraph arm in `sys/paths/mod.rs` takes those two from
-/// `crate::sys::env::seraph`, which bridges to the cap-native cwd surface in
-/// `crate::os::seraph`, and the rest of the paths surface from upstream's
-/// `unsupported` module.
+/// Route `std::env::current_dir`, `std::env::set_current_dir` and
+/// `std::env::current_exe` through the seraph env-imp module on seraph.
+/// Upstream dispatches them to `sys::paths::{getcwd, chdir, current_exe}`,
+/// whose fallback arm returns `Unsupported`. A seraph arm in
+/// `sys/paths/mod.rs` takes those three from `crate::sys::env::seraph`, which
+/// bridges to the cap-native cwd surface in `crate::os::seraph` and reads the
+/// executable's name from `ProcessInfo`, and the rest of the paths surface
+/// from upstream's `unsupported` module.
 fn apply_paths_overlay(rust_src: &Path) -> Result<()>
 {
     let mod_rs = rust_src.join("library/std/src/sys/paths/mod.rs");
@@ -1259,15 +1260,15 @@ fn apply_paths_overlay(rust_src: &Path) -> Result<()>
         "sys/paths/mod.rs",
         "    target_os = \"windows\" => {\n        mod windows;\n        use windows as imp;\n    }\n",
         "    target_os = \"windows\" => {\n        mod windows;\n        use windows as imp;\n    }\n    \
-         // seraph-overlay: cwd through the cap-native bridge in sys::env::seraph\n    \
+         // seraph-overlay: cwd and current_exe through sys::env::seraph\n    \
          target_os = \"seraph\" => {\n        \
          #[expect(dead_code)]\n        \
          mod unsupported;\n        \
          mod imp {\n            \
-         pub use crate::sys::env::{chdir, getcwd};\n            \
+         pub use crate::sys::env::{chdir, current_exe, getcwd};\n            \
          pub use super::unsupported::{\n                \
-         JoinPathsError, SplitPaths, SplitPathsRef, current_exe, home_dir, join_paths,\n                \
-         split_paths, split_paths_ref, temp_dir,\n            \
+         JoinPathsError, SplitPaths, SplitPathsRef, home_dir, join_paths, split_paths,\n                \
+         split_paths_ref, temp_dir,\n            \
          };\n        \
          }\n    \
          }\n",

@@ -28,9 +28,11 @@ and grants no ambient authority, so code that relies on ambient authority (grant
 permission bits, signalling an arbitrary process number, opening any absolute path without a held
 namespace capability) does not work without change. No compatibility shim sits below the runtimes,
 and conformance to POSIX is not a goal: a runtime presents the POSIX-shaped surfaces its standard
-and the programs it ports need. The surfaces ruststd presents for apps are design intent
-([#2152](https://github.com/kottlerg/seraph/issues/2152),
-[#2153](https://github.com/kottlerg/seraph/issues/2153)), and libc's
+and the programs it ports need. ruststd presents an app's
+environment variables, paths and spawns over its view and its job's capabilities
+([runtime/ruststd/README.md](../runtime/ruststd/README.md) § Spawning, § Compatibility variables);
+its process numbers and descriptors are design intent
+([#2153](https://github.com/kottlerg/seraph/issues/2153)), as are libc's surfaces
 ([#681](https://github.com/kottlerg/seraph/issues/681),
 [#2177](https://github.com/kottlerg/seraph/issues/2177)).
 

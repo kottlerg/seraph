@@ -17,25 +17,162 @@
 //! `BTreeMap` rather than `HashMap`: the set is small (dozens of entries at
 //! most) and lookup is rare, so an ordered tree needs no per-process hash keys
 //! and gives `vars()` a deterministic order.
+//!
+//! In a process that runs in a job's view, the first access then sets each
+//! compatibility variable the blob left absent, from what that view holds
+//! (runtime/ruststd/README.md § Compatibility variables), and keeps the
+//! values the view gives ([`compatibility_values`]), which a spawn across an
+//! app boundary drops while the environment still holds them.
 
-use crate::collections::BTreeMap;
+use crate::collections::{BTreeMap, BTreeSet};
 use crate::ffi::{OsStr, OsString};
 use crate::io;
 use crate::os::seraph::try_startup_info;
 use crate::path::{Path, PathBuf};
-use crate::sync::{Mutex, OnceLock};
+use crate::sync::{Mutex, MutexGuard, OnceLock};
+
+/// The process environment, and the keys the program set or removed while
+/// the compatibility values were not yet known, which their arrival leaves
+/// as the program left them.
+struct State {
+    map: BTreeMap<OsString, OsString>,
+    touched: BTreeSet<OsString>,
+}
 
 // restore: none
-static ENV: OnceLock<Mutex<BTreeMap<OsString, OsString>>> = OnceLock::new();
+static ENV: OnceLock<Mutex<State>> = OnceLock::new();
 
-fn env_map() -> &'static Mutex<BTreeMap<OsString, OsString>> {
-    ENV.get_or_init(|| {
+/// The compatibility values this process's view gives, once an access has
+/// learned them: set under `ENV`'s lock by the access that set them in the
+/// environment.
+// restore: none
+static VIEW_VALUES: OnceLock<Vec<(OsString, OsString)>> = OnceLock::new();
+
+/// The environment, locked, with the compatibility values set in it once
+/// they can be learned ([`settle`]).
+fn lock() -> MutexGuard<'static, State> {
+    let state = ENV.get_or_init(|| {
         let mut map = BTreeMap::new();
         if let Some(info) = try_startup_info() {
             seed_from_blob(&mut map, info.env_blob, info.env_count);
         }
-        Mutex::new(map)
-    })
+        Mutex::new(State { map, touched: BTreeSet::new() })
+    });
+    let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+    // An access that cannot learn them yet leaves the next to ask again.
+    let _ = settle(&mut guard);
+    guard
+}
+
+/// The compatibility values this process's view gives, learned by the
+/// first access that can: each is set in the environment unless the
+/// spawner passed it or the program set or removed it before.
+///
+/// # Errors
+///
+/// The error of a call that learns them (the thread's call deadline passed,
+/// a server failed); the next access asks again.
+fn settle(state: &mut State) -> io::Result<&'static [(OsString, OsString)]> {
+    if let Some(values) = VIEW_VALUES.get() {
+        return Ok(values);
+    }
+    let values = view_values()?;
+    for (key, value) in &values {
+        if !state.touched.contains(key) && !state.map.contains_key(key) {
+            state.map.insert(key.clone(), value.clone());
+        }
+    }
+    state.touched = BTreeSet::new();
+    Ok(VIEW_VALUES.get_or_init(|| values))
+}
+
+/// The compatibility values this process's view gives, each with its value:
+/// those of the compatibility mapping, in a process that runs in a job's
+/// view; none in any other. A spawn across an app boundary drops each the
+/// child's environment still holds at that value.
+///
+/// # Errors
+///
+/// As [`settle`], while they cannot be learned.
+pub(crate) fn compatibility_values() -> io::Result<&'static [(OsString, OsString)]> {
+    let mut guard = lock();
+    settle(&mut guard)
+}
+
+/// The compatibility values of this process's view (`argv_env::app`): in a
+/// process that holds the job badge (`viewd.job`), which runs in the view
+/// a job's launch gave the app whose entry made it, the one kind of view the
+/// mapping describes; none in any other, a session's leader and a service
+/// among them. A node a walk answers not found is not held.
+///
+/// # Errors
+///
+/// The error of the identity query, of a walk that answers otherwise, or of
+/// the listing of `/apps`.
+fn view_values() -> io::Result<Vec<(OsString, OsString)>> {
+    let mut values = Vec::new();
+    if crate::os::seraph::bootstrap_cap(::ipc::viewd_labels::JOB_NAME).is_none() {
+        return Ok(values);
+    }
+    let Some(own) = crate::os::seraph::own_app()? else {
+        return Ok(values);
+    };
+    let root = crate::os::seraph::root_dir_cap();
+    if root == 0 {
+        return Ok(values);
+    }
+    let ipc_buf = crate::os::seraph::current_ipc_buf();
+    if ipc_buf.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "seraph: the compatibility values need a thread with an IPC buffer",
+        ));
+    }
+    let held = |path: &str| match crate::sys::fs::walk_path_to_dir(root, path, ipc_buf) {
+        Ok(walked) => {
+            let _ = syscall::cap_delete(walked.dir_cap);
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
+    let holdings = argv_env::app::Holdings {
+        files: held("/files")?,
+        runtime: held("/runtime")?,
+        settings_common: held("/settings/common")?,
+        settings: held("/self/settings")?,
+        container: held("/self/state")?,
+    };
+    for key in argv_env::app::FIXED_VARS {
+        if let Some(value) = argv_env::app::fixed_value(key, &holdings) {
+            values.push((OsString::from(key), OsString::from(value)));
+        }
+    }
+    let mut trees: Vec<String> = Vec::new();
+    match crate::fs::read_dir("/apps") {
+        Ok(entries) => {
+            for entry in entries {
+                if let Ok(identifier) = entry?.file_name().into_string()
+                    && identifier != own
+                {
+                    trees.push(identifier);
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if !trees.is_empty() {
+        for (key, subpath) in argv_env::app::BUILD_PATH_VARS {
+            let mut value = String::new();
+            if argv_env::app::write_build_path(&mut value, subpath, trees.iter().map(String::as_str))
+                .is_ok()
+            {
+                values.push((OsString::from(key), OsString::from(value)));
+            }
+        }
+    }
+    Ok(values)
 }
 
 /// Parse the spawner-written blob (concatenation of NUL-terminated
@@ -80,15 +217,14 @@ impl Iterator for Env {
 }
 
 pub fn env() -> Env {
-    let guard = env_map().lock().unwrap_or_else(|p| p.into_inner());
+    let guard = lock();
     let snapshot: Vec<(OsString, OsString)> =
-        guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        guard.map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     Env { items: snapshot.into_iter() }
 }
 
 pub fn getenv(key: &OsStr) -> Option<OsString> {
-    let guard = env_map().lock().unwrap_or_else(|p| p.into_inner());
-    guard.get(key).cloned()
+    lock().map.get(key).cloned()
 }
 
 /// Set `key` to `val` in the process environment.
@@ -99,8 +235,11 @@ pub fn getenv(key: &OsStr) -> Option<OsString> {
 /// is sound. The function is `unsafe` because the `sys::env` interface every
 /// platform implements declares it so.
 pub unsafe fn setenv(key: &OsStr, val: &OsStr) -> io::Result<()> {
-    let mut guard = env_map().lock().unwrap_or_else(|p| p.into_inner());
-    guard.insert(key.to_os_string(), val.to_os_string());
+    let mut guard = lock();
+    if VIEW_VALUES.get().is_none() {
+        guard.touched.insert(key.to_os_string());
+    }
+    guard.map.insert(key.to_os_string(), val.to_os_string());
     Ok(())
 }
 
@@ -110,8 +249,11 @@ pub unsafe fn setenv(key: &OsStr, val: &OsStr) -> io::Result<()> {
 /// As [`setenv`]: none beyond `std::env::remove_var`'s own contract, since
 /// the map is behind a mutex.
 pub unsafe fn unsetenv(key: &OsStr) -> io::Result<()> {
-    let mut guard = env_map().lock().unwrap_or_else(|p| p.into_inner());
-    guard.remove(key);
+    let mut guard = lock();
+    if VIEW_VALUES.get().is_none() {
+        guard.touched.insert(key.to_os_string());
+    }
+    guard.map.remove(key);
     Ok(())
 }
 
@@ -140,6 +282,26 @@ pub fn getcwd() -> io::Result<PathBuf> {
              the startup cap does not carry a path string",
         )
     })
+}
+
+/// The path of the executable this process runs, in its view: the tree of
+/// the app whose seal lists it and its seal path there,
+/// `/apps/<identifier>/<path>` (`ProcessInfo::exec_name`), the interpreter's
+/// for an interpreted entry. `Unsupported` in a process no app's entry made,
+/// whose creator named no executable.
+pub fn current_exe() -> io::Result<PathBuf> {
+    let unknown = || {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "seraph: current_exe is known only in a process an app's entry made",
+        )
+    };
+    let info = crate::os::seraph::process_info().ok_or_else(unknown)?;
+    let (identifier, path) = info.exec_name().ok_or_else(unknown)?;
+    let (Ok(identifier), Ok(path)) = (str::from_utf8(identifier), str::from_utf8(path)) else {
+        return Err(unknown());
+    };
+    Ok(PathBuf::from(format!("/apps/{identifier}/{path}")))
 }
 
 pub fn chdir(p: &Path) -> io::Result<()> {

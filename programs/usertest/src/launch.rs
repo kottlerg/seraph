@@ -33,21 +33,21 @@ const CHILD_EXIT_TIMEOUT: Duration = Duration::from_secs(60);
 const ARGV0: &str = "program-modes";
 
 /// A launch the checks make and expect to succeed.
-struct Launch
+pub(crate) struct Launch
 {
     /// The identifier of the launch app; its last component is its entry's
     /// name.
-    identifier: &'static str,
+    pub(crate) identifier: &'static str,
     /// The job's ceiling.
-    ceiling: &'static [&'static str],
+    pub(crate) ceiling: &'static [&'static str],
     /// The paths the launch names.
-    paths: &'static [&'static str],
+    pub(crate) paths: &'static [&'static str],
     /// The working directory the launch names, if any.
-    cwd: Option<&'static str>,
+    pub(crate) cwd: Option<&'static str>,
     /// The checks the child runs on its view.
-    checks: &'static [&'static str],
+    pub(crate) checks: &'static [&'static str],
     /// Whether a second launch on the job badge is tried and refused too.
-    again: bool,
+    pub(crate) again: bool,
 }
 
 /// The launches that succeed, in order.
@@ -357,6 +357,7 @@ pub fn check() -> usize
         .saturating_add(check_referrals(resolver))
         .saturating_add(check_volumes(resolver))
         .saturating_add(crate::inherit::check(resolver))
+        .saturating_add(crate::spawn::check(resolver))
 }
 
 /// The paths `names` spell, as `ipc` takes them.
@@ -764,7 +765,7 @@ pub(crate) fn wait_exit(handle: u64) -> Result<u64, String>
 /// ceiling, the app's entry created with the checks, the launch, and the
 /// child run to its exit. A second launch the job refuses is a case of its
 /// own, added to `failed`.
-fn succeeds(resolver: u64, launch: &Launch, failed: &mut usize) -> Result<(), String>
+pub(crate) fn succeeds(resolver: u64, launch: &Launch, failed: &mut usize) -> Result<(), String>
 {
     let ceiling = paths_of(launch.ceiling)?;
     let job =

@@ -4,14 +4,22 @@
 // runtime/ruststd/src/sys/process/seraph.rs
 
 //! `std::process::Command` for Seraph: spawns the target binary via
-//! `CREATE_FROM_FILE` to procmgr, optionally installs shmem-backed stdio
+//! `CREATE_FROM_FILE` to procmgr, or an app's entry or program via
+//! `CREATE_FROM_APP` given its view by the job badge, by where its path lies
+//! (runtime/ruststd/README.md § Spawning), optionally installs shmem-backed stdio
 //! pipes via `CONFIGURE_PIPE`, hands procmgr a death relay on a per-child
 //! `EventQueue`, starts the child, and surfaces `Child::wait` /
 //! `Child::kill` on top of the resulting caps.
 //!
 //! Wire-up:
 //!   * Create: ipc_call(procmgr_endpoint, CREATE_FROM_FILE, ...).
-//!             Reply caps: [process_handle, thread_for_caller].
+//!             Reply caps: [process_handle, thread_for_caller]. For a path of
+//!             an app or `/commands`: RESOLVE on `viewd.job` (none for an
+//!             own program), then CREATE_FROM_APP; reply caps:
+//!             [launcher_handle], which stands for the process handle.
+//!   * View (an app's child): INHERIT_VIEW (an own program) or LAUNCH_VIEW
+//!             with LAUNCH_ASKS on `viewd.job`, naming the working
+//!             directory, in place of CONFIGURE_NAMESPACE.
 //!   * Pipe (per piped direction): allocate (memory, data_sig, space_sig)
 //!             via Pipe::create_for_child; ipc_call(process_handle,
 //!             CONFIGURE_PIPE, data=[direction, ring_capacity],
@@ -79,7 +87,7 @@ use super::CommandEnvs;
 use super::env::{CommandEnv, CommandResolvedEnvs};
 
 use crate::os::seraph::{call_failed, deadline_call, destroy_process_call, procmgr_busy_call};
-use ipc::{procmgr_errors, procmgr_labels};
+use ipc::{procmgr_errors, procmgr_labels, viewd_errors, viewd_labels};
 
 /// Sentinel `event_post` payload used by `Process::Drop` to unblock the
 /// bridge thread cleanly when the spawner discards the child without
@@ -323,19 +331,47 @@ impl Command {
     }
 
     /// The child's environment: `CommandEnv::capture`, with its `PWD` entry
-    /// (`argv_env::WORKING_DIR_KEY`) naming the path of the directory the
-    /// child's cwd cap addresses, from which the child's `_start` records
+    /// (`argv_env::WORKING_DIR_KEY`) naming `working_dir`, the path of the
+    /// child's working directory, from which the child's `_start` records
     /// the path `std::env::current_dir` reports. The entry is removed when
     /// std does not know that path, so an inherited one never names another
     /// directory. A `PWD` the caller set or removed itself is left as the
-    /// caller left it.
-    fn child_env(&self, inherited: Option<&Path>) -> crate::collections::BTreeMap<EnvKey, OsString> {
+    /// caller left it. For a child launched `across_apps`, each
+    /// compatibility variable that still holds the value the spawner's view
+    /// gives is dropped, whether std set it or a same-app parent passed it,
+    /// unless the caller set it on the `Command`, so the child computes its
+    /// own from its own view (runtime/ruststd/README.md § Compatibility
+    /// variables).
+    ///
+    /// # Errors
+    ///
+    /// For a child launched `across_apps`, the error that leaves the
+    /// spawner's compatibility values unknown
+    /// (`sys::env::compatibility_values`).
+    fn child_env(
+        &self,
+        working_dir: Option<OsString>,
+        across_apps: bool,
+    ) -> io::Result<crate::collections::BTreeMap<EnvKey, OsString>> {
         let mut env = self.env.capture();
+        if across_apps {
+            for (key, value) in crate::sys::env::compatibility_values()? {
+                let set_by_command = self.env.iter().any(|(k, _)| k == key.as_os_str());
+                if !set_by_command
+                    && argv_env::app::dropped_across_apps(
+                        Some(value.as_encoded_bytes()),
+                        env.get(key).map(|v| v.as_encoded_bytes()),
+                    )
+                {
+                    env.remove(key);
+                }
+            }
+        }
         let key = OsStr::new("PWD");
         if self.env.iter().any(|(k, _)| k == key) {
-            return env;
+            return Ok(env);
         }
-        match self.child_working_dir(inherited) {
+        match working_dir {
             Some(path) => {
                 env.insert(key.to_owned(), path);
             }
@@ -343,7 +379,7 @@ impl Command {
                 env.remove(key);
             }
         }
-        env
+        Ok(env)
     }
 
     /// The absolute path of the directory the child's cwd cap will address,
@@ -364,6 +400,168 @@ impl Command {
         };
         argv_env::working_dir(path.as_encoded_bytes())?;
         Some(path)
+    }
+
+    /// Hand a file's child, whose process handle is `process_handle`, its
+    /// namespace caps through `CONFIGURE_NAMESPACE`, so they appear in
+    /// `ProcessInfo.system_root_cap` and `ProcessInfo.current_dir_cap` at
+    /// `_start`. `inherited` is the spawner's cwd cap copied for the child,
+    /// when it inherits it.
+    ///
+    /// Root cap source priority:
+    ///   1. Explicit override via `CommandExt::namespace_cap`.
+    ///   2. Parent-inherit default: `cap_copy` of `root_dir_cap()` into
+    ///      `cspace`.
+    ///
+    /// An inherited cap keeps the endpoint rights of the spawner's, with
+    /// `RIGHTS_EP_GRANT` when that carries it: a create in an anchor moves
+    /// the child's session cap through it (runtime/ruststd/README.md
+    /// § Filesystem sessions). The kernel's copy intersects the mask with
+    /// the source's rights, so vfsd's `SEND`-only system root stays so.
+    ///
+    /// Cwd cap source priority:
+    ///   1. Explicit override via `CommandExt::cwd_dir_cap`.
+    ///   2. Walk parent's root to `self.cwd` (path-based override).
+    ///   3. Parent-inherit default: `inherited`.
+    ///   4. Zero (child has no cwd cap).
+    ///
+    /// procmgr consumes both caps on the IPC regardless of reply label, and
+    /// every cap this takes is gone on return, whatever the outcome.
+    fn configure_namespace(
+        &mut self,
+        cspace: u64,
+        inherited: Option<InheritedCwd>,
+        process_handle: u64,
+        ipc_ptr: *mut u64,
+    ) -> io::Result<()> {
+        let parent_root = crate::os::seraph::root_dir_cap();
+        let ns_cap_to_send: u64 = if self.namespace_cap != 0 {
+            let cap = self.namespace_cap;
+            self.namespace_cap = 0;
+            self.count_overrides();
+            cap
+        } else {
+            match syscall::cap_copy(parent_root, cspace, syscall::RIGHTS_EP_SEND_GRANT) {
+                Ok(slot) => slot,
+                Err(_) => 0,
+            }
+        };
+        let cwd_resolution: io::Result<u64> = if self.cwd_dir_cap != 0 {
+            let cap = self.cwd_dir_cap;
+            self.cwd_dir_cap = 0;
+            self.count_overrides();
+            Ok(cap)
+        } else if let Some(cwd_os) = self.cwd.as_ref() {
+            match cwd_os.to_str() {
+                None => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Command::cwd: path must be UTF-8",
+                )),
+                Some(cwd_str) => crate::sys::fs::walk_path_to_dir(parent_root, cwd_str, ipc_ptr)
+                    .map(|walked| walked.dir_cap)
+                    .map_err(|e| {
+                        io::Error::new(
+                            e.kind(),
+                            crate::format!("Command::cwd: walk failed: {e}"),
+                        )
+                    }),
+            }
+        } else {
+            Ok(inherited.map_or(0, InheritedCwd::into_cap))
+        };
+        let cwd_cap_to_send: u64 = match cwd_resolution {
+            Ok(c) => c,
+            Err(e) => {
+                if ns_cap_to_send != 0 {
+                    let _ = syscall::cap_delete(ns_cap_to_send);
+                }
+                return Err(e);
+            }
+        };
+        if ns_cap_to_send == 0 {
+            // Cwd without a root is rejected by procmgr (root is the
+            // mandatory cap). Drop the orphan slot and skip the IPC.
+            if cwd_cap_to_send != 0 {
+                let _ = syscall::cap_delete(cwd_cap_to_send);
+            }
+            return Ok(());
+        }
+        let mut ns_builder =
+            ipc::IpcMessage::builder(procmgr_labels::CONFIGURE_NAMESPACE).cap(ns_cap_to_send);
+        if cwd_cap_to_send != 0 {
+            ns_builder = ns_builder.cap(cwd_cap_to_send);
+        }
+        let ns_msg = ns_builder.build();
+        // SAFETY: `ipc_ptr` is this thread's registered IPC buffer page.
+        let ns_reply = unsafe { deadline_call(process_handle, &ns_msg, ipc_ptr) };
+        // The caps were transferred by ipc_call regardless of the
+        // reply label; clear our slot indices unconditionally.
+        let _ = syscall::cap_delete(ns_cap_to_send);
+        if cwd_cap_to_send != 0 {
+            let _ = syscall::cap_delete(cwd_cap_to_send);
+        }
+        match ns_reply {
+            Ok(reply) if reply.label == procmgr_errors::SUCCESS => Ok(()),
+            Ok(reply) => Err(map_procmgr_error(reply.label)),
+            Err(e) => Err(call_failed(e, "CONFIGURE_NAMESPACE syscall failed")),
+        }
+    }
+
+    /// The target of the program `program` for a spawner whose own app is
+    /// `own` ([`Target::of`]): a path as it is, and a bare name, one holding
+    /// no `/`, searched in the directories of `PATH` in order
+    /// (`argv_env::app::path_dirs`), the `Command`'s own `PATH` when it sets
+    /// one, else the spawner's. A directory that does not hold the name is
+    /// passed over; any other error ends the search.
+    fn target(&self, program: &str, own: Option<&str>, ipc_ptr: *mut u64) -> io::Result<Target> {
+        if program.contains('/') {
+            return Target::of(program, own, ipc_ptr);
+        }
+        let key = OsStr::new("PATH");
+        let search = match self.env.iter().find(|(k, _)| *k == key) {
+            Some((_, value)) => value.map(OsStr::to_os_string),
+            None if self.env.does_clear() => None,
+            None => crate::env::var_os(key),
+        };
+        let search = search.and_then(|value| value.into_string().ok()).unwrap_or_default();
+        for dir in argv_env::app::path_dirs(&search) {
+            let candidate = crate::format!("{}/{program}", dir.trim_end_matches('/'));
+            match Target::of(&candidate, own, ipc_ptr) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                found => return found,
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Command::spawn: no directory of PATH holds the program",
+        ))
+    }
+
+    /// The working directory a created app's child is given, by its path in
+    /// the session namespace: the `Command::cwd` path, else the spawner's
+    /// recorded one when it is absolute, each under `/self` named by its
+    /// session name for the spawner's own app `own`
+    /// (`argv_env::app::write_canonical_cwd`). The view service walks it in
+    /// the child's view and refuses a path it does not hold; std never
+    /// substitutes another. `None` when std knows no path: the child gets no
+    /// working directory.
+    fn app_working_dir(&self, own: Option<&str>) -> io::Result<Option<String>> {
+        let path = match self.cwd.as_ref() {
+            Some(dir) => dir.to_str().map(String::from).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "Command::cwd: path must be UTF-8")
+            })?,
+            None => match crate::os::seraph::current_dir_path()
+                .and_then(|path| path.into_os_string().into_string().ok())
+                .filter(|path| argv_env::working_dir(path.as_bytes()).is_some())
+            {
+                Some(path) => path,
+                None => return Ok(None),
+            },
+        };
+        let mut canonical = String::new();
+        argv_env::app::write_canonical_cwd(&mut canonical, &path, own)
+            .map_err(|_| io::Error::other("Command::spawn: naming the working directory failed"))?;
+        Ok(Some(canonical))
     }
 
     pub fn get_current_dir(&self) -> Option<&Path> {
@@ -431,6 +629,45 @@ impl Command {
             io::Error::new(io::ErrorKind::InvalidInput, "Command program path must be UTF-8")
         })?;
 
+        // The calling thread's registered IPC buffer: `_start` installs the
+        // main thread's, and `thread_entry` each spawned thread's.
+        let ipc_ptr = crate::os::seraph::current_ipc_buf();
+        if ipc_ptr.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Command::spawn: calling thread has no registered IPC buffer",
+            ));
+        }
+
+        // Where the program's path lies decides what the child is created
+        // from (runtime/ruststd/README.md § Spawning): a file walked from the
+        // spawner's root, created by `CREATE_FROM_FILE`, or an app's entry or
+        // program, created by `CREATE_FROM_APP` and given its view by the
+        // job badge. A bare name is searched in `PATH`. The target holds the
+        // caps the create sends, which its drop deletes on any return before.
+        let own = crate::os::seraph::own_app_identifier();
+        let mut target = self.target(path_str, own, ipc_ptr)?;
+        let view = target.view();
+        if view.is_some()
+            && (self.namespace_cap != 0
+                || self.cwd_dir_cap != 0
+                || !bootstrap.0.is_empty()
+                || restore != 0
+                || self.pinned)
+        {
+            // A launcher installs no namespace and a created app is neither
+            // pinned nor restored; its children take caps from their view.
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Command::spawn: an app's child takes no namespace, cwd cap, bootstrap caps, \
+                 pin or restore",
+            ));
+        }
+        let app_cwd = match view {
+            Some(_) => self.app_working_dir(own)?,
+            None => None,
+        };
+
         // Pack argv (NUL-terminated UTF-8 concatenation of self.args). The
         // process ABI defines the blob as UTF-8 strings, so a non-UTF-8
         // argument is refused rather than passed through.
@@ -455,15 +692,22 @@ impl Command {
 
         // The spawner's cwd cap, copied with its path in one snapshot when the
         // child inherits it, so a concurrent `set_current_dir` cannot give the
-        // child one directory's cap and another's `PWD`.
-        let mut inherited_cwd = (self.cwd_dir_cap == 0 && self.cwd.is_none())
+        // child one directory's cap and another's `PWD`. A created app's child
+        // is given its working directory by path instead.
+        let mut inherited_cwd = (view.is_none() && self.cwd_dir_cap == 0 && self.cwd.is_none())
             .then(|| InheritedCwd::take(info.self_cspace));
+        let working_dir = match view {
+            Some(_) => app_cwd.clone().map(OsString::from),
+            None => {
+                self.child_working_dir(inherited_cwd.as_ref().and_then(|c| c.path.as_deref()))
+            }
+        };
 
         // Pack env (NUL-terminated KEY=VALUE concatenation of CommandEnv.capture(),
         // with the child's `PWD` entry, `Command::child_env`), UTF-8 like argv.
         let mut env_blob: Vec<u8> = Vec::new();
         let mut env_count: u64 = 0;
-        for (key, val) in self.child_env(inherited_cwd.as_ref().and_then(|c| c.path.as_deref())) {
+        for (key, val) in self.child_env(working_dir, target.launches())? {
             let (Some(key_str), Some(val_str)) = (key.to_str(), val.to_str()) else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -487,19 +731,9 @@ impl Command {
             env_count += 1;
         }
 
-        // The calling thread's registered IPC buffer: `_start` installs the
-        // main thread's, and `thread_entry` each spawned thread's.
-        let ipc_ptr = crate::os::seraph::current_ipc_buf();
-        if ipc_ptr.is_null() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Command::spawn: calling thread has no registered IPC buffer",
-            ));
-        }
-
-        // Fund the argv/env cap before the binary is looked up or any cap is
-        // minted: a spawner that cannot fund it gets `ArgumentListTooLong`
-        // with nothing to unwind. `ArgvEnvCap::settle` after the create call
+        // Fund the argv/env cap before any cap is minted: a spawner that
+        // cannot fund it gets `ArgumentListTooLong` with nothing to unwind
+        // but the target. `ArgvEnvCap::settle` after the create call
         // returns its run to memmgr (procmgr has copied the blobs by then),
         // or withholds it on `ARGV_ENV_STILL_MAPPED`.
         // A restore carries no argv or env: the child takes the checkpoint's.
@@ -511,30 +745,8 @@ impl Command {
             None
         };
 
-        // Walk the spawner's namespace cap to the binary node. The
-        // resulting badged SEND on the owning fs driver's namespace
-        // endpoint is transferred to procmgr in caps[0] of CREATE_FROM_FILE
-        // — procmgr never holds a namespace cap.
-        let parent_root = crate::os::seraph::root_dir_cap();
-        if parent_root == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Command::spawn: no root_dir_cap configured (cannot resolve binary path)",
-            ));
-        }
-        let walked = crate::sys::fs::walk_path_to_file(parent_root, path_str, ipc_ptr)
-            .map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    crate::format!("Command::spawn: binary lookup failed: {e}"),
-                )
-            })?;
-        let file_cap = walked.file_cap;
-        let file_size = walked.size;
-        let name = signed_name(path_str);
-
-        // Create the per-child death `EventQueue` BEFORE issuing
-        // CREATE_FROM_FILE so a POST-only copy can ride along as the
+        // Create the per-child death `EventQueue` BEFORE issuing the create
+        // so a POST-only copy can ride along as the
         // death-relay cap. procmgr holds the relay from the create on, before
         // the child can run, and posts the child's end to it once, after its
         // teardown, whoever ends it: the one exit reason it gives the process
@@ -548,12 +760,7 @@ impl Command {
         let death_eq = crate::sys::alloc::seraph::object_slab_retype(bytes, |slab| {
             syscall::event_queue_create(slab, DEATH_EQ_CAPACITY).ok()
         })
-        .ok_or_else(|| {
-                // The child does not exist yet; just drop the file cap we
-                // would otherwise transfer to procmgr.
-                let _ = syscall::cap_delete(file_cap);
-                io::Error::other("event_queue_create for child failed")
-            })?;
+        .ok_or_else(|| io::Error::other("event_queue_create for child failed"))?;
 
         // Derive a POST-only copy of the death queue to hand to procmgr.
         // `ipc_call` MOVES it into procmgr's CSpace, so the spawner keeps
@@ -562,16 +769,15 @@ impl Command {
             Ok(slot) => slot,
             Err(_) => {
                 let _ = syscall::cap_delete(death_eq);
-                let _ = syscall::cap_delete(file_cap);
                 return Err(io::Error::other("cap_derive death-relay POST failed"));
             }
         };
 
         // The creator endpoint of a child given bootstrap caps: its badged
-        // SEND rides at cap[1], and procmgr installs a copy as the child's
-        // `creator_endpoint_cap`. A child given none gets no creator
-        // endpoint, the request carrying no cap[1]. Dropped at the end of
-        // `spawn`, which deletes the endpoint once its rounds are served.
+        // SEND rides after the target's caps, and procmgr installs a copy as
+        // the child's `creator_endpoint_cap`. A child given none gets no
+        // creator endpoint. Dropped at the end of `spawn`, which deletes the
+        // endpoint once its rounds are served.
         let creator = if bootstrap.0.is_empty() {
             None
         } else {
@@ -580,7 +786,6 @@ impl Command {
                 None => {
                     let _ = syscall::cap_delete(death_relay);
                     let _ = syscall::cap_delete(death_eq);
-                    let _ = syscall::cap_delete(file_cap);
                     return Err(io::Error::other("creator endpoint for child failed"));
                 }
             }
@@ -595,7 +800,6 @@ impl Command {
                 Err(_) => {
                     let _ = syscall::cap_delete(death_relay);
                     let _ = syscall::cap_delete(death_eq);
-                    let _ = syscall::cap_delete(file_cap);
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "Command::spawn: the restore's object handle cannot be copied",
@@ -604,62 +808,38 @@ impl Command {
             },
         };
 
-        // Caps: [file_cap, creator_endpoint?, argv_env? | object?,
-        // death_relay]. The creator endpoint is present only for a child
-        // given bootstrap caps; the argv/env cap (flagged by
-        // `CREATE_ARGV_ENV`) or a restore's object handle (flagged by
-        // `CREATE_RESTORE`) and the death relay (flagged by
-        // `CREATE_DEATH_RELAY`) are the trailing caps, the relay last.
-        let pinned_flag = if self.pinned {
-            procmgr_labels::CREATE_PINNED
-        } else {
-            0
-        };
-        let private_image_flag = if self.private_image {
-            procmgr_labels::CREATE_PRIVATE_IMAGE
-        } else {
-            0
-        };
-        let label = procmgr_labels::CREATE_FROM_FILE
-            | pinned_flag
-            | private_image_flag
+        // Caps: the target's (the file's cap, or the app's directory and an
+        // interpreted entry's interpreter's), then the creator endpoint, present
+        // only for a child given bootstrap caps; then the argv/env cap (flagged
+        // by `CREATE_ARGV_ENV`) or a restore's object handle (flagged by
+        // `CREATE_RESTORE`), and the death relay (flagged by
+        // `CREATE_DEATH_RELAY`), last.
+        let flags = if self.pinned { procmgr_labels::CREATE_PINNED } else { 0 }
+            | if self.private_image { procmgr_labels::CREATE_PRIVATE_IMAGE } else { 0 }
             | procmgr_labels::CREATE_DEATH_RELAY
-            | procmgr_labels::create_sched_bits(self.priority, self.sched_max)
-            | if argv_env.is_some() { procmgr_labels::CREATE_ARGV_ENV } else { 0 }
-            | if restore_copy != 0 { procmgr_labels::CREATE_RESTORE } else { 0 };
-        let builder = ipc::IpcMessage::builder(label).word(0, file_size).cap(file_cap);
-        let builder = match &creator {
-            Some(creator) => builder.cap(creator.send),
-            None => builder,
+            | procmgr_labels::create_sched_bits(self.priority, self.sched_max);
+        let (mut msg, create_what) = match target.request(
+            flags,
+            argv_env.as_ref(),
+            restore_copy,
+            creator.as_ref().map(|creator| creator.send),
+            death_relay,
+        ) {
+            Ok(request) => request,
+            Err(e) => {
+                let _ = syscall::cap_delete(restore_copy);
+                let _ = syscall::cap_delete(death_relay);
+                let _ = syscall::cap_delete(death_eq);
+                return Err(e);
+            }
         };
-        let builder = match &argv_env {
-            Some(memory) => builder
-                .words(procmgr_labels::CREATE_FIRST_WORD, &memory.header_words())
-                .cap(memory.cap()),
-            None if restore_copy != 0 => builder.cap(restore_copy),
-            None => builder,
-        };
-        // The binary's path, the name procmgr verifies it was signed under,
-        // rides in the name block after the header.
-        let Some(builder) = procmgr_labels::with_create_name(builder, label, &name) else {
-            let _ = syscall::cap_delete(restore_copy);
-            let _ = syscall::cap_delete(death_relay);
-            let _ = syscall::cap_delete(death_eq);
-            let _ = syscall::cap_delete(file_cap);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidFilename,
-                "Command::spawn: binary path too long to verify",
-            ));
-        };
-        // Death relay is the trailing cap (peeled off the tail procmgr-side).
-        let mut msg = builder.cap(death_relay).build();
 
         // SAFETY: `ipc_ptr` is this thread's registered IPC buffer page.
-        // file_cap, the argv/env cap and death_relay ownership transfer to
-        // procmgr via the IPC; procmgr cap_deletes the file cap and the
-        // argv/env cap before it replies, and keeps the relay for the child's
-        // life. A refusal `BUSY` returns them, and the call sends them again
-        // (`procmgr_busy_call`).
+        // The target's caps, the argv/env cap and death_relay ownership
+        // transfer to procmgr via the IPC; procmgr cap_deletes the target's
+        // caps and the argv/env cap once it has read them, and keeps the relay
+        // for the child's life. A refusal `BUSY` returns them, and the call
+        // sends them again (`procmgr_busy_call`).
         let reply = unsafe { procmgr_busy_call(procmgr_ep, &mut msg, ipc_ptr) };
         // procmgr holds no copy of the argv/env cap now; the run goes back
         // to memmgr unless procmgr may still map its pages.
@@ -675,22 +855,31 @@ impl Command {
         }
         let reply = reply.map_err(|e| {
             let _ = syscall::cap_delete(death_eq);
-            call_failed(e, "CREATE_FROM_FILE syscall failed")
+            call_failed(e, create_what)
         })?;
         if reply.label != procmgr_errors::SUCCESS {
             let _ = syscall::cap_delete(death_eq);
             return Err(map_procmgr_error(reply.label));
         }
 
+        // A file's child comes with its process handle and a thread cap; an
+        // app's with its launcher handle alone, which starts, queries, pipes
+        // and destroys it (services/procmgr/docs/ipc-interface.md § Label 39),
+        // and no thread cap.
         let reply_caps = reply.caps();
-        if reply_caps.len() < 2 {
-            let _ = syscall::cap_delete(death_eq);
-            return Err(io::Error::other(
-                "CREATE_FROM_FILE reply missing process_handle or thread cap",
-            ));
-        }
-        let process_handle = reply_caps[0];
-        let thread_cap = reply_caps[1];
+        let (process_handle, thread_cap) = match (view, reply_caps) {
+            (None, &[handle, thread, ..]) => (handle, thread),
+            (Some(_), &[handle, ..]) => (handle, 0),
+            _ => {
+                let _ = syscall::cap_delete(death_eq);
+                for &cap in reply_caps {
+                    let _ = syscall::cap_delete(cap);
+                }
+                return Err(io::Error::other(crate::format!(
+                    "{create_what}: the reply lacks the child's handle or thread cap"
+                )));
+            }
+        };
 
         // The death queue is not bound to the child's main thread: that
         // thread's own end is not the process's when another thread ended the
@@ -850,148 +1039,37 @@ impl Command {
             None
         };
 
-        // Hand the child its namespace caps via `CONFIGURE_NAMESPACE`
-        // BEFORE start so they appear in `ProcessInfo.system_root_cap`
-        // and `ProcessInfo.current_dir_cap` at `_start`.
-        //
-        // Root cap source priority:
-        //   1. Explicit override via `CommandExt::namespace_cap`.
-        //   2. Parent-inherit default: `cap_copy` of `root_dir_cap()`.
-        //
-        // An inherited cap keeps the endpoint rights of the spawner's, with
-        // `RIGHTS_EP_GRANT` when that carries it: a create in an anchor moves
-        // the child's session cap through it (runtime/ruststd/README.md
-        // § Filesystem sessions). The kernel's copy intersects the mask with
-        // the source's rights, so vfsd's `SEND`-only system root stays so.
-        //
-        // Cwd cap source priority:
-        //   1. Explicit override via `CommandExt::cwd_dir_cap`.
-        //   2. Walk parent's root to `self.cwd` (path-based override).
-        //   3. Parent-inherit default: `cap_copy` of `current_dir_cap()`.
-        //   4. Zero (child has no cwd cap).
-        //
-        // procmgr consumes both caps on the IPC regardless of reply label.
-        let ns_cap_to_send: u64 = if self.namespace_cap != 0 {
-            let cap = self.namespace_cap;
-            self.namespace_cap = 0;
-            self.count_overrides();
-            cap
-        } else {
-            match syscall::cap_copy(parent_root, info.self_cspace, syscall::RIGHTS_EP_SEND_GRANT) {
-                Ok(slot) => slot,
-                Err(_) => 0,
-            }
+        // Give the child its namespace before start, so it is in place at
+        // `_start`: a file's child takes the spawner's through
+        // `CONFIGURE_NAMESPACE` (`Command::configure_namespace`), an app's
+        // its view through the job badge (`install_view`).
+        let configured = match view {
+            None => self.configure_namespace(
+                info.self_cspace,
+                inherited_cwd.take(),
+                process_handle,
+                ipc_ptr,
+            ),
+            Some(view) => install_view(view, process_handle, app_cwd.as_deref(), ipc_ptr),
         };
-        let cwd_resolution: io::Result<u64> = if self.cwd_dir_cap != 0 {
-            let cap = self.cwd_dir_cap;
-            self.cwd_dir_cap = 0;
-            self.count_overrides();
-            Ok(cap)
-        } else if let Some(cwd_os) = self.cwd.as_ref() {
-            match cwd_os.to_str() {
-                None => Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Command::cwd: path must be UTF-8",
-                )),
-                Some(cwd_str) => crate::sys::fs::walk_path_to_dir(parent_root, cwd_str, ipc_ptr)
-                    .map(|walked| walked.dir_cap)
-                    .map_err(|e| {
-                        io::Error::new(
-                            e.kind(),
-                            crate::format!("Command::cwd: walk failed: {e}"),
-                        )
-                    }),
-            }
-        } else {
-            Ok(inherited_cwd.take().map_or(0, InheritedCwd::into_cap))
-        };
-        let cwd_cap_to_send: u64 = match cwd_resolution {
-            Ok(c) => c,
-            Err(e) => {
-                if ns_cap_to_send != 0 {
-                    let _ = syscall::cap_delete(ns_cap_to_send);
+        if let Err(e) = configured {
+            if let Some(b) = bridge {
+                let _ = syscall::event_post(death_eq, BRIDGE_SENTINEL_DROP);
+                if let Some(h) = b.handle {
+                    let _ = h.join();
                 }
-                if let Some(b) = bridge {
-                    let _ = syscall::event_post(death_eq, BRIDGE_SENTINEL_DROP);
-                    if let Some(h) = b.handle {
-                        let _ = h.join();
-                    }
-                    let _ = syscall::cap_delete(b.completion_notification);
-                }
-                mark_spawn_failure_pipes(
-                    child_stdin_pipe.as_deref(),
-                    child_stdout_pipe.as_deref(),
-                    child_stderr_pipe.as_deref(),
-                );
-                let _ = syscall::cap_delete(death_eq);
-                let _ = syscall::cap_delete(thread_cap);
-                destroy_child(process_handle);
-                let _ = syscall::cap_delete(process_handle);
-                return Err(e);
+                let _ = syscall::cap_delete(b.completion_notification);
             }
-        };
-        if ns_cap_to_send == 0 && cwd_cap_to_send != 0 {
-            // Cwd without a root is rejected by procmgr (root is the
-            // mandatory cap). Drop the orphan slot and skip the IPC.
-            let _ = syscall::cap_delete(cwd_cap_to_send);
-        }
-        if ns_cap_to_send != 0 {
-            let ns_cap = ns_cap_to_send;
-            let mut ns_builder = ipc::IpcMessage::builder(procmgr_labels::CONFIGURE_NAMESPACE)
-                .cap(ns_cap);
-            if cwd_cap_to_send != 0 {
-                ns_builder = ns_builder.cap(cwd_cap_to_send);
-            }
-            let ns_msg = ns_builder.build();
-            // SAFETY: `ipc_ptr` is this thread's registered IPC buffer page.
-            let ns_reply = unsafe { deadline_call(process_handle, &ns_msg, ipc_ptr) };
-            // The caps were transferred by ipc_call regardless of the
-            // reply label; clear our slot indices unconditionally.
-            let _ = syscall::cap_delete(ns_cap);
-            if cwd_cap_to_send != 0 {
-                let _ = syscall::cap_delete(cwd_cap_to_send);
-            }
-            match ns_reply {
-                Ok(reply) if reply.label == procmgr_errors::SUCCESS => {}
-                Ok(reply) => {
-                    if let Some(b) = bridge {
-                        let _ = syscall::event_post(death_eq, BRIDGE_SENTINEL_DROP);
-                        if let Some(h) = b.handle {
-                            let _ = h.join();
-                        }
-                        let _ = syscall::cap_delete(b.completion_notification);
-                    }
-                    mark_spawn_failure_pipes(
-                        child_stdin_pipe.as_deref(),
-                        child_stdout_pipe.as_deref(),
-                        child_stderr_pipe.as_deref(),
-                    );
-                    let _ = syscall::cap_delete(death_eq);
-                    let _ = syscall::cap_delete(thread_cap);
-                    destroy_child(process_handle);
-                    let _ = syscall::cap_delete(process_handle);
-                    return Err(map_procmgr_error(reply.label));
-                }
-                Err(e) => {
-                    if let Some(b) = bridge {
-                        let _ = syscall::event_post(death_eq, BRIDGE_SENTINEL_DROP);
-                        if let Some(h) = b.handle {
-                            let _ = h.join();
-                        }
-                        let _ = syscall::cap_delete(b.completion_notification);
-                    }
-                    mark_spawn_failure_pipes(
-                        child_stdin_pipe.as_deref(),
-                        child_stdout_pipe.as_deref(),
-                        child_stderr_pipe.as_deref(),
-                    );
-                    let _ = syscall::cap_delete(death_eq);
-                    let _ = syscall::cap_delete(thread_cap);
-                    destroy_child(process_handle);
-                    let _ = syscall::cap_delete(process_handle);
-                    return Err(call_failed(e, "CONFIGURE_NAMESPACE syscall failed"));
-                }
-            }
+            mark_spawn_failure_pipes(
+                child_stdin_pipe.as_deref(),
+                child_stdout_pipe.as_deref(),
+                child_stderr_pipe.as_deref(),
+            );
+            let _ = syscall::cap_delete(death_eq);
+            let _ = syscall::cap_delete(thread_cap);
+            destroy_child(process_handle);
+            let _ = syscall::cap_delete(process_handle);
+            return Err(e);
         }
 
         // Kick the child off.
@@ -1865,7 +1943,406 @@ fn map_procmgr_error(code: u64) -> io::Error {
         procmgr_errors::RELEASE_NOT_SERVED => {
             io::Error::new(io::ErrorKind::Unsupported, "RELEASE_NOT_SERVED")
         }
+        procmgr_errors::UNAUTHORIZED => {
+            io::Error::new(io::ErrorKind::PermissionDenied, "UNAUTHORIZED")
+        }
+        procmgr_errors::NOT_IN_SEAL => io::Error::new(io::ErrorKind::NotFound, "NOT_IN_SEAL"),
+        procmgr_errors::SEAL_MISMATCH => {
+            io::Error::new(io::ErrorKind::InvalidData, "SEAL_MISMATCH")
+        }
+        procmgr_errors::FILE_MISMATCH => {
+            io::Error::new(io::ErrorKind::InvalidData, "FILE_MISMATCH")
+        }
+        procmgr_errors::INTERPRETER_REFUSED => {
+            io::Error::new(io::ErrorKind::InvalidData, "INTERPRETER_REFUSED")
+        }
         procmgr_errors::UNKNOWN_OPCODE => io::Error::other("UNKNOWN_OPCODE"),
         other => io::Error::other(format!("procmgr error {other}")),
     }
+}
+
+/// What a spawn creates its child from, by where the program's path lies
+/// (`argv_env::app::classify`; runtime/ruststd/README.md § Spawning), with
+/// the capabilities the create request sends, which its drop deletes while
+/// they are still here.
+struct Target {
+    from: Source,
+    /// The file's cap, or the app's directory: the create's cap[0].
+    first: u64,
+    /// The interpreter's directory of an interpreted entry, else zero.
+    interpreter: u64,
+}
+
+/// Where a [`Target`] lies.
+enum Source {
+    /// A file walked from the spawner's root, of `size` bytes, signed under
+    /// `name`: `CREATE_FROM_FILE`, the child given the spawner's namespace.
+    File { size: u64, name: Vec<u8> },
+    /// A program of the spawner's own app at the seal path `path`:
+    /// `CREATE_FROM_APP` with `CREATE_APP_OWN_PROGRAM`, the child given the
+    /// spawner's view through `job` (`INHERIT_VIEW`).
+    Own { path: String, job: u64 },
+    /// An entry the job badge `job` resolved, whose app block `answer`
+    /// holds (`viewd_labels::ResolveAnswer`): `CREATE_FROM_APP`, the child
+    /// launched into the job (`LAUNCH_VIEW` with `LAUNCH_ASKS`).
+    Entry { answer: ipc::IpcMessage, job: u64 },
+}
+
+/// How a created app's child takes its view: on the job badge `job`, which
+/// the runtime's table keeps, by `INHERIT_VIEW` when `inherit`, else by a
+/// launch.
+#[derive(Clone, Copy)]
+struct AppView {
+    job: u64,
+    inherit: bool,
+}
+
+impl Target {
+    /// The target of the program at `path` for a spawner whose own app is
+    /// `own`: a file walked from `root` as today for a path outside
+    /// `/apps`, `/self/bundle` and `/commands`, and otherwise an app's,
+    /// resolved through the job badge the spawner's table holds as
+    /// `viewd.job`.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for a path of an app or `/commands` in a process that
+    /// holds no `viewd.job` (a session's leader, a service), or an own
+    /// program in one that holds no bundle; the walk's error for a file; the
+    /// view service's, mapped, for a resolve it refuses.
+    fn of(path: &str, own: Option<&str>, ipc_ptr: *mut u64) -> io::Result<Target> {
+        use argv_env::app::SpawnPath;
+        let kind = argv_env::app::classify(path, own);
+        if kind == SpawnPath::File {
+            let root = crate::os::seraph::root_dir_cap();
+            if root == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Command::spawn: no root_dir_cap configured (cannot resolve binary path)",
+                ));
+            }
+            let walked = crate::sys::fs::walk_path_to_file(root, path, ipc_ptr).map_err(|e| {
+                io::Error::new(e.kind(), crate::format!("Command::spawn: binary lookup failed: {e}"))
+            })?;
+            return Ok(Target {
+                from: Source::File { size: walked.size, name: signed_name(path) },
+                first: walked.file_cap,
+                interpreter: 0,
+            });
+        }
+        let job = crate::os::seraph::bootstrap_cap(viewd_labels::JOB_NAME).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Command::spawn: an app or a command is spawned through a viewd.job this process does not hold",
+            )
+        })?;
+        let request = match kind {
+            SpawnPath::OwnProgram(program) => {
+                let bundle =
+                    crate::os::seraph::process_info().map_or(0, |info| info.bundle_cap);
+                if bundle == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "Command::spawn: an own program is spawned from a bundle this process does not hold",
+                    ));
+                }
+                let copy = syscall::cap_derive(bundle, syscall::RIGHTS_EP_SEND_GRANT).map_err(|_| {
+                    io::Error::new(io::ErrorKind::OutOfMemory, "Command::spawn: copying the bundle failed")
+                })?;
+                return Ok(Target {
+                    from: Source::Own { path: program.to_owned(), job },
+                    first: copy,
+                    interpreter: 0,
+                });
+            }
+            SpawnPath::Command(name) => viewd_labels::resolve_message(name.as_bytes()),
+            SpawnPath::AppEntry { identifier, exec } => {
+                viewd_labels::resolve_exec_message(identifier.as_bytes(), exec.as_bytes())
+            }
+            SpawnPath::File => None,
+        };
+        let request = request.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidFilename, "Command::spawn: name too long to resolve")
+        })?;
+        // SAFETY: `ipc_ptr` is this thread's registered IPC buffer page.
+        let answer = unsafe { deadline_call(job, &request, ipc_ptr) }
+            .map_err(|e| call_failed(e, "RESOLVE on viewd.job failed"))?;
+        let resolved = viewd_labels::ResolveAnswer::from_reply(&answer).map(|a| a.interpreted);
+        let caps: Vec<u64> = answer.caps().to_vec();
+        match (answer.label, resolved) {
+            // `from_reply` read one cap, or two for an interpreted entry.
+            (viewd_errors::SUCCESS, Some(interpreted)) => Ok(Target {
+                first: caps.first().copied().unwrap_or(0),
+                interpreter: if interpreted { caps.get(1).copied().unwrap_or(0) } else { 0 },
+                from: Source::Entry { answer, job },
+            }),
+            (label, _) => {
+                for cap in caps {
+                    let _ = syscall::cap_delete(cap);
+                }
+                Err(if label == viewd_errors::SUCCESS {
+                    io::Error::other("Command::spawn: the view service's resolve answer does not decode")
+                } else {
+                    map_viewd_error(label)
+                })
+            }
+        }
+    }
+
+    /// How the child takes its view: `None` for a file's, which takes the
+    /// spawner's namespace.
+    fn view(&self) -> Option<AppView> {
+        match self.from {
+            Source::File { .. } => None,
+            Source::Own { job, .. } => Some(AppView { job, inherit: true }),
+            Source::Entry { job, .. } => Some(AppView { job, inherit: false }),
+        }
+    }
+
+    /// Whether the child is launched across an app boundary, an entry of an
+    /// app or a command, which computes its own compatibility variables.
+    fn launches(&self) -> bool {
+        matches!(self.from, Source::Entry { .. })
+    }
+
+    /// The create request of this target with the label bits `flags` (the
+    /// scheduling, image and death-relay bits), the argv/env cap `argv_env`
+    /// or a restore's object handle `restore`, the creator endpoint
+    /// `creator` and the death relay `relay`, its last cap; the name of
+    /// its label for a failed call. The target's own caps move into the
+    /// request.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidFilename` for a name or a path past the request's bound; the
+    /// target keeps its caps, and the caller deletes the others.
+    fn request(
+        &mut self,
+        flags: u64,
+        argv_env: Option<&crate::os::seraph::process::ArgvEnvCap>,
+        restore: u64,
+        creator: Option<u64>,
+        relay: u64,
+    ) -> io::Result<(ipc::IpcMessage, &'static str)> {
+        let too_long = |what| io::Error::new(io::ErrorKind::InvalidFilename, what);
+        let with_argv = if argv_env.is_some() { procmgr_labels::CREATE_ARGV_ENV } else { 0 };
+        let (builder, what) = match &self.from {
+            Source::File { size, name } => {
+                let label = procmgr_labels::CREATE_FROM_FILE
+                    | flags
+                    | with_argv
+                    | if restore != 0 { procmgr_labels::CREATE_RESTORE } else { 0 };
+                let builder = ipc::IpcMessage::builder(label).word(0, *size).cap(self.first);
+                let builder = match creator {
+                    Some(creator) => builder.cap(creator),
+                    None => builder,
+                };
+                let builder = match argv_env {
+                    Some(memory) => builder
+                        .words(procmgr_labels::CREATE_FIRST_WORD, &memory.header_words())
+                        .cap(memory.cap()),
+                    None if restore != 0 => builder.cap(restore),
+                    None => builder,
+                };
+                // The binary's path, the name procmgr verifies it was signed
+                // under, rides in the name block after the header.
+                let builder = procmgr_labels::with_create_name(builder, label, name)
+                    .ok_or_else(|| too_long("Command::spawn: binary path too long to verify"))?;
+                (builder, "CREATE_FROM_FILE syscall failed")
+            }
+            Source::Own { path, .. } => {
+                let target = procmgr_labels::AppTarget::OwnProgram { path: path.as_bytes() };
+                let label = procmgr_labels::CREATE_FROM_APP
+                    | procmgr_labels::CREATE_APP_OWN_PROGRAM
+                    | flags
+                    | with_argv;
+                (
+                    app_request(label, &target, self.first, 0, argv_env)
+                        .ok_or_else(|| too_long("Command::spawn: program path too long"))?,
+                    "CREATE_FROM_APP syscall failed",
+                )
+            }
+            Source::Entry { answer, .. } => {
+                let Some(resolved) = viewd_labels::ResolveAnswer::from_reply(answer) else {
+                    return Err(io::Error::other("Command::spawn: the resolve answer does not decode"));
+                };
+                let label = procmgr_labels::CREATE_FROM_APP
+                    | if self.interpreter != 0 { procmgr_labels::CREATE_APP_INTERPRETER } else { 0 }
+                    | flags
+                    | with_argv;
+                (
+                    app_request(label, &resolved.target(), self.first, self.interpreter, argv_env)
+                        .ok_or_else(|| too_long("Command::spawn: app block does not encode"))?,
+                    "CREATE_FROM_APP syscall failed",
+                )
+            }
+        };
+        // The request owns the target's caps from here on.
+        self.first = 0;
+        self.interpreter = 0;
+        Ok((builder.cap(relay).build(), what))
+    }
+}
+
+impl Drop for Target {
+    fn drop(&mut self) {
+        for cap in [self.first, self.interpreter] {
+            if cap != 0 {
+                let _ = syscall::cap_delete(cap);
+            }
+        }
+    }
+}
+
+/// The builder of a `CREATE_FROM_APP` labelled `label` of `target`, from the
+/// directory `directory` and, when non-zero, the interpreter's directory
+/// `interpreter`, carrying `argv_env` when given; the death relay is
+/// appended by the caller. `None` when the app block does not encode.
+fn app_request(
+    label: u64,
+    target: &procmgr_labels::AppTarget<'_>,
+    directory: u64,
+    interpreter: u64,
+    argv_env: Option<&crate::os::seraph::process::ArgvEnvCap>,
+) -> Option<ipc::IpcMessageBuilder> {
+    let builder = ipc::IpcMessage::builder(label);
+    let builder = match argv_env {
+        Some(memory) => builder.words(0, &memory.header_words()),
+        None => builder,
+    };
+    let builder = procmgr_labels::with_app_target(builder, label, target)?.cap(directory);
+    let builder = if interpreter != 0 { builder.cap(interpreter) } else { builder };
+    Some(match argv_env {
+        Some(memory) => builder.cap(memory.cap()),
+        None => builder,
+    })
+}
+
+/// Give the created app's child whose launcher handle is `handle` its view
+/// through `view` (runtime/ruststd/README.md § Spawning): `INHERIT_VIEW` for
+/// a program of the spawner's own app, else `LAUNCH_VIEW` naming no path and
+/// granting the entry's own asks (`LAUNCH_ASKS`) from the spawner's view;
+/// each naming the working directory `cwd` when given. A launch referred to
+/// the job's leader waits for the referral's end ([`await_referral`]).
+///
+/// # Errors
+///
+/// The view service's refusal, mapped ([`map_viewd_error`]): `NotFound`
+/// for a working directory the child's view does not hold, `PermissionDenied`
+/// for a launch it does not admit or a referral that ends unanswered; the
+/// call's error.
+fn install_view(view: AppView, handle: u64, cwd: Option<&str>, ipc_ptr: *mut u64) -> io::Result<()> {
+    let launcher = syscall::cap_derive(handle, syscall::RIGHTS_EP_SEND_GRANT).map_err(|_| {
+        io::Error::new(io::ErrorKind::OutOfMemory, "Command::spawn: copying the launcher failed")
+    })?;
+    let cwd = cwd.map(str::as_bytes);
+    let request = if view.inherit {
+        viewd_labels::inherit_view_message(cwd, launcher)
+    } else {
+        viewd_labels::Paths::new(&[]).and_then(|paths| {
+            viewd_labels::LaunchRequest { paths, cwd, asks: true }.message(launcher)
+        })
+    };
+    let Some(request) = request else {
+        let _ = syscall::cap_delete(launcher);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidFilename,
+            "Command::spawn: working directory path too long",
+        ));
+    };
+    // SAFETY: `ipc_ptr` is this thread's registered IPC buffer page.
+    let answer = unsafe { deadline_call(view.job, &request, ipc_ptr) };
+    // The view service deletes the launcher on every path; one a failed call
+    // left here is freed.
+    let _ = syscall::cap_delete(launcher);
+    let reply = answer.map_err(|e| call_failed(e, "the view install on viewd.job failed"))?;
+    for &cap in reply.caps() {
+        let _ = syscall::cap_delete(cap);
+    }
+    match (reply.label, viewd_labels::pending_ticket(&reply)) {
+        (viewd_errors::SUCCESS, _) => Ok(()),
+        (_, Some(ticket)) if !view.inherit => await_referral(view.job, ticket, ipc_ptr),
+        (code, _) => Err(map_viewd_error(code)),
+    }
+}
+
+/// Wait on the job badge `job` for the end of the launch referred to the
+/// job's leader under `ticket` (`TICKET`, with a Notification the view
+/// service signals when the ticket ends), and read it. Nothing is installed
+/// while a referral is pending, and a referral ends refused or timed out
+/// (services/viewd/docs/launch.md § Referrals), so the spawn fails.
+///
+/// # Errors
+///
+/// `PermissionDenied` for a referral refused or timed out, `TimedOut` for one
+/// that has not ended past twice its timeout, and the call's or the view
+/// service's other errors.
+fn await_referral(job: u64, ticket: u64, ipc_ptr: *mut u64) -> io::Result<()> {
+    let notification = crate::sys::alloc::seraph::object_slab_retype(
+        syscall_abi::NOTIFICATION_RETYPE_BYTES,
+        |slab| syscall::cap_create_notification(slab).ok(),
+    )
+    .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "Command::spawn: referral signal"))?;
+    let outcome = (|| -> io::Result<()> {
+        let signal = syscall::cap_derive(notification, syscall_abi::RIGHTS_NTF_NOTIFY).map_err(|_| {
+            io::Error::new(io::ErrorKind::OutOfMemory, "Command::spawn: referral signal")
+        })?;
+        let ask = |signal: Option<u64>| -> io::Result<u64> {
+            let request =
+                viewd_labels::ticket_message(viewd_labels::TicketRequest { ticket, signal });
+            // SAFETY: `ipc_ptr` is this thread's registered IPC buffer page.
+            let answer = unsafe { deadline_call(job, &request, ipc_ptr) };
+            // The view service keeps the signal of a pending ticket and
+            // deletes it otherwise; one a failed call left here is freed.
+            if let Some(signal) = signal {
+                let _ = syscall::cap_delete(signal);
+            }
+            let reply = answer.map_err(|e| call_failed(e, "TICKET on viewd.job failed"))?;
+            for &cap in reply.caps() {
+                let _ = syscall::cap_delete(cap);
+            }
+            Ok(reply.label)
+        };
+        let mut code = ask(Some(signal))?;
+        if code == viewd_errors::PENDING {
+            let bound = viewd_labels::REFERRAL_TIMEOUT_MS.saturating_mul(2);
+            let _ = syscall::notification_wait_timeout(notification, bound);
+            code = ask(None)?;
+        }
+        Err(match code {
+            viewd_errors::PENDING => {
+                io::Error::new(io::ErrorKind::TimedOut, "Command::spawn: the referral did not end")
+            }
+            code => map_viewd_error(code),
+        })
+    })();
+    let _ = syscall::cap_delete(notification);
+    outcome
+}
+
+/// The `io::Error` of the view service's code `code`, for a resolve, a view
+/// install or a referral it refused.
+fn map_viewd_error(code: u64) -> io::Error {
+    use io::ErrorKind as K;
+    let (kind, name) = match code {
+        viewd_errors::NOT_FOUND => (K::NotFound, "NOT_FOUND"),
+        viewd_errors::CWD_ABSENT => (K::NotFound, "CWD_ABSENT"),
+        viewd_errors::NOT_ASKED => (K::PermissionDenied, "NOT_ASKED"),
+        viewd_errors::NOT_IN_VIEW => (K::PermissionDenied, "NOT_IN_VIEW"),
+        viewd_errors::NOT_DECLARED => (K::PermissionDenied, "NOT_DECLARED"),
+        viewd_errors::NOT_ADMITTED => (K::PermissionDenied, "NOT_ADMITTED"),
+        viewd_errors::LEADER_ONLY => (K::PermissionDenied, "LEADER_ONLY"),
+        viewd_errors::NOT_INHERITABLE => (K::PermissionDenied, "NOT_INHERITABLE"),
+        viewd_errors::REFERRAL_REFUSED => (K::PermissionDenied, "REFERRAL_REFUSED"),
+        viewd_errors::REFERRAL_TIMED_OUT => (K::PermissionDenied, "REFERRAL_TIMED_OUT"),
+        viewd_errors::LIMIT => (K::QuotaExceeded, "LIMIT"),
+        viewd_errors::REFERRALS_FULL => (K::QuotaExceeded, "REFERRALS_FULL"),
+        viewd_errors::INVALID_ARGUMENT => (K::InvalidInput, "INVALID_ARGUMENT"),
+        viewd_errors::CWD_REFUSED => (K::InvalidInput, "CWD_REFUSED"),
+        viewd_errors::EXEC_AMBIGUOUS => (K::InvalidInput, "EXEC_AMBIGUOUS"),
+        viewd_errors::MANIFEST_REFUSED => (K::InvalidData, "MANIFEST_REFUSED"),
+        viewd_errors::OUT_OF_MEMORY => (K::OutOfMemory, "OUT_OF_MEMORY"),
+        other => return io::Error::other(format!("view service error {other}")),
+    };
+    io::Error::new(kind, name)
 }

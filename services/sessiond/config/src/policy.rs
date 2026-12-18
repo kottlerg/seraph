@@ -1239,18 +1239,21 @@ mod proofs
     use super::Seen;
     use crate::property;
 
-    /// Every key form with each outcome of its value: each prefix's name in
-    /// and out of the form, and none; each value in and out of its key's
-    /// form (a list in order, out of order, repeated; a rank at and past
-    /// `u32::MAX`; a time of each unit); the clamp's key with a byte more; a
-    /// prefix without its dot; a key of no form. The value readers are proved
-    /// on every short value in `crate::value`; this proves the line's reading
-    /// around them. Each line is its own call on constant text, so the solver
-    /// reads its lengths and bytes as constants; the bound covers the longest
-    /// key, 29 bytes.
+    // The key forms with each outcome of their values, dealt over four
+    // harnesses by key so each keeps within its budget: each prefix's name in
+    // and out of the form, and none; each value in and out of its key's form
+    // (a list in order, out of order, repeated; a rank at and past
+    // `u32::MAX`; a time of each unit); the clamp's key with a byte more; a
+    // prefix without its dot; a key of no form. The value readers are proved
+    // on every short value in `crate::value`; these prove the line's reading
+    // around them. Each line is its own call on constant text, so the solver
+    // reads its lengths and bytes as constants; the bound covers the longest
+    // key, 29 bytes.
+
+    /// The interface and rank keys.
     #[kani::proof]
     #[kani::unwind(31)]
-    fn policy_line_holds_on_every_key_form()
+    fn policy_line_holds_on_interface_and_rank()
     {
         property::policy_line_holds("interface.a", "a b");
         property::policy_line_holds("interface.a", "b a");
@@ -1267,6 +1270,13 @@ mod proofs
         property::policy_line_holds("rank.b", "1");
         property::policy_line_holds("rank.-", "1");
         property::policy_line_holds("rank.", "1");
+    }
+
+    /// The clients and recovery keys.
+    #[kani::proof]
+    #[kani::unwind(31)]
+    fn policy_line_holds_on_clients_and_recovery()
+    {
         property::policy_line_holds("clients.a", "b c");
         property::policy_line_holds("clients.a", "a");
         property::policy_line_holds("clients.a", "c b");
@@ -1279,6 +1289,13 @@ mod proofs
         property::policy_line_holds("recovery.a", "");
         property::policy_line_holds("recovery.A", "b");
         property::policy_line_holds("recovery.", "b");
+    }
+
+    /// The clamp, the admission, the counts and the keys of no form.
+    #[kani::proof]
+    #[kani::unwind(31)]
+    fn policy_line_holds_on_the_clamp_and_admission()
+    {
         property::policy_line_holds("shutdown_grace_max", "1s");
         property::policy_line_holds("shutdown_grace_max", "10ms");
         property::policy_line_holds("shutdown_grace_max", "x");
@@ -1292,6 +1309,14 @@ mod proofs
         property::policy_line_holds("machine-config.trust", "17");
         property::policy_line_holds("owner-trust.trust", "0");
         property::policy_line_holds("owner-trust.trust", "x");
+    }
+
+    /// The ceiling's two lists, and the profile fields the ceiling never
+    /// names.
+    #[kani::proof]
+    #[kani::unwind(31)]
+    fn policy_line_holds_on_the_ceiling_lists()
+    {
         property::policy_line_holds("machine-config.sections", "grants spaces");
         property::policy_line_holds("machine-config.sections", "spaces grants");
         property::policy_line_holds("machine-config.sections", "trust");
@@ -1322,7 +1347,7 @@ mod proofs
     }
 
     /// The `machine-config` line of `value` against the property's reading.
-    /// The key-form harness's bound does not reach a pin's 128 digits, so
+    /// The key-form harnesses' bound does not reach a pin's 128 digits, so
     /// each pin form is a harness of its own below, bounded by its value's
     /// length: one pin's value is 134 bytes or fewer, two pins' 263. The pins
     /// are constant text, so the solver reads them as constants.
@@ -1387,14 +1412,11 @@ mod proofs
         ));
     }
 
-    /// One line of image policy from any state, each line of
-    /// [`policy_line_holds_on_every_key_form`]: the last interface and rank
-    /// names `a`, `b` or none, the last clients profile and the last
-    /// recovery id likewise, the clamp, the admission, the counts and the
-    /// ceiling's lists set or not. The bound is that harness's.
-    #[kani::proof]
-    #[kani::unwind(31)]
-    fn policy_step_holds_from_any_state()
+    /// Any state: the last interface and rank names `a`, `b` or none, the
+    /// last clients profile and the last recovery id likewise, the clamp,
+    /// the admission and the counts set or not, and the ceiling's lists
+    /// from `ceiling`.
+    fn any_seen(ceiling: (Option<&'static str>, Option<&'static str>)) -> Seen<'static>
     {
         let last = || match kani::any::<u8>()
         {
@@ -1402,7 +1424,7 @@ mod proofs
             1 => Some("b"),
             _ => None,
         };
-        let seen = Seen {
+        Seen {
             interface: last(),
             rank: last(),
             clients: last(),
@@ -1411,11 +1433,39 @@ mod proofs
             machine_config: if kani::any() { Some("admit") } else { None },
             machine_trust: kani::any(),
             owner_trust: kani::any(),
-            machine_sections: if kani::any() { Some("grants") } else { None },
-            machine_profile_fields: if kani::any() { Some("sets") } else { None },
+            machine_sections: ceiling.0,
+            machine_profile_fields: ceiling.1,
+        }
+    }
+
+    /// The step of one line of image policy from any state ([`any_seen`]),
+    /// with the ceiling's two lists both set or both not, since no line of
+    /// the three harnesses below reads them and the step must keep them.
+    /// The lines are those of the key-form harnesses but the ceiling's, which
+    /// [`ceiling_step_holds_from_any_state`] takes, dealt over three harnesses
+    /// by key so each keeps within its budget; the bound is the key-form
+    /// harnesses'.
+    fn steps_from_any_state() -> impl Fn(&'static str, &'static str)
+    {
+        let ceiling = if kani::any()
+        {
+            (Some("grants"), Some("sets"))
+        }
+        else
+        {
+            (None, None)
         };
+        let seen = any_seen(ceiling);
         let line = kani::any();
-        let step = |key, value| property::policy_step_holds(&seen, Entry { line, key, value });
+        move |key, value| property::policy_step_holds(&seen, Entry { line, key, value })
+    }
+
+    /// The interface and rank lines from any state ([`steps_from_any_state`]).
+    #[kani::proof]
+    #[kani::unwind(31)]
+    fn policy_step_holds_on_interface_and_rank()
+    {
+        let step = steps_from_any_state();
         step("interface.a", "a b");
         step("interface.a", "b a");
         step("interface.a", "a a");
@@ -1431,6 +1481,14 @@ mod proofs
         step("rank.b", "1");
         step("rank.-", "1");
         step("rank.", "1");
+    }
+
+    /// The clients and recovery lines from any state ([`steps_from_any_state`]).
+    #[kani::proof]
+    #[kani::unwind(31)]
+    fn policy_step_holds_on_clients_and_recovery()
+    {
+        let step = steps_from_any_state();
         step("clients.a", "b c");
         step("clients.a", "a");
         step("clients.a", "c b");
@@ -1440,6 +1498,15 @@ mod proofs
         step("recovery.a", "b c");
         step("recovery.b", "a");
         step("recovery.A", "b");
+    }
+
+    /// The clamp, the admission, the counts and the keys of no form from any
+    /// state ([`steps_from_any_state`]).
+    #[kani::proof]
+    #[kani::unwind(31)]
+    fn policy_step_holds_on_the_clamp_and_admission()
+    {
+        let step = steps_from_any_state();
         step("shutdown_grace_max", "1s");
         step("shutdown_grace_max", "10ms");
         step("shutdown_grace_max", "x");
@@ -1452,6 +1519,22 @@ mod proofs
         step("machine-config.trust", "17");
         step("owner-trust.trust", "0");
         step("owner-trust.trust", "x");
+    }
+
+    /// A line of image policy's ceiling from any state ([`any_seen`]), each
+    /// list set or not: a list in and out of its form, and the profile
+    /// field the ceiling never names. Apart from
+    /// [`policy_step_holds_on_interface_and_rank`], so each harness keeps within
+    /// its budget. The bound is the key-form harnesses'.
+    #[kani::proof]
+    #[kani::unwind(31)]
+    fn ceiling_step_holds_from_any_state()
+    {
+        let sections = if kani::any() { Some("grants") } else { None };
+        let fields = if kani::any() { Some("sets") } else { None };
+        let seen = any_seen((sections, fields));
+        let line = kani::any();
+        let step = |key, value| property::policy_step_holds(&seen, Entry { line, key, value });
         step("machine-config.sections", "spaces");
         step("machine-config.sections", "x");
         step("machine-config.profile-fields", "leader");

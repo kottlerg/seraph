@@ -7,6 +7,7 @@
 //! caller's view, the entry's asks and the job's ceiling.
 
 use super::*;
+use crate::rules::Rules;
 
 /// A session with owner storage and `/system`, as the test profile's.
 fn leader() -> Holdings
@@ -93,6 +94,7 @@ fn granted<'a>(
         holds_app: &holds_other,
         volume: &placed,
         ceiling,
+        rules: &Rules::granting(asks.iter().copied()),
     };
     grant(entry(asks, tmp, NONE), paths, Grants::Named, launcher).map(|composed| composed.grant)
 }
@@ -326,12 +328,11 @@ fn tmp_is_held_with_temp_and_the_compat_declaration()
     assert!(tmp(&[Ask::Namespace], Tmp::Declared, &[ROOT_PATH]));
 }
 
-// Defect caught (interim, #2155 changes this test): an ask within the job's
-// ceiling withheld or referred before the default rules exist. `files` is
-// on consent in both default rule sets, yet is granted while no rule is
-// built.
+// Defect caught: an ask the rules grant withheld or referred within the
+// job's ceiling, so an image grant of `files`, `home` or `namespace` holds
+// nothing.
 #[test]
-fn every_named_ask_within_the_ceiling_is_granted_until_the_default_rules()
+fn every_granted_ask_within_the_ceiling_is_held()
 {
     let leader = leader();
     let whole = all(&leader);
@@ -381,6 +382,7 @@ fn a_passed_tree_is_one_the_callers_view_holds()
         holds_app: &holds_other,
         volume: &placed,
         ceiling: &empty,
+        rules: &Rules::defaults(),
     };
     let composed = grant(
         entry(&[], Tmp::No, NONE),
@@ -416,6 +418,7 @@ fn own_storage_is_held_by_declaration_alone()
         holds_app: &holds_other,
         volume: &placed,
         ceiling: &whole,
+        rules: &Rules::defaults(),
     };
     let both = Declarations {
         storage: true,
@@ -670,6 +673,7 @@ fn referred<'a>(
         holds_app: &holds_other,
         volume: &placed,
         ceiling,
+        rules: &Rules::granting(asks.iter().copied()),
     };
     grant(entry(asks, Tmp::No, NONE), paths, Grants::Named, launcher)
         .map(|composed| (composed.grant, composed.referred))
@@ -892,6 +896,7 @@ fn with_asks<'a>(
         holds_app: &holds_other,
         volume: &placed,
         ceiling,
+        rules: &Rules::granting(asks.iter().copied()),
     };
     grant(
         entry(asks, Tmp::No, NONE),

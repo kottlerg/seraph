@@ -1763,11 +1763,12 @@ impl Sessiond
     // ── Deaths ───────────────────────────────────────────────────────────
 
     /// End the session of each leader end the queues hold: each entry is an
-    /// `ObserverEvent` procmgr posted, tagged with the session's key, and a
-    /// stop or a continue of the leader ends nothing. An end whose key names
-    /// no live session is of a leader sessiond ended already. A drain that
-    /// may have missed an end, a queue having filled or the batch not having
-    /// had room, is followed by a resync.
+    /// `ObserverEvent` procmgr posted, tagged with the session's key: the
+    /// leader's end alone, since the observation asks for no stop or
+    /// continue, and an entry of another kind is skipped. An end whose key
+    /// names no live session is of a leader sessiond ended already. A drain
+    /// that may have missed an end, a queue having filled or the batch not
+    /// having had room, is followed by a resync.
     pub(crate) fn drain_deaths(&self)
     {
         let mut events: Vec<DeathEvent> = Vec::new();

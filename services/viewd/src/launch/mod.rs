@@ -6,26 +6,26 @@
 //! Jobs and launch views (services/viewd/docs/launch.md).
 //!
 //! `JOB_BADGE` starts a job: the leader names the job's ceiling as session
-//! paths, each checked against its view (`viewd_compose::launch::ceiling`),
-//! and receives a job badge, a SEND of kind `viewd_labels::JOB` whose
-//! identity names the job and the view of its holder, the session view for
-//! the leader's. The leader's badges are minted on the request endpoint, whose
-//! one receiver serves sessiond and the leader alone; a launch view's on the
-//! jobs endpoint, which [`crate::JOB_THREADS`] threads of their own serve, so
-//! no job's request holds a thread the leader's needs. `LAUNCH_VIEW` on a job
-//! badge composes the view of a child `CREATE_FROM_APP` made: the child's app
-//! as procmgr recorded it, mapped by a set row of the session; its manifest,
-//! read under the recorded seal and checked against it; and the session
-//! paths the launcher names, each held by the launcher's view, asked by the
-//! entry and within the job's ceiling, and with `viewd_labels::LAUNCH_ASKS`
-//! each of the entry's own path asks the launcher's view holds
-//! (`viewd_compose::launch::grant`). A resolve on a job badge reads the
-//! view the badge names ([`resolvable`]). The
-//! launch view is a record the namespace threads read (`crate::tree`), its
-//! nodes those of the session view at the same paths, and the view service
-//! installs it on the child itself (`INSTALL_VIEW`, through the installer
-//! sessiond hands over in `ADOPT_LEADER`), with a job badge naming the new
-//! view in the child's granted table (`viewd_labels::JOB_NAME`).
+//! paths, each checked against its view (`viewd_compose::launch::ceiling`), and
+//! receives a job badge, a SEND of kind `viewd_labels::JOB` whose identity
+//! names the job and the view of its holder, the session view for the leader's.
+//! The leader's badges are minted on the request endpoint, whose one receiver
+//! serves sessiond and the leader alone; a launch view's on the jobs endpoint,
+//! which [`crate::JOB_THREADS`] threads of their own serve, so no job's request
+//! holds a thread the leader's needs. `LAUNCH_VIEW` on a job badge composes the
+//! view of a child `CREATE_FROM_APP` made: the child's app as procmgr recorded
+//! it, mapped by a set row of the session; its manifest, read under the
+//! recorded seal and checked against it; and the session paths the launcher
+//! names, each held by the launcher's view, asked by the entry under an ask the
+//! rules grant and within the job's ceiling, and with
+//! `viewd_labels::LAUNCH_ASKS` each of the entry's own path asks the launcher's
+//! view holds (`viewd_compose::launch::grant`). A resolve on a job badge reads
+//! the view the badge names ([`resolvable`]). The launch view is a record the
+//! namespace threads read (`crate::tree`), its nodes those of the session view
+//! at the same paths, and the view service installs it on the child itself
+//! (`INSTALL_VIEW`, through the installer sessiond hands over in
+//! `ADOPT_LEADER`), with a job badge naming the new view in the child's granted
+//! table (`viewd_labels::JOB_NAME`).
 //!
 //! Every badge the view service hands out is a copy of an original it keeps:
 //! the leader's of each job, and one per launch view. procmgr posts the end
@@ -52,16 +52,16 @@
 //! installer that it names a child of the leader's tree that has not
 //! started, so no call waits on a server the caller chose.
 //!
-//! A launch whose paths lie beyond its job's ceiling is referred to the
-//! leader instead (services/viewd/docs/launch.md § Referrals): the view
-//! service records a ticket (`viewd_compose::referral`) and answers
-//! `PENDING` at once, holding no thread; the leader reads and refuses the
-//! referrals with `REFERRALS` on its resolver, and the launcher reads the
-//! end with `TICKET` on its job badge. A ticket's timeout is seen at the
-//! next touch of the tickets, at the time of [`now_ms`]. The signals the
-//! launchers and the leader hand over are sent and deleted only after the
-//! lock is dropped ([`settle`]), and those of a freed view's or job's
-//! tickets are deleted with them.
+//! A launch whose paths lie beyond its job's ceiling, or are covered only by an
+//! ask the rules leave to consent, is referred to the leader instead
+//! (services/viewd/docs/launch.md § Referrals): the view service records a
+//! ticket (`viewd_compose::referral`) and answers `PENDING` at once, holding no
+//! thread; the leader reads and refuses the referrals with `REFERRALS` on its
+//! resolver, and the launcher reads the end with `TICKET` on its job badge. A
+//! ticket's timeout is seen at the next touch of the tickets, at the time of
+//! [`now_ms`]. The signals the launchers and the leader hand over are sent and
+//! deleted only after the lock is dropped ([`settle`]), and those of a freed
+//! view's or job's tickets are deleted with them.
 //!
 //! # Locks
 //!
@@ -87,6 +87,7 @@ use viewd_compose::launch::{
     Launched, LaunchedBy, Launcher, Lifetime, Observers, Own, Posted, Refusal,
 };
 use viewd_compose::referral::{self, Answer, End, Referrals, Released};
+use viewd_compose::rules::{self, AskText, Rules};
 
 use crate::tmpfs::pages::JobScratch;
 use crate::tree::Viewd;
@@ -149,6 +150,11 @@ pub(crate) struct Served
     /// Its job's serial, which its calls through forwarded entries are
     /// counted against (`viewd_compose::forwards`).
     pub(crate) job: u32,
+    /// The rules of its job's creation path: the stricter of its child's
+    /// own and those of the view it was launched from, a job's first
+    /// process's its own (`viewd_compose::rules`). A launch from it applies
+    /// them, and a same-app child it is installed on runs under them.
+    pub(crate) rules: Rules,
 }
 
 /// What a view holds of its own app: `/self`, and, as its entry declares,
@@ -959,6 +965,9 @@ struct Caller
     /// The apps the launcher's `/apps` lists, by their index in the
     /// session view, ascending; `None` for every app of the session view.
     apps: Option<Vec<usize>>,
+    /// The rules of the launcher view's creation path; `None` on the
+    /// leader's badge, whose launch is its job's first process.
+    path: Option<Rules>,
     leader: bool,
 }
 
@@ -994,12 +1003,18 @@ fn caller_of(viewd: &Viewd, identity: u64, rights: ipc::badge::Rights) -> Result
     }
     let ceiling = held.ceiling;
     let (holdings, apps) = view_in(viewd, &state, job, view)?;
+    // `view_in` found the view of the job, or the session view for 0.
+    let path = state
+        .views
+        .get(&view)
+        .map(|launched| launched.served.rules.clone());
     drop(state);
     Ok(Caller {
         job,
         ceiling,
         holdings,
         apps,
+        path,
         leader,
     })
 }
@@ -1089,9 +1104,9 @@ struct Stated<'a>
 }
 
 /// The grant of a child whose app is `identifier` and whose entry states
-/// `stated`, launched by `caller` naming `paths` and granting `grants`:
-/// kept out of [`launch`],
-/// whose frame would otherwise hold the composition's beside the install's.
+/// `stated`, launched by `caller` naming `paths` and granting `grants`
+/// under `rules`: kept out of [`launch`], whose frame would otherwise hold
+/// the composition's beside the install's.
 ///
 /// # Errors
 ///
@@ -1101,7 +1116,7 @@ fn composed<'a>(
     viewd: &Viewd,
     caller: &Caller,
     stated: &Stated<'_>,
-    identifier: &[u8],
+    (identifier, rules): (&[u8], &Rules),
     (paths, grants): (&vl::Paths<'a>, compose::Grants),
 ) -> Result<compose::Composed<'a>, u64>
 {
@@ -1119,8 +1134,43 @@ fn composed<'a>(
         holds_app: &holds_app,
         volume: &volume,
         ceiling: &caller.ceiling,
+        rules,
     };
     compose::grant(asked, paths.iter(), grants, from).map_err(|r| refusal_code(&r))
+}
+
+/// The rules a launch of the child `identity` by `caller` applies: the
+/// child's own (`rules::rules_of`, its image grant's or the defaults),
+/// made stricter by the rules of the launcher view's creation path. Each of
+/// `asks`, the child's entry's, that its own rules withhold, beyond its
+/// grant, is logged: it is taken as not made.
+fn launch_rules(
+    viewd: &Viewd,
+    caller: &Caller,
+    identity: &calls::Identity,
+    asks: &[Ask<'_>],
+) -> Rules
+{
+    let own = rules::rules_of(
+        viewd.grants(),
+        &identity.pin,
+        &identity.identifier,
+        &identity.entry,
+    );
+    for ask in own.withheld(asks)
+    {
+        std::os::seraph::log!(
+            warn: "{} {}: ask {} beyond its image grant, withheld",
+            String::from_utf8_lossy(&identity.identifier),
+            String::from_utf8_lossy(&identity.entry),
+            AskText(ask)
+        );
+    }
+    match &caller.path
+    {
+        Some(path) => own.stricter(path),
+        None => own,
+    }
 }
 
 /// What a launch of `request` grants beside the paths it names.
@@ -1199,15 +1249,16 @@ fn launch(
     {
         return Err(viewd_errors::LEADER_ONLY);
     }
+    let rules = launch_rules(viewd, &caller, &identity, &stated.asks);
     let composed = composed(
         viewd,
         &caller,
         &stated,
-        &identity.identifier,
+        (&identity.identifier, &rules),
         (&request_read.paths, grants_of(&request_read)),
     )?;
-    // A launch naming an entry beyond the ceiling installs nothing and
-    // holds nothing of the caller's: the leader answers its ticket.
+    // A launch naming an entry beyond the ceiling, or on consent, installs
+    // nothing and holds nothing of the caller's: the leader answers its ticket.
     if !composed.referred.is_empty()
     {
         let badge = (caller.job, badge_names(admitted.identity()).1);
@@ -1244,6 +1295,7 @@ fn launch(
         owned,
         scratch: records.scratch(caller.job)?,
         job: caller.job,
+        rules,
     };
     let (serial, job_badge) = records.make_view(caller.job, served, ends)?;
     let outcome = install(

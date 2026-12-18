@@ -111,6 +111,7 @@ const CONFIG_TREES: &[(&str, &str)] = &[
     ("system/config/svcmgr/services", ".svc"),
     ("system/config/devmgr/classes", ".class"),
     ("system/config/profiles", ".profile"),
+    ("system/config/grants", ".grants"),
 ];
 
 /// The sysroot directories of driver images devmgr reads through the
@@ -126,10 +127,16 @@ const DRIVER_TREES: &[&str] = &["system/services/drivers", "system/tests/drivers
 /// verified read in the configuration role under the file's install path
 /// (docs/signing.md § Configuration), with no index: vfsd's storage
 /// statement (`storage_statement::PATH`), whose removal withdraws the roles
-/// it gives and grants none, and sessiond's image policy
+/// it gives and grants none, sessiond's image policy
 /// (`sessiond_config::POLICY_PATH`), whose removal binds no profile to any
-/// interface. [`sign_sysroot`] signs each the sysroot holds.
-const CONFIG_FILES: &[&str] = &[storage_statement::PATH, sessiond_config::POLICY_PATH];
+/// interface, and image policy's grants ceiling
+/// (`sessiond_config::MACHINE_GRANTS_PATH`), whose removal leaves a machine
+/// grant no ask. [`sign_sysroot`] signs each the sysroot holds.
+const CONFIG_FILES: &[&str] = &[
+    storage_statement::PATH,
+    sessiond_config::POLICY_PATH,
+    sessiond_config::MACHINE_GRANTS_PATH,
+];
 
 /// The index file name, [`objsig::INDEX_NAME`], as text.
 const INDEX_FILE: &str = "index";

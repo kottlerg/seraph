@@ -33,28 +33,32 @@ svcmgr starts sessiond from `rootfs/system/config/svcmgr/services/sessiond.svc`:
 | `session_creator` | `yes` | svcmgr delivers sessiond a session creator, a `SEND\|GRANT` on procmgr of the session-creator kind over sessiond's own process, in the slot after its seeds; sessiond creates every leader and view service on it, or on a session's tree creator, which `TRUST_EXTEND` on it mints, when the session has one, and logs `no session creator` and exits without it |
 
 At start sessiond reads, through procmgr's verified read in the configuration role, the image
-profiles under `/system/config/profiles/`, image policy, `/system/config/sessiond/policy.conf`, and
-the image grants under `/system/config/grants/`, whose formats
-[docs/configuration.md](docs/configuration.md) gives. A file procmgr or its decoder refuses is
-logged naming its path and changes nothing; so is a profile image policy refuses, one the set of
-profiles refuses (a `requires` naming no boot profile, or a cycle), and a profile whose leader is an
-app but that names no set to create it from. Image policy
-that cannot be read is logged and taken as empty: no interface opens a profile, every rank is 0, and
-the shutdown grace is clamped to `SHUTDOWN_GRACE_CEILING_MS` less `SHUTDOWN_DESTROY_MARGIN_MS`
-alone. A thread of sessiond's own then starts each profile with `start = boot` in start order, each
-after the profiles it `requires`, with no interface, no relay and no standard streams; a session of
-such a profile with a `restart_limit` is started again `restart_backoff` after each end, a stop
-included, until the limit is spent, and once memory is no longer critical. A start, at boot or a
-restart, that finds a profile it `requires` with no started session waits, spending no restart,
-until that profile's session has started. An interface opens a profile by name: `OPEN_SESSION` is
-refused `PROFILE_REFUSED` when image policy binds no open profile of that name to the interface's id
+profiles under `/system/config/profiles/`, image policy, `/system/config/sessiond/policy.conf`, its
+grants ceiling, `/system/config/sessiond/machine.grants`, and the image grants under
+`/system/config/grants/`, whose formats [docs/configuration.md](docs/configuration.md) gives. For a
+profile it took, it keeps the SHA-512 of the image grants body it accepted, and its sessions'
+`INIT` names the profile and that digest to the session's view service (`VIEW_GRANTS`), which reads
+the file again, takes it only at that digest, and applies it at each launch
+([services/viewd/docs/launch.md](../viewd/docs/launch.md#the-rules) § The rules). A file procmgr or
+its decoder refuses is logged naming its path and changes nothing; so is a profile image policy
+refuses, one the set of profiles refuses (a `requires` naming no boot profile, or a cycle), and a
+profile whose leader is an app but that names no set to create it from. Image policy that cannot be
+read is logged and taken as empty: no interface opens a profile, every rank is 0, and the shutdown
+grace is clamped to `SHUTDOWN_GRACE_CEILING_MS` less `SHUTDOWN_DESTROY_MARGIN_MS` alone. A thread of
+sessiond's own then starts each profile with `start = boot` in start order, each after the profiles
+it `requires`, with no interface, no relay and no standard streams; a session of such a profile with
+a `restart_limit` is started again `restart_backoff` after each end, a stop included, until the
+limit is spent, and once memory is no longer critical. A start, at boot or a restart, that finds a
+profile it `requires` with no started session waits, spending no restart, until that profile's
+session has started. An interface opens a profile by name: `OPEN_SESSION` is refused
+`PROFILE_REFUSED` when image policy binds no open profile of that name to the interface's id
 (`console` for the `sessiond.console` seed, `remote` for `sessiond.operator`), and `NOT_READY` while
 a profile it `requires` has no started session. A profile that uses owner storage, opened while no
 mount is at `/data/owners`, is answered, whatever its requirements, with a session of the
 interface's recovery console, the profile image policy's `recovery.<id>` line names, and the reply's
-`data[1]` says so (`OPENED_RECOVERY`); sessiond logs
-`session <slot> of profile <recovery> opened as the recovery console in place of <profile>`, and
-each start `session <slot> of profile <name> started`.
+`data[1]` says so (`OPENED_RECOVERY`); sessiond logs `session <slot> of profile <recovery> opened as
+the recovery console in place of <profile>`, and each start `session <slot> of profile <name>
+started`.
 
 The test recipe `rootfs/system/config/svcmgr/tests/sessiond.svc`, which `mkdisk --svctest` and
 `mkdisk --ubench` stage over this one with the services layer's profiles and image policy from
@@ -211,15 +215,15 @@ up to the longest shutdown grace of their profiles from the step's start (`hangu
 image policy's `shutdown_grace_max` and to the ceiling less `SHUTDOWN_DESTROY_MARGIN_MS`, the time
 kept for the destroys and the answer), and then ends every session left. sessiond observes the
 leader's end through procmgr's `OBSERVE`, which posts it to a death queue with the session's key as
-the correlator; a stop or a continue of the leader ends nothing. It observes the interface's end
-through the end queue the interface registered on itself with procmgr and handed sessiond the
-receive right of. At the end it destroys the leader, which procmgr does with every process below it
-and then posts the leader's end to the relay, destroys the view service and revokes and deletes its
-four endpoints' originals, releases the session-scratch node, revokes the parent of the session's
-vfsd capabilities, and releases the session's nodes. The end thread then tells vfsd of the session's
-end (`END_SESSION`), which can wait on the session's open files, and deletes the endpoint's
-original, so no other thread waits on vfsd at a session's end. sessiond's own death ends every
-session, since svcmgr creates it contained.
+the correlator, and no stop or continue of the leader, since the request asks for none. It observes
+the interface's end through the end queue the interface registered on itself with procmgr and handed
+sessiond the receive right of. At the end it destroys the leader, which procmgr does with every
+process below it and then posts the leader's end to the relay, destroys the view service and revokes
+and deletes its four endpoints' originals, releases the session-scratch node, revokes the parent of
+the session's vfsd capabilities, and releases the session's nodes. The end thread then tells vfsd of
+the session's end (`END_SESSION`), which can wait on the session's open files, and deletes the
+endpoint's original, so no other thread waits on vfsd at a session's end. sessiond's own death ends
+every session, since svcmgr creates it contained.
 
 sessiond is the stop source of the program class
 ([docs/session-supervision.md](../../docs/session-supervision.md) § Stop Sources). Through the
@@ -314,7 +318,7 @@ sessiond/
 │       ├── lib.rs         # FILE_MAX, Error, the formats' alphabet
 │       ├── value.rs       # The value forms: name, list, decimal, size, time, yes or no
 │       ├── profile.rs     # The profile decoder: Profile, its line step and its end check
-│       ├── policy.rs      # The image policy decoder, check_profile, grace clamp, machine-config
+│       ├── policy.rs      # Image policy decoder: check_profile, grace, machine-config, ceiling
 │       ├── grants.rs      # The image grants decoder: Grants, its line step, an entry's grant
 │       ├── endpoints.rs   # The endpoints and uses fields: rights, declared and used entries
 │       ├── set.rs         # The rules over the set of profiles, the boot profiles' start order

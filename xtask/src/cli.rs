@@ -1000,8 +1000,10 @@ args! {
         /// `system/config/svcmgr/tests/` into `system/config/svcmgr/services/` on the
         /// services layer, as `--svctest` stages svctest's: every recipe that
         /// starts a program, or another services-layer harness, removed,
-        /// logdisk's recipe removed, svctest's fixture recipes removed, and
-        /// sessiond's test recipe staged over its default. Refused when
+        /// logdisk's recipe removed, svctest's fixture recipes removed, each
+        /// staged profile that starts its session at boot removed with its
+        /// image grants, and sessiond's test recipe staged over its default.
+        /// Refused when
         /// crashd's or oomd's staged recipe is svctest's test recipe, which
         /// an earlier svctest staging left and only the re-mirror replaces.
         /// The pack then leaves the programs layer out of the image.
@@ -1012,9 +1014,10 @@ args! {
         /// it the test seeds), pwrmgr's and acpid's test recipes copied from
         /// `system/config/svcmgr/tests/` over the default ones in
         /// `system/config/svcmgr/services/`, the terminal's recipe removed,
-        /// and the test profile, whose session's leader is usertest, copied
+        /// the test profile, whose session's leader is usertest, copied
         /// from `system/config/sessiond/usertest/` into
-        /// `system/config/profiles/`. Refused when svctest's or ubench's
+        /// `system/config/profiles/`, and its image grants into
+        /// `system/config/grants/`. Refused when svctest's or ubench's
         /// recipe is staged, which an earlier staging left and only the
         /// re-mirror replaces.
         #[arg(long, conflicts_with_all = ["svctest", "ubench"])]

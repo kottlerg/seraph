@@ -518,12 +518,14 @@ fn init_view(
         .collect();
     let [scratch, _] = init.charges;
     let apps = apps::Apps::start(endpoints.apps, scratch, places)?;
+    let grants = init.grants.as_ref().and_then(sets::read_grants);
     let viewd = Viewd::new(
         view,
         composed.stores,
         init.flags,
         (owner, tmpfs, apps),
         namespace,
+        grants,
     );
     Ok((Box::leak(Box::new(viewd)), answer.reply(root)))
 }

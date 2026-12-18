@@ -5,7 +5,8 @@
 
 //! The launches the view service refers to a session's leader
 //! (`services/viewd/docs/launch.md` § Referrals): one ticket for each
-//! `LAUNCH_VIEW` whose paths lie beyond its job's ceiling.
+//! `LAUNCH_VIEW` whose paths lie beyond its job's ceiling or are covered
+//! only by an ask the rules leave to consent.
 //!
 //! A ticket is pending until the leader refuses it or its timeout passes,
 //! then ended until its launcher reads the end, which releases it; its view's

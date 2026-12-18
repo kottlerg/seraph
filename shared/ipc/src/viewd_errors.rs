@@ -29,7 +29,8 @@ pub const OUT_OF_MEMORY: u64 = 7;
 pub const IO_ERROR: u64 = 8;
 /// A `JOB_BADGE` or `LAUNCH_VIEW` path the caller's view does not hold.
 pub const NOT_IN_VIEW: u64 = 9;
-/// A `LAUNCH_VIEW` path no ask of the launched entry covers.
+/// A `LAUNCH_VIEW` path no ask of the launched entry covers, or only an ask
+/// the session's rules withhold.
 pub const NOT_ASKED: u64 = 10;
 // Code 11 is not used: a code a peer built earlier may read is never given
 // another meaning.
@@ -68,10 +69,10 @@ pub const CWD_ABSENT: u64 = 22;
 /// another tree in each process, or, on the leader's job badge, under
 /// `/scratch`, which names the leader's and not the job's.
 pub const CWD_REFUSED: u64 = 23;
-/// A `LAUNCH_VIEW` whose paths lie beyond the job's ceiling was referred to
-/// the leader: `data[0]` is its ticket, which `TICKET` reads; the child's
-/// view is not installed. Also `TICKET`'s answer while the ticket is
-/// pending.
+/// A `LAUNCH_VIEW` whose paths lie beyond the job's ceiling, or are covered
+/// only by an ask the rules leave to consent, was referred to the leader:
+/// `data[0]` is its ticket, which `TICKET` reads; the child's view is not
+/// installed. Also `TICKET`'s answer while the ticket is pending.
 pub const PENDING: u64 = 24;
 /// A `LAUNCH_VIEW` that would be referred while its job holds
 /// `REFERRALS_PER_JOB` tickets (`docs/limits.md`).

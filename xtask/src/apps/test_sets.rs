@@ -751,7 +751,7 @@ const NESTED_FILES_APP: (&str, &str) = ("test.seraph.nested.files", "nested-file
 /// The asks and declarations of the programs set's test apps: each app's
 /// identifier, its entry's name, and what the entry requests; an app that
 /// declares names [`SHARED_GROUP`].
-const REQUESTERS: [(&str, &str, Requests); 11] = [
+const REQUESTERS: [(&str, &str, Requests); 13] = [
     ("test.seraph.asks.none", "none", Requests::NONE),
     (
         "test.seraph.asks.files",
@@ -815,6 +815,22 @@ const REQUESTERS: [(&str, &str, Requests); 11] = [
         "volume",
         Requests {
             asks: Some("volume:media volume:wedged"),
+            ..Requests::NONE
+        },
+    ),
+    (
+        "test.seraph.asks.consent",
+        "consent",
+        Requests {
+            asks: Some("files"),
+            ..Requests::NONE
+        },
+    ),
+    (
+        "test.seraph.asks.beyond",
+        "beyond",
+        Requests {
+            asks: Some("files home"),
             ..Requests::NONE
         },
     ),

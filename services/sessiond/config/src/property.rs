@@ -26,7 +26,7 @@ use svc_grammar::{Entry, MissingEquals};
 
 use crate::endpoints::{self, ENDPOINT_NAME_MAX, ENDPOINTS_MAX, EntryFault, USES_MAX};
 use crate::grants::{self, Grants};
-use crate::policy::{self, Conflict, Line, Policy, Seen};
+use crate::policy::{self, Ceiling, Conflict, Line, Policy, Seen};
 use crate::profile::{
     self, Fields, Leader, OnExit, Persist, Preset, Profile, RESTART_LIMIT_MAX, Restart, Start,
     Trust,
@@ -1552,7 +1552,10 @@ pub(crate) fn profile_holds<'a>(name: &'a [u8], bytes: &'a [u8]) -> Option<Profi
 /// `<profile>`, `recovery.<id>` with one name, `shutdown_grace_max` with a
 /// time; the name after a prefix of the name form; `machine-config` with
 /// the word `admit` then 1 to 4 pins in a list, `machine-config.trust` and
-/// `owner-trust.trust` each with a decimal of at most 16.
+/// `owner-trust.trust` each with a decimal of at most 16;
+/// `machine-config.sections` with a list of names of `grants`, `profiles`
+/// and `spaces`, and `machine-config.profile-fields` with a list of names of
+/// the image profile's keys but `seeds`.
 pub(crate) fn policy_line_reading<'a>(key: &'a str, value: &'a str) -> Result<Line<'a>, ErrorKind>
 {
     let named = |name: &str| {
@@ -1628,7 +1631,64 @@ pub(crate) fn policy_line_reading<'a>(key: &'a str, value: &'a str) -> Result<Li
         "owner-trust.trust" => count(value)
             .map(Line::OwnerTrust)
             .ok_or(ErrorKind::Value("owner-trust.trust")),
+        "machine-config.sections" =>
+        {
+            let sections = ["grants", "profiles", "spaces"];
+            ceiling_reading(value, "machine-config.sections", &sections).map(|()| Line::Ceiling {
+                of: Ceiling::Sections,
+                names: value,
+            })
+        }
+        "machine-config.profile-fields" =>
+        {
+            let fields = &MACHINE_PROFILE_FIELDS;
+            ceiling_reading(value, "machine-config.profile-fields", fields).map(|()| {
+                Line::Ceiling {
+                    of: Ceiling::ProfileFields,
+                    names: value,
+                }
+            })
+        }
         _ => Err(ErrorKind::UnknownKey),
+    }
+}
+
+/// The image profile's keys a machine profile may set, as the formats
+/// document lists them: every key but `seeds`.
+const MACHINE_PROFILE_FIELDS: [&str; 18] = [
+    "debug_opt_out",
+    "endpoints",
+    "hangup_grace",
+    "leader",
+    "memory_max",
+    "on_exit",
+    "persist",
+    "preset",
+    "private_image",
+    "requires",
+    "restart_backoff",
+    "restart_limit",
+    "services_share",
+    "sets",
+    "start",
+    "trust",
+    "uses",
+    "view_system",
+];
+
+/// How a ceiling's list of `key` reads: a list of names
+/// ([`names_reading`]), out of order refused as the order fault, any other
+/// fault, or a name not of `allowed`, as the key's value.
+fn ceiling_reading(value: &str, key: &'static str, allowed: &[&str]) -> Result<(), ErrorKind>
+{
+    match names_reading(value)
+    {
+        Ok(()) if words(value).all(|word| allowed.iter().any(|name| name.as_bytes() == word)) =>
+        {
+            Ok(())
+        }
+        Ok(()) | Err(ListFault::Form) => Err(ErrorKind::Value(key)),
+        Err(ListFault::Order) => Err(ErrorKind::Order),
     }
 }
 
@@ -1669,8 +1729,8 @@ pub(crate) fn policy_line_holds(key: &str, value: &str)
 /// What the policy line `entry` does to `seen`: [`policy_line_reading`]'s
 /// refusal; for an interface, a rank, a clients or a recovery line, the
 /// refusal of a name not above the last of its prefix, else that name made
-/// the last; for the clamp, `machine-config` and each count, the refusal of
-/// a second, else the value kept.
+/// the last; for the clamp, `machine-config`, each count and each
+/// ceiling's list, the refusal of a second, else the value kept.
 pub(crate) fn policy_step_reading<'a>(seen: &mut Seen<'a>, entry: Entry<'a>) -> Result<(), Error>
 {
     let fail = |kind| Error {
@@ -1714,6 +1774,28 @@ pub(crate) fn policy_step_reading<'a>(seen: &mut Seen<'a>, entry: Entry<'a>) -> 
             return Err(fail(ErrorKind::Repeated));
         }
         Line::OwnerTrust(count) => seen.owner_trust = Some(count),
+        Line::Ceiling {
+            of: Ceiling::Sections,
+            ..
+        } if seen.machine_sections.is_some() =>
+        {
+            return Err(fail(ErrorKind::Repeated));
+        }
+        Line::Ceiling {
+            of: Ceiling::Sections,
+            names,
+        } => seen.machine_sections = Some(names),
+        Line::Ceiling {
+            of: Ceiling::ProfileFields,
+            ..
+        } if seen.machine_profile_fields.is_some() =>
+        {
+            return Err(fail(ErrorKind::Repeated));
+        }
+        Line::Ceiling {
+            of: Ceiling::ProfileFields,
+            names,
+        } => seen.machine_profile_fields = Some(names),
     }
     Ok(())
 }
@@ -1747,14 +1829,16 @@ fn policy_lines(text: &str) -> impl Iterator<Item = Line<'_>>
 }
 
 /// An admission of provisioning statements as the formats document states it:
-/// the `machine-config` value and the `machine-config.trust` and
-/// `owner-trust.trust` counts.
-type Admission<'a> = (&'a str, u64, u64);
+/// the `machine-config` value, the `machine-config.trust` and
+/// `owner-trust.trust` counts, and the `machine-config.sections` and
+/// `machine-config.profile-fields` lists.
+type Admission<'a> = (&'a str, u64, u64, &'a str, &'a str);
 
 /// The clamp and the admission image policy `bytes` states, by the formats
 /// document: the text of the alphabet, then each line read in order; the
 /// ceiling when no line sets the clamp; with a `machine-config` line its
-/// value and the two counts, 0 where no line sets one; a count with no
+/// value, the two counts, 0 where no line sets one, and the two ceiling
+/// lists, empty where no line sets one; a count or a list with no
 /// `machine-config` line refused at line 0.
 fn policy_reading(bytes: &[u8]) -> Result<(u64, Option<Admission<'_>>), Error>
 {
@@ -1768,15 +1852,27 @@ fn policy_reading(bytes: &[u8]) -> Result<(u64, Option<Admission<'_>>), Error>
         })?;
         policy_step_reading(&mut seen, entry)?;
     }
-    let machine = match (seen.machine_config, seen.machine_trust, seen.owner_trust)
+    let bounds = (
+        seen.machine_trust,
+        seen.owner_trust,
+        seen.machine_sections,
+        seen.machine_profile_fields,
+    );
+    let machine = match (seen.machine_config, bounds)
     {
-        (Some(admit), trust, owner) => Some((admit, trust.unwrap_or(0), owner.unwrap_or(0))),
-        (None, None, None) => None,
-        (None, Some(_), _) | (None, _, Some(_)) =>
+        (Some(admit), (trust, owner, sections, fields)) => Some((
+            admit,
+            trust.unwrap_or(0),
+            owner.unwrap_or(0),
+            sections.unwrap_or(""),
+            fields.unwrap_or(""),
+        )),
+        (None, (None, None, None, None)) => None,
+        (None, _) =>
         {
             return Err(Error {
                 line: 0,
-                kind: ErrorKind::CountWithoutAdmit,
+                kind: ErrorKind::WithoutAdmit,
             });
         }
     };
@@ -1795,9 +1891,13 @@ fn decoded_holds(bytes: &[u8], got: Result<Policy<'_>, Error>)
     assert_eq!(
         got.map(|policy| (
             policy.shutdown_grace_max_ms,
-            policy
-                .machine
-                .map(|machine| (machine.admit, machine.trust, machine.owner_trust))
+            policy.machine.map(|machine| (
+                machine.admit,
+                machine.trust,
+                machine.owner_trust,
+                machine.sections,
+                machine.profile_fields
+            ))
         )),
         policy_reading(bytes),
         "a policy misread"
@@ -1811,6 +1911,23 @@ fn decoded_holds(bytes: &[u8], got: Result<Policy<'_>, Error>)
                 .is_some_and(|pins| pins.iter().copied().eq(listed)),
             "the admitted pins misread"
         );
+        let listed = |list: &str, name: &str| words(list).any(|word| word == name.as_bytes());
+        for section in ["grants", "profiles", "spaces", "trust"]
+        {
+            assert_eq!(
+                machine.admits_section(section),
+                listed(machine.sections, section),
+                "a section's admission misread"
+            );
+        }
+        for field in MACHINE_PROFILE_FIELDS.iter().chain(&["seeds", "owner"])
+        {
+            assert_eq!(
+                machine.admits_profile_field(field),
+                listed(machine.profile_fields, field),
+                "a profile field's admission misread"
+            );
+        }
     }
 }
 
@@ -1818,17 +1935,11 @@ fn decoded_holds(bytes: &[u8], got: Result<Policy<'_>, Error>)
 /// of each, so a check grows with the input, not with its square.
 const ANSWERS_CHECKED: usize = 16;
 
-/// [`policy::decode`] takes image policy `bytes` as [`policy_reading`]
-/// does, each of its lines as [`policy_line_holds`] and
-/// [`policy_step_holds`] state; and a taken policy answers as its lines
-/// state: its interfaces, in order, with their lists; an interface opens a
-/// profile exactly when the interface's line lists it; a profile's rank is
-/// its line's, or 0. Returns the taken policy.
-pub(crate) fn policy_holds(bytes: &[u8]) -> Option<Policy<'_>>
+/// Each line of image policy `text`, up to the first that does not read
+/// or is refused, read as [`policy_line_holds`] and [`policy_step_holds`]
+/// state.
+fn policy_steps_hold(text: &str)
 {
-    let got = policy::decode(bytes);
-    decoded_holds(bytes, got);
-    let text = core::str::from_utf8(bytes).ok()?;
     let mut seen = Seen::default();
     for entry in svc_grammar::entries(text)
     {
@@ -1844,6 +1955,20 @@ pub(crate) fn policy_holds(bytes: &[u8]) -> Option<Policy<'_>>
             break;
         }
     }
+}
+
+/// [`policy::decode`] takes image policy `bytes` as [`policy_reading`]
+/// does, each of its lines as [`policy_line_holds`] and
+/// [`policy_step_holds`] state; and a taken policy answers as its lines
+/// state: its interfaces, in order, with their lists; an interface opens a
+/// profile exactly when the interface's line lists it; a profile's rank is
+/// its line's, or 0. Returns the taken policy.
+pub(crate) fn policy_holds(bytes: &[u8]) -> Option<Policy<'_>>
+{
+    let got = policy::decode(bytes);
+    decoded_holds(bytes, got);
+    let text = core::str::from_utf8(bytes).ok()?;
+    policy_steps_hold(text);
     let policy = got.ok()?;
     let interfaces = || {
         policy_lines(text).filter_map(|line| match line
@@ -1855,7 +1980,8 @@ pub(crate) fn policy_holds(bytes: &[u8]) -> Option<Policy<'_>>
             | Line::Recovery { .. }
             | Line::MachineConfig(_)
             | Line::MachineTrust(_)
-            | Line::OwnerTrust(_) => None,
+            | Line::OwnerTrust(_)
+            | Line::Ceiling { .. } => None,
         })
     };
     let mut answered = policy.interfaces();
@@ -1903,7 +2029,8 @@ pub(crate) fn policy_holds(bytes: &[u8]) -> Option<Policy<'_>>
                 | Line::Recovery { .. }
                 | Line::MachineConfig(_)
                 | Line::MachineTrust(_)
-                | Line::OwnerTrust(_) => None,
+                | Line::OwnerTrust(_)
+                | Line::Ceiling { .. } => None,
             })
             .unwrap_or(0)
     };
@@ -1916,7 +2043,8 @@ pub(crate) fn policy_holds(bytes: &[u8]) -> Option<Policy<'_>>
         | Line::Recovery { .. }
         | Line::MachineConfig(_)
         | Line::MachineTrust(_)
-        | Line::OwnerTrust(_) => None,
+        | Line::OwnerTrust(_)
+        | Line::Ceiling { .. } => None,
     });
     for profile in listed().chain(rank_lines).take(ANSWERS_CHECKED)
     {
@@ -1943,7 +2071,8 @@ fn recovery_holds(policy: &Policy<'_>, text: &str)
             | Line::Clients { .. }
             | Line::MachineConfig(_)
             | Line::MachineTrust(_)
-            | Line::OwnerTrust(_) => None,
+            | Line::OwnerTrust(_)
+            | Line::Ceiling { .. } => None,
         })
     };
     let names = || {
@@ -1957,7 +2086,8 @@ fn recovery_holds(policy: &Policy<'_>, text: &str)
                 | Line::Clients { .. }
                 | Line::MachineConfig(_)
                 | Line::MachineTrust(_)
-                | Line::OwnerTrust(_) => [None, None],
+                | Line::OwnerTrust(_)
+                | Line::Ceiling { .. } => [None, None],
             })
             .flatten()
             .take(ANSWERS_CHECKED)
@@ -1992,7 +2122,8 @@ fn admits_holds(policy: &Policy<'_>, text: &str)
             | Line::Recovery { .. }
             | Line::MachineConfig(_)
             | Line::MachineTrust(_)
-            | Line::OwnerTrust(_) => None,
+            | Line::OwnerTrust(_)
+            | Line::Ceiling { .. } => None,
         })
     };
     let candidates = || {
@@ -2277,7 +2408,8 @@ fn check_profile_holds(profile: &Profile<'_>, policy: &Policy<'_>, policy_bytes:
         | Line::Recovery { .. }
         | Line::MachineConfig(_)
         | Line::MachineTrust(_)
-        | Line::OwnerTrust(_) => false,
+        | Line::OwnerTrust(_)
+        | Line::Ceiling { .. } => false,
     });
     let recovery = policy_lines(text).any(|line| match line
     {
@@ -2290,7 +2422,8 @@ fn check_profile_holds(profile: &Profile<'_>, policy: &Policy<'_>, policy_bytes:
         | Line::Clients { .. }
         | Line::MachineConfig(_)
         | Line::MachineTrust(_)
-        | Line::OwnerTrust(_) => false,
+        | Line::OwnerTrust(_)
+        | Line::Ceiling { .. } => false,
     });
     assert_eq!(
         policy::check_profile(profile, policy),
@@ -2385,9 +2518,10 @@ mod tests
     // Defect caught: seeds that no longer reach a taken profile of each
     // preset, a restarting server, a policy that binds and ranks, a boot
     // profile judged against a policy, grants of several lines and asks, a
-    // server's endpoints, a client's uses, a policy that admits clients, or a
-    // recovery console judged with and without owner storage, so the fuzz
-    // target starts from refusals alone.
+    // server's endpoints, a client's uses, a policy that admits clients, a
+    // recovery console judged with and without owner storage, or a machine
+    // admission bounding the sections and profile fields, so the fuzz target
+    // starts from refusals alone.
     #[test]
     fn the_seeds_reach_each_preset_a_restart_a_binding_policy_and_grants()
     {
@@ -2435,5 +2569,12 @@ mod tests
         };
         assert!(recovery(Persist::None));
         assert!(recovery(Persist::Owner));
+        assert!(pairs.iter().any(|(_, policy)| {
+            policy
+                .and_then(|policy| policy.machine)
+                .is_some_and(|machine| {
+                    machine.admits_section("spaces") && machine.admits_profile_field("sets")
+                })
+        }));
     }
 }

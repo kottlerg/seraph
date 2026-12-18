@@ -21,7 +21,9 @@ revokes every capability minted on them
 - **The request endpoint.** sessiond's `INIT` names the session's sets, the profile's view flags,
   the charge-only handles of the session-scratch node and the jobs node, the owner root, and, where
   image policy admits the machine's provisioning statement and the profile's `trust` rule names the
-  machine scope, a verified-index handle on it with the machine-set mark; the view service makes its
+  machine scope, a verified-index handle on it with the machine-set mark, and the profile's name and
+  the digest of its image grants sessiond took; the view service reads and takes those grants
+  ([docs/launch.md](docs/launch.md#the-rules) § The rules), makes its
   in-memory trees, reads and composes the sets, the machine set last, each row only under a root the
   session's process tree holds (procmgr's
   `QUERY_ROOT`), and answers with the leader's root, a node cap on the root of the view, which
@@ -38,7 +40,8 @@ revokes every capability minted on them
   view of a child `CREATE_FROM_APP` made
   (`LAUNCH_VIEW`), or installs its own launch view on a same-app child of its holder
   (`INHERIT_VIEW`), with the view installer over the leader sessiond hands over (`ADOPT_LEADER`);
-  a launch naming a path beyond its job's ceiling is referred to the leader instead, which reads
+  a launch naming a path beyond its job's ceiling, or one only an ask the rules leave to consent
+  covers, is referred to the leader instead, which reads
   and refuses the referrals (`REFERRALS`), and its launcher reads the end on its job badge
   (`TICKET`) ([docs/launch.md](docs/launch.md)). The leader mints a volume placer on it
   (`VOLUME_PLACER`), a badge that only places a root under the session's `/volumes`

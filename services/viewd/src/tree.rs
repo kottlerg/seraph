@@ -56,6 +56,7 @@ use namespace_protocol::{
 use syscall_abi::SyscallError;
 use viewd_compose::forwards::{self, Forwards};
 use viewd_compose::launch::{Access, Entry, Holdings, Session};
+use viewd_compose::rules::SessionGrants;
 use viewd_compose::{SETTINGS_COMMON, View};
 
 use crate::apps::Apps;
@@ -417,19 +418,24 @@ pub(crate) struct Viewd
     volumes: Mutex<Vec<Volume>>,
     /// The jobs and launch views.
     launches: Launches,
+    /// The session's image grants, when `INIT` named them and they were
+    /// taken: the rules of the entries they name (`viewd_compose::rules`).
+    grants: Option<SessionGrants>,
 }
 
 impl Viewd
 {
     /// The view `view` of sets whose store directories are `stores`, with
     /// `flags` and the owner root `owner`, served on `namespace`, its
-    /// in-memory trees `tmpfs`'s and its app trees `apps`'s.
+    /// in-memory trees `tmpfs`'s and its app trees `apps`'s, its launches
+    /// ruled by the image grants `grants`.
     pub(crate) const fn new(
         view: View,
         stores: Vec<Vec<u8>>,
         flags: u64,
         (owner, tmpfs, apps): (Option<u64>, &'static Tmpfs, &'static Apps),
         namespace: u64,
+        grants: Option<SessionGrants>,
     ) -> Self
     {
         Self {
@@ -444,7 +450,14 @@ impl Viewd
             admissions: Mutex::new(Forwards::new()),
             volumes: Mutex::new(Vec::new()),
             launches: Launches::new(),
+            grants,
         }
+    }
+
+    /// The session's image grants, when it took them.
+    pub(crate) const fn grants(&self) -> Option<&SessionGrants>
+    {
+        self.grants.as_ref()
     }
 
     /// The jobs and launch views.

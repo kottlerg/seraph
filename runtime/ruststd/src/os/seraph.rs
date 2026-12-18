@@ -4373,7 +4373,8 @@ pub mod process {
         /// whose view is built from what its job holds and never from its
         /// spawner's (docs/application-model.md § Principles). A file's child
         /// and a program of the spawner's own app, which runs in the spawner's
-        /// view, take them.
+        /// view, take them; on a badge [`Self::job_badge`] names, the own
+        /// program is launched as its app's entry and refused as one.
         #[stable(feature = "seraph_ext", since = "1.0.0")]
         fn descriptor(&mut self, number: u32, cap: u64) -> &mut Self;
 
@@ -4396,7 +4397,12 @@ pub mod process {
         /// The leader's badge launches its job's first process once: a launch
         /// it installs a view for marks the job launched, and a later launch on
         /// it is refused; one the view service refuses or refers leaves it
-        /// unlaunched for the next.
+        /// unlaunched for the next. A launch the view service refers waits, as
+        /// on `viewd.job`, for the referral's end, which on the leader's own
+        /// badge only the leader's `REFERRALS` gives before the deadline: a
+        /// leader that spawns on a badge serves `REFERRALS` on another thread,
+        /// or the spawn waits twice `REFERRAL_TIMEOUT_MS` and fails
+        /// `PermissionDenied`.
         #[stable(feature = "seraph_ext", since = "1.0.0")]
         fn job_badge(&mut self, badge: u64) -> &mut Self;
     }

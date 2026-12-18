@@ -744,13 +744,17 @@ A launch the view service refers to the job's leader, a path or an ask beyond th
 one the rules leave to consent, installs nothing; std hands the view service a signal with `TICKET`,
 waits for the ticket's end for twice `REFERRAL_TIMEOUT_MS` at most, reads it, and fails the spawn
 with `PermissionDenied`, since a referral ends refused or timed out
-([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § Referrals).
+([services/viewd/docs/launch.md](../../services/viewd/docs/launch.md) § Referrals). On a badge the
+`Command` names, the referral goes to the spawner itself, the job's leader, whose `REFERRALS` alone
+ends it before the deadline: a leader that spawns on a badge serves `REFERRALS` on a thread other
+than the spawning one, or the spawn waits out the deadline.
 
 An app's child takes no capability the spawner did not grant: `CommandExt::namespace_cap`,
 `cwd_dir_cap`, `bootstrap_caps`, a restore and a pinned child are refused `InvalidInput` on an app's
 route before anything is created, since the view service builds the child's namespace and its
 creator rounds are its own; descriptors are refused the same way for another app's entry and a
-command, and a program of the spawner's own app takes them (§ Descriptors). The view service's
+command, and a program of the spawner's own app takes them (§ Descriptors) unless the `Command`
+names a job badge, on which it is launched as its app's entry and refused as one. The view service's
 refusals map to `io::ErrorKind`: `NOT_FOUND` and `CWD_ABSENT` to `NotFound`; `NOT_ASKED`,
 `NOT_IN_VIEW`, `NOT_DECLARED`, `NOT_ADMITTED`, `LEADER_ONLY`, `NOT_INHERITABLE` and a referral's end
 to `PermissionDenied`; `LIMIT` and `REFERRALS_FULL` to `QuotaExceeded`; `INVALID_ARGUMENT`,
@@ -885,7 +889,9 @@ descriptors in named rounds (`ipc::bootstrap::pack_named`) as § Bootstrap caps 
 ones, under the same call deadline and death watch; the caps no round moved are deleted.
 
 A file's child and a program of the spawner's own app take descriptors: the own program runs in its
-spawner's view (§ Spawning), so a descriptor stays in the sandbox it came from. Another app's entry
+spawner's view (§ Spawning), so a descriptor stays in the sandbox it came from. On a job badge the
+`Command` names (`CommandExt::job_badge`), the own program is launched as its app's entry and
+refused as one. Another app's entry
 and a command are refused `InvalidInput` with nothing created. Their view is built from what the
 job holds and never from their spawner's
 ([docs/application-model.md](../../docs/application-model.md) § Principles), and every capability

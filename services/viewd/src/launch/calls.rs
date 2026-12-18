@@ -430,11 +430,19 @@ fn refused(what: &str, failure: Failure) -> u64
 /// # Errors
 ///
 /// The code the launch answers, with whether the observer may be bound: a
-/// call that failed, as at its timeout, may have reached procmgr, which
-/// then posts the end, so it counts as bound; a refusal, or a failure
-/// before the call, does not.
+/// call that failed after it may have reached procmgr, as at its timeout or
+/// an interruption (`ipc::call_may_have_reached`), may have bound it, and
+/// procmgr then posts the end, so it counts as bound; procmgr's refusal, a
+/// call the kernel refused before delivering it, as on a launcher handle
+/// revoked meanwhile, and a call not made, past its deadline or for want of
+/// its cap, do not.
 fn observe(handle: u64, queue: u64, correlator: u64, ipc_buf: *mut u64) -> Result<(), (u64, bool)>
 {
+    let left = walk::call_left();
+    if left.is_zero()
+    {
+        return Err((refused("the observer", Failure::Failed), false));
+    }
     let post = syscall::cap_derive(queue, syscall::RIGHTS_EQ_POST)
         .map_err(|_| (viewd_errors::OUT_OF_MEMORY, false))?;
     let msg = IpcMessage::builder(procmgr_labels::OBSERVE)
@@ -442,9 +450,14 @@ fn observe(handle: u64, queue: u64, correlator: u64, ipc_buf: *mut u64) -> Resul
         .cap(post)
         .build();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
-    let reply = unsafe { ipc::ipc_call_within(handle, &msg, ipc_buf, Some(walk::call_left())) };
+    let reply = unsafe { ipc::ipc_call_within(handle, &msg, ipc_buf, Some(left)) };
     delete_all(&[post]);
-    let reply = reply.map_err(|_| (refused("the observer", Failure::Failed), true))?;
+    let reply = reply.map_err(|err| {
+        (
+            refused("the observer", Failure::Failed),
+            ipc::call_may_have_reached(err),
+        )
+    })?;
     delete_all(reply.caps());
     match reply.label
     {

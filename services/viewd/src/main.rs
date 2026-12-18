@@ -146,8 +146,9 @@ fn delete_caps(caps: &[u64])
 }
 
 /// The endpoints `INIT` starts serving: the namespace endpoint, the tmpfs
-/// endpoint and the apps endpoint; and the request endpoint, which the job
-/// badges are minted on.
+/// endpoint and the apps endpoint; and the request endpoint, which the
+/// leader's job badges are minted on and the jobs endpoint is created
+/// beneath.
 #[derive(Clone, Copy)]
 struct Endpoints
 {
@@ -354,7 +355,7 @@ fn init_into(
             reply.set_or_delete_caps(answer);
             start_namespace_threads(started, endpoints.namespace);
             launch::start(started);
-            start_job_threads(started);
+            start_job_threads(started, endpoints.request);
             std::os::seraph::log!("serving the view: {} pages charged", own_pages());
         }
         Err(code) =>
@@ -549,14 +550,15 @@ fn own_pages() -> u64
     }
 }
 
-/// Make the jobs endpoint and start its receivers on `viewd`'s view, then
-/// mint every launch view's job badge on it. An endpoint that cannot be
+/// Make the jobs endpoint beneath `request`, viewd's copy of the request
+/// endpoint ([`jobs_endpoint`]), and start its receivers on `viewd`'s view,
+/// then mint every launch view's job badge on it. An endpoint that cannot be
 /// made, or no thread started, is logged, and every `LAUNCH_VIEW` is then
 /// refused `OUT_OF_MEMORY`; a thread that cannot be made is logged, and
 /// the rest serve.
-fn start_job_threads(viewd: &'static Viewd)
+fn start_job_threads(viewd: &'static Viewd, request: u64)
 {
-    let Some(jobs) = std::os::seraph::create_endpoint()
+    let Some(jobs) = jobs_endpoint(request)
     else
     {
         std::os::seraph::log!(error: "no jobs endpoint: no launch view is installed");
@@ -576,6 +578,20 @@ fn start_job_threads(viewd: &'static Viewd)
         return;
     }
     viewd.launches().serve_jobs_on(jobs);
+}
+
+/// The jobs endpoint, created beneath `anchor`, viewd's copy of the request
+/// endpoint, in the derivation tree (`SYS_CAP_CREATE_ENDPOINT`'s anchor),
+/// so sessiond's revoke of the request endpoint's original at the session's
+/// end frees it and every job badge minted on it, wherever the badge went
+/// (docs/session-supervision.md § Per-session endpoints). `None` when no
+/// slab is had or the kernel refuses the create.
+fn jobs_endpoint(anchor: u64) -> Option<u64>
+{
+    let bytes = std::os::seraph::endpoint_retype_bytes()?;
+    std::os::seraph::object_slab_retype(bytes, |slab| {
+        syscall::cap_create_endpoint_anchored(slab, anchor).ok()
+    })
 }
 
 /// Serve the jobs endpoint `jobs` on `viewd`'s view for viewd's lifetime,

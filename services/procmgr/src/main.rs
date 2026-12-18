@@ -845,7 +845,8 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
 
         procmgr_labels::OBSERVE =>
         {
-            // Admitted by `procmgr_labels::HANDLE_TABLE`: one word, one cap.
+            // Admitted by `procmgr_labels::HANDLE_TABLE`: one or two words,
+            // one cap.
             let job = named_job(sender, badge, ctx);
             reply.set_status(job_control::handle_observe(&req, job, &ctx.tables));
         }

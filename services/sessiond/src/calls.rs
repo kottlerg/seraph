@@ -514,11 +514,12 @@ fn copy(cap: u64) -> Result<u64, u64>
     syscall::cap_derive(cap, syscall::RIGHTS_EP_SEND).map_err(|_| 0u64)
 }
 
-/// `OBSERVE` on the leader `handle` names: procmgr posts each stop,
-/// continue and the end of the leader to the queue `queue`, an
-/// `ObserverEvent` each, tagged `key`. A refusal is `InvalidArgument`,
-/// which `death_set::DeathSet::bind_with` returns as it is: procmgr's
-/// observer takes no node of the queue, so no other queue would take it.
+/// `OBSERVE` on the leader `handle` names: procmgr posts the end of the
+/// leader to the queue `queue`, one `ObserverEvent` tagged `key`, and no
+/// stop or continue, since the request carries no flags word. A refusal is
+/// `InvalidArgument`, which `death_set::DeathSet::bind_with` returns as it
+/// is: procmgr's observer takes no node of the queue, so no other queue would
+/// take it.
 pub fn observe(handle: u64, queue: u64, key: u64) -> Result<(), i64>
 {
     let post = syscall::cap_derive(queue, syscall::RIGHTS_EQ_POST)?;

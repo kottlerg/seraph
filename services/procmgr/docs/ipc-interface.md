@@ -651,9 +651,9 @@ which the kernel forwards to the faulting thread's exception handler
 procmgr's own state for a child is charged to procmgr's node, not to the child's: its process-table
 entry (704 bytes), 6 to 13 capability slots in procmgr's `CSpace` (72 bytes each), two observer
 nodes (40 bytes each), up to `OBSERVERS_MAX` (8) observers bound by `OBSERVE` (a capability slot
-and 16 bytes each), for a child created from an app, its identity record (at most 894 bytes) and,
+and 24 bytes each), for a child created from an app, its identity record (at most 894 bytes) and,
 for the first process of a job, the job's record (144 bytes) and up to 8 observers of the job
-(§ Jobs), about 1.1 to 4.3 KiB with the growth of their containers, and
+(§ Jobs), about 1.1 to 4.4 KiB with the growth of their containers, and
 96 bytes for each thread it registers (Label 22). Every page of the child itself, at least 55, is
 charged to the child's node, so that state is at most 2.0% of what the child's node already pays,
 and it goes with the child
@@ -2386,8 +2386,8 @@ keeping the hold; a process already stopped is left as it is. The kernel call is
 held, and procmgr's calls on one process are made one at a time.
 
 **Reply (success):** `SUCCESS`, once the space is held. A stop that took effect is posted to the
-process's observers (§ Label 44) as a stop with `OBSERVE_CAUSE_REQUESTED`, before the reply; a
-stop of a stopped process posts nothing.
+process's observers that asked for stops and continues (§ Label 44) as a stop with
+`OBSERVE_CAUSE_REQUESTED`, before the reply; a stop of a stopped process posts nothing.
 
 **Error codes:**
 
@@ -2421,10 +2421,10 @@ that names a job, it continues every process of the job (§ Jobs).
 The request gate admits it as `STOP` (§ Label 41). A `CONTINUE` ends a stop whatever its cause, a
 `STOP_SELF`'s too, and never a capture's hold.
 
-**Reply (success):** `SUCCESS`. A continue that took effect is posted to the process's observers as
-a continue with `OBSERVE_CAUSE_REQUESTED`, before the reply; a continue of a process not stopped
-posts nothing. A release the kernel refuses, of a space whose teardown began, commits as made: the
-continue is answered `SUCCESS` and posted.
+**Reply (success):** `SUCCESS`. A continue that took effect is posted to the process's observers
+that asked for stops and continues (§ Label 44) as a continue with `OBSERVE_CAUSE_REQUESTED`,
+before the reply; a continue of a process not stopped posts nothing. A release the kernel refuses,
+of a space whose teardown began, commits as made: the continue is answered `SUCCESS` and posted.
 
 **Error codes:**
 
@@ -2468,11 +2468,11 @@ returns.
 
 **Reply (success):** `SUCCESS`, `data[0]` `INTERRUPT_POSTED` (0) when the upcall was posted or
 one was pending, or `INTERRUPT_DEFAULT_APPLIED` (1) when the default was applied. A stop the stop
-default made is posted to the process's observers (§ Label 44) as a stop with
-`OBSERVE_CAUSE_INTERRUPTED` and the code, before the reply; a stop default of a stopped process
-leaves it as it is and posts nothing. The end the destroy default made is posted as an end with
-`OBSERVE_CAUSE_INTERRUPTED` and the code, its exit reason `EXIT_KILLED`, and the reply follows the
-teardowns it waited for, as a `DESTROY_PROCESS` reply does.
+default made is posted to the process's observers that asked for stops and continues (§ Label 44)
+as a stop with `OBSERVE_CAUSE_INTERRUPTED` and the code, before the reply; a stop default of a
+stopped process leaves it as it is and posts nothing. The end the destroy default made is posted as
+an end with `OBSERVE_CAUSE_INTERRUPTED` and the code, its exit reason `EXIT_KILLED`, and the reply
+follows the teardowns it waited for, as a `DESTROY_PROCESS` reply does.
 
 **Error codes:**
 
@@ -2492,20 +2492,23 @@ its process handle, whose destroy default ends it.
 ### Label 44: `OBSERVE`
 
 Bind an observer of the process a handle names, or of the job a handle naming a job names (§ Jobs):
-an event queue procmgr posts the process's stops, continues and end to, or the job's.
+an event queue procmgr posts the process's end to, or the job's, and its stops and continues when
+the observer asks for them.
 
 | Field | Meaning |
 |---|---|
 | label | `procmgr_labels::OBSERVE` (44) |
 | caller's cap | A launcher handle carrying `LAUNCHER_RIGHT_OBSERVE`, a job-control handle carrying `JOB_RIGHT_OBSERVE`, or a process handle |
 | `data[0]` | The observer's correlator, the tag of every event posted to it |
+| `data[1]` | Optional flags (`procmgr_labels::ObserveRequest`): `OBSERVE_TRANSITIONS` (bit 0) asks for each stop and continue beside the end; absent or 0, the end alone; any other bit is refused |
 | `caps[0]` | An event queue cap carrying `RIGHTS_EQ_POST`, which procmgr keeps |
 
-The request gate admits it on those handles with one data word and one cap. A process takes at most
-`process_table::observers::OBSERVERS_MAX` (8) observers, each a capability slot and 16 bytes of
-procmgr's, charged to procmgr's node (§ Label 1). procmgr posts each event to every observer, a
-`procmgr_labels::ObserverEvent` in the payload word (`ObserverEvent::payload`) and the correlator
-in the tag word, and drops a post a full queue refuses, as the kernel drops a death post:
+The request gate admits it on those handles with one or two data words and one cap. A process takes
+at most `process_table::observers::OBSERVERS_MAX` (8) observers, each a capability slot and 24
+bytes of procmgr's, charged to procmgr's node (§ Label 1). procmgr posts each event an observer
+takes to it, a `procmgr_labels::ObserverEvent` in the payload word (`ObserverEvent::payload`) and
+the correlator in the tag word, and drops a post a full queue refuses, as the kernel drops a death
+post:
 
 | Bits | Field | Values |
 |---|---|---|
@@ -2522,6 +2525,15 @@ destroy default made `OBSERVE_CAUSE_INTERRUPTED` with the interrupt's code. Each
 the events in the order of the process's transitions, the end last: procmgr takes the observers out
 with the process's entry, posts the end, and deletes their queue caps.
 
+An observer is posted one end in its life, since the end takes it out of the record that holds it:
+a process's observer the process's end, and a job's observer the job's end
+(`OBSERVE_CAUSE_JOB_ENDED`) once its last member ended, and none of its members' ends. An observer
+bound without `OBSERVE_TRANSITIONS` is posted that end and nothing else, one entry in its life, so a
+queue that holds an entry free for each such observer bound to it never refuses its end, whatever
+the process or the job stopped and continued before. An observer bound with it is posted each stop
+and continue too, and its holder sizes or drains its queue for them: a post the full queue refuses
+is dropped, the end's among them.
+
 **Reply (success):** `SUCCESS`.
 
 **Error codes:**
@@ -2530,7 +2542,7 @@ with the process's entry, posts the end, and deletes their queue caps.
 |---|---|---|
 | 2 | `OUT_OF_MEMORY` | procmgr's heap refused the observer |
 | 4 | `INVALID_BADGE` | The handle names no live process, or one a destroy has marked |
-| 7 | `INVALID_ARGUMENT` | `caps[0]` is no event queue cap carrying `RIGHTS_EQ_POST` |
+| 7 | `INVALID_ARGUMENT` | `caps[0]` is no event queue cap carrying `RIGHTS_EQ_POST`, or `data[1]` sets a bit other than `OBSERVE_TRANSITIONS` |
 | 21 | `LIMIT` | The process, or the job, has `OBSERVERS_MAX` observers already |
 | `u64::MAX - 2` | `ipc::gate::REQUEST_REFUSED` | The request gate refused the request |
 
@@ -2553,8 +2565,8 @@ Stop the sender itself, as `STOP` stops a process (§ Label 41).
 The request gate admits it on a badge of kind 0 with no data word and no cap, and refuses it on a
 handle, which would stop the process the handle names rather than the sender. procmgr holds the
 sender's space while the sender waits in this call, then replies: the reply reaches the sender
-after a `CONTINUE` on a handle of it. The stop is posted to the sender's observers with
-`OBSERVE_CAUSE_SELF`; a `CONTINUE` ends it as any stop.
+after a `CONTINUE` on a handle of it. The stop is posted to the sender's observers that asked for
+stops and continues (§ Label 44) with `OBSERVE_CAUSE_SELF`; a `CONTINUE` ends it as any stop.
 
 **Reply (success):** `SUCCESS`, received once the sender is continued.
 
@@ -2803,16 +2815,17 @@ right it needs on that handle; every other label names the first process, and is
 
 - `STOP` and `CONTINUE` (§ Label 41, § Label 42) record the job's state and then act on each
   member no destroy has marked, as on one process, each member's observers posted as for that
-  verb; the job's observers are posted one stop or continue, cause `OBSERVE_CAUSE_REQUESTED`,
-  when the verb changed the job's state. A verb on a job waits for the one before it on the same
-  job to end, so each member ends a verb in the state the job's last verb set. A member started
-  while its job is stopped starts held: `START_PROCESS` holds its space, as `STOP` holds it,
-  before its thread starts.
+  verb; the job's observers that asked for them (§ Label 44) are posted one stop or continue,
+  cause `OBSERVE_CAUSE_REQUESTED`, when the verb changed the job's state. A verb on a job waits for
+  the one before it on the same job to end, so each member ends a verb in the state the job's last
+  verb set. A member started while its job is stopped starts held: `START_PROCESS` holds its
+  space, as `STOP` holds it, before its thread starts.
 - `INTERRUPT` (§ Label 43) is made on each member no destroy has marked, as on one process; the
   reply is `INTERRUPT_DEFAULT_APPLIED` when a member's default applied, else `INTERRUPT_POSTED`.
 - `OBSERVE` (§ Label 44) binds an observer of the job, of which the job takes at most
-  `OBSERVERS_MAX` (8): it is posted each stop and continue of the job, and the job's end, an end
-  with cause `OBSERVE_CAUSE_JOB_ENDED` (6) and code 0, after the end of its last process.
+  `OBSERVERS_MAX` (8): it is posted the job's end, an end with cause `OBSERVE_CAUSE_JOB_ENDED` (6)
+  and code 0, after the end of its last process, and each stop and continue of the job before it
+  when it asked for them.
 - `DESTROY_PROCESS` (§ Label 8) destroys the job as `DESTROY_JOB` does (§ Label 53).
 
 A member that ends while a verb on its job acts is passed over. Each verb on a job holds procmgr's

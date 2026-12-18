@@ -156,7 +156,7 @@ pub fn name_block(req: &IpcMessage, at: usize, max: usize) -> Option<&[u8]>
 
 /// Wire-protocol version of [`procmgr_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const PROCMGR_LABELS_VERSION: u32 = 40;
+pub const PROCMGR_LABELS_VERSION: u32 = 41;
 pub mod procmgr_labels;
 
 pub mod procmgr_busy;
@@ -1093,6 +1093,27 @@ pub unsafe fn ipc_call_within(
     unsafe { ipc_call_timeout(ep, msg, ipc_buf, timeout_ms) }
 }
 
+/// Whether a request whose call failed with `err`, as [`ipc_call`] or
+/// [`ipc_call_timeout`] returns it, may have reached its server: `false`
+/// for the refusals the kernel makes before the request is delivered (an
+/// endpoint or a cap slot that is stale, Null, short of a right, repeated,
+/// pinned, or at its reference ceiling, and `NoReceiver` for a call no
+/// receiver took), and `true` for a timeout, an interruption, and any
+/// other error. [`ipc_call_within`]'s `WouldBlock` for a deadline already
+/// passed sent nothing: a caller that must tell it apart checks the time
+/// left before the call.
+#[must_use]
+pub const fn call_may_have_reached(err: i64) -> bool
+{
+    let refused_before_delivery = err == SyscallError::InvalidCapability as i64
+        || err == SyscallError::InsufficientRights as i64
+        || err == SyscallError::InvalidArgument as i64
+        || err == SyscallError::InvalidState as i64
+        || err == SyscallError::QuotaExceeded as i64
+        || err == SyscallError::NoReceiver as i64;
+    !refused_before_delivery
+}
+
 /// Receive on an endpoint cap, returning a stack-owned message snapshot.
 ///
 /// Blocks until a caller sends. Copies the message (label, badge, data
@@ -1654,5 +1675,32 @@ mod tests
         let full =
             (0..MSG_CAP_SLOTS_MAX as u64).fold(IpcMessage::builder(1), IpcMessageBuilder::cap);
         let _ = full.cap(99);
+    }
+
+    // Defect caught: a call the kernel refused before delivery read as one its
+    // server may have received, which keeps a place for a reply or an end that
+    // never comes, or a timed-out or interrupted call read as never received.
+    #[test]
+    fn only_a_call_refused_before_delivery_never_reached_its_server()
+    {
+        for err in [
+            SyscallError::InvalidCapability,
+            SyscallError::InsufficientRights,
+            SyscallError::InvalidArgument,
+            SyscallError::InvalidState,
+            SyscallError::QuotaExceeded,
+            SyscallError::NoReceiver,
+        ]
+        {
+            assert!(!call_may_have_reached(err as i64), "{err:?}");
+        }
+        for err in [
+            SyscallError::WouldBlock,
+            SyscallError::Interrupted,
+            SyscallError::OutOfMemory,
+        ]
+        {
+            assert!(call_may_have_reached(err as i64), "{err:?}");
+        }
     }
 }

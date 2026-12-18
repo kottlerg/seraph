@@ -13,8 +13,9 @@ that exports it.
 sessiond creates one view service for each session, in the session's services node and before the
 session's leader, with the session's vfsd root as its namespace root
 ([Session Supervision](../../docs/session-supervision.md) § A session's services). It serves four
-endpoints, apart, which sessiond makes for it and whose originals sessiond keeps, so the session's
-end revokes every capability minted on them
+endpoints, apart, which sessiond makes for it and whose originals sessiond keeps, and a fifth, the
+jobs endpoint, which it creates beneath its copy of the request endpoint, so the session's end
+revokes every capability minted on them
 ([Session Supervision](../../docs/session-supervision.md) § Per-session endpoints):
 
 - **The request endpoint.** sessiond's `INIT` names the session's sets, the profile's view flags,
@@ -34,8 +35,9 @@ end revokes every capability minted on them
   the apps
   ([docs/ipc-interface.md](docs/ipc-interface.md)). The leader starts jobs on it (`JOB_BADGE`),
   and a job badge (the leader's, minted on this endpoint, whose main thread serves sessiond and the
-  leader alone; each launch view's, minted on the jobs endpoint the view service makes at `INIT`,
-  served by its own threads) composes and installs the launch view of a child `CREATE_FROM_APP` made
+  leader alone; each launch view's, minted on the jobs endpoint the view service creates at `INIT`
+  beneath its copy of this endpoint, served by its own threads) composes and installs the launch
+  view of a child `CREATE_FROM_APP` made
   (`LAUNCH_VIEW`), or installs its own launch view on a same-app child of its holder
   (`INHERIT_VIEW`), with the view installer over the leader sessiond hands over (`ADOPT_LEADER`);
   a launch naming a path beyond its job's ceiling, or one only an ask the rules leave to consent

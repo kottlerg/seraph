@@ -1176,14 +1176,6 @@ servers of a session's endpoints execute as built.
   Until it decides, `namespace` includes neither.
 - Until the attention screen ([#2166](https://github.com/kottlerg/seraph/issues/2166), v0.3.0), no
   person consents: the leader refuses every referral.
-- procmgr posts an observed process's stops and continues to the view service's event queue beside
-  its end, and drops a post the full queue refuses, so a job that stops and continues its children
-  faster than the view service drains the queue can have an end dropped: a view whose process's end
-  is dropped holds its place against `LAUNCH_VIEWS_MAX` and `PROCESSES_MAX` until its job ends, and
-  a job whose end is dropped holds its place against `JOBS_MAX`, with its views and its `/scratch`,
-  until the session ends, and the session's later launches are refused `LIMIT` once every place is
-  held ([services/viewd/docs/launch.md](../services/viewd/docs/launch.md) § Bounds;
-  [#2476](https://github.com/kottlerg/seraph/issues/2476)).
 - When sessiond stays down after svcmgr's restart budget is spent (its recipe is `critical = no`),
   no restarted sessiond resets vfsd and logd: the servers' per-session records, and any capability
   minted for a session that escaped to a process outside every session, last until the next boot

@@ -24,11 +24,12 @@ the session's life, and serves the view service a cap on each in its named round
   `VOLUME_PLACER`, and sessiond a copy of it for an app leader's `RESOLVE_APP`; a job badge (kind 3)
   serves `LAUNCH_VIEW`, `TICKET`, `INHERIT_VIEW`, and `RESOLVE_COMMAND` and `RESOLVE_APP` within
   the view it names, and a volume placer (kind 4, `VOLUME_PLACER_BADGE`) `ADD_VOLUME` alone.
-- **The jobs endpoint**, which the view service makes at `INIT` and sessiond never holds, on which
-  `JOB_THREADS` (3) threads receive and every launch view's job badge (kind 3) is minted. It
-  serves `LAUNCH_VIEW`, `INHERIT_VIEW`, `TICKET`, `RESOLVE_COMMAND` and `RESOLVE_APP`; any other
-  operation sent on it is refused `WrongKind` ([view.md](view.md) § Threads, [launch.md](launch.md)
-  § Jobs and badges).
+- **The jobs endpoint**, which the view service creates at `INIT` beneath its copy of the request
+  endpoint and sessiond never holds, so sessiond's revoke of the request endpoint's original at the
+  session's end frees it and every badge minted on it; on it `JOB_THREADS` (3) threads receive and
+  every launch view's job badge (kind 3) is minted. It serves `LAUNCH_VIEW`, `INHERIT_VIEW`,
+  `TICKET`, `RESOLVE_COMMAND` and `RESOLVE_APP`; any other operation sent on it is refused
+  `WrongKind` ([view.md](view.md) § Threads, [launch.md](launch.md) § Jobs and badges).
 - **The namespace endpoint**, `viewd.namespace`, from which the view service mints every node cap
   of the view (namespace-protocol's badge: the node in bits 0 to 39, the rights from bit 40, of kind
   0) and on which its namespace threads receive.
@@ -337,7 +338,7 @@ stays unstarted. `TICKET` on the same badge reads the referral's end (§ Label 8
 | `NOT_ASKED` | No ask of the launched entry covers a path the launch names, or only an ask the rules withhold does |
 | `REFERRALS_FULL` | A path, or with `LAUNCH_ASKS` a part an ask places, lies beyond the job's ceiling or is covered only by an ask on consent while the job holds `REFERRALS_PER_JOB` (4) tickets, or the session has spent its ticket serials |
 | `CWD_ABSENT` | The child's composed view does not hold the working directory |
-| `LIMIT` | The view service holds `LAUNCH_VIEWS_MAX` (64) launch views or observes `PROCESSES_MAX` (96) processes, the session has spent its view serials, or the groups of the launched app do not fit the session's `GROUPS_HELD_MAX` (256), or a job's walk to a working directory outside the tmpfs trees is not admitted (`WALKS_PER_JOB` 1 a job, `LAUNCH_WALKS_MAX` 2 in all) |
+| `LIMIT` | The view service holds `LAUNCH_VIEWS_MAX` (64) launch views or observes `PROCESSES_MAX` (96) processes, holds `EVENTS` (256) observers whose end it has not received, the session has spent its view serials, or the groups of the launched app do not fit the session's `GROUPS_HELD_MAX` (256), or a job's walk to a working directory outside the tmpfs trees is not admitted (`WALKS_PER_JOB` 1 a job, `LAUNCH_WALKS_MAX` 2 in all) |
 | `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |
 | `IO_ERROR` | A call to procmgr or a read failed, or the walk to the working directory failed |
 | `OUT_OF_MEMORY` | A badge, a node cap or a copy could not be made, or the event queue was not made |
@@ -521,7 +522,7 @@ Reply `SUCCESS` with no word and no cap: the view is installed, and the child ma
 | `STALE_JOB` | The badge's job or launch view has ended |
 | `NOT_ADMITTED` | As for `LAUNCH_VIEW`, for the launcher handle |
 | `CWD_ABSENT` | The view does not hold the working directory |
-| `LIMIT` | The view service observes `PROCESSES_MAX` (96) processes, or a job's walk to a working directory outside the tmpfs trees is not admitted (`WALKS_PER_JOB` 1 a job, `LAUNCH_WALKS_MAX` 2 in all) |
+| `LIMIT` | The view service observes `PROCESSES_MAX` (96) processes or holds `EVENTS` (256) observers whose end it has not received, or a job's walk to a working directory outside the tmpfs trees is not admitted (`WALKS_PER_JOB` 1 a job, `LAUNCH_WALKS_MAX` 2 in all) |
 | `INSTALL_REFUSED` | procmgr refused a round of the install or the observer; the install is aborted |
 | `IO_ERROR` | A call to procmgr failed, or the walk to the working directory failed |
 | `OUT_OF_MEMORY` | A badge, a node cap or a copy could not be made, or the event queue was not made |

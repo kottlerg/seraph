@@ -880,6 +880,7 @@ number of rights it defines:
 | stopsrc (a stop source) | client (0); stop (0) | 2 | 0 |
 | logd master | client (4: query, flush, control, follow); session minter (0) | 2 | 4 |
 | vfsd | client (3: mount, seed, swap); session minter (0) | 2 | 3 |
+| viewd request | client (0); sessiond (0); leader resolver (1: start jobs); job (2: launch, leader); volume placer (1: add a volume) | 5 | 2 |
 | devmgr registry | client (6: registry query, drivers directory, shutdown device, bind, class, ACPI); class (2: the rights its class grants on the driver endpoint); device (0) | 3 | 6 |
 | virtio-blk, and svctest's ramdisk | client, a partition or the whole disk (1: mount); region (0) | 2 | 1 |
 | pwrmgr, acpid, crashd, swapd, framebuffer, input, rtc, hwrng | client (1) | 1 | 1 |

@@ -18,7 +18,9 @@
 //! and the child's own storage its entry declares ([`Own`]). [`cwd`] reads
 //! the working directory a launch names. An entry a view does not hold is
 //! absent from it. [`Lifetime`] counts the processes a launch view is
-//! installed on and says what each end frees. Nothing here makes a syscall.
+//! installed on and says what each end frees, and [`Observers`] the
+//! observers bound on the event queue whose end is not received. Nothing
+//! here makes a syscall.
 
 use alloc::vec::Vec;
 
@@ -1120,6 +1122,97 @@ impl Lifetime
             (Ends::WithJob | Ends::WithProcess, Posted::ProcessEnded)
             | (Ends::WithProcess, Posted::JobEnded) => self.left(),
         }
+    }
+}
+
+/// How the bind of an observer a place was held for ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bind
+{
+    /// procmgr refused the bind, or the call was never made: no end is
+    /// posted.
+    Refused,
+    /// procmgr bound the observer, or the call failed after it may have
+    /// reached procmgr, which then posts the end: no call tells which, so
+    /// the place is kept, for the session when procmgr did not bind it.
+    Bound,
+}
+
+/// The observers the view service has bound on its event queue, or may
+/// have bound, whose end it has not received, of at most the queue's
+/// entries. procmgr posts such an observer its end alone, one entry in its
+/// life (services/procmgr/docs/ipc-interface.md § Label 44), so a queue of
+/// that many entries never refuses a post. An observer holds its place from
+/// before its bind until its end is received, whether its view lives or
+/// not: one whose view was freed first, as a launch's refused after its
+/// bind, is posted its end all the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Observers
+{
+    held: u32,
+    max: u32,
+}
+
+impl Observers
+{
+    /// None held, of at most `max`.
+    #[must_use]
+    pub const fn new(max: u32) -> Self
+    {
+        Self { held: 0, max }
+    }
+
+    /// Hold a place for an observer about to be bound: `false`, and none
+    /// held, when `max` are held; the launch is then refused `LIMIT`.
+    #[must_use]
+    pub const fn hold(&mut self) -> bool
+    {
+        if self.held >= self.max
+        {
+            return false;
+        }
+        self.held = self.held.saturating_add(1);
+        true
+    }
+
+    /// The bind a place was held for ended as `bind`: a refused bind frees
+    /// the place, and a bind that took, or may have taken, keeps it until
+    /// the observer's end is received ([`Self::received`]).
+    pub const fn bound(&mut self, bind: Bind)
+    {
+        match bind
+        {
+            Bind::Refused => self.release(),
+            Bind::Bound =>
+            {}
+        }
+    }
+
+    /// An end posted to an observer was received, for the view whose
+    /// lifetime `view` holds with the end as its post reads, `None` when
+    /// the view was freed first or the tag names none: the observer's place
+    /// is free, and what the end frees of the view.
+    pub const fn received(&mut self, view: Option<(&mut Lifetime, Posted)>) -> Freed
+    {
+        self.release();
+        match view
+        {
+            Some((lifetime, posted)) => lifetime.ended(posted),
+            None => Freed::Nothing,
+        }
+    }
+
+    /// One place is free.
+    const fn release(&mut self)
+    {
+        self.held = self.held.saturating_sub(1);
+    }
+
+    /// The observers held.
+    #[must_use]
+    pub const fn held(&self) -> u32
+    {
+        self.held
     }
 }
 

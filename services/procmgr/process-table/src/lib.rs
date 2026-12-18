@@ -309,8 +309,9 @@ pub struct ProcessEntry
     /// (docs/process-lifecycle.md § Stop and Capture Holds).
     pub holds: holds::SpaceHolds,
     /// The child's observers (`OBSERVE`, [`ProcessTable::observe`]): each
-    /// stop and continue is posted to them under the table lock, and its
-    /// teardown takes them with the entry and posts its end.
+    /// stop and continue is posted under the table lock to those that asked
+    /// for them, and its teardown takes them with the entry and posts its
+    /// end to each.
     pub observers: observers::Observers,
     /// The child's event queue: the codes of the `INTERRUPT`s sent to it
     /// that it has not taken (`TAKE_EVENTS`).
@@ -3618,6 +3619,7 @@ mod tests
         let observer = |queue| Observer {
             queue,
             correlator: 7,
+            transitions: false,
         };
         for queue in 1..=OBSERVERS_MAX as u64
         {

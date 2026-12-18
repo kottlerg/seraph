@@ -34,7 +34,9 @@ leader's thread ([view.md](view.md) § Threads).
 
 Every badge the view service hands out is a copy of an original it keeps: one per job, the
 leader's, and one per launch view. Freeing a job or a view revokes its original, so no copy
-outlives what it names (§ Lifetimes).
+outlives what it names (§ Lifetimes). The session's end revokes them all: the leader's are minted
+on the request endpoint, whose original sessiond keeps, and the jobs endpoint is created beneath
+the view service's copy of it ([ipc-interface.md](ipc-interface.md)).
 
 ---
 
@@ -288,9 +290,9 @@ it answers `NotFound`.
 ## Lifetimes
 
 procmgr posts the end of each launched process, and of each job, to one event queue, which a
-thread of the view service drains. Each observer's posts carry its view's serial, and an end for a
-serial no live view holds frees nothing, as the end the observer of a launch refused after its
-bind posts: a serial is never reused.
+thread of the view service drains. Each observer is posted its end alone, which carries its view's
+serial, and an end for a serial no live view holds frees no view, as the end the observer of a
+launch refused after its bind posts: a serial is never reused.
 
 - the first process of a job is observed through its job, as procmgr binds an observer on a handle
   that names a job's first process to the job, so its view lives until the job ends;
@@ -301,9 +303,10 @@ bind posts: a serial is never reused.
 - a view counts the processes it is installed on (`viewd_compose::launch::Lifetime`): a view other
   than a job's first process's is freed by the end of its last, so it outlives its launcher while
   a same-app child runs under it. A same-app child whose install failed before its observer could
-  be bound (procmgr refused `OBSERVE`, or the call was never made) leaves the count at once; one
-  whose `OBSERVE` call failed counts as observed, since procmgr may have bound it, and holds its
-  place until its end or its view's job's end;
+  be bound (procmgr refused `OBSERVE`, the kernel refused the call before delivering it
+  (`ipc::call_may_have_reached`), or the call was never made) leaves the count at once; one whose
+  `OBSERVE` call failed after it may have reached procmgr counts as observed, since procmgr may
+  have bound it, and holds its place until its end or its view's job's end;
 - a job's end frees the job and every view in it, then ends the job's `/scratch`
   ([tmpfs.md](tmpfs.md) § A job's scratch).
 
@@ -327,18 +330,22 @@ one lock, held for a lookup or a change, never across a call, and never with the
 | `REFERRALS_PER_JOB` | 4 tickets a job holds at once, pending or ended and unread; 64 a session (`JOBS_MAX` jobs) | `LAUNCH_VIEW` refused `REFERRALS_FULL` |
 | `REFERRAL_TIMEOUT_MS` | 5000 ms a ticket stays pending | the ticket ends timed out |
 | Ticket serials | 2^64 - 1 per session | `LAUNCH_VIEW` refused `REFERRALS_FULL` |
-| Event queue | 256 entries | a post the full queue refuses is dropped |
+| `EVENTS` | 256 event queue entries, and as many observers bound on the queue whose end the view service has not received | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `LIMIT` |
 | `FORWARDS_PER_JOB` | 2 calls a job's launch views make through forwarded entries at once ([view.md](view.md) § Threads) | the walk answered `OutOfResources` |
 | Launch views' calls | 3 at once, `NAMESPACE_THREADS` (4) less `LEADER_SHARE` (1) | the walk answered `OutOfResources` |
 | Working-directory walks outside the tmpfs trees | 1 a job and 2 in all at once, `JOB_THREADS` (3) less one ([view.md](view.md) § Threads) | `LAUNCH_VIEW` and `INHERIT_VIEW` refused `LIMIT` |
 
 A job whose first process was never launched is never observed, and holds its place until the
-session ends. The event queue holds twice the ends of the processes observed and the jobs held, but
-procmgr posts each observed process's stops and continues to it too, which no bound holds: a queue
-they fill drops the end posted next. A view whose process's end is dropped then holds its place
-until its job ends, and a job whose end is dropped holds its place, with its views and its
-`/scratch`, until the session ends ([docs/threat-model.md](../../../docs/threat-model.md) § Sessions
-and Apps, Gaps).
+session ends. The view service binds each observer with no flags, so procmgr posts it its end
+alone, one entry in its life
+([services/procmgr/docs/ipc-interface.md](../../procmgr/docs/ipc-interface.md) § Label 44). An
+observer holds its place against `EVENTS` from before its bind until its end is received, whether
+its view lives or not, so the queue holds an entry for each observer held and never drops an end.
+An observer whose view is freed first, as a launch's refused after its bind or a same-app child's
+that outlives its view's job, holds its place until its end. One whose `OBSERVE` call failed after
+it may have reached procmgr counts as bound, since no call tells whether procmgr bound it, and
+holds its place until the session ends when procmgr did not. A session whose places are all held
+so sees its later launches refused `LIMIT`, never an end lost.
 
 ---
 

@@ -630,7 +630,18 @@ impl Sessiond
         {
             return IpcMessage::new(sl::INVALID_ARGUMENT);
         };
-        match self.read_statement(mode)
+        // The read receives on the reader's rounds endpoint, and a receive on
+        // the thread that holds this request's pending reply would release
+        // the caller with `Interrupted` (docs/ipc-design.md § The Call/Reply Model): the
+        // read runs on a thread of its own while this one waits to reply.
+        let read = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .spawn_scoped(scope, || self.read_statement(mode))
+                .map_err(|_| Refusal::Unmade(0))
+                .and_then(|reader| reader.join().map_err(|_| Refusal::Unmade(0)))
+        })
+        .and_then(|read| read);
+        match read
         {
             Ok(read) => IpcMessage::builder(sl::SUCCESS)
                 .word(0, read.sequence)

@@ -17,7 +17,8 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
-# The names of the reader's two named rounds (`sessiond_labels::READER_*`).
+# The names of the reader's two named rounds (`sessiond_labels::READER_*`),
+# and memmgr's usage query for the log line of the pages charged.
 ipc = { path = "../../../shared/ipc" }
 # The statement's index (`objsig::index::Statement`).
 objsig = { path = "../../../shared/objsig" }

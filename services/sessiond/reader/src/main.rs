@@ -101,7 +101,28 @@ fn read() -> Result<(), i32>
         return Err(UNMAPPED);
     };
     record::encode_header(count, header);
+    std::os::seraph::log!("{count} records written, {} pages charged", charged_pages());
     Ok(())
+}
+
+/// The pages charged to this process's budget node, the buffer's included,
+/// for the log line that sizes `READER_PAGES_MAX` (docs/limits.md); 0 when
+/// memmgr does not reply.
+fn charged_pages() -> u64
+{
+    let request = ipc::IpcMessage::new(ipc::memmgr_labels::QUERY_MEMORY_USAGE);
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
+    match unsafe {
+        ipc::ipc_call(
+            std::os::seraph::startup_info().memmgr_endpoint,
+            &request,
+            std::os::seraph::current_ipc_buf(),
+        )
+    }
+    {
+        Ok(reply) if reply.label == ipc::memmgr_errors::SUCCESS => reply.word(0),
+        _ => 0,
+    }
 }
 
 /// The stem of `name` when it names a machine profile: a file directly under

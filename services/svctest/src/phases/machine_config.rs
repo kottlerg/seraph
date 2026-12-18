@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/svctest/src/phases/machine_config.rs
+
+//! The machine's provisioning statement read through sessiond's
+//! configuration reader (docs/session-supervision.md § The configuration
+//! reader): under the services layer's hold sessiond reads the statement only
+//! when `READ_STATEMENT` asks (`ipc::sessiond_labels::READ_STATEMENT`), so
+//! each read is one request and its outcome one reply. The test statement's
+//! machine profiles, the build's owner registry and the refusal statements
+//! are the build's (`svctest_fixtures::statements`).
+//!
+//! An image whose build identity held no machine test root carries no test
+//! statement, and the phase is skipped. The phase runs after
+//! `session_trust`, whose older statement it would otherwise refuse at
+//! sessiond, and removes the record of the statement's `sequence` it leaves,
+//! so a later boot of the same disk starts with no floor.
+
+use ipc::{IpcMessage, sessiond_labels as sl};
+use sessiond_owners::OwnerId;
+use svctest_fixtures::statements::{
+    CEILING_PROFILE, CONFIG_DIR, DAMAGED_PROFILE, IMAGE_NAMED_PROFILE, OLDER, OLDER_SEQUENCE,
+    OWNED_OWNER, OWNED_PROFILE, SEQUENCE, WRONG_ROLE,
+};
+
+use super::session_trust::{STATEMENT_FILES, Swapped, logged};
+use super::sessiond::{PROMPT, Session, hold_roots, operator};
+use crate::bootstrap::Caps;
+use crate::runner::Phase;
+
+/// The phase's name, in its messages and skip lines.
+const PHASE: &str = "machine_config";
+
+/// The file the phase writes in the owner's directory, through its own
+/// namespace, and looks up through the session's owner root.
+const MARK: &str = "machine-config-mark";
+
+pub fn phases() -> &'static [Phase]
+{
+    &[Phase {
+        name: PHASE,
+        run: machine_config_phase,
+    }]
+}
+
+/// 1. Asked to judge the statement as `machine-config = refuse` does,
+///    sessiond refuses it whole, `REFUSED_POLICY`, and runs no reader.
+/// 2. With the crash fixture in the reader's place, the reader dies of a
+///    fault before it writes a record: sessiond refuses the statement
+///    `REFUSED_READER` with the fixture's exit reason, logs it, and serves
+///    the next step.
+/// 3. With an index signed in the configuration role in place of the test
+///    statement's, procmgr refuses its open and sessiond refuses the
+///    statement `REFUSED_INDEX`.
+/// 4. A plain read takes the test statement, of `SEQUENCE`, and applies it:
+///    one machine profile taken, `machine-owned`, and three refused, each
+///    logged: `machine-ceiling`, which sets a key image policy's
+///    `machine-config.profile-fields` does not name; `operator`, an image
+///    profile's name; and `machine-damaged`, which no record of the owner
+///    registry names while a damaged record may be its own.
+/// 5. A session of `machine-owned` starts, and its owner root is the
+///    directory of the owner the registry records for it.
+/// 6. With the older statement in place of the test statement, sessiond
+///    refuses it `REFUSED_SEQUENCE`: its `sequence` is below the one
+///    step 4 recorded.
+/// 7. A second plain read judges the test statement as step 4 did and
+///    applies nothing.
+fn machine_config_phase(caps: &Caps)
+{
+    let index = format!("{CONFIG_DIR}/index");
+    if std::fs::metadata(&index).is_err()
+    {
+        std::os::seraph::log!(
+            "phase={PHASE} skipped: {index} absent: the build's identity holds no machine test root"
+        );
+        return;
+    }
+    assert_ne!(caps.logd_query, 0, "{PHASE}: no logd.query seed");
+    let operator = operator(caps, PHASE);
+    let query = caps.logd_query;
+    refused(
+        operator,
+        sl::READ_AS_REFUSE,
+        sl::REFUSED_POLICY,
+        "a read as refuse",
+    );
+    let reason = refused(
+        operator,
+        sl::READ_FAULT,
+        sl::REFUSED_READER,
+        "the crashing reader",
+    );
+    assert_ne!(
+        reason, 0,
+        "{PHASE}: the crashing reader's refusal carried no exit reason"
+    );
+    logged(
+        PHASE,
+        query,
+        "the machine's statement was refused: Reader(",
+        "the crashing reader",
+    );
+    {
+        let _wrong_role = Swapped::from(PHASE, WRONG_ROLE, &["index"]);
+        refused(
+            operator,
+            sl::READ_PLAIN,
+            sl::REFUSED_INDEX,
+            "the wrong-role index",
+        );
+    }
+    read(operator, 1);
+    for (profile, why) in [
+        (
+            CEILING_PROFILE,
+            "image policy admits no machine profile setting view_system",
+        ),
+        (IMAGE_NAMED_PROFILE, "another profile has its name"),
+        (
+            DAMAGED_PROFILE,
+            "the owner registry gives no owner: Damaged",
+        ),
+    ]
+    {
+        logged(
+            PHASE,
+            query,
+            &format!("machine profile {profile} refused: {why}"),
+            "the plain read",
+        );
+    }
+    owned_session(operator);
+    {
+        let _older = Swapped::from(PHASE, OLDER, &STATEMENT_FILES);
+        let sequence = refused(
+            operator,
+            sl::READ_PLAIN,
+            sl::REFUSED_SEQUENCE,
+            "the older statement",
+        );
+        assert_eq!(
+            sequence, OLDER_SEQUENCE,
+            "{PHASE}: the older statement's refusal carried the sequence {sequence}"
+        );
+    }
+    read(operator, 0);
+    for path in [
+        sessiond_owners::sequence::PATH.to_owned(),
+        format!("{}.new", sessiond_owners::sequence::PATH),
+    ]
+    {
+        match std::fs::remove_file(&path)
+        {
+            Ok(()) =>
+            {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
+            {}
+            Err(e) => panic!("{PHASE}: removing {path}: {e}"),
+        }
+    }
+}
+
+/// `READ_STATEMENT` of `mode` through `operator`: the reply.
+fn read_statement(operator: u64, mode: u64) -> IpcMessage
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let msg = IpcMessage::builder(sl::READ_STATEMENT)
+        .word(0, mode)
+        .build();
+    // SAFETY: ipc_buf is the registered IPC buffer.
+    unsafe { ipc::ipc_call(operator, &msg, ipc_buf) }
+        .unwrap_or_else(|e| panic!("{PHASE}: READ_STATEMENT call failed: {e:?}"))
+}
+
+/// A read of `mode` refused with `cause`: the code it carried.
+fn refused(operator: u64, mode: u64, cause: u64, what: &str) -> u64
+{
+    let reply = read_statement(operator, mode);
+    assert_eq!(
+        (reply.label, reply.word(0)),
+        (sl::STATEMENT_REFUSED, cause),
+        "{PHASE}: {what}: READ_STATEMENT replied {:#x}, cause {}",
+        reply.label,
+        reply.word(0)
+    );
+    reply.word(1)
+}
+
+/// A plain read of the test statement: one machine profile taken and three
+/// refused, and the reply's `applied` word `applied`, 1 for the read that
+/// applies it.
+fn read(operator: u64, applied: u64)
+{
+    let reply = read_statement(operator, sl::READ_PLAIN);
+    assert_eq!(
+        reply.label,
+        sl::SUCCESS,
+        "{PHASE}: a plain read replied {:#x}, cause {}, code {:#x}",
+        reply.label,
+        reply.word(0),
+        reply.word(1)
+    );
+    let words: Vec<u64> = (0..sl::READ_STATEMENT_REPLY_WORDS)
+        .map(|i| reply.word(i))
+        .collect();
+    assert_eq!(
+        words,
+        [SEQUENCE, 1, 3, applied],
+        "{PHASE}: a plain read replied sequence, taken, refused and applied {words:?}"
+    );
+}
+
+/// Step 5: a session of [`OWNED_PROFILE`] starts, and its owner root serves
+/// the directory of [`OWNED_OWNER`], in which the phase writes a file.
+fn owned_session(operator: u64)
+{
+    let mut session = Session::open_profile(operator, OWNED_PROFILE.as_bytes(), PHASE);
+    session.expect(PROMPT, PHASE);
+    let hex = OwnerId::from_bytes(OWNED_OWNER).hex();
+    let dir = format!(
+        "/data/owners/{}",
+        std::str::from_utf8(&hex).unwrap_or_default()
+    );
+    let mark = format!("{dir}/{MARK}");
+    std::fs::write(&mark, b"machine-owned")
+        .unwrap_or_else(|e| panic!("{PHASE}: writing {mark}: {e}"));
+    let [vfsd, owner, view, resolver] = hold_roots(operator, session.key, PHASE);
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let rights = u64::from(namespace_protocol::rights::STAT);
+    let found = crate::ipc_util::ns::ns_lookup(owner, MARK.as_bytes(), rights, ipc_buf);
+    for cap in [vfsd, owner, view, resolver]
+    {
+        let _ = syscall::cap_delete(cap);
+    }
+    let _ = std::fs::remove_file(&mark);
+    let (entry, _, _) = found.unwrap_or_else(|e| {
+        panic!("{PHASE}: the {OWNED_PROFILE} session's owner root does not hold {mark}: {e:#x}")
+    });
+    let _ = syscall::cap_delete(entry);
+    session.close(PHASE);
+}

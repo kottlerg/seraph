@@ -1678,6 +1678,7 @@ dependencies = [
  "restart-budget",
  "seraph-path-account-plugin",
  "sessiond-config",
+ "sessiond-owners",
  "storage-statement",
  "svcmgr-defs",
  "svctest-fixtures",

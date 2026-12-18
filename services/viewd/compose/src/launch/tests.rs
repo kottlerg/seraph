@@ -1023,23 +1023,46 @@ fn the_asks_join_the_named_paths_whose_refusals_stand()
 }
 
 // Defect caught: an observer bound past the event queue's entries, whose end
-// the full queue would drop, or a place kept after the observer's end was
-// received or its bind refused.
+// the full queue would drop; a place kept after a refused bind, or freed while
+// a bind that may have taken can still post its end; or a place kept after an
+// end whose view was freed first.
 #[test]
 fn the_observers_held_never_pass_the_queues_entries()
 {
-    let mut observers = Observers::new(2);
+    let mut observers = Observers::new(3);
+    // A refused bind frees its place.
     assert!(observers.hold());
+    observers.bound(Bind::Refused);
+    assert_eq!(observers.held(), 0);
+    // A bind that took, and one whose call failed after it may have reached
+    // procmgr, keep theirs.
+    assert!(observers.hold());
+    observers.bound(Bind::Bound);
+    assert!(observers.hold());
+    observers.bound(Bind::Bound);
     assert!(observers.hold());
     assert!(!observers.hold());
+    assert_eq!(observers.held(), 3);
+    // An end of a live view frees the place and what the view's end frees.
+    let mut view = Lifetime::launched(Ends::WithProcess);
+    assert_eq!(
+        observers.received(Some((&mut view, Posted::ProcessEnded))),
+        Freed::View
+    );
     assert_eq!(observers.held(), 2);
-    observers.release();
+    // An end of a view freed first, or of a tag that names none, frees the
+    // place and no view.
+    assert_eq!(observers.received(None), Freed::Nothing);
+    assert_eq!(observers.held(), 1);
+    // The place of a bind that never took is held: past the queue's entries
+    // a launch is refused, and no end is lost.
+    assert!(observers.hold());
     assert!(observers.hold());
     assert!(!observers.hold());
-    observers.release();
-    observers.release();
+    assert_eq!(observers.received(None), Freed::Nothing);
+    assert_eq!(observers.received(None), Freed::Nothing);
+    assert_eq!(observers.received(None), Freed::Nothing);
     assert_eq!(observers.held(), 0);
-    observers.release();
+    assert_eq!(observers.received(None), Freed::Nothing);
     assert_eq!(observers.held(), 0);
-    assert!(observers.hold());
 }

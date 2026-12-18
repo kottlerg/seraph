@@ -1089,6 +1089,19 @@ impl Lifetime
     }
 }
 
+/// How the bind of an observer a place was held for ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bind
+{
+    /// procmgr refused the bind, or the call was never made: no end is
+    /// posted.
+    Refused,
+    /// procmgr bound the observer, or the call failed after it may have
+    /// reached procmgr, which then posts the end: no call tells which, so
+    /// the place is kept, for the session when procmgr did not bind it.
+    Bound,
+}
+
 /// The observers the view service has bound on its event queue, or may
 /// have bound, whose end it has not received, of at most the queue's
 /// entries. procmgr posts such an observer its end alone, one entry in its
@@ -1114,7 +1127,7 @@ impl Observers
     }
 
     /// Hold a place for an observer about to be bound: `false`, and none
-    /// held, when `max` are held.
+    /// held, when `max` are held; the launch is then refused `LIMIT`.
     #[must_use]
     pub const fn hold(&mut self) -> bool
     {
@@ -1126,9 +1139,35 @@ impl Observers
         true
     }
 
-    /// An observer held was not bound, or its end was received: its place
-    /// is free.
-    pub const fn release(&mut self)
+    /// The bind a place was held for ended as `bind`: a refused bind frees
+    /// the place, and a bind that took, or may have taken, keeps it until
+    /// the observer's end is received ([`Self::received`]).
+    pub const fn bound(&mut self, bind: Bind)
+    {
+        match bind
+        {
+            Bind::Refused => self.release(),
+            Bind::Bound =>
+            {}
+        }
+    }
+
+    /// An end posted to an observer was received, for the view whose
+    /// lifetime `view` holds with the end as its post reads, `None` when
+    /// the view was freed first or the tag names none: the observer's place
+    /// is free, and what the end frees of the view.
+    pub const fn received(&mut self, view: Option<(&mut Lifetime, Posted)>) -> Freed
+    {
+        self.release();
+        match view
+        {
+            Some((lifetime, posted)) => lifetime.ended(posted),
+            None => Freed::Nothing,
+        }
+    }
+
+    /// One place is free.
+    const fn release(&mut self)
     {
         self.held = self.held.saturating_sub(1);
     }

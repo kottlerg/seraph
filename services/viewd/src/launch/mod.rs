@@ -83,7 +83,7 @@ use ipc::{IpcMessage, procmgr_labels, viewd_errors};
 use objsig::app::seal::{Callers, Seal};
 use viewd_compose::forwards::LaunchWalks;
 use viewd_compose::launch::{
-    self as compose, Access, CwdRefusal, Ends, Entry, Freed, Grant, Groups, Holdings, Joined,
+    self as compose, Access, Bind, CwdRefusal, Ends, Entry, Freed, Grant, Groups, Holdings, Joined,
     Launched, LaunchedBy, Launcher, Lifetime, Observers, Own, Posted, Refusal,
 };
 use viewd_compose::referral::{self, Answer, End, Referrals, Released};
@@ -628,23 +628,25 @@ impl Launches
         {
             Posted::ProcessEnded
         };
-        let mut state = self.state();
-        state.observers.release();
-        let (serial, posted) = compose::posted(tag, cause)?;
-        let freed = state
-            .views
-            .get_mut(&serial)
-            .map(|view| (view.lifetime.ended(posted), view.job));
-        drop(state);
-        match freed
+        let mut guard = self.state();
+        let state = &mut *guard;
+        let mut held = None;
+        let view = compose::posted(tag, cause).and_then(|(serial, posted)| {
+            let view = state.views.get_mut(&serial)?;
+            held = Some((serial, view.job));
+            Some((&mut view.lifetime, posted))
+        });
+        let freed = state.observers.received(view);
+        drop(guard);
+        match (freed, held)
         {
-            Some((Freed::View, _)) =>
+            (Freed::View, Some((serial, _))) =>
             {
                 self.free_view(serial);
                 None
             }
-            Some((Freed::Job, job)) => self.free_job(job),
-            Some((Freed::Nothing, _)) | None => None,
+            (Freed::Job, Some((_, job))) => self.free_job(job),
+            (Freed::View | Freed::Job | Freed::Nothing, _) => None,
         }
     }
 }
@@ -1683,10 +1685,12 @@ fn install(
         (queue, tag),
         ipc_buf,
     );
-    if outcome.is_err_and(|failed| !failed.observed)
+    let bind = match outcome
     {
-        viewd.launches().state().observers.release();
-    }
+        Err(failed) if !failed.observed => Bind::Refused,
+        Ok(()) | Err(_) => Bind::Bound,
+    };
+    viewd.launches().state().observers.bound(bind);
     outcome
 }
 

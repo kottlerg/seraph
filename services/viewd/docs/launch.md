@@ -316,7 +316,8 @@ its view lives or not, so the queue holds an entry for each observer held and ne
 An observer whose view is freed first, as a launch's refused after its bind or a same-app child's
 that outlives its view's job, holds its place until its end. One whose `OBSERVE` call failed after
 it may have reached procmgr counts as bound, since no call tells whether procmgr bound it, and
-holds its place until the session ends when procmgr did not.
+holds its place until the session ends when procmgr did not. A session whose places are all held
+so sees its later launches refused `LIMIT`, never an end lost.
 
 ---
 

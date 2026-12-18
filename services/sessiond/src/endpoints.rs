@@ -23,6 +23,7 @@
 //! the derive, so no parent outlives the close. A derive from an original
 //! the close has deleted fails on the handle's generation.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ipc::badge::{Badge, Kind};
@@ -61,10 +62,15 @@ struct Profile
 /// clients' badges.
 pub struct Endpoints
 {
-    /// By the index of each profile's record.
+    /// By the index of each image profile's record.
     profiles: Vec<Profile>,
+    /// By the index of each machine profile's record less the image
+    /// profiles' count, set once when sessiond applies a statement.
+    machine: OnceLock<Vec<Profile>>,
     /// The identities sessiond draws for the clients' badges.
     identities: Identities,
+    /// Whether a key was drawn, so endpoints are made.
+    keyed: bool,
 }
 
 impl Endpoints
@@ -76,38 +82,36 @@ impl Endpoints
     /// secret would let two servers correlate a client.
     pub fn make(records: &[Record], key: Option<[u8; KEY_LEN]>) -> Self
     {
-        let profiles = records
-            .iter()
-            .map(|record| {
-                let declared = record
-                    .endpoints
-                    .iter()
-                    .map(|endpoint| {
-                        let made = key.and_then(|_| std::os::seraph::create_endpoint());
-                        let original = made.unwrap_or_else(|| {
-                            std::os::seraph::log!(
-                                error: "endpoint {}:{} not made",
-                                record.name,
-                                endpoint
-                            );
-                            0
-                        });
-                        Declared {
-                            name: format!(":{endpoint}"),
-                            original,
-                        }
-                    })
-                    .collect();
-                Profile {
-                    declared,
-                    closed: AtomicBool::new(false),
-                }
-            })
-            .collect();
         Self {
-            profiles,
+            profiles: declare(records, &|| {
+                key.is_some()
+                    .then(std::os::seraph::create_endpoint)
+                    .flatten()
+            }),
+            machine: OnceLock::new(),
             identities: Identities::new(key.unwrap_or([0; KEY_LEN])),
+            keyed: key.is_some(),
         }
+    }
+
+    /// Make each endpoint the machine profiles' `records` declare, as
+    /// [`Self::make`] makes the image profiles'; once, when sessiond applies
+    /// a statement.
+    pub fn make_machine(&self, records: &[Record])
+    {
+        let keyed = self.keyed;
+        let _ = self.machine.set(declare(records, &|| {
+            keyed.then(std::os::seraph::create_endpoint).flatten()
+        }));
+    }
+
+    /// The endpoints of the profile of index `profile`.
+    fn profile(&self, profile: usize) -> Option<&Profile>
+    {
+        self.profiles.get(profile).or_else(|| {
+            let at = profile.checked_sub(self.profiles.len())?;
+            self.machine.get()?.get(at)
+        })
     }
 
     /// Derive the parents a session of the profile `profile` holds, whose
@@ -118,7 +122,7 @@ impl Endpoints
     pub fn open(&self, profile: usize, record: &Record, slot: usize) -> Held
     {
         let mut held = Held::default();
-        if let Some(own) = self.profiles.get(profile)
+        if let Some(own) = self.profile(profile)
             && !own.closed.load(Ordering::SeqCst)
         {
             for (declared, parent) in own.declared.iter().zip(held.served.iter_mut())
@@ -133,7 +137,7 @@ impl Endpoints
         }
         for (used, parent) in record.uses.iter().zip(held.used.iter_mut())
         {
-            let Some(server) = self.profiles.get(used.server)
+            let Some(server) = self.profile(used.server)
             else
             {
                 continue;
@@ -190,7 +194,7 @@ impl Endpoints
     /// already.
     pub fn close(&self, profile: usize) -> bool
     {
-        let Some(closing) = self.profiles.get(profile)
+        let Some(closing) = self.profile(profile)
         else
         {
             return false;
@@ -208,6 +212,40 @@ impl Endpoints
         }
         true
     }
+}
+
+/// Each endpoint `records` declare, made by `create`, which makes none when
+/// no key was drawn; one not made is logged and left 0.
+fn declare(records: &[Record], create: &dyn Fn() -> Option<u64>) -> Vec<Profile>
+{
+    records
+        .iter()
+        .map(|record| {
+            let declared = record
+                .endpoints
+                .iter()
+                .map(|endpoint| {
+                    let made = create();
+                    let original = made.unwrap_or_else(|| {
+                        std::os::seraph::log!(
+                            error: "endpoint {}:{} not made",
+                            record.name,
+                            endpoint
+                        );
+                        0
+                    });
+                    Declared {
+                        name: format!(":{endpoint}"),
+                        original,
+                    }
+                })
+                .collect();
+            Profile {
+                declared,
+                closed: AtomicBool::new(false),
+            }
+        })
+        .collect()
 }
 
 /// The key of this instance's identities, drawn from the kernel's random

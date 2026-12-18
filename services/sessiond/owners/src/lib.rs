@@ -30,13 +30,14 @@ extern crate alloc;
 #[cfg(any(test, kani, fuzzing))]
 pub mod property;
 mod registry;
+pub mod sequence;
 
 pub use registry::{Attached, Damaged, Refusal, Registry, admit_machine_profile};
 
 /// The registry's path, in sessiond's state directory
-/// (services/svcmgr/docs/service-definitions.md § `state`), which no
-/// sessiond recipe asks for yet, so the file is absent (design intent; not
-/// yet implemented, #2156).
+/// (services/svcmgr/docs/service-definitions.md § `state`), which
+/// sessiond's recipes ask for; the file is absent until a statement's first
+/// machine profile is given an owner.
 pub const PATH: &str = "/data/machine/state/sessiond/owners";
 
 /// The size of one record in bytes. Every record lies within one 512-byte

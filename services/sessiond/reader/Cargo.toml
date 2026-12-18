@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+[package]
+name = "sessiond-reader"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# sessiond's configuration reader: a short-lived service-role process that
+# reads a provisioning statement through procmgr's verified-index handle and
+# writes its machine profiles as fixed-form records
+# (docs/session-supervision.md § The configuration reader).
+[[bin]]
+name = "sessiond-reader"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+# The names of the reader's two named rounds (`sessiond_labels::READER_*`).
+ipc = { path = "../../../shared/ipc" }
+# The statement's index (`objsig::index::Statement`).
+objsig = { path = "../../../shared/objsig" }
+# The profile decoder and the record encoder sessiond decodes against.
+sessiond-config = { path = "../config" }
+syscall = { path = "../../../shared/syscall" }
+syscall-abi = { path = "../../../abi/syscall" }
+
+[lints]
+workspace = true

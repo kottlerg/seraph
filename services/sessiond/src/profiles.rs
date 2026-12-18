@@ -23,6 +23,7 @@ use std::fs;
 use std::io;
 use std::os::seraph::fs::DirEntryExt;
 use std::os::seraph::{VerifiedData, VerifiedRole, namespace_lookup_file, read_verified};
+use std::sync::OnceLock;
 
 use objsig::{INDEX_NAME, Index};
 use sessiond_config::launch::{self, Budget};
@@ -165,23 +166,79 @@ impl Record
 }
 
 /// The profiles sessiond took, and the order the boot profiles start in.
+///
+/// A profile's index names it for the life of sessiond: the image profiles
+/// take the first indices, at start, and the machine profiles of the
+/// statement sessiond applies the indices after them, once
+/// (`crate::machine`); no profile is removed.
+#[derive(Default)]
 pub struct Loaded
 {
-    /// Every profile taken, by its index.
+    /// Every image profile taken, by its index.
     pub records: Vec<Record>,
-    /// The indices of the boot profiles, in start order.
+    /// The indices of the image's boot profiles, in start order.
     pub order: Vec<usize>,
     /// Image policy's admission of the machine's statement; `None` when it
     /// admits none.
     pub machine: Option<crate::trust::Admission>,
+    /// What a statement's machine profiles are judged beside: kept only when
+    /// image policy admits a statement.
+    pub texts: Texts,
+    /// The machine profiles of the statement sessiond applied, set once.
+    pub statement: OnceLock<Machine>,
+}
+
+/// The texts a statement's machine profiles are judged beside, each kept as
+/// procmgr verified it: image policy's, and each image profile's taken, by
+/// its record's index, which the judge decodes again.
+#[derive(Default)]
+pub struct Texts
+{
+    /// Image policy's text; empty when it was not read.
+    pub policy: Vec<u8>,
+    /// Each image profile's text, by its record's index.
+    pub profiles: Vec<Vec<u8>>,
+}
+
+/// The machine profiles sessiond applied, by their index less the image
+/// profiles' count.
+pub struct Machine
+{
+    /// Every machine profile taken.
+    pub records: Vec<Record>,
+    /// The indices of the machine boot profiles, in start order.
+    pub order: Vec<usize>,
+    /// The `sequence` of the statement they came from.
+    pub sequence: u64,
 }
 
 impl Loaded
 {
+    /// The record of the profile of index `profile`, an image profile's or
+    /// a machine profile's.
+    pub fn record(&self, profile: usize) -> Option<&Record>
+    {
+        self.records.get(profile).or_else(|| {
+            let at = profile.checked_sub(self.records.len())?;
+            self.statement.get()?.records.get(at)
+        })
+    }
+
+    /// Every profile's record, by its index: the image profiles', then the
+    /// machine profiles'.
+    pub fn all(&self) -> impl Iterator<Item = &Record>
+    {
+        let machine = self
+            .statement
+            .get()
+            .map_or(&[][..], |m| m.records.as_slice());
+        self.records.iter().chain(machine)
+    }
+
     /// The index of the profile named `name`.
     pub fn find(&self, name: &[u8]) -> Option<usize>
     {
-        self.records.iter().position(|r| r.name.as_bytes() == name)
+        self.all().position(|r| r.name.as_bytes() == name)
     }
 }
 
@@ -243,9 +300,50 @@ pub fn load(held: u8) -> Loaded
         machine: policy.machine.as_ref().map(crate::trust::Admission::of),
         ..judge_set(&taken, &policy)
     };
+    if loaded.machine.is_some()
+    {
+        loaded.texts = keep_texts(&loaded.records, policy_data.as_ref(), &files);
+    }
     read_grants(&mut loaded);
     read_machine_grants();
     loaded
+}
+
+/// Copies of image policy's text `policy` and of the text in `files` of each
+/// profile of `records`, by its index, which a statement's apply decodes
+/// again. A copy not made is logged, and leaves no text kept: no machine
+/// profile is taken then (`crate::machine`).
+fn keep_texts(
+    records: &[Record],
+    policy: Option<&VerifiedData>,
+    files: &[(String, VerifiedData)],
+) -> Texts
+{
+    let copy = |bytes: &[u8]| {
+        let mut kept = Vec::new();
+        kept.try_reserve_exact(bytes.len()).ok()?;
+        kept.extend_from_slice(bytes);
+        Some(kept)
+    };
+    let mut profiles = Vec::new();
+    let kept = profiles.try_reserve_exact(records.len()).is_ok()
+        && records.iter().all(|record| {
+            files
+                .iter()
+                .find(|(name, _)| *name == record.name)
+                .and_then(|(_, data)| copy(data.bytes()))
+                .map(|text| profiles.push(text))
+                .is_some()
+        });
+    if let (true, Some(policy)) = (kept, copy(policy.map_or(&[][..], VerifiedData::bytes)))
+    {
+        Texts { policy, profiles }
+    }
+    else
+    {
+        std::os::seraph::log!(warn: "no memory to keep the image's texts: no machine profile is taken");
+        Texts::default()
+    }
 }
 
 /// The empty policy's decode cannot fail; this stands in for its error arm.
@@ -435,13 +533,13 @@ fn judge_set(taken: &[(Profile<'_>, OwnerId)], policy: &policy::Policy<'_>) -> L
     Loaded {
         records,
         order,
-        machine: None,
+        ..Loaded::default()
     }
 }
 
 /// The record of the taken profile `profile`, of the owner `owner`; its
 /// `requires` filled after.
-fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>) -> Record
+pub fn record(profile: &Profile<'_>, owner: OwnerId, policy: &policy::Policy<'_>) -> Record
 {
     let (leader, programs) = match profile.leader
     {

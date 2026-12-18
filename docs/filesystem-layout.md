@@ -84,8 +84,8 @@ Owners). A launch view (§ Launch view) is composed for each child a leader's jo
 declares, the `/apps` trees its launcher passes, the working directory the launch names, `/tmp` as
 `/temp` at a second name, and its job's own `/scratch`, ended with the job; no app exists outside
 the test sets of a services-layer or test image ([Testing](testing.md) § Sysroot layout). ruststd
-sets the compatibility variables in a process that runs in a job's view, one holding `viewd.job`,
-and not in an app leader (§ Compatibility mapping).
+sets the compatibility variables in a process that runs in a job's view, one whose granted table
+names `viewd.job`, and not in an app leader (§ Compatibility mapping).
 
 | Today | Moves to | Issue |
 |---|---|---|
@@ -262,9 +262,9 @@ intent for #153, v0.6.0).
 
 ## Compatibility mapping
 
-In a process that runs in a job's view (one holding `viewd.job`; an app leader holds none), a
-language runtime sets each variable only when it is absent, from what the process's view holds
-([runtime/ruststd/README.md](../runtime/ruststd/README.md) § Compatibility variables):
+In a process that runs in a job's view (one whose granted table names `viewd.job`; an app leader's
+names none), a language runtime sets each variable only when it is absent, from what the process's
+view holds ([runtime/ruststd/README.md](../runtime/ruststd/README.md) § Compatibility variables):
 
 | Variable | Value |
 |---|---|

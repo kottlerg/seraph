@@ -178,6 +178,10 @@ struct FatCaps
 fn main() -> !
 {
     std::os::seraph::log::register_name(b"fatfs");
+    // A restart of logd reads its binary through this server under bounded
+    // calls, so no log call of it may wait on a dead logd before a reply: its
+    // log sender sends its lines (runtime/ruststd/README.md § Held log lines).
+    std::os::seraph::log::send_from_thread();
     let info = startup_info();
 
     #[expect(

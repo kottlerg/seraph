@@ -1756,6 +1756,10 @@ fn declare_no_core(procmgr: u64, ipc_buf: *mut u64)
 fn main() -> !
 {
     std::os::seraph::log::register_name(b"virtio-blk");
+    // A restart of logd reads its binary through this server under bounded
+    // calls, so no log call of it may wait on a dead logd before a reply: its
+    // log sender sends its lines (runtime/ruststd/README.md § Held log lines).
+    std::os::seraph::log::send_from_thread();
     let info = startup_info();
 
     // IPC buffer was registered by `std::os::seraph::_start`; no need to

@@ -901,8 +901,8 @@ region), confined to that region by `argv_env::blob_span`.
 
 ## Compatibility variables
 
-In a process that runs in a job's view (one that holds `viewd.job`: an app's entry or program a
-job's launch or spawn made), std sets the compatibility variables of
+In a process that runs in a job's view (one whose granted table names `viewd.job`: an app's entry or
+program a job's launch or spawn made), std sets the compatibility variables of
 [docs/filesystem-layout.md](../../docs/filesystem-layout.md) § Compatibility mapping at the first
 access to the environment that can learn them, each only when the environment the spawner passed
 does not hold it and the program has not set or removed it, from what the process's view holds
@@ -920,8 +920,9 @@ does not hold it and the program has not set or removed it, from what the proces
 | `PKG_CONFIG_PATH`, `CMAKE_PREFIX_PATH`, `CPATH`, `LIBRARY_PATH` | For each `/apps/<identifier>` tree the view holds other than its own, in the order `/apps` lists them, `/apps/<identifier>` and the subpath the mapping states, joined by `:`; unset when it holds none |
 
 A node is held when a walk from the process's root reaches it, and not held when the walk answers
-not found. A process that holds no `viewd.job` (a service, a session's leader, an app leader among
-them, or a program made from a file) is given none, since the mapping describes a job's view. An
+not found. A process whose granted table names no `viewd.job` (a service, a session's leader, an app
+leader among them, or a program made from a file) is given none, since the mapping describes a job's
+view; a program that moves or deletes the entry leaves its variables as they are. An
 access that cannot learn the values (the thread's call deadline passed, a walk or the identity query
 failed) sets none, and a later access asks again.
 

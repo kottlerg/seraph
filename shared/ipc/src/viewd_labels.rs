@@ -233,7 +233,8 @@ pub const JOB_BADGE: u64 = 4;
 /// some lie beyond the job's ceiling: the launch is referred to the leader
 /// ([`REFERRALS`]), the view is not installed, and [`TICKET`] reads the
 /// referral's end; `REFERRALS_FULL` for such a launch while its job holds
-/// the most tickets, `LIMIT` past the launch views the view service holds,
+/// the most tickets, `LIMIT` past the launch views the view service holds
+/// or the observers of ends it awaits,
 /// `INSTALL_REFUSED` when procmgr refuses the install or the observer,
 /// `IO_ERROR` and `OUT_OF_MEMORY`.
 /// Specified in `services/viewd/docs/ipc-interface.md` § `LAUNCH_VIEW`.
@@ -347,7 +348,8 @@ pub const ADD_VOLUME: u64 = 10;
 /// ended, `NOT_ADMITTED` for a launcher handle procmgr does not confirm as
 /// for [`LAUNCH_VIEW`], `CWD_REFUSED` for a working directory under `/self`
 /// and `CWD_ABSENT` as for [`LAUNCH_VIEW`], `LIMIT` past the processes the view
-/// service observes, `INSTALL_REFUSED`, `IO_ERROR` and `OUT_OF_MEMORY`.
+/// service observes or the observers of ends it awaits, `INSTALL_REFUSED`,
+/// `IO_ERROR` and `OUT_OF_MEMORY`.
 /// Specified in `services/viewd/docs/ipc-interface.md` § `INHERIT_VIEW`.
 pub const INHERIT_VIEW: u64 = 11;
 

@@ -1021,3 +1021,25 @@ fn the_asks_join_the_named_paths_whose_refusals_stand()
     assert_eq!(union.holdings.access(Entry::Temp), Some(Access::ReadOnly));
     assert_eq!(union.holdings.whole(), Some(Access::ReadOnly));
 }
+
+// Defect caught: an observer bound past the event queue's entries, whose end
+// the full queue would drop, or a place kept after the observer's end was
+// received or its bind refused.
+#[test]
+fn the_observers_held_never_pass_the_queues_entries()
+{
+    let mut observers = Observers::new(2);
+    assert!(observers.hold());
+    assert!(observers.hold());
+    assert!(!observers.hold());
+    assert_eq!(observers.held(), 2);
+    observers.release();
+    assert!(observers.hold());
+    assert!(!observers.hold());
+    observers.release();
+    observers.release();
+    assert_eq!(observers.held(), 0);
+    observers.release();
+    assert_eq!(observers.held(), 0);
+    assert!(observers.hold());
+}

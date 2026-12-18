@@ -127,6 +127,32 @@ pub enum Unfit
     Leader,
 }
 
+/// Why the configuration reader writes no record of a profile's file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal
+{
+    /// The file is no profile, as an image profile's file is judged
+    /// ([`profile::decode`]).
+    Profile(crate::Error),
+    /// The profile is one no record holds.
+    Unfit(Unfit),
+}
+
+/// Decode the profile file `bytes` whose stem is `name` by every rule an
+/// image profile's file is decoded by ([`profile::decode`]), then write it as
+/// a record into `out` ([`encode`]): the configuration reader's one step per
+/// member of the statement's `profiles/`.
+///
+/// # Errors
+/// [`Refusal::Profile`] with the decoder's error, [`Refusal::Unfit`] with
+/// the encoder's.
+pub fn encode_file(name: &[u8], bytes: &[u8], out: &mut [u8; RECORD_SIZE]) -> Result<(), Refusal>
+{
+    let (name, fields) = profile::decode_fields(name, bytes).map_err(Refusal::Profile)?;
+    profile::finish(name, &fields).map_err(Refusal::Profile)?;
+    encode(name, &fields, out).map_err(Refusal::Unfit)
+}
+
 /// Why sessiond refuses a record, or the buffer's header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault
@@ -940,6 +966,43 @@ mod tests
         assert_eq!(
             decode(&out).map(|_| ()),
             Err(Fault::Profile(ErrorKind::ServerNotAtBoot))
+        );
+    }
+
+    // Defect caught: the reader writing a record of a file an image profile's
+    // decoder refuses, by a line or by a rule across keys, or of one no
+    // record holds.
+    #[test]
+    fn a_file_is_written_only_when_it_decodes_as_a_profile()
+    {
+        let mut out = [0u8; RECORD_SIZE];
+        encode_file(b"srv", SERVER.as_bytes(), &mut out).expect("written");
+        assert_eq!(out, record("srv", SERVER));
+        let mut text = String::from(SERVER);
+        text.push_str("colour = blue\n");
+        assert_eq!(
+            encode_file(b"srv", text.as_bytes(), &mut out),
+            Err(Refusal::Profile(crate::Error {
+                line: SERVER.lines().count() + 1,
+                kind: ErrorKind::UnknownKey,
+            }))
+        );
+        let opened = SERVER.replace("start = boot", "start = open");
+        assert!(matches!(
+            encode_file(b"srv", opened.as_bytes(), &mut out),
+            Err(Refusal::Profile(crate::Error {
+                kind: ErrorKind::ServerNotAtBoot,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            encode_file(b"Bad Name", SERVER.as_bytes(), &mut out),
+            Err(Refusal::Profile(_))
+        ));
+        let seeded = format!("{SERVER}seeds = logd.query\n");
+        assert_eq!(
+            encode_file(b"srv", seeded.as_bytes(), &mut out),
+            Err(Refusal::Unfit(Unfit::Seeds))
         );
     }
 

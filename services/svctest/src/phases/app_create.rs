@@ -694,18 +694,41 @@ impl Observer
     /// The correlator the phase binds observers with.
     const CORRELATOR: u64 = 0x10B4;
 
-    /// A queue bound by `OBSERVE` on `handle`.
+    /// A queue of four entries bound by `OBSERVE` on `handle`, posted each
+    /// stop and continue beside the end (`OBSERVE_TRANSITIONS`).
     pub(super) fn bind(handle: u64) -> Self
     {
+        let request = procmgr_labels::ObserveRequest {
+            correlator: Self::CORRELATOR,
+            transitions: true,
+        };
+        Self::bind_with(handle, 4, request)
+    }
+
+    /// A queue of one entry bound by `OBSERVE` on `handle` without
+    /// `OBSERVE_TRANSITIONS`: procmgr posts it the end alone, which the one
+    /// entry holds whatever stops and continues came before.
+    pub(super) fn bind_ends(handle: u64) -> Self
+    {
+        let request = procmgr_labels::ObserveRequest {
+            correlator: Self::CORRELATOR,
+            transitions: false,
+        };
+        Self::bind_with(handle, 1, request)
+    }
+
+    /// A queue of `entries` bound by `OBSERVE` on `handle` with `request`.
+    fn bind_with(handle: u64, entries: u32, request: procmgr_labels::ObserveRequest) -> Self
+    {
         let queue = std::os::seraph::object_slab_retype(
-            syscall_abi::event_queue_retype_bytes(4, 0),
-            |slab| syscall::event_queue_create(slab, 4).ok(),
+            syscall_abi::event_queue_retype_bytes(u64::from(entries), 0),
+            |slab| syscall::event_queue_create(slab, entries).ok(),
         )
         .unwrap_or_else(|| panic!("{PHASE}: creating an event queue failed"));
         let post = syscall::cap_derive(queue, syscall::RIGHTS_EQ_POST)
             .unwrap_or_else(|e| panic!("{PHASE}: deriving a queue POST failed ({e})"));
         let msg = IpcMessage::builder(procmgr_labels::OBSERVE)
-            .word(0, Self::CORRELATOR)
+            .words(0, &request.words())
             .cap(post)
             .build();
         let reply = call(handle, &msg, "OBSERVE");

@@ -777,6 +777,7 @@ mod tests
         Observer {
             queue,
             correlator: queue,
+            transitions: true,
         }
     }
 

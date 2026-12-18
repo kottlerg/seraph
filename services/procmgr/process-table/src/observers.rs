@@ -5,8 +5,9 @@
 
 //! The observers of a process (`procmgr_labels::OBSERVE`;
 //! docs/process-lifecycle.md § Jobs and Job Control): the event queues
-//! procmgr posts each stop and continue of the process to, under the table
-//! lock, and its end to once the end has taken them out of the entry.
+//! procmgr posts the end of the process to once the end has taken them out
+//! of the entry, and each stop and continue of it, under the table lock, to
+//! those that asked for them (`procmgr_labels::OBSERVE_TRANSITIONS`).
 
 use alloc::vec::Vec;
 
@@ -16,7 +17,8 @@ use alloc::vec::Vec;
 /// (docs/supervision.md § Fatal Services, rule 3).
 pub const OBSERVERS_MAX: usize = 8;
 
-/// One observer: an event queue and the correlator its events carry.
+/// One observer: an event queue, the correlator its events carry, and
+/// whether it takes the stops and continues beside the end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Observer
 {
@@ -24,6 +26,22 @@ pub struct Observer
     pub queue: u64,
     /// The tag word of each event posted to the queue.
     pub correlator: u64,
+    /// Whether the observer asked for each stop and continue
+    /// (`procmgr_labels::OBSERVE_TRANSITIONS`).
+    pub transitions: bool,
+}
+
+impl Observer
+{
+    /// Whether the observer is posted an event of kind `event`
+    /// (`procmgr_labels::OBSERVE_EVENT_*`): the end always, a stop or a
+    /// continue only when it asked for them. An observer that did not is
+    /// posted one entry in its life, its end.
+    #[must_use]
+    pub const fn takes(&self, event: u8) -> bool
+    {
+        self.transitions || event == ipc::procmgr_labels::OBSERVE_EVENT_END
+    }
 }
 
 /// Why procmgr refuses an observer.
@@ -97,6 +115,27 @@ mod tests
 {
     use super::{OBSERVERS_MAX, ObserveRefusal, Observer, Observers};
 
+    // Defect caught: a stop or a continue posted to an observer that asked
+    // for the end alone, whose queue, sized for its end, then drops the end
+    // behind them; or an end, or a transition asked for, withheld.
+    #[test]
+    fn an_observer_takes_the_stops_and_continues_only_when_it_asked()
+    {
+        use ipc::procmgr_labels::{OBSERVE_EVENT_CONTINUE, OBSERVE_EVENT_END, OBSERVE_EVENT_STOP};
+        let observer = |transitions| Observer {
+            queue: 1,
+            correlator: 0,
+            transitions,
+        };
+        for event in [OBSERVE_EVENT_STOP, OBSERVE_EVENT_CONTINUE]
+        {
+            assert!(!observer(false).takes(event));
+            assert!(observer(true).takes(event));
+        }
+        assert!(observer(false).takes(OBSERVE_EVENT_END));
+        assert!(observer(true).takes(OBSERVE_EVENT_END));
+    }
+
     // Defect caught: an observer past the bound kept, so one handle holder
     // fills procmgr's CSpace; or the end's take leaving observers a later
     // stop or continue posts to after the end.
@@ -109,7 +148,8 @@ mod tests
             assert_eq!(
                 set.add(Observer {
                     queue: i + 1,
-                    correlator: i
+                    correlator: i,
+                    transitions: false,
                 }),
                 Ok(())
             );
@@ -117,7 +157,8 @@ mod tests
         assert_eq!(
             set.add(Observer {
                 queue: 99,
-                correlator: 0
+                correlator: 0,
+                transitions: false,
             }),
             Err(ObserveRefusal::Limit)
         );

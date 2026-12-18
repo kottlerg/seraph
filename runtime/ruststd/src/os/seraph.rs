@@ -3036,7 +3036,9 @@ pub mod log {
     /// send again. `true` when the call was answered, and when nothing is
     /// owed: no log cap is installed, or the process does not log at `level`.
     /// A line longer than one message, 512 bytes with its newline, is cut to
-    /// fit it.
+    /// fit it. The line is sent at once, past the thread's `hold` and the
+    /// process's log sender (`send_from_thread`), so it can reach logd before
+    /// lines logged ahead of it.
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     #[must_use]
     pub fn emit_line(level: u64, line: &str) -> bool {

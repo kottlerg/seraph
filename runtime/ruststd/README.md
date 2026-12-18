@@ -1258,8 +1258,9 @@ virtio-blk while logd is down failed so. A hold keeps a lock's holders off the l
 - **Any other process** sends its lines as it logs them.
 
 `std::os::seraph::log::hold()` returns a `LogHold`. While it is alive, every log message the
-calling thread sends on the process's log cap is queued on that thread, in order: `log!`,
-`log!` with fields, and `emit_line`. When it is dropped, the queue is sent. A server takes the
+calling thread sends on the process's log cap is queued on that thread, in order: `log!` and
+`log!` with fields. `emit_line` is sent at once, past the hold and the log sender, since its caller
+is told whether logd took the line. When the hold is dropped, the queue is sent. A server takes the
 hold with its lock and drops it after the lock, so the lines it logs under the lock, from its own
 code or from a library it calls, are sent once the lock is free. fatfs's driver lock is taken this
 way ([services/fs/fat/README.md](../../services/fs/fat/README.md)).
@@ -1306,11 +1307,15 @@ process waits on the log receiver. It is called once, at the start; there is no 
 - **Time.** A message goes out with its age, the time from its emit to its send, in its label, and
   logd stamps its line with the time it receives it less that age, so a line the sender sent late
   keeps the time it was logged ([logd IPC interface](../../services/logd/docs/ipc-interface.md)
-  § `stream_labels::STREAM_BYTES`).
+  § `stream_labels::STREAM_BYTES`). The age is set at each call, so only the time that call waits
+  for logd to receive the message, at most the call's bound, is left out of it.
 - **Bound and loss.** A message that does not fit the queue is dropped, and its lines are counted
   with the lines logd refused; the process's next notice reports them. A log call never waits for
-  room. A process killed without its exit or a panic, while logd is not receiving, loses what the
-  queue holds, at most `log::SENDER_BYTES`.
+  room. A message whose call logd leaves unanswered is kept, and the sender calls again every
+  40 ms (`SENDER_RETRY_MS`) until a call is answered, so the lines logged while logd is down wait in
+  the queue for the next logd. A call that ended unanswered after logd took its message sends that
+  line twice. A process killed without its exit or a panic, while logd is not receiving, loses
+  what the queue holds, at most `log::SENDER_BYTES`.
 - **Panic and exit.** A panic, and the process's exit (`main`'s return or `std::process::exit`),
   move the thread's held lines to the queue, give the sender up to `LOG_CALL_TIMEOUT_MS` to send
   what it holds, and send the rest from the calling thread; then the panic's message follows. Only

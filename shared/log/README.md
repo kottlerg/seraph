@@ -50,7 +50,9 @@ out); false when its call failed, which may have landed, or when logd refused it
 the library did not send it again within the call's bound or deadline. A line refused so is handed
 back to the caller uncounted, no part of the drop count, for a sender that owes a run of lines whole
 and sends it again: crashd, the one caller, for its report blocks
-([crashd operation](../../services/crashd/docs/operation.md) § Bounds).
+([crashd operation](../../services/crashd/docs/operation.md) § Bounds). It is sent at once, past a
+thread's held lines and the process's log sender, neither of which could tell it whether logd
+took the line.
 A thread may hold its lines (`HeldQueue`): while it does, a message it logs on the process's
 installed log cap is queued, at most `HELD_BYTES` bytes of them, and sent in order when its
 outermost hold ends (`release_held`). The thread counts its holds, and marks a queued message, in a
@@ -65,7 +67,9 @@ while it holds a lock its request path needs
 A process may have its log sender send its lines (`SenderQueue`, `install_sender`): from then on a
 message any of its threads logs on the installed log cap is queued, at most `SENDER_BYTES` bytes,
 and a held thread's queue joins it when its hold ends; the sender sends them one at a time
-(`send_next`), so no thread of the process waits on the receiver. A panic, and an exit
+(`send_next`), so no thread of the process waits on the receiver. A message whose call the receiver
+leaves unanswered is kept and sent again every `SENDER_RETRY_MS` until a call is answered, so the
+lines logged while the receiver is down wait in the queue. A panic, and an exit
 (`flush_sender`), give the sender `LOG_CALL_TIMEOUT_MS` to send what it holds and send the rest
 themselves. Every queued message, held or the sender's, keeps the time it was emitted and goes out
 with its age in its label (`ipc::stream_labels::age_bits`), so the receiver stamps it with that

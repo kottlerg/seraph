@@ -37,7 +37,10 @@
 //!   ([`age_bits`]), 0 for a message sent as it was emitted. A sender that
 //!   queues a message before it sends it (`shared/log`'s held and sent
 //!   queues) gives its age, so the receiver stamps the line it completes with
-//!   the time it was emitted, its receipt less its age ([`age_of`]).
+//!   the time it was emitted, its receipt less its age ([`age_of`]). The age
+//!   is set at each call of the message, so it leaves out only the time that
+//!   call waits for the receiver: the stamp is at most the call's bound after
+//!   the emit.
 
 /// Base label ID for stream-bytes messages (bits 0-15).
 pub const STREAM_BYTES: u64 = 10;

@@ -397,11 +397,13 @@ fn drop_notice(dropped: u64, named: u64) -> IpcMessage
 }
 
 /// One log message, `msg`, on `cap` at `pace`, when `cap` is the process's
-/// installed log cap: queued, with the time it is emitted, while the calling
-/// thread holds its lines ([`HeldQueue`]), else in a process whose log sender
-/// sends its lines ([`SenderQueue`]), a queued message reported answered and
-/// one that does not fit dropped and left to `owner` ([`settle`]); else, and
-/// on any other cap, delivered at once ([`send_message`]). A message sent once
+/// installed log cap: a message the library answers for ([`Owner::Library`])
+/// queued, with the time it is emitted, while the calling thread holds its
+/// lines ([`HeldQueue`]), else in a process whose log sender sends its lines
+/// ([`SenderQueue`]), a queued message reported answered and one that does
+/// not fit dropped and counted ([`settle`]); else, a caller's message
+/// ([`Owner::Caller`]) among them, and on any other cap, delivered at once
+/// ([`send_message`]). A message sent once
 /// ([`Pace::Once`]), the panic path's, is never queued: the thread's held
 /// lines and the sender's queue are sent before it ([`flush_queues`]), so the
 /// panic's lines follow the lines the thread logged before them.
@@ -421,7 +423,10 @@ unsafe fn log_call(
     {
         match pace
         {
-            Pace::Resend =>
+            // A caller that answers for its message ([`Owner::Caller`],
+            // [`emit_line`]) is told whether the receiver took it, so its
+            // message goes past both queues.
+            Pace::Resend if queues(pace, owner) =>
             {
                 let mut queued = false;
                 if with_held(&mut |queue| queued = queue.push(msg, now_us()))
@@ -439,6 +444,8 @@ unsafe fn log_call(
                     return outcome;
                 }
             }
+            Pace::Resend =>
+            {}
             // The panic path: what the thread queued and the sender has not
             // sent go first, in order, then the panic's own lines, each sent
             // at once.
@@ -450,7 +457,18 @@ unsafe fn log_call(
         }
     }
     // SAFETY: the caller's contract covers `ipc_buf`.
-    unsafe { send_message(cap, msg, ipc_buf, pace, owner) }
+    unsafe { send_message(cap, msg, ipc_buf, pace, owner, None) }
+}
+
+/// Whether a message sent at `pace` for `owner` may be queued, on the calling
+/// thread's held queue or the process's log sender ([`log_call`]): a
+/// message the library answers for, sent at the pace of any log call. A
+/// caller that answers for its message is told whether the receiver took it,
+/// which a queue cannot tell it, and the panic path's message goes after both
+/// queues.
+fn queues(pace: Pace, owner: Owner) -> bool
+{
+    pace == Pace::Resend && owner == Owner::Library
 }
 
 /// One log message, `msg`, delivered on `cap` ([`deliver`]) at `pace`, past the
@@ -461,8 +479,9 @@ unsafe fn log_call(
 /// receiver's hint, or dropped and left to `owner` ([`settle`]). The count
 /// of earlier drops goes first ([`drop_notice`]), and back to the count when
 /// it is not answered; a text message goes after the end of the line a
-/// dropped one cut, or not at all ([`TextLine::deliver`]). Returns what
-/// became of the message.
+/// dropped one cut, or not at all ([`TextLine::deliver`]). A queued message,
+/// emitted at `emitted_us`, carries its age, set again at each of its calls
+/// ([`log_call_once`]). Returns what became of the message.
 ///
 /// # Safety
 /// `ipc_buf` must be this thread's registered IPC buffer page (the contract
@@ -473,6 +492,7 @@ unsafe fn send_message(
     ipc_buf: *mut u64,
     pace: Pace,
     owner: Owner,
+    emitted_us: Option<u64>,
 ) -> Outcome
 {
     let pace = if NO_WAIT.load(Ordering::Relaxed)
@@ -488,13 +508,13 @@ unsafe fn send_message(
     {
         let notice = drop_notice(dropped, msg.label & SENDER_NAMED);
         // SAFETY: the caller's contract covers `ipc_buf`.
-        if unsafe { log_call_once(cap, &notice, ipc_buf, pace) } != Outcome::Answered
+        if unsafe { log_call_once(cap, &notice, ipc_buf, pace, None) } != Outcome::Answered
         {
             DROPPED.fetch_add(dropped, Ordering::Relaxed);
         }
     }
     // SAFETY: the caller's contract covers `ipc_buf`.
-    let send = |m: &IpcMessage| unsafe { log_call_once(cap, m, ipc_buf, pace) };
+    let send = |m: &IpcMessage| unsafe { log_call_once(cap, m, ipc_buf, pace, emitted_us) };
     let outcome = if msg.label & 0xFFFF == STREAM_BYTES
     {
         TEXT_LINE.deliver(msg, || send(&line_end(msg)), || send(msg))
@@ -624,12 +644,21 @@ fn settle(outcome: Outcome, owner: Owner, msg: &IpcMessage, dropped: &AtomicU64)
 }
 
 /// [`deliver`] of `msg` on `cap` at `pace`, on this thread's page
-/// `ipc_buf`, with the clock and the sleep of a running process.
+/// `ipc_buf`, with the clock and the sleep of a running process. A message
+/// emitted at `emitted_us` is given its age at each call ([`attempt`]), so a
+/// drop notice, a registration, or a sleep after [`WINDOW_FULL`] before it
+/// adds nothing to the time its line is stamped with.
 ///
 /// # Safety
 /// `ipc_buf` must be this thread's registered IPC buffer page (the contract
 /// of `ipc::ipc_call`).
-unsafe fn log_call_once(cap: u64, msg: &IpcMessage, ipc_buf: *mut u64, pace: Pace) -> Outcome
+unsafe fn log_call_once(
+    cap: u64,
+    msg: &IpcMessage,
+    ipc_buf: *mut u64,
+    pace: Pace,
+    emitted_us: Option<u64>,
+) -> Outcome
 {
     let registration = || {
         let mut name = [0u8; NAME_KEPT_MAX];
@@ -642,13 +671,29 @@ unsafe fn log_call_once(cap: u64, msg: &IpcMessage, ipc_buf: *mut u64, pace: Pac
             && may_wait(now_ms().saturating_sub(start), hint, time_left())
             && syscall::thread_sleep(u64::from(hint)).is_ok()
     };
+    let kind = msg.label & 0xFFFF;
     // SAFETY: the caller's contract covers `ipc_buf`.
     deliver(
         msg,
         registration,
-        |m| unsafe { bounded_call(cap, m, ipc_buf) },
+        |m| unsafe { bounded_call(cap, &attempt(m, kind, emitted_us, now_us()), ipc_buf) },
         wait,
     )
+}
+
+/// The message `m` as one call sends it at `now_us`: a message of the kind
+/// `kind`, the one being delivered, emitted at `emitted_us`, with its age set
+/// ([`aged`]); any other, a registration sent before it, and a message sent
+/// as it is logged (`None`), as it is. The time a call waits for a receiver
+/// is not in the age, so a line is stamped at most that call's bound after its
+/// emit.
+fn attempt(m: &IpcMessage, kind: u64, emitted_us: Option<u64>, now_us: u64) -> IpcMessage
+{
+    match emitted_us
+    {
+        Some(emitted) if m.label & 0xFFFF == kind => aged(m, emitted, now_us),
+        _ => *m,
+    }
 }
 
 /// Deliver the log message `msg` through `call`, which makes one call and
@@ -1257,18 +1302,23 @@ unsafe fn send_held<const BYTES: usize>(
     }
     while let Some((msg, emitted_us)) = queue.pop()
     {
-        let msg = aged(&msg, emitted_us, now_us());
         // SAFETY: ipc_buf is non-null (checked above), so the caller's
         // contract makes it this thread's registered IPC buffer page.
-        let _ = unsafe { send_message(cap, &msg, ipc_buf, pace, Owner::Library) };
+        let _ = unsafe { send_message(cap, &msg, ipc_buf, pace, Owner::Library, Some(emitted_us)) };
     }
     queue.clear();
 }
 
 /// Send the next message on the process's [`SenderQueue`], with its age: the
 /// log sender's loop, taking each message off the queue under its lock and
-/// sending it after the lock is released, at the pace of any log call.
-/// `false` when the queue held none, or the process has no log sender.
+/// sending it after the lock is released, at the pace of any log call. A
+/// message whose call failed, unanswered within its bound while logd is not
+/// receiving, is sent again every [`SENDER_RETRY_MS`] until a call is answered
+/// or the message is dropped at the window ([`send_until_taken`]), so the lines
+/// logged while logd is down wait in the queue. A call that failed after the
+/// receiver took its message, one answered later than its bound, sends that
+/// line twice. `false` when the queue held none, or the process has no log
+/// sender.
 ///
 /// # Safety
 /// `ipc_buf` must be null or point to the calling thread's 4 KiB-aligned IPC
@@ -1292,11 +1342,46 @@ pub unsafe fn send_next(ipc_buf: *mut u64) -> bool
         DROPPED.fetch_add(lines_of(&msg), Ordering::Relaxed);
         return true;
     }
-    let msg = aged(&msg, emitted_us, now_us());
-    // SAFETY: ipc_buf is non-null (checked above), so the caller's contract
-    // makes it this thread's registered IPC buffer page.
-    let _ = unsafe { send_message(cap, &msg, ipc_buf, Pace::Resend, Owner::Library) };
+    let _ = send_until_taken(
+        // SAFETY: ipc_buf is non-null (checked above), so the caller's
+        // contract makes it this thread's registered IPC buffer page.
+        || unsafe {
+            send_message(
+                cap,
+                &msg,
+                ipc_buf,
+                Pace::Resend,
+                Owner::Library,
+                Some(emitted_us),
+            )
+        },
+        || {
+            let _ = syscall::thread_sleep(SENDER_RETRY_MS);
+        },
+    );
     true
+}
+
+/// The pause, in milliseconds, between a log sender's calls of a message whose
+/// last call failed ([`send_next`]): while logd is not receiving, each call is
+/// cut to `LOG_CALL_UNANSWERED_TIMEOUT_MS`, so the sender makes about twenty
+/// calls a second rather than a hundred.
+const SENDER_RETRY_MS: u64 = 40;
+
+/// Send one message through `send` until its outcome is not
+/// [`Outcome::Failed`], with `pause` between the calls: the log sender's
+/// keep of a message the receiver did not answer ([`send_next`]).
+fn send_until_taken(mut send: impl FnMut() -> Outcome, mut pause: impl FnMut()) -> Outcome
+{
+    loop
+    {
+        let outcome = send();
+        if outcome != Outcome::Failed
+        {
+            return outcome;
+        }
+        pause();
+    }
 }
 
 /// Send, in order, what the calling thread holds and what the process's log
@@ -1953,7 +2038,10 @@ fn line_message(line: &str, level: u64, named: u64) -> IpcMessage
 /// again, and no notice reports a line that still arrives. Returns `true`
 /// when the call was answered, and when nothing is owed: no cap is installed,
 /// or `level` is more verbose than the process's ([`enabled`]). A line
-/// longer than one message is cut to fit it ([`line_message`]).
+/// longer than one message is cut to fit it ([`line_message`]). The line is
+/// sent at once, past the thread's held lines and the process's log sender
+/// ([`log_call`]), so it can reach logd before lines logged ahead of it, and
+/// its call waits on the receiver as any call does.
 ///
 /// # Safety
 /// `ipc_buf` must be null or point to the calling thread's 4 KiB-aligned IPC
@@ -2921,6 +3009,71 @@ mod tests
         assert_eq!(age_of(again), 10, "a later send replaces the age");
         assert_eq!(age_of(aged(&msg, 9_000, 6_000).label), 0);
         assert_eq!(age_of(aged(&msg, 0, u64::MAX).label), AGE_MASK);
+    }
+
+    // Defect caught: a queued message's age taken once, before a resend
+    // after WINDOW_FULL (or a drop notice, a registration) delayed its
+    // receipt, so its line is stamped late and after the next line's; or an
+    // age set on a registration or on a message sent as it was logged.
+    #[test]
+    fn a_queued_message_is_aged_again_at_each_call()
+    {
+        use ipc::stream_labels::age_of;
+        let msg = text(
+            b"line
+",
+        );
+        let kind = msg.label & 0xFFFF;
+        let mut clock = 1_000;
+        let mut ages = Vec::new();
+        let outcome = deliver(
+            &msg,
+            || None,
+            |m| {
+                clock += 2_000;
+                ages.push(age_of(attempt(m, kind, Some(1_000), clock).label));
+                let reply = if ages.len() == 1 { WINDOW_FULL } else { 0 };
+                Some((reply, 1))
+            },
+            |_| true,
+        );
+        assert_eq!(outcome, Outcome::Answered);
+        assert_eq!(ages, vec![2_000, 4_000]);
+        let name = IpcMessage::builder(msg.label + 1).build();
+        assert_eq!(attempt(&name, kind, Some(1_000), 9_000).label, name.label);
+        assert_eq!(attempt(&msg, kind, None, 9_000).label, msg.label);
+    }
+
+    // Defect caught: the log sender dropping, uncounted, a message whose call
+    // the receiver left unanswered, so the lines of an outage are lost; or
+    // sending again one that was answered or dropped at the window.
+    #[test]
+    fn the_sender_keeps_a_message_until_a_call_is_answered()
+    {
+        let mut results = vec![Outcome::Answered, Outcome::Failed, Outcome::Failed];
+        let mut pauses = 0;
+        let outcome = send_until_taken(|| results.pop().unwrap_or(Outcome::Failed), || pauses += 1);
+        assert_eq!((outcome, pauses), (Outcome::Answered, 2));
+        let mut sends = 0;
+        let outcome = send_until_taken(
+            || {
+                sends += 1;
+                Outcome::Dropped
+            },
+            || {},
+        );
+        assert_eq!((outcome, sends), (Outcome::Dropped, 1));
+    }
+
+    // Defect caught: a caller's message (emit_line) queued and reported
+    // answered, so a line the receiver never took is not sent again; or the
+    // panic path's message queued behind the lines it must follow.
+    #[test]
+    fn only_the_librarys_messages_at_the_usual_pace_are_queued()
+    {
+        assert!(queues(Pace::Resend, Owner::Library));
+        assert!(!queues(Pace::Resend, Owner::Caller));
+        assert!(!queues(Pace::Once, Owner::Library));
     }
 
     // Defect caught: a thread's held lines put on the sender's queue out of

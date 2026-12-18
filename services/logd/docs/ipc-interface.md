@@ -118,7 +118,9 @@ the message's age (`stream_labels::age_bits`): the microseconds from its emit
 to its send, saturating at `AGE_MASK` (about 134 s), nonzero only for a message
 its sender queued before it sent it (shared/log's held lines and log sender).
 logd stamps the line a message completes with the time it receives the
-message less that age, so a queued line keeps the time it was emitted. Inline bytes
+message less that age, so a queued line keeps the time it was emitted. The sender sets the age at
+each call of the message, so the age leaves out only the time that call waits for logd to receive
+it, and the stamp is at most the call's bound after the emit. Inline bytes
 arrive in the IPC message's data words, packed at word 0. logd
 appends the bytes to the slot keyed by the kernel-delivered
 `msg.badge`; every `\n` flushes the slot's partial buffer as one

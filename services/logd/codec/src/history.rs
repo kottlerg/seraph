@@ -80,9 +80,10 @@ pub struct HistoryEntry
     pub seq: u64,
     /// Sender badge at receipt time.
     pub badge: u64,
-    /// The stamp, microseconds since boot: the time the line was emitted,
-    /// its receipt less the age its sender claimed
-    /// (`ipc::stream_labels::age_of`).
+    /// The stamp, microseconds since boot: for a sender's line, the time it
+    /// was emitted, its receipt less the age its sender claimed
+    /// (`ipc::stream_labels::age_of`); for a kernel line, the kernel's own
+    /// time; for a previous boot's entry, that boot's clock.
     pub us: u64,
     /// The entry's level, an `ipc::stream_labels::LEVEL_*` code: its RFC 5424
     /// severity, 0 to 7.

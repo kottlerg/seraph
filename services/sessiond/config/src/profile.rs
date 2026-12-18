@@ -64,7 +64,7 @@ pub const KEYS: [&str; 19] = [
 ];
 
 /// The index of each key in [`KEYS`].
-mod key
+pub(crate) mod key
 {
     pub const LEADER: usize = 0;
     pub const PRESET: usize = 1;
@@ -486,7 +486,7 @@ fn list_refusal(bad: ErrorKind) -> impl FnOnce(ListFault) -> ErrorKind
     }
 }
 
-fn take<'a>(
+pub(crate) fn take<'a>(
     fields: &mut Fields<'a>,
     index: usize,
     name: &str,
